@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# REUSE compliance specification declaring first-party clean-room licensing.
+
+version = 1
+SPDX-PackageName = "olang"
+SPDX-PackageSupplier = "olang Contributors"
+SPDX-PackageDownloadLocation = "https://llvm.org"
+
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = "2026 olang Contributors"
+SPDX-License-Identifier = "Apache-2.0 WITH LLVM-exception"

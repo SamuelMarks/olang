@@ -1,0 +1,697 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Strongly typed command-line argument parser for the `olang-test` unified harness.
+
+use std::path::{Path, PathBuf};
+
+use olang_error::{OlangError, OlangResult};
+use olang_types::{
+    modes::{ConcurrencyOutputPolicy, DeterministicSeed, ErrorCheckDriverMode, OracleRunMode},
+    paths::{OcamlSourcePath, SandboxDirPath},
+};
+
+use crate::matrix::MatrixOutputFormat;
+
+/// Corpus management action selected under `olang-test corpus <action>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CorpusSubcommand {
+    /// Downloads, verifies SHA-256 + SPDX, and stages permissive suites into `corpus_root`.
+    Fetch {
+        /// Path to `corpus/manifest.toml`.
+        manifest_path: PathBuf,
+        /// Out-of-tree staging directory (`target/corpus`).
+        corpus_root: PathBuf,
+        /// Optional single suite filter (`--suite <name>`).
+        suite_filter: Option<String>,
+    },
+    /// Verifies `PROVENANCE.txt` lockfile alignment for already-staged suites.
+    Verify {
+        /// Path to `corpus/manifest.toml`.
+        manifest_path: PathBuf,
+        /// Out-of-tree staging directory (`target/corpus`).
+        corpus_root: PathBuf,
+        /// Optional single suite filter (`--suite <name>`).
+        suite_filter: Option<String>,
+    },
+    /// Deletes the out-of-tree `corpus_root` staging directory if present.
+    Clean {
+        /// Out-of-tree staging directory (`target/corpus`).
+        corpus_root: PathBuf,
+    },
+}
+
+/// Top-level strongly typed subcommand parsed from `olang-test` CLI arguments.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OlangTestCommand {
+    /// Prints the `olang-test` version banner.
+    Version,
+    /// Runs the workspace-wide SPDX license and `SPEC:` anchor provenance auditor.
+    SpdxAudit {
+        /// Repository root directory.
+        repo_root: PathBuf,
+    },
+    /// Runs the workspace-wide Rust token hygiene, `Cargo.lock` ban, and `pre-push` auditor.
+    HygieneAudit {
+        /// Repository root directory.
+        repo_root: PathBuf,
+    },
+    /// Runs the workspace-wide 100% Rust, Python, and IRDL documentation auditor.
+    DocAudit {
+        /// Repository root directory.
+        repo_root: PathBuf,
+    },
+    /// Audits an `llvm-cov --json --summary-only` file for 100.00% function/line/branch coverage.
+    CoverageAudit {
+        /// Path to the `llvm-cov` summary JSON file.
+        summary_json: PathBuf,
+    },
+    /// Generates `tests/lit.site.cfg.py` with validated `olang` and LLVM 23 `FileCheck` paths.
+    ConfigureLit {
+        /// Repository root directory.
+        repo_root: PathBuf,
+        /// Optional explicit override for LLVM `FileCheck`.
+        filecheck_bin: Option<PathBuf>,
+    },
+    /// Executes Flang-style inline `ERROR:` / `WARNING:` / `ORACLE-REJECT` checks.
+    CheckErrors {
+        /// Oracle (`ocamlc.opt`) or `olang-fc1` diagnostic driver mode.
+        mode: ErrorCheckDriverMode,
+        /// Path to the `.ml` or `.mli` semantic test file.
+        source_path: PathBuf,
+        /// Optional explicit compiler executable override.
+        compiler_bin: Option<PathBuf>,
+    },
+    /// Executes Flang-style `DEF:` / `REF:` symbol table dump verification.
+    CheckSymbols {
+        /// Path to the `.ml` or `.mli` test file.
+        source_path: PathBuf,
+        /// Optional explicit `olang-fc1` executable override.
+        fc1_bin: Option<PathBuf>,
+    },
+    /// Executes Flang-style `.ocmi` canonical signature roundtrip verification.
+    CheckCmi {
+        /// Path to the `.mli` or `.ml` test file.
+        source_path: PathBuf,
+        /// Optional explicit `olang-fc1` executable override.
+        fc1_bin: Option<PathBuf>,
+    },
+    /// Executes black-box differential execution (`calibrate` or `compare`).
+    DiffOracle {
+        /// Calibration (`ocamlc.opt` vs `ocamlopt.opt`) or comparison (`olang` vs `ocamlopt.opt`).
+        mode: OracleRunMode,
+        /// Output comparison policy for deterministic vs multiset concurrent tests.
+        policy: ConcurrencyOutputPolicy,
+        /// Validated `.ml` test file path.
+        source_path: OcamlSourcePath,
+        /// Optional path to `olang` native compiler (`--olang-bin`).
+        olang_bin: Option<PathBuf>,
+    },
+    /// Manages out-of-tree permissive external test corpora under `target/corpus/`.
+    Corpus(CorpusSubcommand),
+    /// Synthesizes and oracle-tests a deterministic batch of well-typed OCaml 5 programs.
+    FuzzGen {
+        /// Deterministic PRNG starting seed.
+        seed: DeterministicSeed,
+        /// Number of OCaml 5 programs to synthesize.
+        count: usize,
+        /// Validated output directory for synthesized `.ml` programs.
+        out_dir: SandboxDirPath,
+        /// Differential oracle run mode (`calibrate` or `compare`).
+        mode: OracleRunMode,
+        /// Optional path to `olang` native compiler (`--olang-bin`).
+        olang_bin: Option<PathBuf>,
+    },
+    /// Computes and renders the per-suite compiler bring-up readiness matrix.
+    Matrix {
+        /// Repository root directory.
+        repo_root: PathBuf,
+        /// Requested output serialization format (`markdown` or `json`).
+        format: MatrixOutputFormat,
+    },
+}
+
+/// Consumes the next argument token as the value of `flag`.
+///
+/// # Arguments
+/// * `tool` - Subcommand name for error context.
+/// * `flag` - Flag string whose value is expected next.
+/// * `iter` - Mutable iterator over remaining CLI tokens.
+///
+/// # Returns
+/// Borrowed value token string slice.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `iter` is exhausted.
+fn take_flag_value<'a>(
+    tool: &'static str,
+    flag: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+) -> OlangResult<&'a str> {
+    iter.next()
+        .map(String::as_str)
+        .ok_or_else(|| OlangError::CliUsage {
+            tool,
+            message: format!("missing value after '{flag}'"),
+        })
+}
+
+/// Parses an optional `--repo-root <dir>` argument list.
+///
+/// # Arguments
+/// * `tool` - Subcommand name for diagnostics.
+/// * `rest` - Remaining CLI tokens after the subcommand keyword.
+/// * `default_root` - Fallback repository root path.
+///
+/// # Returns
+/// Resolved repository root [`PathBuf`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on unknown flags or missing `--repo-root` value.
+fn parse_repo_root_only(
+    tool: &'static str,
+    rest: &[String],
+    default_root: &Path,
+) -> OlangResult<PathBuf> {
+    let mut root = default_root.to_path_buf();
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--repo-root" {
+            root = PathBuf::from(take_flag_value(tool, "--repo-root", &mut iter)?);
+        } else {
+            return Err(OlangError::CliUsage {
+                tool,
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+    Ok(root)
+}
+
+/// Parses `"calibrate"` or `"compare"` into [`OracleRunMode`].
+///
+/// # Arguments
+/// * `tool` - Subcommand name for diagnostics.
+/// * `raw` - Mode string slice.
+///
+/// # Returns
+/// Parsed [`OracleRunMode`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] for unrecognized mode names.
+fn parse_oracle_mode(tool: &'static str, raw: &str) -> OlangResult<OracleRunMode> {
+    match raw {
+        "calibrate" => Ok(OracleRunMode::CalibrateBytecodeVsNative),
+        "compare" => Ok(OracleRunMode::CompareOlangVsNative),
+        other => Err(OlangError::CliUsage {
+            tool,
+            message: format!("expected --mode calibrate|compare, got '{other}'"),
+        }),
+    }
+}
+
+/// Parses `"oracle"` or `"fc1"` into [`ErrorCheckDriverMode`].
+///
+/// # Arguments
+/// * `raw` - Mode string slice.
+///
+/// # Returns
+/// Parsed [`ErrorCheckDriverMode`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] for unrecognized mode names.
+fn parse_error_mode(raw: &str) -> OlangResult<ErrorCheckDriverMode> {
+    match raw {
+        "oracle" => Ok(ErrorCheckDriverMode::OracleOcamlc),
+        "fc1" | "olang" => Ok(ErrorCheckDriverMode::OlangFc1),
+        other => Err(OlangError::CliUsage {
+            tool: "check-errors",
+            message: format!("expected --mode oracle|fc1|olang, got '{other}'"),
+        }),
+    }
+}
+
+/// Parses `"exact"`, `"deterministic"`, `"unordered-lines"`, or `"exit-only"` into [`ConcurrencyOutputPolicy`].
+///
+/// # Arguments
+/// * `raw` - Policy string slice.
+///
+/// # Returns
+/// Parsed [`ConcurrencyOutputPolicy`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] for unrecognized policy names.
+fn parse_output_policy(raw: &str) -> OlangResult<ConcurrencyOutputPolicy> {
+    match raw {
+        "exact" | "deterministic" => Ok(ConcurrencyOutputPolicy::DeterministicExact),
+        "unordered-lines" => Ok(ConcurrencyOutputPolicy::UnorderedLineMultiset),
+        "exit-only" => Ok(ConcurrencyOutputPolicy::ExitStatusOnly),
+        other => Err(OlangError::CliUsage {
+            tool: "diff-oracle",
+            message: format!("expected --policy exact|unordered-lines|exit-only, got '{other}'"),
+        }),
+    }
+}
+
+/// Parses `"markdown"` or `"json"` into [`MatrixOutputFormat`].
+///
+/// # Arguments
+/// * `raw` - Format string slice.
+///
+/// # Returns
+/// Parsed [`MatrixOutputFormat`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] for unrecognized format names.
+fn parse_matrix_format(raw: &str) -> OlangResult<MatrixOutputFormat> {
+    match raw {
+        "markdown" => Ok(MatrixOutputFormat::Markdown),
+        "json" => Ok(MatrixOutputFormat::Json),
+        other => Err(OlangError::CliUsage {
+            tool: "matrix",
+            message: format!("expected --format markdown|json, got '{other}'"),
+        }),
+    }
+}
+
+/// Parses `check-errors` flags (`--mode <oracle|fc1> [--compiler-bin <bin>] <file>`).
+///
+/// # Arguments
+/// * `rest` - Tokens following `check-errors`.
+///
+/// # Returns
+/// [`OlangTestCommand::CheckErrors`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `--mode` or `<file>` is missing or unknown flags appear.
+fn parse_check_errors(rest: &[String]) -> OlangResult<OlangTestCommand> {
+    let mut mode: Option<ErrorCheckDriverMode> = None;
+    let mut compiler_bin: Option<PathBuf> = None;
+    let mut source_path: Option<PathBuf> = None;
+    let mut iter = rest.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--mode" {
+            mode = Some(parse_error_mode(take_flag_value("check-errors", "--mode", &mut iter)?)?);
+        } else if arg == "--compiler-bin" {
+            compiler_bin = Some(PathBuf::from(take_flag_value(
+                "check-errors",
+                "--compiler-bin",
+                &mut iter,
+            )?));
+        } else if !arg.starts_with('-') && source_path.is_none() {
+            source_path = Some(PathBuf::from(arg));
+        } else {
+            return Err(OlangError::CliUsage {
+                tool: "check-errors",
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+
+    let resolved_mode = mode.ok_or_else(|| OlangError::CliUsage {
+        tool: "check-errors",
+        message: String::from("missing required --mode oracle|fc1"),
+    })?;
+    let resolved_src = source_path.ok_or_else(|| OlangError::CliUsage {
+        tool: "check-errors",
+        message: String::from("missing input source path"),
+    })?;
+    Ok(OlangTestCommand::CheckErrors {
+        mode: resolved_mode,
+        source_path: resolved_src,
+        compiler_bin,
+    })
+}
+
+/// Parses `<source>` and optional `--fc1-bin <path>` for `check-symbols` or `check-cmi`.
+///
+/// # Arguments
+/// * `tool` - `"check-symbols"` or `"check-cmi"`.
+/// * `rest` - Tokens following the subcommand keyword.
+///
+/// # Returns
+/// Pair `(source_path, optional_fc1_bin)`.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `<source>` is missing or unknown flags appear.
+fn parse_fc1_single_file(
+    tool: &'static str,
+    rest: &[String],
+) -> OlangResult<(PathBuf, Option<PathBuf>)> {
+    let mut fc1_bin: Option<PathBuf> = None;
+    let mut source_path: Option<PathBuf> = None;
+    let mut iter = rest.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--fc1-bin" {
+            fc1_bin = Some(PathBuf::from(take_flag_value(tool, "--fc1-bin", &mut iter)?));
+        } else if !arg.starts_with('-') && source_path.is_none() {
+            source_path = Some(PathBuf::from(arg));
+        } else {
+            return Err(OlangError::CliUsage {
+                tool,
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+
+    let resolved_src = source_path.ok_or_else(|| OlangError::CliUsage {
+        tool,
+        message: String::from("missing input source path"),
+    })?;
+    Ok((resolved_src, fc1_bin))
+}
+
+/// Parses `diff-oracle` flags (`--mode <calibrate|compare> [--policy ...] [--olang-bin ...] <file.ml>`).
+///
+/// # Arguments
+/// * `rest` - Tokens following `diff-oracle`.
+///
+/// # Returns
+/// [`OlangTestCommand::DiffOracle`].
+///
+/// # Errors
+/// Returns [`OlangError`] if required flags are missing or `<file.ml>` is not `.ml`.
+fn parse_diff_oracle(rest: &[String]) -> OlangResult<OlangTestCommand> {
+    let mut mode = OracleRunMode::CalibrateBytecodeVsNative;
+    let mut policy = ConcurrencyOutputPolicy::DeterministicExact;
+    let mut olang_bin: Option<PathBuf> = None;
+    let mut raw_src: Option<&str> = None;
+    let mut iter = rest.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--mode" {
+            mode = parse_oracle_mode(
+                "diff-oracle",
+                take_flag_value("diff-oracle", "--mode", &mut iter)?,
+            )?;
+        } else if arg == "--policy" {
+            policy = parse_output_policy(take_flag_value("diff-oracle", "--policy", &mut iter)?)?;
+        } else if arg == "--olang-bin" {
+            olang_bin = Some(PathBuf::from(take_flag_value(
+                "diff-oracle",
+                "--olang-bin",
+                &mut iter,
+            )?));
+        } else if !arg.starts_with('-') && raw_src.is_none() {
+            raw_src = Some(arg.as_str());
+        } else {
+            return Err(OlangError::CliUsage {
+                tool: "diff-oracle",
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+
+    let src_str = raw_src.ok_or_else(|| OlangError::CliUsage {
+        tool: "diff-oracle",
+        message: String::from("missing .ml input path"),
+    })?;
+    Ok(OlangTestCommand::DiffOracle {
+        mode,
+        policy,
+        source_path: OcamlSourcePath::new(src_str)?,
+        olang_bin,
+    })
+}
+
+/// Parses `corpus <fetch|verify|clean>` subcommands.
+///
+/// # Arguments
+/// * `rest` - Tokens following `corpus`.
+/// * `default_root` - Default repository root path.
+///
+/// # Returns
+/// [`OlangTestCommand::Corpus`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on invalid action or flags.
+fn parse_corpus(rest: &[String], default_root: &Path) -> OlangResult<OlangTestCommand> {
+    let mut iter = rest.iter();
+    let action = iter
+        .next()
+        .map(String::as_str)
+        .ok_or_else(|| OlangError::CliUsage {
+            tool: "corpus",
+            message: String::from("expected subcommand 'fetch', 'verify', or 'clean'"),
+        })?;
+
+    let mut manifest_path = default_root.join("corpus").join("manifest.toml");
+    let mut corpus_root = default_root.join("target").join("corpus");
+    let mut suite_filter: Option<String> = None;
+
+    while let Some(arg) = iter.next() {
+        if arg == "--manifest" {
+            manifest_path = PathBuf::from(take_flag_value("corpus", "--manifest", &mut iter)?);
+        } else if arg == "--corpus-root" {
+            corpus_root = PathBuf::from(take_flag_value("corpus", "--corpus-root", &mut iter)?);
+        } else if arg == "--suite" {
+            suite_filter = Some(take_flag_value("corpus", "--suite", &mut iter)?.to_owned());
+        } else {
+            return Err(OlangError::CliUsage {
+                tool: "corpus",
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+
+    let sub = match action {
+        "fetch" => CorpusSubcommand::Fetch {
+            manifest_path,
+            corpus_root,
+            suite_filter,
+        },
+        "verify" => CorpusSubcommand::Verify {
+            manifest_path,
+            corpus_root,
+            suite_filter,
+        },
+        "clean" => CorpusSubcommand::Clean { corpus_root },
+        other => {
+            return Err(OlangError::CliUsage {
+                tool: "corpus",
+                message: format!("expected 'fetch', 'verify', or 'clean', got '{other}'"),
+            });
+        }
+    };
+    Ok(OlangTestCommand::Corpus(sub))
+}
+
+/// Parses `fuzz-gen` flags (`--seed <u64> --count <usize> --out-dir <dir> [--mode ...] [--olang-bin ...]`).
+///
+/// # Arguments
+/// * `rest` - Tokens following `fuzz-gen`.
+///
+/// # Returns
+/// [`OlangTestCommand::FuzzGen`].
+///
+/// # Errors
+/// Returns [`OlangError`] if required flags are missing or numeric parsing fails.
+fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
+    let mut seed: Option<DeterministicSeed> = None;
+    let mut count: Option<usize> = None;
+    let mut out_dir: Option<SandboxDirPath> = None;
+    let mut mode = OracleRunMode::CalibrateBytecodeVsNative;
+    let mut olang_bin: Option<PathBuf> = None;
+    let mut iter = rest.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--seed" {
+            let raw = take_flag_value("fuzz-gen", "--seed", &mut iter)?;
+            let val = raw.parse::<u64>().map_err(|_| OlangError::CliUsage {
+                tool: "fuzz-gen",
+                message: format!("invalid --seed u64 '{raw}'"),
+            })?;
+            seed = Some(DeterministicSeed::new(val));
+        } else if arg == "--count" {
+            let raw = take_flag_value("fuzz-gen", "--count", &mut iter)?;
+            let val = raw.parse::<usize>().map_err(|_| OlangError::CliUsage {
+                tool: "fuzz-gen",
+                message: format!("invalid --count usize '{raw}'"),
+            })?;
+            count = Some(val);
+        } else if arg == "--out-dir" {
+            let raw = take_flag_value("fuzz-gen", "--out-dir", &mut iter)?;
+            out_dir = Some(SandboxDirPath::new(raw)?);
+        } else if arg == "--mode" {
+            mode = parse_oracle_mode("fuzz-gen", take_flag_value("fuzz-gen", "--mode", &mut iter)?)?;
+        } else if arg == "--olang-bin" {
+            olang_bin = Some(PathBuf::from(take_flag_value(
+                "fuzz-gen",
+                "--olang-bin",
+                &mut iter,
+            )?));
+        } else {
+            return Err(OlangError::CliUsage {
+                tool: "fuzz-gen",
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+
+    Ok(OlangTestCommand::FuzzGen {
+        seed: seed.ok_or_else(|| OlangError::CliUsage {
+            tool: "fuzz-gen",
+            message: String::from("missing required --seed <u64>"),
+        })?,
+        count: count.ok_or_else(|| OlangError::CliUsage {
+            tool: "fuzz-gen",
+            message: String::from("missing required --count <usize>"),
+        })?,
+        out_dir: out_dir.ok_or_else(|| OlangError::CliUsage {
+            tool: "fuzz-gen",
+            message: String::from("missing required --out-dir <path>"),
+        })?,
+        mode,
+        olang_bin,
+    })
+}
+
+/// Parses `configure-lit`, `coverage-audit`, and `matrix` subcommand options.
+///
+/// # Arguments
+/// * `head` - Subcommand identifier (`"configure-lit"`, `"coverage-audit"`, or `"matrix"`).
+/// * `rest` - Remaining CLI tokens.
+/// * `default_root` - Default repository root path.
+///
+/// # Returns
+/// Parsed [`OlangTestCommand`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on invalid or missing flags.
+fn parse_aux_subcommand(
+    head: &str,
+    rest: &[String],
+    default_root: &Path,
+) -> OlangResult<OlangTestCommand> {
+    if head == "coverage-audit" {
+        let mut summary: Option<PathBuf> = None;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--summary-json" {
+                summary = Some(PathBuf::from(take_flag_value(
+                    "coverage-audit",
+                    "--summary-json",
+                    &mut iter,
+                )?));
+            } else {
+                return Err(OlangError::CliUsage {
+                    tool: "coverage-audit",
+                    message: format!("unexpected argument '{arg}'"),
+                });
+            }
+        }
+        return Ok(OlangTestCommand::CoverageAudit {
+            summary_json: summary.ok_or_else(|| OlangError::CliUsage {
+                tool: "coverage-audit",
+                message: String::from("missing required --summary-json <path>"),
+            })?,
+        });
+    }
+
+    if head == "configure-lit" {
+        let mut repo_root = default_root.to_path_buf();
+        let mut filecheck_bin: Option<PathBuf> = None;
+        let mut iter = rest.iter();
+        while let Some(arg) = iter.next() {
+            if arg == "--repo-root" {
+                repo_root = PathBuf::from(take_flag_value(
+                    "configure-lit",
+                    "--repo-root",
+                    &mut iter,
+                )?);
+            } else if arg == "--filecheck-bin" {
+                filecheck_bin = Some(PathBuf::from(take_flag_value(
+                    "configure-lit",
+                    "--filecheck-bin",
+                    &mut iter,
+                )?));
+            } else {
+                return Err(OlangError::CliUsage {
+                    tool: "configure-lit",
+                    message: format!("unexpected argument '{arg}'"),
+                });
+            }
+        }
+        return Ok(OlangTestCommand::ConfigureLit {
+            repo_root,
+            filecheck_bin,
+        });
+    }
+
+    let mut repo_root = default_root.to_path_buf();
+    let mut format = MatrixOutputFormat::Markdown;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--repo-root" {
+            repo_root = PathBuf::from(take_flag_value("matrix", "--repo-root", &mut iter)?);
+        } else if arg == "--format" {
+            format = parse_matrix_format(take_flag_value("matrix", "--format", &mut iter)?)?;
+        } else {
+            return Err(OlangError::CliUsage {
+                tool: "matrix",
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+    Ok(OlangTestCommand::Matrix { repo_root, format })
+}
+
+impl OlangTestCommand {
+    /// Parses CLI arguments (excluding `argv[0]`) into a strongly typed [`OlangTestCommand`].
+    ///
+    /// # Arguments
+    /// * `raw_args` - Slice of argument strings after the executable name.
+    /// * `default_repo_root` - Default repository root path used when `--repo-root` is omitted.
+    ///
+    /// # Returns
+    /// Validated [`OlangTestCommand`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if arguments are empty, malformed, or contain unknown flags.
+    pub fn parse(raw_args: &[String], default_repo_root: &Path) -> OlangResult<Self> {
+        let Some((head, rest)) = raw_args.split_first() else {
+            return Err(OlangError::CliUsage {
+                tool: "olang-test",
+                message: String::from("missing subcommand"),
+            });
+        };
+
+        match head.as_str() {
+            "--version" => Ok(Self::Version),
+            "spdx-audit" => Ok(Self::SpdxAudit {
+                repo_root: parse_repo_root_only("spdx-audit", rest, default_repo_root)?,
+            }),
+            "hygiene-audit" | "code-hygiene-audit" => Ok(Self::HygieneAudit {
+                repo_root: parse_repo_root_only("hygiene-audit", rest, default_repo_root)?,
+            }),
+            "doc-audit" => Ok(Self::DocAudit {
+                repo_root: parse_repo_root_only("doc-audit", rest, default_repo_root)?,
+            }),
+            "coverage-audit" | "configure-lit" | "matrix" => {
+                parse_aux_subcommand(head.as_str(), rest, default_repo_root)
+            }
+            "check-errors" => parse_check_errors(rest),
+            "check-symbols" => {
+                let (source_path, fc1_bin) = parse_fc1_single_file("check-symbols", rest)?;
+                Ok(Self::CheckSymbols {
+                    source_path,
+                    fc1_bin,
+                })
+            }
+            "check-cmi" => {
+                let (source_path, fc1_bin) = parse_fc1_single_file("check-cmi", rest)?;
+                Ok(Self::CheckCmi {
+                    source_path,
+                    fc1_bin,
+                })
+            }
+            "diff-oracle" => parse_diff_oracle(rest),
+            "corpus" => parse_corpus(rest, default_repo_root),
+            "fuzz-gen" => parse_fuzz_gen(rest),
+            other => Err(OlangError::CliUsage {
+                tool: "olang-test",
+                message: format!("unknown subcommand '{other}'"),
+            }),
+        }
+    }
+}

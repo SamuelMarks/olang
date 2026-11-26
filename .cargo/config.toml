@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Workspace Cargo environment pointing mlir-sys 230 and tblgen to Homebrew LLVM/MLIR 23.
+
+[env]
+MLIR_SYS_230_PREFIX = "/opt/homebrew/opt/llvm@23"
+TABLEGEN_230_PREFIX = "/opt/homebrew/opt/llvm@23"

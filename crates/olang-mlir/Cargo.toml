@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-mlir"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Typestate melior + LLVM 23 IRDL dialect registration and verification engine"
+
+[dependencies]
+melior.workspace = true
+mlir-sys.workspace = true
+olang-error.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Lockfile of permissively licensed external OCaml 5 test corpora staged out-of-tree in target/corpus/.
+
+allowed_spdx = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unlicense",
+    "0BSD",
+    "CC0-1.0",
+]
+
+[[suite]]
+name = "multicoretests"
+repo = "https://github.com/ocaml-multicore/multicoretests"
+rev = "cfca0ce8f410dcbf3d58da5a07477f30f8c4e50e"
+sha256 = "8f9bab4066ede8dfaa7492a27657bf57a45090acdcaaea0106a765c3729b176a"
+expected_spdx = "BSD-2-Clause"
+include_globs = ["src/**/*.ml"]
+tags = ["ocaml5", "domains", "effects", "atomics", "gc"]
+
+[[suite]]
+name = "sandmark"
+repo = "https://github.com/ocaml-bench/sandmark"
+rev = "5605805954a00497ed197c930641cddd580e1507"
+sha256 = "0d237e46af35f5593b5f1379697773e9e45429199f7bc6fff3e047830df018de"
+expected_spdx = "Unlicense"
+include_globs = ["benchmarks/**/*.ml"]
+tags = ["ocaml5", "benchmarks", "domains"]
+
+[[suite]]
+name = "janestreet-base"
+repo = "https://github.com/janestreet/base"
+rev = "49a861eb32041978d72e369f85f89a4547a50f1f"
+sha256 = "bdcf3f74e026c8bd0927fa3e77a62436e50b5fca63b7fb179e57b354c9af6f2b"
+expected_spdx = "MIT"
+include_globs = ["test/**/*.ml"]
+tags = ["core-types", "containers"]
+
+[[suite]]
+name = "qcheck"
+repo = "https://github.com/c-cube/qcheck"
+rev = "77ef95f60e4c15c867e4c4fd2305fc3edfc67462"
+sha256 = "60410d4750dbf9895bfae3a78df04c4aa0af07221ba1539b84251526e688e309"
+expected_spdx = "BSD-2-Clause"
+include_globs = ["test/**/*.ml"]
+tags = ["property-based"]
+
+[[suite]]
+name = "alcotest"
+repo = "https://github.com/mirage/alcotest"
+rev = "304577a7fb3df5fc17b2d44d695fd9d874ca3203"
+sha256 = "4f85ea2d3a86e11dcae88bbae5fd9dca971b83b26875db601c4602a634afb89d"
+expected_spdx = "ISC"
+include_globs = ["test/**/*.ml"]
+tags = ["assertions"]

@@ -1,0 +1,419 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Unified workspace-wide error enum for the `olang` compiler and test harness.
+//!
+//! Every fallible operation across all `olang` crates returns [`OlangResult`],
+//! backed by the single [`OlangError`] enum derived via `derive_more`.
+
+use std::path::PathBuf;
+
+use derive_more::{Display, Error, From};
+
+/// Standard result alias used across every `olang` crate and CLI binary.
+pub type OlangResult<T> = Result<T, OlangError>;
+
+/// Contextualized UTF-8 decoding failure wrapping standard library UTF-8 errors.
+#[derive(Debug, Display, Error)]
+pub enum Utf8SourceError {
+    /// Borrowed byte slice failed UTF-8 validation.
+    #[display("{_0}")]
+    Slice(std::str::Utf8Error),
+    /// Owned byte vector failed UTF-8 validation.
+    #[display("{_0}")]
+    Owned(std::string::FromUtf8Error),
+}
+
+/// Top-level error enum covering all I/O, domain validation, MLIR, LIT, oracle, and audit failures.
+#[derive(Debug, Display, Error, From)]
+pub enum OlangError {
+    /// Filesystem I/O failure annotated with the offending path.
+    #[display("I/O error at '{}': {source}", path.display())]
+    #[from(ignore)]
+    Io {
+        /// Filesystem path where the I/O operation failed.
+        path: PathBuf,
+        /// Underlying operating system I/O error.
+        source: std::io::Error,
+    },
+
+    /// UTF-8 decoding failure annotated with artifact context.
+    #[display("UTF-8 decode error in '{context}': {source}")]
+    #[from(ignore)]
+    Utf8 {
+        /// Description of the stream or buffer being decoded.
+        context: String,
+        /// Underlying UTF-8 validation error.
+        source: Utf8SourceError,
+    },
+
+    /// Strongly typed domain primitive rejected an invalid raw value.
+    #[display("invalid value '{rejected_value}' for domain type '{type_name}': {constraint}")]
+    #[from(ignore)]
+    InvalidDomainValue {
+        /// Name of the domain newtype or enum.
+        type_name: &'static str,
+        /// String representation of the rejected input.
+        rejected_value: String,
+        /// Invariant constraint that was violated.
+        constraint: &'static str,
+    },
+
+    /// Integer value exceeded target or 63-bit OCaml immediate bounds.
+    #[display("integer '{value_repr}' is outside bounds '{bounds}'")]
+    #[from(ignore)]
+    IntegerOutOfRange {
+        /// Formatted representation of the out-of-range integer.
+        value_repr: String,
+        /// Expected inclusive range description.
+        bounds: &'static str,
+    },
+
+    /// Failed to spawn an external subprocess.
+    #[display("failed to spawn '{binary}' ({args_summary}): {source}", binary = binary.display())]
+    #[from(ignore)]
+    ProcessSpawn {
+        /// Executable path that failed to spawn.
+        binary: PathBuf,
+        /// Summary of CLI arguments passed to the executable.
+        args_summary: String,
+        /// Underlying OS spawn error.
+        source: std::io::Error,
+    },
+
+    /// External subprocess exceeded its configured execution timeout.
+    #[display(
+        "process '{}' timed out after {elapsed_ms} ms (limit: {limit_ms} ms)",
+        binary.display()
+    )]
+    #[from(ignore)]
+    ProcessTimeout {
+        /// Executable path that timed out.
+        binary: PathBuf,
+        /// Observed elapsed wall-clock milliseconds.
+        elapsed_ms: u64,
+        /// Configured timeout threshold in milliseconds.
+        limit_ms: u64,
+    },
+
+    /// External subprocess exited with an unexpected non-zero status code.
+    #[display(
+        "process '{}' failed with exit code {exit_code}: {stderr}",
+        binary.display()
+    )]
+    #[from(ignore)]
+    ProcessNonZeroExit {
+        /// Executable path that exited non-zero.
+        binary: PathBuf,
+        /// Raw exit status code.
+        exit_code: i32,
+        /// Normalized standard error output.
+        stderr: String,
+    },
+
+    /// MLIR module or IRDL text failed to parse.
+    #[display("MLIR parse failure in '{artifact}': {diagnostic}")]
+    #[from(ignore)]
+    MlirParse {
+        /// Name or path of the MLIR source artifact.
+        artifact: String,
+        /// Diagnostic message describing the parse error.
+        diagnostic: String,
+    },
+
+    /// Dynamic MLIR IRDL dialect registration failed.
+    #[display("MLIR IRDL registration failed for dialect '{dialect}': {reason}")]
+    #[from(ignore)]
+    MlirIrdlRegistration {
+        /// Dialect namespace (`hloml` or `oml`).
+        dialect: String,
+        /// Explanation of registration failure.
+        reason: String,
+    },
+
+    /// MLIR operation/module verification failed.
+    #[display("MLIR verification failed in '{artifact}': {diagnostic}")]
+    #[from(ignore)]
+    MlirVerification {
+        /// Name or path of the MLIR module being verified.
+        artifact: String,
+        /// Verifier diagnostic details.
+        diagnostic: String,
+    },
+
+    /// Inline test comment directive (`ERROR:`, `WARNING:`, `DEF:`, `CMI:`) had malformed syntax.
+    #[display("malformed directive in '{}' at line {line}: {raw_text}", file.display())]
+    #[from(ignore)]
+    DirectiveSyntax {
+        /// Source file containing the malformed directive.
+        file: PathBuf,
+        /// 1-based line number of the directive.
+        line: usize,
+        /// Raw text of the malformed directive comment.
+        raw_text: String,
+    },
+
+    /// Expected inline `ERROR:` or `WARNING:` directive did not match compiler diagnostics.
+    #[display(
+        "directive mismatch in '{}' at line {line}: expected '{expected}', observed '{observed}'",
+        file.display()
+    )]
+    #[from(ignore)]
+    DirectiveMismatch {
+        /// Source file under test.
+        file: PathBuf,
+        /// 1-based line number associated with the mismatch.
+        line: usize,
+        /// Expected diagnostic substring or rejection marker.
+        expected: String,
+        /// Observed compiler diagnostic output.
+        observed: String,
+    },
+
+    /// Symbol resolution dump differed from inline `DEF:` / `REF:` expectations.
+    #[display(
+        "symbol dump mismatch in '{}' for '{symbol}': expected '{expected}', actual '{actual}'",
+        file.display()
+    )]
+    #[from(ignore)]
+    SymbolDumpMismatch {
+        /// Source file under test.
+        file: PathBuf,
+        /// Symbol identifier whose metadata differed.
+        symbol: String,
+        /// Expected symbol signature/scope description.
+        expected: String,
+        /// Actual symbol dump entry.
+        actual: String,
+    },
+
+    /// Compiled module interface (`.ocmi`) roundtrip unparse differed from expected signature.
+    #[display(
+        "CMI roundtrip mismatch in '{}': expected '{expected}', unparsed '{actual}'",
+        file.display()
+    )]
+    #[from(ignore)]
+    CmiRoundtripMismatch {
+        /// Interface or implementation file under test.
+        file: PathBuf,
+        /// Expected canonical OCaml signature block.
+        expected: String,
+        /// Unparsed signature produced from `.ocmi`.
+        actual: String,
+    },
+
+    /// Reference `ocamlc.opt` bytecode and `ocamlopt.opt` native runs disagreed during calibration.
+    #[display("oracle calibration failed for '{}': {details}", test_path.display())]
+    #[from(ignore)]
+    OracleCalibrationFailure {
+        /// OCaml conformance test path.
+        test_path: PathBuf,
+        /// Detailed diff between bytecode and native reference executions.
+        details: String,
+    },
+
+    /// `olang` execution diverged from the black-box `ocamlopt.opt` 5.x oracle.
+    #[display("differential oracle mismatch for '{}': {details}", test_path.display())]
+    #[from(ignore)]
+    OracleComparisonMismatch {
+        /// OCaml conformance test path.
+        test_path: PathBuf,
+        /// Detailed diff between `olang` and `ocamlopt.opt` executions.
+        details: String,
+    },
+
+    /// File violated `Apache-2.0 WITH LLVM-exception` SPDX or clean-room `SPEC:` policy.
+    #[display("provenance violation in '{}': {reason}", path.display())]
+    #[from(ignore)]
+    ProvenanceViolation {
+        /// Offending repository file path.
+        path: PathBuf,
+        /// Explanation of missing SPDX header, prohibited license text, or missing `SPEC:` link.
+        reason: String,
+    },
+
+    /// Downloaded external corpus archive failed SHA-256 verification.
+    #[display(
+        "SHA-256 mismatch for corpus suite '{suite}': expected {expected_hex}, got {actual_hex}"
+    )]
+    #[from(ignore)]
+    CorpusChecksumMismatch {
+        /// Name of the external permissive test suite.
+        suite: String,
+        /// Expected 64-character lowercase hex SHA-256 digest.
+        expected_hex: String,
+        /// Computed 64-character lowercase hex SHA-256 digest.
+        actual_hex: String,
+    },
+
+    /// Downloaded external corpus archive contained an unlisted or non-permissive license.
+    #[display(
+        "disallowed license '{detected}' for corpus suite '{suite}' (allowed: {allowed_summary})"
+    )]
+    #[from(ignore)]
+    CorpusDisallowedLicense {
+        /// Name of the external test suite.
+        suite: String,
+        /// Detected license identifier or header summary.
+        detected: String,
+        /// Comma-separated list of allowed permissive SPDX identifiers.
+        allowed_summary: String,
+    },
+
+    /// TOML manifest failed to parse or validate.
+    #[display("failed to parse manifest '{}': {message}", path.display())]
+    #[from(ignore)]
+    ManifestParse {
+        /// Path to the TOML manifest file.
+        path: PathBuf,
+        /// Parser error message.
+        message: String,
+    },
+
+    /// JSON document failed to parse or validate.
+    #[display("failed to parse JSON in '{context}': {message}")]
+    #[from(ignore)]
+    JsonParse {
+        /// Context or path of the JSON payload.
+        context: String,
+        /// Parser error message.
+        message: String,
+    },
+
+    /// File, module, struct/enum/trait, function, or function argument lacked required documentation.
+    #[display(
+        "documentation coverage violation in '{}' ({item_kind} '{item_name}'): {missing_element}",
+        file.display()
+    )]
+    #[from(ignore)]
+    DocCoverageViolation {
+        /// Source file missing documentation.
+        file: PathBuf,
+        /// Category of item (`file`, `module`, `struct`, `enum`, `trait`, `function`, `argument`).
+        item_kind: &'static str,
+        /// Identifier of the undocumented item.
+        item_name: String,
+        /// Specific missing doc requirement (e.g., `# Arguments` entry for `param`).
+        missing_element: String,
+    },
+
+    /// Function, line, or branch test coverage fell below 100.00%.
+    #[display(
+        "test coverage violation for metric '{metric}': {percent_bps} bps ({uncovered_count} uncovered)"
+    )]
+    #[from(ignore)]
+    TestCoverageViolation {
+        /// Coverage dimension (`functions`, `lines`, or `branches`).
+        metric: &'static str,
+        /// Coverage expressed in basis points (`10000` == `100.00%`) to avoid float imprecision.
+        percent_bps: u32,
+        /// Exact number of uncovered functions, lines, or branches.
+        uncovered_count: u64,
+    },
+
+    /// Source file contained a forbidden construct (`unwrap`, `panic!`, `Box<dyn Error>`, `#[allow]`).
+    #[display("code hygiene violation in '{}' at line {line}: {construct}", file.display())]
+    #[from(ignore)]
+    CodeHygieneViolation {
+        /// Source file containing the forbidden construct.
+        file: PathBuf,
+        /// 1-based line number of the violation.
+        line: usize,
+        /// Description of the forbidden syntax or attribute.
+        construct: String,
+    },
+
+    /// Deterministic OCaml 5 fuzzer encountered a generation or shrinking invariant error.
+    #[display("fuzz generator error (seed {seed}): {reason}")]
+    #[from(ignore)]
+    FuzzGeneration {
+        /// Deterministic seed associated with the generation run.
+        seed: u64,
+        /// Description of the generation failure.
+        reason: String,
+    },
+
+    /// Requested frontend phase in `olang-fc1` stub is not yet implemented (used for LIT `XFAIL`).
+    #[display("frontend phase '{phase_name}' ({cli_flag}) is not yet implemented")]
+    #[from(ignore)]
+    PhaseNotImplemented {
+        /// Canonical name of the frontend compiler phase.
+        phase_name: &'static str,
+        /// CLI flag that selected the phase.
+        cli_flag: &'static str,
+    },
+
+    /// Invalid or missing command-line arguments supplied to an `olang` CLI tool.
+    #[display("CLI usage error in '{tool}': {message}")]
+    #[from(ignore)]
+    CliUsage {
+        /// Name of the binary or subcommand.
+        tool: &'static str,
+        /// Actionable explanation of the invalid flag or argument.
+        message: String,
+    },
+}
+
+impl OlangError {
+    /// Constructs a contextualized [`OlangError::Io`] from a path and [`std::io::Error`].
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path associated with the failed I/O operation.
+    /// * `source` - Underlying OS error returned by `std::fs` or `std::io`.
+    ///
+    /// # Returns
+    /// A populated [`OlangError::Io`] variant.
+    #[must_use]
+    pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
+        Self::Io {
+            path: path.into(),
+            source,
+        }
+    }
+
+    /// Constructs a contextualized [`OlangError::Utf8`] from a borrowed slice decode error.
+    ///
+    /// # Arguments
+    /// * `context` - Human-readable label identifying the byte slice being decoded.
+    /// * `source` - Underlying [`std::str::Utf8Error`].
+    ///
+    /// # Returns
+    /// A populated [`OlangError::Utf8`] variant.
+    #[must_use]
+    pub fn utf8_slice(context: impl Into<String>, source: std::str::Utf8Error) -> Self {
+        Self::Utf8 {
+            context: context.into(),
+            source: Utf8SourceError::Slice(source),
+        }
+    }
+
+    /// Constructs a contextualized [`OlangError::Utf8`] from an owned byte vector decode error.
+    ///
+    /// # Arguments
+    /// * `context` - Human-readable label identifying the byte vector being decoded.
+    /// * `source` - Underlying [`std::string::FromUtf8Error`].
+    ///
+    /// # Returns
+    /// A populated [`OlangError::Utf8`] variant.
+    #[must_use]
+    pub fn utf8_owned(context: impl Into<String>, source: std::string::FromUtf8Error) -> Self {
+        Self::Utf8 {
+            context: context.into(),
+            source: Utf8SourceError::Owned(source),
+        }
+    }
+}
+
+impl From<Utf8SourceError> for OlangError {
+    /// Converts an uncontextualized [`Utf8SourceError`] into [`OlangError::Utf8`].
+    ///
+    /// # Arguments
+    /// * `source` - Underlying [`Utf8SourceError`] value.
+    ///
+    /// # Returns
+    /// An [`OlangError::Utf8`] with default `"<utf8>"` context.
+    fn from(source: Utf8SourceError) -> Self {
+        Self::Utf8 {
+            context: String::from("<utf8>"),
+            source,
+        }
+    }
+}

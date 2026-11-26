@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-ports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Filesystem, subprocess, and HTTPS archive port traits with OS adapters and deterministic fakes"
+
+[dependencies]
+olang-error.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,27 @@
+<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
+# 06 — OCaml 5 Algebraic Effect Handlers & Fibers
+
+## Effect Declarations and Performing Effects
+
+1. `'a Effect.t` is an extensible GADT (`type _ Effect.t += Op : payload -> res Effect.t`) where each extension constructor has generative runtime identity.
+2. `Effect.perform (op : 'a Effect.t) : 'a` suspends the current fiber up to the nearest enclosing effect handler stack and transfers `(op, k)` to the handler's `effc` clause.
+3. If no enclosing handler matches `op` before reaching the domain's root stack, `Effect.Unhandled` is raised at the `Effect.perform` site.
+
+## Deep and Shallow Handlers
+
+1. `Effect.Deep.match_with f x { retc; exnc; effc }` allocates a fresh child fiber stack, runs `f x` on that fiber, applies `retc` on normal return, `exnc` on uncaught exception, and `effc` when an effect is performed.
+2. Deep continuations `('a, 'b) Effect.Deep.continuation` automatically keep the same handler installed around the resumed fiber upon `Effect.Deep.continue k v`.
+3. `Effect.Deep.try_with f x { effc }` specializes `match_with` with `retc = Fun.id` and `exnc = raise`.
+4. `Effect.Shallow.fiber f` allocates a suspended fiber without running it; `Effect.Shallow.continue_with k v handler` resumes `k` for a single step until the next performed effect or return, requiring an explicit handler on every resumption.
+5. Returning `None` from `effc` forwards (reperforms) the effect to the parent fiber while keeping the current fiber chained onto the captured continuation stack.
+
+## One-Shot Linearity and Discontinue
+
+1. OCaml 5 continuations are strictly **one-shot** (affinely linear: resumable at most once).
+2. Calling `continue`, `continue_with`, `discontinue`, or `discontinue_with_backtrace` a second time on an already-consumed continuation atomically detects consumption and raises `Effect.Continuation_already_resumed`.
+3. `discontinue k exn` resumes the suspended fiber solely to raise `exn` at the suspended `Effect.perform` point, executing any `try ... with` and `Fun.protect ~finally` handlers active inside that fiber stack.
+
+## Fiber Stack Growth and GC Scanning
+
+1. Fiber stacks start small and dynamically grow on stack-overflow checks, preserving frame links to parent fibers.
+2. Minor and major garbage collection trace all live OCaml values across the active fiber stack, parent handler stacks, and any reachable unresumed continuation fibers; unreferenced suspended fibers may be collected without resumption.

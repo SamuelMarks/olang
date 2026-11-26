@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Root Cargo workspace for the olang clean-room OCaml 5.x LLVM/MLIR frontend & test harness.
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/olang-error",
+    "crates/olang-types",
+    "crates/olang-ports",
+    "crates/olang-quality",
+    "crates/olang-mlir",
+    "crates/olang-opt",
+    "crates/olang-fc1",
+    "crates/olang-lit-tools",
+    "crates/olang-oracle",
+    "crates/olang-corpus",
+    "crates/olang-fuzz-gen",
+    "crates/olang-test",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0 WITH LLVM-exception"
+publish = false
+
+[workspace.dependencies]
+derive_more = { version = "2", default-features = false, features = ["std", "display", "error", "from"] }
+melior = "0.29"
+mlir-sys = "230"
+olang-corpus = { path = "crates/olang-corpus", version = "0.1.0" }
+olang-error = { path = "crates/olang-error", version = "0.1.0" }
+olang-fuzz-gen = { path = "crates/olang-fuzz-gen", version = "0.1.0" }
+olang-lit-tools = { path = "crates/olang-lit-tools", version = "0.1.0" }
+olang-mlir = { path = "crates/olang-mlir", version = "0.1.0" }
+olang-oracle = { path = "crates/olang-oracle", version = "0.1.0" }
+olang-ports = { path = "crates/olang-ports", version = "0.1.0" }
+olang-quality = { path = "crates/olang-quality", version = "0.1.0" }
+olang-types = { path = "crates/olang-types", version = "0.1.0" }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+quote = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+syn = { version = "2", features = ["full", "parsing"] }
+toml = "0.8"
+
+[workspace.lints.rust]
+missing_docs = "forbid"
+unsafe_op_in_unsafe_fn = "forbid"
+unused_qualifications = "deny"
+unreachable_pub = "deny"
+
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "forbid"
+private_intra_doc_links = "forbid"
+missing_crate_level_docs = "forbid"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+unwrap_used = "forbid"
+unwrap_in_result = "forbid"
+expect_used = "forbid"
+panic = "forbid"
+panic_in_result_fn = "forbid"
+todo = "forbid"
+unimplemented = "forbid"
+unreachable = "forbid"
+indexing_slicing = "forbid"
+string_slice = "forbid"
+arithmetic_side_effects = "deny"
+missing_docs_in_private_items = "forbid"
+missing_errors_doc = "forbid"
+missing_panics_doc = "forbid"
+missing_safety_doc = "forbid"
+fn_params_excessive_bools = "forbid"
+as_conversions = "forbid"
+cast_possible_truncation = "forbid"
+cast_sign_loss = "forbid"
+cast_possible_wrap = "forbid"
+wildcard_enum_match_arm = "forbid"

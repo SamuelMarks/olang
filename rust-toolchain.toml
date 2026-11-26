@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Pinned Rust toolchain configuration; invoke `cargo +nightly llvm-cov --branch` for branch coverage.
+
+[toolchain]
+channel = "stable"
+components = ["clippy", "rustfmt", "llvm-tools-preview", "rust-docs"]
+profile = "minimal"

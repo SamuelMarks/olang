@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Strongly typed domain primitives for paths, spans, provenance, OCaml 5 ABI, and harness modes.
+//!
+//! All domain boundaries across the `olang` workspace exchange validated types from this crate
+//! rather than raw strings, unchecked integers, or boolean flags.
+
+/// Execution, phase, diagnostic, and concurrency policy enums.
+pub mod modes;
+/// OCaml 5 runtime value tagging, block headers, and polymorphic variant hash primitives.
+pub mod ocaml_abi;
+/// Validated non-empty strings and extension-checked source/sandbox paths.
+pub mod paths;
+/// Cryptographic SHA-256 digests, Git commit revisions, and SPDX license identifiers.
+pub mod provenance;
+/// 1-based line/column numbers and byte-offset source spans.
+pub mod span;

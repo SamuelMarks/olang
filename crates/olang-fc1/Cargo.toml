@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-fc1"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Flang-inspired OCaml 5 frontend phase driver stub (-fc1)"
+
+[dependencies]
+olang-error.workspace = true
+olang-ports.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

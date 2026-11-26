@@ -1,0 +1,533 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Lockfile-driven permissive OCaml 5 corpus manager staging suites into `target/corpus/`.
+//!
+//! Enforces a strict compile-time typestate progression:
+//! [`CorpusEntrySpec::fetch`] -> [`DownloadedArchive<Unverified>`] ->
+//! [`DownloadedArchive::verify_sha256`] -> [`DownloadedArchive<Sha256Verified>`] ->
+//! [`DownloadedArchive::extract_and_verify_spdx`] -> [`AuditedSuite<SpdxVerified>`] ->
+//! [`AuditedSuite::stage_lit_suite`] -> [`StagedSuite`].
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt::Write as _;
+use std::marker::PhantomData;
+use std::path::{Path, PathBuf};
+
+use olang_error::{OlangError, OlangResult};
+use olang_ports::{
+    fs::FsPort,
+    http::{ArchiveUrl, HttpArchivePort},
+    process::{CommandSpec, ProcessPort},
+};
+use olang_types::{
+    modes::TimeoutMillis,
+    paths::NonEmptyText,
+    provenance::{GitCommitRevision, Sha256Digest, SpdxLicenseId},
+};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// Typestate marker for freshly downloaded bytes whose SHA-256 digest has not yet been checked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unverified;
+
+/// Typestate marker proving archive bytes matched the pinned 256-bit SHA-256 digest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sha256Verified;
+
+/// Typestate marker proving extracted `LICENSE*` text matched the permissive SPDX allowlist.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpdxVerified;
+
+/// Raw TOML schema for `corpus/manifest.toml`.
+#[derive(Debug, Deserialize)]
+struct RawManifest {
+    /// Allowed permissive SPDX strings.
+    allowed_spdx: Vec<String>,
+    /// Suite specifications.
+    suite: Vec<RawSuite>,
+}
+
+/// Raw `[[suite]]` table in `corpus/manifest.toml`.
+#[derive(Debug, Deserialize)]
+struct RawSuite {
+    /// Suite short identifier.
+    name: String,
+    /// HTTPS repository base URL.
+    repo: String,
+    /// 40-char Git commit SHA.
+    rev: String,
+    /// 64-char SHA-256 hex digest of `<repo>/archive/<rev>.tar.gz`.
+    sha256: String,
+    /// Expected SPDX license identifier.
+    expected_spdx: String,
+    /// Source globs of interest.
+    include_globs: Vec<String>,
+    /// Descriptive feature tags.
+    tags: Vec<String>,
+}
+
+/// Validated specification of a single pinned external permissive OCaml 5 corpus suite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorpusEntrySpec {
+    /// Suite short name (`"multicoretests"`, `"sandmark"`, etc.).
+    pub name: NonEmptyText,
+    /// Validated `https://` GitHub tarball URL.
+    pub archive_url: ArchiveUrl,
+    /// Pinned 40-character commit revision.
+    pub revision: GitCommitRevision,
+    /// Expected SHA-256 digest of the `.tar.gz` archive.
+    pub expected_sha256: Sha256Digest,
+    /// Expected permissive [`SpdxLicenseId`].
+    pub expected_spdx: SpdxLicenseId,
+    /// Glob patterns selecting `.ml` files within the suite.
+    pub include_globs: Vec<String>,
+    /// Classification tags.
+    pub tags: Vec<String>,
+}
+
+/// Validated `corpus/manifest.toml` lockfile.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CorpusManifest {
+    /// Allowlisted permissive SPDX identifiers.
+    pub allowed_spdx: Vec<SpdxLicenseId>,
+    /// Pinned external corpus suite specifications.
+    pub suites: Vec<CorpusEntrySpec>,
+}
+
+impl CorpusManifest {
+    /// Parses and validates `corpus/manifest.toml` text into strongly typed domain structs.
+    ///
+    /// # Arguments
+    /// * `manifest_path` - Path to `manifest.toml` for error reporting.
+    /// * `toml_text` - Raw UTF-8 TOML text.
+    ///
+    /// # Returns
+    /// Validated [`CorpusManifest`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::ManifestParse`], [`OlangError::InvalidDomainValue`], or [`OlangError::CorpusDisallowedLicense`].
+    pub fn parse_toml(manifest_path: &Path, toml_text: &str) -> OlangResult<Self> {
+        let raw: RawManifest =
+            toml::from_str(toml_text).map_err(|err| OlangError::ManifestParse {
+                path: manifest_path.to_path_buf(),
+                message: err.to_string(),
+            })?;
+
+        let mut allowed_spdx = Vec::with_capacity(raw.allowed_spdx.len());
+        for spdx_str in &raw.allowed_spdx {
+            allowed_spdx.push(SpdxLicenseId::parse_spdx(spdx_str)?);
+        }
+
+        let mut suites = Vec::with_capacity(raw.suite.len());
+        for item in raw.suite {
+            let name = NonEmptyText::new(item.name)?;
+            let revision = GitCommitRevision::parse_hex(&item.rev)?;
+            let url_str = format!(
+                "{}/archive/{}.tar.gz",
+                item.repo.trim_end_matches('/'),
+                revision.to_hex_string()
+            );
+            let archive_url = ArchiveUrl::parse(&url_str)?;
+            let expected_sha256 = Sha256Digest::parse_hex(&item.sha256)?;
+            let expected_spdx = SpdxLicenseId::parse_spdx(&item.expected_spdx)?;
+            if !allowed_spdx.contains(&expected_spdx) {
+                return Err(OlangError::CorpusDisallowedLicense {
+                    suite: name.as_str().to_owned(),
+                    detected: expected_spdx.as_spdx_str().to_owned(),
+                    allowed_summary: format_allowed_list(&allowed_spdx),
+                });
+            }
+            suites.push(CorpusEntrySpec {
+                name,
+                archive_url,
+                revision,
+                expected_sha256,
+                expected_spdx,
+                include_globs: item.include_globs,
+                tags: item.tags,
+            });
+        }
+
+        Ok(Self {
+            allowed_spdx,
+            suites,
+        })
+    }
+}
+
+/// Formats a slice of [`SpdxLicenseId`] values as a comma-separated string.
+///
+/// # Arguments
+/// * `allowed` - Slice of allowlisted SPDX identifiers.
+///
+/// # Returns
+/// Comma-separated SPDX string.
+fn format_allowed_list(allowed: &[SpdxLicenseId]) -> String {
+    allowed
+        .iter()
+        .map(|id| id.as_spdx_str())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// Classifies upstream `LICENSE` / `UNLICENSE` file text into an allowlisted [`SpdxLicenseId`].
+///
+/// # Arguments
+/// * `text` - Full UTF-8 contents of the upstream license file.
+///
+/// # Returns
+/// `Some(SpdxLicenseId)` if unambiguously recognized as a permissive license, or `None` otherwise.
+#[must_use]
+pub fn classify_license_text(text: &str) -> Option<SpdxLicenseId> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("lesser general public license")
+        || lower.contains("gnu general public license")
+        || lower.contains("q public license")
+        || lower.contains("attribution-sharealike")
+    {
+        return None;
+    }
+    if lower.contains("llvm exceptions to the apache 2.0 license") {
+        Some(SpdxLicenseId::Apache2WithLlvmException)
+    } else if lower.contains("apache license") && lower.contains("version 2.0") {
+        Some(SpdxLicenseId::Apache2)
+    } else if lower.contains("free and unencumbered software released into the public domain") {
+        Some(SpdxLicenseId::Unlicense)
+    } else if lower.contains("permission to use, copy, modify, and/or distribute this software") {
+        if lower.contains("without fee is hereby granted") && !lower.contains("copyright notice") {
+            Some(SpdxLicenseId::ZeroBsd)
+        } else {
+            Some(SpdxLicenseId::Isc)
+        }
+    } else if lower.contains("permission is hereby granted, free of charge") {
+        Some(SpdxLicenseId::Mit)
+    } else if lower.contains("redistributions in binary form") {
+        if lower.contains("neither the name") {
+            Some(SpdxLicenseId::Bsd3Clause)
+        } else {
+            Some(SpdxLicenseId::Bsd2Clause)
+        }
+    } else if lower.contains("cc0 1.0 universal") {
+        Some(SpdxLicenseId::Cc0_1_0)
+    } else {
+        None
+    }
+}
+
+/// Downloaded `.tar.gz` payload parameterized by verification typestate (`Unverified` or `Sha256Verified`).
+#[derive(Debug)]
+pub struct DownloadedArchive<'a, State> {
+    /// Borrowed suite specification.
+    spec: &'a CorpusEntrySpec,
+    /// Raw `.tar.gz` bytes.
+    bytes: Vec<u8>,
+    /// Typestate marker.
+    _state: PhantomData<State>,
+}
+
+impl CorpusEntrySpec {
+    /// Downloads the pinned `.tar.gz` archive into an [`Unverified`] typestate container.
+    ///
+    /// # Arguments
+    /// * `http` - [`HttpArchivePort`] implementation.
+    ///
+    /// # Returns
+    /// [`DownloadedArchive<Unverified>`] holding the raw tarball bytes.
+    ///
+    /// # Errors
+    /// Returns an [`OlangError`] if the HTTPS download fails.
+    pub fn fetch<'a>(
+        &'a self,
+        http: &dyn HttpArchivePort,
+    ) -> OlangResult<DownloadedArchive<'a, Unverified>> {
+        let bytes = http.download_bytes(&self.archive_url)?;
+        Ok(DownloadedArchive {
+            spec: self,
+            bytes,
+            _state: PhantomData,
+        })
+    }
+}
+
+impl<'a> DownloadedArchive<'a, Unverified> {
+    /// Computes SHA-256 over the downloaded bytes and transitions to [`Sha256Verified`] on match.
+    ///
+    /// # Returns
+    /// [`DownloadedArchive<Sha256Verified>`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CorpusChecksumMismatch`] if the digest differs from `expected_sha256`.
+    pub fn verify_sha256(self) -> OlangResult<DownloadedArchive<'a, Sha256Verified>> {
+        let hash_arr: [u8; 32] = Sha256::digest(&self.bytes).into();
+        let actual = Sha256Digest::from_bytes(hash_arr);
+        if actual != self.spec.expected_sha256 {
+            return Err(OlangError::CorpusChecksumMismatch {
+                suite: self.spec.name.as_str().to_owned(),
+                expected_hex: self.spec.expected_sha256.to_hex_string(),
+                actual_hex: actual.to_hex_string(),
+            });
+        }
+        Ok(DownloadedArchive {
+            spec: self.spec,
+            bytes: self.bytes,
+            _state: PhantomData,
+        })
+    }
+}
+
+/// Extracted and SPDX-audited external corpus directory parameterized by [`SpdxVerified`].
+#[derive(Debug)]
+pub struct AuditedSuite<'a, State> {
+    /// Borrowed suite specification.
+    spec: &'a CorpusEntrySpec,
+    /// Directory containing extracted upstream files.
+    extracted_dir: PathBuf,
+    /// Count of `.ml` files discovered in the extracted archive.
+    ml_file_count: usize,
+    /// Typestate marker.
+    _state: PhantomData<State>,
+}
+
+/// Summary metadata for a fully staged external corpus suite in `target/corpus/<suite>/`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagedSuite {
+    /// Suite name.
+    pub name: String,
+    /// Staged directory path under `target/corpus/`.
+    pub suite_dir: PathBuf,
+    /// Verified SPDX identifier.
+    pub verified_spdx: SpdxLicenseId,
+    /// Number of `.ml` files discovered in the suite.
+    pub ml_file_count: usize,
+}
+
+impl<'a> DownloadedArchive<'a, Sha256Verified> {
+    /// Extracts the verified tarball and audits its root `LICENSE*`/`UNLICENSE*` file against `allowed`.
+    ///
+    /// # Arguments
+    /// * `corpus_root` - Out-of-tree staging root (`<repo>/target/corpus`).
+    /// * `allowed` - Allowlisted [`SpdxLicenseId`] slice from `manifest.toml`.
+    /// * `fs` - [`FsPort`] implementation.
+    /// * `runner` - [`ProcessPort`] used to invoke `tar -xzf`.
+    ///
+    /// # Returns
+    /// [`AuditedSuite<SpdxVerified>`] on clean license match.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CorpusDisallowedLicense`], [`OlangError::ProcessNonZeroExit`], or [`OlangError::Io`].
+    pub fn extract_and_verify_spdx(
+        self,
+        corpus_root: &Path,
+        allowed: &[SpdxLicenseId],
+        fs: &dyn FsPort,
+        runner: &dyn ProcessPort,
+    ) -> OlangResult<AuditedSuite<'a, SpdxVerified>> {
+        let suite_dir = corpus_root.join(self.spec.name.as_str());
+        let src_dir = suite_dir.join("upstream");
+        fs.create_dir_all(&src_dir)?;
+
+        let tarball_path = suite_dir.join("archive.tar.gz");
+        fs.write_bytes(&tarball_path, &self.bytes)?;
+
+        let tar_spec = CommandSpec {
+            binary: PathBuf::from("/usr/bin/tar"),
+            args: vec![
+                OsString::from("-xzf"),
+                tarball_path.into_os_string(),
+                OsString::from("-C"),
+                src_dir.clone().into_os_string(),
+                OsString::from("--strip-components=1"),
+            ],
+            working_dir: None,
+            env: BTreeMap::new(),
+            timeout: TimeoutMillis::THIRTY_SECONDS,
+        };
+        let tar_out = runner.run_command(&tar_spec)?;
+        if !tar_out.exit_code.is_success() {
+            return Err(OlangError::ProcessNonZeroExit {
+                binary: PathBuf::from("/usr/bin/tar"),
+                exit_code: tar_out.exit_code.raw_code(),
+                stderr: tar_out.stderr_utf8()?,
+            });
+        }
+
+        let extracted_files = fs.list_files_recursive(&src_dir)?;
+        let license_path = extracted_files
+            .iter()
+            .find(|p| {
+                p.parent() == Some(src_dir.as_path())
+                    && p.file_name().and_then(|n| n.to_str()).is_some_and(|name| {
+                        let up = name.to_ascii_uppercase();
+                        up.starts_with("LICENSE")
+                            || up.starts_with("UNLICENSE")
+                            || up.starts_with("COPYING")
+                    })
+            })
+            .ok_or_else(|| OlangError::CorpusDisallowedLicense {
+                suite: self.spec.name.as_str().to_owned(),
+                detected: String::from("<missing LICENSE file>"),
+                allowed_summary: format_allowed_list(allowed),
+            })?;
+
+        let license_text = fs.read_to_string(license_path)?;
+        let Some(detected) = classify_license_text(&license_text) else {
+            let _ = fs.remove_dir_all(&suite_dir);
+            return Err(OlangError::CorpusDisallowedLicense {
+                suite: self.spec.name.as_str().to_owned(),
+                detected: String::from("<unrecognized or copyleft license>"),
+                allowed_summary: format_allowed_list(allowed),
+            });
+        };
+
+        if !allowed.contains(&detected) || detected != self.spec.expected_spdx {
+            let _ = fs.remove_dir_all(&suite_dir);
+            return Err(OlangError::CorpusDisallowedLicense {
+                suite: self.spec.name.as_str().to_owned(),
+                detected: detected.as_spdx_str().to_owned(),
+                allowed_summary: format_allowed_list(allowed),
+            });
+        }
+
+        let ml_file_count = extracted_files
+            .iter()
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ml"))
+            .count();
+
+        Ok(AuditedSuite {
+            spec: self.spec,
+            extracted_dir: suite_dir,
+            ml_file_count,
+            _state: PhantomData,
+        })
+    }
+}
+
+impl AuditedSuite<'_, SpdxVerified> {
+    /// Writes `PROVENANCE.txt`, a LIT verification `.corptest` file, and root `target/corpus/lit.cfg.py`.
+    ///
+    /// # Arguments
+    /// * `corpus_root` - Out-of-tree staging root (`<repo>/target/corpus`).
+    /// * `olang_test_bin` - Path to `olang-test` embedded into `target/corpus/lit.cfg.py`.
+    /// * `fs` - [`FsPort`] implementation.
+    ///
+    /// # Returns
+    /// Completed [`StagedSuite`] metadata.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] if writing provenance or LIT config files fails.
+    pub fn stage_lit_suite(
+        self,
+        corpus_root: &Path,
+        olang_test_bin: &Path,
+        fs: &dyn FsPort,
+    ) -> OlangResult<StagedSuite> {
+        let mut prov = String::new();
+        let _ = writeln!(prov, "suite={}", self.spec.name.as_str());
+        let _ = writeln!(prov, "rev={}", self.spec.revision.to_hex_string());
+        let _ = writeln!(prov, "sha256={}", self.spec.expected_sha256.to_hex_string());
+        let _ = writeln!(prov, "spdx={}", self.spec.expected_spdx.as_spdx_str());
+        let _ = writeln!(prov, "ml_files={}", self.ml_file_count);
+        fs.write_bytes(&self.extracted_dir.join("PROVENANCE.txt"), prov.as_bytes())?;
+
+        let mut lit_test = String::new();
+        let _ = writeln!(
+            lit_test,
+            "# RUN: %olang_test corpus verify --corpus-root %corpus_root --suite {}",
+            self.spec.name.as_str()
+        );
+        fs.write_bytes(
+            &self.extracted_dir.join("verify_provenance.corptest"),
+            lit_test.as_bytes(),
+        )?;
+
+        let mut lit_cfg = String::new();
+        let _ = writeln!(
+            lit_cfg,
+            r#""""Generated llvm-lit config for staged permissive corpora.""""#
+        );
+        let _ = writeln!(lit_cfg, "import lit.formats");
+        let _ = writeln!(lit_cfg, r#"config.name = "olang-corpus""#);
+        let _ = writeln!(lit_cfg, "config.test_format = lit.formats.ShTest(False)");
+        let _ = writeln!(lit_cfg, r#"config.suffixes = [".corptest"]"#);
+        let _ = writeln!(lit_cfg, r#"config.excludes = ["upstream"]"#);
+        let _ = writeln!(lit_cfg, r#"config.test_source_root = r"{}""#, corpus_root.display());
+        let _ = writeln!(
+            lit_cfg,
+            r#"config.test_exec_root = r"{}""#,
+            corpus_root.join("lit_exec").display()
+        );
+        let _ = writeln!(
+            lit_cfg,
+            r#"config.substitutions.append(("%olang_test", r"{}"))"#,
+            olang_test_bin.display()
+        );
+        let _ = writeln!(
+            lit_cfg,
+            r#"config.substitutions.append(("%corpus_root", r"{}"))"#,
+            corpus_root.display()
+        );
+        fs.write_bytes(&corpus_root.join("lit.cfg.py"), lit_cfg.as_bytes())?;
+
+        Ok(StagedSuite {
+            name: self.spec.name.as_str().to_owned(),
+            suite_dir: self.extracted_dir,
+            verified_spdx: self.spec.expected_spdx,
+            ml_file_count: self.ml_file_count,
+        })
+    }
+}
+
+/// Verifies an already-staged suite's `PROVENANCE.txt` against `manifest.toml` expectations.
+///
+/// # Arguments
+/// * `manifest` - Parsed [`CorpusManifest`].
+/// * `corpus_root` - Path to `target/corpus`.
+/// * `suite_filter` - Optional single suite name (`--suite <name>`).
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Number of staged suites verified.
+///
+/// # Errors
+/// Returns [`OlangError::ProvenanceViolation`] or [`OlangError::Io`] if provenance is missing or mismatched.
+pub fn verify_staged_corpora(
+    manifest: &CorpusManifest,
+    corpus_root: &Path,
+    suite_filter: Option<&str>,
+    fs: &dyn FsPort,
+) -> OlangResult<usize> {
+    let mut verified: usize = 0;
+    for spec in &manifest.suites {
+        if let Some(target) = suite_filter
+            && spec.name.as_str() != target
+        {
+            continue;
+        }
+        let prov_path = corpus_root.join(spec.name.as_str()).join("PROVENANCE.txt");
+        let content =
+            fs.read_to_string(&prov_path)
+                .map_err(|_| OlangError::ProvenanceViolation {
+                    path: prov_path.clone(),
+                    reason: format!("staged provenance missing for suite '{}'", spec.name.as_str()),
+                })?;
+        let expected_sha_line = format!("sha256={}", spec.expected_sha256.to_hex_string());
+        let expected_spdx_line = format!("spdx={}", spec.expected_spdx.as_spdx_str());
+        if !content.lines().any(|l| l == expected_sha_line)
+            || !content.lines().any(|l| l == expected_spdx_line)
+        {
+            return Err(OlangError::ProvenanceViolation {
+                path: prov_path,
+                reason: String::from("staged PROVENANCE.txt did not match manifest lockfile"),
+            });
+        }
+        verified = verified.saturating_add(1);
+    }
+    if verified == 0 {
+        return Err(OlangError::CliUsage {
+            tool: "corpus verify",
+            message: String::from("no matching suite found in manifest"),
+        });
+    }
+    Ok(verified)
+}

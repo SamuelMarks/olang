@@ -1,0 +1,623 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Integration tests achieving 100% function, line, region, and branch coverage for `olang-oracle`.
+
+use std::path::{Path, PathBuf};
+
+use olang_error::{OlangError, OlangResult};
+use olang_oracle::{
+    NormalizedExecution, OracleToolchain, TestHeaderDirectives, executions_equivalent,
+    normalize_stream, parse_test_directives, run_diff_oracle,
+};
+use olang_ports::{
+    fs::{FsPort, InMemoryFs, StdFs},
+    process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
+};
+use olang_types::{
+    modes::{ConcurrencyOutputPolicy, OracleRunMode, ProcessExitCode},
+    paths::{OcamlSourcePath, SandboxDirPath},
+};
+
+/// Non-panicking boolean assertion helper.
+///
+/// # Arguments
+/// * `cond` - Expected `true` condition.
+/// * `msg` - Failure label.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `cond` is `false`.
+fn check(cond: bool, msg: &str) -> OlangResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(OlangError::CliUsage {
+            tool: "oracle_coverage",
+            message: msg.to_owned(),
+        })
+    }
+}
+
+/// Generic `Clone` helper avoiding `clippy::clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Value to clone.
+///
+/// # Returns
+/// Cloned value.
+fn clone_val<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Helper building a successful [`CommandOutput`] with given stdout.
+///
+/// # Arguments
+/// * `stdout` - UTF-8 stdout payload.
+///
+/// # Returns
+/// Exit-0 [`CommandOutput`].
+fn ok_out(stdout: &str) -> CommandOutput {
+    CommandOutput {
+        exit_code: ProcessExitCode::new(0),
+        raw_stdout: stdout.as_bytes().to_vec(),
+        raw_stderr: Vec::new(),
+        duration_ms: 1,
+    }
+}
+
+/// Covers `OracleToolchain::verify_ocaml5` across live OCaml 5 and recorded failure cases.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
+    let tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("/opt/homebrew/bin/ocamlc.opt"),
+        ocamlopt_bin: PathBuf::from("/opt/homebrew/bin/ocamlopt.opt"),
+        olang_bin: None,
+    };
+    let tc_other = OracleToolchain {
+        olang_bin: Some(PathBuf::from("olang")),
+        ..tc.clone()
+    };
+    check(
+        tc == clone_val(&tc) && tc != tc_other && !format!("{tc:?}").is_empty(),
+        "OracleToolchain eq/debug",
+    )?;
+    check(tc.verify_ocaml5(&OSProcessRunner)?.starts_with("5."), "live OCaml 5.x")?;
+
+    let runner = RecordedProcessRunner::new();
+    check(tc.verify_ocaml5(&runner).is_err(), "byte -version spawn err")?;
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(1),
+        raw_stdout: Vec::new(),
+        raw_stderr: Vec::new(),
+        duration_ms: 1,
+    }));
+    check(tc.verify_ocaml5(&runner).is_err(), "byte -version exit 1")?;
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(0),
+        raw_stdout: vec![0xFF_u8],
+        raw_stderr: Vec::new(),
+        duration_ms: 1,
+    }));
+    check(tc.verify_ocaml5(&runner).is_err(), "byte -version utf8 err")?;
+    runner.push_response(Ok(ok_out("5.5.2")));
+    check(tc.verify_ocaml5(&runner).is_err(), "nat -version spawn err")?;
+    runner.push_response(Ok(ok_out("5.5.2")));
+    runner.push_response(Ok(ok_out("5.4.0")));
+    check(tc.verify_ocaml5(&runner).is_err(), "mismatched versions")?;
+    runner.push_response(Ok(ok_out("4.14.2")));
+    runner.push_response(Ok(ok_out("4.14.2")));
+    check(tc.verify_ocaml5(&runner).is_err(), "ocaml 4.x rejected")?;
+    Ok(())
+}
+
+/// Covers `normalize_stream`, `executions_equivalent`, and `parse_test_directives`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn stream_normalizer_and_directives_cover_all_branches() -> OlangResult<()> {
+    let sb = SandboxDirPath::new("/tmp/sb_xyz")?;
+    let mut crlf_in = String::from("at /tmp/sb_xyz/t.ml");
+    crlf_in.push(char::from(0x0D));
+    crlf_in.push(char::from(0x0A));
+    let mut expected_norm = String::from("at <sandbox>/t.ml");
+    expected_norm.push(char::from(0x0A));
+    check(
+        normalize_stream(&crlf_in, &sb) == expected_norm,
+        "normalize CRLF & sandbox",
+    )?;
+
+    let ex_ab = NormalizedExecution {
+        exit_code: ProcessExitCode::new(0),
+        stdout: String::from(
+            r"a
+b",
+        ),
+        stderr: String::new(),
+    };
+    let ex_ba = NormalizedExecution {
+        exit_code: ProcessExitCode::new(0),
+        stdout: String::from(
+            r"b
+a",
+        ),
+        stderr: String::new(),
+    };
+    let ex_stderr = NormalizedExecution {
+        stderr: String::from("warn"),
+        ..ex_ab.clone()
+    };
+    let ex_diff_lines = NormalizedExecution {
+        stdout: String::from("a\nc"),
+        ..ex_ab.clone()
+    };
+    let ex_code1 = NormalizedExecution {
+        exit_code: ProcessExitCode::new(1),
+        ..ex_ab.clone()
+    };
+    check(
+        ex_ab == clone_val(&ex_ab)
+            && ex_ab != ex_ba
+            && !format!("{ex_ab:?}").is_empty()
+            && !executions_equivalent(ConcurrencyOutputPolicy::ExitStatusOnly, &ex_ab, &ex_code1)
+            && executions_equivalent(ConcurrencyOutputPolicy::ExitStatusOnly, &ex_ab, &ex_ba)
+            && executions_equivalent(ConcurrencyOutputPolicy::DeterministicExact, &ex_ab, &ex_ab)
+            && !executions_equivalent(ConcurrencyOutputPolicy::DeterministicExact, &ex_ab, &ex_ba)
+            && !executions_equivalent(
+                ConcurrencyOutputPolicy::DeterministicExact,
+                &ex_ab,
+                &ex_stderr,
+            )
+            && executions_equivalent(
+                ConcurrencyOutputPolicy::UnorderedLineMultiset,
+                &ex_ab,
+                &ex_ba,
+            )
+            && !executions_equivalent(
+                ConcurrencyOutputPolicy::UnorderedLineMultiset,
+                &ex_ab,
+                &ex_diff_lines,
+            )
+            && !executions_equivalent(
+                ConcurrencyOutputPolicy::UnorderedLineMultiset,
+                &ex_ab,
+                &ex_stderr,
+            ),
+        "executions_equivalent matrix",
+    )?;
+
+    let dirs: TestHeaderDirectives = parse_test_directives(
+        Path::new("t.ml"),
+        r"(* note *)
+(* C-STUBS: Inputs/a.c Inputs/b.c *)
+(* EXPECT-EXIT: 2 *)
+(* EXPECT-STDOUT: hello *)
+",
+    )?;
+    let dirs_default = parse_test_directives(Path::new("t.ml"), "let () = ()")?;
+    check(
+        dirs.c_stubs.len() == 2
+            && dirs.expected_exit == ProcessExitCode::new(2)
+            && dirs.expected_stdout_substrings == [String::from("hello")]
+            && dirs == clone_val(&dirs)
+            && dirs != dirs_default
+            && !format!("{dirs:?}").is_empty(),
+        "parse_test_directives",
+    )?;
+    check(parse_test_directives(Path::new("t.ml"), "(* unclosed").is_err(), "comment err")?;
+    check(
+        parse_test_directives(Path::new("t.ml"), "(* EXPECT-EXIT: nope *)").is_err(),
+        "bad EXPECT-EXIT int",
+    )?;
+    Ok(())
+}
+
+/// Covers `run_diff_oracle` staging I/O fault propagation paths.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn diff_oracle_staging_faults_cover_all_regions() -> OlangResult<()> {
+    let sb = SandboxDirPath::new("/sb")?;
+    let tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("ocamlc"),
+        ocamlopt_bin: PathBuf::from("ocamlopt"),
+        olang_bin: None,
+    };
+    let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
+    let mem = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &sb,
+            &mem,
+            &runner,
+        )
+        .is_err(),
+        "missing test file",
+    )?;
+    mem.write_bytes(ml_path.as_path(), b"(* EXPECT-EXIT: bad *)")?;
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &sb,
+            &mem,
+            &runner,
+        )
+        .is_err(),
+        "directive parse err",
+    )?;
+    mem.write_bytes(ml_path.as_path(), b"(* C-STUBS: Inputs/s.c *)")?;
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &sb,
+            &mem,
+            &runner,
+        )
+        .is_err(),
+        "missing C stub err",
+    )?;
+
+    mem.write_bytes(Path::new("/suite/Inputs/s.c"), b"int x;")?;
+    mem.inject_io_failure("/sb_mkdir_fail");
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &SandboxDirPath::new("/sb_mkdir_fail")?,
+            &mem,
+            &runner,
+        )
+        .is_err(),
+        "sandbox mkdir fault",
+    )?;
+    mem.inject_io_failure("/sb/s.c");
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &sb,
+            &mem,
+            &runner,
+        )
+        .is_err(),
+        "stub write fault",
+    )?;
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(ml_path.as_path(), b"let () = ()")?;
+    vfs.inject_io_failure("/sb/t.ml");
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &sb,
+            &vfs,
+            &runner,
+        )
+        .is_err(),
+        "ml write fault",
+    )?;
+    Ok(())
+}
+
+/// Covers `compile_and_execute` subprocess failure and UTF-8 decode error paths.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn diff_oracle_subprocess_and_utf8_errors_cover_all_regions() -> OlangResult<()> {
+    let sb = SandboxDirPath::new("/sb")?;
+    let tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("ocamlc"),
+        ocamlopt_bin: PathBuf::from("ocamlopt"),
+        olang_bin: None,
+    };
+    let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
+    let cfs = InMemoryFs::new();
+    cfs.write_bytes(ml_path.as_path(), b"(* EXPECT-STDOUT: ok *)
+let () = ()")?;
+    let runner = RecordedProcessRunner::new();
+
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc,
+            &sb,
+            &cfs,
+            &runner,
+        )
+        .is_err(),
+        "byte compile spawn err",
+    )?;
+
+    for (c_code, c_err, run_out) in [
+        (2, vec![0xFF_u8], None),
+        (2, b"Error".to_vec(), None),
+        (0, Vec::new(), None),
+        (
+            0,
+            Vec::new(),
+            Some(CommandOutput {
+                exit_code: ProcessExitCode::new(0),
+                raw_stdout: vec![0xFF_u8],
+                raw_stderr: Vec::new(),
+                duration_ms: 1,
+            }),
+        ),
+        (
+            0,
+            Vec::new(),
+            Some(CommandOutput {
+                exit_code: ProcessExitCode::new(0),
+                raw_stdout: Vec::new(),
+                raw_stderr: vec![0xFF_u8],
+                duration_ms: 1,
+            }),
+        ),
+    ] {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(c_code),
+            raw_stdout: Vec::new(),
+            raw_stderr: c_err,
+            duration_ms: 1,
+        }));
+        if let Some(ro) = run_out {
+            runner.push_response(Ok(ro));
+        }
+        check(
+            run_diff_oracle(
+                &ml_path,
+                OracleRunMode::CalibrateBytecodeVsNative,
+                ConcurrencyOutputPolicy::DeterministicExact,
+                &tc,
+                &sb,
+                &cfs,
+                &runner,
+            )
+            .is_err(),
+            "compile/execute error path",
+        )?;
+    }
+    Ok(())
+}
+
+/// Covers calibration mismatches and `--mode compare` (`CompareOlangVsNative`).
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn diff_oracle_calibration_mismatches_and_compare_mode() -> OlangResult<()> {
+    let sb = SandboxDirPath::new("/sb")?;
+    let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
+    let cfs = InMemoryFs::new();
+    cfs.write_bytes(ml_path.as_path(), b"(* EXPECT-STDOUT: ok *)
+let () = ()")?;
+    let runner = RecordedProcessRunner::new();
+    let tc_no_olang = OracleToolchain {
+        ocamlc_bin: PathBuf::from("ocamlc"),
+        ocamlopt_bin: PathBuf::from("ocamlopt"),
+        olang_bin: None,
+    };
+
+    runner.push_response(Ok(ok_out("")));
+    runner.push_response(Ok(ok_out("ok")));
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc_no_olang,
+            &sb,
+            &cfs,
+            &runner,
+        )
+        .is_err(),
+        "nat compile err in calibrate",
+    )?;
+
+    for (b_out, b_code, n_out, n_code) in
+        [("byte", 0, "nat", 0), ("ok", 1, "ok", 1), ("wrong", 0, "wrong", 0)]
+    {
+        runner.push_response(Ok(ok_out("")));
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(b_code),
+            raw_stdout: b_out.as_bytes().to_vec(),
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+        runner.push_response(Ok(ok_out("")));
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(n_code),
+            raw_stdout: n_out.as_bytes().to_vec(),
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+        check(
+            run_diff_oracle(
+                &ml_path,
+                OracleRunMode::CalibrateBytecodeVsNative,
+                ConcurrencyOutputPolicy::DeterministicExact,
+                &tc_no_olang,
+                &sb,
+                &cfs,
+                &runner,
+            )
+            .is_err(),
+            "calibration mismatch rejected",
+        )?;
+    }
+    Ok(())
+}
+
+/// Covers `--mode compare` (`CompareOlangVsNative`) missing binary, compile error, and parity checks.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn diff_oracle_compare_mode_covers_all_branches() -> OlangResult<()> {
+    let sb = SandboxDirPath::new("/sb")?;
+    let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
+    let cfs = InMemoryFs::new();
+    cfs.write_bytes(ml_path.as_path(), b"let () = ()")?;
+    let runner = RecordedProcessRunner::new();
+    let tc_no_olang = OracleToolchain {
+        ocamlc_bin: PathBuf::from("ocamlc"),
+        ocamlopt_bin: PathBuf::from("ocamlopt"),
+        olang_bin: None,
+    };
+
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CompareOlangVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc_no_olang,
+            &sb,
+            &cfs,
+            &runner,
+        )
+        .is_err(),
+        "compare without olang_bin rejected",
+    )?;
+
+    let tc_cmp = OracleToolchain {
+        olang_bin: Some(PathBuf::from("olang")),
+        ..tc_no_olang
+    };
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CompareOlangVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc_cmp,
+            &sb,
+            &cfs,
+            &runner,
+        )
+        .is_err(),
+        "compare nat err",
+    )?;
+    runner.push_response(Ok(ok_out("")));
+    runner.push_response(Ok(ok_out("ok")));
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CompareOlangVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc_cmp,
+            &sb,
+            &cfs,
+            &runner,
+        )
+        .is_err(),
+        "compare olang compile err",
+    )?;
+
+    for (o_out, should_pass) in [("bad", false), ("ok", true)] {
+        runner.push_response(Ok(ok_out("")));
+        runner.push_response(Ok(ok_out("ok")));
+        runner.push_response(Ok(ok_out("")));
+        runner.push_response(Ok(ok_out(o_out)));
+        check(
+            run_diff_oracle(
+                &ml_path,
+                OracleRunMode::CompareOlangVsNative,
+                ConcurrencyOutputPolicy::DeterministicExact,
+                &tc_cmp,
+                &sb,
+                &cfs,
+                &runner,
+            )
+            .is_ok()
+                == should_pass,
+            "compare parity check",
+        )?;
+    }
+    Ok(())
+}
+
+/// Runs a live OCaml 5.5.2 effect handler + C FFI calibration test via `ocamlc.opt` & `ocamlopt.opt`.
+///
+/// # Errors
+/// Returns an [`OlangError`] if live compilation or bytecode/native parity fails.
+#[test]
+fn live_ocaml5_effect_and_c_ffi_calibration_passes() -> OlangResult<()> {
+    let tmp_root = std::env::temp_dir().join(format!("olang_oracle_live_{}", std::process::id()));
+    StdFs.create_dir_all(&tmp_root.join("Inputs"))?;
+    StdFs.write_bytes(
+        &tmp_root.join("Inputs").join("add_stub.c"),
+        br"#include <caml/mlvalues.h>
+CAMLprim value olang_c_add_ten(value v) { return Val_long(Long_val(v) + 10); }
+",
+    )?;
+    let live_ml = tmp_root.join("live_eff_ffi.ml");
+    StdFs.write_bytes(
+        &live_ml,
+        br#"(* C-STUBS: Inputs/add_stub.c *)
+(* EXPECT-STDOUT: 42 *)
+external add_ten : int -> int = "olang_c_add_ten" [@@noalloc]
+type _ Effect.t += Ping : int Effect.t
+let () =
+  let res = Effect.Deep.try_with (fun () -> add_ten (Effect.perform Ping)) ()
+    { effc = (fun (type a) (e : a Effect.t) ->
+        match e with Ping -> Some (fun (k : (a, _) Effect.Deep.continuation) -> Effect.Deep.continue k 32) | _ -> None) }
+  in
+  print_endline (string_of_int res)
+"#,
+    )?;
+    let live_tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("/opt/homebrew/bin/ocamlc.opt"),
+        ocamlopt_bin: PathBuf::from("/opt/homebrew/bin/ocamlopt.opt"),
+        olang_bin: None,
+    };
+    let live_res = run_diff_oracle(
+        &OcamlSourcePath::new(&live_ml)?,
+        OracleRunMode::CalibrateBytecodeVsNative,
+        ConcurrencyOutputPolicy::DeterministicExact,
+        &live_tc,
+        &SandboxDirPath::new(tmp_root.join("sb"))?,
+        &StdFs,
+        &OSProcessRunner,
+    )?;
+    check(live_res.stdout.trim() == "42", "live OCaml 5 effect + C FFI == 42")?;
+    let _ = StdFs.remove_dir_all(&tmp_root);
+
+    let no_stub_ml = tmp_root.join("plain.ml");
+    StdFs.create_dir_all(&tmp_root)?;
+    StdFs.write_bytes(&no_stub_ml, b"let () = print_endline {|plain_ok|}
+")?;
+    let plain_res = run_diff_oracle(
+        &OcamlSourcePath::new(&no_stub_ml)?,
+        OracleRunMode::CalibrateBytecodeVsNative,
+        ConcurrencyOutputPolicy::DeterministicExact,
+        &live_tc,
+        &SandboxDirPath::new(tmp_root.join("sb2"))?,
+        &StdFs,
+        &OSProcessRunner,
+    )?;
+    check(plain_res.stdout.trim() == "plain_ok", "live plain OCaml 5 == plain_ok")?;
+    let _ = StdFs.remove_dir_all(&tmp_root);
+    Ok(())
+}

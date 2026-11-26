@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+/target/
+*.profraw
+*.profdata
+/tests/lit.site.cfg.py
+.DS_Store

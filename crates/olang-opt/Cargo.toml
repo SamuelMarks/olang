@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-opt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "MLIR optimizer, IRDL roundtrip printer, and diagnostic verifier for hloml and oml"
+
+[dependencies]
+olang-error.workspace = true
+olang-mlir.workspace = true
+olang-ports.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

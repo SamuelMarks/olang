@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-test"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Unified Flang-style LIT, differential oracle, corpus, fuzzer, audit, and matrix CLI for olang"
+
+[[bin]]
+name = "olang-test"
+path = "src/main.rs"
+
+[dependencies]
+olang-corpus.workspace = true
+olang-error.workspace = true
+olang-fuzz-gen.workspace = true
+olang-lit-tools.workspace = true
+olang-oracle.workspace = true
+olang-ports.workspace = true
+olang-quality.workspace = true
+olang-types.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+sha2.workspace = true
+
+[lints]
+workspace = true

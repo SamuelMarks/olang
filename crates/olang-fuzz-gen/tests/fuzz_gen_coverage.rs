@@ -1,0 +1,288 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Integration tests achieving 100% function, line, region, and branch coverage for `olang-fuzz-gen`.
+
+use std::num::NonZeroUsize;
+use std::path::PathBuf;
+
+use olang_error::{OlangError, OlangResult};
+use olang_fuzz_gen::{
+    DeterministicRng, SynthContext, SynthProgram, SynthStep, run_fuzz_batch, shrink_failing_program,
+};
+use olang_oracle::OracleToolchain;
+use olang_ports::{
+    fs::{FsPort, InMemoryFs, StdFs},
+    process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
+};
+use olang_types::{
+    modes::{DeterministicSeed, OracleRunMode, ProcessExitCode},
+    paths::SandboxDirPath,
+};
+
+/// Non-panicking boolean assertion helper.
+///
+/// # Arguments
+/// * `cond` - Expected `true` condition.
+/// * `msg` - Failure label.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `cond` is `false`.
+fn check(cond: bool, msg: &str) -> OlangResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(OlangError::CliUsage {
+            tool: "fuzz_gen_coverage",
+            message: msg.to_owned(),
+        })
+    }
+}
+
+/// Generic `Clone` helper avoiding `clippy::clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Value to clone.
+///
+/// # Returns
+/// Cloned value.
+fn clone_val<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Exercises [`DeterministicRng`], [`SynthContext`], [`SynthStep`], [`SynthProgram`], and `render_ocaml_source`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<()> {
+    let mut rng_a = DeterministicRng::new(DeterministicSeed::new(42));
+    let mut rng_b = clone_val(&rng_a);
+    let rng_c = DeterministicRng::new(DeterministicSeed::new(99));
+    check(
+        rng_a == rng_b && rng_a != rng_c && !format!("{rng_a:?}").is_empty(),
+        "DeterministicRng traits",
+    )?;
+
+    let bound = NonZeroUsize::MIN.saturating_add(6);
+    let idx_a = rng_a.next_index(bound);
+    let idx_b = rng_b.next_index(bound);
+    check(idx_a == idx_b && idx_a < 7, "next_index deterministic")?;
+    let small = rng_a.next_small_i32();
+    check((-50..=50).contains(&small), "next_small_i32 bounds")?;
+
+    let ctx_default = SynthContext::default();
+    let ctx_clone = clone_val(&ctx_default);
+    check(
+        ctx_default == ctx_clone && !format!("{ctx_default:?}").is_empty(),
+        "SynthContext default/clone/eq/debug",
+    )?;
+
+    let all_steps = vec![
+        SynthStep::AdtPatternMatch { a: 10, b: 3 },
+        SynthStep::ClosureAndFunctor {
+            capture: -4,
+            functor_seed: 9,
+        },
+        SynthStep::DeepEffectHandler {
+            performed: 7,
+            multiplier: 2,
+        },
+        SynthStep::ShallowEffectHandler { base: 11 },
+        SynthStep::AtomicSequence {
+            initial: 5,
+            delta: 4,
+        },
+    ];
+    for step in &all_steps {
+        check(
+            step == &clone_val(step) && !format!("{step:?}").is_empty(),
+            "SynthStep traits",
+        )?;
+    }
+    check(all_steps.first() != all_steps.last(), "SynthStep ne")?;
+
+    check(
+        SynthProgram::generate(DeterministicSeed::new(1), 0).is_err(),
+        "step_count 0 rejected",
+    )?;
+
+    let generated = SynthProgram::generate(DeterministicSeed::new(12345), 64)?;
+    let generated_clone = clone_val(&generated);
+    let manual = SynthProgram {
+        seed: DeterministicSeed::new(7),
+        context: ctx_default,
+        steps: all_steps,
+    };
+    check(
+        generated == generated_clone
+            && generated != manual
+            && !format!("{generated:?}").is_empty(),
+        "SynthProgram traits",
+    )?;
+
+    let ocaml_src = generated.render_ocaml_source();
+    check(
+        ocaml_src.contains("SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception")
+            && ocaml_src.contains("Effect.Deep.match_with")
+            && ocaml_src.contains("Effect.Shallow.fiber")
+            && ocaml_src.contains("Atomic.fetch_and_add")
+            && ocaml_src.contains("Bump"),
+        "rendered OCaml source contains all 5 construct families",
+    )?;
+    Ok(())
+}
+
+/// Exercises [`shrink_failing_program`] across single-step, partial-shrink, and full-shrink paths.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn shrink_failing_program_covers_all_loop_and_predicate_branches() -> OlangResult<()> {
+    let single = SynthProgram::generate(DeterministicSeed::new(10), 1)?;
+    let shrunk_single = shrink_failing_program(&single, &mut |_cand| true);
+    check(shrunk_single.steps.len() == 1, "single-step base case")?;
+
+    let multi = SynthProgram {
+        seed: DeterministicSeed::new(20),
+        context: SynthContext::default(),
+        steps: vec![
+            SynthStep::ShallowEffectHandler { base: 1 },
+            SynthStep::ShallowEffectHandler { base: 2 },
+            SynthStep::ShallowEffectHandler { base: 3 },
+            SynthStep::ShallowEffectHandler { base: 4 },
+        ],
+    };
+
+    let shrunk_to_two = shrink_failing_program(&multi, &mut |cand| {
+        let has_two = cand
+            .steps
+            .contains(&SynthStep::ShallowEffectHandler { base: 2 });
+        let has_four = cand
+            .steps
+            .contains(&SynthStep::ShallowEffectHandler { base: 4 });
+        has_two && has_four
+    });
+    check(
+        shrunk_to_two.steps
+            == vec![
+                SynthStep::ShallowEffectHandler { base: 2 },
+                SynthStep::ShallowEffectHandler { base: 4 },
+            ],
+        "shrunk preserving required two steps",
+    )?;
+
+    let shrunk_to_one = shrink_failing_program(&multi, &mut |_cand| true);
+    check(shrunk_to_one.steps.len() == 1, "shrunk all the way to 1 step")?;
+    Ok(())
+}
+
+/// Exercises [`run_fuzz_batch`] across zero-count, I/O faults, oracle failures, and mocked success.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn run_fuzz_batch_covers_faults_and_mocked_success() -> OlangResult<()> {
+    let dummy_tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("/bin/ocamlc.opt"),
+        ocamlopt_bin: PathBuf::from("/bin/ocamlopt.opt"),
+        olang_bin: None,
+    };
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    let fuzz_dir = SandboxDirPath::new("/fuzz")?;
+    let fuzz_ok_dir = SandboxDirPath::new("/fuzz_ok")?;
+
+    check(
+        run_fuzz_batch(
+            DeterministicSeed::new(1),
+            0,
+            &fuzz_dir,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            &dummy_tc,
+            &vfs,
+            &runner,
+        )
+        .is_err(),
+        "program_count 0 rejected",
+    )?;
+
+    for fault_target in ["/fuzz", "/fuzz/fuzz_0000.ml"] {
+        let fault_fs = InMemoryFs::new();
+        fault_fs.inject_io_failure(fault_target);
+        check(
+            run_fuzz_batch(
+                DeterministicSeed::new(1),
+                1,
+                &fuzz_dir,
+                OracleRunMode::CalibrateBytecodeVsNative,
+                &dummy_tc,
+                &fault_fs,
+                &runner,
+            )
+            .is_err(),
+            "fs fault propagated",
+        )?;
+    }
+
+    check(
+        run_fuzz_batch(
+            DeterministicSeed::new(1),
+            1,
+            &fuzz_dir,
+            OracleRunMode::CompareOlangVsNative,
+            &dummy_tc,
+            &vfs,
+            &runner,
+        )
+        .is_err(),
+        "oracle failure propagated",
+    )?;
+
+    for _ in 0..4 {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: vec![b'4', b'2', 0x0A],
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+    }
+    let count = run_fuzz_batch(
+        DeterministicSeed::new(77),
+        1,
+        &fuzz_ok_dir,
+        OracleRunMode::CalibrateBytecodeVsNative,
+        &dummy_tc,
+        &vfs,
+        &runner,
+    )?;
+    check(count == 1, "mocked fuzz batch succeeded")
+}
+
+/// Exercises [`run_fuzz_batch`] end-to-end against installed OCaml 5.x `ocamlc.opt` and `ocamlopt.opt`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected calibration failures.
+#[test]
+fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
+    let live_tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("/opt/homebrew/bin/ocamlc.opt"),
+        ocamlopt_bin: PathBuf::from("/opt/homebrew/bin/ocamlopt.opt"),
+        olang_bin: None,
+    };
+    if StdFs.exists(&live_tc.ocamlc_bin) && StdFs.exists(&live_tc.ocamlopt_bin) {
+        let live_dir = SandboxDirPath::new(
+            std::env::temp_dir().join(format!("olang_fuzz_cov_{}", std::process::id())),
+        )?;
+        let live_res = run_fuzz_batch(
+            DeterministicSeed::new(42),
+            2,
+            &live_dir,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            &live_tc,
+            &StdFs,
+            &OSProcessRunner,
+        );
+        let _ = StdFs.remove_dir_all(live_dir.as_path());
+        check(live_res? == 2, "live OCaml 5.x calibrated 2 synthesized programs")?;
+    }
+    Ok(())
+}

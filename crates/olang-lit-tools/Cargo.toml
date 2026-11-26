@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-lit-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Pure-Rust Flang-style check-errors, check-symbols, check-cmi, and lit.site.cfg.py generators"
+
+[dependencies]
+olang-error.workspace = true
+olang-ports.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true
