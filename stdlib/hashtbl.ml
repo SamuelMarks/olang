@@ -72,7 +72,7 @@ and ('a, 'b) bucketlist =
   | Cons of ('a, 'b) bucket_cell
 
 (** Polymorphic mutable hash table record with power-of-two [data] array. *)
-type ('a, 'b) t = {
+type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ] = {
   mutable size : int;
   mutable data : ('a, 'b) bucketlist array;
   mutable seed : int;
@@ -628,13 +628,15 @@ end
 
 (** Functor building a seeded monomorphic-key hash table over [H]. *)
 module MakeSeeded (H : SeededHashedType) = struct
+  (** Internal implementation backed by polymorphic [(H.t, 'a) t]. *)
+  module Impl = struct
   (** Key type alias. *)
   type key = H.t
 
   (** Value-polymorphic hash table specialized to [key]. *)
   type 'a hashtbl = (key, 'a) t
 
-  (** Exported table type alias. *)
+  (** Internal table type alias. *)
   type 'a t = 'a hashtbl
 
   (** Bucket index using [H.seeded_hash].
@@ -846,22 +848,106 @@ module MakeSeeded (H : SeededHashedType) = struct
     let tbl = create 16 in
     replace_seq tbl s;
     tbl
+  end
+
+  (** Key type alias. *)
+  type key = H.t
+
+  (** Exported monomorphic-key table handle matching [hashtbl.mli]. *)
+  type 'a t = [ `Hashtbl_mono_t of 'a option ]
+
+  (** Zero-cost projection from internal table to {!t}. *)
+  external of_impl : 'a Impl.t -> 'a t = "%identity"
+
+  (** Zero-cost projection from {!t} to internal table. *)
+  external to_impl : 'a t -> 'a Impl.t = "%identity"
+
+  (** Creates an empty table sized for [n] bindings. *)
+  let create ?(random : bool option) (n : int) : 'a t = of_impl (Impl.create ?random n)
+
+  (** Clears all bindings while keeping capacity. *)
+  let clear (tbl : 'a t) : unit = Impl.clear (to_impl tbl)
+
+  (** Clears all bindings and resets bucket array size. *)
+  let reset (tbl : 'a t) : unit = Impl.reset (to_impl tbl)
+
+  (** Clones [tbl]. *)
+  let copy (tbl : 'a t) : 'a t = of_impl (Impl.copy (to_impl tbl))
+
+  (** Adds [(k, v)] shadowing prior bindings of [k]. *)
+  let add (tbl : 'a t) (k : key) (v : 'a) : unit = Impl.add (to_impl tbl) k v
+
+  (** Removes the newest binding matching [k]. *)
+  let remove (tbl : 'a t) (k : key) : unit = Impl.remove (to_impl tbl) k
+
+  (** Finds the newest value bound to [k] or raises [Not_found]. *)
+  let find (tbl : 'a t) (k : key) : 'a = Impl.find (to_impl tbl) k
+
+  (** Finds [Some v] for the newest binding of [k], or [None]. *)
+  let find_opt (tbl : 'a t) (k : key) : 'a option = Impl.find_opt (to_impl tbl) k
+
+  (** Lists all values bound to [k] from newest to oldest. *)
+  let find_all (tbl : 'a t) (k : key) : 'a list = Impl.find_all (to_impl tbl) k
+
+  (** Replaces the newest binding of [k] or inserts [(k, v)]. *)
+  let replace (tbl : 'a t) (k : key) (v : 'a) : unit = Impl.replace (to_impl tbl) k v
+
+  (** Tests whether [k] is bound in [tbl]. *)
+  let mem (tbl : 'a t) (k : key) : bool = Impl.mem (to_impl tbl) k
+
+  (** Iterates [f] over all bindings in [tbl]. *)
+  let iter (f : key -> 'a -> unit) (tbl : 'a t) : unit = Impl.iter f (to_impl tbl)
+
+  (** Filters and maps bindings in place. *)
+  let filter_map_inplace (f : key -> 'a -> 'a option) (tbl : 'a t) : unit =
+    Impl.filter_map_inplace f (to_impl tbl)
+
+  (** Folds [f] over all bindings in [tbl]. *)
+  let fold (f : key -> 'a -> 'acc -> 'acc) (tbl : 'a t) (init : 'acc) : 'acc =
+    Impl.fold f (to_impl tbl) init
+
+  (** Returns total binding count in [tbl]. *)
+  let length (tbl : 'a t) : int = Impl.length (to_impl tbl)
+
+  (** Returns bucket diagnostics for [tbl]. *)
+  let stats (tbl : 'a t) : statistics = Impl.stats (to_impl tbl)
+
+  (** Returns a lazy sequence of bindings in [tbl]. *)
+  let to_seq (tbl : 'a t) : (key * 'a) Seq.t = Impl.to_seq (to_impl tbl)
+
+  (** Returns a lazy sequence of keys in [tbl]. *)
+  let to_seq_keys (tbl : 'a t) : key Seq.t = Impl.to_seq_keys (to_impl tbl)
+
+  (** Returns a lazy sequence of values in [tbl]. *)
+  let to_seq_values (tbl : 'a t) : 'a Seq.t = Impl.to_seq_values (to_impl tbl)
+
+  (** Adds each binding from [s] into [tbl]. *)
+  let add_seq (tbl : 'a t) (s : (key * 'a) Seq.t) : unit = Impl.add_seq (to_impl tbl) s
+
+  (** Replaces each binding from [s] in [tbl]. *)
+  let replace_seq (tbl : 'a t) (s : (key * 'a) Seq.t) : unit = Impl.replace_seq (to_impl tbl) s
+
+  (** Creates a fresh table populated from [s]. *)
+  let of_seq (s : (key * 'a) Seq.t) : 'a t = of_impl (Impl.of_seq s)
 end
 
 (** Functor building an unseeded monomorphic-key hash table over [H]. *)
 module Make (H : HashedType) = struct
-  (** Underlying unseeded instantiation of {!MakeSeeded}. *)
-  module Base = MakeSeeded (struct
+  (** Seeded adapter forwarding equality and ignoring the per-table seed. *)
+  module SeededH = struct
     (** Key type forwarded from [H]. *)
     type t = H.t
     (** Equality forwarded from [H]. *)
     let equal = H.equal
     (** Seed-ignoring hash adapter delegating to [H.hash]. *)
     let seeded_hash (_seed : int) (x : t) : int = H.hash x
-  end)
+  end
+
+  (** Underlying unseeded instantiation of {!MakeSeeded}. *)
+  module Base = MakeSeeded (SeededH)
 
   (** Key type alias. *)
-  type key = H.t
+  type key = Base.key
 
   (** Exported table type alias. *)
   type 'a t = 'a Base.t

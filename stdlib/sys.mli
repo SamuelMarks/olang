@@ -126,11 +126,14 @@ val runtime_variant : unit -> string
 (** [runtime_parameters ()] returns formatted `OCAMLRUNPARAM` settings active in [olang-rt]. *)
 val runtime_parameters : unit -> string
 
+(** Parameterized callback wrapper preserving parenthesized arrow syntax in `.ocmi` constructors. *)
+type 'a fn_arg = 'a
+
 (** Disposition installed for an OS signal number. *)
 type signal_behavior =
   | Signal_default
   | Signal_ignore
-  | Signal_handle of (int -> unit)
+  | Signal_handle of (int -> unit) fn_arg
 
 (** [signal sig_num behavior] installs [behavior] for [sig_num] and returns the previous disposition.
     @param sig_num Virtual OCaml signal number (`sigint`, `sigterm`, etc.).
@@ -218,15 +221,12 @@ type extra_prefix =
   | Plus
   | Tilde
 
-(** Optional release tag suffix paired with its delimiter. *)
-type extra_info = extra_prefix * string
-
 (** Structured semantic version breakdown for OCaml 5.5.2. *)
 type ocaml_release_info = {
   major : int;
   minor : int;
   patchlevel : int;
-  extra : extra_info option;
+  extra : (extra_prefix * string) option;
 }
 
 (** Structured release descriptor `{ major = 5; minor = 5; patchlevel = 2; extra = None }`. *)

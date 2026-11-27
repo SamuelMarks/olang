@@ -132,7 +132,7 @@ let really_input_string (ic : t) (len : int) : string option =
   else (
     let buf = Bytes.create len in
     match really_input ic buf 0 len with
-    | Some () -> Some (Bytes.unsafe_to_string buf)
+    | Some _ -> Some (Bytes.unsafe_to_string buf)
     | None -> None)
 
 (** [input_line ic] accumulates characters up to `LF` (stripping optional trailing `CR`), or [None] at EOF. *)

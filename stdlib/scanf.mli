@@ -3,9 +3,9 @@
     streams ([Scanning.in_channel]) and format-directed lexical scanners. *)
 
 (** Buffered character lookahead streams powering [bscanf], [sscanf], and [scanf]. *)
-module Scanning : sig
+module rec Scanning : sig
   (** Stateful one-character lookahead scanning buffer. *)
-  type in_channel
+  type in_channel = [ `Scanf_in_channel of bytes ]
 
   (** Deprecated alias for [in_channel]. *)
   type scanbuf = in_channel
@@ -71,11 +71,15 @@ end
 
 (** Type of format-directed scanners accepting a [format6] and receiver function ['a] to yield ['d]. *)
 type ('a, 'b, 'c, 'd) scanner =
-  ('a, Scanning.in_channel, 'b, 'c, 'a -> 'd, 'd) CamlinternalFormatBasics.format6 -> 'c
+  (('a -> Scanning.in_channel -> 'b -> 'c -> ('a -> 'd) -> 'd -> unit) option * string list)
+  * string ->
+  'c
 
 (** Type of non-raising optional scanners returning [Some res] on match or [None] on failure/EOF. *)
 type ('a, 'b, 'c, 'd) scanner_opt =
-  ('a, Scanning.in_channel, 'b, 'c, 'a -> 'd option, 'd) CamlinternalFormatBasics.format6 -> 'c
+  (('a -> Scanning.in_channel -> 'b -> 'c -> ('a -> 'd option) -> 'd -> unit) option * string list)
+  * string ->
+  'c
 
 (** Raised when input characters fail to match a conversion or literal in a [Scanf] format string. *)
 exception Scan_failure of string

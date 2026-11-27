@@ -75,8 +75,8 @@ let splitmix_next (sm : int64 ref) : int64 =
 
 (** Explicit mutable splittable LXM PRNG state module. *)
 module State = struct
-  (** L64X256M generator state: odd LCG increment [a], LCG state [s], and non-zero Xoshiro256 [x0..x3]. *)
-  type t = {
+  (** Internal L64X256M generator state record. *)
+  type state_repr = {
     mutable a : int64;
     mutable s : int64;
     mutable x0 : int64;
@@ -85,24 +85,36 @@ module State = struct
     mutable x3 : int64;
   }
 
+  (** Mutable LXM generator handle matching [random.mli]. *)
+  type t = [ `Random_state of int64 array ]
+
+  (** Zero-cost projection from internal record to {!t}. *)
+  external to_st : state_repr -> t = "%identity"
+
+  (** Zero-cost projection from {!t} to internal record. *)
+  external of_st : t -> state_repr = "%identity"
+
   (** Builds a canonical initial state prior to user seeding. *)
   let make_default () : t =
-    {
-      a = 0xd1342543de82ef95L;
-      s = 0x2545f4914f6cdd1dL;
-      x0 = 0x6a09e667f3bcc908L;
-      x1 = 0xbb67ae8584caa73bL;
-      x2 = 0x3c6ef372fe94f82bL;
-      x3 = 0xa54ff53a5f1d36f1L;
-    }
+    to_st
+      {
+        a = 0xd1342543de82ef95L;
+        s = 0x2545f4914f6cdd1dL;
+        x0 = 0x6a09e667f3bcc908L;
+        x1 = 0xbb67ae8584caa73bL;
+        x2 = 0x3c6ef372fe94f82bL;
+        x3 = 0xa54ff53a5f1d36f1L;
+      }
 
   (** Clones [st] into an independent mutable record. *)
-  let copy (st : t) : t =
-    { a = st.a; s = st.s; x0 = st.x0; x1 = st.x1; x2 = st.x2; x3 = st.x3 }
+  let copy (st_h : t) : t =
+    let st = of_st st_h in
+    to_st { a = st.a; s = st.s; x0 = st.x0; x1 = st.x1; x2 = st.x2; x3 = st.x3 }
 
   (** Core L64X256M step: combines LCG [s] and Xoshiro256 [x0], mixes via {!mix64},
       then advances both subgenerators independently. *)
-  let next_u64 (st : t) : int64 =
+  let next_u64 (st_h : t) : int64 =
+    let st = of_st st_h in
     let out = mix64 (i64_add st.s st.x0) in
     st.s <- i64_add (i64_mul st.s 0xd1342543de82ef95L) st.a;
     let q0 = st.x0 in
@@ -121,7 +133,7 @@ module State = struct
     out
 
   (** Ensures Xoshiro256 state is never all-zero. *)
-  let ensure_nonzero_x (st : t) : unit =
+  let ensure_nonzero_x (st : state_repr) : unit =
     if st.x0 = 0L && st.x1 = 0L && st.x2 = 0L && st.x3 = 0L then
       st.x0 <- 0x9e3779b97f4a7c15L
 
@@ -140,7 +152,7 @@ module State = struct
     let x3 = splitmix_next sm in
     let st = { a; s; x0; x1; x2; x3 } in
     ensure_nonzero_x st;
-    st
+    to_st st
 
   (** Seeds a fresh generator state from OS/runtime entropy. *)
   let make_self_init () : t =
@@ -157,7 +169,7 @@ module State = struct
     let x3 = next_u64 st in
     let child = { a; s; x0; x1; x2; x3 } in
     ensure_nonzero_x child;
-    child
+    to_st child
 
   (** Draws 64 uniform bits. *)
   let bits64 (st : t) : int64 =
@@ -282,7 +294,7 @@ end
 
 (** Domain-local PRNG state key automatically splitting via {!State.split} on [Domain.spawn]. *)
 let default_state_key : State.t Domain.DLS.key =
-  Domain.DLS.new_key ?split_from_parent:(Some State.split) State.make_default
+  Domain.DLS.new_key ~split_from_parent:(Some State.split) State.make_default
 
 (** Fetches the calling domain's mutable DLS PRNG state. *)
 let domain_state () : State.t =

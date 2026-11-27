@@ -9,42 +9,48 @@ type complex = {
 }
 
 (** Phantom witness types for scalar storage representations. *)
-type float16_elt = unit
-type float32_elt = unit
-type float64_elt = unit
-type int8_signed_elt = unit
-type int8_unsigned_elt = unit
-type int16_signed_elt = unit
-type int16_unsigned_elt = unit
-type int32_elt = unit
-type int64_elt = unit
-type int_elt = unit
-type nativeint_elt = unit
-type complex32_elt = unit
-type complex64_elt = unit
+type float16_elt = [ `Ba_float16_elt ]
+type float32_elt = [ `Ba_float32_elt ]
+type float64_elt = [ `Ba_float64_elt ]
+type int8_signed_elt = [ `Ba_int8_signed_elt ]
+type int8_unsigned_elt = [ `Ba_int8_unsigned_elt ]
+type int16_signed_elt = [ `Ba_int16_signed_elt ]
+type int16_unsigned_elt = [ `Ba_int16_unsigned_elt ]
+type int32_elt = [ `Ba_int32_elt ]
+type int64_elt = [ `Ba_int64_elt ]
+type int_elt = [ `Ba_int_elt ]
+type nativeint_elt = [ `Ba_nativeint_elt ]
+type complex32_elt = [ `Ba_complex32_elt ]
+type complex64_elt = [ `Ba_complex64_elt ]
 
-(** Integer tag encoding `enum caml_ba_kind` (`0x00 .. 0x0D` in `bigarray.h`). *)
-type ('a, 'b) kind = int
+(** Descriptor pairing OCaml scalar type ['a] with low-level storage witness ['b]. *)
+type ('a, 'b) kind = [ `Ba_kind of 'a * 'b ]
+
+(** Zero-cost projection from integer `enum caml_ba_kind` tag (`0x00 .. 0x0D`) to [('a, 'b) kind]. *)
+external make_kind : int -> ('a, 'b) kind = "%identity"
+
+(** Zero-cost projection from [('a, 'b) kind] to integer `enum caml_ba_kind` tag. *)
+external kind_tag : ('a, 'b) kind -> int = "%identity"
 
 (** Element kind constants matching `include/caml/bigarray.h` bit-for-bit. *)
-let float32 : (float, float32_elt) kind = 0x00
-let float64 : (float, float64_elt) kind = 0x01
-let int8_signed : (int, int8_signed_elt) kind = 0x02
-let int8_unsigned : (int, int8_unsigned_elt) kind = 0x03
-let int16_signed : (int, int16_signed_elt) kind = 0x04
-let int16_unsigned : (int, int16_unsigned_elt) kind = 0x05
-let int32 : (int32, int32_elt) kind = 0x06
-let int64 : (int64, int64_elt) kind = 0x07
-let int : (int, int_elt) kind = 0x08
-let nativeint : (nativeint, nativeint_elt) kind = 0x09
-let complex32 : (complex, complex32_elt) kind = 0x0A
-let complex64 : (complex, complex64_elt) kind = 0x0B
-let char : (char, int8_unsigned_elt) kind = 0x0C
-let float16 : (float, float16_elt) kind = 0x0D
+let float32 : (float, float32_elt) kind = make_kind 0x00
+let float64 : (float, float64_elt) kind = make_kind 0x01
+let int8_signed : (int, int8_signed_elt) kind = make_kind 0x02
+let int8_unsigned : (int, int8_unsigned_elt) kind = make_kind 0x03
+let int16_signed : (int, int16_signed_elt) kind = make_kind 0x04
+let int16_unsigned : (int, int16_unsigned_elt) kind = make_kind 0x05
+let int32 : (int32, int32_elt) kind = make_kind 0x06
+let int64 : (int64, int64_elt) kind = make_kind 0x07
+let int : (int, int_elt) kind = make_kind 0x08
+let nativeint : (nativeint, nativeint_elt) kind = make_kind 0x09
+let complex32 : (complex, complex32_elt) kind = make_kind 0x0A
+let complex64 : (complex, complex64_elt) kind = make_kind 0x0B
+let char : (char, int8_unsigned_elt) kind = make_kind 0x0C
+let float16 : (float, float16_elt) kind = make_kind 0x0D
 
 (** [kind_size_in_bytes k] returns exact byte width per element of [k]. *)
 let kind_size_in_bytes (k : ('a, 'b) kind) : int =
-  match k with
+  match kind_tag k with
   | 0x02 | 0x03 | 0x0C -> 1
   | 0x04 | 0x05 | 0x0D -> 2
   | 0x00 | 0x06 -> 4
@@ -53,23 +59,32 @@ let kind_size_in_bytes (k : ('a, 'b) kind) : int =
   | _ -> invalid_arg "Bigarray.kind_size_in_bytes"
 
 (** Phantom witness types for C (`0x000`) and Fortran (`0x100`) layouts. *)
-type c_layout = unit
-type fortran_layout = unit
+type c_layout = [ `Ba_c_layout ]
+type fortran_layout = [ `Ba_fortran_layout ]
 
-(** Integer flag encoding `enum caml_ba_layout` (`0x000` or `0x100`). *)
-type 'a layout = int
+(** Descriptor encoding `enum caml_ba_layout` (`0x000` or `0x100`). *)
+type 'a layout = [ `Ba_layout of 'a ]
+
+(** Zero-cost projection from integer `enum caml_ba_layout` flag to ['a layout]. *)
+external make_layout : int -> 'a layout = "%identity"
+
+(** Zero-cost projection from ['a layout] to integer `enum caml_ba_layout` flag. *)
+external layout_tag : 'a layout -> int = "%identity"
 
 (** 0-based row-major C layout (`0x000`). *)
-let c_layout : c_layout layout = 0x000
+let c_layout : c_layout layout = make_layout 0x000
 
 (** 1-based column-major Fortran layout (`0x100`). *)
-let fortran_layout : fortran_layout layout = 0x100
+let fortran_layout : fortran_layout layout = make_layout 0x100
+
+(** Tests whether [lay] is 0-based C layout (`0x000`). *)
+let is_c_layout (lay : 'a layout) : bool = layout_tag lay = 0x000
 
 (** Maximum supported rank (`CAML_BA_MAX_NUM_DIMS = 16`). *)
 let max_num_dims : int = 16
 
 (** Shared underlying `caml_ba_array` custom heap block handle. *)
-type ('a, 'b, 'c) raw_ba
+type ('a, 'b, 'c) raw_ba = [ `Ba_genarray of 'a * 'b * 'c ]
 
 (** Low-level `olang-rt` `Bigarray` C ABI externals. *)
 external ba_create : ('a, 'b) kind -> 'c layout -> int array -> ('a, 'b, 'c) raw_ba
@@ -164,7 +179,7 @@ module Genarray = struct
       (fn : int array -> 'a) : ('a, 'b, 'c) t =
     let a = create k lay ds in
     let nd = Array.length ds in
-    let base = if lay = c_layout then 0 else 1 in
+    let base = if is_c_layout lay then 0 else 1 in
     if nd = 0 then (
       ba_set_generic a [||] (fn [||]);
       a)
@@ -195,7 +210,7 @@ module Genarray = struct
               step_f (axis - 1)
             done
         in
-        if lay = c_layout then step_c 0 else step_f (nd - 1);
+        if is_c_layout lay then step_c 0 else step_f (nd - 1);
         a)
 
   (** [sub_left a ofs len] returns a zero-copy C-layout sub-array along axis `0`. *)
@@ -228,18 +243,24 @@ end
 
 (** Rank-0 (`0`-dimensional) single-cell unboxed numerical arrays. *)
 module Array0 = struct
-  (** Rank-0 cell backed by [raw_ba]. *)
-  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
+  (** Rank-0 cell handle matching [bigarray.mli]. *)
+  type (!'a, !'b, !'c) t = [ `Ba_array0 of 'a * 'b * 'c ]
+
+  (** Zero-cost projection from [raw_ba] to {!t}. *)
+  external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
+
+  (** Zero-cost projection from {!t} to [raw_ba]. *)
+  external to_raw : ('a, 'b, 'c) t -> ('a, 'b, 'c) raw_ba = "%identity"
 
   (** [create kind layout] allocates a rank-0 cell. *)
   let create (k : ('a, 'b) kind) (lay : 'c layout) : ('a, 'b, 'c) t =
-    Genarray.create k lay [||]
+    of_raw (Genarray.create k lay [||])
 
   (** [get a] reads the sole element of [a]. *)
-  let get (a : ('a, 'b, 'c) t) : 'a = ba_get_generic a [||]
+  let get (a : ('a, 'b, 'c) t) : 'a = ba_get_generic (to_raw a) [||]
 
   (** [set a v] writes [v] into [a]. *)
-  let set (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_set_generic a [||] v
+  let set (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_set_generic (to_raw a) [||] v
 
   (** [init kind layout fn] allocates a rank-0 cell initialized with [fn ()]. *)
   let init (k : ('a, 'b) kind) (lay : 'c layout) (fn : unit -> 'a) : ('a, 'b, 'c) t =
@@ -248,23 +269,24 @@ module Array0 = struct
     a
 
   (** [kind a] returns element [kind]. *)
-  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind a
+  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind (to_raw a)
 
   (** [layout a] returns [layout]. *)
-  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout a
+  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout (to_raw a)
 
   (** [change_layout a lay] switches layout view. *)
   let change_layout (a : ('a, 'b, 'c) t) (lay : 'd layout) : ('a, 'b, 'd) t =
-    ba_change_layout a lay
+    of_raw (ba_change_layout (to_raw a) lay)
 
   (** [size_in_bytes a] returns byte size of [a]. *)
-  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes a
+  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes (to_raw a)
 
   (** [blit src dst] copies [src] into [dst]. *)
-  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit = ba_blit src dst
+  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit =
+    ba_blit (to_raw src) (to_raw dst)
 
   (** [fill a v] stores [v] into [a]. *)
-  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill a v
+  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill (to_raw a) v
 
   (** [of_value kind layout v] creates a rank-0 cell holding [v]. *)
   let of_value (k : ('a, 'b) kind) (lay : 'c layout) (v : 'a) : ('a, 'b, 'c) t =
@@ -275,113 +297,132 @@ end
 
 (** Rank-1 (`1`-dimensional) unboxed numerical vectors. *)
 module Array1 = struct
-  (** Rank-1 vector backed by [raw_ba]. *)
-  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
+  (** Rank-1 vector handle matching [bigarray.mli]. *)
+  type (!'a, !'b, !'c) t = [ `Ba_array1 of 'a * 'b * 'c ]
+
+  (** Zero-cost projection from [raw_ba] to {!t}. *)
+  external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
+
+  (** Zero-cost projection from {!t} to [raw_ba]. *)
+  external to_raw : ('a, 'b, 'c) t -> ('a, 'b, 'c) raw_ba = "%identity"
 
   (** [create kind layout d] allocates a 1D vector of extent [d]. *)
   let create (k : ('a, 'b) kind) (lay : 'c layout) (d : int) : ('a, 'b, 'c) t =
-    Genarray.create k lay [| d |]
+    of_raw (Genarray.create k lay [| d |])
 
   (** [dim a] returns length of [a]. *)
-  let dim (a : ('a, 'b, 'c) t) : int = ba_nth_dim a 0
+  let dim (a : ('a, 'b, 'c) t) : int = ba_nth_dim (to_raw a) 0
 
   (** [kind a] returns element [kind]. *)
-  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind a
+  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind (to_raw a)
 
   (** [layout a] returns [layout]. *)
-  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout a
+  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout (to_raw a)
 
   (** [change_layout a lay] switches layout view. *)
   let change_layout (a : ('a, 'b, 'c) t) (lay : 'd layout) : ('a, 'b, 'd) t =
-    ba_change_layout a lay
+    of_raw (ba_change_layout (to_raw a) lay)
 
   (** [size_in_bytes a] returns byte size of [a]. *)
-  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes a
+  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes (to_raw a)
 
   (** [get a i] bounds-checked read at [i]. *)
-  let get (a : ('a, 'b, 'c) t) (i : int) : 'a = ba_get_1 a i
+  let get (a : ('a, 'b, 'c) t) (i : int) : 'a = ba_get_1 (to_raw a) i
 
   (** [set a i v] bounds-checked write at [i]. *)
-  let set (a : ('a, 'b, 'c) t) (i : int) (v : 'a) : unit = ba_set_1 a i v
+  let set (a : ('a, 'b, 'c) t) (i : int) (v : 'a) : unit = ba_set_1 (to_raw a) i v
 
   (** [unsafe_get a i] delegates to [ba_get_1]. *)
-  let unsafe_get (a : ('a, 'b, 'c) t) (i : int) : 'a = ba_get_1 a i
+  let unsafe_get (a : ('a, 'b, 'c) t) (i : int) : 'a = ba_get_1 (to_raw a) i
 
   (** [unsafe_set a i v] delegates to [ba_set_1]. *)
-  let unsafe_set (a : ('a, 'b, 'c) t) (i : int) (v : 'a) : unit = ba_set_1 a i v
+  let unsafe_set (a : ('a, 'b, 'c) t) (i : int) (v : 'a) : unit = ba_set_1 (to_raw a) i v
 
   (** [init kind layout d fn] allocates and populates a 1D vector respecting 0/1-based layout. *)
   let init (k : ('a, 'b) kind) (lay : 'c layout) (d : int) (fn : int -> 'a) : ('a, 'b, 'c) t =
     let a = create k lay d in
-    let ofs = if lay = c_layout then 0 else 1 in
+    let r = to_raw a in
+    let ofs = if is_c_layout lay then 0 else 1 in
     for i = 0 to d - 1 do
       let idx = i + ofs in
-      ba_set_1 a idx (fn idx)
+      ba_set_1 r idx (fn idx)
     done;
     a
 
   (** [sub a ofs len] returns a zero-copy 1D sub-vector. *)
-  let sub (a : ('a, 'b, 'c) t) (ofs : int) (len : int) : ('a, 'b, 'c) t = ba_sub a ofs len
+  let sub (a : ('a, 'b, 'c) t) (ofs : int) (len : int) : ('a, 'b, 'c) t =
+    of_raw (ba_sub (to_raw a) ofs len)
 
   (** [slice a i] returns a rank-0 view of element [i]. *)
-  let slice (a : ('a, 'b, 'c) t) (i : int) : ('a, 'b, 'c) Array0.t = ba_slice a [| i |]
+  let slice (a : ('a, 'b, 'c) t) (i : int) : ('a, 'b, 'c) Array0.t =
+    Array0.of_raw (ba_slice (to_raw a) [| i |])
 
   (** [blit src dst] copies [src] into [dst]. *)
-  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit = ba_blit src dst
+  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit =
+    ba_blit (to_raw src) (to_raw dst)
 
   (** [fill a v] fills [a] with [v]. *)
-  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill a v
+  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill (to_raw a) v
 
   (** [of_array kind layout arr] copies [arr] into a fresh 1D [Bigarray]. *)
   let of_array (k : ('a, 'b) kind) (lay : 'c layout) (arr : 'a array) : ('a, 'b, 'c) t =
     let n = Array.length arr in
-    let ofs = if lay = c_layout then 0 else 1 in
+    let ofs = if is_c_layout lay then 0 else 1 in
     let a = create k lay n in
+    let r = to_raw a in
     for i = 0 to n - 1 do
-      ba_set_1 a (i + ofs) arr.(i)
+      ba_set_1 r (i + ofs) arr.(i)
     done;
     a
 end
 
 (** Rank-2 (`2`-dimensional) unboxed matrices. *)
 module Array2 = struct
-  (** Rank-2 matrix backed by [raw_ba]. *)
-  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
+  (** Rank-2 matrix handle matching [bigarray.mli]. *)
+  type (!'a, !'b, !'c) t = [ `Ba_array2 of 'a * 'b * 'c ]
+
+  (** Zero-cost projection from [raw_ba] to {!t}. *)
+  external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
+
+  (** Zero-cost projection from {!t} to [raw_ba]. *)
+  external to_raw : ('a, 'b, 'c) t -> ('a, 'b, 'c) raw_ba = "%identity"
 
   (** [create kind layout d1 d2] allocates a 2D matrix. *)
   let create (k : ('a, 'b) kind) (lay : 'c layout) (d1 : int) (d2 : int) : ('a, 'b, 'c) t =
-    Genarray.create k lay [| d1; d2 |]
+    of_raw (Genarray.create k lay [| d1; d2 |])
 
   (** [dim1 a] returns extent 0. *)
-  let dim1 (a : ('a, 'b, 'c) t) : int = ba_nth_dim a 0
+  let dim1 (a : ('a, 'b, 'c) t) : int = ba_nth_dim (to_raw a) 0
 
   (** [dim2 a] returns extent 1. *)
-  let dim2 (a : ('a, 'b, 'c) t) : int = ba_nth_dim a 1
+  let dim2 (a : ('a, 'b, 'c) t) : int = ba_nth_dim (to_raw a) 1
 
   (** [kind a] returns element [kind]. *)
-  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind a
+  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind (to_raw a)
 
   (** [layout a] returns [layout]. *)
-  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout a
+  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout (to_raw a)
 
   (** [change_layout a lay] switches layout view. *)
   let change_layout (a : ('a, 'b, 'c) t) (lay : 'd layout) : ('a, 'b, 'd) t =
-    ba_change_layout a lay
+    of_raw (ba_change_layout (to_raw a) lay)
 
   (** [size_in_bytes a] returns byte size of [a]. *)
-  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes a
+  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes (to_raw a)
 
   (** [get a i j] reads `(i, j)`. *)
-  let get (a : ('a, 'b, 'c) t) (i : int) (j : int) : 'a = ba_get_2 a i j
+  let get (a : ('a, 'b, 'c) t) (i : int) (j : int) : 'a = ba_get_2 (to_raw a) i j
 
   (** [set a i j v] writes [v] at `(i, j)`. *)
-  let set (a : ('a, 'b, 'c) t) (i : int) (j : int) (v : 'a) : unit = ba_set_2 a i j v
+  let set (a : ('a, 'b, 'c) t) (i : int) (j : int) (v : 'a) : unit =
+    ba_set_2 (to_raw a) i j v
 
   (** [unsafe_get a i j] reads `(i, j)`. *)
-  let unsafe_get (a : ('a, 'b, 'c) t) (i : int) (j : int) : 'a = ba_get_2 a i j
+  let unsafe_get (a : ('a, 'b, 'c) t) (i : int) (j : int) : 'a = ba_get_2 (to_raw a) i j
 
   (** [unsafe_set a i j v] writes `(i, j)`. *)
-  let unsafe_set (a : ('a, 'b, 'c) t) (i : int) (j : int) (v : 'a) : unit = ba_set_2 a i j v
+  let unsafe_set (a : ('a, 'b, 'c) t) (i : int) (j : int) (v : 'a) : unit =
+    ba_set_2 (to_raw a) i j v
 
   (** [init kind layout d1 d2 fn] allocates and populates a 2D matrix in memory order. *)
   let init
@@ -391,46 +432,48 @@ module Array2 = struct
       (d2 : int)
       (fn : int -> int -> 'a) : ('a, 'b, 'c) t =
     let a = create k lay d1 d2 in
-    if lay = c_layout then
+    let r = to_raw a in
+    if is_c_layout lay then
       for i = 0 to d1 - 1 do
         for j = 0 to d2 - 1 do
-          ba_set_2 a i j (fn i j)
+          ba_set_2 r i j (fn i j)
         done
       done
     else
       for j = 1 to d2 do
         for i = 1 to d1 do
-          ba_set_2 a i j (fn i j)
+          ba_set_2 r i j (fn i j)
         done
       done;
     a
 
   (** [sub_left a ofs len] extracts contiguous C-layout rows. *)
   let sub_left (a : ('a, 'b, c_layout) t) (ofs : int) (len : int) : ('a, 'b, c_layout) t =
-    ba_sub a ofs len
+    of_raw (ba_sub (to_raw a) ofs len)
 
   (** [sub_right a ofs len] extracts contiguous Fortran-layout columns. *)
   let sub_right
       (a : ('a, 'b, fortran_layout) t)
       (ofs : int)
       (len : int) : ('a, 'b, fortran_layout) t =
-    ba_sub a ofs len
+    of_raw (ba_sub (to_raw a) ofs len)
 
   (** [slice_left a i] returns row [i] of a C-layout matrix as [Array1.t]. *)
   let slice_left (a : ('a, 'b, c_layout) t) (i : int) : ('a, 'b, c_layout) Array1.t =
-    ba_slice a [| i |]
+    Array1.of_raw (ba_slice (to_raw a) [| i |])
 
   (** [slice_right a j] returns column [j] of a Fortran-layout matrix as [Array1.t]. *)
   let slice_right
       (a : ('a, 'b, fortran_layout) t)
       (j : int) : ('a, 'b, fortran_layout) Array1.t =
-    ba_slice a [| j |]
+    Array1.of_raw (ba_slice (to_raw a) [| j |])
 
   (** [blit src dst] copies [src] into [dst]. *)
-  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit = ba_blit src dst
+  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit =
+    ba_blit (to_raw src) (to_raw dst)
 
   (** [fill a v] fills [a] with [v]. *)
-  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill a v
+  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill (to_raw a) v
 
   (** [of_array kind layout rows] copies rectangular [rows] into a 2D matrix. *)
   let of_array
@@ -439,14 +482,15 @@ module Array2 = struct
       (rows : 'a array array) : ('a, 'b, 'c) t =
     let d1 = Array.length rows in
     let d2 = if d1 = 0 then 0 else Array.length rows.(0) in
-    let ofs = if lay = c_layout then 0 else 1 in
+    let ofs = if is_c_layout lay then 0 else 1 in
     let a = create k lay d1 d2 in
+    let r = to_raw a in
     for i = 0 to d1 - 1 do
       let row = rows.(i) in
       if Array.length row <> d2 then
         invalid_arg "Bigarray.Array2.of_array: non-rectangular data";
       for j = 0 to d2 - 1 do
-        ba_set_2 a (i + ofs) (j + ofs) row.(j)
+        ba_set_2 r (i + ofs) (j + ofs) row.(j)
       done
     done;
     a
@@ -454,8 +498,14 @@ end
 
 (** Rank-3 (`3`-dimensional) unboxed tensors. *)
 module Array3 = struct
-  (** Rank-3 tensor backed by [raw_ba]. *)
-  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
+  (** Rank-3 tensor handle matching [bigarray.mli]. *)
+  type (!'a, !'b, !'c) t = [ `Ba_array3 of 'a * 'b * 'c ]
+
+  (** Zero-cost projection from [raw_ba] to {!t}. *)
+  external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
+
+  (** Zero-cost projection from {!t} to [raw_ba]. *)
+  external to_raw : ('a, 'b, 'c) t -> ('a, 'b, 'c) raw_ba = "%identity"
 
   (** [create kind layout d1 d2 d3] allocates a 3D tensor. *)
   let create
@@ -464,43 +514,45 @@ module Array3 = struct
       (d1 : int)
       (d2 : int)
       (d3 : int) : ('a, 'b, 'c) t =
-    Genarray.create k lay [| d1; d2; d3 |]
+    of_raw (Genarray.create k lay [| d1; d2; d3 |])
 
   (** [dim1 a] returns extent 0. *)
-  let dim1 (a : ('a, 'b, 'c) t) : int = ba_nth_dim a 0
+  let dim1 (a : ('a, 'b, 'c) t) : int = ba_nth_dim (to_raw a) 0
 
   (** [dim2 a] returns extent 1. *)
-  let dim2 (a : ('a, 'b, 'c) t) : int = ba_nth_dim a 1
+  let dim2 (a : ('a, 'b, 'c) t) : int = ba_nth_dim (to_raw a) 1
 
   (** [dim3 a] returns extent 2. *)
-  let dim3 (a : ('a, 'b, 'c) t) : int = ba_nth_dim a 2
+  let dim3 (a : ('a, 'b, 'c) t) : int = ba_nth_dim (to_raw a) 2
 
   (** [kind a] returns element [kind]. *)
-  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind a
+  let kind (a : ('a, 'b, 'c) t) : ('a, 'b) kind = ba_kind (to_raw a)
 
   (** [layout a] returns [layout]. *)
-  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout a
+  let layout (a : ('a, 'b, 'c) t) : 'c layout = ba_layout (to_raw a)
 
   (** [change_layout a lay] switches layout view. *)
   let change_layout (a : ('a, 'b, 'c) t) (lay : 'd layout) : ('a, 'b, 'd) t =
-    ba_change_layout a lay
+    of_raw (ba_change_layout (to_raw a) lay)
 
   (** [size_in_bytes a] returns byte size of [a]. *)
-  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes a
+  let size_in_bytes (a : ('a, 'b, 'c) t) : int = raw_size_in_bytes (to_raw a)
 
   (** [get a i j k] reads `(i, j, k)`. *)
-  let get (a : ('a, 'b, 'c) t) (i : int) (j : int) (k : int) : 'a = ba_get_3 a i j k
+  let get (a : ('a, 'b, 'c) t) (i : int) (j : int) (k : int) : 'a =
+    ba_get_3 (to_raw a) i j k
 
   (** [set a i j k v] writes [v] at `(i, j, k)`. *)
   let set (a : ('a, 'b, 'c) t) (i : int) (j : int) (k : int) (v : 'a) : unit =
-    ba_set_3 a i j k v
+    ba_set_3 (to_raw a) i j k v
 
   (** [unsafe_get a i j k] reads `(i, j, k)`. *)
-  let unsafe_get (a : ('a, 'b, 'c) t) (i : int) (j : int) (k : int) : 'a = ba_get_3 a i j k
+  let unsafe_get (a : ('a, 'b, 'c) t) (i : int) (j : int) (k : int) : 'a =
+    ba_get_3 (to_raw a) i j k
 
   (** [unsafe_set a i j k v] writes `(i, j, k)`. *)
   let unsafe_set (a : ('a, 'b, 'c) t) (i : int) (j : int) (k : int) (v : 'a) : unit =
-    ba_set_3 a i j k v
+    ba_set_3 (to_raw a) i j k v
 
   (** [init kind layout d1 d2 d3 fn] allocates and populates a 3D tensor in memory order. *)
   let init
@@ -511,11 +563,12 @@ module Array3 = struct
       (d3 : int)
       (fn : int -> int -> int -> 'a) : ('a, 'b, 'c) t =
     let a = create k lay d1 d2 d3 in
-    if lay = c_layout then
+    let r = to_raw a in
+    if is_c_layout lay then
       for i = 0 to d1 - 1 do
         for j = 0 to d2 - 1 do
           for m = 0 to d3 - 1 do
-            ba_set_3 a i j m (fn i j m)
+            ba_set_3 r i j m (fn i j m)
           done
         done
       done
@@ -523,7 +576,7 @@ module Array3 = struct
       for m = 1 to d3 do
         for j = 1 to d2 do
           for i = 1 to d1 do
-            ba_set_3 a i j m (fn i j m)
+            ba_set_3 r i j m (fn i j m)
           done
         done
       done;
@@ -531,44 +584,45 @@ module Array3 = struct
 
   (** [sub_left a ofs len] extracts a C-layout sub-tensor along dimension 1. *)
   let sub_left (a : ('a, 'b, c_layout) t) (ofs : int) (len : int) : ('a, 'b, c_layout) t =
-    ba_sub a ofs len
+    of_raw (ba_sub (to_raw a) ofs len)
 
   (** [sub_right a ofs len] extracts a Fortran-layout sub-tensor along dimension 3. *)
   let sub_right
       (a : ('a, 'b, fortran_layout) t)
       (ofs : int)
       (len : int) : ('a, 'b, fortran_layout) t =
-    ba_sub a ofs len
+    of_raw (ba_sub (to_raw a) ofs len)
 
   (** [slice_left_1 a i] fixes index [i] of a C-layout 3D tensor as [Array2.t]. *)
   let slice_left_1 (a : ('a, 'b, c_layout) t) (i : int) : ('a, 'b, c_layout) Array2.t =
-    ba_slice a [| i |]
+    Array2.of_raw (ba_slice (to_raw a) [| i |])
 
   (** [slice_right_1 a k] fixes index [k] of a Fortran-layout 3D tensor as [Array2.t]. *)
   let slice_right_1
       (a : ('a, 'b, fortran_layout) t)
       (k : int) : ('a, 'b, fortran_layout) Array2.t =
-    ba_slice a [| k |]
+    Array2.of_raw (ba_slice (to_raw a) [| k |])
 
   (** [slice_left_2 a i j] fixes `(i, j)` of a C-layout 3D tensor as [Array1.t]. *)
   let slice_left_2
       (a : ('a, 'b, c_layout) t)
       (i : int)
       (j : int) : ('a, 'b, c_layout) Array1.t =
-    ba_slice a [| i; j |]
+    Array1.of_raw (ba_slice (to_raw a) [| i; j |])
 
   (** [slice_right_2 a j k] fixes `(j, k)` of a Fortran-layout 3D tensor as [Array1.t]. *)
   let slice_right_2
       (a : ('a, 'b, fortran_layout) t)
       (j : int)
       (k : int) : ('a, 'b, fortran_layout) Array1.t =
-    ba_slice a [| j; k |]
+    Array1.of_raw (ba_slice (to_raw a) [| j; k |])
 
   (** [blit src dst] copies [src] into [dst]. *)
-  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit = ba_blit src dst
+  let blit (src : ('a, 'b, 'c) t) (dst : ('a, 'b, 'c) t) : unit =
+    ba_blit (to_raw src) (to_raw dst)
 
   (** [fill a v] fills [a] with [v]. *)
-  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill a v
+  let fill (a : ('a, 'b, 'c) t) (v : 'a) : unit = ba_fill (to_raw a) v
 
   (** [of_array kind layout cubes] copies rectangular 3D nested arrays into a fresh 3D tensor. *)
   let of_array
@@ -578,8 +632,9 @@ module Array3 = struct
     let d1 = Array.length cubes in
     let d2 = if d1 = 0 then 0 else Array.length cubes.(0) in
     let d3 = if d2 = 0 then 0 else Array.length cubes.(0).(0) in
-    let ofs = if lay = c_layout then 0 else 1 in
+    let ofs = if is_c_layout lay then 0 else 1 in
     let a = create k lay d1 d2 d3 in
+    let r = to_raw a in
     for i = 0 to d1 - 1 do
       let plane = cubes.(i) in
       if Array.length plane <> d2 then
@@ -589,7 +644,7 @@ module Array3 = struct
         if Array.length row <> d3 then
           invalid_arg "Bigarray.Array3.of_array: non-rectangular data";
         for m = 0 to d3 - 1 do
-          ba_set_3 a (i + ofs) (j + ofs) (m + ofs) row.(m)
+          ba_set_3 r (i + ofs) (j + ofs) (m + ofs) row.(m)
         done
       done
     done;
@@ -597,26 +652,33 @@ module Array3 = struct
 end
 
 (** Zero-copy rank coercions and reshapes. *)
-let genarray_of_array0 (a : ('a, 'b, 'c) Array0.t) : ('a, 'b, 'c) Genarray.t = a
-let genarray_of_array1 (a : ('a, 'b, 'c) Array1.t) : ('a, 'b, 'c) Genarray.t = a
-let genarray_of_array2 (a : ('a, 'b, 'c) Array2.t) : ('a, 'b, 'c) Genarray.t = a
-let genarray_of_array3 (a : ('a, 'b, 'c) Array3.t) : ('a, 'b, 'c) Genarray.t = a
+let genarray_of_array0 (a : ('a, 'b, 'c) Array0.t) : ('a, 'b, 'c) Genarray.t =
+  Array0.to_raw a
+
+let genarray_of_array1 (a : ('a, 'b, 'c) Array1.t) : ('a, 'b, 'c) Genarray.t =
+  Array1.to_raw a
+
+let genarray_of_array2 (a : ('a, 'b, 'c) Array2.t) : ('a, 'b, 'c) Genarray.t =
+  Array2.to_raw a
+
+let genarray_of_array3 (a : ('a, 'b, 'c) Array3.t) : ('a, 'b, 'c) Genarray.t =
+  Array3.to_raw a
 
 (** [array0_of_genarray a] checks `num_dims a = 0`. *)
 let array0_of_genarray (a : ('a, 'b, 'c) Genarray.t) : ('a, 'b, 'c) Array0.t =
-  if ba_num_dims a = 0 then a else invalid_arg "Bigarray.array0_of_genarray"
+  if ba_num_dims a = 0 then Array0.of_raw a else invalid_arg "Bigarray.array0_of_genarray"
 
 (** [array1_of_genarray a] checks `num_dims a = 1`. *)
 let array1_of_genarray (a : ('a, 'b, 'c) Genarray.t) : ('a, 'b, 'c) Array1.t =
-  if ba_num_dims a = 1 then a else invalid_arg "Bigarray.array1_of_genarray"
+  if ba_num_dims a = 1 then Array1.of_raw a else invalid_arg "Bigarray.array1_of_genarray"
 
 (** [array2_of_genarray a] checks `num_dims a = 2`. *)
 let array2_of_genarray (a : ('a, 'b, 'c) Genarray.t) : ('a, 'b, 'c) Array2.t =
-  if ba_num_dims a = 2 then a else invalid_arg "Bigarray.array2_of_genarray"
+  if ba_num_dims a = 2 then Array2.of_raw a else invalid_arg "Bigarray.array2_of_genarray"
 
 (** [array3_of_genarray a] checks `num_dims a = 3`. *)
 let array3_of_genarray (a : ('a, 'b, 'c) Genarray.t) : ('a, 'b, 'c) Array3.t =
-  if ba_num_dims a = 3 then a else invalid_arg "Bigarray.array3_of_genarray"
+  if ba_num_dims a = 3 then Array3.of_raw a else invalid_arg "Bigarray.array3_of_genarray"
 
 (** [reshape a dims] validates rank and delegates to [ba_reshape]. *)
 let reshape (a : ('a, 'b, 'c) Genarray.t) (dims : int array) : ('a, 'b, 'c) Genarray.t =
@@ -624,15 +686,16 @@ let reshape (a : ('a, 'b, 'c) Genarray.t) (dims : int array) : ('a, 'b, 'c) Gena
   ba_reshape a dims
 
 (** [reshape_0 a] reshapes [a] to rank 0. *)
-let reshape_0 (a : ('a, 'b, 'c) Genarray.t) : ('a, 'b, 'c) Array0.t = reshape a [||]
+let reshape_0 (a : ('a, 'b, 'c) Genarray.t) : ('a, 'b, 'c) Array0.t =
+  Array0.of_raw (reshape a [||])
 
 (** [reshape_1 a d1] reshapes [a] to rank 1. *)
 let reshape_1 (a : ('a, 'b, 'c) Genarray.t) (d1 : int) : ('a, 'b, 'c) Array1.t =
-  reshape a [| d1 |]
+  Array1.of_raw (reshape a [| d1 |])
 
 (** [reshape_2 a d1 d2] reshapes [a] to rank 2. *)
 let reshape_2 (a : ('a, 'b, 'c) Genarray.t) (d1 : int) (d2 : int) : ('a, 'b, 'c) Array2.t =
-  reshape a [| d1; d2 |]
+  Array2.of_raw (reshape a [| d1; d2 |])
 
 (** [reshape_3 a d1 d2 d3] reshapes [a] to rank 3. *)
 let reshape_3
@@ -640,4 +703,4 @@ let reshape_3
     (d1 : int)
     (d2 : int)
     (d3 : int) : ('a, 'b, 'c) Array3.t =
-  reshape a [| d1; d2; d3 |]
+  Array3.of_raw (reshape a [| d1; d2; d3 |])

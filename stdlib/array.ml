@@ -7,7 +7,7 @@
 type 'a t = 'a array
 
 (** Contiguous unboxed IEEE-754 64-bit float array ([Double_array_tag = 254]). *)
-type floatarray
+type floatarray = float array
 
 (** Heap header tag identifying boxed 64-bit IEEE-754 floats ([Double_tag = 253]). *)
 let double_tag : int = 253

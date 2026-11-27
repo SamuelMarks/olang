@@ -3,7 +3,7 @@
     for bounded resource control and inter-domain signaling. *)
 
 (** General non-negative integer counting semaphores. *)
-module Counting : sig
+module rec Counting : sig
   (** Mutable counting semaphore tracking available integer permits. *)
   type t
 
@@ -35,7 +35,7 @@ module Counting : sig
 end
 
 (** Two-state (`false` / `true`) binary semaphores (latches / gates). *)
-module Binary : sig
+module rec Binary : sig
   (** Mutable binary semaphore holding at most one available permit. *)
   type t
 

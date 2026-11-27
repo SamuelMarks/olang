@@ -8,26 +8,26 @@ type backend_type =
   | Bytecode
   | Other of string
 
+(** Parameterized callback wrapper matching [sys.mli]. *)
+type 'a fn_arg = 'a
+
 (** Disposition installed for an OS signal number. *)
 type signal_behavior =
   | Signal_default
   | Signal_ignore
-  | Signal_handle of (int -> unit)
+  | Signal_handle of (int -> unit) fn_arg
 
 (** Pre-release or metadata delimiter inside [ocaml_release_info]. *)
 type extra_prefix =
   | Plus
   | Tilde
 
-(** Optional release tag suffix paired with its delimiter. *)
-type extra_info = extra_prefix * string
-
 (** Structured semantic version breakdown for OCaml 5.5.2. *)
 type ocaml_release_info = {
   major : int;
   minor : int;
   patchlevel : int;
-  extra : extra_info option;
+  extra : (extra_prefix * string) option;
 }
 
 (** Queries `(executable_name, argv)` from [olang-rt] startup state. *)

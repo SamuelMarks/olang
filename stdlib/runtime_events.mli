@@ -3,7 +3,7 @@
     per-domain ring-buffer tracing, custom [User] events, and [OSEC-2026-25]/[OSEC-2026-26]-hardened [read_poll]. *)
 
 (** Built-in GC and allocator counter metrics emitted into ring buffers. *)
-type runtime_counter =
+type runtime_counter = [ `Ev_runtime_counter of int ] =
   | EV_C_FORCE_MINOR_ALLOC_SMALL
   | EV_C_FORCE_MINOR_MAKE_VECT
   | EV_C_FORCE_MINOR_SET_MINOR_HEAP_SIZE
@@ -23,7 +23,7 @@ type runtime_counter =
   | EV_C_MAJOR_HEAP_LARGE_BLOCKS
 
 (** Built-in GC, STW, and runtime execution phase spans. *)
-type runtime_phase =
+type runtime_phase = [ `Ev_runtime_phase of int ] =
   | EV_EXPLICIT_GC_SET
   | EV_EXPLICIT_GC_STAT
   | EV_EXPLICIT_GC_MINOR
@@ -72,7 +72,7 @@ type runtime_phase =
   | EV_MAJOR_MEMPROF_CLEAN
 
 (** Domain and ring-buffer lifecycle state transitions. *)
-type lifecycle =
+type lifecycle = [ `Ev_lifecycle of int ] =
   | EV_RING_START
   | EV_RING_STOP
   | EV_RING_PAUSE
@@ -92,18 +92,18 @@ val runtime_phase_name : runtime_phase -> string
 val runtime_counter_name : runtime_counter -> string
 
 (** Monotonic nanosecond timestamps recorded on ring-buffer events. *)
-module Timestamp : sig
+module rec Timestamp : sig
   (** Monotonic nanosecond timestamp (`int64` nanoseconds). *)
-  type t = private int64
+  type t = int64
 
   (** [to_int64 ts] converts [ts] into its raw 64-bit nanosecond count. *)
   val to_int64 : t -> int64
 end
 
 (** Typed payload serializers for custom [User] events. *)
-module Type : sig
+module rec Type : sig
   (** Codec descriptor for user event payloads of type ['a]. *)
-  type 'a t
+  type 'a t = [ `Runtime_events_type of 'a option ]
 
   (** Zero-byte [unit] event payload codec. *)
   val unit : unit t
@@ -128,12 +128,12 @@ module Type : sig
 end
 
 (** User-defined application tracing events. *)
-module User : sig
+module rec User : sig
   (** Extensible tag classifying registered user events. *)
   type tag = ..
 
   (** Handle to a registered user event carrying payload ['a]. *)
-  type 'a t
+  type 'a t = [ `Runtime_events_user of 'a option ]
 
   (** [register name tag ty] registers a user event named [name] with [tag] and payload codec [ty]. *)
   val register : string -> tag -> 'a Type.t -> 'a t
@@ -149,9 +149,9 @@ module User : sig
 end
 
 (** Consumer callback suites passed to [read_poll]. *)
-module Callbacks : sig
+module rec Callbacks : sig
   (** Immutable or extensible consumer callback registry. *)
-  type t
+  type t = [ `Runtime_events_callbacks of int ]
 
   (** [create ?runtime_begin ?runtime_end ?runtime_counter ?alloc ?lifecycle ?lost_events ()]
       builds a callback suite for built-in runtime events. *)

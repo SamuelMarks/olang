@@ -49,8 +49,8 @@ module Scanning = struct
     | Src_fn of (unit -> char)
     | Src_chan of Stdlib.in_channel * bool
 
-  (** Lookahead state of a scanning buffer. *)
-  type in_channel = {
+  (** Internal lookahead state record of a scanning buffer. *)
+  type in_channel_repr = {
     src : source;
     src_name : string;
     mutable curr_char : char option;
@@ -60,14 +60,23 @@ module Scanning = struct
     mutable closed : bool;
   }
 
+  (** Lookahead state handle matching [scanf.mli]. *)
+  type in_channel = [ `Scanf_in_channel of bytes ]
+
   (** Deprecated alias for [in_channel]. *)
   type scanbuf = in_channel
 
   (** File path alias. *)
   type file_name = string
 
+  (** Zero-cost projection from internal record to {!in_channel}. *)
+  external to_ib : in_channel_repr -> in_channel = "%identity"
+
+  (** Zero-cost projection from {!in_channel} to internal record. *)
+  external of_ib : in_channel -> in_channel_repr = "%identity"
+
   (** Pulls one raw character from [ib.src] or marks [ib.at_eof <- true]. *)
-  let refill (ib : in_channel) : unit =
+  let refill (ib : in_channel_repr) : unit =
     if ib.closed || ib.at_eof then (
       ib.curr_char <- None;
       ib.has_peeked <- true;
@@ -104,12 +113,14 @@ module Scanning = struct
               ib.has_peeked <- true)
 
   (** Peeks the next available character in [ib] without advancing [char_count]. *)
-  let peek_char (ib : in_channel) : char option =
+  let peek_char (ib_h : in_channel) : char option =
+    let ib = of_ib ib_h in
     if not ib.has_peeked then refill ib;
     ib.curr_char
 
   (** Advances past the currently peeked character in [ib]. *)
-  let junk_char (ib : in_channel) : unit =
+  let junk_char (ib_h : in_channel) : unit =
+    let ib = of_ib ib_h in
     if not ib.has_peeked then refill ib;
     if Option.is_some ib.curr_char then (
       ib.char_count <- ib.char_count + 1;
@@ -124,55 +135,62 @@ module Scanning = struct
         junk_char ib;
         c
 
+  (** Returns current consumed character count of [ib]. *)
+  let count_chars (ib : in_channel) : int = (of_ib ib).char_count
+
   (** [from_string s] builds an in-memory scanning buffer over [s]. *)
   let from_string (s : string) : in_channel =
-    {
-      src = Src_string (s, ref 0);
-      src_name = "unnamed character string";
-      curr_char = None;
-      has_peeked = false;
-      at_eof = false;
-      char_count = 0;
-      closed = false;
-    }
+    to_ib
+      {
+        src = Src_string (s, ref 0);
+        src_name = "unnamed character string";
+        curr_char = None;
+        has_peeked = false;
+        at_eof = false;
+        char_count = 0;
+        closed = false;
+      }
 
   (** [from_function fn] builds a scanning buffer backed by [fn]. *)
   let from_function (fn : unit -> char) : in_channel =
-    {
-      src = Src_fn fn;
-      src_name = "unnamed function";
-      curr_char = None;
-      has_peeked = false;
-      at_eof = false;
-      char_count = 0;
-      closed = false;
-    }
+    to_ib
+      {
+        src = Src_fn fn;
+        src_name = "unnamed function";
+        curr_char = None;
+        has_peeked = false;
+        at_eof = false;
+        char_count = 0;
+        closed = false;
+      }
 
   (** [from_channel ic] wraps [Stdlib.in_channel] [ic]. *)
   let from_channel (ic : Stdlib.in_channel) : in_channel =
-    {
-      src = Src_chan (ic, false);
-      src_name = "unnamed pervasives input channel";
-      curr_char = None;
-      has_peeked = false;
-      at_eof = false;
-      char_count = 0;
-      closed = false;
-    }
+    to_ib
+      {
+        src = Src_chan (ic, false);
+        src_name = "unnamed pervasives input channel";
+        curr_char = None;
+        has_peeked = false;
+        at_eof = false;
+        char_count = 0;
+        closed = false;
+      }
 
   (** Helper opening [fname] with [flags]. *)
   let open_file_gen (fname : file_name) (flags : Stdlib.open_flag list) : in_channel =
     let fd = sys_open fname flags 0 in
     let ic = open_fd_in fd in
-    {
-      src = Src_chan (ic, true);
-      src_name = fname;
-      curr_char = None;
-      has_peeked = false;
-      at_eof = false;
-      char_count = 0;
-      closed = false;
-    }
+    to_ib
+      {
+        src = Src_chan (ic, true);
+        src_name = fname;
+        curr_char = None;
+        has_peeked = false;
+        at_eof = false;
+        char_count = 0;
+        closed = false;
+      }
 
   (** [open_in fname] opens [fname] in text mode. *)
   let open_in (fname : file_name) : in_channel =
@@ -189,7 +207,8 @@ module Scanning = struct
   let from_file_bin (fname : file_name) : in_channel = open_in_bin fname
 
   (** [close_in ib] marks [ib] closed and closes any underlying channel. *)
-  let close_in (ib : in_channel) : unit =
+  let close_in (ib_h : in_channel) : unit =
+    let ib = of_ib ib_h in
     if not ib.closed then (
       ib.closed <- true;
       match ib.src with
@@ -198,24 +217,25 @@ module Scanning = struct
 
   (** Shared [stdin] scanning buffer. *)
   let stdin : in_channel =
-    {
-      src = Src_chan (open_fd_in 0, false);
-      src_name = "-";
-      curr_char = None;
-      has_peeked = false;
-      at_eof = false;
-      char_count = 0;
-      closed = false;
-    }
+    to_ib
+      {
+        src = Src_chan (open_fd_in 0, false);
+        src_name = "-";
+        curr_char = None;
+        has_peeked = false;
+        at_eof = false;
+        char_count = 0;
+        closed = false;
+      }
 
   (** [end_of_input ib] peeks ahead and returns [true] iff no characters remain. *)
   let end_of_input (ib : in_channel) : bool = Option.is_none (peek_char ib)
 
   (** [beginning_of_input ib] returns `ib.char_count = 0`. *)
-  let beginning_of_input (ib : in_channel) : bool = ib.char_count = 0
+  let beginning_of_input (ib : in_channel) : bool = (of_ib ib).char_count = 0
 
   (** [name_of_input ib] returns [ib.src_name]. *)
-  let name_of_input (ib : in_channel) : string = ib.src_name
+  let name_of_input (ib : in_channel) : string = (of_ib ib).src_name
 end
 
 (** Type of format-directed scanners. *)
@@ -380,7 +400,7 @@ let scan_float_token (ib : Scanning.in_channel) (max_w : int) : float =
       | _ -> ()
   in
   loop ();
-  match float_of_string_opt (Buffer.contents b) with
+  match Stdlib.float_of_string_opt (Buffer.contents b) with
   | Some v -> v
   | None -> raise (Scan_failure "Scanf: invalid float token")
 
@@ -551,7 +571,7 @@ let execute_scan
             let tok = scan_int_token ib !width conv in
             match imod with
             | None -> (
-                match int_of_string_opt tok with
+                match Stdlib.int_of_string_opt tok with
                 | Some n -> apply_arg cur_fn ignored n
                 | None -> raise (Scan_failure "Scanf: integer overflow or syntax error"))
             | Some 'l' -> (
@@ -623,7 +643,7 @@ let execute_scan
             idx := next_i;
             apply_arg cur_fn ignored s
         | 'N' | 'n' | 'l' ->
-            apply_arg cur_fn ignored ib.Scanning.char_count
+            apply_arg cur_fn ignored (Scanning.count_chars ib)
         | 'r' ->
             let reader : Scanning.in_channel -> Obj.t = Obj.obj !cur_fn in
             let v = reader ib in

@@ -3,7 +3,7 @@
     heap locations and OCaml 5.4 interior [Atomic.Loc] record-field references. *)
 
 (** Mutable atomic heap cell holding a value of type ['a] with sequential consistency. *)
-type !'a t = 'a CamlinternalAtomic.t
+type !'a t = 'a Atomic.t
 
 (** [make v] allocates a new atomic cell initialized to [v].
     @param v Initial value stored in the atomic cell.
@@ -57,9 +57,9 @@ val decr : int t -> unit
 
 (** OCaml 5.4+ interior atomic field locations obtained via [[%atomic.loc r.field]] on
     [[@atomic]] record fields without separate heap-block indirection. *)
-module Loc : sig
+module rec Loc : sig
   (** Interior pointer to an [[@atomic]] mutable record field of type ['a]. *)
-  type !'a t = 'a CamlinternalAtomic.Loc.t
+  type !'a t = 'a Atomic.Loc.t
 
   (** [get loc] performs a sequentially consistent load from interior atomic field [loc].
       @param loc Interior atomic field location.

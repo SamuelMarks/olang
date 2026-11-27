@@ -405,6 +405,7 @@ version = "0.1.0"
 dependencies = [
  "olang-error",
  "olang-lower-hloml",
+ "olang-lower-oml",
  "olang-mlir",
  "olang-ports",
  "olang-sema",
@@ -468,6 +469,7 @@ name = "olang-opt"
 version = "0.1.0"
 dependencies = [
  "olang-error",
+ "olang-lower-oml",
  "olang-mlir",
  "olang-ports",
  "olang-types",

@@ -245,30 +245,29 @@ module type S = sig
       @param low Inclusive lower element bound.
       @param s Source set.
       @return Filtered increasing lazy sequence. *)
-  val to_seq_from : elt -> t -> elt Seq.t
+  val to_seq_from : elt -> t -> unit -> unit -> elt option
 
   (** Returns a lazy sequence of elements in increasing order.
       @param s Source set.
       @return Increasing lazy sequence. *)
-  val to_seq : t -> elt Seq.t
+  val to_seq : t -> unit -> unit -> elt option
 
   (** Returns a lazy sequence of elements in decreasing order.
       @param s Source set.
       @return Decreasing lazy sequence. *)
-  val to_rev_seq : t -> elt Seq.t
+  val to_rev_seq : t -> unit -> unit -> elt option
 
   (** Adds every element of [seq] into [s].
       @param seq Source element sequence.
       @param s Base set.
       @return Updated persistent set. *)
-  val add_seq : elt Seq.t -> t -> t
+  val add_seq : (unit -> unit -> elt option) -> t -> t
 
   (** Builds a set from lazy sequence [seq].
       @param seq Source element sequence.
       @return Persistent set. *)
-  val of_seq : elt Seq.t -> t
+  val of_seq : (unit -> unit -> elt option) -> t
 end
 
-(** Functor building a persistent height-balanced AVL set over ordered type [Ord].
-    @param Ord Ordered element specification. *)
-module Make (Ord : OrderedType) : S with type elt = Ord.t
+(** Functor building a persistent height-balanced AVL set over an ordered element type. *)
+module Make (_ : OrderedType) : S

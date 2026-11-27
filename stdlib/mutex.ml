@@ -3,7 +3,7 @@
     bindings and exception-safe [protect] critical sections. *)
 
 (** Abstract handle to an [olang-rt] custom-block OS mutex. *)
-type t
+type t = [ `Mutex_handle of nativeint ]
 
 (** Allocates an unlocked error-checking OS mutex in [olang-rt].
     @param () Unit argument.

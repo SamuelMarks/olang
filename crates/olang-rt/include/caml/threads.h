@@ -8,6 +8,7 @@
 #ifndef OLANG_CAML_THREADS_H
 #define OLANG_CAML_THREADS_H
 
+#include <caml/domain_state.h>
 #include <caml/mlvalues.h>
 
 #ifdef __cplusplus

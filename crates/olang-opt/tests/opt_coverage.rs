@@ -9,7 +9,7 @@ use olang_error::{OlangError, OlangResult};
 use olang_mlir::{MeliorBackend, MlirBackendPort, VerifiedMlirText};
 use olang_opt::{OlangOptArgs, OptAction, OptInputSource, execute_olang_opt};
 use olang_ports::fs::{FsPort, InMemoryFs};
-use olang_types::paths::MlirSourcePath;
+use olang_types::{compiler::OptPassPipeline, paths::MlirSourcePath};
 
 /// Non-panicking boolean assertion helper.
 ///
@@ -162,6 +162,90 @@ fn olang_opt_library_covers_all_branches_and_regions() -> OlangResult<()> {
     check(
         execute_olang_opt(&args_rt_bad, &mem, "", &mut b5).is_err(),
         "roundtrip file parse err",
+    )?;
+    Ok(())
+}
+
+/// Covers all `OptPassPipeline` CLI flags (`--hloml-canonicalize`, `--hloml-opt`,
+/// `--convert-hloml-to-oml`, `--oml-opt`, `--convert-oml-to-llvm`, `--O2`) over stdin and files.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn olang_opt_pass_pipelines_cover_all_flags_and_inputs() -> OlangResult<()> {
+    let mem = InMemoryFs::new();
+    let hloml_src = r#"module {
+  func.func @sq(%n: !hloml.int) -> !hloml.int {
+    %p = "hloml.int_mul"(%n, %n) : (!hloml.int, !hloml.int) -> !hloml.int
+    return %p : !hloml.int
+  }
+}
+"#;
+    mem.write_bytes(Path::new("/p/sq.mlir"), hloml_src.as_bytes())?;
+
+    for flag in [
+        "--hloml-canonicalize",
+        "--hloml-opt",
+        "--convert-hloml-to-oml",
+        "--O2",
+    ] {
+        let stdin_args = OlangOptArgs::parse(&[String::from(flag)])?;
+        let mut b_in = MeliorBackend::new();
+        let out_in = execute_olang_opt(&stdin_args, &mem, hloml_src, &mut b_in)?;
+        check(!out_in.is_empty(), flag)?;
+
+        let file_args = OlangOptArgs::parse(&[String::from(flag), String::from("/p/sq.mlir")])?;
+        let mut b_f = MeliorBackend::new();
+        let out_f = execute_olang_opt(&file_args, &mem, "", &mut b_f)?;
+        check(!out_f.is_empty(), flag)?;
+    }
+
+    let roundtrip_pipe = OlangOptArgs {
+        action: OptAction::RunPipeline(OptPassPipeline::RoundtripOnly),
+        input: OptInputSource::Stdin,
+    };
+    let mut b_rt = MeliorBackend::new();
+    check(
+        execute_olang_opt(&roundtrip_pipe, &mem, hloml_src, &mut b_rt)?.contains("hloml.int_mul"),
+        "RunPipeline(RoundtripOnly)",
+    )?;
+
+    let oml_src = r#"module {
+  func.func @leaf(%ds: !oml.domain_state, %x: i64) -> !oml.value {
+    "oml.poll_safepoint"(%ds) : (!oml.domain_state) -> ()
+    %t = "oml.tag_int"(%x) : (i64) -> !oml.value
+    return %t : !oml.value
+  }
+}
+"#;
+    let oml_opt_args = OlangOptArgs::parse(&[String::from("--oml-opt")])?;
+    let mut b_oml = MeliorBackend::new();
+    let oml_opt_out = execute_olang_opt(&oml_opt_args, &mem, oml_src, &mut b_oml)?;
+    check(
+        !oml_opt_out.contains("oml.poll_safepoint"),
+        "--oml-opt prunes leaf safepoint",
+    )?;
+
+    let oml_llvm_args = OlangOptArgs::parse(&[String::from("--convert-oml-to-llvm")])?;
+    let mut b_llvm = MeliorBackend::new();
+    let llvm_out = execute_olang_opt(&oml_llvm_args, &mem, &oml_opt_out, &mut b_llvm)?;
+    check(
+        llvm_out.contains("llvm.func @leaf") && llvm_out.contains("@olang_frametable_"),
+        "--convert-oml-to-llvm emits llvm.func + frametable",
+    )?;
+
+    let missing_pipe =
+        OlangOptArgs::parse(&[String::from("--O2"), String::from("/p/missing.mlir")])?;
+    let mut b_miss = MeliorBackend::new();
+    check(
+        execute_olang_opt(&missing_pipe, &mem, "", &mut b_miss).is_err(),
+        "RunPipeline missing file err",
+    )?;
+    let bad_pipe = OlangOptArgs::parse(&[String::from("--O2")])?;
+    let mut b_bad = MeliorBackend::new();
+    check(
+        execute_olang_opt(&bad_pipe, &mem, "bad mlir", &mut b_bad).is_err(),
+        "RunPipeline parse err",
     )?;
     Ok(())
 }

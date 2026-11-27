@@ -3,7 +3,13 @@
     one-shot continuation linearity guards, and deep/shallow handler dispatchers. *)
 
 (** Extensible GADT classifying effect operations whose resumption delivers ['a]. *)
-type _ t = ..
+type 'a t = 'a Effect.t = ..
+
+(** Raw callstack snapshot matching {!Printexc.raw_backtrace}. *)
+type raw_backtrace = int array
+
+(** Raises [exn_val] while attaching [bt] as the active raw backtrace in [olang-rt]. *)
+external raw_raise_with_backtrace : exn -> raw_backtrace -> 'a = "%raise_with_backtrace"
 
 (** Raised when [perform] reaches the domain root stack without matching any handler. *)
 exception Unhandled : 'a t -> exn
@@ -50,15 +56,35 @@ external resume_fiber : ('a, 'b) raw_fiber -> ('c -> 'a) -> 'c -> 'b = "%resume"
     @param k Suspended continuation handle.
     @param max_frames Maximum number of frames to inspect.
     @return Raw backtrace snapshot. *)
-external cont_get_callstack :
-  ('a, 'b) raw_cont -> int -> Printexc.raw_backtrace = "caml_get_continuation_callstack"
+external cont_get_callstack_deep :
+  ('a, 'b) Effect.Deep.continuation -> int -> raw_backtrace = "caml_get_continuation_callstack"
+
+(** Captures up to [max_frames] callstack entries from a suspended shallow continuation. *)
+external cont_get_callstack_shallow :
+  ('a, 'b) Effect.Shallow.continuation -> int -> raw_backtrace = "caml_get_continuation_callstack"
+
+(** Atomically extracts the linear fiber pointer from a deep continuation [k]. *)
+external deep_continuation_use :
+  ('a, 'b) Effect.Deep.continuation -> ('a, 'b) raw_fiber = "caml_continuation_use"
+
+(** Atomically extracts the linear fiber pointer from a shallow continuation [k]. *)
+external shallow_continuation_use :
+  ('a, 'b) Effect.Shallow.continuation -> ('a, 'b) raw_fiber = "caml_continuation_use"
+
+(** Reperforms an unhandled effect [eff] to the parent fiber while chaining deep [cont]. *)
+external reperform_deep :
+  'a t -> ('a, 'b) Effect.Deep.continuation -> 'a = "%reperform"
+
+(** Reperforms an unhandled effect [eff] to the parent fiber while chaining shallow [cont]. *)
+external reperform_shallow :
+  'a t -> ('a, 'b) Effect.Shallow.continuation -> 'a = "%reperform"
 
 let () = register_effect_exns Continuation_already_resumed
 
 (** Deep algebraic effect handlers keeping the same handler installed across resumptions. *)
 module Deep = struct
   (** Delimited one-shot deep continuation expecting ['a] and producing ['b]. *)
-  type (-'a, +'b) continuation = ('a, 'b) raw_cont
+  type (-'a, +'b) continuation = ('a, 'b) Effect.Deep.continuation
 
   (** Allocates a fresh child fiber stack configured with deep return, exception, and effect hooks.
       @param retc Normal-return continuation clause.
@@ -76,14 +102,14 @@ module Deep = struct
       @param v Value returned at the suspended [perform] site.
       @return Handler result of type ['b]. *)
   let continue (k : ('a, 'b) continuation) (v : 'a) : 'b =
-    resume_fiber (continuation_use k) (fun x -> x) v
+    resume_fiber (deep_continuation_use k) (fun x -> x) v
 
   (** [discontinue k exn] consumes [k] once and raises [exn] at the suspended [perform] site.
       @param k Captured deep continuation.
       @param exn Exception to raise inside the resumed fiber.
       @return Handler result of type ['b]. *)
   let discontinue (k : ('a, 'b) continuation) (exn_val : exn) : 'b =
-    resume_fiber (continuation_use k) (fun e -> raise e) exn_val
+    resume_fiber (deep_continuation_use k) (fun e -> raise e) exn_val
 
   (** [discontinue_with_backtrace k exn bt] consumes [k] once and raises [exn] with [bt].
       @param k Captured deep continuation.
@@ -93,14 +119,14 @@ module Deep = struct
   let discontinue_with_backtrace
       (k : ('a, 'b) continuation)
       (exn_val : exn)
-      (bt : Printexc.raw_backtrace) : 'b =
+      (bt : raw_backtrace) : 'b =
     resume_fiber
-      (continuation_use k)
-      (fun (e, raw_bt) -> Printexc.raise_with_backtrace e raw_bt)
+      (deep_continuation_use k)
+      (fun (e, raw_bt) -> raw_raise_with_backtrace e raw_bt)
       (exn_val, bt)
 
   (** Full deep handler record specifying return, exception, and higher-rank effect clauses. *)
-  type (-'a, 'b) effect_handler = {
+  type (-'a, 'b) effect_handler = [ `Deep_effect_handler of ('a -> 'b) ] = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'b) continuation -> 'b) option;
@@ -115,13 +141,13 @@ module Deep = struct
     let effc_dispatch eff k =
       match h.effc eff with
       | Some clause -> clause k
-      | None -> reperform eff k
+      | None -> reperform_deep eff k
     in
     let init_cont = alloc_stack h.retc h.exnc effc_dispatch in
-    resume_fiber (continuation_use init_cont) f x
+    resume_fiber (deep_continuation_use init_cont) f x
 
   (** Deep effect-only handler record preserving identity return and exception propagation. *)
-  type 'a handler = {
+  type 'a handler = [ `Deep_handler of 'a option ] = {
     effc : 'b. 'b t -> (('b, 'a) continuation -> 'a) option;
   }
 
@@ -134,23 +160,23 @@ module Deep = struct
     let effc_dispatch eff k =
       match h.effc eff with
       | Some clause -> clause k
-      | None -> reperform eff k
+      | None -> reperform_deep eff k
     in
     let init_cont = alloc_stack (fun v -> v) (fun e -> raise e) effc_dispatch in
-    resume_fiber (continuation_use init_cont) f x
+    resume_fiber (deep_continuation_use init_cont) f x
 
   (** [get_callstack k max_frames] snapshots up to [max_frames] stack entries from [k].
       @param k Suspended deep continuation.
       @param max_frames Maximum frame count.
       @return Raw backtrace of [k]. *)
-  let get_callstack (k : ('a, 'b) continuation) (max_frames : int) : Printexc.raw_backtrace =
-    cont_get_callstack k max_frames
+  let get_callstack (k : ('a, 'b) continuation) (max_frames : int) : raw_backtrace =
+    cont_get_callstack_deep k max_frames
 end
 
 (** Shallow algebraic effect handlers requiring an explicit handler on every single-step resume. *)
 module Shallow = struct
   (** Delimited one-shot shallow continuation expecting ['a] and ultimately returning ['b]. *)
-  type (-'a, +'b) continuation = ('a, 'b) raw_cont
+  type (-'a, +'b) continuation = ('a, 'b) Effect.Shallow.continuation
 
   (** Allocates an unstarted shallow fiber stack whose initial resume invokes [f].
       @param f Entry function for the shallow fiber.
@@ -180,7 +206,7 @@ module Shallow = struct
   let fiber (f : 'a -> 'b) : ('a, 'b) continuation = alloc_shallow_fiber f
 
   (** Shallow handler record installed for a single execution step. *)
-  type ('a, 'b) handler = {
+  type ('a, 'b) handler = [ `Shallow_handler of ('a -> 'b) ] = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'a) continuation -> 'b) option;
@@ -200,9 +226,9 @@ module Shallow = struct
     let effc_dispatch eff k_next =
       match h.effc eff with
       | Some clause -> clause k_next
-      | None -> reperform eff k_next
+      | None -> reperform_shallow eff k_next
     in
-    resume_shallow (continuation_use k) step_fn step_arg h.retc h.exnc effc_dispatch
+    resume_shallow (shallow_continuation_use k) step_fn step_arg h.retc h.exnc effc_dispatch
 
   (** [continue_with k v h] consumes [k] once and runs one step delivering [v] under [h].
       @param k Suspended shallow continuation.
@@ -235,11 +261,11 @@ module Shallow = struct
   let discontinue_with_backtrace
       (k : ('c, 'a) continuation)
       (exn_val : exn)
-      (bt : Printexc.raw_backtrace)
+      (bt : raw_backtrace)
       (h : ('a, 'b) handler) : 'b =
     run_step
       k
-      (fun (e, raw_bt) -> Printexc.raise_with_backtrace e raw_bt)
+      (fun (e, raw_bt) -> raw_raise_with_backtrace e raw_bt)
       (exn_val, bt)
       h
 
@@ -247,6 +273,6 @@ module Shallow = struct
       @param k Suspended shallow continuation.
       @param max_frames Maximum frame count.
       @return Raw backtrace of [k]. *)
-  let get_callstack (k : ('a, 'b) continuation) (max_frames : int) : Printexc.raw_backtrace =
-    cont_get_callstack k max_frames
+  let get_callstack (k : ('a, 'b) continuation) (max_frames : int) : raw_backtrace =
+    cont_get_callstack_shallow k max_frames
 end

@@ -1,0 +1,531 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Extensive CI, PyPI pre-commit hook execution, cross-platform LIT verification,
+# and tagged v* OS+arch binary/package releases for the olang OCaml 5.x compiler.
+
+name: CI & Release
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    tags:
+      - "v*"
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  pre-commit:
+    name: Pre-commit (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: linux-x86_64
+            os: ubuntu-24.04
+          - label: macos-aarch64
+            os: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM/MLIR 23 and build dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            pkg-config \
+            zlib1g-dev \
+            libzstd-dev \
+            libffi-dev \
+            libxml2-dev \
+            libncurses-dev
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
+          CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+          ARCH="$(dpkg --print-architecture)"
+          echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-23-dev \
+            llvm-23-tools \
+            libmlir-23-dev \
+            mlir-23-tools \
+            libpolly-23-dev \
+            libclang-23-dev
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
+          echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
+
+      - name: Install LLVM/MLIR 23 (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm@23
+          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
+
+      - name: Verify LLVM/MLIR 23 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm-config --version
+          mlir-tblgen --version
+          FileCheck --version
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt, llvm-tools-preview, rust-docs
+
+      - name: Install Rust nightly toolchain for branch coverage
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install nightly --profile minimal --component llvm-tools-preview
+          rustc --version
+          rustc +nightly --version
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: pre-commit-${{ matrix.label }}
+
+      - name: Set up Python for PyPI pre-commit
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install PyPI pre-commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip pre-commit
+          pre-commit --version
+
+      - name: Run all pre-commit hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          pre-commit run --all-files --show-diff-on-failure --verbose
+
+      - name: Verify clean working tree after pre-commit hooks
+        shell: bash
+        run: |
+          set -euo pipefail
+          git diff --exit-code
+
+      - name: Upload branch coverage summary
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: llvm-cov-summary-${{ matrix.label }}
+          path: target/llvm-cov-summary.json
+          if-no-files-found: ignore
+          retention-days: 14
+
+  deny:
+    name: Dependency & License Audit (cargo-deny)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny policy checks
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo deny check
+
+  cross-platform-test:
+    name: Build, Lint, Test & LIT (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM/MLIR 23 and build dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            pkg-config \
+            zlib1g-dev \
+            libzstd-dev \
+            libffi-dev \
+            libxml2-dev \
+            libncurses-dev
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
+          CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+          ARCH="$(dpkg --print-architecture)"
+          echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-23-dev \
+            llvm-23-tools \
+            libmlir-23-dev \
+            mlir-23-tools \
+            libpolly-23-dev \
+            libclang-23-dev
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
+          echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
+
+      - name: Install LLVM/MLIR 23 (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm@23
+          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt, llvm-tools-preview, rust-docs
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: test-${{ matrix.target }}
+
+      - name: Set up Python and llvm-lit
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install lit from PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip lit
+          lit --version
+
+      - name: Check Rust formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo fmt --all -- --check
+
+      - name: Build workspace and all targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --all-targets --locked
+
+      - name: Run Clippy with strict workspace lints
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Build rustdoc with warnings denied
+        shell: bash
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          set -euo pipefail
+          cargo doc --workspace --no-deps --locked
+
+      - name: Run workspace unit and integration tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --workspace --locked
+
+      - name: Run SPDX, documentation, and hygiene audits
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p olang-test -- spdx-audit
+          cargo run --locked -p olang-test -- doc-audit
+          cargo run --locked -p olang-test -- hygiene-audit
+
+      - name: Configure and run LLVM LIT & FileCheck suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo run --locked -p olang-test -- configure-lit \
+            --filecheck-bin "${MLIR_SYS_230_PREFIX}/bin/FileCheck"
+          lit -v \
+            tests/lit/HLOML \
+            tests/lit/OML \
+            tests/lit/Driver \
+            tests/lit/Lexer \
+            tests/lit/Parser \
+            tests/lit/Lower
+
+      - name: Publish bring-up readiness matrix to step summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          {
+            echo "### olang Readiness Matrix (\`${{ matrix.target }}\`)"
+            echo ""
+            cargo run --locked -p olang-test -- matrix --format markdown
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+  build-release:
+    name: Build Release Package (${{ matrix.target }})
+    needs:
+      - pre-commit
+      - deny
+      - cross-platform-test
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            platform: linux-x86_64
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            platform: linux-aarch64
+          - os: macos-15
+            target: aarch64-apple-darwin
+            platform: macos-aarch64
+          - os: macos-15-intel
+            target: x86_64-apple-darwin
+            platform: macos-x86_64
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM/MLIR 23 and build dependencies (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            pkg-config \
+            zlib1g-dev \
+            libzstd-dev \
+            libffi-dev \
+            libxml2-dev \
+            libncurses-dev
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
+          CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+          ARCH="$(dpkg --print-architecture)"
+          echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            llvm-23-dev \
+            llvm-23-tools \
+            libmlir-23-dev \
+            mlir-23-tools \
+            libpolly-23-dev \
+            libclang-23-dev
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
+          echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
+
+      - name: Install LLVM/MLIR 23 (macOS)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install llvm@23
+          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and release build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binaries and runtime static library
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --workspace --bins --release --locked
+          cargo build -p olang-rt --release --locked
+
+      - name: Smoke-test release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/olang-fc1 --version
+          ./target/release/olang-opt --dump-dialects
+          ./target/release/olang-test --version
+          if [ -x ./target/release/olang ]; then
+            ./target/release/olang --version
+          fi
+
+      - name: Package OS+arch release archive and SHA-256 checksum
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          DIST_DIR="${RUNNER_TEMP}/olang-dist"
+          PKG_NAME="olang-${TAG}-${PLATFORM}-${TARGET}"
+          STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
+          ARCHIVE="${PKG_NAME}.tar.gz"
+
+          rm -rf "${DIST_DIR}"
+          mkdir -p \
+            "${STAGE_DIR}/bin" \
+            "${STAGE_DIR}/lib" \
+            "${STAGE_DIR}/include" \
+            "${STAGE_DIR}/share/olang"
+
+          for bin in olang olang-fc1 olang-opt olang-test; do
+            if [ -f "target/release/${bin}" ]; then
+              install -m 0755 "target/release/${bin}" "${STAGE_DIR}/bin/${bin}"
+            fi
+          done
+
+          install -m 0644 target/release/libolang_rt.a "${STAGE_DIR}/lib/libolang_rt.a"
+          cp -R crates/olang-rt/include/caml "${STAGE_DIR}/include/caml"
+          cp -R dialects "${STAGE_DIR}/share/olang/dialects"
+          cp -R stdlib "${STAGE_DIR}/share/olang/stdlib"
+          install -m 0644 LICENSE README.md REUSE.toml "${STAGE_DIR}/"
+
+          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/${ARCHIVE}" "${PKG_NAME}"
+
+          if command -v sha256sum >/dev/null 2>&1; then
+            (cd "${DIST_DIR}" && sha256sum "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          else
+            (cd "${DIST_DIR}" && shasum -a 256 "${ARCHIVE}" > "${ARCHIVE}.sha256")
+          fi
+
+          ls -lh "${DIST_DIR}/${ARCHIVE}" "${DIST_DIR}/${ARCHIVE}.sha256"
+          cat "${DIST_DIR}/${ARCHIVE}.sha256"
+
+      - name: Upload OS+arch release artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-${{ matrix.platform }}-${{ matrix.target }}
+          path: |
+            ${{ runner.temp }}/olang-dist/olang-*.tar.gz
+            ${{ runner.temp }}/olang-dist/olang-*.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: Publish GitHub Release (${{ github.ref_name }})
+    needs:
+      - build-release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download all OS+arch release artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: release-*
+          path: ${{ runner.temp }}/release-assets
+          merge-multiple: true
+
+      - name: Assemble combined SHA256SUMS.txt and verify checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "${RUNNER_TEMP}/release-assets"
+          cat olang-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          sha256sum --check SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release with OS+arch packages
+        uses: softprops/action-gh-release@v3
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true
+          files: |
+            ${{ runner.temp }}/release-assets/olang-*.tar.gz
+            ${{ runner.temp }}/release-assets/olang-*.tar.gz.sha256
+            ${{ runner.temp }}/release-assets/SHA256SUMS.txt

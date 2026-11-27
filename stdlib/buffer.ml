@@ -2,6 +2,11 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Buffer] — amortized-doubling
     extensible byte buffers with UTF-8/UTF-16 encoders and binary integer writers. *)
 
+open Stdlib
+
+(** Internal mutable record implementation for {!Buffer}. *)
+module Impl = struct
+
 (** Allocates an uninitialized/zeroed mutable [bytes] block of length [n]. *)
 external create_bytes : int -> bytes = "caml_create_bytes"
 
@@ -529,3 +534,140 @@ let of_seq (s : char Seq.t) : t =
   let b = create 32 in
   add_seq b s;
   b
+
+end
+
+(** Mutable extensible byte buffer handle matching [buffer.mli]. *)
+type t = [ `Buffer_handle of bytes ]
+
+(** Zero-cost projection from internal buffer constructor to exported {!t}. *)
+external lift_ret : ('a -> Impl.t) -> ('a -> t) = "%identity"
+
+(** Zero-cost projection from internal unary/curried buffer operation to exported {!t}. *)
+external lift_arg : (Impl.t -> 'r) -> (t -> 'r) = "%identity"
+
+(** Zero-cost projection from binary buffer-to-buffer operation to exported {!t}. *)
+external lift_bin : (Impl.t -> Impl.t -> unit) -> (t -> t -> unit) = "%identity"
+
+(** Zero-cost projection from channel-and-buffer writer to exported {!t}. *)
+external lift_out : (out_channel -> Impl.t -> unit) -> (out_channel -> t -> unit) = "%identity"
+
+(** Allocates an empty extensible buffer with initial internal capacity [n]. *)
+let create : int -> t = lift_ret Impl.create
+
+(** Returns a fresh immutable [string] copy of accumulated bytes. *)
+let contents : t -> string = lift_arg Impl.contents
+
+(** Returns a fresh mutable [bytes] copy of accumulated bytes. *)
+let to_bytes : t -> bytes = lift_arg Impl.to_bytes
+
+(** Extracts substring [b.(ofs .. ofs + len - 1)]. *)
+let sub : t -> int -> int -> string = lift_arg Impl.sub
+
+(** Copies [len] bytes from [src] into [dst]. *)
+let blit : t -> int -> bytes -> int -> int -> unit = lift_arg Impl.blit
+
+(** Returns byte [n] of buffer [b]. *)
+let nth : t -> int -> char = lift_arg Impl.nth
+
+(** Returns current accumulated byte length. *)
+let length : t -> int = lift_arg Impl.length
+
+(** Empties [b] while keeping internal storage. *)
+let clear : t -> unit = lift_arg Impl.clear
+
+(** Empties [b] and restores initial storage. *)
+let reset : t -> unit = lift_arg Impl.reset
+
+(** Appends character [c] to [b]. *)
+let add_char : t -> char -> unit = lift_arg Impl.add_char
+
+(** Appends UTF-8 encoding of Unicode scalar [u] to [b]. *)
+let add_utf_8_uchar : t -> int -> unit = lift_arg Impl.add_utf_8_uchar
+
+(** Appends UTF-16LE encoding of Unicode scalar [u] to [b]. *)
+let add_utf_16le_uchar : t -> int -> unit = lift_arg Impl.add_utf_16le_uchar
+
+(** Appends UTF-16BE encoding of Unicode scalar [u] to [b]. *)
+let add_utf_16be_uchar : t -> int -> unit = lift_arg Impl.add_utf_16be_uchar
+
+(** Appends [s] to [b]. *)
+let add_string : t -> string -> unit = lift_arg Impl.add_string
+
+(** Appends [s] to [b]. *)
+let add_bytes : t -> bytes -> unit = lift_arg Impl.add_bytes
+
+(** Appends substring slice to [b]. *)
+let add_substring : t -> string -> int -> int -> unit = lift_arg Impl.add_substring
+
+(** Appends subbytes slice to [b]. *)
+let add_subbytes : t -> bytes -> int -> int -> unit = lift_arg Impl.add_subbytes
+
+(** Appends variable-substituted template [s] to [b]. *)
+let add_substitute : t -> (string -> string) -> string -> unit = lift_arg Impl.add_substitute
+
+(** Appends contents of [b2] onto [b1]. *)
+let add_buffer : t -> t -> unit = lift_bin Impl.add_buffer
+
+(** Reads [len] bytes from [ic] into [b]. *)
+let add_channel : t -> in_channel -> int -> unit = lift_arg Impl.add_channel
+
+(** Writes contents of [b] to [oc]. *)
+let output_buffer : out_channel -> t -> unit = lift_out Impl.output_buffer
+
+(** Truncates [b] to length [n]. *)
+let truncate : t -> int -> unit = lift_arg Impl.truncate
+
+(** Returns lazy character sequence over [b]. *)
+let to_seq : t -> unit -> unit -> char option = lift_arg Impl.to_seq
+
+(** Returns indexed lazy character sequence over [b]. *)
+let to_seqi : t -> unit -> unit -> (int * char) option = lift_arg Impl.to_seqi
+
+(** Appends characters of [s] onto [b]. *)
+let add_seq : t -> (unit -> unit -> char option) -> unit = lift_arg Impl.add_seq
+
+(** Builds fresh buffer from sequence [s]. *)
+let of_seq : (unit -> unit -> char option) -> t = lift_ret Impl.of_seq
+
+(** Appends unsigned 8-bit integer to [b]. *)
+let add_uint8 : t -> int -> unit = lift_arg Impl.add_uint8
+
+(** Appends signed 8-bit integer to [b]. *)
+let add_int8 : t -> int -> unit = lift_arg Impl.add_int8
+
+(** Appends native-endian unsigned 16-bit integer to [b]. *)
+let add_uint16_ne : t -> int -> unit = lift_arg Impl.add_uint16_ne
+
+(** Appends big-endian unsigned 16-bit integer to [b]. *)
+let add_uint16_be : t -> int -> unit = lift_arg Impl.add_uint16_be
+
+(** Appends little-endian unsigned 16-bit integer to [b]. *)
+let add_uint16_le : t -> int -> unit = lift_arg Impl.add_uint16_le
+
+(** Appends native-endian signed 16-bit integer to [b]. *)
+let add_int16_ne : t -> int -> unit = lift_arg Impl.add_int16_ne
+
+(** Appends big-endian signed 16-bit integer to [b]. *)
+let add_int16_be : t -> int -> unit = lift_arg Impl.add_int16_be
+
+(** Appends little-endian signed 16-bit integer to [b]. *)
+let add_int16_le : t -> int -> unit = lift_arg Impl.add_int16_le
+
+(** Appends native-endian 32-bit integer to [b]. *)
+let add_int32_ne : t -> int32 -> unit = lift_arg Impl.add_int32_ne
+
+(** Appends big-endian 32-bit integer to [b]. *)
+let add_int32_be : t -> int32 -> unit = lift_arg Impl.add_int32_be
+
+(** Appends little-endian 32-bit integer to [b]. *)
+let add_int32_le : t -> int32 -> unit = lift_arg Impl.add_int32_le
+
+(** Appends native-endian 64-bit integer to [b]. *)
+let add_int64_ne : t -> int64 -> unit = lift_arg Impl.add_int64_ne
+
+(** Appends big-endian 64-bit integer to [b]. *)
+let add_int64_be : t -> int64 -> unit = lift_arg Impl.add_int64_be
+
+(** Appends little-endian 64-bit integer to [b]. *)
+let add_int64_le : t -> int64 -> unit = lift_arg Impl.add_int64_le

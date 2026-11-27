@@ -4,13 +4,17 @@
 //! Executes preprocessing (`-E`), UTF-8 lexical tokenization (`-dump-tokens`), canonical
 //! AST unparsing (`-fdebug-unparse`), OCaml 5.5.2 semantic type-checking (`-fsyntax-only`),
 //! resolved symbol table dumping (`-fdebug-dump-symbols`), `.ocmi` compiled interface
-//! emission (`-emit-cmi`), and `hloml` MLIR dialect lowering (`-emit-hloml`).
+//! emission (`-emit-cmi`), `hloml` lowering (`-emit-hloml`), `oml` lowering (`-emit-oml`),
+//! and MLIR `llvm` dialect lowering with GC frametables (`-emit-llvm-dialect`).
 
 use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
-use olang_lower_hloml::{lower_implementation_to_hloml, lower_interface_to_hloml};
-use olang_mlir::MeliorBackend;
+use olang_lower_hloml::{
+    lower_implementation_to_hloml, lower_interface_to_hloml, lower_typed_module_to_spec,
+};
+use olang_lower_oml::{lower_hloml_spec_to_llvm_dialect, lower_hloml_spec_to_oml};
+use olang_mlir::{MeliorBackend, MlirBackendPort};
 use olang_ports::fs::FsPort;
 use olang_sema::{
     SemaConfig, TypedModule, check_implementation, check_interface, checker::SemaDiagnostic,
@@ -236,18 +240,23 @@ fn typecheck_unit(
     }
 }
 
-/// Executes an [`Fc1Command`], returning both `stdout` and non-fatal `stderr` warnings.
+/// Executes an [`Fc1Command`] with an injectable [`MlirBackendPort`].
 ///
 /// # Arguments
 /// * `cmd` - Validated [`Fc1Command`].
 /// * `fs` - [`FsPort`] used to read inputs, load `-I` `.ocmi` units, and persist `-o` artifacts.
+/// * `backend` - [`MlirBackendPort`] used by `-emit-hloml`, `-emit-oml`, and `-emit-llvm-dialect`.
 ///
 /// # Returns
 /// [`Fc1Execution`] containing `stdout` and `stderr`.
 ///
 /// # Errors
-/// Returns an [`OlangError`] on I/O, lexical, syntax, semantic, or unimplemented-phase failures.
-pub fn execute_fc1_full(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<Fc1Execution> {
+/// Returns an [`OlangError`] on I/O, lexical, syntax, semantic, or MLIR lowering/verification failures.
+pub fn execute_fc1_with_backend(
+    cmd: &Fc1Command,
+    fs: &dyn FsPort,
+    backend: &mut dyn MlirBackendPort,
+) -> OlangResult<Fc1Execution> {
     match cmd {
         Fc1Command::ShowVersion => {
             let mut banner = String::from("olang-fc1 0.1.0 (clean-room OCaml 5.5.2 frontend)");
@@ -268,9 +277,25 @@ pub fn execute_fc1_full(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<Fc1Exe
                 include_dirs: include_dirs.clone(),
                 emit_ocmi_output: output_path.clone(),
             };
-            run_fc1_phase(*phase, input, &source_text, &sema_cfg, fs)
+            run_fc1_phase(*phase, input, &source_text, &sema_cfg, fs, backend)
         }
     }
+}
+
+/// Executes an [`Fc1Command`], returning both `stdout` and non-fatal `stderr` warnings.
+///
+/// # Arguments
+/// * `cmd` - Validated [`Fc1Command`].
+/// * `fs` - [`FsPort`] used to read inputs, load `-I` `.ocmi` units, and persist `-o` artifacts.
+///
+/// # Returns
+/// [`Fc1Execution`] containing `stdout` and `stderr`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on I/O, lexical, syntax, semantic, or MLIR lowering/verification failures.
+pub fn execute_fc1_full(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<Fc1Execution> {
+    let mut backend = MeliorBackend::new();
+    execute_fc1_with_backend(cmd, fs, &mut backend)
 }
 
 /// Dispatches a single [`FrontendPhase`] on pre-loaded `source_text`.
@@ -281,18 +306,20 @@ pub fn execute_fc1_full(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<Fc1Exe
 /// * `source_text` - UTF-8 source buffer.
 /// * `sema_cfg` - [`SemaConfig`].
 /// * `fs` - [`FsPort`] implementation.
+/// * `backend` - [`MlirBackendPort`] implementation.
 ///
 /// # Returns
 /// [`Fc1Execution`] containing `stdout` and `stderr`.
 ///
 /// # Errors
-/// Returns an [`OlangError`] on frontend, semantic, lowering, or unimplemented-phase errors.
+/// Returns an [`OlangError`] on frontend, semantic, or MLIR lowering/verification errors.
 fn run_fc1_phase(
     phase: FrontendPhase,
     input: &Fc1SourceInput,
     source_text: &str,
     sema_cfg: &SemaConfig,
     fs: &dyn FsPort,
+    backend: &mut dyn MlirBackendPort,
 ) -> OlangResult<Fc1Execution> {
     match phase {
         FrontendPhase::Preprocess => {
@@ -350,7 +377,7 @@ fn run_fc1_phase(
             let typed = typecheck_unit(input, source_text, sema_cfg, fs)?;
             let mut stdout = emit_verified_cmi(&typed, input.as_path(), sema_cfg, Some(fs))?;
             if !stdout.is_empty() {
-                stdout.push('\n');
+                stdout.push(char::from(0x0A));
             }
             Ok(Fc1Execution {
                 stdout,
@@ -358,21 +385,20 @@ fn run_fc1_phase(
             })
         }
         FrontendPhase::EmitHloml => {
-            let mut backend = MeliorBackend::new();
             let (verified, warnings) = match input {
                 Fc1SourceInput::Implementation(ml) => lower_implementation_to_hloml(
                     ml.as_path(),
                     source_text,
                     sema_cfg,
                     Some(fs),
-                    &mut backend,
+                    backend,
                 )?,
                 Fc1SourceInput::Interface(mli) => lower_interface_to_hloml(
                     mli.as_path(),
                     source_text,
                     sema_cfg,
                     Some(fs),
-                    &mut backend,
+                    backend,
                 )?,
             };
             Ok(Fc1Execution {
@@ -381,12 +407,45 @@ fn run_fc1_phase(
             })
         }
         FrontendPhase::EmitOml | FrontendPhase::EmitLlvmDialect => {
-            Err(OlangError::PhaseNotImplemented {
-                phase_name: phase.canonical_name(),
-                cli_flag: phase.cli_flag(),
-            })
+            run_midend_lowering_phase(phase, input, source_text, sema_cfg, fs, backend)
         }
     }
+}
+
+/// Lowers a `.ml` or `.mli` unit through `hloml` into verified `oml` or MLIR `llvm` dialect IR.
+///
+/// # Arguments
+/// * `phase` - [`FrontendPhase::EmitOml`] or [`FrontendPhase::EmitLlvmDialect`].
+/// * `input` - Validated [`Fc1SourceInput`].
+/// * `source_text` - UTF-8 source buffer.
+/// * `sema_cfg` - [`SemaConfig`].
+/// * `fs` - [`FsPort`] implementation.
+/// * `backend` - [`MlirBackendPort`] implementation.
+///
+/// # Returns
+/// [`Fc1Execution`] containing verified MLIR `stdout` and semantic warning `stderr`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on semantic or MLIR lowering/verification failure.
+fn run_midend_lowering_phase(
+    phase: FrontendPhase,
+    input: &Fc1SourceInput,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    fs: &dyn FsPort,
+    backend: &mut dyn MlirBackendPort,
+) -> OlangResult<Fc1Execution> {
+    let typed = typecheck_unit(input, source_text, sema_cfg, fs)?;
+    let hloml_spec = lower_typed_module_to_spec(&typed)?;
+    let verified = if phase == FrontendPhase::EmitOml {
+        lower_hloml_spec_to_oml(&typed.unit_name, &hloml_spec, backend)?
+    } else {
+        lower_hloml_spec_to_llvm_dialect(&typed.unit_name, &hloml_spec, backend)?
+    };
+    Ok(Fc1Execution {
+        stdout: verified.as_str().to_owned(),
+        stderr: format_warnings(&typed.warnings),
+    })
 }
 
 /// Executes an [`Fc1Command`] and returns its `stdout` string.

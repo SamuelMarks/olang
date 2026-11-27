@@ -207,36 +207,32 @@ module Make (Ord : OrderedType) = struct
   let rec min_elt (s : t) : elt =
     match s with
     | Empty -> raise Not_found
-    | Node { l = Empty; v; _ } -> v
-    | Node { l; _ } -> min_elt l
+    | Node { l; v; _ } -> (match l with Empty -> v | _ -> min_elt l)
 
   (** Optional counterpart to {!min_elt}. *)
   let rec min_elt_opt (s : t) : elt option =
     match s with
     | Empty -> None
-    | Node { l = Empty; v; _ } -> Some v
-    | Node { l; _ } -> min_elt_opt l
+    | Node { l; v; _ } -> (match l with Empty -> Some v | _ -> min_elt_opt l)
 
   (** Returns the maximum element in [s], raising [Not_found] if empty. *)
   let rec max_elt (s : t) : elt =
     match s with
     | Empty -> raise Not_found
-    | Node { v; r = Empty; _ } -> v
-    | Node { r; _ } -> max_elt r
+    | Node { v; r; _ } -> (match r with Empty -> v | _ -> max_elt r)
 
   (** Optional counterpart to {!max_elt}. *)
   let rec max_elt_opt (s : t) : elt option =
     match s with
     | Empty -> None
-    | Node { v; r = Empty; _ } -> Some v
-    | Node { r; _ } -> max_elt_opt r
+    | Node { v; r; _ } -> (match r with Empty -> Some v | _ -> max_elt_opt r)
 
   (** Removes the minimum element from non-empty [s]. *)
   let rec remove_min_elt (s : t) : t =
     match s with
     | Empty -> invalid_arg "Set.remove_min_elt"
-    | Node { l = Empty; r; _ } -> r
-    | Node { l; v; r; _ } -> bal (remove_min_elt l) v r
+    | Node { l; v; r; _ } -> (
+        match l with Empty -> r | _ -> bal (remove_min_elt l) v r)
 
   (** Merges adjacent subtrees whose heights differ by at most 2. *)
   let internal_merge (t1 : t) (t2 : t) : t =

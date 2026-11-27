@@ -3,6 +3,30 @@
     shift/reduce state-stack automaton driver ([yyparse]) and semantic-action
     source-location inspection helpers for [ocamlyacc]-compatible parsers. *)
 
+(** Re-exported {!Lexing.position} source location record. *)
+type position = Lexing.position = {
+  pos_fname : string;
+  pos_lnum : int;
+  pos_bol : int;
+  pos_cnum : int;
+}
+
+(** Re-exported {!Lexing.lexbuf} sliding-window lexer buffer state. *)
+type lexbuf = Lexing.lexbuf = {
+  refill_buff : lexbuf -> unit;
+  mutable lex_buffer : bytes;
+  mutable lex_buffer_len : int;
+  mutable lex_abs_pos : int;
+  mutable lex_start_pos : int;
+  mutable lex_curr_pos : int;
+  mutable lex_last_pos : int;
+  mutable lex_last_action : int;
+  mutable lex_eof_reached : bool;
+  mutable lex_mem : int array;
+  mutable lex_start_p : position;
+  mutable lex_curr_p : position;
+}
+
 (** Returns the start byte offset of the entire LHS phrase being reduced.
     @return Absolute start byte offset (>= 0). *)
 val symbol_start : unit -> int

@@ -3,7 +3,7 @@
     tracing, custom [Type]/[User] codecs, and [OSEC-2026-25]/[OSEC-2026-26]-hardened [read_poll]. *)
 
 (** Built-in GC and allocator counter metrics. *)
-type runtime_counter =
+type runtime_counter = [ `Ev_runtime_counter of int ] =
   | EV_C_FORCE_MINOR_ALLOC_SMALL
   | EV_C_FORCE_MINOR_MAKE_VECT
   | EV_C_FORCE_MINOR_SET_MINOR_HEAP_SIZE
@@ -23,7 +23,7 @@ type runtime_counter =
   | EV_C_MAJOR_HEAP_LARGE_BLOCKS
 
 (** Built-in GC, STW, and runtime execution phase spans. *)
-type runtime_phase =
+type runtime_phase = [ `Ev_runtime_phase of int ] =
   | EV_EXPLICIT_GC_SET
   | EV_EXPLICIT_GC_STAT
   | EV_EXPLICIT_GC_MINOR
@@ -72,7 +72,7 @@ type runtime_phase =
   | EV_MAJOR_MEMPROF_CLEAN
 
 (** Domain and ring-buffer lifecycle state transitions. *)
-type lifecycle =
+type lifecycle = [ `Ev_lifecycle of int ] =
   | EV_RING_START
   | EV_RING_STOP
   | EV_RING_PAUSE
@@ -217,18 +217,33 @@ module Type = struct
     | Begin
     | End
 
-  (** Codec descriptor bundling unique [codec_id], [encode], and [decode]. *)
-  type 'a t = {
+  (** Internal codec descriptor bundling unique [codec_id], [encode], and [decode]. *)
+  type 'a codec_repr = {
     codec_id : int;
     encode : bytes -> 'a -> int;
     decode : bytes -> int -> 'a;
   }
 
+  (** Codec descriptor handle matching [runtime_events.mli]. *)
+  type 'a t = [ `Runtime_events_type of 'a option ]
+
+  (** Zero-cost projection from internal codec record to ['a t]. *)
+  external to_ty : 'a codec_repr -> 'a t = "%identity"
+
+  (** Zero-cost projection from ['a t] to internal codec record. *)
+  external of_ty : 'a t -> 'a codec_repr = "%identity"
+
   (** Monotonic counter for custom codec registrations (`>= 3`). *)
   let next_codec_id : int Atomic.t = Atomic.make 3
 
   (** [id ty] returns [ty.codec_id]. *)
-  let id (ty : 'a t) : int = ty.codec_id
+  let id (ty : 'a t) : int = (of_ty ty).codec_id
+
+  (** Encodes [v] using [ty]. *)
+  let encode_val (ty : 'a t) (buf : bytes) (v : 'a) : int = (of_ty ty).encode buf v
+
+  (** Decodes [len] bytes from [buf] using [ty]. *)
+  let decode_val (ty : 'a t) (buf : bytes) (len : int) : 'a = (of_ty ty).decode buf len
 
   (** Writes 64-bit little-endian integer [v] at [buf[ofs..ofs+7]]. *)
   let put_le64 (buf : bytes) (ofs : int) (v : int64) : unit =
@@ -248,44 +263,47 @@ module Type = struct
 
   (** Zero-byte [unit] codec (`codec_id = 0`). *)
   let unit : unit t =
-    {
-      codec_id = 0;
-      encode = (fun _ () -> 0);
-      decode = (fun _ _ -> ());
-    }
+    to_ty
+      {
+        codec_id = 0;
+        encode = (fun _ () -> 0);
+        decode = (fun _ _ -> ());
+      }
 
   (** 8-byte little-endian [int] codec (`codec_id = 1`). *)
   let int : int t =
-    {
-      codec_id = 1;
-      encode =
-        (fun buf n ->
-          put_le64 buf 0 (Int64.of_int n);
-          8);
-      decode =
-        (fun buf len ->
-          if len < 8 then failwith "Runtime_events.Type.int: truncated payload (OSEC-2026-25)";
-          Int64.to_int (get_le64 buf 0));
-    }
+    to_ty
+      {
+        codec_id = 1;
+        encode =
+          (fun buf n ->
+            put_le64 buf 0 (Int64.of_int n);
+            8);
+        decode =
+          (fun buf len ->
+            if len < 8 then failwith "Runtime_events.Type.int: truncated payload (OSEC-2026-25)";
+            Int64.to_int (get_le64 buf 0));
+      }
 
   (** 1-byte [span] codec (`codec_id = 2`). *)
   let span : span t =
-    {
-      codec_id = 2;
-      encode =
-        (fun buf sp ->
-          Bytes.set buf 0 (match sp with Begin -> Char.chr 0 | End -> Char.chr 1);
-          1);
-      decode =
-        (fun buf len ->
-          if len < 1 then failwith "Runtime_events.Type.span: truncated payload (OSEC-2026-25)";
-          if Char.code (Bytes.get buf 0) = 0 then Begin else End);
-    }
+    to_ty
+      {
+        codec_id = 2;
+        encode =
+          (fun buf sp ->
+            Bytes.set buf 0 (match sp with Begin -> Char.chr 0 | End -> Char.chr 1);
+            1);
+        decode =
+          (fun buf len ->
+            if len < 1 then failwith "Runtime_events.Type.span: truncated payload (OSEC-2026-25)";
+            if Char.code (Bytes.get buf 0) = 0 then Begin else End);
+      }
 
   (** [register ~encode ~decode] allocates a fresh codec ID and wraps [encode]/[decode]. *)
   let register ~(encode : bytes -> 'a -> int) ~(decode : bytes -> int -> 'a) : 'a t =
     let cid = Atomic.fetch_and_add next_codec_id 1 in
-    { codec_id = cid; encode; decode }
+    to_ty { codec_id = cid; encode; decode }
 end
 
 (** Untyped registry entry so [read_poll] can reconstruct registered [User.t] descriptors safely. *)
@@ -303,13 +321,22 @@ module User = struct
   (** Extensible tag classifying registered user events. *)
   type tag = ..
 
-  (** Registered user event descriptor. *)
-  type 'a t = {
+  (** Internal registered user event descriptor. *)
+  type 'a ev_repr = {
     ev_id : int;
     ev_name : string;
     ev_tag : tag;
     ev_type : 'a Type.t;
   }
+
+  (** Registered user event handle matching [runtime_events.mli]. *)
+  type 'a t = [ `Runtime_events_user of 'a option ]
+
+  (** Zero-cost projection from internal descriptor to ['a t]. *)
+  external to_ev : 'a ev_repr -> 'a t = "%identity"
+
+  (** Zero-cost projection from ['a t] to internal descriptor. *)
+  external of_ev : 'a t -> 'a ev_repr = "%identity"
 
   (** Monotonic event ID allocator (`0, 1, 2, ...`). *)
   let next_ev_id : int Atomic.t = Atomic.make 0
@@ -317,7 +344,7 @@ module User = struct
   (** [register name tag ty] registers a new user event and publishes it in [user_registry]. *)
   let register (ev_name : string) (ev_tag : tag) (ev_type : 'a Type.t) : 'a t =
     let ev_id = Atomic.fetch_and_add next_ev_id 1 in
-    let desc = { ev_id; ev_name; ev_tag; ev_type } in
+    let desc = to_ev { ev_id; ev_name; ev_tag; ev_type } in
     let entry =
       {
         u_id = ev_id;
@@ -333,18 +360,19 @@ module User = struct
     desc
 
   (** [write ev v] encodes [v] into a bounded 1024-byte scratch buffer and emits it to [olang-rt]. *)
-  let write (ev : 'a t) (v : 'a) : unit =
+  let write (ev_h : 'a t) (v : 'a) : unit =
+    let ev = of_ev ev_h in
     let scratch = Bytes.create max_user_payload_bytes in
-    let nbytes = ev.ev_type.Type.encode scratch v in
+    let nbytes = Type.encode_val ev.ev_type scratch v in
     if nbytes < 0 || nbytes > max_user_payload_bytes then
       invalid_arg "Runtime_events.User.write: encoded length out of [0..1024] bounds";
     rt_write_user_event ev.ev_id (Type.id ev.ev_type) scratch nbytes
 
   (** [name ev] returns [ev.ev_name]. *)
-  let name (ev : 'a t) : string = ev.ev_name
+  let name (ev : 'a t) : string = (of_ev ev).ev_name
 
   (** [tag ev] returns [ev.ev_tag]. *)
-  let tag (ev : 'a t) : tag = ev.ev_tag
+  let tag (ev : 'a t) : tag = (of_ev ev).ev_tag
 end
 
 (** Untyped user-event dispatcher invoked by [read_poll] when `codec_id` matches. *)
@@ -353,18 +381,27 @@ type user_cb_entry = {
   cb_invoke : int -> Timestamp.t -> Obj.t -> bytes -> int -> unit;
 }
 
+(** Internal immutable consumer callback record. *)
+type callbacks_repr = {
+  on_begin : (int -> Timestamp.t -> runtime_phase -> unit) option;
+  on_end : (int -> Timestamp.t -> runtime_phase -> unit) option;
+  on_counter : (int -> Timestamp.t -> runtime_counter -> int -> unit) option;
+  on_alloc : (int -> Timestamp.t -> int array -> unit) option;
+  on_lifecycle : (int -> Timestamp.t -> lifecycle -> int option -> unit) option;
+  on_lost : (int -> int -> unit) option;
+  user_cbs : user_cb_entry list;
+}
+
 (** Consumer callback suites passed to [read_poll]. *)
 module Callbacks = struct
-  (** Immutable consumer callback record. *)
-  type t = {
-    on_begin : (int -> Timestamp.t -> runtime_phase -> unit) option;
-    on_end : (int -> Timestamp.t -> runtime_phase -> unit) option;
-    on_counter : (int -> Timestamp.t -> runtime_counter -> int -> unit) option;
-    on_alloc : (int -> Timestamp.t -> int array -> unit) option;
-    on_lifecycle : (int -> Timestamp.t -> lifecycle -> int option -> unit) option;
-    on_lost : (int -> int -> unit) option;
-    user_cbs : user_cb_entry list;
-  }
+  (** Immutable consumer callback handle matching [runtime_events.mli]. *)
+  type t = [ `Runtime_events_callbacks of int ]
+
+  (** Zero-cost projection from internal callback suite to {!t}. *)
+  external to_cbs : callbacks_repr -> t = "%identity"
+
+  (** Zero-cost projection from {!t} to internal callback suite. *)
+  external of_cbs : t -> callbacks_repr = "%identity"
 
   (** [create ?runtime_begin ... ()] builds an immutable callback suite. *)
   let create
@@ -375,32 +412,34 @@ module Callbacks = struct
       ?(lifecycle : (int -> Timestamp.t -> lifecycle -> int option -> unit) option)
       ?(lost_events : (int -> int -> unit) option)
       () : t =
-    {
-      on_begin = runtime_begin;
-      on_end = runtime_end;
-      on_counter = runtime_counter;
-      on_alloc = alloc;
-      on_lifecycle = lifecycle;
-      on_lost = lost_events;
-      user_cbs = [];
-    }
+    to_cbs
+      {
+        on_begin = runtime_begin;
+        on_end = runtime_end;
+        on_counter = runtime_counter;
+        on_alloc = alloc;
+        on_lifecycle = lifecycle;
+        on_lost = lost_events;
+        user_cbs = [];
+      }
 
   (** [add_user_event ty handler cbs] prepends a typed user-event callback for [ty]. *)
   let add_user_event
       (ty : 'a Type.t)
       (handler : int -> Timestamp.t -> 'a User.t -> 'a -> unit)
-      (cbs : t) : t =
+      (cbs_h : t) : t =
+    let cbs = of_cbs cbs_h in
     let entry =
       {
         cb_codec_id = Type.id ty;
         cb_invoke =
           (fun dom ts raw_ev payload_buf payload_len ->
             let ev : 'a User.t = Obj.obj raw_ev in
-            let decoded = ty.Type.decode payload_buf payload_len in
+            let decoded = Type.decode_val ty payload_buf payload_len in
             handler dom ts ev decoded);
       }
     in
-    { cbs with user_cbs = entry :: cbs.user_cbs }
+    to_cbs { cbs with user_cbs = entry :: cbs.user_cbs }
 end
 
 (** Managed ring-buffer cursor tracking closed state and per-domain monotonic read positions. *)
@@ -500,7 +539,8 @@ let rec update_prev_tail (dom : int) (nt : int64) : (int * int64) list -> (int *
       before any buffer read or payload copy;
     - [OSEC-2026-26]: strictly positive word step (`ev_words >= 2`) on every iteration and hard
       upper bound on loop steps so corrupted shared-memory headers can never loop infinitely. *)
-let read_poll (cur : cursor) (cbs : Callbacks.t) (max_events : int option) : int =
+let read_poll (cur : cursor) (cbs_h : Callbacks.t) (max_events : int option) : int =
+  let cbs = Callbacks.of_cbs cbs_h in
   if cur.is_closed then failwith "Runtime_events.read_poll: cursor is closed";
   let budget =
     match max_events with
@@ -532,7 +572,7 @@ let read_poll (cur : cursor) (cbs : Callbacks.t) (max_events : int option) : int
         (match lookup_prev_tail v.dom_id !(cur.last_tails) with
         | Some prev_t when Int64.compare v.tail_word prev_t > 0 -> (
             let lost = Int64.to_int (Int64.sub v.tail_word prev_t) in
-            match cbs.Callbacks.on_lost with
+            match cbs.on_lost with
             | Some fn -> fn v.dom_id lost
             | None -> ())
         | _ -> ());
@@ -576,19 +616,19 @@ let read_poll (cur : cursor) (cbs : Callbacks.t) (max_events : int option) : int
             else (
               (match ev_kind with
               | 0 -> (
-                  match (cbs.Callbacks.on_lifecycle, decode_lifecycle sub_id) with
+                  match (cbs.on_lifecycle, decode_lifecycle sub_id) with
                   | Some fn, Some lc ->
                       let opt_arg = if low_arg = 0 then None else Some low_arg in
                       fn v.dom_id ts lc opt_arg
                   | _ -> ())
               | 1 -> (
                   if sub_id >= 0 && sub_id < Array.length phases_table then
-                    match cbs.Callbacks.on_begin with
+                    match cbs.on_begin with
                     | Some fn -> fn v.dom_id ts phases_table.(sub_id)
                     | None -> ())
               | 2 -> (
                   if sub_id >= 0 && sub_id < Array.length phases_table then
-                    match cbs.Callbacks.on_end with
+                    match cbs.on_end with
                     | Some fn -> fn v.dom_id ts phases_table.(sub_id)
                     | None -> ())
               | 3 -> (
@@ -597,7 +637,7 @@ let read_poll (cur : cursor) (cbs : Callbacks.t) (max_events : int option) : int
                       if ev_words >= 3 then Int64.to_int (read_word64 v.payload (byte_ofs + 16))
                       else low_arg
                     in
-                    match cbs.Callbacks.on_counter with
+                    match cbs.on_counter with
                     | Some fn -> fn v.dom_id ts counters_table.(sub_id) ctr_val
                     | None -> ())
               | 4 -> (
@@ -606,7 +646,7 @@ let read_poll (cur : cursor) (cbs : Callbacks.t) (max_events : int option) : int
                     Array.init count (fun k ->
                         Int64.to_int (read_word64 v.payload (byte_ofs + 16 + (k * 8))))
                   in
-                  match cbs.Callbacks.on_alloc with
+                  match cbs.on_alloc with
                   | Some fn -> fn v.dom_id ts buckets
                   | None -> ())
               | 5 ->
@@ -628,7 +668,7 @@ let read_poll (cur : cursor) (cbs : Callbacks.t) (max_events : int option) : int
                         (fun ucb ->
                           if ucb.cb_codec_id = udesc.u_codec_id then
                             ucb.cb_invoke v.dom_id ts udesc.u_repr sub_buf payload_len)
-                        cbs.Callbacks.user_cbs)
+                        cbs.user_cbs)
               | _ -> ());
               incr consumed;
               pos := Int64.add !pos (Int64.of_int ev_words)))

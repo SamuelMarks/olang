@@ -196,11 +196,11 @@ module Memprof = struct
     n_samples : int;
     size : int;
     source : allocation_source;
-    callstack : Printexc.raw_backtrace;
+    callstack : int array;
   }
 
   (** Callback suite tracking sampled minor blocks, promotions, major blocks, and deallocations. *)
-  type ('minor, 'major) tracker = {
+  type ('minor, 'major) tracker = [ `Memprof_tracker of ('minor * 'major) option ] = {
     alloc_minor : allocation -> 'minor option;
     alloc_major : allocation -> 'major option;
     promote : 'minor -> 'major option;

@@ -3,6 +3,30 @@
     LALR(1) shift/reduce state-stack driver ([yyparse]) with domain-local
     active parser state via [Domain.DLS]. *)
 
+(** Re-exported {!Lexing.position} source location record. *)
+type position = Lexing.position = {
+  pos_fname : string;
+  pos_lnum : int;
+  pos_bol : int;
+  pos_cnum : int;
+}
+
+(** Re-exported {!Lexing.lexbuf} sliding-window lexer buffer state. *)
+type lexbuf = Lexing.lexbuf = {
+  refill_buff : lexbuf -> unit;
+  mutable lex_buffer : bytes;
+  mutable lex_buffer_len : int;
+  mutable lex_abs_pos : int;
+  mutable lex_start_pos : int;
+  mutable lex_curr_pos : int;
+  mutable lex_last_pos : int;
+  mutable lex_last_action : int;
+  mutable lex_eof_reached : bool;
+  mutable lex_mem : int array;
+  mutable lex_start_p : position;
+  mutable lex_curr_p : position;
+}
+
 (** Erases static type to uniform {!Obj.t} for heterogeneous semantic value stacks. *)
 external repr_of : 'a -> Obj.t = "%identity"
 
@@ -108,7 +132,7 @@ let make_dls_slot () : dls_slot =
 
 (** Domain-local key isolating active parser stacks across concurrent domains. *)
 let parser_dls : dls_slot Domain.DLS.key =
-  Domain.DLS.new_key ?split_from_parent:(Some (fun _ -> make_dls_slot ())) make_dls_slot
+  Domain.DLS.new_key ~split_from_parent:(Some (fun _ -> make_dls_slot ())) make_dls_slot
 
 (** Doubles all four parser stacks in [env] when [sp >= env.stacksize]. *)
 let grow_stacks (env : parser_env) : unit =

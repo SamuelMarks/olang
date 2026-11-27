@@ -3,7 +3,7 @@
     printer chain dispatch, and [olang-rt] backtrace capture/symbolization. *)
 
 (** Alias for the extensible exception type [exn]. *)
-type t = exn = ..
+type t = exn
 
 (** Single raw program-counter word inside a [raw_backtrace]. *)
 type raw_backtrace_entry = int
@@ -28,7 +28,7 @@ type location = {
 }
 
 (** Resolved symbolic backtrace frame slot. *)
-type backtrace_slot = {
+type backtrace_slot = [ `Backtrace_slot of int ] = {
   slot_is_raise : bool;
   slot_is_inline : bool;
   slot_loc : location option;
@@ -225,9 +225,9 @@ let exn_slot_id (exn_val : exn) : int =
     @return Structural representation string. *)
 let to_string_default (exn_val : exn) : string =
   match exn_val with
-  | Out_of_memory -> "Out of memory"
-  | Stack_overflow -> "Stack overflow"
-  | Match_failure (file, line, col) ->
+  | Stdlib.Out_of_memory -> "Out of memory"
+  | Stdlib.Stack_overflow -> "Stack overflow"
+  | Stdlib.Match_failure (file, line, col) ->
       "File "
       ^ quote_ocaml_string file
       ^ ", line "
@@ -237,7 +237,7 @@ let to_string_default (exn_val : exn) : string =
       ^ "-"
       ^ format_int_prim "%d" (col + 5)
       ^ ": Pattern matching failed"
-  | Assert_failure (file, line, col) ->
+  | Stdlib.Assert_failure (file, line, col) ->
       "File "
       ^ quote_ocaml_string file
       ^ ", line "
@@ -247,7 +247,7 @@ let to_string_default (exn_val : exn) : string =
       ^ "-"
       ^ format_int_prim "%d" (col + 6)
       ^ ": Assertion failed"
-  | Undefined_recursive_module (file, line, col) ->
+  | Stdlib.Undefined_recursive_module (file, line, col) ->
       "File "
       ^ quote_ocaml_string file
       ^ ", line "

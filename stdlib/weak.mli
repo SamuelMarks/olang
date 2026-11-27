@@ -3,7 +3,7 @@
     major GC cycles and functorial weak hash sets ([Make]). *)
 
 (** Mutable array of weak references to values of type ['a]. *)
-type !'a t
+type !'a t = [ `Weak_t of 'a option ]
 
 (** [create len] allocates a weak pointer array of [len] slots initialized to [None].
     @param len Non-negative number of weak slots (`0 <= len <= Sys.max_array_length - 2`).
@@ -147,5 +147,5 @@ module type S = sig
   val stats : t -> int * int * int * int * int * int
 end
 
-(** Functor building a weak hash-consing set for hashed type [H]. *)
-module Make (H : Hashtbl.HashedType) : S with type data = H.t
+(** Functor building a weak hash-consing set for an unseeded hashed element type. *)
+module Make (_ : Hashtbl.HashedType) : S

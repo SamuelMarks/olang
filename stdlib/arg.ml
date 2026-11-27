@@ -2,23 +2,29 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Arg] — declarative CLI flag parser,
     aligned usage formatter, and newline/NUL response-file helpers. *)
 
+(** Positional argument callback. *)
+type anon_fun = string -> unit
+
+(** Parameterized callback wrapper matching [arg.mli]. *)
+type 'a fn_arg = 'a
+
 (** Specification of the action associated with a command-line option flag. *)
 type spec =
-  | Unit of (unit -> unit)
-  | Bool of (bool -> unit)
+  | Unit of (unit -> unit) fn_arg
+  | Bool of (bool -> unit) fn_arg
   | Set of bool ref
   | Clear of bool ref
-  | String of (string -> unit)
+  | String of (string -> unit) fn_arg
   | Set_string of string ref
-  | Int of (int -> unit)
+  | Int of (int -> unit) fn_arg
   | Set_int of int ref
-  | Float of (float -> unit)
+  | Float of (float -> unit) fn_arg
   | Set_float of float ref
   | Tuple of spec list
-  | Symbol of string list * (string -> unit)
-  | Rest of (string -> unit)
-  | Rest_all of (string list -> unit)
-  | Expand of (string -> string array)
+  | Symbol of string list * (string -> unit) fn_arg
+  | Rest of (string -> unit) fn_arg
+  | Rest_all of (string list -> unit) fn_arg
+  | Expand of (string -> string array) fn_arg
 
 (** Option switch string. *)
 type key = string
@@ -28,9 +34,6 @@ type doc = string
 
 (** Prologue banner printed before the option table. *)
 type usage_msg = string
-
-(** Positional argument callback. *)
-type anon_fun = string -> unit
 
 (** Raised on invalid flag or flag argument. *)
 exception Bad of string
@@ -209,22 +212,22 @@ let parse_core
     | Set_string r -> r := next_arg opt_name inline_opt
     | Int fn -> (
         let raw = next_arg opt_name inline_opt in
-        match int_of_string_opt raw with
+        match Stdlib.int_of_string_opt raw with
         | Some n -> fn n
         | None -> fail_bad ("wrong argument '" ^ raw ^ "'; option '" ^ opt_name ^ "' expects an integer."))
     | Set_int r -> (
         let raw = next_arg opt_name inline_opt in
-        match int_of_string_opt raw with
+        match Stdlib.int_of_string_opt raw with
         | Some n -> r := n
         | None -> fail_bad ("wrong argument '" ^ raw ^ "'; option '" ^ opt_name ^ "' expects an integer."))
     | Float fn -> (
         let raw = next_arg opt_name inline_opt in
-        match float_of_string_opt raw with
+        match Stdlib.float_of_string_opt raw with
         | Some f -> fn f
         | None -> fail_bad ("wrong argument '" ^ raw ^ "'; option '" ^ opt_name ^ "' expects a float."))
     | Set_float r -> (
         let raw = next_arg opt_name inline_opt in
-        match float_of_string_opt raw with
+        match Stdlib.float_of_string_opt raw with
         | Some f -> r := f
         | None -> fail_bad ("wrong argument '" ^ raw ^ "'; option '" ^ opt_name ^ "' expects a float."))
     | Tuple specs -> List.iter (exec_spec opt_name None) specs
@@ -273,7 +276,8 @@ let parse_core
           incr cur
       | None -> (
           match split_eq_opt s with
-          | Some (k, v) -> (
+          | Some kv -> (
+              let k, v = kv in
               match find_spec k !speclist_ref with
               | Some sp ->
                   (try exec_spec k (Some v) sp with Bad msg -> fail_bad msg);

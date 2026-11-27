@@ -6,8 +6,10 @@ use std::process::Command;
 
 use olang_error::{OlangError, OlangResult};
 use olang_fc1::{
-    Fc1Command, Fc1Execution, Fc1SourceInput, execute_fc1, execute_fc1_full, format_fc1_error,
+    Fc1Command, Fc1Execution, Fc1SourceInput, execute_fc1, execute_fc1_full,
+    execute_fc1_with_backend, format_fc1_error,
 };
+use olang_mlir::{MlirBackendPort, VerifiedMlirText};
 use olang_ports::fs::{FsPort, InMemoryFs};
 use olang_types::modes::FrontendPhase;
 
@@ -39,6 +41,45 @@ fn check(cond: bool, msg: &str) -> OlangResult<()> {
 /// Cloned value.
 fn clone_val<T: Clone>(val: &T) -> T {
     val.clone()
+}
+
+/// [`MlirBackendPort`] test double simulating dialect registration failure for `-emit-hloml`/`-emit-oml`/`-emit-llvm-dialect`.
+#[derive(Debug)]
+struct FailingMlirBackend;
+
+impl MlirBackendPort for FailingMlirBackend {
+    fn register_irdl_dialect(&mut self, dialect_name: &str, _irdl_source: &str) -> OlangResult<()> {
+        Err(OlangError::MlirIrdlRegistration {
+            dialect: dialect_name.to_owned(),
+            reason: String::from("simulated registration error"),
+        })
+    }
+
+    fn parse_and_verify(
+        &self,
+        artifact_name: &str,
+        _mlir_source: &str,
+    ) -> OlangResult<VerifiedMlirText> {
+        Err(OlangError::MlirVerification {
+            artifact: artifact_name.to_owned(),
+            diagnostic: String::from("simulated parse error"),
+        })
+    }
+
+    fn build_and_verify_module(
+        &self,
+        artifact_name: &str,
+        _module_spec: &olang_mlir::builder::MlirModuleSpec,
+    ) -> OlangResult<VerifiedMlirText> {
+        Err(OlangError::MlirVerification {
+            artifact: artifact_name.to_owned(),
+            diagnostic: String::from("simulated build error"),
+        })
+    }
+
+    fn registered_dialects(&self) -> &[String] {
+        &[]
+    }
 }
 
 /// Exercises `Fc1SourceInput`, `Fc1Command::parse`, `execute_fc1_full`, and `format_fc1_error`.
@@ -105,12 +146,12 @@ fn fc1_driver_covers_all_phases_branches_and_binary() -> OlangResult<()> {
     check_fc1_live_phases(&ver_cmd, &default_cmd, &explicit_cmd)
 }
 
-/// Exercises `execute_fc1_full` across live frontend and semantic phases.
+/// Exercises `execute_fc1_full` across all 9 frontend, semantic, `hloml`, `oml`, and `llvm` phases.
 ///
 /// # Arguments
 /// * `ver_cmd` - `--version` [`Fc1Command`].
 /// * `default_cmd` - Default `-fsyntax-only` [`Fc1Command`].
-/// * `explicit_cmd` - Unimplemented `-emit-hloml` [`Fc1Command`].
+/// * `explicit_cmd` - `-emit-oml demo.mli` [`Fc1Command`].
 ///
 /// # Errors
 /// Returns [`OlangError`] on unexpected phase execution results.
@@ -129,15 +170,31 @@ fn check_fc1_live_phases(
         execute_fc1(ver_cmd, &mem)?.contains("olang-fc1 0.1.0"),
         "execute_fc1 --version",
     )?;
+    let missing_err = execute_fc1(default_cmd, &mem);
+    let Err(io_err) = missing_err else {
+        return check(false, "missing source file err");
+    };
     check(
-        execute_fc1(default_cmd, &mem).is_err(),
-        "missing source file err",
+        format_fc1_error(&io_err).starts_with("olang-fc1 error:"),
+        "non-source diagnostic formatted",
     )?;
 
-    mem.write_bytes(Path::new("demo.ml"), b"let x = 42\n")?;
-    mem.write_bytes(Path::new("demo.mli"), b"val x : int\n")?;
+    mem.write_bytes(
+        Path::new("demo.ml"),
+        b"let x = 42
+",
+    )?;
+    mem.write_bytes(
+        Path::new("demo.mli"),
+        b"val x : int
+",
+    )?;
     mem.write_bytes(Path::new("empty.mli"), b"")?;
-    mem.write_bytes(Path::new("warn.ml"), b"let f = function true -> 1\n")?;
+    mem.write_bytes(
+        Path::new("warn.ml"),
+        b"let f = function true -> 1
+",
+    )?;
 
     let prep_cmd = Fc1Command::parse(&[String::from("-E"), String::from("demo.ml")])?;
     let tok_cmd = Fc1Command::parse(&[String::from("-dump-tokens"), String::from("demo.ml")])?;
@@ -165,6 +222,11 @@ fn check_fc1_live_phases(
     let cmi_empty = Fc1Command::parse(&[String::from("-emit-cmi"), String::from("empty.mli")])?;
     let hloml_ml = Fc1Command::parse(&[String::from("-emit-hloml"), String::from("demo.ml")])?;
     let hloml_mli = Fc1Command::parse(&[String::from("-emit-hloml"), String::from("demo.mli")])?;
+    let oml_ml = Fc1Command::parse(&[String::from("-emit-oml"), String::from("demo.ml")])?;
+    let llvm_ml =
+        Fc1Command::parse(&[String::from("-emit-llvm-dialect"), String::from("demo.ml")])?;
+    let llvm_mli =
+        Fc1Command::parse(&[String::from("-emit-llvm-dialect"), String::from("demo.mli")])?;
 
     let warn_res = execute_fc1_full(&sema_ml, &mem)?;
     check(
@@ -182,27 +244,55 @@ fn check_fc1_live_phases(
             && execute_fc1(&cmi_mli, &mem)?.contains("val x : int")
             && execute_fc1(&cmi_empty, &mem)?.is_empty()
             && execute_fc1(&hloml_ml, &mem)?.contains("hloml.const_int")
-            && execute_fc1(&hloml_mli, &mem)?.contains("hloml.const_unit"),
-        "live frontend and semantic phases",
+            && execute_fc1(&hloml_mli, &mem)?.contains("hloml.const_unit")
+            && execute_fc1(&oml_ml, &mem)?.contains("oml.tag_int")
+            && execute_fc1(explicit_cmd, &mem)?.contains("!oml.domain_state")
+            && execute_fc1(&llvm_ml, &mem)?.contains("@olang_frametable_")
+            && execute_fc1(&llvm_mli, &mem)?.contains("llvm.func"),
+        "live frontend, semantic, hloml, oml, and llvm-dialect phases",
     )?;
 
-    check_fc1_error_propagation(&mem, explicit_cmd)
+    let mut fail_be = FailingMlirBackend;
+    check(
+        !format!("{fail_be:?}").is_empty()
+            && fail_be.parse_and_verify("x", "").is_err()
+            && fail_be
+                .build_and_verify_module("x", &olang_mlir::builder::MlirModuleSpec::default())
+                .is_err()
+            && fail_be.registered_dialects().is_empty(),
+        "FailingMlirBackend methods covered",
+    )?;
+    for mlir_cmd in [&hloml_ml, &hloml_mli, &oml_ml, &llvm_ml] {
+        check(
+            execute_fc1_with_backend(mlir_cmd, &mem, &mut fail_be).is_err(),
+            "MLIR backend failure propagated",
+        )?;
+    }
+
+    check_fc1_error_propagation(&mem)
 }
 
 /// Exercises error propagation and `format_fc1_error` branches across `olang-fc1` phases.
 ///
 /// # Arguments
 /// * `mem` - Populated [`InMemoryFs`].
-/// * `unimpl_cmd` - Unimplemented `-emit-hloml` [`Fc1Command`].
 ///
 /// # Errors
 /// Returns [`OlangError`] if any expected error fails to propagate.
-fn check_fc1_error_propagation(mem: &InMemoryFs, unimpl_cmd: &Fc1Command) -> OlangResult<()> {
-    mem.write_bytes(Path::new("bad_syn.ml"), b"let = 1\n")?;
-    mem.write_bytes(Path::new("bad_syn.mli"), b"val : int\n")?;
-    mem.write_bytes(Path::new("bad_ty.ml"), b"let x : int = \"s\"\n")?;
-    mem.write_bytes(Path::new("bad_ty.mli"), b"val x : missing_ty\n")?;
-    mem.write_bytes(Path::new("bad_dir.ml"), b"# 0 \"bad.ml\"\n")?;
+fn check_fc1_error_propagation(mem: &InMemoryFs) -> OlangResult<()> {
+    mem.write_bytes(
+        Path::new("bad_syn.ml"),
+        b"let = 1
+",
+    )?;
+    mem.write_bytes(
+        Path::new("bad_syn.mli"),
+        b"val : int
+",
+    )?;
+    mem.write_bytes(Path::new("bad_ty.ml"), br#"let x : int = "s""#)?;
+    mem.write_bytes(Path::new("bad_ty.mli"), b"val x : missing_ty")?;
+    mem.write_bytes(Path::new("bad_dir.ml"), br#"# 0 "bad.ml""#)?;
     mem.write_bytes(Path::new("bad_lex.ml"), b"(* unclosed")?;
 
     for raw in [
@@ -222,6 +312,11 @@ fn check_fc1_error_propagation(mem: &InMemoryFs, unimpl_cmd: &Fc1Command) -> Ola
         vec![String::from("-emit-cmi"), String::from("bad_ty.mli")],
         vec![String::from("-emit-hloml"), String::from("bad_ty.ml")],
         vec![String::from("-emit-hloml"), String::from("bad_ty.mli")],
+        vec![String::from("-emit-oml"), String::from("bad_ty.ml")],
+        vec![
+            String::from("-emit-llvm-dialect"),
+            String::from("bad_ty.ml"),
+        ],
         vec![String::from("-E"), String::from("bad_dir.ml")],
         vec![String::from("-dump-tokens"), String::from("bad_lex.ml")],
     ] {
@@ -234,16 +329,7 @@ fn check_fc1_error_propagation(mem: &InMemoryFs, unimpl_cmd: &Fc1Command) -> Ola
             "source diagnostic formatted",
         )?;
     }
-
-    let phase_err = execute_fc1(unimpl_cmd, mem);
-    let Err(unimpl_e) = phase_err else {
-        return check(false, "expected PhaseNotImplemented");
-    };
-    check(
-        matches!(unimpl_e, OlangError::PhaseNotImplemented { .. })
-            && format_fc1_error(&unimpl_e).starts_with("olang-fc1 error:"),
-        "PhaseNotImplemented formatted",
-    )
+    Ok(())
 }
 
 /// Exercises the compiled `olang-fc1` CLI binary exit codes on `--version` and invalid inputs.

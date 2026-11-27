@@ -4,7 +4,7 @@
     multi-binding shadow semantics, and [Make] / [MakeSeeded] functors. *)
 
 (** Polymorphic mutable hash table mapping keys of type ['a] to values of type ['b]. *)
-type ('a, 'b) t
+type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ]
 
 (** Bucket distribution diagnostics returned by {!stats}. *)
 type statistics = {
@@ -123,32 +123,32 @@ val stats : ('a, 'b) t -> statistics
 (** Returns a lazy sequence of [(key, data)] pairs over [tbl].
     @param tbl Source hash table.
     @return Lazy binding sequence. *)
-val to_seq : ('a, 'b) t -> ('a * 'b) Seq.t
+val to_seq : ('a, 'b) t -> unit -> unit -> ('a * 'b) option
 
 (** Returns a lazy sequence of keys in [tbl].
     @param tbl Source hash table.
     @return Lazy key sequence. *)
-val to_seq_keys : ('a, 'b) t -> 'a Seq.t
+val to_seq_keys : ('a, 'b) t -> unit -> unit -> 'a option
 
 (** Returns a lazy sequence of values in [tbl].
     @param tbl Source hash table.
     @return Lazy value sequence. *)
-val to_seq_values : ('a, 'b) t -> 'b Seq.t
+val to_seq_values : ('a, 'b) t -> unit -> unit -> 'b option
 
 (** Adds each [(key, data)] from [s] to [tbl] via {!add}.
     @param tbl Target hash table.
     @param s Source binding sequence. *)
-val add_seq : ('a, 'b) t -> ('a * 'b) Seq.t -> unit
+val add_seq : ('a, 'b) t -> (unit -> unit -> ('a * 'b) option) -> unit
 
 (** Inserts each [(key, data)] from [s] into [tbl] via {!replace}.
     @param tbl Target hash table.
     @param s Source binding sequence. *)
-val replace_seq : ('a, 'b) t -> ('a * 'b) Seq.t -> unit
+val replace_seq : ('a, 'b) t -> (unit -> unit -> ('a * 'b) option) -> unit
 
 (** Creates a fresh hash table populated from [s] via {!replace_seq}.
     @param s Source binding sequence.
     @return Fresh hash table. *)
-val of_seq : ('a * 'b) Seq.t -> ('a, 'b) t
+val of_seq : (unit -> unit -> ('a * 'b) option) -> ('a, 'b) t
 
 (** Unseeded structural hash function ([seeded_hash 0 x]).
     @param x Value to hash.
@@ -199,7 +199,7 @@ module type S = sig
   type key
 
   (** Mutable hash table mapping {!key} to values of type ['a]. *)
-  type 'a t
+  type 'a t = [ `Hashtbl_mono_t of 'a option ]
 
   (** Allocates an empty table sized for approximately [n] bindings.
       @param n Initial expected binding count.
@@ -291,37 +291,36 @@ module type S = sig
   (** Returns a lazy sequence of [(key, value)] bindings in [tbl].
       @param tbl Source table.
       @return Lazy binding sequence. *)
-  val to_seq : 'a t -> (key * 'a) Seq.t
+  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
 
   (** Returns a lazy sequence of keys in [tbl].
       @param tbl Source table.
       @return Lazy key sequence. *)
-  val to_seq_keys : 'a t -> key Seq.t
+  val to_seq_keys : 'a t -> unit -> unit -> key option
 
   (** Returns a lazy sequence of values in [tbl].
       @param tbl Source table.
       @return Lazy value sequence. *)
-  val to_seq_values : 'a t -> 'a Seq.t
+  val to_seq_values : 'a t -> unit -> unit -> 'a option
 
   (** Adds every binding yielded by [s] into [tbl] via {!add}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** Inserts every binding yielded by [s] into [tbl] via {!replace}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** Builds a fresh table populated from [s] via {!replace_seq}.
       @param s Source binding sequence.
       @return Fresh hash table. *)
-  val of_seq : (key * 'a) Seq.t -> 'a t
+  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
 end
 
-(** Functor building a monomorphic-key hash table over [H].
-    @param H Unseeded hashed key module. *)
-module Make (H : HashedType) : S with type key = H.t
+(** Functor building a monomorphic-key hash table over an unseeded hashed key module. *)
+module Make (_ : HashedType) : S
 
 (** Input signature for {!MakeSeeded} (seeded custom key equality and hash). *)
 module type SeededHashedType = sig
@@ -347,7 +346,7 @@ module type SeededS = sig
   type key
 
   (** Mutable seeded hash table mapping {!key} to values of type ['a]. *)
-  type 'a t
+  type 'a t = [ `Hashtbl_mono_t of 'a option ]
 
   (** Allocates an empty table sized for approximately [n] bindings.
       @param random Optional per-table randomization flag.
@@ -440,34 +439,33 @@ module type SeededS = sig
   (** Returns a lazy sequence of [(key, value)] bindings in [tbl].
       @param tbl Source table.
       @return Lazy binding sequence. *)
-  val to_seq : 'a t -> (key * 'a) Seq.t
+  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
 
   (** Returns a lazy sequence of keys in [tbl].
       @param tbl Source table.
       @return Lazy key sequence. *)
-  val to_seq_keys : 'a t -> key Seq.t
+  val to_seq_keys : 'a t -> unit -> unit -> key option
 
   (** Returns a lazy sequence of values in [tbl].
       @param tbl Source table.
       @return Lazy value sequence. *)
-  val to_seq_values : 'a t -> 'a Seq.t
+  val to_seq_values : 'a t -> unit -> unit -> 'a option
 
   (** Adds every binding yielded by [s] into [tbl] via {!add}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** Inserts every binding yielded by [s] into [tbl] via {!replace}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** Builds a fresh table populated from [s] via {!replace_seq}.
       @param s Source binding sequence.
       @return Fresh seeded hash table. *)
-  val of_seq : (key * 'a) Seq.t -> 'a t
+  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
 end
 
-(** Functor building a randomized/seeded monomorphic-key hash table over [H].
-    @param H Seeded hashed key module. *)
-module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t
+(** Functor building a randomized/seeded monomorphic-key hash table over a seeded hashed key module. *)
+module MakeSeeded (_ : SeededHashedType) : SeededS

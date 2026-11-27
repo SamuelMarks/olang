@@ -24,12 +24,15 @@ external make_forward_val : 'a -> 'a t = "caml_lazy_from_val"
     @return [true] if already forced to a value, [false] otherwise. *)
 external is_val : 'a t -> bool = "caml_lazy_is_val" [@@noalloc]
 
+(** Zero-cost projection of an already-evaluated ['a t] runtime word as ['a]. *)
+external val_identity : 'a t -> 'a = "%identity"
+
 (** [force x] returns the value of [x], invoking [CamlinternalLazy.force_lazy_block] if deferred.
     @param x Lazy suspension.
     @return Forced value of type ['a]. *)
 let force (x : 'a t) : 'a =
   if is_val x then
-    (Obj.magic x : 'a)
+    val_identity x
   else
     CamlinternalLazy.force_lazy_block x
 
@@ -38,7 +41,7 @@ let force (x : 'a t) : 'a =
     @return Forced value of type ['a]. *)
 let force_val (x : 'a t) : 'a =
   if is_val x then
-    (Obj.magic x : 'a)
+    val_identity x
   else
     CamlinternalLazy.force_val_lazy_block x
 
@@ -81,7 +84,7 @@ module Mutexed = struct
     | Failed of exn
 
   (** Synchronized cell combining a fast-path atomic state snapshot with an error-checking [Mutex.t]. *)
-  type !'a t = {
+  type !'a t = [ `Lazy_mutexed_t of 'a option ] = {
     mtx : Mutex.t;
     state : 'a state Atomic.t;
   }

@@ -6,7 +6,7 @@
 exception Empty
 
 (** Mutable stack record sharing persistent list tails across {!copy}. *)
-type 'a t = {
+type 'a t = [ `Stack_t of 'a list ] = {
   mutable c : 'a list;
   mutable len : int;
 }

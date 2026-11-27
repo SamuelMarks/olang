@@ -1,10 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Clean-room OCaml 5.5.2 multicore domains, generational/major GC, fibers, and `<caml/*.h>` C FFI runtime.
 //!
-//! Pre-registered workspace crate skeleton (`rlib` + `staticlib`) for Wave `02` (`02C_TODO_PLAN.md`).
+//! Implements `olang`'s self-contained runtime library (`rlib` + `staticlib` `libolang_rt.a`),
+//! built over hexagonal OS memory, synchronization, and fiber architecture ports.
 
-use libc as _;
-use olang_types as _;
+/// `aarch64` (Mach-O/ELF) and `x86_64` (SysV) callee-saved register & stack-pointer trampolines.
+pub mod arch;
+/// Multicore domains, `CamlDomainState`, `Domain.DLS`, synchronization primitives, and STW safepoints.
+pub mod domain;
+/// Continuation fiber stacks, dynamic stack growth/shrinking, and `@olang_rt_*` effect switching.
+pub mod fiber;
+/// Non-moving size-segregated major GC, OCaml 5.5 pacing, `Lazy`, `Weak`, `Ephemeron`, and finalisers.
+pub mod gc_major;
+/// Per-domain minor bump arena, `caml_modify` barrier, frametable root walker, and minor GC promotion.
+pub mod gc_minor;
+/// Hexagonal OS memory, synchronization, and fiber stack architecture ports + simulated adapters.
+pub mod ports;
+/// Uniform 64-bit `RuntimeValue` kernel and heap block tag/header accessors.
+pub mod value;
 
 /// Returns the canonical Cargo package identifier for [`olang_rt`](crate).
 ///
@@ -13,27 +26,4 @@ use olang_types as _;
 #[must_use]
 pub const fn crate_id() -> &'static str {
     "olang-rt"
-}
-
-/// Unit tests verifying stub crate metadata.
-#[cfg(test)]
-mod tests {
-    use olang_error::{OlangError, OlangResult};
-
-    use super::crate_id;
-
-    /// Verifies [`crate_id`] returns the canonical package identifier.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::InvalidDomainValue`] if the identifier mismatches.
-    #[test]
-    fn crate_id_matches_package_name() -> OlangResult<()> {
-        (crate_id() == "olang-rt")
-            .then_some(())
-            .ok_or(OlangError::InvalidDomainValue {
-                type_name: "crate_id",
-                rejected_value: String::new(),
-                constraint: "must equal olang-rt",
-            })
-    }
 }

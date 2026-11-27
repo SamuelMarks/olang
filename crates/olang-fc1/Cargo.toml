@@ -11,6 +11,7 @@ description = "Flang-inspired OCaml 5 frontend phase driver (-fc1)"
 [dependencies]
 olang-error.workspace = true
 olang-lower-hloml.workspace = true
+olang-lower-oml.workspace = true
 olang-mlir.workspace = true
 olang-ports.workspace = true
 olang-sema.workspace = true

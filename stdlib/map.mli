@@ -20,7 +20,7 @@ module type S = sig
   type key
 
   (** Covariant persistent association map mapping {!key} to values of type ['a]. *)
-  type +'a t
+  type +'a t = [ `Map_t of 'a option ]
 
   (** Empty map containing zero bindings. *)
   val empty : 'a t
@@ -253,31 +253,30 @@ module type S = sig
   (** Returns a lazy sequence of bindings in increasing key order.
       @param m Source map.
       @return Increasing lazy binding sequence. *)
-  val to_seq : 'a t -> (key * 'a) Seq.t
+  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
 
   (** Returns a lazy sequence of bindings in decreasing key order.
       @param m Source map.
       @return Decreasing lazy binding sequence. *)
-  val to_rev_seq : 'a t -> (key * 'a) Seq.t
+  val to_rev_seq : 'a t -> unit -> unit -> (key * 'a) option
 
   (** Returns a lazy sequence of bindings with keys [>= low] in increasing key order.
       @param low Inclusive lower key bound.
       @param m Source map.
       @return Filtered increasing lazy binding sequence. *)
-  val to_seq_from : key -> 'a t -> (key * 'a) Seq.t
+  val to_seq_from : key -> 'a t -> unit -> unit -> (key * 'a) option
 
   (** Adds every [(k, v)] yielded by [s] into [m].
       @param s Source binding sequence.
       @param m Initial map.
       @return Updated persistent map. *)
-  val add_seq : (key * 'a) Seq.t -> 'a t -> 'a t
+  val add_seq : (unit -> unit -> (key * 'a) option) -> 'a t -> 'a t
 
   (** Builds a map from lazy binding sequence [s].
       @param s Source binding sequence.
       @return Persistent map. *)
-  val of_seq : (key * 'a) Seq.t -> 'a t
+  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
 end
 
-(** Functor building a persistent height-balanced AVL map over ordered keys [Ord].
-    @param Ord Ordered key specification. *)
-module Make (Ord : OrderedType) : S with type key = Ord.t
+(** Functor building a persistent height-balanced AVL map over ordered keys. *)
+module Make (_ : OrderedType) : S

@@ -3,7 +3,10 @@
     one-shot fiber continuations, and deep/shallow effect handlers. *)
 
 (** Extensible GADT classifying effect operations whose resumption delivers a value of type ['a]. *)
-type _ t = ..
+type 'a t = 'a Effect.t = ..
+
+(** Raw callstack snapshot matching {!Printexc.raw_backtrace}. *)
+type raw_backtrace = int array
 
 (** Raised when [perform] executes an effect with no matching handler on any enclosing fiber stack. *)
 exception Unhandled : 'a t -> exn
@@ -19,9 +22,9 @@ exception Continuation_already_resumed
 val perform : 'a t -> 'a
 
 (** Deep algebraic effect handlers that remain automatically installed around resumed fibers. *)
-module Deep : sig
+module rec Deep : sig
   (** Delimited one-shot deep continuation expecting an ['a] resumption input and producing ['b]. *)
-  type (-'a, +'b) continuation
+  type (-'a, +'b) continuation = ('a, 'b) Effect.Deep.continuation
 
   (** [continue k v] resumes the one-shot deep continuation [k] by returning [v] from [perform].
       @param k Captured deep continuation.
@@ -46,10 +49,10 @@ module Deep : sig
       @return Final answer produced after unwinding through the handler.
       @raise Continuation_already_resumed if [k] has already been consumed. *)
   val discontinue_with_backtrace :
-    ('a, 'b) continuation -> exn -> Printexc.raw_backtrace -> 'b
+    ('a, 'b) continuation -> exn -> raw_backtrace -> 'b
 
   (** Full deep handler record specifying return, exception, and higher-rank effect clauses. *)
-  type (-'a, 'b) effect_handler = {
+  type (-'a, 'b) effect_handler = [ `Deep_effect_handler of ('a -> 'b) ] = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'b) continuation -> 'b) option;
@@ -64,7 +67,7 @@ module Deep : sig
   val match_with : ('c -> 'a) -> 'c -> ('a, 'b) effect_handler -> 'b
 
   (** Deep effect-only handler record preserving identity return and re-raising exceptions. *)
-  type 'a handler = {
+  type 'a handler = [ `Deep_handler of 'a option ] = {
     effc : 'b. 'b t -> (('b, 'a) continuation -> 'a) option;
   }
 
@@ -81,13 +84,13 @@ module Deep : sig
       @param k Suspended deep continuation to inspect.
       @param max_frames Maximum number of stack frames to capture.
       @return Captured raw backtrace of the suspended fiber chain. *)
-  val get_callstack : ('a, 'b) continuation -> int -> Printexc.raw_backtrace
+  val get_callstack : ('a, 'b) continuation -> int -> raw_backtrace
 end
 
 (** Shallow algebraic effect handlers executing one fiber step per explicit handler installation. *)
-module Shallow : sig
+module rec Shallow : sig
   (** Delimited one-shot shallow continuation expecting ['a] and ultimately returning ['b]. *)
-  type (-'a, +'b) continuation
+  type (-'a, +'b) continuation = ('a, 'b) Effect.Shallow.continuation
 
   (** [fiber f] allocates a fresh suspended fiber ready to invoke [f] upon first resumption.
       @param f Computation body wrapped into a suspended shallow continuation.
@@ -95,7 +98,7 @@ module Shallow : sig
   val fiber : ('a -> 'b) -> ('a, 'b) continuation
 
   (** Shallow handler record installed for a single step up to the next effect, return, or raise. *)
-  type ('a, 'b) handler = {
+  type ('a, 'b) handler = [ `Shallow_handler of ('a -> 'b) ] = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'a) continuation -> 'b) option;
@@ -126,12 +129,12 @@ module Shallow : sig
       @return Step outcome of type ['b].
       @raise Continuation_already_resumed if [k] has already been consumed. *)
   val discontinue_with_backtrace :
-    ('c, 'a) continuation -> exn -> Printexc.raw_backtrace -> ('a, 'b) handler -> 'b
+    ('c, 'a) continuation -> exn -> raw_backtrace -> ('a, 'b) handler -> 'b
 
   (** [get_callstack k max_frames] captures up to [max_frames] callstack entries from a
       suspended shallow continuation [k] without consuming [k].
       @param k Suspended shallow continuation to inspect.
       @param max_frames Maximum number of stack frames to capture.
       @return Captured raw backtrace of the suspended fiber chain. *)
-  val get_callstack : ('a, 'b) continuation -> int -> Printexc.raw_backtrace
+  val get_callstack : ('a, 'b) continuation -> int -> raw_backtrace
 end

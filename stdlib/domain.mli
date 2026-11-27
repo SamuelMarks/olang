@@ -3,7 +3,7 @@
     lifecycle hooks, CPU spin-wait relaxation, and isolated Domain-Local Storage ([DLS]). *)
 
 (** Handle representing a spawned parallel execution domain computing a result of type ['a]. *)
-type !'a t
+type !'a t = 'a Domain.t
 
 (** Unique non-negative integer identifier assigned to an execution domain (`0` for main). *)
 type id = private int
@@ -54,9 +54,9 @@ val before_first_spawn : (unit -> unit) -> unit
 val at_exit : (unit -> unit) -> unit
 
 (** Isolated per-domain storage slots with optional parent-to-child state splitting. *)
-module DLS : sig
+module rec DLS : sig
   (** Typed handle indexing an isolated slot in each domain's local storage array. *)
-  type 'a key
+  type 'a key = [ `Domain_dls_key of 'a option ]
 
   (** [new_key ?split_from_parent init] allocates a fresh domain-local storage key initialized
       lazily on first access via [init ()], or derived eagerly from an initialized parent slot

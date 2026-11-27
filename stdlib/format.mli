@@ -5,9 +5,14 @@
 (** Mutable pretty-printing state machine managing Oppen boxes, breaks, and output callbacks. *)
 type formatter
 
-(** Four-parameter format-string alias over [CamlinternalFormatBasics.format6]. *)
+(** Re-exported disjoint sum type matching {!Either.t}. *)
+type ('a, 'b) either = ('a, 'b) Either.t =
+  | Left of 'a
+  | Right of 'b
+
+(** Four-parameter format-string alias matching {!CamlinternalFormatBasics.format6}. *)
 type ('a, 'b, 'c, 'd) format4 =
-  ('a, 'b, 'c, 'c, 'c, 'd) CamlinternalFormatBasics.format6
+  (('a -> 'b -> 'c -> 'c -> 'c -> 'd -> unit) option * string list) * string
 
 (** Three-parameter format-string alias over [format4]. *)
 type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4
@@ -281,7 +286,7 @@ val formatter_of_buffer : Buffer.t -> formatter
 val make_synchronized_formatter :
   (string -> int -> int -> unit) ->
   (unit -> unit) ->
-  formatter Domain.DLS.key
+  [ `Domain_dls_key of formatter option ]
 
 (** Root-domain standard output formatter. *)
 val std_formatter : formatter
@@ -317,7 +322,7 @@ val pp_print_seq :
   ?pp_sep:(formatter -> unit -> unit) ->
   (formatter -> 'a -> unit) ->
   formatter ->
-  'a Seq.t ->
+  (unit -> unit -> 'a option) ->
   unit
 
 (** [pp_print_array ?pp_sep pp_v ppf arr] prints elements of [arr] separated by [pp_sep]. *)
@@ -349,7 +354,7 @@ val pp_print_either :
   left:(formatter -> 'a -> unit) ->
   right:(formatter -> 'b -> unit) ->
   formatter ->
-  ('a, 'b) Either.t ->
+  ('a, 'b) either ->
   unit
 
 (** [pp_print_iter ?pp_sep iter pp_v ppf coll] prints elements yielded by higher-order [iter]. *)

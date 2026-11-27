@@ -2,6 +2,8 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Lexing] — sliding-window
     lexer buffers and pure-OCaml table-driven DFA & tagged-DFA engines. *)
 
+type in_channel = Stdlib.in_channel
+
 (** Allocates a mutable [bytes] buffer of length [n]. *)
 external create_bytes : int -> bytes = "caml_create_bytes"
 

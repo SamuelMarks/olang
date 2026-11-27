@@ -325,7 +325,7 @@ let handle_unix_error (fn : 'a -> 'b) (x : 'a) : 'b =
       raw_exit 2
 
 (** [environment ()] returns a defensive copy of [unsafe_environment ()]. *)
-let environment () : string array = Array.map String.copy (unsafe_environment ())
+let environment () : string array = Array.copy (unsafe_environment ())
 
 (** [getenv name] delegates to [Sys.getenv]. *)
 let getenv (name : string) : string = Sys.getenv name

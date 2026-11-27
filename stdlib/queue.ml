@@ -17,7 +17,7 @@ and 'a cell =
   | Cons of 'a cell_rec
 
 (** Mutable queue header maintaining [O(1)] length, head, and tail pointers. *)
-type 'a t = {
+type 'a t = [ `Queue_t of 'a option ] = {
   mutable length : int;
   mutable first : 'a cell;
   mutable last : 'a cell;
@@ -78,13 +78,15 @@ let top : 'a t -> 'a = peek
 let take (q : 'a t) : 'a =
   match q.first with
   | Nil -> raise Empty
-  | Cons { content; next = Nil } ->
-    clear q;
-    content
-  | Cons { content; next } ->
-    q.length <- q.length - 1;
-    q.first <- next;
-    content
+  | Cons { content; next } -> (
+    match next with
+    | Nil ->
+      clear q;
+      content
+    | _ ->
+      q.length <- q.length - 1;
+      q.first <- next;
+      content)
 
 (** Optional counterpart to {!take}.
     @param q Target queue.
@@ -92,13 +94,15 @@ let take (q : 'a t) : 'a =
 let take_opt (q : 'a t) : 'a option =
   match q.first with
   | Nil -> None
-  | Cons { content; next = Nil } ->
-    clear q;
-    Some content
-  | Cons { content; next } ->
-    q.length <- q.length - 1;
-    q.first <- next;
-    Some content
+  | Cons { content; next } -> (
+    match next with
+    | Nil ->
+      clear q;
+      Some content
+    | _ ->
+      q.length <- q.length - 1;
+      q.first <- next;
+      Some content)
 
 (** Synonym for {!take}. *)
 let pop : 'a t -> 'a = take
@@ -108,10 +112,12 @@ let pop : 'a t -> 'a = take
 let drop (q : 'a t) : unit =
   match q.first with
   | Nil -> raise Empty
-  | Cons { next = Nil; _ } -> clear q
-  | Cons { next; _ } ->
-    q.length <- q.length - 1;
-    q.first <- next
+  | Cons { next; _ } -> (
+    match next with
+    | Nil -> clear q
+    | _ ->
+      q.length <- q.length - 1;
+      q.first <- next)
 
 (** Clones [q] tail-recursively in [O(n)] time.
     @param q Source queue.

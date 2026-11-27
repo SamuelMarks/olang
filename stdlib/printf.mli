@@ -2,9 +2,9 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Printf] — typed format-string output
     to channels, [Buffer.t] accumulators, strings, and continuations. *)
 
-(** Four-parameter format-string alias over [CamlinternalFormatBasics.format6]. *)
+(** Four-parameter format-string alias matching {!CamlinternalFormatBasics.format6}. *)
 type ('a, 'b, 'c, 'd) format4 =
-  ('a, 'b, 'c, 'c, 'c, 'd) CamlinternalFormatBasics.format6
+  (('a -> 'b -> 'c -> 'c -> 'c -> 'd -> unit) option * string list) * string
 
 (** Three-parameter format-string alias over [format4]. *)
 type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4

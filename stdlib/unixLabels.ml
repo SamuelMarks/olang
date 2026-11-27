@@ -162,17 +162,17 @@ let map_file
     ~(layout : 'c Bigarray.layout)
     ~(shared : bool)
     ~(dims : int array) : ('a, 'b, 'c) Bigarray.Genarray.t =
-  Unix.map_file fd ?pos kind layout shared dims
+  Unix.map_file fd ~pos kind layout shared dims
 
 (** Filesystem, directory, and process adapters. *)
 let unlink = Unix.unlink
 let rename ~(src : string) ~(dst : string) : unit = Unix.rename src dst
 
 let link ?(follow : bool option) ~(src : string) ~(dst : string) : unit =
-  Unix.link ?follow src dst
+  Unix.link ~follow src dst
 
 let symlink ?(to_dir : bool option) ~(src : string) ~(dst : string) : unit =
-  Unix.symlink ?to_dir src dst
+  Unix.symlink ~to_dir src dst
 
 let readlink = Unix.readlink
 let chmod (path : string) ~(perm : file_perm) : unit = Unix.chmod path perm
@@ -185,10 +185,10 @@ type access_permission = Unix.access_permission =
   | R_OK | W_OK | X_OK | F_OK
 
 let access (path : string) ~(perm : access_permission list) : unit = Unix.access path perm
-let dup = Unix.dup
+let dup ?(cloexec : bool option) (fd : file_descr) : file_descr = Unix.dup ~cloexec fd
 
 let dup2 ?(cloexec : bool option) ~(src : file_descr) ~(dst : file_descr) : unit =
-  Unix.dup2 ?cloexec src dst
+  Unix.dup2 ~cloexec src dst
 
 let mkdir (path : string) ~(perm : file_perm) : unit = Unix.mkdir path perm
 let rmdir = Unix.rmdir
@@ -201,7 +201,7 @@ let opendir = Unix.opendir
 let readdir = Unix.readdir
 let rewinddir = Unix.rewinddir
 let closedir = Unix.closedir
-let pipe = Unix.pipe
+let pipe ?(cloexec : bool option) () : file_descr * file_descr = Unix.pipe ~cloexec ()
 
 let create_process
     ~(prog : string)
@@ -258,12 +258,13 @@ let socket
     ~(domain : socket_domain)
     ~(kind : socket_type)
     ~(protocol : int) : file_descr =
-  Unix.socket ?cloexec domain kind protocol
+  Unix.socket ~cloexec domain kind protocol
 
 let bind (sock : file_descr) ~(addr : sockaddr) : unit = Unix.bind sock addr
 let connect (sock : file_descr) ~(addr : sockaddr) : unit = Unix.connect sock addr
 let listen (sock : file_descr) ~(max : int) : unit = Unix.listen sock max
-let accept = Unix.accept
+let accept ?(cloexec : bool option) (sock : file_descr) : file_descr * sockaddr =
+  Unix.accept ~cloexec sock
 
 type msg_flag = Unix.msg_flag =
   | MSG_OOB | MSG_DONTROUTE | MSG_PEEK

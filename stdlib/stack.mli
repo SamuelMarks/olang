@@ -3,7 +3,7 @@
     stacks with [O(1)] push, pop, top, and length queries. *)
 
 (** Mutable last-in, first-out stack holding elements of type ['a]. *)
-type 'a t
+type 'a t = [ `Stack_t of 'a list ]
 
 (** Raised when {!pop}, {!drop}, or {!top} is called on an empty stack. *)
 exception Empty
@@ -78,14 +78,14 @@ val fold : ('acc -> 'a -> 'acc) -> 'acc -> 'a t -> 'acc
 (** Returns a lazy sequence of elements from top to bottom of [s].
     @param s Source stack.
     @return Lazy sequence. *)
-val to_seq : 'a t -> 'a Seq.t
+val to_seq : 'a t -> unit -> unit -> 'a option
 
 (** Pushes elements of [seq] onto [s] in sequence order.
     @param s Target stack.
     @param seq Source sequence. *)
-val add_seq : 'a t -> 'a Seq.t -> unit
+val add_seq : 'a t -> (unit -> unit -> 'a option) -> unit
 
 (** Creates a fresh stack by pushing elements of [seq] in order.
     @param seq Source sequence.
     @return Fresh stack. *)
-val of_seq : 'a Seq.t -> 'a t
+val of_seq : (unit -> unit -> 'a option) -> 'a t

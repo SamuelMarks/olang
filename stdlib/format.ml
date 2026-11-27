@@ -2,6 +2,11 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Format] — Oppen two-pointer streaming
     pretty-printer with box layout stack, semantic tags, and [Domain.DLS]-safe formatters. *)
 
+(** Re-exported disjoint sum type matching {!Either.t}. *)
+type ('a, 'b) either = ('a, 'b) Either.t =
+  | Left of 'a
+  | Right of 'b
+
 (** Four-parameter format-string alias over [CamlinternalFormatBasics.format6]. *)
 type ('a, 'b, 'c, 'd) format4 =
   ('a, 'b, 'c, 'c, 'c, 'd) CamlinternalFormatBasics.format6
@@ -32,11 +37,17 @@ type formatter_stag_functions = {
   print_close_stag : stag -> unit;
 }
 
+(** Re-exported domain-local storage module matching [format.mli]. *)
+module DLS = Domain.DLS
+
 (** Geometry record pairing [max_indent] and [margin]. *)
 type geometry = {
   max_indent : int;
   margin : int;
 }
+
+(** Constructs a {!geometry} record prior to [formatter] field shadowing. *)
+let make_geometry (max_indent : int) (margin : int) : geometry = { max_indent; margin }
 
 (** ASCII line-feed (`0x0A`). *)
 let ch_lf : char = Char.chr 10
@@ -569,7 +580,7 @@ let check_geometry (g : geometry) : bool = 1 < g.max_indent && g.max_indent < g.
 
 (** [pp_safe_set_geometry ppf ~max_indent ~margin] updates geometry if valid. *)
 let pp_safe_set_geometry (ppf : formatter) ~(max_indent : int) ~(margin : int) : unit =
-  if check_geometry { max_indent; margin } then (
+  if check_geometry (make_geometry max_indent margin) then (
     ppf.margin <- margin;
     ppf.max_indent <- max_indent;
     ppf.space_left <- ppf.margin - ppf.curr_indent)
@@ -582,7 +593,7 @@ let pp_set_geometry (ppf : formatter) ~(max_indent : int) ~(margin : int) : unit
 
 (** [pp_get_geometry ppf ()] returns `{ max_indent; margin }` of [ppf]. *)
 let pp_get_geometry (ppf : formatter) () : geometry =
-  { max_indent = ppf.max_indent; margin = ppf.margin }
+  make_geometry ppf.max_indent ppf.margin
 
 (** [pp_set_margin ppf m] sets the target right margin of [ppf]. *)
 let pp_set_margin (ppf : formatter) (m : int) : unit =
@@ -759,7 +770,7 @@ let rec pp_print_list
   | x :: xs ->
       pp_v ppf x;
       pp_sep ppf ();
-      pp_print_list ~pp_sep pp_v ppf xs
+      pp_print_list ?pp_sep:(Some pp_sep) pp_v ppf xs
 
 (** [pp_print_seq ?pp_sep pp_v ppf seq] prints [seq] with [pp_sep] between items. *)
 let pp_print_seq
@@ -767,15 +778,13 @@ let pp_print_seq
     (pp_v : formatter -> 'a -> unit)
     (ppf : formatter)
     (seq : 'a Seq.t) : unit =
-  let rec loop first s =
-    match s () with
-    | Seq.Nil -> ()
-    | Seq.Cons (x, rest) ->
-        if not first then pp_sep ppf ();
-        pp_v ppf x;
-        loop false rest
-  in
-  loop true seq
+  let first = ref true in
+  Seq.iter
+    (fun x ->
+      if not !first then pp_sep ppf ();
+      first := false;
+      pp_v ppf x)
+    seq
 
 (** [pp_print_array ?pp_sep pp_v ppf arr] prints [arr] with [pp_sep] between elements. *)
 let pp_print_array
@@ -809,9 +818,9 @@ let pp_print_result
 let pp_print_either
     ~(left : formatter -> 'a -> unit)
     ~(right : formatter -> 'b -> unit)
-    (ppf : formatter) : ('a, 'b) Either.t -> unit = function
-  | Either.Left a -> left ppf a
-  | Either.Right b -> right ppf b
+    (ppf : formatter) : ('a, 'b) either -> unit = function
+  | Left a -> left ppf a
+  | Right b -> right ppf b
 
 (** [pp_print_iter ?pp_sep iter pp_v ppf coll] prints elements produced by [iter]. *)
 let pp_print_iter

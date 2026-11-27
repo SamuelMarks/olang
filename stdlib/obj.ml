@@ -3,7 +3,7 @@
     operations, tag constants (`specs/08-runtime-representation-and-ffi.md`), and closure/extension views. *)
 
 (** Untyped uniform 64-bit OCaml runtime word. *)
-type t
+type t = [ `Obj_word of nativeint ]
 
 (** Raw word-width payload stored inside non-GC-scanned blocks. *)
 type raw_data = nativeint
@@ -113,7 +113,7 @@ external truncate : t -> int -> unit = "caml_obj_truncate"
     @param r Base block pointer.
     @param ofs Signed byte offset.
     @return Interior pointer. *)
-external add_offset : t -> Int32.t -> t = "caml_obj_add_offset" [@@noalloc]
+external add_offset : t -> int32 -> t = "caml_obj_add_offset" [@@noalloc]
 
 (** Copies structured block [r] with replacement header tag [new_tag].
     @param new_tag Replacement tag (`0..245`).

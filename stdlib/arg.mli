@@ -2,23 +2,29 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Arg] — declarative command-line flag
     parsing, aligned `--help` generation, and response-file expansion. *)
 
+(** Callback invoked for each positional non-flag argument or string flag. *)
+type anon_fun = string -> unit
+
+(** Parameterized callback wrapper preserving parenthesized arrow syntax in `.ocmi` constructors. *)
+type 'a fn_arg = 'a
+
 (** Specification of the action associated with a command-line option flag. *)
 type spec =
-  | Unit of (unit -> unit)
-  | Bool of (bool -> unit)
+  | Unit of (unit -> unit) fn_arg
+  | Bool of (bool -> unit) fn_arg
   | Set of bool ref
   | Clear of bool ref
-  | String of (string -> unit)
+  | String of (string -> unit) fn_arg
   | Set_string of string ref
-  | Int of (int -> unit)
+  | Int of (int -> unit) fn_arg
   | Set_int of int ref
-  | Float of (float -> unit)
+  | Float of (float -> unit) fn_arg
   | Set_float of float ref
   | Tuple of spec list
-  | Symbol of string list * (string -> unit)
-  | Rest of (string -> unit)
-  | Rest_all of (string list -> unit)
-  | Expand of (string -> string array)
+  | Symbol of string list * (string -> unit) fn_arg
+  | Rest of (string -> unit) fn_arg
+  | Rest_all of (string list -> unit) fn_arg
+  | Expand of (string -> string array) fn_arg
 
 (** Option switch string starting with `'-'` (e.g. `"-v"` or `"--output"`). *)
 type key = string
@@ -28,9 +34,6 @@ type doc = string
 
 (** Prologue banner printed before the option table in `--help` / usage errors. *)
 type usage_msg = string
-
-(** Callback invoked for each positional non-flag argument. *)
-type anon_fun = string -> unit
 
 (** Raised inside option callbacks or [parse_argv] when an invalid option or argument is supplied. *)
 exception Bad of string

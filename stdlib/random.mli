@@ -4,9 +4,9 @@
     with domain-local state automatically split across [Domain.spawn] via DLS. *)
 
 (** Explicit mutable splittable PRNG state operations. *)
-module State : sig
+module rec State : sig
   (** Mutable LXM pseudo-random generator state. *)
-  type t
+  type t = [ `Random_state of int64 array ]
 
   (** Initializes a deterministic generator state seeded from integer array [seed].
       @param seed Arbitrary-length seed array.

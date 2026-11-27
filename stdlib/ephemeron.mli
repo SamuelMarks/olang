@@ -2,13 +2,21 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Ephemeron] — conjunctive key-driven
     liveness cells ([K1], [K2], [Kn]) and weak-key hash tables with chained GC fixed-point marking. *)
 
+(** Re-exported {!Hashtbl.statistics} bucket distribution record. *)
+type statistics = Hashtbl.statistics = {
+  num_bindings : int;
+  num_buckets : int;
+  max_bucket_length : int;
+  bucket_histogram : int array;
+}
+
 (** Output signature of unseeded weak-key hash tables ([K1.Make], [K2.Make], [Kn.Make]). *)
 module type S = sig
   (** Key type held weakly by each ephemeron binding. *)
   type key
 
   (** Mutable weak-key hash table mapping [key] to values of type ['a]. *)
-  type !'a t
+  type !'a t = [ `Ephem_table_t of 'a option ]
 
   (** [create n] allocates a new weak-key hash table with initial capacity hint [n].
       @param n Initial bucket count hint.
@@ -95,37 +103,37 @@ module type S = sig
   (** [stats tbl] returns bucket statistics including dead not-yet-cleaned ephemerons.
       @param tbl Weak-key hash table.
       @return [Hashtbl.statistics] snapshot. *)
-  val stats : 'a t -> Hashtbl.statistics
+  val stats : 'a t -> statistics
 
   (** [to_seq tbl] produces a lazy sequence of live [(key, value)] pairs in [tbl].
       @param tbl Weak-key hash table.
       @return Sequence of live bindings. *)
-  val to_seq : 'a t -> (key * 'a) Seq.t
+  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
 
   (** [to_seq_keys tbl] produces a lazy sequence of live keys in [tbl].
       @param tbl Weak-key hash table.
       @return Sequence of live keys. *)
-  val to_seq_keys : _ t -> key Seq.t
+  val to_seq_keys : _ t -> unit -> unit -> key option
 
   (** [to_seq_values tbl] produces a lazy sequence of live values in [tbl].
       @param tbl Weak-key hash table.
       @return Sequence of live values. *)
-  val to_seq_values : 'a t -> 'a Seq.t
+  val to_seq_values : 'a t -> unit -> unit -> 'a option
 
   (** [add_seq tbl seq] adds every [(k, d)] pair from [seq] into [tbl].
       @param tbl Destination weak-key hash table.
       @param seq Source sequence of bindings. *)
-  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** [replace_seq tbl seq] replaces every [(k, d)] pair from [seq] in [tbl].
       @param tbl Destination weak-key hash table.
       @param seq Source sequence of bindings. *)
-  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** [of_seq seq] builds a fresh weak-key hash table populated from [seq].
       @param seq Source sequence of [(k, d)] pairs.
       @return Newly populated weak-key hash table. *)
-  val of_seq : (key * 'a) Seq.t -> 'a t
+  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
 
   (** [clean tbl] purges all collected dead ephemeron cells from [tbl]'s buckets.
       @param tbl Weak-key hash table to compact. *)
@@ -134,7 +142,7 @@ module type S = sig
   (** [stats_alive tbl] cleans dead cells and returns exact statistics for live bindings only.
       @param tbl Weak-key hash table.
       @return Exact [Hashtbl.statistics] of live bindings. *)
-  val stats_alive : 'a t -> Hashtbl.statistics
+  val stats_alive : 'a t -> statistics
 end
 
 (** Output signature of seeded weak-key hash tables ([K1.MakeSeeded], [K2.MakeSeeded], [Kn.MakeSeeded]). *)
@@ -143,7 +151,7 @@ module type SeededS = sig
   type key
 
   (** Mutable seeded weak-key hash table mapping [key] to values of type ['a]. *)
-  type !'a t
+  type !'a t = [ `Ephem_table_t of 'a option ]
 
   (** [create ?random n] allocates a weak-key hash table optionally randomized with a PRNG seed.
       @param random Whether to randomize the hash seed.
@@ -194,37 +202,37 @@ module type SeededS = sig
   val length : 'a t -> int
 
   (** [stats tbl] returns bucket statistics including uncleaned dead cells. *)
-  val stats : 'a t -> Hashtbl.statistics
+  val stats : 'a t -> statistics
 
   (** [to_seq tbl] yields live [(k, d)] pairs lazily. *)
-  val to_seq : 'a t -> (key * 'a) Seq.t
+  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
 
   (** [to_seq_keys tbl] yields live keys lazily. *)
-  val to_seq_keys : _ t -> key Seq.t
+  val to_seq_keys : _ t -> unit -> unit -> key option
 
   (** [to_seq_values tbl] yields live values lazily. *)
-  val to_seq_values : 'a t -> 'a Seq.t
+  val to_seq_values : 'a t -> unit -> unit -> 'a option
 
   (** [add_seq tbl seq] inserts all bindings from [seq]. *)
-  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** [replace_seq tbl seq] replaces all bindings from [seq]. *)
-  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
+  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
 
   (** [of_seq seq] builds a fresh seeded weak-key table from [seq]. *)
-  val of_seq : (key * 'a) Seq.t -> 'a t
+  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
 
   (** [clean tbl] purges collected dead ephemerons from [tbl]. *)
   val clean : 'a t -> unit
 
   (** [stats_alive tbl] returns exact statistics of live bindings in [tbl]. *)
-  val stats_alive : 'a t -> Hashtbl.statistics
+  val stats_alive : 'a t -> statistics
 end
 
 (** Single-key (`1`-key) ephemerons retaining data iff the sole key remains reachable. *)
 module K1 : sig
   (** Mutable ephemeron pairing one weak key of type ['k] with a data slot of type ['d]. *)
-  type ('k, 'd) t
+  type ('k, 'd) t = [ `Ephem_k1 of ('k * 'd) option ]
 
   (** [create ()] allocates an empty 1-key ephemeron with unset key and unset data.
       @return Empty 1-key ephemeron. *)
@@ -303,7 +311,7 @@ module K1 : sig
   (** Mutable bag of 1-key ephemerons supporting association-bucket operations. *)
   module Bucket : sig
     (** Mutable bucket of [('k, 'd)] ephemerons. *)
-    type ('k, 'd) t
+    type ('k, 'd) t = [ `Ephem_k1 of ('k * 'd) option ] list ref
 
     (** [make ()] creates an empty 1-key ephemeron bucket. *)
     val make : unit -> ('k, 'd) t
@@ -324,17 +332,17 @@ module K1 : sig
     val clear : ('k, 'd) t -> unit
   end
 
-  (** Unseeded weak-key hash table functor over [H]. *)
-  module Make (H : Hashtbl.HashedType) : S with type key = H.t
+  (** Unseeded weak-key hash table functor. *)
+  module Make (_ : Hashtbl.HashedType) : S
 
-  (** Seeded weak-key hash table functor over [H]. *)
-  module MakeSeeded (H : Hashtbl.SeededHashedType) : SeededS with type key = H.t
+  (** Seeded weak-key hash table functor. *)
+  module MakeSeeded (_ : Hashtbl.SeededHashedType) : SeededS
 end
 
 (** Two-key (`2`-key) conjunctive ephemerons retaining data iff BOTH keys remain reachable. *)
 module K2 : sig
   (** Mutable ephemeron pairing two weak keys ['k1], ['k2] with a data slot ['d]. *)
-  type ('k1, 'k2, 'd) t
+  type ('k1, 'k2, 'd) t = [ `Ephem_k2 of ('k1 * 'k2 * 'd) option ]
 
   (** [create ()] allocates an empty 2-key ephemeron. *)
   val create : unit -> ('k1, 'k2, 'd) t
@@ -405,7 +413,7 @@ module K2 : sig
   (** Mutable bag of 2-key ephemerons. *)
   module Bucket : sig
     (** Mutable bucket of [('k1, 'k2, 'd)] ephemerons. *)
-    type ('k1, 'k2, 'd) t
+    type ('k1, 'k2, 'd) t = [ `Ephem_k2 of ('k1 * 'k2 * 'd) option ] list ref
 
     (** [make ()] creates an empty 2-key ephemeron bucket. *)
     val make : unit -> ('k1, 'k2, 'd) t
@@ -426,19 +434,17 @@ module K2 : sig
     val clear : ('k1, 'k2, 'd) t -> unit
   end
 
-  (** Unseeded 2-key weak hash table functor over [H1] and [H2]. *)
-  module Make (H1 : Hashtbl.HashedType) (H2 : Hashtbl.HashedType) :
-    S with type key = H1.t * H2.t
+  (** Unseeded 2-key weak hash table functor. *)
+  module Make (_ : Hashtbl.HashedType) (_ : Hashtbl.HashedType) : S
 
-  (** Seeded 2-key weak hash table functor over [H1] and [H2]. *)
-  module MakeSeeded (H1 : Hashtbl.SeededHashedType) (H2 : Hashtbl.SeededHashedType) :
-    SeededS with type key = H1.t * H2.t
+  (** Seeded 2-key weak hash table functor. *)
+  module MakeSeeded (_ : Hashtbl.SeededHashedType) (_ : Hashtbl.SeededHashedType) : SeededS
 end
 
 (** Arity-[n] conjunctive ephemerons retaining data iff ALL [n] keys remain reachable. *)
 module Kn : sig
   (** Mutable ephemeron pairing [n] weak keys of type ['k] with a data slot of type ['d]. *)
-  type ('k, 'd) t
+  type ('k, 'd) t = [ `Ephem_kn of nativeint ]
 
   (** [create n] allocates an empty [n]-key ephemeron.
       @param n Non-negative number of key slots.
@@ -490,7 +496,7 @@ module Kn : sig
   (** Mutable bag of [n]-key ephemerons. *)
   module Bucket : sig
     (** Mutable bucket of [('k, 'd)] [n]-key ephemerons. *)
-    type ('k, 'd) t
+    type ('k, 'd) t = [ `Ephem_kn of nativeint ] list ref
 
     (** [make ()] creates an empty [n]-key ephemeron bucket. *)
     val make : unit -> ('k, 'd) t
@@ -511,9 +517,9 @@ module Kn : sig
     val clear : ('k, 'd) t -> unit
   end
 
-  (** Unseeded [n]-key weak hash table functor over [H]. *)
-  module Make (H : Hashtbl.HashedType) : S with type key = H.t array
+  (** Unseeded [n]-key weak hash table functor. *)
+  module Make (_ : Hashtbl.HashedType) : S
 
-  (** Seeded [n]-key weak hash table functor over [H]. *)
-  module MakeSeeded (H : Hashtbl.SeededHashedType) : SeededS with type key = H.t array
+  (** Seeded [n]-key weak hash table functor. *)
+  module MakeSeeded (_ : Hashtbl.SeededHashedType) : SeededS
 end

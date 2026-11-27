@@ -10,6 +10,7 @@ description = "MLIR optimizer, IRDL roundtrip printer, and diagnostic verifier f
 
 [dependencies]
 olang-error.workspace = true
+olang-lower-oml.workspace = true
 olang-mlir.workspace = true
 olang-ports.workspace = true
 olang-types.workspace = true

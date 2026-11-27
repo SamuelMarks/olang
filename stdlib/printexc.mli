@@ -3,7 +3,7 @@
     custom exception printers, raw callstack capture, and symbolic backtrace inspection. *)
 
 (** Alias for the built-in extensible exception type [exn]. *)
-type t = exn = ..
+type t = exn
 
 (** [to_string exn_val] formats [exn_val] into a human-readable string, consulting registered
     custom printers first before falling back to [to_string_default].
@@ -59,8 +59,8 @@ val register_printer : (exn -> string option) -> unit
     @return [Some text] from the first matching printer, or [None] if none matched. *)
 val use_printers : exn -> string option
 
-(** Opaque snapshot of a captured callstack or exception unwind trace. *)
-type raw_backtrace
+(** Snapshot of a captured callstack or exception unwind trace (`int array` of return PCs). *)
+type raw_backtrace = int array
 
 (** Single raw program-counter word inside a [raw_backtrace]. *)
 type raw_backtrace_entry = private int
@@ -104,7 +104,7 @@ val default_uncaught_exception_handler : exn -> raw_backtrace -> unit
 val set_uncaught_exception_handler : (exn -> raw_backtrace -> unit) -> unit
 
 (** Resolved symbolic backtrace frame slot with source location and inlining metadata. *)
-type backtrace_slot
+type backtrace_slot = [ `Backtrace_slot of int ]
 
 (** Source span metadata associated with a symbolized [backtrace_slot]. *)
 type location = {
@@ -122,7 +122,7 @@ type location = {
 val backtrace_slots : raw_backtrace -> backtrace_slot array option
 
 (** Accessors and formatters for resolved [backtrace_slot] entries. *)
-module Slot : sig
+module rec Slot : sig
   (** Alias for [Printexc.backtrace_slot]. *)
   type t = backtrace_slot
 

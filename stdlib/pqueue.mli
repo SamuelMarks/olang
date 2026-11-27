@@ -18,7 +18,7 @@ end
 (** Input signature for polymorphic priority queues (OCaml 5.4+). *)
 module type OrderedPolyType = sig
   (** Parameterized priority queue element type. *)
-  type 'a t
+  type 'a t = [ `Pqueue_poly_elt of 'a ]
 
   (** Total-order comparator over equal-parameter elements.
       @param x First element.
@@ -216,11 +216,11 @@ end
 
 (** Output signature of {!MakeMinPoly} (polymorphic minimum priority queue). *)
 module type MinPoly = sig
-  (** Parameterized mutable minimum priority queue type. *)
-  type 'a t
-
   (** Parameterized element type stored in the priority queue. *)
-  type 'a elt
+  type 'a elt = [ `Pqueue_poly_elt of 'a ]
+
+  (** Parameterized mutable minimum priority queue type. *)
+  type 'a t = [ `Dynarray_t of 'a elt option array ]
 
   (** Creates an empty polymorphic priority queue.
       @return Fresh empty priority queue. *)
@@ -307,11 +307,11 @@ end
 
 (** Output signature of {!MakeMaxPoly} (polymorphic maximum priority queue). *)
 module type MaxPoly = sig
-  (** Parameterized mutable maximum priority queue type. *)
-  type 'a t
-
   (** Parameterized element type stored in the priority queue. *)
-  type 'a elt
+  type 'a elt = [ `Pqueue_poly_elt of 'a ]
+
+  (** Parameterized mutable maximum priority queue type. *)
+  type 'a t = [ `Dynarray_t of 'a elt option array ]
 
   (** Creates an empty polymorphic priority queue.
       @return Fresh empty priority queue. *)
@@ -396,18 +396,14 @@ module type MaxPoly = sig
   val fold_unordered : ('acc -> 'a elt -> 'acc) -> 'acc -> 'a t -> 'acc
 end
 
-(** Functor building a monomorphic minimum priority queue over [E].
-    @param E Ordered element specification. *)
-module MakeMin (E : OrderedType) : Min with type elt = E.t
+(** Functor building a monomorphic minimum priority queue over [E]. *)
+module MakeMin (_ : OrderedType) : Min
 
-(** Functor building a monomorphic maximum priority queue over [E].
-    @param E Ordered element specification. *)
-module MakeMax (E : OrderedType) : Max with type elt = E.t
+(** Functor building a monomorphic maximum priority queue over [E]. *)
+module MakeMax (_ : OrderedType) : Max
 
-(** Functor building a polymorphic minimum priority queue over [E].
-    @param E Polymorphic ordered element specification. *)
-module MakeMinPoly (E : PolyType) : MinPoly with type 'a elt = 'a E.t
+(** Functor building a polymorphic minimum priority queue over [E]. *)
+module MakeMinPoly (_ : PolyType) : MinPoly
 
-(** Functor building a polymorphic maximum priority queue over [E].
-    @param E Polymorphic ordered element specification. *)
-module MakeMaxPoly (E : PolyType) : MaxPoly with type 'a elt = 'a E.t
+(** Functor building a polymorphic maximum priority queue over [E]. *)
+module MakeMaxPoly (_ : PolyType) : MaxPoly

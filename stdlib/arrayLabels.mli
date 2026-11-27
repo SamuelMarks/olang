@@ -266,17 +266,17 @@ val fast_sort : cmp:('a -> 'a -> int) -> 'a array -> unit
 (** Returns a lazy sequence over [a].
     @param a Source array.
     @return Lazy sequence. *)
-val to_seq : 'a array -> 'a Seq.t
+val to_seq : 'a array -> unit -> unit -> 'a option
 
 (** Returns an indexed lazy sequence over [a].
     @param a Source array.
     @return Indexed lazy sequence. *)
-val to_seqi : 'a array -> (int * 'a) Seq.t
+val to_seqi : 'a array -> unit -> unit -> (int * 'a) option
 
 (** Materializes lazy sequence [s] into a fresh array.
     @param s Source sequence.
     @return Fresh array. *)
-val of_seq : 'a Seq.t -> 'a array
+val of_seq : (unit -> unit -> 'a option) -> 'a array
 
 (** Unchecked element read at [i].
     @param a Source array.
@@ -291,7 +291,7 @@ val unsafe_get : 'a array -> int -> 'a
 val unsafe_set : 'a array -> int -> 'a -> unit
 
 (** Re-export of {!Array.Floatarray}. *)
-module Floatarray : sig
+module rec Floatarray : sig
   (** Alias for flat unboxed [floatarray]. *)
   type t = floatarray
 

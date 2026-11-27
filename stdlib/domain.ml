@@ -61,11 +61,20 @@ type split_entry = {
 
 (** Isolated per-domain storage slots with optional parent-to-child splitting. *)
 module DLS = struct
-  (** Typed DLS key storing its dense slot index and lazy initializer thunk. *)
-  type 'a key = {
+  (** Internal DLS key representation storing dense slot index and lazy initializer thunk. *)
+  type 'a key_repr = {
     idx : int;
     init : unit -> 'a;
   }
+
+  (** Typed DLS key matching [domain.mli]. *)
+  type 'a key = [ `Domain_dls_key of 'a option ]
+
+  (** Zero-cost projection from internal key record to ['a key]. *)
+  external to_key : 'a key_repr -> 'a key = "%identity"
+
+  (** Zero-cost projection from ['a key] to internal key record. *)
+  external of_key : 'a key -> 'a key_repr = "%identity"
 
   (** Monotonic counter assigning dense indices (`0, 1, 2, ...`) to [new_key] registrations. *)
   let next_idx : int Atomic.t = Atomic.make 0
@@ -116,18 +125,19 @@ module DLS = struct
           Obj.repr (split_fn (Obj.obj raw_v : 'a))
         in
         register_splitter { slot_idx = idx; splitter = untyped_split });
-    { idx; init }
+    to_key { idx; init }
 
   (** [get k] reads slot [k.idx] on the calling domain, computing [k.init ()] if uninitialized.
       @param k DLS key to read.
       @return Domain-local value for [k]. *)
   let get (k : 'a key) : 'a =
-    let arr = ensure_capacity k.idx in
-    let raw = arr.(k.idx) in
+    let kr = of_key k in
+    let arr = ensure_capacity kr.idx in
+    let raw = arr.(kr.idx) in
     if raw == uninitialized_slot then (
-      let computed = k.init () in
-      let refreshed = ensure_capacity k.idx in
-      refreshed.(k.idx) <- Obj.repr computed;
+      let computed = kr.init () in
+      let refreshed = ensure_capacity kr.idx in
+      refreshed.(kr.idx) <- Obj.repr computed;
       computed)
     else
       (Obj.obj raw : 'a)
@@ -136,8 +146,9 @@ module DLS = struct
       @param k DLS key to update.
       @param v New domain-local value. *)
   let set (k : 'a key) (v : 'a) : unit =
-    let arr = ensure_capacity k.idx in
-    arr.(k.idx) <- Obj.repr v
+    let kr = of_key k in
+    let arr = ensure_capacity kr.idx in
+    arr.(kr.idx) <- Obj.repr v
 
   (** Snapshots all initialized [split_from_parent] keys on the parent domain prior to [spawn].
       @return Newly allocated child DLS array pre-populated with split values. *)
@@ -226,8 +237,8 @@ let trigger_first_spawn_hooks () : unit =
   in
   run_all (rev_acc [] hooks_rev)
 
-(** Spawned domain descriptor caching its OS handle, id, join mutex, and atomic completion outcome. *)
-type !'a t = {
+(** Internal spawned domain descriptor caching OS handle, id, join mutex, and completion outcome. *)
+type 'a domain_repr = {
   dom_id : id;
   raw : raw_domain;
   join_mtx : Mutex.t;
@@ -235,10 +246,19 @@ type !'a t = {
   outcome_cell : 'a outcome Atomic.t;
 }
 
+(** Spawned domain handle matching compiler built-in ['a Domain.t]. *)
+type !'a t = 'a Domain.t
+
+(** Zero-cost projection from internal domain descriptor to ['a t]. *)
+external to_domain : 'a domain_repr -> 'a t = "%identity"
+
+(** Zero-cost projection from ['a t] to internal domain descriptor. *)
+external of_domain : 'a t -> 'a domain_repr = "%identity"
+
 (** [get_id d] returns the domain identifier assigned to [d].
     @param d Domain handle.
     @return Unique [id] of [d]. *)
-let get_id (d : 'a t) : id = d.dom_id
+let get_id (d : 'a t) : id = (of_domain d).dom_id
 
 (** [spawn f] runs first-spawn hooks, snapshots split DLS state, and launches [f] concurrently.
     @param f Entry thunk executed on the spawned domain.
@@ -262,23 +282,25 @@ let spawn (f : unit -> 'a) : 'a t =
     Atomic.set outcome_cell res
   in
   let raw, dom_id = raw_spawn entry in
-  {
-    dom_id;
-    raw;
-    join_mtx = Mutex.create ();
-    joined_os = false;
-    outcome_cell;
-  }
+  to_domain
+    {
+      dom_id;
+      raw;
+      join_mtx = Mutex.create ();
+      joined_os = false;
+      outcome_cell;
+    }
 
 (** [join d] awaits completion of [d] once under [d.join_mtx] and replays its return value or exception.
     @param d Domain handle to await.
     @return Result of [d], or re-raises [d]'s uncaught exception. *)
 let join (d : 'a t) : 'a =
-  Mutex.protect d.join_mtx (fun () ->
-      if not d.joined_os then (
-        raw_join d.raw;
-        d.joined_os <- true));
-  match Atomic.get d.outcome_cell with
+  let dr = of_domain d in
+  Mutex.protect dr.join_mtx (fun () ->
+      if not dr.joined_os then (
+        raw_join dr.raw;
+        dr.joined_os <- true));
+  match Atomic.get dr.outcome_cell with
   | Returned v -> v
   | Raised exn_val -> raise exn_val
   | Running -> failwith "Domain.join: domain exited without recording outcome"

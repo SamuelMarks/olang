@@ -240,17 +240,17 @@ val compare : ('a -> 'b -> int) -> 'a iarray -> 'b iarray -> int
 (** Returns a lazy sequence over [ia].
     @param ia Source immutable array.
     @return Lazy sequence. *)
-val to_seq : 'a iarray -> 'a Seq.t
+val to_seq : 'a iarray -> unit -> unit -> 'a option
 
 (** Returns an indexed lazy sequence over [ia].
     @param ia Source immutable array.
     @return Indexed lazy sequence. *)
-val to_seqi : 'a iarray -> (int * 'a) Seq.t
+val to_seqi : 'a iarray -> unit -> unit -> (int * 'a) option
 
 (** Materializes lazy sequence [s] into a fresh immutable array.
     @param s Source sequence.
     @return Fresh immutable array. *)
-val of_seq : 'a Seq.t -> 'a iarray
+val of_seq : (unit -> unit -> 'a option) -> 'a iarray
 
 (** Unchecked element read at [i]; dispatches on [Double_array_tag = 254].
     @param ia Source immutable array.

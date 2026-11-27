@@ -207,7 +207,7 @@ val fstat : file_descr -> stats
 val isatty : file_descr -> bool
 
 (** 64-bit file offset and size operations (`int64` sizes on all platforms). *)
-module LargeFile : sig
+module rec LargeFile : sig
   (** [lseek fd ofs cmd] repositions [fd] using a 64-bit offset. *)
   val lseek : file_descr -> int64 -> seek_command -> int64
 
@@ -258,11 +258,11 @@ end
 val map_file :
   file_descr ->
   ?pos:int64 ->
-  ('a, 'b) Bigarray.kind ->
-  'c Bigarray.layout ->
+  [ `Ba_kind of 'a * 'b ] ->
+  [ `Ba_layout of 'c ] ->
   bool ->
   int array ->
-  ('a, 'b, 'c) Bigarray.Genarray.t
+  [ `Ba_genarray of 'a * 'b * 'c ]
 
 (** [unlink path] removes filesystem link [path]. *)
 val unlink : string -> unit

@@ -3,7 +3,7 @@
     (`caml_weak_*`) and bucketed weak hash-consing sets ([Make]). *)
 
 (** Mutable array of weak references backed by an [olang-rt] ephemeron/weak block (`2` header words + `len` key slots). *)
-type !'a t
+type !'a t = [ `Weak_t of 'a option ]
 
 (** Reserved ephemeron data+link prefix words in [olang-rt]'s weak block layout (`2`). *)
 let additional_values : int = 2
@@ -166,8 +166,11 @@ module type S = sig
   val stats : t -> int * int * int * int * int * int
 end
 
+(** Non-shadowed alias for outer {!create} used inside {!Make}. *)
+let weak_create : int -> 'a t = create
+
 (** Functor constructing a weak hash-consing set over [H]. *)
-module Make (H : Hashtbl.HashedType) : S with type data = H.t = struct
+module Make (H : Hashtbl.HashedType) = struct
   (** Element type stored weakly in each bucket. *)
   type data = H.t
 
@@ -184,7 +187,7 @@ module Make (H : Hashtbl.HashedType) : S with type data = H.t = struct
   }
 
   (** Shared empty weak bucket avoiding allocation for unpopulated hash slots. *)
-  let empty_bucket () : bucket = { hashes = [||]; values = create 0 }
+  let empty_bucket () : bucket = { hashes = [||]; values = weak_create 0 }
 
   (** Rounds [n] up to a power of two in [[8, 1 lsl 24]].
       @param n Requested bucket count.
@@ -232,7 +235,7 @@ module Make (H : Hashtbl.HashedType) : S with type data = H.t = struct
     else (
       let new_len = if len = 0 then 4 else len * 2 in
       let new_hashes = Array.make new_len 0 in
-      let new_vals = create new_len in
+      let new_vals = weak_create new_len in
       let out_idx = ref 0 in
       for i = 0 to len - 1 do
         if check b.values i then (

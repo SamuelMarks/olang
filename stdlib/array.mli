@@ -6,7 +6,7 @@
 type 'a t = 'a array
 
 (** Contiguous unboxed IEEE-754 64-bit float array ([Double_array_tag = 254]). *)
-type floatarray
+type floatarray = float array
 
 (** Returns the number of elements in array [a].
     @param a The array to measure.
@@ -293,17 +293,17 @@ val fast_sort : ('a -> 'a -> int) -> 'a array -> unit
 (** Returns a lazy sequence reading live elements of [a] from index [0] upward.
     @param a Source array.
     @return Lazy sequence over [a]. *)
-val to_seq : 'a array -> 'a Seq.t
+val to_seq : 'a array -> unit -> unit -> 'a option
 
 (** Returns a lazy sequence of [(index, element)] pairs over [a].
     @param a Source array.
     @return Indexed lazy sequence over [a]. *)
-val to_seqi : 'a array -> (int * 'a) Seq.t
+val to_seqi : 'a array -> unit -> unit -> (int * 'a) option
 
 (** Materializes lazy sequence [s] into a fresh array.
     @param s Source sequence.
     @return Fresh array of consumed elements. *)
-val of_seq : 'a Seq.t -> 'a array
+val of_seq : (unit -> unit -> 'a option) -> 'a array
 
 (** Unchecked element read at [i]; dispatches on [Double_array_tag = 254].
     @param a Source array.
@@ -318,7 +318,7 @@ val unsafe_get : 'a array -> int -> 'a
 val unsafe_set : 'a array -> int -> 'a -> unit
 
 (** Monomorphic unboxed [floatarray] operations ([Double_array_tag = 254]). *)
-module Floatarray : sig
+module rec Floatarray : sig
   (** Alias for flat unboxed [floatarray]. *)
   type t = floatarray
 

@@ -51,9 +51,9 @@ val map : ('a -> 'b) -> 'a t -> 'b t
 val map_val : ('a -> 'b) -> 'a t -> 'b t
 
 (** OCaml 5.5+ domain-safe mutex-synchronized lazy values safe for concurrent [force] calls. *)
-module Mutexed : sig
+module rec Mutexed : sig
   (** Concurrently forceable lazy cell synchronized by an internal mutex. *)
-  type !'a t
+  type !'a t = [ `Lazy_mutexed_t of 'a option ]
 
   (** Raised when the domain currently forcing a [Mutexed.t] attempts to force it re-entrantly. *)
   exception Undefined

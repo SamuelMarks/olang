@@ -54,7 +54,7 @@ module type S = sig
       @param len Exact byte count (>= 0), or negative to hash until EOF.
       @return Binary digest.
       @raise End_of_file if [len >= 0] and [ic] hits EOF early. *)
-  val channel : in_channel -> int -> t
+  val channel : Stdlib.in_channel -> int -> t
 
   (** Opens binary file [filename], hashes its entire contents, and closes it.
       @param filename Path to file.
@@ -64,13 +64,13 @@ module type S = sig
   (** Writes raw binary digest [d] ([hash_length] bytes) to [oc].
       @param oc Output channel.
       @param d Binary digest. *)
-  val output : out_channel -> t -> unit
+  val output : Stdlib.out_channel -> t -> unit
 
   (** Reads a raw binary digest ([hash_length] bytes) from [ic].
       @param ic Input channel.
       @return Binary digest.
       @raise End_of_file if fewer than {!hash_length} bytes remain. *)
-  val input : in_channel -> t
+  val input : Stdlib.in_channel -> t
 
   (** Formats binary digest [d] as a lowercase hexadecimal string of length [2 * hash_length].
       @param d Binary digest of length {!hash_length}.
@@ -148,7 +148,7 @@ val subbytes : bytes -> int -> int -> t
     @param len Exact byte count (>= 0) or negative sentinel to read until EOF.
     @return 16-byte binary MD5 digest.
     @raise End_of_file if [len >= 0] and EOF is encountered early. *)
-val channel : in_channel -> int -> t
+val channel : Stdlib.in_channel -> int -> t
 
 (** Computes the 16-byte MD5 digest of file [filename].
     @param filename Path to input file.
@@ -158,13 +158,13 @@ val file : string -> t
 (** Writes a 16-byte MD5 digest [d] to [oc].
     @param oc Target output channel.
     @param d 16-byte binary MD5 digest. *)
-val output : out_channel -> t -> unit
+val output : Stdlib.out_channel -> t -> unit
 
 (** Reads a raw 16-byte MD5 digest from [ic].
     @param ic Binary input channel.
     @return 16-byte binary MD5 digest.
     @raise End_of_file if fewer than 16 bytes remain. *)
-val input : in_channel -> t
+val input : Stdlib.in_channel -> t
 
 (** Formats a 16-byte MD5 digest as 32 lowercase hex characters.
     @param d 16-byte binary MD5 digest.

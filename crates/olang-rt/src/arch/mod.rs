@@ -1,0 +1,762 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Architecture-specific (`aarch64` Mach-O/ELF & `x86_64` SysV) machine-context trampolines.
+//!
+//! Provides [`MachineContext`], portable stack-frame initializer calculators for both `aarch64`
+//! and `x86_64`, non-local C exception catch/unwind (`arch_try_call` / `arch_restore_context`),
+//! and the production [`HostFiberArchPort`] implementing [`FiberArchPort`].
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use olang_error::{OlangError, OlangResult};
+
+use crate::ports::{FiberArchPort, FiberEntryFn, StackContextId};
+
+/// Minimum valid fiber stack buffer size in bytes (`4096`).
+pub const MIN_FIBER_STACK_BYTES: usize = 4096;
+
+/// 16-byte-aligned callee-saved register + stack/PC snapshot sufficient for `aarch64` and `x86_64`.
+///
+/// Layout on `aarch64` (`22` 64-bit words = `176` bytes):
+/// - `words[0..12]`: `x19..x30` (`x29 = fp`, `x30 = lr`)
+/// - `words[12..20]`: `d8..d15` (callee-saved SIMD low 64-bit lanes)
+/// - `words[20]`: `sp`
+/// - `words[21]`: resumption `pc`
+///
+/// Layout on `x86_64` `SysV` (`8` active words inside `words[0..8]`):
+/// - `words[0..6]`: `rbx, rbp, r12, r13, r14, r15`
+/// - `words[6]`: `rsp`
+/// - `words[7]`: resumption `rip`
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MachineContext {
+    /// Fixed 22-word register save area.
+    pub words: [u64; 22],
+}
+
+impl Default for MachineContext {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+impl MachineContext {
+    /// Creates an all-zero [`MachineContext`].
+    ///
+    /// # Returns
+    /// Zero-initialized [`MachineContext`].
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self { words: [0_u64; 22] }
+    }
+
+    /// Initializes a portable `aarch64` (AAPCS64 Mach-O/ELF) [`MachineContext`] for a new fiber stack.
+    ///
+    /// Places `entry_addr` in `x19` (`words[0]`), `arg_word` in `x20` (`words[1]`), zeroes `x29`/`x30`,
+    /// sets `sp` (`words[20]`) to the 16-byte-aligned top of `[stack_base_addr, +stack_byte_len)`,
+    /// and sets `pc` (`words[21]`) to `trampoline_pc`.
+    ///
+    /// # Arguments
+    /// * `stack_base_addr` - 16-byte-aligned low address of the stack buffer.
+    /// * `stack_byte_len` - Stack capacity in bytes (`>= MIN_FIBER_STACK_BYTES`, multiple of `16`).
+    /// * `trampoline_pc` - Address of the `aarch64` entry trampoline.
+    /// * `entry_addr` - Address of the [`FiberEntryFn`] stored in `x19`.
+    /// * `arg_word` - Opaque `usize` argument stored in `x20`.
+    ///
+    /// # Returns
+    /// Configured `aarch64` [`MachineContext`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if stack bounds are null, misaligned, too small, or overflow.
+    pub fn init_aarch64_layout(
+        stack_base_addr: usize,
+        stack_byte_len: usize,
+        trampoline_pc: u64,
+        entry_addr: u64,
+        arg_word: u64,
+    ) -> OlangResult<Self> {
+        let top_addr = validate_stack_bounds(stack_base_addr, stack_byte_len)?;
+        let sp_u64 = u64::try_from(top_addr & !15_usize).unwrap_or(0);
+        let mut words = [0_u64; 22];
+        if let Some(w0) = words.get_mut(0) {
+            *w0 = entry_addr;
+        }
+        if let Some(w1) = words.get_mut(1) {
+            *w1 = arg_word;
+        }
+        if let Some(w20) = words.get_mut(20) {
+            *w20 = sp_u64;
+        }
+        if let Some(w21) = words.get_mut(21) {
+            *w21 = trampoline_pc;
+        }
+        Ok(Self { words })
+    }
+
+    /// Initializes a portable `x86_64` (System V AMD64) [`MachineContext`] for a new fiber stack.
+    ///
+    /// Places `entry_addr` in `r12` (`words[2]`), `arg_word` in `r13` (`words[3]`), zeroes `rbp` (`words[1]`),
+    /// sets `rsp` (`words[6]`) to `(top & !15) - 8` (16-byte `SysV` call-entry alignment),
+    /// and sets `rip` (`words[7]`) to `trampoline_pc`.
+    ///
+    /// # Arguments
+    /// * `stack_base_addr` - 16-byte-aligned low address of the stack buffer.
+    /// * `stack_byte_len` - Stack capacity in bytes (`>= MIN_FIBER_STACK_BYTES`, multiple of `16`).
+    /// * `trampoline_pc` - Address of the `x86_64` entry trampoline.
+    /// * `entry_addr` - Address of the [`FiberEntryFn`] stored in `r12`.
+    /// * `arg_word` - Opaque `usize` argument stored in `r13`.
+    ///
+    /// # Returns
+    /// Configured `x86_64` [`MachineContext`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if stack bounds are null, misaligned, too small, or overflow.
+    pub fn init_x86_64_layout(
+        stack_base_addr: usize,
+        stack_byte_len: usize,
+        trampoline_pc: u64,
+        entry_addr: u64,
+        arg_word: u64,
+    ) -> OlangResult<Self> {
+        let top_addr = validate_stack_bounds(stack_base_addr, stack_byte_len)?;
+        let sp_sysv = (top_addr & !15_usize).saturating_sub(8);
+        let sp_u64 = u64::try_from(sp_sysv).unwrap_or(0);
+        let mut words = [0_u64; 22];
+        if let Some(w2) = words.get_mut(2) {
+            *w2 = entry_addr;
+        }
+        if let Some(w3) = words.get_mut(3) {
+            *w3 = arg_word;
+        }
+        if let Some(w6) = words.get_mut(6) {
+            *w6 = sp_u64;
+        }
+        if let Some(w7) = words.get_mut(7) {
+            *w7 = trampoline_pc;
+        }
+        Ok(Self { words })
+    }
+}
+
+/// Validates `stack_base_addr` and `stack_byte_len`, returning `stack_base_addr + stack_byte_len`.
+///
+/// # Arguments
+/// * `stack_base_addr` - Base address of the stack region.
+/// * `stack_byte_len` - Byte size of the stack region.
+///
+/// # Returns
+/// Top address `stack_base_addr + stack_byte_len`.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `stack_base_addr == 0`, misaligned, `< MIN_FIBER_STACK_BYTES`, or overflows.
+fn validate_stack_bounds(stack_base_addr: usize, stack_byte_len: usize) -> OlangResult<usize> {
+    if stack_base_addr == 0 || (stack_base_addr & 15) != 0 {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "arch",
+            reason: format!(
+                "stack_base 0x{stack_base_addr:016x} must be non-null and 16-byte aligned"
+            ),
+        });
+    }
+    if stack_byte_len < MIN_FIBER_STACK_BYTES || (stack_byte_len & 15) != 0 {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "arch",
+            reason: format!(
+                "stack_byte_len {stack_byte_len} must be >= {MIN_FIBER_STACK_BYTES} and 16-byte aligned"
+            ),
+        });
+    }
+    stack_base_addr
+        .checked_add(stack_byte_len)
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "arch",
+            reason: String::from("fiber stack top address overflow"),
+        })
+}
+
+/// Outcome of [`arch_try_call`], capturing either normal return or non-local `arch_restore_context` unwind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ArchCatchOutcome {
+    /// Body returned normally with 64-bit result word.
+    Returned(u64),
+    /// Body invoked [`arch_restore_context`] with 64-bit raised exception word.
+    Raised(u64),
+}
+
+/// Naked `aarch64` fiber bootstrap trampoline invoking `x19(x20)` with root `fp = 0`, `lr = 0`.
+///
+/// # Safety
+/// Must only be jumped to via [`raw_switch_stacks`] with `x19` holding a valid [`FiberEntryFn`]
+/// and `sp` pointing to a 16-byte-aligned fiber stack top.
+#[cfg(target_arch = "aarch64")]
+#[unsafe(naked)]
+unsafe extern "C" fn host_fiber_entry_trampoline() -> ! {
+    core::arch::naked_asm!(
+        "mov x29, xzr",
+        "mov x30, xzr",
+        "mov x0, x20",
+        "blr x19",
+        "brk #0x1",
+    );
+}
+
+/// Naked `x86_64` SysV fiber bootstrap trampoline invoking `r12(r13)` with root `rbp = 0` and 16-byte stack alignment.
+///
+/// # Safety
+/// Must only be jumped to via [`raw_switch_stacks`] with `r12` holding a valid [`FiberEntryFn`]
+/// and `rsp` pointing to a valid fiber stack top.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+unsafe extern "C" fn host_fiber_entry_trampoline() -> ! {
+    core::arch::naked_asm!(
+        "xor ebp, ebp",
+        "and rsp, -16",
+        "mov rdi, r13",
+        "call r12",
+        "ud2",
+    );
+}
+
+/// Saves the calling thread's callee-saved registers and `sp` into `*from` and resumes `*to`.
+///
+/// # Arguments
+/// * `from` - Non-null destination [`MachineContext`] receiving the caller's state.
+/// * `to` - Non-null source [`MachineContext`] to resume.
+///
+/// # Safety
+/// Caller must ensure `from` and `to` point to valid disjoint [`MachineContext`] instances backed
+/// by live 16-byte-aligned stacks.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn raw_switch_stacks(from: *mut MachineContext, to: *const MachineContext) {
+    // SAFETY: Caller guarantees `from` and `to` are valid 16-byte-aligned `MachineContext` pointers
+    // and target stack memory is live.
+    unsafe {
+        core::arch::asm!(
+            "stp x19, x20, [{from}, #0]",
+            "stp x21, x22, [{from}, #16]",
+            "stp x23, x24, [{from}, #32]",
+            "stp x25, x26, [{from}, #48]",
+            "stp x27, x28, [{from}, #64]",
+            "stp x29, x30, [{from}, #80]",
+            "stp d8,  d9,  [{from}, #96]",
+            "stp d10, d11, [{from}, #112]",
+            "stp d12, d13, [{from}, #128]",
+            "stp d14, d15, [{from}, #144]",
+            "mov x9, sp",
+            "adr x10, 2f",
+            "stp x9,  x10, [{from}, #160]",
+            "ldp x19, x20, [{to}, #0]",
+            "ldp x21, x22, [{to}, #16]",
+            "ldp x23, x24, [{to}, #32]",
+            "ldp x25, x26, [{to}, #48]",
+            "ldp x27, x28, [{to}, #64]",
+            "ldp x29, x30, [{to}, #80]",
+            "ldp d8,  d9,  [{to}, #96]",
+            "ldp d10, d11, [{to}, #112]",
+            "ldp d12, d13, [{to}, #128]",
+            "ldp d14, d15, [{to}, #144]",
+            "ldp x9,  x10, [{to}, #160]",
+            "mov sp, x9",
+            "br x10",
+            "2:",
+            from = in(reg) from,
+            to = in(reg) to,
+            out("x9") _,
+            out("x10") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// Saves the calling thread's callee-saved registers and `rsp` into `*from` and resumes `*to`.
+///
+/// # Arguments
+/// * `from` - Non-null destination [`MachineContext`] receiving the caller's state.
+/// * `to` - Non-null source [`MachineContext`] to resume.
+///
+/// # Safety
+/// Caller must ensure `from` and `to` point to valid disjoint [`MachineContext`] instances backed
+/// by live 16-byte-aligned stacks.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn raw_switch_stacks(from: *mut MachineContext, to: *const MachineContext) {
+    // SAFETY: Caller guarantees `from` and `to` are valid `MachineContext` pointers.
+    unsafe {
+        core::arch::asm!(
+            "mov [{from} + 0],  rbx",
+            "mov [{from} + 8],  rbp",
+            "mov [{from} + 16], r12",
+            "mov [{from} + 24], r13",
+            "mov [{from} + 32], r14",
+            "mov [{from} + 40], r15",
+            "mov [{from} + 48], rsp",
+            "lea rax, [rip + 2f]",
+            "mov [{from} + 56], rax",
+            "mov rbx, [{to} + 0]",
+            "mov rbp, [{to} + 8]",
+            "mov r12, [{to} + 16]",
+            "mov r13, [{to} + 24]",
+            "mov r14, [{to} + 32]",
+            "mov r15, [{to} + 40]",
+            "mov rsp, [{to} + 48]",
+            "mov rax, [{to} + 56]",
+            "jmp rax",
+            "2:",
+            from = in(reg) from,
+            to = in(reg) to,
+            out("rax") _,
+            clobber_abi("C"),
+        );
+    }
+}
+
+/// Executes `body(arg)` while recording an unwind landing pad in `*jmp_ctx` for [`arch_restore_context`].
+///
+/// # Arguments
+/// * `jmp_ctx` - Non-null writable [`MachineContext`] storing the unwind landing pad.
+/// * `body` - `extern "C"` function invoked with `arg`.
+/// * `arg` - Opaque word passed to `body`.
+///
+/// # Returns
+/// [`ArchCatchOutcome::Returned`] if `body` returns normally, or [`ArchCatchOutcome::Raised`] if
+/// [`arch_restore_context`] unwinds to `jmp_ctx`.
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` remains valid and pinned until `body` returns or unwinds.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn arch_try_call(
+    jmp_ctx: *mut MachineContext,
+    body: extern "C" fn(usize) -> u64,
+    arg: usize,
+) -> ArchCatchOutcome {
+    let status: u64;
+    let payload: u64;
+    // SAFETY: Saves AAPCS64 callee-saved registers + `sp` + landing pad `3f` into `*jmp_ctx`,
+    // invokes `body(arg)` preserving `jmp_ctx` in `x19`, and restores `x19, x29, x30` on normal return.
+    unsafe {
+        core::arch::asm!(
+            "stp x19, x20, [x0, #0]",
+            "stp x21, x22, [x0, #16]",
+            "stp x23, x24, [x0, #32]",
+            "stp x25, x26, [x0, #48]",
+            "stp x27, x28, [x0, #64]",
+            "stp x29, x30, [x0, #80]",
+            "stp d8,  d9,  [x0, #96]",
+            "stp d10, d11, [x0, #112]",
+            "stp d12, d13, [x0, #128]",
+            "stp d14, d15, [x0, #144]",
+            "mov x9, sp",
+            "adr x10, 3f",
+            "stp x9,  x10, [x0, #160]",
+            "mov x19, x0",
+            "mov x9, x1",
+            "mov x0, x2",
+            "blr x9",
+            "mov x1, x0",
+            "mov x0, #0",
+            "ldp x29, x30, [x19, #80]",
+            "ldp x19, x20, [x19, #0]",
+            "b 4f",
+            "3:",
+            "4:",
+            in("x0") jmp_ctx,
+            in("x1") body,
+            in("x2") arg,
+            lateout("x0") status,
+            lateout("x1") payload,
+            clobber_abi("C"),
+        );
+    }
+    if status == 0 {
+        ArchCatchOutcome::Returned(payload)
+    } else {
+        ArchCatchOutcome::Raised(payload)
+    }
+}
+
+/// Executes `body(arg)` while recording an unwind landing pad in `*jmp_ctx` for [`arch_restore_context`].
+///
+/// # Arguments
+/// * `jmp_ctx` - Non-null writable [`MachineContext`] storing the unwind landing pad.
+/// * `body` - `extern "C"` function invoked with `arg`.
+/// * `arg` - Opaque word passed to `body`.
+///
+/// # Returns
+/// [`ArchCatchOutcome::Returned`] or [`ArchCatchOutcome::Raised`].
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` remains valid and pinned until `body` returns or unwinds.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn arch_try_call(
+    jmp_ctx: *mut MachineContext,
+    body: extern "C" fn(usize) -> u64,
+    arg: usize,
+) -> ArchCatchOutcome {
+    let status: u64;
+    let payload: u64;
+    // SAFETY: Saves SysV callee-saved registers + `rsp` + landing pad `3f` into `*jmp_ctx`.
+    unsafe {
+        core::arch::asm!(
+            "mov [rdi + 0],  rbx",
+            "mov [rdi + 8],  rbp",
+            "mov [rdi + 16], r12",
+            "mov [rdi + 24], r13",
+            "mov [rdi + 32], r14",
+            "mov [rdi + 40], r15",
+            "mov [rdi + 48], rsp",
+            "lea rax, [rip + 3f]",
+            "mov [rdi + 56], rax",
+            "mov rbx, rdi",
+            "mov r12, rsp",
+            "and rsp, -16",
+            "mov rax, rsi",
+            "mov rdi, rdx",
+            "call rax",
+            "mov rsp, r12",
+            "mov rdx, rax",
+            "xor eax, eax",
+            "mov r12, [rbx + 16]",
+            "mov rbx, [rbx + 0]",
+            "jmp 4f",
+            "3:",
+            "4:",
+            in("rdi") jmp_ctx,
+            in("rsi") body,
+            in("rdx") arg,
+            lateout("rax") status,
+            lateout("rdx") payload,
+            clobber_abi("C"),
+        );
+    }
+    if status == 0 {
+        ArchCatchOutcome::Returned(payload)
+    } else {
+        ArchCatchOutcome::Raised(payload)
+    }
+}
+
+/// Unwinds non-locally to an active [`arch_try_call`] landing pad stored in `*jmp_ctx`.
+///
+/// # Arguments
+/// * `jmp_ctx` - Active [`MachineContext`] initialized by an enclosing [`arch_try_call`].
+/// * `raised_payload` - 64-bit exception `value` word delivered as [`ArchCatchOutcome::Raised`].
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` was populated by a still-live enclosing [`arch_try_call`] frame on
+/// the current stack and no Rust `Drop` destructors require unwinding across intermediate frames.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payload: u64) -> ! {
+    // SAFETY: Restores the exact callee-saved registers + `sp` saved by `arch_try_call` and jumps to `3f`.
+    unsafe {
+        core::arch::asm!(
+            "ldp x19, x20, [x0, #0]",
+            "ldp x21, x22, [x0, #16]",
+            "ldp x23, x24, [x0, #32]",
+            "ldp x25, x26, [x0, #48]",
+            "ldp x27, x28, [x0, #64]",
+            "ldp x29, x30, [x0, #80]",
+            "ldp d8,  d9,  [x0, #96]",
+            "ldp d10, d11, [x0, #112]",
+            "ldp d12, d13, [x0, #128]",
+            "ldp d14, d15, [x0, #144]",
+            "ldp x9,  x10, [x0, #160]",
+            "mov sp, x9",
+            "mov x0, #1",
+            "br x10",
+            in("x0") jmp_ctx,
+            in("x1") raised_payload,
+            options(noreturn),
+        );
+    }
+}
+
+/// Unwinds non-locally to an active [`arch_try_call`] landing pad stored in `*jmp_ctx`.
+///
+/// # Arguments
+/// * `jmp_ctx` - Active [`MachineContext`] initialized by an enclosing [`arch_try_call`].
+/// * `raised_payload` - 64-bit exception `value` word delivered as [`ArchCatchOutcome::Raised`].
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` was populated by a still-live enclosing [`arch_try_call`] frame.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payload: u64) -> ! {
+    // SAFETY: Restores SysV callee-saved registers + `rsp` saved by `arch_try_call` and jumps to `3f`.
+    unsafe {
+        core::arch::asm!(
+            "mov rbx, [rdi + 0]",
+            "mov rbp, [rdi + 8]",
+            "mov r12, [rdi + 16]",
+            "mov r13, [rdi + 24]",
+            "mov r14, [rdi + 32]",
+            "mov r15, [rdi + 40]",
+            "mov rsp, [rdi + 48]",
+            "mov rcx, [rdi + 56]",
+            "mov eax, 1",
+            "mov rdx, rsi",
+            "jmp rcx",
+            in("rdi") jmp_ctx,
+            in("rsi") raised_payload,
+            options(noreturn),
+        );
+    }
+}
+
+/// Converts a function pointer `unsafe extern "C" fn() -> !` to its raw 64-bit code address without `as`.
+///
+/// # Arguments
+/// * `func` - Naked entry trampoline pointer.
+///
+/// # Returns
+/// 64-bit virtual address.
+fn naked_fn_addr(func: unsafe extern "C" fn() -> !) -> u64 {
+    // SAFETY: On 64-bit `aarch64` and `x86_64`, thin `extern "C" fn` pointers have identical 8-byte size and alignment as `u64`.
+    unsafe { core::ptr::from_ref(&func).cast::<u64>().read() }
+}
+
+/// Converts a [`FiberEntryFn`] (`extern "C" fn(usize) -> !`) to its raw 64-bit code address without `as`.
+///
+/// # Arguments
+/// * `func` - Fiber entry function pointer.
+///
+/// # Returns
+/// 64-bit virtual address.
+fn fiber_entry_fn_addr(func: FiberEntryFn) -> u64 {
+    // SAFETY: On 64-bit `aarch64` and `x86_64`, thin `extern "C" fn` pointers have identical 8-byte size and alignment as `u64`.
+    unsafe { core::ptr::from_ref(&func).cast::<u64>().read() }
+}
+
+/// Initializes a [`MachineContext`] for the current host CPU (`aarch64` or `x86_64`).
+///
+/// # Arguments
+/// * `stack_base` - 16-byte-aligned base pointer of the fiber stack buffer.
+/// * `stack_byte_len` - Stack buffer capacity in bytes (`>= MIN_FIBER_STACK_BYTES`).
+/// * `entry` - [`FiberEntryFn`] invoked when the context is first switched into.
+/// * `arg` - Opaque word passed to `entry`.
+///
+/// # Returns
+/// Host-configured [`MachineContext`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `stack_base` or `stack_byte_len` is invalid.
+pub fn init_host_machine_context(
+    stack_base: *mut u8,
+    stack_byte_len: usize,
+    entry: FiberEntryFn,
+    arg: usize,
+) -> OlangResult<MachineContext> {
+    let tramp_pc = naked_fn_addr(host_fiber_entry_trampoline);
+    let entry_addr = fiber_entry_fn_addr(entry);
+    let arg_u64 = u64::try_from(arg).unwrap_or(0);
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        MachineContext::init_aarch64_layout(
+            stack_base.addr(),
+            stack_byte_len,
+            tramp_pc,
+            entry_addr,
+            arg_u64,
+        )
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        MachineContext::init_x86_64_layout(
+            stack_base.addr(),
+            stack_byte_len,
+            tramp_pc,
+            entry_addr,
+            arg_u64,
+        )
+    }
+}
+
+/// Synchronized table of heap-pinned [`MachineContext`] instances inside [`HostFiberArchPort`].
+#[derive(Debug, Default)]
+struct HostFiberArchState {
+    /// Monotonic context identifier generator.
+    next_id: u64,
+    /// Heap-pinned `Box<MachineContext>` slots whose raw addresses stay stable across map inserts.
+    slots: BTreeMap<StackContextId, Box<MachineContext>>,
+}
+
+/// Production [`FiberArchPort`] executing real `aarch64` / `x86_64` callee-saved register & stack switches.
+#[derive(Debug, Default)]
+pub struct HostFiberArchPort {
+    /// Synchronized pinned context table.
+    state: Mutex<HostFiberArchState>,
+}
+
+impl HostFiberArchPort {
+    /// Creates a new [`HostFiberArchPort`].
+    ///
+    /// # Returns
+    /// Fresh [`HostFiberArchPort`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl FiberArchPort for HostFiberArchPort {
+    fn create_root_context(&self) -> OlangResult<StackContextId> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_id = guard.next_id.saturating_add(1);
+        let id = StackContextId(guard.next_id);
+        guard.slots.insert(id, Box::new(MachineContext::zeroed()));
+        drop(guard);
+        Ok(id)
+    }
+
+    fn init_stack_context(
+        &self,
+        stack_base: *mut u8,
+        stack_byte_len: usize,
+        entry: FiberEntryFn,
+        arg: usize,
+    ) -> OlangResult<StackContextId> {
+        let ctx = init_host_machine_context(stack_base, stack_byte_len, entry, arg)?;
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_id = guard.next_id.saturating_add(1);
+        let id = StackContextId(guard.next_id);
+        guard.slots.insert(id, Box::new(ctx));
+        drop(guard);
+        Ok(id)
+    }
+
+    unsafe fn switch_stacks(&self, from: StackContextId, to: StackContextId) -> OlangResult<()> {
+        if from == to {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "arch",
+                reason: format!("cannot switch host fiber context {} onto itself", from.0),
+            });
+        }
+        let (from_ptr, to_ptr) = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let f_ptr = guard
+                .slots
+                .get_mut(&from)
+                .map(|b| core::ptr::from_mut::<MachineContext>(&mut **b))
+                .ok_or_else(|| OlangError::RuntimeFault {
+                    subsystem: "arch",
+                    reason: format!("unknown source host fiber context {}", from.0),
+                })?;
+            let t_ptr = guard
+                .slots
+                .get(&to)
+                .map(|b| core::ptr::from_ref::<MachineContext>(&**b))
+                .ok_or_else(|| OlangError::RuntimeFault {
+                    subsystem: "arch",
+                    reason: format!("unknown target host fiber context {}", to.0),
+                })?;
+            drop(guard);
+            (f_ptr, t_ptr)
+        };
+        // IMPORTANT: `guard` was dropped BEFORE jumping across stacks so `self.state` is never left locked!
+        // SAFETY: Both `from_ptr` and `to_ptr` point to heap-pinned `Box<MachineContext>` instances
+        // that remain allocated while active.
+        unsafe { raw_switch_stacks(from_ptr, to_ptr) };
+        Ok(())
+    }
+
+    fn destroy_context(&self, ctx: StackContextId) -> OlangResult<()> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slots
+            .remove(&ctx)
+            .map(|_| ())
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "arch",
+                reason: format!("unknown host fiber context {}", ctx.0),
+            })
+    }
+}
+
+impl HostFiberArchPort {
+    /// Permanently resumes `to` without saving the departing completed fiber's registers (`-> !`).
+    ///
+    /// # Arguments
+    /// * `to` - Valid [`StackContextId`] registered in `self`.
+    ///
+    /// # Safety
+    /// Caller must ensure `to` is a valid live context in `self` whose stack is ready to resume.
+    pub unsafe fn jump_to_context_noreturn(&self, to: StackContextId) -> ! {
+        let to_ptr = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.slots.get(&to).map_or(core::ptr::null(), |b| {
+                core::ptr::from_ref::<MachineContext>(&**b)
+            })
+        };
+        // SAFETY: Caller guarantees `to` exists in `self.slots` so `to_ptr` is non-null and valid.
+        unsafe { raw_jump_to_context(to_ptr) }
+    }
+}
+
+/// Restores callee-saved registers and `sp` from `*to` and branches to its saved `pc` (`-> !`).
+///
+/// # Arguments
+/// * `to` - Non-null pointer to a live [`MachineContext`].
+///
+/// # Safety
+/// Caller must ensure `to` points to an initialized [`MachineContext`] backed by a live stack.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
+    // SAFETY: Restores AAPCS64 callee-saved registers + `sp` from `*to` and jumps to saved `pc`.
+    unsafe {
+        core::arch::asm!(
+            "ldp x19, x20, [{to}, #0]",
+            "ldp x21, x22, [{to}, #16]",
+            "ldp x23, x24, [{to}, #32]",
+            "ldp x25, x26, [{to}, #48]",
+            "ldp x27, x28, [{to}, #64]",
+            "ldp x29, x30, [{to}, #80]",
+            "ldp d8,  d9,  [{to}, #96]",
+            "ldp d10, d11, [{to}, #112]",
+            "ldp d12, d13, [{to}, #128]",
+            "ldp d14, d15, [{to}, #144]",
+            "ldp x9,  x10, [{to}, #160]",
+            "mov sp, x9",
+            "br x10",
+            to = in(reg) to,
+            options(noreturn),
+        );
+    }
+}
+
+/// Restores callee-saved registers and `rsp` from `*to` and jumps to its saved `rip` (`-> !`).
+///
+/// # Arguments
+/// * `to` - Non-null pointer to a live [`MachineContext`].
+///
+/// # Safety
+/// Caller must ensure `to` points to an initialized [`MachineContext`] backed by a live stack.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
+    // SAFETY: Restores SysV callee-saved registers + `rsp` from `*to` and jumps to saved `rip`.
+    unsafe {
+        core::arch::asm!(
+            "mov rbx, [{to} + 0]",
+            "mov rbp, [{to} + 8]",
+            "mov r12, [{to} + 16]",
+            "mov r13, [{to} + 24]",
+            "mov r14, [{to} + 32]",
+            "mov r15, [{to} + 40]",
+            "mov rsp, [{to} + 48]",
+            "mov rax, [{to} + 56]",
+            "jmp rax",
+            to = in(reg) to,
+            options(noreturn),
+        );
+    }
+}

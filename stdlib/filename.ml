@@ -2,6 +2,18 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Filename] — POSIX/Win32 path algebra,
     `O_EXCL` temporary file/directory creation, and [OSEC-2026-24]-hardened [quote_command]. *)
 
+(** Re-exported channel open mode flags matching {!Stdlib.open_flag}. *)
+type open_flag = Stdlib.open_flag =
+  | Open_rdonly
+  | Open_wronly
+  | Open_append
+  | Open_creat
+  | Open_trunc
+  | Open_excl
+  | Open_binary
+  | Open_text
+  | Open_nonblock
+
 (** ASCII NUL byte (`0x00`). *)
 let ch_nul : char = Char.chr 0
 

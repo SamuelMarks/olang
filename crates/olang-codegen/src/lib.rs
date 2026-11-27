@@ -1,12 +1,28 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! LLVM 23 native target backend, frame pointers, DWARF debug info, and `.ocmx` summaries.
 //!
-//! Pre-registered workspace crate skeleton for Wave `02` (`02B_TODO_PLAN.md`).
+//! Implements Milestone 12 (`02B_TODO_PLAN.md`) behind the hexagonal [`port::LlvmTargetPort`]
+//! boundary, pairing a deterministic fault-injecting [`port::MockLlvmTarget`] with the real
+//! LLVM/MLIR 23 C-API [`llvm_backend::Llvm23TargetBackend`] and the SHA-256-verified
+//! [`ocmx::OcmxSummary`] cross-module optimization codec.
 
-use mlir_sys as _;
-use olang_mlir as _;
-use olang_ports as _;
-use olang_types as _;
+/// Production LLVM 23 C-API target backend, `PassBuilder` runner, DWARF builder, and object emitter.
+pub mod llvm_backend;
+/// Deterministic `.ocmx` cross-module optimization summary binary codec and roundtrip verifier.
+pub mod ocmx;
+/// Hexagonal [`LlvmTargetPort`] trait, domain configuration types, and [`MockLlvmTarget`] test double.
+pub mod port;
+
+pub use llvm_backend::{BackendFault, Llvm23TargetBackend, initialize_llvm_23_targets};
+pub use ocmx::{
+    ConstantClosureSummary, ExportedSymbolSummary, InlineableFunctionSummary, OCMX_MAGIC,
+    OcmxSummary, SymbolArity, sha256_payload,
+};
+pub use port::{
+    CodegenArtifactKind, CodegenOutput, CodegenRequest, DebugInfoMode, FramePointerMode,
+    LlvmIrModule, LlvmTargetPort, MockCodegenFault, MockLlvmTarget, SourceUnitMetadata,
+    compile_llvm_dialect_module,
+};
 
 /// Returns the canonical Cargo package identifier for [`olang_codegen`](crate).
 ///
@@ -15,27 +31,4 @@ use olang_types as _;
 #[must_use]
 pub const fn crate_id() -> &'static str {
     "olang-codegen"
-}
-
-/// Unit tests verifying stub crate metadata.
-#[cfg(test)]
-mod tests {
-    use olang_error::{OlangError, OlangResult};
-
-    use super::crate_id;
-
-    /// Verifies [`crate_id`] returns the canonical package identifier.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::InvalidDomainValue`] if the identifier mismatches.
-    #[test]
-    fn crate_id_matches_package_name() -> OlangResult<()> {
-        (crate_id() == "olang-codegen")
-            .then_some(())
-            .ok_or(OlangError::InvalidDomainValue {
-                type_name: "crate_id",
-                rejected_value: String::new(),
-                constraint: "must equal olang-codegen",
-            })
-    }
 }

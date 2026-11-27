@@ -2,8 +2,16 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Ephemeron] — [olang-rt] ephemeron
     primitives (`caml_ephemeron_*`) and weak-key hash tables ([K1], [K2], [Kn]). *)
 
+(** Re-exported {!Hashtbl.statistics} bucket distribution record. *)
+type statistics = Hashtbl.statistics = {
+  num_bindings : int;
+  num_buckets : int;
+  max_bucket_length : int;
+  bucket_histogram : int array;
+}
+
 (** Raw untyped ephemeron heap block managed by [olang-rt]'s fixed-point major GC marker. *)
-type raw_ephem
+type raw_ephem = [ `Ephem_kn of nativeint ]
 
 (** Reserved header words (`link` + `data`) preceding key slots in [olang-rt] ephemerons (`2`). *)
 let ephem_offset : int = 2
@@ -93,7 +101,7 @@ module type S = sig
   type key
 
   (** Mutable weak-key hash table mapping [key] to ['a]. *)
-  type !'a t
+  type !'a t = [ `Ephem_table_t of 'a option ]
 
   (** [create n] allocates a weak-key hash table with initial hint [n]. *)
   val create : int -> 'a t
@@ -174,7 +182,7 @@ module type SeededS = sig
   type key
 
   (** Mutable seeded weak-key hash table mapping [key] to ['a]. *)
-  type !'a t
+  type !'a t = [ `Ephem_table_t of 'a option ]
 
   (** [create ?random n] allocates a weak-key hash table with optional random seed. *)
   val create : ?random:bool -> int -> 'a t
@@ -291,7 +299,7 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
   }
 
   (** Mutable weak-key hash table state. *)
-  type !'a t = {
+  type !'a t = [ `Ephem_table_t of 'a option ] = {
     mutable buckets : 'a entry list array;
     mutable upper_len : int;
     initial_size : int;
@@ -612,7 +620,7 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
     let nb = Array.length buckets in
     let lens = Array.map List.length buckets in
     let num_bindings = Array.fold_left ( + ) 0 lens in
-    let max_bucket_length = Array.fold_left max 0 lens in
+    let max_bucket_length = Array.fold_left Stdlib.max 0 lens in
     let hist = Array.make (max_bucket_length + 1) 0 in
     for i = 0 to nb - 1 do
       let l = lens.(i) in
@@ -643,19 +651,28 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
   let to_seq (tbl : 'a t) : (key * 'a) Seq.t =
     let snap = tbl.buckets in
     let nb = Array.length snap in
-    let rec next_item bi lst () =
-      match lst with
-      | [] ->
-          if bi >= nb then
-            Seq.Nil
-          else
-            next_item (bi + 1) snap.(bi) ()
-      | e :: rest -> (
-          match C.read_cell e.ephem with
-          | Some pair -> Seq.Cons (pair, next_item bi rest)
-          | None -> next_item bi rest ())
-    in
-    if nb = 0 then Seq.empty else next_item 0 snap.(0)
+    if nb = 0 then
+      Seq.empty
+    else
+      fun () ->
+        let bi = ref 0 in
+        let cur = ref snap.(0) in
+        let rec pull () =
+          match !cur with
+          | [] ->
+              incr bi;
+              if !bi >= nb then
+                None
+              else (
+                cur := snap.(!bi);
+                pull ())
+          | e :: rest -> (
+              cur := rest;
+              match C.read_cell e.ephem with
+              | Some pair -> Some pair
+              | None -> pull ())
+        in
+        pull
 
   (** [to_seq_keys tbl] maps [fst] across [to_seq tbl].
       @param tbl Weak-key table.
@@ -774,49 +791,59 @@ end
 
 (** Single-key (`1`-key) ephemerons and weak-key hash tables. *)
 module K1 = struct
-  (** 1-key ephemeron backed by [raw_ephem] of arity `1`. *)
-  type ('k, 'd) t = raw_ephem
+  (** 1-key ephemeron handle matching [ephemeron.mli]. *)
+  type ('k, 'd) t = [ `Ephem_k1 of ('k * 'd) option ]
+
+  (** Zero-cost projection from [raw_ephem] to {!t}. *)
+  external of_raw : raw_ephem -> ('k, 'd) t = "%identity"
+
+  (** Zero-cost projection from {!t} to [raw_ephem]. *)
+  external to_raw : ('k, 'd) t -> raw_ephem = "%identity"
 
   (** [create ()] allocates an empty 1-key ephemeron. *)
-  let create () : ('k, 'd) t = ephem_create 1
+  let create () : ('k, 'd) t = of_raw (ephem_create 1)
 
   (** [get_key e] reads key 0 of [e]. *)
-  let get_key (e : ('k, 'd) t) : 'k option = (Obj.magic (ephem_get_key e 0) : 'k option)
+  let get_key (e : ('k, 'd) t) : 'k option =
+    (Obj.magic (ephem_get_key (to_raw e) 0) : 'k option)
 
   (** [get_key_copy e] reads a shallow copy of key 0 of [e]. *)
   let get_key_copy (e : ('k, 'd) t) : 'k option =
-    (Obj.magic (ephem_get_key_copy e 0) : 'k option)
+    (Obj.magic (ephem_get_key_copy (to_raw e) 0) : 'k option)
 
   (** [set_key e k] sets key 0 of [e] to [k]. *)
-  let set_key (e : ('k, 'd) t) (k : 'k) : unit = ephem_set_key e 0 (Obj.repr k)
+  let set_key (e : ('k, 'd) t) (k : 'k) : unit = ephem_set_key (to_raw e) 0 (Obj.repr k)
 
   (** [unset_key e] clears key 0 of [e]. *)
-  let unset_key (e : ('k, 'd) t) : unit = ephem_unset_key e 0
+  let unset_key (e : ('k, 'd) t) : unit = ephem_unset_key (to_raw e) 0
 
   (** [check_key e] checks liveness of key 0 of [e]. *)
-  let check_key (e : ('k, 'd) t) : bool = ephem_check_key e 0
+  let check_key (e : ('k, 'd) t) : bool = ephem_check_key (to_raw e) 0
 
   (** [blit_key src dst] copies key 0 from [src] to [dst]. *)
-  let blit_key (src : ('k, _) t) (dst : ('k, _) t) : unit = ephem_blit_key src 0 dst 0 1
+  let blit_key (src : ('k, _) t) (dst : ('k, _) t) : unit =
+    ephem_blit_key (to_raw src) 0 (to_raw dst) 0 1
 
   (** [get_data e] reads the data slot of [e]. *)
-  let get_data (e : ('k, 'd) t) : 'd option = (Obj.magic (ephem_get_data e) : 'd option)
+  let get_data (e : ('k, 'd) t) : 'd option =
+    (Obj.magic (ephem_get_data (to_raw e)) : 'd option)
 
   (** [get_data_copy e] reads an undarkened shallow copy of [e]'s data slot. *)
   let get_data_copy (e : ('k, 'd) t) : 'd option =
-    (Obj.magic (ephem_get_data_copy e) : 'd option)
+    (Obj.magic (ephem_get_data_copy (to_raw e)) : 'd option)
 
   (** [set_data e d] sets the data slot of [e] to [d]. *)
-  let set_data (e : ('k, 'd) t) (d : 'd) : unit = ephem_set_data e (Obj.repr d)
+  let set_data (e : ('k, 'd) t) (d : 'd) : unit = ephem_set_data (to_raw e) (Obj.repr d)
 
   (** [unset_data e] clears the data slot of [e]. *)
-  let unset_data (e : ('k, 'd) t) : unit = ephem_unset_data e
+  let unset_data (e : ('k, 'd) t) : unit = ephem_unset_data (to_raw e)
 
   (** [check_data e] checks liveness of [e]'s data slot. *)
-  let check_data (e : ('k, 'd) t) : bool = ephem_check_data e
+  let check_data (e : ('k, 'd) t) : bool = ephem_check_data (to_raw e)
 
   (** [blit_data src dst] copies the data slot from [src] to [dst]. *)
-  let blit_data (src : (_, 'd) t) (dst : (_, 'd) t) : unit = ephem_blit_data src dst
+  let blit_data (src : (_, 'd) t) (dst : (_, 'd) t) : unit =
+    ephem_blit_data (to_raw src) (to_raw dst)
 
   (** [make k d] allocates and initializes a 1-key ephemeron with [k] and [d]. *)
   let make (k : 'k) (d : 'd) : ('k, 'd) t =
@@ -831,6 +858,9 @@ module K1 = struct
     | Some ek when ek == k -> get_data e
     | _ -> None
 
+  (** Non-shadowed alias for {!make} used inside {!Bucket}. *)
+  let make_ephem : 'k -> 'd -> ('k, 'd) t = make
+
   (** Mutable bag of 1-key ephemerons. *)
   module Bucket = struct
     (** List-backed mutable bucket of 1-key ephemerons. *)
@@ -839,8 +869,8 @@ module K1 = struct
     (** [make ()] creates an empty bucket. *)
     let make () : ('k, 'd) t = ref []
 
-    (** [add b k d] prepends [make k d] onto [b]. *)
-    let add (b : ('k, 'd) t) (k : 'k) (d : 'd) : unit = b := make k d :: !b
+    (** [add b k d] prepends [make_ephem k d] onto [b]. *)
+    let add (b : ('k, 'd) t) (k : 'k) (d : 'd) : unit = b := make_ephem k d :: !b
 
     (** [remove b k] drops the newest live entry physically matching [k]. *)
     let remove (b : ('k, 'd) t) (k : 'k) : unit =
@@ -881,7 +911,7 @@ module K1 = struct
   end
 
   (** Seeded weak-key hash table functor for 1-key ephemerons. *)
-  module MakeSeeded (H : Hashtbl.SeededHashedType) : SeededS with type key = H.t =
+  module MakeSeeded (H : Hashtbl.SeededHashedType) =
     MakeTable (struct
       type key = H.t
       type 'a cell = (H.t, 'a) t
@@ -902,91 +932,104 @@ module K1 = struct
         | None -> None
 
       let equal = H.equal
-      let seeded_hash = H. seeded_hash
+      let seeded_hash = H.seeded_hash
     end)
 
   (** Unseeded weak-key hash table functor for 1-key ephemerons. *)
-  module Make (H : Hashtbl.HashedType) : S with type key = H.t =
-    Unseed (MakeSeeded (struct
+  module Make (H : Hashtbl.HashedType) = struct
+    module SeededH = struct
       type t = H.t
       let equal = H.equal
       let seeded_hash _ x = H.hash x
-    end))
+    end
+    module Base = MakeSeeded (SeededH)
+    include Unseed (Base)
+  end
 end
 
 (** Two-key (`2`-key) conjunctive ephemerons and weak-key hash tables. *)
 module K2 = struct
-  (** 2-key ephemeron backed by [raw_ephem] of arity `2`. *)
-  type ('k1, 'k2, 'd) t = raw_ephem
+  (** 2-key ephemeron handle matching [ephemeron.mli]. *)
+  type ('k1, 'k2, 'd) t = [ `Ephem_k2 of ('k1 * 'k2 * 'd) option ]
+
+  (** Zero-cost projection from [raw_ephem] to {!t}. *)
+  external of_raw : raw_ephem -> ('k1, 'k2, 'd) t = "%identity"
+
+  (** Zero-cost projection from {!t} to [raw_ephem]. *)
+  external to_raw : ('k1, 'k2, 'd) t -> raw_ephem = "%identity"
 
   (** [create ()] allocates an empty 2-key ephemeron. *)
-  let create () : ('k1, 'k2, 'd) t = ephem_create 2
+  let create () : ('k1, 'k2, 'd) t = of_raw (ephem_create 2)
 
   (** [get_key1 e] reads key 0 of [e]. *)
   let get_key1 (e : ('k1, 'k2, 'd) t) : 'k1 option =
-    (Obj.magic (ephem_get_key e 0) : 'k1 option)
+    (Obj.magic (ephem_get_key (to_raw e) 0) : 'k1 option)
 
   (** [get_key1_copy e] reads a shallow copy of key 0 of [e]. *)
   let get_key1_copy (e : ('k1, 'k2, 'd) t) : 'k1 option =
-    (Obj.magic (ephem_get_key_copy e 0) : 'k1 option)
+    (Obj.magic (ephem_get_key_copy (to_raw e) 0) : 'k1 option)
 
   (** [set_key1 e k1] sets key 0 of [e]. *)
-  let set_key1 (e : ('k1, 'k2, 'd) t) (k1 : 'k1) : unit = ephem_set_key e 0 (Obj.repr k1)
+  let set_key1 (e : ('k1, 'k2, 'd) t) (k1 : 'k1) : unit =
+    ephem_set_key (to_raw e) 0 (Obj.repr k1)
 
   (** [unset_key1 e] clears key 0 of [e]. *)
-  let unset_key1 (e : ('k1, 'k2, 'd) t) : unit = ephem_unset_key e 0
+  let unset_key1 (e : ('k1, 'k2, 'd) t) : unit = ephem_unset_key (to_raw e) 0
 
   (** [check_key1 e] checks liveness of key 0 of [e]. *)
-  let check_key1 (e : ('k1, 'k2, 'd) t) : bool = ephem_check_key e 0
+  let check_key1 (e : ('k1, 'k2, 'd) t) : bool = ephem_check_key (to_raw e) 0
 
   (** [get_key2 e] reads key 1 of [e]. *)
   let get_key2 (e : ('k1, 'k2, 'd) t) : 'k2 option =
-    (Obj.magic (ephem_get_key e 1) : 'k2 option)
+    (Obj.magic (ephem_get_key (to_raw e) 1) : 'k2 option)
 
   (** [get_key2_copy e] reads a shallow copy of key 1 of [e]. *)
   let get_key2_copy (e : ('k1, 'k2, 'd) t) : 'k2 option =
-    (Obj.magic (ephem_get_key_copy e 1) : 'k2 option)
+    (Obj.magic (ephem_get_key_copy (to_raw e) 1) : 'k2 option)
 
   (** [set_key2 e k2] sets key 1 of [e]. *)
-  let set_key2 (e : ('k1, 'k2, 'd) t) (k2 : 'k2) : unit = ephem_set_key e 1 (Obj.repr k2)
+  let set_key2 (e : ('k1, 'k2, 'd) t) (k2 : 'k2) : unit =
+    ephem_set_key (to_raw e) 1 (Obj.repr k2)
 
   (** [unset_key2 e] clears key 1 of [e]. *)
-  let unset_key2 (e : ('k1, 'k2, 'd) t) : unit = ephem_unset_key e 1
+  let unset_key2 (e : ('k1, 'k2, 'd) t) : unit = ephem_unset_key (to_raw e) 1
 
   (** [check_key2 e] checks liveness of key 1 of [e]. *)
-  let check_key2 (e : ('k1, 'k2, 'd) t) : bool = ephem_check_key e 1
+  let check_key2 (e : ('k1, 'k2, 'd) t) : bool = ephem_check_key (to_raw e) 1
 
   (** [blit_key1 src dst] copies key 0 from [src] to [dst]. *)
   let blit_key1 (src : ('k1, _, _) t) (dst : ('k1, _, _) t) : unit =
-    ephem_blit_key src 0 dst 0 1
+    ephem_blit_key (to_raw src) 0 (to_raw dst) 0 1
 
   (** [blit_key2 src dst] copies key 1 from [src] to [dst]. *)
   let blit_key2 (src : (_, 'k2, _) t) (dst : (_, 'k2, _) t) : unit =
-    ephem_blit_key src 1 dst 1 1
+    ephem_blit_key (to_raw src) 1 (to_raw dst) 1 1
 
   (** [blit_key12 src dst] copies both keys from [src] to [dst]. *)
   let blit_key12 (src : ('k1, 'k2, _) t) (dst : ('k1, 'k2, _) t) : unit =
-    ephem_blit_key src 0 dst 0 2
+    ephem_blit_key (to_raw src) 0 (to_raw dst) 0 2
 
   (** [get_data e] reads the data slot of [e]. *)
   let get_data (e : ('k1, 'k2, 'd) t) : 'd option =
-    (Obj.magic (ephem_get_data e) : 'd option)
+    (Obj.magic (ephem_get_data (to_raw e)) : 'd option)
 
   (** [get_data_copy e] reads a shallow copy of [e]'s data slot. *)
   let get_data_copy (e : ('k1, 'k2, 'd) t) : 'd option =
-    (Obj.magic (ephem_get_data_copy e) : 'd option)
+    (Obj.magic (ephem_get_data_copy (to_raw e)) : 'd option)
 
   (** [set_data e d] sets the data slot of [e]. *)
-  let set_data (e : ('k1, 'k2, 'd) t) (d : 'd) : unit = ephem_set_data e (Obj.repr d)
+  let set_data (e : ('k1, 'k2, 'd) t) (d : 'd) : unit =
+    ephem_set_data (to_raw e) (Obj.repr d)
 
   (** [unset_data e] clears the data slot of [e]. *)
-  let unset_data (e : ('k1, 'k2, 'd) t) : unit = ephem_unset_data e
+  let unset_data (e : ('k1, 'k2, 'd) t) : unit = ephem_unset_data (to_raw e)
 
   (** [check_data e] checks liveness of [e]'s data slot. *)
-  let check_data (e : ('k1, 'k2, 'd) t) : bool = ephem_check_data e
+  let check_data (e : ('k1, 'k2, 'd) t) : bool = ephem_check_data (to_raw e)
 
   (** [blit_data src dst] copies the data slot from [src] to [dst]. *)
-  let blit_data (src : (_, _, 'd) t) (dst : (_, _, 'd) t) : unit = ephem_blit_data src dst
+  let blit_data (src : (_, _, 'd) t) (dst : (_, _, 'd) t) : unit =
+    ephem_blit_data (to_raw src) (to_raw dst)
 
   (** [make k1 k2 d] allocates and initializes a 2-key ephemeron with [k1], [k2], and [d]. *)
   let make (k1 : 'k1) (k2 : 'k2) (d : 'd) : ('k1, 'k2, 'd) t =
@@ -1002,6 +1045,9 @@ module K2 = struct
     | Some ek1, Some ek2 when ek1 == k1 && ek2 == k2 -> get_data e
     | _ -> None
 
+  (** Non-shadowed alias for {!make} used inside {!Bucket}. *)
+  let make_ephem : 'k1 -> 'k2 -> 'd -> ('k1, 'k2, 'd) t = make
+
   (** Mutable bag of 2-key ephemerons. *)
   module Bucket = struct
     (** List-backed mutable bucket of 2-key ephemerons. *)
@@ -1010,9 +1056,9 @@ module K2 = struct
     (** [make ()] creates an empty 2-key bucket. *)
     let make () : ('k1, 'k2, 'd) t = ref []
 
-    (** [add b k1 k2 d] prepends [make k1 k2 d] onto [b]. *)
+    (** [add b k1 k2 d] prepends [make_ephem k1 k2 d] onto [b]. *)
     let add (b : ('k1, 'k2, 'd) t) (k1 : 'k1) (k2 : 'k2) (d : 'd) : unit =
-      b := make k1 k2 d :: !b
+      b := make_ephem k1 k2 d :: !b
 
     (** [remove b k1 k2] drops the newest live entry physically matching [(k1, k2)]. *)
     let remove (b : ('k1, 'k2, 'd) t) (k1 : 'k1) (k2 : 'k2) : unit =
@@ -1060,7 +1106,7 @@ module K2 = struct
   (** Seeded 2-key weak hash table functor. *)
   module MakeSeeded
       (H1 : Hashtbl.SeededHashedType)
-      (H2 : Hashtbl.SeededHashedType) : SeededS with type key = H1.t * H2.t =
+      (H2 : Hashtbl.SeededHashedType) =
     MakeTable (struct
       type key = H1.t * H2.t
       type 'a cell = (H1.t, H2.t, 'a) t
@@ -1088,20 +1134,20 @@ module K2 = struct
     end)
 
   (** Unseeded 2-key weak hash table functor. *)
-  module Make (H1 : Hashtbl.HashedType) (H2 : Hashtbl.HashedType) :
-    S with type key = H1.t * H2.t =
-    Unseed
-      (MakeSeeded
-         (struct
-           type t = H1.t
-           let equal = H1.equal
-           let seeded_hash _ x = H1.hash x
-         end)
-         (struct
-           type t = H2.t
-           let equal = H2.equal
-           let seeded_hash sd x = sd * 65599 + H2.hash x
-         end))
+  module Make (H1 : Hashtbl.HashedType) (H2 : Hashtbl.HashedType) = struct
+    module S1 = struct
+      type t = H1.t
+      let equal = H1.equal
+      let seeded_hash _ x = H1.hash x
+    end
+    module S2 = struct
+      type t = H2.t
+      let equal = H2.equal
+      let seeded_hash sd x = sd * 65599 + H2.hash x
+    end
+    module Base = MakeSeeded (S1) (S2)
+    include Unseed (Base)
+  end
 end
 
 (** Arity-[n] conjunctive ephemerons and weak-key hash tables. *)
@@ -1236,6 +1282,9 @@ module Kn = struct
               in
               fill 1)
 
+  (** Non-shadowed alias for {!make} used inside {!Bucket}. *)
+  let make_ephem : 'k array -> 'd -> ('k, 'd) t = make
+
   (** Mutable bag of [n]-key ephemerons. *)
   module Bucket = struct
     (** List-backed mutable bucket of [n]-key ephemerons. *)
@@ -1244,8 +1293,9 @@ module Kn = struct
     (** [make ()] creates an empty [n]-key bucket. *)
     let make () : ('k, 'd) t = ref []
 
-    (** [add b keys d] prepends [make keys d] onto [b]. *)
-    let add (b : ('k, 'd) t) (keys : 'k array) (d : 'd) : unit = b := make keys d :: !b
+    (** [add b keys d] prepends [make_ephem keys d] onto [b]. *)
+    let add (b : ('k, 'd) t) (keys : 'k array) (d : 'd) : unit =
+      b := make_ephem keys d :: !b
 
     (** [remove b keys] drops the newest live entry physically matching [keys]. *)
     let remove (b : ('k, 'd) t) (keys : 'k array) : unit =
@@ -1285,7 +1335,7 @@ module Kn = struct
   end
 
   (** Seeded [n]-key weak hash table functor. *)
-  module MakeSeeded (H : Hashtbl.SeededHashedType) : SeededS with type key = H.t array =
+  module MakeSeeded (H : Hashtbl.SeededHashedType) =
     MakeTable (struct
       type key = H.t array
       type 'a cell = (H.t, 'a) t
@@ -1318,10 +1368,13 @@ module Kn = struct
     end)
 
   (** Unseeded [n]-key weak hash table functor. *)
-  module Make (H : Hashtbl.HashedType) : S with type key = H.t array =
-    Unseed (MakeSeeded (struct
+  module Make (H : Hashtbl.HashedType) = struct
+    module SeededH = struct
       type t = H.t
       let equal = H.equal
       let seeded_hash sd x = sd * 65599 + H.hash x
-    end))
+    end
+    module Base = MakeSeeded (SeededH)
+    include Unseed (Base)
+  end
 end

@@ -525,11 +525,14 @@ let global_substitute (r : regexp) (subst : string -> string) (s : string) : str
       | None ->
           if pos < slen then Buffer.add_substring b s pos (slen - pos);
           Buffer.contents b
-      | Some (-1, next_pos) -> loop next_pos false
-      | Some (m_beg, m_end) ->
-          if m_beg > pos then Buffer.add_substring b s pos (m_beg - pos);
-          Buffer.add_string b (subst s);
-          loop m_end (m_end = m_beg)
+      | Some pair ->
+          let m_beg, m_end = pair in
+          if m_beg = -1 then
+            loop m_end false
+          else (
+            if m_beg > pos then Buffer.add_substring b s pos (m_beg - pos);
+            Buffer.add_string b (subst s);
+            loop m_end (m_end = m_beg))
   in
   loop 0 false
 

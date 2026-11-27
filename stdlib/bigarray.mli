@@ -9,46 +9,46 @@ type complex = {
 }
 
 (** Witness type for 16-bit IEEE-754 half-precision floating-point storage (`CAML_BA_FLOAT16`). *)
-type float16_elt
+type float16_elt = [ `Ba_float16_elt ]
 
 (** Witness type for 32-bit IEEE-754 single-precision floating-point storage (`CAML_BA_FLOAT32`). *)
-type float32_elt
+type float32_elt = [ `Ba_float32_elt ]
 
 (** Witness type for 64-bit IEEE-754 double-precision floating-point storage (`CAML_BA_FLOAT64`). *)
-type float64_elt
+type float64_elt = [ `Ba_float64_elt ]
 
 (** Witness type for signed 8-bit integer storage (`CAML_BA_SINT8`). *)
-type int8_signed_elt
+type int8_signed_elt = [ `Ba_int8_signed_elt ]
 
 (** Witness type for unsigned 8-bit integer / char storage (`CAML_BA_UINT8` / `CAML_BA_CHAR`). *)
-type int8_unsigned_elt
+type int8_unsigned_elt = [ `Ba_int8_unsigned_elt ]
 
 (** Witness type for signed 16-bit integer storage (`CAML_BA_SINT16`). *)
-type int16_signed_elt
+type int16_signed_elt = [ `Ba_int16_signed_elt ]
 
 (** Witness type for unsigned 16-bit integer storage (`CAML_BA_UINT16`). *)
-type int16_unsigned_elt
+type int16_unsigned_elt = [ `Ba_int16_unsigned_elt ]
 
 (** Witness type for signed 32-bit integer storage (`CAML_BA_INT32`). *)
-type int32_elt
+type int32_elt = [ `Ba_int32_elt ]
 
 (** Witness type for signed 64-bit integer storage (`CAML_BA_INT64`). *)
-type int64_elt
+type int64_elt = [ `Ba_int64_elt ]
 
 (** Witness type for tagged 63-bit OCaml [int] storage (`CAML_BA_CAML_INT`). *)
-type int_elt
+type int_elt = [ `Ba_int_elt ]
 
 (** Witness type for word-sized [nativeint] storage (`CAML_BA_NATIVE_INT`). *)
-type nativeint_elt
+type nativeint_elt = [ `Ba_nativeint_elt ]
 
 (** Witness type for paired 32-bit complex float storage (`CAML_BA_COMPLEX32`). *)
-type complex32_elt
+type complex32_elt = [ `Ba_complex32_elt ]
 
 (** Witness type for paired 64-bit complex double storage (`CAML_BA_COMPLEX64`). *)
-type complex64_elt
+type complex64_elt = [ `Ba_complex64_elt ]
 
 (** Descriptor pairing OCaml scalar type ['a] with low-level storage witness ['b]. *)
-type ('a, 'b) kind
+type ('a, 'b) kind = [ `Ba_kind of 'a * 'b ]
 
 (** 16-bit float element kind (`2` bytes/element). *)
 val float16 : (float, float16_elt) kind
@@ -98,13 +98,13 @@ val complex64 : (complex, complex64_elt) kind
 val kind_size_in_bytes : ('a, 'b) kind -> int
 
 (** Witness type for 0-based row-major C memory layout (`CAML_BA_C_LAYOUT`). *)
-type c_layout
+type c_layout = [ `Ba_c_layout ]
 
 (** Witness type for 1-based column-major Fortran memory layout (`CAML_BA_FORTRAN_LAYOUT`). *)
-type fortran_layout
+type fortran_layout = [ `Ba_fortran_layout ]
 
 (** Descriptor identifying memory ordering and index origin ['a]. *)
-type 'a layout
+type 'a layout = [ `Ba_layout of 'a ]
 
 (** 0-based row-major C layout witness. *)
 val c_layout : c_layout layout
@@ -115,7 +115,7 @@ val fortran_layout : fortran_layout layout
 (** Arbitrary-rank (`0..16` dimensions) unboxed numerical arrays. *)
 module Genarray : sig
   (** Multi-dimensional unboxed array with OCaml scalar ['a], storage ['b], and layout ['c]. *)
-  type (!'a, !'b, !'c) t
+  type (!'a, !'b, !'c) t = [ `Ba_genarray of 'a * 'b * 'c ]
 
   (** [create kind layout dims] allocates an uninitialized [Genarray.t] of shape [dims].
       @param kind Scalar element kind.
@@ -176,7 +176,7 @@ end
 (** Rank-0 (`0`-dimensional) single-cell unboxed numerical arrays. *)
 module Array0 : sig
   (** Rank-0 unboxed scalar cell. *)
-  type (!'a, !'b, !'c) t
+  type (!'a, !'b, !'c) t = [ `Ba_array0 of 'a * 'b * 'c ]
 
   (** [create kind layout] allocates a 0-dimensional cell. *)
   val create : ('a, 'b) kind -> 'c layout -> ('a, 'b, 'c) t
@@ -215,7 +215,7 @@ end
 (** Rank-1 (`1`-dimensional) unboxed numerical vectors supporting `a.{i}` indexing. *)
 module Array1 : sig
   (** Rank-1 unboxed vector. *)
-  type (!'a, !'b, !'c) t
+  type (!'a, !'b, !'c) t = [ `Ba_array1 of 'a * 'b * 'c ]
 
   (** [create kind layout dim] allocates a 1D vector of length [dim]. *)
   val create : ('a, 'b) kind -> 'c layout -> int -> ('a, 'b, 'c) t
@@ -269,7 +269,7 @@ end
 (** Rank-2 (`2`-dimensional) unboxed matrices supporting `m.{i, j}` indexing. *)
 module Array2 : sig
   (** Rank-2 unboxed matrix. *)
-  type (!'a, !'b, !'c) t
+  type (!'a, !'b, !'c) t = [ `Ba_array2 of 'a * 'b * 'c ]
 
   (** [create kind layout dim1 dim2] allocates a 2D matrix of shape `(dim1, dim2)`. *)
   val create : ('a, 'b) kind -> 'c layout -> int -> int -> ('a, 'b, 'c) t
@@ -332,7 +332,7 @@ end
 (** Rank-3 (`3`-dimensional) unboxed tensors supporting `t.{i, j, k}` indexing. *)
 module Array3 : sig
   (** Rank-3 unboxed tensor. *)
-  type (!'a, !'b, !'c) t
+  type (!'a, !'b, !'c) t = [ `Ba_array3 of 'a * 'b * 'c ]
 
   (** [create kind layout d1 d2 d3] allocates a 3D tensor of shape `(d1, d2, d3)`. *)
   val create : ('a, 'b) kind -> 'c layout -> int -> int -> int -> ('a, 'b, 'c) t

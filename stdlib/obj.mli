@@ -3,7 +3,7 @@
     value representation, heap header tag constants, and block introspection. *)
 
 (** Untyped uniform 64-bit OCaml runtime word (tagged immediate or heap-block pointer). *)
-type t
+type t = [ `Obj_word of nativeint ]
 
 (** Raw word-width payload read from or written to non-GC-scanned block slots. *)
 type raw_data = nativeint
@@ -106,7 +106,7 @@ external truncate : t -> int -> unit = "caml_obj_truncate"
     @param r Base heap block pointer.
     @param ofs Signed byte offset.
     @return Interior block pointer. *)
-external add_offset : t -> Int32.t -> t = "caml_obj_add_offset" [@@noalloc]
+external add_offset : t -> int32 -> t = "caml_obj_add_offset" [@@noalloc]
 
 (** [with_tag new_tag r] returns a shallow copy of block [r] bearing header tag [new_tag].
     @param new_tag Replacement tag (`0..245`).
@@ -169,7 +169,7 @@ val out_of_heap_tag : int
 val unaligned_tag : int
 
 (** Introspection of compiled function closure headers (`Closure_tag = 247`). *)
-module Closure : sig
+module rec Closure : sig
   (** Decoded arity and environment start word index of a closure block. *)
   type info = {
     arity : int;
@@ -183,7 +183,7 @@ module Closure : sig
 end
 
 (** Introspection of extensible variant (`type .. +=`) and `exn` extension constructors. *)
-module Extension_constructor : sig
+module rec Extension_constructor : sig
   (** Generative extension constructor descriptor block (`Object_tag = 248`). *)
   type t
 

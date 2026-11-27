@@ -34,7 +34,7 @@ type lexbuf = {
     @param with_positions Track {!position} records when [true] (default [true]).
     @param ic Source input channel.
     @return Fresh lexer buffer. *)
-val from_channel : ?with_positions:bool -> in_channel -> lexbuf
+val from_channel : ?with_positions:bool -> Stdlib.in_channel -> lexbuf
 
 (** Creates an in-memory {!lexbuf} scanning string [s] with zero refill copies.
     @param with_positions Track {!position} records when [true] (default [true]).

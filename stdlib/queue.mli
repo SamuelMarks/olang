@@ -3,7 +3,7 @@
     queues with worst-case [O(1)] enqueue, dequeue, and constant-time transfer. *)
 
 (** Mutable first-in, first-out queue holding elements of type ['a]. *)
-type 'a t
+type 'a t = [ `Queue_t of 'a option ]
 
 (** Raised when {!take}, {!pop}, {!peek}, or {!top} is called on an empty queue. *)
 exception Empty
@@ -101,14 +101,14 @@ val transfer : 'a t -> 'a t -> unit
 (** Returns a lazy sequence traversing [q] from head to tail.
     @param q Source queue.
     @return Lazy sequence. *)
-val to_seq : 'a t -> 'a Seq.t
+val to_seq : 'a t -> unit -> unit -> 'a option
 
 (** Enqueues every element of [s] onto [q].
     @param q Target queue.
     @param s Source sequence. *)
-val add_seq : 'a t -> 'a Seq.t -> unit
+val add_seq : 'a t -> (unit -> unit -> 'a option) -> unit
 
 (** Creates a fresh queue populated from [s].
     @param s Source sequence.
     @return Fresh queue. *)
-val of_seq : 'a Seq.t -> 'a t
+val of_seq : (unit -> unit -> 'a option) -> 'a t

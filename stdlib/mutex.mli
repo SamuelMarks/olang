@@ -3,7 +3,7 @@
     mutual-exclusion locks safe across multicore domains and fibers. *)
 
 (** Abstract handle to an OS-backed error-checking mutual-exclusion lock. *)
-type t
+type t = [ `Mutex_handle of nativeint ]
 
 (** [create ()] allocates a new unlocked mutex.
     @return Freshly initialized unlocked [Mutex.t]. *)

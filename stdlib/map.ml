@@ -109,16 +109,19 @@ module Make (Ord : OrderedType) = struct
   (** Key type alias. *)
   type key = Ord.t
 
+  (** AVL node record payload storing left/right subtrees, key, value, and cached height. *)
+  type 'a node_rec = {
+    l : 'a t;
+    v : key;
+    d : 'a;
+    r : 'a t;
+    h : int;
+  }
+
   (** Height-balanced AVL tree node storing cached subtree height. *)
-  type +'a t =
+  and +'a t = [ `Map_t of 'a option ] =
     | Empty
-    | Node of {
-        l : 'a t;
-        v : key;
-        d : 'a;
-        r : 'a t;
-        h : int;
-      }
+    | Node of 'a node_rec
 
   (** Returns the cached height of subtree [m].
       @param m Subtree.

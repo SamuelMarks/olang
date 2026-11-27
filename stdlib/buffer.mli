@@ -4,7 +4,7 @@
     little/big/native-endian binary integer writers. *)
 
 (** Mutable extensible byte buffer. *)
-type t
+type t = [ `Buffer_handle of bytes ]
 
 (** Allocates an empty extensible buffer with initial internal capacity [n]
     (clamped to [>= 1]).
@@ -67,17 +67,17 @@ val add_char : t -> char -> unit
 (** Appends the 1-to-4-byte UTF-8 encoding of Unicode scalar [u] to [b].
     @param b Target buffer.
     @param u Unicode scalar value. *)
-val add_utf_8_uchar : t -> Uchar.t -> unit
+val add_utf_8_uchar : t -> int -> unit
 
 (** Appends the UTF-16LE encoding (2 or 4 bytes) of Unicode scalar [u] to [b].
     @param b Target buffer.
     @param u Unicode scalar value. *)
-val add_utf_16le_uchar : t -> Uchar.t -> unit
+val add_utf_16le_uchar : t -> int -> unit
 
 (** Appends the UTF-16BE encoding (2 or 4 bytes) of Unicode scalar [u] to [b].
     @param b Target buffer.
     @param u Unicode scalar value. *)
-val add_utf_16be_uchar : t -> Uchar.t -> unit
+val add_utf_16be_uchar : t -> int -> unit
 
 (** Appends [s] to [b].
     @param b Target buffer.
@@ -123,12 +123,12 @@ val add_buffer : t -> t -> unit
     @param len Exact byte count to read (>= 0).
     @raise End_of_file if [ic] reaches EOF before [len] bytes are read.
     @raise Invalid_argument if [len < 0]. *)
-val add_channel : t -> in_channel -> int -> unit
+val add_channel : t -> Stdlib.in_channel -> int -> unit
 
 (** Writes the current contents of [b] to output channel [oc].
     @param oc Target output channel.
     @param b Source buffer. *)
-val output_buffer : out_channel -> t -> unit
+val output_buffer : Stdlib.out_channel -> t -> unit
 
 (** Truncates [b] to length [n].
     @param b Target buffer.
@@ -139,22 +139,22 @@ val truncate : t -> int -> unit
 (** Returns a lazy sequence of characters in [b].
     @param b Source buffer.
     @return Lazy character sequence. *)
-val to_seq : t -> char Seq.t
+val to_seq : t -> unit -> unit -> char option
 
 (** Returns an indexed lazy sequence of [(offset, char)] pairs in [b].
     @param b Source buffer.
     @return Indexed lazy character sequence. *)
-val to_seqi : t -> (int * char) Seq.t
+val to_seqi : t -> unit -> unit -> (int * char) option
 
 (** Appends every character of [s] onto [b].
     @param b Target buffer.
     @param s Source character sequence. *)
-val add_seq : t -> char Seq.t -> unit
+val add_seq : t -> (unit -> unit -> char option) -> unit
 
 (** Creates a fresh buffer populated from [s].
     @param s Source character sequence.
     @return Fresh buffer. *)
-val of_seq : char Seq.t -> t
+val of_seq : (unit -> unit -> char option) -> t
 
 (** Appends the low 8 unsigned bits of [x] to [b].
     @param b Target buffer.

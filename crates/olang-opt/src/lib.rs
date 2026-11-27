@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Library core for `olang-opt` (cf. LLVM Flang's `fir-opt`).
 //!
-//! Provides strongly typed CLI parsing, `hloml`/`oml` roundtrip verification,
-//! and `// -----` split-file `// expected-error` diagnostic verification.
+//! Provides strongly typed CLI parsing, [`OptPassPipeline`] execution (`--hloml-canonicalize`,
+//! `--hloml-opt`, `--convert-hloml-to-oml`, `--oml-opt`, `--convert-oml-to-llvm`, `--O2`),
+//! `hloml`/`oml` roundtrip verification, and `// -----` split-file diagnostic verification.
 
 use std::fmt::Write as _;
 
 use olang_error::{OlangError, OlangResult};
+use olang_lower_oml::run_opt_pipeline;
 use olang_mlir::{MlirBackendPort, MlirEngine, Unregistered};
 use olang_ports::fs::FsPort;
-use olang_types::paths::MlirSourcePath;
+use olang_types::{compiler::OptPassPipeline, paths::MlirSourcePath};
 
 /// Input source location for `olang-opt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,6 +27,8 @@ pub enum OptInputSource {
 pub enum OptAction {
     /// Parse, verify, and canonically print the MLIR module (`--roundtrip` or default).
     RoundtripPrint,
+    /// Execute a mid-end optimization or dialect conversion [`OptPassPipeline`].
+    RunPipeline(OptPassPipeline),
     /// Split input on `// -----` and verify `// expected-error` expectations (`--verify-diagnostics`).
     VerifyDiagnostics,
     /// Print dynamically registered `olang` IRDL dialect names (`--dump-dialects`).
@@ -34,7 +38,7 @@ pub enum OptAction {
 /// Validated command-line configuration for `olang-opt`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlangOptArgs {
-    /// Selected verification or printing action.
+    /// Selected verification, pass pipeline, or printing action.
     pub action: OptAction,
     /// Source of the MLIR text.
     pub input: OptInputSource,
@@ -66,10 +70,8 @@ impl OlangOptArgs {
                     saw_positional = true;
                 }
                 flag if flag.starts_with('-') => {
-                    return Err(OlangError::CliUsage {
-                        tool: "olang-opt",
-                        message: format!("unknown flag '{flag}'"),
-                    });
+                    let pipeline = OptPassPipeline::from_cli_flag(flag)?;
+                    action = OptAction::RunPipeline(pipeline);
                 }
                 path_str if !saw_positional => {
                     input = OptInputSource::File(MlirSourcePath::new(path_str)?);
@@ -148,7 +150,7 @@ fn run_verify_diagnostics(
 /// Formatted stdout text to emit.
 ///
 /// # Errors
-/// Returns an [`OlangError`] on I/O, dialect registration, parse, or diagnostic verification failure.
+/// Returns an [`OlangError`] on I/O, dialect registration, parse, pass conversion, or verification failure.
 pub fn execute_olang_opt(
     args: &OlangOptArgs,
     fs: &dyn FsPort,
@@ -177,6 +179,18 @@ pub fn execute_olang_opt(
                     .to_owned())
             }
         },
+        OptAction::RunPipeline(pipeline) => {
+            let (label, content) = match &args.input {
+                OptInputSource::Stdin => (String::from("<stdin>"), stdin_text.to_owned()),
+                OptInputSource::File(path) => (
+                    path.as_path().display().to_string(),
+                    fs.read_to_string(path.as_path())?,
+                ),
+            };
+            Ok(run_opt_pipeline(pipeline, &label, &content, &engine)?
+                .as_str()
+                .to_owned())
+        }
         OptAction::VerifyDiagnostics => {
             let (label, content) = match &args.input {
                 OptInputSource::Stdin => (String::from("<stdin>"), stdin_text.to_owned()),

@@ -2,6 +2,11 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Digest] — pure-OCaml
     RFC 1321 [MD5] and RFC 7693 [BLAKE128] / [BLAKE256] / [BLAKE512] engines. *)
 
+type in_channel = Stdlib.in_channel
+type out_channel = Stdlib.out_channel
+let open_in_bin = Stdlib.open_in_bin
+let close_in_noerr = Stdlib.close_in_noerr
+
 (** Allocates a fresh mutable [bytes] buffer of length [n]. *)
 external create_bytes : int -> bytes = "caml_create_bytes"
 
