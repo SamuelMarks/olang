@@ -180,7 +180,11 @@ fn format_allowed_list(allowed: &[SpdxLicenseId]) -> String {
 /// `Some(SpdxLicenseId)` if unambiguously recognized as a permissive license, or `None` otherwise.
 #[must_use]
 pub fn classify_license_text(text: &str) -> Option<SpdxLicenseId> {
-    let lower = text.to_ascii_lowercase();
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     if lower.contains("lesser general public license")
         || lower.contains("gnu general public license")
         || lower.contains("q public license")
@@ -194,7 +198,9 @@ pub fn classify_license_text(text: &str) -> Option<SpdxLicenseId> {
         Some(SpdxLicenseId::Apache2)
     } else if lower.contains("free and unencumbered software released into the public domain") {
         Some(SpdxLicenseId::Unlicense)
-    } else if lower.contains("permission to use, copy, modify, and/or distribute this software") {
+    } else if lower.contains("permission to use, copy, modify, and/or distribute this software")
+        || lower.contains("permission to use, copy, modify, and distribute this software")
+    {
         if lower.contains("without fee is hereby granted") && !lower.contains("copyright notice") {
             Some(SpdxLicenseId::ZeroBsd)
         } else {
@@ -451,7 +457,11 @@ impl AuditedSuite<'_, SpdxVerified> {
         let _ = writeln!(lit_cfg, "config.test_format = lit.formats.ShTest(False)");
         let _ = writeln!(lit_cfg, r#"config.suffixes = [".corptest"]"#);
         let _ = writeln!(lit_cfg, r#"config.excludes = ["upstream"]"#);
-        let _ = writeln!(lit_cfg, r#"config.test_source_root = r"{}""#, corpus_root.display());
+        let _ = writeln!(
+            lit_cfg,
+            r#"config.test_source_root = r"{}""#,
+            corpus_root.display()
+        );
         let _ = writeln!(
             lit_cfg,
             r#"config.test_exec_root = r"{}""#,
@@ -509,7 +519,10 @@ pub fn verify_staged_corpora(
             fs.read_to_string(&prov_path)
                 .map_err(|_| OlangError::ProvenanceViolation {
                     path: prov_path.clone(),
-                    reason: format!("staged provenance missing for suite '{}'", spec.name.as_str()),
+                    reason: format!(
+                        "staged provenance missing for suite '{}'",
+                        spec.name.as_str()
+                    ),
                 })?;
         let expected_sha_line = format!("sha256={}", spec.expected_sha256.to_hex_string());
         let expected_spdx_line = format!("spdx={}", spec.expected_spdx.as_spdx_str());

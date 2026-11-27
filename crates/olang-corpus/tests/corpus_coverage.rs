@@ -21,10 +21,7 @@ use sha2::{Digest, Sha256};
 struct FaultAfterTar<'a>(&'a InMemoryFs);
 
 impl olang_ports::process::ProcessPort for FaultAfterTar<'_> {
-    fn run_command(
-        &self,
-        _spec: &olang_ports::process::CommandSpec,
-    ) -> OlangResult<CommandOutput> {
+    fn run_command(&self, _spec: &olang_ports::process::CommandSpec) -> OlangResult<CommandOutput> {
         self.0.inject_io_failure("/c/demo/upstream");
         Ok(CommandOutput {
             exit_code: ProcessExitCode::new(0),
@@ -150,6 +147,10 @@ fn manifest_parser_and_license_classifier_cover_all_branches() -> OlangResult<()
             Some(SpdxLicenseId::Isc),
         ),
         (
+            "Permission to use, copy, modify, and distribute this software for any purpose with copyright notice",
+            Some(SpdxLicenseId::Isc),
+        ),
+        (
             "Permission is hereby granted, free of charge, to any person",
             Some(SpdxLicenseId::Mit),
         ),
@@ -158,7 +159,7 @@ fn manifest_parser_and_license_classifier_cover_all_branches() -> OlangResult<()
             Some(SpdxLicenseId::Bsd3Clause),
         ),
         (
-            "Redistributions in binary form must reproduce",
+            "Redistributions in binary\nform must reproduce",
             Some(SpdxLicenseId::Bsd2Clause),
         ),
         ("CC0 1.0 Universal", Some(SpdxLicenseId::Cc0_1_0)),
@@ -257,7 +258,10 @@ fn typestate_download_and_extraction_faults_cover_all_branches() -> OlangResult<
             tool: "test",
             message: String::from("missing spec"),
         })?;
-    check(spec == &clone_val(spec) && !format!("{spec:?}").is_empty(), "spec eq/debug")?;
+    check(
+        spec == &clone_val(spec) && !format!("{spec:?}").is_empty(),
+        "spec eq/debug",
+    )?;
 
     let empty_http = StubArchiveFetcher::new();
     check(spec.fetch(&empty_http).is_err(), "http miss err")?;
@@ -265,8 +269,14 @@ fn typestate_download_and_extraction_faults_cover_all_branches() -> OlangResult<
     let corrupt_http = StubArchiveFetcher::new();
     corrupt_http.register_archive(spec.archive_url.clone(), b"CORRUPTED".to_vec());
     let unv_corrupt = spec.fetch(&corrupt_http)?;
-    check(!format!("{unv_corrupt:?}").is_empty(), "DownloadedArchive debug")?;
-    check(unv_corrupt.verify_sha256().is_err(), "sha256 mismatch rejected")?;
+    check(
+        !format!("{unv_corrupt:?}").is_empty(),
+        "DownloadedArchive debug",
+    )?;
+    check(
+        unv_corrupt.verify_sha256().is_err(),
+        "sha256 mismatch rejected",
+    )?;
 
     let good_http = StubArchiveFetcher::new();
     good_http.register_archive(spec.archive_url.clone(), payload.to_vec());
@@ -442,12 +452,10 @@ fn staging_and_provenance_verification_cover_all_branches() -> OlangResult<()> {
         sfs.write_bytes(Path::new("/c/demo/upstream/t.ml"), b"let () = ()")?;
         sfs.inject_io_failure(fail_target);
         runner.push_response(Ok(ok_tar.clone()));
-        let audited = spec.fetch(&http)?.verify_sha256()?.extract_and_verify_spdx(
-            Path::new("/c"),
-            &manifest.allowed_spdx,
-            &sfs,
-            &runner,
-        )?;
+        let audited = spec
+            .fetch(&http)?
+            .verify_sha256()?
+            .extract_and_verify_spdx(Path::new("/c"), &manifest.allowed_spdx, &sfs, &runner)?;
         check(!format!("{audited:?}").is_empty(), "AuditedSuite debug")?;
         check(
             audited
@@ -482,30 +490,37 @@ fn staging_and_provenance_verification_cover_all_branches() -> OlangResult<()> {
         "StagedSuite metadata",
     )?;
 
-    check(verify_staged_corpora(&manifest, Path::new("/c"), None, &ok_fs)? == 1, "verify all")?;
+    assert_provenance_verification(&manifest, &hex, &ok_fs)
+}
+
+/// Exercises `verify_staged_corpora` across full, filtered, missing, and mismatched `PROVENANCE.txt` cases.
+///
+/// # Arguments
+/// * `manifest` - Parsed [`CorpusManifest`].
+/// * `hex` - Expected 64-character SHA-256 hex digest.
+/// * `ok_fs` - Virtual filesystem containing the staged `demo` suite.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn assert_provenance_verification(
+    manifest: &CorpusManifest,
+    hex: &str,
+    ok_fs: &InMemoryFs,
+) -> OlangResult<()> {
     check(
-        verify_staged_corpora(&manifest, Path::new("/c"), Some("demo"), &ok_fs)? == 1,
-        "verify filtered hit",
-    )?;
-    check(
-        verify_staged_corpora(&manifest, Path::new("/c"), Some("unknown"), &ok_fs).is_err(),
-        "verify unknown filter rejected",
-    )?;
-    check(
-        verify_staged_corpora(&manifest, Path::new("/missing"), None, &ok_fs).is_err(),
-        "verify missing provenance rejected",
+        verify_staged_corpora(manifest, Path::new("/c"), None, ok_fs)? == 1
+            && verify_staged_corpora(manifest, Path::new("/c"), Some("demo"), ok_fs)? == 1
+            && verify_staged_corpora(manifest, Path::new("/c"), Some("unknown"), ok_fs).is_err()
+            && verify_staged_corpora(manifest, Path::new("/missing"), None, ok_fs).is_err(),
+        "verify_staged_corpora positive and filter/missing errors",
     )?;
     for bad_prov in [
-        String::from("sha256=wrong
-spdx=MIT
-"),
-        format!("sha256={hex}
-spdx=ISC
-"),
+        String::from("sha256=wrong\nspdx=MIT\n"),
+        format!("sha256={hex}\nspdx=ISC\n"),
     ] {
         ok_fs.write_bytes(Path::new("/c/demo/PROVENANCE.txt"), bad_prov.as_bytes())?;
         check(
-            verify_staged_corpora(&manifest, Path::new("/c"), None, &ok_fs).is_err(),
+            verify_staged_corpora(manifest, Path::new("/c"), None, ok_fs).is_err(),
             "bad provenance rejected",
         )?;
     }

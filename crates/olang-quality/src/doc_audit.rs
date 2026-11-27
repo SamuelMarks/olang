@@ -76,10 +76,7 @@ fn require_doc(
 fn audit_fields(file: &Path, owner: &str, fields: &Fields) -> OlangResult<()> {
     if let Fields::Named(named) = fields {
         for field in &named.named {
-            let field_name = field
-                .ident
-                .as_ref()
-                .map_or_default(ToString::to_string);
+            let field_name = field.ident.as_ref().map_or_default(ToString::to_string);
             let qualified = format!("{owner}.{field_name}");
             let _ = require_doc(file, "field", &qualified, &field.attrs)?;
         }
@@ -154,8 +151,7 @@ fn audit_fn_signature(
 
     if let ReturnType::Type(_, ret_ty) = &sig.output {
         let ret_tokens = ret_ty.to_token_stream().to_string();
-        let is_fallible =
-            ret_tokens.contains("OlangResult") || ret_tokens.starts_with("Result <");
+        let is_fallible = ret_tokens.contains("OlangResult") || ret_tokens.starts_with("Result <");
         if is_fallible && !doc.contains("# Errors") {
             return Err(OlangError::DocCoverageViolation {
                 file: file.to_path_buf(),
@@ -242,7 +238,12 @@ fn audit_rust_items(file: &Path, items: &[Item]) -> OlangResult<()> {
         } else if let Item::Type(item_ty) = item {
             let _ = require_doc(file, "type", &item_ty.ident.to_string(), &item_ty.attrs)?;
         } else if let Item::Const(item_const) = item {
-            let _ = require_doc(file, "const", &item_const.ident.to_string(), &item_const.attrs)?;
+            let _ = require_doc(
+                file,
+                "const",
+                &item_const.ident.to_string(),
+                &item_const.attrs,
+            )?;
         }
     }
     Ok(())
@@ -358,7 +359,71 @@ pub fn audit_irdl_source(path: &Path, source: &str) -> OlangResult<()> {
     Ok(())
 }
 
-/// Audits 100% of `.rs`, `.py` (excluding gitignored `lit.site.cfg.py`), and `.irdl.mlir` files in `repo_root`.
+/// Audits a C FFI header file (`*.h`) for a top-of-file documentation banner (`//===---` or `/**`).
+///
+/// # Arguments
+/// * `path` - Path of the `.h` header file.
+/// * `source` - UTF-8 C header source text.
+///
+/// # Errors
+/// Returns [`OlangError::DocCoverageViolation`] if the header lacks a file documentation comment.
+pub fn audit_c_header_source(path: &Path, source: &str) -> OlangResult<()> {
+    if !source.contains("//===---") && !source.contains("/**") {
+        return Err(OlangError::DocCoverageViolation {
+            file: path.to_path_buf(),
+            item_kind: "file",
+            item_name: path.display().to_string(),
+            missing_element: String::from(
+                "C header file must contain a '//===---' or '/**' documentation comment",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Audits a clean-room OCaml stdlib unit (`stdlib/*.ml` or `stdlib/*.mli`) for a top-of-file `(**` doc comment.
+///
+/// # Arguments
+/// * `path` - Path of the `.ml` or `.mli` unit.
+/// * `source` - UTF-8 OCaml source text.
+///
+/// # Errors
+/// Returns [`OlangError::DocCoverageViolation`] if no `(**` ocamldoc comment appears in the first 10 lines.
+pub fn audit_ocaml_unit_source(path: &Path, source: &str) -> OlangResult<()> {
+    let has_top_doc = source
+        .lines()
+        .take(10)
+        .any(|line| line.trim_start().starts_with("(**"));
+    if !has_top_doc {
+        return Err(OlangError::DocCoverageViolation {
+            file: path.to_path_buf(),
+            item_kind: "file",
+            item_name: path.display().to_string(),
+            missing_element: String::from(
+                "OCaml stdlib unit must contain a '(** ... *)' doc comment in its first 10 lines",
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Reports whether a repository-relative path is a clean-room OCaml stdlib unit (`stdlib/*.{ml,mli}`).
+///
+/// # Arguments
+/// * `rel_str` - Repository-relative forward-slash path string.
+///
+/// # Returns
+/// `true` iff `rel_str` resides under `stdlib/` and ends in `.ml` or `.mli`.
+#[must_use]
+pub fn is_stdlib_ocaml_unit(rel_str: &str) -> bool {
+    rel_str.starts_with("stdlib/")
+        && matches!(
+            Path::new(rel_str).extension().and_then(|e| e.to_str()),
+            Some("ml" | "mli")
+        )
+}
+
+/// Audits 100% of `.rs`, `.py`, `.irdl.mlir`, `.h`, and `stdlib/*.{ml,mli}` files in `repo_root`.
 ///
 /// # Arguments
 /// * `repo_root` - Root path of the `olang` workspace.
@@ -392,6 +457,14 @@ pub fn audit_workspace_docs(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<us
         } else if rel_str.ends_with(".irdl.mlir") {
             let src = fs.read_to_string(&full_path)?;
             audit_irdl_source(&full_path, &src)?;
+            checked = checked.saturating_add(1);
+        } else if rel_str.ends_with(".h") {
+            let src = fs.read_to_string(&full_path)?;
+            audit_c_header_source(&full_path, &src)?;
+            checked = checked.saturating_add(1);
+        } else if is_stdlib_ocaml_unit(&rel_str) {
+            let src = fs.read_to_string(&full_path)?;
+            audit_ocaml_unit_source(&full_path, &src)?;
             checked = checked.saturating_add(1);
         }
     }

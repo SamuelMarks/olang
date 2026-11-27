@@ -72,10 +72,7 @@ impl ReadinessMatrixReport {
             out,
             "| Suite | Total | SPDX+SPEC | Oracle Calibrated | Olang PASS | Olang XFAIL |"
         );
-        let _ = writeln!(
-            out,
-            "| :--- | ---: | ---: | ---: | ---: | ---: |"
-        );
+        let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: |");
         for row in &self.suites {
             append_markdown_row(&mut out, row);
         }
@@ -93,8 +90,10 @@ impl ReadinessMatrixReport {
             "suites": suite_vals,
             "totals": row_to_json(&self.totals),
         });
-        format!("{doc:#}
-")
+        format!(
+            "{doc:#}
+"
+        )
     }
 }
 
@@ -156,7 +155,8 @@ fn is_spdx_and_spec_valid(repo_root: &Path, content: &str, fs: &dyn FsPort) -> b
         if let Some((_, after_spec)) = line.split_once("SPEC:") {
             let raw = after_spec.trim().trim_end_matches("*)").trim();
             if let Ok(citation) = SpecCitation::parse(raw)
-                && let Ok(spec_text) = fs.read_to_string(&repo_root.join(citation.doc_path().as_path()))
+                && let Ok(spec_text) =
+                    fs.read_to_string(&repo_root.join(citation.doc_path().as_path()))
             {
                 return spec_text
                     .lines()

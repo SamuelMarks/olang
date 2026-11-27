@@ -376,6 +376,8 @@ version = "0.1.0"
 dependencies = [
  "olang-error",
  "olang-ports",
+ "olang-sema",
+ "olang-syntax",
  "olang-types",
 ]
 
@@ -449,6 +451,26 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "toml",
+]
+
+[[package]]
+name = "olang-sema"
+version = "0.1.0"
+dependencies = [
+ "olang-error",
+ "olang-ports",
+ "olang-syntax",
+ "olang-types",
+ "sha2",
+]
+
+[[package]]
+name = "olang-syntax"
+version = "0.1.0"
+dependencies = [
+ "olang-error",
+ "olang-ports",
+ "olang-types",
 ]
 
 [[package]]

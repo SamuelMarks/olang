@@ -24,3 +24,18 @@
 2. `[@@noalloc]` promises the C callee performs zero OCaml heap allocations and raises no exceptions, permitting direct register calls without frame-descriptor root registration.
 3. `[@unboxed]` passes raw `double`, `int32_t`, `int64_t`, or `intnat` registers without heap boxing; `[@untagged]` passes untagged `intnat` integers directly.
 4. Allocating C stubs register parameter and local `value` roots (`CAMLparam*`, `CAMLlocal*`, `CAMLreturn*`) so concurrent or minor GC updates stack pointers safely.
+
+## Multicore Statistical Memory Profiling
+
+1. Statistical allocation sampling (`Gc.Memprof`) tracks minor and major heap allocations per domain using Poisson-distributed word intervals, invoking user tracker callbacks at safe allocation points across domains and continuation fibers (OCaml 5.3+).
+
+## External Nominal Types
+
+1. Declarations of the form `type t = external "tag"` (and variance-annotated parameterized forms) introduce nominal FFI types that are injective and provably distinct from every built-in type, algebraic type, and `external` type carrying a different tag string (OCaml 5.5+).
+2. Type-equality witnesses over distinct `external` nominal types are uninhabited and may be discharged via GADT refutation clauses (`| _ -> .`).
+
+## OCaml 5.5.2 Codegen and GC Invariants
+
+1. Major GC pacing includes `sweep-only` and `idle` slice modes reducing mutator latency when mark queues are empty, and runtime/stdlib lookup paths remain relocatable relative to executable installation prefixes (OCaml 5.5+).
+2. Instruction lowering MUST preserve acquire / sequentially consistent ordering on all `Atomic.get` and `[@atomic]` field loads (never folding or reordering them into relaxed plain loads) and MUST evaluate 63-bit immediate range pattern comparisons (`lo..hi`) using signed bounds checks immune to wraparound at extreme `OcamlInt63` boundaries (OCaml 5.5.2 bugfix parity).
+3. Binary demarshaling (`Marshal`) MUST validate header magic, object counts, block `wosize` limits, and back-reference offsets prior to allocation (`OSEC-2026-23`), and `Runtime_events` ring-buffer consumers MUST validate head/tail cursors on every read step to guarantee bounds safety and termination (`OSEC-2026-25`, `OSEC-2026-26`).

@@ -181,11 +181,14 @@ pub fn parse_test_directives(file: &Path, source: &str) -> OlangResult<TestHeade
                 c_stubs.push(PathBuf::from(entry));
             }
         } else if let Some(exit_raw) = trimmed.strip_prefix("EXPECT-EXIT:") {
-            let code: i32 = exit_raw.trim().parse().map_err(|_| OlangError::DirectiveSyntax {
-                file: file.to_path_buf(),
-                line: comment.start_line.get(),
-                raw_text: trimmed.to_owned(),
-            })?;
+            let code: i32 = exit_raw
+                .trim()
+                .parse()
+                .map_err(|_| OlangError::DirectiveSyntax {
+                    file: file.to_path_buf(),
+                    line: comment.start_line.get(),
+                    raw_text: trimmed.to_owned(),
+                })?;
             expected_exit = ProcessExitCode::new(code);
         } else if let Some(out_raw) = trimmed.strip_prefix("EXPECT-STDOUT:") {
             expected_stdout_substrings.push(out_raw.trim().to_owned());
@@ -258,7 +261,7 @@ fn compile_and_execute(
     }
 
     let run_spec = CommandSpec {
-        binary: sandbox.as_path().join(exe_name),
+        binary: Path::new(".").join(exe_name),
         args: Vec::new(),
         working_dir: Some(sandbox.clone()),
         env,

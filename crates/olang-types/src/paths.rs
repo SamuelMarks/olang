@@ -173,10 +173,7 @@ impl SpecDocPath {
     /// Returns [`OlangError::InvalidDomainValue`] if `rel_path` is outside `specs/` or not `.md`.
     pub fn parse(rel_path: &str) -> OlangResult<Self> {
         let has_prefix = rel_path.starts_with("specs/");
-        let has_suffix = Path::new(rel_path)
-            .extension()
-            .and_then(|ext| ext.to_str())
-            == Some("md");
+        let has_suffix = Path::new(rel_path).extension().and_then(|ext| ext.to_str()) == Some("md");
         if has_prefix && has_suffix {
             Ok(Self(PathBuf::from(rel_path)))
         } else {

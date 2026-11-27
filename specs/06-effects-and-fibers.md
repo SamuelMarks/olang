@@ -25,3 +25,9 @@
 
 1. Fiber stacks start small and dynamically grow on stack-overflow checks, preserving frame links to parent fibers.
 2. Minor and major garbage collection trace all live OCaml values across the active fiber stack, parent handler stacks, and any reachable unresumed continuation fibers; unreferenced suspended fibers may be collected without resumption.
+
+## Deep Effect Pattern Matching Syntax
+
+1. `match expr with | v -> e_val | exception ex -> e_exn | effect op_pat, k_pat -> e_eff` provides first-class deep effect handling syntax elaborating directly to `Effect.Deep.match_with` (OCaml 5.3+).
+2. In each `effect op_pat, k_pat -> e_eff` arm, `op_pat` is typed against `'a Effect.t`, `k_pat` is typed against `('a, 'res) Effect.Deep.continuation`, and `e_eff` is typed against the overall `match` result type `'res`.
+3. Effects performed inside `expr` that do not match any `effect` arm in the handler return `None` from the synthesized `effc` dispatcher, automatically forwarding (reperforming) the effect to the enclosing parent fiber.

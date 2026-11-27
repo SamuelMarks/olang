@@ -1,15 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Frontend phase driver stub (`olang-fc1`, modeled on LLVM Flang's `flang -fc1`).
+//! Frontend phase driver (`olang-fc1`, modeled on LLVM Flang's `flang -fc1`).
 //!
-//! Validates `.ml`/`.mli` source paths and phase flags (`-E`, `-dump-tokens`,
-//! `-fdebug-unparse`, `-fsyntax-only`, `-fdebug-dump-symbols`, `-emit-cmi`,
-//! `-emit-hloml`, `-emit-oml`, `-emit-llvm-dialect`), returning structured
-//! [`OlangError::PhaseNotImplemented`] diagnostics until each compiler stage lands.
+//! Executes preprocessing (`-E`), UTF-8 lexical tokenization (`-dump-tokens`), canonical
+//! AST unparsing (`-fdebug-unparse`), OCaml 5.5.2 semantic type-checking (`-fsyntax-only`),
+//! resolved symbol table dumping (`-fdebug-dump-symbols`), and `.ocmi` compiled interface
+//! emission (`-emit-cmi`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::FsPort;
+use olang_sema::{
+    SemaConfig, TypedModule, check_implementation, check_interface, checker::SemaDiagnostic,
+    dump_symbols_implementation, dump_symbols_interface, emit_verified_cmi,
+};
+use olang_syntax::{
+    lexer::tokenize_and_format,
+    preprocess::{PreprocessConfig, preprocess_source},
+    unparse::{parse_and_unparse_implementation, parse_and_unparse_interface},
+};
 use olang_types::{
     modes::FrontendPhase,
     paths::{OcamlInterfacePath, OcamlSourcePath},
@@ -73,7 +82,34 @@ pub enum Fc1Command {
         phase: FrontendPhase,
         /// Validated input source unit.
         input: Fc1SourceInput,
+        /// Ordered `-I <dir>` search directories scanned for `.ocmi` interfaces.
+        include_dirs: Vec<PathBuf>,
+        /// Optional `-o <path>` binary `.ocmi` output path for `-emit-cmi`.
+        output_path: Option<PathBuf>,
     },
+}
+
+/// Consumes the next CLI argument following `flag`.
+///
+/// # Arguments
+/// * `flag` - Flag name (`"-I"` or `"-o"`).
+/// * `iter` - Remaining CLI argument iterator.
+///
+/// # Returns
+/// Owned [`PathBuf`] value.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `iter` is exhausted.
+fn take_path_arg<'a>(
+    flag: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+) -> OlangResult<PathBuf> {
+    iter.next()
+        .map(PathBuf::from)
+        .ok_or_else(|| OlangError::CliUsage {
+            tool: "olang-fc1",
+            message: format!("missing path value after '{flag}'"),
+        })
 }
 
 impl Fc1Command {
@@ -94,9 +130,16 @@ impl Fc1Command {
 
         let mut phase = FrontendPhase::SyntaxOnly;
         let mut input: Option<Fc1SourceInput> = None;
+        let mut include_dirs = Vec::new();
+        let mut output_path = None;
+        let mut iter = raw_args.iter();
 
-        for arg in raw_args {
-            if arg.starts_with('-') {
+        while let Some(arg) = iter.next() {
+            if arg == "-I" {
+                include_dirs.push(take_path_arg("-I", &mut iter)?);
+            } else if arg == "-o" {
+                output_path = Some(take_path_arg("-o", &mut iter)?);
+            } else if arg.starts_with('-') {
                 phase = FrontendPhase::from_cli_flag(arg)?;
             } else if input.is_none() {
                 input = Some(Fc1SourceInput::parse(arg)?);
@@ -118,34 +161,203 @@ impl Fc1Command {
         Ok(Self::RunPhase {
             phase,
             input: validated_input,
+            include_dirs,
+            output_path,
         })
     }
 }
 
-/// Executes an [`Fc1Command`] using the supplied [`FsPort`].
+/// Captured `stdout` phase output and non-fatal `stderr` warnings produced by [`execute_fc1_full`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Fc1Execution {
+    /// Phase payload written to standard output.
+    pub stdout: String,
+    /// Non-fatal `<file>:<line>:<col>: warning: ...` diagnostics written to standard error.
+    pub stderr: String,
+}
+
+/// Formats non-fatal [`SemaDiagnostic`] warnings with trailing newlines for `stderr`.
+///
+/// # Arguments
+/// * `warnings` - Emitted [`SemaDiagnostic`] slice.
+///
+/// # Returns
+/// Concatenated stderr string.
+fn format_warnings(warnings: &[SemaDiagnostic]) -> String {
+    let mut out = String::new();
+    for diag in warnings {
+        out.push_str(&diag.format_line());
+        out.push('\n');
+    }
+    out
+}
+
+/// Formats an [`OlangError`] for `olang-fc1` standard error output.
+///
+/// # Arguments
+/// * `err` - Frontend or CLI [`OlangError`].
+///
+/// # Returns
+/// `<file>:<line>:<col>: error: ...` for source diagnostics, or `olang-fc1 error: ...` otherwise.
+#[must_use]
+pub fn format_fc1_error(err: &OlangError) -> String {
+    err.format_compiler_diagnostic()
+        .unwrap_or_else(|| format!("olang-fc1 error: {err}"))
+}
+
+/// Type-checks either a `.ml` implementation or `.mli` interface unit.
+///
+/// # Arguments
+/// * `input` - Validated [`Fc1SourceInput`].
+/// * `source_text` - UTF-8 source text.
+/// * `sema_cfg` - [`SemaConfig`].
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Elaborated [`TypedModule`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on lexical, syntax, or semantic failure.
+fn typecheck_unit(
+    input: &Fc1SourceInput,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    fs: &dyn FsPort,
+) -> OlangResult<TypedModule> {
+    match input {
+        Fc1SourceInput::Implementation(ml) => {
+            check_implementation(ml.as_path(), source_text, sema_cfg, Some(fs))
+        }
+        Fc1SourceInput::Interface(mli) => {
+            check_interface(mli.as_path(), source_text, sema_cfg, Some(fs))
+        }
+    }
+}
+
+/// Executes an [`Fc1Command`], returning both `stdout` and non-fatal `stderr` warnings.
 ///
 /// # Arguments
 /// * `cmd` - Validated [`Fc1Command`].
-/// * `fs` - [`FsPort`] used to verify input source existence and UTF-8 validity.
+/// * `fs` - [`FsPort`] used to read inputs, load `-I` `.ocmi` units, and persist `-o` artifacts.
 ///
 /// # Returns
-/// Version string for `--version`; phase execution currently returns [`OlangError::PhaseNotImplemented`].
+/// [`Fc1Execution`] containing `stdout` and `stderr`.
 ///
 /// # Errors
-/// Returns [`OlangError::Io`], [`OlangError::Utf8`], or [`OlangError::PhaseNotImplemented`].
-pub fn execute_fc1(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<String> {
+/// Returns an [`OlangError`] on I/O, lexical, syntax, semantic, or unimplemented-phase failures.
+pub fn execute_fc1_full(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<Fc1Execution> {
     match cmd {
         Fc1Command::ShowVersion => {
-            let mut banner = String::from("olang-fc1 0.1.0 (clean-room OCaml 5 stub)");
+            let mut banner = String::from("olang-fc1 0.1.0 (clean-room OCaml 5.5.2 frontend)");
             banner.push(char::from(0x0A));
-            Ok(banner)
-        }
-        Fc1Command::RunPhase { phase, input } => {
-            let _source_text = fs.read_to_string(input.as_path())?;
-            Err(OlangError::PhaseNotImplemented {
-                phase_name: phase.canonical_name(),
-                cli_flag: phase.cli_flag(),
+            Ok(Fc1Execution {
+                stdout: banner,
+                stderr: String::new(),
             })
         }
+        Fc1Command::RunPhase {
+            phase,
+            input,
+            include_dirs,
+            output_path,
+        } => {
+            let source_text = fs.read_to_string(input.as_path())?;
+            let sema_cfg = SemaConfig {
+                include_dirs: include_dirs.clone(),
+                emit_ocmi_output: output_path.clone(),
+            };
+            match phase {
+                FrontendPhase::Preprocess => {
+                    let unit = preprocess_source(
+                        input.as_path(),
+                        &source_text,
+                        &PreprocessConfig::default(),
+                        None,
+                    )?;
+                    Ok(Fc1Execution {
+                        stdout: unit.text,
+                        stderr: String::new(),
+                    })
+                }
+                FrontendPhase::DumpTokens => Ok(Fc1Execution {
+                    stdout: tokenize_and_format(input.as_path(), &source_text)?,
+                    stderr: String::new(),
+                }),
+                FrontendPhase::DebugUnparse => {
+                    let stdout = match input {
+                        Fc1SourceInput::Implementation(ml) => {
+                            parse_and_unparse_implementation(ml.as_path(), &source_text)?
+                        }
+                        Fc1SourceInput::Interface(mli) => {
+                            parse_and_unparse_interface(mli.as_path(), &source_text)?
+                        }
+                    };
+                    Ok(Fc1Execution {
+                        stdout,
+                        stderr: String::new(),
+                    })
+                }
+                FrontendPhase::SyntaxOnly => {
+                    let typed = typecheck_unit(input, &source_text, &sema_cfg, fs)?;
+                    Ok(Fc1Execution {
+                        stdout: String::new(),
+                        stderr: format_warnings(&typed.warnings),
+                    })
+                }
+                FrontendPhase::DumpSymbols => {
+                    let (stdout, warnings) = match input {
+                        Fc1SourceInput::Implementation(ml) => dump_symbols_implementation(
+                            ml.as_path(),
+                            &source_text,
+                            &sema_cfg,
+                            Some(fs),
+                        )?,
+                        Fc1SourceInput::Interface(mli) => dump_symbols_interface(
+                            mli.as_path(),
+                            &source_text,
+                            &sema_cfg,
+                            Some(fs),
+                        )?,
+                    };
+                    Ok(Fc1Execution {
+                        stdout,
+                        stderr: format_warnings(&warnings),
+                    })
+                }
+                FrontendPhase::EmitCmi => {
+                    let typed = typecheck_unit(input, &source_text, &sema_cfg, fs)?;
+                    let mut stdout =
+                        emit_verified_cmi(&typed, input.as_path(), &sema_cfg, Some(fs))?;
+                    if !stdout.is_empty() {
+                        stdout.push('\n');
+                    }
+                    Ok(Fc1Execution {
+                        stdout,
+                        stderr: format_warnings(&typed.warnings),
+                    })
+                }
+                FrontendPhase::EmitHloml
+                | FrontendPhase::EmitOml
+                | FrontendPhase::EmitLlvmDialect => Err(OlangError::PhaseNotImplemented {
+                    phase_name: phase.canonical_name(),
+                    cli_flag: phase.cli_flag(),
+                }),
+            }
+        }
     }
+}
+
+/// Executes an [`Fc1Command`] and returns its `stdout` string.
+///
+/// # Arguments
+/// * `cmd` - Validated [`Fc1Command`].
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Phase `stdout` output string.
+///
+/// # Errors
+/// Returns an [`OlangError`] on I/O, lexical, syntax, semantic, or unimplemented-phase failures.
+pub fn execute_fc1(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<String> {
+    execute_fc1_full(cmd, fs).map(|exec| exec.stdout)
 }

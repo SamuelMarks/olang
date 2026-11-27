@@ -22,3 +22,12 @@
 ## Compiled Module Interfaces
 
 1. Separate compilation serializes canonical module signatures, variance/unboxed/arity metadata, and dependency digests into `.ocmi` interface artifacts so downstream units type-check without inspecting upstream `.ml` implementations.
+
+## Module-Dependent Functions (Modular Explicits)
+
+1. Functions may accept unpacked module parameters directly via `fun (module M : S) (x : M.t) -> ...` with dependent function type `(module M : S) -> M.t -> M.u` (OCaml 5.5+).
+2. Applying a module-dependent function to `(module A)` checks `A : S` and substitutes path `A` for `M` across all remaining parameter and result types (`A.t -> A.u`), preserving applicative path equalities when `A` is a pure module path.
+
+## Generalized Local Definitions
+
+1. Local type, module-type, class, and class-type bindings (`let type t = ... in body`) introduce fresh local constructors scoped strictly to `body`; static escape checking rejects `body` if its inferred result type references any locally bound generative type constructor (OCaml 5.5+).

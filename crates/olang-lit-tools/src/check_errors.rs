@@ -77,11 +77,13 @@ fn resolve_directive_line(
             raw_text: trimmed.to_owned(),
         });
     };
-    let delta: isize = offset_str.parse().map_err(|_| OlangError::DirectiveSyntax {
-        file: file.to_path_buf(),
-        line: base_line.get(),
-        raw_text: trimmed.to_owned(),
-    })?;
+    let delta: isize = offset_str
+        .parse()
+        .map_err(|_| OlangError::DirectiveSyntax {
+            file: file.to_path_buf(),
+            line: base_line.get(),
+            raw_text: trimmed.to_owned(),
+        })?;
     base_line.apply_relative_offset(delta)
 }
 
@@ -330,14 +332,12 @@ pub fn run_check_errors(
     let _ = fs.remove_dir_all(sandbox.as_path());
 
     match mode {
-        ErrorCheckDriverMode::OracleOcamlc => {
-            verify_oracle_outcome(
-                source_path,
-                suite.oracle_expectation,
-                output.exit_code.is_success(),
-                &stderr,
-            )
-        }
+        ErrorCheckDriverMode::OracleOcamlc => verify_oracle_outcome(
+            source_path,
+            suite.oracle_expectation,
+            output.exit_code.is_success(),
+            &stderr,
+        ),
         ErrorCheckDriverMode::OlangFc1 => verify_olang_diagnostics(
             source_path,
             &suite.diagnostics,

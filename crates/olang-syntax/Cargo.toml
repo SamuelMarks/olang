@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Clean-room OCaml 5.5.2 preprocessor, UTF-8 lexer, AST, parser, and unparser crate.
+
+[package]
+name = "olang-syntax"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+olang-error.workspace = true
+olang-ports.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

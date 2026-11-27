@@ -109,7 +109,8 @@ pub struct StdFs;
 impl FsPort for StdFs {
     fn read_to_string(&self, path: &Path) -> OlangResult<String> {
         let raw = self.read_bytes(path)?;
-        String::from_utf8(raw).map_err(|err| OlangError::utf8_owned(path.display().to_string(), err))
+        String::from_utf8(raw)
+            .map_err(|err| OlangError::utf8_owned(path.display().to_string(), err))
     }
 
     fn read_bytes(&self, path: &Path) -> OlangResult<Vec<u8>> {
@@ -213,10 +214,7 @@ impl InMemoryFs {
     ///
     /// # Errors
     /// Returns [`OlangError::Io`] if `path` was registered via [`Self::inject_io_failure`].
-    fn lock_checked(
-        &self,
-        path: &Path,
-    ) -> OlangResult<std::sync::MutexGuard<'_, InMemoryFsState>> {
+    fn lock_checked(&self, path: &Path) -> OlangResult<std::sync::MutexGuard<'_, InMemoryFsState>> {
         let guard = self
             .state
             .lock()
@@ -234,7 +232,8 @@ impl InMemoryFs {
 impl FsPort for InMemoryFs {
     fn read_to_string(&self, path: &Path) -> OlangResult<String> {
         let raw = self.read_bytes(path)?;
-        String::from_utf8(raw).map_err(|err| OlangError::utf8_owned(path.display().to_string(), err))
+        String::from_utf8(raw)
+            .map_err(|err| OlangError::utf8_owned(path.display().to_string(), err))
     }
 
     fn read_bytes(&self, path: &Path) -> OlangResult<Vec<u8>> {

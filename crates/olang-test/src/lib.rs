@@ -16,8 +16,11 @@ use olang_lit_tools::{
 use olang_oracle::{OracleToolchain, run_diff_oracle};
 use olang_ports::{fs::FsPort, http::HttpArchivePort, process::ProcessPort};
 use olang_quality::{
-    coverage_audit::audit_llvm_cov_summary_json, doc_audit::audit_workspace_docs,
-    hygiene::audit_workspace_hygiene, spdx::audit_workspace_spdx,
+    coverage_audit::audit_llvm_cov_summary_json,
+    doc_audit::audit_workspace_docs,
+    hygiene::audit_workspace_hygiene,
+    shields::{format_basis_points, update_readme_doc_shield, update_readme_test_shield},
+    spdx::audit_workspace_spdx,
 };
 use olang_types::{modes::ErrorCheckDriverMode, paths::SandboxDirPath};
 
@@ -189,8 +192,10 @@ fn execute_corpus_subcommand(
                     message: String::from("no matching suite found in manifest"),
                 });
             }
-            Ok(format!("corpus fetch: staged {staged_count} permissive suites
-"))
+            Ok(format!(
+                "corpus fetch: staged {staged_count} permissive suites
+"
+            ))
         }
         CorpusSubcommand::Verify {
             manifest_path,
@@ -199,17 +204,20 @@ fn execute_corpus_subcommand(
         } => {
             let toml_text = fs.read_to_string(manifest_path)?;
             let manifest = CorpusManifest::parse_toml(manifest_path, &toml_text)?;
-            let count =
-                verify_staged_corpora(&manifest, corpus_root, suite_filter.as_deref(), fs)?;
-            Ok(format!("corpus verify: {count} suites verified
-"))
+            let count = verify_staged_corpora(&manifest, corpus_root, suite_filter.as_deref(), fs)?;
+            Ok(format!(
+                "corpus verify: {count} suites verified
+"
+            ))
         }
         CorpusSubcommand::Clean { corpus_root } => {
             if fs.exists(corpus_root) {
                 fs.remove_dir_all(corpus_root)?;
             }
-            Ok(String::from("corpus clean: removed target corpus directory
-"))
+            Ok(String::from(
+                "corpus clean: removed target corpus directory
+",
+            ))
         }
     }
 }
@@ -249,6 +257,117 @@ fn execute_configure_lit(
     Ok(format!("configure-lit: wrote {}\n", dest.display()))
 }
 
+/// Runs `spdx-audit` and formats the output summary line.
+///
+/// # Arguments
+/// * `repo_root` - Repository root directory.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Confirmation line reporting verified file count.
+///
+/// # Errors
+/// Returns [`OlangError`] on any SPDX or `SPEC:` provenance violation.
+fn run_spdx_audit(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
+    let count = audit_workspace_spdx(repo_root, fs)?;
+    Ok(format!("spdx-audit: {count} files verified\n"))
+}
+
+/// Runs `hygiene-audit` and formats the output summary line.
+///
+/// # Arguments
+/// * `repo_root` - Repository root directory.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Confirmation line reporting verified Rust file count.
+///
+/// # Errors
+/// Returns [`OlangError`] on any token or `Cargo.lock` violation.
+fn run_hygiene_audit(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
+    let count = audit_workspace_hygiene(repo_root, fs)?;
+    Ok(format!(
+        "hygiene-audit: {count} Rust files + Cargo.lock verified\n"
+    ))
+}
+
+/// Runs `doc-audit` and formats the output summary line.
+///
+/// # Arguments
+/// * `repo_root` - Repository root directory.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Confirmation line reporting verified file count.
+///
+/// # Errors
+/// Returns [`OlangError`] on any missing documentation item.
+fn run_doc_audit(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
+    let count = audit_workspace_docs(repo_root, fs)?;
+    Ok(format!(
+        "doc-audit: {count} Rust/Python/IRDL files verified at 100% doc coverage\n"
+    ))
+}
+
+/// Runs `coverage-audit` and formats the output summary line.
+///
+/// # Arguments
+/// * `summary_json` - Path to `llvm-cov` summary JSON export.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Confirmation line reporting verified function, line, and branch counts.
+///
+/// # Errors
+/// Returns [`OlangError`] if coverage is below `100.00%` or JSON parsing fails.
+fn run_coverage_audit(summary_json: &Path, fs: &dyn FsPort) -> OlangResult<String> {
+    let report = audit_llvm_cov_summary_json(summary_json, fs)?;
+    Ok(format!(
+        "coverage-audit: 100.00% verified (functions={}, lines={}, branches={})\n",
+        report.covered_functions, report.covered_lines, report.covered_branches
+    ))
+}
+
+/// Runs `doc-shield` to add or update the `% doc coverage` badge in `README.md`.
+///
+/// # Arguments
+/// * `repo_root` - Repository root directory containing `README.md`.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Confirmation line reporting the updated `% doc coverage` shield value.
+///
+/// # Errors
+/// Returns [`OlangError`] if reading workspace files or updating `README.md` fails.
+fn run_doc_shield(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
+    let metrics = update_readme_doc_shield(repo_root, fs)?;
+    let pct = format_basis_points(metrics.percent_bps);
+    Ok(format!(
+        "doc-shield: README.md doc coverage shield set to {pct} ({}/{} files)\n",
+        metrics.compliant_files, metrics.total_files
+    ))
+}
+
+/// Runs `test-shield` to add or update the `% test coverage` badge in `README.md`.
+///
+/// # Arguments
+/// * `repo_root` - Repository root directory containing `README.md`.
+/// * `summary_json` - Path to `llvm-cov` summary JSON export.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Confirmation line reporting the updated `% test coverage` shield value.
+///
+/// # Errors
+/// Returns [`OlangError`] if reading `summary_json` or updating `README.md` fails.
+fn run_test_shield(repo_root: &Path, summary_json: &Path, fs: &dyn FsPort) -> OlangResult<String> {
+    let metrics = update_readme_test_shield(repo_root, summary_json, fs)?;
+    let pct = format_basis_points(metrics.overall_bps);
+    Ok(format!(
+        "test-shield: README.md test coverage shield set to {pct}\n"
+    ))
+}
+
 /// Executes any parsed [`OlangTestCommand`] over injected OS boundary ports.
 ///
 /// # Arguments
@@ -272,25 +391,15 @@ pub fn execute_olang_test(
 ) -> OlangResult<String> {
     match cmd {
         OlangTestCommand::Version => Ok(format!("olang-test {}\n", env!("CARGO_PKG_VERSION"))),
-        OlangTestCommand::SpdxAudit { repo_root } => {
-            let count = audit_workspace_spdx(repo_root, fs)?;
-            Ok(format!("spdx-audit: {count} files verified\n"))
-        }
-        OlangTestCommand::HygieneAudit { repo_root } => {
-            let count = audit_workspace_hygiene(repo_root, fs)?;
-            Ok(format!("hygiene-audit: {count} Rust files + Cargo.lock + pre-push verified\n"))
-        }
-        OlangTestCommand::DocAudit { repo_root } => {
-            let count = audit_workspace_docs(repo_root, fs)?;
-            Ok(format!("doc-audit: {count} Rust/Python/IRDL files verified at 100% doc coverage\n"))
-        }
-        OlangTestCommand::CoverageAudit { summary_json } => {
-            let report = audit_llvm_cov_summary_json(summary_json, fs)?;
-            Ok(format!(
-                "coverage-audit: 100.00% verified (functions={}, lines={}, branches={})\n",
-                report.covered_functions, report.covered_lines, report.covered_branches
-            ))
-        }
+        OlangTestCommand::SpdxAudit { repo_root } => run_spdx_audit(repo_root, fs),
+        OlangTestCommand::HygieneAudit { repo_root } => run_hygiene_audit(repo_root, fs),
+        OlangTestCommand::DocAudit { repo_root } => run_doc_audit(repo_root, fs),
+        OlangTestCommand::CoverageAudit { summary_json } => run_coverage_audit(summary_json, fs),
+        OlangTestCommand::DocShield { repo_root } => run_doc_shield(repo_root, fs),
+        OlangTestCommand::TestShield {
+            repo_root,
+            summary_json,
+        } => run_test_shield(repo_root, summary_json, fs),
         OlangTestCommand::ConfigureLit {
             repo_root,
             filecheck_bin,
@@ -308,8 +417,10 @@ pub fn execute_olang_test(
                 env.resolve_binary("check-errors", default_bin, compiler_bin.as_deref(), fs)?;
             let sb = env.next_ephemeral_sandbox();
             run_check_errors(source_path, *mode, &resolved, &sb, fs, runner)?;
-            Ok(String::from("check-errors: ok
-"))
+            Ok(String::from(
+                "check-errors: ok
+",
+            ))
         }
         OlangTestCommand::CheckSymbols {
             source_path,
@@ -318,8 +429,10 @@ pub fn execute_olang_test(
             let resolved =
                 env.resolve_binary("check-symbols", "olang-fc1", fc1_bin.as_deref(), fs)?;
             run_check_symbols(source_path, &resolved, fs, runner)?;
-            Ok(String::from("check-symbols: ok
-"))
+            Ok(String::from(
+                "check-symbols: ok
+",
+            ))
         }
         OlangTestCommand::CheckCmi {
             source_path,
@@ -327,8 +440,10 @@ pub fn execute_olang_test(
         } => {
             let resolved = env.resolve_binary("check-cmi", "olang-fc1", fc1_bin.as_deref(), fs)?;
             run_check_cmi(source_path, &resolved, fs, runner)?;
-            Ok(String::from("check-cmi: ok
-"))
+            Ok(String::from(
+                "check-cmi: ok
+",
+            ))
         }
         OlangTestCommand::DiffOracle {
             mode,
@@ -339,8 +454,10 @@ pub fn execute_olang_test(
             let tc = env.resolve_oracle_toolchain("diff-oracle", olang_bin.clone(), fs, runner)?;
             let sb = env.next_ephemeral_sandbox();
             let _ = run_diff_oracle(source_path, *mode, *policy, &tc, &sb, fs, runner)?;
-            Ok(String::from("diff-oracle: ok
-"))
+            Ok(String::from(
+                "diff-oracle: ok
+",
+            ))
         }
         OlangTestCommand::Corpus(sub) => execute_corpus_subcommand(sub, env, fs, runner, http),
         OlangTestCommand::FuzzGen {

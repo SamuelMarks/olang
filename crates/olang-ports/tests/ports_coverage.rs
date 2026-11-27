@@ -66,15 +66,28 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
 
     let txt_path = root.join("nested").join("hello.txt");
     fs.write_bytes(&txt_path, b"bonjour")?;
-    check(fs.read_to_string(&txt_path)? == "bonjour", "read_to_string ok")?;
+    check(
+        fs.read_to_string(&txt_path)? == "bonjour",
+        "read_to_string ok",
+    )?;
 
     let bin_path = root.join("bad_utf8.bin");
     fs.write_bytes(&bin_path, &[0xFF_u8, 0xFE_u8])?;
-    check(fs.read_to_string(&bin_path).is_err(), "invalid utf8 rejected")?;
-    check(fs.read_bytes(&root.join("nope")).is_err(), "read missing err")?;
-    check(fs.read_to_string(&root.join("nope")).is_err(), "read_to_string missing")?;
     check(
-        fs.write_bytes(&root.join("no_parent").join("x"), b"1").is_err(),
+        fs.read_to_string(&bin_path).is_err(),
+        "invalid utf8 rejected",
+    )?;
+    check(
+        fs.read_bytes(&root.join("nope")).is_err(),
+        "read missing err",
+    )?;
+    check(
+        fs.read_to_string(&root.join("nope")).is_err(),
+        "read_to_string missing",
+    )?;
+    check(
+        fs.write_bytes(&root.join("no_parent").join("x"), b"1")
+            .is_err(),
         "write missing parent err",
     )?;
     check(
@@ -83,7 +96,10 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
     )?;
 
     check(!fs.is_executable(&txt_path), "initially not executable")?;
-    check(!fs.is_executable(&root.join("nope")), "missing not executable")?;
+    check(
+        !fs.is_executable(&root.join("nope")),
+        "missing not executable",
+    )?;
     fs.set_executable(&txt_path)?;
     check(fs.is_executable(&txt_path), "executable after chmod")?;
     check(
@@ -150,7 +166,10 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
         "mem missing err",
     )?;
 
-    check(!mem.is_executable(Path::new("/repo/sub/a.ml")), "not exec yet")?;
+    check(
+        !mem.is_executable(Path::new("/repo/sub/a.ml")),
+        "not exec yet",
+    )?;
     mem.set_executable(Path::new("/repo/sub/a.ml"))?;
     check(mem.is_executable(Path::new("/repo/sub/a.ml")), "exec set")?;
     check(
@@ -159,18 +178,36 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
     )?;
 
     let files = mem.list_files_recursive(Path::new("/repo"))?;
-    check(files == vec![PathBuf::from("/repo/sub/a.ml")], "mem list_files")?;
+    check(
+        files == vec![PathBuf::from("/repo/sub/a.ml")],
+        "mem list_files",
+    )?;
 
     mem.remove_dir_all(Path::new("/repo"))?;
     check(!mem.exists(Path::new("/repo/sub/a.ml")), "removed file")?;
 
     mem.inject_io_failure("/fault");
-    check(mem.write_bytes(Path::new("/fault"), b"1").is_err(), "fault write")?;
+    check(
+        mem.write_bytes(Path::new("/fault"), b"1").is_err(),
+        "fault write",
+    )?;
     check(mem.read_bytes(Path::new("/fault")).is_err(), "fault read")?;
-    check(mem.create_dir_all(Path::new("/fault")).is_err(), "fault mkdir")?;
-    check(mem.remove_dir_all(Path::new("/fault")).is_err(), "fault rmdir")?;
-    check(mem.list_files_recursive(Path::new("/fault")).is_err(), "fault list")?;
-    check(mem.set_executable(Path::new("/fault")).is_err(), "fault chmod")?;
+    check(
+        mem.create_dir_all(Path::new("/fault")).is_err(),
+        "fault mkdir",
+    )?;
+    check(
+        mem.remove_dir_all(Path::new("/fault")).is_err(),
+        "fault rmdir",
+    )?;
+    check(
+        mem.list_files_recursive(Path::new("/fault")).is_err(),
+        "fault list",
+    )?;
+    check(
+        mem.set_executable(Path::new("/fault")).is_err(),
+        "fault chmod",
+    )?;
     Ok(())
 }
 
@@ -181,14 +218,20 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
 #[test]
 fn process_runners_cover_all_branches() -> OlangResult<()> {
     let runner = OSProcessRunner;
-    check(!format!("{:?}", clone_val(&runner)).is_empty(), "runner debug")?;
+    check(
+        !format!("{:?}", clone_val(&runner)).is_empty(),
+        "runner debug",
+    )?;
 
     let mut env = BTreeMap::new();
     env.insert(String::from("GREETING"), String::from("salut"));
     let sandbox = SandboxDirPath::new("/tmp")?;
     let spec_ok = CommandSpec {
         binary: PathBuf::from("/bin/sh"),
-        args: vec![OsString::from("-c"), OsString::from(r#"printf '%s' "$GREETING""#)],
+        args: vec![
+            OsString::from("-c"),
+            OsString::from(r#"printf '%s' "$GREETING""#),
+        ],
         working_dir: Some(sandbox),
         env,
         timeout: TimeoutMillis::new(2000)?,
@@ -201,7 +244,9 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
         timeout: TimeoutMillis::new(2000)?,
     };
     check(
-        spec_ok == clone_val(&spec_ok) && spec_ok != spec_other && !format!("{spec_ok:?}").is_empty(),
+        spec_ok == clone_val(&spec_ok)
+            && spec_ok != spec_other
+            && !format!("{spec_ok:?}").is_empty(),
         "CommandSpec eq/clone/debug",
     )?;
 
@@ -220,7 +265,10 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
         env: BTreeMap::new(),
         timeout: TimeoutMillis::new(2000)?,
     };
-    check(runner.run_command(&spec_sleep_ok)?.exit_code.is_success(), "short sleep ok")?;
+    check(
+        runner.run_command(&spec_sleep_ok)?.exit_code.is_success(),
+        "short sleep ok",
+    )?;
 
     let spec_timeout = CommandSpec {
         binary: PathBuf::from("/bin/sleep"),
@@ -238,7 +286,10 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
         env: BTreeMap::new(),
         timeout: TimeoutMillis::new(500)?,
     };
-    check(runner.run_command(&spec_missing).is_err(), "missing binary err")?;
+    check(
+        runner.run_command(&spec_missing).is_err(),
+        "missing binary err",
+    )?;
 
     let bad_out = CommandOutput {
         exit_code: ProcessExitCode::new(1),
@@ -256,11 +307,20 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
     )?;
 
     let recorded = RecordedProcessRunner::new();
-    check(!format!("{recorded:?}").is_empty(), "RecordedProcessRunner debug")?;
+    check(
+        !format!("{recorded:?}").is_empty(),
+        "RecordedProcessRunner debug",
+    )?;
     recorded.push_response(Ok(out_ok.clone()));
     let replayed = recorded.run_command(&spec_other)?;
-    check(replayed == out_ok && recorded.calls().len() == 1, "recorded replay")?;
-    check(recorded.run_command(&spec_other).is_err(), "exhausted queue err")?;
+    check(
+        replayed == out_ok && recorded.calls().len() == 1,
+        "recorded replay",
+    )?;
+    check(
+        recorded.run_command(&spec_other).is_err(),
+        "exhausted queue err",
+    )?;
     Ok(())
 }
 
@@ -279,8 +339,14 @@ fn http_archive_fetchers_cover_all_branches() -> OlangResult<()> {
             && !format!("{url_a:?}").is_empty(),
         "ArchiveUrl valid/ord/eq",
     )?;
-    check(ArchiveUrl::parse("http://insecure.org/a").is_err(), "http rejected")?;
-    check(ArchiveUrl::parse("https://").is_err(), "empty host rejected")?;
+    check(
+        ArchiveUrl::parse("http://insecure.org/a").is_err(),
+        "http rejected",
+    )?;
+    check(
+        ArchiveUrl::parse("https://").is_err(),
+        "empty host rejected",
+    )?;
 
     let recorded = RecordedProcessRunner::new();
     recorded.push_response(Ok(CommandOutput {
@@ -304,13 +370,22 @@ fn http_archive_fetchers_cover_all_branches() -> OlangResult<()> {
     let curl = CurlProcessFetcher::new(&recorded, "/usr/bin/curl", TimeoutMillis::new(1000)?);
     check(!format!("{curl:?}").is_empty(), "CurlProcessFetcher debug")?;
     check(curl.download_bytes(&url_a)? == b"TAR_BYTES", "curl 200 ok")?;
-    check(curl.download_bytes(&url_a).is_err(), "curl 404 non-zero exit")?;
-    check(curl.download_bytes(&url_a).is_err(), "curl propagated runner err")?;
+    check(
+        curl.download_bytes(&url_a).is_err(),
+        "curl 404 non-zero exit",
+    )?;
+    check(
+        curl.download_bytes(&url_a).is_err(),
+        "curl propagated runner err",
+    )?;
 
     let stub = StubArchiveFetcher::new();
     check(!format!("{stub:?}").is_empty(), "StubArchiveFetcher debug")?;
     stub.register_archive(url_a.clone(), vec![1_u8, 2_u8, 3_u8]);
-    check(stub.download_bytes(&url_a)? == vec![1_u8, 2_u8, 3_u8], "stub hit")?;
+    check(
+        stub.download_bytes(&url_a)? == vec![1_u8, 2_u8, 3_u8],
+        "stub hit",
+    )?;
     check(stub.download_bytes(&url_b).is_err(), "stub 404 miss")?;
     Ok(())
 }

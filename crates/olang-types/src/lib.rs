@@ -4,6 +4,8 @@
 //! All domain boundaries across the `olang` workspace exchange validated types from this crate
 //! rather than raw strings, unchecked integers, or boolean flags.
 
+/// Validated compiler optimization levels, target triples, arena IDs, and OCaml 5.5.2 identifiers.
+pub mod compiler;
 /// Execution, phase, diagnostic, and concurrency policy enums.
 pub mod modes;
 /// OCaml 5 runtime value tagging, block headers, and polymorphic variant hash primitives.

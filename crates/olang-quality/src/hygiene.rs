@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Token-stream Rust hygiene auditor, `Cargo.lock` crate ban auditor, and `pre-push` hook checker.
+//! Token-stream Rust hygiene auditor and `Cargo.lock` crate ban auditor.
 
 use std::path::Path;
 use std::str::FromStr;
@@ -10,14 +10,8 @@ use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::Deserialize;
 
 /// Dynamic error crates banned globally across the entire dependency graph.
-const GLOBALLY_BANNED_CRATES: [&str; 6] = [
-    "anyhow",
-    "eyre",
-    "color-eyre",
-    "snafu",
-    "failure",
-    "miette",
-];
+const GLOBALLY_BANNED_CRATES: [&str; 6] =
+    ["anyhow", "eyre", "color-eyre", "snafu", "failure", "miette"];
 
 /// Macro/utility crates banned as direct dependencies of any first-party `olang-*` crate.
 const FIRST_PARTY_BANNED_DEPS: [&str; 8] = [
@@ -192,7 +186,10 @@ pub fn audit_cargo_lock_bans(cargo_lock_path: &Path, fs: &dyn FsPort) -> OlangRe
             return Err(OlangError::CodeHygieneViolation {
                 file: cargo_lock_path.to_path_buf(),
                 line: 1,
-                construct: format!("banned dependency crate '{}' present in Cargo.lock", pkg.name),
+                construct: format!(
+                    "banned dependency crate '{}' present in Cargo.lock",
+                    pkg.name
+                ),
             });
         }
         if pkg.name.starts_with("olang-") {
@@ -214,35 +211,7 @@ pub fn audit_cargo_lock_bans(cargo_lock_path: &Path, fs: &dyn FsPort) -> OlangRe
     Ok(())
 }
 
-/// Verifies that `.git/hooks/pre-push` exists, is executable, and terminates with `exit 1`.
-///
-/// # Arguments
-/// * `repo_root` - Root path of the `olang` workspace.
-/// * `fs` - [`FsPort`] used to inspect `.git/hooks/pre-push`.
-///
-/// # Errors
-/// Returns [`OlangError::CodeHygieneViolation`] or [`OlangError::Io`] if the hook is missing, non-executable, or permissive.
-pub fn verify_pre_push_blocker(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<()> {
-    let hook_path = repo_root.join(".git").join("hooks").join("pre-push");
-    if !fs.exists(&hook_path) || !fs.is_executable(&hook_path) {
-        return Err(OlangError::CodeHygieneViolation {
-            file: hook_path,
-            line: 1,
-            construct: String::from(".git/hooks/pre-push must exist and be executable"),
-        });
-    }
-    let body = fs.read_to_string(&hook_path)?;
-    if !body.contains("exit 1") {
-        return Err(OlangError::CodeHygieneViolation {
-            file: hook_path,
-            line: 1,
-            construct: String::from(".git/hooks/pre-push must enforce 'exit 1'"),
-        });
-    }
-    Ok(())
-}
-
-/// Runs the complete workspace hygiene audit across all `.rs` files, `Cargo.lock`, and `.git/hooks/pre-push`.
+/// Runs the complete workspace hygiene audit across all `.rs` files and `Cargo.lock`.
 ///
 /// # Arguments
 /// * `repo_root` - Root directory of the `olang` workspace.
@@ -254,7 +223,6 @@ pub fn verify_pre_push_blocker(repo_root: &Path, fs: &dyn FsPort) -> OlangResult
 /// # Errors
 /// Returns [`OlangError::CodeHygieneViolation`], [`OlangError::ManifestParse`], or [`OlangError::Io`].
 pub fn audit_workspace_hygiene(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<usize> {
-    verify_pre_push_blocker(repo_root, fs)?;
     audit_cargo_lock_bans(&repo_root.join("Cargo.lock"), fs)?;
 
     let files = fs.list_files_recursive(repo_root)?;

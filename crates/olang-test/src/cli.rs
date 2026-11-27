@@ -49,7 +49,7 @@ pub enum OlangTestCommand {
         /// Repository root directory.
         repo_root: PathBuf,
     },
-    /// Runs the workspace-wide Rust token hygiene, `Cargo.lock` ban, and `pre-push` auditor.
+    /// Runs the workspace-wide Rust token hygiene and `Cargo.lock` ban auditor.
     HygieneAudit {
         /// Repository root directory.
         repo_root: PathBuf,
@@ -62,6 +62,18 @@ pub enum OlangTestCommand {
     /// Audits an `llvm-cov --json --summary-only` file for 100.00% function/line/branch coverage.
     CoverageAudit {
         /// Path to the `llvm-cov` summary JSON file.
+        summary_json: PathBuf,
+    },
+    /// Computes workspace doc coverage and adds or updates the `% doc coverage` shield in `README.md`.
+    DocShield {
+        /// Repository root directory containing `README.md`.
+        repo_root: PathBuf,
+    },
+    /// Reads `llvm-cov` summary JSON and adds or updates the `% test coverage` shield in `README.md`.
+    TestShield {
+        /// Repository root directory containing `README.md`.
+        repo_root: PathBuf,
+        /// Path to the exported `llvm-cov` summary JSON file.
         summary_json: PathBuf,
     },
     /// Generates `tests/lit.site.cfg.py` with validated `olang` and LLVM 23 `FileCheck` paths.
@@ -290,7 +302,11 @@ fn parse_check_errors(rest: &[String]) -> OlangResult<OlangTestCommand> {
 
     while let Some(arg) = iter.next() {
         if arg == "--mode" {
-            mode = Some(parse_error_mode(take_flag_value("check-errors", "--mode", &mut iter)?)?);
+            mode = Some(parse_error_mode(take_flag_value(
+                "check-errors",
+                "--mode",
+                &mut iter,
+            )?)?);
         } else if arg == "--compiler-bin" {
             compiler_bin = Some(PathBuf::from(take_flag_value(
                 "check-errors",
@@ -343,7 +359,11 @@ fn parse_fc1_single_file(
 
     while let Some(arg) = iter.next() {
         if arg == "--fc1-bin" {
-            fc1_bin = Some(PathBuf::from(take_flag_value(tool, "--fc1-bin", &mut iter)?));
+            fc1_bin = Some(PathBuf::from(take_flag_value(
+                tool,
+                "--fc1-bin",
+                &mut iter,
+            )?));
         } else if !arg.starts_with('-') && source_path.is_none() {
             source_path = Some(PathBuf::from(arg));
         } else {
@@ -513,7 +533,10 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
             let raw = take_flag_value("fuzz-gen", "--out-dir", &mut iter)?;
             out_dir = Some(SandboxDirPath::new(raw)?);
         } else if arg == "--mode" {
-            mode = parse_oracle_mode("fuzz-gen", take_flag_value("fuzz-gen", "--mode", &mut iter)?)?;
+            mode = parse_oracle_mode(
+                "fuzz-gen",
+                take_flag_value("fuzz-gen", "--mode", &mut iter)?,
+            )?;
         } else if arg == "--olang-bin" {
             olang_bin = Some(PathBuf::from(take_flag_value(
                 "fuzz-gen",
@@ -594,11 +617,8 @@ fn parse_aux_subcommand(
         let mut iter = rest.iter();
         while let Some(arg) = iter.next() {
             if arg == "--repo-root" {
-                repo_root = PathBuf::from(take_flag_value(
-                    "configure-lit",
-                    "--repo-root",
-                    &mut iter,
-                )?);
+                repo_root =
+                    PathBuf::from(take_flag_value("configure-lit", "--repo-root", &mut iter)?);
             } else if arg == "--filecheck-bin" {
                 filecheck_bin = Some(PathBuf::from(take_flag_value(
                     "configure-lit",
@@ -636,6 +656,47 @@ fn parse_aux_subcommand(
     Ok(OlangTestCommand::Matrix { repo_root, format })
 }
 
+/// Parses `test-shield` flags (`[--repo-root <dir>] [--summary-json <path>]`).
+///
+/// # Arguments
+/// * `rest` - Tokens following `test-shield`.
+/// * `default_root` - Default repository root path when `--repo-root` is omitted.
+///
+/// # Returns
+/// [`OlangTestCommand::TestShield`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on invalid or incomplete flags.
+fn parse_test_shield(rest: &[String], default_root: &Path) -> OlangResult<OlangTestCommand> {
+    let mut repo_root = default_root.to_path_buf();
+    let mut summary_override: Option<PathBuf> = None;
+    let mut iter = rest.iter();
+
+    while let Some(arg) = iter.next() {
+        if arg == "--repo-root" {
+            repo_root = PathBuf::from(take_flag_value("test-shield", "--repo-root", &mut iter)?);
+        } else if arg == "--summary-json" {
+            summary_override = Some(PathBuf::from(take_flag_value(
+                "test-shield",
+                "--summary-json",
+                &mut iter,
+            )?));
+        } else {
+            return Err(OlangError::CliUsage {
+                tool: "test-shield",
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+
+    let summary_json =
+        summary_override.unwrap_or_else(|| repo_root.join("target").join("llvm-cov-summary.json"));
+    Ok(OlangTestCommand::TestShield {
+        repo_root,
+        summary_json,
+    })
+}
+
 impl OlangTestCommand {
     /// Parses CLI arguments (excluding `argv[0]`) into a strongly typed [`OlangTestCommand`].
     ///
@@ -667,6 +728,10 @@ impl OlangTestCommand {
             "doc-audit" => Ok(Self::DocAudit {
                 repo_root: parse_repo_root_only("doc-audit", rest, default_repo_root)?,
             }),
+            "doc-shield" => Ok(Self::DocShield {
+                repo_root: parse_repo_root_only("doc-shield", rest, default_repo_root)?,
+            }),
+            "test-shield" => parse_test_shield(rest, default_repo_root),
             "coverage-audit" | "configure-lit" | "matrix" => {
                 parse_aux_subcommand(head.as_str(), rest, default_repo_root)
             }

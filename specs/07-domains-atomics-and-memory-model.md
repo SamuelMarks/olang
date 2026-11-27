@@ -16,3 +16,9 @@
 
 1. `Mutex`, `Condition`, `Semaphore.Counting`, and `Semaphore.Binary` provide blocking inter-domain synchronization releasing/reacquiring domain runtime locks cleanly around OS waits.
 2. Function prologues and backward loop edges emit `young_limit` safepoint polls so all active domains reach stop-the-world minor/major GC barriers in bounded time without deadlocking.
+
+## Atomic Record Fields
+
+1. Mutable record fields annotated with `[@atomic]` (`type t = { mutable count : int [@atomic]; name : string }`) compile direct field projections and assignments into sequentially consistent atomic loads and release/seq-cst barriered stores without allocating a separate `Atomic.t` heap block (OCaml 5.4+).
+2. Records containing one or more `[@atomic]` fields always use uniform word representation (`Structured` tag `0`) and are never unboxed as `Double_array_tag` flat float records.
+3. The `[%atomic.loc r.field]` form produces an interior field location `'a Atomic.Loc.t` supporting `Atomic.Loc.get`, `set`, `exchange`, `compare_and_set`, and `fetch_and_add` directly on the interior record slot while preserving generational GC remembered-set invariants.

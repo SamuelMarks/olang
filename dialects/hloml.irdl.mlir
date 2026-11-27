@@ -40,6 +40,8 @@ irdl.dialect @hloml {
   irdl.type @poly_var
   /// Polymorphic mutable OCaml `'a array` type.
   irdl.type @array
+  /// Covariant immutable OCaml 5.4 `+'a iarray` (`'a Iarray.t`) type.
+  irdl.type @iarray
   /// Specialized unboxed flat `floatarray` type.
   irdl.type @float_array
 
@@ -62,8 +64,12 @@ irdl.dialect @hloml {
   irdl.type @domain
   /// Sequentially consistent `'a Atomic.t` mutable cell type.
   irdl.type @atomic
+  /// OCaml 5.4 interior atomic record field reference `'a Atomic.Loc.t` type.
+  irdl.type @atomic_loc
   /// Domain-local storage `'a Domain.DLS.key` handle type.
   irdl.type @dls_key
+  /// Polymorphic or dynamically uniform OCaml value type (`'a` / heterogeneous container slot).
+  irdl.type @val
 
   /// Materializes the OCaml `()` unit constant.
   irdl.operation @const_unit {
@@ -77,6 +83,14 @@ irdl.dialect @hloml {
     %b = irdl.base @hloml::@bool
     irdl.operands(flag: %raw)
     irdl.results(res: %b)
+  }
+
+  /// Materializes an OCaml 8-bit `char` constant from an integer SSA operand.
+  irdl.operation @const_char {
+    %raw = irdl.any
+    %c = irdl.base @hloml::@char
+    irdl.operands(byte_val: %raw)
+    irdl.results(res: %c)
   }
 
   /// Materializes a 63-bit OCaml `int` from an integer SSA operand.
@@ -148,6 +162,100 @@ irdl.dialect @hloml {
     %f = irdl.base @hloml::@float
     irdl.operands(lhs: %f, rhs: %f)
     irdl.results(res: %f)
+  }
+
+  /// Wrapping 63-bit OCaml integer unary negation (`~-`).
+  irdl.operation @int_neg {
+    %i = irdl.base @hloml::@int
+    irdl.operands(operand: %i)
+    irdl.results(res: %i)
+  }
+
+  /// Bitwise 63-bit OCaml integer conjunction (`land`).
+  irdl.operation @int_and {
+    %i = irdl.base @hloml::@int
+    irdl.operands(lhs: %i, rhs: %i)
+    irdl.results(res: %i)
+  }
+
+  /// Bitwise 63-bit OCaml integer inclusive disjunction (`lor`).
+  irdl.operation @int_or {
+    %i = irdl.base @hloml::@int
+    irdl.operands(lhs: %i, rhs: %i)
+    irdl.results(res: %i)
+  }
+
+  /// Bitwise 63-bit OCaml integer exclusive disjunction (`lxor`).
+  irdl.operation @int_xor {
+    %i = irdl.base @hloml::@int
+    irdl.operands(lhs: %i, rhs: %i)
+    irdl.results(res: %i)
+  }
+
+  /// Logical 63-bit OCaml integer left shift (`lsl`).
+  irdl.operation @int_shl {
+    %i = irdl.base @hloml::@int
+    irdl.operands(lhs: %i, shift: %i)
+    irdl.results(res: %i)
+  }
+
+  /// Logical unsigned 63-bit OCaml integer right shift (`lsr`).
+  irdl.operation @int_lshr {
+    %i = irdl.base @hloml::@int
+    irdl.operands(lhs: %i, shift: %i)
+    irdl.results(res: %i)
+  }
+
+  /// Arithmetic sign-extending 63-bit OCaml integer right shift (`asr`).
+  irdl.operation @int_ashr {
+    %i = irdl.base @hloml::@int
+    irdl.operands(lhs: %i, shift: %i)
+    irdl.results(res: %i)
+  }
+
+  /// IEEE-754 OCaml floating-point subtraction (`-.`).
+  irdl.operation @float_sub {
+    %f = irdl.base @hloml::@float
+    irdl.operands(lhs: %f, rhs: %f)
+    irdl.results(res: %f)
+  }
+
+  /// IEEE-754 OCaml floating-point division (`/.`).
+  irdl.operation @float_div {
+    %f = irdl.base @hloml::@float
+    irdl.operands(lhs: %f, rhs: %f)
+    irdl.results(res: %f)
+  }
+
+  /// IEEE-754 OCaml floating-point unary negation (`~-.`).
+  irdl.operation @float_neg {
+    %f = irdl.base @hloml::@float
+    irdl.operands(operand: %f)
+    irdl.results(res: %f)
+  }
+
+  /// Boxes an `i32` scalar into an OCaml `int32` value.
+  irdl.operation @box_int32 {
+    %raw = irdl.any
+    %b32 = irdl.base @hloml::@int32
+    irdl.operands(val: %raw)
+    irdl.results(res: %b32)
+  }
+
+  /// Boxes an `i64` scalar into an OCaml `int64` value.
+  irdl.operation @box_int64 {
+    %raw = irdl.any
+    %b64 = irdl.base @hloml::@int64
+    irdl.operands(val: %raw)
+    irdl.results(res: %b64)
+  }
+
+  /// Boxes a word-sized integer scalar into an OCaml `nativeint` value.
+  irdl.operation @box_nativeint {
+    %raw = irdl.any
+    %bn = irdl.base @hloml::@nativeint
+    irdl.operands(val: %raw)
+    irdl.results(res: %bn)
   }
 
   /// Polymorphic or monomorphic OCaml comparison producing `!hloml.bool`.
@@ -478,5 +586,176 @@ irdl.dialect @hloml {
     %u = irdl.base @hloml::@unit
     irdl.operands(key: %key, value: %val)
     irdl.results(res: %u)
+  }
+
+  /// Constructs an OCaml labeled or unlabeled product tuple from element values.
+  irdl.operation @construct_tuple {
+    %any = irdl.any
+    %tup = irdl.base @hloml::@tuple
+    irdl.operands(items: variadic %any)
+    irdl.results(res: %tup)
+  }
+
+  /// Constructs a mutable OCaml `'a array` literal (`[| ... |]`).
+  irdl.operation @construct_array {
+    %any = irdl.any
+    %arr = irdl.base @hloml::@array
+    irdl.operands(elems: variadic %any)
+    irdl.results(res: %arr)
+  }
+
+  /// Constructs an immutable OCaml 5.4 `+'a iarray` literal (`[|: ... :|]` or type-directed `[| ... |]`).
+  irdl.operation @construct_iarray {
+    %any = irdl.any
+    %iarr = irdl.base @hloml::@iarray
+    irdl.operands(elems: variadic %any)
+    irdl.results(res: %iarr)
+  }
+
+  /// Constructs an unboxed flat `floatarray` from `!hloml.float` elements.
+  irdl.operation @construct_float_array {
+    %f = irdl.base @hloml::@float
+    %farr = irdl.base @hloml::@float_array
+    irdl.operands(elems: variadic %f)
+    irdl.results(res: %farr)
+  }
+
+  /// Returns the element count of an `array`, `iarray`, or `floatarray` as `!hloml.int`.
+  irdl.operation @array_len {
+    %arr = irdl.base @hloml::@array
+    %iarr = irdl.base @hloml::@iarray
+    %farr = irdl.base @hloml::@float_array
+    %seq = irdl.any_of(%arr, %iarr, %farr)
+    %i = irdl.base @hloml::@int
+    irdl.operands(container: %seq)
+    irdl.results(len: %i)
+  }
+
+  /// Reads element `index` from an `array`, `iarray`, or `floatarray` with bounds checking.
+  irdl.operation @array_get {
+    %arr = irdl.base @hloml::@array
+    %iarr = irdl.base @hloml::@iarray
+    %farr = irdl.base @hloml::@float_array
+    %seq = irdl.any_of(%arr, %iarr, %farr)
+    %i = irdl.base @hloml::@int
+    %elem = irdl.any
+    irdl.operands(container: %seq, index: %i)
+    irdl.results(val: %elem)
+  }
+
+  /// Writes `value` into mutable `array` or `floatarray` at `index` with bounds checking.
+  irdl.operation @array_set {
+    %arr = irdl.base @hloml::@array
+    %farr = irdl.base @hloml::@float_array
+    %seq = irdl.any_of(%arr, %farr)
+    %i = irdl.base @hloml::@int
+    %val = irdl.any
+    %u = irdl.base @hloml::@unit
+    irdl.operands(container: %seq, index: %i, value: %val)
+    irdl.results(res: %u)
+  }
+
+  /// Allocates a functional record copy `{ base with ... }` overriding selected slots.
+  irdl.operation @record_with_update {
+    %rec = irdl.base @hloml::@record
+    %any = irdl.any
+    irdl.operands(base: %rec, updates: variadic %any)
+    irdl.results(updated: %rec)
+  }
+
+  /// Computes an OCaml 5.4 interior `'a Atomic.Loc.t` reference to `[@atomic]` field `field_index` (`[%atomic.loc r.f]`).
+  irdl.operation @atomic_field_loc {
+    %rec = irdl.base @hloml::@record
+    %idx = irdl.base @hloml::@int
+    %loc = irdl.base @hloml::@atomic_loc
+    irdl.operands(record: %rec, field_index: %idx)
+    irdl.results(loc: %loc)
+  }
+
+  /// Performs a sequentially consistent load from an interior `'a Atomic.Loc.t` (`Atomic.Loc.get`).
+  irdl.operation @atomic_loc_get {
+    %loc = irdl.base @hloml::@atomic_loc
+    %res = irdl.any
+    irdl.operands(loc: %loc)
+    irdl.results(value: %res)
+  }
+
+  /// Performs a sequentially consistent store into an interior `'a Atomic.Loc.t` (`Atomic.Loc.set`).
+  irdl.operation @atomic_loc_set {
+    %loc = irdl.base @hloml::@atomic_loc
+    %val = irdl.any
+    %u = irdl.base @hloml::@unit
+    irdl.operands(loc: %loc, value: %val)
+    irdl.results(res: %u)
+  }
+
+  /// Atomically swaps the value at an interior `'a Atomic.Loc.t` (`Atomic.Loc.exchange`).
+  irdl.operation @atomic_loc_exchange {
+    %loc = irdl.base @hloml::@atomic_loc
+    %val = irdl.any
+    %prev = irdl.any
+    irdl.operands(loc: %loc, new_val: %val)
+    irdl.results(old_val: %prev)
+  }
+
+  /// Atomically compares and swaps an interior `'a Atomic.Loc.t` (`Atomic.Loc.compare_and_set`).
+  irdl.operation @atomic_loc_cas {
+    %loc = irdl.base @hloml::@atomic_loc
+    %seen = irdl.any
+    %next = irdl.any
+    %b = irdl.base @hloml::@bool
+    irdl.operands(loc: %loc, expected: %seen, desired: %next)
+    irdl.results(succeeded: %b)
+  }
+
+  /// Atomically increments an `int Atomic.Loc.t` interior field (`Atomic.Loc.fetch_and_add`).
+  irdl.operation @atomic_loc_faa {
+    %loc = irdl.base @hloml::@atomic_loc
+    %delta = irdl.base @hloml::@int
+    irdl.operands(loc: %loc, delta: %delta)
+    irdl.results(previous: %delta)
+  }
+
+  /// Maps an immediate scalar (`!hloml.int`, `!hloml.bool`, or `!hloml.char`) to a branch index for CFG `cf.switch` / `cf.cond_br`.
+  irdl.operation @switch_int {
+    %i = irdl.base @hloml::@int
+    %b = irdl.base @hloml::@bool
+    %c = irdl.base @hloml::@char
+    %scrut = irdl.any_of(%i, %b, %c)
+    %idx = irdl.any
+    irdl.operands(scrutinee: %scrut)
+    irdl.results(case_index: %idx)
+  }
+
+  /// Evaluates a protected `body` closure and routes raised OCaml exceptions to `handler` (`try ... with`).
+  irdl.operation @try_region {
+    %cl = irdl.base @hloml::@closure
+    %res = irdl.any
+    irdl.operands(body: %cl, handler: %cl)
+    irdl.results(result: %res)
+  }
+
+  /// Invokes an OCaml `external` C FFI primitive symbol (`{primitive = "...", noalloc = ...}`).
+  irdl.operation @external_call {
+    %any = irdl.any
+    %res = irdl.any
+    irdl.operands(args: variadic %any)
+    irdl.results(result: %res)
+  }
+
+  /// Coerces a monomorphic `!hloml.*` SSA value into uniform polymorphic `!hloml.val`.
+  irdl.operation @box_val {
+    %src = irdl.any
+    %v = irdl.base @hloml::@val
+    irdl.operands(value: %src)
+    irdl.results(boxed: %v)
+  }
+
+  /// Casts a uniform polymorphic `!hloml.val` back to a concrete `!hloml.*` type.
+  irdl.operation @unbox_val {
+    %v = irdl.base @hloml::@val
+    %dst = irdl.any
+    irdl.operands(boxed: %v)
+    irdl.results(value: %dst)
   }
 }

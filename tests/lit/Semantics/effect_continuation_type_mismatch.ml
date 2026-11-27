@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/06-effects-and-fibers.md#deep-and-shallow-handlers
    RUN: %olang_test check-errors --mode oracle %s
+   RUN: %olang_test check-errors --mode fc1 --compiler-bin %olang_fc1 %s
 *)
 
 type _ Effect.t += AskInt : int Effect.t

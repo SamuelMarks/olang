@@ -31,7 +31,15 @@ for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR"):
     if env_val is not None:
         config.environment[env_key] = env_val
 
-config.substitutions.append(("%olang_opt", getattr(config, "olang_opt_bin", "olang-opt")))
-config.substitutions.append(("%olang_fc1", getattr(config, "olang_fc1_bin", "olang-fc1")))
-config.substitutions.append(("%olang_test", getattr(config, "olang_test_bin", "olang-test")))
-config.substitutions.append(("%FileCheck", getattr(config, "filecheck_bin", "FileCheck")))
+config.substitutions.append(
+    ("%olang_opt", getattr(config, "olang_opt_bin", "olang-opt"))
+)
+config.substitutions.append(
+    ("%olang_fc1", getattr(config, "olang_fc1_bin", "olang-fc1"))
+)
+config.substitutions.append(
+    ("%olang_test", getattr(config, "olang_test_bin", "olang-test"))
+)
+config.substitutions.append(
+    ("%FileCheck", getattr(config, "filecheck_bin", "FileCheck"))
+)

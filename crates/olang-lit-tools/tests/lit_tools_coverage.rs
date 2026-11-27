@@ -6,7 +6,9 @@ use std::path::{Path, PathBuf};
 use olang_error::{OlangError, OlangResult};
 use olang_lit_tools::{
     check_cmi::{extract_expected_cmi, run_check_cmi},
-    check_errors::{ErrorDirectiveSuite, OracleExpectation, parse_error_directives, run_check_errors},
+    check_errors::{
+        ErrorDirectiveSuite, OracleExpectation, parse_error_directives, run_check_errors,
+    },
     check_symbols::{parse_symbol_expectations, run_check_symbols},
     comment_lexer::{ExtractedComment, extract_top_level_comments},
     lit_config::{LitSitePaths, write_lit_site_cfg},
@@ -352,7 +354,12 @@ let x = 1",
     )?;
 
     for (path_s, code, stderr_s, should_pass) in [
-        ("/e.ml", 1, "frontend phase 'syntax-only' is not yet implemented", false),
+        (
+            "/e.ml",
+            1,
+            "frontend phase 'syntax-only' is not yet implemented",
+            false,
+        ),
         ("/e.ml", 1, "e.ml:1:1: warning: type mismatch", false),
         ("/e.ml", 1, "e.ml:99:1: error: type mismatch", false),
         ("/e.ml", 1, "e.ml:1:1: error: wrong msg", false),

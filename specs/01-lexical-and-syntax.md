@@ -23,5 +23,20 @@
 
 ## Attributes and Extension Nodes
 
-1. Item, floating, and expression attributes (`[@id payload]`, `[@@id payload]`, `[@@@id payload]`) attach structured metadata such as `[@@unboxed]`, `[@@noalloc]`, and `[@tailcall]` to syntax nodes.
-2. Extension points (`[%id payload]`, `[%%id payload]`) represent syntactic hooks rejected by typing if unexpanded.
+1. Item, floating, and expression attributes (`[@id payload]`, `[@@id payload]`, `[@@@id payload]`) attach structured metadata such as `[@@unboxed]`, `[@@noalloc]`, `[@atomic]`, and `[@tailcall]` to syntax nodes.
+2. Extension points (`[%id payload]`, `[%%id payload]`) represent syntactic hooks such as `[%atomic.loc r.field]` or macro hooks rejected by typing if unexpanded.
+
+## UTF-8 Source and Unicode Identifiers
+
+1. Source `.ml` and `.mli` files MUST be valid UTF-8 sequences; malformed UTF-8 byte sequences are rejected during preprocessing/lexing (OCaml 5.3+).
+2. Beyond ASCII `[a-z_]`, value, type, label, and method identifiers may begin with valid Unicode lowercase letters and pedagogical mathematical/Greek identifier characters, followed by Unicode alphanumeric characters, subscript digits, `_`, or `'`; uppercase module and variant constructor initials remain ASCII `[A-Z]`.
+3. The identifier `effect` is reserved as a keyword introducing deep effect-handler clauses within `match ... with | effect ...` expressions (OCaml 5.3+).
+
+## Labeled Tuples
+
+1. Tuple expressions and patterns allow optional `~label:` prefixes and `~label` punning on individual components (`(~x:10, ~y:20)`, `(~x, 0, ~y)`), while tuple type expressions annotate labeled slots as `label:ty` (`x:int * int * y:string`) (OCaml 5.4+).
+2. Labeled tuple patterns support closed matching (`(~x, ~y)`) as well as open partial/reordered matching (`(~y, ..)`) when contextually disambiguated by a known tuple type.
+
+## Generalized Local Definitions
+
+1. Local `let ... in` bindings generalize structure-level declarations into expression position, supporting `let type t = ... in e`, `let nonrec type t = ... in e`, `let module M = ... in e`, `let module type S = ... in e`, `let class c = ... in e`, `let class type ct = ... in e`, `let exception E ... in e`, and `let open M in e` (OCaml 5.5+).

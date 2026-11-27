@@ -7,6 +7,7 @@ yanked = "deny"
 
 [licenses]
 version = 2
+unused-allowed-license = "allow"
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
@@ -23,9 +24,18 @@ allow = [
 ]
 confidence-threshold = 0.8
 
+[[licenses.clarify]]
+crate = "mlir-sys"
+expression = "MIT"
+license-files = [{ path = "LICENSE", hash = 0xbd0eed23 }]
+
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
+skip = [
+    { crate = "convert_case@0.10.0", reason = "Transitive proc-macro dependency of derive_more-impl alongside melior-macro's 0.12" },
+    { crate = "syn@2.0.119", reason = "AST parser v2 alongside proc-macro syn v3 in serde_derive and melior-macro" },
+]
 deny = [
     { name = "anyhow", reason = "Use the unified OlangError enum in olang-error with derive_more" },
     { name = "eyre", reason = "Use the unified OlangError enum in olang-error with derive_more" },

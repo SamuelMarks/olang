@@ -1,0 +1,74 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# PyPI `pre-commit` configuration for the olang clean-room OCaml 5.x LLVM/MLIR workspace.
+# Install locally via: `pre-commit install`.
+
+default_install_hook_types: [pre-commit]
+default_stages: [pre-commit]
+fail_fast: false
+
+repos:
+  - repo: local
+    hooks:
+      - id: cargo-fmt-fix
+        name: Auto-format Rust code (cargo fmt)
+        entry: cargo fmt --all
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-fmt-check
+        name: Recheck Rust code formatting (cargo fmt --check)
+        entry: cargo fmt --all -- --check
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-build
+        name: Build workspace crates, CLI binaries, and test targets
+        entry: cargo build --workspace --all-targets --quiet
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-lint
+        name: Lint workspace (clippy, rustdoc, SPDX, doc-audit, hygiene-audit)
+        entry: >-
+          bash -c 'set -euo pipefail &&
+          cargo clippy --workspace --all-targets --quiet -- -D warnings &&
+          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet &&
+          cargo run --quiet -p olang-test -- spdx-audit &&
+          cargo run --quiet -p olang-test -- doc-audit &&
+          cargo run --quiet -p olang-test -- hygiene-audit'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: cargo-test
+        name: Run workspace tests and verify 100% branch coverage
+        entry: >-
+          bash -c 'set -euo pipefail &&
+          cargo test --workspace --quiet &&
+          CARGO_TARGET_DIR=target cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path target/llvm-cov-summary.json &&
+          cargo run --quiet -p olang-test -- coverage-audit --summary-json target/llvm-cov-summary.json'
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: readme-doc-coverage-shield
+        name: Add/update '% doc coverage' shield in README.md
+        entry: cargo run --quiet -p olang-test -- doc-shield
+        language: system
+        pass_filenames: false
+        always_run: true
+
+      - id: readme-test-coverage-shield
+        name: Add/update '% test coverage' shield in README.md
+        entry: >-
+          bash -c 'set -euo pipefail &&
+          if [ ! -f target/llvm-cov-summary.json ]; then
+            CARGO_TARGET_DIR=target cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path target/llvm-cov-summary.json;
+          fi &&
+          cargo run --quiet -p olang-test -- test-shield --summary-json target/llvm-cov-summary.json'
+        language: system
+        pass_filenames: false
+        always_run: true

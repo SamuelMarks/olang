@@ -57,7 +57,10 @@ pub fn write_lit_site_cfg(
 
     let main_cfg = paths.repo_root.join("tests").join("lit.cfg.py");
     let mut py = String::new();
-    let _ = writeln!(py, "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception");
+    let _ = writeln!(
+        py,
+        "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"
+    );
     let _ = writeln!(py, r#""""Generated lit site configuration for olang.""""#);
     let _ = writeln!(
         py,

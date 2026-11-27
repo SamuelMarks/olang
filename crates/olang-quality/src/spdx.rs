@@ -73,6 +73,7 @@ fn verify_spdx_header(path: &Path, content: &str) -> OlangResult<()> {
                 .trim()
                 .trim_end_matches("-->")
                 .trim_end_matches("*)")
+                .trim_end_matches("*/")
                 .trim();
             if cleaned == "Apache-2.0 WITH LLVM-exception" {
                 found_required = true;
@@ -110,7 +111,8 @@ fn verify_test_spec_citation(
     fs: &dyn FsPort,
 ) -> OlangResult<()> {
     let rel_str = rel_path.to_string_lossy();
-    let is_test_tree = rel_str.starts_with("tests/lit/") || rel_str.starts_with("tests/conformance/");
+    let is_test_tree =
+        rel_str.starts_with("tests/lit/") || rel_str.starts_with("tests/conformance/");
     let is_test_ext = matches!(
         rel_path.extension().and_then(|e| e.to_str()),
         Some("ml" | "mli" | "mlir")
@@ -133,7 +135,9 @@ fn verify_test_spec_citation(
         })
         .ok_or_else(|| OlangError::ProvenanceViolation {
             path: full_path.clone(),
-            reason: String::from("missing 'SPEC: specs/<doc>.md#<anchor>' citation in first 10 lines"),
+            reason: String::from(
+                "missing 'SPEC: specs/<doc>.md#<anchor>' citation in first 10 lines",
+            ),
         })?;
 
     let citation =

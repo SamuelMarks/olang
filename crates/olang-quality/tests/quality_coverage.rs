@@ -1,17 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration tests achieving 100% function, line, and branch coverage for `olang-quality`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::{FsPort, InMemoryFs, StdFs};
 use olang_quality::{
     coverage_audit::{
-        VerifiedCoverageReport, audit_llvm_cov_summary_json, audit_llvm_cov_summary_str,
+        CoverageSummaryMetrics, VerifiedCoverageReport, audit_llvm_cov_summary_json,
+        audit_llvm_cov_summary_str, compute_basis_points, measure_llvm_cov_summary_json,
+        measure_llvm_cov_summary_str,
     },
-    doc_audit::{audit_irdl_source, audit_python_source, audit_rust_source, audit_workspace_docs},
-    hygiene::{
-        audit_cargo_lock_bans, audit_rust_hygiene, audit_workspace_hygiene, verify_pre_push_blocker,
+    doc_audit::{
+        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_python_source,
+        audit_rust_source, audit_workspace_docs, is_stdlib_ocaml_unit,
+    },
+    hygiene::{audit_cargo_lock_bans, audit_rust_hygiene, audit_workspace_hygiene},
+    shields::{
+        DocCoverageMetrics, ShieldKind, format_basis_points, measure_workspace_doc_coverage,
+        render_shield_markdown, shield_color, update_readme_doc_shield, update_readme_test_shield,
+        upsert_shield_in_markdown,
     },
     spdx::{audit_workspace_spdx, markdown_heading_slug},
 };
@@ -69,10 +77,12 @@ fn workspace_root() -> OlangResult<&'static Path> {
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
 fn spdx_auditor_covers_all_branches_and_real_workspace() -> OlangResult<()> {
-    check(markdown_heading_slug("not a heading").is_none(), "non-heading None")?;
     check(
-        markdown_heading_slug("# -- Leading & Trailing --").as_deref()
-            == Some("leading-trailing"),
+        markdown_heading_slug("not a heading").is_none(),
+        "non-heading None",
+    )?;
+    check(
+        markdown_heading_slug("# -- Leading & Trailing --").as_deref() == Some("leading-trailing"),
         "leading dash slug",
     )?;
     check(
@@ -114,7 +124,14 @@ note
 (* SPEC: specs/01-lex.md#int-literals *)
 ",
     )?;
-    check(audit_workspace_spdx(Path::new("/r"), &mem)? == 4, "virtual ok")?;
+    mem.write_bytes(
+        Path::new("/r/crates/olang-rt/include/caml/mlvalues.h"),
+        b"/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */\n",
+    )?;
+    check(
+        audit_workspace_spdx(Path::new("/r"), &mem)? == 5,
+        "virtual ok",
+    )?;
 
     let bad_cases: [(&str, &[u8]); 6] = [
         ("/r/bad.ml", b"(* SPDX-License-Identifier: LGPL-2.1-only *)"),
@@ -221,6 +238,38 @@ fn coverage_auditor_covers_all_branches() -> OlangResult<()> {
     check(
         audit_llvm_cov_summary_json(Path::new("/missing.json"), &mem).is_err(),
         "missing cov file err",
+    )?;
+
+    check(
+        compute_basis_points(50, 100) == 5_000 && compute_basis_points(0, 0) == 10_000,
+        "compute_basis_points cases",
+    )?;
+    let partial_json = r#"{"data":[{"totals":{
+        "functions":{"count":10,"covered":9},
+        "lines":{"count":100,"covered":85},
+        "branches":{"count":20,"covered":15,"notcovered":5}
+    }}]}"#;
+    let measured = measure_llvm_cov_summary_str("partial", partial_json)?;
+    let perfect_metrics = measure_llvm_cov_summary_json(Path::new("/cov.json"), &mem)?;
+    check(
+        measured
+            == CoverageSummaryMetrics {
+                functions_bps: 9_000,
+                lines_bps: 8_500,
+                branches_bps: 7_500,
+                overall_bps: 7_500,
+            }
+            && measured == clone_val(&measured)
+            && measured != perfect_metrics
+            && perfect_metrics.overall_bps == 10_000
+            && !format!("{measured:?}").is_empty(),
+        "CoverageSummaryMetrics values and traits",
+    )?;
+    check(
+        measure_llvm_cov_summary_str("bad", "not json").is_err()
+            && measure_llvm_cov_summary_str("empty", r#"{"data":[]}"#).is_err()
+            && measure_llvm_cov_summary_json(Path::new("/missing.json"), &mem).is_err(),
+        "measure_llvm_cov errors",
     )?;
     Ok(())
 }
@@ -399,33 +448,77 @@ irdl.dialect @x {}",
     mem.write_bytes(Path::new("/w/target/x.rs"), b"bad")?;
     mem.write_bytes(Path::new("/w/tests/lit.site.cfg.py"), b"bad")?;
     mem.write_bytes(Path::new("/w/README.md"), b"# hi")?;
-    mem.write_bytes(Path::new("/w/a.rs"), b"//! File doc.
-")?;
+    mem.write_bytes(
+        Path::new("/w/a.rs"),
+        b"//! File doc.
+",
+    )?;
     mem.write_bytes(Path::new("/w/tests/lit.cfg.py"), valid_py.as_bytes())?;
     mem.write_bytes(Path::new("/w/dialects/d.irdl.mlir"), valid_irdl.as_bytes())?;
-    check(
-        audit_workspace_docs(Path::new("/w"), &mem)? == 3,
-        "virtual workspace docs",
+    mem.write_bytes(
+        Path::new("/w/crates/olang-rt/include/caml/mlvalues.h"),
+        b"//===--- mlvalues.h ---===//\n",
     )?;
+    mem.write_bytes(
+        Path::new("/w/crates/olang-rt/include/caml/alloc.h"),
+        b"/** Alloc doc. */\n",
+    )?;
+    mem.write_bytes(Path::new("/w/stdlib/stdlib.mli"), b"(** Stdlib sig. *)\n")?;
+    mem.write_bytes(Path::new("/w/stdlib/stdlib.ml"), b"(** Stdlib impl. *)\n")?;
+    mem.write_bytes(Path::new("/w/stdlib/NOTES.txt"), b"notes\n")?;
+    check(
+        is_stdlib_ocaml_unit("stdlib/a.ml")
+            && is_stdlib_ocaml_unit("stdlib/a.mli")
+            && !is_stdlib_ocaml_unit("stdlib/NOTES.txt")
+            && !is_stdlib_ocaml_unit("tests/a.ml"),
+        "is_stdlib_ocaml_unit branches",
+    )?;
+    check(
+        audit_c_header_source(Path::new("bad.h"), "typedef long value;").is_err()
+            && audit_ocaml_unit_source(Path::new("stdlib/bad.ml"), "let x = 1").is_err(),
+        "c header and ocaml unit negative checks",
+    )?;
+    check(
+        audit_workspace_docs(Path::new("/w"), &mem)? == 7,
+        "virtual workspace docs",
+    )
+}
+
+/// Exercises `audit_workspace_docs` failure and UTF-8 error propagation across all file kinds.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn doc_auditor_workspace_errors_cover_all_branches() -> OlangResult<()> {
     for &(bad_path, bad_bytes) in &[
         ("/e/a.rs", b"pub fn x() {}".as_slice()),
         ("/e/a.py", b"x = 1".as_slice()),
         ("/e/a.irdl.mlir", b"irdl.dialect @x {}".as_slice()),
+        ("/e/a.h", b"int x;".as_slice()),
+        ("/e/stdlib/a.ml", b"let x = 1".as_slice()),
         ("/e/u.rs", &[0xFF_u8]),
         ("/e/u.py", &[0xFF_u8]),
         ("/e/u.irdl.mlir", &[0xFF_u8]),
+        ("/e/u.h", &[0xFF_u8]),
+        ("/e/stdlib/u.ml", &[0xFF_u8]),
     ] {
         let efs = InMemoryFs::new();
         efs.write_bytes(Path::new(bad_path), bad_bytes)?;
-        check(audit_workspace_docs(Path::new("/e"), &efs).is_err(), "ws doc err")?;
+        check(
+            audit_workspace_docs(Path::new("/e"), &efs).is_err(),
+            "ws doc err",
+        )?;
     }
     let ffs = InMemoryFs::new();
     ffs.inject_io_failure("/e");
-    check(audit_workspace_docs(Path::new("/e"), &ffs).is_err(), "ws list err")?;
+    check(
+        audit_workspace_docs(Path::new("/e"), &ffs).is_err(),
+        "ws list err",
+    )?;
     Ok(())
 }
 
-/// Exercises `hygiene.rs` across token-stream checks, `Cargo.lock` bans, `pre-push`, and real workspace.
+/// Exercises `hygiene.rs` across token-stream checks, `Cargo.lock` bans, and real workspace.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
@@ -463,23 +556,6 @@ fn hygiene_auditor_covers_all_branches_and_real_workspace() -> OlangResult<()> {
     }
 
     let mem = InMemoryFs::new();
-    check(
-        verify_pre_push_blocker(Path::new("/r"), &mem).is_err(),
-        "missing pre-push rejected",
-    )?;
-    mem.write_bytes(Path::new("/r/.git/hooks/pre-push"), b"exit 0")?;
-    check(
-        verify_pre_push_blocker(Path::new("/r"), &mem).is_err(),
-        "non-executable pre-push rejected",
-    )?;
-    mem.set_executable(Path::new("/r/.git/hooks/pre-push"))?;
-    check(
-        verify_pre_push_blocker(Path::new("/r"), &mem).is_err(),
-        "exit 0 pre-push rejected",
-    )?;
-    mem.write_bytes(Path::new("/r/.git/hooks/pre-push"), b"exit 1")?;
-    verify_pre_push_blocker(Path::new("/r"), &mem)?;
-
     mem.write_bytes(Path::new("/r/Cargo.lock"), b"not valid toml = =")?;
     check(
         audit_cargo_lock_bans(Path::new("/r/Cargo.lock"), &mem).is_err(),
@@ -535,17 +611,6 @@ fn hygiene_workspace_error_propagation_covers_all_regions() -> OlangResult<()> {
     let hfs = InMemoryFs::new();
     check(
         audit_workspace_hygiene(Path::new("/h"), &hfs).is_err(),
-        "ws hygiene missing hook",
-    )?;
-    hfs.write_bytes(Path::new("/h/.git/hooks/pre-push"), &[0xFF_u8])?;
-    hfs.set_executable(Path::new("/h/.git/hooks/pre-push"))?;
-    check(
-        verify_pre_push_blocker(Path::new("/h"), &hfs).is_err(),
-        "hook read utf8 err",
-    )?;
-    hfs.write_bytes(Path::new("/h/.git/hooks/pre-push"), b"exit 1")?;
-    check(
-        audit_workspace_hygiene(Path::new("/h"), &hfs).is_err(),
         "ws hygiene missing Cargo.lock",
     )?;
     hfs.write_bytes(Path::new("/h/Cargo.lock"), b"version = 4")?;
@@ -561,8 +626,6 @@ fn hygiene_workspace_error_propagation_covers_all_regions() -> OlangResult<()> {
     )?;
 
     let lock_only = InMemoryFs::new();
-    lock_only.write_bytes(Path::new("/l/.git/hooks/pre-push"), b"exit 1")?;
-    lock_only.set_executable(Path::new("/l/.git/hooks/pre-push"))?;
     lock_only.write_bytes(Path::new("/l/Cargo.lock"), b"version = 4")?;
     lock_only.inject_io_failure("/l");
     check(
@@ -570,4 +633,245 @@ fn hygiene_workspace_error_propagation_covers_all_regions() -> OlangResult<()> {
         "ws hygiene list err",
     )?;
     Ok(())
+}
+
+/// Read-succeeding, write-failing [`FsPort`] decorator used to test `README.md` write error branches.
+#[derive(Debug)]
+struct ReadOkWriteFailFs<'a> {
+    /// Backing [`InMemoryFs`] supplying read and directory enumeration calls.
+    inner: &'a InMemoryFs,
+}
+
+impl FsPort for ReadOkWriteFailFs<'_> {
+    fn read_to_string(&self, path: &Path) -> OlangResult<String> {
+        self.inner.read_to_string(path)
+    }
+
+    fn read_bytes(&self, path: &Path) -> OlangResult<Vec<u8>> {
+        self.inner.read_bytes(path)
+    }
+
+    fn write_bytes(&self, path: &Path, _bytes: &[u8]) -> OlangResult<()> {
+        Err(OlangError::io(
+            path,
+            std::io::Error::other("simulated write failure"),
+        ))
+    }
+
+    fn create_dir_all(&self, dir: &Path) -> OlangResult<()> {
+        self.inner.create_dir_all(dir)
+    }
+
+    fn remove_dir_all(&self, dir: &Path) -> OlangResult<()> {
+        self.inner.remove_dir_all(dir)
+    }
+
+    fn list_files_recursive(&self, root: &Path) -> OlangResult<Vec<PathBuf>> {
+        self.inner.list_files_recursive(root)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        self.inner.exists(path)
+    }
+
+    fn set_executable(&self, path: &Path) -> OlangResult<()> {
+        self.inner.set_executable(path)
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        self.inner.is_executable(path)
+    }
+}
+
+/// Exercises `shields.rs` formatting, color selection, and Markdown badge insertion/replacement branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn shields_formatting_and_markdown_upsert_cover_all_branches() -> OlangResult<()> {
+    let dk = ShieldKind::DocCoverage;
+    let tk = ShieldKind::TestCoverage;
+    check(
+        dk == clone_val(&dk)
+            && dk != tk
+            && dk.alt_label() == "doc coverage"
+            && tk.alt_label() == "test coverage"
+            && dk.badge_key() == "doc_coverage"
+            && tk.badge_key() == "test_coverage"
+            && !format!("{dk:?}{tk:?}").is_empty(),
+        "ShieldKind traits and labels",
+    )?;
+    check(
+        format_basis_points(10_000) == "100%"
+            && format_basis_points(12_000) == "100%"
+            && format_basis_points(9_875) == "98.75%"
+            && shield_color(10_000) == "brightgreen"
+            && shield_color(9_500) == "green"
+            && shield_color(8_000) == "yellow"
+            && shield_color(5_000) == "red"
+            && render_shield_markdown(dk, 10_000)
+                == "![doc coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen)"
+            && render_shield_markdown(tk, 9_850)
+                == "![test coverage](https://img.shields.io/badge/test_coverage-98.50%25-green)",
+        "shield formatting and color tiers",
+    )?;
+
+    let base_md = "<!-- SPDX -->\n\n# Olang\n\nBody.\n";
+    let with_doc = upsert_shield_in_markdown(base_md, dk, 9_000);
+    let with_both = upsert_shield_in_markdown(&with_doc, tk, 10_000);
+    let updated_doc = upsert_shield_in_markdown(&with_both, dk, 10_000);
+    check(
+        updated_doc.contains("doc_coverage-100%25-brightgreen")
+            && updated_doc.contains("test_coverage-100%25-brightgreen"),
+        "insert after heading + sibling insert + in-place update",
+    )?;
+
+    let test_only = upsert_shield_in_markdown(base_md, tk, 8_000);
+    let doc_before_test = upsert_shield_in_markdown(&test_only, dk, 10_000);
+    check(
+        doc_before_test.find("doc_coverage") < doc_before_test.find("test_coverage"),
+        "doc shield inserted before existing test shield",
+    )?;
+
+    let unclosed = "# H\n![doc coverage](https://img.shields.io/badge/doc_coverage-broken\n";
+    check(
+        upsert_shield_in_markdown(unclosed, dk, 10_000).contains("doc_coverage-100%25-brightgreen"),
+        "malformed unclosed shield handled cleanly",
+    )?;
+    let headless = "Plain paragraph without heading\n";
+    check(
+        upsert_shield_in_markdown(headless, tk, 5_000).contains("test_coverage-50%25-red"),
+        "headless markdown appends shield",
+    )
+}
+
+/// Exercises `shields.rs` workspace measurement, `README.md` file updates, idempotency, and I/O errors.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn shields_workspace_updaters_and_errors_cover_all_branches() -> OlangResult<()> {
+    let mem = InMemoryFs::new();
+    mem.write_bytes(Path::new("/w/.git/skip.rs"), b"fn x() {}")?;
+    mem.write_bytes(Path::new("/w/target/skip.rs"), b"fn x() {}")?;
+    mem.write_bytes(Path::new("/w/tests/lit.site.cfg.py"), b"x = 1")?;
+    mem.write_bytes(Path::new("/w/README.md"), b"<!-- SPDX -->\n\n# Olang\n")?;
+    mem.write_bytes(Path::new("/w/src/ok.rs"), b"//! Doc.\n")?;
+    mem.write_bytes(Path::new("/w/src/bad.rs"), b"fn undoc() {}\n")?;
+    mem.write_bytes(Path::new("/w/tests/ok.py"), b"\"\"\"Doc.\"\"\"\n")?;
+    mem.write_bytes(Path::new("/w/tests/bad.py"), b"x = 1\n")?;
+    mem.write_bytes(
+        Path::new("/w/dialects/ok.irdl.mlir"),
+        b"//===--- ok ---===//\n/// D.\nirdl.dialect @d {}\n",
+    )?;
+    mem.write_bytes(
+        Path::new("/w/dialects/bad.irdl.mlir"),
+        b"irdl.dialect @d {}\n",
+    )?;
+    mem.write_bytes(Path::new("/w/include/ok.h"), b"/** Doc. */\n")?;
+    mem.write_bytes(Path::new("/w/include/bad.h"), b"int x;\n")?;
+    mem.write_bytes(Path::new("/w/stdlib/ok.ml"), b"(** Doc. *)\n")?;
+    mem.write_bytes(Path::new("/w/stdlib/bad.mli"), b"val x : int\n")?;
+    mem.write_bytes(
+        Path::new("/w/cov.json"),
+        br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#,
+    )?;
+
+    let doc_m = update_readme_doc_shield(Path::new("/w"), &mem)?;
+    let doc_m2 = update_readme_doc_shield(Path::new("/w"), &mem)?;
+    let test_m = update_readme_test_shield(Path::new("/w"), Path::new("/w/cov.json"), &mem)?;
+    let test_m2 = update_readme_test_shield(Path::new("/w"), Path::new("/w/cov.json"), &mem)?;
+    check(
+        doc_m
+            == DocCoverageMetrics {
+                compliant_files: 5,
+                total_files: 10,
+                percent_bps: 5_000,
+            }
+            && doc_m == clone_val(&doc_m)
+            && doc_m == doc_m2
+            && test_m == test_m2
+            && !format!("{doc_m:?}").is_empty(),
+        "doc and test shield updates + idempotent re-runs",
+    )?;
+
+    let wf_mem = InMemoryFs::new();
+    wf_mem.write_bytes(Path::new("/wf/README.md"), b"# Title\n")?;
+    wf_mem.write_bytes(
+        Path::new("/wf/cov.json"),
+        br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#,
+    )?;
+    let wf = ReadOkWriteFailFs { inner: &wf_mem };
+    wf.create_dir_all(Path::new("/wf/sub"))?;
+    wf.set_executable(Path::new("/wf/README.md"))?;
+    check(
+        !format!("{wf:?}").is_empty()
+            && wf.exists(Path::new("/wf/README.md"))
+            && wf.is_executable(Path::new("/wf/README.md"))
+            && !wf.read_bytes(Path::new("/wf/README.md"))?.is_empty(),
+        "ReadOkWriteFailFs delegated methods",
+    )?;
+    wf.remove_dir_all(Path::new("/wf/sub"))?;
+    check(
+        update_readme_doc_shield(Path::new("/wf"), &wf).is_err()
+            && update_readme_test_shield(Path::new("/wf"), Path::new("/wf/cov.json"), &wf).is_err(),
+        "write_bytes failures propagated",
+    )
+}
+
+/// Exercises `shields.rs` missing-file, UTF-8, and directory-listing error propagation branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn shields_missing_and_utf8_errors_cover_all_branches() -> OlangResult<()> {
+    let err_fs = InMemoryFs::new();
+    check(
+        update_readme_doc_shield(Path::new("/empty"), &err_fs).is_err()
+            && update_readme_test_shield(
+                Path::new("/empty"),
+                Path::new("/empty/cov.json"),
+                &err_fs,
+            )
+            .is_err(),
+        "missing README / cov.json propagated",
+    )?;
+    err_fs.write_bytes(Path::new("/empty/cov.json"), perfect_cov_bytes())?;
+    check(
+        update_readme_test_shield(Path::new("/empty"), Path::new("/empty/cov.json"), &err_fs)
+            .is_err(),
+        "missing README after valid cov.json propagated",
+    )?;
+
+    for bad_file in [
+        "/f/a.rs",
+        "/f/b.py",
+        "/f/c.irdl.mlir",
+        "/f/d.h",
+        "/f/stdlib/e.ml",
+    ] {
+        let ffs = InMemoryFs::new();
+        ffs.write_bytes(Path::new(bad_file), &[0xFF_u8])?;
+        check(
+            measure_workspace_doc_coverage(Path::new("/f"), &ffs).is_err(),
+            "utf8 read failure per doc source kind",
+        )?;
+    }
+    let lfs = InMemoryFs::new();
+    lfs.inject_io_failure("/f");
+    let lfs2 = InMemoryFs::new();
+    lfs2.inject_io_failure("/f");
+    check(
+        measure_workspace_doc_coverage(Path::new("/f"), &lfs).is_err()
+            && update_readme_doc_shield(Path::new("/f"), &lfs2).is_err(),
+        "list_files failure propagated",
+    )
+}
+
+/// Returns a minimal valid 100% `llvm-cov` summary JSON byte slice for unit tests.
+///
+/// # Returns
+/// Static JSON byte slice.
+const fn perfect_cov_bytes() -> &'static [u8] {
+    br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#
 }

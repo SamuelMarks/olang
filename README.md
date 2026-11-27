@@ -2,6 +2,9 @@
 
 # `olang` — Clean-Room OCaml 5.x Frontend for LLVM & MLIR
 
+![doc coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen)
+![test coverage](https://img.shields.io/badge/test_coverage-100%25-brightgreen)
+
 **`olang`** is a clean-room **OCaml 5.x** compiler frontend, multi-level MLIR dialect suite, and differential verification harness written in **Rust** atop **LLVM / MLIR 23** (`melior` + `mlir-sys`). Modeled directly on the architecture and testing discipline of **[LLVM Flang](https://flang.llvm.org/)** (`flang -fc1`, `HLFIR` → `FIR`, `fir-opt`, `llvm-lit`, and `FileCheck`), `olang` brings OCaml 5—including **algebraic effect handlers**, **multicore domains**, **GADTs**, **row-polymorphic variants and objects**, **applicative/generative functors**, and **generational GC / C FFI semantics**—into the LLVM ecosystem under the **`Apache-2.0 WITH LLVM-exception`** license.
 
 | Property | Details |
@@ -250,6 +253,7 @@ module {
 ```text
 olang/
 ├── .cargo/config.toml         # Default LLVM/MLIR 23 prefix configuration
+├── .pre-commit-config.yaml    # PyPI pre-commit hooks (fmt, build, lint, test, README shields)
 ├── Cargo.toml                 # 12-crate workspace manifest & strict rustc/rustdoc/clippy lints
 ├── LICENSE                    # Full Apache License 2.0 with LLVM Exceptions text
 ├── README.md                  # Project documentation
@@ -388,9 +392,11 @@ cargo run -p olang-fc1 -- -emit-llvm-dialect path/to/unit.ml
 | `fuzz-gen` | `olang-test fuzz-gen --seed <u64> --count <usize> --out-dir <dir> [--mode <calibrate\|compare>] [--olang-bin <bin>]`<br>Synthesize `count` deterministic OCaml 5 programs and validate them through `olang-oracle` |
 | `matrix` | `olang-test matrix [--repo-root <dir>] [--format <markdown\|json>]`<br>Compute per-suite SPDX/SPEC compliance, oracle calibration, `olang` pass, and `XFAIL` counts |
 | `spdx-audit` | `olang-test spdx-audit [--repo-root <dir>]`<br>Verify `Apache-2.0 WITH LLVM-exception` headers on all tracked files and `SPEC:` anchors on tests |
-| `hygiene-audit` | `olang-test hygiene-audit [--repo-root <dir>]`<br>Audit Rust token streams for banned constructs, `Cargo.lock` crate bans, and `pre-push` safety |
+| `hygiene-audit` | `olang-test hygiene-audit [--repo-root <dir>]`<br>Audit Rust token streams for banned constructs and `Cargo.lock` crate bans |
 | `doc-audit` | `olang-test doc-audit [--repo-root <dir>]`<br>Enforce 100% item, argument, return, and error documentation across Rust, Python, and IRDL files |
 | `coverage-audit` | `olang-test coverage-audit --summary-json <path>`<br>Verify `100.00%` (`10,000` bps) function, line, and branch coverage from `llvm-cov` JSON |
+| `doc-shield` | `olang-test doc-shield [--repo-root <dir>]`<br>Compute workspace documentation coverage and add/update the `% doc coverage` shield in `README.md` |
+| `test-shield` | `olang-test test-shield [--repo-root <dir>] [--summary-json <path>]`<br>Read `llvm-cov` JSON and add/update the `% test coverage` shield in `README.md` |
 
 ---
 
@@ -411,17 +417,15 @@ cargo run -p olang-test -- configure-lit
 lit -v tests/lit.site.cfg.py
 ```
 
-Modeled directly on `llvm-project/flang/test/` and `llvm-test-suite/Fortran`, the test hierarchy spans 62 first-party SPDX- and `SPEC:`-verified tests across 12 suites:
+Modeled directly on `llvm-project/flang/test/` and `llvm-test-suite/Fortran`, the test hierarchy spans 122 first-party SPDX- and `SPEC:`-verified tests across 21 suites:
 
 - **MLIR Dialect Roundtrip & Negative Verification Suites** (`14/14 PASS` via `olang-opt` + `FileCheck`):
   - **`tests/lit/HLOML/`**: `primitives_and_arith.mlir`, `adt_and_records.mlir`, `closures_and_currying.mlir`, `poly_variants_and_objects.mlir`, `modules_and_functors.mlir`, `effects_deep_and_shallow.mlir`, `domains_and_atomics.mlir`, and `invalid_ops_diagnostics.mlir`.
   - **`tests/lit/OML/`**: `tagged_immediates_and_headers.mlir`, `minor_heap_and_write_barrier.mlir`, `unboxed_float_arrays.mlir`, `fiber_stack_switching.mlir`, `atomics_and_c_ffi.mlir`, and `invalid_oml_diagnostics.mlir`.
 - **Frontend Phase & Semantic LIT Suites** (calibrated against `ocamlc.opt` / `ocamlopt.opt` and staged with `XFAIL` markers for incremental `olang-fc1` bring-up):
   - **`tests/lit/Driver/`**, **`tests/lit/Lexer/`**, **`tests/lit/Parser/`**, **`tests/lit/Semantics/`** (value restriction, GADT existential escape, closed polymorphic variants, object row unification, functor generativity, effect continuation types, symbol dumps, `.ocmi` roundtrips), **`tests/lit/Evaluate/`**, **`tests/lit/Lower/`**, and **`tests/lit/Runtime/`**.
-- **End-to-End Differential Conformance Suites** (`30/30` calibrated against `ocamlc.opt` vs. `ocamlopt.opt` via `olang-test diff-oracle`):
-  - **`tests/conformance/01_primitives_and_literals/`** (63-bit extremes/shifts/div/rem, IEEE-754 special values & hex floats, boxed integers, raw quoted strings, physical vs. structural equality)
-  - **`tests/conformance/02_algebraic_types_and_patterns/`**
-  - **`tests/conformance/03_functions_closures_and_recursion/`**
+- **End-to-End Differential Conformance Suites** (`90/90` across all 12 OCaml 5.x domains calibrated against `ocamlc.opt` vs. `ocamlopt.opt` via `olang-test diff-oracle`):
+  - **`tests/conformance/01_primitives_and_literals/`** through **`tests/conformance/12_stdlib_lazy_weak_ephemeron_ffi/`** (63-bit immediates, IEEE-754 floats, ADTs & Maranget pattern matrices, closures/TCO, GADTs, polymorphic variants, exceptions, generational write barriers, flat float arrays & Bigarray, applicative/generative/recursive/first-class modules, objects & diamond inheritance, deep/shallow algebraic effect handlers & fibers, multicore domains/atomics/DLS, and `Lazy`/`Weak`/`Ephemeron`/C FFI).
 
 Inspect the live compiler bring-up readiness dashboard at any time with `olang-test matrix`:
 
@@ -431,6 +435,15 @@ Inspect the live compiler bring-up readiness dashboard at any time with `olang-t
 | conformance/01_primitives_and_literals | 10 | 10 | 10 | 0 | 0 |
 | conformance/02_algebraic_types_and_patterns | 10 | 10 | 10 | 0 | 0 |
 | conformance/03_functions_closures_and_recursion | 10 | 10 | 10 | 0 | 0 |
+| conformance/04_gadts_and_existentials | 6 | 6 | 6 | 0 | 0 |
+| conformance/05_polymorphic_variants_and_rows | 5 | 5 | 5 | 0 | 0 |
+| conformance/06_exceptions_and_backtraces | 5 | 5 | 5 | 0 | 0 |
+| conformance/07_imperative_arrays_bytes_and_floats | 5 | 5 | 5 | 0 | 0 |
+| conformance/08_modules_functors_and_first_class | 8 | 8 | 8 | 0 | 0 |
+| conformance/09_objects_classes_and_inheritance | 7 | 7 | 7 | 0 | 0 |
+| conformance/10_effects_deep_and_shallow | 10 | 10 | 10 | 0 | 0 |
+| conformance/11_domains_atomics_and_dls | 6 | 6 | 6 | 0 | 0 |
+| conformance/12_stdlib_lazy_weak_ephemeron_ffi | 8 | 8 | 8 | 0 | 0 |
 | lit/Driver | 1 | 1 | 0 | 0 | 1 |
 | lit/Evaluate | 3 | 3 | 3 | 0 | 0 |
 | lit/HLOML | 8 | 8 | 0 | 8 | 0 |
@@ -440,7 +453,7 @@ Inspect the live compiler bring-up readiness dashboard at any time with `olang-t
 | lit/Parser | 1 | 1 | 0 | 0 | 1 |
 | lit/Runtime | 1 | 1 | 0 | 0 | 1 |
 | lit/Semantics | 9 | 9 | 6 | 0 | 3 |
-| TOTAL | 62 | 62 | 39 | 14 | 9 |
+| TOTAL | 122 | 122 | 99 | 14 | 9 |
 ```
 
 ---
@@ -558,8 +571,26 @@ cargo run -p olang-test -- matrix --format markdown
 To generate and audit 100% branch coverage (requires `cargo-llvm-cov` and `nightly`):
 
 ```sh
-cargo +nightly llvm-cov --workspace --branch --json --summary-only --output-path target/llvm-cov-summary.json
+cargo +nightly llvm-cov --workspace --all-targets --branch --json --summary-only --output-path target/llvm-cov-summary.json
 cargo run -p olang-test -- coverage-audit --summary-json target/llvm-cov-summary.json
+```
+
+### PyPI `pre-commit` Hooks
+
+[`.pre-commit-config.yaml`](.pre-commit-config.yaml) configures automated [pre-commit](https://pre-commit.com/) hooks that run on every commit:
+
+1. **`cargo-fmt-fix`** & **`cargo-fmt-check`**: Auto-formats Rust sources via `cargo fmt --all` and re-verifies clean formatting via `cargo fmt --all -- --check`.
+2. **`cargo-build`**: Builds all workspace crates, CLI binaries, and test targets (`cargo build --workspace --all-targets`).
+3. **`cargo-lint`**: Runs `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `spdx-audit`, `doc-audit`, and `hygiene-audit`.
+4. **`cargo-test`**: Executes `cargo test --workspace`, exports branch-level `llvm-cov` metrics, and verifies `100.00%` coverage via `coverage-audit`.
+5. **`readme-doc-coverage-shield`** & **`readme-test-coverage-shield`**: Automatically adds or updates the `% doc coverage` and `% test coverage` Shields.io badges at the top of `README.md`.
+
+```sh
+# Install `.git/hooks/pre-commit` locally
+pre-commit install
+
+# Execute all hooks across the repository
+pre-commit run --all-files
 ```
 
 ---

@@ -113,9 +113,7 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
         steps: all_steps,
     };
     check(
-        generated == generated_clone
-            && generated != manual
-            && !format!("{generated:?}").is_empty(),
+        generated == generated_clone && generated != manual && !format!("{generated:?}").is_empty(),
         "SynthProgram traits",
     )?;
 
@@ -171,7 +169,10 @@ fn shrink_failing_program_covers_all_loop_and_predicate_branches() -> OlangResul
     )?;
 
     let shrunk_to_one = shrink_failing_program(&multi, &mut |_cand| true);
-    check(shrunk_to_one.steps.len() == 1, "shrunk all the way to 1 step")?;
+    check(
+        shrunk_to_one.steps.len() == 1,
+        "shrunk all the way to 1 step",
+    )?;
     Ok(())
 }
 
@@ -282,7 +283,10 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
             &OSProcessRunner,
         );
         let _ = StdFs.remove_dir_all(live_dir.as_path());
-        check(live_res? == 2, "live OCaml 5.x calibrated 2 synthesized programs")?;
+        check(
+            live_res? == 2,
+            "live OCaml 5.x calibrated 2 synthesized programs",
+        )?;
     }
     Ok(())
 }

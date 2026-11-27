@@ -172,7 +172,8 @@ impl SynthProgram {
                     delta: rng.next_small_i32(),
                 },
             };
-            ctx.int_bindings.push(format!("acc_{}", idx.saturating_add(1)));
+            ctx.int_bindings
+                .push(format!("acc_{}", idx.saturating_add(1)));
             steps.push(step);
         }
 
@@ -224,10 +225,7 @@ impl SynthProgram {
         let _ = writeln!(out, "  | Pair of int * int");
         let _ = writeln!(out, "  | Single of int");
         let _ = writeln!(out, "module type SEED = sig val v : int end");
-        let _ = writeln!(
-            out,
-            "module Bump (S : SEED) = struct let out = S.v + 7 end"
-        );
+        let _ = writeln!(out, "module Bump (S : SEED) = struct let out = S.v + 7 end");
         let _ = writeln!(out, "type _ Effect.t += StepDeep : int -> int Effect.t");
         let _ = writeln!(out, "type _ Effect.t += StepShallow : int -> int Effect.t");
         let _ = writeln!(out, "let () =");
@@ -255,10 +253,7 @@ fn render_step(out: &mut String, idx: usize, step: &SynthStep) {
                 out,
                 "  let v_{idx} = match [Inline {{ x = ({a}); y = ({b}) }}; Pair (({a}), ({b})); Single ({a})] with"
             );
-            let _ = writeln!(
-                out,
-                "    | Inline {{ x; y }} :: _ when x >= y -> x - y"
-            );
+            let _ = writeln!(out, "    | Inline {{ x; y }} :: _ when x >= y -> x - y");
             let _ = writeln!(
                 out,
                 "    | ((Inline {{ x; y }} | Pair (x, y)) as _hd) :: _ -> x + y"
@@ -407,7 +402,10 @@ pub fn run_fuzz_batch(
         let seed = DeterministicSeed::new(base_seed.raw().wrapping_add(offset_u64));
         let prog = SynthProgram::generate_non_empty(seed, five_steps);
         let validated_ml = out_dir.join_indexed_ml("fuzz", offset);
-        fs.write_bytes(validated_ml.as_path(), prog.render_ocaml_source().as_bytes())?;
+        fs.write_bytes(
+            validated_ml.as_path(),
+            prog.render_ocaml_source().as_bytes(),
+        )?;
 
         let sb = out_dir.join_indexed_subdir("sb", offset);
         let _ = run_diff_oracle(

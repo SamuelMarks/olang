@@ -41,7 +41,11 @@ fn main() -> ExitCode {
     let default_root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
 
     let env = build_default_discovery_env();
-    let http = CurlProcessFetcher::new(&OSProcessRunner, "/usr/bin/curl", TimeoutMillis::THIRTY_SECONDS);
+    let http = CurlProcessFetcher::new(
+        &OSProcessRunner,
+        "/usr/bin/curl",
+        TimeoutMillis::THIRTY_SECONDS,
+    );
     let outcome = OlangTestCommand::parse(&raw_args, default_root)
         .and_then(|cmd| execute_olang_test(&cmd, &env, &StdFs, &OSProcessRunner, &http));
 

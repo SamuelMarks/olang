@@ -4,7 +4,7 @@
 //! Every fallible operation across all `olang` crates returns [`OlangResult`],
 //! backed by the single [`OlangError`] enum derived via `derive_more`.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use derive_more::{Display, Error, From};
 
@@ -350,6 +350,235 @@ pub enum OlangError {
         /// Actionable explanation of the invalid flag or argument.
         message: String,
     },
+
+    /// Source preprocessor or `# <line> "<file>"` directive validation failure.
+    #[display("preprocess error in '{}' at line {line}: {message}", file.display())]
+    #[from(ignore)]
+    Preprocess {
+        /// Source file path where preprocessing failed.
+        file: PathBuf,
+        /// 1-based physical line number of the error.
+        line: usize,
+        /// Description of the malformed directive or preprocessor filter failure.
+        message: String,
+    },
+
+    /// Lexical tokenization error in an OCaml `.ml` or `.mli` source unit.
+    #[display(
+        "lexical error in '{}' at {line}:{column}: {message}",
+        file.display()
+    )]
+    #[from(ignore)]
+    Lexical {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Explanation of the invalid literal, escape, or unterminated token.
+        message: String,
+    },
+
+    /// Surface syntax parse error in an OCaml `.ml` or `.mli` source unit.
+    #[display(
+        "syntax error in '{}' at {line}:{column}: expected {expected}, found {found}",
+        file.display()
+    )]
+    #[from(ignore)]
+    Syntax {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Expected grammar construct or token summary.
+        expected: String,
+        /// Observed offending token description.
+        found: String,
+    },
+
+    /// Unbound or ambiguous identifier during multi-namespace lexical scope resolution.
+    #[display(
+        "name resolution error in '{}' at {line}:{column} ({namespace} '{symbol}'): {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    NameResolution {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Unbound or colliding identifier text.
+        symbol: String,
+        /// OCaml namespace (`value`, `type`, `constructor`, `label`, `module`, `module-type`, `class`).
+        namespace: &'static str,
+        /// Explanation of why resolution failed.
+        reason: String,
+    },
+
+    /// Hindley-Milner, row, higher-rank, or labeled-tuple type unification failure.
+    #[display(
+        "type error in '{}' at {line}:{column}: expected type '{expected_ty}', got '{actual_ty}' ({detail})",
+        file.display()
+    )]
+    #[from(ignore)]
+    TypeMismatch {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Formatted expected OCaml type expression.
+        expected_ty: String,
+        /// Formatted inferred OCaml type expression.
+        actual_ty: String,
+        /// Additional unification context (occurs check, value restriction, row tag, etc.).
+        detail: String,
+    },
+
+    /// Existential GADT skolem or local `let type` constructor escaped its lexical scope.
+    #[display(
+        "type scope escape in '{}' at {line}:{column}: local/existential type '{skolem_name}' would escape its scope",
+        file.display()
+    )]
+    #[from(ignore)]
+    GadtScopeEscape {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Name of the escaping skolem or local generative type constructor.
+        skolem_name: String,
+    },
+
+    /// Module structure, functor application, or `.mli` signature conformance error.
+    #[display(
+        "module signature mismatch in '{}' at {line}:{column} for '{component}': {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    ModuleSignatureMismatch {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Module, type, or value component name where mismatch occurred.
+        component: String,
+        /// Explanation of missing component, variance mismatch, or incompatible type equation.
+        reason: String,
+    },
+
+    /// `module rec` or `let rec` violated static constructive initialization safety rules.
+    #[display(
+        "unsafe recursive definition in '{}' at line {line}: {cycle_summary}",
+        file.display()
+    )]
+    #[from(ignore)]
+    RecursiveModuleUnsafe {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// Description of the unguarded initialization dependency cycle.
+        cycle_summary: String,
+    },
+
+    /// Pattern matrix typing, or-pattern variable mismatch, or invalid refutation clause error.
+    #[display(
+        "pattern error in '{}' at {line}:{column}: {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    PatternCheck {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Explanation of the pattern error (e.g., inhabited refutation `.` or mismatched `|` bindings).
+        reason: String,
+    },
+
+    /// `.ocmi` compiled module interface binary/canonical codec failure.
+    #[display("CMI serialization error at '{}': {reason}", path.display())]
+    #[from(ignore)]
+    CmiSerialization {
+        /// Path to the `.ocmi` interface artifact.
+        path: PathBuf,
+        /// Explanation of magic mismatch, corrupted payload, or version skew.
+        reason: String,
+    },
+
+    /// Typed AST to `hloml` MLIR lowering failure.
+    #[display(
+        "AST lowering failure ({phase}) in '{}' at line {line}: {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    AstLowering {
+        /// Lowering sub-phase name (`pattern-matrix`, `closure-lower`, `module-lower`, etc.).
+        phase: &'static str,
+        /// Source file being lowered.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// Description of the lowering invariant failure.
+        reason: String,
+    },
+
+    /// Mid-end MLIR optimization or dialect conversion pass failure (`hloml` -> `oml` -> `llvm`).
+    #[display("MLIR pass '{pass_name}' failed on '{artifact}': {diagnostic}")]
+    #[from(ignore)]
+    MlirPassFailure {
+        /// Canonical name of the optimization or conversion pass.
+        pass_name: &'static str,
+        /// Module or source artifact identifier.
+        artifact: String,
+        /// Detailed pass diagnostic message.
+        diagnostic: String,
+    },
+
+    /// LLVM 23 IR translation, `PassBuilder` optimization, or native object emission failure.
+    #[display("LLVM codegen failed for target '{target_triple}' on '{artifact}': {reason}")]
+    #[from(ignore)]
+    LlvmCodegen {
+        /// Target triple string (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, etc.).
+        target_triple: String,
+        /// Module or object artifact identifier.
+        artifact: String,
+        /// Underlying LLVM diagnostic message.
+        reason: String,
+    },
+
+    /// Native executable or static archive linking failure in `olang-driver`.
+    #[display("native link failed for '{}': {reason}", executable.display())]
+    #[from(ignore)]
+    NativeLink {
+        /// Target output executable path.
+        executable: PathBuf,
+        /// Linker error summary.
+        reason: String,
+    },
+
+    /// Clean-room `olang-rt` runtime initialization, GC, fiber, or demarshaling fault.
+    #[display("olang-rt fault in '{subsystem}': {reason}")]
+    #[from(ignore)]
+    RuntimeFault {
+        /// Runtime subsystem label (`domain`, `gc-minor`, `gc-major`, `fiber`, `marshal`, `events`).
+        subsystem: &'static str,
+        /// Detailed runtime error reason.
+        reason: String,
+    },
 }
 
 impl OlangError {
@@ -400,6 +629,216 @@ impl OlangError {
             source: Utf8SourceError::Owned(source),
         }
     }
+
+    /// Formats source-location compiler errors as `<file>:<line>:<col>: error: <message>`.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for frontend/semantic/lowering diagnostics carrying source coordinates,
+    /// or `None` for infrastructure, CLI, oracle, audit, codegen, and runtime errors.
+    #[must_use]
+    pub fn format_compiler_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::Preprocess {
+                file,
+                line,
+                message,
+            } => Some(fmt_loc_err(file, *line, 1, message)),
+            Self::Lexical {
+                file,
+                line,
+                column,
+                message,
+            } => Some(fmt_loc_err(file, *line, *column, message)),
+            Self::Syntax {
+                file,
+                line,
+                column,
+                expected,
+                found,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("syntax error: expected {expected}, found {found}"),
+            )),
+            Self::NameResolution {
+                file,
+                line,
+                column,
+                symbol,
+                namespace,
+                reason,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("{reason} ({namespace} '{symbol}')"),
+            )),
+            Self::TypeMismatch {
+                file,
+                line,
+                column,
+                expected_ty,
+                actual_ty,
+                detail,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!(
+                    "expression of type {actual_ty} is not compatible with type {expected_ty} ({detail})"
+                ),
+            )),
+            Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. } => self.format_sema_diagnostic(),
+        }
+    }
+
+    /// Formats GADT, module, pattern, and AST-lowering compiler diagnostics with source coordinates.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for advanced semantic/lowering diagnostics, or `None` otherwise.
+    #[must_use]
+    pub fn format_sema_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::GadtScopeEscape {
+                file,
+                line,
+                column,
+                skolem_name,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("existential/local type '{skolem_name}' would escape its scope"),
+            )),
+            Self::ModuleSignatureMismatch {
+                file,
+                line,
+                column,
+                component,
+                reason,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("signature mismatch for '{component}': {reason}"),
+            )),
+            Self::RecursiveModuleUnsafe {
+                file,
+                line,
+                cycle_summary,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                1,
+                format!("unsafe recursive definition: {cycle_summary}"),
+            )),
+            Self::PatternCheck {
+                file,
+                line,
+                column,
+                reason,
+            } => Some(fmt_loc_err(file, *line, *column, reason)),
+            Self::AstLowering {
+                phase,
+                file,
+                line,
+                reason,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                1,
+                format!("lowering ({phase}): {reason}"),
+            )),
+            Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. } => None,
+        }
+    }
+}
+
+/// Formats `<file>:<line>:<col>: error: <msg>`.
+///
+/// # Arguments
+/// * `file` - Source [`Path`].
+/// * `line` - 1-based line number.
+/// * `col` - 1-based column number.
+/// * `msg` - Diagnostic message body.
+///
+/// # Returns
+/// Formatted diagnostic string.
+fn fmt_loc_err(file: &Path, line: usize, col: usize, msg: impl std::fmt::Display) -> String {
+    format!("{}:{line}:{col}: error: {msg}", file.display())
 }
 
 impl From<Utf8SourceError> for OlangError {

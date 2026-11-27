@@ -79,6 +79,9 @@ impl LineNumber {
 pub struct ColumnNumber(NonZeroUsize);
 
 impl ColumnNumber {
+    /// Compile-time constant for column `1`.
+    pub const ONE: Self = Self(NonZeroUsize::MIN);
+
     /// Constructs a 1-based [`ColumnNumber`], rejecting `0`.
     ///
     /// # Arguments
@@ -166,6 +169,22 @@ impl SourceSpan {
             });
         }
         Ok(Self { start, end })
+    }
+
+    /// Constructs a [`SourceSpan`] from `start` and a non-negative `byte_len` (`end = start + byte_len`).
+    ///
+    /// # Arguments
+    /// * `start` - Inclusive starting [`ByteOffset`].
+    /// * `byte_len` - Span length in bytes (`saturating_add` onto `start`).
+    ///
+    /// # Returns
+    /// Guaranteed-valid [`SourceSpan`].
+    #[must_use]
+    pub const fn from_ordered(start: ByteOffset, byte_len: usize) -> Self {
+        Self {
+            start,
+            end: ByteOffset::new(start.get().saturating_add(byte_len)),
+        }
     }
 
     /// Returns the inclusive start offset.

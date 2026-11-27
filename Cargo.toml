@@ -11,6 +11,8 @@ members = [
     "crates/olang-mlir",
     "crates/olang-opt",
     "crates/olang-fc1",
+    "crates/olang-syntax",
+    "crates/olang-sema",
     "crates/olang-lit-tools",
     "crates/olang-oracle",
     "crates/olang-corpus",
@@ -36,6 +38,8 @@ olang-mlir = { path = "crates/olang-mlir", version = "0.1.0" }
 olang-oracle = { path = "crates/olang-oracle", version = "0.1.0" }
 olang-ports = { path = "crates/olang-ports", version = "0.1.0" }
 olang-quality = { path = "crates/olang-quality", version = "0.1.0" }
+olang-sema = { path = "crates/olang-sema", version = "0.1.0" }
+olang-syntax = { path = "crates/olang-syntax", version = "0.1.0" }
 olang-types = { path = "crates/olang-types", version = "0.1.0" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"

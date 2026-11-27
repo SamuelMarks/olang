@@ -29,3 +29,18 @@
 3. `when` guard expressions execute after structural pattern bindings succeed; if the guard evaluates to `false`, matching resumes at the next matrix row.
 4. `match expr with v -> ... | exception ex -> ...` catches exceptions raised SOLELY during evaluation of `expr`, leaving the value arm in tail position.
 5. Static matrix analysis emits exhaustiveness warnings when uncovered value witnesses exist and redundancy warnings when a row is subsumed by prior unguarded rows.
+
+## Labeled Tuples
+
+1. A labeled tuple type `l1:t1 * ... * ln:tn` (where each `li` is either `Some label` or `None`) unifies only with a tuple type of identical arity and identical per-slot label presence and names (OCaml 5.4+).
+2. When the expected type of a labeled tuple pattern is statically known prior to pattern checking, fields may be matched in any order and omitted trailing/unmentioned components may be elided with `..`.
+
+## Immutable Arrays (iarray)
+
+1. `'a iarray` (`'a Iarray.t`) is a covariant (`+'a iarray`) read-only contiguous array sharing the runtime block representation of uniform and flat arrays while statically forbidding mutation (OCaml 5.4+).
+2. Array literal expressions `[| e1; ...; en |]` and array patterns `[| p1; ...; pn |]` are type-directed: when the expected type has head constructor `iarray`, they elaborate as `'a iarray`; when unconstrained, they default to mutable `'a array`.
+
+## Polymorphic Function Parameters
+
+1. Function parameters may carry explicit universal type schemes `fun (f : 'a. 'a -> 'a) -> (f 1, f true)`, introducing a higher-rank polymorphic value into the function body without requiring a wrapper record or object (OCaml 5.5+).
+2. When a call site applies a function whose formal parameter carries an explicit `'a. ...` polytype scheme to an unannotated function literal, bidirectional typing generalizes the argument against the expected universal scheme.

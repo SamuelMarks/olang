@@ -82,10 +82,16 @@ fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
         tc == clone_val(&tc) && tc != tc_other && !format!("{tc:?}").is_empty(),
         "OracleToolchain eq/debug",
     )?;
-    check(tc.verify_ocaml5(&OSProcessRunner)?.starts_with("5."), "live OCaml 5.x")?;
+    check(
+        tc.verify_ocaml5(&OSProcessRunner)?.starts_with("5."),
+        "live OCaml 5.x",
+    )?;
 
     let runner = RecordedProcessRunner::new();
-    check(tc.verify_ocaml5(&runner).is_err(), "byte -version spawn err")?;
+    check(
+        tc.verify_ocaml5(&runner).is_err(),
+        "byte -version spawn err",
+    )?;
     runner.push_response(Ok(CommandOutput {
         exit_code: ProcessExitCode::new(1),
         raw_stdout: Vec::new(),
@@ -205,7 +211,10 @@ a",
             && !format!("{dirs:?}").is_empty(),
         "parse_test_directives",
     )?;
-    check(parse_test_directives(Path::new("t.ml"), "(* unclosed").is_err(), "comment err")?;
+    check(
+        parse_test_directives(Path::new("t.ml"), "(* unclosed").is_err(),
+        "comment err",
+    )?;
     check(
         parse_test_directives(Path::new("t.ml"), "(* EXPECT-EXIT: nope *)").is_err(),
         "bad EXPECT-EXIT int",
@@ -334,8 +343,11 @@ fn diff_oracle_subprocess_and_utf8_errors_cover_all_regions() -> OlangResult<()>
     };
     let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
     let cfs = InMemoryFs::new();
-    cfs.write_bytes(ml_path.as_path(), b"(* EXPECT-STDOUT: ok *)
-let () = ()")?;
+    cfs.write_bytes(
+        ml_path.as_path(),
+        b"(* EXPECT-STDOUT: ok *)
+let () = ()",
+    )?;
     let runner = RecordedProcessRunner::new();
 
     check(
@@ -412,8 +424,11 @@ fn diff_oracle_calibration_mismatches_and_compare_mode() -> OlangResult<()> {
     let sb = SandboxDirPath::new("/sb")?;
     let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
     let cfs = InMemoryFs::new();
-    cfs.write_bytes(ml_path.as_path(), b"(* EXPECT-STDOUT: ok *)
-let () = ()")?;
+    cfs.write_bytes(
+        ml_path.as_path(),
+        b"(* EXPECT-STDOUT: ok *)
+let () = ()",
+    )?;
     let runner = RecordedProcessRunner::new();
     let tc_no_olang = OracleToolchain {
         ocamlc_bin: PathBuf::from("ocamlc"),
@@ -437,9 +452,11 @@ let () = ()")?;
         "nat compile err in calibrate",
     )?;
 
-    for (b_out, b_code, n_out, n_code) in
-        [("byte", 0, "nat", 0), ("ok", 1, "ok", 1), ("wrong", 0, "wrong", 0)]
-    {
+    for (b_out, b_code, n_out, n_code) in [
+        ("byte", 0, "nat", 0),
+        ("ok", 1, "ok", 1),
+        ("wrong", 0, "wrong", 0),
+    ] {
         runner.push_response(Ok(ok_out("")));
         runner.push_response(Ok(CommandOutput {
             exit_code: ProcessExitCode::new(b_code),
@@ -601,13 +618,19 @@ let () =
         &StdFs,
         &OSProcessRunner,
     )?;
-    check(live_res.stdout.trim() == "42", "live OCaml 5 effect + C FFI == 42")?;
+    check(
+        live_res.stdout.trim() == "42",
+        "live OCaml 5 effect + C FFI == 42",
+    )?;
     let _ = StdFs.remove_dir_all(&tmp_root);
 
     let no_stub_ml = tmp_root.join("plain.ml");
     StdFs.create_dir_all(&tmp_root)?;
-    StdFs.write_bytes(&no_stub_ml, b"let () = print_endline {|plain_ok|}
-")?;
+    StdFs.write_bytes(
+        &no_stub_ml,
+        b"let () = print_endline {|plain_ok|}
+",
+    )?;
     let plain_res = run_diff_oracle(
         &OcamlSourcePath::new(&no_stub_ml)?,
         OracleRunMode::CalibrateBytecodeVsNative,
@@ -617,7 +640,10 @@ let () =
         &StdFs,
         &OSProcessRunner,
     )?;
-    check(plain_res.stdout.trim() == "plain_ok", "live plain OCaml 5 == plain_ok")?;
+    check(
+        plain_res.stdout.trim() == "plain_ok",
+        "live plain OCaml 5 == plain_ok",
+    )?;
     let _ = StdFs.remove_dir_all(&tmp_root);
     Ok(())
 }

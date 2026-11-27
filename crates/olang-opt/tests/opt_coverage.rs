@@ -61,6 +61,17 @@ impl MlirBackendPort for FailingBackend {
         Ok(VerifiedMlirText::new(mlir_source.to_owned()))
     }
 
+    fn build_and_verify_module(
+        &self,
+        artifact_name: &str,
+        _module_spec: &olang_mlir::builder::MlirModuleSpec,
+    ) -> OlangResult<VerifiedMlirText> {
+        Err(OlangError::MlirVerification {
+            artifact: artifact_name.to_owned(),
+            diagnostic: String::from("simulated build failure"),
+        })
+    }
+
     fn registered_dialects(&self) -> &[String] {
         &[]
     }
@@ -74,10 +85,8 @@ impl MlirBackendPort for FailingBackend {
 fn olang_opt_library_covers_all_branches_and_regions() -> OlangResult<()> {
     let args_default = OlangOptArgs::parse(&[])?;
     let args_dash = OlangOptArgs::parse(&[String::from("--roundtrip"), String::from("-")])?;
-    let args_file = OlangOptArgs::parse(&[
-        String::from("--verify-diagnostics"),
-        String::from("a.mlir"),
-    ])?;
+    let args_file =
+        OlangOptArgs::parse(&[String::from("--verify-diagnostics"), String::from("a.mlir")])?;
     let args_dump = OlangOptArgs::parse(&[String::from("--dump-dialects")])?;
 
     check(
@@ -103,6 +112,12 @@ fn olang_opt_library_covers_all_branches_and_regions() -> OlangResult<()> {
 
     let mem = InMemoryFs::new();
     let mut failing = FailingBackend;
+    check(
+        failing
+            .build_and_verify_module("x", &olang_mlir::builder::MlirModuleSpec::default())
+            .is_err(),
+        "failing build_and_verify_module covered",
+    )?;
     check(
         execute_olang_opt(&args_dump, &mem, "", &mut failing).is_err(),
         "registration failure propagated",
@@ -158,10 +173,8 @@ fn olang_opt_library_covers_all_branches_and_regions() -> OlangResult<()> {
 #[test]
 fn olang_opt_verify_diagnostics_covers_all_branches() -> OlangResult<()> {
     let mem = InMemoryFs::new();
-    let args_file = OlangOptArgs::parse(&[
-        String::from("--verify-diagnostics"),
-        String::from("a.mlir"),
-    ])?;
+    let args_file =
+        OlangOptArgs::parse(&[String::from("--verify-diagnostics"), String::from("a.mlir")])?;
     let valid_mod = r#"module {
   func.func @u() -> !hloml.unit {
     %0 = "hloml.const_unit"() : () -> !hloml.unit
@@ -187,8 +200,10 @@ module {{ invalid_op }}
         "verify diagnostics stdin ok",
     )?;
 
-    let diag_false_pass = format!("// expected-error
-{valid_mod}");
+    let diag_false_pass = format!(
+        "// expected-error
+{valid_mod}"
+    );
     let mut b2 = MeliorBackend::new();
     check(
         execute_olang_opt(&args_diag_stdin, &mem, &diag_false_pass, &mut b2).is_err(),
@@ -268,7 +283,10 @@ fn olang_opt_cli_binary_covers_main_branches() -> OlangResult<()> {
     let bad_utf8_res = child_bad_utf8
         .wait_with_output()
         .map_err(|err| OlangError::io(bin, err))?;
-    check(!bad_utf8_res.status.success(), "binary invalid utf8 stdin fails")?;
+    check(
+        !bad_utf8_res.status.success(),
+        "binary invalid utf8 stdin fails",
+    )?;
 
     let bad_flag = Command::new(bin)
         .arg("--unknown")

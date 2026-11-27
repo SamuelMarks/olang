@@ -252,4 +252,130 @@ irdl.dialect @oml {
     irdl.operands(domain: %ds, callee: %ptr, args: variadic %v)
     irdl.results(ret: %v)
   }
+
+  /// Performs an acquire/seq-cst atomic load from interior record field `field_index` (`[@atomic]`, OCaml 5.5.2 Bugfix #1).
+  irdl.operation @atomic_field_load_acq {
+    %v = irdl.base @oml::@value
+    %idx = irdl.any
+    irdl.operands(block: %v, field_index: %idx)
+    irdl.results(loaded: %v)
+  }
+
+  /// Performs a release/seq-cst atomic store with GC write-barrier coordination on interior record field `field_index`.
+  irdl.operation @atomic_field_store_rel {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    %idx = irdl.any
+    irdl.operands(domain: %ds, block: %v, field_index: %idx, desired: %v)
+    irdl.results()
+  }
+
+  /// Atomically exchanges interior record field `field_index` with `desired` (`Atomic.Loc.exchange`).
+  irdl.operation @atomic_field_xchg_seqcst {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    %idx = irdl.any
+    irdl.operands(domain: %ds, block: %v, field_index: %idx, desired: %v)
+    irdl.results(previous: %v)
+  }
+
+  /// Performs a sequentially consistent compare-and-swap on interior record field `field_index` (`Atomic.Loc.compare_and_set`).
+  irdl.operation @atomic_field_cas_seqcst {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    %idx = irdl.any
+    %ok = irdl.any
+    irdl.operands(domain: %ds, block: %v, field_index: %idx, expected: %v, desired: %v)
+    irdl.results(swapped: %ok)
+  }
+
+  /// Performs a sequentially consistent fetch-and-add on tagged integer interior record field `field_index` (`Atomic.Loc.fetch_and_add`).
+  irdl.operation @atomic_field_faa_seqcst {
+    %v = irdl.base @oml::@value
+    %idx = irdl.any
+    irdl.operands(block: %v, field_index: %idx, tagged_delta: %v)
+    irdl.results(previous: %v)
+  }
+
+  /// Allocates a `Closure_tag = 247` heap block with code pointer, arity info word, and captured environment values.
+  irdl.operation @alloc_closure {
+    %ds = irdl.base @oml::@domain_state
+    %hdr = irdl.base @oml::@header
+    %ptr = irdl.base @oml::@c_ptr
+    %arity = irdl.any
+    %v = irdl.base @oml::@value
+    irdl.operands(domain: %ds, header: %hdr, code_ptr: %ptr, arity_info: %arity, env: variadic %v)
+    irdl.results(closure: %v)
+  }
+
+  /// Computes an interior `Infix_tag = 249` closure pointer at `word_offset` inside a recursive closure block.
+  irdl.operation @infix_offset {
+    %v = irdl.base @oml::@value
+    %off = irdl.any
+    irdl.operands(closure_base: %v, word_offset: %off)
+    irdl.results(infix_closure: %v)
+  }
+
+  /// Invokes an OCaml closure value across partial, exact, or over-application conventions (`caml_apply*`).
+  irdl.operation @apply_closure {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    irdl.operands(domain: %ds, closure: %v, args: variadic %v)
+    irdl.results(result: %v)
+  }
+
+  /// Invokes a statically known OCaml function symbol directly (`{callee = @sym}`), bypassing closure dispatch.
+  irdl.operation @direct_call {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    irdl.operands(domain: %ds, args: variadic %v)
+    irdl.results(result: %v)
+  }
+
+  /// Resolves a public object method closure by 31-bit tag hash using a per-site inline cache slot.
+  irdl.operation @lookup_method_cached {
+    %v = irdl.base @oml::@value
+    %hash = irdl.any
+    %cache = irdl.any
+    irdl.operands(receiver: %v, tag_hash: %hash, cache_slot: %cache)
+    irdl.results(method_closure: %v)
+  }
+
+  /// Pushes an exception trap frame onto `domain_state->exn_handler` and returns the saved trap token.
+  irdl.operation @push_exn_trap {
+    %ds = irdl.base @oml::@domain_state
+    %tok = irdl.any
+    irdl.operands(domain: %ds)
+    irdl.results(trap_token: %tok)
+  }
+
+  /// Pops an active exception trap frame from `domain_state->exn_handler` on normal completion.
+  irdl.operation @pop_exn_trap {
+    %ds = irdl.base @oml::@domain_state
+    %tok = irdl.any
+    irdl.operands(domain: %ds, trap_token: %tok)
+    irdl.results()
+  }
+
+  /// Unwinds to the nearest installed exception handler on `domain` with `exn_val` (`caml_raise`).
+  irdl.operation @raise_value {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    irdl.operands(domain: %ds, exn_val: %v)
+    irdl.results(unreachable_res: %v)
+  }
+
+  /// Materializes the pointer to a statically structured immutable heap block global (`{sym_name = "..."}`).
+  irdl.operation @const_block_global {
+    %v = irdl.base @oml::@value
+    irdl.operands()
+    irdl.results(block: %v)
+  }
+
+  /// Anchors live GC-traced `!oml.value` SSA roots across a safepoint for stackmap/frametable emission.
+  irdl.operation @frametable_anchor {
+    %v = irdl.base @oml::@value
+    irdl.operands(live_roots: variadic %v)
+    irdl.results()
+  }
 }

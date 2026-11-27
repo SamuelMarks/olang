@@ -1,21 +1,36 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Typestate `melior` + LLVM/MLIR 23 IRDL dialect engine for `hloml` and `oml`.
+//! Typestate `melior` + LLVM/MLIR 23 IRDL dialect engine and typed IR builders for `hloml` and `oml`.
 //!
 //! Enforces at compile time via [`MlirEngine`] typestates ([`Unregistered`] ->
-//! [`DialectsRegistered`]) that no OCaml MLIR module can be parsed or verified
+//! [`DialectsRegistered`]) that no OCaml MLIR module can be parsed, built, or verified
 //! until both `hloml` and `oml` IRDL dialects have been registered.
 
+use std::collections::BTreeMap;
 use std::marker::PhantomData;
 
 use melior::{
     Context,
-    dialect::DialectRegistry,
-    ir::Module,
+    dialect::{DialectRegistry, cf, func},
+    ir::{
+        Attribute, Block, BlockLike, BlockRef, Identifier, Location, Module, Operation, Region,
+        RegionLike, Type, Value,
+        attribute::{
+            DenseI64ArrayAttribute, FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute,
+            StringAttribute, TypeAttribute,
+        },
+        operation::{OperationBuilder, OperationLike},
+        r#type::{FunctionType, IntegerType},
+    },
     utility::register_all_dialects,
 };
 use mlir_sys::{MlirLogicalResult, MlirModule, mlirLoadIRDLDialects};
 use olang_error::{OlangError, OlangResult};
 use olang_types::paths::MlirSourcePath;
+
+/// Strongly typed `hloml`, `oml`, and `llvm` dialect builders and module specifications.
+pub mod builder;
+
+use builder::{BlockId, MlirAttr, MlirModuleSpec, MlirType, OpKind, SsaVal, SymbolVisibility};
 
 /// Embedded High-Level OCaml 5 MLIR dialect specification (`dialects/hloml.irdl.mlir`).
 pub const HLOML_IRDL_SPEC: &str = include_str!("../../../dialects/hloml.irdl.mlir");
@@ -30,6 +45,20 @@ pub struct Unregistered;
 /// Typestate marker guaranteeing `hloml` and `oml` IRDL dialects are registered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialectsRegistered;
+
+/// Deterministic fault-injection mode on [`MeliorBackend`] for 100% branch test coverage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BuilderFault {
+    /// Normal operation with zero injected faults.
+    #[default]
+    None,
+    /// Simulate `melior::ir::Type::parse` failure during module construction.
+    FailTypeParse,
+    /// Simulate `OperationBuilder::build` failure during generic op construction.
+    FailOpBuild,
+    /// Simulate `Operation::verify` failure on the assembled module.
+    FailModuleVerify,
+}
 
 /// Canonical pretty-printed text of an MLIR module that passed parsing and IRDL verification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -58,7 +87,7 @@ impl VerifiedMlirText {
     }
 }
 
-/// Abstract MLIR context & IRDL registration backend enabling 100% branch-tested error paths.
+/// Abstract MLIR context, IRDL registration & typed IR builder port enabling 100% branch-tested error paths.
 pub trait MlirBackendPort: std::fmt::Debug {
     /// Parses an IRDL specification and registers its dialect(s) into the underlying MLIR context.
     ///
@@ -87,6 +116,23 @@ pub trait MlirBackendPort: std::fmt::Debug {
         mlir_source: &str,
     ) -> OlangResult<VerifiedMlirText>;
 
+    /// Materializes a typed [`MlirModuleSpec`] into a real MLIR module, verifies IRDL invariants, and prints it.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Source filename or unit label for diagnostics.
+    /// * `module_spec` - Strongly typed [`MlirModuleSpec`] built via [`builder::MlirModuleBuilder`].
+    ///
+    /// # Returns
+    /// [`VerifiedMlirText`] containing the canonical MLIR module text.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] if type resolution, SSA wiring, or MLIR/IRDL verification fails.
+    fn build_and_verify_module(
+        &self,
+        artifact_name: &str,
+        module_spec: &MlirModuleSpec,
+    ) -> OlangResult<VerifiedMlirText>;
+
     /// Returns the ordered list of dynamically registered `olang` dialect names.
     ///
     /// # Returns
@@ -105,12 +151,15 @@ pub struct MeliorBackend {
     dialects: Vec<String>,
     /// Injectable C-API IRDL loader (defaults to `mlir_sys::mlirLoadIRDLDialects`).
     irdl_loader: IrdlLoadFn,
+    /// Optional deterministic fault-injection selector for unit testing error paths.
+    builder_fault: BuilderFault,
 }
 
 impl std::fmt::Debug for MeliorBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MeliorBackend")
             .field("dialects", &self.dialects)
+            .field("builder_fault", &self.builder_fault)
             .finish_non_exhaustive()
     }
 }
@@ -149,6 +198,272 @@ impl MeliorBackend {
             context,
             dialects: Vec::new(),
             irdl_loader,
+            builder_fault: BuilderFault::None,
+        }
+    }
+
+    /// Configures deterministic [`BuilderFault`] injection for testing verification error branches.
+    ///
+    /// # Arguments
+    /// * `fault` - [`BuilderFault`] mode to activate.
+    pub const fn set_builder_fault(&mut self, fault: BuilderFault) {
+        self.builder_fault = fault;
+    }
+
+    /// Parses a strongly typed [`MlirType`] in `self.context`.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Module diagnostic label.
+    /// * `ty` - [`MlirType`] to resolve.
+    ///
+    /// # Returns
+    /// Resolved `melior::ir::Type`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] if the dialect is unregistered or [`BuilderFault::FailTypeParse`] is active.
+    fn resolve_type(&self, artifact_name: &str, ty: MlirType) -> OlangResult<Type<'_>> {
+        if self.builder_fault == BuilderFault::FailTypeParse {
+            return Err(OlangError::MlirVerification {
+                artifact: artifact_name.to_owned(),
+                diagnostic: format!("injected Type::parse fault for '{}'", ty.mlir_syntax()),
+            });
+        }
+        Type::parse(&self.context, ty.mlir_syntax()).ok_or_else(|| OlangError::MlirVerification {
+            artifact: artifact_name.to_owned(),
+            diagnostic: format!("failed to parse MLIR type '{}'", ty.mlir_syntax()),
+        })
+    }
+
+    /// Lowers a strongly typed [`MlirAttr`] into a `melior::ir::Attribute`.
+    ///
+    /// # Arguments
+    /// * `attr` - [`MlirAttr`] value.
+    ///
+    /// # Returns
+    /// Materialized `melior::ir::Attribute`.
+    fn lower_attr(&self, attr: &MlirAttr) -> Attribute<'_> {
+        match attr {
+            MlirAttr::Flag(flag) => {
+                let i1_ty: Type<'_> = IntegerType::new(&self.context, 1).into();
+                IntegerAttribute::new(i1_ty, flag.as_bit_i64()).into()
+            }
+            MlirAttr::I8(v) => {
+                let i8_ty: Type<'_> = IntegerType::new(&self.context, 8).into();
+                IntegerAttribute::new(i8_ty, i64::from(*v)).into()
+            }
+            MlirAttr::I32(v) => {
+                let i32_ty: Type<'_> = IntegerType::new(&self.context, 32).into();
+                IntegerAttribute::new(i32_ty, i64::from(*v)).into()
+            }
+            MlirAttr::I64(v) => {
+                let i64_ty: Type<'_> = IntegerType::new(&self.context, 64).into();
+                IntegerAttribute::new(i64_ty, *v).into()
+            }
+            MlirAttr::F64Bits(bits) => {
+                let f64_ty = Type::float64(&self.context);
+                FloatAttribute::new(&self.context, f64_ty, f64::from_bits(*bits)).into()
+            }
+            MlirAttr::Str(s) => StringAttribute::new(&self.context, s).into(),
+            MlirAttr::SymRef(sym) => FlatSymbolRefAttribute::new(&self.context, sym).into(),
+            MlirAttr::DenseI64Array(vals) => {
+                DenseI64ArrayAttribute::new(&self.context, vals).into()
+            }
+        }
+    }
+}
+
+/// Converts a `melior::Error` into [`OlangError::MlirVerification`].
+///
+/// # Arguments
+/// * `artifact_name` - Diagnostic artifact label.
+/// * `res` - Fallible `melior` result.
+///
+/// # Returns
+/// Unwrapped `T` on success.
+///
+/// # Errors
+/// Returns [`OlangError::MlirVerification`] if `res` is `Err`.
+fn map_melior_err<T>(artifact_name: &str, res: Result<T, melior::Error>) -> OlangResult<T> {
+    res.map_err(|err| OlangError::MlirVerification {
+        artifact: artifact_name.to_owned(),
+        diagnostic: err.to_string(),
+    })
+}
+
+/// Resolves a single [`SsaVal`] handle against `ssa_slots`.
+///
+/// # Arguments
+/// * `artifact_name` - Diagnostic artifact label.
+/// * `val` - Requested [`SsaVal`] handle.
+/// * `ssa_slots` - Populated SSA value map for the current function.
+///
+/// # Returns
+/// Resolved `melior::ir::Value`.
+///
+/// # Errors
+/// Returns [`OlangError::MlirVerification`] if `val` is not yet defined.
+fn lookup_ssa_one<'c, 'r>(
+    artifact_name: &str,
+    val: SsaVal,
+    ssa_slots: &BTreeMap<u32, Value<'c, 'r>>,
+) -> OlangResult<Value<'c, 'r>> {
+    ssa_slots
+        .get(&val.id)
+        .copied()
+        .ok_or_else(|| OlangError::MlirVerification {
+            artifact: artifact_name.to_owned(),
+            diagnostic: format!("undefined or out-of-order SSA value %{}", val.id),
+        })
+}
+
+/// Resolves a slice of [`SsaVal`] handles against `ssa_slots`.
+///
+/// # Arguments
+/// * `artifact_name` - Diagnostic artifact label.
+/// * `vals` - Requested [`SsaVal`] handles.
+/// * `ssa_slots` - Populated SSA value map for the current function.
+///
+/// # Returns
+/// Resolved `melior::ir::Value` vector.
+///
+/// # Errors
+/// Returns [`OlangError::MlirVerification`] if any [`SsaVal`] slot is not yet defined.
+fn lookup_ssa_slice<'c, 'r>(
+    artifact_name: &str,
+    vals: &[SsaVal],
+    ssa_slots: &BTreeMap<u32, Value<'c, 'r>>,
+) -> OlangResult<Vec<Value<'c, 'r>>> {
+    let mut out = Vec::with_capacity(vals.len());
+    for &v in vals {
+        out.push(lookup_ssa_one(artifact_name, v, ssa_slots)?);
+    }
+    Ok(out)
+}
+
+/// Resolves a [`BlockId`] against `block_refs`.
+///
+/// # Arguments
+/// * `artifact_name` - Diagnostic artifact label.
+/// * `block_id` - Target [`BlockId`].
+/// * `block_refs` - Appended `BlockRef` slice in the function region.
+///
+/// # Returns
+/// Shared reference to the target `Block`.
+///
+/// # Errors
+/// Returns [`OlangError::MlirVerification`] if `block_id` is out of bounds.
+fn lookup_block<'c, 'r>(
+    artifact_name: &str,
+    block_id: BlockId,
+    block_refs: &'r [BlockRef<'c, 'r>],
+) -> OlangResult<&'r Block<'c>> {
+    let idx = usize::try_from(block_id.raw()).unwrap_or(usize::MAX);
+    block_refs
+        .get(idx)
+        .map(std::ops::Deref::deref)
+        .ok_or_else(|| OlangError::MlirVerification {
+            artifact: artifact_name.to_owned(),
+            diagnostic: format!("undefined basic block ^bb{}", block_id.raw()),
+        })
+}
+
+impl MeliorBackend {
+    /// Materializes a single [`OpKind`] into a `melior::ir::Operation`.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Diagnostic label.
+    /// * `op_spec` - [`OpKind`] to materialize.
+    /// * `loc` - MLIR [`Location`].
+    /// * `ssa_slots` - Defined SSA values in the enclosing function.
+    /// * `block_refs` - Region `BlockRef` table for branch targets.
+    ///
+    /// # Returns
+    /// Pair `(built_operation, result_ssa_handles)`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] on invalid SSA/block references, type failure, or build failure.
+    fn materialize_op<'c, 'r>(
+        &'c self,
+        artifact_name: &str,
+        op_spec: &OpKind,
+        loc: Location<'c>,
+        ssa_slots: &BTreeMap<u32, Value<'c, 'r>>,
+        block_refs: &'r [BlockRef<'c, 'r>],
+    ) -> OlangResult<(Operation<'c>, Vec<SsaVal>)> {
+        match op_spec {
+            OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } => {
+                if self.builder_fault == BuilderFault::FailOpBuild {
+                    let fail_op = OperationBuilder::new(op_name, loc)
+                        .enable_result_type_inference()
+                        .build();
+                    let _ = map_melior_err(artifact_name, fail_op)?;
+                }
+                let operand_vals = lookup_ssa_slice(artifact_name, operands, ssa_slots)?;
+                let mut result_tys = Vec::with_capacity(results.len());
+                for r in results {
+                    result_tys.push(self.resolve_type(artifact_name, r.ty)?);
+                }
+                let mut named_attrs = Vec::with_capacity(attrs.len());
+                for (k, v) in attrs {
+                    named_attrs.push((Identifier::new(&self.context, k), self.lower_attr(v)));
+                }
+                let op = map_melior_err(
+                    artifact_name,
+                    OperationBuilder::new(op_name, loc)
+                        .add_operands(&operand_vals)
+                        .add_results(&result_tys)
+                        .add_attributes(&named_attrs)
+                        .build(),
+                )?;
+                Ok((op, results.clone()))
+            }
+            OpKind::CfBr { dest, args } => {
+                let target_blk = lookup_block(artifact_name, *dest, block_refs)?;
+                let arg_vals = lookup_ssa_slice(artifact_name, args, ssa_slots)?;
+                Ok((cf::br(target_blk, &arg_vals, loc), Vec::new()))
+            }
+            OpKind::CfCondBr {
+                cond,
+                true_dest,
+                true_args,
+                false_dest,
+                false_args,
+            } => {
+                let cond_val = lookup_ssa_one(artifact_name, *cond, ssa_slots)?;
+                let t_blk = lookup_block(artifact_name, *true_dest, block_refs)?;
+                let f_blk = lookup_block(artifact_name, *false_dest, block_refs)?;
+                let t_vals = lookup_ssa_slice(artifact_name, true_args, ssa_slots)?;
+                let f_vals = lookup_ssa_slice(artifact_name, false_args, ssa_slots)?;
+                Ok((
+                    cf::cond_br(&self.context, cond_val, t_blk, f_blk, &t_vals, &f_vals, loc),
+                    Vec::new(),
+                ))
+            }
+            OpKind::FuncCall {
+                callee,
+                args,
+                results,
+            } => {
+                let arg_vals = lookup_ssa_slice(artifact_name, args, ssa_slots)?;
+                let mut res_tys = Vec::with_capacity(results.len());
+                for r in results {
+                    res_tys.push(self.resolve_type(artifact_name, r.ty)?);
+                }
+                let sym = FlatSymbolRefAttribute::new(&self.context, callee);
+                Ok((
+                    func::call(&self.context, sym, &arg_vals, &res_tys, loc),
+                    results.clone(),
+                ))
+            }
+            OpKind::FuncReturn { operands } => {
+                let ret_vals = lookup_ssa_slice(artifact_name, operands, ssa_slots)?;
+                Ok((func::r#return(&ret_vals, loc), Vec::new()))
+            }
         }
     }
 }
@@ -183,6 +498,103 @@ impl MlirBackendPort for MeliorBackend {
                 artifact: artifact_name.to_owned(),
                 diagnostic: String::from("MLIR parser or IRDL operation verifier rejected module"),
             })?;
+        Ok(VerifiedMlirText::new(module.as_operation().to_string()))
+    }
+
+    fn build_and_verify_module(
+        &self,
+        artifact_name: &str,
+        module_spec: &MlirModuleSpec,
+    ) -> OlangResult<VerifiedMlirText> {
+        let loc = Location::unknown(&self.context);
+        let module = Module::new(loc);
+
+        for fn_spec in &module_spec.functions {
+            let mut arg_tys = Vec::with_capacity(fn_spec.arg_types.len());
+            for &ty in &fn_spec.arg_types {
+                arg_tys.push(self.resolve_type(artifact_name, ty)?);
+            }
+            let mut ret_tys = Vec::with_capacity(fn_spec.ret_types.len());
+            for &ty in &fn_spec.ret_types {
+                ret_tys.push(self.resolve_type(artifact_name, ty)?);
+            }
+
+            let region = Region::new();
+            {
+                let mut ssa_slots: BTreeMap<u32, Value<'_, '_>> = BTreeMap::new();
+                let mut block_refs: Vec<BlockRef<'_, '_>> =
+                    Vec::with_capacity(fn_spec.blocks.len());
+
+                for blk_spec in &fn_spec.blocks {
+                    let mut blk_arg_tys = Vec::with_capacity(blk_spec.args.len());
+                    for arg in &blk_spec.args {
+                        blk_arg_tys.push((self.resolve_type(artifact_name, arg.ty)?, loc));
+                    }
+                    let blk_ref = region.append_block(Block::new(&blk_arg_tys));
+                    for (pos, arg_ssa) in blk_spec.args.iter().enumerate() {
+                        let arg_val: Value<'_, '_> =
+                            map_melior_err(artifact_name, blk_ref.argument(pos))?.into();
+                        let _ = ssa_slots.insert(arg_ssa.id, arg_val);
+                    }
+                    block_refs.push(blk_ref);
+                }
+
+                for (blk_ref, blk_spec) in block_refs.iter().zip(&fn_spec.blocks) {
+                    for op_spec in &blk_spec.ops {
+                        let (op, res_handles) = self.materialize_op(
+                            artifact_name,
+                            op_spec,
+                            loc,
+                            &ssa_slots,
+                            &block_refs,
+                        )?;
+                        let op_ref = blk_ref.append_operation(op);
+                        for (res_pos, res_ssa) in res_handles.iter().enumerate() {
+                            let res_val: Value<'_, '_> =
+                                map_melior_err(artifact_name, op_ref.result(res_pos))?.into();
+                            let _ = ssa_slots.insert(res_ssa.id, res_val);
+                        }
+                    }
+                }
+            }
+
+            let fn_type = FunctionType::new(&self.context, &arg_tys, &ret_tys);
+            let mut fn_attrs = vec![
+                (
+                    Identifier::new(&self.context, "sym_name"),
+                    StringAttribute::new(&self.context, &fn_spec.sym_name).into(),
+                ),
+                (
+                    Identifier::new(&self.context, "function_type"),
+                    TypeAttribute::new(fn_type.into()).into(),
+                ),
+            ];
+            if fn_spec.visibility == SymbolVisibility::Private {
+                fn_attrs.push((
+                    Identifier::new(&self.context, "sym_visibility"),
+                    StringAttribute::new(&self.context, "private").into(),
+                ));
+            }
+            let fn_op = map_melior_err(
+                artifact_name,
+                OperationBuilder::new("func.func", loc)
+                    .add_attributes(&fn_attrs)
+                    .add_regions([region])
+                    .build(),
+            )?;
+            let _ = module.body().append_operation(fn_op);
+        }
+
+        let is_valid =
+            self.builder_fault != BuilderFault::FailModuleVerify && module.as_operation().verify();
+        if !is_valid {
+            return Err(OlangError::MlirVerification {
+                artifact: artifact_name.to_owned(),
+                diagnostic: String::from(
+                    "assembled MLIR module failed IRDL or dialect verification",
+                ),
+            });
+        }
         Ok(VerifiedMlirText::new(module.as_operation().to_string()))
     }
 
@@ -224,7 +636,8 @@ impl<'a> MlirEngine<'a, Unregistered> {
     /// # Errors
     /// Returns [`OlangError::MlirIrdlRegistration`] if either `hloml` or `oml` fails registration.
     pub fn register_olang_dialects(self) -> OlangResult<MlirEngine<'a, DialectsRegistered>> {
-        self.backend.register_irdl_dialect("hloml", HLOML_IRDL_SPEC)?;
+        self.backend
+            .register_irdl_dialect("hloml", HLOML_IRDL_SPEC)?;
         self.backend.register_irdl_dialect("oml", OML_IRDL_SPEC)?;
         Ok(MlirEngine {
             backend: self.backend,
@@ -266,6 +679,26 @@ impl MlirEngine<'_, DialectsRegistered> {
     /// Returns [`OlangError::MlirParse`] if syntax or dialect verification fails.
     pub fn parse_and_verify_stdin(&self, source: &str) -> OlangResult<VerifiedMlirText> {
         self.backend.parse_and_verify("<stdin>", source)
+    }
+
+    /// Materializes and verifies a strongly typed [`MlirModuleSpec`].
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Source filename or module label for diagnostics.
+    /// * `module_spec` - Typed [`MlirModuleSpec`] built via [`builder::MlirModuleBuilder`].
+    ///
+    /// # Returns
+    /// [`VerifiedMlirText`] canonical MLIR text.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] if MLIR construction or IRDL verification fails.
+    pub fn build_and_verify_module(
+        &self,
+        artifact_name: &str,
+        module_spec: &MlirModuleSpec,
+    ) -> OlangResult<VerifiedMlirText> {
+        self.backend
+            .build_and_verify_module(artifact_name, module_spec)
     }
 
     /// Returns the list of registered `olang` dialects (`["hloml", "oml"]`).

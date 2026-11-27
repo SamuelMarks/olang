@@ -89,7 +89,14 @@ fn sourced_error_variants_format_and_chain_sources() -> OlangResult<()> {
         spawn_err.to_string().contains("/bin/missing") && spawn_err.source().is_some(),
         "ProcessSpawn display and source",
     )?;
-    check(!format!("{io_err:?}{utf8_slice:?}{utf8_owned:?}{spawn_err:?}").is_empty(), "debug")?;
+    check(
+        !format!("{io_err:?}{utf8_slice:?}{utf8_owned:?}{spawn_err:?}").is_empty()
+            && io_err.format_compiler_diagnostic().is_none()
+            && utf8_slice.format_compiler_diagnostic().is_none()
+            && utf8_owned.format_compiler_diagnostic().is_none()
+            && spawn_err.format_compiler_diagnostic().is_none(),
+        "debug",
+    )?;
     Ok(())
 }
 
@@ -158,6 +165,10 @@ fn compiler_and_lit_variants_format_cleanly() -> OlangResult<()> {
         check(!variant.to_string().is_empty(), "display")?;
         check(!format!("{variant:?}").is_empty(), "debug")?;
         check(variant.source().is_none(), "sourceless")?;
+        check(
+            variant.format_compiler_diagnostic().is_none(),
+            "non-compiler-diag",
+        )?;
     }
     Ok(())
 }
@@ -232,6 +243,118 @@ fn oracle_corpus_and_audit_variants_format_cleanly() -> OlangResult<()> {
         check(!variant.to_string().is_empty(), "display")?;
         check(!format!("{variant:?}").is_empty(), "debug")?;
         check(variant.source().is_none(), "sourceless")?;
+        check(
+            variant.format_compiler_diagnostic().is_none(),
+            "non-compiler-diag",
+        )?;
+    }
+    Ok(())
+}
+
+/// Tests frontend syntax, typechecker, MLIR pass, LLVM codegen, linker, and runtime [`OlangError`] variants.
+///
+/// # Errors
+/// Returns an [`OlangError`] if any variant fails formatting or unexpectedly reports a `source()`.
+#[test]
+fn frontend_lowering_codegen_and_runtime_variants_format_cleanly() -> OlangResult<()> {
+    let variants = [
+        OlangError::Preprocess {
+            file: PathBuf::from("p.ml"),
+            line: 1,
+            message: String::from("bad #line directive"),
+        },
+        OlangError::Lexical {
+            file: PathBuf::from("lex.ml"),
+            line: 2,
+            column: 5,
+            message: String::from("unterminated comment"),
+        },
+        OlangError::Syntax {
+            file: PathBuf::from("syn.ml"),
+            line: 3,
+            column: 10,
+            expected: String::from("expression"),
+            found: String::from(";;"),
+        },
+        OlangError::NameResolution {
+            file: PathBuf::from("res.ml"),
+            line: 4,
+            column: 2,
+            symbol: String::from("foo"),
+            namespace: "value",
+            reason: String::from("unbound value"),
+        },
+        OlangError::TypeMismatch {
+            file: PathBuf::from("ty.ml"),
+            line: 5,
+            column: 8,
+            expected_ty: String::from("int"),
+            actual_ty: String::from("string"),
+            detail: String::from("incompatible types"),
+        },
+        OlangError::GadtScopeEscape {
+            file: PathBuf::from("gadt.ml"),
+            line: 6,
+            column: 4,
+            skolem_name: String::from("$a"),
+        },
+        OlangError::ModuleSignatureMismatch {
+            file: PathBuf::from("mod.ml"),
+            line: 7,
+            column: 1,
+            component: String::from("t"),
+            reason: String::from("missing type declaration"),
+        },
+        OlangError::RecursiveModuleUnsafe {
+            file: PathBuf::from("rec.ml"),
+            line: 8,
+            cycle_summary: String::from("A -> B -> A"),
+        },
+        OlangError::PatternCheck {
+            file: PathBuf::from("pat.ml"),
+            line: 9,
+            column: 3,
+            reason: String::from("refutation clause is inhabited"),
+        },
+        OlangError::CmiSerialization {
+            path: PathBuf::from("unit.ocmi"),
+            reason: String::from("invalid magic header"),
+        },
+        OlangError::AstLowering {
+            phase: "pattern-matrix",
+            file: PathBuf::from("low.ml"),
+            line: 10,
+            reason: String::from("unsupported node"),
+        },
+        OlangError::MlirPassFailure {
+            pass_name: "convert-hloml-to-oml",
+            artifact: String::from("unit.mlir"),
+            diagnostic: String::from("unconverted op"),
+        },
+        OlangError::LlvmCodegen {
+            target_triple: String::from("aarch64-apple-darwin"),
+            artifact: String::from("unit.o"),
+            reason: String::from("target machine failure"),
+        },
+        OlangError::NativeLink {
+            executable: PathBuf::from("a.out"),
+            reason: String::from("undefined symbol"),
+        },
+        OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("OSEC-2026-23 bounds violation"),
+        },
+    ];
+    for (idx, variant) in variants.iter().enumerate() {
+        check(!variant.to_string().is_empty(), "display")?;
+        check(!format!("{variant:?}").is_empty(), "debug")?;
+        check(variant.source().is_none(), "sourceless")?;
+        let expects_diag = idx <= 8 || idx == 10;
+        let _ = variant.format_sema_diagnostic();
+        check(
+            variant.format_compiler_diagnostic().is_some() == expects_diag,
+            "compiler-diag",
+        )?;
     }
     Ok(())
 }
