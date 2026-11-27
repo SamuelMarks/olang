@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-lower-oml"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Mid-end HLOML optimizations and multi-level HLOML -> OML -> LLVM MLIR dialect conversion"
+
+[dependencies]
+olang-error.workspace = true
+olang-lower-hloml.workspace = true
+olang-mlir.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

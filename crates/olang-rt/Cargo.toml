@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Clean-room OCaml 5.5.2 multicore domains, generational/major GC, continuation fibers, and C FFI runtime"
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+libc.workspace = true
+olang-error.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

@@ -8,13 +8,13 @@ use olang_error::{OlangError, OlangResult};
 use olang_fuzz_gen::{
     DeterministicRng, SynthContext, SynthProgram, SynthStep, run_fuzz_batch, shrink_failing_program,
 };
-use olang_oracle::OracleToolchain;
+use olang_oracle::{OracleToolchain, run_diff_oracle};
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
     process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
 };
 use olang_types::{
-    modes::{DeterministicSeed, OracleRunMode, ProcessExitCode},
+    modes::{ConcurrencyOutputPolicy, DeterministicSeed, OracleRunMode, ProcessExitCode},
     paths::SandboxDirPath,
 };
 
@@ -91,6 +91,19 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
             initial: 5,
             delta: 4,
         },
+        SynthStep::EffectMatchSyntax {
+            performed: 13,
+            offset: -3,
+        },
+        SynthStep::LabeledTupleIarrayAtomicLoc {
+            x: 8,
+            y: 15,
+            delta: 6,
+        },
+        SynthStep::PolyParamAndModularExplicit {
+            poly_arg: 21,
+            module_seed: 12,
+        },
     ];
     for step in &all_steps {
         check(
@@ -105,7 +118,7 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
         "step_count 0 rejected",
     )?;
 
-    let generated = SynthProgram::generate(DeterministicSeed::new(12345), 64)?;
+    let generated = SynthProgram::generate(DeterministicSeed::new(12345), 128)?;
     let generated_clone = clone_val(&generated);
     let manual = SynthProgram {
         seed: DeterministicSeed::new(7),
@@ -117,15 +130,24 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
         "SynthProgram traits",
     )?;
 
+    let manual_src = manual.render_ocaml_source();
     let ocaml_src = generated.render_ocaml_source();
-    check(
-        ocaml_src.contains("SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception")
-            && ocaml_src.contains("Effect.Deep.match_with")
-            && ocaml_src.contains("Effect.Shallow.fiber")
-            && ocaml_src.contains("Atomic.fetch_and_add")
-            && ocaml_src.contains("Bump"),
-        "rendered OCaml source contains all 5 construct families",
-    )?;
+    for rendered in [&manual_src, &ocaml_src] {
+        check(
+            rendered.contains("SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception")
+                && rendered.contains("Effect.Deep.match_with")
+                && rendered.contains("Effect.Shallow.fiber")
+                && rendered.contains("Atomic.fetch_and_add")
+                && rendered.contains("Bump")
+                && rendered.contains("effect (StepMatch")
+                && rendered.contains("(~x, ~y)")
+                && rendered.contains(": int iarray")
+                && rendered.contains("[%atomic.loc")
+                && rendered.contains("(f : 'a. 'a -> 'a)")
+                && rendered.contains("(module M : SEED)"),
+            "rendered OCaml source contains all 8 OCaml 5.0-5.5 construct families",
+        )?;
+    }
     Ok(())
 }
 
@@ -144,28 +166,36 @@ fn shrink_failing_program_covers_all_loop_and_predicate_branches() -> OlangResul
         context: SynthContext::default(),
         steps: vec![
             SynthStep::ShallowEffectHandler { base: 1 },
-            SynthStep::ShallowEffectHandler { base: 2 },
-            SynthStep::ShallowEffectHandler { base: 3 },
-            SynthStep::ShallowEffectHandler { base: 4 },
+            SynthStep::EffectMatchSyntax {
+                performed: 2,
+                offset: 5,
+            },
+            SynthStep::LabeledTupleIarrayAtomicLoc {
+                x: 3,
+                y: 4,
+                delta: 1,
+            },
+            SynthStep::PolyParamAndModularExplicit {
+                poly_arg: 9,
+                module_seed: 6,
+            },
         ],
     };
 
+    let target_a = SynthStep::EffectMatchSyntax {
+        performed: 2,
+        offset: 5,
+    };
+    let target_b = SynthStep::PolyParamAndModularExplicit {
+        poly_arg: 9,
+        module_seed: 6,
+    };
     let shrunk_to_two = shrink_failing_program(&multi, &mut |cand| {
-        let has_two = cand
-            .steps
-            .contains(&SynthStep::ShallowEffectHandler { base: 2 });
-        let has_four = cand
-            .steps
-            .contains(&SynthStep::ShallowEffectHandler { base: 4 });
-        has_two && has_four
+        cand.steps.contains(&target_a) && cand.steps.contains(&target_b)
     });
     check(
-        shrunk_to_two.steps
-            == vec![
-                SynthStep::ShallowEffectHandler { base: 2 },
-                SynthStep::ShallowEffectHandler { base: 4 },
-            ],
-        "shrunk preserving required two steps",
+        shrunk_to_two.steps == vec![target_a, target_b],
+        "shrunk preserving required OCaml 5.3 and 5.5 steps",
     )?;
 
     let shrunk_to_one = shrink_failing_program(&multi, &mut |_cand| true);
@@ -273,9 +303,58 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
         let live_dir = SandboxDirPath::new(
             std::env::temp_dir().join(format!("olang_fuzz_cov_{}", std::process::id())),
         )?;
+        StdFs.create_dir_all(live_dir.as_path())?;
+        let all_variants_prog = SynthProgram {
+            seed: DeterministicSeed::new(99),
+            context: SynthContext::default(),
+            steps: vec![
+                SynthStep::AdtPatternMatch { a: 8, b: 3 },
+                SynthStep::ClosureAndFunctor {
+                    capture: 4,
+                    functor_seed: 7,
+                },
+                SynthStep::DeepEffectHandler {
+                    performed: 5,
+                    multiplier: 3,
+                },
+                SynthStep::ShallowEffectHandler { base: 9 },
+                SynthStep::AtomicSequence {
+                    initial: 2,
+                    delta: 6,
+                },
+                SynthStep::EffectMatchSyntax {
+                    performed: 11,
+                    offset: 4,
+                },
+                SynthStep::LabeledTupleIarrayAtomicLoc {
+                    x: 12,
+                    y: 7,
+                    delta: 5,
+                },
+                SynthStep::PolyParamAndModularExplicit {
+                    poly_arg: 19,
+                    module_seed: 14,
+                },
+            ],
+        };
+        let all_ml = live_dir.join_indexed_ml("all_variants", 0);
+        StdFs.write_bytes(
+            all_ml.as_path(),
+            all_variants_prog.render_ocaml_source().as_bytes(),
+        )?;
+        let all_sb = live_dir.join_indexed_subdir("sb_all", 0);
+        let all_res = run_diff_oracle(
+            &all_ml,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &live_tc,
+            &all_sb,
+            &StdFs,
+            &OSProcessRunner,
+        );
         let live_res = run_fuzz_batch(
             DeterministicSeed::new(42),
-            2,
+            4,
             &live_dir,
             OracleRunMode::CalibrateBytecodeVsNative,
             &live_tc,
@@ -283,9 +362,10 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
             &OSProcessRunner,
         );
         let _ = StdFs.remove_dir_all(live_dir.as_path());
+        let _ = all_res?;
         check(
-            live_res? == 2,
-            "live OCaml 5.x calibrated 2 synthesized programs",
+            live_res? == 4,
+            "live OCaml 5.5.2 calibrated 4 synthesized programs",
         )?;
     }
     Ok(())

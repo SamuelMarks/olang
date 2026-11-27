@@ -352,6 +352,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "olang-codegen"
+version = "0.1.0"
+dependencies = [
+ "mlir-sys",
+ "olang-error",
+ "olang-mlir",
+ "olang-ports",
+ "olang-types",
+]
+
+[[package]]
 name = "olang-corpus"
 version = "0.1.0"
 dependencies = [
@@ -361,6 +372,24 @@ dependencies = [
  "serde",
  "sha2",
  "toml",
+]
+
+[[package]]
+name = "olang-driver"
+version = "0.1.0"
+dependencies = [
+ "olang-codegen",
+ "olang-error",
+ "olang-fc1",
+ "olang-lower-hloml",
+ "olang-lower-oml",
+ "olang-mlir",
+ "olang-opt",
+ "olang-ports",
+ "olang-rt",
+ "olang-sema",
+ "olang-syntax",
+ "olang-types",
 ]
 
 [[package]]
@@ -375,6 +404,8 @@ name = "olang-fc1"
 version = "0.1.0"
 dependencies = [
  "olang-error",
+ "olang-lower-hloml",
+ "olang-mlir",
  "olang-ports",
  "olang-sema",
  "olang-syntax",
@@ -397,6 +428,28 @@ version = "0.1.0"
 dependencies = [
  "olang-error",
  "olang-ports",
+ "olang-types",
+]
+
+[[package]]
+name = "olang-lower-hloml"
+version = "0.1.0"
+dependencies = [
+ "olang-error",
+ "olang-mlir",
+ "olang-ports",
+ "olang-sema",
+ "olang-syntax",
+ "olang-types",
+]
+
+[[package]]
+name = "olang-lower-oml"
+version = "0.1.0"
+dependencies = [
+ "olang-error",
+ "olang-lower-hloml",
+ "olang-mlir",
  "olang-types",
 ]
 
@@ -451,6 +504,15 @@ dependencies = [
  "serde_json",
  "syn 2.0.119",
  "toml",
+]
+
+[[package]]
+name = "olang-rt"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "olang-error",
+ "olang-types",
 ]
 
 [[package]]

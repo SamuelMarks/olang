@@ -3633,7 +3633,6 @@ impl<'a> TypeChecker<'a> {
         } else {
             expected.unwrap_or_else(|| self.arena.fresh_var(self.level).1)
         };
-        let expected_owner = self.head_stamp_of(rec_ty)?;
 
         for rf in fields {
             let expected_fty = if let Some(ifields) = inline_fields {
@@ -3651,6 +3650,7 @@ impl<'a> TypeChecker<'a> {
                         )
                     })?
             } else {
+                let expected_owner = self.head_stamp_of(rec_ty)?;
                 let finfo = self.env.resolve_field(
                     self.arena,
                     &rf.field,

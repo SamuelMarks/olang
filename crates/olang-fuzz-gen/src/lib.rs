@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Deterministic type- and effect-directed OCaml 5 program synthesizer and reducer.
+//! Deterministic type- and effect-directed OCaml 5.0–5.5.2 program synthesizer and reducer.
 //!
-//! Generates terminating, statically well-typed clean-room OCaml 5 `.ml` programs
+//! Generates terminating, statically well-typed clean-room OCaml 5.5.2 `.ml` programs
 //! exercising algebraic data types, inline records, pattern guards, curried closures,
-//! applicative functors, deep and shallow algebraic effect handlers, and `Atomic.t`
-//! operations, and executes them through `olang-oracle`.
+//! applicative functors, deep and shallow algebraic effect handlers, OCaml 5.3 `match ... with effect`
+//! arms, OCaml 5.4 labeled tuples / `iarray` / `[@atomic]` `[%atomic.loc ...]`, OCaml 5.5
+//! higher-rank polymorphic parameters / modular explicits, and `Atomic.t` operations,
+//! and executes them through `olang-oracle`.
 
 use std::fmt::Write as _;
 use std::num::{NonZeroU64, NonZeroUsize};
@@ -117,6 +119,29 @@ pub enum SynthStep {
         /// Delta added via `Atomic.fetch_and_add`.
         delta: i32,
     },
+    /// OCaml 5.3 `match ... with | effect ...` deep effect pattern-matching handler step.
+    EffectMatchSyntax {
+        /// Performed effect argument.
+        performed: i32,
+        /// Continuation offset added inside the `effect` handler arm.
+        offset: i32,
+    },
+    /// OCaml 5.4 labeled tuple (`~x, ~y`), `: int iarray`, and `[@atomic]` / `[%atomic.loc ...]` step.
+    LabeledTupleIarrayAtomicLoc {
+        /// First labeled tuple component (`~x`).
+        x: i32,
+        /// Second labeled tuple component (`~y`).
+        y: i32,
+        /// Delta added via `Atomic.Loc.fetch_and_add`.
+        delta: i32,
+    },
+    /// OCaml 5.5 higher-rank polymorphic parameter (`'a. 'a -> 'a`) and modular explicit `(module M : SEED)` step.
+    PolyParamAndModularExplicit {
+        /// Integer passed through the higher-rank polymorphic parameter.
+        poly_arg: i32,
+        /// Concrete integer exported by the local `SEED` module argument.
+        module_seed: i32,
+    },
 }
 
 /// Complete synthesized, well-typed, terminating OCaml 5 program.
@@ -142,15 +167,19 @@ impl SynthProgram {
     #[must_use]
     pub fn generate_non_empty(seed: DeterministicSeed, step_count: NonZeroUsize) -> Self {
         let mut rng = DeterministicRng::new(seed);
-        let five = NonZeroUsize::MIN.saturating_add(4);
+        let eight = NonZeroUsize::MIN.saturating_add(7);
         let mut ctx = SynthContext {
             int_bindings: vec![String::from("acc_0")],
-            effect_ops: vec![String::from("StepDeep"), String::from("StepShallow")],
+            effect_ops: vec![
+                String::from("StepDeep"),
+                String::from("StepShallow"),
+                String::from("StepMatch"),
+            ],
         };
         let mut steps = Vec::with_capacity(step_count.get());
 
         for idx in 0..step_count.get() {
-            let kind = rng.next_index(five);
+            let kind = rng.next_index(eight);
             let step = match kind {
                 0 => SynthStep::AdtPatternMatch {
                     a: rng.next_small_i32(),
@@ -167,9 +196,22 @@ impl SynthProgram {
                 3 => SynthStep::ShallowEffectHandler {
                     base: rng.next_small_i32(),
                 },
-                _ => SynthStep::AtomicSequence {
+                4 => SynthStep::AtomicSequence {
                     initial: rng.next_small_i32(),
                     delta: rng.next_small_i32(),
+                },
+                5 => SynthStep::EffectMatchSyntax {
+                    performed: rng.next_small_i32(),
+                    offset: rng.next_small_i32(),
+                },
+                6 => SynthStep::LabeledTupleIarrayAtomicLoc {
+                    x: rng.next_small_i32(),
+                    y: rng.next_small_i32(),
+                    delta: rng.next_small_i32(),
+                },
+                _ => SynthStep::PolyParamAndModularExplicit {
+                    poly_arg: rng.next_small_i32(),
+                    module_seed: rng.next_small_i32(),
                 },
             };
             ctx.int_bindings
@@ -218,16 +260,21 @@ impl SynthProgram {
         );
         let _ = writeln!(
             out,
-            "(* SPEC: specs/06-effects-and-fibers.md#deep-and-shallow-handlers *)"
+            "(* SPEC: specs/06-effects-and-fibers.md#deep-effect-pattern-matching-syntax *)"
         );
         let _ = writeln!(out, "type shape =");
         let _ = writeln!(out, "  | Inline of {{ x : int; y : int }}");
         let _ = writeln!(out, "  | Pair of int * int");
         let _ = writeln!(out, "  | Single of int");
+        let _ = writeln!(
+            out,
+            "type atomic_cell = {{ mutable count : int [@atomic] }}"
+        );
         let _ = writeln!(out, "module type SEED = sig val v : int end");
         let _ = writeln!(out, "module Bump (S : SEED) = struct let out = S.v + 7 end");
         let _ = writeln!(out, "type _ Effect.t += StepDeep : int -> int Effect.t");
         let _ = writeln!(out, "type _ Effect.t += StepShallow : int -> int Effect.t");
+        let _ = writeln!(out, "type _ Effect.t += StepMatch : int -> int Effect.t");
         let _ = writeln!(out, "let () =");
         let _ = writeln!(out, "  let acc = ref 0 in");
 
@@ -329,7 +376,103 @@ fn render_step(out: &mut String, idx: usize, step: &SynthStep) {
             );
             let _ = writeln!(out, "  acc := !acc + prev_{idx} + Atomic.get at_{idx};");
         }
+        SynthStep::EffectMatchSyntax { performed, offset } => {
+            render_effect_match_step(out, idx, *performed, *offset);
+        }
+        SynthStep::LabeledTupleIarrayAtomicLoc { x, y, delta } => {
+            render_ocaml54_step(out, idx, *x, *y, *delta);
+        }
+        SynthStep::PolyParamAndModularExplicit {
+            poly_arg,
+            module_seed,
+        } => {
+            render_ocaml55_step(out, idx, *poly_arg, *module_seed);
+        }
     }
+}
+
+/// Appends an OCaml 5.3 `match ... with | effect ...` deep handler step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `performed` - Effect payload integer.
+/// * `offset` - Continuation offset added inside the `effect` arm.
+fn render_effect_match_step(out: &mut String, idx: usize, performed: i32, offset: i32) {
+    let _ = writeln!(
+        out,
+        "  let em_{idx} = match Effect.perform (StepMatch ({performed})) + 3 with"
+    );
+    let _ = writeln!(out, "    | v -> v");
+    let _ = writeln!(
+        out,
+        "    | effect (StepMatch n), k -> Effect.Deep.continue k (n + ({offset})) in"
+    );
+    let _ = writeln!(out, "  acc := !acc + em_{idx};");
+}
+
+/// Appends an OCaml 5.4 labeled-tuple, `: int iarray`, and `[@atomic]` / `[%atomic.loc ...]` step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `x` - First labeled tuple component (`~x`).
+/// * `y` - Second labeled tuple component (`~y`).
+/// * `delta` - Delta added via `Atomic.Loc.fetch_and_add`.
+fn render_ocaml54_step(out: &mut String, idx: usize, x: i32, y: i32, delta: i32) {
+    let _ = writeln!(
+        out,
+        "  let lt_{idx} : x:int * y:int = (let x = ({x}) in let y = ({y}) in (~x, ~y)) in"
+    );
+    let _ = writeln!(out, "  let (~x:lx_{idx}, ~y:ly_{idx}) = lt_{idx} in");
+    let _ = writeln!(
+        out,
+        "  let ia_{idx} : int iarray = [| lx_{idx}; ly_{idx} |] in"
+    );
+    let _ = writeln!(
+        out,
+        "  let ia_sum_{idx} = (match ia_{idx} with [| a; b |] -> a + b | _ -> 0) + Iarray.length ia_{idx} in"
+    );
+    let _ = writeln!(out, "  let rc_{idx} = {{ count = ia_sum_{idx} }} in");
+    let _ = writeln!(
+        out,
+        "  let prev_loc_{idx} = Atomic.Loc.fetch_and_add [%atomic.loc rc_{idx}.count] ({delta}) in"
+    );
+    let _ = writeln!(
+        out,
+        "  let _cas_loc_{idx} = Atomic.Loc.compare_and_set [%atomic.loc rc_{idx}.count] (prev_loc_{idx} + ({delta})) lx_{idx} in"
+    );
+    let _ = writeln!(
+        out,
+        "  acc := !acc + prev_loc_{idx} + Atomic.Loc.get [%atomic.loc rc_{idx}.count];"
+    );
+}
+
+/// Appends an OCaml 5.5 higher-rank polymorphic parameter and modular explicit step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding and module names.
+/// * `poly_arg` - Integer passed through `(f : 'a. 'a -> 'a)`.
+/// * `module_seed` - Integer bound in the local `SEED` module argument.
+fn render_ocaml55_step(out: &mut String, idx: usize, poly_arg: i32, module_seed: i32) {
+    let _ = writeln!(
+        out,
+        "  let poly_fn_{idx} (f : 'a. 'a -> 'a) = if f true then f ({poly_arg}) else 0 in"
+    );
+    let _ = writeln!(
+        out,
+        "  let mod_fn_{idx} (module M : SEED) (extra : int) = M.v + extra in"
+    );
+    let _ = writeln!(
+        out,
+        "  let module S_{idx} = struct let v = ({module_seed}) end in"
+    );
+    let _ = writeln!(
+        out,
+        "  let pm_{idx} = poly_fn_{idx} (fun z -> z) + mod_fn_{idx} (module S_{idx}) 4 in"
+    );
+    let _ = writeln!(out, "  acc := !acc + pm_{idx};");
 }
 
 /// Minimizes a failing [`SynthProgram`] by removing redundant [`SynthStep`] items while `predicate` holds.
@@ -395,12 +538,12 @@ pub fn run_fuzz_batch(
         });
     }
     fs.create_dir_all(out_dir.as_path())?;
-    let five_steps = NonZeroUsize::MIN.saturating_add(4);
+    let eight_steps = NonZeroUsize::MIN.saturating_add(7);
 
     for offset in 0..program_count {
         let offset_u64 = u64::try_from(offset).unwrap_or(0);
         let seed = DeterministicSeed::new(base_seed.raw().wrapping_add(offset_u64));
-        let prog = SynthProgram::generate_non_empty(seed, five_steps);
+        let prog = SynthProgram::generate_non_empty(seed, eight_steps);
         let validated_ml = out_dir.join_indexed_ml("fuzz", offset);
         fs.write_bytes(
             validated_ml.as_path(),

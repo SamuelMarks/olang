@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Strongly typed MLIR module, function, CFG, `hloml`, `oml`, and `llvm` dialect builders.
 //!
-//! Provides [`MlirModuleBuilder`], [`FunctionBuilder`], [`HlomlBuilder`], [`OmlBuilder`], and
-//! [`LlvmDialectBuilder`] without primitive string obsession, materializing verified `melior`
-//! LLVM/MLIR 23 modules via [`crate::MlirBackendPort::build_and_verify_module`].
+//! Provides [`crate::builder::MlirModuleBuilder`], [`crate::builder::FunctionBuilder`],
+//! [`crate::builder::HlomlBuilder`], [`crate::builder::OmlBuilder`], and
+//! [`crate::builder::LlvmDialectBuilder`] without primitive string obsession, materializing verified
+//! `melior` LLVM/MLIR 23 modules via [`crate::MlirBackendPort::build_and_verify_module`].
 
 use olang_error::{OlangError, OlangResult};
 

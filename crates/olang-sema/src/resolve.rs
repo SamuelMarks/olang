@@ -18,7 +18,7 @@ use olang_syntax::{
     source_map::{LogicalLocation, SourceMap},
 };
 use olang_types::{
-    compiler::{LowerIdent, StampId, SymbolId, TypeLevel, UpperIdent},
+    compiler::{LabelIdent, LowerIdent, StampId, SymbolId, TypeLevel, UpperIdent},
     span::SourceSpan,
 };
 
@@ -1645,10 +1645,30 @@ fn register_effect_module(arena: &mut TypeArena, env: &mut LexicalEnv, t_exn: Ty
         local_scope_depth: None,
     });
 
+    let (vs1, _) = arena.fresh_var(TypeLevel::ROOT);
+    let (vs2, _) = arena.fresh_var(TypeLevel::ROOT);
+    arena.register_type_decl(TypeDeclInfo {
+        stamp: builtin_stamps::SHALLOW_CONT,
+        display_name: String::from("Effect.Shallow.continuation"),
+        param_vars: vec![vs1, vs2],
+        variances: vec![Variance::Contravariant, Variance::Covariant],
+        injectivities: vec![InjectivityFlag::NonInjective, InjectivityFlag::NonInjective],
+        manifest: None,
+        kind: SemTypeKind::Abstract,
+        private_flag: PrivateFlag::Public,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+
     let deep_mod = build_effect_deep_sig(arena, env, t_exn);
     let deep_sig = arena.alloc_sig(SemSig::Structure(Box::new(deep_mod)));
     let deep_stamp = arena.fresh_stamp();
     env.register_module_stamp(deep_stamp, deep_sig);
+
+    let shallow_mod = build_effect_shallow_sig(arena, t_exn);
+    let shallow_sig = arena.alloc_sig(SemSig::Structure(Box::new(shallow_mod)));
+    let shallow_stamp = arena.fresh_stamp();
+    env.register_module_stamp(shallow_stamp, shallow_sig);
 
     let mut eff_mod = ModuleSigBody::default();
     eff_mod
@@ -1659,6 +1679,13 @@ fn register_effect_module(arena: &mut TypeArena, env: &mut LexicalEnv, t_exn: Ty
         SigModuleEntry {
             stamp: deep_stamp,
             sig_id: deep_sig,
+        },
+    );
+    eff_mod.modules.insert(
+        String::from("Shallow"),
+        SigModuleEntry {
+            stamp: shallow_stamp,
+            sig_id: shallow_sig,
         },
     );
     let (va, ta) = arena.fresh_var(TypeLevel::ROOT);
@@ -1854,7 +1881,176 @@ fn build_effect_deep_sig(
     deep_mod
 }
 
-/// Registers `Atomic` (with OCaml 5.4 `Atomic.Loc`) and `Domain`.
+/// Registers the `Effect.Shallow.handler` record type and returns its [`FieldInfo`] list.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `t_exn` - `exn` [`TypeId`].
+///
+/// # Returns
+/// Vector of `retc`, `exnc`, and higher-rank `effc` [`FieldInfo`] descriptors.
+fn register_shallow_handler_type(arena: &mut TypeArena, t_exn: TypeId) -> Vec<FieldInfo> {
+    let (vh_a, th_a) = arena.fresh_var(TypeLevel::ROOT);
+    let (vh_b, th_b) = arena.fresh_var(TypeLevel::ROOT);
+    let (vh_c, th_c) = arena.fresh_var(TypeLevel::ROOT);
+    let c_eff = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::EFFECT_T,
+        display_name: String::from("Effect.t"),
+        args: vec![th_c],
+    });
+    let ca_cont = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::SHALLOW_CONT,
+        display_name: String::from("Effect.Shallow.continuation"),
+        args: vec![th_c, th_a],
+    });
+    let cont_to_b = arr(arena, ca_cont, th_b);
+    let opt_cont_to_b = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::OPTION,
+        display_name: String::from("option"),
+        args: vec![cont_to_b],
+    });
+    let effc_body = arr(arena, c_eff, opt_cont_to_b);
+    let effc_poly = arena.alloc(Ty::Poly(TypeScheme {
+        vars: vec![vh_c],
+        body: effc_body,
+    }));
+    let retc_ty = arr(arena, th_a, th_b);
+    let exnc_ty = arr(arena, t_exn, th_b);
+    let handler_fields = vec![
+        FieldInfo {
+            name: String::from("retc"),
+            owner_stamp: builtin_stamps::SHALLOW_HANDLER,
+            owner_name: String::from("Effect.Shallow.handler"),
+            type_params: vec![vh_a, vh_b],
+            owner_args: vec![th_a, th_b],
+            field_ty: retc_ty,
+            mutability: MutableFlag::Immutable,
+            atomic: AtomicFieldFlag::Standard,
+            slot_index: 0,
+        },
+        FieldInfo {
+            name: String::from("exnc"),
+            owner_stamp: builtin_stamps::SHALLOW_HANDLER,
+            owner_name: String::from("Effect.Shallow.handler"),
+            type_params: vec![vh_a, vh_b],
+            owner_args: vec![th_a, th_b],
+            field_ty: exnc_ty,
+            mutability: MutableFlag::Immutable,
+            atomic: AtomicFieldFlag::Standard,
+            slot_index: 1,
+        },
+        FieldInfo {
+            name: String::from("effc"),
+            owner_stamp: builtin_stamps::SHALLOW_HANDLER,
+            owner_name: String::from("Effect.Shallow.handler"),
+            type_params: vec![vh_a, vh_b],
+            owner_args: vec![th_a, th_b],
+            field_ty: effc_poly,
+            mutability: MutableFlag::Immutable,
+            atomic: AtomicFieldFlag::Standard,
+            slot_index: 2,
+        },
+    ];
+    arena.register_type_decl(TypeDeclInfo {
+        stamp: builtin_stamps::SHALLOW_HANDLER,
+        display_name: String::from("Effect.Shallow.handler"),
+        param_vars: vec![vh_a, vh_b],
+        variances: vec![Variance::Contravariant, Variance::Invariant],
+        injectivities: vec![InjectivityFlag::NonInjective, InjectivityFlag::NonInjective],
+        manifest: None,
+        kind: SemTypeKind::Record(handler_fields.clone()),
+        private_flag: PrivateFlag::Public,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+    handler_fields
+}
+
+/// Builds `Effect.Shallow` signature body including `handler`, `fiber`, `continue_with`, and `discontinue_with`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `t_exn` - `exn` [`TypeId`].
+///
+/// # Returns
+/// Populated [`ModuleSigBody`] for `Effect.Shallow`.
+fn build_effect_shallow_sig(arena: &mut TypeArena, t_exn: TypeId) -> ModuleSigBody {
+    let handler_fields = register_shallow_handler_type(arena, t_exn);
+    let mut shallow_mod = ModuleSigBody::default();
+    shallow_mod
+        .types
+        .insert(String::from("continuation"), builtin_stamps::SHALLOW_CONT);
+    shallow_mod
+        .types
+        .insert(String::from("handler"), builtin_stamps::SHALLOW_HANDLER);
+    shallow_mod.types.insert(
+        String::from("effect_handler"),
+        builtin_stamps::SHALLOW_HANDLER,
+    );
+    for f in handler_fields {
+        shallow_mod.fields.insert(f.name.clone(), f);
+    }
+
+    let (vf_a, tf_a) = arena.fresh_var(TypeLevel::ROOT);
+    let (vf_b, tf_b) = arena.fresh_var(TypeLevel::ROOT);
+    let f_ab = arr(arena, tf_a, tf_b);
+    let cont_ab = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::SHALLOW_CONT,
+        display_name: String::from("Effect.Shallow.continuation"),
+        args: vec![tf_a, tf_b],
+    });
+    let fiber_fn = arr(arena, f_ab, cont_ab);
+    shallow_mod.values.insert(
+        String::from("fiber"),
+        SigValueEntry {
+            scheme: TypeScheme {
+                vars: vec![vf_a, vf_b],
+                body: fiber_fn,
+            },
+            symbol_id: None,
+        },
+    );
+
+    let (va, ta) = arena.fresh_var(TypeLevel::ROOT);
+    let (vb, tb) = arena.fresh_var(TypeLevel::ROOT);
+    let (vc, tc) = arena.fresh_var(TypeLevel::ROOT);
+    let k_ab = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::SHALLOW_CONT,
+        display_name: String::from("Effect.Shallow.continuation"),
+        args: vec![ta, tb],
+    });
+    let h_bc = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::SHALLOW_HANDLER,
+        display_name: String::from("Effect.Shallow.handler"),
+        args: vec![tb, tc],
+    });
+    let h_to_c = arr(arena, h_bc, tc);
+    let cw_fn = arr2(arena, k_ab, ta, h_to_c);
+    let dw_fn = arr2(arena, k_ab, t_exn, h_to_c);
+    shallow_mod.values.insert(
+        String::from("continue_with"),
+        SigValueEntry {
+            scheme: TypeScheme {
+                vars: vec![va, vb, vc],
+                body: cw_fn,
+            },
+            symbol_id: None,
+        },
+    );
+    shallow_mod.values.insert(
+        String::from("discontinue_with"),
+        SigValueEntry {
+            scheme: TypeScheme {
+                vars: vec![va, vb, vc],
+                body: dw_fn,
+            },
+            symbol_id: None,
+        },
+    );
+    shallow_mod
+}
+
+/// Registers `Atomic` (with OCaml 5.4 `Atomic.Loc`) and `Domain` (with `Domain.DLS`).
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
@@ -1869,6 +2065,7 @@ fn register_atomic_and_domain_modules(
         (builtin_stamps::ATOMIC_T, "Atomic.t"),
         (builtin_stamps::ATOMIC_LOC, "Atomic.Loc.t"),
         (builtin_stamps::DOMAIN_T, "Domain.t"),
+        (builtin_stamps::DLS_KEY, "Domain.DLS.key"),
     ] {
         let (pv, _) = arena.fresh_var(TypeLevel::ROOT);
         arena.register_type_decl(TypeDeclInfo {
@@ -1902,10 +2099,22 @@ fn register_atomic_and_domain_modules(
     let atom_stamp = arena.fresh_stamp();
     env.insert_module("Atomic", atom_stamp, atom_sig, None);
 
+    let dls_mod = build_domain_dls_sig(arena, p);
+    let dls_sig = arena.alloc_sig(SemSig::Structure(Box::new(dls_mod)));
+    let dls_stamp = arena.fresh_stamp();
+    env.register_module_stamp(dls_stamp, dls_sig);
+
     let mut dom_mod = ModuleSigBody::default();
     dom_mod
         .types
         .insert(String::from("t"), builtin_stamps::DOMAIN_T);
+    dom_mod.modules.insert(
+        String::from("DLS"),
+        SigModuleEntry {
+            stamp: dls_stamp,
+            sig_id: dls_sig,
+        },
+    );
     let (v, tv) = arena.fresh_var(TypeLevel::ROOT);
     let dom_a = arena.alloc(Ty::Constr {
         stamp: builtin_stamps::DOMAIN_T,
@@ -1938,6 +2147,75 @@ fn register_atomic_and_domain_modules(
     let dom_sig = arena.alloc_sig(SemSig::Structure(Box::new(dom_mod)));
     let dom_stamp = arena.fresh_stamp();
     env.insert_module("Domain", dom_stamp, dom_sig, None);
+}
+
+/// Builds `Domain.DLS` signature body (`key`, `new_key`, `get`, `set`).
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `p` - Cached [`PreludePrims`].
+///
+/// # Returns
+/// Populated [`ModuleSigBody`] for `Domain.DLS`.
+fn build_domain_dls_sig(arena: &mut TypeArena, p: PreludePrims) -> ModuleSigBody {
+    let mut dls_mod = ModuleSigBody::default();
+    dls_mod
+        .types
+        .insert(String::from("key"), builtin_stamps::DLS_KEY);
+    let (v, tv) = arena.fresh_var(TypeLevel::ROOT);
+    let key_a = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::DLS_KEY,
+        display_name: String::from("Domain.DLS.key"),
+        args: vec![tv],
+    });
+    let split_fn = arr(arena, tv, tv);
+    let opt_split = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::OPTION,
+        display_name: String::from("option"),
+        args: vec![split_fn],
+    });
+    let init_thunk = arr(arena, p.unit, tv);
+    let init_to_key = arr(arena, init_thunk, key_a);
+    let split_lbl =
+        LabelIdent::new("split_from_parent").map_or(ParamLabel::Nolabel, ParamLabel::Optional);
+    let new_key_fn = arena.alloc(Ty::Arrow {
+        label: split_lbl,
+        domain: opt_split,
+        codomain: init_to_key,
+    });
+    let get_fn = arr(arena, key_a, tv);
+    let set_fn = arr2(arena, key_a, tv, p.unit);
+    dls_mod.values.insert(
+        String::from("new_key"),
+        SigValueEntry {
+            scheme: TypeScheme {
+                vars: vec![v],
+                body: new_key_fn,
+            },
+            symbol_id: None,
+        },
+    );
+    dls_mod.values.insert(
+        String::from("get"),
+        SigValueEntry {
+            scheme: TypeScheme {
+                vars: vec![v],
+                body: get_fn,
+            },
+            symbol_id: None,
+        },
+    );
+    dls_mod.values.insert(
+        String::from("set"),
+        SigValueEntry {
+            scheme: TypeScheme {
+                vars: vec![v],
+                body: set_fn,
+            },
+            symbol_id: None,
+        },
+    );
+    dls_mod
 }
 
 /// Builds operations (`get`, `set`, `exchange`, `compare_and_set`, `fetch_and_add`, optional `make`) for `Atomic` / `Atomic.Loc`.

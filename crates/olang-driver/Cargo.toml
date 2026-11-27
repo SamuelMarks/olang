@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+
+[package]
+name = "olang-driver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+description = "Top-level olang compiler driver, stdlib archive builder, and native link pipeline"
+
+[dependencies]
+olang-codegen.workspace = true
+olang-error.workspace = true
+olang-fc1.workspace = true
+olang-lower-hloml.workspace = true
+olang-lower-oml.workspace = true
+olang-mlir.workspace = true
+olang-opt.workspace = true
+olang-ports.workspace = true
+olang-rt.workspace = true
+olang-sema.workspace = true
+olang-syntax.workspace = true
+olang-types.workspace = true
+
+[lints]
+workspace = true

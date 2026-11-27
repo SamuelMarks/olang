@@ -9,7 +9,11 @@ use std::path::{Path, PathBuf};
 
 use olang_error::OlangResult;
 use olang_ports::fs::FsPort;
-use olang_syntax::parser::{parse_implementation_with_source_map, parse_interface_with_source_map};
+use olang_syntax::{
+    ast::ImplementationUnit,
+    parser::{parse_implementation_with_source_map, parse_interface_with_source_map},
+    source_map::SourceMap,
+};
 use olang_types::compiler::ExprId;
 
 /// Core expression, pattern, `let`, and type-declaration typechecker.
@@ -71,6 +75,10 @@ pub struct TypedModule {
     pub symbols: SymbolTable,
     /// Emitted non-fatal warnings (`not exhaustive`, `unused` match arm).
     pub warnings: Vec<SemaDiagnostic>,
+    /// Parsed `.ml` [`ImplementationUnit`] (`Some` for `.ml` units, `None` for `.mli` interfaces).
+    pub ast_unit: Option<ImplementationUnit>,
+    /// Logical `#line`-resolved [`SourceMap`] of the primary source unit.
+    pub source_map: SourceMap,
 }
 
 /// Type-checks a `.ml` implementation unit (automatically checking against a sibling `.mli` if present on `fs`!).
@@ -150,6 +158,8 @@ pub fn check_implementation(
         mli_coercion,
         symbols,
         warnings,
+        ast_unit: Some(unit),
+        source_map,
     })
 }
 
@@ -197,6 +207,8 @@ pub fn check_interface(
         mli_coercion: None,
         symbols,
         warnings,
+        ast_unit: None,
+        source_map,
     })
 }
 

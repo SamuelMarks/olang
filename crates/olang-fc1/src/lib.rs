@@ -3,12 +3,14 @@
 //!
 //! Executes preprocessing (`-E`), UTF-8 lexical tokenization (`-dump-tokens`), canonical
 //! AST unparsing (`-fdebug-unparse`), OCaml 5.5.2 semantic type-checking (`-fsyntax-only`),
-//! resolved symbol table dumping (`-fdebug-dump-symbols`), and `.ocmi` compiled interface
-//! emission (`-emit-cmi`).
+//! resolved symbol table dumping (`-fdebug-dump-symbols`), `.ocmi` compiled interface
+//! emission (`-emit-cmi`), and `hloml` MLIR dialect lowering (`-emit-hloml`).
 
 use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
+use olang_lower_hloml::{lower_implementation_to_hloml, lower_interface_to_hloml};
+use olang_mlir::MeliorBackend;
 use olang_ports::fs::FsPort;
 use olang_sema::{
     SemaConfig, TypedModule, check_implementation, check_interface, checker::SemaDiagnostic,
@@ -266,83 +268,123 @@ pub fn execute_fc1_full(cmd: &Fc1Command, fs: &dyn FsPort) -> OlangResult<Fc1Exe
                 include_dirs: include_dirs.clone(),
                 emit_ocmi_output: output_path.clone(),
             };
-            match phase {
-                FrontendPhase::Preprocess => {
-                    let unit = preprocess_source(
-                        input.as_path(),
-                        &source_text,
-                        &PreprocessConfig::default(),
-                        None,
-                    )?;
-                    Ok(Fc1Execution {
-                        stdout: unit.text,
-                        stderr: String::new(),
-                    })
+            run_fc1_phase(*phase, input, &source_text, &sema_cfg, fs)
+        }
+    }
+}
+
+/// Dispatches a single [`FrontendPhase`] on pre-loaded `source_text`.
+///
+/// # Arguments
+/// * `phase` - Selected [`FrontendPhase`].
+/// * `input` - Validated [`Fc1SourceInput`].
+/// * `source_text` - UTF-8 source buffer.
+/// * `sema_cfg` - [`SemaConfig`].
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// [`Fc1Execution`] containing `stdout` and `stderr`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on frontend, semantic, lowering, or unimplemented-phase errors.
+fn run_fc1_phase(
+    phase: FrontendPhase,
+    input: &Fc1SourceInput,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    fs: &dyn FsPort,
+) -> OlangResult<Fc1Execution> {
+    match phase {
+        FrontendPhase::Preprocess => {
+            let unit = preprocess_source(
+                input.as_path(),
+                source_text,
+                &PreprocessConfig::default(),
+                None,
+            )?;
+            Ok(Fc1Execution {
+                stdout: unit.text,
+                stderr: String::new(),
+            })
+        }
+        FrontendPhase::DumpTokens => Ok(Fc1Execution {
+            stdout: tokenize_and_format(input.as_path(), source_text)?,
+            stderr: String::new(),
+        }),
+        FrontendPhase::DebugUnparse => {
+            let stdout = match input {
+                Fc1SourceInput::Implementation(ml) => {
+                    parse_and_unparse_implementation(ml.as_path(), source_text)?
                 }
-                FrontendPhase::DumpTokens => Ok(Fc1Execution {
-                    stdout: tokenize_and_format(input.as_path(), &source_text)?,
-                    stderr: String::new(),
-                }),
-                FrontendPhase::DebugUnparse => {
-                    let stdout = match input {
-                        Fc1SourceInput::Implementation(ml) => {
-                            parse_and_unparse_implementation(ml.as_path(), &source_text)?
-                        }
-                        Fc1SourceInput::Interface(mli) => {
-                            parse_and_unparse_interface(mli.as_path(), &source_text)?
-                        }
-                    };
-                    Ok(Fc1Execution {
-                        stdout,
-                        stderr: String::new(),
-                    })
+                Fc1SourceInput::Interface(mli) => {
+                    parse_and_unparse_interface(mli.as_path(), source_text)?
                 }
-                FrontendPhase::SyntaxOnly => {
-                    let typed = typecheck_unit(input, &source_text, &sema_cfg, fs)?;
-                    Ok(Fc1Execution {
-                        stdout: String::new(),
-                        stderr: format_warnings(&typed.warnings),
-                    })
+            };
+            Ok(Fc1Execution {
+                stdout,
+                stderr: String::new(),
+            })
+        }
+        FrontendPhase::SyntaxOnly => {
+            let typed = typecheck_unit(input, source_text, sema_cfg, fs)?;
+            Ok(Fc1Execution {
+                stdout: String::new(),
+                stderr: format_warnings(&typed.warnings),
+            })
+        }
+        FrontendPhase::DumpSymbols => {
+            let (stdout, warnings) = match input {
+                Fc1SourceInput::Implementation(ml) => {
+                    dump_symbols_implementation(ml.as_path(), source_text, sema_cfg, Some(fs))?
                 }
-                FrontendPhase::DumpSymbols => {
-                    let (stdout, warnings) = match input {
-                        Fc1SourceInput::Implementation(ml) => dump_symbols_implementation(
-                            ml.as_path(),
-                            &source_text,
-                            &sema_cfg,
-                            Some(fs),
-                        )?,
-                        Fc1SourceInput::Interface(mli) => dump_symbols_interface(
-                            mli.as_path(),
-                            &source_text,
-                            &sema_cfg,
-                            Some(fs),
-                        )?,
-                    };
-                    Ok(Fc1Execution {
-                        stdout,
-                        stderr: format_warnings(&warnings),
-                    })
+                Fc1SourceInput::Interface(mli) => {
+                    dump_symbols_interface(mli.as_path(), source_text, sema_cfg, Some(fs))?
                 }
-                FrontendPhase::EmitCmi => {
-                    let typed = typecheck_unit(input, &source_text, &sema_cfg, fs)?;
-                    let mut stdout =
-                        emit_verified_cmi(&typed, input.as_path(), &sema_cfg, Some(fs))?;
-                    if !stdout.is_empty() {
-                        stdout.push('\n');
-                    }
-                    Ok(Fc1Execution {
-                        stdout,
-                        stderr: format_warnings(&typed.warnings),
-                    })
-                }
-                FrontendPhase::EmitHloml
-                | FrontendPhase::EmitOml
-                | FrontendPhase::EmitLlvmDialect => Err(OlangError::PhaseNotImplemented {
-                    phase_name: phase.canonical_name(),
-                    cli_flag: phase.cli_flag(),
-                }),
+            };
+            Ok(Fc1Execution {
+                stdout,
+                stderr: format_warnings(&warnings),
+            })
+        }
+        FrontendPhase::EmitCmi => {
+            let typed = typecheck_unit(input, source_text, sema_cfg, fs)?;
+            let mut stdout = emit_verified_cmi(&typed, input.as_path(), sema_cfg, Some(fs))?;
+            if !stdout.is_empty() {
+                stdout.push('\n');
             }
+            Ok(Fc1Execution {
+                stdout,
+                stderr: format_warnings(&typed.warnings),
+            })
+        }
+        FrontendPhase::EmitHloml => {
+            let mut backend = MeliorBackend::new();
+            let (verified, warnings) = match input {
+                Fc1SourceInput::Implementation(ml) => lower_implementation_to_hloml(
+                    ml.as_path(),
+                    source_text,
+                    sema_cfg,
+                    Some(fs),
+                    &mut backend,
+                )?,
+                Fc1SourceInput::Interface(mli) => lower_interface_to_hloml(
+                    mli.as_path(),
+                    source_text,
+                    sema_cfg,
+                    Some(fs),
+                    &mut backend,
+                )?,
+            };
+            Ok(Fc1Execution {
+                stdout: verified.as_str().to_owned(),
+                stderr: format_warnings(&warnings),
+            })
+        }
+        FrontendPhase::EmitOml | FrontendPhase::EmitLlvmDialect => {
+            Err(OlangError::PhaseNotImplemented {
+                phase_name: phase.canonical_name(),
+                cli_flag: phase.cli_flag(),
+            })
         }
     }
 }

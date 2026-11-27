@@ -155,6 +155,7 @@ fn melior_engine_registers_dialects_and_verifies_ir() -> OlangResult<()> {
     )?;
 
     let mut real_backend = MeliorBackend::new();
+    let _ = MlirEngine::new(&mut real_backend).register_olang_dialects()?;
     let unregistered = MlirEngine::new(&mut real_backend);
     check(!format!("{unregistered:?}").is_empty(), "MlirEngine debug")?;
     let engine = unregistered.register_olang_dialects()?;
@@ -738,6 +739,7 @@ fn builder_fault_injection_and_malformed_specs_cover_all_error_paths() -> OlangR
     for fault in [
         BuilderFault::FailTypeParse,
         BuilderFault::FailOpBuild,
+        BuilderFault::FailValExtract,
         BuilderFault::FailModuleVerify,
     ] {
         backend.set_builder_fault(fault);

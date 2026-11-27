@@ -69,7 +69,7 @@ fn fc1_driver_covers_all_phases_branches_and_binary() -> OlangResult<()> {
         String::from("inc"),
         String::from("-o"),
         String::from("demo.ocmi"),
-        String::from("-emit-hloml"),
+        String::from("-emit-oml"),
         String::from("demo.mli"),
     ])?;
     check(
@@ -78,7 +78,7 @@ fn fc1_driver_covers_all_phases_branches_and_binary() -> OlangResult<()> {
             && ver_cmd != default_cmd
             && explicit_cmd
                 == Fc1Command::RunPhase {
-                    phase: FrontendPhase::EmitHloml,
+                    phase: FrontendPhase::EmitOml,
                     input: iface_input,
                     include_dirs: vec![PathBuf::from("inc")],
                     output_path: Some(PathBuf::from("demo.ocmi")),
@@ -163,6 +163,8 @@ fn check_fc1_live_phases(
     ])?;
     let cmi_mli = Fc1Command::parse(&[String::from("-emit-cmi"), String::from("demo.mli")])?;
     let cmi_empty = Fc1Command::parse(&[String::from("-emit-cmi"), String::from("empty.mli")])?;
+    let hloml_ml = Fc1Command::parse(&[String::from("-emit-hloml"), String::from("demo.ml")])?;
+    let hloml_mli = Fc1Command::parse(&[String::from("-emit-hloml"), String::from("demo.mli")])?;
 
     let warn_res = execute_fc1_full(&sema_ml, &mem)?;
     check(
@@ -178,7 +180,9 @@ fn check_fc1_live_phases(
             && execute_fc1(&cmi_ml, &mem)?.contains("val x : int")
             && mem.exists(Path::new("out.ocmi"))
             && execute_fc1(&cmi_mli, &mem)?.contains("val x : int")
-            && execute_fc1(&cmi_empty, &mem)?.is_empty(),
+            && execute_fc1(&cmi_empty, &mem)?.is_empty()
+            && execute_fc1(&hloml_ml, &mem)?.contains("hloml.const_int")
+            && execute_fc1(&hloml_mli, &mem)?.contains("hloml.const_unit"),
         "live frontend and semantic phases",
     )?;
 
@@ -216,6 +220,8 @@ fn check_fc1_error_propagation(mem: &InMemoryFs, unimpl_cmd: &Fc1Command) -> Ola
         ],
         vec![String::from("-emit-cmi"), String::from("bad_ty.ml")],
         vec![String::from("-emit-cmi"), String::from("bad_ty.mli")],
+        vec![String::from("-emit-hloml"), String::from("bad_ty.ml")],
+        vec![String::from("-emit-hloml"), String::from("bad_ty.mli")],
         vec![String::from("-E"), String::from("bad_dir.ml")],
         vec![String::from("-dump-tokens"), String::from("bad_lex.ml")],
     ] {

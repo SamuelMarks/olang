@@ -56,6 +56,8 @@ pub enum BuilderFault {
     FailTypeParse,
     /// Simulate `OperationBuilder::build` failure during generic op construction.
     FailOpBuild,
+    /// Simulate `Block::argument` / `Operation::result` value extraction failure.
+    FailValExtract,
     /// Simulate `Operation::verify` failure on the assembled module.
     FailModuleVerify,
 }
@@ -272,18 +274,42 @@ impl MeliorBackend {
     }
 }
 
-/// Converts a `melior::Error` into [`OlangError::MlirVerification`].
+/// Converts an `OperationBuilder::build` result into [`OlangError::MlirVerification`].
 ///
 /// # Arguments
 /// * `artifact_name` - Diagnostic artifact label.
-/// * `res` - Fallible `melior` result.
+/// * `res` - Fallible `Operation` result.
 ///
 /// # Returns
-/// Unwrapped `T` on success.
+/// Built `Operation` on success.
 ///
 /// # Errors
 /// Returns [`OlangError::MlirVerification`] if `res` is `Err`.
-fn map_melior_err<T>(artifact_name: &str, res: Result<T, melior::Error>) -> OlangResult<T> {
+fn map_melior_op<'c>(
+    artifact_name: &str,
+    res: Result<Operation<'c>, melior::Error>,
+) -> OlangResult<Operation<'c>> {
+    res.map_err(|err| OlangError::MlirVerification {
+        artifact: artifact_name.to_owned(),
+        diagnostic: err.to_string(),
+    })
+}
+
+/// Converts a `melior` `Value` extraction result into [`OlangError::MlirVerification`].
+///
+/// # Arguments
+/// * `artifact_name` - Diagnostic artifact label.
+/// * `res` - Fallible `Value` result.
+///
+/// # Returns
+/// Extracted `Value` on success.
+///
+/// # Errors
+/// Returns [`OlangError::MlirVerification`] if `res` is `Err`.
+fn map_melior_val<'c, 'r>(
+    artifact_name: &str,
+    res: Result<Value<'c, 'r>, melior::Error>,
+) -> OlangResult<Value<'c, 'r>> {
     res.map_err(|err| OlangError::MlirVerification {
         artifact: artifact_name.to_owned(),
         diagnostic: err.to_string(),
@@ -401,7 +427,7 @@ impl MeliorBackend {
                     let fail_op = OperationBuilder::new(op_name, loc)
                         .enable_result_type_inference()
                         .build();
-                    let _ = map_melior_err(artifact_name, fail_op)?;
+                    let _ = map_melior_op(artifact_name, fail_op)?;
                 }
                 let operand_vals = lookup_ssa_slice(artifact_name, operands, ssa_slots)?;
                 let mut result_tys = Vec::with_capacity(results.len());
@@ -412,7 +438,7 @@ impl MeliorBackend {
                 for (k, v) in attrs {
                     named_attrs.push((Identifier::new(&self.context, k), self.lower_attr(v)));
                 }
-                let op = map_melior_err(
+                let op = map_melior_op(
                     artifact_name,
                     OperationBuilder::new(op_name, loc)
                         .add_operands(&operand_vals)
@@ -470,6 +496,9 @@ impl MeliorBackend {
 
 impl MlirBackendPort for MeliorBackend {
     fn register_irdl_dialect(&mut self, dialect_name: &str, irdl_source: &str) -> OlangResult<()> {
+        if self.dialects.iter().any(|d| d == dialect_name) {
+            return Ok(());
+        }
         let module = Module::parse(&self.context, irdl_source).ok_or_else(|| {
             OlangError::MlirIrdlRegistration {
                 dialect: dialect_name.to_owned(),
@@ -531,9 +560,15 @@ impl MlirBackendPort for MeliorBackend {
                         blk_arg_tys.push((self.resolve_type(artifact_name, arg.ty)?, loc));
                     }
                     let blk_ref = region.append_block(Block::new(&blk_arg_tys));
+                    if self.builder_fault == BuilderFault::FailValExtract {
+                        let _ = map_melior_val(
+                            artifact_name,
+                            blk_ref.argument(usize::MAX).map(Value::from),
+                        )?;
+                    }
                     for (pos, arg_ssa) in blk_spec.args.iter().enumerate() {
-                        let arg_val: Value<'_, '_> =
-                            map_melior_err(artifact_name, blk_ref.argument(pos))?.into();
+                        let arg_val =
+                            map_melior_val(artifact_name, blk_ref.argument(pos).map(Value::from))?;
                         let _ = ssa_slots.insert(arg_ssa.id, arg_val);
                     }
                     block_refs.push(blk_ref);
@@ -550,8 +585,10 @@ impl MlirBackendPort for MeliorBackend {
                         )?;
                         let op_ref = blk_ref.append_operation(op);
                         for (res_pos, res_ssa) in res_handles.iter().enumerate() {
-                            let res_val: Value<'_, '_> =
-                                map_melior_err(artifact_name, op_ref.result(res_pos))?.into();
+                            let res_val = map_melior_val(
+                                artifact_name,
+                                op_ref.result(res_pos).map(Value::from),
+                            )?;
                             let _ = ssa_slots.insert(res_ssa.id, res_val);
                         }
                     }
@@ -575,7 +612,7 @@ impl MlirBackendPort for MeliorBackend {
                     StringAttribute::new(&self.context, "private").into(),
                 ));
             }
-            let fn_op = map_melior_err(
+            let fn_op = map_melior_op(
                 artifact_name,
                 OperationBuilder::new("func.func", loc)
                     .add_attributes(&fn_attrs)
