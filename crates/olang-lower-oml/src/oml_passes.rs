@@ -45,6 +45,25 @@ fn may_trigger_gc_or_safepoint(op: &OpKind) -> bool {
     }
 }
 
+/// Fallback sentinel [`SsaVal`] returned when indexing past an empty operand/result slice.
+const SENTINEL_OML_VAL: SsaVal = SsaVal {
+    id: u32::MAX,
+    ty: MlirType::Oml(OmlType::Value),
+};
+
+/// Safe panic-free operand/result lookup returning [`SENTINEL_OML_VAL`] if out of bounds.
+///
+/// # Arguments
+/// * `vals` - Operand or result [`SsaVal`] slice.
+/// * `idx` - 0-based slot index.
+///
+/// # Returns
+/// [`SsaVal`] at `idx`, or [`SENTINEL_OML_VAL`].
+#[inline]
+pub(crate) fn oml_op_at(vals: &[SsaVal], idx: usize) -> SsaVal {
+    vals.get(idx).copied().unwrap_or(SENTINEL_OML_VAL)
+}
+
 /// Collects SSA value IDs across `fn_spec` that are provably `LSB == 1` tagged immediates.
 ///
 /// # Arguments
@@ -67,6 +86,8 @@ pub(crate) fn collect_provable_immediates(fn_spec: &FunctionSpec) -> BTreeSet<u3
             } = op
                 && let Some(&res) = results.first()
             {
+                let a = oml_op_at(operands, 0);
+                let b = oml_op_at(operands, 1);
                 match op_name.as_str() {
                     "arith.constant" => {
                         if let Some(MlirAttr::I64(v)) = find_attr(attrs, "value") {
@@ -81,54 +102,38 @@ pub(crate) fn collect_provable_immediates(fn_spec: &FunctionSpec) -> BTreeSet<u3
                         imm_vals.insert(res.id);
                     }
                     "builtin.unrealized_conversion_cast" => {
-                        if let Some(src) = operands.first() {
-                            if res.ty == MlirType::Builtin(BuiltinScalarType::I64)
-                                && imm_vals.contains(&src.id)
-                            {
-                                odd_i64.insert(res.id);
-                            } else if res.ty == MlirType::Oml(OmlType::Value)
-                                && odd_i64.contains(&src.id)
-                            {
-                                imm_vals.insert(res.id);
-                            }
+                        if res.ty == MlirType::Builtin(BuiltinScalarType::I64)
+                            && imm_vals.contains(&a.id)
+                        {
+                            odd_i64.insert(res.id);
+                        } else if res.ty == MlirType::Oml(OmlType::Value) && odd_i64.contains(&a.id)
+                        {
+                            imm_vals.insert(res.id);
                         }
                     }
                     "llvm.add" | "llvm.sub" => {
-                        if let (Some(a), Some(b)) = (operands.first(), operands.get(1)) {
-                            let a_odd = odd_i64.contains(&a.id);
-                            let a_even = even_i64.contains(&a.id);
-                            let b_odd = odd_i64.contains(&b.id);
-                            let b_even = even_i64.contains(&b.id);
-                            if (a_odd && b_odd) || (a_even && b_even) {
-                                even_i64.insert(res.id);
-                            } else if (a_odd && b_even) || (a_even && b_odd) {
-                                odd_i64.insert(res.id);
-                            }
+                        let a_odd = odd_i64.contains(&a.id);
+                        let a_even = even_i64.contains(&a.id);
+                        let b_odd = odd_i64.contains(&b.id);
+                        let b_even = even_i64.contains(&b.id);
+                        if (a_odd && b_odd) || (a_even && b_even) {
+                            even_i64.insert(res.id);
+                        } else if (a_odd && b_even) || (a_even && b_odd) {
+                            odd_i64.insert(res.id);
                         }
                     }
                     "llvm.mul" => {
-                        if let (Some(a), Some(b)) = (operands.first(), operands.get(1)) {
-                            if even_i64.contains(&a.id) || even_i64.contains(&b.id) {
-                                even_i64.insert(res.id);
-                            } else if odd_i64.contains(&a.id) && odd_i64.contains(&b.id) {
-                                odd_i64.insert(res.id);
-                            }
-                        }
-                    }
-                    "llvm.or" => {
-                        if let (Some(a), Some(b)) = (operands.first(), operands.get(1))
-                            && (odd_i64.contains(&a.id) || odd_i64.contains(&b.id))
-                        {
+                        if even_i64.contains(&a.id) || even_i64.contains(&b.id) {
+                            even_i64.insert(res.id);
+                        } else if odd_i64.contains(&a.id) && odd_i64.contains(&b.id) {
                             odd_i64.insert(res.id);
                         }
                     }
-                    "llvm.and" => {
-                        if let (Some(a), Some(b)) = (operands.first(), operands.get(1))
-                            && odd_i64.contains(&a.id)
-                            && odd_i64.contains(&b.id)
-                        {
-                            odd_i64.insert(res.id);
-                        }
+                    "llvm.or" if odd_i64.contains(&a.id) || odd_i64.contains(&b.id) => {
+                        odd_i64.insert(res.id);
+                    }
+                    "llvm.and" if odd_i64.contains(&a.id) && odd_i64.contains(&b.id) => {
+                        odd_i64.insert(res.id);
                     }
                     _ => {}
                 }
@@ -160,11 +165,15 @@ pub fn elim_write_barriers(module: &MlirModuleSpec) -> MlirModuleSpec {
                     op_name, operands, ..
                 } = op
                     && op_name == "oml.caml_modify"
-                    && let (Some(&blk_v), Some(&idx_v), Some(&stored_v)) =
-                        (operands.get(1), operands.get(2), operands.get(3))
-                    && (imm_vals.contains(&stored_v.id) || fresh_young.contains(&blk_v.id))
                 {
-                    Some((blk_v, idx_v, stored_v))
+                    let blk_v = oml_op_at(operands, 1);
+                    let idx_v = oml_op_at(operands, 2);
+                    let stored_v = oml_op_at(operands, 3);
+                    if imm_vals.contains(&stored_v.id) || fresh_young.contains(&blk_v.id) {
+                        Some((blk_v, idx_v, stored_v))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -190,9 +199,8 @@ pub fn elim_write_barriers(module: &MlirModuleSpec) -> MlirModuleSpec {
                         op_name.as_str(),
                         "oml.alloc_small" | "oml.alloc_closure" | "oml.box_float"
                     )
-                    && let Some(res) = results.first()
                 {
-                    fresh_young.insert(res.id);
+                    fresh_young.insert(oml_op_at(results, 0).id);
                 }
             }
         }
@@ -201,6 +209,7 @@ pub fn elim_write_barriers(module: &MlirModuleSpec) -> MlirModuleSpec {
 }
 
 /// Candidate `oml.alloc_small` site inside a basic block for young-allocation coalescing.
+#[derive(Clone, Copy)]
 struct YoungAllocSite {
     /// Operation index inside `blk.ops`.
     op_idx: usize,
@@ -289,9 +298,13 @@ fn emit_coalesced_window(
     replacements: &mut BTreeMap<usize, Vec<OpKind>>,
     next_ssa: &mut u32,
 ) {
-    let Some(first) = window.first() else {
-        return;
-    };
+    let first = window.first().copied().unwrap_or(YoungAllocSite {
+        op_idx: 0,
+        domain: SENTINEL_OML_VAL,
+        result: SENTINEL_OML_VAL,
+        wosize: 0,
+        tag: 0,
+    });
     let mut combined_wosize = first.wosize;
     let mut dense_meta = Vec::with_capacity(window.len().saturating_mul(2));
     dense_meta.extend([first.wosize, first.tag]);
@@ -389,14 +402,16 @@ fn collect_static_headers(fn_spec: &FunctionSpec) -> BTreeMap<u32, (i64, i64)> {
                     && let Some(MlirAttr::I64(v)) = find_attr(attrs, "value")
                 {
                     const_i64.insert(res.id, *v);
-                } else if op_name == "oml.make_header"
-                    && let (Some(wo_s), Some(tag_s)) = (operands.first(), operands.get(1))
-                    && let (Some(&wo), Some(&tag)) =
+                } else if op_name == "oml.make_header" {
+                    let wo_s = oml_op_at(operands, 0);
+                    let tag_s = oml_op_at(operands, 1);
+                    if let (Some(&wo), Some(&tag)) =
                         (const_i64.get(&wo_s.id), const_i64.get(&tag_s.id))
-                    && wo >= 0
-                    && (0..=255).contains(&tag)
-                {
-                    static_headers.insert(res.id, (wo, tag));
+                        && (0..=MAX_COALESCED_WOSIZE).contains(&wo)
+                        && (0..=250).contains(&tag)
+                    {
+                        static_headers.insert(res.id, (wo, tag));
+                    }
                 }
             }
         }
@@ -432,10 +447,10 @@ pub fn coalesce_young_allocs(module: &MlirModuleSpec) -> MlirModuleSpec {
                     && op_name == "oml.alloc_small"
                     && find_attr(attrs, "coalesced_headers").is_none()
                 {
-                    if let (Some(&ds), Some(&hdr_s), Some(&res)) =
-                        (operands.first(), operands.get(1), results.first())
-                        && let Some(&(wo, tag)) = static_headers.get(&hdr_s.id)
-                    {
+                    let ds = oml_op_at(operands, 0);
+                    let hdr_s = oml_op_at(operands, 1);
+                    let res = oml_op_at(results, 0);
+                    if let Some(&(wo, tag)) = static_headers.get(&hdr_s.id) {
                         let same_domain = cur_win.first().is_none_or(|w0| w0.domain.id == ds.id);
                         let add_words = if cur_win.is_empty() {
                             wo
@@ -472,9 +487,6 @@ pub fn coalesce_young_allocs(module: &MlirModuleSpec) -> MlirModuleSpec {
                     }
                     cur_words = 0;
                 }
-            }
-            if cur_win.len() >= 2 {
-                windows.push(cur_win);
             }
             if windows.is_empty() {
                 continue;

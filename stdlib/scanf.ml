@@ -498,17 +498,16 @@ let scan_charset (ib : Scanning.in_channel) (fstr : string) (start : int) (max_w
   take ();
   (next_fmt, Buffer.contents b)
 
+(** Applies curried [receiver] inside [fn_ref] to scanned value [v] unless [ignored] is set. *)
+let apply_arg (fn_ref : Obj.t ref) (ignored : bool) (v : 'x) : unit =
+  if not ignored then fn_ref := (Obj.magic !fn_ref : 'x -> Obj.t) v
+
 (** Core scanner stepping through [fstr], feeding extracted values to curried [receiver]. *)
 let execute_scan
     (ib : Scanning.in_channel)
     (fstr : string)
     (receiver : Obj.t) : Obj.t =
   let slen = String.length fstr in
-  let apply_arg (fn_ref : Obj.t ref) (ignored : bool) (v : 'x) : unit =
-    if not ignored then (
-      let f : 'x -> Obj.t = Obj.obj !fn_ref in
-      fn_ref := f v)
-  in
   let cur_fn = ref receiver in
   let idx = ref 0 in
   while !idx < slen do

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Polymorphic structural comparison (`caml_compare`), IEEE-aware equality (`caml_equal`),
-//! and Murmur3-32 seeded hashing (`caml_hash`).
+//! Polymorphic structural comparison, IEEE equality, and Murmur3-32 seeded hashing.
+//!
+//! Implements `caml_compare`, `caml_equal`, and `caml_hash` for `olang-rt`.
 
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_char;
@@ -118,21 +119,17 @@ pub enum FloatNanPolicy {
 /// [`StructuralOrdering`].
 #[must_use]
 pub fn compare_f64(lhs: f64, rhs: f64, policy: FloatNanPolicy) -> StructuralOrdering {
-    if lhs < rhs {
-        return StructuralOrdering::Less;
-    }
-    if lhs > rhs {
-        return StructuralOrdering::Greater;
-    }
-    if lhs == rhs {
-        return StructuralOrdering::Equal;
-    }
-    match policy {
-        FloatNanPolicy::Ieee754 => StructuralOrdering::Unordered,
-        FloatNanPolicy::TotalOrder => match (lhs.is_nan(), rhs.is_nan()) {
-            (true, true) => StructuralOrdering::Equal,
-            (true, false) => StructuralOrdering::Less,
-            (false, _) => StructuralOrdering::Greater,
+    match lhs.partial_cmp(&rhs) {
+        Some(core::cmp::Ordering::Less) => StructuralOrdering::Less,
+        Some(core::cmp::Ordering::Greater) => StructuralOrdering::Greater,
+        Some(core::cmp::Ordering::Equal) => StructuralOrdering::Equal,
+        None => match policy {
+            FloatNanPolicy::Ieee754 => StructuralOrdering::Unordered,
+            FloatNanPolicy::TotalOrder => match (lhs.is_nan(), rhs.is_nan()) {
+                (true, true) => StructuralOrdering::Equal,
+                (true, false) => StructuralOrdering::Less,
+                (false, _) => StructuralOrdering::Greater,
+            },
         },
     }
 }
@@ -215,6 +212,152 @@ unsafe fn compare_custom_blocks(
     }
 }
 
+/// Pair of live heap blocks sharing `tag` during [`compare_values`].
+#[derive(Clone, Copy)]
+struct SameTagBlockPair {
+    /// Left block [`RuntimeValue`].
+    a: RuntimeValue,
+    /// Payload word count of `a`.
+    wosize_a: u64,
+    /// Shared [`BlockTag`] of `a` (or [`BlockTag::Forward`]).
+    tag_a: BlockTag,
+    /// Right block [`RuntimeValue`].
+    b: RuntimeValue,
+    /// Payload word count of `b`.
+    wosize_b: u64,
+}
+
+/// Compares two live heap blocks `pair.a` and `pair.b` known to share `pair.tag_a`.
+///
+/// # Arguments
+/// * `pair` - [`SameTagBlockPair`] descriptor.
+/// * `policy` - [`FloatNanPolicy`].
+/// * `stack` - DFS comparison worklist.
+/// * `visited_pairs` - Cycle-detection pair set.
+///
+/// # Returns
+/// `Some(ord)` when a decisive inequality/unordered result is found, or `None` to continue DFS.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on functional, continuation, lazy, or abstract values.
+///
+/// # Safety
+/// Caller must ensure `pair.a` and `pair.b` are live heap blocks matching `pair`.
+unsafe fn compare_same_tag_blocks(
+    pair: SameTagBlockPair,
+    policy: FloatNanPolicy,
+    stack: &mut Vec<(RuntimeValue, RuntimeValue)>,
+    visited_pairs: &mut BTreeSet<(u64, u64)>,
+) -> OlangResult<Option<StructuralOrdering>> {
+    let SameTagBlockPair {
+        a,
+        wosize_a,
+        tag_a,
+        b,
+        wosize_b,
+    } = pair;
+    match tag_a {
+        BlockTag::Forward => {
+            // SAFETY: `a` is a live `Forward_tag` block.
+            let target_a = unsafe { a.shortcut_forward()? };
+            stack.push((target_a, b));
+            Ok(None)
+        }
+        BlockTag::Closure | BlockTag::Infix => Err(OlangError::RuntimeFault {
+            subsystem: "compare",
+            reason: String::from("compare: functional value"),
+        }),
+        BlockTag::Structured(CONT_TAG_BYTE) => Err(OlangError::RuntimeFault {
+            subsystem: "compare",
+            reason: String::from("compare: continuation value"),
+        }),
+        BlockTag::AbstractNoScan | BlockTag::Lazy => Err(OlangError::RuntimeFault {
+            subsystem: "compare",
+            reason: String::from("compare: abstract value"),
+        }),
+        BlockTag::Double => {
+            // SAFETY: Both `a` and `b` have `Double_tag`.
+            let fa = unsafe { a.read_double()? };
+            // SAFETY: Same for `b`.
+            let fb = unsafe { b.read_double()? };
+            let ord = compare_f64(fa, fb, policy);
+            Ok((ord != StructuralOrdering::Equal).then_some(ord))
+        }
+        BlockTag::DoubleArray => {
+            if wosize_a != wosize_b {
+                return Ok(Some(if wosize_a < wosize_b {
+                    StructuralOrdering::Less
+                } else {
+                    StructuralOrdering::Greater
+                }));
+            }
+            let len = usize::try_from(wosize_a).unwrap_or(0);
+            let mut idx = 0_usize;
+            while idx < len {
+                // SAFETY: `idx < len` on both `Double_array_tag` blocks.
+                let fa = unsafe { a.read_double_field(idx)? };
+                // SAFETY: Same for `b`.
+                let fb = unsafe { b.read_double_field(idx)? };
+                let ord = compare_f64(fa, fb, policy);
+                if ord != StructuralOrdering::Equal {
+                    return Ok(Some(ord));
+                }
+                idx = idx.saturating_add(1);
+            }
+            Ok(None)
+        }
+        BlockTag::String => {
+            // SAFETY: Both `a` and `b` have `String_tag`.
+            let sa = unsafe { a.string_bytes()? };
+            // SAFETY: Same for `b`.
+            let sb = unsafe { b.string_bytes()? };
+            Ok(match sa.cmp(sb) {
+                core::cmp::Ordering::Less => Some(StructuralOrdering::Less),
+                core::cmp::Ordering::Greater => Some(StructuralOrdering::Greater),
+                core::cmp::Ordering::Equal => None,
+            })
+        }
+        BlockTag::Object => {
+            // SAFETY: Both `a` and `b` have `Object_tag`.
+            let (_, oid_a) = unsafe { a.read_object_header_fields()? };
+            // SAFETY: Same for `b`.
+            let (_, oid_b) = unsafe { b.read_object_header_fields()? };
+            Ok(match oid_a.raw().cmp(&oid_b.raw()) {
+                core::cmp::Ordering::Less => Some(StructuralOrdering::Less),
+                core::cmp::Ordering::Greater => Some(StructuralOrdering::Greater),
+                core::cmp::Ordering::Equal => None,
+            })
+        }
+        BlockTag::Custom => {
+            // SAFETY: Both `a` and `b` have `Custom_tag`.
+            let ord = unsafe { compare_custom_blocks(a, b, policy)? };
+            Ok((ord != StructuralOrdering::Equal).then_some(ord))
+        }
+        BlockTag::Structured(_) => {
+            if wosize_a != wosize_b {
+                return Ok(Some(if wosize_a < wosize_b {
+                    StructuralOrdering::Less
+                } else {
+                    StructuralOrdering::Greater
+                }));
+            }
+            if visited_pairs.insert((a.raw(), b.raw())) {
+                let len = usize::try_from(wosize_a).unwrap_or(0);
+                let mut idx = len;
+                while idx > 0 {
+                    idx = idx.saturating_sub(1);
+                    // SAFETY: `idx < len` on structured blocks `a` and `b`.
+                    let fa = unsafe { a.read_field(idx)? };
+                    // SAFETY: Same for `b`.
+                    let fb = unsafe { b.read_field(idx)? };
+                    stack.push((fa, fb));
+                }
+            }
+            Ok(None)
+        }
+    }
+}
+
 /// Performs cycle-safe iterative structural comparison of `left` and `right` under `policy`.
 ///
 /// - Handles immediates (`OcamlInt63` signed order), `Forward_tag` (`250`) transparent dereferencing,
@@ -245,44 +388,29 @@ pub unsafe fn compare_values(
     let mut stack: Vec<(RuntimeValue, RuntimeValue)> = vec![(left, right)];
     let mut visited_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
 
-    while let Some((raw_a, raw_b)) = stack.pop() {
-        if policy == FloatNanPolicy::TotalOrder && raw_a == raw_b {
-            continue;
-        }
-        // Shortcut `Forward_tag (250)` chains transparently on both sides!
-        // SAFETY: Caller guarantees reachable values are live.
-        let a = if raw_a.is_block() {
-            unsafe { raw_a.shortcut_forward()? }
-        } else {
-            raw_a
-        };
-        // SAFETY: Same for `raw_b`.
-        let b = if raw_b.is_block() {
-            unsafe { raw_b.shortcut_forward()? }
-        } else {
-            raw_b
-        };
-
+    while let Some((a, b)) = stack.pop() {
         if a == b && (policy == FloatNanPolicy::TotalOrder || a.is_immediate()) {
             continue;
         }
 
         match (a.is_immediate(), b.is_immediate()) {
             (true, true) => {
-                let ia = a.to_int63()?.get();
-                let ib = b.to_int63()?.get();
-                if ia < ib {
-                    return Ok(StructuralOrdering::Less);
-                }
-                if ia > ib {
-                    return Ok(StructuralOrdering::Greater);
-                }
-                continue;
+                let ia = a.to_int63()?.raw();
+                let ib = b.to_int63()?.raw();
+                return Ok(if ia < ib {
+                    StructuralOrdering::Less
+                } else {
+                    StructuralOrdering::Greater
+                });
             }
             (true, false) => {
-                // Check `Custom_tag` `compare_ext` hook before defaulting to `immediate < block`!
-                // SAFETY: `b` is a block.
+                // SAFETY: `b` is a live block.
                 let hb = unsafe { b.read_header()? };
+                if hb.tag == BlockTag::Forward {
+                    // SAFETY: `b` is a live `Forward_tag` block.
+                    stack.push((a, unsafe { b.shortcut_forward()? }));
+                    continue;
+                }
                 if hb.tag == BlockTag::Custom {
                     let pb = b.as_block_ptr()?;
                     // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
@@ -294,15 +422,19 @@ pub unsafe fn compare_values(
                         let ca = isize::from_ne_bytes(a.raw().to_ne_bytes());
                         let cb = isize::from_ne_bytes(b.raw().to_ne_bytes());
                         // SAFETY: Invoking registered `compare_ext(imm, custom)`.
-                        let res = unsafe { ext_fn(ca, cb) };
-                        return Ok(StructuralOrdering::from_c_int(res));
+                        return Ok(StructuralOrdering::from_c_int(unsafe { ext_fn(ca, cb) }));
                     }
                 }
                 return Ok(StructuralOrdering::Less);
             }
             (false, true) => {
-                // SAFETY: `a` is a block.
+                // SAFETY: `a` is a live block.
                 let ha = unsafe { a.read_header()? };
+                if ha.tag == BlockTag::Forward {
+                    // SAFETY: `a` is a live `Forward_tag` block.
+                    stack.push((unsafe { a.shortcut_forward()? }, b));
+                    continue;
+                }
                 if ha.tag == BlockTag::Custom {
                     let pa = a.as_block_ptr()?;
                     // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
@@ -314,8 +446,7 @@ pub unsafe fn compare_values(
                         let ca = isize::from_ne_bytes(a.raw().to_ne_bytes());
                         let cb = isize::from_ne_bytes(b.raw().to_ne_bytes());
                         // SAFETY: Invoking registered `compare_ext(custom, imm)`.
-                        let res = unsafe { ext_fn(ca, cb) };
-                        return Ok(StructuralOrdering::from_c_int(res));
+                        return Ok(StructuralOrdering::from_c_int(unsafe { ext_fn(ca, cb) }));
                     }
                 }
                 return Ok(StructuralOrdering::Greater);
@@ -328,9 +459,15 @@ pub unsafe fn compare_values(
         // SAFETY: Same for `b`.
         let hb = unsafe { b.read_header()? };
 
+        if hb.tag == BlockTag::Forward {
+            // SAFETY: `b` is a live `Forward_tag` block.
+            stack.push((a, unsafe { b.shortcut_forward()? }));
+            continue;
+        }
+
         let ra = canonical_tag_rank(ha.tag);
         let rb = canonical_tag_rank(hb.tag);
-        if ra != rb {
+        if ha.tag != BlockTag::Forward && ra != rb {
             return Ok(if ra < rb {
                 StructuralOrdering::Less
             } else {
@@ -338,111 +475,22 @@ pub unsafe fn compare_values(
             });
         }
 
-        match ha.tag {
-            BlockTag::Closure | BlockTag::Infix => {
-                return Err(OlangError::RuntimeFault {
-                    subsystem: "compare",
-                    reason: String::from("compare: functional value"),
-                });
-            }
-            BlockTag::Structured(CONT_TAG_BYTE) => {
-                return Err(OlangError::RuntimeFault {
-                    subsystem: "compare",
-                    reason: String::from("compare: continuation value"),
-                });
-            }
-            BlockTag::AbstractNoScan | BlockTag::Lazy | BlockTag::Forward => {
-                return Err(OlangError::RuntimeFault {
-                    subsystem: "compare",
-                    reason: String::from("compare: abstract value"),
-                });
-            }
-            BlockTag::Double => {
-                // SAFETY: Both `a` and `b` have `Double_tag`.
-                let fa = unsafe { a.read_double()? };
-                // SAFETY: Same for `b`.
-                let fb = unsafe { b.read_double()? };
-                let ord = compare_f64(fa, fb, policy);
-                if ord != StructuralOrdering::Equal {
-                    return Ok(ord);
-                }
-            }
-            BlockTag::DoubleArray => {
-                if ha.wosize_words != hb.wosize_words {
-                    return Ok(if ha.wosize_words < hb.wosize_words {
-                        StructuralOrdering::Less
-                    } else {
-                        StructuralOrdering::Greater
-                    });
-                }
-                let len = usize::try_from(ha.wosize_words).unwrap_or(0);
-                let mut idx = 0_usize;
-                while idx < len {
-                    // SAFETY: `idx < len` on both `Double_array_tag` blocks.
-                    let fa = unsafe { a.read_double_field(idx)? };
-                    // SAFETY: Same for `b`.
-                    let fb = unsafe { b.read_double_field(idx)? };
-                    let ord = compare_f64(fa, fb, policy);
-                    if ord != StructuralOrdering::Equal {
-                        return Ok(ord);
-                    }
-                    idx = idx.saturating_add(1);
-                }
-            }
-            BlockTag::String => {
-                // SAFETY: Both `a` and `b` have `String_tag`.
-                let sa = unsafe { a.string_bytes()? };
-                // SAFETY: Same for `b`.
-                let sb = unsafe { b.string_bytes()? };
-                match sa.cmp(sb) {
-                    core::cmp::Ordering::Less => return Ok(StructuralOrdering::Less),
-                    core::cmp::Ordering::Greater => return Ok(StructuralOrdering::Greater),
-                    core::cmp::Ordering::Equal => {}
-                }
-            }
-            BlockTag::Object => {
-                // Objects compare strictly by their unique generative `oid` at field 1!
-                // SAFETY: Both `a` and `b` have `Object_tag`.
-                let (_, oid_a) = unsafe { a.read_object_header_fields()? };
-                // SAFETY: Same for `b`.
-                let (_, oid_b) = unsafe { b.read_object_header_fields()? };
-                match oid_a.get().cmp(&oid_b.get()) {
-                    core::cmp::Ordering::Less => return Ok(StructuralOrdering::Less),
-                    core::cmp::Ordering::Greater => return Ok(StructuralOrdering::Greater),
-                    core::cmp::Ordering::Equal => {}
-                }
-            }
-            BlockTag::Custom => {
-                // SAFETY: Both `a` and `b` have `Custom_tag`.
-                let ord = unsafe { compare_custom_blocks(a, b, policy)? };
-                if ord != StructuralOrdering::Equal {
-                    return Ok(ord);
-                }
-            }
-            BlockTag::Structured(_) => {
-                if ha.wosize_words != hb.wosize_words {
-                    return Ok(if ha.wosize_words < hb.wosize_words {
-                        StructuralOrdering::Less
-                    } else {
-                        StructuralOrdering::Greater
-                    });
-                }
-                // Cycle guard: if `(a, b)` has already been assumed equal along the traversal, skip!
-                if !visited_pairs.insert((a.raw(), b.raw())) {
-                    continue;
-                }
-                let len = usize::try_from(ha.wosize_words).unwrap_or(0);
-                // Push fields in reverse order (`len - 1` down to `0`) so `Field 0` is compared first!
-                let mut idx = len;
-                while idx > 0 {
-                    idx = idx.saturating_sub(1);
-                    // SAFETY: `idx < len` on structured blocks `a` and `b`.
-                    let fa = unsafe { a.read_field(idx)? };
-                    // SAFETY: Same for `b`.
-                    let fb = unsafe { b.read_field(idx)? };
-                    stack.push((fa, fb));
-                }
-            }
+        // SAFETY: `a` and `b` are live blocks with headers `ha` and `hb`.
+        if let Some(ord) = unsafe {
+            compare_same_tag_blocks(
+                SameTagBlockPair {
+                    a,
+                    wosize_a: ha.wosize_words,
+                    tag_a: ha.tag,
+                    b,
+                    wosize_b: hb.wosize_words,
+                },
+                policy,
+                &mut stack,
+                &mut visited_pairs,
+            )?
+        } {
+            return Ok(ord);
         }
     }
 
@@ -459,8 +507,14 @@ pub unsafe fn compare_values(
 /// Updated 32-bit hash state.
 #[must_use]
 const fn murmur3_mix(h: u32, k: u32) -> u32 {
-    let k1 = k.wrapping_mul(0xcc9e_2d51).rotate_left(15).wrapping_mul(0x1b87_3593);
-    (h ^ k1).rotate_left(13).wrapping_mul(5).wrapping_add(0xe654_6b64)
+    let k1 = k
+        .wrapping_mul(0xcc9e_2d51)
+        .rotate_left(15)
+        .wrapping_mul(0x1b87_3593);
+    (h ^ k1)
+        .rotate_left(13)
+        .wrapping_mul(5)
+        .wrapping_add(0xe654_6b64)
 }
 
 /// Mixes a 64-bit word `w` as two 32-bit lanes into Murmur3-32 hash state `h`.
@@ -501,13 +555,14 @@ const fn murmur3_finalize(mut_h: u32) -> u32 {
 /// # Returns
 /// Canonical 64-bit pattern preserving `x = y => hash x = hash y`.
 #[must_use]
-pub fn canonical_float_hash_bits(val: f64) -> u64 {
-    if val == 0.0 {
+pub const fn canonical_float_hash_bits(val: f64) -> u64 {
+    let bits = val.to_bits();
+    if bits.trailing_zeros() >= 63 {
         0_u64
     } else if val.is_nan() {
         0x7FF8_0000_0000_0000_u64
     } else {
-        val.to_bits()
+        bits
     }
 }
 
@@ -521,13 +576,10 @@ pub fn canonical_float_hash_bits(val: f64) -> u64 {
 /// Updated 32-bit hash state.
 #[must_use]
 pub fn murmur3_hash_bytes(mut h: u32, bytes: &[u8]) -> u32 {
-    let mut chunks = bytes.chunks_exact(4);
-    for chunk in &mut chunks {
-        if let [b0, b1, b2, b3] = *chunk {
-            h = murmur3_mix(h, u32::from_le_bytes([b0, b1, b2, b3]));
-        }
+    let (chunks, rem) = bytes.as_chunks::<4>();
+    for &chunk in chunks {
+        h = murmur3_mix(h, u32::from_le_bytes(chunk));
     }
-    let rem = chunks.remainder();
     let tail_word = match *rem {
         [b0, b1, b2] => (u32::from(b2) << 16) | (u32::from(b1) << 8) | u32::from(b0),
         [b0, b1] => (u32::from(b1) << 8) | u32::from(b0),
@@ -574,19 +626,12 @@ pub unsafe fn seeded_hash(
     queue.push_back(root);
 
     while meaningful > 0 && remaining_nodes > 0 {
-        let Some(raw_v) = queue.pop_front() else {
+        let Some(v) = queue.pop_front() else {
             break;
-        };
-        remaining_nodes = remaining_nodes.saturating_sub(1);
-
-        // SAFETY: Caller guarantees reachable blocks are live.
-        let v = if raw_v.is_block() {
-            unsafe { raw_v.shortcut_forward()? }
-        } else {
-            raw_v
         };
 
         if v.is_immediate() {
+            remaining_nodes = remaining_nodes.saturating_sub(1);
             h = murmur3_mix_u64(h, v.raw());
             meaningful = meaningful.saturating_sub(1);
             continue;
@@ -595,19 +640,27 @@ pub unsafe fn seeded_hash(
         // SAFETY: `v` is a live heap block.
         let hdr = unsafe { v.read_header()? };
         match hdr.tag {
+            BlockTag::Forward => {
+                // SAFETY: `v` is a live `Forward_tag` block.
+                let target = unsafe { v.shortcut_forward()? };
+                queue.push_front(target);
+            }
             BlockTag::String => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 // SAFETY: `v` has `String_tag`.
                 let bytes = unsafe { v.string_bytes()? };
                 h = murmur3_hash_bytes(h, bytes);
                 meaningful = meaningful.saturating_sub(1);
             }
             BlockTag::Double => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 // SAFETY: `v` has `Double_tag`.
                 let d = unsafe { v.read_double()? };
                 h = murmur3_mix_u64(h, canonical_float_hash_bits(d));
                 meaningful = meaningful.saturating_sub(1);
             }
             BlockTag::DoubleArray => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
                 let mut idx = 0_usize;
                 while idx < len && meaningful > 0 {
@@ -619,12 +672,14 @@ pub unsafe fn seeded_hash(
                 }
             }
             BlockTag::Object => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 // SAFETY: `v` has `Object_tag`.
                 let (_, oid) = unsafe { v.read_object_header_fields()? };
                 h = murmur3_mix_u64(h, oid.encode_tagged_word());
                 meaningful = meaningful.saturating_sub(1);
             }
             BlockTag::Custom => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 let p = v.as_block_ptr()?;
                 // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
                 let ops = unsafe { p.cast::<*const CustomOperations>().read() };
@@ -640,11 +695,15 @@ pub unsafe fn seeded_hash(
                     meaningful = meaningful.saturating_sub(1);
                 }
             }
-            BlockTag::Closure | BlockTag::Infix | BlockTag::AbstractNoScan | BlockTag::Lazy | BlockTag::Forward => {
+            BlockTag::Closure | BlockTag::Infix | BlockTag::AbstractNoScan | BlockTag::Lazy => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 // Functional, lazy, and abstract blocks are ignored by OCaml's polymorphic `Hashtbl.hash`.
             }
-            BlockTag::Structured(CONT_TAG_BYTE) => {}
+            BlockTag::Structured(CONT_TAG_BYTE) => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
+            }
             BlockTag::Structured(tag_byte) => {
+                remaining_nodes = remaining_nodes.saturating_sub(1);
                 let shape_word = ((hdr.wosize_words & 0x003F_FFFF) << 10) | u64::from(tag_byte);
                 let [b0, b1, b2, b3, ..] = shape_word.to_le_bytes();
                 h = murmur3_mix(h, u32::from_le_bytes([b0, b1, b2, b3]));

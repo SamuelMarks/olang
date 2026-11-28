@@ -18,7 +18,7 @@ type raw_backtrace_slot = {
 }
 
 (** Source span metadata associated with a symbolized [backtrace_slot]. *)
-type location = {
+type location = [ `Printexc_location of int ] = {
   filename : string;
   line_number : int;
   start_char : int;
@@ -379,7 +379,8 @@ let convert_raw_backtrace_slot (rslot : raw_backtrace_slot) : backtrace_slot =
         slot_loc = None;
         slot_name = None;
       }
-  | Some (is_r, is_inl, fname, lnum, schar, echar, dname) ->
+  | Some tup ->
+      let is_r, is_inl, fname, lnum, schar, echar, dname = tup in
       let loc =
         if String.length fname = 0 then
           None

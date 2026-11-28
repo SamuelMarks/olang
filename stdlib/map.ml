@@ -253,8 +253,7 @@ module Make (Ord : OrderedType) = struct
   let rec min_binding (m : 'a t) : key * 'a =
     match m with
     | Empty -> raise Not_found
-    | Node { l = Empty; v; d; _ } -> (v, d)
-    | Node { l; _ } -> min_binding l
+    | Node { l; v; d; _ } -> (match l with Empty -> (v, d) | _ -> min_binding l)
 
   (** Optional counterpart to {!min_binding}.
       @param m Source map.
@@ -262,8 +261,8 @@ module Make (Ord : OrderedType) = struct
   let rec min_binding_opt (m : 'a t) : (key * 'a) option =
     match m with
     | Empty -> None
-    | Node { l = Empty; v; d; _ } -> Some (v, d)
-    | Node { l; _ } -> min_binding_opt l
+    | Node { l; v; d; _ } -> (
+        match l with Empty -> Some (v, d) | _ -> min_binding_opt l)
 
   (** Returns the maximum [(key, value)] binding in [m], raising [Not_found] if empty.
       @param m Source map.
@@ -271,8 +270,7 @@ module Make (Ord : OrderedType) = struct
   let rec max_binding (m : 'a t) : key * 'a =
     match m with
     | Empty -> raise Not_found
-    | Node { v; d; r = Empty; _ } -> (v, d)
-    | Node { r; _ } -> max_binding r
+    | Node { v; d; r; _ } -> (match r with Empty -> (v, d) | _ -> max_binding r)
 
   (** Optional counterpart to {!max_binding}.
       @param m Source map.
@@ -280,8 +278,8 @@ module Make (Ord : OrderedType) = struct
   let rec max_binding_opt (m : 'a t) : (key * 'a) option =
     match m with
     | Empty -> None
-    | Node { v; d; r = Empty; _ } -> Some (v, d)
-    | Node { r; _ } -> max_binding_opt r
+    | Node { v; d; r; _ } -> (
+        match r with Empty -> Some (v, d) | _ -> max_binding_opt r)
 
   (** Removes the minimum binding from non-empty [m].
       @param m Non-empty subtree.
@@ -289,8 +287,8 @@ module Make (Ord : OrderedType) = struct
   let rec remove_min_binding (m : 'a t) : 'a t =
     match m with
     | Empty -> invalid_arg "Map.remove_min_binding"
-    | Node { l = Empty; r; _ } -> r
-    | Node { l; v; d; r; _ } -> bal (remove_min_binding l) v d r
+    | Node { l; v; d; r; _ } -> (
+        match l with Empty -> r | _ -> bal (remove_min_binding l) v d r)
 
   (** Merges two subtrees [t1] and [t2] where all keys in [t1] precede those in [t2]
       and their heights differ by at most 2.
@@ -711,18 +709,18 @@ module Make (Ord : OrderedType) = struct
       @return Signed comparison integer. *)
   let compare (cmp : 'a -> 'a -> int) (m1 : 'a t) (m2 : 'a t) : int =
     let rec compare_aux (e1 : 'a enumeration) (e2 : 'a enumeration) : int =
-      match (e1, e2) with
-      | (End, End) -> 0
-      | (End, _) -> -1
-      | (_, End) -> 1
-      | (More (v1, d1, r1, t1), More (v2, d2, r2, t2)) ->
-        let c = Ord.compare v1 v2 in
-        if c <> 0 then
-          c
-        else begin
-          let cv = cmp d1 d2 in
-          if cv <> 0 then cv else compare_aux (cons_enum r1 t1) (cons_enum r2 t2)
-        end
+      match e1 with
+      | End -> (match e2 with End -> 0 | More _ -> -1)
+      | More (v1, d1, r1, t1) -> (
+          match e2 with
+          | End -> 1
+          | More (v2, d2, r2, t2) ->
+              let c = Ord.compare v1 v2 in
+              if c <> 0 then
+                c
+              else (
+                let cv = cmp d1 d2 in
+                if cv <> 0 then cv else compare_aux (cons_enum r1 t1) (cons_enum r2 t2)))
     in
     compare_aux (cons_enum m1 End) (cons_enum m2 End)
 
@@ -733,13 +731,15 @@ module Make (Ord : OrderedType) = struct
       @return [true] iff both maps bind equal keys to [cmp]-equal values. *)
   let equal (cmp : 'a -> 'a -> bool) (m1 : 'a t) (m2 : 'a t) : bool =
     let rec equal_aux (e1 : 'a enumeration) (e2 : 'a enumeration) : bool =
-      match (e1, e2) with
-      | (End, End) -> true
-      | (More (v1, d1, r1, t1), More (v2, d2, r2, t2)) ->
-        Ord.compare v1 v2 = 0
-        && cmp d1 d2
-        && equal_aux (cons_enum r1 t1) (cons_enum r2 t2)
-      | _ -> false
+      match e1 with
+      | End -> (match e2 with End -> true | More _ -> false)
+      | More (v1, d1, r1, t1) -> (
+          match e2 with
+          | End -> false
+          | More (v2, d2, r2, t2) ->
+              Ord.compare v1 v2 = 0
+              && cmp d1 d2
+              && equal_aux (cons_enum r1 t1) (cons_enum r2 t2))
     in
     equal_aux (cons_enum m1 End) (cons_enum m2 End)
 

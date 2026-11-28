@@ -3,7 +3,7 @@
     liveness cells ([K1], [K2], [Kn]) and weak-key hash tables with chained GC fixed-point marking. *)
 
 (** Re-exported {!Hashtbl.statistics} bucket distribution record. *)
-type statistics = Hashtbl.statistics = {
+type statistics = [ `Hashtbl_statistics of int ] = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;

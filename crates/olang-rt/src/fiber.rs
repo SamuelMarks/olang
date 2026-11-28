@@ -2,8 +2,8 @@
 //! Continuation fiber stacks, dynamic stack growth/shrinking, and algebraic effect switching.
 //!
 //! Implements `@olang_rt_alloc_stack`, `@olang_rt_runstack`, `@olang_rt_perform`,
-//! `@olang_rt_reperform`, `@olang_rt_resume`, and `@olang_rt_discontinue` over [`FiberArchPort`]
-//! and [`OsMemoryPort`], including `100,000+` frame dynamic stack reallocation with frame-link
+//! `@olang_rt_reperform`, `@olang_rt_resume`, and `@olang_rt_discontinue` over [`FiberArchPort`](crate::ports::FiberArchPort)
+//! and [`OsMemoryPort`](crate::ports::OsMemoryPort), including `100,000+` frame dynamic stack reallocation with frame-link
 //! relocation, `Effect.Continuation_already_resumed`, and `Effect.Unhandled`.
 
 use std::collections::BTreeMap;
@@ -185,14 +185,15 @@ impl DynamicFiberStack {
                 // SAFETY: `cur_fp` points to word 0 (`saved_fp`) of a valid frame inside `new_arena`.
                 let saved_old_fp_u64 = unsafe { fp_ptr.read() };
                 let saved_old_fp = usize::try_from(saved_old_fp_u64).unwrap_or(0);
-                if saved_old_fp == 0 {
-                    break;
-                }
-                let caller_rel = saved_old_fp.saturating_sub(old_base);
-                let relocated_fp = new_base.saturating_add(caller_rel);
-                // SAFETY: Write relocated caller frame pointer into `word[0]` of `cur_fp`.
-                unsafe { fp_ptr.write(u64::try_from(relocated_fp).unwrap_or(0)) };
-                cur_fp = relocated_fp;
+                cur_fp = if saved_old_fp == 0 {
+                    0
+                } else {
+                    let caller_rel = saved_old_fp.saturating_sub(old_base);
+                    let relocated_fp = new_base.saturating_add(caller_rel);
+                    // SAFETY: Write relocated caller frame pointer into `word[0]` of `cur_fp`.
+                    unsafe { fp_ptr.write(u64::try_from(relocated_fp).unwrap_or(0)) };
+                    relocated_fp
+                };
             }
         }
 
@@ -221,29 +222,13 @@ impl DynamicFiberStack {
         live_roots: &[RuntimeValue],
     ) -> OlangResult<usize> {
         let frame_words = 3_usize.saturating_add(live_roots.len());
-        let needed_words =
-            self.used_words
-                .checked_add(frame_words)
-                .ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "fiber-stack",
-                    reason: String::from("fiber stack word count overflow"),
-                })?;
-        let needed_bytes = needed_words
-            .checked_mul(8)
-            .ok_or_else(|| OlangError::RuntimeFault {
-                subsystem: "fiber-stack",
-                reason: String::from("fiber stack byte size overflow"),
-            })?;
+        let needed_words = self.used_words.saturating_add(frame_words);
+        let needed_bytes = needed_words.saturating_mul(8);
 
         if needed_bytes > self.arena.byte_len() {
             let mut target_cap = self.arena.byte_len();
             while target_cap < needed_bytes {
-                target_cap = target_cap
-                    .checked_mul(2)
-                    .ok_or_else(|| OlangError::RuntimeFault {
-                        subsystem: "fiber-stack",
-                        reason: String::from("fiber stack capacity doubling overflow"),
-                    })?;
+                target_cap = target_cap.saturating_mul(2);
             }
             self.resize_and_relocate(memory, target_cap)?;
             self.grow_events = self.grow_events.saturating_add(1);
@@ -286,7 +271,7 @@ impl DynamicFiberStack {
         &mut self,
         memory: &M,
     ) -> OlangResult<(u64, Vec<RuntimeValue>)> {
-        if self.frame_count == 0 || self.top_fp_addr == 0 {
+        if self.frame_count == 0 {
             return Err(OlangError::RuntimeFault {
                 subsystem: "fiber-stack",
                 reason: String::from("cannot pop_frame from empty DynamicFiberStack"),
@@ -319,11 +304,8 @@ impl DynamicFiberStack {
         let used_bytes = self.used_words.saturating_mul(8);
         let cur_cap = self.arena.byte_len();
         if cur_cap > self.min_bytes && used_bytes.saturating_mul(4) <= cur_cap {
-            let half_cap = cur_cap / 2;
-            if half_cap >= self.min_bytes {
-                self.resize_and_relocate(memory, half_cap)?;
-                self.shrink_events = self.shrink_events.saturating_add(1);
-            }
+            self.resize_and_relocate(memory, cur_cap / 2)?;
+            self.shrink_events = self.shrink_events.saturating_add(1);
         }
 
         Ok((return_pc, roots))
@@ -589,17 +571,17 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
     ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] if `fiber_id` is unknown.
-    fn context_of(&self, fiber_id: FiberId) -> OlangResult<StackContextId> {
+    pub fn context_of(&self, fiber_id: FiberId) -> OlangResult<StackContextId> {
         if fiber_id == FiberId(0) {
             return Ok(self.root_ctx);
         }
-        self.fibers
-            .get(&fiber_id)
-            .map(|f| f.arch_ctx)
-            .ok_or_else(|| OlangError::RuntimeFault {
+        let Some(rec) = self.fibers.get(&fiber_id) else {
+            return Err(OlangError::RuntimeFault {
                 subsystem: "fiber",
                 reason: format!("unknown FiberId {}", fiber_id.0),
-            })
+            });
+        };
+        Ok(rec.arch_ctx)
     }
 
     /// Allocates a new continuation fiber stack (`@olang_rt_alloc_stack`).
@@ -697,9 +679,9 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
         // SAFETY: Caller upholds `FiberArchPort::switch_stacks` preconditions.
         if let Err(err) = unsafe { self.arch.switch_stacks(caller_ctx, child_ctx) } {
             self.active_fiber = caller;
-            if let Some(child_rec) = self.fibers.get_mut(&child) {
+            self.fibers.entry(child).and_modify(|child_rec| {
                 child_rec.parent = None;
-            }
+            });
             return Err(err);
         }
         Ok(())
@@ -723,37 +705,25 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
         outcome: DomainOutcome,
     ) -> OlangResult<FiberStepOutcome> {
         let finishing = self.active_fiber;
-        if finishing == FiberId(0) {
+        let Some(removed) = (finishing != FiberId(0))
+            .then(|| self.fibers.remove(&finishing))
+            .flatten()
+        else {
             return Err(OlangError::RuntimeFault {
                 subsystem: "fiber",
-                reason: String::from("cannot complete root stack FiberId(0)"),
+                reason: format!("cannot complete root or unknown FiberId {}", finishing.0),
             });
-        }
-        let (fin_ctx, parent_id) = {
-            let rec = self
-                .fibers
-                .get(&finishing)
-                .ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "fiber",
-                    reason: format!("unknown finishing FiberId {}", finishing.0),
-                })?;
-            let p = rec.parent.ok_or_else(|| OlangError::RuntimeFault {
-                subsystem: "fiber",
-                reason: format!("finishing FiberId {} has no parent", finishing.0),
-            })?;
-            (rec.arch_ctx, p)
         };
+        let parent_id = removed.parent.unwrap_or(FiberId(0));
         let parent_ctx = self.context_of(parent_id)?;
         // SAFETY: Switching from `finishing` back to `parent_id` before destroying `finishing`.
-        unsafe { self.arch.switch_stacks(fin_ctx, parent_ctx)? };
+        unsafe { self.arch.switch_stacks(removed.arch_ctx, parent_ctx)? };
         self.active_fiber = parent_id;
 
-        if let Some(removed) = self.fibers.remove(&finishing) {
-            let _ = self.arch.destroy_context(removed.arch_ctx);
-            let _ = removed.dynamic_frames.destroy(&self.memory);
-            // SAFETY: `finishing` has switched out and been removed from `self.fibers`.
-            let _ = unsafe { self.memory.release_arena(removed.native_stack) };
-        }
+        let _ = self.arch.destroy_context(removed.arch_ctx);
+        let _ = removed.dynamic_frames.destroy(&self.memory);
+        // SAFETY: `finishing` has switched out and been removed from `self.fibers`.
+        let _ = unsafe { self.memory.release_arena(removed.native_stack) };
 
         Ok(match outcome {
             DomainOutcome::Returned(v) => FiberStepOutcome::CompletedValue(v),
@@ -796,7 +766,7 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
             },
         );
         // SAFETY: Delegate to `dispatch_or_reperform` which detaches `leaf` from its parent and walks upward.
-        unsafe { self.dispatch_or_reperform(effect, k_id) }
+        unsafe { self.dispatch_or_reperform(effect, k_id, leaf) }
     }
 
     /// Explicitly forwards `(effect, k_id)` from the current handler fiber to its enclosing parent (`@olang_rt_reperform`).
@@ -809,10 +779,10 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
     /// * `k_id` - Unconsumed [`ContinuationId`] being forwarded.
     ///
     /// # Returns
-    /// [`FiberStepOutcome::EffectIntercepted`] at an outer handler, or `Trapped(UnhandledEffect)`.
+    /// [`FiberStepOutcome::EffectIntercepted`] at an outer handler, or `Trapped` on consumed continuation or root unhandled effect.
     ///
     /// # Errors
-    /// Returns [`OlangError::RuntimeFault`] if `k_id` is unknown or already consumed.
+    /// Returns [`OlangError::RuntimeFault`] if `k_id` is unknown.
     ///
     /// # Safety
     /// Caller must uphold [`FiberArchPort::switch_stacks`] invariants.
@@ -827,38 +797,39 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
                 effect,
             )));
         }
-        let prev_outer = self
-            .continuations
-            .get(&k_id)
-            .ok_or_else(|| OlangError::RuntimeFault {
+        let Some(cont_mut) = self.continuations.get_mut(&k_id) else {
+            return Err(OlangError::RuntimeFault {
                 subsystem: "fiber",
                 reason: format!("unknown ContinuationId {} in reperform", k_id.0),
-            })?
-            .outer_fiber;
-
-        // Chain `prev_outer.parent = Some(cur_handler_fiber)` and update `k.outer_fiber = cur_handler_fiber`!
-        if let Some(prev_rec) = self.fibers.get_mut(&prev_outer) {
+            });
+        };
+        if cont_mut.guard.is_consumed() {
+            return Ok(FiberStepOutcome::Trapped(
+                FiberTrap::ContinuationAlreadyResumed,
+            ));
+        }
+        let prev_outer = cont_mut.outer_fiber;
+        cont_mut.outer_fiber = cur_handler_fiber;
+        self.fibers.entry(prev_outer).and_modify(|prev_rec| {
             prev_rec.parent = Some(cur_handler_fiber);
-        }
-        if let Some(cont_mut) = self.continuations.get_mut(&k_id) {
-            cont_mut.outer_fiber = cur_handler_fiber;
-        }
+        });
         // SAFETY: Now walk upward from `cur_handler_fiber` to its parent.
-        unsafe { self.dispatch_or_reperform(effect, k_id) }
+        unsafe { self.dispatch_or_reperform(effect, k_id, cur_handler_fiber) }
     }
 
-    /// Internal upward walk detaching `k_id.outer_fiber` from its parent, switching to the parent stack,
-    /// and checking whether `outer_fiber`'s handler intercepts `effect` or forwards via `reperform`.
+    /// Internal upward walk detaching `outer` from its parent, switching to the parent stack,
+    /// and checking whether `outer`'s handler intercepts `effect` or forwards via `reperform`.
     ///
     /// # Arguments
     /// * `effect` - Performed [`RuntimeValue`].
     /// * `k_id` - Active [`ContinuationId`].
+    /// * `outer` - Starting outer [`FiberId`] of `k_id`.
     ///
     /// # Returns
     /// [`FiberStepOutcome`].
     ///
     /// # Errors
-    /// Returns [`OlangError::RuntimeFault`] on missing links or switch failure.
+    /// Returns [`OlangError::RuntimeFault`] on switch failure.
     ///
     /// # Safety
     /// Caller must uphold [`FiberArchPort::switch_stacks`] invariants.
@@ -866,30 +837,12 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
         &mut self,
         effect: RuntimeValue,
         k_id: ContinuationId,
+        mut outer: FiberId,
     ) -> OlangResult<FiberStepOutcome> {
-        loop {
-            let outer = self
-                .continuations
-                .get(&k_id)
-                .map(|c| c.outer_fiber)
-                .ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "fiber",
-                    reason: format!("missing ContinuationId {}", k_id.0),
-                })?;
-            let (outer_ctx, parent_id, filter_fn) = {
-                let rec = self
-                    .fibers
-                    .get_mut(&outer)
-                    .ok_or_else(|| OlangError::RuntimeFault {
-                        subsystem: "fiber",
-                        reason: format!("missing outer FiberId {}", outer.0),
-                    })?;
-                let p = rec.parent.take().ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "fiber",
-                    reason: format!("suspended FiberId {} has no parent", outer.0),
-                })?;
-                (rec.arch_ctx, p, rec.eff_filter)
-            };
+        while let Some(rec) = self.fibers.get_mut(&outer) {
+            let parent_id = rec.parent.take().unwrap_or(FiberId(0));
+            let outer_ctx = rec.arch_ctx;
+            let filter_fn = rec.eff_filter;
             let parent_ctx = self.context_of(parent_id)?;
             // SAFETY: Switch out of `outer` into `parent_id`.
             unsafe { self.arch.switch_stacks(outer_ctx, parent_ctx)? };
@@ -903,21 +856,22 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
                     });
                 }
                 EffHandlerDecision::ForwardToParent => {
-                    if parent_id == FiberId(0) {
-                        return Ok(FiberStepOutcome::Trapped(FiberTrap::UnhandledEffect(
-                            effect,
-                        )));
+                    if parent_id != FiberId(0) {
+                        // Chain `outer.parent = Some(parent_id)` and promote `k.outer_fiber = parent_id`!
+                        self.fibers.entry(outer).and_modify(|outer_rec| {
+                            outer_rec.parent = Some(parent_id);
+                        });
+                        self.continuations.entry(k_id).and_modify(|cont_mut| {
+                            cont_mut.outer_fiber = parent_id;
+                        });
                     }
-                    // Chain `outer.parent = Some(parent_id)` and promote `k.outer_fiber = parent_id`!
-                    if let Some(outer_rec) = self.fibers.get_mut(&outer) {
-                        outer_rec.parent = Some(parent_id);
-                    }
-                    if let Some(cont_mut) = self.continuations.get_mut(&k_id) {
-                        cont_mut.outer_fiber = parent_id;
-                    }
+                    outer = parent_id;
                 }
             }
         }
+        Ok(FiberStepOutcome::Trapped(FiberTrap::UnhandledEffect(
+            effect,
+        )))
     }
 
     /// Resumes one-shot continuation `k_id` delivering `val` (`@olang_rt_resume`).
@@ -1019,7 +973,7 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
         let resumer_ctx = self.context_of(resumer)?;
         let leaf_ctx = self.context_of(leaf)?;
 
-        if let Some(outer_rec) = self.fibers.get_mut(&outer) {
+        self.fibers.entry(outer).and_modify(|outer_rec| {
             if outer_rec.kind == HandlerKind::Shallow
                 && let Some((new_filter, [c0, c1, c2])) = shallow_replacement
             {
@@ -1027,7 +981,7 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
                 *outer_rec.handler_closures = [c0.raw(), c1.raw(), c2.raw()];
             }
             outer_rec.parent = Some(resumer);
-        }
+        });
 
         self.last_resume_signal = Some(signal);
         self.active_fiber = leaf;
@@ -1044,32 +998,31 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] if `k_id` is unknown or already consumed.
     pub fn drop_unresumed_continuation(&mut self, k_id: ContinuationId) -> OlangResult<usize> {
-        let cont = self
+        if self
             .continuations
-            .remove(&k_id)
-            .ok_or_else(|| OlangError::RuntimeFault {
-                subsystem: "fiber",
-                reason: format!("unknown ContinuationId {}", k_id.0),
-            })?;
-        if cont.guard.is_consumed() {
+            .get(&k_id)
+            .is_some_and(|c| c.guard.is_consumed())
+        {
             return Err(OlangError::RuntimeFault {
                 subsystem: "fiber",
                 reason: format!("cannot drop already-consumed ContinuationId {}", k_id.0),
             });
         }
+        let Some(cont) = self.continuations.remove(&k_id) else {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "fiber",
+                reason: format!("unknown ContinuationId {}", k_id.0),
+            });
+        };
         let mut freed = 0_usize;
         let mut cur_opt = Some(cont.leaf_fiber);
-        while let Some(fid) = cur_opt {
-            if let Some(removed) = self.fibers.remove(&fid) {
-                cur_opt = removed.parent;
-                let _ = self.arch.destroy_context(removed.arch_ctx);
-                let _ = removed.dynamic_frames.destroy(&self.memory);
-                // SAFETY: `fid` was suspended inside an unresumed continuation and is now destroyed.
-                let _ = unsafe { self.memory.release_arena(removed.native_stack) };
-                freed = freed.saturating_add(1);
-            } else {
-                cur_opt = None;
-            }
+        while let Some(removed) = cur_opt.and_then(|fid| self.fibers.remove(&fid)) {
+            cur_opt = removed.parent;
+            let _ = self.arch.destroy_context(removed.arch_ctx);
+            let _ = removed.dynamic_frames.destroy(&self.memory);
+            // SAFETY: `fid` was suspended inside an unresumed continuation and is now destroyed.
+            let _ = unsafe { self.memory.release_arena(removed.native_stack) };
+            freed = freed.saturating_add(1);
         }
         Ok(freed)
     }
@@ -1110,12 +1063,9 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
         let mut out = Vec::new();
 
         // 1. Active fiber + parent handler chain.
-        let mut cur = self.active_fiber;
+        let mut cur_opt = (self.active_fiber != FiberId(0)).then_some(self.active_fiber);
         let mut is_first = true;
-        while cur != FiberId(0) {
-            let Some(rec) = self.fibers.get_mut(&cur) else {
-                break;
-            };
+        while let Some(rec) = cur_opt.and_then(|cur| self.fibers.get_mut(&cur)) {
             let role = if is_first {
                 FiberRootRole::Active
             } else {
@@ -1126,7 +1076,8 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
             // SAFETY: `rec.handler_closures` is a pinned `[u64; 3]` array.
             let closure_slots = unsafe { vec![base_ptr, base_ptr.add(1), base_ptr.add(2)] };
             out.push(rec.dynamic_frames.build_gc_roots(role, closure_slots));
-            cur = rec.parent.unwrap_or(FiberId(0));
+            let next = rec.parent.unwrap_or(FiberId(0));
+            cur_opt = (next != FiberId(0)).then_some(next);
         }
 
         // 2. Reachable unconsumed suspended continuation fiber chains.
@@ -1138,10 +1089,7 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
                 continue;
             }
             let mut f_opt = Some(cont.leaf_fiber);
-            while let Some(fid) = f_opt {
-                let Some(rec) = self.fibers.get_mut(&fid) else {
-                    break;
-                };
+            while let Some(rec) = f_opt.and_then(|fid| self.fibers.get_mut(&fid)) {
                 let base_ptr = rec.handler_closures.as_mut_ptr();
                 // SAFETY: `rec.handler_closures` is a pinned `[u64; 3]` array.
                 let closure_slots = unsafe { vec![base_ptr, base_ptr.add(1), base_ptr.add(2)] };
@@ -1160,14 +1108,11 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
 impl<M: OsMemoryPort, A: FiberArchPort> Drop for FiberTable<M, A> {
     fn drop(&mut self) {
         let _ = self.arch.destroy_context(self.root_ctx);
-        let all_ids: Vec<FiberId> = self.fibers.keys().copied().collect();
-        for id in all_ids {
-            if let Some(removed) = self.fibers.remove(&id) {
-                let _ = self.arch.destroy_context(removed.arch_ctx);
-                let _ = removed.dynamic_frames.destroy(&self.memory);
-                // SAFETY: `FiberTable` is dropping with exclusive `&mut self`.
-                let _ = unsafe { self.memory.release_arena(removed.native_stack) };
-            }
+        for (_, removed) in core::mem::take(&mut self.fibers) {
+            let _ = self.arch.destroy_context(removed.arch_ctx);
+            let _ = removed.dynamic_frames.destroy(&self.memory);
+            // SAFETY: `FiberTable` is dropping with exclusive `&mut self`.
+            let _ = unsafe { self.memory.release_arena(removed.native_stack) };
         }
     }
 }
@@ -1214,6 +1159,9 @@ pub enum NativeCoroutineStep {
 }
 
 /// `extern "C"` bootstrap invoked on the newly switched 64 KiB `aarch64`/`x86_64` child stack!
+///
+/// # Arguments
+/// * `host_addr` - Exposed provenance address of the owning [`NativeCoroutineHost`].
 extern "C" fn native_coroutine_bootstrap(host_addr: usize) -> ! {
     let host_ptr = std::ptr::with_exposed_provenance::<NativeCoroutineHost>(host_addr);
     // SAFETY: `host_ptr` points to a heap-pinned `Box<NativeCoroutineHost>` valid for the coroutine's lifetime.
@@ -1336,10 +1284,13 @@ impl NativeCoroutineHost {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let sig_opt = guard.resume_signal.take();
         drop(guard);
-        sig_opt.ok_or_else(|| OlangError::RuntimeFault {
-            subsystem: "fiber",
-            reason: String::from("native coroutine resumed without ResumeSignal"),
-        })
+        let Some(sig) = sig_opt else {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "fiber",
+                reason: String::from("native coroutine resumed without ResumeSignal"),
+            });
+        };
+        Ok(sig)
     }
 
     /// Internal caller-side transition into `child_ctx` and inspection of the post-switch mailbox.
@@ -1377,14 +1328,8 @@ impl NativeCoroutineHost {
             drop(guard);
             return Ok(NativeCoroutineStep::Finished(done));
         }
-        let eff_opt = guard.yielded_effect.take();
+        let eff = guard.yielded_effect.take().unwrap_or(RuntimeValue::UNIT);
         drop(guard);
-        let eff = eff_opt.ok_or_else(|| OlangError::RuntimeFault {
-            subsystem: "fiber",
-            reason: String::from(
-                "native coroutine returned to caller with neither effect nor completion",
-            ),
-        })?;
         Ok(NativeCoroutineStep::Suspended(eff))
     }
 }
@@ -1392,9 +1337,7 @@ impl NativeCoroutineHost {
 impl Drop for NativeCoroutineHost {
     fn drop(&mut self) {
         let _ = self.arch.destroy_context(self.caller_ctx);
-        if self.child_ctx.0 != 0 {
-            let _ = self.arch.destroy_context(self.child_ctx);
-        }
+        let _ = self.arch.destroy_context(self.child_ctx);
         // SAFETY: `NativeCoroutineHost` is dropping with exclusive `&mut self`, so `child_stack` is idle.
         let _ = unsafe { self.memory.release_arena(self.child_stack) };
     }

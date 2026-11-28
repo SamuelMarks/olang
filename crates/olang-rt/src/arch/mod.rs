@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Architecture-specific (`aarch64` Mach-O/ELF & `x86_64` SysV) machine-context trampolines.
 //!
-//! Provides [`MachineContext`], portable stack-frame initializer calculators for both `aarch64`
+//! Provides [`MachineContext`](crate::arch::MachineContext), portable stack-frame initializer calculators for both `aarch64`
 //! and `x86_64`, non-local C exception catch/unwind (`arch_try_call` / `arch_restore_context`),
-//! and the production [`HostFiberArchPort`] implementing [`FiberArchPort`].
+//! and the production [`HostFiberArchPort`](crate::arch::HostFiberArchPort) implementing [`FiberArchPort`](crate::ports::FiberArchPort).
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -78,18 +78,11 @@ impl MachineContext {
         let top_addr = validate_stack_bounds(stack_base_addr, stack_byte_len)?;
         let sp_u64 = u64::try_from(top_addr & !15_usize).unwrap_or(0);
         let mut words = [0_u64; 22];
-        if let Some(w0) = words.get_mut(0) {
-            *w0 = entry_addr;
-        }
-        if let Some(w1) = words.get_mut(1) {
-            *w1 = arg_word;
-        }
-        if let Some(w20) = words.get_mut(20) {
-            *w20 = sp_u64;
-        }
-        if let Some(w21) = words.get_mut(21) {
-            *w21 = trampoline_pc;
-        }
+        let [w0, w1, .., w20, w21] = &mut words;
+        *w0 = entry_addr;
+        *w1 = arg_word;
+        *w20 = sp_u64;
+        *w21 = trampoline_pc;
         Ok(Self { words })
     }
 
@@ -122,18 +115,11 @@ impl MachineContext {
         let sp_sysv = (top_addr & !15_usize).saturating_sub(8);
         let sp_u64 = u64::try_from(sp_sysv).unwrap_or(0);
         let mut words = [0_u64; 22];
-        if let Some(w2) = words.get_mut(2) {
-            *w2 = entry_addr;
-        }
-        if let Some(w3) = words.get_mut(3) {
-            *w3 = arg_word;
-        }
-        if let Some(w6) = words.get_mut(6) {
-            *w6 = sp_u64;
-        }
-        if let Some(w7) = words.get_mut(7) {
-            *w7 = trampoline_pc;
-        }
+        let [_, _, w2, w3, _, _, w6, w7, ..] = &mut words;
+        *w2 = entry_addr;
+        *w3 = arg_word;
+        *w6 = sp_u64;
+        *w7 = trampoline_pc;
         Ok(Self { words })
     }
 }

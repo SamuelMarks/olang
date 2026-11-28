@@ -161,8 +161,8 @@ val print_break : int -> int -> unit
     non-wrapping (`fits = (pre, width, post)`) and wrapping (`breaks = (pre, offset, post)`) modes. *)
 val pp_print_custom_break :
   formatter ->
-  fits:string * int * string ->
-  breaks:string * int * string ->
+  fits:(string * int * string) ->
+  breaks:(string * int * string) ->
   unit
 
 (** [pp_force_newline ppf ()] forces an unconditional newline (`@

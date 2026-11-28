@@ -3,7 +3,7 @@
     primitives (`caml_ephemeron_*`) and weak-key hash tables ([K1], [K2], [Kn]). *)
 
 (** Re-exported {!Hashtbl.statistics} bucket distribution record. *)
-type statistics = Hashtbl.statistics = {
+type statistics = [ `Hashtbl_statistics of int ] = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;
@@ -149,7 +149,7 @@ module type S = sig
   val length : 'a t -> int
 
   (** [stats tbl] returns bucket statistics including uncleaned cells. *)
-  val stats : 'a t -> Hashtbl.statistics
+  val stats : 'a t -> statistics
 
   (** [to_seq tbl] yields live [(k, d)] pairs lazily. *)
   val to_seq : 'a t -> (key * 'a) Seq.t
@@ -173,7 +173,7 @@ module type S = sig
   val clean : 'a t -> unit
 
   (** [stats_alive tbl] cleans dead cells and returns exact live statistics. *)
-  val stats_alive : 'a t -> Hashtbl.statistics
+  val stats_alive : 'a t -> statistics
 end
 
 (** Output signature of seeded weak-key hash tables. *)
@@ -230,7 +230,7 @@ module type SeededS = sig
   val length : 'a t -> int
 
   (** [stats tbl] returns bucket statistics including uncleaned cells. *)
-  val stats : 'a t -> Hashtbl.statistics
+  val stats : 'a t -> statistics
 
   (** [to_seq tbl] yields live [(k, d)] pairs lazily. *)
   val to_seq : 'a t -> (key * 'a) Seq.t
@@ -254,7 +254,7 @@ module type SeededS = sig
   val clean : 'a t -> unit
 
   (** [stats_alive tbl] cleans dead cells and returns exact live statistics. *)
-  val stats_alive : 'a t -> Hashtbl.statistics
+  val stats_alive : 'a t -> statistics
 end
 
 (** Internal cell interface parameterizing generic weak-key hash tables across [K1], [K2], [Kn]. *)
@@ -263,7 +263,7 @@ module type CellSpec = sig
   type key
 
   (** Ephemeron cell type storing [key] weakly and ['a] in its data slot. *)
-  type 'a cell
+  type 'a cell = raw_ephem
 
   (** [make_cell k d] allocates a populated ephemeron cell for [(k, d)]. *)
   val make_cell : key -> 'a -> 'a cell
@@ -487,7 +487,8 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
           | None ->
               if tbl.upper_len > 0 then tbl.upper_len <- tbl.upper_len - 1;
               loop acc rest
-          | Some (ek, _) ->
+          | Some pair ->
+              let ek, _ = pair in
               if (not !removed) && e.hcode = h && C.equal ek k then (
                 removed := true;
                 if tbl.upper_len > 0 then tbl.upper_len <- tbl.upper_len - 1;
@@ -511,7 +512,8 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
           | None ->
               if tbl.upper_len > 0 then tbl.upper_len <- tbl.upper_len - 1;
               loop acc rest
-          | Some (ek, _) ->
+          | Some pair ->
+              let ek, _ = pair in
               if (not !updated) && e.hcode = h && C.equal ek k then (
                 updated := true;
                 C.set_cell_data e.ephem d;
@@ -562,7 +564,9 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
       List.iter
         (fun e ->
           match C.read_cell e.ephem with
-          | Some (k, d) -> fn k d
+          | Some pair ->
+              let k, d = pair in
+              fn k d
           | None -> ())
         snap.(i)
     done
@@ -579,7 +583,9 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
       List.iter
         (fun e ->
           match C.read_cell e.ephem with
-          | Some (k, d) -> acc := fn k d !acc
+          | Some pair ->
+              let k, d = pair in
+              acc := fn k d !acc
           | None -> ())
         snap.(i)
     done;
@@ -596,7 +602,8 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
         | e :: rest -> (
             match C.read_cell e.ephem with
             | None -> loop acc rest
-            | Some (k, d) -> (
+            | Some pair -> (
+                let k, d = pair in
                 match fn k d with
                 | None -> loop acc rest
                 | Some nd ->
@@ -616,7 +623,7 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
   (** Computes [Hashtbl.statistics] from bucket list lengths.
       @param buckets Array of bucket lists.
       @return [Hashtbl.statistics] record. *)
-  let compute_stats (buckets : 'a entry list array) : Hashtbl.statistics =
+  let compute_stats (buckets : 'a entry list array) : statistics =
     let nb = Array.length buckets in
     let lens = Array.map List.length buckets in
     let num_bindings = Array.fold_left ( + ) 0 lens in
@@ -627,7 +634,7 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
       hist.(l) <- hist.(l) + 1
     done;
     {
-      Hashtbl.num_bindings;
+      num_bindings;
       num_buckets = nb;
       max_bucket_length;
       bucket_histogram = hist;
@@ -636,12 +643,12 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
   (** [stats tbl] returns bucket statistics including uncleaned dead cells.
       @param tbl Weak-key table.
       @return [Hashtbl.statistics] record. *)
-  let stats (tbl : 'a t) : Hashtbl.statistics = compute_stats tbl.buckets
+  let stats (tbl : 'a t) : statistics = compute_stats tbl.buckets
 
   (** [stats_alive tbl] cleans dead cells first and returns exact live statistics.
       @param tbl Weak-key table.
       @return Exact live [Hashtbl.statistics] record. *)
-  let stats_alive (tbl : 'a t) : Hashtbl.statistics =
+  let stats_alive (tbl : 'a t) : statistics =
     clean tbl;
     compute_stats tbl.buckets
 
@@ -914,21 +921,27 @@ module K1 = struct
   module MakeSeeded (H : Hashtbl.SeededHashedType) =
     MakeTable (struct
       type key = H.t
-      type 'a cell = (H.t, 'a) t
+      type 'a cell = raw_ephem
 
-      let make_cell k d = make k d
+      let make_cell k d = to_raw (make k d)
 
-      let read_cell c =
+      let read_cell rc =
+        let c = of_raw rc in
         match (get_key c, get_data c) with
         | Some k, Some d -> Some (k, d)
         | _ -> None
 
-      let is_alive c = check_key c && check_data c
-      let set_cell_data c d = set_data c d
+      let is_alive rc =
+        let c = of_raw rc in
+        check_key c && check_data c
 
-      let clone_cell c =
-        match read_cell c with
-        | Some (k, d) -> Some (make k d)
+      let set_cell_data rc d = set_data (of_raw rc) d
+
+      let clone_cell rc =
+        match read_cell rc with
+        | Some pair ->
+            let k, d = pair in
+            Some (to_raw (make k d))
         | None -> None
 
       let equal = H.equal
@@ -1109,21 +1122,28 @@ module K2 = struct
       (H2 : Hashtbl.SeededHashedType) =
     MakeTable (struct
       type key = H1.t * H2.t
-      type 'a cell = (H1.t, H2.t, 'a) t
+      type 'a cell = raw_ephem
 
-      let make_cell (k1, k2) d = make k1 k2 d
+      let make_cell (k1, k2) d = to_raw (make k1 k2 d)
 
-      let read_cell c =
+      let read_cell rc =
+        let c = of_raw rc in
         match (get_key1 c, get_key2 c, get_data c) with
         | Some k1, Some k2, Some d -> Some ((k1, k2), d)
         | _ -> None
 
-      let is_alive c = check_key1 c && check_key2 c && check_data c
-      let set_cell_data c d = set_data c d
+      let is_alive rc =
+        let c = of_raw rc in
+        check_key1 c && check_key2 c && check_data c
 
-      let clone_cell c =
-        match read_cell c with
-        | Some ((k1, k2), d) -> Some (make k1 k2 d)
+      let set_cell_data rc d = set_data (of_raw rc) d
+
+      let clone_cell rc =
+        match read_cell rc with
+        | Some pair ->
+            let kk, d = pair in
+            let k1, k2 = kk in
+            Some (to_raw (make k1 k2 d))
         | None -> None
 
       let equal (a1, a2) (b1, b2) = H1.equal a1 b1 && H2.equal a2 b2
@@ -1347,7 +1367,9 @@ module Kn = struct
 
       let clone_cell c =
         match read_all c with
-        | Some (ks, d) -> Some (make ks d)
+        | Some pair ->
+            let ks, d = pair in
+            Some (make ks d)
         | None -> None
 
       let equal a b =

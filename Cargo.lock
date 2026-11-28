@@ -451,6 +451,9 @@ dependencies = [
  "olang-error",
  "olang-lower-hloml",
  "olang-mlir",
+ "olang-ports",
+ "olang-quality",
+ "olang-sema",
  "olang-types",
 ]
 

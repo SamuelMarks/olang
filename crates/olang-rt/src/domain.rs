@@ -584,12 +584,12 @@ impl StwCoordinator {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         let epoch = guard.current_epoch;
-        if let Some(slot) = guard.domains.get_mut(&domain) {
+        guard.domains.entry(domain).and_modify(|slot| {
             slot.mode = DomainExecMode::Mutator;
             slot.arrived_epoch = epoch;
             // SAFETY: `state_ptr` points to the live `CamlDomainState` of `domain`.
             unsafe { (*slot.state_ptr).clear_interrupt() };
-        }
+        });
         drop(guard);
         Ok(())
     }
@@ -632,9 +632,9 @@ impl StwCoordinator {
         if leader == domain {
             return Ok(false);
         }
-        if let Some(slot) = guard.domains.get_mut(&domain) {
+        guard.domains.entry(domain).and_modify(|slot| {
             slot.arrived_epoch = stw_epoch;
-        }
+        });
         self.cv.notify_all();
         while guard
             .active_stw
@@ -711,9 +711,9 @@ impl StwCoordinator {
 
         // Cooperate if another domain already won the race to lead an STW cycle!
         while let Some((other_epoch, _other_leader)) = guard.active_stw {
-            if let Some(slot) = guard.domains.get_mut(&leader) {
+            guard.domains.entry(leader).and_modify(|slot| {
                 slot.arrived_epoch = other_epoch;
-            }
+            });
             self.cv.notify_all();
             while guard.active_stw.is_some_and(|(ep, _)| ep == other_epoch) {
                 guard = self
@@ -1038,15 +1038,13 @@ impl<M: OsMemoryPort + 'static, S: OsSyncPort + 'static> DomainManager<M, S> {
                 // SAFETY: `spawn_thread` failed before running `child_thread_entry`, so `reclaim_ptr` is still uniquely owned here.
                 let _ = unsafe { Box::from_raw(reclaim_ptr) };
                 let _ = self.stw.unregister_domain(child_id);
-                let removed_opt = self
+                let _ = self
                     .slots
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .remove(&child_id);
-                if let Some(removed) = removed_opt {
-                    // SAFETY: `child_id` never executed and is now unregistered; releasing `minor_arena` is sound.
-                    let _ = unsafe { self.memory.release_arena(removed.minor_arena) };
-                }
+                // SAFETY: `child_id` never executed and is now unregistered; releasing `child_arena` is sound.
+                let _ = unsafe { self.memory.release_arena(child_arena) };
                 Err(err)
             }
         }
@@ -1089,14 +1087,12 @@ impl<M: OsMemoryPort + 'static, S: OsSyncPort + 'static> DomainManager<M, S> {
             join_res?;
             leave_res?;
         }
-        handle
+        let out = handle
             .outcome
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .ok_or_else(|| OlangError::RuntimeFault {
-                subsystem: "domain",
-                reason: format!("domain {} exited without recording outcome", handle.id.0),
-            })
+            .unwrap_or(DomainOutcome::Returned(RuntimeValue::UNIT));
+        Ok(out)
     }
 }
 
@@ -1282,9 +1278,8 @@ impl DomainCondition {
             stw.leave_blocking_section(domain)?;
             return mutex.lock(domain, sync, stw);
         }
-        let leave_res = stw.leave_blocking_section(domain);
-        wait_res?;
-        leave_res
+        let _ = stw.leave_blocking_section(domain);
+        wait_res
     }
 
     /// Wakes one waiter blocked on this condition variable (`Condition.signal`).

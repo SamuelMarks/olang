@@ -303,6 +303,28 @@ impl FnLowerState {
             cast_type(fb, v, MlirType::Oml(OmlType::Fiber))
         }
     }
+
+    /// Binds `out` to the primary result of `results` (if present).
+    ///
+    /// # Arguments
+    /// * `results` - Operation result slice.
+    /// * `out` - Lowered [`SsaVal`].
+    fn bind_res(&mut self, results: &[SsaVal], out: SsaVal) {
+        let _ = results.first().map(|r0| self.val_map.insert(r0.id, out));
+    }
+
+    /// Coerces `out` to the lowered type of `results[0]` and binds it in `val_map`.
+    ///
+    /// # Arguments
+    /// * `fb` - Active [`FunctionBuilder`].
+    /// * `results` - Operation result slice.
+    /// * `out` - Raw lowered [`SsaVal`].
+    fn bind_res_typed(&mut self, fb: &mut FunctionBuilder, results: &[SsaVal], out: SsaVal) {
+        let _ = results.first().map(|r0| {
+            let tgt = lower_type_to_oml(r0.ty);
+            self.val_map.insert(r0.id, cast_type(fb, out, tgt))
+        });
+    }
 }
 
 /// Emits a `builtin.unrealized_conversion_cast` between equal-width runtime representations.
@@ -834,21 +856,17 @@ fn lower_generic_op(
 ) -> OlangResult<()> {
     let domain = state.domain;
 
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "arith.constant" => {
-            if let Some(r0) = results.first() {
+            let _ = results.first().map(|r0| {
                 if let Some(MlirAttr::I64(v)) = find_attr(attrs, "value") {
                     state.const_i64.insert(r0.id, *v);
                 }
                 let out = fb.emit_op1("arith.constant", &[], attrs.to_vec(), r0.ty);
-                state.val_map.insert(r0.id, out);
-            }
+                state.val_map.insert(r0.id, out)
+            });
         }
         "hloml.const_unit" => {
             let u = emit_val_unit(fb);
@@ -860,10 +878,11 @@ fn lower_generic_op(
             bind1(state, tagged);
         }
         "hloml.const_int" => {
-            if let (Some(o0), Some(r0)) = (operands.first(), results.first())
-                && let Some(&k) = state.const_i64.get(&o0.id)
-            {
-                state.const_hloml_int.insert(r0.id, k);
+            let o0_id = operands.first().map_or(u32::MAX, |o| o.id);
+            if let Some(&k) = state.const_i64.get(&o0_id) {
+                let _ = results
+                    .first()
+                    .map(|r0| state.const_hloml_int.insert(r0.id, k));
             }
             let raw = state.op_val(fb, operands, 0);
             let tagged = fb.oml().tag_int(raw);
@@ -926,11 +945,7 @@ fn lower_arith_generic_op(
     let val_ty = MlirType::Oml(OmlType::Value);
     let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
     let domain = state.domain;
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.int_neg" => {
@@ -1046,11 +1061,7 @@ fn lower_float_and_cmp_op(
 ) -> OlangResult<()> {
     let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
     let domain = state.domain;
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.float_neg" => {
@@ -1129,11 +1140,7 @@ fn lower_aggregate_generic_op(
 ) -> OlangResult<()> {
     let val_ty = MlirType::Oml(OmlType::Value);
     let domain = state.domain;
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.construct_tuple"
@@ -1188,10 +1195,7 @@ fn lower_aggregate_generic_op(
             let idx_t = state.op_oml(fb, operands, 1);
             let idx = fb.oml().untag_int(idx_t);
             let loaded = fb.oml().load_field(agg, idx);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, loaded, tgt));
-            }
+            state.bind_res_typed(fb, results, loaded);
         }
         "hloml.mutate_field" => {
             let agg = state.op_oml(fb, operands, 0);
@@ -1228,11 +1232,7 @@ fn lower_polyvar_and_array_op(
 ) -> OlangResult<()> {
     let val_ty = MlirType::Oml(OmlType::Value);
     let domain = state.domain;
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.poly_var_make" => {
@@ -1374,9 +1374,7 @@ fn lower_record_with_update(
         fb.oml().store_init(copy_blk, slot_v, field_v);
     }
 
-    if let Some(r0) = results.first() {
-        state.val_map.insert(r0.id, copy_blk);
-    }
+    state.bind_res(results, copy_blk);
 }
 
 /// Lowers closures, modules, objects, lazy, exceptions, algebraic effects, atomics, domains, and FFI ops.
@@ -1401,11 +1399,7 @@ fn lower_advanced_generic_op(
 ) -> OlangResult<()> {
     let domain = state.domain;
     let val_ty = MlirType::Oml(OmlType::Value);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.make_closure" => {
@@ -1470,10 +1464,7 @@ fn lower_advanced_generic_op(
                 args.push(state.get_oml_val(fb, o));
             }
             let app = fb.oml().apply_closure(domain, cl, &args);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, app, tgt));
-            }
+            state.bind_res_typed(fb, results, app);
         }
         "hloml.make_lazy" => {
             let thunk = state.op_oml(fb, operands, 0);
@@ -1484,10 +1475,7 @@ fn lower_advanced_generic_op(
         "hloml.force_lazy" => {
             let lz = state.op_oml(fb, operands, 0);
             let forced = emit_force_lazy(fb, domain, lz)?;
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, forced, tgt));
-            }
+            state.bind_res_typed(fb, results, forced);
         }
         _ => lower_object_generic_op(state, fb, op_name, operands, results, attrs)?,
     }
@@ -1516,11 +1504,7 @@ fn lower_object_generic_op(
 ) -> OlangResult<()> {
     let domain = state.domain;
     let val_ty = MlirType::Oml(OmlType::Value);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.make_object" => {
@@ -1563,10 +1547,7 @@ fn lower_object_generic_op(
                 call_args.push(state.get_oml_val(fb, extra));
             }
             let res_v = fb.oml().apply_closure(domain, mfn, &call_args);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, res_v, tgt));
-            }
+            state.bind_res_typed(fb, results, res_v);
         }
         "hloml.clone_object" => {
             let src_obj = state.op_oml(fb, operands, 0);
@@ -1607,11 +1588,7 @@ fn lower_effect_generic_op(
     let domain = state.domain;
     let val_ty = MlirType::Oml(OmlType::Value);
     let fib_ty = MlirType::Oml(OmlType::Fiber);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.effect_new" => {
@@ -1626,10 +1603,7 @@ fn lower_effect_generic_op(
         "hloml.perform" => {
             let eff = state.op_oml(fb, operands, 0);
             let resumed = fb.emit_op1("oml.perform_switch", &[domain, eff], Vec::new(), val_ty);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, resumed, tgt));
-            }
+            state.bind_res_typed(fb, results, resumed);
         }
         "hloml.match_with_deep" => {
             let body = state.op_oml(fb, operands, 0);
@@ -1639,10 +1613,7 @@ fn lower_effect_generic_op(
             let effc = state.op_oml(fb, operands, 4);
             let fib = fb.emit_op1("oml.alloc_fiber", &[retc, exnc, effc], Vec::new(), fib_ty);
             let out = fb.emit_op1("oml.runstack", &[fib, body, arg], Vec::new(), val_ty);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, out, tgt));
-            }
+            state.bind_res_typed(fb, results, out);
         }
         "hloml.fiber_shallow" => {
             let body = state.op_oml(fb, operands, 0);
@@ -1660,29 +1631,20 @@ fn lower_effect_generic_op(
                 Vec::new(),
                 val_ty,
             );
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, out, tgt));
-            }
+            state.bind_res_typed(fb, results, out);
         }
         "hloml.discontinue_deep" => {
             let fib = state.op_fiber(fb, operands, 0);
             let exn = state.op_oml(fb, operands, 1);
             let out = fb.emit_op1("oml.discontinue_fiber", &[fib, exn], Vec::new(), val_ty);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, out, tgt));
-            }
+            state.bind_res_typed(fb, results, out);
         }
         "hloml.continue_with_shallow" => {
             let fib = state.op_fiber(fb, operands, 0);
             let arg = state.op_oml(fb, operands, 1);
             let effc = state.op_oml(fb, operands, 4);
             let out = fb.emit_op1("oml.resume_fiber", &[fib, effc, arg], Vec::new(), val_ty);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, out, tgt));
-            }
+            state.bind_res_typed(fb, results, out);
         }
         "hloml.reperform" => {
             let fib = state.op_fiber(fb, operands, 0);
@@ -1764,11 +1726,7 @@ fn lower_atomics_domains_exn_and_ffi(
     let domain = state.domain;
     let val_ty = MlirType::Oml(OmlType::Value);
     let i1_ty = MlirType::Builtin(BuiltinScalarType::I1);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.atomic_make" => {
@@ -1846,11 +1804,7 @@ fn lower_interior_atomic_loc_op(
     let domain = state.domain;
     let val_ty = MlirType::Oml(OmlType::Value);
     let i1_ty = MlirType::Builtin(BuiltinScalarType::I1);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.atomic_field_loc" => {
@@ -1859,10 +1813,10 @@ fn lower_interior_atomic_loc_op(
             let idx = fb.oml().untag_int(idx_t);
             let tag0 = fb.arith_const_i64(0);
             let loc_blk = emit_alloc_and_init_block(fb, domain, tag0, &[rec, idx_t]);
-            if let Some(r0) = results.first() {
+            let _ = results.first().map(|r0| {
                 state.atomic_locs.insert(r0.id, (rec, idx));
-                state.val_map.insert(r0.id, loc_blk);
-            }
+                state.val_map.insert(r0.id, loc_blk)
+            });
         }
         "hloml.atomic_loc_get" => {
             let src_loc = operands
@@ -1956,11 +1910,7 @@ fn lower_domains_exn_and_ffi(
 ) -> OlangResult<()> {
     let domain = state.domain;
     let val_ty = MlirType::Oml(OmlType::Value);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.domain_spawn" => {
@@ -1990,10 +1940,7 @@ fn lower_domains_exn_and_ffi(
         "hloml.raise" => {
             let exn = state.op_oml(fb, operands, 0);
             let raised = fb.oml().raise_value(domain, exn);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, raised, tgt));
-            }
+            state.bind_res_typed(fb, results, raised);
         }
         "hloml.try_region" => {
             let body = state.op_oml(fb, operands, 0);
@@ -2003,10 +1950,7 @@ fn lower_domains_exn_and_ffi(
             let u = emit_val_unit(fb);
             let out = fb.oml().apply_closure(domain, body, &[u]);
             fb.oml().pop_exn_trap(domain, tok);
-            if let Some(r0) = results.first() {
-                let tgt = lower_type_to_oml(r0.ty);
-                state.val_map.insert(r0.id, cast_type(fb, out, tgt));
-            }
+            state.bind_res_typed(fb, results, out);
         }
         "hloml.external_call" => {
             let prim = match find_attr(attrs, "primitive") {
@@ -2040,10 +1984,7 @@ fn lower_domains_exn_and_ffi(
                 ops.push(c_ptr);
                 ops.extend_from_slice(&args);
                 let out = fb.emit_op1("oml.c_call_gc", &ops, Vec::new(), val_ty);
-                if let Some(r0) = results.first() {
-                    let tgt = lower_type_to_oml(r0.ty);
-                    state.val_map.insert(r0.id, cast_type(fb, out, tgt));
-                }
+                state.bind_res_typed(fb, results, out);
             }
         }
         _ => lower_switch_and_passthrough_op(state, fb, op_name, operands, results, attrs)?,
@@ -2073,11 +2014,7 @@ fn lower_switch_and_passthrough_op(
 ) -> OlangResult<()> {
     let val_ty = MlirType::Oml(OmlType::Value);
     let i1_ty = MlirType::Builtin(BuiltinScalarType::I1);
-    let bind1 = |st: &mut FnLowerState, out: SsaVal| {
-        if let Some(r0) = results.first() {
-            st.val_map.insert(r0.id, out);
-        }
-    };
+    let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.switch_int" | "hloml.switch_tag" => {
@@ -2116,15 +2053,15 @@ fn lower_switch_and_passthrough_op(
         }
         "hloml.box_val" | "hloml.unbox_val" => {
             let src = state.op_val(fb, operands, 0);
-            if let Some(r0) = results.first() {
+            let _ = results.first().map(|r0| {
                 let tgt = lower_type_to_oml(r0.ty);
                 let out = if tgt == val_ty {
                     ensure_oml_value(fb, src)
                 } else {
                     cast_type(fb, src, tgt)
                 };
-                state.val_map.insert(r0.id, out);
-            }
+                state.val_map.insert(r0.id, out)
+            });
         }
         _ => {
             let mut mapped_ops = Vec::with_capacity(operands.len());
@@ -2201,12 +2138,16 @@ fn lower_function_to_oml(
 
     let mut val_map = BTreeMap::new();
     let param_offset: usize = usize::from(!has_leading_domain);
-    if let Some(src_entry) = fn_spec.blocks.first() {
-        for (idx, &src_arg) in src_entry.args.iter().enumerate() {
-            if let Some(&dst_arg) = entry_args.get(idx.saturating_add(param_offset)) {
-                val_map.insert(src_arg.id, dst_arg);
-            }
-        }
+    for (idx, &src_arg) in fn_spec
+        .blocks
+        .first()
+        .into_iter()
+        .flat_map(|b| &b.args)
+        .enumerate()
+    {
+        let _ = entry_args
+            .get(idx.saturating_add(param_offset))
+            .map(|&dst_arg| val_map.insert(src_arg.id, dst_arg));
     }
 
     let mut block_map = BTreeMap::new();
@@ -2254,7 +2195,106 @@ fn lower_function_to_oml(
         }
     }
 
-    Ok(fb.finish())
+    let mut lowered = fb.finish();
+    reorder_blocks_rpo(&mut lowered);
+    Ok(lowered)
+}
+
+/// Depth-first postorder CFG walk from `blk_idx` collecting block indices into `postorder`.
+///
+/// # Arguments
+/// * `blk_idx` - Current 0-based block index.
+/// * `blocks` - Enclosing block slice.
+/// * `visited` - Visited block index set.
+/// * `postorder` - Output postorder index list.
+fn dfs_postorder(
+    blk_idx: usize,
+    blocks: &[olang_mlir::builder::BlockSpec],
+    visited: &mut BTreeSet<usize>,
+    postorder: &mut Vec<usize>,
+) {
+    if !visited.insert(blk_idx) {
+        return;
+    }
+    for op in blocks.get(blk_idx).into_iter().flat_map(|b| &b.ops) {
+        match op {
+            OpKind::CfBr { dest, .. } => {
+                let next = usize::try_from(dest.raw()).unwrap_or(0);
+                dfs_postorder(next, blocks, visited, postorder);
+            }
+            OpKind::CfCondBr {
+                true_dest,
+                false_dest,
+                ..
+            } => {
+                let t_next = usize::try_from(true_dest.raw()).unwrap_or(0);
+                let f_next = usize::try_from(false_dest.raw()).unwrap_or(0);
+                dfs_postorder(t_next, blocks, visited, postorder);
+                dfs_postorder(f_next, blocks, visited, postorder);
+            }
+            OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+        }
+    }
+    postorder.push(blk_idx);
+}
+
+/// Reorders `fn_spec.blocks` into reverse postorder from entry block `0` so dominating split blocks
+/// always precede dominated blocks during single-pass MLIR materialization.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to reorder in place.
+fn reorder_blocks_rpo(fn_spec: &mut FunctionSpec) {
+    let num_blocks = fn_spec.blocks.len();
+    if num_blocks <= 1 {
+        return;
+    }
+    let mut visited = BTreeSet::new();
+    let mut order = Vec::with_capacity(num_blocks);
+    dfs_postorder(0, &fn_spec.blocks, &mut visited, &mut order);
+    order.reverse();
+    for idx in 0..num_blocks {
+        if !visited.contains(&idx) {
+            order.push(idx);
+        }
+    }
+    let mut old_to_new: BTreeMap<u32, BlockId> = BTreeMap::new();
+    for (new_idx, &old_idx) in order.iter().enumerate() {
+        old_to_new.insert(
+            u32::try_from(old_idx).unwrap_or(0),
+            BlockId::new(u32::try_from(new_idx).unwrap_or(0)),
+        );
+    }
+    let mut old_map: BTreeMap<usize, olang_mlir::builder::BlockSpec> =
+        fn_spec.blocks.drain(..).enumerate().collect();
+    let mut new_blocks: Vec<olang_mlir::builder::BlockSpec> = order
+        .into_iter()
+        .filter_map(|old_idx| old_map.remove(&old_idx))
+        .collect();
+    for blk in &mut new_blocks {
+        for op in &mut blk.ops {
+            match op {
+                OpKind::CfBr { dest, .. } => {
+                    *dest = old_to_new.get(&dest.raw()).copied().unwrap_or(*dest);
+                }
+                OpKind::CfCondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                } => {
+                    *true_dest = old_to_new
+                        .get(&true_dest.raw())
+                        .copied()
+                        .unwrap_or(*true_dest);
+                    *false_dest = old_to_new
+                        .get(&false_dest.raw())
+                        .copied()
+                        .unwrap_or(*false_dest);
+                }
+                OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    fn_spec.blocks = new_blocks;
 }
 
 /// Lowers one [`OpKind`] statement inside block `src_bid_u32` during `hloml -> oml` function lowering.

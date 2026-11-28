@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Uniform 64-bit OCaml 5.5.2 runtime value kernel (`RuntimeValue`).
 //!
-//! Wraps [`OcamlInt63`], [`GcHeaderWord`], [`BlockTag`], [`GcColor`], [`Wosize`],
-//! [`ClosureArity`], and [`PolyVariantTagHash`] with validated header/field helpers for
+//! Wraps [`OcamlInt63`](olang_types::ocaml_abi::OcamlInt63), [`GcHeaderWord`](olang_types::ocaml_abi::GcHeaderWord), [`BlockTag`](olang_types::ocaml_abi::BlockTag), [`GcColor`](olang_types::ocaml_abi::GcColor), [`Wosize`](olang_types::ocaml_abi::Wosize),
+//! [`ClosureArity`](olang_types::ocaml_abi::ClosureArity), and [`PolyVariantTagHash`](olang_types::ocaml_abi::PolyVariantTagHash) with validated header/field helpers for
 //! structured blocks (`0..=245`), `Lazy_tag` (`246`), `Closure_tag` (`247`), `Object_tag` (`248`),
 //! `Infix_tag` (`249`), `Forward_tag` (`250`), `Abstract_tag` (`251`), `String_tag` (`252`),
 //! `Double_tag` (`253`), `Double_array_tag` (`254`), and `Custom_tag` (`255`).

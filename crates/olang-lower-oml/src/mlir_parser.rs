@@ -189,11 +189,10 @@ fn unescape_mlir_str(quoted: &str) -> String {
     let mut chars = quoted.chars();
     while let Some(ch) = chars.next() {
         if ch == CH_BACKSLASH {
-            match chars.next() {
-                Some('n') => out.push(CH_LF),
-                Some('t') => out.push(CH_TAB),
-                Some(other) => out.push(other),
-                None => out.push(CH_BACKSLASH),
+            match chars.next().unwrap_or(CH_BACKSLASH) {
+                'n' => out.push(CH_LF),
+                't' => out.push(CH_TAB),
+                other => out.push(other),
             }
         } else {
             out.push(ch);
@@ -736,19 +735,14 @@ fn parse_generic_quoted_op(
     let mut rem = mid_attrs.trim();
     while !rem.is_empty() {
         if let Some(prop_rest) = rem.strip_prefix("<{") {
-            if let Some((body, tail)) = prop_rest.split_once("}>") {
-                attrs.extend(parse_attr_dict(artifact, body)?);
-                rem = tail.trim();
-            } else {
+            let Some((body, tail)) = prop_rest.split_once("}>") else {
                 break;
-            }
-        } else if let Some(dict_rest) = rem.strip_prefix('{') {
-            if let Some((body, tail)) = dict_rest.split_once('}') {
-                attrs.extend(parse_attr_dict(artifact, body)?);
-                rem = tail.trim();
-            } else {
-                break;
-            }
+            };
+            attrs.extend(parse_attr_dict(artifact, body)?);
+            rem = tail.trim();
+        } else if let Some((body, tail)) = rem.strip_prefix('{').and_then(|s| s.split_once('}')) {
+            attrs.extend(parse_attr_dict(artifact, body)?);
+            rem = tail.trim();
         } else {
             break;
         }
@@ -1034,14 +1028,13 @@ fn parse_function_body(
             while raw_blocks.len() <= current_blk_idx {
                 raw_blocks.push((Vec::new(), Vec::new()));
             }
-            if let Some(slot) = raw_blocks.get_mut(current_blk_idx) {
-                slot.0 = b_args;
-            }
-        } else if !st.is_empty()
-            && !st.starts_with("//")
-            && let Some(cur_blk) = raw_blocks.get_mut(current_blk_idx)
-        {
-            cur_blk.1.push(st);
+            let _ = raw_blocks
+                .get_mut(current_blk_idx)
+                .map(|slot| slot.0 = b_args);
+        } else if !st.is_empty() && !st.starts_with("//") {
+            let _ = raw_blocks
+                .get_mut(current_blk_idx)
+                .map(|cur_blk| cur_blk.1.push(st));
         }
     }
 

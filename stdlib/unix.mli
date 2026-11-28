@@ -85,7 +85,7 @@ val getppid : unit -> int
 val nice : int -> int
 
 (** Abstract OS file descriptor handle (`int` on POSIX, `HANDLE` wrapper on Win32). *)
-type file_descr
+type file_descr = [ `Unix_file_descr of int ]
 
 (** Standard input descriptor (`0`). *)
 val stdin : file_descr
@@ -154,7 +154,7 @@ val descr_of_in_channel : Stdlib.in_channel -> file_descr
 val descr_of_out_channel : Stdlib.out_channel -> file_descr
 
 (** Anchor origin for [lseek]. *)
-type seek_command =
+type seek_command = [ `Unix_seek_command of int ] =
   | SEEK_SET
   | SEEK_CUR
   | SEEK_END
@@ -169,7 +169,7 @@ val truncate : string -> int -> unit
 val ftruncate : file_descr -> int -> unit
 
 (** Classification of filesystem inode entries. *)
-type file_kind =
+type file_kind = [ `Unix_file_kind of int ] =
   | S_REG
   | S_DIR
   | S_CHR

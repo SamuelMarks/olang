@@ -1,0 +1,561 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Comprehensive coverage suite for `olang_rt::arch` and `olang_rt::fiber` (`100,000+` deep frames
+//! & real `aarch64` / `x86_64` hardware stack switching).
+
+use std::ptr;
+
+use olang_error::{OlangError, OlangResult};
+use olang_rt::arch::{
+    ArchCatchOutcome, HostFiberArchPort, MIN_FIBER_STACK_BYTES, MachineContext,
+    arch_restore_context, arch_try_call, init_host_machine_context,
+};
+use olang_rt::domain::DomainOutcome;
+use olang_rt::fiber::{
+    ContinuationId, DynamicFiberStack, EffHandlerDecision, FiberId, FiberStepOutcome, FiberTable,
+    FiberTrap, HandlerKind, NativeCoroutineHost, NativeCoroutineStep, OneShotGuard, ResumeSignal,
+};
+use olang_rt::gc_minor::FiberRootRole;
+use olang_rt::ports::{
+    FiberArchPort, HostMemoryPort, OsMemoryPort, SimulatedFiberArchPort, SimulatedMemoryPort,
+    StackContextId,
+};
+use olang_rt::value::RuntimeValue;
+use olang_types::ocaml_abi::OcamlInt63;
+
+/// Non-panicking assertion helper for `OlangResult<()>` tests.
+///
+/// # Arguments
+/// * `cond` - Condition expected to hold.
+/// * `msg` - Failure reason.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] when `!cond`.
+fn ensure(cond: bool, msg: &str) -> OlangResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: String::from(msg),
+        })
+    }
+}
+
+/// Dummy `FiberEntryFn` for `MachineContext` / `HostFiberArchPort` unit checks.
+///
+/// # Arguments
+/// * `_arg` - Unused argument.
+extern "C" fn dummy_entry(_arg: usize) -> ! {
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// Normal-return body for `arch_try_call`.
+///
+/// # Arguments
+/// * `x` - Input word.
+///
+/// # Returns
+/// `x + 5`.
+extern "C" fn try_body_ok(x: usize) -> u64 {
+    u64::try_from(x).unwrap_or(0).saturating_add(5)
+}
+
+/// Non-local unwind body for `arch_try_call` invoking `arch_restore_context`.
+///
+/// # Arguments
+/// * `ctx_addr` - Exposed provenance address of `*const MachineContext`.
+///
+/// # Returns
+/// Never returns normally.
+extern "C" fn try_body_raise(ctx_addr: usize) -> u64 {
+    let ctx_ptr = ptr::with_exposed_provenance::<MachineContext>(ctx_addr);
+    // SAFETY: `ctx_ptr` was saved by the enclosing `arch_try_call` frame.
+    unsafe { arch_restore_context(ctx_ptr, 0xCAFE_BABE) }
+}
+
+/// Verifies `MachineContext` layouts, `arch_try_call` / `arch_restore_context`, and `HostFiberArchPort`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any machine context or stack-switch guard fails.
+#[test]
+fn machine_context_calculators_and_host_arch_port() -> OlangResult<()> {
+    ensure(ensure(false, "probe").is_err(), "probe")?;
+    let def_ctx = MachineContext::default();
+    ensure(def_ctx == MachineContext::zeroed(), "default zeroed")?;
+
+    let arm =
+        MachineContext::init_aarch64_layout(0x10000, MIN_FIBER_STACK_BYTES, 0xAA, 0xBB, 0xCC)?;
+    let x86 = MachineContext::init_x86_64_layout(0x10000, MIN_FIBER_STACK_BYTES, 0xAA, 0xBB, 0xCC)?;
+    ensure(
+        arm.words.first() == Some(&0xBB)
+            && arm.words.get(21) == Some(&0xAA)
+            && x86.words.get(2) == Some(&0xBB)
+            && x86.words.get(7) == Some(&0xAA),
+        "aarch64 & x86_64 stack frame layouts",
+    )?;
+    ensure(
+        MachineContext::init_aarch64_layout(0, MIN_FIBER_STACK_BYTES, 0, 0, 0).is_err()
+            && MachineContext::init_aarch64_layout(0x10003, MIN_FIBER_STACK_BYTES, 0, 0, 0)
+                .is_err()
+            && MachineContext::init_x86_64_layout(0x10000, 1024, 0, 0, 0).is_err()
+            && MachineContext::init_x86_64_layout(0x10000, 4100, 0, 0, 0).is_err()
+            && MachineContext::init_x86_64_layout(usize::MAX - 15, MIN_FIBER_STACK_BYTES, 0, 0, 0)
+                .is_err(),
+        "validate_stack_bounds error matrix",
+    )?;
+
+    // `arch_try_call` normal return & `arch_restore_context` non-local unwind
+    let mut ctx = MachineContext::zeroed();
+    // SAFETY: `ctx` is stack-pinned across each `arch_try_call`.
+    unsafe {
+        ensure(
+            arch_try_call(&raw mut ctx, try_body_ok, 10) == ArchCatchOutcome::Returned(15),
+            "arch_try_call Returned",
+        )?;
+        let ctx_addr = (&raw const ctx).expose_provenance();
+        ensure(
+            arch_try_call(&raw mut ctx, try_body_raise, ctx_addr)
+                == ArchCatchOutcome::Raised(0xCAFE_BABE),
+            "arch_try_call Raised",
+        )?;
+    }
+
+    // `HostFiberArchPort` validation & error paths
+    let host_arch = HostFiberArchPort::new();
+    let root = host_arch.create_root_context()?;
+    let mem = HostMemoryPort;
+    let stk = mem.allocate_arena(8192, 16)?;
+    let _ = init_host_machine_context(stk.base_ptr(), stk.byte_len(), dummy_entry, 0)?;
+    let child = host_arch.init_stack_context(stk.base_ptr(), stk.byte_len(), dummy_entry, 0)?;
+    // SAFETY: Testing error guards before any actual jump occurs.
+    unsafe {
+        ensure(
+            host_arch.switch_stacks(root, root).is_err()
+                && host_arch.switch_stacks(StackContextId(999), child).is_err()
+                && host_arch.switch_stacks(root, StackContextId(999)).is_err(),
+            "HostFiberArchPort switch guards",
+        )?;
+    }
+    host_arch.destroy_context(child)?;
+    host_arch.destroy_context(root)?;
+    ensure(host_arch.destroy_context(child).is_err(), "double destroy")?;
+    // SAFETY: Releasing `stk`.
+    unsafe { mem.release_arena(stk) }
+}
+
+/// Verifies `DynamicFiberStack` growth/relocation across `100,050` deep frames and shrinking back to floor.
+///
+/// # Errors
+/// Returns [`OlangError`] if frame growth, relocation, or shrinking fails.
+#[test]
+fn dynamic_fiber_stack_100k_deep_growth_relocation_and_shrinking() -> OlangResult<()> {
+    let mem = HostMemoryPort;
+    ensure(
+        DynamicFiberStack::create(&mem, 32).is_err()
+            && DynamicFiberStack::create(&mem, 100).is_err(),
+        "DynamicFiberStack invalid initial_bytes",
+    )?;
+
+    // Trigger immediate growth on a completely empty stack (`used_words == 0`, `top_fp_addr == 0`)!
+    let mut empty_grow = DynamicFiberStack::create(&mem, 256)?;
+    let _ = empty_grow.push_frame(&mem, 0x999, &[RuntimeValue::UNIT; 40])?;
+    empty_grow.destroy(&mem)?;
+
+    let mut stack = DynamicFiberStack::create(&mem, 256)?;
+    ensure(
+        stack.frame_count() == 0
+            && stack.capacity_bytes() == 256
+            && stack.top_fp_addr() == 0
+            && stack.pop_frame(&mem).is_err(),
+        "empty stack invariants",
+    )?;
+
+    // Push 100,000+ deep recursive frames (`100_050`), relocating frame links across ~14 doublings!
+    let depth = 100_050_usize;
+    for i in 0..depth {
+        let rv = RuntimeValue::from_i64_wrapping(i64::try_from(i).unwrap_or(0));
+        let _ = stack.push_frame(&mem, 0x1000, &[rv])?;
+    }
+    let (grows, _) = stack.realloc_counts();
+    ensure(
+        stack.frame_count() == depth && grows >= 10 && stack.capacity_bytes() > 256,
+        "100,000+ deep frame growth",
+    )?;
+
+    let roots_view = stack.build_gc_roots(FiberRootRole::Active, vec![]);
+    ensure(
+        roots_view.frames.len() == depth,
+        "relocated 100,050-frame fp chain walked intact!",
+    )?;
+
+    // Pop all 100,050 frames in LIFO order verifying every root AND stack shrinking back to 256B!
+    let mut expected = depth;
+    while expected > 0 {
+        expected = expected.saturating_sub(1);
+        let (pc, roots) = stack.pop_frame(&mem)?;
+        let got = roots
+            .first()
+            .copied()
+            .unwrap_or(RuntimeValue::UNIT)
+            .to_int63()?
+            .raw();
+        if pc != 0x1000 || got != i64::try_from(expected).unwrap_or(-1) {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: format!("corrupted frame at {expected}: got {got}"),
+            });
+        }
+    }
+    let (_, shrinks) = stack.realloc_counts();
+    ensure(
+        stack.frame_count() == 0 && shrinks >= 10 && stack.capacity_bytes() == 256,
+        "shrunk cleanly back to min_bytes=256",
+    )?;
+    stack.destroy(&mem)
+}
+
+/// Intercepts only tagged integer `1`, forwarding all other effects to the parent handler!
+///
+/// # Arguments
+/// * `eff` - Performed effect [`RuntimeValue`].
+///
+/// # Returns
+/// [`EffHandlerDecision`].
+fn filter_only_one(eff: RuntimeValue) -> EffHandlerDecision {
+    if eff == RuntimeValue::from_i64_wrapping(1) {
+        EffHandlerDecision::Intercepted
+    } else {
+        EffHandlerDecision::ForwardToParent
+    }
+}
+
+/// Intercepts every effect.
+///
+/// # Arguments
+/// * `_eff` - Performed effect.
+///
+/// # Returns
+/// [`EffHandlerDecision::Intercepted`].
+const fn filter_all(_eff: RuntimeValue) -> EffHandlerDecision {
+    EffHandlerDecision::Intercepted
+}
+
+/// Forwards every effect to parent.
+///
+/// # Arguments
+/// * `_eff` - Performed effect.
+///
+/// # Returns
+/// [`EffHandlerDecision::ForwardToParent`].
+const fn filter_none(_eff: RuntimeValue) -> EffHandlerDecision {
+    EffHandlerDecision::ForwardToParent
+}
+
+/// Extracts `ContinuationId` from [`FiberStepOutcome::EffectIntercepted`] with exhaustive enum arms.
+///
+/// # Arguments
+/// * `step` - Step outcome returned by `perform` / `reperform`.
+///
+/// # Returns
+/// Intercepted [`ContinuationId`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `step` is not `EffectIntercepted`.
+fn expect_intercepted(step: FiberStepOutcome) -> OlangResult<ContinuationId> {
+    match step {
+        FiberStepOutcome::EffectIntercepted { continuation, .. } => Ok(continuation),
+        other @ (FiberStepOutcome::CompletedValue(_)
+        | FiberStepOutcome::UncaughtExn(_)
+        | FiberStepOutcome::Trapped(_)) => Err(OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: format!("expected EffectIntercepted, got {other:?}"),
+        }),
+    }
+}
+
+/// Exercises `FiberTable` deep/shallow handlers, `reperform`, one-shot guards, and fault rollbacks.
+///
+/// # Errors
+/// Returns [`OlangError`] if any fiber transition or root scan fails.
+#[test]
+fn fiber_table_alloc_stack_fault_rollbacks() -> OlangResult<()> {
+    let guard = OneShotGuard::default();
+    ensure(!guard.is_consumed(), "unconsumed")?;
+    ensure(guard.consume_once().is_ok(), "first consume")?;
+    ensure(
+        guard.is_consumed() && guard.consume_once() == Err(FiberTrap::ContinuationAlreadyResumed),
+        "second consume trapped",
+    )?;
+
+    let handlers = [RuntimeValue::UNIT; 3];
+    let mut sim_ft = FiberTable::new(SimulatedMemoryPort::new(), SimulatedFiberArchPort::new())?;
+    sim_ft.memory_port().inject_fail_after(1);
+    ensure(
+        sim_ft
+            .alloc_stack(HandlerKind::Deep, filter_all, handlers)
+            .is_err(),
+        "alloc_stack dyn_frames rollback",
+    )?;
+    sim_ft.memory_port().inject_fail_after(0);
+    ensure(
+        sim_ft
+            .alloc_stack(HandlerKind::Deep, filter_all, handlers)
+            .is_err(),
+        "alloc_stack native_stack OOM",
+    )?;
+    sim_ft.arch_port().inject_alloc_failure();
+    ensure(
+        sim_ft
+            .alloc_stack(HandlerKind::Deep, filter_all, handlers)
+            .is_err(),
+        "alloc_stack sim arch rollback",
+    )?;
+    let _ = sim_ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+    Ok(())
+}
+
+/// Exercises `FiberTable` deep handlers, root scanning, one-shot guards, and `reperform` validation.
+///
+/// # Errors
+/// Returns [`OlangError`] if any fiber transition or root scan fails.
+#[test]
+fn fiber_table_effects_reperform_shallow_oneshot_and_faults() -> OlangResult<()> {
+    let handlers = [RuntimeValue::UNIT; 3];
+    let mut ft = FiberTable::new(HostMemoryPort, SimulatedFiberArchPort::new())?;
+    let _ = ft.memory_port();
+    // Fail `arch.init_stack_context` so both `dyn_frames` and `native_stack` roll back on `HostMemoryPort`!
+    ft.arch_port().inject_alloc_failure();
+    ensure(
+        ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)
+            .is_err(),
+        "alloc_stack arch rollback",
+    )?;
+
+    // SAFETY: Using `SimulatedFiberArchPort` throughout logical fiber state transitions.
+    unsafe {
+        let eff_9 = RuntimeValue::from_i64_wrapping(9);
+        ensure(
+            ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))
+                .is_err()
+                && ft.enter_runstack(FiberId(999)).is_err()
+                && ft.perform(eff_9)?
+                    == FiberStepOutcome::Trapped(FiberTrap::UnhandledEffect(eff_9))
+                && ft.reperform(eff_9, ContinuationId(1))?
+                    == FiberStepOutcome::Trapped(FiberTrap::UnhandledEffect(eff_9))
+                && ft.dynamic_frames_mut(FiberId(999)).is_err(),
+            "root fiber guards",
+        )?;
+
+        // `enter_runstack` switch fault rollback + normal return + uncaught exn
+        let f_ok = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        ft.arch_port().inject_switch_failure();
+        ensure(ft.enter_runstack(f_ok).is_err(), "switch failure rollback")?;
+        ft.enter_runstack(f_ok)?;
+        ensure(
+            ft.active_fiber() == f_ok && ft.enter_runstack(f_ok).is_err(),
+            "active & double enter rejected",
+        )?;
+        let _ = ft.dynamic_frames_mut(f_ok)?.push_frame(
+            &HostMemoryPort,
+            0x2000,
+            &[RuntimeValue::TRUE],
+        )?;
+        ensure(
+            ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::TRUE))?
+                == FiberStepOutcome::CompletedValue(RuntimeValue::TRUE),
+            "CompletedValue",
+        )?;
+
+        let f_exn = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        ft.enter_runstack(f_exn)?;
+        ensure(
+            ft.complete_active_fiber(DomainOutcome::Raised(eff_9))?
+                == FiberStepOutcome::UncaughtExn(eff_9),
+            "UncaughtExn",
+        )?;
+
+        // Nested 2-handler chain: outer (`filter_all`) -> inner (`filter_only_one`):
+        // Performing `eff_9` auto-forwards through `inner` up to `outer`!
+        let f_outer = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        let f_inner = ft.alloc_stack(HandlerKind::Deep, filter_only_one, handlers)?;
+        ft.enter_runstack(f_outer)?;
+        ft.enter_runstack(f_inner)?;
+        let k1 = expect_intercepted(ft.perform(eff_9)?)?;
+
+        // Scan active + parent + suspended continuation roots!
+        let f_parent_probe = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        let f_leaf_probe = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        ft.enter_runstack(f_parent_probe)?;
+        ft.enter_runstack(f_leaf_probe)?;
+        let all_roots = ft.collect_all_fiber_roots(&[k1, ContinuationId(999)]);
+        ensure(
+            all_roots.len() >= 4,
+            "Active + Parent + SuspendedContinuation roots",
+        )?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+
+        // Resume `k1`, then double-resume `k1` -> `ContinuationAlreadyResumed`!
+        ensure(
+            ft.context_of(FiberId(0)).is_ok()
+                && ft.context_of(FiberId(999)).is_err()
+                && ft.resume(k1, RuntimeValue::TRUE, None)?.is_none()
+                && ft.last_resume_signal() == Some(ResumeSignal::ContinueValue(RuntimeValue::TRUE))
+                && ft.resume(k1, RuntimeValue::TRUE, None)?
+                    == Some(FiberStepOutcome::Trapped(
+                        FiberTrap::ContinuationAlreadyResumed,
+                    ))
+                && ft.reperform(eff_9, k1)?
+                    == FiberStepOutcome::Trapped(FiberTrap::ContinuationAlreadyResumed)
+                && ft.drop_unresumed_continuation(k1).is_err(),
+            "resume + one-shot linearity",
+        )?;
+        let _ = ft.collect_all_fiber_roots(&[k1]);
+        let eff_1 = RuntimeValue::from_i64_wrapping(1);
+        let k2 = expect_intercepted(ft.perform(eff_1)?)?;
+        ensure(
+            ft.reperform(eff_1, ContinuationId(999)).is_err(),
+            "unknown k in reperform",
+        )?;
+        let _ = ft.drop_unresumed_continuation(k2)?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+    }
+    Ok(())
+}
+
+/// Exercises shallow handlers, unhandled effect forwarding to root, and `discontinue` traps.
+///
+/// # Errors
+/// Returns [`OlangError`] if any shallow handler or discontinue transition fails.
+#[test]
+fn fiber_table_shallow_handlers_and_discontinue() -> OlangResult<()> {
+    let handlers = [RuntimeValue::TRUE; 3];
+    let eff_1 = RuntimeValue::from_i64_wrapping(1);
+    let eff_9 = RuntimeValue::from_i64_wrapping(9);
+    let mut ft = FiberTable::new(HostMemoryPort, SimulatedFiberArchPort::new())?;
+    // SAFETY: Using `SimulatedFiberArchPort` throughout logical fiber state transitions.
+    unsafe {
+        // Shallow handler resumed WITHOUT replacement handler (`shallow_replacement = None`)!
+        let f_sh_none = ft.alloc_stack(HandlerKind::Shallow, filter_all, handlers)?;
+        ft.enter_runstack(f_sh_none)?;
+        let k_sh_none = expect_intercepted(ft.perform(eff_9)?)?;
+        ensure(
+            ft.resume(k_sh_none, RuntimeValue::UNIT, None)?.is_none(),
+            "shallow resume None",
+        )?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+
+        let f_pass = ft.alloc_stack(HandlerKind::Shallow, filter_none, handlers)?;
+        ft.enter_runstack(f_pass)?;
+        ensure(
+            ft.perform(eff_9)? == FiberStepOutcome::Trapped(FiberTrap::UnhandledEffect(eff_9)),
+            "ForwardToParent reaching root returns UnhandledEffect",
+        )?;
+
+        // Shallow handler `discontinue` with replacement handler + double discontinue!
+        let f_shallow = ft.alloc_stack(HandlerKind::Shallow, filter_all, handlers)?;
+        ft.enter_runstack(f_shallow)?;
+        let k_sh = expect_intercepted(ft.perform(eff_1)?)?;
+        ensure(
+            ft.discontinue(k_sh, eff_9, Some((filter_all, handlers)))?
+                .is_none()
+                && ft.last_resume_signal() == Some(ResumeSignal::DiscontinueExn(eff_9))
+                && ft.discontinue(k_sh, eff_9, None)?
+                    == Some(FiberStepOutcome::Trapped(
+                        FiberTrap::ContinuationAlreadyResumed,
+                    ))
+                && ft
+                    .resume(ContinuationId(999), RuntimeValue::UNIT, None)
+                    .is_err()
+                && ft.drop_unresumed_continuation(ContinuationId(999)).is_err(),
+            "Shallow discontinue + unknown continuation errors",
+        )?;
+        // Leave `f_shallow` alive on `ft` when `ft` drops so `Drop for FiberTable` cleans up live fibers!
+    }
+    Ok(())
+}
+
+/// Coroutine body executing on a real `64 KiB` hardware stack via `NativeCoroutineHost`!
+///
+/// # Arguments
+/// * `host` - Owning [`NativeCoroutineHost`].
+/// * `init` - Initial [`RuntimeValue`] (`10`).
+///
+/// # Returns
+/// [`DomainOutcome`].
+fn real_hardware_coroutine_body(host: &NativeCoroutineHost, init: RuntimeValue) -> DomainOutcome {
+    let n0 = init.to_int63().map_or(0, OcamlInt63::raw);
+    let Ok(sig1) = host.perform_from_child(RuntimeValue::from_i64_wrapping(n0.saturating_add(1)))
+    else {
+        return DomainOutcome::Raised(RuntimeValue::UNIT);
+    };
+    let n1 = match sig1 {
+        ResumeSignal::ContinueValue(v) => v.to_int63().map_or(0, OcamlInt63::raw),
+        ResumeSignal::DiscontinueExn(exn) => return DomainOutcome::Raised(exn),
+    };
+    match host.perform_from_child(RuntimeValue::from_i64_wrapping(n1.saturating_mul(2))) {
+        Ok(ResumeSignal::ContinueValue(v)) => DomainOutcome::Returned(v),
+        Ok(ResumeSignal::DiscontinueExn(exn)) => DomainOutcome::Raised(exn),
+        Err(_) => DomainOutcome::Raised(RuntimeValue::UNIT),
+    }
+}
+
+/// Exercises `NativeCoroutineHost` across real `aarch64` / `x86_64` 64 KiB hardware stack switches.
+///
+/// # Errors
+/// Returns [`OlangError`] if any real hardware stack switch or resume signal check fails.
+#[test]
+fn native_coroutine_host_real_hardware_stack_switching() -> OlangResult<()> {
+    // 1. Full yield -> resume(ContinueValue) -> yield -> resume(ContinueValue) -> Returned!
+    let host = NativeCoroutineHost::create(
+        real_hardware_coroutine_body,
+        RuntimeValue::from_i64_wrapping(10),
+    )?;
+    let s1 = host.start()?;
+    ensure(
+        s1 == NativeCoroutineStep::Suspended(RuntimeValue::from_i64_wrapping(11)),
+        "first hardware yield",
+    )?;
+    let s2 = host.resume(ResumeSignal::ContinueValue(
+        RuntimeValue::from_i64_wrapping(21),
+    ))?;
+    ensure(
+        s2 == NativeCoroutineStep::Suspended(RuntimeValue::from_i64_wrapping(42)),
+        "second hardware yield",
+    )?;
+    let s3 = host.resume(ResumeSignal::ContinueValue(
+        RuntimeValue::from_i64_wrapping(99),
+    ))?;
+    ensure(
+        s3 == NativeCoroutineStep::Finished(DomainOutcome::Returned(
+            RuntimeValue::from_i64_wrapping(99),
+        )) && host.start().is_err(),
+        "completed hardware coroutine & post-finish guard",
+    )?;
+
+    // 2. Yield -> resume(DiscontinueExn) -> Raised!
+    let host2 = NativeCoroutineHost::create(
+        real_hardware_coroutine_body,
+        RuntimeValue::from_i64_wrapping(5),
+    )?;
+    let _ = host2.start()?;
+    let exn = RuntimeValue::from_i64_wrapping(777);
+    ensure(
+        host2.resume(ResumeSignal::DiscontinueExn(exn))?
+            == NativeCoroutineStep::Finished(DomainOutcome::Raised(exn)),
+        "hardware coroutine discontinue",
+    )?;
+
+    // 3. Yield -> re-invoking `start()` (`signal = None`) triggers missing ResumeSignal error in child!
+    let host3 = NativeCoroutineHost::create(
+        real_hardware_coroutine_body,
+        RuntimeValue::from_i64_wrapping(1),
+    )?;
+    let _ = host3.start()?;
+    ensure(
+        host3.start()? == NativeCoroutineStep::Finished(DomainOutcome::Raised(RuntimeValue::UNIT)),
+        "hardware coroutine resumed without signal",
+    )
+}

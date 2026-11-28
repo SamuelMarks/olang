@@ -242,16 +242,52 @@ fn check_fc1_live_phases(
             && execute_fc1(&cmi_ml, &mem)?.contains("val x : int")
             && mem.exists(Path::new("out.ocmi"))
             && execute_fc1(&cmi_mli, &mem)?.contains("val x : int")
-            && execute_fc1(&cmi_empty, &mem)?.is_empty()
-            && execute_fc1(&hloml_ml, &mem)?.contains("hloml.const_int")
-            && execute_fc1(&hloml_mli, &mem)?.contains("hloml.const_unit")
-            && execute_fc1(&oml_ml, &mem)?.contains("oml.tag_int")
-            && execute_fc1(explicit_cmd, &mem)?.contains("!oml.domain_state")
-            && execute_fc1(&llvm_ml, &mem)?.contains("@olang_frametable_")
-            && execute_fc1(&llvm_mli, &mem)?.contains("llvm.func"),
-        "live frontend, semantic, hloml, oml, and llvm-dialect phases",
+            && execute_fc1(&cmi_empty, &mem)?.is_empty(),
+        "live frontend and semantic phases",
     )?;
+    check_fc1_mlir_phases(
+        &mem,
+        explicit_cmd,
+        &hloml_ml,
+        &hloml_mli,
+        &oml_ml,
+        &llvm_ml,
+        &llvm_mli,
+    )?;
+    check_fc1_error_propagation(&mem)
+}
 
+/// Exercises `-emit-hloml`, `-emit-oml`, and `-emit-llvm-dialect` phases plus backend failures.
+///
+/// # Arguments
+/// * `mem` - Populated [`InMemoryFs`].
+/// * `explicit_cmd` - `-emit-oml demo.mli` [`Fc1Command`].
+/// * `hloml_ml` - `-emit-hloml demo.ml` [`Fc1Command`].
+/// * `hloml_mli` - `-emit-hloml demo.mli` [`Fc1Command`].
+/// * `oml_ml` - `-emit-oml demo.ml` [`Fc1Command`].
+/// * `llvm_ml` - `-emit-llvm-dialect demo.ml` [`Fc1Command`].
+/// * `llvm_mli` - `-emit-llvm-dialect demo.mli` [`Fc1Command`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected MLIR emission or failure-propagation results.
+fn check_fc1_mlir_phases(
+    mem: &InMemoryFs,
+    explicit_cmd: &Fc1Command,
+    hloml_ml: &Fc1Command,
+    hloml_mli: &Fc1Command,
+    oml_ml: &Fc1Command,
+    llvm_ml: &Fc1Command,
+    llvm_mli: &Fc1Command,
+) -> OlangResult<()> {
+    check(
+        execute_fc1(hloml_ml, mem)?.contains("hloml.const_int")
+            && execute_fc1(hloml_mli, mem)?.contains("hloml.const_unit")
+            && execute_fc1(oml_ml, mem)?.contains("oml.tag_int")
+            && execute_fc1(explicit_cmd, mem)?.contains("!oml.domain_state")
+            && execute_fc1(llvm_ml, mem)?.contains("@olang_frametable_")
+            && execute_fc1(llvm_mli, mem)?.contains("llvm.func"),
+        "hloml, oml, and llvm-dialect phases",
+    )?;
     let mut fail_be = FailingMlirBackend;
     check(
         !format!("{fail_be:?}").is_empty()
@@ -262,14 +298,13 @@ fn check_fc1_live_phases(
             && fail_be.registered_dialects().is_empty(),
         "FailingMlirBackend methods covered",
     )?;
-    for mlir_cmd in [&hloml_ml, &hloml_mli, &oml_ml, &llvm_ml] {
+    for mlir_cmd in [hloml_ml, hloml_mli, oml_ml, llvm_ml] {
         check(
-            execute_fc1_with_backend(mlir_cmd, &mem, &mut fail_be).is_err(),
+            execute_fc1_with_backend(mlir_cmd, mem, &mut fail_be).is_err(),
             "MLIR backend failure propagated",
         )?;
     }
-
-    check_fc1_error_propagation(&mem)
+    Ok(())
 }
 
 /// Exercises error propagation and `format_fc1_error` branches across `olang-fc1` phases.

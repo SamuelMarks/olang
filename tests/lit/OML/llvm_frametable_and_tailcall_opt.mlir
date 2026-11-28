@@ -24,14 +24,14 @@ module {
 
   // CHECK-LABEL: llvm.func @even_tail(%arg0: !llvm.ptr, %arg1: i64) -> i64
   func.func @even_tail(%ds: !oml.domain_state, %n: !oml.value) -> !oml.value {
-    // CHECK: llvm.call @odd_tail(%arg0, %arg1) {tail_kind = #llvm.tail_kind<musttail>} : (!llvm.ptr, i64) -> i64
+    // CHECK: llvm.call musttail @odd_tail(%arg0, %arg1) : (!llvm.ptr, i64) -> i64
     %r = call @odd_tail(%ds, %n) : (!oml.domain_state, !oml.value) -> !oml.value
     return %r : !oml.value
   }
 
   // CHECK-LABEL: llvm.func @odd_tail(%arg0: !llvm.ptr, %arg1: i64) -> i64
   func.func @odd_tail(%ds: !oml.domain_state, %n: !oml.value) -> !oml.value {
-    // CHECK: llvm.call @even_tail(%arg0, %arg1) {tail_kind = #llvm.tail_kind<musttail>} : (!llvm.ptr, i64) -> i64
+    // CHECK: llvm.call musttail @even_tail(%arg0, %arg1) : (!llvm.ptr, i64) -> i64
     %r = call @even_tail(%ds, %n) : (!oml.domain_state, !oml.value) -> !oml.value
     return %r : !oml.value
   }

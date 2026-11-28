@@ -107,7 +107,7 @@ val set_uncaught_exception_handler : (exn -> raw_backtrace -> unit) -> unit
 type backtrace_slot = [ `Backtrace_slot of int ]
 
 (** Source span metadata associated with a symbolized [backtrace_slot]. *)
-type location = {
+type location = [ `Printexc_location of int ] = {
   filename : string;
   line_number : int;
   start_char : int;

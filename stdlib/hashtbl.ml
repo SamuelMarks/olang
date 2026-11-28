@@ -59,17 +59,10 @@ let fresh_random_seed () : int =
   let res = mixed lxor (mixed lsr 13) in
   if res = 0 then 1 else res
 
-(** Mutable bucket chain node payload. *)
-type ('a, 'b) bucket_cell = {
-  key : 'a;
-  mutable data : 'b;
-  mutable next : ('a, 'b) bucketlist;
-}
-
 (** Singly-linked bucket chain ordered from newest binding to oldest shadowed binding. *)
-and ('a, 'b) bucketlist =
+type ('a, 'b) bucketlist =
   | Empty
-  | Cons of ('a, 'b) bucket_cell
+  | Cons of 'a * 'b ref * ('a, 'b) bucketlist ref
 
 (** Polymorphic mutable hash table record with power-of-two [data] array. *)
 type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ] = {
@@ -80,7 +73,7 @@ type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ] = {
 }
 
 (** Bucket distribution diagnostics record. *)
-type statistics = {
+type statistics = [ `Hashtbl_statistics of int ] = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;
@@ -140,8 +133,8 @@ let reset (tbl : ('a, 'b) t) : unit =
 let rec copy_bucket (b : ('a, 'b) bucketlist) : ('a, 'b) bucketlist =
   match b with
   | Empty -> Empty
-  | Cons { key; data; next } ->
-    Cons { key; data; next = copy_bucket next }
+  | Cons (key, dref, nref) ->
+    Cons (key, ref !dref, ref (copy_bucket !nref))
 
 (** Returns an independent copy of [tbl].
     @param tbl Source hash table.
@@ -171,10 +164,10 @@ let rec reinsert_bucket_ordered
     (b : ('a, 'b) bucketlist) : unit =
   match b with
   | Empty -> ()
-  | Cons { key; data; next } ->
-    reinsert_bucket_ordered idx_fn ndata next;
+  | Cons (key, dref, nref) ->
+    reinsert_bucket_ordered idx_fn ndata !nref;
     let nidx = idx_fn key in
-    Array.unsafe_set ndata nidx (Cons { key; data; next = Array.unsafe_get ndata nidx })
+    Array.unsafe_set ndata nidx (Cons (key, ref !dref, ref (Array.unsafe_get ndata nidx)))
 
 (** Doubles the bucket array of [tbl] while preserving multi-binding shadow order.
     @param idx_fn Parameterized bucket-index calculator [(nbuckets -> key -> idx)].
@@ -199,7 +192,7 @@ let resize (idx_fn : int -> 'a -> int) (tbl : ('a, 'b) t) : unit =
 let add (tbl : ('a, 'b) t) (key : 'a) (data : 'b) : unit =
   let nb = Array.length tbl.data in
   let i = key_index tbl.seed nb key in
-  let bucket = Cons { key; data; next = Array.unsafe_get tbl.data i } in
+  let bucket = Cons (key, ref data, ref (Array.unsafe_get tbl.data i)) in
   Array.unsafe_set tbl.data i bucket;
   tbl.size <- tbl.size + 1;
   if tbl.size > nb lsl 1 then
@@ -211,19 +204,19 @@ let add (tbl : ('a, 'b) t) (key : 'a) (data : 'b) : unit =
 let remove (tbl : ('a, 'b) t) (key : 'a) : unit =
   let nb = Array.length tbl.data in
   let i = key_index tbl.seed nb key in
-  let rec remove_first (prec : ('a, 'b) bucketlist) (curr : ('a, 'b) bucketlist) : unit =
+  let rec remove_first (prec : ('a, 'b) bucketlist ref option) (curr : ('a, 'b) bucketlist) : unit =
     match curr with
     | Empty -> ()
-    | Cons ({ key = k; next; _ } as cell) ->
+    | Cons (k, _, nref) ->
       if k = key then begin
         tbl.size <- tbl.size - 1;
         match prec with
-        | Empty -> Array.unsafe_set tbl.data i next
-        | Cons prev_cell -> prev_cell.next <- next
+        | None -> Array.unsafe_set tbl.data i !nref
+        | Some prev_nref -> prev_nref := !nref
       end else
-        remove_first (Cons cell) next
+        remove_first (Some nref) !nref
   in
-  remove_first Empty (Array.unsafe_get tbl.data i)
+  remove_first None (Array.unsafe_get tbl.data i)
 
 (** Finds the newest binding structurally equal to [key], raising [Not_found] if absent.
     @param tbl Source hash table.
@@ -234,8 +227,8 @@ let find (tbl : ('a, 'b) t) (key : 'a) : 'b =
   let rec loop (b : ('a, 'b) bucketlist) : 'b =
     match b with
     | Empty -> raise Not_found
-    | Cons { key = k; data; next } ->
-      if k = key then data else loop next
+    | Cons (k, dref, nref) ->
+      if k = key then !dref else loop !nref
   in
   loop (Array.unsafe_get tbl.data i)
 
@@ -248,8 +241,8 @@ let find_opt (tbl : ('a, 'b) t) (key : 'a) : 'b option =
   let rec loop (b : ('a, 'b) bucketlist) : 'b option =
     match b with
     | Empty -> None
-    | Cons { key = k; data; next } ->
-      if k = key then Some data else loop next
+    | Cons (k, dref, nref) ->
+      if k = key then Some !dref else loop !nref
   in
   loop (Array.unsafe_get tbl.data i)
 
@@ -261,8 +254,8 @@ let find_all (tbl : ('a, 'b) t) (key : 'a) : 'b list =
   let rec find_in_bucket (b : ('a, 'b) bucketlist) : 'b list =
     match b with
     | Empty -> []
-    | Cons { key = k; data; next } ->
-      if k = key then data :: find_in_bucket next else find_in_bucket next
+    | Cons (k, dref, nref) ->
+      if k = key then !dref :: find_in_bucket !nref else find_in_bucket !nref
   in
   let i = key_index tbl.seed (Array.length tbl.data) key in
   find_in_bucket (Array.unsafe_get tbl.data i)
@@ -275,12 +268,12 @@ let find_all (tbl : ('a, 'b) t) (key : 'a) : 'b list =
 let rec replace_in_bucket (key : 'a) (data : 'b) (b : ('a, 'b) bucketlist) : bool =
   match b with
   | Empty -> false
-  | Cons ({ key = k; next; _ } as cell) ->
+  | Cons (k, dref, nref) ->
     if k = key then begin
-      cell.data <- data;
+      dref := data;
       true
     end else
-      replace_in_bucket key data next
+      replace_in_bucket key data !nref
 
 (** Replaces the newest binding of [key] with [data], or inserts a fresh binding.
     @param tbl Target hash table.
@@ -291,7 +284,7 @@ let replace (tbl : ('a, 'b) t) (key : 'a) (data : 'b) : unit =
   let i = key_index tbl.seed nb key in
   let l = Array.unsafe_get tbl.data i in
   if not (replace_in_bucket key data l) then begin
-    Array.unsafe_set tbl.data i (Cons { key; data; next = l });
+    Array.unsafe_set tbl.data i (Cons (key, ref data, ref l));
     tbl.size <- tbl.size + 1;
     if tbl.size > nb lsl 1 then
       resize (fun n k -> key_index tbl.seed n k) tbl
@@ -306,8 +299,8 @@ let mem (tbl : ('a, 'b) t) (key : 'a) : bool =
   let rec loop (b : ('a, 'b) bucketlist) : bool =
     match b with
     | Empty -> false
-    | Cons { key = k; next; _ } ->
-      if k = key then true else loop next
+    | Cons (k, _, nref) ->
+      if k = key then true else loop !nref
   in
   loop (Array.unsafe_get tbl.data i)
 
@@ -318,9 +311,9 @@ let iter (f : 'a -> 'b -> unit) (tbl : ('a, 'b) t) : unit =
   let rec do_bucket (b : ('a, 'b) bucketlist) : unit =
     match b with
     | Empty -> ()
-    | Cons { key; data; next } ->
-      f key data;
-      do_bucket next
+    | Cons (key, dref, nref) ->
+      f key !dref;
+      do_bucket !nref
   in
   let d = tbl.data in
   for i = 0 to Array.length d - 1 do
@@ -334,26 +327,27 @@ let filter_map_inplace (f : 'a -> 'b -> 'b option) (tbl : ('a, 'b) t) : unit =
   let d = tbl.data in
   for i = 0 to Array.length d - 1 do
     let rec filter_bucket
-        (prec : ('a, 'b) bucketlist)
+        (prec : ('a, 'b) bucketlist ref option)
         (curr : ('a, 'b) bucketlist) : unit =
       match curr with
       | Empty ->
         (match prec with
-         | Empty -> Array.unsafe_set d i Empty
-         | Cons p -> p.next <- Empty)
-      | Cons ({ key; data; next } as cell) ->
-        match f key data with
+         | None -> Array.unsafe_set d i Empty
+         | Some pnref -> pnref := Empty)
+      | Cons (key, dref, nref) as cell ->
+        let next = !nref in
+        match f key !dref with
         | None ->
           tbl.size <- tbl.size - 1;
           filter_bucket prec next
         | Some new_data ->
-          cell.data <- new_data;
+          dref := new_data;
           (match prec with
-           | Empty -> Array.unsafe_set d i (Cons cell)
-           | Cons p -> p.next <- Cons cell);
-          filter_bucket (Cons cell) next
+           | None -> Array.unsafe_set d i cell
+           | Some pnref -> pnref := cell);
+          filter_bucket (Some nref) next
     in
-    filter_bucket Empty (Array.unsafe_get d i)
+    filter_bucket None (Array.unsafe_get d i)
   done
 
 (** Folds [f key data acc] across all bindings in [tbl].
@@ -365,7 +359,7 @@ let fold (f : 'a -> 'b -> 'acc -> 'acc) (tbl : ('a, 'b) t) (init : 'acc) : 'acc 
   let rec do_bucket (b : ('a, 'b) bucketlist) (acc : 'acc) : 'acc =
     match b with
     | Empty -> acc
-    | Cons { key; data; next } -> do_bucket next (f key data acc)
+    | Cons (key, dref, nref) -> do_bucket !nref (f key !dref acc)
   in
   let d = tbl.data in
   let accu = ref init in
@@ -405,7 +399,7 @@ let rebuild ?(random : bool option) (tbl : ('a, 'b) t) : ('a, 'b) t =
 let rec bucket_length (acc : int) (b : ('a, 'b) bucketlist) : int =
   match b with
   | Empty -> acc
-  | Cons { next; _ } -> bucket_length (acc + 1) next
+  | Cons (_, _, nref) -> bucket_length (acc + 1) !nref
 
 (** Computes {!statistics} over [tbl].
     @param tbl Source hash table.
@@ -445,8 +439,8 @@ let rec next_bucket_step
       None
     else
       next_bucket_step tbl_data nb (i + 1, Array.unsafe_get tbl_data i)
-  | Cons { key; data; next } ->
-    Some ((key, data), (i, next))
+  | Cons (key, dref, nref) ->
+    Some ((key, !dref), (i, !nref))
 
 (** Produces a lazy sequence of [(key, data)] pairs over [tbl].
     @param tbl Source hash table.
@@ -466,7 +460,10 @@ let to_seq_keys (tbl : ('a, 'b) t) : 'a Seq.t =
     (fun st ->
       match next_bucket_step tbl_data nb st with
       | None -> None
-      | Some ((k, _), st') -> Some (k, st'))
+      | Some step ->
+        let kv, st' = step in
+        let k, _ = kv in
+        Some (k, st'))
     (0, Empty)
 
 (** Produces a lazy sequence of values over [tbl].
@@ -479,7 +476,10 @@ let to_seq_values (tbl : ('a, 'b) t) : 'b Seq.t =
     (fun st ->
       match next_bucket_step tbl_data nb st with
       | None -> None
-      | Some ((_, v), st') -> Some (v, st'))
+      | Some step ->
+        let kv, st' = step in
+        let _, v = kv in
+        Some (v, st'))
     (0, Empty)
 
 (** Adds each binding from [s] into [tbl] via {!add}.
@@ -633,201 +633,272 @@ module MakeSeeded (H : SeededHashedType) = struct
   (** Key type alias. *)
   type key = H.t
 
-  (** Value-polymorphic hash table specialized to [key]. *)
-  type 'a hashtbl = (key, 'a) t
+  (** Internal monomorphic-key hash table record decoupled from top-level [Hashtbl.t]. *)
+  type 'a t = {
+    mutable m_size : int;
+    mutable m_data : (key, 'a) bucketlist array;
+    m_seed : int;
+    m_init : int;
+  }
 
-  (** Internal table type alias. *)
-  type 'a t = 'a hashtbl
-
-  (** Bucket index using [H.seeded_hash].
-      @param seed Table seed.
-      @param nbuckets Power-of-two bucket count.
-      @param k Key value.
-      @return Bucket index. *)
+  (** Bucket index using [H.seeded_hash]. *)
   let kindex (seed : int) (nbuckets : int) (k : key) : int =
     (H.seeded_hash seed k) land (nbuckets - 1)
 
-  (** Creates an empty table sized for [n] bindings.
-      @param random Optional randomization flag.
-      @param n Initial capacity hint.
-      @return Fresh table. *)
+  (** Doubles [tbl.m_data] preserving multi-binding shadow order. *)
+  let m_resize (tbl : 'a t) : unit =
+    let odata = tbl.m_data in
+    let osize = Array.length odata in
+    let nsize = osize lsl 1 in
+    if nsize <= (1 lsl 29) && nsize > osize then begin
+      let ndata = Array.make nsize Empty in
+      let step_idx = kindex tbl.m_seed nsize in
+      tbl.m_data <- ndata;
+      for i = 0 to osize - 1 do
+        reinsert_bucket_ordered step_idx ndata (Array.unsafe_get odata i)
+      done
+    end
+
+  (** Creates an empty table sized for [n] bindings. *)
   let create ?(random : bool option) (n : int) : 'a t =
-    create ?random n
+    let use_random =
+      match random with
+      | Some flag -> flag
+      | None -> is_randomized ()
+    in
+    let s = power_2_above n in
+    let tbl_seed = if use_random then fresh_random_seed () else 0 in
+    { m_size = 0; m_data = Array.make s Empty; m_seed = tbl_seed; m_init = s }
 
-  (** Clears all bindings while keeping capacity.
-      @param tbl Target table. *)
-  let clear (tbl : 'a t) : unit = clear tbl
+  (** Clears all bindings while keeping capacity. *)
+  let clear (tbl : 'a t) : unit =
+    if tbl.m_size > 0 then begin
+      tbl.m_size <- 0;
+      Array.fill tbl.m_data 0 (Array.length tbl.m_data) Empty
+    end
 
-  (** Clears all bindings and resets bucket array size.
-      @param tbl Target table. *)
-  let reset (tbl : 'a t) : unit = reset tbl
+  (** Clears all bindings and resets bucket array size. *)
+  let reset (tbl : 'a t) : unit =
+    tbl.m_size <- 0;
+    tbl.m_data <- Array.make tbl.m_init Empty
 
-  (** Clones [tbl].
-      @param tbl Source table.
-      @return Fresh copy. *)
-  let copy (tbl : 'a t) : 'a t = copy tbl
+  (** Clones [tbl]. *)
+  let copy (tbl : 'a t) : 'a t =
+    {
+      m_size = tbl.m_size;
+      m_data = Array.map copy_bucket tbl.m_data;
+      m_seed = tbl.m_seed;
+      m_init = tbl.m_init;
+    }
 
-  (** Adds [(key, data)] shadowing prior bindings of [key].
-      @param tbl Target table.
-      @param key Lookup key.
-      @param data Bound value. *)
+  (** Adds [(key, data)] shadowing prior bindings of [key]. *)
   let add (tbl : 'a t) (key : key) (data : 'a) : unit =
-    let nb = Array.length tbl.data in
-    let i = kindex tbl.seed nb key in
-    Array.unsafe_set tbl.data i (Cons { key; data; next = Array.unsafe_get tbl.data i });
-    tbl.size <- tbl.size + 1;
-    if tbl.size > nb lsl 1 then
-      resize (fun n k -> kindex tbl.seed n k) tbl
+    let nb = Array.length tbl.m_data in
+    let i = kindex tbl.m_seed nb key in
+    Array.unsafe_set tbl.m_data i (Cons (key, ref data, ref (Array.unsafe_get tbl.m_data i)));
+    tbl.m_size <- tbl.m_size + 1;
+    if tbl.m_size > nb lsl 1 then m_resize tbl
 
-  (** Removes the newest binding matching [H.equal _ key].
-      @param tbl Target table.
-      @param key Key to remove once. *)
+  (** Removes the newest binding matching [H.equal _ key]. *)
   let remove (tbl : 'a t) (key : key) : unit =
-    let nb = Array.length tbl.data in
-    let i = kindex tbl.seed nb key in
-    let rec remove_first (prec : (key, 'a) bucketlist) (curr : (key, 'a) bucketlist) : unit =
+    let nb = Array.length tbl.m_data in
+    let i = kindex tbl.m_seed nb key in
+    let rec remove_first (prec : (key, 'a) bucketlist ref option) (curr : (key, 'a) bucketlist) : unit =
       match curr with
       | Empty -> ()
-      | Cons ({ key = k; next; _ } as cell) ->
+      | Cons (k, _, nref) ->
         if H.equal k key then begin
-          tbl.size <- tbl.size - 1;
+          tbl.m_size <- tbl.m_size - 1;
           match prec with
-          | Empty -> Array.unsafe_set tbl.data i next
-          | Cons prev_cell -> prev_cell.next <- next
+          | None -> Array.unsafe_set tbl.m_data i !nref
+          | Some prev_nref -> prev_nref := !nref
         end else
-          remove_first (Cons cell) next
+          remove_first (Some nref) !nref
     in
-    remove_first Empty (Array.unsafe_get tbl.data i)
+    remove_first None (Array.unsafe_get tbl.m_data i)
 
-  (** Returns the newest value bound to [key], raising [Not_found] if absent.
-      @param tbl Source table.
-      @param key Lookup key.
-      @return Bound value. *)
+  (** Returns the newest value bound to [key], raising [Not_found] if absent. *)
   let find (tbl : 'a t) (key : key) : 'a =
-    let i = kindex tbl.seed (Array.length tbl.data) key in
+    let i = kindex tbl.m_seed (Array.length tbl.m_data) key in
     let rec loop (b : (key, 'a) bucketlist) : 'a =
       match b with
       | Empty -> raise Not_found
-      | Cons { key = k; data; next } ->
-        if H.equal k key then data else loop next
+      | Cons (k, dref, nref) ->
+        if H.equal k key then !dref else loop !nref
     in
-    loop (Array.unsafe_get tbl.data i)
+    loop (Array.unsafe_get tbl.m_data i)
 
-  (** Returns [Some v] for the newest binding of [key], or [None].
-      @param tbl Source table.
-      @param key Lookup key.
-      @return Optional bound value. *)
+  (** Returns [Some v] for the newest binding of [key], or [None]. *)
   let find_opt (tbl : 'a t) (key : key) : 'a option =
-    let i = kindex tbl.seed (Array.length tbl.data) key in
+    let i = kindex tbl.m_seed (Array.length tbl.m_data) key in
     let rec loop (b : (key, 'a) bucketlist) : 'a option =
       match b with
       | Empty -> None
-      | Cons { key = k; data; next } ->
-        if H.equal k key then Some data else loop next
+      | Cons (k, dref, nref) ->
+        if H.equal k key then Some !dref else loop !nref
     in
-    loop (Array.unsafe_get tbl.data i)
+    loop (Array.unsafe_get tbl.m_data i)
 
-  (** Returns all values bound to [key] from newest to oldest.
-      @param tbl Source table.
-      @param key Lookup key.
-      @return List of bound values. *)
+  (** Returns all values bound to [key] from newest to oldest. *)
   let find_all (tbl : 'a t) (key : key) : 'a list =
     let rec find_in_bucket (b : (key, 'a) bucketlist) : 'a list =
       match b with
       | Empty -> []
-      | Cons { key = k; data; next } ->
-        if H.equal k key then data :: find_in_bucket next else find_in_bucket next
+      | Cons (k, dref, nref) ->
+        if H.equal k key then !dref :: find_in_bucket !nref else find_in_bucket !nref
     in
-    let i = kindex tbl.seed (Array.length tbl.data) key in
-    find_in_bucket (Array.unsafe_get tbl.data i)
+    let i = kindex tbl.m_seed (Array.length tbl.m_data) key in
+    find_in_bucket (Array.unsafe_get tbl.m_data i)
 
-  (** Updates newest matching cell in [b] in place.
-      @param key Lookup key.
-      @param data Replacement value.
-      @param b Bucket chain.
-      @return [true] if updated. *)
+  (** Updates newest matching cell in [b] in place. *)
   let rec replace_custom (key : key) (data : 'a) (b : (key, 'a) bucketlist) : bool =
     match b with
     | Empty -> false
-    | Cons ({ key = k; next; _ } as cell) ->
+    | Cons (k, dref, nref) ->
       if H.equal k key then begin
-        cell.data <- data;
+        dref := data;
         true
       end else
-        replace_custom key data next
+        replace_custom key data !nref
 
-  (** Replaces newest binding of [key] or inserts [(key, data)].
-      @param tbl Target table.
-      @param key Lookup key.
-      @param data Bound value. *)
+  (** Replaces newest binding of [key] or inserts [(key, data)]. *)
   let replace (tbl : 'a t) (key : key) (data : 'a) : unit =
-    let nb = Array.length tbl.data in
-    let i = kindex tbl.seed nb key in
-    let l = Array.unsafe_get tbl.data i in
+    let nb = Array.length tbl.m_data in
+    let i = kindex tbl.m_seed nb key in
+    let l = Array.unsafe_get tbl.m_data i in
     if not (replace_custom key data l) then begin
-      Array.unsafe_set tbl.data i (Cons { key; data; next = l });
-      tbl.size <- tbl.size + 1;
-      if tbl.size > nb lsl 1 then
-        resize (fun n k -> kindex tbl.seed n k) tbl
+      Array.unsafe_set tbl.m_data i (Cons (key, ref data, ref l));
+      tbl.m_size <- tbl.m_size + 1;
+      if tbl.m_size > nb lsl 1 then m_resize tbl
     end
 
-  (** Tests whether [key] is bound in [tbl].
-      @param tbl Source table.
-      @param key Lookup key.
-      @return [true] if bound. *)
+  (** Tests whether [key] is bound in [tbl]. *)
   let mem (tbl : 'a t) (key : key) : bool =
-    let i = kindex tbl.seed (Array.length tbl.data) key in
+    let i = kindex tbl.m_seed (Array.length tbl.m_data) key in
     let rec loop (b : (key, 'a) bucketlist) : bool =
       match b with
       | Empty -> false
-      | Cons { key = k; next; _ } ->
-        if H.equal k key then true else loop next
+      | Cons (k, _, nref) ->
+        if H.equal k key then true else loop !nref
     in
-    loop (Array.unsafe_get tbl.data i)
+    loop (Array.unsafe_get tbl.m_data i)
 
-  (** Iterates [f] over all bindings in [tbl].
-      @param f Binding callback.
-      @param tbl Source table. *)
-  let iter (f : key -> 'a -> unit) (tbl : 'a t) : unit = iter f tbl
+  (** Iterates [f] over all bindings in [tbl]. *)
+  let iter (f : key -> 'a -> unit) (tbl : 'a t) : unit =
+    let rec do_bucket (b : (key, 'a) bucketlist) : unit =
+      match b with
+      | Empty -> ()
+      | Cons (k, dref, nref) ->
+        f k !dref;
+        do_bucket !nref
+    in
+    let d = tbl.m_data in
+    for i = 0 to Array.length d - 1 do
+      do_bucket (Array.unsafe_get d i)
+    done
 
-  (** Filters/maps bindings in [tbl] in place.
-      @param f Partial transformer.
-      @param tbl Target table. *)
+  (** Filters/maps bindings in [tbl] in place. *)
   let filter_map_inplace (f : key -> 'a -> 'a option) (tbl : 'a t) : unit =
-    filter_map_inplace f tbl
+    let d = tbl.m_data in
+    for i = 0 to Array.length d - 1 do
+      let rec filter_bucket
+          (prec : (key, 'a) bucketlist ref option)
+          (curr : (key, 'a) bucketlist) : unit =
+        match curr with
+        | Empty ->
+          (match prec with
+           | None -> Array.unsafe_set d i Empty
+           | Some pnref -> pnref := Empty)
+        | Cons (k, dref, nref) as cell ->
+          let next = !nref in
+          match f k !dref with
+          | None ->
+            tbl.m_size <- tbl.m_size - 1;
+            filter_bucket prec next
+          | Some new_data ->
+            dref := new_data;
+            (match prec with
+             | None -> Array.unsafe_set d i cell
+             | Some pnref -> pnref := cell);
+            filter_bucket (Some nref) next
+      in
+      filter_bucket None (Array.unsafe_get d i)
+    done
 
-  (** Folds [f] across all bindings in [tbl].
-      @param f Accumulator step.
-      @param tbl Source table.
-      @param init Initial accumulator.
-      @return Final accumulator. *)
+  (** Folds [f] across all bindings in [tbl]. *)
   let fold (f : key -> 'a -> 'acc -> 'acc) (tbl : 'a t) (init : 'acc) : 'acc =
-    fold f tbl init
+    let rec do_bucket (b : (key, 'a) bucketlist) (acc : 'acc) : 'acc =
+      match b with
+      | Empty -> acc
+      | Cons (k, dref, nref) -> do_bucket !nref (f k !dref acc)
+    in
+    let d = tbl.m_data in
+    let accu = ref init in
+    for i = 0 to Array.length d - 1 do
+      accu := do_bucket (Array.unsafe_get d i) !accu
+    done;
+    !accu
 
-  (** Returns total binding count in [tbl].
-      @param tbl Source table.
-      @return Binding count. *)
-  let length (tbl : 'a t) : int = length tbl
+  (** Returns total binding count in [tbl]. *)
+  let length (tbl : 'a t) : int = tbl.m_size
 
-  (** Returns bucket diagnostics for [tbl].
-      @param tbl Source table.
-      @return {!statistics} record. *)
-  let stats (tbl : 'a t) : statistics = stats tbl
+  (** Returns bucket diagnostics for [tbl]. *)
+  let stats (tbl : 'a t) : statistics =
+    let d = tbl.m_data in
+    let nb = Array.length d in
+    let mbl =
+      Array.fold_left
+        (fun m b ->
+          let l = bucket_length 0 b in
+          if l > m then l else m)
+        0
+        d
+    in
+    let histo = Array.make (mbl + 1) 0 in
+    Array.iter
+      (fun b ->
+        let l = bucket_length 0 b in
+        Array.unsafe_set histo l (Array.unsafe_get histo l + 1))
+      d;
+    {
+      num_bindings = tbl.m_size;
+      num_buckets = nb;
+      max_bucket_length = mbl;
+      bucket_histogram = histo;
+    }
 
-  (** Returns a lazy sequence of bindings in [tbl].
-      @param tbl Source table.
-      @return Lazy binding sequence. *)
-  let to_seq (tbl : 'a t) : (key * 'a) Seq.t = to_seq tbl
+  (** Returns a lazy sequence of bindings in [tbl]. *)
+  let to_seq (tbl : 'a t) : (key * 'a) Seq.t =
+    let d = tbl.m_data in
+    Seq.unfold (next_bucket_step d (Array.length d)) (0, Empty)
 
-  (** Returns a lazy sequence of keys in [tbl].
-      @param tbl Source table.
-      @return Lazy key sequence. *)
-  let to_seq_keys (tbl : 'a t) : key Seq.t = to_seq_keys tbl
+  (** Returns a lazy sequence of keys in [tbl]. *)
+  let to_seq_keys (tbl : 'a t) : key Seq.t =
+    let d = tbl.m_data in
+    let nb = Array.length d in
+    Seq.unfold
+      (fun st ->
+        match next_bucket_step d nb st with
+        | None -> None
+        | Some step ->
+          let kv, st' = step in
+          let k, _ = kv in
+          Some (k, st'))
+      (0, Empty)
 
-  (** Returns a lazy sequence of values in [tbl].
-      @param tbl Source table.
-      @return Lazy value sequence. *)
-  let to_seq_values (tbl : 'a t) : 'a Seq.t = to_seq_values tbl
+  (** Returns a lazy sequence of values in [tbl]. *)
+  let to_seq_values (tbl : 'a t) : 'a Seq.t =
+    let d = tbl.m_data in
+    let nb = Array.length d in
+    Seq.unfold
+      (fun st ->
+        match next_bucket_step d nb st with
+        | None -> None
+        | Some step ->
+          let kv, st' = step in
+          let _, v = kv in
+          Some (v, st'))
+      (0, Empty)
 
   (** Adds each binding from [s] into [tbl].
       @param tbl Target table.

@@ -14,5 +14,10 @@ olang-lower-hloml.workspace = true
 olang-mlir.workspace = true
 olang-types.workspace = true
 
+[dev-dependencies]
+olang-ports.workspace = true
+olang-quality.workspace = true
+olang-sema.workspace = true
+
 [lints]
 workspace = true

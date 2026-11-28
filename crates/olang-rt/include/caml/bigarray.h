@@ -8,6 +8,7 @@
 #ifndef OLANG_CAML_BIGARRAY_H
 #define OLANG_CAML_BIGARRAY_H
 
+#include <stdarg.h>
 #include <caml/custom.h>
 #include <caml/mlvalues.h>
 
@@ -116,11 +117,27 @@ CAMLextern value caml_ba_alloc(int flags, int num_dims, void *data, const intnat
 /**
  * @brief Variadic convenience wrapper around `caml_ba_alloc` taking `num_dims` `intnat` extents.
  * @param flags Bitwise OR of kind, layout, and ownership flags.
- * @param num_dims Dimension count.
+ * @param num_dims Dimension count (`0..=CAML_BA_MAX_NUM_DIMS`).
  * @param data Existing C buffer or `NULL`.
  * @return Allocated `Bigarray` `value`.
  */
-CAMLextern value caml_ba_alloc_dims(int flags, int num_dims, void *data, ...);
+static inline value caml_ba_alloc_dims(int flags, int num_dims, void *data, ...) {
+    intnat dim[CAML_BA_MAX_NUM_DIMS];
+    int count = num_dims;
+    int i;
+    va_list ap;
+    if (count < 0) {
+        count = 0;
+    } else if (count > CAML_BA_MAX_NUM_DIMS) {
+        count = CAML_BA_MAX_NUM_DIMS;
+    }
+    va_start(ap, data);
+    for (i = 0; i < count; ++i) {
+        dim[i] = va_arg(ap, intnat);
+    }
+    va_end(ap);
+    return caml_ba_alloc(flags, num_dims, data, dim);
+}
 
 /**
  * @brief Computes checked total byte size of `b` (enforcing `OSEC-2026-22` overflow safety).

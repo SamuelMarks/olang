@@ -6,16 +6,24 @@
 
 /// `aarch64` (Mach-O/ELF) and `x86_64` (SysV) callee-saved register & stack-pointer trampolines.
 pub mod arch;
+/// Polymorphic structural comparison (`caml_compare`), IEEE equality (`caml_equal`), and `caml_hash`.
+pub mod compare;
 /// Multicore domains, `CamlDomainState`, `Domain.DLS`, synchronization primitives, and STW safepoints.
 pub mod domain;
+/// `<caml/*.h>` and `@olang_rt_*` C FFI ABI entrypoints, `Bigarray`, `Callback`, and exception traps.
+pub mod ffi;
 /// Continuation fiber stacks, dynamic stack growth/shrinking, and `@olang_rt_*` effect switching.
 pub mod fiber;
 /// Non-moving size-segregated major GC, OCaml 5.5 pacing, `Lazy`, `Weak`, `Ephemeron`, and finalisers.
 pub mod gc_major;
 /// Per-domain minor bump arena, `caml_modify` barrier, frametable root walker, and minor GC promotion.
 pub mod gc_minor;
+/// Clean-room `Marshal` serializer and `OSEC-2026-23`-hardened deserializer.
+pub mod marshal;
 /// Hexagonal OS memory, synchronization, and fiber stack architecture ports + simulated adapters.
 pub mod ports;
+/// Clean-room `Runtime_events` ring buffer and `OSEC-2026-25` / `OSEC-2026-26` cursor reader.
+pub mod runtime_events;
 /// Uniform 64-bit `RuntimeValue` kernel and heap block tag/header accessors.
 pub mod value;
 

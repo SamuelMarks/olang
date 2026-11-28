@@ -7,7 +7,7 @@
 type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ]
 
 (** Bucket distribution diagnostics returned by {!stats}. *)
-type statistics = {
+type statistics = [ `Hashtbl_statistics of int ] = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;

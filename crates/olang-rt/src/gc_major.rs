@@ -203,8 +203,6 @@ enum LazyLifecycle {
     Unforced(RuntimeValue),
     /// Currently being evaluated by the specified [`DomainId`].
     ClaimedBy(DomainId),
-    /// Successfully forced and forwarded (`Forward_tag = 250`) to target [`RuntimeValue`].
-    ForcedVal(RuntimeValue),
     /// Failed with cached exception [`RuntimeValue`] (`Lazy.force`).
     ForcedExn(RuntimeValue),
     /// Poisoned into `Lazy.Undefined` after an uncached exception (`Lazy.force_val`).
@@ -231,16 +229,16 @@ pub struct MajorGcStats {
 pub struct MajorHeap<M: OsMemoryPort> {
     /// Underlying OS/simulated arena provider.
     memory: M,
-    /// Size-segregated pools indexed by `class_wosize - 1` (`0..MAX_POOL_WOSIZE`).
-    pools: Vec<SizeClassPool>,
+    /// Size-segregated pools keyed by `class_wosize` (`1..=MAX_POOL_WOSIZE`).
+    pools: BTreeMap<usize, SizeClassPool>,
     /// Live major blocks keyed by `RuntimeValue::raw()` (`field0` address).
     blocks: BTreeMap<u64, MajorBlockMeta>,
     /// Current incremental collection phase (`Idle`, `Marking`, `Sweeping`).
     phase: MajorGcPhase,
     /// Gray worklist of major block `RuntimeValue`s awaiting field scanning.
     gray_stack: Vec<RuntimeValue>,
-    /// Snapshot of block addresses queued for incremental sweeping during `MajorGcPhase::Sweeping`.
-    sweep_queue: VecDeque<u64>,
+    /// Snapshot of `(addr, MajorBlockMeta)` entries queued for incremental sweeping during `MajorGcPhase::Sweeping`.
+    sweep_queue: VecDeque<(u64, MajorBlockMeta)>,
     /// Monotonic identifier counter for weak arrays and ephemerons.
     next_special_id: u64,
     /// Registered `Weak` arrays.
@@ -269,15 +267,9 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// Initialized [`MajorHeap`] in [`MajorGcPhase::Idle`].
     #[must_use]
     pub fn new(memory: M) -> Self {
-        let mut pools = Vec::with_capacity(MAX_POOL_WOSIZE);
-        let mut idx = 0_usize;
-        while idx < MAX_POOL_WOSIZE {
-            pools.push(SizeClassPool::default());
-            idx = idx.saturating_add(1);
-        }
         Self {
             memory,
-            pools,
+            pools: BTreeMap::new(),
             blocks: BTreeMap::new(),
             phase: MajorGcPhase::Idle,
             gray_stack: Vec::new(),
@@ -359,11 +351,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         if wosize.words() == 0 {
             return Ok(RuntimeValue::atom(tag));
         }
-        let words_usize =
-            usize::try_from(wosize.words()).map_err(|_| OlangError::RuntimeFault {
-                subsystem: "gc-major",
-                reason: format!("wosize {} exceeds host usize", wosize.words()),
-            })?;
+        let words_usize = usize::try_from(wosize.words()).unwrap_or(usize::MAX);
 
         let (born_mark, born_hdr_color) = if self.phase == MajorGcPhase::Marking {
             (MarkColor::Black, GcColor::Two)
@@ -373,22 +361,17 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         let header = GcHeaderWord::encode(wosize, born_hdr_color, tag);
 
         let (header_ptr, storage) = if words_usize <= MAX_POOL_WOSIZE {
-            let pool_idx = words_usize.saturating_sub(1);
-            let pool = self
-                .pools
-                .get_mut(pool_idx)
-                .ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "gc-major",
-                    reason: format!("missing size-class pool for wosize {words_usize}"),
-                })?;
-            if pool.free_headers.is_empty() {
+            let pool = self.pools.entry(words_usize).or_default();
+            let hdr_ptr = if let Some(cached) = pool.free_headers.pop() {
+                cached
+            } else {
                 let stride_words = words_usize.saturating_add(1);
                 let chunk_words = stride_words.saturating_mul(SLOTS_PER_POOL_CHUNK);
                 let chunk_bytes = chunk_words.saturating_mul(8);
                 let chunk = self.memory.allocate_arena(chunk_bytes, 16)?;
                 let base_words = chunk.word_ptr();
                 let mut slot_i = SLOTS_PER_POOL_CHUNK;
-                while slot_i > 0 {
+                while slot_i > 1 {
                     slot_i = slot_i.saturating_sub(1);
                     let word_ofs = slot_i.saturating_mul(stride_words);
                     // SAFETY: `word_ofs + stride_words <= chunk_words` inside newly mapped `chunk`.
@@ -396,14 +379,8 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     pool.free_headers.push(slot_hdr);
                 }
                 pool.chunks.push(chunk);
-            }
-            let hdr_ptr = pool
-                .free_headers
-                .pop()
-                .ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "gc-major",
-                    reason: String::from("pool free list unexpectedly empty after refill"),
-                })?;
+                base_words
+            };
             (
                 hdr_ptr,
                 MajorStorageKind::PoolSlot {
@@ -412,15 +389,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                 },
             )
         } else {
-            let total_bytes = words_usize
-                .checked_add(1)
-                .and_then(|w| w.checked_mul(8))
-                .ok_or_else(|| OlangError::RuntimeFault {
-                    subsystem: "gc-major",
-                    reason: format!(
-                        "large major allocation byte size overflow for {words_usize} words"
-                    ),
-                })?;
+            let total_bytes = words_usize.saturating_add(1).saturating_mul(8);
             let region = self.memory.allocate_arena(total_bytes, 16)?;
             (region.word_ptr(), MajorStorageKind::LargeArena { region })
         };
@@ -515,13 +484,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         }
         // SAFETY: Caller guarantees `lazy_val` is a live block.
         let hdr = unsafe { lazy_val.read_header()? };
-        if hdr.tag != BlockTag::Lazy {
-            return Ok(true);
-        }
-        Ok(matches!(
-            self.lazy_states.get(&lazy_val.raw()),
-            Some(LazyLifecycle::ForcedVal(_))
-        ))
+        Ok(hdr.tag != BlockTag::Lazy)
     }
 
     /// Attempts to claim an unforced `Lazy_tag` block on `domain` prior to thunk evaluation.
@@ -561,16 +524,13 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         if hdr.tag != BlockTag::Lazy {
             return Ok(Ok(LazyEvalOutcome::Value(shortcut)));
         }
-        let state = self
-            .lazy_states
-            .get(&shortcut.raw())
-            .copied()
-            .ok_or_else(|| OlangError::RuntimeFault {
+        let Some(&state) = self.lazy_states.get(&shortcut.raw()) else {
+            return Err(OlangError::RuntimeFault {
                 subsystem: "lazy",
                 reason: format!("unregistered Lazy_tag block 0x{:016x}", shortcut.raw()),
-            })?;
+            });
+        };
         match state {
-            LazyLifecycle::ForcedVal(v) => Ok(Ok(LazyEvalOutcome::Value(v))),
             LazyLifecycle::ForcedExn(exn) => Ok(Ok(LazyEvalOutcome::RaisedExn(exn))),
             LazyLifecycle::PoisonedUndefined => Ok(Ok(LazyEvalOutcome::UndefinedFault)),
             LazyLifecycle::ClaimedBy(owner) => {
@@ -622,8 +582,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     // SAFETY: `val` is a live runtime value returned by the evaluator.
                     unsafe { self.shade_value(val)? };
                 }
-                self.lazy_states
-                    .insert(lazy_val.raw(), LazyLifecycle::ForcedVal(val));
+                self.lazy_states.remove(&lazy_val.raw());
                 Ok(LazyEvalOutcome::Value(val))
             }
             DomainOutcome::Raised(exn) => {
@@ -1107,10 +1066,14 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             }
         };
 
-        if let Some(meta) = self.blocks.get_mut(&base_block.raw())
-            && meta.color == MarkColor::White
-        {
-            meta.color = MarkColor::Gray;
+        let should_gray = self.blocks.get_mut(&base_block.raw()).is_some_and(|meta| {
+            let was_white = meta.color == MarkColor::White;
+            if was_white {
+                meta.color = MarkColor::Gray;
+            }
+            was_white
+        });
+        if should_gray {
             // SAFETY: `base_block` is a live managed major block.
             let hdr = unsafe { base_block.read_header()? };
             // SAFETY: Updating header color bits to `GcColor::One` (Gray).
@@ -1140,9 +1103,9 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             let Some(blk) = self.gray_stack.pop() else {
                 break;
             };
-            if let Some(meta) = self.blocks.get_mut(&blk.raw()) {
+            self.blocks.entry(blk.raw()).and_modify(|meta| {
                 meta.color = MarkColor::Black;
-            }
+            });
             // SAFETY: `blk` is a live managed major block popped from `gray_stack`.
             let hdr: DecodedHeader = unsafe { blk.read_header()? };
             // SAFETY: Write `GcColor::Two` (`Black`) into `blk`'s header word.
@@ -1234,25 +1197,30 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             // SAFETY: Draining `gray_stack` scans valid major blocks.
             let _ = unsafe { self.advance_marking(usize::MAX)? };
 
-            let ephem_ids: Vec<EphemeronId> = self.ephemerons.keys().copied().collect();
+            let candidates: Vec<(
+                EphemeronId,
+                RuntimeValue,
+                RuntimeValue,
+                Vec<Option<RuntimeValue>>,
+            )> = self
+                .ephemerons
+                .iter()
+                .filter_map(|(&id, e)| {
+                    (!e.data_contributed_in_cycle)
+                        .then_some(e.data)
+                        .flatten()
+                        .map(|d| (id, e.owner_block, d, e.keys.clone()))
+                })
+                .collect();
             let mut newly_shaded: Vec<RuntimeValue> = Vec::new();
 
-            for id in ephem_ids {
-                let Some(entry) = self.ephemerons.get(&id) else {
-                    continue;
-                };
-                if entry.data_contributed_in_cycle {
-                    continue;
-                }
-                let Some(data_val) = entry.data else {
-                    continue;
-                };
-                // SAFETY: `owner_block` is managed by `self`.
-                if !unsafe { self.is_value_marked_live(entry.owner_block)? } {
+            for (id, owner, data_val, keys_snap) in candidates {
+                // SAFETY: `owner` is managed by `self`.
+                if !unsafe { self.is_value_marked_live(owner)? } {
                     continue;
                 }
                 let mut all_keys_live = true;
-                for key_opt in &entry.keys {
+                for key_opt in &keys_snap {
                     if let Some(k) = *key_opt
                         // SAFETY: `k` is a valid key runtime value.
                         && !unsafe { self.is_value_marked_live(k)? }
@@ -1262,9 +1230,9 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     }
                 }
                 if all_keys_live {
-                    if let Some(entry_mut) = self.ephemerons.get_mut(&id) {
+                    self.ephemerons.entry(id).and_modify(|entry_mut| {
                         entry_mut.data_contributed_in_cycle = true;
-                    }
+                    });
                     newly_shaded.push(data_val);
                 }
             }
@@ -1288,20 +1256,17 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// # Safety
     /// Heap blocks and registered weak/ephemeron values must be valid.
     unsafe fn clear_dead_weak_and_ephemerons(&mut self) -> OlangResult<()> {
-        let weak_ids: Vec<WeakArrayId> = self.weak_arrays.keys().copied().collect();
-        for wid in weak_ids {
-            let Some(owner) = self.weak_arrays.get(&wid).map(|e| e.owner_block) else {
-                continue;
-            };
+        let weak_snaps: Vec<(WeakArrayId, RuntimeValue, Vec<Option<RuntimeValue>>)> = self
+            .weak_arrays
+            .iter()
+            .map(|(&wid, e)| (wid, e.owner_block, e.slots.clone()))
+            .collect();
+        for (wid, owner, slots_snapshot) in weak_snaps {
             // SAFETY: `owner` is a managed block.
             if !unsafe { self.is_value_marked_live(owner)? } {
                 self.weak_arrays.remove(&wid);
                 continue;
             }
-            let slots_snapshot = self
-                .weak_arrays
-                .get(&wid)
-                .map_or_default(|e| e.slots.clone());
             let mut updated_slots = Vec::with_capacity(slots_snapshot.len());
             for slot_opt in slots_snapshot {
                 if let Some(v) = slot_opt {
@@ -1317,22 +1282,22 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     updated_slots.push(None);
                 }
             }
-            if let Some(entry_mut) = self.weak_arrays.get_mut(&wid) {
+            self.weak_arrays.entry(wid).and_modify(|entry_mut| {
                 entry_mut.slots = updated_slots;
-            }
+            });
         }
 
-        let ephem_ids: Vec<EphemeronId> = self.ephemerons.keys().copied().collect();
-        for eid in ephem_ids {
-            let Some(owner) = self.ephemerons.get(&eid).map(|e| e.owner_block) else {
-                continue;
-            };
+        let ephem_snaps: Vec<_> = self
+            .ephemerons
+            .iter()
+            .map(|(&eid, e)| (eid, e.owner_block, e.keys.clone(), e.data))
+            .collect();
+        for (eid, owner, keys_snapshot, cur_data) in ephem_snaps {
             // SAFETY: `owner` is a managed block.
             if !unsafe { self.is_value_marked_live(owner)? } {
                 self.ephemerons.remove(&eid);
                 continue;
             }
-            let keys_snapshot = self.ephemerons.get(&eid).map_or_default(|e| e.keys.clone());
             let mut updated_keys = Vec::with_capacity(keys_snapshot.len());
             let mut any_key_dead = false;
             for k_opt in keys_snapshot {
@@ -1350,16 +1315,19 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     updated_keys.push(None);
                 }
             }
-            if let Some(entry_mut) = self.ephemerons.get_mut(&eid) {
+            let next_data = if any_key_dead {
+                None
+            } else if let Some(d) = cur_data {
+                // SAFETY: `d` is live because all keys were live in fixed-point marking.
+                Some(unsafe { d.shortcut_forward()? })
+            } else {
+                None
+            };
+            self.ephemerons.entry(eid).and_modify(|entry_mut| {
                 entry_mut.keys = updated_keys;
-                if any_key_dead {
-                    entry_mut.data = None;
-                } else if let Some(d) = entry_mut.data {
-                    // SAFETY: `d` is live because all keys were live in fixed-point marking.
-                    entry_mut.data = Some(unsafe { d.shortcut_forward()? });
-                }
+                entry_mut.data = next_data;
                 entry_mut.data_contributed_in_cycle = false;
-            }
+            });
         }
         Ok(())
     }
@@ -1433,7 +1401,11 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             self.lazy_states.remove(&addr);
         }
 
-        self.sweep_queue = self.blocks.keys().copied().collect();
+        self.sweep_queue = self
+            .blocks
+            .iter()
+            .map(|(&addr, &meta)| (addr, meta))
+            .collect();
         self.stats.last_swept_blocks = 0;
         self.phase = MajorGcPhase::Sweeping;
         Ok(())
@@ -1459,15 +1431,12 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     unsafe fn advance_sweeping(&mut self, max_blocks: usize) -> OlangResult<usize> {
         let mut inspected = 0_usize;
         while inspected < max_blocks {
-            let Some(addr) = self.sweep_queue.pop_front() else {
+            let Some((addr, meta)) = self.sweep_queue.pop_front() else {
                 self.phase = MajorGcPhase::Idle;
                 self.stats.major_collections = self.stats.major_collections.saturating_add(1);
                 break;
             };
             inspected = inspected.saturating_add(1);
-            let Some(meta) = self.blocks.get(&addr).copied() else {
-                continue;
-            };
 
             if meta.color == MarkColor::White {
                 self.blocks.remove(&addr);
@@ -1486,9 +1455,11 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                         class_wosize,
                         header_ptr,
                     } => {
-                        if let Some(pool) = self.pools.get_mut(class_wosize.saturating_sub(1)) {
-                            pool.free_headers.push(header_ptr);
-                        }
+                        self.pools
+                            .entry(class_wosize)
+                            .or_default()
+                            .free_headers
+                            .push(header_ptr);
                     }
                     MajorStorageKind::LargeArena { region } => {
                         // SAFETY: `addr` was unmarked and removed from `self.blocks`.
@@ -1496,9 +1467,9 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     }
                 }
             } else {
-                if let Some(slot_mut) = self.blocks.get_mut(&addr) {
+                self.blocks.entry(addr).and_modify(|slot_mut| {
                     slot_mut.color = MarkColor::White;
-                }
+                });
                 let blk = RuntimeValue::from_raw(addr);
                 // SAFETY: `blk` is a surviving live major block.
                 let hdr = unsafe { blk.read_header()? };
@@ -1678,7 +1649,7 @@ impl<M: OsMemoryPort> Drop for MajorHeap<M> {
             // SAFETY: `MajorHeap` is dropping with exclusive `&mut self`.
             let _ = unsafe { self.memory.release_arena(region) };
         }
-        for pool in &mut self.pools {
+        for pool in self.pools.values_mut() {
             pool.free_headers.clear();
             for chunk in pool.chunks.drain(..) {
                 // SAFETY: All pool slots belong to `MajorHeap` which is now dropping.

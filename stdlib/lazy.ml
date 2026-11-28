@@ -59,7 +59,7 @@ let from_val (v : 'a) : 'a t = make_forward_val v
     @param f Mapper function.
     @param x Input lazy suspension.
     @return Deferred ['b t]. *)
-let map (f : 'a -> 'b) (x : 'a t) : 'b t = lazy (f (force x))
+let map (f : 'a -> 'b) (x : 'a t) : 'b t = from_fun (fun () -> f (force x))
 
 (** [map_val f x] applies [f] eagerly when [is_val x] holds, otherwise defers [f (force x)].
     @param f Mapper function.

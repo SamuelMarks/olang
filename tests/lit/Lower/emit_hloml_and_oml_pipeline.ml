@@ -6,7 +6,7 @@
    RUN: %olang_fc1 -emit-llvm-dialect %s | %FileCheck %s --check-prefix=LLVM
 *)
 
-(* HLOML: func.func private @{{.*}}square{{.*}}
+(* HLOML: func.func private @Emit_hloml_and_oml_pipeline__let_fn_0
    HLOML: hloml.int_mul
    OML: !oml.domain_state
    OML: oml.untag_int

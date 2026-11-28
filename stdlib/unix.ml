@@ -30,12 +30,15 @@ type wait_flag =
   | WUNTRACED
 
 (** OS file descriptor (`int` on POSIX). *)
-type file_descr = int
+type file_descr = [ `Unix_file_descr of int ]
+
+(** Zero-cost projection from raw integer descriptor to {!file_descr}. *)
+external fd_of_int : int -> file_descr = "%identity"
 
 (** Standard descriptors (`0`, `1`, `2`). *)
-let stdin : file_descr = 0
-let stdout : file_descr = 1
-let stderr : file_descr = 2
+let stdin : file_descr = fd_of_int 0
+let stdout : file_descr = fd_of_int 1
+let stderr : file_descr = fd_of_int 2
 
 (** Flags passed to [openfile]. *)
 type open_flag =
@@ -46,13 +49,13 @@ type open_flag =
 type file_perm = int
 
 (** Anchor origin for [lseek]. *)
-type seek_command =
+type seek_command = [ `Unix_seek_command of int ] =
   | SEEK_SET
   | SEEK_CUR
   | SEEK_END
 
 (** Classification of filesystem inodes. *)
-type file_kind =
+type file_kind = [ `Unix_file_kind of int ] =
   | S_REG | S_DIR | S_CHR | S_BLK | S_LNK | S_FIFO | S_SOCK
 
 (** Metadata returned by [stat], [lstat], and [fstat]. *)

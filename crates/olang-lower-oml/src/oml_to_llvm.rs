@@ -20,7 +20,10 @@ use olang_mlir::{
 };
 use olang_types::{ocaml_abi::BlockTag, paths::MlirSourcePath};
 
-use crate::{hloml_passes::find_attr, oml_passes::collect_provable_immediates};
+use crate::{
+    hloml_passes::find_attr,
+    oml_passes::{collect_provable_immediates, oml_op_at},
+};
 
 /// Word offset `0` (`0` bytes) of `young_ptr` inside `#[repr(C)] CamlDomainState`.
 pub const DOMAIN_YOUNG_PTR_WORD: i64 = 0;
@@ -184,13 +187,17 @@ struct GcLivenessPlan {
     /// Assigned 0-based `%gc_frame` slot (`0..64`) for each safepoint-crossing `!oml.value` SSA ID.
     root_slots: BTreeMap<u32, u32>,
     /// Live `!oml.value` SSA IDs at entry of each basic block (`block_idx -> set`).
-    live_in: Vec<BTreeSet<u32>>,
+    live_in: BTreeMap<usize, BTreeSet<u32>>,
     /// Exact live `!oml.value` root IDs across `(block_idx, op_idx)` safepoint sites.
     live_across_op: BTreeMap<(usize, usize), BTreeSet<u32>>,
 }
 
 /// Block-level `(use_sets, def_sets, cfg_successors)` extracted prior to backward liveness iteration.
-type BlockUseDefSucc = (Vec<BTreeSet<u32>>, Vec<BTreeSet<u32>>, Vec<Vec<usize>>);
+type BlockUseDefSucc = (
+    BTreeMap<usize, BTreeSet<u32>>,
+    BTreeMap<usize, BTreeSet<u32>>,
+    BTreeMap<usize, Vec<usize>>,
+);
 
 /// Extracts per-block upward-exposed uses, definitions, and CFG successor indices for `fn_spec`.
 ///
@@ -201,10 +208,9 @@ type BlockUseDefSucc = (Vec<BTreeSet<u32>>, Vec<BTreeSet<u32>>, Vec<Vec<usize>>)
 /// # Returns
 /// [`BlockUseDefSucc`] tuple.
 fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> BlockUseDefSucc {
-    let num_blocks = fn_spec.blocks.len();
-    let mut block_use = vec![BTreeSet::new(); num_blocks];
-    let mut block_def = vec![BTreeSet::new(); num_blocks];
-    let mut succs = vec![Vec::new(); num_blocks];
+    let mut block_use = BTreeMap::new();
+    let mut block_def = BTreeMap::new();
+    let mut succs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
         let mut defs = BTreeSet::new();
@@ -212,6 +218,7 @@ fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> 
             defs.insert(a.id);
         }
         let mut uses = BTreeSet::new();
+        let mut s_vec = Vec::new();
         for op in &blk.ops {
             let mut op_uses = BTreeSet::new();
             collect_op_traced_uses(op, immediates, &mut op_uses);
@@ -223,35 +230,22 @@ fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> 
             collect_op_defs(op, &mut defs);
             match op {
                 OpKind::CfBr { dest, .. } => {
-                    if let Ok(d) = usize::try_from(dest.raw())
-                        && let Some(s_vec) = succs.get_mut(b_idx)
-                    {
-                        s_vec.push(d);
-                    }
+                    s_vec.push(usize::try_from(dest.raw()).unwrap_or(0));
                 }
                 OpKind::CfCondBr {
                     true_dest,
                     false_dest,
                     ..
                 } => {
-                    if let Some(s_vec) = succs.get_mut(b_idx) {
-                        if let Ok(td) = usize::try_from(true_dest.raw()) {
-                            s_vec.push(td);
-                        }
-                        if let Ok(fd) = usize::try_from(false_dest.raw()) {
-                            s_vec.push(fd);
-                        }
-                    }
+                    s_vec.push(usize::try_from(true_dest.raw()).unwrap_or(0));
+                    s_vec.push(usize::try_from(false_dest.raw()).unwrap_or(0));
                 }
                 OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
             }
         }
-        if let Some(u_slot) = block_use.get_mut(b_idx) {
-            *u_slot = uses;
-        }
-        if let Some(d_slot) = block_def.get_mut(b_idx) {
-            *d_slot = defs;
-        }
+        block_use.insert(b_idx, uses);
+        block_def.insert(b_idx, defs);
+        succs.insert(b_idx, s_vec);
     }
     (block_use, block_def, succs)
 }
@@ -268,33 +262,31 @@ fn analyze_gc_liveness(fn_spec: &FunctionSpec) -> GcLivenessPlan {
     let num_blocks = fn_spec.blocks.len();
     let (block_use, block_def, succs) = compute_block_use_def(fn_spec, &immediates);
 
-    let mut live_in = vec![BTreeSet::new(); num_blocks];
-    let mut live_out = vec![BTreeSet::new(); num_blocks];
+    let mut live_in: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+    let mut live_out: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
+    for b_idx in 0..num_blocks {
+        live_in.insert(b_idx, BTreeSet::new());
+        live_out.insert(b_idx, BTreeSet::new());
+    }
     loop {
         let mut changed = false;
         for b_idx in (0..num_blocks).rev() {
             let mut new_out = BTreeSet::new();
-            if let Some(s_list) = succs.get(b_idx) {
-                for &s_idx in s_list {
-                    if let Some(s_in) = live_in.get(s_idx) {
-                        new_out.extend(s_in.iter().copied());
-                    }
+            for &s_idx in succs.get(&b_idx).into_iter().flatten() {
+                for &v in live_in.get(&s_idx).into_iter().flatten() {
+                    new_out.insert(v);
                 }
             }
-            let mut new_in = block_use.get(b_idx).cloned().unwrap_or_default();
-            let defs = block_def.get(b_idx);
+            let mut new_in = block_use.get(&b_idx).cloned().unwrap_or_default();
+            let defs = block_def.get(&b_idx);
             for v in &new_out {
                 if defs.is_none_or(|d| !d.contains(v)) {
                     new_in.insert(*v);
                 }
             }
-            if live_out.get(b_idx) != Some(&new_out) || live_in.get(b_idx) != Some(&new_in) {
-                if let Some(lo) = live_out.get_mut(b_idx) {
-                    *lo = new_out;
-                }
-                if let Some(li) = live_in.get_mut(b_idx) {
-                    *li = new_in;
-                }
+            if live_out.get(&b_idx) != Some(&new_out) || live_in.get(&b_idx) != Some(&new_in) {
+                live_out.insert(b_idx, new_out);
+                live_in.insert(b_idx, new_in);
                 changed = true;
             }
         }
@@ -307,7 +299,7 @@ fn analyze_gc_liveness(fn_spec: &FunctionSpec) -> GcLivenessPlan {
     let mut all_spilled_ids: BTreeSet<u32> = BTreeSet::new();
 
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
-        let mut cur_live = live_out.get(b_idx).cloned().unwrap_or_default();
+        let mut cur_live = live_out.get(&b_idx).cloned().unwrap_or_default();
         let mut pending_anchor: BTreeSet<u32> = BTreeSet::new();
 
         for (op_idx, op) in blk.ops.iter().enumerate().rev() {
@@ -452,23 +444,8 @@ impl FnEmitState {
     ///
     /// # Returns
     /// Textual `%name` string.
-    fn use_val(&mut self, val: SsaVal) -> String {
-        if let Some(existing) = self.ssa_names.get(&val.id) {
-            return existing.clone();
-        }
-        let ty = lower_oml_type_to_llvm_str(val.ty);
-        let tmp = self.fresh_val();
-        let line = if ty == "!llvm.ptr" {
-            format!("    {tmp} = llvm.mlir.zero : !llvm.ptr")
-        } else if ty == "f64" {
-            format!("    {tmp} = llvm.mlir.constant(0.000000e+00 : f64) : f64")
-        } else if ty == "i1" {
-            format!("    {tmp} = llvm.mlir.constant(false) : i1")
-        } else {
-            format!("    {tmp} = llvm.mlir.constant(0 : {ty}) : {ty}")
-        };
-        self.lines.push(line);
-        tmp
+    fn use_val(&self, val: SsaVal) -> String {
+        self.ssa_names.get(&val.id).cloned().unwrap_or_default()
     }
 
     /// Binds `ssa_id` to `name`, and if `ssa_id` has an assigned `%gc_frame` root slot, spills `name` immediately.
@@ -508,27 +485,20 @@ impl FnEmitState {
         site_key: (usize, usize),
     ) {
         let mut bitmap: u64 = 0;
-        if let Some(live_ids) = plan.live_across_op.get(&site_key) {
-            for ssa_id in live_ids {
-                if let Some(&slot) = plan.root_slots.get(ssa_id)
-                    && slot < 64
-                {
-                    bitmap |= 1_u64 << slot;
-                    if let (Some(fp_ref), Some(cur_v)) = (
-                        self.gc_frame_ptr.clone(),
-                        self.ssa_names.get(ssa_id).cloned(),
-                    ) {
-                        let sc = self.fresh_val();
-                        let sp = self.fresh_val();
-                        self.lines
-                            .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
-                        self.lines.push(format!(
-                            "    {sp} = llvm.getelementptr {fp_ref}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-                        ));
-                        self.lines
-                            .push(format!("    llvm.store {cur_v}, {sp} : i64, !llvm.ptr"));
-                    }
-                }
+        for ssa_id in plan.live_across_op.get(&site_key).into_iter().flatten() {
+            if let Some(cur_v) = self.ssa_names.get(ssa_id).cloned() {
+                let slot = plan.root_slots.get(ssa_id).copied().unwrap_or(0);
+                bitmap |= 1_u64 << slot;
+                let fp_ref = self.gc_frame_ptr.clone().unwrap_or_default();
+                let sc = self.fresh_val();
+                let sp = self.fresh_val();
+                self.lines
+                    .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
+                self.lines.push(format!(
+                    "    {sp} = llvm.getelementptr {fp_ref}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+                ));
+                self.lines
+                    .push(format!("    llvm.store {cur_v}, {sp} : i64, !llvm.ptr"));
             }
         }
         let site_index = self.next_site_idx;
@@ -550,24 +520,20 @@ impl FnEmitState {
         let Some(fp) = self.gc_frame_ptr.clone() else {
             return;
         };
-        let Some(live_ids) = plan.live_across_op.get(&site_key) else {
-            return;
-        };
-        for &ssa_id in live_ids {
-            if let Some(&slot) = plan.root_slots.get(&ssa_id) {
-                let sc = self.fresh_val();
-                let sp = self.fresh_val();
-                let reloaded = self.fresh_val();
-                self.lines
-                    .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
-                self.lines.push(format!(
-                    "    {sp} = llvm.getelementptr {fp}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-                ));
-                self.lines.push(format!(
-                    "    {reloaded} = llvm.load {sp} : !llvm.ptr -> i64"
-                ));
-                self.ssa_names.insert(ssa_id, reloaded);
-            }
+        for &ssa_id in plan.live_across_op.get(&site_key).into_iter().flatten() {
+            let slot = plan.root_slots.get(&ssa_id).copied().unwrap_or(0);
+            let sc = self.fresh_val();
+            let sp = self.fresh_val();
+            let reloaded = self.fresh_val();
+            self.lines
+                .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
+            self.lines.push(format!(
+                "    {sp} = llvm.getelementptr {fp}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+            ));
+            self.lines.push(format!(
+                "    {reloaded} = llvm.load {sp} : !llvm.ptr -> i64"
+            ));
+            self.ssa_names.insert(ssa_id, reloaded);
         }
     }
 }
@@ -591,21 +557,16 @@ fn check_tail_position(
     if trap_depth > 0 {
         return AttrFlag::Disabled;
     }
-    let Some(next_op) = ops.get(op_idx.saturating_add(1)) else {
-        return AttrFlag::Disabled;
-    };
-    match (call_res, next_op) {
-        (Some(r), OpKind::FuncReturn { operands })
-            if operands.len() == 1 && operands.first().is_some_and(|o| o.id == r.id) =>
-        {
+    match (call_res, ops.get(op_idx.saturating_add(1))) {
+        (Some(r), Some(OpKind::FuncReturn { operands })) if matches!(operands.as_slice(), [o] if o.id == r.id) => {
             AttrFlag::Enabled
         }
-        (None, OpKind::FuncReturn { operands }) if operands.is_empty() => AttrFlag::Enabled,
+        (None, Some(OpKind::FuncReturn { operands })) if operands.is_empty() => AttrFlag::Enabled,
         _ => AttrFlag::Disabled,
     }
 }
 
-/// Formats the ` {tail_kind = #llvm.tail_kind<...>}` attribute suffix for a `llvm.call` instruction.
+/// Formats the ` musttail` / ` tail` prefix modifier for an `llvm.call` instruction.
 ///
 /// Selects `musttail` when `is_tail == AttrFlag::Enabled` and caller/callee parameter & return types
 /// match identically (guaranteeing `O(1)` stack mutual tail recursion), or `tail` otherwise.
@@ -617,7 +578,7 @@ fn check_tail_position(
 /// * `is_tail` - Whether the call is in tail position.
 ///
 /// # Returns
-/// Tail-kind attribute suffix string (empty for non-tail calls).
+/// Tail-call modifier string (`" musttail"`, `" tail"`, or `""` for non-tail calls).
 fn format_tail_attr(
     st: &FnEmitState,
     arg_tys: &[&str],
@@ -628,9 +589,9 @@ fn format_tail_attr(
         return "";
     }
     if st.fn_param_tys.as_slice() == arg_tys && st.fn_ret_ty == ret_ty {
-        " {tail_kind = #llvm.tail_kind<musttail>}"
+        " musttail"
     } else {
-        " {tail_kind = #llvm.tail_kind<tail>}"
+        " tail"
     }
 }
 
@@ -763,82 +724,82 @@ fn emit_generic_llvm_op(
             emit_conversion_cast_llvm(mctx, st, plan, operands, results, attrs);
         }
         "oml.tag_int" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let src_ty = lower_oml_type_to_llvm_str(src.ty);
-                let wide = if src_ty == "i64" {
-                    sv
-                } else {
-                    let ext = st.fresh_val();
-                    st.lines
-                        .push(format!("    {ext} = llvm.zext {sv} : {src_ty} to i64"));
-                    ext
-                };
-                let c1 = st.fresh_val();
-                let shl = st.fresh_val();
-                let tagged = st.fresh_val();
+            let src = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            let sv = st.use_val(src);
+            let src_ty = lower_oml_type_to_llvm_str(src.ty);
+            let wide = if src_ty == "i64" {
+                sv
+            } else {
+                let ext = st.fresh_val();
                 st.lines
-                    .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
-                st.lines
-                    .push(format!("    {shl} = llvm.shl {wide}, {c1} : i64"));
-                st.lines
-                    .push(format!("    {tagged} = llvm.or {shl}, {c1} : i64"));
-                st.define_and_spill_if_rooted(res.id, tagged, plan);
-            }
+                    .push(format!("    {ext} = llvm.zext {sv} : {src_ty} to i64"));
+                ext
+            };
+            let c1 = st.fresh_val();
+            let shl = st.fresh_val();
+            let tagged = st.fresh_val();
+            st.lines
+                .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
+            st.lines
+                .push(format!("    {shl} = llvm.shl {wide}, {c1} : i64"));
+            st.lines
+                .push(format!("    {tagged} = llvm.or {shl}, {c1} : i64"));
+            st.define_and_spill_if_rooted(res.id, tagged, plan);
         }
         "oml.untag_int" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let c1 = st.fresh_val();
-                let ashr = st.fresh_val();
+            let src = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            let sv = st.use_val(src);
+            let c1 = st.fresh_val();
+            let ashr = st.fresh_val();
+            st.lines
+                .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
+            st.lines
+                .push(format!("    {ashr} = llvm.ashr {sv}, {c1} : i64"));
+            let dst_ty = lower_oml_type_to_llvm_str(res.ty);
+            let out_v = if dst_ty == "i64" {
+                ashr
+            } else {
+                let tr = st.fresh_val();
                 st.lines
-                    .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
-                st.lines
-                    .push(format!("    {ashr} = llvm.ashr {sv}, {c1} : i64"));
-                let dst_ty = lower_oml_type_to_llvm_str(res.ty);
-                let out_v = if dst_ty == "i64" {
-                    ashr
-                } else {
-                    let tr = st.fresh_val();
-                    st.lines
-                        .push(format!("    {tr} = llvm.trunc {ashr} : i64 to {dst_ty}"));
-                    tr
-                };
-                st.ssa_names.insert(res.id, out_v);
-            }
+                    .push(format!("    {tr} = llvm.trunc {ashr} : i64 to {dst_ty}"));
+                tr
+            };
+            st.ssa_names.insert(res.id, out_v);
         }
         "oml.is_immediate" | "oml.is_block" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let c1 = st.fresh_val();
-                let c0 = st.fresh_val();
-                let bit = st.fresh_val();
-                let cmp = st.fresh_val();
-                let pred = if op_name == "oml.is_immediate" {
-                    "ne"
-                } else {
-                    "eq"
-                };
+            let src = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            let sv = st.use_val(src);
+            let c1 = st.fresh_val();
+            let c0 = st.fresh_val();
+            let bit = st.fresh_val();
+            let cmp = st.fresh_val();
+            let pred = if op_name == "oml.is_immediate" {
+                "ne"
+            } else {
+                "eq"
+            };
+            st.lines
+                .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
+            st.lines
+                .push(format!("    {c0} = llvm.mlir.constant(0 : i64) : i64"));
+            st.lines
+                .push(format!("    {bit} = llvm.and {sv}, {c1} : i64"));
+            st.lines.push(format!(
+                r#"    {cmp} = llvm.icmp "{pred}" {bit}, {c0} : i64"#
+            ));
+            let dst_ty = lower_oml_type_to_llvm_str(res.ty);
+            let out_v = if dst_ty == "i1" {
+                cmp
+            } else {
+                let ext = st.fresh_val();
                 st.lines
-                    .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
-                st.lines
-                    .push(format!("    {c0} = llvm.mlir.constant(0 : i64) : i64"));
-                st.lines
-                    .push(format!("    {bit} = llvm.and {sv}, {c1} : i64"));
-                st.lines.push(format!(
-                    r#"    {cmp} = llvm.icmp "{pred}" {bit}, {c0} : i64"#
-                ));
-                let dst_ty = lower_oml_type_to_llvm_str(res.ty);
-                let out_v = if dst_ty == "i1" {
-                    cmp
-                } else {
-                    let ext = st.fresh_val();
-                    st.lines
-                        .push(format!("    {ext} = llvm.zext {cmp} : i1 to {dst_ty}"));
-                    ext
-                };
-                st.ssa_names.insert(res.id, out_v);
-            }
+                    .push(format!("    {ext} = llvm.zext {cmp} : i1 to {dst_ty}"));
+                ext
+            };
+            st.ssa_names.insert(res.id, out_v);
         }
         _ => emit_heap_and_barrier_llvm_op(mctx, st, plan, site_key, block_ops, op),
     }
@@ -851,7 +812,7 @@ fn emit_generic_llvm_op(
 /// * `results` - Single result slice.
 /// * `attrs` - Constant attribute slice.
 fn emit_arith_const_llvm(st: &mut FnEmitState, results: &[SsaVal], attrs: &[(String, MlirAttr)]) {
-    let Some(&res) = results.first() else { return };
+    let res = oml_op_at(results, 0);
     let tmp = st.fresh_val();
     match find_attr(attrs, "value") {
         Some(MlirAttr::Flag(AttrFlag::Enabled)) => {
@@ -905,9 +866,8 @@ fn emit_conversion_cast_llvm(
     results: &[SsaVal],
     attrs: &[(String, MlirAttr)],
 ) {
-    let (Some(&src), Some(&res)) = (operands.first(), results.first()) else {
-        return;
-    };
+    let src = oml_op_at(operands, 0);
+    let res = oml_op_at(results, 0);
     if let Some(MlirAttr::Str(sym)) = find_attr(attrs, "sym_name") {
         st.known_c_syms.insert(res.id, sym.clone());
         let ptr_v = st.fresh_val();
@@ -938,7 +898,7 @@ fn emit_conversion_cast_llvm(
         st.lines
             .push(format!("    {p} = llvm.inttoptr {sv} : i64 to !llvm.ptr"));
         p
-    } else if src_ty == "!llvm.ptr" && dst_ty == "i64" {
+    } else if src_ty == "!llvm.ptr" {
         let i = st.fresh_val();
         st.lines
             .push(format!("    {i} = llvm.ptrtoint {sv} : !llvm.ptr to i64"));
@@ -979,75 +939,71 @@ fn emit_heap_and_barrier_llvm_op(
             emit_alloc_small_llvm(mctx, st, plan, site_key, operands, results, attrs);
         }
         "oml.box_float" => {
-            if let (Some(&ds_s), Some(&f_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let ds_v = st.use_val(ds_s);
-                let fv = st.use_val(f_s);
-                let dbl_hdr_word = (1_i64 << 10) | i64::from(BlockTag::Double.to_byte());
-                let bsz = st.fresh_val();
-                let fhdr = st.fresh_val();
-                st.lines
-                    .push(format!("    {bsz} = llvm.mlir.constant(16 : i64) : i64"));
-                st.lines.push(format!(
-                    "    {fhdr} = llvm.mlir.constant({dbl_hdr_word} : i64) : i64"
-                ));
-                let blk_v = emit_inline_bump_alloc(mctx, st, plan, site_key, &ds_v, &bsz, &fhdr);
-                let fptr = st.fresh_val();
-                st.lines.push(format!(
-                    "    {fptr} = llvm.inttoptr {blk_v} : i64 to !llvm.ptr"
-                ));
-                st.lines
-                    .push(format!("    llvm.store {fv}, {fptr} : f64, !llvm.ptr"));
-                st.define_and_spill_if_rooted(res.id, blk_v, plan);
-            }
+            let ds_s = oml_op_at(operands, 0);
+            let f_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            let ds_v = st.use_val(ds_s);
+            let fv = st.use_val(f_s);
+            let dbl_hdr_word = (1_i64 << 10) | i64::from(BlockTag::Double.to_byte());
+            let bsz = st.fresh_val();
+            let fhdr = st.fresh_val();
+            st.lines
+                .push(format!("    {bsz} = llvm.mlir.constant(16 : i64) : i64"));
+            st.lines.push(format!(
+                "    {fhdr} = llvm.mlir.constant({dbl_hdr_word} : i64) : i64"
+            ));
+            let blk_v = emit_inline_bump_alloc(mctx, st, plan, site_key, &ds_v, &bsz, &fhdr);
+            let fptr = st.fresh_val();
+            st.lines.push(format!(
+                "    {fptr} = llvm.inttoptr {blk_v} : i64 to !llvm.ptr"
+            ));
+            st.lines
+                .push(format!("    llvm.store {fv}, {fptr} : f64, !llvm.ptr"));
+            st.define_and_spill_if_rooted(res.id, blk_v, plan);
         }
         "oml.unbox_float" => {
-            if let (Some(&b_s), Some(&res)) = (operands.first(), results.first()) {
-                let bv = st.use_val(b_s);
-                let fptr = st.fresh_val();
-                let fv = st.fresh_val();
-                st.lines.push(format!(
-                    "    {fptr} = llvm.inttoptr {bv} : i64 to !llvm.ptr"
-                ));
-                st.lines
-                    .push(format!("    {fv} = llvm.load {fptr} : !llvm.ptr -> f64"));
-                st.ssa_names.insert(res.id, fv);
-            }
+            let b_s = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            let bv = st.use_val(b_s);
+            let fptr = st.fresh_val();
+            let fv = st.fresh_val();
+            st.lines.push(format!(
+                "    {fptr} = llvm.inttoptr {bv} : i64 to !llvm.ptr"
+            ));
+            st.lines
+                .push(format!("    {fv} = llvm.load {fptr} : !llvm.ptr -> f64"));
+            st.ssa_names.insert(res.id, fv);
         }
         "oml.load_field" => {
-            if let (Some(&b_s), Some(&i_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let fptr = emit_field_gep(st, b_s, i_s);
-                let loaded = st.fresh_val();
-                st.lines.push(format!(
-                    "    {loaded} = llvm.load {fptr} : !llvm.ptr -> i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, loaded, plan);
-            }
+            let b_s = oml_op_at(operands, 0);
+            let i_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            let fptr = emit_field_gep(st, b_s, i_s);
+            let loaded = st.fresh_val();
+            st.lines.push(format!(
+                "    {loaded} = llvm.load {fptr} : !llvm.ptr -> i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, loaded, plan);
         }
         "oml.store_init" => {
-            if let (Some(&b_s), Some(&i_s), Some(&v_s)) =
-                (operands.first(), operands.get(1), operands.get(2))
-            {
-                let fptr = emit_field_gep(st, b_s, i_s);
-                let vv = st.use_val(v_s);
-                st.lines
-                    .push(format!("    llvm.store {vv}, {fptr} : i64, !llvm.ptr"));
-            }
+            let b_s = oml_op_at(operands, 0);
+            let i_s = oml_op_at(operands, 1);
+            let v_s = oml_op_at(operands, 2);
+            let fptr = emit_field_gep(st, b_s, i_s);
+            let vv = st.use_val(v_s);
+            st.lines
+                .push(format!("    llvm.store {vv}, {fptr} : i64, !llvm.ptr"));
         }
         "oml.caml_modify" => {
-            if let (Some(&b_s), Some(&i_s), Some(&v_s)) =
-                (operands.get(1), operands.get(2), operands.get(3))
-            {
-                mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
-                let fptr = emit_field_gep(st, b_s, i_s);
-                let vv = st.use_val(v_s);
-                st.lines.push(format!(
-                    "    llvm.call @caml_modify({fptr}, {vv}) : (!llvm.ptr, i64) -> ()"
-                ));
-            }
+            let b_s = oml_op_at(operands, 1);
+            let i_s = oml_op_at(operands, 2);
+            let v_s = oml_op_at(operands, 3);
+            mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
+            let fptr = emit_field_gep(st, b_s, i_s);
+            let vv = st.use_val(v_s);
+            st.lines.push(format!(
+                "    llvm.call @caml_modify({fptr}, {vv}) : (!llvm.ptr, i64) -> ()"
+            ));
         }
         "oml.poll_safepoint" => {
             emit_poll_safepoint_llvm(mctx, st, plan, site_key, operands);
@@ -1071,9 +1027,7 @@ fn emit_poll_safepoint_llvm(
     site_key: (usize, usize),
     operands: &[SsaVal],
 ) {
-    let Some(&ds_s) = operands.first() else {
-        return;
-    };
+    let ds_s = oml_op_at(operands, 0);
     mctx.require_rt_fn("olang_rt_call_gc", &["!llvm.ptr", "i64"], None);
     let ds_v = st.use_val(ds_s);
     let yp = st.fresh_val();
@@ -1126,38 +1080,45 @@ fn emit_header_llvm_op(
     results: &[SsaVal],
 ) {
     if op_name == "oml.make_header" {
-        if let (Some(&wo_s), Some(&tag_s), Some(&res)) =
-            (operands.first(), operands.get(1), results.first())
+        let wo_s = oml_op_at(operands, 0);
+        let tag_s = oml_op_at(operands, 1);
+        let res = oml_op_at(results, 0);
+        if let (Some(&wo_k), Some(&tag_k)) =
+            (st.const_i64.get(&wo_s.id), st.const_i64.get(&tag_s.id))
         {
-            if let (Some(&wo_k), Some(&tag_k)) =
-                (st.const_i64.get(&wo_s.id), st.const_i64.get(&tag_s.id))
-            {
-                st.static_headers.insert(res.id, (wo_k, tag_k));
-            }
-            let wo_v = st.use_val(wo_s);
-            let tag_v = st.use_val(tag_s);
-            let c10 = st.fresh_val();
-            let cff = st.fresh_val();
-            let hi = st.fresh_val();
-            let lo = st.fresh_val();
-            let hdr = st.fresh_val();
-            st.lines
-                .push(format!("    {c10} = llvm.mlir.constant(10 : i64) : i64"));
-            st.lines
-                .push(format!("    {cff} = llvm.mlir.constant(255 : i64) : i64"));
-            st.lines
-                .push(format!("    {hi} = llvm.shl {wo_v}, {c10} : i64"));
-            st.lines
-                .push(format!("    {lo} = llvm.and {tag_v}, {cff} : i64"));
-            st.lines
-                .push(format!("    {hdr} = llvm.or {hi}, {lo} : i64"));
-            st.ssa_names.insert(res.id, hdr);
+            st.static_headers.insert(res.id, (wo_k, tag_k));
         }
+        let wo_v = st.use_val(wo_s);
+        let tag_raw = st.use_val(tag_s);
+        let tag_ty = lower_oml_type_to_llvm_str(tag_s.ty);
+        let tag_v = if tag_ty == "i64" {
+            tag_raw
+        } else {
+            let z = st.fresh_val();
+            st.lines
+                .push(format!("    {z} = llvm.zext {tag_raw} : {tag_ty} to i64"));
+            z
+        };
+        let c10 = st.fresh_val();
+        let cff = st.fresh_val();
+        let hi = st.fresh_val();
+        let lo = st.fresh_val();
+        let hdr = st.fresh_val();
+        st.lines
+            .push(format!("    {c10} = llvm.mlir.constant(10 : i64) : i64"));
+        st.lines
+            .push(format!("    {cff} = llvm.mlir.constant(255 : i64) : i64"));
+        st.lines
+            .push(format!("    {hi} = llvm.shl {wo_v}, {c10} : i64"));
+        st.lines
+            .push(format!("    {lo} = llvm.and {tag_v}, {cff} : i64"));
+        st.lines
+            .push(format!("    {hdr} = llvm.or {hi}, {lo} : i64"));
+        st.ssa_names.insert(res.id, hdr);
         return;
     }
-    let (Some(&blk_s), Some(&res)) = (operands.first(), results.first()) else {
-        return;
-    };
+    let blk_s = oml_op_at(operands, 0);
+    let res = oml_op_at(results, 0);
     let bv = st.use_val(blk_s);
     let c8 = st.fresh_val();
     let haddr = st.fresh_val();
@@ -1221,62 +1182,60 @@ fn emit_alloc_small_llvm(
     results: &[SsaVal],
     attrs: &[(String, MlirAttr)],
 ) {
-    let (Some(&ds_s), Some(&hdr_s), Some(&res)) =
-        (operands.first(), operands.get(1), results.first())
-    else {
-        return;
-    };
+    let ds_s = oml_op_at(operands, 0);
+    let hdr_s = oml_op_at(operands, 1);
+    let res = oml_op_at(results, 0);
     let ds_v = st.use_val(ds_s);
     let hdr_v = st.use_val(hdr_s);
-    let (byte_sz_v, first_hdr_v) = if let Some(MlirAttr::DenseI64Array(pairs)) =
-        find_attr(attrs, "coalesced_headers")
-        && let (Some(&w0), Some(&t0)) = (pairs.first(), pairs.get(1))
-    {
-        let mut total_words: i64 = 0;
-        let mut idx = 0;
-        while let Some(&wi) = pairs.get(idx) {
-            total_words = total_words.saturating_add(wi).saturating_add(1);
-            idx = idx.saturating_add(2);
-        }
-        let total_bytes = total_words.saturating_mul(8);
-        let first_packed = (w0 << 10) | (t0 & 0xFF);
-        let bsz = st.fresh_val();
-        let fhdr = st.fresh_val();
-        st.lines.push(format!(
-            "    {bsz} = llvm.mlir.constant({total_bytes} : i64) : i64"
-        ));
-        st.lines.push(format!(
-            "    {fhdr} = llvm.mlir.constant({first_packed} : i64) : i64"
-        ));
-        (bsz, fhdr)
-    } else if let Some(&(wo_k, _tag_k)) = st.static_headers.get(&hdr_s.id) {
-        let bytes = wo_k.saturating_add(1).saturating_mul(8);
-        let bsz = st.fresh_val();
-        st.lines.push(format!(
-            "    {bsz} = llvm.mlir.constant({bytes} : i64) : i64"
-        ));
-        (bsz, hdr_v)
-    } else {
-        let c10 = st.fresh_val();
-        let c1 = st.fresh_val();
-        let c3 = st.fresh_val();
-        let wo = st.fresh_val();
-        let words = st.fresh_val();
-        let bsz = st.fresh_val();
-        st.lines
-            .push(format!("    {c10} = llvm.mlir.constant(10 : i64) : i64"));
-        st.lines
-            .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
-        st.lines
-            .push(format!("    {c3} = llvm.mlir.constant(3 : i64) : i64"));
-        st.lines
-            .push(format!("    {wo} = llvm.lshr {hdr_v}, {c10} : i64"));
-        st.lines
-            .push(format!("    {words} = llvm.add {wo}, {c1} : i64"));
-        st.lines
-            .push(format!("    {bsz} = llvm.shl {words}, {c3} : i64"));
-        (bsz, hdr_v)
-    };
+    let (byte_sz_v, first_hdr_v) =
+        if let Some(MlirAttr::DenseI64Array(pairs)) = find_attr(attrs, "coalesced_headers") {
+            let w0 = pairs.first().copied().unwrap_or(0);
+            let t0 = pairs.get(1).copied().unwrap_or(0);
+            let mut total_words: i64 = 0;
+            let mut idx = 0;
+            while let Some(&wi) = pairs.get(idx) {
+                total_words = total_words.saturating_add(wi).saturating_add(1);
+                idx = idx.saturating_add(2);
+            }
+            let total_bytes = total_words.saturating_mul(8);
+            let first_packed = (w0 << 10) | (t0 & 0xFF);
+            let bsz = st.fresh_val();
+            let fhdr = st.fresh_val();
+            st.lines.push(format!(
+                "    {bsz} = llvm.mlir.constant({total_bytes} : i64) : i64"
+            ));
+            st.lines.push(format!(
+                "    {fhdr} = llvm.mlir.constant({first_packed} : i64) : i64"
+            ));
+            (bsz, fhdr)
+        } else if let Some(&(wo_k, _tag_k)) = st.static_headers.get(&hdr_s.id) {
+            let bytes = wo_k.saturating_add(1).saturating_mul(8);
+            let bsz = st.fresh_val();
+            st.lines.push(format!(
+                "    {bsz} = llvm.mlir.constant({bytes} : i64) : i64"
+            ));
+            (bsz, hdr_v)
+        } else {
+            let c10 = st.fresh_val();
+            let c1 = st.fresh_val();
+            let c3 = st.fresh_val();
+            let wo = st.fresh_val();
+            let words = st.fresh_val();
+            let bsz = st.fresh_val();
+            st.lines
+                .push(format!("    {c10} = llvm.mlir.constant(10 : i64) : i64"));
+            st.lines
+                .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
+            st.lines
+                .push(format!("    {c3} = llvm.mlir.constant(3 : i64) : i64"));
+            st.lines
+                .push(format!("    {wo} = llvm.lshr {hdr_v}, {c10} : i64"));
+            st.lines
+                .push(format!("    {words} = llvm.add {wo}, {c1} : i64"));
+            st.lines
+                .push(format!("    {bsz} = llvm.shl {words}, {c3} : i64"));
+            (bsz, hdr_v)
+        };
     let blk_v = emit_inline_bump_alloc(mctx, st, plan, site_key, &ds_v, &byte_sz_v, &first_hdr_v);
     st.define_and_spill_if_rooted(res.id, blk_v, plan);
 }
@@ -1334,99 +1293,93 @@ fn emit_runtime_and_atomic_llvm_op(
 
     match op_name {
         "oml.alloc_shr" | "oml.alloc_double_array" => {
-            if let (Some(&ds_s), Some(&arg_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let rt_sym = if op_name == "oml.alloc_shr" {
-                    "olang_rt_alloc_shr"
-                } else {
-                    "olang_rt_alloc_double_array"
-                };
-                mctx.require_rt_fn(rt_sym, &["!llvm.ptr", "i64"], Some("i64"));
-                let ds_v = st.use_val(ds_s);
-                let arg_v = st.use_val(arg_s);
-                st.pre_safepoint(mctx, plan, site_key);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @{rt_sym}({ds_v}, {arg_v}) : (!llvm.ptr, i64) -> i64"
-                ));
-                st.post_safepoint(plan, site_key);
-                st.define_and_spill_if_rooted(res.id, out, plan);
-            }
+            let ds_s = oml_op_at(operands, 0);
+            let arg_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            let rt_sym = if op_name == "oml.alloc_shr" {
+                "olang_rt_alloc_shr"
+            } else {
+                "olang_rt_alloc_double_array"
+            };
+            mctx.require_rt_fn(rt_sym, &["!llvm.ptr", "i64"], Some("i64"));
+            let ds_v = st.use_val(ds_s);
+            let arg_v = st.use_val(arg_s);
+            st.pre_safepoint(mctx, plan, site_key);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @{rt_sym}({ds_v}, {arg_v}) : (!llvm.ptr, i64) -> i64"
+            ));
+            st.post_safepoint(plan, site_key);
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         "oml.alloc_closure" => {
             emit_alloc_closure_llvm(mctx, st, plan, site_key, operands, results);
         }
         "oml.infix_offset" => {
-            if let (Some(&base_s), Some(&off_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let fptr = emit_field_gep(st, base_s, off_s);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.ptrtoint {fptr} : !llvm.ptr to i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, out, plan);
-            }
+            let base_s = oml_op_at(operands, 0);
+            let off_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            let fptr = emit_field_gep(st, base_s, off_s);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.ptrtoint {fptr} : !llvm.ptr to i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         "oml.apply_closure" => {
             emit_apply_closure_llvm(mctx, st, plan, site_key, block_ops, operands, results);
         }
         "oml.direct_call" => {
-            if let Some(&res) = results.first() {
-                let callee = match find_attr(attrs, "callee") {
-                    Some(MlirAttr::SymRef(s)) => s.clone(),
-                    _ => String::from("olang_direct_callee"),
-                };
-                let mut arg_tys = Vec::with_capacity(operands.len());
-                let mut arg_names = Vec::with_capacity(operands.len());
-                for &op_s in operands {
-                    arg_tys.push(lower_oml_type_to_llvm_str(op_s.ty));
-                    arg_names.push(st.use_val(op_s));
-                }
-                let ret_ty = lower_oml_type_to_llvm_str(res.ty);
-                mctx.require_rt_fn(&callee, &arg_tys, Some(ret_ty));
-                let is_tail =
-                    check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
-                if is_tail == AttrFlag::Disabled {
-                    st.pre_safepoint(mctx, plan, site_key);
-                }
-                let tail_s = format_tail_attr(st, &arg_tys, Some(ret_ty), is_tail);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @{callee}({}){tail_s} : ({}) -> {ret_ty}",
-                    arg_names.join(", "),
-                    arg_tys.join(", ")
-                ));
-                if is_tail == AttrFlag::Disabled {
-                    st.post_safepoint(plan, site_key);
-                    st.define_and_spill_if_rooted(res.id, out, plan);
-                } else {
-                    st.ssa_names.insert(res.id, out);
-                }
+            let res = oml_op_at(results, 0);
+            let callee = match find_attr(attrs, "callee") {
+                Some(MlirAttr::SymRef(s)) => s.clone(),
+                _ => String::from("olang_direct_callee"),
+            };
+            let mut arg_tys = Vec::with_capacity(operands.len());
+            let mut arg_names = Vec::with_capacity(operands.len());
+            for &op_s in operands {
+                arg_tys.push(lower_oml_type_to_llvm_str(op_s.ty));
+                arg_names.push(st.use_val(op_s));
+            }
+            let ret_ty = lower_oml_type_to_llvm_str(res.ty);
+            mctx.require_rt_fn(&callee, &arg_tys, Some(ret_ty));
+            let is_tail =
+                check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
+            if is_tail == AttrFlag::Disabled {
+                st.pre_safepoint(mctx, plan, site_key);
+            }
+            let tail_s = format_tail_attr(st, &arg_tys, Some(ret_ty), is_tail);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call{tail_s} @{callee}({}) : ({}) -> {ret_ty}",
+                arg_names.join(", "),
+                arg_tys.join(", ")
+            ));
+            if is_tail == AttrFlag::Disabled {
+                st.post_safepoint(plan, site_key);
+                st.define_and_spill_if_rooted(res.id, out, plan);
+            } else {
+                st.ssa_names.insert(res.id, out);
             }
         }
         "oml.lookup_method_cached" => {
-            if let (Some(&r_s), Some(&h_s), Some(&c_s), Some(&res)) = (
-                operands.first(),
-                operands.get(1),
-                operands.get(2),
-                results.first(),
-            ) {
-                mctx.require_rt_fn(
-                    "olang_rt_lookup_method",
-                    &["i64", "i64", "i64"],
-                    Some("i64"),
-                );
-                let rv = st.use_val(r_s);
-                let hv = st.use_val(h_s);
-                let cv = st.use_val(c_s);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @olang_rt_lookup_method({rv}, {hv}, {cv}) : (i64, i64, i64) -> i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, out, plan);
-            }
+            let r_s = oml_op_at(operands, 0);
+            let h_s = oml_op_at(operands, 1);
+            let c_s = oml_op_at(operands, 2);
+            let res = oml_op_at(results, 0);
+            mctx.require_rt_fn(
+                "olang_rt_lookup_method",
+                &["i64", "i64", "i64"],
+                Some("i64"),
+            );
+            let rv = st.use_val(r_s);
+            let hv = st.use_val(h_s);
+            let cv = st.use_val(c_s);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @olang_rt_lookup_method({rv}, {hv}, {cv}) : (i64, i64, i64) -> i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         _ => emit_fibers_and_atomics_llvm_op(mctx, st, plan, site_key, op),
     }
@@ -1449,15 +1402,11 @@ fn emit_alloc_closure_llvm(
     operands: &[SsaVal],
     results: &[SsaVal],
 ) {
-    let (Some(&ds_s), Some(&hdr_s), Some(&code_s), Some(&ar_s), Some(&res)) = (
-        operands.first(),
-        operands.get(1),
-        operands.get(2),
-        operands.get(3),
-        results.first(),
-    ) else {
-        return;
-    };
+    let ds_s = oml_op_at(operands, 0);
+    let hdr_s = oml_op_at(operands, 1);
+    let code_s = oml_op_at(operands, 2);
+    let ar_s = oml_op_at(operands, 3);
+    let res = oml_op_at(results, 0);
     let env_ops = operands.get(4..).unwrap_or_default();
     let ds_v = st.use_val(ds_s);
     let hdr_v = st.use_val(hdr_s);
@@ -1525,18 +1474,15 @@ fn emit_apply_closure_llvm(
     operands: &[SsaVal],
     results: &[SsaVal],
 ) {
-    let (Some(&ds_s), Some(&cl_s), Some(&res)) =
-        (operands.first(), operands.get(1), results.first())
-    else {
-        return;
-    };
+    let ds_s = oml_op_at(operands, 0);
+    let cl_s = oml_op_at(operands, 1);
+    let res = oml_op_at(results, 0);
     let call_args = operands.get(2..).unwrap_or_default();
     let is_tail = check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
     let ds_v = st.use_val(ds_s);
     let cl_v = st.use_val(cl_s);
-    if call_args.len() == 1
-        && let Some(&a0) = call_args.first()
-    {
+    if call_args.len() == 1 {
+        let a0 = oml_op_at(call_args, 0);
         mctx.require_rt_fn("olang_rt_apply1", &["!llvm.ptr", "i64", "i64"], Some("i64"));
         let a0_v = st.use_val(a0);
         if is_tail == AttrFlag::Disabled {
@@ -1545,7 +1491,7 @@ fn emit_apply_closure_llvm(
         let tail_s = format_tail_attr(st, &["!llvm.ptr", "i64", "i64"], Some("i64"), is_tail);
         let out = st.fresh_val();
         st.lines.push(format!(
-            "    {out} = llvm.call @olang_rt_apply1({ds_v}, {cl_v}, {a0_v}){tail_s} : (!llvm.ptr, i64, i64) -> i64"
+            "    {out} = llvm.call{tail_s} @olang_rt_apply1({ds_v}, {cl_v}, {a0_v}) : (!llvm.ptr, i64, i64) -> i64"
         ));
         if is_tail == AttrFlag::Disabled {
             st.post_safepoint(plan, site_key);
@@ -1613,74 +1559,67 @@ fn emit_fibers_and_atomics_llvm_op(
     let (op_name, operands, results, _attrs) = op;
     match op_name {
         "oml.alloc_fiber" => {
-            if let (Some(&rc_s), Some(&ec_s), Some(&efc_s), Some(&res)) = (
-                operands.first(),
-                operands.get(1),
-                operands.get(2),
-                results.first(),
-            ) {
-                mctx.require_rt_fn(
-                    "olang_rt_alloc_stack",
-                    &["i64", "i64", "i64"],
-                    Some("!llvm.ptr"),
-                );
-                let ret_handler = st.use_val(rc_s);
-                let exn_handler = st.use_val(ec_s);
-                let eff_handler = st.use_val(efc_s);
-                st.pre_safepoint(mctx, plan, site_key);
-                let fib = st.fresh_val();
-                st.lines.push(format!(
-                    "    {fib} = llvm.call @olang_rt_alloc_stack({ret_handler}, {exn_handler}, {eff_handler}) : (i64, i64, i64) -> !llvm.ptr"
-                ));
-                st.post_safepoint(plan, site_key);
-                st.ssa_names.insert(res.id, fib);
-            }
+            let retc_op = oml_op_at(operands, 0);
+            let exnc_op = oml_op_at(operands, 1);
+            let effc_op = oml_op_at(operands, 2);
+            let res = oml_op_at(results, 0);
+            mctx.require_rt_fn(
+                "olang_rt_alloc_stack",
+                &["i64", "i64", "i64"],
+                Some("!llvm.ptr"),
+            );
+            let ret_handler = st.use_val(retc_op);
+            let exn_handler = st.use_val(exnc_op);
+            let eff_handler = st.use_val(effc_op);
+            st.pre_safepoint(mctx, plan, site_key);
+            let fib = st.fresh_val();
+            st.lines.push(format!(
+                "    {fib} = llvm.call @olang_rt_alloc_stack({ret_handler}, {exn_handler}, {eff_handler}) : (i64, i64, i64) -> !llvm.ptr"
+            ));
+            st.post_safepoint(plan, site_key);
+            st.ssa_names.insert(res.id, fib);
         }
         "oml.runstack" | "oml.resume_fiber" => {
-            if let (Some(&f_s), Some(&fn_s), Some(&a_s), Some(&res)) = (
-                operands.first(),
-                operands.get(1),
-                operands.get(2),
-                results.first(),
-            ) {
-                let rt_sym = if op_name == "oml.runstack" {
-                    "olang_rt_runstack"
-                } else {
-                    "olang_rt_resume"
-                };
-                mctx.require_rt_fn(rt_sym, &["!llvm.ptr", "i64", "i64"], Some("i64"));
-                let fv = st.use_val(f_s);
-                let fnv = st.use_val(fn_s);
-                let av = st.use_val(a_s);
-                st.pre_safepoint(mctx, plan, site_key);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @{rt_sym}({fv}, {fnv}, {av}) : (!llvm.ptr, i64, i64) -> i64"
-                ));
-                st.post_safepoint(plan, site_key);
-                st.define_and_spill_if_rooted(res.id, out, plan);
-            }
+            let fiber_op = oml_op_at(operands, 0);
+            let callee_op = oml_op_at(operands, 1);
+            let arg_op = oml_op_at(operands, 2);
+            let res = oml_op_at(results, 0);
+            let rt_sym = if op_name == "oml.runstack" {
+                "olang_rt_runstack"
+            } else {
+                "olang_rt_resume"
+            };
+            mctx.require_rt_fn(rt_sym, &["!llvm.ptr", "i64", "i64"], Some("i64"));
+            let fv = st.use_val(fiber_op);
+            let fnv = st.use_val(callee_op);
+            let av = st.use_val(arg_op);
+            st.pre_safepoint(mctx, plan, site_key);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @{rt_sym}({fv}, {fnv}, {av}) : (!llvm.ptr, i64, i64) -> i64"
+            ));
+            st.post_safepoint(plan, site_key);
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         "oml.perform_switch" | "oml.discontinue_fiber" | "oml.reperform_unhandled" => {
-            if let (Some(&p0_s), Some(&p1_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let rt_sym = match op_name {
-                    "oml.perform_switch" => "olang_rt_perform",
-                    "oml.discontinue_fiber" => "olang_rt_discontinue",
-                    _ => "olang_rt_reperform",
-                };
-                mctx.require_rt_fn(rt_sym, &["!llvm.ptr", "i64"], Some("i64"));
-                let p0v = st.use_val(p0_s);
-                let p1v = st.use_val(p1_s);
-                st.pre_safepoint(mctx, plan, site_key);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @{rt_sym}({p0v}, {p1v}) : (!llvm.ptr, i64) -> i64"
-                ));
-                st.post_safepoint(plan, site_key);
-                st.define_and_spill_if_rooted(res.id, out, plan);
-            }
+            let p0_s = oml_op_at(operands, 0);
+            let p1_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            let rt_sym = match op_name {
+                "oml.perform_switch" => "olang_rt_perform",
+                "oml.discontinue_fiber" => "olang_rt_discontinue",
+                _ => "olang_rt_reperform",
+            };
+            mctx.require_rt_fn(rt_sym, &["!llvm.ptr", "i64"], Some("i64"));
+            let p0v = st.use_val(p0_s);
+            let p1v = st.use_val(p1_s);
+            st.pre_safepoint(mctx, plan, site_key);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @{rt_sym}({p0v}, {p1v}) : (!llvm.ptr, i64) -> i64"
+            ));
+            st.post_safepoint(plan, site_key);
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         _ => emit_atomics_llvm_op(mctx, st, plan, site_key, op),
     }
@@ -1705,76 +1644,71 @@ fn emit_atomics_llvm_op(
     match op_name {
         // Standalone `Atomic.t` + OCaml 5.4/5.5.2 `[@atomic]` interior field ops (Bugfix #1 acquire load!).
         "oml.atomic_load_acq" => {
-            if let (Some(&cell_s), Some(&res)) = (operands.first(), results.first()) {
-                let cv = st.use_val(cell_s);
-                let ptr = st.fresh_val();
-                let loaded = st.fresh_val();
-                st.lines
-                    .push(format!("    {ptr} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
-                st.lines.push(format!(
-                    "    {loaded} = llvm.load {ptr} atomic acquire {{alignment = 8 : i64}} : !llvm.ptr -> i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, loaded, plan);
-            }
+            let cell_s = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            let cv = st.use_val(cell_s);
+            let ptr = st.fresh_val();
+            let loaded = st.fresh_val();
+            st.lines
+                .push(format!("    {ptr} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
+            st.lines.push(format!(
+                "    {loaded} = llvm.load {ptr} atomic acquire {{alignment = 8 : i64}} : !llvm.ptr -> i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, loaded, plan);
         }
         "oml.atomic_field_load_acq" => {
-            if let (Some(&b_s), Some(&i_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let fptr = emit_field_gep(st, b_s, i_s);
-                let loaded = st.fresh_val();
-                st.lines.push(format!(
-                    "    {loaded} = llvm.load {fptr} atomic acquire {{alignment = 8 : i64}} : !llvm.ptr -> i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, loaded, plan);
-            }
+            let b_s = oml_op_at(operands, 0);
+            let i_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            let fptr = emit_field_gep(st, b_s, i_s);
+            let loaded = st.fresh_val();
+            st.lines.push(format!(
+                "    {loaded} = llvm.load {fptr} atomic acquire {{alignment = 8 : i64}} : !llvm.ptr -> i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, loaded, plan);
         }
         "oml.atomic_store_rel" => {
-            if let (Some(&cell_s), Some(&des_s)) = (operands.get(1), operands.get(2)) {
-                mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
-                let cv = st.use_val(cell_s);
-                let dv = st.use_val(des_s);
-                let ptr = st.fresh_val();
-                st.lines
-                    .push(format!("    {ptr} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
-                st.lines.push(format!(
-                    "    llvm.call @caml_modify({ptr}, {dv}) : (!llvm.ptr, i64) -> ()"
-                ));
-                st.lines.push(format!(
-                    "    llvm.store {dv}, {ptr} atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr"
-                ));
-            }
+            let cell_s = oml_op_at(operands, 1);
+            let des_s = oml_op_at(operands, 2);
+            mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
+            let cv = st.use_val(cell_s);
+            let dv = st.use_val(des_s);
+            let ptr = st.fresh_val();
+            st.lines
+                .push(format!("    {ptr} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
+            st.lines.push(format!(
+                "    llvm.call @caml_modify({ptr}, {dv}) : (!llvm.ptr, i64) -> ()"
+            ));
+            st.lines.push(format!(
+                "    llvm.store {dv}, {ptr} atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr"
+            ));
         }
         "oml.atomic_field_store_rel" => {
-            if let (Some(&b_s), Some(&i_s), Some(&des_s)) =
-                (operands.get(1), operands.get(2), operands.get(3))
-            {
-                mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
-                let fptr = emit_field_gep(st, b_s, i_s);
-                let dv = st.use_val(des_s);
-                st.lines.push(format!(
-                    "    llvm.call @caml_modify({fptr}, {dv}) : (!llvm.ptr, i64) -> ()"
-                ));
-                st.lines.push(format!(
-                    "    llvm.store {dv}, {fptr} atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr"
-                ));
-            }
+            let b_s = oml_op_at(operands, 1);
+            let i_s = oml_op_at(operands, 2);
+            let des_s = oml_op_at(operands, 3);
+            mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
+            let fptr = emit_field_gep(st, b_s, i_s);
+            let dv = st.use_val(des_s);
+            st.lines.push(format!(
+                "    llvm.call @caml_modify({fptr}, {dv}) : (!llvm.ptr, i64) -> ()"
+            ));
+            st.lines.push(format!(
+                "    llvm.store {dv}, {fptr} atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr"
+            ));
         }
         "oml.atomic_field_xchg_seqcst" => {
-            if let (Some(&b_s), Some(&i_s), Some(&des_s), Some(&res)) = (
-                operands.get(1),
-                operands.get(2),
-                operands.get(3),
-                results.first(),
-            ) {
-                let fptr = emit_field_gep(st, b_s, i_s);
-                let dv = st.use_val(des_s);
-                let prev = st.fresh_val();
-                st.lines.push(format!(
-                    "    {prev} = llvm.atomicrmw xchg {fptr}, {dv} seq_cst : !llvm.ptr, i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, prev, plan);
-            }
+            let b_s = oml_op_at(operands, 1);
+            let i_s = oml_op_at(operands, 2);
+            let des_s = oml_op_at(operands, 3);
+            let res = oml_op_at(results, 0);
+            let fptr = emit_field_gep(st, b_s, i_s);
+            let dv = st.use_val(des_s);
+            let prev = st.fresh_val();
+            st.lines.push(format!(
+                "    {prev} = llvm.atomicrmw xchg {fptr}, {dv} seq_cst : !llvm.ptr, i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, prev, plan);
         }
         "oml.atomic_cas_seqcst" | "oml.atomic_field_cas_seqcst" => {
             emit_atomic_cas_llvm(st, op_name, operands, results);
@@ -1799,23 +1733,21 @@ fn emit_atomic_cas_llvm(
     operands: &[SsaVal],
     results: &[SsaVal],
 ) {
-    let Some(&res) = results.first() else {
-        return;
-    };
+    let res = oml_op_at(results, 0);
     let (ptr_v, exp_s, des_s) = if op_name == "oml.atomic_cas_seqcst" {
-        let Some(&c_s) = operands.get(1) else { return };
-        let Some(&e_s) = operands.get(2) else { return };
-        let Some(&d_s) = operands.get(3) else { return };
+        let c_s = oml_op_at(operands, 1);
+        let e_s = oml_op_at(operands, 2);
+        let d_s = oml_op_at(operands, 3);
         let cv = st.use_val(c_s);
         let p = st.fresh_val();
         st.lines
             .push(format!("    {p} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
         (p, e_s, d_s)
     } else {
-        let Some(&b_s) = operands.get(1) else { return };
-        let Some(&i_s) = operands.get(2) else { return };
-        let Some(&e_s) = operands.get(3) else { return };
-        let Some(&d_s) = operands.get(4) else { return };
+        let b_s = oml_op_at(operands, 1);
+        let i_s = oml_op_at(operands, 2);
+        let e_s = oml_op_at(operands, 3);
+        let d_s = oml_op_at(operands, 4);
         (emit_field_gep(st, b_s, i_s), e_s, d_s)
     };
     let ev = st.use_val(exp_s);
@@ -1855,21 +1787,19 @@ fn emit_atomic_faa_llvm(
     operands: &[SsaVal],
     results: &[SsaVal],
 ) {
-    let Some(&res) = results.first() else {
-        return;
-    };
+    let res = oml_op_at(results, 0);
     let (ptr_v, delta_s) = if op_name == "oml.atomic_faa_seqcst" {
-        let Some(&c_s) = operands.first() else { return };
-        let Some(&d_s) = operands.get(1) else { return };
+        let c_s = oml_op_at(operands, 0);
+        let d_s = oml_op_at(operands, 1);
         let cv = st.use_val(c_s);
         let p = st.fresh_val();
         st.lines
             .push(format!("    {p} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
         (p, d_s)
     } else {
-        let Some(&b_s) = operands.first() else { return };
-        let Some(&i_s) = operands.get(1) else { return };
-        let Some(&d_s) = operands.get(2) else { return };
+        let b_s = oml_op_at(operands, 0);
+        let i_s = oml_op_at(operands, 1);
+        let d_s = oml_op_at(operands, 2);
         (emit_field_gep(st, b_s, i_s), d_s)
     };
     let dv = st.use_val(delta_s);
@@ -1906,80 +1836,79 @@ fn emit_ffi_exn_and_scalar_llvm_op(
 
     match op_name {
         "oml.c_call_noalloc" => {
-            if let (Some(&c_s), Some(&res)) = (operands.first(), results.first()) {
-                let args = operands.get(1..).unwrap_or_default();
-                let mut arg_tys = Vec::with_capacity(args.len());
-                let mut arg_names = Vec::with_capacity(args.len());
-                for &a_s in args {
-                    arg_tys.push(lower_oml_type_to_llvm_str(a_s.ty));
-                    arg_names.push(st.use_val(a_s));
-                }
-                let ret_ty = lower_oml_type_to_llvm_str(res.ty);
-                let out = st.fresh_val();
-                if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned() {
-                    mctx.require_rt_fn(&sym, &arg_tys, Some(ret_ty));
-                    st.lines.push(format!(
-                        "    {out} = llvm.call @{sym}({}) : ({}) -> {ret_ty}",
-                        arg_names.join(", "),
-                        arg_tys.join(", ")
-                    ));
-                } else {
-                    let fn_ptr = st.use_val(c_s);
-                    st.lines.push(format!(
-                        "    {out} = llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> {ret_ty}",
-                        arg_names.join(", "),
-                        arg_tys.join(", ")
-                    ));
-                }
-                st.define_and_spill_if_rooted(res.id, out, plan);
+            let c_s = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            let args = operands.get(1..).unwrap_or_default();
+            let mut arg_tys = Vec::with_capacity(args.len());
+            let mut arg_names = Vec::with_capacity(args.len());
+            for &a_s in args {
+                arg_tys.push(lower_oml_type_to_llvm_str(a_s.ty));
+                arg_names.push(st.use_val(a_s));
             }
+            let ret_ty = lower_oml_type_to_llvm_str(res.ty);
+            let out = st.fresh_val();
+            if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned() {
+                mctx.require_rt_fn(&sym, &arg_tys, Some(ret_ty));
+                st.lines.push(format!(
+                    "    {out} = llvm.call @{sym}({}) : ({}) -> {ret_ty}",
+                    arg_names.join(", "),
+                    arg_tys.join(", ")
+                ));
+            } else {
+                let fn_ptr = st.use_val(c_s);
+                st.lines.push(format!(
+                    "    {out} = llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> {ret_ty}",
+                    arg_names.join(", "),
+                    arg_tys.join(", ")
+                ));
+            }
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         "oml.c_call_gc" => {
-            if let (Some(&ds_s), Some(&c_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                mctx.require_rt_fn(
-                    "olang_rt_c_call_gc",
-                    &["!llvm.ptr", "!llvm.ptr", "i64", "!llvm.ptr"],
-                    Some("i64"),
-                );
-                let ds_v = st.use_val(ds_s);
-                let fn_ptr = st.use_val(c_s);
-                let ffi_operands = operands.get(2..).unwrap_or_default();
-                let param_count = i64::try_from(ffi_operands.len()).unwrap_or(0);
-                let count_ssa = st.fresh_val();
-                let sz_v = st.fresh_val();
-                let stack_buf = st.fresh_val();
+            let ds_s = oml_op_at(operands, 0);
+            let c_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            mctx.require_rt_fn(
+                "olang_rt_c_call_gc",
+                &["!llvm.ptr", "!llvm.ptr", "i64", "!llvm.ptr"],
+                Some("i64"),
+            );
+            let ds_v = st.use_val(ds_s);
+            let fn_ptr = st.use_val(c_s);
+            let ffi_operands = operands.get(2..).unwrap_or_default();
+            let param_count = i64::try_from(ffi_operands.len()).unwrap_or(0);
+            let count_ssa = st.fresh_val();
+            let sz_v = st.fresh_val();
+            let stack_buf = st.fresh_val();
+            st.lines.push(format!(
+                "    {count_ssa} = llvm.mlir.constant({param_count} : i64) : i64"
+            ));
+            st.lines.push(format!(
+                "    {sz_v} = llvm.mlir.constant({} : i64) : i64",
+                param_count.max(1)
+            ));
+            st.lines.push(format!(
+                "    {stack_buf} = llvm.alloca {sz_v} x i64 : (i64) -> !llvm.ptr"
+            ));
+            for (i, &a_s) in ffi_operands.iter().enumerate() {
+                let av = st.use_val(a_s);
+                let ic = st.fresh_val();
+                let ep = st.fresh_val();
+                st.lines
+                    .push(format!("    {ic} = llvm.mlir.constant({i} : i64) : i64"));
                 st.lines.push(format!(
-                    "    {count_ssa} = llvm.mlir.constant({param_count} : i64) : i64"
+                    "    {ep} = llvm.getelementptr {stack_buf}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
                 ));
-                st.lines.push(format!(
-                    "    {sz_v} = llvm.mlir.constant({} : i64) : i64",
-                    param_count.max(1)
-                ));
-                st.lines.push(format!(
-                    "    {stack_buf} = llvm.alloca {sz_v} x i64 : (i64) -> !llvm.ptr"
-                ));
-                for (i, &a_s) in ffi_operands.iter().enumerate() {
-                    let av = st.use_val(a_s);
-                    let ic = st.fresh_val();
-                    let ep = st.fresh_val();
-                    st.lines
-                        .push(format!("    {ic} = llvm.mlir.constant({i} : i64) : i64"));
-                    st.lines.push(format!(
-                        "    {ep} = llvm.getelementptr {stack_buf}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-                    ));
-                    st.lines
-                        .push(format!("    llvm.store {av}, {ep} : i64, !llvm.ptr"));
-                }
-                st.pre_safepoint(mctx, plan, site_key);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @olang_rt_c_call_gc({ds_v}, {fn_ptr}, {count_ssa}, {stack_buf}) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64"
-                ));
-                st.post_safepoint(plan, site_key);
-                st.define_and_spill_if_rooted(res.id, out, plan);
+                st.lines
+                    .push(format!("    llvm.store {av}, {ep} : i64, !llvm.ptr"));
             }
+            st.pre_safepoint(mctx, plan, site_key);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @olang_rt_c_call_gc({ds_v}, {fn_ptr}, {count_ssa}, {stack_buf}) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> i64"
+            ));
+            st.post_safepoint(plan, site_key);
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         _ => emit_exn_and_scalar_llvm_op(mctx, st, plan, op_name, operands, results, attrs),
     }
@@ -2006,59 +1935,57 @@ fn emit_exn_and_scalar_llvm_op(
 ) {
     match op_name {
         "oml.push_exn_trap" => {
-            if let (Some(&ds_s), Some(&res)) = (operands.first(), results.first()) {
-                mctx.require_rt_fn("olang_rt_push_exn_trap", &["!llvm.ptr"], Some("i64"));
-                let ds_v = st.use_val(ds_s);
-                let tok = st.fresh_val();
-                st.lines.push(format!(
-                    "    {tok} = llvm.call @olang_rt_push_exn_trap({ds_v}) : (!llvm.ptr) -> i64"
-                ));
-                st.active_trap_depth = st.active_trap_depth.saturating_add(1);
-                st.ssa_names.insert(res.id, tok);
-            }
+            let ds_s = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            mctx.require_rt_fn("olang_rt_push_exn_trap", &["!llvm.ptr"], Some("i64"));
+            let ds_v = st.use_val(ds_s);
+            let tok = st.fresh_val();
+            st.lines.push(format!(
+                "    {tok} = llvm.call @olang_rt_push_exn_trap({ds_v}) : (!llvm.ptr) -> i64"
+            ));
+            st.active_trap_depth = st.active_trap_depth.saturating_add(1);
+            st.ssa_names.insert(res.id, tok);
         }
         "oml.pop_exn_trap" => {
-            if let (Some(&ds_s), Some(&tok_s)) = (operands.first(), operands.get(1)) {
-                mctx.require_rt_fn("olang_rt_pop_exn_trap", &["!llvm.ptr", "i64"], None);
-                let ds_v = st.use_val(ds_s);
-                let tok_v = st.use_val(tok_s);
-                st.lines.push(format!(
-                    "    llvm.call @olang_rt_pop_exn_trap({ds_v}, {tok_v}) : (!llvm.ptr, i64) -> ()"
-                ));
-                st.active_trap_depth = st.active_trap_depth.saturating_sub(1);
-            }
+            let ds_s = oml_op_at(operands, 0);
+            let tok_s = oml_op_at(operands, 1);
+            mctx.require_rt_fn("olang_rt_pop_exn_trap", &["!llvm.ptr", "i64"], None);
+            let ds_v = st.use_val(ds_s);
+            let tok_v = st.use_val(tok_s);
+            st.lines.push(format!(
+                "    llvm.call @olang_rt_pop_exn_trap({ds_v}, {tok_v}) : (!llvm.ptr, i64) -> ()"
+            ));
+            st.active_trap_depth = st.active_trap_depth.saturating_sub(1);
         }
         "oml.raise_value" => {
-            if let (Some(&ds_s), Some(&exn_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                mctx.require_rt_fn("olang_rt_raise", &["!llvm.ptr", "i64"], Some("i64"));
-                let ds_v = st.use_val(ds_s);
-                let exn_v = st.use_val(exn_s);
-                let out = st.fresh_val();
-                st.lines.push(format!(
-                    "    {out} = llvm.call @olang_rt_raise({ds_v}, {exn_v}) : (!llvm.ptr, i64) -> i64"
-                ));
-                st.define_and_spill_if_rooted(res.id, out, plan);
-            }
+            let ds_s = oml_op_at(operands, 0);
+            let exn_s = oml_op_at(operands, 1);
+            let res = oml_op_at(results, 0);
+            mctx.require_rt_fn("olang_rt_raise", &["!llvm.ptr", "i64"], Some("i64"));
+            let ds_v = st.use_val(ds_s);
+            let exn_v = st.use_val(exn_s);
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @olang_rt_raise({ds_v}, {exn_v}) : (!llvm.ptr, i64) -> i64"
+            ));
+            st.define_and_spill_if_rooted(res.id, out, plan);
         }
         "oml.const_block_global" => {
-            if let Some(&res) = results.first() {
-                let sym = match find_attr(attrs, "sym_name") {
-                    Some(MlirAttr::Str(s)) => s.clone(),
-                    _ => String::from("olang_const_global"),
-                };
-                if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
-                    mctx.extern_globals.insert(sym.clone());
-                }
-                let p = st.fresh_val();
-                let iv = st.fresh_val();
-                st.lines
-                    .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
-                st.lines
-                    .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
-                st.ssa_names.insert(res.id, iv);
+            let res = oml_op_at(results, 0);
+            let sym = match find_attr(attrs, "sym_name") {
+                Some(MlirAttr::Str(s)) => s.clone(),
+                _ => String::from("olang_const_global"),
+            };
+            if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
+                mctx.extern_globals.insert(sym.clone());
             }
+            let p = st.fresh_val();
+            let iv = st.fresh_val();
+            st.lines
+                .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
+            st.lines
+                .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
+            st.ssa_names.insert(res.id, iv);
         }
         _ => emit_scalar_llvm_passthrough(st, op_name, operands, results),
     }
@@ -2077,58 +2004,49 @@ fn emit_scalar_llvm_passthrough(
     operands: &[SsaVal],
     results: &[SsaVal],
 ) {
+    let src = oml_op_at(operands, 0);
+    let res = oml_op_at(results, 0);
     match op_name {
         "llvm.bitcast" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let sty = lower_oml_type_to_llvm_str(src.ty);
-                let dty = lower_oml_type_to_llvm_str(res.ty);
-                let out = st.fresh_val();
-                st.lines
-                    .push(format!("    {out} = llvm.bitcast {sv} : {sty} to {dty}"));
-                st.ssa_names.insert(res.id, out);
-            }
+            let sv = st.use_val(src);
+            let sty = lower_oml_type_to_llvm_str(src.ty);
+            let dty = lower_oml_type_to_llvm_str(res.ty);
+            let out = st.fresh_val();
+            st.lines
+                .push(format!("    {out} = llvm.bitcast {sv} : {sty} to {dty}"));
+            st.ssa_names.insert(res.id, out);
         }
         "llvm.inttoptr" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let out = st.fresh_val();
-                st.lines
-                    .push(format!("    {out} = llvm.inttoptr {sv} : i64 to !llvm.ptr"));
-                st.ssa_names.insert(res.id, out);
-            }
+            let sv = st.use_val(src);
+            let out = st.fresh_val();
+            st.lines
+                .push(format!("    {out} = llvm.inttoptr {sv} : i64 to !llvm.ptr"));
+            st.ssa_names.insert(res.id, out);
         }
         "llvm.ptrtoint" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let out = st.fresh_val();
-                st.lines
-                    .push(format!("    {out} = llvm.ptrtoint {sv} : !llvm.ptr to i64"));
-                st.ssa_names.insert(res.id, out);
-            }
+            let sv = st.use_val(src);
+            let out = st.fresh_val();
+            st.lines
+                .push(format!("    {out} = llvm.ptrtoint {sv} : !llvm.ptr to i64"));
+            st.ssa_names.insert(res.id, out);
         }
         "llvm.fneg" => {
-            if let (Some(&src), Some(&res)) = (operands.first(), results.first()) {
-                let sv = st.use_val(src);
-                let out = st.fresh_val();
-                st.lines.push(format!("    {out} = llvm.fneg {sv} : f64"));
-                st.ssa_names.insert(res.id, out);
-            }
+            let sv = st.use_val(src);
+            let out = st.fresh_val();
+            st.lines.push(format!("    {out} = llvm.fneg {sv} : f64"));
+            st.ssa_names.insert(res.id, out);
         }
         "llvm.add" | "llvm.sub" | "llvm.mul" | "llvm.sdiv" | "llvm.srem" | "llvm.and"
         | "llvm.or" | "llvm.xor" | "llvm.shl" | "llvm.lshr" | "llvm.ashr" | "llvm.fadd"
         | "llvm.fsub" | "llvm.fmul" | "llvm.fdiv" => {
-            if let (Some(&l_s), Some(&r_s), Some(&res)) =
-                (operands.first(), operands.get(1), results.first())
-            {
-                let lv = st.use_val(l_s);
-                let rv = st.use_val(r_s);
-                let ty = lower_oml_type_to_llvm_str(res.ty);
-                let out = st.fresh_val();
-                st.lines
-                    .push(format!("    {out} = {op_name} {lv}, {rv} : {ty}"));
-                st.ssa_names.insert(res.id, out);
-            }
+            let r_s = oml_op_at(operands, 1);
+            let lv = st.use_val(src);
+            let rv = st.use_val(r_s);
+            let ty = lower_oml_type_to_llvm_str(res.ty);
+            let out = st.fresh_val();
+            st.lines
+                .push(format!("    {out} = {op_name} {lv}, {rv} : {ty}"));
+            st.ssa_names.insert(res.id, out);
         }
         _ => {}
     }
@@ -2142,7 +2060,7 @@ fn emit_scalar_llvm_passthrough(
 ///
 /// # Returns
 /// Formatted suffix string (`""` when `args` is empty).
-fn format_br_args(st: &mut FnEmitState, args: &[SsaVal]) -> String {
+fn format_br_args(st: &FnEmitState, args: &[SsaVal]) -> String {
     if args.is_empty() {
         return String::new();
     }
@@ -2254,11 +2172,15 @@ fn emit_llvm_function(mctx: &mut ModuleEmitCtx, fn_index: u32, fn_spec: &Functio
 
     init_gc_frame_alloca(&mut st, plan.root_slots.len());
 
-    if let Some(entry_blk) = fn_spec.blocks.first() {
-        for (p_idx, &src_arg) in entry_blk.args.iter().enumerate() {
-            let arg_name = format!("%arg{p_idx}");
-            st.define_and_spill_if_rooted(src_arg.id, arg_name, &plan);
-        }
+    for (p_idx, &src_arg) in fn_spec
+        .blocks
+        .first()
+        .into_iter()
+        .flat_map(|b| &b.args)
+        .enumerate()
+    {
+        let arg_name = format!("%arg{p_idx}");
+        st.define_and_spill_if_rooted(src_arg.id, arg_name, &plan);
     }
 
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
@@ -2308,21 +2230,20 @@ fn emit_non_entry_block_header(
     for (ssa_id, p_name) in bound_pairs {
         st.define_and_spill_if_rooted(ssa_id, p_name, plan);
     }
-    if let (Some(fp), Some(li_set)) = (st.gc_frame_ptr.clone(), plan.live_in.get(b_idx)) {
-        for &ssa_id in li_set {
-            if let Some(&slot) = plan.root_slots.get(&ssa_id) {
-                let sc = st.fresh_val();
-                let sp = st.fresh_val();
-                let rel = st.fresh_val();
-                st.lines
-                    .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
-                st.lines.push(format!(
-                    "    {sp} = llvm.getelementptr {fp}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-                ));
-                st.lines
-                    .push(format!("    {rel} = llvm.load {sp} : !llvm.ptr -> i64"));
-                st.ssa_names.insert(ssa_id, rel);
-            }
+    if let Some(fp) = st.gc_frame_ptr.clone() {
+        for &ssa_id in plan.live_in.get(&b_idx).into_iter().flatten() {
+            let slot = plan.root_slots.get(&ssa_id).copied().unwrap_or(0);
+            let sc = st.fresh_val();
+            let sp = st.fresh_val();
+            let rel = st.fresh_val();
+            st.lines
+                .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
+            st.lines.push(format!(
+                "    {sp} = llvm.getelementptr {fp}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+            ));
+            st.lines
+                .push(format!("    {rel} = llvm.load {sp} : !llvm.ptr -> i64"));
+            st.ssa_names.insert(ssa_id, rel);
         }
     }
 }
@@ -2386,7 +2307,7 @@ fn emit_llvm_block_op(
             if let (Some(res), Some(rt)) = (call_res, call_ret_ty) {
                 let out = st.fresh_val();
                 st.lines.push(format!(
-                    "    {out} = llvm.call @{callee}({}){tail_s} : ({}) -> {rt}",
+                    "    {out} = llvm.call{tail_s} @{callee}({}) : ({}) -> {rt}",
                     arg_names.join(", "),
                     arg_tys.join(", ")
                 ));
@@ -2398,7 +2319,7 @@ fn emit_llvm_block_op(
                 }
             } else {
                 st.lines.push(format!(
-                    "    llvm.call @{callee}({}){tail_s} : ({}) -> ()",
+                    "    llvm.call{tail_s} @{callee}({}) : ({}) -> ()",
                     arg_names.join(", "),
                     arg_tys.join(", ")
                 ));
@@ -2507,6 +2428,9 @@ pub fn convert_oml_to_llvm_text(
     );
 
     for gsym in &mctx.extern_globals {
+        if mctx.extern_fns.contains_key(gsym) {
+            continue;
+        }
         let _ = write!(
             out,
             "  llvm.mlir.global external @{gsym}() {{addr_space = 0 : i32}} : i64{lf}"

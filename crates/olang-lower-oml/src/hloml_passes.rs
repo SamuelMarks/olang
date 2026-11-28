@@ -21,6 +21,25 @@ pub(crate) fn find_attr<'a>(attrs: &'a [(String, MlirAttr)], key: &str) -> Optio
     attrs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
+/// Fallback sentinel [`SsaVal`] returned when indexing past an empty operand/result slice.
+const SENTINEL_HLOML_VAL: SsaVal = SsaVal {
+    id: u32::MAX,
+    ty: MlirType::Hloml(HlomlType::Val),
+};
+
+/// Safe panic-free operand/result lookup returning [`SENTINEL_HLOML_VAL`] if out of bounds.
+///
+/// # Arguments
+/// * `vals` - Operand or result [`SsaVal`] slice.
+/// * `idx` - 0-based slot index.
+///
+/// # Returns
+/// [`SsaVal`] at `idx`, or [`SENTINEL_HLOML_VAL`].
+#[inline]
+fn hloml_op_at(vals: &[SsaVal], idx: usize) -> SsaVal {
+    vals.get(idx).copied().unwrap_or(SENTINEL_HLOML_VAL)
+}
+
 /// Applies an SSA substitution map (`old_id -> SsaVal`) to a single [`SsaVal`].
 ///
 /// # Arguments
@@ -31,13 +50,8 @@ pub(crate) fn find_attr<'a>(attrs: &'a [(String, MlirAttr)], key: &str) -> Optio
 /// Transitively resolved [`SsaVal`].
 fn resolve_ssa(subst: &BTreeMap<u32, SsaVal>, val: SsaVal) -> SsaVal {
     let mut cur = val;
-    let mut guard: u32 = 0;
     while let Some(&next) = subst.get(&cur.id) {
-        if next.id == cur.id || guard > 64 {
-            break;
-        }
         cur = next;
-        guard = guard.saturating_add(1);
     }
     cur
 }
@@ -183,43 +197,55 @@ fn is_pure_hloml_op(op_name: &str) -> bool {
     )
 }
 
+/// Collects the set of all SSA value IDs referenced as operands across `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+///
+/// # Returns
+/// [`BTreeSet`] of referenced [`SsaVal::id`] values.
+fn collect_used_ssa_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut used_ids = BTreeSet::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
+                    for v in operands {
+                        used_ids.insert(v.id);
+                    }
+                }
+                OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
+                    for v in args {
+                        used_ids.insert(v.id);
+                    }
+                }
+                OpKind::CfCondBr {
+                    cond,
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    used_ids.insert(cond.id);
+                    for v in true_args {
+                        used_ids.insert(v.id);
+                    }
+                    for v in false_args {
+                        used_ids.insert(v.id);
+                    }
+                }
+            }
+        }
+    }
+    used_ids
+}
+
 /// Removes unused side-effect-free operations from `fn_spec` iteratively to a fixed point.
 ///
 /// # Arguments
 /// * `fn_spec` - [`FunctionSpec`] to prune in place.
 pub(crate) fn eliminate_dead_pure_ops(fn_spec: &mut FunctionSpec) {
     loop {
-        let mut used_ids = BTreeSet::new();
-        for blk in &fn_spec.blocks {
-            for op in &blk.ops {
-                match op {
-                    OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
-                        for v in operands {
-                            used_ids.insert(v.id);
-                        }
-                    }
-                    OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
-                        for v in args {
-                            used_ids.insert(v.id);
-                        }
-                    }
-                    OpKind::CfCondBr {
-                        cond,
-                        true_args,
-                        false_args,
-                        ..
-                    } => {
-                        used_ids.insert(cond.id);
-                        for v in true_args {
-                            used_ids.insert(v.id);
-                        }
-                        for v in false_args {
-                            used_ids.insert(v.id);
-                        }
-                    }
-                }
-            }
-        }
+        let used_ids = collect_used_ssa_ids(fn_spec);
 
         let mut removed_any = false;
         for blk in &mut fn_spec.blocks {
@@ -227,9 +253,7 @@ pub(crate) fn eliminate_dead_pure_ops(fn_spec: &mut FunctionSpec) {
             blk.ops.retain(|op| match op {
                 OpKind::Generic {
                     op_name, results, ..
-                } if !results.is_empty() && is_pure_hloml_op(op_name) => {
-                    results.iter().any(|r| used_ids.contains(&r.id))
-                }
+                } if is_pure_hloml_op(op_name) => results.iter().any(|r| used_ids.contains(&r.id)),
                 OpKind::Generic { .. }
                 | OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
@@ -270,47 +294,39 @@ fn fold_pack_unpack_and_box_in_fn(fn_spec: &mut FunctionSpec) {
                 attrs,
             } = &op
             {
+                let op0 = hloml_op_at(operands, 0);
+                let op1 = hloml_op_at(operands, 1);
+                let res = hloml_op_at(results, 0);
                 if op_name == "arith.constant"
                     && let Some(MlirAttr::I64(v)) = find_attr(attrs, "value")
-                    && let Some(res) = results.first()
                 {
                     raw_i64_consts.insert(res.id, *v);
                 } else if op_name == "hloml.const_int"
-                    && let Some(op0) = operands.first()
                     && let Some(&v) = raw_i64_consts.get(&op0.id)
-                    && let Some(res) = results.first()
                 {
                     hloml_int_consts.insert(res.id, v);
-                } else if op_name == "hloml.box_val"
-                    && let (Some(&src), Some(&res)) = (operands.first(), results.first())
-                {
-                    if src.ty == res.ty {
-                        subst.insert(res.id, src);
+                } else if op_name == "hloml.box_val" {
+                    if op0.ty == res.ty {
+                        subst.insert(res.id, op0);
                         continue;
                     }
-                    boxed_origins.insert(res.id, src);
-                } else if op_name == "hloml.unbox_val"
-                    && let (Some(&src), Some(&res)) = (operands.first(), results.first())
-                {
-                    if src.ty == res.ty {
-                        subst.insert(res.id, src);
+                    boxed_origins.insert(res.id, op0);
+                } else if op_name == "hloml.unbox_val" {
+                    if op0.ty == res.ty {
+                        subst.insert(res.id, op0);
                         continue;
                     }
-                    if let Some(&orig) = boxed_origins.get(&src.id)
+                    if let Some(&orig) = boxed_origins.get(&op0.id)
                         && orig.ty == res.ty
                     {
                         subst.insert(res.id, orig);
                         continue;
                     }
-                } else if op_name == "hloml.pack_module"
-                    && let Some(&res) = results.first()
-                {
+                } else if op_name == "hloml.pack_module" {
                     packed_modules.insert(res.id, operands.clone());
                 } else if op_name == "hloml.unpack_module"
-                    && let (Some(&mod_v), Some(&slot_v), Some(&res)) =
-                        (operands.first(), operands.get(1), results.first())
-                    && let Some(comps) = packed_modules.get(&mod_v.id)
-                    && let Some(&slot_idx) = hloml_int_consts.get(&slot_v.id)
+                    && let Some(comps) = packed_modules.get(&op0.id)
+                    && let Some(&slot_idx) = hloml_int_consts.get(&op1.id)
                     && let Ok(u_idx) = usize::try_from(slot_idx)
                     && let Some(&comp) = comps.get(u_idx)
                 {
@@ -385,9 +401,9 @@ fn clone_specialized_module_fn(
     }
 
     spec.arg_types = new_arg_types;
-    if let Some(entry_blk) = spec.blocks.first_mut() {
+    let _ = spec.blocks.first_mut().map(|entry_blk| {
         entry_blk.args = new_entry_args;
-        if let Some(mod_target) = old_mod_ssa {
+        let _ = old_mod_ssa.map(|mod_target| {
             let mut prefix_ops = Vec::new();
             let val_ty = MlirType::Hloml(HlomlType::Val);
             let mut boxed_comps = Vec::with_capacity(comp_ssas.len());
@@ -407,8 +423,8 @@ fn clone_specialized_module_fn(
             });
             prefix_ops.append(&mut entry_blk.ops);
             entry_blk.ops = prefix_ops;
-        }
-    }
+        });
+    });
     spec.num_ssa_vals = next_ssa;
     fold_pack_unpack_and_box_in_fn(&mut spec);
     spec
@@ -437,24 +453,21 @@ fn collect_packed_modules_in_fn(
                 attrs,
             } = op
             {
-                if op_name == "hloml.pack_module"
-                    && let Some(&res) = results.first()
-                {
+                let op0 = hloml_op_at(operands, 0);
+                let res = hloml_op_at(results, 0);
+                if op_name == "hloml.pack_module" {
                     packed_defs.insert(res.id, operands.clone());
                     if operands.len() == 1
-                        && let Some(c0) = operands.first()
-                        && let Some(sym) = closure_callees.get(&c0.id)
+                        && let Some(sym) = closure_callees.get(&op0.id)
                     {
                         functor_callees.insert(res.id, sym.clone());
                     }
                 } else if op_name == "hloml.make_closure"
                     && let Some(MlirAttr::SymRef(sym)) = find_attr(attrs, "callee")
-                    && let Some(&res) = results.first()
                 {
                     closure_callees.insert(res.id, sym.clone());
                 } else if op_name == "hloml.box_val"
-                    && let (Some(src), Some(res)) = (operands.first(), results.first())
-                    && let Some(sym) = closure_callees.get(&src.id)
+                    && let Some(sym) = closure_callees.get(&op0.id)
                 {
                     closure_callees.insert(res.id, sym.clone());
                 }
@@ -491,9 +504,9 @@ fn rewrite_module_call_site(
             if let Some(mod_idx) = maybe_mod_pos
                 && let Some(target_fn) = fn_snapshot.get(callee.as_str())
                 && target_fn.sym_name != host_sym
-                && let Some(mod_arg) = args.get(mod_idx)
-                && let Some(comps) = packed_defs.get(&mod_arg.id)
             {
+                let mod_arg = hloml_op_at(args, mod_idx);
+                let comps = packed_defs.get(&mod_arg.id).cloned().unwrap_or_default();
                 let spec_sym = format!("{callee}__modspec_{spec_counter}");
                 *spec_counter = spec_counter.saturating_add(1);
                 let comp_tys: Vec<MlirType> = comps.iter().map(|c| c.ty).collect();
@@ -506,7 +519,7 @@ fn rewrite_module_call_site(
                 let mut new_args = Vec::new();
                 for (i, &a) in args.iter().enumerate() {
                     if i == mod_idx {
-                        new_args.extend_from_slice(comps);
+                        new_args.extend_from_slice(&comps);
                     } else {
                         new_args.push(a);
                     }
@@ -521,6 +534,8 @@ fn rewrite_module_call_site(
             results,
             attrs,
         } if op_name == "hloml.apply_functor" => {
+            let fn_m = hloml_op_at(operands, 0);
+            let arg_m = hloml_op_at(operands, 1);
             let explicit_callee = find_attr(attrs, "callee").and_then(|a| {
                 if let MlirAttr::SymRef(s) = a {
                     Some(s.clone())
@@ -528,12 +543,9 @@ fn rewrite_module_call_site(
                     None
                 }
             });
-            let resolved_callee = explicit_callee.or_else(|| {
-                operands
-                    .first()
-                    .and_then(|fn_m| functor_callees.get(&fn_m.id).cloned())
-            });
-            if let (Some(fn_sym), Some(arg_m)) = (resolved_callee, operands.get(1))
+            let resolved_callee =
+                explicit_callee.or_else(|| functor_callees.get(&fn_m.id).cloned());
+            if let Some(fn_sym) = resolved_callee
                 && let Some(target_fn) = fn_snapshot.get(&fn_sym)
                 && target_fn.arg_types.len() == 1
                 && let Some(comps) = packed_defs.get(&arg_m.id)
@@ -558,6 +570,57 @@ fn rewrite_module_call_site(
         | OpKind::CfBr { .. }
         | OpKind::CfCondBr { .. }
         | OpKind::FuncReturn { .. } => {}
+    }
+}
+
+/// Iteratively eliminates unreferenced `private` functions when at least one `public` root exists.
+///
+/// # Arguments
+/// * `module` - [`MlirModuleSpec`] to prune in place.
+fn prune_dead_private_functions(module: &mut MlirModuleSpec) {
+    if !module
+        .functions
+        .iter()
+        .any(|f| f.visibility == SymbolVisibility::Public)
+    {
+        return;
+    }
+    loop {
+        let mut referenced: BTreeSet<String> = BTreeSet::new();
+        for f in &module.functions {
+            for blk in &f.blocks {
+                for op in &blk.ops {
+                    match op {
+                        OpKind::FuncCall { callee, .. } => {
+                            referenced.insert(callee.clone());
+                        }
+                        OpKind::Generic { attrs, .. } => {
+                            for (k, attr) in attrs {
+                                if let MlirAttr::SymRef(s) = attr {
+                                    referenced.insert(s.clone());
+                                } else if let MlirAttr::Str(joined) = attr
+                                    && k == "callees"
+                                {
+                                    for sym in joined.split(',').filter(|s| !s.is_empty()) {
+                                        referenced.insert(sym.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                        OpKind::CfBr { .. }
+                        | OpKind::CfCondBr { .. }
+                        | OpKind::FuncReturn { .. } => {}
+                    }
+                }
+            }
+        }
+        let before = module.functions.len();
+        module.functions.retain(|f| {
+            f.visibility == SymbolVisibility::Public || referenced.contains(&f.sym_name)
+        });
+        if module.functions.len() == before {
+            break;
+        }
     }
 }
 
@@ -606,6 +669,7 @@ pub fn specialize_modules(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut combined = specialized_defs;
     combined.append(&mut out.functions);
     out.functions = combined;
+    prune_dead_private_functions(&mut out);
     out
 }
 
@@ -721,8 +785,8 @@ fn record_known_closure_def(
 ) {
     if op_name == "hloml.make_closure"
         && let Some(MlirAttr::SymRef(sym)) = find_attr(attrs, "callee")
-        && let Some(&res) = results.first()
     {
+        let res = hloml_op_at(results, 0);
         let explicit_arity = match find_attr(attrs, "arity") {
             Some(MlirAttr::I64(n)) => usize::try_from(*n).ok(),
             _ => None,
@@ -763,6 +827,201 @@ fn record_known_closure_def(
     }
 }
 
+/// Executes one devirtualization and curried-application fusion round over `f`.
+///
+/// # Arguments
+/// * `f` - Mutable [`FunctionSpec`] to rewrite.
+/// * `fn_sigs` - Module-wide `(arg_types, ret_types)` signature table.
+///
+/// # Returns
+/// `true` if at least one `hloml.apply` site was fused or devirtualized.
+fn devirtualize_closures_round(
+    f: &mut FunctionSpec,
+    fn_sigs: &BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)>,
+) -> bool {
+    let mut partial_applies: BTreeMap<u32, (SsaVal, Vec<SsaVal>)> = BTreeMap::new();
+    let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
+    let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
+    let mut next_ssa = f.num_ssa_vals;
+    let mut changed = false;
+
+    for blk in &mut f.blocks {
+        let old_ops = std::mem::take(&mut blk.ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+
+        for mut op in old_ops {
+            rewrite_op_operands(&mut op, &subst);
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = &op
+            {
+                record_known_closure_def(
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                    fn_sigs,
+                    &mut known_closures,
+                );
+                if op_name == "hloml.apply" {
+                    let callee_val = hloml_op_at(operands, 0);
+                    let res = hloml_op_at(results, 0);
+                    let call_args: Vec<SsaVal> =
+                        operands.get(1..).map_or_else(Vec::new, <[SsaVal]>::to_vec);
+                    if let Some((root_cl, prev_args)) = partial_applies.get(&callee_val.id) {
+                        let mut merged_ops = Vec::with_capacity(
+                            prev_args
+                                .len()
+                                .saturating_add(call_args.len())
+                                .saturating_add(1),
+                        );
+                        merged_ops.push(*root_cl);
+                        merged_ops.extend_from_slice(prev_args);
+                        merged_ops.extend_from_slice(&call_args);
+                        if res.ty == MlirType::Hloml(HlomlType::Closure) {
+                            let combined_args = merged_ops
+                                .get(1..)
+                                .map_or_else(Vec::new, <[SsaVal]>::to_vec);
+                            partial_applies.insert(res.id, (*root_cl, combined_args));
+                        }
+                        new_ops.push(OpKind::Generic {
+                            op_name: String::from("hloml.apply"),
+                            operands: merged_ops,
+                            results: vec![res],
+                            attrs: attrs.clone(),
+                        });
+                        changed = true;
+                        continue;
+                    }
+                    if let Some(kc) = known_closures.get(&callee_val.id).cloned()
+                        && let Some(sig) = fn_sigs.get(&kc.callee)
+                        && try_devirtualize_known_apply(
+                            kc,
+                            sig,
+                            &call_args,
+                            res,
+                            &mut subst,
+                            &mut next_ssa,
+                            &mut new_ops,
+                        )
+                    {
+                        changed = true;
+                        continue;
+                    }
+                    if res.ty == MlirType::Hloml(HlomlType::Closure) {
+                        partial_applies.insert(res.id, (callee_val, call_args));
+                    }
+                }
+            }
+            new_ops.push(op);
+        }
+        blk.ops = new_ops;
+    }
+    f.num_ssa_vals = next_ssa;
+    changed
+}
+
+/// Eliminates unused under-saturated `hloml.apply` PAP allocations on statically known closures.
+///
+/// In OCaml, applying fewer than `arity` arguments only constructs a partial-application closure
+/// without invoking the callee body, making unused under-saturated `hloml.apply` operations pure.
+///
+/// # Arguments
+/// * `f` - Mutable [`FunctionSpec`] to prune.
+/// * `fn_sigs` - Module-wide `(arg_types, ret_types)` signature table.
+fn prune_dead_partial_applies(
+    f: &mut FunctionSpec,
+    fn_sigs: &BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)>,
+) {
+    let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
+    for blk in &f.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = op
+            {
+                record_known_closure_def(
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                    fn_sigs,
+                    &mut known_closures,
+                );
+                if op_name == "hloml.apply" {
+                    let cl_v = hloml_op_at(operands, 0);
+                    let res = hloml_op_at(results, 0);
+                    if let Some(kc) = known_closures.get(&cl_v.id).cloned() {
+                        let supplied = operands.len().saturating_sub(1);
+                        let expected_rem = fn_sigs
+                            .get(&kc.callee)
+                            .map_or(0, |(pts, _)| pts.len().saturating_sub(kc.prefix_args.len()));
+                        let arity = kc.explicit_arity.unwrap_or(expected_rem);
+                        if supplied > 0 && supplied < arity {
+                            let mut next_pref = kc.prefix_args;
+                            next_pref.extend_from_slice(operands.get(1..).unwrap_or_default());
+                            known_closures.insert(
+                                res.id,
+                                KnownClosure {
+                                    callee: kc.callee,
+                                    prefix_args: next_pref,
+                                    explicit_arity: Some(arity.saturating_sub(supplied)),
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    loop {
+        let used_ids = collect_used_ssa_ids(f);
+        let mut removed = false;
+        for blk in &mut f.blocks {
+            let before = blk.ops.len();
+            blk.ops.retain(|op| {
+                if let OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    ..
+                } = op
+                    && op_name == "hloml.apply"
+                {
+                    let cl_v = hloml_op_at(operands, 0);
+                    let res = hloml_op_at(results, 0);
+                    if !used_ids.contains(&res.id)
+                        && let Some(kc) = known_closures.get(&cl_v.id)
+                    {
+                        let supplied = operands.len().saturating_sub(1);
+                        let expected_rem = fn_sigs
+                            .get(&kc.callee)
+                            .map_or(0, |(pts, _)| pts.len().saturating_sub(kc.prefix_args.len()));
+                        let arity = kc.explicit_arity.unwrap_or(expected_rem);
+                        if supplied > 0 && supplied < arity {
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            if blk.ops.len() != before {
+                removed = true;
+            }
+        }
+        if !removed {
+            break;
+        }
+    }
+}
+
 /// Runs `hloml-devirtualize-closures`, fusing curried applications and rewriting known calls to `func.call`.
 ///
 /// # Arguments
@@ -786,97 +1045,67 @@ pub fn devirtualize_closures(module: &MlirModuleSpec) -> MlirModuleSpec {
 
     for f in &mut out.functions {
         for _round in 0..4_u8 {
-            let mut partial_applies: BTreeMap<u32, (SsaVal, Vec<SsaVal>)> = BTreeMap::new();
-            let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
-            let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
-            let mut next_ssa = f.num_ssa_vals;
-            let mut changed = false;
-
-            for blk in &mut f.blocks {
-                let old_ops = std::mem::take(&mut blk.ops);
-                let mut new_ops = Vec::with_capacity(old_ops.len());
-
-                for mut op in old_ops {
-                    rewrite_op_operands(&mut op, &subst);
-                    if let OpKind::Generic {
-                        op_name,
-                        operands,
-                        results,
-                        attrs,
-                    } = &op
-                    {
-                        record_known_closure_def(
-                            op_name,
-                            operands,
-                            results,
-                            attrs,
-                            &fn_sigs,
-                            &mut known_closures,
-                        );
-                        if op_name == "hloml.apply"
-                            && let (Some(&callee_val), Some(&res)) =
-                                (operands.first(), results.first())
-                        {
-                            let call_args: Vec<SsaVal> =
-                                operands.get(1..).map_or_else(Vec::new, <[SsaVal]>::to_vec);
-                            if let Some((root_cl, prev_args)) = partial_applies.get(&callee_val.id)
-                            {
-                                let mut merged_ops = Vec::with_capacity(
-                                    prev_args
-                                        .len()
-                                        .saturating_add(call_args.len())
-                                        .saturating_add(1),
-                                );
-                                merged_ops.push(*root_cl);
-                                merged_ops.extend_from_slice(prev_args);
-                                merged_ops.extend_from_slice(&call_args);
-                                if res.ty == MlirType::Hloml(HlomlType::Closure) {
-                                    let combined_args = merged_ops
-                                        .get(1..)
-                                        .map_or_else(Vec::new, <[SsaVal]>::to_vec);
-                                    partial_applies.insert(res.id, (*root_cl, combined_args));
-                                }
-                                new_ops.push(OpKind::Generic {
-                                    op_name: String::from("hloml.apply"),
-                                    operands: merged_ops,
-                                    results: vec![res],
-                                    attrs: attrs.clone(),
-                                });
-                                changed = true;
-                                continue;
-                            }
-                            if let Some(kc) = known_closures.get(&callee_val.id).cloned()
-                                && let Some(sig) = fn_sigs.get(&kc.callee)
-                                && try_devirtualize_known_apply(
-                                    kc,
-                                    sig,
-                                    &call_args,
-                                    res,
-                                    &mut subst,
-                                    &mut next_ssa,
-                                    &mut new_ops,
-                                )
-                            {
-                                changed = true;
-                                continue;
-                            }
-                            if res.ty == MlirType::Hloml(HlomlType::Closure) {
-                                partial_applies.insert(res.id, (callee_val, call_args));
-                            }
-                        }
-                    }
-                    new_ops.push(op);
-                }
-                blk.ops = new_ops;
-            }
-            f.num_ssa_vals = next_ssa;
-            if !changed {
+            if !devirtualize_closures_round(f, &fn_sigs) {
                 break;
             }
         }
+        prune_dead_partial_applies(f, &fn_sigs);
         fold_pack_unpack_and_box_in_fn(f);
     }
     out
+}
+
+/// Strongly typed 63-bit OCaml integer binary operation kind for [`fold_int63_binop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Int63BinOp {
+    /// 63-bit wrapping addition (`hloml.int_add`).
+    Add,
+    /// 63-bit wrapping subtraction (`hloml.int_sub`).
+    Sub,
+    /// 63-bit wrapping multiplication (`hloml.int_mul`).
+    Mul,
+    /// 63-bit signed truncating division (`hloml.int_div`).
+    Div,
+    /// 63-bit signed remainder (`hloml.int_rem`).
+    Rem,
+    /// 63-bit bitwise AND (`hloml.int_and`).
+    And,
+    /// 63-bit bitwise OR (`hloml.int_or`).
+    Or,
+    /// 63-bit bitwise XOR (`hloml.int_xor`).
+    Xor,
+    /// 63-bit logical left shift (`hloml.int_shl`).
+    Shl,
+    /// 63-bit logical right shift (`hloml.int_lshr`).
+    Lshr,
+    /// 63-bit arithmetic right shift (`hloml.int_ashr`).
+    Ashr,
+}
+
+impl Int63BinOp {
+    /// Parses an `hloml.int_*` operation name into [`Int63BinOp`].
+    ///
+    /// # Arguments
+    /// * `op_name` - Candidate MLIR operation name.
+    ///
+    /// # Returns
+    /// Matching [`Int63BinOp`], or `None` if `op_name` is not a binary 63-bit integer op.
+    fn from_op_name(op_name: &str) -> Option<Self> {
+        match op_name {
+            "hloml.int_add" => Some(Self::Add),
+            "hloml.int_sub" => Some(Self::Sub),
+            "hloml.int_mul" => Some(Self::Mul),
+            "hloml.int_div" => Some(Self::Div),
+            "hloml.int_rem" => Some(Self::Rem),
+            "hloml.int_and" => Some(Self::And),
+            "hloml.int_or" => Some(Self::Or),
+            "hloml.int_xor" => Some(Self::Xor),
+            "hloml.int_shl" => Some(Self::Shl),
+            "hloml.int_lshr" => Some(Self::Lshr),
+            "hloml.int_ashr" => Some(Self::Ashr),
+            _ => None,
+        }
+    }
 }
 
 /// Evaluates a pure binary 63-bit two's-complement [`OcamlInt63`] arithmetic operation when safe to fold.
@@ -884,45 +1113,29 @@ pub fn devirtualize_closures(module: &MlirModuleSpec) -> MlirModuleSpec {
 /// Division and remainder by `0` return `None` so runtime `Division_by_zero` semantics are preserved.
 ///
 /// # Arguments
-/// * `op_name` - `hloml.int_*` operation name.
+/// * `binop` - [`Int63BinOp`] binary operation kind.
 /// * `lhs` - Left [`OcamlInt63`] constant.
 /// * `rhs` - Right [`OcamlInt63`] constant.
 ///
 /// # Returns
 /// Folded [`OcamlInt63`] if constant-foldable.
-fn fold_int63_binop(op_name: &str, lhs: OcamlInt63, rhs: OcamlInt63) -> Option<OcamlInt63> {
+fn fold_int63_binop(binop: Int63BinOp, lhs: OcamlInt63, rhs: OcamlInt63) -> Option<OcamlInt63> {
     let a = lhs.raw();
     let b = rhs.raw();
-    match op_name {
-        "hloml.int_add" => Some(OcamlInt63::from_wrapping_i64(a.wrapping_add(b))),
-        "hloml.int_sub" => Some(OcamlInt63::from_wrapping_i64(a.wrapping_sub(b))),
-        "hloml.int_mul" => Some(OcamlInt63::from_wrapping_i64(a.wrapping_mul(b))),
-        "hloml.int_div" => {
-            if b == 0 {
-                None
-            } else if a == OcamlInt63::MIN && b == -1 {
-                Some(OcamlInt63::from_wrapping_i64(OcamlInt63::MIN))
-            } else {
-                a.checked_div(b).map(OcamlInt63::from_wrapping_i64)
-            }
-        }
-        "hloml.int_rem" => {
-            if b == 0 {
-                None
-            } else if a == OcamlInt63::MIN && b == -1 {
-                Some(OcamlInt63::from_wrapping_i64(0))
-            } else {
-                a.checked_rem(b).map(OcamlInt63::from_wrapping_i64)
-            }
-        }
-        "hloml.int_and" => Some(OcamlInt63::from_wrapping_i64(a & b)),
-        "hloml.int_or" => Some(OcamlInt63::from_wrapping_i64(a | b)),
-        "hloml.int_xor" => Some(OcamlInt63::from_wrapping_i64(a ^ b)),
-        "hloml.int_shl" => {
+    match binop {
+        Int63BinOp::Add => Some(OcamlInt63::from_wrapping_i64(a.wrapping_add(b))),
+        Int63BinOp::Sub => Some(OcamlInt63::from_wrapping_i64(a.wrapping_sub(b))),
+        Int63BinOp::Mul => Some(OcamlInt63::from_wrapping_i64(a.wrapping_mul(b))),
+        Int63BinOp::Div => a.checked_div(b).map(OcamlInt63::from_wrapping_i64),
+        Int63BinOp::Rem => a.checked_rem(b).map(OcamlInt63::from_wrapping_i64),
+        Int63BinOp::And => Some(OcamlInt63::from_wrapping_i64(a & b)),
+        Int63BinOp::Or => Some(OcamlInt63::from_wrapping_i64(a | b)),
+        Int63BinOp::Xor => Some(OcamlInt63::from_wrapping_i64(a ^ b)),
+        Int63BinOp::Shl => {
             let sh = u32::try_from(b & 63).unwrap_or(0);
             Some(OcamlInt63::from_wrapping_i64(a.wrapping_shl(sh)))
         }
-        "hloml.int_lshr" => {
+        Int63BinOp::Lshr => {
             let sh = u32::try_from(b & 63).unwrap_or(0);
             let mask63 = u64::MAX >> 1;
             let unsigned63 = u64::from_ne_bytes(a.to_ne_bytes()) & mask63;
@@ -931,11 +1144,10 @@ fn fold_int63_binop(op_name: &str, lhs: OcamlInt63, rhs: OcamlInt63) -> Option<O
                 shifted.to_ne_bytes(),
             )))
         }
-        "hloml.int_ashr" => {
+        Int63BinOp::Ashr => {
             let sh = u32::try_from(b & 63).unwrap_or(0);
             Some(OcamlInt63::from_wrapping_i64(a.wrapping_shr(sh)))
         }
-        _ => None,
     }
 }
 
@@ -1064,8 +1276,9 @@ fn collect_initial_raw_scalars(fn_spec: &FunctionSpec) -> BTreeMap<u32, SsaVal> 
                         | "hloml.box_int64"
                         | "hloml.box_nativeint"
                 )
-                && let (Some(&raw_v), Some(&boxed_v)) = (operands.first(), results.first())
             {
+                let raw_v = hloml_op_at(operands, 0);
+                let boxed_v = hloml_op_at(results, 0);
                 raw_scalar_of.insert(boxed_v.id, raw_v);
             }
         }
@@ -1110,11 +1323,9 @@ fn unbox_loop_carried_scalars(fn_spec: &mut FunctionSpec) {
                 for op in &mut pred.ops {
                     match op {
                         OpKind::CfBr { dest, args } if usize::try_from(dest.raw()) == Ok(b_idx) => {
-                            if let Some(slot) = args.get_mut(a_idx)
-                                && let Some(&rv) = raw_scalar_of.get(&slot.id)
-                            {
-                                *slot = rv;
-                            }
+                            let _ = args.get_mut(a_idx).map(|slot| {
+                                *slot = raw_scalar_of.get(&slot.id).copied().unwrap_or(*slot);
+                            });
                         }
                         OpKind::CfCondBr {
                             true_dest,
@@ -1123,17 +1334,15 @@ fn unbox_loop_carried_scalars(fn_spec: &mut FunctionSpec) {
                             false_args,
                             ..
                         } => {
-                            if usize::try_from(true_dest.raw()) == Ok(b_idx)
-                                && let Some(slot) = true_args.get_mut(a_idx)
-                                && let Some(&rv) = raw_scalar_of.get(&slot.id)
-                            {
-                                *slot = rv;
+                            if usize::try_from(true_dest.raw()) == Ok(b_idx) {
+                                let _ = true_args.get_mut(a_idx).map(|slot| {
+                                    *slot = raw_scalar_of.get(&slot.id).copied().unwrap_or(*slot);
+                                });
                             }
-                            if usize::try_from(false_dest.raw()) == Ok(b_idx)
-                                && let Some(slot) = false_args.get_mut(a_idx)
-                                && let Some(&rv) = raw_scalar_of.get(&slot.id)
-                            {
-                                *slot = rv;
+                            if usize::try_from(false_dest.raw()) == Ok(b_idx) {
+                                let _ = false_args.get_mut(a_idx).map(|slot| {
+                                    *slot = raw_scalar_of.get(&slot.id).copied().unwrap_or(*slot);
+                                });
                             }
                         }
                         OpKind::Generic { .. }
@@ -1144,10 +1353,11 @@ fn unbox_loop_carried_scalars(fn_spec: &mut FunctionSpec) {
                 }
             }
 
-            if let Some(target_blk) = fn_spec.blocks.get_mut(b_idx) {
-                if let Some(arg_slot) = target_blk.args.get_mut(a_idx) {
-                    *arg_slot = new_raw_arg;
-                }
+            let _ = fn_spec.blocks.get_mut(b_idx).map(|target_blk| {
+                let _ = target_blk
+                    .args
+                    .get_mut(a_idx)
+                    .map(|arg_slot| *arg_slot = new_raw_arg);
                 let mut rebox_prefix = vec![OpKind::Generic {
                     op_name: String::from(box_op),
                     operands: vec![new_raw_arg],
@@ -1156,7 +1366,7 @@ fn unbox_loop_carried_scalars(fn_spec: &mut FunctionSpec) {
                 }];
                 rebox_prefix.append(&mut target_blk.ops);
                 target_blk.ops = rebox_prefix;
-            }
+            });
         }
     }
     fn_spec.num_ssa_vals = next_ssa;
@@ -1203,11 +1413,10 @@ fn try_unbox_or_fold_float_op(
     next_ssa: &mut u32,
     new_ops: &mut Vec<OpKind>,
 ) -> bool {
+    let lhs_v = hloml_op_at(operands, 0);
+    let res = hloml_op_at(results, 0);
     if op_name == "hloml.float_neg" {
-        let (Some(&op0), Some(&res)) = (operands.first(), results.first()) else {
-            return false;
-        };
-        let Some(&raw0) = unboxed_f64.get(&op0.id) else {
+        let Some(&raw0) = unboxed_f64.get(&lhs_v.id) else {
             return false;
         };
         let raw_res = SsaVal {
@@ -1242,11 +1451,7 @@ fn try_unbox_or_fold_float_op(
         return true;
     }
 
-    let (Some(&lhs_v), Some(&rhs_v), Some(&res)) =
-        (operands.first(), operands.get(1), results.first())
-    else {
-        return false;
-    };
+    let rhs_v = hloml_op_at(operands, 1);
     let (Some(&rl), Some(&rr)) = (unboxed_f64.get(&lhs_v.id), unboxed_f64.get(&rhs_v.id)) else {
         return false;
     };
@@ -1312,13 +1517,13 @@ fn dedup_boxed_int(
     table: &mut BTreeMap<u32, SsaVal>,
     subst: &mut BTreeMap<u32, SsaVal>,
 ) -> bool {
-    if let (Some(&raw_v), Some(&res)) = (operands.first(), results.first()) {
-        if let Some(&existing) = table.get(&raw_v.id) {
-            subst.insert(res.id, existing);
-            return true;
-        }
-        table.insert(raw_v.id, res);
+    let raw_v = hloml_op_at(operands, 0);
+    let res = hloml_op_at(results, 0);
+    if let Some(&existing) = table.get(&raw_v.id) {
+        subst.insert(res.id, existing);
+        return true;
     }
+    table.insert(raw_v.id, res);
     false
 }
 
@@ -1362,42 +1567,34 @@ impl ScalarFoldState {
         results: &[SsaVal],
         attrs: &[(String, MlirAttr)],
     ) {
+        let op0 = hloml_op_at(operands, 0);
+        let res = hloml_op_at(results, 0);
         match op_name {
-            "arith.constant" => {
-                if let Some(res) = results.first() {
-                    match find_attr(attrs, "value") {
-                        Some(MlirAttr::Flag(fl)) => {
-                            self.i1_consts.insert(res.id, *fl);
-                        }
-                        Some(MlirAttr::I64(v)) => {
-                            self.i64_consts.insert(res.id, *v);
-                        }
-                        Some(MlirAttr::F64Bits(bits)) => {
-                            self.f64_consts.insert(res.id, *bits);
-                        }
-                        _ => {}
-                    }
+            "arith.constant" => match find_attr(attrs, "value") {
+                Some(MlirAttr::Flag(fl)) => {
+                    self.i1_consts.insert(res.id, *fl);
                 }
-            }
+                Some(MlirAttr::I64(v)) => {
+                    self.i64_consts.insert(res.id, *v);
+                }
+                Some(MlirAttr::F64Bits(bits)) => {
+                    self.f64_consts.insert(res.id, *bits);
+                }
+                _ => {}
+            },
             "hloml.const_int" => {
-                if let (Some(op0), Some(res)) = (operands.first(), results.first())
-                    && let Some(&raw) = self.i64_consts.get(&op0.id)
-                {
+                if let Some(&raw) = self.i64_consts.get(&op0.id) {
                     self.int63_consts
                         .insert(res.id, OcamlInt63::from_wrapping_i64(raw));
                 }
             }
             "hloml.const_bool" => {
-                if let (Some(op0), Some(res)) = (operands.first(), results.first())
-                    && let Some(&fl) = self.i1_consts.get(&op0.id)
-                {
+                if let Some(&fl) = self.i1_consts.get(&op0.id) {
                     self.bool_consts.insert(res.id, fl);
                 }
             }
             "hloml.const_float" => {
-                if let (Some(&raw_f), Some(&res)) = (operands.first(), results.first()) {
-                    self.unboxed_f64.insert(res.id, raw_f);
-                }
+                self.unboxed_f64.insert(res.id, op0);
             }
             _ => {}
         }
@@ -1422,11 +1619,9 @@ impl ScalarFoldState {
         next_ssa: &mut u32,
         new_ops: &mut Vec<OpKind>,
     ) -> bool {
-        let (Some(&lhs_v), Some(&rhs_v), Some(&res)) =
-            (operands.first(), operands.get(1), results.first())
-        else {
-            return false;
-        };
+        let lhs_v = hloml_op_at(operands, 0);
+        let rhs_v = hloml_op_at(operands, 1);
+        let res = hloml_op_at(results, 0);
         let pred_s = match find_attr(attrs, "predicate") {
             Some(MlirAttr::Str(s)) => s.as_str(),
             _ => "eq",
@@ -1481,8 +1676,9 @@ impl ScalarFoldState {
         next_ssa: &mut u32,
         new_ops: &mut Vec<OpKind>,
     ) -> bool {
+        let op0 = hloml_op_at(operands, 0);
+        let res = hloml_op_at(results, 0);
         if op_name == "hloml.int_neg"
-            && let (Some(op0), Some(&res)) = (operands.first(), results.first())
             && let Some(&c) = self.int63_consts.get(&op0.id)
         {
             let folded = OcamlInt63::from_wrapping_i64(0_i64.wrapping_sub(c.raw()));
@@ -1497,9 +1693,8 @@ impl ScalarFoldState {
             return true;
         }
         if op_name == "hloml.switch_int"
-            && let (Some(&scrut), Some(&res)) = (operands.first(), results.first())
             && res.ty == MlirType::Builtin(BuiltinScalarType::I1)
-            && let Some(&flag) = self.bool_consts.get(&scrut.id)
+            && let Some(&flag) = self.bool_consts.get(&op0.id)
         {
             self.i1_consts.insert(res.id, flag);
             new_ops.push(OpKind::Generic {
@@ -1563,21 +1758,6 @@ fn fold_scalars_and_unbox_in_fn(fn_spec: &mut FunctionSpec) {
                     {
                         continue;
                     }
-                    "hloml.int_add" | "hloml.int_sub" | "hloml.int_mul" | "hloml.int_div"
-                    | "hloml.int_rem" | "hloml.int_and" | "hloml.int_or" | "hloml.int_xor"
-                    | "hloml.int_shl" | "hloml.int_lshr" | "hloml.int_ashr"
-                        if try_fold_int63_op(
-                            op_name,
-                            (operands, results),
-                            &mut next_ssa,
-                            &mut st.i64_consts,
-                            &mut st.int63_consts,
-                            &mut st.subst,
-                            &mut new_ops,
-                        ) =>
-                    {
-                        continue;
-                    }
                     "hloml.cmp"
                         if st.try_fold_cmp(
                             operands,
@@ -1603,6 +1783,21 @@ fn fold_scalars_and_unbox_in_fn(fn_spec: &mut FunctionSpec) {
                     {
                         continue;
                     }
+                    other
+                        if Int63BinOp::from_op_name(other).is_some_and(|binop| {
+                            try_fold_int63_op(
+                                binop,
+                                (operands, results),
+                                &mut next_ssa,
+                                &mut st.i64_consts,
+                                &mut st.int63_consts,
+                                &mut st.subst,
+                                &mut new_ops,
+                            )
+                        }) =>
+                    {
+                        continue;
+                    }
                     _ => {}
                 }
             }
@@ -1617,7 +1812,7 @@ fn fold_scalars_and_unbox_in_fn(fn_spec: &mut FunctionSpec) {
 /// Attempts constant folding or algebraic identity simplification (`+ 0`, `- 0`, `* 1`) on `hloml.int_*`.
 ///
 /// # Arguments
-/// * `op_name` - `hloml.int_*` operation name.
+/// * `binop` - [`Int63BinOp`] binary operation kind.
 /// * `io` - Pair `(operands, results)` slices.
 /// * `next_ssa` - Mutable SSA allocator.
 /// * `i64_consts` - Known `i64` constant map.
@@ -1626,9 +1821,9 @@ fn fold_scalars_and_unbox_in_fn(fn_spec: &mut FunctionSpec) {
 /// * `new_ops` - Output operation buffer.
 ///
 /// # Returns
-/// `true` if `op_name` was constant-folded or simplified.
+/// `true` if `binop` was constant-folded or simplified.
 fn try_fold_int63_op(
-    op_name: &str,
+    binop: Int63BinOp,
     io: (&[SsaVal], &[SsaVal]),
     next_ssa: &mut u32,
     i64_consts: &mut BTreeMap<u32, i64>,
@@ -1637,34 +1832,32 @@ fn try_fold_int63_op(
     new_ops: &mut Vec<OpKind>,
 ) -> bool {
     let (operands, results) = io;
-    let (Some(&lhs_v), Some(&rhs_v), Some(&res)) =
-        (operands.first(), operands.get(1), results.first())
-    else {
-        return false;
-    };
+    let lhs_v = hloml_op_at(operands, 0);
+    let rhs_v = hloml_op_at(operands, 1);
+    let res = hloml_op_at(results, 0);
     if let (Some(&lc), Some(&rc)) = (int63_consts.get(&lhs_v.id), int63_consts.get(&rhs_v.id))
-        && let Some(folded) = fold_int63_binop(op_name, lc, rc)
+        && let Some(folded) = fold_int63_binop(binop, lc, rc)
     {
         emit_const_int63(folded, res, next_ssa, i64_consts, int63_consts, new_ops);
         return true;
     }
-    if op_name == "hloml.int_add" && int63_consts.get(&rhs_v.id).is_some_and(|c| c.raw() == 0) {
+    if binop == Int63BinOp::Add && int63_consts.get(&rhs_v.id).is_some_and(|c| c.raw() == 0) {
         subst.insert(res.id, lhs_v);
         return true;
     }
-    if op_name == "hloml.int_add" && int63_consts.get(&lhs_v.id).is_some_and(|c| c.raw() == 0) {
+    if binop == Int63BinOp::Add && int63_consts.get(&lhs_v.id).is_some_and(|c| c.raw() == 0) {
         subst.insert(res.id, rhs_v);
         return true;
     }
-    if op_name == "hloml.int_sub" && int63_consts.get(&rhs_v.id).is_some_and(|c| c.raw() == 0) {
+    if binop == Int63BinOp::Sub && int63_consts.get(&rhs_v.id).is_some_and(|c| c.raw() == 0) {
         subst.insert(res.id, lhs_v);
         return true;
     }
-    if op_name == "hloml.int_mul" && int63_consts.get(&rhs_v.id).is_some_and(|c| c.raw() == 1) {
+    if binop == Int63BinOp::Mul && int63_consts.get(&rhs_v.id).is_some_and(|c| c.raw() == 1) {
         subst.insert(res.id, lhs_v);
         return true;
     }
-    if op_name == "hloml.int_mul" && int63_consts.get(&lhs_v.id).is_some_and(|c| c.raw() == 1) {
+    if binop == Int63BinOp::Mul && int63_consts.get(&lhs_v.id).is_some_and(|c| c.raw() == 1) {
         subst.insert(res.id, rhs_v);
         return true;
     }
@@ -1709,80 +1902,71 @@ fn emit_const_int63(
     });
 }
 
-/// Inspects a single-block handler function `@effc(caps..., eff, k)` to extract a linear reader/state
-/// resumption value (`hloml.continue_deep(%k, %resume_val)` returned directly without escaping `%k`).
+/// Validates whether `effc_fn` is a single-block linear `continue_deep` handler safe to inline.
 ///
 /// # Arguments
 /// * `effc_fn` - Candidate effect-clause [`FunctionSpec`].
 /// * `num_caps` - Number of leading captured environment arguments on `effc_fn`.
 ///
 /// # Returns
-/// `Some(true)` if `effc_fn` is a single-block linear `continue_deep` handler safe to inline.
+/// `true` if `effc_fn` resumes its continuation `%k` linearly once and returns that result.
 fn is_linear_effc_handler(effc_fn: &FunctionSpec, num_caps: usize) -> bool {
-    if effc_fn.blocks.len() != 1
-        || effc_fn.arg_types.len() != num_caps.saturating_add(2)
-        || effc_fn.ret_types.len() != 1
-    {
+    if effc_fn.arg_types.len() != num_caps.saturating_add(2) || effc_fn.ret_types.len() != 1 {
         return false;
     }
-    let Some(blk) = effc_fn.blocks.first() else {
-        return false;
-    };
-    let Some(&k_param) = blk.args.get(num_caps.saturating_add(1)) else {
-        return false;
-    };
-
     let mut continue_res: Option<u32> = None;
     let mut k_uses: usize = 0;
 
-    for op in &blk.ops {
-        match op {
-            OpKind::Generic {
-                op_name,
-                operands,
-                results,
-                ..
-            } => {
-                for v in operands {
-                    if v.id == k_param.id {
-                        k_uses = k_uses.saturating_add(1);
+    for blk in effc_fn.blocks.iter().take(1) {
+        let k_param = hloml_op_at(&blk.args, num_caps.saturating_add(1));
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    ..
+                } => {
+                    for v in operands {
+                        if v.id == k_param.id {
+                            k_uses = k_uses.saturating_add(1);
+                        }
                     }
-                }
-                if op_name == "hloml.continue_deep" {
-                    if continue_res.is_some() || operands.first().map(|v| v.id) != Some(k_param.id)
-                    {
+                    if op_name == "hloml.continue_deep" {
+                        if continue_res.is_some() || hloml_op_at(operands, 0).id != k_param.id {
+                            return false;
+                        }
+                        continue_res = Some(hloml_op_at(results, 0).id);
+                    } else if matches!(
+                        op_name.as_str(),
+                        "hloml.perform" | "hloml.discontinue_deep" | "hloml.raise"
+                    ) {
                         return false;
                     }
-                    continue_res = results.first().map(|r| r.id);
-                } else if op_name == "hloml.perform"
-                    || op_name == "hloml.discontinue_deep"
-                    || op_name == "hloml.raise"
-                {
-                    return false;
                 }
-            }
-            OpKind::FuncCall { args, .. } => {
-                if args.iter().any(|v| v.id == k_param.id) {
-                    return false;
+                OpKind::FuncCall { args, .. } => {
+                    if args.iter().any(|v| v.id == k_param.id) {
+                        return false;
+                    }
                 }
-            }
-            OpKind::FuncReturn { operands } => {
-                if operands.len() != 1 || operands.first().map(|v| v.id) != continue_res {
-                    return false;
+                OpKind::FuncReturn { operands } => {
+                    if Some(hloml_op_at(operands, 0).id) != continue_res {
+                        return false;
+                    }
                 }
+                OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => return false,
             }
-            OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => return false,
         }
     }
-    k_uses == 1 && continue_res.is_some()
+    k_uses == 1
 }
 
-/// Inlines a single-block linear `effc_fn` at a `hloml.perform(%eff)` site, computing the resumed value.
+/// Inlines a validated linear `effc_fn` at a `hloml.perform(%eff)` site, computing the resumed value.
 ///
 /// # Arguments
 /// * `effc_fn` - Validated linear handler [`FunctionSpec`].
 /// * `effc_caps` - Captured environment values of `effc_fn`.
-/// * `eff_val` - Performed `!hloml.effect` value (or unpacked payload).
+/// * `eff_val` - Performed `!hloml.effect` value.
 /// * `perf_res_ty` - Expected result [`MlirType`] of `hloml.perform`.
 /// * `next_ssa` - Mutable SSA allocator of the host function.
 /// * `out_ops` - Host block operation list.
@@ -1796,122 +1980,84 @@ fn inline_linear_effc_resume(
     perf_res_ty: MlirType,
     next_ssa: &mut u32,
     out_ops: &mut Vec<OpKind>,
-) -> Option<SsaVal> {
-    let blk = effc_fn.blocks.first()?;
+) -> SsaVal {
     let mut map: BTreeMap<u32, SsaVal> = BTreeMap::new();
-    for (cap_v, param_v) in effc_caps.iter().zip(blk.args.iter()) {
-        let coerced = coerce_hloml_val(*cap_v, param_v.ty, next_ssa, out_ops);
-        map.insert(param_v.id, coerced);
-    }
-    let eff_param = blk.args.get(effc_caps.len())?;
-    let coerced_eff = coerce_hloml_val(eff_val, eff_param.ty, next_ssa, out_ops);
-    map.insert(eff_param.id, coerced_eff);
+    let mut resumed_val = eff_val;
 
-    for op in &blk.ops {
-        match op {
-            OpKind::Generic {
-                op_name,
-                operands,
-                results,
-                attrs,
-            } => {
-                if op_name == "hloml.continue_deep" {
-                    let raw_resume = operands.get(1).and_then(|v| map.get(&v.id).copied())?;
-                    return Some(coerce_hloml_val(raw_resume, perf_res_ty, next_ssa, out_ops));
+    for blk in effc_fn.blocks.iter().take(1) {
+        for (cap_v, param_v) in effc_caps.iter().zip(blk.args.iter()) {
+            let coerced = coerce_hloml_val(*cap_v, param_v.ty, next_ssa, out_ops);
+            map.insert(param_v.id, coerced);
+        }
+        let eff_param = hloml_op_at(&blk.args, effc_caps.len());
+        let coerced_eff = coerce_hloml_val(eff_val, eff_param.ty, next_ssa, out_ops);
+        map.insert(eff_param.id, coerced_eff);
+
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } => {
+                    if op_name == "hloml.continue_deep" {
+                        let arg_v = hloml_op_at(operands, 1);
+                        let raw_resume = map.get(&arg_v.id).copied().unwrap_or(arg_v);
+                        resumed_val = coerce_hloml_val(raw_resume, perf_res_ty, next_ssa, out_ops);
+                    } else {
+                        let mapped_ops: Vec<SsaVal> = operands
+                            .iter()
+                            .map(|v| map.get(&v.id).copied().unwrap_or(*v))
+                            .collect();
+                        let mut mapped_res = Vec::with_capacity(results.len());
+                        for r in results {
+                            let nr = SsaVal {
+                                id: *next_ssa,
+                                ty: r.ty,
+                            };
+                            *next_ssa = next_ssa.saturating_add(1);
+                            map.insert(r.id, nr);
+                            mapped_res.push(nr);
+                        }
+                        out_ops.push(OpKind::Generic {
+                            op_name: op_name.clone(),
+                            operands: mapped_ops,
+                            results: mapped_res,
+                            attrs: attrs.clone(),
+                        });
+                    }
                 }
-                let mapped_ops: Vec<SsaVal> = operands
-                    .iter()
-                    .filter_map(|v| map.get(&v.id).copied())
-                    .collect();
-                if mapped_ops.len() != operands.len() {
-                    return None;
+                OpKind::FuncCall {
+                    callee,
+                    args,
+                    results,
+                } => {
+                    let mapped_args: Vec<SsaVal> = args
+                        .iter()
+                        .map(|v| map.get(&v.id).copied().unwrap_or(*v))
+                        .collect();
+                    let mut mapped_res = Vec::with_capacity(results.len());
+                    for r in results {
+                        let nr = SsaVal {
+                            id: *next_ssa,
+                            ty: r.ty,
+                        };
+                        *next_ssa = next_ssa.saturating_add(1);
+                        map.insert(r.id, nr);
+                        mapped_res.push(nr);
+                    }
+                    out_ops.push(OpKind::FuncCall {
+                        callee: callee.clone(),
+                        args: mapped_args,
+                        results: mapped_res,
+                    });
                 }
-                let mut mapped_res = Vec::with_capacity(results.len());
-                for r in results {
-                    let nr = SsaVal {
-                        id: *next_ssa,
-                        ty: r.ty,
-                    };
-                    *next_ssa = next_ssa.saturating_add(1);
-                    map.insert(r.id, nr);
-                    mapped_res.push(nr);
-                }
-                out_ops.push(OpKind::Generic {
-                    op_name: op_name.clone(),
-                    operands: mapped_ops,
-                    results: mapped_res,
-                    attrs: attrs.clone(),
-                });
+                OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
             }
-            OpKind::FuncCall {
-                callee,
-                args,
-                results,
-            } => {
-                let mapped_args: Vec<SsaVal> = args
-                    .iter()
-                    .filter_map(|v| map.get(&v.id).copied())
-                    .collect();
-                if mapped_args.len() != args.len() {
-                    return None;
-                }
-                let mut mapped_res = Vec::with_capacity(results.len());
-                for r in results {
-                    let nr = SsaVal {
-                        id: *next_ssa,
-                        ty: r.ty,
-                    };
-                    *next_ssa = next_ssa.saturating_add(1);
-                    map.insert(r.id, nr);
-                    mapped_res.push(nr);
-                }
-                out_ops.push(OpKind::FuncCall {
-                    callee: callee.clone(),
-                    args: mapped_args,
-                    results: mapped_res,
-                });
-            }
-            OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
         }
     }
-    None
-}
-
-/// Checks whether a single-block `@body_fn` is eligible for local deep-handler fusion.
-///
-/// # Arguments
-/// * `body_fn` - Candidate body [`FunctionSpec`].
-/// * `num_caps` - Number of leading captured environment arguments.
-/// * `has_linear_effc` - Whether the enclosing `effc` handler is a linear `continue_deep` handler.
-///
-/// # Returns
-/// `true` if `body_fn` has a single basic block and no non-fusable calls/effects.
-fn is_fusable_effect_body(
-    body_fn: &FunctionSpec,
-    num_caps: usize,
-    has_linear_effc: AttrFlag,
-) -> bool {
-    if body_fn.blocks.len() != 1
-        || body_fn.arg_types.len() != num_caps.saturating_add(1)
-        || body_fn.ret_types.len() != 1
-    {
-        return false;
-    }
-    let Some(blk) = body_fn.blocks.first() else {
-        return false;
-    };
-    blk.ops.iter().all(|op| match op {
-        OpKind::Generic { op_name, .. } => match op_name.as_str() {
-            "hloml.perform" => has_linear_effc == AttrFlag::Enabled,
-            "hloml.apply"
-            | "hloml.raise"
-            | "hloml.match_with_deep"
-            | "hloml.continue_with_shallow" => false,
-            _ => true,
-        },
-        OpKind::FuncReturn { operands } => operands.len() == 1,
-        OpKind::FuncCall { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => false,
-    })
+    resumed_val
 }
 
 /// Runs `hloml-fuse-local-effects`: fuses non-escaping linear state/reader `hloml.match_with_deep` +
@@ -1952,56 +2098,41 @@ pub fn fuse_local_effects(module: &MlirModuleSpec) -> MlirModuleSpec {
                 {
                     if op_name == "hloml.make_closure"
                         && let Some(MlirAttr::SymRef(sym)) = find_attr(attrs, "callee")
-                        && let Some(&res) = results.first()
                     {
+                        let res = hloml_op_at(results, 0);
                         closures.insert(res.id, (sym.clone(), operands.clone()));
-                    } else if op_name == "hloml.match_with_deep"
-                        && operands.len() == 5
-                        && let (
-                            Some(&body_cl),
-                            Some(&init_arg),
-                            Some(&retc_cl),
-                            Some(&effc_cl),
-                            Some(&match_res),
-                        ) = (
-                            operands.first(),
-                            operands.get(1),
-                            operands.get(2),
-                            operands.get(4),
-                            results.first(),
-                        )
-                        && let (Some((body_sym, body_caps)), Some((retc_sym, retc_caps))) =
+                    } else if op_name == "hloml.match_with_deep" {
+                        let body_cl = hloml_op_at(operands, 0);
+                        let init_arg = hloml_op_at(operands, 1);
+                        let retc_cl = hloml_op_at(operands, 2);
+                        let effc_cl = hloml_op_at(operands, 4);
+                        let match_res = hloml_op_at(results, 0);
+                        if let (Some((body_sym, body_caps)), Some((retc_sym, retc_caps))) =
                             (closures.get(&body_cl.id), closures.get(&retc_cl.id))
-                        && let (Some(body_fn), Some(retc_fn)) =
-                            (fn_map.get(body_sym), fn_map.get(retc_sym))
-                        && retc_fn.arg_types.len() == retc_caps.len().saturating_add(1)
-                    {
-                        let linear_effc = closures.get(&effc_cl.id).and_then(|(esym, ecaps)| {
-                            let efn = fn_map.get(esym)?;
-                            is_linear_effc_handler(efn, ecaps.len()).then_some((efn, ecaps))
-                        });
-                        let effc_flag = if linear_effc.is_some() {
-                            AttrFlag::Enabled
-                        } else {
-                            AttrFlag::Disabled
-                        };
-
-                        let bundle = EffectFusionBundle {
-                            body: (body_fn, body_caps),
-                            retc: (retc_fn, retc_caps),
-                            effc: linear_effc,
-                        };
-                        if is_fusable_effect_body(body_fn, body_caps.len(), effc_flag)
-                            && let Some(fused_val) = inline_with_bundle(
+                            && let (Some(body_fn), Some(retc_fn)) =
+                                (fn_map.get(body_sym), fn_map.get(retc_sym))
+                            && retc_fn.arg_types.len() == retc_caps.len().saturating_add(1)
+                        {
+                            let linear_effc =
+                                closures.get(&effc_cl.id).and_then(|(esym, ecaps)| {
+                                    let efn = fn_map.get(esym)?;
+                                    is_linear_effc_handler(efn, ecaps.len()).then_some((efn, ecaps))
+                                });
+                            let bundle = EffectFusionBundle {
+                                body: (body_fn, body_caps),
+                                retc: (retc_fn, retc_caps),
+                                effc: linear_effc,
+                            };
+                            if let Some(fused_val) = inline_with_bundle(
                                 &bundle,
                                 init_arg,
                                 match_res.ty,
                                 &mut next_ssa,
                                 &mut new_ops,
-                            )
-                        {
-                            subst.insert(match_res.id, fused_val);
-                            continue;
+                            ) {
+                                subst.insert(match_res.id, fused_val);
+                                continue;
+                            }
                         }
                     }
                 }
@@ -2025,7 +2156,7 @@ struct EffectFusionBundle<'a> {
     effc: Option<(&'a FunctionSpec, &'a Vec<SsaVal>)>,
 }
 
-/// Executes linear handler fusion from an [`EffectFusionBundle`].
+/// Executes single-block handler validation and linear effect fusion from an [`EffectFusionBundle`].
 ///
 /// # Arguments
 /// * `bundle` - [`EffectFusionBundle`] containing body, `retc`, and optional `effc`.
@@ -2045,97 +2176,149 @@ fn inline_with_bundle(
 ) -> Option<SsaVal> {
     let (body_fn, body_caps) = bundle.body;
     let (retc_fn, retc_caps) = bundle.retc;
-    let body_blk = body_fn.blocks.first()?;
-    let mut map: BTreeMap<u32, SsaVal> = BTreeMap::new();
-    for (cap_v, param_v) in body_caps.iter().zip(body_blk.args.iter()) {
-        let c = coerce_hloml_val(*cap_v, param_v.ty, next_ssa, out_ops);
-        map.insert(param_v.id, c);
+    if body_fn.arg_types.len() != body_caps.len().saturating_add(1) || body_fn.ret_types.len() != 1
+    {
+        return None;
     }
-    let arg_param = body_blk.args.get(body_caps.len())?;
-    let coerced_init = coerce_hloml_val(init_arg, arg_param.ty, next_ssa, out_ops);
-    map.insert(arg_param.id, coerced_init);
-
-    let mut body_ret: Option<SsaVal> = None;
+    let mut trial_ssa = *next_ssa;
+    let mut map: BTreeMap<u32, SsaVal> = BTreeMap::new();
     let mut trial_ops = Vec::new();
+    let mut b_val = init_arg;
 
-    for op in &body_blk.ops {
-        match op {
-            OpKind::Generic {
-                op_name,
-                operands,
-                results,
-                attrs,
-            } => {
-                if op_name == "hloml.perform" {
-                    let (effc_fn, effc_caps) = bundle.effc?;
-                    let eff_in = operands.first().and_then(|v| map.get(&v.id).copied())?;
-                    let perf_res = results.first()?;
-                    let resumed = inline_linear_effc_resume(
-                        effc_fn,
-                        effc_caps,
-                        eff_in,
-                        perf_res.ty,
-                        next_ssa,
-                        &mut trial_ops,
-                    )?;
-                    map.insert(perf_res.id, resumed);
-                    continue;
+    for body_blk in body_fn.blocks.iter().take(1) {
+        for (cap_v, param_v) in body_caps.iter().zip(body_blk.args.iter()) {
+            let c = coerce_hloml_val(*cap_v, param_v.ty, &mut trial_ssa, &mut trial_ops);
+            map.insert(param_v.id, c);
+        }
+        let arg_param = hloml_op_at(&body_blk.args, body_caps.len());
+        let coerced_init = coerce_hloml_val(init_arg, arg_param.ty, &mut trial_ssa, &mut trial_ops);
+        map.insert(arg_param.id, coerced_init);
+
+        for op in &body_blk.ops {
+            match op {
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } => {
+                    if matches!(
+                        op_name.as_str(),
+                        "hloml.apply"
+                            | "hloml.raise"
+                            | "hloml.match_with_deep"
+                            | "hloml.continue_with_shallow"
+                    ) {
+                        return None;
+                    }
+                    if op_name == "hloml.perform" {
+                        let (effc_fn, effc_caps) = bundle.effc?;
+                        let eff_op = hloml_op_at(operands, 0);
+                        let eff_in = map.get(&eff_op.id).copied().unwrap_or(eff_op);
+                        let perf_res = hloml_op_at(results, 0);
+                        let resumed = inline_linear_effc_resume(
+                            effc_fn,
+                            effc_caps,
+                            eff_in,
+                            perf_res.ty,
+                            &mut trial_ssa,
+                            &mut trial_ops,
+                        );
+                        map.insert(perf_res.id, resumed);
+                        continue;
+                    }
+                    let mapped_ops: Vec<SsaVal> = operands
+                        .iter()
+                        .map(|v| map.get(&v.id).copied().unwrap_or(*v))
+                        .collect();
+                    let mut mapped_res = Vec::with_capacity(results.len());
+                    for r in results {
+                        let nr = SsaVal {
+                            id: trial_ssa,
+                            ty: r.ty,
+                        };
+                        trial_ssa = trial_ssa.saturating_add(1);
+                        map.insert(r.id, nr);
+                        mapped_res.push(nr);
+                    }
+                    trial_ops.push(OpKind::Generic {
+                        op_name: op_name.clone(),
+                        operands: mapped_ops,
+                        results: mapped_res,
+                        attrs: attrs.clone(),
+                    });
                 }
-                let mapped_ops: Vec<SsaVal> = operands
-                    .iter()
-                    .filter_map(|v| map.get(&v.id).copied())
-                    .collect();
-                if mapped_ops.len() != operands.len() {
+                OpKind::FuncReturn { operands } => {
+                    let ret_op = hloml_op_at(operands, 0);
+                    b_val = map.get(&ret_op.id).copied().unwrap_or(ret_op);
+                }
+                OpKind::FuncCall { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {
                     return None;
                 }
-                let mut mapped_res = Vec::with_capacity(results.len());
-                for r in results {
-                    let nr = SsaVal {
-                        id: *next_ssa,
-                        ty: r.ty,
-                    };
-                    *next_ssa = next_ssa.saturating_add(1);
-                    map.insert(r.id, nr);
-                    mapped_res.push(nr);
-                }
-                trial_ops.push(OpKind::Generic {
-                    op_name: op_name.clone(),
-                    operands: mapped_ops,
-                    results: mapped_res,
-                    attrs: attrs.clone(),
-                });
-            }
-            OpKind::FuncReturn { operands } => {
-                body_ret = operands.first().and_then(|v| map.get(&v.id).copied());
-            }
-            OpKind::FuncCall { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {
-                return None;
             }
         }
     }
 
-    let b_val = body_ret?;
-    let retc_ret_ty = *retc_fn.ret_types.first()?;
+    let final_val = emit_inlined_retc_call(
+        retc_fn,
+        retc_caps,
+        b_val,
+        match_res_ty,
+        &mut trial_ssa,
+        &mut trial_ops,
+    );
+    *next_ssa = trial_ssa;
+    out_ops.append(&mut trial_ops);
+    Some(final_val)
+}
+
+/// Emits the return-clause call and result coercion for a fused `hloml.match_with_deep` site.
+///
+/// # Arguments
+/// * `retc_fn` - Return-clause [`FunctionSpec`].
+/// * `retc_caps` - Captured environment operands of `retc_fn`.
+/// * `body_val` - Normal return [`SsaVal`] computed by the fused body.
+/// * `match_res_ty` - Expected result [`MlirType`] of `hloml.match_with_deep`.
+/// * `trial_ssa` - Mutable SSA allocator.
+/// * `trial_ops` - Output operation buffer.
+///
+/// # Returns
+/// Coerced final [`SsaVal`] of type `match_res_ty`.
+fn emit_inlined_retc_call(
+    retc_fn: &FunctionSpec,
+    retc_caps: &[SsaVal],
+    body_val: SsaVal,
+    match_res_ty: MlirType,
+    trial_ssa: &mut u32,
+    trial_ops: &mut Vec<OpKind>,
+) -> SsaVal {
+    let retc_ret_ty = retc_fn
+        .ret_types
+        .first()
+        .copied()
+        .unwrap_or(MlirType::Hloml(HlomlType::Val));
     let mut retc_args = Vec::with_capacity(retc_fn.arg_types.len());
     for (&cap_v, &pty) in retc_caps.iter().zip(retc_fn.arg_types.iter()) {
-        retc_args.push(coerce_hloml_val(cap_v, pty, next_ssa, &mut trial_ops));
+        retc_args.push(coerce_hloml_val(cap_v, pty, trial_ssa, trial_ops));
     }
-    let val_pty = *retc_fn.arg_types.get(retc_caps.len())?;
-    retc_args.push(coerce_hloml_val(b_val, val_pty, next_ssa, &mut trial_ops));
+    let val_pty = retc_fn
+        .arg_types
+        .get(retc_caps.len())
+        .copied()
+        .unwrap_or(MlirType::Hloml(HlomlType::Val));
+    retc_args.push(coerce_hloml_val(body_val, val_pty, trial_ssa, trial_ops));
 
     let retc_out = SsaVal {
-        id: *next_ssa,
+        id: *trial_ssa,
         ty: retc_ret_ty,
     };
-    *next_ssa = next_ssa.saturating_add(1);
+    *trial_ssa = trial_ssa.saturating_add(1);
     trial_ops.push(OpKind::FuncCall {
         callee: retc_fn.sym_name.clone(),
         args: retc_args,
         results: vec![retc_out],
     });
-    let final_val = coerce_hloml_val(retc_out, match_res_ty, next_ssa, &mut trial_ops);
-    out_ops.append(&mut trial_ops);
-    Some(final_val)
+    coerce_hloml_val(retc_out, match_res_ty, trial_ssa, trial_ops)
 }
 
 /// Runs `--hloml-canonicalize`: local `box_val`/`unbox_val` & `pack_module`/`unpack_module` folding,
@@ -2170,5 +2353,7 @@ pub fn optimize_hloml(module: &MlirModuleSpec) -> MlirModuleSpec {
     let s2 = devirtualize_closures(&s1);
     let s3 = fuse_local_effects(&s2);
     let s4 = devirtualize_closures(&s3);
-    unbox_scalars_and_fold(&s4)
+    let mut s5 = unbox_scalars_and_fold(&s4);
+    prune_dead_private_functions(&mut s5);
+    s5
 }
