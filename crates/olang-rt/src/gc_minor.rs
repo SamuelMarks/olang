@@ -488,7 +488,7 @@ pub fn is_young_block(domain_state: &CamlDomainState, val: RuntimeValue) -> bool
     let addr = usize::try_from(val.raw()).unwrap_or(0);
     let start = domain_state.young_start.addr();
     let end = domain_state.young_end.addr();
-    addr >= start && addr < end
+    (start..end).contains(&addr)
 }
 
 /// Executes the generational + incremental major GC write barrier (`caml_modify`) storing `new_val` into `*field_ptr`.
@@ -539,7 +539,7 @@ pub unsafe fn caml_modify_barrier<M: OsMemoryPort>(
 
     let start = domain_state.young_start.addr();
     let end = domain_state.young_end.addr();
-    let field_in_young = f_addr >= start && f_addr < end;
+    let field_in_young = (start..end).contains(&f_addr);
     if !field_in_young && is_young_block(domain_state, new_val) {
         remset.insert(field_ptr);
     }

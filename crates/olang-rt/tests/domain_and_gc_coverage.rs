@@ -24,7 +24,7 @@ use olang_rt::gc_minor::{
     is_young_block, try_alloc_young,
 };
 use olang_rt::ports::{
-    HostMemoryPort, HostSyncPort, LockAttemptOutcome, OsMemoryPort, OsSyncPort,
+    ArenaRegion, HostMemoryPort, HostSyncPort, LockAttemptOutcome, OsMemoryPort, OsSyncPort,
     SimulatedMemoryPort, SimulatedSyncPort, SyncCondvarId, SyncFaultKind,
 };
 use olang_rt::value::RuntimeValue;
@@ -977,6 +977,87 @@ fn minor_gc_global_roots_and_young_bump_bounds() -> OlangResult<()> {
         )?;
         ds.clear_interrupt();
         mem.release_arena(young_arena)
+    }
+}
+
+/// Deterministically exercises `is_young_block` and `caml_modify_barrier` across addresses
+/// strictly below `young_start`, inside `[young_start, young_end)`, and at/above `young_end`.
+///
+/// Partitions a single contiguous `8192`-byte arena into `[low | young | high]` so address
+/// ordering is invariant to OS `mmap` direction, `brk` placement, and ASLR layout.
+///
+/// # Errors
+/// Returns [`OlangError`] if any arena slice, boundary classification, or remembered-set invariant fails.
+#[test]
+fn minor_gc_range_boundaries_below_inside_and_above_young_arena() -> OlangResult<()> {
+    let mem = SimulatedMemoryPort::new();
+    let slab = mem.allocate_arena(8192, 16)?;
+    let mut major = MajorHeap::new(HostMemoryPort);
+    let mut remset = RememberedSet::new();
+    let mut stats = MinorGcStats::default();
+
+    // SAFETY: `slab` owns `1024` contiguous zeroed `u64` words (`8192` bytes); carving
+    // non-overlapping `[0..256)`, `[256..768)`, and `[768..1024)` word sub-ranges stays in bounds.
+    unsafe {
+        let base = slab.word_ptr();
+        let low_hdr = base;
+        let young_sub =
+            ArenaRegion::from_parts(base.add(256), 4096, 16, slab.raw_base(), slab.raw_len(), 0);
+        let high_hdr = base.add(768);
+
+        let mut ds = CamlDomainState::from_minor_arena(DomainId(0), young_sub);
+        let hdr1 = GcHeaderWord::encode(Wosize::new(1)?, GcColor::Zero, BlockTag::Structured(0));
+        let low_blk = RuntimeValue::init_block_at(low_hdr, hdr1, RuntimeValue::UNIT.raw())?;
+        let high_blk = RuntimeValue::init_block_at(high_hdr, hdr1, RuntimeValue::UNIT.raw())?;
+        let young_blk = try_alloc_young(
+            &mut ds,
+            Wosize::new(1)?,
+            BlockTag::Structured(0),
+            RuntimeValue::UNIT.raw(),
+            &mut stats,
+        )?
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: String::from("young_blk allocation failed"),
+        })?;
+
+        let low_ptr = low_blk.as_block_ptr()?;
+        let young_ptr = young_blk.as_block_ptr()?;
+        let high_ptr = high_blk.as_block_ptr()?;
+
+        ensure(
+            low_ptr.addr() < ds.young_start.addr()
+                && young_ptr.addr() >= ds.young_start.addr()
+                && young_ptr.addr() < ds.young_end.addr()
+                && high_ptr.addr() >= ds.young_end.addr(),
+            "contiguous slab enforces low < young_start <= young < young_end <= high",
+        )?;
+        ensure(
+            !is_young_block(&ds, low_blk)
+                && is_young_block(&ds, young_blk)
+                && !is_young_block(&ds, high_blk),
+            "is_young_block classifies below, inside, and above young arena",
+        )?;
+
+        caml_modify_barrier(&ds, &mut remset, &mut major, low_ptr, young_blk)?;
+        ensure(
+            remset.len() == 1 && low_ptr.read() == young_blk.raw(),
+            "low non-young field -> young block recorded in remset",
+        )?;
+
+        caml_modify_barrier(&ds, &mut remset, &mut major, young_ptr, young_blk)?;
+        ensure(
+            remset.len() == 1 && young_ptr.read() == young_blk.raw(),
+            "young field -> young block skipped by remset",
+        )?;
+
+        caml_modify_barrier(&ds, &mut remset, &mut major, high_ptr, young_blk)?;
+        ensure(
+            remset.len() == 2 && high_ptr.read() == young_blk.raw(),
+            "high non-young field -> young block recorded in remset",
+        )?;
+
+        mem.release_arena(slab)
     }
 }
 

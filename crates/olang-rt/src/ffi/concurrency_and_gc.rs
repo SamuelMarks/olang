@@ -492,7 +492,7 @@ pub(super) fn ensure_promoted_to_major<const N: usize>(
         vals.iter().any(|v| {
             v.is_block() && {
                 let a = usize::try_from(v.raw()).unwrap_or(0);
-                a >= ystart && a <= yend
+                (ystart..=yend).contains(&a)
             }
         })
     });
