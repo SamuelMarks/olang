@@ -322,16 +322,53 @@ fn check_errors_oracle_outcomes_and_live_ocamlc() -> OlangResult<()> {
 let bad : int = "not_int"
 "#,
     )?;
+    let mock_ocamlc = real_tmp.join("mock_ocamlc.sh");
+    StdFs.write_bytes(
+        &mock_ocamlc,
+        b"#!/bin/sh\nprintf '%s\\n' 'Error: type mismatch' >&2\nexit 2\n",
+    )?;
+    StdFs.set_executable(&mock_ocamlc)?;
     run_check_errors(
         &live_ml,
         ErrorCheckDriverMode::OracleOcamlc,
-        Path::new("/opt/homebrew/bin/ocamlc.opt"),
-        &SandboxDirPath::new(real_tmp.join("sb"))?,
+        &mock_ocamlc,
+        &SandboxDirPath::new(real_tmp.join("sb_mock"))?,
         &StdFs,
         &OSProcessRunner,
     )?;
+    if let Some(live_ocamlc) = discover_optional_host_bin("ocamlc.opt") {
+        run_check_errors(
+            &live_ml,
+            ErrorCheckDriverMode::OracleOcamlc,
+            &live_ocamlc,
+            &SandboxDirPath::new(real_tmp.join("sb"))?,
+            &StdFs,
+            &OSProcessRunner,
+        )?;
+    }
     let _ = StdFs.remove_dir_all(&real_tmp);
     Ok(())
+}
+
+/// Searches `PATH` and standard Unix/Homebrew prefixes for an optional host executable.
+///
+/// # Arguments
+/// * `bin_name` - Executable filename to probe (e.g. `"ocamlc.opt"`).
+///
+/// # Returns
+/// `Some(path)` if `bin_name` exists on the host, or `None` when absent (such as clean-room CI).
+fn discover_optional_host_bin(bin_name: &str) -> Option<PathBuf> {
+    if std::env::var_os("OLANG_SKIP_LIVE_OCAML").is_some() {
+        return None;
+    }
+    let mut dirs: Vec<PathBuf> =
+        std::env::var_os("PATH").map_or_default(|val| std::env::split_paths(&val).collect());
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs.push(PathBuf::from("/usr/local/bin"));
+    dirs.push(PathBuf::from("/usr/bin"));
+    dirs.into_iter()
+        .map(|dir| dir.join(bin_name))
+        .find(|candidate| StdFs.exists(candidate))
 }
 
 /// Covers `run_check_errors` in `OlangFc1` mode across stub, matching, and mismatching diagnostics.

@@ -345,10 +345,16 @@ impl<'a> TypeChecker<'a> {
             self.env
                 .resolve_type_stamp(self.arena, path, self.source_map, span, self.symbols)?;
         let disp = match &path.module_path {
-            Some(mp) if !raw_disp.contains('.') => {
-                format!("{}.{raw_disp}", crate::resolve::format_mod_path(mp))
+            Some(mp) => {
+                let mp_str = crate::resolve::format_mod_path(mp);
+                let qualified = format!("{mp_str}.{}", path.name.as_str());
+                if !raw_disp.contains('.') || qualified.ends_with(&format!(".{raw_disp}")) {
+                    qualified
+                } else {
+                    raw_disp
+                }
             }
-            _ => raw_disp,
+            None => raw_disp,
         };
         if lowered_args.is_empty() {
             for p in [
@@ -4598,9 +4604,9 @@ fn peel_type_aliases(arena: &mut TypeArena, mut ty: TypeId) -> OlangResult<TypeI
             && let Some(expanded) = arena.expand_manifest(stamp, &args)?
         {
             ty = expanded;
-            continue;
+        } else {
+            break;
         }
-        return Ok(root);
     }
     arena.repr(ty)
 }
@@ -4645,9 +4651,7 @@ fn extract_format6_params(
     if stamp != builtin_stamps::OPTION {
         return Ok(None);
     }
-    let &[mut cur] = args.as_slice() else {
-        return Ok(None);
-    };
+    let mut cur = args.first().copied().unwrap_or(opt_root);
     let mut extracted = [cur; 6];
     for slot in &mut extracted {
         let step_root = peel_type_aliases(arena, cur)?;

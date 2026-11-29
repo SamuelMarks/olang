@@ -454,6 +454,21 @@ fn fiber_table_shallow_handlers_and_discontinue() -> OlangResult<()> {
             "ForwardToParent reaching root returns UnhandledEffect",
         )?;
 
+        // Nested 3-fiber `perform` -> `reperform` forwarding an unconsumed continuation:
+        let f_outer = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        let f_mid = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        let f_inner = ft.alloc_stack(HandlerKind::Deep, filter_all, handlers)?;
+        ft.enter_runstack(f_outer)?;
+        ft.enter_runstack(f_mid)?;
+        ft.enter_runstack(f_inner)?;
+        let k_mid = expect_intercepted(ft.perform(eff_1)?)?;
+        let k_out = expect_intercepted(ft.reperform(eff_1, k_mid)?)?;
+        ensure(k_out == k_mid, "reperform forwards unconsumed continuation")?;
+        let _ = ft.resume(k_out, RuntimeValue::TRUE, None)?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+        let _ = ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::UNIT))?;
+
         // Shallow handler `discontinue` with replacement handler + double discontinue!
         let f_shallow = ft.alloc_stack(HandlerKind::Shallow, filter_all, handlers)?;
         ft.enter_runstack(f_shallow)?;

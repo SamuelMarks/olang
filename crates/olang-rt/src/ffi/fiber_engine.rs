@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use olang_error::{OlangError, OlangResult};
+use olang_error::OlangResult;
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::{ArchCatchOutcome, HostFiberArchPort};
@@ -179,10 +179,13 @@ impl DomainFiberEngine {
     /// * `candidate_top` - Observed caller stack frame address.
     pub(super) fn update_root_stack_top(&mut self, candidate_top: usize) {
         if self.active_fiber == ROOT_HW_FIBER_ID
-            && let Some(root) = self.fibers.get_mut(&ROOT_HW_FIBER_ID)
-            && candidate_top > root.stack_top
+            && let Some(top_slot) = self
+                .fibers
+                .get_mut(&ROOT_HW_FIBER_ID)
+                .map(|r| &mut r.stack_top)
+                .filter(|top| candidate_top > **top)
         {
-            root.stack_top = candidate_top;
+            *top_slot = candidate_top;
         }
     }
 
@@ -204,19 +207,18 @@ impl DomainFiberEngine {
 
         let mut cur_opt = Some(self.active_fiber);
         let mut is_active = true;
-        while let Some(fid) = cur_opt {
-            let Some(slot) = self.fibers.get_mut(&fid) else {
-                break;
-            };
+        let arch = &*self.arch;
+        let fibers = &mut self.fibers;
+        while let Some(slot) = cur_opt.and_then(|fid| fibers.get_mut(&fid)) {
             let sp = if is_active {
                 current_sp
             } else {
                 local_chains.push(slot.saved_local_roots);
-                self.arch.saved_sp(slot.arch_ctx).unwrap_or(0)
+                arch.saved_sp(slot.arch_ctx).unwrap_or(0)
             };
             is_active = false;
-            if sp != 0 && slot.stack_top > sp && (slot.stack_base == 0 || sp >= slot.stack_base) {
-                ranges.push((sp, slot.stack_top));
+            if sp < slot.stack_top {
+                ranges.push((sp.max(slot.stack_base), slot.stack_top));
             }
             let h_ptr = slot.handlers.as_mut_ptr();
             // SAFETY: `slot.handlers` is a heap-pinned `[u64; 3]` array.
@@ -243,9 +245,9 @@ impl DomainFiberEngine {
         let fid = *self.continuations.get(&cont_id)?;
         let slot = self.fibers.get_mut(&fid)?;
         let range = if slot.started {
-            self.arch.saved_sp(slot.arch_ctx).and_then(|sp| {
-                (sp >= slot.stack_base && sp < slot.stack_top).then_some((sp, slot.stack_top))
-            })
+            self.arch
+                .saved_sp(slot.arch_ctx)
+                .map(|sp| (sp.max(slot.stack_base), slot.stack_top))
         } else {
             None
         };
@@ -260,18 +262,20 @@ impl DomainFiberEngine {
         &mut self,
     ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {
         let ids: Vec<i64> = self.continuations.keys().copied().collect();
+        let scans: Vec<ContinuationGcScan> = ids
+            .iter()
+            .filter_map(|&cid| self.continuation_gc_scan_data(cid))
+            .collect();
         let mut ranges = Vec::new();
         let mut slots = Vec::new();
         let mut chains = Vec::new();
-        for cid in ids {
-            if let Some((r_opt, s_vec, l_chain)) = self.continuation_gc_scan_data(cid) {
-                if let Some(r) = r_opt {
-                    ranges.push(r);
-                }
-                slots.extend(s_vec);
-                if !l_chain.is_null() {
-                    chains.push(l_chain);
-                }
+        for (r_opt, s_vec, l_chain) in scans {
+            if let Some(r) = r_opt {
+                ranges.push(r);
+            }
+            slots.extend(s_vec);
+            if !l_chain.is_null() {
+                chains.push(l_chain);
             }
         }
         (ranges, slots, chains)
@@ -288,38 +292,35 @@ impl DomainFiberEngine {
             .copied()
             .filter(|cid| !live_cont_ids.contains(cid))
             .collect();
-        for cid in dead_conts {
-            if let Some(fid) = self.continuations.remove(&cid) {
-                self.destroy_fiber_slot(fid);
-            }
+        let dead_slots: Vec<HwFiberSlot> = dead_conts
+            .iter()
+            .filter_map(|cid| self.continuations.remove(cid))
+            .filter_map(|fid| self.fibers.remove(&fid))
+            .collect();
+        for slot in &dead_slots {
+            release_fiber_slot(&self.arch, slot);
         }
     }
+}
 
-    /// Releases the native stack arena and architecture context for `fid` (`fid != 0`).
-    ///
-    /// # Arguments
-    /// * `fid` - Hardware fiber identifier (`0` is ignored).
-    fn destroy_fiber_slot(&mut self, fid: u64) {
-        if fid == ROOT_HW_FIBER_ID {
-            return;
-        }
-        if let Some(slot) = self.fibers.remove(&fid) {
-            let _ = self.arch.destroy_context(slot.arch_ctx);
-            if let Some(arena) = slot.arena {
-                // SAFETY: `arena` is no longer referenced by any live execution context.
-                let _ = unsafe { HostMemoryPort.release_arena(arena) };
-            }
-        }
+/// Releases the architecture context and backing `mmap` stack arena (if non-root) for `slot`.
+///
+/// # Arguments
+/// * `arch` - Owning [`HostFiberArchPort`] context table.
+/// * `slot` - Removed [`HwFiberSlot`] to tear down.
+fn release_fiber_slot(arch: &HostFiberArchPort, slot: &HwFiberSlot) {
+    let _ = arch.destroy_context(slot.arch_ctx);
+    if let Some(arena) = slot.arena {
+        // SAFETY: `arena` is no longer referenced by any live execution context.
+        let _ = unsafe { HostMemoryPort.release_arena(arena) };
     }
 }
 
 impl Drop for DomainFiberEngine {
     fn drop(&mut self) {
-        let fids: Vec<u64> = self.fibers.keys().copied().collect();
-        for fid in fids {
-            self.destroy_fiber_slot(fid);
+        while let Some((_, slot)) = self.fibers.pop_first() {
+            release_fiber_slot(&self.arch, &slot);
         }
-        let _ = self.arch.destroy_context(StackContextId(1));
     }
 }
 
@@ -332,7 +333,7 @@ impl Drop for DomainFiberEngine {
 /// Allocated `Cont_tag` [`RuntimeValue`].
 ///
 /// # Errors
-/// Returns [`OlangError`] if `MajorHeap` allocation fails.
+/// Returns [`olang_error::OlangError`] if `MajorHeap` allocation fails.
 fn alloc_cont_block(cont_id: i64) -> OlangResult<RuntimeValue> {
     let one = Wosize::new(1)?;
     let tagged = RuntimeValue::from_i64_wrapping(cont_id).raw();
@@ -355,32 +356,22 @@ fn alloc_cont_block(cont_id: i64) -> OlangResult<RuntimeValue> {
 /// Fresh `Cont_tag` [`RuntimeValue`].
 ///
 /// # Errors
-/// Returns [`OlangError`] on `mmap` stack or `MajorHeap` allocation failure.
+/// Returns [`olang_error::OlangError`] on `mmap` stack or `MajorHeap` allocation failure.
 pub(super) fn create_fiber_continuation(
     kind: HwFiberKind,
     eff_mode: EffDispatchMode,
     handlers: [u64; 3],
     init_thunk: u64,
 ) -> OlangResult<RuntimeValue> {
-    let cont_id = with_thread_domain(|tctx| -> OlangResult<i64> {
+    with_thread_domain(|tctx| -> OlangResult<i64> {
         let eng = &mut tctx.hw_fibers;
         let fid = eng.next_fiber_id;
         eng.next_fiber_id = eng.next_fiber_id.saturating_add(1);
         let arena = HostMemoryPort.allocate_arena(HW_FIBER_STACK_BYTES, 4096)?;
         let fid_usize = usize::try_from(fid).unwrap_or(0);
-        let arch_ctx = match eng.arch.init_stack_context(
-            arena.base_ptr(),
-            arena.byte_len(),
-            hw_fiber_entry_trampoline,
-            fid_usize,
-        ) {
-            Ok(c) => c,
-            Err(err) => {
-                // SAFETY: `arena` was just allocated and context initialization failed.
-                let _ = unsafe { HostMemoryPort.release_arena(arena) };
-                return Err(err);
-            }
-        };
+        let (base, len) = (arena.base_ptr(), arena.byte_len());
+        let tramp: extern "C" fn(usize) -> ! = hw_fiber_entry_trampoline;
+        let arch_ctx = eng.arch.init_stack_context(base, len, tramp, fid_usize)?;
         let base_addr = arena.base_ptr().addr();
         let top_addr = base_addr.saturating_add(arena.byte_len()) & !15_usize;
         eng.fibers.insert(
@@ -404,8 +395,8 @@ pub(super) fn create_fiber_continuation(
         eng.next_cont_id = eng.next_cont_id.saturating_add(1);
         eng.continuations.insert(cid, fid);
         Ok(cid)
-    })?;
-    alloc_cont_block(cont_id)
+    })
+    .and_then(alloc_cont_block)
 }
 
 /// Consumes a one-shot `Cont_tag` block (or already-extracted tagged `raw_fiber`), raising
@@ -432,10 +423,9 @@ pub(super) fn consume_cont_or_raw_fiber(cont_or_fib: RuntimeValue) -> u64 {
         raise_continuation_already_resumed();
     }
     let sentinel_word = RuntimeValue::from_i64_wrapping(CONSUMED_CONT_SENTINEL).raw();
-    if let Ok(ptr) = cont_or_fib.as_block_ptr() {
-        // SAFETY: Overwriting `Field(k, 0)` with immediate sentinel `-1`.
-        unsafe { ptr.write(sentinel_word) };
-    }
+    let ptr = or_raise_invalid_arg(cont_or_fib.as_block_ptr());
+    // SAFETY: Overwriting `Field(k, 0)` with immediate sentinel `-1`.
+    unsafe { ptr.write(sentinel_word) };
     let fid_opt = with_thread_domain(|tctx| tctx.hw_fibers.continuations.remove(&cid));
     let Some(fid) = fid_opt else {
         raise_continuation_already_resumed();
@@ -496,12 +486,14 @@ extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
     let (kind, init_thunk, cmd) = with_thread_domain(|tctx| {
         let eng = &mut tctx.hw_fibers;
         let cmd = eng.resume_cmd;
-        if let Some(slot) = eng.fibers.get_mut(&fid) {
-            slot.started = true;
-            (slot.kind, *slot.init_thunk, cmd)
-        } else {
-            (HwFiberKind::Deep, RuntimeValue::UNIT.raw(), cmd)
-        }
+        let (k, th) = eng.fibers.get_mut(&fid).map_or(
+            (HwFiberKind::Deep, RuntimeValue::UNIT.raw()),
+            |slot| {
+                slot.started = true;
+                (slot.kind, *slot.init_thunk)
+            },
+        );
+        (k, th, cmd)
     });
 
     let outcome = catch_caml_exception(|| {
@@ -537,16 +529,18 @@ extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
             .and_then(|s| s.parent)
             .unwrap_or(ROOT_HW_FIBER_ID);
         eng.active_fiber = parent_id;
-        if let Some(p_slot) = eng.fibers.get(&parent_id) {
-            // SAFETY: Restoring parent's `exn_handler` and `local_roots` before jumping to parent stack.
-            unsafe {
-                (*ds).exn_handler = p_slot.saved_exn_handler;
-                (*ds).local_roots = p_slot.saved_local_roots;
-            }
-            (&raw const *eng.arch, p_slot.arch_ctx)
-        } else {
-            (&raw const *eng.arch, StackContextId(1))
-        }
+        let p_ctx = eng
+            .fibers
+            .get(&parent_id)
+            .map_or(StackContextId(1), |p_slot| {
+                // SAFETY: Restoring parent's `exn_handler` and `local_roots` before jumping to parent stack.
+                unsafe {
+                    (*ds).exn_handler = p_slot.saved_exn_handler;
+                    (*ds).local_roots = p_slot.saved_local_roots;
+                }
+                p_slot.arch_ctx
+            });
+        (&raw const *eng.arch, p_ctx)
     });
 
     // SAFETY: `parent_ctx` is a valid suspended parent stack context in `*arch_ptr`.
@@ -657,19 +651,13 @@ unsafe fn drive_fiber_step(
 ) -> i64 {
     let frame_anchor: u64 = 0;
     let anchor_addr = (&raw const frame_anchor).addr();
-    let switch_pair = with_thread_domain(
-        |tctx| -> OlangResult<(*const HostFiberArchPort, StackContextId, StackContextId)> {
+    let switch_opt = with_thread_domain(
+        |tctx| -> Option<(*const HostFiberArchPort, StackContextId, StackContextId)> {
             let eng = &mut tctx.hw_fibers;
             eng.update_root_stack_top(anchor_addr);
             let caller_id = eng.active_fiber;
             let caller_ctx = {
-                let caller_slot =
-                    eng.fibers
-                        .get_mut(&caller_id)
-                        .ok_or_else(|| OlangError::RuntimeFault {
-                            subsystem: "fiber",
-                            reason: format!("unknown caller fiber {caller_id}"),
-                        })?;
+                let caller_slot = eng.fibers.get_mut(&caller_id)?;
                 // SAFETY: Saving caller's `exn_handler` and `local_roots` before entering `child_fid`.
                 unsafe {
                     caller_slot.saved_exn_handler = (*ds).exn_handler;
@@ -677,13 +665,7 @@ unsafe fn drive_fiber_step(
                 }
                 caller_slot.arch_ctx
             };
-            let child_slot =
-                eng.fibers
-                    .get_mut(&child_fid)
-                    .ok_or_else(|| OlangError::RuntimeFault {
-                        subsystem: "fiber",
-                        reason: format!("unknown child fiber {child_fid}"),
-                    })?;
+            let child_slot = eng.fibers.get_mut(&child_fid)?;
             if let Some(sh) = shallow_handlers {
                 *child_slot.handlers = sh;
             }
@@ -696,10 +678,12 @@ unsafe fn drive_fiber_step(
             let child_ctx = child_slot.arch_ctx;
             eng.resume_cmd = cmd;
             eng.active_fiber = child_fid;
-            Ok((&raw const *eng.arch, caller_ctx, child_ctx))
+            Some((&raw const *eng.arch, caller_ctx, child_ctx))
         },
     );
-    let (arch_ptr, caller_ctx, child_ctx) = or_raise_invalid_arg(switch_pair);
+    let Some((arch_ptr, caller_ctx, child_ctx)) = switch_opt else {
+        raise_continuation_already_resumed();
+    };
 
     // SAFETY: Switching from `caller_ctx` to `child_ctx` with no live `&mut ThreadDomainContext` borrow.
     or_raise_invalid_arg(unsafe { (*arch_ptr).switch_stacks(caller_ctx, child_ctx) });
@@ -718,7 +702,9 @@ unsafe fn drive_fiber_step(
             ev,
             FiberYieldEvent::Completed(_) | FiberYieldEvent::Raised(_)
         ) {
-            eng.destroy_fiber_slot(child_fid);
+            for slot in core::iter::once(child_fid).filter_map(|fid| eng.fibers.remove(&fid)) {
+                release_fiber_slot(&eng.arch, &slot);
+            }
         }
         (ev, h, mode)
     });

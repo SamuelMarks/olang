@@ -2324,13 +2324,14 @@ fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
     }
 }
 
-/// Compiles and links the conformance `.c` FFI stubs (`ffi_stubs.c`, `ffi_unboxed.c`, `ffi_alloc.c`)
-/// against `<caml/*.h>` and executes them end-to-end against `olang-rt` including mid-stub GC callbacks.
+/// Compiles the conformance `.c` FFI stubs (`ffi_stubs.c`, `ffi_unboxed.c`, `ffi_alloc.c`) into a temporary shared library.
+///
+/// # Returns
+/// Path to the compiled temporary shared library.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `cc`, `dlopen`, `dlsym`, or any conformance C FFI stub invocation fails.
-#[test]
-fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
+/// Returns [`OlangError`] if locating the workspace root or invoking `cc` fails.
+fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
         .parent()
@@ -2342,14 +2343,26 @@ fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
     let inputs_dir =
         workspace_root.join("tests/conformance/12_stdlib_lazy_weak_ephemeron_ffi/Inputs");
     let dylib_path = std::env::temp_dir().join(format!(
-        "libolang_ffi_conformance_{}.dylib",
-        std::process::id()
+        "libolang_ffi_conformance_{}.{}",
+        std::process::id(),
+        std::env::consts::DLL_EXTENSION
     ));
 
-    let status = std::process::Command::new("cc")
-        .arg("-shared")
-        .arg("-fPIC")
-        .arg("-Wl,-undefined,dynamic_lookup")
+    let mut cc_cmd = std::process::Command::new("cc");
+    cc_cmd.arg("-shared").arg("-fPIC");
+    #[cfg(target_os = "macos")]
+    {
+        cc_cmd.arg("-Wl,-undefined,dynamic_lookup");
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        cc_cmd.arg("-arch").arg("x86_64");
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        cc_cmd.arg("-arch").arg("arm64");
+    }
+    let status = cc_cmd
         .arg("-I")
         .arg(manifest_dir.join("include"))
         .arg(inputs_dir.join("ffi_stubs.c"))
@@ -2363,6 +2376,17 @@ fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
             reason: format!("cc failed: {e}"),
         })?;
     ensure(status.success(), "cc shared build")?;
+    Ok(dylib_path)
+}
+
+/// Compiles and links the conformance `.c` FFI stubs (`ffi_stubs.c`, `ffi_unboxed.c`, `ffi_alloc.c`)
+/// against `<caml/*.h>` and executes them end-to-end against `olang-rt` including mid-stub GC callbacks.
+///
+/// # Errors
+/// Returns [`OlangError`] if `cc`, `dlopen`, `dlsym`, or any conformance C FFI stub invocation fails.
+#[test]
+fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
+    let dylib_path = compile_conformance_c_stubs_dylib()?;
 
     let c_path = CString::new(dylib_path.to_string_lossy().as_bytes()).map_err(|e| {
         OlangError::RuntimeFault {

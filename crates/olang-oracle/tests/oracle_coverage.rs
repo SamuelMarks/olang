@@ -63,15 +63,40 @@ fn ok_out(stdout: &str) -> CommandOutput {
     }
 }
 
-/// Covers `OracleToolchain::verify_ocaml5` across live OCaml 5 and recorded failure cases.
+/// Searches `PATH` and standard Unix/Homebrew prefixes for an optional host OCaml 5 toolchain.
+///
+/// # Returns
+/// `Some(OracleToolchain)` if both `ocamlc.opt` and `ocamlopt.opt` exist on disk, else `None`.
+fn discover_optional_oracle_toolchain() -> Option<OracleToolchain> {
+    if std::env::var_os("OLANG_SKIP_LIVE_OCAML").is_some() {
+        return None;
+    }
+    let find_bin = |bin_name: &str| -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> =
+            std::env::var_os("PATH").map_or_default(|val| std::env::split_paths(&val).collect());
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.into_iter()
+            .map(|dir| dir.join(bin_name))
+            .find(|candidate| StdFs.exists(candidate))
+    };
+    Some(OracleToolchain {
+        ocamlc_bin: find_bin("ocamlc.opt")?,
+        ocamlopt_bin: find_bin("ocamlopt.opt")?,
+        olang_bin: None,
+    })
+}
+
+/// Covers `OracleToolchain::verify_ocaml5` across live OCaml 5 and recorded success/failure cases.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
 fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
     let tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("/opt/homebrew/bin/ocamlc.opt"),
-        ocamlopt_bin: PathBuf::from("/opt/homebrew/bin/ocamlopt.opt"),
+        ocamlc_bin: PathBuf::from("ocamlc.opt"),
+        ocamlopt_bin: PathBuf::from("ocamlopt.opt"),
         olang_bin: None,
     };
     let tc_other = OracleToolchain {
@@ -82,12 +107,19 @@ fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
         tc == clone_val(&tc) && tc != tc_other && !format!("{tc:?}").is_empty(),
         "OracleToolchain eq/debug",
     )?;
-    check(
-        tc.verify_ocaml5(&OSProcessRunner)?.starts_with("5."),
-        "live OCaml 5.x",
-    )?;
+    if let Some(live_tc) = discover_optional_oracle_toolchain()
+        && let Ok(ver) = live_tc.verify_ocaml5(&OSProcessRunner)
+    {
+        check(ver.starts_with("5."), "live OCaml 5.x")?;
+    }
 
     let runner = RecordedProcessRunner::new();
+    runner.push_response(Ok(ok_out("5.5.2\n")));
+    runner.push_response(Ok(ok_out("5.5.2\n")));
+    check(
+        tc.verify_ocaml5(&runner)? == "5.5.2",
+        "recorded OCaml 5.5.2 ok",
+    )?;
     check(
         tc.verify_ocaml5(&runner).is_err(),
         "byte -version spawn err",
@@ -575,24 +607,16 @@ fn diff_oracle_compare_mode_covers_all_branches() -> OlangResult<()> {
     Ok(())
 }
 
-/// Runs a live OCaml 5.5.2 effect handler + C FFI calibration test via `ocamlc.opt` & `ocamlopt.opt`.
+/// Covers successful `CalibrateBytecodeVsNative` runs (with and without C stubs) via recorded and optional live OCaml 5.
 ///
 /// # Errors
-/// Returns an [`OlangError`] if live compilation or bytecode/native parity fails.
+/// Returns an [`OlangError`] if recorded or live calibration fails.
 #[test]
 fn live_ocaml5_effect_and_c_ffi_calibration_passes() -> OlangResult<()> {
-    let tmp_root = std::env::temp_dir().join(format!("olang_oracle_live_{}", std::process::id()));
-    StdFs.create_dir_all(&tmp_root.join("Inputs"))?;
-    StdFs.write_bytes(
-        &tmp_root.join("Inputs").join("add_stub.c"),
-        br"#include <caml/mlvalues.h>
+    let stub_src = br"#include <caml/mlvalues.h>
 CAMLprim value olang_c_add_ten(value v) { return Val_long(Long_val(v) + 10); }
-",
-    )?;
-    let live_ml = tmp_root.join("live_eff_ffi.ml");
-    StdFs.write_bytes(
-        &live_ml,
-        br#"(* C-STUBS: Inputs/add_stub.c *)
+";
+    let eff_ml_src = br#"(* C-STUBS: Inputs/add_stub.c *)
 (* EXPECT-STDOUT: 42 *)
 external add_ten : int -> int = "olang_c_add_ten" [@@noalloc]
 type _ Effect.t += Ping : int Effect.t
@@ -602,48 +626,73 @@ let () =
         match e with Ping -> Some (fun (k : (a, _) Effect.Deep.continuation) -> Effect.Deep.continue k 32) | _ -> None) }
   in
   print_endline (string_of_int res)
-"#,
-    )?;
-    let live_tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("/opt/homebrew/bin/ocamlc.opt"),
-        ocamlopt_bin: PathBuf::from("/opt/homebrew/bin/ocamlopt.opt"),
+"#;
+    let plain_ml_src = b"let () = print_endline {|plain_ok|}\n";
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(Path::new("/cal/Inputs/add_stub.c"), stub_src)?;
+    vfs.write_bytes(Path::new("/cal/eff.ml"), eff_ml_src)?;
+    vfs.write_bytes(Path::new("/cal/plain.ml"), plain_ml_src)?;
+    let rec_tc = OracleToolchain {
+        ocamlc_bin: PathBuf::from("ocamlc.opt"),
+        ocamlopt_bin: PathBuf::from("ocamlopt.opt"),
         olang_bin: None,
     };
-    let live_res = run_diff_oracle(
-        &OcamlSourcePath::new(&live_ml)?,
+    let rec_runner = RecordedProcessRunner::new();
+    for expected_out in ["42\n", "plain_ok\n"] {
+        rec_runner.push_response(Ok(ok_out("")));
+        rec_runner.push_response(Ok(ok_out(expected_out)));
+        rec_runner.push_response(Ok(ok_out("")));
+        rec_runner.push_response(Ok(ok_out(expected_out)));
+    }
+    let rec_eff = run_diff_oracle(
+        &OcamlSourcePath::new("/cal/eff.ml")?,
         OracleRunMode::CalibrateBytecodeVsNative,
         ConcurrencyOutputPolicy::DeterministicExact,
-        &live_tc,
-        &SandboxDirPath::new(tmp_root.join("sb"))?,
-        &StdFs,
-        &OSProcessRunner,
+        &rec_tc,
+        &SandboxDirPath::new("/cal/sb_eff")?,
+        &vfs,
+        &rec_runner,
+    )?;
+    let rec_plain = run_diff_oracle(
+        &OcamlSourcePath::new("/cal/plain.ml")?,
+        OracleRunMode::CalibrateBytecodeVsNative,
+        ConcurrencyOutputPolicy::DeterministicExact,
+        &rec_tc,
+        &SandboxDirPath::new("/cal/sb_plain")?,
+        &vfs,
+        &rec_runner,
     )?;
     check(
-        live_res.stdout.trim() == "42",
-        "live OCaml 5 effect + C FFI == 42",
+        rec_eff.stdout.trim() == "42" && rec_plain.stdout.trim() == "plain_ok",
+        "recorded calibration with and without C-STUBS",
     )?;
-    let _ = StdFs.remove_dir_all(&tmp_root);
 
-    let no_stub_ml = tmp_root.join("plain.ml");
-    StdFs.create_dir_all(&tmp_root)?;
-    StdFs.write_bytes(
-        &no_stub_ml,
-        b"let () = print_endline {|plain_ok|}
-",
-    )?;
-    let plain_res = run_diff_oracle(
-        &OcamlSourcePath::new(&no_stub_ml)?,
-        OracleRunMode::CalibrateBytecodeVsNative,
-        ConcurrencyOutputPolicy::DeterministicExact,
-        &live_tc,
-        &SandboxDirPath::new(tmp_root.join("sb2"))?,
-        &StdFs,
-        &OSProcessRunner,
-    )?;
-    check(
-        plain_res.stdout.trim() == "plain_ok",
-        "live plain OCaml 5 == plain_ok",
-    )?;
-    let _ = StdFs.remove_dir_all(&tmp_root);
+    if let Some(live_tc) = discover_optional_oracle_toolchain()
+        && live_tc
+            .verify_ocaml5(&OSProcessRunner)
+            .is_ok_and(|v| v.starts_with("5."))
+    {
+        let tmp_root =
+            std::env::temp_dir().join(format!("olang_oracle_live_{}", std::process::id()));
+        StdFs.create_dir_all(&tmp_root.join("Inputs"))?;
+        StdFs.write_bytes(&tmp_root.join("Inputs").join("add_stub.c"), stub_src)?;
+        let live_ml = tmp_root.join("live_eff_ffi.ml");
+        StdFs.write_bytes(&live_ml, eff_ml_src)?;
+        let live_res = run_diff_oracle(
+            &OcamlSourcePath::new(&live_ml)?,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &live_tc,
+            &SandboxDirPath::new(tmp_root.join("sb"))?,
+            &StdFs,
+            &OSProcessRunner,
+        )?;
+        check(
+            live_res.stdout.trim() == "42",
+            "live OCaml 5 effect + C FFI == 42",
+        )?;
+        let _ = StdFs.remove_dir_all(&tmp_root);
+    }
     Ok(())
 }

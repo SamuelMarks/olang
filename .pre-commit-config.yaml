@@ -47,9 +47,14 @@ repos:
         name: Run workspace tests and verify 100% branch coverage
         entry: >-
           bash -c 'set -euo pipefail &&
+          COV_TARGET="${CARGO_TARGET_DIR:-target}" &&
+          mkdir -p "${COV_TARGET}" &&
           cargo test --workspace --quiet &&
-          CARGO_TARGET_DIR=target cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path target/llvm-cov-summary.json &&
-          cargo run --quiet -p olang-test -- coverage-audit --summary-json target/llvm-cov-summary.json'
+          if [ ! -f "${COV_TARGET}/debug/libolang_rt.a" ]; then
+            CARGO_TARGET_DIR="${COV_TARGET}" cargo build -p olang-rt --quiet;
+          fi &&
+          CARGO_TARGET_DIR="${COV_TARGET}" cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path "${COV_TARGET}/llvm-cov-summary.json" &&
+          cargo run --quiet -p olang-test -- coverage-audit --summary-json "${COV_TARGET}/llvm-cov-summary.json"'
         language: system
         pass_filenames: false
         always_run: true
@@ -65,10 +70,15 @@ repos:
         name: Add/update '% test coverage' shield in README.md
         entry: >-
           bash -c 'set -euo pipefail &&
-          if [ ! -f target/llvm-cov-summary.json ]; then
-            CARGO_TARGET_DIR=target cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path target/llvm-cov-summary.json;
+          COV_TARGET="${CARGO_TARGET_DIR:-target}" &&
+          mkdir -p "${COV_TARGET}" &&
+          if [ ! -f "${COV_TARGET}/llvm-cov-summary.json" ]; then
+            if [ ! -f "${COV_TARGET}/debug/libolang_rt.a" ]; then
+              CARGO_TARGET_DIR="${COV_TARGET}" cargo build -p olang-rt --quiet;
+            fi &&
+            CARGO_TARGET_DIR="${COV_TARGET}" cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path "${COV_TARGET}/llvm-cov-summary.json";
           fi &&
-          cargo run --quiet -p olang-test -- test-shield --summary-json target/llvm-cov-summary.json'
+          cargo run --quiet -p olang-test -- test-shield --summary-json "${COV_TARGET}/llvm-cov-summary.json"'
         language: system
         pass_filenames: false
         always_run: true

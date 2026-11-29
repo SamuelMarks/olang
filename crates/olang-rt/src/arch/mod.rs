@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Architecture-specific (`aarch64` Mach-O/ELF & `x86_64` SysV) machine-context trampolines.
+//! Architecture-specific (`aarch64` Mach-O/ELF & `x86_64` `SysV`) machine-context trampolines.
 //!
 //! Provides [`MachineContext`](crate::arch::MachineContext), portable stack-frame initializer calculators for both `aarch64`
 //! and `x86_64`, non-local C exception catch/unwind (`arch_try_call` / `arch_restore_context`),
@@ -186,7 +186,7 @@ unsafe extern "C" fn host_fiber_entry_trampoline() -> ! {
     );
 }
 
-/// Naked `x86_64` SysV fiber bootstrap trampoline invoking `r12(r13)` with root `rbp = 0` and 16-byte stack alignment.
+/// Naked `x86_64` `SysV` fiber bootstrap trampoline invoking `r12(r13)` with root `rbp = 0` and 16-byte stack alignment.
 ///
 /// # Safety
 /// Must only be jumped to via [`raw_switch_stacks`] with `r12` holding a valid [`FiberEntryFn`]
@@ -215,38 +215,38 @@ unsafe extern "C" fn host_fiber_entry_trampoline() -> ! {
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn raw_switch_stacks(from: *mut MachineContext, to: *const MachineContext) {
     // SAFETY: Caller guarantees `from` and `to` are valid 16-byte-aligned `MachineContext` pointers
-    // and target stack memory is live.
+    // and target stack memory is live. `x0` and `x1` are pinned so `to` is never allocated in `x19..x28`.
     unsafe {
         core::arch::asm!(
-            "stp x19, x20, [{from}, #0]",
-            "stp x21, x22, [{from}, #16]",
-            "stp x23, x24, [{from}, #32]",
-            "stp x25, x26, [{from}, #48]",
-            "stp x27, x28, [{from}, #64]",
-            "stp x29, x30, [{from}, #80]",
-            "stp d8,  d9,  [{from}, #96]",
-            "stp d10, d11, [{from}, #112]",
-            "stp d12, d13, [{from}, #128]",
-            "stp d14, d15, [{from}, #144]",
+            "stp x19, x20, [x0, #0]",
+            "stp x21, x22, [x0, #16]",
+            "stp x23, x24, [x0, #32]",
+            "stp x25, x26, [x0, #48]",
+            "stp x27, x28, [x0, #64]",
+            "stp x29, x30, [x0, #80]",
+            "stp d8,  d9,  [x0, #96]",
+            "stp d10, d11, [x0, #112]",
+            "stp d12, d13, [x0, #128]",
+            "stp d14, d15, [x0, #144]",
             "mov x9, sp",
             "adr x10, 2f",
-            "stp x9,  x10, [{from}, #160]",
-            "ldp x19, x20, [{to}, #0]",
-            "ldp x21, x22, [{to}, #16]",
-            "ldp x23, x24, [{to}, #32]",
-            "ldp x25, x26, [{to}, #48]",
-            "ldp x27, x28, [{to}, #64]",
-            "ldp x29, x30, [{to}, #80]",
-            "ldp d8,  d9,  [{to}, #96]",
-            "ldp d10, d11, [{to}, #112]",
-            "ldp d12, d13, [{to}, #128]",
-            "ldp d14, d15, [{to}, #144]",
-            "ldp x9,  x10, [{to}, #160]",
+            "stp x9,  x10, [x0, #160]",
+            "ldp x19, x20, [x1, #0]",
+            "ldp x21, x22, [x1, #16]",
+            "ldp x23, x24, [x1, #32]",
+            "ldp x25, x26, [x1, #48]",
+            "ldp x27, x28, [x1, #64]",
+            "ldp x29, x30, [x1, #80]",
+            "ldp d8,  d9,  [x1, #96]",
+            "ldp d10, d11, [x1, #112]",
+            "ldp d12, d13, [x1, #128]",
+            "ldp d14, d15, [x1, #144]",
+            "ldp x9,  x10, [x1, #160]",
             "mov sp, x9",
             "br x10",
             "2:",
-            from = in(reg) from,
-            to = in(reg) to,
+            in("x0") from,
+            in("x1") to,
             out("x9") _,
             out("x10") _,
             clobber_abi("C"),
@@ -265,30 +265,31 @@ pub unsafe fn raw_switch_stacks(from: *mut MachineContext, to: *const MachineCon
 /// by live 16-byte-aligned stacks.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn raw_switch_stacks(from: *mut MachineContext, to: *const MachineContext) {
-    // SAFETY: Caller guarantees `from` and `to` are valid `MachineContext` pointers.
+    // SAFETY: Caller guarantees `from` and `to` are valid `MachineContext` pointers; `rdi` and `rsi`
+    // are pinned so `to` is never allocated in `rbx`, `rbp`, or `r12..r15` and clobbered mid-load.
     unsafe {
         core::arch::asm!(
-            "mov [{from} + 0],  rbx",
-            "mov [{from} + 8],  rbp",
-            "mov [{from} + 16], r12",
-            "mov [{from} + 24], r13",
-            "mov [{from} + 32], r14",
-            "mov [{from} + 40], r15",
-            "mov [{from} + 48], rsp",
+            "mov [rdi + 0],  rbx",
+            "mov [rdi + 8],  rbp",
+            "mov [rdi + 16], r12",
+            "mov [rdi + 24], r13",
+            "mov [rdi + 32], r14",
+            "mov [rdi + 40], r15",
+            "mov [rdi + 48], rsp",
             "lea rax, [rip + 2f]",
-            "mov [{from} + 56], rax",
-            "mov rbx, [{to} + 0]",
-            "mov rbp, [{to} + 8]",
-            "mov r12, [{to} + 16]",
-            "mov r13, [{to} + 24]",
-            "mov r14, [{to} + 32]",
-            "mov r15, [{to} + 40]",
-            "mov rsp, [{to} + 48]",
-            "mov rax, [{to} + 56]",
+            "mov [rdi + 56], rax",
+            "mov rbx, [rsi + 0]",
+            "mov rbp, [rsi + 8]",
+            "mov r12, [rsi + 16]",
+            "mov r13, [rsi + 24]",
+            "mov r14, [rsi + 32]",
+            "mov r15, [rsi + 40]",
+            "mov rsp, [rsi + 48]",
+            "mov rax, [rsi + 56]",
             "jmp rax",
             "2:",
-            from = in(reg) from,
-            to = in(reg) to,
+            in("rdi") from,
+            in("rsi") to,
             out("rax") _,
             clobber_abi("C"),
         );
@@ -393,6 +394,7 @@ pub unsafe fn arch_try_call(
             "mov [rdi + 56], rax",
             "mov rbx, rdi",
             "mov r12, rsp",
+            "sub rsp, 128",
             "and rsp, -16",
             "mov rax, rsi",
             "mov rdi, rdx",
@@ -722,23 +724,23 @@ impl HostFiberArchPort {
 /// Caller must ensure `to` points to an initialized [`MachineContext`] backed by a live stack.
 #[cfg(target_arch = "aarch64")]
 pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
-    // SAFETY: Restores AAPCS64 callee-saved registers + `sp` from `*to` and jumps to saved `pc`.
+    // SAFETY: Restores AAPCS64 callee-saved registers + `sp` from `*to` (`x0`) and jumps to saved `pc`.
     unsafe {
         core::arch::asm!(
-            "ldp x19, x20, [{to}, #0]",
-            "ldp x21, x22, [{to}, #16]",
-            "ldp x23, x24, [{to}, #32]",
-            "ldp x25, x26, [{to}, #48]",
-            "ldp x27, x28, [{to}, #64]",
-            "ldp x29, x30, [{to}, #80]",
-            "ldp d8,  d9,  [{to}, #96]",
-            "ldp d10, d11, [{to}, #112]",
-            "ldp d12, d13, [{to}, #128]",
-            "ldp d14, d15, [{to}, #144]",
-            "ldp x9,  x10, [{to}, #160]",
+            "ldp x19, x20, [x0, #0]",
+            "ldp x21, x22, [x0, #16]",
+            "ldp x23, x24, [x0, #32]",
+            "ldp x25, x26, [x0, #48]",
+            "ldp x27, x28, [x0, #64]",
+            "ldp x29, x30, [x0, #80]",
+            "ldp d8,  d9,  [x0, #96]",
+            "ldp d10, d11, [x0, #112]",
+            "ldp d12, d13, [x0, #128]",
+            "ldp d14, d15, [x0, #144]",
+            "ldp x9,  x10, [x0, #160]",
             "mov sp, x9",
             "br x10",
-            to = in(reg) to,
+            in("x0") to,
             options(noreturn),
         );
     }
@@ -753,19 +755,19 @@ pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
 /// Caller must ensure `to` points to an initialized [`MachineContext`] backed by a live stack.
 #[cfg(target_arch = "x86_64")]
 pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
-    // SAFETY: Restores SysV callee-saved registers + `rsp` from `*to` and jumps to saved `rip`.
+    // SAFETY: Restores `SysV` callee-saved registers + `rsp` from `*to` (`rdi`) and jumps to saved `rip`.
     unsafe {
         core::arch::asm!(
-            "mov rbx, [{to} + 0]",
-            "mov rbp, [{to} + 8]",
-            "mov r12, [{to} + 16]",
-            "mov r13, [{to} + 24]",
-            "mov r14, [{to} + 32]",
-            "mov r15, [{to} + 40]",
-            "mov rsp, [{to} + 48]",
-            "mov rax, [{to} + 56]",
+            "mov rbx, [rdi + 0]",
+            "mov rbp, [rdi + 8]",
+            "mov r12, [rdi + 16]",
+            "mov r13, [rdi + 24]",
+            "mov r14, [rdi + 32]",
+            "mov r15, [rdi + 40]",
+            "mov rsp, [rdi + 48]",
+            "mov rax, [rdi + 56]",
             "jmp rax",
-            to = in(reg) to,
+            in("rdi") to,
             options(noreturn),
         );
     }

@@ -1865,9 +1865,7 @@ impl TypeArena {
             } => {
                 let eff_dom = if matches!(label, ParamLabel::Optional(_)) {
                     match self.repr(*domain).and_then(|root| self.get(root)) {
-                        Ok(Ty::Constr { stamp, args, .. })
-                            if *stamp == builtin_stamps::OPTION && args.len() == 1 =>
-                        {
+                        Ok(Ty::Constr { stamp, args, .. }) if *stamp == builtin_stamps::OPTION => {
                             args.first().copied().unwrap_or(*domain)
                         }
                         _ => *domain,

@@ -510,11 +510,10 @@ impl FnEmitState {
         self.lines
             .push(format!("    {z} = llvm.mlir.constant(0 : i64) : i64"));
         for id in ids {
-            if let Some(sp) = self.root_slot_ptrs.get(&id) {
-                self.lines.push(format!(
-                    "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
-                ));
-            }
+            let sp = self.root_slot_ptrs.get(&id).cloned().unwrap_or_default();
+            self.lines.push(format!(
+                "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
+            ));
         }
     }
 
@@ -544,11 +543,14 @@ impl FnEmitState {
                 .push(format!("    {z} = llvm.mlir.constant(0 : i64) : i64"));
             for dead_id in dead_ids {
                 self.active_root_ids.remove(&dead_id);
-                if let Some(sp) = self.root_slot_ptrs.get(&dead_id) {
-                    self.lines.push(format!(
-                        "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
-                    ));
-                }
+                let sp = self
+                    .root_slot_ptrs
+                    .get(&dead_id)
+                    .cloned()
+                    .unwrap_or_default();
+                self.lines.push(format!(
+                    "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
+                ));
             }
         }
         let mut bitmap: u64 = 0;

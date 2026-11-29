@@ -1221,12 +1221,9 @@ impl NativeCoroutineHost {
             }),
         });
         let self_addr = core::ptr::from_ref::<Self>(&*boxed).expose_provenance();
-        let real_child_ctx = boxed.arch.init_stack_context(
-            child_stack.base_ptr(),
-            child_stack.byte_len(),
-            native_coroutine_bootstrap,
-            self_addr,
-        )?;
+        let (base, len) = (child_stack.base_ptr(), child_stack.byte_len());
+        let boot: extern "C" fn(usize) -> ! = native_coroutine_bootstrap;
+        let real_child_ctx = boxed.arch.init_stack_context(base, len, boot, self_addr)?;
         boxed.child_ctx = real_child_ctx;
         Ok(boxed)
     }

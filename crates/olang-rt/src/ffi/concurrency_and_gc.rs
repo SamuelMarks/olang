@@ -20,10 +20,7 @@ use crate::gc_major::{
 use crate::gc_minor::{MinorRootBundle, collect_minor};
 use crate::marshal::alloc_boxed_nativeint;
 use crate::ports::HostMemoryPort;
-use crate::value::{
-    CONT_TAG_BYTE, DOUBLE_ARRAY_TAG_BYTE, DecodedHeader, FORWARD_TAG_BYTE, LAZY_TAG_BYTE,
-    RuntimeValue,
-};
+use crate::value::{CONT_TAG_BYTE, DecodedHeader, FORWARD_TAG_BYTE, LAZY_TAG_BYTE, RuntimeValue};
 
 use super::{
     AllocTarget, GlobalFfiInner, ThreadDomainContext, active_thread_domain_count,
@@ -63,6 +60,8 @@ impl ManagedMutex {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if *guard == Some(me) {
             drop(guard);
+            // SAFETY: Re-acquiring runtime mutator status before raising `Sys_error`.
+            unsafe { caml_acquire_runtime_system() };
             raise_named_with_rust_str("Sys_error", "Mutex.lock: Resource deadlock avoided");
         }
         while guard.is_some() {
@@ -134,37 +133,40 @@ fn spawned_domain_table() -> &'static Mutex<BTreeMap<i64, JoinHandle<()>>> {
 
 /// Walks `[young_ptr .. young_end)` header-by-header to build the exact set of allocated young
 /// block `RuntimeValue` addresses on `tctx`.
+///
+/// # Arguments
+/// * `tctx` - Thread-local [`ThreadDomainContext`] owning the minor arena.
+///
+/// # Returns
+/// Exact set of live young block first-field addresses (`u64`).
 fn build_exact_young_block_set(tctx: &ThreadDomainContext) -> HashSet<u64> {
     let mut set = HashSet::new();
-    let yp = tctx.state.young_ptr.addr();
+    let mut cur = tctx.state.young_ptr.addr();
     let yend = tctx.state.young_end.addr();
-    let ystart = tctx.state.young_start.addr();
-    if yp < ystart || yp >= yend || yp.trailing_zeros() < 3 {
-        return set;
-    }
-    let mut cur = yp;
     while cur.saturating_add(8) <= yend {
         let hdr_ptr = core::ptr::with_exposed_provenance::<u64>(cur);
         // SAFETY: `cur` lies within the mapped 8-byte-aligned `[young_ptr .. young_end)` region.
         let raw_hdr = unsafe { hdr_ptr.read() };
         let hdr = DecodedHeader::from_raw(raw_hdr);
-        let step_words = usize::try_from(hdr.wosize_words.saturating_add(1)).unwrap_or(0);
-        if step_words == 0 {
-            break;
-        }
-        let next = cur.saturating_add(step_words.saturating_mul(8));
-        if next > yend {
-            break;
-        }
+        let step_bytes = usize::try_from(hdr.wosize_words.saturating_add(1))
+            .unwrap_or(1)
+            .saturating_mul(8);
         let val_addr = u64::try_from(cur.saturating_add(8)).unwrap_or(0);
         set.insert(val_addr);
-        cur = next;
+        cur = cur.saturating_add(step_bytes);
     }
     set
 }
 
 /// Scans 8-byte-aligned native stack words in `ranges`, returning mutable slot pointers whose
 /// contents satisfy `pred`.
+///
+/// # Arguments
+/// * `ranges` - `(low_sp, high_top)` native stack address ranges to inspect.
+/// * `pred` - Word predicate selecting candidate GC root slots.
+///
+/// # Returns
+/// Mutable pointers to stack words matching `pred`.
 fn scan_native_stack_ranges<F: Fn(u64) -> bool>(
     ranges: &[(usize, usize)],
     pred: F,
@@ -186,6 +188,13 @@ fn scan_native_stack_ranges<F: Fn(u64) -> bool>(
 }
 
 /// Appends every slot pointer from a `CAMLparam` / `CAMLlocal` [`CamlRootsBlock`] chain to `out`.
+///
+/// # Arguments
+/// * `head` - Head pointer of the [`CamlRootsBlock`] linked list.
+/// * `out` - Destination root-slot pointer accumulator.
+///
+/// # Safety
+/// Every node reachable from `head` must be a live [`CamlRootsBlock`] with valid `tables` pointers.
 unsafe fn collect_caml_roots_chain_slots(mut head: *mut CamlRootsBlock, out: &mut Vec<*mut u64>) {
     while !head.is_null() {
         // SAFETY: `head` points to a valid `CAMLparam` frame on an active or suspended stack.
@@ -206,30 +215,28 @@ unsafe fn collect_caml_roots_chain_slots(mut head: *mut CamlRootsBlock, out: &mu
 
 /// Appends scannable field pointers of `MajorHeap` blocks that currently hold young values in
 /// `young_set` (covering lock-free `Atomic.compare_and_set` / `Atomic.exchange` writes).
+///
+/// # Arguments
+/// * `major_heap` - Shared [`MajorHeap`] inspected for major-to-young references.
+/// * `young_set` - Exact set of young block addresses on the promoting domain.
+/// * `out` - Destination root-slot pointer accumulator.
 fn collect_major_to_young_atomic_slots(
     major_heap: &MajorHeap<HostMemoryPort>,
     young_set: &HashSet<u64>,
     out: &mut Vec<*mut u64>,
 ) {
-    if young_set.is_empty() {
-        return;
-    }
     for addr in major_heap.live_block_addresses() {
-        let rv = RuntimeValue::from_raw(addr);
-        // SAFETY: `addr` is a registered live block in `major_heap`.
-        let Ok(hdr) = (unsafe { rv.read_header() }) else {
-            continue;
-        };
+        let base =
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(addr).unwrap_or(0));
+        // SAFETY: `addr` is a registered live 8-byte-aligned block in `major_heap` with header at `base[-1]`.
+        let hdr = DecodedHeader::from_raw(unsafe { base.sub(1).read() });
         if !hdr.is_scannable() {
             continue;
         }
-        let Ok(base) = rv.as_block_ptr() else {
-            continue;
-        };
         let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
         let start = usize::from(hdr.tag == BlockTag::Closure);
         for idx in start..n {
-            // SAFETY: `idx < wosize_words` on live block `rv`.
+            // SAFETY: `idx < wosize_words` on live block at `base`.
             let fptr = unsafe { base.add(idx) };
             let word = unsafe { fptr.read() };
             if young_set.contains(&word) {
@@ -241,6 +248,14 @@ fn collect_major_to_young_atomic_slots(
 
 /// Promotes all live young blocks on `tctx` (scanning `%gc_frame` native stack slots, suspended
 /// fibers, `dls_state`, `local_roots`, `globals`, and `MajorHeap` fields) into `inner.major_heap`.
+///
+/// # Arguments
+/// * `tctx` - Promoting domain's [`ThreadDomainContext`].
+/// * `inner` - Locked [`GlobalFfiInner`] state owning `MajorHeap` and global roots.
+/// * `caller_sp` - Approximate native stack pointer of the mutator triggering minor GC.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if minor-to-major promotion fails.
 pub(super) fn promote_domain_minor_with_sp(
     tctx: &mut ThreadDomainContext,
     inner: &mut GlobalFfiInner,
@@ -315,36 +330,28 @@ fn expand_reachable_continuations_fixed_point(
     loop {
         while let Some(&s_ptr) = seed_slots.get(cursor) {
             cursor = cursor.saturating_add(1);
-            if !s_ptr.is_null() {
-                // SAFETY: `s_ptr` is a validated root slot.
-                let w = unsafe { s_ptr.read() };
-                if major_heap.has_block_raw(w) && visited_blocks.insert(w) {
-                    worklist.push(w);
-                }
+            // SAFETY: `s_ptr` is a validated non-null root slot.
+            let w = unsafe { s_ptr.read() };
+            if major_heap.has_block_raw(w) && visited_blocks.insert(w) {
+                worklist.push(w);
             }
         }
         let Some(blk_raw) = worklist.pop() else {
-            if cursor >= seed_slots.len() {
-                break;
-            }
-            continue;
+            break;
         };
-        let rv = RuntimeValue::from_raw(blk_raw);
-        // SAFETY: `blk_raw` is a live block in `major_heap`.
-        let Ok(hdr) = (unsafe { rv.read_header() }) else {
-            continue;
-        };
-        if hdr.tag.to_byte() == CONT_TAG_BYTE && hdr.wosize_words >= 1 {
-            // SAFETY: `Cont_tag` block has at least 1 payload word (`cont_id`).
-            let cid = unsafe { rv.read_field(0) }
-                .ok()
-                .and_then(|v| v.to_int63().ok())
+        let base =
+            core::ptr::with_exposed_provenance_mut::<u64>(usize::try_from(blk_raw).unwrap_or(0));
+        // SAFETY: `blk_raw` is a live 8-byte-aligned block in `major_heap` with header at `base[-1]`.
+        let hdr = DecodedHeader::from_raw(unsafe { base.sub(1).read() });
+        if hdr.tag.to_byte() == CONT_TAG_BYTE {
+            // SAFETY: Every `MajorHeap` block has `wosize_words >= 1`; `Cont_tag` slot 0 holds `cont_id`.
+            let cid = RuntimeValue::from_raw(unsafe { base.read() })
+                .to_int63()
                 .map_or(-1, OcamlInt63::raw);
-            if cid > 0
-                && reached_conts.insert(cid)
-                && let Some((range_opt, h_slots, l_chain)) =
-                    tctx.hw_fibers.continuation_gc_scan_data(cid)
+            if let Some((range_opt, h_slots, l_chain)) =
+                tctx.hw_fibers.continuation_gc_scan_data(cid)
             {
+                let _ = reached_conts.insert(cid);
                 seed_slots.extend(h_slots);
                 if !l_chain.is_null() {
                     // SAFETY: `l_chain` is the suspended fiber's saved `CAMLparam` chain.
@@ -356,41 +363,36 @@ fn expand_reachable_continuations_fixed_point(
                 }
             }
         }
-        enqueue_block_children(rv, hdr, major_heap, &mut visited_blocks, &mut worklist);
+        enqueue_block_children(base, hdr, major_heap, &mut visited_blocks, &mut worklist);
     }
     reached_conts
 }
 
-/// Pushes scannable child pointers of `rv` onto `worklist` during continuation reachability BFS.
+/// Pushes scannable child pointers of `base` onto `worklist` during continuation reachability BFS.
+///
+/// # Arguments
+/// * `base` - Field-0 pointer of the inspected `MajorHeap` block.
+/// * `hdr` - Decoded header of the block at `base`.
+/// * `major_heap` - Shared [`MajorHeap`] membership oracle.
+/// * `visited` - Visited block address set.
+/// * `worklist` - Pending block address BFS queue.
 fn enqueue_block_children(
-    rv: RuntimeValue,
+    base: *const u64,
     hdr: DecodedHeader,
     major_heap: &MajorHeap<HostMemoryPort>,
     visited: &mut HashSet<u64>,
     worklist: &mut Vec<u64>,
 ) {
-    if hdr.is_scannable()
-        && hdr.tag.to_byte() != LAZY_TAG_BYTE
-        && let Ok(base) = rv.as_block_ptr()
-    {
-        let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
-        let start = usize::from(hdr.tag == BlockTag::Closure);
-        for i in start..n {
-            // SAFETY: `i < wosize_words`.
-            let child = unsafe { base.add(i).read() };
-            if major_heap.has_block_raw(child) && visited.insert(child) {
-                worklist.push(child);
-            }
-        }
-    } else if (hdr.tag.to_byte() == LAZY_TAG_BYTE || hdr.tag.to_byte() == FORWARD_TAG_BYTE)
-        && hdr.wosize_words >= 1
-    {
-        // SAFETY: `Lazy_tag` / `Forward_tag` block has field 0.
-        if let Ok(f0) = unsafe { rv.read_field(0) }
-            && major_heap.has_block_raw(f0.raw())
-            && visited.insert(f0.raw())
-        {
-            worklist.push(f0.raw());
+    if !hdr.is_scannable() {
+        return;
+    }
+    let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
+    let start = usize::from(hdr.tag == BlockTag::Closure);
+    for i in start..n {
+        // SAFETY: `i < wosize_words` on live `MajorHeap` block at `base`.
+        let child = unsafe { base.add(i).read() };
+        if major_heap.has_block_raw(child) && visited.insert(child) {
+            worklist.push(child);
         }
     }
 }
@@ -398,6 +400,9 @@ fn enqueue_block_children(
 /// Runs a complete major GC cycle (`Gc.full_major` / `Gc.major` / `Gc.compact`), sweeping dead
 /// blocks, clearing dead `Weak`/`Ephemeron` entries, releasing unreachable fibers, and invoking
 /// queued `Gc.finalise` and `Gc.finalise_last` callbacks.
+///
+/// # Arguments
+/// * `caller_sp` - Approximate caller stack pointer for root scanning.
 pub(super) fn run_full_major_gc_cycle(caller_sp: usize) {
     let runnable = with_thread_domain(|tctx| {
         with_global_inner(|inner| {
@@ -521,6 +526,12 @@ pub(super) fn ensure_promoted_to_major<const N: usize>(
 }
 
 /// Constructs an OCaml `Option` (`None = Val_int(0)`, `Some x = Block(0, [x])`).
+///
+/// # Arguments
+/// * `opt` - Optional [`RuntimeValue`] payload.
+///
+/// # Returns
+/// Encoded OCaml `'a option` word.
 fn encode_ocaml_option(opt: Option<RuntimeValue>) -> i64 {
     opt.map_or_else(
         || RuntimeValue::from_i64_wrapping(0).raw().cast_signed(),
@@ -535,6 +546,12 @@ fn encode_ocaml_option(opt: Option<RuntimeValue>) -> i64 {
 }
 
 /// Decodes an OCaml `'a option` (`None` -> `None`, `Some x` -> `Some(x)`).
+///
+/// # Arguments
+/// * `val` - Encoded OCaml `'a option` [`RuntimeValue`].
+///
+/// # Returns
+/// `Some(payload)` for `Some`, or `None` for `None`.
 fn decode_ocaml_option(val: RuntimeValue) -> Option<RuntimeValue> {
     if val.is_immediate() {
         None
@@ -545,6 +562,12 @@ fn decode_ocaml_option(val: RuntimeValue) -> Option<RuntimeValue> {
 }
 
 /// Shallowly clones a heap block into `MajorHeap` (used by `Weak.get_copy` / `Ephemeron.get_*_copy`).
+///
+/// # Arguments
+/// * `val` - Source [`RuntimeValue`] to duplicate if heap-allocated.
+///
+/// # Returns
+/// Cloned `MajorHeap` [`RuntimeValue`] (or `val` unchanged when immediate/zero-sized).
 fn shallow_clone_value(val: RuntimeValue) -> RuntimeValue {
     if val.is_immediate() {
         return val;
@@ -569,6 +592,14 @@ fn shallow_clone_value(val: RuntimeValue) -> RuntimeValue {
 }
 
 /// Top-level dispatcher for concurrency, GC, weak/ephemeron, lazy, array, `Obj`, and `Sys` primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` is handled here, else `None`.
 pub(super) fn dispatch_concurrency_gc_sys_prim(
     prim: &str,
     params: &[i64],
@@ -590,6 +621,13 @@ pub(super) fn dispatch_concurrency_gc_sys_prim(
 }
 
 /// Extracts `params[idx]` as [`RuntimeValue`] (defaulting to `Val_unit`).
+///
+/// # Arguments
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `idx` - Zero-based parameter index.
+///
+/// # Returns
+/// Decoded [`RuntimeValue`].
 #[inline]
 fn param_rv(params: &[i64], idx: usize) -> RuntimeValue {
     RuntimeValue::from_raw(
@@ -602,12 +640,27 @@ fn param_rv(params: &[i64], idx: usize) -> RuntimeValue {
 }
 
 /// Extracts `params[idx]` as untagged `i64`.
+///
+/// # Arguments
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `idx` - Zero-based parameter index.
+///
+/// # Returns
+/// Untagged 63-bit integer value (`0` if non-immediate).
 #[inline]
 fn param_int(params: &[i64], idx: usize) -> i64 {
     param_rv(params, idx).to_int63().map_or(0, OcamlInt63::raw)
 }
 
 /// Dispatches `Array`, `Float.Array`, and `Atomic.make_contended` primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_array_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64> {
     match prim {
         "%floatarray_length" => {
@@ -700,6 +753,14 @@ fn dispatch_array_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i
 }
 
 /// Dispatches `Obj` (`%obj_*`, `caml_obj_*`) primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_obj_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64> {
     match prim {
         "%obj_is_int" => Some(
@@ -707,30 +768,6 @@ fn dispatch_obj_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64
                 .raw()
                 .cast_signed(),
         ),
-        "%obj_field" | "%field0" => {
-            let idx = if prim == "%field0" {
-                0
-            } else {
-                usize::try_from(param_int(params, 1).max(0)).unwrap_or(0)
-            };
-            let blk = param_rv(params, 0);
-            // SAFETY: Reading field `idx` (uniform or `Double_array_tag` block).
-            let hdr = or_raise_invalid_arg(unsafe { blk.read_header() });
-            if hdr.tag.to_byte() == DOUBLE_ARRAY_TAG_BYTE {
-                let f = or_raise_invalid_arg(unsafe { blk.read_double_field(idx) });
-                let b = or_raise_invalid_arg(with_global_inner(|inner| {
-                    inner.major_heap.alloc_double(f)
-                }));
-                Some(b.raw().cast_signed())
-            } else {
-                Some(
-                    or_raise_invalid_arg(unsafe { blk.read_field(idx) })
-                        .raw()
-                        .cast_signed(),
-                )
-            }
-        }
-        "%obj_set_field" => Some(obj_set_field_impl(params)),
         "caml_obj_tag" => {
             let rv = param_rv(params, 0);
             let tag_i64 = if rv.is_immediate() {
@@ -788,33 +825,15 @@ fn dispatch_obj_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64
     }
 }
 
-/// Implements `%obj_set_field` with generational write barrier.
-fn obj_set_field_impl(params: &[i64]) -> i64 {
-    let blk = param_rv(params, 0);
-    let idx = usize::try_from(param_int(params, 1).max(0)).unwrap_or(0);
-    let val = param_rv(params, 2);
-    // SAFETY: Writing field `idx` with write barrier on `blk`.
-    let hdr = or_raise_invalid_arg(unsafe { blk.read_header() });
-    if hdr.tag.to_byte() == DOUBLE_ARRAY_TAG_BYTE {
-        let f = or_raise_invalid_arg(unsafe { val.read_double() });
-        or_raise_invalid_arg(unsafe { blk.write_double_field(idx, f) });
-    } else {
-        let ptr = or_raise_invalid_arg(blk.as_block_ptr());
-        if idx >= usize::try_from(hdr.wosize_words).unwrap_or(0) {
-            raise_named_with_rust_str("Invalid_argument", "index out of bounds");
-        }
-        // SAFETY: `ptr.add(idx)` is in-bounds.
-        unsafe {
-            super::caml_modify(
-                ptr.add(idx).cast::<isize>(),
-                isize::from_ne_bytes(val.raw().to_ne_bytes()),
-            );
-        }
-    }
-    RuntimeValue::UNIT.raw().cast_signed()
-}
-
 /// Implements `caml_obj_dup` and `caml_obj_with_tag`.
+///
+/// # Arguments
+/// * `prim` - `"caml_obj_dup"` or `"caml_obj_with_tag"`.
+/// * `params` - Raw parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// Duplicated block word.
 fn obj_dup_or_retag(prim: &str, params: &[i64], caller_sp: usize) -> i64 {
     let (new_tag_opt, raw_src) = if prim == "caml_obj_with_tag" {
         let t = BlockTag::from_byte(u8::try_from(param_int(params, 0).clamp(0, 255)).unwrap_or(0));
@@ -847,6 +866,12 @@ fn obj_dup_or_retag(prim: &str, params: &[i64], caller_sp: usize) -> i64 {
 }
 
 /// Spawns a child OS domain thread and returns `(raw_handle, domain_id)`.
+///
+/// # Arguments
+/// * `entry_fn` - Child domain entry `unit -> unit` closure [`RuntimeValue`].
+///
+/// # Returns
+/// 2-tuple `(raw_handle, domain_id)` word.
 fn spawn_child_domain(entry_fn: RuntimeValue) -> i64 {
     let entry_raw = entry_fn.raw();
     let mut pin_slot = Box::new(entry_raw);
@@ -910,6 +935,14 @@ fn spawn_child_domain(entry_fn: RuntimeValue) -> i64 {
 }
 
 /// Dispatches `Domain` and `Domain.DLS` primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_domain_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64> {
     match prim {
         "caml_domain_self" => {
@@ -980,7 +1013,54 @@ fn dispatch_domain_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<
     }
 }
 
+/// Looks up `id` in [`mutex_table`], dropping the table lock before raising `Invalid_argument` if absent.
+///
+/// # Arguments
+/// * `id` - Candidate `Mutex.t` handle ID.
+/// * `ctx` - Diagnostic primitive name for `Invalid_argument`.
+///
+/// # Returns
+/// Cloned [`ManagedMutex`] handle.
+fn lookup_mutex_or_raise(id: i64, ctx: &str) -> Arc<ManagedMutex> {
+    let found = mutex_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id)
+        .cloned();
+    let Some(mtx) = found else {
+        raise_named_with_rust_str("Invalid_argument", ctx);
+    };
+    mtx
+}
+
+/// Looks up `id` in [`condvar_table`], dropping the table lock before raising `Invalid_argument` if absent.
+///
+/// # Arguments
+/// * `id` - Candidate `Condition.t` handle ID.
+/// * `ctx` - Diagnostic primitive name for `Invalid_argument`.
+///
+/// # Returns
+/// Cloned [`ManagedCondvar`] handle.
+fn lookup_condvar_or_raise(id: i64, ctx: &str) -> Arc<ManagedCondvar> {
+    let found = condvar_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&id)
+        .cloned();
+    let Some(cond) = found else {
+        raise_named_with_rust_str("Invalid_argument", ctx);
+    };
+    cond
+}
+
 /// Dispatches `Mutex` and `Condition` primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_mutex_cond_prim(prim: &str, params: &[i64]) -> Option<i64> {
     match prim {
         "caml_ml_mutex_new" => {
@@ -992,12 +1072,7 @@ fn dispatch_mutex_cond_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(RuntimeValue::from_i64_wrapping(id).raw().cast_signed())
         }
         "caml_ml_mutex_lock" => {
-            let mtx = mutex_table()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&param_int(params, 0))
-                .cloned()
-                .unwrap_or_else(|| raise_named_with_rust_str("Invalid_argument", "Mutex.lock"));
+            let mtx = lookup_mutex_or_raise(param_int(params, 0), "Mutex.lock");
             // SAFETY: Release STW participation across blocking OS mutex wait.
             unsafe { caml_release_runtime_system() };
             mtx.lock_current();
@@ -1005,12 +1080,7 @@ fn dispatch_mutex_cond_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_ml_mutex_try_lock" => {
-            let mtx = mutex_table()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&param_int(params, 0))
-                .cloned()
-                .unwrap_or_else(|| raise_named_with_rust_str("Invalid_argument", "Mutex.try_lock"));
+            let mtx = lookup_mutex_or_raise(param_int(params, 0), "Mutex.try_lock");
             Some(
                 RuntimeValue::from_bool(mtx.try_lock_current())
                     .raw()
@@ -1018,12 +1088,7 @@ fn dispatch_mutex_cond_prim(prim: &str, params: &[i64]) -> Option<i64> {
             )
         }
         "caml_ml_mutex_unlock" => {
-            let mtx = mutex_table()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get(&param_int(params, 0))
-                .cloned()
-                .unwrap_or_else(|| raise_named_with_rust_str("Invalid_argument", "Mutex.unlock"));
+            let mtx = lookup_mutex_or_raise(param_int(params, 0), "Mutex.unlock");
             mtx.unlock_current();
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
@@ -1071,19 +1136,13 @@ fn dispatch_mutex_cond_prim(prim: &str, params: &[i64]) -> Option<i64> {
 }
 
 /// Atomically releases `mtx_id`, sleeps on `cond_id`, and re-locks `mtx_id`.
+///
+/// # Arguments
+/// * `cond_id` - Registered `Condition.t` handle ID.
+/// * `mtx_id` - Registered `Mutex.t` handle ID.
 fn condition_wait_impl(cond_id: i64, mtx_id: i64) {
-    let cond = condvar_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&cond_id)
-        .cloned()
-        .unwrap_or_else(|| raise_named_with_rust_str("Invalid_argument", "Condition.wait"));
-    let mtx = mutex_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&mtx_id)
-        .cloned()
-        .unwrap_or_else(|| raise_named_with_rust_str("Invalid_argument", "Condition.wait"));
+    let cond = lookup_condvar_or_raise(cond_id, "Condition.wait");
+    let mtx = lookup_mutex_or_raise(mtx_id, "Condition.wait");
     let mut ep_guard = cond
         .epoch
         .lock()
@@ -1104,6 +1163,15 @@ fn condition_wait_impl(cond_id: i64, mtx_id: i64) {
 }
 
 /// Evaluates a newly claimed `Lazy` `thunk` and transitions `target_lazy` in `MajorHeap`.
+///
+/// # Arguments
+/// * `thunk` - Claimed `unit -> 'a` closure [`RuntimeValue`].
+/// * `target_lazy` - Target `Lazy_tag` block [`RuntimeValue`].
+/// * `mode` - [`LazyForceMode`] (`Standard` or `ValOnly`).
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// Forced value word.
 fn eval_claimed_lazy_thunk(
     thunk: RuntimeValue,
     target_lazy: RuntimeValue,
@@ -1155,6 +1223,14 @@ fn eval_claimed_lazy_thunk(
 }
 
 /// Dispatches `Lazy` and `CamlinternalLazy` runtime primitives (`Lazy_tag`, `Forward_tag`, `Undefined`).
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_lazy_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64> {
     match prim {
         "caml_lazy_make_block" => {
@@ -1269,9 +1345,7 @@ pub(super) fn force_lazy_block_rt(lazy_bits: i64, caller_sp: usize) -> i64 {
     }
     // SAFETY: `target` is a live heap block.
     let hdr = or_raise_invalid_arg(unsafe { target.read_header() });
-    if hdr.tag != BlockTag::Lazy
-        && !with_global_inner(|inner| inner.major_heap.is_registered_lazy(target))
-    {
+    if hdr.tag != BlockTag::Lazy {
         return target.raw().cast_signed();
     }
     let undef = super::alloc_exn_packet_named("Undefined", &[])
@@ -1283,6 +1357,12 @@ pub(super) fn force_lazy_block_rt(lazy_bits: i64, caller_sp: usize) -> i64 {
 }
 
 /// Extracts `WeakArrayId` stored in `Field(owner, 0)`.
+///
+/// # Arguments
+/// * `owner` - `Weak.t` owner block [`RuntimeValue`].
+///
+/// # Returns
+/// Extracted [`WeakArrayId`].
 fn extract_weak_id(owner: RuntimeValue) -> WeakArrayId {
     // SAFETY: `owner` is a `caml_weak_create` block with `WeakArrayId` in slot 0.
     let raw = or_raise_invalid_arg(unsafe { owner.read_field(0) })
@@ -1292,6 +1372,12 @@ fn extract_weak_id(owner: RuntimeValue) -> WeakArrayId {
 }
 
 /// Extracts `EphemeronId` stored in `Field(owner, 0)`.
+///
+/// # Arguments
+/// * `owner` - Ephemeron owner block [`RuntimeValue`].
+///
+/// # Returns
+/// Extracted [`EphemeronId`].
 fn extract_ephem_id(owner: RuntimeValue) -> EphemeronId {
     // SAFETY: `owner` is a `caml_ephemeron_create` block with `EphemeronId` in slot 0.
     let raw = or_raise_invalid_arg(unsafe { owner.read_field(0) })
@@ -1301,6 +1387,14 @@ fn extract_ephem_id(owner: RuntimeValue) -> EphemeronId {
 }
 
 /// Dispatches `Weak` (`caml_weak_*`) primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_weak_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64> {
     match prim {
         "caml_weak_create" => {
@@ -1372,6 +1466,14 @@ fn dispatch_weak_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i6
 }
 
 /// Dispatches `Ephemeron` (`caml_ephemeron_*`) primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_ephemeron_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64> {
     match prim {
         "caml_ephemeron_create" => {
@@ -1463,6 +1565,12 @@ fn dispatch_ephemeron_prim(prim: &str, params: &[i64], caller_sp: usize) -> Opti
 }
 
 /// Implements `caml_ephemeron_blit_key`.
+///
+/// # Arguments
+/// * `params` - `[src, src_ofs, dst, dst_ofs, len]` raw parameter slice.
+///
+/// # Returns
+/// `Val_unit` word.
 fn ephemeron_blit_key_impl(params: &[i64]) -> i64 {
     let s = extract_ephem_id(param_rv(params, 0));
     let sofs = usize::try_from(param_int(params, 1).max(0)).unwrap_or(0);
@@ -1491,6 +1599,14 @@ fn ephemeron_blit_key_impl(params: &[i64]) -> i64 {
 }
 
 /// Dispatches `Gc` collection, finaliser, and `Memprof` primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+/// * `caller_sp` - Approximate caller stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_gc_cycle_and_finaliser_prim(
     prim: &str,
     params: &[i64],
@@ -1569,6 +1685,12 @@ fn dispatch_gc_cycle_and_finaliser_prim(
 }
 
 /// Dispatches `Gc` statistics and control-record primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
     match prim {
         "caml_get_minor_free" => {
@@ -1598,12 +1720,10 @@ fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
                 let f0 = inner.major_heap.alloc_double(promoted_cnt)?;
                 let f1 = inner.major_heap.alloc_double(promoted_cnt)?;
                 let f2 = inner.major_heap.alloc_double(maj)?;
-                let blk = inner.major_heap.alloc_shr(
-                    Wosize::new(3)?,
-                    BlockTag::Structured(0),
-                    RuntimeValue::UNIT.raw(),
-                    None,
-                )?;
+                let (tag0, unit) = (BlockTag::Structured(0), RuntimeValue::UNIT.raw());
+                let blk = inner
+                    .major_heap
+                    .alloc_shr(Wosize::new(3)?, tag0, unit, None)?;
                 // SAFETY: `blk` has 3 words.
                 unsafe { write_block_words_unchecked(blk, &[f0.raw(), f1.raw(), f2.raw()]) };
                 Ok(blk)
@@ -1627,12 +1747,10 @@ fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
                     ti(100),
                     ti(70_000),
                 ];
-                let blk = inner.major_heap.alloc_shr(
-                    Wosize::new(11)?,
-                    BlockTag::Structured(0),
-                    RuntimeValue::UNIT.raw(),
-                    None,
-                )?;
+                let (tag0, unit) = (BlockTag::Structured(0), RuntimeValue::UNIT.raw());
+                let blk = inner
+                    .major_heap
+                    .alloc_shr(Wosize::new(11)?, tag0, unit, None)?;
                 // SAFETY: `blk` has 11 words matching `Gc.control`.
                 unsafe { write_block_words_unchecked(blk, &words) };
                 Ok(blk)
@@ -1675,12 +1793,10 @@ fn build_gc_stat_record() -> i64 {
             tag_int(0),
             tag_int(st.major_collections),
         ];
-        let blk = inner.major_heap.alloc_shr(
-            Wosize::new(17)?,
-            BlockTag::Structured(0),
-            RuntimeValue::UNIT.raw(),
-            None,
-        )?;
+        let (tag0, unit) = (BlockTag::Structured(0), RuntimeValue::UNIT.raw());
+        let blk = inner
+            .major_heap
+            .alloc_shr(Wosize::new(17)?, tag0, unit, None)?;
         // SAFETY: `blk` has 17 words matching `Gc.stat`.
         unsafe { write_block_words_unchecked(blk, &words) };
         Ok(blk)
@@ -1688,92 +1804,37 @@ fn build_gc_stat_record() -> i64 {
     or_raise_invalid_arg(rec).raw().cast_signed()
 }
 
-/// Dispatches `Sys` argv, config, and environment query primitives.
+/// Dispatches optional `Sys` environment query primitives (`caml_sys_unsafe_getenv_opt`).
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_sys_env_prim(prim: &str, params: &[i64]) -> Option<i64> {
-    match prim {
-        "caml_sys_get_argv" => {
-            let tup = with_global_inner(|inner| -> OlangResult<RuntimeValue> {
-                let argv = inner.argv_strings.clone();
-                let exe = argv.first().map_or("olang", String::as_str);
-                let exe_s = inner.major_heap.alloc_string(exe.as_bytes())?;
-                let arr = if argv.is_empty() {
-                    RuntimeValue::atom(BlockTag::Structured(0))
-                } else {
-                    let mut elems = Vec::with_capacity(argv.len());
-                    for a in &argv {
-                        elems.push(inner.major_heap.alloc_string(a.as_bytes())?.raw());
-                    }
-                    let b = inner.major_heap.alloc_shr(
-                        Wosize::new(u64::try_from(elems.len()).unwrap_or(1))?,
-                        BlockTag::Structured(0),
-                        RuntimeValue::UNIT.raw(),
-                        None,
-                    )?;
-                    // SAFETY: `b` has `elems.len()` words.
-                    unsafe { write_block_words_unchecked(b, &elems) };
-                    b
-                };
-                let pair = inner.major_heap.alloc_shr(
-                    Wosize::new(2)?,
-                    BlockTag::Structured(0),
-                    RuntimeValue::UNIT.raw(),
-                    None,
-                )?;
-                // SAFETY: `pair` has 2 words.
-                unsafe { write_block_words_unchecked(pair, &[exe_s.raw(), arr.raw()]) };
-                Ok(pair)
-            });
-            Some(or_raise_invalid_arg(tup).raw().cast_signed())
-        }
-        "caml_sys_get_config" => {
-            let cfg = with_global_inner(|inner| -> OlangResult<RuntimeValue> {
-                let os = inner.major_heap.alloc_string(b"Unix")?;
-                let ws = RuntimeValue::from_i64_wrapping(64).raw();
-                let be = RuntimeValue::from_bool(cfg!(target_endian = "big")).raw();
-                let blk = inner.major_heap.alloc_shr(
-                    Wosize::new(3)?,
-                    BlockTag::Structured(0),
-                    RuntimeValue::UNIT.raw(),
-                    None,
-                )?;
-                // SAFETY: `blk` has 3 words `(os_type, word_size, big_endian)`.
-                unsafe { write_block_words_unchecked(blk, &[os.raw(), ws, be]) };
-                Ok(blk)
-            });
-            Some(or_raise_invalid_arg(cfg).raw().cast_signed())
-        }
-        "caml_sys_getenv" => {
-            // SAFETY: Reading env var name from `String_tag`.
-            let key_b =
-                or_raise_invalid_arg(unsafe { param_rv(params, 0).string_bytes() }).to_vec();
-            let key = String::from_utf8_lossy(&key_b);
-            let Ok(val) = std::env::var(key.as_ref()) else {
-                let nf = super::alloc_exn_packet_named("Not_found", &[]);
-                // SAFETY: Raising `Not_found`.
-                unsafe { raise_raw_bucket_noreturn(nf.raw()) };
-            };
-            let s = or_raise_invalid_arg(with_global_inner(|inner| {
-                inner.major_heap.alloc_string(val.as_bytes())
-            }));
-            Some(s.raw().cast_signed())
-        }
-        "caml_sys_unsafe_getenv_opt" => {
-            // SAFETY: Reading env var name from `String_tag`.
-            let key_b =
-                or_raise_invalid_arg(unsafe { param_rv(params, 0).string_bytes() }).to_vec();
-            let key = String::from_utf8_lossy(&key_b);
-            let opt = std::env::var(key.as_ref()).ok().map(|v| {
-                or_raise_invalid_arg(with_global_inner(|inner| {
-                    inner.major_heap.alloc_string(v.as_bytes())
-                }))
-            });
-            Some(encode_ocaml_option(opt))
-        }
-        _ => None,
+    if prim != "caml_sys_unsafe_getenv_opt" {
+        return None;
     }
+    // SAFETY: Reading env var name from `String_tag`.
+    let key_b = or_raise_invalid_arg(unsafe { param_rv(params, 0).string_bytes() }).to_vec();
+    let key = String::from_utf8_lossy(&key_b);
+    let opt = std::env::var(key.as_ref()).ok().map(|v| {
+        or_raise_invalid_arg(with_global_inner(|inner| {
+            inner.major_heap.alloc_string(v.as_bytes())
+        }))
+    });
+    Some(encode_ocaml_option(opt))
 }
 
 /// Dispatches `Callback`, filesystem-query `Sys`, and `Printexc` primitives.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
 fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
     match prim {
         "caml_register_named_value" => {
@@ -1786,11 +1847,6 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             register_named_value_rust(&name, vp);
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
-        "caml_sys_const_big_endian" => Some(
-            RuntimeValue::from_bool(cfg!(target_endian = "big"))
-                .raw()
-                .cast_signed(),
-        ),
         "caml_sys_random_seed" => {
             let nanos = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1807,26 +1863,16 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             }));
             Some(arr.raw().cast_signed())
         }
-        "caml_sys_file_exists" | "caml_sys_is_directory" | "caml_sys_is_regular_file" => {
+        "caml_sys_is_directory" | "caml_sys_is_regular_file" => {
             // SAFETY: Reading path string.
             let pb = or_raise_invalid_arg(unsafe { param_rv(params, 0).string_bytes() }).to_vec();
             let path = std::path::Path::new(std::str::from_utf8(&pb).unwrap_or(""));
-            let res = match prim {
-                "caml_sys_file_exists" => path.exists(),
-                "caml_sys_is_directory" => path.is_dir(),
-                _ => path.is_file(),
+            let res = if prim == "caml_sys_is_directory" {
+                path.is_dir()
+            } else {
+                path.is_file()
             };
             Some(RuntimeValue::from_bool(res).raw().cast_signed())
-        }
-        "caml_sys_getcwd" => {
-            let cwd = std::env::current_dir()
-                .ok()
-                .and_then(|p| p.into_os_string().into_string().ok())
-                .unwrap_or_else(|| String::from("."));
-            let s = or_raise_invalid_arg(with_global_inner(|inner| {
-                inner.major_heap.alloc_string(cwd.as_bytes())
-            }));
-            Some(s.raw().cast_signed())
         }
         "caml_sys_time" => {
             let secs = SystemTime::now()
@@ -1843,8 +1889,6 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             }));
             Some(s.raw().cast_signed())
         }
-        "caml_record_backtrace" => Some(RuntimeValue::UNIT.raw().cast_signed()),
-        "caml_backtrace_status" => Some(RuntimeValue::from_bool(false).raw().cast_signed()),
         "caml_get_exception_raw_backtrace" | "caml_get_current_callstack" => Some(
             RuntimeValue::atom(BlockTag::Structured(0))
                 .raw()

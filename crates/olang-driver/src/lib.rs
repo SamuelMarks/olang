@@ -59,7 +59,8 @@ use olang_types::{
 pub use cli::{CompanionLibrary, DriverInput, OlangDriverArgs, OlangDriverCommand, StdlibLinkMode};
 pub use dep_graph::{UnitDepNode, toposort_units, unit_name_from_path};
 pub use startup::{
-    LinkedUnitSpec, append_unit_export_wrappers, dynamic_slot_names, synthesize_startup_llvm_mlir,
+    LinkedUnitSpec, append_unit_export_wrappers, append_unit_export_wrappers_nested,
+    collect_nested_slot_paths, dynamic_slot_names, synthesize_startup_llvm_mlir,
 };
 pub use stdlib_cache::{DriverToolchainPaths, PreparedStdlib, compile_ml_unit_to_object};
 
@@ -780,9 +781,9 @@ fn emit_single_unit_llvm_artifact(
         optimize_oml(&raw_oml)
     };
     let (raw_llvm, _) = convert_oml_to_llvm_text(&typed.unit_name, &oml_spec);
-    let slot_paths = startup::collect_nested_slot_paths(&typed.sig_body, &typed.arena);
+    let slot_paths = collect_nested_slot_paths(&typed.sig_body, &typed.arena);
     let wrapped_llvm = if flavor == SourceFlavor::Impl {
-        startup::append_unit_export_wrappers_nested(&raw_llvm, &typed.unit_name, &slot_paths)
+        append_unit_export_wrappers_nested(&raw_llvm, &typed.unit_name, &slot_paths)
     } else {
         raw_llvm
     };

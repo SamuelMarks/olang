@@ -1672,13 +1672,14 @@ fn align_functor_result_param_stamps(
         return Ok(r_impl);
     };
     let mut subst = BTreeMap::new();
-    for (tname, &impl_st) in &ib.types {
-        if let Some(&targ_st) = tb.types.get(tname)
+    for (tname, &targ_st) in &tb.types {
+        if let Some(&impl_st) = ib.types.get(tname)
             && impl_st != targ_st
         {
             let disp = arena
                 .get_type_decl(targ_st)
-                .map_or_else(|| tname.clone(), |d| d.display_name.clone());
+                .map_or(tname.as_str(), |d| d.display_name.as_str())
+                .to_owned();
             let repl = arena.alloc(Ty::Constr {
                 stamp: targ_st,
                 display_name: disp,
@@ -1816,7 +1817,8 @@ fn collect_param_arg_type_subst(
                 } else {
                     let actual_disp = actual_decl
                         .as_ref()
-                        .map_or_else(|| tname.clone(), |d| d.display_name.clone());
+                        .map_or(tname.as_str(), |d| d.display_name.as_str())
+                        .to_owned();
                     arena.alloc(Ty::Constr {
                         stamp: actual_st,
                         display_name: actual_disp,
@@ -1833,7 +1835,8 @@ fn collect_param_arg_type_subst(
     for (tname_k, &actual_st) in &all_arg_types {
         let actual_disp = arena
             .get_type_decl(actual_st)
-            .map_or_else(|| tname_k.clone(), |d| d.display_name.clone());
+            .map_or(tname_k.as_str(), |d| d.display_name.as_str())
+            .to_owned();
         matched.push((tname_k.clone(), actual_st, actual_disp));
     }
     for (tname, actual_st, actual_disp) in matched {

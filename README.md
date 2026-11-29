@@ -6,15 +6,16 @@
 ![test coverage](https://img.shields.io/badge/test_coverage-100%25-brightgreen)
 [![CI & Release](https://github.com/SamuelMarks/olang/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/olang/actions/workflows/ci.yml)
 
-**`olang`** is a clean-room **OCaml 5.x** compiler frontend, multi-level MLIR dialect suite, and differential verification harness written in **Rust** atop **LLVM / MLIR 23** (`melior` + `mlir-sys`). Modeled directly on the architecture and testing discipline of **[LLVM Flang](https://flang.llvm.org/)** (`flang -fc1`, `HLFIR` → `FIR`, `fir-opt`, `llvm-lit`, and `FileCheck`), `olang` brings OCaml 5—including **algebraic effect handlers**, **multicore domains**, **GADTs**, **row-polymorphic variants and objects**, **applicative/generative functors**, and **generational GC / C FFI semantics**—into the LLVM ecosystem under the **`Apache-2.0 WITH LLVM-exception`** license.
+**`olang`** is a clean-room **OCaml 5.5.2** compiler, multi-level MLIR optimizer, LLVM 23 native code generator, multicore/fiber runtime (`olang-rt`), standard library (`stdlib/`), and differential verification harness written in **Rust** atop **LLVM / MLIR 23** (`melior` + `mlir-sys`). Modeled directly on the architecture and testing discipline of **[LLVM Flang](https://flang.llvm.org/)** (`flang`, `flang -fc1`, `HLFIR` → `FIR`, `fir-opt`, `flang-rt`, `llvm-lit`, and `FileCheck`), `olang` brings OCaml 5.0–5.5.2—including **deep/shallow algebraic effect handlers & `effect` match arms**, **multicore domains & interior `[@atomic]` record fields**, **labeled tuples & `iarray`**, **polymorphic parameters & modular explicits**, **GADTs**, **row-polymorphic variants and objects**, **applicative/generative functors**, and **generational/major GC & `<caml/*.h>` C FFI**—into the LLVM ecosystem under the **`Apache-2.0 WITH LLVM-exception`** license.
 
 | Property | Details |
 | :--- | :--- |
-| **Source Language** | OCaml 5.x (`.ml` implementations & `.mli` module interfaces) |
-| **Implementation Language** | Rust (Edition 2024, strict typestate & hexagonal port architecture) |
-| **Compiler Backend** | LLVM 23 & MLIR 23 (`melior` `0.29`, `mlir-sys` `230`, dynamic IRDL dialects) |
+| **Source Language** | OCaml 5.5.2 (`.ml` implementations, `.mli` interfaces, `.c` FFI stubs, 71-unit clean-room `stdlib/`) |
+| **Implementation Language** | Rust (Edition 2024, 19-crate workspace, strict typestate & hexagonal port architecture) |
+| **Compiler Backend** | LLVM 23 & MLIR 23 (`melior` `0.29`, `mlir-sys` `230`, dynamic IRDL dialects, native `.o`/executable codegen) |
 | **MLIR Dialects** | `hloml` (High-Level OCaml 5, cf. Flang `HLFIR`) & `oml` (Low-Level Runtime/GC/Fiber ABI, cf. Flang `FIR`) |
-| **Verification Stack** | `llvm-lit` + `FileCheck`, pure-Rust semantic drivers, black-box OCaml 5.x differential oracle, deterministic fuzzer |
+| **Runtime & Stdlib** | `olang-rt` (`libolang_rt.a`, `aarch64`/`x86_64` fibers, multicore STW GC, `<caml/*.h>`) + clean-room `stdlib/` |
+| **Verification Stack** | `llvm-lit` + `FileCheck`, semantic drivers, black-box `ocamlopt.opt` `5.5.2` differential oracle, 1,000-seed fuzzer |
 | **License** | [`Apache-2.0 WITH LLVM-exception`](LICENSE) across 100% of tracked files ([REUSE](REUSE.toml)-compliant) |
 
 ---
@@ -31,6 +32,7 @@
 5. [Repository Layout](#repository-layout)
 6. [Prerequisites & Building](#prerequisites--building)
 7. [Command-Line Tools Reference](#command-line-tools-reference)
+   - [`olang` — Native OCaml 5.5.2 Compiler & Linker Driver](#olang--native-ocaml-552-compiler--linker-driver)
    - [`olang-opt` — MLIR Dialect Optimizer & Diagnostic Verifier](#olang-opt--mlir-dialect-optimizer--diagnostic-verifier)
    - [`olang-fc1` — Compiler Frontend Phase Driver](#olang-fc1--compiler-frontend-phase-driver)
    - [`olang-test` — Unified LIT, Oracle, Corpus, Fuzzer & Audit Harness](#olang-test--unified-lit-oracle-corpus-fuzzer--audit-harness)
@@ -61,7 +63,7 @@ The reference OCaml native compiler (`ocamlopt`) lowers typed Lambda/Flambda IR 
 
 1. **Compile-Time Typestates**: Invalid state transitions are unrepresentable at compile time. For example, `MlirEngine<Unregistered>` cannot parse or verify OCaml MLIR modules until `.register_olang_dialects()` transitions it to `MlirEngine<DialectsRegistered>`. Likewise, external corpus archives progress linearly through `DownloadedArchive<Unverified>` → `DownloadedArchive<Sha256Verified>` → `AuditedSuite<SpdxVerified>` → `StagedSuite`.
 2. **Hexagonal Ports & Deterministic Testability**: Filesystem access (`FsPort`), subprocess execution (`ProcessPort`), HTTP archive retrieval (`HttpArchivePort`), and MLIR context management (`MlirBackendPort`) are abstracted behind explicit traits, enabling deterministic in-memory simulation alongside real OS integration tests.
-3. **Single Unified Error Type**: All 12 workspace crates return `OlangResult<T> = Result<T, OlangError>`, backed by one exhaustive, structured error enum (`olang-error`) derived via `derive_more`—with zero dynamic error boxing (`anyhow`, `eyre`, `Box<dyn Error>`) and zero panics/unwraps.
+3. **Single Unified Error Type**: All 19 workspace crates return `OlangResult<T> = Result<T, OlangError>`, backed by one exhaustive, structured error enum (`olang-error`) derived via `derive_more`—with zero dynamic error boxing (`anyhow`, `eyre`, `Box<dyn Error>`) and zero panics/unwraps.
 
 ---
 
@@ -115,7 +117,7 @@ Modeled on `flang -fc1` and `clang -cc1`, the `olang-fc1` frontend driver expose
 | `-emit-oml` | `emit-oml` | Representation & GC lowering to the Low-Level OCaml 5 MLIR dialect (`oml`) |
 | `-emit-llvm-dialect` | `emit-llvm-dialect` | Final MLIR conversion to the `llvm` dialect for native code generation |
 
-> **Current Bring-Up Status**: The IRDL dialect specifications (`hloml` and `oml`), typestate `melior`/MLIR 23 engine (`olang-mlir`), optimizer and diagnostic verifier (`olang-opt`), `llvm-lit` + `FileCheck` dialect test suites, pure-Rust semantic/symbol/CMI test drivers (`olang-lit-tools`), black-box OCaml 5 differential oracle (`olang-oracle`), permissive corpus manager (`olang-corpus`), deterministic OCaml 5 program synthesizer (`olang-fuzz-gen`), and workspace quality auditors (`olang-quality`) are **complete and operational**. Frontend lowering stages in `olang-fc1` validate inputs/flags and return structured `OlangError::PhaseNotImplemented` diagnostics ready for incremental `XFAIL` burn-down tracked via `olang-test matrix`.
+> **Release-Readiness Status**: All 19 workspace crates, the `hloml` and `oml` IRDL dialects and multi-level optimization passes (`olang-lower-hloml`, `olang-lower-oml`, `olang-opt`), the LLVM 23 native code generator (`olang-codegen`), the multicore/GC/fiber/`<caml/*.h>` runtime (`olang-rt`), the 71-unit clean-room standard library (`stdlib/`), the top-level native compiler & linker driver (`olang`), and the full differential verification stack (`olang-test`, `olang-oracle`, `olang-fuzz-gen`, `olang-corpus`) are **complete and verified at `149/149` (`100%`) `Olang PASS` and `0` `Olang XFAIL`** against `ocamlopt.opt` `5.5.2`.
 
 ---
 
@@ -230,22 +232,29 @@ module {
 
 ## Workspace Architecture & Crate Reference
 
-`olang` is organized as a 12-crate Cargo workspace (`resolver = "3"`, Rust Edition 2024):
+`olang` is organized as a 19-crate Cargo workspace (`resolver = "3"`, Rust Edition 2024):
 
-| Crate | Kind | Role in the Compiler & Harness |
+| Crate | Kind | Role in the Compiler, Runtime & Harness |
 | :--- | :--- | :--- |
 | [`olang-error`](crates/olang-error) | Library | Workspace-wide `OlangError` enum & `OlangResult<T>` derived via `derive_more` (`Display`, `Error`, `From`) |
 | [`olang-types`](crates/olang-types) | Library | Validated domain newtypes: source/MLIR/sandbox paths, spans, OCaml 5 ABI primitives (`OcamlInt63`, `GcHeaderWord`, `BlockTag`, `PolyVariantTagHash`), compiler modes, and SHA-256/SPDX provenance types |
 | [`olang-ports`](crates/olang-ports) | Library | Hexagonal boundary traits (`FsPort`, `ProcessPort`, `HttpArchivePort`) with production OS adapters (`StdFs`, `OSProcessRunner`, `CurlProcessFetcher`) and deterministic test doubles |
-| [`olang-quality`](crates/olang-quality) | Library | Automated workspace auditors for SPDX headers & `SPEC:` anchors (`spdx`), 100% Rust/Python/IRDL documentation (`doc_audit`), token-stream & `Cargo.lock` hygiene (`hygiene`), and 100% branch coverage (`coverage_audit`) |
-| [`olang-mlir`](crates/olang-mlir) | Library | Typestate `melior` + LLVM/MLIR 23 engine (`Unregistered` → `DialectsRegistered`) embedding `hloml.irdl.mlir` and `oml.irdl.mlir` |
-| [`olang-opt`](crates/olang-opt) | Lib + Bin | MLIR dialect roundtrip printer, verifier, and `// -----` split-file `// expected-error` diagnostic checker (cf. Flang `fir-opt`) |
+| [`olang-quality`](crates/olang-quality) | Library | Automated workspace auditors for SPDX headers & `SPEC:` anchors (`spdx`), 100% Rust/Python/IRDL/C/`stdlib` documentation (`doc_audit`), token-stream & `Cargo.lock` hygiene (`hygiene`), and 100% branch coverage (`coverage_audit`) |
+| [`olang-mlir`](crates/olang-mlir) | Library | Typestate `melior` + LLVM/MLIR 23 engine (`Unregistered` → `DialectsRegistered`) and strongly typed builders embedding `hloml.irdl.mlir` and `oml.irdl.mlir` |
+| [`olang-opt`](crates/olang-opt) | Lib + Bin | MLIR dialect pass runner (`--hloml-opt`, `--convert-hloml-to-oml`, `--oml-opt`, `--convert-oml-to-llvm`, `--O2`), roundtrip verifier, and `// -----` diagnostic checker (cf. Flang `fir-opt`) |
 | [`olang-fc1`](crates/olang-fc1) | Lib + Bin | Compiler frontend phase driver accepting `.ml`/`.mli` inputs and phase flags `-E` through `-emit-llvm-dialect` (cf. `flang -fc1`) |
+| [`olang-syntax`](crates/olang-syntax) | Library | Clean-room OCaml 5.5.2 `#line` preprocessor (`-E`), UTF-8 lexer (`-dump-tokens`), arena AST, recursive-descent/Pratt parser, and canonical pretty-printer (`-fdebug-unparse`) |
+| [`olang-sema`](crates/olang-sema) | Library | OCaml 5.5.2 lexical/symbol resolver, Hindley-Milner/GADT/row/object/functor/5.5 modular-explicit typechecker, Maranget exhaustiveness analyzer, and `.ocmi` interface codec |
+| [`olang-lower-hloml`](crates/olang-lower-hloml) | Library | Typed AST to `hloml` MLIR lowerer (`-emit-hloml`): Maranget pattern-matrix compiler, closure/`~lbl`/`?opt`/`let rec` lifting, and module/functor/object/`[@@unboxed]` lowering |
+| [`olang-lower-oml`](crates/olang-lower-oml) | Library | Mid-end `hloml` optimizations, `hloml -> oml` representation/GC/atomic/fiber/FFI lowering, `oml` barrier/alloc/safepoint passes, and `oml -> llvm` + `@olang_frametable_*` conversion |
+| [`olang-codegen`](crates/olang-codegen) | Library | LLVM 23 native target backend (`LlvmTargetPort`), frame pointers, DWARF v4 debug info (`-g`), `.ll`/`.s`/`.o` emission, and `.ocmx` cross-module summary codec |
+| [`olang-rt`](crates/olang-rt) | Lib + Staticlib | Clean-room OCaml 5.5.2 runtime (`libolang_rt.a`): multicore `Domain`/STW GC, minor/major heaps, `aarch64`/`x86_64` continuation fibers, `Lazy`/`Weak`/`Ephemeron`/`Marshal`/`Runtime_events`, and `<caml/*.h>` C FFI |
+| [`olang-driver`](crates/olang-driver) | Lib + Bin | Top-level `olang` native compiler driver: Kahn multi-unit dependency DAG sorter, cached `stdlib` archive builder, `.c` FFI stub compiler, `@olang_program_entry` synthesis, and native system linker |
 | [`olang-lit-tools`](crates/olang-lit-tools) | Library | Pure-Rust nested-comment/raw-string-aware OCaml comment lexer and Flang-style `check-errors`, `check-symbols`, `check-cmi`, and `lit.site.cfg.py` drivers |
-| [`olang-oracle`](crates/olang-oracle) | Library | Isolated-sandbox black-box OCaml 5.x differential oracle (`ocamlc.opt` vs. `ocamlopt.opt` calibration and `olang` vs. `ocamlopt.opt` comparison) |
+| [`olang-oracle`](crates/olang-oracle) | Library | Isolated-sandbox black-box OCaml 5.5.2 differential oracle (`ocamlc.opt` vs. `ocamlopt.opt` calibration and `olang` vs. `ocamlopt.opt` comparison) |
 | [`olang-corpus`](crates/olang-corpus) | Library | Typestate lockfile manager fetching, SHA-256-verifying, SPDX-auditing, and staging permissive third-party OCaml 5 suites under `target/corpus/` |
-| [`olang-fuzz-gen`](crates/olang-fuzz-gen) | Library | Zero-dependency `SplitMix64` type- and effect-directed OCaml 5 program synthesizer generating terminating ADTs, closures, functors, effects, and atomics |
-| [`olang-test`](crates/olang-test) | Lib + Bin | Unified CLI orchestrating LIT configuration, semantic/symbol/CMI checks, differential oracle runs, corpus management, fuzz batches, quality audits, and bring-up readiness matrices |
+| [`olang-fuzz-gen`](crates/olang-fuzz-gen) | Library | Zero-dependency `SplitMix64` type- and effect-directed OCaml 5.0–5.5.2 program synthesizer and failing-program shrinker |
+| [`olang-test`](crates/olang-test) | Lib + Bin | Unified CLI orchestrating LIT configuration, semantic/symbol/CMI checks, differential oracle runs, corpus management, fuzz batches, quality audits, and readiness matrices |
 
 ---
 
@@ -254,21 +263,21 @@ module {
 ```text
 olang/
 ├── .cargo/config.toml         # Default LLVM/MLIR 23 prefix configuration
+├── .github/workflows/ci.yml   # Multi-OS pre-commit, cargo-deny, LIT & release workflow
 ├── .pre-commit-config.yaml    # PyPI pre-commit hooks (fmt, build, lint, test, README shields)
-├── Cargo.toml                 # 12-crate workspace manifest & strict rustc/rustdoc/clippy lints
+├── Cargo.toml                 # 19-crate workspace manifest & strict rustc/rustdoc/clippy lints
 ├── LICENSE                    # Full Apache License 2.0 with LLVM Exceptions text
 ├── README.md                  # Project documentation
 ├── REUSE.toml                 # REUSE 1.0 SPDX package-wide compliance declaration
-├── TODO_PLAN.md               # Master clean-room engineering & bring-up roadmap
 ├── deny.toml                  # cargo-deny license allowlist & crate ban policy
 ├── rust-toolchain.toml        # Pinned stable Rust toolchain & required components
 ├── corpus/
 │   └── manifest.toml          # Lockfile (commit + SHA-256 + SPDX) for out-of-tree OCaml 5 suites
-├── crates/                    # All 12 first-party Rust crates + 100%-coverage test suites
+├── crates/                    # All 19 first-party Rust crates + `<caml/*.h>` headers + 100%-coverage tests
 ├── dialects/
 │   ├── hloml.irdl.mlir        # High-Level OCaml 5 MLIR dialect specification (IRDL)
 │   └── oml.irdl.mlir          # Low-Level OCaml 5 runtime/GC/fiber MLIR dialect specification (IRDL)
-├── specs/                     # Clean-room OCaml 5.x specifications & governance protocol
+├── specs/                     # Clean-room OCaml 5.5.2 specifications & governance protocol
 │   ├── CLEAN_ROOM_PROTOCOL.md
 │   ├── 01-lexical-and-syntax.md
 │   ├── 02-core-types-and-patterns.md
@@ -277,23 +286,37 @@ olang/
 │   ├── 05-objects-and-classes.md
 │   ├── 06-effects-and-fibers.md
 │   ├── 07-domains-atomics-and-memory-model.md
-│   └── 08-runtime-representation-and-ffi.md
+│   ├── 08-runtime-representation-and-ffi.md
+│   └── 09-stdlib-and-system-libraries.md
+├── stdlib/                    # Clean-room OCaml 5.5.2 standard & companion libraries (71 units + BUILD_ORDER.md)
 └── tests/
     ├── lit.cfg.py             # Primary llvm-lit suite configuration
     ├── lit.site.cfg.py.in     # Template instantiated by `olang-test configure-lit`
-    ├── conformance/           # End-to-end differential oracle execution suites (cf. llvm-test-suite)
+    ├── conformance/           # 108 end-to-end differential oracle execution suites across Domains 01..15
     │   ├── 01_primitives_and_literals/
     │   ├── 02_algebraic_types_and_patterns/
-    │   └── 03_functions_closures_and_recursion/
-    └── lit/                   # Flang-structured compiler phase & MLIR dialect LIT suites
+    │   ├── 03_functions_closures_and_recursion/
+    │   ├── 04_gadts_and_existentials/
+    │   ├── 05_polymorphic_variants_and_rows/
+    │   ├── 06_exceptions_and_backtraces/
+    │   ├── 07_imperative_arrays_bytes_and_floats/
+    │   ├── 08_modules_functors_and_first_class/
+    │   ├── 09_objects_classes_and_inheritance/
+    │   ├── 10_effects_deep_and_shallow/
+    │   ├── 11_domains_atomics_and_dls/
+    │   ├── 12_stdlib_lazy_weak_ephemeron_ffi/
+    │   ├── 13_ocaml53_effect_syntax_and_utf8/
+    │   ├── 14_ocaml54_labeled_tuples_iarray_atomic_fields/
+    │   └── 15_ocaml55_modular_explicits_poly_params_ext_types/
+    └── lit/                   # Flang-structured compiler phase & MLIR dialect LIT suites (41 tests)
         ├── Driver/            # CLI flag & phase routing tests
-        ├── Evaluate/          # Constant folding & static evaluation tests
-        ├── HLOML/             # High-level dialect roundtrip & negative diagnostic LIT tests
+        ├── Evaluate/          # Constant folding, exhaustiveness & GADT refutation tests
+        ├── HLOML/             # High-level dialect roundtrip, optimization & diagnostic LIT tests
         ├── Lexer/             # Tokenization, nested comments & raw-string LIT tests
         ├── Lower/             # AST → HLOML → OML → LLVM lowering LIT tests
-        ├── OML/               # Low-level runtime/GC/fiber/FFI LIT tests
+        ├── OML/               # Low-level runtime/GC/fiber/FFI & frametable LIT tests
         ├── Parser/            # Surface syntax & canonical unparse LIT tests
-        ├── Runtime/           # Runtime ABI & fiber execution LIT tests
+        ├── Runtime/           # Native runtime ABI, fiber & domain execution LIT tests
         └── Semantics/         # HM/GADT/row/functor/effect diagnostics, symbols & .ocmi tests
 ```
 
@@ -323,14 +346,14 @@ olang/
 ### Build, Lint & Test
 
 ```sh
-# Build all workspace crates and CLI binaries (olang-opt, olang-fc1, olang-test)
+# Build all workspace crates and CLI binaries (olang, olang-opt, olang-fc1, olang-test)
 cargo build --workspace
 
 # Run the strictest workspace clippy & rustdoc lints
-cargo clippy --workspace --all-targets -- -D warnings
-cargo doc --workspace --no-deps
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 
-# Execute all Rust unit and integration tests across all 12 crates
+# Execute all Rust unit and integration tests across all 19 crates
 cargo test --workspace
 ```
 
@@ -338,13 +361,56 @@ cargo test --workspace
 
 ## Command-Line Tools Reference
 
+### `olang` — Native OCaml 5.5.2 Compiler & Linker Driver
+
+`olang` (installed from [`crates/olang-driver`](crates/olang-driver), modeled on `flang` and `ocamlopt.opt`) orchestrates multi-unit `.mli`/`.ml` dependency sorting, cached `stdlib` compilation, `.c` FFI stub compilation against `crates/olang-rt/include/caml/*.h`, LLVM 23 native code generation, `@olang_program_entry` synthesis, and linking against `libolang_rt.a`:
+
+```sh
+# Print compiler version banner (-version, --version, or -vnum)
+cargo run -p olang-driver -- -version
+
+# Compile and link a standalone or multi-unit OCaml 5.5.2 native executable (default -O2)
+cargo run -p olang-driver -- -O2 -g -o app lib.mli lib.ml main.ml
+
+# Link companion OCaml 5.5.2 system libraries and C FFI stubs
+cargo run -p olang-driver -- -o ffi_app unix.cmxa str.cmxa runtime_events.cmxa stubs.c main.ml
+
+# Emit intermediate artifacts (-c .o/.ocmi, -S .s, -emit-llvm .ll, -emit-hloml, -emit-oml, -emit-llvm-dialect)
+cargo run -p olang-driver -- -c -I build/ unit.mli unit.ml
+cargo run -p olang-driver -- -emit-llvm -o unit.ll unit.ml
+cargo run -p olang-driver -- -S -O3 -o unit.s unit.ml
+```
+
+| Flag | Description |
+| :--- | :--- |
+| `-version`, `--version`, `-vnum` | Print the `olang` version string |
+| `-o <path>` | Write compiled executable, object, assembly, LLVM IR, MLIR, or `.ocmi` to `<path>` |
+| `-c` | Compile `.mli` → `.ocmi`, `.ml` → `.o` + `.ocmi`, or `.c` → `.o` without linking |
+| `-S` / `-emit-llvm` | Emit target native assembly (`.s`) or textual LLVM 23 IR (`.ll`) |
+| `-emit-hloml` / `-emit-oml` / `-emit-llvm-dialect` | Emit verified `hloml`, `oml`, or MLIR `llvm` dialect IR |
+| `-E` / `-pp <cmd>` / `-dump-tokens` / `-fdebug-unparse` | Preprocess, run an external source filter, dump tokens, or canonically unparse |
+| `-emit-cmi` / `-I <dir>` / `-nostdlib` | Emit `.ocmi` interface, add `.ocmi` search path, or disable automatic `stdlib` linking |
+| `-O0`, `-O1`, `-O2`, `-O3` / `-g` | Select MLIR + LLVM 23 optimization pipeline (default `-O2`) and DWARF debug line tables |
+| `-w <spec>` / `-warn-error <spec>` | Configure OCaml warning filters and fatal warning promotion |
+| `unix.cmxa`, `str.cmxa`, `threads.cmxa`, `runtime_events.cmxa` | Link clean-room OCaml 5.5.2 companion system libraries |
+
+---
+
 ### `olang-opt` — MLIR Dialect Optimizer & Diagnostic Verifier
 
-`olang-opt` (modeled on Flang's `fir-opt` and MLIR's `mlir-opt`) registers `hloml`, `oml`, and all upstream MLIR dialects, then parses, verifies, and canonically prints `.mlir` modules—or verifies expected diagnostics across `// -----` split chunks.
+`olang-opt` (modeled on Flang's `fir-opt` and MLIR's `mlir-opt`) registers `hloml`, `oml`, and all upstream MLIR dialects, executes mid-end optimization and dialect conversion pipelines, canonically prints `.mlir` modules, or verifies expected diagnostics across `// -----` split chunks.
 
 ```sh
 # Parse, verify against IRDL constraints, and canonically print an hloml module
 cargo run -p olang-opt -- tests/lit/HLOML/effects_deep_and_shallow.mlir
+
+# Run mid-end optimization and progressive lowering pipelines
+cargo run -p olang-opt -- --hloml-canonicalize tests/lit/HLOML/primitives_and_arith.mlir
+cargo run -p olang-opt -- --hloml-opt tests/lit/HLOML/scalars_and_effects_opt.mlir
+cargo run -p olang-opt -- --convert-hloml-to-oml tests/lit/HLOML/primitives_and_arith.mlir
+cargo run -p olang-opt -- --oml-opt tests/lit/OML/minor_heap_and_write_barrier.mlir
+cargo run -p olang-opt -- --convert-oml-to-llvm tests/lit/OML/llvm_frametable_and_tailcall_opt.mlir
+cargo run -p olang-opt -- --O2 tests/lit/HLOML/primitives_and_arith.mlir
 
 # Read MLIR from stdin explicitly
 cargo run -p olang-opt -- --roundtrip - < tests/lit/OML/minor_heap_and_write_barrier.mlir
@@ -418,43 +484,46 @@ cargo run -p olang-test -- configure-lit
 lit -v tests/lit.site.cfg.py
 ```
 
-Modeled directly on `llvm-project/flang/test/` and `llvm-test-suite/Fortran`, the test hierarchy spans 122 first-party SPDX- and `SPEC:`-verified tests across 21 suites:
+Modeled directly on `llvm-project/flang/test/` and `llvm-test-suite/Fortran`, the test hierarchy spans **149 first-party SPDX- and `SPEC:`-verified tests across 24 suites** (`149/149` `Olang PASS`, `0` `Olang XFAIL`):
 
-- **MLIR Dialect Roundtrip & Negative Verification Suites** (`14/14 PASS` via `olang-opt` + `FileCheck`):
-  - **`tests/lit/HLOML/`**: `primitives_and_arith.mlir`, `adt_and_records.mlir`, `closures_and_currying.mlir`, `poly_variants_and_objects.mlir`, `modules_and_functors.mlir`, `effects_deep_and_shallow.mlir`, `domains_and_atomics.mlir`, and `invalid_ops_diagnostics.mlir`.
-  - **`tests/lit/OML/`**: `tagged_immediates_and_headers.mlir`, `minor_heap_and_write_barrier.mlir`, `unboxed_float_arrays.mlir`, `fiber_stack_switching.mlir`, `atomics_and_c_ffi.mlir`, and `invalid_oml_diagnostics.mlir`.
-- **Frontend Phase & Semantic LIT Suites** (calibrated against `ocamlc.opt` / `ocamlopt.opt` and staged with `XFAIL` markers for incremental `olang-fc1` bring-up):
-  - **`tests/lit/Driver/`**, **`tests/lit/Lexer/`**, **`tests/lit/Parser/`**, **`tests/lit/Semantics/`** (value restriction, GADT existential escape, closed polymorphic variants, object row unification, functor generativity, effect continuation types, symbol dumps, `.ocmi` roundtrips), **`tests/lit/Evaluate/`**, **`tests/lit/Lower/`**, and **`tests/lit/Runtime/`**.
-- **End-to-End Differential Conformance Suites** (`90/90` across all 12 OCaml 5.x domains calibrated against `ocamlc.opt` vs. `ocamlopt.opt` via `olang-test diff-oracle`):
-  - **`tests/conformance/01_primitives_and_literals/`** through **`tests/conformance/12_stdlib_lazy_weak_ephemeron_ffi/`** (63-bit immediates, IEEE-754 floats, ADTs & Maranget pattern matrices, closures/TCO, GADTs, polymorphic variants, exceptions, generational write barriers, flat float arrays & Bigarray, applicative/generative/recursive/first-class modules, objects & diamond inheritance, deep/shallow algebraic effect handlers & fibers, multicore domains/atomics/DLS, and `Lazy`/`Weak`/`Ephemeron`/C FFI).
+- **MLIR Dialect Roundtrip, Optimization & Negative Verification Suites** (`22/22 PASS` via `olang-opt` + `FileCheck`):
+  - **`tests/lit/HLOML/`** (`12/12`): `primitives_and_arith.mlir`, `adt_and_records.mlir`, `closures_and_currying.mlir`, `poly_variants_and_objects.mlir`, `modules_and_functors.mlir`, `effects_deep_and_shallow.mlir`, `domains_and_atomics.mlir`, `aggregates_iarray_and_atomic_loc.mlir`, `modules_and_closures_opt.mlir`, `scalars_and_effects_opt.mlir`, `invalid_ops_diagnostics.mlir`, and `invalid_ocaml55_ops_diagnostics.mlir`.
+  - **`tests/lit/OML/`** (`10/10`): `tagged_immediates_and_headers.mlir`, `minor_heap_and_write_barrier.mlir`, `unboxed_float_arrays.mlir`, `fiber_stack_switching.mlir`, `atomics_and_c_ffi.mlir`, `closures_exceptions_and_atomic_fields.mlir`, `barriers_allocs_and_safepoints_opt.mlir`, `llvm_frametable_and_tailcall_opt.mlir`, `invalid_oml_diagnostics.mlir`, and `invalid_closures_and_traps_diagnostics.mlir`.
+- **Frontend Phase, Lowering, Runtime & Semantic LIT Suites** (`19/19 PASS` via `olang`, `olang-fc1`, `olang-lit-tools` & `FileCheck`):
+  - **`tests/lit/Driver/`** (`1/1`), **`tests/lit/Lexer/`** (`2/2`), **`tests/lit/Parser/`** (`1/1`), **`tests/lit/Semantics/`** (`9/9`: value restriction, GADT existential escape, closed polymorphic variants, object row unification, functor generativity, effect continuation types, symbol dumps, `.ocmi` roundtrips), **`tests/lit/Evaluate/`** (`3/3`), **`tests/lit/Lower/`** (`2/2`), and **`tests/lit/Runtime/`** (`1/1`).
+- **End-to-End Differential Conformance Suites** (`108/108 PASS` across all 15 OCaml 5.0–5.5.2 domains in both `--mode calibrate` and `--mode compare` vs. `ocamlopt.opt` `5.5.2`):
+  - **`tests/conformance/01_primitives_and_literals/`** through **`tests/conformance/15_ocaml55_modular_explicits_poly_params_ext_types/`** (63-bit immediates, IEEE-754 floats, ADTs & Maranget pattern matrices, closures & `10,000,000`-step TCO, GADTs, polymorphic variants, `50,000`-frame exception unwinding, generational write barriers, flat float arrays & Bigarray, applicative/generative/recursive/first-class modules, objects & diamond inheritance, deep/shallow algebraic effect handlers & `100,000`-frame fibers, multicore domains/atomics/DLS/STW GC, `Lazy`/`Weak`/`Ephemeron`/`<caml/*.h>` C FFI, OCaml 5.3 `effect` syntax & `Dynarray`, OCaml 5.4 labeled tuples/`iarray`/`[@atomic]` fields/`Pair`/`Pqueue`/`Repr`, and OCaml 5.5.2 modular explicits, polymorphic parameters, two-way `String` search, and `OSEC-2026-21..26` hardening).
 
-Inspect the live compiler bring-up readiness dashboard at any time with `olang-test matrix`:
+Inspect the live compiler readiness dashboard at any time with `olang-test matrix`:
 
 ```text
 | Suite | Total | SPDX+SPEC | Oracle Calibrated | Olang PASS | Olang XFAIL |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| conformance/01_primitives_and_literals | 10 | 10 | 10 | 0 | 0 |
-| conformance/02_algebraic_types_and_patterns | 10 | 10 | 10 | 0 | 0 |
-| conformance/03_functions_closures_and_recursion | 10 | 10 | 10 | 0 | 0 |
-| conformance/04_gadts_and_existentials | 6 | 6 | 6 | 0 | 0 |
-| conformance/05_polymorphic_variants_and_rows | 5 | 5 | 5 | 0 | 0 |
-| conformance/06_exceptions_and_backtraces | 5 | 5 | 5 | 0 | 0 |
-| conformance/07_imperative_arrays_bytes_and_floats | 5 | 5 | 5 | 0 | 0 |
-| conformance/08_modules_functors_and_first_class | 8 | 8 | 8 | 0 | 0 |
-| conformance/09_objects_classes_and_inheritance | 7 | 7 | 7 | 0 | 0 |
-| conformance/10_effects_deep_and_shallow | 10 | 10 | 10 | 0 | 0 |
-| conformance/11_domains_atomics_and_dls | 6 | 6 | 6 | 0 | 0 |
-| conformance/12_stdlib_lazy_weak_ephemeron_ffi | 8 | 8 | 8 | 0 | 0 |
-| lit/Driver | 1 | 1 | 0 | 0 | 1 |
-| lit/Evaluate | 3 | 3 | 3 | 0 | 0 |
-| lit/HLOML | 8 | 8 | 0 | 8 | 0 |
-| lit/Lexer | 2 | 2 | 0 | 0 | 2 |
-| lit/Lower | 1 | 1 | 0 | 0 | 1 |
-| lit/OML | 6 | 6 | 0 | 6 | 0 |
-| lit/Parser | 1 | 1 | 0 | 0 | 1 |
-| lit/Runtime | 1 | 1 | 0 | 0 | 1 |
-| lit/Semantics | 9 | 9 | 6 | 0 | 3 |
-| TOTAL | 122 | 122 | 99 | 14 | 9 |
+| conformance/01_primitives_and_literals | 10 | 10 | 10 | 10 | 0 |
+| conformance/02_algebraic_types_and_patterns | 10 | 10 | 10 | 10 | 0 |
+| conformance/03_functions_closures_and_recursion | 10 | 10 | 10 | 10 | 0 |
+| conformance/04_gadts_and_existentials | 6 | 6 | 6 | 6 | 0 |
+| conformance/05_polymorphic_variants_and_rows | 5 | 5 | 5 | 5 | 0 |
+| conformance/06_exceptions_and_backtraces | 5 | 5 | 5 | 5 | 0 |
+| conformance/07_imperative_arrays_bytes_and_floats | 5 | 5 | 5 | 5 | 0 |
+| conformance/08_modules_functors_and_first_class | 8 | 8 | 8 | 8 | 0 |
+| conformance/09_objects_classes_and_inheritance | 7 | 7 | 7 | 7 | 0 |
+| conformance/10_effects_deep_and_shallow | 10 | 10 | 10 | 10 | 0 |
+| conformance/11_domains_atomics_and_dls | 6 | 6 | 6 | 6 | 0 |
+| conformance/12_stdlib_lazy_weak_ephemeron_ffi | 8 | 8 | 8 | 8 | 0 |
+| conformance/13_ocaml53_effect_syntax_and_utf8 | 5 | 5 | 5 | 5 | 0 |
+| conformance/14_ocaml54_labeled_tuples_iarray_atomic_fields | 6 | 6 | 6 | 6 | 0 |
+| conformance/15_ocaml55_modular_explicits_poly_params_ext_types | 7 | 7 | 7 | 7 | 0 |
+| lit/Driver | 1 | 1 | 0 | 1 | 0 |
+| lit/Evaluate | 3 | 3 | 3 | 3 | 0 |
+| lit/HLOML | 12 | 12 | 0 | 12 | 0 |
+| lit/Lexer | 2 | 2 | 0 | 2 | 0 |
+| lit/Lower | 2 | 2 | 0 | 2 | 0 |
+| lit/OML | 10 | 10 | 0 | 10 | 0 |
+| lit/Parser | 1 | 1 | 0 | 1 | 0 |
+| lit/Runtime | 1 | 1 | 0 | 1 | 0 |
+| lit/Semantics | 9 | 9 | 6 | 9 | 0 |
+| TOTAL | 149 | 149 | 117 | 149 | 0 |
 ```
 
 ---
@@ -494,15 +563,20 @@ Replacing Flang's Python test scripts (`test_errors.py`, `test_symbols.py`, `tes
 
 ### Deterministic Type- & Effect-Directed Program Synthesizer
 
-`olang-fuzz-gen` uses a zero-dependency `SplitMix64` PRNG seeded via `--seed <u64>` to synthesize clean-room, statically well-typed, guaranteed-terminating OCaml 5 `.ml` programs combining:
-- Algebraic data types, inline records, and pattern guards
-- Curried higher-order closures
-- Applicative functors and module signatures
-- Deep (`Effect.Deep.match_with`) and shallow (`Effect.Shallow.fiber` / `continue_with`) algebraic effect handlers
-- Sequentially consistent `Atomic.t` operations
+`olang-fuzz-gen` uses a zero-dependency `SplitMix64` PRNG seeded via `--seed <u64>` to synthesize clean-room, statically well-typed, guaranteed-terminating OCaml 5.0–5.5.2 `.ml` programs (with integrated failing-program shrinking) combining:
+- Algebraic data types, inline records, labeled tuples, `iarray`, and pattern guards
+- Curried higher-order closures and OCaml 5.5 polymorphic parameters
+- Applicative functors, module signatures, and OCaml 5.5 modular explicits
+- Deep (`Effect.Deep.match_with`), shallow (`Effect.Shallow.fiber` / `continue_with`), and OCaml 5.3 `match ... with effect` handlers
+- Sequentially consistent `Atomic.t` and OCaml 5.4 `[@atomic]` record field operations
 
 ```sh
-cargo run -p olang-test -- fuzz-gen --seed 42 --count 25 --out-dir target/fuzz-out --mode calibrate
+cargo run -p olang-test -- fuzz-gen \
+  --seed 20260552 \
+  --count 1000 \
+  --out-dir target/fuzz-compare \
+  --mode compare \
+  --olang-bin target/debug/olang
 ```
 
 ---
@@ -542,6 +616,7 @@ All language grammar rules, typing judgments, operational semantics, and runtime
 | [`specs/06-effects-and-fibers.md`](specs/06-effects-and-fibers.md) | Extensible `'a Effect.t` declarations, deep vs. shallow handlers, one-shot continuation linearity & `discontinue`, fiber stacks |
 | [`specs/07-domains-atomics-and-memory-model.md`](specs/07-domains-atomics-and-memory-model.md) | `Domain.spawn`/`join` lifecycle, sequentially consistent `Atomic.t` & data-race-free local memory model, STW GC handshakes |
 | [`specs/08-runtime-representation-and-ffi.md`](specs/08-runtime-representation-and-ffi.md) | Tagged immediates & 64-bit block headers, flat `floatarray` & `caml_modify` write barriers, lazy/weak/ephemerons, C FFI |
+| [`specs/09-stdlib-and-system-libraries.md`](specs/09-stdlib-and-system-libraries.md) | OCaml 5.5.2 `Stdlib` modules (`Dynarray`, `Iarray`, `Pair`, `Pqueue`, `Repr`, two-way `String`), `Unix`/`Str`/`Runtime_events`, and `OSEC-2026-21..26` hardening |
 
 ---
 

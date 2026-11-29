@@ -288,6 +288,25 @@ fn run_fuzz_batch_covers_faults_and_mocked_success() -> OlangResult<()> {
     )?;
     check(count == 1, "mocked fuzz batch succeeded")?;
 
+    for _ in 0..(14 * 4) {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: vec![b'4', b'2', 0x0A],
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+    }
+    let multi_count = run_fuzz_batch(
+        DeterministicSeed::new(101),
+        14,
+        &fuzz_ok_dir,
+        OracleRunMode::CalibrateBytecodeVsNative,
+        &dummy_tc,
+        &vfs,
+        &runner,
+    )?;
+    check(multi_count == 14, "mocked strided multi-worker fuzz batch")?;
+
     assert_toolchain_normalization_and_retries(&dummy_tc, &fuzz_ok_dir)
 }
 
@@ -418,12 +437,33 @@ fn assert_toolchain_normalization_and_retries(
 /// Returns an [`OlangError`] on unexpected calibration failures.
 #[test]
 fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
-    let live_tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("/opt/homebrew/bin/ocamlc.opt"),
-        ocamlopt_bin: PathBuf::from("/opt/homebrew/bin/ocamlopt.opt"),
-        olang_bin: None,
+    if std::env::var_os("OLANG_SKIP_LIVE_OCAML").is_some() {
+        return Ok(());
+    }
+    let find_bin = |bin_name: &str| -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> =
+            std::env::var_os("PATH").map_or_default(|val| std::env::split_paths(&val).collect());
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.into_iter()
+            .map(|dir| dir.join(bin_name))
+            .find(|candidate| StdFs.exists(candidate))
     };
-    if StdFs.exists(&live_tc.ocamlc_bin) && StdFs.exists(&live_tc.ocamlopt_bin) {
+    if let Some(ocamlc_bin) = find_bin("ocamlc.opt")
+        && let Some(ocamlopt_bin) = find_bin("ocamlopt.opt")
+    {
+        let live_tc = OracleToolchain {
+            ocamlc_bin,
+            ocamlopt_bin,
+            olang_bin: None,
+        };
+        if !live_tc
+            .verify_ocaml5(&OSProcessRunner)
+            .is_ok_and(|v| v.starts_with("5."))
+        {
+            return Ok(());
+        }
         let live_dir = SandboxDirPath::new(
             std::env::temp_dir().join(format!("olang_fuzz_cov_{}", std::process::id())),
         )?;

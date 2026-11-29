@@ -87,8 +87,46 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install llvm@23
-          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          if [ "${RUNNER_ARCH}" = "ARM64" ]; then
+            if ! brew info llvm@23 >/dev/null 2>&1; then
+              brew update
+            fi
+            brew install llvm@23
+            LLVM_PREFIX="$(brew --prefix llvm@23)"
+            BREW_LIB="$(brew --prefix)/lib"
+            echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
+          else
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            LLVM_PREFIX="${RUNNER_TEMP}/llvm23"
+            rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
+            mkdir -p "${MAMBA_DIR}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
+              | tar -xvj -C "${MAMBA_DIR}" bin/micromamba
+            CONDA_SUBDIR=osx-64 "${MAMBA_DIR}/bin/micromamba" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_PREFIX}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2
+            if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
+              ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+            fi
+            rm -f \
+              "${LLVM_PREFIX}/lib/libc++.dylib" \
+              "${LLVM_PREFIX}/lib/libc++.a" \
+              "${LLVM_PREFIX}/lib/libiconv.dylib" \
+              "${LLVM_PREFIX}/lib/libzstd.dylib" \
+              "${LLVM_PREFIX}/lib/libz.dylib" \
+              "${LLVM_PREFIX}/lib/libxml2.dylib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
@@ -242,8 +280,46 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install llvm@23
-          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          if [ "${RUNNER_ARCH}" = "ARM64" ]; then
+            if ! brew info llvm@23 >/dev/null 2>&1; then
+              brew update
+            fi
+            brew install llvm@23
+            LLVM_PREFIX="$(brew --prefix llvm@23)"
+            BREW_LIB="$(brew --prefix)/lib"
+            echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
+          else
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            LLVM_PREFIX="${RUNNER_TEMP}/llvm23"
+            rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
+            mkdir -p "${MAMBA_DIR}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
+              | tar -xvj -C "${MAMBA_DIR}" bin/micromamba
+            CONDA_SUBDIR=osx-64 "${MAMBA_DIR}/bin/micromamba" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_PREFIX}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2
+            if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
+              ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+            fi
+            rm -f \
+              "${LLVM_PREFIX}/lib/libc++.dylib" \
+              "${LLVM_PREFIX}/lib/libc++.a" \
+              "${LLVM_PREFIX}/lib/libiconv.dylib" \
+              "${LLVM_PREFIX}/lib/libzstd.dylib" \
+              "${LLVM_PREFIX}/lib/libz.dylib" \
+              "${LLVM_PREFIX}/lib/libxml2.dylib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
@@ -406,8 +482,46 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          brew install llvm@23
-          LLVM_PREFIX="$(brew --prefix llvm@23)"
+          if [ "${RUNNER_ARCH}" = "ARM64" ]; then
+            if ! brew info llvm@23 >/dev/null 2>&1; then
+              brew update
+            fi
+            brew install llvm@23
+            LLVM_PREFIX="$(brew --prefix llvm@23)"
+            BREW_LIB="$(brew --prefix)/lib"
+            echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
+          else
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            LLVM_PREFIX="${RUNNER_TEMP}/llvm23"
+            rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
+            mkdir -p "${MAMBA_DIR}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
+              | tar -xvj -C "${MAMBA_DIR}" bin/micromamba
+            CONDA_SUBDIR=osx-64 "${MAMBA_DIR}/bin/micromamba" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_PREFIX}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2
+            if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
+              ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+            fi
+            rm -f \
+              "${LLVM_PREFIX}/lib/libc++.dylib" \
+              "${LLVM_PREFIX}/lib/libc++.a" \
+              "${LLVM_PREFIX}/lib/libiconv.dylib" \
+              "${LLVM_PREFIX}/lib/libzstd.dylib" \
+              "${LLVM_PREFIX}/lib/libz.dylib" \
+              "${LLVM_PREFIX}/lib/libxml2.dylib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"

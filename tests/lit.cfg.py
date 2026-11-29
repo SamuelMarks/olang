@@ -6,10 +6,45 @@ and Flang-style tool substitutions (%olang_opt, %olang_fc1, %olang_test, %olang,
 """
 
 import os
+import lit.discovery
 import lit.formats
 
+
+class OlangShTest(lit.formats.ShTest):
+    """ShTest extension supporting both directory (`tests/`) and site-config (`tests/lit.site.cfg.py`) inputs."""
+
+    def __reduce__(self):
+        """Serialize as standard `lit.formats.ShTest` across macOS `spawn` worker processes."""
+        return (lit.formats.ShTest, (self.execute_external,))
+
+    def getTestsInDirectory(self, testSuite, path_in_suite, litConfig, localConfig):
+        """Scan a suite directory without re-expanding `lit.site.cfg.py` or `lit.cfg.py`."""
+        prev = getattr(self, "_in_dir_scan", False)
+        self._in_dir_scan = True
+        try:
+            yield from super().getTestsInDirectory(
+                testSuite, path_in_suite, litConfig, localConfig
+            )
+        finally:
+            self._in_dir_scan = prev
+
+    def getTestsForPath(self, testSuite, path_in_suite, litConfig, localConfig):
+        """Expand a direct `lit.site.cfg.py` or `lit.cfg.py` CLI input to full suite discovery."""
+        if not getattr(self, "_in_dir_scan", False) and path_in_suite in (
+            ("lit.site.cfg.py",),
+            ("lit.cfg.py",),
+        ):
+            yield from lit.discovery.getTestsInSuite(
+                testSuite, (), litConfig, {}, {(testSuite, ()): localConfig}
+            )
+            return
+        yield from super().getTestsForPath(
+            testSuite, path_in_suite, litConfig, localConfig
+        )
+
+
 config.name = "olang"
-config.test_format = lit.formats.ShTest(False)
+config.test_format = OlangShTest(False)
 config.suffixes = [".mlir", ".ml", ".mli"]
 config.excludes = [
     "Inputs",

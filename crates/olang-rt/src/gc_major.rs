@@ -333,7 +333,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// `true` if `addr` is registered in `self.blocks`.
     #[must_use]
     pub fn has_block_raw(&self, addr: u64) -> bool {
-        addr.trailing_zeros() >= 3 && self.blocks.contains_key(&addr)
+        self.blocks.contains_key(&addr)
     }
 
     /// Returns a snapshot of all currently live managed block addresses in `self.blocks`.

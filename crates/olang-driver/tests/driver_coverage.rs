@@ -8,7 +8,7 @@ use std::process::Command;
 use olang_codegen::{MockCodegenFault, MockLlvmTarget};
 use olang_driver::{
     CompanionLibrary, DriverPorts, DriverToolchainPaths, LinkedUnitSpec, OlangDriverCommand,
-    StdlibLinkMode, UnitDepNode, append_unit_export_wrappers, crate_id,
+    StdlibLinkMode, UnitDepNode, append_unit_export_wrappers, collect_nested_slot_paths, crate_id,
     dep_graph::{extract_free_module_refs_ml, extract_free_module_refs_mli},
     dynamic_slot_names, execute_driver, execute_driver_with_ports, format_driver_error,
     stdlib_cache::ensure_stdlib_artifacts,
@@ -20,7 +20,7 @@ use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
     process::{CommandOutput, RecordedProcessRunner},
 };
-use olang_sema::types::DynamicSlot;
+use olang_sema::types::{DynamicSlot, ModuleSigBody, TypeArena};
 use olang_types::{
     compiler::{DriverOutputKind, OptimizationLevel, TargetTriple},
     modes::ProcessExitCode,
@@ -357,6 +357,12 @@ fn startup_wrappers_and_program_entry_cover_all_branches() -> OlangResult<()> {
         DynamicSlot::Class(String::from("cls")),
     ]);
     check(slot_names.len() == 4, "dynamic_slot_names")?;
+    let ghost_body = ModuleSigBody {
+        dynamic_slots: vec![DynamicSlot::Module(String::from("Ghost"))],
+        ..ModuleSigBody::default()
+    };
+    let ghost_paths = collect_nested_slot_paths(&ghost_body, &TypeArena::default());
+    check(ghost_paths.len() == 1, "ghost module slot path")?;
     let base_ir = "module {\n  llvm.func @Stdlib__entry(!llvm.ptr) -> i64\n}\n";
     let slots = vec![
         String::from("x"),
@@ -415,11 +421,11 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
     )?;
     vfs.write_bytes(
         Path::new("/fake/stdlib/stdlib.ml"),
-        b"let do_at_exit () = ()\nlet v = 1\n",
+        b"let do_at_exit () = ()\nlet v = 1\nmodule Sub = struct let nested = 2 end\nmodule Fun (X : sig end) = struct end\n",
     )?;
     vfs.write_bytes(
         Path::new("/fake/stdlib/stdlib.mli"),
-        b"val do_at_exit : unit -> unit\nval v : int\n",
+        b"val do_at_exit : unit -> unit\nval v : int\nmodule Sub : sig val nested : int end\nmodule Fun (X : sig end) : sig end\n",
     )?;
     vfs.write_bytes(Path::new("/fake/stdlib/bytes.mli"), b"val b : int\n")?;
     vfs.write_bytes(
@@ -547,7 +553,24 @@ fn exercise_stdlib_cache_and_phases(
         triple,
         (vfs, runner, mlir, llvm),
     )?;
-    vfs.write_bytes(&prep.archive_path, b"!<arch>\n")?;
+    let fname = prep
+        .archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("libolang_stdlib.a");
+    let tmp_ar = prep
+        .archive_path
+        .with_file_name(format!(".{fname}.tmp.{}.a", std::process::id()));
+    vfs.write_bytes(&tmp_ar, b"!<arch>\n")?;
+    push_proc(runner, 0, b"", b"");
+    let _ = ensure_stdlib_artifacts(
+        tc,
+        &seed,
+        &[CompanionLibrary::Str],
+        OptimizationLevel::O2,
+        triple,
+        (vfs, runner, mlir, llvm),
+    )?;
     // Cached hit (zero `ar` invocations needed):
     let _ = ensure_stdlib_artifacts(
         tc,

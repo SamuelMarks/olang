@@ -539,21 +539,19 @@ fn strip_unqualified_self_mod_prefix(sig_text: &str, mname: &str) -> String {
     let mut cursor = 0;
     while let Some(rel) = sig_text.get(cursor..).and_then(|s| s.find(&needle)) {
         let pos = cursor.saturating_add(rel);
-        let preceded_by_path = pos > 0
-            && bytes.get(pos.saturating_sub(1)).is_some_and(|&b| {
+        let preceded_by_path = pos
+            .checked_sub(1)
+            .and_then(|prev| bytes.get(prev))
+            .is_some_and(|&b| {
                 b == b'.' || olang_types::compiler::is_ocaml_ident_continue(char::from(b))
             });
-        if let Some(prefix) = sig_text.get(cursor..pos) {
-            out.push_str(prefix);
-        }
+        out.push_str(sig_text.get(cursor..pos).unwrap_or_default());
         if preceded_by_path {
             out.push_str(&needle);
         }
         cursor = pos.saturating_add(needle.len());
     }
-    if let Some(tail) = sig_text.get(cursor..) {
-        out.push_str(tail);
-    }
+    out.push_str(sig_text.get(cursor..).unwrap_or_default());
     out
 }
 
@@ -738,11 +736,10 @@ pub fn load_include_ocmi_dirs(
                     }
                 }
             }
-            if !progressed {
-                if let Some(err) = first_err {
-                    return Err(err);
-                }
-                break;
+            if let Some(err) = first_err
+                && !progressed
+            {
+                return Err(err);
             }
             pending = deferred;
         }

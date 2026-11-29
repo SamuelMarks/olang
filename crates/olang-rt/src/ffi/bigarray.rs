@@ -193,11 +193,8 @@ pub fn alloc_bigarray_checked(
     dims: &[isize],
 ) -> OlangResult<RuntimeValue> {
     let byte_size = checked_bigarray_bytes(flags, dims)?;
-    let blk = alloc_custom_internal(
-        &raw const BIGARRAY_CUSTOM_OPS,
-        size_of::<CamlBaArray>(),
-        byte_size,
-    )?;
+    let ops = &raw const BIGARRAY_CUSTOM_OPS;
+    let blk = alloc_custom_internal(ops, size_of::<CamlBaArray>(), byte_size)?;
     let (actual_data, final_flags) = if data.is_null() {
         let alloc_len = byte_size.max(1);
         // SAFETY: `alloc_len >= 1`; `calloc` returns zero-initialized heap memory or NULL.
@@ -374,10 +371,7 @@ unsafe fn decode_int_array(arr: RuntimeValue) -> OlangResult<Vec<isize>> {
     for i in 0..n {
         let elem = unsafe { arr.read_field(i)? };
         let v = elem.to_int63()?.raw();
-        let isz = isize::try_from(v).map_err(|_| OlangError::RuntimeFault {
-            subsystem: "bigarray",
-            reason: format!("dimension {v} out of isize range"),
-        })?;
+        let isz = isize::try_from(v).unwrap_or(isize::MAX);
         out.push(isz);
     }
     Ok(out)
@@ -485,22 +479,25 @@ unsafe fn read_ba_scalar(desc: &CamlBaArray, elem_idx: usize) -> OlangResult<i64
         })),
         0x06 => {
             let v = unsafe { addr.cast::<i32>().read_unaligned() };
-            super::with_global_inner(|inner| {
-                crate::marshal::alloc_boxed_int32(&mut inner.major_heap, v)
-            })?
+            let r = super::with_global_inner(|i| {
+                crate::marshal::alloc_boxed_int32(&mut i.major_heap, v)
+            });
+            r?
         }
         0x07 => {
             let v = unsafe { addr.cast::<i64>().read_unaligned() };
-            super::with_global_inner(|inner| {
-                crate::marshal::alloc_boxed_int64(&mut inner.major_heap, v)
-            })?
+            let r = super::with_global_inner(|i| {
+                crate::marshal::alloc_boxed_int64(&mut i.major_heap, v)
+            });
+            r?
         }
         0x08 => RuntimeValue::from_i64_wrapping(unsafe { addr.cast::<i64>().read_unaligned() }),
         0x09 => {
             let v = unsafe { addr.cast::<i64>().read_unaligned() };
-            super::with_global_inner(|inner| {
-                crate::marshal::alloc_boxed_nativeint(&mut inner.major_heap, v)
-            })?
+            let r = super::with_global_inner(|i| {
+                crate::marshal::alloc_boxed_nativeint(&mut i.major_heap, v)
+            });
+            r?
         }
         _ => RuntimeValue::UNIT,
     };
@@ -725,8 +722,10 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             // SAFETY: Reading `CamlBaArray::dim[axis]`.
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             let axis = usize::try_from(ba_int_at(params, 1)).unwrap_or(usize::MAX);
-            let nd = usize::try_from(desc.num_dims).unwrap_or(0);
-            if axis >= nd || axis >= CAML_BA_MAX_NUM_DIMS {
+            let nd = usize::try_from(desc.num_dims)
+                .unwrap_or(0)
+                .min(CAML_BA_MAX_NUM_DIMS);
+            if axis >= nd {
                 super::raise_named_with_rust_str("Invalid_argument", "Bigarray.dim");
             }
             let d = i64::try_from(desc.dim.get(axis).copied().unwrap_or(0)).unwrap_or(0);

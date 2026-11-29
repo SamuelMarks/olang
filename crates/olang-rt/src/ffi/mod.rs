@@ -32,7 +32,7 @@ use crate::domain::{CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
 use crate::gc_major::{MajorHeap, MajorSliceMode};
 use crate::gc_minor::{
     FrametableRegistry, GlobalRootSet, MAX_YOUNG_WOSIZE, MinorGcStats, RememberedSet,
-    caml_modify_barrier, try_alloc_young,
+    caml_modify_barrier, is_young_block, try_alloc_young,
 };
 use crate::marshal::{
     INT32_CUSTOM_OPS, INT64_CUSTOM_OPS, NATIVEINT_CUSTOM_OPS, alloc_boxed_int32, alloc_boxed_int64,
@@ -325,16 +325,16 @@ pub(crate) fn active_thread_domain_count() -> usize {
 /// Detaches a spawned OS thread domain upon exit, retaining its minor arena for cross-domain safety.
 pub(crate) fn detach_current_thread_domain() {
     let tid = std::thread::current().id();
-    let removed = thread_domain_table()
+    let _ = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&tid);
-    if let Some(mut ctx) = removed {
-        let arena = ctx.minor_arena;
-        ctx.arena_retired = true;
-        with_global_inner(|inner| inner.retired_minor_arenas.push(arena));
-        drop(ctx);
-    }
+        .remove(&tid)
+        .map(|mut ctx| {
+            let arena = ctx.minor_arena;
+            ctx.arena_retired = true;
+            with_global_inner(|inner| inner.retired_minor_arenas.push(arena));
+            ctx.arena_retired
+        });
 }
 
 /// Registers or updates a named OCaml value in `GlobalFfiInner::named_values` (`Callback.register`).
@@ -732,12 +732,7 @@ pub unsafe extern "C" fn caml_modify(fp: *mut isize, val: isize) {
         let should_promote = with_thread_domain(|tctx| {
             let ystart = tctx.state.young_start.addr();
             let yend = tctx.state.young_end.addr();
-            let val_addr = usize::try_from(new_rv.raw()).unwrap_or(0);
-            let dst_addr = fp.addr();
-            new_rv.is_block()
-                && val_addr >= ystart
-                && val_addr <= yend
-                && !(dst_addr >= ystart && dst_addr <= yend)
+            is_young_block(&tctx.state, new_rv) && !(ystart..yend).contains(&fp.addr())
         });
         if should_promote {
             let [promoted] = concurrency_and_gc::ensure_promoted_to_major([new_rv], caller_sp);

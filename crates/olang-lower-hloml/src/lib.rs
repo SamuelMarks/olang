@@ -1675,8 +1675,11 @@ fn try_lower_unary_op(
     arg_id: ExprId,
     res_ty: MlirType,
 ) -> OlangResult<Option<SsaVal>> {
+    if matches!(op, "-" | "-.") && res_ty == MlirType::Hloml(HlomlType::Closure) {
+        return Ok(None);
+    }
     match op {
-        "~-" | "-" if op == "~-" || res_ty != MlirType::Hloml(HlomlType::Closure) => {
+        "~-" | "-" => {
             if let Expr::Constant(Constant::Int(raw_txt, suffix)) = &ctx.ast.get(arg_id)?.kind {
                 let negated = raw_txt
                     .strip_prefix('-')
@@ -1705,7 +1708,7 @@ fn try_lower_unary_op(
             let m1 = fb.hloml().const_int(-1);
             Ok(Some(fb.hloml().int_binop(HlomlIntBinOp::Xor, v, m1)))
         }
-        "~-." | "-." if op == "~-." || res_ty != MlirType::Hloml(HlomlType::Closure) => {
+        "~-." | "-." => {
             let v = lower_expr(ctx, fb, arg_id)?;
             Ok(Some(fb.hloml().float_neg(v)))
         }
@@ -1822,7 +1825,80 @@ fn wrap_option_effc_closure(
     fb.hloml().make_closure(&sym, 1, &[user_effc])
 }
 
-/// Checks whether `(prefix, name, arity)` matches a direct `hloml` module intrinsic before lowering arguments.
+/// Handler-wrapping `Effect` intrinsic requiring [`wrap_option_effc_closure`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandlerIntrinsic {
+    /// `Effect.Deep.match_with f x h`
+    DeepMatchWith,
+    /// `Effect.Shallow.continue_with k v h`
+    ShallowContinueWith,
+}
+
+/// Direct `hloml` intrinsic operation lowered without handler-record projection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SimpleIntrinsic {
+    /// `Effect.perform eff`
+    EffectPerform,
+    /// `Effect.Deep.continue k v`
+    EffectDeepContinue,
+    /// `Effect.Deep.discontinue k exn`
+    EffectDeepDiscontinue,
+    /// `Effect.Shallow.fiber f`
+    EffectShallowFiber,
+    /// `Domain.spawn f`
+    DomainSpawn,
+    /// `Domain.join d`
+    DomainJoin,
+    /// `Domain.DLS.get k`
+    DomainDlsGet,
+    /// `Domain.DLS.set k v`
+    DomainDlsSet,
+    /// `Atomic.make v`
+    AtomicMake,
+    /// `Atomic.get a`
+    AtomicGet,
+    /// `Atomic.set a v`
+    AtomicSet,
+    /// `Atomic.exchange a v`
+    AtomicExchange,
+    /// `Atomic.compare_and_set a exp des`
+    AtomicCas,
+    /// `Atomic.fetch_and_add a d`
+    AtomicFetchAdd,
+    /// `Atomic.Loc.get loc`
+    AtomicLocGet,
+    /// `Atomic.Loc.set loc v`
+    AtomicLocSet,
+    /// `Atomic.Loc.exchange loc v`
+    AtomicLocExchange,
+    /// `Atomic.Loc.compare_and_set loc exp des`
+    AtomicLocCas,
+    /// `Atomic.Loc.fetch_and_add loc d`
+    AtomicLocFaa,
+    /// `Lazy.force lz`
+    LazyForce,
+    /// `Array.length a` / `Iarray.length a`
+    ArrayLength,
+    /// `Array.get a i` / `Iarray.get a i`
+    ArrayGet,
+    /// `Array.set a i v`
+    ArraySet,
+    /// `Oo.id obj`
+    OoId,
+    /// `Oo.copy obj`
+    OoCopy,
+}
+
+/// Strongly typed module-qualified `hloml` intrinsic operation recognized by [`classify_qualified_intrinsic`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum QualifiedIntrinsic {
+    /// Handler-wrapping `Effect.Deep.match_with` or `Effect.Shallow.continue_with`.
+    Handler(HandlerIntrinsic),
+    /// Direct `hloml` operation.
+    Simple(SimpleIntrinsic),
+}
+
+/// Classifies `(prefix, name, arity)` into a [`QualifiedIntrinsic`] before lowering call arguments.
 ///
 /// # Arguments
 /// * `prefix` - Dotted module prefix.
@@ -1830,32 +1906,122 @@ fn wrap_option_effc_closure(
 /// * `arity` - Call argument count.
 ///
 /// # Returns
-/// `true` iff [`try_lower_qualified_intrinsic`] will emit an intrinsic for `(prefix, name, arity)`.
-fn is_known_qualified_intrinsic(prefix: &str, name: &str, arity: usize) -> bool {
-    match prefix {
-        "Effect" => matches!((name, arity), ("perform", 1)),
-        "Effect.Deep" => matches!(
-            (name, arity),
-            ("match_with", 3) | ("continue" | "discontinue", 2)
-        ),
-        "Effect.Shallow" => matches!((name, arity), ("continue_with", 3) | ("fiber", 1)),
-        "Domain" => matches!((name, arity), ("spawn" | "join", 1)),
-        "Domain.DLS" => matches!((name, arity), ("get", 1) | ("set", 2)),
-        "Atomic" => matches!(
-            (name, arity),
-            ("make" | "get", 1)
-                | ("set" | "exchange" | "fetch_and_add", 2)
-                | ("compare_and_set", 3)
-        ),
-        "Atomic.Loc" => matches!(
-            (name, arity),
-            ("get", 1) | ("set" | "exchange" | "fetch_and_add", 2) | ("compare_and_set", 3)
-        ),
-        "Lazy" => matches!((name, arity), ("force", 1)),
-        "Array" => matches!((name, arity), ("length", 1) | ("get", 2) | ("set", 3)),
-        "Iarray" => matches!((name, arity), ("length", 1) | ("get", 2)),
-        "Oo" => matches!((name, arity), ("id" | "copy", 1)),
-        _ => false,
+/// `Some(QualifiedIntrinsic)` when `(prefix, name, arity)` maps to a direct `hloml` op.
+fn classify_qualified_intrinsic(
+    prefix: &str,
+    name: &str,
+    arity: usize,
+) -> Option<QualifiedIntrinsic> {
+    match (prefix, name, arity) {
+        ("Effect.Deep", "match_with", 3) => {
+            Some(QualifiedIntrinsic::Handler(HandlerIntrinsic::DeepMatchWith))
+        }
+        ("Effect.Shallow", "continue_with", 3) => Some(QualifiedIntrinsic::Handler(
+            HandlerIntrinsic::ShallowContinueWith,
+        )),
+        ("Effect", "perform", 1) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::EffectPerform))
+        }
+        ("Effect.Deep", "continue", 2) => Some(QualifiedIntrinsic::Simple(
+            SimpleIntrinsic::EffectDeepContinue,
+        )),
+        ("Effect.Deep", "discontinue", 2) => Some(QualifiedIntrinsic::Simple(
+            SimpleIntrinsic::EffectDeepDiscontinue,
+        )),
+        ("Effect.Shallow", "fiber", 1) => Some(QualifiedIntrinsic::Simple(
+            SimpleIntrinsic::EffectShallowFiber,
+        )),
+        ("Domain", "spawn", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::DomainSpawn)),
+        ("Domain", "join", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::DomainJoin)),
+        ("Domain.DLS", "get", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::DomainDlsGet)),
+        ("Domain.DLS", "set", 2) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::DomainDlsSet)),
+        ("Atomic", "make", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicMake)),
+        ("Atomic", "get", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicGet)),
+        ("Atomic", "set", 2) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicSet)),
+        ("Atomic", "exchange", 2) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicExchange))
+        }
+        ("Atomic", "compare_and_set", 3) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicCas))
+        }
+        ("Atomic", "fetch_and_add", 2) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicFetchAdd))
+        }
+        ("Atomic.Loc", "get", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicLocGet)),
+        ("Atomic.Loc", "set", 2) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicLocSet)),
+        ("Atomic.Loc", "exchange", 2) => Some(QualifiedIntrinsic::Simple(
+            SimpleIntrinsic::AtomicLocExchange,
+        )),
+        ("Atomic.Loc", "compare_and_set", 3) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicLocCas))
+        }
+        ("Atomic.Loc", "fetch_and_add", 2) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicLocFaa))
+        }
+        ("Lazy", "force", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::LazyForce)),
+        ("Array" | "Iarray", "length", 1) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::ArrayLength))
+        }
+        ("Array" | "Iarray", "get", 2) => {
+            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::ArrayGet))
+        }
+        ("Array", "set", 3) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::ArraySet)),
+        ("Oo", "id", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::OoId)),
+        ("Oo", "copy", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::OoCopy)),
+        _ => None,
+    }
+}
+
+/// Emits a [`SimpleIntrinsic`] over pre-lowered operand [`SsaVal`]s.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `kind` - Resolved [`SimpleIntrinsic`].
+/// * `a0` - First operand [`SsaVal`].
+/// * `a1` - Second operand [`SsaVal`].
+/// * `a2` - Third operand [`SsaVal`].
+/// * `res_ty` - Result [`MlirType`].
+///
+/// # Returns
+/// Emitted [`SsaVal`].
+fn emit_simple_qualified_intrinsic(
+    fb: &mut FunctionBuilder,
+    kind: SimpleIntrinsic,
+    a0: SsaVal,
+    a1: SsaVal,
+    a2: SsaVal,
+    res_ty: MlirType,
+) -> SsaVal {
+    let mut hb = fb.hloml();
+    match kind {
+        SimpleIntrinsic::EffectPerform => hb.perform(a0, res_ty),
+        SimpleIntrinsic::EffectDeepContinue => hb.continue_deep(a0, a1, res_ty),
+        SimpleIntrinsic::EffectDeepDiscontinue => hb.discontinue_deep(a0, a1, res_ty),
+        SimpleIntrinsic::EffectShallowFiber => hb.fiber_shallow(a0),
+        SimpleIntrinsic::DomainSpawn => hb.domain_spawn(a0),
+        SimpleIntrinsic::DomainJoin => hb.domain_join(a0, res_ty),
+        SimpleIntrinsic::DomainDlsGet => hb.dls_get(a0, res_ty),
+        SimpleIntrinsic::DomainDlsSet => hb.dls_set(a0, a1),
+        SimpleIntrinsic::AtomicMake => hb.atomic_make(a0),
+        SimpleIntrinsic::AtomicGet => hb.atomic_get(a0, res_ty),
+        SimpleIntrinsic::AtomicSet => hb.atomic_set(a0, a1),
+        SimpleIntrinsic::AtomicExchange => hb.atomic_exchange(a0, a1, res_ty),
+        SimpleIntrinsic::AtomicCas => hb.atomic_cas(a0, a1, a2),
+        SimpleIntrinsic::AtomicFetchAdd => hb.atomic_fetch_add(a0, a1),
+        SimpleIntrinsic::AtomicLocGet => hb.atomic_loc_get(a0, res_ty),
+        SimpleIntrinsic::AtomicLocSet => hb.atomic_loc_set(a0, a1),
+        SimpleIntrinsic::AtomicLocExchange => hb.atomic_loc_exchange(a0, a1, res_ty),
+        SimpleIntrinsic::AtomicLocCas => hb.atomic_loc_cas(a0, a1, a2),
+        SimpleIntrinsic::AtomicLocFaa => hb.atomic_loc_faa(a0, a1),
+        SimpleIntrinsic::LazyForce => hb.force_lazy(a0, res_ty),
+        SimpleIntrinsic::ArrayLength => hb.array_len(a0),
+        SimpleIntrinsic::ArrayGet => hb.array_get(a0, a1, res_ty),
+        SimpleIntrinsic::ArraySet => hb.array_set(a0, a1, a2),
+        SimpleIntrinsic::OoId => {
+            let one = hb.const_int(1);
+            hb.project_field(a0, one, res_ty)
+        }
+        SimpleIntrinsic::OoCopy => hb.clone_object(a0),
     }
 }
 
@@ -1882,9 +2048,9 @@ fn try_lower_qualified_intrinsic(
     args: &[CallArg],
     res_ty: MlirType,
 ) -> OlangResult<Option<SsaVal>> {
-    if !is_known_qualified_intrinsic(prefix, name, args.len()) {
+    let Some(kind) = classify_qualified_intrinsic(prefix, name, args.len()) else {
         return Ok(None);
-    }
+    };
     let has_stdlib = ctx
         .typed
         .arena
@@ -1903,81 +2069,48 @@ fn try_lower_qualified_intrinsic(
     for a in args {
         vals.push(lower_expr(ctx, fb, a.expr)?);
     }
+    let fallback = SsaVal { id: 0, ty: res_ty };
+    let a0 = vals.first().copied().unwrap_or(fallback);
+    let a1 = vals.get(1).copied().unwrap_or(a0);
+    let a2 = vals.get(2).copied().unwrap_or(a1);
     let cl_ty = MlirType::Hloml(HlomlType::Closure);
-    if let ("Effect.Deep", "match_with", [body_fn, body_arg, hrec]) =
-        (prefix, name, vals.as_slice())
-    {
-        let c0 = fb.hloml().const_int(0);
-        let c1 = fb.hloml().const_int(1);
-        let c2 = fb.hloml().const_int(2);
-        let rc = fb.hloml().project_field(*hrec, c0, cl_ty);
-        let xc = fb.hloml().project_field(*hrec, c1, cl_ty);
-        let ec_raw = fb.hloml().project_field(*hrec, c2, cl_ty);
-        let ec = wrap_option_effc_closure(
-            ctx,
-            fb,
-            ec_raw,
-            MlirType::Hloml(HlomlType::ContDeep),
-            res_ty,
-        );
-        return Ok(Some(
-            fb.hloml()
-                .match_with_deep(*body_fn, *body_arg, rc, xc, ec, res_ty),
-        ));
-    }
-    if let ("Effect.Shallow", "continue_with", [cont, rval, hrec]) = (prefix, name, vals.as_slice())
-    {
-        let c0 = fb.hloml().const_int(0);
-        let c1 = fb.hloml().const_int(1);
-        let c2 = fb.hloml().const_int(2);
-        let rc = fb.hloml().project_field(*hrec, c0, cl_ty);
-        let xc = fb.hloml().project_field(*hrec, c1, cl_ty);
-        let ec_raw = fb.hloml().project_field(*hrec, c2, cl_ty);
-        let ec = wrap_option_effc_closure(
-            ctx,
-            fb,
-            ec_raw,
-            MlirType::Hloml(HlomlType::ContShallow),
-            res_ty,
-        );
-        return Ok(Some(
-            fb.hloml()
-                .continue_with_shallow(*cont, *rval, rc, xc, ec, res_ty),
-        ));
-    }
-    let mut hb = fb.hloml();
-    let res = match (prefix, name, vals.as_slice()) {
-        ("Effect", "perform", [eff]) => Some(hb.perform(*eff, res_ty)),
-        ("Effect.Deep", "continue", [k, v]) => Some(hb.continue_deep(*k, *v, res_ty)),
-        ("Effect.Deep", "discontinue", [k, ex]) => Some(hb.discontinue_deep(*k, *ex, res_ty)),
-        ("Effect.Shallow", "fiber", [cl]) => Some(hb.fiber_shallow(*cl)),
-        ("Domain", "spawn", [cl]) => Some(hb.domain_spawn(*cl)),
-        ("Domain", "join", [d]) => Some(hb.domain_join(*d, res_ty)),
-        ("Domain.DLS", "get", [k]) => Some(hb.dls_get(*k, res_ty)),
-        ("Domain.DLS", "set", [k, v]) => Some(hb.dls_set(*k, *v)),
-        ("Atomic", "make", [v]) => Some(hb.atomic_make(*v)),
-        ("Atomic", "get", [c]) => Some(hb.atomic_get(*c, res_ty)),
-        ("Atomic", "set", [c, v]) => Some(hb.atomic_set(*c, *v)),
-        ("Atomic", "exchange", [c, v]) => Some(hb.atomic_exchange(*c, *v, res_ty)),
-        ("Atomic", "compare_and_set", [c, e, d]) => Some(hb.atomic_cas(*c, *e, *d)),
-        ("Atomic", "fetch_and_add", [c, d]) => Some(hb.atomic_fetch_add(*c, *d)),
-        ("Atomic.Loc", "get", [l]) => Some(hb.atomic_loc_get(*l, res_ty)),
-        ("Atomic.Loc", "set", [l, v]) => Some(hb.atomic_loc_set(*l, *v)),
-        ("Atomic.Loc", "exchange", [l, v]) => Some(hb.atomic_loc_exchange(*l, *v, res_ty)),
-        ("Atomic.Loc", "compare_and_set", [l, e, d]) => Some(hb.atomic_loc_cas(*l, *e, *d)),
-        ("Atomic.Loc", "fetch_and_add", [l, d]) => Some(hb.atomic_loc_faa(*l, *d)),
-        ("Lazy", "force", [lz]) => Some(hb.force_lazy(*lz, res_ty)),
-        ("Array" | "Iarray", "length", [arr]) => Some(hb.array_len(*arr)),
-        ("Array" | "Iarray", "get", [arr, i]) => Some(hb.array_get(*arr, *i, res_ty)),
-        ("Array", "set", [arr, i, v]) => Some(hb.array_set(*arr, *i, *v)),
-        ("Oo", "id", [obj]) => {
-            let one = hb.const_int(1);
-            Some(hb.project_field(*obj, one, res_ty))
+    match kind {
+        QualifiedIntrinsic::Handler(hkind) => {
+            let c0 = fb.hloml().const_int(0);
+            let c1 = fb.hloml().const_int(1);
+            let c2 = fb.hloml().const_int(2);
+            let rc = fb.hloml().project_field(a2, c0, cl_ty);
+            let xc = fb.hloml().project_field(a2, c1, cl_ty);
+            let ec_raw = fb.hloml().project_field(a2, c2, cl_ty);
+            match hkind {
+                HandlerIntrinsic::DeepMatchWith => {
+                    let ec = wrap_option_effc_closure(
+                        ctx,
+                        fb,
+                        ec_raw,
+                        MlirType::Hloml(HlomlType::ContDeep),
+                        res_ty,
+                    );
+                    Ok(Some(fb.hloml().match_with_deep(a0, a1, rc, xc, ec, res_ty)))
+                }
+                HandlerIntrinsic::ShallowContinueWith => {
+                    let ec = wrap_option_effc_closure(
+                        ctx,
+                        fb,
+                        ec_raw,
+                        MlirType::Hloml(HlomlType::ContShallow),
+                        res_ty,
+                    );
+                    Ok(Some(
+                        fb.hloml().continue_with_shallow(a0, a1, rc, xc, ec, res_ty),
+                    ))
+                }
+            }
         }
-        ("Oo", "copy", [obj]) => Some(hb.clone_object(*obj)),
-        _ => None,
-    };
-    Ok(res)
+        QualifiedIntrinsic::Simple(skind) => Ok(Some(emit_simple_qualified_intrinsic(
+            fb, skind, a0, a1, a2, res_ty,
+        ))),
+    }
 }
 
 /// Formats a [`ModPath`] as a dotted string (`"Effect.Deep"`).
@@ -2615,7 +2748,8 @@ fn lower_record_expr(
 ///
 /// # Returns
 /// `true` iff `expr_id` evaluates purely to an immutable compile-time constant.
-fn is_closed_const_expr(ctx: &LowerCtx<'_>, expr_id: ExprId) -> bool {
+#[must_use]
+pub fn is_closed_const_expr(ctx: &LowerCtx<'_>, expr_id: ExprId) -> bool {
     let Ok(node) = ctx.ast.get(expr_id) else {
         return false;
     };
