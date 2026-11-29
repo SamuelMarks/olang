@@ -10,6 +10,7 @@
 
 use std::fmt::Write as _;
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::path::Path;
 
 use olang_error::{OlangError, OlangResult};
 use olang_oracle::{OracleToolchain, run_diff_oracle};
@@ -506,7 +507,105 @@ pub fn shrink_failing_program(
     current
 }
 
+/// Maximum number of concurrent worker threads spawned after seed `0` warms caches.
+const MAX_FUZZ_WORKERS: usize = 12;
+
+/// Resolves relative `olang_bin` paths against `cwd` (or `sibling_dir` fallback) before entering sandboxes.
+///
+/// # Arguments
+/// * `toolchain` - Input [`OracleToolchain`].
+/// * `cwd` - Working directory used to anchor relative `olang_bin` paths.
+/// * `sibling_dir` - Optional directory of the active runner executable for Cargo target-dir fallback.
+/// * `fs` - [`FsPort`] used to probe candidate binary existence.
+///
+/// # Returns
+/// Normalized [`OracleToolchain`] with an anchored `olang_bin` path when present.
+#[must_use]
+pub fn normalize_batch_toolchain(
+    toolchain: &OracleToolchain,
+    cwd: &Path,
+    sibling_dir: Option<&Path>,
+    fs: &dyn FsPort,
+) -> OracleToolchain {
+    let resolved_olang = toolchain.olang_bin.as_ref().map(|bin| {
+        if bin.is_absolute() {
+            return bin.clone();
+        }
+        let anchored = cwd.join(bin);
+        if fs.exists(&anchored) {
+            return anchored;
+        }
+        if let Some(dir) = sibling_dir
+            && let Some(fname) = bin.file_name()
+        {
+            let sibling = dir.join(fname);
+            if fs.exists(&sibling) {
+                return sibling;
+            }
+        }
+        anchored
+    });
+    OracleToolchain {
+        ocamlc_bin: toolchain.ocamlc_bin.clone(),
+        ocamlopt_bin: toolchain.ocamlopt_bin.clone(),
+        olang_bin: resolved_olang,
+    }
+}
+
+/// Shared immutable execution parameters for [`run_fuzz_batch`] workers.
+struct FuzzBatchContext<'a> {
+    /// Starting [`DeterministicSeed`].
+    base_seed: DeterministicSeed,
+    /// Number of [`SynthStep`] blocks synthesized per program.
+    step_count: NonZeroUsize,
+    /// Output directory where `fuzz_<idx>.ml` and `sb_<idx>` are created.
+    out_dir: &'a SandboxDirPath,
+    /// Differential oracle execution mode.
+    mode: OracleRunMode,
+    /// Normalized [`OracleToolchain`].
+    toolchain: &'a OracleToolchain,
+    /// Filesystem port.
+    fs: &'a dyn FsPort,
+    /// Subprocess execution port.
+    runner: &'a dyn ProcessPort,
+}
+
+impl FuzzBatchContext<'_> {
+    /// Synthesizes, writes, and executes the single fuzz program at `offset`.
+    ///
+    /// # Arguments
+    /// * `offset` - 0-based program index within the batch.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if writing the `.ml` file or running `run_diff_oracle` fails.
+    fn run_single_seed(&self, offset: usize) -> OlangResult<()> {
+        let offset_u64 = u64::try_from(offset).unwrap_or(0);
+        let seed = DeterministicSeed::new(self.base_seed.raw().wrapping_add(offset_u64));
+        let prog = SynthProgram::generate_non_empty(seed, self.step_count);
+        let validated_ml = self.out_dir.join_indexed_ml("fuzz", offset);
+        self.fs.write_bytes(
+            validated_ml.as_path(),
+            prog.render_ocaml_source().as_bytes(),
+        )?;
+
+        let sb = self.out_dir.join_indexed_subdir("sb", offset);
+        let _ = run_diff_oracle(
+            &validated_ml,
+            self.mode,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            self.toolchain,
+            &sb,
+            self.fs,
+            self.runner,
+        )?;
+        Ok(())
+    }
+}
+
 /// Generates `program_count` seeded OCaml 5 programs in `out_dir` and verifies each via `run_diff_oracle`.
+///
+/// Seed `0` executes first on the calling thread (retrying once on cold-cache `ProcessTimeout`) so
+/// `olang`'s `stdlib` artifact cache is warm before strided worker threads execute `1..program_count`.
 ///
 /// # Arguments
 /// * `base_seed` - Starting [`DeterministicSeed`].
@@ -538,28 +637,48 @@ pub fn run_fuzz_batch(
         });
     }
     fs.create_dir_all(out_dir.as_path())?;
-    let eight_steps = NonZeroUsize::MIN.saturating_add(7);
+    let cwd = std::env::current_dir().unwrap_or_default();
+    let exe_buf = std::env::current_exe().unwrap_or_default();
+    let resolved_tc = normalize_batch_toolchain(toolchain, &cwd, exe_buf.parent(), fs);
+    let ctx = FuzzBatchContext {
+        base_seed,
+        step_count: NonZeroUsize::MIN.saturating_add(7),
+        out_dir,
+        mode,
+        toolchain: &resolved_tc,
+        fs,
+        runner,
+    };
 
-    for offset in 0..program_count {
-        let offset_u64 = u64::try_from(offset).unwrap_or(0);
-        let seed = DeterministicSeed::new(base_seed.raw().wrapping_add(offset_u64));
-        let prog = SynthProgram::generate_non_empty(seed, eight_steps);
-        let validated_ml = out_dir.join_indexed_ml("fuzz", offset);
-        fs.write_bytes(
-            validated_ml.as_path(),
-            prog.render_ocaml_source().as_bytes(),
-        )?;
+    if let Err(err) = ctx.run_single_seed(0) {
+        if let OlangError::ProcessTimeout { .. } = &err {
+            ctx.run_single_seed(0)?;
+        } else {
+            return Err(err);
+        }
+    }
 
-        let sb = out_dir.join_indexed_subdir("sb", offset);
-        let _ = run_diff_oracle(
-            &validated_ml,
-            mode,
-            ConcurrencyOutputPolicy::DeterministicExact,
-            toolchain,
-            &sb,
-            fs,
-            runner,
-        )?;
+    let worker_count = program_count.saturating_sub(1).min(MAX_FUZZ_WORKERS);
+    let ctx_ref = &ctx;
+    let results: Vec<OlangResult<()>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for worker_idx in 0..worker_count {
+            handles.push(scope.spawn(move || -> OlangResult<()> {
+                let mut offset = worker_idx.saturating_add(1);
+                while offset < program_count {
+                    ctx_ref.run_single_seed(offset)?;
+                    offset = offset.saturating_add(worker_count);
+                }
+                Ok(())
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or(Ok(())))
+            .collect()
+    });
+    for res in results {
+        res?;
     }
     Ok(program_count)
 }

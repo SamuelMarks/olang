@@ -67,6 +67,8 @@ pub struct TypedModule {
     pub unit_sig: SigId,
     /// Exported unit [`ModuleSigBody`].
     pub sig_body: ModuleSigBody,
+    /// Root-scope prelude and `-I` `.ocmi` imported module signatures (`"Bigarray" -> SigId`).
+    pub external_modules: BTreeMap<String, SigId>,
     /// Decorated inferred [`TypeId`] per AST [`ExprId`].
     pub expr_types: BTreeMap<ExprId, TypeId>,
     /// Optional `.mli` runtime slot-thinning [`ModuleCoercion`] when checked against a sibling `.mli`.
@@ -107,6 +109,7 @@ pub fn check_implementation(
     if let Some(fs_port) = fs {
         let _ = load_include_ocmi_dirs(&config.include_dirs, fs_port, &mut arena, &mut env)?;
     }
+    let external_modules = env.root_module_sigs();
 
     let mut symbols = SymbolTable::new();
     let (mut sig_body, expr_types, warnings, mut mli_coercion) = {
@@ -154,6 +157,7 @@ pub fn check_implementation(
         arena,
         unit_sig: final_sig_id,
         sig_body,
+        external_modules,
         expr_types,
         mli_coercion,
         symbols,
@@ -189,6 +193,7 @@ pub fn check_interface(
     if let Some(fs_port) = fs {
         let _ = load_include_ocmi_dirs(&config.include_dirs, fs_port, &mut arena, &mut env)?;
     }
+    let external_modules = env.root_module_sigs();
 
     let mut symbols = SymbolTable::new();
     let (sig_body, warnings) = {
@@ -203,6 +208,7 @@ pub fn check_interface(
         arena,
         unit_sig,
         sig_body,
+        external_modules,
         expr_types: BTreeMap::new(),
         mli_coercion: None,
         symbols,

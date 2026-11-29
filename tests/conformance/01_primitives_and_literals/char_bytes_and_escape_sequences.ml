@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/01-lexical-and-syntax.md#numeric-char-and-string-literals
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 let () =

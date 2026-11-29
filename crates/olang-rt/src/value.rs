@@ -14,6 +14,8 @@ use olang_types::ocaml_abi::{
     BlockTag, ClosureArity, GcColor, GcHeaderWord, OcamlInt63, PolyVariantTagHash, Wosize,
 };
 
+/// Structured block tag reserved for extensible exception & effect packets (`244 < No_scan_tag`).
+pub const EXN_PACKET_TAG_BYTE: u8 = 244;
 /// Continuation fiber block tag (`Cont_tag = 245`).
 pub const CONT_TAG_BYTE: u8 = 245;
 /// Unevaluated lazy thunk block tag (`Lazy_tag = 246`).

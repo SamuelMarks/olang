@@ -11,8 +11,8 @@ use std::fmt::Write as _;
 use olang_error::{OlangError, OlangResult};
 use olang_syntax::{
     ast::{
-        InjectivityFlag, ModPath, ModTypeName, MutableFlag, ParamLabel, PrivateFlag, QualIdent,
-        ValueName, Variance,
+        ClosedFlag, InjectivityFlag, ModPath, ModTypeName, MutableFlag, ParamLabel, PrivateFlag,
+        QualIdent, ValueName, Variance,
     },
     lexer::Keyword,
     source_map::{LogicalLocation, SourceMap},
@@ -23,9 +23,9 @@ use olang_types::{
 };
 
 use crate::types::{
-    AtomicFieldFlag, ClassInfo, CtorInfo, CtorPayload, FieldInfo, GadtFlag, ModuleSigBody, PrimTy,
-    SemFunctorParam, SemSig, SemTypeKind, SigId, SigModuleEntry, SigValueEntry, Ty, TypeArena,
-    TypeDeclInfo, TypeId, TypeScheme, UnboxedFlag, builtin_stamps,
+    AtomicFieldFlag, ClassInfo, CtorInfo, CtorPayload, FieldInfo, GadtFlag, ModuleSigBody,
+    ObjRowState, PrimTy, SemFunctorParam, SemSig, SemTypeKind, SigId, SigModuleEntry,
+    SigValueEntry, Ty, TypeArena, TypeDeclInfo, TypeId, TypeScheme, UnboxedFlag, builtin_stamps,
 };
 
 /// All 8 OCaml lexical namespaces plus object instance variables.
@@ -324,6 +324,19 @@ impl LexicalEnv {
         self.module_by_stamp.insert(stamp, sig_id);
     }
 
+    /// Snapshots all root-scope module signatures (`Stdlib` prelude and `-I` `.ocmi` units).
+    ///
+    /// # Returns
+    /// Ordered map from module identifier to its [`SigId`].
+    #[must_use]
+    pub fn root_module_sigs(&self) -> BTreeMap<String, SigId> {
+        self.root
+            .modules
+            .iter()
+            .map(|(k, &(_, sig_id, _))| (k.clone(), sig_id))
+            .collect()
+    }
+
     /// Looks up a module signature by its canonical [`StampId`].
     ///
     /// # Arguments
@@ -617,7 +630,12 @@ impl LexicalEnv {
                         "module path is not an applicative functor",
                     ));
                 };
-                let SemFunctorParam::Named { param_stamp, .. } = param else {
+                let SemFunctorParam::Named {
+                    param_stamp,
+                    sig_id: param_sig,
+                    ..
+                } = param
+                else {
                     return Err(name_err(
                         source_map,
                         span,
@@ -633,6 +651,7 @@ impl LexicalEnv {
                     result,
                     &crate::modules::FunctorSubstSpec {
                         param_stamp,
+                        formal_param_sig: Some(param_sig),
                         arg_sig: a_sig,
                         functor_stamp: f_stamp,
                         arg_stamp: a_stamp,
@@ -2528,4 +2547,75 @@ fn register_list_fun_lazy_modules(arena: &mut TypeArena, env: &mut LexicalEnv, p
     let lazy_sig = arena.alloc_sig(SemSig::Structure(Box::new(lazy_mod)));
     let lazy_stamp = arena.fresh_stamp();
     env.insert_module("Lazy", lazy_stamp, lazy_sig, None);
+
+    register_oo_and_location_prelude(arena, env, p);
+}
+
+/// Registers the `Oo` (`id`, `copy`) prelude module and built-in `__LINE__` / `__FILE__` / `__MODULE__` / `__LOC__` / `__FUNCTION__` / `__POS__` location values.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+/// * `p` - Cached [`PreludePrims`].
+fn register_oo_and_location_prelude(arena: &mut TypeArena, env: &mut LexicalEnv, p: PreludePrims) {
+    let mut oo_mod = ModuleSigBody::default();
+    let (_, id_obj_ty) = arena.alloc_obj_row(ObjRowState {
+        methods: BTreeMap::new(),
+        open_flag: ClosedFlag::Open,
+        link: None,
+        level: TypeLevel::new(u32::MAX),
+    });
+    let (_, copy_obj_ty) = arena.alloc_obj_row(ObjRowState {
+        methods: BTreeMap::new(),
+        open_flag: ClosedFlag::Open,
+        link: None,
+        level: TypeLevel::new(u32::MAX),
+    });
+    let id_fn = arr(arena, id_obj_ty, p.int);
+    let copy_fn = arr(arena, copy_obj_ty, copy_obj_ty);
+    oo_mod.values.insert(
+        String::from("id"),
+        SigValueEntry {
+            scheme: TypeScheme::mono(id_fn),
+            symbol_id: None,
+        },
+    );
+    oo_mod.values.insert(
+        String::from("copy"),
+        SigValueEntry {
+            scheme: TypeScheme::mono(copy_fn),
+            symbol_id: None,
+        },
+    );
+    let oo_sig = arena.alloc_sig(SemSig::Structure(Box::new(oo_mod)));
+    let oo_stamp = arena.fresh_stamp();
+    env.insert_module("Oo", oo_stamp, oo_sig, None);
+
+    env.insert_value("__LINE__", TypeScheme::mono(p.int), None);
+    for loc_str in ["__FILE__", "__MODULE__", "__LOC__", "__FUNCTION__"] {
+        env.insert_value(loc_str, TypeScheme::mono(p.string), None);
+    }
+    let pos_ty = arena.alloc(Ty::Tuple(vec![
+        (None, p.string),
+        (None, p.int),
+        (None, p.int),
+        (None, p.int),
+    ]));
+    env.insert_value("__POS__", TypeScheme::mono(pos_ty), None);
+}
+
+/// Formats a [`ModPath`] into a canonical dotted/applicative path string (`"M.N"` or `"F(A)"`).
+///
+/// # Arguments
+/// * `mp` - Surface [`ModPath`].
+///
+/// # Returns
+/// Canonical display path string.
+#[must_use]
+pub fn format_mod_path(mp: &ModPath) -> String {
+    match mp {
+        ModPath::Ident(u) => u.as_str().to_owned(),
+        ModPath::Dot(parent, sub) => format!("{}.{}", format_mod_path(parent), sub.as_str()),
+        ModPath::Apply(f, a) => format!("{}({})", format_mod_path(f), format_mod_path(a)),
+    }
 }

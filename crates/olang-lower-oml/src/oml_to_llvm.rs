@@ -336,7 +336,7 @@ fn analyze_gc_liveness(fn_spec: &FunctionSpec) -> GcLivenessPlan {
     }
 
     let mut root_slots = BTreeMap::new();
-    for (slot_idx, ssa_id) in all_spilled_ids.into_iter().take(64).enumerate() {
+    for (slot_idx, ssa_id) in all_spilled_ids.into_iter().enumerate() {
         root_slots.insert(ssa_id, u32::try_from(slot_idx).unwrap_or(0));
     }
 
@@ -363,6 +363,8 @@ struct ModuleEmitCtx {
     extern_fns: BTreeMap<String, ExternFnSig>,
     /// Referenced external constant block globals (`@sym` not in `module_fns`).
     extern_globals: BTreeSet<String>,
+    /// Internal static OCaml `String_tag` (`252`) constant blocks (`sym -> utf8_text`).
+    string_globals: BTreeMap<String, String>,
     /// Collected GC frametable descriptor entries across all functions in the unit.
     frametable_sites: Vec<FrametableSiteEntry>,
 }
@@ -408,8 +410,16 @@ struct FnEmitState {
     const_i64: BTreeMap<u32, i64>,
     /// Known static `(wosize, tag)` headers (`hdr_ssa_id -> (wosize, tag)`).
     static_headers: BTreeMap<u32, (i64, i64)>,
-    /// Optional `%gc_frame` `!llvm.ptr` stack slot array base pointer.
-    gc_frame_ptr: Option<String>,
+    /// Precomputed `%gc_frame` element pointer `%tN` per rooted `oml` SSA ID (`ssa_id -> slot_ptr`).
+    root_slot_ptrs: BTreeMap<u32, String>,
+    /// Optional `(lr_field_ptr, prev_lr_ptr)` restoring `CamlDomainState::local_roots` on exit.
+    local_roots_restore: Option<(String, String)>,
+    /// Whether `clear_all_active_roots` has already emitted exit cleanup in the current block.
+    roots_popped_in_block: bool,
+    /// Rooted `oml` SSA IDs whose `%gc_frame` slot may currently hold a non-zero pointer.
+    active_root_ids: BTreeSet<u32>,
+    /// Rooted `oml` SSA IDs needing lazy reload from `%gc_frame` after a safepoint or block entry.
+    dirty_roots: BTreeSet<u32>,
     /// Active `push_exn_trap` depth (`> 0` disables tail-call marking while trap frame is live).
     active_trap_depth: u32,
     /// Accumulated emitted lines for the current function body.
@@ -437,14 +447,27 @@ impl FnEmitState {
         format!("^aux{id}")
     }
 
-    /// Resolves `val` to its current `%name` in the active block, materializing a zero fallback if absent.
+    /// Resolves `val` to its current `%name` in the active block, lazily reloading from `%gc_frame` when dirty.
     ///
     /// # Arguments
     /// * `val` - Source [`SsaVal`].
     ///
     /// # Returns
     /// Textual `%name` string.
-    fn use_val(&self, val: SsaVal) -> String {
+    fn use_val(&mut self, val: SsaVal) -> String {
+        if self.dirty_roots.remove(&val.id) {
+            let sp = self
+                .root_slot_ptrs
+                .get(&val.id)
+                .cloned()
+                .unwrap_or_default();
+            let reloaded = self.fresh_val();
+            self.lines.push(format!(
+                "    {reloaded} = llvm.load volatile {sp} : !llvm.ptr -> i64"
+            ));
+            self.ssa_names.insert(val.id, reloaded.clone());
+            return reloaded;
+        }
         self.ssa_names.get(&val.id).cloned().unwrap_or_default()
     }
 
@@ -455,24 +478,48 @@ impl FnEmitState {
     /// * `name` - Textual `%name` of the `i64` definition.
     /// * `plan` - Function [`GcLivenessPlan`].
     fn define_and_spill_if_rooted(&mut self, ssa_id: u32, name: String, plan: &GcLivenessPlan) {
-        if let (Some(frame_ptr), Some(&slot)) = (&self.gc_frame_ptr, plan.root_slots.get(&ssa_id)) {
-            let fp = frame_ptr.clone();
-            let slot_c = self.fresh_val();
-            let slot_ptr = self.fresh_val();
+        let _ = plan;
+        if let Some(sp) = self.root_slot_ptrs.get(&ssa_id).cloned() {
             self.lines.push(format!(
-                "    {slot_c} = llvm.mlir.constant({slot} : i64) : i64"
+                "    llvm.store volatile {name}, {sp} : i64, !llvm.ptr"
             ));
-            self.lines.push(format!(
-                "    {slot_ptr} = llvm.getelementptr {fp}[{slot_c}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-            ));
-            self.lines.push(format!(
-                "    llvm.store {name}, {slot_ptr} : i64, !llvm.ptr"
-            ));
+            self.active_root_ids.insert(ssa_id);
         }
+        self.dirty_roots.remove(&ssa_id);
         self.ssa_names.insert(ssa_id, name);
     }
 
-    /// Records a frametable entry for `(b_idx, op_idx)` and spills active roots prior to a GC/safepoint call.
+    /// Zeroes all remaining active `%gc_frame` slots prior to function return or tail call so
+    /// popped stack frames never leave stale heap pointers in unused stack memory.
+    fn clear_all_active_roots(&mut self) {
+        if self.roots_popped_in_block {
+            return;
+        }
+        self.roots_popped_in_block = true;
+        if let Some((lr_slot, prev_lr)) = &self.local_roots_restore {
+            self.lines.push(format!(
+                "    llvm.store {prev_lr}, {lr_slot} : !llvm.ptr, !llvm.ptr"
+            ));
+        }
+        if self.active_root_ids.is_empty() {
+            return;
+        }
+        let ids: Vec<u32> = self.active_root_ids.iter().copied().collect();
+        self.active_root_ids.clear();
+        let z = self.fresh_val();
+        self.lines
+            .push(format!("    {z} = llvm.mlir.constant(0 : i64) : i64"));
+        for id in ids {
+            if let Some(sp) = self.root_slot_ptrs.get(&id) {
+                self.lines.push(format!(
+                    "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
+                ));
+            }
+        }
+    }
+
+    /// Records a frametable entry for `(b_idx, op_idx)` prior to a GC/safepoint call and zeroes
+    /// any `%gc_frame` slots whose SSA values are no longer live across `site_key`.
     ///
     /// # Arguments
     /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -484,22 +531,30 @@ impl FnEmitState {
         plan: &GcLivenessPlan,
         site_key: (usize, usize),
     ) {
-        let mut bitmap: u64 = 0;
-        for ssa_id in plan.live_across_op.get(&site_key).into_iter().flatten() {
-            if let Some(cur_v) = self.ssa_names.get(ssa_id).cloned() {
-                let slot = plan.root_slots.get(ssa_id).copied().unwrap_or(0);
-                bitmap |= 1_u64 << slot;
-                let fp_ref = self.gc_frame_ptr.clone().unwrap_or_default();
-                let sc = self.fresh_val();
-                let sp = self.fresh_val();
-                self.lines
-                    .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
-                self.lines.push(format!(
-                    "    {sp} = llvm.getelementptr {fp_ref}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-                ));
-                self.lines
-                    .push(format!("    llvm.store {cur_v}, {sp} : i64, !llvm.ptr"));
+        let live_here = plan.live_across_op.get(&site_key);
+        let dead_ids: Vec<u32> = self
+            .active_root_ids
+            .iter()
+            .copied()
+            .filter(|id| !live_here.is_some_and(|set| set.contains(id)))
+            .collect();
+        if !dead_ids.is_empty() {
+            let z = self.fresh_val();
+            self.lines
+                .push(format!("    {z} = llvm.mlir.constant(0 : i64) : i64"));
+            for dead_id in dead_ids {
+                self.active_root_ids.remove(&dead_id);
+                if let Some(sp) = self.root_slot_ptrs.get(&dead_id) {
+                    self.lines.push(format!(
+                        "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
+                    ));
+                }
             }
+        }
+        let mut bitmap: u64 = 0;
+        for ssa_id in live_here.into_iter().flatten() {
+            let slot = plan.root_slots.get(ssa_id).copied().unwrap_or(0);
+            bitmap |= 1_u64.checked_shl(slot).unwrap_or(0);
         }
         let site_index = self.next_site_idx;
         self.next_site_idx = self.next_site_idx.saturating_add(1);
@@ -511,29 +566,14 @@ impl FnEmitState {
         });
     }
 
-    /// Reloads all GC roots live across `site_key` from `%gc_frame` after a safepoint/call returns.
+    /// Marks all GC roots live across `site_key` as dirty so subsequent uses reload from `%gc_frame`.
     ///
     /// # Arguments
     /// * `plan` - Function [`GcLivenessPlan`].
     /// * `site_key` - `(block_idx, op_idx)` key.
     fn post_safepoint(&mut self, plan: &GcLivenessPlan, site_key: (usize, usize)) {
-        let Some(fp) = self.gc_frame_ptr.clone() else {
-            return;
-        };
         for &ssa_id in plan.live_across_op.get(&site_key).into_iter().flatten() {
-            let slot = plan.root_slots.get(&ssa_id).copied().unwrap_or(0);
-            let sc = self.fresh_val();
-            let sp = self.fresh_val();
-            let reloaded = self.fresh_val();
-            self.lines
-                .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
-            self.lines.push(format!(
-                "    {sp} = llvm.getelementptr {fp}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-            ));
-            self.lines.push(format!(
-                "    {reloaded} = llvm.load {sp} : !llvm.ptr -> i64"
-            ));
-            self.ssa_names.insert(ssa_id, reloaded);
+            self.dirty_roots.insert(ssa_id);
         }
     }
 }
@@ -1347,6 +1387,8 @@ fn emit_runtime_and_atomic_llvm_op(
                 check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
             if is_tail == AttrFlag::Disabled {
                 st.pre_safepoint(mctx, plan, site_key);
+            } else {
+                st.clear_all_active_roots();
             }
             let tail_s = format_tail_attr(st, &arg_tys, Some(ret_ty), is_tail);
             let out = st.fresh_val();
@@ -1431,14 +1473,20 @@ fn emit_alloc_closure_llvm(
         "    llvm.store {code_int}, {bptr} : i64, !llvm.ptr"
     ));
     let idx1 = st.fresh_val();
+    let ar_shl = st.fresh_val();
+    let ar_imm = st.fresh_val();
     let p1 = st.fresh_val();
     st.lines
         .push(format!("    {idx1} = llvm.mlir.constant(1 : i64) : i64"));
+    st.lines
+        .push(format!("    {ar_shl} = llvm.shl {ar_v}, {idx1} : i64"));
+    st.lines
+        .push(format!("    {ar_imm} = llvm.or {ar_shl}, {idx1} : i64"));
     st.lines.push(format!(
         "    {p1} = llvm.getelementptr {bptr}[{idx1}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
     ));
     st.lines
-        .push(format!("    llvm.store {ar_v}, {p1} : i64, !llvm.ptr"));
+        .push(format!("    llvm.store {ar_imm}, {p1} : i64, !llvm.ptr"));
     for (e_idx, &env_s) in env_ops.iter().enumerate() {
         let ev = st.use_val(env_s);
         let slot = i64::try_from(e_idx).unwrap_or(0).saturating_add(2);
@@ -1487,6 +1535,8 @@ fn emit_apply_closure_llvm(
         let a0_v = st.use_val(a0);
         if is_tail == AttrFlag::Disabled {
             st.pre_safepoint(mctx, plan, site_key);
+        } else {
+            st.clear_all_active_roots();
         }
         let tail_s = format_tail_attr(st, &["!llvm.ptr", "i64", "i64"], Some("i64"), is_tail);
         let out = st.fresh_val();
@@ -1670,15 +1720,11 @@ fn emit_atomics_llvm_op(
         "oml.atomic_store_rel" => {
             let cell_s = oml_op_at(operands, 1);
             let des_s = oml_op_at(operands, 2);
-            mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
             let cv = st.use_val(cell_s);
             let dv = st.use_val(des_s);
             let ptr = st.fresh_val();
             st.lines
                 .push(format!("    {ptr} = llvm.inttoptr {cv} : i64 to !llvm.ptr"));
-            st.lines.push(format!(
-                "    llvm.call @caml_modify({ptr}, {dv}) : (!llvm.ptr, i64) -> ()"
-            ));
             st.lines.push(format!(
                 "    llvm.store {dv}, {ptr} atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr"
             ));
@@ -1687,12 +1733,8 @@ fn emit_atomics_llvm_op(
             let b_s = oml_op_at(operands, 1);
             let i_s = oml_op_at(operands, 2);
             let des_s = oml_op_at(operands, 3);
-            mctx.require_rt_fn("caml_modify", &["!llvm.ptr", "i64"], None);
             let fptr = emit_field_gep(st, b_s, i_s);
             let dv = st.use_val(des_s);
-            st.lines.push(format!(
-                "    llvm.call @caml_modify({fptr}, {dv}) : (!llvm.ptr, i64) -> ()"
-            ));
             st.lines.push(format!(
                 "    llvm.store {dv}, {fptr} atomic release {{alignment = 8 : i64}} : i64, !llvm.ptr"
             ));
@@ -1976,16 +2018,34 @@ fn emit_exn_and_scalar_llvm_op(
                 Some(MlirAttr::Str(s)) => s.clone(),
                 _ => String::from("olang_const_global"),
             };
-            if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
-                mctx.extern_globals.insert(sym.clone());
+            if let Some(MlirAttr::Str(text)) = find_attr(attrs, "string_value") {
+                mctx.string_globals.insert(sym.clone(), text.clone());
+                let p = st.fresh_val();
+                let base_i = st.fresh_val();
+                let c8 = st.fresh_val();
+                let fld0 = st.fresh_val();
+                st.lines
+                    .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
+                st.lines.push(format!(
+                    "    {base_i} = llvm.ptrtoint {p} : !llvm.ptr to i64"
+                ));
+                st.lines
+                    .push(format!("    {c8} = llvm.mlir.constant(8 : i64) : i64"));
+                st.lines
+                    .push(format!("    {fld0} = llvm.add {base_i}, {c8} : i64"));
+                st.define_and_spill_if_rooted(res.id, fld0, plan);
+            } else {
+                if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
+                    mctx.extern_globals.insert(sym.clone());
+                }
+                let p = st.fresh_val();
+                let iv = st.fresh_val();
+                st.lines
+                    .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
+                st.lines
+                    .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
+                st.define_and_spill_if_rooted(res.id, iv, plan);
             }
-            let p = st.fresh_val();
-            let iv = st.fresh_val();
-            st.lines
-                .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
-            st.lines
-                .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
-            st.ssa_names.insert(res.id, iv);
         }
         _ => emit_scalar_llvm_passthrough(st, op_name, operands, results),
     }
@@ -2007,13 +2067,13 @@ fn emit_scalar_llvm_passthrough(
     let src = oml_op_at(operands, 0);
     let res = oml_op_at(results, 0);
     match op_name {
-        "llvm.bitcast" => {
+        "llvm.bitcast" | "llvm.trunc" | "llvm.sext" => {
             let sv = st.use_val(src);
             let sty = lower_oml_type_to_llvm_str(src.ty);
             let dty = lower_oml_type_to_llvm_str(res.ty);
             let out = st.fresh_val();
             st.lines
-                .push(format!("    {out} = llvm.bitcast {sv} : {sty} to {dty}"));
+                .push(format!("    {out} = {op_name} {sv} : {sty} to {dty}"));
             st.ssa_names.insert(res.id, out);
         }
         "llvm.inttoptr" => {
@@ -2060,7 +2120,7 @@ fn emit_scalar_llvm_passthrough(
 ///
 /// # Returns
 /// Formatted suffix string (`""` when `args` is empty).
-fn format_br_args(st: &FnEmitState, args: &[SsaVal]) -> String {
+fn format_br_args(st: &mut FnEmitState, args: &[SsaVal]) -> String {
     if args.is_empty() {
         return String::new();
     }
@@ -2073,15 +2133,22 @@ fn format_br_args(st: &FnEmitState, args: &[SsaVal]) -> String {
     format!("({} : {})", names.join(", "), tys.join(", "))
 }
 
-/// Allocates and zero-initializes `%gc_frame` stack root slots in the entry block when `count > 0`.
+/// Allocates and zero-initializes `%gc_frame` stack root slots in the entry block when `root_slots` is non-empty,
+/// linking a `CamlRootsBlock` onto `CamlDomainState::local_roots` when `has_domain_arg` is `true`.
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
-/// * `count` - Number of GC root slots required by `plan.root_slots`.
-fn init_gc_frame_alloca(st: &mut FnEmitState, count: usize) {
-    if count == 0 {
+/// * `root_slots` - Assigned `(ssa_id -> slot_idx)` map from `GcLivenessPlan`.
+/// * `has_domain_arg` - Whether `%arg0` is `*mut CamlDomainState`.
+fn init_gc_frame_alloca(
+    st: &mut FnEmitState,
+    root_slots: &BTreeMap<u32, u32>,
+    has_domain_arg: bool,
+) {
+    if root_slots.is_empty() {
         return;
     }
+    let count = root_slots.len();
     let cnt_v = st.fresh_val();
     let frame_v = st.fresh_val();
     let zero_v = st.fresh_val();
@@ -2093,7 +2160,8 @@ fn init_gc_frame_alloca(st: &mut FnEmitState, count: usize) {
     ));
     st.lines
         .push(format!("    {zero_v} = llvm.mlir.constant(0 : i64) : i64"));
-    for slot in 0..count {
+    let mut by_slot = vec![String::new(); count];
+    for (slot, dst) in by_slot.iter_mut().enumerate() {
         let sc = st.fresh_val();
         let sp = st.fresh_val();
         st.lines
@@ -2101,10 +2169,137 @@ fn init_gc_frame_alloca(st: &mut FnEmitState, count: usize) {
         st.lines.push(format!(
             "    {sp} = llvm.getelementptr {frame_v}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
         ));
-        st.lines
-            .push(format!("    llvm.store {zero_v}, {sp} : i64, !llvm.ptr"));
+        st.lines.push(format!(
+            "    llvm.store volatile {zero_v}, {sp} : i64, !llvm.ptr"
+        ));
+        *dst = sp;
     }
-    st.gc_frame_ptr = Some(frame_v);
+    for (&ssa_id, &slot) in root_slots {
+        let sp = by_slot
+            .get(usize::try_from(slot).unwrap_or(0))
+            .cloned()
+            .unwrap_or_default();
+        st.root_slot_ptrs.insert(ssa_id, sp);
+    }
+    if has_domain_arg {
+        link_local_roots_frame(st, &frame_v, &cnt_v, &zero_v);
+    }
+}
+
+/// Allocates and pushes a stack `CamlRootsBlock` onto `%arg0`'s `local_roots` list (`offset 9`).
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `frame_v` - `%gc_frame` `alloca` SSA identifier.
+/// * `cnt_v` - Slot-count constant SSA identifier.
+/// * `zero_v` - Zero `i64` constant SSA identifier.
+fn link_local_roots_frame(st: &mut FnEmitState, frame_v: &str, cnt_v: &str, zero_v: &str) {
+    let eight_v = st.fresh_val();
+    let rb_v = st.fresh_val();
+    let nine_v = st.fresh_val();
+    let lr_slot = st.fresh_val();
+    let prev_lr = st.fresh_val();
+    let one_v = st.fresh_val();
+    let ntables_ptr = st.fresh_val();
+    let two_v = st.fresh_val();
+    let nitems_ptr = st.fresh_val();
+    let three_v = st.fresh_val();
+    let rb_t0 = st.fresh_val();
+    st.lines
+        .push(format!("    {eight_v} = llvm.mlir.constant(8 : i64) : i64"));
+    st.lines.push(format!(
+        "    {rb_v} = llvm.alloca {eight_v} x i64 : (i64) -> !llvm.ptr"
+    ));
+    for z_idx in 4..8 {
+        let zi_c = st.fresh_val();
+        let zi_p = st.fresh_val();
+        st.lines.push(format!(
+            "    {zi_c} = llvm.mlir.constant({z_idx} : i64) : i64"
+        ));
+        st.lines.push(format!(
+            "    {zi_p} = llvm.getelementptr {rb_v}[{zi_c}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+        st.lines
+            .push(format!("    llvm.store {zero_v}, {zi_p} : i64, !llvm.ptr"));
+    }
+    st.lines
+        .push(format!("    {nine_v} = llvm.mlir.constant(9 : i64) : i64"));
+    st.lines.push(format!(
+        "    {lr_slot} = llvm.getelementptr %arg0[{nine_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {prev_lr} = llvm.load {lr_slot} : !llvm.ptr -> !llvm.ptr"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {prev_lr}, {rb_v} : !llvm.ptr, !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {one_v} = llvm.mlir.constant(1 : i64) : i64"));
+    st.lines.push(format!(
+        "    {ntables_ptr} = llvm.getelementptr {rb_v}[{one_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {one_v}, {ntables_ptr} : i64, !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {two_v} = llvm.mlir.constant(2 : i64) : i64"));
+    st.lines.push(format!(
+        "    {nitems_ptr} = llvm.getelementptr {rb_v}[{two_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {cnt_v}, {nitems_ptr} : i64, !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {three_v} = llvm.mlir.constant(3 : i64) : i64"));
+    st.lines.push(format!(
+        "    {rb_t0} = llvm.getelementptr {rb_v}[{three_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {frame_v}, {rb_t0} : !llvm.ptr, !llvm.ptr"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {rb_v}, {lr_slot} : !llvm.ptr, !llvm.ptr"
+    ));
+    st.local_roots_restore = Some((lr_slot, prev_lr));
+}
+
+/// Rewrites `cf.br ^bbK(%v)` terminators targeting single-parameter identity-return blocks
+/// (`^bbK(%p): return %p`) directly into `return %v`, exposing tail-call positions inside `if`/`match`.
+///
+/// # Arguments
+/// * `fn_spec` - Source `oml` [`FunctionSpec`].
+///
+/// # Returns
+/// Canonicalized [`FunctionSpec`].
+fn inline_trivial_return_branches(fn_spec: &FunctionSpec) -> FunctionSpec {
+    let mut out = fn_spec.clone();
+    loop {
+        let mut identity_ret_blocks = BTreeSet::new();
+        for (idx, blk) in out.blocks.iter().enumerate().skip(1) {
+            if let ([param], [OpKind::FuncReturn { operands }]) =
+                (blk.args.as_slice(), blk.ops.as_slice())
+                && operands.iter().any(|rv| rv.id == param.id)
+            {
+                let _ = identity_ret_blocks.insert(idx);
+            }
+        }
+        let mut changed = false;
+        for blk in &mut out.blocks {
+            if let Some(OpKind::CfBr { dest, args }) = blk.ops.last()
+                && identity_ret_blocks.contains(&usize::try_from(dest.raw()).unwrap_or(0))
+            {
+                let forwarded = args.clone();
+                let _ = blk.ops.pop();
+                blk.ops.push(OpKind::FuncReturn {
+                    operands: forwarded,
+                });
+                changed = true;
+            }
+        }
+        if !changed {
+            return out;
+        }
+    }
 }
 
 /// Emits a single `llvm.func` declaration or definition for `fn_spec`.
@@ -2142,6 +2337,8 @@ fn emit_llvm_function(mctx: &mut ModuleEmitCtx, fn_index: u32, fn_spec: &Functio
         );
     }
 
+    let canonical_spec = inline_trivial_return_branches(fn_spec);
+    let fn_spec = &canonical_spec;
     let plan = analyze_gc_liveness(fn_spec);
     let mut st = FnEmitState {
         fn_index,
@@ -2154,7 +2351,11 @@ fn emit_llvm_function(mctx: &mut ModuleEmitCtx, fn_index: u32, fn_spec: &Functio
         known_c_syms: BTreeMap::new(),
         const_i64: BTreeMap::new(),
         static_headers: BTreeMap::new(),
-        gc_frame_ptr: None,
+        root_slot_ptrs: BTreeMap::new(),
+        local_roots_restore: None,
+        roots_popped_in_block: false,
+        active_root_ids: BTreeSet::new(),
+        dirty_roots: BTreeSet::new(),
         active_trap_depth: 0,
         lines: Vec::new(),
     };
@@ -2170,7 +2371,8 @@ fn emit_llvm_function(mctx: &mut ModuleEmitCtx, fn_index: u32, fn_spec: &Functio
         header_params.join(", ")
     ));
 
-    init_gc_frame_alloca(&mut st, plan.root_slots.len());
+    let has_domain_arg = fn_spec.arg_types.first() == Some(&MlirType::Oml(OmlType::DomainState));
+    init_gc_frame_alloca(&mut st, &plan.root_slots, has_domain_arg);
 
     for (p_idx, &src_arg) in fn_spec
         .blocks
@@ -2227,23 +2429,15 @@ fn emit_non_entry_block_header(
         st.lines
             .push(format!("  ^bb{b_idx}({}):", b_params.join(", ")));
     }
+    st.dirty_roots.clear();
+    st.roots_popped_in_block = false;
+    st.active_root_ids = st.root_slot_ptrs.keys().copied().collect();
     for (ssa_id, p_name) in bound_pairs {
         st.define_and_spill_if_rooted(ssa_id, p_name, plan);
     }
-    if let Some(fp) = st.gc_frame_ptr.clone() {
-        for &ssa_id in plan.live_in.get(&b_idx).into_iter().flatten() {
-            let slot = plan.root_slots.get(&ssa_id).copied().unwrap_or(0);
-            let sc = st.fresh_val();
-            let sp = st.fresh_val();
-            let rel = st.fresh_val();
-            st.lines
-                .push(format!("    {sc} = llvm.mlir.constant({slot} : i64) : i64"));
-            st.lines.push(format!(
-                "    {sp} = llvm.getelementptr {fp}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-            ));
-            st.lines
-                .push(format!("    {rel} = llvm.load {sp} : !llvm.ptr -> i64"));
-            st.ssa_names.insert(ssa_id, rel);
+    for &ssa_id in plan.live_in.get(&b_idx).into_iter().flatten() {
+        if st.root_slot_ptrs.contains_key(&ssa_id) {
+            st.dirty_roots.insert(ssa_id);
         }
     }
 }
@@ -2302,6 +2496,8 @@ fn emit_llvm_block_op(
                 check_tail_position(block_ops, site_key.1, call_res, st.active_trap_depth);
             if is_tail == AttrFlag::Disabled {
                 st.pre_safepoint(mctx, plan, site_key);
+            } else {
+                st.clear_all_active_roots();
             }
             let tail_s = format_tail_attr(st, &arg_tys, call_ret_ty, is_tail);
             if let (Some(res), Some(rt)) = (call_res, call_ret_ty) {
@@ -2352,12 +2548,41 @@ fn emit_llvm_block_op(
         OpKind::FuncReturn { operands } => {
             if let (Some(&op0), Some(rt)) = (operands.first(), ret_ty) {
                 let rv = st.use_val(op0);
+                st.clear_all_active_roots();
                 st.lines.push(format!("    llvm.return {rv} : {rt}"));
             } else {
+                st.clear_all_active_roots();
                 st.lines.push(String::from("    llvm.return"));
             }
         }
     }
+}
+
+/// Encodes a static OCaml `String_tag` (`252`, `GcColor::Three = 3`) block `[header, w0, w1, ...]`.
+///
+/// # Arguments
+/// * `bytes` - Raw string byte slice.
+///
+/// # Returns
+/// Vector of `1 + wosize` signed 64-bit words for `llvm.mlir.global`.
+#[must_use]
+pub fn encode_static_ocaml_string_words(bytes: &[u8]) -> Vec<i64> {
+    let len = bytes.len();
+    let wosize = len.saturating_add(8) / 8;
+    let total_payload_bytes = wosize.saturating_mul(8);
+    let pad = u8::try_from(total_payload_bytes.saturating_sub(1).saturating_sub(len)).unwrap_or(0);
+    let mut raw = Vec::with_capacity(total_payload_bytes);
+    raw.extend_from_slice(bytes);
+    raw.resize(total_payload_bytes.saturating_sub(1), 0);
+    raw.push(pad);
+    let wo_i64 = i64::try_from(wosize).unwrap_or(1);
+    let hdr_word = (wo_i64 << 10) | (3_i64 << 8) | i64::from(BlockTag::String.to_byte());
+    let mut words = Vec::with_capacity(wosize.saturating_add(1));
+    words.push(hdr_word);
+    for &chunk in raw.as_chunks::<8>().0 {
+        words.push(i64::from_le_bytes(chunk));
+    }
+    words
 }
 
 /// Converts an `oml` [`MlirModuleSpec`] into textual MLIR `llvm` dialect source and its [`FrametableSiteEntry`] table.
@@ -2390,6 +2615,7 @@ pub fn convert_oml_to_llvm_text(
         module_fns,
         extern_fns: BTreeMap::new(),
         extern_globals: BTreeSet::new(),
+        string_globals: BTreeMap::new(),
         frametable_sites: Vec::new(),
     };
 
@@ -2426,6 +2652,24 @@ pub fn convert_oml_to_llvm_text(
         "  llvm.mlir.global external constant @{ft_sym}(dense<[{}]> : tensor<{ft_len}xi64>) {{addr_space = 0 : i32}} : !llvm.array<{ft_len} x i64>{lf}",
         ft_csv.join(", ")
     );
+
+    for (ssym, stext) in &mctx.string_globals {
+        let swords = encode_static_ocaml_string_words(stext.as_bytes());
+        let slen = swords.len();
+        let scsv: Vec<String> = swords.iter().map(ToString::to_string).collect();
+        let _ = write!(
+            out,
+            "  llvm.mlir.global internal constant @{ssym}(dense<[{}]> : tensor<{slen}xi64>) {{addr_space = 0 : i32}} : !llvm.array<{slen} x i64>{lf}",
+            scsv.join(", ")
+        );
+    }
+
+    if mctx.extern_globals.remove("__olang_oo_id_block") {
+        let _ = write!(
+            out,
+            "  llvm.mlir.global linkonce @__olang_oo_id_block(dense<[1024, 3000000003]> : tensor<2xi64>) {{addr_space = 0 : i32}} : !llvm.array<2 x i64>{lf}"
+        );
+    }
 
     for gsym in &mctx.extern_globals {
         if mctx.extern_fns.contains_key(gsym) {

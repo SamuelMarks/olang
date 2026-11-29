@@ -525,6 +525,7 @@ val x : int
     let paths = LitSitePaths {
         repo_root: PathBuf::from("/repo"),
         lit_exec_root: PathBuf::from("/repo/target/lit"),
+        olang_bin: PathBuf::from("/bin/olang"),
         olang_fc1_bin: PathBuf::from("/bin/fc1"),
         olang_opt_bin: PathBuf::from("/bin/opt"),
         olang_test_bin: PathBuf::from("/bin/test"),
@@ -544,14 +545,19 @@ val x : int
         write_lit_site_cfg(Path::new("/repo/tests/lit.site.cfg.py"), &paths, &cfg_fs).is_err(),
         "missing binaries rejected",
     )?;
-    for bin in ["/bin/fc1", "/bin/opt", "/bin/test", "/bin/FileCheck"] {
+    for bin in [
+        "/bin/olang",
+        "/bin/fc1",
+        "/bin/opt",
+        "/bin/test",
+        "/bin/FileCheck",
+    ] {
         cfg_fs.write_bytes(Path::new(bin), b"bin")?;
     }
     write_lit_site_cfg(Path::new("/repo/tests/lit.site.cfg.py"), &paths, &cfg_fs)?;
+    let site_txt = cfg_fs.read_to_string(Path::new("/repo/tests/lit.site.cfg.py"))?;
     check(
-        cfg_fs
-            .read_to_string(Path::new("/repo/tests/lit.site.cfg.py"))?
-            .contains("config.filecheck_bin"),
+        site_txt.contains("config.filecheck_bin") && site_txt.contains("config.olang_bin"),
         "lit.site.cfg.py written",
     )?;
     Ok(())

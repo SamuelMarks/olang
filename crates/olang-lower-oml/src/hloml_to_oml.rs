@@ -19,7 +19,10 @@ use olang_mlir::builder::{
 };
 use olang_types::ocaml_abi::BlockTag;
 
-use crate::hloml_passes::find_attr;
+use crate::{hloml_passes::find_attr, oml_to_llvm::sanitize_frametable_unit};
+
+/// Structured block tag reserved for extensible exception and effect packets (`244 < No_scan_tag`).
+const EXN_PACKET_TAG: i64 = 244;
 
 /// Maximum minor-heap payload word size (`Max_young_wosize = 256`); larger blocks use `oml.alloc_shr`.
 const MAX_YOUNG_WOSIZE: i64 = 256;
@@ -185,7 +188,6 @@ fn function_needs_prologue_safepoint(fn_spec: &FunctionSpec) -> bool {
                             | "hloml.int_shl"
                             | "hloml.int_lshr"
                             | "hloml.int_ashr"
-                            | "hloml.cmp"
                             | "hloml.read_tag"
                             | "hloml.project_field"
                             | "hloml.poly_var_hash"
@@ -207,6 +209,8 @@ fn function_needs_prologue_safepoint(fn_spec: &FunctionSpec) -> bool {
 
 /// Mutable per-function state during `hloml -> oml` lowering.
 struct FnLowerState {
+    /// Sanitized enclosing function symbol prefix for unique string literal globals.
+    fn_sym: String,
     /// Lowered `%domain: !oml.domain_state` entry parameter.
     domain: SsaVal,
     /// Mapping from source `hloml` SSA IDs to lowered `oml` [`SsaVal`]s.
@@ -223,6 +227,8 @@ struct FnLowerState {
     inline_slot_counter: i64,
     /// Functions declared in the enclosing module that accept a leading `!oml.domain_state`.
     threaded_callees: BTreeSet<String>,
+    /// Mapping from function symbol name to its `hloml` parameter count (excluding `%domain`).
+    fn_hloml_arities: BTreeMap<String, usize>,
 }
 
 impl FnLowerState {
@@ -548,10 +554,187 @@ fn emit_alloc_and_init_block(
     blk
 }
 
-/// Emits zero-checked and `Int.min_int / -1`-safe 63-bit integer `/` or `mod`, raising
-/// `@olang_exn_Division_by_zero` via `oml.raise_value` when the divisor is `0`.
+/// Materializes a static OCaml `String_tag` (`252`) constant global for `text`.
 ///
 /// # Arguments
+/// * `state` - Mutable [`FnLowerState`] supplying function-unique symbol numbering.
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `text` - String literal payload.
+///
+/// # Returns
+/// `!oml.value` [`SsaVal`] pointing to Field 0 of the static `String_tag` block.
+fn emit_string_literal_global(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    text: &str,
+) -> SsaVal {
+    let idx = state.inline_slot_counter;
+    state.inline_slot_counter = state.inline_slot_counter.saturating_add(1);
+    let sym = format!("olang_str_{}_{idx}", state.fn_sym);
+    fb.emit_op1(
+        "oml.const_block_global",
+        &[],
+        vec![
+            (String::from("sym_name"), MlirAttr::Str(sym)),
+            (String::from("string_value"), MlirAttr::Str(text.to_owned())),
+        ],
+        MlirType::Oml(OmlType::Value),
+    )
+}
+
+/// Atomically mints a fresh monotonically increasing tagged OCaml `int` (`> 2^30`) from `@__olang_oo_id_block`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+///
+/// # Returns
+/// Fresh tagged `!oml.value` integer (`Val_int(1_500_000_001 + k)`).
+fn emit_fresh_runtime_id_tagged(fb: &mut FunctionBuilder) -> SsaVal {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let base_hdr = emit_const_block_global(fb, "__olang_oo_id_block");
+    let base_i64 = cast_type(fb, base_hdr, i64_ty);
+    let eight = fb.arith_const_i64(8);
+    let cell_i64 = fb.emit_op1("llvm.add", &[base_i64, eight], Vec::new(), i64_ty);
+    let cell = cast_type(fb, cell_i64, val_ty);
+    let one = fb.arith_const_i64(1);
+    let tagged_one = fb.oml().tag_int(one);
+    fb.emit_op1(
+        "oml.atomic_faa_seqcst",
+        &[cell, tagged_one],
+        Vec::new(),
+        val_ty,
+    )
+}
+
+/// Copies all `0..wo` fields from `src_blk` into freshly allocated `dst_blk`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `src_blk` - Source `!oml.value` heap block.
+/// * `dst_blk` - Destination `!oml.value` heap block.
+/// * `wo` - `i64` payload word count (`wosize`).
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid CFG block transitions.
+fn emit_copy_block_fields(
+    fb: &mut FunctionBuilder,
+    src_blk: SsaVal,
+    dst_blk: SsaVal,
+    wo: SsaVal,
+) -> OlangResult<()> {
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let c0 = fb.arith_const_i64(0);
+    let c1 = fb.arith_const_i64(1);
+    let (hdr_blk, hdr_args) = fb.create_block(&[i64_ty]);
+    let (body_blk, _) = fb.create_block(&[]);
+    let (exit_blk, _) = fb.create_block(&[]);
+    fb.cf_br(hdr_blk, &[c0]);
+    fb.switch_to_block(hdr_blk)?;
+    let idx = hdr_args.first().copied().unwrap_or(c0);
+    let keep_going = emit_i64_slt_or_sge(fb, idx, wo, AttrFlag::Disabled);
+    fb.cf_cond_br(keep_going, body_blk, &[], exit_blk, &[]);
+    fb.switch_to_block(body_blk)?;
+    let v = fb.oml().load_field(src_blk, idx);
+    fb.oml().store_init(dst_blk, idx, v);
+    let next_idx = emit_llvm_i64_binop(fb, LlvmIntBinOp::Add, idx, c1);
+    fb.cf_br(hdr_blk, &[next_idx]);
+    fb.switch_to_block(exit_blk)
+}
+
+/// Allocates a unified `EXN_PACKET_TAG` (`244`) block `[payload..., tagged_hash, name_str]`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `tag_name` - Exception or effect constructor name.
+/// * `payload` - Lowered `!oml.value` payload slice.
+/// * `explicit_tag` - Optional runtime `!oml.value` tagged stamp overriding the static hash.
+///
+/// # Returns
+/// Allocated `!oml.value` packet block.
+fn emit_exn_or_eff_packet_ext(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    tag_name: &str,
+    payload: &[SsaVal],
+    explicit_tag: Option<SsaVal>,
+) -> SsaVal {
+    let tagged_hash = explicit_tag.unwrap_or_else(|| {
+        let hc = fb.arith_const_i64(compute_tag_hash_i64(tag_name));
+        fb.oml().tag_int(hc)
+    });
+    let name_str = emit_string_literal_global(state, fb, tag_name);
+    let mut words = Vec::with_capacity(payload.len().saturating_add(2));
+    words.extend_from_slice(payload);
+    words.push(tagged_hash);
+    words.push(name_str);
+    let tag_v = fb.arith_const_i64(EXN_PACKET_TAG);
+    emit_alloc_and_init_block(fb, state.domain, tag_v, &words)
+}
+
+/// Allocates a unified `EXN_PACKET_TAG` (`244`) block with a static 31-bit constructor hash.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `tag_name` - Exception or effect constructor name.
+/// * `payload` - Lowered `!oml.value` payload slice.
+///
+/// # Returns
+/// Allocated `!oml.value` packet block.
+fn emit_exn_or_eff_packet(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    tag_name: &str,
+    payload: &[SsaVal],
+) -> SsaVal {
+    emit_exn_or_eff_packet_ext(state, fb, tag_name, payload, None)
+}
+
+/// Checks whether `prim` should be dispatched through `@olang_rt_stdlib_prim`.
+///
+/// # Arguments
+/// * `prim` - `external` primitive symbol string.
+///
+/// # Returns
+/// `true` for `%...` intrinsics and built-in `caml_*` `Stdlib` primitives not directly exported as C functions.
+fn is_routed_stdlib_prim(prim: &str) -> bool {
+    if prim.starts_with('%') {
+        return true;
+    }
+    if !prim.starts_with("caml_") || prim.starts_with("caml_runtime_events_") {
+        return false;
+    }
+    !matches!(
+        prim,
+        "caml_ba_alloc"
+            | "caml_ba_byte_size"
+            | "caml_c_primitive"
+            | "caml_demo"
+            | "caml_ext_fn"
+            | "caml_compare"
+            | "caml_equal"
+            | "caml_notequal"
+            | "caml_lessthan"
+            | "caml_lessequal"
+            | "caml_greaterthan"
+            | "caml_greaterequal"
+            | "caml_hash"
+            | "caml_output_value_to_bytes"
+            | "caml_output_value_to_string"
+            | "caml_output_value_to_buffer"
+            | "caml_input_value_from_bytes"
+            | "caml_input_value_from_string"
+            | "caml_marshal_data_size"
+    )
+}
+
+/// Emits zero-checked and `Int.min_int / -1`-safe 63-bit integer `/` or `mod`, raising
+/// `Division_by_zero` via `oml.raise_value` when the divisor is `0`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `domain` - `!oml.domain_state` [`SsaVal`].
 /// * `lhs` - Left `!oml.value` tagged integer.
@@ -564,6 +747,7 @@ fn emit_alloc_and_init_block(
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid block switching.
 fn emit_checked_div_or_rem(
+    state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
     domain: SsaVal,
     lhs: SsaVal,
@@ -583,7 +767,7 @@ fn emit_checked_div_or_rem(
     fb.cf_cond_br(is_zero, raise_blk, &[], check_neg1_blk, &[]);
 
     fb.switch_to_block(raise_blk)?;
-    let div_zero_exn = emit_const_block_global(fb, "olang_exn_Division_by_zero");
+    let div_zero_exn = emit_exn_or_eff_packet(state, fb, "Division_by_zero", &[]);
     let raised = fb.oml().raise_value(domain, div_zero_exn);
     fb.cf_br(join_blk, &[raised]);
 
@@ -616,6 +800,7 @@ fn emit_checked_div_or_rem(
 /// Emits bounds-checked and `Double_array_tag` (`254`)-dispatched `Array.get` (`arr.(idx)`).
 ///
 /// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `domain` - `!oml.domain_state`.
 /// * `arr` - `!oml.value` array block.
@@ -627,6 +812,7 @@ fn emit_checked_div_or_rem(
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid block switching.
 fn emit_array_get(
+    state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
     domain: SsaVal,
     arr: SsaVal,
@@ -645,7 +831,8 @@ fn emit_array_get(
     fb.cf_cond_br(oob, oob_blk, &[], inb_blk, &[]);
 
     fb.switch_to_block(oob_blk)?;
-    let inv_exn = emit_const_block_global(fb, "olang_exn_Invalid_argument");
+    let oob_msg = emit_string_literal_global(state, fb, "index out of bounds");
+    let inv_exn = emit_exn_or_eff_packet(state, fb, "Invalid_argument", &[oob_msg]);
     let raised = fb.oml().raise_value(domain, inv_exn);
     fb.cf_br(join_blk, &[raised]);
 
@@ -678,6 +865,7 @@ fn emit_array_get(
 /// Emits bounds-checked and `Double_array_tag` (`254`)-dispatched `Array.set` (`arr.(idx) <- val`).
 ///
 /// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `domain` - `!oml.domain_state`.
 /// * `arr` - `!oml.value` array block.
@@ -690,6 +878,7 @@ fn emit_array_get(
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid block switching.
 fn emit_array_set(
+    state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
     domain: SsaVal,
     arr: SsaVal,
@@ -709,7 +898,8 @@ fn emit_array_set(
     fb.cf_cond_br(oob, oob_blk, &[], inb_blk, &[]);
 
     fb.switch_to_block(oob_blk)?;
-    let inv_exn = emit_const_block_global(fb, "olang_exn_Invalid_argument");
+    let oob_msg = emit_string_literal_global(state, fb, "index out of bounds");
+    let inv_exn = emit_exn_or_eff_packet(state, fb, "Invalid_argument", &[oob_msg]);
     let raised = fb.oml().raise_value(domain, inv_exn);
     fb.cf_br(join_blk, &[raised]);
 
@@ -894,14 +1084,15 @@ fn lower_generic_op(
             bind1(state, boxed);
         }
         "hloml.const_string" => {
-            let sym = if let Some(MlirAttr::Str(s)) = find_attr(attrs, "sym_name") {
-                s.clone()
+            let sblk = if let Some(MlirAttr::Str(s)) = find_attr(attrs, "sym_name") {
+                emit_const_block_global(fb, s)
             } else {
-                let idx = state.inline_slot_counter;
-                state.inline_slot_counter = state.inline_slot_counter.saturating_add(1);
-                format!("olang_str_const_{idx}")
+                let text = match find_attr(attrs, "value") {
+                    Some(MlirAttr::Str(s)) => s.as_str(),
+                    _ => "",
+                };
+                emit_string_literal_global(state, fb, text)
             };
-            let sblk = emit_const_block_global(fb, &sym);
             bind1(state, sblk);
         }
         "hloml.box_int32" | "hloml.box_int64" | "hloml.box_nativeint" => {
@@ -911,10 +1102,18 @@ fn lower_generic_op(
                 "hloml.box_int64" => "olang_custom_int64_ops",
                 _ => "olang_custom_nativeint_ops",
             };
-            let ops_ptr = emit_const_block_global(fb, ops_sym);
-            let payload = ensure_oml_value(fb, raw_v);
+            let val_ty = MlirType::Oml(OmlType::Value);
+            let sym_addr = emit_symbol_c_ptr(fb, ops_sym);
+            let ops_val = cast_type(fb, sym_addr, val_ty);
+            let payload = if op_name == "hloml.box_int32" {
+                let tagged = ensure_oml_value(fb, raw_v);
+                let sext_v = fb.oml().untag_int(tagged);
+                cast_type(fb, sext_v, val_ty)
+            } else {
+                cast_type(fb, raw_v, val_ty)
+            };
             let custom_tag = fb.arith_const_i64(i64::from(BlockTag::Custom.to_byte()));
-            let blk = emit_alloc_and_init_block(fb, domain, custom_tag, &[ops_ptr, payload]);
+            let blk = emit_alloc_and_init_block(fb, domain, custom_tag, &[ops_val, payload]);
             bind1(state, blk);
         }
         _ => lower_arith_generic_op(state, fb, op_name, operands, results, attrs)?,
@@ -997,7 +1196,7 @@ fn lower_arith_generic_op(
             } else {
                 AttrFlag::Disabled
             };
-            let out = emit_checked_div_or_rem(fb, domain, a, b, rem_flag)?;
+            let out = emit_checked_div_or_rem(state, fb, domain, a, b, rem_flag)?;
             bind1(state, out);
         }
         "hloml.int_and" | "hloml.int_or" | "hloml.int_xor" => {
@@ -1097,24 +1296,98 @@ fn lower_float_and_cmp_op(
         "hloml.cmp" => {
             let a = state.op_oml(fb, operands, 0);
             let b = state.op_oml(fb, operands, 1);
-            let aw = cast_type(fb, a, i64_ty);
-            let bw = cast_type(fb, b, i64_ty);
             let pred = match find_attr(attrs, "predicate") {
                 Some(MlirAttr::Str(s)) => s.as_str(),
                 _ => "eq",
             };
-            let flag_i1 = match pred {
-                "ne" | "phys_ne" => emit_i64_ne(fb, aw, bw),
-                "lt" => emit_i64_slt_or_sge(fb, aw, bw, AttrFlag::Disabled),
-                "ge" => emit_i64_slt_or_sge(fb, aw, bw, AttrFlag::Enabled),
-                "gt" => emit_i64_slt_or_sge(fb, bw, aw, AttrFlag::Disabled),
-                "le" => emit_i64_slt_or_sge(fb, bw, aw, AttrFlag::Enabled),
-                _ => emit_i64_eq(fb, aw, bw),
-            };
-            bind1(state, fb.oml().tag_int(flag_i1));
+            let lhs_ty = operands.first().map(|v| v.ty);
+            let is_known_imm = matches!(
+                lhs_ty,
+                Some(MlirType::Hloml(
+                    HlomlType::Int | HlomlType::Bool | HlomlType::Char | HlomlType::Unit
+                ))
+            );
+            if matches!(pred, "phys_eq" | "phys_ne") || is_known_imm {
+                let aw = cast_type(fb, a, i64_ty);
+                let bw = cast_type(fb, b, i64_ty);
+                let flag_i1 = match pred {
+                    "ne" | "phys_ne" => emit_i64_ne(fb, aw, bw),
+                    "lt" => emit_i64_slt_or_sge(fb, aw, bw, AttrFlag::Disabled),
+                    "ge" => emit_i64_slt_or_sge(fb, aw, bw, AttrFlag::Enabled),
+                    "gt" => emit_i64_slt_or_sge(fb, bw, aw, AttrFlag::Disabled),
+                    "le" => emit_i64_slt_or_sge(fb, bw, aw, AttrFlag::Enabled),
+                    _ => emit_i64_eq(fb, aw, bw),
+                };
+                bind1(state, fb.oml().tag_int(flag_i1));
+            } else {
+                let c_sym = match pred {
+                    "ne" => "caml_notequal",
+                    "lt" => "caml_lessthan",
+                    "le" => "caml_lessequal",
+                    "gt" => "caml_greaterthan",
+                    "ge" => "caml_greaterequal",
+                    _ => "caml_equal",
+                };
+                let c_ptr = emit_symbol_c_ptr(fb, c_sym);
+                let out = fb.emit_op1(
+                    "oml.c_call_noalloc",
+                    &[c_ptr, a, b],
+                    Vec::new(),
+                    MlirType::Oml(OmlType::Value),
+                );
+                bind1(state, out);
+            }
         }
         _ => lower_aggregate_generic_op(state, fb, op_name, operands, results, attrs)?,
     }
+    Ok(())
+}
+
+/// Emits `hloml.read_tag` CFG branching across immediate, exception-packet (`tag 248`), and block tags.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `operands` - Source operand slice.
+/// * `results` - Source result slice.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid CFG block transitions.
+fn emit_read_tag_op(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+) -> OlangResult<()> {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let adt_v = state.op_oml(fb, operands, 0);
+    let is_imm = fb.oml().is_immediate(adt_v);
+    let (imm_blk, _) = fb.create_block(&[]);
+    let (blk_blk, _) = fb.create_block(&[]);
+    let (exn_blk, _) = fb.create_block(&[]);
+    let (std_blk, _) = fb.create_block(&[]);
+    let (join_blk, join_args) = fb.create_block(&[val_ty]);
+    fb.cf_cond_br(is_imm, imm_blk, &[], blk_blk, &[]);
+    fb.switch_to_block(imm_blk)?;
+    fb.cf_br(join_blk, &[adt_v]);
+    fb.switch_to_block(blk_blk)?;
+    let htag = emit_header_tag(fb, adt_v);
+    let exn_c = fb.arith_const_i64(EXN_PACKET_TAG);
+    let is_exn = emit_i64_eq(fb, htag, exn_c);
+    fb.cf_cond_br(is_exn, exn_blk, &[], std_blk, &[]);
+    fb.switch_to_block(exn_blk)?;
+    let wo = emit_header_wosize(fb, adt_v);
+    let c2 = fb.arith_const_i64(2);
+    let h_idx = emit_llvm_i64_binop(fb, LlvmIntBinOp::Sub, wo, c2);
+    let h_val = fb.oml().load_field(adt_v, h_idx);
+    fb.cf_br(join_blk, &[h_val]);
+    fb.switch_to_block(std_blk)?;
+    let blk_bias = fb.arith_const_i64(4096);
+    let biased = emit_llvm_i64_binop(fb, LlvmIntBinOp::Add, htag, blk_bias);
+    let ttag = fb.oml().tag_int(biased);
+    fb.cf_br(join_blk, &[ttag]);
+    fb.switch_to_block(join_blk)?;
+    state.bind_res(results, join_args.first().copied().unwrap_or(adt_v));
     Ok(())
 }
 
@@ -1138,7 +1411,6 @@ fn lower_aggregate_generic_op(
     results: &[SsaVal],
     attrs: &[(String, MlirAttr)],
 ) -> OlangResult<()> {
-    let val_ty = MlirType::Oml(OmlType::Value);
     let domain = state.domain;
     let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
@@ -1146,8 +1418,7 @@ fn lower_aggregate_generic_op(
         "hloml.construct_tuple"
         | "hloml.construct_record"
         | "hloml.construct_iarray"
-        | "hloml.pack_module"
-        | "hloml.make_exn" => {
+        | "hloml.pack_module" => {
             let mut fields = Vec::with_capacity(operands.len());
             for &o in operands {
                 fields.push(state.get_oml_val(fb, o));
@@ -1156,8 +1427,28 @@ fn lower_aggregate_generic_op(
             let blk = emit_alloc_and_init_block(fb, domain, tag0, &fields);
             bind1(state, blk);
         }
+        "hloml.make_exn" => {
+            let mut fields = Vec::with_capacity(operands.len());
+            for &o in operands {
+                fields.push(state.get_oml_val(fb, o));
+            }
+            let exn_name = match find_attr(attrs, "exn") {
+                Some(MlirAttr::Str(s)) => s.clone(),
+                _ => String::from("Exn"),
+            };
+            let explicit_tag = if matches!(
+                find_attr(attrs, "dynamic_tag"),
+                Some(MlirAttr::Flag(AttrFlag::Enabled))
+            ) {
+                fields.pop()
+            } else {
+                None
+            };
+            let blk = emit_exn_or_eff_packet_ext(state, fb, &exn_name, &fields, explicit_tag);
+            bind1(state, blk);
+        }
         "hloml.record_with_update" => {
-            lower_record_with_update(state, fb, operands, results);
+            lower_record_with_update(state, fb, operands, results, attrs)?;
         }
         "hloml.construct_adt" => {
             let tag_op = state.op_oml(fb, operands, 0);
@@ -1175,20 +1466,7 @@ fn lower_aggregate_generic_op(
             }
         }
         "hloml.read_tag" => {
-            let adt_v = state.op_oml(fb, operands, 0);
-            let is_imm = fb.oml().is_immediate(adt_v);
-            let (imm_blk, _) = fb.create_block(&[]);
-            let (blk_blk, _) = fb.create_block(&[]);
-            let (join_blk, join_args) = fb.create_block(&[val_ty]);
-            fb.cf_cond_br(is_imm, imm_blk, &[], blk_blk, &[]);
-            fb.switch_to_block(imm_blk)?;
-            fb.cf_br(join_blk, &[adt_v]);
-            fb.switch_to_block(blk_blk)?;
-            let htag = emit_header_tag(fb, adt_v);
-            let ttag = fb.oml().tag_int(htag);
-            fb.cf_br(join_blk, &[ttag]);
-            fb.switch_to_block(join_blk)?;
-            bind1(state, join_args.first().copied().unwrap_or(adt_v));
+            emit_read_tag_op(state, fb, operands, results)?;
         }
         "hloml.project_field" | "hloml.unpack_module" => {
             let agg = state.op_oml(fb, operands, 0);
@@ -1310,14 +1588,14 @@ fn lower_polyvar_and_array_op(
         "hloml.array_get" => {
             let seq = state.op_oml(fb, operands, 0);
             let idx_t = state.op_oml(fb, operands, 1);
-            let got = emit_array_get(fb, domain, seq, idx_t)?;
+            let got = emit_array_get(state, fb, domain, seq, idx_t)?;
             bind1(state, got);
         }
         "hloml.array_set" => {
             let seq = state.op_oml(fb, operands, 0);
             let idx_t = state.op_oml(fb, operands, 1);
             let val = state.op_oml(fb, operands, 2);
-            let unit_v = emit_array_set(fb, domain, seq, idx_t, val)?;
+            let unit_v = emit_array_set(state, fb, domain, seq, idx_t, val)?;
             bind1(state, unit_v);
         }
         _ => lower_advanced_generic_op(state, fb, op_name, operands, results, attrs)?,
@@ -1330,54 +1608,154 @@ fn lower_polyvar_and_array_op(
 /// # Arguments
 /// * `state` - Mutable [`FnLowerState`].
 /// * `fb` - Active [`FunctionBuilder`].
-/// * `operands` - `[base, idx0, val0, idx1, val1, ...]`.
+/// * `operands` - `[base, update0, ...]` (with `slots` attribute) or `[base, idx0, val0, ...]`.
 /// * `results` - Single `!hloml.record` result slice.
+/// * `attrs` - Operation attribute slice.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid CFG block transitions.
 fn lower_record_with_update(
     state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
     operands: &[SsaVal],
     results: &[SsaVal],
-) {
+    attrs: &[(String, MlirAttr)],
+) -> OlangResult<()> {
     let base = state.op_oml(fb, operands, 0);
     let wo = emit_header_wosize(fb, base);
     let tag = emit_header_tag(fb, base);
     let hdr = fb.oml().make_header(wo, tag);
     let copy_blk = fb.oml().alloc_small(state.domain, hdr);
+    emit_copy_block_fields(fb, base, copy_blk, wo)?;
 
-    let mut max_const_idx: i64 = -1;
-    let mut updates: BTreeMap<i64, SsaVal> = BTreeMap::new();
-    let pairs = operands.get(1..).unwrap_or_default();
-    let mut i = 0;
-    while let (Some(&idx_s), Some(&val_s)) = (pairs.get(i), pairs.get(i.saturating_add(1))) {
-        let v = state.get_oml_val(fb, val_s);
-        if let Some(&k) = state.const_hloml_int.get(&idx_s.id) {
-            updates.insert(k, v);
-            if k > max_const_idx {
-                max_const_idx = k;
-            }
-        } else {
-            let idx_t = state.get_oml_val(fb, idx_s);
-            let raw_i = fb.oml().untag_int(idx_t);
+    let rest = operands.get(1..).unwrap_or_default();
+    if let Some(MlirAttr::DenseI64Array(slots)) = find_attr(attrs, "slots") {
+        for (&slot_idx, &val_s) in slots.iter().zip(rest.iter()) {
+            let v = state.get_oml_val(fb, val_s);
+            let raw_i = fb.arith_const_i64(slot_idx);
             fb.oml().store_init(copy_blk, raw_i, v);
         }
-        i = i.saturating_add(2);
-    }
-
-    let copy_slots = max_const_idx.saturating_add(1).max(2);
-    for slot in 0..copy_slots {
-        let slot_v = fb.arith_const_i64(slot);
-        let field_v = if let Some(&up) = updates.get(&slot) {
-            up
-        } else {
-            fb.oml().load_field(base, slot_v)
-        };
-        fb.oml().store_init(copy_blk, slot_v, field_v);
+    } else {
+        let mut i = 0;
+        while let (Some(&idx_s), Some(&val_s)) = (rest.get(i), rest.get(i.saturating_add(1))) {
+            let v = state.get_oml_val(fb, val_s);
+            let raw_i = if let Some(&k) = state.const_hloml_int.get(&idx_s.id) {
+                fb.arith_const_i64(k)
+            } else {
+                let idx_t = state.get_oml_val(fb, idx_s);
+                fb.oml().untag_int(idx_t)
+            };
+            fb.oml().store_init(copy_blk, raw_i, v);
+            i = i.saturating_add(2);
+        }
     }
 
     state.bind_res(results, copy_blk);
+    Ok(())
 }
 
-/// Lowers closures, modules, objects, lazy, exceptions, algebraic effects, atomics, domains, and FFI ops.
+/// Emits an `Infix_tag`-interleaved mutual closure block for `hloml.make_rec_closures`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `operands` - Captured environment [`SsaVal`]s.
+/// * `results` - Peer closure result [`SsaVal`]s.
+/// * `attrs` - Operation attributes (`callees`).
+fn emit_make_rec_closures_op(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
+) {
+    let domain = state.domain;
+    let joined = match find_attr(attrs, "callees") {
+        Some(MlirAttr::Str(s)) => s.as_str(),
+        _ => "olang_rec_closure",
+    };
+    let syms: Vec<&str> = joined.split(',').filter(|s| !s.is_empty()).collect();
+    let first_sym = syms.first().copied().unwrap_or("olang_rec_closure");
+    let mut env = Vec::with_capacity(operands.len());
+    for &o in operands {
+        env.push(state.get_oml_val(fb, o));
+    }
+    let num_fns = results.len().max(1);
+    let env_prefix_len = env.len().saturating_add(num_fns);
+    let env_start = num_fns.saturating_mul(3).saturating_sub(1);
+    let infix_extra = num_fns.saturating_sub(1).saturating_mul(3);
+    let unit_val = emit_val_unit(fb);
+    let mut tail_words = vec![unit_val; infix_extra];
+    tail_words.extend_from_slice(&env);
+    tail_words.resize(infix_extra.saturating_add(env_prefix_len), unit_val);
+    let wosize_words = i64::try_from(env_start.saturating_add(env_prefix_len)).unwrap_or(3);
+    let wosize = fb.arith_const_i64(wosize_words);
+    let cl_tag = fb.arith_const_i64(i64::from(BlockTag::Closure.to_byte()));
+    let hdr = fb.oml().make_header(wosize, cl_tag);
+
+    let first_arity = state
+        .fn_hloml_arities
+        .get(first_sym)
+        .copied()
+        .map_or(1, |cnt| cnt.saturating_sub(env_prefix_len).max(1));
+    let env_start_i64 = i64::try_from(env_start).unwrap_or(2);
+    let packed_info0 = (env_start_i64 << 32) | i64::try_from(first_arity).unwrap_or(1);
+    let code_ptr0 = emit_symbol_c_ptr(fb, first_sym);
+    let info0_v = fb.arith_const_i64(packed_info0);
+    let root_cl = fb
+        .oml()
+        .alloc_closure(domain, hdr, code_ptr0, info0_v, &tail_words);
+
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let root_i64 = cast_type(fb, root_cl, i64_ty);
+    let mut peer_cls = Vec::with_capacity(num_fns);
+    peer_cls.push(root_cl);
+    for idx in 1..num_fns {
+        let sym_i = syms.get(idx).copied().unwrap_or(first_sym);
+        let peer_arity = state
+            .fn_hloml_arities
+            .get(sym_i)
+            .copied()
+            .map_or(1, |cnt| cnt.saturating_sub(env_prefix_len).max(1));
+        let off_words = i64::try_from(idx.saturating_mul(3)).unwrap_or(3);
+        let infix_hdr_raw = (off_words << 10) | i64::from(BlockTag::Infix.to_byte());
+        let infix_hdr_c = fb.arith_const_i64(infix_hdr_raw);
+        let infix_hdr_v = cast_type(fb, infix_hdr_c, val_ty);
+        let hdr_slot = fb.arith_const_i64(off_words.saturating_sub(1));
+        fb.oml().store_init(root_cl, hdr_slot, infix_hdr_v);
+
+        let code_val = fb.emit_op1(
+            "oml.const_block_global",
+            &[],
+            vec![(String::from("sym_name"), MlirAttr::Str(sym_i.to_owned()))],
+            val_ty,
+        );
+        let code_slot = fb.arith_const_i64(off_words);
+        fb.oml().store_init(root_cl, code_slot, code_val);
+
+        let packed_info_i = (env_start_i64 << 32) | i64::try_from(peer_arity).unwrap_or(1);
+        let packed_info_c = fb.arith_const_i64(packed_info_i);
+        let info_val = fb.oml().tag_int(packed_info_c);
+        let info_slot = fb.arith_const_i64(off_words.saturating_add(1));
+        fb.oml().store_init(root_cl, info_slot, info_val);
+
+        let byte_off = fb.arith_const_i64(off_words.saturating_mul(8));
+        let infix_i64 = fb.emit_op1("llvm.add", &[root_i64, byte_off], Vec::new(), i64_ty);
+        peer_cls.push(cast_type(fb, infix_i64, val_ty));
+    }
+    let peer_base_slot = env_start.saturating_add(operands.len());
+    for (p_idx, &peer_cl) in peer_cls.iter().enumerate() {
+        let slot_v =
+            fb.arith_const_i64(i64::try_from(peer_base_slot.saturating_add(p_idx)).unwrap_or(2));
+        fb.oml().caml_modify(domain, root_cl, slot_v, peer_cl);
+    }
+    for (res_s, &cl_i) in results.iter().zip(peer_cls.iter()) {
+        state.val_map.insert(res_s.id, cl_i);
+    }
+}
+
+/// Lowers closure, effect/fiber, domain, atomic, lazy, and object `hloml` operations.
 ///
 /// # Arguments
 /// * `state` - Mutable [`FnLowerState`].
@@ -1398,7 +1776,6 @@ fn lower_advanced_generic_op(
     attrs: &[(String, MlirAttr)],
 ) -> OlangResult<()> {
     let domain = state.domain;
-    let val_ty = MlirType::Oml(OmlType::Value);
     let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
@@ -1425,39 +1802,9 @@ fn lower_advanced_generic_op(
             bind1(state, cl);
         }
         "hloml.make_rec_closures" => {
-            let joined = match find_attr(attrs, "callees") {
-                Some(MlirAttr::Str(s)) => s.as_str(),
-                _ => "olang_rec_closure",
-            };
-            let syms: Vec<&str> = joined.split(',').filter(|s| !s.is_empty()).collect();
-            let first_sym = syms.first().copied().unwrap_or("olang_rec_closure");
-            let mut env = Vec::with_capacity(operands.len());
-            for &o in operands {
-                env.push(state.get_oml_val(fb, o));
-            }
-            let num_fns = results.len().max(1);
-            let wosize_words = i64::try_from(num_fns)
-                .unwrap_or(1)
-                .saturating_mul(3)
-                .saturating_add(i64::try_from(env.len()).unwrap_or(0));
-            let wosize = fb.arith_const_i64(wosize_words);
-            let cl_tag = fb.arith_const_i64(i64::from(BlockTag::Closure.to_byte()));
-            let hdr = fb.oml().make_header(wosize, cl_tag);
-            let code_ptr = emit_symbol_c_ptr(fb, first_sym);
-            let arity_v = fb.arith_const_i64(1);
-            let base_cl = fb.oml().alloc_closure(domain, hdr, code_ptr, arity_v, &env);
-            for (idx, res_s) in results.iter().enumerate() {
-                let val_out = if idx == 0 {
-                    base_cl
-                } else {
-                    let word_off =
-                        fb.arith_const_i64(i64::try_from(idx).unwrap_or(1).saturating_mul(3));
-                    fb.emit_op1("oml.infix_offset", &[base_cl, word_off], Vec::new(), val_ty)
-                };
-                state.val_map.insert(res_s.id, val_out);
-            }
+            emit_make_rec_closures_op(state, fb, operands, results, attrs);
         }
-        "hloml.apply" | "hloml.apply_functor" => {
+        "hloml.apply" => {
             let cl = state.op_oml(fb, operands, 0);
             let mut args = Vec::new();
             for &o in operands.get(1..).unwrap_or_default() {
@@ -1466,15 +1813,31 @@ fn lower_advanced_generic_op(
             let app = fb.oml().apply_closure(domain, cl, &args);
             state.bind_res_typed(fb, results, app);
         }
+        "hloml.apply_functor" => {
+            let f_mod = state.op_oml(fb, operands, 0);
+            let zero = fb.arith_const_i64(0);
+            let f_cl = fb.oml().load_field(f_mod, zero);
+            let mut args = Vec::new();
+            for &o in operands.get(1..).unwrap_or_default() {
+                args.push(state.get_oml_val(fb, o));
+            }
+            let app = fb.oml().apply_closure(domain, f_cl, &args);
+            state.bind_res_typed(fb, results, app);
+        }
         "hloml.make_lazy" => {
             let thunk = state.op_oml(fb, operands, 0);
-            let lazy_tag = fb.arith_const_i64(i64::from(BlockTag::Lazy.to_byte()));
-            let blk = emit_alloc_and_init_block(fb, domain, lazy_tag, &[thunk]);
+            let c_fn = emit_symbol_c_ptr(fb, "olang_rt_make_lazy");
+            let blk = fb.emit_op1(
+                "oml.c_call_gc",
+                &[domain, c_fn, thunk],
+                Vec::new(),
+                MlirType::Oml(OmlType::Value),
+            );
             bind1(state, blk);
         }
         "hloml.force_lazy" => {
             let lz = state.op_oml(fb, operands, 0);
-            let forced = emit_force_lazy(fb, domain, lz)?;
+            let forced = emit_force_lazy(fb, domain, lz);
             state.bind_res_typed(fb, results, forced);
         }
         _ => lower_object_generic_op(state, fb, op_name, operands, results, attrs)?,
@@ -1508,12 +1871,18 @@ fn lower_object_generic_op(
 
     match op_name {
         "hloml.make_object" => {
-            let mut slots = Vec::with_capacity(operands.len());
+            let mut slots = Vec::with_capacity(operands.len().max(2));
             for &o in operands {
                 slots.push(state.get_oml_val(fb, o));
             }
+            while slots.len() < 2 {
+                slots.push(emit_val_unit(fb));
+            }
             let obj_tag = fb.arith_const_i64(i64::from(BlockTag::Object.to_byte()));
             let obj = emit_alloc_and_init_block(fb, domain, obj_tag, &slots);
+            let c1 = fb.arith_const_i64(1);
+            let oid = emit_fresh_runtime_id_tagged(fb);
+            fb.oml().store_init(obj, c1, oid);
             bind1(state, obj);
         }
         "hloml.method_lookup" => {
@@ -1555,9 +1924,10 @@ fn lower_object_generic_op(
             let obj_tag = fb.arith_const_i64(i64::from(BlockTag::Object.to_byte()));
             let hdr = fb.oml().make_header(wo, obj_tag);
             let cloned = fb.oml().alloc_small(domain, hdr);
-            let c0 = fb.arith_const_i64(0);
-            let mtable = fb.oml().load_field(src_obj, c0);
-            fb.oml().store_init(cloned, c0, mtable);
+            emit_copy_block_fields(fb, src_obj, cloned, wo)?;
+            let c1 = fb.arith_const_i64(1);
+            let oid = emit_fresh_runtime_id_tagged(fb);
+            fb.oml().store_init(cloned, c1, oid);
             bind1(state, cloned);
         }
         _ => lower_effect_generic_op(state, fb, op_name, operands, results, attrs)?,
@@ -1596,8 +1966,11 @@ fn lower_effect_generic_op(
             for &o in operands {
                 payload.push(state.get_oml_val(fb, o));
             }
-            let obj_tag = fb.arith_const_i64(i64::from(BlockTag::Object.to_byte()));
-            let eff = emit_alloc_and_init_block(fb, domain, obj_tag, &payload);
+            let eff_name = match find_attr(attrs, "effect") {
+                Some(MlirAttr::Str(s)) => s.clone(),
+                _ => String::from("Effect"),
+            };
+            let eff = emit_exn_or_eff_packet(state, fb, &eff_name, &payload);
             bind1(state, eff);
         }
         "hloml.perform" => {
@@ -1657,7 +2030,7 @@ fn lower_effect_generic_op(
     Ok(())
 }
 
-/// Emits OCaml 5 `Lazy.force` checking `is_immediate` / `Forward_tag = 250` before forcing the thunk.
+/// Emits `@olang_rt_force_lazy(%lz)` via `oml.c_call_gc` for full `Forward_tag` / `Undefined` semantics.
 ///
 /// # Arguments
 /// * `fb` - Active [`FunctionBuilder`].
@@ -1666,40 +2039,57 @@ fn lower_effect_generic_op(
 ///
 /// # Returns
 /// Forced `!oml.value`.
-///
-/// # Errors
-/// Returns [`olang_error::OlangError`] on invalid block switching.
-fn emit_force_lazy(fb: &mut FunctionBuilder, domain: SsaVal, lz: SsaVal) -> OlangResult<SsaVal> {
+fn emit_force_lazy(fb: &mut FunctionBuilder, domain: SsaVal, lz: SsaVal) -> SsaVal {
     let val_ty = MlirType::Oml(OmlType::Value);
-    let is_imm = fb.oml().is_immediate(lz);
-    let (blk_check, _) = fb.create_block(&[]);
-    let (fwd_blk, _) = fb.create_block(&[]);
-    let (run_blk, _) = fb.create_block(&[]);
-    let (join_blk, join_args) = fb.create_block(&[val_ty]);
+    let c_fn = emit_symbol_c_ptr(fb, "olang_rt_force_lazy");
+    fb.emit_op1("oml.c_call_gc", &[domain, c_fn, lz], Vec::new(), val_ty)
+}
 
-    fb.cf_cond_br(is_imm, join_blk, &[lz], blk_check, &[]);
+/// Promotes `val` to `MajorHeap` before publishing it into a shared `Atomic` cell or `[@atomic]` field.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `domain` - `!oml.domain_state`.
+/// * `val` - `!oml.value` candidate to promote if young.
+///
+/// # Returns
+/// Non-moving `!oml.value`.
+fn emit_promote_shared_oml(fb: &mut FunctionBuilder, domain: SsaVal, val: SsaVal) -> SsaVal {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let c_fn = emit_symbol_c_ptr(fb, "olang_rt_promote_shared");
+    fb.emit_op1("oml.c_call_gc", &[domain, c_fn, val], Vec::new(), val_ty)
+}
 
-    fb.switch_to_block(blk_check)?;
-    let htag = emit_header_tag(fb, lz);
-    let c_fwd = fb.arith_const_i64(i64::from(BlockTag::Forward.to_byte()));
-    let is_fwd = emit_i64_eq(fb, htag, c_fwd);
-    fb.cf_cond_br(is_fwd, fwd_blk, &[], run_blk, &[]);
-
-    fb.switch_to_block(fwd_blk)?;
-    let c0 = fb.arith_const_i64(0);
-    let fv = fb.oml().load_field(lz, c0);
-    fb.cf_br(join_blk, &[fv]);
-
-    fb.switch_to_block(run_blk)?;
-    let z0 = fb.arith_const_i64(0);
-    let thunk = fb.oml().load_field(lz, z0);
-    let u = emit_val_unit(fb);
-    let evaluated = fb.oml().apply_closure(domain, thunk, &[u]);
-    fb.oml().caml_modify(domain, lz, z0, evaluated);
-    fb.cf_br(join_blk, &[evaluated]);
-
-    fb.switch_to_block(join_blk)?;
-    Ok(join_args.first().copied().unwrap_or(lz))
+/// Allocates a non-moving `MajorHeap` block via `oml.alloc_shr` and initializes `fields`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `domain` - `!oml.domain_state`.
+/// * `tag_val` - `i64` structured block tag.
+/// * `fields` - Payload `!oml.value` slice.
+///
+/// # Returns
+/// Initialized `!oml.value` `MajorHeap` block.
+fn emit_alloc_shr_block(
+    fb: &mut FunctionBuilder,
+    domain: SsaVal,
+    tag_val: SsaVal,
+    fields: &[SsaVal],
+) -> SsaVal {
+    let wosize_v = fb.arith_const_i64(i64::try_from(fields.len()).unwrap_or(0));
+    let hdr = fb.oml().make_header(wosize_v, tag_val);
+    let blk = fb.emit_op1(
+        "oml.alloc_shr",
+        &[domain, hdr],
+        Vec::new(),
+        MlirType::Oml(OmlType::Value),
+    );
+    for (idx, &f_val) in fields.iter().enumerate() {
+        let idx_v = fb.arith_const_i64(i64::try_from(idx).unwrap_or(0));
+        let ensured = ensure_oml_value(fb, f_val);
+        fb.oml().store_init(blk, idx_v, ensured);
+    }
+    blk
 }
 
 /// Lowers `Atomic`, OCaml 5.4/5.5.2 `[@atomic]` interior fields, domains, DLS, exceptions, switches,
@@ -1730,9 +2120,10 @@ fn lower_atomics_domains_exn_and_ffi(
 
     match op_name {
         "hloml.atomic_make" => {
-            let init = state.op_oml(fb, operands, 0);
+            let init_raw = state.op_oml(fb, operands, 0);
+            let init = emit_promote_shared_oml(fb, domain, init_raw);
             let tag0 = fb.arith_const_i64(0);
-            let cell = emit_alloc_and_init_block(fb, domain, tag0, &[init]);
+            let cell = emit_alloc_shr_block(fb, domain, tag0, &[init]);
             bind1(state, cell);
         }
         "hloml.atomic_get" => {
@@ -1742,13 +2133,15 @@ fn lower_atomics_domains_exn_and_ffi(
         }
         "hloml.atomic_set" => {
             let cell = state.op_oml(fb, operands, 0);
-            let des = state.op_oml(fb, operands, 1);
+            let des_raw = state.op_oml(fb, operands, 1);
+            let des = emit_promote_shared_oml(fb, domain, des_raw);
             fb.emit_op0("oml.atomic_store_rel", &[domain, cell, des], Vec::new());
             bind1(state, emit_val_unit(fb));
         }
         "hloml.atomic_exchange" => {
             let cell = state.op_oml(fb, operands, 0);
-            let des = state.op_oml(fb, operands, 1);
+            let des_raw = state.op_oml(fb, operands, 1);
+            let des = emit_promote_shared_oml(fb, domain, des_raw);
             let c0 = fb.arith_const_i64(0);
             let prev = fb.emit_op1(
                 "oml.atomic_field_xchg_seqcst",
@@ -1760,8 +2153,10 @@ fn lower_atomics_domains_exn_and_ffi(
         }
         "hloml.atomic_cas" => {
             let cell = state.op_oml(fb, operands, 0);
-            let exp = state.op_oml(fb, operands, 1);
-            let des = state.op_oml(fb, operands, 2);
+            let exp_raw = state.op_oml(fb, operands, 1);
+            let des_raw = state.op_oml(fb, operands, 2);
+            let exp = emit_promote_shared_oml(fb, domain, exp_raw);
+            let des = emit_promote_shared_oml(fb, domain, des_raw);
             let ok = fb.emit_op1(
                 "oml.atomic_cas_seqcst",
                 &[domain, cell, exp, des],
@@ -1808,11 +2203,12 @@ fn lower_interior_atomic_loc_op(
 
     match op_name {
         "hloml.atomic_field_loc" => {
-            let rec = state.op_oml(fb, operands, 0);
+            let rec_raw = state.op_oml(fb, operands, 0);
+            let rec = emit_promote_shared_oml(fb, domain, rec_raw);
             let idx_t = state.op_oml(fb, operands, 1);
             let idx = fb.oml().untag_int(idx_t);
             let tag0 = fb.arith_const_i64(0);
-            let loc_blk = emit_alloc_and_init_block(fb, domain, tag0, &[rec, idx_t]);
+            let loc_blk = emit_alloc_shr_block(fb, domain, tag0, &[rec, idx_t]);
             let _ = results.first().map(|r0| {
                 state.atomic_locs.insert(r0.id, (rec, idx));
                 state.val_map.insert(r0.id, loc_blk)
@@ -1832,7 +2228,8 @@ fn lower_interior_atomic_loc_op(
                 .first()
                 .copied()
                 .unwrap_or(SsaVal { id: 0, ty: val_ty });
-            let des = state.op_oml(fb, operands, 1);
+            let des_raw = state.op_oml(fb, operands, 1);
+            let des = emit_promote_shared_oml(fb, domain, des_raw);
             let (rec, idx) = resolve_atomic_loc(state, fb, src_loc);
             fb.oml().atomic_field_store_rel(domain, rec, idx, des);
             bind1(state, emit_val_unit(fb));
@@ -1842,7 +2239,8 @@ fn lower_interior_atomic_loc_op(
                 .first()
                 .copied()
                 .unwrap_or(SsaVal { id: 0, ty: val_ty });
-            let des = state.op_oml(fb, operands, 1);
+            let des_raw = state.op_oml(fb, operands, 1);
+            let des = emit_promote_shared_oml(fb, domain, des_raw);
             let (rec, idx) = resolve_atomic_loc(state, fb, src_loc);
             let prev = fb.emit_op1(
                 "oml.atomic_field_xchg_seqcst",
@@ -1857,8 +2255,10 @@ fn lower_interior_atomic_loc_op(
                 .first()
                 .copied()
                 .unwrap_or(SsaVal { id: 0, ty: val_ty });
-            let exp = state.op_oml(fb, operands, 1);
-            let des = state.op_oml(fb, operands, 2);
+            let exp_raw = state.op_oml(fb, operands, 1);
+            let des_raw = state.op_oml(fb, operands, 2);
+            let exp = emit_promote_shared_oml(fb, domain, exp_raw);
+            let des = emit_promote_shared_oml(fb, domain, des_raw);
             let (rec, idx) = resolve_atomic_loc(state, fb, src_loc);
             let ok = fb.emit_op1(
                 "oml.atomic_field_cas_seqcst",
@@ -1923,18 +2323,24 @@ fn lower_domains_exn_and_ffi(
             let dh = state.op_oml(fb, operands, 0);
             let c_fn = emit_symbol_c_ptr(fb, "olang_rt_domain_join");
             let res_v = fb.emit_op1("oml.c_call_gc", &[domain, c_fn, dh], Vec::new(), val_ty);
-            bind1(state, res_v);
+            state.bind_res_typed(fb, results, res_v);
         }
         "hloml.dls_get" => {
             let key = state.op_oml(fb, operands, 0);
-            let c0 = fb.arith_const_i64(0);
-            bind1(state, fb.oml().load_field(key, c0));
+            let c_fn = emit_symbol_c_ptr(fb, "olang_rt_dls_get");
+            let v = fb.emit_op1("oml.c_call_gc", &[domain, c_fn, key], Vec::new(), val_ty);
+            state.bind_res_typed(fb, results, v);
         }
         "hloml.dls_set" => {
             let key = state.op_oml(fb, operands, 0);
             let val = state.op_oml(fb, operands, 1);
-            let c0 = fb.arith_const_i64(0);
-            fb.oml().caml_modify(domain, key, c0, val);
+            let c_fn = emit_symbol_c_ptr(fb, "olang_rt_dls_set");
+            let _ = fb.emit_op1(
+                "oml.c_call_gc",
+                &[domain, c_fn, key, val],
+                Vec::new(),
+                val_ty,
+            );
             bind1(state, emit_val_unit(fb));
         }
         "hloml.raise" => {
@@ -1947,49 +2353,372 @@ fn lower_domains_exn_and_ffi(
             let handler = state.op_oml(fb, operands, 1);
             fb.oml().frametable_anchor(&[body, handler]);
             let tok = fb.oml().push_exn_trap(domain);
-            let u = emit_val_unit(fb);
-            let out = fb.oml().apply_closure(domain, body, &[u]);
+            let c_fn = emit_symbol_c_ptr(fb, "olang_rt_try_region");
+            let out = fb.emit_op1(
+                "oml.c_call_gc",
+                &[domain, c_fn, body, handler],
+                Vec::new(),
+                val_ty,
+            );
             fb.oml().pop_exn_trap(domain, tok);
             state.bind_res_typed(fb, results, out);
         }
         "hloml.external_call" => {
-            let prim = match find_attr(attrs, "primitive") {
-                Some(MlirAttr::Str(s)) => s.as_str(),
-                _ => "caml_c_primitive",
-            };
-            let is_noalloc = matches!(
-                find_attr(attrs, "noalloc"),
-                Some(MlirAttr::Flag(AttrFlag::Enabled))
-            );
-            let c_ptr = emit_symbol_c_ptr(fb, prim);
-            if is_noalloc {
-                let mut ops = Vec::with_capacity(operands.len().saturating_add(1));
-                ops.push(c_ptr);
-                for &o in operands {
-                    ops.push(state.get_oml_val(fb, o));
-                }
-                let res_ty = results.first().map_or(val_ty, |r| lower_type_to_oml(r.ty));
-                let out = fb.emit_op1("oml.c_call_noalloc", &ops, Vec::new(), res_ty);
-                bind1(state, out);
-            } else {
-                let mut args = Vec::with_capacity(operands.len());
-                for &o in operands {
-                    args.push(state.get_oml_val(fb, o));
-                }
-                if !args.is_empty() {
-                    fb.oml().frametable_anchor(&args);
-                }
-                let mut ops = Vec::with_capacity(args.len().saturating_add(2));
-                ops.push(domain);
-                ops.push(c_ptr);
-                ops.extend_from_slice(&args);
-                let out = fb.emit_op1("oml.c_call_gc", &ops, Vec::new(), val_ty);
-                state.bind_res_typed(fb, results, out);
-            }
+            lower_external_call_op(state, fb, operands, results, attrs);
         }
         _ => lower_switch_and_passthrough_op(state, fb, op_name, operands, results, attrs)?,
     }
     Ok(())
+}
+
+/// Lowers `hloml.external_call` either through `@olang_rt_stdlib_prim` or direct C FFI (`noalloc` / `gc`).
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `operands` - Source operand slice.
+/// * `results` - Source result slice.
+/// * `attrs` - Operation attribute slice.
+fn lower_external_call_op(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
+) {
+    let domain = state.domain;
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let full_raw_prim = match find_attr(attrs, "primitive") {
+        Some(MlirAttr::Str(s)) => s.clone(),
+        _ => String::from("caml_c_primitive"),
+    };
+    let (raw_prim, inline_abi_sig) = match full_raw_prim.split_once("@@abi:") {
+        Some((sym, sig)) => (sym.to_owned(), Some(sig.to_owned())),
+        None => (full_raw_prim, None),
+    };
+    let prim = match raw_prim.as_str() {
+        "%bytes_unsafe_get" => String::from("caml_bytes_unsafe_get"),
+        "%bytes_unsafe_set" => String::from("caml_bytes_unsafe_set"),
+        "%floatarray_length" => String::from("%array_length"),
+        "%raise_with_backtrace" => String::from("%raise"),
+        _ => raw_prim,
+    };
+    if prim == "%obj_is_int" {
+        let v = state.op_oml(fb, operands, 0);
+        let b = fb.oml().is_immediate(v);
+        let out = fb.oml().tag_int(b);
+        state.bind_res_typed(fb, results, out);
+        return;
+    }
+    if prim == "%fresh_exn_id" {
+        let out = emit_fresh_runtime_id_tagged(fb);
+        state.bind_res_typed(fb, results, out);
+        return;
+    }
+    if let Some(boxed_out) = try_lower_boxed_word_prim(state, fb, &prim, operands) {
+        state.bind_res_typed(fb, results, boxed_out);
+        return;
+    }
+    if is_routed_stdlib_prim(&prim) {
+        let p_str = emit_string_literal_global(state, fb, &prim);
+        let c_ptr = emit_symbol_c_ptr(fb, "olang_rt_stdlib_prim");
+        let mut args = Vec::with_capacity(operands.len().saturating_add(1));
+        args.push(p_str);
+        for &o in operands {
+            args.push(state.get_oml_val(fb, o));
+        }
+        fb.oml().frametable_anchor(&args);
+        let mut ops = Vec::with_capacity(args.len().saturating_add(2));
+        ops.push(domain);
+        ops.push(c_ptr);
+        ops.extend_from_slice(&args);
+        let out = fb.emit_op1("oml.c_call_gc", &ops, Vec::new(), val_ty);
+        state.bind_res_typed(fb, results, out);
+        return;
+    }
+    let is_noalloc = matches!(
+        find_attr(attrs, "noalloc"),
+        Some(MlirAttr::Flag(AttrFlag::Enabled))
+    );
+    let c_ptr = emit_symbol_c_ptr(fb, &prim);
+    let abi_opt = inline_abi_sig
+        .as_deref()
+        .or_else(|| match find_attr(attrs, "abi_sig") {
+            Some(MlirAttr::Str(s)) => Some(s.as_str()),
+            _ => None,
+        });
+    if let Some(abi_sig) = abi_opt {
+        lower_unboxed_c_call(state, fb, c_ptr, operands, results, abi_sig);
+        return;
+    }
+    if is_noalloc {
+        let mut ops = Vec::with_capacity(operands.len().saturating_add(1));
+        ops.push(c_ptr);
+        for &o in operands {
+            ops.push(state.get_oml_val(fb, o));
+        }
+        let res_ty = results.first().map_or(val_ty, |r| lower_type_to_oml(r.ty));
+        let out = fb.emit_op1("oml.c_call_noalloc", &ops, Vec::new(), res_ty);
+        state.bind_res(results, out);
+    } else {
+        let mut args = Vec::with_capacity(operands.len());
+        for &o in operands {
+            args.push(state.get_oml_val(fb, o));
+        }
+        if !args.is_empty() {
+            fb.oml().frametable_anchor(&args);
+        }
+        let mut ops = Vec::with_capacity(args.len().saturating_add(2));
+        ops.push(domain);
+        ops.push(c_ptr);
+        ops.extend_from_slice(&args);
+        let out = fb.emit_op1("oml.c_call_gc", &ops, Vec::new(), val_ty);
+        state.bind_res_typed(fb, results, out);
+    }
+}
+
+/// Lowers an `[@unboxed]` / `[@untagged]` C FFI call carrying `abi_sig = "a0,a1,...->ret"`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `c_ptr` - Target C stub symbol pointer [`SsaVal`].
+/// * `operands` - Source `hloml` operand slice.
+/// * `results` - Source `hloml` result slice.
+/// * `abi_sig` - Encoded `"arg0,arg1,...->ret"` C ABI descriptor.
+fn lower_unboxed_c_call(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    c_ptr: SsaVal,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    abi_sig: &str,
+) {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let i32_ty = MlirType::Builtin(BuiltinScalarType::I32);
+    let f64_ty = MlirType::Builtin(BuiltinScalarType::F64);
+    let (arg_part, ret_part) = abi_sig.split_once("->").unwrap_or(("", "val"));
+    let arg_specs: Vec<&str> = if arg_part.is_empty() {
+        Vec::new()
+    } else {
+        arg_part.split(',').collect()
+    };
+
+    let mut ops = Vec::with_capacity(operands.len().saturating_add(1));
+    ops.push(c_ptr);
+    for (idx, &o) in operands.iter().enumerate() {
+        let spec = arg_specs.get(idx).copied().unwrap_or("val");
+        let v = state.op_oml(fb, operands, idx);
+        let _ = o;
+        let lowered = match spec {
+            "f64" => emit_unbox_float(fb, v),
+            "i32" => {
+                let c1 = fb.arith_const_i64(1);
+                let lf = fb.oml().load_field(v, c1);
+                let w = cast_type(fb, lf, i64_ty);
+                fb.emit_op1("llvm.trunc", &[w], Vec::new(), i32_ty)
+            }
+            "i64" | "nat" => {
+                let c1 = fb.arith_const_i64(1);
+                let lf = fb.oml().load_field(v, c1);
+                cast_type(fb, lf, i64_ty)
+            }
+            "untagged" => fb.oml().untag_int(v),
+            _ => cast_type(fb, v, val_ty),
+        };
+        ops.push(lowered);
+    }
+
+    let c_ret_ty = match ret_part {
+        "f64" => f64_ty,
+        "i32" => i32_ty,
+        "i64" | "nat" | "untagged" => i64_ty,
+        _ => val_ty,
+    };
+    let raw_out = fb.emit_op1("oml.c_call_noalloc", &ops, Vec::new(), c_ret_ty);
+    let domain = state.domain;
+    let boxed_out = match ret_part {
+        "f64" => emit_box_float(fb, domain, raw_out),
+        "i32" => {
+            let ext = fb.emit_op1("llvm.sext", &[raw_out], Vec::new(), i64_ty);
+            let fn_p = emit_symbol_c_ptr(fb, "caml_copy_int32");
+            fb.emit_op1("oml.c_call_gc", &[domain, fn_p, ext], Vec::new(), val_ty)
+        }
+        "i64" => {
+            let fn_p = emit_symbol_c_ptr(fb, "caml_copy_int64");
+            fb.emit_op1(
+                "oml.c_call_gc",
+                &[domain, fn_p, raw_out],
+                Vec::new(),
+                val_ty,
+            )
+        }
+        "nat" => {
+            let fn_p = emit_symbol_c_ptr(fb, "caml_copy_nativeint");
+            fb.emit_op1(
+                "oml.c_call_gc",
+                &[domain, fn_p, raw_out],
+                Vec::new(),
+                val_ty,
+            )
+        }
+        "untagged" => fb.oml().tag_int(raw_out),
+        _ => raw_out,
+    };
+    state.bind_res_typed(fb, results, boxed_out);
+}
+
+/// Emits boxed `int32`/`nativeint` division or remainder by delegating to `%int64_div`/`%int64_mod`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `suffix` - `"div"` or `"mod"`.
+/// * `lhs` - Sign-extended 64-bit dividend [`SsaVal`].
+/// * `rhs` - Sign-extended 64-bit divisor [`SsaVal`].
+///
+/// # Returns
+/// Computed 64-bit quotient or remainder [`SsaVal`].
+fn emit_boxed_div_mod_i64(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    suffix: &str,
+    lhs: SsaVal,
+    rhs: SsaVal,
+) -> SsaVal {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let c1 = fb.arith_const_i64(1);
+    let i64_sym = emit_symbol_c_ptr(fb, "olang_custom_int64_ops");
+    let i64_ops = cast_type(fb, i64_sym, val_ty);
+    let ctag = fb.arith_const_i64(i64::from(BlockTag::Custom.to_byte()));
+    let lhs_v = cast_type(fb, lhs, val_ty);
+    let rhs_v = cast_type(fb, rhs, val_ty);
+    let b_l = emit_alloc_and_init_block(fb, state.domain, ctag, &[i64_ops, lhs_v]);
+    let b_r = emit_alloc_and_init_block(fb, state.domain, ctag, &[i64_ops, rhs_v]);
+    let p_name = if suffix == "div" {
+        "%int64_div"
+    } else {
+        "%int64_mod"
+    };
+    let p_str = emit_string_literal_global(state, fb, p_name);
+    let c_ptr = emit_symbol_c_ptr(fb, "olang_rt_stdlib_prim");
+    fb.oml().frametable_anchor(&[p_str, b_l, b_r]);
+    let quot_blk = fb.emit_op1(
+        "oml.c_call_gc",
+        &[state.domain, c_ptr, p_str, b_l, b_r],
+        Vec::new(),
+        val_ty,
+    );
+    let quot_field = fb.oml().load_field(quot_blk, c1);
+    cast_type(fb, quot_field, i64_ty)
+}
+
+/// Lowers `%int32_*` and `%nativeint_*` arithmetic, bitwise, shift, and division intrinsics.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `prim` - Intrinsic name string.
+/// * `operands` - Source operand slice.
+///
+/// # Returns
+/// `Some(boxed_val)` when `prim` is a `%int32_*` or `%nativeint_*` arithmetic/bitwise/shift intrinsic.
+fn try_lower_boxed_word_prim(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    prim: &str,
+    operands: &[SsaVal],
+) -> Option<SsaVal> {
+    let (is_i32, suffix) = prim
+        .strip_prefix("%int32_")
+        .map(|s| (true, s))
+        .or_else(|| prim.strip_prefix("%nativeint_").map(|s| (false, s)))?;
+    if matches!(suffix, "of_int" | "to_int") || (!is_i32 && suffix == "neg") {
+        return None;
+    }
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let c1 = fb.arith_const_i64(1);
+    let c32 = fb.arith_const_i64(32);
+    let sext_low32 = |b: &mut FunctionBuilder, v: SsaVal| -> SsaVal {
+        let sh = emit_llvm_i64_binop(b, LlvmIntBinOp::Shl, v, c32);
+        emit_llvm_i64_binop(b, LlvmIntBinOp::Ashr, sh, c32)
+    };
+    let lhs_blk = state.op_oml(fb, operands, 0);
+    let lhs_f = fb.oml().load_field(lhs_blk, c1);
+    let lhs_w = cast_type(fb, lhs_f, i64_ty);
+    let lhs = if is_i32 { sext_low32(fb, lhs_w) } else { lhs_w };
+
+    let computed_i64 = match suffix {
+        "neg" => {
+            let zero = fb.arith_const_i64(0);
+            emit_llvm_i64_binop(fb, LlvmIntBinOp::Sub, zero, lhs)
+        }
+        "add" | "sub" | "mul" | "and" | "or" | "xor" => {
+            let rhs_blk = state.op_oml(fb, operands, 1);
+            let rhs_f = fb.oml().load_field(rhs_blk, c1);
+            let rhs_w = cast_type(fb, rhs_f, i64_ty);
+            let rhs = if is_i32 { sext_low32(fb, rhs_w) } else { rhs_w };
+            let op = match suffix {
+                "add" => LlvmIntBinOp::Add,
+                "sub" => LlvmIntBinOp::Sub,
+                "mul" => LlvmIntBinOp::Mul,
+                "and" => LlvmIntBinOp::And,
+                "or" => LlvmIntBinOp::Or,
+                _ => LlvmIntBinOp::Xor,
+            };
+            emit_llvm_i64_binop(fb, op, lhs, rhs)
+        }
+        "lsl" | "lsr" | "asr" => {
+            let sh_tagged = state.op_oml(fb, operands, 1);
+            let sh_raw = fb.oml().untag_int(sh_tagged);
+            let mask = fb.arith_const_i64(if is_i32 { 31 } else { 63 });
+            let amt = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, sh_raw, mask);
+            let base = if is_i32 && suffix == "lsr" {
+                let u32_mask = fb.arith_const_i64(0xFFFF_FFFF);
+                emit_llvm_i64_binop(fb, LlvmIntBinOp::And, lhs, u32_mask)
+            } else {
+                lhs
+            };
+            let op = match suffix {
+                "lsl" => LlvmIntBinOp::Shl,
+                "lsr" => LlvmIntBinOp::Lshr,
+                _ => LlvmIntBinOp::Ashr,
+            };
+            emit_llvm_i64_binop(fb, op, base, amt)
+        }
+        "div" | "mod" => {
+            let rhs_blk = state.op_oml(fb, operands, 1);
+            let rhs_f = fb.oml().load_field(rhs_blk, c1);
+            let rhs_w = cast_type(fb, rhs_f, i64_ty);
+            let rhs = if is_i32 { sext_low32(fb, rhs_w) } else { rhs_w };
+            emit_boxed_div_mod_i64(state, fb, suffix, lhs, rhs)
+        }
+        _ => return None,
+    };
+
+    let final_i64 = if is_i32 {
+        sext_low32(fb, computed_i64)
+    } else {
+        computed_i64
+    };
+    let ops_sym = if is_i32 {
+        "olang_custom_int32_ops"
+    } else {
+        "olang_custom_nativeint_ops"
+    };
+    let sym_addr = emit_symbol_c_ptr(fb, ops_sym);
+    let ops_val = cast_type(fb, sym_addr, val_ty);
+    let ctag = fb.arith_const_i64(i64::from(BlockTag::Custom.to_byte()));
+    let final_val = cast_type(fb, final_i64, val_ty);
+    Some(emit_alloc_and_init_block(
+        fb,
+        state.domain,
+        ctag,
+        &[ops_val, final_val],
+    ))
 }
 
 /// Lowers `switch_int`, `switch_tag`, `box_val`, `unbox_val`, and already-lowered passthrough ops.
@@ -2085,6 +2814,7 @@ fn lower_switch_and_passthrough_op(
 /// # Arguments
 /// * `fn_spec` - Source [`FunctionSpec`].
 /// * `threaded_callees` - Module functions accepting a prepended `!oml.domain_state` argument.
+/// * `fn_hloml_arities` - Module function `hloml` parameter counts (excluding `%domain`).
 ///
 /// # Returns
 /// Lowered `oml` [`FunctionSpec`].
@@ -2094,6 +2824,7 @@ fn lower_switch_and_passthrough_op(
 fn lower_function_to_oml(
     fn_spec: &FunctionSpec,
     threaded_callees: &BTreeSet<String>,
+    fn_hloml_arities: &BTreeMap<String, usize>,
 ) -> OlangResult<FunctionSpec> {
     let has_leading_domain = fn_spec
         .arg_types
@@ -2167,6 +2898,7 @@ fn lower_function_to_oml(
 
     let needs_prologue_poll = function_needs_prologue_safepoint(fn_spec);
     let mut state = FnLowerState {
+        fn_sym: sanitize_frametable_unit(&fn_spec.sym_name),
         domain,
         val_map,
         block_map,
@@ -2175,6 +2907,7 @@ fn lower_function_to_oml(
         atomic_locs: BTreeMap::new(),
         inline_slot_counter: 0,
         threaded_callees: threaded_callees.clone(),
+        fn_hloml_arities: fn_hloml_arities.clone(),
     };
 
     for (b_idx, src_blk) in fn_spec.blocks.iter().enumerate() {
@@ -2424,11 +3157,17 @@ fn lower_single_op_in_block(
 /// Returns [`olang_error::OlangError`] if any CFG block transition is malformed.
 pub fn convert_hloml_to_oml(module: &MlirModuleSpec) -> OlangResult<MlirModuleSpec> {
     let mut threaded_callees = BTreeSet::new();
+    let mut fn_hloml_arities = BTreeMap::new();
     for f in &module.functions {
         let already_has_domain = f
             .arg_types
             .first()
             .is_some_and(|&t| t == MlirType::Oml(OmlType::DomainState));
+        let hloml_param_len = f
+            .arg_types
+            .len()
+            .saturating_sub(usize::from(already_has_domain));
+        fn_hloml_arities.insert(f.sym_name.clone(), hloml_param_len);
         if !already_has_domain {
             threaded_callees.insert(f.sym_name.clone());
         }
@@ -2436,7 +3175,11 @@ pub fn convert_hloml_to_oml(module: &MlirModuleSpec) -> OlangResult<MlirModuleSp
 
     let mut mb = MlirModuleBuilder::new();
     for f in &module.functions {
-        mb.add_function(lower_function_to_oml(f, &threaded_callees)?);
+        mb.add_function(lower_function_to_oml(
+            f,
+            &threaded_callees,
+            &fn_hloml_arities,
+        )?);
     }
     Ok(mb.finish())
 }

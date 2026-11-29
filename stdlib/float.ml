@@ -221,8 +221,8 @@ let min_float : float = float_of_bits 0x0010000000000000L
 (** Machine epsilon $2^{-52}$. *)
 let epsilon : float = float_of_bits 0x3cb0000000000000L
 
-(** Five-way IEEE-754 value classification. *)
-type fpclass =
+(** Five-way IEEE-754 value classification matching {!Stdlib.fpclass}. *)
+type fpclass = Stdlib.fpclass =
   | FP_normal
   | FP_subnormal
   | FP_zero

@@ -329,7 +329,50 @@ let run_format
               Obj.repr (fun (n : nativeint) ->
                   if active then emit_str (prim_fmt_nativeint spec n);
                   scan (i + 1)))
-      | 'f' | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
+      | 'f' ->
+          let prec = match prec_opt with Some p -> if p < 0 then 0 else p | None -> 6 in
+          Obj.repr (fun (x : float) ->
+              if active then (
+                let raw =
+                  if Float.is_nan x then
+                    "nan"
+                  else if Float.is_infinite x then
+                    if x < 0.0 then "-inf" else "inf"
+                  else
+                    let neg = Float.sign_bit x in
+                    let prefix =
+                      if neg then
+                        "-"
+                      else if String.contains flags '+' then
+                        "+"
+                      else if String.contains flags ' ' then
+                        " "
+                      else
+                        ""
+                    in
+                    let ax = Float.abs x in
+                    let rec pow10 k acc = if k <= 0 then acc else pow10 (k - 1) (acc *. 10.0) in
+                    let scale = pow10 prec 1.0 in
+                    let scaled = Float.round (ax *. scale) in
+                    let int_part = Float.trunc (scaled /. scale) in
+                    let frac_part = scaled -. (int_part *. scale) in
+                    let int_s = prim_fmt_int "%d" (int_of_float int_part) in
+                    if prec = 0 then
+                      if String.contains flags '#' then prefix ^ int_s ^ "." else prefix ^ int_s
+                    else
+                      let frac_i = int_of_float (Float.round frac_part) in
+                      let frac_raw = prim_fmt_int "%d" frac_i in
+                      let pad_zeros =
+                        if String.length frac_raw < prec then
+                          String.make (prec - String.length frac_raw) '0' ^ frac_raw
+                        else
+                          frac_raw
+                      in
+                      prefix ^ int_s ^ "." ^ pad_zeros
+                in
+                emit_str (apply_padding minus zero_pad width_opt raw));
+              scan (i + 1))
+      | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
           let spec = build_numeric_spec flags width_opt prec_opt c in
           Obj.repr (fun (x : float) ->
               if active then emit_str (prim_fmt_float spec x);

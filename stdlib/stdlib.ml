@@ -788,26 +788,3 @@ let exit (code : int) : 'a =
   do_at_exit ();
   caml_sys_exit code
 
-(** Re-exported algebraic effect module from the standard prelude. *)
-module Effect = Effect
-
-(** Re-exported sequentially consistent atomic cell module from the standard prelude. *)
-module Atomic = Atomic
-
-(** Re-exported multicore domain module from the standard prelude. *)
-module Domain = Domain
-
-(** Re-exported deferred evaluation module from the standard prelude. *)
-module Lazy = Lazy
-
-(** Re-exported function combinator module from the standard prelude. *)
-module Fun = Fun
-
-(** Re-exported mutable array module from the standard prelude. *)
-module Array = Array
-
-(** Re-exported OCaml 5.4 covariant immutable array module from the standard prelude. *)
-module Iarray = Iarray
-
-(** Re-exported immutable singly-linked list module from the standard prelude. *)
-module List = List

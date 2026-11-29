@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/06-effects-and-fibers.md#deep-effect-pattern-matching-syntax
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 exception Negative_budget of int

@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/09-stdlib-and-system-libraries.md#core-primitives-and-two-way-string-algorithms
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 let drop_prefix ~(prefix : string) (s : string) : string option =

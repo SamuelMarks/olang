@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/02-core-types-and-patterns.md#labeled-tuples
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 type packet = id:int * retries:int * int * tag:string * active:bool

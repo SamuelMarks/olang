@@ -91,6 +91,14 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
         "write missing parent err",
     )?;
     check(
+        fs.write_bytes(&root.join("nested"), b"1").is_err(),
+        "write over existing directory err",
+    )?;
+    check(
+        fs.write_bytes(Path::new("/"), b"1").is_err(),
+        "write over root err",
+    )?;
+    check(
         fs.create_dir_all(&txt_path.join("under_file")).is_err(),
         "create_dir_all under file err",
     )?;

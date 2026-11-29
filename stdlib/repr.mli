@@ -17,11 +17,11 @@ val phys_equal : 'a -> 'a -> bool
     @return [true] iff [x] and [y] are physically distinct. *)
 val phys_not_equal : 'a -> 'a -> bool
 
-(** Structural representation equality consistent with {!compare} (reflexive on
-    [nan], unlike IEEE floating-point [=], and independent of [Random.State]).
+(** Structural representation equality matching OCaml 5.4+ [( = )] (irreflexive on
+    [nan] and independent of [Random.State]).
     @param x First value.
     @param y Second value.
-    @return [true] iff [compare x y = 0].
+    @return [true] iff [x = y].
     @raise Invalid_argument on functional/closure values. *)
 val equal : 'a -> 'a -> bool
 

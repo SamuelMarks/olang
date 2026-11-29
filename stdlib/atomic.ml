@@ -53,7 +53,7 @@ let incr (r : int t) : unit = CamlinternalAtomic.incr r
     @param r Integer atomic cell. *)
 let decr (r : int t) : unit = CamlinternalAtomic.decr r
 
-(** OCaml 5.4+ interior atomic field operations delegating to [CamlinternalAtomic.Loc]. *)
+(** OCaml 5.4+ interior atomic field operations lowered via [Atomic.Loc] intrinsics. *)
 module Loc = struct
   (** Interior pointer to an [[@atomic]] mutable record field of type ['a]. *)
   type !'a t = 'a CamlinternalAtomic.Loc.t
@@ -61,18 +61,18 @@ module Loc = struct
   (** [get loc] atomically reads interior field [loc].
       @param loc Interior atomic field location.
       @return Current field value. *)
-  let get (loc : 'a t) : 'a = CamlinternalAtomic.Loc.get loc
+  let get (loc : 'a t) : 'a = Atomic.Loc.get loc
 
   (** [set loc v] atomically stores [v] into interior field [loc].
       @param loc Interior atomic field location.
       @param v New field value. *)
-  let set (loc : 'a t) (v : 'a) : unit = CamlinternalAtomic.Loc.set loc v
+  let set (loc : 'a t) (v : 'a) : unit = Atomic.Loc.set loc v
 
   (** [exchange loc v] atomically replaces [loc] with [v] and returns the old value.
       @param loc Interior atomic field location.
       @param v Replacement value.
       @return Previous value stored at [loc]. *)
-  let exchange (loc : 'a t) (v : 'a) : 'a = CamlinternalAtomic.Loc.exchange loc v
+  let exchange (loc : 'a t) (v : 'a) : 'a = Atomic.Loc.exchange loc v
 
   (** [compare_and_set loc seen v] atomically stores [v] into [loc] iff [loc] equals [seen].
       @param loc Interior atomic field location.
@@ -80,20 +80,19 @@ module Loc = struct
       @param v Replacement value.
       @return [true] if updated, [false] otherwise. *)
   let compare_and_set (loc : 'a t) (seen : 'a) (v : 'a) : bool =
-    CamlinternalAtomic.Loc.compare_and_set loc seen v
+    Atomic.Loc.compare_and_set loc seen v
 
   (** [fetch_and_add loc n] atomically adds [n] to [loc] and returns its previous integer.
       @param loc Integer interior atomic field location.
       @param n Signed increment delta.
       @return Previous value at [loc]. *)
-  let fetch_and_add (loc : int t) (n : int) : int =
-    CamlinternalAtomic.Loc.fetch_and_add loc n
+  let fetch_and_add (loc : int t) (n : int) : int = Atomic.Loc.fetch_and_add loc n
 
   (** [incr loc] atomically adds [1] to [loc].
       @param loc Integer interior atomic field location. *)
-  let incr (loc : int t) : unit = CamlinternalAtomic.Loc.incr loc
+  let incr (loc : int t) : unit = ignore (Atomic.Loc.fetch_and_add loc 1)
 
   (** [decr loc] atomically subtracts [1] from [loc].
       @param loc Integer interior atomic field location. *)
-  let decr (loc : int t) : unit = CamlinternalAtomic.Loc.decr loc
+  let decr (loc : int t) : unit = ignore (Atomic.Loc.fetch_and_add loc (-1))
 end

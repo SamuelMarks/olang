@@ -445,7 +445,7 @@ fn real_llvm23_emits_ir_assembly_frame_pointers_and_native_objects() -> OlangRes
     )?;
 
     let req_arm_asm = CodegenRequest::new(
-        aarch64_darwin.clone(),
+        aarch64_darwin,
         OptimizationLevel::O2,
         CodegenArtifactKind::TargetAssembly,
         src.clone(),
@@ -459,17 +459,30 @@ fn real_llvm23_emits_ir_assembly_frame_pointers_and_native_objects() -> OlangRes
 
     let x86_linux = TargetTriple::new("x86_64-unknown-linux-gnu")?;
     let req_x86_asm = CodegenRequest::new(
-        x86_linux.clone(),
+        x86_linux,
         OptimizationLevel::O2,
         CodegenArtifactKind::TargetAssembly,
-        src.clone(),
+        src,
     );
     let x86_asm = compile_llvm_dialect_module(&backend, &mlir, &req_x86_asm)?;
     let x86_asm_text = String::from_utf8_lossy(x86_asm.as_bytes());
     check(
         x86_asm_text.contains("%rbp") && x86_asm_text.contains("ocaml_add"),
         "x86_64 assembly preserves %rbp frame pointer even on leaf function at -O2",
-    )?;
+    )
+}
+
+/// Verifies Mach-O, ELF, and COFF relocatable native object emission on real LLVM 23 targets.
+///
+/// # Errors
+/// Returns [`OlangError`] if object emission or magic headers fail.
+#[test]
+fn real_llvm23_emits_macho_elf_and_coff_native_objects() -> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let src = sample_source_unit()?;
+    let mlir = sample_llvm_dialect_mlir();
+    let aarch64_darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let x86_linux = TargetTriple::new("x86_64-unknown-linux-gnu")?;
 
     let macho_req = CodegenRequest::new(
         aarch64_darwin,
@@ -606,10 +619,10 @@ fn real_llvm23_defensive_and_error_branches_are_covered() -> OlangResult<()> {
     )?;
 
     let req_valid = CodegenRequest::new(
-        valid_triple.clone(),
+        valid_triple,
         OptimizationLevel::O2,
         CodegenArtifactKind::TargetAssembly,
-        src.clone(),
+        src,
     );
     let bad_mlir = VerifiedMlirText::new(String::from("module { syntax_error {{{"));
     check(
@@ -637,9 +650,25 @@ fn real_llvm23_defensive_and_error_branches_are_covered() -> OlangResult<()> {
     check(
         backend.translate_mlir_to_llvm(&mlir, &req_valid).is_err(),
         "MLIR conversion pass failure fault",
-    )?;
+    )
+}
 
-    backend.set_fault(BackendFault::None);
+/// Verifies `NullTargetMachine`, `InvalidPassPipeline`, `EmitMemoryBufferFailure`, and `InvalidAssemblyUtf8` faults.
+///
+/// # Errors
+/// Returns [`OlangError`] if any injected backend fault fails to return `Err`.
+#[test]
+fn real_llvm23_target_machine_and_emit_faults_are_covered() -> OlangResult<()> {
+    let mut backend = Llvm23TargetBackend::new();
+    let src = sample_source_unit()?;
+    let mlir = sample_llvm_dialect_mlir();
+    let valid_triple = TargetTriple::new("aarch64-apple-darwin")?;
+    let req_valid = CodegenRequest::new(
+        valid_triple.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    );
     let mut translated = backend.translate_mlir_to_llvm(&mlir, &req_valid)?;
 
     backend.set_fault(BackendFault::NullTargetMachine);

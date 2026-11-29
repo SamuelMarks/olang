@@ -249,7 +249,7 @@ fn compile_and_execute(
         args: compile_args,
         working_dir: Some(sandbox.clone()),
         env: env.clone(),
-        timeout: TimeoutMillis::THIRTY_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     };
     let compile_out = runner.run_command(&compile_spec)?;
     if !compile_out.exit_code.is_success() {

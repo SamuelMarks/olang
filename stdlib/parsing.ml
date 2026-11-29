@@ -132,7 +132,7 @@ let make_dls_slot () : dls_slot =
 
 (** Domain-local key isolating active parser stacks across concurrent domains. *)
 let parser_dls : dls_slot Domain.DLS.key =
-  Domain.DLS.new_key ~split_from_parent:(Some (fun _ -> make_dls_slot ())) make_dls_slot
+  Domain.DLS.new_key ~split_from_parent:(fun _ -> make_dls_slot ()) make_dls_slot
 
 (** Doubles all four parser stacks in [env] when [sp >= env.stacksize]. *)
 let grow_stacks (env : parser_env) : unit =

@@ -348,7 +348,11 @@ fn matrix_scanner_and_renderer_cover_all_branches() -> OlangResult<()> {
     )?;
     vfs.write_bytes(
         Path::new("/r/tests/lit/Lexer/bad_anchor.ml"),
-        b"(* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)\n(* SPEC: specs/01.md#missing *)\n(* RUN: --mode calibrate *)\n",
+        b"(* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)\n(* SPEC: specs/01.md#missing *)\n(* RUN: %olang_test --mode calibrate %s *)\n",
+    )?;
+    vfs.write_bytes(
+        Path::new("/r/tests/lit/Runtime/cmp.ml"),
+        b"(* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)\n(* SPEC: specs/01.md#heading-one *)\n(* RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s *)\n",
     )?;
 
     let report: ReadinessMatrixReport = compute_readiness_matrix(Path::new("/r"), &vfs)?;
@@ -360,10 +364,10 @@ fn matrix_scanner_and_renderer_cover_all_branches() -> OlangResult<()> {
         "ReadinessMatrixReport traits",
     )?;
     check(
-        report.totals.total_files == 7
-            && report.totals.spdx_spec_compliant == 2
+        report.totals.total_files == 8
+            && report.totals.spdx_spec_compliant == 3
             && report.totals.oracle_calibrated == 2
-            && report.totals.olang_pass == 2
+            && report.totals.olang_pass == 3
             && report.totals.olang_xfail == 1,
         "matrix counts accurate",
     )?;
@@ -423,11 +427,15 @@ fn execute_audits_lit_and_checks_cover_all_branches() -> OlangResult<()> {
         "resolve_binary misses",
     )?;
     vfs.write_bytes(Path::new("/explicit/bin"), b"")?;
+    vfs.write_bytes(Path::new("rel/bin"), b"")?;
     vfs.write_bytes(Path::new("/search/FileCheck"), b"")?;
     vfs.write_bytes(Path::new("/cargo/bin/olang-test"), b"")?;
     check(
         env.resolve_binary("t", "x", Some(Path::new("/explicit/bin")), &vfs)?
             == Path::new("/explicit/bin")
+            && env
+                .resolve_binary("t", "x", Some(Path::new("rel/bin")), &vfs)?
+                .ends_with("rel/bin")
             && env.resolve_binary("t", "FileCheck", None, &vfs)? == Path::new("/search/FileCheck"),
         "resolve_binary explicit and search_dirs",
     )?;
@@ -439,6 +447,11 @@ fn execute_audits_lit_and_checks_cover_all_branches() -> OlangResult<()> {
         repo_root: PathBuf::from("/repo"),
         filecheck_bin: None,
     };
+    check(
+        execute_olang_test(&cfg_cmd, &env, &vfs, &runner, &http).is_err(),
+        "missing olang",
+    )?;
+    vfs.write_bytes(Path::new("/cargo/bin/olang"), b"")?;
     check(
         execute_olang_test(&cfg_cmd, &env, &vfs, &runner, &http).is_err(),
         "missing fc1",

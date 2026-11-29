@@ -2,6 +2,7 @@
 """Template for tests/lit.site.cfg.py materialized by `olang-test configure-lit`."""
 
 config.olang_obj_root = r"@OLANG_OBJ_ROOT@"
+config.olang_bin = r"@OLANG_BIN@"
 config.olang_fc1_bin = r"@OLANG_FC1_BIN@"
 config.olang_opt_bin = r"@OLANG_OPT_BIN@"
 config.olang_test_bin = r"@OLANG_TEST_BIN@"

@@ -14,6 +14,8 @@ pub struct LitSitePaths {
     pub repo_root: PathBuf,
     /// Scratch execution directory (`target/lit`).
     pub lit_exec_root: PathBuf,
+    /// Compiled top-level `olang` compiler driver executable path.
+    pub olang_bin: PathBuf,
     /// Compiled `olang-fc1` executable path.
     pub olang_fc1_bin: PathBuf,
     /// Compiled `olang-opt` executable path.
@@ -39,6 +41,7 @@ pub fn write_lit_site_cfg(
     fs: &dyn FsPort,
 ) -> OlangResult<()> {
     for (label, bin_path) in [
+        ("olang", &paths.olang_bin),
         ("olang-fc1", &paths.olang_fc1_bin),
         ("olang-opt", &paths.olang_opt_bin),
         ("olang-test", &paths.olang_test_bin),
@@ -67,6 +70,7 @@ pub fn write_lit_site_cfg(
         r#"config.olang_obj_root = r"{}""#,
         paths.lit_exec_root.display()
     );
+    let _ = writeln!(py, r#"config.olang_bin = r"{}""#, paths.olang_bin.display());
     let _ = writeln!(
         py,
         r#"config.olang_fc1_bin = r"{}""#,

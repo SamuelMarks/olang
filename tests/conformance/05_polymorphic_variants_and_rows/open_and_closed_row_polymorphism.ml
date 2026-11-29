@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/03-gadts-and-polymorphic-variants.md#polymorphic-variants-and-row-polymorphism
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 let emit_open flag : [> `Ok of int | `Retry ] =

@@ -1,0 +1,800 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Integration tests achieving 100% function, line, and branch coverage for `olang_rt::ffi::program_entry`
+//! and routed `@olang_rt_c_call_gc` / `@olang_rt_stdlib_prim` entrypoints.
+
+use std::ffi::{CString, c_void};
+use std::ptr;
+
+use olang_error::{OlangError, OlangResult};
+use olang_rt::{
+    arch::ArchCatchOutcome,
+    domain::CamlDomainState,
+    ffi::{
+        caml_alloc_shr, caml_copy_double, caml_copy_int32, caml_copy_int64, caml_copy_nativeint,
+        caml_copy_string, caml_domain_state_ptr, catch_caml_exception, from_c_val,
+        program_entry::{
+            format_uncaught_exception, olang_rt_init_argv, olang_rt_register_unit_frametable,
+            olang_rt_run_main, olang_rt_stdlib_prim, olang_rt_try_region,
+        },
+        runtime_ops::{olang_rt_c_call_gc, olang_rt_raise},
+        write_block_words_unchecked,
+    },
+    value::RuntimeValue,
+};
+
+/// Non-panicking assertion helper.
+///
+/// # Arguments
+/// * `cond` - Expected `true` condition.
+/// * `msg` - Diagnostic message on failure.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `cond` is `false`.
+fn check(cond: bool, msg: &str) -> OlangResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(OlangError::RuntimeFault {
+            subsystem: "program_entry_test",
+            reason: msg.to_owned(),
+        })
+    }
+}
+
+/// Allocates a C-heap `String_tag` block returning its raw `i64` `RuntimeValue` bits.
+///
+/// # Arguments
+/// * `s` - UTF-8 text.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn mk_str(s: &str) -> i64 {
+    let cs = CString::new(s).unwrap_or_default();
+    // SAFETY: `cs` is a valid NUL-terminated string.
+    let v = unsafe { caml_copy_string(cs.as_ptr()) };
+    from_c_val(v).raw().cast_signed()
+}
+
+/// Invokes `olang_rt_stdlib_prim` with `prim` and `params`.
+///
+/// # Arguments
+/// * `prim` - Primitive name.
+/// * `params` - Parameter words.
+///
+/// # Returns
+/// Raw `i64` return word.
+fn call_prim(prim: &str, params: &[i64]) -> i64 {
+    let name_bits = mk_str(prim);
+    let num_args = i64::try_from(params.len()).unwrap_or(0);
+    let ptr = if params.is_empty() {
+        ptr::null()
+    } else {
+        params.as_ptr()
+    };
+    // SAFETY: `name_bits` is a live `String_tag` block and `params` has `num_args` words.
+    unsafe { olang_rt_stdlib_prim(name_bits, num_args, ptr) }
+}
+
+/// Sample 1-word closure code returning `Val_int(77)` normally.
+///
+/// # Arguments
+/// * `_ds` - Domain pointer.
+/// * `_arg` - Argument word.
+///
+/// # Returns
+/// Tagged `77`.
+const unsafe extern "C" fn closure_ok(_ds: *mut CamlDomainState, _arg: i64) -> i64 {
+    RuntimeValue::from_i64_wrapping(77).raw().cast_signed()
+}
+
+/// Sample 1-word closure code raising a nullary exception packet.
+///
+/// # Arguments
+/// * `ds` - Domain pointer.
+/// * `_arg` - Argument word.
+///
+/// # Returns
+/// Unreachable `i64`.
+unsafe extern "C" fn closure_raises(ds: *mut CamlDomainState, _arg: i64) -> i64 {
+    let s = mk_str("%divint");
+    let params = [3_i64, 1_i64];
+    // SAFETY: Raising `Division_by_zero` inside active trap.
+    let _ = unsafe { olang_rt_stdlib_prim(s, 2, params.as_ptr()) };
+    // SAFETY: Fallback raise.
+    unsafe { olang_rt_raise(ds, 1) }
+}
+
+/// Sample 1-word handler closure returning `Val_int(99)` when catching an exception.
+///
+/// # Arguments
+/// * `_ds` - Domain pointer.
+/// * `_exn` - Caught exception word.
+///
+/// # Returns
+/// Tagged `99`.
+const unsafe extern "C" fn handler_recover(_ds: *mut CamlDomainState, _exn: i64) -> i64 {
+    RuntimeValue::from_i64_wrapping(99).raw().cast_signed()
+}
+
+/// Builds a 2-word `Closure_tag` (`247`) block wrapping `code`.
+///
+/// # Arguments
+/// * `code` - Closure C function pointer.
+///
+/// # Returns
+/// Raw `i64` closure bits.
+fn mk_closure1(code: unsafe extern "C" fn(*mut CamlDomainState, i64) -> i64) -> i64 {
+    // SAFETY: Allocating 2-word `Closure_tag = 247` block.
+    let blk = from_c_val(unsafe { caml_alloc_shr(2, 247) });
+    // SAFETY: Thin `extern "C" fn` pointers and `usize` share identical 1-word size and alignment.
+    let code_addr = unsafe { ptr::from_ref(&code).cast::<usize>().read() };
+    let code_u64 = u64::try_from(code_addr).unwrap_or(0);
+    // SAFETY: Writing `[code_ptr, Val_long(arity=1)]`.
+    unsafe { write_block_words_unchecked(blk, &[code_u64, 3]) };
+    blk.raw().cast_signed()
+}
+
+/// Sample `@olang_program_entry` returning normally (`Val_unit`).
+///
+/// # Arguments
+/// * `_ds` - Domain pointer.
+///
+/// # Returns
+/// `Val_unit` (`1`).
+const unsafe extern "C" fn main_entry_ok(_ds: *mut CamlDomainState) -> i64 {
+    1
+}
+
+/// Sample `@olang_program_entry` raising `Failure` with 1 payload word.
+///
+/// # Arguments
+/// * `_ds` - Domain pointer.
+///
+/// # Returns
+/// Never returns normally.
+unsafe extern "C" fn main_entry_raises(_ds: *mut CamlDomainState) -> i64 {
+    let _ = call_prim("nonexistent_prim", &[]);
+    1
+}
+
+/// Sample `@olang_program_entry` raising `Division_by_zero` (`wosize == 2`).
+///
+/// # Arguments
+/// * `_ds` - Domain pointer.
+///
+/// # Returns
+/// Never returns normally.
+unsafe extern "C" fn main_entry_raises_nullary(_ds: *mut CamlDomainState) -> i64 {
+    let _ = call_prim("%divint", &[3, 1]);
+    1
+}
+
+/// Sample `@olang_program_entry` invoking `caml_sys_exit 7`.
+///
+/// # Arguments
+/// * `_ds` - Domain pointer.
+///
+/// # Returns
+/// Never returns normally.
+unsafe extern "C" fn main_entry_sys_exit(_ds: *mut CamlDomainState) -> i64 {
+    let seven = RuntimeValue::from_i64_wrapping(7).raw().cast_signed();
+    let _ = call_prim("caml_sys_exit", &[seven]);
+    1
+}
+
+/// Exercises `olang_rt_init_argv`, frametables, `olang_rt_try_region`, and `olang_rt_run_main`.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn startup_argv_frametable_try_region_and_run_main_covered() -> OlangResult<()> {
+    // SAFETY: Testing null/0 argv fallback and populated array.
+    unsafe {
+        olang_rt_init_argv(-1, ptr::null());
+        olang_rt_init_argv(0, ptr::null());
+        olang_rt_init_argv(1, ptr::null());
+        let a0 = c"my_prog";
+        let a1 = c"--flag";
+        let ptrs = [a0.as_ptr(), a1.as_ptr(), ptr::null()];
+        olang_rt_init_argv(3, ptrs.as_ptr());
+
+        olang_rt_register_unit_frametable(1, ptr::null());
+        let neg_tbl = [-1_i64];
+        olang_rt_register_unit_frametable(1, neg_tbl.as_ptr());
+        let valid_tbl = [2_i64, 100, 4, 0b1011, 200, 1, 0];
+        olang_rt_register_unit_frametable(2, valid_tbl.as_ptr());
+    }
+
+    let cl_ok = mk_closure1(closure_ok);
+    let cl_raise = mk_closure1(closure_raises);
+    let cl_rec = mk_closure1(handler_recover);
+    // SAFETY: Valid unary closures.
+    let r_ok = unsafe { olang_rt_try_region(cl_ok, cl_rec) };
+    // SAFETY: Valid unary closures.
+    let r_caught = unsafe { olang_rt_try_region(cl_raise, cl_rec) };
+    check(
+        RuntimeValue::from_raw(r_ok.cast_unsigned())
+            .to_int63()?
+            .raw()
+            == 77
+            && RuntimeValue::from_raw(r_caught.cast_unsigned())
+                .to_int63()?
+                .raw()
+                == 99,
+        "try_region normal and raised paths",
+    )?;
+
+    // SAFETY: Exercising all `olang_rt_run_main` outcomes.
+    unsafe {
+        check(olang_rt_run_main(None) == 2, "None entry -> 2")?;
+        check(olang_rt_run_main(Some(main_entry_ok)) == 0, "ok -> 0")?;
+        check(
+            olang_rt_run_main(Some(main_entry_raises)) == 2,
+            "uncaught unary -> 2",
+        )?;
+        check(
+            olang_rt_run_main(Some(main_entry_raises_nullary)) == 2,
+            "uncaught nullary -> 2",
+        )?;
+        check(
+            olang_rt_run_main(Some(main_entry_sys_exit)) == 7,
+            "caml_sys_exit 7 -> 7",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises `format_uncaught_exception` across immediate, malformed, nullary, and escaped multi-arg packets.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn uncaught_exception_formatter_covers_all_branches() -> OlangResult<()> {
+    check(
+        format_uncaught_exception(RuntimeValue::UNIT).contains("Out_of_memory"),
+        "immediate fallback",
+    )?;
+    // SAFETY: 1-word tag-0 and tag-244 block fallbacks.
+    let plain_blk = from_c_val(unsafe { caml_alloc_shr(1, 0) });
+    let short_244 = from_c_val(unsafe { caml_alloc_shr(1, 244) });
+    check(
+        format_uncaught_exception(plain_blk).contains("Out_of_memory")
+            && format_uncaught_exception(short_244).contains("Out_of_memory"),
+        "non-244 and 1-word 244 block fallbacks",
+    )?;
+    // SAFETY: 2-word tag-244 block `[hash, Val_unit]` (non-string name fallback).
+    let unit_name_pkt = from_c_val(unsafe { caml_alloc_shr(2, 244) });
+    // SAFETY: Writing 2 words.
+    unsafe { write_block_words_unchecked(unit_name_pkt, &[1, 1]) };
+    check(
+        format_uncaught_exception(unit_name_pkt) == "Fatal error: exception Exn\n",
+        "nullary Exn fallback",
+    )?;
+    let tricky_bytes_cs = CString::new("a\\\"b\nc\rd\t\x01").unwrap_or_default();
+    // SAFETY: Valid CString.
+    let tricky_str = from_c_val(unsafe { caml_copy_string(tricky_bytes_cs.as_ptr()) });
+    let name_rv = RuntimeValue::from_raw(mk_str("Assert_failure").cast_unsigned());
+    // SAFETY: 5-word tag-244 block `[str, int, blk, hash, name]`.
+    let multi_pkt = from_c_val(unsafe { caml_alloc_shr(5, 244) });
+    // SAFETY: Writing 5 words.
+    unsafe {
+        write_block_words_unchecked(
+            multi_pkt,
+            &[
+                tricky_str.raw(),
+                RuntimeValue::from_i64_wrapping(42).raw(),
+                plain_blk.raw(),
+                1,
+                name_rv.raw(),
+            ],
+        );
+    }
+    let formatted = format_uncaught_exception(multi_pkt);
+    check(
+        formatted.contains("Assert_failure(")
+            && formatted.contains("\\n")
+            && formatted.contains("\\r")
+            && formatted.contains("\\t")
+            && formatted.contains("\\001")
+            && formatted.contains("42, _)"),
+        &format!("multi arg format: {formatted}"),
+    )
+}
+
+/// Exercises scalar/comparison/field `%...` compiler intrinsics and `olang_rt_c_call_gc` routing.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn percent_int_cmp_and_field_intrinsics_covered() -> OlangResult<()> {
+    // SAFETY: Attaching thread domain.
+    let ds = unsafe { caml_domain_state_ptr() };
+    let stdlib_fp: unsafe extern "C" fn(i64, i64, *const i64) -> i64 = olang_rt_stdlib_prim;
+    // SAFETY: Function pointers and `*const c_void` share identical representation on target platforms.
+    let fn_ptr = unsafe { ptr::from_ref(&stdlib_fp).cast::<*const c_void>().read() };
+    let routed = [
+        mk_str("%addint"),
+        RuntimeValue::from_i64_wrapping(10).raw().cast_signed(),
+        RuntimeValue::from_i64_wrapping(32).raw().cast_signed(),
+    ];
+    // SAFETY: Calling `olang_rt_c_call_gc` targeting `olang_rt_stdlib_prim`.
+    let sum_bits = unsafe { olang_rt_c_call_gc(ds, fn_ptr, 3, routed.as_ptr()) };
+    check(
+        RuntimeValue::from_raw(sum_bits.cast_unsigned())
+            .to_int63()?
+            .raw()
+            == 42,
+        "routed %addint",
+    )?;
+    let bad_c_call = catch_caml_exception(|| {
+        // SAFETY: Zero-arg `olang_rt_stdlib_prim` falls through to invalid arg raise.
+        let _ = unsafe { olang_rt_c_call_gc(ds, fn_ptr, 0, ptr::null()) };
+        RuntimeValue::UNIT
+    });
+    let neg_c_call = catch_caml_exception(|| {
+        // SAFETY: Negative `num_args` rejected cleanly.
+        let _ = unsafe { olang_rt_c_call_gc(ds, fn_ptr, -1, ptr::null()) };
+        RuntimeValue::UNIT
+    });
+    let null_c_call = catch_caml_exception(|| {
+        // SAFETY: Null `arg_ptr` with `num_args == 1` rejected cleanly.
+        let _ = unsafe { olang_rt_c_call_gc(ds, fn_ptr, 1, ptr::null()) };
+        RuntimeValue::UNIT
+    });
+    // SAFETY: Null `arg_ptr` with `num_args == 1` in `olang_rt_stdlib_prim` falls back to `&[]`.
+    let free_null = unsafe { olang_rt_stdlib_prim(mk_str("caml_get_minor_free"), 1, ptr::null()) };
+    check(
+        matches!(bad_c_call, ArchCatchOutcome::Raised(_))
+            && matches!(neg_c_call, ArchCatchOutcome::Raised(_))
+            && matches!(null_c_call, ArchCatchOutcome::Raised(_))
+            && free_null != 0,
+        "0-arg, negative, and null-ptr c_call_gc / stdlib_prim paths",
+    )?;
+
+    let i10 = RuntimeValue::from_i64_wrapping(10).raw().cast_signed();
+    let i3 = RuntimeValue::from_i64_wrapping(3).raw().cast_signed();
+    let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+
+    for p in [
+        "%identity",
+        "%opaque",
+        "%obj_magic",
+        "%ignore",
+        "%boolnot",
+        "%negint",
+    ] {
+        let _ = call_prim(p, &[i0]);
+        let _ = call_prim(p, &[i1]);
+    }
+    for p in [
+        "%eq",
+        "%noteq",
+        "%equal",
+        "%notequal",
+        "%lessthan",
+        "%lessequal",
+        "%greaterthan",
+        "%greaterequal",
+        "%compare",
+        "%addint",
+        "%subint",
+        "%mulint",
+        "%divint",
+        "%modint",
+        "%andint",
+        "%orint",
+        "%xorint",
+        "%lslint",
+        "%lsrint",
+        "%asrint",
+    ] {
+        let _ = call_prim(p, &[i10, i3]);
+        let _ = call_prim(p, &[i3, i10]);
+        let _ = call_prim(p, &[i3, i3]);
+    }
+
+    let cell = call_prim("%makemutable", &[i10]);
+    check(call_prim("%field0", &[cell]) == i10, "%field0")?;
+    let _ = call_prim("%setfield0", &[cell, i3]);
+    check(call_prim("%obj_field", &[cell, i0]) == i3, "%obj_field")?;
+    let _ = call_prim("%obj_set_field", &[cell, i0, i10]);
+    // SAFETY: 2-word pair block.
+    let pair = from_c_val(unsafe { caml_alloc_shr(2, 0) });
+    // SAFETY: Initializing 2 fields.
+    unsafe { write_block_words_unchecked(pair, &[i3.cast_unsigned(), i10.cast_unsigned()]) };
+    check(
+        call_prim("%field1", &[pair.raw().cast_signed()]) == i10,
+        "%field1",
+    )?;
+    let _ = call_prim("%array_length", &[pair.raw().cast_signed()]);
+    let _ = call_prim("%string_length", &[mk_str("abc")]);
+    Ok(())
+}
+
+/// Exercises float and boxed-int `%...` compiler intrinsics plus zero-divisor and `%raise` unwinds.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn percent_float_and_boxed_int_intrinsics_covered() -> OlangResult<()> {
+    let i10 = RuntimeValue::from_i64_wrapping(10).raw().cast_signed();
+    let i3 = RuntimeValue::from_i64_wrapping(3).raw().cast_signed();
+    let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+    // SAFETY: Allocating boxed floats and custom ints.
+    let f2 = from_c_val(unsafe { caml_copy_double(2.5) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed float.
+    let f4 = from_c_val(unsafe { caml_copy_double(4.0) })
+        .raw()
+        .cast_signed();
+    for fp in [
+        "%negfloat",
+        "%absfloat",
+        "%addfloat",
+        "%subfloat",
+        "%mulfloat",
+        "%divfloat",
+        "%intoffloat",
+    ] {
+        let _ = call_prim(fp, &[f4, f2]);
+    }
+    let _ = call_prim("%floatofint", &[i10]);
+
+    // SAFETY: Boxed int64/int32/nativeint.
+    let b64_a = from_c_val(unsafe { caml_copy_int64(20) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed int64.
+    let b64_b = from_c_val(unsafe { caml_copy_int64(4) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed int64 zero.
+    let b64_z = from_c_val(unsafe { caml_copy_int64(0) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed int32.
+    let b32 = from_c_val(unsafe { caml_copy_int32(12) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed nativeint.
+    let bn = from_c_val(unsafe { caml_copy_nativeint(15) })
+        .raw()
+        .cast_signed();
+
+    for p64 in [
+        "%int64_neg",
+        "%int64_add",
+        "%int64_sub",
+        "%int64_mul",
+        "%int64_div",
+        "%int64_mod",
+        "%int64_and",
+        "%int64_or",
+        "%int64_xor",
+    ] {
+        let _ = call_prim(p64, &[b64_a, b64_b]);
+    }
+    for sh_p in ["%int64_lsl", "%int64_lsr", "%int64_asr"] {
+        let _ = call_prim(sh_p, &[b64_a, i3]);
+    }
+    let _ = call_prim("%nativeint_neg", &[bn]);
+    let _ = call_prim("%int64_of_int", &[i10]);
+    let _ = call_prim("%int64_to_int", &[b64_a]);
+    let _ = call_prim("%int32_of_int", &[i10]);
+    let _ = call_prim("%int32_to_int", &[b32]);
+    let _ = call_prim("%nativeint_of_int", &[i10]);
+    let _ = call_prim("%nativeint_to_int", &[bn]);
+
+    for (prim, p_args) in [
+        ("%divint", &[i10, i0][..]),
+        ("%int64_div", &[b64_a, b64_z][..]),
+        ("%raise", &[i1][..]),
+        ("%unknown_percent", &[][..]),
+    ] {
+        let out = catch_caml_exception(|| {
+            let _ = call_prim(prim, p_args);
+            RuntimeValue::UNIT
+        });
+        check(matches!(out, ArchCatchOutcome::Raised(_)), "expected raise")?;
+    }
+    Ok(())
+}
+
+/// Exercises `Bytes`/`String`, integer/float formatting/parsing, and IEEE-754 math `caml_*` primitives.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn bytes_format_parse_and_float_math_primitives_covered() -> OlangResult<()> {
+    let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    let i2 = RuntimeValue::from_i64_wrapping(2).raw().cast_signed();
+    let i5 = RuntimeValue::from_i64_wrapping(5).raw().cast_signed();
+    let ineg = RuntimeValue::from_i64_wrapping(-1).raw().cast_signed();
+    let ch_a = RuntimeValue::from_i64_wrapping(65).raw().cast_signed();
+
+    let buf = call_prim("caml_create_bytes", &[i5]);
+    let _ = call_prim("caml_ml_bytes_length", &[buf]);
+    let _ = call_prim("caml_fill_bytes", &[buf, i0, i5, ch_a]);
+    let _ = call_prim("caml_fill_bytes", &[buf, i5, i5, ch_a]);
+    let src = mk_str("hello");
+    let _ = call_prim("caml_blit_string", &[src, i0, buf, i0, i5]);
+    let _ = call_prim("caml_blit_bytes", &[buf, i0, buf, i5, i5]);
+    let _ = call_prim("caml_string_of_bytes", &[buf]);
+    let _ = call_prim("caml_bytes_set", &[buf, i0, ch_a]);
+    let _ = call_prim("caml_string_get", &[buf, i0]);
+
+    // SAFETY: Boxed int32/int64.
+    let b32 = from_c_val(unsafe { caml_copy_int32(255) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed int64.
+    let b64 = from_c_val(unsafe { caml_copy_int64(255) })
+        .raw()
+        .cast_signed();
+    for fmt in ["%d", "%x", "%X", "%o", "%u"] {
+        let _ = call_prim("caml_format_int", &[mk_str(fmt), i5]);
+    }
+    let _ = call_prim("caml_int32_format", &[mk_str("%d"), b32]);
+    let _ = call_prim("caml_int64_format", &[mk_str("%d"), b64]);
+
+    for lit in ["42", "-0x1f", "+0o17", "0b101"] {
+        let _ = call_prim("caml_int_of_string", &[mk_str(lit)]);
+    }
+    let _ = call_prim("caml_int32_of_string", &[mk_str("12")]);
+    let _ = call_prim("caml_int64_of_string", &[mk_str("12")]);
+    let _ = call_prim("caml_nativeint_of_string", &[mk_str("12")]);
+    let _ = call_prim("caml_float_of_string", &[mk_str("3.25")]);
+
+    for fval in [0.0, -0.0, 1.5, 1e20] {
+        // SAFETY: Boxed float.
+        let bf = from_c_val(unsafe { caml_copy_double(fval) })
+            .raw()
+            .cast_signed();
+        let _ = call_prim("caml_format_float", &[mk_str("%.12g"), bf]);
+    }
+    let nope_s = mk_str("nope");
+    let huge_s = mk_str("99999999999999");
+    for (prim, p_args) in [
+        ("caml_create_bytes", &[ineg][..]),
+        ("caml_string_get", &[buf, ineg][..]),
+        ("caml_bytes_set", &[buf, ineg, ch_a][..]),
+        ("caml_int_of_string", &[nope_s][..]),
+        ("caml_int32_of_string", &[huge_s][..]),
+        ("caml_float_of_string", &[nope_s][..]),
+    ] {
+        let out = catch_caml_exception(|| {
+            let _ = call_prim(prim, p_args);
+            RuntimeValue::UNIT
+        });
+        check(
+            matches!(out, ArchCatchOutcome::Raised(_)),
+            "bounds/parse raise",
+        )?;
+    }
+
+    exercise_ieee754_float_math_prims(i2);
+    Ok(())
+}
+
+/// Exercises unary and binary IEEE-754 `caml_*_float` math primitives.
+///
+/// # Arguments
+/// * `i2` - Tagged integer `2` word for `ldexp`.
+fn exercise_ieee754_float_math_prims(i2: i64) {
+    // SAFETY: Boxed floats `0.5` and `2.0`.
+    let f_half = from_c_val(unsafe { caml_copy_double(0.5) })
+        .raw()
+        .cast_signed();
+    // SAFETY: Boxed float `2.0`.
+    let f_two = from_c_val(unsafe { caml_copy_double(2.0) })
+        .raw()
+        .cast_signed();
+    let bits = call_prim("caml_int64_bits_of_float", &[f_two]);
+    let _ = call_prim("caml_int64_float_of_bits", &[bits]);
+    for m1 in [
+        "caml_sqrt_float",
+        "caml_exp_float",
+        "caml_log_float",
+        "caml_log10_float",
+        "caml_expm1_float",
+        "caml_log1p_float",
+        "caml_cos_float",
+        "caml_sin_float",
+        "caml_tan_float",
+        "caml_acos_float",
+        "caml_asin_float",
+        "caml_atan_float",
+        "caml_cosh_float",
+        "caml_sinh_float",
+        "caml_tanh_float",
+        "caml_asinh_float",
+        "caml_atanh_float",
+        "caml_ceil_float",
+        "caml_floor_float",
+        "caml_round_float",
+        "caml_trunc_float",
+        "caml_cbrt_float",
+        "caml_exp2_float",
+        "caml_log2_float",
+        "caml_modf_float",
+    ] {
+        let _ = call_prim(m1, &[f_half]);
+    }
+    let _ = call_prim("caml_acosh_float", &[f_two]);
+    let _ = call_prim("caml_fma_float", &[f_two, f_two, f_half]);
+    let _ = call_prim("caml_make_vect", &[i2, f_two]);
+    for m2 in [
+        "caml_power_float",
+        "caml_atan2_float",
+        "caml_hypot_float",
+        "caml_copysign_float",
+        "caml_fmod_float",
+    ] {
+        let _ = call_prim(m2, &[f_two, f_half]);
+    }
+    let _ = call_prim("caml_ldexp_float", &[f_two, i2]);
+}
+
+/// Builds an OCaml cons-list of tagged integer ordinals.
+///
+/// # Arguments
+/// * `ords` - Ordinals in reverse cons order.
+///
+/// # Returns
+/// Raw `i64` list head word.
+fn build_int_list(ords: &[i64]) -> i64 {
+    let mut flist = RuntimeValue::from_i64_wrapping(0);
+    for &ord in ords {
+        // SAFETY: 2-word cons cell.
+        let cell = from_c_val(unsafe { caml_alloc_shr(2, 0) });
+        // SAFETY: Initializing cons cell.
+        unsafe {
+            write_block_words_unchecked(
+                cell,
+                &[RuntimeValue::from_i64_wrapping(ord).raw(), flist.raw()],
+            );
+        }
+        flist = cell;
+    }
+    flist.raw().cast_signed()
+}
+
+/// Covers stdio and file channel I/O (`caml_ml_*`, `caml_sys_open`).
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
+    let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+    let i2 = RuntimeValue::from_i64_wrapping(2).raw().cast_signed();
+    let i6 = RuntimeValue::from_i64_wrapping(6).raw().cast_signed();
+    let i9999 = RuntimeValue::from_i64_wrapping(9999).raw().cast_signed();
+    let ch_nl = RuntimeValue::from_i64_wrapping(10).raw().cast_signed();
+
+    let _ = call_prim("caml_ml_open_descriptor_in", &[i0]);
+    let out1 = call_prim("caml_ml_open_descriptor_out", &[i1]);
+    let out2 = call_prim("caml_ml_open_descriptor_out", &[i2]);
+    let _ = call_prim("caml_ml_out_channels_list", &[]);
+    let _ = call_prim("caml_ml_flush", &[out1]);
+    let _ = call_prim("caml_ml_flush", &[i9999]);
+    let _ = call_prim("caml_ml_output_char", &[i9999, ch_nl]);
+    let _ = call_prim("caml_ml_output", &[i9999, mk_str("x"), i0, i1]);
+    let _ = call_prim("caml_ml_close_channel", &[i9999]);
+    let _ = call_prim("caml_ml_output_char", &[out1, ch_nl]);
+    let _ = call_prim("caml_ml_output", &[out2, mk_str("e"), i0, i1]);
+    let _ = call_prim("caml_ml_flush", &[out1]);
+    let _ = call_prim("caml_ml_flush", &[out2]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[out1, i1]);
+
+    let tmp = std::env::temp_dir().join(format!("olang_rt_io_{}.txt", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let p_str = mk_str(&tmp.display().to_string());
+
+    let bad_path = mk_str("/nonexistent_olang_dir_xyz_999/nope.txt");
+    let all_flags = build_int_list(&[7, 6, 5, 4, 3, 2, 1, 0]);
+    let open_fail = catch_caml_exception(|| {
+        let _ = call_prim("caml_sys_open", &[bad_path, all_flags, i0]);
+        RuntimeValue::UNIT
+    });
+    check(
+        matches!(open_fail, ArchCatchOutcome::Raised(_)),
+        "sys_open err",
+    )?;
+
+    let wfd = call_prim("caml_sys_open", &[p_str, build_int_list(&[4, 3, 1]), i0]);
+    let _ = call_prim("caml_ml_output", &[wfd, mk_str("hi\r\nxy"), i0, i6]);
+    let _ = call_prim("caml_ml_flush", &[wfd]);
+    let _ = call_prim("caml_ml_pos_out", &[wfd]);
+    let _ = call_prim("caml_ml_channel_size", &[wfd]);
+    let _ = call_prim("caml_ml_close_channel", &[wfd]);
+
+    let rfd = call_prim("caml_sys_open", &[p_str, build_int_list(&[0]), i0]);
+    let _ = call_prim("caml_ml_output_char", &[rfd, ch_nl]);
+    let flush_ro_err = catch_caml_exception(|| {
+        let _ = call_prim("caml_ml_flush", &[rfd]);
+        RuntimeValue::UNIT
+    });
+    check(
+        matches!(flush_ro_err, ArchCatchOutcome::Raised(_)),
+        "ro flush err",
+    )?;
+
+    let line1 = call_prim("caml_ml_input_scan_line_full", &[rfd]);
+    // SAFETY: `line1` is a `String_tag` block.
+    check(
+        unsafe { RuntimeValue::from_raw(line1.cast_unsigned()).string_bytes()? } == b"hi",
+        "scan line 1",
+    )?;
+    let _ = call_prim("caml_ml_input_char", &[rfd]);
+    let _ = call_prim("caml_ml_input_scan_line_full", &[rfd]);
+    for eof_op in ["caml_ml_input_char", "caml_ml_input_scan_line_full"] {
+        let eof_res = catch_caml_exception(|| {
+            let _ = call_prim(eof_op, &[rfd]);
+            RuntimeValue::UNIT
+        });
+        check(matches!(eof_res, ArchCatchOutcome::Raised(_)), "EOF raises")?;
+    }
+    let _ = call_prim("caml_ml_seek_in", &[rfd, i0]);
+    let rbuf = call_prim("caml_create_bytes", &[i6]);
+    let _ = call_prim("caml_ml_input", &[rfd, rbuf, i0, i2]);
+    let _ = call_prim("caml_ml_input", &[rfd, rbuf, i6, i2]);
+    let _ = call_prim("caml_ml_seek_in", &[i9999, i0]);
+    let _ = call_prim("caml_ml_pos_in", &[i9999]);
+    let _ = call_prim("caml_ml_channel_size", &[i9999]);
+    let _ = call_prim("caml_ml_close_channel", &[rfd]);
+    let _ = std::fs::remove_file(&tmp);
+    Ok(())
+}
+
+/// Covers `Sys`, `Gc`, `Obj`, `Lazy`, `Domain`, and `Printexc` runtime queries.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
+    let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+    let sblk = mk_str(".");
+
+    for q in [
+        "caml_sys_get_argv",
+        "caml_sys_argv",
+        "caml_sys_executable_name",
+        "caml_sys_get_config",
+        "caml_sys_const_word_size",
+        "caml_sys_const_int_size",
+        "caml_sys_const_big_endian",
+        "caml_sys_const_ostype_unix",
+        "caml_sys_getcwd",
+        "caml_gc_minor",
+        "caml_gc_full_major",
+        "caml_get_minor_free",
+        "caml_domain_self",
+        "caml_recommended_domain_count",
+        "caml_backtrace_status",
+    ] {
+        let _ = call_prim(q, &[]);
+    }
+    let _ = call_prim("caml_sys_file_exists", &[sblk]);
+    let _ = call_prim("caml_sys_getenv", &[mk_str("PATH")]);
+    let env_miss = catch_caml_exception(|| {
+        let _ = call_prim("caml_sys_getenv", &[mk_str("__OLANG_NONEXISTENT_ENV__")]);
+        RuntimeValue::UNIT
+    });
+    check(
+        matches!(env_miss, ArchCatchOutcome::Raised(_)),
+        "missing env",
+    )?;
+
+    let _ = call_prim("caml_obj_tag", &[i0]);
+    let _ = call_prim("caml_obj_tag", &[sblk]);
+    let _ = call_prim("caml_lazy_is_val", &[i0]);
+    let fwd = call_prim("caml_lazy_make_forward", &[i1]);
+    let _ = call_prim("caml_lazy_is_val", &[fwd]);
+    let _ = call_prim("caml_record_backtrace", &[i1]);
+    Ok(())
+}

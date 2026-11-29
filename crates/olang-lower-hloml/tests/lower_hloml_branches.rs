@@ -107,6 +107,7 @@ fn scalar_parsers_helpers_and_type_lowering_branches() -> OlangResult<()> {
     check(
         sanitize_symbol("abc_1") == "abc_1"
             && sanitize_symbol("a-b.c") == "a_b_c"
+            && sanitize_symbol("p/q^") == "p_q_x5e_"
             && sanitize_symbol("") == "u"
             && compute_tag_hash_i64("") == 0
             && compute_tag_hash_i64("Tag") > 0,
@@ -185,6 +186,7 @@ fn check_descriptor_traits() -> OlangResult<()> {
     )?;
     let cd = CtorDesc {
         runtime_tag: 0,
+        arity: 1,
         unboxed: UnboxedFlag::Boxed,
         flavor: f1,
         inline_fields: vec![String::from("a")],
@@ -193,6 +195,7 @@ fn check_descriptor_traits() -> OlangResult<()> {
         slot_index: 0,
         atomic: AtomicFieldFlag::Standard,
         unboxed: UnboxedFlag::Boxed,
+        has_mutable_field: false,
         all_fields: vec![String::from("a")],
     };
     let ed = ExternalDesc {
@@ -200,6 +203,7 @@ fn check_descriptor_traits() -> OlangResult<()> {
         noalloc: AttrFlag::Enabled,
         arity: 1,
         ret_ty: MlirType::Hloml(HlomlType::Val),
+        abi_sig: None,
     };
     let ssa = SsaVal {
         id: 0,
@@ -212,6 +216,9 @@ fn check_descriptor_traits() -> OlangResult<()> {
     };
     let cld = ClassDesc {
         ctor_val: ssa,
+        self_pat: None,
+        params: Vec::new(),
+        inherited_bindings: Vec::new(),
         ivar_inits: Vec::new(),
         methods: Vec::new(),
         initializers: Vec::new(),

@@ -2,11 +2,12 @@
 //! Integration tests achieving 100% function, line, region, and branch coverage for `olang-fuzz-gen`.
 
 use std::num::NonZeroUsize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_fuzz_gen::{
-    DeterministicRng, SynthContext, SynthProgram, SynthStep, run_fuzz_batch, shrink_failing_program,
+    DeterministicRng, SynthContext, SynthProgram, SynthStep, normalize_batch_toolchain,
+    run_fuzz_batch, shrink_failing_program,
 };
 use olang_oracle::{OracleToolchain, run_diff_oracle};
 use olang_ports::{
@@ -285,7 +286,130 @@ fn run_fuzz_batch_covers_faults_and_mocked_success() -> OlangResult<()> {
         &vfs,
         &runner,
     )?;
-    check(count == 1, "mocked fuzz batch succeeded")
+    check(count == 1, "mocked fuzz batch succeeded")?;
+
+    assert_toolchain_normalization_and_retries(&dummy_tc, &fuzz_ok_dir)
+}
+
+/// Covers [`normalize_batch_toolchain`], seed-0 `ProcessTimeout` retry, and worker error propagation.
+///
+/// # Arguments
+/// * `dummy_tc` - Base [`OracleToolchain`] fixture.
+/// * `fuzz_ok_dir` - Validated [`SandboxDirPath`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn assert_toolchain_normalization_and_retries(
+    dummy_tc: &OracleToolchain,
+    fuzz_ok_dir: &SandboxDirPath,
+) -> OlangResult<()> {
+    let tfs = InMemoryFs::new();
+    let cwd = Path::new("/repo");
+    let sib = Path::new("/shared/debug");
+
+    let none_tc = normalize_batch_toolchain(dummy_tc, cwd, Some(sib), &tfs);
+    check(none_tc.olang_bin.is_none(), "none olang_bin preserved")?;
+
+    let abs_tc = OracleToolchain {
+        olang_bin: Some(PathBuf::from("/abs/olang")),
+        ..dummy_tc.clone()
+    };
+    check(
+        normalize_batch_toolchain(&abs_tc, cwd, Some(sib), &tfs).olang_bin
+            == Some(PathBuf::from("/abs/olang")),
+        "absolute olang_bin preserved",
+    )?;
+
+    let rel_tc = OracleToolchain {
+        olang_bin: Some(PathBuf::from("target/debug/olang")),
+        ..dummy_tc.clone()
+    };
+    check(
+        normalize_batch_toolchain(&rel_tc, cwd, None, &tfs).olang_bin
+            == Some(PathBuf::from("/repo/target/debug/olang")),
+        "relative olang_bin without sibling_dir",
+    )?;
+    check(
+        normalize_batch_toolchain(&rel_tc, cwd, Some(sib), &tfs).olang_bin
+            == Some(PathBuf::from("/repo/target/debug/olang")),
+        "relative olang_bin missing sibling binary",
+    )?;
+
+    let empty_rel_tc = OracleToolchain {
+        olang_bin: Some(PathBuf::new()),
+        ..dummy_tc.clone()
+    };
+    check(
+        normalize_batch_toolchain(&empty_rel_tc, cwd, Some(sib), &tfs).olang_bin
+            == Some(PathBuf::from("/repo")),
+        "empty relative path without file_name",
+    )?;
+
+    tfs.write_bytes(Path::new("/shared/debug/olang"), b"bin")?;
+    check(
+        normalize_batch_toolchain(&rel_tc, cwd, Some(sib), &tfs).olang_bin
+            == Some(PathBuf::from("/shared/debug/olang")),
+        "relative olang_bin falls back to sibling Cargo target dir",
+    )?;
+
+    tfs.write_bytes(Path::new("/repo/target/debug/olang"), b"bin")?;
+    check(
+        normalize_batch_toolchain(&rel_tc, cwd, Some(sib), &tfs).olang_bin
+            == Some(PathBuf::from("/repo/target/debug/olang")),
+        "relative olang_bin prefers cwd-anchored path when present",
+    )?;
+
+    let runner = RecordedProcessRunner::new();
+    runner.push_response(Err(OlangError::ProcessTimeout {
+        binary: PathBuf::from("/bin/ocamlc.opt"),
+        elapsed_ms: 30_000,
+        limit_ms: 30_000,
+    }));
+    runner.push_response(Err(OlangError::ProcessTimeout {
+        binary: PathBuf::from("/bin/ocamlc.opt"),
+        elapsed_ms: 30_000,
+        limit_ms: 30_000,
+    }));
+    check(
+        run_fuzz_batch(
+            DeterministicSeed::new(88),
+            1,
+            fuzz_ok_dir,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            dummy_tc,
+            &tfs,
+            &runner,
+        )
+        .is_err(),
+        "double timeout on seed 0 fails",
+    )?;
+
+    runner.push_response(Err(OlangError::ProcessTimeout {
+        binary: PathBuf::from("/bin/ocamlc.opt"),
+        elapsed_ms: 30_000,
+        limit_ms: 30_000,
+    }));
+    for _ in 0..4 {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: vec![b'7', 0x0A],
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+    }
+    check(
+        run_fuzz_batch(
+            DeterministicSeed::new(89),
+            2,
+            fuzz_ok_dir,
+            OracleRunMode::CalibrateBytecodeVsNative,
+            dummy_tc,
+            &tfs,
+            &runner,
+        )
+        .is_err(),
+        "seed 0 timeout retry succeeds then worker seed 1 error propagates",
+    )
 }
 
 /// Exercises [`run_fuzz_batch`] end-to-end against installed OCaml 5.x `ocamlc.opt` and `ocamlopt.opt`.

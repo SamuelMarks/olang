@@ -24,7 +24,8 @@ use olang_types::{
 use crate::{
     LowerCtx, compute_tag_hash_i64, lower_expr,
     module_object_lower::{
-        ActiveObjectSelf, ClassDesc, ModValDesc, bind_unpacked_module, lower_mod_expr,
+        ActiveObjectSelf, ClassDesc, ModValDesc, bind_unpacked_module_with_slots,
+        extract_mod_type_slot_names,
     },
     pattern_compile::{
         ScrutineeSpec, bind_irrefutable_pattern, bind_pattern_with_sem_ty, collect_pattern_vars,
@@ -55,6 +56,10 @@ pub struct SavedScope {
     classes: BTreeMap<String, ClassDesc>,
     /// Saved outer `active_self`.
     active_self: Option<ActiveObjectSelf>,
+    /// Saved outer `rec_peers`.
+    rec_peers: BTreeMap<String, crate::DirectRecPeer>,
+    /// Saved outer `dynamic_scope_depth`.
+    dynamic_scope_depth: u32,
     /// Ordered `(capture_name, outer_ssa_val)` pairs passed to `make_closure`.
     pub captures: Vec<(String, SsaVal)>,
 }
@@ -93,6 +98,8 @@ impl SavedScope {
             mods: ctx.mod_env.clone(),
             classes: ctx.classes.clone(),
             active_self: ctx.active_self.clone(),
+            rec_peers: ctx.rec_peers.clone(),
+            dynamic_scope_depth: ctx.dynamic_scope_depth,
             captures,
         }
     }
@@ -146,6 +153,8 @@ impl SavedScope {
             }),
             (None, _) | (Some(_), None) => None,
         };
+        ctx.rec_peers.clear();
+        ctx.dynamic_scope_depth = self.dynamic_scope_depth.saturating_add(1);
     }
 
     /// Restores `ctx` environments back to the enclosing function's state.
@@ -157,6 +166,8 @@ impl SavedScope {
         ctx.mod_env = self.mods;
         ctx.classes = self.classes;
         ctx.active_self = self.active_self;
+        ctx.rec_peers = self.rec_peers;
+        ctx.dynamic_scope_depth = self.dynamic_scope_depth;
     }
 }
 
@@ -244,12 +255,12 @@ fn scan_expr_free_vars(
         }
         Expr::Constant(_)
         | Expr::ImmediateObject(_)
-        | Expr::PackModule { .. }
         | Expr::PolyVariant { arg: None, .. }
         | Expr::Extension {
             payload: AttrPayload::Empty | AttrPayload::Type(_),
             ..
         } => Ok(()),
+        Expr::PackModule { expr, .. } => scan_mod_expr_free_vars(ast, *expr, bound, free),
         Expr::Let {
             rec_flag,
             bindings,
@@ -479,12 +490,55 @@ fn scan_local_item_free_vars(
     free: &mut BTreeSet<String>,
 ) -> OlangResult<()> {
     let mut inner = bound.clone();
-    if let LocalDeclItem::Module(mb) = item
-        && let Some(mname) = &mb.name
-    {
-        let _ = inner.insert(mname.as_str().to_owned());
+    if let LocalDeclItem::Module(mb) = item {
+        scan_mod_expr_free_vars(ast, mb.expr, bound, free)?;
+        if let Some(mname) = &mb.name {
+            let _ = inner.insert(mname.as_str().to_owned());
+        }
     }
     scan_expr_free_vars(ast, body, &mut inner, free)
+}
+
+/// Scans a [`olang_types::compiler::ModExprId`] for free module and value identifiers.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `me_id` - Inspected [`olang_types::compiler::ModExprId`].
+/// * `bound` - Enclosing bound-variable set.
+/// * `free` - Free-variable accumulator.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handles.
+fn scan_mod_expr_free_vars(
+    ast: &AstArena,
+    me_id: olang_types::compiler::ModExprId,
+    bound: &BTreeSet<String>,
+    free: &mut BTreeSet<String>,
+) -> OlangResult<()> {
+    match &ast.get(me_id)?.kind {
+        olang_syntax::ast::ModExpr::Path(mp) => {
+            let r = root_mod_ident(mp);
+            if !bound.contains(&r) {
+                let _ = free.insert(r);
+            }
+        }
+        olang_syntax::ast::ModExpr::Constraint { expr, .. }
+        | olang_syntax::ast::ModExpr::Functor { body: expr, .. } => {
+            scan_mod_expr_free_vars(ast, *expr, bound, free)?;
+        }
+        olang_syntax::ast::ModExpr::Apply { functor, arg } => {
+            scan_mod_expr_free_vars(ast, *functor, bound, free)?;
+            if let Some(a) = arg {
+                scan_mod_expr_free_vars(ast, *a, bound, free)?;
+            }
+        }
+        olang_syntax::ast::ModExpr::Unpack { expr, .. } => {
+            let mut inner = bound.clone();
+            scan_expr_free_vars(ast, *expr, &mut inner, free)?;
+        }
+        olang_syntax::ast::ModExpr::Struct(_) => {}
+    }
+    Ok(())
 }
 
 /// Scans `if cond then then_br [else else_br]` for free variables.
@@ -571,9 +625,22 @@ fn scan_construct_free_vars(
     bound: &mut BTreeSet<String>,
     free: &mut BTreeSet<String>,
 ) -> OlangResult<()> {
-    if let ConstructorHead::Cons(h, t) = ctor {
-        scan_expr_free_vars(ast, *h, bound, free)?;
-        scan_expr_free_vars(ast, *t, bound, free)?;
+    match ctor {
+        ConstructorHead::Cons(h, t) => {
+            scan_expr_free_vars(ast, *h, bound, free)?;
+            scan_expr_free_vars(ast, *t, bound, free)?;
+        }
+        ConstructorHead::Named(q) => {
+            if let Some(mp) = &q.module_path {
+                let r = root_mod_ident(mp);
+                if !bound.contains(&r) {
+                    let _ = free.insert(r);
+                }
+            } else {
+                let _ = free.insert(format!("$exn_stamp${}", q.name.as_str()));
+            }
+        }
+        ConstructorHead::Nil => {}
     }
     if let Some(a) = arg {
         scan_expr_free_vars(ast, a, bound, free)?;
@@ -749,6 +816,102 @@ fn scan_params_free_vars(
     Ok(())
 }
 
+/// Scans a pattern for free module roots (`M.Ctor`, `M.(p)`) and dynamic exception stamps (`$exn_stamp$Ctor`).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `pat_id` - Inspected [`PatId`].
+/// * `bound` - Enclosing bound-variable set.
+/// * `free` - Free-variable accumulator.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handles.
+fn scan_pattern_free_refs(
+    ast: &AstArena,
+    pat_id: PatId,
+    bound: &BTreeSet<String>,
+    free: &mut BTreeSet<String>,
+) -> OlangResult<()> {
+    match &ast.get(pat_id)?.kind {
+        Pattern::Any
+        | Pattern::Var(_)
+        | Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::UnpackModule { .. }
+        | Pattern::PolyVariant { arg: None, .. } => {}
+        Pattern::Alias { pat, .. }
+        | Pattern::PolyVariant { arg: Some(pat), .. }
+        | Pattern::Constraint { pat, .. }
+        | Pattern::Lazy(pat)
+        | Pattern::Exception(pat) => scan_pattern_free_refs(ast, *pat, bound, free)?,
+        Pattern::Tuple { items, .. } => {
+            for (_, sub) in items {
+                scan_pattern_free_refs(ast, *sub, bound, free)?;
+            }
+        }
+        Pattern::Construct { ctor, arg, .. } => {
+            match ctor {
+                ConstructorHead::Cons(hd, tl) => {
+                    scan_pattern_free_refs(ast, *hd, bound, free)?;
+                    scan_pattern_free_refs(ast, *tl, bound, free)?;
+                }
+                ConstructorHead::Named(q) => {
+                    if let Some(mp) = &q.module_path {
+                        let r = root_mod_ident(mp);
+                        if !bound.contains(&r) {
+                            let _ = free.insert(r);
+                        }
+                    } else {
+                        let _ = free.insert(format!("$exn_stamp${}", q.name.as_str()));
+                    }
+                }
+                ConstructorHead::Nil => {}
+            }
+            if let Some(sub) = arg {
+                scan_pattern_free_refs(ast, *sub, bound, free)?;
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for rf in fields {
+                if let Some(mp) = &rf.field.module_path {
+                    let r = root_mod_ident(mp);
+                    if !bound.contains(&r) {
+                        let _ = free.insert(r);
+                    }
+                }
+                if let Some(sub) = rf.pat {
+                    scan_pattern_free_refs(ast, sub, bound, free)?;
+                }
+            }
+        }
+        Pattern::Array { elems, .. } => {
+            for sub in elems {
+                scan_pattern_free_refs(ast, *sub, bound, free)?;
+            }
+        }
+        Pattern::Or {
+            left: lhs,
+            right: rhs,
+        }
+        | Pattern::Effect {
+            eff_pat: lhs,
+            cont_pat: rhs,
+        } => {
+            scan_pattern_free_refs(ast, *lhs, bound, free)?;
+            scan_pattern_free_refs(ast, *rhs, bound, free)?;
+        }
+        Pattern::Open { module_path, pat } => {
+            let r = root_mod_ident(module_path);
+            if !bound.contains(&r) {
+                let _ = free.insert(r);
+            }
+            scan_pattern_free_refs(ast, *pat, bound, free)?;
+        }
+    }
+    Ok(())
+}
+
 /// Scans a slice of [`MatchArm`]s for free variables.
 ///
 /// # Arguments
@@ -766,6 +929,7 @@ fn scan_arms_free_vars(
     free: &mut BTreeSet<String>,
 ) -> OlangResult<()> {
     for arm in arms {
+        scan_pattern_free_refs(ast, arm.pat, bound, free)?;
         let mut inner = bound.clone();
         collect_pattern_vars(ast, arm.pat, &mut inner)?;
         if let Some(g) = arm.guard {
@@ -1028,7 +1192,7 @@ pub fn bind_runtime_func_params(
     for param in params {
         match param {
             FuncParam::NewType(_) => {}
-            FuncParam::Module { name, .. } => {
+            FuncParam::Module { name, sig_ty } => {
                 let mod_fallback = SsaVal {
                     id: 0,
                     ty: MlirType::Hloml(HlomlType::Module),
@@ -1036,7 +1200,8 @@ pub fn bind_runtime_func_params(
                 let m_ssa = entry.get(cursor).copied().unwrap_or(mod_fallback);
                 cursor = cursor.saturating_add(1);
                 if let Some(mname) = name {
-                    bind_unpacked_module(ctx, mname.as_str(), m_ssa);
+                    let slots = extract_mod_type_slot_names(ctx, *sig_ty);
+                    bind_unpacked_module_with_slots(ctx, mname.as_str(), m_ssa, slots);
                 }
             }
             FuncParam::Val {
@@ -1061,7 +1226,8 @@ pub fn bind_runtime_func_params(
 
 /// Unwraps an `?opt:(x = default_expr)` `option` argument (`None` -> `default_expr`, `Some v` -> `v`).
 ///
-/// Synthesized optional wrappers encode `None` with tag `0` and `Some(v)` with tag `1`.
+/// Standard OCaml `option` encodes `None` as constant constructor `0` (`read_tag == 0`) and
+/// `Some(v)` as non-constant constructor `0` (`read_tag == 4096`).
 ///
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
@@ -1194,18 +1360,18 @@ pub fn lower_let_group(
     let mut evaluated = Vec::with_capacity(bindings.len());
     for b in bindings {
         let sem_ty = ctx.typed.expr_types.get(&b.expr).copied();
-        let val = if b.params.is_empty() {
+        let val = if has_runtime_func_params(&b.params) {
+            if let Some(bname) = single_pat_var_name(ctx.ast, b.pat) {
+                ctx.fn_params.insert(bname, extract_param_specs(&b.params));
+            }
+            lower_param_closure(ctx, fb, "let_fn", &b.params, b.expr)?
+        } else {
             if let Some(specs) = inspect_rhs_param_specs(ctx.ast, b.expr)
                 && let Some(bname) = single_pat_var_name(ctx.ast, b.pat)
             {
                 ctx.fn_params.insert(bname, specs);
             }
             lower_expr(ctx, fb, b.expr)?
-        } else {
-            if let Some(bname) = single_pat_var_name(ctx.ast, b.pat) {
-                ctx.fn_params.insert(bname, extract_param_specs(&b.params));
-            }
-            lower_param_closure(ctx, fb, "let_fn", &b.params, b.expr)?
         };
         evaluated.push((b.pat, val, sem_ty, b.span));
     }
@@ -1218,6 +1384,39 @@ pub fn lower_let_group(
     Ok(exported)
 }
 
+/// Checks whether `params` contains at least one runtime (`Val` or `Module`) parameter.
+///
+/// # Arguments
+/// * `params` - Formal [`FuncParam`] slice.
+///
+/// # Returns
+/// `true` when `params` has at least one non-`NewType` parameter.
+fn has_runtime_func_params(params: &[FuncParam]) -> bool {
+    params.iter().any(|p| !matches!(p, FuncParam::NewType(_)))
+}
+
+/// Peels transparent `Constraint`, `Coerce`, and `Attributed` wrappers from a `let` RHS expression.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `expr_id` - Candidate [`ExprId`].
+///
+/// # Returns
+/// Unwrapped inner [`ExprId`].
+fn peel_let_rhs_expr(ast: &AstArena, mut expr_id: ExprId) -> ExprId {
+    while let Ok(node) = ast.get(expr_id) {
+        if let Expr::Constraint { expr, .. }
+        | Expr::Coerce { expr, .. }
+        | Expr::Attributed { expr, .. } = &node.kind
+        {
+            expr_id = *expr;
+        } else {
+            break;
+        }
+    }
+    expr_id
+}
+
 /// Inspects an unparameterized `let f = fun ... -> ...` RHS to record `~lbl`/`?opt` metadata.
 ///
 /// # Arguments
@@ -1227,7 +1426,8 @@ pub fn lower_let_group(
 /// # Returns
 /// Optional [`ClosureParamSpec`] vector.
 fn inspect_rhs_param_specs(ast: &AstArena, expr_id: ExprId) -> Option<Vec<ClosureParamSpec>> {
-    if let Expr::Function(FunctionExpr::Fun { params, .. }) = &ast.get(expr_id).ok()?.kind {
+    let inner = peel_let_rhs_expr(ast, expr_id);
+    if let Expr::Function(FunctionExpr::Fun { params, .. }) = &ast.get(inner).ok()?.kind {
         Some(extract_param_specs(params))
     } else {
         None
@@ -1288,8 +1488,13 @@ fn lower_rec_let_group(
 
     for b in bindings {
         let name = single_pat_var_name(ctx.ast, b.pat).unwrap_or_else(|| String::from("_rec"));
-        if b.params.is_empty() {
-            match &ctx.ast.get(b.expr)?.kind {
+        if has_runtime_func_params(&b.params) {
+            ctx.fn_params
+                .insert(name.clone(), extract_param_specs(&b.params));
+            fn_entries.push((name, b.params.clone(), b.expr));
+        } else {
+            let unwrapped_rhs = peel_let_rhs_expr(ctx.ast, b.expr);
+            match &ctx.ast.get(unwrapped_rhs)?.kind {
                 Expr::Function(FunctionExpr::Fun { params, body, .. }) => {
                     ctx.fn_params
                         .insert(name.clone(), extract_param_specs(params));
@@ -1332,10 +1537,6 @@ fn lower_rec_let_group(
                 | Expr::Extension { .. }
                 | Expr::Attributed { .. } => data_entries.push((name, b.expr)),
             }
-        } else {
-            ctx.fn_params
-                .insert(name.clone(), extract_param_specs(&b.params));
-            fn_entries.push((name, b.params.clone(), b.expr));
         }
     }
 
@@ -1355,6 +1556,21 @@ fn lower_rec_let_group(
         backpatch_cyclic_data_rhs(ctx, fb, ph, dexpr)?;
     }
     Ok(exported)
+}
+
+/// Pre-computed signature metadata for a member of a `let rec` function group.
+#[derive(Clone)]
+struct RecPeerProto {
+    /// Source binding name.
+    name: String,
+    /// Lifted `func.func` symbol name.
+    sym: String,
+    /// Runtime parameter arity (`>= 1`).
+    arity: usize,
+    /// Lifted return [`MlirType`].
+    ret_ty: MlirType,
+    /// Whether all parameters are plain positional (`Nolabel`, no default) eligible for direct `func.call`.
+    direct_eligible: bool,
 }
 
 /// Emits `hloml.make_rec_closures` for a mutually recursive group of `fun` and `function` definitions.
@@ -1389,16 +1605,58 @@ fn emit_rec_function_group(
         scan_arms_free_vars(ctx.ast, arms, &peer_set, &mut shared_free)?;
     }
 
-    let saved = SavedScope::capture(ctx, Some(&shared_free));
-    let outer_caps = saved.outer_capture_vals();
-    let mut lifted_syms = Vec::with_capacity(peer_names.len());
+    let v_ty = MlirType::Hloml(HlomlType::Val);
+    let mut protos = Vec::with_capacity(peer_names.len());
     for (fname, params, body) in fn_entries {
-        let sym = compile_rec_param_member(ctx, &saved, &peer_names, fname, params, *body)?;
-        lifted_syms.push(sym);
+        let sym = ctx.fresh_symbol(&format!("rec_{fname}"));
+        let eff_tys = runtime_param_types(params);
+        let direct_eligible = params.iter().all(|p| {
+            matches!(
+                p,
+                FuncParam::Val {
+                    label: ParamLabel::Nolabel,
+                    default: None,
+                    ..
+                } | FuncParam::NewType(_)
+            )
+        });
+        protos.push(RecPeerProto {
+            name: fname.clone(),
+            sym,
+            arity: eff_tys.len(),
+            ret_ty: ctx.expr_mlir_type(*body),
+            direct_eligible,
+        });
     }
     for (fname, arms) in fn_cases_entries {
-        let sym = compile_rec_cases_member(ctx, &saved, &peer_names, fname, arms)?;
-        lifted_syms.push(sym);
+        let sym = ctx.fresh_symbol(&format!("rec_cases_{fname}"));
+        let ret_ty = arms
+            .iter()
+            .find_map(|a| match a.rhs {
+                MatchRhs::Expr(eid) => Some(ctx.expr_mlir_type(eid)),
+                MatchRhs::RefutationDot => None,
+            })
+            .unwrap_or(v_ty);
+        protos.push(RecPeerProto {
+            name: fname.clone(),
+            sym,
+            arity: 1,
+            ret_ty,
+            direct_eligible: true,
+        });
+    }
+
+    let saved = SavedScope::capture(ctx, Some(&shared_free));
+    let outer_caps = saved.outer_capture_vals();
+    let lifted_syms: Vec<String> = protos.iter().map(|p| p.sym.clone()).collect();
+    for ((_, params, body), proto) in fn_entries.iter().zip(protos.iter()) {
+        compile_rec_param_member(ctx, &saved, &protos, &proto.sym, params, *body)?;
+    }
+    for ((_, arms), proto) in fn_cases_entries
+        .iter()
+        .zip(protos.iter().skip(fn_entries.len()))
+    {
+        compile_rec_cases_member(ctx, &saved, &protos, &proto.sym, proto.ret_ty, arms)?;
     }
     saved.restore(ctx);
 
@@ -1410,55 +1668,78 @@ fn emit_rec_function_group(
     Ok(())
 }
 
+/// Registers mutually recursive [`crate::DirectRecPeer`] entries for the active lifted member body.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `saved` - Shared [`SavedScope`].
+/// * `protos` - Pre-computed [`RecPeerProto`] slice.
+/// * `entry` - Lifted function entry block [`SsaVal`] arguments.
+fn bind_rec_peers_in_member(
+    ctx: &mut LowerCtx<'_>,
+    saved: &SavedScope,
+    protos: &[RecPeerProto],
+    entry: &[SsaVal],
+) {
+    let cursor = saved.captures.len().saturating_add(protos.len());
+    let prefix_args: Vec<SsaVal> = entry.iter().take(cursor).copied().collect();
+    ctx.rec_peers.clear();
+    for (proto, &pv) in protos.iter().zip(entry.iter().skip(saved.captures.len())) {
+        ctx.val_env.insert(proto.name.clone(), pv);
+        if proto.direct_eligible {
+            ctx.rec_peers.insert(
+                proto.name.clone(),
+                crate::DirectRecPeer {
+                    sym: proto.sym.clone(),
+                    prefix_args: prefix_args.clone(),
+                    arity: proto.arity,
+                    ret_ty: proto.ret_ty,
+                },
+            );
+        }
+    }
+}
+
 /// Compiles one parameterized member function of a `make_rec_closures` group.
 ///
 /// # Arguments
 /// * `ctx` - Mutable [`LowerCtx`].
 /// * `saved` - Shared [`SavedScope`].
-/// * `peer_names` - Mutually recursive peer names.
-/// * `fname` - Member name.
+/// * `protos` - Pre-computed [`RecPeerProto`] slice.
+/// * `sym` - Pre-minted function symbol name.
 /// * `params` - Formal [`FuncParam`]s.
 /// * `body_id` - Body [`ExprId`].
-///
-/// # Returns
-/// Lifted symbol name.
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on lowering failure.
 fn compile_rec_param_member(
     ctx: &mut LowerCtx<'_>,
     saved: &SavedScope,
-    peer_names: &[String],
-    fname: &str,
+    protos: &[RecPeerProto],
+    sym: &str,
     params: &[FuncParam],
     body_id: ExprId,
-) -> OlangResult<String> {
+) -> OlangResult<()> {
     let eff_tys = runtime_param_types(params);
     let mut arg_tys: Vec<MlirType> = saved.captures.iter().map(|(_, v)| v.ty).collect();
-    for _ in peer_names {
+    for _ in protos {
         arg_tys.push(MlirType::Hloml(HlomlType::Closure));
     }
     arg_tys.extend_from_slice(&eff_tys);
 
     let ret_ty = ctx.expr_mlir_type(body_id);
-    let sym = ctx.fresh_symbol(&format!("rec_{fname}"));
-    let mut sub_fb = FunctionBuilder::new(&sym, SymbolVisibility::Private, &arg_tys, &[ret_ty]);
+    let mut sub_fb = FunctionBuilder::new(sym, SymbolVisibility::Private, &arg_tys, &[ret_ty]);
     let entry = sub_fb.entry_args().to_vec();
     saved.enter_sub_fn(ctx, &entry);
-    let cursor = saved.captures.len().saturating_add(peer_names.len());
-    for (pname, &pv) in peer_names
-        .iter()
-        .zip(entry.iter().skip(saved.captures.len()))
-    {
-        ctx.val_env.insert(pname.clone(), pv);
-    }
+    let cursor = saved.captures.len().saturating_add(protos.len());
+    bind_rec_peers_in_member(ctx, saved, protos, &entry);
     let body_span = ctx.ast.get(body_id)?.span;
     bind_runtime_func_params(ctx, &mut sub_fb, params, &entry, cursor, body_span)?;
     let out = lower_expr(ctx, &mut sub_fb, body_id)?;
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
     ctx.module_builder.add_function(sub_fb.finish());
-    Ok(sym)
+    Ok(())
 }
 
 /// Compiles one `function | arms` member of a `make_rec_closures` group.
@@ -1466,48 +1747,34 @@ fn compile_rec_param_member(
 /// # Arguments
 /// * `ctx` - Mutable [`LowerCtx`].
 /// * `saved` - Shared [`SavedScope`].
-/// * `peer_names` - Mutually recursive peer names.
-/// * `fname` - Member name.
+/// * `protos` - Pre-computed [`RecPeerProto`] slice.
+/// * `sym` - Pre-minted function symbol name.
+/// * `ret_ty` - Member return [`MlirType`].
 /// * `arms` - [`MatchArm`] slice.
-///
-/// # Returns
-/// Lifted symbol name.
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on arm lowering failure.
 fn compile_rec_cases_member(
     ctx: &mut LowerCtx<'_>,
     saved: &SavedScope,
-    peer_names: &[String],
-    fname: &str,
+    protos: &[RecPeerProto],
+    sym: &str,
+    ret_ty: MlirType,
     arms: &[MatchArm],
-) -> OlangResult<String> {
+) -> OlangResult<()> {
     let v_ty = MlirType::Hloml(HlomlType::Val);
     let mut arg_tys: Vec<MlirType> = saved.captures.iter().map(|(_, v)| v.ty).collect();
-    for _ in peer_names {
+    for _ in protos {
         arg_tys.push(MlirType::Hloml(HlomlType::Closure));
     }
     arg_tys.push(v_ty);
-    let ret_ty = arms
-        .iter()
-        .find_map(|a| match a.rhs {
-            MatchRhs::Expr(eid) => Some(ctx.expr_mlir_type(eid)),
-            MatchRhs::RefutationDot => None,
-        })
-        .unwrap_or(v_ty);
     let zero_span = SourceSpan::from_ordered(ByteOffset::new(0), 0);
     let span = arms.first().map_or(zero_span, |a| a.span);
 
-    let sym = ctx.fresh_symbol(&format!("rec_cases_{fname}"));
-    let mut sub_fb = FunctionBuilder::new(&sym, SymbolVisibility::Private, &arg_tys, &[ret_ty]);
+    let mut sub_fb = FunctionBuilder::new(sym, SymbolVisibility::Private, &arg_tys, &[ret_ty]);
     let entry = sub_fb.entry_args().to_vec();
     saved.enter_sub_fn(ctx, &entry);
-    for (pname, &pv) in peer_names
-        .iter()
-        .zip(entry.iter().skip(saved.captures.len()))
-    {
-        ctx.val_env.insert(pname.clone(), pv);
-    }
+    bind_rec_peers_in_member(ctx, saved, protos, &entry);
     let scrut = entry.last().copied().unwrap_or(SsaVal { id: 0, ty: v_ty });
     let out = compile_value_arms(
         ctx,
@@ -1523,7 +1790,7 @@ fn compile_rec_cases_member(
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
     ctx.module_builder.add_function(sub_fb.finish());
-    Ok(sym)
+    Ok(())
 }
 
 /// Pre-allocates a dummy heap block matching the shape of a constructive `let rec` data definition.
@@ -1666,7 +1933,32 @@ fn backpatch_cyclic_data_rhs(
     Ok(())
 }
 
-/// Lowers `Expr::Apply` (primitives, object methods, `~lbl`/`?opt` commutation, and 5.5 `(module M)` args).
+/// Evaluates `args` in OCaml right-to-left order while returning them in positional call order.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `args` - Call-site [`CallArg`] slice.
+///
+/// # Returns
+/// Evaluated [`SsaVal`]s ordered `0..args.len()`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on argument lowering failure.
+fn lower_call_args_rtl(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    args: &[CallArg],
+) -> OlangResult<Vec<SsaVal>> {
+    let mut rev_vals = Vec::with_capacity(args.len());
+    for a in args.iter().rev() {
+        rev_vals.push(lower_call_arg_val(ctx, fb, a)?);
+    }
+    rev_vals.reverse();
+    Ok(rev_vals)
+}
+
+/// Lowers `func args...` function, method, labeled/optional, or direct recursive peer applications.
 ///
 /// # Arguments
 /// * `ctx` - Mutable [`LowerCtx`].
@@ -1690,13 +1982,30 @@ pub fn apply_expression(
     if let Some(direct) = try_lower_builtin_call(ctx, fb, func_id, args, expected_ty)? {
         return Ok(direct);
     }
-    let func_kind = ctx.ast.get(func_id)?.kind.clone();
+    let mut unwrapped_func = func_id;
+    while let Expr::Attributed { expr, .. }
+    | Expr::Constraint { expr, .. }
+    | Expr::Coerce { expr, .. } = &ctx.ast.get(unwrapped_func)?.kind
+    {
+        unwrapped_func = *expr;
+    }
+    let func_kind = ctx.ast.get(unwrapped_func)?.kind.clone();
     if let Expr::SendMethod { recv, method_name } = func_kind {
-        let recv_val = lower_expr(ctx, fb, recv)?;
-        let mut arg_vals = Vec::with_capacity(args.len());
-        for a in args {
-            arg_vals.push(lower_call_arg_val(ctx, fb, a)?);
+        let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
+        if let Expr::Ident(q) = &ctx.ast.get(recv)?.kind.clone()
+            && q.module_path.is_none()
+            && let Some(self_ctx) = &ctx.active_self
+        {
+            let recv_name = value_name_str(&q.name);
+            if !ctx.val_env.contains_key(&recv_name) {
+                let super_key = format!("{recv_name}#{}", method_name.as_str());
+                let tag = fb.hloml().const_int(compute_tag_hash_i64(&super_key));
+                return Ok(fb
+                    .hloml()
+                    .send_method(self_ctx.self_obj, tag, &arg_vals, expected_ty));
+            }
         }
+        let recv_val = lower_expr(ctx, fb, recv)?;
         let tag = fb
             .hloml()
             .const_int(compute_tag_hash_i64(method_name.as_str()));
@@ -1708,25 +2017,81 @@ pub fn apply_expression(
         && qid.module_path.is_none()
     {
         let key = value_name_str(&qid.name);
+        if let Some(peer) = ctx.rec_peers.get(&key).cloned()
+            && args.len() == peer.arity
+            && args.iter().all(|a| is_nolabel(&a.label))
+            && ctx.val_env.get(&key).is_some_and(|v| {
+                usize::try_from(v.id).unwrap_or(usize::MAX) < peer.prefix_args.len()
+            })
+        {
+            let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
+            let v_ty = MlirType::Hloml(HlomlType::Val);
+            let mut full_args =
+                Vec::with_capacity(peer.prefix_args.len().saturating_add(arg_vals.len()));
+            full_args.extend_from_slice(&peer.prefix_args);
+            for av in arg_vals {
+                full_args.push(fb.hloml().coerce_to(av, v_ty));
+            }
+            let raw = fb.func_call(&peer.sym, &full_args, peer.ret_ty);
+            return Ok(fb.hloml().coerce_to(raw, expected_ty));
+        }
         if let Some(param_specs) = ctx.fn_params.get(&key).cloned() {
-            let callee_val = lower_expr(ctx, fb, func_id)?;
-            return lower_commuted_application(
-                ctx,
-                fb,
-                callee_val,
-                &param_specs,
-                args,
-                expected_ty,
-            );
+            return lower_commuted_application(ctx, fb, func_id, &param_specs, args, expected_ty);
         }
     }
 
-    let callee_val = lower_expr(ctx, fb, func_id)?;
-    let mut arg_vals = Vec::with_capacity(args.len());
-    for a in args {
-        arg_vals.push(lower_call_arg_val(ctx, fb, a)?);
+    if let Some(sem_specs) = extract_sem_arrow_specs(ctx, func_id) {
+        return lower_commuted_application(ctx, fb, func_id, &sem_specs, args, expected_ty);
     }
+
+    let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
+    let callee_val = lower_expr(ctx, fb, func_id)?;
     Ok(fb.hloml().apply(callee_val, &arg_vals, expected_ty))
+}
+
+/// Extracts [`ClosureParamSpec`]s from `ctx.typed.expr_types[func_id]` when the callee's semantic
+/// arrow signature contains at least one `~lbl` or `?opt` parameter.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `func_id` - Callee expression [`ExprId`].
+///
+/// # Returns
+/// Optional [`ClosureParamSpec`] vector when labeled/optional parameters are present.
+fn extract_sem_arrow_specs(ctx: &LowerCtx<'_>, func_id: ExprId) -> Option<Vec<ClosureParamSpec>> {
+    let mut cur = *ctx.typed.expr_types.get(&func_id)?;
+    let mut specs = Vec::new();
+    let mut has_labeled_or_opt = false;
+    while let Ok(root) = ctx.typed.arena.repr(cur) {
+        match ctx.typed.arena.get(root) {
+            Ok(olang_sema::types::Ty::Arrow {
+                label, codomain, ..
+            }) => {
+                if !matches!(label, ParamLabel::Nolabel) {
+                    has_labeled_or_opt = true;
+                }
+                let has_def = if matches!(label, ParamLabel::Optional(_)) {
+                    AttrFlag::Enabled
+                } else {
+                    AttrFlag::Disabled
+                };
+                specs.push(ClosureParamSpec {
+                    label: label.clone(),
+                    has_default: has_def,
+                });
+                cur = *codomain;
+            }
+            Ok(olang_sema::types::Ty::ModArrow { codomain, .. }) => {
+                specs.push(ClosureParamSpec {
+                    label: ParamLabel::Nolabel,
+                    has_default: AttrFlag::Disabled,
+                });
+                cur = *codomain;
+            }
+            _ => break,
+        }
+    }
+    has_labeled_or_opt.then_some(specs)
 }
 
 /// Lowers a single [`CallArg`] (supporting OCaml 5.5 `(module M)` `PackModule` dictionary arguments).
@@ -1746,8 +2111,14 @@ fn lower_call_arg_val(
     fb: &mut FunctionBuilder,
     arg: &CallArg,
 ) -> OlangResult<SsaVal> {
-    if let Expr::PackModule { expr, .. } = ctx.ast.get(arg.expr)?.kind.clone() {
-        return Ok(lower_mod_expr(ctx, fb, expr)?.ssa);
+    if let Expr::PackModule { expr, sig_ty } = ctx.ast.get(arg.expr)?.kind.clone() {
+        return crate::module_object_lower::lower_pack_module_expr(
+            ctx,
+            fb,
+            arg.expr,
+            expr,
+            sig_ty.as_ref(),
+        );
     }
     lower_expr(ctx, fb, arg.expr)
 }
@@ -1757,7 +2128,7 @@ fn lower_call_arg_val(
 /// # Arguments
 /// * `ctx` - Mutable [`LowerCtx`].
 /// * `fb` - Active [`FunctionBuilder`].
-/// * `callee_val` - Evaluated callee [`SsaVal`].
+/// * `func_id` - Callee [`ExprId`].
 /// * `specs` - Formal [`ClosureParamSpec`] slice.
 /// * `args` - Call-site [`CallArg`] slice.
 /// * `expected_ty` - Expected result [`MlirType`].
@@ -1770,16 +2141,19 @@ fn lower_call_arg_val(
 fn lower_commuted_application(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
-    callee_val: SsaVal,
+    func_id: ExprId,
     specs: &[ClosureParamSpec],
     args: &[CallArg],
     expected_ty: MlirType,
 ) -> OlangResult<SsaVal> {
-    let mut evaluated = Vec::with_capacity(args.len());
+    let vals = lower_call_args_rtl(ctx, fb, args)?;
+    let callee_val = lower_expr(ctx, fb, func_id)?;
+    let evaluated: Vec<(ParamLabel, SsaVal)> = args
+        .iter()
+        .zip(vals)
+        .map(|(a, v)| (a.label.clone(), v))
+        .collect();
     let mut consumed = BTreeSet::new();
-    for a in args {
-        evaluated.push((a.label.clone(), lower_call_arg_val(ctx, fb, a)?));
-    }
 
     let has_unlabeled = args.iter().any(|a| is_nolabel(&a.label));
     let mut ordered_slots: Vec<Option<SsaVal>> = Vec::with_capacity(specs.len());
@@ -1864,9 +2238,9 @@ fn match_call_slot(
                     ParamLabel::Labeled(_) => true,
                     ParamLabel::Nolabel | ParamLabel::Optional(_) => false,
                 };
-                if is_labeled && pspec.has_default == AttrFlag::Enabled {
-                    let one = fb.hloml().const_int(1);
-                    return Some(fb.hloml().construct_adt(one, &[*val]));
+                if is_labeled {
+                    let zero = fb.hloml().const_int(0);
+                    return Some(fb.hloml().construct_adt(zero, &[*val]));
                 }
                 return Some(*val);
             }

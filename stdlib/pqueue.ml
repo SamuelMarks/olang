@@ -266,6 +266,12 @@ let heap_pop_root (higher : 'e -> 'e -> bool) (h : 'e Dynarray.t) : 'e option =
     Some top
   end
 
+(** Strict min-priority comparator adapter ([cmp a b < 0]). *)
+let min_higher (cmp : 'e -> 'e -> int) (a : 'e) (b : 'e) : bool = cmp a b < 0
+
+(** Strict max-priority comparator adapter ([cmp a b > 0]). *)
+let max_higher (cmp : 'e -> 'e -> int) (a : 'e) (b : 'e) : bool = cmp a b > 0
+
 (** Polymorphic minimum priority queue implementation over [E]. *)
 module MakeMinPoly (E : PolyType) = struct
   (** Underlying binary min-heap stored in a {!Dynarray.t}. *)
@@ -273,13 +279,6 @@ module MakeMinPoly (E : PolyType) = struct
 
   (** Element type alias. *)
   type 'a elt = 'a E.t
-
-  (** Strict min-priority predicate ([E.compare a b < 0]).
-      @param a First element.
-      @param b Second element.
-      @return [true] iff [a] strictly precedes [b]. *)
-  let higher (a : 'a elt) (b : 'a elt) : bool =
-    E.compare a b < 0
 
   (** Creates an empty priority queue.
       @return Fresh empty priority queue. *)
@@ -304,7 +303,7 @@ module MakeMinPoly (E : PolyType) = struct
   let add (q : 'a t) (x : 'a elt) : unit =
     let idx = Dynarray.length q in
     Dynarray.add_last q x;
-    heap_sift_up higher q idx
+    heap_sift_up (min_higher E.compare) q idx
 
   (** Inserts all elements yielded by [iter_fn] over [c] into [q].
       @param q Target priority queue.
@@ -332,12 +331,12 @@ module MakeMinPoly (E : PolyType) = struct
       @param q Target priority queue.
       @return Optional removed minimal element. *)
   let pop_min (q : 'a t) : 'a elt option =
-    heap_pop_root higher q
+    heap_pop_root (min_higher E.compare) q
 
   (** Removes a minimal element if non-empty; no-op when empty.
       @param q Target priority queue. *)
   let remove_min (q : 'a t) : unit =
-    ignore (heap_pop_root higher q)
+    ignore (heap_pop_root (min_higher E.compare) q)
 
   (** Removes all elements from [q].
       @param q Target priority queue. *)
@@ -355,7 +354,7 @@ module MakeMinPoly (E : PolyType) = struct
       @return Fresh priority queue. *)
   let of_array (a : 'a elt array) : 'a t =
     let q = Dynarray.of_array a in
-    heapify_in_place higher q;
+    heapify_in_place (min_higher E.compare) q;
     q
 
   (** Builds a priority queue from list [l] in [O(n)] time.
@@ -363,7 +362,7 @@ module MakeMinPoly (E : PolyType) = struct
       @return Fresh priority queue. *)
   let of_list (l : 'a elt list) : 'a t =
     let q = Dynarray.of_list l in
-    heapify_in_place higher q;
+    heapify_in_place (min_higher E.compare) q;
     q
 
   (** Builds a priority queue from [iter_fn] over [c] in [O(n)] heapification time.
@@ -373,7 +372,7 @@ module MakeMinPoly (E : PolyType) = struct
   let of_iter (iter_fn : ('a elt -> unit) -> 'c -> unit) (c : 'c) : 'a t =
     let q = Dynarray.create () in
     Dynarray.append_iter q iter_fn c;
-    heapify_in_place higher q;
+    heapify_in_place (min_higher E.compare) q;
     q
 
   (** Iterates [f] over [q] in unspecified heap order.
@@ -399,13 +398,6 @@ module MakeMaxPoly (E : PolyType) = struct
   (** Element type alias. *)
   type 'a elt = 'a E.t
 
-  (** Strict max-priority predicate ([E.compare a b > 0]).
-      @param a First element.
-      @param b Second element.
-      @return [true] iff [a] is strictly greater than [b]. *)
-  let higher (a : 'a elt) (b : 'a elt) : bool =
-    E.compare a b > 0
-
   (** Creates an empty priority queue.
       @return Fresh empty priority queue. *)
   let create () : 'a t =
@@ -429,7 +421,7 @@ module MakeMaxPoly (E : PolyType) = struct
   let add (q : 'a t) (x : 'a elt) : unit =
     let idx = Dynarray.length q in
     Dynarray.add_last q x;
-    heap_sift_up higher q idx
+    heap_sift_up (max_higher E.compare) q idx
 
   (** Inserts all elements yielded by [iter_fn] over [c] into [q].
       @param q Target priority queue.
@@ -457,12 +449,12 @@ module MakeMaxPoly (E : PolyType) = struct
       @param q Target priority queue.
       @return Optional removed maximal element. *)
   let pop_max (q : 'a t) : 'a elt option =
-    heap_pop_root higher q
+    heap_pop_root (max_higher E.compare) q
 
   (** Removes a maximal element if non-empty; no-op when empty.
       @param q Target priority queue. *)
   let remove_max (q : 'a t) : unit =
-    ignore (heap_pop_root higher q)
+    ignore (heap_pop_root (max_higher E.compare) q)
 
   (** Removes all elements from [q].
       @param q Target priority queue. *)
@@ -480,7 +472,7 @@ module MakeMaxPoly (E : PolyType) = struct
       @return Fresh priority queue. *)
   let of_array (a : 'a elt array) : 'a t =
     let q = Dynarray.of_array a in
-    heapify_in_place higher q;
+    heapify_in_place (max_higher E.compare) q;
     q
 
   (** Builds a priority queue from list [l] in [O(n)] time.
@@ -488,7 +480,7 @@ module MakeMaxPoly (E : PolyType) = struct
       @return Fresh priority queue. *)
   let of_list (l : 'a elt list) : 'a t =
     let q = Dynarray.of_list l in
-    heapify_in_place higher q;
+    heapify_in_place (max_higher E.compare) q;
     q
 
   (** Builds a priority queue from [iter_fn] over [c] in [O(n)] heapification time.
@@ -498,7 +490,7 @@ module MakeMaxPoly (E : PolyType) = struct
   let of_iter (iter_fn : ('a elt -> unit) -> 'c -> unit) (c : 'c) : 'a t =
     let q = Dynarray.create () in
     Dynarray.append_iter q iter_fn c;
-    heapify_in_place higher q;
+    heapify_in_place (max_higher E.compare) q;
     q
 
   (** Iterates [f] over [q] in unspecified heap order.
@@ -524,13 +516,6 @@ module MakeMin (E : OrderedType) = struct
   (** Element type alias. *)
   type elt = E.t
 
-  (** Strict min-priority predicate ([E.compare a b < 0]).
-      @param a First element.
-      @param b Second element.
-      @return [true] iff [a] strictly precedes [b]. *)
-  let higher (a : elt) (b : elt) : bool =
-    E.compare a b < 0
-
   (** Creates an empty priority queue.
       @return Fresh empty priority queue. *)
   let create () : t =
@@ -554,7 +539,7 @@ module MakeMin (E : OrderedType) = struct
   let add (q : t) (x : elt) : unit =
     let idx = Dynarray.length q in
     Dynarray.add_last q x;
-    heap_sift_up higher q idx
+    heap_sift_up (min_higher E.compare) q idx
 
   (** Inserts all elements yielded by [iter_fn] over [c] into [q].
       @param q Target priority queue.
@@ -582,12 +567,12 @@ module MakeMin (E : OrderedType) = struct
       @param q Target priority queue.
       @return Optional removed minimal element. *)
   let pop_min (q : t) : elt option =
-    heap_pop_root higher q
+    heap_pop_root (min_higher E.compare) q
 
   (** Removes a minimal element if non-empty; no-op when empty.
       @param q Target priority queue. *)
   let remove_min (q : t) : unit =
-    ignore (heap_pop_root higher q)
+    ignore (heap_pop_root (min_higher E.compare) q)
 
   (** Removes all elements from [q].
       @param q Target priority queue. *)
@@ -605,7 +590,7 @@ module MakeMin (E : OrderedType) = struct
       @return Fresh priority queue. *)
   let of_array (a : elt array) : t =
     let q = Dynarray.of_array a in
-    heapify_in_place higher q;
+    heapify_in_place (min_higher E.compare) q;
     q
 
   (** Builds a priority queue from list [l] in [O(n)] time.
@@ -613,7 +598,7 @@ module MakeMin (E : OrderedType) = struct
       @return Fresh priority queue. *)
   let of_list (l : elt list) : t =
     let q = Dynarray.of_list l in
-    heapify_in_place higher q;
+    heapify_in_place (min_higher E.compare) q;
     q
 
   (** Builds a priority queue from [iter_fn] over [c] in [O(n)] heapification time.
@@ -623,7 +608,7 @@ module MakeMin (E : OrderedType) = struct
   let of_iter (iter_fn : (elt -> unit) -> 'c -> unit) (c : 'c) : t =
     let q = Dynarray.create () in
     Dynarray.append_iter q iter_fn c;
-    heapify_in_place higher q;
+    heapify_in_place (min_higher E.compare) q;
     q
 
   (** Iterates [f] over [q] in unspecified heap order.
@@ -649,13 +634,6 @@ module MakeMax (E : OrderedType) = struct
   (** Element type alias. *)
   type elt = E.t
 
-  (** Strict max-priority predicate ([E.compare a b > 0]).
-      @param a First element.
-      @param b Second element.
-      @return [true] iff [a] is strictly greater than [b]. *)
-  let higher (a : elt) (b : elt) : bool =
-    E.compare a b > 0
-
   (** Creates an empty priority queue.
       @return Fresh empty priority queue. *)
   let create () : t =
@@ -679,7 +657,7 @@ module MakeMax (E : OrderedType) = struct
   let add (q : t) (x : elt) : unit =
     let idx = Dynarray.length q in
     Dynarray.add_last q x;
-    heap_sift_up higher q idx
+    heap_sift_up (max_higher E.compare) q idx
 
   (** Inserts all elements yielded by [iter_fn] over [c] into [q].
       @param q Target priority queue.
@@ -707,12 +685,12 @@ module MakeMax (E : OrderedType) = struct
       @param q Target priority queue.
       @return Optional removed maximal element. *)
   let pop_max (q : t) : elt option =
-    heap_pop_root higher q
+    heap_pop_root (max_higher E.compare) q
 
   (** Removes a maximal element if non-empty; no-op when empty.
       @param q Target priority queue. *)
   let remove_max (q : t) : unit =
-    ignore (heap_pop_root higher q)
+    ignore (heap_pop_root (max_higher E.compare) q)
 
   (** Removes all elements from [q].
       @param q Target priority queue. *)
@@ -730,7 +708,7 @@ module MakeMax (E : OrderedType) = struct
       @return Fresh priority queue. *)
   let of_array (a : elt array) : t =
     let q = Dynarray.of_array a in
-    heapify_in_place higher q;
+    heapify_in_place (max_higher E.compare) q;
     q
 
   (** Builds a priority queue from list [l] in [O(n)] time.
@@ -738,7 +716,7 @@ module MakeMax (E : OrderedType) = struct
       @return Fresh priority queue. *)
   let of_list (l : elt list) : t =
     let q = Dynarray.of_list l in
-    heapify_in_place higher q;
+    heapify_in_place (max_higher E.compare) q;
     q
 
   (** Builds a priority queue from [iter_fn] over [c] in [O(n)] heapification time.
@@ -748,7 +726,7 @@ module MakeMax (E : OrderedType) = struct
   let of_iter (iter_fn : (elt -> unit) -> 'c -> unit) (c : 'c) : t =
     let q = Dynarray.create () in
     Dynarray.append_iter q iter_fn c;
-    heapify_in_place higher q;
+    heapify_in_place (max_higher E.compare) q;
     q
 
   (** Iterates [f] over [q] in unspecified heap order.

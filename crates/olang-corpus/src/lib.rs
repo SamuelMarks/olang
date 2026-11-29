@@ -171,6 +171,106 @@ fn format_allowed_list(allowed: &[SpdxLicenseId]) -> String {
         .join(", ")
 }
 
+/// Matches a byte slice against a single-segment wildcard pattern supporting `*`.
+///
+/// # Arguments
+/// * `pat` - Pattern bytes within one path segment.
+/// * `text` - Candidate filename/segment bytes.
+///
+/// # Returns
+/// `true` if `pat` matches `text` completely.
+fn match_segment_wildcard(pat: &[u8], text: &[u8]) -> bool {
+    let Some((&pb, rest_p)) = pat.split_first() else {
+        return text.is_empty();
+    };
+    if pb == b'*' {
+        return match_segment_wildcard(rest_p, text)
+            || text
+                .split_first()
+                .is_some_and(|(_, rest_t)| match_segment_wildcard(pat, rest_t));
+    }
+    let Some((&tb, rest_t)) = text.split_first() else {
+        return false;
+    };
+    pb == tb && match_segment_wildcard(rest_p, rest_t)
+}
+
+/// Recursively matches `/`-split glob segments (`**` and `*`) against path segments.
+///
+/// # Arguments
+/// * `pat` - Remaining glob pattern segments.
+/// * `path` - Remaining relative path segments.
+///
+/// # Returns
+/// `true` if `pat` matches `path`.
+fn match_glob_segments(pat: &[&str], path: &[&str]) -> bool {
+    let Some((&head_pat, rest_pat)) = pat.split_first() else {
+        return path.is_empty();
+    };
+    if head_pat == "**" {
+        return match_glob_segments(rest_pat, path)
+            || path
+                .split_first()
+                .is_some_and(|(_, rest_path)| match_glob_segments(pat, rest_path));
+    }
+    let Some((&head_path, rest_path)) = path.split_first() else {
+        return false;
+    };
+    match_segment_wildcard(head_pat.as_bytes(), head_path.as_bytes())
+        && match_glob_segments(rest_pat, rest_path)
+}
+
+/// Matches a forward-slash upstream-relative path against a corpus `include_globs` pattern.
+///
+/// Supports literal path segments, single-segment `*` wildcards (e.g. `test/*.ml`), and
+/// multi-directory `**` wildcards (e.g. `src/**/*.ml`).
+///
+/// # Arguments
+/// * `pattern` - Glob pattern from `corpus/manifest.toml`.
+/// * `rel_path` - Forward-slash path relative to `<suite>/upstream/`.
+///
+/// # Returns
+/// `true` when `rel_path` matches `pattern`.
+#[must_use]
+pub fn matches_corpus_glob(pattern: &str, rel_path: &str) -> bool {
+    let glob_parts: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let rel_parts: Vec<&str> = rel_path.split('/').filter(|s| !s.is_empty()).collect();
+    match_glob_segments(&glob_parts, &rel_parts)
+}
+
+/// Formats `full` relative to `base` using forward slashes (`/`).
+///
+/// # Arguments
+/// * `base` - Ancestor directory path.
+/// * `full` - Descendant file path inside `base`.
+///
+/// # Returns
+/// Forward-slash relative path string.
+fn relative_slash_path(base: &Path, full: &Path) -> String {
+    let base_count = base.components().count();
+    full.components()
+        .skip(base_count)
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Builds a deterministic `.corptest` wrapper filename from an upstream-relative `.ml` path.
+///
+/// # Arguments
+/// * `rel_path` - Forward-slash `.ml` path relative to `<suite>/upstream/`.
+///
+/// # Returns
+/// Sanitized `run_<stem>.corptest` filename.
+fn wrapper_corptest_filename(rel_path: &str) -> String {
+    let sanitized: String = rel_path
+        .trim_end_matches(".ml")
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect();
+    format!("run_{sanitized}.corptest")
+}
+
 /// Classifies upstream `LICENSE` / `UNLICENSE` file text into an allowlisted [`SpdxLicenseId`].
 ///
 /// # Arguments
@@ -291,6 +391,8 @@ pub struct AuditedSuite<'a, State> {
     extracted_dir: PathBuf,
     /// Count of `.ml` files discovered in the extracted archive.
     ml_file_count: usize,
+    /// Sorted upstream-relative `.ml` paths matching `spec.include_globs`.
+    matched_ml_files: Vec<String>,
     /// Typestate marker.
     _state: PhantomData<State>,
 }
@@ -306,6 +408,8 @@ pub struct StagedSuite {
     pub verified_spdx: SpdxLicenseId,
     /// Number of `.ml` files discovered in the suite.
     pub ml_file_count: usize,
+    /// Number of standalone `.corptest` `diff-oracle` wrappers generated from `include_globs`.
+    pub staged_wrapper_count: usize,
 }
 
 impl<'a> DownloadedArchive<'a, Sha256Verified> {
@@ -395,22 +499,36 @@ impl<'a> DownloadedArchive<'a, Sha256Verified> {
             });
         }
 
-        let ml_file_count = extracted_files
-            .iter()
-            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("ml"))
-            .count();
+        let mut ml_file_count: usize = 0;
+        let mut matched_ml_files = Vec::new();
+        for path in &extracted_files {
+            if path.extension().and_then(|e| e.to_str()) == Some("ml") {
+                ml_file_count = ml_file_count.saturating_add(1);
+                let rel_str = relative_slash_path(&src_dir, path);
+                if self
+                    .spec
+                    .include_globs
+                    .iter()
+                    .any(|pat| matches_corpus_glob(pat, &rel_str))
+                {
+                    matched_ml_files.push(rel_str);
+                }
+            }
+        }
+        matched_ml_files.sort();
 
         Ok(AuditedSuite {
             spec: self.spec,
             extracted_dir: suite_dir,
             ml_file_count,
+            matched_ml_files,
             _state: PhantomData,
         })
     }
 }
 
 impl AuditedSuite<'_, SpdxVerified> {
-    /// Writes `PROVENANCE.txt`, a LIT verification `.corptest` file, and root `target/corpus/lit.cfg.py`.
+    /// Writes `PROVENANCE.txt`, per-suite `lit.local.cfg`, `.corptest` wrappers, and `target/corpus/lit.cfg.py`.
     ///
     /// # Arguments
     /// * `corpus_root` - Out-of-tree staging root (`<repo>/target/corpus`).
@@ -428,18 +546,20 @@ impl AuditedSuite<'_, SpdxVerified> {
         olang_test_bin: &Path,
         fs: &dyn FsPort,
     ) -> OlangResult<StagedSuite> {
+        let staged_wrapper_count = self.matched_ml_files.len();
         let mut prov = String::new();
         let _ = writeln!(prov, "suite={}", self.spec.name.as_str());
         let _ = writeln!(prov, "rev={}", self.spec.revision.to_hex_string());
         let _ = writeln!(prov, "sha256={}", self.spec.expected_sha256.to_hex_string());
         let _ = writeln!(prov, "spdx={}", self.spec.expected_spdx.as_spdx_str());
         let _ = writeln!(prov, "ml_files={}", self.ml_file_count);
+        let _ = writeln!(prov, "staged_wrappers={staged_wrapper_count}");
         fs.write_bytes(&self.extracted_dir.join("PROVENANCE.txt"), prov.as_bytes())?;
 
         let mut lit_test = String::new();
         let _ = writeln!(
             lit_test,
-            "# RUN: %olang_test corpus verify --corpus-root %corpus_root --suite {}",
+            "# RUN: \"%olang_test\" corpus verify --corpus-root \"%corpus_root\" --suite {}",
             self.spec.name.as_str()
         );
         fs.write_bytes(
@@ -447,16 +567,48 @@ impl AuditedSuite<'_, SpdxVerified> {
             lit_test.as_bytes(),
         )?;
 
+        let mut local_cfg = String::new();
+        let _ = writeln!(
+            local_cfg,
+            r#""""Generated per-suite llvm-lit local config for staged permissive corpus.""""#
+        );
+        let _ = writeln!(local_cfg, r#"config.excludes.add("upstream")"#);
+        let _ = writeln!(local_cfg, r#"config.excludes.add("lit.local.cfg")"#);
+        let _ = writeln!(
+            local_cfg,
+            r#"config.substitutions.append(("%suite_upstream", r"{}"))"#,
+            self.extracted_dir.join("upstream").display()
+        );
+        fs.write_bytes(
+            &self.extracted_dir.join("lit.local.cfg"),
+            local_cfg.as_bytes(),
+        )?;
+
+        for rel_ml in &self.matched_ml_files {
+            let mut wrapper = String::new();
+            let _ = writeln!(
+                wrapper,
+                "# RUN: \"%olang_test\" diff-oracle --mode compare --olang-bin \"%olang\" \"%suite_upstream/{rel_ml}\""
+            );
+            let wrapper_name = wrapper_corptest_filename(rel_ml);
+            fs.write_bytes(&self.extracted_dir.join(wrapper_name), wrapper.as_bytes())?;
+        }
+
+        let olang_bin = olang_test_bin.with_file_name("olang");
         let mut lit_cfg = String::new();
         let _ = writeln!(
             lit_cfg,
             r#""""Generated llvm-lit config for staged permissive corpora.""""#
         );
+        let _ = writeln!(lit_cfg, "import os");
         let _ = writeln!(lit_cfg, "import lit.formats");
         let _ = writeln!(lit_cfg, r#"config.name = "olang-corpus""#);
         let _ = writeln!(lit_cfg, "config.test_format = lit.formats.ShTest(False)");
         let _ = writeln!(lit_cfg, r#"config.suffixes = [".corptest"]"#);
-        let _ = writeln!(lit_cfg, r#"config.excludes = ["upstream"]"#);
+        let _ = writeln!(
+            lit_cfg,
+            r#"config.excludes = ["upstream", "lit.cfg.py", "lit.local.cfg"]"#
+        );
         let _ = writeln!(
             lit_cfg,
             r#"config.test_source_root = r"{}""#,
@@ -469,8 +621,20 @@ impl AuditedSuite<'_, SpdxVerified> {
         );
         let _ = writeln!(
             lit_cfg,
+            r#"for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR"):"#
+        );
+        let _ = writeln!(lit_cfg, "    env_val = os.environ.get(env_key)");
+        let _ = writeln!(lit_cfg, "    if env_val is not None:");
+        let _ = writeln!(lit_cfg, "        config.environment[env_key] = env_val");
+        let _ = writeln!(
+            lit_cfg,
             r#"config.substitutions.append(("%olang_test", r"{}"))"#,
             olang_test_bin.display()
+        );
+        let _ = writeln!(
+            lit_cfg,
+            r#"config.substitutions.append(("%olang", r"{}"))"#,
+            olang_bin.display()
         );
         let _ = writeln!(
             lit_cfg,
@@ -484,6 +648,7 @@ impl AuditedSuite<'_, SpdxVerified> {
             suite_dir: self.extracted_dir,
             verified_spdx: self.spec.expected_spdx,
             ml_file_count: self.ml_file_count,
+            staged_wrapper_count,
         })
     }
 }

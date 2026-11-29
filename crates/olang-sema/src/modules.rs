@@ -35,6 +35,8 @@ use crate::{
 pub struct FunctorSubstSpec<'a> {
     /// Formal parameter module [`StampId`] to replace.
     pub param_stamp: StampId,
+    /// Optional formal parameter [`SigId`] scoping abstract type substitution to this parameter only.
+    pub formal_param_sig: Option<SigId>,
     /// Actual argument signature [`SigId`].
     pub arg_sig: SigId,
     /// Functor identity [`StampId`] (used for applicative stamp memoization).
@@ -683,14 +685,18 @@ fn check_functor_params_and_body(
             FunctorParam::Named { name, sig_ty } => {
                 let psid = check_mod_type(tc, *sig_ty)?;
                 let pstamp = tc.arena.fresh_stamp();
-                if let Some(uname) = name {
-                    prefix_abstract_types_in_sig(tc.arena, psid, uname.as_str(), false)?;
-                    tc.env.insert_module(uname.as_str(), pstamp, psid, None);
-                }
+                let bound_psid = if let Some(uname) = name {
+                    let fresh_psid = freshen_functor_param_sig(tc.arena, psid, uname.as_str())?;
+                    tc.env
+                        .insert_module(uname.as_str(), pstamp, fresh_psid, None);
+                    fresh_psid
+                } else {
+                    psid
+                };
                 SemFunctorParam::Named {
                     name: name.clone(),
                     param_stamp: pstamp,
-                    sig_id: psid,
+                    sig_id: bound_psid,
                 }
             }
         };
@@ -836,6 +842,7 @@ fn check_functor_apply(
                 result,
                 &FunctorSubstSpec {
                     param_stamp: StampId::new(0),
+                    formal_param_sig: None,
                     arg_sig: empty_sig,
                     functor_stamp: f_stamp,
                     arg_stamp: fresh_app_stamp,
@@ -868,6 +875,7 @@ fn check_functor_apply(
                 result,
                 &FunctorSubstSpec {
                     param_stamp,
+                    formal_param_sig: Some(expected_param_sig),
                     arg_sig: a_sig,
                     functor_stamp: f_stamp,
                     arg_stamp: a_stamp,
@@ -951,14 +959,17 @@ fn wrap_functor_sig_params(
             FunctorParam::Named { name, sig_ty } => {
                 let psid = check_mod_type(tc, *sig_ty)?;
                 let pst = tc.arena.fresh_stamp();
-                if let Some(uname) = name {
-                    prefix_abstract_types_in_sig(tc.arena, psid, uname.as_str(), false)?;
-                    tc.env.insert_module(uname.as_str(), pst, psid, None);
-                }
+                let bound_psid = if let Some(uname) = name {
+                    let fresh_psid = freshen_functor_param_sig(tc.arena, psid, uname.as_str())?;
+                    tc.env.insert_module(uname.as_str(), pst, fresh_psid, None);
+                    fresh_psid
+                } else {
+                    psid
+                };
                 SemFunctorParam::Named {
                     name: name.clone(),
                     param_stamp: pst,
-                    sig_id: psid,
+                    sig_id: bound_psid,
                 }
             }
         };
@@ -1197,9 +1208,19 @@ pub fn check_sig_subsumption(
                 (SemFunctorParam::Unit, SemFunctorParam::Unit) => {}
                 (
                     SemFunctorParam::Named { sig_id: s_impl, .. },
-                    SemFunctorParam::Named { sig_id: s_targ, .. },
+                    SemFunctorParam::Named {
+                        name: t_name,
+                        sig_id: s_targ,
+                        ..
+                    },
                 ) => {
                     let _ = check_sig_subsumption(tc, s_targ, s_impl, span)?;
+                    let r_impl_aligned = if t_name.is_some() {
+                        align_functor_result_param_stamps(tc.arena, r_impl, s_impl, s_targ)?
+                    } else {
+                        r_impl
+                    };
+                    return check_sig_subsumption(tc, r_impl_aligned, r_targ, span);
                 }
                 _ => {
                     return Err(sig_err(
@@ -1271,14 +1292,12 @@ fn check_structure_subsumption(
                 unify(tc.arena, impl_ty, tman, UnifyMode::Standard, &site)
                     .map_err(|_| sig_err(tc, span, tname, "manifest type equation mismatch"))?;
             }
-            if td.param_vars.is_empty() {
-                let impl_con = tc.arena.alloc(Ty::Constr {
-                    stamp: impl_stamp,
-                    display_name: id.display_name.clone(),
-                    args: Vec::new(),
-                });
-                type_align.insert(targ_stamp, impl_con);
-            }
+            let impl_con = tc.arena.alloc(Ty::Constr {
+                stamp: impl_stamp,
+                display_name: id.display_name.clone(),
+                args: Vec::new(),
+            });
+            type_align.insert(targ_stamp, impl_con);
         }
     }
 
@@ -1296,24 +1315,37 @@ fn check_structure_subsumption(
         )?;
     }
 
+    let mut sub_by_name = BTreeMap::new();
     for (mname, targ_mod) in &tbody.modules {
         let Some(impl_mod) = ibody.modules.get(mname) else {
             return Err(sig_err(tc, span, mname, "missing required submodule"));
         };
-        let _ = check_sig_subsumption(tc, impl_mod.sig_id, targ_mod.sig_id, span)?;
+        let is_struct = matches!(tc.arena.get_sig(impl_mod.sig_id), Ok(SemSig::Structure(_)))
+            && matches!(tc.arena.get_sig(targ_mod.sig_id), Ok(SemSig::Structure(_)));
+        let sub_c = check_sig_subsumption(tc, impl_mod.sig_id, targ_mod.sig_id, span)?;
+        if is_struct {
+            sub_by_name.insert(mname.clone(), sub_c);
+        }
     }
 
     let mut slot_map = Vec::with_capacity(tbody.dynamic_slots.len());
-    for exported in &tbody.dynamic_slots {
+    let mut sub_coercions = BTreeMap::new();
+    for (exp_idx, exported) in tbody.dynamic_slots.iter().enumerate() {
         let src_idx = ibody
             .dynamic_slots
             .iter()
             .rposition(|s| s == exported)
             .unwrap_or(0);
         slot_map.push(src_idx);
+        if let DynamicSlot::Module(mname) = exported
+            && let Some(sub_c) = sub_by_name.get(mname)
+        {
+            sub_coercions.insert(exp_idx, sub_c.clone());
+        }
     }
     Ok(ModuleCoercion {
         exported_to_source_slots: slot_map,
+        sub_coercions,
     })
 }
 
@@ -1400,7 +1432,6 @@ fn seal_ascribed_signature(
             && decl.manifest.is_none()
             && matches!(decl.kind, SemTypeKind::Abstract)
         {
-            let is_nullary = decl.param_vars.is_empty();
             let fresh = arena.fresh_stamp();
             let disp = mod_prefix.map_or_else(|| tname.clone(), |p| format!("{p}.{tname}"));
             arena.register_type_decl(TypeDeclInfo {
@@ -1416,18 +1447,70 @@ fn seal_ascribed_signature(
                     *st = fresh;
                 }
             }
-            if is_nullary {
-                let repl = arena.alloc(Ty::Constr {
-                    stamp: fresh,
-                    display_name: disp,
-                    args: Vec::new(),
-                });
-                stamp_subst.insert(old_stamp, repl);
-            }
+            let repl = arena.alloc(Ty::Constr {
+                stamp: fresh,
+                display_name: disp,
+                args: Vec::new(),
+            });
+            stamp_subst.insert(old_stamp, repl);
         }
     }
     if !stamp_subst.is_empty() {
         rewrite_body_stamps(arena, &mut body, &stamp_subst)?;
+    }
+    Ok(arena.alloc_sig(SemSig::Structure(body)))
+}
+
+/// Clones `sig_id` with freshly minted `<prefix>.<tname>` abstract type stamps for a named functor parameter.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `sig_id` - Original elaborated parameter [`SigId`].
+/// * `prefix` - Formal parameter name (`"H"`, `"H1"`, `"S"`).
+///
+/// # Returns
+/// Freshly allocated [`SigId`] whose abstract types do not alias shared signature declarations.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn freshen_functor_param_sig(
+    arena: &mut TypeArena,
+    sig_id: SigId,
+    prefix: &str,
+) -> OlangResult<SigId> {
+    let SemSig::Structure(mut body) = arena.get_sig(sig_id)?.clone() else {
+        return Ok(sig_id);
+    };
+    let mut subst = BTreeMap::new();
+    for (tname, &old_st) in &body.types.clone() {
+        if let Some(decl) = arena.get_type_decl(old_st).cloned()
+            && decl.manifest.is_none()
+        {
+            let new_st = arena.fresh_stamp();
+            let new_disp = format!("{prefix}.{tname}");
+            arena.register_type_decl(TypeDeclInfo {
+                stamp: new_st,
+                display_name: new_disp.clone(),
+                ..decl
+            });
+            body.types.insert(tname.clone(), new_st);
+            for item in &mut body.ordered_items {
+                if let SigOrderedItem::Type(n, st) = item
+                    && n == tname
+                {
+                    *st = new_st;
+                }
+            }
+            let updated_ty = arena.alloc(Ty::Constr {
+                stamp: new_st,
+                display_name: new_disp,
+                args: Vec::new(),
+            });
+            subst.insert(old_st, updated_ty);
+        }
+    }
+    if !subst.is_empty() {
+        rewrite_body_stamps(arena, &mut body, &subst)?;
     }
     Ok(arena.alloc_sig(SemSig::Structure(body)))
 }
@@ -1452,21 +1535,18 @@ fn prefix_abstract_types_in_sig(
         let mut subst = BTreeMap::new();
         for (tname, &st) in &body.types {
             if let Some(mut decl) = arena.get_type_decl(st).cloned()
-                && (!decl.display_name.contains('.')
-                    || (override_existing_prefix && decl.manifest.is_none()))
+                && decl.manifest.is_none()
+                && (!decl.display_name.contains('.') || override_existing_prefix)
             {
                 let new_disp = format!("{prefix}.{tname}");
                 decl.display_name.clone_from(&new_disp);
-                let no_params = decl.param_vars.is_empty();
                 arena.register_type_decl(decl);
-                if no_params {
-                    let updated_ty = arena.alloc(Ty::Constr {
-                        stamp: st,
-                        display_name: new_disp,
-                        args: Vec::new(),
-                    });
-                    subst.insert(st, updated_ty);
-                }
+                let updated_ty = arena.alloc(Ty::Constr {
+                    stamp: st,
+                    display_name: new_disp,
+                    args: Vec::new(),
+                });
+                subst.insert(st, updated_ty);
             }
         }
         if !subst.is_empty() {
@@ -1505,7 +1585,13 @@ pub fn substitute_functor_result_sig(
         }
         SemSig::Structure(mut body) => {
             let mut stamp_subst: BTreeMap<StampId, TypeId> = BTreeMap::new();
-            collect_param_arg_type_subst(arena, spec.param_stamp, spec.arg_sig, &mut stamp_subst)?;
+            collect_param_arg_type_subst(
+                arena,
+                spec.formal_param_sig,
+                spec.param_stamp,
+                spec.arg_sig,
+                &mut stamp_subst,
+            )?;
 
             for (tname, &old_st) in &body.types.clone() {
                 if let Some(decl) = arena.get_type_decl(old_st).cloned() {
@@ -1532,7 +1618,7 @@ pub fn substitute_functor_result_sig(
                         display_name: disp.clone(),
                         manifest: new_manifest,
                         kind: new_kind,
-                        ..decl.clone()
+                        ..decl
                     });
                     body.types.insert(tname.clone(), new_st);
                     for item in &mut body.ordered_items {
@@ -1542,14 +1628,12 @@ pub fn substitute_functor_result_sig(
                             *st = new_st;
                         }
                     }
-                    if decl.param_vars.is_empty() {
-                        let repl = arena.alloc(Ty::Constr {
-                            stamp: new_st,
-                            display_name: disp,
-                            args: Vec::new(),
-                        });
-                        stamp_subst.insert(old_st, repl);
-                    }
+                    let repl = arena.alloc(Ty::Constr {
+                        stamp: new_st,
+                        display_name: disp,
+                        args: Vec::new(),
+                    });
+                    stamp_subst.insert(old_st, repl);
                 }
             }
 
@@ -1559,6 +1643,113 @@ pub fn substitute_functor_result_sig(
             Ok(arena.alloc_sig(SemSig::Structure(body)))
         }
     }
+}
+
+/// Aligns implementation functor parameter member type stamps (`s_impl.types[k]`) onto interface
+/// functor parameter member type stamps (`s_targ.types[k]`) inside `r_impl`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `r_impl` - Implementation functor result [`SigId`].
+/// * `s_impl` - Implementation functor parameter [`SigId`].
+/// * `s_targ` - Target interface functor parameter [`SigId`].
+///
+/// # Returns
+/// Rewritten result [`SigId`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid arena handles.
+fn align_functor_result_param_stamps(
+    arena: &mut TypeArena,
+    r_impl: SigId,
+    s_impl: SigId,
+    s_targ: SigId,
+) -> OlangResult<SigId> {
+    let (Ok(SemSig::Structure(ib)), Ok(SemSig::Structure(tb))) = (
+        arena.get_sig(s_impl).cloned(),
+        arena.get_sig(s_targ).cloned(),
+    ) else {
+        return Ok(r_impl);
+    };
+    let mut subst = BTreeMap::new();
+    for (tname, &impl_st) in &ib.types {
+        if let Some(&targ_st) = tb.types.get(tname)
+            && impl_st != targ_st
+        {
+            let disp = arena
+                .get_type_decl(targ_st)
+                .map_or_else(|| tname.clone(), |d| d.display_name.clone());
+            let repl = arena.alloc(Ty::Constr {
+                stamp: targ_st,
+                display_name: disp,
+                args: Vec::new(),
+            });
+            subst.insert(impl_st, repl);
+        }
+    }
+    if subst.is_empty() {
+        return Ok(r_impl);
+    }
+    rewrite_sig_stamps(arena, r_impl, &subst)
+}
+
+/// Recursively clones and rewrites `subst` across `SemSig::Structure` or curried `SemSig::Functor`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `sig_id` - Source [`SigId`].
+/// * `subst` - `(old_stamp -> replacement_ty)` substitution map.
+///
+/// # Returns
+/// Rewritten [`SigId`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid arena handles.
+fn rewrite_sig_stamps(
+    arena: &mut TypeArena,
+    sig_id: SigId,
+    subst: &BTreeMap<StampId, TypeId>,
+) -> OlangResult<SigId> {
+    match arena.get_sig(sig_id)?.clone() {
+        SemSig::Structure(mut body) => {
+            rewrite_body_stamps(arena, &mut body, subst)?;
+            Ok(arena.alloc_sig(SemSig::Structure(body)))
+        }
+        SemSig::Functor { param, result } => {
+            let new_res = rewrite_sig_stamps(arena, result, subst)?;
+            Ok(arena.alloc_sig(SemSig::Functor {
+                param,
+                result: new_res,
+            }))
+        }
+    }
+}
+
+/// Substitutes formal module parameter `param_stamp` / `formal_sig` types with `arg_sig` types inside `ty`
+/// for **OCaml 5.5 Module-Dependent Functions** `f (module A) x`!
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `ty` - Dependent codomain [`TypeId`].
+/// * `formal_sig` - Optional formal parameter [`SigId`] (`ORD`, `MONAD`, etc.).
+/// * `param_stamp` - Formal module parameter [`StampId`].
+/// * `arg_sig` - Actual module argument [`SigId`].
+///
+/// # Returns
+/// Path-substituted [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+pub fn substitute_mod_arrow_sig_in_ty(
+    arena: &mut TypeArena,
+    ty: TypeId,
+    formal_sig: Option<SigId>,
+    param_stamp: StampId,
+    arg_sig: SigId,
+) -> OlangResult<TypeId> {
+    let mut subst = BTreeMap::new();
+    collect_param_arg_type_subst(arena, formal_sig, param_stamp, arg_sig, &mut subst)?;
+    replace_stamps_in_ty(arena, ty, &subst)
 }
 
 /// Substitutes formal module parameter `param_stamp` types with `arg_sig` types inside `ty`
@@ -1586,15 +1777,14 @@ pub fn substitute_stamp_in_ty(
     arg_disp: &str,
 ) -> OlangResult<TypeId> {
     let _ = (arg_stamp, arg_disp);
-    let mut subst = BTreeMap::new();
-    collect_param_arg_type_subst(arena, param_stamp, arg_sig, &mut subst)?;
-    replace_stamps_in_ty(arena, ty, &subst)
+    substitute_mod_arrow_sig_in_ty(arena, ty, None, param_stamp, arg_sig)
 }
 
 /// Maps abstract type stamps from a formal module parameter signature onto actual `arg_sig` types.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
+/// * `formal_sig` - Optional formal parameter [`SigId`] scoping substitution strictly to that parameter.
 /// * `param_stamp` - Formal parameter [`StampId`].
 /// * `arg_sig` - Concrete argument [`SigId`].
 /// * `out` - Output `StampId -> TypeId` map.
@@ -1603,6 +1793,7 @@ pub fn substitute_stamp_in_ty(
 /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
 fn collect_param_arg_type_subst(
     arena: &mut TypeArena,
+    formal_sig: Option<SigId>,
     param_stamp: StampId,
     arg_sig: SigId,
     out: &mut BTreeMap<StampId, TypeId>,
@@ -1611,8 +1802,32 @@ fn collect_param_arg_type_subst(
     let SemSig::Structure(arg_body) = arena.get_sig(arg_sig)?.clone() else {
         return Ok(());
     };
-    // Any registered TypeDeclInfo whose display_name ends with `.<tname>` (or matches parameter's sig)
-    // is aligned by matching `<M>.<tname>` against `arg_body.types.get(tname)`.
+    if let Some(fsig) = formal_sig
+        && let SemSig::Structure(fbody) = arena.get_sig(fsig)?.clone()
+    {
+        for (tname, &formal_st) in &fbody.types {
+            if let Some(&actual_st) = arg_body.types.get(tname) {
+                let actual_decl = arena.get_type_decl(actual_st).cloned();
+                let repl = if let Some(ref d) = actual_decl
+                    && d.param_vars.is_empty()
+                    && let Some(man) = d.manifest
+                {
+                    man
+                } else {
+                    let actual_disp = actual_decl
+                        .as_ref()
+                        .map_or_else(|| tname.clone(), |d| d.display_name.clone());
+                    arena.alloc(Ty::Constr {
+                        stamp: actual_st,
+                        display_name: actual_disp,
+                        args: Vec::new(),
+                    })
+                };
+                out.insert(formal_st, repl);
+            }
+        }
+        return Ok(());
+    }
     let all_arg_types = arg_body.types;
     let mut matched = Vec::new();
     for (tname_k, &actual_st) in &all_arg_types {
@@ -1623,31 +1838,29 @@ fn collect_param_arg_type_subst(
     }
     for (tname, actual_st, actual_disp) in matched {
         let suffix = format!(".{tname}");
-        for st_idx in 100..10_000_u32 {
-            let candidate = StampId::new(st_idx);
-            let Some(d) = arena.get_type_decl(candidate) else {
-                if st_idx > 500 {
-                    break;
+        let candidates: Vec<StampId> = arena
+            .type_decls_iter()
+            .filter_map(|(&st, d)| {
+                if d.display_name.ends_with(&suffix) && st != actual_st {
+                    Some(st)
+                } else {
+                    None
                 }
-                continue;
-            };
-            if d.display_name.ends_with(&suffix)
-                && d.param_vars.is_empty()
-                && candidate != actual_st
-            {
-                let repl = arena.alloc(Ty::Constr {
-                    stamp: actual_st,
-                    display_name: actual_disp.clone(),
-                    args: Vec::new(),
-                });
-                out.insert(candidate, repl);
-            }
+            })
+            .collect();
+        for candidate in candidates {
+            let repl = arena.alloc(Ty::Constr {
+                stamp: actual_st,
+                display_name: actual_disp.clone(),
+                args: Vec::new(),
+            });
+            out.insert(candidate, repl);
         }
     }
     Ok(())
 }
 
-/// Rewrites `StampId`s inside all values, ctors, and fields of `body`.
+/// Rewrites `StampId`s inside all types, values, and submodules of `body`.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
@@ -1661,13 +1874,50 @@ fn rewrite_body_stamps(
     body: &mut ModuleSigBody,
     subst: &BTreeMap<StampId, TypeId>,
 ) -> OlangResult<()> {
+    let mut val_subst = subst.clone();
+    let type_entries: Vec<(String, StampId)> =
+        body.types.iter().map(|(k, &v)| (k.clone(), v)).collect();
+    for (tname, old_st) in type_entries {
+        if let Some(mut decl) = arena.get_type_decl(old_st).cloned()
+            && let Some(old_man) = decl.manifest
+        {
+            let new_man = replace_stamps_in_ty(arena, old_man, subst)?;
+            if new_man != old_man {
+                let fresh_st = arena.fresh_stamp();
+                let disp = decl.display_name.clone();
+                decl.stamp = fresh_st;
+                decl.manifest = Some(new_man);
+                if matches!(decl.kind, SemTypeKind::Alias(_)) {
+                    decl.kind = SemTypeKind::Alias(new_man);
+                }
+                arena.register_type_decl(decl);
+                body.types.insert(tname.clone(), fresh_st);
+                for item in &mut body.ordered_items {
+                    if let SigOrderedItem::Type(n, st) = item
+                        && n == &tname
+                    {
+                        *st = fresh_st;
+                    }
+                }
+                let fresh_con = arena.alloc(Ty::Constr {
+                    stamp: fresh_st,
+                    display_name: disp,
+                    args: Vec::new(),
+                });
+                val_subst.insert(old_st, fresh_con);
+            }
+        }
+    }
     for v in body.values.values_mut() {
-        v.scheme.body = replace_stamps_in_ty(arena, v.scheme.body, subst)?;
+        v.scheme.body = replace_stamps_in_ty(arena, v.scheme.body, &val_subst)?;
+    }
+    for mentry in body.modules.values_mut() {
+        mentry.sig_id = rewrite_sig_stamps(arena, mentry.sig_id, &val_subst)?;
     }
     Ok(())
 }
 
-/// Recursively replaces nullary `Ty::Constr { stamp, .. }` occurrences present in `subst`.
+/// Recursively replaces `Ty::Constr { stamp, .. }` occurrences present in `subst`.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
@@ -1696,14 +1946,26 @@ fn replace_stamps_in_ty(
             display_name,
             args,
         } => {
-            if args.is_empty()
-                && let Some(&repl) = subst.get(&stamp)
-            {
-                return Ok(repl);
-            }
             let mut new_args = Vec::with_capacity(args.len());
             for a in args {
                 new_args.push(replace_stamps_in_ty(arena, a, subst)?);
+            }
+            if let Some(&repl) = subst.get(&stamp) {
+                if new_args.is_empty() {
+                    return Ok(repl);
+                }
+                if let Ok(Ty::Constr {
+                    stamp: actual_st,
+                    display_name: actual_disp,
+                    ..
+                }) = arena.get(repl).cloned()
+                {
+                    return Ok(arena.alloc(Ty::Constr {
+                        stamp: actual_st,
+                        display_name: actual_disp,
+                        args: new_args,
+                    }));
+                }
             }
             Ok(arena.alloc(Ty::Constr {
                 stamp,

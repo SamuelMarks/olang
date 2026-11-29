@@ -169,6 +169,27 @@ fn is_spdx_and_spec_valid(repo_root: &Path, content: &str, fs: &dyn FsPort) -> b
     false
 }
 
+/// Checks whether `content` invokes `%olang_opt`, `%olang_fc1`, or standalone `%olang` (excluding `%olang_test`).
+///
+/// # Arguments
+/// * `content` - Full UTF-8 text of the test file.
+///
+/// # Returns
+/// `true` if `content` executes an `olang` compiler binary.
+fn invokes_olang_compiler(content: &str) -> bool {
+    if content.contains("%olang_opt") || content.contains("%olang_fc1") {
+        return true;
+    }
+    let mut rest = content;
+    while let Some((_, after)) = rest.split_once("%olang") {
+        if !after.starts_with('_') {
+            return true;
+        }
+        rest = after;
+    }
+    false
+}
+
 /// Classifies a single `.ml`, `.mli`, or `.mlir` test file into a [`SuiteReadinessRow`] increment.
 ///
 /// # Arguments
@@ -193,7 +214,7 @@ fn accumulate_test_file(
     let is_xfail = content.lines().any(|line| line.contains("XFAIL:"));
     if is_xfail {
         row.olang_xfail = row.olang_xfail.saturating_add(1);
-    } else if content.contains("%olang_opt") || content.contains("%olang_fc1") {
+    } else if invokes_olang_compiler(content) {
         row.olang_pass = row.olang_pass.saturating_add(1);
     }
 }

@@ -34,7 +34,7 @@ use crate::{
         bind_locally_abstract_types, check_no_scope_escape, instantiate_ctor_expr,
         instantiate_ctor_pat, unify_ctor_pattern_head, verify_refutation_clause,
     },
-    modules::{check_mod_expr, check_mod_type, substitute_stamp_in_ty},
+    modules::{check_mod_expr, check_mod_type},
     ocaml55_typing::{
         check_array_expr, check_atomic_loc_expr, check_effect_arm_pattern, check_let_local_item,
         check_poly_argument, check_tuple_pattern, expected_head_is_iarray,
@@ -341,9 +341,15 @@ impl<'a> TypeChecker<'a> {
         for &a in args {
             lowered_args.push(self.lower_type_expr(a)?);
         }
-        let (stamp, disp) =
+        let (stamp, raw_disp) =
             self.env
                 .resolve_type_stamp(self.arena, path, self.source_map, span, self.symbols)?;
+        let disp = match &path.module_path {
+            Some(mp) if !raw_disp.contains('.') => {
+                format!("{}.{raw_disp}", crate::resolve::format_mod_path(mp))
+            }
+            _ => raw_disp,
+        };
         if lowered_args.is_empty() {
             for p in [
                 PrimTy::Unit,
@@ -1976,6 +1982,213 @@ impl<'a> TypeChecker<'a> {
         self.arena.alloc(Ty::Prim(p))
     }
 
+    /// Checks a surface [`Constant`] against an optional `expected` [`TypeId`], elaborating OCaml `format6` literals.
+    ///
+    /// # Arguments
+    /// * `c` - Surface [`Constant`].
+    /// * `expected` - Optional expected [`TypeId`] from an enclosing call or annotation.
+    ///
+    /// # Returns
+    /// Elaborated [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on invalid arena handles.
+    fn check_constant_expr(
+        &mut self,
+        c: &Constant,
+        expected: Option<TypeId>,
+    ) -> OlangResult<TypeId> {
+        let fmt_bytes: Option<&[u8]> = match c {
+            Constant::String(bytes) => Some(bytes.as_slice()),
+            Constant::RawString { body, .. } => Some(body.as_bytes()),
+            Constant::Int(_, _)
+            | Constant::Float(_)
+            | Constant::Char(_)
+            | Constant::Bool(_)
+            | Constant::Unit => None,
+        };
+        if let (Some(bytes), Some(exp_ty)) = (fmt_bytes, expected)
+            && let Some(params) = extract_format6_params(self.arena, exp_ty)?
+        {
+            return Ok(self.build_format6_literal_type(bytes, params));
+        }
+        Ok(self.constant_type(c))
+    }
+
+    /// Parses an OCaml format specification byte slice into its curried `format6` [`TypeId`].
+    ///
+    /// # Arguments
+    /// * `bytes` - Raw format specification bytes.
+    /// * `params` - Extracted `[a, b, c, d, e, f]` [`TypeId`] parameters of the target `format6`.
+    ///
+    /// # Returns
+    /// Constructed `(('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string` [`TypeId`].
+    fn build_format6_literal_type(&mut self, bytes: &[u8], params: [TypeId; 6]) -> TypeId {
+        let [_a, b_ty, c_ty, d_ty, e_ty, f_ty] = params;
+        let arg_tys = self.collect_format_spec_arg_types(bytes, b_ty, c_ty);
+        let mut consumer_ty = f_ty;
+        for dom in arg_tys.into_iter().rev() {
+            consumer_ty = self.arena.alloc(Ty::Arrow {
+                label: ParamLabel::Nolabel,
+                domain: dom,
+                codomain: consumer_ty,
+            });
+        }
+        let t_unit = self.arena.alloc(Ty::Prim(PrimTy::Unit));
+        let t_str = self.arena.alloc(Ty::Prim(PrimTy::String));
+        let mut witness = t_unit;
+        for step_dom in [f_ty, e_ty, d_ty, c_ty, b_ty, consumer_ty] {
+            witness = self.arena.alloc(Ty::Arrow {
+                label: ParamLabel::Nolabel,
+                domain: step_dom,
+                codomain: witness,
+            });
+        }
+        let opt_witness = self.arena.alloc(Ty::Constr {
+            stamp: builtin_stamps::OPTION,
+            display_name: String::from("option"),
+            args: vec![witness],
+        });
+        let str_list = self.arena.alloc(Ty::Constr {
+            stamp: builtin_stamps::LIST,
+            display_name: String::from("list"),
+            args: vec![t_str],
+        });
+        let inner_pair = self
+            .arena
+            .alloc(Ty::Tuple(vec![(None, opt_witness), (None, str_list)]));
+        self.arena
+            .alloc(Ty::Tuple(vec![(None, inner_pair), (None, t_str)]))
+    }
+
+    /// Scans OCaml `Printf`/`Format` conversion specifiers in `bytes`, returning ordered argument [`TypeId`]s.
+    ///
+    /// # Arguments
+    /// * `bytes` - Format string bytes.
+    /// * `b_ty` - Channel/formatter `'b` [`TypeId`].
+    /// * `c_ty` - Printer return `'c` [`TypeId`].
+    ///
+    /// # Returns
+    /// Ordered conversion argument [`TypeId`] vector.
+    fn collect_format_spec_arg_types(
+        &mut self,
+        bytes: &[u8],
+        b_ty: TypeId,
+        c_ty: TypeId,
+    ) -> Vec<TypeId> {
+        let mut args = Vec::new();
+        let mut i = 0_usize;
+        while let Some(&ch) = bytes.get(i) {
+            if ch == b'@' {
+                i = i.saturating_add(if bytes.get(i.saturating_add(1)).is_some() {
+                    2
+                } else {
+                    1
+                });
+                continue;
+            }
+            if ch != b'%' {
+                i = i.saturating_add(1);
+                continue;
+            }
+            i = skip_format_flags_and_width(self.arena, bytes, i.saturating_add(1), &mut args);
+            let Some(&conv) = bytes.get(i) else {
+                break;
+            };
+            i = self.push_format_conv_arg(bytes, i, conv, b_ty, c_ty, &mut args);
+        }
+        args
+    }
+
+    /// Appends argument types for conversion byte `conv` at `idx` and returns the next scan offset.
+    ///
+    /// # Arguments
+    /// * `bytes` - Format string bytes.
+    /// * `idx` - Index of `conv`.
+    /// * `conv` - Conversion specifier byte.
+    /// * `b_ty` - Channel/formatter `'b` [`TypeId`].
+    /// * `c_ty` - Printer return `'c` [`TypeId`].
+    /// * `args` - Output argument [`TypeId`] accumulator.
+    ///
+    /// # Returns
+    /// Next byte index after the conversion specifier.
+    fn push_format_conv_arg(
+        &mut self,
+        bytes: &[u8],
+        idx: usize,
+        conv: u8,
+        b_ty: TypeId,
+        c_ty: TypeId,
+        args: &mut Vec<TypeId>,
+    ) -> usize {
+        match conv {
+            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Int)));
+                idx.saturating_add(1)
+            }
+            b's' | b'S' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::String)));
+                idx.saturating_add(1)
+            }
+            b'c' | b'C' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Char)));
+                idx.saturating_add(1)
+            }
+            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'h' | b'H' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Float)));
+                idx.saturating_add(1)
+            }
+            b'b' | b'B' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Bool)));
+                idx.saturating_add(1)
+            }
+            b'l' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Int32)));
+                idx.saturating_add(
+                    usize::from(bytes.get(idx.saturating_add(1)).is_some()).saturating_add(1),
+                )
+            }
+            b'L' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Int64)));
+                idx.saturating_add(
+                    usize::from(bytes.get(idx.saturating_add(1)).is_some()).saturating_add(1),
+                )
+            }
+            b'n' => {
+                args.push(self.arena.alloc(Ty::Prim(PrimTy::Nativeint)));
+                idx.saturating_add(
+                    usize::from(bytes.get(idx.saturating_add(1)).is_some()).saturating_add(1),
+                )
+            }
+            b'a' => {
+                let (_, x_ty) = self.arena.fresh_var(self.level);
+                let step = self.arena.alloc(Ty::Arrow {
+                    label: ParamLabel::Nolabel,
+                    domain: x_ty,
+                    codomain: c_ty,
+                });
+                let printer = self.arena.alloc(Ty::Arrow {
+                    label: ParamLabel::Nolabel,
+                    domain: b_ty,
+                    codomain: step,
+                });
+                args.push(printer);
+                args.push(x_ty);
+                idx.saturating_add(1)
+            }
+            b't' => {
+                let thunk = self.arena.alloc(Ty::Arrow {
+                    label: ParamLabel::Nolabel,
+                    domain: b_ty,
+                    codomain: c_ty,
+                });
+                args.push(thunk);
+                idx.saturating_add(1)
+            }
+            _ => idx.saturating_add(1),
+        }
+    }
+
     /// Checks a `let [rec] b1 and b2` binding group, returning generalized `(name, TypeScheme)` pairs.
     ///
     /// Supports polymorphic recursion (`let rec f : 'a. 'a nested -> int = ...`), locally abstract
@@ -2338,7 +2551,7 @@ impl<'a> TypeChecker<'a> {
     ) -> OlangResult<TypeId> {
         match kind {
             Expr::Ident(qval) => self.check_ident_expr(qval, span, expected),
-            Expr::Constant(c) => Ok(self.constant_type(c)),
+            Expr::Constant(c) => self.check_constant_expr(c, expected),
             Expr::Let {
                 rec_flag,
                 bindings,
@@ -3127,13 +3340,13 @@ impl<'a> TypeChecker<'a> {
             (self.arena.fresh_stamp(), refined, sig_name)
         };
         let _ = crate::modules::check_sig_subsumption(self, arg_sig, sig_id, arg_span)?;
-        let next = substitute_stamp_in_ty(
+        let _ = (arg_stamp, arg_disp);
+        let next = crate::modules::substitute_mod_arrow_sig_in_ty(
             self.arena,
             codomain,
+            Some(sig_id),
             param_stamp,
             arg_sig,
-            arg_stamp,
-            &arg_disp,
         )?;
         Ok(Some(next))
     }
@@ -4365,4 +4578,136 @@ fn expr_mentions_rec(
         | Expr::Extension { .. }
         | Expr::Attributed { .. } => Ok(false),
     }
+}
+
+/// Expands transparent type aliases (`format`, `format4`, `format6`) until reaching the underlying head [`TypeId`].
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `ty` - Candidate [`TypeId`].
+///
+/// # Returns
+/// Alias-expanded representative [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn peel_type_aliases(arena: &mut TypeArena, mut ty: TypeId) -> OlangResult<TypeId> {
+    for _ in 0..16 {
+        let root = arena.repr(ty)?;
+        if let Ty::Constr { stamp, args, .. } = arena.get(root)?.clone()
+            && let Some(expanded) = arena.expand_manifest(stamp, &args)?
+        {
+            ty = expanded;
+            continue;
+        }
+        return Ok(root);
+    }
+    arena.repr(ty)
+}
+
+/// Extracts the 6 type arguments `[a, b, c, d, e, f]` if `exp_ty` has the `CamlinternalFormatBasics.format6` shape.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`] to inspect and expand aliases in.
+/// * `exp_ty` - Candidate expected [`TypeId`].
+///
+/// # Returns
+/// `Ok(Some([a, b, c, d, e, f]))` when `exp_ty` expands to `(('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn extract_format6_params(
+    arena: &mut TypeArena,
+    exp_ty: TypeId,
+) -> OlangResult<Option<[TypeId; 6]>> {
+    let root = peel_type_aliases(arena, exp_ty)?;
+    let Ty::Tuple(outer) = arena.get(root)?.clone() else {
+        return Ok(None);
+    };
+    let [(_, pair_id), (_, str_id)] = outer.as_slice() else {
+        return Ok(None);
+    };
+    let str_root = peel_type_aliases(arena, *str_id)?;
+    if !matches!(arena.get(str_root)?, Ty::Prim(PrimTy::String)) {
+        return Ok(None);
+    }
+    let pair_root = peel_type_aliases(arena, *pair_id)?;
+    let Ty::Tuple(inner) = arena.get(pair_root)?.clone() else {
+        return Ok(None);
+    };
+    let [(_, opt_id), _] = inner.as_slice() else {
+        return Ok(None);
+    };
+    let opt_root = peel_type_aliases(arena, *opt_id)?;
+    let Ty::Constr { stamp, args, .. } = arena.get(opt_root)?.clone() else {
+        return Ok(None);
+    };
+    if stamp != builtin_stamps::OPTION {
+        return Ok(None);
+    }
+    let &[mut cur] = args.as_slice() else {
+        return Ok(None);
+    };
+    let mut extracted = [cur; 6];
+    for slot in &mut extracted {
+        let step_root = peel_type_aliases(arena, cur)?;
+        let Ty::Arrow {
+            label: ParamLabel::Nolabel,
+            domain,
+            codomain,
+        } = arena.get(step_root)?.clone()
+        else {
+            return Ok(None);
+        };
+        *slot = domain;
+        cur = codomain;
+    }
+    let tail_root = peel_type_aliases(arena, cur)?;
+    if matches!(arena.get(tail_root)?, Ty::Prim(PrimTy::Unit)) {
+        Ok(Some(extracted))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Skips optional OCaml format flags, dynamic/static field width, and `.precision`, pushing `int` args for `*`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `bytes` - Format string bytes.
+/// * `start` - Byte index right after `%`.
+/// * `args` - Output argument [`TypeId`] accumulator.
+///
+/// # Returns
+/// Byte index of the conversion character.
+fn skip_format_flags_and_width(
+    arena: &mut TypeArena,
+    bytes: &[u8],
+    start: usize,
+    args: &mut Vec<TypeId>,
+) -> usize {
+    let mut i = start;
+    while matches!(bytes.get(i), Some(b'-' | b'+' | b' ' | b'0' | b'#')) {
+        i = i.saturating_add(1);
+    }
+    if bytes.get(i) == Some(&b'*') {
+        args.push(arena.alloc(Ty::Prim(PrimTy::Int)));
+        i = i.saturating_add(1);
+    } else {
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i = i.saturating_add(1);
+        }
+    }
+    if bytes.get(i) == Some(&b'.') {
+        i = i.saturating_add(1);
+        if bytes.get(i) == Some(&b'*') {
+            args.push(arena.alloc(Ty::Prim(PrimTy::Int)));
+            i = i.saturating_add(1);
+        } else {
+            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+                i = i.saturating_add(1);
+            }
+        }
+    }
+    i
 }

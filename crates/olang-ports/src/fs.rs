@@ -118,7 +118,16 @@ impl FsPort for StdFs {
     }
 
     fn write_bytes(&self, path: &Path, bytes: &[u8]) -> OlangResult<()> {
-        std::fs::write(path, bytes).map_err(|err| OlangError::io(path, err))
+        static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
+        let tmp_path = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+        std::fs::write(&tmp_path, bytes).map_err(|err| OlangError::io(path, err))?;
+        if let Err(err) = std::fs::rename(&tmp_path, path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(OlangError::io(path, err));
+        }
+        Ok(())
     }
 
     fn create_dir_all(&self, dir: &Path) -> OlangResult<()> {

@@ -397,10 +397,10 @@ module type MaxPoly = sig
 end
 
 (** Functor building a monomorphic minimum priority queue over [E]. *)
-module MakeMin (_ : OrderedType) : Min
+module MakeMin (E : OrderedType) : Min with type elt = E.t
 
 (** Functor building a monomorphic maximum priority queue over [E]. *)
-module MakeMax (_ : OrderedType) : Max
+module MakeMax (E : OrderedType) : Max with type elt = E.t
 
 (** Functor building a polymorphic minimum priority queue over [E]. *)
 module MakeMinPoly (_ : PolyType) : MinPoly

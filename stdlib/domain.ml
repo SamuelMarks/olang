@@ -304,3 +304,9 @@ let join (d : 'a t) : 'a =
   | Returned v -> v
   | Raised exn_val -> raise exn_val
   | Running -> failwith "Domain.join: domain exited without recording outcome"
+
+(** Registers [spawn], [join], [DLS.get], and [DLS.set] closures with [olang-rt] so direct
+    intrinsic call sites share DLS [~split_from_parent] inheritance and lifecycle hooks. *)
+external register_rt_domain_hooks : 's -> 'j -> 'g -> 'u -> unit = "caml_domain_register_hooks"
+
+let () = register_rt_domain_hooks spawn join DLS.get DLS.set

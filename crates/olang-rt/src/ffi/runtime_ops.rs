@@ -12,10 +12,7 @@ use olang_types::ocaml_abi::BlockTag;
 
 use crate::arch::{ArchCatchOutcome, MachineContext};
 use crate::compare::{FloatNanPolicy, StructuralOrdering, compare_values, seeded_hash};
-use crate::domain::{CamlDomainState, DomainId, DomainOutcome};
-use crate::fiber::{
-    ContinuationId, EffHandlerDecision, FiberId, FiberStepOutcome, FiberTrap, HandlerKind,
-};
+use crate::domain::{CamlDomainState, DomainId};
 use crate::marshal::{
     MarshalOptions, marshal_data_size, marshal_to_buffer, marshal_to_vec, unmarshal_from_slice,
 };
@@ -24,9 +21,9 @@ use crate::value::{DecodedHeader, RuntimeValue};
 
 use super::{
     ActiveExnTrap, AllocTarget, alloc_block_internal, ensure_thread_domain_ptr, from_c_val,
-    global_runtime, lookup_named_slot_val, or_raise_invalid_arg, promote_current_domain_minor,
-    raise_named_with_rust_str, raise_raw_bucket_noreturn, to_c_val, untag_c_int, with_global_inner,
-    with_thread_domain, write_block_words_unchecked,
+    global_runtime, or_raise_invalid_arg, promote_current_domain_minor, raise_named_with_rust_str,
+    raise_raw_bucket_noreturn, to_c_val, untag_c_int, with_global_inner, with_thread_domain,
+    write_block_words_unchecked,
 };
 
 /// Untags C integer `v` into a non-negative `usize`, raising `Invalid_argument` if negative or non-immediate.
@@ -47,17 +44,6 @@ fn untag_nonneg_usize(v: isize, subsystem: &'static str, reason: &'static str) -
         }));
     };
     u
-}
-
-/// Default effect filter intercepting every performed effect on C-allocated fibers.
-///
-/// # Arguments
-/// * `_eff` - Performed effect [`RuntimeValue`].
-///
-/// # Returns
-/// [`EffHandlerDecision::Intercepted`].
-const fn intercept_all_effects(_eff: RuntimeValue) -> EffHandlerDecision {
-    EffHandlerDecision::Intercepted
 }
 
 /// Triggers minor GC promotion and STW safepoint polling when inline bump allocation overflows.
@@ -148,10 +134,11 @@ pub unsafe extern "C" fn olang_rt_lookup_method(obj: i64, tag_hash: i64, cache_s
     let obj_rv = RuntimeValue::from_raw(obj.cast_unsigned());
     // SAFETY: Caller guarantees `obj_rv` is a live block with field 0 holding its method table.
     let vtable = or_raise_invalid_arg(unsafe { obj_rv.read_field(0) });
+    let cache_key = (cache_slot, tag_hash);
     if let Some(cached_cl) = with_global_inner(|inner| {
         inner
             .method_cache
-            .get(&cache_slot)
+            .get(&cache_key)
             .and_then(|&(vt, cl)| (vt == vtable.raw()).then_some(cl))
     }) {
         return cached_cl;
@@ -160,7 +147,7 @@ pub unsafe extern "C" fn olang_rt_lookup_method(obj: i64, tag_hash: i64, cache_s
     with_global_inner(|inner| {
         inner
             .method_cache
-            .insert(cache_slot, (vtable.raw(), found.raw().cast_signed()));
+            .insert(cache_key, (vtable.raw(), found.raw().cast_signed()));
     });
     found.raw().cast_signed()
 }
@@ -294,11 +281,191 @@ unsafe fn call_closure_code(
             };
             Ok(unsafe { f(ds, a0, a1, a2, a3, a4, a5) })
         }
+        _ if all_args.len() <= 80 => {
+            let mut buf = [0_i64; 80];
+            for (dst, &src) in buf.iter_mut().zip(all_args.iter()) {
+                *dst = src;
+            }
+            // SAFETY: Calling multi-capture closure (`7..=80` words) via C ABI caller-cleaned args.
+            Ok(unsafe { call_wide_closure_80(ds, code_addr, &buf) })
+        }
         _ => Err(OlangError::RuntimeFault {
             subsystem: "closure",
             reason: format!("unsupported total closure word count {}", all_args.len()),
         }),
     }
+}
+
+/// Invokes a wide C-ABI closure (`7..=80` total capture + argument words) from a padded 80-word array.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `code_addr` - Non-zero compiled closure code address.
+/// * `w` - Padded 80-element `i64` argument buffer.
+///
+/// # Returns
+/// Raw `i64` return word.
+///
+/// # Safety
+/// Caller must ensure `code_addr` is a valid C-ABI closure function accepting `<= 80` `i64` words.
+unsafe fn call_wide_closure_80(ds: *mut CamlDomainState, code_addr: usize, w: &[i64; 80]) -> i64 {
+    type WideClosureFn = unsafe extern "C" fn(
+        *mut CamlDomainState,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) -> i64;
+    // SAFETY: Caller guarantees `code_addr` is a valid C-ABI closure code pointer.
+    let f = unsafe { core::mem::transmute::<usize, WideClosureFn>(code_addr) };
+    // SAFETY: Caller-cleaned C ABI passes registers + stack words in exact prefix order.
+    unsafe {
+        f(
+            ds, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
+            w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23], w[24],
+            w[25], w[26], w[27], w[28], w[29], w[30], w[31], w[32], w[33], w[34], w[35], w[36],
+            w[37], w[38], w[39], w[40], w[41], w[42], w[43], w[44], w[45], w[46], w[47], w[48],
+            w[49], w[50], w[51], w[52], w[53], w[54], w[55], w[56], w[57], w[58], w[59], w[60],
+            w[61], w[62], w[63], w[64], w[65], w[66], w[67], w[68], w[69], w[70], w[71], w[72],
+            w[73], w[74], w[75], w[76], w[77], w[78], w[79],
+        )
+    }
+}
+
+/// Allocates a partially applied `Closure_tag` block rooting `captured_u64` across young-heap GC.
+///
+/// # Arguments
+/// * `active_ds` - Executing `*mut CamlDomainState`.
+/// * `code_word` - Target closure code pointer word.
+/// * `new_arity` - Remaining unsaturated parameter count (`>= 1`).
+/// * `captured_u64` - Combined parent environment + newly supplied arguments.
+///
+/// # Returns
+/// Raw `i64` representation of the newly allocated partial closure.
+///
+/// # Errors
+/// Returns [`OlangError`] if heap allocation fails.
+///
+/// # Safety
+/// `active_ds` must point to the executing thread's valid [`CamlDomainState`].
+unsafe fn alloc_partial_closure(
+    active_ds: *mut CamlDomainState,
+    code_word: u64,
+    new_arity: u64,
+    mut captured_u64: Vec<u64>,
+) -> OlangResult<i64> {
+    let new_wosize = captured_u64.len().saturating_add(2);
+    // Root `captured_u64` across `alloc_block_internal` in case `young_ptr` overflows!
+    // SAFETY: `frame` lives on this stack frame and is popped immediately after allocation.
+    let partial_res = unsafe {
+        let mut frame = crate::domain::CamlRootsBlock {
+            next: (*active_ds).local_roots,
+            ntables: 1,
+            nitems: isize::try_from(captured_u64.len()).unwrap_or(0),
+            tables: [
+                captured_u64.as_mut_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ],
+        };
+        (*active_ds).local_roots = &raw mut frame;
+        let res = alloc_block_internal(
+            new_wosize,
+            BlockTag::Closure.to_byte(),
+            AllocTarget::YoungPreferred,
+        );
+        (*active_ds).local_roots = frame.next;
+        res
+    };
+    let partial = partial_res?;
+    let p_ptr = partial.as_block_ptr()?;
+    // SAFETY: `partial` has `captured_u64.len() + 2` words.
+    unsafe {
+        p_ptr.write(code_word);
+        p_ptr.add(1).write((new_arity << 1) | 1);
+        for (idx, &w) in captured_u64.iter().enumerate() {
+            p_ptr.add(idx.saturating_add(2)).write(w);
+        }
+    }
+    Ok(partial.raw().cast_signed())
 }
 
 /// Applies `closure_bits` to `args` handling exact saturation, partial application, and over-application.
@@ -319,75 +486,100 @@ unsafe fn call_closure_code(
 unsafe fn apply_closure_slice(
     ds: *mut CamlDomainState,
     mut closure_bits: u64,
-    mut args: &[i64],
+    args: &[i64],
 ) -> OlangResult<i64> {
     let active_ds = if ds.is_null() {
         ensure_thread_domain_ptr()
     } else {
         ds
     };
+    let mut owned_args: Vec<u64> = args.iter().map(|&w| w.cast_unsigned()).collect();
+    let mut arg_cursor: usize = 0;
 
     loop {
+        let rem_len = owned_args.len().saturating_sub(arg_cursor);
         let cl_rv = RuntimeValue::from_raw(closure_bits);
-        // SAFETY: Caller guarantees `cl_rv` is a live `Closure_tag` block.
+        // SAFETY: Caller guarantees `cl_rv` is a live `Closure_tag` or `Infix_tag` block.
         let hdr = unsafe { cl_rv.read_header()? };
-        if hdr.tag != BlockTag::Closure || hdr.wosize_words < 2 {
+        let is_valid_cl = (hdr.tag == BlockTag::Closure && hdr.wosize_words >= 2)
+            || (hdr.tag == BlockTag::Infix && hdr.wosize_words >= 3);
+        if !is_valid_cl {
             return Err(OlangError::RuntimeFault {
                 subsystem: "closure",
-                reason: String::from("apply: expected valid Closure_tag block"),
+                reason: String::from("apply: expected valid Closure_tag or Infix_tag block"),
             });
         }
         let ptr = cl_rv.as_block_ptr()?;
-        // SAFETY: `hdr.wosize_words >= 2` verified above.
+        // SAFETY: `cl_rv` has at least 2 readable words (`code_ptr`, `closinfo`).
         let code_word = unsafe { ptr.read() };
-        // SAFETY: `hdr.wosize_words >= 2` verified above.
-        let arity = usize::try_from(unsafe { ptr.add(1).read() }).unwrap_or(0);
+        // SAFETY: Word 1 stores tagged `(((env_start << 32) | arity) << 1) | 1`.
+        let raw_info = unsafe { ptr.add(1).read() } >> 1;
+        let arity = usize::try_from(raw_info & 0xFFFF_FFFF).unwrap_or(0);
         if arity == 0 {
             return Err(OlangError::RuntimeFault {
                 subsystem: "closure",
                 reason: String::from("apply: zero closure arity"),
             });
         }
-        let env_len = usize::try_from(hdr.wosize_words)
-            .unwrap_or(2)
-            .saturating_sub(2);
-        let mut captured = Vec::with_capacity(env_len.saturating_add(args.len()));
+        // SAFETY: `cl_rv` is a verified `Closure_tag` or `Infix_tag` block.
+        let parent_rv = unsafe { cl_rv.resolve_enclosing_closure()? };
+        // SAFETY: `parent_rv` is the enclosing `Closure_tag` block.
+        let parent_hdr = unsafe { parent_rv.read_header()? };
+        let parent_ptr = parent_rv.as_block_ptr()?;
+        let parent_wosize = usize::try_from(parent_hdr.wosize_words).unwrap_or(2);
+        let packed_env_start = usize::try_from(raw_info >> 32).unwrap_or(0);
+        let env_start = if packed_env_start > 0 {
+            packed_env_start
+        } else {
+            2
+        };
+        let env_len = parent_wosize.saturating_sub(env_start);
+        let mut captured_u64 = Vec::with_capacity(env_len.saturating_add(rem_len));
         for i in 0..env_len {
-            // SAFETY: `2 + i < hdr.wosize_words`.
-            captured.push(unsafe { ptr.add(i.saturating_add(2)).read().cast_signed() });
+            // SAFETY: `env_start + i < parent_wosize`.
+            captured_u64.push(unsafe { parent_ptr.add(env_start.saturating_add(i)).read() });
         }
 
-        if args.len() < arity {
-            captured.extend_from_slice(args);
-            let new_arity = u64::try_from(arity.saturating_sub(args.len())).unwrap_or(1);
-            let new_wosize = captured.len().saturating_add(2);
-            let partial = alloc_block_internal(
-                new_wosize,
-                BlockTag::Closure.to_byte(),
-                AllocTarget::YoungPreferred,
-            )?;
-            let p_ptr = partial.as_block_ptr()?;
-            // SAFETY: `partial` has `captured.len() + 2` words.
-            unsafe {
-                p_ptr.write(code_word);
-                p_ptr.add(1).write(new_arity);
-                for (idx, &w) in captured.iter().enumerate() {
-                    p_ptr.add(idx.saturating_add(2)).write(w.cast_unsigned());
-                }
-            }
-            return Ok(partial.raw().cast_signed());
+        if rem_len < arity {
+            captured_u64.extend_from_slice(owned_args.get(arg_cursor..).unwrap_or(&[]));
+            let new_arity = u64::try_from(arity.saturating_sub(rem_len)).unwrap_or(1);
+            // SAFETY: `active_ds` is the executing thread's valid `CamlDomainState`.
+            return unsafe { alloc_partial_closure(active_ds, code_word, new_arity, captured_u64) };
         }
 
-        let (take, rest) = args.split_at(arity);
-        captured.extend_from_slice(take);
+        captured_u64.extend_from_slice(
+            owned_args
+                .get(arg_cursor..arg_cursor.saturating_add(arity))
+                .unwrap_or(&[]),
+        );
+        arg_cursor = arg_cursor.saturating_add(arity);
+        let call_words: Vec<i64> = captured_u64.iter().map(|&w| w.cast_signed()).collect();
         let code_addr = usize::try_from(code_word).unwrap_or(0);
-        // SAFETY: Saturated invocation with `captured = [cap_0..cap_k, arg_0..arg_{arity-1}]`.
-        let step_out = unsafe { call_closure_code(active_ds, code_addr, &captured)? };
-        if rest.is_empty() {
-            return Ok(step_out);
+        if arg_cursor >= owned_args.len() {
+            // SAFETY: Final saturated step; no remaining `owned_args` needed afterward.
+            return unsafe { call_closure_code(active_ds, code_addr, &call_words) };
         }
-        closure_bits = step_out.cast_unsigned();
-        args = rest;
+        // Root unconsumed `owned_args[arg_cursor..]` across `call_closure_code`!
+        let rem_count = owned_args.len().saturating_sub(arg_cursor);
+        // SAFETY: `frame` is popped on both normal return and exception unwind (`catch_caml_exception` restores or we pop on Ok).
+        let prev_roots = unsafe { (*active_ds).local_roots };
+        let mut rem_frame = crate::domain::CamlRootsBlock {
+            next: prev_roots,
+            ntables: 1,
+            nitems: isize::try_from(rem_count).unwrap_or(0),
+            tables: [
+                // SAFETY: `arg_cursor < owned_args.len()`.
+                unsafe { owned_args.as_mut_ptr().add(arg_cursor) },
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ],
+        };
+        unsafe { (*active_ds).local_roots = &raw mut rem_frame };
+        let step_res = unsafe { call_closure_code(active_ds, code_addr, &call_words) };
+        unsafe { (*active_ds).local_roots = prev_roots };
+        closure_bits = step_res?.cast_unsigned();
     }
 }
 
@@ -467,6 +659,25 @@ pub unsafe extern "C" fn olang_rt_c_call_gc(
 ) -> i64 {
     let _ = ds;
     let addr = fn_ptr.addr();
+    let stdlib_fp: unsafe extern "C" fn(i64, i64, *const i64) -> i64 =
+        super::program_entry::olang_rt_stdlib_prim;
+    // SAFETY: Thin `extern "C" fn` pointers and `usize` share identical 1-word size and alignment.
+    let stdlib_addr = unsafe { ptr::from_ref(&stdlib_fp).cast::<usize>().read() };
+    if addr == stdlib_addr
+        && let Ok(cnt) = usize::try_from(num_args)
+        && cnt >= 1
+        && !arg_ptr.is_null()
+    {
+        // SAFETY: `arg_ptr` is non-null with `cnt >= 1` words.
+        let s = unsafe { core::slice::from_raw_parts(arg_ptr, cnt) };
+        let name_bits = s.first().copied().unwrap_or(1);
+        let rest = s.get(1..).unwrap_or_default();
+        let rest_len = i64::try_from(rest.len()).unwrap_or(0);
+        // SAFETY: `name_bits` and `rest` are live runtime words.
+        return unsafe {
+            super::program_entry::olang_rt_stdlib_prim(name_bits, rest_len, rest.as_ptr())
+        };
+    }
     let res = match usize::try_from(num_args) {
         Ok(0) if addr != 0 => {
             // SAFETY: 0-arg C external call.
@@ -633,7 +844,7 @@ pub unsafe extern "C" fn olang_rt_raise(ds: *mut CamlDomainState, exn: i64) -> !
 /// * `eff_handler` - Effect handler closure `RuntimeValue`.
 ///
 /// # Returns
-/// Opaque `*mut c_void` encoding [`FiberId`].
+/// Opaque `*mut c_void` encoding a `Cont_tag` continuation block.
 ///
 /// # Safety
 /// Safe on any attached mutator domain.
@@ -643,21 +854,31 @@ pub unsafe extern "C" fn olang_rt_alloc_stack(
     exn_handler: i64,
     eff_handler: i64,
 ) -> *mut c_void {
-    let res = with_thread_domain(|ctx| {
-        ctx.fibers_mut().and_then(|ft| {
-            ft.alloc_stack(
-                HandlerKind::Deep,
-                intercept_all_effects,
-                [
-                    RuntimeValue::from_raw(ret_handler.cast_unsigned()),
-                    RuntimeValue::from_raw(exn_handler.cast_unsigned()),
-                    RuntimeValue::from_raw(eff_handler.cast_unsigned()),
-                ],
-            )
-        })
-    });
-    let fid = or_raise_invalid_arg(res);
-    ptr::without_provenance_mut::<c_void>(usize::try_from(fid.0).unwrap_or(0))
+    let (kind, init_thunk) = if ret_handler.cast_unsigned() == RuntimeValue::UNIT.raw()
+        && exn_handler.cast_unsigned() == RuntimeValue::UNIT.raw()
+        && !RuntimeValue::from_raw(eff_handler.cast_unsigned()).is_immediate()
+    {
+        (
+            super::fiber_engine::HwFiberKind::Shallow,
+            eff_handler.cast_unsigned(),
+        )
+    } else {
+        (
+            super::fiber_engine::HwFiberKind::Deep,
+            RuntimeValue::UNIT.raw(),
+        )
+    };
+    let k = or_raise_invalid_arg(super::fiber_engine::create_fiber_continuation(
+        kind,
+        super::fiber_engine::EffDispatchMode::TuplePair,
+        [
+            ret_handler.cast_unsigned(),
+            exn_handler.cast_unsigned(),
+            eff_handler.cast_unsigned(),
+        ],
+        init_thunk,
+    ));
+    ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(k.raw()).unwrap_or(0))
 }
 
 /// Enters `fiber` and invokes `fn_val(arg_val)` (`@olang_rt_runstack`).
@@ -674,34 +895,17 @@ pub unsafe extern "C" fn olang_rt_alloc_stack(
 /// Caller must pass a valid `fiber` handle and live `fn_val` closure.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_runstack(fiber: *mut c_void, fn_val: i64, arg_val: i64) -> i64 {
-    let fid = FiberId(u64::try_from(fiber.addr()).unwrap_or(0));
-    let enter_res = with_thread_domain(|ctx| {
-        // SAFETY: `fid` is validated inside `enter_runstack`.
-        ctx.fibers_mut()
-            .and_then(|ft| unsafe { ft.enter_runstack(fid) })
-    });
-    or_raise_invalid_arg(enter_res);
     let ds = ensure_thread_domain_ptr();
-    // SAFETY: Executing `fn_val(arg_val)` on active fiber.
-    let body_res = unsafe { olang_rt_apply1(ds, fn_val, arg_val) };
-    let _ = with_thread_domain(|ctx| {
-        ctx.fibers_mut().and_then(|ft| {
-            // SAFETY: Completing active fiber `fid`.
-            unsafe {
-                ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::from_raw(
-                    body_res.cast_unsigned(),
-                )))
-            }
-        })
-    });
-    body_res
+    let cont_word = i64::try_from(fiber.addr()).unwrap_or(0);
+    // SAFETY: Entering allocated hardware fiber on `ds`.
+    unsafe { super::fiber_engine::runstack_from_compiler_op(ds, cont_word, fn_val, arg_val) }
 }
 
 /// Resumes one-shot continuation `cont` with `fn_val(arg_val)` (`@olang_rt_resume`).
 ///
 /// # Arguments
-/// * `cont` - Opaque [`ContinuationId`] handle.
-/// * `fn_val` - Resumption closure `RuntimeValue`.
+/// * `cont` - Opaque continuation handle.
+/// * `fn_val` - Resumption closure `RuntimeValue` (`Val_unit` for direct value delivery).
 /// * `arg_val` - Argument `RuntimeValue`.
 ///
 /// # Returns
@@ -711,39 +915,10 @@ pub unsafe extern "C" fn olang_rt_runstack(fiber: *mut c_void, fn_val: i64, arg_
 /// Raises `Effect.Continuation_already_resumed` if `cont` was already consumed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_resume(cont: *mut c_void, fn_val: i64, arg_val: i64) -> i64 {
-    let kid = ContinuationId(u64::try_from(cont.addr()).unwrap_or(0));
-    let res = with_thread_domain(|ctx| {
-        // SAFETY: `resume` enforces atomic one-shot consumption on `kid`.
-        ctx.fibers_mut().and_then(|ft| unsafe {
-            ft.resume(kid, RuntimeValue::from_raw(arg_val.cast_unsigned()), None)
-        })
-    });
-    let step = or_raise_invalid_arg(res);
-    if matches!(
-        step,
-        Some(FiberStepOutcome::Trapped(
-            FiberTrap::ContinuationAlreadyResumed
-        ))
-    ) {
-        let tag = lookup_named_slot_val("Effect.Continuation_already_resumed")
-            .unwrap_or(RuntimeValue::UNIT);
-        // SAFETY: Raising `Effect.Continuation_already_resumed` across active trap.
-        unsafe { super::caml_raise_constant(to_c_val(tag)) };
-    }
     let ds = ensure_thread_domain_ptr();
-    // SAFETY: Applying resumption thunk `fn_val(arg_val)`.
-    let body_res = unsafe { olang_rt_apply1(ds, fn_val, arg_val) };
-    let _ = with_thread_domain(|ctx| {
-        ctx.fibers_mut().and_then(|ft| {
-            // SAFETY: Completing resumed leaf fiber on normal return.
-            unsafe {
-                ft.complete_active_fiber(DomainOutcome::Returned(RuntimeValue::from_raw(
-                    body_res.cast_unsigned(),
-                )))
-            }
-        })
-    });
-    body_res
+    let cont_word = i64::try_from(cont.addr()).unwrap_or(0);
+    // SAFETY: Resuming consumed hardware fiber on `ds`.
+    unsafe { super::fiber_engine::resume_from_compiler_op(ds, cont_word, fn_val, arg_val) }
 }
 
 /// Performs algebraic effect `eff_val` (`@olang_rt_perform`).
@@ -753,96 +928,54 @@ pub unsafe extern "C" fn olang_rt_resume(cont: *mut c_void, fn_val: i64, arg_val
 /// * `eff_val` - Effect value.
 ///
 /// # Returns
-/// Captured continuation ID word, or raises `Effect.Unhandled` when at root fiber.
+/// Resumed value word, or raises `Effect.Unhandled` when at root fiber.
 ///
 /// # Safety
 /// Must execute inside an active exception trap when unhandled.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_perform(ds: *mut c_void, eff_val: i64) -> i64 {
     let _ = ds;
-    let res = with_thread_domain(|ctx| {
-        // SAFETY: Performing `eff_val` on active fiber in `FiberTable`.
-        ctx.fibers_mut()
-            .and_then(|ft| unsafe { ft.perform(RuntimeValue::from_raw(eff_val.cast_unsigned())) })
-    });
-    let outcome = or_raise_invalid_arg(res);
-    if let FiberStepOutcome::EffectIntercepted { continuation, .. } = outcome {
-        i64::try_from(continuation.0).unwrap_or(0)
-    } else {
-        let tag = lookup_named_slot_val("Effect.Unhandled").unwrap_or(RuntimeValue::UNIT);
-        // SAFETY: Raising `(Effect.Unhandled, eff_val)`.
-        unsafe {
-            super::caml_raise_with_arg(to_c_val(tag), isize::from_ne_bytes(eff_val.to_ne_bytes()))
-        }
-    }
+    let ds_ptr = ensure_thread_domain_ptr();
+    // SAFETY: Performing `eff_val` on active hardware fiber.
+    unsafe { super::fiber_engine::perform_on_active_fiber(ds_ptr, eff_val.cast_unsigned()) }
 }
 
 /// Discontinues one-shot continuation `cont` with `exn_val` (`@olang_rt_discontinue`).
 ///
 /// # Arguments
-/// * `cont` - Opaque [`ContinuationId`] handle.
+/// * `cont` - Opaque continuation handle.
 /// * `exn_val` - Exception packet `RuntimeValue`.
 ///
 /// # Returns
-/// Raises `Effect.Continuation_already_resumed` if already consumed, otherwise raises `exn_val`.
+/// Handler return word, or raises `Effect.Continuation_already_resumed` if already consumed.
 ///
 /// # Safety
 /// Must execute inside an active exception trap.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_discontinue(cont: *mut c_void, exn_val: i64) -> i64 {
-    let kid = ContinuationId(u64::try_from(cont.addr()).unwrap_or(0));
-    let res = with_thread_domain(|ctx| {
-        // SAFETY: `discontinue` atomically consumes `kid`.
-        ctx.fibers_mut().and_then(|ft| unsafe {
-            ft.discontinue(kid, RuntimeValue::from_raw(exn_val.cast_unsigned()), None)
-        })
-    });
-    let step = or_raise_invalid_arg(res);
-    if matches!(
-        step,
-        Some(FiberStepOutcome::Trapped(
-            FiberTrap::ContinuationAlreadyResumed
-        ))
-    ) {
-        let tag = lookup_named_slot_val("Effect.Continuation_already_resumed")
-            .unwrap_or(RuntimeValue::UNIT);
-        // SAFETY: Raising `Effect.Continuation_already_resumed`.
-        unsafe { super::caml_raise_constant(to_c_val(tag)) };
-    }
-    // SAFETY: Raising discontinued `exn_val`.
-    unsafe { raise_raw_bucket_noreturn(exn_val.cast_unsigned()) }
+    let ds = ensure_thread_domain_ptr();
+    let cont_word = i64::try_from(cont.addr()).unwrap_or(0);
+    // SAFETY: Discontinuing hardware fiber on `ds`.
+    unsafe { super::fiber_engine::discontinue_from_compiler_op(ds, cont_word, exn_val) }
 }
 
 /// Reperforms unhandled `eff_val` together with `cont` to the parent fiber (`@olang_rt_reperform`).
 ///
 /// # Arguments
-/// * `cont` - Opaque [`ContinuationId`] handle.
+/// * `cont` - Opaque continuation handle.
 /// * `eff_val` - Effect value.
 ///
 /// # Returns
-/// Forwarded continuation handle or raises `Effect.Unhandled` at root fiber.
+/// Forwarded handler result or raises `Effect.Unhandled` at root fiber.
 ///
 /// # Safety
 /// Must execute inside an active exception trap when reaching root fiber.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_reperform(cont: *mut c_void, eff_val: i64) -> i64 {
-    let kid = ContinuationId(u64::try_from(cont.addr()).unwrap_or(0));
-    let res = with_thread_domain(|ctx| {
-        // SAFETY: `reperform` chains `kid` and walks up to parent handler.
-        ctx.fibers_mut().and_then(|ft| unsafe {
-            ft.reperform(RuntimeValue::from_raw(eff_val.cast_unsigned()), kid)
-        })
-    });
-    let outcome = or_raise_invalid_arg(res);
-    if let FiberStepOutcome::EffectIntercepted { continuation, .. } = outcome {
-        i64::try_from(continuation.0).unwrap_or(0)
-    } else {
-        let tag = lookup_named_slot_val("Effect.Unhandled").unwrap_or(RuntimeValue::UNIT);
-        // SAFETY: Raising `(Effect.Unhandled, eff_val)`.
-        unsafe {
-            super::caml_raise_with_arg(to_c_val(tag), isize::from_ne_bytes(eff_val.to_ne_bytes()))
-        }
-    }
+    let ds = ensure_thread_domain_ptr();
+    let cont_rv = RuntimeValue::from_raw(u64::try_from(cont.addr()).unwrap_or(0));
+    // SAFETY: Forwarding `eff_val` and chaining `cont_rv` on `ds`.
+    unsafe { super::fiber_engine::reperform_and_chain(ds, eff_val.cast_unsigned(), cont_rv) }
 }
 
 /// Spawns an OS domain thread executing `closure(Val_unit)` (`@olang_rt_domain_spawn`).
@@ -857,17 +990,75 @@ pub unsafe extern "C" fn olang_rt_reperform(cont: *mut c_void, eff_val: i64) -> 
 /// Caller must pass a live `Closure_tag` block `closure`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_domain_spawn(closure: i64) -> i64 {
-    let _ = promote_current_domain_minor();
+    if let Some([spawn_cl, _, _, _]) = with_global_inner(|inner| inner.domain_hooks) {
+        let ds = ensure_thread_domain_ptr();
+        // SAFETY: Invoking `Stdlib` `Domain.spawn` closure with `closure`.
+        return unsafe { olang_rt_apply1(ds, spawn_cl.cast_signed(), closure) };
+    }
+    let mut raw_word: u64 = closure.cast_unsigned();
+    let ds_parent = ensure_thread_domain_ptr();
+    // SAFETY: `frame` lives on the parent stack across `promote_current_domain_minor` and is popped immediately.
+    unsafe {
+        let mut frame = crate::domain::CamlRootsBlock {
+            next: (*ds_parent).local_roots,
+            ntables: 1,
+            nitems: 1,
+            tables: [
+                &raw mut raw_word,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ],
+        };
+        (*ds_parent).local_roots = &raw mut frame;
+        let _ = promote_current_domain_minor();
+        (*ds_parent).local_roots = frame.next;
+    }
+    let promoted_cl = raw_word.cast_signed();
+    let mut pin_slot = Box::new(raw_word);
+    let pin_addr = (&raw mut *pin_slot).expose_provenance();
+    with_global_inner(|inner| {
+        let _ = inner
+            .global_roots
+            .register_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
+    });
+
     let handle = std::thread::spawn(move || {
         let _ = ensure_thread_domain_ptr();
         let outcome = super::catch_caml_exception(|| {
             let ds = ensure_thread_domain_ptr();
-            // SAFETY: Applying `closure(Val_unit)` on child OS thread.
+            // SAFETY: Applying promoted `promoted_cl(Val_unit)` on child OS thread.
             let res =
-                unsafe { olang_rt_apply1(ds, closure, RuntimeValue::UNIT.raw().cast_signed()) };
+                unsafe { olang_rt_apply1(ds, promoted_cl, RuntimeValue::UNIT.raw().cast_signed()) };
             RuntimeValue::from_raw(res.cast_unsigned())
         });
+        let sp_anchor: u64 = 0;
+        let exit_sp = (&raw const sp_anchor).addr();
+        let outcome = match outcome {
+            ArchCatchOutcome::Returned(w) => {
+                let [p] = super::concurrency_and_gc::ensure_promoted_to_major(
+                    [RuntimeValue::from_raw(w)],
+                    exit_sp,
+                );
+                ArchCatchOutcome::Returned(p.raw())
+            }
+            ArchCatchOutcome::Raised(w) => {
+                let [p] = super::concurrency_and_gc::ensure_promoted_to_major(
+                    [RuntimeValue::from_raw(w)],
+                    exit_sp,
+                );
+                ArchCatchOutcome::Raised(p.raw())
+            }
+        };
         let _ = promote_current_domain_minor();
+        with_global_inner(|inner| {
+            inner
+                .global_roots
+                .remove_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
+        });
+        drop(pin_slot);
+        super::detach_current_thread_domain();
         outcome
     });
     let boxed_handle = Box::into_raw(Box::new(handle));
@@ -890,6 +1081,11 @@ pub unsafe extern "C" fn olang_rt_domain_spawn(closure: i64) -> i64 {
 /// Must be called once per `handle` inside an active exception trap if child raised.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_domain_join(handle: i64) -> i64 {
+    if let Some([_, join_cl, _, _]) = with_global_inner(|inner| inner.domain_hooks) {
+        let ds = ensure_thread_domain_ptr();
+        // SAFETY: Invoking `Stdlib` `Domain.join` closure with `handle`.
+        return unsafe { olang_rt_apply1(ds, join_cl.cast_signed(), handle) };
+    }
     let rv = RuntimeValue::from_raw(handle.cast_unsigned());
     let ptr = or_raise_invalid_arg(rv.as_block_ptr());
     // SAFETY: `handle` is a 2-word `int64` block holding `Box<JoinHandle<ArchCatchOutcome>>` at word 1.
@@ -907,7 +1103,11 @@ pub unsafe extern "C" fn olang_rt_domain_join(handle: i64) -> i64 {
         ptr.add(1).write(0);
         *Box::from_raw(join_ptr)
     };
-    let Ok(outcome) = jh.join() else {
+    // SAFETY: Release STW participation while blocked waiting for child OS thread exit.
+    unsafe { super::caml_release_runtime_system() };
+    let join_res = jh.join();
+    unsafe { super::caml_acquire_runtime_system() };
+    let Ok(outcome) = join_res else {
         raise_named_with_rust_str("Failure", "Domain.join: child thread panicked");
     };
     match outcome {
@@ -917,6 +1117,114 @@ pub unsafe extern "C" fn olang_rt_domain_join(handle: i64) -> i64 {
             unsafe { raise_raw_bucket_noreturn(exn_bits) }
         }
     }
+}
+
+/// Reads `Domain.DLS.get key` (`@olang_rt_dls_get`), delegating to `Stdlib` `Domain.DLS.get` when
+/// registered or reading `Field(key, 0)` in standalone tests.
+///
+/// # Arguments
+/// * `key` - DLS key value.
+///
+/// # Returns
+/// Current domain's value for `key`.
+///
+/// # Safety
+/// Caller must pass a live `Domain.DLS.key` block `key`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_dls_get(key: i64) -> i64 {
+    if let Some([_, _, get_cl, _]) = with_global_inner(|inner| inner.domain_hooks) {
+        let ds = ensure_thread_domain_ptr();
+        // SAFETY: Invoking `Stdlib` `Domain.DLS.get` closure with `key`.
+        return unsafe { olang_rt_apply1(ds, get_cl.cast_signed(), key) };
+    }
+    let rv = RuntimeValue::from_raw(key.cast_unsigned());
+    // SAFETY: Standalone fallback reads slot 0 of 1-word DLS key block.
+    or_raise_invalid_arg(unsafe { rv.read_field(0) })
+        .raw()
+        .cast_signed()
+}
+
+/// Writes `Domain.DLS.set key val` (`@olang_rt_dls_set`), delegating to `Stdlib` `Domain.DLS.set`
+/// when registered or writing `Field(key, 0)` in standalone tests.
+///
+/// # Arguments
+/// * `key` - DLS key value.
+/// * `val` - Value to associate with `key` on the calling domain.
+///
+/// # Returns
+/// `Val_unit`.
+///
+/// # Safety
+/// Caller must pass live OCaml values `key` and `val`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_dls_set(key: i64, val: i64) -> i64 {
+    if let Some([_, _, _, set_cl]) = with_global_inner(|inner| inner.domain_hooks) {
+        let ds = ensure_thread_domain_ptr();
+        let args = [key, val];
+        // SAFETY: Invoking `Stdlib` `Domain.DLS.set` 2-arg closure with `[key, val]`.
+        return or_raise_invalid_arg(unsafe { apply_closure_slice(ds, set_cl, &args) });
+    }
+    let ptr = ptr::with_exposed_provenance_mut::<isize>(usize::try_from(key).unwrap_or(0));
+    // SAFETY: Standalone fallback stores `val` into slot 0 of `key`.
+    unsafe { super::caml_modify(ptr, isize::try_from(val).unwrap_or(0)) };
+    RuntimeValue::UNIT.raw().cast_signed()
+}
+
+/// Allocates a `MajorHeap`-registered `Lazy_tag` suspension block (`@olang_rt_make_lazy`).
+///
+/// # Arguments
+/// * `thunk` - 1-arg `unit -> 'a` closure value.
+///
+/// # Returns
+/// Newly allocated `Lazy_tag` `RuntimeValue`.
+///
+/// # Safety
+/// Caller must pass a live closure `thunk`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_make_lazy(thunk: i64) -> i64 {
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
+    super::concurrency_and_gc::make_lazy_block_rt(thunk, caller_sp)
+}
+
+/// Forces a `Lazy.t` value with full `Forward_tag` and `Lazy.Undefined` semantics (`@olang_rt_force_lazy`).
+///
+/// # Arguments
+/// * `lz` - Candidate `Lazy.t` suspension or already-evaluated value.
+///
+/// # Returns
+/// Evaluated result `RuntimeValue`.
+///
+/// # Safety
+/// Caller must pass a live OCaml value `lz`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_force_lazy(lz: i64) -> i64 {
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
+    super::concurrency_and_gc::force_lazy_block_rt(lz, caller_sp)
+}
+
+/// Promotes `val` to `MajorHeap` if it currently resides in the calling domain's private minor
+/// arena (`@olang_rt_promote_shared`), returning `val` unchanged for immediates or major blocks.
+///
+/// # Arguments
+/// * `val` - OCaml `RuntimeValue` about to be published into an `Atomic` cell or field.
+///
+/// # Returns
+/// Non-moving `MajorHeap` or immediate `RuntimeValue` bits.
+///
+/// # Safety
+/// Caller must pass a live OCaml value `val`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_promote_shared(val: i64) -> i64 {
+    let rv = RuntimeValue::from_raw(val.cast_unsigned());
+    if rv.is_immediate() {
+        return val;
+    }
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
+    let [promoted] = super::concurrency_and_gc::ensure_promoted_to_major([rv], caller_sp);
+    promoted.raw().cast_signed()
 }
 
 /// Total structural comparison `caml_compare` (`stdlib.ml`).

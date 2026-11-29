@@ -112,8 +112,8 @@ val to_string : float -> string
 (** [to_hex_string x] formats [x] in exact IEEE-754 hexadecimal `[-]0x1.<mant>p[+-]<exp>` notation. *)
 val to_hex_string : float -> string
 
-(** Five-way IEEE-754 value classification. *)
-type fpclass =
+(** Five-way IEEE-754 value classification matching {!Stdlib.fpclass}. *)
+type fpclass = Stdlib.fpclass =
   | FP_normal
   | FP_subnormal
   | FP_zero

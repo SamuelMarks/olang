@@ -253,7 +253,8 @@ pub fn format_sig_body_canonical(arena: &TypeArena, body: &ModuleSigBody) -> Str
             }
             SigOrderedItem::Module(mname) => {
                 if let Some(m) = body.modules.get(mname) {
-                    let sig_s = format_sem_sig_inline(arena, m.sig_id);
+                    let raw_sig = format_sem_sig_inline(arena, m.sig_id);
+                    let sig_s = strip_unqualified_self_mod_prefix(&raw_sig, mname);
                     let _ = writeln!(out, "module {mname} : {sig_s}");
                 }
             }
@@ -345,6 +346,14 @@ fn format_type_decl_sig(
     } else {
         ""
     };
+    let manifest_eq = decl.manifest.map_or_else(String::new, |m| {
+        let mf = arena.format_type(m);
+        if mf.contains('.') {
+            format!("{mf} = ")
+        } else {
+            String::new()
+        }
+    });
     match &decl.kind {
         SemTypeKind::Abstract => {
             if let Some(m) = decl.manifest {
@@ -365,7 +374,7 @@ fn format_type_decl_sig(
             );
         }
         SemTypeKind::Open => {
-            let _ = writeln!(out, "type {params_prefix}{name} = ..");
+            let _ = writeln!(out, "type {params_prefix}{name} = {manifest_eq}..");
         }
         SemTypeKind::External(ext_tag) => {
             let _ = writeln!(
@@ -394,7 +403,7 @@ fn format_type_decl_sig(
                 .collect();
             let _ = writeln!(
                 out,
-                "type {params_prefix}{name} = {}{unboxed_suffix}",
+                "type {params_prefix}{name} = {manifest_eq}{}{unboxed_suffix}",
                 parts.join(" | ")
             );
         }
@@ -412,7 +421,7 @@ fn format_type_decl_sig(
                 .collect();
             let _ = writeln!(
                 out,
-                "type {params_prefix}{name} = {{ {} }}{unboxed_suffix}",
+                "type {params_prefix}{name} = {manifest_eq}{{ {} }}{unboxed_suffix}",
                 f_s.join("; ")
             );
         }
@@ -500,12 +509,52 @@ fn format_sem_sig_inline(arena: &TypeArena, sig_id: SigId) -> String {
                     name, sig_id: ps, ..
                 } => {
                     let pname = name.as_ref().map_or("_", UpperIdent::as_str);
-                    let ps_s = format_sem_sig_inline(arena, *ps);
+                    let raw_ps = format_sem_sig_inline(arena, *ps);
+                    let ps_s = if pname == "_" {
+                        raw_ps
+                    } else {
+                        raw_ps.replace(&format!("{pname}."), "")
+                    };
                     format!("functor ({pname} : {ps_s}) -> {res_s}")
                 }
             }
         }
     }
+}
+
+/// Strips standalone `<mname>.` prefixes not preceded by `.` or an identifier character so
+/// types declared inside `module M : sig ... end` unparse as `t` rather than unbound `M.t`
+/// while preserving outer paths such as `Atomic.Loc.t`.
+///
+/// # Arguments
+/// * `sig_text` - Inline `sig ... end` text.
+/// * `mname` - Enclosing submodule name.
+///
+/// # Returns
+/// Canonical signature text with unqualified `<mname>.` prefixes removed.
+fn strip_unqualified_self_mod_prefix(sig_text: &str, mname: &str) -> String {
+    let needle = format!("{mname}.");
+    let bytes = sig_text.as_bytes();
+    let mut out = String::with_capacity(sig_text.len());
+    let mut cursor = 0;
+    while let Some(rel) = sig_text.get(cursor..).and_then(|s| s.find(&needle)) {
+        let pos = cursor.saturating_add(rel);
+        let preceded_by_path = pos > 0
+            && bytes.get(pos.saturating_sub(1)).is_some_and(|&b| {
+                b == b'.' || olang_types::compiler::is_ocaml_ident_continue(char::from(b))
+            });
+        if let Some(prefix) = sig_text.get(cursor..pos) {
+            out.push_str(prefix);
+        }
+        if preceded_by_path {
+            out.push_str(&needle);
+        }
+        cursor = pos.saturating_add(needle.len());
+    }
+    if let Some(tail) = sig_text.get(cursor..) {
+        out.push_str(tail);
+    }
+    out
 }
 
 /// Formats operator value names in parentheses (`( + )`).
@@ -547,6 +596,93 @@ const fn variance_prefix(v: Variance) -> &'static str {
     }
 }
 
+/// Returns the topological build rank for standard-library `.ocmi` stems so single-pass
+/// interface registration resolves upstream modules (`stdlib`, `uchar`, `sys`, `seq`, etc.) first.
+///
+/// # Arguments
+/// * `path` - Candidate `.ocmi` path.
+///
+/// # Returns
+/// Monotonic topological rank (`0` for `stdlib.ocmi`, `1..` for ordered stdlib stems, `usize::MAX` for user units).
+fn ocmi_topological_rank(path: &Path) -> usize {
+    const ORDER: [&str; 65] = [
+        "stdlib",
+        "camlinternalformatbasics",
+        "camlinternalatomic",
+        "sys",
+        "obj",
+        "repr",
+        "uchar",
+        "bool",
+        "unit",
+        "char",
+        "int",
+        "option",
+        "result",
+        "either",
+        "pair",
+        "fun",
+        "seq",
+        "list",
+        "listlabels",
+        "bytes",
+        "byteslabels",
+        "string",
+        "stringlabels",
+        "float",
+        "int32",
+        "int64",
+        "nativeint",
+        "array",
+        "arraylabels",
+        "iarray",
+        "dynarray",
+        "buffer",
+        "camlinternallazy",
+        "lazy",
+        "effect",
+        "atomic",
+        "mutex",
+        "condition",
+        "semaphore",
+        "domain",
+        "gc",
+        "weak",
+        "ephemeron",
+        "hashtbl",
+        "map",
+        "set",
+        "queue",
+        "stack",
+        "pqueue",
+        "digest",
+        "random",
+        "camlinternalmod",
+        "camlinternaloo",
+        "oo",
+        "callback",
+        "marshal",
+        "printexc",
+        "in_channel",
+        "out_channel",
+        "camlinternalformat",
+        "printf",
+        "format",
+        "scanf",
+        "filename",
+        "arg",
+    ];
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    ORDER
+        .iter()
+        .position(|&known| known == stem)
+        .unwrap_or(usize::MAX)
+}
+
 /// Scans `include_dirs` (`-I <dir>`) for `*.ocmi` files, decoding and registering each module in `env`!
 ///
 /// # Arguments
@@ -569,15 +705,46 @@ pub fn load_include_ocmi_dirs(
             continue;
         }
         let mut files = fs.list_files_recursive(dir)?;
-        files.sort();
+        files.sort_by(|a, b| {
+            ocmi_topological_rank(a)
+                .cmp(&ocmi_topological_rank(b))
+                .then_with(|| a.cmp(b))
+        });
+        let mut pending = Vec::new();
         for fpath in files {
             if fpath.extension().and_then(|e| e.to_str()) != Some("ocmi") {
                 continue;
             }
             let raw = fs.read_bytes(&fpath)?;
             let cmi = CompiledInterface::decode_bytes(&fpath, &raw)?;
-            register_decoded_cmi(&fpath, &cmi, arena, env)?;
-            loaded = loaded.saturating_add(1);
+            let parsed = parse_interface_with_source_map(&fpath, &cmi.canonical_signature)?;
+            pending.push((cmi, parsed));
+        }
+        while !pending.is_empty() {
+            let mut deferred = Vec::new();
+            let mut progressed = false;
+            let mut first_err: Option<OlangError> = None;
+            for (cmi, parsed) in pending {
+                match register_parsed_cmi(&cmi.module_name, &parsed.0, &parsed.1, arena, env) {
+                    Ok(()) => {
+                        loaded = loaded.saturating_add(1);
+                        progressed = true;
+                    }
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                        deferred.push((cmi, parsed));
+                    }
+                }
+            }
+            if !progressed {
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+                break;
+            }
+            pending = deferred;
         }
     }
     Ok(loaded)
@@ -600,12 +767,33 @@ pub fn register_decoded_cmi(
     env: &mut LexicalEnv,
 ) -> OlangResult<()> {
     let (iface_unit, smap) = parse_interface_with_source_map(cmi_path, &cmi.canonical_signature)?;
+    register_parsed_cmi(&cmi.module_name, &iface_unit, &smap, arena, env)
+}
+
+/// Elaborates a pre-parsed interface AST and registers `module_name` into `arena` and `env`.
+///
+/// # Arguments
+/// * `module_name` - Capitalized module name (`"List"`, `"Effect"`, etc.).
+/// * `iface_unit` - Pre-parsed [`olang_syntax::ast::InterfaceUnit`].
+/// * `smap` - Companion [`olang_syntax::source_map::SourceMap`].
+/// * `arena` - Mutable [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+///
+/// # Errors
+/// Returns [`OlangError`] if signature elaboration fails (e.g. forward module dependency).
+fn register_parsed_cmi(
+    module_name: &str,
+    iface_unit: &olang_syntax::ast::InterfaceUnit,
+    smap: &olang_syntax::source_map::SourceMap,
+    arena: &mut TypeArena,
+    env: &mut LexicalEnv,
+) -> OlangResult<()> {
     let mut scratch_syms = SymbolTable::new();
     let mut local_env = env.clone();
     let body = {
         let mut tc = TypeChecker::new(
             &iface_unit.arena,
-            &smap,
+            smap,
             arena,
             &mut local_env,
             &mut scratch_syms,
@@ -614,6 +802,6 @@ pub fn register_decoded_cmi(
     };
     let sig_id = arena.alloc_sig(SemSig::Structure(Box::new(body)));
     let mstamp = arena.fresh_stamp();
-    env.insert_module(&cmi.module_name, mstamp, sig_id, None);
+    env.insert_module(module_name, mstamp, sig_id, None);
     Ok(())
 }

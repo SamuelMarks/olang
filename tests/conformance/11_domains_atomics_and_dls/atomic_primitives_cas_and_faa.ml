@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/07-domains-atomics-and-memory-model.md#atomics-and-memory-model
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 let rec treiber_push (head : int list Atomic.t) (v : int) : unit =

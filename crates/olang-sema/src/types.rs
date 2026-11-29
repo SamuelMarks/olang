@@ -700,10 +700,12 @@ pub enum SemSig {
 }
 
 /// Runtime module block thinning coercion witness computed during `(M : S)` ascription.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ModuleCoercion {
     /// For each exported [`DynamicSlot`] in target signature `S`, the source slot index in `M`.
     pub exported_to_source_slots: Vec<usize>,
+    /// Nested submodule coercions keyed by exported slot index in `exported_to_source_slots`.
+    pub sub_coercions: BTreeMap<usize, Self>,
 }
 
 /// Central rollback-capable type, row, stamp, skolem, and signature arena for `olang-sema`.
@@ -1207,6 +1209,22 @@ impl TypeArena {
     #[must_use]
     pub fn get_type_decl(&self, stamp: StampId) -> Option<&TypeDeclInfo> {
         self.type_decls.get(&stamp)
+    }
+
+    /// Iterates over all registered `(StampId, TypeDeclInfo)` entries in deterministic order.
+    ///
+    /// # Returns
+    /// Iterator of `(&StampId, &TypeDeclInfo)` pairs.
+    pub fn type_decls_iter(&self) -> impl Iterator<Item = (&StampId, &TypeDeclInfo)> {
+        self.type_decls.iter()
+    }
+
+    /// Iterates over all allocated [`SemSig`] entries in [`TypeArena`].
+    ///
+    /// # Returns
+    /// Slice iterator over [`SemSig`].
+    pub fn sigs_iter(&self) -> std::slice::Iter<'_, SemSig> {
+        self.sigs.iter()
     }
 
     /// Records a branch-local GADT type equation `skolem == rhs` on the undoable trail.
@@ -1845,7 +1863,19 @@ impl TypeArena {
                 domain,
                 codomain,
             } => {
-                let dom_s = self.fmt_inner(*domain, true, var_names, visited_rows);
+                let eff_dom = if matches!(label, ParamLabel::Optional(_)) {
+                    match self.repr(*domain).and_then(|root| self.get(root)) {
+                        Ok(Ty::Constr { stamp, args, .. })
+                            if *stamp == builtin_stamps::OPTION && args.len() == 1 =>
+                        {
+                            args.first().copied().unwrap_or(*domain)
+                        }
+                        _ => *domain,
+                    }
+                } else {
+                    *domain
+                };
+                let dom_s = self.fmt_inner(eff_dom, true, var_names, visited_rows);
                 let cod_s = self.fmt_inner(*codomain, false, var_names, visited_rows);
                 let prefix = match label {
                     ParamLabel::Nolabel => dom_s,

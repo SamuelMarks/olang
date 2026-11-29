@@ -270,11 +270,35 @@ pub(crate) fn eliminate_dead_pure_ops(fn_spec: &mut FunctionSpec) {
     }
 }
 
+/// Collects SSA value IDs mutated in-place by `hloml.mutate_field` inside `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to inspect.
+///
+/// # Returns
+/// [`BTreeSet`] of mutated base block SSA IDs.
+fn collect_mutated_ssa_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut mutated = BTreeSet::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name, operands, ..
+            } = op
+                && op_name == "hloml.mutate_field"
+            {
+                mutated.insert(hloml_op_at(operands, 0).id);
+            }
+        }
+    }
+    mutated
+}
+
 /// Folds `hloml.box_val` -> `hloml.unbox_val` and `hloml.pack_module` -> `hloml.unpack_module` inside `fn_spec`.
 ///
 /// # Arguments
 /// * `fn_spec` - [`FunctionSpec`] to fold in place.
 fn fold_pack_unpack_and_box_in_fn(fn_spec: &mut FunctionSpec) {
+    let mutated_ids = collect_mutated_ssa_ids(fn_spec);
     let mut raw_i64_consts: BTreeMap<u32, i64> = BTreeMap::new();
     let mut hloml_int_consts: BTreeMap<u32, i64> = BTreeMap::new();
     let mut boxed_origins: BTreeMap<u32, SsaVal> = BTreeMap::new();
@@ -322,7 +346,7 @@ fn fold_pack_unpack_and_box_in_fn(fn_spec: &mut FunctionSpec) {
                         subst.insert(res.id, orig);
                         continue;
                     }
-                } else if op_name == "hloml.pack_module" {
+                } else if op_name == "hloml.pack_module" && !mutated_ids.contains(&res.id) {
                     packed_modules.insert(res.id, operands.clone());
                 } else if op_name == "hloml.unpack_module"
                     && let Some(comps) = packed_modules.get(&op0.id)
@@ -440,6 +464,7 @@ fn clone_specialized_module_fn(
 fn collect_packed_modules_in_fn(
     fn_spec: &FunctionSpec,
 ) -> (BTreeMap<u32, Vec<SsaVal>>, BTreeMap<u32, String>) {
+    let mutated_ids = collect_mutated_ssa_ids(fn_spec);
     let mut packed_defs: BTreeMap<u32, Vec<SsaVal>> = BTreeMap::new();
     let mut closure_callees: BTreeMap<u32, String> = BTreeMap::new();
     let mut functor_callees: BTreeMap<u32, String> = BTreeMap::new();
@@ -455,7 +480,7 @@ fn collect_packed_modules_in_fn(
             {
                 let op0 = hloml_op_at(operands, 0);
                 let res = hloml_op_at(results, 0);
-                if op_name == "hloml.pack_module" {
+                if op_name == "hloml.pack_module" && !mutated_ids.contains(&res.id) {
                     packed_defs.insert(res.id, operands.clone());
                     if operands.len() == 1
                         && let Some(sym) = closure_callees.get(&op0.id)

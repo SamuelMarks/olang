@@ -14,6 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 olang-corpus.workspace = true
+olang-driver.workspace = true
 olang-error.workspace = true
 olang-fuzz-gen.workspace = true
 olang-lit-tools.workspace = true

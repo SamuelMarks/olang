@@ -907,6 +907,7 @@ fn run_ast_lowering_edges(
         String::from("UnboxedUnit"),
         olang_lower_hloml::CtorDesc {
             runtime_tag: 0,
+            arity: 0,
             unboxed: UnboxedFlag::Unboxed,
             flavor: olang_lower_hloml::CtorFlavor::Adt,
             inline_fields: Vec::new(),
@@ -1089,6 +1090,7 @@ fn exercise_error_and_tuple_sem_edges(
         String::from("InlineEdge"),
         olang_lower_hloml::CtorDesc {
             runtime_tag: 0,
+            arity: 1,
             unboxed: UnboxedFlag::Boxed,
             flavor: olang_lower_hloml::CtorFlavor::Adt,
             inline_fields: vec![String::from("ix")],

@@ -1253,12 +1253,12 @@ extern "C" fn sample_cl_add2(_ds: *mut CamlDomainState, a: i64, b: i64) -> i64 {
 /// # Returns
 /// Newly allocated inner closure.
 extern "C" fn sample_cl_make_adder(_ds: *mut CamlDomainState, a: i64) -> i64 {
-    // SAFETY: Allocating 3-word closure `[sample_cl_add2, arity=1, env0=a]`.
+    // SAFETY: Allocating 3-word closure `[sample_cl_add2, Val_long(arity=1), env0=a]`.
     unsafe {
         let cl = from_c_val(caml_alloc_shr(3, BlockTag::Closure.to_byte()));
         if let Ok(p) = cl.as_block_ptr() {
             p.write(u64::try_from(cl2_addr(sample_cl_add2)).unwrap_or(0));
-            p.add(1).write(1);
+            p.add(1).write(3);
             p.add(2).write(a.cast_unsigned());
         }
         cl.raw().cast_signed()
@@ -1317,7 +1317,7 @@ unsafe fn build_test_closure(code_addr: usize, arity: u64, caps: &[RuntimeValue]
         // SAFETY: `cl` has `caps.len() + 2` words.
         unsafe {
             p.write(u64::try_from(code_addr).unwrap_or(0));
-            p.add(1).write(arity);
+            p.add(1).write((arity << 1) | 1);
             for (i, c) in caps.iter().enumerate() {
                 p.add(i.saturating_add(2)).write(c.raw());
             }
@@ -2265,7 +2265,9 @@ fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
         let cl_null = build_test_closure(0, 1, &[]);
         let cl_zero_ar = build_test_closure(cl1_addr(sample_cl_inc), 1, &[]);
         from_c_val(cl_zero_ar).as_block_ptr()?.add(1).write(0);
-        let cl_7w = build_test_closure(addr6, 1, &[RuntimeValue::UNIT; 6]);
+        let cl_7w = build_test_closure(addr6, 1, &[RuntimeValue::from_i64_wrapping(1); 6]);
+        let _ = olang_rt_apply1(ds, from_c_val(cl_7w).raw().cast_signed(), 3);
+        let cl_81w = build_test_closure(addr6, 1, &[RuntimeValue::UNIT; 80]);
         let raw_unw_jh = Box::into_raw(Box::new(std::thread::spawn(|| -> ArchCatchOutcome {
             std::panic::resume_unwind(Box::new(0_u8))
         })));
@@ -2290,8 +2292,8 @@ fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
         expect_caml_unwind("apply1(zero_arity)", || {
             olang_rt_apply1(ds, from_c_val(cl_zero_ar).raw().cast_signed(), 1)
         })?;
-        expect_caml_unwind("apply1(7w)", || {
-            olang_rt_apply1(ds, from_c_val(cl_7w).raw().cast_signed(), 1)
+        expect_caml_unwind("apply1(81w)", || {
+            olang_rt_apply1(ds, from_c_val(cl_81w).raw().cast_signed(), 1)
         })?;
         expect_caml_unwind("apply1(imm)", || olang_rt_apply1(ds, 1, 1))?;
         expect_caml_unwind("apply_n(0)", || olang_rt_apply_n(ds, 1, 0, ptr::null()))?;

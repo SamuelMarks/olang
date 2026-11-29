@@ -949,7 +949,7 @@ module K1 = struct
     end)
 
   (** Unseeded weak-key hash table functor for 1-key ephemerons. *)
-  module Make (H : Hashtbl.HashedType) = struct
+  module Make (H : Hashtbl.HashedType) : S with type key = H.t = struct
     module SeededH = struct
       type t = H.t
       let equal = H.equal
@@ -1154,7 +1154,8 @@ module K2 = struct
     end)
 
   (** Unseeded 2-key weak hash table functor. *)
-  module Make (H1 : Hashtbl.HashedType) (H2 : Hashtbl.HashedType) = struct
+  module Make (H1 : Hashtbl.HashedType) (H2 : Hashtbl.HashedType) :
+    S with type key = H1.t * H2.t = struct
     module S1 = struct
       type t = H1.t
       let equal = H1.equal
@@ -1390,7 +1391,7 @@ module Kn = struct
     end)
 
   (** Unseeded [n]-key weak hash table functor. *)
-  module Make (H : Hashtbl.HashedType) = struct
+  module Make (H : Hashtbl.HashedType) : S with type key = H.t array = struct
     module SeededH = struct
       type t = H.t
       let equal = H.equal

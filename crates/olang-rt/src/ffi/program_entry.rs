@@ -1,0 +1,1607 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Program startup, `Sys.argv`/frametable registration, catch regions, and `Stdlib` primitives.
+
+use std::ffi::c_char;
+use std::fmt::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+use olang_error::{OlangError, OlangResult};
+use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
+
+use crate::arch::ArchCatchOutcome;
+use crate::compare::{FloatNanPolicy, StructuralOrdering, compare_values};
+use crate::domain::CamlDomainState;
+use crate::gc_minor::FrametableDescriptor;
+use crate::marshal::{alloc_boxed_int32, alloc_boxed_int64, alloc_boxed_nativeint};
+use crate::value::{EXN_PACKET_TAG_BYTE, FORWARD_TAG_BYTE, RuntimeValue};
+
+use super::{
+    AllocTarget, alloc_block_internal, alloc_exn_packet_named, c_str_bytes, catch_caml_exception,
+    ensure_thread_domain_ptr, from_c_val, or_raise_invalid_arg, raise_named_with_rust_str,
+    raise_raw_bucket_noreturn, runtime_ops::olang_rt_apply1, to_c_val, with_global_inner,
+    write_block_words_unchecked,
+};
+
+/// Channel direction and buffering state managed by `GlobalFfiInner::open_channels`.
+#[derive(Debug)]
+pub(crate) struct RuntimeChannel {
+    /// Underlying OS descriptor number (`0` = stdin, `1` = stdout, `2` = stderr, `>= 3` = file).
+    pub(crate) fd: i64,
+    /// Optional owned [`File`] handle for descriptors opened via `caml_sys_open`.
+    pub(crate) file: Option<File>,
+    /// Pending buffered output bytes flushed by `caml_ml_flush` / `Stdlib.do_at_exit`.
+    pub(crate) write_buf: Vec<u8>,
+    /// Whether this channel is registered in `caml_ml_out_channels_list`.
+    pub(crate) is_output: ChannelKind,
+    /// Whether this channel remains open.
+    pub(crate) state: ChannelLifecycle,
+}
+
+/// Direction tag distinguishing input and output channels without boolean flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelKind {
+    /// Input descriptor (`in_channel`).
+    Input,
+    /// Output descriptor (`out_channel`).
+    Output,
+}
+
+/// Open/closed lifecycle state of a [`RuntimeChannel`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChannelLifecycle {
+    /// Descriptor is active.
+    Open,
+    /// Descriptor has been closed via `caml_ml_close_channel`.
+    Closed,
+}
+
+/// Records process `arg_count` / `arg_ptrs` in the global runtime state prior to `Stdlib` startup.
+///
+/// # Arguments
+/// * `arg_count` - Argument count passed to C `main`.
+/// * `arg_ptrs` - Pointer to `arg_count` NUL-terminated C argument strings.
+///
+/// # Safety
+/// Caller must ensure `arg_ptrs` is either `NULL` (when `arg_count <= 0`) or points to `arg_count` valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_init_argv(arg_count: i32, arg_ptrs: *const *const c_char) {
+    let mut parsed = Vec::new();
+    if let Ok(cnt) = usize::try_from(arg_count)
+        && cnt > 0
+        && !arg_ptrs.is_null()
+    {
+        for idx in 0..cnt {
+            // SAFETY: `idx < cnt` within caller-supplied `arg_ptrs` array.
+            let c_ptr = unsafe { *arg_ptrs.add(idx) };
+            // SAFETY: `c_ptr` is `NULL` or a NUL-terminated C string.
+            let text = String::from_utf8_lossy(unsafe { c_str_bytes(c_ptr) }).into_owned();
+            parsed.push(text);
+        }
+    }
+    if parsed.is_empty() {
+        parsed.push(String::from("olang"));
+    }
+    with_global_inner(|inner| {
+        inner.argv_strings = parsed;
+    });
+}
+
+/// Registers a dense `@olang_frametable_<unit>` word array (`[count, loc, slots, bitmap, ...]`).
+///
+/// # Arguments
+/// * `unit_id` - Unique compilation unit ordinal mixed into synthetic safepoint keys.
+/// * `table_ptr` - Pointer to the unit's static `i64` frametable array.
+///
+/// # Safety
+/// Caller must pass `NULL` or a valid pointer to `[count, (loc, slots, bitmap) * count]`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_register_unit_frametable(unit_id: i64, table_ptr: *const i64) {
+    if table_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Word 0 of `@olang_frametable_<unit>` stores the non-negative site count.
+    let count_raw = unsafe { *table_ptr };
+    let Ok(count) = usize::try_from(count_raw) else {
+        return;
+    };
+    let unit_prefix = unit_id.cast_unsigned() << 48;
+    with_global_inner(|inner| {
+        for idx in 0..count {
+            let base = idx.saturating_mul(3).saturating_add(1);
+            // SAFETY: Static frametable has `1 + 3 * count` `i64` words.
+            let packed_loc = unsafe { *table_ptr.add(base) }.cast_unsigned();
+            // SAFETY: `base + 1 < 1 + 3 * count`.
+            let num_slots = u32::try_from(unsafe { *table_ptr.add(base.saturating_add(1)) }.max(0))
+                .unwrap_or(0);
+            // SAFETY: `base + 2 < 1 + 3 * count`.
+            let bitmap = unsafe { *table_ptr.add(base.saturating_add(2)) }.cast_unsigned();
+            let mut offsets = Vec::new();
+            for bit in 0..64_u32 {
+                if ((bitmap >> bit) & 1) == 1 {
+                    offsets.push(i32::try_from(bit.saturating_mul(8)).unwrap_or(0));
+                }
+            }
+            inner.frametables.register_descriptor(FrametableDescriptor {
+                return_pc: unit_prefix ^ packed_loc,
+                frame_size_bytes: num_slots.saturating_mul(8),
+                live_root_byte_offsets: offsets,
+            });
+        }
+    });
+}
+
+/// Executes `body ()` inside a hardware exception trap, invoking `handler exn` if an exception is raised.
+///
+/// # Arguments
+/// * `body` - Unit-to-value OCaml closure `RuntimeValue`.
+/// * `handler` - Exception-to-value OCaml closure `RuntimeValue`.
+///
+/// # Returns
+/// Result of `body ()` or `handler exn`.
+///
+/// # Safety
+/// Caller must pass valid live `Closure_tag` blocks `body` and `handler`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_try_region(body: i64, handler: i64) -> i64 {
+    let ds = ensure_thread_domain_ptr();
+    let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
+    let outcome = catch_caml_exception(|| {
+        // SAFETY: `body` is a live unary closure receiving `()`.
+        let out = unsafe { olang_rt_apply1(ds, body, unit_bits) };
+        RuntimeValue::from_raw(out.cast_unsigned())
+    });
+    match outcome {
+        ArchCatchOutcome::Returned(bits) => bits.cast_signed(),
+        ArchCatchOutcome::Raised(exn_bits) => {
+            // SAFETY: `handler` is a live unary closure receiving the caught exception packet.
+            unsafe { olang_rt_apply1(ds, handler, exn_bits.cast_signed()) }
+        }
+    }
+}
+
+/// Escapes an OCaml string payload for `Fatal error: exception ...` formatting.
+///
+/// # Arguments
+/// * `bytes` - Raw string byte slice.
+///
+/// # Returns
+/// Double-quoted OCaml-escaped string literal.
+fn escape_exn_string(bytes: &[u8]) -> String {
+    let mut out = String::from("\"");
+    for &b in bytes {
+        match b {
+            b'\\' => out.push_str("\\\\"),
+            b'"' => out.push_str("\\\""),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            0x20..=0x7E => out.push(char::from(b)),
+            other => {
+                let _ = write!(out, "\\{other:03}");
+            }
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Formats a single exception constructor argument for uncaught exception reporting.
+///
+/// # Arguments
+/// * `arg` - Exception payload [`RuntimeValue`].
+///
+/// # Returns
+/// Formatted argument representation (`42`, `"msg"`, or `"_"`).
+fn format_exn_arg(arg: RuntimeValue) -> String {
+    if let Ok(i) = arg.to_int63() {
+        return i.raw().to_string();
+    }
+    // SAFETY: `string_bytes()` checks block alignment, non-nullness, and `BlockTag::String`.
+    if let Ok(bytes) = unsafe { arg.string_bytes() } {
+        return escape_exn_string(bytes);
+    }
+    String::from("_")
+}
+
+/// Formats an uncaught OCaml exception packet identically to OCaml 5.5.2 (`OCAMLRUNPARAM="b=0"`).
+///
+/// # Arguments
+/// * `bucket` - Caught exception [`RuntimeValue`].
+///
+/// # Returns
+/// `"Fatal error: exception <Name>...\n"` diagnostic line.
+#[must_use]
+pub fn format_uncaught_exception(bucket: RuntimeValue) -> String {
+    // SAFETY: Inspecting live exception packet `bucket` when it is a heap block.
+    if let Ok(hdr) = unsafe { bucket.read_header() }
+        && hdr.tag == BlockTag::Structured(EXN_PACKET_TAG_BYTE)
+    {
+        let wosize = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        if wosize >= 2 {
+            let name_idx = wosize.saturating_sub(1);
+            let arity = wosize.saturating_sub(2);
+            // SAFETY: `name_idx < wosize`.
+            let name_str = unsafe { bucket.read_field(name_idx) }
+                .ok()
+                // SAFETY: `name_rv` in an `EXN_PACKET_TAG_BYTE` packet is a `String_tag` block.
+                .and_then(|nv| unsafe { nv.string_bytes().ok() })
+                .map_or_else(
+                    || String::from("Exn"),
+                    |b| String::from_utf8_lossy(b).into_owned(),
+                );
+            if arity == 0 {
+                return format!("Fatal error: exception {name_str}\n");
+            }
+            let mut parts = Vec::with_capacity(arity);
+            for idx in 0..arity {
+                // SAFETY: `idx < arity < wosize`.
+                let pv = unsafe { bucket.read_field(idx) }.unwrap_or(RuntimeValue::UNIT);
+                parts.push(format_exn_arg(pv));
+            }
+            return format!("Fatal error: exception {name_str}({})\n", parts.join(", "));
+        }
+    }
+    String::from("Fatal error: exception Out_of_memory\n")
+}
+
+/// Runs the synthesized `@olang_program_entry` function on the main domain, catching uncaught OCaml
+/// exceptions (`stderr` + exit code `2`) and returning `0` on normal completion.
+///
+/// # Arguments
+/// * `entry_fn` - Generated `@olang_program_entry(%domain) -> i64` entrypoint.
+///
+/// # Returns
+/// Process exit status code (`0` on normal return, `2` on uncaught exception or null entrypoint).
+///
+/// # Safety
+/// Caller must pass `None` or a valid compiled `@olang_program_entry` function pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_run_main(
+    entry_fn: Option<unsafe extern "C" fn(*mut CamlDomainState) -> i64>,
+) -> i32 {
+    let Some(entry) = entry_fn else {
+        return 2;
+    };
+    let main_anchor: u64 = 0;
+    let main_top = (&raw const main_anchor).addr();
+    super::with_thread_domain(|tctx| tctx.hw_fibers.update_root_stack_top(main_top));
+    let ds = ensure_thread_domain_ptr();
+    let outcome = catch_caml_exception(|| {
+        // SAFETY: Invoking compiled `@olang_program_entry` with valid main-domain pointer `ds`.
+        let res = unsafe { entry(ds) };
+        RuntimeValue::from_raw(res.cast_unsigned())
+    });
+    match outcome {
+        ArchCatchOutcome::Returned(_) => {
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            0
+        }
+        ArchCatchOutcome::Raised(bits) => {
+            let bucket = RuntimeValue::from_raw(bits);
+            if let Some(exit_code) = extract_sys_exit_code(bucket) {
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                return exit_code;
+            }
+            let msg = format_uncaught_exception(bucket);
+            let _ = std::io::stderr().write_all(msg.as_bytes());
+            let _ = std::io::stderr().flush();
+            2
+        }
+    }
+}
+
+/// Checks whether `bucket` is a synthetic `__olang_sys_exit` termination packet from `caml_sys_exit`.
+///
+/// # Arguments
+/// * `bucket` - Caught [`RuntimeValue`].
+///
+/// # Returns
+/// `Some(exit_code)` when `bucket` carries `"__olang_sys_exit"`, else `None`.
+fn extract_sys_exit_code(bucket: RuntimeValue) -> Option<i32> {
+    // SAFETY: Inspecting live `EXN_PACKET_TAG_BYTE` packet.
+    let hdr = unsafe { bucket.read_header().ok()? };
+    if (hdr.tag, hdr.wosize_words) != (BlockTag::Structured(EXN_PACKET_TAG_BYTE), 3) {
+        return None;
+    }
+    // SAFETY: `wosize_words == 3` verified above.
+    let name_rv = unsafe { bucket.read_field(2).ok()? };
+    // SAFETY: Field 2 of `EXN_PACKET_TAG_BYTE` packet is a `String_tag` block.
+    let name_bytes = unsafe { name_rv.string_bytes().ok()? };
+    if name_bytes != b"__olang_sys_exit" {
+        return None;
+    }
+    // SAFETY: Field 0 holds the tagged exit code.
+    let code_rv = unsafe { bucket.read_field(0).ok()? };
+    let raw = code_rv.to_int63().ok()?.raw();
+    Some(i32::try_from(raw).unwrap_or(1))
+}
+
+/// Extracts argument `idx` from `params`, returning `RuntimeValue::UNIT` if out of bounds.
+///
+/// # Arguments
+/// * `params` - Raw `i64` parameter slice.
+/// * `idx` - 0-based parameter index.
+///
+/// # Returns
+/// Decoded [`RuntimeValue`].
+fn arg_rv(params: &[i64], idx: usize) -> RuntimeValue {
+    RuntimeValue::from_raw(params.get(idx).copied().unwrap_or(1).cast_unsigned())
+}
+
+/// Reads an untagged `i64` from `params[idx]`.
+///
+/// # Arguments
+/// * `params` - Raw `i64` parameter slice.
+/// * `idx` - 0-based parameter index.
+///
+/// # Returns
+/// Untagged 63-bit integer widened to `i64`.
+fn arg_i64(params: &[i64], idx: usize) -> i64 {
+    arg_rv(params, idx).to_int63().map_or(0, OcamlInt63::raw)
+}
+
+/// Reads an unboxed `f64` from boxed `Double_tag` `params[idx]`.
+///
+/// # Arguments
+/// * `params` - Raw `i64` parameter slice.
+/// * `idx` - 0-based parameter index.
+///
+/// # Returns
+/// Unboxed `f64`.
+fn arg_f64(params: &[i64], idx: usize) -> f64 {
+    let rv = arg_rv(params, idx);
+    // SAFETY: Caller passes a live `Double_tag` block for float primitives.
+    or_raise_invalid_arg(unsafe { rv.read_double() })
+}
+
+/// Boxes an `f64` on the heap as `Double_tag` (`253`).
+///
+/// # Arguments
+/// * `val` - Unboxed `f64`.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn box_f64(val: f64) -> i64 {
+    // SAFETY: Delegating to `caml_copy_double`.
+    from_c_val(unsafe { super::caml_copy_double(val) })
+        .raw()
+        .cast_signed()
+}
+
+/// Allocates an OCaml `String_tag` block initialized from `bytes`.
+///
+/// # Arguments
+/// * `bytes` - Source byte slice.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn alloc_str_bits(bytes: &[u8]) -> i64 {
+    let rv = or_raise_invalid_arg(with_global_inner(|inner| {
+        inner.major_heap.alloc_string(bytes)
+    }));
+    rv.raw().cast_signed()
+}
+
+/// Reads the raw `i64` payload from a 2-word `Custom_tag` (`int64` / `nativeint`) block.
+///
+/// # Arguments
+/// * `rv` - Boxed custom integer [`RuntimeValue`].
+///
+/// # Returns
+/// Payload `i64`.
+fn read_custom_i64(rv: RuntimeValue) -> i64 {
+    let ptr = or_raise_invalid_arg(rv.as_block_ptr());
+    // SAFETY: Word 1 of 2-word `Custom_tag` block stores the 64-bit integer payload.
+    unsafe { ptr.add(1).read().cast_signed() }
+}
+
+/// Reads the raw `i32` payload from a 2-word `Custom_tag` (`int32`) block.
+///
+/// # Arguments
+/// * `rv` - Boxed `int32` [`RuntimeValue`].
+///
+/// # Returns
+/// Payload `i32`.
+fn read_custom_i32(rv: RuntimeValue) -> i32 {
+    let ptr = or_raise_invalid_arg(rv.as_block_ptr());
+    // SAFETY: Word 1 of 2-word `Custom_tag` block stores the 32-bit integer payload.
+    unsafe { ptr.add(1).cast::<i32>().read_unaligned() }
+}
+
+/// Boxes an `i64` into an OCaml `int64` `Custom_tag` block.
+///
+/// # Arguments
+/// * `v` - Raw `i64`.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn box_i64(v: i64) -> i64 {
+    let rv = or_raise_invalid_arg(with_global_inner(|inner| {
+        alloc_boxed_int64(&mut inner.major_heap, v)
+    }));
+    rv.raw().cast_signed()
+}
+
+/// Boxes an `i32` into an OCaml `int32` `Custom_tag` block.
+///
+/// # Arguments
+/// * `v` - Raw `i32`.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn box_i32(v: i32) -> i64 {
+    let rv = or_raise_invalid_arg(with_global_inner(|inner| {
+        alloc_boxed_int32(&mut inner.major_heap, v)
+    }));
+    rv.raw().cast_signed()
+}
+
+/// Boxes an `i64` into an OCaml `nativeint` `Custom_tag` block.
+///
+/// # Arguments
+/// * `v` - Raw `i64`.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn box_nativeint(v: i64) -> i64 {
+    let rv = or_raise_invalid_arg(with_global_inner(|inner| {
+        alloc_boxed_nativeint(&mut inner.major_heap, v)
+    }));
+    rv.raw().cast_signed()
+}
+
+/// Flushes buffered bytes on channel `ch_id` (`1` -> stdout, `2` -> stderr, or owned `File`).
+///
+/// # Arguments
+/// * `ch_id` - Channel handle integer.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on underlying OS file write/flush error.
+fn flush_channel_by_id(ch_id: i64) -> OlangResult<()> {
+    let pending = with_global_inner(|inner| -> OlangResult<Option<(i64, Vec<u8>)>> {
+        let Some(ch) = inner.open_channels.get_mut(&ch_id) else {
+            return Ok(None);
+        };
+        if ch.write_buf.is_empty() {
+            return Ok(None);
+        }
+        let data = core::mem::take(&mut ch.write_buf);
+        if let Some(ref mut f) = ch.file {
+            f.write_all(&data)
+                .and_then(|()| f.flush())
+                .map_err(|e| OlangError::RuntimeFault {
+                    subsystem: "io",
+                    reason: e.to_string(),
+                })?;
+            return Ok(None);
+        }
+        Ok(Some((ch.fd, data)))
+    })?;
+    if let Some((fd, data)) = pending {
+        if fd == 2 {
+            let _ = std::io::stderr()
+                .write_all(&data)
+                .and_then(|()| std::io::stderr().flush());
+        } else {
+            let _ = std::io::stdout()
+                .write_all(&data)
+                .and_then(|()| std::io::stdout().flush());
+        }
+    }
+    Ok(())
+}
+
+/// Dispatches comparison and 63-bit integer `%...` intrinsics.
+///
+/// # Arguments
+/// * `prim` - Intrinsic name starting with `'%'`.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_percent_int_and_cmp(prim: &str, params: &[i64]) -> Option<i64> {
+    let out: RuntimeValue = match prim {
+        "%identity" | "%opaque" | "%obj_magic" => arg_rv(params, 0),
+        "%ignore" => RuntimeValue::UNIT,
+        "%boolnot" => RuntimeValue::from_bool(arg_i64(params, 0) == 0),
+        "%eq" => RuntimeValue::from_bool(arg_rv(params, 0) == arg_rv(params, 1)),
+        "%noteq" => RuntimeValue::from_bool(arg_rv(params, 0) != arg_rv(params, 1)),
+        "%equal" | "%notequal" | "%lessthan" | "%lessequal" | "%greaterthan" | "%greaterequal"
+        | "%compare" => eval_structural_cmp_intrinsic(prim, params),
+        "%negint" => RuntimeValue::from_i64_wrapping(0_i64.wrapping_sub(arg_i64(params, 0))),
+        "%addint" => {
+            RuntimeValue::from_i64_wrapping(arg_i64(params, 0).wrapping_add(arg_i64(params, 1)))
+        }
+        "%subint" => {
+            RuntimeValue::from_i64_wrapping(arg_i64(params, 0).wrapping_sub(arg_i64(params, 1)))
+        }
+        "%mulint" => {
+            RuntimeValue::from_i64_wrapping(arg_i64(params, 0).wrapping_mul(arg_i64(params, 1)))
+        }
+        "%divint" | "%modint" => eval_div_mod_intrinsic(prim, params),
+        "%andint" => RuntimeValue::from_i64_wrapping(arg_i64(params, 0) & arg_i64(params, 1)),
+        "%orint" => RuntimeValue::from_i64_wrapping(arg_i64(params, 0) | arg_i64(params, 1)),
+        "%xorint" => RuntimeValue::from_i64_wrapping(arg_i64(params, 0) ^ arg_i64(params, 1)),
+        "%lslint" | "%lsrint" | "%asrint" => eval_shift_int_intrinsic(prim, params),
+        _ => return dispatch_percent_mem_and_numeric(prim, params),
+    };
+    Some(out.raw().cast_signed())
+}
+
+/// Evaluates structural comparison `%...` intrinsics.
+///
+/// # Arguments
+/// * `prim` - Comparison intrinsic name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// Tagged boolean or ordering [`RuntimeValue`].
+fn eval_structural_cmp_intrinsic(prim: &str, params: &[i64]) -> RuntimeValue {
+    let policy = if prim == "%compare" {
+        FloatNanPolicy::TotalOrder
+    } else {
+        FloatNanPolicy::Ieee754
+    };
+    // SAFETY: Both operands are live OCaml values.
+    let ord = or_raise_invalid_arg(unsafe {
+        compare_values(arg_rv(params, 0), arg_rv(params, 1), policy)
+    });
+    match prim {
+        "%compare" => RuntimeValue::from_i64_wrapping(ord.to_total_i64()),
+        "%equal" => RuntimeValue::from_bool(ord == StructuralOrdering::Equal),
+        "%notequal" => RuntimeValue::from_bool(ord != StructuralOrdering::Equal),
+        "%lessthan" => RuntimeValue::from_bool(ord == StructuralOrdering::Less),
+        "%lessequal" => RuntimeValue::from_bool(matches!(
+            ord,
+            StructuralOrdering::Less | StructuralOrdering::Equal
+        )),
+        "%greaterthan" => RuntimeValue::from_bool(ord == StructuralOrdering::Greater),
+        _ => RuntimeValue::from_bool(matches!(
+            ord,
+            StructuralOrdering::Greater | StructuralOrdering::Equal
+        )),
+    }
+}
+
+/// Evaluates `%divint` and `%modint`, raising `Division_by_zero` on zero divisor.
+///
+/// # Arguments
+/// * `prim` - `"%divint"` or `"%modint"`.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// Tagged quotient or remainder [`RuntimeValue`].
+fn eval_div_mod_intrinsic(prim: &str, params: &[i64]) -> RuntimeValue {
+    let b = arg_i64(params, 1);
+    if b == 0 {
+        let pkt = alloc_exn_packet_named("Division_by_zero", &[]);
+        // SAFETY: Unwinding `Division_by_zero` across active trap.
+        unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+    }
+    let a = arg_i64(params, 0);
+    let r = if prim == "%divint" {
+        a.checked_div(b).unwrap_or(a)
+    } else {
+        a.checked_rem(b).unwrap_or(0)
+    };
+    RuntimeValue::from_i64_wrapping(r)
+}
+
+/// Evaluates `%lslint`, `%lsrint`, and `%asrint` on 63-bit signed integers.
+///
+/// # Arguments
+/// * `prim` - Shift intrinsic name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// Tagged shifted [`RuntimeValue`].
+fn eval_shift_int_intrinsic(prim: &str, params: &[i64]) -> RuntimeValue {
+    let sh = u32::try_from(arg_i64(params, 1) & 63).unwrap_or(0);
+    match prim {
+        "%lslint" => RuntimeValue::from_i64_wrapping(arg_i64(params, 0).wrapping_shl(sh)),
+        "%lsrint" => {
+            let u = (arg_i64(params, 0).cast_unsigned() & ((1_u64 << 63) - 1)) >> sh;
+            RuntimeValue::from_i64_wrapping(u.cast_signed())
+        }
+        _ => RuntimeValue::from_i64_wrapping(arg_i64(params, 0).wrapping_shr(sh)),
+    }
+}
+
+/// Dispatches block field, exception raise, float, and boxed-int `%...` intrinsics.
+///
+/// # Arguments
+/// * `prim` - Intrinsic name starting with `'%'`.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_percent_mem_and_numeric(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "%field0" | "%obj_field" => {
+            let idx = if prim == "%field0" {
+                0
+            } else {
+                usize::try_from(arg_i64(params, 1).max(0)).unwrap_or(0)
+            };
+            // SAFETY: Reading live structured block field.
+            let rv = or_raise_invalid_arg(unsafe { arg_rv(params, 0).read_field(idx) });
+            Some(rv.raw().cast_signed())
+        }
+        "%field1" => {
+            // SAFETY: Reading field 1 of live pair block.
+            let rv = or_raise_invalid_arg(unsafe { arg_rv(params, 0).read_field(1) });
+            Some(rv.raw().cast_signed())
+        }
+        "%setfield0" | "%obj_set_field" => {
+            let (idx, val) = if prim == "%setfield0" {
+                (0_usize, arg_rv(params, 1))
+            } else {
+                (
+                    usize::try_from(arg_i64(params, 1).max(0)).unwrap_or(0),
+                    arg_rv(params, 2),
+                )
+            };
+            let ptr = or_raise_invalid_arg(arg_rv(params, 0).as_block_ptr());
+            // SAFETY: Generational write barrier on mutable field `idx`.
+            unsafe { super::caml_modify(ptr.add(idx).cast::<isize>(), to_c_val(val)) };
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "%makemutable" => {
+            let blk = or_raise_invalid_arg(alloc_block_internal(1, 0, AllocTarget::YoungPreferred));
+            // SAFETY: 1-word reference block.
+            unsafe { write_block_words_unchecked(blk, &[arg_rv(params, 0).raw()]) };
+            Some(blk.raw().cast_signed())
+        }
+        "%raise" | "%raise_notrace" | "%reraise" => {
+            // SAFETY: Raising OCaml exception packet across active trap.
+            unsafe { raise_raw_bucket_noreturn(arg_rv(params, 0).raw()) }
+        }
+        "%negfloat" => Some(box_f64(-arg_f64(params, 0))),
+        "%absfloat" => Some(box_f64(arg_f64(params, 0).abs())),
+        "%addfloat" => Some(box_f64(arg_f64(params, 0) + arg_f64(params, 1))),
+        "%subfloat" => Some(box_f64(arg_f64(params, 0) - arg_f64(params, 1))),
+        "%mulfloat" => Some(box_f64(arg_f64(params, 0) * arg_f64(params, 1))),
+        "%divfloat" => Some(box_f64(arg_f64(params, 0) / arg_f64(params, 1))),
+        "%floatofint" => {
+            let f = arg_i64(params, 0).to_string().parse::<f64>().unwrap_or(0.0);
+            Some(box_f64(f))
+        }
+        "%intoffloat" => {
+            let n = format!("{:.0}", arg_f64(params, 0).trunc())
+                .parse::<i64>()
+                .unwrap_or(0);
+            Some(RuntimeValue::from_i64_wrapping(n).raw().cast_signed())
+        }
+        _ => dispatch_percent_boxed_int_and_len(prim, params),
+    }
+}
+
+/// Dispatches boxed integer (`int64`/`int32`/`nativeint`) and length `%...` intrinsics.
+///
+/// # Arguments
+/// * `prim` - Intrinsic name starting with `'%'`.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_percent_boxed_int_and_len(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "%int64_neg" | "%nativeint_neg" => {
+            let v = 0_i64.wrapping_sub(read_custom_i64(arg_rv(params, 0)));
+            Some(if prim == "%int64_neg" {
+                box_i64(v)
+            } else {
+                box_nativeint(v)
+            })
+        }
+        "%int64_add" | "%int64_sub" | "%int64_mul" | "%int64_and" | "%int64_or" | "%int64_xor" => {
+            let a = read_custom_i64(arg_rv(params, 0));
+            let b = read_custom_i64(arg_rv(params, 1));
+            let r = match prim {
+                "%int64_add" => a.wrapping_add(b),
+                "%int64_sub" => a.wrapping_sub(b),
+                "%int64_mul" => a.wrapping_mul(b),
+                "%int64_and" => a & b,
+                "%int64_or" => a | b,
+                _ => a ^ b,
+            };
+            Some(box_i64(r))
+        }
+        "%int64_div" | "%int64_mod" => {
+            let b = read_custom_i64(arg_rv(params, 1));
+            if b == 0 {
+                let pkt = alloc_exn_packet_named("Division_by_zero", &[]);
+                // SAFETY: Raising `Division_by_zero` across active trap.
+                unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+            }
+            let a = read_custom_i64(arg_rv(params, 0));
+            let r = if prim == "%int64_div" {
+                a.checked_div(b).unwrap_or(a)
+            } else {
+                a.checked_rem(b).unwrap_or(0)
+            };
+            Some(box_i64(r))
+        }
+        "%int64_lsl" | "%int64_lsr" | "%int64_asr" => {
+            let a = read_custom_i64(arg_rv(params, 0));
+            let sh = u32::try_from(arg_i64(params, 1) & 63).unwrap_or(0);
+            let r = match prim {
+                "%int64_lsl" => a.wrapping_shl(sh),
+                "%int64_lsr" => (a.cast_unsigned().wrapping_shr(sh)).cast_signed(),
+                _ => a.wrapping_shr(sh),
+            };
+            Some(box_i64(r))
+        }
+        "%int64_of_int" => Some(box_i64(arg_i64(params, 0))),
+        "%int64_to_int" | "%nativeint_to_int" => Some(
+            RuntimeValue::from_i64_wrapping(read_custom_i64(arg_rv(params, 0)))
+                .raw()
+                .cast_signed(),
+        ),
+        "%int32_of_int" => Some(box_i32(i32::try_from(arg_i64(params, 0)).unwrap_or(0))),
+        "%int32_to_int" => Some(
+            RuntimeValue::from_i64_wrapping(i64::from(read_custom_i32(arg_rv(params, 0))))
+                .raw()
+                .cast_signed(),
+        ),
+        "%nativeint_of_int" => Some(box_nativeint(arg_i64(params, 0))),
+        "%string_length" | "%bytes_length" => {
+            // SAFETY: Reading byte length of `String_tag` block.
+            let len = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_len() });
+            Some(
+                RuntimeValue::from_i64_wrapping(i64::try_from(len).unwrap_or(0))
+                    .raw()
+                    .cast_signed(),
+            )
+        }
+        "%array_length" | "%obj_size" => {
+            // SAFETY: Reading `wosize` of live block.
+            let hdr = or_raise_invalid_arg(unsafe { arg_rv(params, 0).read_header() });
+            Some(
+                RuntimeValue::from_i64_wrapping(i64::try_from(hdr.wosize_words).unwrap_or(0))
+                    .raw()
+                    .cast_signed(),
+            )
+        }
+        _ => None,
+    }
+}
+
+/// Dispatches `String` and `Bytes` `caml_*` buffer primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_bytes_and_string_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_ml_string_length" | "caml_ml_bytes_length" => {
+            // SAFETY: `params[0]` is a live `String_tag` block.
+            let len = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_len() });
+            Some(
+                RuntimeValue::from_i64_wrapping(i64::try_from(len).unwrap_or(0))
+                    .raw()
+                    .cast_signed(),
+            )
+        }
+        "caml_create_bytes" | "caml_create_local_bytes" => {
+            let len = usize::try_from(arg_i64(params, 0)).unwrap_or_else(|_| {
+                raise_named_with_rust_str("Invalid_argument", "Bytes.create");
+            });
+            Some(alloc_str_bits(&vec![0_u8; len]))
+        }
+        "caml_string_of_bytes" | "caml_bytes_of_string" => {
+            Some(arg_rv(params, 0).raw().cast_signed())
+        }
+        "caml_fill_bytes" => {
+            let b_rv = arg_rv(params, 0);
+            let ofs = usize::try_from(arg_i64(params, 1).max(0)).unwrap_or(0);
+            let len = usize::try_from(arg_i64(params, 2).max(0)).unwrap_or(0);
+            let [fill_byte, ..] = arg_i64(params, 3).to_le_bytes();
+            // SAFETY: `b_rv` is a mutable `String_tag` block.
+            let slen = or_raise_invalid_arg(unsafe { b_rv.string_len() });
+            let ptr = or_raise_invalid_arg(b_rv.as_block_ptr()).cast::<u8>();
+            // SAFETY: `ptr` has `slen` payload bytes.
+            let dst = unsafe { core::slice::from_raw_parts_mut(ptr, slen) };
+            if let Some(sub) = dst.get_mut(ofs..ofs.saturating_add(len)) {
+                sub.fill(fill_byte);
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_blit_string" | "caml_blit_bytes" => {
+            blit_bytes_slice(params);
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_string_unsafe_get"
+        | "caml_bytes_unsafe_get"
+        | "caml_string_get"
+        | "caml_bytes_get" => {
+            let rv = arg_rv(params, 0);
+            let idx_i64 = arg_i64(params, 1);
+            // SAFETY: `rv` is a live `String_tag` block.
+            let bytes = or_raise_invalid_arg(unsafe { rv.string_bytes() });
+            let Some(&b) = usize::try_from(idx_i64).ok().and_then(|u| bytes.get(u)) else {
+                raise_named_with_rust_str("Invalid_argument", "index out of bounds");
+            };
+            Some(
+                RuntimeValue::from_i64_wrapping(i64::from(b))
+                    .raw()
+                    .cast_signed(),
+            )
+        }
+        "caml_bytes_unsafe_set" | "caml_bytes_set" => {
+            let rv = arg_rv(params, 0);
+            let idx_i64 = arg_i64(params, 1);
+            let [byte_val, ..] = arg_i64(params, 2).to_le_bytes();
+            // SAFETY: `rv` is a mutable `String_tag` block.
+            let slen = or_raise_invalid_arg(unsafe { rv.string_len() });
+            let ptr = or_raise_invalid_arg(rv.as_block_ptr()).cast::<u8>();
+            // SAFETY: `ptr` has `slen` payload bytes.
+            let slice = unsafe { core::slice::from_raw_parts_mut(ptr, slen) };
+            let Some(slot) = usize::try_from(idx_i64).ok().and_then(|u| slice.get_mut(u)) else {
+                raise_named_with_rust_str("Invalid_argument", "index out of bounds");
+            };
+            *slot = byte_val;
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        _ => dispatch_format_and_parse_prim(prim, params),
+    }
+}
+
+/// Copies `len` bytes from `params[0][params[1]..]` into `params[2][params[3]..]`.
+///
+/// # Arguments
+/// * `params` - `[src, src_pos, dst, dst_pos, len]`.
+fn blit_bytes_slice(params: &[i64]) {
+    let src_rv = arg_rv(params, 0);
+    let src_pos = usize::try_from(arg_i64(params, 1).max(0)).unwrap_or(0);
+    let dst_rv = arg_rv(params, 2);
+    let dst_pos = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
+    let len = usize::try_from(arg_i64(params, 4).max(0)).unwrap_or(0);
+    // SAFETY: Copying `src` slice to a temporary buffer to support overlapping `Bytes.blit`.
+    let src_vec = or_raise_invalid_arg(unsafe { src_rv.string_bytes() })
+        .get(src_pos..src_pos.saturating_add(len))
+        .unwrap_or_default()
+        .to_vec();
+    // SAFETY: `dst_rv` is a mutable `String_tag` block.
+    let dlen = or_raise_invalid_arg(unsafe { dst_rv.string_len() });
+    let dptr = or_raise_invalid_arg(dst_rv.as_block_ptr()).cast::<u8>();
+    // SAFETY: `dptr` has `dlen` payload bytes.
+    let dst = unsafe { core::slice::from_raw_parts_mut(dptr, dlen) };
+    if let Some(target) = dst.get_mut(dst_pos..dst_pos.saturating_add(src_vec.len())) {
+        target.copy_from_slice(&src_vec);
+    }
+}
+
+/// Dispatches integer/float formatting and string-parsing `caml_*` primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_format_and_parse_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_format_int" | "caml_int64_format" | "caml_int32_format" | "caml_nativeint_format" => {
+            // SAFETY: `params[0]` is format string `"%d"` / `"%x"` / `"%X"` / `"%o"` / `"%u"`.
+            let fmt_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+            let fmt_s = String::from_utf8_lossy(fmt_bytes);
+            let n = match prim {
+                "caml_format_int" => arg_i64(params, 1),
+                "caml_int32_format" => i64::from(read_custom_i32(arg_rv(params, 1))),
+                _ => read_custom_i64(arg_rv(params, 1)),
+            };
+            let formatted = if fmt_s.ends_with('x') {
+                format!("{n:x}")
+            } else if fmt_s.ends_with('X') {
+                format!("{n:X}")
+            } else if fmt_s.ends_with('o') {
+                format!("{n:o}")
+            } else if fmt_s.ends_with('u') {
+                format!("{}", n.cast_unsigned())
+            } else {
+                format!("{n}")
+            };
+            Some(alloc_str_bits(formatted.as_bytes()))
+        }
+        "caml_int_of_string"
+        | "caml_int64_of_string"
+        | "caml_int32_of_string"
+        | "caml_nativeint_of_string" => {
+            // SAFETY: `params[0]` is a live `String_tag` block.
+            let s_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+            let cleaned: String = String::from_utf8_lossy(s_bytes)
+                .trim()
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            let parsed = parse_signed_ocaml_int_str(&cleaned).unwrap_or_else(|| {
+                raise_named_with_rust_str("Failure", "int_of_string");
+            });
+            match prim {
+                "caml_int_of_string" => {
+                    Some(RuntimeValue::from_i64_wrapping(parsed).raw().cast_signed())
+                }
+                "caml_int32_of_string" => {
+                    let v32 = i32::try_from(parsed).unwrap_or_else(|_| {
+                        raise_named_with_rust_str("Failure", "Int32.of_string");
+                    });
+                    Some(box_i32(v32))
+                }
+                "caml_int64_of_string" => Some(box_i64(parsed)),
+                _ => Some(box_nativeint(parsed)),
+            }
+        }
+        "caml_format_float" => {
+            let s = format_g12_float(arg_f64(params, 1));
+            Some(alloc_str_bits(s.as_bytes()))
+        }
+        "caml_float_of_string" => {
+            // SAFETY: `params[0]` is a live `String_tag` block.
+            let s_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+            let cleaned: String = String::from_utf8_lossy(s_bytes)
+                .trim()
+                .chars()
+                .filter(|&c| c != '_')
+                .collect();
+            let Ok(v) = cleaned.parse::<f64>() else {
+                raise_named_with_rust_str("Failure", "float_of_string");
+            };
+            Some(box_f64(v))
+        }
+        _ => None,
+    }
+}
+
+/// Parses an OCaml decimal/hex/octal/binary integer string into `i64`.
+///
+/// # Arguments
+/// * `cleaned` - Whitespace-trimmed, `_`-stripped string.
+///
+/// # Returns
+/// `Some(i64)` on valid syntax, else `None`.
+fn parse_signed_ocaml_int_str(cleaned: &str) -> Option<i64> {
+    let (neg, rest) = cleaned
+        .strip_prefix('-')
+        .map_or((false, cleaned), |r| (true, r));
+    let body = rest.strip_prefix('+').unwrap_or(rest);
+    let (radix, digits) = match (body.get(..2), body.get(2..)) {
+        (Some("0x" | "0X"), Some(d)) => (16, d),
+        (Some("0o" | "0O"), Some(d)) => (8, d),
+        (Some("0b" | "0B"), Some(d)) => (2, d),
+        _ => (10, body),
+    };
+    let mag = u64::from_str_radix(digits, radix).ok()?;
+    Some(if neg {
+        0_i64.wrapping_sub(mag.cast_signed())
+    } else {
+        mag.cast_signed()
+    })
+}
+
+/// Formats a finite `f64` with `%.12g`-compatible significant digits.
+///
+/// # Arguments
+/// * `x` - Finite IEEE-754 `f64`.
+///
+/// # Returns
+/// Compact decimal or scientific string.
+fn format_g12_float(x: f64) -> String {
+    if x == 0.0 {
+        return if x.is_sign_negative() {
+            String::from("-0")
+        } else {
+            String::from("0")
+        };
+    }
+    let abs = x.abs();
+    if (1e-4..1e12).contains(&abs) {
+        let s = format!("{x:.12}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    } else {
+        format!("{x:e}")
+    }
+}
+
+/// Dispatches IEEE-754 transcendental/bitcast float primitives (`caml_*_float`, `caml_int64_*_float`).
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_float_math_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_int64_float_of_bits" => {
+            let bits = read_custom_i64(arg_rv(params, 0)).cast_unsigned();
+            Some(box_f64(f64::from_bits(bits)))
+        }
+        "caml_int64_bits_of_float" => Some(box_i64(arg_f64(params, 0).to_bits().cast_signed())),
+        "caml_sqrt_float" => Some(box_f64(arg_f64(params, 0).sqrt())),
+        "caml_exp_float" => Some(box_f64(arg_f64(params, 0).exp())),
+        "caml_log_float" => Some(box_f64(arg_f64(params, 0).ln())),
+        "caml_log10_float" => Some(box_f64(arg_f64(params, 0).log10())),
+        "caml_expm1_float" => Some(box_f64(arg_f64(params, 0).exp_m1())),
+        "caml_log1p_float" => Some(box_f64(arg_f64(params, 0).ln_1p())),
+        "caml_cos_float" => Some(box_f64(arg_f64(params, 0).cos())),
+        "caml_sin_float" => Some(box_f64(arg_f64(params, 0).sin())),
+        "caml_tan_float" => Some(box_f64(arg_f64(params, 0).tan())),
+        "caml_acos_float" => Some(box_f64(arg_f64(params, 0).acos())),
+        "caml_asin_float" => Some(box_f64(arg_f64(params, 0).asin())),
+        "caml_atan_float" => Some(box_f64(arg_f64(params, 0).atan())),
+        "caml_cosh_float" => Some(box_f64(arg_f64(params, 0).cosh())),
+        "caml_sinh_float" => Some(box_f64(arg_f64(params, 0).sinh())),
+        "caml_tanh_float" => Some(box_f64(arg_f64(params, 0).tanh())),
+        "caml_acosh_float" => Some(box_f64(arg_f64(params, 0).acosh())),
+        "caml_asinh_float" => Some(box_f64(arg_f64(params, 0).asinh())),
+        "caml_atanh_float" => Some(box_f64(arg_f64(params, 0).atanh())),
+        "caml_ceil_float" => Some(box_f64(arg_f64(params, 0).ceil())),
+        "caml_floor_float" => Some(box_f64(arg_f64(params, 0).floor())),
+        "caml_round_float" => Some(box_f64(arg_f64(params, 0).round())),
+        "caml_trunc_float" => Some(box_f64(arg_f64(params, 0).trunc())),
+        "caml_cbrt_float" => Some(box_f64(arg_f64(params, 0).cbrt())),
+        "caml_exp2_float" => Some(box_f64(arg_f64(params, 0).exp2())),
+        "caml_log2_float" => Some(box_f64(arg_f64(params, 0).log2())),
+        "caml_fma_float" => Some(box_f64(
+            arg_f64(params, 0).mul_add(arg_f64(params, 1), arg_f64(params, 2)),
+        )),
+        "caml_power_float" => Some(box_f64(arg_f64(params, 0).powf(arg_f64(params, 1)))),
+        "caml_atan2_float" => Some(box_f64(arg_f64(params, 0).atan2(arg_f64(params, 1)))),
+        "caml_hypot_float" => Some(box_f64(arg_f64(params, 0).hypot(arg_f64(params, 1)))),
+        "caml_copysign_float" => Some(box_f64(arg_f64(params, 0).copysign(arg_f64(params, 1)))),
+        "caml_fmod_float" => Some(box_f64(arg_f64(params, 0) % arg_f64(params, 1))),
+        "caml_ldexp_float" => {
+            let exp = i32::try_from(arg_i64(params, 1)).unwrap_or(0);
+            Some(box_f64(arg_f64(params, 0) * 2.0_f64.powi(exp)))
+        }
+        "caml_modf_float" => {
+            let x = arg_f64(params, 0);
+            let f_part = box_f64(x.fract()).cast_unsigned();
+            let i_part = box_f64(x.trunc()).cast_unsigned();
+            let pair =
+                or_raise_invalid_arg(alloc_block_internal(2, 0, AllocTarget::YoungPreferred));
+            // SAFETY: 2-word tuple `(fract, trunc)`.
+            unsafe { write_block_words_unchecked(pair, &[f_part, i_part]) };
+            Some(pair.raw().cast_signed())
+        }
+        _ => None,
+    }
+}
+
+/// Dispatches buffered output channel (`caml_ml_*`) primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_ml_open_descriptor_in" | "caml_ml_open_descriptor_out" => {
+            let fd = arg_i64(params, 0);
+            let is_output = if prim == "caml_ml_open_descriptor_out" {
+                ChannelKind::Output
+            } else {
+                ChannelKind::Input
+            };
+            let handle = with_global_inner(|inner| {
+                inner
+                    .open_channels
+                    .entry(fd)
+                    .or_insert_with(|| RuntimeChannel {
+                        fd,
+                        file: None,
+                        write_buf: Vec::new(),
+                        is_output,
+                        state: ChannelLifecycle::Open,
+                    });
+                fd
+            });
+            Some(RuntimeValue::from_i64_wrapping(handle).raw().cast_signed())
+        }
+        "caml_ml_out_channels_list" => Some(build_open_out_channels_list()),
+        "caml_ml_flush" => {
+            if let Err(err) = flush_channel_by_id(arg_i64(params, 0)) {
+                raise_named_with_rust_str("Sys_error", &err.to_string());
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_ml_output_char" => {
+            let ch_id = arg_i64(params, 0);
+            let [byte_val, ..] = arg_i64(params, 1).to_le_bytes();
+            with_global_inner(|inner| {
+                if let Some(ch) = inner.open_channels.get_mut(&ch_id) {
+                    ch.write_buf.push(byte_val);
+                }
+            });
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_ml_output" | "caml_ml_output_bytes" => {
+            let ch_id = arg_i64(params, 0);
+            let pos = usize::try_from(arg_i64(params, 2).max(0)).unwrap_or(0);
+            let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
+            // SAFETY: `params[1]` is a live `String_tag` block.
+            let data = or_raise_invalid_arg(unsafe { arg_rv(params, 1).string_bytes() })
+                .get(pos..pos.saturating_add(len))
+                .unwrap_or_default()
+                .to_vec();
+            with_global_inner(|inner| {
+                if let Some(ch) = inner.open_channels.get_mut(&ch_id) {
+                    ch.write_buf.extend_from_slice(&data);
+                }
+            });
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_ml_close_channel" => {
+            let ch_id = arg_i64(params, 0);
+            let _ = flush_channel_by_id(ch_id);
+            with_global_inner(|inner| {
+                if let Some(ch) = inner.open_channels.get_mut(&ch_id) {
+                    ch.file = None;
+                    ch.state = ChannelLifecycle::Closed;
+                }
+            });
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_ml_set_binary_mode" => Some(RuntimeValue::UNIT.raw().cast_signed()),
+        "caml_sys_open" => Some(sys_open_file_channel(params)),
+        "caml_ml_input" | "caml_ml_input_char" | "caml_ml_input_scan_line_full" => {
+            Some(dispatch_file_read_prim(prim, params))
+        }
+        "caml_ml_pos_in"
+        | "caml_ml_pos_out"
+        | "caml_ml_seek_in"
+        | "caml_ml_seek_out"
+        | "caml_ml_channel_size" => Some(dispatch_file_seek_prim(prim, params)),
+        "caml_sys_exit" => {
+            let code_rv = RuntimeValue::from_i64_wrapping(arg_i64(params, 0));
+            let pkt = alloc_exn_packet_named("__olang_sys_exit", &[code_rv.raw()]);
+            // SAFETY: Unwinding synthetic process-exit packet to `olang_rt_run_main`.
+            unsafe { raise_raw_bucket_noreturn(pkt.raw()) }
+        }
+        _ => dispatch_sys_env_prim(prim, params),
+    }
+}
+
+/// Constructs an OCaml cons-list of all open output channel handles.
+///
+/// # Returns
+/// Raw `i64` list head word.
+fn build_open_out_channels_list() -> i64 {
+    let ids: Vec<i64> = with_global_inner(|inner| {
+        inner
+            .open_channels
+            .iter()
+            .filter(|(_, ch)| {
+                ch.is_output == ChannelKind::Output && ch.state == ChannelLifecycle::Open
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    });
+    let mut list = RuntimeValue::from_i64_wrapping(0);
+    for id in ids.into_iter().rev() {
+        let cell = or_raise_invalid_arg(alloc_block_internal(2, 0, AllocTarget::YoungPreferred));
+        let hd = RuntimeValue::from_i64_wrapping(id);
+        // SAFETY: 2-word cons cell `[hd, list]`.
+        unsafe { write_block_words_unchecked(cell, &[hd.raw(), list.raw()]) };
+        list = cell;
+    }
+    list.raw().cast_signed()
+}
+
+/// Opens a host file according to OCaml `open_flag list` (`caml_sys_open`).
+///
+/// # Arguments
+/// * `params` - `[path_str, flag_list, perm]`.
+///
+/// # Returns
+/// Tagged synthetic descriptor ID (`>= 100`).
+fn sys_open_file_channel(params: &[i64]) -> i64 {
+    // SAFETY: `params[0]` is a live `String_tag` path.
+    let path_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+    let path_str = String::from_utf8_lossy(path_bytes).into_owned();
+    let mut flags = arg_rv(params, 1);
+    let mut opts = OpenOptions::new();
+    let mut is_out = ChannelKind::Input;
+    while flags.is_block() {
+        // SAFETY: Cons cell `[hd, tl]`.
+        let ord = unsafe { flags.read_field(0) }
+            .ok()
+            .and_then(|v| v.to_int63().ok())
+            .map_or(0, OcamlInt63::raw);
+        // SAFETY: Cons cell `[hd, tl]`.
+        flags = unsafe { flags.read_field(1) }.unwrap_or(RuntimeValue::UNIT);
+        match ord {
+            0 => {
+                opts.read(true);
+            }
+            1 => {
+                opts.write(true);
+                is_out = ChannelKind::Output;
+            }
+            2 => {
+                opts.append(true);
+                is_out = ChannelKind::Output;
+            }
+            3 => {
+                opts.create(true);
+            }
+            4 => {
+                opts.truncate(true);
+            }
+            5 => {
+                opts.create_new(true);
+            }
+            _ => {}
+        }
+    }
+    let Ok(file) = opts.open(&path_str) else {
+        raise_named_with_rust_str("Sys_error", &format!("{path_str}: open failed"));
+    };
+    let id = with_global_inner(|inner| {
+        let next_id = inner
+            .open_channels
+            .keys()
+            .next_back()
+            .copied()
+            .unwrap_or(99)
+            .max(99)
+            .saturating_add(1);
+        inner.open_channels.insert(
+            next_id,
+            RuntimeChannel {
+                fd: next_id,
+                file: Some(file),
+                write_buf: Vec::new(),
+                is_output: is_out,
+                state: ChannelLifecycle::Open,
+            },
+        );
+        next_id
+    });
+    RuntimeValue::from_i64_wrapping(id).raw().cast_signed()
+}
+
+/// Executes byte, char, and line reads on a [`RuntimeChannel`].
+///
+/// # Arguments
+/// * `prim` - Input primitive name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// Tagged result word.
+fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
+    let ch_id = arg_i64(params, 0);
+    match prim {
+        "caml_ml_input" => {
+            let dst_rv = arg_rv(params, 1);
+            let pos = usize::try_from(arg_i64(params, 2).max(0)).unwrap_or(0);
+            let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
+            let mut tmp = vec![0_u8; len];
+            let got = with_global_inner(|inner| {
+                inner
+                    .open_channels
+                    .get_mut(&ch_id)
+                    .and_then(|c| c.file.as_mut())
+                    .and_then(|f| f.read(&mut tmp).ok())
+                    .unwrap_or(0)
+            });
+            // SAFETY: `dst_rv` is a mutable `String_tag` block.
+            let dlen = or_raise_invalid_arg(unsafe { dst_rv.string_len() });
+            let dptr = or_raise_invalid_arg(dst_rv.as_block_ptr()).cast::<u8>();
+            // SAFETY: `dptr` has `dlen` payload bytes.
+            let dst = unsafe { core::slice::from_raw_parts_mut(dptr, dlen) };
+            if let (Some(src), Some(tgt)) =
+                (tmp.get(..got), dst.get_mut(pos..pos.saturating_add(got)))
+            {
+                tgt.copy_from_slice(src);
+            }
+            RuntimeValue::from_i64_wrapping(i64::try_from(got).unwrap_or(0))
+                .raw()
+                .cast_signed()
+        }
+        "caml_ml_input_char" => {
+            let mut one = [0_u8; 1];
+            let got = with_global_inner(|inner| {
+                inner
+                    .open_channels
+                    .get_mut(&ch_id)
+                    .and_then(|c| c.file.as_mut())
+                    .and_then(|f| f.read(&mut one).ok())
+                    .unwrap_or(0)
+            });
+            if got == 0 {
+                let pkt = alloc_exn_packet_named("End_of_file", &[]);
+                // SAFETY: Raising `End_of_file` across active trap.
+                unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+            }
+            RuntimeValue::from_i64_wrapping(i64::from(one[0]))
+                .raw()
+                .cast_signed()
+        }
+        _ => read_channel_line(ch_id),
+    }
+}
+
+/// Reads a single LF/CRLF-terminated line from `ch_id` (`caml_ml_input_scan_line_full`).
+///
+/// # Arguments
+/// * `ch_id` - Input channel handle.
+///
+/// # Returns
+/// Allocated `String_tag` line word.
+fn read_channel_line(ch_id: i64) -> i64 {
+    let mut line = Vec::new();
+    let mut one = [0_u8; 1];
+    let mut any = false;
+    loop {
+        let got = with_global_inner(|inner| {
+            inner
+                .open_channels
+                .get_mut(&ch_id)
+                .and_then(|c| c.file.as_mut())
+                .and_then(|f| f.read(&mut one).ok())
+                .unwrap_or(0)
+        });
+        if got == 0 {
+            break;
+        }
+        any = true;
+        if one[0] == b'\n' {
+            break;
+        }
+        if one[0] != b'\r' {
+            line.push(one[0]);
+        }
+    }
+    if !any {
+        let pkt = alloc_exn_packet_named("End_of_file", &[]);
+        // SAFETY: Raising `End_of_file` across active trap.
+        unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+    }
+    alloc_str_bits(&line)
+}
+
+/// Executes seek, stream position, and file size operations on a [`RuntimeChannel`].
+///
+/// # Arguments
+/// * `prim` - Channel position primitive name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// Tagged result word.
+fn dispatch_file_seek_prim(prim: &str, params: &[i64]) -> i64 {
+    let ch_id = arg_i64(params, 0);
+    let _ = flush_channel_by_id(ch_id);
+    match prim {
+        "caml_ml_seek_in" | "caml_ml_seek_out" => {
+            let pos = u64::try_from(arg_i64(params, 1).max(0)).unwrap_or(0);
+            with_global_inner(|inner| {
+                if let Some(f) = inner
+                    .open_channels
+                    .get_mut(&ch_id)
+                    .and_then(|c| c.file.as_mut())
+                {
+                    let _ = f.seek(SeekFrom::Start(pos));
+                }
+            });
+            RuntimeValue::UNIT.raw().cast_signed()
+        }
+        "caml_ml_pos_in" | "caml_ml_pos_out" => {
+            let pos = with_global_inner(|inner| {
+                inner
+                    .open_channels
+                    .get_mut(&ch_id)
+                    .and_then(|c| c.file.as_mut())
+                    .and_then(|f| f.stream_position().ok())
+                    .unwrap_or(0)
+            });
+            RuntimeValue::from_i64_wrapping(i64::try_from(pos).unwrap_or(0))
+                .raw()
+                .cast_signed()
+        }
+        _ => {
+            let sz = with_global_inner(|inner| {
+                inner
+                    .open_channels
+                    .get(&ch_id)
+                    .and_then(|c| c.file.as_ref())
+                    .and_then(|f| f.metadata().ok())
+                    .map_or(0, |m| m.len())
+            });
+            RuntimeValue::from_i64_wrapping(i64::try_from(sz).unwrap_or(0))
+                .raw()
+                .cast_signed()
+        }
+    }
+}
+
+/// Dispatches `Sys` argv, OS configuration, and environment primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_sys_env_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_sys_get_argv" | "caml_sys_argv" => {
+            let argv_vec = with_global_inner(|inner| inner.argv_strings.clone());
+            let exe_s = argv_vec.first().map_or("olang", String::as_str);
+            let exe_rv = RuntimeValue::from_raw(alloc_str_bits(exe_s.as_bytes()).cast_unsigned());
+            let mut elem_words = Vec::with_capacity(argv_vec.len());
+            for item in &argv_vec {
+                elem_words.push(alloc_str_bits(item.as_bytes()).cast_unsigned());
+            }
+            let arr = or_raise_invalid_arg(alloc_block_internal(
+                elem_words.len(),
+                0,
+                AllocTarget::MajorOnly,
+            ));
+            // SAFETY: `arr` has `elem_words.len()` slots.
+            unsafe { write_block_words_unchecked(arr, &elem_words) };
+            if prim == "caml_sys_argv" {
+                return Some(arr.raw().cast_signed());
+            }
+            let pair = or_raise_invalid_arg(alloc_block_internal(2, 0, AllocTarget::MajorOnly));
+            // SAFETY: `(executable_name, argv_array)` tuple.
+            unsafe { write_block_words_unchecked(pair, &[exe_rv.raw(), arr.raw()]) };
+            Some(pair.raw().cast_signed())
+        }
+        "caml_sys_executable_name" => {
+            let exe =
+                with_global_inner(|inner| inner.argv_strings.first().cloned().unwrap_or_default());
+            Some(alloc_str_bits(exe.as_bytes()))
+        }
+        "caml_sys_get_config" => {
+            let os_rv = RuntimeValue::from_raw(alloc_str_bits(b"Unix").cast_unsigned());
+            let ws_rv = RuntimeValue::from_i64_wrapping(64);
+            let be_rv = RuntimeValue::from_bool(cfg!(target_endian = "big"));
+            let tup = or_raise_invalid_arg(alloc_block_internal(3, 0, AllocTarget::MajorOnly));
+            // SAFETY: 3-tuple `(os_type, word_size, big_endian)`.
+            unsafe { write_block_words_unchecked(tup, &[os_rv.raw(), ws_rv.raw(), be_rv.raw()]) };
+            Some(tup.raw().cast_signed())
+        }
+        "caml_sys_const_word_size" => Some(RuntimeValue::from_i64_wrapping(64).raw().cast_signed()),
+        "caml_sys_const_int_size" => Some(RuntimeValue::from_i64_wrapping(63).raw().cast_signed()),
+        "caml_sys_const_big_endian"
+        | "caml_sys_const_ostype_win32"
+        | "caml_sys_const_ostype_cygwin" => Some(RuntimeValue::FALSE.raw().cast_signed()),
+        "caml_sys_const_ostype_unix" => Some(RuntimeValue::TRUE.raw().cast_signed()),
+        "caml_sys_getenv" => {
+            // SAFETY: `params[0]` is a `String_tag` environment variable name.
+            let key_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+            let key = String::from_utf8_lossy(key_bytes);
+            let Ok(val) = std::env::var(key.as_ref()) else {
+                let pkt = alloc_exn_packet_named("Not_found", &[]);
+                // SAFETY: Raising `Not_found` across active trap.
+                unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+            };
+            Some(alloc_str_bits(val.as_bytes()))
+        }
+        "caml_sys_file_exists" => {
+            // SAFETY: `params[0]` is a `String_tag` path.
+            let p_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+            let exists = std::path::Path::new(String::from_utf8_lossy(p_bytes).as_ref()).exists();
+            Some(RuntimeValue::from_bool(exists).raw().cast_signed())
+        }
+        "caml_sys_getcwd" => {
+            let cwd = std::env::current_dir().unwrap_or_default();
+            Some(alloc_str_bits(cwd.to_string_lossy().as_bytes()))
+        }
+        _ => dispatch_gc_obj_domain_prim(prim, params),
+    }
+}
+
+/// Dispatches `Obj`, `Lazy`, `Gc`, `Domain`, and `Printexc` runtime queries.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_gc_obj_domain_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_lazy_make_forward" => {
+            let blk = or_raise_invalid_arg(alloc_block_internal(
+                1,
+                FORWARD_TAG_BYTE,
+                AllocTarget::YoungPreferred,
+            ));
+            // SAFETY: 1-word `Forward_tag` block.
+            unsafe { write_block_words_unchecked(blk, &[arg_rv(params, 0).raw()]) };
+            Some(blk.raw().cast_signed())
+        }
+        "caml_record_backtrace" => Some(RuntimeValue::UNIT.raw().cast_signed()),
+        "caml_backtrace_status" => Some(RuntimeValue::FALSE.raw().cast_signed()),
+        _ => None,
+    }
+}
+
+/// Unified table-driven dispatcher for `%...` intrinsics and `stdlib/*.ml` `caml_*` runtime primitives.
+///
+/// # Arguments
+/// * `prim_str_bits` - Raw `String_tag` `RuntimeValue` naming the target `%...` or `caml_*` primitive.
+/// * `num_args` - Number of `i64` parameters at `arg_ptr`.
+/// * `arg_ptr` - Pointer to `num_args` `i64` parameter words (may be `NULL` when `num_args == 0`).
+///
+/// # Returns
+/// Raw `i64` OCaml `RuntimeValue` result word.
+///
+/// # Safety
+/// Caller must pass a live `String_tag` block in `prim_str_bits` and `num_args` readable words at `arg_ptr`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_stdlib_prim(
+    prim_str_bits: i64,
+    num_args: i64,
+    arg_ptr: *const i64,
+) -> i64 {
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
+    // SAFETY: Delegating to non-inlined implementation with `caller_sp` anchored at the OCaml boundary.
+    unsafe { olang_rt_stdlib_prim_inner(prim_str_bits, num_args, arg_ptr, caller_sp) }
+}
+
+/// Non-inlined body of [`olang_rt_stdlib_prim`] so Rust locals and callee-saved register spills
+/// reside strictly below `caller_sp` during conservative stack GC scans.
+///
+/// # Arguments
+/// * `prim_str_bits` - `String_tag` block naming the primitive.
+/// * `num_args` - Number of `i64` words at `arg_ptr`.
+/// * `arg_ptr` - Argument array pointer.
+/// * `caller_sp` - Stack pointer captured at the OCaml-to-Rust entry boundary.
+///
+/// # Returns
+/// Resulting OCaml `RuntimeValue` bits.
+///
+/// # Safety
+/// Caller must pass a valid `String_tag` block and `num_args` readable `i64` words at `arg_ptr`.
+#[inline(never)]
+unsafe fn olang_rt_stdlib_prim_inner(
+    prim_str_bits: i64,
+    num_args: i64,
+    arg_ptr: *const i64,
+    caller_sp: usize,
+) -> i64 {
+    let name_rv = RuntimeValue::from_raw(prim_str_bits.cast_unsigned());
+    // SAFETY: `name_rv` is a static or heap `String_tag` block naming the primitive.
+    let prim_bytes = or_raise_invalid_arg(unsafe { name_rv.string_bytes() });
+    let prim = String::from_utf8_lossy(prim_bytes);
+    let params: &[i64] = match usize::try_from(num_args) {
+        Ok(cnt) if cnt > 0 && !arg_ptr.is_null() => {
+            // SAFETY: `arg_ptr` points to `cnt` valid `i64` words.
+            unsafe { core::slice::from_raw_parts(arg_ptr, cnt) }
+        }
+        _ => &[],
+    };
+
+    if prim.starts_with('%')
+        && let Some(res) = dispatch_percent_int_and_cmp(&prim, params)
+    {
+        return res;
+    }
+    if let Some(res) = dispatch_bytes_and_string_prim(&prim, params)
+        .or_else(|| dispatch_float_math_prim(&prim, params))
+        .or_else(|| dispatch_channel_out_prim(&prim, params))
+        .or_else(|| dispatch_gc_obj_domain_prim(&prim, params))
+        .or_else(|| {
+            super::concurrency_and_gc::dispatch_concurrency_gc_sys_prim(&prim, params, caller_sp)
+        })
+    {
+        return res;
+    }
+    raise_named_with_rust_str(
+        "Failure",
+        &format!("unsupported runtime primitive '{prim}'"),
+    )
+}

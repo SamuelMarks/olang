@@ -333,10 +333,10 @@ module K1 : sig
   end
 
   (** Unseeded weak-key hash table functor. *)
-  module Make (_ : Hashtbl.HashedType) : S
+  module Make (H : Hashtbl.HashedType) : S with type key = H.t
 
   (** Seeded weak-key hash table functor. *)
-  module MakeSeeded (_ : Hashtbl.SeededHashedType) : SeededS
+  module MakeSeeded (H : Hashtbl.SeededHashedType) : SeededS with type key = H.t
 end
 
 (** Two-key (`2`-key) conjunctive ephemerons retaining data iff BOTH keys remain reachable. *)
@@ -435,10 +435,12 @@ module K2 : sig
   end
 
   (** Unseeded 2-key weak hash table functor. *)
-  module Make (_ : Hashtbl.HashedType) (_ : Hashtbl.HashedType) : S
+  module Make (H1 : Hashtbl.HashedType) (H2 : Hashtbl.HashedType) :
+    S with type key = H1.t * H2.t
 
   (** Seeded 2-key weak hash table functor. *)
-  module MakeSeeded (_ : Hashtbl.SeededHashedType) (_ : Hashtbl.SeededHashedType) : SeededS
+  module MakeSeeded (H1 : Hashtbl.SeededHashedType) (H2 : Hashtbl.SeededHashedType) :
+    SeededS with type key = H1.t * H2.t
 end
 
 (** Arity-[n] conjunctive ephemerons retaining data iff ALL [n] keys remain reachable. *)
@@ -518,8 +520,8 @@ module Kn : sig
   end
 
   (** Unseeded [n]-key weak hash table functor. *)
-  module Make (_ : Hashtbl.HashedType) : S
+  module Make (H : Hashtbl.HashedType) : S with type key = H.t array
 
   (** Seeded [n]-key weak hash table functor. *)
-  module MakeSeeded (_ : Hashtbl.SeededHashedType) : SeededS
+  module MakeSeeded (H : Hashtbl.SeededHashedType) : SeededS with type key = H.t array
 end

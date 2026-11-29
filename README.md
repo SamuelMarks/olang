@@ -4,6 +4,7 @@
 
 ![doc coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen)
 ![test coverage](https://img.shields.io/badge/test_coverage-100%25-brightgreen)
+[![CI & Release](https://github.com/SamuelMarks/olang/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/olang/actions/workflows/ci.yml)
 
 **`olang`** is a clean-room **OCaml 5.x** compiler frontend, multi-level MLIR dialect suite, and differential verification harness written in **Rust** atop **LLVM / MLIR 23** (`melior` + `mlir-sys`). Modeled directly on the architecture and testing discipline of **[LLVM Flang](https://flang.llvm.org/)** (`flang -fc1`, `HLFIR` → `FIR`, `fir-opt`, `llvm-lit`, and `FileCheck`), `olang` brings OCaml 5—including **algebraic effect handlers**, **multicore domains**, **GADTs**, **row-polymorphic variants and objects**, **applicative/generative functors**, and **generational GC / C FFI semantics**—into the LLVM ecosystem under the **`Apache-2.0 WITH LLVM-exception`** license.
 

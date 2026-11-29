@@ -2,7 +2,7 @@
 """Primary llvm-lit configuration for the olang clean-room OCaml 5.x test suite.
 
 Configures test suffixes, scratch execution directory, environment propagation,
-and Flang-style tool substitutions (%olang_opt, %olang_fc1, %olang_test, %FileCheck).
+and Flang-style tool substitutions (%olang_opt, %olang_fc1, %olang_test, %olang, %FileCheck).
 """
 
 import os
@@ -40,6 +40,7 @@ config.substitutions.append(
 config.substitutions.append(
     ("%olang_test", getattr(config, "olang_test_bin", "olang-test"))
 )
+config.substitutions.append(("%olang", getattr(config, "olang_bin", "olang")))
 config.substitutions.append(
     ("%FileCheck", getattr(config, "filecheck_bin", "FileCheck"))
 )

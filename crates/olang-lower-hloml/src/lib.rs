@@ -24,15 +24,15 @@ use olang_sema::{
     SemaConfig, TypedModule, check_implementation, check_interface,
     checker::SemaDiagnostic,
     types::{
-        AtomicFieldFlag, CtorPayload, PrimTy, SemTypeKind, Ty, TypeArena, TypeId, UnboxedFlag,
-        builtin_stamps,
+        AtomicFieldFlag, CtorInfo, CtorPayload, PrimTy, SemSig, SemTypeKind, Ty, TypeArena, TypeId,
+        UnboxedFlag, builtin_stamps,
     },
 };
 use olang_syntax::{
     ast::{
         ArrayKind, AstArena, AttrPayload, Attribute, BoolLit, CallArg, Constant, ConstructorArgs,
         ConstructorHead, DirectionFlag, ExceptionDecl, ExceptionDeclKind, Expr, ExternalDecl,
-        IndexBracket, ModPath, PolyVariantField, QualIdent, RecordExprField, TypeDecl,
+        IndexBracket, ModPath, MutableFlag, PolyVariantField, QualIdent, RecordExprField, TypeDecl,
         TypeDeclKind, TypeExpr, TypeExtension, ValueName,
     },
     lexer::IntSuffix,
@@ -57,8 +57,8 @@ use closure_lower::{
 };
 use module_object_lower::{
     ActiveObjectSelf, ClassDesc, ModValDesc, apply_module_coercion, lower_clone_object,
-    lower_immediate_object, lower_let_local_item, lower_mod_expr, lower_new_instance,
-    lower_send_method, lower_set_inst_var, lower_struct_items_into_slots, resolve_mod_path_val,
+    lower_immediate_object, lower_let_local_item, lower_new_instance, lower_send_method,
+    lower_set_inst_var, lower_struct_items_into_slots, resolve_mod_path_val,
 };
 use pattern_compile::{
     bind_irrefutable_pattern, collect_pattern_vars, lower_match_expr, lower_try_expr,
@@ -89,12 +89,27 @@ pub enum CtorFlavor {
 pub struct CtorDesc {
     /// Independent 0-based constructor tag within its nullary or payload partition.
     pub runtime_tag: i64,
+    /// Declared constructor payload arity (`0` for nullary, `1` for single-arg, `>= 2` for multi-arg).
+    pub arity: usize,
     /// Whether the owning type carries `[@@unboxed]` single-field erasure.
     pub unboxed: UnboxedFlag,
     /// Constructor runtime family (`Adt`, `Exn`, or `Effect`).
     pub flavor: CtorFlavor,
     /// Ordered inline-record field names when declared with `C of { ... }`.
     pub inline_fields: Vec<String>,
+}
+
+/// Direct-call descriptor for a mutually recursive peer function in the active `let rec` group.
+#[derive(Clone, Debug)]
+pub struct DirectRecPeer {
+    /// Lifted MLIR symbol name (`@Unit__rec_name_N`).
+    pub sym: String,
+    /// Prefix environment + peer closure SSA arguments forwarded verbatim on direct calls.
+    pub prefix_args: Vec<SsaVal>,
+    /// Declared runtime parameter arity (`>= 1`).
+    pub arity: usize,
+    /// Lifted function return [`MlirType`].
+    pub ret_ty: MlirType,
 }
 
 /// Runtime record field lowering metadata.
@@ -106,6 +121,8 @@ pub struct FieldDesc {
     pub atomic: AtomicFieldFlag,
     /// Whether the single-field record carries `[@@unboxed]`.
     pub unboxed: UnboxedFlag,
+    /// Whether ANY field of the owning record type is `mutable` or `[@atomic]`.
+    pub has_mutable_field: bool,
     /// Full ordered field names of the owning record type.
     pub all_fields: Vec<String>,
 }
@@ -121,6 +138,8 @@ pub struct ExternalDesc {
     pub arity: usize,
     /// Lowered result [`MlirType`].
     pub ret_ty: MlirType,
+    /// Optional `[@unboxed]` / `[@untagged]` C ABI descriptor (`"f64,i32,...->f64"`).
+    pub abi_sig: Option<String>,
 }
 
 /// Stateful lowering context shared across all `hloml` lowering submodules.
@@ -137,6 +156,8 @@ pub struct LowerCtx<'a> {
     pub val_env: BTreeMap<String, SsaVal>,
     /// Active scope's module bindings (`ModName -> ModValDesc`).
     pub mod_env: BTreeMap<String, ModValDesc>,
+    /// Dynamic slot lists for local `module type` declarations (`ModTypeName -> [slot_name]`).
+    pub local_mod_type_slots: BTreeMap<String, Vec<String>>,
     /// Parameter label/default descriptors for known functions (`name -> specs`).
     pub fn_params: BTreeMap<String, Vec<ClosureParamSpec>>,
     /// Registered variant, exception, and effect constructors (`CtorName -> CtorDesc`).
@@ -151,6 +172,10 @@ pub struct LowerCtx<'a> {
     pub classes: BTreeMap<String, ClassDesc>,
     /// Active enclosing object `self` and instance-variable slot map.
     pub active_self: Option<ActiveObjectSelf>,
+    /// Active recursive function peers eligible for direct `func.call` TCO (`name -> DirectRecPeer`).
+    pub rec_peers: BTreeMap<String, DirectRecPeer>,
+    /// Nesting depth inside dynamic scopes (functions, functors, local modules/exceptions).
+    pub dynamic_scope_depth: u32,
 }
 
 impl<'a> LowerCtx<'a> {
@@ -165,38 +190,41 @@ impl<'a> LowerCtx<'a> {
     #[must_use]
     pub fn new(typed: &'a TypedModule, ast: &'a AstArena) -> Self {
         let mut ctors = BTreeMap::new();
-        for (name, tag) in [
-            ("None", 0),
-            ("Some", 0),
-            ("Ok", 0),
-            ("Error", 1),
-            ("Left", 0),
-            ("Right", 1),
+        for (name, tag, arity) in [
+            ("None", 0, 0),
+            ("Some", 0, 1),
+            ("Ok", 0, 1),
+            ("Error", 1, 1),
+            ("Left", 0, 1),
+            ("Right", 1, 1),
         ] {
             ctors.insert(
                 String::from(name),
                 CtorDesc {
                     runtime_tag: tag,
+                    arity,
                     unboxed: UnboxedFlag::Boxed,
                     flavor: CtorFlavor::Adt,
                     inline_fields: Vec::new(),
                 },
             );
         }
-        for exn_name in [
-            "Exit",
-            "Not_found",
-            "Division_by_zero",
-            "Invalid_argument",
-            "Failure",
-            "Match_failure",
-            "Assert_failure",
-            "Out_of_memory",
+        for (exn_name, arity) in [
+            ("Exit", 0),
+            ("Not_found", 0),
+            ("Division_by_zero", 0),
+            ("Invalid_argument", 1),
+            ("Failure", 1),
+            ("Match_failure", 1),
+            ("Assert_failure", 1),
+            ("Undefined_recursive_module", 1),
+            ("Out_of_memory", 0),
         ] {
             ctors.insert(
                 String::from(exn_name),
                 CtorDesc {
                     runtime_tag: 0,
+                    arity,
                     unboxed: UnboxedFlag::Boxed,
                     flavor: CtorFlavor::Exn,
                     inline_fields: Vec::new(),
@@ -210,9 +238,11 @@ impl<'a> LowerCtx<'a> {
                 slot_index: 0,
                 atomic: AtomicFieldFlag::Standard,
                 unboxed: UnboxedFlag::Boxed,
+                has_mutable_field: true,
                 all_fields: vec![String::from("contents")],
             },
         );
+        seed_arena_ctors_and_fields(&typed.arena, &mut ctors, &mut fields);
         Self {
             typed,
             ast,
@@ -220,6 +250,7 @@ impl<'a> LowerCtx<'a> {
             sym_seq: 0,
             val_env: BTreeMap::new(),
             mod_env: BTreeMap::new(),
+            local_mod_type_slots: BTreeMap::new(),
             fn_params: BTreeMap::new(),
             ctors,
             fields,
@@ -227,6 +258,8 @@ impl<'a> LowerCtx<'a> {
             externals: BTreeMap::new(),
             classes: BTreeMap::new(),
             active_self: None,
+            rec_peers: BTreeMap::new(),
+            dynamic_scope_depth: 0,
         }
     }
 
@@ -263,6 +296,177 @@ impl<'a> LowerCtx<'a> {
                 lower_type_id(&self.typed.arena, tid)
             })
     }
+
+    /// Resolves `fname` against the nominal record [`TypeId`] `sem_ty` (chasing type aliases),
+    /// falling back to `self.fields` when `sem_ty` is `None` or polymorphic.
+    ///
+    /// # Arguments
+    /// * `sem_ty` - Optional nominal record [`TypeId`].
+    /// * `fname` - Field identifier string.
+    ///
+    /// # Returns
+    /// Resolved [`FieldDesc`] when found.
+    #[must_use]
+    pub fn resolve_field_for_sem_ty(
+        &self,
+        sem_ty: Option<TypeId>,
+        fname: &str,
+    ) -> Option<FieldDesc> {
+        let mut cur_opt = sem_ty;
+        for _ in 0..8 {
+            let Some(tid) = cur_opt else { break };
+            let Ok(root) = self.typed.arena.repr(tid) else {
+                break;
+            };
+            let Ok(Ty::Constr { stamp, .. }) = self.typed.arena.get(root) else {
+                break;
+            };
+            let Some(decl) = self.typed.arena.get_type_decl(*stamp) else {
+                break;
+            };
+            if let SemTypeKind::Record(rfields) = &decl.kind {
+                if let Some(rf) = rfields.iter().find(|f| f.name == fname) {
+                    let all_fields: Vec<String> = rfields.iter().map(|f| f.name.clone()).collect();
+                    let has_mutable_field = rfields.iter().any(|f| {
+                        f.mutability == MutableFlag::Mutable || f.atomic == AtomicFieldFlag::Atomic
+                    });
+                    let rec_unboxed = if rfields.len() == 1 {
+                        decl.unboxed
+                    } else {
+                        UnboxedFlag::Boxed
+                    };
+                    return Some(FieldDesc {
+                        slot_index: i64::try_from(rf.slot_index).unwrap_or(0),
+                        atomic: rf.atomic,
+                        unboxed: rec_unboxed,
+                        has_mutable_field,
+                        all_fields,
+                    });
+                }
+                break;
+            } else if let SemTypeKind::Alias(alias_target) = &decl.kind {
+                cur_opt = Some(*alias_target);
+            } else {
+                cur_opt = decl.manifest;
+            }
+        }
+        self.fields.get(fname).cloned()
+    }
+
+    /// Resolves `fname` against the decorated semantic type of `expr_id`.
+    ///
+    /// # Arguments
+    /// * `expr_id` - Record expression [`ExprId`].
+    /// * `fname` - Field identifier string.
+    ///
+    /// # Returns
+    /// Resolved [`FieldDesc`] when found.
+    #[must_use]
+    pub fn resolve_field_for_expr(&self, expr_id: ExprId, fname: &str) -> Option<FieldDesc> {
+        let sem_ty = self.typed.expr_types.get(&expr_id).copied();
+        self.resolve_field_for_sem_ty(sem_ty, fname)
+    }
+}
+
+/// Seeds imported `.ocmi` variant, exception, effect, and record metadata from `arena` into `ctors` and `fields`.
+///
+/// # Arguments
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `ctors` - Constructor descriptor map.
+/// * `fields` - Record/inline-record field descriptor map.
+fn seed_arena_ctors_and_fields(
+    arena: &TypeArena,
+    ctors: &mut BTreeMap<String, CtorDesc>,
+    fields: &mut BTreeMap<String, FieldDesc>,
+) {
+    for (_, decl) in arena.type_decls_iter() {
+        match &decl.kind {
+            SemTypeKind::Variant(vctors) => {
+                for cinfo in vctors {
+                    insert_sem_ctor_desc(cinfo, decl.unboxed, ctors, fields);
+                }
+            }
+            SemTypeKind::Record(rfields) => {
+                let all_fields: Vec<String> = rfields.iter().map(|f| f.name.clone()).collect();
+                let has_mutable_field = rfields.iter().any(|f| {
+                    f.mutability == MutableFlag::Mutable || f.atomic == AtomicFieldFlag::Atomic
+                });
+                for f in rfields {
+                    fields.entry(f.name.clone()).or_insert_with(|| FieldDesc {
+                        slot_index: i64::try_from(f.slot_index).unwrap_or(0),
+                        atomic: f.atomic,
+                        unboxed: decl.unboxed,
+                        has_mutable_field,
+                        all_fields: all_fields.clone(),
+                    });
+                }
+            }
+            SemTypeKind::Abstract
+            | SemTypeKind::Alias(_)
+            | SemTypeKind::Open
+            | SemTypeKind::External(_) => {}
+        }
+    }
+    for sem_sig in arena.sigs_iter() {
+        if let SemSig::Structure(body) = sem_sig {
+            for cinfo in body.ctors.values() {
+                let unboxed = arena
+                    .get_type_decl(cinfo.owner_stamp)
+                    .map_or(UnboxedFlag::Boxed, |d| d.unboxed);
+                insert_sem_ctor_desc(cinfo, unboxed, ctors, fields);
+            }
+        }
+    }
+}
+
+/// Inserts a semantic [`CtorInfo`] into `ctors` (and any inline-record fields into `fields`) if not yet bound.
+///
+/// # Arguments
+/// * `cinfo` - Semantic [`CtorInfo`].
+/// * `unboxed` - Owning type's [`UnboxedFlag`].
+/// * `ctors` - Constructor descriptor map.
+/// * `fields` - Field descriptor map.
+fn insert_sem_ctor_desc(
+    cinfo: &CtorInfo,
+    unboxed: UnboxedFlag,
+    ctors: &mut BTreeMap<String, CtorDesc>,
+    fields: &mut BTreeMap<String, FieldDesc>,
+) {
+    let flavor = if cinfo.owner_stamp == PrimTy::Exn.builtin_stamp() {
+        CtorFlavor::Exn
+    } else if cinfo.owner_stamp == builtin_stamps::EFFECT_T {
+        CtorFlavor::Effect
+    } else {
+        CtorFlavor::Adt
+    };
+    let (arity, inline_fields) = match &cinfo.payload {
+        CtorPayload::Nullary => (0, Vec::new()),
+        CtorPayload::Tuple(ts) => (ts.len(), Vec::new()),
+        CtorPayload::InlineRecord(fs) => {
+            let names: Vec<String> = fs.iter().map(|f| f.name.clone()).collect();
+            let has_mutable_field = fs.iter().any(|f| {
+                f.mutability == MutableFlag::Mutable || f.atomic == AtomicFieldFlag::Atomic
+            });
+            for f in fs {
+                fields.entry(f.name.clone()).or_insert_with(|| FieldDesc {
+                    slot_index: i64::try_from(f.slot_index).unwrap_or(0),
+                    atomic: f.atomic,
+                    unboxed: UnboxedFlag::Boxed,
+                    has_mutable_field,
+                    all_fields: names.clone(),
+                });
+            }
+            (fs.len(), names)
+        }
+    };
+    let desc = CtorDesc {
+        runtime_tag: i64::from(cinfo.runtime_tag),
+        arity,
+        unboxed,
+        flavor,
+        inline_fields,
+    };
+    ctors.entry(cinfo.name.clone()).or_insert(desc);
 }
 
 /// Sanitizes an OCaml identifier into a valid MLIR symbol identifier.
@@ -278,8 +482,10 @@ pub fn sanitize_symbol(raw: &str) -> String {
     for ch in raw.chars() {
         if ch.is_ascii_alphanumeric() || ch == '_' {
             out.push(ch);
-        } else {
+        } else if ch == '.' || ch == '-' || ch == '/' {
             out.push('_');
+        } else {
+            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("_x{:x}_", u32::from(ch)));
         }
     }
     if out.is_empty() {
@@ -485,8 +691,18 @@ pub fn register_type_decls_meta(ctx: &mut LowerCtx<'_>, decls: &[TypeDecl]) {
         {
             let mut tags = Vec::new();
             for pf in fields {
-                if let PolyVariantField::Tag { name, .. } = pf {
-                    tags.push(name.as_str().to_owned());
+                match pf {
+                    PolyVariantField::Tag { name, .. } => {
+                        tags.push(name.as_str().to_owned());
+                    }
+                    PolyVariantField::Inherit(inh_ty) => {
+                        if let Ok(inode) = ctx.ast.get(*inh_ty)
+                            && let TypeExpr::Constr { path, .. } = &inode.kind
+                            && let Some(inherited) = ctx.poly_type_tags.get(path.name.as_str())
+                        {
+                            tags.extend(inherited.iter().cloned());
+                        }
+                    }
                 }
             }
             ctx.poly_type_tags
@@ -499,6 +715,10 @@ pub fn register_type_decls_meta(ctx: &mut LowerCtx<'_>, decls: &[TypeDecl]) {
             TypeDeclKind::Record(flds) => {
                 let all_names: Vec<String> =
                     flds.iter().map(|f| f.name.as_str().to_owned()).collect();
+                let has_mutable_field = flds.iter().any(|f| {
+                    f.mutable_flag == MutableFlag::Mutable
+                        || detect_atomic_field(ctx, f) == AtomicFieldFlag::Atomic
+                });
                 let rec_unboxed = if flds.len() == 1 {
                     unboxed_flag
                 } else {
@@ -512,6 +732,7 @@ pub fn register_type_decls_meta(ctx: &mut LowerCtx<'_>, decls: &[TypeDecl]) {
                             slot_index: i64::try_from(idx).unwrap_or(0),
                             atomic,
                             unboxed: rec_unboxed,
+                            has_mutable_field,
                             all_fields: all_names.clone(),
                         },
                     );
@@ -541,21 +762,25 @@ fn register_variant_ctors(
         UnboxedFlag::Boxed
     };
     for c in ctors {
-        let (tag, inline_names) = match &c.args {
+        let (tag, arity, inline_names) = match &c.args {
             ConstructorArgs::Tuple(tys) if tys.is_empty() => {
                 let t = nullary_tag;
                 nullary_tag = nullary_tag.saturating_add(1);
-                (t, Vec::new())
+                (t, 0, Vec::new())
             }
-            ConstructorArgs::Tuple(_) => {
+            ConstructorArgs::Tuple(tys) => {
                 let t = payload_tag;
                 payload_tag = payload_tag.saturating_add(1);
-                (t, Vec::new())
+                (t, tys.len(), Vec::new())
             }
             ConstructorArgs::InlineRecord(flds) => {
                 let t = payload_tag;
                 payload_tag = payload_tag.saturating_add(1);
                 let names: Vec<String> = flds.iter().map(|f| f.name.as_str().to_owned()).collect();
+                let has_mutable_field = flds.iter().any(|f| {
+                    f.mutable_flag == MutableFlag::Mutable
+                        || detect_atomic_field(ctx, f) == AtomicFieldFlag::Atomic
+                });
                 for (idx, f) in flds.iter().enumerate() {
                     let atomic = detect_atomic_field(ctx, f);
                     ctx.fields.insert(
@@ -564,17 +789,19 @@ fn register_variant_ctors(
                             slot_index: i64::try_from(idx).unwrap_or(0),
                             atomic,
                             unboxed: UnboxedFlag::Boxed,
+                            has_mutable_field,
                             all_fields: names.clone(),
                         },
                     );
                 }
-                (t, names)
+                (t, flds.len(), names)
             }
         };
         ctx.ctors.insert(
             c.name.as_str().to_owned(),
             CtorDesc {
                 runtime_tag: tag,
+                arity,
                 unboxed: ctor_unboxed,
                 flavor: CtorFlavor::Adt,
                 inline_fields: inline_names,
@@ -601,10 +828,15 @@ pub fn register_type_ext_meta(ctx: &mut LowerCtx<'_>, ext: &TypeExtension) {
         CtorFlavor::Exn
     };
     for c in &ext.constructors {
+        let arity = match &c.args {
+            ConstructorArgs::Tuple(ts) => ts.len(),
+            ConstructorArgs::InlineRecord(fs) => fs.len(),
+        };
         ctx.ctors.insert(
             c.name.as_str().to_owned(),
             CtorDesc {
                 runtime_tag: 0,
+                arity,
                 unboxed: UnboxedFlag::Boxed,
                 flavor,
                 inline_fields: Vec::new(),
@@ -621,18 +853,22 @@ pub fn register_type_ext_meta(ctx: &mut LowerCtx<'_>, ext: &TypeExtension) {
 /// * `exn` - Surface [`ExceptionDecl`].
 ///
 /// # Returns
-/// `!hloml.adt` generative exception descriptor [`SsaVal`].
+/// `!hloml.adt` or dynamic stamp [`SsaVal`] for the exception slot.
 pub fn register_exception_meta(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
     exn: &ExceptionDecl,
 ) -> SsaVal {
-    let inline_fields = match &exn.kind {
+    let (arity, inline_fields) = match &exn.kind {
         ExceptionDeclKind::Constructor {
             args: ConstructorArgs::InlineRecord(flds),
             ..
         } => {
             let names: Vec<String> = flds.iter().map(|f| f.name.as_str().to_owned()).collect();
+            let has_mutable_field = flds.iter().any(|f| {
+                f.mutable_flag == MutableFlag::Mutable
+                    || detect_atomic_field(ctx, f) == AtomicFieldFlag::Atomic
+            });
             for (idx, f) in flds.iter().enumerate() {
                 ctx.fields.insert(
                     f.name.as_str().to_owned(),
@@ -640,28 +876,41 @@ pub fn register_exception_meta(
                         slot_index: i64::try_from(idx).unwrap_or(0),
                         atomic: AtomicFieldFlag::Standard,
                         unboxed: UnboxedFlag::Boxed,
+                        has_mutable_field,
                         all_fields: names.clone(),
                     },
                 );
             }
-            names
+            (flds.len(), names)
         }
         ExceptionDeclKind::Constructor {
-            args: ConstructorArgs::Tuple(_),
+            args: ConstructorArgs::Tuple(ts),
             ..
-        }
-        | ExceptionDeclKind::Rebind(_) => Vec::new(),
+        } => (ts.len(), Vec::new()),
+        ExceptionDeclKind::Rebind(_) => (1, Vec::new()),
     };
+    let ename = exn.name.as_str();
     ctx.ctors.insert(
-        exn.name.as_str().to_owned(),
+        ename.to_owned(),
         CtorDesc {
             runtime_tag: 0,
+            arity,
             unboxed: UnboxedFlag::Boxed,
             flavor: CtorFlavor::Exn,
             inline_fields,
         },
     );
-    fb.hloml().make_exn(exn.name.as_str(), &[])
+    if ctx.dynamic_scope_depth > 0 {
+        let dyn_id = fb.hloml().external_call(
+            "%fresh_exn_id",
+            AttrFlag::Enabled,
+            &[],
+            MlirType::Hloml(HlomlType::Int),
+        );
+        ctx.val_env.insert(format!("$exn_stamp${ename}"), dyn_id);
+        return dyn_id;
+    }
+    fb.hloml().make_exn(ename, &[])
 }
 
 /// Registers an `external` declaration and synthesizes its first-class wrapper closure in `ctx.val_env`.
@@ -689,8 +938,14 @@ pub fn register_external_meta(
     } else {
         AttrFlag::Disabled
     };
-    let arity = count_surface_arrow_arity(ctx, ext.ty);
+    let arity = match prim.as_str() {
+        "%identity" | "%opaque" | "%obj_magic" | "%obj_size" | "%obj_tag" | "%obj_is_int"
+        | "%field0" | "%field1" | "%raise" | "%raise_notrace" | "%reraise" | "%negint"
+        | "%boolnot" | "%bswap16" | "%bswap_int32" | "%bswap_int64" | "%bswap_native" => 1,
+        _ => count_surface_arrow_arity(ctx, ext.ty),
+    };
     let ret_ty = MlirType::Hloml(HlomlType::Val);
+    let abi_sig = extract_external_c_abi_sig(ctx, ext.ty, &ext.attrs);
     ctx.externals.insert(
         name.clone(),
         ExternalDesc {
@@ -698,6 +953,7 @@ pub fn register_external_meta(
             noalloc,
             arity,
             ret_ty,
+            abi_sig: abi_sig.clone(),
         },
     );
     let stub_sym = ctx.fresh_symbol("ext_wrap");
@@ -710,9 +966,14 @@ pub fn register_external_meta(
     } else {
         wrap_fb.entry_args().to_vec()
     };
-    let res = wrap_fb
-        .hloml()
-        .external_call(&prim, noalloc, &call_args, ret_ty);
+    let res = emit_hloml_external_call(
+        &mut wrap_fb,
+        &prim,
+        noalloc,
+        abi_sig.as_deref(),
+        &call_args,
+        ret_ty,
+    );
     wrap_fb.func_return(&[res]);
     ctx.module_builder.add_function(wrap_fb.finish());
 
@@ -721,6 +982,108 @@ pub fn register_external_meta(
         .make_closure(&stub_sym, i64::try_from(effective_arity).unwrap_or(1), &[]);
     ctx.val_env.insert(name.clone(), cl);
     (name, cl)
+}
+
+/// Emits `hloml.external_call` carrying an optional `@@abi:<sig>` suffix for `[@unboxed]` / `[@untagged]` C stubs.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `prim` - Native C symbol name.
+/// * `noalloc` - `[@@noalloc]` [`AttrFlag`].
+/// * `abi_sig` - Optional `[@unboxed]`/`[@untagged]` ABI signature string.
+/// * `args` - Lowered argument [`SsaVal`]s.
+/// * `ret_ty` - Lowered return [`MlirType`].
+///
+/// # Returns
+/// Result [`SsaVal`].
+fn emit_hloml_external_call(
+    fb: &mut FunctionBuilder,
+    prim: &str,
+    noalloc: AttrFlag,
+    abi_sig: Option<&str>,
+    args: &[SsaVal],
+    ret_ty: MlirType,
+) -> SsaVal {
+    if let Some(sig) = abi_sig {
+        let encoded = format!("{prim}@@abi:{sig}");
+        fb.hloml().external_call(&encoded, noalloc, args, ret_ty)
+    } else {
+        fb.hloml().external_call(prim, noalloc, args, ret_ty)
+    }
+}
+
+/// Classifies a single `external` parameter or return [`TypeExprId`] under `[@unboxed]` / `[@untagged]`.
+///
+/// # Arguments
+/// * `ctx` - [`LowerCtx`].
+/// * `ty_id` - Surface [`TypeExprId`].
+/// * `default_unboxed` - Declaration-level `[@@unboxed]` flag.
+/// * `default_untagged` - Declaration-level `[@@untagged]` flag.
+///
+/// # Returns
+/// Canonical ABI tag (`"f64"`, `"i32"`, `"i64"`, `"nat"`, `"untagged"`, or `"val"`).
+fn classify_c_abi_type(
+    ctx: &LowerCtx<'_>,
+    ty_id: TypeExprId,
+    default_unboxed: bool,
+    default_untagged: bool,
+) -> &'static str {
+    let Ok(tnode) = ctx.ast.get(ty_id) else {
+        return "val";
+    };
+    let is_unboxed = default_unboxed || attrs_have(&tnode.attrs, "unboxed");
+    let is_untagged = default_untagged || attrs_have(&tnode.attrs, "untagged");
+    if let TypeExpr::Constr { path, .. } = &tnode.kind {
+        let tname = path.name.as_str();
+        if is_untagged && tname == "int" {
+            return "untagged";
+        }
+        if is_unboxed {
+            return match tname {
+                "float" => "f64",
+                "int32" => "i32",
+                "int64" => "i64",
+                "nativeint" => "nat",
+                _ => "val",
+            };
+        }
+    }
+    "val"
+}
+
+/// Extracts `"arg0,arg1,...->ret"` when an `external` declaration carries `[@unboxed]` or `[@untagged]`.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `ty_id` - Surface [`TypeExprId`].
+/// * `item_attrs` - Declaration-level [`Attribute`] slice.
+///
+/// # Returns
+/// `Some(sig_str)` when at least one parameter or return position is unboxed/untagged, else `None`.
+fn extract_external_c_abi_sig(
+    ctx: &LowerCtx<'_>,
+    mut ty_id: TypeExprId,
+    item_attrs: &[Attribute],
+) -> Option<String> {
+    let all_unboxed = attrs_have(item_attrs, "unboxed");
+    let all_untagged = attrs_have(item_attrs, "untagged");
+    let mut arg_tags = Vec::new();
+    while let Ok(node) = ctx.ast.get(ty_id) {
+        if let TypeExpr::Arrow {
+            domain, codomain, ..
+        } = &node.kind
+        {
+            arg_tags.push(classify_c_abi_type(ctx, *domain, all_unboxed, all_untagged));
+            ty_id = *codomain;
+        } else if let TypeExpr::Poly { body, .. } = &node.kind {
+            ty_id = *body;
+        } else {
+            break;
+        }
+    }
+    let ret_tag = classify_c_abi_type(ctx, ty_id, all_unboxed, all_untagged);
+    let any_special = ret_tag != "val" || arg_tags.iter().any(|&t| t != "val");
+    any_special.then(|| format!("{}->{ret_tag}", arg_tags.join(",")))
 }
 
 /// Counts arrow parameters on a surface `TypeExprId` for `external` wrapper generation.
@@ -859,7 +1222,11 @@ pub fn lower_constant(fb: &mut FunctionBuilder, constant: &Constant) -> SsaVal {
             let parsed = parse_ocaml_int_lit(text);
             match suffix {
                 IntSuffix::Int63 => hb.const_int(OcamlInt63::from_wrapping_i64(parsed).raw()),
-                IntSuffix::Int32 => hb.box_int32(i32::try_from(parsed).unwrap_or(0)),
+                IntSuffix::Int32 => {
+                    let low32 =
+                        u32::try_from(parsed.cast_unsigned() & 0xFFFF_FFFF_u64).unwrap_or(0);
+                    hb.box_int32(low32.cast_signed())
+                }
                 IntSuffix::Int64 => hb.box_int64(parsed),
                 IntSuffix::NativeInt => hb.box_nativeint(parsed),
             }
@@ -873,6 +1240,7 @@ pub fn lower_constant(fb: &mut FunctionBuilder, constant: &Constant) -> SsaVal {
 /// * `ctx` - Active [`LowerCtx`].
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `qual` - Qualified [`ValueName`].
+/// * `span` - Reference [`SourceSpan`] used for `#line`-resolved `__LINE__` / `__FILE__` / `__LOC__` / `__POS__`.
 /// * `expected_ty` - Expected [`MlirType`] at the reference site.
 ///
 /// # Returns
@@ -881,6 +1249,7 @@ pub fn lower_ident_expr(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
     qual: &QualIdent<ValueName>,
+    span: SourceSpan,
     expected_ty: MlirType,
 ) -> SsaVal {
     let key = value_name_str(&qual.name);
@@ -903,12 +1272,58 @@ pub fn lower_ident_expr(
                 .hloml()
                 .project_field(self_ctx.self_obj, idx, expected_ty);
         }
+        if let Some(loc_val) = try_lower_location_macro(ctx, fb, &key, span, expected_ty) {
+            return loc_val;
+        }
     }
     let full_key = match &qual.module_path {
         Some(mp) => format!("{}.{key}", format_mod_path_flat(mp)),
         None => key,
     };
     synthesize_builtin_value(ctx, fb, &full_key, expected_ty)
+}
+
+/// Lowers OCaml built-in `#line`-aware location identifiers (`__LINE__`, `__FILE__`, `__MODULE__`, `__LOC__`, `__FUNCTION__`, `__POS__`).
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `key` - Unqualified identifier name.
+/// * `span` - Reference [`SourceSpan`].
+/// * `expected_ty` - Expected [`MlirType`].
+///
+/// # Returns
+/// `Some(SsaVal)` when `key` is a built-in location identifier, else `None`.
+fn try_lower_location_macro(
+    ctx: &LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    key: &str,
+    span: SourceSpan,
+    expected_ty: MlirType,
+) -> Option<SsaVal> {
+    let loc = ctx.typed.source_map.resolve_offset(span.start());
+    let end_loc = ctx.typed.source_map.resolve_offset(span.end());
+    let file_s = loc.file.display().to_string();
+    let line_i = i64::try_from(loc.line.get()).unwrap_or(1);
+    let col_start = i64::try_from(loc.column.get().saturating_sub(1)).unwrap_or(0);
+    let col_end = i64::try_from(end_loc.column.get().saturating_sub(1)).unwrap_or(col_start);
+    let raw = match key {
+        "__LINE__" => fb.hloml().const_int(line_i),
+        "__FILE__" => fb.hloml().const_string(&file_s),
+        "__MODULE__" | "__FUNCTION__" => fb.hloml().const_string(&ctx.typed.unit_name),
+        "__LOC__" => fb.hloml().const_string(&format!(
+            "File \"{file_s}\", line {line_i}, characters {col_start}-{col_end}"
+        )),
+        "__POS__" => {
+            let fs = fb.hloml().const_string(&file_s);
+            let li = fb.hloml().const_int(line_i);
+            let cs = fb.hloml().const_int(col_start);
+            let ce = fb.hloml().const_int(col_end);
+            fb.hloml().construct_tuple(&[fs, li, cs, ce])
+        }
+        _ => return None,
+    };
+    Some(fb.hloml().coerce_to(raw, expected_ty))
 }
 
 /// Synthesizes a first-class closure or runtime global lookup for stdlib primitives (`+`, `Int.max_int`, etc.).
@@ -951,6 +1366,34 @@ pub fn synthesize_builtin_value(
         _ => {}
     }
     if expected_ty == MlirType::Hloml(HlomlType::Closure) {
+        if matches!(key, "-" | "-.") {
+            let sym = ctx.fresh_symbol("prim_fn");
+            let elem_ty = if key == "-." {
+                MlirType::Hloml(HlomlType::Float)
+            } else {
+                MlirType::Hloml(HlomlType::Int)
+            };
+            let mut pfb = FunctionBuilder::new(
+                &sym,
+                SymbolVisibility::Private,
+                &[elem_ty, elem_ty],
+                &[elem_ty],
+            );
+            let args = pfb.entry_args().to_vec();
+            let a0 = args
+                .first()
+                .copied()
+                .unwrap_or(SsaVal { id: 0, ty: elem_ty });
+            let a1 = args.get(1).copied().unwrap_or(a0);
+            let out = if key == "-." {
+                pfb.hloml().float_binop(HlomlFloatBinOp::Sub, a0, a1)
+            } else {
+                pfb.hloml().int_binop(HlomlIntBinOp::Sub, a0, a1)
+            };
+            pfb.func_return(&[out]);
+            ctx.module_builder.add_function(pfb.finish());
+            return fb.hloml().make_closure(&sym, 2, &[]);
+        }
         let sym = ctx.fresh_symbol("prim_fn");
         let v_ty = MlirType::Hloml(HlomlType::Val);
         let mut pfb = FunctionBuilder::new(&sym, SymbolVisibility::Private, &[v_ty], &[v_ty]);
@@ -1068,9 +1511,11 @@ pub fn try_lower_builtin_call(
         for a in args {
             eval_args.push(lower_expr(ctx, fb, a.expr)?);
         }
-        return Ok(Some(fb.hloml().external_call(
+        return Ok(Some(emit_hloml_external_call(
+            fb,
             &ext.primitive,
             ext.noalloc,
+            ext.abi_sig.as_deref(),
             &eval_args,
             res_ty,
         )));
@@ -1231,16 +1676,36 @@ fn try_lower_unary_op(
     res_ty: MlirType,
 ) -> OlangResult<Option<SsaVal>> {
     match op {
-        "~-" | "-" => {
+        "~-" | "-" if op == "~-" || res_ty != MlirType::Hloml(HlomlType::Closure) => {
+            if let Expr::Constant(Constant::Int(raw_txt, suffix)) = &ctx.ast.get(arg_id)?.kind {
+                let negated = raw_txt
+                    .strip_prefix('-')
+                    .map_or_else(|| format!("-{raw_txt}"), str::to_owned);
+                return Ok(Some(lower_constant(fb, &Constant::Int(negated, *suffix))));
+            }
             let v = lower_expr(ctx, fb, arg_id)?;
-            Ok(Some(fb.hloml().int_neg(v)))
+            let out = if res_ty == MlirType::Hloml(HlomlType::Float) {
+                fb.hloml().float_neg(v)
+            } else if res_ty == MlirType::Hloml(HlomlType::Int32) {
+                fb.hloml()
+                    .external_call("%int32_neg", AttrFlag::Disabled, &[v], res_ty)
+            } else if res_ty == MlirType::Hloml(HlomlType::Int64) {
+                fb.hloml()
+                    .external_call("%int64_neg", AttrFlag::Disabled, &[v], res_ty)
+            } else if res_ty == MlirType::Hloml(HlomlType::Nativeint) {
+                fb.hloml()
+                    .external_call("%nativeint_neg", AttrFlag::Disabled, &[v], res_ty)
+            } else {
+                fb.hloml().int_neg(v)
+            };
+            Ok(Some(out))
         }
         "lnot" => {
             let v = lower_expr(ctx, fb, arg_id)?;
             let m1 = fb.hloml().const_int(-1);
             Ok(Some(fb.hloml().int_binop(HlomlIntBinOp::Xor, v, m1)))
         }
-        "~-." | "-." => {
+        "~-." | "-." if op == "~-." || res_ty != MlirType::Hloml(HlomlType::Closure) => {
             let v = lower_expr(ctx, fb, arg_id)?;
             Ok(Some(fb.hloml().float_neg(v)))
         }
@@ -1258,6 +1723,21 @@ fn try_lower_unary_op(
             let zero = fb.hloml().const_int(0);
             Ok(Some(fb.hloml().project_field(cell, zero, res_ty)))
         }
+        "incr" | "decr" => {
+            let cell = lower_expr(ctx, fb, arg_id)?;
+            let zero = fb.hloml().const_int(0);
+            let cur = fb
+                .hloml()
+                .project_field(cell, zero, MlirType::Hloml(HlomlType::Int));
+            let one = fb.hloml().const_int(1);
+            let bin = if op == "incr" {
+                HlomlIntBinOp::Add
+            } else {
+                HlomlIntBinOp::Sub
+            };
+            let next = fb.hloml().int_binop(bin, cur, one);
+            Ok(Some(fb.hloml().mutate_field(cell, zero, next)))
+        }
         "raise" | "raise_notrace" => {
             let exn = lower_expr(ctx, fb, arg_id)?;
             Ok(Some(fb.hloml().raise(exn, res_ty)))
@@ -1266,7 +1746,120 @@ fn try_lower_unary_op(
     }
 }
 
-/// Lowers OCaml 5 `Effect`, `Domain`, `Atomic`, `Atomic.Loc`, `Lazy`, `Array`, and `Iarray` module intrinsics.
+/// Wraps an OCaml 5 `effc : 'a Effect.t -> (('a, 'b) continuation -> 'c) option` closure into a
+/// `(eff, cont)` tuple-accepting closure forwarding `None` via `%reperform`.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `fb` - Enclosing [`FunctionBuilder`].
+/// * `user_effc` - User `effc` closure [`SsaVal`].
+/// * `cont_ty` - Continuation [`MlirType`] (`ContDeep` or `ContShallow`).
+/// * `res_ty` - Handler result [`MlirType`].
+///
+/// # Returns
+/// Wrapped `!hloml.closure` [`SsaVal`].
+fn wrap_option_effc_closure(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    user_effc: SsaVal,
+    cont_ty: MlirType,
+    res_ty: MlirType,
+) -> SsaVal {
+    let cl_ty = MlirType::Hloml(HlomlType::Closure);
+    let tuple_ty = MlirType::Hloml(HlomlType::Tuple);
+    let adt_ty = MlirType::Hloml(HlomlType::Adt);
+    let sym = ctx.fresh_symbol("opt_effc");
+    let mut sub_fb = FunctionBuilder::new(
+        &sym,
+        SymbolVisibility::Private,
+        &[cl_ty, tuple_ty],
+        &[res_ty],
+    );
+    let entry = sub_fb.entry_args().to_vec();
+    let ec_cap = entry
+        .first()
+        .copied()
+        .unwrap_or(SsaVal { id: 0, ty: cl_ty });
+    let pair_arg = entry.get(1).copied().unwrap_or(SsaVal {
+        id: 1,
+        ty: tuple_ty,
+    });
+
+    let i0 = sub_fb.hloml().const_int(0);
+    let i1 = sub_fb.hloml().const_int(1);
+    let eff_v = sub_fb
+        .hloml()
+        .project_field(pair_arg, i0, MlirType::Hloml(HlomlType::Effect));
+    let cont_v = sub_fb.hloml().project_field(pair_arg, i1, cont_ty);
+    let opt = sub_fb.hloml().apply(ec_cap, &[eff_v], adt_ty);
+    let tag = sub_fb.hloml().read_tag(opt);
+    let some_disc = sub_fb.hloml().const_int(4096);
+    let is_some = sub_fb.hloml().cmp(HlomlCmpPred::StructEq, tag, some_disc);
+    let is_some_i1 = sub_fb.hloml().bool_to_i1(is_some);
+
+    let (some_blk, _) = sub_fb.create_block(&[]);
+    let (none_blk, _) = sub_fb.create_block(&[]);
+    let (join_blk, join_args) = sub_fb.create_block(&[res_ty]);
+    sub_fb.cf_cond_br(is_some_i1, some_blk, &[], none_blk, &[]);
+
+    let _ = sub_fb.switch_to_block(some_blk);
+    let clause = sub_fb.hloml().project_field(opt, i0, cl_ty);
+    let some_ans = sub_fb.hloml().apply(clause, &[cont_v], res_ty);
+    sub_fb.cf_br(join_blk, &[some_ans]);
+
+    let _ = sub_fb.switch_to_block(none_blk);
+    let none_ans =
+        sub_fb
+            .hloml()
+            .external_call("%reperform", AttrFlag::Disabled, &[eff_v, cont_v], res_ty);
+    sub_fb.cf_br(join_blk, &[none_ans]);
+
+    let _ = sub_fb.switch_to_block(join_blk);
+    let final_ans = join_args.first().copied().unwrap_or(some_ans);
+    sub_fb.func_return(&[final_ans]);
+    ctx.module_builder.add_function(sub_fb.finish());
+
+    fb.hloml().make_closure(&sym, 1, &[user_effc])
+}
+
+/// Checks whether `(prefix, name, arity)` matches a direct `hloml` module intrinsic before lowering arguments.
+///
+/// # Arguments
+/// * `prefix` - Dotted module prefix.
+/// * `name` - Function name.
+/// * `arity` - Call argument count.
+///
+/// # Returns
+/// `true` iff [`try_lower_qualified_intrinsic`] will emit an intrinsic for `(prefix, name, arity)`.
+fn is_known_qualified_intrinsic(prefix: &str, name: &str, arity: usize) -> bool {
+    match prefix {
+        "Effect" => matches!((name, arity), ("perform", 1)),
+        "Effect.Deep" => matches!(
+            (name, arity),
+            ("match_with", 3) | ("continue" | "discontinue", 2)
+        ),
+        "Effect.Shallow" => matches!((name, arity), ("continue_with", 3) | ("fiber", 1)),
+        "Domain" => matches!((name, arity), ("spawn" | "join", 1)),
+        "Domain.DLS" => matches!((name, arity), ("get", 1) | ("set", 2)),
+        "Atomic" => matches!(
+            (name, arity),
+            ("make" | "get", 1)
+                | ("set" | "exchange" | "fetch_and_add", 2)
+                | ("compare_and_set", 3)
+        ),
+        "Atomic.Loc" => matches!(
+            (name, arity),
+            ("get", 1) | ("set" | "exchange" | "fetch_and_add", 2) | ("compare_and_set", 3)
+        ),
+        "Lazy" => matches!((name, arity), ("force", 1)),
+        "Array" => matches!((name, arity), ("length", 1) | ("get", 2) | ("set", 3)),
+        "Iarray" => matches!((name, arity), ("length", 1) | ("get", 2)),
+        "Oo" => matches!((name, arity), ("id" | "copy", 1)),
+        _ => false,
+    }
+}
+
+/// Lowers OCaml 5 `Effect`, `Domain`, `Atomic`, `Atomic.Loc`, `Lazy`, `Array`, `Iarray`, and `Oo` module intrinsics.
 ///
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
@@ -1289,6 +1882,23 @@ fn try_lower_qualified_intrinsic(
     args: &[CallArg],
     res_ty: MlirType,
 ) -> OlangResult<Option<SsaVal>> {
+    if !is_known_qualified_intrinsic(prefix, name, args.len()) {
+        return Ok(None);
+    }
+    let has_stdlib = ctx
+        .typed
+        .arena
+        .type_decls_iter()
+        .any(|(_, d)| d.display_name == "in_channel" || d.display_name == "Stdlib.in_channel");
+    if has_stdlib
+        && (prefix == "Effect"
+            || prefix.starts_with("Effect.")
+            || prefix == "Domain"
+            || prefix.starts_with("Domain.")
+            || prefix == "Lazy")
+    {
+        return Ok(None);
+    }
     let mut vals = Vec::with_capacity(args.len());
     for a in args {
         vals.push(lower_expr(ctx, fb, a.expr)?);
@@ -1302,7 +1912,14 @@ fn try_lower_qualified_intrinsic(
         let c2 = fb.hloml().const_int(2);
         let rc = fb.hloml().project_field(*hrec, c0, cl_ty);
         let xc = fb.hloml().project_field(*hrec, c1, cl_ty);
-        let ec = fb.hloml().project_field(*hrec, c2, cl_ty);
+        let ec_raw = fb.hloml().project_field(*hrec, c2, cl_ty);
+        let ec = wrap_option_effc_closure(
+            ctx,
+            fb,
+            ec_raw,
+            MlirType::Hloml(HlomlType::ContDeep),
+            res_ty,
+        );
         return Ok(Some(
             fb.hloml()
                 .match_with_deep(*body_fn, *body_arg, rc, xc, ec, res_ty),
@@ -1315,7 +1932,14 @@ fn try_lower_qualified_intrinsic(
         let c2 = fb.hloml().const_int(2);
         let rc = fb.hloml().project_field(*hrec, c0, cl_ty);
         let xc = fb.hloml().project_field(*hrec, c1, cl_ty);
-        let ec = fb.hloml().project_field(*hrec, c2, cl_ty);
+        let ec_raw = fb.hloml().project_field(*hrec, c2, cl_ty);
+        let ec = wrap_option_effc_closure(
+            ctx,
+            fb,
+            ec_raw,
+            MlirType::Hloml(HlomlType::ContShallow),
+            res_ty,
+        );
         return Ok(Some(
             fb.hloml()
                 .continue_with_shallow(*cont, *rval, rc, xc, ec, res_ty),
@@ -1346,6 +1970,11 @@ fn try_lower_qualified_intrinsic(
         ("Array" | "Iarray", "length", [arr]) => Some(hb.array_len(*arr)),
         ("Array" | "Iarray", "get", [arr, i]) => Some(hb.array_get(*arr, *i, res_ty)),
         ("Array", "set", [arr, i, v]) => Some(hb.array_set(*arr, *i, *v)),
+        ("Oo", "id", [obj]) => {
+            let one = hb.const_int(1);
+            Some(hb.project_field(*obj, one, res_ty))
+        }
+        ("Oo", "copy", [obj]) => Some(hb.clone_object(*obj)),
         _ => None,
     };
     Ok(res)
@@ -1388,7 +2017,7 @@ pub fn lower_expr(
     let node = ctx.ast.get(expr_id)?.clone();
     let val = match &node.kind {
         Expr::Constant(c) => lower_constant(fb, c),
-        Expr::Ident(q) => lower_ident_expr(ctx, fb, q, expected_ty),
+        Expr::Ident(q) => lower_ident_expr(ctx, fb, q, node.span, expected_ty),
         Expr::Let {
             rec_flag,
             bindings,
@@ -1409,9 +2038,10 @@ pub fn lower_expr(
         Expr::Try { body, arms } => lower_try_expr(ctx, fb, *body, arms, expected_ty, node.span)?,
         Expr::Tuple(items) => {
             let mut vals = Vec::with_capacity(items.len());
-            for (_, item_id) in items {
+            for (_, item_id) in items.iter().rev() {
                 vals.push(lower_expr(ctx, fb, *item_id)?);
             }
+            vals.reverse();
             fb.hloml().construct_tuple(&vals)
         }
         Expr::Construct { ctor, arg } => lower_construct_expr(ctx, fb, ctor, *arg, expected_ty)?,
@@ -1423,7 +2053,7 @@ pub fn lower_expr(
             let h = fb.hloml().const_int(compute_tag_hash_i64(tag.as_str()));
             fb.hloml().poly_var_make(h, payload)
         }
-        Expr::Record { base, fields } => lower_record_expr(ctx, fb, *base, fields)?,
+        Expr::Record { base, fields } => lower_record_expr(ctx, fb, expr_id, *base, fields)?,
         Expr::Field { base, field } => {
             lower_field_proj_expr(ctx, fb, *base, &field.name, expected_ty)?
         }
@@ -1466,7 +2096,9 @@ pub fn lower_expr(
         Expr::SetInstVar { name, value } => lower_set_inst_var(ctx, fb, name.as_str(), *value)?,
         Expr::CloneObject(updates) => lower_clone_object(ctx, fb, updates)?,
         Expr::ImmediateObject(obody) => lower_immediate_object(ctx, fb, obody)?,
-        Expr::PackModule { expr, .. } => lower_mod_expr(ctx, fb, *expr)?.ssa,
+        Expr::PackModule { expr, sig_ty } => {
+            module_object_lower::lower_pack_module_expr(ctx, fb, expr_id, *expr, sig_ty.as_ref())?
+        }
         Expr::Assert(cond) => lower_assert_expr(ctx, fb, *cond, node.span)?,
         Expr::Lazy(inner) => {
             let thunk = lift_zero_arg_thunk(ctx, fb, *inner)?;
@@ -1531,7 +2163,9 @@ fn lower_atomic_loc_expr(
     field: &LowerIdent,
 ) -> OlangResult<SsaVal> {
     let rec_val = lower_expr(ctx, fb, base)?;
-    let slot = ctx.fields.get(field.as_str()).map_or(0, |f| f.slot_index);
+    let slot = ctx
+        .resolve_field_for_expr(base, field.as_str())
+        .map_or(0, |f| f.slot_index);
     let idx = fb.hloml().const_int(slot);
     Ok(fb.hloml().atomic_field_loc(rec_val, idx))
 }
@@ -1743,8 +2377,32 @@ fn lower_construct_expr(
         }
         ConstructorHead::Named(qual) => {
             let cname = qual.name.as_str();
+            let dyn_exn = resolve_dynamic_exn_stamp(ctx, fb, qual.module_path.as_ref(), cname);
             let desc = ctx.ctors.get(cname).cloned();
             let payload_vals = collect_ctor_arg_vals(ctx, fb, arg, desc.as_ref())?;
+            if let Some(st_val) = dyn_exn {
+                let v_ty = MlirType::Hloml(HlomlType::Val);
+                let mut ops: Vec<SsaVal> = payload_vals
+                    .into_iter()
+                    .map(|v| fb.hloml().coerce_to(v, v_ty))
+                    .collect();
+                ops.push(fb.hloml().coerce_to(st_val, v_ty));
+                return Ok(fb.emit_op1(
+                    "hloml.make_exn",
+                    &ops,
+                    vec![
+                        (
+                            String::from("exn"),
+                            olang_mlir::builder::MlirAttr::Str(cname.to_owned()),
+                        ),
+                        (
+                            String::from("dynamic_tag"),
+                            olang_mlir::builder::MlirAttr::Flag(AttrFlag::Enabled),
+                        ),
+                    ],
+                    MlirType::Hloml(HlomlType::Adt),
+                ));
+            }
             if let Some(d) = &desc {
                 if let Some(&sole) = payload_vals.first()
                     && d.unboxed == UnboxedFlag::Unboxed
@@ -1764,6 +2422,34 @@ fn lower_construct_expr(
             Ok(fb.hloml().construct_adt(tag, &payload_vals))
         }
     }
+}
+
+/// Resolves a dynamic generative exception stamp for local/functor `exception` constructors if active.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `mod_path` - Optional qualifying [`ModPath`].
+/// * `cname` - Exception constructor name.
+///
+/// # Returns
+/// `Some(stamp_ssa)` when `cname` refers to a dynamically generated exception.
+pub(crate) fn resolve_dynamic_exn_stamp(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    mod_path: Option<&ModPath>,
+    cname: &str,
+) -> Option<SsaVal> {
+    if let Some(mp) = mod_path {
+        let mdesc = resolve_mod_path_val(ctx, fb, mp)?;
+        let pos = mdesc.slot_names.iter().position(|s| s == cname)?;
+        let idx = fb.hloml().const_int(i64::try_from(pos).unwrap_or(0));
+        return Some(
+            fb.hloml()
+                .unpack_module(mdesc.ssa, idx, MlirType::Hloml(HlomlType::Int)),
+        );
+    }
+    ctx.val_env.get(&format!("$exn_stamp${cname}")).copied()
 }
 
 /// Evaluates constructor payload arguments (flattening inline records and multi-arg tuples).
@@ -1795,19 +2481,22 @@ fn collect_ctor_arg_vals(
     {
         return evaluate_ordered_record_fields(ctx, fb, &d.inline_fields, fields);
     }
-    if let Expr::Tuple(items) = &arg_kind
+    let multi_arity = desc.is_none_or(|d| d.arity > 1);
+    if multi_arity
+        && let Expr::Tuple(items) = &arg_kind
         && items.iter().all(|(lbl, _)| lbl.is_none())
     {
         let mut vals = Vec::with_capacity(items.len());
-        for (_, sub_id) in items {
+        for (_, sub_id) in items.iter().rev() {
             vals.push(lower_expr(ctx, fb, *sub_id)?);
         }
+        vals.reverse();
         return Ok(vals);
     }
     Ok(vec![lower_expr(ctx, fb, aid)?])
 }
 
-/// Evaluates record field initializers in left-to-right source order, then permutes into canonical slot order.
+/// Evaluates record field initializers in right-to-left OCaml order, then permutes into canonical slot order.
 ///
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
@@ -1828,7 +2517,7 @@ fn evaluate_ordered_record_fields(
 ) -> OlangResult<Vec<SsaVal>> {
     let unit_fallback = fb.hloml().const_unit();
     let mut evaluated = BTreeMap::new();
-    for rf in fields {
+    for rf in fields.iter().rev() {
         let fname = rf.field.name.as_str().to_owned();
         let val = match rf.value {
             Some(eid) => lower_expr(ctx, fb, eid)?,
@@ -1852,6 +2541,7 @@ fn evaluate_ordered_record_fields(
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
 /// * `fb` - Active [`FunctionBuilder`].
+/// * `rec_expr_id` - Enclosing record [`ExprId`].
 /// * `base` - Optional base record [`ExprId`].
 /// * `fields` - Surface [`RecordExprField`] slice.
 ///
@@ -1863,12 +2553,13 @@ fn evaluate_ordered_record_fields(
 fn lower_record_expr(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
+    rec_expr_id: ExprId,
     base: Option<ExprId>,
     fields: &[RecordExprField],
 ) -> OlangResult<SsaVal> {
     let first_desc = fields
         .first()
-        .and_then(|rf| ctx.fields.get(rf.field.name.as_str()).cloned());
+        .and_then(|rf| ctx.resolve_field_for_expr(rec_expr_id, rf.field.name.as_str()));
     if let Some(base_id) = base {
         let base_val = lower_expr(ctx, fb, base_id)?;
         let unit_fallback = fb.hloml().const_unit();
@@ -1876,7 +2567,9 @@ fn lower_record_expr(
         let mut updates = Vec::with_capacity(fields.len());
         for rf in fields {
             let fname = rf.field.name.as_str();
-            let slot = ctx.fields.get(fname).map_or(0, |d| d.slot_index);
+            let slot = ctx
+                .resolve_field_for_expr(rec_expr_id, fname)
+                .map_or(0, |d| d.slot_index);
             let val = match rf.value {
                 Some(eid) => lower_expr(ctx, fb, eid)?,
                 None => ctx.val_env.get(fname).copied().unwrap_or(unit_fallback),
@@ -1891,11 +2584,73 @@ fn lower_record_expr(
         .map_or_else(Vec::new, |d| d.all_fields.clone());
     let slot_vals = evaluate_ordered_record_fields(ctx, fb, &canonical, fields)?;
     if let Some(&sole) = slot_vals.first()
-        && first_desc.is_some_and(|d| d.unboxed == UnboxedFlag::Unboxed)
+        && first_desc
+            .as_ref()
+            .is_some_and(|d| d.unboxed == UnboxedFlag::Unboxed)
     {
         return Ok(sole);
     }
-    Ok(fb.hloml().construct_record(&slot_vals))
+    let rec_ssa = fb.hloml().construct_record(&slot_vals);
+    let is_immortal_const = first_desc.as_ref().is_some_and(|d| !d.has_mutable_field)
+        && fields
+            .iter()
+            .all(|rf| rf.value.is_some_and(|eid| is_closed_const_expr(ctx, eid)));
+    if is_immortal_const {
+        return Ok(fb.hloml().external_call(
+            "caml_pin_immortal_const",
+            AttrFlag::Disabled,
+            &[rec_ssa],
+            MlirType::Hloml(HlomlType::Record),
+        ));
+    }
+    Ok(rec_ssa)
+}
+
+/// Checks whether `expr_id` is a closed, side-effect-free immutable constant expression matching
+/// OCaml 5's `StructuredConst` static allocation criterion.
+///
+/// # Arguments
+/// * `ctx` - [`LowerCtx`].
+/// * `expr_id` - Candidate [`ExprId`].
+///
+/// # Returns
+/// `true` iff `expr_id` evaluates purely to an immutable compile-time constant.
+fn is_closed_const_expr(ctx: &LowerCtx<'_>, expr_id: ExprId) -> bool {
+    let Ok(node) = ctx.ast.get(expr_id) else {
+        return false;
+    };
+    if matches!(&node.kind, Expr::Constant(_)) {
+        true
+    } else if let Expr::Tuple(items) = &node.kind {
+        items.iter().all(|(_, id)| is_closed_const_expr(ctx, *id))
+    } else if let Expr::PolyVariant { arg, .. } = &node.kind {
+        arg.is_none_or(|id| is_closed_const_expr(ctx, id))
+    } else if let Expr::Construct { ctor, arg } = &node.kind {
+        match ctor {
+            ConstructorHead::Nil => true,
+            ConstructorHead::Cons(hd_id, tl_id) => {
+                is_closed_const_expr(ctx, *hd_id) && is_closed_const_expr(ctx, *tl_id)
+            }
+            ConstructorHead::Named(qual) => {
+                let is_adt = ctx
+                    .ctors
+                    .get(qual.name.as_str())
+                    .is_none_or(|d| d.flavor == CtorFlavor::Adt);
+                is_adt && arg.is_none_or(|id| is_closed_const_expr(ctx, id))
+            }
+        }
+    } else if let Expr::Record { base: None, fields } = &node.kind {
+        let immutable = fields.first().is_some_and(|rf| {
+            ctx.resolve_field_for_expr(expr_id, rf.field.name.as_str())
+                .is_some_and(|d| !d.has_mutable_field)
+        });
+        immutable
+            && fields
+                .iter()
+                .all(|rf| rf.value.is_some_and(|eid| is_closed_const_expr(ctx, eid)))
+    } else {
+        false
+    }
 }
 
 /// Lowers `base.field` projection (`atomic_loc_get` on 5.4 `[@atomic]` fields, pass-through on `[@@unboxed]`).
@@ -1920,7 +2675,7 @@ fn lower_field_proj_expr(
     res_ty: MlirType,
 ) -> OlangResult<SsaVal> {
     let rec_val = lower_expr(ctx, fb, base)?;
-    if let Some(desc) = ctx.fields.get(field.as_str()).cloned() {
+    if let Some(desc) = ctx.resolve_field_for_expr(base, field.as_str()) {
         if desc.unboxed == UnboxedFlag::Unboxed {
             return Ok(fb.hloml().coerce_to(rec_val, res_ty));
         }
@@ -1958,7 +2713,7 @@ fn lower_field_set_expr(
 ) -> OlangResult<SsaVal> {
     let rec_val = lower_expr(ctx, fb, base)?;
     let rhs_val = lower_expr(ctx, fb, value)?;
-    let desc = ctx.fields.get(field.as_str()).cloned();
+    let desc = ctx.resolve_field_for_expr(base, field.as_str());
     let idx = fb
         .hloml()
         .const_int(desc.as_ref().map_or(0, |d| d.slot_index));
@@ -2008,6 +2763,9 @@ fn lower_index_expr(
         }
         return Ok(fb.hloml().array_get(container, *sole_idx, res_ty));
     }
+    if bracket == IndexBracket::Brace {
+        return lower_bigarray_brace_index(ctx, fb, container, &idx_vals, assign, res_ty);
+    }
     let mut call_ops = Vec::with_capacity(idx_vals.len().saturating_add(2));
     call_ops.push(container);
     call_ops.extend(idx_vals);
@@ -2017,8 +2775,16 @@ fn lower_index_expr(
             call_ops.push(lower_expr(ctx, fb, rhs_id)?);
             "caml_bytes_set"
         }
-        (IndexBracket::Brace | IndexBracket::Paren, None) => "caml_ba_get_generic",
-        (IndexBracket::Brace | IndexBracket::Paren, Some(rhs_id)) => {
+        (_, None) => {
+            let idx_arr = fb.hloml().construct_array(call_ops.get(1..).unwrap_or(&[]));
+            call_ops.truncate(1);
+            call_ops.push(idx_arr);
+            "caml_ba_get_generic"
+        }
+        (_, Some(rhs_id)) => {
+            let idx_arr = fb.hloml().construct_array(call_ops.get(1..).unwrap_or(&[]));
+            call_ops.truncate(1);
+            call_ops.push(idx_arr);
             call_ops.push(lower_expr(ctx, fb, rhs_id)?);
             "caml_ba_set_generic"
         }
@@ -2026,6 +2792,74 @@ fn lower_index_expr(
     Ok(fb
         .hloml()
         .external_call(prim, AttrFlag::Disabled, &call_ops, res_ty))
+}
+
+/// Lowers `ba.{i}`, `ba.{i, j}`, `ba.{i, j, k}`, and `> 3`-D `Bigarray` indexing and mutation.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `container` - Lowered `Bigarray` [`SsaVal`].
+/// * `idx_vals` - Lowered coordinate [`SsaVal`] slice.
+/// * `assign` - Optional assigned RHS [`ExprId`].
+/// * `res_ty` - Expected result [`MlirType`].
+///
+/// # Returns
+/// Element or `!hloml.unit` [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handles.
+fn lower_bigarray_brace_index(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    container: SsaVal,
+    idx_vals: &[SsaVal],
+    assign: Option<ExprId>,
+    res_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let mut ops = Vec::with_capacity(idx_vals.len().saturating_add(2));
+    ops.push(container);
+    let prim = match (idx_vals.len(), assign) {
+        (1, None) => {
+            ops.extend_from_slice(idx_vals);
+            "caml_ba_get_1"
+        }
+        (2, None) => {
+            ops.extend_from_slice(idx_vals);
+            "caml_ba_get_2"
+        }
+        (3, None) => {
+            ops.extend_from_slice(idx_vals);
+            "caml_ba_get_3"
+        }
+        (_, None) => {
+            ops.push(fb.hloml().construct_array(idx_vals));
+            "caml_ba_get_generic"
+        }
+        (1, Some(rhs)) => {
+            ops.extend_from_slice(idx_vals);
+            ops.push(lower_expr(ctx, fb, rhs)?);
+            "caml_ba_set_1"
+        }
+        (2, Some(rhs)) => {
+            ops.extend_from_slice(idx_vals);
+            ops.push(lower_expr(ctx, fb, rhs)?);
+            "caml_ba_set_2"
+        }
+        (3, Some(rhs)) => {
+            ops.extend_from_slice(idx_vals);
+            ops.push(lower_expr(ctx, fb, rhs)?);
+            "caml_ba_set_3"
+        }
+        (_, Some(rhs)) => {
+            ops.push(fb.hloml().construct_array(idx_vals));
+            ops.push(lower_expr(ctx, fb, rhs)?);
+            "caml_ba_set_generic"
+        }
+    };
+    Ok(fb
+        .hloml()
+        .external_call(prim, AttrFlag::Disabled, &ops, res_ty))
 }
 
 /// Lowers `[| ... |]` and `[|: ... :|]` array, OCaml 5.4 `iarray`, and unboxed `floatarray` literals.

@@ -667,6 +667,30 @@ impl FiberArchPort for HostFiberArchPort {
 }
 
 impl HostFiberArchPort {
+    /// Reads the saved stack pointer (`sp` on `aarch64`, `rsp` on `x86_64`) for `ctx`, if registered.
+    ///
+    /// # Arguments
+    /// * `ctx` - [`StackContextId`] registered in `self`.
+    ///
+    /// # Returns
+    /// `Some(saved_sp_addr)` when `ctx` exists and has a non-zero saved stack pointer, else `None`.
+    #[must_use]
+    pub fn saved_sp(&self, ctx: StackContextId) -> Option<usize> {
+        let guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mc_opt = guard.slots.get(&ctx).map(|b| **b);
+        drop(guard);
+        let mc = mc_opt?;
+        #[cfg(target_arch = "aarch64")]
+        let raw_sp = mc.words[20];
+        #[cfg(target_arch = "x86_64")]
+        let raw_sp = mc.words[6];
+        let sp = usize::try_from(raw_sp).unwrap_or(0);
+        (sp != 0).then_some(sp)
+    }
+
     /// Permanently resumes `to` without saving the departing completed fiber's registers (`-> !`).
     ///
     /// # Arguments

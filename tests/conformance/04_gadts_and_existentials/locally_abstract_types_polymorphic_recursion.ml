@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/03-gadts-and-polymorphic-variants.md#generalized-algebraic-data-types
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 let find_via_local_exn (type a) (pred : a -> bool) (items : a list) : a option =

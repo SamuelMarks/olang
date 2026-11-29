@@ -185,9 +185,11 @@ fn type_arena_primitives_rollbacks_and_bounds_covered() -> OlangResult<()> {
     check_traits(
         &ModuleCoercion {
             exported_to_source_slots: vec![0],
+            sub_coercions: BTreeMap::new(),
         },
         &ModuleCoercion {
             exported_to_source_slots: vec![1],
+            sub_coercions: BTreeMap::new(),
         },
         "ModuleCoercion",
     )?;

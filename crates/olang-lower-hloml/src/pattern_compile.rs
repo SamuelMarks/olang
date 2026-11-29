@@ -178,18 +178,36 @@ pub fn bind_pattern_with_sem_ty(
     scrut: ScrutineeSpec,
     span: SourceSpan,
 ) -> OlangResult<()> {
-    let (ok_blk, _) = fb.create_block(&[]);
     let (fail_blk, _) = fb.create_block(&[]);
     let mut bindings = PatBindings::default();
     compile_single_pattern(ctx, fb, pat_id, scrut, fail_blk, &mut bindings)?;
-    fb.cf_br(ok_blk, &[]);
+
+    let mut names = Vec::with_capacity(bindings.vals.len());
+    let mut ok_vals = Vec::with_capacity(bindings.vals.len());
+    let mut arg_tys = Vec::with_capacity(bindings.vals.len());
+    for (k, v) in &bindings.vals {
+        names.push(k.clone());
+        ok_vals.push(*v);
+        arg_tys.push(v.ty);
+    }
+    let (ok_blk, ok_args) = fb.create_block(&arg_tys);
+    fb.cf_br(ok_blk, &ok_vals);
 
     fb.switch_to_block(fail_blk)?;
-    let _ = emit_match_failure(ctx, fb, span, MlirType::Hloml(HlomlType::Unit));
-    fb.cf_br(ok_blk, &[]);
+    let dummy_u = emit_match_failure(ctx, fb, span, MlirType::Hloml(HlomlType::Val));
+    let mut fail_vals = Vec::with_capacity(arg_tys.len());
+    for &ty in &arg_tys {
+        fail_vals.push(fb.hloml().coerce_to(dummy_u, ty));
+    }
+    fb.cf_br(ok_blk, &fail_vals);
 
     fb.switch_to_block(ok_blk)?;
-    install_bindings(ctx, &bindings);
+    for (k, v) in names.into_iter().zip(ok_args) {
+        ctx.val_env.insert(k, v);
+    }
+    for (m, m_val) in &bindings.mods {
+        bind_unpacked_module(ctx, m, *m_val);
+    }
     Ok(())
 }
 
@@ -415,8 +433,8 @@ fn lower_exception_and_value_match(
     )?;
     let outcome = fb.hloml().try_region(body_cl, handler_cl, adt_ty);
     let tag = fb.hloml().read_tag(outcome);
-    let zero = fb.hloml().const_int(0);
-    let is_ok = fb.hloml().cmp(HlomlCmpPred::StructEq, tag, zero);
+    let ok_disc = fb.hloml().const_int(4096);
+    let is_ok = fb.hloml().cmp(HlomlCmpPred::StructEq, tag, ok_disc);
     let is_ok_i1 = fb.hloml().bool_to_i1(is_ok);
 
     let (val_blk, _) = fb.create_block(&[]);
@@ -836,7 +854,7 @@ pub fn compile_single_pattern(
             compile_type_dispatch_pattern(ctx, fb, scrut.val, qtype.name.as_str(), fail_blk)?;
         }
         Pattern::Record { fields, .. } => {
-            compile_record_pattern(ctx, fb, scrut.val, fields, fail_blk, bindings)?;
+            compile_record_pattern(ctx, fb, scrut, fields, fail_blk, bindings)?;
         }
         Pattern::Array { elems, .. } => {
             compile_array_pattern(ctx, fb, scrut.val, elems, fail_blk, bindings)?;
@@ -914,10 +932,10 @@ fn compile_poly_var_pattern(
     let target_hash = fb.hloml().const_int(compute_tag_hash_i64(tag));
     emit_eq_check(fb, pv_hash, target_hash, fail_blk)?;
     if let Some(sub_pat) = arg {
-        let idx0 = fb.hloml().const_int(0);
+        let idx1 = fb.hloml().const_int(1);
         let payload = fb
             .hloml()
-            .project_field(scrut, idx0, MlirType::Hloml(HlomlType::Val));
+            .project_field(scrut, idx1, MlirType::Hloml(HlomlType::Val));
         compile_single_pattern(
             ctx,
             fb,
@@ -1182,8 +1200,8 @@ fn compile_construct_pattern(
         }
         ConstructorHead::Cons(hd_pat, tl_pat) => {
             let tag = fb.hloml().read_tag(scrut);
-            let zero = fb.hloml().const_int(0);
-            emit_eq_check(fb, tag, zero, fail_blk)?;
+            let cons_disc = fb.hloml().const_int(4096);
+            emit_eq_check(fb, tag, cons_disc, fail_blk)?;
             let i0 = fb.hloml().const_int(0);
             let i1 = fb.hloml().const_int(1);
             let hd_v = fb
@@ -1217,13 +1235,17 @@ fn compile_construct_pattern(
         }
         ConstructorHead::Named(qctor) => {
             let cname = qctor.name.as_str();
-            let desc = ctx.ctors.get(cname).cloned().unwrap_or(CtorDesc {
+            let dyn_exn =
+                crate::resolve_dynamic_exn_stamp(ctx, fb, qctor.module_path.as_ref(), cname);
+            let default_desc = CtorDesc {
                 runtime_tag: 0,
+                arity: usize::from(arg.is_some()),
                 unboxed: UnboxedFlag::Boxed,
                 flavor: CtorFlavor::Adt,
                 inline_fields: Vec::new(),
-            });
-            if desc.unboxed == UnboxedFlag::Unboxed {
+            };
+            let desc = ctx.ctors.get(cname).cloned().unwrap_or(default_desc);
+            if dyn_exn.is_none() && desc.unboxed == UnboxedFlag::Unboxed {
                 if let Some(sub) = arg {
                     compile_single_pattern(
                         ctx,
@@ -1239,14 +1261,32 @@ fn compile_construct_pattern(
                 }
                 return Ok(());
             }
-            let expected_tag = match desc.flavor {
-                CtorFlavor::Adt => desc.runtime_tag,
-                CtorFlavor::Exn | CtorFlavor::Effect => compute_tag_hash_i64(cname),
-            };
             let tag = fb.hloml().read_tag(scrut);
-            let target = fb.hloml().const_int(expected_tag);
+            let target = if let Some(st_val) = dyn_exn {
+                st_val
+            } else {
+                let expected_tag = match desc.flavor {
+                    CtorFlavor::Adt => {
+                        if arg.is_some() {
+                            desc.runtime_tag.saturating_add(4096)
+                        } else {
+                            desc.runtime_tag
+                        }
+                    }
+                    CtorFlavor::Exn | CtorFlavor::Effect => compute_tag_hash_i64(cname),
+                };
+                fb.hloml().const_int(expected_tag)
+            };
             emit_eq_check(fb, tag, target, fail_blk)?;
-            compile_ctor_arg_pattern(ctx, fb, scrut, arg, &desc.inline_fields, fail_blk, bindings)
+            compile_ctor_arg_pattern(
+                ctx,
+                fb,
+                scrut,
+                arg,
+                (desc.arity, &desc.inline_fields),
+                fail_blk,
+                bindings,
+            )
         }
     }
 }
@@ -1258,7 +1298,7 @@ fn compile_construct_pattern(
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `scrut` - Constructor block [`SsaVal`].
 /// * `arg` - Optional payload [`PatId`].
-/// * `inline_fields` - Declared inline-record field names (empty for tuple/unary constructors).
+/// * `ctor_shape` - Pair `(ctor_arity, inline_fields)` describing the constructor's declared payload shape.
 /// * `fail_blk` - Mismatch target [`BlockId`].
 /// * `bindings` - Output [`PatBindings`].
 ///
@@ -1269,10 +1309,11 @@ fn compile_ctor_arg_pattern(
     fb: &mut FunctionBuilder,
     scrut: SsaVal,
     arg: Option<PatId>,
-    inline_fields: &[String],
+    ctor_shape: (usize, &[String]),
     fail_blk: BlockId,
     bindings: &mut PatBindings,
 ) -> OlangResult<()> {
+    let (ctor_arity, inline_fields) = ctor_shape;
     let Some(arg_pat) = arg else {
         return Ok(());
     };
@@ -1309,7 +1350,8 @@ fn compile_ctor_arg_pattern(
         }
         return Ok(());
     }
-    if let Pattern::Tuple { items, .. } = &arg_node.kind
+    if ctor_arity > 1
+        && let Pattern::Tuple { items, .. } = &arg_node.kind
         && items.iter().all(|(lbl, _)| lbl.is_none())
     {
         for (i, (_, sub_pat)) in items.iter().enumerate() {
@@ -1331,10 +1373,13 @@ fn compile_ctor_arg_pattern(
         }
         return Ok(());
     }
-    let idx0 = fb.hloml().const_int(0);
-    let fv = fb
-        .hloml()
-        .project_field(scrut, idx0, MlirType::Hloml(HlomlType::Val));
+    let fv = if inline_fields.is_empty() {
+        let idx0 = fb.hloml().const_int(0);
+        fb.hloml()
+            .project_field(scrut, idx0, MlirType::Hloml(HlomlType::Val))
+    } else {
+        scrut
+    };
     compile_single_pattern(
         ctx,
         fb,
@@ -1406,24 +1451,24 @@ fn compile_type_dispatch_pattern(
 fn compile_record_pattern(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
-    scrut: SsaVal,
+    scrut: ScrutineeSpec,
     fields: &[RecordPatField],
     fail_blk: BlockId,
     bindings: &mut PatBindings,
 ) -> OlangResult<()> {
     for rf in fields {
         let fname = rf.field.name.as_str();
-        let meta = ctx.fields.get(fname).cloned();
+        let meta = ctx.resolve_field_for_sem_ty(scrut.sem_ty, fname);
         let fv = if meta
             .as_ref()
             .is_some_and(|m| m.unboxed == UnboxedFlag::Unboxed)
         {
-            scrut
+            scrut.val
         } else {
             let slot = meta.as_ref().map_or(0, |m| m.slot_index);
             let idx = fb.hloml().const_int(slot);
             fb.hloml()
-                .project_field(scrut, idx, MlirType::Hloml(HlomlType::Val))
+                .project_field(scrut.val, idx, MlirType::Hloml(HlomlType::Val))
         };
         if let Some(sub) = rf.pat {
             compile_single_pattern(

@@ -29,13 +29,13 @@ let phys_not_equal (x : 'a) (y : 'a) : bool =
 let compare (x : 'a) (y : 'a) : int =
   if x == y then 0 else caml_compare x y
 
-(** Structural representation equality consistent with {!compare} (reflexive on
+(** Structural representation equality matching OCaml 5.4+ [( = )] (irreflexive on
     [nan] and completely independent of [Random.State]).
     @param x First value.
     @param y Second value.
-    @return [true] iff [compare x y = 0]. *)
+    @return [true] iff [x = y]. *)
 let equal (x : 'a) (y : 'a) : bool =
-  x == y || caml_compare x y = 0
+  x = y
 
 (** Logical negation of {!equal}.
     @param x First value.

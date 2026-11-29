@@ -2,6 +2,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/09-stdlib-and-system-libraries.md#ocaml-552-security-hardening-invariants
    RUN: %olang_test diff-oracle --mode calibrate %s
+   RUN: %olang_test diff-oracle --mode compare --olang-bin %olang %s
 *)
 
 (* OSEC-2026-21: partial suffix match bounds check on `[pos .. String.length s]`. *)

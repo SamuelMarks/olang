@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use olang_corpus::{CorpusManifest, verify_staged_corpora};
+use olang_driver as _;
 use olang_error::{OlangError, OlangResult};
 use olang_fuzz_gen::run_fuzz_batch;
 use olang_lit_tools::{
@@ -80,7 +81,14 @@ impl ToolDiscoveryEnv {
     ) -> OlangResult<PathBuf> {
         if let Some(override_path) = explicit {
             if fs.exists(override_path) {
-                return Ok(override_path.to_path_buf());
+                let resolved = if override_path.is_relative() {
+                    std::env::current_dir()
+                        .unwrap_or_default()
+                        .join(override_path)
+                } else {
+                    override_path.to_path_buf()
+                };
+                return Ok(resolved);
             }
             return Err(OlangError::CliUsage {
                 tool,
@@ -222,7 +230,7 @@ fn execute_corpus_subcommand(
     }
 }
 
-/// Resolves `olang-fc1`, `olang-opt`, and `FileCheck` and writes `tests/lit.site.cfg.py`.
+/// Resolves `olang`, `olang-fc1`, `olang-opt`, and `FileCheck` and writes `tests/lit.site.cfg.py`.
 ///
 /// # Arguments
 /// * `repo_root` - Repository root directory.
@@ -241,12 +249,14 @@ fn execute_configure_lit(
     env: &ToolDiscoveryEnv,
     fs: &dyn FsPort,
 ) -> OlangResult<String> {
+    let olang = env.resolve_binary("configure-lit", "olang", None, fs)?;
     let fc1 = env.resolve_binary("configure-lit", "olang-fc1", None, fs)?;
     let opt = env.resolve_binary("configure-lit", "olang-opt", None, fs)?;
     let fc = env.resolve_binary("configure-lit", "FileCheck", filecheck_bin, fs)?;
     let paths = LitSitePaths {
         repo_root: repo_root.to_path_buf(),
         lit_exec_root: repo_root.join("target").join("lit"),
+        olang_bin: olang,
         olang_fc1_bin: fc1,
         olang_opt_bin: opt,
         olang_test_bin: env.current_exe.clone(),

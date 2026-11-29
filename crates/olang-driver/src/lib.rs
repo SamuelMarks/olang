@@ -1,19 +1,67 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Top-level `olang` compiler driver, separate-compilation stdlib builder, and native linker.
+//! Top-level `olang` compiler driver, `stdlib` archive builder, and native linker.
 //!
-//! Pre-registered workspace crate skeleton for Step `03` (`03_TODO_PLAN.md`).
+//! Orchestrates preprocessing, lexical/AST inspection, `.mli`/`.ml` topological ordering,
+//! `hloml -> oml -> llvm` MLIR lowering, LLVM 23 native code generation, `.c` FFI stub
+//! compilation, synthetic `@olang_program_entry` startup generation, and system linking
+//! exclusively against clean-room `libolang_rt.a` and `stdlib`.
 
-use olang_codegen as _;
+/// Strongly typed CLI flag parser (`OlangDriverCommand`, `OlangDriverArgs`, `DriverInput`).
+pub mod cli;
+/// Multi-unit OCaml module dependency DAG extractor and Kahn topological sorter.
+pub mod dep_graph;
+/// Per-unit dynamic slot wrappers and `@olang_program_entry` (`main`) startup MLIR synthesis.
+pub mod startup;
+/// Relocatable `stdlib/` + `libolang_rt.a` discovery and `.ocmi`/`.o`/`.a` caching.
+pub mod stdlib_cache;
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use olang_codegen::{
+    CodegenArtifactKind, CodegenRequest, Llvm23TargetBackend, LlvmTargetPort, SourceUnitMetadata,
+    compile_llvm_dialect_module,
+};
+use olang_error::{OlangError, OlangResult};
 use olang_fc1 as _;
-use olang_lower_hloml as _;
-use olang_lower_oml as _;
-use olang_mlir as _;
+use olang_lower_hloml::{
+    lower_implementation_to_hloml, lower_interface_to_hloml, lower_typed_module_to_spec,
+};
+use olang_lower_oml::{
+    hloml_passes::optimize_hloml, hloml_to_oml::convert_hloml_to_oml,
+    lower_hloml_spec_to_llvm_dialect, lower_hloml_spec_to_oml, oml_passes::optimize_oml,
+    oml_to_llvm::convert_oml_to_llvm_text,
+};
+use olang_mlir::{MeliorBackend, MlirBackendPort, MlirEngine, Unregistered};
 use olang_opt as _;
-use olang_ports as _;
+use olang_ports::{
+    fs::FsPort,
+    process::{CommandSpec, OSProcessRunner, ProcessPort},
+};
 use olang_rt as _;
-use olang_sema as _;
-use olang_syntax as _;
-use olang_types as _;
+use olang_sema::{
+    SemaConfig, TypedModule, check_implementation, check_interface, checker::SemaDiagnostic,
+    emit_verified_cmi,
+};
+use olang_syntax::{
+    lexer::tokenize_and_format,
+    preprocess::{PreprocessConfig, preprocess_source},
+    unparse::{parse_and_unparse_implementation, parse_and_unparse_interface},
+};
+use olang_types::{
+    compiler::{DriverOutputKind, OptimizationLevel},
+    modes::TimeoutMillis,
+    paths::{MlirSourcePath, NonEmptyText},
+    span::LineNumber,
+};
+
+pub use cli::{CompanionLibrary, DriverInput, OlangDriverArgs, OlangDriverCommand, StdlibLinkMode};
+pub use dep_graph::{UnitDepNode, toposort_units, unit_name_from_path};
+pub use startup::{
+    LinkedUnitSpec, append_unit_export_wrappers, dynamic_slot_names, synthesize_startup_llvm_mlir,
+};
+pub use stdlib_cache::{DriverToolchainPaths, PreparedStdlib, compile_ml_unit_to_object};
 
 /// Returns the canonical Cargo package identifier for [`olang_driver`](crate).
 ///
@@ -24,25 +72,1110 @@ pub const fn crate_id() -> &'static str {
     "olang-driver"
 }
 
-/// Unit tests verifying stub crate metadata.
-#[cfg(test)]
-mod tests {
-    use olang_error::{OlangError, OlangResult};
+/// Captured `stdout` and `stderr` diagnostics emitted by [`execute_driver_with_ports`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DriverExecution {
+    /// Standard output text (`-version`, `-E`, `-dump-tokens`, `-emit-hloml`, etc.).
+    pub stdout: String,
+    /// Non-fatal compiler warning lines formatted for standard error.
+    pub stderr: String,
+}
 
-    use super::crate_id;
+/// Formats an [`OlangError`] for `olang` standard error output.
+///
+/// # Arguments
+/// * `err` - Driver, frontend, codegen, or linker [`OlangError`].
+///
+/// # Returns
+/// `<file>:<line>:<col>: error: ...` for source errors, or `olang error: ...` otherwise.
+#[must_use]
+pub fn format_driver_error(err: &OlangError) -> String {
+    err.format_compiler_diagnostic()
+        .unwrap_or_else(|| format!("olang error: {err}"))
+}
 
-    /// Verifies [`crate_id`] returns the canonical package identifier.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::InvalidDomainValue`] if the identifier mismatches.
-    #[test]
-    fn crate_id_matches_package_name() -> OlangResult<()> {
-        (crate_id() == "olang-driver")
-            .then_some(())
-            .ok_or(OlangError::InvalidDomainValue {
-                type_name: "crate_id",
-                rejected_value: String::new(),
-                constraint: "must equal olang-driver",
-            })
+/// Bundle of hexagonal infrastructure ports injected into [`execute_driver_with_ports`].
+pub struct DriverPorts<'a> {
+    /// Filesystem port.
+    pub fs: &'a dyn FsPort,
+    /// Subprocess runner port (`cc`, `ar`, `-pp`).
+    pub runner: &'a dyn ProcessPort,
+    /// MLIR 23 dialect/verification port.
+    pub mlir_backend: &'a mut dyn MlirBackendPort,
+    /// LLVM 23 native codegen port.
+    pub llvm_target: &'a dyn LlvmTargetPort,
+}
+
+/// Formats [`SemaDiagnostic`] warnings and enforces `-warn-error` when configured.
+///
+/// # Arguments
+/// * `warnings` - Semantic diagnostics emitted for a unit.
+/// * `args` - Driver CLI configuration (`-w` / `-warn-error`).
+/// * `file` - Source file path for fatal warning promotion.
+///
+/// # Returns
+/// Formatted warning text (empty when suppressed via `-w -a`).
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `-warn-error` promotes an active warning to an error.
+fn process_unit_warnings(
+    warnings: &[SemaDiagnostic],
+    args: &OlangDriverArgs,
+    file: &Path,
+) -> OlangResult<String> {
+    if warnings.is_empty() || args.warning_spec.as_deref() == Some("-a") {
+        return Ok(String::new());
     }
+    let mut text = String::new();
+    for w in warnings {
+        text.push_str(&w.format_line());
+        text.push('\n');
+    }
+    if let Some(we) = &args.warn_error_spec
+        && we.starts_with('+')
+    {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: format!(
+                "warning promoted to error by -warn-error {we} in '{}': {}",
+                file.display(),
+                text.trim()
+            ),
+        });
+    }
+    Ok(text)
+}
+
+/// Reads and optionally preprocesses (`-pp <cmd>`) a `.ml` or `.mli` source file.
+///
+/// # Arguments
+/// * `path` - Source `.ml` or `.mli` path.
+/// * `pp_cmd` - Optional `-pp <cmd>` filter command.
+/// * `fs` - [`FsPort`].
+/// * `runner` - [`ProcessPort`].
+///
+/// # Returns
+/// UTF-8 source text.
+///
+/// # Errors
+/// Returns [`OlangError`] on file read or `-pp` subprocess failure.
+fn load_source_with_pp(
+    path: &Path,
+    pp_cmd: Option<&str>,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<String> {
+    let raw = fs.read_to_string(path)?;
+    if let Some(cmd_str) = pp_cmd {
+        let cfg = PreprocessConfig {
+            external_pp: Some(cmd_str.split_whitespace().map(str::to_owned).collect()),
+        };
+        let pp = preprocess_source(path, &raw, &cfg, Some(runner))?;
+        return Ok(pp.text);
+    }
+    Ok(raw)
+}
+
+/// Builds a subprocess environment map forwarding `PATH`, `TMPDIR`, `SDKROOT`, and `DEVELOPER_DIR`.
+///
+/// # Returns
+/// Populated environment map for `cc` and `ar` invocations.
+fn host_toolchain_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in ["PATH", "TMPDIR", "SDKROOT", "DEVELOPER_DIR", "HOME"] {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(String::from(key), val);
+        }
+    }
+    env
+}
+
+/// Executes an [`OlangDriverCommand`] using production host ports (`OSProcessRunner`, `MeliorBackend`, `Llvm23TargetBackend`).
+///
+/// # Arguments
+/// * `cmd` - Validated [`OlangDriverCommand`].
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// [`DriverExecution`] containing `stdout` and `stderr`.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, lowering, codegen, or native linking failure.
+pub fn execute_driver(cmd: &OlangDriverCommand, fs: &dyn FsPort) -> OlangResult<DriverExecution> {
+    let runner = OSProcessRunner;
+    let mut mlir_backend = MeliorBackend::new();
+    let llvm_target = Llvm23TargetBackend::new();
+    let exe_path = std::env::current_exe().ok();
+    let toolchain = match cmd {
+        OlangDriverCommand::ShowVersion => None,
+        OlangDriverCommand::Compile(args) => {
+            let needs_tc = matches!(args.output_kind, DriverOutputKind::NativeExecutable)
+                || args.stdlib_mode == StdlibLinkMode::LinkStdlib
+                || args
+                    .inputs
+                    .iter()
+                    .any(|i| matches!(i, DriverInput::CSource(_)));
+            if needs_tc {
+                DriverToolchainPaths::discover(exe_path.as_deref(), fs).ok()
+            } else {
+                None
+            }
+        }
+    };
+    let mut ports = DriverPorts {
+        fs,
+        runner: &runner,
+        mlir_backend: &mut mlir_backend,
+        llvm_target: &llvm_target,
+    };
+    execute_driver_with_ports(cmd, toolchain.as_ref(), &mut ports)
+}
+
+/// Executes an [`OlangDriverCommand`] over injected [`DriverPorts`] and optional [`DriverToolchainPaths`].
+///
+/// # Arguments
+/// * `cmd` - Validated [`OlangDriverCommand`].
+/// * `toolchain` - Optional resolved [`DriverToolchainPaths`].
+/// * `ports` - Mutable [`DriverPorts`] bundle.
+///
+/// # Returns
+/// [`DriverExecution`] containing `stdout` and `stderr`.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, dependency-cycle, C compilation, codegen, or native link failure.
+pub fn execute_driver_with_ports(
+    cmd: &OlangDriverCommand,
+    toolchain: Option<&DriverToolchainPaths>,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    match cmd {
+        OlangDriverCommand::ShowVersion => Ok(DriverExecution {
+            stdout: String::from("olang 0.1.0 (clean-room OCaml 5.5.2 LLVM 23 native compiler)\n"),
+            stderr: String::new(),
+        }),
+        OlangDriverCommand::Compile(args) => match args.output_kind {
+            DriverOutputKind::PreprocessedSource
+            | DriverOutputKind::TokenDump
+            | DriverOutputKind::UnparsedSource
+            | DriverOutputKind::CompiledInterface
+            | DriverOutputKind::HlomlMlir
+            | DriverOutputKind::OmlMlir
+            | DriverOutputKind::LlvmDialectMlir => run_textual_or_cmi_mode(args, toolchain, ports),
+            DriverOutputKind::LlvmIrText
+            | DriverOutputKind::NativeAssembly
+            | DriverOutputKind::NativeObject => run_single_codegen_mode(args, toolchain, ports),
+            DriverOutputKind::NativeExecutable => run_native_link_pipeline(args, toolchain, ports),
+        },
+    }
+}
+
+/// Resolves the effective `-I` search path list, appending cached `stdlib` `.ocmi`s when enabled.
+///
+/// # Arguments
+/// * `args` - Driver CLI arguments.
+/// * `seed_refs` - Referenced external modules for selective `stdlib` `.ocmi` preparation.
+/// * `toolchain` - Optional [`DriverToolchainPaths`].
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// Pair `(include_dirs, optional_prepared_stdlib)`.
+///
+/// # Errors
+/// Returns [`OlangError`] if `stdlib` `.ocmi`/archive preparation fails.
+fn resolve_include_dirs_and_stdlib(
+    args: &OlangDriverArgs,
+    seed_refs: &BTreeSet<String>,
+    toolchain: Option<&DriverToolchainPaths>,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<(Vec<PathBuf>, Option<PreparedStdlib>)> {
+    let mut dirs = args.include_dirs.clone();
+    if args.stdlib_mode == StdlibLinkMode::LinkStdlib
+        && let Some(tc) = toolchain
+    {
+        let companions: Vec<CompanionLibrary> = args
+            .inputs
+            .iter()
+            .filter_map(|i| match i {
+                DriverInput::CompanionArchive(c) => Some(*c),
+                DriverInput::Interface(_)
+                | DriverInput::Implementation(_)
+                | DriverInput::CSource(_)
+                | DriverInput::NativeObject(_) => None,
+            })
+            .collect();
+        let triple = ports.llvm_target.host_target_triple()?;
+        let prep = stdlib_cache::ensure_stdlib_artifacts(
+            tc,
+            seed_refs,
+            &companions,
+            args.opt_level,
+            &triple,
+            (
+                ports.fs,
+                ports.runner,
+                ports.mlir_backend,
+                ports.llvm_target,
+            ),
+        )?;
+        dirs.push(prep.cmi_dir.clone());
+        return Ok((dirs, Some(prep)));
+    }
+    Ok((dirs, None))
+}
+
+/// Writes `text` to `-o <path>` when set, or returns it in `DriverExecution::stdout`.
+///
+/// # Arguments
+/// * `output_path` - Optional `-o` path.
+/// * `text` - Generated text artifact.
+/// * `stderr` - Accumulated warning stderr.
+/// * `fs` - [`FsPort`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError::Io`] if writing `output_path` fails.
+fn deliver_text_output(
+    output_path: Option<&Path>,
+    text: String,
+    stderr: String,
+    fs: &dyn FsPort,
+) -> OlangResult<DriverExecution> {
+    if let Some(dest) = output_path {
+        fs.write_bytes(dest, text.as_bytes())?;
+        Ok(DriverExecution {
+            stdout: String::new(),
+            stderr,
+        })
+    } else {
+        Ok(DriverExecution {
+            stdout: text,
+            stderr,
+        })
+    }
+}
+
+/// Extracts `(path, SourceFlavor)` for single-source textual/interface emission modes.
+///
+/// # Arguments
+/// * `args` - Driver CLI arguments.
+///
+/// # Returns
+/// Pair `(source_path, SourceFlavor)`.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if no `.ml` or `.mli` input was supplied.
+fn require_single_ml_or_mli(args: &OlangDriverArgs) -> OlangResult<(&Path, SourceFlavor)> {
+    for inp in &args.inputs {
+        match inp {
+            DriverInput::Implementation(p) => return Ok((p.as_path(), SourceFlavor::Impl)),
+            DriverInput::Interface(p) => return Ok((p.as_path(), SourceFlavor::Intf)),
+            DriverInput::CSource(_)
+            | DriverInput::NativeObject(_)
+            | DriverInput::CompanionArchive(_) => {}
+        }
+    }
+    Err(OlangError::CliUsage {
+        tool: "olang",
+        message: String::from("requested output mode requires a .ml or .mli source input"),
+    })
+}
+
+/// Source unit kind selector avoiding raw `bool` flags.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SourceFlavor {
+    /// `.ml` implementation unit.
+    Impl,
+    /// `.mli` interface unit.
+    Intf,
+}
+
+/// Prepends `open Stdlib` (preserving `# 1 "<path>"` line locations) when `stdlib.ocmi` is active.
+///
+/// # Arguments
+/// * `src_path` - Source `.ml` or `.mli` path.
+/// * `source` - Loaded UTF-8 source text.
+/// * `flavor` - [`SourceFlavor`].
+/// * `args` - Driver CLI configuration.
+/// * `inc_dirs` - Active `-I` `.ocmi` search directories.
+/// * `fs` - [`FsPort`] used to check for `stdlib.ocmi`.
+///
+/// # Returns
+/// Source text with implicit pervasive `open Stdlib` when `stdlib` is linked.
+fn with_implicit_stdlib_open(
+    src_path: &Path,
+    source: &str,
+    flavor: SourceFlavor,
+    args: &OlangDriverArgs,
+    inc_dirs: &[PathBuf],
+    fs: &dyn FsPort,
+) -> String {
+    if args.stdlib_mode != StdlibLinkMode::LinkStdlib
+        || !inc_dirs.iter().any(|d| fs.exists(&d.join("stdlib.ocmi")))
+    {
+        return source.to_owned();
+    }
+    let clean_path = src_path.display().to_string().replace('"', "");
+    match flavor {
+        SourceFlavor::Impl => format!("open Stdlib;;\n# 1 \"{clean_path}\"\n{source}"),
+        SourceFlavor::Intf => format!("open Stdlib\n# 1 \"{clean_path}\"\n{source}"),
+    }
+}
+
+/// Executes `-E`, `-dump-tokens`, `-fdebug-unparse`, `-emit-cmi`, `-emit-hloml`, `-emit-oml`, and `-emit-llvm-dialect`.
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `toolchain` - Optional [`DriverToolchainPaths`].
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend or MLIR lowering failure.
+fn run_textual_or_cmi_mode(
+    args: &OlangDriverArgs,
+    toolchain: Option<&DriverToolchainPaths>,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    let (src_path, flavor) = require_single_ml_or_mli(args)?;
+    let source = load_source_with_pp(
+        src_path,
+        args.preprocessor_cmd.as_deref(),
+        ports.fs,
+        ports.runner,
+    )?;
+
+    match args.output_kind {
+        DriverOutputKind::PreprocessedSource => {
+            let pp = preprocess_source(src_path, &source, &PreprocessConfig::default(), None)?;
+            return deliver_text_output(
+                args.output_path.as_deref(),
+                pp.text,
+                String::new(),
+                ports.fs,
+            );
+        }
+        DriverOutputKind::TokenDump => {
+            let tok = tokenize_and_format(src_path, &source)?;
+            return deliver_text_output(args.output_path.as_deref(), tok, String::new(), ports.fs);
+        }
+        DriverOutputKind::UnparsedSource => {
+            let unparsed = match flavor {
+                SourceFlavor::Impl => parse_and_unparse_implementation(src_path, &source)?,
+                SourceFlavor::Intf => parse_and_unparse_interface(src_path, &source)?,
+            };
+            return deliver_text_output(
+                args.output_path.as_deref(),
+                unparsed,
+                String::new(),
+                ports.fs,
+            );
+        }
+        DriverOutputKind::CompiledInterface
+        | DriverOutputKind::HlomlMlir
+        | DriverOutputKind::OmlMlir
+        | DriverOutputKind::LlvmDialectMlir
+        | DriverOutputKind::LlvmIrText
+        | DriverOutputKind::NativeAssembly
+        | DriverOutputKind::NativeObject
+        | DriverOutputKind::NativeExecutable => {}
+    }
+
+    run_sema_or_mlir_text_mode(args, src_path, &source, flavor, toolchain, ports)
+}
+
+/// Executes `-emit-cmi`, `-emit-hloml`, `-emit-oml`, and `-emit-llvm-dialect` after syntax loading.
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `src_path` - Source `.ml` or `.mli` path.
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `flavor` - [`SourceFlavor`].
+/// * `toolchain` - Optional [`DriverToolchainPaths`].
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError`] on semantic or MLIR lowering failure.
+fn run_sema_or_mlir_text_mode(
+    args: &OlangDriverArgs,
+    src_path: &Path,
+    source: &str,
+    flavor: SourceFlavor,
+    toolchain: Option<&DriverToolchainPaths>,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    let refs = match flavor {
+        SourceFlavor::Impl => dep_graph::extract_free_module_refs_ml(src_path, source)?,
+        SourceFlavor::Intf => dep_graph::extract_free_module_refs_mli(src_path, source)?,
+    };
+    let (inc_dirs, _) = resolve_include_dirs_and_stdlib(args, &refs, toolchain, ports)?;
+    let effective_src =
+        with_implicit_stdlib_open(src_path, source, flavor, args, &inc_dirs, ports.fs);
+    let sema_cfg = SemaConfig {
+        include_dirs: inc_dirs,
+        emit_ocmi_output: (args.output_kind == DriverOutputKind::CompiledInterface)
+            .then(|| args.output_path.clone())
+            .flatten(),
+    };
+
+    if args.output_kind == DriverOutputKind::CompiledInterface {
+        let typed = typecheck_by_flavor(src_path, &effective_src, flavor, &sema_cfg, ports.fs)?;
+        let warn_s = process_unit_warnings(&typed.warnings, args, src_path)?;
+        let mut cmi_txt = emit_verified_cmi(&typed, src_path, &sema_cfg, Some(ports.fs))?;
+        cmi_txt.push('\n');
+        return Ok(DriverExecution {
+            stdout: cmi_txt,
+            stderr: warn_s,
+        });
+    }
+
+    if args.output_kind == DriverOutputKind::HlomlMlir {
+        let (verified, warnings) = match flavor {
+            SourceFlavor::Impl => lower_implementation_to_hloml(
+                src_path,
+                &effective_src,
+                &sema_cfg,
+                Some(ports.fs),
+                ports.mlir_backend,
+            )?,
+            SourceFlavor::Intf => lower_interface_to_hloml(
+                src_path,
+                &effective_src,
+                &sema_cfg,
+                Some(ports.fs),
+                ports.mlir_backend,
+            )?,
+        };
+        let warn_s = process_unit_warnings(&warnings, args, src_path)?;
+        return deliver_text_output(
+            args.output_path.as_deref(),
+            verified.as_str().to_owned(),
+            warn_s,
+            ports.fs,
+        );
+    }
+
+    let typed = typecheck_by_flavor(src_path, &effective_src, flavor, &sema_cfg, ports.fs)?;
+    let warn_s = process_unit_warnings(&typed.warnings, args, src_path)?;
+    let hloml_spec = lower_typed_module_to_spec(&typed)?;
+    let verified = if args.output_kind == DriverOutputKind::OmlMlir {
+        lower_hloml_spec_to_oml(&typed.unit_name, &hloml_spec, ports.mlir_backend)?
+    } else {
+        lower_hloml_spec_to_llvm_dialect(&typed.unit_name, &hloml_spec, ports.mlir_backend)?
+    };
+    deliver_text_output(
+        args.output_path.as_deref(),
+        verified.as_str().to_owned(),
+        warn_s,
+        ports.fs,
+    )
+}
+
+/// Type-checks `src_path` as either an implementation or interface unit.
+///
+/// # Arguments
+/// * `src_path` - Source file path.
+/// * `source` - UTF-8 source text.
+/// * `flavor` - [`SourceFlavor`].
+/// * `sema_cfg` - [`SemaConfig`].
+/// * `fs` - [`FsPort`].
+///
+/// # Returns
+/// Elaborated [`TypedModule`].
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend or semantic failure.
+fn typecheck_by_flavor(
+    src_path: &Path,
+    source: &str,
+    flavor: SourceFlavor,
+    sema_cfg: &SemaConfig,
+    fs: &dyn FsPort,
+) -> OlangResult<TypedModule> {
+    match flavor {
+        SourceFlavor::Impl => check_implementation(src_path, source, sema_cfg, Some(fs)),
+        SourceFlavor::Intf => check_interface(src_path, source, sema_cfg, Some(fs)),
+    }
+}
+
+/// Compiles a `.c` FFI stub file into `out_obj` via `cc -c -I <rt_include>`.
+///
+/// # Arguments
+/// * `c_path` - Input `.c` source path.
+/// * `out_obj` - Destination `.o` object path.
+/// * `opt_level` - [`OptimizationLevel`].
+/// * `toolchain` - Optional [`DriverToolchainPaths`] providing `cc` and `include/`.
+/// * `runner` - [`ProcessPort`].
+///
+/// # Errors
+/// Returns [`OlangError::NativeLink`] if `cc -c` exits non-zero.
+fn compile_c_stub_to_object(
+    c_path: &Path,
+    out_obj: &Path,
+    opt_level: OptimizationLevel,
+    toolchain: Option<&DriverToolchainPaths>,
+    runner: &dyn ProcessPort,
+) -> OlangResult<()> {
+    let cc_bin = toolchain.map_or_else(|| PathBuf::from("cc"), |t| t.cc_bin.clone());
+    let mut cc_args = vec![
+        OsString::from("-c"),
+        OsString::from(opt_level.as_cli_flag()),
+    ];
+    if let Some(tc) = toolchain {
+        cc_args.push(OsString::from("-I"));
+        cc_args.push(tc.rt_include_dir.as_os_str().to_owned());
+    }
+    cc_args.push(c_path.as_os_str().to_owned());
+    cc_args.push(OsString::from("-o"));
+    cc_args.push(out_obj.as_os_str().to_owned());
+
+    let spec = CommandSpec {
+        binary: cc_bin,
+        args: cc_args,
+        working_dir: None,
+        env: host_toolchain_env(),
+        timeout: TimeoutMillis::THIRTY_SECONDS,
+    };
+    let out = runner.run_command(&spec)?;
+    if !out.exit_code.is_success() {
+        return Err(OlangError::NativeLink {
+            executable: out_obj.to_path_buf(),
+            reason: format!(
+                "C stub compilation failed for '{}' (exit {}): {}",
+                c_path.display(),
+                out.exit_code.raw_code(),
+                out.stderr_utf8()?
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Executes `-emit-llvm` (`.ll`), `-S` (`.s`), and `-c` (`.o` / `.ocmi` separate compilation).
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `toolchain` - Optional [`DriverToolchainPaths`].
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, C compilation, or LLVM codegen failure.
+fn run_single_codegen_mode(
+    args: &OlangDriverArgs,
+    toolchain: Option<&DriverToolchainPaths>,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    if args.output_kind == DriverOutputKind::NativeObject
+        && let Some(DriverInput::CSource(c_path)) = args.inputs.first()
+    {
+        let out_obj = args
+            .output_path
+            .clone()
+            .unwrap_or_else(|| c_path.with_extension("o"));
+        compile_c_stub_to_object(c_path, &out_obj, args.opt_level, toolchain, ports.runner)?;
+        return Ok(DriverExecution::default());
+    }
+
+    let (src_path, flavor) = require_single_ml_or_mli(args)?;
+    let source = load_source_with_pp(
+        src_path,
+        args.preprocessor_cmd.as_deref(),
+        ports.fs,
+        ports.runner,
+    )?;
+    let refs = match flavor {
+        SourceFlavor::Impl => dep_graph::extract_free_module_refs_ml(src_path, &source)?,
+        SourceFlavor::Intf => dep_graph::extract_free_module_refs_mli(src_path, &source)?,
+    };
+    let (inc_dirs, _) = resolve_include_dirs_and_stdlib(args, &refs, toolchain, ports)?;
+    let effective_src =
+        with_implicit_stdlib_open(src_path, &source, flavor, args, &inc_dirs, ports.fs);
+    let cap = unit_name_from_path(src_path)?;
+    let dot_dir = Path::new(".");
+    let default_cmi = src_path
+        .parent()
+        .unwrap_or(dot_dir)
+        .join(format!("{}.ocmi", cap.to_ascii_lowercase()));
+
+    if flavor == SourceFlavor::Intf && args.output_kind == DriverOutputKind::NativeObject {
+        let sema_cfg = SemaConfig {
+            include_dirs: inc_dirs,
+            emit_ocmi_output: Some(args.output_path.clone().unwrap_or(default_cmi)),
+        };
+        let typed = check_interface(src_path, &effective_src, &sema_cfg, Some(ports.fs))?;
+        let warn_s = process_unit_warnings(&typed.warnings, args, src_path)?;
+        let _ = emit_verified_cmi(&typed, src_path, &sema_cfg, Some(ports.fs))?;
+        return Ok(DriverExecution {
+            stdout: String::new(),
+            stderr: warn_s,
+        });
+    }
+
+    emit_single_unit_llvm_artifact(
+        args,
+        src_path,
+        &effective_src,
+        flavor,
+        inc_dirs,
+        default_cmi,
+        ports,
+    )
+}
+
+/// Lowers and emits `.ll`, `.s`, or `.o` for a single `.ml`/`.mli` unit.
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `src_path` - Source path.
+/// * `source` - UTF-8 source text.
+/// * `flavor` - [`SourceFlavor`].
+/// * `inc_dirs` - Resolved `-I` search directories.
+/// * `default_cmi` - Companion `.ocmi` path for `-c`.
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError`] on lowering or LLVM codegen failure.
+fn emit_single_unit_llvm_artifact(
+    args: &OlangDriverArgs,
+    src_path: &Path,
+    source: &str,
+    flavor: SourceFlavor,
+    inc_dirs: Vec<PathBuf>,
+    default_cmi: PathBuf,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    let sema_cfg = SemaConfig {
+        include_dirs: inc_dirs,
+        emit_ocmi_output: (args.output_kind == DriverOutputKind::NativeObject)
+            .then_some(default_cmi),
+    };
+    let typed = typecheck_by_flavor(src_path, source, flavor, &sema_cfg, ports.fs)?;
+    let warn_s = process_unit_warnings(&typed.warnings, args, src_path)?;
+    if sema_cfg.emit_ocmi_output.is_some() {
+        let _ = emit_verified_cmi(&typed, src_path, &sema_cfg, Some(ports.fs))?;
+    }
+
+    let raw_hloml = lower_typed_module_to_spec(&typed)?;
+    let hloml_spec = if args.opt_level == OptimizationLevel::O0 {
+        raw_hloml
+    } else {
+        optimize_hloml(&raw_hloml)
+    };
+    let raw_oml = convert_hloml_to_oml(&hloml_spec)?;
+    let oml_spec = if args.opt_level == OptimizationLevel::O0 {
+        raw_oml
+    } else {
+        optimize_oml(&raw_oml)
+    };
+    let (raw_llvm, _) = convert_oml_to_llvm_text(&typed.unit_name, &oml_spec);
+    let slot_paths = startup::collect_nested_slot_paths(&typed.sig_body, &typed.arena);
+    let wrapped_llvm = if flavor == SourceFlavor::Impl {
+        startup::append_unit_export_wrappers_nested(&raw_llvm, &typed.unit_name, &slot_paths)
+    } else {
+        raw_llvm
+    };
+    let verified_llvm = {
+        let engine =
+            MlirEngine::<Unregistered>::new(ports.mlir_backend).register_olang_dialects()?;
+        let label = MlirSourcePath::new(format!("{}.mlir", typed.unit_name))?;
+        engine.parse_and_verify_module(&label, &wrapped_llvm)?
+    };
+
+    let artifact_kind = match args.output_kind {
+        DriverOutputKind::LlvmIrText => CodegenArtifactKind::LlvmIrText,
+        DriverOutputKind::NativeAssembly => CodegenArtifactKind::TargetAssembly,
+        DriverOutputKind::PreprocessedSource
+        | DriverOutputKind::TokenDump
+        | DriverOutputKind::UnparsedSource
+        | DriverOutputKind::CompiledInterface
+        | DriverOutputKind::HlomlMlir
+        | DriverOutputKind::OmlMlir
+        | DriverOutputKind::LlvmDialectMlir
+        | DriverOutputKind::NativeObject
+        | DriverOutputKind::NativeExecutable => CodegenArtifactKind::NativeObject,
+    };
+    let triple = ports.llvm_target.host_target_triple()?;
+    let src_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("unit.ml");
+    let dot_dir = Path::new(".");
+    let meta = SourceUnitMetadata::new(
+        NonEmptyText::new(typed.unit_name)?,
+        NonEmptyText::new(src_name)?,
+        src_path.parent().unwrap_or(dot_dir),
+        LineNumber::ONE,
+    );
+    let req = CodegenRequest::new(triple, args.opt_level, artifact_kind, meta)
+        .with_debug_info(args.debug_info);
+    let emitted = compile_llvm_dialect_module(ports.llvm_target, &verified_llvm, &req)?;
+
+    let dest = args
+        .output_path
+        .clone()
+        .unwrap_or_else(|| src_path.with_extension(artifact_kind.file_extension()));
+    ports.fs.write_bytes(&dest, emitted.as_bytes())?;
+    Ok(DriverExecution {
+        stdout: String::new(),
+        stderr: warn_s,
+    })
+}
+
+/// Compiles `.mli`, topologically sorted `.ml`, `.c` stubs, and `@olang_program_entry`, then links
+/// the standalone native executable against `stdlib` and `libolang_rt.a`.
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `toolchain` - Optional [`DriverToolchainPaths`].
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError`] on cycle, frontend, codegen, or `OlangError::NativeLink` failure.
+fn run_native_link_pipeline(
+    args: &OlangDriverArgs,
+    toolchain: Option<&DriverToolchainPaths>,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    let exe_out = args
+        .output_path
+        .clone()
+        .unwrap_or_else(|| PathBuf::from("a.out"));
+    let Some(tc) = toolchain else {
+        return Err(OlangError::NativeLink {
+            executable: exe_out,
+            reason: String::from("native executable linking requires DriverToolchainPaths"),
+        });
+    };
+
+    let dot_dir = Path::new(".");
+    let work_dir = exe_out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(dot_dir)
+        .join(format!(
+            ".olang_build_{}",
+            exe_out
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("exe")
+        ));
+    ports.fs.create_dir_all(&work_dir)?;
+
+    let result = build_and_link_in_workdir(args, tc, &exe_out, &work_dir, ports);
+    let _ = ports.fs.remove_dir_all(&work_dir);
+    result
+}
+
+/// Partitioned inputs collected before native build and linking.
+struct PartitionedLinkInputs {
+    /// Loaded `(path, source)` `.mli` units.
+    mli_inputs: Vec<(PathBuf, String)>,
+    /// Dependency nodes for `.ml` units.
+    ml_nodes: Vec<UnitDepNode>,
+    /// Loaded `.ml` source strings parallel to `ml_nodes`.
+    ml_sources: Vec<String>,
+    /// `.c` FFI stub paths.
+    c_inputs: Vec<PathBuf>,
+    /// Precompiled `.o`/`.a` paths.
+    precompiled_objs: Vec<PathBuf>,
+    /// Startup specs inferred from precompiled `.o` units.
+    precompiled_units: Vec<LinkedUnitSpec>,
+    /// Union of external module references across all `.mli`/`.ml` units.
+    all_ext_refs: BTreeSet<String>,
+}
+
+/// Loads and partitions positional `args.inputs` for [`build_and_link_in_workdir`].
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`PartitionedLinkInputs`].
+///
+/// # Errors
+/// Returns [`OlangError`] on source load or dependency scan failure.
+fn collect_link_inputs(
+    args: &OlangDriverArgs,
+    ports: &DriverPorts<'_>,
+) -> OlangResult<PartitionedLinkInputs> {
+    let mut part = PartitionedLinkInputs {
+        mli_inputs: Vec::new(),
+        ml_nodes: Vec::new(),
+        ml_sources: Vec::new(),
+        c_inputs: Vec::new(),
+        precompiled_objs: Vec::new(),
+        precompiled_units: Vec::new(),
+        all_ext_refs: BTreeSet::new(),
+    };
+    for inp in &args.inputs {
+        match inp {
+            DriverInput::Interface(p) => {
+                let s = load_source_with_pp(
+                    p,
+                    args.preprocessor_cmd.as_deref(),
+                    ports.fs,
+                    ports.runner,
+                )?;
+                part.all_ext_refs
+                    .extend(dep_graph::extract_free_module_refs_mli(p, &s)?);
+                part.mli_inputs.push((p.clone(), s));
+            }
+            DriverInput::Implementation(p) => {
+                let s = load_source_with_pp(
+                    p,
+                    args.preprocessor_cmd.as_deref(),
+                    ports.fs,
+                    ports.runner,
+                )?;
+                let deps = dep_graph::extract_free_module_refs_ml(p, &s)?;
+                part.all_ext_refs.extend(deps.iter().cloned());
+                part.ml_nodes.push(UnitDepNode {
+                    unit_name: unit_name_from_path(p)?,
+                    path: p.clone(),
+                    deps,
+                });
+                part.ml_sources.push(s);
+            }
+            DriverInput::CSource(c) => part.c_inputs.push(c.clone()),
+            DriverInput::NativeObject(o) => {
+                if o.extension().and_then(|e| e.to_str()) == Some("o")
+                    && let Ok(uname) = unit_name_from_path(o)
+                {
+                    part.precompiled_units
+                        .push(LinkedUnitSpec::from_unit_name(&uname));
+                }
+                part.precompiled_objs.push(o.clone());
+            }
+            DriverInput::CompanionArchive(_) => {}
+        }
+    }
+    Ok(part)
+}
+
+/// Executes the staged build & link steps inside `work_dir`.
+///
+/// # Arguments
+/// * `args` - Driver CLI configuration.
+/// * `tc` - Resolved [`DriverToolchainPaths`].
+/// * `exe_out` - Target output executable path.
+/// * `work_dir` - Ephemeral build directory for `.ocmi` and `.o` intermediates.
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// [`DriverExecution`].
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, dependency cycle, C compile, codegen, or link failure.
+fn build_and_link_in_workdir(
+    args: &OlangDriverArgs,
+    tc: &DriverToolchainPaths,
+    exe_out: &Path,
+    work_dir: &Path,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<DriverExecution> {
+    let part = collect_link_inputs(args, ports)?;
+    let sorted_ml_indices = toposort_units(&part.ml_nodes)?;
+    let (mut inc_dirs, prepared_stdlib) =
+        resolve_include_dirs_and_stdlib(args, &part.all_ext_refs, Some(tc), ports)?;
+    inc_dirs.insert(0, work_dir.to_path_buf());
+
+    let mut stderr_acc = String::new();
+    for (mli_path, mli_src) in &part.mli_inputs {
+        let cap = unit_name_from_path(mli_path)?;
+        let eff_mli = with_implicit_stdlib_open(
+            mli_path,
+            mli_src,
+            SourceFlavor::Intf,
+            args,
+            &inc_dirs,
+            ports.fs,
+        );
+        let cfg = SemaConfig {
+            include_dirs: inc_dirs.clone(),
+            emit_ocmi_output: Some(work_dir.join(format!("{}.ocmi", cap.to_ascii_lowercase()))),
+        };
+        let typed = check_interface(mli_path, &eff_mli, &cfg, Some(ports.fs))?;
+        stderr_acc.push_str(&process_unit_warnings(&typed.warnings, args, mli_path)?);
+        let _ = emit_verified_cmi(&typed, mli_path, &cfg, Some(ports.fs))?;
+    }
+
+    let triple = ports.llvm_target.host_target_triple()?;
+    let mut linked_units: Vec<LinkedUnitSpec> = prepared_stdlib
+        .as_ref()
+        .map_or_else(Vec::new, |ps| ps.linked_units.clone());
+    linked_units.extend(part.precompiled_units);
+
+    let mut link_objects: Vec<PathBuf> = part.precompiled_objs;
+    for (ord, (node, src)) in sorted_ml_indices
+        .into_iter()
+        .filter_map(|idx| part.ml_nodes.get(idx).zip(part.ml_sources.get(idx)))
+        .enumerate()
+    {
+        let eff_ml = with_implicit_stdlib_open(
+            &node.path,
+            src,
+            SourceFlavor::Impl,
+            args,
+            &inc_dirs,
+            ports.fs,
+        );
+        let cmi_out = work_dir.join(format!("{}.ocmi", node.unit_name.to_ascii_lowercase()));
+        let cfg = SemaConfig {
+            include_dirs: inc_dirs.clone(),
+            emit_ocmi_output: (!ports.fs.exists(&cmi_out)).then_some(cmi_out),
+        };
+        let (unit_spec, obj_bytes, warnings) = compile_ml_unit_to_object(
+            &node.path,
+            &eff_ml,
+            &cfg,
+            args.opt_level,
+            args.debug_info,
+            &triple,
+            (ports.fs, ports.mlir_backend, ports.llvm_target),
+        )?;
+        stderr_acc.push_str(&process_unit_warnings(&warnings, args, &node.path)?);
+        let obj_path = work_dir.join(format!("unit_{ord}_{}.o", unit_spec.unit_sym));
+        ports.fs.write_bytes(&obj_path, &obj_bytes)?;
+        linked_units.push(unit_spec);
+        link_objects.push(obj_path);
+    }
+
+    for (c_idx, c_path) in part.c_inputs.iter().enumerate() {
+        let c_obj = work_dir.join(format!("cstub_{c_idx}.o"));
+        compile_c_stub_to_object(c_path, &c_obj, args.opt_level, Some(tc), ports.runner)?;
+        link_objects.push(c_obj);
+    }
+
+    let startup_obj = emit_startup_object(&linked_units, args, work_dir, &triple, ports)?;
+    link_objects.push(startup_obj);
+    invoke_native_linker(tc, &link_objects, prepared_stdlib.as_ref(), exe_out, ports)?;
+
+    Ok(DriverExecution {
+        stdout: String::new(),
+        stderr: stderr_acc,
+    })
+}
+
+/// Synthesizes, verifies, and compiles `@olang_program_entry` (`main`) into `olang_startup.o`.
+///
+/// # Arguments
+/// * `linked_units` - Ordered linked OCaml compilation units.
+/// * `args` - Driver CLI configuration.
+/// * `work_dir` - Ephemeral build directory.
+/// * `triple` - Target [`olang_types::compiler::TargetTriple`].
+/// * `ports` - Mutable [`DriverPorts`].
+///
+/// # Returns
+/// Path to written `olang_startup.o`.
+///
+/// # Errors
+/// Returns [`OlangError`] on MLIR verification, LLVM codegen, or I/O failure.
+fn emit_startup_object(
+    linked_units: &[LinkedUnitSpec],
+    args: &OlangDriverArgs,
+    work_dir: &Path,
+    triple: &olang_types::compiler::TargetTriple,
+    ports: &mut DriverPorts<'_>,
+) -> OlangResult<PathBuf> {
+    let startup_mlir = synthesize_startup_llvm_mlir(linked_units, args.stdlib_mode);
+    let verified_startup = {
+        let engine =
+            MlirEngine::<Unregistered>::new(ports.mlir_backend).register_olang_dialects()?;
+        let label = MlirSourcePath::new("olang_startup.mlir")?;
+        engine.parse_and_verify_module(&label, &startup_mlir)?
+    };
+    let startup_meta = SourceUnitMetadata::new(
+        NonEmptyText::new("olang_program_entry")?,
+        NonEmptyText::new("olang_startup.ml")?,
+        work_dir,
+        LineNumber::ONE,
+    );
+    let startup_req = CodegenRequest::new(
+        triple.clone(),
+        args.opt_level,
+        CodegenArtifactKind::NativeObject,
+        startup_meta,
+    );
+    let startup_out =
+        compile_llvm_dialect_module(ports.llvm_target, &verified_startup, &startup_req)?;
+    let startup_obj = work_dir.join("olang_startup.o");
+    ports.fs.write_bytes(&startup_obj, startup_out.as_bytes())?;
+    Ok(startup_obj)
+}
+
+/// Invokes system `cc` linking `link_objects`, `stdlib`, and `libolang_rt.a` into `exe_out`.
+///
+/// # Arguments
+/// * `tc` - [`DriverToolchainPaths`].
+/// * `link_objects` - Ordered `.o` and `.a` inputs.
+/// * `prepared_stdlib` - Optional [`PreparedStdlib`] archive.
+/// * `exe_out` - Destination executable path.
+/// * `ports` - [`DriverPorts`].
+///
+/// # Errors
+/// Returns [`OlangError::NativeLink`] on non-zero linker exit.
+fn invoke_native_linker(
+    tc: &DriverToolchainPaths,
+    link_objects: &[PathBuf],
+    prepared_stdlib: Option<&PreparedStdlib>,
+    exe_out: &Path,
+    ports: &DriverPorts<'_>,
+) -> OlangResult<()> {
+    let mut link_args: Vec<OsString> = link_objects
+        .iter()
+        .map(|o| o.as_os_str().to_owned())
+        .collect();
+    if let Some(ps) = prepared_stdlib
+        && ports.fs.exists(&ps.archive_path)
+    {
+        link_args.push(ps.archive_path.as_os_str().to_owned());
+    }
+    link_args.push(tc.libolang_rt_path.as_os_str().to_owned());
+    link_args.push(OsString::from("-lm"));
+    link_args.push(OsString::from("-lpthread"));
+    #[cfg(target_os = "macos")]
+    link_args.push(OsString::from("-Wl,-stack_size,0x4000000"));
+    #[cfg(target_os = "linux")]
+    link_args.push(OsString::from("-Wl,-z,stack-size=67108864"));
+    link_args.push(OsString::from("-o"));
+    link_args.push(exe_out.as_os_str().to_owned());
+
+    let link_spec = CommandSpec {
+        binary: tc.cc_bin.clone(),
+        args: link_args,
+        working_dir: None,
+        env: host_toolchain_env(),
+        timeout: TimeoutMillis::THIRTY_SECONDS,
+    };
+    let link_res = ports.runner.run_command(&link_spec)?;
+    if !link_res.exit_code.is_success() {
+        return Err(OlangError::NativeLink {
+            executable: exe_out.to_path_buf(),
+            reason: format!(
+                "linker exited with code {}: {}",
+                link_res.exit_code.raw_code(),
+                link_res.stderr_utf8()?
+            ),
+        });
+    }
+    if ports.fs.exists(exe_out) {
+        ports.fs.set_executable(exe_out)?;
+    }
+    Ok(())
 }

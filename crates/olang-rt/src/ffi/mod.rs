@@ -7,6 +7,12 @@
 
 /// `<caml/bigarray.h>` descriptors, `OSEC-2026-22` checked byte sizing, and `caml_ba_*` exports.
 pub mod bigarray;
+/// Multicore `Domain`/`DLS`/`Mutex`/`Condition`, `Lazy`/`Weak`/`Ephemeron`/`Gc`, and native stack root scanning.
+mod concurrency_and_gc;
+/// Native hardware-coroutine fiber engine for `Effect.Deep`, `Effect.Shallow`, and OCaml 5.3 `effect` arms.
+mod fiber_engine;
+/// Program entry (`@olang_rt_run_main`), `Sys.argv`, frametables, uncaught exceptions, and `Stdlib` primitives.
+pub mod program_entry;
 /// Compiler-lowered `@olang_rt_*` entrypoints and `Compare`/`Marshal`/`Runtime_events` C primitives.
 pub mod runtime_ops;
 
@@ -23,19 +29,18 @@ use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 use crate::arch::{ArchCatchOutcome, MachineContext, arch_restore_context, arch_try_call};
 use crate::compare::CustomOperations;
 use crate::domain::{CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
-use crate::fiber::FiberTable;
 use crate::gc_major::{MajorHeap, MajorSliceMode};
 use crate::gc_minor::{
-    FrametableRegistry, GlobalRootSet, MAX_YOUNG_WOSIZE, MinorGcStats, MinorRootBundle,
-    RememberedSet, caml_modify_barrier, collect_minor, try_alloc_young,
+    FrametableRegistry, GlobalRootSet, MAX_YOUNG_WOSIZE, MinorGcStats, RememberedSet,
+    caml_modify_barrier, try_alloc_young,
 };
 use crate::marshal::{
     INT32_CUSTOM_OPS, INT64_CUSTOM_OPS, NATIVEINT_CUSTOM_OPS, alloc_boxed_int32, alloc_boxed_int64,
     alloc_boxed_nativeint,
 };
-use crate::ports::{ArenaRegion, HostMemoryPort, OsMemoryPort, SimulatedFiberArchPort};
+use crate::ports::{ArenaRegion, HostMemoryPort, OsMemoryPort};
 use crate::runtime_events::RuntimeEventsHub;
-use crate::value::RuntimeValue;
+use crate::value::{EXN_PACKET_TAG_BYTE, RuntimeValue};
 
 /// Default per-thread minor bump arena size in bytes (`256 KiB`).
 const DEFAULT_FFI_MINOR_ARENA_BYTES: usize = 256 * 1024;
@@ -45,6 +50,9 @@ pub const EXCEPTION_RESULT_TAG: isize = 2;
 
 /// Monotonic domain ID counter for lazily attached OS / C threads.
 static NEXT_THREAD_DOMAIN_ID: AtomicUsize = AtomicUsize::new(0);
+
+/// Lock-free count of currently attached OS thread domains.
+static ACTIVE_THREAD_DOMAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// Generation target for [`alloc_block_internal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,29 +87,16 @@ pub(crate) struct ThreadDomainContext {
     pub(crate) remembered: Box<RememberedSet>,
     /// Cumulative minor GC statistics for this domain.
     pub(crate) minor_stats: MinorGcStats,
-    /// Lazily initialized per-domain continuation fiber table (`CamlDomainState::current_stack`).
-    pub(crate) fibers: Option<FiberTable<HostMemoryPort, SimulatedFiberArchPort>>,
+    /// Hardware-coroutine fiber engine for native `Effect` / `5.3` effect handlers.
+    hw_fibers: fiber_engine::DomainFiberEngine,
+    /// Per-domain DLS `Obj.t array` slot (`caml_domain_dls_get` / `caml_domain_dls_set`), GC-rooted.
+    pub(crate) dls_state: Box<u64>,
+    /// Whether `minor_arena` was moved into `retired_minor_arenas` on domain thread exit.
+    pub(crate) arena_retired: bool,
     /// Heap-allocated trap frames pushed by `olang_rt_push_exn_trap`.
     pub(crate) dynamic_traps: BTreeMap<i64, Box<ActiveExnTrap>>,
     /// Monotonic token generator for `olang_rt_push_exn_trap`.
     pub(crate) next_trap_tok: i64,
-}
-
-impl ThreadDomainContext {
-    /// Returns this domain's [`FiberTable`], creating it on first fiber operation.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::RuntimeFault`] if root context initialization fails.
-    pub(crate) fn fibers_mut(
-        &mut self,
-    ) -> OlangResult<&mut FiberTable<HostMemoryPort, SimulatedFiberArchPort>> {
-        if let Some(ref mut ft) = self.fibers {
-            Ok(ft)
-        } else {
-            let ft = FiberTable::new(HostMemoryPort, SimulatedFiberArchPort::new())?;
-            Ok(self.fibers.insert(ft))
-        }
-    }
 }
 
 // SAFETY: Each `ThreadDomainContext` is accessed exclusively by its owning `ThreadId` (or under `THREAD_DOMAINS` lock).
@@ -109,10 +104,13 @@ unsafe impl Send for ThreadDomainContext {}
 
 impl Drop for ThreadDomainContext {
     fn drop(&mut self) {
+        let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_sub(1, Ordering::SeqCst);
         let dom = DomainId(self.state.domain_id);
         let _ = global_runtime().stw.unregister_domain(dom);
-        // SAFETY: `self.minor_arena` is uniquely owned by this domain context.
-        let _ = unsafe { HostMemoryPort.release_arena(self.minor_arena) };
+        if !self.arena_retired {
+            // SAFETY: `self.minor_arena` is uniquely owned by this domain context.
+            let _ = unsafe { HostMemoryPort.release_arena(self.minor_arena) };
+        }
     }
 }
 
@@ -139,8 +137,16 @@ pub(crate) struct GlobalFfiInner {
     pub(crate) custom_ops: BTreeMap<Vec<u8>, usize>,
     /// Multi-domain `Runtime_events` coordinator.
     pub(crate) events: RuntimeEventsHub,
-    /// Inline method-dispatch cache `(cache_slot -> (vtable_raw, closure_raw))`.
-    pub(crate) method_cache: BTreeMap<i64, (u64, i64)>,
+    /// Inline method-dispatch cache `((cache_slot, tag_hash) -> (vtable_raw, closure_raw))`.
+    pub(crate) method_cache: BTreeMap<(i64, i64), (u64, i64)>,
+    /// Command-line `Sys.argv` strings initialized by `olang_rt_init_argv`.
+    pub(crate) argv_strings: Vec<String>,
+    /// Open `Stdlib` buffered input/output channels keyed by descriptor handle.
+    pub(crate) open_channels: BTreeMap<i64, program_entry::RuntimeChannel>,
+    /// Exited child domains' minor arenas retained for lock-free cross-domain reads.
+    pub(crate) retired_minor_arenas: Vec<ArenaRegion>,
+    /// Optional `Stdlib` `Domain` hooks `[spawn, join, dls_get, dls_set]` pinned in `global_roots`.
+    pub(crate) domain_hooks: Option<[u64; 4]>,
 }
 
 /// Process-wide FFI coordinator pairing `StwCoordinator` with mutex-guarded `GlobalFfiInner`.
@@ -204,6 +210,10 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
                 custom_ops,
                 events: RuntimeEventsHub::with_default_capacity(),
                 method_cache: BTreeMap::new(),
+                argv_strings: vec![String::from("olang")],
+                open_channels: BTreeMap::new(),
+                retired_minor_arenas: Vec::new(),
+                domain_hooks: None,
             }),
         }
     })
@@ -217,7 +227,7 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
 ///
 /// # Safety
 /// Caller must ensure `blk` is a valid writable heap block with at least `words.len()` payload words.
-pub(crate) unsafe fn write_block_words_unchecked(blk: RuntimeValue, words: &[u64]) {
+pub unsafe fn write_block_words_unchecked(blk: RuntimeValue, words: &[u64]) {
     let ptr = ptr::with_exposed_provenance_mut::<u64>(usize::try_from(blk.raw()).unwrap_or(0));
     for (idx, &w) in words.iter().enumerate() {
         // SAFETY: Caller guarantees `idx < wosize` on `blk`.
@@ -280,6 +290,8 @@ pub const fn from_c_val(v: isize) -> RuntimeValue {
 /// # Returns
 /// Initialized [`ThreadDomainContext`].
 fn init_thread_domain_context() -> Box<ThreadDomainContext> {
+    let stack_anchor: u64 = 0;
+    let init_sp = (&raw const stack_anchor).addr();
     let empty_arena = ArenaRegion::from_parts(ptr::null_mut(), 0, 8, ptr::null_mut(), 0, 0);
     let arena = HostMemoryPort
         .allocate_arena(DEFAULT_FFI_MINOR_ARENA_BYTES, 4096)
@@ -288,16 +300,59 @@ fn init_thread_domain_context() -> Box<ThreadDomainContext> {
     let mut remembered = Box::new(RememberedSet::new());
     let mut state = Box::new(CamlDomainState::from_minor_arena(dom_id, arena));
     state.remembered_set = (&raw mut *remembered).cast::<u8>();
+    let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_add(1, Ordering::SeqCst);
     global_runtime().stw.register_domain(dom_id, &state);
+    let empty_arr = RuntimeValue::atom(BlockTag::Structured(0)).raw();
     Box::new(ThreadDomainContext {
         state,
         minor_arena: arena,
         remembered,
         minor_stats: MinorGcStats::default(),
-        fibers: None,
+        hw_fibers: fiber_engine::DomainFiberEngine::new(init_sp),
+        dls_state: Box::new(empty_arr),
+        arena_retired: false,
         dynamic_traps: BTreeMap::new(),
         next_trap_tok: 1,
     })
+}
+
+/// Returns the number of currently attached OS thread domains without acquiring any mutex.
+#[must_use]
+pub(crate) fn active_thread_domain_count() -> usize {
+    ACTIVE_THREAD_DOMAIN_COUNT.load(Ordering::SeqCst)
+}
+
+/// Detaches a spawned OS thread domain upon exit, retaining its minor arena for cross-domain safety.
+pub(crate) fn detach_current_thread_domain() {
+    let tid = std::thread::current().id();
+    let removed = thread_domain_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&tid);
+    if let Some(mut ctx) = removed {
+        let arena = ctx.minor_arena;
+        ctx.arena_retired = true;
+        with_global_inner(|inner| inner.retired_minor_arenas.push(arena));
+        drop(ctx);
+    }
+}
+
+/// Registers or updates a named OCaml value in `GlobalFfiInner::named_values` (`Callback.register`).
+///
+/// # Arguments
+/// * `name` - Registered C callback lookup key.
+/// * `val` - OCaml [`RuntimeValue`] to root and associate with `name`.
+pub(crate) fn register_named_value_rust(name: &str, val: RuntimeValue) {
+    with_global_inner(|inner| {
+        if let Some(existing) = inner.named_values.get_mut(name) {
+            **existing = to_c_val(val);
+        } else {
+            let mut slot = Box::new(to_c_val(val));
+            let slot_u64 = (&raw mut *slot).cast::<u64>();
+            let _ = inner.global_roots.register_global(slot_u64);
+            inner.named_values.insert(name.to_owned(), slot);
+        }
+    });
 }
 
 /// Returns the non-null `*mut ThreadDomainContext` for the calling OS thread, creating it once on first call.
@@ -353,36 +408,17 @@ pub(crate) fn with_global_inner<R, F: FnOnce(&mut GlobalFfiInner) -> R>(f: F) ->
     f(&mut guard)
 }
 
-/// Promotes all live young blocks on the current thread (`local_roots` + globals + remembered set)
+/// Promotes all live young blocks on the current thread (`%gc_frame` stack + `local_roots` + globals + remembered set)
 /// into `GlobalFfiInner::major_heap` and resets the young bump pointer.
 ///
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] if a `CAMLparam` root frame is corrupted.
 pub fn promote_current_domain_minor() -> OlangResult<()> {
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
     with_thread_domain(|tctx| {
         with_global_inner(|inner| {
-            let GlobalFfiInner {
-                major_heap,
-                global_roots,
-                frametables,
-                ..
-            } = inner;
-            let mut bundle = MinorRootBundle {
-                frametables,
-                fiber_stacks: &[],
-                globals: global_roots,
-                remembered_set: &mut tctx.remembered,
-                extra_root_slots: &[],
-            };
-            // SAFETY: `tctx.state`, `major_heap`, and `bundle` hold valid live roots on this thread.
-            unsafe {
-                collect_minor(
-                    &mut tctx.state,
-                    major_heap,
-                    &mut bundle,
-                    &mut tctx.minor_stats,
-                )
-            }
+            concurrency_and_gc::promote_domain_minor_with_sp(tctx, inner, caller_sp)
         })
     })
 }
@@ -412,32 +448,78 @@ pub(crate) fn lookup_named_slot_val(name: &str) -> Option<RuntimeValue> {
     with_global_inner(|inner| inner.named_values.get(name).map(|b| from_c_val(**b)))
 }
 
-/// Allocates a 2-word tag-0 exception bucket `[exn_ctor, arg]` and raises it non-locally.
+/// Allocates a unified `EXN_PACKET_TAG_BYTE` (`244`) exception packet `[payload..., tagged_hash, name_str]`.
+///
+/// # Arguments
+/// * `exn_name` - Exception constructor name.
+/// * `payload` - Ordered payload `RuntimeValue` words.
+///
+/// # Returns
+/// Allocated exception packet [`RuntimeValue`].
+pub(crate) fn alloc_exn_packet_named(exn_name: &str, payload: &[u64]) -> RuntimeValue {
+    let mut acc: u32 = 0;
+    for &byte in exn_name.as_bytes() {
+        acc = acc.wrapping_mul(223).wrapping_add(u32::from(byte));
+    }
+    let hash_i64 = i64::from(acc & 0x7FFF_FFFF);
+    let tagged_hash = RuntimeValue::from_i64_wrapping(hash_i64).raw();
+    with_global_inner(|inner| {
+        let name_val = inner
+            .major_heap
+            .alloc_string(exn_name.as_bytes())
+            .unwrap_or(RuntimeValue::UNIT);
+        let mut words = Vec::with_capacity(payload.len().saturating_add(2));
+        words.extend_from_slice(payload);
+        words.push(tagged_hash);
+        words.push(name_val.raw());
+        let wo = u64::try_from(words.len()).unwrap_or(2);
+        let b = Wosize::new(wo)
+            .and_then(|w| {
+                inner.major_heap.alloc_shr(
+                    w,
+                    BlockTag::Structured(EXN_PACKET_TAG_BYTE),
+                    RuntimeValue::UNIT.raw(),
+                    None,
+                )
+            })
+            .unwrap_or(RuntimeValue::UNIT);
+        // SAFETY: `b` is freshly allocated with `words.len()` payload slots.
+        unsafe { write_block_words_unchecked(b, &words) };
+        b
+    })
+}
+
+/// Extracts the constructor name from an `Object_tag` exception tag `value` (`"Exn"` fallback).
+///
+/// # Arguments
+/// * `tag_rv` - Registered exception constructor [`RuntimeValue`].
+///
+/// # Returns
+/// Constructor name string.
+fn extract_exn_ctor_name(tag_rv: RuntimeValue) -> String {
+    // SAFETY: `read_field(0)` checks `tag_rv` is a block with `wosize >= 1`; `string_bytes` checks `String_tag`.
+    unsafe { tag_rv.read_field(0) }
+        .ok()
+        .and_then(|name_rv| unsafe { name_rv.string_bytes().ok() })
+        .map_or_else(
+            || String::from("Exn"),
+            |bytes| String::from_utf8_lossy(bytes).into_owned(),
+        )
+}
+
+/// Allocates a unary `[msg, tagged_hash, name_str]` exception packet and raises it non-locally.
 ///
 /// # Arguments
 /// * `exn_name` - Registered exception constructor name.
 /// * `msg` - Diagnostic message string.
 pub(crate) fn raise_named_with_rust_str(exn_name: &str, msg: &str) -> ! {
-    let bucket = with_global_inner(|inner| {
-        let ctor = inner
-            .named_values
-            .get(exn_name)
-            .map_or(RuntimeValue::UNIT, |b| from_c_val(**b));
-        let msg_val = inner
+    let msg_val = with_global_inner(|inner| {
+        inner
             .major_heap
             .alloc_string(msg.as_bytes())
-            .unwrap_or(RuntimeValue::UNIT);
-        let b = Wosize::new(2)
-            .and_then(|two| {
-                inner
-                    .major_heap
-                    .alloc_shr(two, BlockTag::Structured(0), ctor.raw(), None)
-            })
-            .unwrap_or(ctor);
-        // SAFETY: `b` is a freshly allocated 2-word block.
-        unsafe { write_block_words_unchecked(b, &[ctor.raw(), msg_val.raw()]) };
-        b
+            .unwrap_or(RuntimeValue::UNIT)
     });
+    let bucket = alloc_exn_packet_named(exn_name, &[msg_val.raw()]);
     // SAFETY: Jumping to active `CamlDomainState::exn_handler` with zero live MutexGuards.
     unsafe { raise_raw_bucket_noreturn(bucket.raw()) }
 }
@@ -642,8 +724,26 @@ pub unsafe extern "C" fn caml_modify(fp: *mut isize, val: isize) {
     if fp.is_null() {
         return;
     }
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
     let field_u64 = fp.cast::<u64>();
-    let new_rv = from_c_val(val);
+    let mut new_rv = from_c_val(val);
+    if NEXT_THREAD_DOMAIN_ID.load(Ordering::Relaxed) > 1 {
+        let should_promote = with_thread_domain(|tctx| {
+            let ystart = tctx.state.young_start.addr();
+            let yend = tctx.state.young_end.addr();
+            let val_addr = usize::try_from(new_rv.raw()).unwrap_or(0);
+            let dst_addr = fp.addr();
+            new_rv.is_block()
+                && val_addr >= ystart
+                && val_addr <= yend
+                && !(dst_addr >= ystart && dst_addr <= yend)
+        });
+        if should_promote {
+            let [promoted] = concurrency_and_gc::ensure_promoted_to_major([new_rv], caller_sp);
+            new_rv = promoted;
+        }
+    }
     with_thread_domain(|tctx| {
         let mut guard = global_runtime()
             .inner
@@ -1140,9 +1240,8 @@ pub unsafe extern "C" fn caml_raise(bucket: isize) -> ! {
 /// Must be called inside an active OCaml exception trap.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_raise_constant(tag: isize) -> ! {
-    let bucket = or_raise_invalid_arg(alloc_block_internal(1, 0, AllocTarget::MajorOnly));
-    // SAFETY: `bucket` is a 1-word exception packet `[tag]`.
-    unsafe { write_block_words_unchecked(bucket, &[from_c_val(tag).raw()]) };
+    let name = extract_exn_ctor_name(from_c_val(tag));
+    let bucket = alloc_exn_packet_named(&name, &[]);
     // SAFETY: Unwinding to active exception trap.
     unsafe { raise_raw_bucket_noreturn(bucket.raw()) }
 }
@@ -1157,11 +1256,8 @@ pub unsafe extern "C" fn caml_raise_constant(tag: isize) -> ! {
 /// Must be called inside an active OCaml exception trap.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_raise_with_arg(tag: isize, arg: isize) -> ! {
-    let bucket = or_raise_invalid_arg(alloc_block_internal(2, 0, AllocTarget::MajorOnly));
-    // SAFETY: `bucket` is a 2-word exception packet `[tag, arg]`.
-    unsafe {
-        write_block_words_unchecked(bucket, &[from_c_val(tag).raw(), from_c_val(arg).raw()]);
-    }
+    let name = extract_exn_ctor_name(from_c_val(tag));
+    let bucket = alloc_exn_packet_named(&name, &[from_c_val(arg).raw()]);
     // SAFETY: Unwinding to active exception trap.
     unsafe { raise_raw_bucket_noreturn(bucket.raw()) }
 }

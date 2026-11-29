@@ -647,6 +647,9 @@ unsafe fn evacuate_value<M: OsMemoryPort>(
     if candidate.is_immediate() {
         return Ok(candidate);
     }
+    if !is_young_block(domain_state, candidate) && !major_heap.has_block_raw(candidate.raw()) {
+        return Ok(candidate);
+    }
     // Shortcut `Forward_tag (250)` chains before copying so wrapper blocks are not needlessly promoted!
     // SAFETY: Caller guarantees `candidate` is a live block.
     let resolved = unsafe { candidate.shortcut_forward()? };

@@ -253,6 +253,9 @@ impl TimeoutMillis {
     /// Compile-time 30-second (`30_000` ms) timeout constant.
     pub const THIRTY_SECONDS: Self = Self(NonZeroU64::MIN.saturating_add(29_999));
 
+    /// Compile-time 120-second (`120_000` ms) timeout constant.
+    pub const ONE_HUNDRED_TWENTY_SECONDS: Self = Self(NonZeroU64::MIN.saturating_add(119_999));
+
     /// Validates that `millis >= 1`.
     ///
     /// # Arguments

@@ -324,6 +324,27 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         val.is_block() && self.blocks.contains_key(&val.raw())
     }
 
+    /// Checks whether raw 64-bit word `addr` is a registered live major-heap block address.
+    ///
+    /// # Arguments
+    /// * `addr` - Candidate 64-bit word read from a machine stack frame.
+    ///
+    /// # Returns
+    /// `true` if `addr` is registered in `self.blocks`.
+    #[must_use]
+    pub fn has_block_raw(&self, addr: u64) -> bool {
+        addr.trailing_zeros() >= 3 && self.blocks.contains_key(&addr)
+    }
+
+    /// Returns a snapshot of all currently live managed block addresses in `self.blocks`.
+    ///
+    /// # Returns
+    /// Vector of raw 64-bit `RuntimeValue` block addresses.
+    #[must_use]
+    pub fn live_block_addresses(&self) -> Vec<u64> {
+        self.blocks.keys().copied().collect()
+    }
+
     /// Allocates a non-moving major heap block with `wosize` words and `tag`.
     ///
     /// Zero-sized requests (`wosize == 0`) return the preallocated static [`RuntimeValue::atom`].
@@ -485,6 +506,48 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         // SAFETY: Caller guarantees `lazy_val` is a live block.
         let hdr = unsafe { lazy_val.read_header()? };
         Ok(hdr.tag != BlockTag::Lazy)
+    }
+
+    /// Checks whether `lazy_val` has an active lifecycle entry in `self.lazy_states`.
+    ///
+    /// # Arguments
+    /// * `lazy_val` - Target [`RuntimeValue`].
+    ///
+    /// # Returns
+    /// `true` iff `lazy_val` is registered in `self.lazy_states`.
+    #[must_use]
+    pub fn is_registered_lazy(&self, lazy_val: RuntimeValue) -> bool {
+        self.lazy_states.contains_key(&lazy_val.raw())
+    }
+
+    /// Ensures a promoted `Lazy_tag` block has a `LazyLifecycle::Unforced(thunk)` entry in `self.lazy_states`.
+    ///
+    /// # Arguments
+    /// * `lazy_val` - Target [`RuntimeValue`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on malformed block headers.
+    ///
+    /// # Safety
+    /// Caller must ensure `lazy_val` is a valid live `RuntimeValue`.
+    pub unsafe fn ensure_lazy_registered(&mut self, lazy_val: RuntimeValue) -> OlangResult<()> {
+        if lazy_val.is_immediate() {
+            return Ok(());
+        }
+        // SAFETY: Caller guarantees `lazy_val` is valid.
+        let shortcut = unsafe { lazy_val.shortcut_forward()? };
+        if shortcut.is_immediate() || self.lazy_states.contains_key(&shortcut.raw()) {
+            return Ok(());
+        }
+        // SAFETY: `shortcut` is a live block.
+        let hdr = unsafe { shortcut.read_header()? };
+        if hdr.tag == BlockTag::Lazy && hdr.wosize_words >= 1 {
+            // SAFETY: Reading thunk field 0 of `Lazy_tag` block.
+            let thunk = unsafe { shortcut.read_field(0)? };
+            self.lazy_states
+                .insert(shortcut.raw(), LazyLifecycle::Unforced(thunk));
+        }
+        Ok(())
     }
 
     /// Attempts to claim an unforced `Lazy_tag` block on `domain` prior to thunk evaluation.
@@ -657,7 +720,8 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] or [`OlangError::IntegerOutOfRange`] on allocation failure.
     pub fn weak_create(&mut self, len: usize) -> OlangResult<(WeakArrayId, RuntimeValue)> {
-        let wosize = Wosize::new(1)?;
+        let wo_raw = u64::try_from(len.saturating_add(2)).unwrap_or(u64::MAX);
+        let wosize = Wosize::new(wo_raw)?;
         let id = WeakArrayId(self.next_special_id);
         self.next_special_id = self.next_special_id.saturating_add(1);
         let id_tag = RuntimeValue::from_i64_wrapping(i64::try_from(id.0).unwrap_or(0));
@@ -798,7 +862,8 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         &mut self,
         num_keys: usize,
     ) -> OlangResult<(EphemeronId, RuntimeValue)> {
-        let wosize = Wosize::new(1)?;
+        let wo_raw = u64::try_from(num_keys.saturating_add(2)).unwrap_or(u64::MAX);
+        let wosize = Wosize::new(wo_raw)?;
         let id = EphemeronId(self.next_special_id);
         self.next_special_id = self.next_special_id.saturating_add(1);
         let id_tag = RuntimeValue::from_i64_wrapping(i64::try_from(id.0).unwrap_or(0));

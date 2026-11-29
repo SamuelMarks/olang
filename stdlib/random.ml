@@ -294,7 +294,7 @@ end
 
 (** Domain-local PRNG state key automatically splitting via {!State.split} on [Domain.spawn]. *)
 let default_state_key : State.t Domain.DLS.key =
-  Domain.DLS.new_key ~split_from_parent:(Some State.split) State.make_default
+  Domain.DLS.new_key ~split_from_parent:State.split State.make_default
 
 (** Fetches the calling domain's mutable DLS PRNG state. *)
 let domain_state () : State.t =

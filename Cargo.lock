@@ -545,6 +545,7 @@ name = "olang-test"
 version = "0.1.0"
 dependencies = [
  "olang-corpus",
+ "olang-driver",
  "olang-error",
  "olang-fuzz-gen",
  "olang-lit-tools",

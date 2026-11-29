@@ -323,3 +323,98 @@ fn oml_to_llvm_return_mismatch_tail_covered() -> OlangResult<()> {
     check(txt2.contains("llvm.call tail"), "ret mismatch tail")?;
     Ok(())
 }
+
+/// Covers static `String_tag` global materialization, `%...` / `caml_*` primitive routing, and named `make_exn` / `effect_new`.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn string_literals_stdlib_routing_and_named_exn_covered() -> OlangResult<()> {
+    let ir = r#"
+module {
+  func.func @routed_ops(%x: !hloml.val) -> !hloml.val {
+    %s1 = "hloml.const_string"() {value = "hello world!"} : () -> !hloml.string
+    %e1 = "hloml.make_exn"(%s1) {exn = "Failure"} : (!hloml.string) -> !hloml.adt
+    %f1 = "hloml.effect_new"(%x) {effect = "Ping"} : (!hloml.val) -> !hloml.effect
+    %r0 = "hloml.external_call"(%x) {primitive = "%identity"} : (!hloml.val) -> !hloml.val
+    %r1 = "hloml.external_call"(%r0) {primitive = "caml_ml_flush"} : (!hloml.val) -> !hloml.val
+    %r2 = "hloml.external_call"(%r1) {primitive = "caml_ba_num_dims"} : (!hloml.val) -> !hloml.val
+    %r3 = "hloml.external_call"() {primitive = "caml_runtime_events_start"} : () -> !hloml.val
+    %r4 = "hloml.external_call"(%r2, %r3) {primitive = "caml_compare"} : (!hloml.val, !hloml.val) -> !hloml.val
+    %r5 = "hloml.external_call"(%r4) {primitive = "olang_user_c_fn"} : (!hloml.val) -> !hloml.val
+    return %r5 : !hloml.val
+  }
+}
+"#;
+    let spec = parse_verified_mlir_to_spec("routed.mlir", &VerifiedMlirText::new(ir.to_owned()))?;
+    let oml = convert_hloml_to_oml(&spec)?;
+    let mut backend = MeliorBackend::new();
+    let engine = MlirEngine::<Unregistered>::new(&mut backend).register_olang_dialects()?;
+    let verified = convert_oml_to_llvm_verified("routed", &oml, &engine)?;
+    check(
+        verified.as_str().contains("olang_rt_stdlib_prim")
+            && verified
+                .as_str()
+                .contains("llvm.mlir.global internal constant @olang_str_"),
+        "routed stdlib prim and static string global emitted",
+    )?;
+
+    // Also exercise > 64 simultaneous live GC roots (`slot >= 64` bitmap guard):
+    let mut wide_args = vec![SsaVal {
+        id: 0,
+        ty: MlirType::Oml(OmlType::DomainState),
+    }];
+    let mut wide_arg_tys = vec![MlirType::Oml(OmlType::DomainState)];
+    let mut anchor_ops = Vec::new();
+    for idx in 1..=66_u32 {
+        let v = SsaVal {
+            id: idx,
+            ty: MlirType::Oml(OmlType::Value),
+        };
+        wide_args.push(v);
+        wide_arg_tys.push(MlirType::Oml(OmlType::Value));
+        anchor_ops.push(v);
+    }
+    let wide_spec = MlirModuleSpec {
+        functions: vec![FunctionSpec {
+            sym_name: String::from("wide_66_roots"),
+            visibility: SymbolVisibility::Public,
+            arg_types: wide_arg_tys,
+            ret_types: vec![MlirType::Oml(OmlType::Value)],
+            blocks: vec![BlockSpec {
+                args: wide_args,
+                ops: vec![
+                    OpKind::Generic {
+                        op_name: String::from("oml.poll_safepoint"),
+                        operands: vec![SsaVal {
+                            id: 0,
+                            ty: MlirType::Oml(OmlType::DomainState),
+                        }],
+                        results: Vec::new(),
+                        attrs: Vec::new(),
+                    },
+                    OpKind::Generic {
+                        op_name: String::from("oml.frametable_anchor"),
+                        operands: anchor_ops,
+                        results: Vec::new(),
+                        attrs: Vec::new(),
+                    },
+                    OpKind::FuncReturn {
+                        operands: vec![SsaVal {
+                            id: 66,
+                            ty: MlirType::Oml(OmlType::Value),
+                        }],
+                    },
+                ],
+            }],
+            num_ssa_vals: 67,
+        }],
+    };
+    let (_, wide_sites) = convert_oml_to_llvm_text("wide", &wide_spec);
+    check(
+        wide_sites
+            .first()
+            .is_some_and(|s| s.num_frame_slots == 66 && s.live_root_bitmap == u64::MAX),
+        "66 live GC roots allocated without truncation",
+    )
+}

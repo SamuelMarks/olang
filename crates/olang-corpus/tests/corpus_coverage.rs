@@ -5,7 +5,7 @@ use std::path::Path;
 
 use olang_corpus::{
     CorpusManifest, Sha256Verified, SpdxVerified, StagedSuite, Unverified, classify_license_text,
-    verify_staged_corpora,
+    matches_corpus_glob, verify_staged_corpora,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
@@ -442,6 +442,8 @@ fn staging_and_provenance_verification_cover_all_branches() -> OlangResult<()> {
     for fail_target in [
         "/c/demo/PROVENANCE.txt",
         "/c/demo/verify_provenance.corptest",
+        "/c/demo/lit.local.cfg",
+        "/c/demo/run_test_a.corptest",
         "/c/lit.cfg.py",
     ] {
         let sfs = InMemoryFs::new();
@@ -450,6 +452,7 @@ fn staging_and_provenance_verification_cover_all_branches() -> OlangResult<()> {
             b"Permission is hereby granted, free of charge",
         )?;
         sfs.write_bytes(Path::new("/c/demo/upstream/t.ml"), b"let () = ()")?;
+        sfs.write_bytes(Path::new("/c/demo/upstream/test/a.ml"), b"let () = ()")?;
         sfs.inject_io_failure(fail_target);
         runner.push_response(Ok(ok_tar.clone()));
         let audited = spec
@@ -464,6 +467,8 @@ fn staging_and_provenance_verification_cover_all_branches() -> OlangResult<()> {
             "stage write fault",
         )?;
     }
+
+    assert_glob_matcher_branches()?;
 
     let ok_fs = InMemoryFs::new();
     ok_fs.write_bytes(
@@ -481,16 +486,53 @@ fn staging_and_provenance_verification_cover_all_branches() -> OlangResult<()> {
         ml_file_count: 99,
         ..staged.clone()
     };
+    let wrapper_text = ok_fs.read_to_string(Path::new("/c/demo/run_test_a.corptest"))?;
+    let local_cfg_text = ok_fs.read_to_string(Path::new("/c/demo/lit.local.cfg"))?;
+    let root_cfg_text = ok_fs.read_to_string(Path::new("/c/lit.cfg.py"))?;
     check(
         staged.ml_file_count == 1
+            && staged.staged_wrapper_count == 1
             && staged.suite_dir == Path::new("/c/demo")
+            && wrapper_text.contains("diff-oracle --mode compare --olang-bin")
+            && local_cfg_text.contains("%suite_upstream")
+            && root_cfg_text.contains("\"%olang\"")
             && staged == clone_val(&staged)
             && staged != staged_other
             && !format!("{staged:?}").is_empty(),
-        "StagedSuite metadata",
+        "StagedSuite metadata and LIT wrappers",
     )?;
 
     assert_provenance_verification(&manifest, &hex, &ok_fs)
+}
+
+/// Exercises [`matches_corpus_glob`] across literal, `*`, and `**` positive and negative branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected glob matching results.
+fn assert_glob_matcher_branches() -> OlangResult<()> {
+    for (pat, rel, expected) in [
+        ("test/*.ml", "test/a.ml", true),
+        ("test/*.ml", "test/sub/a.ml", false),
+        ("test/*.ml", "test/a.mli", false),
+        ("test/*.ml", "test", false),
+        ("test/a*.ml", "test/a.ml", true),
+        ("test/a*b.ml", "test/axxxc.ml", false),
+        ("test/prefix*", "test/prefix", true),
+        ("test/*", "test/", false),
+        ("src/**/*.ml", "src/a.ml", true),
+        ("src/**/*.ml", "src/deep/sub/b.ml", true),
+        ("src/**/*.ml", "src/deep/sub/b.mli", false),
+        ("src/**", "src", true),
+        ("a/b", "a/b/c", false),
+        ("", "", true),
+        ("", "a.ml", false),
+    ] {
+        check(
+            matches_corpus_glob(pat, rel) == expected,
+            &format!("matches_corpus_glob({pat:?}, {rel:?})"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Exercises `verify_staged_corpora` across full, filtered, missing, and mismatched `PROVENANCE.txt` cases.
