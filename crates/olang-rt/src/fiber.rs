@@ -995,6 +995,9 @@ impl<M: OsMemoryPort, A: FiberArchPort> FiberTable<M, A> {
     /// # Arguments
     /// * `k_id` - Unresumed [`ContinuationId`] to drop.
     ///
+    /// # Returns
+    /// Number of detached fibers released from `k_id`'s chain.
+    ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] if `k_id` is unknown or already consumed.
     pub fn drop_unresumed_continuation(&mut self, k_id: ContinuationId) -> OlangResult<usize> {

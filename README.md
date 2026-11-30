@@ -62,7 +62,7 @@ The reference OCaml native compiler (`ocamlopt`) lowers typed Lambda/Flambda IR 
 ### Architectural Pillars
 
 1. **Compile-Time Typestates**: Invalid state transitions are unrepresentable at compile time. For example, `MlirEngine<Unregistered>` cannot parse or verify OCaml MLIR modules until `.register_olang_dialects()` transitions it to `MlirEngine<DialectsRegistered>`. Likewise, external corpus archives progress linearly through `DownloadedArchive<Unverified>` → `DownloadedArchive<Sha256Verified>` → `AuditedSuite<SpdxVerified>` → `StagedSuite`.
-2. **Hexagonal Ports & Deterministic Testability**: Filesystem access (`FsPort`), subprocess execution (`ProcessPort`), HTTP archive retrieval (`HttpArchivePort`), and MLIR context management (`MlirBackendPort`) are abstracted behind explicit traits, enabling deterministic in-memory simulation alongside real OS integration tests.
+2. **Hexagonal Ports & Deterministic Testability**: Filesystem access (`FsPort`), subprocess execution (`ProcessPort`), HTTP archive retrieval (`HttpArchivePort`), MLIR context management (`MlirBackendPort`), LLVM 23 target code generation (`LlvmTargetPort`), and runtime arena/thread/fiber primitives (`OsMemoryPort`, `OsSyncPort`, `FiberArchPort`) are abstracted behind explicit traits, enabling deterministic in-memory simulation alongside real OS integration tests.
 3. **Single Unified Error Type**: All 19 workspace crates return `OlangResult<T> = Result<T, OlangError>`, backed by one exhaustive, structured error enum (`olang-error`) derived via `derive_more`—with zero dynamic error boxing (`anyhow`, `eyre`, `Box<dyn Error>`) and zero panics/unwraps.
 
 ---
@@ -129,23 +129,23 @@ Both `hloml` and `oml` are defined declaratively using MLIR's **IRDL (Intermedia
 
 Defined in [`dialects/hloml.irdl.mlir`](dialects/hloml.irdl.mlir) and inspired by LLVM Flang's `HLFIR`, `hloml` preserves OCaml 5's source-level type distinctions and operational semantics without premature bit-twiddling.
 
-#### `hloml` Type System (26 Types)
+#### `hloml` Type System (29 Types)
 
 | Category | `hloml` Types |
 | :--- | :--- |
 | **Scalars & Buffers** | `!hloml.unit`, `!hloml.bool`, `!hloml.char`, `!hloml.int` (63-bit), `!hloml.int32`, `!hloml.int64`, `!hloml.nativeint`, `!hloml.float`, `!hloml.string`, `!hloml.bytes` |
-| **Algebraic & Aggregate** | `!hloml.tuple`, `!hloml.record`, `!hloml.adt` (variants & GADTs), `!hloml.poly_var`, `!hloml.array`, `!hloml.float_array` |
-| **Higher-Order & Modular** | `!hloml.closure`, `!hloml.module` (structures & functors), `!hloml.object`, `!hloml.lazy` |
-| **OCaml 5 Effects & Multicore** | `!hloml.effect`, `!hloml.cont_deep`, `!hloml.cont_shallow`, `!hloml.domain`, `!hloml.atomic`, `!hloml.dls_key` |
+| **Algebraic & Aggregate** | `!hloml.tuple`, `!hloml.record`, `!hloml.adt` (variants & GADTs), `!hloml.poly_var`, `!hloml.array`, `!hloml.iarray` (OCaml 5.4), `!hloml.float_array` |
+| **Higher-Order & Modular** | `!hloml.closure`, `!hloml.module` (structures & functors), `!hloml.object`, `!hloml.lazy`, `!hloml.val` (uniform boxed polymorphic value) |
+| **OCaml 5 Effects & Multicore** | `!hloml.effect`, `!hloml.cont_deep`, `!hloml.cont_shallow`, `!hloml.domain`, `!hloml.atomic`, `!hloml.atomic_loc` (OCaml 5.4), `!hloml.dls_key` |
 
-#### `hloml` Operations Summary
+#### `hloml` Operations Summary (84 Operations)
 
-- **Constants & Arithmetic**: `hloml.const_unit`, `hloml.const_bool`, `hloml.const_int`, `hloml.const_float`, `hloml.const_string`, `hloml.int_add`, `hloml.int_sub`, `hloml.int_mul`, `hloml.int_div`, `hloml.int_rem`, `hloml.float_add`, `hloml.float_mul`, `hloml.cmp`
-- **Data Types & Mutation**: `hloml.construct_adt`, `hloml.construct_record`, `hloml.project_field`, `hloml.mutate_field`, `hloml.read_tag`, `hloml.poly_var_make`, `hloml.poly_var_hash`
+- **Constants, Arithmetic & Boxing**: `hloml.const_unit`, `hloml.const_bool`, `hloml.const_char`, `hloml.const_int`, `hloml.const_float`, `hloml.const_string`, `hloml.int_add`, `hloml.int_sub`, `hloml.int_mul`, `hloml.int_div`, `hloml.int_rem`, `hloml.int_neg`, `hloml.int_and`, `hloml.int_or`, `hloml.int_xor`, `hloml.int_shl`, `hloml.int_lshr`, `hloml.int_ashr`, `hloml.float_add`, `hloml.float_sub`, `hloml.float_mul`, `hloml.float_div`, `hloml.float_neg`, `hloml.box_int32`, `hloml.box_int64`, `hloml.box_nativeint`, `hloml.box_val`, `hloml.unbox_val`, `hloml.cmp`
+- **Data Types, Arrays & Mutation**: `hloml.construct_tuple`, `hloml.construct_adt`, `hloml.construct_record`, `hloml.record_with_update`, `hloml.project_field`, `hloml.mutate_field`, `hloml.read_tag`, `hloml.poly_var_make`, `hloml.poly_var_hash`, `hloml.construct_array`, `hloml.construct_iarray`, `hloml.construct_float_array`, `hloml.array_len`, `hloml.array_get`, `hloml.array_set`
 - **Closures, Modules & Objects**: `hloml.make_closure`, `hloml.make_rec_closures`, `hloml.apply`, `hloml.pack_module`, `hloml.unpack_module`, `hloml.apply_functor`, `hloml.make_object`, `hloml.method_lookup`, `hloml.send_method`, `hloml.clone_object`
-- **Exceptions & Laziness**: `hloml.make_exn`, `hloml.raise`, `hloml.make_lazy`, `hloml.force_lazy`
+- **Control Flow, Exceptions, Laziness & FFI**: `hloml.switch_int`, `hloml.try_region`, `hloml.make_exn`, `hloml.raise`, `hloml.make_lazy`, `hloml.force_lazy`, `hloml.external_call`
 - **Algebraic Effect Handlers**: `hloml.effect_new`, `hloml.perform`, `hloml.match_with_deep`, `hloml.fiber_shallow`, `hloml.continue_deep`, `hloml.discontinue_deep`, `hloml.continue_with_shallow`
-- **Multicore Domains & Atomics**: `hloml.domain_spawn`, `hloml.domain_join`, `hloml.atomic_make`, `hloml.atomic_get`, `hloml.atomic_set`, `hloml.atomic_exchange`, `hloml.atomic_cas`, `hloml.atomic_fetch_add`, `hloml.dls_get`, `hloml.dls_set`
+- **Multicore Domains, Atomics & Interior Atomic Fields**: `hloml.domain_spawn`, `hloml.domain_join`, `hloml.atomic_make`, `hloml.atomic_get`, `hloml.atomic_set`, `hloml.atomic_exchange`, `hloml.atomic_cas`, `hloml.atomic_fetch_add`, `hloml.atomic_field_loc`, `hloml.atomic_loc_get`, `hloml.atomic_loc_set`, `hloml.atomic_loc_exchange`, `hloml.atomic_loc_cas`, `hloml.atomic_loc_faa`, `hloml.dls_get`, `hloml.dls_set`
 
 #### Example: Deep & Shallow Effect Handlers in `hloml`
 
@@ -187,13 +187,14 @@ Defined in [`dialects/oml.irdl.mlir`](dialects/oml.irdl.mlir) and inspired by LL
 | `!oml.fiber` | Continuation stack descriptor managed by the OCaml 5 effect runtime |
 | `!oml.c_ptr` | Untraced raw native pointer used at `external` C FFI boundaries |
 
-#### `oml` Operations Summary
+#### `oml` Operations Summary (43 Operations)
 
-- **Tagging & Header Introspection**: `oml.tag_int`, `oml.untag_int`, `oml.is_immediate`, `oml.is_block`, `oml.make_header`, `oml.header_tag`, `oml.header_wosize`
+- **Tagging, Header Introspection & Static Globals**: `oml.tag_int`, `oml.untag_int`, `oml.is_immediate`, `oml.is_block`, `oml.make_header`, `oml.header_tag`, `oml.header_wosize`, `oml.const_block_global`
 - **Heap Allocation & Float Unboxing**: `oml.alloc_small` (minor-heap bump against `young_ptr`), `oml.alloc_shr` (major heap), `oml.alloc_double_array` (`Double_array_tag = 254`), `oml.box_float` (`Double_tag = 253`), `oml.unbox_float`
-- **Memory Access, Write Barriers & Safepoints**: `oml.load_field`, `oml.store_init` (barrier-free young initialization), `oml.caml_modify` (generational remembered-set write barrier), `oml.poll_safepoint` (minor GC & inter-domain STW interrupt check)
-- **Continuation Fiber Stack Switching**: `oml.alloc_fiber`, `oml.runstack`, `oml.perform_switch`, `oml.resume_fiber`, `oml.discontinue_fiber`, `oml.reperform_unhandled`
-- **Multicore Atomics & C FFI**: `oml.atomic_load_acq`, `oml.atomic_store_rel`, `oml.atomic_cas_seqcst`, `oml.atomic_faa_seqcst`, `oml.c_call_noalloc` (`[@@noalloc]` direct call), `oml.c_call_gc` (GC root-framed `caml_c_call`)
+- **Closures, Calls & Cached Method Dispatch**: `oml.alloc_closure`, `oml.infix_offset`, `oml.apply_closure`, `oml.direct_call`, `oml.lookup_method_cached`
+- **Memory Access, Write Barriers, Safepoints & Frametables**: `oml.load_field`, `oml.store_init` (barrier-free young initialization), `oml.caml_modify` (generational remembered-set write barrier), `oml.poll_safepoint` (minor GC & inter-domain STW interrupt check), `oml.frametable_anchor` (live GC root stackmap anchor)
+- **Exceptions & Continuation Fiber Stack Switching**: `oml.push_exn_trap`, `oml.pop_exn_trap`, `oml.raise_value`, `oml.alloc_fiber`, `oml.runstack`, `oml.perform_switch`, `oml.resume_fiber`, `oml.discontinue_fiber`, `oml.reperform_unhandled`
+- **Multicore Atomics, Interior Atomic Fields & C FFI**: `oml.atomic_load_acq`, `oml.atomic_store_rel`, `oml.atomic_cas_seqcst`, `oml.atomic_faa_seqcst`, `oml.atomic_field_load_acq`, `oml.atomic_field_store_rel`, `oml.atomic_field_xchg_seqcst`, `oml.atomic_field_cas_seqcst`, `oml.atomic_field_faa_seqcst`, `oml.c_call_noalloc` (`[@@noalloc]` direct call), `oml.c_call_gc` (GC root-framed `caml_c_call`)
 
 #### Example: Minor-Heap Bump Allocation & `caml_modify` Write Barrier in `oml`
 
@@ -241,8 +242,8 @@ module {
 | [`olang-ports`](crates/olang-ports) | Library | Hexagonal boundary traits (`FsPort`, `ProcessPort`, `HttpArchivePort`) with production OS adapters (`StdFs`, `OSProcessRunner`, `CurlProcessFetcher`) and deterministic test doubles |
 | [`olang-quality`](crates/olang-quality) | Library | Automated workspace auditors for SPDX headers & `SPEC:` anchors (`spdx`), 100% Rust/Python/IRDL/C/`stdlib` documentation (`doc_audit`), token-stream & `Cargo.lock` hygiene (`hygiene`), and 100% branch coverage (`coverage_audit`) |
 | [`olang-mlir`](crates/olang-mlir) | Library | Typestate `melior` + LLVM/MLIR 23 engine (`Unregistered` → `DialectsRegistered`) and strongly typed builders embedding `hloml.irdl.mlir` and `oml.irdl.mlir` |
-| [`olang-opt`](crates/olang-opt) | Lib + Bin | MLIR dialect pass runner (`--hloml-opt`, `--convert-hloml-to-oml`, `--oml-opt`, `--convert-oml-to-llvm`, `--O2`), roundtrip verifier, and `// -----` diagnostic checker (cf. Flang `fir-opt`) |
-| [`olang-fc1`](crates/olang-fc1) | Lib + Bin | Compiler frontend phase driver accepting `.ml`/`.mli` inputs and phase flags `-E` through `-emit-llvm-dialect` (cf. `flang -fc1`) |
+| [`olang-opt`](crates/olang-opt) | Lib + Bin | MLIR dialect pass runner (`--hloml-canonicalize`, `--hloml-opt`, `--convert-hloml-to-oml`, `--oml-opt`, `--convert-oml-to-llvm`, `--O2`), roundtrip verifier, and `// -----` diagnostic checker (cf. Flang `fir-opt`) |
+| [`olang-fc1`](crates/olang-fc1) | Lib + Bin | Compiler frontend phase driver accepting `.ml`/`.mli` inputs, `-I <dir>`, `-o <path>`, `--version`, and phase flags `-E` through `-emit-llvm-dialect` (cf. `flang -fc1`) |
 | [`olang-syntax`](crates/olang-syntax) | Library | Clean-room OCaml 5.5.2 `#line` preprocessor (`-E`), UTF-8 lexer (`-dump-tokens`), arena AST, recursive-descent/Pratt parser, and canonical pretty-printer (`-fdebug-unparse`) |
 | [`olang-sema`](crates/olang-sema) | Library | OCaml 5.5.2 lexical/symbol resolver, Hindley-Milner/GADT/row/object/functor/5.5 modular-explicit typechecker, Maranget exhaustiveness analyzer, and `.ocmi` interface codec |
 | [`olang-lower-hloml`](crates/olang-lower-hloml) | Library | Typed AST to `hloml` MLIR lowerer (`-emit-hloml`): Maranget pattern-matrix compiler, closure/`~lbl`/`?opt`/`let rec` lifting, and module/functor/object/`[@@unboxed]` lowering |
@@ -392,7 +393,7 @@ cargo run -p olang-driver -- -S -O3 -o unit.s unit.ml
 | `-emit-cmi` / `-I <dir>` / `-nostdlib` | Emit `.ocmi` interface, add `.ocmi` search path, or disable automatic `stdlib` linking |
 | `-O0`, `-O1`, `-O2`, `-O3` / `-g` | Select MLIR + LLVM 23 optimization pipeline (default `-O2`) and DWARF debug line tables |
 | `-w <spec>` / `-warn-error <spec>` | Configure OCaml warning filters and fatal warning promotion |
-| `unix.cmxa`, `str.cmxa`, `threads.cmxa`, `runtime_events.cmxa` | Link clean-room OCaml 5.5.2 companion system libraries |
+| `unix.cmxa`/`.cma`, `str.cmxa`/`.cma`, `threads.cmxa`/`.cma`, `runtime_events.cmxa`/`.cma`, `.c`, `.o` | Link clean-room OCaml 5.5.2 companion system libraries, C FFI stubs, and native object inputs |
 
 ---
 
@@ -429,13 +430,14 @@ cargo run -p olang-opt -- --dump-dialects
 `olang-fc1` (modeled on `flang -fc1`) drives individual OCaml 5 frontend phases over `.ml` implementation units and `.mli` signature interfaces:
 
 ```sh
-# Usage: olang-fc1 <phase-flag> <input.ml | input.mli>
+# Usage: olang-fc1 [--version] | [-I <dir> ...] [-o <path>] <phase-flag> <input.ml | input.mli>
+cargo run -p olang-fc1 -- --version
 cargo run -p olang-fc1 -- -E path/to/unit.ml
 cargo run -p olang-fc1 -- -dump-tokens path/to/unit.ml
 cargo run -p olang-fc1 -- -fdebug-unparse path/to/unit.ml
-cargo run -p olang-fc1 -- -fsyntax-only path/to/unit.ml
+cargo run -p olang-fc1 -- -I build/ -fsyntax-only path/to/unit.ml
 cargo run -p olang-fc1 -- -fdebug-dump-symbols path/to/unit.ml
-cargo run -p olang-fc1 -- -emit-cmi path/to/unit.mli
+cargo run -p olang-fc1 -- -emit-cmi -o build/unit.ocmi path/to/unit.mli
 cargo run -p olang-fc1 -- -emit-hloml path/to/unit.ml
 cargo run -p olang-fc1 -- -emit-oml path/to/unit.ml
 cargo run -p olang-fc1 -- -emit-llvm-dialect path/to/unit.ml
@@ -460,7 +462,7 @@ cargo run -p olang-fc1 -- -emit-llvm-dialect path/to/unit.ml
 | `matrix` | `olang-test matrix [--repo-root <dir>] [--format <markdown\|json>]`<br>Compute per-suite SPDX/SPEC compliance, oracle calibration, `olang` pass, and `XFAIL` counts |
 | `spdx-audit` | `olang-test spdx-audit [--repo-root <dir>]`<br>Verify `Apache-2.0 WITH LLVM-exception` headers on all tracked files and `SPEC:` anchors on tests |
 | `hygiene-audit` | `olang-test hygiene-audit [--repo-root <dir>]`<br>Audit Rust token streams for banned constructs and `Cargo.lock` crate bans |
-| `doc-audit` | `olang-test doc-audit [--repo-root <dir>]`<br>Enforce 100% item, argument, return, and error documentation across Rust, Python, and IRDL files |
+| `doc-audit` | `olang-test doc-audit [--repo-root <dir>]`<br>Enforce 100% item, argument, return, and error documentation across Rust, Python, IRDL, C headers, and `stdlib` OCaml files |
 | `coverage-audit` | `olang-test coverage-audit --summary-json <path>`<br>Verify `100.00%` (`10,000` bps) function, line, and branch coverage from `llvm-cov` JSON |
 | `doc-shield` | `olang-test doc-shield [--repo-root <dir>]`<br>Compute workspace documentation coverage and add/update the `% doc coverage` shield in `README.md` |
 | `test-shield` | `olang-test test-shield [--repo-root <dir>] [--summary-json <path>]`<br>Read `llvm-cov` JSON and add/update the `% test coverage` shield in `README.md` |
@@ -627,12 +629,12 @@ All language grammar rules, typing judgments, operational semantics, and runtime
 1. **100% SPDX & Clean-Room Specification Provenance (`spdx-audit`)**:
    Every tracked file must carry `SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception` within its first 5 lines, and every test file must link to a verified Markdown heading anchor in `specs/`.
 2. **100% Documentation Coverage (`doc-audit` + `forbid(missing_docs)`)**:
-   Audited via `syn` over Rust ASTs, Python docstrings, and IRDL `///` comments: every file, module, struct, enum, variant, field, trait, and function—plus every function parameter (`# Arguments`), non-unit return (`# Returns`), and fallible `Result` (`# Errors`)—must be documented.
+   Audited via `syn` over Rust ASTs, Python docstrings, IRDL `///` comments, `<caml/*.h>` C headers, and `stdlib/*.{ml,mli}` OCaml units: every file, module, struct, enum, variant, field, trait, and function—plus every function parameter (`# Arguments`), non-unit return (`# Returns`), and fallible `Result` (`# Errors`)—must be documented.
 3. **100.00% Function, Line & Branch Test Coverage (`coverage-audit`)**:
    Audited in integer basis points (`10,000 bps == 100.00%`, `0` uncovered items) from `cargo +nightly llvm-cov --branch --json --summary-only`.
 4. **Strict Rust Token & Dependency Hygiene (`hygiene-audit` + `deny.toml`)**:
    - `clippy::all`, `clippy::pedantic`, and `clippy::nursery` denied workspace-wide; `unsafe_op_in_unsafe_fn` forbidden.
-   - Token-stream ban on `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, `dbg!`, `#[allow(...)]`, and `#[coverage(off)]`.
+   - Token-stream ban on `.unwrap()`, `.expect()`, `panic!`, `todo!`, `unimplemented!`, `unreachable!`, `dbg!`, `Box<dyn ...>`, `#[allow(...)]`, and `#[coverage(off)]`.
    - Crate ban on `anyhow`, `eyre`, `color-eyre`, `thiserror`, `snafu`, `failure`, `miette`, and `lazy_static` in favor of `OlangError` + `derive_more` and `std::sync::LazyLock`.
 
 Run all repository audits locally at any time:

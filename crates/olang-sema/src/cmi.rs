@@ -689,6 +689,9 @@ fn ocmi_topological_rank(path: &Path) -> usize {
 /// * `arena` - Mutable [`TypeArena`].
 /// * `env` - Mutable [`LexicalEnv`].
 ///
+/// # Returns
+/// Number of `.ocmi` interfaces loaded into `env`.
+///
 /// # Errors
 /// Returns [`OlangError`] if any `.ocmi` file is corrupted or contains an invalid signature.
 pub fn load_include_ocmi_dirs(

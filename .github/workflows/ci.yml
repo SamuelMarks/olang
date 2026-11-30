@@ -399,7 +399,10 @@ jobs:
             tests/lit/Driver \
             tests/lit/Lexer \
             tests/lit/Parser \
-            tests/lit/Lower
+            tests/lit/Lower \
+            tests/lit/Semantics/cmi_interface_roundtrip.mli \
+            tests/lit/Semantics/fc1_negative_semantics.ml \
+            tests/lit/Semantics/symbol_resolution_dump.ml
 
       - name: Publish bring-up readiness matrix to step summary
         shell: bash

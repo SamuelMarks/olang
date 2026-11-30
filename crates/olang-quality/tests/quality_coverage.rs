@@ -304,6 +304,8 @@ pub mod inner {
         /// Method doc.
         /// # Arguments
         /// * `x` - input.
+        /// # Returns
+        /// Computed `u32`.
         /// # Errors
         /// Err.
         fn run(&self, x: u32, (_a, _b): (u8, u8), _ignored: u8) -> Result<u32, ()>;
@@ -313,6 +315,18 @@ pub mod inner {
         pub const K: u32 = 2;
         /// Method doc.
         pub fn noop(&self) {}
+        /// Explicit unit return doc.
+        pub fn explicit_unit(&self) -> () {}
+        /// Diverging return doc.
+        pub fn diverges(&self) -> ! { loop {} }
+        /// Fallible unit return via `OlangResult<()>`.
+        /// # Errors
+        /// Never fails in synthetic snippet.
+        pub fn fallible_olang_unit(&self) -> OlangResult<()> { loop {} }
+        /// Fallible unit return via `Result<(), u8>`.
+        /// # Errors
+        /// Never fails in synthetic snippet.
+        pub fn fallible_std_unit(&self) -> Result<(), u8> { Ok(()) }
         type PrivAssoc = u8;
     }
 }
@@ -337,6 +351,9 @@ pub fn f(x: u8) {}",
 /// # Arguments
 /// * `other` - wrong.
 pub fn f(x: u8) {}",
+        r"//! File.
+/// F.
+pub fn f() -> u8 { 0 }",
         r"//! File.
 /// F.
 pub fn f() -> OlangResult<()> { loop {} }",
@@ -546,6 +563,7 @@ fn hygiene_auditor_covers_all_branches_and_real_workspace() -> OlangResult<()> {
         "fn f() { todo!(); }",
         "fn f() { unimplemented!(); }",
         "fn f() { unreachable!(); }",
+        "fn f() { let _ = dbg!(1); }",
         "fn f() -> Box<dyn std::error::Error> { loop {} }",
     ];
     for snippet in &bad_hygiene_cases {
@@ -576,7 +594,7 @@ version = "1.0.0"
         Path::new("/r/Cargo.lock"),
         br#"[[package]]
 name = "olang-bad"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = ["thiserror 2.0.0"]
 "#,
     )?;

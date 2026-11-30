@@ -82,6 +82,9 @@ impl FrametableRegistry {
     /// # Arguments
     /// * `table_ptr` - Non-null pointer to a [`RawFrametable`].
     ///
+    /// # Returns
+    /// Number of safepoint entries registered from `table_ptr`.
+    ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] if `table_ptr` is null or an entry with `num_live_roots > 0` has a null `live_offsets_ptr`.
     ///

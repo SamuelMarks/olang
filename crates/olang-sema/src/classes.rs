@@ -119,6 +119,9 @@ fn register_class_obj_placeholder(
 /// * `decls` - Slice of [`ClassDecl`]s.
 /// * `local_scope` - Whether declared via OCaml 5.5 `let class ... in`.
 ///
+/// # Returns
+/// Elaborated [`ClassInfo`] descriptors for all declared classes.
+///
 /// # Errors
 /// Returns [`OlangError`] on unimplemented virtual methods in non-virtual classes or type errors.
 pub fn check_class_decls(

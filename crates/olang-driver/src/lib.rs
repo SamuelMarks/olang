@@ -251,7 +251,11 @@ pub fn execute_driver_with_ports(
 ) -> OlangResult<DriverExecution> {
     match cmd {
         OlangDriverCommand::ShowVersion => Ok(DriverExecution {
-            stdout: String::from("olang 0.1.0 (clean-room OCaml 5.5.2 LLVM 23 native compiler)\n"),
+            stdout: String::from(concat!(
+                "olang ",
+                env!("CARGO_PKG_VERSION"),
+                " (clean-room OCaml 5.5.2 LLVM 23 native compiler)\n"
+            )),
             stderr: String::new(),
         }),
         OlangDriverCommand::Compile(args) => match args.output_kind {

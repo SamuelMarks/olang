@@ -317,6 +317,9 @@ fn init_thread_domain_context() -> Box<ThreadDomainContext> {
 }
 
 /// Returns the number of currently attached OS thread domains without acquiring any mutex.
+///
+/// # Returns
+/// Count of currently attached OS thread domains.
 #[must_use]
 pub(crate) fn active_thread_domain_count() -> usize {
     ACTIVE_THREAD_DOMAIN_COUNT.load(Ordering::SeqCst)

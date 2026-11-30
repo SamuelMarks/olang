@@ -44,6 +44,9 @@ struct ManagedMutex {
 
 impl ManagedMutex {
     /// Creates an unlocked [`ManagedMutex`].
+    ///
+    /// # Returns
+    /// Fresh unlocked [`ManagedMutex`].
     const fn new() -> Self {
         Self {
             owner: Mutex::new(None),
@@ -74,6 +77,9 @@ impl ManagedMutex {
     }
 
     /// Attempts non-blocking acquisition on the calling thread.
+    ///
+    /// # Returns
+    /// `true` if the lock was acquired, or `false` if already held.
     fn try_lock_current(&self) -> bool {
         let me = std::thread::current().id();
         let mut guard = self
@@ -114,18 +120,27 @@ struct ManagedCondvar {
 }
 
 /// Global registry of live `Mutex.t` handles.
+///
+/// # Returns
+/// Static mutex-guarded handle map.
 fn mutex_table() -> &'static Mutex<BTreeMap<i64, Arc<ManagedMutex>>> {
     static TABLE: OnceLock<Mutex<BTreeMap<i64, Arc<ManagedMutex>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 /// Global registry of live `Condition.t` handles.
+///
+/// # Returns
+/// Static mutex-guarded handle map.
 fn condvar_table() -> &'static Mutex<BTreeMap<i64, Arc<ManagedCondvar>>> {
     static TABLE: OnceLock<Mutex<BTreeMap<i64, Arc<ManagedCondvar>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 /// Global registry of unjoined `Domain.raw_domain` OS thread handles.
+///
+/// # Returns
+/// Static mutex-guarded join-handle map.
 fn spawned_domain_table() -> &'static Mutex<BTreeMap<i64, JoinHandle<()>>> {
     static TABLE: OnceLock<Mutex<BTreeMap<i64, JoinHandle<()>>>> = OnceLock::new();
     TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
@@ -1762,6 +1777,9 @@ fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
 }
 
 /// Allocates the 17-field `Gc.stat` record in `MajorHeap`.
+///
+/// # Returns
+/// Tagged OCaml heap pointer to the allocated `Gc.stat` record.
 fn build_gc_stat_record() -> i64 {
     let mstats = with_thread_domain(|tctx| tctx.minor_stats);
     let rec = with_global_inner(|inner| -> OlangResult<RuntimeValue> {

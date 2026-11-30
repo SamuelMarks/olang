@@ -353,7 +353,7 @@ dependencies = [
 
 [[package]]
 name = "olang-codegen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "mlir-sys",
  "olang-error",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "olang-corpus"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-ports",
@@ -376,7 +376,7 @@ dependencies = [
 
 [[package]]
 name = "olang-driver"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-codegen",
  "olang-error",
@@ -394,14 +394,14 @@ dependencies = [
 
 [[package]]
 name = "olang-error"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "derive_more",
 ]
 
 [[package]]
 name = "olang-fc1"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-lower-hloml",
@@ -415,7 +415,7 @@ dependencies = [
 
 [[package]]
 name = "olang-fuzz-gen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-oracle",
@@ -425,7 +425,7 @@ dependencies = [
 
 [[package]]
 name = "olang-lit-tools"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-ports",
@@ -434,7 +434,7 @@ dependencies = [
 
 [[package]]
 name = "olang-lower-hloml"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-mlir",
@@ -446,7 +446,7 @@ dependencies = [
 
 [[package]]
 name = "olang-lower-oml"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-lower-hloml",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "olang-mlir"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "melior",
  "mlir-sys",
@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "olang-opt"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-lower-oml",
@@ -480,7 +480,7 @@ dependencies = [
 
 [[package]]
 name = "olang-oracle"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-lit-tools",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "olang-ports"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-types",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "olang-quality"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-ports",
@@ -513,7 +513,7 @@ dependencies = [
 
 [[package]]
 name = "olang-rt"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "libc",
  "olang-error",
@@ -522,7 +522,7 @@ dependencies = [
 
 [[package]]
 name = "olang-sema"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-ports",
@@ -533,7 +533,7 @@ dependencies = [
 
 [[package]]
 name = "olang-syntax"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
  "olang-ports",
@@ -542,7 +542,7 @@ dependencies = [
 
 [[package]]
 name = "olang-test"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-corpus",
  "olang-driver",
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "olang-types"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "olang-error",
 ]

@@ -858,7 +858,7 @@ fn attach_dwarf_line_tables(
     request: &CodegenRequest,
 ) {
     add_dwarf_module_flags(llvm_ctx, llvm_mod);
-    let producer = "olang 0.1.0 (LLVM 23)";
+    let producer = concat!("olang ", env!("CARGO_PKG_VERSION"), " (LLVM 23)");
     let file_str = request.source_unit.source_filename.as_str();
     let dir_str = request.source_unit.source_directory.to_string_lossy();
     let base_line: c_uint =

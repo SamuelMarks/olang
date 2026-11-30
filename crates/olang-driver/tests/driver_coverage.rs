@@ -620,7 +620,7 @@ fn exercise_textual_and_codegen_modes(
     };
 
     let ver = execute_driver_with_ports(&OlangDriverCommand::ShowVersion, None, &mut ports)?;
-    check(ver.stdout.contains("olang 0.1.0"), "version banner")?;
+    check(ver.stdout.contains("olang 0.0.1"), "version banner")?;
 
     // Error when textual mode receives only a `.c` file:
     let bad_txt = OlangDriverCommand::parse(&args(&["-E", "/src/s.c"]))?;
@@ -800,7 +800,7 @@ fn verify_in_process_execute_driver() -> OlangResult<()> {
     check(
         execute_driver(&ver_cmd, &StdFs)?
             .stdout
-            .contains("olang 0.1.0"),
+            .contains("olang 0.0.1"),
         "execute_driver ShowVersion",
     )?;
     let unit_ml = format!("{}/../../stdlib/unit.ml", env!("CARGO_MANIFEST_DIR"));

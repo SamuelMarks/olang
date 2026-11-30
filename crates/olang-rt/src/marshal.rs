@@ -977,6 +977,9 @@ struct DecoderState<'a> {
 impl<'a> DecoderState<'a> {
     /// Reads one byte from `payload`, advancing `cursor`.
     ///
+    /// # Returns
+    /// Next byte from `payload`.
+    ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] on unexpected EOF (`OSEC-2026-23`).
     fn read_u8(&mut self) -> OlangResult<u8> {
@@ -992,6 +995,9 @@ impl<'a> DecoderState<'a> {
 
     /// Reads a big-endian `u32` from `payload`, advancing `cursor` by 4.
     ///
+    /// # Returns
+    /// Decoded `u32` word.
+    ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] on truncated input (`OSEC-2026-23`).
     fn next_u32(&mut self) -> OlangResult<u32> {
@@ -1001,6 +1007,9 @@ impl<'a> DecoderState<'a> {
     }
 
     /// Reads a big-endian `u64` from `payload`, advancing `cursor` by 8.
+    ///
+    /// # Returns
+    /// Decoded `u64` word.
     ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] on truncated input (`OSEC-2026-23`).

@@ -258,6 +258,9 @@ impl DomainFiberEngine {
     }
 
     /// Collects GC scan data across ALL unconsumed continuations for minor GC promotion.
+    ///
+    /// # Returns
+    /// Tuple of `(stack_ranges, handler_root_slots, saved_local_root_chains)`.
     pub(super) fn all_continuations_minor_scan_data(
         &mut self,
     ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {

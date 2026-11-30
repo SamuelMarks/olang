@@ -46,6 +46,9 @@ fn check(cond: bool, msg: &str) -> OlangResult<()> {
 /// * `unit` - Compilation unit stem.
 /// * `src` - OCaml 5.5.2 implementation source.
 ///
+/// # Returns
+/// Pair of verified `(oml_mlir, llvm_mlir)` textual modules.
+///
 /// # Errors
 /// Returns [`OlangError`] on frontend, lowering, or MLIR verification errors.
 fn lower_ocaml_full_pipeline(unit: &str, src: &str) -> OlangResult<(String, String)> {

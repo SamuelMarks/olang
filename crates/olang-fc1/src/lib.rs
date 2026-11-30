@@ -259,7 +259,11 @@ pub fn execute_fc1_with_backend(
 ) -> OlangResult<Fc1Execution> {
     match cmd {
         Fc1Command::ShowVersion => {
-            let mut banner = String::from("olang-fc1 0.1.0 (clean-room OCaml 5.5.2 frontend)");
+            let mut banner = String::from(concat!(
+                "olang-fc1 ",
+                env!("CARGO_PKG_VERSION"),
+                " (clean-room OCaml 5.5.2 frontend)"
+            ));
             banner.push(char::from(0x0A));
             Ok(Fc1Execution {
                 stdout: banner,

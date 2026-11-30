@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! 100% documentation coverage auditor for Rust (`syn`), Python (`lit.cfg.py`), and IRDL files.
+//! 100% documentation coverage auditor for Rust (`syn`), Python (`lit.cfg.py`), IRDL, C headers, and OCaml `stdlib` files.
 
 use std::path::Path;
 
@@ -108,7 +108,7 @@ fn extract_param_name(pat: &Pat) -> String {
 /// * `attrs` - Function attributes.
 ///
 /// # Errors
-/// Returns [`OlangError::DocCoverageViolation`] if docs, argument entries, or `# Errors` are missing.
+/// Returns [`OlangError::DocCoverageViolation`] if docs, argument entries, `# Returns`, or `# Errors` are missing.
 fn audit_fn_signature(
     file: &Path,
     qual_name: &str,
@@ -151,6 +151,16 @@ fn audit_fn_signature(
 
     if let ReturnType::Type(_, ret_ty) = &sig.output {
         let ret_tokens = ret_ty.to_token_stream().to_string();
+        let is_unit_return = matches!(ret_tokens.as_str(), "()" | "!" | "OlangResult < () >")
+            || ret_tokens.starts_with("Result < () ,");
+        if !is_unit_return && !doc.contains("# Returns") {
+            return Err(OlangError::DocCoverageViolation {
+                file: file.to_path_buf(),
+                item_kind: "return",
+                item_name: qual_name.to_owned(),
+                missing_element: String::from("non-unit function missing '# Returns' section"),
+            });
+        }
         let is_fallible = ret_tokens.contains("OlangResult") || ret_tokens.starts_with("Result <");
         if is_fallible && !doc.contains("# Errors") {
             return Err(OlangError::DocCoverageViolation {

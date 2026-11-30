@@ -118,7 +118,7 @@ fn scan_token_stream(file: &Path, stream: TokenStream) -> OlangResult<()> {
                 let next2 = tokens.get(idx.saturating_add(2));
                 let is_panic_macro = matches!(
                     name.as_str(),
-                    "panic" | "todo" | "unimplemented" | "unreachable"
+                    "panic" | "todo" | "unimplemented" | "unreachable" | "dbg"
                 );
                 if is_panic_macro
                     && let Some(TokenTree::Punct(bang)) = next1
@@ -127,7 +127,7 @@ fn scan_token_stream(file: &Path, stream: TokenStream) -> OlangResult<()> {
                     return Err(OlangError::CodeHygieneViolation {
                         file: file.to_path_buf(),
                         line: ident.span().start().line,
-                        construct: format!("forbidden panicking macro '{name}!'"),
+                        construct: format!("forbidden panicking/debug macro '{name}!'"),
                     });
                 }
                 if name == "Box"

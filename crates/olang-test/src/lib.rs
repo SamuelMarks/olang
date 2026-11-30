@@ -315,7 +315,7 @@ fn run_hygiene_audit(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
 fn run_doc_audit(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
     let count = audit_workspace_docs(repo_root, fs)?;
     Ok(format!(
-        "doc-audit: {count} Rust/Python/IRDL files verified at 100% doc coverage\n"
+        "doc-audit: {count} Rust/Python/IRDL/C/stdlib files verified at 100% doc coverage\n"
     ))
 }
 
