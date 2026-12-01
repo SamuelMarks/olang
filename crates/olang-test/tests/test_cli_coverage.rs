@@ -1,17 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration and CLI binary tests achieving 100% function, line, region, and branch coverage for `olang-test`.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
-    fs::{FsPort, InMemoryFs},
+    fs::{FsPort, InMemoryFs, StdFs},
     http::{ArchiveUrl, StubArchiveFetcher},
     process::{CommandOutput, RecordedProcessRunner},
 };
 use olang_test::{
     ToolDiscoveryEnv,
+    benchmark::{
+        BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, BenchmarkCliArgs, BenchmarkWorkloadRow,
+        CompilerModeMetrics, format_duration_ms, format_kib, format_mib, format_speed_ratio,
+        parse_hyperfine_json, parse_scaled_u64, render_benchmark_table,
+        upsert_benchmark_table_in_markdown,
+    },
     cli::{CorpusSubcommand, OlangTestCommand},
     execute_olang_test,
     matrix::{
@@ -1025,4 +1032,679 @@ fn exercise_corpus_positive_and_binary(
         ok_path.status.success() && ok_nopath.status.success() && !bad_run.status.success(),
         "olang-test main binary",
     )
+}
+
+/// Exercises `benchmark` CLI flags, decimal scaling, `hyperfine` v1/v2 JSON, and Markdown table upsert.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn benchmark_cli_parser_and_formatting_cover_all_branches() -> OlangResult<()> {
+    let root = Path::new("/repo");
+    let def_cmd = OlangTestCommand::parse(&args(&["benchmark"]), root)?;
+    let full_cmd = OlangTestCommand::parse(
+        &args(&[
+            "benchmark",
+            "--suite-dir",
+            "/s",
+            "--markdown-out",
+            "/m.md",
+            "--work-dir",
+            "/w",
+            "--warmup",
+            "1",
+            "--runs",
+            "3",
+            "--filter",
+            "01",
+            "--olang-bin",
+            "/bin/olang",
+            "--ocamlopt-bin",
+            "/bin/ocamlopt.opt",
+            "--hyperfine-bin",
+            "/bin/hyperfine",
+        ]),
+        root,
+    )?;
+    check(
+        def_cmd == clone_val(&def_cmd)
+            && def_cmd != full_cmd
+            && !format!("{def_cmd:?}{full_cmd:?}").is_empty(),
+        "benchmark command traits",
+    )?;
+
+    for bad in [
+        &["benchmark", "--suite-dir"][..],
+        &["benchmark", "--markdown-out"],
+        &["benchmark", "--work-dir"],
+        &["benchmark", "--work-dir", ""],
+        &["benchmark", "--warmup"],
+        &["benchmark", "--warmup", "nope"],
+        &["benchmark", "--runs"],
+        &["benchmark", "--runs", "nope"],
+        &["benchmark", "--runs", "0"],
+        &["benchmark", "--filter"],
+        &["benchmark", "--olang-bin"],
+        &["benchmark", "--ocamlopt-bin"],
+        &["benchmark", "--hyperfine-bin"],
+        &["benchmark", "--unknown"],
+    ] {
+        check(
+            OlangTestCommand::parse(&args(bad), root).is_err(),
+            "invalid benchmark CLI rejected",
+        )?;
+    }
+
+    for bad_num in ["", "  ", "-1.0", "1eX", ".", "12a.3", "1.2b"] {
+        check(
+            parse_scaled_u64(bad_num, 6, "ctx").is_err(),
+            "malformed scaled decimal rejected",
+        )?;
+    }
+    check(
+        parse_scaled_u64("0", 0, "c")? == 0
+            && parse_scaled_u64("+1.5", 6, "c")? == 1_500_000
+            && parse_scaled_u64(".5", 6, "c")? == 500_000
+            && parse_scaled_u64("5.", 6, "c")? == 5_000_000
+            && parse_scaled_u64("0.0100306", 6, "c")? == 10_031
+            && parse_scaled_u64("0.0100302", 6, "c")? == 10_030
+            && parse_scaled_u64("1.987", 0, "c")? == 2
+            && parse_scaled_u64("4.8e-5", 6, "c")? == 48
+            && parse_scaled_u64("1.2E+2", 0, "c")? == 120
+            && parse_scaled_u64("99999999999999999999999999", 6, "c")? == u64::MAX,
+        "scaled decimal edge cases",
+    )?;
+
+    exercise_hyperfine_json_and_table_rendering()
+}
+
+/// Exercises `parse_hyperfine_json` (v1 & v2), unit formatters, and `upsert_benchmark_table_in_markdown`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_hyperfine_json_and_table_rendering() -> OlangResult<()> {
+    for bad_json in [
+        "not json",
+        "{}",
+        r#"{"results": 1}"#,
+        r#"{"results": []}"#,
+        r#"{"results": [{"summary": {}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": "x"}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": -1}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1, "stddev": -1}}}]}"#,
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.1}, "memory_peak_resident": {"median": -1}}}]}"#,
+        r#"{"results": [{}]}"#,
+        r#"{"results": [{"median": -1}]}"#,
+        r#"{"results": [{"median": 0.1, "stddev": -1}]}"#,
+        r#"{"results": [{"median": 0.1, "memory_bytes": -1}]}"#,
+    ] {
+        check(
+            parse_hyperfine_json("hf.json", bad_json).is_err(),
+            "invalid hyperfine json rejected",
+        )?;
+    }
+
+    let v2_full = parse_hyperfine_json(
+        "v2",
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.025, "stddev": 0.002}, "memory_peak_resident": {"median": 2097152.0}}}]}"#,
+    )?;
+    let v2_no_mem = parse_hyperfine_json(
+        "v2_nomem",
+        r#"{"results": [{"summary": {"time_wall_clock": {"median": 0.010, "stddev": null}}}]}"#,
+    )?;
+    let v1_ok = parse_hyperfine_json(
+        "v1",
+        r#"{"results": [{"median": 0.050, "stddev": null, "memory_bytes": 1048576}]}"#,
+    )?;
+    check(
+        v2_full == clone_val(&v2_full)
+            && v2_full != v2_no_mem
+            && v2_full.median_us == 25_000
+            && v2_full.stddev_us == 2_000
+            && v2_full.peak_rss_bytes == 2_097_152
+            && v2_no_mem.peak_rss_bytes == 0
+            && v1_ok.median_us == 50_000
+            && v1_ok.peak_rss_bytes == 1_048_576
+            && !format!("{v2_full:?}").is_empty(),
+        "hyperfine v1 and v2 parsing",
+    )?;
+
+    check(
+        format_duration_ms(12_345) == "12.35 ms"
+            && format_speed_ratio(75, 100) == "0.75x"
+            && format_speed_ratio(100, 0) == "100.00x"
+            && format_mib(2_621_440) == "2.5 MiB"
+            && format_kib(4096) == "4 KiB",
+        "formatting helpers",
+    )?;
+
+    let empty_tbl = render_benchmark_table(&[], "5.5.2");
+    let sample_mode = CompilerModeMetrics {
+        compile: v2_full,
+        execution: v2_full,
+        binary_bytes: 51_200,
+    };
+    let row_a = BenchmarkWorkloadRow {
+        name: String::from("bench_01_fast"),
+        ocamlopt: clone_val(&sample_mode),
+        olang_o2: sample_mode,
+        olang_o3: sample_mode,
+    };
+    let mut row_b = clone_val(&row_a);
+    row_b.name = String::from("custom_name");
+    let full_tbl = render_benchmark_table(&[clone_val(&row_a), clone_val(&row_b)], "5.5.2");
+    check(
+        sample_mode == clone_val(&sample_mode)
+            && row_a != row_b
+            && !format!("{sample_mode:?}{row_a:?}").is_empty()
+            && empty_tbl.contains("TOTAL / MAX-RSS / AVG-SIZE")
+            && full_tbl.contains("`01_fast`")
+            && full_tbl.contains("`custom_name`"),
+        "table rendering and model traits",
+    )?;
+
+    check(
+        upsert_benchmark_table_in_markdown("no markers", "| t |").is_err()
+            && upsert_benchmark_table_in_markdown(BENCHMARK_TABLE_START, "| t |").is_err()
+            && upsert_benchmark_table_in_markdown(
+                &format!("{BENCHMARK_TABLE_END}\n{BENCHMARK_TABLE_START}"),
+                "| t |",
+            )
+            .is_err(),
+        "marker error validation",
+    )?;
+    let doc = format!(
+        "# Title\nProse mentioning `{BENCHMARK_TABLE_START}` inline.\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\n## Roadmap\nKeep me.\n"
+    );
+    let updated = upsert_benchmark_table_in_markdown(&doc, "| A |\n| --- |")?;
+    check(
+        updated.starts_with(&format!(
+            "# Title\nProse mentioning `{BENCHMARK_TABLE_START}` inline.\n"
+        )) && updated.ends_with("\n## Roadmap\nKeep me.\n")
+            && updated.contains("| A |")
+            && !updated.contains("old"),
+        "surgical table replacement preserves prose",
+    )
+}
+
+/// Seeds a minimal valid benchmark filesystem in `vfs` for `run_benchmark_suite` tests.
+///
+/// # Arguments
+/// * `vfs` - Target [`InMemoryFs`].
+///
+/// # Errors
+/// Returns an [`OlangError`] if virtual writes fail.
+fn seed_benchmark_vfs(vfs: &InMemoryFs) -> OlangResult<()> {
+    for bin in ["/bin/ocamlopt.opt", "/bin/olang", "/bin/hyperfine"] {
+        vfs.write_bytes(Path::new(bin), b"BIN")?;
+    }
+    let md = format!("# Header\n{BENCHMARK_TABLE_START}\nold\n{BENCHMARK_TABLE_END}\n# Footer\n");
+    vfs.write_bytes(Path::new("/repo/BENCHMARKS.md"), md.as_bytes())?;
+    vfs.write_bytes(Path::new("/repo/suite/README"), b"ignore")?;
+    vfs.write_bytes(Path::new("/repo/suite/notes.txt"), b"ignore")?;
+    vfs.write_bytes(Path::new("/repo/suite/bench_01.ml"), b"let () = ()\n")?;
+    vfs.write_bytes(Path::new("/repo/suite/bench_02.ml"), b"let () = ()\n")?;
+
+    let hf_json = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}}]}"#;
+    for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
+        vfs.write_bytes(&Path::new("/work/bench_01_0000").join(exe), &[0_u8; 4096])?;
+    }
+    for jf in [
+        "compile_ocamlopt.json",
+        "compile_olang_o2.json",
+        "compile_olang_o3.json",
+        "run_ocamlopt.json",
+        "run_olang_o2.json",
+        "run_olang_o3.json",
+    ] {
+        vfs.write_bytes(&Path::new("/work/bench_01_0000").join(jf), hf_json)?;
+    }
+    Ok(())
+}
+
+/// Enqueues a complete successful sequence of subprocess responses for one benchmark workload.
+///
+/// # Arguments
+/// * `runner` - Target [`RecordedProcessRunner`].
+/// * `ref_out` - `ocamlopt_bin` stdout bytes.
+/// * `two_out` - `olang_o2_bin` stdout bytes.
+/// * `three_out` - `olang_o3_bin` stdout bytes.
+/// * `hf_steps` - Number of trailing `hyperfine` invocations to enqueue (`0..=6`).
+fn push_workload_responses(
+    runner: &RecordedProcessRunner,
+    ref_out: &[u8],
+    two_out: &[u8],
+    three_out: &[u8],
+    hf_steps: usize,
+) {
+    push_ok(runner, b"5.5.2\n");
+    push_ok(runner, b"");
+    push_ok(runner, ref_out);
+    push_ok(runner, b"");
+    push_ok(runner, two_out);
+    push_ok(runner, b"");
+    push_ok(runner, three_out);
+    for _ in 0..hf_steps {
+        push_ok(runner, b"");
+    }
+}
+
+/// Builds a baseline [`BenchmarkCliArgs`] targeting `/repo` and `/work` with optional filter `"01"`.
+///
+/// # Returns
+/// Configured [`BenchmarkCliArgs`].
+///
+/// # Errors
+/// Returns [`OlangError`] if `/work` validation fails.
+fn sample_bench_args() -> OlangResult<BenchmarkCliArgs> {
+    Ok(BenchmarkCliArgs {
+        suite_dir: PathBuf::from("/repo/suite"),
+        markdown_out: PathBuf::from("/repo/BENCHMARKS.md"),
+        work_dir: SandboxDirPath::new("/work")?,
+        warmup_runs: 1,
+        measured_runs: 2,
+        suite_filter: Some(String::from("01")),
+        olang_bin: None,
+        ocamlopt_bin: None,
+        hyperfine_bin: None,
+    })
+}
+
+/// Exercises all discovery, parity, subprocess, `hyperfine`, and I/O branches in `run_benchmark_suite`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn benchmark_execution_pipeline_covers_all_branches() -> OlangResult<()> {
+    let env = ToolDiscoveryEnv {
+        scratch_root: SandboxDirPath::new("/sb")?,
+        current_exe: PathBuf::from("/bin/olang-test"),
+        search_dirs: vec![PathBuf::from("/bin")],
+    };
+    let http = StubArchiveFetcher::new();
+    let base_args = sample_bench_args()?;
+    let cmd = OlangTestCommand::Benchmark(clone_val(&base_args));
+
+    // 1. Missing markdown & missing markers
+    let empty_fs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "missing markdown_out fails",
+    )?;
+    empty_fs.write_bytes(Path::new("/repo/BENCHMARKS.md"), b"no markers")?;
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "missing markers fails",
+    )?;
+
+    // 2. Missing binaries one by one
+    empty_fs.write_bytes(
+        Path::new("/repo/BENCHMARKS.md"),
+        format!("{BENCHMARK_TABLE_START}\n{BENCHMARK_TABLE_END}").as_bytes(),
+    )?;
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "missing ocamlopt.opt",
+    )?;
+    empty_fs.write_bytes(Path::new("/bin/ocamlopt.opt"), b"1")?;
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "missing olang",
+    )?;
+    empty_fs.write_bytes(Path::new("/bin/olang"), b"1")?;
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "missing hyperfine",
+    )?;
+
+    // 3. Version check failures: spawn err, non-zero exit (valid + invalid utf8 stderr), invalid utf8 stdout, 4.x
+    empty_fs.write_bytes(Path::new("/bin/hyperfine"), b"1")?;
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "ocamlopt -version spawn err",
+    )?;
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(1),
+        raw_stdout: Vec::new(),
+        raw_stderr: b"boom".to_vec(),
+        duration_ms: 1,
+    }));
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "ocamlopt -version exit 1",
+    )?;
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(1),
+        raw_stdout: Vec::new(),
+        raw_stderr: vec![0xFF_u8],
+        duration_ms: 1,
+    }));
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "non-zero exit invalid utf8 stderr",
+    )?;
+    push_ok(&runner, &[0xFF_u8]);
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "zero exit invalid utf8 stdout",
+    )?;
+    push_ok(&runner, b"4.14.2\n");
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "ocaml 4.x rejected",
+    )?;
+
+    // 4. Suite directory list error and empty matching workloads
+    push_ok(&runner, b"5.5.2\n");
+    check(
+        execute_olang_test(&cmd, &env, &empty_fs, &runner, &http).is_err(),
+        "missing suite_dir fails",
+    )?;
+    let vfs = InMemoryFs::new();
+    seed_benchmark_vfs(&vfs)?;
+    let mut unmatched_args = clone_val(&base_args);
+    unmatched_args.suite_filter = Some(String::from("nonexistent"));
+    push_ok(&runner, b"5.5.2\n");
+    check(
+        execute_olang_test(
+            &OlangTestCommand::Benchmark(unmatched_args),
+            &env,
+            &vfs,
+            &runner,
+            &http,
+        )
+        .is_err(),
+        "empty matched suite rejected",
+    )?;
+
+    exercise_benchmark_workload_faults(&env, &base_args, &http)?;
+    exercise_benchmark_success_and_readonly_write(&env, &base_args, &http)
+}
+
+/// Exercises per-workload staging, compile/probe, parity mismatch, and `hyperfine` step failures.
+///
+/// # Arguments
+/// * `env` - Shared [`ToolDiscoveryEnv`].
+/// * `base_args` - Baseline [`BenchmarkCliArgs`].
+/// * `http` - [`StubArchiveFetcher`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_benchmark_workload_faults(
+    env: &ToolDiscoveryEnv,
+    base_args: &BenchmarkCliArgs,
+    http: &StubArchiveFetcher,
+) -> OlangResult<()> {
+    let cmd = OlangTestCommand::Benchmark(clone_val(base_args));
+    let runner = RecordedProcessRunner::new();
+
+    // Faults on mkdir `/work/bench_01_0000`, read `/repo/suite/bench_01.ml`, write `/work/bench_01_0000/bench_01.ml`
+    for fault_path in [
+        "/work/bench_01_0000",
+        "/repo/suite/bench_01.ml",
+        "/work/bench_01_0000/bench_01.ml",
+    ] {
+        let ffs = InMemoryFs::new();
+        seed_benchmark_vfs(&ffs)?;
+        ffs.inject_io_failure(fault_path);
+        push_ok(&runner, b"5.5.2\n");
+        check(
+            execute_olang_test(&cmd, env, &ffs, &runner, http).is_err(),
+            "workload staging fs fault",
+        )?;
+    }
+
+    // Missing compiled binary `ocamlopt_bin`
+    let missing_bin_fs = InMemoryFs::new();
+    seed_benchmark_vfs(&missing_bin_fs)?;
+    missing_bin_fs.inject_io_failure("/work/bench_01_0000/ocamlopt_bin");
+    push_ok(&runner, b"5.5.2\n");
+    push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cmd, env, &missing_bin_fs, &runner, http).is_err(),
+        "missing compiled exe fails",
+    )?;
+
+    // Subprocess queue exhaustion at each step: ocamlopt compile/run, o2 compile, o3 compile, and 6 hyperfine runs
+    let vfs = InMemoryFs::new();
+    seed_benchmark_vfs(&vfs)?;
+    for ok_count in [1_usize, 2, 3, 5] {
+        for _ in 0..ok_count {
+            push_ok(&runner, b"5.5.2\n");
+        }
+        check(
+            execute_olang_test(&cmd, env, &vfs, &runner, http).is_err(),
+            "compile/probe subprocess failure",
+        )?;
+    }
+
+    // Stdout parity mismatches (`oc != o2` and `oc == o2 && oc != o3`)
+    push_workload_responses(&runner, b"42\n", b"99\n", b"42\n", 0);
+    check(
+        execute_olang_test(&cmd, env, &vfs, &runner, http).is_err(),
+        "oc != o2 parity mismatch",
+    )?;
+    push_workload_responses(&runner, b"42\n", b"42\n", b"99\n", 0);
+    check(
+        execute_olang_test(&cmd, env, &vfs, &runner, http).is_err(),
+        "oc != o3 parity mismatch",
+    )?;
+
+    // Failure at each of the 6 hyperfine JSON steps (`0..6`) + missing/corrupt hyperfine JSON
+    for hf_ok in 0..6_usize {
+        push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", hf_ok);
+        check(
+            execute_olang_test(&cmd, env, &vfs, &runner, http).is_err(),
+            "hyperfine step failure",
+        )?;
+    }
+    let bad_hf_fs = InMemoryFs::new();
+    seed_benchmark_vfs(&bad_hf_fs)?;
+    bad_hf_fs.inject_io_failure("/work/bench_01_0000/compile_ocamlopt.json");
+    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 1);
+    check(
+        execute_olang_test(&cmd, env, &bad_hf_fs, &runner, http).is_err(),
+        "missing hyperfine json file",
+    )?;
+    let corrupt_hf_fs = InMemoryFs::new();
+    seed_benchmark_vfs(&corrupt_hf_fs)?;
+    corrupt_hf_fs.write_bytes(
+        Path::new("/work/bench_01_0000/compile_ocamlopt.json"),
+        b"bad",
+    )?;
+    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 1);
+    check(
+        execute_olang_test(&cmd, env, &corrupt_hf_fs, &runner, http).is_err(),
+        "corrupt hyperfine json file",
+    )
+}
+
+/// Exercises a full green `run_benchmark_suite` run (with `filter: None` and `Some`) and read-only write failure.
+///
+/// # Arguments
+/// * `env` - Shared [`ToolDiscoveryEnv`].
+/// * `base_args` - Baseline [`BenchmarkCliArgs`].
+/// * `http` - [`StubArchiveFetcher`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_benchmark_success_and_readonly_write(
+    env: &ToolDiscoveryEnv,
+    base_args: &BenchmarkCliArgs,
+    http: &StubArchiveFetcher,
+) -> OlangResult<()> {
+    let vfs = InMemoryFs::new();
+    seed_benchmark_vfs(&vfs)?;
+    let _ = vfs.remove_dir_all(Path::new("/repo/suite/bench_02.ml"));
+    let mut no_filter_args = clone_val(base_args);
+    no_filter_args.suite_filter = None;
+
+    let vfs_single = InMemoryFs::new();
+    seed_benchmark_vfs(&vfs_single)?;
+    let runner = RecordedProcessRunner::new();
+    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 6);
+    let summary = execute_olang_test(
+        &OlangTestCommand::Benchmark(clone_val(base_args)),
+        env,
+        &vfs_single,
+        &runner,
+        http,
+    )?;
+    let updated_md = vfs_single.read_to_string(Path::new("/repo/BENCHMARKS.md"))?;
+    check(
+        summary.contains("1 workloads vs ocamlopt 5.5.2")
+            && updated_md.starts_with("# Header\n")
+            && updated_md.ends_with("\n# Footer\n")
+            && updated_md.contains("`01`"),
+        "full benchmark update success",
+    )?;
+
+    // Also cover `suite_filter = None` on a 1-file suite
+    let vfs_nofilter = InMemoryFs::new();
+    for bin in ["/bin/ocamlopt.opt", "/bin/olang", "/bin/hyperfine"] {
+        vfs_nofilter.write_bytes(Path::new(bin), b"BIN")?;
+    }
+    vfs_nofilter.write_bytes(
+        Path::new("/repo/BENCHMARKS.md"),
+        format!("# H\n{BENCHMARK_TABLE_START}\n{BENCHMARK_TABLE_END}\n").as_bytes(),
+    )?;
+    vfs_nofilter.write_bytes(Path::new("/repo/suite/bench_01.ml"), b"let () = ()\n")?;
+    let hf_json = br#"{"results":[{"median":0.010,"stddev":0.001,"memory_bytes":1048576}]}"#;
+    for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
+        vfs_nofilter.write_bytes(&Path::new("/work/bench_01_0000").join(exe), &[0_u8; 2048])?;
+    }
+    for jf in [
+        "compile_ocamlopt.json",
+        "compile_olang_o2.json",
+        "compile_olang_o3.json",
+        "run_ocamlopt.json",
+        "run_olang_o2.json",
+        "run_olang_o3.json",
+    ] {
+        vfs_nofilter.write_bytes(&Path::new("/work/bench_01_0000").join(jf), hf_json)?;
+    }
+    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 6);
+    check(
+        execute_olang_test(
+            &OlangTestCommand::Benchmark(no_filter_args),
+            env,
+            &vfs_nofilter,
+            &runner,
+            http,
+        )
+        .is_ok(),
+        "unfiltered benchmark suite success",
+    )?;
+    exercise_benchmark_readonly_write(&runner, hf_json, http)
+}
+
+/// Exercises the final `fs.write_bytes(&args.markdown_out, ...)` error branch on a `0o555` directory.
+///
+/// # Arguments
+/// * `runner` - [`RecordedProcessRunner`] fixture.
+/// * `hf_json` - Canned `hyperfine` JSON payload bytes.
+/// * `http` - [`StubArchiveFetcher`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_benchmark_readonly_write(
+    runner: &RecordedProcessRunner,
+    hf_json: &[u8],
+    http: &StubArchiveFetcher,
+) -> OlangResult<()> {
+    let std_fs = StdFs;
+    let tmp_ro = std::env::temp_dir().join(format!("olang_bench_ro_{}", std::process::id()));
+    let _ = std_fs.remove_dir_all(&tmp_ro);
+    std_fs.create_dir_all(&tmp_ro.join("suite"))?;
+    std_fs.create_dir_all(&tmp_ro.join("bin"))?;
+    std_fs.create_dir_all(&tmp_ro.join("md_dir"))?;
+    std_fs.create_dir_all(&tmp_ro.join("work").join("bench_01_0000"))?;
+    for bin in ["ocamlopt.opt", "olang", "hyperfine"] {
+        std_fs.write_bytes(&tmp_ro.join("bin").join(bin), b"BIN")?;
+    }
+    let ro_md = tmp_ro.join("md_dir").join("BENCHMARKS.md");
+    std_fs.write_bytes(
+        &ro_md,
+        format!("{BENCHMARK_TABLE_START}\n{BENCHMARK_TABLE_END}").as_bytes(),
+    )?;
+    std_fs.write_bytes(&tmp_ro.join("suite").join("bench_01.ml"), b"let () = ()\n")?;
+    for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
+        std_fs.write_bytes(&tmp_ro.join("work").join("bench_01_0000").join(exe), b"EXE")?;
+    }
+    for jf in [
+        "compile_ocamlopt.json",
+        "compile_olang_o2.json",
+        "compile_olang_o3.json",
+        "run_ocamlopt.json",
+        "run_olang_o2.json",
+        "run_olang_o3.json",
+    ] {
+        std_fs.write_bytes(&tmp_ro.join("work").join("bench_01_0000").join(jf), hf_json)?;
+    }
+    std::fs::set_permissions(
+        tmp_ro.join("md_dir"),
+        std::fs::Permissions::from_mode(0o555),
+    )
+    .map_err(|e| OlangError::io(tmp_ro.join("md_dir"), e))?;
+    let ro_env = ToolDiscoveryEnv {
+        scratch_root: SandboxDirPath::new(&tmp_ro)?,
+        current_exe: tmp_ro.join("bin").join("olang-test"),
+        search_dirs: vec![tmp_ro.join("bin")],
+    };
+    let unreadable_suite = tmp_ro.join("unreadable_suite");
+    std_fs.create_dir_all(&unreadable_suite)?;
+    std::fs::set_permissions(&unreadable_suite, std::fs::Permissions::from_mode(0o000))
+        .map_err(|e| OlangError::io(&unreadable_suite, e))?;
+    let missing_suite_args = BenchmarkCliArgs {
+        suite_dir: unreadable_suite.clone(),
+        markdown_out: ro_md.clone(),
+        work_dir: SandboxDirPath::new(tmp_ro.join("work_missing"))?,
+        warmup_runs: 0,
+        measured_runs: 1,
+        suite_filter: None,
+        olang_bin: None,
+        ocamlopt_bin: None,
+        hyperfine_bin: None,
+    };
+    let unreadable_res = execute_olang_test(
+        &OlangTestCommand::Benchmark(missing_suite_args),
+        &ro_env,
+        &std_fs,
+        runner,
+        http,
+    );
+    std::fs::set_permissions(&unreadable_suite, std::fs::Permissions::from_mode(0o755))
+        .map_err(|e| OlangError::io(&unreadable_suite, e))?;
+    check(
+        unreadable_res.is_err(),
+        "unreadable suite_dir list_files_recursive error",
+    )?;
+    let ro_args = BenchmarkCliArgs {
+        suite_dir: tmp_ro.join("suite"),
+        markdown_out: ro_md,
+        work_dir: SandboxDirPath::new(tmp_ro.join("work"))?,
+        warmup_runs: 0,
+        measured_runs: 1,
+        suite_filter: None,
+        olang_bin: None,
+        ocamlopt_bin: None,
+        hyperfine_bin: None,
+    };
+    push_workload_responses(runner, b"1\n", b"1\n", b"1\n", 6);
+    let ro_res = execute_olang_test(
+        &OlangTestCommand::Benchmark(ro_args),
+        &ro_env,
+        &std_fs,
+        runner,
+        http,
+    );
+    std::fs::set_permissions(
+        tmp_ro.join("md_dir"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .map_err(|e| OlangError::io(tmp_ro.join("md_dir"), e))?;
+    std_fs.remove_dir_all(&tmp_ro)?;
+    check(ro_res.is_err(), "readonly markdown_out write failure")
 }

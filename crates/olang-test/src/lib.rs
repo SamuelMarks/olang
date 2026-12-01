@@ -25,11 +25,14 @@ use olang_quality::{
 };
 use olang_types::{modes::ErrorCheckDriverMode, paths::SandboxDirPath};
 
+/// Replicable `olang` vs. `ocamlopt.opt` benchmark runner and surgical Markdown table updater.
+pub mod benchmark;
 /// Strongly typed CLI command definitions and parser.
 pub mod cli;
 /// Compiler bring-up readiness matrix scanner and Markdown/JSON renderer.
 pub mod matrix;
 
+use benchmark::run_benchmark_suite;
 use cli::{CorpusSubcommand, OlangTestCommand};
 use matrix::compute_readiness_matrix;
 
@@ -488,5 +491,6 @@ pub fn execute_olang_test(
             let report = compute_readiness_matrix(repo_root, fs)?;
             Ok(report.render(*format))
         }
+        OlangTestCommand::Benchmark(args) => run_benchmark_suite(args, env, fs, runner),
     }
 }

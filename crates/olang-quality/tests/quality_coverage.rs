@@ -78,16 +78,11 @@ fn workspace_root() -> OlangResult<&'static Path> {
 #[test]
 fn spdx_auditor_covers_all_branches_and_real_workspace() -> OlangResult<()> {
     check(
-        markdown_heading_slug("not a heading").is_none(),
-        "non-heading None",
-    )?;
-    check(
-        markdown_heading_slug("# -- Leading & Trailing --").as_deref() == Some("leading-trailing"),
-        "leading dash slug",
-    )?;
-    check(
-        markdown_heading_slug("### Deep & Shallow_Handlers --- ").as_deref()
-            == Some("deep-shallow-handlers"),
+        markdown_heading_slug("not a heading").is_none()
+            && markdown_heading_slug("# -- Leading & Trailing --").as_deref()
+                == Some("leading-trailing")
+            && markdown_heading_slug("### Deep & Shallow_Handlers --- ").as_deref()
+                == Some("deep-shallow-handlers"),
         "heading slug normalization",
     )?;
 
@@ -100,6 +95,7 @@ fn spdx_auditor_covers_all_branches_and_real_workspace() -> OlangResult<()> {
     mem.write_bytes(Path::new("/r/.DS_Store"), b"mac")?;
     mem.write_bytes(Path::new("/r/Cargo.lock"), b"version = 4")?;
     mem.write_bytes(Path::new("/r/tests/lit.site.cfg.py"), b"# generated")?;
+    mem.write_bytes(Path::new("/r/REPLY1.md"), b"scratch draft")?;
     mem.write_bytes(
         Path::new("/r/specs/01-lex.md"),
         br"<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->

@@ -9,6 +9,7 @@ use olang_types::{
     paths::{OcamlSourcePath, SandboxDirPath},
 };
 
+use crate::benchmark::BenchmarkCliArgs;
 use crate::matrix::MatrixOutputFormat;
 
 /// Corpus management action selected under `olang-test corpus <action>`.
@@ -139,6 +140,8 @@ pub enum OlangTestCommand {
         /// Requested output serialization format (`markdown` or `json`).
         format: MatrixOutputFormat,
     },
+    /// Executes the clean-room benchmark suite against `ocamlopt.opt` and updates `BENCHMARKS.md`.
+    Benchmark(BenchmarkCliArgs),
 }
 
 /// Consumes the next argument token as the value of `flag`.
@@ -697,6 +700,132 @@ fn parse_test_shield(rest: &[String], default_root: &Path) -> OlangResult<OlangT
     })
 }
 
+/// Parses a non-negative `u32` flag value for `benchmark`.
+///
+/// # Arguments
+/// * `flag` - Flag name (`"--warmup"` or `"--runs"`).
+/// * `raw` - Raw string token.
+///
+/// # Returns
+/// Parsed `u32` integer.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `raw` is not a valid `u32`.
+fn parse_benchmark_u32(flag: &str, raw: &str) -> OlangResult<u32> {
+    raw.parse::<u32>().map_err(|_| OlangError::CliUsage {
+        tool: "benchmark",
+        message: format!("invalid {flag} u32 '{raw}'"),
+    })
+}
+
+/// Parses `benchmark` CLI flags into [`OlangTestCommand::Benchmark`].
+///
+/// # Arguments
+/// * `rest` - CLI tokens following `benchmark`.
+/// * `default_root` - Default repository root path.
+///
+/// # Returns
+/// Validated [`OlangTestCommand::Benchmark`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unknown flags, missing flag values, invalid integers, or `--runs 0`.
+fn parse_benchmark(rest: &[String], default_root: &Path) -> OlangResult<OlangTestCommand> {
+    let mut suite_dir = default_root.join("benchmarks").join("suite");
+    let mut markdown_out = default_root.join("BENCHMARKS.md");
+    let mut work_dir_raw: Option<PathBuf> = None;
+    let mut warmup_runs: u32 = 2;
+    let mut measured_runs: u32 = 7;
+    let mut suite_filter: Option<String> = None;
+    let mut olang_bin: Option<PathBuf> = None;
+    let mut ocamlopt_bin: Option<PathBuf> = None;
+    let mut hyperfine_bin: Option<PathBuf> = None;
+    let mut iter = rest.iter();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--suite-dir" => {
+                suite_dir = PathBuf::from(take_flag_value("benchmark", "--suite-dir", &mut iter)?);
+            }
+            "--markdown-out" => {
+                markdown_out =
+                    PathBuf::from(take_flag_value("benchmark", "--markdown-out", &mut iter)?);
+            }
+            "--work-dir" => {
+                work_dir_raw = Some(PathBuf::from(take_flag_value(
+                    "benchmark",
+                    "--work-dir",
+                    &mut iter,
+                )?));
+            }
+            "--warmup" => {
+                warmup_runs = parse_benchmark_u32(
+                    "--warmup",
+                    take_flag_value("benchmark", "--warmup", &mut iter)?,
+                )?;
+            }
+            "--runs" => {
+                measured_runs = parse_benchmark_u32(
+                    "--runs",
+                    take_flag_value("benchmark", "--runs", &mut iter)?,
+                )?;
+            }
+            "--filter" => {
+                suite_filter =
+                    Some(take_flag_value("benchmark", "--filter", &mut iter)?.to_owned());
+            }
+            "--olang-bin" => {
+                olang_bin = Some(PathBuf::from(take_flag_value(
+                    "benchmark",
+                    "--olang-bin",
+                    &mut iter,
+                )?));
+            }
+            "--ocamlopt-bin" => {
+                ocamlopt_bin = Some(PathBuf::from(take_flag_value(
+                    "benchmark",
+                    "--ocamlopt-bin",
+                    &mut iter,
+                )?));
+            }
+            "--hyperfine-bin" => {
+                hyperfine_bin = Some(PathBuf::from(take_flag_value(
+                    "benchmark",
+                    "--hyperfine-bin",
+                    &mut iter,
+                )?));
+            }
+            other => {
+                return Err(OlangError::CliUsage {
+                    tool: "benchmark",
+                    message: format!("unexpected argument '{other}'"),
+                });
+            }
+        }
+    }
+
+    let work_dir = SandboxDirPath::new(
+        work_dir_raw.unwrap_or_else(|| default_root.join("target").join("benchmarks-work")),
+    )?;
+    if measured_runs == 0 {
+        return Err(OlangError::CliUsage {
+            tool: "benchmark",
+            message: String::from("--runs must be >= 1"),
+        });
+    }
+
+    Ok(OlangTestCommand::Benchmark(BenchmarkCliArgs {
+        suite_dir,
+        markdown_out,
+        work_dir,
+        warmup_runs,
+        measured_runs,
+        suite_filter,
+        olang_bin,
+        ocamlopt_bin,
+        hyperfine_bin,
+    }))
+}
+
 impl OlangTestCommand {
     /// Parses CLI arguments (excluding `argv[0]`) into a strongly typed [`OlangTestCommand`].
     ///
@@ -753,6 +882,7 @@ impl OlangTestCommand {
             "diff-oracle" => parse_diff_oracle(rest),
             "corpus" => parse_corpus(rest, default_repo_root),
             "fuzz-gen" => parse_fuzz_gen(rest),
+            "benchmark" => parse_benchmark(rest, default_repo_root),
             other => Err(OlangError::CliUsage {
                 tool: "olang-test",
                 message: format!("unknown subcommand '{other}'"),

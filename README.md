@@ -466,6 +466,7 @@ cargo run -p olang-fc1 -- -emit-llvm-dialect path/to/unit.ml
 | `coverage-audit` | `olang-test coverage-audit --summary-json <path>`<br>Verify `100.00%` (`10,000` bps) function, line, and branch coverage from `llvm-cov` JSON |
 | `doc-shield` | `olang-test doc-shield [--repo-root <dir>]`<br>Compute workspace documentation coverage and add/update the `% doc coverage` shield in `README.md` |
 | `test-shield` | `olang-test test-shield [--repo-root <dir>] [--summary-json <path>]`<br>Read `llvm-cov` JSON and add/update the `% test coverage` shield in `README.md` |
+| `benchmark` | `olang-test benchmark [--suite-dir <dir>] [--markdown-out <md>] [--warmup <u32>] [--runs <u32>] [--filter <str>]`<br>Verify behavioral parity against `ocamlopt.opt` `5.5.2`, run `hyperfine` benchmarks, and surgically update the comparison table in [`BENCHMARKS.md`](BENCHMARKS.md) |
 
 ---
 
