@@ -6,10 +6,10 @@ use std::path::Path;
 use olang_error::{OlangError, OlangResult};
 use olang_types::{
     compiler::{
-        AttrName, ClassExprId, ClassTypeId, DriverOutputKind, ExprId, ExternalTypeTag, LabelIdent,
-        LowerIdent, ModExprId, ModTypeId, OperatorIdent, OptPassPipeline, OptimizationLevel, PatId,
-        PolyVarName, SigItemId, SkolemId, StampId, StructItemId, SymbolId, TargetTriple,
-        TypeExprId, TypeLevel, TypeVarId, UpperIdent,
+        AttrName, ClassExprId, ClassTypeId, DriverOutputKind, ExprId, ExternalTypeTag,
+        GcRootLoweringMode, LabelIdent, LowerIdent, ModExprId, ModTypeId, OperatorIdent,
+        OptPassPipeline, OptimizationLevel, PatId, PolyVarName, SigItemId, SkolemId, StampId,
+        StructItemId, SymbolId, TargetTriple, TypeExprId, TypeLevel, TypeVarId, UpperIdent,
     },
     modes::{
         ConcurrencyOutputPolicy, DeterministicSeed, DiagnosticKind, ErrorCheckDriverMode,
@@ -212,6 +212,10 @@ fn spec_citations_and_sandbox_paths_cover_all_branches() -> OlangResult<()> {
 fn spans_and_coordinates_cover_all_branches() -> OlangResult<()> {
     check(LineNumber::new(0).is_err(), "line 0 rejected")?;
     let line2 = LineNumber::new(2)?;
+    check(
+        LineNumber::ONE.increment() == line2,
+        "LineNumber::increment",
+    )?;
     let line3 = line2.apply_relative_offset(1)?;
     let line1 = line2.apply_relative_offset(-1)?;
     check(
@@ -601,8 +605,6 @@ fn check_ord_hash<T: Clone + std::fmt::Debug + Eq + Ord + std::hash::Hash>(
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
 fn compiler_modes_pipelines_triples_and_arena_ids_cover_all_branches() -> OlangResult<()> {
-    use std::hash::{Hash as _, Hasher as _};
-
     for (flag, lvl) in [
         ("-O0", OptimizationLevel::O0),
         ("-O1", OptimizationLevel::O1),
@@ -651,10 +653,15 @@ fn compiler_modes_pipelines_triples_and_arena_ids_cover_all_branches() -> OlangR
     for (flag, pipe) in [
         ("--roundtrip", OptPassPipeline::RoundtripOnly),
         ("--hloml-canonicalize", OptPassPipeline::HlomlCanonicalize),
+        ("--hloml-sroa-refs", OptPassPipeline::HlomlSroaRefs),
         ("--hloml-opt", OptPassPipeline::HlomlOptimize),
         ("--convert-hloml-to-oml", OptPassPipeline::ConvertHlomlToOml),
         ("--oml-opt", OptPassPipeline::OmlOptimize),
         ("--convert-oml-to-llvm", OptPassPipeline::ConvertOmlToLlvm),
+        (
+            "--convert-oml-to-llvm-statepoints",
+            OptPassPipeline::ConvertOmlToLlvmStatepoints,
+        ),
         ("--O2", OptPassPipeline::FullO2Pipeline),
     ] {
         let parsed = OptPassPipeline::from_cli_flag(flag)?;
@@ -667,6 +674,30 @@ fn compiler_modes_pipelines_triples_and_arena_ids_cover_all_branches() -> OlangR
         OptPassPipeline::RoundtripOnly != OptPassPipeline::FullO2Pipeline
             && OptPassPipeline::from_cli_flag("--bad").is_err(),
         "OptPassPipeline ne and err",
+    )?;
+    Ok(())
+}
+
+/// Exercises `GcRootLoweringMode` and `TargetTriple` validation across all valid and invalid branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn compiler_gc_mode_and_target_triples_cover_all_branches() -> OlangResult<()> {
+    use std::hash::{Hash as _, Hasher as _};
+
+    let gc_def = GcRootLoweringMode::default();
+    let gc_fb = GcRootLoweringMode::ShadowStackFallback;
+    let mut gc_hasher = std::collections::hash_map::DefaultHasher::new();
+    gc_def.hash(&mut gc_hasher);
+    gc_fb.hash(&mut gc_hasher);
+    let _ = gc_hasher.finish();
+    check(
+        gc_def == GcRootLoweringMode::StatepointStackmaps
+            && gc_def == clone_val(&gc_def)
+            && gc_def != gc_fb
+            && !format!("{gc_def:?}{gc_fb:?}").is_empty(),
+        "GcRootLoweringMode traits",
     )?;
 
     let t_mac = TargetTriple::new("aarch64-apple-darwin")?;
@@ -804,5 +835,121 @@ fn compiler_ocaml55_identifiers_cover_all_branches() -> OlangResult<()> {
     for bad_at in ["", ".lead", "trail.", "bad-seg"] {
         check(AttrName::new(bad_at).is_err(), "bad AttrName")?;
     }
+    Ok(())
+}
+
+/// Verifies `Copy`, `Clone`, `Debug`, `PartialEq`, `Eq`, and `Hash` across a slice of domain enum variants.
+///
+/// # Arguments
+/// * `variants` - Slice of distinct `(variant, expected_attr)` pairs.
+/// * `to_attr` - `as_attr_str` projector.
+/// * `from_attr` - `from_attr_str` parser.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if any roundtrip, inequality, hash, or invalid-token check fails.
+fn check_attr_enum_domain<T: Copy + Clone + std::fmt::Debug + Eq + std::hash::Hash>(
+    variants: &[(T, &'static str)],
+    to_attr: fn(T) -> &'static str,
+    from_attr: fn(&str) -> Option<T>,
+) -> OlangResult<()> {
+    use std::hash::Hasher as _;
+    let mut seen = std::collections::HashSet::new();
+    for (idx, &(val, expected_str)) in variants.iter().enumerate() {
+        let copied = val;
+        let cloned = clone_val(&val);
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        val.hash(&mut hasher);
+        let _ = hasher.finish();
+        let _ = seen.insert(val);
+        check(
+            copied == val
+                && cloned == val
+                && to_attr(val) == expected_str
+                && from_attr(expected_str) == Some(val)
+                && !format!("{val:?}").is_empty(),
+            "attr enum variant roundtrip and traits",
+        )?;
+        for (other_idx, &(other_val, _)) in variants.iter().enumerate() {
+            if idx != other_idx {
+                check(val != other_val, "attr enum distinct variants ne")?;
+            }
+        }
+    }
+    check(
+        seen.len() == variants.len() && from_attr("unknown").is_none() && from_attr("").is_none(),
+        "attr enum set cardinality and unknown rejection",
+    )
+}
+
+/// Exercises all six optimization and representation domain enums in `olang-types`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn optimization_and_representation_domain_enums_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        AllocPlacement, ArrayStorageKind, BoundsCheckMode, EffectFusionKind, GcLeafStatus,
+        ScalarEqHint,
+    };
+
+    check_attr_enum_domain(
+        &[
+            (ArrayStorageKind::GenericValue, "generic_value"),
+            (ArrayStorageKind::UniformFloat64, "uniform_float64"),
+        ],
+        ArrayStorageKind::as_attr_str,
+        ArrayStorageKind::from_attr_str,
+    )?;
+
+    check_attr_enum_domain(
+        &[
+            (BoundsCheckMode::Checked, "checked"),
+            (BoundsCheckMode::ProvablyInBounds, "provably_in_bounds"),
+            (BoundsCheckMode::ExplicitUnsafe, "explicit_unsafe"),
+        ],
+        BoundsCheckMode::as_attr_str,
+        BoundsCheckMode::from_attr_str,
+    )?;
+
+    check_attr_enum_domain(
+        &[
+            (AllocPlacement::MinorHeap, "minor_heap"),
+            (AllocPlacement::StackFrame, "stack_frame"),
+        ],
+        AllocPlacement::as_attr_str,
+        AllocPlacement::from_attr_str,
+    )?;
+
+    check_attr_enum_domain(
+        &[
+            (EffectFusionKind::EffectFreeBody, "effect_free_body"),
+            (
+                EffectFusionKind::OneShotTailResumptive,
+                "one_shot_tail_resumptive",
+            ),
+            (EffectFusionKind::GeneralFiber, "general_fiber"),
+        ],
+        EffectFusionKind::as_attr_str,
+        EffectFusionKind::from_attr_str,
+    )?;
+
+    check_attr_enum_domain(
+        &[
+            (GcLeafStatus::GcLeaf, "gc_leaf"),
+            (GcLeafStatus::MayTriggerGc, "may_trigger_gc"),
+        ],
+        GcLeafStatus::as_attr_str,
+        GcLeafStatus::from_attr_str,
+    )?;
+
+    check_attr_enum_domain(
+        &[
+            (ScalarEqHint::GenericVal, "generic_val"),
+            (ScalarEqHint::ImmediateScalar, "immediate_scalar"),
+        ],
+        ScalarEqHint::as_attr_str,
+        ScalarEqHint::from_attr_str,
+    )?;
+
     Ok(())
 }

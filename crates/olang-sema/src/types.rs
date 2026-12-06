@@ -13,7 +13,8 @@ use olang_syntax::ast::{
     PrivateFlag, Variance, VirtualFlag,
 };
 use olang_types::compiler::{
-    ExternalTypeTag, LabelIdent, SkolemId, StampId, SymbolId, TypeLevel, TypeVarId, UpperIdent,
+    ArrayStorageKind, ExternalTypeTag, LabelIdent, ScalarEqHint, SkolemId, StampId, SymbolId,
+    TypeLevel, TypeVarId, UpperIdent,
 };
 
 /// Typed handle indexing a semantic [`Ty`] node inside [`TypeArena`].
@@ -783,6 +784,8 @@ pub mod builtin_stamps {
     pub const EITHER_T: StampId = StampId::new(37);
     /// `'a Dynarray.t` OCaml 5.3 dynamic array stamp.
     pub const DYNARRAY_T: StampId = StampId::new(38);
+    /// Flat unboxed `floatarray` (`Float.Array.t`) stamp.
+    pub const FLOATARRAY: StampId = StampId::new(39);
 }
 
 impl Default for TypeArena {
@@ -1344,6 +1347,181 @@ impl TypeArena {
             break;
         }
         Ok(id)
+    }
+
+    /// Peels unification links, GADT skolem equations, universal schemes, and manifest/type-alias
+    /// abbreviations without mutating [`TypeArena`], terminating safely on cyclic aliases.
+    ///
+    /// # Arguments
+    /// * `ty` - Starting [`TypeId`] to peel.
+    ///
+    /// # Returns
+    /// Canonical concrete or abstract [`TypeId`] after following all non-cyclic links and aliases.
+    #[must_use]
+    pub fn peel_aliases_and_links(&self, ty: TypeId) -> TypeId {
+        let mut cur = ty;
+        let mut visited = BTreeSet::new();
+        while visited.insert(cur) {
+            let Ok(node) = self.get(cur) else {
+                break;
+            };
+            match node {
+                Ty::Var(v) => {
+                    if let Ok(TypeVarState::Link(next)) = self.var_state(*v) {
+                        cur = next;
+                        continue;
+                    }
+                }
+                Ty::Skolem(sk) => {
+                    if let Some(&eq_ty) = self.skolem_eqs.get(&sk.id) {
+                        cur = eq_ty;
+                        continue;
+                    }
+                }
+                Ty::Poly(scheme) => {
+                    cur = scheme.body;
+                    continue;
+                }
+                Ty::Constr { stamp, args, .. } => {
+                    if let Some(next) = self.peel_constr_alias_step(*stamp, args) {
+                        cur = next;
+                        continue;
+                    }
+                }
+                Ty::Prim(_)
+                | Ty::Tuple(_)
+                | Ty::Arrow { .. }
+                | Ty::ModArrow { .. }
+                | Ty::PolyVariant(_)
+                | Ty::Object(_)
+                | Ty::Package { .. } => {}
+            }
+            break;
+        }
+        cur
+    }
+
+    /// Resolves one type-constructor abbreviation step (`Alias` or manifest `Abstract`) without mutating [`TypeArena`].
+    ///
+    /// # Arguments
+    /// * `stamp` - Applied type constructor [`StampId`].
+    /// * `args` - Applied type arguments.
+    ///
+    /// # Returns
+    /// `Some(next_ty)` when `stamp` expands to a non-allocating alias target, otherwise `None`.
+    fn peel_constr_alias_step(&self, stamp: StampId, args: &[TypeId]) -> Option<TypeId> {
+        let decl = self.type_decls.get(&stamp)?;
+        let target = match &decl.kind {
+            SemTypeKind::Alias(t) => Some(*t),
+            SemTypeKind::Abstract => decl.manifest,
+            SemTypeKind::Variant(_)
+            | SemTypeKind::Record(_)
+            | SemTypeKind::Open
+            | SemTypeKind::External(_) => None,
+        }?;
+        if args.is_empty() && decl.param_vars.is_empty() {
+            return Some(target);
+        }
+        if args.len() == decl.param_vars.len()
+            && let Ok(Ty::Var(pv)) = self.get(target)
+        {
+            let pos = decl.param_vars.iter().position(|v| v == pv)?;
+            return args.get(pos).copied();
+        }
+        None
+    }
+
+    /// Classifies whether `ty` statically guarantees flat unboxed `Double_array_tag = 254` storage.
+    ///
+    /// # Arguments
+    /// * `ty` - Candidate expression [`TypeId`].
+    ///
+    /// # Returns
+    /// [`ArrayStorageKind::UniformFloat64`] for `floatarray`, `Float.Array.t`, or `float array`,
+    /// otherwise [`ArrayStorageKind::GenericValue`].
+    #[must_use]
+    pub fn resolve_array_storage_kind(&self, ty: TypeId) -> ArrayStorageKind {
+        let peeled = self.peel_aliases_and_links(ty);
+        let Ok(Ty::Constr {
+            stamp,
+            display_name,
+            args,
+        }) = self.get(peeled)
+        else {
+            return ArrayStorageKind::GenericValue;
+        };
+        if *stamp == builtin_stamps::FLOATARRAY
+            || display_name == "floatarray"
+            || display_name == "Float.Array.t"
+        {
+            return ArrayStorageKind::UniformFloat64;
+        }
+        if *stamp == builtin_stamps::ARRAY
+            && let Some(&elem) = args.first()
+            && matches!(
+                self.get(self.peel_aliases_and_links(elem)),
+                Ok(Ty::Prim(PrimTy::Float))
+            )
+        {
+            return ArrayStorageKind::UniformFloat64;
+        }
+        ArrayStorageKind::GenericValue
+    }
+
+    /// Classifies whether `ty` admits single-instruction tagged-immediate structural equality (`icmp`).
+    ///
+    /// # Arguments
+    /// * `ty` - Candidate expression [`TypeId`].
+    ///
+    /// # Returns
+    /// [`ScalarEqHint::ImmediateScalar`] for `int`, `bool`, `char`, `unit`, and closed all-nullary
+    /// nominal variants; [`ScalarEqHint::GenericVal`] for all boxed, float, open, or polymorphic types.
+    #[must_use]
+    pub fn resolve_scalar_eq_hint(&self, ty: TypeId) -> ScalarEqHint {
+        let peeled = self.peel_aliases_and_links(ty);
+        let Ok(node) = self.get(peeled) else {
+            return ScalarEqHint::GenericVal;
+        };
+        match node {
+            Ty::Prim(PrimTy::Int | PrimTy::Bool | PrimTy::Char | PrimTy::Unit) => {
+                ScalarEqHint::ImmediateScalar
+            }
+            Ty::Prim(
+                PrimTy::Float
+                | PrimTy::Int32
+                | PrimTy::Int64
+                | PrimTy::Nativeint
+                | PrimTy::String
+                | PrimTy::Bytes
+                | PrimTy::Exn,
+            )
+            | Ty::Var(_)
+            | Ty::Tuple(_)
+            | Ty::Arrow { .. }
+            | Ty::ModArrow { .. }
+            | Ty::Skolem(_)
+            | Ty::Poly(_)
+            | Ty::PolyVariant(_)
+            | Ty::Object(_)
+            | Ty::Package { .. } => ScalarEqHint::GenericVal,
+            Ty::Constr { stamp, .. } => {
+                let Some(decl) = self.type_decls.get(stamp) else {
+                    return ScalarEqHint::GenericVal;
+                };
+                let SemTypeKind::Variant(ctors) = &decl.kind else {
+                    return ScalarEqHint::GenericVal;
+                };
+                if !ctors.is_empty()
+                    && ctors
+                        .iter()
+                        .all(|ctor| matches!(ctor.payload, CtorPayload::Nullary))
+                {
+                    ScalarEqHint::ImmediateScalar
+                } else {
+                    ScalarEqHint::GenericVal
+                }
+            }
+        }
     }
 
     /// Expands a parameterized type alias (`Ty::Constr` whose [`TypeDeclInfo`] has a `manifest`) one step.

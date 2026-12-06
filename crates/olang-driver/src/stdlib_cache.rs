@@ -6,33 +6,79 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use olang_codegen::{
-    CodegenArtifactKind, CodegenRequest, DebugInfoMode, LlvmTargetPort, SourceUnitMetadata,
-    compile_llvm_dialect_module,
+    CodegenArtifactKind, CodegenRequest, CrossModuleInlineMode, DebugInfoMode, ImportedOcmxTable,
+    InlinableHlomlSnippet, LlvmTargetPort, LtoMode, MlirDialectPurity, OCMX_MAGIC,
+    OcmxExportSymbol, OcmxSummary, SourceUnitMetadata, classify_hloml_fn_purity,
 };
 use olang_error::{OlangError, OlangResult};
-use olang_lower_hloml::lower_typed_module_to_spec;
+use olang_lower_hloml::lower_typed_module_with_ocmx;
 use olang_lower_oml::{
-    hloml_passes::optimize_hloml, hloml_to_oml::convert_hloml_to_oml, oml_passes::optimize_oml,
-    oml_to_llvm::convert_oml_to_llvm_text,
+    GcRootLoweringMode, hloml_passes::optimize_hloml, hloml_to_oml::convert_hloml_to_oml,
+    oml_passes::optimize_oml, oml_to_llvm::convert_oml_to_llvm_in_memory,
 };
-use olang_mlir::{MlirBackendPort, MlirEngine, Unregistered};
+use olang_mlir::{
+    PersistentMlirSession, VerifiedMlirText,
+    builder::{FunctionSpec, MlirModuleSpec, SymbolVisibility},
+    raw_mlir_module,
+};
 use olang_ports::{
-    fs::FsPort,
+    fs::{FileStatMetadata, FsPort},
     process::{CommandSpec, ProcessPort},
 };
-use olang_sema::{SemaConfig, check_implementation, check_interface, emit_verified_cmi};
+use olang_sema::{
+    SemaConfig, check_implementation, check_interface, cmi::OCMI_MAGIC, emit_verified_cmi,
+};
+use olang_syntax::{
+    ast::{ModExpr, ModPath, StructItem},
+    lexer::{TokenKind, tokenize},
+    parser::parse_implementation,
+};
 use olang_types::{
-    compiler::{OptimizationLevel, TargetTriple},
+    compiler::{OptimizationLevel, TargetTriple, UpperIdent},
     modes::TimeoutMillis,
-    paths::{MlirSourcePath, NonEmptyText},
+    paths::NonEmptyText,
     span::LineNumber,
 };
 
 use crate::{
     cli::CompanionLibrary,
-    dep_graph::{STDLIB_BUILD_ORDER, extract_free_module_refs_ml, unit_name_from_path},
-    startup::{LinkedUnitSpec, append_unit_export_wrappers_nested, collect_nested_slot_paths},
+    dep_graph::{
+        STDLIB_BUILD_ORDER, extract_free_module_refs_ml, extract_free_module_refs_mli,
+        unit_name_from_path,
+    },
+    startup::{
+        LinkedUnitSpec, append_unit_export_wrappers_in_memory, collect_nested_slot_paths,
+        stackmap_symbol_for_triple,
+    },
 };
+
+/// Preferred Cargo build profile when probing fallback `target/{release,debug}/libolang_rt.a` paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeBuildProfile {
+    /// Probe `target/debug/libolang_rt.a` ahead of `target/release/libolang_rt.a` (`-O0` / debug test harnesses).
+    DebugPreferred,
+    /// Probe `target/release/libolang_rt.a` ahead of `target/debug/libolang_rt.a` (`-O1` / `-O2` / `-O3`).
+    ReleasePreferred,
+}
+
+impl RuntimeBuildProfile {
+    /// Selects the preferred `libolang_rt.a` fallback order from [`OptimizationLevel`].
+    ///
+    /// # Arguments
+    /// * `opt_level` - Active compiler [`OptimizationLevel`].
+    ///
+    /// # Returns
+    /// [`Self::DebugPreferred`] for [`OptimizationLevel::O0`], or [`Self::ReleasePreferred`] for `O1`..`O3`.
+    #[must_use]
+    pub const fn from_opt_level(opt_level: OptimizationLevel) -> Self {
+        match opt_level {
+            OptimizationLevel::O0 => Self::DebugPreferred,
+            OptimizationLevel::O1 | OptimizationLevel::O2 | OptimizationLevel::O3 => {
+                Self::ReleasePreferred
+            }
+        }
+    }
+}
 
 /// Resolved filesystem paths to `stdlib/`, `<caml/*.h>`, `libolang_rt.a`, cache dir, `cc`, and `ar`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -64,6 +110,26 @@ impl DriverToolchainPaths {
     /// # Errors
     /// Returns [`OlangError::NativeLink`] if `stdlib/` or `libolang_rt.a` cannot be located.
     pub fn discover(exe_hint: Option<&Path>, fs: &dyn FsPort) -> OlangResult<Self> {
+        Self::discover_with_profile(exe_hint, RuntimeBuildProfile::DebugPreferred, fs)
+    }
+
+    /// Relocatably discovers `stdlib/` and `libolang_rt.a` honoring `profile` fallback order.
+    ///
+    /// # Arguments
+    /// * `exe_hint` - Optional path to the running `olang` binary (`std::env::current_exe()`).
+    /// * `profile` - [`RuntimeBuildProfile`] controlling `target/{release,debug}` fallback precedence.
+    /// * `fs` - [`FsPort`] used to probe candidate directories and archives.
+    ///
+    /// # Returns
+    /// Validated [`DriverToolchainPaths`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::NativeLink`] if `stdlib/` or `libolang_rt.a` cannot be located.
+    pub fn discover_with_profile(
+        exe_hint: Option<&Path>,
+        profile: RuntimeBuildProfile,
+        fs: &dyn FsPort,
+    ) -> OlangResult<Self> {
         let mut candidate_roots = Vec::new();
         if let Some(exe) = exe_hint {
             let mut cur = exe.parent();
@@ -104,13 +170,21 @@ impl DriverToolchainPaths {
             }));
         }
         rt_candidates.push(repo_root.join("lib").join("libolang_rt.a"));
-        rt_candidates.push(repo_root.join("target").join("debug").join("libolang_rt.a"));
-        rt_candidates.push(
-            repo_root
-                .join("target")
-                .join("release")
-                .join("libolang_rt.a"),
-        );
+        let debug_rt = repo_root.join("target").join("debug").join("libolang_rt.a");
+        let release_rt = repo_root
+            .join("target")
+            .join("release")
+            .join("libolang_rt.a");
+        match profile {
+            RuntimeBuildProfile::DebugPreferred => {
+                rt_candidates.push(debug_rt);
+                rt_candidates.push(release_rt);
+            }
+            RuntimeBuildProfile::ReleasePreferred => {
+                rt_candidates.push(release_rt);
+                rt_candidates.push(debug_rt);
+            }
+        }
 
         let libolang_rt_path = rt_candidates
             .into_iter()
@@ -151,62 +225,159 @@ pub struct PreparedStdlib {
     pub linked_units: Vec<LinkedUnitSpec>,
 }
 
-/// Compiles a single `.ml` implementation into native `.o` object bytes (with unit export wrappers).
+/// Complete compilation output for a single `.ml` implementation unit.
+pub struct CompiledMlUnit {
+    /// Startup initialization descriptor (`@<Unit>__init`).
+    pub unit_spec: LinkedUnitSpec,
+    /// Native object or `ThinLTO` bitcode `.o` bytes.
+    pub object_bytes: Vec<u8>,
+    /// Cross-module `.ocmx` optimization summary (`@<Unit>__<fn>` direct entries & snippets).
+    pub ocmx_summary: OcmxSummary,
+    /// Non-fatal semantic diagnostics emitted while checking the unit.
+    pub warnings: Vec<olang_sema::checker::SemaDiagnostic>,
+}
+
+/// Refreshes exported `.ocmx` purity classifications and `<= 24`-op inlineable snippets from
+/// the post-`optimize_hloml` [`MlirModuleSpec`].
+///
+/// # Arguments
+/// * `hloml_spec` - Optimized `hloml` [`MlirModuleSpec`] containing public `@<Unit>__<fn>` bodies.
+/// * `exports` - Mutable slice of [`OcmxExportSymbol`] descriptors emitted during `hloml` lowering.
+pub fn refresh_ocmx_exports_from_optimized_hloml(
+    hloml_spec: &MlirModuleSpec,
+    exports: &mut [OcmxExportSymbol],
+) {
+    let public_syms: BTreeSet<String> = hloml_spec
+        .functions
+        .iter()
+        .filter(|f| f.visibility == SymbolVisibility::Public)
+        .map(|f| f.sym_name.clone())
+        .collect();
+    let fn_by_sym: BTreeMap<&str, &FunctionSpec> = hloml_spec
+        .functions
+        .iter()
+        .map(|f| (f.sym_name.as_str(), f))
+        .collect();
+    for exp in exports {
+        if let Some(&fspec) = fn_by_sym.get(exp.direct_entry_symbol.as_str()) {
+            exp.purity = classify_hloml_fn_purity(fspec);
+            exp.inline_snippet = InlinableHlomlSnippet::try_from_module_fn(fspec, &public_syms);
+        }
+    }
+}
+
+/// Linkage role of a compiled `.ml` unit within the current driver invocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnitLinkRole {
+    /// Library or intermediate multi-unit module whose `.ocmx` and dynamic slot wrappers may be imported downstream.
+    LibraryOrIntermediate,
+    /// Final entry `.ml` unit of a linked executable with zero downstream OCaml importers.
+    ExecutableLeaf,
+}
+
+/// Compiles a single `.ml` implementation into native/`ThinLTO` `.o` bytes alongside its [`OcmxSummary`].
 ///
 /// # Arguments
 /// * `ml_path` - Source `.ml` path.
 /// * `source_text` - UTF-8 OCaml implementation text.
 /// * `sema_cfg` - [`SemaConfig`] supplying `-I` search directories and optional `.ocmi` output.
-/// * `opt_level` - [`OptimizationLevel`].
-/// * `debug_info` - [`DebugInfoMode`].
+/// * `codegen_modes` - `(opt_level, debug_info, lto_mode)` configuration tuple.
 /// * `triple` - Target [`TargetTriple`].
-/// * `ports` - `(fs, mlir_backend, llvm_target)` ports.
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
 ///
 /// # Returns
-/// Pair `(LinkedUnitSpec, object_bytes, warnings)`.
+/// [`CompiledMlUnit`] containing [`LinkedUnitSpec`], `.o` bytes, [`OcmxSummary`], and warnings.
 ///
 /// # Errors
-/// Returns [`OlangError`] on frontend, lowering, verification, or codegen failure.
-pub fn compile_ml_unit_to_object(
+/// Returns [`OlangError`] on frontend, `.ocmx` load, lowering, verification, or codegen failure.
+pub fn compile_ml_unit_with_ocmx(
     ml_path: &Path,
     source_text: &str,
     sema_cfg: &SemaConfig,
-    opt_level: OptimizationLevel,
-    debug_info: DebugInfoMode,
+    codegen_modes: (OptimizationLevel, DebugInfoMode, LtoMode),
     triple: &TargetTriple,
-    ports: (&dyn FsPort, &mut dyn MlirBackendPort, &dyn LlvmTargetPort),
-) -> OlangResult<(
-    LinkedUnitSpec,
-    Vec<u8>,
-    Vec<olang_sema::checker::SemaDiagnostic>,
-)> {
-    let (fs, mlir_backend, llvm_target) = ports;
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<CompiledMlUnit> {
+    compile_ml_unit_for_role(
+        ml_path,
+        source_text,
+        sema_cfg,
+        (
+            codegen_modes.0,
+            codegen_modes.1,
+            codegen_modes.2,
+            UnitLinkRole::LibraryOrIntermediate,
+        ),
+        triple,
+        ports,
+    )
+}
+
+/// Compiles a single `.ml` implementation under an explicit [`UnitLinkRole`].
+///
+/// # Arguments
+/// * `ml_path` - Source `.ml` path.
+/// * `source_text` - UTF-8 OCaml implementation text.
+/// * `sema_cfg` - [`SemaConfig`] supplying `-I` search directories and optional `.ocmi` output.
+/// * `codegen_modes` - `(opt_level, debug_info, lto_mode, role)` configuration tuple.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// [`CompiledMlUnit`] containing [`LinkedUnitSpec`], `.o` bytes, [`OcmxSummary`], and warnings.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, `.ocmx` load, lowering, verification, or codegen failure.
+pub fn compile_ml_unit_for_role(
+    ml_path: &Path,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    codegen_modes: (OptimizationLevel, DebugInfoMode, LtoMode, UnitLinkRole),
+    triple: &TargetTriple,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<CompiledMlUnit> {
+    let (opt_level, debug_info, lto_mode, role) = codegen_modes;
+    let (fs, mlir_session, llvm_target) = ports;
     let typed = check_implementation(ml_path, source_text, sema_cfg, Some(fs))?;
     if sema_cfg.emit_ocmi_output.is_some() {
         let _ = emit_verified_cmi(&typed, ml_path, sema_cfg, Some(fs))?;
     }
-    let raw_hloml = lower_typed_module_to_spec(&typed)?;
+    let imported = ImportedOcmxTable::load_from_include_dirs(
+        &sema_cfg.include_dirs,
+        fs,
+        Some(triple),
+        CrossModuleInlineMode::from_opt_level(opt_level),
+    )?;
+    let (raw_hloml, mut ocmx_exports) = lower_typed_module_with_ocmx(&typed, &imported)?;
+    if role == UnitLinkRole::ExecutableLeaf {
+        ocmx_exports.clear();
+    }
     let hloml_spec = if opt_level == OptimizationLevel::O0 {
         raw_hloml
     } else {
         optimize_hloml(&raw_hloml)
     };
+    if role == UnitLinkRole::LibraryOrIntermediate {
+        refresh_ocmx_exports_from_optimized_hloml(&hloml_spec, &mut ocmx_exports);
+    }
     let raw_oml = convert_hloml_to_oml(&hloml_spec)?;
     let oml_spec = if opt_level == OptimizationLevel::O0 {
         raw_oml
     } else {
         optimize_oml(&raw_oml)
     };
-    let (raw_llvm_mlir, _) = convert_oml_to_llvm_text(&typed.unit_name, &oml_spec);
+    let gc_mode = GcRootLoweringMode::StatepointStackmaps;
+    let base_mod =
+        convert_oml_to_llvm_in_memory(&typed.unit_name, &oml_spec, gc_mode, mlir_session)?;
     let slot_paths = collect_nested_slot_paths(&typed.sig_body, &typed.arena);
-    let wrapped_llvm_mlir =
-        append_unit_export_wrappers_nested(&raw_llvm_mlir, &typed.unit_name, &slot_paths);
-
-    let verified_llvm = {
-        let engine = MlirEngine::<Unregistered>::new(mlir_backend).register_olang_dialects()?;
-        let label = MlirSourcePath::new(format!("{}.mlir", typed.unit_name))?;
-        engine.parse_and_verify_module(&label, &wrapped_llvm_mlir)?
-    };
+    let wrapped_mod = append_unit_export_wrappers_in_memory(
+        mlir_session,
+        base_mod,
+        &typed.unit_name,
+        &slot_paths,
+        gc_mode,
+        stackmap_symbol_for_triple(triple),
+    )?;
 
     let src_name = ml_path
         .file_name()
@@ -226,35 +397,529 @@ pub fn compile_ml_unit_to_object(
         CodegenArtifactKind::NativeObject,
         meta,
     )
-    .with_debug_info(debug_info);
-    let out = compile_llvm_dialect_module(llvm_target, &verified_llvm, &req)?;
-    let spec = LinkedUnitSpec::from_unit_name(&typed.unit_name);
-    Ok((spec, out.as_bytes().to_vec(), typed.warnings))
+    .with_debug_info(debug_info)
+    .with_lto_mode(lto_mode);
+    let mock_fallback = VerifiedMlirText::new(String::new());
+    let out = llvm_target.compile_in_memory_mlir_module(
+        raw_mlir_module(&wrapped_mod),
+        MlirDialectPurity::PureLlvmDialect,
+        Some(&mock_fallback),
+        &req,
+    )?;
+    let ocmx_summary = OcmxSummary {
+        unit_name: UpperIdent::new(typed.unit_name.clone())?,
+        target_triple: triple.clone(),
+        opt_level,
+        exported_symbols: ocmx_exports,
+        constant_closures: Vec::new(),
+        inlineable_functions: Vec::new(),
+    };
+    Ok(CompiledMlUnit {
+        unit_spec: LinkedUnitSpec::from_unit_name(&typed.unit_name),
+        object_bytes: out.as_bytes().to_vec(),
+        ocmx_summary,
+        warnings: typed.warnings,
+    })
 }
 
-/// Resolves the transitive closure of `stdlib` unit stems required by `seed_refs` and `companions`.
+/// Compiles a single `.ml` implementation into native `.o` object bytes (with unit export wrappers).
+///
+/// # Arguments
+/// * `ml_path` - Source `.ml` path.
+/// * `source_text` - UTF-8 OCaml implementation text.
+/// * `sema_cfg` - [`SemaConfig`] supplying `-I` search directories and optional `.ocmi` output.
+/// * `opt_level` - [`OptimizationLevel`].
+/// * `debug_info` - [`DebugInfoMode`].
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// Pair `(LinkedUnitSpec, object_bytes, warnings)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, lowering, verification, or codegen failure.
+pub fn compile_ml_unit_to_object(
+    ml_path: &Path,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    opt_level: OptimizationLevel,
+    debug_info: DebugInfoMode,
+    triple: &TargetTriple,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<(
+    LinkedUnitSpec,
+    Vec<u8>,
+    Vec<olang_sema::checker::SemaDiagnostic>,
+)> {
+    let compiled = compile_ml_unit_with_ocmx(
+        ml_path,
+        source_text,
+        sema_cfg,
+        (opt_level, debug_info, LtoMode::Disabled),
+        triple,
+        ports,
+    )?;
+    Ok((compiled.unit_spec, compiled.object_bytes, compiled.warnings))
+}
+
+/// 4-byte binary magic prefix (`"OLSI"`) for `stdlib-stat-index.bin`.
+const STDLIB_STAT_INDEX_MAGIC: [u8; 4] = *b"OLSI";
+
+/// Salted binary wire format version (`v17`) for `stdlib-stat-index.bin`.
+///
+/// Mixes `CARGO_PKG_VERSION`, [`OCMI_MAGIC`], and [`OCMX_MAGIC`] so compiler or format upgrades
+/// deterministically invalidate stale cached `stdlib` artifacts.
+pub const STDLIB_STAT_INDEX_VERSION: u32 = {
+    let mut hash: u32 = 0x811c_9dc5_u32 ^ 17_u32;
+    let mut pkg = env!("CARGO_PKG_VERSION").as_bytes();
+    while let Some((&b, rest)) = pkg.split_first() {
+        hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
+        pkg = rest;
+    }
+    let mut cmi = OCMI_MAGIC.as_slice();
+    while let Some((&b, rest)) = cmi.split_first() {
+        hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
+        cmi = rest;
+    }
+    let mut ocmx = OCMX_MAGIC.as_slice();
+    while let Some((&b, rest)) = ocmx.split_first() {
+        hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
+        ocmx = rest;
+    }
+    hash
+};
+
+/// Filename of the metadata-indexed `stdlib` tree manifest inside `cache_root_dir`.
+pub const STDLIB_STAT_INDEX_FILENAME: &str = "stdlib-stat-index.bin";
+
+/// Readiness stamp written inside `cmi_dir` once all required `.ocmi` and `.ocmx` artifacts are staged.
+pub const STDLIB_READY_STAMP_FILENAME: &str = "cmi-ocmx-ready.stamp";
+
+/// Outcome of validating `stdlib-stat-index.bin` against filesystem `stat` metadata.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatCacheOutcome {
+    /// Cached `stdlib-stat-index.bin` matched all `stdlib/*.{mli,ml}` `stat` entries with zero source reads.
+    WarmHit,
+    /// Manifest was missing, stale, or corrupted and was rebuilt from `stdlib/*.{mli,ml}` sources.
+    ColdRebuild,
+}
+
+/// Decoded `stdlib-stat-index.bin` manifest mapping `(rel_path, stat)` -> `(tree_digest, stem_deps)`.
+struct DecodedStdlibStatIndex {
+    /// Cached 64-bit FNV-1a content digest of all `stdlib/*.{mli,ml}` files.
+    tree_digest: u64,
+    /// Ordered `(rel_filename, FileStatMetadata)` entries recorded when `tree_digest` was computed.
+    file_stats: Vec<(String, FileStatMetadata)>,
+    /// Cached runtime dependency lists keyed by `stdlib` stem.
+    deps_by_stem: BTreeMap<String, Vec<String>>,
+}
+
+/// Appends a length-prefixed UTF-8 string (`u32` little-endian length + bytes) into `buf`.
+///
+/// # Arguments
+/// * `buf` - Output byte buffer.
+/// * `s` - UTF-8 string to append.
+fn push_lp_str(buf: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len()).unwrap_or(0);
+    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+/// Reads a `u32` little-endian integer advancing `raw`.
+///
+/// # Arguments
+/// * `raw` - Mutable slice cursor.
+///
+/// # Returns
+/// Decoded `u32`, or `None` on EOF.
+fn read_u32_le(raw: &mut &[u8]) -> Option<u32> {
+    let (&arr, rest) = raw.split_first_chunk::<4>()?;
+    *raw = rest;
+    Some(u32::from_le_bytes(arr))
+}
+
+/// Reads a `u64` little-endian integer advancing `raw`.
+///
+/// # Arguments
+/// * `raw` - Mutable slice cursor.
+///
+/// # Returns
+/// Decoded `u64`, or `None` on EOF.
+fn read_u64_le(raw: &mut &[u8]) -> Option<u64> {
+    let (&arr, rest) = raw.split_first_chunk::<8>()?;
+    *raw = rest;
+    Some(u64::from_le_bytes(arr))
+}
+
+/// Reads a length-prefixed UTF-8 string advancing `raw`.
+///
+/// # Arguments
+/// * `raw` - Mutable slice cursor.
+///
+/// # Returns
+/// Decoded `String`, or `None` on EOF or invalid UTF-8.
+fn read_lp_str(raw: &mut &[u8]) -> Option<String> {
+    let len = usize::try_from(read_u32_le(raw)?).unwrap_or(usize::MAX);
+    let (bytes, rest) = raw.split_at_checked(len)?;
+    let text = std::str::from_utf8(bytes).ok()?.to_owned();
+    *raw = rest;
+    Some(text)
+}
+
+/// Serializes `(tree_digest, file_stats, deps_by_stem)` into `stdlib-stat-index.bin` bytes.
+///
+/// # Arguments
+/// * `tree_digest` - Computed 64-bit FNV-1a digest.
+/// * `file_stats` - Ordered `(rel_filename, FileStatMetadata)` slice.
+/// * `deps_by_stem` - Map of `stem -> free_module_refs`.
+///
+/// # Returns
+/// Serialized manifest byte vector.
+fn encode_stdlib_stat_index(
+    tree_digest: u64,
+    file_stats: &[(String, FileStatMetadata)],
+    deps_by_stem: &BTreeMap<String, Vec<String>>,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2048);
+    out.extend_from_slice(&STDLIB_STAT_INDEX_MAGIC);
+    out.extend_from_slice(&STDLIB_STAT_INDEX_VERSION.to_le_bytes());
+    out.extend_from_slice(&tree_digest.to_le_bytes());
+    let fcount = u32::try_from(file_stats.len()).unwrap_or(0);
+    out.extend_from_slice(&fcount.to_le_bytes());
+    for (rel, st) in file_stats {
+        push_lp_str(&mut out, rel);
+        out.extend_from_slice(&st.byte_len.to_le_bytes());
+        out.extend_from_slice(&st.mtime_secs.to_le_bytes());
+        out.extend_from_slice(&st.mtime_nanos.to_le_bytes());
+    }
+    let dcount = u32::try_from(deps_by_stem.len()).unwrap_or(0);
+    out.extend_from_slice(&dcount.to_le_bytes());
+    for (stem, refs) in deps_by_stem {
+        push_lp_str(&mut out, stem);
+        let rcount = u32::try_from(refs.len()).unwrap_or(0);
+        out.extend_from_slice(&rcount.to_le_bytes());
+        for r in refs {
+            push_lp_str(&mut out, r);
+        }
+    }
+    out
+}
+
+/// Decodes `stdlib-stat-index.bin` bytes, returning `None` on magic/version mismatch, truncation, or trailing bytes.
+///
+/// # Arguments
+/// * `raw` - Raw manifest byte slice.
+///
+/// # Returns
+/// `Some(DecodedStdlibStatIndex)` when valid and trailing-byte-clean, else `None`.
+fn decode_stdlib_stat_index(mut raw: &[u8]) -> Option<DecodedStdlibStatIndex> {
+    let (&magic, rest) = raw.split_first_chunk::<4>()?;
+    if magic != STDLIB_STAT_INDEX_MAGIC {
+        return None;
+    }
+    raw = rest;
+    if read_u32_le(&mut raw)? != STDLIB_STAT_INDEX_VERSION {
+        return None;
+    }
+    let tree_digest = read_u64_le(&mut raw)?;
+    let fcount = usize::try_from(read_u32_le(&mut raw)?).unwrap_or(0);
+    let mut file_stats = Vec::with_capacity(fcount.min(256));
+    for _ in 0..fcount {
+        let rel = read_lp_str(&mut raw)?;
+        let byte_len = read_u64_le(&mut raw)?;
+        let mtime_secs = read_u64_le(&mut raw)?.cast_signed();
+        let mtime_nanos = read_u32_le(&mut raw)?;
+        file_stats.push((
+            rel,
+            FileStatMetadata {
+                byte_len,
+                mtime_secs,
+                mtime_nanos,
+            },
+        ));
+    }
+    let dcount = usize::try_from(read_u32_le(&mut raw)?).unwrap_or(0);
+    let mut deps_by_stem = BTreeMap::new();
+    for _ in 0..dcount {
+        let stem = read_lp_str(&mut raw)?;
+        let rcount = usize::try_from(read_u32_le(&mut raw)?).unwrap_or(0);
+        let mut refs = Vec::with_capacity(rcount.min(128));
+        for _ in 0..rcount {
+            refs.push(read_lp_str(&mut raw)?);
+        }
+        deps_by_stem.insert(stem, refs);
+    }
+    raw.is_empty().then_some(DecodedStdlibStatIndex {
+        tree_digest,
+        file_stats,
+        deps_by_stem,
+    })
+}
+
+/// Collects current `(rel_filename, FileStatMetadata)` entries across `STDLIB_BUILD_ORDER`.
 ///
 /// # Arguments
 /// * `stdlib_dir` - `stdlib/` source directory.
-/// * `seed_refs` - External module names referenced by user units.
-/// * `companions` - Explicitly linked [`CompanionLibrary`] archives.
 /// * `fs` - [`FsPort`] implementation.
 ///
 /// # Returns
-/// Ordered vector of `stdlib/` stems following [`STDLIB_BUILD_ORDER`].
+/// Ordered `(rel_filename, FileStatMetadata)` vector for all present `stdlib/*.{mli,ml}` files.
+fn stat_stdlib_tree(stdlib_dir: &Path, fs: &dyn FsPort) -> Vec<(String, FileStatMetadata)> {
+    let mut stats = Vec::with_capacity(STDLIB_BUILD_ORDER.len().saturating_mul(2));
+    for &stem in &STDLIB_BUILD_ORDER {
+        for ext in ["mli", "ml"] {
+            let rel = format!("{stem}.{ext}");
+            if let Ok(meta) = fs.file_stat(&stdlib_dir.join(&rel)) {
+                stats.push((rel, meta));
+            }
+        }
+    }
+    stats
+}
+
+/// Scans `source` tokens for `Stdlib.<Upper>` qualified companion references, inserting `"Stdlib.<M>"` into `refs`.
+///
+/// # Arguments
+/// * `path` - `.ml` or `.mli` file path.
+/// * `source` - UTF-8 OCaml source text.
+/// * `refs` - Mutable external module reference set.
 ///
 /// # Errors
-/// Returns [`OlangError`] if a present `stdlib/*.ml` file fails dependency scanning.
-fn compute_required_stdlib_stems(
+/// Returns [`OlangError`] on lexical errors.
+fn append_qualified_stdlib_token_refs(
+    path: &Path,
+    source: &str,
+    refs: &mut BTreeSet<String>,
+) -> OlangResult<()> {
+    let (tokens, _) = tokenize(path, source)?;
+    for (idx, cur) in tokens.iter().enumerate() {
+        if let TokenKind::Upper(u0) = &cur.kind
+            && u0.as_str() == "Stdlib"
+            && matches!(
+                tokens.get(idx.saturating_add(1)).map(|t| &t.kind),
+                Some(TokenKind::Dot)
+            )
+            && let Some(TokenKind::Upper(u1)) = tokens.get(idx.saturating_add(2)).map(|t| &t.kind)
+        {
+            refs.insert(format!("Stdlib.{}", u1.as_str()));
+        }
+    }
+    Ok(())
+}
+
+/// Extracts free uppercase module references plus `Stdlib.<Module>` qualified companion references
+/// from an OCaml `.ml` implementation unit.
+///
+/// # Arguments
+/// * `path` - `.ml` file path.
+/// * `source` - UTF-8 OCaml implementation text.
+///
+/// # Returns
+/// Sorted set of referenced module names (`"Hashtbl"`, `"Stdlib.Hashtbl"`, etc.).
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+pub fn extract_unit_stdlib_refs_ml(path: &Path, source: &str) -> OlangResult<BTreeSet<String>> {
+    let mut refs = extract_free_module_refs_ml(path, source)?;
+    append_qualified_stdlib_token_refs(path, source, &mut refs)?;
+    Ok(refs)
+}
+
+/// Extracts free uppercase module references plus `Stdlib.<Module>` qualified companion references
+/// from an OCaml `.mli` interface unit.
+///
+/// # Arguments
+/// * `path` - `.mli` file path.
+/// * `source` - UTF-8 OCaml interface text.
+///
+/// # Returns
+/// Sorted set of referenced module names (`"Hashtbl"`, `"Stdlib.Hashtbl"`, etc.).
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+pub fn extract_unit_stdlib_refs_mli(path: &Path, source: &str) -> OlangResult<BTreeSet<String>> {
+    let mut refs = extract_free_module_refs_mli(path, source)?;
+    append_qualified_stdlib_token_refs(path, source, &mut refs)?;
+    Ok(refs)
+}
+
+/// Blanks out top-level zero-side-effect companion module aliases (`module M = M` and `module M : S = M`)
+/// inside `stdlib.ml` so only runtime-initializer dependencies remain.
+///
+/// # Arguments
+/// * `ml_path` - Path to `stdlib.ml`.
+/// * `ml_src` - UTF-8 contents of `stdlib.ml`.
+///
+/// # Returns
+/// Space-masked UTF-8 source preserving all value/initializer items and line offsets.
+///
+/// # Errors
+/// Returns [`OlangError`] on syntax or UTF-8 validation failure.
+fn mask_stdlib_companion_aliases(ml_path: &Path, ml_src: &str) -> OlangResult<String> {
+    let unit = parse_implementation(ml_path, ml_src)?;
+    let mut alias_spans = Vec::new();
+    for &item_id in &unit.items {
+        let node = unit.arena.get(item_id)?;
+        if let StructItem::Module(mb) = &node.kind {
+            let mut expr_id = mb.expr;
+            while let ModExpr::Constraint { expr, .. } = &unit.arena.get(expr_id)?.kind {
+                expr_id = *expr;
+            }
+            if let Some(bound_name) = &mb.name
+                && let ModExpr::Path(ModPath::Ident(target)) = &unit.arena.get(expr_id)?.kind
+                && bound_name.as_str() == target.as_str()
+            {
+                alias_spans.push((node.span.start().get(), node.span.end().get()));
+            }
+        }
+    }
+    let mut masked = String::with_capacity(ml_src.len());
+    for (byte_idx, ch) in ml_src.char_indices() {
+        if alias_spans
+            .iter()
+            .any(|&(start, end)| byte_idx >= start && byte_idx < end)
+        {
+            masked.push(' ');
+        } else {
+            masked.push(ch);
+        }
+    }
+    Ok(masked)
+}
+
+/// Extracts runtime link dependencies for a single `stdlib` unit stem, pruning pure `module M = M`
+/// namespace aliases from `stdlib.ml`.
+///
+/// # Arguments
+/// * `stem` - Lowercase `stdlib` stem (`"stdlib"`, `"hashtbl"`, etc.).
+/// * `ml_path` - Path to `<stem>.ml`.
+/// * `ml_src` - UTF-8 source text of `<stem>.ml`.
+///
+/// # Returns
+/// Sorted set of runtime dependency module names.
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+fn extract_stdlib_stem_runtime_deps_ml(
+    stem: &str,
+    ml_path: &Path,
+    ml_src: &str,
+) -> OlangResult<BTreeSet<String>> {
+    if stem == "stdlib" {
+        let masked_src = mask_stdlib_companion_aliases(ml_path, ml_src)?;
+        extract_unit_stdlib_refs_ml(ml_path, &masked_src)
+    } else {
+        extract_unit_stdlib_refs_ml(ml_path, ml_src)
+    }
+}
+
+/// Resolves `(stdlib_tree_digest, deps_by_stem, StatCacheOutcome)` via `stdlib-stat-index.bin`
+/// metadata validation, avoiding all `stdlib/*.{mli,ml}` reads on [`StatCacheOutcome::WarmHit`].
+///
+/// # Arguments
+/// * `stdlib_dir` - `stdlib/` source directory.
+/// * `cache_root_dir` - Persistent `olang-stdlib-cache` directory.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Triple `(tree_digest, deps_by_stem, outcome)`.
+///
+/// # Errors
+/// Returns [`OlangError`] if reading or scanning a present `stdlib/*.ml` file fails during rebuild.
+pub fn resolve_stdlib_stat_index_with_outcome(
     stdlib_dir: &Path,
+    cache_root_dir: &Path,
+    fs: &dyn FsPort,
+) -> OlangResult<(u64, BTreeMap<String, Vec<String>>, StatCacheOutcome)> {
+    let current_stats = stat_stdlib_tree(stdlib_dir, fs);
+    let manifest_path = cache_root_dir.join(STDLIB_STAT_INDEX_FILENAME);
+    if let Ok(raw) = fs.read_bytes(&manifest_path)
+        && let Some(decoded) = decode_stdlib_stat_index(&raw)
+        && decoded.file_stats.len() == current_stats.len()
+        && decoded.file_stats == current_stats
+    {
+        return Ok((
+            decoded.tree_digest,
+            decoded.deps_by_stem,
+            StatCacheOutcome::WarmHit,
+        ));
+    }
+
+    let tree_digest = compute_stdlib_tree_digest(stdlib_dir, fs);
+    let mut deps_by_stem = BTreeMap::new();
+    for &stem in &STDLIB_BUILD_ORDER {
+        let ml_path = stdlib_dir.join(format!("{stem}.ml"));
+        if fs.exists(&ml_path) {
+            let ml_src = fs.read_to_string(&ml_path)?;
+            let refs = extract_stdlib_stem_runtime_deps_ml(stem, &ml_path, &ml_src)?;
+            deps_by_stem.insert(stem.to_owned(), refs.into_iter().collect());
+        }
+    }
+    let _ = fs.create_dir_all(cache_root_dir);
+    let encoded = encode_stdlib_stat_index(tree_digest, &current_stats, &deps_by_stem);
+    let _ = fs.write_bytes(&manifest_path, &encoded);
+    Ok((tree_digest, deps_by_stem, StatCacheOutcome::ColdRebuild))
+}
+
+/// Resolves `(stdlib_tree_digest, deps_by_stem)` via `stdlib-stat-index.bin` metadata validation.
+///
+/// Falls back to full FNV-1a content hashing and AST dependency scanning on cold or invalidated runs.
+///
+/// # Arguments
+/// * `stdlib_dir` - `stdlib/` source directory.
+/// * `cache_root_dir` - Persistent `olang-stdlib-cache` directory.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Pair `(tree_digest, deps_by_stem)`.
+///
+/// # Errors
+/// Returns [`OlangError`] if reading or scanning a present `stdlib/*.ml` file fails during rebuild.
+pub fn resolve_stdlib_stat_index(
+    stdlib_dir: &Path,
+    cache_root_dir: &Path,
+    fs: &dyn FsPort,
+) -> OlangResult<(u64, BTreeMap<String, Vec<String>>)> {
+    let (digest, deps, _outcome) =
+        resolve_stdlib_stat_index_with_outcome(stdlib_dir, cache_root_dir, fs)?;
+    Ok((digest, deps))
+}
+
+/// Normalizes an external module reference (`"Hashtbl"`, `"Stdlib.Hashtbl"`, or `"Stdlib.Hashtbl.Make"`)
+/// to its top-level `stdlib` companion unit name (`"Hashtbl"`).
+///
+/// # Arguments
+/// * `raw_ref` - Unqualified or `Stdlib.`-prefixed module path string.
+///
+/// # Returns
+/// Canonical unit identifier candidate.
+fn normalize_stdlib_unit_ref(raw_ref: &str) -> &str {
+    let stripped = raw_ref.strip_prefix("Stdlib.").unwrap_or(raw_ref);
+    match stripped.split_once('.') {
+        Some((head, _)) => head,
+        None => stripped,
+    }
+}
+
+/// Resolves the minimal transitive closure of `stdlib` unit stems required by `seed_refs` and `companions`.
+///
+/// # Arguments
+/// * `seed_refs` - External module names (`"Hashtbl"`, `"Stdlib.Hashtbl"`, etc.) referenced by user units.
+/// * `companions` - Explicitly linked [`CompanionLibrary`] archives.
+/// * `deps_by_stem` - Pre-indexed `stem -> runtime_module_refs` map from [`resolve_stdlib_stat_index`].
+///
+/// # Returns
+/// Ordered vector of `stdlib/` stems following [`STDLIB_BUILD_ORDER`].
+#[must_use]
+pub fn compute_required_stdlib_stems(
     seed_refs: &BTreeSet<String>,
     companions: &[CompanionLibrary],
-    fs: &dyn FsPort,
-) -> OlangResult<Vec<String>> {
+    deps_by_stem: &BTreeMap<String, Vec<String>>,
+) -> Vec<String> {
     let mut cap_to_stem: BTreeMap<String, String> = BTreeMap::new();
     for &stem in &STDLIB_BUILD_ORDER {
-        let fake_path = PathBuf::from(format!("{stem}.ml"));
-        if fs.exists(&stdlib_dir.join(&fake_path)) {
+        if deps_by_stem.contains_key(stem) {
+            let fake_path = PathBuf::from(format!("{stem}.ml"));
             cap_to_stem.insert(
                 unit_name_from_path(&fake_path).unwrap_or_default(),
                 stem.to_owned(),
@@ -264,20 +929,20 @@ fn compute_required_stdlib_stems(
 
     let mut needed_stems: BTreeSet<String> = BTreeSet::new();
     let mut worklist: Vec<String> = Vec::new();
-    if cap_to_stem.contains_key("Stdlib") {
+    if deps_by_stem.contains_key("stdlib") {
         needed_stems.insert(String::from("stdlib"));
         worklist.push(String::from("stdlib"));
     }
     for comp in companions {
         for &st in comp.unit_stems() {
-            if fs.exists(&stdlib_dir.join(format!("{st}.ml"))) && needed_stems.insert(st.to_owned())
-            {
+            if cap_to_stem.values().any(|v| v == st) && needed_stems.insert(st.to_owned()) {
                 worklist.push(st.to_owned());
             }
         }
     }
     for r in seed_refs {
-        if let Some(stem) = cap_to_stem.get(r)
+        let unit_key = normalize_stdlib_unit_ref(r);
+        if let Some(stem) = cap_to_stem.get(unit_key)
             && needed_stems.insert(stem.clone())
         {
             worklist.push(stem.clone());
@@ -285,14 +950,9 @@ fn compute_required_stdlib_stems(
     }
 
     while let Some(stem) = worklist.pop() {
-        if stem == "stdlib" {
-            continue;
-        }
-        let ml_path = stdlib_dir.join(format!("{stem}.ml"));
-        let ml_src = fs.read_to_string(&ml_path)?;
-        let refs = extract_free_module_refs_ml(&ml_path, &ml_src)?;
-        for dep_cap in refs {
-            if let Some(dep_stem) = cap_to_stem.get(&dep_cap)
+        for dep_cap in deps_by_stem.get(&stem).into_iter().flatten() {
+            let unit_key = normalize_stdlib_unit_ref(dep_cap);
+            if let Some(dep_stem) = cap_to_stem.get(unit_key)
                 && needed_stems.insert(dep_stem.clone())
             {
                 worklist.push(dep_stem.clone());
@@ -306,19 +966,21 @@ fn compute_required_stdlib_stems(
             ordered.push(stem.to_owned());
         }
     }
-    Ok(ordered)
+    ordered
 }
 
-/// Computes a 64-bit FNV-1a content fingerprint across all present `stdlib/*.{mli,ml}` sources.
+/// Computes a 64-bit FNV-1a content fingerprint across all present `stdlib/*.{mli,ml}` sources,
+/// salted with [`STDLIB_STAT_INDEX_VERSION`].
 ///
 /// # Arguments
 /// * `stdlib_dir` - `stdlib/` source directory.
 /// * `fs` - [`FsPort`] implementation.
 ///
 /// # Returns
-/// Deterministic 64-bit FNV-1a hash invalidating cached `.ocmi`/`.o` artifacts on any `stdlib` edit.
+/// Deterministic 64-bit FNV-1a hash invalidating cached `.ocmi`/`.ocmx`/`.o` artifacts on any `stdlib` or compiler edit.
 fn compute_stdlib_tree_digest(stdlib_dir: &Path, fs: &dyn FsPort) -> u64 {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(STDLIB_STAT_INDEX_VERSION);
+    hash = hash.wrapping_mul(0x0100_0000_01b3);
     for &stem in &STDLIB_BUILD_ORDER {
         for ext in ["mli", "ml"] {
             if let Ok(bytes) = fs.read_bytes(&stdlib_dir.join(format!("{stem}.{ext}"))) {
@@ -332,6 +994,87 @@ fn compute_stdlib_tree_digest(stdlib_dir: &Path, fs: &dyn FsPort) -> u64 {
     hash
 }
 
+/// Compiles (when absent in pool) and stages `.ocmi`, `.ocmx`, and `.o` artifacts for a single `stdlib` stem.
+///
+/// # Arguments
+/// * `stem` - Lowercase `stdlib` unit stem.
+/// * `dirs` - `(stdlib_src_dir, cmi_pool_dir, obj_dir, mask_cmi_dir)` paths.
+/// * `opt_level` - [`OptimizationLevel`].
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - `(fs, mlir_backend, llvm_target)` ports.
+///
+/// # Returns
+/// Pair `(obj_path, LinkedUnitSpec)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on interface/implementation compilation or filesystem failure.
+fn stage_stdlib_stem_artifacts(
+    stem: &str,
+    dirs: (&Path, &Path, &Path, &Path),
+    opt_level: OptimizationLevel,
+    triple: &TargetTriple,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<(PathBuf, LinkedUnitSpec)> {
+    let (stdlib_src_dir, cmi_pool_dir, obj_dir, mask_cmi_dir) = dirs;
+    let (fs, mlir_session, llvm_target) = ports;
+    let mli_path = stdlib_src_dir.join(format!("{stem}.mli"));
+    let ml_path = stdlib_src_dir.join(format!("{stem}.ml"));
+    let cap_name = unit_name_from_path(&ml_path)?;
+    let unit_lower = cap_name.to_ascii_lowercase();
+    let cmi_fname = format!("{unit_lower}.ocmi");
+    let ocmx_fname = format!("{unit_lower}.ocmx");
+    let pool_cmi = cmi_pool_dir.join(&cmi_fname);
+    let pool_ocmx = cmi_pool_dir.join(&ocmx_fname);
+    if fs.exists(&mli_path) && !fs.exists(&pool_cmi) {
+        let mli_src = fs.read_to_string(&mli_path)?;
+        let cfg = SemaConfig {
+            include_dirs: vec![mask_cmi_dir.to_path_buf()],
+            emit_ocmi_output: Some(pool_cmi.clone()),
+        };
+        let typed_mli = check_interface(&mli_path, &mli_src, &cfg, Some(fs))?;
+        let _ = emit_verified_cmi(&typed_mli, &mli_path, &cfg, Some(fs))?;
+    }
+
+    if fs.exists(&pool_cmi) {
+        let staged_cmi = mask_cmi_dir.join(&cmi_fname);
+        if !fs.exists(&staged_cmi) {
+            let raw_cmi = fs.read_bytes(&pool_cmi)?;
+            fs.write_bytes(&staged_cmi, &raw_cmi)?;
+        }
+    }
+
+    let obj_path = obj_dir.join(format!("{stem}.o"));
+    if !fs.exists(&obj_path) {
+        let raw_ml_src = fs.read_to_string(&ml_path)?;
+        let ml_src = if stem == "stdlib" {
+            mask_stdlib_companion_aliases(&ml_path, &raw_ml_src)?
+        } else {
+            raw_ml_src
+        };
+        let cfg = SemaConfig {
+            include_dirs: vec![mask_cmi_dir.to_path_buf()],
+            emit_ocmi_output: None,
+        };
+        let compiled = compile_ml_unit_with_ocmx(
+            &ml_path,
+            &ml_src,
+            &cfg,
+            (opt_level, DebugInfoMode::Disabled, LtoMode::Disabled),
+            triple,
+            (fs, mlir_session, llvm_target),
+        )?;
+        fs.write_bytes(&obj_path, &compiled.object_bytes)?;
+        compiled.ocmx_summary.write_to_fs(fs, &pool_ocmx)?;
+    }
+
+    let staged_ocmx = mask_cmi_dir.join(&ocmx_fname);
+    if !fs.exists(&staged_ocmx) {
+        let raw_ocmx = fs.read_bytes(&pool_ocmx)?;
+        fs.write_bytes(&staged_ocmx, &raw_ocmx)?;
+    }
+    Ok((obj_path, LinkedUnitSpec::from_unit_name(&cap_name)))
+}
+
 /// Builds and caches `.ocmi` interfaces, `.o` objects, and `libolang_stdlib.a` for required `stdlib` units.
 ///
 /// # Arguments
@@ -340,7 +1083,7 @@ fn compute_stdlib_tree_digest(stdlib_dir: &Path, fs: &dyn FsPort) -> u64 {
 /// * `companions` - Requested [`CompanionLibrary`] archives.
 /// * `opt_level` - [`OptimizationLevel`].
 /// * `triple` - Target [`TargetTriple`].
-/// * `ports` - `(fs, runner, mlir_backend, llvm_target)` ports.
+/// * `ports` - `(fs, runner, mlir_session, llvm_target)` ports.
 ///
 /// # Returns
 /// [`PreparedStdlib`] ready for typechecking and native linking.
@@ -356,24 +1099,25 @@ pub fn ensure_stdlib_artifacts(
     ports: (
         &dyn FsPort,
         &dyn ProcessPort,
-        &mut dyn MlirBackendPort,
+        &PersistentMlirSession,
         &dyn LlvmTargetPort,
     ),
 ) -> OlangResult<PreparedStdlib> {
-    let (fs, runner, mlir_backend, llvm_target) = ports;
-    let tree_digest = compute_stdlib_tree_digest(&toolchain.stdlib_src_dir, fs);
+    let (fs, runner, mlir_session, llvm_target) = ports;
+    let (tree_digest, deps_by_stem, _stat_outcome) = resolve_stdlib_stat_index_with_outcome(
+        &toolchain.stdlib_src_dir,
+        &toolchain.cache_root_dir,
+        fs,
+    )?;
     let profile_dir = toolchain.cache_root_dir.join(format!(
-        "{}-{}-{tree_digest:016x}",
+        "v4-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{tree_digest:016x}",
         opt_level.as_cli_flag().trim_start_matches('-'),
         triple.as_str()
     ));
     let cmi_pool_dir = profile_dir.join("cmi");
     let obj_dir = profile_dir.join("obj");
-    fs.create_dir_all(&cmi_pool_dir)?;
-    fs.create_dir_all(&obj_dir)?;
 
-    let required_stems =
-        compute_required_stdlib_stems(&toolchain.stdlib_src_dir, seed_refs, companions, fs)?;
+    let required_stems = compute_required_stdlib_stems(seed_refs, companions, &deps_by_stem);
 
     let mut stem_mask = 0_u128;
     for &known in &STDLIB_BUILD_ORDER {
@@ -383,61 +1127,50 @@ pub fn ensure_stdlib_artifacts(
         }
     }
     let mask_cmi_dir = profile_dir.join(format!("cmi_{stem_mask:018x}"));
+    let ready_stamp = mask_cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
+    let archive_tag = format!("libolang_stdlib_{stem_mask:018x}.a");
+    let archive_path = profile_dir.join(archive_tag);
+    if fs.exists(&archive_path) && fs.exists(&ready_stamp) {
+        let mut linked_units = Vec::with_capacity(required_stems.len());
+        for stem in &required_stems {
+            let cap_name =
+                unit_name_from_path(&PathBuf::from(format!("{stem}.ml"))).unwrap_or_default();
+            linked_units.push(LinkedUnitSpec::from_unit_name(&cap_name));
+        }
+        return Ok(PreparedStdlib {
+            cmi_dir: mask_cmi_dir,
+            archive_path,
+            linked_units,
+        });
+    }
+
+    fs.create_dir_all(&cmi_pool_dir)?;
+    fs.create_dir_all(&obj_dir)?;
     fs.create_dir_all(&mask_cmi_dir)?;
 
     let mut obj_paths = Vec::with_capacity(required_stems.len());
     let mut linked_units = Vec::with_capacity(required_stems.len());
     for stem in &required_stems {
-        let mli_path = toolchain.stdlib_src_dir.join(format!("{stem}.mli"));
-        let ml_path = toolchain.stdlib_src_dir.join(format!("{stem}.ml"));
-        let cap_name = unit_name_from_path(&ml_path)?;
-        let cmi_fname = format!("{}.ocmi", cap_name.to_ascii_lowercase());
-        let pool_cmi = cmi_pool_dir.join(&cmi_fname);
-        if fs.exists(&mli_path) && !fs.exists(&pool_cmi) {
-            let mli_src = fs.read_to_string(&mli_path)?;
-            let cfg = SemaConfig {
-                include_dirs: vec![mask_cmi_dir.clone()],
-                emit_ocmi_output: Some(pool_cmi.clone()),
-            };
-            let typed_mli = check_interface(&mli_path, &mli_src, &cfg, Some(fs))?;
-            let _ = emit_verified_cmi(&typed_mli, &mli_path, &cfg, Some(fs))?;
-        }
-
-        let obj_path = obj_dir.join(format!("{stem}.o"));
-        if !fs.exists(&obj_path) {
-            let ml_src = fs.read_to_string(&ml_path)?;
-            let cfg = SemaConfig {
-                include_dirs: vec![mask_cmi_dir.clone()],
-                emit_ocmi_output: None,
-            };
-            let (_, obj_bytes, _) = compile_ml_unit_to_object(
-                &ml_path,
-                &ml_src,
-                &cfg,
-                opt_level,
-                DebugInfoMode::Disabled,
-                triple,
-                (fs, mlir_backend, llvm_target),
-            )?;
-            fs.write_bytes(&obj_path, &obj_bytes)?;
-        }
-
-        if fs.exists(&pool_cmi) {
-            let staged_cmi = mask_cmi_dir.join(&cmi_fname);
-            if !fs.exists(&staged_cmi) {
-                let raw_cmi = fs.read_bytes(&pool_cmi)?;
-                fs.write_bytes(&staged_cmi, &raw_cmi)?;
-            }
-        }
+        let (obj_path, unit_spec) = stage_stdlib_stem_artifacts(
+            stem,
+            (
+                &toolchain.stdlib_src_dir,
+                &cmi_pool_dir,
+                &obj_dir,
+                &mask_cmi_dir,
+            ),
+            opt_level,
+            triple,
+            (fs, mlir_session, llvm_target),
+        )?;
         obj_paths.push(obj_path);
-        linked_units.push(LinkedUnitSpec::from_unit_name(&cap_name));
+        linked_units.push(unit_spec);
     }
 
-    let archive_tag = format!("libolang_stdlib_{stem_mask:018x}.a");
-    let archive_path = profile_dir.join(archive_tag);
-    if !fs.exists(&archive_path) && !obj_paths.is_empty() {
+    if !obj_paths.is_empty() {
         archive_stdlib_objects(&toolchain.ar_bin, &archive_path, &obj_paths, fs, runner)?;
     }
+    fs.write_bytes(&ready_stamp, b"ready\n")?;
 
     Ok(PreparedStdlib {
         cmi_dir: mask_cmi_dir,

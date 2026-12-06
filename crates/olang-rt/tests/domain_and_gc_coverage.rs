@@ -836,9 +836,14 @@ unsafe fn build_young_test_graph(
                 subsystem: "test",
                 reason: String::from("y_fwd"),
             })?;
+        let y_pair2 = try_alloc_young(ds, Wosize::new(2)?, BlockTag::Structured(0), 1, stats)?
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: String::from("y_pair2"),
+            })?;
         let y_cyc = try_alloc_young(
             ds,
-            Wosize::new(2)?,
+            Wosize::new(3)?,
             BlockTag::Structured(0),
             y_fwd.raw(),
             stats,
@@ -848,6 +853,7 @@ unsafe fn build_young_test_graph(
             reason: String::from("y_cyc"),
         })?;
         y_cyc.as_block_ptr()?.add(1).write(y_cyc.raw());
+        y_cyc.as_block_ptr()?.add(2).write(y_pair2.raw());
 
         let y_mut_cl = try_alloc_young(
             ds,
@@ -1199,12 +1205,25 @@ fn minor_gc_barriers_and_cheney_promotion() -> OlangResult<()> {
             }],
             handler_closure_slots: vec![&raw mut hc],
         }];
+        let y_fwd_imm = try_alloc_young(
+            &mut ds,
+            Wosize::new(1)?,
+            BlockTag::Forward,
+            RuntimeValue::TRUE.raw(),
+            &mut stats,
+        )?
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: String::from("y_fwd_imm"),
+        })?;
         let mut extra_slot = y_fwd.raw();
+        let mut extra_fwd_imm = y_fwd_imm.raw();
         let mut extra_infix2 = y_infix_unfwd.raw();
         let mut extra_ext = ext_blk_val.raw();
         let extra_slots = [
             &raw mut extra_slot,
             &raw mut extra_slot,
+            &raw mut extra_fwd_imm,
             &raw mut extra_infix2,
             &raw mut extra_ext,
         ];
@@ -1225,6 +1244,7 @@ fn minor_gc_barriers_and_cheney_promotion() -> OlangResult<()> {
                 && !is_young_block(&ds, maj_holder.read_field(0)?)
                 && RuntimeValue::from_raw(gen_slot).read_header()?.tag == BlockTag::Infix
                 && RuntimeValue::from_raw(extra_infix2).read_header()?.tag == BlockTag::Infix
+                && extra_fwd_imm == RuntimeValue::TRUE.raw()
                 && extra_ext == ext_blk_val.raw()
                 && remset.is_empty(),
             "Cheney promotion updated all roots, Infix_tag closures & remset",
@@ -1742,4 +1762,484 @@ fn major_gc_pacing_lazy_weak_ephemeron_chains_and_finalisers() -> OlangResult<()
         )?;
         exercise_major_pacing_cycles(&mut heap, &roots)
     }
+}
+
+/// Clones `val` explicitly to cover derived `Clone` implementations.
+///
+/// # Arguments
+/// * `val` - Value reference to clone.
+///
+/// # Returns
+/// Cloned `T`.
+fn clone_gc_val<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Exercises `PoolSizeClass`, `SlabSlotState`, `SlabMarkBitmap`, `SlabHeader`, `LargeBlockEntry`,
+/// and `DomainMajorSlabCache` primitives and derived traits at 100% branch coverage.
+///
+/// # Errors
+/// Returns [`OlangError`] if any slab primitive check fails.
+#[test]
+fn bibop_slab_primitives_and_bitmap_boundaries() -> OlangResult<()> {
+    use olang_rt::gc_major::{
+        DomainMajorSlabCache, LargeBlockEntry, LargeBlockList, MarkColor, NUM_POOL_SIZE_CLASSES,
+        PoolSizeClass, SLAB_HEADER_WORDS, SLAB_SIZE_BYTES, SlabHeader, SlabMarkBitmap,
+        SlabSlotState,
+    };
+    use std::collections::{BTreeSet, HashSet};
+
+    ensure(
+        size_of::<SlabHeader>() == SLAB_HEADER_WORDS.saturating_mul(8)
+            && PoolSizeClass::from_wosize(0).is_none()
+            && PoolSizeClass::from_wosize(129).is_none(),
+        "SlabHeader layout & PoolSizeClass bounds 0 and >128",
+    )?;
+    let mut cls_btree = BTreeSet::new();
+    let mut cls_hash = HashSet::new();
+    for wo in 1..=128 {
+        let cls = PoolSizeClass::from_wosize(wo).ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: String::from("missing PoolSizeClass"),
+        })?;
+        let _ = cls_btree.insert(clone_gc_val(&cls));
+        let _ = cls_hash.insert(cls);
+        ensure(
+            cls.slot_wosize() >= wo
+                && cls.stride_words() == cls.slot_wosize().saturating_add(1)
+                && cls.slots_per_slab() >= 30,
+            "PoolSizeClass geometry",
+        )?;
+    }
+    ensure(
+        cls_btree.len() == NUM_POOL_SIZE_CLASSES
+            && cls_hash.len() == NUM_POOL_SIZE_CLASSES
+            && PoolSizeClass::from_index(NUM_POOL_SIZE_CLASSES).is_none(),
+        "22 distinct size classes",
+    )?;
+
+    for (bits, state) in [
+        (0_u64, SlabSlotState::Free),
+        (1, SlabSlotState::White),
+        (2, SlabSlotState::Gray),
+        (3, SlabSlotState::Black),
+    ] {
+        ensure(
+            SlabSlotState::from_bits(bits) == clone_gc_val(&state) && state.to_bits() == bits,
+            "SlabSlotState roundtrip",
+        )?;
+    }
+
+    let mut bm = SlabMarkBitmap::zeroed();
+    bm.set(2048, SlabSlotState::Black);
+    ensure(
+        bm.get(2048) == SlabSlotState::Free && bm.occupied_even_bits(64) == 0,
+        "SlabMarkBitmap OOB guards",
+    )?;
+    bm.set(3, SlabSlotState::White);
+    ensure(
+        bm.shade_white_to_gray(3) && !bm.shade_white_to_gray(3),
+        "shade_white_to_gray transition",
+    )?;
+    let bm_copy = clone_gc_val(&bm);
+    let cache_def = DomainMajorSlabCache::default();
+    let llist = LargeBlockList::default();
+    ensure(
+        !format!("{cls_btree:?}{bm_copy:?}{cache_def:?}{llist:?}").is_empty(),
+        "Debug formatting on slab types",
+    )?;
+
+    let mem = SimulatedMemoryPort::new();
+    let reg = mem.allocate_arena(SLAB_SIZE_BYTES, SLAB_SIZE_BYTES)?;
+    let lentry = LargeBlockEntry {
+        color: MarkColor::White,
+        wosize_words: 150,
+        region: reg,
+        custom_finalize: None,
+    };
+    let lentry_c = clone_gc_val(&lentry);
+    ensure(!format!("{lentry_c:?}").is_empty(), "LargeBlockEntry Debug")?;
+    verify_slab_header_exhaustion_and_freelist(&mem, reg)
+}
+
+/// Verifies `SlabHeader` initialization, slot address validation, bump exhaustion, and freelist reuse.
+///
+/// # Arguments
+/// * `mem` - Backing [`SimulatedMemoryPort`].
+/// * `reg` - `32 KiB`-aligned simulated [`ArenaRegion`].
+///
+/// # Errors
+/// Returns [`OlangError`] if any `SlabHeader` invariant fails.
+fn verify_slab_header_exhaustion_and_freelist(
+    mem: &SimulatedMemoryPort,
+    reg: ArenaRegion,
+) -> OlangResult<()> {
+    use olang_rt::gc_major::{PoolSizeClass, SLAB_HEADER_WORDS, SlabHeader, SlabSlotState};
+
+    let cls128 = PoolSizeClass::from_wosize(128).ok_or_else(|| OlangError::RuntimeFault {
+        subsystem: "test",
+        reason: String::from("cls128"),
+    })?;
+    // SAFETY: `reg` is a valid `32 KiB`-aligned simulated slab arena.
+    unsafe {
+        let hdr_ptr = SlabHeader::init_in_region(reg, cls128);
+        let base_addr = usize::try_from((*hdr_ptr).slab_base_addr).unwrap_or(0);
+        let f0_ofs = SLAB_HEADER_WORDS.saturating_add(1).saturating_mul(8);
+        let oob_slot_ofs = SLAB_HEADER_WORDS
+            .saturating_add(1)
+            .saturating_add(usize::from(cls128.slots_per_slab()).saturating_mul(129))
+            .saturating_mul(8);
+        ensure(
+            (*hdr_ptr)
+                .resolve_live_slot(base_addr.saturating_sub(8))
+                .is_none()
+                && (*hdr_ptr)
+                    .resolve_live_slot(base_addr.saturating_add(3))
+                    .is_none()
+                && (*hdr_ptr)
+                    .resolve_live_slot(base_addr.saturating_add(16))
+                    .is_none()
+                && (*hdr_ptr)
+                    .resolve_live_slot(base_addr.saturating_add(f0_ofs))
+                    .is_none()
+                && (*hdr_ptr)
+                    .resolve_live_slot(base_addr.saturating_add(f0_ofs.saturating_add(8)))
+                    .is_none()
+                && (*hdr_ptr)
+                    .resolve_live_slot(base_addr.saturating_add(oob_slot_ofs))
+                    .is_none(),
+            "SlabHeader::resolve_live_slot rejection guards",
+        )?;
+        let mut count = 0_u16;
+        while let Some(sptr) = (*hdr_ptr).try_alloc_slot(SlabSlotState::White) {
+            let hdr_w = GcHeaderWord::encode(Wosize::new(128)?, GcColor::Zero, BlockTag::String);
+            let _ = RuntimeValue::init_block_at(sptr, hdr_w, 0)?;
+            count = count.saturating_add(1);
+        }
+        ensure(
+            count == cls128.slots_per_slab()
+                && !(*hdr_ptr).has_free_space()
+                && (*hdr_ptr).try_alloc_slot(SlabSlotState::White).is_none()
+                && (*hdr_ptr).resolve_live_slot(base_addr.saturating_add(f0_ofs)) == Some(0)
+                && !format!("{:?}", *hdr_ptr).is_empty(),
+            "SlabHeader bump exhaustion",
+        )?;
+        let _ = (*hdr_ptr).recycle_swept_slot(0);
+        ensure(
+            (*hdr_ptr).try_alloc_slot(SlabSlotState::White).is_some(),
+            "SlabHeader freelist reuse",
+        )?;
+        mem.release_arena(reg)
+    }
+}
+
+/// Exercises `MajorHeap<SimulatedMemoryPort>` slab exhaustion, empty-slab unmapping, gap lookup,
+/// `LargeBlockList` (`> 128` words), `should_trigger_auto_major`, and `DomainMajorSlabCache` lifecycles.
+///
+/// # Errors
+/// Returns [`OlangError`] if any `BiBOP` collector or `SimulatedMemoryPort` invariant fails.
+#[test]
+fn bibop_slab_exhaustion_reclamation_large_blocks_and_domain_cache() -> OlangResult<()> {
+    use olang_rt::gc_major::{DomainMajorSlabCache, PoolSizeClass};
+
+    let mut heap = MajorHeap::new(SimulatedMemoryPort::new());
+    let mut cache = DomainMajorSlabCache::new();
+    let wo128 = Wosize::new(128)?;
+    let wo140 = Wosize::new(140)?;
+    let wo1 = Wosize::new(1)?;
+
+    // 1. Domain cache miss on `> 128` words and unclaimed class, then claim + local fast hits + exhaustion:
+    // SAFETY: `heap.phase() == Idle` on single test thread.
+    unsafe {
+        ensure(
+            cache
+                .try_alloc_local_fast(wo140, BlockTag::String, 0)?
+                .is_none()
+                && cache
+                    .try_alloc_local_fast(wo128, BlockTag::String, 0)?
+                    .is_none(),
+            "DomainMajorSlabCache miss on >128 and unclaimed",
+        )?;
+    }
+    let first_128 = heap.alloc_shr_with_domain_cache(&mut cache, wo128, BlockTag::String, 0)?;
+    let second_128 = heap.alloc_shr_with_domain_cache(&mut cache, wo128, BlockTag::String, 0)?;
+    let _large_via_cache =
+        heap.alloc_shr_with_domain_cache(&mut cache, wo140, BlockTag::String, 0)?;
+    ensure(
+        heap.contains_block(first_128) && heap.contains_block(second_128) && heap.slab_count() == 1,
+        "DomainMajorSlabCache claimed and hit locally",
+    )?;
+    // Fill the 1st claimed 128-word slab to exact capacity (`31` slots) and call `release_domain_slabs`
+    // while `has_free_space() == false`, then claim a 2nd slab!
+    let cls128 = PoolSizeClass::from_wosize(128).ok_or_else(|| OlangError::RuntimeFault {
+        subsystem: "test",
+        reason: String::from("cls128"),
+    })?;
+    let rem_to_fill = usize::from(cls128.slots_per_slab()).saturating_sub(2);
+    for _ in 0..rem_to_fill {
+        let _ = heap.alloc_shr_with_domain_cache(&mut cache, wo128, BlockTag::String, 0)?;
+    }
+    heap.release_domain_slabs(&mut cache);
+    // Exhaust another claimed slab so `claim_and_alloc_slot_for_domain` runs with `prev_claimed = Some(full_slab)`:
+    for _ in 0..=usize::from(cls128.slots_per_slab()) {
+        let _ = heap.alloc_shr_with_domain_cache(&mut cache, wo128, BlockTag::String, 0)?;
+    }
+    ensure(
+        heap.slab_count() >= 3,
+        "exhausted domain slab claimed fresh slab",
+    )?;
+
+    // Release partial slab back to `partial_slabs`, then re-claim it via `claim_and_alloc_slot_for_domain`
+    // (`prev_claimed` partial + `partial_slabs` hit!):
+    heap.release_domain_slabs(&mut cache);
+    let (reclaimed_base, raw_slot) = heap.claim_and_alloc_slot_for_domain(cls128, None)?;
+    // SAFETY: Initializing claimed slot header so sweep sees valid `wosize`.
+    let _ = unsafe {
+        RuntimeValue::init_block_at(
+            raw_slot,
+            GcHeaderWord::encode(wo128, GcColor::Zero, BlockTag::String),
+            0,
+        )?
+    };
+    heap.record_domain_local_alloc(128, 1);
+    let (third_base, raw_slot2) =
+        heap.claim_and_alloc_slot_for_domain(cls128, Some(reclaimed_base))?;
+    // SAFETY: Initializing claimed slot header.
+    let _ = unsafe {
+        RuntimeValue::init_block_at(
+            raw_slot2,
+            GcHeaderWord::encode(wo128, GcColor::Zero, BlockTag::String),
+            0,
+        )?
+    };
+    heap.record_domain_local_alloc(128, 1);
+    let _ = cache.install_claimed_slab(cls128, third_base);
+    let _ = heap.alloc_shr_with_domain_cache(&mut cache, wo1, BlockTag::Structured(0), 1)?;
+    heap.release_domain_slabs(&mut cache);
+
+    // 2. Shared `alloc_shr`: build 1 completely rooted full slab (`has_space == false` on sweep) +
+    // 1 full slab with 1 rooted survivor (`!plist.contains` == `true` on sweep) + 1 claimed empty-survivor slab:
+    let _ = unsafe { heap.collect_full_major(&[])? };
+    let mut full_slab_roots = Vec::new();
+    for _ in 0..cls128.slots_per_slab() {
+        full_slab_roots.push(heap.alloc_shr(wo128, BlockTag::String, 0, None)?.raw());
+    }
+    let one_survivor_in_full = heap.alloc_shr(wo128, BlockTag::String, 0, None)?.raw();
+    for _ in 1..cls128.slots_per_slab() {
+        let _ = heap.alloc_shr(wo128, BlockTag::String, 0, None)?;
+    }
+    full_slab_roots.push(one_survivor_in_full);
+    let mut held_cache = DomainMajorSlabCache::new();
+    let _unrooted_in_claimed =
+        heap.alloc_shr_with_domain_cache(&mut held_cache, wo1, BlockTag::String, 0)?;
+    let root_ptrs: Vec<*mut u64> = full_slab_roots.iter_mut().map(ptr::from_mut).collect();
+    // SAFETY: `root_ptrs` point into `full_slab_roots`.
+    let _ = unsafe { heap.collect_full_major(&root_ptrs)? };
+    heap.release_domain_slabs(&mut held_cache);
+    let _ = heap.take_dirty_direct_shr_blocks();
+
+    exercise_large_blocks_and_empty_slab_unmapping(&mut heap)
+}
+
+/// Exercises `LargeBlockList` (`> 128` words) marking/sweeping, gap address rejection,
+/// `should_trigger_auto_major`, and full empty-slab unmapping back to `0` slabs.
+///
+/// # Arguments
+/// * `heap` - Simulated [`MajorHeap`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn exercise_large_blocks_and_empty_slab_unmapping(
+    heap: &mut MajorHeap<SimulatedMemoryPort>,
+) -> OlangResult<()> {
+    let wo140 = Wosize::new(140)?;
+    let live_large = heap.alloc_shr(
+        wo140,
+        BlockTag::Structured(0),
+        RuntimeValue::UNIT.raw(),
+        None,
+    )?;
+    let dead_large_plain = heap.alloc_shr(wo140, BlockTag::String, 0, None)?;
+    let _dead_large_cust = heap.alloc_shr(wo140, BlockTag::Custom, 0, Some(bump_custom_fin))?;
+    let (wid_lg, w_lg_owner) = heap.weak_create(2)?;
+    heap.weak_set(wid_lg, 0, Some(live_large))?;
+    heap.weak_set(wid_lg, 1, Some(dead_large_plain))?;
+    let addrs = heap.live_block_addresses();
+    ensure(
+        addrs.contains(&live_large.raw())
+            && !heap.should_trigger_auto_major(120)
+            && !heap.should_trigger_auto_major(usize::MAX),
+        "live_block_addresses & should_trigger_auto_major below threshold",
+    )?;
+
+    // Allocate `> 600,000` words so `should_trigger_auto_major(120)` becomes `true`!
+    let _huge_tmp = heap.alloc_shr(Wosize::new(600_000)?, BlockTag::String, 0, None)?;
+    ensure(
+        heap.should_trigger_auto_major(120),
+        "should_trigger_auto_major fires above growth threshold",
+    )?;
+
+    // Start `Marking`, check `should_trigger_auto_major` returns `false` while `phase != Idle`,
+    // shade `live_large` twice, step `Sweeping` 1 block at a time across `sweep_large_entries`,
+    // then finish keeping ONLY `live_large`!
+    let mut cache_mark = olang_rt::gc_major::DomainMajorSlabCache::new();
+    let mut root_vals = [live_large.raw(), w_lg_owner.raw()];
+    let roots: Vec<*mut u64> = root_vals.iter_mut().map(ptr::from_mut).collect();
+    // SAFETY: Single-threaded simulated `MajorHeap` test.
+    unsafe {
+        let _ = heap.major_slice(MajorSliceMode::Standard { work_budget: 1 }, &roots)?;
+        ensure(
+            !heap.should_trigger_auto_major(120),
+            "should_trigger_auto_major false while Marking",
+        )?;
+        heap.shade_value(live_large)?;
+        heap.shade_value(live_large)?;
+        let _born_black_large = heap.alloc_shr(wo140, BlockTag::String, 0, None)?;
+        let _mark_fallback = heap.alloc_shr_with_domain_cache(
+            &mut cache_mark,
+            Wosize::new(2)?,
+            BlockTag::String,
+            0,
+        )?;
+        while heap.phase() == MajorGcPhase::Marking {
+            let _ = heap.major_slice(MajorSliceMode::Idle { work_budget: 1 }, &roots)?;
+        }
+        while heap.phase() == MajorGcPhase::Sweeping {
+            let _ = heap.major_slice(MajorSliceMode::SweepOnly { work_budget: 1 }, &roots)?;
+        }
+        let mut only_large = live_large.raw();
+        let stats = heap.collect_full_major(&[ptr::from_mut(&mut only_large)])?;
+        ensure(
+            stats.live_blocks == 1
+                && heap.slab_count() == 0
+                && heap.contains_block(live_large)
+                && !heap.has_block_raw(0x1000_0000),
+            "100% of empty 32 KiB BiBOP slabs unmapped while live_large survived",
+        )?;
+
+        // Allocate 2 slabs with non-contiguous simulated addresses to exercise gap rejection in `lookup_slab_slot`,
+        // then drop all roots so `collect_full_major` sweeps `live_large` too!
+        let keep_a = heap.alloc_shr(Wosize::new(2)?, BlockTag::String, 0, None)?;
+        let spacer = heap.memory_port().allocate_arena(65_536, 4096)?;
+        let keep_b = heap.alloc_shr(Wosize::new(4)?, BlockTag::String, 0, None)?;
+        let lo_addr = keep_a.raw().min(keep_b.raw());
+        let hi_addr = keep_a.raw().max(keep_b.raw());
+        if hi_addr.saturating_sub(lo_addr) > 65_536 {
+            let mid_gap = lo_addr.saturating_add(32_768);
+            let _ = heap.has_block_raw(mid_gap);
+        }
+        mem_release_with_empty_sweep(heap, spacer)
+    }
+}
+
+/// Releases `spacer` and sweeps `heap` with zero roots, verifying `0` live blocks and `0` active arenas.
+///
+/// # Arguments
+/// * `heap` - Simulated [`MajorHeap`].
+/// * `spacer` - Temporary spacer [`ArenaRegion`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+///
+/// # Safety
+/// Caller must hold no remaining references to blocks inside `heap` or `spacer`.
+unsafe fn mem_release_with_empty_sweep(
+    heap: &mut MajorHeap<SimulatedMemoryPort>,
+    spacer: ArenaRegion,
+) -> OlangResult<()> {
+    // SAFETY: Releasing spacer and running rootless full major GC.
+    unsafe {
+        heap.memory_port().release_arena(spacer)?;
+        let final_stats = heap.collect_full_major(&[])?;
+        ensure(
+            final_stats.live_blocks == 0
+                && heap.slab_count() == 0
+                && heap.memory_port().active_region_count() == 0,
+            "all slabs and large blocks reclaimed cleanly",
+        )?;
+        // Leave 1 slab block and 1 large block (> 128 words) live when `heap` drops to cover `Drop`:
+        let _drop_small = heap.alloc_shr(Wosize::new(1)?, BlockTag::String, 0, None)?;
+        let _drop_large = heap.alloc_shr(Wosize::new(140)?, BlockTag::String, 0, None)?;
+        Ok(())
+    }
+}
+
+/// Covers [`FiberStackRoots::collect_root_slots`] filtering `FramePointer` locations alongside
+/// `StackPointer` locations and [`olang_rt::gc_slab::DomainMajorSlabCache::try_alloc_local_fast`]
+/// across unrolled `wosize == 1`, `2`, `3`, and `>= 4` sizes.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn compact_frametable_fiber_roots_and_unrolled_slab_fast_alloc() -> OlangResult<()> {
+    use olang_rt::frametable::{CallSiteRecord, GcRelocationPair, StackMapLocation, StackSlotBase};
+    use olang_rt::gc_slab::DomainMajorSlabCache;
+
+    let mut reg = FrametableRegistry::new();
+    let rec = CallSiteRecord {
+        patchpoint_id: 1,
+        function_addr: 0x3000,
+        return_pc: 0x3010,
+        frame_size_bytes: 32,
+        calling_conv: 0,
+        flags: 0,
+        relocations: vec![
+            GcRelocationPair {
+                base: StackMapLocation::Indirect {
+                    base: StackSlotBase::StackPointer,
+                    byte_offset: 0,
+                    byte_size: 8,
+                },
+                derived: StackMapLocation::Indirect {
+                    base: StackSlotBase::StackPointer,
+                    byte_offset: 0,
+                    byte_size: 8,
+                },
+            },
+            GcRelocationPair {
+                base: StackMapLocation::Indirect {
+                    base: StackSlotBase::FramePointer,
+                    byte_offset: -8,
+                    byte_size: 8,
+                },
+                derived: StackMapLocation::Indirect {
+                    base: StackSlotBase::FramePointer,
+                    byte_offset: -8,
+                    byte_size: 8,
+                },
+            },
+        ],
+        callee_saved_live_outs: Vec::new(),
+    };
+    reg.register_call_site_record(&rec);
+
+    let mut stack_word: u64 = 1;
+    let fib = FiberStackRoots {
+        role: FiberRootRole::Active,
+        frames: vec![StackFrameActivation {
+            return_pc: 0x3010,
+            frame_base: ptr::from_mut(&mut stack_word).cast::<u8>(),
+        }],
+        handler_closure_slots: Vec::new(),
+    };
+    let mut collected = Vec::new();
+    // SAFETY: `stack_word` is live and 8-byte aligned on this stack frame.
+    unsafe { fib.collect_root_slots(&reg, &mut collected)? };
+    ensure(
+        collected.len() == 1,
+        "FiberStackRoots collects SP slot and skips FP slot",
+    )?;
+
+    let mut heap = MajorHeap::new(SimulatedMemoryPort::new());
+    let mut cache = DomainMajorSlabCache::new();
+    for words in [1_u64, 2, 3, 4] {
+        let ws = Wosize::new(words)?;
+        let _claim =
+            heap.alloc_shr_with_domain_cache(&mut cache, ws, BlockTag::Structured(0), 1)?;
+        // SAFETY: `heap` is idle; `cache` now owns a claimed slab for `ws`.
+        let fast = unsafe { cache.try_alloc_local_fast(ws, BlockTag::Structured(0), 1)? };
+        ensure(fast.is_some(), "unrolled try_alloc_local_fast hit")?;
+    }
+    heap.release_domain_slabs(&mut cache);
+    Ok(())
 }

@@ -579,6 +579,16 @@ pub enum OlangError {
         /// Detailed runtime error reason.
         reason: String,
     },
+
+    /// In-memory `melior` / MLIR `llvm` dialect operation construction or verification failure.
+    #[display("LLVM dialect build error in '{operation}': {reason}")]
+    #[from(ignore)]
+    LlvmDialectBuild {
+        /// Name or context of the `llvm` dialect operation or module being constructed.
+        operation: String,
+        /// Detailed builder or MLIR operation verifier failure message.
+        reason: String,
+    },
 }
 
 impl OlangError {
@@ -725,7 +735,8 @@ impl OlangError {
             | Self::MlirPassFailure { .. }
             | Self::LlvmCodegen { .. }
             | Self::NativeLink { .. }
-            | Self::RuntimeFault { .. } => self.format_sema_diagnostic(),
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. } => self.format_sema_diagnostic(),
         }
     }
 
@@ -822,7 +833,8 @@ impl OlangError {
             | Self::MlirPassFailure { .. }
             | Self::LlvmCodegen { .. }
             | Self::NativeLink { .. }
-            | Self::RuntimeFault { .. } => None,
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. } => None,
         }
     }
 }

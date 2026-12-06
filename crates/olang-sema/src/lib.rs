@@ -14,7 +14,7 @@ use olang_syntax::{
     parser::{parse_implementation_with_source_map, parse_interface_with_source_map},
     source_map::SourceMap,
 };
-use olang_types::compiler::ExprId;
+use olang_types::compiler::{ArrayStorageKind, ExprId, ScalarEqHint};
 
 /// Core expression, pattern, `let`, and type-declaration typechecker.
 pub mod checker;
@@ -81,6 +81,42 @@ pub struct TypedModule {
     pub ast_unit: Option<ImplementationUnit>,
     /// Logical `#line`-resolved [`SourceMap`] of the primary source unit.
     pub source_map: SourceMap,
+}
+
+impl TypedModule {
+    /// Classifies whether `expr_id`'s inferred type guarantees flat `Double_array_tag = 254` `f64` storage.
+    ///
+    /// # Arguments
+    /// * `expr_id` - Surface AST [`ExprId`] whose inferred type is queried.
+    ///
+    /// # Returns
+    /// [`ArrayStorageKind::UniformFloat64`] when `expr_id` resolves concretely to `floatarray`,
+    /// `Float.Array.t`, or `float array`; [`ArrayStorageKind::GenericValue`] otherwise (including
+    /// missing [`ExprId`] entries and uninstantiated polymorphic `'a array`).
+    #[must_use]
+    pub fn expr_array_storage_kind(&self, expr_id: ExprId) -> ArrayStorageKind {
+        let Some(&ty_id) = self.expr_types.get(&expr_id) else {
+            return ArrayStorageKind::GenericValue;
+        };
+        self.arena.resolve_array_storage_kind(ty_id)
+    }
+
+    /// Classifies whether `expr_id`'s inferred type admits tagged-immediate structural equality (`icmp`).
+    ///
+    /// # Arguments
+    /// * `expr_id` - Surface AST [`ExprId`] whose inferred type is queried.
+    ///
+    /// # Returns
+    /// [`ScalarEqHint::ImmediateScalar`] for `int`, `bool`, `char`, `unit`, and closed all-nullary
+    /// nominal variants; [`ScalarEqHint::GenericVal`] for floats, boxed ints, strings, aggregates,
+    /// extensible variants, polymorphic `'a`, or missing [`ExprId`] entries.
+    #[must_use]
+    pub fn expr_scalar_eq_hint(&self, expr_id: ExprId) -> ScalarEqHint {
+        let Some(&ty_id) = self.expr_types.get(&expr_id) else {
+            return ScalarEqHint::GenericVal;
+        };
+        self.arena.resolve_scalar_eq_hint(ty_id)
+    }
 }
 
 /// Type-checks a `.ml` implementation unit (automatically checking against a sibling `.mli` if present on `fs`!).

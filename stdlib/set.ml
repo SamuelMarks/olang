@@ -105,19 +105,19 @@ module type S = sig
 end
 
 (** Functor building a persistent height-balanced AVL set over [Ord]. *)
-module Make (Ord : OrderedType) = struct
+module Make (Ord : OrderedType) : S with type elt = Ord.t = struct
   (** Element type alias. *)
   type elt = Ord.t
 
   (** Height-balanced AVL tree node storing cached subtree height. *)
   type t =
-    | Empty
+    | Empty (** Empty AVL subtree sentinel. *)
     | Node of {
-        l : t;
-        v : elt;
-        r : t;
-        h : int;
-      }
+        l : t; (** Left subtree containing strictly smaller elements. *)
+        v : elt; (** Pivot element. *)
+        r : t; (** Right subtree containing strictly greater elements. *)
+        h : int; (** Cached subtree height ([>= 1]). *)
+      } (** Single-block AVL interior node. *)
 
   (** Returns cached height of subtree [s]. *)
   let height (s : t) : int =
@@ -177,16 +177,16 @@ module Make (Ord : OrderedType) = struct
   let rec add (x : elt) (s : t) : t =
     match s with
     | Empty -> singleton x
-    | Node ({ l; v; r; _ } as n) ->
+    | Node { l; v; r; _ } ->
       let c = Ord.compare x v in
       if c = 0 then
         s
       else if c < 0 then begin
         let ll = add x l in
-        if n.l == ll then s else bal ll v r
+        if l == ll then s else bal ll v r
       end else begin
         let rr = add x r in
-        if n.r == rr then s else bal l v rr
+        if r == rr then s else bal l v rr
       end
 
   (** Joins arbitrary-height ordered subtrees [l] and [r] around [v]. *)
@@ -264,28 +264,31 @@ module Make (Ord : OrderedType) = struct
         (join l v lr, pres, rr)
       end
 
-  (** Tests whether [x] belongs to [s]. *)
+  (** Tests whether [x] belongs to [s] via a zero-allocation [@tailcall] BST descent.
+      @param x Candidate element.
+      @param s Source set.
+      @return [true] if [x] belongs to [s]. *)
   let rec mem (x : elt) (s : t) : bool =
     match s with
     | Empty -> false
     | Node { l; v; r; _ } ->
       let c = Ord.compare x v in
-      c = 0 || mem x (if c < 0 then l else r)
+      if c = 0 then true else (mem [@tailcall]) x (if c < 0 then l else r)
 
   (** Removes [x] from [s] with physical sharing when absent. *)
   let rec remove (x : elt) (s : t) : t =
     match s with
     | Empty -> Empty
-    | Node ({ l; v; r; _ } as n) ->
+    | Node { l; v; r; _ } ->
       let c = Ord.compare x v in
       if c = 0 then
         internal_merge l r
       else if c < 0 then begin
         let ll = remove x l in
-        if n.l == ll then s else bal ll v r
+        if l == ll then s else bal ll v r
       end else begin
         let rr = remove x r in
-        if n.r == rr then s else bal l v rr
+        if r == rr then s else bal l v rr
       end
 
   (** Set union of [s1] and [s2]. *)
@@ -421,12 +424,12 @@ module Make (Ord : OrderedType) = struct
   let rec filter (p : elt -> bool) (s : t) : t =
     match s with
     | Empty -> Empty
-    | Node ({ l; v; r; _ } as n) ->
+    | Node { l; v; r; _ } ->
       let l' = filter p l in
       let pv = p v in
       let r' = filter p r in
       if pv then
-        if n.l == l' && n.r == r' then s else join l' v r'
+        if l == l' && r == r' then s else join l' v r'
       else
         concat l' r'
 
@@ -479,21 +482,27 @@ module Make (Ord : OrderedType) = struct
   (** Alias for {!min_elt_opt}. *)
   let choose_opt : t -> elt option = min_elt_opt
 
-  (** Finds the element equal to [x] under [Ord.compare], raising [Not_found] if absent. *)
+  (** Finds the element equal to [x] under [Ord.compare] via [@tailcall] descent, raising [Not_found] if absent.
+      @param x Lookup element.
+      @param s Source set.
+      @return Matching element stored in [s]. *)
   let rec find (x : elt) (s : t) : elt =
     match s with
     | Empty -> raise Not_found
     | Node { l; v; r; _ } ->
       let c = Ord.compare x v in
-      if c = 0 then v else find x (if c < 0 then l else r)
+      if c = 0 then v else (find [@tailcall]) x (if c < 0 then l else r)
 
-  (** Optional counterpart to {!find}. *)
+  (** Optional counterpart to {!find} with zero allocations along the descent path.
+      @param x Lookup element.
+      @param s Source set.
+      @return Optional matching element. *)
   let rec find_opt (x : elt) (s : t) : elt option =
     match s with
     | Empty -> None
     | Node { l; v; r; _ } ->
       let c = Ord.compare x v in
-      if c = 0 then Some v else find_opt x (if c < 0 then l else r)
+      if c = 0 then Some v else (find_opt [@tailcall]) x (if c < 0 then l else r)
 
   (** Helper for {!find_first}. *)
   let rec find_first_aux (v0 : elt) (f : elt -> bool) (s : t) : elt =

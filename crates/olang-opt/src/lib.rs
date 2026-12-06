@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use olang_error::{OlangError, OlangResult};
-use olang_lower_oml::run_opt_pipeline;
+use olang_lower_oml::{run_hloml_stack_alloc, run_opt_pipeline};
 use olang_mlir::{MlirBackendPort, MlirEngine, Unregistered};
 use olang_ports::fs::FsPort;
 use olang_types::{compiler::OptPassPipeline, paths::MlirSourcePath};
@@ -29,6 +29,8 @@ pub enum OptAction {
     RoundtripPrint,
     /// Execute a mid-end optimization or dialect conversion [`OptPassPipeline`].
     RunPipeline(OptPassPipeline),
+    /// Execute aggregate forwarding and non-escaping stack promotion (`--hloml-stack-alloc`).
+    RunHlomlStackAlloc,
     /// Split input on `// -----` and verify `// expected-error` expectations (`--verify-diagnostics`).
     VerifyDiagnostics,
     /// Print dynamically registered `olang` IRDL dialect names (`--dump-dialects`).
@@ -63,6 +65,7 @@ impl OlangOptArgs {
         for arg in raw_args {
             match arg.as_str() {
                 "--roundtrip" => action = OptAction::RoundtripPrint,
+                "--hloml-stack-alloc" => action = OptAction::RunHlomlStackAlloc,
                 "--verify-diagnostics" => action = OptAction::VerifyDiagnostics,
                 "--dump-dialects" => action = OptAction::DumpRegisteredDialects,
                 "-" if !saw_positional => {
@@ -188,6 +191,18 @@ pub fn execute_olang_opt(
                 ),
             };
             Ok(run_opt_pipeline(pipeline, &label, &content, &engine)?
+                .as_str()
+                .to_owned())
+        }
+        OptAction::RunHlomlStackAlloc => {
+            let (label, content) = match &args.input {
+                OptInputSource::Stdin => (String::from("<stdin>"), stdin_text.to_owned()),
+                OptInputSource::File(path) => (
+                    path.as_path().display().to_string(),
+                    fs.read_to_string(path.as_path())?,
+                ),
+            };
+            Ok(run_hloml_stack_alloc(&label, &content, &engine)?
                 .as_str()
                 .to_owned())
         }

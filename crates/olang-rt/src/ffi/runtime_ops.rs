@@ -22,8 +22,8 @@ use crate::value::{DecodedHeader, RuntimeValue};
 use super::{
     ActiveExnTrap, AllocTarget, alloc_block_internal, ensure_thread_domain_ptr, from_c_val,
     global_runtime, or_raise_invalid_arg, promote_current_domain_minor, raise_named_with_rust_str,
-    raise_raw_bucket_noreturn, to_c_val, untag_c_int, with_global_inner, with_thread_domain,
-    write_block_words_unchecked,
+    raise_raw_bucket_noreturn, to_c_val, untag_c_int, with_global_inner, with_global_roots_write,
+    with_thread_domain, write_block_words_unchecked,
 };
 
 /// Untags C integer `v` into a non-negative `usize`, raising `Invalid_argument` if negative or non-immediate.
@@ -57,6 +57,8 @@ fn untag_nonneg_usize(v: isize, subsystem: &'static str, reason: &'static str) -
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_call_gc(ds: *mut CamlDomainState, byte_size: i64) {
     let _ = byte_size;
+    let sp_anchor: u64 = 0;
+    let caller_sp = (&raw const sp_anchor).addr();
     let active_ds = if ds.is_null() {
         ensure_thread_domain_ptr()
     } else {
@@ -66,6 +68,7 @@ pub unsafe extern "C" fn olang_rt_call_gc(ds: *mut CamlDomainState, byte_size: i
     let dom = DomainId(unsafe { (*active_ds).domain_id });
     let _ = global_runtime().stw.poll_safepoint(dom);
     or_raise_invalid_arg(promote_current_domain_minor());
+    super::maybe_trigger_auto_major_at_safepoint(caller_sp);
 }
 
 /// Allocates a major-heap block directly from an encoded `GcHeaderWord` (`@olang_rt_alloc_shr`).
@@ -152,6 +155,22 @@ pub unsafe extern "C" fn olang_rt_lookup_method(obj: i64, tag_hash: i64, cache_s
     found.raw().cast_signed()
 }
 
+/// Registers a module-private 2-word `{ last_vtable, cached_closure }` inline method cache global
+/// so minor and major GC cycles reset it to `[0, 0]` (`@olang_rt_note_inline_method_cache`).
+///
+/// # Arguments
+/// * `slot_ptr` - Address of a static 2-word `[u64; 2]` inline method cache global.
+///
+/// # Safety
+/// Caller must pass the base pointer of a valid static 16-byte (`[u64; 2]`) global variable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_note_inline_method_cache(slot_ptr: *mut u64) {
+    let addr = slot_ptr.expose_provenance();
+    with_global_inner(|inner| {
+        let _ = inner.inline_method_cache_slots.insert(addr);
+    });
+}
+
 /// Binary-searches a sorted `(closure_i, tag_i)` method dispatch table at `vtable`.
 ///
 /// # Arguments
@@ -195,12 +214,110 @@ fn search_method_table(vtable: RuntimeValue, tag_hash: i64) -> OlangResult<Runti
     })
 }
 
-/// Invokes a saturated closure `code_addr` with `(ds, all_args[0..m])` (`1 <= m <= 6`).
+/// Stack-first argument/environment buffer avoiding heap `Vec` allocation when `len <= N`.
+#[derive(Debug)]
+pub enum InlineArgBuffer<const N: usize> {
+    /// Stack-resident `[u64; N]` storage for `len <= N` (`0` heap allocations).
+    Inline {
+        /// Inline fixed word array.
+        words: [u64; N],
+        /// Active element count (`<= N`).
+        len: usize,
+    },
+    /// Heap-allocated fallback used only for wide closures (`> N` words).
+    OverflowHeap(Vec<u64>),
+}
+
+impl<const N: usize> InlineArgBuffer<N> {
+    /// Copies an `i64` argument slice into stack storage (`len <= N`) or an overflow `Vec`.
+    ///
+    /// # Arguments
+    /// * `src` - Signed C-ABI argument slice.
+    ///
+    /// # Returns
+    /// Initialized [`InlineArgBuffer`].
+    #[must_use]
+    pub fn from_i64_slice(src: &[i64]) -> Self {
+        if src.len() <= N {
+            let mut words = [0_u64; N];
+            for (dst, &val) in words.iter_mut().zip(src.iter()) {
+                *dst = val.cast_unsigned();
+            }
+            Self::Inline {
+                words,
+                len: src.len(),
+            }
+        } else {
+            Self::OverflowHeap(src.iter().map(|&w| w.cast_unsigned()).collect())
+        }
+    }
+
+    /// Combines `env_len` captured words at `env_ptr` with `extra` argument words without `malloc` when `<= N`.
+    ///
+    /// # Arguments
+    /// * `env_ptr` - Pointer to `env_len` captured `u64` words inside the enclosing closure block.
+    /// * `env_len` - Number of captured words (`>= 0`).
+    /// * `extra` - Newly supplied argument words.
+    ///
+    /// # Returns
+    /// Initialized [`InlineArgBuffer`].
+    ///
+    /// # Safety
+    /// Caller must ensure `env_ptr` has `env_len` readable `u64` words.
+    #[must_use]
+    pub unsafe fn from_env_and_args(env_ptr: *const u64, env_len: usize, extra: &[u64]) -> Self {
+        let total = env_len.saturating_add(extra.len());
+        if total <= N {
+            let mut words = [0_u64; N];
+            for (i, slot) in words.iter_mut().take(env_len).enumerate() {
+                // SAFETY: `i < env_len` is readable at `env_ptr` per caller contract.
+                *slot = unsafe { env_ptr.add(i).read() };
+            }
+            let _ = words
+                .get_mut(env_len..total)
+                .map(|tail| tail.copy_from_slice(extra));
+            Self::Inline { words, len: total }
+        } else {
+            let mut vec = Vec::with_capacity(total);
+            for i in 0..env_len {
+                // SAFETY: `i < env_len` is readable at `env_ptr` per caller contract.
+                vec.push(unsafe { env_ptr.add(i).read() });
+            }
+            vec.extend_from_slice(extra);
+            Self::OverflowHeap(vec)
+        }
+    }
+
+    /// Borrows the active `u64` word slice.
+    ///
+    /// # Returns
+    /// Immutable slice of `len` `u64` words.
+    #[must_use]
+    pub fn as_slice(&self) -> &[u64] {
+        match self {
+            Self::Inline { words, len } => words.get(..*len).unwrap_or(&[]),
+            Self::OverflowHeap(v) => v.as_slice(),
+        }
+    }
+
+    /// Mutably borrows the active `u64` word slice (for GC shadow-stack root registration).
+    ///
+    /// # Returns
+    /// Mutable slice of `len` `u64` words.
+    pub fn as_mut_slice(&mut self) -> &mut [u64] {
+        match self {
+            Self::Inline { words, len } => words.get_mut(..*len).unwrap_or(&mut []),
+            Self::OverflowHeap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+/// Invokes a saturated closure `code_addr` with `(ds, all_args[0..m])` (`1 <= m <= 80`) without `Vec` allocation.
 ///
 /// # Arguments
 /// * `ds` - Executing `*mut CamlDomainState`.
 /// * `code_addr` - Compiled closure code address.
-/// * `all_args` - Captured environment words followed by explicit arguments.
+/// * `all_args` - Captured environment `u64` words followed by explicit arguments.
 ///
 /// # Returns
 /// Raw `i64` return word.
@@ -213,7 +330,7 @@ fn search_method_table(vtable: RuntimeValue, tag_hash: i64) -> OlangResult<Runti
 unsafe fn call_closure_code(
     ds: *mut CamlDomainState,
     code_addr: usize,
-    all_args: &[i64],
+    all_args: &[u64],
 ) -> OlangResult<i64> {
     if code_addr == 0 {
         return Err(OlangError::RuntimeFault {
@@ -229,7 +346,7 @@ unsafe fn call_closure_code(
                     code_addr,
                 )
             };
-            Ok(unsafe { f(ds, a0) })
+            Ok(unsafe { f(ds, a0.cast_signed()) })
         }
         [a0, a1] => {
             // SAFETY: Saturated 2-word closure call.
@@ -239,7 +356,7 @@ unsafe fn call_closure_code(
                     unsafe extern "C" fn(*mut CamlDomainState, i64, i64) -> i64,
                 >(code_addr)
             };
-            Ok(unsafe { f(ds, a0, a1) })
+            Ok(unsafe { f(ds, a0.cast_signed(), a1.cast_signed()) })
         }
         [a0, a1, a2] => {
             // SAFETY: Saturated 3-word closure call.
@@ -249,7 +366,7 @@ unsafe fn call_closure_code(
                     unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64) -> i64,
                 >(code_addr)
             };
-            Ok(unsafe { f(ds, a0, a1, a2) })
+            Ok(unsafe { f(ds, a0.cast_signed(), a1.cast_signed(), a2.cast_signed()) })
         }
         [a0, a1, a2, a3] => {
             // SAFETY: Saturated 4-word closure call.
@@ -259,7 +376,15 @@ unsafe fn call_closure_code(
                     unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64) -> i64,
                 >(code_addr)
             };
-            Ok(unsafe { f(ds, a0, a1, a2, a3) })
+            Ok(unsafe {
+                f(
+                    ds,
+                    a0.cast_signed(),
+                    a1.cast_signed(),
+                    a2.cast_signed(),
+                    a3.cast_signed(),
+                )
+            })
         }
         [a0, a1, a2, a3, a4] => {
             // SAFETY: Saturated 5-word closure call.
@@ -269,7 +394,16 @@ unsafe fn call_closure_code(
                     unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64, i64) -> i64,
                 >(code_addr)
             };
-            Ok(unsafe { f(ds, a0, a1, a2, a3, a4) })
+            Ok(unsafe {
+                f(
+                    ds,
+                    a0.cast_signed(),
+                    a1.cast_signed(),
+                    a2.cast_signed(),
+                    a3.cast_signed(),
+                    a4.cast_signed(),
+                )
+            })
         }
         [a0, a1, a2, a3, a4, a5] => {
             // SAFETY: Saturated 6-word closure call.
@@ -279,12 +413,22 @@ unsafe fn call_closure_code(
                     unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64, i64, i64) -> i64,
                 >(code_addr)
             };
-            Ok(unsafe { f(ds, a0, a1, a2, a3, a4, a5) })
+            Ok(unsafe {
+                f(
+                    ds,
+                    a0.cast_signed(),
+                    a1.cast_signed(),
+                    a2.cast_signed(),
+                    a3.cast_signed(),
+                    a4.cast_signed(),
+                    a5.cast_signed(),
+                )
+            })
         }
         _ if all_args.len() <= 80 => {
             let mut buf = [0_i64; 80];
             for (dst, &src) in buf.iter_mut().zip(all_args.iter()) {
-                *dst = src;
+                *dst = src.cast_signed();
             }
             // SAFETY: Calling multi-capture closure (`7..=80` words) via C ABI caller-cleaned args.
             Ok(unsafe { call_wide_closure_80(ds, code_addr, &buf) })
@@ -428,7 +572,7 @@ unsafe fn alloc_partial_closure(
     active_ds: *mut CamlDomainState,
     code_word: u64,
     new_arity: u64,
-    mut captured_u64: Vec<u64>,
+    captured_u64: &mut [u64],
 ) -> OlangResult<i64> {
     let new_wosize = captured_u64.len().saturating_add(2);
     // Root `captured_u64` across `alloc_block_internal` in case `young_ptr` overflows!
@@ -468,7 +612,8 @@ unsafe fn alloc_partial_closure(
     Ok(partial.raw().cast_signed())
 }
 
-/// Applies `closure_bits` to `args` handling exact saturation, partial application, and over-application.
+/// Applies `closure_bits` to `args` handling exact saturation, partial application, and over-application
+/// using stack-first [`InlineArgBuffer`] storage (`0` heap allocations for `<= 16` words).
 ///
 /// # Arguments
 /// * `ds` - Executing `*mut CamlDomainState` (or `NULL`).
@@ -493,11 +638,12 @@ unsafe fn apply_closure_slice(
     } else {
         ds
     };
-    let mut owned_args: Vec<u64> = args.iter().map(|&w| w.cast_unsigned()).collect();
+    let mut owned_args = InlineArgBuffer::<16>::from_i64_slice(args);
+    let total_arg_len = owned_args.as_slice().len();
     let mut arg_cursor: usize = 0;
 
     loop {
-        let rem_len = owned_args.len().saturating_sub(arg_cursor);
+        let rem_len = total_arg_len.saturating_sub(arg_cursor);
         let cl_rv = RuntimeValue::from_raw(closure_bits);
         // SAFETY: Caller guarantees `cl_rv` is a live `Closure_tag` or `Infix_tag` block.
         let hdr = unsafe { cl_rv.read_header()? };
@@ -534,42 +680,48 @@ unsafe fn apply_closure_slice(
             2
         };
         let env_len = parent_wosize.saturating_sub(env_start);
-        let mut captured_u64 = Vec::with_capacity(env_len.saturating_add(rem_len));
-        for i in 0..env_len {
-            // SAFETY: `env_start + i < parent_wosize`.
-            captured_u64.push(unsafe { parent_ptr.add(env_start.saturating_add(i)).read() });
-        }
+        // SAFETY: `env_start + env_len <= parent_wosize`.
+        let env_ptr = unsafe { parent_ptr.add(env_start).cast_const() };
 
         if rem_len < arity {
-            captured_u64.extend_from_slice(owned_args.get(arg_cursor..).unwrap_or(&[]));
+            let tail = owned_args.as_slice().get(arg_cursor..).unwrap_or(&[]);
+            // SAFETY: `env_ptr` has `env_len` readable captured words.
+            let mut partial_buf =
+                unsafe { InlineArgBuffer::<16>::from_env_and_args(env_ptr, env_len, tail) };
             let new_arity = u64::try_from(arity.saturating_sub(rem_len)).unwrap_or(1);
             // SAFETY: `active_ds` is the executing thread's valid `CamlDomainState`.
-            return unsafe { alloc_partial_closure(active_ds, code_word, new_arity, captured_u64) };
+            return unsafe {
+                alloc_partial_closure(active_ds, code_word, new_arity, partial_buf.as_mut_slice())
+            };
         }
 
-        captured_u64.extend_from_slice(
-            owned_args
-                .get(arg_cursor..arg_cursor.saturating_add(arity))
-                .unwrap_or(&[]),
-        );
+        let step_args = owned_args
+            .as_slice()
+            .get(arg_cursor..arg_cursor.saturating_add(arity))
+            .unwrap_or(&[]);
+        // SAFETY: `env_ptr` has `env_len` readable captured words.
+        let call_buf =
+            unsafe { InlineArgBuffer::<16>::from_env_and_args(env_ptr, env_len, step_args) };
         arg_cursor = arg_cursor.saturating_add(arity);
-        let call_words: Vec<i64> = captured_u64.iter().map(|&w| w.cast_signed()).collect();
         let code_addr = usize::try_from(code_word).unwrap_or(0);
-        if arg_cursor >= owned_args.len() {
+        if arg_cursor >= total_arg_len {
             // SAFETY: Final saturated step; no remaining `owned_args` needed afterward.
-            return unsafe { call_closure_code(active_ds, code_addr, &call_words) };
+            return unsafe { call_closure_code(active_ds, code_addr, call_buf.as_slice()) };
         }
         // Root unconsumed `owned_args[arg_cursor..]` across `call_closure_code`!
-        let rem_count = owned_args.len().saturating_sub(arg_cursor);
-        // SAFETY: `frame` is popped on both normal return and exception unwind (`catch_caml_exception` restores or we pop on Ok).
+        let rem_count = total_arg_len.saturating_sub(arg_cursor);
+        let rem_ptr = owned_args
+            .as_mut_slice()
+            .get_mut(arg_cursor..)
+            .map_or(ptr::null_mut(), <[u64]>::as_mut_ptr);
+        // SAFETY: `rem_frame` is popped on normal return and restored on unwind.
         let prev_roots = unsafe { (*active_ds).local_roots };
         let mut rem_frame = crate::domain::CamlRootsBlock {
             next: prev_roots,
             ntables: 1,
             nitems: isize::try_from(rem_count).unwrap_or(0),
             tables: [
-                // SAFETY: `arg_cursor < owned_args.len()`.
-                unsafe { owned_args.as_mut_ptr().add(arg_cursor) },
+                rem_ptr,
                 ptr::null_mut(),
                 ptr::null_mut(),
                 ptr::null_mut(),
@@ -577,10 +729,66 @@ unsafe fn apply_closure_slice(
             ],
         };
         unsafe { (*active_ds).local_roots = &raw mut rem_frame };
-        let step_res = unsafe { call_closure_code(active_ds, code_addr, &call_words) };
+        let step_res = unsafe { call_closure_code(active_ds, code_addr, call_buf.as_slice()) };
         unsafe { (*active_ds).local_roots = prev_roots };
         closure_bits = step_res?.cast_unsigned();
     }
+}
+
+/// Register-first exact-arity fast path for standalone `Closure_tag` blocks (`0..=3` captures) across `1..=4` arguments.
+///
+/// # Arguments
+/// * `ds` - Non-null or null `*mut CamlDomainState`.
+/// * `closure` - Raw `i64` closure word.
+/// * `args` - Supplied call arguments (`len` in `1..=4`).
+///
+/// # Returns
+/// `Some(result)` when `closure` is an exact-arity standalone `Closure_tag` with `0..=3` captures,
+/// or `None` to fall back to [`apply_closure_slice`].
+///
+/// # Safety
+/// Caller must pass valid OCaml runtime values.
+#[inline]
+unsafe fn try_fast_apply_exact(
+    ds: *mut CamlDomainState,
+    closure: i64,
+    args: &[i64],
+) -> Option<i64> {
+    if ds.is_null() || (closure & 1) != 0 || closure == 0 {
+        return None;
+    }
+    let addr = usize::try_from(closure.cast_unsigned()).unwrap_or(0);
+    let ptr = ptr::with_exposed_provenance::<u64>(addr);
+    // SAFETY: `closure` is a non-null aligned heap block pointer (`LSB == 0`).
+    let hdr_raw = unsafe { ptr.sub(1).read() };
+    if (hdr_raw & 0xFF) != u64::from(BlockTag::Closure.to_byte()) {
+        return None;
+    }
+    let wosize = usize::try_from(hdr_raw >> 10).unwrap_or(0);
+    if !(2..=5).contains(&wosize) {
+        return None;
+    }
+    // SAFETY: `wosize >= 2`, so words `0` (`code`) and `1` (`closinfo`) are readable.
+    let code_word = unsafe { ptr.read() };
+    // SAFETY: Word `1` is `closinfo`.
+    let closinfo = unsafe { ptr.add(1).read() };
+    let expected_closinfo = (u64::try_from(args.len()).unwrap_or(0) << 1) | 1;
+    if closinfo != expected_closinfo || code_word == 0 {
+        return None;
+    }
+    let code_addr = usize::try_from(code_word).unwrap_or(0);
+    let cap_len = wosize.saturating_sub(2);
+    let total = cap_len.saturating_add(args.len());
+    let mut call_words = [0_u64; 7];
+    for (idx, slot) in call_words.iter_mut().take(cap_len).enumerate() {
+        // SAFETY: `2 + idx < wosize`, so capture word is readable in `closure`.
+        *slot = unsafe { ptr.add(idx.saturating_add(2)).read() };
+    }
+    for (slot, &arg) in call_words.iter_mut().skip(cap_len).zip(args.iter()) {
+        *slot = arg.cast_unsigned();
+    }
+    // SAFETY: `total` is in `1..=7` (`0..=3` captures + `1..=4` args) and matches `closinfo` arity.
+    unsafe { call_closure_code(ds, code_addr, call_words.get(..total).unwrap_or(&[])) }.ok()
 }
 
 /// Applies `closure` to 1 argument `arg` (`@olang_rt_apply1`).
@@ -598,8 +806,105 @@ unsafe fn apply_closure_slice(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_apply1(ds: *mut CamlDomainState, closure: i64, arg: i64) -> i64 {
     let single = [arg];
+    // SAFETY: Caller passes valid runtime words; fast path validates tag, wosize, arity, and code pointer.
+    if let Some(fast) = unsafe { try_fast_apply_exact(ds, closure, &single) } {
+        return fast;
+    }
     // SAFETY: Delegating to `apply_closure_slice`.
     or_raise_invalid_arg(unsafe { apply_closure_slice(ds, closure.cast_unsigned(), &single) })
+}
+
+/// Applies `closure` to 2 arguments `(arg0, arg1)` without stack-array `alloca` in the caller (`@olang_rt_apply2`).
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `closure` - Raw closure `RuntimeValue`.
+/// * `arg0` - First argument word.
+/// * `arg1` - Second argument word.
+///
+/// # Returns
+/// Raw return `RuntimeValue`.
+///
+/// # Safety
+/// Caller must pass a live `Closure_tag` block `closure`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_apply2(
+    ds: *mut CamlDomainState,
+    closure: i64,
+    arg0: i64,
+    arg1: i64,
+) -> i64 {
+    let pair = [arg0, arg1];
+    // SAFETY: Caller passes valid runtime words; fast path validates tag, wosize, arity, and code pointer.
+    if let Some(fast) = unsafe { try_fast_apply_exact(ds, closure, &pair) } {
+        return fast;
+    }
+    // SAFETY: Delegating to `apply_closure_slice`.
+    or_raise_invalid_arg(unsafe { apply_closure_slice(ds, closure.cast_unsigned(), &pair) })
+}
+
+/// Applies `closure` to 3 arguments `(arg0, arg1, arg2)` (`@olang_rt_apply3`).
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `closure` - Raw closure `RuntimeValue`.
+/// * `arg0` - First argument word.
+/// * `arg1` - Second argument word.
+/// * `arg2` - Third argument word.
+///
+/// # Returns
+/// Raw return `RuntimeValue`.
+///
+/// # Safety
+/// Caller must pass a live `Closure_tag` block `closure`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_apply3(
+    ds: *mut CamlDomainState,
+    closure: i64,
+    arg0: i64,
+    arg1: i64,
+    arg2: i64,
+) -> i64 {
+    let triple = [arg0, arg1, arg2];
+    // SAFETY: Caller passes valid runtime words; fast path validates tag, wosize, arity, and code pointer.
+    if let Some(fast) = unsafe { try_fast_apply_exact(ds, closure, &triple) } {
+        return fast;
+    }
+    // SAFETY: Delegating to `apply_closure_slice`.
+    or_raise_invalid_arg(unsafe { apply_closure_slice(ds, closure.cast_unsigned(), &triple) })
+}
+
+/// Applies `closure` to 4 arguments `(arg0, arg1, arg2, arg3)` (`@olang_rt_apply4`).
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `closure` - Raw closure `RuntimeValue`.
+/// * `arg0` - First argument word.
+/// * `arg1` - Second argument word.
+/// * `arg2` - Third argument word.
+/// * `arg3` - Fourth argument word.
+///
+/// # Returns
+/// Raw return `RuntimeValue`.
+///
+/// # Safety
+/// Caller must pass a live `Closure_tag` block `closure`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_apply4(
+    ds: *mut CamlDomainState,
+    closure: i64,
+    arg0: i64,
+    arg1: i64,
+    arg2: i64,
+    arg3: i64,
+) -> i64 {
+    let quad = [arg0, arg1, arg2, arg3];
+    // SAFETY: Caller passes valid runtime words; fast path validates tag, wosize, arity, and code pointer.
+    if let Some(fast) = unsafe { try_fast_apply_exact(ds, closure, &quad) } {
+        return fast;
+    }
+    // SAFETY: Delegating to `apply_closure_slice`.
+    or_raise_invalid_arg(unsafe { apply_closure_slice(ds, closure.cast_unsigned(), &quad) })
 }
 
 /// Applies `closure` to `n` arguments at `args` (`@olang_rt_apply_n`).
@@ -1018,10 +1323,8 @@ pub unsafe extern "C" fn olang_rt_domain_spawn(closure: i64) -> i64 {
     let promoted_cl = raw_word.cast_signed();
     let mut pin_slot = Box::new(raw_word);
     let pin_addr = (&raw mut *pin_slot).expose_provenance();
-    with_global_inner(|inner| {
-        let _ = inner
-            .global_roots
-            .register_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
+    with_global_roots_write(|roots| {
+        let _ = roots.register_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
     });
 
     let handle = std::thread::spawn(move || {
@@ -1052,10 +1355,8 @@ pub unsafe extern "C" fn olang_rt_domain_spawn(closure: i64) -> i64 {
             }
         };
         let _ = promote_current_domain_minor();
-        with_global_inner(|inner| {
-            inner
-                .global_roots
-                .remove_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
+        with_global_roots_write(|roots| {
+            roots.remove_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
         });
         drop(pin_slot);
         super::detach_current_thread_domain();
@@ -1240,11 +1541,36 @@ pub unsafe extern "C" fn olang_rt_promote_shared(val: i64) -> i64 {
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_compare(v1: isize, v2: isize) -> isize {
+    if ((v1 & v2) & 1) != 0 {
+        let ord_i64 = match v1.cmp(&v2) {
+            core::cmp::Ordering::Less => -1_i64,
+            core::cmp::Ordering::Equal => 0_i64,
+            core::cmp::Ordering::Greater => 1_i64,
+        };
+        return to_c_val(RuntimeValue::from_i64_wrapping(ord_i64));
+    }
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::TotalOrder)
     });
     to_c_val(RuntimeValue::from_i64_wrapping(ord.to_total_i64()))
+}
+
+/// Direct `olang` runtime entry point for total structural comparison (`@olang_rt_caml_compare`).
+///
+/// # Arguments
+/// * `v1` - Left `value`.
+/// * `v2` - Right `value`.
+///
+/// # Returns
+/// Tagged OCaml `int` (`Val_int(-1)`, `Val_int(0)`, or `Val_int(1)`).
+///
+/// # Safety
+/// Caller must pass valid live OCaml `value`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_caml_compare(v1: isize, v2: isize) -> isize {
+    // SAFETY: Caller upholds `caml_compare` preconditions.
+    unsafe { caml_compare(v1, v2) }
 }
 
 /// IEEE-754 structural equality `caml_equal` (`=` in OCaml).
@@ -1260,11 +1586,31 @@ pub unsafe extern "C" fn caml_compare(v1: isize, v2: isize) -> isize {
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_equal(v1: isize, v2: isize) -> isize {
+    if ((v1 & v2) & 1) != 0 {
+        return to_c_val(RuntimeValue::from_bool(v1 == v2));
+    }
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::Ieee754)
     });
     to_c_val(RuntimeValue::from_bool(ord == StructuralOrdering::Equal))
+}
+
+/// Direct `olang` runtime entry point for IEEE-754 structural equality (`@olang_rt_caml_equal`).
+///
+/// # Arguments
+/// * `v1` - Left `value`.
+/// * `v2` - Right `value`.
+///
+/// # Returns
+/// `Val_true` or `Val_false`.
+///
+/// # Safety
+/// Caller must pass valid live OCaml `value`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_caml_equal(v1: isize, v2: isize) -> isize {
+    // SAFETY: Caller upholds `caml_equal` preconditions.
+    unsafe { caml_equal(v1, v2) }
 }
 
 /// IEEE-754 structural inequality `caml_notequal` (`<>` in OCaml).
@@ -1280,11 +1626,31 @@ pub unsafe extern "C" fn caml_equal(v1: isize, v2: isize) -> isize {
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_notequal(v1: isize, v2: isize) -> isize {
+    if ((v1 & v2) & 1) != 0 {
+        return to_c_val(RuntimeValue::from_bool(v1 != v2));
+    }
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::Ieee754)
     });
     to_c_val(RuntimeValue::from_bool(ord != StructuralOrdering::Equal))
+}
+
+/// Direct `olang` runtime entry point for IEEE-754 structural inequality (`@olang_rt_caml_notequal`).
+///
+/// # Arguments
+/// * `v1` - Left `value`.
+/// * `v2` - Right `value`.
+///
+/// # Returns
+/// `Val_true` or `Val_false`.
+///
+/// # Safety
+/// Caller must pass valid live OCaml `value`s.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_caml_notequal(v1: isize, v2: isize) -> isize {
+    // SAFETY: Caller upholds `caml_notequal` preconditions.
+    unsafe { caml_notequal(v1, v2) }
 }
 
 /// IEEE-754 structural `<` (`caml_lessthan`).
@@ -1392,6 +1758,11 @@ pub unsafe extern "C" fn caml_hash(count: isize, limit: isize, seed: isize, obj:
     let l = usize::try_from(untag_c_int(limit).max(0)).unwrap_or(0);
     let [s0, s1, s2, s3, ..] = untag_c_int(seed).to_le_bytes();
     let seed_u32 = u32::from_le_bytes([s0, s1, s2, s3]);
+    let raw = u64::from_ne_bytes(obj.to_ne_bytes());
+    if (raw & 1) != 0 && c > 0 && l > 0 {
+        let h30 = crate::compare::hash_immediate_u30(seed_u32, raw);
+        return to_c_val(RuntimeValue::from_i64_wrapping(i64::from(h30)));
+    }
     // SAFETY: Caller guarantees `obj` is a valid live `RuntimeValue`.
     let h = or_raise_invalid_arg(unsafe { seeded_hash(c, l, seed_u32, from_c_val(obj)) });
     to_c_val(RuntimeValue::from_int63(h))

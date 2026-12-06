@@ -279,4 +279,4 @@ module type S = sig
 end
 
 (** Functor building a persistent height-balanced AVL map over ordered keys. *)
-module Make (_ : OrderedType) : S
+module Make (Ord : OrderedType) : S with type key = Ord.t

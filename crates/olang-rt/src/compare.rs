@@ -385,11 +385,53 @@ pub unsafe fn compare_values(
     right: RuntimeValue,
     policy: FloatNanPolicy,
 ) -> OlangResult<StructuralOrdering> {
-    let mut stack: Vec<(RuntimeValue, RuntimeValue)> = vec![(left, right)];
+    let la = left.raw();
+    let rb = right.raw();
+    if ((la & rb) & 1) != 0 {
+        if la == rb {
+            return Ok(StructuralOrdering::Equal);
+        }
+        return Ok(if la.cast_signed() < rb.cast_signed() {
+            StructuralOrdering::Less
+        } else {
+            StructuralOrdering::Greater
+        });
+    }
+    if la == rb && policy == FloatNanPolicy::TotalOrder {
+        return Ok(StructuralOrdering::Equal);
+    }
+    // SAFETY: Caller upholds `compare_values` liveness invariants.
+    unsafe { compare_values_slow(left, right, policy) }
+}
+
+/// Iterative graph-walking fallback for [`compare_values`] when at least one operand is a heap block.
+///
+/// # Arguments
+/// * `left` - Left [`RuntimeValue`].
+/// * `right` - Right [`RuntimeValue`].
+/// * `policy` - [`FloatNanPolicy`] (`TotalOrder` vs `Ieee754`).
+///
+/// # Returns
+/// [`StructuralOrdering`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on functional/abstract values or malformed headers.
+///
+/// # Safety
+/// Caller must ensure `left`, `right`, and all reachable heap blocks are valid live [`RuntimeValue`]s.
+unsafe fn compare_values_slow(
+    left: RuntimeValue,
+    right: RuntimeValue,
+    policy: FloatNanPolicy,
+) -> OlangResult<StructuralOrdering> {
+    let mut next_pair: Option<(RuntimeValue, RuntimeValue)> = Some((left, right));
+    let mut stack: Vec<(RuntimeValue, RuntimeValue)> = Vec::new();
     let mut visited_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
 
-    while let Some((a, b)) = stack.pop() {
-        if a == b && (policy == FloatNanPolicy::TotalOrder || a.is_immediate()) {
+    while let Some((a, b)) = next_pair.take().or_else(|| stack.pop()) {
+        let ra = a.raw();
+        let rb_cur = b.raw();
+        if ra == rb_cur && ((ra & 1) != 0 || policy == FloatNanPolicy::TotalOrder) {
             continue;
         }
 
@@ -597,6 +639,20 @@ pub fn murmur3_hash_bytes(mut h: u32, bytes: &[u8]) -> u32 {
     h ^ len_u32
 }
 
+/// Computes the 30-bit unsigned Murmur3-32 hash of a tagged 63-bit immediate in registers.
+///
+/// # Arguments
+/// * `seed` - 32-bit hash seed.
+/// * `raw_imm` - Raw 64-bit tagged immediate word (`(raw_imm & 1) == 1`).
+///
+/// # Returns
+/// Non-negative 30-bit unsigned hash (`0..=0x3FFF_FFFF`).
+#[inline]
+#[must_use]
+pub const fn hash_immediate_u30(seed: u32, raw_imm: u64) -> u32 {
+    murmur3_finalize(murmur3_mix_u64(seed, raw_imm)) & 0x3FFF_FFFF
+}
+
 /// Computes OCaml 5's bounded breadth-first Murmur3-32 seeded structural hash (`caml_hash`).
 ///
 /// # Arguments
@@ -619,6 +675,12 @@ pub unsafe fn seeded_hash(
     seed: u32,
     root: RuntimeValue,
 ) -> OlangResult<OcamlInt63> {
+    let raw = root.raw();
+    if (raw & 1) != 0 && meaningful_limit > 0 && total_limit > 0 {
+        let final_u30 = hash_immediate_u30(seed, raw);
+        return Ok(OcamlInt63::from_wrapping_i64(i64::from(final_u30)));
+    }
+
     let mut h = seed;
     let mut meaningful = meaningful_limit;
     let mut remaining_nodes = total_limit;

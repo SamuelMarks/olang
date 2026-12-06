@@ -13,14 +13,20 @@ pub mod ocmx;
 /// Hexagonal [`LlvmTargetPort`] trait, domain configuration types, and [`MockLlvmTarget`] test double.
 pub mod port;
 
-pub use llvm_backend::{BackendFault, Llvm23TargetBackend, initialize_llvm_23_targets};
+pub use llvm_backend::{
+    BackendFault, Llvm23TargetBackend, ReusableMlirTranslationContext, initialize_llvm_23_targets,
+    normalize_bitcode_triple,
+};
 pub use ocmx::{
-    ConstantClosureSummary, ExportedSymbolSummary, InlineableFunctionSummary, OCMX_MAGIC,
-    OcmxSummary, SymbolArity, sha256_payload,
+    ConstantClosureSummary, CrossModuleInlineMode, DirectCallAbi, ExactArity,
+    ExportedSymbolSummary, ImportedOcmxTable, InlinableHlomlSnippet, InlineableFunctionSummary,
+    MAX_INLINEABLE_HLOML_OPS, OCMX_MAGIC, OcmxExportSymbol, OcmxSummary, PurityFlag, SymbolArity,
+    UncurriedSymbolName, classify_hloml_fn_purity, sha256_payload,
 };
 pub use port::{
-    CodegenArtifactKind, CodegenOutput, CodegenRequest, DebugInfoMode, FramePointerMode,
-    LlvmIrModule, LlvmTargetPort, MockCodegenFault, MockLlvmTarget, SourceUnitMetadata,
+    CodegenArtifactKind, CodegenOptions, CodegenOutput, CodegenRequest, DebugInfoMode,
+    FramePointerMode, GcRootLoweringMode, LlvmIrModule, LlvmTargetPort, LtoMode, MlirDialectPurity,
+    MockCodegenFault, MockLlvmTarget, SourceUnitMetadata, StartupEntrySpec,
     compile_llvm_dialect_module,
 };
 

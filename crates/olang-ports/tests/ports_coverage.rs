@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
-    fs::{FsPort, InMemoryFs, StdFs},
+    fs::{FileStatMetadata, FsPort, InMemoryFs, StdFs},
     http::{ArchiveUrl, CurlProcessFetcher, HttpArchivePort, StubArchiveFetcher},
     process::{CommandOutput, CommandSpec, OSProcessRunner, ProcessPort, RecordedProcessRunner},
 };
@@ -66,6 +66,20 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
 
     let txt_path = root.join("nested").join("hello.txt");
     fs.write_bytes(&txt_path, b"bonjour")?;
+    let stat_ok = fs.file_stat(&txt_path)?;
+    let stat_other = FileStatMetadata {
+        byte_len: 99,
+        mtime_secs: stat_ok.mtime_secs,
+        mtime_nanos: stat_ok.mtime_nanos,
+    };
+    check(
+        stat_ok.byte_len == 7
+            && stat_ok == clone_val(&stat_ok)
+            && stat_ok != stat_other
+            && !format!("{stat_ok:?}").is_empty()
+            && fs.file_stat(&root.join("nope")).is_err(),
+        "StdFs::file_stat ok, missing err, and FileStatMetadata traits",
+    )?;
     check(
         fs.read_to_string(&txt_path)? == "bonjour",
         "read_to_string ok",
@@ -157,6 +171,15 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
     check(!mem.exists(Path::new("/repo/missing")), "missing false")?;
 
     mem.write_bytes(Path::new("/repo/sub/a.ml"), b"let x = 1")?;
+    mem.set_virtual_mtime("/repo/sub/a.ml", 1_700_000_999, 42);
+    let mem_stat = mem.file_stat(Path::new("/repo/sub/a.ml"))?;
+    check(
+        mem_stat.byte_len == 9
+            && mem_stat.mtime_secs == 1_700_000_999
+            && mem_stat.mtime_nanos == 42
+            && mem.file_stat(Path::new("/missing")).is_err(),
+        "InMemoryFs::file_stat and set_virtual_mtime",
+    )?;
     mem.write_bytes(Path::new("/other/b.ml"), &[0xFF_u8])?;
     mem.write_bytes(Path::new(""), b"rootless")?;
 
@@ -213,8 +236,9 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
         "fault list",
     )?;
     check(
-        mem.set_executable(Path::new("/fault")).is_err(),
-        "fault chmod",
+        mem.set_executable(Path::new("/fault")).is_err()
+            && mem.file_stat(Path::new("/fault")).is_err(),
+        "fault chmod and file_stat",
     )?;
     Ok(())
 }

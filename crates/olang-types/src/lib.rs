@@ -2,7 +2,9 @@
 //! Strongly typed domain primitives for paths, spans, provenance, OCaml 5 ABI, and harness modes.
 //!
 //! All domain boundaries across the `olang` workspace exchange validated types from this crate
-//! rather than raw strings, unchecked integers, or boolean flags.
+//! rather than raw strings, unchecked integers, or boolean flags. Includes optimization and
+//! representation domain enums ([`ArrayStorageKind`], [`BoundsCheckMode`], [`AllocPlacement`],
+//! [`EffectFusionKind`], [`GcLeafStatus`], and [`ScalarEqHint`]) re-exported at the crate root.
 
 /// Validated compiler optimization levels, target triples, arena IDs, and OCaml 5.5.2 identifiers.
 pub mod compiler;
@@ -16,3 +18,7 @@ pub mod paths;
 pub mod provenance;
 /// 1-based line/column numbers and byte-offset source spans.
 pub mod span;
+
+pub use compiler::{
+    AllocPlacement, ArrayStorageKind, BoundsCheckMode, EffectFusionKind, GcLeafStatus, ScalarEqHint,
+};

@@ -234,6 +234,14 @@ fn olang_opt_pass_pipelines_cover_all_flags_and_inputs() -> OlangResult<()> {
         "--convert-oml-to-llvm emits llvm.func + frametable",
     )?;
 
+    let oml_sp_args = OlangOptArgs::parse(&[String::from("--convert-oml-to-llvm-statepoints")])?;
+    let mut b_sp = MeliorBackend::new();
+    let sp_out = execute_olang_opt(&oml_sp_args, &mem, &oml_opt_out, &mut b_sp)?;
+    check(
+        sp_out.contains("statepoint-example"),
+        "--convert-oml-to-llvm-statepoints emits statepoint GC attribute",
+    )?;
+
     let missing_pipe =
         OlangOptArgs::parse(&[String::from("--O2"), String::from("/p/missing.mlir")])?;
     let mut b_miss = MeliorBackend::new();
@@ -246,6 +254,60 @@ fn olang_opt_pass_pipelines_cover_all_flags_and_inputs() -> OlangResult<()> {
     check(
         execute_olang_opt(&bad_pipe, &mem, "bad mlir", &mut b_bad).is_err(),
         "RunPipeline parse err",
+    )?;
+    Ok(())
+}
+
+/// Covers `--hloml-stack-alloc` over stdin, files, and error branches in `olang-opt`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn olang_opt_stack_alloc_flag_covered() -> OlangResult<()> {
+    let mem = InMemoryFs::new();
+    let stack_stdin = OlangOptArgs::parse(&[String::from("--hloml-stack-alloc")])?;
+    check(
+        stack_stdin.action == OptAction::RunHlomlStackAlloc
+            && stack_stdin == clone_val(&stack_stdin)
+            && !format!("{:?}", stack_stdin.action).is_empty(),
+        "RunHlomlStackAlloc parsed and derived traits",
+    )?;
+    let stack_ir = r#"module {
+  func.func @sa(%a: !hloml.int, %idx: !hloml.int) -> !hloml.int {
+    %t = "hloml.construct_tuple"(%a, %a) : (!hloml.int, !hloml.int) -> !hloml.tuple
+    %v = "hloml.project_field"(%t, %idx) : (!hloml.tuple, !hloml.int) -> !hloml.int
+    return %v : !hloml.int
+  }
+}
+"#;
+    let mut b_stdin = MeliorBackend::new();
+    let promoted_stdin = execute_olang_opt(&stack_stdin, &mem, stack_ir, &mut b_stdin)?;
+    check(
+        promoted_stdin.contains("hloml.stack_construct_tuple"),
+        "RunHlomlStackAlloc stdin promotes non-escaping tuple",
+    )?;
+
+    let mut b_bad_stdin = MeliorBackend::new();
+    check(
+        execute_olang_opt(&stack_stdin, &mem, "bad mlir", &mut b_bad_stdin).is_err(),
+        "RunHlomlStackAlloc stdin parse err",
+    )?;
+
+    let stack_file = OlangOptArgs::parse(&[
+        String::from("--hloml-stack-alloc"),
+        String::from("sa_unit.mlir"),
+    ])?;
+    let mut b_missing = MeliorBackend::new();
+    check(
+        execute_olang_opt(&stack_file, &mem, "", &mut b_missing).is_err(),
+        "RunHlomlStackAlloc missing file err",
+    )?;
+    mem.write_bytes(Path::new("sa_unit.mlir"), stack_ir.as_bytes())?;
+    let mut b_file = MeliorBackend::new();
+    let promoted_file = execute_olang_opt(&stack_file, &mem, "", &mut b_file)?;
+    check(
+        promoted_file.contains("hloml.stack_construct_tuple"),
+        "RunHlomlStackAlloc file ok",
     )?;
     Ok(())
 }

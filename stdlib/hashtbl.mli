@@ -320,7 +320,7 @@ module type S = sig
 end
 
 (** Functor building a monomorphic-key hash table over an unseeded hashed key module. *)
-module Make (_ : HashedType) : S
+module Make (H : HashedType) : S with type key = H.t
 
 (** Input signature for {!MakeSeeded} (seeded custom key equality and hash). *)
 module type SeededHashedType = sig
@@ -468,4 +468,4 @@ module type SeededS = sig
 end
 
 (** Functor building a randomized/seeded monomorphic-key hash table over a seeded hashed key module. *)
-module MakeSeeded (_ : SeededHashedType) : SeededS
+module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t

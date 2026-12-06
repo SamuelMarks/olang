@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_fuzz_gen::{
-    DeterministicRng, SynthContext, SynthProgram, SynthStep, normalize_batch_toolchain,
-    run_fuzz_batch, shrink_failing_program,
+    DeterministicRng, FuzzConstructKind, SynthContext, SynthProgram, SynthStep,
+    normalize_batch_toolchain, run_fuzz_batch, shrink_failing_program,
 };
 use olang_oracle::{OracleToolchain, run_diff_oracle};
 use olang_ports::{
@@ -49,35 +49,12 @@ fn clone_val<T: Clone>(val: &T) -> T {
     val.clone()
 }
 
-/// Exercises [`DeterministicRng`], [`SynthContext`], [`SynthStep`], [`SynthProgram`], and `render_ocaml_source`.
+/// Builds a canonical 12-variant [`SynthStep`] vector covering every [`FuzzConstructKind`].
 ///
-/// # Errors
-/// Returns an [`OlangError`] on unexpected test results.
-#[test]
-fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<()> {
-    let mut rng_a = DeterministicRng::new(DeterministicSeed::new(42));
-    let mut rng_b = clone_val(&rng_a);
-    let rng_c = DeterministicRng::new(DeterministicSeed::new(99));
-    check(
-        rng_a == rng_b && rng_a != rng_c && !format!("{rng_a:?}").is_empty(),
-        "DeterministicRng traits",
-    )?;
-
-    let bound = NonZeroUsize::MIN.saturating_add(6);
-    let idx_a = rng_a.next_index(bound);
-    let idx_b = rng_b.next_index(bound);
-    check(idx_a == idx_b && idx_a < 7, "next_index deterministic")?;
-    let small = rng_a.next_small_i32();
-    check((-50..=50).contains(&small), "next_small_i32 bounds")?;
-
-    let ctx_default = SynthContext::default();
-    let ctx_clone = clone_val(&ctx_default);
-    check(
-        ctx_default == ctx_clone && !format!("{ctx_default:?}").is_empty(),
-        "SynthContext default/clone/eq/debug",
-    )?;
-
-    let all_steps = vec![
+/// # Returns
+/// Vector containing one instance of each of the 12 [`SynthStep`] variants.
+fn build_all_twelve_steps() -> Vec<SynthStep> {
+    vec![
         SynthStep::AdtPatternMatch { a: 10, b: 3 },
         SynthStep::ClosureAndFunctor {
             capture: -4,
@@ -105,11 +82,89 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
             poly_arg: 21,
             module_seed: 12,
         },
-    ];
-    for step in &all_steps {
+        SynthStep::StackEscapeTupleOptionLoop {
+            base: 6,
+            stride: -2,
+            iters: 4,
+        },
+        SynthStep::StaticFloatArrayReductionLoop {
+            seed_val: 5,
+            delta: 3,
+            len: 6,
+        },
+        SynthStep::MultiArmEffectFusion {
+            first_arg: 9,
+            second_delta: 4,
+            gain: 2,
+        },
+        SynthStep::MutableInlineRecordLoop {
+            head_init: 7,
+            tail_init: 11,
+            step_delta: 3,
+            rounds: 4,
+        },
+    ]
+}
+
+/// Exercises [`DeterministicRng`], [`FuzzConstructKind`], [`SynthContext`], [`SynthStep`], [`SynthProgram`], and `render_ocaml_source`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<()> {
+    let mut rng_a = DeterministicRng::new(DeterministicSeed::new(42));
+    let mut rng_b = clone_val(&rng_a);
+    let rng_c = DeterministicRng::new(DeterministicSeed::new(99));
+    check(
+        rng_a == rng_b && rng_a != rng_c && !format!("{rng_a:?}").is_empty(),
+        "DeterministicRng traits",
+    )?;
+
+    let bound = NonZeroUsize::MIN.saturating_add(6);
+    let idx_a = rng_a.next_index(bound);
+    let idx_b = rng_b.next_index(bound);
+    check(idx_a == idx_b && idx_a < 7, "next_index deterministic")?;
+    let small = rng_a.next_small_i32();
+    check((-50..=50).contains(&small), "next_small_i32 bounds")?;
+    let cnt = rng_a.next_bounded_u8(2, 6);
+    let degenerate_cnt = rng_a.next_bounded_u8(5, 3);
+    check(
+        (2..=6).contains(&cnt) && degenerate_cnt == 5,
+        "next_bounded_u8 bounds and inverted min/max clamp",
+    )?;
+
+    for (slot, expected_kind) in FuzzConstructKind::ALL.iter().copied().enumerate() {
+        let mapped = FuzzConstructKind::from_slot(slot);
+        let cloned = clone_val(&mapped);
+        let sampled_step = SynthStep::sample_for_kind(mapped, &mut rng_a);
         check(
-            step == &clone_val(step) && !format!("{step:?}").is_empty(),
-            "SynthStep traits",
+            mapped == expected_kind
+                && mapped == cloned
+                && sampled_step.construct_kind() == expected_kind
+                && !format!("{mapped:?}").is_empty(),
+            "FuzzConstructKind slot/sample/traits",
+        )?;
+    }
+    check(
+        FuzzConstructKind::from_slot(99) == FuzzConstructKind::MutableInlineRecordLoop
+            && FuzzConstructKind::AdtPatternMatch != FuzzConstructKind::MutableInlineRecordLoop,
+        "FuzzConstructKind overflow slot and ne",
+    )?;
+
+    let ctx_default = SynthContext::default();
+    let ctx_clone = clone_val(&ctx_default);
+    check(
+        ctx_default == ctx_clone && !format!("{ctx_default:?}").is_empty(),
+        "SynthContext default/clone/eq/debug",
+    )?;
+
+    let all_steps = build_all_twelve_steps();
+    for (idx, step) in all_steps.iter().enumerate() {
+        check(
+            step == &clone_val(step)
+                && step.construct_kind() == FuzzConstructKind::from_slot(idx)
+                && !format!("{step:?}").is_empty(),
+            "SynthStep traits and construct_kind",
         )?;
     }
     check(all_steps.first() != all_steps.last(), "SynthStep ne")?;
@@ -119,7 +174,7 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
         "step_count 0 rejected",
     )?;
 
-    let generated = SynthProgram::generate(DeterministicSeed::new(12345), 128)?;
+    let generated = SynthProgram::generate(DeterministicSeed::new(12345), 256)?;
     let generated_clone = clone_val(&generated);
     let manual = SynthProgram {
         seed: DeterministicSeed::new(7),
@@ -131,22 +186,53 @@ fn synthesizer_rng_and_rendering_cover_all_variants_and_traits() -> OlangResult<
         "SynthProgram traits",
     )?;
 
-    let manual_src = manual.render_ocaml_source();
-    let ocaml_src = generated.render_ocaml_source();
-    for rendered in [&manual_src, &ocaml_src] {
+    for required_kind in FuzzConstructKind::ALL {
         check(
-            rendered.contains("SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception")
-                && rendered.contains("Effect.Deep.match_with")
-                && rendered.contains("Effect.Shallow.fiber")
-                && rendered.contains("Atomic.fetch_and_add")
-                && rendered.contains("Bump")
-                && rendered.contains("effect (StepMatch")
-                && rendered.contains("(~x, ~y)")
-                && rendered.contains(": int iarray")
-                && rendered.contains("[%atomic.loc")
-                && rendered.contains("(f : 'a. 'a -> 'a)")
-                && rendered.contains("(module M : SEED)"),
-            "rendered OCaml source contains all 8 OCaml 5.0-5.5 construct families",
+            generated
+                .steps
+                .iter()
+                .any(|s| s.construct_kind() == required_kind),
+            "256-step seeded synthesis covers every FuzzConstructKind variant",
+        )?;
+    }
+
+    assert_rendered_ocaml_invariants(&manual.render_ocaml_source())?;
+    assert_rendered_ocaml_invariants(&generated.render_ocaml_source())
+}
+
+/// Verifies that a rendered OCaml `.ml` program contains SPDX, `(** ... *)` doc comments, and all 12 construct families.
+///
+/// # Arguments
+/// * `rendered` - Rendered OCaml source string produced by [`SynthProgram::render_ocaml_source`].
+///
+/// # Errors
+/// Returns an [`OlangError`] if any required header or construct marker is absent.
+fn assert_rendered_ocaml_invariants(rendered: &str) -> OlangResult<()> {
+    let required_markers = [
+        "SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception",
+        "(** Deterministic clean-room synthesized OCaml 5",
+        "Cons of { mutable v : int; next : t }",
+        "Effect.Deep.match_with",
+        "Effect.Shallow.fiber",
+        "Atomic.fetch_and_add",
+        "Bump",
+        "effect (StepMatch",
+        "(~x, ~y)",
+        ": int iarray",
+        "[%atomic.loc",
+        "(f : 'a. 'a -> 'a)",
+        "(module M : SEED)",
+        "esc_tup_",
+        "local_opt_",
+        ": float array = Array.make",
+        "effect (StepFuseRead",
+        "effect (StepFuseAcc",
+        "cell.v <- cell.v +",
+    ];
+    for marker in required_markers {
+        check(
+            rendered.contains(marker),
+            "rendered OCaml source contains SPDX, doc comments, and all 12 construct families",
         )?;
     }
     Ok(())
@@ -167,36 +253,47 @@ fn shrink_failing_program_covers_all_loop_and_predicate_branches() -> OlangResul
         context: SynthContext::default(),
         steps: vec![
             SynthStep::ShallowEffectHandler { base: 1 },
-            SynthStep::EffectMatchSyntax {
-                performed: 2,
-                offset: 5,
+            SynthStep::StackEscapeTupleOptionLoop {
+                base: 2,
+                stride: 3,
+                iters: 2,
             },
-            SynthStep::LabeledTupleIarrayAtomicLoc {
-                x: 3,
-                y: 4,
-                delta: 1,
+            SynthStep::MultiArmEffectFusion {
+                first_arg: 4,
+                second_delta: 5,
+                gain: 1,
             },
-            SynthStep::PolyParamAndModularExplicit {
-                poly_arg: 9,
-                module_seed: 6,
+            SynthStep::StaticFloatArrayReductionLoop {
+                seed_val: 3,
+                delta: 2,
+                len: 4,
+            },
+            SynthStep::MutableInlineRecordLoop {
+                head_init: 6,
+                tail_init: 8,
+                step_delta: 1,
+                rounds: 3,
             },
         ],
     };
 
-    let target_a = SynthStep::EffectMatchSyntax {
-        performed: 2,
-        offset: 5,
+    let target_a = SynthStep::MultiArmEffectFusion {
+        first_arg: 4,
+        second_delta: 5,
+        gain: 1,
     };
-    let target_b = SynthStep::PolyParamAndModularExplicit {
-        poly_arg: 9,
-        module_seed: 6,
+    let target_b = SynthStep::MutableInlineRecordLoop {
+        head_init: 6,
+        tail_init: 8,
+        step_delta: 1,
+        rounds: 3,
     };
     let shrunk_to_two = shrink_failing_program(&multi, &mut |cand| {
         cand.steps.contains(&target_a) && cand.steps.contains(&target_b)
     });
     check(
         shrunk_to_two.steps == vec![target_a, target_b],
-        "shrunk preserving required OCaml 5.3 and 5.5 steps",
+        "shrunk preserving required multi-arm effect and mutable inline-record steps",
     )?;
 
     let shrunk_to_one = shrink_failing_program(&multi, &mut |_cand| true);
@@ -431,7 +528,7 @@ fn assert_toolchain_normalization_and_retries(
     )
 }
 
-/// Exercises [`run_fuzz_batch`] end-to-end against installed OCaml 5.x `ocamlc.opt` and `ocamlopt.opt`.
+/// Exercises [`run_fuzz_batch`] and all 12 [`SynthStep`] variants end-to-end against installed OCaml 5.x.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected calibration failures.
@@ -471,35 +568,7 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
         let all_variants_prog = SynthProgram {
             seed: DeterministicSeed::new(99),
             context: SynthContext::default(),
-            steps: vec![
-                SynthStep::AdtPatternMatch { a: 8, b: 3 },
-                SynthStep::ClosureAndFunctor {
-                    capture: 4,
-                    functor_seed: 7,
-                },
-                SynthStep::DeepEffectHandler {
-                    performed: 5,
-                    multiplier: 3,
-                },
-                SynthStep::ShallowEffectHandler { base: 9 },
-                SynthStep::AtomicSequence {
-                    initial: 2,
-                    delta: 6,
-                },
-                SynthStep::EffectMatchSyntax {
-                    performed: 11,
-                    offset: 4,
-                },
-                SynthStep::LabeledTupleIarrayAtomicLoc {
-                    x: 12,
-                    y: 7,
-                    delta: 5,
-                },
-                SynthStep::PolyParamAndModularExplicit {
-                    poly_arg: 19,
-                    module_seed: 14,
-                },
-            ],
+            steps: build_all_twelve_steps(),
         };
         let all_ml = live_dir.join_indexed_ml("all_variants", 0);
         StdFs.write_bytes(
@@ -518,7 +587,7 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
         );
         let live_res = run_fuzz_batch(
             DeterministicSeed::new(42),
-            4,
+            8,
             &live_dir,
             OracleRunMode::CalibrateBytecodeVsNative,
             &live_tc,
@@ -528,8 +597,8 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
         let _ = StdFs.remove_dir_all(live_dir.as_path());
         let _ = all_res?;
         check(
-            live_res? == 4,
-            "live OCaml 5.5.2 calibrated 4 synthesized programs",
+            live_res? == 8,
+            "live OCaml 5.5.2 calibrated 8 synthesized 12-step programs",
         )?;
     }
     Ok(())

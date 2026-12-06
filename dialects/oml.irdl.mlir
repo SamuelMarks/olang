@@ -378,4 +378,30 @@ irdl.dialect @oml {
     irdl.operands(live_roots: variadic %v)
     irdl.results()
   }
+
+  /// Loads an unboxed `f64` scalar from a `Double_array_tag = 254` `!oml.value` block at `index`.
+  irdl.operation @float_array_get {
+    %arr = irdl.base @oml::@value
+    %idx = irdl.any
+    %elem = irdl.any
+    irdl.operands(array: %arr, index: %idx)
+    irdl.results(elem: %elem)
+  }
+
+  /// Stores an unboxed `f64` scalar into a `Double_array_tag = 254` `!oml.value` block at `index` without `caml_modify`.
+  irdl.operation @float_array_set {
+    %arr = irdl.base @oml::@value
+    %idx = irdl.any
+    %val = irdl.any
+    irdl.operands(array: %arr, index: %idx, value: %val)
+    irdl.results()
+  }
+
+  /// Allocates a non-escaping GC-headered block on the function entry `alloca` stack frame.
+  irdl.operation @alloc_stack_block {
+    %hdr = irdl.base @oml::@header
+    %blk = irdl.base @oml::@value
+    irdl.operands(header: %hdr)
+    irdl.results(block: %blk)
+  }
 }

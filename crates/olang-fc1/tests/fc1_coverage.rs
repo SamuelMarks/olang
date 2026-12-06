@@ -304,6 +304,107 @@ fn check_fc1_mlir_phases(
             "MLIR backend failure propagated",
         )?;
     }
+
+    // Verify imported `.ocmx` direct-call lowering in `-emit-hloml` and `-emit-oml`:
+    mem.write_bytes(Path::new("/ocmx_inc/extm.mli"), b"val inc : int -> int\n")?;
+    let cmi_ext = Fc1Command::parse(&[
+        String::from("-emit-cmi"),
+        String::from("-o"),
+        String::from("/ocmx_inc/extm.ocmi"),
+        String::from("/ocmx_inc/extm.mli"),
+    ])?;
+    let _ = execute_fc1(&cmi_ext, mem)?;
+    let ocmx = olang_codegen::OcmxSummary {
+        unit_name: olang_types::compiler::UpperIdent::new("Extm")?,
+        target_triple: olang_types::compiler::TargetTriple::new("aarch64-apple-darwin")?,
+        opt_level: olang_types::compiler::OptimizationLevel::O2,
+        exported_symbols: vec![olang_codegen::OcmxExportSymbol::new(
+            olang_types::paths::NonEmptyText::new("inc")?,
+            olang_codegen::ExactArity::new(1)?,
+            olang_codegen::UncurriedSymbolName::new("Extm__inc")?,
+        )],
+        constant_closures: Vec::new(),
+        inlineable_functions: Vec::new(),
+    };
+    ocmx.write_to_fs(mem, Path::new("/ocmx_inc/extm.ocmx"))?;
+    mem.write_bytes(Path::new("use_extm.ml"), b"let y = Extm.inc 41\n")?;
+    let fc1_hloml_ocmx = Fc1Command::parse(&[
+        String::from("-emit-hloml"),
+        String::from("-I"),
+        String::from("/ocmx_inc"),
+        String::from("use_extm.ml"),
+    ])?;
+    let fc1_oml_ocmx = Fc1Command::parse(&[
+        String::from("-emit-oml"),
+        String::from("-I"),
+        String::from("/ocmx_inc"),
+        String::from("use_extm.ml"),
+    ])?;
+    check(
+        execute_fc1(&fc1_hloml_ocmx, mem)?.contains("Extm__inc")
+            && execute_fc1(&fc1_oml_ocmx, mem)?.contains("oml.direct_call"),
+        "fc1 ocmx direct_call lowering",
+    )?;
+    Ok(())
+}
+
+/// Covers `--hloml-stack-alloc` CLI parsing, lowering, and error paths in `olang-fc1`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn fc1_stack_alloc_flag_covered() -> OlangResult<()> {
+    let mem = InMemoryFs::new();
+    mem.write_bytes(
+        Path::new("sa_fc1.ml"),
+        b"let f x y = let p = (x, y) in let a, b = p in a + b\n",
+    )?;
+    mem.write_bytes(Path::new("/empty_inc/readme.txt"), b"ok")?;
+    let sa_cmd = Fc1Command::parse(&[
+        String::from("--hloml-stack-alloc"),
+        String::from("-I"),
+        String::from("/empty_inc"),
+        String::from("sa_fc1.ml"),
+    ])?;
+    check(
+        sa_cmd == clone_val(&sa_cmd)
+            && !format!("{sa_cmd:?}").is_empty()
+            && execute_fc1(&sa_cmd, &mem)?.contains("func.func"),
+        "fc1 --hloml-stack-alloc ok",
+    )?;
+    let mut fail_be = FailingMlirBackend;
+    check(
+        execute_fc1_with_backend(&sa_cmd, &mem, &mut fail_be).is_err(),
+        "fc1 --hloml-stack-alloc backend error",
+    )?;
+    let sa_missing = Fc1Command::parse(&[
+        String::from("--hloml-stack-alloc"),
+        String::from("missing_sa.ml"),
+    ])?;
+    check(
+        execute_fc1(&sa_missing, &mem).is_err(),
+        "fc1 --hloml-stack-alloc missing file error",
+    )?;
+    let sa_bad_ty = Fc1Command::parse(&[
+        String::from("--hloml-stack-alloc"),
+        String::from("bad_ty.ml"),
+    ])?;
+    mem.write_bytes(Path::new("bad_ty.ml"), br#"let z : int = "bad""#)?;
+    check(
+        execute_fc1(&sa_bad_ty, &mem).is_err(),
+        "fc1 --hloml-stack-alloc sema error",
+    )?;
+    let sa_bad_ocmx = Fc1Command::parse(&[
+        String::from("--hloml-stack-alloc"),
+        String::from("-I"),
+        String::from("/bad_ocmx_dir"),
+        String::from("sa_fc1.ml"),
+    ])?;
+    mem.write_bytes(Path::new("/bad_ocmx_dir/corrupt.ocmx"), b"bad")?;
+    check(
+        execute_fc1(&sa_bad_ocmx, &mem).is_err(),
+        "fc1 --hloml-stack-alloc ocmx error",
+    )?;
     Ok(())
 }
 

@@ -695,6 +695,10 @@ impl FsPort for ReadOkWriteFailFs<'_> {
     fn is_executable(&self, path: &Path) -> bool {
         self.inner.is_executable(path)
     }
+
+    fn file_stat(&self, path: &Path) -> OlangResult<olang_ports::fs::FileStatMetadata> {
+        self.inner.file_stat(path)
+    }
 }
 
 /// Exercises `shields.rs` formatting, color selection, and Markdown badge insertion/replacement branches.

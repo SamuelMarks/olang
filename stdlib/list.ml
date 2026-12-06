@@ -51,29 +51,82 @@ let nth_opt (xs : 'a list) (n : int) : 'a option =
 let nth (xs : 'a list) (n : int) : 'a =
   match nth_opt xs n with Some x -> x | None -> failwith "nth"
 
-(** Tail-recursive list reversal. *)
-let rev (xs : 'a list) : 'a list =
-  let rec loop (acc : 'a list) (rem : 'a list) : 'a list =
-    match rem with [] -> acc | x :: tl -> loop (x :: acc) tl
-  in
-  loop [] xs
-
-(** Prepends reversed [xs] onto [ys] in `O(|xs|)` time and `O(1)` stack space. *)
+(** Prepends reversed [xs] onto [ys] in `O(|xs|)` time and `O(1)` stack space.
+    @param xs Source list to reverse.
+    @param ys Tail list appended after reversed [xs].
+    @return Reversed [xs] prepended onto [ys]. *)
 let rec rev_append (xs : 'a list) (ys : 'a list) : 'a list =
-  match xs with [] -> ys | x :: tl -> rev_append tl (x :: ys)
+  match xs with [] -> ys | x :: tl -> (rev_append [@tailcall]) tl (x :: ys)
 
-(** Tail-recursive list concatenation. *)
+(** Tail-recursive list reversal in `O(|xs|)` time and `O(1)` stack space.
+    @param xs Input list.
+    @return Reversed list. *)
+let rev (xs : 'a list) : 'a list = rev_append xs []
+
+(** Tail-recursive list concatenation.
+    @param xs Prefix list.
+    @param ys Suffix list.
+    @return Concatenated list [xs @ ys]. *)
 let append (xs : 'a list) (ys : 'a list) : 'a list =
   match ys with [] -> xs | _ -> rev_append (rev xs) ys
 
-(** Left-to-right tail-recursive list initialization. *)
+(** Direct 4-way unrolled ascending initializer for bounded [len <= 4096],
+    allocating exactly [len - i] cons cells in strict [f i .. f (len - 1)] order.
+    @param i Current index.
+    @param len Exclusive upper bound.
+    @param f Element generator invoked in strict ascending index order.
+    @return Suffix list [[f i; ...; f (len - 1)]]. *)
+let rec init_direct (i : int) (len : int) (f : int -> 'a) : 'a list =
+  let rem = len - i in
+  if rem <= 0 then
+    []
+  else if rem = 1 then
+    let x0 = f i in
+    [ x0 ]
+  else if rem = 2 then
+    let x0 = f i in
+    let x1 = f (i + 1) in
+    [ x0; x1 ]
+  else if rem = 3 then
+    let x0 = f i in
+    let x1 = f (i + 1) in
+    let x2 = f (i + 2) in
+    [ x0; x1; x2 ]
+  else
+    let x0 = f i in
+    let x1 = f (i + 1) in
+    let x2 = f (i + 2) in
+    let x3 = f (i + 3) in
+    x0 :: x1 :: x2 :: x3 :: init_direct (i + 4) len f
+
+(** Stack-safe tail-recursive initializer for large [len > 4096], evaluating
+    [f i] in strict ascending order.
+    @param i Current index.
+    @param len Exclusive upper bound.
+    @param f Element generator.
+    @param acc Reversed prefix accumulator.
+    @return Initialized list [[f 0; ...; f (len - 1)]]. *)
+let rec init_tail (i : int) (len : int) (f : int -> 'a) (acc : 'a list) : 'a list =
+  if i >= len then
+    rev acc
+  else
+    let x = f i in
+    (init_tail [@tailcall]) (i + 1) len f (x :: acc)
+
+(** Left-to-right list initialization raising [Invalid_argument "List.init"] when [len < 0],
+    using single-pass 1x allocation for small/medium [len] and stack-safe tail recursion for large [len].
+    @param len Target list length ([>= 0]).
+    @param f Element generator called for [0 .. len - 1] in ascending order.
+    @return Generated list of length [len]. *)
 let init (len : int) (f : int -> 'a) : 'a list =
-  if len < 0 then invalid_arg "List.init"
-  else (
-    let rec loop (i : int) (acc : 'a list) : 'a list =
-      if i >= len then rev acc else loop (i + 1) (f i :: acc)
-    in
-    loop 0 [])
+  if len < 0 then
+    invalid_arg "List.init"
+  else if len = 0 then
+    []
+  else if len <= 4096 then
+    init_direct 0 len f
+  else
+    init_tail 0 len f []
 
 (** Flattens a list of lists tail-recursively. *)
 let concat (xss : 'a list list) : 'a list =
@@ -124,19 +177,62 @@ let iteri (f : int -> 'a -> unit) (xs : 'a list) : unit =
   in
   loop 0 xs
 
-(** Single-pass reversed map evaluating [f] left-to-right. *)
-let rev_map (f : 'a -> 'b) (xs : 'a list) : 'b list =
-  let rec loop (acc : 'b list) (rem : 'a list) : 'b list =
-    match rem with
-    | [] -> acc
-    | x :: tl ->
-        let y = f x in
-        loop (y :: acc) tl
-  in
-  loop [] xs
+(** Top-level tail-recursive reversed map loop without closure allocation.
+    @param f Element mapper invoked left-to-right.
+    @param acc Reversed output accumulator.
+    @param rem Remaining input elements.
+    @return Reversed mapped list. *)
+let rec rev_map_loop (f : 'a -> 'b) (acc : 'b list) (rem : 'a list) : 'b list =
+  match rem with
+  | [] -> acc
+  | x :: tl ->
+      let y = f x in
+      (rev_map_loop [@tailcall]) f (y :: acc) tl
 
-(** Tail-recursive left-to-right map. *)
-let map (f : 'a -> 'b) (xs : 'a list) : 'b list = rev (rev_map f xs)
+(** Single-pass reversed map evaluating [f] left-to-right with zero closure allocation.
+    @param f Element mapper.
+    @param xs Input list.
+    @return Reversed mapped list. *)
+let rev_map (f : 'a -> 'b) (xs : 'a list) : 'b list = rev_map_loop f [] xs
+
+(** Bounded 4-way unrolled left-to-right map allocating 1x cons cells up to [fuel] chunks
+    before switching to stack-safe {!rev_map_loop}.
+    @param f Element mapper invoked strictly left-to-right.
+    @param xs Input list.
+    @param fuel Remaining stack-frame budget.
+    @return Mapped list preserving order. *)
+let rec map_direct (f : 'a -> 'b) (xs : 'a list) (fuel : int) : 'b list =
+  match xs with
+  | [] -> []
+  | [ x0 ] ->
+      let y0 = f x0 in
+      [ y0 ]
+  | [ x0; x1 ] ->
+      let y0 = f x0 in
+      let y1 = f x1 in
+      [ y0; y1 ]
+  | [ x0; x1; x2 ] ->
+      let y0 = f x0 in
+      let y1 = f x1 in
+      let y2 = f x2 in
+      [ y0; y1; y2 ]
+  | x0 :: x1 :: x2 :: x3 :: rest ->
+      let y0 = f x0 in
+      let y1 = f x1 in
+      let y2 = f x2 in
+      let y3 = f x3 in
+      let tail_mapped =
+        if fuel <= 0 then rev (rev_map_loop f [] rest)
+        else map_direct f rest (fuel - 1)
+      in
+      y0 :: y1 :: y2 :: y3 :: tail_mapped
+
+(** Stack-safe left-to-right map with 1x cons allocation for small/medium lists
+    and zero helper closure allocations.
+    @param f Element mapper.
+    @param xs Input list.
+    @return Mapped list. *)
+let map (f : 'a -> 'b) (xs : 'a list) : 'b list = map_direct f xs 1024
 
 (** Tail-recursive indexed map. *)
 let mapi (f : int -> 'a -> 'b) (xs : 'a list) : 'b list =
@@ -149,9 +245,13 @@ let mapi (f : int -> 'a -> 'b) (xs : 'a list) : 'b list =
   in
   loop 0 [] xs
 
-(** Tail-recursive left fold. *)
+(** Direct [@tailcall] left fold with zero helper closures.
+    @param f Accumulator step.
+    @param acc Initial accumulator.
+    @param xs Input list.
+    @return Final accumulator. *)
 let rec fold_left (f : 'acc -> 'a -> 'acc) (acc : 'acc) (xs : 'a list) : 'acc =
-  match xs with [] -> acc | x :: tl -> fold_left f (f acc x) tl
+  match xs with [] -> acc | x :: tl -> (fold_left [@tailcall]) f (f acc x) tl
 
 (** Stack-safe right fold via reverse-then-fold. *)
 let fold_right (f : 'a -> 'acc -> 'acc) (xs : 'a list) (init_acc : 'acc) : 'acc =

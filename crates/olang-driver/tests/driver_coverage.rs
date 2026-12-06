@@ -2,28 +2,47 @@
 //! Integration and CLI binary tests achieving 100% function, line, and branch coverage for `olang-driver`.
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
-use olang_codegen::{MockCodegenFault, MockLlvmTarget};
+use olang_codegen::{
+    DebugInfoMode, ExactArity, LtoMode, MockCodegenFault, MockLlvmTarget, OcmxExportSymbol,
+    OcmxSummary, UncurriedSymbolName,
+};
 use olang_driver::{
-    CompanionLibrary, DriverPorts, DriverToolchainPaths, LinkedUnitSpec, OlangDriverCommand,
-    StdlibLinkMode, UnitDepNode, append_unit_export_wrappers, collect_nested_slot_paths, crate_id,
+    CompanionLibrary, DriverPorts, DriverToolchainPaths, LazyMeliorBackend, LinkedUnitSpec,
+    MeliorInitState, OlangDriverCommand, StdlibLinkMode, UnitDepNode, append_unit_export_wrappers,
+    append_unit_export_wrappers_in_memory, collect_nested_slot_paths, compile_ml_unit_to_object,
+    compile_startup_object, crate_id,
     dep_graph::{extract_free_module_refs_ml, extract_free_module_refs_mli},
     dynamic_slot_names, execute_driver, execute_driver_with_ports, format_driver_error,
-    stdlib_cache::ensure_stdlib_artifacts,
+    native_linker_platform_flags, refresh_ocmx_exports_from_optimized_hloml,
+    resolve_stdlib_stat_index,
+    startup::FrametableRegistrationMode,
+    stdlib_cache::{
+        RuntimeBuildProfile, STDLIB_READY_STAMP_FILENAME, STDLIB_STAT_INDEX_FILENAME,
+        STDLIB_STAT_INDEX_VERSION, StatCacheOutcome, compute_required_stdlib_stems,
+        ensure_stdlib_artifacts, extract_unit_stdlib_refs_ml, extract_unit_stdlib_refs_mli,
+        resolve_stdlib_stat_index_with_outcome,
+    },
     synthesize_startup_llvm_mlir, toposort_units, unit_name_from_path,
 };
 use olang_error::{OlangError, OlangResult};
-use olang_mlir::MeliorBackend;
+use olang_mlir::{MeliorBackend, MlirBackendPort, PersistentMlirSession, builder::MlirModuleSpec};
 use olang_ports::{
-    fs::{FsPort, InMemoryFs, StdFs},
+    fs::{FileStatMetadata, FsPort, InMemoryFs, StdFs},
     process::{CommandOutput, RecordedProcessRunner},
 };
-use olang_sema::types::{DynamicSlot, ModuleSigBody, TypeArena};
+use olang_sema::{
+    SemaConfig,
+    types::{DynamicSlot, ModuleSigBody, TypeArena},
+};
 use olang_types::{
     compiler::{DriverOutputKind, OptimizationLevel, TargetTriple},
     modes::ProcessExitCode,
+    paths::NonEmptyText,
 };
 
 /// Non-panicking boolean assertion helper.
@@ -42,6 +61,125 @@ fn check(cond: bool, msg: &str) -> OlangResult<()> {
             tool: "driver_coverage",
             message: msg.to_owned(),
         })
+    }
+}
+
+/// Recorded operation counters for [`SpyFsPort`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SpyFsCounts {
+    /// Count of `read_to_string` calls plus `read_bytes` calls on non-`stdlib-stat-index.bin` paths.
+    read_count: usize,
+    /// Count of `read_bytes` calls targeting `stdlib-stat-index.bin`.
+    stat_index_reads: usize,
+    /// Count of `exists` probes.
+    exists_count: usize,
+    /// Count of `file_stat` metadata probes.
+    stat_count: usize,
+}
+
+/// Read-counting [`FsPort`] decorator asserting zero source/artifact reads on warm `stdlib` cache hits.
+#[derive(Debug)]
+struct SpyFsPort<'a> {
+    /// Underlying [`FsPort`] delegate.
+    inner: &'a dyn FsPort,
+    /// Interior-mutable operation counters.
+    counts: Mutex<SpyFsCounts>,
+}
+
+impl<'a> SpyFsPort<'a> {
+    /// Wraps `inner` with zeroed [`SpyFsCounts`].
+    ///
+    /// # Arguments
+    /// * `inner` - Backing [`FsPort`].
+    ///
+    /// # Returns
+    /// Fresh [`SpyFsPort`].
+    fn new(inner: &'a dyn FsPort) -> Self {
+        Self {
+            inner,
+            counts: Mutex::new(SpyFsCounts::default()),
+        }
+    }
+
+    /// Snapshots the recorded [`SpyFsCounts`].
+    ///
+    /// # Returns
+    /// Current [`SpyFsCounts`] copy.
+    fn snapshot(&self) -> SpyFsCounts {
+        *self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl FsPort for SpyFsPort<'_> {
+    fn read_to_string(&self, path: &Path) -> OlangResult<String> {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.read_count = guard.read_count.saturating_add(1);
+        drop(guard);
+        self.inner.read_to_string(path)
+    }
+
+    fn read_bytes(&self, path: &Path) -> OlangResult<Vec<u8>> {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if path.file_name() == Some(OsStr::new(STDLIB_STAT_INDEX_FILENAME)) {
+            guard.stat_index_reads = guard.stat_index_reads.saturating_add(1);
+        } else {
+            guard.read_count = guard.read_count.saturating_add(1);
+        }
+        drop(guard);
+        self.inner.read_bytes(path)
+    }
+
+    fn write_bytes(&self, path: &Path, bytes: &[u8]) -> OlangResult<()> {
+        self.inner.write_bytes(path, bytes)
+    }
+
+    fn create_dir_all(&self, dir: &Path) -> OlangResult<()> {
+        self.inner.create_dir_all(dir)
+    }
+
+    fn remove_dir_all(&self, dir: &Path) -> OlangResult<()> {
+        self.inner.remove_dir_all(dir)
+    }
+
+    fn list_files_recursive(&self, root: &Path) -> OlangResult<Vec<PathBuf>> {
+        self.inner.list_files_recursive(root)
+    }
+
+    fn exists(&self, path: &Path) -> bool {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.exists_count = guard.exists_count.saturating_add(1);
+        drop(guard);
+        self.inner.exists(path)
+    }
+
+    fn set_executable(&self, path: &Path) -> OlangResult<()> {
+        self.inner.set_executable(path)
+    }
+
+    fn is_executable(&self, path: &Path) -> bool {
+        self.inner.is_executable(path)
+    }
+
+    fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata> {
+        let mut guard = self
+            .counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.stat_count = guard.stat_count.saturating_add(1);
+        drop(guard);
+        self.inner.file_stat(path)
     }
 }
 
@@ -129,6 +267,9 @@ fn cli_parser_and_error_formatting_cover_all_branches() -> OlangResult<()> {
         "/inc",
         "-nostdlib",
         "-g",
+        "-flto=thin",
+        "-fno-lto",
+        "-flto=thin",
         "-O3",
         "-w",
         "-a",
@@ -153,12 +294,14 @@ fn cli_parser_and_error_formatting_cover_all_branches() -> OlangResult<()> {
             parsed.output_kind == DriverOutputKind::NativeObject
                 && parsed.stdlib_mode == StdlibLinkMode::NoStdlib
                 && parsed.opt_level == OptimizationLevel::O3
+                && parsed.lto_mode == LtoMode::ThinLto
                 && parsed.inputs.len() == 9,
             "parsed all inputs and flags",
         )?;
     } else {
         return check(false, "expected Compile");
     }
+    verify_linker_platform_flags_and_ocmx_refresh()?;
 
     for bad in [
         &[][..],
@@ -174,6 +317,86 @@ fn cli_parser_and_error_formatting_cover_all_branches() -> OlangResult<()> {
     ] {
         check(OlangDriverCommand::parse(&args(bad)).is_err(), "bad CLI")?;
     }
+    Ok(())
+}
+
+/// Exercises `native_linker_platform_flags` across Mach-O, ELF, and PE plus `refresh_ocmx_exports_from_optimized_hloml`.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
+    let flag_fs = InMemoryFs::new();
+    flag_fs.write_bytes(Path::new("/llvm23/lib/libLTO.dylib"), b"dylib")?;
+    let darwin_t = TargetTriple::new("aarch64-apple-darwin")?;
+    let macos_t = TargetTriple::new("x86_64-apple-macosx")?;
+    let linux_t = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let fbsd_t = TargetTriple::new("x86_64-unknown-freebsd")?;
+    let win_t = TargetTriple::new("x86_64-pc-windows-msvc")?;
+
+    let macho_lto = native_linker_platform_flags(
+        &darwin_t,
+        DebugInfoMode::Disabled,
+        LtoMode::ThinLto,
+        &[PathBuf::from("/llvm23/lib/libLTO.dylib")],
+        &flag_fs,
+    );
+    let macho_dbg = native_linker_platform_flags(
+        &macos_t,
+        DebugInfoMode::DwarfLineTables,
+        LtoMode::ThinLto,
+        &[PathBuf::from("/missing/libLTO.dylib")],
+        &flag_fs,
+    );
+    let macho_nolto = native_linker_platform_flags(
+        &darwin_t,
+        DebugInfoMode::Disabled,
+        LtoMode::Disabled,
+        &[],
+        &flag_fs,
+    );
+    let elf_lto = native_linker_platform_flags(
+        &linux_t,
+        DebugInfoMode::Disabled,
+        LtoMode::ThinLto,
+        &[],
+        &flag_fs,
+    );
+    let elf_dbg = native_linker_platform_flags(
+        &fbsd_t,
+        DebugInfoMode::DwarfLineTables,
+        LtoMode::Disabled,
+        &[],
+        &flag_fs,
+    );
+    let win_flags = native_linker_platform_flags(
+        &win_t,
+        DebugInfoMode::Disabled,
+        LtoMode::Disabled,
+        &[],
+        &flag_fs,
+    );
+    check(
+        macho_lto.len() == 7
+            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-dead_strip"))
+            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-x"))
+            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-S"))
+            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-exported_symbol,_main"))
+            && macho_dbg.len() == 2
+            && macho_nolto.len() == 5
+            && elf_lto.len() == 4
+            && elf_lto.contains(&std::ffi::OsString::from("-Wl,--gc-sections"))
+            && elf_lto.contains(&std::ffi::OsString::from("-Wl,-s"))
+            && elf_dbg.len() == 1
+            && win_flags.is_empty(),
+        "native_linker_platform_flags across Mach-O, ELF, and PE",
+    )?;
+
+    let mut ghost_exports = vec![OcmxExportSymbol::new(
+        NonEmptyText::new("ghost")?,
+        ExactArity::new(1)?,
+        UncurriedSymbolName::new("Ghost__ghost")?,
+    )];
+    refresh_ocmx_exports_from_optimized_hloml(&MlirModuleSpec::default(), &mut ghost_exports);
     Ok(())
 }
 
@@ -388,17 +611,95 @@ fn startup_wrappers_and_program_entry_cover_all_branches() -> OlangResult<()> {
         &[],
     );
     check(wrapped_empty.contains("@E__init"), "empty slots unit")?;
+    verify_startup_frametable_modes(&wrapped)
+}
 
+/// Duplicates `val` via its [`Clone`] implementation for derived-trait coverage without `clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Value implementing [`Clone`].
+///
+/// # Returns
+/// Cloned `T`.
+fn clone_via_trait<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Verifies [`FrametableRegistrationMode`] variants, `weak_odr unnamed_addr` wrappers, and startup synthesis.
+///
+/// # Arguments
+/// * `wrapped` - Synthesized `Stdlib` export-wrapper MLIR module text.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected startup MLIR mismatch.
+fn verify_startup_frametable_modes(wrapped: &str) -> OlangResult<()> {
     let specs = vec![
         LinkedUnitSpec::from_unit_name("Stdlib"),
         LinkedUnitSpec::from_unit_name("User"),
     ];
+    let shadow_specs = vec![
+        LinkedUnitSpec::from_unit_name_with_frametable_mode(
+            "Stdlib",
+            FrametableRegistrationMode::ShadowStackTable,
+        ),
+        LinkedUnitSpec::from_unit_name("User")
+            .with_frametable_mode(FrametableRegistrationMode::ShadowStackTable),
+    ];
+    let mode_copy = FrametableRegistrationMode::OmitUnderStatepoints;
+    let mode_clone = clone_via_trait(&mode_copy);
+    check(
+        mode_clone == FrametableRegistrationMode::OmitUnderStatepoints
+            && mode_clone != FrametableRegistrationMode::ShadowStackTable
+            && !format!("{mode_clone:?}").is_empty()
+            && specs.clone() == specs
+            && specs != shadow_specs
+            && !format!("{specs:?}").is_empty(),
+        "FrametableRegistrationMode and LinkedUnitSpec derived traits",
+    )?;
     let s_with = synthesize_startup_llvm_mlir(&specs, StdlibLinkMode::LinkStdlib);
     let s_no = synthesize_startup_llvm_mlir(&specs, StdlibLinkMode::NoStdlib);
+    let s_shadow = synthesize_startup_llvm_mlir(&shadow_specs, StdlibLinkMode::LinkStdlib);
+    let linux_triple = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let macos_triple = TargetTriple::new("aarch64-apple-macos")?;
+    let s_elf = olang_driver::startup::synthesize_startup_llvm_mlir_for_target(
+        &specs,
+        StdlibLinkMode::LinkStdlib,
+        &linux_triple,
+    );
+    let s_macho = olang_driver::startup::synthesize_startup_llvm_mlir_for_target(
+        &specs,
+        StdlibLinkMode::LinkStdlib,
+        &macos_triple,
+    );
     check(
-        s_with.contains("@olang_prim_Stdlib_do_at_exit")
+        olang_driver::startup::stackmap_symbol_for_triple(&linux_triple) == "__LLVM_StackMaps"
+            && olang_driver::startup::stackmap_symbol_for_triple(&macos_triple)
+                == "_LLVM_StackMaps"
+            && s_elf.contains("@__olang_stackmaps_start")
+            && !s_macho.contains("@__olang_stackmaps_start")
+            && !s_with.contains("@olang_frametable_")
+            && !s_with.contains("@olang_rt_register_unit_frametable")
+            && s_with.contains("@olang_rt_register_llvm_stackmaps")
+            && s_shadow.contains("@olang_frametable_Stdlib")
+            && s_shadow.contains("@olang_frametable_User")
+            && s_shadow.contains("@olang_rt_register_unit_frametable")
+            && wrapped.contains("llvm.func weak_odr unnamed_addr @olang_global_Stdlib_x()")
+            && wrapped.contains("llvm.func weak_odr unnamed_addr @olang_prim_Stdlib_do_at_exit("),
+        "stackmap_symbol_for_triple, FrametableRegistrationMode pruning, and weak_odr wrappers",
+    )?;
+    let predeclared_sm = "module {\n  llvm.mlir.global external constant @_LLVM_StackMaps() {addr_space = 0 : i32} : i8\n  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)\n  llvm.func @S__entry(!llvm.ptr) -> !llvm.ptr<1>\n}";
+    let wrapped_sm = olang_driver::startup::append_unit_export_wrappers_with_mode(
+        predeclared_sm,
+        "S",
+        &[],
+        olang_types::compiler::GcRootLoweringMode::StatepointStackmaps,
+        "_LLVM_StackMaps",
+    );
+    check(
+        wrapped_sm.contains("@S__init")
+            && s_with.contains("@olang_prim_Stdlib_do_at_exit")
             && !s_no.contains("@olang_prim_Stdlib_do_at_exit"),
-        "Stdlib do_at_exit conditional on StdlibLinkMode",
+        "Stdlib do_at_exit and predeclared stackmap wrappers",
     )
 }
 
@@ -411,6 +712,7 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
     let vfs = InMemoryFs::new();
     let runner = RecordedProcessRunner::new();
     let mut mlir = MeliorBackend::new();
+    let session = PersistentMlirSession::new();
     let triple = TargetTriple::new("aarch64-apple-darwin")?;
     let llvm = MockLlvmTarget::new(triple.clone());
 
@@ -449,8 +751,31 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
         "missing libolang_rt.a discover err",
     )?;
     vfs.write_bytes(Path::new("/fake/target/debug/libolang_rt.a"), b"!<arch>\n")?;
+    vfs.write_bytes(
+        Path::new("/fake/target/release/libolang_rt.a"),
+        b"!<arch>\n",
+    )?;
     let tc =
         DriverToolchainPaths::discover(Some(Path::new("/fake/target/debug/deps/olang")), &vfs)?;
+    let tc_rel = DriverToolchainPaths::discover_with_profile(
+        Some(Path::new("/fake/bin/olang")),
+        RuntimeBuildProfile::ReleasePreferred,
+        &vfs,
+    )?;
+    check(
+        RuntimeBuildProfile::from_opt_level(OptimizationLevel::O0)
+            == RuntimeBuildProfile::DebugPreferred
+            && RuntimeBuildProfile::from_opt_level(OptimizationLevel::O1)
+                == RuntimeBuildProfile::ReleasePreferred
+            && RuntimeBuildProfile::from_opt_level(OptimizationLevel::O2)
+                == RuntimeBuildProfile::ReleasePreferred
+            && RuntimeBuildProfile::from_opt_level(OptimizationLevel::O3)
+                == RuntimeBuildProfile::ReleasePreferred
+            && tc.libolang_rt_path == Path::new("/fake/target/debug/libolang_rt.a")
+            && tc_rel.libolang_rt_path == Path::new("/fake/target/release/libolang_rt.a")
+            && !format!("{:?}", RuntimeBuildProfile::ReleasePreferred).is_empty(),
+        "RuntimeBuildProfile debug vs release precedence",
+    )?;
 
     // Exercise `discover(None, ...)` via manifest_root and `discover(Some("/olang"), ...)` (`exe_dir.parent() == None`):
     let vfs_manifest = InMemoryFs::new();
@@ -477,7 +802,7 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
         &[CompanionLibrary::Unix],
         OptimizationLevel::O2,
         &triple,
-        (&vfs_root, &runner, &mut mlir, &llvm),
+        (&vfs_root, &runner, &session, &llvm),
     )?;
 
     // Also verify installed tarball layout (`<prefix>/bin/olang`, `lib/`, `include/caml`, `share/olang/stdlib`):
@@ -493,7 +818,7 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
         "installed include/caml discovered",
     )?;
 
-    exercise_stdlib_cache_and_phases(&vfs, &runner, &mut mlir, &llvm, &tc, &triple)
+    exercise_stdlib_cache_and_phases(&vfs, &runner, (&mut mlir, &session), &llvm, &tc, &triple)
 }
 
 /// Exercises `ensure_stdlib_artifacts` (`ar` failure, success, cache hit) and mocked driver phases.
@@ -501,7 +826,7 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
 /// # Arguments
 /// * `vfs` - [`InMemoryFs`].
 /// * `runner` - [`RecordedProcessRunner`].
-/// * `mlir` - [`MeliorBackend`].
+/// * `mlir_pair` - `(MeliorBackend, PersistentMlirSession)`.
 /// * `llvm` - [`MockLlvmTarget`].
 /// * `tc` - [`DriverToolchainPaths`].
 /// * `triple` - [`TargetTriple`].
@@ -511,11 +836,12 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
 fn exercise_stdlib_cache_and_phases(
     vfs: &InMemoryFs,
     runner: &RecordedProcessRunner,
-    mlir: &mut MeliorBackend,
+    mlir_pair: (&mut MeliorBackend, &PersistentMlirSession),
     llvm: &MockLlvmTarget,
     tc: &DriverToolchainPaths,
     triple: &TargetTriple,
 ) -> OlangResult<()> {
+    let (mlir, session) = mlir_pair;
     // Test `ar` failure then success in `ensure_stdlib_artifacts`:
     vfs.write_bytes(
         Path::new("/fake/stdlib/bytes.ml"),
@@ -539,7 +865,7 @@ fn exercise_stdlib_cache_and_phases(
             &[CompanionLibrary::Str, CompanionLibrary::Str],
             OptimizationLevel::O2,
             triple,
-            (vfs, runner, mlir, llvm),
+            (vfs, runner, session, llvm),
         )
         .is_err(),
         "ar failure returns NativeLink",
@@ -551,7 +877,7 @@ fn exercise_stdlib_cache_and_phases(
         &[CompanionLibrary::Str],
         OptimizationLevel::O2,
         triple,
-        (vfs, runner, mlir, llvm),
+        (vfs, runner, session, llvm),
     )?;
     let fname = prep
         .archive_path
@@ -569,20 +895,89 @@ fn exercise_stdlib_cache_and_phases(
         &[CompanionLibrary::Str],
         OptimizationLevel::O2,
         triple,
-        (vfs, runner, mlir, llvm),
+        (vfs, runner, session, llvm),
     )?;
-    // Cached hit (zero `ar` invocations needed):
+    // Cached hit via SpyFsPort (zero source/artifact reads, 2 `exists` checks, zero `ar` invocations):
+    let cmi_dir = verify_warm_spy_stdlib_cache(tc, &seed, triple, vfs, runner, session, llvm)?;
+    // Exercise `fs.exists(&archive_path) && !fs.exists(&ready_stamp)` rebuild branch:
+    vfs.remove_dir_all(&cmi_dir)?;
+    push_proc(runner, 0, b"", b"");
     let _ = ensure_stdlib_artifacts(
         tc,
         &seed,
         &[CompanionLibrary::Str],
         OptimizationLevel::O2,
         triple,
-        (vfs, runner, mlir, llvm),
+        (vfs, runner, session, llvm),
+    )?;
+    exercise_stdlib_stat_index_branches()?;
+    let (compat_spec, compat_obj, _) = compile_ml_unit_to_object(
+        Path::new("/fake/stdlib/unit.ml"),
+        "let u = ()\n",
+        &SemaConfig::default(),
+        OptimizationLevel::O2,
+        DebugInfoMode::Disabled,
+        triple,
+        (vfs, session, llvm),
+    )?;
+    check(
+        compat_spec.unit_sym == "Unit" && !compat_obj.is_empty(),
+        "compile_ml_unit_to_object wrapper",
     )?;
 
-    exercise_textual_and_codegen_modes(vfs, runner, mlir, llvm, tc)?;
-    exercise_native_link_variants(vfs, runner, mlir, llvm, tc)
+    exercise_textual_and_codegen_modes(vfs, runner, (mlir, session), llvm, tc)?;
+    exercise_native_link_variants(vfs, runner, (mlir, session), llvm, tc)
+}
+
+/// Asserts warm `ensure_stdlib_artifacts` hits with `read_count == 0` via [`SpyFsPort`].
+///
+/// # Arguments
+/// * `tc` - [`DriverToolchainPaths`].
+/// * `seed` - Referenced module seed set.
+/// * `triple` - [`TargetTriple`].
+/// * `vfs` - Backing [`InMemoryFs`].
+/// * `runner` - [`RecordedProcessRunner`].
+/// * `session` - [`PersistentMlirSession`].
+/// * `llvm` - [`MockLlvmTarget`].
+///
+/// # Returns
+/// Cached `cmi_dir` [`PathBuf`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected read count or `.ocmx` mismatch.
+fn verify_warm_spy_stdlib_cache(
+    tc: &DriverToolchainPaths,
+    seed: &BTreeSet<String>,
+    triple: &TargetTriple,
+    vfs: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    session: &PersistentMlirSession,
+    llvm: &MockLlvmTarget,
+) -> OlangResult<PathBuf> {
+    let spy_fs = SpyFsPort::new(vfs);
+    let prep_cached = ensure_stdlib_artifacts(
+        tc,
+        seed,
+        &[CompanionLibrary::Str],
+        OptimizationLevel::O2,
+        triple,
+        (&spy_fs, runner, session, llvm),
+    )?;
+    let spy_snap = spy_fs.snapshot();
+    check(
+        spy_snap.read_count == 0
+            && spy_snap.stat_index_reads == 1
+            && spy_snap.exists_count == 2
+            && spy_snap.stat_count > 0
+            && vfs.exists(&prep_cached.cmi_dir.join(STDLIB_READY_STAMP_FILENAME)),
+        "warm ensure_stdlib_artifacts performs zero source/artifact reads and checks 2 stamp/archive paths",
+    )?;
+    let stdlib_ocmx = OcmxSummary::read_from_fs(vfs, &prep_cached.cmi_dir.join("stdlib.ocmx"))?;
+    check(
+        stdlib_ocmx.unit_name.as_str() == "Stdlib",
+        "stdlib.ocmx staged in mask_cmi_dir",
+    )?;
+    Ok(prep_cached.cmi_dir)
 }
 
 /// Covers `-Version`, `-E`, `-dump-tokens`, `-fdebug-unparse`, `-emit-cmi`, `-emit-hloml`, `-emit-oml`,
@@ -591,7 +986,7 @@ fn exercise_stdlib_cache_and_phases(
 /// # Arguments
 /// * `vfs` - [`InMemoryFs`].
 /// * `runner` - [`RecordedProcessRunner`].
-/// * `mlir` - [`MeliorBackend`].
+/// * `mlir_pair` - `(MeliorBackend, PersistentMlirSession)`.
 /// * `llvm` - [`MockLlvmTarget`].
 /// * `tc` - [`DriverToolchainPaths`].
 ///
@@ -600,10 +995,11 @@ fn exercise_stdlib_cache_and_phases(
 fn exercise_textual_and_codegen_modes(
     vfs: &InMemoryFs,
     runner: &RecordedProcessRunner,
-    mlir: &mut MeliorBackend,
+    mlir_pair: (&mut MeliorBackend, &PersistentMlirSession),
     llvm: &MockLlvmTarget,
     tc: &DriverToolchainPaths,
 ) -> OlangResult<()> {
+    let (mlir, session) = mlir_pair;
     vfs.write_bytes(Path::new("/src/empty.mli"), b"")?;
     vfs.write_bytes(Path::new("/src/m.mli"), b"val x : int\n")?;
     vfs.write_bytes(
@@ -616,6 +1012,7 @@ fn exercise_textual_and_codegen_modes(
         fs: vfs,
         runner,
         mlir_backend: mlir,
+        mlir_session: session,
         llvm_target: llvm,
     };
 
@@ -650,6 +1047,8 @@ fn exercise_textual_and_codegen_modes(
         let cmd = OlangDriverCommand::parse(&args(flag_set))?;
         let _ = execute_driver_with_ports(&cmd, Some(tc), &mut ports)?;
     }
+    let m_ocmx = OcmxSummary::read_from_fs(vfs, Path::new("/src/m.ocmx"))?;
+    check(m_ocmx.unit_name.as_str() == "M", "-c emitted m.ocmx")?;
 
     // Exercise `LinkStdlib` when `toolchain` is `None` (no `stdlib.ocmi` on `-I`):
     let cmi_no_tc = OlangDriverCommand::parse(&args(&["-emit-cmi", "/src/m.mli"]))?;
@@ -696,7 +1095,7 @@ fn exercise_textual_and_codegen_modes(
 /// # Arguments
 /// * `vfs` - [`InMemoryFs`].
 /// * `runner` - [`RecordedProcessRunner`].
-/// * `mlir` - [`MeliorBackend`].
+/// * `mlir_pair` - `(MeliorBackend, PersistentMlirSession)`.
 /// * `llvm` - [`MockLlvmTarget`].
 /// * `tc` - [`DriverToolchainPaths`].
 ///
@@ -705,10 +1104,11 @@ fn exercise_textual_and_codegen_modes(
 fn exercise_native_link_variants(
     vfs: &InMemoryFs,
     runner: &RecordedProcessRunner,
-    mlir: &mut MeliorBackend,
+    mlir_pair: (&mut MeliorBackend, &PersistentMlirSession),
     llvm: &MockLlvmTarget,
     tc: &DriverToolchainPaths,
 ) -> OlangResult<()> {
+    let (mlir, session) = mlir_pair;
     vfs.write_bytes(Path::new("/app/a.mli"), b"val base : int\n")?;
     vfs.write_bytes(Path::new("/app/a.ml"), b"let base = 40\n")?;
     vfs.write_bytes(Path::new("/app/b.ml"), b"let res = A.base + 2\n")?;
@@ -721,6 +1121,7 @@ fn exercise_native_link_variants(
         fs: vfs,
         runner,
         mlir_backend: mlir,
+        mlir_session: session,
         llvm_target: llvm,
     };
 
@@ -749,7 +1150,7 @@ fn exercise_native_link_variants(
         &[CompanionLibrary::Str],
         OptimizationLevel::O2,
         &TargetTriple::new("aarch64-apple-darwin")?,
-        (vfs, runner, ports.mlir_backend, ports.llvm_target),
+        (vfs, runner, ports.mlir_session, ports.llvm_target),
     )?;
 
     // Archive not yet in VFS -> `ar` ok + C stub compile ok + linker non-zero exit:
@@ -783,11 +1184,278 @@ fn exercise_native_link_variants(
         fs: vfs,
         runner,
         mlir_backend: mlir,
+        mlir_session: session,
         llvm_target: &bad_llvm,
     };
     check(
         execute_driver_with_ports(&nostd_cmd, Some(tc), &mut bad_ports).is_err(),
         "host triple fault propagated",
+    )?;
+
+    verify_lazy_melior_and_in_memory_startup(vfs, runner, session, llvm, tc)
+}
+
+/// Covers [`LazyMeliorBackend`], [`append_unit_export_wrappers_in_memory`], [`compile_startup_object`]
+/// (`emit_startup_entry_object` fast path + `ShadowStackTable` fallback), and [`extract_unit_stdlib_refs_mli`].
+///
+/// # Arguments
+/// * `vfs` - [`InMemoryFs`].
+/// * `runner` - [`RecordedProcessRunner`].
+/// * `session` - [`PersistentMlirSession`].
+/// * `llvm` - [`MockLlvmTarget`].
+/// * `tc` - [`DriverToolchainPaths`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_lazy_melior_and_in_memory_startup(
+    vfs: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    session: &PersistentMlirSession,
+    llvm: &MockLlvmTarget,
+    tc: &DriverToolchainPaths,
+) -> OlangResult<()> {
+    let mut lazy = LazyMeliorBackend::default();
+    check(
+        lazy.init_state() == MeliorInitState::Uninitialized
+            && lazy.registered_dialects().is_empty()
+            && lazy.parse_and_verify("u.mlir", "module {}").is_err()
+            && lazy
+                .build_and_verify_module("u.mlir", &MlirModuleSpec::default())
+                .is_err()
+            && !format!("{lazy:?}").is_empty(),
+        "LazyMeliorBackend uninitialized state and error branches",
+    )?;
+
+    // Native `-c` and executable linking must keep `LazyMeliorBackend` completely uninitialized!
+    {
+        let mut lazy_ports = DriverPorts {
+            fs: vfs,
+            runner,
+            mlir_backend: &mut lazy,
+            mlir_session: session,
+            llvm_target: llvm,
+        };
+        let native_c = OlangDriverCommand::parse(&args(&["-c", "-nostdlib", "/app/a.ml"]))?;
+        let _ = execute_driver_with_ports(&native_c, Some(tc), &mut lazy_ports)?;
+    }
+    check(
+        lazy.init_state() == MeliorInitState::Uninitialized,
+        "native -c compilation skips MeliorBackend::new() and IRDL parsing",
+    )?;
+
+    // Textual `-emit-hloml` initializes `LazyMeliorBackend` on demand:
+    {
+        let mut lazy_ports = DriverPorts {
+            fs: vfs,
+            runner,
+            mlir_backend: &mut lazy,
+            mlir_session: session,
+            llvm_target: llvm,
+        };
+        let emit_hloml =
+            OlangDriverCommand::parse(&args(&["-emit-hloml", "-nostdlib", "/app/a.ml"]))?;
+        let _ = execute_driver_with_ports(&emit_hloml, Some(tc), &mut lazy_ports)?;
+    }
+    check(
+        lazy.init_state() == MeliorInitState::Initialized
+            && !lazy.registered_dialects().is_empty()
+            && lazy.parse_and_verify("ok.mlir", "module {}").is_ok()
+            && lazy
+                .build_and_verify_module("ok.mlir", &MlirModuleSpec::default())
+                .is_ok(),
+        "textual -emit-hloml initializes LazyMeliorBackend on demand",
+    )?;
+
+    // Exercise `compile_startup_object` on both `OmitUnderStatepoints` (`emit_startup_entry_object`)
+    // and `ShadowStackTable` fallback (`Disabled` and `ThinLto`):
+    let darwin_t = TargetTriple::new("aarch64-apple-darwin")?;
+    let mut lazy2 = LazyMeliorBackend::new();
+    let ports = DriverPorts {
+        fs: vfs,
+        runner,
+        mlir_backend: &mut lazy2,
+        mlir_session: session,
+        llvm_target: llvm,
+    };
+    let OlangDriverCommand::Compile(args_nolto) =
+        OlangDriverCommand::parse(&args(&["-nostdlib", "/app/a.ml"]))?
+    else {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("expected Compile"),
+        });
+    };
+    let OlangDriverCommand::Compile(args_lto) =
+        OlangDriverCommand::parse(&args(&["-flto=thin", "-nostdlib", "/app/a.ml"]))?
+    else {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("expected Compile"),
+        });
+    };
+    vfs.create_dir_all(Path::new("/startup_work"))?;
+    let statepoint_units = vec![LinkedUnitSpec::from_unit_name("A")];
+    let fast_obj = compile_startup_object(
+        &statepoint_units,
+        &args_nolto,
+        Path::new("/startup_work"),
+        &darwin_t,
+        &ports,
+    )?;
+    let shadow_units = vec![
+        LinkedUnitSpec::from_unit_name("A")
+            .with_frametable_mode(FrametableRegistrationMode::ShadowStackTable),
+    ];
+    let fb_obj1 = compile_startup_object(
+        &shadow_units,
+        &args_nolto,
+        Path::new("/startup_work"),
+        &darwin_t,
+        &ports,
+    )?;
+    let fb_obj2 = compile_startup_object(
+        &shadow_units,
+        &args_lto,
+        Path::new("/startup_work"),
+        &darwin_t,
+        &ports,
+    )?;
+    check(
+        vfs.exists(&fast_obj) && vfs.exists(&fb_obj1) && vfs.exists(&fb_obj2),
+        "compile_startup_object covers fast C-API and ShadowStackTable fallback paths",
+    )?;
+
+    verify_in_memory_export_wrappers_branches(session)
+}
+
+/// Exercises every branch of [`append_unit_export_wrappers_in_memory`] and [`extract_unit_stdlib_refs_mli`].
+///
+/// # Arguments
+/// * `session` - Shared [`PersistentMlirSession`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_in_memory_export_wrappers_branches(session: &PersistentMlirSession) -> OlangResult<()> {
+    use olang_mlir::{
+        MlirBlock, MlirLocation, MlirRegion, MlirRegionLike as _,
+        llvm_builder::{LlvmFuncConfig, LlvmGlobalMutability},
+    };
+    use olang_types::GcLeafStatus;
+    use olang_types::compiler::GcRootLoweringMode;
+
+    let mli_refs = extract_unit_stdlib_refs_mli(
+        Path::new("client.mli"),
+        "val tbl : (int, int) Stdlib.Hashtbl.t\n",
+    )?;
+    check(
+        mli_refs.contains("Stdlib.Hashtbl"),
+        "extract_unit_stdlib_refs_mli detects Stdlib.Hashtbl",
+    )?;
+
+    // 1. StatepointStackmaps with predeclared externs + predeclared wrapper + Stdlib bare wrapper:
+    let b1 = session.new_llvm_builder()?;
+    b1.declare_external_global(
+        "_LLVM_StackMaps",
+        b1.i8_type(),
+        LlvmGlobalMutability::Constant,
+    )?;
+    b1.declare_external_func(
+        "olang_rt_register_llvm_stackmaps",
+        &[b1.ptr_type()],
+        None,
+        GcLeafStatus::MayTriggerGc,
+    )?;
+    b1.declare_external_func(
+        "caml_register_global_root",
+        &[b1.ptr_type()],
+        None,
+        GcLeafStatus::MayTriggerGc,
+    )?;
+    b1.declare_external_func(
+        "caml_domain_state_ptr",
+        &[],
+        Some(b1.ptr_type()),
+        GcLeafStatus::MayTriggerGc,
+    )?;
+    b1.declare_external_func(
+        "olang_rt_apply1",
+        &[b1.ptr_type(), b1.gc_ptr_type(), b1.gc_ptr_type()],
+        Some(b1.gc_ptr_type()),
+        GcLeafStatus::MayTriggerGc,
+    )?;
+    b1.declare_external_func(
+        "olang_global_Stdlib_pre",
+        &[],
+        Some(b1.i64_type()),
+        GcLeafStatus::MayTriggerGc,
+    )?;
+    b1.declare_external_func(
+        "olang_prim_Stdlib_pre",
+        &[b1.i64_type()],
+        Some(b1.i64_type()),
+        GcLeafStatus::MayTriggerGc,
+    )?;
+    b1.declare_external_global(
+        "olang_prim_do_at_exit",
+        b1.i64_type(),
+        LlvmGlobalMutability::Mutable,
+    )?;
+    let loc = MlirLocation::unknown(b1.context());
+    let er = MlirRegion::new();
+    let eb = er.append_block(MlirBlock::new(&[(b1.ptr_type(), loc)]));
+    let z1 = b1.const_i64(&eb, 1)?;
+    let zp = b1.inttoptr(&eb, z1, b1.gc_ptr_type())?;
+    b1.return_val(&eb, zp)?;
+    b1.define_func(
+        "Stdlib__entry",
+        &[b1.ptr_type()],
+        Some(b1.gc_ptr_type()),
+        LlvmFuncConfig::default(),
+        er,
+    )?;
+    let m1 = b1.finish_verified_module()?;
+    let slots1 = vec![
+        (String::from("do_at_exit"), vec![0_usize]),
+        (String::from("pre"), vec![1_usize, 0_usize]),
+    ];
+    let wrapped1 = append_unit_export_wrappers_in_memory(
+        session,
+        m1,
+        "Stdlib",
+        &slots1,
+        GcRootLoweringMode::StatepointStackmaps,
+        "_LLVM_StackMaps",
+    )?;
+    check(
+        !olang_mlir::raw_mlir_module(&wrapped1).ptr.is_null(),
+        "Stdlib StatepointStackmaps in-memory wrappers verified",
+    )?;
+
+    // 2. ShadowStackFallback with non-Stdlib unit and fresh externs:
+    let b2 = session.new_llvm_builder()?;
+    let er2 = MlirRegion::new();
+    let eb2 = er2.append_block(MlirBlock::new(&[(b2.ptr_type(), loc)]));
+    let z2 = b2.const_i64(&eb2, 1)?;
+    b2.return_val(&eb2, z2)?;
+    b2.define_func(
+        "Demo__entry",
+        &[b2.ptr_type()],
+        Some(b2.i64_type()),
+        LlvmFuncConfig::default(),
+        er2,
+    )?;
+    let m2 = b2.finish_verified_module()?;
+    let wrapped2 = append_unit_export_wrappers_in_memory(
+        session,
+        m2,
+        "Demo",
+        &[(String::from("f"), vec![0_usize])],
+        GcRootLoweringMode::ShadowStackFallback,
+        "_LLVM_StackMaps",
+    )?;
+    check(
+        !olang_mlir::raw_mlir_module(&wrapped2).ptr.is_null(),
+        "ShadowStackFallback in-memory wrappers verified",
     )
 }
 
@@ -907,6 +1575,326 @@ fn end_to_end_native_executable_and_cli_binary_covered() -> OlangResult<()> {
         ),
     )?;
 
+    verify_thinlto_executable_e2e(olang_bin, &sb, &stub_c, &main_ml, &helper_ml)?;
     let _ = StdFs.remove_dir_all(&sb);
     Ok(())
+}
+
+/// Compiles and executes a multi-unit `-flto=thin` binary in `sb`.
+///
+/// # Arguments
+/// * `olang_bin` - Path to `olang` CLI binary.
+/// * `sb` - Temporary sandbox directory.
+/// * `stub_c` - C stub path.
+/// * `main_ml` - Main `.ml` path.
+/// * `helper_ml` - Helper `.ml` path.
+///
+/// # Errors
+/// Returns [`OlangError`] on build or execution failure.
+fn verify_thinlto_executable_e2e(
+    olang_bin: &str,
+    sb: &Path,
+    stub_c: &Path,
+    main_ml: &Path,
+    helper_ml: &Path,
+) -> OlangResult<()> {
+    let lto_exe = sb.join("lto_prog");
+    let build_lto = Command::new(olang_bin)
+        .arg("-O2")
+        .arg("-flto=thin")
+        .arg(stub_c)
+        .arg(main_ml)
+        .arg(helper_ml)
+        .arg("-o")
+        .arg(&lto_exe)
+        .output()
+        .map_err(|e| OlangError::io("olang build thinlto", e))?;
+    check(build_lto.status.success(), &{
+        let err_txt = String::from_utf8_lossy(&build_lto.stderr);
+        format!("olang -flto=thin build failed: {err_txt}")
+    })?;
+    let run_lto = Command::new(&lto_exe)
+        .output()
+        .map_err(|e| OlangError::io("run lto_exe", e))?;
+    check(
+        run_lto.status.code() == Some(0)
+            && String::from_utf8_lossy(&run_lto.stdout) == "olang e2e ok 42\nbye\n",
+        "thinlto executable runs cleanly",
+    )
+}
+
+/// Exercises `resolve_stdlib_stat_index` warm hits and stat-metadata invalidation cases.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected test failure.
+fn exercise_stdlib_stat_index_branches() -> OlangResult<()> {
+    let vfs = InMemoryFs::new();
+    let sdir = Path::new("/stat_stdlib");
+    let cdir = Path::new("/stat_cache");
+    let manifest_path = cdir.join(STDLIB_STAT_INDEX_FILENAME);
+    vfs.write_bytes(&sdir.join("stdlib.mli"), b"val id : 'a -> 'a\n")?;
+    vfs.write_bytes(&sdir.join("stdlib.ml"), b"let id x = x\n")?;
+    vfs.write_bytes(
+        &sdir.join("list.ml"),
+        b"let hd xs = let _ = Sys.word_size in xs\n",
+    )?;
+    vfs.write_bytes(&sdir.join("sys.ml"), b"let word_size = 64\n")?;
+
+    let (d_cold, deps_cold, out_cold) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, &vfs)?;
+    let out_copy = out_cold;
+    let out_clone = clone_via_trait(&out_copy);
+    check(
+        out_clone == StatCacheOutcome::ColdRebuild
+            && out_clone != StatCacheOutcome::WarmHit
+            && !format!("{out_clone:?}").is_empty()
+            && STDLIB_STAT_INDEX_VERSION != 0,
+        "StatCacheOutcome derived traits and salted version constant",
+    )?;
+    let valid_manifest = vfs.read_bytes(&manifest_path)?;
+    let spy_warm = SpyFsPort::new(&vfs);
+    let (d_warm, deps_warm, out_warm) =
+        resolve_stdlib_stat_index_with_outcome(sdir, cdir, &spy_warm)?;
+    check(
+        out_warm == StatCacheOutcome::WarmHit
+            && spy_warm.snapshot().read_count == 0
+            && d_cold == d_warm
+            && deps_cold == deps_warm
+            && deps_warm.contains_key("list"),
+        "warm stat index hit matches cold digest with zero stdlib source reads",
+    )?;
+
+    // `mtime_secs` mutation invalidation:
+    vfs.set_virtual_mtime("/stat_stdlib/sys.ml", 1_900_000_000, 0);
+    let (d_mtime_secs, _, out_secs) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, &vfs)?;
+    check(
+        out_secs == StatCacheOutcome::ColdRebuild && d_mtime_secs == d_cold,
+        "mtime_secs mutation invalidates stat index",
+    )?;
+
+    // `mtime_nanos` mutation invalidation:
+    vfs.set_virtual_mtime("/stat_stdlib/sys.ml", 1_900_000_000, 777);
+    let (d_mtime_nanos, _, out_nanos) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, &vfs)?;
+    check(
+        out_nanos == StatCacheOutcome::ColdRebuild && d_mtime_nanos == d_cold,
+        "mtime_nanos mutation invalidates stat index",
+    )?;
+
+    // `byte_len` mutation invalidation:
+    vfs.write_bytes(&sdir.join("sys.ml"), b"let word_size = 64   \n")?;
+    let (d_byte_len, _, out_len) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, &vfs)?;
+    check(
+        out_len == StatCacheOutcome::ColdRebuild && d_byte_len != d_cold,
+        "byte_len mutation invalidates stat index",
+    )?;
+
+    // Added `stdlib` file invalidation:
+    vfs.write_bytes(&sdir.join("sys.ml"), b"let word_size = 32\n")?;
+    vfs.write_bytes(&sdir.join("unit.ml"), b"let equal () () = true\n")?;
+    let (d_changed, _, out_added) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, &vfs)?;
+    let manifest_with_unit = vfs.read_bytes(&manifest_path)?;
+    check(
+        out_added == StatCacheOutcome::ColdRebuild && d_changed != d_cold,
+        "added stdlib file invalidates stat index",
+    )?;
+
+    // Removed `stdlib` file invalidation (manifest recorded 5 files, tree now has 4):
+    let vfs_removed = InMemoryFs::new();
+    vfs_removed.write_bytes(&sdir.join("stdlib.mli"), b"val id : 'a -> 'a\n")?;
+    vfs_removed.write_bytes(&sdir.join("stdlib.ml"), b"let id x = x\n")?;
+    vfs_removed.write_bytes(
+        &sdir.join("list.ml"),
+        b"let hd xs = let _ = Sys.word_size in xs\n",
+    )?;
+    vfs_removed.write_bytes(&sdir.join("sys.ml"), b"let word_size = 32\n")?;
+    vfs_removed.write_bytes(&manifest_path, &manifest_with_unit)?;
+    let (_, _, out_removed) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, &vfs_removed)?;
+    check(
+        out_removed == StatCacheOutcome::ColdRebuild,
+        "removed stdlib file invalidates stat index",
+    )?;
+
+    verify_stat_index_corruption_and_errors(
+        sdir,
+        cdir,
+        &manifest_path,
+        &vfs,
+        valid_manifest,
+        d_changed,
+    )?;
+    verify_stdlib_alias_pruning_and_minimal_core()
+}
+
+/// Verifies `stdlib-stat-index.bin` corruption recovery and `.ml` rebuild error propagation.
+///
+/// # Arguments
+/// * `sdir` - Virtual `stdlib/` directory.
+/// * `cdir` - Virtual cache directory.
+/// * `manifest_path` - Path to `stdlib-stat-index.bin`.
+/// * `vfs` - Backing [`InMemoryFs`].
+/// * `valid_manifest` - Valid baseline manifest byte vector.
+/// * `expected_digest` - Expected recomputed tree digest.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected test failure.
+fn verify_stat_index_corruption_and_errors(
+    sdir: &Path,
+    cdir: &Path,
+    manifest_path: &Path,
+    vfs: &InMemoryFs,
+    valid_manifest: Vec<u8>,
+    expected_digest: u64,
+) -> OlangResult<()> {
+    // Exhaustive truncation across every byte boundary (covers truncated u32, u64, and UTF-8 string):
+    for prefix_len in 0..valid_manifest.len() {
+        let truncated = valid_manifest.get(..prefix_len).unwrap_or(&[]);
+        vfs.write_bytes(manifest_path, truncated)?;
+        let (d_rec, _, out_trunc) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, vfs)?;
+        check(
+            out_trunc == StatCacheOutcome::ColdRebuild && d_rec == expected_digest,
+            "truncated manifest gracefully rebuilt",
+        )?;
+    }
+
+    // Bad magic `"XXXX"`:
+    let mut bad_magic = valid_manifest.clone();
+    for slot in bad_magic.iter_mut().take(4) {
+        *slot = b'X';
+    }
+    vfs.write_bytes(manifest_path, &bad_magic)?;
+    let (_, _, out_magic) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, vfs)?;
+    check(
+        out_magic == StatCacheOutcome::ColdRebuild,
+        "bad magic XXXX rejected",
+    )?;
+
+    // Bad version:
+    let mut bad_ver = valid_manifest.clone();
+    let bumped_ver = STDLIB_STAT_INDEX_VERSION.wrapping_add(1).to_le_bytes();
+    for (dst, src) in bad_ver.iter_mut().skip(4).take(4).zip(bumped_ver) {
+        *dst = src;
+    }
+    vfs.write_bytes(manifest_path, &bad_ver)?;
+    let (_, _, out_ver) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, vfs)?;
+    check(
+        out_ver == StatCacheOutcome::ColdRebuild,
+        "bad version rejected",
+    )?;
+
+    // Invalid UTF-8 string bytes inside length-prefixed path:
+    let mut bad_utf8 = valid_manifest.clone();
+    if let Some(str_byte) = bad_utf8.get_mut(24) {
+        *str_byte = 0xFF;
+    }
+    vfs.write_bytes(manifest_path, &bad_utf8)?;
+    let (_, _, out_utf8) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, vfs)?;
+    check(
+        out_utf8 == StatCacheOutcome::ColdRebuild,
+        "invalid UTF-8 string rejected",
+    )?;
+
+    // Trailing-bytes rejection:
+    let mut trailing = valid_manifest;
+    trailing.push(0xAA);
+    vfs.write_bytes(manifest_path, &trailing)?;
+    let (_, _, out_trail) = resolve_stdlib_stat_index_with_outcome(sdir, cdir, vfs)?;
+    check(
+        out_trail == StatCacheOutcome::ColdRebuild,
+        "trailing bytes rejected",
+    )?;
+
+    // Rebuild error propagation on invalid UTF-8 and syntax error in `.ml`:
+    let err_vfs = InMemoryFs::new();
+    err_vfs.write_bytes(&sdir.join("stdlib.ml"), &[0xFF_u8])?;
+    check(
+        resolve_stdlib_stat_index(sdir, cdir, &err_vfs).is_err(),
+        "invalid UTF-8 in stdlib .ml propagates error",
+    )?;
+    err_vfs.write_bytes(&sdir.join("stdlib.ml"), b"let s = \"unterminated\n")?;
+    check(
+        resolve_stdlib_stat_index(sdir, cdir, &err_vfs).is_err(),
+        "syntax error in stdlib .ml propagates error",
+    )
+}
+
+/// Verifies `Stdlib` alias pruning, `Stdlib.Hashtbl` qualified masks, and `< 8` core units on `bench_01`.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected dependency closure mismatch.
+fn verify_stdlib_alias_pruning_and_minimal_core() -> OlangResult<()> {
+    let vfs = InMemoryFs::new();
+    let sdir = Path::new("/alias_stdlib");
+    let cdir = Path::new("/alias_cache");
+    vfs.write_bytes(&sdir.join("unit.ml"), b"let equal () () = true\n")?;
+    vfs.write_bytes(&sdir.join("sys.ml"), b"let word_size = 64\n")?;
+    vfs.write_bytes(&sdir.join("bytes.ml"), b"let empty = \"\"\n")?;
+    vfs.write_bytes(&sdir.join("callback.ml"), b"let register _ _ = ()\n")?;
+    vfs.write_bytes(&sdir.join("list.ml"), b"let rev xs = xs\n")?;
+    vfs.write_bytes(&sdir.join("array.ml"), b"let len _ = 0\n")?;
+    vfs.write_bytes(&sdir.join("hashtbl.ml"), b"let create _ = Array.len ()\n")?;
+    vfs.write_bytes(&sdir.join("format.ml"), b"let pp () = List.rev []\n")?;
+    vfs.write_bytes(&sdir.join("scanf.ml"), b"let scan () = Format.pp ()\n")?;
+    vfs.write_bytes(
+        &sdir.join("stdlib.ml"),
+        b"let ws = Sys.word_size\nlet () = Callback.register \"k\" 0\nmodule _ = Unit\nmodule Renamed = Bytes\nmodule Inline = struct let k = 1 end\nmodule List = List\nmodule Hashtbl = Hashtbl\nmodule Format = (Format : sig end)\nmodule Scanf = Scanf\n",
+    )?;
+
+    let (_, deps_by_stem) = resolve_stdlib_stat_index(sdir, cdir, &vfs)?;
+    let pure_seed = BTreeSet::from([String::from("Stdlib")]);
+    let pure_mask = compute_required_stdlib_stems(&pure_seed, &[], &deps_by_stem);
+    check(
+        pure_mask.contains(&String::from("stdlib"))
+            && pure_mask.contains(&String::from("sys"))
+            && pure_mask.contains(&String::from("callback"))
+            && pure_mask.contains(&String::from("unit"))
+            && pure_mask.contains(&String::from("bytes"))
+            && !pure_mask.contains(&String::from("list"))
+            && !pure_mask.contains(&String::from("hashtbl"))
+            && !pure_mask.contains(&String::from("format"))
+            && !pure_mask.contains(&String::from("scanf")),
+        "pure print_int excludes aliased List/Hashtbl/Format/Scanf while keeping runtime initializers",
+    )?;
+
+    let mut qual_refs = extract_unit_stdlib_refs_ml(
+        Path::new("client.ml"),
+        "module AliasStd = Stdlib\nlet v = Stdlib.ws\nlet h = Stdlib.Hashtbl.create 16\n",
+    )?;
+    qual_refs.insert(String::from("Stdlib.Hashtbl.Make"));
+    let qual_mask = compute_required_stdlib_stems(&qual_refs, &[], &deps_by_stem);
+    let unqual_seed = BTreeSet::from([String::from("Stdlib"), String::from("Hashtbl")]);
+    let unqual_mask = compute_required_stdlib_stems(&unqual_seed, &[], &deps_by_stem);
+    check(
+        qual_mask == unqual_mask
+            && qual_mask.contains(&String::from("hashtbl"))
+            && qual_mask.contains(&String::from("array"))
+            && !qual_mask.contains(&String::from("format"))
+            && !qual_mask.contains(&String::from("scanf")),
+        "Stdlib.Hashtbl qualified access matches unqualified Hashtbl transitive closure",
+    )?;
+
+    let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .map_or_default(Path::to_path_buf);
+    let real_stdlib = repo_root.join("stdlib");
+    let bench_01 = repo_root.join("benchmarks/suite/bench_01_int63_scalar_collatz_crc.ml");
+    let std_fs = StdFs;
+    let bench_src = std_fs.read_to_string(&bench_01)?;
+    let bench_refs = extract_unit_stdlib_refs_ml(&bench_01, &bench_src)?;
+    let real_cache = InMemoryFs::new();
+    for entry in std_fs.list_files_recursive(&real_stdlib)? {
+        if let Ok(rel) = entry.strip_prefix(&real_stdlib) {
+            let bytes = std_fs.read_bytes(&entry)?;
+            real_cache.write_bytes(&Path::new("/repo_stdlib").join(rel), &bytes)?;
+        }
+    }
+    let (_, real_deps) = resolve_stdlib_stat_index(
+        Path::new("/repo_stdlib"),
+        Path::new("/repo_cache"),
+        &real_cache,
+    )?;
+    let bench_01_stems = compute_required_stdlib_stems(&bench_refs, &[], &real_deps);
+    check(
+        !bench_01_stems.is_empty() && bench_01_stems.len() < 8,
+        "01_int63_scalar_collatz_crc links < 8 core stdlib units",
+    )
 }

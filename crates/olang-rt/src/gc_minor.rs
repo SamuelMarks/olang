@@ -4,12 +4,18 @@
 //! Includes the `caml_modify` remembered set, `@olang_frametable_*` stack-root walker,
 //! and `CAMLparam`/`CAMLlocal` C FFI shadow-stack root scanner.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
+use std::sync::RwLock;
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
 
 use crate::domain::{CamlDomainState, CamlRootsBlock, STW_INTERRUPT_LIMIT};
+use crate::frametable::{
+    CallSiteRecord, CompactCallSiteEntry, CompactLocKind, CompactStackMapLoc, DerivedPointerFixup,
+    DerivedSlotRelocation, GcRelocationPair, IndexSortState, StackMapArch, StackMapLocation,
+    StackMapSectionParser, StackSlotBase, apply_post_promotion_fixups, resolve_frame_slot_ptr,
+};
 use crate::gc_major::{MajorGcPhase, MajorHeap};
 use crate::ports::OsMemoryPort;
 use crate::value::{DecodedHeader, RuntimeValue};
@@ -52,29 +58,614 @@ pub struct FrametableDescriptor {
     pub live_root_byte_offsets: Vec<i32>,
 }
 
-/// Registry indexing all `@olang_frametable_*` descriptors by `return_pc`.
+/// Extended LLVM `StackMap` v3 metadata associated with a [`FrametableDescriptor`] `return_pc`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StackMapSiteExtras {
+    /// Signed byte offsets relative to the frame pointer (`FP` / `x29` / `%rbp`).
+    pub fp_root_byte_offsets: Vec<i32>,
+    /// Derived interior pointer relocation pairs (`derived != base`).
+    pub derived_relocations: Vec<DerivedSlotRelocation>,
+    /// Callee-saved DWARF register numbers live across the statepoint.
+    pub callee_saved_regs: Vec<u16>,
+}
+
+/// Interior flat call-site vector and [`IndexSortState`] guarded by a lightweight `RwLock`.
+#[derive(Debug)]
+struct CompactSiteIndex {
+    /// Flat contiguous `24`-byte call-site descriptors.
+    sites: Vec<CompactCallSiteEntry>,
+    /// Lazy sort and deduplication state of `sites`.
+    sort_state: IndexSortState,
+    /// Target [`StackMapArch`] used to encode/decode 16-bit CSR bitmasks.
+    arch: StackMapArch,
+}
+
+impl Default for CompactSiteIndex {
+    fn default() -> Self {
+        Self {
+            sites: Vec::new(),
+            sort_state: IndexSortState::Sorted,
+            arch: StackMapArch::current_host(),
+        }
+    }
+}
+
+/// Compact flat registry indexing all `@olang_frametable_*` and `.llvm_stackmaps` descriptors by `return_pc`.
 #[derive(Debug, Default)]
 pub struct FrametableRegistry {
-    /// Map from `return_pc` to [`FrametableDescriptor`].
-    by_pc: BTreeMap<u64, FrametableDescriptor>,
+    /// Flat contiguous `24`-byte call-site descriptors lazily sorted before binary search.
+    entries: RwLock<CompactSiteIndex>,
+    /// Flat contiguous `8`-byte stack-root location descriptors shared across all call sites.
+    locs: Vec<CompactStackMapLoc>,
+    /// Flat contiguous derived interior pointer relocation descriptors.
+    derived_pairs: Vec<DerivedSlotRelocation>,
+    /// Deduplicated in-memory section addresses registered via `@olang_rt_register_llvm_stackmaps`.
+    registered_stackmap_sections: BTreeSet<usize>,
 }
 
 impl FrametableRegistry {
     /// Creates an empty [`FrametableRegistry`].
     ///
     /// # Returns
-    /// Fresh [`FrametableRegistry`].
+    /// Fresh [`FrametableRegistry`] in [`IndexSortState::Sorted`] state.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Inserts or updates a validated [`FrametableDescriptor`].
+    /// Returns the current [`IndexSortState`] without triggering lazy sorting.
+    ///
+    /// # Returns
+    /// [`IndexSortState::Sorted`] or [`IndexSortState::Unsorted`].
+    #[must_use]
+    pub fn sort_state(&self) -> IndexSortState {
+        self.entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sort_state
+    }
+
+    /// Returns the contiguous [`CompactStackMapLoc`] slice belonging to `entry`.
+    ///
+    /// # Arguments
+    /// * `entry` - [`CompactCallSiteEntry`] retrieved from this registry.
+    ///
+    /// # Returns
+    /// Borrowed slice of [`CompactStackMapLoc`] records.
+    #[must_use]
+    pub fn site_locations(&self, entry: CompactCallSiteEntry) -> &[CompactStackMapLoc] {
+        let start = usize::try_from(entry.loc_start).unwrap_or(0);
+        let end = start.saturating_add(usize::from(entry.loc_count));
+        self.locs.get(start..end).unwrap_or(&[])
+    }
+
+    /// Returns the contiguous [`DerivedSlotRelocation`] slice belonging to `entry`.
+    ///
+    /// # Arguments
+    /// * `entry` - [`CompactCallSiteEntry`] retrieved from this registry.
+    ///
+    /// # Returns
+    /// Borrowed slice of [`DerivedSlotRelocation`] records.
+    #[must_use]
+    pub fn site_derived_pairs(&self, entry: CompactCallSiteEntry) -> &[DerivedSlotRelocation] {
+        let start = usize::from(entry.derived_pairs_start);
+        let end = start.saturating_add(usize::from(entry.derived_pairs_count));
+        self.derived_pairs.get(start..end).unwrap_or(&[])
+    }
+
+    /// Executes `f` against the sorted, deduplicated [`CompactCallSiteEntry`] slice, sorting once lazily if [`IndexSortState::Unsorted`].
+    ///
+    /// # Arguments
+    /// * `f` - Closure inspecting `(&[CompactCallSiteEntry], StackMapArch)`.
+    ///
+    /// # Returns
+    /// Result of `f`.
+    fn with_sorted_sites<R, F: FnOnce(&[CompactCallSiteEntry], StackMapArch) -> R>(
+        &self,
+        f: F,
+    ) -> R {
+        {
+            let rguard = self
+                .entries
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if rguard.sort_state == IndexSortState::Sorted {
+                return f(&rguard.sites, rguard.arch);
+            }
+        }
+        let mut wguard = self
+            .entries
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Reverse before stable sort + dedup so the most recently appended entry wins on duplicate `return_pc`.
+        wguard.sites.reverse();
+        wguard.sites.sort_by_key(|e| e.return_pc);
+        wguard.sites.dedup_by_key(|e| e.return_pc);
+        wguard.sort_state = IndexSortState::Sorted;
+        f(&wguard.sites, wguard.arch)
+    }
+
+    /// Binary-searches `sites` for `return_pc` in $O(\log N)$ time.
+    ///
+    /// # Arguments
+    /// * `sites` - Sorted, deduplicated [`CompactCallSiteEntry`] slice.
+    /// * `return_pc` - Candidate return address.
+    ///
+    /// # Returns
+    /// `Some(CompactCallSiteEntry)` on hit, or `None`.
+    #[inline]
+    fn find_site_in_sorted(
+        sites: &[CompactCallSiteEntry],
+        return_pc: u64,
+    ) -> Option<CompactCallSiteEntry> {
+        sites
+            .binary_search_by_key(&return_pc, |e| e.return_pc)
+            .ok()
+            .and_then(|idx| sites.get(idx).copied())
+    }
+
+    /// Appends a [`FrametableDescriptor`] in $O(1)$ amortized time, marking [`IndexSortState::Unsorted`].
     ///
     /// # Arguments
     /// * `desc` - Safepoint descriptor to register.
     pub fn register_descriptor(&mut self, desc: FrametableDescriptor) {
-        self.by_pc.insert(desc.return_pc, desc);
+        let idx = self
+            .entries
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sp_reg = idx.arch.sp_dwarf_reg();
+        let loc_start = u32::try_from(self.locs.len()).unwrap_or(u32::MAX);
+        for byte_ofs in desc.live_root_byte_offsets {
+            self.locs.push(CompactStackMapLoc {
+                kind: CompactLocKind::SpIndirect,
+                base: StackSlotBase::StackPointer,
+                dwarf_reg: sp_reg,
+                byte_offset: byte_ofs,
+            });
+        }
+        let added = self
+            .locs
+            .len()
+            .saturating_sub(usize::try_from(loc_start).unwrap_or(0));
+        let loc_count = u16::try_from(added).unwrap_or(u16::MAX);
+        let derived_start = u16::try_from(self.derived_pairs.len()).unwrap_or(u16::MAX);
+        idx.sites.push(CompactCallSiteEntry {
+            return_pc: desc.return_pc,
+            frame_size_bytes: desc.frame_size_bytes,
+            loc_start,
+            loc_count,
+            csr_mask: 0,
+            derived_pairs_start: derived_start,
+            derived_pairs_count: 0,
+        });
+        idx.sort_state = IndexSortState::Unsorted;
+    }
+
+    /// Returns `true` if at least one LLVM `StackMap` v3 section has been registered.
+    ///
+    /// # Returns
+    /// `true` when `.llvm_stackmaps` / `__llvm_stackmaps` descriptors are active.
+    #[must_use]
+    pub fn has_llvm_stackmaps(&self) -> bool {
+        !self.registered_stackmap_sections.is_empty()
+    }
+
+    /// Looks up the compact 24-byte [`CompactCallSiteEntry`] for `return_pc` (sorting lazily if needed).
+    ///
+    /// # Arguments
+    /// * `return_pc` - Return PC recorded at a call/safepoint frame.
+    ///
+    /// # Returns
+    /// `Some(CompactCallSiteEntry)` if registered.
+    #[must_use]
+    pub fn lookup_entry(&self, return_pc: u64) -> Option<CompactCallSiteEntry> {
+        self.with_sorted_sites(|sites, _| Self::find_site_in_sorted(sites, return_pc))
+    }
+
+    /// Reconstructs optional [`StackMapSiteExtras`] for `return_pc` from the flat buffers.
+    ///
+    /// # Arguments
+    /// * `return_pc` - Return PC recorded at a call/safepoint frame.
+    ///
+    /// # Returns
+    /// `Some(StackMapSiteExtras)` if `return_pc` is registered.
+    #[must_use]
+    pub fn lookup_extras(&self, return_pc: u64) -> Option<StackMapSiteExtras> {
+        let (entry, arch) = self.with_sorted_sites(|sites, arch| {
+            Self::find_site_in_sorted(sites, return_pc).map(|e| (e, arch))
+        })?;
+        let fp_root_byte_offsets: Vec<i32> = self
+            .site_locations(entry)
+            .iter()
+            .filter(|loc| loc.base == StackSlotBase::FramePointer)
+            .map(|loc| loc.byte_offset)
+            .collect();
+        let derived_relocations = self.site_derived_pairs(entry).to_vec();
+        let callee_saved_regs = arch.decode_csr_mask(entry.csr_mask);
+        Some(StackMapSiteExtras {
+            fp_root_byte_offsets,
+            derived_relocations,
+            callee_saved_regs,
+        })
+    }
+
+    /// Appends one call site's flat locations, derived pairs, and [`CompactCallSiteEntry`] in $O(1)$ amortized time.
+    ///
+    /// # Arguments
+    /// * `return_pc` - Exact return PC (`function_addr + instruction_offset`).
+    /// * `frame_size_bytes` - Enclosing function stack frame size in bytes.
+    /// * `relocations` - `(base, derived)` GC relocation pairs for this call site.
+    /// * `csr_live_outs` - Callee-saved DWARF register numbers live across this statepoint.
+    /// * `arch` - Target [`StackMapArch`].
+    fn append_compact_call_site(
+        &mut self,
+        return_pc: u64,
+        frame_size_bytes: u64,
+        relocations: &[GcRelocationPair],
+        csr_live_outs: &[u16],
+        arch: StackMapArch,
+    ) {
+        let loc_start_usize = self.locs.len();
+        let derived_start_usize = self.derived_pairs.len();
+
+        for pair in relocations {
+            if let StackMapLocation::Indirect {
+                base: b_reg,
+                byte_offset: b_ofs,
+                byte_size,
+            } = pair.base
+            {
+                let lane_count = (usize::from(byte_size) / 8).max(1);
+                for lane in 0..lane_count {
+                    let lane_ofs =
+                        b_ofs.saturating_add(i32::try_from(lane.saturating_mul(8)).unwrap_or(0));
+                    let already_present = self
+                        .locs
+                        .get(loc_start_usize..)
+                        .unwrap_or(&[])
+                        .iter()
+                        .any(|loc| loc.base == b_reg && loc.byte_offset == lane_ofs);
+                    if !already_present {
+                        self.locs.push(CompactStackMapLoc {
+                            kind: CompactLocKind::from_base(b_reg),
+                            base: b_reg,
+                            dwarf_reg: b_reg.dwarf_reg_on(arch),
+                            byte_offset: lane_ofs,
+                        });
+                    }
+                }
+                if let StackMapLocation::Indirect {
+                    base: d_reg,
+                    byte_offset: d_ofs,
+                    ..
+                } = pair.derived
+                    && (d_reg != b_reg || d_ofs != b_ofs)
+                {
+                    self.derived_pairs.push(DerivedSlotRelocation {
+                        base_reg: b_reg,
+                        base_offset: b_ofs,
+                        derived_reg: d_reg,
+                        derived_offset: d_ofs,
+                    });
+                }
+            }
+        }
+
+        let loc_start = u32::try_from(loc_start_usize).unwrap_or(u32::MAX);
+        let loc_count =
+            u16::try_from(self.locs.len().saturating_sub(loc_start_usize)).unwrap_or(u16::MAX);
+        let derived_pairs_start = u16::try_from(derived_start_usize).unwrap_or(u16::MAX);
+        let derived_pairs_count =
+            u16::try_from(self.derived_pairs.len().saturating_sub(derived_start_usize))
+                .unwrap_or(u16::MAX);
+        let frame_sz = u32::try_from(frame_size_bytes).unwrap_or(u32::MAX);
+        let csr_mask = arch.encode_csr_mask(csr_live_outs);
+
+        let idx = self
+            .entries
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        idx.arch = arch;
+        idx.sites.push(CompactCallSiteEntry {
+            return_pc,
+            frame_size_bytes: frame_sz,
+            loc_start,
+            loc_count,
+            csr_mask,
+            derived_pairs_start,
+            derived_pairs_count,
+        });
+        idx.sort_state = IndexSortState::Unsorted;
+    }
+
+    /// Registers a single decoded [`CallSiteRecord`] from [`StackMapSectionParser`].
+    ///
+    /// # Arguments
+    /// * `rec` - Decoded LLVM `StackMap` v3 [`CallSiteRecord`].
+    pub fn register_call_site_record(&mut self, rec: &CallSiteRecord) {
+        let arch = self
+            .entries
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .arch;
+        self.append_compact_call_site(
+            rec.return_pc,
+            rec.frame_size_bytes,
+            &rec.relocations,
+            &rec.callee_saved_live_outs,
+            arch,
+        );
+    }
+
+    /// Streams and appends an LLVM `StackMap` v3 byte slice in $O(1)$ amortized time per call site
+    /// (`section_id` deduplicates repeated C-init calls).
+    ///
+    /// # Arguments
+    /// * `section_id` - Unique address of the static section (`0` disables address deduplication in unit tests).
+    /// * `bytes` - Raw `.llvm_stackmaps` / `__llvm_stackmaps` byte slice.
+    /// * `arch` - Target [`StackMapArch`].
+    ///
+    /// # Returns
+    /// Number of call-site entries newly appended (`0` if `section_id` was already registered).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `bytes` fails `StackMap` v3 validation.
+    pub fn register_llvm_stackmap_bytes(
+        &mut self,
+        section_id: usize,
+        bytes: &[u8],
+        arch: StackMapArch,
+    ) -> OlangResult<usize> {
+        if section_id != 0 && self.registered_stackmap_sections.contains(&section_id) {
+            return Ok(0);
+        }
+        let (orig_sites_len, orig_state, orig_arch) = {
+            let idx = self
+                .entries
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (idx.sites.len(), idx.sort_state, idx.arch)
+        };
+        let orig_locs_len = self.locs.len();
+        let orig_derived_len = self.derived_pairs.len();
+        let mut added_sites = 0_usize;
+
+        let parse_res = StackMapSectionParser::visit_section_bytes(bytes, arch, |site| {
+            self.append_compact_call_site(
+                site.return_pc,
+                site.frame_size_bytes,
+                site.relocations,
+                site.callee_saved_live_outs,
+                arch,
+            );
+            added_sites = added_sites.saturating_add(1);
+        });
+        if let Err(err) = parse_res {
+            self.locs.truncate(orig_locs_len);
+            self.derived_pairs.truncate(orig_derived_len);
+            let idx = self
+                .entries
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            idx.sites.truncate(orig_sites_len);
+            idx.sort_state = orig_state;
+            idx.arch = orig_arch;
+            return Err(err);
+        }
+
+        if added_sites > 0 {
+            let key = if section_id != 0 {
+                section_id
+            } else {
+                usize::MAX
+            };
+            let _ = self.registered_stackmap_sections.insert(key);
+        }
+        Ok(added_sites)
+    }
+
+    /// Walks native thread and fiber stack `(low_sp, stack_top)` ranges using binary search over
+    /// the lazily sorted [`CompactCallSiteEntry`] index, collecting `*mut u64` root slots and [`DerivedPointerFixup`]s.
+    ///
+    /// # Arguments
+    /// * `ranges` - `(low_sp, stack_top)` stack address intervals to walk.
+    /// * `arch` - Target [`StackMapArch`] (`Aarch64` vs `X86_64` frame stepping).
+    /// * `out_slots` - Output vector receiving mutable base-pointer stack slot addresses.
+    /// * `out_derived` - Output vector receiving derived interior pointer fixup descriptors.
+    ///
+    /// # Safety
+    /// Caller must ensure every `(low_sp, stack_top)` range belongs to a pinned, readable/writable
+    /// mutator or suspended continuation stack.
+    pub unsafe fn walk_native_stack_ranges(
+        &self,
+        ranges: &[(usize, usize)],
+        arch: StackMapArch,
+        out_slots: &mut Vec<*mut u64>,
+        out_derived: &mut Vec<DerivedPointerFixup>,
+    ) {
+        self.with_sorted_sites(|sites, _| {
+            for &(low_sp, stack_top) in ranges {
+                let mut cursor = low_sp.saturating_add(7) & !7_usize;
+                while cursor.saturating_add(8) <= stack_top {
+                    let pc_ptr = core::ptr::with_exposed_provenance::<u64>(cursor);
+                    // SAFETY: `cursor .. cursor + 8` lies within pinned stack `[low_sp .. stack_top)`.
+                    let candidate_pc = unsafe { pc_ptr.read() };
+                    if let Some(entry) = Self::find_site_in_sorted(sites, candidate_pc) {
+                        let call_sp = cursor.saturating_add(8);
+                        let fsize = usize::try_from(entry.frame_size_bytes).unwrap_or(0);
+                        let base_fp = match arch {
+                            StackMapArch::Aarch64 => {
+                                call_sp.saturating_add(fsize.saturating_sub(16))
+                            }
+                            StackMapArch::X86_64 => call_sp.saturating_add(fsize.saturating_sub(8)),
+                        };
+                        for loc in self.site_locations(entry) {
+                            if let Some(slot_ptr) = resolve_frame_slot_ptr(
+                                loc.base,
+                                loc.byte_offset,
+                                call_sp,
+                                base_fp,
+                                (low_sp, stack_top),
+                            ) {
+                                out_slots.push(slot_ptr);
+                            }
+                        }
+                        for rel in self.site_derived_pairs(entry) {
+                            if let (Some(b_ptr), Some(d_ptr)) = (
+                                resolve_frame_slot_ptr(
+                                    rel.base_reg,
+                                    rel.base_offset,
+                                    call_sp,
+                                    base_fp,
+                                    (low_sp, stack_top),
+                                ),
+                                resolve_frame_slot_ptr(
+                                    rel.derived_reg,
+                                    rel.derived_offset,
+                                    call_sp,
+                                    base_fp,
+                                    (low_sp, stack_top),
+                                ),
+                            ) {
+                                // SAFETY: Both `b_ptr` and `d_ptr` were bounds-checked within `(low_sp, stack_top)`.
+                                let (init_b, init_d) = unsafe { (b_ptr.read(), d_ptr.read()) };
+                                out_derived.push(DerivedPointerFixup {
+                                    base_slot: b_ptr,
+                                    derived_slot: d_ptr,
+                                    initial_base: init_b,
+                                    initial_derived: init_d,
+                                });
+                            }
+                        }
+                        let next_pc_slot = match arch {
+                            StackMapArch::Aarch64 => {
+                                call_sp.saturating_add(fsize.saturating_sub(8))
+                            }
+                            StackMapArch::X86_64 => call_sp.saturating_add(fsize),
+                        };
+                        let stepped = next_pc_slot.max(cursor.saturating_add(8));
+                        let fp_slot = stepped.saturating_sub(8);
+                        let bridged = if arch == StackMapArch::Aarch64
+                            && stepped.saturating_add(8) <= stack_top
+                        {
+                            // SAFETY: `fp_slot >= low_sp` and `stepped + 8 <= stack_top` inside pinned stack.
+                            let next_pc = unsafe {
+                                core::ptr::with_exposed_provenance::<u64>(stepped).read()
+                            };
+                            if Self::find_site_in_sorted(sites, next_pc).is_some() {
+                                None
+                            } else {
+                                // SAFETY: `fp_slot .. fp_slot + 8` holds caller's saved `x29` from `stp x29, x30`.
+                                let caller_fp_raw = unsafe {
+                                    core::ptr::with_exposed_provenance::<u64>(fp_slot).read()
+                                };
+                                let caller_fp = usize::try_from(caller_fp_raw).unwrap_or(0);
+                                // SAFETY: `(stepped .. stack_top)` lies inside pinned `(low_sp .. stack_top)`.
+                                unsafe {
+                                    Self::bridge_foreign_fp_chain_sorted(
+                                        sites, caller_fp, stepped, stack_top,
+                                    )
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        cursor = bridged.unwrap_or(stepped);
+                    } else {
+                        cursor = cursor.saturating_add(8);
+                    }
+                }
+            }
+        });
+    }
+
+    /// Walks a C/Rust frame-pointer (`x29`/`rbp`) chain against a pre-locked sorted `sites` slice.
+    ///
+    /// # Arguments
+    /// * `sites` - Sorted [`CompactCallSiteEntry`] slice.
+    /// * `initial_fp` - Starting 8-byte-aligned frame pointer address (`x29` / `rbp`).
+    /// * `min_addr` - Strict lower bound below which `initial_fp` is rejected.
+    /// * `stack_top` - Upper stack bound (`fp + 16 <= stack_top`).
+    ///
+    /// # Returns
+    /// `Some(lr_slot_addr)` of the first enclosing OCaml stackmap frame, or `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `[min_addr .. stack_top)` is a readable pinned stack segment.
+    unsafe fn bridge_foreign_fp_chain_sorted(
+        sites: &[CompactCallSiteEntry],
+        initial_fp: usize,
+        min_addr: usize,
+        stack_top: usize,
+    ) -> Option<usize> {
+        let mut fp = initial_fp;
+        while fp.trailing_zeros() >= 3 && fp > min_addr && fp.saturating_add(16) <= stack_top {
+            let lr_slot = fp.saturating_add(8);
+            // SAFETY: `fp > min_addr` and `fp + 16 <= stack_top`.
+            let lr_val = unsafe { core::ptr::with_exposed_provenance::<u64>(lr_slot).read() };
+            if Self::find_site_in_sorted(sites, lr_val).is_some() {
+                return Some(lr_slot);
+            }
+            // SAFETY: `fp .. fp + 8` lies within `(min_addr .. stack_top)`.
+            let next_fp_raw = unsafe { core::ptr::with_exposed_provenance::<u64>(fp).read() };
+            let next_fp = usize::try_from(next_fp_raw).unwrap_or(0);
+            if next_fp <= fp {
+                break;
+            }
+            fp = next_fp;
+        }
+        None
+    }
+
+    /// Walks a C/Rust frame-pointer (`x29`/`rbp`) chain `[prev_fp, saved_lr]` inside
+    /// `(min_addr .. stack_top]`, returning the `saved_lr` slot address (`fp + 8`) of the first
+    /// enclosing frame whose return PC is registered in `self`.
+    ///
+    /// # Arguments
+    /// * `initial_fp` - Starting 8-byte-aligned frame pointer address (`x29` / `rbp`).
+    /// * `min_addr` - Strict lower bound below which `initial_fp` is rejected.
+    /// * `stack_top` - Upper stack bound (`fp + 16 <= stack_top`).
+    ///
+    /// # Returns
+    /// `Some(lr_slot_addr)` of the first enclosing OCaml stackmap frame, or `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `[min_addr .. stack_top)` is a readable pinned stack segment.
+    #[must_use]
+    pub unsafe fn bridge_foreign_fp_chain(
+        &self,
+        initial_fp: usize,
+        min_addr: usize,
+        stack_top: usize,
+    ) -> Option<usize> {
+        self.with_sorted_sites(|sites, _| {
+            // SAFETY: Caller upholds `[min_addr .. stack_top)` stack readability invariant.
+            unsafe { Self::bridge_foreign_fp_chain_sorted(sites, initial_fp, min_addr, stack_top) }
+        })
+    }
+
+    /// Advances `ranges[0].0` (`low_sp` on the active mutator stack) past inner Rust/C runtime
+    /// frames directly to the first enclosing OCaml stackmap `saved_lr` slot when reachable via `initial_fp`.
+    ///
+    /// # Arguments
+    /// * `initial_fp` - Current hardware frame pointer (`x29` / `rbp`).
+    /// * `ranges` - Mutable `(low_sp, stack_top)` scan intervals (`ranges[0]` is the active stack).
+    ///
+    /// # Safety
+    /// Caller must ensure `ranges[0]`, if present, spans a readable pinned stack segment.
+    pub unsafe fn narrow_active_range_via_fp(
+        &self,
+        initial_fp: usize,
+        ranges: &mut [(usize, usize)],
+    ) {
+        if let Some((low_sp, top)) = ranges.first_mut() {
+            // SAFETY: `(*low_sp .. *top)` is a readable pinned stack segment per caller contract.
+            if let Some(first_lr) =
+                unsafe { self.bridge_foreign_fp_chain(initial_fp, *low_sp, *top) }
+            {
+                *low_sp = first_lr;
+            }
+        }
     }
 
     /// Parses and registers all entries from a C-ABI [`RawFrametable`] (`@olang_frametable_<unit>`).
@@ -142,25 +733,36 @@ impl FrametableRegistry {
         Ok(raw_tbl.num_entries)
     }
 
-    /// Looks up the [`FrametableDescriptor`] for `return_pc`.
+    /// Reconstructs the [`FrametableDescriptor`] (`SP`-relative offsets) for `return_pc`.
     ///
     /// # Arguments
     /// * `return_pc` - Return PC recorded at a call/safepoint frame.
     ///
     /// # Returns
-    /// `Some(&FrametableDescriptor)` if registered.
+    /// `Some(FrametableDescriptor)` if registered.
     #[must_use]
-    pub fn lookup(&self, return_pc: u64) -> Option<&FrametableDescriptor> {
-        self.by_pc.get(&return_pc)
+    pub fn lookup(&self, return_pc: u64) -> Option<FrametableDescriptor> {
+        let entry = self.lookup_entry(return_pc)?;
+        let live_root_byte_offsets = self
+            .site_locations(entry)
+            .iter()
+            .filter(|loc| loc.base == StackSlotBase::StackPointer)
+            .map(|loc| loc.byte_offset)
+            .collect();
+        Some(FrametableDescriptor {
+            return_pc: entry.return_pc,
+            frame_size_bytes: entry.frame_size_bytes,
+            live_root_byte_offsets,
+        })
     }
 
-    /// Returns the total number of registered safepoint PCs.
+    /// Returns the total number of unique registered safepoint PCs (lazily deduplicating if needed).
     ///
     /// # Returns
-    /// Descriptor count.
+    /// Unique descriptor count.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.by_pc.len()
+        self.with_sorted_sites(|sites, _| sites.len())
     }
 
     /// Returns `true` if no descriptors have been registered.
@@ -169,7 +771,7 @@ impl FrametableRegistry {
     /// `true` when empty.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.by_pc.is_empty()
+        self.len() == 0
     }
 }
 
@@ -241,9 +843,9 @@ impl FiberStackRoots {
                     ),
                 });
             }
-            let desc =
+            let entry =
                 registry
-                    .lookup(frame.return_pc)
+                    .lookup_entry(frame.return_pc)
                     .ok_or_else(|| OlangError::RuntimeFault {
                         subsystem: "gc-roots",
                         reason: format!(
@@ -251,20 +853,23 @@ impl FiberStackRoots {
                             frame.return_pc, self.role
                         ),
                     })?;
-            for &byte_ofs in &desc.live_root_byte_offsets {
-                let ofs_isize = isize::try_from(byte_ofs).unwrap_or(0);
-                // SAFETY: Caller guarantees `frame_base + ofs_isize` points to a stack slot inside the fiber stack.
-                let byte_ptr = unsafe { frame.frame_base.offset(ofs_isize) };
-                let addr = byte_ptr.expose_provenance();
-                if (addr & 7) != 0 {
-                    return Err(OlangError::RuntimeFault {
-                        subsystem: "gc-roots",
-                        reason: format!(
-                            "misaligned frametable slot offset {byte_ofs} at 0x{addr:016x}"
-                        ),
-                    });
+            for loc in registry.site_locations(entry) {
+                if loc.base == StackSlotBase::StackPointer {
+                    let byte_ofs = loc.byte_offset;
+                    let ofs_isize = isize::try_from(byte_ofs).unwrap_or(0);
+                    // SAFETY: Caller guarantees `frame_base + ofs_isize` points to a stack slot inside the fiber stack.
+                    let byte_ptr = unsafe { frame.frame_base.offset(ofs_isize) };
+                    let addr = byte_ptr.expose_provenance();
+                    if (addr & 7) != 0 {
+                        return Err(OlangError::RuntimeFault {
+                            subsystem: "gc-roots",
+                            reason: format!(
+                                "misaligned frametable slot offset {byte_ofs} at 0x{addr:016x}"
+                            ),
+                        });
+                    }
+                    out_slots.push(std::ptr::with_exposed_provenance_mut::<u64>(addr));
                 }
-                out_slots.push(std::ptr::with_exposed_provenance_mut::<u64>(addr));
             }
         }
         Ok(())
@@ -475,23 +1080,23 @@ impl RememberedSet {
     }
 }
 
-/// Tests whether `val` points into `domain_state`'s minor bump arena `[young_start, young_end)`.
+/// Tests whether `val` points into `domain_state`'s live allocated minor bump region `[young_ptr + 8, young_end)`.
 ///
 /// # Arguments
 /// * `domain_state` - Owning [`CamlDomainState`].
 /// * `val` - Candidate [`RuntimeValue`].
 ///
 /// # Returns
-/// `true` if `val` is a block pointer strictly inside `[young_start, young_end)`.
+/// `true` if `val` is a block pointer strictly inside `[young_ptr + 8, young_end)`.
 #[must_use]
 pub fn is_young_block(domain_state: &CamlDomainState, val: RuntimeValue) -> bool {
     if !val.is_block() {
         return false;
     }
     let addr = usize::try_from(val.raw()).unwrap_or(0);
-    let start = domain_state.young_start.addr();
+    let floor = domain_state.young_ptr.addr().saturating_add(8);
     let end = domain_state.young_end.addr();
-    (start..end).contains(&addr)
+    (floor..end).contains(&addr)
 }
 
 /// Executes the generational + incremental major GC write barrier (`caml_modify`) storing `new_val` into `*field_ptr`.
@@ -621,13 +1226,70 @@ pub unsafe fn try_alloc_young(
     Ok(Some(val))
 }
 
+/// Hexagonal destination sink receiving promoted blocks during generational minor GC Cheney evacuation.
+///
+/// Implemented directly by [`MajorHeap`] for single-domain / simulated tests and by a lock-free
+/// per-domain [`crate::gc_slab::DomainMajorSlabCache`] adapter in `olang_rt::ffi` so multi-domain
+/// Cheney promotions allocate slot memory with **zero global mutex contention** (`08_multicore_domains_atomics`).
+pub trait MinorPromotionSink {
+    /// Allocates an uninitialized promoted major-heap block with `wosize` payload words and `tag`.
+    ///
+    /// # Arguments
+    /// * `cache` - Promoting domain's thread-local [`crate::gc_slab::DomainMajorSlabCache`].
+    /// * `wosize` - Non-zero payload word count.
+    /// * `tag` - OCaml [`BlockTag`].
+    ///
+    /// # Returns
+    /// Newly allocated major-heap [`RuntimeValue`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on major-heap OOM.
+    fn alloc_promoted_block(
+        &mut self,
+        cache: &mut crate::gc_slab::DomainMajorSlabCache,
+        wosize: Wosize,
+        tag: BlockTag,
+    ) -> OlangResult<RuntimeValue>;
+
+    /// Shades a newly promoted child value when incremental major `Marking` is active.
+    ///
+    /// # Arguments
+    /// * `child` - Promoted or major-heap [`RuntimeValue`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on corrupted block metadata.
+    ///
+    /// # Safety
+    /// Caller must ensure `child` is a valid live [`RuntimeValue`].
+    unsafe fn shade_if_marking(&mut self, child: RuntimeValue) -> OlangResult<()>;
+}
+
+impl<M: OsMemoryPort> MinorPromotionSink for MajorHeap<M> {
+    fn alloc_promoted_block(
+        &mut self,
+        cache: &mut crate::gc_slab::DomainMajorSlabCache,
+        wosize: Wosize,
+        tag: BlockTag,
+    ) -> OlangResult<RuntimeValue> {
+        self.alloc_shr_with_domain_cache(cache, wosize, tag, 0)
+    }
+
+    unsafe fn shade_if_marking(&mut self, child: RuntimeValue) -> OlangResult<()> {
+        if self.phase() == MajorGcPhase::Marking {
+            // SAFETY: Caller guarantees `child` is a valid live `RuntimeValue`.
+            unsafe { self.shade_value(child)? };
+        }
+        Ok(())
+    }
+}
+
 /// Promotes a single young block (resolving `Infix_tag` interior pointers and `Forward_tag` chains)
-/// into `major_heap`, installing a forwarding header (`GcColor::Three`) in the minor copy and pushing
+/// into `sink`, installing a forwarding header (`GcColor::Three`) in the minor copy and pushing
 /// newly allocated scannable major blocks onto `promotion_queue`.
 ///
 /// # Arguments
 /// * `domain_state` - Owning [`CamlDomainState`].
-/// * `major_heap` - Destination [`MajorHeap`].
+/// * `sink` - Destination [`MinorPromotionSink`].
 /// * `promotion_queue` - Cheney-style worklist of newly promoted scannable major blocks.
 /// * `stats` - Updated [`MinorGcStats`].
 /// * `candidate` - Candidate [`RuntimeValue`] read from a root or promoted block field.
@@ -640,21 +1302,18 @@ pub unsafe fn try_alloc_young(
 ///
 /// # Safety
 /// Caller must ensure `candidate` is a valid live [`RuntimeValue`].
-unsafe fn evacuate_value<M: OsMemoryPort>(
-    domain_state: &CamlDomainState,
-    major_heap: &mut MajorHeap<M>,
+unsafe fn evacuate_value<S: MinorPromotionSink>(
+    domain_state: &mut CamlDomainState,
+    sink: &mut S,
     promotion_queue: &mut Vec<RuntimeValue>,
     stats: &mut MinorGcStats,
     candidate: RuntimeValue,
 ) -> OlangResult<RuntimeValue> {
-    if candidate.is_immediate() {
-        return Ok(candidate);
-    }
-    if !is_young_block(domain_state, candidate) && !major_heap.has_block_raw(candidate.raw()) {
+    if !is_young_block(domain_state, candidate) {
         return Ok(candidate);
     }
     // Shortcut `Forward_tag (250)` chains before copying so wrapper blocks are not needlessly promoted!
-    // SAFETY: Caller guarantees `candidate` is a live block.
+    // SAFETY: `candidate` lies inside `[young_start, young_end)`.
     let resolved = unsafe { candidate.shortcut_forward()? };
     if !is_young_block(domain_state, resolved) {
         return Ok(resolved);
@@ -669,15 +1328,8 @@ unsafe fn evacuate_value<M: OsMemoryPort>(
         // SAFETY: Valid `Infix_tag` points inside its enclosing `Closure_tag` block in the minor heap.
         let parent_young = unsafe { resolved.resolve_enclosing_closure()? };
         // SAFETY: `parent_young` is a live `Closure_tag` block in the minor heap.
-        let parent_major = unsafe {
-            evacuate_value(
-                domain_state,
-                major_heap,
-                promotion_queue,
-                stats,
-                parent_young,
-            )?
-        };
+        let parent_major =
+            unsafe { evacuate_value(domain_state, sink, promotion_queue, stats, parent_young)? };
         let parent_major_ptr = parent_major.as_block_ptr()?;
         // SAFETY: Promoted `Closure_tag` has identical `wosize`, so `parent_major_ptr.add(offset_words)`
         // points to the exact corresponding `Infix_tag` interior closure inside `parent_major`.
@@ -694,13 +1346,30 @@ unsafe fn evacuate_value<M: OsMemoryPort>(
     }
 
     let wosize = Wosize::new(hdr.wosize_words)?;
-    let major_copy = major_heap.alloc_shr(wosize, hdr.tag, 0, None)?;
+    let major_copy =
+        sink.alloc_promoted_block(&mut domain_state.major_slab_cache, wosize, hdr.tag)?;
     let src_ptr = resolved.as_block_ptr()?;
     let dst_ptr = major_copy.as_block_ptr()?;
     let words_usize = usize::try_from(hdr.wosize_words).unwrap_or(0);
     // SAFETY: Both `src_ptr` (young) and `dst_ptr` (major) have `words_usize` valid `u64` payload words.
     unsafe {
-        core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, words_usize);
+        match words_usize {
+            1 => {
+                dst_ptr.write(src_ptr.read());
+            }
+            2 => {
+                dst_ptr.write(src_ptr.read());
+                dst_ptr.add(1).write(src_ptr.add(1).read());
+            }
+            3 => {
+                dst_ptr.write(src_ptr.read());
+                dst_ptr.add(1).write(src_ptr.add(1).read());
+                dst_ptr.add(2).write(src_ptr.add(2).read());
+            }
+            _ => {
+                core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, words_usize);
+            }
+        }
         // Mark the young header with `GcColor::Three` and store `major_copy` in `src_ptr[0]`.
         resolved.write_raw_header(hdr.with_color_raw(GcColor::Three))?;
         src_ptr.write(major_copy.raw());
@@ -727,12 +1396,96 @@ pub struct MinorRootBundle<'a> {
     pub extra_root_slots: &'a [*mut u64],
 }
 
-/// Runs a complete generational minor GC on `domain_state`, promoting live young blocks into `major_heap`.
+/// Runs a complete generational minor GC on `domain_state`, promoting live young blocks into `sink`.
 ///
-/// Scans `@olang_frametable_*` stack roots across active fibers, parent handler fibers, reachable
-/// suspended continuation fibers, `CAMLparam`/`CAMLlocal` (`domain_state.local_roots`) C FFI frames,
-/// registered globals, extra/DLS roots, and `caml_modify` remembered-set slots, then resets the
-/// minor bump arena (`young_ptr = young_end`).
+/// # Arguments
+/// * `domain_state` - Owning [`CamlDomainState`].
+/// * `sink` - [`MinorPromotionSink`] receiving promoted objects.
+/// * `roots` - [`MinorRootBundle`] aggregating all root sources.
+/// * `stats` - Updated [`MinorGcStats`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on corrupted frametables, FFI root blocks, or major OOM.
+///
+/// # Safety
+/// Caller must ensure `domain_state` is at a safepoint and all root pointers in `roots` and
+/// `domain_state.local_roots` reference valid live [`RuntimeValue`] slots.
+pub unsafe fn collect_minor_with_sink<S: MinorPromotionSink>(
+    domain_state: &mut CamlDomainState,
+    sink: &mut S,
+    roots: &mut MinorRootBundle<'_>,
+    stats: &mut MinorGcStats,
+) -> OlangResult<()> {
+    let mut slot_ptrs: Vec<*mut u64> = Vec::new();
+
+    for fiber in roots.fiber_stacks {
+        // SAFETY: Caller guarantees fiber stack frames are pinned and valid.
+        unsafe { fiber.collect_root_slots(roots.frametables, &mut slot_ptrs)? };
+    }
+    // SAFETY: Caller guarantees `domain_state.local_roots` forms a valid `CamlRootsBlock` chain.
+    unsafe { collect_c_local_roots(domain_state.local_roots, &mut slot_ptrs)? };
+    roots.globals.collect_slots(&mut slot_ptrs);
+    roots.remembered_set.collect_slots(&mut slot_ptrs);
+    slot_ptrs.extend_from_slice(roots.extra_root_slots);
+    // Include `domain_state.dls_root` directly as a root slot!
+    slot_ptrs.push(core::ptr::from_mut::<u64>(&mut domain_state.dls_root));
+
+    // Deduplicate root slot addresses in-place without allocating a heap `BTreeSet`.
+    slot_ptrs.sort_unstable();
+    slot_ptrs.dedup();
+
+    let mut promotion_queue: Vec<RuntimeValue> = Vec::new();
+
+    for slot_ptr in slot_ptrs {
+        // SAFETY: Every collected root slot is dereferenceable and holds a valid `RuntimeValue`.
+        let cur = RuntimeValue::from_raw(unsafe { slot_ptr.read() });
+        // SAFETY: `cur` is a live runtime value.
+        let updated =
+            unsafe { evacuate_value(domain_state, sink, &mut promotion_queue, stats, cur)? };
+        if updated != cur {
+            // SAFETY: Updating root slot in place with promoted major block address.
+            unsafe { slot_ptr.write(updated.raw()) };
+        }
+    }
+
+    // Cheney-style transitive evacuation of fields inside newly promoted scannable major blocks!
+    while let Some(promoted_blk) = promotion_queue.pop() {
+        // SAFETY: `promoted_blk` was just allocated in `sink` with `hdr.is_scannable() == true`.
+        let hdr = unsafe { promoted_blk.read_header()? };
+        let ptr = promoted_blk.as_block_ptr()?;
+        let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        let mut idx = usize::from(hdr.tag == BlockTag::Closure);
+        while idx < len {
+            // SAFETY: `idx < len` inside `promoted_blk`.
+            let field_ptr = unsafe { ptr.add(idx) };
+            // SAFETY: `field_ptr` is valid.
+            let raw_word = unsafe { field_ptr.read() };
+            let maybe_infix = DecodedHeader::from_raw(raw_word);
+            if hdr.tag == BlockTag::Closure && maybe_infix.tag == BlockTag::Infix {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            let child = RuntimeValue::from_raw(raw_word);
+            // SAFETY: `child` is a valid runtime value copied from the young block.
+            let promoted_child =
+                unsafe { evacuate_value(domain_state, sink, &mut promotion_queue, stats, child)? };
+            if promoted_child != child {
+                // SAFETY: `field_ptr` belongs to `promoted_blk` in `MajorHeap`.
+                unsafe { field_ptr.write(promoted_child.raw()) };
+            }
+            // SAFETY: `promoted_child` is now in the major heap or immediate.
+            unsafe { sink.shade_if_marking(promoted_child)? };
+            idx = idx.saturating_add(1);
+        }
+    }
+
+    roots.remembered_set.clear();
+    domain_state.young_ptr = domain_state.young_end;
+    stats.minor_collections = stats.minor_collections.saturating_add(1);
+    Ok(())
+}
+
+/// Runs a complete generational minor GC on `domain_state`, promoting live young blocks into `major_heap`.
 ///
 /// # Arguments
 /// * `domain_state` - Owning [`CamlDomainState`].
@@ -752,76 +1505,107 @@ pub unsafe fn collect_minor<M: OsMemoryPort>(
     roots: &mut MinorRootBundle<'_>,
     stats: &mut MinorGcStats,
 ) -> OlangResult<()> {
-    let mut slot_ptrs: Vec<*mut u64> = Vec::new();
+    // SAFETY: Caller upholds all `collect_minor_with_sink` invariants.
+    unsafe { collect_minor_with_sink(domain_state, major_heap, roots, stats) }
+}
 
-    for fiber in roots.fiber_stacks {
-        // SAFETY: Caller guarantees fiber stack frames are pinned and valid.
-        unsafe { fiber.collect_root_slots(roots.frametables, &mut slot_ptrs)? };
+/// Runs generational minor GC while walking `native_stack_ranges` via [`FrametableRegistry`]
+/// (`gc.statepoint` `StackMaps`), evacuating into `sink`, and updating derived interior pointer slots.
+///
+/// # Arguments
+/// * `domain_state` - Owning [`CamlDomainState`].
+/// * `sink` - [`MinorPromotionSink`] receiving promoted objects.
+/// * `roots` - [`MinorRootBundle`] aggregating frametables, globals, remembered set, and extra roots.
+/// * `native_stack_ranges` - `(low_sp, stack_top)` native/fiber stack ranges walked via `roots.frametables`.
+/// * `arch` - Target [`StackMapArch`].
+/// * `stats` - Updated [`MinorGcStats`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on corrupted root metadata or major-heap OOM.
+///
+/// # Safety
+/// Caller must ensure `domain_state` is at a safepoint and all stack ranges and root slots are valid.
+pub unsafe fn collect_minor_with_stackmaps_and_sink<S: MinorPromotionSink>(
+    domain_state: &mut CamlDomainState,
+    sink: &mut S,
+    roots: &mut MinorRootBundle<'_>,
+    native_stack_ranges: &[(usize, usize)],
+    arch: StackMapArch,
+    stats: &mut MinorGcStats,
+) -> OlangResult<()> {
+    let mut stackmap_slots = Vec::new();
+    let mut derived_fixups = Vec::new();
+    // SAFETY: Caller guarantees `native_stack_ranges` belong to pinned mutator/fiber stacks.
+    unsafe {
+        roots.frametables.walk_native_stack_ranges(
+            native_stack_ranges,
+            arch,
+            &mut stackmap_slots,
+            &mut derived_fixups,
+        );
     }
-    // SAFETY: Caller guarantees `domain_state.local_roots` forms a valid `CamlRootsBlock` chain.
-    unsafe { collect_c_local_roots(domain_state.local_roots, &mut slot_ptrs)? };
-    roots.globals.collect_slots(&mut slot_ptrs);
-    roots.remembered_set.collect_slots(&mut slot_ptrs);
-    slot_ptrs.extend_from_slice(roots.extra_root_slots);
-    // Include `domain_state.dls_root` directly as a root slot!
-    slot_ptrs.push(core::ptr::from_mut::<u64>(&mut domain_state.dls_root));
-
-    let mut promotion_queue: Vec<RuntimeValue> = Vec::new();
-    let mut visited_slots: BTreeSet<usize> = BTreeSet::new();
-
-    for slot_ptr in slot_ptrs {
-        let addr = slot_ptr.expose_provenance();
-        if !visited_slots.insert(addr) {
-            continue;
-        }
-        // SAFETY: Every collected root slot is dereferenceable and holds a valid `RuntimeValue`.
-        let cur = RuntimeValue::from_raw(unsafe { slot_ptr.read() });
-        // SAFETY: `cur` is a live runtime value.
-        let updated =
-            unsafe { evacuate_value(domain_state, major_heap, &mut promotion_queue, stats, cur)? };
-        if updated != cur {
-            // SAFETY: Updating root slot in place with promoted major block address.
-            unsafe { slot_ptr.write(updated.raw()) };
-        }
-    }
-
-    // Cheney-style transitive evacuation of fields inside newly promoted scannable major blocks!
-    while let Some(promoted_blk) = promotion_queue.pop() {
-        // SAFETY: `promoted_blk` was just allocated in `major_heap` with `hdr.is_scannable() == true`.
-        let hdr = unsafe { promoted_blk.read_header()? };
-        let ptr = promoted_blk.as_block_ptr()?;
-        let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
-        let mut idx = usize::from(hdr.tag == BlockTag::Closure);
-        while idx < len {
-            // SAFETY: `idx < len` inside `promoted_blk`.
-            let field_ptr = unsafe { ptr.add(idx) };
-            // SAFETY: `field_ptr` is valid.
-            let raw_word = unsafe { field_ptr.read() };
-            let maybe_infix = DecodedHeader::from_raw(raw_word);
-            if hdr.tag == BlockTag::Closure && maybe_infix.tag == BlockTag::Infix {
-                idx = idx.saturating_add(2);
-                continue;
-            }
-            let child = RuntimeValue::from_raw(raw_word);
-            // SAFETY: `child` is a valid runtime value copied from the young block.
-            let promoted_child = unsafe {
-                evacuate_value(domain_state, major_heap, &mut promotion_queue, stats, child)?
-            };
-            if promoted_child != child {
-                // SAFETY: `field_ptr` belongs to `promoted_blk` in `major_heap`.
-                unsafe { field_ptr.write(promoted_child.raw()) };
-            }
-            if major_heap.phase() == MajorGcPhase::Marking {
-                // Maintain incremental major GC invariant on newly promoted children!
-                // SAFETY: `promoted_child` is now in the major heap or immediate.
-                unsafe { major_heap.shade_value(promoted_child)? };
-            }
-            idx = idx.saturating_add(1);
+    let mut combined_extra = Vec::with_capacity(
+        stackmap_slots
+            .len()
+            .saturating_add(roots.extra_root_slots.len()),
+    );
+    combined_extra.extend(stackmap_slots);
+    for &slot in roots.extra_root_slots {
+        let addr = slot.expose_provenance();
+        if !derived_fixups
+            .iter()
+            .any(|f| f.derived_slot.expose_provenance() == addr)
+        {
+            combined_extra.push(slot);
         }
     }
-
-    roots.remembered_set.clear();
-    domain_state.young_ptr = domain_state.young_end;
-    stats.minor_collections = stats.minor_collections.saturating_add(1);
+    let mut inner_bundle = MinorRootBundle {
+        frametables: roots.frametables,
+        fiber_stacks: roots.fiber_stacks,
+        globals: roots.globals,
+        remembered_set: roots.remembered_set,
+        extra_root_slots: &combined_extra,
+    };
+    // SAFETY: Delegating to `collect_minor_with_sink` with validated base-pointer root slots.
+    unsafe { collect_minor_with_sink(domain_state, sink, &mut inner_bundle, stats)? };
+    // SAFETY: Applying post-promotion deltas to derived interior pointer stack slots.
+    unsafe { apply_post_promotion_fixups(&derived_fixups) };
     Ok(())
+}
+
+/// Runs generational minor GC while walking `native_stack_ranges` via [`FrametableRegistry`]
+/// (`gc.statepoint` `StackMaps`) and updating derived interior pointer slots after Cheney promotion.
+///
+/// # Arguments
+/// * `domain_state` - Owning [`CamlDomainState`].
+/// * `major_heap` - Shared [`MajorHeap`] receiving promoted objects.
+/// * `roots` - [`MinorRootBundle`] aggregating frametables, globals, remembered set, and extra roots.
+/// * `native_stack_ranges` - `(low_sp, stack_top)` native/fiber stack ranges walked via `roots.frametables`.
+/// * `arch` - Target [`StackMapArch`].
+/// * `stats` - Updated [`MinorGcStats`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on corrupted root metadata or major-heap OOM.
+///
+/// # Safety
+/// Caller must ensure `domain_state` is at a safepoint and all stack ranges and root slots are valid.
+pub unsafe fn collect_minor_with_stackmaps<M: OsMemoryPort>(
+    domain_state: &mut CamlDomainState,
+    major_heap: &mut MajorHeap<M>,
+    roots: &mut MinorRootBundle<'_>,
+    native_stack_ranges: &[(usize, usize)],
+    arch: StackMapArch,
+    stats: &mut MinorGcStats,
+) -> OlangResult<()> {
+    // SAFETY: Caller upholds all `collect_minor_with_stackmaps_and_sink` invariants.
+    unsafe {
+        collect_minor_with_stackmaps_and_sink(
+            domain_state,
+            major_heap,
+            roots,
+            native_stack_ranges,
+            arch,
+            stats,
+        )
+    }
 }

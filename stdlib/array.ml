@@ -54,6 +54,9 @@ external raw_make_vect : int -> 'a -> 'a array = "caml_make_vect"
 (** Allocates a flat [Double_array_tag = 254] [float array] of length [n] filled with [0.0]. *)
 external raw_create_float : int -> float array = "caml_make_float_vect"
 
+(** Raises an OCaml exception directly via the runtime unwinder. *)
+external array_raise : exn -> 'a = "%raise"
+
 (** Unchecked element read dispatching dynamically on [Double_array_tag = 254].
     @param a Source array.
     @param i In-bounds index.
@@ -131,16 +134,25 @@ let create_float (n : int) : float array =
     @return Fresh array of length [n]. *)
 let init (n : int) (f : int -> 'a) : 'a array =
   if n < 0 then
-    invalid_arg "Array.init"
+    array_raise (Invalid_argument "Array.init")
   else if n = 0 then
     [||]
   else begin
     let first = f 0 in
-    let res = make n first in
-    for i = 1 to n - 1 do
-      unsafe_set res i (f i)
-    done;
-    res
+    if obj_tag first = double_tag then begin
+      let fa = raw_floatarray_create n in
+      raw_floatarray_unsafe_set fa 0 (unbox_float first);
+      for i = 1 to n - 1 do
+        raw_floatarray_unsafe_set fa i (unbox_float (f i))
+      done;
+      of_floatarray fa
+    end else begin
+      let res = raw_make_vect n first in
+      for i = 1 to n - 1 do
+        raw_unsafe_set res i (f i)
+      done;
+      res
+    end
   end
 
 (** Allocates a [dimx] by [dimy] matrix with independent rows filled with [x].
@@ -820,25 +832,43 @@ let fast_sort (cmp : 'a -> 'a -> int) (a : 'a array) : unit =
     @param a Source array.
     @return Lazy sequence. *)
 let to_seq (a : 'a array) : 'a Seq.t =
-  Seq.unfold
-    (fun i -> if i >= length a then None else Some (unsafe_get a i, i + 1))
-    0
+  fun () ->
+    let idx = ref 0 in
+    fun () ->
+      let cur = !idx in
+      if cur >= length a then
+        None
+      else begin
+        idx := cur + 1;
+        Some (unsafe_get a cur)
+      end
 
 (** Produces an indexed lazy sequence reading [a] live on demand.
     @param a Source array.
     @return Indexed lazy sequence. *)
 let to_seqi (a : 'a array) : (int * 'a) Seq.t =
-  Seq.unfold
-    (fun i -> if i >= length a then None else Some ((i, unsafe_get a i), i + 1))
-    0
+  fun () ->
+    let idx = ref 0 in
+    fun () ->
+      let cur = !idx in
+      if cur >= length a then
+        None
+      else begin
+        idx := cur + 1;
+        Some (cur, unsafe_get a cur)
+      end
 
 (** Materializes lazy sequence [s] into a fresh array via reversed list accumulation.
     @param s Source sequence.
     @return Fresh array. *)
 let of_seq (s : 'a Seq.t) : 'a array =
-  let (n, rev_items) =
-    Seq.fold_left (fun (count, rev_acc) x -> (count + 1, x :: rev_acc)) (0, []) s
+  let next = s () in
+  let rec collect (count : int) (rev_acc : 'a list) : int * 'a list =
+    match next () with
+    | None -> (count, rev_acc)
+    | Some x -> collect (count + 1) (x :: rev_acc)
   in
+  let (n, rev_items) = collect 0 [] in
   match rev_items with
   | [] -> [||]
   | last :: rest ->

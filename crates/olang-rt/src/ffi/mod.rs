@@ -9,18 +9,18 @@
 pub mod bigarray;
 /// Multicore `Domain`/`DLS`/`Mutex`/`Condition`, `Lazy`/`Weak`/`Ephemeron`/`Gc`, and native stack root scanning.
 mod concurrency_and_gc;
-/// Native hardware-coroutine fiber engine for `Effect.Deep`, `Effect.Shallow`, and OCaml 5.3 `effect` arms.
-mod fiber_engine;
+/// Native hardware-coroutine fiber engine and reusable [`fiber_engine::FiberStackPool`] for `Effect` handlers.
+pub mod fiber_engine;
 /// Program entry (`@olang_rt_run_main`), `Sys.argv`, frametables, uncaught exceptions, and `Stdlib` primitives.
 pub mod program_entry;
 /// Compiler-lowered `@olang_rt_*` entrypoints and `Compare`/`Marshal`/`Runtime_events` C primitives.
 pub mod runtime_ops;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{CStr, c_char};
 use std::ptr;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread::ThreadId;
 
 use olang_error::{OlangError, OlangResult};
@@ -28,6 +28,7 @@ use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::{ArchCatchOutcome, MachineContext, arch_restore_context, arch_try_call};
 use crate::compare::CustomOperations;
+use crate::config::OcamlRunparamConfig;
 use crate::domain::{CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
 use crate::gc_major::{MajorHeap, MajorSliceMode};
 use crate::gc_minor::{
@@ -42,17 +43,279 @@ use crate::ports::{ArenaRegion, HostMemoryPort, OsMemoryPort};
 use crate::runtime_events::RuntimeEventsHub;
 use crate::value::{EXN_PACKET_TAG_BYTE, RuntimeValue};
 
-/// Default per-thread minor bump arena size in bytes (`256 KiB`).
-const DEFAULT_FFI_MINOR_ARENA_BYTES: usize = 256 * 1024;
-
 /// Exception result tag bit (`0b10`) matching `<caml/callback.h>` `Make_exception_result`.
 pub const EXCEPTION_RESULT_TAG: isize = 2;
 
-/// Monotonic domain ID counter for lazily attached OS / C threads.
+/// Monotonic domain ID counter for attached OS / C and `Domain.spawn` threads.
 static NEXT_THREAD_DOMAIN_ID: AtomicUsize = AtomicUsize::new(0);
 
 /// Lock-free count of currently attached OS thread domains.
 static ACTIVE_THREAD_DOMAIN_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Atomically reserves a fresh monotonically increasing runtime domain identifier.
+///
+/// # Returns
+/// Newly reserved zero-based domain identifier (`0` for the initial domain, `>= 1` for child/C threads).
+#[must_use]
+pub(crate) fn allocate_fresh_domain_id() -> usize {
+    NEXT_THREAD_DOMAIN_ID.fetch_add(1, Ordering::SeqCst)
+}
+
+/// Strongly typed maximum number of warm minor-nursery arenas retained by [`RetiredMinorArenaPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ArenaPoolCapacity(usize);
+
+impl ArenaPoolCapacity {
+    /// Default maximum number of pooled minor-nursery arenas (`8` arenas).
+    pub const DEFAULT: Self = Self(8);
+
+    /// Constructs an [`ArenaPoolCapacity`] capping retention at `max_arenas` warm arenas.
+    ///
+    /// # Arguments
+    /// * `max_arenas` - Maximum number of retired [`ArenaRegion`]s retained before unmapping.
+    ///
+    /// # Returns
+    /// Strongly typed [`ArenaPoolCapacity`].
+    #[must_use]
+    pub const fn new(max_arenas: usize) -> Self {
+        Self(max_arenas)
+    }
+
+    /// Returns the numeric maximum arena count.
+    ///
+    /// # Returns
+    /// Maximum number of retained [`ArenaRegion`]s.
+    #[must_use]
+    pub const fn max_arenas(self) -> usize {
+        self.0
+    }
+}
+
+impl Default for ArenaPoolCapacity {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Contention-isolated pool of retired minor-nursery [`ArenaRegion`]s recycled across `Domain.spawn` / `Domain.join`.
+#[derive(Debug)]
+pub struct RetiredMinorArenaPool {
+    /// Upper bound on retained arenas before eviction via [`OsMemoryPort::release_arena`].
+    capacity: ArenaPoolCapacity,
+    /// Dedicated lightweight mutex guarding pooled [`ArenaRegion`] descriptors (independent of `GlobalFfiInner`).
+    arenas: Mutex<Vec<ArenaRegion>>,
+}
+
+impl RetiredMinorArenaPool {
+    /// Creates an empty [`RetiredMinorArenaPool`] bounded by `capacity`.
+    ///
+    /// # Arguments
+    /// * `capacity` - Maximum number of retired arenas retained in memory.
+    ///
+    /// # Returns
+    /// Fresh [`RetiredMinorArenaPool`].
+    #[must_use]
+    pub fn new(capacity: ArenaPoolCapacity) -> Self {
+        Self {
+            capacity,
+            arenas: Mutex::new(Vec::with_capacity(capacity.max_arenas())),
+        }
+    }
+
+    /// Returns the configured [`ArenaPoolCapacity`] of this pool.
+    ///
+    /// # Returns
+    /// Pool capacity cap.
+    #[must_use]
+    pub const fn capacity(&self) -> ArenaPoolCapacity {
+        self.capacity
+    }
+
+    /// Returns the number of warm [`ArenaRegion`]s currently retained in the pool.
+    ///
+    /// # Returns
+    /// Current pooled arena count.
+    #[must_use]
+    pub fn cached_count(&self) -> usize {
+        self.arenas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Acquires a warm retired [`ArenaRegion`] matching `(byte_len, align)` in $O(N)$ over the small cap.
+    ///
+    /// # Arguments
+    /// * `byte_len` - Required usable byte length.
+    /// * `align` - Required power-of-two byte alignment.
+    ///
+    /// # Returns
+    /// `Some(ArenaRegion)` on exact `(byte_len, align)` hit, or `None` on miss/empty pool.
+    #[must_use]
+    pub fn acquire_matching(&self, byte_len: usize, align: usize) -> Option<ArenaRegion> {
+        let mut guard = self
+            .arenas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idx = guard
+            .iter()
+            .position(|r| r.byte_len() == byte_len && r.align() == align)?;
+        Some(guard.swap_remove(idx))
+    }
+
+    /// Recycles `region` into the pool when below [`Self::capacity`], or releases it via `mem` when full.
+    ///
+    /// # Arguments
+    /// * `region` - Retired minor-nursery [`ArenaRegion`] whose live objects have been evacuated.
+    /// * `mem` - Backing [`OsMemoryPort`] used to unmap `region` if the pool is at capacity.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if the pool is full and `mem.release_arena(region)` fails.
+    ///
+    /// # Safety
+    /// Caller must ensure `region` was allocated by `mem`, has not already been released, and has no
+    /// remaining mutator pointers dereferenced after retirement.
+    pub unsafe fn recycle_or_release(
+        &self,
+        region: ArenaRegion,
+        mem: &dyn OsMemoryPort,
+    ) -> OlangResult<()> {
+        let mut guard = self
+            .arenas
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() < self.capacity.max_arenas() {
+            guard.push(region);
+            return Ok(());
+        }
+        drop(guard);
+        // SAFETY: Pool is full; caller upholds `OsMemoryPort::release_arena` contract for `region`.
+        unsafe { mem.release_arena(region) }
+    }
+}
+
+impl Default for RetiredMinorArenaPool {
+    fn default() -> Self {
+        Self::new(ArenaPoolCapacity::DEFAULT)
+    }
+}
+
+/// Stack-first buffer storing up to `N` `Copy` elements inline on the stack with zero heap
+/// allocation and spilling into a `Vec<T>` only when capacity exceeds `N`.
+#[derive(Debug)]
+pub struct StackFirstBuf<T: Copy, const N: usize> {
+    /// Inline stack storage used while `spill.is_empty()`.
+    inline: [T; N],
+    /// Number of valid elements in `inline` when `spill.is_empty()`.
+    inline_len: usize,
+    /// Heap overflow storage (`capacity == 0` while `<= N` elements have been pushed).
+    spill: Vec<T>,
+}
+
+impl<T: Copy, const N: usize> StackFirstBuf<T, N> {
+    /// Creates an empty [`StackFirstBuf`] seeded with `init` for unused inline slots (`0` heap allocations).
+    ///
+    /// # Arguments
+    /// * `init` - Placeholder value filling uninitialized inline stack slots.
+    ///
+    /// # Returns
+    /// Empty [`StackFirstBuf`].
+    #[must_use]
+    pub const fn new(init: T) -> Self {
+        Self {
+            inline: [init; N],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    /// Appends `value` inline when below `N` or spills onto the heap when capacity `N` is exceeded.
+    ///
+    /// # Arguments
+    /// * `value` - Element to append.
+    pub fn push(&mut self, value: T) {
+        if !self.spill.is_empty() {
+            self.spill.push(value);
+            return;
+        }
+        if let Some(slot) = self.inline.get_mut(self.inline_len) {
+            *slot = value;
+            self.inline_len = self.inline_len.saturating_add(1);
+            return;
+        }
+        self.spill.reserve(N.saturating_add(4));
+        self.spill.extend_from_slice(&self.inline);
+        self.spill.push(value);
+    }
+
+    /// Appends all elements from `values`.
+    ///
+    /// # Arguments
+    /// * `values` - Slice of elements to append in order.
+    pub fn extend_slice(&mut self, values: &[T]) {
+        for &v in values {
+            self.push(v);
+        }
+    }
+
+    /// Returns `true` if elements have spilled from the inline stack array onto `Vec<T>`.
+    ///
+    /// # Returns
+    /// `true` when heap-spilled.
+    #[must_use]
+    pub const fn is_spilled(&self) -> bool {
+        !self.spill.is_empty()
+    }
+
+    /// Returns the number of stored elements.
+    ///
+    /// # Returns
+    /// Element count.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        if self.spill.is_empty() {
+            self.inline_len
+        } else {
+            self.spill.len()
+        }
+    }
+
+    /// Returns `true` when zero elements are stored.
+    ///
+    /// # Returns
+    /// `true` when `len() == 0`.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrows all stored elements as a contiguous immutable slice.
+    ///
+    /// # Returns
+    /// Immutable slice `&[T]`.
+    #[must_use]
+    pub fn as_slice(&self) -> &[T] {
+        if self.spill.is_empty() {
+            self.inline.get(..self.inline_len).unwrap_or(&[])
+        } else {
+            &self.spill
+        }
+    }
+
+    /// Borrows all stored elements as a contiguous mutable slice.
+    ///
+    /// # Returns
+    /// Mutable slice `&mut [T]`.
+    #[must_use]
+    pub fn as_mut_slice(&mut self) -> &mut [T] {
+        if self.spill.is_empty() {
+            let len = self.inline_len;
+            self.inline.get_mut(..len).unwrap_or(&mut [])
+        } else {
+            &mut self.spill
+        }
+    }
+}
 
 /// Generation target for [`alloc_block_internal`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,26 +354,129 @@ pub(crate) struct ThreadDomainContext {
     hw_fibers: fiber_engine::DomainFiberEngine,
     /// Per-domain DLS `Obj.t array` slot (`caml_domain_dls_get` / `caml_domain_dls_set`), GC-rooted.
     pub(crate) dls_state: Box<u64>,
-    /// Whether `minor_arena` was moved into `retired_minor_arenas` on domain thread exit.
-    pub(crate) arena_retired: bool,
     /// Heap-allocated trap frames pushed by `olang_rt_push_exn_trap`.
     pub(crate) dynamic_traps: BTreeMap<i64, Box<ActiveExnTrap>>,
     /// Monotonic token generator for `olang_rt_push_exn_trap`.
     pub(crate) next_trap_tok: i64,
+    /// Parsed `OCAMLRUNPARAM` / `CAMLRUNPARAM` sizing and pacing settings for this domain.
+    pub(crate) runparam: OcamlRunparamConfig,
 }
 
 // SAFETY: Each `ThreadDomainContext` is accessed exclusively by its owning `ThreadId` (or under `THREAD_DOMAINS` lock).
 unsafe impl Send for ThreadDomainContext {}
 
+/// Returns the initialized POSIX thread-specific data key storing `*mut ThreadDomainContext`.
+///
+/// # Returns
+/// Static reference to the process-wide `libc::pthread_key_t`.
+#[cfg(unix)]
+fn tls_domain_key() -> &'static libc::pthread_key_t {
+    static KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a valid stack pointer; explicit teardown runs on thread detach.
+        let _ = unsafe { libc::pthread_key_create(&raw mut key, None) };
+        key
+    })
+}
+
+/// Reads the calling OS thread's cached `*mut ThreadDomainContext` from POSIX TSD (`tpidrro_el0` / `%fs`).
+///
+/// # Returns
+/// Cached `*mut ThreadDomainContext`, or `NULL` if this thread has not yet attached.
+#[cfg(unix)]
+#[inline]
+fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
+    let key = *tls_domain_key();
+    // SAFETY: `key` was created by `pthread_key_create` in `tls_domain_key`.
+    unsafe { libc::pthread_getspecific(key) }.cast::<ThreadDomainContext>()
+}
+
+/// Updates the calling OS thread's cached `*mut ThreadDomainContext` in POSIX TSD.
+///
+/// # Arguments
+/// * `ptr` - Heap-pinned `*mut ThreadDomainContext` (or `NULL` on detach).
+#[cfg(unix)]
+#[inline]
+fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext) {
+    let key = *tls_domain_key();
+    // SAFETY: `key` was created by `pthread_key_create`; `ptr` is stored opaquely.
+    let _ = unsafe { libc::pthread_setspecific(key, ptr.cast::<libc::c_void>()) };
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    /// Allocates a Win32 TEB TLS slot index.
+    ///
+    /// # Returns
+    /// Allocated TLS slot index.
+    fn TlsAlloc() -> u32;
+    /// Reads the calling thread's TEB TLS slot for `dw_tls_index`.
+    ///
+    /// # Arguments
+    /// * `dw_tls_index` - Win32 TLS slot index.
+    ///
+    /// # Returns
+    /// Stored opaque pointer value.
+    fn TlsGetValue(dw_tls_index: u32) -> *mut core::ffi::c_void;
+    /// Writes `lp_tls_value` into the calling thread's TEB TLS slot for `dw_tls_index`.
+    ///
+    /// # Arguments
+    /// * `dw_tls_index` - Win32 TLS slot index.
+    /// * `lp_tls_value` - Opaque pointer value to store.
+    ///
+    /// # Returns
+    /// Non-zero Win32 `BOOL` on success.
+    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut core::ffi::c_void) -> i32;
+}
+
+/// Returns the initialized Win32 TEB TLS slot index storing `*mut ThreadDomainContext`.
+///
+/// # Returns
+/// Process-wide Win32 TLS slot index.
+#[cfg(windows)]
+fn tls_domain_key() -> u32 {
+    static KEY: OnceLock<u32> = OnceLock::new();
+    *KEY.get_or_init(|| {
+        // SAFETY: `TlsAlloc` is thread-safe and requires no preconditions.
+        unsafe { TlsAlloc() }
+    })
+}
+
+/// Reads the calling OS thread's cached `*mut ThreadDomainContext` from Win32 TEB TLS.
+///
+/// # Returns
+/// Cached `*mut ThreadDomainContext`, or `NULL` if unattached.
+#[cfg(windows)]
+#[inline]
+fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
+    // SAFETY: `tls_domain_key()` returns the slot allocated by `TlsAlloc`.
+    unsafe { TlsGetValue(tls_domain_key()) }.cast::<ThreadDomainContext>()
+}
+
+/// Updates the calling OS thread's cached `*mut ThreadDomainContext` in Win32 TEB TLS.
+///
+/// # Arguments
+/// * `ptr` - Heap-pinned `*mut ThreadDomainContext` (or `NULL` on detach).
+#[cfg(windows)]
+#[inline]
+fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext) {
+    // SAFETY: `tls_domain_key()` returns the slot allocated by `TlsAlloc`.
+    let _ = unsafe { TlsSetValue(tls_domain_key(), ptr.cast::<core::ffi::c_void>()) };
+}
+
 impl Drop for ThreadDomainContext {
     fn drop(&mut self) {
         let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_sub(1, Ordering::SeqCst);
+        let rt = global_runtime();
         let dom = DomainId(self.state.domain_id);
-        let _ = global_runtime().stw.unregister_domain(dom);
-        if !self.arena_retired {
-            // SAFETY: `self.minor_arena` is uniquely owned by this domain context.
-            let _ = unsafe { HostMemoryPort.release_arena(self.minor_arena) };
-        }
+        let _ = rt.stw.unregister_domain(dom);
+        // SAFETY: `self.minor_arena` was reserved from `HostMemoryPort`, evacuated before detach,
+        // and is uniquely owned by this dying `ThreadDomainContext`.
+        let _ = unsafe {
+            rt.minor_arena_pool
+                .recycle_or_release(self.minor_arena, &HostMemoryPort)
+        };
     }
 }
 
@@ -123,37 +489,63 @@ fn thread_domain_table() -> &'static Mutex<HashMap<ThreadId, Box<ThreadDomainCon
     TABLE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Process-wide GC, named-value, custom-ops, and `Runtime_events` state shared across C FFI calls.
+/// Shared Channel table alias mapping descriptor IDs to independently locked [`program_entry::RuntimeChannel`]s.
+pub(crate) type ChannelTable = BTreeMap<i64, Arc<Mutex<program_entry::RuntimeChannel>>>;
+
+/// Process-wide GC, custom-ops, and `Runtime_events` state shared across C FFI calls.
 pub(crate) struct GlobalFfiInner {
     /// Shared non-moving major heap.
     pub(crate) major_heap: MajorHeap<HostMemoryPort>,
-    /// Registered C global and generational roots (including `Callback.register` slots).
-    pub(crate) global_roots: GlobalRootSet,
-    /// Empty frametable registry used when promoting C FFI `local_roots`.
-    pub(crate) frametables: FrametableRegistry,
-    /// `Callback.register` table mapping C names to pinned heap `value` slots.
-    pub(crate) named_values: BTreeMap<String, Box<isize>>,
     /// Registered `custom_operations` vtable addresses keyed by C identifier bytes.
     pub(crate) custom_ops: BTreeMap<Vec<u8>, usize>,
     /// Multi-domain `Runtime_events` coordinator.
     pub(crate) events: RuntimeEventsHub,
     /// Inline method-dispatch cache `((cache_slot, tag_hash) -> (vtable_raw, closure_raw))`.
     pub(crate) method_cache: BTreeMap<(i64, i64), (u64, i64)>,
+    /// Registered module-private 2-word `{ last_vtable, cached_closure }` slot addresses cleared on GC.
+    pub(crate) inline_method_cache_slots: BTreeSet<usize>,
     /// Command-line `Sys.argv` strings initialized by `olang_rt_init_argv`.
     pub(crate) argv_strings: Vec<String>,
-    /// Open `Stdlib` buffered input/output channels keyed by descriptor handle.
-    pub(crate) open_channels: BTreeMap<i64, program_entry::RuntimeChannel>,
-    /// Exited child domains' minor arenas retained for lock-free cross-domain reads.
-    pub(crate) retired_minor_arenas: Vec<ArenaRegion>,
     /// Optional `Stdlib` `Domain` hooks `[spawn, join, dls_get, dls_set]` pinned in `global_roots`.
     pub(crate) domain_hooks: Option<[u64; 4]>,
 }
 
-/// Process-wide FFI coordinator pairing `StwCoordinator` with mutex-guarded `GlobalFfiInner`.
+impl GlobalFfiInner {
+    /// Clears both the fallback `method_cache` map and all registered 2-word module-private
+    /// `{ last_vtable, cached_closure }` inline method cache slots across GC relocation or sweep.
+    pub(crate) fn invalidate_inline_method_caches(&mut self) {
+        self.method_cache.clear();
+        for &addr in &self.inline_method_cache_slots {
+            let ptr = ptr::with_exposed_provenance_mut::<[u64; 2]>(addr);
+            // SAFETY: `addr` was registered by `olang_rt_note_inline_method_cache` for a static 2-word global.
+            unsafe { ptr.write([0_u64, 0_u64]) };
+        }
+    }
+}
+
+/// Process-wide FFI coordinator pairing `StwCoordinator` with contention-isolated subsystems.
+///
+/// Lock-rank ordering (outer -> inner): `named_values` or `channels` (rank 1) -> `global_roots`
+/// (rank 2) -> `frametables` (rank 3) -> `inner` (`GlobalFfiInner`, rank 4). Code holding a
+/// higher-numbered lock never acquires a lower-numbered lock.
 pub(crate) struct GlobalFfiRuntime {
     /// Lock-free / condvar STW safepoint coordinator.
     pub(crate) stw: StwCoordinator,
-    /// Shared heap, roots, callbacks, fibers, and events state.
+    /// Contention-isolated pool of warm retired minor-nursery [`ArenaRegion`]s.
+    pub(crate) minor_arena_pool: RetiredMinorArenaPool,
+    /// Lock-free indicator set `Release` when [`MajorHeap::alloc_shr`] records a scannable block.
+    pub(crate) has_dirty_direct_shr: AtomicBool,
+    /// Lock-free indicator set `Release` when OO inline method caches are active.
+    pub(crate) has_inline_method_caches: AtomicBool,
+    /// Reader-writer table of `Callback.register` and built-in exception slots.
+    pub(crate) named_values: RwLock<BTreeMap<String, Box<isize>>>,
+    /// Reader-writer table of per-channel mutexes isolating I/O from GC and other channels.
+    pub(crate) channels: RwLock<ChannelTable>,
+    /// Reader-writer C global and generational root registry isolated from `major_heap` allocation.
+    pub(crate) global_roots: RwLock<GlobalRootSet>,
+    /// Reader-writer `.llvm_stackmaps` / `@olang_frametable_*` PC registry shared lock-free across domains.
+    pub(crate) frametables: RwLock<FrametableRegistry>,
+    /// Shared major heap, custom ops, and events state.
     pub(crate) inner: Mutex<GlobalFfiInner>,
 }
 
@@ -192,6 +584,8 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
             let _ = global_roots.register_global(slot_u64);
             named_values.insert(String::from(name), slot);
         }
+        // Built-in exception constructors hold only major strings and immediate OIDs (zero young pointers).
+        let _ = major_heap.take_dirty_direct_shr_blocks();
         let mut custom_ops = BTreeMap::new();
         custom_ops.insert(b"_i".to_vec(), (&raw const INT32_CUSTOM_OPS).addr());
         custom_ops.insert(b"_j".to_vec(), (&raw const INT64_CUSTOM_OPS).addr());
@@ -202,17 +596,20 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
         );
         GlobalFfiRuntime {
             stw: StwCoordinator::new(),
+            minor_arena_pool: RetiredMinorArenaPool::default(),
+            has_dirty_direct_shr: AtomicBool::new(false),
+            has_inline_method_caches: AtomicBool::new(false),
+            named_values: RwLock::new(named_values),
+            channels: RwLock::new(BTreeMap::new()),
+            global_roots: RwLock::new(global_roots),
+            frametables: RwLock::new(FrametableRegistry::new()),
             inner: Mutex::new(GlobalFfiInner {
                 major_heap,
-                global_roots,
-                frametables: FrametableRegistry::new(),
-                named_values,
                 custom_ops,
                 events: RuntimeEventsHub::with_default_capacity(),
                 method_cache: BTreeMap::new(),
+                inline_method_cache_slots: BTreeSet::new(),
                 argv_strings: vec![String::from("olang")],
-                open_channels: BTreeMap::new(),
-                retired_minor_arenas: Vec::new(),
                 domain_hooks: None,
             }),
         }
@@ -285,23 +682,33 @@ pub const fn from_c_val(v: isize) -> RuntimeValue {
     RuntimeValue::from_raw(u64::from_ne_bytes(v.to_ne_bytes()))
 }
 
-/// Initializes a fresh [`ThreadDomainContext`] for a newly attached OS thread.
+/// Initializes a fresh [`ThreadDomainContext`] for `dom_id`, reusing a pooled minor arena when available.
+///
+/// # Arguments
+/// * `dom_id` - Pre-allocated unique [`DomainId`] for the attaching OS thread.
 ///
 /// # Returns
-/// Initialized [`ThreadDomainContext`].
-fn init_thread_domain_context() -> Box<ThreadDomainContext> {
+/// Initialized [`ThreadDomainContext`] sized according to `OCAMLRUNPARAM` (default `2 MiB`).
+fn init_thread_domain_context_with_id(dom_id: DomainId) -> Box<ThreadDomainContext> {
     let stack_anchor: u64 = 0;
     let init_sp = (&raw const stack_anchor).addr();
+    let runparam = OcamlRunparamConfig::from_process_env();
+    let minor_bytes = runparam.minor_heap.byte_len();
     let empty_arena = ArenaRegion::from_parts(ptr::null_mut(), 0, 8, ptr::null_mut(), 0, 0);
-    let arena = HostMemoryPort
-        .allocate_arena(DEFAULT_FFI_MINOR_ARENA_BYTES, 4096)
-        .unwrap_or(empty_arena);
-    let dom_id = DomainId(NEXT_THREAD_DOMAIN_ID.fetch_add(1, Ordering::SeqCst));
+    let rt = global_runtime();
+    let arena = rt
+        .minor_arena_pool
+        .acquire_matching(minor_bytes, 4096)
+        .unwrap_or_else(|| {
+            HostMemoryPort
+                .reserve_arena(minor_bytes, 4096)
+                .unwrap_or(empty_arena)
+        });
     let mut remembered = Box::new(RememberedSet::new());
     let mut state = Box::new(CamlDomainState::from_minor_arena(dom_id, arena));
     state.remembered_set = (&raw mut *remembered).cast::<u8>();
     let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_add(1, Ordering::SeqCst);
-    global_runtime().stw.register_domain(dom_id, &state);
+    rt.stw.register_domain(dom_id, &state);
     let empty_arr = RuntimeValue::atom(BlockTag::Structured(0)).raw();
     Box::new(ThreadDomainContext {
         state,
@@ -310,9 +717,9 @@ fn init_thread_domain_context() -> Box<ThreadDomainContext> {
         minor_stats: MinorGcStats::default(),
         hw_fibers: fiber_engine::DomainFiberEngine::new(init_sp),
         dls_state: Box::new(empty_arr),
-        arena_retired: false,
         dynamic_traps: BTreeMap::new(),
         next_trap_tok: 1,
+        runparam,
     })
 }
 
@@ -325,54 +732,153 @@ pub(crate) fn active_thread_domain_count() -> usize {
     ACTIVE_THREAD_DOMAIN_COUNT.load(Ordering::SeqCst)
 }
 
-/// Detaches a spawned OS thread domain upon exit, retaining its minor arena for cross-domain safety.
+/// Detaches a spawned OS thread domain upon exit, releasing claimed major slabs and recycling its minor arena via [`Drop`].
 pub(crate) fn detach_current_thread_domain() {
+    tls_set_domain_ctx(ptr::null_mut());
     let tid = std::thread::current().id();
     let _ = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&tid)
         .map(|mut ctx| {
-            let arena = ctx.minor_arena;
-            ctx.arena_retired = true;
-            with_global_inner(|inner| inner.retired_minor_arenas.push(arena));
-            ctx.arena_retired
+            with_global_inner(|inner| {
+                inner
+                    .major_heap
+                    .release_domain_slabs(&mut ctx.state.major_slab_cache);
+            });
         });
 }
 
-/// Registers or updates a named OCaml value in `GlobalFfiInner::named_values` (`Callback.register`).
+/// Inserts or updates `(name, raw_val)` in `GlobalFfiRuntime::named_values` and roots new slots in `global_roots`.
+///
+/// # Arguments
+/// * `name` - Registered C callback / exception lookup key.
+/// * `raw_val` - C `value` (`isize`) to store.
+fn upsert_named_value_slot(name: &str, raw_val: isize) {
+    let mut guard = global_runtime()
+        .named_values
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(existing) = guard.get_mut(name) {
+        **existing = raw_val;
+    } else {
+        let mut slot = Box::new(raw_val);
+        let slot_u64 = (&raw mut *slot).cast::<u64>();
+        with_global_roots_write(|roots| {
+            let _ = roots.register_global(slot_u64);
+        });
+        guard.insert(name.to_owned(), slot);
+    }
+}
+
+/// Registers or updates a named OCaml value in `GlobalFfiRuntime::named_values` (`Callback.register`).
 ///
 /// # Arguments
 /// * `name` - Registered C callback lookup key.
 /// * `val` - OCaml [`RuntimeValue`] to root and associate with `name`.
 pub(crate) fn register_named_value_rust(name: &str, val: RuntimeValue) {
-    with_global_inner(|inner| {
-        if let Some(existing) = inner.named_values.get_mut(name) {
-            **existing = to_c_val(val);
-        } else {
-            let mut slot = Box::new(to_c_val(val));
-            let slot_u64 = (&raw mut *slot).cast::<u64>();
-            let _ = inner.global_roots.register_global(slot_u64);
-            inner.named_values.insert(name.to_owned(), slot);
-        }
-    });
+    upsert_named_value_slot(name, to_c_val(val));
 }
 
-/// Returns the non-null `*mut ThreadDomainContext` for the calling OS thread, creating it once on first call.
+/// Cold-path OS thread domain attachment implementation supporting an optional pre-assigned domain ID.
+///
+/// # Arguments
+/// * `preassigned_id` - `Some(id)` reserved by `Domain.spawn` on the parent thread, or `None` for fresh allocation.
 ///
 /// # Returns
-/// Non-null `*mut ThreadDomainContext`.
-fn ensure_thread_domain_ctx_ptr() -> *mut ThreadDomainContext {
+/// Non-null `*mut ThreadDomainContext` stored in both `thread_domain_table()` and OS TLS.
+#[cold]
+fn attach_current_thread_domain_inner(preassigned_id: Option<usize>) -> *mut ThreadDomainContext {
     let tid = std::thread::current().id();
     let mut guard = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let ptr = {
-        let entry = guard.entry(tid).or_insert_with(init_thread_domain_context);
+        let entry = guard.entry(tid).or_insert_with(|| {
+            let id = preassigned_id.unwrap_or_else(allocate_fresh_domain_id);
+            init_thread_domain_context_with_id(DomainId(id))
+        });
         &raw mut **entry
     };
     drop(guard);
+    tls_set_domain_ctx(ptr);
     ptr
+}
+
+/// Attaches a newly spawned child domain thread using `preassigned_id` reserved prior to `std::thread::spawn`.
+///
+/// # Arguments
+/// * `preassigned_id` - Domain identifier reserved on the spawning parent thread via [`allocate_fresh_domain_id`].
+pub(crate) fn attach_thread_domain_with_id(preassigned_id: usize) {
+    let _ = attach_current_thread_domain_inner(Some(preassigned_id));
+}
+
+/// Returns the non-null `*mut ThreadDomainContext` for the calling OS thread via zero-cost TLS lookup.
+///
+/// # Returns
+/// Non-null `*mut ThreadDomainContext`.
+#[inline]
+fn ensure_thread_domain_ctx_ptr() -> *mut ThreadDomainContext {
+    let cached = tls_get_domain_ctx();
+    if !cached.is_null() {
+        return cached;
+    }
+    attach_current_thread_domain_inner(None)
+}
+
+/// Runs `f` with mutable access to a single open channel `ch_id` without locking `GlobalFfiInner` or other channels.
+///
+/// # Arguments
+/// * `ch_id` - Channel descriptor handle.
+/// * `f` - Closure operating on `&mut program_entry::RuntimeChannel`.
+///
+/// # Returns
+/// `Some(result)` if `ch_id` exists in `GlobalFfiRuntime::channels`, or `None`.
+pub(crate) fn with_channel_mut<R, F: FnOnce(&mut program_entry::RuntimeChannel) -> R>(
+    ch_id: i64,
+    f: F,
+) -> Option<R> {
+    let ch_arc = {
+        let map_guard = global_runtime()
+            .channels
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map_guard.get(&ch_id).cloned()
+    }?;
+    let mut ch_guard = ch_arc
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Some(f(&mut ch_guard))
+}
+
+/// Runs `f` under shared read access to the global [`ChannelTable`].
+///
+/// # Arguments
+/// * `f` - Closure inspecting `&ChannelTable`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_channels_read<R, F: FnOnce(&ChannelTable) -> R>(f: F) -> R {
+    let guard = global_runtime()
+        .channels
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&guard)
+}
+
+/// Runs `f` under exclusive write access to the global [`ChannelTable`].
+///
+/// # Arguments
+/// * `f` - Closure mutating `&mut ChannelTable`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_channels_write<R, F: FnOnce(&mut ChannelTable) -> R>(f: F) -> R {
+    let mut guard = global_runtime()
+        .channels
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
 }
 
 /// Runs `f` with mutable access to the current thread's [`ThreadDomainContext`].
@@ -396,6 +902,135 @@ pub(crate) fn ensure_thread_domain_ptr() -> *mut CamlDomainState {
     with_thread_domain(|ctx| &raw mut *ctx.state)
 }
 
+/// Executes `f` under exclusive write access to [`GlobalFfiRuntime::global_roots`] without locking `major_heap`.
+///
+/// # Arguments
+/// * `f` - Closure mutating `&mut GlobalRootSet`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_global_roots_write<R, F: FnOnce(&mut GlobalRootSet) -> R>(f: F) -> R {
+    let mut guard = global_runtime()
+        .global_roots
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
+
+/// Executes `f` under exclusive write access to [`GlobalFfiRuntime::frametables`].
+///
+/// # Arguments
+/// * `f` - Closure mutating `&mut FrametableRegistry`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_frametables_write<R, F: FnOnce(&mut FrametableRegistry) -> R>(f: F) -> R {
+    let mut guard = global_runtime()
+        .frametables
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
+
+/// Executes `f` holding shared read guards on `global_roots` (rank 2) and `frametables` (rank 3)
+/// **without** locking [`GlobalFfiInner`] (enabling concurrent lock-free multi-domain minor GC!).
+///
+/// # Arguments
+/// * `f` - Closure operating on `(&GlobalRootSet, &FrametableRegistry)`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_gc_roots_and_frametables<
+    R,
+    F: FnOnce(&GlobalRootSet, &FrametableRegistry) -> R,
+>(
+    f: F,
+) -> R {
+    let roots_guard = global_runtime()
+        .global_roots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ft_guard = global_runtime()
+        .frametables
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&roots_guard, &ft_guard)
+}
+
+/// Synchronizes [`GlobalFfiRuntime::has_dirty_direct_shr`] and [`GlobalFfiRuntime::has_inline_method_caches`]
+/// while `inner` is still locked so lock-free `Acquire` loads in minor GC observe exact committed state.
+///
+/// # Arguments
+/// * `rt` - Singleton [`GlobalFfiRuntime`].
+/// * `inner` - Locked [`GlobalFfiInner`].
+fn sync_global_inner_atomic_flags(rt: &GlobalFfiRuntime, inner: &GlobalFfiInner) {
+    rt.has_dirty_direct_shr.store(
+        inner.major_heap.has_dirty_direct_shr_blocks(),
+        Ordering::Release,
+    );
+    rt.has_inline_method_caches.store(
+        !inner.inline_method_cache_slots.is_empty() || !inner.method_cache.is_empty(),
+        Ordering::Release,
+    );
+}
+
+/// Returns the current `Acquire` state of the lock-free `has_dirty_direct_shr` indicator.
+///
+/// # Returns
+/// `true` if un-drained scannable direct `alloc_shr` blocks exist.
+#[must_use]
+pub fn has_dirty_direct_shr_flag() -> bool {
+    global_runtime()
+        .has_dirty_direct_shr
+        .load(Ordering::Acquire)
+}
+
+/// Returns the current `Acquire` state of the lock-free `has_inline_method_caches` indicator.
+///
+/// # Returns
+/// `true` if OO inline method caches are active.
+#[must_use]
+pub fn has_inline_method_caches_flag() -> bool {
+    global_runtime()
+        .has_inline_method_caches
+        .load(Ordering::Acquire)
+}
+
+/// Executes `f` holding shared read guards on `global_roots` (rank 2) and `frametables` (rank 3)
+/// followed by `inner` (rank 4).
+///
+/// # Arguments
+/// * `f` - Closure operating on `(&GlobalRootSet, &FrametableRegistry, &mut GlobalFfiInner)`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_gc_roots_frametables_and_inner<
+    R,
+    F: FnOnce(&GlobalRootSet, &FrametableRegistry, &mut GlobalFfiInner) -> R,
+>(
+    f: F,
+) -> R {
+    let rt = global_runtime();
+    let roots_guard = rt
+        .global_roots
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let ft_guard = rt
+        .frametables
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut inner_guard = rt
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = f(&roots_guard, &ft_guard, &mut inner_guard);
+    sync_global_inner_atomic_flags(rt, &inner_guard);
+    drop(inner_guard);
+    drop(ft_guard);
+    drop(roots_guard);
+    out
+}
+
 /// Executes `f` under the process-wide [`GlobalFfiInner`] mutex, dropping the lock immediately on return.
 ///
 /// # Arguments
@@ -404,26 +1039,53 @@ pub(crate) fn ensure_thread_domain_ptr() -> *mut CamlDomainState {
 /// # Returns
 /// Result of `f`.
 pub(crate) fn with_global_inner<R, F: FnOnce(&mut GlobalFfiInner) -> R>(f: F) -> R {
-    let mut guard = global_runtime()
+    let rt = global_runtime();
+    let mut guard = rt
         .inner
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    f(&mut guard)
+    let out = f(&mut guard);
+    sync_global_inner_atomic_flags(rt, &guard);
+    drop(guard);
+    out
 }
 
-/// Promotes all live young blocks on the current thread (`%gc_frame` stack + `local_roots` + globals + remembered set)
-/// into `GlobalFfiInner::major_heap` and resets the young bump pointer.
+/// Promotes all live young blocks on the current thread into the major heap and resets `young_ptr`.
+///
+/// Scans `.llvm_stackmaps` / `%gc_frame` slots, `local_roots`, globals, and remembered sets, using
+/// lock-free thread-local `BiBOP` slabs whenever `MajorHeap` is idle.
 ///
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] if a `CAMLparam` root frame is corrupted.
 pub fn promote_current_domain_minor() -> OlangResult<()> {
     let sp_anchor: u64 = 0;
     let caller_sp = (&raw const sp_anchor).addr();
-    with_thread_domain(|tctx| {
+    with_thread_domain(|tctx| concurrency_and_gc::promote_domain_minor_auto(tctx, caller_sp))
+}
+
+/// Runs an automatic major GC cycle after `@olang_rt_call_gc` when single-domain live words exceed
+/// the configured `OCAMLRUNPARAM` `o=<space_overhead>` threshold.
+///
+/// # Arguments
+/// * `caller_sp` - Native stack pointer anchored at or below `@olang_rt_call_gc`.
+pub(crate) fn maybe_trigger_auto_major_at_safepoint(caller_sp: usize) {
+    if active_thread_domain_count() > 1 {
+        return;
+    }
+    let space_ovh = with_thread_domain(|tctx| {
+        usize::try_from(tctx.runparam.space_overhead.percent()).unwrap_or(120)
+    });
+    let should_run = with_thread_domain(|tctx| {
         with_global_inner(|inner| {
-            concurrency_and_gc::promote_domain_minor_with_sp(tctx, inner, caller_sp)
+            inner
+                .major_heap
+                .flush_domain_cache_stats(&mut tctx.state.major_slab_cache);
+            inner.major_heap.should_trigger_auto_major(space_ovh)
         })
-    })
+    });
+    if should_run {
+        concurrency_and_gc::run_full_major_gc_cycle(caller_sp);
+    }
 }
 
 /// Unwraps `res` or raises OCaml `Invalid_argument(err.to_string())` across the active exception trap.
@@ -440,7 +1102,7 @@ pub(crate) fn or_raise_invalid_arg<T>(res: OlangResult<T>) -> T {
     }
 }
 
-/// Looks up a built-in or user-registered named value in `GlobalFfiRuntime`.
+/// Looks up a built-in or user-registered named value in `GlobalFfiRuntime::named_values`.
 ///
 /// # Arguments
 /// * `name` - Registered slot key.
@@ -448,7 +1110,11 @@ pub(crate) fn or_raise_invalid_arg<T>(res: OlangResult<T>) -> T {
 /// # Returns
 /// `Some(val)` if registered, or `None`.
 pub(crate) fn lookup_named_slot_val(name: &str) -> Option<RuntimeValue> {
-    with_global_inner(|inner| inner.named_values.get(name).map(|b| from_c_val(**b)))
+    let guard = global_runtime()
+        .named_values
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get(name).map(|b| from_c_val(**b))
 }
 
 /// Allocates a unified `EXN_PACKET_TAG_BYTE` (`244`) exception packet `[payload..., tagged_hash, name_str]`.
@@ -783,11 +1449,9 @@ pub unsafe extern "C" fn caml_initialize(fp: *mut isize, val: isize) {
 /// Caller must keep `root_addr` valid and word-aligned until `caml_remove_global_root`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_register_global_root(root_addr: *mut isize) {
-    let mut guard = global_runtime()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = guard.global_roots.register_global(root_addr.cast::<u64>());
+    with_global_roots_write(|roots| {
+        let _ = roots.register_global(root_addr.cast::<u64>());
+    });
 }
 
 /// Unregisters a C global `value` root (`<caml/memory.h>`).
@@ -799,11 +1463,9 @@ pub unsafe extern "C" fn caml_register_global_root(root_addr: *mut isize) {
 /// Safe for any pointer previously passed to `caml_register_global_root`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_remove_global_root(root_addr: *mut isize) {
-    let mut guard = global_runtime()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.global_roots.remove_global(root_addr.cast::<u64>());
+    with_global_roots_write(|roots| {
+        roots.remove_global(root_addr.cast::<u64>());
+    });
 }
 
 /// Registers a generational C global `value` root (`<caml/memory.h>`).
@@ -815,13 +1477,9 @@ pub unsafe extern "C" fn caml_remove_global_root(root_addr: *mut isize) {
 /// Caller must keep `root_addr` valid until `caml_remove_generational_global_root`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_register_generational_global_root(root_addr: *mut isize) {
-    let mut guard = global_runtime()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let _ = guard
-        .global_roots
-        .register_generational(root_addr.cast::<u64>());
+    with_global_roots_write(|roots| {
+        let _ = roots.register_generational(root_addr.cast::<u64>());
+    });
 }
 
 /// Unregisters a generational C global `value` root (`<caml/memory.h>`).
@@ -833,13 +1491,9 @@ pub unsafe extern "C" fn caml_register_generational_global_root(root_addr: *mut 
 /// Safe for any pointer previously passed to `caml_register_generational_global_root`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_remove_generational_global_root(root_addr: *mut isize) {
-    let mut guard = global_runtime()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .global_roots
-        .remove_generational(root_addr.cast::<u64>());
+    with_global_roots_write(|roots| {
+        roots.remove_generational(root_addr.cast::<u64>());
+    });
 }
 
 /// Updates a generational global root slot to `newval` (`<caml/memory.h>`).
@@ -1597,11 +2251,10 @@ pub unsafe extern "C" fn caml_named_value(name: *const c_char) -> *const isize {
     // SAFETY: `name` was checked non-null.
     let key = String::from_utf8_lossy(unsafe { c_str_bytes(name) });
     let guard = global_runtime()
-        .inner
-        .lock()
+        .named_values
+        .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
-        .named_values
         .get(key.as_ref())
         .map_or(ptr::null(), |boxed_slot| &raw const **boxed_slot)
 }
@@ -1622,17 +2275,8 @@ pub unsafe extern "C" fn caml_register_named_value(name_val: isize, val: isize) 
     let key_rv = from_c_val(name_val);
     // SAFETY: Caller guarantees `name_val` is a `String_tag` block.
     let bytes = or_raise_invalid_arg(unsafe { key_rv.string_bytes() }).to_vec();
-    let key = String::from_utf8_lossy(&bytes).into_owned();
-    with_global_inner(|inner| {
-        if let Some(existing) = inner.named_values.get_mut(&key) {
-            **existing = val;
-        } else {
-            let mut slot = Box::new(val);
-            let slot_u64 = (&raw mut *slot).cast::<u64>();
-            let _ = inner.global_roots.register_global(slot_u64);
-            inner.named_values.insert(key, slot);
-        }
-    });
+    let key = String::from_utf8_lossy(&bytes);
+    upsert_named_value_slot(&key, val);
     to_c_val(RuntimeValue::UNIT)
 }
 
@@ -1798,14 +2442,12 @@ pub unsafe extern "C" fn caml_c_thread_register() -> i32 {
 /// Caller must hold no unrooted OCaml pointers into the thread's minor arena.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
-    let tid = std::thread::current().id();
-    let was_attached = thread_domain_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .contains_key(&tid);
-    if was_attached {
-        let _ = promote_current_domain_minor();
+    if tls_get_domain_ctx().is_null() {
+        return 0;
     }
+    let _ = promote_current_domain_minor();
+    tls_set_domain_ctx(ptr::null_mut());
+    let tid = std::thread::current().id();
     let removed = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

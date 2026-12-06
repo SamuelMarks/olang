@@ -7,6 +7,7 @@
 //! `melior` LLVM/MLIR 23 modules via [`crate::MlirBackendPort::build_and_verify_module`].
 
 use olang_error::{OlangError, OlangResult};
+use olang_types::BoundsCheckMode;
 
 /// Boolean-free flag attribute avoiding raw `bool` parameters in public builder signatures.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -142,6 +143,62 @@ impl HlomlType {
             Self::Val => "!hloml.val",
         }
     }
+
+    /// Parses a canonical `!hloml.*` type syntax string into [`HlomlType`].
+    ///
+    /// # Arguments
+    /// * `raw` - Trimmed MLIR type string (e.g. `"!hloml.float_array"`).
+    ///
+    /// # Returns
+    /// `Some(HlomlType)` when `raw` names a valid `hloml` dialect type, or `None` otherwise.
+    #[must_use]
+    pub fn from_mlir_syntax(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "!hloml.unit" => Some(Self::Unit),
+            "!hloml.bool" => Some(Self::Bool),
+            "!hloml.char" => Some(Self::Char),
+            "!hloml.int" => Some(Self::Int),
+            "!hloml.int32" => Some(Self::Int32),
+            "!hloml.int64" => Some(Self::Int64),
+            "!hloml.nativeint" => Some(Self::Nativeint),
+            "!hloml.float" => Some(Self::Float),
+            "!hloml.string" => Some(Self::String),
+            "!hloml.bytes" => Some(Self::Bytes),
+            "!hloml.tuple" => Some(Self::Tuple),
+            "!hloml.record" => Some(Self::Record),
+            "!hloml.adt" => Some(Self::Adt),
+            "!hloml.poly_var" => Some(Self::PolyVar),
+            "!hloml.array" => Some(Self::Array),
+            "!hloml.iarray" => Some(Self::Iarray),
+            "!hloml.float_array" => Some(Self::FloatArray),
+            "!hloml.closure" => Some(Self::Closure),
+            "!hloml.module" => Some(Self::Module),
+            "!hloml.object" => Some(Self::Object),
+            "!hloml.lazy" => Some(Self::Lazy),
+            "!hloml.effect" => Some(Self::Effect),
+            "!hloml.cont_deep" => Some(Self::ContDeep),
+            "!hloml.cont_shallow" => Some(Self::ContShallow),
+            "!hloml.domain" => Some(Self::Domain),
+            "!hloml.atomic" => Some(Self::Atomic),
+            "!hloml.atomic_loc" => Some(Self::AtomicLoc),
+            "!hloml.dls_key" => Some(Self::DlsKey),
+            "!hloml.val" => Some(Self::Val),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for HlomlType {
+    /// Formats this [`HlomlType`] using its canonical `!hloml.*` MLIR syntax.
+    ///
+    /// # Arguments
+    /// * `f` - Destination [`std::fmt::Formatter`].
+    ///
+    /// # Errors
+    /// Returns [`std::fmt::Error`] if writing to `f` fails.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.mlir_syntax())
+    }
 }
 
 /// Strongly typed `oml` runtime/GC dialect types matching `dialects/oml.irdl.mlir`.
@@ -233,6 +290,31 @@ impl MlirType {
             Self::Hloml(t) => t.mlir_syntax(),
             Self::Oml(t) => t.mlir_syntax(),
             Self::Builtin(t) => t.mlir_syntax(),
+        }
+    }
+
+    /// Parses a canonical MLIR type syntax token back into [`MlirType`].
+    ///
+    /// # Arguments
+    /// * `raw` - Trimmed MLIR type string (e.g. `"!hloml.int"`, `"!oml.value"`, `"i64"`).
+    ///
+    /// # Returns
+    /// `Some(MlirType)` if `raw` matches a known `hloml`, `oml`, or builtin scalar/pointer type.
+    #[must_use]
+    pub fn from_mlir_syntax(raw: &str) -> Option<Self> {
+        match raw.trim() {
+            "i1" => Some(Self::Builtin(BuiltinScalarType::I1)),
+            "i8" => Some(Self::Builtin(BuiltinScalarType::I8)),
+            "i32" => Some(Self::Builtin(BuiltinScalarType::I32)),
+            "i64" => Some(Self::Builtin(BuiltinScalarType::I64)),
+            "f64" => Some(Self::Builtin(BuiltinScalarType::F64)),
+            "!llvm.ptr" => Some(Self::Builtin(BuiltinScalarType::LlvmPtr)),
+            "!oml.value" => Some(Self::Oml(OmlType::Value)),
+            "!oml.header" => Some(Self::Oml(OmlType::Header)),
+            "!oml.domain_state" => Some(Self::Oml(OmlType::DomainState)),
+            "!oml.fiber" => Some(Self::Oml(OmlType::Fiber)),
+            "!oml.c_ptr" => Some(Self::Oml(OmlType::CPtr)),
+            other => HlomlType::from_mlir_syntax(other).map(Self::Hloml),
         }
     }
 }
@@ -1033,6 +1115,9 @@ pub struct HlomlBuilder<'a> {
     fb: &'a mut FunctionBuilder,
 }
 
+/// Alias for [`HlomlBuilder`] matching `HlomlOpBuilder` naming in Wave `00`/`01` specifications.
+pub type HlomlOpBuilder<'a> = HlomlBuilder<'a>;
+
 impl HlomlBuilder<'_> {
     /// Emits `hloml.const_unit` (`() : !hloml.unit`).
     ///
@@ -1661,6 +1746,136 @@ impl HlomlBuilder<'_> {
         )
     }
 
+    /// Emits `hloml.float_array_alloc` allocating an unboxed `Double_array_tag = 254` float array.
+    ///
+    /// # Arguments
+    /// * `count` - Element count coerced to `!hloml.int`.
+    /// * `init` - Initial element value coerced to `!hloml.float`.
+    ///
+    /// # Returns
+    /// `!hloml.float_array` [`SsaVal`].
+    pub fn float_array_alloc(&mut self, count: SsaVal, init: SsaVal) -> SsaVal {
+        let n = self.coerce_to(count, MlirType::Hloml(HlomlType::Int));
+        let f = self.coerce_to(init, MlirType::Hloml(HlomlType::Float));
+        self.fb.emit_op1(
+            "hloml.float_array_alloc",
+            &[n, f],
+            Vec::new(),
+            MlirType::Hloml(HlomlType::FloatArray),
+        )
+    }
+
+    /// Emits `hloml.float_array_get` reading an unboxed `!hloml.float` element under `bounds_mode`.
+    ///
+    /// # Arguments
+    /// * `array` - Statically typed float array [`SsaVal`].
+    /// * `index` - Element index coerced to `!hloml.int`.
+    /// * `bounds_mode` - [`BoundsCheckMode`] policy (`Checked`, `ProvablyInBounds`, or `ExplicitUnsafe`).
+    ///
+    /// # Returns
+    /// `!hloml.float` [`SsaVal`].
+    pub fn float_array_get(
+        &mut self,
+        array: SsaVal,
+        index: SsaVal,
+        bounds_mode: BoundsCheckMode,
+    ) -> SsaVal {
+        let idx = self.coerce_to(index, MlirType::Hloml(HlomlType::Int));
+        self.fb.emit_op1(
+            "hloml.float_array_get",
+            &[array, idx],
+            vec![(
+                String::from("bounds_mode"),
+                MlirAttr::Str(bounds_mode.as_attr_str().to_owned()),
+            )],
+            MlirType::Hloml(HlomlType::Float),
+        )
+    }
+
+    /// Emits `hloml.float_array_set` storing an unboxed `!hloml.float` element under `bounds_mode`.
+    ///
+    /// # Arguments
+    /// * `array` - Mutable statically typed float array [`SsaVal`].
+    /// * `index` - Element index coerced to `!hloml.int`.
+    /// * `value` - Float scalar coerced to `!hloml.float`.
+    /// * `bounds_mode` - [`BoundsCheckMode`] policy (`Checked`, `ProvablyInBounds`, or `ExplicitUnsafe`).
+    ///
+    /// # Returns
+    /// `!hloml.unit` [`SsaVal`].
+    pub fn float_array_set(
+        &mut self,
+        array: SsaVal,
+        index: SsaVal,
+        value: SsaVal,
+        bounds_mode: BoundsCheckMode,
+    ) -> SsaVal {
+        let idx = self.coerce_to(index, MlirType::Hloml(HlomlType::Int));
+        let val = self.coerce_to(value, MlirType::Hloml(HlomlType::Float));
+        self.fb.emit_op1(
+            "hloml.float_array_set",
+            &[array, idx, val],
+            vec![(
+                String::from("bounds_mode"),
+                MlirAttr::Str(bounds_mode.as_attr_str().to_owned()),
+            )],
+            MlirType::Hloml(HlomlType::Unit),
+        )
+    }
+
+    /// Emits `hloml.float_array_len` reading the `wosize` double count of a statically typed float array.
+    ///
+    /// # Arguments
+    /// * `array` - Statically typed float array [`SsaVal`].
+    ///
+    /// # Returns
+    /// `!hloml.int` length [`SsaVal`].
+    pub fn float_array_len(&mut self, array: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "hloml.float_array_len",
+            &[array],
+            Vec::new(),
+            MlirType::Hloml(HlomlType::Int),
+        )
+    }
+
+    /// Emits `hloml.stack_construct_tuple` allocating a non-escaping tuple on the current stack frame.
+    ///
+    /// # Arguments
+    /// * `items` - Ordered tuple element [`SsaVal`]s.
+    ///
+    /// # Returns
+    /// `!hloml.tuple` [`SsaVal`].
+    pub fn stack_construct_tuple(&mut self, items: &[SsaVal]) -> SsaVal {
+        let args = self.homogenize_variadic(items);
+        self.fb.emit_op1(
+            "hloml.stack_construct_tuple",
+            &args,
+            Vec::new(),
+            MlirType::Hloml(HlomlType::Tuple),
+        )
+    }
+
+    /// Emits `hloml.stack_construct_adt` allocating a non-escaping ADT block on the current stack frame.
+    ///
+    /// # Arguments
+    /// * `tag` - `!hloml.int` constructor tag discriminant.
+    /// * `fields` - Ordered payload field [`SsaVal`]s.
+    ///
+    /// # Returns
+    /// `!hloml.adt` [`SsaVal`].
+    pub fn stack_construct_adt(&mut self, tag: SsaVal, fields: &[SsaVal]) -> SsaVal {
+        let t = self.coerce_to(tag, MlirType::Hloml(HlomlType::Int));
+        let mut ops = Vec::with_capacity(fields.len().saturating_add(1));
+        ops.push(t);
+        ops.extend(self.homogenize_variadic(fields));
+        self.fb.emit_op1(
+            "hloml.stack_construct_adt",
+            &ops,
+            Vec::new(),
+            MlirType::Hloml(HlomlType::Adt),
+        )
+    }
+
     /// Emits `hloml.make_closure` binding `@callee` with `arity` and captured environment `captures`.
     ///
     /// # Arguments
@@ -1882,6 +2097,24 @@ impl HlomlBuilder<'_> {
     pub fn raise(&mut self, exn_val: SsaVal, res_ty: MlirType) -> SsaVal {
         self.fb
             .emit_op1("hloml.raise", &[exn_val], Vec::new(), res_ty)
+    }
+
+    /// Emits `hloml.direct_call` invoking cross-module uncurried symbol `@callee` directly.
+    ///
+    /// # Arguments
+    /// * `callee` - Uncurried target function symbol (`Unit__fn`).
+    /// * `args` - Positional argument [`SsaVal`]s matching `@callee`'s exact arity.
+    /// * `res_ty` - Expected result [`MlirType`].
+    ///
+    /// # Returns
+    /// Result [`SsaVal`] of `res_ty`.
+    pub fn direct_call(&mut self, callee: &str, args: &[SsaVal], res_ty: MlirType) -> SsaVal {
+        self.fb.emit_op1(
+            "hloml.direct_call",
+            args,
+            vec![(String::from("callee"), MlirAttr::SymRef(callee.to_owned()))],
+            res_ty,
+        )
     }
 
     /// Emits `hloml.make_lazy` wrapping `thunk` into `!hloml.lazy`.
@@ -2420,6 +2653,9 @@ pub struct OmlBuilder<'a> {
     fb: &'a mut FunctionBuilder,
 }
 
+/// Alias for [`OmlBuilder`] matching `OmlOpBuilder` naming in Wave `00`/`02` specifications.
+pub type OmlOpBuilder<'a> = OmlBuilder<'a>;
+
 impl OmlBuilder<'_> {
     /// Emits `oml.tag_int` (`(x << 1) | 1`).
     ///
@@ -2514,6 +2750,23 @@ impl OmlBuilder<'_> {
         self.fb.emit_op1(
             "oml.alloc_small",
             &[domain, header],
+            Vec::new(),
+            MlirType::Oml(OmlType::Value),
+        )
+    }
+
+    /// Emits `oml.alloc_double_array` allocating an unboxed `Double_array_tag = 254` array of `count` elements.
+    ///
+    /// # Arguments
+    /// * `domain` - `!oml.domain_state`.
+    /// * `count` - `i64` element count [`SsaVal`].
+    ///
+    /// # Returns
+    /// `!oml.value` array block pointer [`SsaVal`].
+    pub fn alloc_double_array(&mut self, domain: SsaVal, count: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "oml.alloc_double_array",
+            &[domain, count],
             Vec::new(),
             MlirType::Oml(OmlType::Value),
         )
@@ -2733,6 +2986,72 @@ impl OmlBuilder<'_> {
         self.fb
             .emit_op0("oml.frametable_anchor", live_roots, Vec::new());
     }
+
+    /// Emits `oml.float_array_get` reading an unboxed `f64` scalar from `array` at `index`.
+    ///
+    /// # Arguments
+    /// * `array` - `!oml.value` `Double_array_tag = 254` block pointer.
+    /// * `index` - `i64` zero-based element index.
+    /// * `bounds_mode` - [`BoundsCheckMode`] policy (`Checked`, `ProvablyInBounds`, or `ExplicitUnsafe`).
+    ///
+    /// # Returns
+    /// Unboxed `f64` [`SsaVal`].
+    pub fn float_array_get(
+        &mut self,
+        array: SsaVal,
+        index: SsaVal,
+        bounds_mode: BoundsCheckMode,
+    ) -> SsaVal {
+        self.fb.emit_op1(
+            "oml.float_array_get",
+            &[array, index],
+            vec![(
+                String::from("bounds_mode"),
+                MlirAttr::Str(bounds_mode.as_attr_str().to_owned()),
+            )],
+            MlirType::Builtin(BuiltinScalarType::F64),
+        )
+    }
+
+    /// Emits `oml.float_array_set` storing an unboxed `f64` scalar into `array` at `index` without `caml_modify`.
+    ///
+    /// # Arguments
+    /// * `array` - `!oml.value` `Double_array_tag = 254` block pointer.
+    /// * `index` - `i64` zero-based element index.
+    /// * `value` - Unboxed `f64` scalar [`SsaVal`].
+    /// * `bounds_mode` - [`BoundsCheckMode`] policy (`Checked`, `ProvablyInBounds`, or `ExplicitUnsafe`).
+    pub fn float_array_set(
+        &mut self,
+        array: SsaVal,
+        index: SsaVal,
+        value: SsaVal,
+        bounds_mode: BoundsCheckMode,
+    ) {
+        self.fb.emit_op0(
+            "oml.float_array_set",
+            &[array, index, value],
+            vec![(
+                String::from("bounds_mode"),
+                MlirAttr::Str(bounds_mode.as_attr_str().to_owned()),
+            )],
+        );
+    }
+
+    /// Emits `oml.alloc_stack_block` allocating a non-escaping GC-headered block in the stack frame.
+    ///
+    /// # Arguments
+    /// * `header` - `!oml.header` packed block header word.
+    ///
+    /// # Returns
+    /// `!oml.value` pointer to field `0` of the stack-allocated block.
+    pub fn alloc_stack_block(&mut self, header: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "oml.alloc_stack_block",
+            &[header],
+            Vec::new(),
+            MlirType::Oml(OmlType::Value),
+        )
+    }
 }
 
 /// Strongly typed MLIR `llvm` dialect operation builder.
@@ -2819,6 +3138,105 @@ impl LlvmDialectBuilder<'_> {
             &[ptr],
             Vec::new(),
             MlirType::Builtin(BuiltinScalarType::I64),
+        )
+    }
+
+    /// Emits `llvm.mlir.constant` producing an `i32` value.
+    ///
+    /// # Arguments
+    /// * `val` - 32-bit integer constant.
+    ///
+    /// # Returns
+    /// `i32` [`SsaVal`].
+    pub fn const_i32(&mut self, val: i32) -> SsaVal {
+        self.fb.emit_op1(
+            "llvm.mlir.constant",
+            &[],
+            vec![(String::from("value"), MlirAttr::I32(val))],
+            MlirType::Builtin(BuiltinScalarType::I32),
+        )
+    }
+
+    /// Emits `llvm.mlir.constant` producing an IEEE-754 `f64` value.
+    ///
+    /// # Arguments
+    /// * `val` - 64-bit floating-point constant.
+    ///
+    /// # Returns
+    /// `f64` [`SsaVal`].
+    pub fn const_f64(&mut self, val: f64) -> SsaVal {
+        self.fb.emit_op1(
+            "llvm.mlir.constant",
+            &[],
+            vec![(String::from("value"), MlirAttr::F64Bits(val.to_bits()))],
+            MlirType::Builtin(BuiltinScalarType::F64),
+        )
+    }
+
+    /// Emits `llvm.mlir.addressof @sym` producing `!llvm.ptr`.
+    ///
+    /// # Arguments
+    /// * `global_sym` - Module symbol name without `@`.
+    ///
+    /// # Returns
+    /// `!llvm.ptr` [`SsaVal`].
+    pub fn addressof(&mut self, global_sym: &str) -> SsaVal {
+        self.fb.emit_op1(
+            "llvm.mlir.addressof",
+            &[],
+            vec![(
+                String::from("global_name"),
+                MlirAttr::SymRef(global_sym.to_owned()),
+            )],
+            MlirType::Builtin(BuiltinScalarType::LlvmPtr),
+        )
+    }
+
+    /// Emits `llvm.zext` zero-extending `src` (`i1` / `i8` / `i32`) to `i64`.
+    ///
+    /// # Arguments
+    /// * `src` - Narrow integer [`SsaVal`].
+    ///
+    /// # Returns
+    /// `i64` [`SsaVal`].
+    pub fn zext_i64(&mut self, src: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "llvm.zext",
+            &[src],
+            Vec::new(),
+            MlirType::Builtin(BuiltinScalarType::I64),
+        )
+    }
+
+    /// Emits `llvm.sext` sign-extending `src` (`i1` / `i8` / `i32`) to `i64`.
+    ///
+    /// # Arguments
+    /// * `src` - Narrow integer [`SsaVal`].
+    ///
+    /// # Returns
+    /// `i64` [`SsaVal`].
+    pub fn sext_i64(&mut self, src: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "llvm.sext",
+            &[src],
+            Vec::new(),
+            MlirType::Builtin(BuiltinScalarType::I64),
+        )
+    }
+
+    /// Emits `llvm.trunc` truncating `src` (`i64`) to `i32`.
+    ///
+    /// # Arguments
+    /// * `src` - Wide `i64` [`SsaVal`].
+    ///
+    /// # Returns
+    /// `i32` [`SsaVal`].
+    pub fn trunc_i32(&mut self, src: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "llvm.trunc",
+            &[src],
+            Vec::new(),
+            MlirType::Builtin(BuiltinScalarType::I32),
         )
     }
 }

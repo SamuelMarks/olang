@@ -270,6 +270,12 @@ module Array : sig
   (** Writes [v] into element [i] of [a], raising [Invalid_argument "index out of bounds"] if out of range. *)
   val set : t -> int -> float -> unit
 
+  (** Unchecked unboxed float read at [i]. *)
+  external unsafe_get : t -> int -> float = "%floatarray_unsafe_get"
+
+  (** Unchecked unboxed float write at [i]. *)
+  external unsafe_set : t -> int -> float -> unit = "%floatarray_unsafe_set"
+
   (** Allocates an unboxed float array of length [n] filled with [x]. *)
   val make : int -> float -> t
 
@@ -347,6 +353,12 @@ module ArrayLabels : sig
 
   (** Writes [v] into element [i] of [a]. *)
   val set : t -> int -> float -> unit
+
+  (** Unchecked unboxed float read at [i]. *)
+  external unsafe_get : t -> int -> float = "%floatarray_unsafe_get"
+
+  (** Unchecked unboxed float write at [i]. *)
+  external unsafe_set : t -> int -> float -> unit = "%floatarray_unsafe_set"
 
   (** Allocates an unboxed float array of length [n] filled with [x]. *)
   val make : int -> float -> t

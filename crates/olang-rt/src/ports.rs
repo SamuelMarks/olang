@@ -135,6 +135,21 @@ impl ArenaRegion {
 
 /// Hexagonal port abstracting aligned virtual memory arena allocation and deallocation.
 pub trait OsMemoryPort: std::fmt::Debug + Send + Sync {
+    /// Reserves a demand-paged anonymous memory arena of `byte_len` bytes aligned to `align`
+    /// without eagerly touching physical pages (`0 KiB` initial RSS until faulted).
+    ///
+    /// # Arguments
+    /// * `byte_len` - Number of usable bytes to reserve (`>= 1`).
+    /// * `align` - Required power-of-two byte alignment (`>= 8`).
+    ///
+    /// # Returns
+    /// Newly mapped or reserved [`ArenaRegion`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `byte_len == 0`, `align < 8`, `!align.is_power_of_two()`,
+    /// size calculation overflows, or the underlying virtual memory reservation fails.
+    fn reserve_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion>;
+
     /// Allocates a zero-initialized memory arena of `byte_len` bytes aligned to `align`.
     ///
     /// # Arguments
@@ -152,7 +167,7 @@ pub trait OsMemoryPort: std::fmt::Debug + Send + Sync {
     /// Releases a previously allocated [`ArenaRegion`] back to the backing memory provider.
     ///
     /// # Arguments
-    /// * `region` - Arena descriptor previously returned by [`Self::allocate_arena`].
+    /// * `region` - Arena descriptor previously returned by [`Self::allocate_arena`] or [`Self::reserve_arena`].
     ///
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] if `region` is invalid or OS unmapping fails.
@@ -187,12 +202,12 @@ fn validate_arena_request(byte_len: usize, align: usize) -> OlangResult<()> {
     Ok(())
 }
 
-/// Production [`OsMemoryPort`] backed by anonymous POSIX `mmap` / `munmap`.
+/// Production [`OsMemoryPort`] backed by demand-paged anonymous POSIX `mmap` / `munmap`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostMemoryPort;
 
 impl OsMemoryPort for HostMemoryPort {
-    fn allocate_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
+    fn reserve_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
         validate_arena_request(byte_len, align)?;
         let extra = if align > DEFAULT_PAGE_ALIGN { align } else { 0 };
         let raw_len = byte_len
@@ -202,8 +217,9 @@ impl OsMemoryPort for HostMemoryPort {
                 reason: String::from("arena allocation size overflow"),
             })?;
 
-        // SAFETY: Anonymous private `mmap` with `fd = -1` and `offset = 0` creates a fresh disjoint
-        // virtual memory mapping or returns `MAP_FAILED` without touching existing Rust memory.
+        // SAFETY: Demand-paged anonymous private `mmap` with `fd = -1` and `offset = 0` reserves
+        // virtual address space whose pages are zero-filled on first fault by the OS kernel with
+        // zero eager `write_bytes` touching (`0 KiB` physical RSS for untouched nursery pages).
         let raw_ptr = unsafe {
             libc::mmap(
                 core::ptr::null_mut(),
@@ -233,6 +249,10 @@ impl OsMemoryPort for HostMemoryPort {
             raw_len,
             0,
         ))
+    }
+
+    fn allocate_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
+        self.reserve_arena(byte_len, align)
     }
 
     unsafe fn release_arena(&self, region: ArenaRegion) -> OlangResult<()> {
@@ -373,6 +393,10 @@ impl SimulatedMemoryPort {
 }
 
 impl OsMemoryPort for SimulatedMemoryPort {
+    fn reserve_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
+        self.allocate_arena(byte_len, align)
+    }
+
     fn allocate_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
         validate_arena_request(byte_len, align)?;
         let mut guard = self

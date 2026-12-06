@@ -13,11 +13,15 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::OlangResult;
 use olang_lower_hloml::compute_tag_hash_i64;
-use olang_mlir::builder::{
-    AttrFlag, BlockId, BuiltinScalarType, FunctionBuilder, FunctionSpec, HlomlType, LlvmIntBinOp,
-    MlirAttr, MlirModuleBuilder, MlirModuleSpec, MlirType, OmlType, OpKind, SsaVal,
+use olang_mlir::{
+    builder::{
+        AttrFlag, BlockId, BuiltinScalarType, FunctionBuilder, FunctionSpec, HlomlType,
+        LlvmIntBinOp, MlirAttr, MlirModuleBuilder, MlirModuleSpec, MlirType, OmlType, OpKind,
+        SsaVal,
+    },
+    llvm_builder::LlvmIcmpPred,
 };
-use olang_types::ocaml_abi::BlockTag;
+use olang_types::{BoundsCheckMode, ScalarEqHint, ocaml_abi::BlockTag};
 
 use crate::{hloml_passes::find_attr, oml_to_llvm::sanitize_frametable_unit};
 
@@ -158,48 +162,195 @@ fn emit_header_wosize(fb: &mut FunctionBuilder, blk: SsaVal) -> SsaVal {
     )
 }
 
-/// Checks whether a `hloml` [`FunctionSpec`] allocates, calls, or performs effects (requiring prologue safepoint).
+/// Collects all source `hloml` SSA value IDs consumed in boxed `!oml.value` operand positions.
+///
+/// Operands consumed directly as unboxed `f64` (`hloml.float_*`, `hloml.float_array_set` value,
+/// `hloml.float_array_alloc` initializer, `hloml.construct_float_array`) or unboxed `i1`
+/// (`hloml.switch_int -> i1`) are excluded unless they also appear in a boxed `!oml.value` use.
 ///
 /// # Arguments
 /// * `fn_spec` - Source `hloml` [`FunctionSpec`].
 ///
 /// # Returns
+/// Set of source SSA IDs requiring a `!oml.value` binding in `val_map`.
+fn collect_boxed_val_uses(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut boxed = BTreeSet::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
+                    for a in args {
+                        boxed.insert(a.id);
+                    }
+                }
+                OpKind::CfCondBr {
+                    cond,
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    boxed.insert(cond.id);
+                    for a in true_args.iter().chain(false_args.iter()) {
+                        boxed.insert(a.id);
+                    }
+                }
+                OpKind::FuncReturn { operands } => {
+                    for a in operands {
+                        boxed.insert(a.id);
+                    }
+                }
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    ..
+                } => match op_name.as_str() {
+                    "hloml.float_neg"
+                    | "hloml.construct_float_array"
+                    | "hloml.float_add"
+                    | "hloml.float_sub"
+                    | "hloml.float_mul"
+                    | "hloml.float_div" => {}
+                    "hloml.float_array_alloc" => {
+                        if let Some(cnt) = operands.first() {
+                            boxed.insert(cnt.id);
+                        }
+                    }
+                    "hloml.float_array_set" => {
+                        for a in operands.iter().take(2) {
+                            boxed.insert(a.id);
+                        }
+                    }
+                    "hloml.array_set"
+                        if operands.first().map(|v| v.ty)
+                            == Some(MlirType::Hloml(HlomlType::FloatArray)) =>
+                    {
+                        for a in operands.iter().take(2) {
+                            boxed.insert(a.id);
+                        }
+                    }
+                    "hloml.switch_int"
+                        if results.first().map(|r| lower_type_to_oml(r.ty))
+                            == Some(MlirType::Builtin(BuiltinScalarType::I1)) => {}
+                    _ => {
+                        for a in operands {
+                            boxed.insert(a.id);
+                        }
+                    }
+                },
+            }
+        }
+    }
+    boxed
+}
+
+/// Checks whether a `hloml.cmp` operation lowers directly to `llvm.icmp` without calling C runtime helpers.
+///
+/// # Arguments
+/// * `operands` - Source `hloml.cmp` operands.
+/// * `attrs` - Source `hloml.cmp` attributes.
+///
+/// # Returns
+/// `true` if `hloml.cmp` lowers directly to a 64-bit integer comparison.
+fn is_direct_scalar_cmp(operands: &[SsaVal], attrs: &[(String, MlirAttr)]) -> bool {
+    let pred = match find_attr(attrs, "predicate") {
+        Some(MlirAttr::Str(s)) => s.as_str(),
+        _ => "eq",
+    };
+    let eq_hint = match find_attr(attrs, "eq_hint") {
+        Some(MlirAttr::Str(s)) => {
+            ScalarEqHint::from_attr_str(s).unwrap_or(ScalarEqHint::GenericVal)
+        }
+        _ => ScalarEqHint::GenericVal,
+    };
+    let lhs_ty = operands.first().map(|v| v.ty);
+    let is_known_imm = matches!(
+        lhs_ty,
+        Some(MlirType::Hloml(
+            HlomlType::Int | HlomlType::Bool | HlomlType::Char | HlomlType::Unit
+        ))
+    );
+    matches!(pred, "phys_eq" | "phys_ne")
+        || is_known_imm
+        || eq_hint == ScalarEqHint::ImmediateScalar
+}
+
+/// Parses the optional `bounds_mode` attribute on `hloml.float_array_get` / `hloml.float_array_set`.
+///
+/// # Arguments
+/// * `attrs` - Operation attribute slice.
+///
+/// # Returns
+/// Parsed [`BoundsCheckMode`] (defaulting to [`BoundsCheckMode::Checked`]).
+fn parse_bounds_mode_attr(attrs: &[(String, MlirAttr)]) -> BoundsCheckMode {
+    match find_attr(attrs, "bounds_mode") {
+        Some(MlirAttr::Str(s)) => {
+            BoundsCheckMode::from_attr_str(s).unwrap_or(BoundsCheckMode::Checked)
+        }
+        _ => BoundsCheckMode::Checked,
+    }
+}
+
+/// Checks whether a `hloml` [`FunctionSpec`] allocates, calls, or performs effects (requiring prologue safepoint).
+///
+/// # Arguments
+/// * `fn_spec` - Source `hloml` [`FunctionSpec`].
+/// * `boxed_uses` - Source SSA IDs consumed in boxed `!oml.value` positions.
+///
+/// # Returns
 /// `true` if `fn_spec` may allocate heap blocks, invoke functions/closures/FFI, or switch fibers.
-fn function_needs_prologue_safepoint(fn_spec: &FunctionSpec) -> bool {
+fn function_needs_prologue_safepoint(fn_spec: &FunctionSpec, boxed_uses: &BTreeSet<u32>) -> bool {
     for blk in &fn_spec.blocks {
         for op in &blk.ops {
             match op {
                 OpKind::FuncCall { .. } => return true,
-                OpKind::Generic { op_name, .. } => {
-                    if !matches!(
-                        op_name.as_str(),
-                        "arith.constant"
-                            | "hloml.const_unit"
-                            | "hloml.const_bool"
-                            | "hloml.const_char"
-                            | "hloml.const_int"
-                            | "hloml.int_neg"
-                            | "hloml.int_add"
-                            | "hloml.int_sub"
-                            | "hloml.int_mul"
-                            | "hloml.int_and"
-                            | "hloml.int_or"
-                            | "hloml.int_xor"
-                            | "hloml.int_shl"
-                            | "hloml.int_lshr"
-                            | "hloml.int_ashr"
-                            | "hloml.read_tag"
-                            | "hloml.project_field"
-                            | "hloml.poly_var_hash"
-                            | "hloml.unpack_module"
-                            | "hloml.box_val"
-                            | "hloml.unbox_val"
-                            | "hloml.switch_int"
-                            | "hloml.switch_tag"
-                    ) {
-                        return true;
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } => match op_name.as_str() {
+                    "arith.constant"
+                    | "hloml.const_unit"
+                    | "hloml.const_bool"
+                    | "hloml.const_char"
+                    | "hloml.const_int"
+                    | "hloml.int_neg"
+                    | "hloml.int_add"
+                    | "hloml.int_sub"
+                    | "hloml.int_mul"
+                    | "hloml.int_and"
+                    | "hloml.int_or"
+                    | "hloml.int_xor"
+                    | "hloml.int_shl"
+                    | "hloml.int_lshr"
+                    | "hloml.int_ashr"
+                    | "hloml.read_tag"
+                    | "hloml.project_field"
+                    | "hloml.poly_var_hash"
+                    | "hloml.unpack_module"
+                    | "hloml.box_val"
+                    | "hloml.unbox_val"
+                    | "hloml.switch_int"
+                    | "hloml.switch_tag"
+                    | "hloml.float_array_len"
+                    | "hloml.float_array_get"
+                    | "hloml.float_array_set"
+                    | "hloml.stack_construct_tuple"
+                    | "hloml.stack_construct_adt" => {}
+                    "hloml.const_float" | "hloml.float_neg" | "hloml.float_add"
+                    | "hloml.float_sub" | "hloml.float_mul" | "hloml.float_div" => {
+                        if results.first().is_some_and(|r| boxed_uses.contains(&r.id)) {
+                            return true;
+                        }
                     }
-                }
+                    "hloml.cmp" => {
+                        if !is_direct_scalar_cmp(operands, attrs) {
+                            return true;
+                        }
+                    }
+                    _ => return true,
+                },
                 OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => {}
             }
         }
@@ -215,6 +366,12 @@ struct FnLowerState {
     domain: SsaVal,
     /// Mapping from source `hloml` SSA IDs to lowered `oml` [`SsaVal`]s.
     val_map: BTreeMap<u32, SsaVal>,
+    /// Mapping from source `hloml` `!hloml.float` SSA IDs to unboxed `f64` [`SsaVal`]s.
+    raw_f64_map: BTreeMap<u32, SsaVal>,
+    /// Mapping from source `hloml` `!hloml.bool` SSA IDs to unboxed `i1` [`SsaVal`]s.
+    raw_i1_map: BTreeMap<u32, SsaVal>,
+    /// Source `hloml` SSA IDs consumed in boxed `!oml.value` operand positions.
+    boxed_uses: BTreeSet<u32>,
     /// Mapping from source [`BlockId`] raw index to target [`BlockId`] in `fb`.
     block_map: BTreeMap<u32, BlockId>,
     /// Known `i64` constant table (`source_ssa_id -> i64`) for static `wosize`/`tag`/`hash` specialization.
@@ -245,6 +402,77 @@ impl FnLowerState {
             v
         } else {
             emit_val_unit(fb)
+        }
+    }
+
+    /// Resolves a source `!hloml.float` [`SsaVal`] directly as an unboxed `f64` [`SsaVal`].
+    ///
+    /// # Arguments
+    /// * `fb` - Active [`FunctionBuilder`].
+    /// * `src` - Source `hloml` [`SsaVal`].
+    ///
+    /// # Returns
+    /// Unboxed `f64` [`SsaVal`].
+    fn get_f64_val(&self, fb: &mut FunctionBuilder, src: SsaVal) -> SsaVal {
+        if let Some(&f) = self.raw_f64_map.get(&src.id) {
+            f
+        } else {
+            let oml_v = self.get_oml_val(fb, src);
+            emit_unbox_float(fb, oml_v)
+        }
+    }
+
+    /// Resolves operand `idx` of `operands` directly as an unboxed `f64` [`SsaVal`].
+    ///
+    /// # Arguments
+    /// * `fb` - Active [`FunctionBuilder`].
+    /// * `operands` - Source operand slice.
+    /// * `idx` - 0-based operand index.
+    ///
+    /// # Returns
+    /// Unboxed `f64` [`SsaVal`].
+    fn op_f64(&self, fb: &mut FunctionBuilder, operands: &[SsaVal], idx: usize) -> SsaVal {
+        if let Some(&o) = operands.get(idx) {
+            self.get_f64_val(fb, o)
+        } else {
+            fb.emit_op1(
+                "arith.constant",
+                &[],
+                vec![(String::from("value"), MlirAttr::F64Bits(0))],
+                MlirType::Builtin(BuiltinScalarType::F64),
+            )
+        }
+    }
+
+    /// Records `raw_f` (`f64`) for `results[0]`, boxing via `oml.box_float` only when `boxed_uses` requires it.
+    ///
+    /// # Arguments
+    /// * `fb` - Active [`FunctionBuilder`].
+    /// * `results` - Single-result slice.
+    /// * `raw_f` - Unboxed `f64` [`SsaVal`].
+    fn bind_float_res(&mut self, fb: &mut FunctionBuilder, results: &[SsaVal], raw_f: SsaVal) {
+        if let Some(r0) = results.first() {
+            self.raw_f64_map.insert(r0.id, raw_f);
+            if self.boxed_uses.contains(&r0.id) {
+                let boxed = emit_box_float(fb, self.domain, raw_f);
+                self.val_map.insert(r0.id, boxed);
+            }
+        }
+    }
+
+    /// Records `flag_i1` (`i1`) for `results[0]`, tagging via `oml.tag_int` only when `boxed_uses` requires it.
+    ///
+    /// # Arguments
+    /// * `fb` - Active [`FunctionBuilder`].
+    /// * `results` - Single-result slice.
+    /// * `flag_i1` - Unboxed `i1` [`SsaVal`].
+    fn bind_bool_i1_res(&mut self, fb: &mut FunctionBuilder, results: &[SsaVal], flag_i1: SsaVal) {
+        if let Some(r0) = results.first() {
+            self.raw_i1_map.insert(r0.id, flag_i1);
+            if self.boxed_uses.contains(&r0.id) {
+                let tagged = fb.oml().tag_int(flag_i1);
+                self.val_map.insert(r0.id, tagged);
+            }
         }
     }
 
@@ -407,7 +635,31 @@ fn emit_symbol_c_ptr(fb: &mut FunctionBuilder, sym_name: &str) -> SsaVal {
     )
 }
 
-/// Tests `val == 0 : i64` returning `i1` using overflow-free bit manipulation + `oml.is_block`.
+/// Emits `llvm.icmp` comparing `lhs` and `rhs` (`i64`) under `pred`, returning `i1`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `pred` - [`LlvmIcmpPred`] comparison predicate.
+/// * `lhs` - Left `i64` [`SsaVal`].
+/// * `rhs` - Right `i64` [`SsaVal`].
+///
+/// # Returns
+/// `i1` comparison result [`SsaVal`].
+fn emit_llvm_icmp(
+    fb: &mut FunctionBuilder,
+    pred: LlvmIcmpPred,
+    lhs: SsaVal,
+    rhs: SsaVal,
+) -> SsaVal {
+    fb.emit_op1(
+        "llvm.icmp",
+        &[lhs, rhs],
+        vec![(String::from("predicate"), MlirAttr::I64(pred.code()))],
+        MlirType::Builtin(BuiltinScalarType::I1),
+    )
+}
+
+/// Tests `val == 0 : i64` returning `i1` via `llvm.icmp "eq"`.
 ///
 /// # Arguments
 /// * `fb` - Active [`FunctionBuilder`].
@@ -417,15 +669,10 @@ fn emit_symbol_c_ptr(fb: &mut FunctionBuilder, sym_name: &str) -> SsaVal {
 /// `i1` [`SsaVal`] equal to `1` iff `val == 0`.
 fn emit_i64_eq_zero(fb: &mut FunctionBuilder, val: SsaVal) -> SsaVal {
     let zero = fb.arith_const_i64(0);
-    let sh63 = fb.arith_const_i64(63);
-    let neg = emit_llvm_i64_binop(fb, LlvmIntBinOp::Sub, zero, val);
-    let ored = emit_llvm_i64_binop(fb, LlvmIntBinOp::Or, val, neg);
-    let msb = emit_llvm_i64_binop(fb, LlvmIntBinOp::Lshr, ored, sh63);
-    let as_val = cast_type(fb, msb, MlirType::Oml(OmlType::Value));
-    fb.oml().is_block(as_val)
+    emit_llvm_icmp(fb, LlvmIcmpPred::Eq, val, zero)
 }
 
-/// Tests `lhs == rhs : i64` returning `i1`.
+/// Tests `lhs == rhs : i64` returning `i1` via `llvm.icmp "eq"`.
 ///
 /// # Arguments
 /// * `fb` - Active [`FunctionBuilder`].
@@ -435,11 +682,10 @@ fn emit_i64_eq_zero(fb: &mut FunctionBuilder, val: SsaVal) -> SsaVal {
 /// # Returns
 /// `i1` [`SsaVal`] equal to `1` iff `lhs == rhs`.
 fn emit_i64_eq(fb: &mut FunctionBuilder, lhs: SsaVal, rhs: SsaVal) -> SsaVal {
-    let diff = emit_llvm_i64_binop(fb, LlvmIntBinOp::Xor, lhs, rhs);
-    emit_i64_eq_zero(fb, diff)
+    emit_llvm_icmp(fb, LlvmIcmpPred::Eq, lhs, rhs)
 }
 
-/// Tests `lhs != rhs : i64` returning `i1`.
+/// Tests `lhs != rhs : i64` returning `i1` via `llvm.icmp "ne"`.
 ///
 /// # Arguments
 /// * `fb` - Active [`FunctionBuilder`].
@@ -449,50 +695,10 @@ fn emit_i64_eq(fb: &mut FunctionBuilder, lhs: SsaVal, rhs: SsaVal) -> SsaVal {
 /// # Returns
 /// `i1` [`SsaVal`] equal to `1` iff `lhs != rhs`.
 fn emit_i64_ne(fb: &mut FunctionBuilder, lhs: SsaVal, rhs: SsaVal) -> SsaVal {
-    let diff = emit_llvm_i64_binop(fb, LlvmIntBinOp::Xor, lhs, rhs);
-    let zero = fb.arith_const_i64(0);
-    let sh63 = fb.arith_const_i64(63);
-    let neg = emit_llvm_i64_binop(fb, LlvmIntBinOp::Sub, zero, diff);
-    let ored = emit_llvm_i64_binop(fb, LlvmIntBinOp::Or, diff, neg);
-    let msb = emit_llvm_i64_binop(fb, LlvmIntBinOp::Lshr, ored, sh63);
-    let as_val = cast_type(fb, msb, MlirType::Oml(OmlType::Value));
-    fb.oml().is_immediate(as_val)
+    emit_llvm_icmp(fb, LlvmIcmpPred::Ne, lhs, rhs)
 }
 
-/// Tests signed `lhs <s rhs : i64` without overflow (Hacker's Delight §2-12) returning `i1`.
-///
-/// # Arguments
-/// * `fb` - Active [`FunctionBuilder`].
-/// * `lhs` - Left signed `i64` [`SsaVal`].
-/// * `rhs` - Right signed `i64` [`SsaVal`].
-/// * `invert` - [`AttrFlag::Enabled`] to invert `<` into `>=`.
-///
-/// # Returns
-/// `i1` [`SsaVal`] equal to `1` iff `lhs < rhs` (or `lhs >= rhs` when `invert` is enabled).
-fn emit_i64_slt_or_sge(
-    fb: &mut FunctionBuilder,
-    lhs: SsaVal,
-    rhs: SsaVal,
-    invert: AttrFlag,
-) -> SsaVal {
-    let all_ones = fb.arith_const_i64(-1);
-    let sh63 = fb.arith_const_i64(63);
-    let not_rhs = emit_llvm_i64_binop(fb, LlvmIntBinOp::Xor, rhs, all_ones);
-    let a_and_not_b = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, lhs, not_rhs);
-    let a_xor_b = emit_llvm_i64_binop(fb, LlvmIntBinOp::Xor, lhs, rhs);
-    let not_axb = emit_llvm_i64_binop(fb, LlvmIntBinOp::Xor, a_xor_b, all_ones);
-    let a_sub_b = emit_llvm_i64_binop(fb, LlvmIntBinOp::Sub, lhs, rhs);
-    let same_sign_lt = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, not_axb, a_sub_b);
-    let lt_word = emit_llvm_i64_binop(fb, LlvmIntBinOp::Or, a_and_not_b, same_sign_lt);
-    let msb = emit_llvm_i64_binop(fb, LlvmIntBinOp::Lshr, lt_word, sh63);
-    let as_val = cast_type(fb, msb, MlirType::Oml(OmlType::Value));
-    match invert {
-        AttrFlag::Disabled => fb.oml().is_immediate(as_val),
-        AttrFlag::Enabled => fb.oml().is_block(as_val),
-    }
-}
-
-/// Tests unsigned `idx >=u len : i64` (covers both `idx < 0` and `idx >= len` in one check).
+/// Tests unsigned `idx >=u len : i64` (covers both `idx < 0` and `idx >= len` in one `uge` check).
 ///
 /// # Arguments
 /// * `fb` - Active [`FunctionBuilder`].
@@ -502,17 +708,7 @@ fn emit_i64_slt_or_sge(
 /// # Returns
 /// `i1` [`SsaVal`] equal to `1` iff `idx` is out of bounds (`idx < 0 || idx >= len`).
 fn emit_i64_uge_bounds_fail(fb: &mut FunctionBuilder, idx: SsaVal, len: SsaVal) -> SsaVal {
-    let all_ones = fb.arith_const_i64(-1);
-    let sh63 = fb.arith_const_i64(63);
-    let not_a = emit_llvm_i64_binop(fb, LlvmIntBinOp::Xor, idx, all_ones);
-    let na_and_b = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, not_a, len);
-    let na_or_b = emit_llvm_i64_binop(fb, LlvmIntBinOp::Or, not_a, len);
-    let a_sub_b = emit_llvm_i64_binop(fb, LlvmIntBinOp::Sub, idx, len);
-    let borrow_same = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, na_or_b, a_sub_b);
-    let ult_word = emit_llvm_i64_binop(fb, LlvmIntBinOp::Or, na_and_b, borrow_same);
-    let msb = emit_llvm_i64_binop(fb, LlvmIntBinOp::Lshr, ult_word, sh63);
-    let as_val = cast_type(fb, msb, MlirType::Oml(OmlType::Value));
-    fb.oml().is_block(as_val)
+    emit_llvm_icmp(fb, LlvmIcmpPred::Uge, idx, len)
 }
 
 /// Allocates a uniform heap block with `tag_val` and initializes its payload words with `oml.store_init`.
@@ -632,7 +828,7 @@ fn emit_copy_block_fields(
     fb.cf_br(hdr_blk, &[c0]);
     fb.switch_to_block(hdr_blk)?;
     let idx = hdr_args.first().copied().unwrap_or(c0);
-    let keep_going = emit_i64_slt_or_sge(fb, idx, wo, AttrFlag::Disabled);
+    let keep_going = emit_llvm_icmp(fb, LlvmIcmpPred::Slt, idx, wo);
     fb.cf_cond_br(keep_going, body_blk, &[], exit_blk, &[]);
     fb.switch_to_block(body_blk)?;
     let v = fb.oml().load_field(src_blk, idx);
@@ -931,6 +1127,77 @@ fn emit_array_set(
     Ok(join_args.first().copied().unwrap_or(u2))
 }
 
+/// Allocates a flat `Double_array_tag` (`254`) block via `oml.alloc_double_array` and initializes
+/// all `count` unboxed `f64` elements via `oml.float_array_set` (`ProvablyInBounds`) with zero
+/// float boxing or write barriers.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `domain` - `!oml.domain_state` [`SsaVal`].
+/// * `count_i64` - Untagged element count `i64` [`SsaVal`].
+/// * `init_f` - Unboxed `f64` element initializer [`SsaVal`].
+///
+/// # Returns
+/// Allocated and initialized `!oml.value` flat float array.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid CFG block switching.
+fn emit_float_array_alloc_loop(
+    fb: &mut FunctionBuilder,
+    domain: SsaVal,
+    count_i64: SsaVal,
+    init_f: SsaVal,
+) -> OlangResult<SsaVal> {
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let arr = fb.oml().alloc_double_array(domain, count_i64);
+    let (hdr_blk, hdr_args) = fb.create_block(&[i64_ty]);
+    let (body_blk, _) = fb.create_block(&[]);
+    let (exit_blk, _) = fb.create_block(&[]);
+
+    let zero = fb.arith_const_i64(0);
+    fb.cf_br(hdr_blk, &[zero]);
+
+    fb.switch_to_block(hdr_blk)?;
+    let idx = hdr_args.first().copied().unwrap_or(zero);
+    let in_bounds = emit_llvm_icmp(fb, LlvmIcmpPred::Slt, idx, count_i64);
+    fb.cf_cond_br(in_bounds, body_blk, &[], exit_blk, &[]);
+
+    fb.switch_to_block(body_blk)?;
+    fb.oml()
+        .float_array_set(arr, idx, init_f, BoundsCheckMode::ProvablyInBounds);
+    let one = fb.arith_const_i64(1);
+    let next = emit_llvm_i64_binop(fb, LlvmIntBinOp::Add, idx, one);
+    fb.cf_br(hdr_blk, &[next]);
+
+    fb.switch_to_block(exit_blk)?;
+    Ok(arr)
+}
+
+/// Allocates a non-escaping stack-frame block via `oml.make_header` + `oml.alloc_stack_block`
+/// and initializes its payload slots with `oml.store_init`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `tag_val` - `i64` block tag byte [`SsaVal`].
+/// * `fields` - Ordered `!oml.value` payload [`SsaVal`] slice.
+///
+/// # Returns
+/// Initialized stack-frame `!oml.value` block.
+fn emit_stack_alloc_and_init_block(
+    fb: &mut FunctionBuilder,
+    tag_val: SsaVal,
+    fields: &[SsaVal],
+) -> SsaVal {
+    let wosize = fb.arith_const_i64(i64::try_from(fields.len()).unwrap_or(0));
+    let hdr = fb.oml().make_header(wosize, tag_val);
+    let blk = fb.oml().alloc_stack_block(hdr);
+    for (idx, &f_val) in fields.iter().enumerate() {
+        let idx_v = fb.arith_const_i64(i64::try_from(idx).unwrap_or(0));
+        fb.oml().store_init(blk, idx_v, f_val);
+    }
+    blk
+}
+
 /// Emits dynamic `Double_array_tag = 254` vs tag-`0` dispatch for polymorphic `[| e0; ... |]`.
 ///
 /// # Arguments
@@ -1080,8 +1347,7 @@ fn lower_generic_op(
         }
         "hloml.const_float" => {
             let raw_f = state.op_val(fb, operands, 0);
-            let boxed = emit_box_float(fb, domain, raw_f);
-            bind1(state, boxed);
+            state.bind_float_res(fb, results, raw_f);
         }
         "hloml.const_string" => {
             let sblk = if let Some(MlirAttr::Str(s)) = find_attr(attrs, "sym_name") {
@@ -1259,26 +1525,22 @@ fn lower_float_and_cmp_op(
     attrs: &[(String, MlirAttr)],
 ) -> OlangResult<()> {
     let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
-    let domain = state.domain;
     let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
 
     match op_name {
         "hloml.float_neg" => {
-            let a = state.op_oml(fb, operands, 0);
-            let uf = emit_unbox_float(fb, a);
+            let uf = state.op_f64(fb, operands, 0);
             let nf = fb.emit_op1(
                 "llvm.fneg",
                 &[uf],
                 Vec::new(),
                 MlirType::Builtin(BuiltinScalarType::F64),
             );
-            bind1(state, emit_box_float(fb, domain, nf));
+            state.bind_float_res(fb, results, nf);
         }
         "hloml.float_add" | "hloml.float_sub" | "hloml.float_mul" | "hloml.float_div" => {
-            let a = state.op_oml(fb, operands, 0);
-            let b = state.op_oml(fb, operands, 1);
-            let fa = emit_unbox_float(fb, a);
-            let fb_val = emit_unbox_float(fb, b);
+            let fa = state.op_f64(fb, operands, 0);
+            let fb_val = state.op_f64(fb, operands, 1);
             let fop = match op_name {
                 "hloml.float_add" => "llvm.fadd",
                 "hloml.float_sub" => "llvm.fsub",
@@ -1291,7 +1553,7 @@ fn lower_float_and_cmp_op(
                 Vec::new(),
                 MlirType::Builtin(BuiltinScalarType::F64),
             );
-            bind1(state, emit_box_float(fb, domain, fres));
+            state.bind_float_res(fb, results, fres);
         }
         "hloml.cmp" => {
             let a = state.op_oml(fb, operands, 0);
@@ -1300,25 +1562,19 @@ fn lower_float_and_cmp_op(
                 Some(MlirAttr::Str(s)) => s.as_str(),
                 _ => "eq",
             };
-            let lhs_ty = operands.first().map(|v| v.ty);
-            let is_known_imm = matches!(
-                lhs_ty,
-                Some(MlirType::Hloml(
-                    HlomlType::Int | HlomlType::Bool | HlomlType::Char | HlomlType::Unit
-                ))
-            );
-            if matches!(pred, "phys_eq" | "phys_ne") || is_known_imm {
+            if is_direct_scalar_cmp(operands, attrs) {
                 let aw = cast_type(fb, a, i64_ty);
                 let bw = cast_type(fb, b, i64_ty);
-                let flag_i1 = match pred {
-                    "ne" | "phys_ne" => emit_i64_ne(fb, aw, bw),
-                    "lt" => emit_i64_slt_or_sge(fb, aw, bw, AttrFlag::Disabled),
-                    "ge" => emit_i64_slt_or_sge(fb, aw, bw, AttrFlag::Enabled),
-                    "gt" => emit_i64_slt_or_sge(fb, bw, aw, AttrFlag::Disabled),
-                    "le" => emit_i64_slt_or_sge(fb, bw, aw, AttrFlag::Enabled),
-                    _ => emit_i64_eq(fb, aw, bw),
+                let icmp_pred = match pred {
+                    "ne" | "phys_ne" => LlvmIcmpPred::Ne,
+                    "lt" => LlvmIcmpPred::Slt,
+                    "le" => LlvmIcmpPred::Sle,
+                    "gt" => LlvmIcmpPred::Sgt,
+                    "ge" => LlvmIcmpPred::Sge,
+                    _ => LlvmIcmpPred::Eq,
                 };
-                bind1(state, fb.oml().tag_int(flag_i1));
+                let flag_i1 = emit_llvm_icmp(fb, icmp_pred, aw, bw);
+                state.bind_bool_i1_res(fb, results, flag_i1);
             } else {
                 let c_sym = match pred {
                     "ne" => "caml_notequal",
@@ -1427,6 +1683,15 @@ fn lower_aggregate_generic_op(
             let blk = emit_alloc_and_init_block(fb, domain, tag0, &fields);
             bind1(state, blk);
         }
+        "hloml.stack_construct_tuple" => {
+            let mut fields = Vec::with_capacity(operands.len());
+            for &o in operands {
+                fields.push(state.get_oml_val(fb, o));
+            }
+            let tag0 = fb.arith_const_i64(0);
+            let blk = emit_stack_alloc_and_init_block(fb, tag0, &fields);
+            bind1(state, blk);
+        }
         "hloml.make_exn" => {
             let mut fields = Vec::with_capacity(operands.len());
             for &o in operands {
@@ -1450,7 +1715,7 @@ fn lower_aggregate_generic_op(
         "hloml.record_with_update" => {
             lower_record_with_update(state, fb, operands, results, attrs)?;
         }
-        "hloml.construct_adt" => {
+        "hloml.construct_adt" | "hloml.stack_construct_adt" => {
             let tag_op = state.op_oml(fb, operands, 0);
             let payload_ops = operands.get(1..).unwrap_or_default();
             if payload_ops.is_empty() {
@@ -1461,7 +1726,11 @@ fn lower_aggregate_generic_op(
                     fields.push(state.get_oml_val(fb, o));
                 }
                 let raw_tag = fb.oml().untag_int(tag_op);
-                let blk = emit_alloc_and_init_block(fb, domain, raw_tag, &fields);
+                let blk = if op_name == "hloml.stack_construct_adt" {
+                    emit_stack_alloc_and_init_block(fb, raw_tag, &fields)
+                } else {
+                    emit_alloc_and_init_block(fb, domain, raw_tag, &fields)
+                };
                 bind1(state, blk);
             }
         }
@@ -1488,6 +1757,96 @@ fn lower_aggregate_generic_op(
     Ok(())
 }
 
+/// Allocates and initializes a flat `Double_array_tag` (`254`) block for `hloml.construct_float_array`.
+///
+/// # Arguments
+/// * `state` - Enclosing [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `domain` - Domain state [`SsaVal`].
+/// * `operands` - Float element [`SsaVal`] slice.
+///
+/// # Returns
+/// Initialized flat float array [`SsaVal`].
+fn emit_construct_float_array(
+    state: &FnLowerState,
+    fb: &mut FunctionBuilder,
+    domain: SsaVal,
+    operands: &[SsaVal],
+) -> SsaVal {
+    let count_v = fb.arith_const_i64(i64::try_from(operands.len()).unwrap_or(0));
+    let farr = fb.oml().alloc_double_array(domain, count_v);
+    for (i, &op_s) in operands.iter().enumerate() {
+        let idx_v = fb.arith_const_i64(i64::try_from(i).unwrap_or(0));
+        let uf = state.get_f64_val(fb, op_s);
+        fb.oml()
+            .float_array_set(farr, idx_v, uf, BoundsCheckMode::ProvablyInBounds);
+    }
+    farr
+}
+
+/// Lowers static `hloml.float_array_*` and `hloml.construct_float_array` operations into `fb`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `op_name` - Operation name string.
+/// * `operands` - Source operand slice.
+/// * `results` - Source result slice.
+/// * `attrs` - Operation attribute slice.
+///
+/// # Returns
+/// `true` if `op_name` was handled as a static float-array operation.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid CFG block transitions.
+fn lower_static_float_array_op(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    op_name: &str,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
+) -> OlangResult<bool> {
+    let domain = state.domain;
+    match op_name {
+        "hloml.construct_float_array" => {
+            let farr = emit_construct_float_array(state, fb, domain, operands);
+            state.bind_res(results, farr);
+        }
+        "hloml.float_array_alloc" => {
+            let count_t = state.op_oml(fb, operands, 0);
+            let count_i64 = fb.oml().untag_int(count_t);
+            let init_f = state.op_f64(fb, operands, 1);
+            let farr = emit_float_array_alloc_loop(fb, domain, count_i64, init_f)?;
+            state.bind_res(results, farr);
+        }
+        "hloml.float_array_len" | "hloml.array_len" => {
+            let seq = state.op_oml(fb, operands, 0);
+            let wo = emit_header_wosize(fb, seq);
+            state.bind_res(results, fb.oml().tag_int(wo));
+        }
+        "hloml.float_array_get" => {
+            let bounds_mode = parse_bounds_mode_attr(attrs);
+            let arr = state.op_oml(fb, operands, 0);
+            let idx_t = state.op_oml(fb, operands, 1);
+            let idx = fb.oml().untag_int(idx_t);
+            let got_f = fb.oml().float_array_get(arr, idx, bounds_mode);
+            state.bind_float_res(fb, results, got_f);
+        }
+        "hloml.float_array_set" => {
+            let bounds_mode = parse_bounds_mode_attr(attrs);
+            let arr = state.op_oml(fb, operands, 0);
+            let idx_t = state.op_oml(fb, operands, 1);
+            let idx = fb.oml().untag_int(idx_t);
+            let val_f = state.op_f64(fb, operands, 2);
+            fb.oml().float_array_set(arr, idx, val_f, bounds_mode);
+            state.bind_res(results, emit_val_unit(fb));
+        }
+        _ => return Ok(false),
+    }
+    Ok(true)
+}
+
 /// Lowers polymorphic variants and uniform/flat-float arrays into `fb`.
 ///
 /// # Arguments
@@ -1508,6 +1867,9 @@ fn lower_polyvar_and_array_op(
     results: &[SsaVal],
     attrs: &[(String, MlirAttr)],
 ) -> OlangResult<()> {
+    if lower_static_float_array_op(state, fb, op_name, operands, results, attrs)? {
+        return Ok(());
+    }
     let val_ty = MlirType::Oml(OmlType::Value);
     let domain = state.domain;
     let bind1 = |st: &mut FnLowerState, out: SsaVal| st.bind_res(results, out);
@@ -1549,29 +1911,6 @@ fn lower_polyvar_and_array_op(
             fb.switch_to_block(join_blk)?;
             bind1(state, join_args.first().copied().unwrap_or(pv));
         }
-        "hloml.construct_float_array" => {
-            let count_v = fb.arith_const_i64(i64::try_from(operands.len()).unwrap_or(0));
-            let farr = fb.emit_op1(
-                "oml.alloc_double_array",
-                &[domain, count_v],
-                Vec::new(),
-                val_ty,
-            );
-            for (i, &op_s) in operands.iter().enumerate() {
-                let idx_v = fb.arith_const_i64(i64::try_from(i).unwrap_or(0));
-                let el = state.get_oml_val(fb, op_s);
-                let uf = emit_unbox_float(fb, el);
-                let bits = fb.emit_op1(
-                    "llvm.bitcast",
-                    &[uf],
-                    Vec::new(),
-                    MlirType::Builtin(BuiltinScalarType::I64),
-                );
-                let w = cast_type(fb, bits, val_ty);
-                fb.oml().store_init(farr, idx_v, w);
-            }
-            bind1(state, farr);
-        }
         "hloml.construct_array" => {
             let mut elems = Vec::with_capacity(operands.len());
             for &o in operands {
@@ -1580,23 +1919,36 @@ fn lower_polyvar_and_array_op(
             let arr = emit_dynamic_construct_array(fb, domain, &elems)?;
             bind1(state, arr);
         }
-        "hloml.array_len" => {
-            let seq = state.op_oml(fb, operands, 0);
-            let wo = emit_header_wosize(fb, seq);
-            bind1(state, fb.oml().tag_int(wo));
-        }
         "hloml.array_get" => {
+            let is_static_float_arr =
+                operands.first().map(|v| v.ty) == Some(MlirType::Hloml(HlomlType::FloatArray));
             let seq = state.op_oml(fb, operands, 0);
             let idx_t = state.op_oml(fb, operands, 1);
-            let got = emit_array_get(state, fb, domain, seq, idx_t)?;
-            bind1(state, got);
+            if is_static_float_arr {
+                let idx = fb.oml().untag_int(idx_t);
+                let got_f = fb.oml().float_array_get(seq, idx, BoundsCheckMode::Checked);
+                state.bind_float_res(fb, results, got_f);
+            } else {
+                let got = emit_array_get(state, fb, domain, seq, idx_t)?;
+                bind1(state, got);
+            }
         }
         "hloml.array_set" => {
+            let is_static_float_arr =
+                operands.first().map(|v| v.ty) == Some(MlirType::Hloml(HlomlType::FloatArray));
             let seq = state.op_oml(fb, operands, 0);
             let idx_t = state.op_oml(fb, operands, 1);
-            let val = state.op_oml(fb, operands, 2);
-            let unit_v = emit_array_set(state, fb, domain, seq, idx_t, val)?;
-            bind1(state, unit_v);
+            if is_static_float_arr {
+                let idx = fb.oml().untag_int(idx_t);
+                let val_f = state.op_f64(fb, operands, 2);
+                fb.oml()
+                    .float_array_set(seq, idx, val_f, BoundsCheckMode::Checked);
+                bind1(state, emit_val_unit(fb));
+            } else {
+                let val = state.op_oml(fb, operands, 2);
+                let unit_v = emit_array_set(state, fb, domain, seq, idx_t, val)?;
+                bind1(state, unit_v);
+            }
         }
         _ => lower_advanced_generic_op(state, fb, op_name, operands, results, attrs)?,
     }
@@ -1812,6 +2164,18 @@ fn lower_advanced_generic_op(
             }
             let app = fb.oml().apply_closure(domain, cl, &args);
             state.bind_res_typed(fb, results, app);
+        }
+        "hloml.direct_call" => {
+            let callee = match find_attr(attrs, "callee") {
+                Some(MlirAttr::SymRef(s)) => s.as_str(),
+                _ => "olang_direct_callee",
+            };
+            let mut args = Vec::with_capacity(operands.len());
+            for &o in operands {
+                args.push(state.get_oml_val(fb, o));
+            }
+            let call_res = fb.oml().direct_call(domain, callee, &args);
+            state.bind_res_typed(fb, results, call_res);
         }
         "hloml.apply_functor" => {
             let f_mod = state.op_oml(fb, operands, 0);
@@ -2403,6 +2767,11 @@ fn lower_external_call_op(
         "%raise_with_backtrace" => String::from("%raise"),
         _ => raw_prim,
     };
+    if matches!(prim.as_str(), "%identity" | "%obj_magic") {
+        let v = state.op_oml(fb, operands, 0);
+        state.bind_res_typed(fb, results, v);
+        return;
+    }
     if prim == "%obj_is_int" {
         let v = state.op_oml(fb, operands, 0);
         let b = fb.oml().is_immediate(v);
@@ -2747,18 +3116,28 @@ fn lower_switch_and_passthrough_op(
 
     match op_name {
         "hloml.switch_int" | "hloml.switch_tag" => {
-            let scrut = state.op_oml(fb, operands, 0);
             let res_ty = results
                 .first()
                 .map_or(MlirType::Builtin(BuiltinScalarType::I64), |r| {
                     lower_type_to_oml(r.ty)
                 });
             if res_ty == i1_ty {
-                let raw = fb.oml().untag_int(scrut);
-                let z0 = fb.arith_const_i64(0);
-                let flag = emit_i64_ne(fb, raw, z0);
-                bind1(state, flag);
+                if op_name == "hloml.switch_int"
+                    && let Some(flag_i1) = operands
+                        .first()
+                        .and_then(|s0| state.raw_i1_map.get(&s0.id))
+                        .copied()
+                {
+                    bind1(state, flag_i1);
+                } else {
+                    let scrut = state.op_oml(fb, operands, 0);
+                    let raw = fb.oml().untag_int(scrut);
+                    let z0 = fb.arith_const_i64(0);
+                    let flag = emit_i64_ne(fb, raw, z0);
+                    bind1(state, flag);
+                }
             } else {
+                let scrut = state.op_oml(fb, operands, 0);
                 let raw = if op_name == "hloml.switch_tag" {
                     let is_imm = fb.oml().is_immediate(scrut);
                     let (imm_b, _) = fb.create_block(&[]);
@@ -2815,6 +3194,58 @@ fn lower_switch_and_passthrough_op(
 /// * `fn_spec` - Source [`FunctionSpec`].
 /// * `threaded_callees` - Module functions accepting a prepended `!oml.domain_state` argument.
 /// * `fn_hloml_arities` - Module function `hloml` parameter counts (excluding `%domain`).
+///
+/// # Returns
+/// Lowered `oml` [`FunctionSpec`].
+/// Marks lowered `!oml.value` block parameters originating from `hloml` scalar immediate types
+/// (`Int`, `Bool`, `Char`, `Unit`) with `LSB == 1` (`w | 1`) before any safepoint so downstream
+/// `oml` parity analysis (`ValueRepKind::ImmediateInt63`) excludes them from GC root spilling.
+///
+/// # Arguments
+/// * `state` - Active [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `b_idx` - Source basic block index (`0` for entry block).
+/// * `src_blk` - Original `hloml` [`olang_mlir::builder::BlockSpec`].
+fn mark_immediate_block_args(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    b_idx: usize,
+    src_blk: &olang_mlir::builder::BlockSpec,
+) {
+    if b_idx > 0
+        && matches!(
+            src_blk.ops.as_slice(),
+            [OpKind::FuncReturn { .. } | OpKind::CfBr { .. }]
+        )
+    {
+        return;
+    }
+    let src_args = &src_blk.args;
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let val_ty = MlirType::Oml(OmlType::Value);
+    for &src_a in src_args {
+        if matches!(
+            src_a.ty,
+            MlirType::Hloml(HlomlType::Int | HlomlType::Bool | HlomlType::Char | HlomlType::Unit)
+        ) {
+            let dst_a = state.val_map.get(&src_a.id).copied().unwrap_or(SsaVal {
+                id: src_a.id,
+                ty: val_ty,
+            });
+            let w = cast_type(fb, dst_a, i64_ty);
+            let c1 = fb.arith_const_i64(1);
+            let odd_w = emit_llvm_i64_binop(fb, LlvmIntBinOp::Or, w, c1);
+            state.val_map.insert(src_a.id, cast_type(fb, odd_w, val_ty));
+        }
+    }
+}
+
+/// Lowers a single `hloml` [`FunctionSpec`] into an `oml` [`FunctionSpec`].
+///
+/// # Arguments
+/// * `fn_spec` - Source `hloml` [`FunctionSpec`].
+/// * `threaded_callees` - Callees receiving a prepended `!oml.domain_state` parameter.
+/// * `fn_hloml_arities` - Map from symbol name to `hloml` parameter count.
 ///
 /// # Returns
 /// Lowered `oml` [`FunctionSpec`].
@@ -2896,11 +3327,15 @@ fn lower_function_to_oml(
         block_map.insert(u32::try_from(b_idx).unwrap_or(0), new_bid);
     }
 
-    let needs_prologue_poll = function_needs_prologue_safepoint(fn_spec);
+    let boxed_uses = collect_boxed_val_uses(fn_spec);
+    let needs_prologue_poll = function_needs_prologue_safepoint(fn_spec, &boxed_uses);
     let mut state = FnLowerState {
         fn_sym: sanitize_frametable_unit(&fn_spec.sym_name),
         domain,
         val_map,
+        raw_f64_map: BTreeMap::new(),
+        raw_i1_map: BTreeMap::new(),
+        boxed_uses,
         block_map,
         const_i64: BTreeMap::new(),
         const_hloml_int: BTreeMap::new(),
@@ -2918,6 +3353,7 @@ fn lower_function_to_oml(
             .copied()
             .unwrap_or(BlockId::ENTRY);
         fb.switch_to_block(dst_bid)?;
+        mark_immediate_block_args(&mut state, &mut fb, b_idx, src_blk);
 
         if b_idx == 0 && needs_prologue_poll {
             fb.oml().poll_safepoint(domain);

@@ -9,15 +9,17 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
 
+use crate::domain::CamlRootsBlock;
 use crate::domain::{DomainId, DomainOutcome};
+use crate::frametable::StackMapArch;
+use crate::gc_minor::{FrametableRegistry, collect_c_local_roots};
+pub use crate::gc_slab::{
+    DomainMajorSlabCache, EMPTY_SLAB_FREELIST, LargeBlockEntry, LargeBlockList, MAX_POOL_WOSIZE,
+    NUM_POOL_SIZE_CLASSES, PoolSizeClass, SLAB_ALIGN_MASK, SLAB_BITMAP_WORDS, SLAB_HEADER_WORDS,
+    SLAB_SIZE_BYTES, SlabHeader, SlabMarkBitmap, SlabSlotState,
+};
 use crate::ports::{ArenaRegion, OsMemoryPort};
 use crate::value::{DecodedHeader, RuntimeValue};
-
-/// Maximum payload word count (`wosize`) served from size-segregated non-moving pools (`32` words).
-pub const MAX_POOL_WOSIZE: usize = 32;
-
-/// Number of blocks carved per newly allocated size-class pool chunk (`64` slots per chunk).
-const SLOTS_PER_POOL_CHUNK: usize = 64;
 
 /// Tri-color mark status tracked per major-heap block during a major GC cycle.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,58 +63,8 @@ pub enum MajorSliceMode {
     },
 }
 
-///Backing storage classification for a non-moving major block.
-#[derive(Clone, Copy, Debug)]
-enum MajorStorageKind {
-    /// Fixed-address slot inside a size-segregated pool chunk (`1 <= class_wosize <= MAX_POOL_WOSIZE`).
-    PoolSlot {
-        /// Size class word count (`1..=MAX_POOL_WOSIZE`).
-        class_wosize: usize,
-        /// Header pointer (`field0_ptr.sub(1)`) returned to the class free list upon sweep.
-        header_ptr: *mut u64,
-    },
-    /// Dedicated OS arena backing a large block (`wosize > MAX_POOL_WOSIZE`).
-    LargeArena {
-        /// Underlying [`ArenaRegion`] released via [`OsMemoryPort::release_arena`] upon sweep.
-        region: ArenaRegion,
-    },
-}
-
-// SAFETY: `MajorStorageKind` raw pointers belong exclusively to the `MajorHeap` arenas and are
-// accessed under synchronized `MajorHeap` borrows / STW barriers.
-unsafe impl Send for MajorStorageKind {}
-// SAFETY: Shared inspection of `MajorStorageKind` does not mutate underlying memory without `&mut MajorHeap`.
-unsafe impl Sync for MajorStorageKind {}
-
 /// Optional C finalizer hook invoked when a `Custom_tag` (`255`) block is swept.
 pub type CustomFinalizeFn = unsafe extern "C" fn(isize);
-
-/// Metadata tracked for each live major-heap block keyed by its field-0 address (`RuntimeValue::raw()`).
-#[derive(Clone, Copy, Debug)]
-struct MajorBlockMeta {
-    /// Current tri-color mark state.
-    color: MarkColor,
-    /// Payload word count (`wosize`).
-    wosize_words: usize,
-    /// Pool slot vs large-block arena backing descriptor.
-    storage: MajorStorageKind,
-    /// Optional `Custom_tag` C finalizer invoked when swept.
-    custom_finalize: Option<CustomFinalizeFn>,
-}
-
-/// Size-class pool state managing fixed-address slots for one `class_wosize` (`1..=MAX_POOL_WOSIZE`).
-#[derive(Debug, Default)]
-struct SizeClassPool {
-    /// Backing chunk arenas retained for the lifetime of [`MajorHeap`].
-    chunks: Vec<ArenaRegion>,
-    /// Free list of header pointers (`*mut u64`) ready for immediate reuse.
-    free_headers: Vec<*mut u64>,
-}
-
-// SAFETY: `free_headers` point into `chunks` owned by `MajorHeap`.
-unsafe impl Send for SizeClassPool {}
-// SAFETY: Shared references to `SizeClassPool` do not mutate raw pointers.
-unsafe impl Sync for SizeClassPool {}
 
 /// Strongly typed handle to a managed `Weak` array registered in [`MajorHeap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -224,21 +176,40 @@ pub struct MajorGcStats {
     pub last_swept_blocks: usize,
 }
 
-/// Non-moving size-segregated major heap collector parameterized over [`OsMemoryPort`].
+/// Non-moving `BiBOP` slab/bitmap major heap collector parameterized over [`OsMemoryPort`].
 #[derive(Debug)]
 pub struct MajorHeap<M: OsMemoryPort> {
     /// Underlying OS/simulated arena provider.
     memory: M,
-    /// Size-segregated pools keyed by `class_wosize` (`1..=MAX_POOL_WOSIZE`).
-    pools: BTreeMap<usize, SizeClassPool>,
-    /// Live major blocks keyed by `RuntimeValue::raw()` (`field0` address).
-    blocks: BTreeMap<u64, MajorBlockMeta>,
+    /// Active `32 KiB`-aligned `BiBOP` slab base addresses (`addr & SLAB_ALIGN_MASK`).
+    slab_bases: BTreeSet<usize>,
+    /// Shared per-class freelist of unclaimed slabs that currently have available slots.
+    partial_slabs: [Vec<usize>; NUM_POOL_SIZE_CLASSES],
+    /// Lowest mapped `slab_base` address for $O(1)$ range rejection (`usize::MAX` when empty).
+    min_slab_addr: usize,
+    /// One-past-highest mapped slab byte address (`0` when empty).
+    max_slab_end: usize,
+    /// Dedicated fallback list strictly for oversized blocks (`wosize > 128` words).
+    large_blocks: LargeBlockList,
+    /// Scannable major blocks allocated directly via [`Self::alloc_shr`] since the last minor/major scan
+    /// whose fields may have been initialized via `oml.store_init` without `caml_modify`.
+    dirty_direct_shr_blocks: Vec<u64>,
+    /// Optional `Custom_tag` C finalizer hooks keyed by `field0` address (`0` entries for pure OCaml blocks).
+    custom_finalizers: BTreeMap<u64, CustomFinalizeFn>,
     /// Current incremental collection phase (`Idle`, `Marking`, `Sweeping`).
     phase: MajorGcPhase,
     /// Gray worklist of major block `RuntimeValue`s awaiting field scanning.
     gray_stack: Vec<RuntimeValue>,
-    /// Snapshot of `(addr, MajorBlockMeta)` entries queued for incremental sweeping during `MajorGcPhase::Sweeping`.
-    sweep_queue: VecDeque<(u64, MajorBlockMeta)>,
+    /// Snapshot of active `slab_base` addresses stepped during incremental `MajorGcPhase::Sweeping`.
+    sweep_slabs: Vec<usize>,
+    /// Current index inside `sweep_slabs` (`0..=sweep_slabs.len()`).
+    sweep_slab_idx: usize,
+    /// Next bitmap word index (`0..=SLAB_BITMAP_WORDS`) inside `sweep_slabs[sweep_slab_idx]`.
+    sweep_word_idx: usize,
+    /// Remaining `u64::trailing_zeros` even-bit occupancy mask of the active bitmap word.
+    sweep_word_occ: u64,
+    /// Snapshot of oversized (`> 128`-word) `(addr, entry)` pairs queued for incremental sweeping.
+    sweep_large_entries: VecDeque<(u64, LargeBlockEntry)>,
     /// Monotonic identifier counter for weak arrays and ephemerons.
     next_special_id: u64,
     /// Registered `Weak` arrays.
@@ -253,6 +224,8 @@ pub struct MajorHeap<M: OsMemoryPort> {
     last_finalisers: VecDeque<RegisteredFinalizer>,
     /// Ordered queue of ready-to-run finalizers populated across GC cycles.
     runnable_finalisers: VecDeque<RunnableFinalizer>,
+    /// Live payload word baseline recorded at the end of the previous completed major GC cycle.
+    live_words_after_last_major: usize,
     /// Cumulative major heap statistics.
     stats: MajorGcStats,
 }
@@ -269,11 +242,20 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     pub fn new(memory: M) -> Self {
         Self {
             memory,
-            pools: BTreeMap::new(),
-            blocks: BTreeMap::new(),
+            slab_bases: BTreeSet::new(),
+            partial_slabs: core::array::from_fn(|_| Vec::new()),
+            min_slab_addr: usize::MAX,
+            max_slab_end: 0,
+            large_blocks: LargeBlockList::default(),
+            dirty_direct_shr_blocks: Vec::new(),
+            custom_finalizers: BTreeMap::new(),
             phase: MajorGcPhase::Idle,
             gray_stack: Vec::new(),
-            sweep_queue: VecDeque::new(),
+            sweep_slabs: Vec::new(),
+            sweep_slab_idx: 0,
+            sweep_word_idx: 0,
+            sweep_word_occ: 0,
+            sweep_large_entries: VecDeque::new(),
             next_special_id: 1,
             weak_arrays: BTreeMap::new(),
             ephemerons: BTreeMap::new(),
@@ -281,6 +263,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             first_finalisers: VecDeque::new(),
             last_finalisers: VecDeque::new(),
             runnable_finalisers: VecDeque::new(),
+            live_words_after_last_major: 0,
             stats: MajorGcStats::default(),
         }
     }
@@ -312,16 +295,85 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         self.stats
     }
 
+    /// Returns the number of currently mapped `32 KiB` `BiBOP` slabs in this [`MajorHeap`].
+    ///
+    /// # Returns
+    /// Active `32 KiB` slab count.
+    #[must_use]
+    pub fn slab_count(&self) -> usize {
+        self.slab_bases.len()
+    }
+
+    /// Checks whether promoted/major live words exceed the `space_overhead_pct` threshold since the
+    /// last completed major collection (default minimum baseline `65,536` words = `512 KiB`).
+    ///
+    /// # Arguments
+    /// * `space_overhead_pct` - Configured `Gc.space_overhead` percentage (e.g. `120`).
+    ///
+    /// # Returns
+    /// `true` when `phase == Idle` and an automatic major GC cycle should run.
+    #[must_use]
+    pub fn should_trigger_auto_major(&self, space_overhead_pct: usize) -> bool {
+        let baseline = self.live_words_after_last_major.max(65_536);
+        let growth = baseline
+            .saturating_mul(space_overhead_pct)
+            .checked_div(100)
+            .unwrap_or(262_144)
+            .max(131_072);
+        self.phase == MajorGcPhase::Idle && self.stats.live_words > baseline.saturating_add(growth)
+    }
+
+    /// Resolves raw `addr` in $O(1)$ bit-masked arithmetic (`addr & SLAB_ALIGN_MASK`) to its
+    /// enclosing `(*mut SlabHeader, slot_idx)` when `addr` is a live small/medium slab slot.
+    ///
+    /// # Arguments
+    /// * `addr` - Candidate 64-bit `RuntimeValue` address.
+    ///
+    /// # Returns
+    /// `Some((slab_ptr, slot_idx))` if `addr` is a live slab block, else `None`.
+    #[must_use]
+    fn lookup_slab_slot(&self, addr: u64) -> Option<(*mut SlabHeader, u16)> {
+        let addr_usize = usize::try_from(addr).unwrap_or(usize::MAX);
+        if addr_usize < self.min_slab_addr || addr_usize >= self.max_slab_end {
+            return None;
+        }
+        let slab_base = addr_usize & SLAB_ALIGN_MASK;
+        if !self.slab_bases.contains(&slab_base) {
+            return None;
+        }
+        let slab_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(slab_base);
+        // SAFETY: `slab_base` is a registered live `32 KiB` slab initialized via `SlabHeader::init_in_region`.
+        let slot_idx = unsafe { (*slab_ptr).resolve_live_slot(addr_usize) }?;
+        Some((slab_ptr, slot_idx))
+    }
+
+    /// Returns a mutable reference to the shared partial-slab list for `class` without indexing.
+    ///
+    /// # Arguments
+    /// * `class` - Validated [`PoolSizeClass`].
+    ///
+    /// # Returns
+    /// Mutable reference to `self.partial_slabs[class.index()]`.
+    fn partial_list_mut(&mut self, class: PoolSizeClass) -> &mut Vec<usize> {
+        let idx = class.index();
+        let [first, rest @ ..] = &mut self.partial_slabs;
+        if idx == 0 {
+            first
+        } else {
+            rest.get_mut(idx.saturating_sub(1)).unwrap_or(first)
+        }
+    }
+
     /// Checks whether `val` is a currently live managed block in this [`MajorHeap`].
     ///
     /// # Arguments
     /// * `val` - Candidate [`RuntimeValue`].
     ///
     /// # Returns
-    /// `true` if `val` is registered in `self.blocks`.
+    /// `true` if `val` is a live `BiBOP` slab slot or [`LargeBlockList`] entry.
     #[must_use]
     pub fn contains_block(&self, val: RuntimeValue) -> bool {
-        val.is_block() && self.blocks.contains_key(&val.raw())
+        val.is_block() && self.has_block_raw(val.raw())
     }
 
     /// Checks whether raw 64-bit word `addr` is a registered live major-heap block address.
@@ -330,26 +382,257 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// * `addr` - Candidate 64-bit word read from a machine stack frame.
     ///
     /// # Returns
-    /// `true` if `addr` is registered in `self.blocks`.
+    /// `true` if `addr` is a live `BiBOP` slab slot or [`LargeBlockList`] entry.
     #[must_use]
     pub fn has_block_raw(&self, addr: u64) -> bool {
-        self.blocks.contains_key(&addr)
+        self.lookup_slab_slot(addr).is_some() || self.large_blocks.entries.contains_key(&addr)
     }
 
-    /// Returns a snapshot of all currently live managed block addresses in `self.blocks`.
+    /// Returns a snapshot of all currently live managed block addresses across slabs and large blocks.
     ///
     /// # Returns
     /// Vector of raw 64-bit `RuntimeValue` block addresses.
     #[must_use]
     pub fn live_block_addresses(&self) -> Vec<u64> {
-        self.blocks.keys().copied().collect()
+        let mut out = Vec::with_capacity(self.stats.live_blocks);
+        for &slab_base in &self.slab_bases {
+            let slab_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(slab_base);
+            for w_idx in 0..SLAB_BITMAP_WORDS {
+                // SAFETY: `slab_base` is a live initialized `SlabHeader`.
+                let mut occ = unsafe { (*slab_ptr).bitmap.occupied_even_bits(w_idx) };
+                let word_base = u16::try_from(w_idx.saturating_mul(32)).unwrap_or(0);
+                while occ != 0 {
+                    let bit_pos = occ.trailing_zeros();
+                    occ &= occ.wrapping_sub(1);
+                    let slot_idx =
+                        word_base.saturating_add(u16::try_from(bit_pos >> 1).unwrap_or(0));
+                    // SAFETY: `slot_idx < capacity_slots` inside `slab_ptr`.
+                    let f0_ptr = unsafe { (*slab_ptr).slot_header_ptr(slot_idx).add(1) };
+                    out.push(u64::try_from(f0_ptr.expose_provenance()).unwrap_or(0));
+                }
+            }
+        }
+        out.extend(self.large_blocks.entries.keys().copied());
+        out
+    }
+
+    /// Allocates and registers a fresh `32 KiB`-aligned `BiBOP` slab for `class`.
+    ///
+    /// # Arguments
+    /// * `class` - Target [`PoolSizeClass`].
+    ///
+    /// # Returns
+    /// `32 KiB`-aligned `slab_base` address.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `OsMemoryPort::allocate_arena` fails.
+    fn allocate_fresh_slab(&mut self, class: PoolSizeClass) -> OlangResult<usize> {
+        let region = self
+            .memory
+            .allocate_arena(SLAB_SIZE_BYTES, SLAB_SIZE_BYTES)?;
+        let base_addr = region.word_ptr().expose_provenance();
+        // SAFETY: `region` is a newly allocated `32 KiB` arena aligned to `SLAB_SIZE_BYTES`.
+        let _ = unsafe { SlabHeader::init_in_region(region, class) };
+        self.slab_bases.insert(base_addr);
+        self.min_slab_addr = self.min_slab_addr.min(base_addr);
+        let end_addr = base_addr.saturating_add(SLAB_SIZE_BYTES);
+        self.max_slab_end = self.max_slab_end.max(end_addr);
+        Ok(base_addr)
+    }
+
+    /// Pops or allocates an unclaimed slab with free space for `class`, setting `claimed_flag = 1`
+    /// for exclusive lock-free allocation by a domain's [`DomainMajorSlabCache`], and allocates one
+    /// initial `White` slot from that claimed slab.
+    ///
+    /// # Arguments
+    /// * `class` - Requested [`PoolSizeClass`].
+    /// * `prev_claimed` - Optional exhausted slab previously claimed by the domain.
+    ///
+    /// # Returns
+    /// Pair `(claimed_slab_base, first_slot_header_ptr)`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if allocating a fresh `32 KiB` slab fails.
+    pub fn claim_and_alloc_slot_for_domain(
+        &mut self,
+        class: PoolSizeClass,
+        prev_claimed: Option<usize>,
+    ) -> OlangResult<(usize, *mut u64)> {
+        if let Some(old_base) = prev_claimed {
+            let old_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(old_base);
+            // SAFETY: `old_base` is a registered live `SlabHeader` previously removed from `partial_slabs`.
+            unsafe {
+                (*old_ptr).claimed_flag = 0;
+                if (*old_ptr).has_free_space() {
+                    self.partial_list_mut(class).push(old_base);
+                }
+            }
+        }
+        if let Some(cand) = self.partial_list_mut(class).pop() {
+            let cptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(cand);
+            // SAFETY: `cand` is an unclaimed live `SlabHeader` with free space from `partial_slabs`.
+            let hdr_ptr = unsafe {
+                let p = (*cptr).alloc_slot_nonfull(SlabSlotState::White);
+                (*cptr).claimed_flag = 1;
+                p
+            };
+            return Ok((cand, hdr_ptr));
+        }
+        let fresh_base = self.allocate_fresh_slab(class)?;
+        let fresh_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(fresh_base);
+        // SAFETY: `fresh_base` was just initialized with `capacity_slots >= 30` and is now claimed.
+        let hdr_ptr = unsafe {
+            (*fresh_ptr).claimed_flag = 1;
+            (*fresh_ptr).alloc_first_slot_in_fresh(SlabSlotState::White)
+        };
+        Ok((fresh_base, hdr_ptr))
+    }
+
+    /// Commits any pending lock-free allocation counters from `cache` into `self.stats`.
+    ///
+    /// # Arguments
+    /// * `cache` - Domain-local [`DomainMajorSlabCache`].
+    pub fn flush_domain_cache_stats(&mut self, cache: &mut DomainMajorSlabCache) {
+        let (words, blocks) = cache.take_unflushed_stats();
+        self.record_domain_local_alloc(words, blocks);
+    }
+
+    /// Releases all claimed slabs from `cache` back to the shared per-class partial lists (`claimed_flag = 0`)
+    /// after flushing pending allocation counters.
+    ///
+    /// # Arguments
+    /// * `cache` - Domain-local [`DomainMajorSlabCache`] being flushed or torn down.
+    pub fn release_domain_slabs(&mut self, cache: &mut DomainMajorSlabCache) {
+        self.flush_domain_cache_stats(cache);
+        for base in cache.take_all_claimed_slabs() {
+            let sptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(base);
+            // SAFETY: `base` is a live registered `SlabHeader` previously claimed from `self`.
+            unsafe {
+                (*sptr).claimed_flag = 0;
+                let cls = (*sptr).size_class();
+                if (*sptr).has_free_space() {
+                    self.partial_list_mut(cls).push(base);
+                }
+            }
+        }
+    }
+
+    /// Allocates a major block for Cheney promotion using `cache` (`DomainMajorSlabCache`) when
+    /// `self.phase == MajorGcPhase::Idle` and `1 <= wosize <= MAX_POOL_WOSIZE`, falling back to
+    /// [`Self::alloc_shr`] for atoms (`0`), oversized blocks (`> 128` words), or active `Marking`/`Sweeping`.
+    ///
+    /// # Arguments
+    /// * `cache` - Promoting domain's [`DomainMajorSlabCache`].
+    /// * `wosize` - Block payload word count.
+    /// * `tag` - OCaml [`BlockTag`].
+    /// * `fill_word` - Initial 64-bit payload word.
+    ///
+    /// # Returns
+    /// Newly allocated major-heap [`RuntimeValue`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on arena allocation failure.
+    pub fn alloc_shr_with_domain_cache(
+        &mut self,
+        cache: &mut DomainMajorSlabCache,
+        wosize: Wosize,
+        tag: BlockTag,
+        fill_word: u64,
+    ) -> OlangResult<RuntimeValue> {
+        let words_usize = usize::try_from(wosize.words()).unwrap_or(usize::MAX);
+        if self.phase == MajorGcPhase::Idle
+            && let Some(class) = PoolSizeClass::from_wosize(words_usize)
+        {
+            // SAFETY: `self.phase == MajorGcPhase::Idle` guarantees no concurrent slab sweep.
+            if let Some(fast_val) = unsafe { cache.try_alloc_local_fast(wosize, tag, fill_word)? } {
+                self.flush_domain_cache_stats(cache);
+                return Ok(fast_val);
+            }
+            self.flush_domain_cache_stats(cache);
+            let prev = cache.claimed_slab(class);
+            let (slab_base, hdr_ptr) = self.claim_and_alloc_slot_for_domain(class, prev)?;
+            let _ = cache.install_claimed_slab(class, slab_base);
+            let header = GcHeaderWord::encode(wosize, GcColor::Zero, tag);
+            // SAFETY: `hdr_ptr` points to a fresh disjoint slot in `slab_base`.
+            let val = unsafe { RuntimeValue::init_block_at(hdr_ptr, header, fill_word)? };
+            self.record_domain_local_alloc(wosize.words(), 1);
+            return Ok(val);
+        }
+        self.alloc_shr(wosize, tag, fill_word, None)
+    }
+
+    /// Returns `true` if any scannable blocks allocated directly via [`Self::alloc_shr`] await minor-GC scanning.
+    ///
+    /// # Returns
+    /// `true` when `dirty_direct_shr_blocks` is non-empty.
+    #[must_use]
+    pub const fn has_dirty_direct_shr_blocks(&self) -> bool {
+        !self.dirty_direct_shr_blocks.is_empty()
+    }
+
+    /// Drains the list of scannable blocks allocated directly via [`Self::alloc_shr`] since the last minor/major scan.
+    ///
+    /// # Returns
+    /// Vector of raw 64-bit `RuntimeValue` block addresses.
+    pub fn take_dirty_direct_shr_blocks(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.dirty_direct_shr_blocks)
+    }
+
+    /// Commits batched allocation statistics from lock-free [`DomainMajorSlabCache`] promotions.
+    ///
+    /// # Arguments
+    /// * `allocated_words` - Sum of payload words allocated directly in domain-claimed slabs.
+    /// * `allocated_blocks` - Number of blocks allocated directly in domain-claimed slabs.
+    pub fn record_domain_local_alloc(&mut self, allocated_words: u64, allocated_blocks: usize) {
+        self.stats.major_allocated_words = self
+            .stats
+            .major_allocated_words
+            .saturating_add(allocated_words);
+        self.stats.live_blocks = self.stats.live_blocks.saturating_add(allocated_blocks);
+        let words_usize = usize::try_from(allocated_words).unwrap_or(usize::MAX);
+        self.stats.live_words = self.stats.live_words.saturating_add(words_usize);
+    }
+
+    /// Allocates a slot from an unclaimed shared `partial_slabs` entry for `class` (allocating a
+    /// fresh `32 KiB` slab if needed).
+    ///
+    /// # Arguments
+    /// * `class` - Target [`PoolSizeClass`].
+    /// * `born_slot` - Initial [`SlabSlotState`] (`White` or `Black`).
+    ///
+    /// # Returns
+    /// Pointer to the allocated slot's OCaml header word.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if slab arena allocation fails.
+    fn alloc_shared_slab_slot(
+        &mut self,
+        class: PoolSizeClass,
+        born_slot: SlabSlotState,
+    ) -> OlangResult<*mut u64> {
+        if let Some(&slab_base) = self.partial_list_mut(class).last() {
+            let slab_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(slab_base);
+            // SAFETY: `slab_base` is an unclaimed live `SlabHeader` with free space in `partial_slabs`.
+            let hdr_ptr = unsafe { (*slab_ptr).alloc_slot_nonfull(born_slot) };
+            if unsafe { !(*slab_ptr).has_free_space() } {
+                let _ = self.partial_list_mut(class).pop();
+            }
+            return Ok(hdr_ptr);
+        }
+
+        let fresh_base = self.allocate_fresh_slab(class)?;
+        self.partial_list_mut(class).push(fresh_base);
+        let fresh_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(fresh_base);
+        // SAFETY: `fresh_base` was just initialized with `capacity_slots >= 30`.
+        Ok(unsafe { (*fresh_ptr).alloc_first_slot_in_fresh(born_slot) })
     }
 
     /// Allocates a non-moving major heap block with `wosize` words and `tag`.
     ///
     /// Zero-sized requests (`wosize == 0`) return the preallocated static [`RuntimeValue::atom`].
-    /// Blocks Allocated while `phase == MajorGcPhase::Marking` are born `Black` (`GcColor::Two`)
-    /// to satisfy the tri-color allocation invariant!
+    /// Small/medium blocks (`1..=128` words) allocate in `32 KiB` `BiBOP` slabs with 2-bit inline
+    /// bitmaps; oversized blocks (`> 128` words) allocate in [`LargeBlockList`].
+    /// Blocks allocated while `phase == MajorGcPhase::Marking` are born `Black` (`GcColor::Two`).
     ///
     /// # Arguments
     /// * `wosize` - Validated payload word count.
@@ -373,59 +656,41 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             return Ok(RuntimeValue::atom(tag));
         }
         let words_usize = usize::try_from(wosize.words()).unwrap_or(usize::MAX);
-
-        let (born_mark, born_hdr_color) = if self.phase == MajorGcPhase::Marking {
-            (MarkColor::Black, GcColor::Two)
+        let (born_mark, born_slot, born_hdr_color) = if self.phase == MajorGcPhase::Marking {
+            (MarkColor::Black, SlabSlotState::Black, GcColor::Two)
         } else {
-            (MarkColor::White, GcColor::Zero)
+            (MarkColor::White, SlabSlotState::White, GcColor::Zero)
         };
         let header = GcHeaderWord::encode(wosize, born_hdr_color, tag);
 
-        let (header_ptr, storage) = if words_usize <= MAX_POOL_WOSIZE {
-            let pool = self.pools.entry(words_usize).or_default();
-            let hdr_ptr = if let Some(cached) = pool.free_headers.pop() {
-                cached
-            } else {
-                let stride_words = words_usize.saturating_add(1);
-                let chunk_words = stride_words.saturating_mul(SLOTS_PER_POOL_CHUNK);
-                let chunk_bytes = chunk_words.saturating_mul(8);
-                let chunk = self.memory.allocate_arena(chunk_bytes, 16)?;
-                let base_words = chunk.word_ptr();
-                let mut slot_i = SLOTS_PER_POOL_CHUNK;
-                while slot_i > 1 {
-                    slot_i = slot_i.saturating_sub(1);
-                    let word_ofs = slot_i.saturating_mul(stride_words);
-                    // SAFETY: `word_ofs + stride_words <= chunk_words` inside newly mapped `chunk`.
-                    let slot_hdr = unsafe { base_words.add(word_ofs) };
-                    pool.free_headers.push(slot_hdr);
-                }
-                pool.chunks.push(chunk);
-                base_words
-            };
-            (
-                hdr_ptr,
-                MajorStorageKind::PoolSlot {
-                    class_wosize: words_usize,
-                    header_ptr: hdr_ptr,
-                },
-            )
+        let val = if let Some(class) = PoolSizeClass::from_wosize(words_usize) {
+            let header_ptr = self.alloc_shared_slab_slot(class, born_slot)?;
+            // SAFETY: `header_ptr` points to a fresh disjoint slab slot of `>= words_usize + 1` words.
+            let v = unsafe { RuntimeValue::init_block_at(header_ptr, header, fill_word)? };
+            if let Some(fin_fn) = custom_finalize {
+                self.custom_finalizers.insert(v.raw(), fin_fn);
+            }
+            v
         } else {
             let total_bytes = words_usize.saturating_add(1).saturating_mul(8);
             let region = self.memory.allocate_arena(total_bytes, 16)?;
-            (region.word_ptr(), MajorStorageKind::LargeArena { region })
+            // SAFETY: `region.word_ptr()` holds `words_usize + 1` freshly mapped 64-bit words.
+            let v = unsafe { RuntimeValue::init_block_at(region.word_ptr(), header, fill_word)? };
+            self.large_blocks.entries.insert(
+                v.raw(),
+                LargeBlockEntry {
+                    color: born_mark,
+                    wosize_words: words_usize,
+                    region,
+                    custom_finalize,
+                },
+            );
+            v
         };
 
-        // SAFETY: `header_ptr` points to a fresh disjoint allocation of `words_usize + 1` words.
-        let val = unsafe { RuntimeValue::init_block_at(header_ptr, header, fill_word)? };
-        self.blocks.insert(
-            val.raw(),
-            MajorBlockMeta {
-                color: born_mark,
-                wosize_words: words_usize,
-                storage,
-                custom_finalize,
-            },
-        );
+        if DecodedHeader::from_raw(header.raw()).is_scannable() {
+            self.dirty_direct_shr_blocks.push(val.raw());
+        }
         self.stats.major_allocated_words = self
             .stats
             .major_allocated_words
@@ -1105,6 +1370,29 @@ impl<M: OsMemoryPort> MajorHeap<M> {
 
     /// Shades `val` from `White` to `Gray` (handling `Infix_tag` interior pointers by shading the enclosing `Closure_tag`).
     ///
+    /// Checks whether a known managed raw block address `addr` is marked live (`Gray` or `Black`).
+    ///
+    /// # Arguments
+    /// * `addr` - Raw 64-bit `field0` block address.
+    ///
+    /// # Returns
+    /// `true` if `addr` is marked `Gray` or `Black` in its `BiBOP` slab bitmap or [`LargeBlockList`].
+    #[must_use]
+    fn is_raw_block_marked_live(&self, addr: u64) -> bool {
+        if let Some((slab_ptr, slot_idx)) = self.lookup_slab_slot(addr) {
+            // SAFETY: `slab_ptr` is a live registered `SlabHeader`.
+            unsafe { (*slab_ptr).bitmap.get(slot_idx) != SlabSlotState::White }
+        } else {
+            self.large_blocks
+                .entries
+                .get(&addr)
+                .is_some_and(|e| e.color != MarkColor::White)
+        }
+    }
+
+    /// Shades `val` from `White` to `Gray` via $O(1)$ bit-indexed `BiBOP` slab lookup (`addr & SLAB_ALIGN_MASK`)
+    /// or [`LargeBlockList`] fallback (resolving `Infix_tag` interior pointers first).
+    ///
     /// # Arguments
     /// * `val` - Candidate [`RuntimeValue`].
     ///
@@ -1117,8 +1405,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         if !val.is_block() {
             return Ok(());
         }
-        // Resolve `Infix_tag (249)` to its enclosing `Closure_tag (247)` block if needed.
-        let base_block = if self.blocks.contains_key(&val.raw()) {
+        let base_block = if self.has_block_raw(val.raw()) {
             val
         } else {
             // SAFETY: Caller guarantees `val` is a live block or static atom.
@@ -1131,13 +1418,22 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             }
         };
 
-        let should_gray = self.blocks.get_mut(&base_block.raw()).is_some_and(|meta| {
-            let was_white = meta.color == MarkColor::White;
-            if was_white {
-                meta.color = MarkColor::Gray;
-            }
-            was_white
-        });
+        let should_gray =
+            if let Some((slab_ptr, slot_idx)) = self.lookup_slab_slot(base_block.raw()) {
+                // SAFETY: `slab_ptr` is a live registered `SlabHeader` under `&mut MajorHeap`.
+                unsafe { (*slab_ptr).bitmap.shade_white_to_gray(slot_idx) }
+            } else {
+                self.large_blocks
+                    .entries
+                    .get_mut(&base_block.raw())
+                    .is_some_and(|meta| {
+                        let was_white = meta.color == MarkColor::White;
+                        if was_white {
+                            meta.color = MarkColor::Gray;
+                        }
+                        was_white
+                    })
+            };
         if should_gray {
             // SAFETY: `base_block` is a live managed major block.
             let hdr = unsafe { base_block.read_header()? };
@@ -1168,9 +1464,17 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             let Some(blk) = self.gray_stack.pop() else {
                 break;
             };
-            self.blocks.entry(blk.raw()).and_modify(|meta| {
-                meta.color = MarkColor::Black;
-            });
+            if let Some((slab_ptr, slot_idx)) = self.lookup_slab_slot(blk.raw()) {
+                // SAFETY: `slab_ptr` is a live registered `SlabHeader`.
+                unsafe { (*slab_ptr).bitmap.set(slot_idx, SlabSlotState::Black) };
+            } else {
+                self.large_blocks
+                    .entries
+                    .entry(blk.raw())
+                    .and_modify(|meta| {
+                        meta.color = MarkColor::Black;
+                    });
+            }
             // SAFETY: `blk` is a live managed major block popped from `gray_stack`.
             let hdr: DecodedHeader = unsafe { blk.read_header()? };
             // SAFETY: Write `GcColor::Two` (`Black`) into `blk`'s header word.
@@ -1179,9 +1483,6 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             if hdr.is_scannable() {
                 let ptr = blk.as_block_ptr()?;
                 let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
-                // For `Closure_tag (247)`, word 0 is an untraced code pointer and word 1 is an
-                // immediate closure-info word encoding `env_start_word`; trace from `env_start`
-                // while handling `Infix_tag` headers embedded inside mutually recursive closures!
                 let mut idx = usize::from(hdr.tag == BlockTag::Closure);
                 while idx < len {
                     // SAFETY: `idx < len` inside `blk`.
@@ -1190,8 +1491,6 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                     let raw_word = unsafe { slot_ptr.read() };
                     let decoded_hdr = DecodedHeader::from_raw(raw_word);
                     if hdr.tag == BlockTag::Closure && decoded_hdr.tag == BlockTag::Infix {
-                        // Skip embedded `[Infix_header, code_ptr]` pair (`2` words); the next word
-                        // is an immediate closure-info word or environment value!
                         idx = idx.saturating_add(2);
                         continue;
                     }
@@ -1227,7 +1526,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         if resolved.is_immediate() {
             return Ok(true);
         }
-        let target = if self.blocks.contains_key(&resolved.raw()) {
+        let target = if self.has_block_raw(resolved.raw()) {
             resolved
         } else {
             // SAFETY: `resolved` is a live block or static atom.
@@ -1236,14 +1535,10 @@ impl<M: OsMemoryPort> MajorHeap<M> {
                 // SAFETY: `resolved` is a valid `Infix_tag`.
                 unsafe { resolved.resolve_enclosing_closure()? }
             } else {
-                // Static `Atom` or external block is permanently live.
                 return Ok(true);
             }
         };
-        Ok(self
-            .blocks
-            .get(&target.raw())
-            .is_some_and(|meta| meta.color != MarkColor::White))
+        Ok(self.is_raw_block_marked_live(target.raw()))
     }
 
     /// Runs the **chained `Ephemeron` (`K1`/`K2`/`Kn`) fixed-point liveness loop** until convergence.
@@ -1456,94 +1751,213 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             .lazy_states
             .keys()
             .copied()
-            .filter(|addr| {
-                self.blocks
-                    .get(addr)
-                    .is_none_or(|meta| meta.color == MarkColor::White)
-            })
+            .filter(|&addr| !self.is_raw_block_marked_live(addr))
             .collect();
         for addr in dead_lazy {
             self.lazy_states.remove(&addr);
         }
 
-        self.sweep_queue = self
-            .blocks
+        self.sweep_slabs = self.slab_bases.iter().copied().collect();
+        self.sweep_slab_idx = 0;
+        self.sweep_word_idx = 0;
+        self.sweep_word_occ = 0;
+        self.sweep_large_entries = self
+            .large_blocks
+            .entries
             .iter()
-            .map(|(&addr, &meta)| (addr, meta))
+            .map(|(&addr, &entry)| (addr, entry))
             .collect();
         self.stats.last_swept_blocks = 0;
         self.phase = MajorGcPhase::Sweeping;
         Ok(())
     }
 
-    /// Sweeps up to `max_blocks` entries from `sweep_queue`.
+    /// Finalizes a fully swept `32 KiB` slab: unmaps it via `OsMemoryPort::release_arena` if completely
+    /// empty and unclaimed (`live_slots == 0 && claimed_flag == 0`), or enqueues it onto `partial_slabs`.
     ///
-    /// Unmarked (`White`) blocks invoke optional `Custom_tag` C finalizers and return their storage
-    /// to the size-class pool free list or `OsMemoryPort::release_arena`; surviving (`Black`) blocks
-    /// reset their mark color to `White` (`GcColor::Zero`) for the next cycle.
+    /// # Arguments
+    /// * `slab_base` - `32 KiB`-aligned slab base address.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `release_arena` fails when unmapping an empty slab.
+    ///
+    /// # Safety
+    /// Caller must ensure `slab_base` has just finished bitmap sweeping at an STW safepoint.
+    unsafe fn finalize_swept_slab(&mut self, slab_base: usize) -> OlangResult<()> {
+        let slab_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(slab_base);
+        // SAFETY: `slab_base` is a live registered `SlabHeader` from `sweep_slabs`.
+        let (live_slots, claimed, cls, has_space) = unsafe {
+            (
+                (*slab_ptr).live_slots,
+                (*slab_ptr).claimed_flag,
+                (*slab_ptr).size_class(),
+                (*slab_ptr).has_free_space(),
+            )
+        };
+        if live_slots == 0 && claimed == 0 {
+            self.partial_list_mut(cls).retain(|&b| b != slab_base);
+            let _ = self.slab_bases.remove(&slab_base);
+            // SAFETY: `live_slots == 0 && claimed == 0` guarantees zero live references into `backing_region`.
+            let region = unsafe { (*slab_ptr).backing_region };
+            unsafe { self.memory.release_arena(region)? };
+        } else if has_space && claimed == 0 {
+            let plist = self.partial_list_mut(cls);
+            if !plist.contains(&slab_base) {
+                plist.push(slab_base);
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweeps one occupied `BiBOP` slab slot (`White` -> recycle & custom finalize; survivor -> `White`).
+    ///
+    /// # Arguments
+    /// * `slab_ptr` - Enclosing `*mut SlabHeader`.
+    /// * `slot_idx` - Occupied slot index (`0..capacity_slots`).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if resetting a surviving block header fails.
+    ///
+    /// # Safety
+    /// `slab_ptr` must be valid and `slot_idx` must be an occupied (`!= Free`) slot.
+    unsafe fn sweep_single_slab_slot(
+        &mut self,
+        slab_ptr: *mut SlabHeader,
+        slot_idx: u16,
+    ) -> OlangResult<()> {
+        // SAFETY: `slab_ptr` is valid under `&mut MajorHeap`.
+        let state = unsafe { (*slab_ptr).bitmap.get(slot_idx) };
+        if state == SlabSlotState::White {
+            // SAFETY: Recycling dead `White` slot into intrusive slab freelist.
+            let (addr, exact_words) = unsafe { (*slab_ptr).recycle_swept_slot(slot_idx) };
+            self.stats.live_blocks = self.stats.live_blocks.saturating_sub(1);
+            self.stats.live_words = self.stats.live_words.saturating_sub(exact_words);
+            self.stats.last_swept_blocks = self.stats.last_swept_blocks.saturating_add(1);
+            if let Some(fin_fn) = self.custom_finalizers.remove(&addr) {
+                let c_val = isize::try_from(addr).unwrap_or(0);
+                // SAFETY: `c_val` is the valid `Custom_tag` block `value` right before reclamation.
+                unsafe { fin_fn(c_val) };
+            }
+        } else {
+            // SAFETY: Resetting surviving (`Black` / `Gray`) slot to `White` (`GcColor::Zero`) for next cycle.
+            unsafe {
+                (*slab_ptr).bitmap.set(slot_idx, SlabSlotState::White);
+                let f0_ptr = (*slab_ptr).slot_header_ptr(slot_idx).add(1);
+                let blk = RuntimeValue::from_block_ptr(f0_ptr)?;
+                let hdr = blk.read_header()?;
+                blk.write_raw_header(hdr.with_color_raw(GcColor::Zero))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sweeps one oversized (`> 128`-word) block `(addr, entry)` from [`LargeBlockList`].
+    ///
+    /// # Arguments
+    /// * `addr` - Oversized block `field0` address.
+    /// * `entry` - Snapshot [`LargeBlockEntry`] metadata at the end of marking.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `OsMemoryPort::release_arena` fails.
+    ///
+    /// # Safety
+    /// Caller must be at an STW safepoint with no live references to `White` blocks.
+    unsafe fn sweep_single_large_block(
+        &mut self,
+        addr: u64,
+        entry: LargeBlockEntry,
+    ) -> OlangResult<()> {
+        if entry.color == MarkColor::White {
+            self.large_blocks.entries.remove(&addr);
+            self.stats.live_blocks = self.stats.live_blocks.saturating_sub(1);
+            self.stats.live_words = self.stats.live_words.saturating_sub(entry.wosize_words);
+            self.stats.last_swept_blocks = self.stats.last_swept_blocks.saturating_add(1);
+            if let Some(fin_fn) = entry.custom_finalize {
+                let c_val = isize::try_from(addr).unwrap_or(0);
+                // SAFETY: Invoking C finalizer prior to `release_arena`.
+                unsafe { fin_fn(c_val) };
+            }
+            // SAFETY: `addr` was unmarked and removed from `self.large_blocks`.
+            unsafe { self.memory.release_arena(entry.region)? };
+        } else {
+            self.large_blocks.entries.entry(addr).and_modify(|e| {
+                e.color = MarkColor::White;
+            });
+            let blk = RuntimeValue::from_raw(addr);
+            // SAFETY: `blk` is a surviving live large block.
+            let hdr = unsafe { blk.read_header()? };
+            // SAFETY: Reset surviving header color to `GcColor::Zero`.
+            unsafe { blk.write_raw_header(hdr.with_color_raw(GcColor::Zero))? };
+        }
+        Ok(())
+    }
+
+    /// Sweeps up to `max_blocks` occupied slab slots (via word-parallel `u64::trailing_zeros`)
+    /// and [`LargeBlockList`] entries, unmapping completely empty slabs automatically.
     ///
     /// # Arguments
     /// * `max_blocks` - Maximum blocks to inspect (`usize::MAX` to finish sweeping).
     ///
     /// # Returns
-    /// Number of blocks inspected during this sweep step.
+    /// Number of occupied blocks inspected during this sweep step.
     ///
     /// # Errors
-    /// Returns [`OlangError::RuntimeFault`] if releasing a large-block arena fails.
+    /// Returns [`OlangError::RuntimeFault`] if releasing an empty slab or large-block arena fails.
     ///
     /// # Safety
     /// Swept `White` blocks must have no remaining live mutator references.
     unsafe fn advance_sweeping(&mut self, max_blocks: usize) -> OlangResult<usize> {
         let mut inspected = 0_usize;
         while inspected < max_blocks {
-            let Some((addr, meta)) = self.sweep_queue.pop_front() else {
-                self.phase = MajorGcPhase::Idle;
-                self.stats.major_collections = self.stats.major_collections.saturating_add(1);
+            if let Some(&slab_base) = self.sweep_slabs.get(self.sweep_slab_idx) {
+                let slab_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(slab_base);
+                while self.sweep_word_occ == 0 && self.sweep_word_idx < SLAB_BITMAP_WORDS {
+                    let w_idx = self.sweep_word_idx;
+                    self.sweep_word_idx = self.sweep_word_idx.saturating_add(1);
+                    // SAFETY: `slab_base` is live throughout its sweep step.
+                    let occ = unsafe { (*slab_ptr).bitmap.occupied_even_bits(w_idx) };
+                    if occ != 0 {
+                        self.sweep_word_occ = occ;
+                    }
+                }
+                if self.sweep_word_occ == 0 {
+                    // SAFETY: All 64 bitmap words of `slab_base` have been swept.
+                    unsafe { self.finalize_swept_slab(slab_base)? };
+                    self.sweep_slab_idx = self.sweep_slab_idx.saturating_add(1);
+                    self.sweep_word_idx = 0;
+                    continue;
+                }
+                let bit_pos = self.sweep_word_occ.trailing_zeros();
+                self.sweep_word_occ &= self.sweep_word_occ.wrapping_sub(1);
+                let word_base =
+                    u16::try_from(self.sweep_word_idx.saturating_sub(1).saturating_mul(32))
+                        .unwrap_or(0);
+                let slot_idx = word_base.saturating_add(u16::try_from(bit_pos >> 1).unwrap_or(0));
+                inspected = inspected.saturating_add(1);
+                // SAFETY: `slot_idx` is an occupied slot in `slab_ptr`.
+                unsafe { self.sweep_single_slab_slot(slab_ptr, slot_idx)? };
+                continue;
+            }
+
+            let Some((large_addr, large_entry)) = self.sweep_large_entries.pop_front() else {
                 break;
             };
             inspected = inspected.saturating_add(1);
-
-            if meta.color == MarkColor::White {
-                self.blocks.remove(&addr);
-                self.stats.live_blocks = self.stats.live_blocks.saturating_sub(1);
-                self.stats.live_words = self.stats.live_words.saturating_sub(meta.wosize_words);
-                self.stats.last_swept_blocks = self.stats.last_swept_blocks.saturating_add(1);
-
-                if let Some(fin_fn) = meta.custom_finalize {
-                    let c_val = isize::try_from(addr).unwrap_or(0);
-                    // SAFETY: `c_val` is the valid `Custom_tag` block `value` right before reclamation.
-                    unsafe { fin_fn(c_val) };
-                }
-
-                match meta.storage {
-                    MajorStorageKind::PoolSlot {
-                        class_wosize,
-                        header_ptr,
-                    } => {
-                        self.pools
-                            .entry(class_wosize)
-                            .or_default()
-                            .free_headers
-                            .push(header_ptr);
-                    }
-                    MajorStorageKind::LargeArena { region } => {
-                        // SAFETY: `addr` was unmarked and removed from `self.blocks`.
-                        unsafe { self.memory.release_arena(region)? };
-                    }
-                }
-            } else {
-                self.blocks.entry(addr).and_modify(|slot_mut| {
-                    slot_mut.color = MarkColor::White;
-                });
-                let blk = RuntimeValue::from_raw(addr);
-                // SAFETY: `blk` is a surviving live major block.
-                let hdr = unsafe { blk.read_header()? };
-                // SAFETY: Reset surviving block header color to `GcColor::Zero` for next cycle.
-                unsafe { blk.write_raw_header(hdr.with_color_raw(GcColor::Zero))? };
-            }
+            // SAFETY: Sweeping oversized block at STW safepoint.
+            unsafe { self.sweep_single_large_block(large_addr, large_entry)? };
         }
-        if self.sweep_queue.is_empty() && self.phase == MajorGcPhase::Sweeping {
+
+        if self.sweep_slab_idx >= self.sweep_slabs.len() && self.sweep_large_entries.is_empty() {
+            self.sweep_slabs.clear();
+            if let (Some(&lo), Some(&hi)) = (self.slab_bases.first(), self.slab_bases.last()) {
+                self.min_slab_addr = lo;
+                self.max_slab_end = hi.saturating_add(SLAB_SIZE_BYTES);
+            } else {
+                self.min_slab_addr = usize::MAX;
+                self.max_slab_end = 0;
+            }
             self.phase = MajorGcPhase::Idle;
+            self.live_words_after_last_major = self.stats.live_words;
             self.stats.major_collections = self.stats.major_collections.saturating_add(1);
         }
         Ok(inspected)
@@ -1695,31 +2109,79 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             self.finish_marking_into_sweeping()?;
             let _ = self.advance_sweeping(usize::MAX)?;
         }
+        self.dirty_direct_shr_blocks.clear();
         Ok(self.stats)
+    }
+
+    /// Runs a complete synchronous major collection walking native/fiber `stack_ranges` via
+    /// [`FrametableRegistry`] return PCs alongside `CAMLparam*` [`CamlRootsBlock`] frames (`local_roots`).
+    ///
+    /// # Arguments
+    /// * `frametables` - [`FrametableRegistry`] indexing `.llvm_stackmaps` return PCs.
+    /// * `stack_ranges` - `(low_sp, stack_top)` native and active/suspended fiber stack intervals.
+    /// * `arch` - Target [`StackMapArch`].
+    /// * `local_roots` - Head of the domain's `<caml/memory.h>` `CAMLparam*` [`CamlRootsBlock`] chain.
+    /// * `extra_roots` - Additional explicit `*mut u64` roots (globals, DLS, fiber handler closures).
+    ///
+    /// # Returns
+    /// Updated [`MajorGcStats`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on corrupted `CamlRootsBlock` frames or heap invariant failure.
+    ///
+    /// # Safety
+    /// Caller must ensure all mutators are paused at an STW safepoint and `stack_ranges`, `local_roots`,
+    /// and `extra_roots` reference valid live stack/heap memory.
+    pub unsafe fn collect_full_major_with_stackmaps(
+        &mut self,
+        frametables: &FrametableRegistry,
+        stack_ranges: &[(usize, usize)],
+        arch: StackMapArch,
+        local_roots: *mut CamlRootsBlock,
+        extra_roots: &[*mut u64],
+    ) -> OlangResult<MajorGcStats> {
+        let mut combined_roots = Vec::with_capacity(extra_roots.len().saturating_add(32));
+        combined_roots.extend_from_slice(extra_roots);
+        // SAFETY: Caller guarantees `local_roots` is null or a valid `CamlRootsBlock` chain.
+        unsafe { collect_c_local_roots(local_roots, &mut combined_roots)? };
+        let mut unused_derived = Vec::new();
+        // SAFETY: Caller guarantees `stack_ranges` belong to pinned native/fiber stacks.
+        unsafe {
+            frametables.walk_native_stack_ranges(
+                stack_ranges,
+                arch,
+                &mut combined_roots,
+                &mut unused_derived,
+            );
+        }
+        // SAFETY: `combined_roots` contains only validated `*mut u64` slots.
+        unsafe { self.collect_full_major(&combined_roots) }
     }
 }
 
 impl<M: OsMemoryPort> Drop for MajorHeap<M> {
     fn drop(&mut self) {
         let large_regions: Vec<ArenaRegion> = self
-            .blocks
+            .large_blocks
+            .entries
             .values()
-            .filter_map(|meta| match meta.storage {
-                MajorStorageKind::LargeArena { region } => Some(region),
-                MajorStorageKind::PoolSlot { .. } => None,
-            })
+            .map(|e| e.region)
             .collect();
-        self.blocks.clear();
+        self.large_blocks.entries.clear();
         for region in large_regions {
             // SAFETY: `MajorHeap` is dropping with exclusive `&mut self`.
             let _ = unsafe { self.memory.release_arena(region) };
         }
-        for pool in self.pools.values_mut() {
-            pool.free_headers.clear();
-            for chunk in pool.chunks.drain(..) {
-                // SAFETY: All pool slots belong to `MajorHeap` which is now dropping.
-                let _ = unsafe { self.memory.release_arena(chunk) };
-            }
+        for plist in &mut self.partial_slabs {
+            plist.clear();
+        }
+        let slab_bases: Vec<usize> = self.slab_bases.iter().copied().collect();
+        self.slab_bases.clear();
+        for base in slab_bases {
+            let sptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(base);
+            // SAFETY: All `32 KiB` BiBOP slabs belong exclusively to `MajorHeap` which is dropping.
+            let region = unsafe { (*sptr).backing_region };
+            let _ = unsafe { self.memory.release_arena(region) };
         }
     }
 }

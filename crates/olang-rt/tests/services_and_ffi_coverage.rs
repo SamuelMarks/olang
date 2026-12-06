@@ -18,17 +18,18 @@ use olang_rt::ffi::bigarray::{
     element_byte_width,
 };
 use olang_rt::ffi::runtime_ops::{
-    caml_compare, caml_equal, caml_greaterequal, caml_greaterthan, caml_hash,
+    InlineArgBuffer, caml_compare, caml_equal, caml_greaterequal, caml_greaterthan, caml_hash,
     caml_input_value_from_bytes, caml_input_value_from_string, caml_lessequal, caml_lessthan,
     caml_marshal_data_size, caml_notequal, caml_output_value_to_buffer, caml_output_value_to_bytes,
     caml_output_value_to_string, caml_runtime_events_advance_cursor,
     caml_runtime_events_create_cursor, caml_runtime_events_free_cursor, caml_runtime_events_pause,
     caml_runtime_events_resume, caml_runtime_events_snapshot_rings, caml_runtime_events_start,
     caml_runtime_events_user_write, olang_rt_alloc_double_array, olang_rt_alloc_shr,
-    olang_rt_alloc_stack, olang_rt_apply_n, olang_rt_apply1, olang_rt_c_call_gc, olang_rt_call_gc,
-    olang_rt_discontinue, olang_rt_domain_join, olang_rt_domain_spawn, olang_rt_lookup_method,
-    olang_rt_perform, olang_rt_pop_exn_trap, olang_rt_push_exn_trap, olang_rt_raise,
-    olang_rt_reperform, olang_rt_resume, olang_rt_runstack,
+    olang_rt_alloc_stack, olang_rt_apply_n, olang_rt_apply1, olang_rt_apply2, olang_rt_apply3,
+    olang_rt_apply4, olang_rt_c_call_gc, olang_rt_call_gc, olang_rt_discontinue,
+    olang_rt_domain_join, olang_rt_domain_spawn, olang_rt_lookup_method,
+    olang_rt_note_inline_method_cache, olang_rt_perform, olang_rt_pop_exn_trap,
+    olang_rt_push_exn_trap, olang_rt_raise, olang_rt_reperform, olang_rt_resume, olang_rt_runstack,
 };
 use olang_rt::ffi::{
     EXCEPTION_RESULT_TAG, caml_acquire_runtime_system, caml_alloc, caml_alloc_custom,
@@ -1361,8 +1362,8 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
         let _ = caml_alloc(0, 0);
         let _ = caml_alloc(300, 0);
         let _ = caml_alloc_some(g_root);
-        for _ in 0..1200 {
-            let _ = caml_alloc(32, 0);
+        for _ in 0..1100 {
+            let _ = caml_alloc(256, 0);
         }
         promote_current_domain_minor()?;
         caml_remove_global_root(&raw mut g_root);
@@ -2458,4 +2459,271 @@ fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
         let _ = ptr::null::<c_char>();
     }
     Ok(())
+}
+
+/// Static 2-word `{ last_vtable, cached_closure }` slot exercising `olang_rt_note_inline_method_cache`.
+static TEST_IC_SLOT: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0xDEAD_BEEF),
+    std::sync::atomic::AtomicU64::new(0xCAFE_BABE),
+];
+
+/// Exercises [`InlineArgBuffer`] inline/overflow paths, `try_fast_apply1` across `0..=3` captures,
+/// and `olang_rt_apply2` / `olang_rt_apply3` / `olang_rt_apply4`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any closure fast-path or buffer invariant fails.
+#[test]
+fn inline_arg_buffer_and_fast_apply_arities_cover_all_branches() -> OlangResult<()> {
+    let small = InlineArgBuffer::<4>::from_i64_slice(&[10, 20, 30]);
+    let mut big = InlineArgBuffer::<4>::from_i64_slice(&[1, 2, 3, 4, 5]);
+    let env_src = [100_u64, 200_u64, 300_u64];
+    // SAFETY: `env_src` has 3 readable `u64` words.
+    let mut env_inl =
+        unsafe { InlineArgBuffer::<6>::from_env_and_args(env_src.as_ptr(), 3, &[400]) };
+    // SAFETY: `env_src` has 3 readable `u64` words; total `3 + 3 = 6 > 4` exercises `OverflowHeap`.
+    let env_ovf =
+        unsafe { InlineArgBuffer::<4>::from_env_and_args(env_src.as_ptr(), 3, &[4, 5, 6]) };
+    ensure(
+        small.as_slice() == [10, 20, 30]
+            && big.as_mut_slice().len() == 5
+            && env_inl.as_mut_slice() == [100, 200, 300, 400]
+            && env_ovf.as_slice() == [100, 200, 300, 4, 5, 6]
+            && !format!("{small:?}{big:?}").is_empty(),
+        "InlineArgBuffer inline and overflow variants",
+    )?;
+
+    // SAFETY: Exercising `olang_rt_apply1..4` across 0, 1, 2, 3, and 4 captures.
+    unsafe {
+        let ds = caml_domain_state_ptr();
+        let u1 = RuntimeValue::from_i64_wrapping(2);
+        let fp2: extern "C" fn(*mut CamlDomainState, i64, i64) -> i64 = sample_cl_add2;
+        let fp3: extern "C" fn(*mut CamlDomainState, i64, i64, i64) -> i64 = sample_cl_sum3;
+        let fp4: extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64) -> i64 = sample_cl4;
+        let fp5: extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64, i64) -> i64 = sample_cl5;
+
+        let cl_cap0 = from_c_val(build_test_closure(cl1_addr(sample_cl_inc), 1, &[]))
+            .raw()
+            .cast_signed();
+        let cl_cap1 = from_c_val(build_test_closure(fn_ptr_addr(fp2), 1, &[u1]))
+            .raw()
+            .cast_signed();
+        let cl_cap2 = from_c_val(build_test_closure(fn_ptr_addr(fp3), 1, &[u1, u1]))
+            .raw()
+            .cast_signed();
+        let cl_cap3 = from_c_val(build_test_closure(fn_ptr_addr(fp4), 1, &[u1, u1, u1]))
+            .raw()
+            .cast_signed();
+        let cl_cap4 = from_c_val(build_test_closure(fn_ptr_addr(fp5), 1, &[u1, u1, u1, u1]))
+            .raw()
+            .cast_signed();
+        let cl_ar3 = from_c_val(build_test_closure(fn_ptr_addr(fp3), 3, &[]))
+            .raw()
+            .cast_signed();
+        let cl_ar4 = from_c_val(build_test_closure(fn_ptr_addr(fp4), 4, &[]))
+            .raw()
+            .cast_signed();
+        let cl_ar5 = from_c_val(build_test_closure(fn_ptr_addr(fp5), 5, &[]))
+            .raw()
+            .cast_signed();
+
+        let v3 = RuntimeValue::from_i64_wrapping(3).raw().cast_signed();
+        let r0 = olang_rt_apply1(ds, cl_cap0, v3);
+        let r1 = olang_rt_apply1(ds, cl_cap1, v3);
+        let r2 = olang_rt_apply1(ds, cl_cap2, v3);
+        let r3 = olang_rt_apply1(ds, cl_cap3, v3);
+        let r4 = olang_rt_apply1(ds, cl_cap4, v3);
+        let cl_null_code = from_c_val(build_test_closure(0, 1, &[]))
+            .raw()
+            .cast_signed();
+        expect_caml_unwind("apply1(0)", || olang_rt_apply1(ds, 0, v3))?;
+        expect_caml_unwind("apply1(null_code)", || {
+            olang_rt_apply1(ds, cl_null_code, v3)
+        })?;
+        let p2 = olang_rt_apply2(ds, cl_ar4, v3, v3);
+        let p3 = olang_rt_apply3(ds, cl_ar4, v3, v3, v3);
+        let sat3 = olang_rt_apply3(ds, cl_ar3, v3, v3, v3);
+        let sat4 = olang_rt_apply4(ds, cl_ar4, v3, v3, v3, v3);
+        let p4_of_5 = olang_rt_apply4(ds, cl_ar5, v3, v3, v3, v3);
+        let sat5 = olang_rt_apply1(ds, p4_of_5, v3);
+        let via_p2 = olang_rt_apply2(ds, p2, v3, v3);
+        let via_p3 = olang_rt_apply1(ds, p3, v3);
+        let mut wide20 = [0_i64; 20];
+        wide20.fill(v3);
+        expect_caml_unwind("apply_n(20)", || {
+            olang_rt_apply_n(ds, cl_ar4, 20, wide20.as_ptr())
+        })?;
+        ensure(
+            r0 != 0
+                && r1 != 0
+                && r2 != 0
+                && r3 != 0
+                && r4 != 0
+                && sat3 != 0
+                && sat5 != 0
+                && sat4 == via_p2
+                && sat4 == via_p3,
+            "fast apply1 0..=4 captures and apply2..4",
+        )?;
+
+        TEST_IC_SLOT[0].store(0xDEAD_BEEF, std::sync::atomic::Ordering::Relaxed);
+        TEST_IC_SLOT[1].store(0xCAFE_BABE, std::sync::atomic::Ordering::Relaxed);
+        let slot_ptr = TEST_IC_SLOT.as_ptr().cast_mut().cast::<u64>();
+        olang_rt_note_inline_method_cache(slot_ptr);
+        let _ = caml_alloc_small(1, 0);
+        promote_current_domain_minor()?;
+        ensure(
+            TEST_IC_SLOT[0].load(std::sync::atomic::Ordering::Relaxed) == 0
+                && TEST_IC_SLOT[1].load(std::sync::atomic::Ordering::Relaxed) == 0,
+            "minor GC invalidates registered 2-word inline method cache slots",
+        )
+    }
+}
+
+/// Covers [`olang_rt::ffi::StackFirstBuf`], [`olang_rt::ffi::RetiredMinorArenaPool`],
+/// `@olang_rt_caml_{compare,equal,notequal}`, immediate vs. block comparisons, `seeded_hash`
+/// zero-budget edges, `Float.nan`, `-0.0 == +0.0`, and structural cycles.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn stack_first_buf_and_host_arena_pool_coverage() -> OlangResult<()> {
+    use olang_rt::ffi::{ArenaPoolCapacity, RetiredMinorArenaPool, StackFirstBuf};
+    use olang_rt::ports::{HostMemoryPort, OsMemoryPort};
+
+    let mut sbuf = StackFirstBuf::<u64, 2>::new(0);
+    ensure(
+        sbuf.is_empty() && !sbuf.is_spilled() && sbuf.as_slice().is_empty(),
+        "empty StackFirstBuf",
+    )?;
+    sbuf.push(10);
+    sbuf.push(20);
+    if let Some(first) = sbuf.as_mut_slice().first_mut() {
+        *first = 11;
+    }
+    ensure(
+        !sbuf.is_spilled() && sbuf.len() == 2 && sbuf.as_slice() == [11, 20],
+        "inline StackFirstBuf",
+    )?;
+    sbuf.push(30);
+    sbuf.extend_slice(&[40, 50]);
+    if let Some(spilled_first) = sbuf.as_mut_slice().first_mut() {
+        *spilled_first = 12;
+    }
+    ensure(
+        sbuf.is_spilled()
+            && !sbuf.is_empty()
+            && sbuf.len() == 5
+            && sbuf.as_slice() == [12, 20, 30, 40, 50]
+            && !format!("{sbuf:?}").is_empty(),
+        "spilled StackFirstBuf",
+    )?;
+
+    let pool = RetiredMinorArenaPool::new(ArenaPoolCapacity::new(1));
+    let r1 = HostMemoryPort.reserve_arena(16_384, 4096)?;
+    let r2 = HostMemoryPort.reserve_arena(16_384, 4096)?;
+    // SAFETY: `r1` and `r2` are freshly reserved from `HostMemoryPort`.
+    unsafe {
+        pool.recycle_or_release(r1, &HostMemoryPort)?;
+        pool.recycle_or_release(r2, &HostMemoryPort)?;
+        let hit = pool
+            .acquire_matching(16_384, 4096)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: String::from("expected warm HostMemoryPort arena"),
+            })?;
+        HostMemoryPort.release_arena(hit)
+    }
+}
+
+/// Covers `@olang_rt_caml_{compare,equal,notequal}`, immediate vs. block comparisons, `seeded_hash`
+/// zero-budget edges, `Float.nan`, `-0.0 == +0.0`, and structural cycles.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn fast_immediate_compare_and_seeded_hash_coverage() -> OlangResult<()> {
+    use olang_rt::compare::hash_immediate_u30;
+    use olang_rt::ffi::runtime_ops::{
+        olang_rt_caml_compare, olang_rt_caml_equal, olang_rt_caml_notequal,
+    };
+    use olang_rt::ports::HostMemoryPort;
+
+    let mut heap = MajorHeap::new(HostMemoryPort);
+    let neg_v = RuntimeValue::from_i64_wrapping(-42);
+    let pos_v = RuntimeValue::from_i64_wrapping(42);
+    let nan_blk = heap.alloc_double(f64::NAN)?;
+    let neg_zero = heap.alloc_double(-0.0)?;
+    let pos_zero = heap.alloc_double(0.0)?;
+    let two = Wosize::new(2)?;
+    let tup_a = heap.alloc_shr(two, BlockTag::Structured(0), pos_v.raw(), None)?;
+    let tup_b = heap.alloc_shr(two, BlockTag::Structured(0), pos_v.raw(), None)?;
+    let cyc_a = heap.alloc_shr(two, BlockTag::Structured(0), pos_v.raw(), None)?;
+    let cyc_b = heap.alloc_shr(two, BlockTag::Structured(0), pos_v.raw(), None)?;
+
+    // SAFETY: Initializing tuple fields, structural cycles, and running comparison/hash primitives.
+    unsafe {
+        let _ = caml_domain_state_ptr();
+        tup_a.write_field_init(0, pos_zero)?;
+        tup_a.write_field_init(1, neg_v)?;
+        tup_b.write_field_init(0, pos_zero)?;
+        tup_b.write_field_init(1, pos_v)?;
+        cyc_a.write_field_init(1, cyc_a)?;
+        cyc_b.write_field_init(1, cyc_b)?;
+
+        ensure(
+            compare_values(neg_v, neg_v, FloatNanPolicy::Ieee754)? == StructuralOrdering::Equal
+                && compare_values(neg_v, pos_v, FloatNanPolicy::Ieee754)?
+                    == StructuralOrdering::Less
+                && compare_values(pos_v, neg_v, FloatNanPolicy::Ieee754)?
+                    == StructuralOrdering::Greater
+                && compare_values(nan_blk, nan_blk, FloatNanPolicy::TotalOrder)?
+                    == StructuralOrdering::Equal
+                && compare_values(nan_blk, nan_blk, FloatNanPolicy::Ieee754)?
+                    == StructuralOrdering::Unordered
+                && compare_values(neg_zero, pos_zero, FloatNanPolicy::Ieee754)?
+                    == StructuralOrdering::Equal
+                && compare_values(tup_a, tup_b, FloatNanPolicy::TotalOrder)?
+                    == StructuralOrdering::Less
+                && compare_values(cyc_a, cyc_b, FloatNanPolicy::Ieee754)?
+                    == StructuralOrdering::Equal,
+            "compare_values immediate, NaN, signed zero, shared child, and cycle invariants",
+        )?;
+
+        let c_neg = to_c_val(neg_v);
+        let c_pos = to_c_val(pos_v);
+        let c_nan = to_c_val(nan_blk);
+        let c_z = to_c_val(RuntimeValue::from_i64_wrapping(0));
+        let c_ten = to_c_val(RuntimeValue::from_i64_wrapping(10));
+        ensure(
+            olang_rt_caml_compare(c_neg, c_pos) == to_c_val(RuntimeValue::from_i64_wrapping(-1))
+                && olang_rt_caml_compare(c_pos, c_pos) == c_z
+                && olang_rt_caml_compare(c_pos, c_neg)
+                    == to_c_val(RuntimeValue::from_i64_wrapping(1))
+                && olang_rt_caml_compare(c_neg, c_nan)
+                    == to_c_val(RuntimeValue::from_i64_wrapping(-1))
+                && olang_rt_caml_equal(c_pos, c_pos) == to_c_val(RuntimeValue::TRUE)
+                && olang_rt_caml_equal(c_neg, c_pos) == to_c_val(RuntimeValue::FALSE)
+                && olang_rt_caml_equal(c_nan, c_nan) == to_c_val(RuntimeValue::FALSE)
+                && olang_rt_caml_notequal(c_neg, c_pos) == to_c_val(RuntimeValue::TRUE)
+                && olang_rt_caml_notequal(c_pos, c_pos) == to_c_val(RuntimeValue::FALSE)
+                && olang_rt_caml_notequal(c_nan, c_nan) == to_c_val(RuntimeValue::TRUE),
+            "olang_rt_caml_{compare,equal,notequal} fast immediate and block paths",
+        )?;
+
+        let h_fast = seeded_hash(10, 100, 7, pos_v)?;
+        let h_tup = seeded_hash(10, 100, 7, tup_a)?;
+        let zero_meaningful = seeded_hash(0, 100, 7, pos_v)?;
+        let zero_total = seeded_hash(10, 0, 7, pos_v)?;
+        ensure(
+            u32::try_from(h_fast.raw()).unwrap_or(0) == hash_immediate_u30(7, pos_v.raw())
+                && h_tup.raw() >= 0
+                && zero_meaningful == zero_total
+                && caml_hash(c_ten, c_ten, c_z, c_pos)
+                    == to_c_val(RuntimeValue::from_i64_wrapping(i64::from(
+                        hash_immediate_u30(0, pos_v.raw()),
+                    )))
+                && caml_hash(c_z, c_ten, c_z, c_pos) == caml_hash(c_ten, c_z, c_z, c_pos),
+            "seeded_hash and caml_hash immediate fast path + zero-budget edges",
+        )
+    }
 }

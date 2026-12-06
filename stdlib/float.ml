@@ -397,6 +397,12 @@ module Array = struct
   let set (a : t) (i : int) (v : float) : unit =
     if i < 0 || i >= Array.length a then invalid_arg "index out of bounds" else Array.set a i v
 
+  (** Unchecked unboxed float read at [i]. *)
+  external unsafe_get : t -> int -> float = "%floatarray_unsafe_get"
+
+  (** Unchecked unboxed float write at [i]. *)
+  external unsafe_set : t -> int -> float -> unit = "%floatarray_unsafe_set"
+
   (** Allocates a float array of length [n] filled with [x]. *)
   let make (n : int) (x : float) : t =
     if n < 0 then invalid_arg "Float.Array.make" else if n = 0 then [||] else caml_make_vect n x
@@ -694,6 +700,12 @@ module ArrayLabels = struct
 
   (** Bounds-checked write into [a]. *)
   let set (a : t) (i : int) (v : float) : unit = Array.set a i v
+
+  (** Unchecked unboxed float read at [i]. *)
+  external unsafe_get : t -> int -> float = "%floatarray_unsafe_get"
+
+  (** Unchecked unboxed float write at [i]. *)
+  external unsafe_set : t -> int -> float -> unit = "%floatarray_unsafe_set"
 
   (** Allocates a float array of length [n] filled with [x]. *)
   let make (n : int) (x : float) : t = Array.make n x

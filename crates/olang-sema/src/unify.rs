@@ -311,28 +311,107 @@ fn unify_structural(
         (Ty::Object(oa), Ty::Object(ob)) => unify_obj_rows(arena, a, b, oa, ob, ctx),
         (
             Ty::Package {
+                sig_name: na,
                 sig_id: sa,
                 constraints: ca,
-                ..
             },
             Ty::Package {
+                sig_name: nb,
                 sig_id: sb,
                 constraints: cb,
-                ..
             },
-        ) if sa == sb && ca.len() == cb.len() => {
-            for ((ka, ta), (kb, tb)) in ca.iter().zip(cb.iter()) {
-                if ka != kb {
-                    return Err(ctx
-                        .site
-                        .mismatch(arena, a, b, "package constraint mismatch"));
-                }
-                unify_inner(arena, *ta, *tb, ctx)?;
-            }
-            Ok(())
-        }
+        ) => unify_package_types(arena, a, b, (&na, sa, &ca), (&nb, sb, &cb), ctx),
         _ => Err(ctx.site.mismatch(arena, a, b, "incompatible types")),
     }
+}
+
+/// Unifies two [`Ty::Package`] types, supporting both matching `SigId` constraints and
+/// unannotated `(module M)` (`$anon`) coercion into `(module S with type t = ...)`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `lhs_ty` - Original left [`TypeId`] for error diagnostics.
+/// * `rhs_ty` - Original right [`TypeId`] for error diagnostics.
+/// * `lhs_pkg` - `(sig_name, sig_id, constraints)` of `lhs_ty`.
+/// * `rhs_pkg` - `(sig_name, sig_id, constraints)` of `rhs_ty`.
+/// * `ctx` - Mutable [`UnifyCtx`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] if signatures or `with type` constraints are incompatible.
+fn unify_package_types(
+    arena: &mut TypeArena,
+    lhs_ty: TypeId,
+    rhs_ty: TypeId,
+    lhs_pkg: (&str, crate::types::SigId, &[(String, TypeId)]),
+    rhs_pkg: (&str, crate::types::SigId, &[(String, TypeId)]),
+    ctx: &mut UnifyCtx<'_>,
+) -> OlangResult<()> {
+    let (na, sa, ca) = lhs_pkg;
+    let (nb, sb, cb) = rhs_pkg;
+    if sa == sb && ca.len() == cb.len() {
+        for ((ka, ta), (kb, tb)) in ca.iter().zip(cb.iter()) {
+            if ka != kb {
+                return Err(ctx.site.mismatch(
+                    arena,
+                    lhs_ty,
+                    rhs_ty,
+                    "package constraint mismatch",
+                ));
+            }
+            unify_inner(arena, *ta, *tb, ctx)?;
+        }
+        return Ok(());
+    }
+    let anon_pair = match (na == "$anon", nb == "$anon") {
+        (true, false) => Some((sa, sb, cb)),
+        (false, true) => Some((sb, sa, ca)),
+        (true, true) | (false, false) => None,
+    };
+    let Some((impl_sig, target_sig, target_cs)) = anon_pair else {
+        return Err(ctx
+            .site
+            .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
+    };
+    let refined = crate::modules::apply_package_constraints_to_sig(arena, target_sig, target_cs)?;
+    let (crate::types::SemSig::Structure(ibody), crate::types::SemSig::Structure(tbody)) = (
+        arena.get_sig(impl_sig)?.clone(),
+        arena.get_sig(refined)?.clone(),
+    ) else {
+        return Err(ctx
+            .site
+            .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
+    };
+    for (tname, &targ_st) in &tbody.types {
+        let Some(&impl_st) = ibody.types.get(tname) else {
+            return Err(ctx
+                .site
+                .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
+        };
+        if let Some(tman) = arena.get_type_decl(targ_st).and_then(|d| d.manifest) {
+            let member_ty = arena
+                .get_type_decl(impl_st)
+                .and_then(|d| d.manifest)
+                .unwrap_or_else(|| {
+                    arena.alloc(Ty::Constr {
+                        stamp: impl_st,
+                        display_name: tname.clone(),
+                        args: Vec::new(),
+                    })
+                });
+            unify_inner(arena, member_ty, tman, ctx)?;
+        }
+    }
+    for (vname, tval) in &tbody.values {
+        let Some(ival) = ibody.values.get(vname) else {
+            return Err(ctx
+                .site
+                .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
+        };
+        let inst_i = arena.instantiate(&ival.scheme, TypeLevel::ROOT)?;
+        let inst_t = arena.instantiate(&tval.scheme, TypeLevel::ROOT)?;
+        unify_inner(arena, inst_i, inst_t, ctx)?;
+    }
+    Ok(())
 }
 
 /// Checks alpha-equivalence of two first-class [`TypeScheme`]s (`'a. 'a -> 'a`).

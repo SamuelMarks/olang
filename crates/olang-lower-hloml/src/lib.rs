@@ -10,13 +10,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::sync::OnceLock;
 
+use olang_codegen::{CrossModuleInlineMode, ImportedOcmxTable, OcmxExportSymbol};
 use olang_error::OlangResult;
 use olang_mlir::{
     MlirBackendPort, MlirEngine, Unregistered, VerifiedMlirText,
     builder::{
         AttrFlag, FunctionBuilder, HlomlCmpPred, HlomlFloatBinOp, HlomlIntBinOp, HlomlType,
-        MlirModuleBuilder, MlirModuleSpec, MlirType, SsaVal, SymbolVisibility,
+        MlirAttr, MlirModuleBuilder, MlirModuleSpec, MlirType, SsaVal, SymbolVisibility,
     },
 };
 use olang_ports::fs::FsPort;
@@ -32,13 +34,16 @@ use olang_syntax::{
     ast::{
         ArrayKind, AstArena, AttrPayload, Attribute, BoolLit, CallArg, Constant, ConstructorArgs,
         ConstructorHead, DirectionFlag, ExceptionDecl, ExceptionDeclKind, Expr, ExternalDecl,
-        IndexBracket, ModPath, MutableFlag, PolyVariantField, QualIdent, RecordExprField, TypeDecl,
-        TypeDeclKind, TypeExpr, TypeExtension, ValueName,
+        IndexBracket, ModPath, MutableFlag, ParamLabel, PolyVariantField, QualIdent,
+        RecordExprField, TypeDecl, TypeDeclKind, TypeExpr, TypeExtension, ValueName,
     },
     lexer::IntSuffix,
 };
 use olang_types::{
-    compiler::{ExprId, LowerIdent, PatId, StampId, TypeExprId},
+    compiler::{
+        ArrayStorageKind, BoundsCheckMode, ExprId, LowerIdent, PatId, ScalarEqHint, StampId,
+        TypeExprId,
+    },
     ocaml_abi::{OcamlInt63, PolyVariantTagHash},
     paths::NonEmptyText,
     span::SourceSpan,
@@ -48,6 +53,8 @@ use olang_types::{
 pub mod closure_lower;
 /// Module structures, coercions, functors, 5.5 modular explicits, `module rec`, objects & `[@@unboxed]`.
 pub mod module_object_lower;
+/// Cross-module `.ocmx` direct-entry synthesis, zero-capture function tracking, and `hloml` inlining.
+pub mod ocmx_lower;
 /// Maranget pattern-matrix compiler, shared `|` join blocks, `when` guards, and 5.3 `effect` arms.
 pub mod pattern_compile;
 
@@ -60,6 +67,7 @@ use module_object_lower::{
     lower_immediate_object, lower_let_local_item, lower_new_instance, lower_send_method,
     lower_set_inst_var, lower_struct_items_into_slots, resolve_mod_path_val,
 };
+use ocmx_lower::{TopLevelCapExportFn, ZeroCapFn, emit_public_ocmx_exports, resolve_zero_cap_fn};
 use pattern_compile::{
     bind_irrefutable_pattern, collect_pattern_vars, lower_match_expr, lower_try_expr,
 };
@@ -174,8 +182,29 @@ pub struct LowerCtx<'a> {
     pub active_self: Option<ActiveObjectSelf>,
     /// Active recursive function peers eligible for direct `func.call` TCO (`name -> DirectRecPeer`).
     pub rec_peers: BTreeMap<String, DirectRecPeer>,
+    /// Active 0-capture lifted functions eligible for direct `func.call` and `.ocmx` export.
+    pub zero_cap_fns: BTreeMap<String, ZeroCapFn>,
+    /// Active immediate literal bindings (`name -> (constant, defining_ssa_id)`) rematerialized without closure capture.
+    pub const_bindings: BTreeMap<String, (Constant, Option<u32>)>,
+    /// Top-level exported functions with `>= 1` module-state captures (`Hashtbl.create`).
+    pub top_level_cap_exports: BTreeMap<String, TopLevelCapExportFn>,
+    /// Transient descriptor populated when the most recently lowered closure had 0 outer captures.
+    pub last_lifted_zero_cap: Option<ZeroCapFn>,
+    /// Transient descriptor populated when a top-level eligible closure captured module state.
+    pub last_lifted_cap_export: Option<TopLevelCapExportFn>,
+    /// Imported cross-module `.ocmx` direct-entry and snippet table.
+    pub imported_ocmx: &'a ImportedOcmxTable,
     /// Nesting depth inside dynamic scopes (functions, functors, local modules/exceptions).
     pub dynamic_scope_depth: u32,
+}
+
+/// Shared empty [`ImportedOcmxTable`] used when lowering without imported `.ocmx` artifacts.
+///
+/// # Returns
+/// Static reference to an empty [`ImportedOcmxTable`].
+fn empty_imported_ocmx() -> &'static ImportedOcmxTable {
+    static EMPTY: OnceLock<ImportedOcmxTable> = OnceLock::new();
+    EMPTY.get_or_init(ImportedOcmxTable::default)
 }
 
 impl<'a> LowerCtx<'a> {
@@ -189,6 +218,24 @@ impl<'a> LowerCtx<'a> {
     /// Initialized [`LowerCtx`].
     #[must_use]
     pub fn new(typed: &'a TypedModule, ast: &'a AstArena) -> Self {
+        Self::with_ocmx(typed, ast, empty_imported_ocmx())
+    }
+
+    /// Constructs a new [`LowerCtx`] configured with an explicit [`ImportedOcmxTable`].
+    ///
+    /// # Arguments
+    /// * `typed` - Elaborated [`TypedModule`].
+    /// * `ast` - Surface [`AstArena`].
+    /// * `imported_ocmx` - Imported `.ocmx` symbol table.
+    ///
+    /// # Returns
+    /// Initialized [`LowerCtx`].
+    #[must_use]
+    pub fn with_ocmx(
+        typed: &'a TypedModule,
+        ast: &'a AstArena,
+        imported_ocmx: &'a ImportedOcmxTable,
+    ) -> Self {
         let mut ctors = BTreeMap::new();
         for (name, tag, arity) in [
             ("None", 0, 0),
@@ -259,6 +306,12 @@ impl<'a> LowerCtx<'a> {
             classes: BTreeMap::new(),
             active_self: None,
             rec_peers: BTreeMap::new(),
+            zero_cap_fns: BTreeMap::new(),
+            const_bindings: BTreeMap::new(),
+            top_level_cap_exports: BTreeMap::new(),
+            last_lifted_zero_cap: None,
+            last_lifted_cap_export: None,
+            imported_ocmx,
             dynamic_scope_depth: 0,
         }
     }
@@ -581,6 +634,7 @@ fn lower_constr_stamp(arena: &TypeArena, stamp: StampId, args: &[TypeId]) -> Mli
         return MlirType::Hloml(HlomlType::Array);
     }
     for (target, hl_ty) in [
+        (builtin_stamps::FLOATARRAY, HlomlType::FloatArray),
         (builtin_stamps::IARRAY, HlomlType::Iarray),
         (builtin_stamps::REF, HlomlType::Record),
         (builtin_stamps::LAZY_T, HlomlType::Lazy),
@@ -634,19 +688,28 @@ fn lower_constr_stamp(arena: &TypeArena, stamp: StampId, args: &[TypeId]) -> Mli
 /// Concrete or uniform `!hloml.*` [`MlirType`].
 #[must_use]
 pub fn lower_type_id(arena: &TypeArena, ty_id: TypeId) -> MlirType {
-    let Ok(node) = arena.repr(ty_id).and_then(|root| arena.get(root)) else {
+    let root = arena.peel_aliases_and_links(ty_id);
+    let Ok(node) = arena.get(root) else {
         return MlirType::Hloml(HlomlType::Val);
     };
     match node {
         Ty::Prim(p) => MlirType::Hloml(lower_prim_ty(*p)),
         Ty::Tuple(_) => MlirType::Hloml(HlomlType::Tuple),
         Ty::Arrow { .. } | Ty::ModArrow { .. } => MlirType::Hloml(HlomlType::Closure),
-        Ty::Constr { stamp, args, .. } => lower_constr_stamp(arena, *stamp, args),
+        Ty::Constr {
+            stamp,
+            display_name,
+            args,
+        } => {
+            if display_name == "floatarray" || display_name == "Float.Array.t" {
+                return MlirType::Hloml(HlomlType::FloatArray);
+            }
+            lower_constr_stamp(arena, *stamp, args)
+        }
         Ty::PolyVariant(_) => MlirType::Hloml(HlomlType::PolyVar),
         Ty::Object(_) => MlirType::Hloml(HlomlType::Object),
         Ty::Package { .. } => MlirType::Hloml(HlomlType::Module),
-        Ty::Poly(scheme) => lower_type_id(arena, scheme.body),
-        Ty::Var(_) | Ty::Skolem(_) => MlirType::Hloml(HlomlType::Val),
+        Ty::Poly(_) | Ty::Var(_) | Ty::Skolem(_) => MlirType::Hloml(HlomlType::Val),
     }
 }
 
@@ -938,11 +1001,14 @@ pub fn register_external_meta(
     } else {
         AttrFlag::Disabled
     };
-    let arity = match prim.as_str() {
+    let (arrow_arity, arrow_elig) = classify_external_arrow_arity(ctx, ext.ty);
+    let (arity, eligibility) = match prim.as_str() {
         "%identity" | "%opaque" | "%obj_magic" | "%obj_size" | "%obj_tag" | "%obj_is_int"
         | "%field0" | "%field1" | "%raise" | "%raise_notrace" | "%reraise" | "%negint"
-        | "%boolnot" | "%bswap16" | "%bswap_int32" | "%bswap_int64" | "%bswap_native" => 1,
-        _ => count_surface_arrow_arity(ctx, ext.ty),
+        | "%boolnot" | "%bswap16" | "%bswap_int32" | "%bswap_int64" | "%bswap_native" => {
+            (1, arrow_elig)
+        }
+        _ => (arrow_arity, arrow_elig),
     };
     let ret_ty = MlirType::Hloml(HlomlType::Val);
     let abi_sig = extract_external_c_abi_sig(ctx, ext.ty, &ext.attrs);
@@ -980,6 +1046,22 @@ pub fn register_external_meta(
     let cl = fb
         .hloml()
         .make_closure(&stub_sym, i64::try_from(effective_arity).unwrap_or(1), &[]);
+    let final_elig = if arity == 0 {
+        ocmx_lower::DirectEntryEligibility::Ineligible
+    } else {
+        eligibility
+    };
+    ctx.zero_cap_fns.insert(
+        name.clone(),
+        ZeroCapFn {
+            sym: stub_sym,
+            leading_opt_labels: Vec::new(),
+            param_tys: arg_tys,
+            ret_ty,
+            eligibility: final_elig,
+            defining_ssa_id: Some(cl.id),
+        },
+    );
     ctx.val_env.insert(name.clone(), cl);
     (name, cl)
 }
@@ -1086,19 +1168,29 @@ fn extract_external_c_abi_sig(
     any_special.then(|| format!("{}->{ret_tag}", arg_tags.join(",")))
 }
 
-/// Counts arrow parameters on a surface `TypeExprId` for `external` wrapper generation.
+/// Counts arrow parameters and checks whether all parameter labels are positional (`Nolabel`)
+/// on a surface `TypeExprId` for `external` wrapper generation and `.ocmx` eligibility.
 ///
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
 /// * `ty_id` - Surface [`TypeExprId`].
 ///
 /// # Returns
-/// Arrow parameter count.
-fn count_surface_arrow_arity(ctx: &LowerCtx<'_>, mut ty_id: TypeExprId) -> usize {
+/// Pair `(arrow_arity, DirectEntryEligibility)`.
+fn classify_external_arrow_arity(
+    ctx: &LowerCtx<'_>,
+    mut ty_id: TypeExprId,
+) -> (usize, ocmx_lower::DirectEntryEligibility) {
     let mut count: usize = 0;
+    let mut elig = ocmx_lower::DirectEntryEligibility::Eligible;
     while let Ok(node) = ctx.ast.get(ty_id) {
         match &node.kind {
-            TypeExpr::Arrow { codomain, .. } => {
+            TypeExpr::Arrow {
+                label, codomain, ..
+            } => {
+                if !matches!(label, ParamLabel::Nolabel) {
+                    elig = ocmx_lower::DirectEntryEligibility::Ineligible;
+                }
                 count = count.saturating_add(1);
                 ty_id = *codomain;
             }
@@ -1115,7 +1207,7 @@ fn count_surface_arrow_arity(ctx: &LowerCtx<'_>, mut ty_id: TypeExprId) -> usize
             | TypeExpr::Package(_) => break,
         }
     }
-    count
+    (count, elig)
 }
 
 /// Splits an unsigned OCaml integer body into `(radix, digits)` (`0x`, `0o`, `0b`, or decimal).
@@ -1263,6 +1355,15 @@ pub fn lower_ident_expr(
     if qual.module_path.is_none() {
         if let Some(&v) = ctx.val_env.get(&key) {
             return fb.hloml().coerce_to(v, expected_ty);
+        }
+        if let Some(z) = resolve_zero_cap_fn(ctx, &key).cloned() {
+            let arity = i64::try_from(z.param_tys.len()).unwrap_or(1);
+            let cl = fb.hloml().make_closure(&z.sym, arity, &[]);
+            return fb.hloml().coerce_to(cl, expected_ty);
+        }
+        if let Some((c, None)) = ctx.const_bindings.get(&key).cloned() {
+            let cv = lower_constant(fb, &c);
+            return fb.hloml().coerce_to(cv, expected_ty);
         }
         if let Some(self_ctx) = &ctx.active_self
             && let Some(&slot) = self_ctx.ivar_slots.get(&key)
@@ -1481,6 +1582,7 @@ fn lower_short_circuit_bool(
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
 /// * `fb` - Active [`FunctionBuilder`].
+/// * `call_expr_id` - Enclosing `Expr::Apply` [`ExprId`].
 /// * `func_id` - Callee [`ExprId`].
 /// * `args` - Call-site [`CallArg`] slice.
 /// * `res_ty` - Expected result [`MlirType`].
@@ -1493,6 +1595,7 @@ fn lower_short_circuit_bool(
 pub fn try_lower_builtin_call(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
+    call_expr_id: ExprId,
     func_id: ExprId,
     args: &[CallArg],
     res_ty: MlirType,
@@ -1557,7 +1660,15 @@ pub fn try_lower_builtin_call(
     if let Some(prefix) = &mod_prefix {
         let root = prefix.split('.').next().unwrap_or(prefix);
         if !ctx.mod_env.contains_key(root) && !ctx.val_env.contains_key(root) {
-            return try_lower_qualified_intrinsic(ctx, fb, prefix, &name, args, res_ty);
+            return try_lower_qualified_intrinsic(
+                ctx,
+                fb,
+                call_expr_id,
+                prefix,
+                &name,
+                args,
+                res_ty,
+            );
         }
     }
     Ok(None)
@@ -1631,6 +1742,12 @@ fn try_lower_binary_op(
     if let Some(pred) = cmp_pred {
         let l = lower_expr(ctx, fb, lhs_id)?;
         let r = lower_expr(ctx, fb, rhs_id)?;
+        if matches!(pred, HlomlCmpPred::StructEq | HlomlCmpPred::StructNe)
+            && (ctx.typed.expr_scalar_eq_hint(lhs_id) == ScalarEqHint::ImmediateScalar
+                || ctx.typed.expr_scalar_eq_hint(rhs_id) == ScalarEqHint::ImmediateScalar)
+        {
+            return Ok(Some(emit_immediate_scalar_cmp(fb, pred, l, r)));
+        }
         return Ok(Some(fb.hloml().cmp(pred, l, r)));
     }
     match op {
@@ -1829,9 +1946,11 @@ fn wrap_option_effc_closure(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HandlerIntrinsic {
     /// `Effect.Deep.match_with f x h`
-    DeepMatchWith,
+    DeepMatch,
+    /// `Effect.Deep.try_with f x h`
+    DeepTry,
     /// `Effect.Shallow.continue_with k v h`
-    ShallowContinueWith,
+    ShallowContinue,
 }
 
 /// Direct `hloml` intrinsic operation lowered without handler-record projection.
@@ -1877,12 +1996,12 @@ enum SimpleIntrinsic {
     AtomicLocFaa,
     /// `Lazy.force lz`
     LazyForce,
-    /// `Array.length a` / `Iarray.length a`
-    ArrayLength,
-    /// `Array.get a i` / `Iarray.get a i`
-    ArrayGet,
-    /// `Array.set a i v`
-    ArraySet,
+    /// `Lazy.from_fun f`
+    LazyFromFun,
+    /// `Lazy.from_val v`
+    LazyFromVal,
+    /// `Lazy.is_val lz`
+    LazyIsVal,
     /// `Oo.id obj`
     OoId,
     /// `Oo.copy obj`
@@ -1914,10 +2033,13 @@ fn classify_qualified_intrinsic(
 ) -> Option<QualifiedIntrinsic> {
     match (prefix, name, arity) {
         ("Effect.Deep", "match_with", 3) => {
-            Some(QualifiedIntrinsic::Handler(HandlerIntrinsic::DeepMatchWith))
+            Some(QualifiedIntrinsic::Handler(HandlerIntrinsic::DeepMatch))
+        }
+        ("Effect.Deep", "try_with", 3) => {
+            Some(QualifiedIntrinsic::Handler(HandlerIntrinsic::DeepTry))
         }
         ("Effect.Shallow", "continue_with", 3) => Some(QualifiedIntrinsic::Handler(
-            HandlerIntrinsic::ShallowContinueWith,
+            HandlerIntrinsic::ShallowContinue,
         )),
         ("Effect", "perform", 1) => {
             Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::EffectPerform))
@@ -1959,17 +2081,54 @@ fn classify_qualified_intrinsic(
             Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::AtomicLocFaa))
         }
         ("Lazy", "force", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::LazyForce)),
-        ("Array" | "Iarray", "length", 1) => {
-            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::ArrayLength))
-        }
-        ("Array" | "Iarray", "get", 2) => {
-            Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::ArrayGet))
-        }
-        ("Array", "set", 3) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::ArraySet)),
+        ("Lazy", "from_fun", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::LazyFromFun)),
+        ("Lazy", "from_val", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::LazyFromVal)),
+        ("Lazy", "is_val", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::LazyIsVal)),
         ("Oo", "id", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::OoId)),
         ("Oo", "copy", 1) => Some(QualifiedIntrinsic::Simple(SimpleIntrinsic::OoCopy)),
         _ => None,
     }
+}
+
+/// Emits `hloml.cmp` tagged with `eq_hint = "immediate_scalar"` for immediate scalar `=` / `<>`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `pred` - [`HlomlCmpPred`] (`StructEq` or `StructNe`).
+/// * `lhs` - Lowered left [`SsaVal`].
+/// * `rhs` - Lowered right [`SsaVal`].
+///
+/// # Returns
+/// `!hloml.bool` [`SsaVal`].
+fn emit_immediate_scalar_cmp(
+    fb: &mut FunctionBuilder,
+    pred: HlomlCmpPred,
+    lhs: SsaVal,
+    rhs: SsaVal,
+) -> SsaVal {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let pair = if lhs.ty == rhs.ty {
+        [lhs, rhs]
+    } else {
+        let l = fb.hloml().coerce_to(lhs, val_ty);
+        let r = fb.hloml().coerce_to(rhs, val_ty);
+        [l, r]
+    };
+    fb.emit_op1(
+        "hloml.cmp",
+        &pair,
+        vec![
+            (
+                String::from("predicate"),
+                MlirAttr::Str(pred.as_str().to_owned()),
+            ),
+            (
+                String::from("eq_hint"),
+                MlirAttr::Str(ScalarEqHint::ImmediateScalar.as_attr_str().to_owned()),
+            ),
+        ],
+        MlirType::Hloml(HlomlType::Bool),
+    )
 }
 
 /// Emits a [`SimpleIntrinsic`] over pre-lowered operand [`SsaVal`]s.
@@ -2014,9 +2173,13 @@ fn emit_simple_qualified_intrinsic(
         SimpleIntrinsic::AtomicLocCas => hb.atomic_loc_cas(a0, a1, a2),
         SimpleIntrinsic::AtomicLocFaa => hb.atomic_loc_faa(a0, a1),
         SimpleIntrinsic::LazyForce => hb.force_lazy(a0, res_ty),
-        SimpleIntrinsic::ArrayLength => hb.array_len(a0),
-        SimpleIntrinsic::ArrayGet => hb.array_get(a0, a1, res_ty),
-        SimpleIntrinsic::ArraySet => hb.array_set(a0, a1, a2),
+        SimpleIntrinsic::LazyFromFun => hb.make_lazy(a0),
+        SimpleIntrinsic::LazyFromVal => {
+            hb.external_call("caml_lazy_from_val", AttrFlag::Disabled, &[a0], res_ty)
+        }
+        SimpleIntrinsic::LazyIsVal => {
+            hb.external_call("caml_lazy_is_val", AttrFlag::Enabled, &[a0], res_ty)
+        }
         SimpleIntrinsic::OoId => {
             let one = hb.const_int(1);
             hb.project_field(a0, one, res_ty)
@@ -2025,12 +2188,190 @@ fn emit_simple_qualified_intrinsic(
     }
 }
 
-/// Lowers OCaml 5 `Effect`, `Domain`, `Atomic`, `Atomic.Loc`, `Lazy`, `Array`, `Iarray`, and `Oo` module intrinsics.
+/// Lowers `Float.Array.{get,unsafe_get,set,unsafe_set,length,make}` directly to `hloml.float_array_*`.
 ///
 /// # Arguments
 /// * `ctx` - Active [`LowerCtx`].
 /// * `fb` - Active [`FunctionBuilder`].
-/// * `prefix` - Dotted module prefix (`"Effect"`, `"Effect.Deep"`, `"Atomic.Loc"`).
+/// * `name` - Qualified function name inside `Float.Array`.
+/// * `args` - Positional [`CallArg`] slice.
+///
+/// # Returns
+/// `Ok(Some(SsaVal))` when matched, or `Ok(None)` otherwise.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression lowering failure.
+fn try_lower_float_array_module_intrinsic(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    name: &str,
+    args: &[CallArg],
+) -> OlangResult<Option<SsaVal>> {
+    match (name, args) {
+        ("get" | "unsafe_get", [arr_arg, idx_arg]) => {
+            let mode = if name == "unsafe_get" {
+                BoundsCheckMode::ExplicitUnsafe
+            } else {
+                BoundsCheckMode::Checked
+            };
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            Ok(Some(fb.hloml().float_array_get(arr_v, idx_v, mode)))
+        }
+        ("set" | "unsafe_set", [arr_arg, idx_arg, val_arg]) => {
+            let mode = if name == "unsafe_set" {
+                BoundsCheckMode::ExplicitUnsafe
+            } else {
+                BoundsCheckMode::Checked
+            };
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let val_v = lower_expr(ctx, fb, val_arg.expr)?;
+            Ok(Some(fb.hloml().float_array_set(arr_v, idx_v, val_v, mode)))
+        }
+        ("length", [arr_arg]) => {
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            Ok(Some(fb.hloml().float_array_len(arr_v)))
+        }
+        ("make", [len_arg, init_arg]) => {
+            let len_v = lower_expr(ctx, fb, len_arg.expr)?;
+            let init_v = lower_expr(ctx, fb, init_arg.expr)?;
+            Ok(Some(fb.hloml().float_array_alloc(len_v, init_v)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Lowers `Array`, `Float.Array`, and `Iarray` intrinsics, specializing `UniformFloat64` receivers/results
+/// directly to `hloml.float_array_{alloc,get,set,len}` while preserving polymorphic `GenericValue` ops.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `call_expr_id` - Enclosing `Expr::Apply` [`ExprId`].
+/// * `prefix` - Dotted module prefix.
+/// * `name` - Qualified function name.
+/// * `args` - Call arguments.
+/// * `res_ty` - Expected result [`MlirType`].
+///
+/// # Returns
+/// `Ok(Some(SsaVal))` if lowered to a specialized or generic array op, or `Ok(None)` to fall through.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression lowering failure.
+fn try_lower_array_storage_intrinsic(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    call_expr_id: ExprId,
+    prefix: &str,
+    name: &str,
+    args: &[CallArg],
+    res_ty: MlirType,
+) -> OlangResult<Option<SsaVal>> {
+    if args.iter().any(|a| !matches!(a.label, ParamLabel::Nolabel)) {
+        return Ok(None);
+    }
+    let norm = prefix.strip_prefix("Stdlib.").unwrap_or(prefix);
+    if norm == "Float.Array" {
+        return try_lower_float_array_module_intrinsic(ctx, fb, name, args);
+    }
+    match (norm, name, args) {
+        ("Array", "get", [arr_arg, idx_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let out = match storage {
+                ArrayStorageKind::UniformFloat64 => {
+                    fb.hloml()
+                        .float_array_get(arr_v, idx_v, BoundsCheckMode::Checked)
+                }
+                ArrayStorageKind::GenericValue => fb.hloml().array_get(arr_v, idx_v, res_ty),
+            };
+            Ok(Some(out))
+        }
+        ("Array", "unsafe_get", [arr_arg, idx_arg]) => {
+            match ctx.typed.expr_array_storage_kind(arr_arg.expr) {
+                ArrayStorageKind::UniformFloat64 => {
+                    let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+                    let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+                    Ok(Some(fb.hloml().float_array_get(
+                        arr_v,
+                        idx_v,
+                        BoundsCheckMode::ExplicitUnsafe,
+                    )))
+                }
+                ArrayStorageKind::GenericValue => Ok(None),
+            }
+        }
+        ("Array", "set", [arr_arg, idx_arg, val_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let val_v = lower_expr(ctx, fb, val_arg.expr)?;
+            let out = match storage {
+                ArrayStorageKind::UniformFloat64 => {
+                    fb.hloml()
+                        .float_array_set(arr_v, idx_v, val_v, BoundsCheckMode::Checked)
+                }
+                ArrayStorageKind::GenericValue => fb.hloml().array_set(arr_v, idx_v, val_v),
+            };
+            Ok(Some(out))
+        }
+        ("Array", "unsafe_set", [arr_arg, idx_arg, val_arg]) => {
+            match ctx.typed.expr_array_storage_kind(arr_arg.expr) {
+                ArrayStorageKind::UniformFloat64 => {
+                    let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+                    let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+                    let val_v = lower_expr(ctx, fb, val_arg.expr)?;
+                    Ok(Some(fb.hloml().float_array_set(
+                        arr_v,
+                        idx_v,
+                        val_v,
+                        BoundsCheckMode::ExplicitUnsafe,
+                    )))
+                }
+                ArrayStorageKind::GenericValue => Ok(None),
+            }
+        }
+        ("Array", "length", [arr_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let out = match storage {
+                ArrayStorageKind::UniformFloat64 => fb.hloml().float_array_len(arr_v),
+                ArrayStorageKind::GenericValue => fb.hloml().array_len(arr_v),
+            };
+            Ok(Some(out))
+        }
+        ("Array", "make", [len_arg, init_arg]) => {
+            match ctx.typed.expr_array_storage_kind(call_expr_id) {
+                ArrayStorageKind::UniformFloat64 => {
+                    let len_v = lower_expr(ctx, fb, len_arg.expr)?;
+                    let init_v = lower_expr(ctx, fb, init_arg.expr)?;
+                    Ok(Some(fb.hloml().float_array_alloc(len_v, init_v)))
+                }
+                ArrayStorageKind::GenericValue => Ok(None),
+            }
+        }
+        ("Iarray", "length", [arr_arg]) => {
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            Ok(Some(fb.hloml().array_len(arr_v)))
+        }
+        ("Iarray", "get", [arr_arg, idx_arg]) => {
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            Ok(Some(fb.hloml().array_get(arr_v, idx_v, res_ty)))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Lowers OCaml 5 `Effect`, `Domain`, `Atomic`, `Atomic.Loc`, `Lazy`, `Array`, `Float.Array`, `Iarray`, and `Oo` module intrinsics.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `call_expr_id` - Enclosing `Expr::Apply` [`ExprId`].
+/// * `prefix` - Dotted module prefix (`"Effect"`, `"Effect.Deep"`, `"Atomic.Loc"`, `"Float.Array"`).
 /// * `name` - Function name.
 /// * `args` - Call arguments.
 /// * `res_ty` - Result [`MlirType`].
@@ -2043,11 +2384,17 @@ fn emit_simple_qualified_intrinsic(
 fn try_lower_qualified_intrinsic(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
+    call_expr_id: ExprId,
     prefix: &str,
     name: &str,
     args: &[CallArg],
     res_ty: MlirType,
 ) -> OlangResult<Option<SsaVal>> {
+    if let Some(arr_val) =
+        try_lower_array_storage_intrinsic(ctx, fb, call_expr_id, prefix, name, args, res_ty)?
+    {
+        return Ok(Some(arr_val));
+    }
     let Some(kind) = classify_qualified_intrinsic(prefix, name, args.len()) else {
         return Ok(None);
     };
@@ -2057,11 +2404,7 @@ fn try_lower_qualified_intrinsic(
         .type_decls_iter()
         .any(|(_, d)| d.display_name == "in_channel" || d.display_name == "Stdlib.in_channel");
     if has_stdlib
-        && (prefix == "Effect"
-            || prefix.starts_with("Effect.")
-            || prefix == "Domain"
-            || prefix.starts_with("Domain.")
-            || prefix == "Lazy")
+        && (prefix == "Effect.Shallow" || prefix == "Domain" || prefix.starts_with("Domain."))
     {
         return Ok(None);
     }
@@ -2075,42 +2418,99 @@ fn try_lower_qualified_intrinsic(
     let a2 = vals.get(2).copied().unwrap_or(a1);
     let cl_ty = MlirType::Hloml(HlomlType::Closure);
     match kind {
-        QualifiedIntrinsic::Handler(hkind) => {
+        QualifiedIntrinsic::Handler(HandlerIntrinsic::DeepTry) => {
+            let c0 = fb.hloml().const_int(0);
+            let ec_raw = fb.hloml().project_field(a2, c0, cl_ty);
+            let (rc, xc) = synthesize_try_with_retc_exnc(ctx, fb, res_ty);
+            let ec = wrap_option_effc_closure(
+                ctx,
+                fb,
+                ec_raw,
+                MlirType::Hloml(HlomlType::ContDeep),
+                res_ty,
+            );
+            Ok(Some(fb.hloml().match_with_deep(a0, a1, rc, xc, ec, res_ty)))
+        }
+        QualifiedIntrinsic::Handler(HandlerIntrinsic::DeepMatch) => {
             let c0 = fb.hloml().const_int(0);
             let c1 = fb.hloml().const_int(1);
             let c2 = fb.hloml().const_int(2);
             let rc = fb.hloml().project_field(a2, c0, cl_ty);
             let xc = fb.hloml().project_field(a2, c1, cl_ty);
             let ec_raw = fb.hloml().project_field(a2, c2, cl_ty);
-            match hkind {
-                HandlerIntrinsic::DeepMatchWith => {
-                    let ec = wrap_option_effc_closure(
-                        ctx,
-                        fb,
-                        ec_raw,
-                        MlirType::Hloml(HlomlType::ContDeep),
-                        res_ty,
-                    );
-                    Ok(Some(fb.hloml().match_with_deep(a0, a1, rc, xc, ec, res_ty)))
-                }
-                HandlerIntrinsic::ShallowContinueWith => {
-                    let ec = wrap_option_effc_closure(
-                        ctx,
-                        fb,
-                        ec_raw,
-                        MlirType::Hloml(HlomlType::ContShallow),
-                        res_ty,
-                    );
-                    Ok(Some(
-                        fb.hloml().continue_with_shallow(a0, a1, rc, xc, ec, res_ty),
-                    ))
-                }
-            }
+            let ec = wrap_option_effc_closure(
+                ctx,
+                fb,
+                ec_raw,
+                MlirType::Hloml(HlomlType::ContDeep),
+                res_ty,
+            );
+            Ok(Some(fb.hloml().match_with_deep(a0, a1, rc, xc, ec, res_ty)))
+        }
+        QualifiedIntrinsic::Handler(HandlerIntrinsic::ShallowContinue) => {
+            let c0 = fb.hloml().const_int(0);
+            let c1 = fb.hloml().const_int(1);
+            let c2 = fb.hloml().const_int(2);
+            let rc = fb.hloml().project_field(a2, c0, cl_ty);
+            let xc = fb.hloml().project_field(a2, c1, cl_ty);
+            let ec_raw = fb.hloml().project_field(a2, c2, cl_ty);
+            let ec = wrap_option_effc_closure(
+                ctx,
+                fb,
+                ec_raw,
+                MlirType::Hloml(HlomlType::ContShallow),
+                res_ty,
+            );
+            Ok(Some(
+                fb.hloml().continue_with_shallow(a0, a1, rc, xc, ec, res_ty),
+            ))
         }
         QualifiedIntrinsic::Simple(skind) => Ok(Some(emit_simple_qualified_intrinsic(
             fb, skind, a0, a1, a2, res_ty,
         ))),
     }
+}
+
+/// Synthesizes identity `retc = fun v -> v` and re-raising `exnc = fun e -> raise e` closures for `Effect.Deep.try_with`.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `res_ty` - Handler result [`MlirType`].
+///
+/// # Returns
+/// Pair `(retc_closure, exnc_closure)`.
+fn synthesize_try_with_retc_exnc(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    res_ty: MlirType,
+) -> (SsaVal, SsaVal) {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let retc_sym = ctx.fresh_symbol("try_with_retc");
+    let mut rfb = FunctionBuilder::new(&retc_sym, SymbolVisibility::Private, &[res_ty], &[res_ty]);
+    let rv = rfb
+        .entry_args()
+        .first()
+        .copied()
+        .unwrap_or(SsaVal { id: 0, ty: res_ty });
+    rfb.func_return(&[rv]);
+    ctx.module_builder.add_function(rfb.finish());
+
+    let exnc_sym = ctx.fresh_symbol("try_with_exnc");
+    let mut xfb = FunctionBuilder::new(&exnc_sym, SymbolVisibility::Private, &[val_ty], &[res_ty]);
+    let ev = xfb
+        .entry_args()
+        .first()
+        .copied()
+        .unwrap_or(SsaVal { id: 0, ty: val_ty });
+    let raised = xfb.hloml().raise(ev, res_ty);
+    xfb.func_return(&[raised]);
+    ctx.module_builder.add_function(xfb.finish());
+
+    (
+        fb.hloml().make_closure(&retc_sym, 1, &[]),
+        fb.hloml().make_closure(&exnc_sym, 1, &[]),
+    )
 }
 
 /// Formats a [`ModPath`] as a dotted string (`"Effect.Deep"`).
@@ -2164,7 +2564,7 @@ pub fn lower_expr(
         } => lower_let_op_expr(ctx, fb, let_op, first, ands, *body, expected_ty)?,
         Expr::LetLocalItem { item, body } => lower_let_local_item(ctx, fb, item, *body)?,
         Expr::Function(fexpr) => lower_function_expr(ctx, fb, fexpr, expected_ty)?,
-        Expr::Apply { func, args } => apply_expression(ctx, fb, *func, args, expected_ty)?,
+        Expr::Apply { func, args } => apply_expression(ctx, fb, expr_id, *func, args, expected_ty)?,
         Expr::Match { scrutinee, arms } => {
             lower_match_expr(ctx, fb, *scrutinee, arms, expected_ty, node.span)?
         }
@@ -2268,11 +2668,13 @@ fn lower_scoped_let_expr(
     let saved = ctx.val_env.clone();
     let saved_m = ctx.mod_env.clone();
     let saved_p = ctx.fn_params.clone();
+    let saved_z = ctx.zero_cap_fns.clone();
     let _ = lower_let_group(ctx, fb, rec_flag, bindings)?;
     let out = lower_expr(ctx, fb, body)?;
     ctx.val_env = saved;
     ctx.mod_env = saved_m;
     ctx.fn_params = saved_p;
+    ctx.zero_cap_fns = saved_z;
     Ok(out)
 }
 
@@ -2402,13 +2804,19 @@ fn lower_let_op_expr(
     let mut cap_names = Vec::new();
     let mut cap_vals = Vec::new();
     for name in free_names {
-        if let Some(&v) = ctx.val_env.get(&name) {
+        if let Some(&v) = ctx.val_env.get(&name)
+            && ctx
+                .zero_cap_fns
+                .get(&name)
+                .is_none_or(|z| z.defining_ssa_id != Some(v.id))
+        {
             cap_names.push(name);
             cap_vals.push(v);
         }
     }
     let saved = ctx.val_env.clone();
     let saved_m = ctx.mod_env.clone();
+    let saved_z = ctx.zero_cap_fns.clone();
     let cont_sym = ctx.fresh_symbol("letop_k");
     let v_ty = MlirType::Hloml(HlomlType::Val);
     let mut arg_tys: Vec<MlirType> = cap_vals.iter().map(|v| v.ty).collect();
@@ -2419,6 +2827,15 @@ fn lower_let_op_expr(
     for (cname, &cv) in cap_names.iter().zip(kfb.entry_args().iter()) {
         ctx.val_env.insert(cname.clone(), cv);
     }
+    let mut sub_z = BTreeMap::new();
+    for (zk, zv) in &saved_z {
+        if !ctx.val_env.contains_key(zk) {
+            let mut updated = zv.clone();
+            updated.defining_ssa_id = None;
+            sub_z.insert(zk.clone(), updated);
+        }
+    }
+    ctx.zero_cap_fns = sub_z;
     let param_val = kfb
         .entry_args()
         .last()
@@ -2432,6 +2849,7 @@ fn lower_let_op_expr(
     ctx.module_builder.add_function(kfb.finish());
     ctx.val_env = saved;
     ctx.mod_env = saved_m;
+    ctx.zero_cap_fns = saved_z;
 
     let k_cl = fb.hloml().make_closure(&cont_sym, 1, &cap_vals);
     let op_cl = resolve_letop_closure(ctx, fb, let_op, cl_ty);
@@ -2524,13 +2942,10 @@ fn lower_construct_expr(
                     "hloml.make_exn",
                     &ops,
                     vec![
-                        (
-                            String::from("exn"),
-                            olang_mlir::builder::MlirAttr::Str(cname.to_owned()),
-                        ),
+                        (String::from("exn"), MlirAttr::Str(cname.to_owned())),
                         (
                             String::from("dynamic_tag"),
-                            olang_mlir::builder::MlirAttr::Flag(AttrFlag::Enabled),
+                            MlirAttr::Flag(AttrFlag::Enabled),
                         ),
                     ],
                     MlirType::Hloml(HlomlType::Adt),
@@ -2891,11 +3306,24 @@ fn lower_index_expr(
     if bracket == IndexBracket::Paren
         && let [sole_idx] = idx_vals.as_slice()
     {
+        let storage = ctx.typed.expr_array_storage_kind(base);
         if let Some(rhs_id) = assign {
             let rhs = lower_expr(ctx, fb, rhs_id)?;
-            return Ok(fb.hloml().array_set(container, *sole_idx, rhs));
+            return Ok(match storage {
+                ArrayStorageKind::UniformFloat64 => {
+                    fb.hloml()
+                        .float_array_set(container, *sole_idx, rhs, BoundsCheckMode::Checked)
+                }
+                ArrayStorageKind::GenericValue => fb.hloml().array_set(container, *sole_idx, rhs),
+            });
         }
-        return Ok(fb.hloml().array_get(container, *sole_idx, res_ty));
+        return Ok(match storage {
+            ArrayStorageKind::UniformFloat64 => {
+                fb.hloml()
+                    .float_array_get(container, *sole_idx, BoundsCheckMode::Checked)
+            }
+            ArrayStorageKind::GenericValue => fb.hloml().array_get(container, *sole_idx, res_ty),
+        });
     }
     if bracket == IndexBracket::Brace {
         return lower_bigarray_brace_index(ctx, fb, container, &idx_vals, assign, res_ty);
@@ -3218,17 +3646,22 @@ fn lower_assert_expr(
     Ok(fb.hloml().const_unit())
 }
 
-/// Lowers an elaborated [`TypedModule`] into a typed [`MlirModuleSpec`] in the `hloml` dialect.
+/// Lowers an elaborated [`TypedModule`] with an [`ImportedOcmxTable`] into an [`MlirModuleSpec`]
+/// and its exported [`OcmxExportSymbol`] descriptors.
 ///
 /// # Arguments
 /// * `typed` - Elaborated `.ml` or `.mli` [`TypedModule`] from `olang-sema`.
+/// * `imported_ocmx` - Imported cross-module `.ocmx` symbol and snippet table.
 ///
 /// # Returns
-/// Complete [`MlirModuleSpec`] ready for MLIR/IRDL verification.
+/// Pair `(module_spec, exported_ocmx_symbols)`.
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] if any AST handle inside `typed` is out of bounds.
-pub fn lower_typed_module_to_spec(typed: &TypedModule) -> OlangResult<MlirModuleSpec> {
+pub fn lower_typed_module_with_ocmx(
+    typed: &TypedModule,
+    imported_ocmx: &ImportedOcmxTable,
+) -> OlangResult<(MlirModuleSpec, Vec<OcmxExportSymbol>)> {
     let unit_sym = sanitize_symbol(&typed.unit_name);
     let Some(unit) = &typed.ast_unit else {
         let mut mb = MlirModuleBuilder::new();
@@ -3241,10 +3674,10 @@ pub fn lower_typed_module_to_spec(typed: &TypedModule) -> OlangResult<MlirModule
         let u = fb.hloml().const_unit();
         fb.func_return(&[u]);
         mb.add_function(fb.finish());
-        return Ok(mb.finish());
+        return Ok((mb.finish(), Vec::new()));
     };
 
-    let mut ctx = LowerCtx::new(typed, &unit.arena);
+    let mut ctx = LowerCtx::with_ocmx(typed, &unit.arena, imported_ocmx);
     let mut entry_fb = FunctionBuilder::new(
         format!("{unit_sym}__entry"),
         SymbolVisibility::Public,
@@ -3257,8 +3690,48 @@ pub fn lower_typed_module_to_spec(typed: &TypedModule) -> OlangResult<MlirModule
         None => mdesc.ssa,
     };
     entry_fb.func_return(&[final_mod]);
-    ctx.module_builder.add_function(entry_fb.finish());
-    Ok(ctx.module_builder.finish())
+    let entry_spec = entry_fb.finish();
+    let mut module_spec = std::mem::take(&mut ctx.module_builder).finish();
+    module_spec.functions.push(entry_spec);
+    let ocmx_exports = emit_public_ocmx_exports(&unit_sym, &ctx, typed, &mut module_spec);
+    Ok((module_spec, ocmx_exports))
+}
+
+/// Lowers an elaborated [`TypedModule`] into a typed [`MlirModuleSpec`] in the `hloml` dialect.
+///
+/// # Arguments
+/// * `typed` - Elaborated `.ml` or `.mli` [`TypedModule`] from `olang-sema`.
+///
+/// # Returns
+/// Complete [`MlirModuleSpec`] ready for MLIR/IRDL verification.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if any AST handle inside `typed` is out of bounds.
+pub fn lower_typed_module_to_spec(typed: &TypedModule) -> OlangResult<MlirModuleSpec> {
+    let (spec, _) = lower_typed_module_with_ocmx(typed, empty_imported_ocmx())?;
+    Ok(spec)
+}
+
+/// Lowers a [`TypedModule`] with imported `.ocmx` direct-entry summaries to `hloml` and verifies via `backend`.
+///
+/// # Arguments
+/// * `typed` - Elaborated [`TypedModule`].
+/// * `imported_ocmx` - Imported cross-module `.ocmx` direct-entry and snippet table.
+/// * `backend` - Mutable [`MlirBackendPort`] (`MeliorBackend` in production).
+///
+/// # Returns
+/// Verified canonical [`VerifiedMlirText`].
+///
+/// # Errors
+/// Returns [`OlangError`](olang_error::OlangError) on AST lowering, dialect registration, or MLIR verification failure.
+pub fn lower_typed_module_to_hloml_with_ocmx(
+    typed: &TypedModule,
+    imported_ocmx: &ImportedOcmxTable,
+    backend: &mut dyn MlirBackendPort,
+) -> OlangResult<VerifiedMlirText> {
+    let (spec, _) = lower_typed_module_with_ocmx(typed, imported_ocmx)?;
+    let engine = MlirEngine::<Unregistered>::new(backend).register_olang_dialects()?;
+    engine.build_and_verify_module(&typed.unit_name, &spec)
 }
 
 /// Lowers a [`TypedModule`] to `hloml`, registers `hloml` & `oml` IRDL dialects, and verifies the module via `backend`.
@@ -3276,9 +3749,7 @@ pub fn lower_typed_module_to_hloml(
     typed: &TypedModule,
     backend: &mut dyn MlirBackendPort,
 ) -> OlangResult<VerifiedMlirText> {
-    let spec = lower_typed_module_to_spec(typed)?;
-    let engine = MlirEngine::<Unregistered>::new(backend).register_olang_dialects()?;
-    engine.build_and_verify_module(&typed.unit_name, &spec)
+    lower_typed_module_to_hloml_with_ocmx(typed, empty_imported_ocmx(), backend)
 }
 
 /// Type-checks a `.ml` implementation unit and lowers it to verified `hloml` MLIR text.
@@ -3303,7 +3774,16 @@ pub fn lower_implementation_to_hloml(
     backend: &mut dyn MlirBackendPort,
 ) -> OlangResult<(VerifiedMlirText, Vec<SemaDiagnostic>)> {
     let typed = check_implementation(file, raw_source, config, fs)?;
-    let verified = lower_typed_module_to_hloml(&typed, backend)?;
+    let imported = match fs {
+        Some(fs_port) => ImportedOcmxTable::load_from_include_dirs(
+            &config.include_dirs,
+            fs_port,
+            None,
+            CrossModuleInlineMode::Disabled,
+        )?,
+        None => ImportedOcmxTable::default(),
+    };
+    let verified = lower_typed_module_to_hloml_with_ocmx(&typed, &imported, backend)?;
     Ok((verified, typed.warnings))
 }
 

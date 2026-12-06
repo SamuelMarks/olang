@@ -2376,10 +2376,91 @@ fn register_container_stdlib_modules(arena: &mut TypeArena, env: &mut LexicalEnv
     let int_stamp = arena.fresh_stamp();
     env.insert_module("Int", int_stamp, int_sig, None);
 
+    register_float_and_floatarray_prelude(arena, env, p);
+    register_seq_modules(arena, env, p);
+    register_list_fun_lazy_modules(arena, env, p);
+}
+
+/// Registers built-in `floatarray` plus the `Float` and `Float.Array` prelude modules.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+/// * `p` - Cached [`PreludePrims`].
+fn register_float_and_floatarray_prelude(
+    arena: &mut TypeArena,
+    env: &mut LexicalEnv,
+    p: PreludePrims,
+) {
+    let flt_arr_ty = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::ARRAY,
+        display_name: String::from("array"),
+        args: vec![p.float],
+    });
+    arena.register_type_decl(TypeDeclInfo {
+        stamp: builtin_stamps::FLOATARRAY,
+        display_name: String::from("floatarray"),
+        param_vars: Vec::new(),
+        variances: Vec::new(),
+        injectivities: Vec::new(),
+        manifest: Some(flt_arr_ty),
+        kind: SemTypeKind::Alias(flt_arr_ty),
+        private_flag: PrivateFlag::Public,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+    env.insert_type("floatarray", builtin_stamps::FLOATARRAY, None);
+
+    let mut flt_arr_mod = ModuleSigBody::default();
+    flt_arr_mod
+        .types
+        .insert(String::from("t"), builtin_stamps::FLOATARRAY);
+    let fa_ty = arena.alloc(Ty::Constr {
+        stamp: builtin_stamps::FLOATARRAY,
+        display_name: String::from("Float.Array.t"),
+        args: Vec::new(),
+    });
+    let fa_len_ty = arr(arena, fa_ty, p.int);
+    let fa_read_ty = arr2(arena, fa_ty, p.int, p.float);
+    let fa_write_tail = arr(arena, p.float, p.unit);
+    let fa_write_ty = arr2(arena, fa_ty, p.int, fa_write_tail);
+    let fa_make_ty = arr2(arena, p.int, p.float, fa_ty);
+    let fa_create_ty = arr(arena, p.int, fa_ty);
+    for (fname, fty) in [
+        ("length", fa_len_ty),
+        ("get", fa_read_ty),
+        ("unsafe_get", fa_read_ty),
+        ("set", fa_write_ty),
+        ("unsafe_set", fa_write_ty),
+        ("make", fa_make_ty),
+        ("create", fa_create_ty),
+    ] {
+        flt_arr_mod.values.insert(
+            fname.to_owned(),
+            SigValueEntry {
+                scheme: TypeScheme::mono(fty),
+                symbol_id: None,
+            },
+        );
+    }
+    let flt_arr_sig = arena.alloc_sig(SemSig::Structure(Box::new(flt_arr_mod)));
+    let flt_arr_stamp = arena.fresh_stamp();
+    env.register_module_stamp(flt_arr_stamp, flt_arr_sig);
+
     let mut flt_mod = ModuleSigBody::default();
     flt_mod
         .types
         .insert(String::from("t"), PrimTy::Float.builtin_stamp());
+    flt_mod
+        .types
+        .insert(String::from("floatarray"), builtin_stamps::FLOATARRAY);
+    flt_mod.modules.insert(
+        String::from("Array"),
+        SigModuleEntry {
+            stamp: flt_arr_stamp,
+            sig_id: flt_arr_sig,
+        },
+    );
     flt_mod.values.insert(
         String::from("compare"),
         SigValueEntry {
@@ -2390,9 +2471,6 @@ fn register_container_stdlib_modules(arena: &mut TypeArena, env: &mut LexicalEnv
     let flt_sig = arena.alloc_sig(SemSig::Structure(Box::new(flt_mod)));
     let flt_stamp = arena.fresh_stamp();
     env.insert_module("Float", flt_stamp, flt_sig, None);
-
-    register_seq_modules(arena, env, p);
-    register_list_fun_lazy_modules(arena, env, p);
 }
 
 /// Registers `Array` and `Iarray` prelude modules.
@@ -2426,25 +2504,42 @@ fn register_seq_modules(arena: &mut TypeArena, env: &mut LexicalEnv, p: PreludeP
                 symbol_id: None,
             },
         );
-        m.values.insert(
-            String::from("get"),
-            SigValueEntry {
-                scheme: TypeScheme {
-                    vars: vec![v],
-                    body: get_fn,
-                },
-                symbol_id: None,
-            },
-        );
-        if mutable_set {
-            let set_tail = arr(arena, tv, p.unit);
-            let set_fn = arr2(arena, cty, p.int, set_tail);
+        for gname in ["get", "unsafe_get"] {
             m.values.insert(
-                String::from("set"),
+                gname.to_owned(),
                 SigValueEntry {
                     scheme: TypeScheme {
                         vars: vec![v],
-                        body: set_fn,
+                        body: get_fn,
+                    },
+                    symbol_id: None,
+                },
+            );
+        }
+        if mutable_set {
+            m.types
+                .insert(String::from("floatarray"), builtin_stamps::FLOATARRAY);
+            let set_tail = arr(arena, tv, p.unit);
+            let set_fn = arr2(arena, cty, p.int, set_tail);
+            for sname in ["set", "unsafe_set"] {
+                m.values.insert(
+                    sname.to_owned(),
+                    SigValueEntry {
+                        scheme: TypeScheme {
+                            vars: vec![v],
+                            body: set_fn,
+                        },
+                        symbol_id: None,
+                    },
+                );
+            }
+            let make_fn = arr2(arena, p.int, tv, cty);
+            m.values.insert(
+                String::from("make"),
+                SigValueEntry {
+                    scheme: TypeScheme {
+                        vars: vec![v],
+                        body: make_fn,
                     },
                     symbol_id: None,
                 },

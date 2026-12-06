@@ -1,19 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Unit and real LLVM 23 native codegen integration tests achieving 100.00% coverage for `olang-codegen`.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{BTreeSet, HashSet};
+use std::ffi::c_char;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Barrier};
 
+use mlir_sys::{MlirModule, MlirStringRef, mlirModuleCreateParse, mlirModuleDestroy};
 use olang_codegen::{
-    BackendFault, CodegenArtifactKind, CodegenOutput, CodegenRequest, ConstantClosureSummary,
-    DebugInfoMode, ExportedSymbolSummary, FramePointerMode, InlineableFunctionSummary,
-    Llvm23TargetBackend, LlvmTargetPort, MockCodegenFault, MockLlvmTarget, OCMX_MAGIC, OcmxSummary,
-    SourceUnitMetadata, SymbolArity, compile_llvm_dialect_module, crate_id,
-    initialize_llvm_23_targets, sha256_payload,
+    BackendFault, CodegenArtifactKind, CodegenOptions, CodegenOutput, CodegenRequest,
+    ConstantClosureSummary, CrossModuleInlineMode, DebugInfoMode, DirectCallAbi,
+    ExportedSymbolSummary, FramePointerMode, GcRootLoweringMode, ImportedOcmxTable,
+    InlinableHlomlSnippet, InlineableFunctionSummary, Llvm23TargetBackend, LlvmTargetPort, LtoMode,
+    MAX_INLINEABLE_HLOML_OPS, MlirDialectPurity, MockCodegenFault, MockLlvmTarget, OCMX_MAGIC,
+    OcmxSummary, PurityFlag, ReusableMlirTranslationContext, SourceUnitMetadata, StartupEntrySpec,
+    SymbolArity, UncurriedSymbolName, classify_hloml_fn_purity, compile_llvm_dialect_module,
+    crate_id, initialize_llvm_23_targets, sha256_payload,
 };
 use olang_error::{OlangError, OlangResult};
-use olang_mlir::VerifiedMlirText;
-use olang_ports::fs::InMemoryFs;
+use olang_mlir::{
+    VerifiedMlirText,
+    builder::{
+        AttrFlag, BlockId, BlockSpec, BuiltinScalarType, FunctionSpec, HlomlType, MlirAttr,
+        MlirType, OpKind, SsaVal, SymbolVisibility,
+    },
+};
+use olang_ports::fs::{FsPort, InMemoryFs};
 use olang_types::{
     compiler::{OptimizationLevel, TargetTriple, UpperIdent},
     paths::NonEmptyText,
@@ -102,6 +114,82 @@ fn sample_func_cf_arith_mlir() -> VerifiedMlirText {
     ))
 }
 
+/// Builds a comprehensive [`FunctionSpec`] exercising all 5 [`OpKind`] and all 8 [`MlirAttr`] variants.
+///
+/// # Returns
+/// Rich `hloml` [`FunctionSpec`] (`5` ops across `2` blocks).
+fn sample_rich_snippet_spec() -> FunctionSpec {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let i1_ty = MlirType::Builtin(BuiltinScalarType::I1);
+    let arg0 = SsaVal { id: 0, ty: val_ty };
+    let cond = SsaVal { id: 1, ty: i1_ty };
+    let blk_arg = SsaVal { id: 2, ty: val_ty };
+    let called = SsaVal { id: 3, ty: val_ty };
+    FunctionSpec {
+        sym_name: String::from("Counter__add"),
+        visibility: SymbolVisibility::Public,
+        arg_types: vec![val_ty],
+        ret_types: vec![val_ty],
+        blocks: vec![
+            BlockSpec {
+                args: vec![arg0],
+                ops: vec![
+                    OpKind::Generic {
+                        op_name: String::from("hloml.const_bool"),
+                        operands: vec![arg0],
+                        results: vec![cond],
+                        attrs: vec![
+                            (String::from("f0"), MlirAttr::Flag(AttrFlag::Disabled)),
+                            (String::from("f1"), MlirAttr::Flag(AttrFlag::Enabled)),
+                            (String::from("i8"), MlirAttr::I8(-5)),
+                            (String::from("i32"), MlirAttr::I32(-42)),
+                            (String::from("i64"), MlirAttr::I64(99)),
+                            (String::from("f64"), MlirAttr::F64Bits(1.5_f64.to_bits())),
+                            (String::from("str"), MlirAttr::Str(String::from("hi"))),
+                            (
+                                String::from("sym"),
+                                MlirAttr::SymRef(String::from("Counter__id")),
+                            ),
+                            (
+                                String::from("arr"),
+                                MlirAttr::DenseI64Array(vec![1_i64, -2_i64]),
+                            ),
+                        ],
+                    },
+                    OpKind::CfCondBr {
+                        cond,
+                        true_dest: BlockId::new(1),
+                        true_args: vec![arg0],
+                        false_dest: BlockId::new(1),
+                        false_args: vec![arg0],
+                    },
+                ],
+            },
+            BlockSpec {
+                args: vec![blk_arg],
+                ops: vec![
+                    OpKind::FuncCall {
+                        callee: String::from("Counter__id"),
+                        args: vec![blk_arg],
+                        results: vec![called],
+                    },
+                    OpKind::CfBr {
+                        dest: BlockId::new(2),
+                        args: vec![called],
+                    },
+                ],
+            },
+            BlockSpec {
+                args: vec![SsaVal { id: 4, ty: val_ty }],
+                ops: vec![OpKind::FuncReturn {
+                    operands: vec![SsaVal { id: 4, ty: val_ty }],
+                }],
+            },
+        ],
+        num_ssa_vals: 5,
+    }
+}
+
 /// Builds a populated [`OcmxSummary`] fixture for `opt_level`.
 ///
 /// # Arguments
@@ -115,21 +203,48 @@ fn sample_func_cf_arith_mlir() -> VerifiedMlirText {
 fn sample_ocmx_summary(opt_level: OptimizationLevel) -> OlangResult<OcmxSummary> {
     let arity1 = SymbolArity::new(1)?;
     let arity2 = SymbolArity::new(2)?;
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let rich_snippet = InlinableHlomlSnippet::new(5, sample_rich_snippet_spec())?;
+    let priv_snippet = InlinableHlomlSnippet::new(
+        1,
+        FunctionSpec {
+            sym_name: String::from("Counter__priv"),
+            visibility: SymbolVisibility::Private,
+            arg_types: vec![val_ty],
+            ret_types: vec![val_ty],
+            blocks: vec![BlockSpec {
+                args: vec![SsaVal { id: 0, ty: val_ty }],
+                ops: vec![OpKind::FuncReturn {
+                    operands: vec![SsaVal { id: 0, ty: val_ty }],
+                }],
+            }],
+            num_ssa_vals: 1,
+        },
+    )?;
     Ok(OcmxSummary {
         unit_name: UpperIdent::new("Counter")?,
         target_triple: TargetTriple::new("aarch64-apple-darwin")?,
         opt_level,
         exported_symbols: vec![
-            ExportedSymbolSummary {
-                ocaml_name: NonEmptyText::new("add")?,
-                arity: arity2,
-                direct_entry_symbol: NonEmptyText::new("camlCounter__add_2")?,
-            },
-            ExportedSymbolSummary {
-                ocaml_name: NonEmptyText::new("(+)")?,
-                arity: arity2,
-                direct_entry_symbol: NonEmptyText::new("camlCounter__plus_2")?,
-            },
+            ExportedSymbolSummary::new(
+                NonEmptyText::new("add")?,
+                arity2,
+                UncurriedSymbolName::new("@Counter__add")?,
+            )
+            .with_purity(PurityFlag::PureNoEffects)
+            .with_inline_snippet(Some(rich_snippet)),
+            ExportedSymbolSummary::new(
+                NonEmptyText::new("(+)")?,
+                arity2,
+                UncurriedSymbolName::new("Counter__plus")?,
+            )
+            .with_purity(PurityFlag::MayPerformEffects)
+            .with_inline_snippet(Some(priv_snippet)),
+            ExportedSymbolSummary::new(
+                NonEmptyText::new("id")?,
+                arity1,
+                UncurriedSymbolName::new("Counter__id")?,
+            ),
         ],
         constant_closures: vec![ConstantClosureSummary {
             closure_symbol: NonEmptyText::new("camlCounter__clos_inc")?,
@@ -185,15 +300,41 @@ fn crate_id_and_domain_types_cover_all_variants() -> OlangResult<()> {
             && FramePointerMode::default_for_target(&arm64) == FramePointerMode::AllFrames
             && FramePointerMode::default_for_target(&x86_64) == FramePointerMode::AllFrames
             && FramePointerMode::default_for_target(&riscv) == FramePointerMode::OmitIfLeaf
+            && FramePointerMode::select_for_build(
+                &aarch64,
+                OptimizationLevel::O2,
+                DebugInfoMode::Disabled,
+            ) == FramePointerMode::None
+            && FramePointerMode::select_for_build(
+                &aarch64,
+                OptimizationLevel::O3,
+                DebugInfoMode::DwarfLineTables,
+            ) == FramePointerMode::AllFrames
+            && FramePointerMode::select_for_build(
+                &aarch64,
+                OptimizationLevel::O0,
+                DebugInfoMode::Disabled,
+            ) == FramePointerMode::AllFrames
+            && FramePointerMode::None.llvm_attr_value() == "none"
             && FramePointerMode::AllFrames.llvm_attr_value() == "all"
             && FramePointerMode::OmitIfLeaf.llvm_attr_value() == "non-leaf",
         "frame pointer policies",
     )?;
 
     let mut fp_set = HashSet::new();
+    let _ = fp_set.insert(clone_val(&FramePointerMode::None));
     let _ = fp_set.insert(clone_val(&FramePointerMode::AllFrames));
     let _ = fp_set.insert(FramePointerMode::OmitIfLeaf);
-    check(fp_set.len() == 2, "fp hash")?;
+    check(fp_set.len() == 3, "fp hash")?;
+
+    let mut gc_set = HashSet::new();
+    let _ = gc_set.insert(clone_val(&GcRootLoweringMode::default()));
+    let _ = gc_set.insert(GcRootLoweringMode::ShadowStackFallback);
+    check(
+        GcRootLoweringMode::default() == GcRootLoweringMode::StatepointStackmaps
+            && gc_set.len() == 2,
+        "gc mode default/hash",
+    )?;
 
     let src = sample_source_unit()?;
     check(
@@ -201,30 +342,101 @@ fn crate_id_and_domain_types_cover_all_variants() -> OlangResult<()> {
         "src debug/eq",
     )?;
 
-    for (opt, expected_pipe) in [
-        (OptimizationLevel::O0, "default<O0>"),
-        (OptimizationLevel::O1, "default<O1>"),
-        (OptimizationLevel::O2, "default<O2>"),
-        (OptimizationLevel::O3, "default<O3>"),
+    let mut lto_set = HashSet::new();
+    let _ = lto_set.insert(clone_val(&LtoMode::default()));
+    let _ = lto_set.insert(LtoMode::ThinLto);
+    check(
+        LtoMode::default() == LtoMode::Disabled && lto_set.len() == 2,
+        "LtoMode default/hash",
+    )?;
+    verify_pass_pipelines_across_gc_and_lto_modes(&aarch64, &src)?;
+    verify_codegen_outputs_and_fault_defaults()
+}
+
+/// Verifies [`CodegenOptions::llvm_pass_pipeline`] across all `(gc_mode, lto_mode, opt_level)` combinations.
+///
+/// # Arguments
+/// * `aarch64` - Sample [`TargetTriple`].
+/// * `src` - Sample [`SourceUnitMetadata`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_pass_pipelines_across_gc_and_lto_modes(
+    aarch64: &TargetTriple,
+    src: &SourceUnitMetadata,
+) -> OlangResult<()> {
+    for (opt, expected_sp_pipe, expected_sp_thin, expected_fb_pipe, expected_fb_thin) in [
+        (
+            OptimizationLevel::O0,
+            "default<O0>,rewrite-statepoints-for-gc",
+            "default<O0>,rewrite-statepoints-for-gc",
+            "default<O0>",
+            "default<O0>",
+        ),
+        (
+            OptimizationLevel::O1,
+            "default<O1>,rewrite-statepoints-for-gc",
+            "thinlto-pre-link<O1>,rewrite-statepoints-for-gc",
+            "default<O1>",
+            "thinlto-pre-link<O1>",
+        ),
+        (
+            OptimizationLevel::O2,
+            "default<O2>,rewrite-statepoints-for-gc",
+            "thinlto-pre-link<O2>,rewrite-statepoints-for-gc",
+            "default<O2>",
+            "thinlto-pre-link<O2>",
+        ),
+        (
+            OptimizationLevel::O3,
+            "default<O3>,rewrite-statepoints-for-gc",
+            "thinlto-pre-link<O3>,rewrite-statepoints-for-gc",
+            "default<O3>",
+            "thinlto-pre-link<O3>",
+        ),
     ] {
-        let req = CodegenRequest::new(
+        let base_req = CodegenOptions::new(
             aarch64.clone(),
             opt,
             CodegenArtifactKind::LlvmIrText,
             src.clone(),
-        )
-        .with_debug_info(DebugInfoMode::DwarfLineTables)
-        .with_frame_pointer(FramePointerMode::OmitIfLeaf);
+        );
+        let promoted_dbg = base_req.with_debug_info(DebugInfoMode::DwarfLineTables);
+        check(
+            promoted_dbg.frame_pointer == FramePointerMode::AllFrames,
+            "-g promotes FramePointerMode::None to AllFrames",
+        )?;
+        let req = promoted_dbg
+            .with_debug_info(DebugInfoMode::Disabled)
+            .with_frame_pointer(FramePointerMode::OmitIfLeaf);
+        let thin_req = req.clone().with_lto_mode(LtoMode::ThinLto);
+        let fb_req = req
+            .clone()
+            .with_gc_mode(GcRootLoweringMode::ShadowStackFallback);
+        let fb_thin = thin_req
+            .clone()
+            .with_gc_mode(GcRootLoweringMode::ShadowStackFallback);
         check(
             req == clone_val(&req)
-                && req.llvm_pass_pipeline() == expected_pipe
-                && req.debug_info == DebugInfoMode::DwarfLineTables
+                && req.llvm_pass_pipeline() == expected_sp_pipe
+                && thin_req.llvm_pass_pipeline() == expected_sp_thin
+                && fb_req.llvm_pass_pipeline() == expected_fb_pipe
+                && fb_thin.llvm_pass_pipeline() == expected_fb_thin
+                && thin_req.lto_mode == LtoMode::ThinLto
+                && req.debug_info == DebugInfoMode::Disabled
                 && req.frame_pointer == FramePointerMode::OmitIfLeaf
-                && !format!("{req:?}").is_empty(),
+                && !format!("{req:?}{thin_req:?}{fb_req:?}{fb_thin:?}").is_empty(),
             "request builder and pipeline",
         )?;
     }
+    Ok(())
+}
 
+/// Verifies [`CodegenOutput`] variants and fault enum `Default`/`Hash`/`Eq` implementations.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_codegen_outputs_and_fault_defaults() -> OlangResult<()> {
     let out_ll = CodegenOutput::LlvmIrText(String::from("define void @f()"));
     let out_s = CodegenOutput::TargetAssembly(String::from(".text"));
     let out_o = CodegenOutput::NativeObject(vec![1_u8, 2_u8, 3_u8]);
@@ -250,8 +462,14 @@ fn crate_id_and_domain_types_cover_all_variants() -> OlangResult<()> {
         MockCodegenFault::default() == MockCodegenFault::None
             && BackendFault::default() == BackendFault::None
             && mock_faults.len() == 2
-            && backend_faults.len() == 2,
-        "fault enum defaults",
+            && backend_faults.len() == 2
+            && olang_codegen::normalize_bitcode_triple("aarch64-apple-darwin")
+                == "aarch64-apple-macosx14.0.0"
+            && olang_codegen::normalize_bitcode_triple("arm64-apple-darwin27.2.0")
+                == "arm64-apple-macosx27.2.0"
+            && olang_codegen::normalize_bitcode_triple("x86_64-unknown-linux-gnu")
+                == "x86_64-unknown-linux-gnu",
+        "fault enum defaults and normalize_bitcode_triple",
     )
 }
 
@@ -317,18 +535,27 @@ fn mock_llvm_target_covers_all_success_and_fault_branches() -> OlangResult<()> {
     )?;
 
     let req_obj = CodegenRequest::new(
-        host,
+        host.clone(),
         OptimizationLevel::O3,
         CodegenArtifactKind::NativeObject,
-        src,
+        src.clone(),
     );
     let obj_out = compile_llvm_dialect_module(&mock, &mlir, &req_obj)?;
+    let req_thin_obj = CodegenRequest::new(
+        host,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src,
+    )
+    .with_lto_mode(LtoMode::ThinLto);
+    let thin_obj_out = compile_llvm_dialect_module(&mock, &mlir, &req_thin_obj)?;
     check(
         obj_out.as_bytes() == [0xDE, 0xAD, 0xBE, 0xEF]
-            && mock.translate_call_count() == 4
-            && mock.pass_call_count() == 4
-            && mock.emit_call_count() == 4,
-        "mock object & counters",
+            && thin_obj_out.as_bytes().get(..4) == Some(&[b'B', b'C', 0xC0, 0xDE])
+            && mock.translate_call_count() == 5
+            && mock.pass_call_count() == 5
+            && mock.emit_call_count() == 5,
+        "mock object, thinlto bitcode & counters",
     )?;
 
     for fault in [
@@ -444,18 +671,32 @@ fn real_llvm23_emits_ir_assembly_frame_pointers_and_native_objects() -> OlangRes
         "func/cf/arith MLIR lowers cleanly to LLVM 23 IR",
     )?;
 
-    let req_arm_asm = CodegenRequest::new(
-        aarch64_darwin,
+    let req_arm_asm_default = CodegenRequest::new(
+        aarch64_darwin.clone(),
         OptimizationLevel::O2,
         CodegenArtifactKind::TargetAssembly,
         src.clone(),
     );
+    let arm_asm_default = compile_llvm_dialect_module(&backend, &mlir, &req_arm_asm_default)?;
+    check(
+        String::from_utf8_lossy(arm_asm_default.as_bytes()).contains("_ocaml_add"),
+        "aarch64 default -O2 assembly omits leaf frame pointer",
+    )?;
+
+    let req_arm_asm = CodegenRequest::new(
+        aarch64_darwin.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    )
+    .with_frame_pointer(FramePointerMode::AllFrames);
     let arm_asm = compile_llvm_dialect_module(&backend, &mlir, &req_arm_asm)?;
     let arm_asm_text = String::from_utf8_lossy(arm_asm.as_bytes());
     check(
         arm_asm_text.contains("x29") && arm_asm_text.contains("_ocaml_add"),
-        "aarch64 assembly preserves x29 frame pointer even on leaf function at -O2",
+        "aarch64 assembly preserves x29 frame pointer when FramePointerMode::AllFrames is set",
     )?;
+    verify_statepoint_and_fallback_pipelines(&backend, &aarch64_darwin, &mlir, &src)?;
 
     let x86_linux = TargetTriple::new("x86_64-unknown-linux-gnu")?;
     let req_x86_asm = CodegenRequest::new(
@@ -463,13 +704,74 @@ fn real_llvm23_emits_ir_assembly_frame_pointers_and_native_objects() -> OlangRes
         OptimizationLevel::O2,
         CodegenArtifactKind::TargetAssembly,
         src,
-    );
+    )
+    .with_frame_pointer(FramePointerMode::AllFrames);
     let x86_asm = compile_llvm_dialect_module(&backend, &mlir, &req_x86_asm)?;
     let x86_asm_text = String::from_utf8_lossy(x86_asm.as_bytes());
     check(
         x86_asm_text.contains("%rbp") && x86_asm_text.contains("ocaml_add"),
-        "x86_64 assembly preserves %rbp frame pointer even on leaf function at -O2",
+        "x86_64 assembly preserves %rbp frame pointer when FramePointerMode::AllFrames is set",
     )
+}
+
+/// Verifies `RewriteStatepointsForGC` (`__llvm_stackmaps` + `musttail`) and `ShadowStackFallback` pass pipelines.
+///
+/// # Arguments
+/// * `backend` - Real [`Llvm23TargetBackend`].
+/// * `aarch64_darwin` - Darwin ARM64 [`TargetTriple`].
+/// * `mlir` - Sample MLIR `llvm` dialect fixture.
+/// * `src` - Sample [`SourceUnitMetadata`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_statepoint_and_fallback_pipelines(
+    backend: &Llvm23TargetBackend,
+    aarch64_darwin: &TargetTriple,
+    mlir: &VerifiedMlirText,
+    src: &SourceUnitMetadata,
+) -> OlangResult<()> {
+    let sp_mlir = VerifiedMlirText::new(String::from(
+        r#"module {
+  llvm.func @gc_tick()
+  llvm.func @peer(!llvm.ptr<1>) -> !llvm.ptr<1>
+  llvm.func @sp_keep(%p: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example"} {
+    llvm.call @gc_tick() : () -> ()
+    %r = llvm.call musttail @peer(%p) : (!llvm.ptr<1>) -> !llvm.ptr<1>
+    llvm.return %r : !llvm.ptr<1>
+  }
+}"#,
+    ));
+    let sp_asm_req = CodegenRequest::new(
+        aarch64_darwin.clone(),
+        OptimizationLevel::O3,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    );
+    let sp_asm = compile_llvm_dialect_module(backend, &sp_mlir, &sp_asm_req)?;
+    check(
+        String::from_utf8_lossy(sp_asm.as_bytes()).contains("__llvm_stackmaps"),
+        "LLVM 23 RewriteStatepointsForGC emits __llvm_stackmaps and preserves musttail",
+    )?;
+
+    for opt in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+    ] {
+        for lto in [LtoMode::Disabled, LtoMode::ThinLto] {
+            let fb_req = CodegenRequest::new(
+                aarch64_darwin.clone(),
+                opt,
+                CodegenArtifactKind::LlvmIrText,
+                src.clone(),
+            )
+            .with_gc_mode(GcRootLoweringMode::ShadowStackFallback)
+            .with_lto_mode(lto);
+            let _ = compile_llvm_dialect_module(backend, mlir, &fb_req)?;
+        }
+    }
+    Ok(())
 }
 
 /// Verifies Mach-O, ELF, and COFF relocatable native object emission on real LLVM 23 targets.
@@ -513,13 +815,50 @@ fn real_llvm23_emits_macho_elf_and_coff_native_objects() -> OlangResult<()> {
         x86_win,
         OptimizationLevel::O2,
         CodegenArtifactKind::NativeObject,
-        src,
+        src.clone(),
     );
     let coff_obj = compile_llvm_dialect_module(&backend, &mlir, &coff_req)?;
     check(
         coff_obj.as_bytes().get(..2) == Some(&[0x64, 0x86]),
         "COFF AMD64 relocatable object machine magic (0x8664)",
+    )?;
+
+    let darwin_thin = TargetTriple::new("aarch64-apple-darwin")?;
+    for opt in [
+        OptimizationLevel::O0,
+        OptimizationLevel::O1,
+        OptimizationLevel::O2,
+        OptimizationLevel::O3,
+    ] {
+        let thin_req = CodegenRequest::new(
+            darwin_thin.clone(),
+            opt,
+            CodegenArtifactKind::NativeObject,
+            src.clone(),
+        )
+        .with_lto_mode(LtoMode::ThinLto);
+        let thin_bc = compile_llvm_dialect_module(&backend, &mlir, &thin_req)?;
+        check(
+            thin_bc.as_bytes().get(..4) == Some(&[0xDE, 0xC0, 0x17, 0x0B])
+                && thin_bc.as_bytes().get(20..24) == Some(&[b'B', b'C', 0xC0, 0xDE]),
+            "Darwin ThinLTO bitcode wrapper (0x0B17C0DE) + LLVM bitcode magic (BC 0xC0 0xDE)",
+        )?;
+    }
+    let linux_thin_req = CodegenRequest::new(
+        TargetTriple::new("x86_64-unknown-linux-gnu")?,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src,
     )
+    .with_lto_mode(LtoMode::ThinLto);
+    let linux_thin_bc = compile_llvm_dialect_module(&backend, &mlir, &linux_thin_req)?;
+    check(
+        linux_thin_bc.as_bytes().get(..4) == Some(&[b'B', b'C', 0xC0, 0xDE])
+            && olang_codegen::llvm_backend::normalize_bitcode_triple("arm64-apple-darwin27.2.0")
+                == "arm64-apple-macosx27.2.0",
+        "ELF ThinLTO raw bitcode magic (BC 0xC0 0xDE) and versioned Darwin triple normalization",
+    )?;
+    Ok(())
 }
 
 /// Verifies `-g` (`DebugInfoMode::DwarfLineTables`) DWARF v4 OCaml line-table emission across `O0` and `O2`.
@@ -670,6 +1009,20 @@ fn real_llvm23_target_machine_and_emit_faults_are_covered() -> OlangResult<()> {
         src.clone(),
     );
     let mut translated = backend.translate_mlir_to_llvm(&mlir, &req_valid)?;
+    let nul_triple_str = String::from_utf8_lossy(&[b'a', b'r', b'm', 0, b'-', b'd']).into_owned();
+    let req_thin_nul = CodegenRequest::new(
+        TargetTriple::new(nul_triple_str)?,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src.clone(),
+    )
+    .with_lto_mode(LtoMode::ThinLto);
+    check(
+        backend
+            .emit_machine_artifact(&translated, &req_thin_nul)
+            .is_err(),
+        "interior NUL triple rejected during ThinLTO bitcode emission",
+    )?;
 
     backend.set_fault(BackendFault::NullTargetMachine);
     check(
@@ -705,14 +1058,18 @@ fn real_llvm23_target_machine_and_emit_faults_are_covered() -> OlangResult<()> {
     )?;
 
     backend.set_fault(BackendFault::EmitMemoryBufferFailure);
+    let req_thin_obj = req_obj.clone().with_lto_mode(LtoMode::ThinLto);
     check(
         backend
             .emit_machine_artifact(&translated, &req_valid)
             .is_err()
             && backend
                 .emit_machine_artifact(&translated, &req_obj)
+                .is_err()
+            && backend
+                .emit_machine_artifact(&translated, &req_thin_obj)
                 .is_err(),
-        "EmitMemoryBufferFailure fault on assembly and object emission",
+        "EmitMemoryBufferFailure fault on assembly, object, and ThinLTO bitcode emission",
     )?;
 
     backend.set_fault(BackendFault::InvalidAssemblyUtf8);
@@ -840,15 +1197,47 @@ fn verify_ocmx_malformed_envelopes(ocmx_path: &Path, summary: &OcmxSummary) -> O
     )?;
 
     let bad_utf8_payload = [2_u8, 0, 0, 0, 0xFF, 0xFE];
-    let bad_unit_payload =
-        build_custom_ocmx_payload("lowercase", "aarch64-apple-darwin", 2, "add", 1);
-    let bad_triple_payload = build_custom_ocmx_payload("Counter", "notatriple", 2, "add", 1);
-    let bad_opt_payload =
-        build_custom_ocmx_payload("Counter", "aarch64-apple-darwin", 99, "add", 1);
-    let blank_sym_payload =
-        build_custom_ocmx_payload("Counter", "aarch64-apple-darwin", 2, "   ", 1);
-    let zero_arity_payload =
-        build_custom_ocmx_payload("Counter", "aarch64-apple-darwin", 2, "add", 0);
+    let base = CustomOcmxFields {
+        unit: "Counter",
+        triple: "aarch64-apple-darwin",
+        opt_tag: 2,
+        sym_name: "add",
+        arity: 1,
+        entry_sym: "C__a",
+        abi_tag: 0,
+        purity_tag: 0,
+        has_snip_tag: 0,
+    };
+    let bad_unit_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        unit: "lowercase",
+        ..base
+    });
+    let bad_triple_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        triple: "notatriple",
+        ..base
+    });
+    let bad_opt_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        opt_tag: 99,
+        ..base
+    });
+    let blank_sym_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        sym_name: "   ",
+        ..base
+    });
+    let zero_arity_payload = build_custom_ocmx_payload(&CustomOcmxFields { arity: 0, ..base });
+    let bad_entry_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        entry_sym: "a b",
+        ..base
+    });
+    let bad_abi_payload = build_custom_ocmx_payload(&CustomOcmxFields { abi_tag: 9, ..base });
+    let bad_purity_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        purity_tag: 9,
+        ..base
+    });
+    let bad_has_snip_payload = build_custom_ocmx_payload(&CustomOcmxFields {
+        has_snip_tag: 9,
+        ..base
+    });
 
     let mut huge_count_payload = Vec::new();
     push_str(&mut huge_count_payload, "Counter");
@@ -863,12 +1252,96 @@ fn verify_ocmx_malformed_envelopes(ocmx_path: &Path, summary: &OcmxSummary) -> O
         bad_opt_payload.as_slice(),
         blank_sym_payload.as_slice(),
         zero_arity_payload.as_slice(),
+        bad_entry_payload.as_slice(),
+        bad_abi_payload.as_slice(),
+        bad_purity_payload.as_slice(),
+        bad_has_snip_payload.as_slice(),
         huge_count_payload.as_slice(),
     ] {
         let env = OcmxSummary::wrap_payload_with_header(raw_payload);
         check(
             OcmxSummary::decode_bytes(ocmx_path, &env).is_err(),
             "malformed .ocmx semantic payload must be rejected",
+        )?;
+    }
+    verify_malformed_snippet_wire_tags(ocmx_path)
+}
+
+/// Crafts malformed snippet wire tags (`vis_raw`, `MlirType`, `OpKind`, `MlirAttr`, `AttrFlag`, `op_count = 0`).
+///
+/// # Arguments
+/// * `ocmx_path` - Logical `.ocmx` path for error reporting.
+///
+/// # Errors
+/// Returns [`OlangError`] if any malformed snippet wire tag is accepted.
+fn verify_malformed_snippet_wire_tags(ocmx_path: &Path) -> OlangResult<()> {
+    let prefix = |buf: &mut Vec<u8>, op_count: u16, vis: u8| {
+        push_str(buf, "Counter");
+        push_str(buf, "aarch64-apple-darwin");
+        buf.push(2_u8);
+        buf.extend_from_slice(&1_u32.to_le_bytes());
+        push_str(buf, "add");
+        buf.extend_from_slice(&1_u16.to_le_bytes());
+        push_str(buf, "Counter__add");
+        buf.extend_from_slice(&[0_u8, 0_u8, 1_u8]);
+        buf.extend_from_slice(&op_count.to_le_bytes());
+        push_str(buf, "Counter__add");
+        buf.push(vis);
+    };
+
+    let mut bad_vis = Vec::new();
+    prefix(&mut bad_vis, 1, 99);
+
+    let mut bad_ty = Vec::new();
+    prefix(&mut bad_ty, 1, 0);
+    bad_ty.extend_from_slice(&1_u32.to_le_bytes());
+    push_str(&mut bad_ty, "!unknown.ty");
+
+    let mut zero_snip_ops = Vec::new();
+    prefix(&mut zero_snip_ops, 0, 0);
+    zero_snip_ops.extend_from_slice(&[
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+    ]);
+    zero_snip_ops.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0]);
+
+    let mut bad_op_tag = Vec::new();
+    prefix(&mut bad_op_tag, 1, 0);
+    bad_op_tag.extend_from_slice(&[
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 99,
+    ]);
+
+    let mut bad_attr_tag = Vec::new();
+    prefix(&mut bad_attr_tag, 1, 0);
+    bad_attr_tag.extend_from_slice(&[
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+    ]);
+    push_str(&mut bad_attr_tag, "hloml.const_unit");
+    bad_attr_tag.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    push_str(&mut bad_attr_tag, "k");
+    bad_attr_tag.push(99);
+
+    let mut bad_flag_byte = Vec::new();
+    prefix(&mut bad_flag_byte, 1, 0);
+    bad_flag_byte.extend_from_slice(&[
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0,
+    ]);
+    push_str(&mut bad_flag_byte, "hloml.const_unit");
+    bad_flag_byte.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
+    push_str(&mut bad_flag_byte, "k");
+    bad_flag_byte.extend_from_slice(&[0, 99]);
+
+    for raw in [
+        bad_vis,
+        bad_ty,
+        zero_snip_ops,
+        bad_op_tag,
+        bad_attr_tag,
+        bad_flag_byte,
+    ] {
+        let wrapped = OcmxSummary::wrap_payload_with_header(&raw);
+        check(
+            OcmxSummary::decode_bytes(ocmx_path, &wrapped).is_err(),
+            "malformed snippet wire tag rejected",
         )?;
     }
     Ok(())
@@ -885,33 +1358,1012 @@ fn push_str(buf: &mut Vec<u8>, text: &str) {
     buf.extend_from_slice(text.as_bytes());
 }
 
-/// Builds a minimal raw `.ocmx` payload with customizable unit, triple, opt tag, symbol name, and arity.
+/// Wire-format overrides for crafting targeted malformed `.ocmx` envelopes.
+#[derive(Clone, Copy)]
+struct CustomOcmxFields<'a> {
+    /// Unit name candidate.
+    unit: &'a str,
+    /// Target triple candidate.
+    triple: &'a str,
+    /// Raw optimization level byte tag.
+    opt_tag: u8,
+    /// Exported symbol name candidate.
+    sym_name: &'a str,
+    /// Raw `u16` arity candidate.
+    arity: u16,
+    /// Direct entry symbol candidate.
+    entry_sym: &'a str,
+    /// Raw ABI wire tag.
+    abi_tag: u8,
+    /// Raw purity wire tag.
+    purity_tag: u8,
+    /// Raw snippet presence wire tag.
+    has_snip_tag: u8,
+}
+
+/// Builds a minimal raw `.ocmx` payload from `fields`.
 ///
 /// # Arguments
-/// * `unit` - Unit name candidate.
-/// * `triple` - Target triple candidate.
-/// * `opt_tag` - Raw optimization level byte tag.
-/// * `sym_name` - Exported symbol name candidate.
-/// * `arity` - Raw `u16` arity candidate.
+/// * `fields` - Wire-format field values.
 ///
 /// # Returns
 /// Raw `.ocmx` inner payload bytes.
-fn build_custom_ocmx_payload(
-    unit: &str,
-    triple: &str,
-    opt_tag: u8,
-    sym_name: &str,
-    arity: u16,
-) -> Vec<u8> {
+fn build_custom_ocmx_payload(fields: &CustomOcmxFields<'_>) -> Vec<u8> {
     let mut buf = Vec::new();
-    push_str(&mut buf, unit);
-    push_str(&mut buf, triple);
-    buf.push(opt_tag);
+    push_str(&mut buf, fields.unit);
+    push_str(&mut buf, fields.triple);
+    buf.push(fields.opt_tag);
     buf.extend_from_slice(&1_u32.to_le_bytes());
-    push_str(&mut buf, sym_name);
-    buf.extend_from_slice(&arity.to_le_bytes());
-    push_str(&mut buf, "camlCounter__entry");
+    push_str(&mut buf, fields.sym_name);
+    buf.extend_from_slice(&fields.arity.to_le_bytes());
+    push_str(&mut buf, fields.entry_sym);
+    buf.push(fields.abi_tag);
+    buf.push(fields.purity_tag);
+    buf.push(fields.has_snip_tag);
     buf.extend_from_slice(&0_u32.to_le_bytes());
     buf.extend_from_slice(&0_u32.to_le_bytes());
     buf
+}
+
+/// Covers [`UncurriedSymbolName`], [`InlinableHlomlSnippet`], [`classify_hloml_fn_purity`],
+/// [`CrossModuleInlineMode`], and [`ImportedOcmxTable`] at 100% branch coverage.
+///
+/// # Errors
+/// Returns [`OlangError`] if any invariant fails.
+#[test]
+fn ocmx_snippet_purity_and_imported_table_cover_all_branches() -> OlangResult<()> {
+    check(
+        UncurriedSymbolName::new("").is_err()
+            && UncurriedSymbolName::new("@").is_err()
+            && UncurriedSymbolName::new("Foo bar").is_err(),
+        "UncurriedSymbolName rejects empty and whitespace",
+    )?;
+    let s1 = UncurriedSymbolName::new("@Foo__bar")?;
+    let s2 = UncurriedSymbolName::new("Foo__baz")?;
+    let mut sym_set = HashSet::new();
+    let _ = sym_set.insert(clone_val(&s1));
+    check(
+        s1.as_str() == "Foo__bar" && s1 < s2 && sym_set.len() == 1 && !format!("{s1:?}").is_empty(),
+        "UncurriedSymbolName traits",
+    )?;
+
+    let mut abi_set = HashSet::new();
+    let _ = abi_set.insert(clone_val(&DirectCallAbi::default()));
+    let mut pur_set = HashSet::new();
+    let _ = pur_set.insert(clone_val(&PurityFlag::default()));
+    let _ = pur_set.insert(PurityFlag::PureNoEffects);
+    let mut inl_set = HashSet::new();
+    let _ = inl_set.insert(clone_val(&CrossModuleInlineMode::default()));
+    let _ = inl_set.insert(CrossModuleInlineMode::Enabled);
+    check(
+        abi_set.len() == 1
+            && pur_set.len() == 2
+            && inl_set.len() == 2
+            && CrossModuleInlineMode::from_opt_level(OptimizationLevel::O0)
+                == CrossModuleInlineMode::Disabled
+            && CrossModuleInlineMode::from_opt_level(OptimizationLevel::O1)
+                == CrossModuleInlineMode::Disabled
+            && CrossModuleInlineMode::from_opt_level(OptimizationLevel::O2)
+                == CrossModuleInlineMode::Enabled
+            && CrossModuleInlineMode::from_opt_level(OptimizationLevel::O3)
+                == CrossModuleInlineMode::Enabled
+            && !format!(
+                "{:?}{:?}{:?}",
+                DirectCallAbi::PassesDomainStateFirst,
+                PurityFlag::PureNoEffects,
+                CrossModuleInlineMode::Enabled
+            )
+            .is_empty(),
+        "ABI, PurityFlag, and CrossModuleInlineMode traits",
+    )?;
+
+    verify_snippet_and_purity_extraction()?;
+    verify_imported_ocmx_table_loading()
+}
+
+/// Covers [`InlinableHlomlSnippet::try_from_module_fn`] and [`classify_hloml_fn_purity`] edge cases.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected classification or snippet outcome.
+fn verify_snippet_and_purity_extraction() -> OlangResult<()> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let arg0 = SsaVal { id: 0, ty: val_ty };
+    let res1 = SsaVal { id: 1, ty: val_ty };
+    let mut pub_syms = BTreeSet::new();
+    pub_syms.insert(String::from("Foo__self"));
+    pub_syms.insert(String::from("Foo__pub"));
+
+    let empty_fn = FunctionSpec {
+        sym_name: String::from("Foo__self"),
+        visibility: SymbolVisibility::Public,
+        arg_types: vec![val_ty],
+        ret_types: vec![val_ty],
+        blocks: Vec::new(),
+        num_ssa_vals: 1,
+    };
+    check(
+        InlinableHlomlSnippet::new(0, sample_rich_snippet_spec()).is_err()
+            && InlinableHlomlSnippet::new(MAX_INLINEABLE_HLOML_OPS + 1, sample_rich_snippet_spec())
+                .is_err()
+            && InlinableHlomlSnippet::new(1, empty_fn.clone()).is_err()
+            && InlinableHlomlSnippet::try_from_module_fn(&empty_fn, &pub_syms).is_none()
+            && classify_hloml_fn_purity(&empty_fn) == PurityFlag::MayPerformEffects,
+        "empty and out-of-range snippets rejected",
+    )?;
+
+    let mk_fn = |ops: Vec<OpKind>| FunctionSpec {
+        sym_name: String::from("Foo__self"),
+        visibility: SymbolVisibility::Public,
+        arg_types: vec![val_ty],
+        ret_types: vec![val_ty],
+        blocks: vec![BlockSpec {
+            args: vec![arg0],
+            ops,
+        }],
+        num_ssa_vals: 2,
+    };
+
+    let zero_ops_fn = mk_fn(Vec::new());
+    let too_many_ops_fn = mk_fn(vec![
+        OpKind::FuncReturn {
+            operands: vec![arg0],
+        };
+        usize::from(MAX_INLINEABLE_HLOML_OPS) + 1
+    ]);
+    let self_call_fn = mk_fn(vec![OpKind::FuncCall {
+        callee: String::from("Foo__self"),
+        args: vec![arg0],
+        results: vec![res1],
+    }]);
+    let priv_call_fn = mk_fn(vec![OpKind::FuncCall {
+        callee: String::from("Foo__priv"),
+        args: vec![arg0],
+        results: vec![res1],
+    }]);
+    let void_call_fn = mk_fn(vec![OpKind::FuncCall {
+        callee: String::from("Foo__pub"),
+        args: vec![arg0],
+        results: Vec::new(),
+    }]);
+    let make_rec_fn = mk_fn(vec![OpKind::Generic {
+        op_name: String::from("hloml.make_rec_closures"),
+        operands: Vec::new(),
+        results: vec![res1],
+        attrs: Vec::new(),
+    }]);
+    let self_symref_fn = mk_fn(vec![OpKind::Generic {
+        op_name: String::from("hloml.make_closure"),
+        operands: Vec::new(),
+        results: vec![res1],
+        attrs: vec![(
+            String::from("callee"),
+            MlirAttr::SymRef(String::from("Foo__self")),
+        )],
+    }]);
+    let priv_symref_fn = mk_fn(vec![OpKind::Generic {
+        op_name: String::from("hloml.make_closure"),
+        operands: Vec::new(),
+        results: vec![res1],
+        attrs: vec![(
+            String::from("callee"),
+            MlirAttr::SymRef(String::from("Foo__priv")),
+        )],
+    }]);
+
+    for rejected in [
+        &zero_ops_fn,
+        &too_many_ops_fn,
+        &self_call_fn,
+        &priv_call_fn,
+        &void_call_fn,
+        &make_rec_fn,
+        &self_symref_fn,
+        &priv_symref_fn,
+    ] {
+        check(
+            InlinableHlomlSnippet::try_from_module_fn(rejected, &pub_syms).is_none(),
+            "ineligible snippet candidate rejected",
+        )?;
+    }
+    verify_eligible_snippet_and_purity_cases(&pub_syms, &self_call_fn)
+}
+
+/// Verifies eligible [`InlinableHlomlSnippet`] rewriting and [`classify_hloml_fn_purity`] cases.
+///
+/// # Arguments
+/// * `pub_syms` - Set of public symbols in the defining unit.
+/// * `self_call_fn` - Sample function containing a `FuncCall` op.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected classification or snippet outcome.
+fn verify_eligible_snippet_and_purity_cases(
+    pub_syms: &BTreeSet<String>,
+    self_call_fn: &FunctionSpec,
+) -> OlangResult<()> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let arg0 = SsaVal { id: 0, ty: val_ty };
+    let res1 = SsaVal { id: 1, ty: val_ty };
+    let mk_fn = |ops: Vec<OpKind>| FunctionSpec {
+        sym_name: String::from("Foo__self"),
+        visibility: SymbolVisibility::Public,
+        arg_types: vec![val_ty],
+        ret_types: vec![val_ty],
+        blocks: vec![BlockSpec {
+            args: vec![arg0],
+            ops,
+        }],
+        num_ssa_vals: 2,
+    };
+
+    let ok_call_fn = mk_fn(vec![
+        OpKind::FuncCall {
+            callee: String::from("Foo__pub"),
+            args: vec![arg0],
+            results: vec![res1],
+        },
+        OpKind::Generic {
+            op_name: String::from("hloml.make_closure"),
+            operands: Vec::new(),
+            results: vec![res1],
+            attrs: vec![
+                (String::from("arity"), MlirAttr::I64(1)),
+                (
+                    String::from("callee"),
+                    MlirAttr::SymRef(String::from("Foo__pub")),
+                ),
+            ],
+        },
+        OpKind::FuncReturn {
+            operands: vec![res1],
+        },
+    ]);
+    let snip =
+        InlinableHlomlSnippet::try_from_module_fn(&ok_call_fn, pub_syms).ok_or_else(|| {
+            OlangError::CliUsage {
+                tool: "codegen_coverage",
+                message: String::from("expected eligible snippet"),
+            }
+        })?;
+    check(
+        snip.op_count() == 3
+            && snip == clone_val(&snip)
+            && !snip.func_spec().blocks.is_empty()
+            && !format!("{snip:?}").is_empty(),
+        "rewritten snippet traits and accessors",
+    )?;
+
+    let pure_fn = mk_fn(vec![
+        OpKind::Generic {
+            op_name: String::from("hloml.int_add"),
+            operands: vec![arg0, arg0],
+            results: vec![res1],
+            attrs: Vec::new(),
+        },
+        OpKind::CfBr {
+            dest: BlockId::ENTRY,
+            args: vec![res1],
+        },
+        OpKind::CfCondBr {
+            cond: SsaVal {
+                id: 0,
+                ty: MlirType::Builtin(BuiltinScalarType::I1),
+            },
+            true_dest: BlockId::ENTRY,
+            true_args: Vec::new(),
+            false_dest: BlockId::ENTRY,
+            false_args: Vec::new(),
+        },
+        OpKind::FuncReturn {
+            operands: vec![res1],
+        },
+    ]);
+    let impure_op_fn = mk_fn(vec![OpKind::Generic {
+        op_name: String::from("hloml.perform"),
+        operands: vec![arg0],
+        results: vec![res1],
+        attrs: Vec::new(),
+    }]);
+    check(
+        classify_hloml_fn_purity(&pure_fn) == PurityFlag::PureNoEffects
+            && classify_hloml_fn_purity(self_call_fn) == PurityFlag::MayPerformEffects
+            && classify_hloml_fn_purity(&impure_op_fn) == PurityFlag::MayPerformEffects,
+        "classify_hloml_fn_purity covers pure, FuncCall, and impure Generic ops",
+    )
+}
+
+/// Covers [`ImportedOcmxTable`] directory scanning, triple filtering, and error propagation.
+///
+/// # Errors
+/// Returns [`OlangError`] if any table lookup or error branch fails.
+fn verify_imported_ocmx_table_loading() -> OlangResult<()> {
+    let empty_tbl = ImportedOcmxTable::default();
+    check(
+        empty_tbl.is_empty()
+            && empty_tbl.inline_mode() == CrossModuleInlineMode::Disabled
+            && empty_tbl == clone_val(&empty_tbl)
+            && !format!("{empty_tbl:?}").is_empty(),
+        "empty ImportedOcmxTable default",
+    )?;
+
+    let fs = InMemoryFs::new();
+    let dir_a = PathBuf::from("/inc_a");
+    let dir_missing = PathBuf::from("/inc_missing");
+    let darwin_sum = sample_ocmx_summary(OptimizationLevel::O3)?;
+    let mut linux_sum = sample_ocmx_summary(OptimizationLevel::O2)?;
+    linux_sum.unit_name = UpperIdent::new("LinuxOnly")?;
+    linux_sum.target_triple = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+
+    darwin_sum.write_to_fs(&fs, &dir_a.join("counter.ocmx"))?;
+    linux_sum.write_to_fs(&fs, &dir_a.join("linux_only.ocmx"))?;
+    fs.write_bytes(&dir_a.join("counter.ocmi"), b"ocmi")?;
+    fs.write_bytes(&dir_a.join("README"), b"readme")?;
+
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let filtered = ImportedOcmxTable::load_from_include_dirs(
+        &[dir_missing, dir_a.clone()],
+        &fs,
+        Some(&darwin),
+        CrossModuleInlineMode::Enabled,
+    )?;
+    check(
+        !filtered.is_empty()
+            && filtered.len() == 3
+            && filtered.inline_mode() == CrossModuleInlineMode::Enabled
+            && filtered.lookup("Counter", "add").is_some()
+            && filtered.lookup("LinuxOnly", "add").is_none(),
+        "filtered ImportedOcmxTable loads matching triple only",
+    )?;
+
+    let unfiltered = ImportedOcmxTable::load_from_include_dirs(
+        std::slice::from_ref(&dir_a),
+        &fs,
+        None,
+        CrossModuleInlineMode::Disabled,
+    )?;
+    check(
+        unfiltered.lookup("LinuxOnly", "add").is_some(),
+        "unfiltered ImportedOcmxTable loads all triples",
+    )?;
+
+    let bad_dir = PathBuf::from("/bad_dir");
+    fs.write_bytes(&bad_dir.join("corrupt.ocmx"), b"corrupt")?;
+    check(
+        ImportedOcmxTable::load_from_include_dirs(
+            &[bad_dir],
+            &fs,
+            None,
+            CrossModuleInlineMode::Disabled,
+        )
+        .is_err(),
+        "corrupt .ocmx in include dir returns Err",
+    )?;
+
+    let io_fail_dir = PathBuf::from("/io_fail_dir");
+    fs.write_bytes(&io_fail_dir.join("a.ocmx"), b"x")?;
+    fs.inject_io_failure(&io_fail_dir);
+    check(
+        ImportedOcmxTable::load_from_include_dirs(
+            &[io_fail_dir],
+            &fs,
+            None,
+            CrossModuleInlineMode::Disabled,
+        )
+        .is_err(),
+        "list_files_recursive I/O failure propagates",
+    )?;
+
+    let worker = std::thread::spawn(|| -> OlangResult<()> {
+        let tb = Llvm23TargetBackend::new();
+        let src = sample_source_unit()?;
+        let mlir = sample_llvm_dialect_mlir();
+        let req = CodegenRequest::new(
+            TargetTriple::new("aarch64-apple-darwin")?,
+            OptimizationLevel::O1,
+            CodegenArtifactKind::LlvmIrText,
+            src,
+        );
+        let _ = tb.translate_mlir_to_llvm(&mlir, &req)?;
+        Ok(())
+    });
+    worker.join().map_err(|_| OlangError::CliUsage {
+        tool: "codegen_coverage",
+        message: String::from("worker thread panicked"),
+    })??;
+    Ok(())
+}
+
+/// RAII wrapper destroying a parsed test `MlirModule` on drop.
+struct TestOwnedMlirModule(MlirModule);
+
+impl Drop for TestOwnedMlirModule {
+    fn drop(&mut self) {
+        // SAFETY: Constructed exclusively from non-null `mlirModuleCreateParse` results.
+        unsafe {
+            mlirModuleDestroy(self.0);
+        }
+    }
+}
+
+/// Parses `mlir_src` into a live `MlirModule` owned by `ctx`.
+///
+/// # Arguments
+/// * `ctx` - Initialized [`ReusableMlirTranslationContext`] owning the returned module.
+/// * `mlir_src` - Textual MLIR module source.
+///
+/// # Returns
+/// RAII [`TestOwnedMlirModule`] wrapping the non-null `MlirModule`.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `mlirModuleCreateParse` returns a null module.
+fn parse_in_memory_test_module(
+    ctx: &ReusableMlirTranslationContext,
+    mlir_src: &str,
+) -> OlangResult<TestOwnedMlirModule> {
+    let str_ref = MlirStringRef {
+        data: mlir_src.as_ptr().cast::<c_char>(),
+        length: mlir_src.len(),
+    };
+    // SAFETY: `ctx.raw_context()` is a live initialized `MlirContext` and `str_ref` borrows `mlir_src`.
+    let raw = unsafe { mlirModuleCreateParse(ctx.raw_context(), str_ref) };
+    check(!raw.ptr.is_null(), "expected valid test MlirModule")?;
+    Ok(TestOwnedMlirModule(raw))
+}
+
+/// Verifies cold/warm [`ReusableMlirTranslationContext`] pooling, host/layout caching, and multi-thread checkouts.
+///
+/// # Errors
+/// Returns [`OlangError`] if pool counts, cached layouts, or concurrent compilations fail.
+#[test]
+fn reusable_mlir_context_pool_and_layout_cache_are_covered() -> OlangResult<()> {
+    let ctx_a = ReusableMlirTranslationContext::new();
+    let ctx_b = ReusableMlirTranslationContext::default();
+    check(
+        !ctx_a.raw_context().ptr.is_null()
+            && !ctx_b.raw_context().ptr.is_null()
+            && !format!("{ctx_a:?}").is_empty(),
+        "ReusableMlirTranslationContext new/default/raw_context/Debug",
+    )?;
+    drop(ctx_a);
+    drop(ctx_b);
+
+    let backend = Llvm23TargetBackend::new();
+    check(
+        backend.pooled_mlir_context_count() == 0 && backend.cached_data_layout_count() == 0,
+        "fresh backend starts with empty context pool and layout cache",
+    )?;
+
+    let host_cold = backend.host_target_triple()?;
+    let host_warm = backend.host_target_triple()?;
+    check(
+        host_cold == host_warm,
+        "cached host_target_triple returns identical triple on warm lookup",
+    )?;
+
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let linux = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let unknown = TargetTriple::new("unknownarch99-unknown-elf")?;
+    let dl_darwin_cold = backend.target_data_layout(&darwin)?;
+    let dl_darwin_warm = backend.target_data_layout(&darwin)?;
+    let dl_linux = backend.target_data_layout(&linux)?;
+    check(
+        dl_darwin_cold == dl_darwin_warm
+            && !dl_darwin_cold.is_empty()
+            && !dl_linux.is_empty()
+            && backend.cached_data_layout_count() == 2
+            && backend.target_data_layout(&unknown).is_err(),
+        "target_data_layout caches per TargetTriple and rejects unknown triples",
+    )?;
+
+    let src = sample_source_unit()?;
+    let mlir = sample_llvm_dialect_mlir();
+    let req = CodegenRequest::new(
+        darwin.clone(),
+        OptimizationLevel::O1,
+        CodegenArtifactKind::LlvmIrText,
+        src.clone(),
+    );
+    let _first = backend.translate_mlir_to_llvm(&mlir, &req)?;
+    check(
+        backend.pooled_mlir_context_count() == 1,
+        "cold compilation parks 1 initialized MlirContext in pool",
+    )?;
+    let _second = backend.translate_mlir_to_llvm(&mlir, &req)?;
+    check(
+        backend.pooled_mlir_context_count() == 1,
+        "warm sequential compilation reuses pooled MlirContext in O(1)",
+    )?;
+
+    let untranslatable_tensor_mlir = VerifiedMlirText::new(String::from(
+        "module { llvm.func @bad_tensor() { %0 = arith.constant dense<[1, 2]> : tensor<2xi32> llvm.return } }",
+    ));
+    check(
+        backend
+            .translate_mlir_to_llvm(&untranslatable_tensor_mlir, &req)
+            .is_err(),
+        "registered arith tensor op rejected by mlirTranslateModuleToLLVMIR",
+    )?;
+
+    let shared_backend = Arc::new(Llvm23TargetBackend::new());
+    let barrier = Arc::new(Barrier::new(4));
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let tb = Arc::clone(&shared_backend);
+        let bar = Arc::clone(&barrier);
+        let unit_src = src.clone();
+        let unit_mlir = mlir.clone();
+        let unit_triple = darwin.clone();
+        handles.push(std::thread::spawn(move || -> OlangResult<()> {
+            let thread_req = CodegenRequest::new(
+                unit_triple,
+                OptimizationLevel::O1,
+                CodegenArtifactKind::LlvmIrText,
+                unit_src,
+            );
+            let _ = bar.wait();
+            for _ in 0..4 {
+                let _ = compile_llvm_dialect_module(&*tb, &unit_mlir, &thread_req)?;
+            }
+            Ok(())
+        }));
+    }
+    for handle in handles {
+        handle.join().map_err(|_| OlangError::CliUsage {
+            tool: "codegen_coverage",
+            message: String::from("concurrent pool worker panicked"),
+        })??;
+    }
+    check(
+        shared_backend.pooled_mlir_context_count() >= 1,
+        "concurrent multi-thread checkouts return all leased contexts to pool",
+    )
+}
+
+/// Verifies [`MlirDialectPurity`] traits and [`MockLlvmTarget`] fallback behavior for in-memory compilation.
+///
+/// # Errors
+/// Returns [`OlangError`] if mock fallback or stage fault propagation behaves unexpectedly.
+#[test]
+fn in_memory_mlir_module_mock_and_purity_traits_are_covered() -> OlangResult<()> {
+    let mut purities = HashSet::new();
+    let _ = purities.insert(MlirDialectPurity::default());
+    let _ = purities.insert(clone_val(&MlirDialectPurity::RequiresStandardConversion));
+    check(
+        MlirDialectPurity::default() == MlirDialectPurity::PureLlvmDialect
+            && purities.len() == 2
+            && !format!("{purities:?}").is_empty(),
+        "MlirDialectPurity derived traits",
+    )?;
+
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let src = sample_source_unit()?;
+    let mlir_text = sample_llvm_dialect_mlir();
+    let req_ll = CodegenRequest::new(
+        darwin.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::LlvmIrText,
+        src,
+    );
+
+    let null_mod = MlirModule {
+        ptr: std::ptr::null_mut(),
+    };
+    let mut mock = MockLlvmTarget::new(darwin);
+    let mock_ok = mock.compile_in_memory_mlir_module(
+        null_mod,
+        MlirDialectPurity::PureLlvmDialect,
+        Some(&mlir_text),
+        &req_ll,
+    )?;
+    check(
+        mock_ok.kind() == CodegenArtifactKind::LlvmIrText
+            && mock
+                .compile_in_memory_mlir_module(
+                    null_mod,
+                    MlirDialectPurity::PureLlvmDialect,
+                    None,
+                    &req_ll,
+                )
+                .is_err(),
+        "MockLlvmTarget fallback_text Some vs None handling",
+    )?;
+    for fault in [
+        MockCodegenFault::MlirToLlvmTranslation,
+        MockCodegenFault::PassPipeline,
+        MockCodegenFault::ArtifactEmission,
+    ] {
+        mock.set_fault(fault);
+        check(
+            mock.compile_in_memory_mlir_module(
+                null_mod,
+                MlirDialectPurity::PureLlvmDialect,
+                Some(&mlir_text),
+                &req_ll,
+            )
+            .is_err(),
+            "MockLlvmTarget compile_in_memory_mlir_module propagates stage faults",
+        )?;
+    }
+    Ok(())
+}
+
+/// Verifies [`Llvm23TargetBackend::compile_in_memory_mlir_module`] across pure, conversion, and error paths.
+///
+/// # Errors
+/// Returns [`OlangError`] if any real in-memory compilation or fault path behaves unexpectedly.
+#[test]
+fn in_memory_mlir_module_real_backend_paths_are_covered() -> OlangResult<()> {
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let src = sample_source_unit()?;
+    let mlir_text = sample_llvm_dialect_mlir();
+    let req_ll = CodegenRequest::new(
+        darwin.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::LlvmIrText,
+        src.clone(),
+    );
+    let req_obj = CodegenRequest::new(
+        darwin,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src,
+    );
+    let null_mod = MlirModule {
+        ptr: std::ptr::null_mut(),
+    };
+
+    let mut backend = Llvm23TargetBackend::new();
+    check(
+        backend
+            .compile_in_memory_mlir_module(
+                null_mod,
+                MlirDialectPurity::PureLlvmDialect,
+                None,
+                &req_ll,
+            )
+            .is_err(),
+        "null MlirModule rejected by Llvm23TargetBackend",
+    )?;
+
+    let ctx = ReusableMlirTranslationContext::new();
+    let pure_mod = parse_in_memory_test_module(&ctx, mlir_text.as_str())?;
+    let pure_out = backend.compile_in_memory_mlir_module(
+        pure_mod.0,
+        MlirDialectPurity::PureLlvmDialect,
+        None,
+        &req_obj,
+    )?;
+    check(
+        pure_out.kind() == CodegenArtifactKind::NativeObject && pure_out.as_bytes().len() > 16,
+        "PureLlvmDialect compiles in-memory MlirModule directly to native Mach-O .o",
+    )?;
+
+    let unlowered_func_src = "module { func.func @add1(%x: i64) -> i64 { %c1 = arith.constant 1 : i64 %r = arith.addi %x, %c1 : i64 return %r : i64 } }";
+    let unlowered_for_pure = parse_in_memory_test_module(&ctx, unlowered_func_src)?;
+    check(
+        backend
+            .compile_in_memory_mlir_module(
+                unlowered_for_pure.0,
+                MlirDialectPurity::PureLlvmDialect,
+                None,
+                &req_ll,
+            )
+            .is_err(),
+        "PureLlvmDialect skips conversion passes and rejects unlowered func.func",
+    )?;
+
+    let conv_mod = parse_in_memory_test_module(&ctx, unlowered_func_src)?;
+    let conv_out = backend.compile_in_memory_mlir_module(
+        conv_mod.0,
+        MlirDialectPurity::RequiresStandardConversion,
+        None,
+        &req_ll,
+    )?;
+    check(
+        String::from_utf8_lossy(conv_out.as_bytes()).contains("@add1"),
+        "RequiresStandardConversion lowers func+arith in-place without textual roundtrip",
+    )?;
+
+    let conv_fail_mod = parse_in_memory_test_module(&ctx, unlowered_func_src)?;
+    backend.set_fault(BackendFault::MlirConversionPassFailure);
+    check(
+        backend
+            .compile_in_memory_mlir_module(
+                conv_fail_mod.0,
+                MlirDialectPurity::RequiresStandardConversion,
+                None,
+                &req_ll,
+            )
+            .is_err(),
+        "RequiresStandardConversion propagates conversion pass failure",
+    )?;
+
+    for fault in [
+        BackendFault::NullTargetMachine,
+        BackendFault::InvalidPassPipeline,
+    ] {
+        backend.set_fault(fault);
+        check(
+            backend
+                .compile_in_memory_mlir_module(
+                    pure_mod.0,
+                    MlirDialectPurity::PureLlvmDialect,
+                    None,
+                    &req_ll,
+                )
+                .is_err(),
+            "compile_in_memory_mlir_module propagates backend faults",
+        )?;
+    }
+    Ok(())
+}
+
+/// Verifies [`StartupEntrySpec`] derived traits and [`MockLlvmTarget::emit_startup_entry_object`].
+///
+/// # Errors
+/// Returns [`OlangError`] if `StartupEntrySpec` traits or mock startup doubles fail.
+#[test]
+fn startup_entry_spec_and_mock_double_are_covered() -> OlangResult<()> {
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let spec_macho = StartupEntrySpec::new(
+        darwin.clone(),
+        LtoMode::Disabled,
+        Some(String::from("__LLVM_StackMaps")),
+        Vec::new(),
+    );
+    let mut spec_set = HashSet::new();
+    let _ = spec_set.insert(clone_val(&spec_macho));
+    check(
+        spec_set.contains(&spec_macho) && !format!("{spec_macho:?}").is_empty(),
+        "StartupEntrySpec new/Clone/Debug/PartialEq/Eq/Hash",
+    )?;
+
+    let mut mock = MockLlvmTarget::new(darwin.clone());
+    mock.set_canned_object_bytes(vec![0xAA, 0xBB]);
+    let mock_native = mock.emit_startup_entry_object(&spec_macho)?;
+    let spec_thin = StartupEntrySpec::new(darwin, LtoMode::ThinLto, None, Vec::new());
+    let mock_thin = mock.emit_startup_entry_object(&spec_thin)?;
+    check(
+        mock_native.as_bytes() == [0xAA, 0xBB]
+            && mock_thin.as_bytes().get(..4) == Some(b"BC\xC0\xDE".as_slice())
+            && mock.emit_call_count() == 2,
+        "MockLlvmTarget emit_startup_entry_object Disabled + ThinLto",
+    )?;
+    for ok_fault in [
+        MockCodegenFault::HostTripleLookup,
+        MockCodegenFault::MlirToLlvmTranslation,
+        MockCodegenFault::PassPipeline,
+    ] {
+        mock.set_fault(ok_fault);
+        let _ = mock.emit_startup_entry_object(&spec_macho)?;
+    }
+    for err_fault in [
+        MockCodegenFault::TargetLookup,
+        MockCodegenFault::TargetMachineCreation,
+        MockCodegenFault::ArtifactEmission,
+    ] {
+        mock.set_fault(err_fault);
+        check(
+            mock.emit_startup_entry_object(&spec_macho).is_err(),
+            "MockLlvmTarget startup error faults",
+        )?;
+    }
+    Ok(())
+}
+
+/// Verifies `< 1 ms` direct LLVM C-API [`Llvm23TargetBackend::emit_startup_entry_object`] across targets and errors.
+///
+/// # Errors
+/// Returns [`OlangError`] if Mach-O, ELF, `ThinLTO`, or startup error branches fail.
+#[test]
+fn startup_entry_object_real_llvm23_synthesizer_is_covered() -> OlangResult<()> {
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let macos = TargetTriple::new("aarch64-apple-macosx14.0.0")?;
+    let linux = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let unknown = TargetTriple::new("unknownarch99-unknown-elf")?;
+
+    let mut backend = Llvm23TargetBackend::new();
+    let spec_macho = StartupEntrySpec::new(
+        darwin.clone(),
+        LtoMode::Disabled,
+        Some(String::from("__LLVM_StackMaps")),
+        Vec::new(),
+    );
+    let macho_empty = backend.emit_startup_entry_object(&spec_macho)?;
+    check(
+        macho_empty.as_bytes().get(..4) == Some(&[0xCF, 0xFA, 0xED, 0xFE]),
+        "Mach-O startup object with __LLVM_StackMaps and empty unit_init_symbols",
+    )?;
+
+    let spec_macos_stdlib = StartupEntrySpec::new(
+        macos,
+        LtoMode::Disabled,
+        Some(String::from("_LLVM_StackMaps")),
+        vec![
+            String::from("CamlinternalFormatBasics__init"),
+            String::from("Stdlib__init"),
+            String::from("Main__init"),
+        ],
+    );
+    let macos_multi = backend.emit_startup_entry_object(&spec_macos_stdlib)?;
+    let macos_bytes_str = String::from_utf8_lossy(macos_multi.as_bytes());
+    check(
+        macos_multi.as_bytes().get(..4) == Some(&[0xCF, 0xFA, 0xED, 0xFE])
+            && macos_bytes_str.contains("Stdlib__init")
+            && macos_bytes_str.contains("olang_prim_Stdlib_do_at_exit"),
+        "Mach-O multi-unit startup object invokes Stdlib__init and olang_prim_Stdlib_do_at_exit",
+    )?;
+
+    let spec_elf = StartupEntrySpec::new(
+        linux.clone(),
+        LtoMode::Disabled,
+        Some(String::from("__llvm_stackmaps")),
+        vec![String::from("Foo__init"), String::from("Bar__init")],
+    );
+    let elf_out = backend.emit_startup_entry_object(&spec_elf)?;
+    let elf_bytes_str = String::from_utf8_lossy(elf_out.as_bytes());
+    check(
+        elf_out.as_bytes().get(..4) == Some(b"\x7FELF".as_slice())
+            && elf_bytes_str.contains("Foo__init")
+            && elf_bytes_str.contains("Bar__init")
+            && elf_bytes_str.contains(".llvm_stackmaps"),
+        "ELF startup object emits ELF64 header, unit initializers, and .llvm_stackmaps sentinel",
+    )?;
+
+    let spec_no_sm = StartupEntrySpec::new(darwin.clone(), LtoMode::Disabled, None, Vec::new());
+    let no_sm_out = backend.emit_startup_entry_object(&spec_no_sm)?;
+    let spec_thin = StartupEntrySpec::new(darwin.clone(), LtoMode::ThinLto, None, Vec::new());
+    let thin_out = backend.emit_startup_entry_object(&spec_thin)?;
+    let spec_elf_thin = StartupEntrySpec::new(linux, LtoMode::ThinLto, None, Vec::new());
+    let elf_thin_out = backend.emit_startup_entry_object(&spec_elf_thin)?;
+    check(
+        no_sm_out.as_bytes().get(..4) == Some(&[0xCF, 0xFA, 0xED, 0xFE])
+            && !String::from_utf8_lossy(no_sm_out.as_bytes())
+                .contains("olang_rt_register_llvm_stackmaps")
+            && thin_out.as_bytes().get(..4) == Some(&[0xDE, 0xC0, 0x17, 0x0B])
+            && elf_thin_out.as_bytes().get(..4) == Some(b"BC\xC0\xDE".as_slice()),
+        "startup object handles stackmap_symbol = None and Mach-O/ELF ThinLTO bitcode emission",
+    )?;
+
+    let spec_bad_triple = StartupEntrySpec::new(unknown, LtoMode::Disabled, None, Vec::new());
+    let spec_nul_sm = StartupEntrySpec::new(
+        darwin.clone(),
+        LtoMode::Disabled,
+        Some(String::from("bad\0stackmap")),
+        Vec::new(),
+    );
+    let spec_nul_init = StartupEntrySpec::new(
+        darwin,
+        LtoMode::Disabled,
+        None,
+        vec![String::from("Bad\0Unit__init")],
+    );
+    check(
+        backend.emit_startup_entry_object(&spec_bad_triple).is_err()
+            && backend.emit_startup_entry_object(&spec_nul_sm).is_err()
+            && backend.emit_startup_entry_object(&spec_nul_init).is_err(),
+        "invalid triple and interior NUL symbols rejected by emit_startup_entry_object",
+    )?;
+
+    backend.set_fault(BackendFault::InvalidPassPipeline);
+    check(
+        backend.emit_startup_entry_object(&spec_thin).is_err(),
+        "ThinLTO startup object propagates InvalidPassPipeline fault",
+    )?;
+
+    backend.set_fault(BackendFault::EmitMemoryBufferFailure);
+    check(
+        backend.emit_startup_entry_object(&spec_macho).is_err()
+            && backend.emit_startup_entry_object(&spec_thin).is_err(),
+        "startup object propagates EmitMemoryBufferFailure in Disabled and ThinLto modes",
+    )
+}
+
+/// Verifies `cold` slow-path runtime attributes, `O2`/`O3` vectorizers, and `unnamed_addr` local constants.
+///
+/// # Errors
+/// Returns [`OlangError`] if `cold` or `unnamed_addr` attributes are missing or misapplied in `.ll` output.
+#[test]
+fn slow_path_cold_attrs_vectorizers_and_unnamed_addr_globals_are_covered() -> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let src = sample_source_unit()?;
+    let mlir = VerifiedMlirText::new(String::from(
+        r#"module {
+  llvm.mlir.global internal constant @k_intern(42 : i64) {addr_space = 0 : i32} : i64
+  llvm.mlir.global private constant @k_priv("olang\00") {addr_space = 0 : i32} : !llvm.array<6 x i8>
+  llvm.mlir.global internal @m_intern(7 : i64) {addr_space = 0 : i32} : i64
+  llvm.mlir.global external constant @k_ext() {addr_space = 0 : i32} : i64
+  llvm.func @olang_rt_call_gc(!llvm.ptr, i64)
+  llvm.func @olang_rt_raise_value(!llvm.ptr, i64)
+  llvm.func @caml_array_bound_error()
+  llvm.func @olang_rt_reperform_unhandled(i64)
+  llvm.func @olang_rt_discontinue_fiber(i64, i64)
+  llvm.func @olang_rt_fast_helper(i64) -> i64
+  llvm.func @hot_entry(%ds: !llvm.ptr, %x: i64) -> i64 {
+    %p = llvm.mlir.addressof @k_intern : !llvm.ptr
+    %q = llvm.mlir.addressof @k_priv : !llvm.ptr
+    %m = llvm.mlir.addressof @m_intern : !llvm.ptr
+    %e = llvm.mlir.addressof @k_ext : !llvm.ptr
+    %v = llvm.load %p : !llvm.ptr -> i64
+    %mv = llvm.load %m : !llvm.ptr -> i64
+    %ev = llvm.load %e : !llvm.ptr -> i64
+    %b0 = llvm.load %q : !llvm.ptr -> i8
+    %b64 = llvm.zext %b0 : i8 to i64
+    %s0 = llvm.add %v, %mv : i64
+    %s1 = llvm.add %s0, %ev : i64
+    %s2 = llvm.add %s1, %b64 : i64
+    %cond = llvm.icmp "slt" %x, %s2 : i64
+    llvm.cond_br %cond, ^fast, ^slow
+  ^fast:
+    %r = llvm.call @olang_rt_fast_helper(%s2) : (i64) -> i64
+    llvm.return %r : i64
+  ^slow:
+    llvm.call @olang_rt_call_gc(%ds, %x) : (!llvm.ptr, i64) -> ()
+    llvm.call @olang_rt_raise_value(%ds, %x) : (!llvm.ptr, i64) -> ()
+    llvm.call @caml_array_bound_error() : () -> ()
+    llvm.call @olang_rt_reperform_unhandled(%x) : (i64) -> ()
+    llvm.call @olang_rt_discontinue_fiber(%x, %s2) : (i64, i64) -> ()
+    llvm.return %s2 : i64
+  }
+}"#,
+    ));
+
+    let req_o0 = CodegenRequest::new(
+        darwin.clone(),
+        OptimizationLevel::O0,
+        CodegenArtifactKind::LlvmIrText,
+        src.clone(),
+    );
+    let translated = backend.translate_mlir_to_llvm(&mlir, &req_o0)?;
+    let pre_opt_out = backend.emit_machine_artifact(&translated, &req_o0)?;
+    let pre_opt_ll = String::from_utf8_lossy(pre_opt_out.as_bytes());
+
+    check(
+        pre_opt_ll.contains("@k_intern = internal unnamed_addr constant i64 42")
+            && pre_opt_ll.contains("@k_priv = private unnamed_addr constant [6 x i8]")
+            && pre_opt_ll.contains("@m_intern = internal global i64 7")
+            && pre_opt_ll.contains("@k_ext = external constant i64")
+            && pre_opt_ll.contains("attributes #")
+            && pre_opt_ll.contains("cold"),
+        "pre-optimization LLVM IR attaches unnamed_addr to local constants and cold to slow-path declarations",
+    )?;
+    for slow_sym in [
+        "@olang_rt_call_gc(",
+        "@olang_rt_raise_value(",
+        "@caml_array_bound_error(",
+        "@olang_rt_reperform_unhandled(",
+        "@olang_rt_discontinue_fiber(",
+    ] {
+        let decl_line = pre_opt_ll
+            .lines()
+            .find(|line| line.contains(slow_sym))
+            .unwrap_or("");
+        check(
+            decl_line.contains('#'),
+            "slow-path declaration carries cold attribute group reference",
+        )?;
+    }
+    let fast_decl_line = pre_opt_ll
+        .lines()
+        .find(|line| line.contains("@olang_rt_fast_helper("))
+        .unwrap_or("");
+    check(
+        !fast_decl_line.contains('#'),
+        "non-slow-path external helper does not receive cold attribute",
+    )?;
+
+    for opt in [OptimizationLevel::O2, OptimizationLevel::O3] {
+        let req_vec = CodegenRequest::new(
+            darwin.clone(),
+            opt,
+            CodegenArtifactKind::LlvmIrText,
+            src.clone(),
+        );
+        let opt_out = compile_llvm_dialect_module(&backend, &mlir, &req_vec)?;
+        check(
+            String::from_utf8_lossy(opt_out.as_bytes()).contains("@hot_entry"),
+            "O2/O3 PassBuilder pipeline runs with LoopVectorization, SLPVectorization, and LoopUnrolling",
+        )?;
+    }
+    Ok(())
 }

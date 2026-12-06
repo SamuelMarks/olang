@@ -228,6 +228,15 @@ fn startup_argv_frametable_try_region_and_run_main_covered() -> OlangResult<()> 
     unsafe {
         check(olang_rt_run_main(None) == 2, "None entry -> 2")?;
         check(olang_rt_run_main(Some(main_entry_ok)) == 0, "ok -> 0")?;
+        let _ = call_prim(
+            "caml_register_named_value",
+            &[mk_str("__olang_do_at_exit"), cl_ok],
+        );
+        let _ = call_prim("caml_ml_open_descriptor_out", &[1]);
+        check(
+            olang_rt_run_main(Some(main_entry_ok)) == 0,
+            "ok with registered __olang_do_at_exit and open stdout -> 0",
+        )?;
         check(
             olang_rt_run_main(Some(main_entry_raises)) == 2,
             "uncaught unary -> 2",

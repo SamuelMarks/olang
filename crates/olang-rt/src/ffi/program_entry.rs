@@ -5,13 +5,15 @@ use std::ffi::c_char;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::sync::{Arc, Mutex};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
 
 use crate::arch::ArchCatchOutcome;
 use crate::compare::{FloatNanPolicy, StructuralOrdering, compare_values};
-use crate::domain::CamlDomainState;
+use crate::domain::{CamlDomainState, CamlRootsBlock};
+use crate::frametable::{StackMapArch, StackMapSectionParser};
 use crate::gc_minor::FrametableDescriptor;
 use crate::marshal::{alloc_boxed_int32, alloc_boxed_int64, alloc_boxed_nativeint};
 use crate::value::{EXN_PACKET_TAG_BYTE, FORWARD_TAG_BYTE, RuntimeValue};
@@ -19,11 +21,11 @@ use crate::value::{EXN_PACKET_TAG_BYTE, FORWARD_TAG_BYTE, RuntimeValue};
 use super::{
     AllocTarget, alloc_block_internal, alloc_exn_packet_named, c_str_bytes, catch_caml_exception,
     ensure_thread_domain_ptr, from_c_val, or_raise_invalid_arg, raise_named_with_rust_str,
-    raise_raw_bucket_noreturn, runtime_ops::olang_rt_apply1, to_c_val, with_global_inner,
-    write_block_words_unchecked,
+    raise_raw_bucket_noreturn, runtime_ops::olang_rt_apply1, to_c_val, with_channel_mut,
+    with_channels_read, with_channels_write, with_global_inner, write_block_words_unchecked,
 };
 
-/// Channel direction and buffering state managed by `GlobalFfiInner::open_channels`.
+/// Channel direction and buffering state managed by `GlobalFfiRuntime::channels`.
 #[derive(Debug)]
 pub(crate) struct RuntimeChannel {
     /// Underlying OS descriptor number (`0` = stdin, `1` = stdout, `2` = stderr, `>= 3` = file).
@@ -106,7 +108,7 @@ pub unsafe extern "C" fn olang_rt_register_unit_frametable(unit_id: i64, table_p
         return;
     };
     let unit_prefix = unit_id.cast_unsigned() << 48;
-    with_global_inner(|inner| {
+    super::with_frametables_write(|frametables| {
         for idx in 0..count {
             let base = idx.saturating_mul(3).saturating_add(1);
             // SAFETY: Static frametable has `1 + 3 * count` `i64` words.
@@ -122,12 +124,148 @@ pub unsafe extern "C" fn olang_rt_register_unit_frametable(unit_id: i64, table_p
                     offsets.push(i32::try_from(bit.saturating_mul(8)).unwrap_or(0));
                 }
             }
-            inner.frametables.register_descriptor(FrametableDescriptor {
+            frametables.register_descriptor(FrametableDescriptor {
                 return_pc: unit_prefix ^ packed_loc,
                 frame_size_bytes: num_slots.saturating_mul(8),
                 live_root_byte_offsets: offsets,
             });
         }
+    });
+}
+
+// Fallback weak 16-byte LLVM StackMap v3 header (`version=3`, `0` functions/constants/records)
+// satisfying `_LLVM_StackMaps` / `__LLVM_StackMaps` references in compilation units with zero GC safepoints,
+// plus section boundary sentinels spanning all linked `.llvm_stackmaps` / `__llvm_stackmaps` modules.
+#[cfg(target_vendor = "apple")]
+core::arch::global_asm!(
+    ".section __TEXT,__const",
+    ".globl __LLVM_StackMaps",
+    ".weak_definition __LLVM_StackMaps",
+    ".p2align 3",
+    "__LLVM_StackMaps:",
+    ".byte 3, 0, 0, 0",
+    ".long 0, 0, 0",
+);
+
+/// Sentinel 16-byte `0`-record `StackMap` v3 header guaranteeing `__LLVM_STACKMAPS,__llvm_stackmaps`
+/// exists in every linked Mach-O binary so `section$start$` / `section$end$` always resolve cleanly.
+#[cfg(target_vendor = "apple")]
+#[used]
+#[unsafe(link_section = "__LLVM_STACKMAPS,__llvm_stackmaps")]
+static OLANG_MACHO_STACKMAP_SENTINEL: [u64; 2] = [3, 0];
+
+#[cfg(target_vendor = "apple")]
+unsafe extern "C" {
+    /// Mach-O linker-synthesized start of the merged `__LLVM_STACKMAPS,__llvm_stackmaps` section.
+    #[link_name = "\x01section$start$__LLVM_STACKMAPS$__llvm_stackmaps"]
+    static MACHO_STACKMAP_SECTION_START: u8;
+    /// Mach-O linker-synthesized end of the merged `__LLVM_STACKMAPS,__llvm_stackmaps` section.
+    #[link_name = "\x01section$end$__LLVM_STACKMAPS$__llvm_stackmaps"]
+    static MACHO_STACKMAP_SECTION_END: u8;
+}
+
+// Fallback weak 16-byte LLVM StackMap v3 header and `.llvm_stackmaps` end sentinel on ELF targets.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+core::arch::global_asm!(
+    ".section .rodata",
+    ".weak __LLVM_StackMaps",
+    ".p2align 3",
+    "__LLVM_StackMaps:",
+    ".byte 3, 0, 0, 0",
+    ".long 0, 0, 0",
+    ".section .llvm_stackmaps,\"a\",@progbits",
+    ".p2align 3",
+    ".weak __olang_stackmaps_start",
+    "__olang_stackmaps_start:",
+    ".globl __olang_stackmaps_end",
+    "__olang_stackmaps_end:",
+    ".byte 3, 0, 0, 0",
+    ".long 0, 0, 0",
+);
+
+#[cfg(all(unix, not(target_vendor = "apple")))]
+unsafe extern "C" {
+    /// Start of the merged ELF `.llvm_stackmaps` section (`olang_startup.o` or weak fallback).
+    static __olang_stackmaps_start: u8;
+    /// Trailing 16-byte sentinel header at the end of the merged ELF `.llvm_stackmaps` section.
+    static __olang_stackmaps_end: u8;
+}
+
+/// Registers a contiguous `[start_ptr .. end_ptr)` range of linker-concatenated LLVM `StackMap` v3
+/// tables (`@olang_rt_register_llvm_stackmap_range`).
+///
+/// # Arguments
+/// * `start_ptr` - Start byte address of the merged `.llvm_stackmaps` / `__llvm_stackmaps` section.
+/// * `end_ptr` - One-past-end byte address of the merged section.
+///
+/// # Safety
+/// Caller must pass `NULL` pointers or a valid static `[start_ptr .. end_ptr)` byte range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_register_llvm_stackmap_range(
+    start_ptr: *const u8,
+    end_ptr: *const u8,
+) {
+    let start_addr = start_ptr.addr();
+    let end_addr = end_ptr.addr();
+    if start_ptr.is_null() || end_ptr.is_null() || end_addr <= start_addr {
+        return;
+    }
+    let byte_len = end_addr.saturating_sub(start_addr);
+    // SAFETY: Caller guarantees `[start_ptr .. start_ptr + byte_len)` is a valid static section slice.
+    let bytes = unsafe { core::slice::from_raw_parts(start_ptr, byte_len) };
+    let arch = StackMapArch::current_host();
+    super::with_frametables_write(|frametables| {
+        let _ = frametables.register_llvm_stackmap_bytes(start_addr, bytes, arch);
+    });
+}
+
+/// Registers all linker-concatenated `.llvm_stackmaps` / `__llvm_stackmaps` tables present in the
+/// running executable image prior to `@olang_program_entry` execution.
+fn register_linked_executable_stackmaps() {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: `OLANG_MACHO_STACKMAP_SENTINEL` ensures `__LLVM_STACKMAPS,__llvm_stackmaps` exists.
+        unsafe {
+            olang_rt_register_llvm_stackmap_range(
+                &raw const MACHO_STACKMAP_SECTION_START,
+                &raw const MACHO_STACKMAP_SECTION_END,
+            );
+        }
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        // SAFETY: `[__olang_stackmaps_start .. __olang_stackmaps_end + 16)` spans the ELF section.
+        unsafe {
+            let start = &raw const __olang_stackmaps_start;
+            let end = (&raw const __olang_stackmaps_end).add(16);
+            olang_rt_register_llvm_stackmap_range(start, end);
+        }
+    }
+}
+
+/// Registers an LLVM 23 `.llvm_stackmaps` / `__llvm_stackmaps` v3 section (`@olang_rt_register_llvm_stackmaps`).
+///
+/// # Arguments
+/// * `section_ptr` - Pointer to `&__LLVM_StackMaps` (macOS Mach-O) or `&__llvm_stackmaps` (Linux ELF).
+///
+/// # Safety
+/// Caller must pass `NULL` or a pointer to a valid static LLVM `StackMap` v3 header.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_register_llvm_stackmaps(section_ptr: *const u8) {
+    if section_ptr.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees non-null `section_ptr` begins with a valid LLVM StackMap v3 header.
+    let Ok(byte_len) = (unsafe { StackMapSectionParser::measure_section_byte_len(section_ptr) })
+    else {
+        return;
+    };
+    // SAFETY: `measure_section_byte_len` computed the exact self-delimited byte length of this static table.
+    let bytes = unsafe { core::slice::from_raw_parts(section_ptr, byte_len) };
+    let sec_id = section_ptr.addr();
+    let arch = StackMapArch::current_host();
+    super::with_frametables_write(|frametables| {
+        let _ = frametables.register_llvm_stackmap_bytes(sec_id, bytes, arch);
     });
 }
 
@@ -146,16 +284,35 @@ pub unsafe extern "C" fn olang_rt_register_unit_frametable(unit_id: i64, table_p
 pub unsafe extern "C" fn olang_rt_try_region(body: i64, handler: i64) -> i64 {
     let ds = ensure_thread_domain_ptr();
     let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
+    let mut handler_slot: u64 = handler.cast_unsigned();
+    // SAFETY: `ds` is the executing thread's valid `CamlDomainState`; `root_frame` is popped before returning.
+    let prev_roots = unsafe { (*ds).local_roots };
+    let mut root_frame = CamlRootsBlock {
+        next: prev_roots,
+        ntables: 1,
+        nitems: 1,
+        tables: [
+            &raw mut handler_slot,
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        ],
+    };
+    // SAFETY: Linking `handler_slot` into `local_roots` across `body ()` execution.
+    unsafe { (*ds).local_roots = &raw mut root_frame };
     let outcome = catch_caml_exception(|| {
         // SAFETY: `body` is a live unary closure receiving `()`.
         let out = unsafe { olang_rt_apply1(ds, body, unit_bits) };
         RuntimeValue::from_raw(out.cast_unsigned())
     });
+    // SAFETY: Unlinking `root_frame` on both normal return and caught exception paths.
+    unsafe { (*ds).local_roots = prev_roots };
     match outcome {
         ArchCatchOutcome::Returned(bits) => bits.cast_signed(),
         ArchCatchOutcome::Raised(exn_bits) => {
-            // SAFETY: `handler` is a live unary closure receiving the caught exception packet.
-            unsafe { olang_rt_apply1(ds, handler, exn_bits.cast_signed()) }
+            // SAFETY: `handler_slot` was rooted across `body ()` and receives the caught exception packet.
+            unsafe { olang_rt_apply1(ds, handler_slot.cast_signed(), exn_bits.cast_signed()) }
         }
     }
 }
@@ -265,15 +422,24 @@ pub unsafe extern "C" fn olang_rt_run_main(
     };
     let main_anchor: u64 = 0;
     let main_top = (&raw const main_anchor).addr();
+    register_linked_executable_stackmaps();
     super::with_thread_domain(|tctx| tctx.hw_fibers.update_root_stack_top(main_top));
     let ds = ensure_thread_domain_ptr();
     let outcome = catch_caml_exception(|| {
         // SAFETY: Invoking compiled `@olang_program_entry` with valid main-domain pointer `ds`.
         let res = unsafe { entry(ds) };
+        if let Some(at_exit_fn) = super::lookup_named_slot_val("__olang_do_at_exit") {
+            let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
+            // SAFETY: `at_exit_fn` is a promoted `unit -> unit` closure registered by `Stdlib`.
+            let _ = unsafe { olang_rt_apply1(ds, at_exit_fn.raw().cast_signed(), unit_bits) };
+        }
         RuntimeValue::from_raw(res.cast_unsigned())
     });
     match outcome {
         ArchCatchOutcome::Returned(_) => {
+            for ch_id in open_output_channel_ids() {
+                let _ = flush_channel_by_id(ch_id);
+            }
             let _ = std::io::stdout().flush();
             let _ = std::io::stderr().flush();
             0
@@ -461,10 +627,7 @@ fn box_nativeint(v: i64) -> i64 {
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] on underlying OS file write/flush error.
 fn flush_channel_by_id(ch_id: i64) -> OlangResult<()> {
-    let pending = with_global_inner(|inner| -> OlangResult<Option<(i64, Vec<u8>)>> {
-        let Some(ch) = inner.open_channels.get_mut(&ch_id) else {
-            return Ok(None);
-        };
+    let Some(res) = with_channel_mut(ch_id, |ch| -> OlangResult<Option<(i64, Vec<u8>)>> {
         if ch.write_buf.is_empty() {
             return Ok(None);
         }
@@ -479,7 +642,10 @@ fn flush_channel_by_id(ch_id: i64) -> OlangResult<()> {
             return Ok(None);
         }
         Ok(Some((ch.fd, data)))
-    })?;
+    }) else {
+        return Ok(());
+    };
+    let pending = res?;
     if let Some((fd, data)) = pending {
         if fd == 2 {
             let _ = std::io::stderr()
@@ -1092,17 +1258,16 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
             } else {
                 ChannelKind::Input
             };
-            let handle = with_global_inner(|inner| {
-                inner
-                    .open_channels
-                    .entry(fd)
-                    .or_insert_with(|| RuntimeChannel {
+            let handle = with_channels_write(|channels| {
+                channels.entry(fd).or_insert_with(|| {
+                    Arc::new(Mutex::new(RuntimeChannel {
                         fd,
                         file: None,
                         write_buf: Vec::new(),
                         is_output,
                         state: ChannelLifecycle::Open,
-                    });
+                    }))
+                });
                 fd
             });
             Some(RuntimeValue::from_i64_wrapping(handle).raw().cast_signed())
@@ -1117,11 +1282,7 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
         "caml_ml_output_char" => {
             let ch_id = arg_i64(params, 0);
             let [byte_val, ..] = arg_i64(params, 1).to_le_bytes();
-            with_global_inner(|inner| {
-                if let Some(ch) = inner.open_channels.get_mut(&ch_id) {
-                    ch.write_buf.push(byte_val);
-                }
-            });
+            let _ = with_channel_mut(ch_id, |ch| ch.write_buf.push(byte_val));
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_ml_output" | "caml_ml_output_bytes" => {
@@ -1133,21 +1294,15 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
                 .get(pos..pos.saturating_add(len))
                 .unwrap_or_default()
                 .to_vec();
-            with_global_inner(|inner| {
-                if let Some(ch) = inner.open_channels.get_mut(&ch_id) {
-                    ch.write_buf.extend_from_slice(&data);
-                }
-            });
+            let _ = with_channel_mut(ch_id, |ch| ch.write_buf.extend_from_slice(&data));
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_ml_close_channel" => {
             let ch_id = arg_i64(params, 0);
             let _ = flush_channel_by_id(ch_id);
-            with_global_inner(|inner| {
-                if let Some(ch) = inner.open_channels.get_mut(&ch_id) {
-                    ch.file = None;
-                    ch.state = ChannelLifecycle::Closed;
-                }
+            let _ = with_channel_mut(ch_id, |ch| {
+                ch.file = None;
+                ch.state = ChannelLifecycle::Closed;
             });
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
@@ -1171,21 +1326,31 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
     }
 }
 
+/// Collects all open output channel handle IDs currently registered in `channels`.
+///
+/// # Returns
+/// Ordered `Vec<i64>` of open output channel handles.
+fn open_output_channel_ids() -> Vec<i64> {
+    with_channels_read(|channels| {
+        channels
+            .iter()
+            .filter(|(_, ch_mtx)| {
+                let ch = ch_mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                ch.is_output == ChannelKind::Output && ch.state == ChannelLifecycle::Open
+            })
+            .map(|(&id, _)| id)
+            .collect()
+    })
+}
+
 /// Constructs an OCaml cons-list of all open output channel handles.
 ///
 /// # Returns
 /// Raw `i64` list head word.
 fn build_open_out_channels_list() -> i64 {
-    let ids: Vec<i64> = with_global_inner(|inner| {
-        inner
-            .open_channels
-            .iter()
-            .filter(|(_, ch)| {
-                ch.is_output == ChannelKind::Output && ch.state == ChannelLifecycle::Open
-            })
-            .map(|(&id, _)| id)
-            .collect()
-    });
+    let ids = open_output_channel_ids();
     let mut list = RuntimeValue::from_i64_wrapping(0);
     for id in ids.into_iter().rev() {
         let cell = or_raise_invalid_arg(alloc_block_internal(2, 0, AllocTarget::YoungPreferred));
@@ -1246,24 +1411,23 @@ fn sys_open_file_channel(params: &[i64]) -> i64 {
     let Ok(file) = opts.open(&path_str) else {
         raise_named_with_rust_str("Sys_error", &format!("{path_str}: open failed"));
     };
-    let id = with_global_inner(|inner| {
-        let next_id = inner
-            .open_channels
+    let id = with_channels_write(|channels| {
+        let next_id = channels
             .keys()
             .next_back()
             .copied()
             .unwrap_or(99)
             .max(99)
             .saturating_add(1);
-        inner.open_channels.insert(
+        channels.insert(
             next_id,
-            RuntimeChannel {
+            Arc::new(Mutex::new(RuntimeChannel {
                 fd: next_id,
                 file: Some(file),
                 write_buf: Vec::new(),
                 is_output: is_out,
                 state: ChannelLifecycle::Open,
-            },
+            })),
         );
         next_id
     });
@@ -1286,14 +1450,13 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
             let pos = usize::try_from(arg_i64(params, 2).max(0)).unwrap_or(0);
             let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
             let mut tmp = vec![0_u8; len];
-            let got = with_global_inner(|inner| {
-                inner
-                    .open_channels
-                    .get_mut(&ch_id)
-                    .and_then(|c| c.file.as_mut())
+            let got = with_channel_mut(ch_id, |c| {
+                c.file
+                    .as_mut()
                     .and_then(|f| f.read(&mut tmp).ok())
                     .unwrap_or(0)
-            });
+            })
+            .unwrap_or(0);
             // SAFETY: `dst_rv` is a mutable `String_tag` block.
             let dlen = or_raise_invalid_arg(unsafe { dst_rv.string_len() });
             let dptr = or_raise_invalid_arg(dst_rv.as_block_ptr()).cast::<u8>();
@@ -1310,14 +1473,13 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
         }
         "caml_ml_input_char" => {
             let mut one = [0_u8; 1];
-            let got = with_global_inner(|inner| {
-                inner
-                    .open_channels
-                    .get_mut(&ch_id)
-                    .and_then(|c| c.file.as_mut())
+            let got = with_channel_mut(ch_id, |c| {
+                c.file
+                    .as_mut()
                     .and_then(|f| f.read(&mut one).ok())
                     .unwrap_or(0)
-            });
+            })
+            .unwrap_or(0);
             if got == 0 {
                 let pkt = alloc_exn_packet_named("End_of_file", &[]);
                 // SAFETY: Raising `End_of_file` across active trap.
@@ -1343,14 +1505,13 @@ fn read_channel_line(ch_id: i64) -> i64 {
     let mut one = [0_u8; 1];
     let mut any = false;
     loop {
-        let got = with_global_inner(|inner| {
-            inner
-                .open_channels
-                .get_mut(&ch_id)
-                .and_then(|c| c.file.as_mut())
+        let got = with_channel_mut(ch_id, |c| {
+            c.file
+                .as_mut()
                 .and_then(|f| f.read(&mut one).ok())
                 .unwrap_or(0)
-        });
+        })
+        .unwrap_or(0);
         if got == 0 {
             break;
         }
@@ -1384,39 +1545,33 @@ fn dispatch_file_seek_prim(prim: &str, params: &[i64]) -> i64 {
     match prim {
         "caml_ml_seek_in" | "caml_ml_seek_out" => {
             let pos = u64::try_from(arg_i64(params, 1).max(0)).unwrap_or(0);
-            with_global_inner(|inner| {
-                if let Some(f) = inner
-                    .open_channels
-                    .get_mut(&ch_id)
-                    .and_then(|c| c.file.as_mut())
-                {
-                    let _ = f.seek(SeekFrom::Start(pos));
-                }
+            let _ = with_channel_mut(ch_id, |c| {
+                c.file
+                    .as_mut()
+                    .and_then(|f| f.seek(SeekFrom::Start(pos)).ok())
             });
             RuntimeValue::UNIT.raw().cast_signed()
         }
         "caml_ml_pos_in" | "caml_ml_pos_out" => {
-            let pos = with_global_inner(|inner| {
-                inner
-                    .open_channels
-                    .get_mut(&ch_id)
-                    .and_then(|c| c.file.as_mut())
+            let pos = with_channel_mut(ch_id, |c| {
+                c.file
+                    .as_mut()
                     .and_then(|f| f.stream_position().ok())
                     .unwrap_or(0)
-            });
+            })
+            .unwrap_or(0);
             RuntimeValue::from_i64_wrapping(i64::try_from(pos).unwrap_or(0))
                 .raw()
                 .cast_signed()
         }
         _ => {
-            let sz = with_global_inner(|inner| {
-                inner
-                    .open_channels
-                    .get(&ch_id)
-                    .and_then(|c| c.file.as_ref())
+            let sz = with_channel_mut(ch_id, |c| {
+                c.file
+                    .as_ref()
                     .and_then(|f| f.metadata().ok())
                     .map_or(0, |m| m.len())
-            });
+            })
+            .unwrap_or(0);
             RuntimeValue::from_i64_wrapping(i64::try_from(sz).unwrap_or(0))
                 .raw()
                 .cast_signed()
@@ -1576,7 +1731,7 @@ unsafe fn olang_rt_stdlib_prim_inner(
     let name_rv = RuntimeValue::from_raw(prim_str_bits.cast_unsigned());
     // SAFETY: `name_rv` is a static or heap `String_tag` block naming the primitive.
     let prim_bytes = or_raise_invalid_arg(unsafe { name_rv.string_bytes() });
-    let prim = String::from_utf8_lossy(prim_bytes);
+    let prim = String::from_utf8_lossy(prim_bytes).into_owned();
     let params: &[i64] = match usize::try_from(num_args) {
         Ok(cnt) if cnt > 0 && !arg_ptr.is_null() => {
             // SAFETY: `arg_ptr` points to `cnt` valid `i64` words.

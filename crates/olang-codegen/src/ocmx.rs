@@ -1,15 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Deterministic `.ocmx` cross-module native optimization summary codec and roundtrip verifier.
+//! Deterministic `.ocmx` cross-module optimization codec and symbol resolver.
 //!
 //! Serializes and deserializes clean-room `olang` `.ocmx` v1 optimization artifacts
 //! (`OLANGCMX\x01` binary envelope protected by a 256-bit FIPS 180-4 SHA-256 digest),
-//! capturing exported function arities, direct uncurried entry symbols, statically allocated
-//! constant closures, and small inlineable LLVM IR bodies across separate compilation units.
+//! capturing exported function arities ([`ExactArity`]), direct uncurried entry symbols
+//! ([`UncurriedSymbolName`]), calling convention ([`DirectCallAbi`]), effect purity ([`PurityFlag`]),
+//! cost-bounded `hloml` IR bodies ([`InlinableHlomlSnippet`]), statically allocated constant closures,
+//! and LLVM IR summaries across separate compilation units.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU16;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
+use olang_mlir::builder::{
+    AttrFlag, BlockId, BlockSpec, FunctionSpec, MlirAttr, MlirType, OpKind, SsaVal,
+    SymbolVisibility,
+};
 use olang_ports::fs::FsPort;
 use olang_types::{
     compiler::{OptimizationLevel, TargetTriple, UpperIdent},
@@ -19,6 +26,9 @@ use olang_types::{
 
 /// 9-byte binary header magic identifying a clean-room `olang` `.ocmx` v1 summary file.
 pub const OCMX_MAGIC: &[u8; 9] = b"OLANGCMX\x01";
+
+/// Maximum `hloml` operation count eligible for cross-module `.ocmx` function inlining.
+pub const MAX_INLINEABLE_HLOML_OPS: u16 = 24;
 
 /// NIST FIPS 180-4 SHA-256 initial hash state words (`H0..H7`).
 const SHA256_INIT: [u32; 8] = [
@@ -201,18 +211,21 @@ pub fn sha256_payload(data: &[u8]) -> Sha256Digest {
     Sha256Digest::from_bytes(digest)
 }
 
-/// Validated non-zero OCaml function or closure parameter arity (`>= 1`).
+/// Validated non-zero OCaml uncurried function or closure parameter arity (`>= 1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct SymbolArity(NonZeroU16);
+pub struct ExactArity(NonZeroU16);
 
-impl SymbolArity {
+/// Compatibility alias for [`ExactArity`].
+pub type SymbolArity = ExactArity;
+
+impl ExactArity {
     /// Validates that `arity >= 1`.
     ///
     /// # Arguments
     /// * `arity` - Candidate parameter count (`>= 1`).
     ///
     /// # Returns
-    /// Validated [`SymbolArity`].
+    /// Validated [`ExactArity`].
     ///
     /// # Errors
     /// Returns [`OlangError::InvalidDomainValue`] if `arity == 0`.
@@ -220,7 +233,7 @@ impl SymbolArity {
         NonZeroU16::new(arity)
             .map(Self)
             .ok_or_else(|| OlangError::InvalidDomainValue {
-                type_name: "SymbolArity",
+                type_name: "ExactArity",
                 rejected_value: String::from("0"),
                 constraint: "OCaml function arity must be >= 1",
             })
@@ -236,15 +249,346 @@ impl SymbolArity {
     }
 }
 
-/// Cross-module direct-call descriptor for an exported OCaml function symbol.
+/// Validated native linker symbol name for an uncurried OCaml direct entrypoint (`<Unit>__<fn>`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct UncurriedSymbolName(String);
+
+impl UncurriedSymbolName {
+    /// Validates a non-empty native linker symbol identifier (stripping an optional leading `'@'`).
+    ///
+    /// # Arguments
+    /// * `raw` - Candidate symbol name (e.g. `"Hashtbl__find_opt"` or `"@Hashtbl__find_opt"`).
+    ///
+    /// # Returns
+    /// Validated [`UncurriedSymbolName`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if `raw` is empty or contains whitespace.
+    pub fn new(raw: impl Into<String>) -> OlangResult<Self> {
+        let owned = raw.into();
+        let stripped = owned.strip_prefix('@').unwrap_or(owned.as_str());
+        if stripped.is_empty() || stripped.chars().any(char::is_whitespace) {
+            return Err(OlangError::InvalidDomainValue {
+                type_name: "UncurriedSymbolName",
+                rejected_value: owned,
+                constraint: "uncurried symbol name must be non-empty without whitespace",
+            });
+        }
+        Ok(Self(stripped.to_owned()))
+    }
+
+    /// Borrows the canonical uncurried symbol name without leading `'@'`.
+    ///
+    /// # Returns
+    /// Native linker symbol slice.
+    #[must_use]
+    pub const fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+/// Direct-call native ABI convention used by exported `.ocmx` entrypoints.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DirectCallAbi {
+    /// Passes `%domain: !llvm.ptr` (`*mut CamlDomainState`) as argument `0` followed by `N` `i64` values.
+    #[default]
+    PassesDomainStateFirst,
+}
+
+/// Side-effect and algebraic-effect purity classification of an exported `.ocmx` function.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PurityFlag {
+    /// Provably free of mutations, exceptions, I/O, and algebraic `Effect.perform` fiber switches.
+    PureNoEffects,
+    /// May mutate memory, raise exceptions, perform I/O, or suspend fibers.
+    #[default]
+    MayPerformEffects,
+}
+
+/// Cost-bounded (`<= 24` ops, non-recursive) `hloml` function body eligible for cross-module inlining.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ExportedSymbolSummary {
-    /// Exported OCaml value or operator identifier (e.g. `"add"`, `"(+)"`).
+pub struct InlinableHlomlSnippet {
+    /// Verified `hloml` operation count (`1..=MAX_INLINEABLE_HLOML_OPS`).
+    op_count: u16,
+    /// Self-contained `hloml` [`FunctionSpec`] whose intra-unit calls use `hloml.direct_call`.
+    func_spec: FunctionSpec,
+}
+
+impl InlinableHlomlSnippet {
+    /// Validates an [`InlinableHlomlSnippet`] from an explicit `op_count` and `func_spec`.
+    ///
+    /// # Arguments
+    /// * `op_count` - Counted `hloml` operations (`1..=24`).
+    /// * `func_spec` - Self-contained `hloml` [`FunctionSpec`].
+    ///
+    /// # Returns
+    /// Validated [`InlinableHlomlSnippet`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if `op_count == 0`, `op_count > 24`, or `func_spec.blocks.is_empty()`.
+    pub fn new(op_count: u16, func_spec: FunctionSpec) -> OlangResult<Self> {
+        if op_count == 0 || op_count > MAX_INLINEABLE_HLOML_OPS || func_spec.blocks.is_empty() {
+            return Err(OlangError::InvalidDomainValue {
+                type_name: "InlinableHlomlSnippet",
+                rejected_value: format!("op_count={op_count}, blocks={}", func_spec.blocks.len()),
+                constraint: "inlineable hloml snippet must have 1..=24 ops and >= 1 block",
+            });
+        }
+        Ok(Self {
+            op_count,
+            func_spec,
+        })
+    }
+
+    /// Attempts to extract a cost-bounded (`<= 24` ops), non-recursive, public-symbol-only
+    /// [`InlinableHlomlSnippet`] from `func_spec`.
+    ///
+    /// Rewrites any intra-unit `OpKind::FuncCall` targeting a `public_syms` function into
+    /// `hloml.direct_call` so importing units need no local `func.func` stub declarations.
+    ///
+    /// # Arguments
+    /// * `func_spec` - Candidate optimized `hloml` [`FunctionSpec`].
+    /// * `public_syms` - Exported `SymbolVisibility::Public` function symbols in the defining unit.
+    ///
+    /// # Returns
+    /// `Some(InlinableHlomlSnippet)` when eligible for cross-module inlining, else `None`.
+    #[must_use]
+    pub fn try_from_module_fn(
+        func_spec: &FunctionSpec,
+        public_syms: &BTreeSet<String>,
+    ) -> Option<Self> {
+        let mut rewritten = func_spec.clone();
+        let mut total_ops: u16 = 0;
+
+        for blk in &mut rewritten.blocks {
+            for op in &mut blk.ops {
+                total_ops = total_ops.saturating_add(1);
+                if total_ops > MAX_INLINEABLE_HLOML_OPS
+                    || !rewrite_and_validate_snippet_op(&rewritten.sym_name, op, public_syms)
+                {
+                    return None;
+                }
+            }
+        }
+        Self::new(total_ops, rewritten).ok()
+    }
+
+    /// Returns the verified `hloml` operation count (`1..=24`).
+    ///
+    /// # Returns
+    /// Operation count.
+    #[must_use]
+    pub const fn op_count(&self) -> u16 {
+        self.op_count
+    }
+
+    /// Borrows the underlying self-contained `hloml` [`FunctionSpec`].
+    ///
+    /// # Returns
+    /// Reference to [`FunctionSpec`].
+    #[must_use]
+    pub const fn func_spec(&self) -> &FunctionSpec {
+        &self.func_spec
+    }
+}
+
+/// Validates that `op` inside a candidate snippet is non-recursive and references no private symbols,
+/// rewriting public `OpKind::FuncCall`s into `hloml.direct_call`.
+///
+/// # Arguments
+/// * `self_sym` - Enclosing function symbol name.
+/// * `op` - Mutable [`OpKind`] to inspect and normalize.
+/// * `public_syms` - Public symbols exported by the defining compilation unit.
+///
+/// # Returns
+/// `true` iff `op` is safe to inline across compilation units.
+fn rewrite_and_validate_snippet_op(
+    self_sym: &str,
+    op: &mut OpKind,
+    public_syms: &BTreeSet<String>,
+) -> bool {
+    match op {
+        OpKind::FuncCall {
+            callee,
+            args,
+            results,
+        } => {
+            if callee == self_sym || !public_syms.contains(callee.as_str()) {
+                return false;
+            }
+            let Some(&res) = results.first() else {
+                return false;
+            };
+            let sym = callee.clone();
+            let operands = args.clone();
+            *op = OpKind::Generic {
+                op_name: String::from("hloml.direct_call"),
+                operands,
+                results: vec![res],
+                attrs: vec![(String::from("callee"), MlirAttr::SymRef(sym))],
+            };
+            true
+        }
+        OpKind::Generic { op_name, attrs, .. } => {
+            if op_name == "hloml.make_rec_closures" {
+                return false;
+            }
+            let is_direct_call = op_name == "hloml.direct_call";
+            for (_, attr) in attrs {
+                if let MlirAttr::SymRef(target) = attr
+                    && (target == self_sym
+                        || (!is_direct_call && !public_syms.contains(target.as_str())))
+                {
+                    return false;
+                }
+            }
+            true
+        }
+        OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => true,
+    }
+}
+
+/// Classifies whether an optimized `hloml` [`FunctionSpec`] is provably [`PurityFlag::PureNoEffects`].
+///
+/// # Arguments
+/// * `func_spec` - Inspected `hloml` [`FunctionSpec`].
+///
+/// # Returns
+/// [`PurityFlag::PureNoEffects`] when free of mutations, raises, effects, and impure calls.
+#[must_use]
+pub fn classify_hloml_fn_purity(func_spec: &FunctionSpec) -> PurityFlag {
+    if func_spec.blocks.is_empty() {
+        return PurityFlag::MayPerformEffects;
+    }
+    for blk in &func_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::FuncCall { .. } => return PurityFlag::MayPerformEffects,
+                OpKind::Generic { op_name, .. } => {
+                    if !matches!(
+                        op_name.as_str(),
+                        "arith.constant"
+                            | "hloml.const_unit"
+                            | "hloml.const_bool"
+                            | "hloml.const_char"
+                            | "hloml.const_int"
+                            | "hloml.const_float"
+                            | "hloml.const_string"
+                            | "hloml.int_neg"
+                            | "hloml.int_add"
+                            | "hloml.int_sub"
+                            | "hloml.int_mul"
+                            | "hloml.int_and"
+                            | "hloml.int_or"
+                            | "hloml.int_xor"
+                            | "hloml.int_shl"
+                            | "hloml.int_lshr"
+                            | "hloml.int_ashr"
+                            | "hloml.float_neg"
+                            | "hloml.float_add"
+                            | "hloml.float_sub"
+                            | "hloml.float_mul"
+                            | "hloml.float_div"
+                            | "hloml.box_int32"
+                            | "hloml.box_int64"
+                            | "hloml.box_nativeint"
+                            | "hloml.cmp"
+                            | "hloml.construct_tuple"
+                            | "hloml.construct_adt"
+                            | "hloml.construct_record"
+                            | "hloml.project_field"
+                            | "hloml.read_tag"
+                            | "hloml.poly_var_make"
+                            | "hloml.poly_var_hash"
+                            | "hloml.make_closure"
+                            | "hloml.pack_module"
+                            | "hloml.unpack_module"
+                            | "hloml.array_len"
+                            | "hloml.box_val"
+                            | "hloml.unbox_val"
+                            | "hloml.switch_int"
+                    ) {
+                        return PurityFlag::MayPerformEffects;
+                    }
+                }
+                OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    PurityFlag::PureNoEffects
+}
+
+/// Cross-module direct-call and inlining descriptor for an exported OCaml function symbol.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OcmxExportSymbol {
+    /// Exported OCaml value or operator identifier (e.g. `"find_opt"`, `"(+)"`).
     pub ocaml_name: NonEmptyText,
-    /// Statically known uncurried parameter arity.
-    pub arity: SymbolArity,
-    /// Native linker symbol for direct uncurried calls (e.g. `"camlCounter__add_2"`).
-    pub direct_entry_symbol: NonEmptyText,
+    /// Statically known uncurried parameter arity (`>= 1`).
+    pub arity: ExactArity,
+    /// Native linker symbol for direct uncurried calls (`<Unit>__<fn>`).
+    pub direct_entry_symbol: UncurriedSymbolName,
+    /// Native direct-call ABI (`PassesDomainStateFirst`).
+    pub call_abi: DirectCallAbi,
+    /// Side-effect / algebraic-effect purity summary.
+    pub purity: PurityFlag,
+    /// Optional cost-bounded (`<= 24` ops, non-recursive) `hloml` body for cross-module inlining.
+    pub inline_snippet: Option<InlinableHlomlSnippet>,
+}
+
+/// Compatibility alias for [`OcmxExportSymbol`].
+pub type ExportedSymbolSummary = OcmxExportSymbol;
+
+impl OcmxExportSymbol {
+    /// Constructs an [`OcmxExportSymbol`] with [`DirectCallAbi::PassesDomainStateFirst`] and default conservative purity.
+    ///
+    /// # Arguments
+    /// * `ocaml_name` - Exported OCaml value or operator identifier.
+    /// * `arity` - Validated [`ExactArity`].
+    /// * `direct_entry_symbol` - Validated [`UncurriedSymbolName`].
+    ///
+    /// # Returns
+    /// Initialized [`OcmxExportSymbol`].
+    #[must_use]
+    pub const fn new(
+        ocaml_name: NonEmptyText,
+        arity: ExactArity,
+        direct_entry_symbol: UncurriedSymbolName,
+    ) -> Self {
+        Self {
+            ocaml_name,
+            arity,
+            direct_entry_symbol,
+            call_abi: DirectCallAbi::PassesDomainStateFirst,
+            purity: PurityFlag::MayPerformEffects,
+            inline_snippet: None,
+        }
+    }
+
+    /// Attaches an explicit [`PurityFlag`] to this export descriptor.
+    ///
+    /// # Arguments
+    /// * `purity` - [`PurityFlag`] classification.
+    ///
+    /// # Returns
+    /// Updated [`OcmxExportSymbol`].
+    #[must_use]
+    pub const fn with_purity(mut self, purity: PurityFlag) -> Self {
+        self.purity = purity;
+        self
+    }
+
+    /// Attaches an optional [`InlinableHlomlSnippet`] to this export descriptor.
+    ///
+    /// # Arguments
+    /// * `snippet` - Optional cost-bounded `hloml` snippet.
+    ///
+    /// # Returns
+    /// Updated [`OcmxExportSymbol`].
+    #[must_use]
+    pub fn with_inline_snippet(mut self, snippet: Option<InlinableHlomlSnippet>) -> Self {
+        self.inline_snippet = snippet;
+        self
+    }
 }
 
 /// Cross-module static constant closure descriptor avoiding heap closure allocation at call sites.
@@ -255,7 +599,7 @@ pub struct ConstantClosureSummary {
     /// Code-pointer entry symbol stored in field `0` of `closure_symbol`.
     pub code_pointer_symbol: NonEmptyText,
     /// Arity encoded in the static closure info header word.
-    pub arity: SymbolArity,
+    pub arity: ExactArity,
     /// Tagged immediate environment words captured inside the static closure block.
     pub captured_immediates: Vec<i64>,
 }
@@ -266,11 +610,159 @@ pub struct InlineableFunctionSummary {
     /// Direct-call native symbol of the inlineable function.
     pub direct_entry_symbol: NonEmptyText,
     /// Function parameter arity.
-    pub arity: SymbolArity,
+    pub arity: ExactArity,
     /// Estimated IR instruction count for inliner cost-model thresholding.
     pub instruction_cost: u32,
     /// Canonical textual IR body used for cross-module import.
     pub ir_body: NonEmptyText,
+}
+
+/// Policy controlling whether `hloml` snippets from [`ImportedOcmxTable`] are inlined at call sites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CrossModuleInlineMode {
+    /// Emit `hloml.direct_call` without cross-module body inlining (`-O0` / `-O1`).
+    #[default]
+    Disabled,
+    /// Inline eligible `<= 24`-op non-recursive `hloml` bodies across modules (`-O2` / `-O3`).
+    Enabled,
+}
+
+impl CrossModuleInlineMode {
+    /// Selects [`CrossModuleInlineMode`] from the active compiler [`OptimizationLevel`].
+    ///
+    /// # Arguments
+    /// * `opt_level` - Active [`OptimizationLevel`].
+    ///
+    /// # Returns
+    /// [`Self::Enabled`] at `O2`/`O3`, or [`Self::Disabled`] at `O0`/`O1`.
+    #[must_use]
+    pub const fn from_opt_level(opt_level: OptimizationLevel) -> Self {
+        match opt_level {
+            OptimizationLevel::O0 | OptimizationLevel::O1 => Self::Disabled,
+            OptimizationLevel::O2 | OptimizationLevel::O3 => Self::Enabled,
+        }
+    }
+}
+
+/// Lookup table of imported cross-module `.ocmx` direct-entry symbols and inlineable `hloml` snippets.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportedOcmxTable {
+    /// Map `(unit_name, ocaml_name) -> OcmxExportSymbol`.
+    entries: BTreeMap<(String, String), OcmxExportSymbol>,
+    /// Active cross-module `hloml` inlining policy.
+    inline_mode: CrossModuleInlineMode,
+}
+
+impl ImportedOcmxTable {
+    /// Creates an empty [`ImportedOcmxTable`] configured with `inline_mode`.
+    ///
+    /// # Arguments
+    /// * `inline_mode` - [`CrossModuleInlineMode`] policy.
+    ///
+    /// # Returns
+    /// Empty [`ImportedOcmxTable`].
+    #[must_use]
+    pub const fn new(inline_mode: CrossModuleInlineMode) -> Self {
+        Self {
+            entries: BTreeMap::new(),
+            inline_mode,
+        }
+    }
+
+    /// Registers all [`OcmxExportSymbol`] entries from `summary` into this table.
+    ///
+    /// # Arguments
+    /// * `summary` - Decoded [`OcmxSummary`] for an imported compilation unit.
+    pub fn insert_summary(&mut self, summary: &OcmxSummary) {
+        let unit = summary.unit_name.as_str().to_owned();
+        for sym in &summary.exported_symbols {
+            self.entries.insert(
+                (unit.clone(), sym.ocaml_name.as_str().to_owned()),
+                sym.clone(),
+            );
+        }
+    }
+
+    /// Scans `include_dirs` (`-I <dir>` and `stdlib` cache directories) for `*.ocmx` files,
+    /// loading every valid summary matching `expected_triple` (when `Some`).
+    ///
+    /// # Arguments
+    /// * `include_dirs` - Ordered `-I <dir>` search directories.
+    /// * `fs` - Hexagonal [`FsPort`].
+    /// * `expected_triple` - Optional host/target [`TargetTriple`] filter.
+    /// * `inline_mode` - [`CrossModuleInlineMode`] policy (`Disabled` vs `Enabled`).
+    ///
+    /// # Returns
+    /// Populated [`ImportedOcmxTable`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if listing directories or reading/decoding a present `.ocmx` fails.
+    pub fn load_from_include_dirs(
+        include_dirs: &[PathBuf],
+        fs: &dyn FsPort,
+        expected_triple: Option<&TargetTriple>,
+        inline_mode: CrossModuleInlineMode,
+    ) -> OlangResult<Self> {
+        let mut table = Self::new(inline_mode);
+        for dir in include_dirs {
+            if !fs.exists(dir) {
+                continue;
+            }
+            let mut files = fs.list_files_recursive(dir)?;
+            files.sort();
+            for fpath in files {
+                if fpath.extension().and_then(|e| e.to_str()) != Some("ocmx") {
+                    continue;
+                }
+                let summary = OcmxSummary::read_from_fs(fs, &fpath)?;
+                if expected_triple.is_none_or(|exp| &summary.target_triple == exp) {
+                    table.insert_summary(&summary);
+                }
+            }
+        }
+        Ok(table)
+    }
+
+    /// Looks up `(unit_name, ocaml_name)` in this table.
+    ///
+    /// # Arguments
+    /// * `unit_name` - Capitalized OCaml unit name (e.g. `"Hashtbl"`).
+    /// * `ocaml_name` - Exported value or operator identifier (e.g. `"find_opt"`).
+    ///
+    /// # Returns
+    /// `Some(&OcmxExportSymbol)` if present, else `None`.
+    #[must_use]
+    pub fn lookup(&self, unit_name: &str, ocaml_name: &str) -> Option<&OcmxExportSymbol> {
+        self.entries
+            .get(&(unit_name.to_owned(), ocaml_name.to_owned()))
+    }
+
+    /// Returns the configured [`CrossModuleInlineMode`].
+    ///
+    /// # Returns
+    /// Active [`CrossModuleInlineMode`].
+    #[must_use]
+    pub const fn inline_mode(&self) -> CrossModuleInlineMode {
+        self.inline_mode
+    }
+
+    /// Returns the total number of `(unit, symbol)` entries registered.
+    ///
+    /// # Returns
+    /// Entry count.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Returns `true` iff zero symbols are registered in this table.
+    ///
+    /// # Returns
+    /// `true` when empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
 }
 
 /// Complete `.ocmx` cross-module native optimization summary for one OCaml compilation unit.
@@ -282,8 +774,8 @@ pub struct OcmxSummary {
     pub target_triple: TargetTriple,
     /// Optimization level used when compiling the unit.
     pub opt_level: OptimizationLevel,
-    /// Exported value arity and direct-entry symbol table.
-    pub exported_symbols: Vec<ExportedSymbolSummary>,
+    /// Exported value arity, ABI, purity, and optional `hloml` snippet table.
+    pub exported_symbols: Vec<OcmxExportSymbol>,
     /// Statically allocated constant closures exported by the unit.
     pub constant_closures: Vec<ConstantClosureSummary>,
     /// Small inlineable functions eligible for cross-module inlining.
@@ -307,6 +799,16 @@ impl OcmxSummary {
             write_len_str(&mut buf, sym.ocaml_name.as_str());
             buf.extend_from_slice(&sym.arity.get().to_le_bytes());
             write_len_str(&mut buf, sym.direct_entry_symbol.as_str());
+            buf.push(encode_call_abi_tag(sym.call_abi));
+            buf.push(encode_purity_tag(sym.purity));
+            match &sym.inline_snippet {
+                None => buf.push(0_u8),
+                Some(snippet) => {
+                    buf.push(1_u8);
+                    buf.extend_from_slice(&snippet.op_count.to_le_bytes());
+                    encode_function_spec(&mut buf, &snippet.func_spec);
+                }
+            }
         }
 
         write_u32_le(&mut buf, len_u32(self.constant_closures.len()));
@@ -419,52 +921,9 @@ impl OcmxSummary {
         let opt_tag = cursor.read_u8()?;
         let opt_level = decode_opt_level_tag(path, opt_tag)?;
 
-        let sym_count = cursor.read_count()?;
-        let mut exported_symbols = Vec::with_capacity(sym_count);
-        for _ in 0..sym_count {
-            let ocaml_name = cursor.read_non_empty_text()?;
-            let arity = cursor.read_arity()?;
-            let direct_entry_symbol = cursor.read_non_empty_text()?;
-            exported_symbols.push(ExportedSymbolSummary {
-                ocaml_name,
-                arity,
-                direct_entry_symbol,
-            });
-        }
-
-        let clos_count = cursor.read_count()?;
-        let mut constant_closures = Vec::with_capacity(clos_count);
-        for _ in 0..clos_count {
-            let closure_symbol = cursor.read_non_empty_text()?;
-            let code_pointer_symbol = cursor.read_non_empty_text()?;
-            let arity = cursor.read_arity()?;
-            let imm_count = cursor.read_count()?;
-            let mut captured_immediates = Vec::with_capacity(imm_count);
-            for _ in 0..imm_count {
-                captured_immediates.push(cursor.read_i64_le()?);
-            }
-            constant_closures.push(ConstantClosureSummary {
-                closure_symbol,
-                code_pointer_symbol,
-                arity,
-                captured_immediates,
-            });
-        }
-
-        let inline_count = cursor.read_count()?;
-        let mut inlineable_functions = Vec::with_capacity(inline_count);
-        for _ in 0..inline_count {
-            let direct_entry_symbol = cursor.read_non_empty_text()?;
-            let arity = cursor.read_arity()?;
-            let instruction_cost = cursor.read_u32_le()?;
-            let ir_body = cursor.read_non_empty_text()?;
-            inlineable_functions.push(InlineableFunctionSummary {
-                direct_entry_symbol,
-                arity,
-                instruction_cost,
-                ir_body,
-            });
-        }
+        let exported_symbols = cursor.read_exported_symbols()?;
+        let constant_closures = cursor.read_constant_closures()?;
+        let inlineable_functions = cursor.read_inlineable_functions()?;
 
         if cursor.pos != payload.len() {
             return Err(OlangError::CmiSerialization {
@@ -620,6 +1079,230 @@ fn decode_opt_level_tag(path: &Path, tag: u8) -> OlangResult<OptimizationLevel> 
     }
 }
 
+/// Encodes [`DirectCallAbi`] as a 1-byte wire tag.
+///
+/// # Arguments
+/// * `abi` - [`DirectCallAbi`] to serialize.
+///
+/// # Returns
+/// Wire tag byte (`0`).
+const fn encode_call_abi_tag(abi: DirectCallAbi) -> u8 {
+    match abi {
+        DirectCallAbi::PassesDomainStateFirst => 0,
+    }
+}
+
+/// Decodes a 1-byte wire tag back into [`DirectCallAbi`].
+///
+/// # Arguments
+/// * `path` - `.ocmx` path for error context.
+/// * `tag` - Wire tag byte.
+///
+/// # Returns
+/// Matching [`DirectCallAbi`].
+///
+/// # Errors
+/// Returns [`OlangError::CmiSerialization`] if `tag != 0`.
+fn decode_call_abi_tag(path: &Path, tag: u8) -> OlangResult<DirectCallAbi> {
+    match tag {
+        0 => Ok(DirectCallAbi::PassesDomainStateFirst),
+        other => Err(OlangError::CmiSerialization {
+            path: path.to_path_buf(),
+            reason: format!("invalid .ocmx direct-call ABI tag {other}"),
+        }),
+    }
+}
+
+/// Encodes [`PurityFlag`] as a 1-byte wire tag (`0` or `1`).
+///
+/// # Arguments
+/// * `purity` - [`PurityFlag`] to serialize.
+///
+/// # Returns
+/// Wire tag byte (`0` for `MayPerformEffects`, `1` for `PureNoEffects`).
+const fn encode_purity_tag(purity: PurityFlag) -> u8 {
+    match purity {
+        PurityFlag::MayPerformEffects => 0,
+        PurityFlag::PureNoEffects => 1,
+    }
+}
+
+/// Decodes a 1-byte wire tag back into [`PurityFlag`].
+///
+/// # Arguments
+/// * `path` - `.ocmx` path for error context.
+/// * `tag` - Wire tag byte.
+///
+/// # Returns
+/// Matching [`PurityFlag`].
+///
+/// # Errors
+/// Returns [`OlangError::CmiSerialization`] if `tag > 1`.
+fn decode_purity_tag(path: &Path, tag: u8) -> OlangResult<PurityFlag> {
+    match tag {
+        0 => Ok(PurityFlag::MayPerformEffects),
+        1 => Ok(PurityFlag::PureNoEffects),
+        other => Err(OlangError::CmiSerialization {
+            path: path.to_path_buf(),
+            reason: format!("invalid .ocmx purity tag {other}"),
+        }),
+    }
+}
+
+/// Serializes an [`SsaVal`] slice into `buf`.
+///
+/// # Arguments
+/// * `buf` - Output byte buffer.
+/// * `vals` - Slice of [`SsaVal`]s to write.
+fn encode_ssa_slice(buf: &mut Vec<u8>, vals: &[SsaVal]) {
+    write_u32_le(buf, len_u32(vals.len()));
+    for v in vals {
+        write_u32_le(buf, v.id);
+        write_len_str(buf, v.ty.mlir_syntax());
+    }
+}
+
+/// Serializes an [`MlirAttr`] into `buf`.
+///
+/// # Arguments
+/// * `buf` - Output byte buffer.
+/// * `attr` - [`MlirAttr`] to write.
+fn encode_mlir_attr(buf: &mut Vec<u8>, attr: &MlirAttr) {
+    match attr {
+        MlirAttr::Flag(flag) => {
+            buf.push(0_u8);
+            let b = match flag {
+                AttrFlag::Disabled => 0_u8,
+                AttrFlag::Enabled => 1_u8,
+            };
+            buf.push(b);
+        }
+        MlirAttr::I8(v) => {
+            buf.push(1_u8);
+            let [b] = v.to_le_bytes();
+            buf.push(b);
+        }
+        MlirAttr::I32(v) => {
+            buf.push(2_u8);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        MlirAttr::I64(v) => {
+            buf.push(3_u8);
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        MlirAttr::F64Bits(bits) => {
+            buf.push(4_u8);
+            buf.extend_from_slice(&bits.to_le_bytes());
+        }
+        MlirAttr::Str(s) => {
+            buf.push(5_u8);
+            write_len_str(buf, s);
+        }
+        MlirAttr::SymRef(sym) => {
+            buf.push(6_u8);
+            write_len_str(buf, sym);
+        }
+        MlirAttr::DenseI64Array(items) => {
+            buf.push(7_u8);
+            write_u32_le(buf, len_u32(items.len()));
+            for &x in items {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Serializes a single [`OpKind`] into `buf`.
+///
+/// # Arguments
+/// * `buf` - Output byte buffer.
+/// * `op` - [`OpKind`] to write.
+fn encode_op_kind(buf: &mut Vec<u8>, op: &OpKind) {
+    match op {
+        OpKind::Generic {
+            op_name,
+            operands,
+            results,
+            attrs,
+        } => {
+            buf.push(0_u8);
+            write_len_str(buf, op_name);
+            encode_ssa_slice(buf, operands);
+            encode_ssa_slice(buf, results);
+            write_u32_le(buf, len_u32(attrs.len()));
+            for (k, v) in attrs {
+                write_len_str(buf, k);
+                encode_mlir_attr(buf, v);
+            }
+        }
+        OpKind::CfBr { dest, args } => {
+            buf.push(1_u8);
+            write_u32_le(buf, dest.raw());
+            encode_ssa_slice(buf, args);
+        }
+        OpKind::CfCondBr {
+            cond,
+            true_dest,
+            true_args,
+            false_dest,
+            false_args,
+        } => {
+            buf.push(2_u8);
+            write_u32_le(buf, cond.id);
+            write_len_str(buf, cond.ty.mlir_syntax());
+            write_u32_le(buf, true_dest.raw());
+            encode_ssa_slice(buf, true_args);
+            write_u32_le(buf, false_dest.raw());
+            encode_ssa_slice(buf, false_args);
+        }
+        OpKind::FuncCall {
+            callee,
+            args,
+            results,
+        } => {
+            buf.push(3_u8);
+            write_len_str(buf, callee);
+            encode_ssa_slice(buf, args);
+            encode_ssa_slice(buf, results);
+        }
+        OpKind::FuncReturn { operands } => {
+            buf.push(4_u8);
+            encode_ssa_slice(buf, operands);
+        }
+    }
+}
+
+/// Serializes a [`FunctionSpec`] into `buf`.
+///
+/// # Arguments
+/// * `buf` - Output byte buffer.
+/// * `spec` - [`FunctionSpec`] to write.
+fn encode_function_spec(buf: &mut Vec<u8>, spec: &FunctionSpec) {
+    write_len_str(buf, &spec.sym_name);
+    let vis_tag = match spec.visibility {
+        SymbolVisibility::Public => 0_u8,
+        SymbolVisibility::Private => 1_u8,
+    };
+    buf.push(vis_tag);
+    write_u32_le(buf, len_u32(spec.arg_types.len()));
+    for &t in &spec.arg_types {
+        write_len_str(buf, t.mlir_syntax());
+    }
+    write_u32_le(buf, len_u32(spec.ret_types.len()));
+    for &t in &spec.ret_types {
+        write_len_str(buf, t.mlir_syntax());
+    }
+    write_u32_le(buf, spec.num_ssa_vals);
+    write_u32_le(buf, len_u32(spec.blocks.len()));
+    for blk in &spec.blocks {
+        encode_ssa_slice(buf, &blk.args);
+        write_u32_le(buf, len_u32(blk.ops.len()));
+        for op in &blk.ops {
+            encode_op_kind(buf, op);
+        }
+    }
+}
+
 /// Maps a domain primitive validation error into [`OlangError::CmiSerialization`].
 ///
 /// # Arguments
@@ -700,6 +1383,20 @@ impl<'a> OcmxCursor<'a> {
         Ok(u16::from_le_bytes(arr))
     }
 
+    /// Reads a 4-byte little-endian `i32`.
+    ///
+    /// # Returns
+    /// Decoded `i32`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on premature EOF.
+    fn read_i32_le(&mut self) -> OlangResult<i32> {
+        let slice = self.read_exact(4)?;
+        let (quads, _) = slice.as_chunks::<4>();
+        let arr = quads.first().copied().unwrap_or([0_u8; 4]);
+        Ok(i32::from_le_bytes(arr))
+    }
+
     /// Reads a 4-byte little-endian `u32`.
     ///
     /// # Returns
@@ -712,6 +1409,20 @@ impl<'a> OcmxCursor<'a> {
         let (quads, _) = slice.as_chunks::<4>();
         let arr = quads.first().copied().unwrap_or([0_u8; 4]);
         Ok(u32::from_le_bytes(arr))
+    }
+
+    /// Reads an 8-byte little-endian `u64`.
+    ///
+    /// # Returns
+    /// Decoded `u64`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on premature EOF.
+    fn read_u64_le(&mut self) -> OlangResult<u64> {
+        let slice = self.read_exact(8)?;
+        let (octets, _) = slice.as_chunks::<8>();
+        let arr = octets.first().copied().unwrap_or([0_u8; 8]);
+        Ok(u64::from_le_bytes(arr))
     }
 
     /// Reads an 8-byte little-endian `i64`.
@@ -776,15 +1487,331 @@ impl<'a> OcmxCursor<'a> {
         NonEmptyText::new(raw).map_err(|err| map_domain_to_cmi(self.path, &err))
     }
 
-    /// Reads a 2-byte little-endian [`SymbolArity`].
+    /// Reads a length-prefixed [`UncurriedSymbolName`].
     ///
     /// # Returns
-    /// Validated [`SymbolArity`].
+    /// Validated [`UncurriedSymbolName`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on EOF, bad UTF-8, or invalid symbol text.
+    fn read_uncurried_symbol(&mut self) -> OlangResult<UncurriedSymbolName> {
+        let raw = self.read_str()?;
+        UncurriedSymbolName::new(raw).map_err(|err| map_domain_to_cmi(self.path, &err))
+    }
+
+    /// Reads a 2-byte little-endian [`ExactArity`].
+    ///
+    /// # Returns
+    /// Validated [`ExactArity`].
     ///
     /// # Errors
     /// Returns [`OlangError::CmiSerialization`] on EOF or zero arity.
-    fn read_arity(&mut self) -> OlangResult<SymbolArity> {
+    fn read_arity(&mut self) -> OlangResult<ExactArity> {
         let raw = self.read_u16_le()?;
-        SymbolArity::new(raw).map_err(|err| map_domain_to_cmi(self.path, &err))
+        ExactArity::new(raw).map_err(|err| map_domain_to_cmi(self.path, &err))
+    }
+
+    /// Reads a length-prefixed canonical [`MlirType`].
+    ///
+    /// # Returns
+    /// Decoded [`MlirType`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on EOF, invalid UTF-8, or unknown MLIR type.
+    fn read_mlir_type(&mut self) -> OlangResult<MlirType> {
+        let raw = self.read_str()?;
+        MlirType::from_mlir_syntax(raw).ok_or_else(|| OlangError::CmiSerialization {
+            path: self.path.to_path_buf(),
+            reason: format!("unknown MLIR type '{raw}' in .ocmx snippet"),
+        })
+    }
+
+    /// Reads an [`SsaVal`] vector.
+    ///
+    /// # Returns
+    /// Decoded [`SsaVal`] vector.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or invalid [`MlirType`].
+    fn read_ssa_vec(&mut self) -> OlangResult<Vec<SsaVal>> {
+        let count = self.read_count()?;
+        let mut out = Vec::with_capacity(count);
+        for _ in 0..count {
+            let id = self.read_u32_le()?;
+            let ty = self.read_mlir_type()?;
+            out.push(SsaVal { id, ty });
+        }
+        Ok(out)
+    }
+
+    /// Reads a single [`MlirAttr`].
+    ///
+    /// # Returns
+    /// Decoded [`MlirAttr`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or unknown attribute tag.
+    fn read_mlir_attr(&mut self) -> OlangResult<MlirAttr> {
+        let tag = self.read_u8()?;
+        match tag {
+            0 => {
+                let raw_flag = self.read_u8()?;
+                let flag = match raw_flag {
+                    0 => AttrFlag::Disabled,
+                    1 => AttrFlag::Enabled,
+                    other => {
+                        return Err(OlangError::CmiSerialization {
+                            path: self.path.to_path_buf(),
+                            reason: format!("invalid AttrFlag wire byte {other}"),
+                        });
+                    }
+                };
+                Ok(MlirAttr::Flag(flag))
+            }
+            1 => Ok(MlirAttr::I8(i8::from_le_bytes([self.read_u8()?]))),
+            2 => Ok(MlirAttr::I32(self.read_i32_le()?)),
+            3 => Ok(MlirAttr::I64(self.read_i64_le()?)),
+            4 => Ok(MlirAttr::F64Bits(self.read_u64_le()?)),
+            5 => Ok(MlirAttr::Str(self.read_str()?.to_owned())),
+            6 => Ok(MlirAttr::SymRef(self.read_str()?.to_owned())),
+            7 => {
+                let count = self.read_count()?;
+                let mut items = Vec::with_capacity(count);
+                for _ in 0..count {
+                    items.push(self.read_i64_le()?);
+                }
+                Ok(MlirAttr::DenseI64Array(items))
+            }
+            other => Err(OlangError::CmiSerialization {
+                path: self.path.to_path_buf(),
+                reason: format!("invalid MlirAttr wire tag {other} in .ocmx snippet"),
+            }),
+        }
+    }
+
+    /// Reads a single [`OpKind`].
+    ///
+    /// # Returns
+    /// Decoded [`OpKind`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or unknown opcode tag.
+    fn read_op_kind(&mut self) -> OlangResult<OpKind> {
+        let tag = self.read_u8()?;
+        match tag {
+            0 => {
+                let op_name = self.read_str()?.to_owned();
+                let operands = self.read_ssa_vec()?;
+                let results = self.read_ssa_vec()?;
+                let attr_count = self.read_count()?;
+                let mut attrs = Vec::with_capacity(attr_count);
+                for _ in 0..attr_count {
+                    let key = self.read_str()?.to_owned();
+                    let val = self.read_mlir_attr()?;
+                    attrs.push((key, val));
+                }
+                Ok(OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                })
+            }
+            1 => {
+                let dest = BlockId::new(self.read_u32_le()?);
+                let args = self.read_ssa_vec()?;
+                Ok(OpKind::CfBr { dest, args })
+            }
+            2 => {
+                let cond_id = self.read_u32_le()?;
+                let cond_ty = self.read_mlir_type()?;
+                let true_dest = BlockId::new(self.read_u32_le()?);
+                let true_args = self.read_ssa_vec()?;
+                let false_dest = BlockId::new(self.read_u32_le()?);
+                let false_args = self.read_ssa_vec()?;
+                Ok(OpKind::CfCondBr {
+                    cond: SsaVal {
+                        id: cond_id,
+                        ty: cond_ty,
+                    },
+                    true_dest,
+                    true_args,
+                    false_dest,
+                    false_args,
+                })
+            }
+            3 => {
+                let callee = self.read_str()?.to_owned();
+                let args = self.read_ssa_vec()?;
+                let results = self.read_ssa_vec()?;
+                Ok(OpKind::FuncCall {
+                    callee,
+                    args,
+                    results,
+                })
+            }
+            4 => {
+                let operands = self.read_ssa_vec()?;
+                Ok(OpKind::FuncReturn { operands })
+            }
+            other => Err(OlangError::CmiSerialization {
+                path: self.path.to_path_buf(),
+                reason: format!("invalid OpKind wire tag {other} in .ocmx snippet"),
+            }),
+        }
+    }
+
+    /// Reads an inlineable [`FunctionSpec`] from the binary `.ocmx` cursor.
+    ///
+    /// # Returns
+    /// Decoded [`FunctionSpec`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or invalid visibility/type/opcode tags.
+    fn read_function_spec(&mut self) -> OlangResult<FunctionSpec> {
+        let sym_name = self.read_str()?.to_owned();
+        let vis_raw = self.read_u8()?;
+        let visibility = match vis_raw {
+            0 => SymbolVisibility::Public,
+            1 => SymbolVisibility::Private,
+            other => {
+                return Err(OlangError::CmiSerialization {
+                    path: self.path.to_path_buf(),
+                    reason: format!("invalid SymbolVisibility wire tag {other}"),
+                });
+            }
+        };
+        let arg_count = self.read_count()?;
+        let mut arg_types = Vec::with_capacity(arg_count);
+        for _ in 0..arg_count {
+            arg_types.push(self.read_mlir_type()?);
+        }
+        let ret_count = self.read_count()?;
+        let mut ret_types = Vec::with_capacity(ret_count);
+        for _ in 0..ret_count {
+            ret_types.push(self.read_mlir_type()?);
+        }
+        let num_ssa_vals = self.read_u32_le()?;
+        let blk_count = self.read_count()?;
+        let mut blocks = Vec::with_capacity(blk_count);
+        for _ in 0..blk_count {
+            let args = self.read_ssa_vec()?;
+            let op_count = self.read_count()?;
+            let mut ops = Vec::with_capacity(op_count);
+            for _ in 0..op_count {
+                ops.push(self.read_op_kind()?);
+            }
+            blocks.push(BlockSpec { args, ops });
+        }
+        Ok(FunctionSpec {
+            sym_name,
+            visibility,
+            arg_types,
+            ret_types,
+            blocks,
+            num_ssa_vals,
+        })
+    }
+
+    /// Reads the `exported_symbols` section from the `.ocmx` payload.
+    ///
+    /// # Returns
+    /// Decoded [`OcmxExportSymbol`] vector.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or invalid fields.
+    fn read_exported_symbols(&mut self) -> OlangResult<Vec<OcmxExportSymbol>> {
+        let sym_count = self.read_count()?;
+        let mut exported_symbols = Vec::with_capacity(sym_count);
+        for _ in 0..sym_count {
+            let ocaml_name = self.read_non_empty_text()?;
+            let arity = self.read_arity()?;
+            let direct_entry_symbol = self.read_uncurried_symbol()?;
+            let abi_tag = self.read_u8()?;
+            let call_abi = decode_call_abi_tag(self.path, abi_tag)?;
+            let purity_tag = self.read_u8()?;
+            let purity = decode_purity_tag(self.path, purity_tag)?;
+            let has_snippet = self.read_u8()?;
+            let inline_snippet = match has_snippet {
+                0 => None,
+                1 => {
+                    let op_count = self.read_u16_le()?;
+                    let func_spec = self.read_function_spec()?;
+                    Some(
+                        InlinableHlomlSnippet::new(op_count, func_spec)
+                            .map_err(|err| map_domain_to_cmi(self.path, &err))?,
+                    )
+                }
+                other => {
+                    return Err(OlangError::CmiSerialization {
+                        path: self.path.to_path_buf(),
+                        reason: format!("invalid .ocmx snippet presence tag {other}"),
+                    });
+                }
+            };
+            exported_symbols.push(OcmxExportSymbol {
+                ocaml_name,
+                arity,
+                direct_entry_symbol,
+                call_abi,
+                purity,
+                inline_snippet,
+            });
+        }
+        Ok(exported_symbols)
+    }
+
+    /// Reads the `constant_closures` section from the `.ocmx` payload.
+    ///
+    /// # Returns
+    /// Decoded [`ConstantClosureSummary`] vector.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or invalid fields.
+    fn read_constant_closures(&mut self) -> OlangResult<Vec<ConstantClosureSummary>> {
+        let clos_count = self.read_count()?;
+        let mut constant_closures = Vec::with_capacity(clos_count);
+        for _ in 0..clos_count {
+            let closure_symbol = self.read_non_empty_text()?;
+            let code_pointer_symbol = self.read_non_empty_text()?;
+            let arity = self.read_arity()?;
+            let imm_count = self.read_count()?;
+            let mut captured_immediates = Vec::with_capacity(imm_count);
+            for _ in 0..imm_count {
+                captured_immediates.push(self.read_i64_le()?);
+            }
+            constant_closures.push(ConstantClosureSummary {
+                closure_symbol,
+                code_pointer_symbol,
+                arity,
+                captured_immediates,
+            });
+        }
+        Ok(constant_closures)
+    }
+
+    /// Reads the `inlineable_functions` section from the `.ocmx` payload.
+    ///
+    /// # Returns
+    /// Decoded [`InlineableFunctionSummary`] vector.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CmiSerialization`] on truncation or invalid fields.
+    fn read_inlineable_functions(&mut self) -> OlangResult<Vec<InlineableFunctionSummary>> {
+        let inline_count = self.read_count()?;
+        let mut inlineable_functions = Vec::with_capacity(inline_count);
+        for _ in 0..inline_count {
+            let direct_entry_symbol = self.read_non_empty_text()?;
+            let arity = self.read_arity()?;
+            let instruction_cost = self.read_u32_le()?;
+            let ir_body = self.read_non_empty_text()?;
+            inlineable_functions.push(InlineableFunctionSummary {
+                direct_entry_symbol,
+                arity,
+                instruction_cost,
+                ir_body,
+            });
+        }
+        Ok(inlineable_functions)
     }
 }

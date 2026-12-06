@@ -403,6 +403,7 @@ dependencies = [
 name = "olang-fc1"
 version = "0.0.1"
 dependencies = [
+ "olang-codegen",
  "olang-error",
  "olang-lower-hloml",
  "olang-lower-oml",
@@ -436,6 +437,7 @@ dependencies = [
 name = "olang-lower-hloml"
 version = "0.0.1"
 dependencies = [
+ "olang-codegen",
  "olang-error",
  "olang-mlir",
  "olang-ports",
@@ -448,6 +450,7 @@ dependencies = [
 name = "olang-lower-oml"
 version = "0.0.1"
 dependencies = [
+ "melior",
  "olang-error",
  "olang-lower-hloml",
  "olang-mlir",

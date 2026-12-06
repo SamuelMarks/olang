@@ -2,10 +2,12 @@
 //! Deterministic type- and effect-directed OCaml 5.0–5.5.2 program synthesizer and reducer.
 //!
 //! Generates terminating, statically well-typed clean-room OCaml 5.5.2 `.ml` programs
-//! exercising algebraic data types, inline records, pattern guards, curried closures,
-//! applicative functors, deep and shallow algebraic effect handlers, OCaml 5.3 `match ... with effect`
-//! arms, OCaml 5.4 labeled tuples / `iarray` / `[@atomic]` `[%atomic.loc ...]`, OCaml 5.5
-//! higher-rank polymorphic parameters / modular explicits, and `Atomic.t` operations,
+//! exercising algebraic data types, mutable and immutable inline records, pattern guards,
+//! curried closures, applicative functors, deep and shallow algebraic effect handlers,
+//! single- and multi-arm OCaml 5.3 `match ... with effect` handlers, non-escaping vs
+//! `ref`-escaping tuples and options in loops (`hloml-stack-alloc`), static `float array`
+//! reduction loops, OCaml 5.4 labeled tuples / `iarray` / `[@atomic]` `[%atomic.loc ...]`,
+//! OCaml 5.5 higher-rank polymorphic parameters / modular explicits, and `Atomic.t` operations,
 //! and executes them through `olang-oracle`.
 
 use std::fmt::Write as _;
@@ -73,6 +75,105 @@ impl DeterministicRng {
         let raw = i32::try_from(self.next_u64() % 101).unwrap_or(0);
         raw.saturating_sub(50)
     }
+
+    /// Samples a small bounded unsigned count in `min..=max` (or `min` when `max <= min`).
+    ///
+    /// # Arguments
+    /// * `min` - Inclusive lower bound for deterministic loop/array sizing.
+    /// * `max` - Inclusive upper bound for deterministic loop/array sizing.
+    ///
+    /// # Returns
+    /// Deterministic `u8` count in `min..=max` (or `min` when `max <= min`).
+    pub fn next_bounded_u8(&mut self, min: u8, max: u8) -> u8 {
+        let span = u64::from(max.saturating_sub(min)).saturating_add(1);
+        let span_nz = NonZeroU64::new(span).unwrap_or(NonZeroU64::MIN);
+        let delta = u8::try_from(self.next_u64() % span_nz).unwrap_or(0);
+        min.saturating_add(delta)
+    }
+}
+
+/// Strongly typed construct selector enumerating every OCaml 5.0–5.5.2 template family in [`SynthStep`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FuzzConstructKind {
+    /// ADT with inline record + tuple payload matched with nested patterns and `when` guard.
+    AdtPatternMatch,
+    /// Curried higher-order closure + partial application + applicative functor instantiation.
+    ClosureAndFunctor,
+    /// OCaml 5 `Effect.Deep.match_with` one-shot continuation handler.
+    DeepEffectHandler,
+    /// OCaml 5 `Effect.Shallow.fiber` + `continue_with` single-step continuation handler.
+    ShallowEffectHandler,
+    /// Sequentially consistent `Atomic.t` make, `fetch_and_add`, and `compare_and_set` block.
+    AtomicSequence,
+    /// OCaml 5.3 `match ... with | effect ...` single-arm deep effect handler.
+    EffectMatchSyntax,
+    /// OCaml 5.4 labeled tuple (`~x, ~y`), `: int iarray`, and `[@atomic]` / `[%atomic.loc ...]` step.
+    LabeledTupleIarrayAtomicLoc,
+    /// OCaml 5.5 higher-rank polymorphic parameter (`'a. 'a -> 'a`) and modular explicit `(module M : SEED)` step.
+    PolyParamAndModularExplicit,
+    /// Non-escaping local tuples & `option` matches in `for` loops alongside escaping `ref`-stored tuples.
+    StackEscapeTupleOptionLoop,
+    /// Statically typed `float array` reduction loop with guarded index bounds.
+    StaticFloatArrayReductionLoop,
+    /// Multi-arm OCaml 5.3 `match ... with effect` tail-resumptive handler with 2 distinct local effects.
+    MultiArmEffectFusion,
+    /// Mutable inline-record ADT (`Cons of { mutable v : int; next : t }`) mutated inside a bounded `for` loop.
+    MutableInlineRecordLoop,
+}
+
+impl FuzzConstructKind {
+    /// Exhaustive table of all 12 construct selector variants in canonical slot order.
+    pub const ALL: [Self; 12] = [
+        Self::AdtPatternMatch,
+        Self::ClosureAndFunctor,
+        Self::DeepEffectHandler,
+        Self::ShallowEffectHandler,
+        Self::AtomicSequence,
+        Self::EffectMatchSyntax,
+        Self::LabeledTupleIarrayAtomicLoc,
+        Self::PolyParamAndModularExplicit,
+        Self::StackEscapeTupleOptionLoop,
+        Self::StaticFloatArrayReductionLoop,
+        Self::MultiArmEffectFusion,
+        Self::MutableInlineRecordLoop,
+    ];
+
+    /// Maps an integer slot index (`0..12`, clamping `>= 11` to the final variant) to [`FuzzConstructKind`].
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based construct index.
+    ///
+    /// # Returns
+    /// Selected [`FuzzConstructKind`].
+    #[must_use]
+    pub const fn from_slot(slot: usize) -> Self {
+        match slot {
+            0 => Self::AdtPatternMatch,
+            1 => Self::ClosureAndFunctor,
+            2 => Self::DeepEffectHandler,
+            3 => Self::ShallowEffectHandler,
+            4 => Self::AtomicSequence,
+            5 => Self::EffectMatchSyntax,
+            6 => Self::LabeledTupleIarrayAtomicLoc,
+            7 => Self::PolyParamAndModularExplicit,
+            8 => Self::StackEscapeTupleOptionLoop,
+            9 => Self::StaticFloatArrayReductionLoop,
+            10 => Self::MultiArmEffectFusion,
+            _ => Self::MutableInlineRecordLoop,
+        }
+    }
+
+    /// Uniformly samples one of the 12 [`FuzzConstructKind`] variants from `rng`.
+    ///
+    /// # Arguments
+    /// * `rng` - Mutable [`DeterministicRng`].
+    ///
+    /// # Returns
+    /// Sampled [`FuzzConstructKind`].
+    pub fn sample(rng: &mut DeterministicRng) -> Self {
+        let twelve = NonZeroUsize::MIN.saturating_add(11);
+        Self::from_slot(rng.next_index(twelve))
+    }
 }
 
 /// Typed static typing & effect environment tracking in-scope integer bindings and active effects.
@@ -98,14 +199,14 @@ pub enum SynthStep {
     ClosureAndFunctor {
         /// Captured closure offset.
         capture: i32,
-        /// Functor seed constant.
+        /// Functor input constant.
         functor_seed: i32,
     },
-    /// OCaml 5 `Effect.Deep.match_with` one-shot continuation roundtrip.
+    /// OCaml 5 `Effect.Deep.match_with` one-shot continuation handler.
     DeepEffectHandler {
         /// Performed effect argument.
         performed: i32,
-        /// Handler multiplier constant.
+        /// Continuation resume multiplier.
         multiplier: i32,
     },
     /// OCaml 5 `Effect.Shallow.fiber` + `continue_with` single-step continuation handler.
@@ -143,6 +244,144 @@ pub enum SynthStep {
         /// Concrete integer exported by the local `SEED` module argument.
         module_seed: i32,
     },
+    /// Non-escaping local tuples & `option` pattern matches inside a `for` loop alongside escaping `ref`-stored tuples.
+    StackEscapeTupleOptionLoop {
+        /// Initial integer bias for local and escaping tuples.
+        base: i32,
+        /// Per-iteration stride combined into option branches.
+        stride: i32,
+        /// Inclusive upper loop bound (`1..=6`) ensuring deterministic termination.
+        iters: u8,
+    },
+    /// Statically typed `float array` reduction loop with guarded index bounds.
+    StaticFloatArrayReductionLoop {
+        /// Initial integer-valued element fill converted to `float`.
+        seed_val: i32,
+        /// Per-slot integer delta accumulated across the array.
+        delta: i32,
+        /// Array length (`2..=8`) exercising bounded vector/scalar loops.
+        len: u8,
+    },
+    /// Multi-arm OCaml 5.3 `match ... with effect` tail-resumptive handler with 2 distinct local effects.
+    MultiArmEffectFusion {
+        /// Initial mutable state integer read by the first local effect.
+        first_arg: i32,
+        /// State delta applied by the second local effect.
+        second_delta: i32,
+        /// Additive gain returned when resuming the first local effect.
+        gain: i32,
+    },
+    /// Inline-record ADT constructors with mutable fields (`Cons of { mutable v : int; next : t }`) mutated in loops.
+    MutableInlineRecordLoop {
+        /// Initial `v` field of the head `Cons` inline record.
+        head_init: i32,
+        /// Initial `v` field of the second `Cons` inline record.
+        tail_init: i32,
+        /// Per-round delta applied to the mutable `v` field.
+        step_delta: i32,
+        /// Number of bounded mutation loop iterations (`1..=5`).
+        rounds: u8,
+    },
+}
+
+impl SynthStep {
+    /// Returns the [`FuzzConstructKind`] tag corresponding to this [`SynthStep`].
+    ///
+    /// # Returns
+    /// Matching [`FuzzConstructKind`] selector variant.
+    #[must_use]
+    pub const fn construct_kind(&self) -> FuzzConstructKind {
+        match self {
+            Self::AdtPatternMatch { .. } => FuzzConstructKind::AdtPatternMatch,
+            Self::ClosureAndFunctor { .. } => FuzzConstructKind::ClosureAndFunctor,
+            Self::DeepEffectHandler { .. } => FuzzConstructKind::DeepEffectHandler,
+            Self::ShallowEffectHandler { .. } => FuzzConstructKind::ShallowEffectHandler,
+            Self::AtomicSequence { .. } => FuzzConstructKind::AtomicSequence,
+            Self::EffectMatchSyntax { .. } => FuzzConstructKind::EffectMatchSyntax,
+            Self::LabeledTupleIarrayAtomicLoc { .. } => {
+                FuzzConstructKind::LabeledTupleIarrayAtomicLoc
+            }
+            Self::PolyParamAndModularExplicit { .. } => {
+                FuzzConstructKind::PolyParamAndModularExplicit
+            }
+            Self::StackEscapeTupleOptionLoop { .. } => {
+                FuzzConstructKind::StackEscapeTupleOptionLoop
+            }
+            Self::StaticFloatArrayReductionLoop { .. } => {
+                FuzzConstructKind::StaticFloatArrayReductionLoop
+            }
+            Self::MultiArmEffectFusion { .. } => FuzzConstructKind::MultiArmEffectFusion,
+            Self::MutableInlineRecordLoop { .. } => FuzzConstructKind::MutableInlineRecordLoop,
+        }
+    }
+
+    /// Deterministically synthesizes payloads for `kind` using `rng`.
+    ///
+    /// # Arguments
+    /// * `kind` - Target [`FuzzConstructKind`] template family.
+    /// * `rng` - Mutable [`DeterministicRng`].
+    ///
+    /// # Returns
+    /// Newly sampled [`SynthStep`] with bounded terminating parameters.
+    pub fn sample_for_kind(kind: FuzzConstructKind, rng: &mut DeterministicRng) -> Self {
+        match kind {
+            FuzzConstructKind::AdtPatternMatch => Self::AdtPatternMatch {
+                a: rng.next_small_i32(),
+                b: rng.next_small_i32(),
+            },
+            FuzzConstructKind::ClosureAndFunctor => Self::ClosureAndFunctor {
+                capture: rng.next_small_i32(),
+                functor_seed: rng.next_small_i32(),
+            },
+            FuzzConstructKind::DeepEffectHandler => Self::DeepEffectHandler {
+                performed: rng.next_small_i32(),
+                multiplier: rng.next_small_i32().clamp(-5, 5),
+            },
+            FuzzConstructKind::ShallowEffectHandler => Self::ShallowEffectHandler {
+                base: rng.next_small_i32(),
+            },
+            FuzzConstructKind::AtomicSequence => Self::AtomicSequence {
+                initial: rng.next_small_i32(),
+                delta: rng.next_small_i32(),
+            },
+            FuzzConstructKind::EffectMatchSyntax => Self::EffectMatchSyntax {
+                performed: rng.next_small_i32(),
+                offset: rng.next_small_i32(),
+            },
+            FuzzConstructKind::LabeledTupleIarrayAtomicLoc => Self::LabeledTupleIarrayAtomicLoc {
+                x: rng.next_small_i32(),
+                y: rng.next_small_i32(),
+                delta: rng.next_small_i32(),
+            },
+            FuzzConstructKind::PolyParamAndModularExplicit => Self::PolyParamAndModularExplicit {
+                poly_arg: rng.next_small_i32(),
+                module_seed: rng.next_small_i32(),
+            },
+            FuzzConstructKind::StackEscapeTupleOptionLoop => Self::StackEscapeTupleOptionLoop {
+                base: rng.next_small_i32(),
+                stride: rng.next_small_i32(),
+                iters: rng.next_bounded_u8(2, 6),
+            },
+            FuzzConstructKind::StaticFloatArrayReductionLoop => {
+                Self::StaticFloatArrayReductionLoop {
+                    seed_val: rng.next_small_i32(),
+                    delta: rng.next_small_i32(),
+                    len: rng.next_bounded_u8(3, 8),
+                }
+            }
+            FuzzConstructKind::MultiArmEffectFusion => Self::MultiArmEffectFusion {
+                first_arg: rng.next_small_i32(),
+                second_delta: rng.next_small_i32(),
+                gain: rng.next_small_i32(),
+            },
+            FuzzConstructKind::MutableInlineRecordLoop => Self::MutableInlineRecordLoop {
+                head_init: rng.next_small_i32(),
+                tail_init: rng.next_small_i32(),
+                step_delta: rng.next_small_i32(),
+                rounds: rng.next_bounded_u8(2, 5),
+            },
+        }
+    }
 }
 
 /// Complete synthesized, well-typed, terminating OCaml 5 program.
@@ -168,53 +407,21 @@ impl SynthProgram {
     #[must_use]
     pub fn generate_non_empty(seed: DeterministicSeed, step_count: NonZeroUsize) -> Self {
         let mut rng = DeterministicRng::new(seed);
-        let eight = NonZeroUsize::MIN.saturating_add(7);
         let mut ctx = SynthContext {
             int_bindings: vec![String::from("acc_0")],
             effect_ops: vec![
                 String::from("StepDeep"),
                 String::from("StepShallow"),
                 String::from("StepMatch"),
+                String::from("StepFuseRead"),
+                String::from("StepFuseAcc"),
             ],
         };
         let mut steps = Vec::with_capacity(step_count.get());
 
         for idx in 0..step_count.get() {
-            let kind = rng.next_index(eight);
-            let step = match kind {
-                0 => SynthStep::AdtPatternMatch {
-                    a: rng.next_small_i32(),
-                    b: rng.next_small_i32(),
-                },
-                1 => SynthStep::ClosureAndFunctor {
-                    capture: rng.next_small_i32(),
-                    functor_seed: rng.next_small_i32(),
-                },
-                2 => SynthStep::DeepEffectHandler {
-                    performed: rng.next_small_i32(),
-                    multiplier: rng.next_small_i32().clamp(-5, 5),
-                },
-                3 => SynthStep::ShallowEffectHandler {
-                    base: rng.next_small_i32(),
-                },
-                4 => SynthStep::AtomicSequence {
-                    initial: rng.next_small_i32(),
-                    delta: rng.next_small_i32(),
-                },
-                5 => SynthStep::EffectMatchSyntax {
-                    performed: rng.next_small_i32(),
-                    offset: rng.next_small_i32(),
-                },
-                6 => SynthStep::LabeledTupleIarrayAtomicLoc {
-                    x: rng.next_small_i32(),
-                    y: rng.next_small_i32(),
-                    delta: rng.next_small_i32(),
-                },
-                _ => SynthStep::PolyParamAndModularExplicit {
-                    poly_arg: rng.next_small_i32(),
-                    module_seed: rng.next_small_i32(),
-                },
-            };
+            let kind = FuzzConstructKind::sample(&mut rng);
+            let step = SynthStep::sample_for_kind(kind, &mut rng);
             ctx.int_bindings
                 .push(format!("acc_{}", idx.saturating_add(1)));
             steps.push(step);
@@ -248,7 +455,8 @@ impl SynthProgram {
         Ok(Self::generate_non_empty(seed, non_zero))
     }
 
-    /// Renders this [`SynthProgram`] as a clean-room `Apache-2.0 WITH LLVM-exception` OCaml 5 `.ml` file.
+    /// Renders this [`SynthProgram`] as a clean-room `Apache-2.0 WITH LLVM-exception` OCaml 5 `.ml` file
+    /// with `(** ... *)` documentation comments and bounded deterministic loops.
     ///
     /// # Returns
     /// Complete `.ml` source code string.
@@ -257,11 +465,20 @@ impl SynthProgram {
         let mut out = String::new();
         let _ = writeln!(
             out,
+            "(** Deterministic clean-room synthesized OCaml 5 differential test program (seed {}). *)",
+            self.seed.raw()
+        );
+        let _ = writeln!(
+            out,
             "(* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)"
         );
         let _ = writeln!(
             out,
             "(* SPEC: specs/06-effects-and-fibers.md#deep-effect-pattern-matching-syntax *)"
+        );
+        let _ = writeln!(
+            out,
+            "(** Immutable algebraic shape exercising inline-record and tuple pattern guards. *)"
         );
         let _ = writeln!(out, "type shape =");
         let _ = writeln!(out, "  | Inline of {{ x : int; y : int }}");
@@ -269,13 +486,49 @@ impl SynthProgram {
         let _ = writeln!(out, "  | Single of int");
         let _ = writeln!(
             out,
+            "(** Mutable inline-record ADT chain exercising in-place field mutation inside loops. *)"
+        );
+        let _ = writeln!(out, "type t =");
+        let _ = writeln!(out, "  | Nil");
+        let _ = writeln!(out, "  | Cons of {{ mutable v : int; next : t }}");
+        let _ = writeln!(
+            out,
+            "(** Single-field record carrying an OCaml 5.4 [@atomic] integer slot. *)"
+        );
+        let _ = writeln!(
+            out,
             "type atomic_cell = {{ mutable count : int [@atomic] }}"
         );
+        let _ = writeln!(
+            out,
+            "(** Module signature for applicative functor and modular-explicit steps. *)"
+        );
         let _ = writeln!(out, "module type SEED = sig val v : int end");
+        let _ = writeln!(
+            out,
+            "(** Applicative functor adding a constant offset to [S.v]. *)"
+        );
         let _ = writeln!(out, "module Bump (S : SEED) = struct let out = S.v + 7 end");
+        let _ = writeln!(out, "(** Deep handler effect operation. *)");
         let _ = writeln!(out, "type _ Effect.t += StepDeep : int -> int Effect.t");
+        let _ = writeln!(out, "(** Shallow handler effect operation. *)");
         let _ = writeln!(out, "type _ Effect.t += StepShallow : int -> int Effect.t");
+        let _ = writeln!(out, "(** Single-arm OCaml 5.3 effect-match operation. *)");
         let _ = writeln!(out, "type _ Effect.t += StepMatch : int -> int Effect.t");
+        let _ = writeln!(
+            out,
+            "(** First local effect for multi-arm tail-resumptive fusion handlers. *)"
+        );
+        let _ = writeln!(out, "type _ Effect.t += StepFuseRead : int -> int Effect.t");
+        let _ = writeln!(
+            out,
+            "(** Second local effect for multi-arm tail-resumptive fusion handlers. *)"
+        );
+        let _ = writeln!(out, "type _ Effect.t += StepFuseAcc : int -> unit Effect.t");
+        let _ = writeln!(
+            out,
+            "(** Entry point evaluating all synthesized computation blocks deterministically. *)"
+        );
         let _ = writeln!(out, "let () =");
         let _ = writeln!(out, "  let acc = ref 0 in");
 
@@ -296,86 +549,18 @@ impl SynthProgram {
 /// * `step` - [`SynthStep`] variant to emit.
 fn render_step(out: &mut String, idx: usize, step: &SynthStep) {
     match step {
-        SynthStep::AdtPatternMatch { a, b } => {
-            let _ = writeln!(
-                out,
-                "  let v_{idx} = match [Inline {{ x = ({a}); y = ({b}) }}; Pair (({a}), ({b})); Single ({a})] with"
-            );
-            let _ = writeln!(out, "    | Inline {{ x; y }} :: _ when x >= y -> x - y");
-            let _ = writeln!(
-                out,
-                "    | ((Inline {{ x; y }} | Pair (x, y)) as _hd) :: _ -> x + y"
-            );
-            let _ = writeln!(out, "    | Single x :: _ -> x");
-            let _ = writeln!(out, "    | [] -> 0 in");
-            let _ = writeln!(out, "  acc := !acc + v_{idx};");
-        }
+        SynthStep::AdtPatternMatch { a, b } => render_adt_step(out, idx, *a, *b),
         SynthStep::ClosureAndFunctor {
             capture,
             functor_seed,
-        } => {
-            let _ = writeln!(
-                out,
-                "  let make_add_{idx} c a b = c + a + b in let part_{idx} = make_add_{idx} ({capture}) (3) in"
-            );
-            let _ = writeln!(
-                out,
-                "  let module M_{idx} = Bump (struct let v = ({functor_seed}) end) in"
-            );
-            let _ = writeln!(out, "  acc := !acc + part_{idx} M_{idx}.out;");
-        }
+        } => render_closure_functor_step(out, idx, *capture, *functor_seed),
         SynthStep::DeepEffectHandler {
             performed,
             multiplier,
-        } => {
-            let _ = writeln!(
-                out,
-                "  let d_{idx} = Effect.Deep.match_with (fun () -> Effect.perform (StepDeep ({performed})) + 1) ()"
-            );
-            let _ = writeln!(
-                out,
-                "    {{ retc = (fun r -> r); exnc = raise; effc = (fun (type a) (e : a Effect.t) ->"
-            );
-            let _ = writeln!(
-                out,
-                "        match e with StepDeep n -> Some (fun (k : (a, _) Effect.Deep.continuation) -> Effect.Deep.continue k (n * ({multiplier}))) | _ -> None) }} in"
-            );
-            let _ = writeln!(out, "  acc := !acc + d_{idx};");
-        }
-        SynthStep::ShallowEffectHandler { base } => {
-            let _ = writeln!(
-                out,
-                "  let k_{idx} = Effect.Shallow.fiber (fun () -> Effect.perform (StepShallow ({base})) + 2) in"
-            );
-            let _ = writeln!(
-                out,
-                "  let s_{idx} = Effect.Shallow.continue_with k_{idx} ()"
-            );
-            let _ = writeln!(
-                out,
-                "    {{ retc = (fun r -> r); exnc = raise; effc = (fun (type a) (e : a Effect.t) ->"
-            );
-            let _ = writeln!(
-                out,
-                "        match e with StepShallow n -> Some (fun (k2 : (a, _) Effect.Shallow.continuation) ->"
-            );
-            let _ = writeln!(
-                out,
-                "          Effect.Shallow.continue_with k2 (n + 5) {{ retc = (fun r -> r); exnc = raise; effc = (fun _ -> None) }}) | _ -> None) }} in"
-            );
-            let _ = writeln!(out, "  acc := !acc + s_{idx};");
-        }
+        } => render_deep_effect_step(out, idx, *performed, *multiplier),
+        SynthStep::ShallowEffectHandler { base } => render_shallow_effect_step(out, idx, *base),
         SynthStep::AtomicSequence { initial, delta } => {
-            let _ = writeln!(out, "  let at_{idx} = Atomic.make ({initial}) in");
-            let _ = writeln!(
-                out,
-                "  let prev_{idx} = Atomic.fetch_and_add at_{idx} ({delta}) in"
-            );
-            let _ = writeln!(
-                out,
-                "  let _cas_{idx} = Atomic.compare_and_set at_{idx} (prev_{idx} + ({delta})) 0 in"
-            );
-            let _ = writeln!(out, "  acc := !acc + prev_{idx} + Atomic.get at_{idx};");
+            render_atomic_step(out, idx, *initial, *delta);
         }
         SynthStep::EffectMatchSyntax { performed, offset } => {
             render_effect_match_step(out, idx, *performed, *offset);
@@ -389,7 +574,157 @@ fn render_step(out: &mut String, idx: usize, step: &SynthStep) {
         } => {
             render_ocaml55_step(out, idx, *poly_arg, *module_seed);
         }
+        SynthStep::StackEscapeTupleOptionLoop {
+            base,
+            stride,
+            iters,
+        } => {
+            render_stack_escape_loop_step(out, idx, *base, *stride, *iters);
+        }
+        SynthStep::StaticFloatArrayReductionLoop {
+            seed_val,
+            delta,
+            len,
+        } => {
+            render_float_array_loop_step(out, idx, *seed_val, *delta, *len);
+        }
+        SynthStep::MultiArmEffectFusion {
+            first_arg,
+            second_delta,
+            gain,
+        } => {
+            render_multi_arm_effect_step(out, idx, *first_arg, *second_delta, *gain);
+        }
+        SynthStep::MutableInlineRecordLoop {
+            head_init,
+            tail_init,
+            step_delta,
+            rounds,
+        } => {
+            render_mutable_inline_record_step(
+                out,
+                idx,
+                *head_init,
+                *tail_init,
+                *step_delta,
+                *rounds,
+            );
+        }
     }
+}
+
+/// Appends an ADT inline-record and `when`-guard pattern-matching step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `a` - First integer payload.
+/// * `b` - Second integer payload.
+fn render_adt_step(out: &mut String, idx: usize, a: i32, b: i32) {
+    let _ = writeln!(
+        out,
+        "  let v_{idx} = match [Inline {{ x = ({a}); y = ({b}) }}; Pair (({a}), ({b})); Single ({a})] with"
+    );
+    let _ = writeln!(out, "    | Inline {{ x; y }} :: _ when x >= y -> x - y");
+    let _ = writeln!(
+        out,
+        "    | ((Inline {{ x; y }} | Pair (x, y)) as _hd) :: _ -> x + y"
+    );
+    let _ = writeln!(out, "    | Single x :: _ -> x");
+    let _ = writeln!(out, "    | [] -> 0 in");
+    let _ = writeln!(out, "  acc := !acc + v_{idx};");
+}
+
+/// Appends a curried closure partial-application and `Bump` functor step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding and module names.
+/// * `capture` - Captured integer offset.
+/// * `functor_seed` - Seed integer supplied to `Bump`.
+fn render_closure_functor_step(out: &mut String, idx: usize, capture: i32, functor_seed: i32) {
+    let _ = writeln!(
+        out,
+        "  let make_add_{idx} c a b = c + a + b in let part_{idx} = make_add_{idx} ({capture}) (3) in"
+    );
+    let _ = writeln!(
+        out,
+        "  let module M_{idx} = Bump (struct let v = ({functor_seed}) end) in"
+    );
+    let _ = writeln!(out, "  acc := !acc + part_{idx} M_{idx}.out;");
+}
+
+/// Appends an `Effect.Deep.match_with` handler step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `performed` - Effect payload integer.
+/// * `multiplier` - Continuation multiplier integer.
+fn render_deep_effect_step(out: &mut String, idx: usize, performed: i32, multiplier: i32) {
+    let _ = writeln!(
+        out,
+        "  let d_{idx} = Effect.Deep.match_with (fun () -> Effect.perform (StepDeep ({performed})) + 1) ()"
+    );
+    let _ = writeln!(
+        out,
+        "    {{ retc = (fun r -> r); exnc = raise; effc = (fun (type a) (e : a Effect.t) ->"
+    );
+    let _ = writeln!(
+        out,
+        "        match e with StepDeep n -> Some (fun (k : (a, _) Effect.Deep.continuation) -> Effect.Deep.continue k (n * ({multiplier}))) | _ -> None) }} in"
+    );
+    let _ = writeln!(out, "  acc := !acc + d_{idx};");
+}
+
+/// Appends an `Effect.Shallow.fiber` + `continue_with` handler step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `base` - Yielded base integer.
+fn render_shallow_effect_step(out: &mut String, idx: usize, base: i32) {
+    let _ = writeln!(
+        out,
+        "  let k_{idx} = Effect.Shallow.fiber (fun () -> Effect.perform (StepShallow ({base})) + 2) in"
+    );
+    let _ = writeln!(
+        out,
+        "  let s_{idx} = Effect.Shallow.continue_with k_{idx} ()"
+    );
+    let _ = writeln!(
+        out,
+        "    {{ retc = (fun r -> r); exnc = raise; effc = (fun (type a) (e : a Effect.t) ->"
+    );
+    let _ = writeln!(
+        out,
+        "        match e with StepShallow n -> Some (fun (k2 : (a, _) Effect.Shallow.continuation) ->"
+    );
+    let _ = writeln!(
+        out,
+        "          Effect.Shallow.continue_with k2 (n + 5) {{ retc = (fun r -> r); exnc = raise; effc = (fun _ -> None) }}) | _ -> None) }} in"
+    );
+    let _ = writeln!(out, "  acc := !acc + s_{idx};");
+}
+
+/// Appends an `Atomic.make` / `fetch_and_add` / `compare_and_set` step to `out`.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `initial` - Initial atomic value.
+/// * `delta` - Atomic delta value.
+fn render_atomic_step(out: &mut String, idx: usize, initial: i32, delta: i32) {
+    let _ = writeln!(out, "  let at_{idx} = Atomic.make ({initial}) in");
+    let _ = writeln!(
+        out,
+        "  let prev_{idx} = Atomic.fetch_and_add at_{idx} ({delta}) in"
+    );
+    let _ = writeln!(
+        out,
+        "  let _cas_{idx} = Atomic.compare_and_set at_{idx} (prev_{idx} + ({delta})) 0 in"
+    );
+    let _ = writeln!(out, "  acc := !acc + prev_{idx} + Atomic.get at_{idx};");
 }
 
 /// Appends an OCaml 5.3 `match ... with | effect ...` deep handler step to `out`.
@@ -474,6 +809,168 @@ fn render_ocaml55_step(out: &mut String, idx: usize, poly_arg: i32, module_seed:
         "  let pm_{idx} = poly_fn_{idx} (fun z -> z) + mod_fn_{idx} (module S_{idx}) 4 in"
     );
     let _ = writeln!(out, "  acc := !acc + pm_{idx};");
+}
+
+/// Appends a bounded `for` loop mixing non-escaping local tuples/`option`s with `ref`-escaping tuples.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `base` - Initial bias integer.
+/// * `stride` - Per-iteration stride integer.
+/// * `iters` - Bounded iteration count clamped to `1..=8`.
+fn render_stack_escape_loop_step(out: &mut String, idx: usize, base: i32, stride: i32, iters: u8) {
+    let last = u32::from(iters).clamp(1, 8);
+    let _ = writeln!(out, "  let esc_tup_{idx} = ref (({base}), ({stride})) in");
+    let _ = writeln!(out, "  let loc_sum_{idx} = ref 0 in");
+    let _ = writeln!(out, "  for i_{idx} = 0 to {last} do");
+    let _ = writeln!(
+        out,
+        "    let local_tup_{idx} = (i_{idx} + ({base}), i_{idx} * 2, ({stride})) in"
+    );
+    let _ = writeln!(
+        out,
+        "    let (ta_{idx}, tb_{idx}, tc_{idx}) = local_tup_{idx} in"
+    );
+    let _ = writeln!(
+        out,
+        "    let local_opt_{idx} = if (i_{idx} land 1) = 0 then Some (ta_{idx} + tb_{idx}) else None in"
+    );
+    let _ = writeln!(
+        out,
+        "    let step_v_{idx} = match local_opt_{idx} with Some s -> s + tc_{idx} | None -> ta_{idx} - tc_{idx} in"
+    );
+    let _ = writeln!(out, "    loc_sum_{idx} := !loc_sum_{idx} + step_v_{idx};");
+    let _ = writeln!(out, "    let (ea_{idx}, eb_{idx}) = !esc_tup_{idx} in");
+    let _ = writeln!(
+        out,
+        "    esc_tup_{idx} := (ea_{idx} + 1, eb_{idx} + step_v_{idx})"
+    );
+    let _ = writeln!(out, "  done;");
+    let _ = writeln!(out, "  let (fa_{idx}, fb_{idx}) = !esc_tup_{idx} in");
+    let _ = writeln!(out, "  acc := !acc + !loc_sum_{idx} + fa_{idx} + fb_{idx};");
+}
+
+/// Appends a statically typed `float array` guarded-bounds update and reduction loop step.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `seed_val` - Initial integer fill converted to `float`.
+/// * `delta` - Per-element integer delta converted to `float`.
+/// * `len` - Array length clamped to `2..=12`.
+fn render_float_array_loop_step(out: &mut String, idx: usize, seed_val: i32, delta: i32, len: u8) {
+    let arr_len = u32::from(len).clamp(2, 12);
+    let _ = writeln!(
+        out,
+        "  let farr_{idx} : float array = Array.make {arr_len} (float_of_int ({seed_val})) in"
+    );
+    let _ = writeln!(out, "  for i_{idx} = 0 to Array.length farr_{idx} - 1 do");
+    let _ = writeln!(
+        out,
+        "    if i_{idx} >= 0 && i_{idx} < Array.length farr_{idx} then"
+    );
+    let _ = writeln!(
+        out,
+        "      farr_{idx}.(i_{idx}) <- farr_{idx}.(i_{idx}) +. float_of_int (i_{idx} + ({delta}))"
+    );
+    let _ = writeln!(out, "  done;");
+    let _ = writeln!(out, "  let probe_{idx} = ({seed_val}) land 7 in");
+    let _ = writeln!(
+        out,
+        "  if probe_{idx} >= 0 && probe_{idx} < Array.length farr_{idx} then"
+    );
+    let _ = writeln!(
+        out,
+        "    farr_{idx}.(probe_{idx}) <- farr_{idx}.(probe_{idx}) +. 2.0;"
+    );
+    let _ = writeln!(out, "  let fsum_{idx} = ref 0.0 in");
+    let _ = writeln!(out, "  for i_{idx} = 0 to Array.length farr_{idx} - 1 do");
+    let _ = writeln!(
+        out,
+        "    if i_{idx} >= 0 && i_{idx} < Array.length farr_{idx} then"
+    );
+    let _ = writeln!(
+        out,
+        "      fsum_{idx} := !fsum_{idx} +. farr_{idx}.(i_{idx})"
+    );
+    let _ = writeln!(out, "  done;");
+    let _ = writeln!(out, "  acc := !acc + int_of_float !fsum_{idx};");
+}
+
+/// Appends a 2-effect multi-arm OCaml 5.3 `match ... with effect` tail-resumptive handler step.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `first_arg` - Initial state integer.
+/// * `second_delta` - Delta passed to `StepFuseAcc`.
+/// * `gain` - Resume offset added inside the `StepFuseRead` arm.
+fn render_multi_arm_effect_step(
+    out: &mut String,
+    idx: usize,
+    first_arg: i32,
+    second_delta: i32,
+    gain: i32,
+) {
+    let _ = writeln!(out, "  let fuse_st_{idx} = ref ({first_arg}) in");
+    let _ = writeln!(out, "  let mf_{idx} = match");
+    let _ = writeln!(
+        out,
+        "      let r1_{idx} = Effect.perform (StepFuseRead 1) in"
+    );
+    let _ = writeln!(out, "      Effect.perform (StepFuseAcc ({second_delta}));");
+    let _ = writeln!(
+        out,
+        "      let r2_{idx} = Effect.perform (StepFuseRead 2) in"
+    );
+    let _ = writeln!(out, "      r1_{idx} + r2_{idx}");
+    let _ = writeln!(out, "    with");
+    let _ = writeln!(out, "    | v -> v + !fuse_st_{idx}");
+    let _ = writeln!(
+        out,
+        "    | effect (StepFuseRead k_in), k -> Effect.Deep.continue k (!fuse_st_{idx} + k_in + ({gain}))"
+    );
+    let _ = writeln!(
+        out,
+        "    | effect (StepFuseAcc d_in), k -> (fuse_st_{idx} := !fuse_st_{idx} + d_in; Effect.Deep.continue k ()) in"
+    );
+    let _ = writeln!(out, "  acc := !acc + mf_{idx};");
+}
+
+/// Appends a bounded loop mutating `Cons of { mutable v : int; next : t }` inline-record fields.
+///
+/// # Arguments
+/// * `out` - Destination source buffer.
+/// * `idx` - 0-based step index for unique binding names.
+/// * `head_init` - Initial `v` field of the head `Cons` cell.
+/// * `tail_init` - Initial `v` field of the second `Cons` cell.
+/// * `step_delta` - Per-round delta added to `cell.v`.
+/// * `rounds` - Loop iteration count clamped to `1..=6`.
+fn render_mutable_inline_record_step(
+    out: &mut String,
+    idx: usize,
+    head_init: i32,
+    tail_init: i32,
+    step_delta: i32,
+    rounds: u8,
+) {
+    let loop_hi = u32::from(rounds).clamp(1, 6);
+    let _ = writeln!(
+        out,
+        "  let chain_{idx} : t = Cons {{ v = ({head_init}); next = Cons {{ v = ({tail_init}); next = Nil }} }} in"
+    );
+    let _ = writeln!(out, "  for r_{idx} = 1 to {loop_hi} do");
+    let _ = writeln!(
+        out,
+        "    (match chain_{idx} with Nil -> () | Cons cell -> cell.v <- cell.v + ({step_delta}) + r_{idx}; (match cell.next with Nil -> () | Cons nc -> nc.v <- nc.v + r_{idx}))"
+    );
+    let _ = writeln!(out, "  done;");
+    let _ = writeln!(
+        out,
+        "  let csum_{idx} = match chain_{idx} with Nil -> 0 | Cons {{ v = v1; next = rest }} -> v1 + (match rest with Nil -> 0 | Cons {{ v = v2; next = _ }} -> v2) in"
+    );
+    let _ = writeln!(out, "  acc := !acc + csum_{idx};");
 }
 
 /// Minimizes a failing [`SynthProgram`] by removing redundant [`SynthStep`] items while `predicate` holds.
@@ -642,7 +1139,7 @@ pub fn run_fuzz_batch(
     let resolved_tc = normalize_batch_toolchain(toolchain, &cwd, exe_buf.parent(), fs);
     let ctx = FuzzBatchContext {
         base_seed,
-        step_count: NonZeroUsize::MIN.saturating_add(7),
+        step_count: NonZeroUsize::MIN.saturating_add(11),
         out_dir,
         mode,
         toolchain: &resolved_tc,

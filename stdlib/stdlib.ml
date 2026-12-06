@@ -668,56 +668,64 @@ let really_input_string (ic : in_channel) (len : int) : string =
 let close_in_noerr (ic : in_channel) : unit = try close_in ic with _ -> ()
 
 (** Writes a single character to {!stdout}. *)
-let print_char (c : char) : unit = output_char stdout c
+let print_char (c : char) : unit = output_char (caml_ml_open_descriptor_out 1) c
 
 (** Writes a string to {!stdout}. *)
-let print_string (s : string) : unit = output_string stdout s
+let print_string (s : string) : unit =
+  unsafe_output_string (caml_ml_open_descriptor_out 1) s 0 (str_len s)
 
 (** Writes a mutable byte sequence to {!stdout}. *)
-let print_bytes (b : bytes) : unit = output_bytes stdout b
+let print_bytes (b : bytes) : unit =
+  unsafe_output_bytes (caml_ml_open_descriptor_out 1) b 0 (bytes_len b)
 
 (** Writes a decimal integer to {!stdout}. *)
-let print_int (n : int) : unit = output_string stdout (string_of_int n)
+let print_int (n : int) : unit =
+  let s = caml_format_int "%d" n in
+  unsafe_output_string (caml_ml_open_descriptor_out 1) s 0 (str_len s)
 
 (** Writes a formatted float to {!stdout}. *)
-let print_float (x : float) : unit = output_string stdout (string_of_float x)
+let print_float (x : float) : unit = output_string (caml_ml_open_descriptor_out 1) (string_of_float x)
 
 (** Writes a string and newline to {!stdout} and flushes {!stdout}. *)
 let print_endline (s : string) : unit =
-  output_string stdout s;
-  output_char stdout (unsafe_char_of_int 10);
-  flush stdout
+  let oc = caml_ml_open_descriptor_out 1 in
+  unsafe_output_string oc s 0 (str_len s);
+  output_byte oc 10;
+  flush oc
 
 (** Writes a newline to {!stdout} and flushes {!stdout}. *)
-let print_newline () : unit =
-  output_char stdout (unsafe_char_of_int 10);
-  flush stdout
+let print_newline (_ : unit) : unit =
+  let oc = caml_ml_open_descriptor_out 1 in
+  output_byte oc 10;
+  flush oc
 
 (** Writes a single character to {!stderr}. *)
-let prerr_char (c : char) : unit = output_char stderr c
+let prerr_char (c : char) : unit = output_char (caml_ml_open_descriptor_out 2) c
 
 (** Writes a string to {!stderr}. *)
-let prerr_string (s : string) : unit = output_string stderr s
+let prerr_string (s : string) : unit = output_string (caml_ml_open_descriptor_out 2) s
 
 (** Writes a mutable byte sequence to {!stderr}. *)
-let prerr_bytes (b : bytes) : unit = output_bytes stderr b
+let prerr_bytes (b : bytes) : unit = output_bytes (caml_ml_open_descriptor_out 2) b
 
 (** Writes a decimal integer to {!stderr}. *)
-let prerr_int (n : int) : unit = output_string stderr (string_of_int n)
+let prerr_int (n : int) : unit = output_string (caml_ml_open_descriptor_out 2) (string_of_int n)
 
 (** Writes a formatted float to {!stderr}. *)
-let prerr_float (x : float) : unit = output_string stderr (string_of_float x)
+let prerr_float (x : float) : unit = output_string (caml_ml_open_descriptor_out 2) (string_of_float x)
 
 (** Writes a string and newline to {!stderr} and flushes {!stderr}. *)
 let prerr_endline (s : string) : unit =
-  output_string stderr s;
-  output_char stderr (unsafe_char_of_int 10);
-  flush stderr
+  let ec = caml_ml_open_descriptor_out 2 in
+  output_string ec s;
+  output_char ec (unsafe_char_of_int 10);
+  flush ec
 
 (** Writes a newline to {!stderr} and flushes {!stderr}. *)
 let prerr_newline () : unit =
-  output_char stderr (unsafe_char_of_int 10);
-  flush stderr
+  let ec = caml_ml_open_descriptor_out 2 in
+  output_char ec (unsafe_char_of_int 10);
+  flush ec
 
 (** Flushes {!stdout} and reads one line from {!stdin}. *)
 let read_line () : string =
@@ -787,4 +795,9 @@ let rec do_at_exit () : unit =
 let exit (code : int) : 'a =
   do_at_exit ();
   caml_sys_exit code
+
+(** Registers {!do_at_exit} with the runtime shutdown hook table when [Stdlib] initializes. *)
+external register_at_exit_runner : string -> (unit -> unit) -> unit = "caml_register_named_value"
+
+let () = register_at_exit_runner "__olang_do_at_exit" do_at_exit
 

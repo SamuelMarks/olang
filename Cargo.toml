@@ -98,3 +98,9 @@ cast_possible_truncation = "forbid"
 cast_sign_loss = "forbid"
 cast_possible_wrap = "forbid"
 wildcard_enum_match_arm = "forbid"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

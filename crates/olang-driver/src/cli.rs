@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
-use olang_codegen::DebugInfoMode;
+use olang_codegen::{DebugInfoMode, LtoMode};
 use olang_error::{OlangError, OlangResult};
 use olang_types::compiler::{DriverOutputKind, OptimizationLevel};
 
@@ -116,6 +116,8 @@ pub struct OlangDriverArgs {
     pub opt_level: OptimizationLevel,
     /// DWARF debug metadata mode (`-g`).
     pub debug_info: DebugInfoMode,
+    /// Link-Time Optimization mode (`-flto=thin` / `-fno-lto`, default `Disabled`).
+    pub lto_mode: LtoMode,
     /// Optional `-w <spec>` warning filter specification.
     pub warning_spec: Option<String>,
     /// Optional `-warn-error <spec>` fatal warning specification.
@@ -207,6 +209,7 @@ impl OlangDriverCommand {
             stdlib_mode: StdlibLinkMode::LinkStdlib,
             opt_level: OptimizationLevel::O2,
             debug_info: DebugInfoMode::Disabled,
+            lto_mode: LtoMode::Disabled,
             warning_spec: None,
             warn_error_spec: None,
             preprocessor_cmd: None,
@@ -226,6 +229,10 @@ impl OlangDriverCommand {
                 args.stdlib_mode = StdlibLinkMode::NoStdlib;
             } else if tok == "-g" {
                 args.debug_info = DebugInfoMode::DwarfLineTables;
+            } else if tok == "-flto=thin" {
+                args.lto_mode = LtoMode::ThinLto;
+            } else if tok == "-fno-lto" {
+                args.lto_mode = LtoMode::Disabled;
             } else if tok == "-w" {
                 args.warning_spec = Some(take_next_value("-w", &mut iter)?);
             } else if tok == "-warn-error" {

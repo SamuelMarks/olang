@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Flang-inspired OCaml 5 frontend phase driver (-fc1)"
 
 [dependencies]
+olang-codegen.workspace = true
 olang-error.workspace = true
 olang-lower-hloml.workspace = true
 olang-lower-oml.workspace = true

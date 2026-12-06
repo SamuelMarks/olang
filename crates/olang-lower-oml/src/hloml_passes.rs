@@ -4,10 +4,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use olang_mlir::builder::{
-    AttrFlag, BuiltinScalarType, FunctionSpec, HlomlType, MlirAttr, MlirModuleSpec, MlirType,
-    OpKind, SsaVal, SymbolVisibility,
+    AttrFlag, BlockId, BlockSpec, BuiltinScalarType, FunctionSpec, HlomlType, MlirAttr,
+    MlirModuleSpec, MlirType, OpKind, SsaVal, SymbolVisibility,
 };
-use olang_types::ocaml_abi::OcamlInt63;
+use olang_types::{AllocPlacement, EffectFusionKind, ocaml_abi::OcamlInt63};
+
+pub use crate::sroa_refs::{RefCellId, RefEscapeState, sroa_local_refs};
+use crate::sroa_refs::{
+    block_idx_usize, fold_single_predecessor_block_args, remap_block_id, remove_unreachable_blocks,
+};
 
 /// Looks up a named [`MlirAttr`] in an operation attribute slice.
 ///
@@ -36,7 +41,7 @@ const SENTINEL_HLOML_VAL: SsaVal = SsaVal {
 /// # Returns
 /// [`SsaVal`] at `idx`, or [`SENTINEL_HLOML_VAL`].
 #[inline]
-fn hloml_op_at(vals: &[SsaVal], idx: usize) -> SsaVal {
+pub(crate) fn hloml_op_at(vals: &[SsaVal], idx: usize) -> SsaVal {
     vals.get(idx).copied().unwrap_or(SENTINEL_HLOML_VAL)
 }
 
@@ -48,7 +53,7 @@ fn hloml_op_at(vals: &[SsaVal], idx: usize) -> SsaVal {
 ///
 /// # Returns
 /// Transitively resolved [`SsaVal`].
-fn resolve_ssa(subst: &BTreeMap<u32, SsaVal>, val: SsaVal) -> SsaVal {
+pub(crate) fn resolve_ssa(subst: &BTreeMap<u32, SsaVal>, val: SsaVal) -> SsaVal {
     let mut cur = val;
     while let Some(&next) = subst.get(&cur.id) {
         cur = next;
@@ -61,7 +66,7 @@ fn resolve_ssa(subst: &BTreeMap<u32, SsaVal>, val: SsaVal) -> SsaVal {
 /// # Arguments
 /// * `op` - [`OpKind`] to rewrite in place.
 /// * `subst` - Active SSA substitution map.
-fn rewrite_op_operands(op: &mut OpKind, subst: &BTreeMap<u32, SsaVal>) {
+pub(crate) fn rewrite_op_operands(op: &mut OpKind, subst: &BTreeMap<u32, SsaVal>) {
     match op {
         OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
             for item in operands {
@@ -179,6 +184,8 @@ fn is_pure_hloml_op(op_name: &str) -> bool {
             | "hloml.float_div"
             | "hloml.float_neg"
             | "hloml.cmp"
+            | "hloml.construct_tuple"
+            | "hloml.construct_adt"
             | "hloml.pack_module"
             | "hloml.unpack_module"
             | "hloml.make_closure"
@@ -293,16 +300,115 @@ fn collect_mutated_ssa_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
     mutated
 }
 
+/// Homogenizes a variadic operand slice to `!hloml.val` when operand types are mixed.
+///
+/// # Arguments
+/// * `vals` - Candidate variadic operand slice.
+/// * `next_ssa` - Mutable SSA counter for minting `hloml.box_val` results.
+/// * `out_ops` - Output operation buffer receiving any needed `hloml.box_val` ops.
+///
+/// # Returns
+/// `Vec<SsaVal>` whose elements all share an identical [`MlirType`].
+fn homogenize_variadic_vals(
+    vals: &[SsaVal],
+    next_ssa: &mut u32,
+    out_ops: &mut Vec<OpKind>,
+) -> Vec<SsaVal> {
+    let first_ty = hloml_op_at(vals, 0).ty;
+    if vals.len() <= 1 || vals.iter().all(|v| v.ty == first_ty) {
+        return vals.to_vec();
+    }
+    vals.iter()
+        .map(|&v| coerce_hloml_val(v, MlirType::Hloml(HlomlType::Val), next_ssa, out_ops))
+        .collect()
+}
+
+/// Pre-scans immutable `arith.constant`, `hloml.const_int`, `hloml.box_val`, and `hloml.pack_module` defs.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to inspect.
+/// * `mutated_ids` - Set of SSA IDs mutated via `hloml.mutate_field`.
+///
+/// # Returns
+/// Tuple `(raw_i64_consts, hloml_int_consts, boxed_origins, packed_modules)`.
+type ImmutableFnDefs = (
+    BTreeMap<u32, i64>,
+    BTreeMap<u32, i64>,
+    BTreeMap<u32, SsaVal>,
+    BTreeMap<u32, Vec<SsaVal>>,
+);
+
+/// Collects block-order-independent constant, box, and module definitions across `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+/// * `mutated_ids` - Mutated SSA IDs to exclude.
+///
+/// # Returns
+/// Populated [`ImmutableFnDefs`] maps.
+fn prescan_immutable_fn_defs(
+    fn_spec: &FunctionSpec,
+    mutated_ids: &BTreeSet<u32>,
+) -> ImmutableFnDefs {
+    let mut raw_i64_consts = BTreeMap::new();
+    let mut hloml_int_consts = BTreeMap::new();
+    let mut boxed_origins = BTreeMap::new();
+    let mut packed_modules = BTreeMap::new();
+
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = op
+            {
+                let op0 = hloml_op_at(operands, 0);
+                let res = hloml_op_at(results, 0);
+                if op_name == "arith.constant"
+                    && let Some(MlirAttr::I64(v)) = find_attr(attrs, "value")
+                {
+                    raw_i64_consts.insert(res.id, *v);
+                } else if op_name == "hloml.box_val" && op0.ty != res.ty {
+                    boxed_origins.insert(res.id, op0);
+                } else if op_name == "hloml.pack_module" && !mutated_ids.contains(&res.id) {
+                    packed_modules.insert(res.id, operands.clone());
+                }
+            }
+        }
+    }
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                ..
+            } = op
+                && op_name == "hloml.const_int"
+                && let Some(&v) = raw_i64_consts.get(&hloml_op_at(operands, 0).id)
+            {
+                hloml_int_consts.insert(hloml_op_at(results, 0).id, v);
+            }
+        }
+    }
+    (
+        raw_i64_consts,
+        hloml_int_consts,
+        boxed_origins,
+        packed_modules,
+    )
+}
+
 /// Folds `hloml.box_val` -> `hloml.unbox_val` and `hloml.pack_module` -> `hloml.unpack_module` inside `fn_spec`.
 ///
 /// # Arguments
 /// * `fn_spec` - [`FunctionSpec`] to fold in place.
 fn fold_pack_unpack_and_box_in_fn(fn_spec: &mut FunctionSpec) {
     let mutated_ids = collect_mutated_ssa_ids(fn_spec);
-    let mut raw_i64_consts: BTreeMap<u32, i64> = BTreeMap::new();
-    let mut hloml_int_consts: BTreeMap<u32, i64> = BTreeMap::new();
-    let mut boxed_origins: BTreeMap<u32, SsaVal> = BTreeMap::new();
-    let mut packed_modules: BTreeMap<u32, Vec<SsaVal>> = BTreeMap::new();
+    let (mut raw_i64_consts, mut hloml_int_consts, mut boxed_origins, mut packed_modules) =
+        prescan_immutable_fn_defs(fn_spec, &mutated_ids);
     let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
     let mut next_ssa = fn_spec.num_ssa_vals;
 
@@ -367,6 +473,509 @@ fn fold_pack_unpack_and_box_in_fn(fn_spec: &mut FunctionSpec) {
     }
     fn_spec.num_ssa_vals = next_ssa;
     eliminate_dead_pure_ops(fn_spec);
+}
+
+/// Immutable tuple and ADT construction tables (`(tuple_defs, adt_defs)`).
+type LocalAggregateDefs = (
+    BTreeMap<u32, Vec<SsaVal>>,
+    BTreeMap<u32, (SsaVal, Vec<SsaVal>)>,
+);
+
+/// Collects immutable local tuple and ADT construction definitions across `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+/// * `mutated_ids` - Set of SSA IDs mutated via `hloml.mutate_field`.
+///
+/// # Returns
+/// Pair `(tuple_defs, adt_defs)`.
+fn collect_local_aggregate_defs(
+    fn_spec: &FunctionSpec,
+    mutated_ids: &BTreeSet<u32>,
+) -> LocalAggregateDefs {
+    let mut tuple_defs = BTreeMap::new();
+    let mut adt_defs = BTreeMap::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                ..
+            } = op
+            {
+                let res = hloml_op_at(results, 0);
+                if op_name == "hloml.construct_tuple" || op_name == "hloml.stack_construct_tuple" {
+                    tuple_defs.insert(res.id, operands.clone());
+                } else if (op_name == "hloml.construct_adt"
+                    || op_name == "hloml.stack_construct_adt")
+                    && !mutated_ids.contains(&res.id)
+                {
+                    let tag_v = hloml_op_at(operands, 0);
+                    let payload = operands.get(1..).map_or_else(Vec::new, <[SsaVal]>::to_vec);
+                    adt_defs.insert(res.id, (tag_v, payload));
+                }
+            }
+        }
+    }
+    (tuple_defs, adt_defs)
+}
+
+/// Forwards constant-indexed `hloml.project_field` and `hloml.read_tag` across local tuples and ADTs.
+///
+/// Folds `project_field(construct_tuple(v0, ...), const_i)` -> `v_i`,
+/// `project_field(construct_adt(tag, v0, ...), const_i)` -> `v_i`, and
+/// `read_tag(construct_adt(const_tag, ...))` -> `const_tag` across basic blocks,
+/// followed by `box_val`/`unbox_val` cleanup and dead-aggregate elimination.
+///
+/// # Arguments
+/// * `fn_spec` - Mutable [`FunctionSpec`] to optimize in place.
+pub fn forward_local_aggregates(fn_spec: &mut FunctionSpec) {
+    fold_pack_unpack_and_box_in_fn(fn_spec);
+    let mutated_ids = collect_mutated_ssa_ids(fn_spec);
+    let (_, hloml_int_consts, boxed_origins, _) = prescan_immutable_fn_defs(fn_spec, &mutated_ids);
+    let (tuple_defs, adt_defs) = collect_local_aggregate_defs(fn_spec, &mutated_ids);
+
+    let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
+    let mut next_ssa = fn_spec.num_ssa_vals;
+    for blk in &mut fn_spec.blocks {
+        let old_ops = std::mem::take(&mut blk.ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        for mut op in old_ops {
+            rewrite_op_operands(&mut op, &subst);
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                ..
+            } = &op
+            {
+                let agg_raw = hloml_op_at(operands, 0);
+                let agg = boxed_origins.get(&agg_raw.id).copied().unwrap_or(agg_raw);
+                let res = hloml_op_at(results, 0);
+                if op_name == "hloml.project_field"
+                    && let Some(&idx_i64) = hloml_int_consts.get(&hloml_op_at(operands, 1).id)
+                    && let Ok(u_idx) = usize::try_from(idx_i64)
+                {
+                    let forwarded_elem = tuple_defs
+                        .get(&agg.id)
+                        .and_then(|elems| elems.get(u_idx).copied())
+                        .or_else(|| {
+                            adt_defs
+                                .get(&agg.id)
+                                .and_then(|(_, fields)| fields.get(u_idx).copied())
+                        });
+                    if let Some(elem) = forwarded_elem {
+                        let unwrapped = boxed_origins.get(&elem.id).copied().unwrap_or(elem);
+                        let coerced =
+                            coerce_hloml_val(unwrapped, res.ty, &mut next_ssa, &mut new_ops);
+                        subst.insert(res.id, coerced);
+                        continue;
+                    }
+                } else if op_name == "hloml.read_tag"
+                    && let Some((tag_ssa, fields)) = adt_defs.get(&agg.id)
+                    && let Some(&const_tag) = hloml_int_consts.get(&tag_ssa.id)
+                {
+                    let disc_tag = if fields.is_empty() {
+                        const_tag
+                    } else {
+                        const_tag.saturating_add(4096)
+                    };
+                    let raw_c = SsaVal {
+                        id: next_ssa,
+                        ty: MlirType::Builtin(BuiltinScalarType::I64),
+                    };
+                    next_ssa = next_ssa.saturating_add(1);
+                    new_ops.push(OpKind::Generic {
+                        op_name: String::from("arith.constant"),
+                        operands: Vec::new(),
+                        results: vec![raw_c],
+                        attrs: vec![(String::from("value"), MlirAttr::I64(disc_tag))],
+                    });
+                    let tag_int = SsaVal {
+                        id: next_ssa,
+                        ty: MlirType::Hloml(HlomlType::Int),
+                    };
+                    next_ssa = next_ssa.saturating_add(1);
+                    new_ops.push(OpKind::Generic {
+                        op_name: String::from("hloml.const_int"),
+                        operands: vec![raw_c],
+                        results: vec![tag_int],
+                        attrs: Vec::new(),
+                    });
+                    let coerced = coerce_hloml_val(tag_int, res.ty, &mut next_ssa, &mut new_ops);
+                    subst.insert(res.id, coerced);
+                    continue;
+                }
+            }
+            new_ops.push(op);
+        }
+        blk.ops = new_ops;
+    }
+    fn_spec.num_ssa_vals = next_ssa;
+    fold_pack_unpack_and_box_in_fn(fn_spec);
+}
+
+/// Escape classification lattice of a `hloml.construct_tuple` or `hloml.construct_adt` allocation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AggregateEscapeState {
+    /// Newly discovered tuple or payload-carrying ADT allocation awaiting escape verification.
+    Candidate,
+    /// Allocation is strictly non-escaping and non-loop-carried (`AllocPlacement::StackFrame`).
+    NonEscaping,
+    /// Allocation escapes the frame or crosses a loop backedge (`AllocPlacement::MinorHeap`).
+    Escaped,
+}
+
+impl AggregateEscapeState {
+    /// Converts this [`AggregateEscapeState`] into a concrete [`AllocPlacement`] decision.
+    ///
+    /// # Returns
+    /// [`AllocPlacement::StackFrame`] for [`Self::NonEscaping`], or [`AllocPlacement::MinorHeap`] otherwise.
+    #[must_use]
+    pub const fn to_placement(self) -> AllocPlacement {
+        match self {
+            Self::NonEscaping => AllocPlacement::StackFrame,
+            Self::Candidate | Self::Escaped => AllocPlacement::MinorHeap,
+        }
+    }
+}
+
+/// Three-color DFS visitation marker for CFG cycle and loop-backedge detection.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CfgDfsColor {
+    /// Block has not yet been visited.
+    Unvisited,
+    /// Block is currently active on the recursion stack (ancestor).
+    OnStack,
+    /// Block and all its descendants have finished exploration.
+    Finished,
+}
+
+/// Collects outgoing successor block indices for a single CFG block.
+///
+/// # Arguments
+/// * `blk` - [`BlockSpec`] whose branch terminators are inspected.
+///
+/// # Returns
+/// Ordered successor block indices.
+fn block_successors(blk: &BlockSpec) -> Vec<usize> {
+    let mut succs = Vec::new();
+    for op in &blk.ops {
+        match op {
+            OpKind::CfBr { dest, .. } => succs.push(block_idx_usize(*dest)),
+            OpKind::CfCondBr {
+                true_dest,
+                false_dest,
+                ..
+            } => {
+                succs.push(block_idx_usize(*true_dest));
+                succs.push(block_idx_usize(*false_dest));
+            }
+            OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+        }
+    }
+    succs
+}
+
+/// Computes all loop backedges `(src_blk_idx, header_blk_idx)` reachable from entry block `0`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to analyze.
+///
+/// # Returns
+/// Set of `(src_idx, dst_idx)` CFG edges whose target is an active DFS ancestor.
+fn collect_backedge_block_edges(fn_spec: &FunctionSpec) -> BTreeSet<(usize, usize)> {
+    let n = fn_spec.blocks.len();
+    let mut backedges = BTreeSet::new();
+    if n == 0 {
+        return backedges;
+    }
+    let succ_table: Vec<Vec<usize>> = fn_spec.blocks.iter().map(block_successors).collect();
+    let mut colors = vec![CfgDfsColor::Unvisited; n];
+    let _ = colors.get_mut(0).map(|c| *c = CfgDfsColor::OnStack);
+    let mut stack: Vec<(usize, usize)> = vec![(0, 0)];
+
+    while let Some((u, cursor)) = stack.pop() {
+        let succs = succ_table.get(u).map_or(&[][..], Vec::as_slice);
+        if let Some(&v) = succs.get(cursor) {
+            stack.push((u, cursor.saturating_add(1)));
+            match colors.get(v).copied().unwrap_or(CfgDfsColor::Finished) {
+                CfgDfsColor::OnStack => {
+                    backedges.insert((u, v));
+                }
+                CfgDfsColor::Unvisited => {
+                    let _ = colors.get_mut(v).map(|c| *c = CfgDfsColor::OnStack);
+                    stack.push((v, 0));
+                }
+                CfgDfsColor::Finished => {}
+            }
+        } else {
+            let _ = colors.get_mut(u).map(|c| *c = CfgDfsColor::Finished);
+        }
+    }
+    backedges
+}
+
+/// Checks whether an [`MlirType`] is an unboxed/tagged scalar that cannot carry a block pointer.
+///
+/// # Arguments
+/// * `ty` - Candidate [`MlirType`].
+///
+/// # Returns
+/// `true` when values of type `ty` cannot alias heap or stack aggregate pointers.
+const fn is_non_pointer_scalar_type(ty: MlirType) -> bool {
+    matches!(
+        ty,
+        MlirType::Hloml(
+            HlomlType::Unit | HlomlType::Bool | HlomlType::Char | HlomlType::Int | HlomlType::Float
+        ) | MlirType::Builtin(
+            BuiltinScalarType::I1
+                | BuiltinScalarType::I8
+                | BuiltinScalarType::I32
+                | BuiltinScalarType::I64
+                | BuiltinScalarType::F64
+        )
+    )
+}
+
+/// Records control-flow argument flow or loop-backedge escape edges for a single branch target.
+///
+/// # Arguments
+/// * `fn_spec` - Enclosing [`FunctionSpec`].
+/// * `edge` - `(src_blk_idx, dst_blk_id)` pair.
+/// * `args` - Branch operand [`SsaVal`] slice.
+/// * `backedges` - Precomputed loop backedge set.
+/// * `rev_flow` - Reverse escape propagation graph (`dst_id -> Vec<src_id>`).
+/// * `escaped` - Directly escaped SSA ID set.
+fn record_branch_escape_edges(
+    fn_spec: &FunctionSpec,
+    edge: (usize, BlockId),
+    args: &[SsaVal],
+    backedges: &BTreeSet<(usize, usize)>,
+    rev_flow: &mut BTreeMap<u32, Vec<u32>>,
+    escaped: &mut BTreeSet<u32>,
+) {
+    let (src_idx, dest_id) = edge;
+    let dst_idx = block_idx_usize(dest_id);
+    let dst_params: &[SsaVal] = fn_spec
+        .blocks
+        .get(dst_idx)
+        .map_or(&[], |b| b.args.as_slice());
+    if backedges.contains(&(src_idx, dst_idx)) {
+        for a in args {
+            escaped.insert(a.id);
+        }
+        for p in dst_params {
+            escaped.insert(p.id);
+        }
+    } else {
+        for (a, p) in args.iter().zip(dst_params.iter()) {
+            rev_flow.entry(p.id).or_default().push(a.id);
+        }
+    }
+}
+
+/// Records escape candidates, flow edges, and direct escape sinks for one `OpKind::Generic` op.
+///
+/// # Arguments
+/// * `op_name` - Generic operation name.
+/// * `operands` - Operation operands.
+/// * `results` - Operation results.
+/// * `states` - Candidate aggregate state table.
+/// * `rev_flow` - Reverse escape propagation graph.
+/// * `escaped` - Directly escaped SSA ID set.
+fn record_generic_op_escape(
+    op_name: &str,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    states: &mut BTreeMap<u32, AggregateEscapeState>,
+    rev_flow: &mut BTreeMap<u32, Vec<u32>>,
+    escaped: &mut BTreeSet<u32>,
+) {
+    let res = hloml_op_at(results, 0);
+    let is_cand = (op_name == "hloml.construct_tuple" && !operands.is_empty())
+        || (op_name == "hloml.construct_adt" && operands.len() >= 2);
+    if is_cand {
+        states.insert(res.id, AggregateEscapeState::Candidate);
+    }
+    match op_name {
+        "hloml.read_tag" | "arith.constant" | "hloml.const_int" | "hloml.const_float"
+        | "hloml.const_bool" | "hloml.const_char" | "hloml.const_unit" | "hloml.const_string" => {}
+        "hloml.project_field" => {
+            if !is_non_pointer_scalar_type(res.ty) {
+                rev_flow
+                    .entry(res.id)
+                    .or_default()
+                    .push(hloml_op_at(operands, 0).id);
+            }
+        }
+        "hloml.box_val" | "hloml.unbox_val" => {
+            rev_flow
+                .entry(res.id)
+                .or_default()
+                .push(hloml_op_at(operands, 0).id);
+        }
+        "hloml.construct_tuple" | "hloml.stack_construct_tuple" => {
+            let entry = rev_flow.entry(res.id).or_default();
+            for elem in operands {
+                entry.push(elem.id);
+            }
+        }
+        "hloml.construct_adt" | "hloml.stack_construct_adt" => {
+            let entry = rev_flow.entry(res.id).or_default();
+            for field in operands.iter().skip(1) {
+                entry.push(field.id);
+            }
+        }
+        _ => {
+            for v in operands {
+                escaped.insert(v.id);
+            }
+        }
+    }
+}
+
+/// Analyzes `construct_tuple` and `construct_adt` escape behavior across `fn_spec`.
+///
+/// Marks values flowing into `FuncReturn`, `hloml.mutate_field`, `hloml.raise`, `hloml.perform`,
+/// `FuncCall`, `hloml.apply`, `hloml.make_closure`, escaped parent aggregates, or loop backedges
+/// as [`AllocPlacement::MinorHeap`], and promotes remaining non-escaping candidates to
+/// [`AllocPlacement::StackFrame`].
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to analyze.
+///
+/// # Returns
+/// Mapping from candidate aggregate result SSA ID to [`AllocPlacement`].
+#[must_use]
+pub fn analyze_aggregate_escapes(fn_spec: &FunctionSpec) -> BTreeMap<u32, AllocPlacement> {
+    let backedges = collect_backedge_block_edges(fn_spec);
+    let mut states: BTreeMap<u32, AggregateEscapeState> = BTreeMap::new();
+    let mut rev_flow: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    let mut escaped: BTreeSet<u32> = BTreeSet::new();
+
+    for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
+        for op in &blk.ops {
+            match op {
+                OpKind::FuncReturn { operands } | OpKind::FuncCall { args: operands, .. } => {
+                    for v in operands {
+                        escaped.insert(v.id);
+                    }
+                }
+                OpKind::CfBr { dest, args } => {
+                    record_branch_escape_edges(
+                        fn_spec,
+                        (b_idx, *dest),
+                        args,
+                        &backedges,
+                        &mut rev_flow,
+                        &mut escaped,
+                    );
+                }
+                OpKind::CfCondBr {
+                    true_dest,
+                    true_args,
+                    false_dest,
+                    false_args,
+                    ..
+                } => {
+                    record_branch_escape_edges(
+                        fn_spec,
+                        (b_idx, *true_dest),
+                        true_args,
+                        &backedges,
+                        &mut rev_flow,
+                        &mut escaped,
+                    );
+                    record_branch_escape_edges(
+                        fn_spec,
+                        (b_idx, *false_dest),
+                        false_args,
+                        &backedges,
+                        &mut rev_flow,
+                        &mut escaped,
+                    );
+                }
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    ..
+                } => {
+                    record_generic_op_escape(
+                        op_name,
+                        operands,
+                        results,
+                        &mut states,
+                        &mut rev_flow,
+                        &mut escaped,
+                    );
+                }
+            }
+        }
+    }
+
+    let mut worklist: Vec<u32> = escaped.iter().copied().collect();
+    while let Some(cur) = worklist.pop() {
+        if let Some(preds) = rev_flow.get(&cur) {
+            for &pred in preds {
+                if escaped.insert(pred) {
+                    worklist.push(pred);
+                }
+            }
+        }
+    }
+
+    let mut placements = BTreeMap::new();
+    for (cand_id, state) in &mut states {
+        *state = if escaped.contains(cand_id) {
+            AggregateEscapeState::Escaped
+        } else {
+            AggregateEscapeState::NonEscaping
+        };
+        placements.insert(*cand_id, state.to_placement());
+    }
+    placements
+}
+
+/// Runs `--hloml-stack-alloc`: forwards local aggregates and rewrites non-escaping tuples/ADTs
+/// to `hloml.stack_construct_tuple` and `hloml.stack_construct_adt`.
+///
+/// # Arguments
+/// * `module_spec` - Input [`MlirModuleSpec`] in the `hloml` dialect.
+///
+/// # Returns
+/// Stack-promoted [`MlirModuleSpec`].
+#[must_use]
+pub fn stack_alloc_locals(module_spec: &MlirModuleSpec) -> MlirModuleSpec {
+    let mut out = module_spec.clone();
+    for f in &mut out.functions {
+        if f.blocks.is_empty() {
+            continue;
+        }
+        remove_unreachable_blocks(f);
+        forward_local_aggregates(f);
+        let placements = analyze_aggregate_escapes(f);
+        for blk in &mut f.blocks {
+            for op in &mut blk.ops {
+                if let OpKind::Generic {
+                    op_name, results, ..
+                } = op
+                {
+                    let res = hloml_op_at(results, 0);
+                    if placements.get(&res.id) == Some(&AllocPlacement::StackFrame) {
+                        if op_name == "hloml.construct_tuple" {
+                            *op_name = String::from("hloml.stack_construct_tuple");
+                        } else {
+                            *op_name = String::from("hloml.stack_construct_adt");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Clones `callee_spec` into a module-specialized function replacing parameter `mod_param_idx` with `comp_tys`.
@@ -852,6 +1461,100 @@ fn record_known_closure_def(
     }
 }
 
+/// Tracks immutable `hloml.construct_tuple` and unmutated `hloml.construct_array` closure tables.
+struct AggregateClosureState {
+    /// Set of array SSA IDs mutated via `hloml.array_set` anywhere in the function.
+    mutated_arrays: BTreeSet<u32>,
+    /// Raw `i64` constant map (`arith.constant`).
+    raw_i64_consts: BTreeMap<u32, i64>,
+    /// `!hloml.int` constant map (`hloml.const_int`).
+    hloml_int_consts: BTreeMap<u32, i64>,
+    /// Tuple or immutable array elements (`agg_id -> element SsaVals`).
+    aggregates: BTreeMap<u32, Vec<SsaVal>>,
+}
+
+impl AggregateClosureState {
+    /// Scans `f` for `hloml.array_set` mutations and initializes an empty [`AggregateClosureState`].
+    ///
+    /// # Arguments
+    /// * `f` - Enclosing [`FunctionSpec`].
+    ///
+    /// # Returns
+    /// Initialized [`AggregateClosureState`].
+    fn for_function(f: &FunctionSpec) -> Self {
+        let mut mutated_arrays = BTreeSet::new();
+        for blk in &f.blocks {
+            for op in &blk.ops {
+                if let OpKind::Generic {
+                    op_name, operands, ..
+                } = op
+                    && op_name == "hloml.array_set"
+                {
+                    mutated_arrays.insert(hloml_op_at(operands, 0).id);
+                }
+            }
+        }
+        Self {
+            mutated_arrays,
+            raw_i64_consts: BTreeMap::new(),
+            hloml_int_consts: BTreeMap::new(),
+            aggregates: BTreeMap::new(),
+        }
+    }
+
+    /// Propagates [`KnownClosure`] entries across `construct_tuple`/`project_field` and constant-indexed `construct_array`/`array_get`.
+    ///
+    /// # Arguments
+    /// * `op_name` - Generic operation name.
+    /// * `operands` - Operation operands.
+    /// * `results` - Operation results.
+    /// * `attrs` - Operation attributes.
+    /// * `known_closures` - Active known-closure table.
+    fn observe_op(
+        &mut self,
+        op_name: &str,
+        operands: &[SsaVal],
+        results: &[SsaVal],
+        attrs: &[(String, MlirAttr)],
+        known_closures: &mut BTreeMap<u32, KnownClosure>,
+    ) {
+        let res = hloml_op_at(results, 0);
+        match op_name {
+            "arith.constant" => {
+                if let Some(MlirAttr::I64(v)) = find_attr(attrs, "value") {
+                    self.raw_i64_consts.insert(res.id, *v);
+                }
+            }
+            "hloml.const_int" => {
+                let _ = operands
+                    .first()
+                    .and_then(|o| self.raw_i64_consts.get(&o.id))
+                    .map(|&v| self.hloml_int_consts.insert(res.id, v));
+            }
+            "hloml.construct_tuple" => {
+                self.aggregates.insert(res.id, operands.to_vec());
+            }
+            "hloml.construct_array" | "hloml.construct_iarray" => {
+                if !self.mutated_arrays.contains(&res.id) {
+                    self.aggregates.insert(res.id, operands.to_vec());
+                }
+            }
+            "hloml.project_field" | "hloml.array_get" => {
+                let agg = hloml_op_at(operands, 0);
+                let idx = hloml_op_at(operands, 1);
+                let _ = self
+                    .hloml_int_consts
+                    .get(&idx.id)
+                    .and_then(|&k| usize::try_from(k).ok())
+                    .and_then(|u_idx| self.aggregates.get(&agg.id).and_then(|els| els.get(u_idx)))
+                    .and_then(|elem| known_closures.get(&elem.id).cloned())
+                    .map(|kc| known_closures.insert(res.id, kc));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Executes one devirtualization and curried-application fusion round over `f`.
 ///
 /// # Arguments
@@ -864,6 +1567,7 @@ fn devirtualize_closures_round(
     f: &mut FunctionSpec,
     fn_sigs: &BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)>,
 ) -> bool {
+    let mut agg_state = AggregateClosureState::for_function(f);
     let mut partial_applies: BTreeMap<u32, (SsaVal, Vec<SsaVal>)> = BTreeMap::new();
     let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
     let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
@@ -891,6 +1595,7 @@ fn devirtualize_closures_round(
                     fn_sigs,
                     &mut known_closures,
                 );
+                agg_state.observe_op(op_name, operands, results, attrs, &mut known_closures);
                 if op_name == "hloml.apply" {
                     let callee_val = hloml_op_at(operands, 0);
                     let res = hloml_op_at(results, 0);
@@ -1047,13 +1752,1205 @@ fn prune_dead_partial_applies(
     }
 }
 
-/// Runs `hloml-devirtualize-closures`, fusing curried applications and rewriting known calls to `func.call`.
+/// Counts total operand references to every SSA value ID across `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+///
+/// # Returns
+/// Mapping from [`SsaVal::id`] to total operand use count.
+fn count_ssa_uses(fn_spec: &FunctionSpec) -> BTreeMap<u32, usize> {
+    let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
+                    for v in operands {
+                        let slot = counts.entry(v.id).or_insert(0);
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+                OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
+                    for v in args {
+                        let slot = counts.entry(v.id).or_insert(0);
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+                OpKind::CfCondBr {
+                    cond,
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    let c_slot = counts.entry(cond.id).or_insert(0);
+                    *c_slot = c_slot.saturating_add(1);
+                    for v in true_args.iter().chain(false_args.iter()) {
+                        let slot = counts.entry(v.id).or_insert(0);
+                        *slot = slot.saturating_add(1);
+                    }
+                }
+            }
+        }
+    }
+    counts
+}
+
+/// Merges single-use curried `hloml.apply(hloml.apply(f, [a..]), [b..])` chains into `hloml.apply(f, [a.., b..])`.
+///
+/// # Arguments
+/// * `fn_spec` - Mutable [`FunctionSpec`] to coalesce in place.
+pub fn coalesce_chained_applies(fn_spec: &mut FunctionSpec) {
+    let mut next_ssa = fn_spec.num_ssa_vals;
+    loop {
+        let use_counts = count_ssa_uses(fn_spec);
+        let mut merges: BTreeMap<u32, (SsaVal, Vec<SsaVal>)> = BTreeMap::new();
+
+        for blk in &fn_spec.blocks {
+            let mut pending: BTreeMap<u32, (SsaVal, Vec<SsaVal>)> = BTreeMap::new();
+            for op in &blk.ops {
+                match op {
+                    OpKind::Generic {
+                        op_name,
+                        operands,
+                        results,
+                        ..
+                    } if op_name == "hloml.apply" => {
+                        let callee_v = hloml_op_at(operands, 0);
+                        let res = hloml_op_at(results, 0);
+                        let cur_args = operands.get(1..).map_or_else(Vec::new, <[SsaVal]>::to_vec);
+                        if let Some((root_cl, prev_args)) = pending.remove(&callee_v.id) {
+                            merges.insert(callee_v.id, (root_cl, prev_args));
+                            pending.clear();
+                        } else {
+                            pending.clear();
+                            if res.ty == MlirType::Hloml(HlomlType::Closure)
+                                && use_counts.get(&res.id) == Some(&1)
+                                && !cur_args.is_empty()
+                            {
+                                pending.insert(res.id, (callee_v, cur_args));
+                            }
+                        }
+                    }
+                    OpKind::Generic { op_name, .. } if is_pure_hloml_op(op_name) => {}
+                    OpKind::Generic { .. }
+                    | OpKind::FuncCall { .. }
+                    | OpKind::FuncReturn { .. }
+                    | OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. } => {
+                        pending.clear();
+                    }
+                }
+            }
+        }
+
+        if merges.is_empty() {
+            break;
+        }
+
+        for blk in &mut fn_spec.blocks {
+            let old_ops = std::mem::take(&mut blk.ops);
+            let mut new_ops = Vec::with_capacity(old_ops.len());
+            for op in old_ops {
+                if let OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } = &op
+                    && op_name == "hloml.apply"
+                {
+                    let res = hloml_op_at(results, 0);
+                    if merges.contains_key(&res.id) {
+                        continue;
+                    }
+                    let callee_v = hloml_op_at(operands, 0);
+                    if let Some((root_cl, prev_args)) = merges.get(&callee_v.id) {
+                        let cur_args = operands.get(1..).unwrap_or_default();
+                        let mut combined =
+                            Vec::with_capacity(prev_args.len().saturating_add(cur_args.len()));
+                        combined.extend_from_slice(prev_args);
+                        combined.extend_from_slice(cur_args);
+                        let hom_args =
+                            homogenize_variadic_vals(&combined, &mut next_ssa, &mut new_ops);
+                        let mut final_ops = Vec::with_capacity(hom_args.len().saturating_add(1));
+                        final_ops.push(*root_cl);
+                        final_ops.extend(hom_args);
+                        new_ops.push(OpKind::Generic {
+                            op_name: String::from("hloml.apply"),
+                            operands: final_ops,
+                            results: results.clone(),
+                            attrs: attrs.clone(),
+                        });
+                        continue;
+                    }
+                }
+                new_ops.push(op);
+            }
+            blk.ops = new_ops;
+        }
+    }
+    fn_spec.num_ssa_vals = next_ssa;
+}
+
+/// Collapses unconditional `cf.br ^dst` edges where `^dst` is a non-entry block with predecessor count `1`.
+///
+/// # Arguments
+/// * `fn_spec` - Mutable [`FunctionSpec`] to simplify in place.
+fn collapse_trivial_jump_chains(fn_spec: &mut FunctionSpec) {
+    remove_unreachable_blocks(fn_spec);
+    loop {
+        let n = fn_spec.blocks.len();
+        let mut pred_counts = vec![0_usize; n];
+        for blk in &fn_spec.blocks {
+            for op in &blk.ops {
+                match op {
+                    OpKind::CfBr { dest, .. } => {
+                        let _ = pred_counts
+                            .get_mut(block_idx_usize(*dest))
+                            .map(|c| *c = c.saturating_add(1));
+                    }
+                    OpKind::CfCondBr {
+                        true_dest,
+                        false_dest,
+                        ..
+                    } => {
+                        for d in [true_dest, false_dest] {
+                            let _ = pred_counts
+                                .get_mut(block_idx_usize(*d))
+                                .map(|c| *c = c.saturating_add(1));
+                        }
+                    }
+                    OpKind::Generic { .. }
+                    | OpKind::FuncCall { .. }
+                    | OpKind::FuncReturn { .. } => {}
+                }
+            }
+        }
+
+        let mut merge_pair: Option<(usize, usize, Vec<SsaVal>)> = None;
+        for (src_idx, blk) in fn_spec.blocks.iter().enumerate() {
+            if let Some(OpKind::CfBr { dest, args }) = blk.ops.last() {
+                let dst_idx = block_idx_usize(*dest);
+                if dst_idx != src_idx && pred_counts.get(dst_idx) == Some(&1) {
+                    merge_pair = Some((src_idx, dst_idx, args.clone()));
+                    break;
+                }
+            }
+        }
+
+        let Some((src_idx, dst_idx, br_args)) = merge_pair else {
+            break;
+        };
+        let mut dst_params = Vec::new();
+        let mut dst_ops = Vec::new();
+        let _ = fn_spec.blocks.get_mut(dst_idx).map(|dst_blk| {
+            dst_params = std::mem::take(&mut dst_blk.args);
+            dst_ops = std::mem::take(&mut dst_blk.ops);
+        });
+        let mut subst = BTreeMap::new();
+        for (p, a) in dst_params.iter().zip(br_args.iter()) {
+            subst.insert(p.id, *a);
+        }
+        for op in &mut dst_ops {
+            rewrite_op_operands(op, &subst);
+        }
+        let _ = fn_spec.blocks.get_mut(src_idx).map(|src_blk| {
+            let _ = src_blk.ops.pop();
+            src_blk.ops.append(&mut dst_ops);
+        });
+        for blk in &mut fn_spec.blocks {
+            for op in &mut blk.ops {
+                rewrite_op_operands(op, &subst);
+            }
+        }
+        remove_unreachable_blocks(fn_spec);
+    }
+    fold_single_predecessor_block_args(fn_spec);
+}
+
+/// Counts total operations across all basic blocks of `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to measure.
+///
+/// # Returns
+/// Total operation count.
+fn total_ops_in_fn(fn_spec: &FunctionSpec) -> usize {
+    fn_spec
+        .blocks
+        .iter()
+        .fold(0_usize, |acc, b| acc.saturating_add(b.ops.len()))
+}
+
+/// Builds a direct `FuncCall` adjacency map (`caller_sym -> BTreeSet<callee_sym>`) for `functions`.
+///
+/// # Arguments
+/// * `functions` - Slice of [`FunctionSpec`]s in the module.
+///
+/// # Returns
+/// Direct call adjacency map.
+fn build_module_call_graph(functions: &[FunctionSpec]) -> BTreeMap<String, BTreeSet<String>> {
+    let mut graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for f in functions {
+        let entry = graph.entry(f.sym_name.clone()).or_default();
+        for blk in &f.blocks {
+            for op in &blk.ops {
+                if let OpKind::FuncCall { callee, .. } = op {
+                    entry.insert(callee.clone());
+                }
+            }
+        }
+    }
+    graph
+}
+
+/// Checks whether `start` can reach `goal` via `>= 1` `FuncCall` hops in `graph`.
+///
+/// # Arguments
+/// * `graph` - Direct call graph produced by [`build_module_call_graph`].
+/// * `start` - Source symbol name.
+/// * `goal` - Target symbol name.
+///
+/// # Returns
+/// `true` if `goal` is transitively reachable from `start`.
+fn call_graph_reaches(graph: &BTreeMap<String, BTreeSet<String>>, start: &str, goal: &str) -> bool {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut worklist: Vec<&str> = graph
+        .get(start)
+        .into_iter()
+        .flat_map(|s| s.iter().map(String::as_str))
+        .collect();
+    while let Some(cur) = worklist.pop() {
+        if cur == goal {
+            return true;
+        }
+        if visited.insert(cur) {
+            worklist.extend(
+                graph
+                    .get(cur)
+                    .into_iter()
+                    .flat_map(|s| s.iter().map(String::as_str)),
+            );
+        }
+    }
+    false
+}
+
+/// Allocates fresh SSA IDs for every block parameter and operation result across `src_fn`.
+///
+/// # Arguments
+/// * `src_fn` - Source [`FunctionSpec`] being cloned into a caller.
+/// * `next_ssa` - Mutable SSA allocator of the caller.
+///
+/// # Returns
+/// Mapping from `src_fn` SSA ID to freshly minted caller [`SsaVal`].
+fn preallocate_cloned_ssa_map(src_fn: &FunctionSpec, next_ssa: &mut u32) -> BTreeMap<u32, SsaVal> {
+    let mut ssa_map = BTreeMap::new();
+    for blk in &src_fn.blocks {
+        for arg in &blk.args {
+            let fresh = SsaVal {
+                id: *next_ssa,
+                ty: arg.ty,
+            };
+            *next_ssa = next_ssa.saturating_add(1);
+            ssa_map.insert(arg.id, fresh);
+        }
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic { results, .. } | OpKind::FuncCall { results, .. } => {
+                    for r in results {
+                        let fresh = SsaVal {
+                            id: *next_ssa,
+                            ty: r.ty,
+                        };
+                        *next_ssa = next_ssa.saturating_add(1);
+                        ssa_map.insert(r.id, fresh);
+                    }
+                }
+                OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
+            }
+        }
+    }
+    ssa_map
+}
+
+/// Splits `caller.blocks[blk_idx]` around `op_idx`, returning `(ops_before, ops_after)`.
+///
+/// # Arguments
+/// * `caller` - Mutable [`FunctionSpec`].
+/// * `site` - `(blk_idx, op_idx)` of the split operation.
+///
+/// # Returns
+/// Pair `(pre_ops, post_ops)` excluding the operation at `op_idx`.
+fn split_block_ops_around_index(
+    caller: &mut FunctionSpec,
+    site: (usize, usize),
+) -> (Vec<OpKind>, Vec<OpKind>) {
+    let (blk_idx, op_idx) = site;
+    let mut pre = Vec::new();
+    let mut post = Vec::new();
+    let _ = caller.blocks.get_mut(blk_idx).map(|host_blk| {
+        let all_ops = std::mem::take(&mut host_blk.ops);
+        for (idx, op) in all_ops.into_iter().enumerate() {
+            if idx < op_idx {
+                pre.push(op);
+            } else if idx > op_idx {
+                post.push(op);
+            }
+        }
+    });
+    (pre, post)
+}
+
+/// Clones any non-`FuncReturn` [`OpKind`], or returns `Err(operands)` when `op` is `FuncReturn`.
+///
+/// # Arguments
+/// * `op` - Source [`OpKind`].
+/// * `ssa_map` - SSA remapping table.
+/// * `blk_remap` - Block ID remapping table.
+///
+/// # Returns
+/// `Ok(remapped_op)` for non-return ops.
+///
+/// # Errors
+/// Returns `Err(operands)` containing the return operand slice when `op` is `OpKind::FuncReturn`.
+fn clone_mapped_non_return_op<'a>(
+    op: &'a OpKind,
+    ssa_map: &BTreeMap<u32, SsaVal>,
+    blk_remap: &BTreeMap<u32, BlockId>,
+) -> Result<OpKind, &'a [SsaVal]> {
+    let mv = |v: SsaVal| ssa_map.get(&v.id).copied().unwrap_or(v);
+    match op {
+        OpKind::Generic {
+            op_name,
+            operands,
+            results,
+            attrs,
+        } => Ok(OpKind::Generic {
+            op_name: op_name.clone(),
+            operands: operands.iter().map(|&v| mv(v)).collect(),
+            results: results.iter().map(|&r| mv(r)).collect(),
+            attrs: attrs.clone(),
+        }),
+        OpKind::FuncCall {
+            callee,
+            args,
+            results,
+        } => Ok(OpKind::FuncCall {
+            callee: callee.clone(),
+            args: args.iter().map(|&v| mv(v)).collect(),
+            results: results.iter().map(|&r| mv(r)).collect(),
+        }),
+        OpKind::CfBr { dest, args } => Ok(OpKind::CfBr {
+            dest: remap_block_id(*dest, blk_remap),
+            args: args.iter().map(|&v| mv(v)).collect(),
+        }),
+        OpKind::CfCondBr {
+            cond,
+            true_dest,
+            true_args,
+            false_dest,
+            false_args,
+        } => Ok(OpKind::CfCondBr {
+            cond: mv(*cond),
+            true_dest: remap_block_id(*true_dest, blk_remap),
+            true_args: true_args.iter().map(|&v| mv(v)).collect(),
+            false_dest: remap_block_id(*false_dest, blk_remap),
+            false_args: false_args.iter().map(|&v| mv(v)).collect(),
+        }),
+        OpKind::FuncReturn { operands } => Err(operands.as_slice()),
+    }
+}
+
+/// Shifts every [`BlockId`] strictly greater than `split_blk` by `+ delta` inside `ops`.
+///
+/// # Arguments
+/// * `ops` - Mutable [`OpKind`] slice.
+/// * `split_blk` - Split block index (`BlockId`s `<= split_blk` stay unchanged).
+/// * `delta` - Number of newly spliced blocks inserted after `split_blk`.
+fn shift_block_targets_after(ops: &mut [OpKind], split_blk: u32, delta: u32) {
+    let shift = |b: &mut BlockId| {
+        if b.raw() > split_blk {
+            *b = BlockId::new(b.raw().saturating_add(delta));
+        }
+    };
+    for op in ops {
+        match op {
+            OpKind::CfBr { dest, .. } => shift(dest),
+            OpKind::CfCondBr {
+                true_dest,
+                false_dest,
+                ..
+            } => {
+                shift(true_dest);
+                shift(false_dest);
+            }
+            OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+        }
+    }
+}
+
+/// Inlines `callee_fn` into `caller` at the `FuncCall` located at `(blk_idx, op_idx)`.
+///
+/// # Arguments
+/// * `caller` - Host [`FunctionSpec`] modified in place.
+/// * `site` - `(blk_idx, op_idx)` of the `OpKind::FuncCall` to inline.
+/// * `call_io` - `(call_args, call_results)` extracted from the call site.
+/// * `callee_fn` - Non-empty [`FunctionSpec`] definition to clone.
+fn clone_and_inline_call_site(
+    caller: &mut FunctionSpec,
+    site: (usize, usize),
+    call_io: (&[SsaVal], &[SsaVal]),
+    callee_fn: &FunctionSpec,
+) {
+    let (blk_idx, _) = site;
+    let (call_args, call_results) = call_io;
+    let (mut pre_ops, mut post_ops) = split_block_ops_around_index(caller, site);
+    let mut next_ssa = caller.num_ssa_vals;
+    let ssa_map = preallocate_cloned_ssa_map(callee_fn, &mut next_ssa);
+    let split_blk_u32 = u32::try_from(blk_idx).unwrap_or(0);
+    let base_blk = split_blk_u32.saturating_add(1);
+    let callee_blk_count = u32::try_from(callee_fn.blocks.len()).unwrap_or(0);
+    let inserted_blk_count = callee_blk_count.saturating_add(1);
+    let after_blk_id = BlockId::new(base_blk.saturating_add(callee_blk_count));
+
+    for host_blk in &mut caller.blocks {
+        shift_block_targets_after(&mut host_blk.ops, split_blk_u32, inserted_blk_count);
+    }
+    shift_block_targets_after(&mut pre_ops, split_blk_u32, inserted_blk_count);
+    shift_block_targets_after(&mut post_ops, split_blk_u32, inserted_blk_count);
+
+    let blk_remap: BTreeMap<u32, BlockId> = (0..callee_blk_count)
+        .map(|i| (i, BlockId::new(base_blk.saturating_add(i))))
+        .collect();
+    let coerced_entry_args: Vec<SsaVal> = call_args
+        .iter()
+        .zip(callee_fn.arg_types.iter())
+        .map(|(&arg_v, &pty)| coerce_hloml_val(arg_v, pty, &mut next_ssa, &mut pre_ops))
+        .collect();
+    pre_ops.push(OpKind::CfBr {
+        dest: BlockId::new(base_blk),
+        args: coerced_entry_args,
+    });
+    let _ = caller.blocks.get_mut(blk_idx).map(|hb| hb.ops = pre_ops);
+
+    let mut cloned_blocks = Vec::with_capacity(callee_fn.blocks.len().saturating_add(1));
+    for c_blk in &callee_fn.blocks {
+        let mapped_args: Vec<SsaVal> = c_blk
+            .args
+            .iter()
+            .map(|a| ssa_map.get(&a.id).copied().unwrap_or(*a))
+            .collect();
+        let mut mapped_ops = Vec::with_capacity(c_blk.ops.len());
+        for c_op in &c_blk.ops {
+            match clone_mapped_non_return_op(c_op, &ssa_map, &blk_remap) {
+                Ok(cloned_op) => mapped_ops.push(cloned_op),
+                Err(operands) => {
+                    let out_vals: Vec<SsaVal> = operands
+                        .iter()
+                        .zip(call_results.iter())
+                        .map(|(&ret_v, &res_spec)| {
+                            let mv = ssa_map.get(&ret_v.id).copied().unwrap_or(ret_v);
+                            coerce_hloml_val(mv, res_spec.ty, &mut next_ssa, &mut mapped_ops)
+                        })
+                        .collect();
+                    mapped_ops.push(OpKind::CfBr {
+                        dest: after_blk_id,
+                        args: out_vals,
+                    });
+                }
+            }
+        }
+        cloned_blocks.push(BlockSpec {
+            args: mapped_args,
+            ops: mapped_ops,
+        });
+    }
+    cloned_blocks.push(BlockSpec {
+        args: call_results.to_vec(),
+        ops: post_ops,
+    });
+    let insert_at = blk_idx.saturating_add(1).min(caller.blocks.len());
+    let _ = caller.blocks.splice(insert_at..insert_at, cloned_blocks);
+    caller.num_ssa_vals = next_ssa;
+    collapse_trivial_jump_chains(caller);
+}
+
+/// Scheduling filter distinguishing pre-specialization call inlining from post-devirtualization cleanup.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InlineSiteFilter<'a> {
+    /// Standalone / pre-`specialize_modules` pass: inline all eligible helpers except direct
+    /// non-higher-order `!hloml.module` specialization targets.
+    PreSpecialize,
+    /// Post-devirtualization pass: inline synthesized `__partial_` / `__funcspec_` helpers,
+    /// module-unpacking helpers, and 0-capture helpers while preserving `__modspec_` & captured-closure calls.
+    PostDevirtualize(&'a BTreeSet<String>),
+}
+
+/// Checks whether `callee_fn` satisfies the cost (`<= max_ops`) and acyclic helper shape bounds.
+///
+/// # Arguments
+/// * `callee_fn` - Candidate [`FunctionSpec`] after trivial jump collapsing.
+/// * `max_ops` - Maximum allowed total operation count.
+///
+/// # Returns
+/// `true` when `callee_fn` is non-empty, `<= max_ops`, `<= 4` blocks, and acyclic.
+fn is_inlineable_helper_shape(callee_fn: &FunctionSpec, max_ops: usize) -> bool {
+    !callee_fn.blocks.is_empty()
+        && callee_fn.blocks.len() <= 4
+        && total_ops_in_fn(callee_fn) <= max_ops
+        && collect_backedge_block_edges(callee_fn).is_empty()
+}
+
+/// Checks whether `callee_fn` contains a higher-order `hloml.apply` or `hloml.unpack_module`.
+///
+/// # Arguments
+/// * `callee_fn` - Candidate [`FunctionSpec`].
+/// * `target_op` - Operation name to search for.
+///
+/// # Returns
+/// `true` if any operation in `callee_fn` has `op_name == target_op`.
+fn fn_contains_generic_op(callee_fn: &FunctionSpec, target_op: &str) -> bool {
+    callee_fn.blocks.iter().any(|b| {
+        b.ops.iter().any(|op| {
+            matches!(
+                op,
+                OpKind::Generic { op_name, .. } if op_name == target_op
+            )
+        })
+    })
+}
+
+/// Collects symbols referenced in `hloml.make_closure` with `>= 1` captured environment operands.
+///
+/// # Arguments
+/// * `functions` - Module [`FunctionSpec`] slice.
+///
+/// # Returns
+/// Set of closure callee symbol names that capture non-empty environments.
+fn collect_env_capturing_closure_callees(functions: &[FunctionSpec]) -> BTreeSet<String> {
+    let mut syms = BTreeSet::new();
+    for f in functions {
+        for blk in &f.blocks {
+            for op in &blk.ops {
+                if let OpKind::Generic {
+                    op_name,
+                    operands,
+                    attrs,
+                    ..
+                } = op
+                    && op_name == "hloml.make_closure"
+                    && !operands.is_empty()
+                    && let Some(MlirAttr::SymRef(s)) = find_attr(attrs, "callee")
+                {
+                    syms.insert(s.clone());
+                }
+            }
+        }
+    }
+    syms
+}
+
+/// Selected call site `((blk_idx, op_idx), call_args, call_results, callee_fn)` for inlining.
+type ChosenInlineSite = ((usize, usize), Vec<SsaVal>, Vec<SsaVal>, FunctionSpec);
+
+/// Runs cost-bounded (`<= 28` ops) non-recursive intra-unit `FuncCall` inlining under `filter`.
+///
+/// # Arguments
+/// * `module_spec` - Mutable [`MlirModuleSpec`] to transform in place.
+/// * `filter` - [`InlineSiteFilter`] controlling module-specialization and closure-capture preservation.
+fn inline_intra_unit_calls_filtered(
+    module_spec: &mut MlirModuleSpec,
+    filter: InlineSiteFilter<'_>,
+) {
+    for f in &mut module_spec.functions {
+        if !f.blocks.is_empty() {
+            collapse_trivial_jump_chains(f);
+        }
+    }
+
+    for _round in 0..3_u8 {
+        let call_graph = build_module_call_graph(&module_spec.functions);
+        let fn_map: BTreeMap<String, FunctionSpec> = module_spec
+            .functions
+            .iter()
+            .filter(|f| is_inlineable_helper_shape(f, 28))
+            .map(|f| (f.sym_name.clone(), f.clone()))
+            .collect();
+
+        let mut any_inlined = false;
+        for f in &mut module_spec.functions {
+            if f.blocks.is_empty() {
+                continue;
+            }
+            let host_sym = f.sym_name.clone();
+            let packed_ids: BTreeSet<u32> = collect_packed_modules_in_fn(f).0.into_keys().collect();
+
+            loop {
+                let mut chosen: Option<ChosenInlineSite> = None;
+                for (b_idx, blk) in f.blocks.iter().enumerate() {
+                    for (o_idx, op) in blk.ops.iter().enumerate() {
+                        let OpKind::FuncCall {
+                            callee,
+                            args,
+                            results,
+                        } = op
+                        else {
+                            continue;
+                        };
+                        if callee == &host_sym || callee.contains("__modspec_") {
+                            continue;
+                        }
+                        let Some(callee_fn) = fn_map.get(callee) else {
+                            continue;
+                        };
+                        if call_graph_reaches(&call_graph, callee, callee) {
+                            continue;
+                        }
+                        let passes_filter = match filter {
+                            InlineSiteFilter::PreSpecialize => {
+                                let direct_mod_pack = args.iter().any(|a| {
+                                    a.ty == MlirType::Hloml(HlomlType::Module)
+                                        && packed_ids.contains(&a.id)
+                                });
+                                !direct_mod_pack || fn_contains_generic_op(callee_fn, "hloml.apply")
+                            }
+                            InlineSiteFilter::PostDevirtualize(env_captured) => {
+                                callee.contains("__partial_")
+                                    || callee.contains("__funcspec_")
+                                    || callee.contains("__eff_retc_")
+                                    || host_sym.contains("__partial_")
+                                    || fn_contains_generic_op(callee_fn, "hloml.unpack_module")
+                                    || !env_captured.contains(callee)
+                            }
+                        };
+                        if passes_filter {
+                            chosen = Some((
+                                (b_idx, o_idx),
+                                args.clone(),
+                                results.clone(),
+                                callee_fn.clone(),
+                            ));
+                            break;
+                        }
+                    }
+                    if chosen.is_some() {
+                        break;
+                    }
+                }
+
+                let Some((site, c_args, c_res, callee_fn)) = chosen else {
+                    break;
+                };
+                clone_and_inline_call_site(f, site, (&c_args, &c_res), &callee_fn);
+                any_inlined = true;
+            }
+            if any_inlined {
+                fold_pack_unpack_and_box_in_fn(f);
+            }
+        }
+        if !any_inlined {
+            break;
+        }
+    }
+}
+
+/// Inlines non-recursive intra-unit helper `FuncCall`s (`<= 28` ops, single-block or acyclic helper).
+///
+/// Scheduled before `specialize_modules` and `devirtualize_closures` in [`optimize_hloml`] so
+/// first-class module helpers such as `apply_first_class packed_mod n1 i` expose `pack_module` /
+/// `unpack_module` pairs and specialize to pure register arithmetic.
+///
+/// # Arguments
+/// * `module_spec` - Mutable [`MlirModuleSpec`] to inline in place.
+pub fn inline_small_intra_unit_calls(module_spec: &mut MlirModuleSpec) {
+    inline_intra_unit_calls_filtered(module_spec, InlineSiteFilter::PreSpecialize);
+}
+
+/// Plan describing how a bound argument of a specialized partial combinator is reconstructed.
+enum BoundArgPlan {
+    /// Argument is captured as a single flat value at `cap_idx` with original [`MlirType`].
+    DirectCap {
+        /// Index into the synthesized closure's flat capture parameter slice.
+        cap_idx: usize,
+        /// Unboxed/original [`MlirType`] before variadic homogenization.
+        orig_ty: MlirType,
+    },
+    /// Argument was a known local closure reconstructed inside the synthesized function body.
+    ReconstructClosure {
+        /// Target function symbol of the inner closure.
+        callee: String,
+        /// Optional explicit arity attribute of the inner closure.
+        explicit_arity: Option<usize>,
+        /// Starting offset in the flat capture parameter slice.
+        cap_start: usize,
+        /// Original [`MlirType`]s of the inner closure's flat captures.
+        orig_cap_tys: Vec<MlirType>,
+    },
+}
+
+/// Materializes a single [`BoundArgPlan`] inside a synthesized partial-combinator helper body.
+///
+/// # Arguments
+/// * `plan` - [`BoundArgPlan`] entry.
+/// * `expected_ty` - Target parameter [`MlirType`] on `@F`.
+/// * `formal_caps` - Formal capture parameter [`SsaVal`]s of the helper.
+/// * `fn_ssa` - Mutable SSA allocator of the helper.
+/// * `body_ops` - Output operation list of the helper.
+///
+/// # Returns
+/// Reconstructed argument [`SsaVal`] of type `expected_ty`.
+fn emit_bound_arg_from_plan(
+    plan: &BoundArgPlan,
+    expected_ty: MlirType,
+    formal_caps: &[SsaVal],
+    fn_ssa: &mut u32,
+    body_ops: &mut Vec<OpKind>,
+) -> SsaVal {
+    match plan {
+        BoundArgPlan::DirectCap { cap_idx, orig_ty } => {
+            let fc = hloml_op_at(formal_caps, *cap_idx);
+            let restored = coerce_hloml_val(fc, *orig_ty, fn_ssa, body_ops);
+            coerce_hloml_val(restored, expected_ty, fn_ssa, body_ops)
+        }
+        BoundArgPlan::ReconstructClosure {
+            callee,
+            explicit_arity,
+            cap_start,
+            orig_cap_tys,
+        } => {
+            let mut sub_raw = Vec::with_capacity(orig_cap_tys.len());
+            for (offset, &oty) in orig_cap_tys.iter().enumerate() {
+                let fc = hloml_op_at(formal_caps, cap_start.saturating_add(offset));
+                sub_raw.push(coerce_hloml_val(fc, oty, fn_ssa, body_ops));
+            }
+            let sub_hom = homogenize_variadic_vals(&sub_raw, fn_ssa, body_ops);
+            let rebuilt_cl = SsaVal {
+                id: *fn_ssa,
+                ty: MlirType::Hloml(HlomlType::Closure),
+            };
+            *fn_ssa = fn_ssa.saturating_add(1);
+            let mut cl_attrs = Vec::new();
+            if let Some(ar) = explicit_arity {
+                cl_attrs.push((
+                    String::from("arity"),
+                    MlirAttr::I64(i64::try_from(*ar).unwrap_or(1)),
+                ));
+            }
+            cl_attrs.push((String::from("callee"), MlirAttr::SymRef(callee.clone())));
+            body_ops.push(OpKind::Generic {
+                op_name: String::from("hloml.make_closure"),
+                operands: sub_hom,
+                results: vec![rebuilt_cl],
+                attrs: cl_attrs,
+            });
+            coerce_hloml_val(rebuilt_cl, expected_ty, fn_ssa, body_ops)
+        }
+    }
+}
+
+/// Decomposes `bound_args` into flat capture [`SsaVal`]s and reconstruction [`BoundArgPlan`]s.
+///
+/// # Arguments
+/// * `bound_args` - Bound prefix arguments.
+/// * `known_closures` - Active [`KnownClosure`] table.
+/// * `boxed_origins` - `hloml.box_val` origin map.
+///
+/// # Returns
+/// Pair `(raw_caps, plans)`.
+fn build_bound_arg_plans(
+    bound_args: &[SsaVal],
+    known_closures: &BTreeMap<u32, KnownClosure>,
+    boxed_origins: &BTreeMap<u32, SsaVal>,
+) -> (Vec<SsaVal>, Vec<BoundArgPlan>) {
+    let mut raw_caps: Vec<SsaVal> = Vec::new();
+    let mut plans: Vec<BoundArgPlan> = Vec::with_capacity(bound_args.len());
+    for &b_val in bound_args {
+        let unwrapped = boxed_origins.get(&b_val.id).copied().unwrap_or(b_val);
+        if let Some(sub_kc) = known_closures.get(&unwrapped.id) {
+            let cap_start = raw_caps.len();
+            let mut orig_cap_tys = Vec::with_capacity(sub_kc.prefix_args.len());
+            for &sc in &sub_kc.prefix_args {
+                let raw_sc = boxed_origins.get(&sc.id).copied().unwrap_or(sc);
+                orig_cap_tys.push(raw_sc.ty);
+                raw_caps.push(raw_sc);
+            }
+            plans.push(BoundArgPlan::ReconstructClosure {
+                callee: sub_kc.callee.clone(),
+                explicit_arity: sub_kc.explicit_arity,
+                cap_start,
+                orig_cap_tys,
+            });
+        } else {
+            let cap_idx = raw_caps.len();
+            raw_caps.push(unwrapped);
+            plans.push(BoundArgPlan::DirectCap {
+                cap_idx,
+                orig_ty: unwrapped.ty,
+            });
+        }
+    }
+    (raw_caps, plans)
+}
+
+/// Synthesizes `@<target>__partial_<id>` for a partial application or closure-capturing combinator.
+///
+/// # Arguments
+/// * `target_fn` - Target [`FunctionSpec`] being partially specialized.
+/// * `spec_sym` - Freshly minted private helper symbol name.
+/// * `bound_args` - Bound prefix arguments (`0 < bound_args.len() < target_fn.arg_types.len()`).
+/// * `res` - Result `!hloml.closure` [`SsaVal`] at the call site.
+/// * `known_closures` - Active [`KnownClosure`] table in the caller.
+/// * `boxed_origins` - Caller `hloml.box_val` origin map.
+/// * `caller_ctx` - Mutable `(next_ssa, out_ops)` of the caller block.
+///
+/// # Returns
+/// Pair `(synthesized_fn_spec, new_known_closure)`.
+fn synthesize_specialized_partial_fn(
+    target_fn: &FunctionSpec,
+    spec_sym: String,
+    bound_args: &[SsaVal],
+    res: SsaVal,
+    known_closures: &BTreeMap<u32, KnownClosure>,
+    boxed_origins: &BTreeMap<u32, SsaVal>,
+    caller_ctx: (&mut u32, &mut Vec<OpKind>),
+) -> (FunctionSpec, KnownClosure) {
+    let (caller_next_ssa, caller_ops) = caller_ctx;
+    let (raw_caps, plans) = build_bound_arg_plans(bound_args, known_closures, boxed_origins);
+
+    let caller_caps = homogenize_variadic_vals(&raw_caps, caller_next_ssa, caller_ops);
+    let rem_param_tys = target_fn
+        .arg_types
+        .get(bound_args.len()..)
+        .unwrap_or_default();
+    let rem_arity = rem_param_tys.len();
+    caller_ops.push(OpKind::Generic {
+        op_name: String::from("hloml.make_closure"),
+        operands: caller_caps.clone(),
+        results: vec![res],
+        attrs: vec![
+            (
+                String::from("arity"),
+                MlirAttr::I64(i64::try_from(rem_arity).unwrap_or(1)),
+            ),
+            (String::from("callee"), MlirAttr::SymRef(spec_sym.clone())),
+        ],
+    });
+
+    let mut fn_ssa: u32 = 0;
+    let formal_caps: Vec<SsaVal> = caller_caps
+        .iter()
+        .map(|c| {
+            let p = SsaVal {
+                id: fn_ssa,
+                ty: c.ty,
+            };
+            fn_ssa = fn_ssa.saturating_add(1);
+            p
+        })
+        .collect();
+    let formal_rems: Vec<SsaVal> = rem_param_tys
+        .iter()
+        .map(|&rty| {
+            let p = SsaVal {
+                id: fn_ssa,
+                ty: rty,
+            };
+            fn_ssa = fn_ssa.saturating_add(1);
+            p
+        })
+        .collect();
+    let mut entry_args = Vec::with_capacity(formal_caps.len().saturating_add(formal_rems.len()));
+    entry_args.extend_from_slice(&formal_caps);
+    entry_args.extend_from_slice(&formal_rems);
+    let formal_arg_tys: Vec<MlirType> = entry_args.iter().map(|a| a.ty).collect();
+
+    let mut body_ops = Vec::new();
+    let mut full_call_args: Vec<SsaVal> = plans
+        .iter()
+        .enumerate()
+        .map(|(idx, plan)| {
+            let expected_ty = target_fn
+                .arg_types
+                .get(idx)
+                .copied()
+                .unwrap_or(MlirType::Hloml(HlomlType::Val));
+            emit_bound_arg_from_plan(plan, expected_ty, &formal_caps, &mut fn_ssa, &mut body_ops)
+        })
+        .collect();
+    full_call_args.extend_from_slice(&formal_rems);
+
+    let ret_ty = target_fn
+        .ret_types
+        .first()
+        .copied()
+        .unwrap_or(MlirType::Hloml(HlomlType::Val));
+    let call_out = SsaVal {
+        id: fn_ssa,
+        ty: ret_ty,
+    };
+    fn_ssa = fn_ssa.saturating_add(1);
+    body_ops.push(OpKind::FuncCall {
+        callee: target_fn.sym_name.clone(),
+        args: full_call_args,
+        results: vec![call_out],
+    });
+    body_ops.push(OpKind::FuncReturn {
+        operands: vec![call_out],
+    });
+
+    let synth_fn = FunctionSpec {
+        sym_name: spec_sym.clone(),
+        visibility: SymbolVisibility::Private,
+        arg_types: formal_arg_tys,
+        ret_types: vec![ret_ty],
+        blocks: vec![BlockSpec {
+            args: entry_args,
+            ops: body_ops,
+        }],
+        num_ssa_vals: fn_ssa,
+    };
+    let new_kc = KnownClosure {
+        callee: spec_sym,
+        prefix_args: caller_caps,
+        explicit_arity: Some(rem_arity),
+    };
+    (synth_fn, new_kc)
+}
+
+/// Optimizes newly synthesized `@...__partial_*` helper functions via intra-unit inlining and scalar unboxing.
+///
+/// # Arguments
+/// * `module` - Mutable [`MlirModuleSpec`] containing newly prepended `__partial_` helpers.
+fn optimize_synthesized_partial_helpers(module: &mut MlirModuleSpec) {
+    let env_captured = collect_env_capturing_closure_callees(&module.functions);
+    for _pass in 0..2_u8 {
+        inline_intra_unit_calls_filtered(module, InlineSiteFilter::PostDevirtualize(&env_captured));
+        let cur_sigs: BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)> = module
+            .functions
+            .iter()
+            .map(|f| {
+                (
+                    f.sym_name.clone(),
+                    (f.arg_types.clone(), f.ret_types.clone()),
+                )
+            })
+            .collect();
+        for f in &mut module.functions {
+            if f.sym_name.contains("__partial_") {
+                for _r in 0..3_u8 {
+                    if !devirtualize_closures_round(f, &cur_sigs) {
+                        break;
+                    }
+                }
+                fold_pack_unpack_and_box_in_fn(f);
+                fold_scalars_and_unbox_in_fn(f);
+            }
+        }
+    }
+    inline_intra_unit_calls_filtered(module, InlineSiteFilter::PostDevirtualize(&env_captured));
+    for f in &mut module.functions {
+        if f.sym_name.contains("__partial_") {
+            fold_scalars_and_unbox_in_fn(f);
+        }
+    }
+    prune_dead_private_functions(module);
+}
+
+/// Borrowed view of an [`OpKind::Generic`] instruction (`(op_name, operands, results, attrs)`).
+type GenericOpView<'a> = (
+    &'a str,
+    &'a [SsaVal],
+    &'a [SsaVal],
+    &'a [(String, MlirAttr)],
+);
+
+/// Checks if `op` is a live partial `hloml.apply` or closure-capturing `hloml.make_closure` to specialize.
+///
+/// # Arguments
+/// * `op` - Candidate [`GenericOpView`].
+/// * `host_sym` - Enclosing function symbol name.
+/// * `use_counts` - SSA use count map of the enclosing function.
+/// * `call_graph` - Module direct call graph.
+/// * `fn_map` - Defined single-return [`FunctionSpec`] map.
+/// * `known_closures` - Active [`KnownClosure`] map.
+/// * `boxed_origins` - `hloml.box_val` origin map.
+///
+/// # Returns
+/// Optional `(target_fn, bound_args)` ready for [`synthesize_specialized_partial_fn`].
+fn match_partial_combinator_site(
+    op: GenericOpView<'_>,
+    host_sym: &str,
+    use_counts: &BTreeMap<u32, usize>,
+    call_graph: &BTreeMap<String, BTreeSet<String>>,
+    fn_map: &BTreeMap<String, FunctionSpec>,
+    known_closures: &BTreeMap<u32, KnownClosure>,
+    boxed_origins: &BTreeMap<u32, SsaVal>,
+) -> Option<(FunctionSpec, Vec<SsaVal>)> {
+    let (op_name, operands, results, attrs) = op;
+    let res = hloml_op_at(results, 0);
+    if use_counts.get(&res.id).copied().unwrap_or(0) == 0 {
+        return None;
+    }
+    if op_name == "hloml.apply" && res.ty == MlirType::Hloml(HlomlType::Closure) {
+        let cl_raw = hloml_op_at(operands, 0);
+        let cl_v = boxed_origins.get(&cl_raw.id).copied().unwrap_or(cl_raw);
+        let supplied = operands.len().saturating_sub(1);
+        let kc = known_closures.get(&cl_v.id)?;
+        let target_fn = fn_map.get(&kc.callee)?;
+        let bound_len = kc.prefix_args.len().saturating_add(supplied);
+        let expected_rem = target_fn
+            .arg_types
+            .len()
+            .saturating_sub(kc.prefix_args.len());
+        let arity = kc.explicit_arity.unwrap_or(expected_rem);
+        if supplied > 0 && supplied < arity && arity == expected_rem {
+            let mut bound_args = Vec::with_capacity(bound_len);
+            bound_args.extend_from_slice(&kc.prefix_args);
+            bound_args.extend_from_slice(operands.get(1..).unwrap_or_default());
+            return Some((target_fn.clone(), bound_args));
+        }
+    } else if op_name == "hloml.make_closure"
+        && !operands.is_empty()
+        && let Some(MlirAttr::SymRef(w_sym)) = find_attr(attrs, "callee")
+        && w_sym != host_sym
+        && !call_graph_reaches(call_graph, w_sym, w_sym)
+        && let Some(target_fn) = fn_map.get(w_sym)
+        && operands.len() < target_fn.arg_types.len()
+        && operands.iter().any(|cap| {
+            let raw = boxed_origins.get(&cap.id).copied().unwrap_or(*cap);
+            known_closures
+                .get(&raw.id)
+                .is_some_and(|kc| &kc.callee != w_sym)
+        })
+    {
+        return Some((target_fn.clone(), operands.to_vec()));
+    }
+    None
+}
+
+/// Specializes live under-saturated `hloml.apply`s and closure-capturing combinators across `module`.
+///
+/// # Arguments
+/// * `module` - Mutable [`MlirModuleSpec`] to specialize in place.
+fn specialize_partial_combinators(module: &mut MlirModuleSpec) {
+    let call_graph = build_module_call_graph(&module.functions);
+    let mut fn_map: BTreeMap<String, FunctionSpec> = module
+        .functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty() && f.ret_types.len() == 1)
+        .map(|f| (f.sym_name.clone(), f.clone()))
+        .collect();
+    let mut fn_sigs: BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)> = module
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.sym_name.clone(),
+                (f.arg_types.clone(), f.ret_types.clone()),
+            )
+        })
+        .collect();
+
+    let mut synthesized: Vec<FunctionSpec> = Vec::new();
+    let mut partial_counter: usize = 0;
+
+    for f in &mut module.functions {
+        if f.blocks.is_empty() {
+            continue;
+        }
+        let host_sym = f.sym_name.clone();
+        let use_counts = count_ssa_uses(f);
+        let mutated_ids = collect_mutated_ssa_ids(f);
+        let (_, _, mut boxed_origins, _) = prescan_immutable_fn_defs(f, &mutated_ids);
+        let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
+        let mut next_ssa = f.num_ssa_vals;
+        let mut changed_fn = false;
+
+        for blk in &mut f.blocks {
+            let old_ops = std::mem::take(&mut blk.ops);
+            let mut new_ops = Vec::with_capacity(old_ops.len());
+            for op in old_ops {
+                if let OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } = &op
+                {
+                    let res = hloml_op_at(results, 0);
+                    if op_name == "hloml.box_val" {
+                        boxed_origins.insert(res.id, hloml_op_at(operands, 0));
+                    } else if let Some((target_fn, bound_args)) = match_partial_combinator_site(
+                        (op_name, operands, results, attrs),
+                        &host_sym,
+                        &use_counts,
+                        &call_graph,
+                        &fn_map,
+                        &known_closures,
+                        &boxed_origins,
+                    ) {
+                        let mut spec_sym =
+                            format!("{}__partial_{partial_counter}", target_fn.sym_name);
+                        partial_counter = partial_counter.saturating_add(1);
+                        while fn_map.contains_key(&spec_sym) {
+                            spec_sym = format!("{}__partial_{partial_counter}", target_fn.sym_name);
+                            partial_counter = partial_counter.saturating_add(1);
+                        }
+                        let (synth_fn, new_kc) = synthesize_specialized_partial_fn(
+                            &target_fn,
+                            spec_sym.clone(),
+                            &bound_args,
+                            res,
+                            &known_closures,
+                            &boxed_origins,
+                            (&mut next_ssa, &mut new_ops),
+                        );
+                        fn_sigs.insert(
+                            spec_sym.clone(),
+                            (synth_fn.arg_types.clone(), synth_fn.ret_types.clone()),
+                        );
+                        fn_map.insert(spec_sym, synth_fn.clone());
+                        synthesized.push(synth_fn);
+                        known_closures.insert(res.id, new_kc);
+                        changed_fn = true;
+                        continue;
+                    }
+                    record_known_closure_def(
+                        op_name,
+                        operands,
+                        results,
+                        attrs,
+                        &fn_sigs,
+                        &mut known_closures,
+                    );
+                }
+                new_ops.push(op);
+            }
+            blk.ops = new_ops;
+        }
+        f.num_ssa_vals = next_ssa;
+        if changed_fn {
+            fold_pack_unpack_and_box_in_fn(f);
+        }
+    }
+
+    if !synthesized.is_empty() {
+        let mut combined = synthesized;
+        combined.append(&mut module.functions);
+        module.functions = combined;
+        optimize_synthesized_partial_helpers(module);
+    }
+}
+
+/// Runs `hloml-devirtualize-closures`, fusing curried applications, rewriting saturated known calls
+/// to `func.call`, and specializing live partial combinators (`compose f1 f2`).
 ///
 /// # Arguments
 /// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
 ///
 /// # Returns
-/// Devirtualized [`MlirModuleSpec`].
+/// Devirtualized and combinator-specialized [`MlirModuleSpec`].
 #[must_use]
 pub fn devirtualize_closures(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut out = module.clone();
@@ -1069,6 +2966,7 @@ pub fn devirtualize_closures(module: &MlirModuleSpec) -> MlirModuleSpec {
         .collect();
 
     for f in &mut out.functions {
+        coalesce_chained_applies(f);
         for _round in 0..4_u8 {
             if !devirtualize_closures_round(f, &fn_sigs) {
                 break;
@@ -1077,6 +2975,7 @@ pub fn devirtualize_closures(module: &MlirModuleSpec) -> MlirModuleSpec {
         prune_dead_partial_applies(f, &fn_sigs);
         fold_pack_unpack_and_box_in_fn(f);
     }
+    specialize_partial_combinators(&mut out);
     out
 }
 
@@ -1927,23 +3826,187 @@ fn emit_const_int63(
     });
 }
 
-/// Validates whether `effc_fn` is a single-block linear `continue_deep` handler safe to inline.
+/// Expands non-recursive local helper calls (`<= 32` ops) inside a cloned effect handler `body_fn`.
 ///
 /// # Arguments
-/// * `effc_fn` - Candidate effect-clause [`FunctionSpec`].
-/// * `num_caps` - Number of leading captured environment arguments on `effc_fn`.
+/// * `body_fn` - Handler body [`FunctionSpec`].
+/// * `module_fns` - Defined functions in the enclosing module.
 ///
 /// # Returns
-/// `true` if `effc_fn` resumes its continuation `%k` linearly once and returns that result.
-fn is_linear_effc_handler(effc_fn: &FunctionSpec, num_caps: usize) -> bool {
-    if effc_fn.arg_types.len() != num_caps.saturating_add(2) || effc_fn.ret_types.len() != 1 {
-        return false;
-    }
-    let mut continue_res: Option<u32> = None;
-    let mut k_uses: usize = 0;
+/// Helper-inlined [`FunctionSpec`] clone.
+fn inline_helpers_for_effect_body(
+    body_fn: &FunctionSpec,
+    module_fns: &BTreeMap<String, FunctionSpec>,
+) -> FunctionSpec {
+    let mut work = body_fn.clone();
+    collapse_trivial_jump_chains(&mut work);
+    let all_fns: Vec<FunctionSpec> = module_fns.values().cloned().collect();
+    let call_graph = build_module_call_graph(&all_fns);
 
-    for blk in effc_fn.blocks.iter().take(1) {
-        let k_param = hloml_op_at(&blk.args, num_caps.saturating_add(1));
+    for _round in 0..3_u8 {
+        let mut chosen: Option<ChosenInlineSite> = None;
+        for (b_idx, blk) in work.blocks.iter().enumerate() {
+            for (o_idx, op) in blk.ops.iter().enumerate() {
+                if let OpKind::FuncCall {
+                    callee,
+                    args,
+                    results,
+                } = op
+                    && let Some(callee_fn) = module_fns.get(callee)
+                    && total_ops_in_fn(callee_fn) <= 32
+                    && !call_graph_reaches(&call_graph, callee, callee)
+                {
+                    let mut clean_callee = callee_fn.clone();
+                    collapse_trivial_jump_chains(&mut clean_callee);
+                    chosen = Some(((b_idx, o_idx), args.clone(), results.clone(), clean_callee));
+                    break;
+                }
+            }
+            if chosen.is_some() {
+                break;
+            }
+        }
+        let Some((site, c_args, c_res, callee_fn)) = chosen else {
+            break;
+        };
+        clone_and_inline_call_site(&mut work, site, (&c_args, &c_res), &callee_fn);
+    }
+    fold_pack_unpack_and_box_in_fn(&mut work);
+    work
+}
+
+/// Checks whether `op_name` may dynamically perform an effect or transfer control across fibers.
+///
+/// # Arguments
+/// * `op_name` - Generic operation name.
+///
+/// # Returns
+/// `true` if `op_name` is an opaque call or fiber/handler operation.
+fn is_opaque_effect_op(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "hloml.apply"
+            | "hloml.direct_call"
+            | "hloml.external_call"
+            | "hloml.apply_functor"
+            | "hloml.send_method"
+            | "hloml.match_with_deep"
+            | "hloml.try_region"
+            | "hloml.continue_deep"
+            | "hloml.discontinue_deep"
+            | "hloml.continue_with_shallow"
+    )
+}
+
+/// Checks whether `callee` (and all its transitive callees in `module_fns`) is provably effect-free.
+///
+/// # Arguments
+/// * `callee` - Root callee symbol name.
+/// * `module_fns` - Defined functions in the module.
+///
+/// # Returns
+/// `true` when every reachable callee is defined in `module_fns` and contains zero effect/opaque ops.
+fn is_effect_free_callee(callee: &str, module_fns: &BTreeMap<String, FunctionSpec>) -> bool {
+    let mut visited: BTreeSet<&str> = BTreeSet::new();
+    let mut worklist: Vec<&str> = vec![callee];
+    while let Some(sym) = worklist.pop() {
+        if !visited.insert(sym) {
+            continue;
+        }
+        let Some(fn_spec) = module_fns.get(sym) else {
+            return false;
+        };
+        for blk in &fn_spec.blocks {
+            for op in &blk.ops {
+                match op {
+                    OpKind::Generic { op_name, .. } => {
+                        if op_name == "hloml.perform" || is_opaque_effect_op(op_name) {
+                            return false;
+                        }
+                    }
+                    OpKind::FuncCall { callee: next, .. } => {
+                        worklist.push(next.as_str());
+                    }
+                    OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Parameter layout of a deep effect clause `effc_fn`.
+#[derive(Clone, Debug)]
+enum EffcParamLayout {
+    /// Direct `(caps..., %eff: !hloml.effect, %k: !hloml.cont_deep)` layout.
+    Direct {
+        /// Number of leading captured environment arguments.
+        num_caps: usize,
+        /// SSA ID of the `!hloml.effect` parameter.
+        eff_id: u32,
+        /// SSA ID of the `!hloml.cont_deep` parameter.
+        k_id: u32,
+    },
+    /// Tuple-packed `(caps..., %pair: !hloml.tuple)` layout emitted by `pattern_compile.rs`.
+    TuplePair {
+        /// Number of leading captured environment arguments.
+        num_caps: usize,
+        /// SSA ID of the `!hloml.tuple` `(eff, k)` parameter.
+        pair_id: u32,
+        /// Projected `!hloml.effect` SSA IDs (`project_field(%pair, 0)`).
+        eff_ids: BTreeSet<u32>,
+        /// Projected `!hloml.cont_deep` SSA IDs (`project_field(%pair, 1)`).
+        k_ids: BTreeSet<u32>,
+    },
+}
+
+impl EffcParamLayout {
+    /// Returns the number of leading captured environment parameters on `effc_fn`.
+    ///
+    /// # Returns
+    /// Capture parameter count.
+    const fn num_caps(&self) -> usize {
+        match self {
+            Self::Direct { num_caps, .. } | Self::TuplePair { num_caps, .. } => *num_caps,
+        }
+    }
+}
+
+/// Extracts and validates the `(eff, k)` parameter layout of `effc_fn`.
+///
+/// # Arguments
+/// * `effc_fn` - Reachability-pruned effect-clause [`FunctionSpec`].
+/// * `int_consts` - Pre-scanned `!hloml.int` constant map for `effc_fn`.
+///
+/// # Returns
+/// Validated [`EffcParamLayout`], or `None` if `effc_fn` has an incompatible parameter signature.
+fn extract_effc_param_layout(
+    effc_fn: &FunctionSpec,
+    int_consts: &BTreeMap<u32, i64>,
+) -> Option<EffcParamLayout> {
+    let entry_args: &[SsaVal] = effc_fn.blocks.first().map_or(&[], |b| b.args.as_slice());
+    let len = entry_args.len();
+    let last_arg = entry_args.last().copied()?;
+
+    if len >= 2 && last_arg.ty == MlirType::Hloml(HlomlType::ContDeep) {
+        let eff_arg = hloml_op_at(entry_args, len.saturating_sub(2));
+        if eff_arg.ty == MlirType::Hloml(HlomlType::Effect) {
+            return Some(EffcParamLayout::Direct {
+                num_caps: len.saturating_sub(2),
+                eff_id: eff_arg.id,
+                k_id: last_arg.id,
+            });
+        }
+    }
+
+    if last_arg.ty != MlirType::Hloml(HlomlType::Tuple) {
+        return None;
+    }
+    let pair_id = last_arg.id;
+    let mut eff_ids = BTreeSet::new();
+    let mut k_ids = BTreeSet::new();
+
+    for blk in &effc_fn.blocks {
         for op in &blk.ops {
             match op {
                 OpKind::Generic {
@@ -1952,141 +4015,1104 @@ fn is_linear_effc_handler(effc_fn: &FunctionSpec, num_caps: usize) -> bool {
                     results,
                     ..
                 } => {
-                    for v in operands {
-                        if v.id == k_param.id {
-                            k_uses = k_uses.saturating_add(1);
+                    if operands.iter().any(|v| v.id == pair_id) {
+                        if op_name != "hloml.project_field" {
+                            return None;
+                        }
+                        let idx_val = int_consts.get(&hloml_op_at(operands, 1).id).copied()?;
+                        let res = hloml_op_at(results, 0);
+                        if idx_val == 0 && res.ty == MlirType::Hloml(HlomlType::Effect) {
+                            eff_ids.insert(res.id);
+                        } else if idx_val == 1 && res.ty == MlirType::Hloml(HlomlType::ContDeep) {
+                            k_ids.insert(res.id);
+                        } else {
+                            return None;
                         }
                     }
-                    if op_name == "hloml.continue_deep" {
-                        if continue_res.is_some() || hloml_op_at(operands, 0).id != k_param.id {
-                            return false;
-                        }
-                        continue_res = Some(hloml_op_at(results, 0).id);
-                    } else if matches!(
-                        op_name.as_str(),
-                        "hloml.perform" | "hloml.discontinue_deep" | "hloml.raise"
-                    ) {
-                        return false;
+                }
+                OpKind::FuncCall { args: ops, .. }
+                | OpKind::FuncReturn { operands: ops }
+                | OpKind::CfBr { args: ops, .. } => {
+                    if ops.iter().any(|v| v.id == pair_id) {
+                        return None;
                     }
                 }
-                OpKind::FuncCall { args, .. } => {
-                    if args.iter().any(|v| v.id == k_param.id) {
-                        return false;
+                OpKind::CfCondBr {
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    if true_args
+                        .iter()
+                        .chain(false_args.iter())
+                        .any(|v| v.id == pair_id)
+                    {
+                        return None;
                     }
                 }
-                OpKind::FuncReturn { operands } => {
-                    if Some(hloml_op_at(operands, 0).id) != continue_res {
-                        return false;
-                    }
-                }
-                OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => return false,
             }
         }
     }
-    k_uses == 1
+
+    Some(EffcParamLayout::TuplePair {
+        num_caps: len.saturating_sub(1),
+        pair_id,
+        eff_ids,
+        k_ids,
+    })
 }
 
-/// Inlines a validated linear `effc_fn` at a `hloml.perform(%eff)` site, computing the resumed value.
+/// Path state while verifying one-shot tail-resumptiveness across an acyclic `effc_fn` DAG.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffcPathState {
+    /// No terminal continuation or abort action has executed on this path yet.
+    NoneYet,
+    /// `hloml.continue_deep(k, val)` executed; `u32` tracks the expected tail-returned SSA ID.
+    TailResumed(u32),
+    /// `hloml.discontinue_deep` or `hloml.raise` executed on this path.
+    Aborted,
+}
+
+/// Verifies that `k_ids` never escape and all `perform` ops inside `effc_fn` are default forwards.
 ///
 /// # Arguments
-/// * `effc_fn` - Validated linear handler [`FunctionSpec`].
-/// * `effc_caps` - Captured environment values of `effc_fn`.
-/// * `eff_val` - Performed `!hloml.effect` value.
-/// * `perf_res_ty` - Expected result [`MlirType`] of `hloml.perform`.
-/// * `next_ssa` - Mutable SSA allocator of the host function.
-/// * `out_ops` - Host block operation list.
+/// * `effc_fn` - Reachability-pruned `effc_fn`.
+/// * `eff_ids` - Valid `!hloml.effect` parameter/projection SSA IDs.
+/// * `k_ids` - Valid `!hloml.cont_deep` parameter/projection SSA IDs.
 ///
 /// # Returns
-/// Resumed [`SsaVal`] of type `perf_res_ty`.
-fn inline_linear_effc_resume(
+/// `true` if `k_ids` are used exclusively as the continuation operand of `continue_deep`/`discontinue_deep`.
+fn verify_effc_k_and_performs(
     effc_fn: &FunctionSpec,
-    effc_caps: &[SsaVal],
-    eff_val: SsaVal,
-    perf_res_ty: MlirType,
-    next_ssa: &mut u32,
-    out_ops: &mut Vec<OpKind>,
-) -> SsaVal {
-    let mut map: BTreeMap<u32, SsaVal> = BTreeMap::new();
-    let mut resumed_val = eff_val;
-
-    for blk in effc_fn.blocks.iter().take(1) {
-        for (cap_v, param_v) in effc_caps.iter().zip(blk.args.iter()) {
-            let coerced = coerce_hloml_val(*cap_v, param_v.ty, next_ssa, out_ops);
-            map.insert(param_v.id, coerced);
-        }
-        let eff_param = hloml_op_at(&blk.args, effc_caps.len());
-        let coerced_eff = coerce_hloml_val(eff_val, eff_param.ty, next_ssa, out_ops);
-        map.insert(eff_param.id, coerced_eff);
-
+    eff_ids: &BTreeSet<u32>,
+    k_ids: &BTreeSet<u32>,
+) -> bool {
+    let use_counts = count_ssa_uses(effc_fn);
+    for blk in &effc_fn.blocks {
+        let mut forwarded_perf_ids: BTreeSet<u32> = BTreeSet::new();
         for op in &blk.ops {
             match op {
                 OpKind::Generic {
                     op_name,
                     operands,
                     results,
-                    attrs,
+                    ..
                 } => {
-                    if op_name == "hloml.continue_deep" {
-                        let arg_v = hloml_op_at(operands, 1);
-                        let raw_resume = map.get(&arg_v.id).copied().unwrap_or(arg_v);
-                        resumed_val = coerce_hloml_val(raw_resume, perf_res_ty, next_ssa, out_ops);
-                    } else {
-                        let mapped_ops: Vec<SsaVal> = operands
-                            .iter()
-                            .map(|v| map.get(&v.id).copied().unwrap_or(*v))
-                            .collect();
-                        let mut mapped_res = Vec::with_capacity(results.len());
-                        for r in results {
-                            let nr = SsaVal {
-                                id: *next_ssa,
-                                ty: r.ty,
-                            };
-                            *next_ssa = next_ssa.saturating_add(1);
-                            map.insert(r.id, nr);
-                            mapped_res.push(nr);
+                    let k_in_ops = operands.iter().any(|v| k_ids.contains(&v.id));
+                    if op_name == "hloml.continue_deep" || op_name == "hloml.discontinue_deep" {
+                        let k0 = hloml_op_at(operands, 0).id;
+                        let tail_has_k = operands
+                            .get(1..)
+                            .is_some_and(|rest| rest.iter().any(|v| k_ids.contains(&v.id)));
+                        if !k_ids.contains(&k0) || tail_has_k {
+                            return false;
                         }
-                        out_ops.push(OpKind::Generic {
-                            op_name: op_name.clone(),
-                            operands: mapped_ops,
-                            results: mapped_res,
-                            attrs: attrs.clone(),
-                        });
+                        if op_name == "hloml.continue_deep" {
+                            forwarded_perf_ids.remove(&hloml_op_at(operands, 1).id);
+                        }
+                    } else if k_in_ops || is_opaque_effect_op(op_name) {
+                        return false;
+                    } else if op_name == "hloml.perform" {
+                        let eff_arg = hloml_op_at(operands, 0).id;
+                        let perf_res = hloml_op_at(results, 0).id;
+                        if !eff_ids.contains(&eff_arg) || use_counts.get(&perf_res) != Some(&1) {
+                            return false;
+                        }
+                        forwarded_perf_ids.insert(perf_res);
+                    } else if (op_name == "hloml.box_val" || op_name == "hloml.unbox_val")
+                        && forwarded_perf_ids.remove(&hloml_op_at(operands, 0).id)
+                    {
+                        let r_id = hloml_op_at(results, 0).id;
+                        if use_counts.get(&r_id) != Some(&1) {
+                            return false;
+                        }
+                        forwarded_perf_ids.insert(r_id);
                     }
                 }
-                OpKind::FuncCall {
-                    callee,
-                    args,
-                    results,
-                } => {
-                    let mapped_args: Vec<SsaVal> = args
-                        .iter()
-                        .map(|v| map.get(&v.id).copied().unwrap_or(*v))
-                        .collect();
-                    let mut mapped_res = Vec::with_capacity(results.len());
-                    for r in results {
-                        let nr = SsaVal {
-                            id: *next_ssa,
-                            ty: r.ty,
-                        };
-                        *next_ssa = next_ssa.saturating_add(1);
-                        map.insert(r.id, nr);
-                        mapped_res.push(nr);
+                OpKind::FuncCall { args: ops, .. }
+                | OpKind::FuncReturn { operands: ops }
+                | OpKind::CfBr { args: ops, .. } => {
+                    if ops.iter().any(|v| k_ids.contains(&v.id)) {
+                        return false;
                     }
-                    out_ops.push(OpKind::FuncCall {
-                        callee: callee.clone(),
-                        args: mapped_args,
-                        results: mapped_res,
-                    });
+                }
+                OpKind::CfCondBr {
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    if true_args
+                        .iter()
+                        .chain(false_args.iter())
+                        .any(|v| k_ids.contains(&v.id))
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        if !forwarded_perf_ids.is_empty() {
+            return false;
+        }
+    }
+    true
+}
+
+/// Collects `Option::None` tag-0 SSA IDs in `effc_fn` (`const_int(0)` or `construct_adt(const_0)`).
+///
+/// # Arguments
+/// * `effc_fn` - Effect-clause [`FunctionSpec`].
+/// * `int_consts` - `!hloml.int` constant map.
+///
+/// # Returns
+/// Set of SSA IDs representing `None`.
+fn collect_effc_none_ids(effc_fn: &FunctionSpec, int_consts: &BTreeMap<u32, i64>) -> BTreeSet<u32> {
+    let mut none_ids: BTreeSet<u32> = int_consts
+        .iter()
+        .filter_map(|(&cid, &val)| (val == 0).then_some(cid))
+        .collect();
+    for blk in &effc_fn.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                ..
+            } = op
+                && op_name == "hloml.construct_adt"
+                && operands.len() == 1
+                && int_consts.get(&hloml_op_at(operands, 0).id) == Some(&0)
+            {
+                none_ids.insert(hloml_op_at(results, 0).id);
+            }
+        }
+    }
+    none_ids
+}
+
+/// Checks whether `op` is a valid tail-wrapping op (`box_val`/`unbox_val` or `Some(tail)` ADT).
+///
+/// # Arguments
+/// * `op_name` - Generic operation name.
+/// * `operands` - Operation operands.
+/// * `tail_id` - Expected tail SSA ID.
+/// * `ret_types` - Return types of `effc_fn` (`Option` encoding when `[!hloml.adt]`).
+/// * `int_consts` - `!hloml.int` constant map.
+///
+/// # Returns
+/// `true` if `op` wraps `tail_id` without side effects.
+fn is_effc_tail_wrapper_op(
+    op_name: &str,
+    operands: &[SsaVal],
+    tail_id: u32,
+    ret_types: &[MlirType],
+    int_consts: &BTreeMap<u32, i64>,
+) -> bool {
+    ((op_name == "hloml.box_val" || op_name == "hloml.unbox_val")
+        && hloml_op_at(operands, 0).id == tail_id)
+        || (ret_types == [MlirType::Hloml(HlomlType::Adt)]
+            && op_name == "hloml.construct_adt"
+            && operands.len() == 2
+            && int_consts.get(&hloml_op_at(operands, 0).id) == Some(&1)
+            && hloml_op_at(operands, 1).id == tail_id)
+}
+
+/// Verifies every DAG path from block `0` to `FuncReturn` in `effc_fn` is one-shot tail-resumptive.
+///
+/// # Arguments
+/// * `effc_fn` - Acyclic, reachability-pruned `effc_fn`.
+/// * `int_consts` - Pre-scanned `!hloml.int` constant map for `effc_fn`.
+///
+/// # Returns
+/// `true` if every matched path ends in tail `continue_deep`, `discontinue_deep`, or `raise`,
+/// and any unmatched path returns `Option::None`.
+fn verify_effc_tail_paths(effc_fn: &FunctionSpec, int_consts: &BTreeMap<u32, i64>) -> bool {
+    let returns_adt = effc_fn.ret_types == [MlirType::Hloml(HlomlType::Adt)];
+    let none_ids = collect_effc_none_ids(effc_fn, int_consts);
+    let mut saw_action = false;
+    let mut worklist: Vec<(usize, EffcPathState)> = vec![(0, EffcPathState::NoneYet)];
+
+    while let Some((b_idx, mut state)) = worklist.pop() {
+        let blk_ops: &[OpKind] = effc_fn.blocks.get(b_idx).map_or(&[], |b| b.ops.as_slice());
+        for op in blk_ops {
+            match state {
+                EffcPathState::NoneYet => match op {
+                    OpKind::Generic {
+                        op_name, results, ..
+                    } => {
+                        if op_name == "hloml.continue_deep" {
+                            saw_action = true;
+                            state = EffcPathState::TailResumed(hloml_op_at(results, 0).id);
+                        } else if op_name == "hloml.discontinue_deep" || op_name == "hloml.raise" {
+                            saw_action = true;
+                            state = EffcPathState::Aborted;
+                        }
+                    }
+                    OpKind::FuncCall { .. } => {}
+                    OpKind::CfBr { dest, .. } => {
+                        worklist.push((block_idx_usize(*dest), EffcPathState::NoneYet));
+                    }
+                    OpKind::CfCondBr {
+                        true_dest,
+                        false_dest,
+                        ..
+                    } => {
+                        worklist.push((block_idx_usize(*true_dest), EffcPathState::NoneYet));
+                        worklist.push((block_idx_usize(*false_dest), EffcPathState::NoneYet));
+                    }
+                    OpKind::FuncReturn { operands } => {
+                        if !returns_adt || !none_ids.contains(&hloml_op_at(operands, 0).id) {
+                            return false;
+                        }
+                    }
+                },
+                EffcPathState::TailResumed(tail_id) => match op {
+                    OpKind::Generic {
+                        op_name,
+                        operands,
+                        results,
+                        ..
+                    } => {
+                        if is_effc_tail_wrapper_op(
+                            op_name,
+                            operands,
+                            tail_id,
+                            &effc_fn.ret_types,
+                            int_consts,
+                        ) {
+                            state = EffcPathState::TailResumed(hloml_op_at(results, 0).id);
+                        } else if op_name != "arith.constant" && op_name != "hloml.const_int" {
+                            return false;
+                        }
+                    }
+                    OpKind::CfBr { dest, args } => {
+                        let d_idx = block_idx_usize(*dest);
+                        let dst_args: &[SsaVal] =
+                            effc_fn.blocks.get(d_idx).map_or(&[], |b| b.args.as_slice());
+                        if args.len() != 1 || hloml_op_at(args, 0).id != tail_id {
+                            return false;
+                        }
+                        worklist.push((
+                            d_idx,
+                            EffcPathState::TailResumed(hloml_op_at(dst_args, 0).id),
+                        ));
+                    }
+                    OpKind::FuncReturn { operands } => {
+                        if hloml_op_at(operands, 0).id != tail_id {
+                            return false;
+                        }
+                    }
+                    OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } => return false,
+                },
+                EffcPathState::Aborted => match op {
+                    OpKind::Generic { op_name, .. } => {
+                        if op_name == "hloml.continue_deep" || op_name == "hloml.discontinue_deep" {
+                            return false;
+                        }
+                    }
+                    OpKind::CfBr { dest, .. } => {
+                        worklist.push((block_idx_usize(*dest), EffcPathState::Aborted));
+                    }
+                    OpKind::FuncReturn { .. } => {}
+                    OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } => return false,
+                },
+            }
+        }
+    }
+    saw_action
+}
+
+/// Classifies a deep effect handler `(body_fn, effc_fn)` into an [`EffectFusionKind`].
+///
+/// Returns:
+/// - [`EffectFusionKind::EffectFreeBody`] when `body_fn` (after inlining small local helpers)
+///   contains zero `hloml.perform` ops and zero effectful calls;
+/// - [`EffectFusionKind::OneShotTailResumptive`] when `effc_fn` is an acyclic single- or
+///   multi-block handler whose continuation `k` never escapes and every matched arm terminates
+///   in tail-resumptive `hloml.continue_deep` or aborting `discontinue_deep`/`raise`;
+/// - [`EffectFusionKind::GeneralFiber`] otherwise.
+///
+/// # Arguments
+/// * `body_fn` - Handler body [`FunctionSpec`].
+/// * `effc_fn` - Effect dispatcher [`FunctionSpec`].
+/// * `module_fns` - Symbol table of defined functions in the module.
+///
+/// # Returns
+/// Validated [`EffectFusionKind`] classification.
+#[must_use]
+pub fn classify_effect_handler_region(
+    body_fn: &FunctionSpec,
+    effc_fn: &FunctionSpec,
+    module_fns: &BTreeMap<String, FunctionSpec>,
+) -> EffectFusionKind {
+    if body_fn.blocks.is_empty() || body_fn.ret_types.len() != 1 {
+        return EffectFusionKind::GeneralFiber;
+    }
+    let expanded_body = inline_helpers_for_effect_body(body_fn, module_fns);
+    let mut has_perform = false;
+    for blk in &expanded_body.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic { op_name, .. } => {
+                    if op_name == "hloml.perform" {
+                        has_perform = true;
+                    } else if is_opaque_effect_op(op_name) {
+                        return EffectFusionKind::GeneralFiber;
+                    }
+                }
+                OpKind::FuncCall { callee, .. } => {
+                    if !is_effect_free_callee(callee, module_fns) {
+                        return EffectFusionKind::GeneralFiber;
+                    }
                 }
                 OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
             }
         }
     }
-    resumed_val
+    if !has_perform {
+        return EffectFusionKind::EffectFreeBody;
+    }
+
+    if effc_fn.blocks.is_empty() || effc_fn.ret_types.len() != 1 {
+        return EffectFusionKind::GeneralFiber;
+    }
+    let mut effc_clean = effc_fn.clone();
+    remove_unreachable_blocks(&mut effc_clean);
+    if !collect_backedge_block_edges(&effc_clean).is_empty() {
+        return EffectFusionKind::GeneralFiber;
+    }
+
+    let mutated = collect_mutated_ssa_ids(&effc_clean);
+    let (_, int_consts, _, _) = prescan_immutable_fn_defs(&effc_clean, &mutated);
+    let Some(layout) = extract_effc_param_layout(&effc_clean, &int_consts) else {
+        return EffectFusionKind::GeneralFiber;
+    };
+    let (eff_ids, k_ids) = match &layout {
+        EffcParamLayout::Direct { eff_id, k_id, .. } => {
+            (BTreeSet::from([*eff_id]), BTreeSet::from([*k_id]))
+        }
+        EffcParamLayout::TuplePair { eff_ids, k_ids, .. } => (eff_ids.clone(), k_ids.clone()),
+    };
+
+    if !verify_effc_k_and_performs(&effc_clean, &eff_ids, &k_ids)
+        || !verify_effc_tail_paths(&effc_clean, &int_consts)
+    {
+        return EffectFusionKind::GeneralFiber;
+    }
+    EffectFusionKind::OneShotTailResumptive
 }
 
-/// Runs `hloml-fuse-local-effects`: fuses non-escaping linear state/reader `hloml.match_with_deep` +
-/// `hloml.perform` + `hloml.continue_deep` handlers inline within the caller region without allocating fibers.
+/// Validated handler closures and call-site operands for a fusible `hloml.match_with_deep`.
+struct ResolvedHandlerSite<'a> {
+    /// `(blk_idx, op_idx)` of `hloml.match_with_deep` in the caller.
+    site: (usize, usize),
+    /// Initial argument [`SsaVal`] passed to `body_fn`.
+    init_arg: SsaVal,
+    /// Destination result [`SsaVal`] of `hloml.match_with_deep`.
+    match_res: SsaVal,
+    /// Helper-expanded body [`FunctionSpec`] and its captured environment operands.
+    body: (FunctionSpec, Vec<SsaVal>),
+    /// Return-clause [`FunctionSpec`] and its captured environment operands.
+    retc: (&'a FunctionSpec, Vec<SsaVal>),
+    /// Optional exception-clause [`FunctionSpec`] and its captured environment operands.
+    exnc: Option<(&'a FunctionSpec, Vec<SsaVal>)>,
+}
+
+/// Builds a 1-parameter `retc` or `exnc` trampoline [`BlockSpec`] jumping to `after_match_id`.
+///
+/// # Arguments
+/// * `clause` - `(clause_fn, clause_caps)` pair.
+/// * `param_ty` - Incoming block argument [`MlirType`].
+/// * `after_match` - `(after_match_id, match_res_ty)` target.
+/// * `next_ssa` - Mutable caller SSA counter.
+///
+/// # Returns
+/// Constructed [`BlockSpec`].
+fn build_clause_trampoline_block(
+    clause: (&FunctionSpec, &[SsaVal]),
+    param_ty: MlirType,
+    after_match: (BlockId, MlirType),
+    next_ssa: &mut u32,
+) -> BlockSpec {
+    let (clause_fn, clause_caps) = clause;
+    let (after_id, match_ty) = after_match;
+    let param = SsaVal {
+        id: *next_ssa,
+        ty: param_ty,
+    };
+    *next_ssa = next_ssa.saturating_add(1);
+    let mut ops = Vec::new();
+    let ans = emit_inlined_retc_call(clause_fn, clause_caps, param, match_ty, next_ssa, &mut ops);
+    ops.push(OpKind::CfBr {
+        dest: after_id,
+        args: vec![ans],
+    });
+    BlockSpec {
+        args: vec![param],
+        ops,
+    }
+}
+
+/// Clones a single basic block of `expanded_body` into the caller handler region.
+///
+/// # Arguments
+/// * `b_blk` - Source body [`BlockSpec`].
+/// * `ssa_map` - SSA remapping table.
+/// * `blk_remap` - Block ID remapping table.
+/// * `retc_target` - `(retc_blk_id, body_ret_ty)` normal-return jump target.
+/// * `exnc_info` - Optional `(exnc_blk_id, exnc_param_ty)` `hloml.raise` jump target.
+/// * `next_ssa` - Mutable caller SSA counter.
+///
+/// # Returns
+/// Cloned [`BlockSpec`].
+fn clone_single_handler_body_block(
+    b_blk: &BlockSpec,
+    ssa_map: &BTreeMap<u32, SsaVal>,
+    blk_remap: &BTreeMap<u32, BlockId>,
+    retc_target: (BlockId, MlirType),
+    exnc_info: Option<(BlockId, MlirType)>,
+    next_ssa: &mut u32,
+) -> BlockSpec {
+    let (retc_blk_id, body_ret_ty) = retc_target;
+    let mapped_args: Vec<SsaVal> = b_blk
+        .args
+        .iter()
+        .map(|a| ssa_map.get(&a.id).copied().unwrap_or(*a))
+        .collect();
+    let mut mapped_ops = Vec::with_capacity(b_blk.ops.len());
+    for b_op in &b_blk.ops {
+        if let Some((exn_id, exn_pty)) = exnc_info
+            && let OpKind::Generic {
+                op_name, operands, ..
+            } = b_op
+            && op_name == "hloml.raise"
+        {
+            let raw_exn = hloml_op_at(operands, 0);
+            let raised = ssa_map.get(&raw_exn.id).copied().unwrap_or(raw_exn);
+            let coerced = coerce_hloml_val(raised, exn_pty, next_ssa, &mut mapped_ops);
+            mapped_ops.push(OpKind::CfBr {
+                dest: exn_id,
+                args: vec![coerced],
+            });
+            break;
+        }
+        match clone_mapped_non_return_op(b_op, ssa_map, blk_remap) {
+            Ok(cloned_op) => mapped_ops.push(cloned_op),
+            Err(operands) => {
+                let raw_ret = hloml_op_at(operands, 0);
+                let mapped_ret = ssa_map.get(&raw_ret.id).copied().unwrap_or(raw_ret);
+                let rv = coerce_hloml_val(mapped_ret, body_ret_ty, next_ssa, &mut mapped_ops);
+                mapped_ops.push(OpKind::CfBr {
+                    dest: retc_blk_id,
+                    args: vec![rv],
+                });
+            }
+        }
+    }
+    BlockSpec {
+        args: mapped_args,
+        ops: mapped_ops,
+    }
+}
+
+/// Clones `expanded_body` into `caller`, wiring `FuncReturn` to `retc` (and `hloml.raise` to `exnc`).
+///
+/// # Arguments
+/// * `caller` - Mutable caller [`FunctionSpec`].
+/// * `resolved` - [`ResolvedHandlerSite`] metadata.
+/// * `wire_exnc` - Optional exception block wiring request (`Some((exnc_fn, exnc_caps))` when needed).
+///
+/// # Returns
+/// Tuple `(body_block_indices, optional_exnc_block_and_param_ty, after_match_block_id)`.
+fn splice_handler_body_into_caller(
+    caller: &mut FunctionSpec,
+    resolved: &ResolvedHandlerSite<'_>,
+    wire_exnc: Option<(&FunctionSpec, &[SsaVal])>,
+) -> (BTreeSet<usize>, Option<(BlockId, MlirType)>, BlockId) {
+    let (blk_idx, _) = resolved.site;
+    let (expanded_body, body_caps) = &resolved.body;
+    let (retc_fn, retc_caps) = &resolved.retc;
+    let (mut pre_ops, post_ops) = split_block_ops_around_index(caller, resolved.site);
+
+    let mut next_ssa = caller.num_ssa_vals;
+    let ssa_map = preallocate_cloned_ssa_map(expanded_body, &mut next_ssa);
+    let base_blk = u32::try_from(caller.blocks.len()).unwrap_or(u32::MAX);
+    let body_cnt = u32::try_from(expanded_body.blocks.len()).unwrap_or(0);
+    let retc_blk_id = BlockId::new(base_blk.saturating_add(body_cnt));
+    let exnc_blk_id = BlockId::new(base_blk.saturating_add(body_cnt).saturating_add(1));
+    let after_match_id = BlockId::new(
+        base_blk
+            .saturating_add(body_cnt)
+            .saturating_add(1)
+            .saturating_add(u32::from(wire_exnc.is_some())),
+    );
+
+    let mut blk_remap = BTreeMap::new();
+    let mut body_indices = BTreeSet::new();
+    for i in 0..body_cnt {
+        let abs = base_blk.saturating_add(i);
+        blk_remap.insert(i, BlockId::new(abs));
+        body_indices.insert(usize::try_from(abs).unwrap_or(usize::MAX));
+    }
+
+    let mut entry_vals: Vec<SsaVal> = body_caps
+        .iter()
+        .zip(expanded_body.arg_types.iter())
+        .map(|(&cap_v, &pty)| coerce_hloml_val(cap_v, pty, &mut next_ssa, &mut pre_ops))
+        .collect();
+    let init_pty = expanded_body
+        .arg_types
+        .get(body_caps.len())
+        .copied()
+        .unwrap_or(MlirType::Hloml(HlomlType::Val));
+    entry_vals.push(coerce_hloml_val(
+        resolved.init_arg,
+        init_pty,
+        &mut next_ssa,
+        &mut pre_ops,
+    ));
+    pre_ops.push(OpKind::CfBr {
+        dest: BlockId::new(base_blk),
+        args: entry_vals,
+    });
+    let _ = caller.blocks.get_mut(blk_idx).map(|hb| hb.ops = pre_ops);
+
+    let exnc_info = wire_exnc.map(|(exnc_fn, exnc_caps)| {
+        let pty = exnc_fn
+            .arg_types
+            .get(exnc_caps.len())
+            .copied()
+            .unwrap_or(MlirType::Hloml(HlomlType::Val));
+        (exnc_blk_id, pty)
+    });
+    let body_ret_ty = expanded_body
+        .ret_types
+        .first()
+        .copied()
+        .unwrap_or(MlirType::Hloml(HlomlType::Val));
+
+    let mut new_blocks: Vec<BlockSpec> = expanded_body
+        .blocks
+        .iter()
+        .map(|b_blk| {
+            clone_single_handler_body_block(
+                b_blk,
+                &ssa_map,
+                &blk_remap,
+                (retc_blk_id, body_ret_ty),
+                exnc_info,
+                &mut next_ssa,
+            )
+        })
+        .collect();
+
+    new_blocks.push(build_clause_trampoline_block(
+        (retc_fn, retc_caps),
+        body_ret_ty,
+        (after_match_id, resolved.match_res.ty),
+        &mut next_ssa,
+    ));
+    if let Some(((exnc_fn, exnc_caps), (_, exn_pty))) = wire_exnc.zip(exnc_info) {
+        new_blocks.push(build_clause_trampoline_block(
+            (exnc_fn, exnc_caps),
+            exn_pty,
+            (after_match_id, resolved.match_res.ty),
+            &mut next_ssa,
+        ));
+    }
+    new_blocks.push(BlockSpec {
+        args: vec![resolved.match_res],
+        ops: post_ops,
+    });
+    caller.blocks.append(&mut new_blocks);
+    caller.num_ssa_vals = next_ssa;
+    (body_indices, exnc_info, after_match_id)
+}
+
+/// Elides an [`EffectFusionKind::EffectFreeBody`] `hloml.match_with_deep` without fiber allocation.
+///
+/// Inlines `body_fn` directly into `caller`, forwarding normal returns to `retc` and wiring `exnc`
+/// only when `body_fn` contains `hloml.raise`.
+///
+/// # Arguments
+/// * `caller` - Mutable caller [`FunctionSpec`].
+/// * `resolved` - Validated [`ResolvedHandlerSite`].
+///
+/// # Returns
+/// `true` if the handler was elided, or `false` if `body_fn` contains `hloml.raise` with an unresolvable `exnc`.
+fn elide_effect_free_handler(
+    caller: &mut FunctionSpec,
+    resolved: &ResolvedHandlerSite<'_>,
+) -> bool {
+    let body_has_raise = fn_contains_generic_op(&resolved.body.0, "hloml.raise");
+    let wire_exnc = if body_has_raise {
+        let Some((exnc_fn, exnc_caps)) = &resolved.exnc else {
+            return false;
+        };
+        Some((*exnc_fn, exnc_caps.as_slice()))
+    } else {
+        None
+    };
+    let _ = splice_handler_body_into_caller(caller, resolved, wire_exnc);
+    collapse_trivial_jump_chains(caller);
+    true
+}
+
+/// Jump targets for cloning an `effc_fn` tag-dispatch DAG at a single `hloml.perform` site.
+struct EffcCloneTargets {
+    /// Performed `!hloml.effect` [`SsaVal`] in caller SSA space.
+    eff_val: SsaVal,
+    /// Expected result [`MlirType`] of the split `hloml.perform`.
+    perf_res_ty: MlirType,
+    /// `^resume(%resumed_val)` continuation block ID.
+    resume_id: BlockId,
+    /// Optional `(exnc_blk_id, exnc_param_ty)` for `hloml.discontinue_deep`.
+    exnc_target: Option<(BlockId, MlirType)>,
+    /// `(after_match_id, match_res_ty)` for `hloml.raise` inside `effc_fn`.
+    after_match: (BlockId, MlirType),
+}
+
+/// Outcome of cloning a single operation inside an `effc_fn` basic block.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EffcOpCloneStep {
+    /// Continue cloning subsequent operations in the block.
+    ContinueBlock,
+    /// Terminal jump emitted (`continue_deep`, `discontinue_deep`, or `raise`); stop cloning block.
+    TerminateBlock,
+}
+
+/// Clones one [`OpKind`] inside `effc_clean`, rewriting `continue_deep`/`discontinue_deep`/`raise`/`None` returns.
+///
+/// # Arguments
+/// * `e_op` - Source [`OpKind`] in `effc_clean`.
+/// * `layout` - [`EffcParamLayout`] of `effc_clean`.
+/// * `targets` - [`EffcCloneTargets`] jump targets.
+/// * `ssa_map` - SSA remapping table.
+/// * `blk_remap` - Block ID remapping table.
+/// * `next_ssa` - Mutable caller SSA counter.
+/// * `ops` - Output operation buffer of the cloned block.
+///
+/// # Returns
+/// [`EffcOpCloneStep`] indicating whether subsequent ops in this block should be skipped.
+fn clone_single_effc_op(
+    e_op: &OpKind,
+    layout: &EffcParamLayout,
+    targets: &EffcCloneTargets,
+    ssa_map: &BTreeMap<u32, SsaVal>,
+    blk_remap: &BTreeMap<u32, BlockId>,
+    next_ssa: &mut u32,
+    ops: &mut Vec<OpKind>,
+) -> EffcOpCloneStep {
+    let mv = |v: SsaVal| ssa_map.get(&v.id).copied().unwrap_or(v);
+    match e_op {
+        OpKind::Generic {
+            op_name,
+            operands,
+            attrs,
+            ..
+        } => {
+            if let EffcParamLayout::TuplePair { pair_id, .. } = layout
+                && op_name == "hloml.project_field"
+                && hloml_op_at(operands, 0).id == *pair_id
+            {
+                return EffcOpCloneStep::ContinueBlock;
+            }
+            if op_name == "hloml.continue_deep" {
+                let resumed = coerce_hloml_val(
+                    mv(hloml_op_at(operands, 1)),
+                    targets.perf_res_ty,
+                    next_ssa,
+                    ops,
+                );
+                ops.push(OpKind::CfBr {
+                    dest: targets.resume_id,
+                    args: vec![resumed],
+                });
+                return EffcOpCloneStep::TerminateBlock;
+            }
+            if let Some((exn_id, exn_pty)) = targets.exnc_target
+                && op_name == "hloml.discontinue_deep"
+            {
+                let coerced_exn =
+                    coerce_hloml_val(mv(hloml_op_at(operands, 1)), exn_pty, next_ssa, ops);
+                ops.push(OpKind::CfBr {
+                    dest: exn_id,
+                    args: vec![coerced_exn],
+                });
+                return EffcOpCloneStep::TerminateBlock;
+            }
+            if op_name == "hloml.raise" {
+                let (after_id, match_ty) = targets.after_match;
+                let r_out = SsaVal {
+                    id: *next_ssa,
+                    ty: match_ty,
+                };
+                *next_ssa = next_ssa.saturating_add(1);
+                ops.push(OpKind::Generic {
+                    op_name: String::from("hloml.raise"),
+                    operands: vec![mv(hloml_op_at(operands, 0))],
+                    results: vec![r_out],
+                    attrs: attrs.clone(),
+                });
+                ops.push(OpKind::CfBr {
+                    dest: after_id,
+                    args: vec![r_out],
+                });
+                return EffcOpCloneStep::TerminateBlock;
+            }
+            ops.extend(clone_mapped_non_return_op(e_op, ssa_map, blk_remap).ok());
+            EffcOpCloneStep::ContinueBlock
+        }
+        OpKind::FuncReturn { .. } => {
+            let coerced_eff = coerce_hloml_val(
+                targets.eff_val,
+                MlirType::Hloml(HlomlType::Effect),
+                next_ssa,
+                ops,
+            );
+            let fwd = SsaVal {
+                id: *next_ssa,
+                ty: targets.perf_res_ty,
+            };
+            *next_ssa = next_ssa.saturating_add(1);
+            ops.push(OpKind::Generic {
+                op_name: String::from("hloml.perform"),
+                operands: vec![coerced_eff],
+                results: vec![fwd],
+                attrs: Vec::new(),
+            });
+            ops.push(OpKind::CfBr {
+                dest: targets.resume_id,
+                args: vec![fwd],
+            });
+            EffcOpCloneStep::TerminateBlock
+        }
+        OpKind::FuncCall { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {
+            ops.extend(clone_mapped_non_return_op(e_op, ssa_map, blk_remap).ok());
+            EffcOpCloneStep::ContinueBlock
+        }
+    }
+}
+
+/// Clones `effc_clean` for a single `hloml.perform` site, rewriting `continue_deep` into direct `cf.br ^resume`.
+///
+/// # Arguments
+/// * `effc_clean` - Reachability-pruned `effc` [`FunctionSpec`].
+/// * `layout` - Validated [`EffcParamLayout`] of `effc_clean`.
+/// * `effc_caps` - Captured environment values of `effc_clean`.
+/// * `targets` - [`EffcCloneTargets`] block IDs and types.
+/// * `base_effc_blk` - Starting `BlockId` slot where cloned `effc` blocks will be appended.
+/// * `next_ssa` - Mutable caller SSA counter.
+/// * `pre_ops` - Pre-perform caller block operations receiving entry argument coercions + `cf.br`.
+///
+/// # Returns
+/// Cloned `effc` [`BlockSpec`]s ready to append onto `caller.blocks`.
+fn clone_effc_blocks_for_perform(
+    effc_clean: &FunctionSpec,
+    layout: &EffcParamLayout,
+    effc_caps: &[SsaVal],
+    targets: &EffcCloneTargets,
+    base_effc_blk: u32,
+    next_ssa: &mut u32,
+    pre_ops: &mut Vec<OpKind>,
+) -> Vec<BlockSpec> {
+    let mut ssa_map = preallocate_cloned_ssa_map(effc_clean, next_ssa);
+    let effc_cnt = u32::try_from(effc_clean.blocks.len()).unwrap_or(0);
+    let blk_remap: BTreeMap<u32, BlockId> = (0..effc_cnt)
+        .map(|i| (i, BlockId::new(base_effc_blk.saturating_add(i))))
+        .collect();
+
+    let mut entry_br_args = Vec::new();
+    let mut entry_formal_args = Vec::new();
+    for entry_blk in effc_clean.blocks.iter().take(1) {
+        for (&cap_v, &param_v) in effc_caps.iter().zip(entry_blk.args.iter()) {
+            entry_br_args.push(coerce_hloml_val(cap_v, param_v.ty, next_ssa, pre_ops));
+            entry_formal_args.push(ssa_map.get(&param_v.id).copied().unwrap_or(param_v));
+        }
+        match layout {
+            EffcParamLayout::Direct { num_caps, .. } => {
+                let eff_param = hloml_op_at(&entry_blk.args, *num_caps);
+                entry_br_args.push(coerce_hloml_val(
+                    targets.eff_val,
+                    eff_param.ty,
+                    next_ssa,
+                    pre_ops,
+                ));
+                entry_formal_args.push(ssa_map.get(&eff_param.id).copied().unwrap_or(eff_param));
+            }
+            EffcParamLayout::TuplePair { eff_ids, .. } => {
+                let coerced_eff = coerce_hloml_val(
+                    targets.eff_val,
+                    MlirType::Hloml(HlomlType::Effect),
+                    next_ssa,
+                    pre_ops,
+                );
+                for &eid in eff_ids {
+                    ssa_map.insert(eid, coerced_eff);
+                }
+            }
+        }
+    }
+    pre_ops.push(OpKind::CfBr {
+        dest: BlockId::new(base_effc_blk),
+        args: entry_br_args,
+    });
+
+    let mut cloned = Vec::with_capacity(effc_clean.blocks.len());
+    for (idx, e_blk) in effc_clean.blocks.iter().enumerate() {
+        let blk_args = if idx == 0 {
+            entry_formal_args.clone()
+        } else {
+            e_blk
+                .args
+                .iter()
+                .map(|a| ssa_map.get(&a.id).copied().unwrap_or(*a))
+                .collect()
+        };
+        let mut ops = Vec::with_capacity(e_blk.ops.len());
+        for e_op in &e_blk.ops {
+            if clone_single_effc_op(
+                e_op, layout, targets, &ssa_map, &blk_remap, next_ssa, &mut ops,
+            ) == EffcOpCloneStep::TerminateBlock
+            {
+                break;
+            }
+        }
+        cloned.push(BlockSpec {
+            args: blk_args,
+            ops,
+        });
+    }
+    cloned
+}
+
+/// Rewrites an [`EffectFusionKind::OneShotTailResumptive`] handler by splitting every `hloml.perform`
+/// into direct jumps through cloned `effc_fn` tag-dispatch blocks and back to `^resume(%val)`.
+///
+/// # Arguments
+/// * `caller` - Mutable caller [`FunctionSpec`].
+/// * `resolved` - Validated [`ResolvedHandlerSite`].
+/// * `effc` - Validated `(effc_fn, effc_caps)` pair.
+///
+/// # Returns
+/// `true` if rewritten into direct handler jumps, or `false` if capture arity or `exnc` failed validation.
+fn rewrite_performs_to_direct_handler_jumps(
+    caller: &mut FunctionSpec,
+    resolved: &ResolvedHandlerSite<'_>,
+    effc: (&FunctionSpec, &[SsaVal]),
+) -> bool {
+    let (effc_fn, effc_caps) = effc;
+    let mut effc_clean = effc_fn.clone();
+    remove_unreachable_blocks(&mut effc_clean);
+    let mutated = collect_mutated_ssa_ids(&effc_clean);
+    let (_, int_consts, _, _) = prescan_immutable_fn_defs(&effc_clean, &mutated);
+    let fallback_layout = EffcParamLayout::Direct {
+        num_caps: usize::MAX,
+        eff_id: 0,
+        k_id: 0,
+    };
+    let layout = extract_effc_param_layout(&effc_clean, &int_consts).unwrap_or(fallback_layout);
+    if layout.num_caps() != effc_caps.len() {
+        return false;
+    }
+
+    let needs_exnc = fn_contains_generic_op(&resolved.body.0, "hloml.raise")
+        || fn_contains_generic_op(&effc_clean, "hloml.discontinue_deep");
+    let wire_exnc = if needs_exnc {
+        let Some((exnc_fn, exnc_caps)) = &resolved.exnc else {
+            return false;
+        };
+        Some((*exnc_fn, exnc_caps.as_slice()))
+    } else {
+        None
+    };
+
+    let (mut body_indices, exnc_target, after_match_id) =
+        splice_handler_body_into_caller(caller, resolved, wire_exnc);
+    let mut next_ssa = caller.num_ssa_vals;
+
+    loop {
+        let mut perf_site: Option<(usize, usize, SsaVal, SsaVal)> = None;
+        for &b_idx in &body_indices {
+            let blk_ops: &[OpKind] = caller.blocks.get(b_idx).map_or(&[], |b| b.ops.as_slice());
+            for (o_idx, op) in blk_ops.iter().enumerate() {
+                if let OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    ..
+                } = op
+                    && op_name == "hloml.perform"
+                {
+                    perf_site = Some((
+                        b_idx,
+                        o_idx,
+                        hloml_op_at(operands, 0),
+                        hloml_op_at(results, 0),
+                    ));
+                    break;
+                }
+            }
+            if perf_site.is_some() {
+                break;
+            }
+        }
+
+        let Some((b_idx, o_idx, eff_val, perf_res)) = perf_site else {
+            break;
+        };
+
+        let (mut pre_ops, post_ops) = split_block_ops_around_index(caller, (b_idx, o_idx));
+        let resume_idx = caller.blocks.len();
+        let resume_id = BlockId::new(u32::try_from(resume_idx).unwrap_or(u32::MAX));
+        let base_effc_blk = u32::try_from(resume_idx.saturating_add(1)).unwrap_or(u32::MAX);
+        let targets = EffcCloneTargets {
+            eff_val,
+            perf_res_ty: perf_res.ty,
+            resume_id,
+            exnc_target,
+            after_match: (after_match_id, resolved.match_res.ty),
+        };
+        let mut effc_blocks = clone_effc_blocks_for_perform(
+            &effc_clean,
+            &layout,
+            effc_caps,
+            &targets,
+            base_effc_blk,
+            &mut next_ssa,
+            &mut pre_ops,
+        );
+        let _ = caller.blocks.get_mut(b_idx).map(|blk| blk.ops = pre_ops);
+        caller.blocks.push(BlockSpec {
+            args: vec![perf_res],
+            ops: post_ops,
+        });
+        body_indices.insert(resume_idx);
+        caller.blocks.append(&mut effc_blocks);
+    }
+
+    caller.num_ssa_vals = next_ssa;
+    collapse_trivial_jump_chains(caller);
+    true
+}
+
+/// Collects local `hloml.make_closure` definitions (`closure_ssa_id -> (callee_sym, captures)`) in `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+///
+/// # Returns
+/// Closure symbol and capture map across all basic blocks of `fn_spec`.
+fn collect_local_closure_defs(fn_spec: &FunctionSpec) -> BTreeMap<u32, (String, Vec<SsaVal>)> {
+    let mut closures = BTreeMap::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = op
+                && op_name == "hloml.make_closure"
+                && let Some(MlirAttr::SymRef(sym)) = find_attr(attrs, "callee")
+            {
+                closures.insert(hloml_op_at(results, 0).id, (sym.clone(), operands.clone()));
+            }
+        }
+    }
+    closures
+}
+
+/// Placeholder empty [`FunctionSpec`] passed when `effc` closure is external/dynamic during classification.
+///
+/// # Returns
+/// Empty private [`FunctionSpec`] with zero blocks.
+const fn empty_placeholder_fn() -> FunctionSpec {
+    FunctionSpec {
+        sym_name: String::new(),
+        visibility: SymbolVisibility::Private,
+        arg_types: Vec::new(),
+        ret_types: Vec::new(),
+        blocks: Vec::new(),
+        num_ssa_vals: 0,
+    }
+}
+
+/// Attempts to fuse a single `hloml.match_with_deep` site inside `caller`.
+///
+/// # Arguments
+/// * `caller` - Mutable caller [`FunctionSpec`].
+/// * `site` - `(blk_idx, op_idx)` of `hloml.match_with_deep`.
+/// * `operands` - Match operands `[body_cl, init_arg, retc_cl, exnc_cl, effc_cl]`.
+/// * `match_res` - Destination [`SsaVal`] of `hloml.match_with_deep`.
+/// * `closures` - Local `hloml.make_closure` table for `caller`.
+/// * `fn_map` - Defined module [`FunctionSpec`] table.
+/// * `placeholder_effc` - Empty fallback [`FunctionSpec`] when `effc` is external/dynamic.
+///
+/// # Returns
+/// `true` if the `hloml.match_with_deep` site was elided or rewritten into direct local jumps.
+fn try_fuse_single_match_site(
+    caller: &mut FunctionSpec,
+    site: (usize, usize),
+    operands: &[SsaVal],
+    match_res: SsaVal,
+    closures: &BTreeMap<u32, (String, Vec<SsaVal>)>,
+    fn_map: &BTreeMap<String, FunctionSpec>,
+    placeholder_effc: &FunctionSpec,
+) -> bool {
+    let body_cl = hloml_op_at(operands, 0);
+    let init_arg = hloml_op_at(operands, 1);
+    let retc_cl = hloml_op_at(operands, 2);
+    let exnc_cl = hloml_op_at(operands, 3);
+    let effc_cl = hloml_op_at(operands, 4);
+
+    let (Some((body_sym, body_caps)), Some((retc_sym, retc_caps))) =
+        (closures.get(&body_cl.id), closures.get(&retc_cl.id))
+    else {
+        return false;
+    };
+    let (Some(body_fn), Some(retc_fn)) = (fn_map.get(body_sym), fn_map.get(retc_sym)) else {
+        return false;
+    };
+    if body_fn.arg_types.len() != body_caps.len().saturating_add(1)
+        || retc_fn.arg_types.len() != retc_caps.len().saturating_add(1)
+        || retc_fn.ret_types.len() != 1
+    {
+        return false;
+    }
+
+    let exnc_resolved = closures.get(&exnc_cl.id).and_then(|(xsym, xcaps)| {
+        let xfn = fn_map.get(xsym)?;
+        (xfn.arg_types.len() == xcaps.len().saturating_add(1) && xfn.ret_types.len() == 1)
+            .then_some((xfn, xcaps.clone()))
+    });
+    let effc_resolved = closures
+        .get(&effc_cl.id)
+        .and_then(|(esym, ecaps)| fn_map.get(esym).map(|efn| (efn, ecaps)));
+    let effc_ref = effc_resolved.map_or(placeholder_effc, |(efn, _)| efn);
+    let kind = classify_effect_handler_region(body_fn, effc_ref, fn_map);
+    let expanded = inline_helpers_for_effect_body(body_fn, fn_map);
+    let site_info = ResolvedHandlerSite {
+        site,
+        init_arg,
+        match_res,
+        body: (expanded, body_caps.clone()),
+        retc: (retc_fn, retc_caps.clone()),
+        exnc: exnc_resolved,
+    };
+    match kind {
+        EffectFusionKind::EffectFreeBody => elide_effect_free_handler(caller, &site_info),
+        EffectFusionKind::OneShotTailResumptive => effc_resolved.is_some_and(|(efn, ecaps)| {
+            rewrite_performs_to_direct_handler_jumps(caller, &site_info, (efn, ecaps.as_slice()))
+        }),
+        EffectFusionKind::GeneralFiber => false,
+    }
+}
+
+/// Runs `hloml-fuse-local-effects` across `module` without allocating fibers where provably safe.
+///
+/// Elides [`EffectFusionKind::EffectFreeBody`] handlers and rewrites single- and multi-block
+/// [`EffectFusionKind::OneShotTailResumptive`] handlers into direct local CFG jumps.
 ///
 /// # Arguments
 /// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
@@ -2096,213 +5122,80 @@ fn inline_linear_effc_resume(
 #[must_use]
 pub fn fuse_local_effects(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut out = module.clone();
-    let fn_map: BTreeMap<String, FunctionSpec> = out
-        .functions
-        .iter()
-        .filter(|f| !f.blocks.is_empty())
-        .map(|f| (f.sym_name.clone(), f.clone()))
-        .collect();
+    let placeholder_effc = empty_placeholder_fn();
 
-    for f in &mut out.functions {
-        let mut closures: BTreeMap<u32, (String, Vec<SsaVal>)> = BTreeMap::new();
-        let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
-        let mut next_ssa = f.num_ssa_vals;
+    for _round in 0..2_u8 {
+        let fn_map: BTreeMap<String, FunctionSpec> = out
+            .functions
+            .iter()
+            .filter(|f| !f.blocks.is_empty())
+            .map(|f| (f.sym_name.clone(), f.clone()))
+            .collect();
 
-        for blk in &mut f.blocks {
-            let old_ops: Vec<OpKind> = std::mem::take(&mut blk.ops);
-            let mut new_ops = Vec::with_capacity(old_ops.len());
-
-            for mut op in old_ops {
-                rewrite_op_operands(&mut op, &subst);
-                if let OpKind::Generic {
-                    op_name,
-                    operands,
-                    results,
-                    attrs,
-                } = &op
-                {
-                    if op_name == "hloml.make_closure"
-                        && let Some(MlirAttr::SymRef(sym)) = find_attr(attrs, "callee")
-                    {
-                        let res = hloml_op_at(results, 0);
-                        closures.insert(res.id, (sym.clone(), operands.clone()));
-                    } else if op_name == "hloml.match_with_deep" {
-                        let body_cl = hloml_op_at(operands, 0);
-                        let init_arg = hloml_op_at(operands, 1);
-                        let retc_cl = hloml_op_at(operands, 2);
-                        let effc_cl = hloml_op_at(operands, 4);
-                        let match_res = hloml_op_at(results, 0);
-                        if let (Some((body_sym, body_caps)), Some((retc_sym, retc_caps))) =
-                            (closures.get(&body_cl.id), closures.get(&retc_cl.id))
-                            && let (Some(body_fn), Some(retc_fn)) =
-                                (fn_map.get(body_sym), fn_map.get(retc_sym))
-                            && retc_fn.arg_types.len() == retc_caps.len().saturating_add(1)
+        let mut changed_round = false;
+        for f in &mut out.functions {
+            if f.blocks.is_empty() {
+                continue;
+            }
+            let mut skipped_sites: BTreeSet<u32> = BTreeSet::new();
+            loop {
+                let closures = collect_local_closure_defs(f);
+                let mut candidate: Option<((usize, usize), Vec<SsaVal>, SsaVal)> = None;
+                for (b_idx, blk) in f.blocks.iter().enumerate() {
+                    for (o_idx, op) in blk.ops.iter().enumerate() {
+                        if let OpKind::Generic {
+                            op_name,
+                            operands,
+                            results,
+                            ..
+                        } = op
+                            && op_name == "hloml.match_with_deep"
                         {
-                            let linear_effc =
-                                closures.get(&effc_cl.id).and_then(|(esym, ecaps)| {
-                                    let efn = fn_map.get(esym)?;
-                                    is_linear_effc_handler(efn, ecaps.len()).then_some((efn, ecaps))
-                                });
-                            let bundle = EffectFusionBundle {
-                                body: (body_fn, body_caps),
-                                retc: (retc_fn, retc_caps),
-                                effc: linear_effc,
-                            };
-                            if let Some(fused_val) = inline_with_bundle(
-                                &bundle,
-                                init_arg,
-                                match_res.ty,
-                                &mut next_ssa,
-                                &mut new_ops,
-                            ) {
-                                subst.insert(match_res.id, fused_val);
-                                continue;
+                            let res = hloml_op_at(results, 0);
+                            if !skipped_sites.contains(&res.id) {
+                                candidate = Some(((b_idx, o_idx), operands.clone(), res));
+                                break;
                             }
                         }
                     }
+                    if candidate.is_some() {
+                        break;
+                    }
                 }
-                new_ops.push(op);
+
+                let Some((site, operands, match_res)) = candidate else {
+                    break;
+                };
+                if try_fuse_single_match_site(
+                    f,
+                    site,
+                    &operands,
+                    match_res,
+                    &closures,
+                    &fn_map,
+                    &placeholder_effc,
+                ) {
+                    changed_round = true;
+                    fold_pack_unpack_and_box_in_fn(f);
+                } else {
+                    skipped_sites.insert(match_res.id);
+                }
             }
-            blk.ops = new_ops;
+            eliminate_dead_pure_ops(f);
         }
-        f.num_ssa_vals = next_ssa;
-        eliminate_dead_pure_ops(f);
+        if !changed_round {
+            break;
+        }
     }
     out
 }
 
-/// Bundles handler specifications for [`inline_with_bundle`].
-struct EffectFusionBundle<'a> {
-    /// Body [`FunctionSpec`] and its captured environment operands.
-    body: (&'a FunctionSpec, &'a [SsaVal]),
-    /// Return-clause [`FunctionSpec`] and its captured environment operands.
-    retc: (&'a FunctionSpec, &'a [SsaVal]),
-    /// Optional linear effect-clause [`FunctionSpec`] and its captured environment operands.
-    effc: Option<(&'a FunctionSpec, &'a Vec<SsaVal>)>,
-}
-
-/// Executes single-block handler validation and linear effect fusion from an [`EffectFusionBundle`].
+/// Emits the return- or exception-clause call and result coercion for a fused `hloml.match_with_deep` site.
 ///
 /// # Arguments
-/// * `bundle` - [`EffectFusionBundle`] containing body, `retc`, and optional `effc`.
-/// * `init_arg` - Initial argument [`SsaVal`] passed to `body`.
-/// * `match_res_ty` - Expected result [`MlirType`] of `hloml.match_with_deep`.
-/// * `next_ssa` - Mutable SSA allocator.
-/// * `out_ops` - Output operation buffer.
-///
-/// # Returns
-/// Optional fused [`SsaVal`].
-fn inline_with_bundle(
-    bundle: &EffectFusionBundle<'_>,
-    init_arg: SsaVal,
-    match_res_ty: MlirType,
-    next_ssa: &mut u32,
-    out_ops: &mut Vec<OpKind>,
-) -> Option<SsaVal> {
-    let (body_fn, body_caps) = bundle.body;
-    let (retc_fn, retc_caps) = bundle.retc;
-    if body_fn.arg_types.len() != body_caps.len().saturating_add(1) || body_fn.ret_types.len() != 1
-    {
-        return None;
-    }
-    let mut trial_ssa = *next_ssa;
-    let mut map: BTreeMap<u32, SsaVal> = BTreeMap::new();
-    let mut trial_ops = Vec::new();
-    let mut b_val = init_arg;
-
-    for body_blk in body_fn.blocks.iter().take(1) {
-        for (cap_v, param_v) in body_caps.iter().zip(body_blk.args.iter()) {
-            let c = coerce_hloml_val(*cap_v, param_v.ty, &mut trial_ssa, &mut trial_ops);
-            map.insert(param_v.id, c);
-        }
-        let arg_param = hloml_op_at(&body_blk.args, body_caps.len());
-        let coerced_init = coerce_hloml_val(init_arg, arg_param.ty, &mut trial_ssa, &mut trial_ops);
-        map.insert(arg_param.id, coerced_init);
-
-        for op in &body_blk.ops {
-            match op {
-                OpKind::Generic {
-                    op_name,
-                    operands,
-                    results,
-                    attrs,
-                } => {
-                    if matches!(
-                        op_name.as_str(),
-                        "hloml.apply"
-                            | "hloml.raise"
-                            | "hloml.match_with_deep"
-                            | "hloml.continue_with_shallow"
-                    ) {
-                        return None;
-                    }
-                    if op_name == "hloml.perform" {
-                        let (effc_fn, effc_caps) = bundle.effc?;
-                        let eff_op = hloml_op_at(operands, 0);
-                        let eff_in = map.get(&eff_op.id).copied().unwrap_or(eff_op);
-                        let perf_res = hloml_op_at(results, 0);
-                        let resumed = inline_linear_effc_resume(
-                            effc_fn,
-                            effc_caps,
-                            eff_in,
-                            perf_res.ty,
-                            &mut trial_ssa,
-                            &mut trial_ops,
-                        );
-                        map.insert(perf_res.id, resumed);
-                        continue;
-                    }
-                    let mapped_ops: Vec<SsaVal> = operands
-                        .iter()
-                        .map(|v| map.get(&v.id).copied().unwrap_or(*v))
-                        .collect();
-                    let mut mapped_res = Vec::with_capacity(results.len());
-                    for r in results {
-                        let nr = SsaVal {
-                            id: trial_ssa,
-                            ty: r.ty,
-                        };
-                        trial_ssa = trial_ssa.saturating_add(1);
-                        map.insert(r.id, nr);
-                        mapped_res.push(nr);
-                    }
-                    trial_ops.push(OpKind::Generic {
-                        op_name: op_name.clone(),
-                        operands: mapped_ops,
-                        results: mapped_res,
-                        attrs: attrs.clone(),
-                    });
-                }
-                OpKind::FuncReturn { operands } => {
-                    let ret_op = hloml_op_at(operands, 0);
-                    b_val = map.get(&ret_op.id).copied().unwrap_or(ret_op);
-                }
-                OpKind::FuncCall { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {
-                    return None;
-                }
-            }
-        }
-    }
-
-    let final_val = emit_inlined_retc_call(
-        retc_fn,
-        retc_caps,
-        b_val,
-        match_res_ty,
-        &mut trial_ssa,
-        &mut trial_ops,
-    );
-    *next_ssa = trial_ssa;
-    out_ops.append(&mut trial_ops);
-    Some(final_val)
-}
-
-/// Emits the return-clause call and result coercion for a fused `hloml.match_with_deep` site.
-///
-/// # Arguments
-/// * `retc_fn` - Return-clause [`FunctionSpec`].
+/// * `retc_fn` - Return- or exception-clause [`FunctionSpec`].
 /// * `retc_caps` - Captured environment operands of `retc_fn`.
-/// * `body_val` - Normal return [`SsaVal`] computed by the fused body.
+/// * `body_val` - Argument [`SsaVal`] passed to `retc_fn`.
 /// * `match_res_ty` - Expected result [`MlirType`] of `hloml.match_with_deep`.
 /// * `trial_ssa` - Mutable SSA allocator.
 /// * `trial_ops` - Output operation buffer.
@@ -2346,8 +5239,8 @@ fn emit_inlined_retc_call(
     coerce_hloml_val(retc_out, match_res_ty, trial_ssa, trial_ops)
 }
 
-/// Runs `--hloml-canonicalize`: local `box_val`/`unbox_val` & `pack_module`/`unpack_module` folding,
-/// 63-bit integer constant folding, and pure dead-code elimination.
+/// Runs `--hloml-canonicalize`: local `box_val`/`unbox_val`, `pack_module`/`unpack_module` &
+/// tuple/ADT scalar forwarding, 63-bit integer constant folding, and pure dead-code elimination.
 ///
 /// # Arguments
 /// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
@@ -2358,14 +5251,16 @@ fn emit_inlined_retc_call(
 pub fn canonicalize_hloml(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut out = module.clone();
     for f in &mut out.functions {
-        fold_pack_unpack_and_box_in_fn(f);
+        forward_local_aggregates(f);
         fold_scalars_and_unbox_in_fn(f);
     }
     out
 }
 
-/// Runs the complete `--hloml-opt` pipeline (`specialize_modules` -> `devirtualize_closures` ->
-/// `fuse_local_effects` -> `devirtualize_closures` -> `unbox_scalars_and_fold`).
+/// Runs the complete `--hloml-opt` mid-end optimization pipeline.
+///
+/// Executes `coalesce_chained_applies`, `inline_small_intra_unit_calls`, `specialize_modules`,
+/// `devirtualize_closures`, `fuse_local_effects`, `sroa_local_refs`, and `unbox_scalars_and_fold`.
 ///
 /// # Arguments
 /// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
@@ -2374,11 +5269,40 @@ pub fn canonicalize_hloml(module: &MlirModuleSpec) -> MlirModuleSpec {
 /// Optimized [`MlirModuleSpec`].
 #[must_use]
 pub fn optimize_hloml(module: &MlirModuleSpec) -> MlirModuleSpec {
-    let s1 = specialize_modules(module);
-    let s2 = devirtualize_closures(&s1);
-    let s3 = fuse_local_effects(&s2);
+    let mut s0 = module.clone();
+    for f in &mut s0.functions {
+        coalesce_chained_applies(f);
+        forward_local_aggregates(f);
+    }
+    inline_small_intra_unit_calls(&mut s0);
+    let s1 = specialize_modules(&s0);
+    let env_captured = collect_env_capturing_closure_callees(&s1.functions);
+    let mut s2 = devirtualize_closures(&s1);
+    inline_intra_unit_calls_filtered(&mut s2, InlineSiteFilter::PostDevirtualize(&env_captured));
+    let s3 = specialize_modules(&s2);
     let s4 = devirtualize_closures(&s3);
-    let mut s5 = unbox_scalars_and_fold(&s4);
-    prune_dead_private_functions(&mut s5);
-    s5
+    let mut s5 = fuse_local_effects(&s4);
+    inline_intra_unit_calls_filtered(&mut s5, InlineSiteFilter::PostDevirtualize(&env_captured));
+    let mut s6 = devirtualize_closures(&s5);
+    inline_intra_unit_calls_filtered(&mut s6, InlineSiteFilter::PostDevirtualize(&env_captured));
+    let s7 = sroa_local_refs(&s6);
+    let mut s8 = unbox_scalars_and_fold(&s7);
+    for f in &mut s8.functions {
+        forward_local_aggregates(f);
+    }
+    let mut s9 = unbox_scalars_and_fold(&s8);
+    prune_dead_private_functions(&mut s9);
+    stack_alloc_locals(&s9)
+}
+
+/// Runs [`optimize_hloml`] (including [`stack_alloc_locals`]) for full `hloml -> oml` (`-O2`/`-O3`) compilation.
+///
+/// # Arguments
+/// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
+///
+/// # Returns
+/// Optimized and stack-promoted [`MlirModuleSpec`].
+#[must_use]
+pub fn optimize_hloml_for_oml(module: &MlirModuleSpec) -> MlirModuleSpec {
+    optimize_hloml(module)
 }

@@ -15,7 +15,7 @@ module type S = sig
   (** Key type. *)
   type key
   (** Covariant persistent map type. *)
-  type +'a t
+  type +'a t = [ `Map_t of 'a option ]
   (** Empty map. *)
   val empty : 'a t
   (** Tests whether map is empty. *)
@@ -105,23 +105,20 @@ module type S = sig
 end
 
 (** Functor building a persistent height-balanced AVL map over [Ord]. *)
-module Make (Ord : OrderedType) = struct
+module Make (Ord : OrderedType) : S with type key = Ord.t = struct
   (** Key type alias. *)
   type key = Ord.t
 
-  (** AVL node record payload storing left/right subtrees, key, value, and cached height. *)
-  type 'a node_rec = {
-    l : 'a t;
-    v : key;
-    d : 'a;
-    r : 'a t;
-    h : int;
-  }
-
-  (** Height-balanced AVL tree node storing cached subtree height. *)
-  and +'a t = [ `Map_t of 'a option ] =
-    | Empty
-    | Node of 'a node_rec
+  (** Height-balanced AVL tree node storing subtrees, key, value, and cached height inline. *)
+  type +'a t = [ `Map_t of 'a option ] =
+    | Empty (** Empty AVL subtree sentinel. *)
+    | Node of {
+        l : 'a t; (** Left subtree containing strictly smaller keys. *)
+        v : key; (** Pivot key. *)
+        d : 'a; (** Value bound to [v]. *)
+        r : 'a t; (** Right subtree containing strictly greater keys. *)
+        h : int; (** Cached subtree height ([>= 1]). *)
+      } (** Single-block AVL interior node. *)
 
   (** Returns the cached height of subtree [m].
       @param m Subtree.
@@ -202,19 +199,19 @@ module Make (Ord : OrderedType) = struct
   let rec add (x : key) (data : 'a) (m : 'a t) : 'a t =
     match m with
     | Empty -> singleton x data
-    | Node ({ l; v; d; r; h } as n) ->
+    | Node { l; v; d; r; h } ->
       let c = Ord.compare x v in
       if c = 0 then
         if d == data then m else Node { l; v = x; d = data; r; h }
       else if c < 0 then begin
         let ll = add x data l in
-        if n.l == ll then m else bal ll v d r
+        if l == ll then m else bal ll v d r
       end else begin
         let rr = add x data r in
-        if n.r == rr then m else bal l v d rr
+        if r == rr then m else bal l v d rr
       end
 
-  (** Looks up [x] in [m], raising [Not_found] if absent.
+  (** Looks up [x] in [m] with zero allocations along the search path, raising [Not_found] if absent.
       @param x Key.
       @param m Source map.
       @return Bound value. *)
@@ -223,9 +220,9 @@ module Make (Ord : OrderedType) = struct
     | Empty -> raise Not_found
     | Node { l; v; d; r; _ } ->
       let c = Ord.compare x v in
-      if c = 0 then d else find x (if c < 0 then l else r)
+      if c = 0 then d else (find [@tailcall]) x (if c < 0 then l else r)
 
-  (** Looks up [Some d] for [x] in [m], or [None] if absent.
+  (** Looks up [Some d] for [x] in [m] with zero allocations along the descent path, or [None] if absent.
       @param x Key.
       @param m Source map.
       @return Optional bound value. *)
@@ -234,9 +231,9 @@ module Make (Ord : OrderedType) = struct
     | Empty -> None
     | Node { l; v; d; r; _ } ->
       let c = Ord.compare x v in
-      if c = 0 then Some d else find_opt x (if c < 0 then l else r)
+      if c = 0 then Some d else (find_opt [@tailcall]) x (if c < 0 then l else r)
 
-  (** Tests whether [x] is bound in [m].
+  (** Tests whether [x] is bound in [m] via a zero-allocation [@tailcall] BST descent.
       @param x Key.
       @param m Source map.
       @return [true] if bound. *)
@@ -245,7 +242,7 @@ module Make (Ord : OrderedType) = struct
     | Empty -> false
     | Node { l; v; r; _ } ->
       let c = Ord.compare x v in
-      c = 0 || mem x (if c < 0 then l else r)
+      if c = 0 then true else (mem [@tailcall]) x (if c < 0 then l else r)
 
   (** Returns the minimum [(key, value)] binding in [m], raising [Not_found] if empty.
       @param m Source map.
@@ -310,16 +307,16 @@ module Make (Ord : OrderedType) = struct
   let rec remove (x : key) (m : 'a t) : 'a t =
     match m with
     | Empty -> Empty
-    | Node ({ l; v; d; r; _ } as n) ->
+    | Node { l; v; d; r; _ } ->
       let c = Ord.compare x v in
       if c = 0 then
         internal_merge l r
       else if c < 0 then begin
         let ll = remove x l in
-        if n.l == ll then m else bal ll v d r
+        if l == ll then m else bal ll v d r
       end else begin
         let rr = remove x r in
-        if n.r == rr then m else bal l v d rr
+        if r == rr then m else bal l v d rr
       end
 
   (** Updates binding at [x] using [f (find_opt x m)].
@@ -333,7 +330,7 @@ module Make (Ord : OrderedType) = struct
       (match f None with
        | None -> Empty
        | Some data -> singleton x data)
-    | Node ({ l; v; d; r; h } as n) ->
+    | Node { l; v; d; r; h } ->
       let c = Ord.compare x v in
       if c = 0 then
         match f (Some d) with
@@ -342,10 +339,10 @@ module Make (Ord : OrderedType) = struct
           if d == data then m else Node { l; v = x; d = data; r; h }
       else if c < 0 then begin
         let ll = update x f l in
-        if n.l == ll then m else bal ll v d r
+        if l == ll then m else bal ll v d r
       end else begin
         let rr = update x f r in
-        if n.r == rr then m else bal l v d rr
+        if r == rr then m else bal l v d rr
       end
 
   (** Prepends [data] onto the list bound at [x] (or binds [[data]] if absent).
@@ -616,12 +613,12 @@ module Make (Ord : OrderedType) = struct
   let rec filter (p : key -> 'a -> bool) (m : 'a t) : 'a t =
     match m with
     | Empty -> Empty
-    | Node ({ l; v; d; r; _ } as n) ->
+    | Node { l; v; d; r; _ } ->
       let l' = filter p l in
       let pvd = p v d in
       let r' = filter p r in
       if pvd then
-        if n.l == l' && n.r == r' then m else join l' v d r'
+        if l == l' && r == r' then m else join l' v d r'
       else
         concat l' r'
 

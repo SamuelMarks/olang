@@ -148,4 +148,4 @@ module type S = sig
 end
 
 (** Functor building a weak hash-consing set for an unseeded hashed element type. *)
-module Make (_ : Hashtbl.HashedType) : S
+module Make (H : Hashtbl.HashedType) : S with type data = H.t

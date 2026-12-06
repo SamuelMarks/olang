@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
+pub use olang_types::compiler::GcRootLoweringMode;
 use olang_types::{
     compiler::{OptimizationLevel, TargetTriple},
     paths::NonEmptyText,
@@ -55,9 +56,71 @@ pub enum DebugInfoMode {
     DwarfLineTables,
 }
 
-/// Native frame-pointer preservation policy matching OCaml 5.4+ statistical profiler requirements.
+/// Link-time optimization mode governing LLVM pass pipelines and bitcode vs native object emission.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LtoMode {
+    /// Standard per-unit native machine object emission (`.o`).
+    #[default]
+    Disabled,
+    /// Emit summary-indexed LLVM `ThinLTO` bitcode objects (`-flto=thin`).
+    ThinLto,
+}
+
+/// Dialect purity guarantee for an in-memory `MlirModule` supplied to [`LlvmTargetPort::compile_in_memory_mlir_module`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MlirDialectPurity {
+    /// Module already contains exclusively `llvm`-dialect operations and translates directly without passes.
+    #[default]
+    PureLlvmDialect,
+    /// Module contains `func`, `cf`, or `arith` operations requiring in-place LLVM dialect conversion passes.
+    RequiresStandardConversion,
+}
+
+/// Specification for `< 1 ms` direct LLVM C-API synthesis of the executable `@main` startup object.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct StartupEntrySpec {
+    /// Validated LLVM target triple for the startup object.
+    pub target_triple: TargetTriple,
+    /// Link-time optimization mode (`Disabled` native `.o` or `ThinLto` bitcode `.o`).
+    pub lto_mode: LtoMode,
+    /// Optional linker `StackMap` section symbol (`Some("__LLVM_StackMaps")`, `Some("__llvm_stackmaps")`, or `None`).
+    pub stackmap_symbol: Option<String>,
+    /// Ordered per-unit initialization symbol names (`@<Unit>__init`) invoked by `@olang_program_entry`.
+    pub unit_init_symbols: Vec<String>,
+}
+
+impl StartupEntrySpec {
+    /// Constructs a [`StartupEntrySpec`] for direct LLVM C-API `@main` startup object synthesis.
+    ///
+    /// # Arguments
+    /// * `target_triple` - Validated target triple (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, etc.).
+    /// * `lto_mode` - Link-time optimization mode (`Disabled` or `ThinLto`).
+    /// * `stackmap_symbol` - Optional `StackMap` v3 start symbol name (`Some("__LLVM_StackMaps")`, `Some("__llvm_stackmaps")`, or `None`).
+    /// * `unit_init_symbols` - Ordered `@<Unit>__init` function names.
+    ///
+    /// # Returns
+    /// Populated [`StartupEntrySpec`].
+    #[must_use]
+    pub const fn new(
+        target_triple: TargetTriple,
+        lto_mode: LtoMode,
+        stackmap_symbol: Option<String>,
+        unit_init_symbols: Vec<String>,
+    ) -> Self {
+        Self {
+            target_triple,
+            lto_mode,
+            stackmap_symbol,
+            unit_init_symbols,
+        }
+    }
+}
+
+/// Native frame-pointer preservation policy matching OCaml 5.5.2 and statistical profiler requirements.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum FramePointerMode {
+    /// Omit frame pointers where permitted by target ABI (`"frame-pointer"="none"`, default at `-O2`/`-O3` without `-g`).
+    None,
     /// Preserve frame pointers (`x29` on `aarch64`, `%rbp` on `x86_64`) across all leaf and non-leaf frames.
     #[default]
     AllFrames,
@@ -66,7 +129,7 @@ pub enum FramePointerMode {
 }
 
 impl FramePointerMode {
-    /// Selects the default [`FramePointerMode`] for `triple`.
+    /// Selects the baseline target [`FramePointerMode`] for `triple` at unoptimized or `-g` builds.
     ///
     /// Returns [`Self::AllFrames`] on `aarch64`/`arm64` and `x86_64` for OCaml 5.4+ stack-walker
     /// profiling parity, and [`Self::OmitIfLeaf`] on other target architectures.
@@ -85,13 +148,42 @@ impl FramePointerMode {
         }
     }
 
+    /// Selects the default [`FramePointerMode`] given `(triple, opt_level, debug_info)`.
+    ///
+    /// Returns [`Self::AllFrames`] whenever `-g` ([`DebugInfoMode::DwarfLineTables`]) is enabled,
+    /// [`Self::None`] at `-O2`/`-O3` without `-g` (matching `ocamlopt 5.5.2`'s `with_frame_pointers: false`),
+    /// and `Self::default_for_target(triple)` at `-O0`/`-O1`.
+    ///
+    /// # Arguments
+    /// * `triple` - Validated [`TargetTriple`] being targeted.
+    /// * `opt_level` - Active [`OptimizationLevel`].
+    /// * `debug_info` - Active [`DebugInfoMode`].
+    ///
+    /// # Returns
+    /// Effective [`FramePointerMode`].
+    #[must_use]
+    pub fn select_for_build(
+        triple: &TargetTriple,
+        opt_level: OptimizationLevel,
+        debug_info: DebugInfoMode,
+    ) -> Self {
+        if debug_info == DebugInfoMode::DwarfLineTables {
+            Self::AllFrames
+        } else if matches!(opt_level, OptimizationLevel::O2 | OptimizationLevel::O3) {
+            Self::None
+        } else {
+            Self::default_for_target(triple)
+        }
+    }
+
     /// Returns the LLVM IR `"frame-pointer"` function attribute value string.
     ///
     /// # Returns
-    /// `"all"` for [`Self::AllFrames`] or `"non-leaf"` for [`Self::OmitIfLeaf`].
+    /// `"none"` for [`Self::None`], `"all"` for [`Self::AllFrames`], or `"non-leaf"` for [`Self::OmitIfLeaf`].
     #[must_use]
     pub const fn llvm_attr_value(self) -> &'static str {
         match self {
+            Self::None => "none",
             Self::AllFrames => "all",
             Self::OmitIfLeaf => "non-leaf",
         }
@@ -149,14 +241,23 @@ pub struct CodegenRequest {
     pub debug_info: DebugInfoMode,
     /// Frame-pointer preservation policy.
     pub frame_pointer: FramePointerMode,
+    /// GC stack-root lowering mode (`StatepointStackmaps` vs `ShadowStackFallback`).
+    pub gc_mode: GcRootLoweringMode,
+    /// Link-time optimization mode (`Disabled` or `ThinLto`).
+    pub lto_mode: LtoMode,
     /// Requested output artifact kind (`.ll`, `.s`, or `.o`).
     pub artifact_kind: CodegenArtifactKind,
     /// Source unit naming and DWARF file metadata.
     pub source_unit: SourceUnitMetadata,
 }
 
+/// Canonical alias for [`CodegenRequest`] options supplied to [`LlvmTargetPort`].
+pub type CodegenOptions = CodegenRequest;
+
 impl CodegenRequest {
-    /// Creates a [`CodegenRequest`] with [`DebugInfoMode::Disabled`] and target-default [`FramePointerMode`].
+    /// Creates a [`CodegenRequest`] with [`DebugInfoMode::Disabled`], [`LtoMode::Disabled`],
+    /// [`GcRootLoweringMode::StatepointStackmaps`], and build-appropriate [`FramePointerMode`]
+    /// ([`FramePointerMode::None`] at `-O2`/`-O3`, target default at `-O0`/`-O1`).
     ///
     /// # Arguments
     /// * `target_triple` - Validated target triple.
@@ -173,18 +274,22 @@ impl CodegenRequest {
         artifact_kind: CodegenArtifactKind,
         source_unit: SourceUnitMetadata,
     ) -> Self {
-        let frame_pointer = FramePointerMode::default_for_target(&target_triple);
+        let frame_pointer =
+            FramePointerMode::select_for_build(&target_triple, opt_level, DebugInfoMode::Disabled);
         Self {
             target_triple,
             opt_level,
             debug_info: DebugInfoMode::Disabled,
             frame_pointer,
+            gc_mode: GcRootLoweringMode::StatepointStackmaps,
+            lto_mode: LtoMode::Disabled,
             artifact_kind,
             source_unit,
         }
     }
 
-    /// Overrides the [`DebugInfoMode`] on this request.
+    /// Overrides the [`DebugInfoMode`] on this request, promoting [`FramePointerMode::None`]
+    /// to [`FramePointerMode::AllFrames`] when `-g` ([`DebugInfoMode::DwarfLineTables`]) is enabled.
     ///
     /// # Arguments
     /// * `debug_info` - Desired [`DebugInfoMode`].
@@ -194,6 +299,11 @@ impl CodegenRequest {
     #[must_use]
     pub const fn with_debug_info(mut self, debug_info: DebugInfoMode) -> Self {
         self.debug_info = debug_info;
+        if matches!(debug_info, DebugInfoMode::DwarfLineTables)
+            && matches!(self.frame_pointer, FramePointerMode::None)
+        {
+            self.frame_pointer = FramePointerMode::AllFrames;
+        }
         self
     }
 
@@ -210,17 +320,85 @@ impl CodegenRequest {
         self
     }
 
-    /// Returns the LLVM 23 new `PassManager` pipeline specification for `self.opt_level`.
+    /// Overrides the [`GcRootLoweringMode`] on this request.
+    ///
+    /// # Arguments
+    /// * `gc_mode` - Desired [`GcRootLoweringMode`].
     ///
     /// # Returns
-    /// `"default<O0>"`, `"default<O1>"`, `"default<O2>"`, or `"default<O3>"`.
+    /// Updated [`CodegenRequest`].
+    #[must_use]
+    pub const fn with_gc_mode(mut self, gc_mode: GcRootLoweringMode) -> Self {
+        self.gc_mode = gc_mode;
+        self
+    }
+
+    /// Overrides the [`LtoMode`] on this request.
+    ///
+    /// # Arguments
+    /// * `lto_mode` - Desired [`LtoMode`].
+    ///
+    /// # Returns
+    /// Updated [`CodegenRequest`].
+    #[must_use]
+    pub const fn with_lto_mode(mut self, lto_mode: LtoMode) -> Self {
+        self.lto_mode = lto_mode;
+        self
+    }
+
+    /// Returns the LLVM 23 new `PassManager` pipeline specification for `(self.gc_mode, self.lto_mode, self.opt_level)`.
+    ///
+    /// # Returns
+    /// `PassBuilder` pipeline string (appending `,rewrite-statepoints-for-gc` under [`GcRootLoweringMode::StatepointStackmaps`]).
     #[must_use]
     pub const fn llvm_pass_pipeline(&self) -> &'static str {
-        match self.opt_level {
-            OptimizationLevel::O0 => "default<O0>",
-            OptimizationLevel::O1 => "default<O1>",
-            OptimizationLevel::O2 => "default<O2>",
-            OptimizationLevel::O3 => "default<O3>",
+        match (self.gc_mode, self.lto_mode, self.opt_level) {
+            (
+                GcRootLoweringMode::StatepointStackmaps,
+                LtoMode::Disabled | LtoMode::ThinLto,
+                OptimizationLevel::O0,
+            ) => "default<O0>,rewrite-statepoints-for-gc",
+            (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O1) => {
+                "default<O1>,rewrite-statepoints-for-gc"
+            }
+            (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O2) => {
+                "default<O2>,rewrite-statepoints-for-gc"
+            }
+            (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O3) => {
+                "default<O3>,rewrite-statepoints-for-gc"
+            }
+            (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O1) => {
+                "thinlto-pre-link<O1>,rewrite-statepoints-for-gc"
+            }
+            (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O2) => {
+                "thinlto-pre-link<O2>,rewrite-statepoints-for-gc"
+            }
+            (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O3) => {
+                "thinlto-pre-link<O3>,rewrite-statepoints-for-gc"
+            }
+            (
+                GcRootLoweringMode::ShadowStackFallback,
+                LtoMode::Disabled | LtoMode::ThinLto,
+                OptimizationLevel::O0,
+            ) => "default<O0>",
+            (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O1) => {
+                "default<O1>"
+            }
+            (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O2) => {
+                "default<O2>"
+            }
+            (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O3) => {
+                "default<O3>"
+            }
+            (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O1) => {
+                "thinlto-pre-link<O1>"
+            }
+            (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O2) => {
+                "thinlto-pre-link<O2>"
+            }
+            (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O3) => {
+                "thinlto-pre-link<O3>"
+            }
         }
     }
 }
@@ -354,6 +532,60 @@ pub trait LlvmTargetPort: std::fmt::Debug + Send + Sync {
         module: &LlvmIrModule,
         request: &CodegenRequest,
     ) -> OlangResult<CodegenOutput>;
+
+    /// Translates, optimizes, and emits machine code directly from an in-memory `MlirModule`
+    /// without textual MLIR serialization or `mlirModuleCreateParse` string re-parsing.
+    ///
+    /// Test doubles that do not inspect raw MLIR C-API handles delegate through `fallback_text`
+    /// when supplied.
+    ///
+    /// # Arguments
+    /// * `raw_module` - Live borrowed `mlir_sys::MlirModule` handle owned by the caller.
+    /// * `purity` - [`MlirDialectPurity`] indicating whether `func`/`cf`/`arith` conversion passes are needed.
+    /// * `fallback_text` - Optional [`VerifiedMlirText`] used by pure-Rust mock targets.
+    /// * `req` - Target, optimization, debug, frame-pointer, and artifact configuration.
+    ///
+    /// # Returns
+    /// Materialized [`CodegenOutput`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::Utf8`] if translation, optimization, or emission fails.
+    fn compile_in_memory_mlir_module(
+        &self,
+        raw_module: mlir_sys::MlirModule,
+        purity: MlirDialectPurity,
+        fallback_text: Option<&VerifiedMlirText>,
+        req: &CodegenRequest,
+    ) -> OlangResult<CodegenOutput> {
+        let _ = (raw_module, purity);
+        match fallback_text {
+            Some(mlir_text) => {
+                let mut module = self.translate_mlir_to_llvm(mlir_text, req)?;
+                self.run_llvm_passes(&mut module, req)?;
+                self.emit_machine_artifact(&module, req)
+            }
+            None => Err(OlangError::LlvmCodegen {
+                target_triple: req.target_triple.as_str().to_owned(),
+                artifact: req.source_unit.source_filename.as_str().to_owned(),
+                reason: String::from(
+                    "target port requires fallback_text for compile_in_memory_mlir_module",
+                ),
+            }),
+        }
+    }
+
+    /// Synthesizes and emits the executable `@main` + `@olang_program_entry` startup object (`.o`)
+    /// directly via LLVM C APIs without MLIR parsing or conversion passes.
+    ///
+    /// # Arguments
+    /// * `spec` - [`StartupEntrySpec`] specifying target triple, LTO mode, optional `StackMap` symbol, and ordered `@<Unit>__init` symbols.
+    ///
+    /// # Returns
+    /// [`CodegenOutput::NativeObject`] containing Mach-O/ELF machine code or `ThinLTO` bitcode.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmCodegen`] if target lookup, IR construction, or object emission fails.
+    fn emit_startup_entry_object(&self, spec: &StartupEntrySpec) -> OlangResult<CodegenOutput>;
 }
 
 /// Runs the complete MLIR-to-LLVM-23 translation, `LLVMRunPasses`, and target emission pipeline.
@@ -400,6 +632,9 @@ pub enum MockCodegenFault {
 
 /// Default 8-byte Mach-O 64-bit little-endian header stub returned by [`MockLlvmTarget`].
 const DEFAULT_MOCK_OBJECT_BYTES: [u8; 8] = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
+
+/// Default 8-byte LLVM bitcode magic header (`BC\xC0\xDE`) returned by [`MockLlvmTarget`] under [`LtoMode::ThinLto`].
+const DEFAULT_MOCK_BITCODE_BYTES: [u8; 8] = [b'B', b'C', 0xC0, 0xDE, 0x35, 0x14, 0x00, 0x00];
 
 /// Deterministic in-memory [`LlvmTargetPort`] test double with programmable fault injection.
 #[derive(Debug)]
@@ -647,10 +882,48 @@ impl LlvmTargetPort for MockLlvmTarget {
                         );
                         Ok(CodegenOutput::TargetAssembly(asm))
                     }
-                    CodegenArtifactKind::NativeObject => Ok(CodegenOutput::NativeObject(
-                        self.canned_object_bytes.clone(),
-                    )),
+                    CodegenArtifactKind::NativeObject => match request.lto_mode {
+                        LtoMode::Disabled => Ok(CodegenOutput::NativeObject(
+                            self.canned_object_bytes.clone(),
+                        )),
+                        LtoMode::ThinLto => Ok(CodegenOutput::NativeObject(
+                            DEFAULT_MOCK_BITCODE_BYTES.to_vec(),
+                        )),
+                    },
                 },
+            },
+        }
+    }
+
+    fn emit_startup_entry_object(&self, spec: &StartupEntrySpec) -> OlangResult<CodegenOutput> {
+        let _ = self.emit_calls.fetch_add(1, Ordering::Relaxed);
+        let triple = spec.target_triple.as_str().to_owned();
+        let artifact = String::from("olang_startup.o");
+        match self.fault {
+            MockCodegenFault::TargetLookup | MockCodegenFault::TargetMachineCreation => {
+                Err(OlangError::LlvmCodegen {
+                    target_triple: triple,
+                    artifact,
+                    reason: String::from(
+                        "injected MockLlvmTarget startup target machine lookup failure",
+                    ),
+                })
+            }
+            MockCodegenFault::ArtifactEmission => Err(OlangError::LlvmCodegen {
+                target_triple: triple,
+                artifact,
+                reason: String::from("injected MockLlvmTarget startup object emission failure"),
+            }),
+            MockCodegenFault::None
+            | MockCodegenFault::HostTripleLookup
+            | MockCodegenFault::MlirToLlvmTranslation
+            | MockCodegenFault::PassPipeline => match spec.lto_mode {
+                LtoMode::Disabled => Ok(CodegenOutput::NativeObject(
+                    self.canned_object_bytes.clone(),
+                )),
+                LtoMode::ThinLto => Ok(CodegenOutput::NativeObject(
+                    DEFAULT_MOCK_BITCODE_BYTES.to_vec(),
+                )),
             },
         }
     }

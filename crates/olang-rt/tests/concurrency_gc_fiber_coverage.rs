@@ -137,6 +137,24 @@ fn mk_closure1(code: extern "C" fn(*mut CamlDomainState, i64) -> i64) -> i64 {
     blk.raw().cast_signed()
 }
 
+/// Builds a 1-arg `Closure_tag` (`247`) block in the **young** bump nursery.
+///
+/// # Arguments
+/// * `code` - C ABI unary closure entrypoint.
+///
+/// # Returns
+/// Raw `i64` young closure `RuntimeValue` bits.
+fn mk_young_closure1(code: extern "C" fn(*mut CamlDomainState, i64) -> i64) -> i64 {
+    // SAFETY: Allocating a 2-word `Closure_tag` block in the young nursery.
+    let blk = from_c_val(unsafe { caml_alloc_small(2, 247) });
+    // SAFETY: Thin `extern "C" fn` pointers and `usize` share identical 8-byte layout on 64-bit targets.
+    let addr = unsafe { ptr::from_ref(&code).cast::<usize>().read() };
+    let code_u64 = u64::try_from(addr).unwrap_or(0);
+    // SAFETY: Writing `[code_ptr, Val_long(arity = 1)]`.
+    unsafe { write_block_words_unchecked(blk, &[code_u64, 3]) };
+    blk.raw().cast_signed()
+}
+
 /// Builds a 2-arg curried `Closure_tag` (`247`) block in `MajorHeap`.
 ///
 /// # Arguments
@@ -342,6 +360,8 @@ extern "C" fn cl_reperform_outer_body(_ds: *mut CamlDomainState, eff: i64) -> i6
 /// # Returns
 /// Unchanged `x`.
 extern "C" fn cl_child_minor_gc(_ds: *mut CamlDomainState, x: i64) -> i64 {
+    // SAFETY: Allocating one young block ensures `young_ptr < young_end` when scanning attached parent fiber.
+    let _ = unsafe { caml_alloc_small(1, 0) };
     let _ = call_prim("caml_gc_minor", &[]);
     x
 }
@@ -662,19 +682,48 @@ fn step_4_domain_and_multidomain_gc() -> OlangResult<()> {
         "recommended_domain_count >= 1",
     )?;
     let dls_blk = mk_str("dls_payload");
+    let _ = call_prim("caml_domain_dls_set", &[ti(0)]);
     let _ = call_prim("caml_domain_dls_set", &[dls_blk]);
     check(
         call_prim("caml_domain_dls_get", &[]) == dls_blk,
         "dls get/set",
     )?;
 
-    let sp_pair = call_prim("caml_domain_spawn", &[mk_closure1(cl_domain_young_alloc)]);
-    // SAFETY: `sp_pair` is a 2-tuple `(raw_handle, child_domain_id)`.
-    let raw_h = unsafe { RuntimeValue::from_raw(sp_pair.cast_unsigned()).read_field(0)? }
+    // Spawn 4 concurrent worker domains back-to-back without parent `mpsc` blocking, covering
+    // young closure promotion, major closure fast-skip, exception catch on worker exit, and unique IDs:
+    let sp0 = call_prim(
+        "caml_domain_spawn",
+        &[mk_young_closure1(cl_domain_young_alloc)],
+    );
+    let sp1 = call_prim("caml_domain_spawn", &[mk_closure1(cl_domain_young_alloc)]);
+    let sp2 = call_prim("caml_domain_spawn", &[mk_closure1(cl_const_77)]);
+    let sp3 = call_prim("caml_domain_spawn", &[mk_closure1(cl_raises_div0)]);
+
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for sp_pair in [sp0, sp1, sp2, sp3] {
+        // SAFETY: Each `sp_pair` is a 2-tuple `(raw_handle, child_domain_id)`.
+        let (raw_h, dom_id) = unsafe {
+            let rv = RuntimeValue::from_raw(sp_pair.cast_unsigned());
+            (
+                rv.read_field(0)?.raw().cast_signed(),
+                rv.read_field(1)?.to_int63()?.raw(),
+            )
+        };
+        check(
+            dom_id >= 1 && seen_ids.insert(dom_id),
+            "unique positive child domain ID",
+        )?;
+        let _ = call_prim("caml_domain_join", &[raw_h]);
+        let _ = call_prim("caml_domain_join", &[raw_h]);
+    }
+
+    // Second spawn wave reuses warm minor-nursery arenas recycled into `RetiredMinorArenaPool`:
+    let sp_warm = call_prim("caml_domain_spawn", &[mk_closure1(cl_domain_young_alloc)]);
+    // SAFETY: `sp_warm` is a 2-tuple `(raw_handle, child_domain_id)`.
+    let raw_warm = unsafe { RuntimeValue::from_raw(sp_warm.cast_unsigned()).read_field(0)? }
         .raw()
         .cast_signed();
-    let _ = call_prim("caml_domain_join", &[raw_h]);
-    let _ = call_prim("caml_domain_join", &[raw_h]);
+    let _ = call_prim("caml_domain_join", &[raw_warm]);
 
     let (r_tx, r_rx) = std::sync::mpsc::channel::<()>();
     let (d_tx, d_rx) = std::sync::mpsc::channel::<()>();
@@ -878,7 +927,22 @@ fn step_6b_ephemeron_gc_and_sys(blk: i64) -> OlangResult<()> {
     })?;
     register_unreachable_finaliser_targets(mk_closure1(cl_fin_first), mk_closure1(cl_fin_last));
     scrub_stack_frames();
+    let (mut groot_lg_a, mut groot_lg_b) = {
+        // SAFETY: Allocating a scannable `140`-word `LargeBlockEntry` on `HostMemoryPort`.
+        let lg = unsafe { caml_alloc_shr(140, 0) };
+        (lg, lg)
+    };
+    // SAFETY: Registering two temporary global roots to shade `lg` twice (`White -> Gray` and `!= White`).
+    unsafe {
+        olang_rt::ffi::caml_register_global_root(&raw mut groot_lg_a);
+        olang_rt::ffi::caml_register_global_root(&raw mut groot_lg_b);
+    }
     let _ = call_prim("caml_gc_full_major", &[]);
+    // SAFETY: Unregistering both temporary global roots before `groot_lg_a`/`b` go out of scope.
+    unsafe {
+        olang_rt::ffi::caml_remove_global_root(&raw mut groot_lg_a);
+        olang_rt::ffi::caml_remove_global_root(&raw mut groot_lg_b);
+    }
     check(
         FIN_FIRST_PASS_HITS.load(Ordering::SeqCst) >= 1
             && FIN_LAST_PASS_HITS.load(Ordering::SeqCst) >= 1,
@@ -1169,6 +1233,7 @@ fn step_8_fiber_gc_scanning_frametables_and_drop() -> OlangResult<()> {
         k_no_roots.cast_unsigned(),
         k_unstarted.cast_unsigned(),
         k_consumed.cast_unsigned(),
+        cl_ident.cast_unsigned(),
     ];
     // SAFETY: Pushing `CamlRootsBlock` across `caml_gc_minor` and `caml_gc_full_major`.
     unsafe {
@@ -1177,7 +1242,7 @@ fn step_8_fiber_gc_scanning_frametables_and_drop() -> OlangResult<()> {
         let mut frame = CamlRootsBlock {
             next: prev,
             ntables: 1,
-            nitems: 6,
+            nitems: 7,
             tables: [
                 roots_arr.as_mut_ptr(),
                 ptr::null_mut(),
@@ -1192,14 +1257,24 @@ fn step_8_fiber_gc_scanning_frametables_and_drop() -> OlangResult<()> {
         *head_ptr = prev;
     }
 
-    let [_, _, with_roots_u, stack_only_u, unstarted_u, _] = roots_arr;
+    let [_, _, with_roots_u, stack_only_u, unstarted_u, _, cl_ident_u] = roots_arr;
+    let cl_ident_rooted = cl_ident_u.cast_signed();
     check(
-        call_prim("%resume", &[with_roots_u.cast_signed(), cl_ident, ti(0)]) == ti(321)
-            && call_prim("%resume", &[stack_only_u.cast_signed(), cl_ident, ti(0)]) == ti(654)
-            && call_prim("%resume", &[unstarted_u.cast_signed(), cl_ident, ti(7)]) == ti(7),
+        call_prim(
+            "%resume",
+            &[with_roots_u.cast_signed(), cl_ident_rooted, ti(0)],
+        ) == ti(321)
+            && call_prim(
+                "%resume",
+                &[stack_only_u.cast_signed(), cl_ident_rooted, ti(0)],
+            ) == ti(654)
+            && call_prim(
+                "%resume",
+                &[unstarted_u.cast_signed(), cl_ident_rooted, ti(7)],
+            ) == ti(7),
         "suspended & unstarted fibers survived minor + full_major",
     )?;
-    step_8b_frametable_mode_and_engine_drop(cl_ident)
+    step_8b_frametable_mode_and_engine_drop(cl_ident_rooted)
 }
 
 /// Registers a unit frametable (`use_conservative_stack == false`), runs `Gc.full_major`, and unregisters the thread.

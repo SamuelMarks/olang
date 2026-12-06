@@ -597,13 +597,15 @@ impl<'a> TypeChecker<'a> {
             ));
         }
         cs.sort_by(|a, b| a.0.cmp(&b.0));
+        let refined_sig =
+            crate::modules::apply_package_constraints_to_sig(self.arena, sig_id, &cs)?;
         let sig_name = crate::resolve::mod_type_name_str(&pkg.path.name).to_owned();
         let pkg_ty = self.arena.alloc(Ty::Package {
             sig_name,
             sig_id,
             constraints: cs,
         });
-        Ok((pkg_ty, sig_id))
+        Ok((pkg_ty, refined_sig))
     }
 
     /// Lowers a `(module S with type t = int)` first-class module [`PackageType`].
@@ -3046,8 +3048,18 @@ impl<'a> TypeChecker<'a> {
         }
         if let Some(exp_ty) = expected {
             let root = self.arena.repr(exp_ty)?;
-            if let Ty::Package { sig_id, .. } = self.arena.get(root)?.clone() {
-                let _ = crate::modules::check_sig_subsumption(self, impl_sig, sig_id, span)?;
+            if let Ty::Package {
+                sig_id,
+                constraints,
+                ..
+            } = self.arena.get(root)?.clone()
+            {
+                let refined_sig = crate::modules::apply_package_constraints_to_sig(
+                    self.arena,
+                    sig_id,
+                    &constraints,
+                )?;
+                let _ = crate::modules::check_sig_subsumption(self, impl_sig, refined_sig, span)?;
                 return Ok(root);
             }
         }

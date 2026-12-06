@@ -11,8 +11,8 @@ use olang_error::{OlangError, OlangResult};
 use olang_mlir::{
     VerifiedMlirText,
     builder::{
-        AttrFlag, BlockId, BlockSpec, BuiltinScalarType, FunctionSpec, HlomlType, MlirAttr,
-        MlirModuleSpec, MlirType, OmlType, OpKind, SsaVal, SymbolVisibility,
+        AttrFlag, BlockId, BlockSpec, BuiltinScalarType, FunctionSpec, MlirAttr, MlirModuleSpec,
+        MlirType, OpKind, SsaVal, SymbolVisibility,
     },
 };
 
@@ -52,52 +52,11 @@ const CH_QUOTE: char = match char::from_u32(34) {
 /// # Errors
 /// Returns [`OlangError::MlirParse`] if `raw` is not a recognized `hloml`, `oml`, builtin, or `!llvm.ptr` type.
 pub fn parse_mlir_type(artifact: &str, raw: &str) -> OlangResult<MlirType> {
-    match raw.trim() {
-        "i1" => Ok(MlirType::Builtin(BuiltinScalarType::I1)),
-        "i8" => Ok(MlirType::Builtin(BuiltinScalarType::I8)),
-        "i32" => Ok(MlirType::Builtin(BuiltinScalarType::I32)),
-        "i64" => Ok(MlirType::Builtin(BuiltinScalarType::I64)),
-        "f64" => Ok(MlirType::Builtin(BuiltinScalarType::F64)),
-        "!llvm.ptr" => Ok(MlirType::Builtin(BuiltinScalarType::LlvmPtr)),
-        "!oml.value" => Ok(MlirType::Oml(OmlType::Value)),
-        "!oml.header" => Ok(MlirType::Oml(OmlType::Header)),
-        "!oml.domain_state" => Ok(MlirType::Oml(OmlType::DomainState)),
-        "!oml.fiber" => Ok(MlirType::Oml(OmlType::Fiber)),
-        "!oml.c_ptr" => Ok(MlirType::Oml(OmlType::CPtr)),
-        "!hloml.unit" => Ok(MlirType::Hloml(HlomlType::Unit)),
-        "!hloml.bool" => Ok(MlirType::Hloml(HlomlType::Bool)),
-        "!hloml.char" => Ok(MlirType::Hloml(HlomlType::Char)),
-        "!hloml.int" => Ok(MlirType::Hloml(HlomlType::Int)),
-        "!hloml.int32" => Ok(MlirType::Hloml(HlomlType::Int32)),
-        "!hloml.int64" => Ok(MlirType::Hloml(HlomlType::Int64)),
-        "!hloml.nativeint" => Ok(MlirType::Hloml(HlomlType::Nativeint)),
-        "!hloml.float" => Ok(MlirType::Hloml(HlomlType::Float)),
-        "!hloml.string" => Ok(MlirType::Hloml(HlomlType::String)),
-        "!hloml.bytes" => Ok(MlirType::Hloml(HlomlType::Bytes)),
-        "!hloml.tuple" => Ok(MlirType::Hloml(HlomlType::Tuple)),
-        "!hloml.record" => Ok(MlirType::Hloml(HlomlType::Record)),
-        "!hloml.adt" => Ok(MlirType::Hloml(HlomlType::Adt)),
-        "!hloml.poly_var" => Ok(MlirType::Hloml(HlomlType::PolyVar)),
-        "!hloml.array" => Ok(MlirType::Hloml(HlomlType::Array)),
-        "!hloml.iarray" => Ok(MlirType::Hloml(HlomlType::Iarray)),
-        "!hloml.float_array" => Ok(MlirType::Hloml(HlomlType::FloatArray)),
-        "!hloml.closure" => Ok(MlirType::Hloml(HlomlType::Closure)),
-        "!hloml.module" => Ok(MlirType::Hloml(HlomlType::Module)),
-        "!hloml.object" => Ok(MlirType::Hloml(HlomlType::Object)),
-        "!hloml.lazy" => Ok(MlirType::Hloml(HlomlType::Lazy)),
-        "!hloml.effect" => Ok(MlirType::Hloml(HlomlType::Effect)),
-        "!hloml.cont_deep" => Ok(MlirType::Hloml(HlomlType::ContDeep)),
-        "!hloml.cont_shallow" => Ok(MlirType::Hloml(HlomlType::ContShallow)),
-        "!hloml.domain" => Ok(MlirType::Hloml(HlomlType::Domain)),
-        "!hloml.atomic" => Ok(MlirType::Hloml(HlomlType::Atomic)),
-        "!hloml.atomic_loc" => Ok(MlirType::Hloml(HlomlType::AtomicLoc)),
-        "!hloml.dls_key" => Ok(MlirType::Hloml(HlomlType::DlsKey)),
-        "!hloml.val" => Ok(MlirType::Hloml(HlomlType::Val)),
-        other => Err(OlangError::MlirParse {
-            artifact: artifact.to_owned(),
-            diagnostic: format!("unsupported MLIR type '{other}'"),
-        }),
-    }
+    let trimmed = raw.trim();
+    MlirType::from_mlir_syntax(trimmed).ok_or_else(|| OlangError::MlirParse {
+        artifact: artifact.to_owned(),
+        diagnostic: format!("unsupported MLIR type '{trimmed}'"),
+    })
 }
 
 /// Splits top-level comma-separated items while respecting nested parentheses, brackets, and quotes.
@@ -827,6 +786,18 @@ fn parse_pretty_llvm_op(
             artifact: artifact.to_owned(),
             diagnostic: format!("missing ': <type>' in '{rhs}'"),
         })?;
+    let trimmed_op = op_name.trim();
+    if trimmed_op == "llvm.icmp"
+        && let Some((pred_code, cmp_ops)) = parse_pretty_llvm_icmp(artifact, &ops_part, state)?
+    {
+        let results = bind_lhs_results(lhs, &[MlirType::Builtin(BuiltinScalarType::I1)], state);
+        return Ok(OpKind::Generic {
+            op_name: String::from("llvm.icmp"),
+            operands: cmp_ops,
+            results,
+            attrs: vec![(String::from("predicate"), MlirAttr::I64(pred_code))],
+        });
+    }
     let mut operands = Vec::new();
     for tok in split_top_level_commas(&ops_part) {
         if tok.trim().starts_with('%') {
@@ -836,11 +807,56 @@ fn parse_pretty_llvm_op(
     let res_ty = parse_mlir_type(artifact, &ty_part)?;
     let results = bind_lhs_results(lhs, &[res_ty], state);
     Ok(OpKind::Generic {
-        op_name: op_name.trim().to_owned(),
+        op_name: trimmed_op.to_owned(),
         operands,
         results,
         attrs: Vec::new(),
     })
+}
+
+/// Parses `"<pred>" %lhs, %rhs` operands of a pretty-printed `llvm.icmp` operation.
+///
+/// # Arguments
+/// * `artifact` - Diagnostic artifact label.
+/// * `ops_part` - Text preceding `: <ty>` in `llvm.icmp`.
+/// * `state` - Active [`FnParseState`].
+///
+/// # Returns
+/// Optional `(predicate_i64_code, [lhs, rhs])` when `ops_part` matches `"<pred>" %lhs, %rhs`.
+///
+/// # Errors
+/// Returns [`OlangError::MlirParse`] if referenced SSA values are undefined.
+fn parse_pretty_llvm_icmp(
+    artifact: &str,
+    ops_part: &str,
+    state: &FnParseState,
+) -> OlangResult<Option<(i64, Vec<SsaVal>)>> {
+    use olang_mlir::llvm_builder::LlvmIcmpPred;
+
+    let s = ops_part.trim();
+    let Some((pred_str, rem)) = s.strip_prefix('"').and_then(|after| after.split_once('"')) else {
+        return Ok(None);
+    };
+    let pred = match pred_str {
+        "eq" => LlvmIcmpPred::Eq,
+        "ne" => LlvmIcmpPred::Ne,
+        "slt" => LlvmIcmpPred::Slt,
+        "sle" => LlvmIcmpPred::Sle,
+        "sgt" => LlvmIcmpPred::Sgt,
+        "sge" => LlvmIcmpPred::Sge,
+        "ult" => LlvmIcmpPred::Ult,
+        "ule" => LlvmIcmpPred::Ule,
+        "ugt" => LlvmIcmpPred::Ugt,
+        "uge" => LlvmIcmpPred::Uge,
+        _ => return Ok(None),
+    };
+    let parts = split_top_level_commas(rem.trim());
+    let (Some(lhs_tok), Some(rhs_tok)) = (parts.first(), parts.get(1)) else {
+        return Ok(None);
+    };
+    let lhs = state.lookup(artifact, lhs_tok)?;
+    let rhs = state.lookup(artifact, rhs_tok)?;
+    Ok(Some((pred.code(), vec![lhs, rhs])))
 }
 
 /// Splits `text` at the last top-level `:` outside quotes, braces, brackets, and parentheses.

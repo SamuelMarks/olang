@@ -574,3 +574,178 @@ fn native_coroutine_host_real_hardware_stack_switching() -> OlangResult<()> {
         "hardware coroutine resumed without signal",
     )
 }
+
+/// Clones `val` via its `Clone` implementation to exercise derived `Clone` branches explicitly.
+///
+/// # Arguments
+/// * `val` - Reference to clone.
+///
+/// # Returns
+/// Cloned `T`.
+fn clone_item<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Exercises `FiberStackPool` hit, miss, OOM fault, capacity-cap eviction, guard pages, and deep growth.
+///
+/// # Errors
+/// Returns [`OlangError`] if any pool invariant or error branch fails.
+#[test]
+fn fiber_stack_pool_hit_miss_eviction_guard_and_growth_covered() -> OlangResult<()> {
+    use olang_rt::ffi::fiber_engine::{
+        DEFAULT_FIBER_POOL_CAPACITY, FiberGuardMode, FiberSegmentSizing, FiberStackPool,
+        FiberStackPoolStats,
+    };
+    use std::collections::HashSet;
+
+    let mut sz_set = HashSet::new();
+    let _ = sz_set.insert(clone_item(&FiberSegmentSizing::Small16KiB));
+    let _ = sz_set.insert(FiberSegmentSizing::Medium64KiB);
+    let _ = sz_set.insert(FiberSegmentSizing::DemandPaged8MiB);
+    let mut gm_set = HashSet::new();
+    let _ = gm_set.insert(clone_item(&FiberGuardMode::HardwareProtNone));
+    let _ = gm_set.insert(FiberGuardMode::Unprotected);
+    let st_def = FiberStackPoolStats::default();
+    ensure(
+        DEFAULT_FIBER_POOL_CAPACITY == 8
+            && FiberSegmentSizing::Small16KiB.usable_bytes() == 16 * 1024
+            && FiberSegmentSizing::Medium64KiB.usable_bytes() == 64 * 1024
+            && FiberSegmentSizing::DemandPaged8MiB.usable_bytes() == 8 * 1024 * 1024
+            && sz_set.len() == 3
+            && gm_set.len() == 2
+            && st_def == clone_item(&st_def)
+            && !format!("{sz_set:?}{gm_set:?}{st_def:?}").is_empty(),
+        "FiberSegmentSizing, FiberGuardMode, and FiberStackPoolStats traits",
+    )?;
+
+    let mut pool = FiberStackPool::new(
+        SimulatedMemoryPort::new(),
+        FiberSegmentSizing::Small16KiB,
+        FiberGuardMode::Unprotected,
+        1,
+    );
+    pool.memory_port().inject_fail_after(0);
+    ensure(pool.acquire().is_err(), "pool miss OOM propagated")?;
+
+    let s1 = pool.acquire()?;
+    let s2 = pool.acquire()?;
+    ensure(
+        s1 == clone_item(&s1)
+            && s1 != s2
+            && s1.usable_byte_len() == 16 * 1024
+            && s1.guard_bytes() == 0
+            && s1.stack_top_aligned16() > s1.usable_base_addr()
+            && !s1.usable_base_ptr().is_null()
+            && pool.stats().pool_misses == 2
+            && !format!("{pool:?}{s1:?}").is_empty(),
+        "PooledFiberStack accessors & pool misses",
+    )?;
+
+    // SAFETY: `s1` and `s2` are idle test segments with no active hardware context.
+    unsafe {
+        pool.recycle(s1)?;
+        ensure(
+            pool.cached_count() == 1 && pool.stats().recycled == 1,
+            "recycled s1 into capacity-1 freelist",
+        )?;
+        pool.recycle(s2)?;
+        ensure(
+            pool.cached_count() == 1 && pool.stats().evictions == 1,
+            "capacity cap evicted s2",
+        )?;
+    }
+
+    let reused = pool.acquire()?;
+    ensure(
+        reused == s1 && pool.cached_count() == 0 && pool.stats().pool_hits == 1,
+        "pool hit reused s1 in O(1)",
+    )?;
+
+    exercise_fiber_pool_growth_and_hardware_guard(&mut pool, reused)
+}
+
+/// Exercises `FiberStackPool::grow_segment` frame relocation, error rollbacks, and `HardwareProtNone`.
+///
+/// # Arguments
+/// * `pool` - Simulated [`olang_rt::ffi::fiber_engine::FiberStackPool`].
+/// * `seg` - Active [`olang_rt::ffi::fiber_engine::PooledFiberStack`] segment.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn exercise_fiber_pool_growth_and_hardware_guard(
+    pool: &mut olang_rt::ffi::fiber_engine::FiberStackPool<SimulatedMemoryPort>,
+    seg: olang_rt::ffi::fiber_engine::PooledFiberStack,
+) -> OlangResult<()> {
+    use olang_rt::ffi::fiber_engine::{FiberGuardMode, FiberSegmentSizing, FiberStackPool};
+
+    // SAFETY: Exercising `grow_segment` bounds error, 0-byte growth, active FP-chain relocation, and release rollback.
+    unsafe {
+        ensure(
+            pool.grow_segment(seg, seg.usable_byte_len().saturating_add(8), 32 * 1024)
+                .is_err(),
+            "grow_segment rejects active_bytes > usable_byte_len",
+        )?;
+
+        // Write two words in the top 16 bytes: an interior frame link + an unrelated immediate constant!
+        let old_end = seg.usable_base_addr().saturating_add(seg.usable_byte_len());
+        let slot_fp = ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(16));
+        let slot_imm = ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(8));
+        slot_fp.write(old_end.saturating_sub(8));
+        slot_imm.write(0x1234);
+
+        let grown = pool.grow_segment(seg, 16, 64 * 1024)?;
+        let new_end = grown
+            .usable_base_addr()
+            .saturating_add(grown.usable_byte_len());
+        let new_fp = ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(16)).read();
+        let new_imm = ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(8)).read();
+        ensure(
+            grown.usable_byte_len() == 64 * 1024
+                && new_fp == new_end.saturating_sub(8)
+                && new_imm == 0x1234
+                && pool.stats().growth_events == 1,
+            "grow_segment relocated interior FP link and preserved non-pointer word",
+        )?;
+
+        // Zero-active-bytes growth + release failure rollback:
+        let grown2 = pool.grow_segment(grown, 0, 128 * 1024)?;
+        pool.memory_port().inject_release_failure();
+        ensure(
+            pool.grow_segment(grown2, 0, 256 * 1024).is_err(),
+            "grow_segment propagates release failure cleanly",
+        )?;
+
+        // Oversized grown segment evicts on recycle; also keep 1 idle segment for `Drop`:
+        let s_keep = pool.acquire()?;
+        let s_grow = pool.acquire()?;
+        let s_big = pool.grow_segment(s_grow, 0, 32 * 1024)?;
+        pool.recycle(s_big)?;
+        pool.recycle(s_keep)?;
+    }
+
+    // SimulatedMemoryPort + `HardwareProtNone` exercises `arena.region_id() != 0` guard skip:
+    let mut sim_hw_pool = FiberStackPool::new(
+        SimulatedMemoryPort::new(),
+        FiberSegmentSizing::Small16KiB,
+        FiberGuardMode::HardwareProtNone,
+        1,
+    );
+    let sim_hw_seg = sim_hw_pool.acquire()?;
+    // SAFETY: `sim_hw_seg` is idle.
+    unsafe { sim_hw_pool.recycle(sim_hw_seg)? };
+
+    // Real `HostMemoryPort` + `HardwareProtNone` guard-page mapping, recycle, and `Drop`:
+    let mut hw_pool = FiberStackPool::new(
+        HostMemoryPort,
+        FiberSegmentSizing::Medium64KiB,
+        FiberGuardMode::HardwareProtNone,
+        2,
+    );
+    let hw_seg = hw_pool.acquire()?;
+    ensure(
+        hw_seg.guard_bytes() >= 4096 && hw_seg.usable_byte_len() == 64 * 1024,
+        "HardwareProtNone reserves OS guard page",
+    )?;
+    // SAFETY: `hw_seg` has no active context; recycling exercises `Drop` unprotection & `munmap`.
+    unsafe { hw_pool.recycle(hw_seg) }
+}

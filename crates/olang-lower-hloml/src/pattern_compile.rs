@@ -178,6 +178,34 @@ pub fn bind_pattern_with_sem_ty(
     scrut: ScrutineeSpec,
     span: SourceSpan,
 ) -> OlangResult<()> {
+    let mut unwrapped = pat_id;
+    while let Pattern::Constraint { pat, .. } = &ctx.ast.get(unwrapped)?.kind {
+        unwrapped = *pat;
+    }
+    match &ctx.ast.get(unwrapped)?.kind {
+        Pattern::Any => return Ok(()),
+        Pattern::Var(v) => {
+            ctx.val_env.insert(value_name_str(v), scrut.val);
+            return Ok(());
+        }
+        Pattern::Alias { .. }
+        | Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::Tuple { .. }
+        | Pattern::Construct { .. }
+        | Pattern::PolyVariant { .. }
+        | Pattern::Record { .. }
+        | Pattern::Array { .. }
+        | Pattern::Or { .. }
+        | Pattern::Constraint { .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::Lazy(_)
+        | Pattern::Exception(_)
+        | Pattern::Effect { .. }
+        | Pattern::UnpackModule { .. }
+        | Pattern::Open { .. } => {}
+    }
+
     let (fail_blk, _) = fb.create_block(&[]);
     let mut bindings = PatBindings::default();
     compile_single_pattern(ctx, fb, pat_id, scrut, fail_blk, &mut bindings)?;

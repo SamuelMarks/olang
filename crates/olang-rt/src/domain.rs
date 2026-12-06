@@ -22,8 +22,8 @@ use crate::value::RuntimeValue;
 /// Sentinel stored in [`CamlDomainState::young_limit`] (`u64::MAX`) to trigger a safepoint/GC poll.
 pub const STW_INTERRUPT_LIMIT: u64 = u64::MAX;
 
-/// Default per-domain minor heap size in bytes (`256 KiB` = `32,768` 64-bit words).
-pub const DEFAULT_MINOR_HEAP_BYTES: usize = 256 * 1024;
+/// Default per-domain minor heap size in bytes (`2 MiB` = `262,144` 64-bit words, matching OCaml 5.5.2).
+pub const DEFAULT_MINOR_HEAP_BYTES: usize = 2 * 1024 * 1024;
 
 /// Byte offset of `young_ptr` inside [`CamlDomainState`] (`0`).
 pub const OFFSET_YOUNG_PTR: usize = core::mem::offset_of!(CamlDomainState, young_ptr);
@@ -88,6 +88,8 @@ pub struct CamlDomainState {
     pub local_roots: *mut CamlRootsBlock,
     /// Offset `80`: Unique non-negative integer identifier of this domain (`0` for main domain).
     pub domain_id: usize,
+    /// Offset `88`: Thread-local active `BiBOP` slab cache per [`crate::gc_slab::PoolSizeClass`].
+    pub major_slab_cache: crate::gc_slab::DomainMajorSlabCache,
 }
 
 // SAFETY: Each `CamlDomainState` is mutated locally by its owning mutator domain or inspected while
@@ -124,6 +126,7 @@ impl CamlDomainState {
             remembered_set: core::ptr::null_mut(),
             local_roots: core::ptr::null_mut(),
             domain_id: domain_id.0,
+            major_slab_cache: crate::gc_slab::DomainMajorSlabCache::new(),
         }
     }
 

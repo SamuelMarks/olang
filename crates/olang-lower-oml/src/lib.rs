@@ -19,11 +19,15 @@ pub mod mlir_parser;
 pub mod oml_passes;
 /// `oml -> llvm` dialect conversion, inline bump allocation, frametables, and tail-call preservation.
 pub mod oml_to_llvm;
+/// Non-escaping mutable `ref` SROA promotion (`hloml-sroa-refs`) and dead-block simplification.
+pub mod sroa_refs;
 
 use olang_error::OlangResult;
 use olang_mlir::{
-    DialectsRegistered, MlirBackendPort, MlirEngine, VerifiedMlirText, builder::MlirModuleSpec,
+    DialectsRegistered, MlirBackendPort, MlirEngine, PersistentMlirSession, VerifiedMlirText,
+    builder::MlirModuleSpec,
 };
+pub use olang_types::compiler::GcRootLoweringMode;
 use olang_types::{compiler::OptPassPipeline, paths::MlirSourcePath};
 
 use crate::{
@@ -31,7 +35,15 @@ use crate::{
     hloml_to_oml::convert_hloml_to_oml,
     mlir_parser::parse_verified_mlir_to_spec,
     oml_passes::optimize_oml,
-    oml_to_llvm::{convert_oml_to_llvm_verified, sanitize_frametable_unit},
+    oml_to_llvm::{
+        convert_oml_to_llvm_verified, convert_oml_to_llvm_verified_with_mode,
+        sanitize_frametable_unit,
+    },
+};
+pub use crate::{
+    hloml_passes::{optimize_hloml_for_oml, stack_alloc_locals},
+    oml_passes::{compute_gc_leaf_set, elide_provable_float_array_bounds},
+    oml_to_llvm::{convert_oml_to_llvm_in_memory, convert_oml_to_llvm_with_builder},
 };
 
 /// Returns the canonical crate identifier for `olang-lower-oml`.
@@ -41,6 +53,60 @@ use crate::{
 #[must_use]
 pub const fn crate_id() -> &'static str {
     "olang-lower-oml"
+}
+
+/// Executes `--hloml-stack-alloc` over textual MLIR source using a typestate-verified [`MlirEngine`].
+///
+/// Forwards local tuple/ADT scalar projections and promotes remaining non-escaping,
+/// non-loop-carried aggregates to `hloml.stack_construct_tuple` and `hloml.stack_construct_adt`.
+///
+/// # Arguments
+/// * `unit_label` - Source filename or `"<stdin>"` label.
+/// * `source` - Raw textual MLIR input.
+/// * `engine` - Typestate-verified [`MlirEngine<'_, DialectsRegistered>`].
+///
+/// # Returns
+/// Stack-promoted and MLIR-verified [`VerifiedMlirText`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on MLIR parse or dialect verification failure.
+pub fn run_hloml_stack_alloc(
+    unit_label: &str,
+    source: &str,
+    engine: &MlirEngine<'_, DialectsRegistered>,
+) -> OlangResult<VerifiedMlirText> {
+    let initial_verified = if unit_label == "<stdin>" {
+        engine.parse_and_verify_stdin(source)?
+    } else {
+        let path = MlirSourcePath::new(unit_label)?;
+        engine.parse_and_verify_module(&path, source)?
+    };
+    let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
+    let promoted = stack_alloc_locals(&spec);
+    engine.build_and_verify_module(unit_label, &promoted)
+}
+
+/// Optimizes a `hloml` [`MlirModuleSpec`] with [`optimize_hloml_for_oml`] (`--hloml-stack-alloc`)
+/// and verifies the resulting `hloml` MLIR text.
+///
+/// # Arguments
+/// * `unit_name` - Compilation unit label.
+/// * `hloml_spec` - Lowered `hloml` [`MlirModuleSpec`].
+/// * `backend` - Mutable [`MlirBackendPort`] instance.
+///
+/// # Returns
+/// Verified `hloml` [`VerifiedMlirText`] with stack-promoted local aggregates.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on dialect registration or MLIR verification failure.
+pub fn lower_hloml_spec_with_stack_alloc(
+    unit_name: &str,
+    hloml_spec: &MlirModuleSpec,
+    backend: &mut dyn MlirBackendPort,
+) -> OlangResult<VerifiedMlirText> {
+    let engine = MlirEngine::<olang_mlir::Unregistered>::new(backend).register_olang_dialects()?;
+    let promoted = optimize_hloml_for_oml(hloml_spec);
+    engine.build_and_verify_module(unit_name, &promoted)
 }
 
 /// Executes an [`OptPassPipeline`] over textual MLIR source using a typestate-verified [`MlirEngine`].
@@ -76,6 +142,11 @@ pub fn run_opt_pipeline(
             let canon = canonicalize_hloml(&spec);
             engine.build_and_verify_module(unit_label, &canon)
         }
+        OptPassPipeline::HlomlSroaRefs => {
+            let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
+            let sroa = sroa_refs::sroa_local_refs(&spec);
+            engine.build_and_verify_module(unit_label, &sroa)
+        }
         OptPassPipeline::HlomlOptimize => {
             let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
             let opt = optimize_hloml(&spec);
@@ -96,6 +167,16 @@ pub fn run_opt_pipeline(
             let unit_stem = unit_label.strip_suffix(".mlir").unwrap_or(unit_label);
             convert_oml_to_llvm_verified(unit_stem, &spec, engine)
         }
+        OptPassPipeline::ConvertOmlToLlvmStatepoints => {
+            let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
+            let unit_stem = unit_label.strip_suffix(".mlir").unwrap_or(unit_label);
+            convert_oml_to_llvm_verified_with_mode(
+                unit_stem,
+                &spec,
+                GcRootLoweringMode::StatepointStackmaps,
+                engine,
+            )
+        }
         OptPassPipeline::FullO2Pipeline => {
             let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
             let hloml_opt = optimize_hloml(&spec);
@@ -103,7 +184,12 @@ pub fn run_opt_pipeline(
             let oml_opt = optimize_oml(&oml_raw);
             let _verified_oml = engine.build_and_verify_module(unit_label, &oml_opt)?;
             let unit_stem = unit_label.strip_suffix(".mlir").unwrap_or(unit_label);
-            convert_oml_to_llvm_verified(unit_stem, &oml_opt, engine)
+            convert_oml_to_llvm_verified_with_mode(
+                unit_stem,
+                &oml_opt,
+                GcRootLoweringMode::StatepointStackmaps,
+                engine,
+            )
         }
     }
 }
@@ -155,5 +241,40 @@ pub fn lower_hloml_spec_to_llvm_dialect(
     let oml_opt = optimize_oml(&oml_raw);
     let _verified_oml = engine.build_and_verify_module(unit_name, &oml_opt)?;
     let clean_unit = sanitize_frametable_unit(unit_name);
-    convert_oml_to_llvm_verified(&clean_unit, &oml_opt, &engine)
+    convert_oml_to_llvm_verified_with_mode(
+        &clean_unit,
+        &oml_opt,
+        GcRootLoweringMode::StatepointStackmaps,
+        &engine,
+    )
+}
+
+/// Optimizes and lowers a `hloml` [`MlirModuleSpec`] directly to an in-memory verified
+/// `melior::ir::Module<'c>` inside `session` without intermediate textual MLIR round-trips.
+///
+/// # Arguments
+/// * `unit_name` - Compilation unit label (used for `@olang_frametable_<unit>`).
+/// * `hloml_spec` - High-level `hloml` [`MlirModuleSpec`].
+/// * `session` - Persistent [`PersistentMlirSession`] context.
+///
+/// # Returns
+/// Verified in-memory [`melior::ir::Module`] in the MLIR `llvm` dialect.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on lowering or MLIR verification failure.
+pub fn lower_hloml_spec_to_llvm_in_memory<'c>(
+    unit_name: &str,
+    hloml_spec: &MlirModuleSpec,
+    session: &'c PersistentMlirSession,
+) -> OlangResult<melior::ir::Module<'c>> {
+    let hloml_opt = optimize_hloml(hloml_spec);
+    let oml_raw = convert_hloml_to_oml(&hloml_opt)?;
+    let oml_opt = optimize_oml(&oml_raw);
+    let clean_unit = sanitize_frametable_unit(unit_name);
+    convert_oml_to_llvm_in_memory(
+        &clean_unit,
+        &oml_opt,
+        GcRootLoweringMode::StatepointStackmaps,
+        session,
+    )
 }

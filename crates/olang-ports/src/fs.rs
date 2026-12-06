@@ -2,11 +2,22 @@
 //! Filesystem port trait, OS `std::fs` implementation, and fault-injecting `InMemoryFs` fake.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use olang_error::{OlangError, OlangResult};
+
+/// Lightweight filesystem `stat` fingerprint `(byte_len, mtime_secs, mtime_nanos)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileStatMetadata {
+    /// File size in bytes.
+    pub byte_len: u64,
+    /// Last-modification timestamp seconds relative to `UNIX_EPOCH`.
+    pub mtime_secs: i64,
+    /// Last-modification subsecond nanoseconds (`0..1_000_000_000`).
+    pub mtime_nanos: u32,
+}
 
 /// Abstract filesystem interface enabling deterministic I/O fault injection in tests.
 pub trait FsPort: std::fmt::Debug + Send + Sync {
@@ -100,6 +111,18 @@ pub trait FsPort: std::fmt::Debug + Send + Sync {
     /// # Returns
     /// `true` if `path` exists and has an executable bit set.
     fn is_executable(&self, path: &Path) -> bool;
+
+    /// Queries `(byte_len, mtime_secs, mtime_nanos)` metadata for `path` without reading file contents.
+    ///
+    /// # Arguments
+    /// * `path` - Regular file path to `stat`.
+    ///
+    /// # Returns
+    /// [`FileStatMetadata`] snapshot.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] if `path` does not exist or `stat` fails.
+    fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata>;
 }
 
 /// Production [`FsPort`] backed by `std::fs`.
@@ -169,6 +192,15 @@ impl FsPort for StdFs {
     fn is_executable(&self, path: &Path) -> bool {
         std::fs::metadata(path).is_ok_and(|meta| (meta.permissions().mode() & 0o111) != 0)
     }
+
+    fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata> {
+        let meta = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
+        Ok(FileStatMetadata {
+            byte_len: meta.len(),
+            mtime_secs: meta.mtime(),
+            mtime_nanos: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+        })
+    }
 }
 
 /// Mutable internal state for [`InMemoryFs`].
@@ -176,6 +208,10 @@ impl FsPort for StdFs {
 struct InMemoryFsState {
     /// Stored file byte contents keyed by path.
     files: BTreeMap<PathBuf, Vec<u8>>,
+    /// Virtual `(mtime_secs, mtime_nanos)` timestamps keyed by path.
+    mtimes: BTreeMap<PathBuf, (i64, u32)>,
+    /// Monotonic virtual timestamp counter incremented on each [`InMemoryFs::write_bytes`].
+    next_mtime_tick: i64,
     /// Created directory paths.
     dirs: BTreeSet<PathBuf>,
     /// Paths marked executable.
@@ -211,6 +247,20 @@ impl InMemoryFs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .failing_paths
             .insert(path.into());
+    }
+
+    /// Overrides the virtual `(mtime_secs, mtime_nanos)` timestamp for `path` in deterministic cache tests.
+    ///
+    /// # Arguments
+    /// * `path` - Target virtual file path.
+    /// * `mtime_secs` - Simulated modification seconds.
+    /// * `mtime_nanos` - Simulated modification subsecond nanoseconds.
+    pub fn set_virtual_mtime(&self, path: impl Into<PathBuf>, mtime_secs: i64, mtime_nanos: u32) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .mtimes
+            .insert(path.into(), (mtime_secs, mtime_nanos));
     }
 
     /// Acquires the mutex guard and checks whether `path` has an injected I/O fault.
@@ -260,7 +310,13 @@ impl FsPort for InMemoryFs {
         if let Some(parent) = path.parent() {
             guard.dirs.insert(parent.to_path_buf());
         }
+        guard.next_mtime_tick = guard.next_mtime_tick.saturating_add(1);
+        let tick = guard.next_mtime_tick;
         guard.files.insert(path.to_path_buf(), bytes.to_vec());
+        guard.mtimes.insert(
+            path.to_path_buf(),
+            (1_700_000_000_i64.saturating_add(tick), 0),
+        );
         drop(guard);
         Ok(())
     }
@@ -274,6 +330,7 @@ impl FsPort for InMemoryFs {
         let mut guard = self.lock_checked(dir)?;
         guard.dirs.retain(|d| !d.starts_with(dir));
         guard.files.retain(|f, _| !f.starts_with(dir));
+        guard.mtimes.retain(|f, _| !f.starts_with(dir));
         guard.executables.retain(|e| !e.starts_with(dir));
         drop(guard);
         Ok(())
@@ -317,5 +374,23 @@ impl FsPort for InMemoryFs {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .executables
             .contains(path)
+    }
+
+    fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata> {
+        let guard = self.lock_checked(path)?;
+        let Some(bytes) = guard.files.get(path) else {
+            return Err(OlangError::io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "cannot stat missing file"),
+            ));
+        };
+        let byte_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let (mtime_secs, mtime_nanos) = guard.mtimes.get(path).copied().unwrap_or((0, 0));
+        drop(guard);
+        Ok(FileStatMetadata {
+            byte_len,
+            mtime_secs,
+            mtime_nanos,
+        })
     }
 }

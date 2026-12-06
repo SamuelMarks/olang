@@ -987,6 +987,7 @@ fn run_part_b_and_module_edges(
         &mut ctx,
         &mut fb,
         ids.2,
+        ids.2,
         &[CallArg {
             label: ParamLabel::Labeled(lbl_x.clone()),
             expr: ids.0,
@@ -996,6 +997,7 @@ fn run_part_b_and_module_edges(
     let _ = apply_expression(
         &mut ctx,
         &mut fb,
+        ids.1,
         ids.1,
         &[CallArg {
             label: ParamLabel::Nolabel,

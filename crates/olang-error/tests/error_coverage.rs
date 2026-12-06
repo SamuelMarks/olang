@@ -358,3 +358,33 @@ fn frontend_lowering_codegen_and_runtime_variants_format_cleanly() -> OlangResul
     }
     Ok(())
 }
+
+/// Verifies `OlangError::LlvmDialectBuild` construction, `Display`, `Debug`, `source()`, and diagnostic formatting.
+///
+/// # Errors
+/// Returns an [`OlangError`] if formatting, `source()`, or `format_compiler_diagnostic()` behaves unexpectedly.
+#[test]
+fn llvm_dialect_build_error_formats_and_has_no_source() -> OlangResult<()> {
+    let llvm_build_err = OlangError::LlvmDialectBuild {
+        operation: String::from("llvm.func"),
+        reason: String::from("verifier rejected block terminator"),
+    };
+    check(
+        llvm_build_err.to_string()
+            == "LLVM dialect build error in 'llvm.func': verifier rejected block terminator",
+        "LlvmDialectBuild display",
+    )?;
+    check(
+        !format!("{llvm_build_err:?}").is_empty(),
+        "LlvmDialectBuild debug",
+    )?;
+    check(
+        llvm_build_err.source().is_none(),
+        "LlvmDialectBuild sourceless",
+    )?;
+    check(
+        llvm_build_err.format_sema_diagnostic().is_none()
+            && llvm_build_err.format_compiler_diagnostic().is_none(),
+        "LlvmDialectBuild compiler_diagnostic is None",
+    )
+}

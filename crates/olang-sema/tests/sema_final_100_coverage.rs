@@ -1555,3 +1555,260 @@ fn check_checker_error_and_helper_branches() -> OlangResult<()> {
     }
     Ok(())
 }
+
+/// Covers 100% of branches in `apply_package_constraints_to_sig`, `check_pack_module_expr`,
+/// and `unify_package_types` (including `$anon` left/right, functor sigs, missing members, and manifest checks).
+///
+/// # Errors
+/// Propagates unexpected semantic or arena failures.
+#[test]
+fn package_constraints_and_anon_unification_all_branches_covered() -> OlangResult<()> {
+    let ok_src = r"
+module type S = sig
+  type a
+  type other
+  val x : a
+end
+module M : S with type a = int = struct
+  type a = int
+  type other = string
+  let x = 42
+end
+let p1 = (module M : S with type a = int)
+let p2 : (module S with type a = int) = (module M)
+let use_both () =
+  let raw1 = (module M) in
+  let raw2 = (module M) in
+  let k1 : (module S with type a = int) = raw1 in
+  let eq_left = fun (q : (module S with type a = int)) -> if true then q else raw2 in
+  let (module U : S with type a = int) = eq_left k1 in
+  U.x
+";
+    let typed = check_implementation(Path::new("pkg_ok.ml"), ok_src, &SemaConfig::default(), None)?;
+    let cmi_txt = olang_sema::emit_verified_cmi(
+        &typed,
+        Path::new("pkg_ok.ml"),
+        &SemaConfig::default(),
+        None,
+    )?;
+    check(
+        cmi_txt.contains("type a = int"),
+        "with type a = int preserved in canonical .ocmi signature",
+    )?;
+
+    let bad_pack_explicit = r#"
+module type S = sig type a val x : a end
+module M = struct type a = string let x = "no" end
+let bad = (module M : S with type a = int)
+"#;
+    let bad_pack_expected = r#"
+module type S = sig type a val x : a end
+module M = struct type a = string let x = "no" end
+let bad : (module S with type a = int) = (module M)
+"#;
+    for bad_src in [bad_pack_explicit, bad_pack_expected] {
+        check(
+            check_implementation(
+                Path::new("pkg_bad.ml"),
+                bad_src,
+                &SemaConfig::default(),
+                None,
+            )
+            .is_err(),
+            "incompatible with type constraint on packed module rejected",
+        )?;
+    }
+
+    verify_synthetic_package_unify_branches()
+}
+
+/// Exercises synthetic `TypeArena` branches of `apply_package_constraints_to_sig` and `unify_package_types`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any expected error branch unexpectedly succeeds.
+fn verify_synthetic_package_unify_branches() -> OlangResult<()> {
+    let mut arena = TypeArena::new();
+    let int_ty = arena.alloc(Ty::Prim(PrimTy::Int));
+    let str_ty = arena.alloc(Ty::Prim(PrimTy::String));
+
+    let empty_sig = arena.alloc_sig(SemSig::Structure(Box::default()));
+    let func_sig = arena.alloc_sig(SemSig::Functor {
+        param: SemFunctorParam::Unit,
+        result: empty_sig,
+    });
+    let unchanged = olang_sema::modules::apply_package_constraints_to_sig(
+        &mut arena,
+        func_sig,
+        &[(String::from("a"), int_ty)],
+    )?;
+    check(unchanged == func_sig, "functor sig returned unchanged")?;
+
+    let st_a = arena.fresh_stamp();
+    arena.register_type_decl(TypeDeclInfo {
+        stamp: st_a,
+        display_name: String::from("a"),
+        param_vars: Vec::new(),
+        variances: Vec::new(),
+        injectivities: Vec::new(),
+        manifest: None,
+        kind: SemTypeKind::Abstract,
+        private_flag: PrivateFlag::Public,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+    let mut targ_body = ModuleSigBody::default();
+    targ_body.types.insert(String::from("a"), st_a);
+    targ_body
+        .ordered_items
+        .push(SigOrderedItem::Type(String::from("a"), st_a));
+    targ_body
+        .ordered_items
+        .push(SigOrderedItem::Type(String::from("b"), st_a));
+    targ_body
+        .ordered_items
+        .push(SigOrderedItem::Value(String::from("v")));
+    targ_body.values.insert(
+        String::from("v"),
+        olang_sema::types::SigValueEntry {
+            scheme: TypeScheme::mono(int_ty),
+            symbol_id: None,
+        },
+    );
+    let targ_sig = arena.alloc_sig(SemSig::Structure(Box::new(targ_body)));
+    let _ = olang_sema::modules::apply_package_constraints_to_sig(
+        &mut arena,
+        targ_sig,
+        &[(String::from("missing"), int_ty)],
+    )?;
+
+    let pkg_s = arena.alloc(Ty::Package {
+        sig_name: String::from("S"),
+        sig_id: targ_sig,
+        constraints: vec![(String::from("a"), int_ty)],
+    });
+    let pkg_t = arena.alloc(Ty::Package {
+        sig_name: String::from("T"),
+        sig_id: empty_sig,
+        constraints: Vec::new(),
+    });
+    let pkg_anon_func = arena.alloc(Ty::Package {
+        sig_name: String::from("$anon"),
+        sig_id: func_sig,
+        constraints: Vec::new(),
+    });
+    let pkg_anon_missing_ty = arena.alloc(Ty::Package {
+        sig_name: String::from("$anon"),
+        sig_id: empty_sig,
+        constraints: Vec::new(),
+    });
+
+    verify_synthetic_package_unify_rejections(
+        &mut arena,
+        (pkg_s, pkg_t, pkg_anon_func, pkg_anon_missing_ty, empty_sig),
+        int_ty,
+        str_ty,
+    )
+}
+
+/// Checks rejection cases across `$anon` and constrained package types in `unify_package_types`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `candidates` - Tuple `(pkg_s, pkg_t, pkg_anon_func, pkg_anon_missing_ty, empty_sig)`.
+/// * `int_ty` - `int` [`TypeId`].
+/// * `str_ty` - `string` [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError`] if any expected error branch fails to trigger.
+fn verify_synthetic_package_unify_rejections(
+    arena: &mut TypeArena,
+    candidates: (TypeId, TypeId, TypeId, TypeId, olang_sema::types::SigId),
+    int_ty: TypeId,
+    str_ty: TypeId,
+) -> OlangResult<()> {
+    let (pkg_s, pkg_t, pkg_anon_func, pkg_anon_missing_ty, _empty_sig) = candidates;
+    let site = dummy_site();
+    let st_abs = arena.fresh_stamp();
+    arena.register_type_decl(TypeDeclInfo {
+        stamp: st_abs,
+        display_name: String::from("M.a"),
+        param_vars: Vec::new(),
+        variances: Vec::new(),
+        injectivities: Vec::new(),
+        manifest: None,
+        kind: SemTypeKind::Abstract,
+        private_flag: PrivateFlag::Public,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+    let mut body_abs = ModuleSigBody::default();
+    body_abs.types.insert(String::from("a"), st_abs);
+    let sig_abs = arena.alloc_sig(SemSig::Structure(Box::new(body_abs)));
+    let pkg_anon_abs = arena.alloc(Ty::Package {
+        sig_name: String::from("$anon"),
+        sig_id: sig_abs,
+        constraints: Vec::new(),
+    });
+    let st_man_int = arena.fresh_stamp();
+    arena.register_type_decl(TypeDeclInfo {
+        stamp: st_man_int,
+        display_name: String::from("M.a"),
+        param_vars: Vec::new(),
+        variances: Vec::new(),
+        injectivities: Vec::new(),
+        manifest: Some(int_ty),
+        kind: SemTypeKind::Alias(int_ty),
+        private_flag: PrivateFlag::Public,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+    let mut body_missing_val = ModuleSigBody::default();
+    body_missing_val.types.insert(String::from("a"), st_man_int);
+    let sig_missing_val = arena.alloc_sig(SemSig::Structure(Box::new(body_missing_val.clone())));
+    let pkg_anon_missing_val = arena.alloc(Ty::Package {
+        sig_name: String::from("$anon"),
+        sig_id: sig_missing_val,
+        constraints: Vec::new(),
+    });
+
+    body_missing_val.values.insert(
+        String::from("v"),
+        olang_sema::types::SigValueEntry {
+            scheme: TypeScheme::mono(str_ty),
+            symbol_id: None,
+        },
+    );
+    let sig_bad_val = arena.alloc_sig(SemSig::Structure(Box::new(body_missing_val)));
+    let pkg_anon_bad_val = arena.alloc(Ty::Package {
+        sig_name: String::from("$anon"),
+        sig_id: sig_bad_val,
+        constraints: Vec::new(),
+    });
+
+    for bad_cand in [
+        pkg_t,
+        pkg_anon_func,
+        pkg_anon_missing_ty,
+        pkg_anon_abs,
+        pkg_anon_missing_val,
+        pkg_anon_bad_val,
+    ] {
+        check(
+            unify(arena, bad_cand, pkg_s, UnifyMode::Standard, &site).is_err(),
+            "invalid package unification rejected",
+        )?;
+    }
+    check(
+        unify(arena, pkg_s, pkg_anon_bad_val, UnifyMode::Standard, &site).is_err()
+            && unify(
+                arena,
+                pkg_anon_abs,
+                pkg_anon_missing_val,
+                UnifyMode::Standard,
+                &site,
+            )
+            .is_err(),
+        "rhs $anon and dual $anon mismatch rejected",
+    )?;
+    Ok(())
+}

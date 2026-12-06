@@ -48,15 +48,15 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 
 | Benchmark | `ocamlopt 5.5.2` Run | `olang -O2` Run (vs `ocamlopt`) | `olang -O3` Run (vs `ocamlopt`) | Compile Warm (`ocamlopt` / `-O2` / `-O3`) | Peak RSS (`ocamlopt` / `-O2` / `-O3`) | Binary Size (`ocamlopt` / `-O2` / `-O3`) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_int63_scalar_collatz_crc` | 211.75 ms ± 2.74 ms | 166.70 ms ± 3.14 ms (**0.79x**) | 166.01 ms ± 2.06 ms (**0.78x**) | 195.92 ms / 147.04 ms / 144.62 ms | 2.1 MiB / 3.1 MiB / 3.1 MiB | 376 KiB / 2871 KiB / 2871 KiB |
-| `02_effect_linear_state_reader` | 25.13 ms ± 1.04 ms | 107.51 ms ± 2.20 ms (**4.28x**) | 111.49 ms ± 2.80 ms (**4.44x**) | 248.85 ms / 146.03 ms / 149.78 ms | 4.7 MiB / 26.1 MiB / 26.1 MiB | 1061 KiB / 2909 KiB / 2909 KiB |
-| `03_functor_monoid_specialization` | 20.59 ms ± 0.24 ms | 294.70 ms ± 9.87 ms (**14.31x**) | 294.22 ms ± 11.20 ms (**14.29x**) | 205.48 ms / 245.99 ms / 242.33 ms | 2.1 MiB / 33.7 MiB / 33.7 MiB | 377 KiB / 2890 KiB / 2890 KiB |
-| `04_float_nbody_simd` | 12.29 ms ± 0.99 ms | 847.02 ms ± 27.39 ms (**68.95x**) | 806.59 ms ± 17.31 ms (**65.66x**) | 212.96 ms / 300.94 ms / 293.16 ms | 2.3 MiB / 10.5 MiB / 10.5 MiB | 528 KiB / 3496 KiB / 3496 KiB |
-| `05_adt_binary_tree_gc` | 12.38 ms ± 1.27 ms | 226.69 ms ± 8.75 ms (**18.31x**) | 227.69 ms ± 4.42 ms (**18.39x**) | 199.44 ms / 165.41 ms / 177.77 ms | 4.9 MiB / 83.5 MiB / 83.5 MiB | 376 KiB / 2887 KiB / 2887 KiB |
-| `06_higher_order_closures` | 10.18 ms ± 1.09 ms | 96.03 ms ± 3.04 ms (**9.43x**) | 97.29 ms ± 1.75 ms (**9.55x**) | 208.13 ms / 191.36 ms / 189.21 ms | 2.2 MiB / 4.0 MiB / 4.0 MiB | 528 KiB / 3215 KiB / 3231 KiB |
-| `07_stdlib_hashtbl_map` | 9.18 ms ± 1.69 ms | 103.02 ms ± 2.22 ms (**11.22x**) | 103.63 ms ± 1.87 ms (**11.29x**) | 254.22 ms / 205.49 ms / 207.79 ms | 3.6 MiB / 26.9 MiB / 26.8 MiB | 1259 KiB / 3669 KiB / 3685 KiB |
-| `08_multicore_domains_atomics` | 10.10 ms ± 1.34 ms | 21.98 ms ± 1.92 ms (**2.18x**) | 21.08 ms ± 1.74 ms (**2.09x**) | 209.20 ms / 184.97 ms / 180.97 ms | 3.7 MiB / 6.0 MiB / 6.0 MiB | 611 KiB / 3353 KiB / 3353 KiB |
-| **TOTAL / MAX-RSS / AVG-SIZE** | **311.60 ms** | **1863.66 ms (5.98x)** | **1828.00 ms (5.87x)** | **1734.20 ms / 1587.21 ms / 1585.63 ms** | **4.9 MiB / 83.5 MiB / 83.5 MiB** | **640 KiB / 3161 KiB / 3165 KiB** |
+| `01_int63_scalar_collatz_crc` | 239.96 ms ± 1.03 ms | 64.76 ms ± 0.88 ms (**0.27x**) | 61.20 ms ± 1.20 ms (**0.26x**) | 230.66 ms / 131.17 ms / 135.65 ms | 2.1 MiB / 3.5 MiB / 3.7 MiB | 376 KiB / 1190 KiB / 1190 KiB |
+| `02_effect_linear_state_reader` | 26.85 ms ± 2.01 ms | 14.31 ms ± 3.79 ms (**0.53x**) | 10.96 ms ± 2.28 ms (**0.41x**) | 308.32 ms / 119.20 ms / 120.87 ms | 4.6 MiB / 3.8 MiB / 3.8 MiB | 1061 KiB / 1206 KiB / 1206 KiB |
+| `03_functor_monoid_specialization` | 22.27 ms ± 0.95 ms | 26.02 ms ± 1.93 ms (**1.17x**) | 22.39 ms ± 3.70 ms (**1.01x**) | 233.44 ms / 178.79 ms / 192.24 ms | 2.1 MiB / 3.7 MiB / 3.7 MiB | 377 KiB / 1190 KiB / 1190 KiB |
+| `04_float_nbody_simd` | 12.38 ms ± 1.37 ms | 17.05 ms ± 1.37 ms (**1.38x**) | 16.07 ms ± 3.80 ms (**1.30x**) | 243.29 ms / 204.04 ms / 213.54 ms | 2.3 MiB / 6.0 MiB / 6.5 MiB | 528 KiB / 1985 KiB / 2017 KiB |
+| `05_adt_binary_tree_gc` | 11.79 ms ± 0.42 ms | 22.70 ms ± 4.19 ms (**1.93x**) | 25.35 ms ± 2.40 ms (**2.15x**) | 257.25 ms / 152.54 ms / 137.10 ms | 4.9 MiB / 6.7 MiB / 6.7 MiB | 376 KiB / 1190 KiB / 1190 KiB |
+| `06_higher_order_closures` | 9.02 ms ± 0.70 ms | 20.97 ms ± 3.46 ms (**2.33x**) | 20.25 ms ± 3.86 ms (**2.25x**) | 220.54 ms / 143.28 ms / 150.46 ms | 2.2 MiB / 5.8 MiB / 5.8 MiB | 528 KiB / 1758 KiB / 1774 KiB |
+| `07_stdlib_hashtbl_map` | 12.74 ms ± 0.88 ms | 36.94 ms ± 5.25 ms (**2.90x**) | 32.86 ms ± 2.93 ms (**2.58x**) | 272.79 ms / 132.15 ms / 127.53 ms | 3.6 MiB / 10.3 MiB / 10.3 MiB | 1259 KiB / 2298 KiB / 2346 KiB |
+| `08_multicore_domains_atomics` | 8.30 ms ± 0.59 ms | 19.37 ms ± 5.29 ms (**2.33x**) | 21.64 ms ± 2.62 ms (**2.61x**) | 215.84 ms / 129.45 ms / 131.43 ms | 3.6 MiB / 7.6 MiB / 7.5 MiB | 611 KiB / 1873 KiB / 1905 KiB |
+| **TOTAL / MAX-RSS / AVG-SIZE** | **343.29 ms** | **222.11 ms (0.65x)** | **210.71 ms (0.61x)** | **1982.13 ms / 1190.63 ms / 1208.81 ms** | **4.9 MiB / 10.3 MiB / 10.3 MiB** | **640 KiB / 1586 KiB / 1602 KiB** |
 
 <!-- BENCHMARK_TABLE_END -->
 

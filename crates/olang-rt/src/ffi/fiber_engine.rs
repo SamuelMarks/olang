@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use olang_error::OlangResult;
+use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::{ArchCatchOutcome, HostFiberArchPort};
@@ -21,14 +21,416 @@ use super::{
     with_global_inner, with_thread_domain, write_block_words_unchecked,
 };
 
-/// Virtual `mmap` stack size per hardware fiber (`128 MiB`, demand-paged by OS kernel for `100,000+` frames).
-const HW_FIBER_STACK_BYTES: usize = 128 * 1024 * 1024;
+/// Default maximum number of reusable fiber stack segments retained per domain in [`FiberStackPool`].
+pub const DEFAULT_FIBER_POOL_CAPACITY: usize = 8;
 
 /// Root fiber identifier representing the OS thread's initial call stack.
 const ROOT_HW_FIBER_ID: u64 = 0;
 
 /// Sentinel stored in `Field(k, 0)` once a one-shot continuation `k` has been consumed.
 const CONSUMED_CONT_SENTINEL: i64 = -1;
+
+/// Validated usable byte sizing class for pooled per-domain fiber stack segments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FiberSegmentSizing {
+    /// Compact `16 KiB` usable segment (`16,384` bytes).
+    Small16KiB,
+    /// Standard `64 KiB` usable segment (`65,536` bytes).
+    Medium64KiB,
+    /// Demand-paged `8 MiB` virtual segment (`16 KiB` initial RSS, supporting `100,000+` native frames).
+    DemandPaged8MiB,
+}
+
+impl FiberSegmentSizing {
+    /// Returns the usable stack capacity in bytes for this sizing class.
+    ///
+    /// # Returns
+    /// Usable stack size in bytes.
+    #[must_use]
+    pub const fn usable_bytes(self) -> usize {
+        match self {
+            Self::Small16KiB => 16 * 1024,
+            Self::Medium64KiB => 64 * 1024,
+            Self::DemandPaged8MiB => 8 * 1024 * 1024,
+        }
+    }
+}
+
+/// Guard-page protection policy at the low-address base of each pooled [`PooledFiberStack`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FiberGuardMode {
+    /// Reserves one OS virtual page at the bottom of `mmap`-backed segments protected with `PROT_NONE`.
+    HardwareProtNone,
+    /// Allocates usable stack bytes without `mprotect` (safe on heap-backed [`crate::ports::SimulatedMemoryPort`]).
+    Unprotected,
+}
+
+/// Telemetry counters recorded by a per-domain [`FiberStackPool`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FiberStackPoolStats {
+    /// Number of `acquire` calls satisfied in $O(1)$ from the domain-local freelist (`0` syscalls).
+    pub pool_hits: u64,
+    /// Number of `acquire` calls that allocated a fresh segment from [`OsMemoryPort`].
+    pub pool_misses: u64,
+    /// Number of completed fiber segments returned to the domain-local freelist.
+    pub recycled: u64,
+    /// Number of segments unmapped via [`OsMemoryPort::release_arena`] (capacity cap or grown segment).
+    pub evictions: u64,
+    /// Number of dynamic segment growth reallocations performed via [`FiberStackPool::grow_segment`].
+    pub growth_events: u64,
+}
+
+/// Reusable fiber stack segment managed by [`FiberStackPool`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PooledFiberStack {
+    /// Underlying [`ArenaRegion`] encompassing optional guard page + usable stack bytes.
+    arena: ArenaRegion,
+    /// Lowest writable byte address above any guard page.
+    usable_base_addr: usize,
+    /// Writable stack byte capacity (`[usable_base_addr .. usable_base_addr + usable_byte_len)`).
+    usable_byte_len: usize,
+    /// Leading `PROT_NONE` guard byte length (`0` when [`FiberGuardMode::Unprotected`]).
+    guard_bytes: usize,
+}
+
+impl PooledFiberStack {
+    /// Returns the lowest writable byte pointer of this stack segment.
+    ///
+    /// # Returns
+    /// Writable base `*mut u8`.
+    #[must_use]
+    pub const fn usable_base_ptr(&self) -> *mut u8 {
+        core::ptr::with_exposed_provenance_mut::<u8>(self.usable_base_addr)
+    }
+
+    /// Returns the lowest writable byte address of this stack segment.
+    ///
+    /// # Returns
+    /// Writable base address.
+    #[must_use]
+    pub const fn usable_base_addr(&self) -> usize {
+        self.usable_base_addr
+    }
+
+    /// Returns the writable stack byte capacity of this segment.
+    ///
+    /// # Returns
+    /// Usable byte length.
+    #[must_use]
+    pub const fn usable_byte_len(&self) -> usize {
+        self.usable_byte_len
+    }
+
+    /// Returns the 16-byte-aligned top-of-stack address (`usable_base_addr + usable_byte_len`).
+    ///
+    /// # Returns
+    /// Initial downward-growing stack top address.
+    #[must_use]
+    pub const fn stack_top_aligned16(&self) -> usize {
+        self.usable_base_addr.saturating_add(self.usable_byte_len) & !15_usize
+    }
+
+    /// Returns the leading guard-page size in bytes (`0` if unprotected).
+    ///
+    /// # Returns
+    /// Guard page byte count.
+    #[must_use]
+    pub const fn guard_bytes(&self) -> usize {
+        self.guard_bytes
+    }
+}
+
+/// Queries the host OS virtual memory page size (`4096` or `16384`).
+///
+/// # Returns
+/// Power-of-two OS page size in bytes.
+#[must_use]
+fn host_vm_page_bytes() -> usize {
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a pure thread-safe query.
+        let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        usize::try_from(raw).unwrap_or(4096)
+    }
+    #[cfg(not(unix))]
+    {
+        4096
+    }
+}
+
+/// Applies or removes `PROT_NONE` guard protection on `[arena.base_ptr() .. +guard_bytes)` when
+/// `guard_bytes > 0` and `arena` is an OS `mmap` mapping (`region_id == 0`).
+///
+/// # Arguments
+/// * `arena` - Backing [`ArenaRegion`].
+/// * `guard_bytes` - Guard region byte count at `arena.base_ptr()`.
+/// * `prot_flags` - POSIX `libc::PROT_*` protection mask.
+fn set_guard_page_protection(arena: ArenaRegion, guard_bytes: usize, prot_flags: libc::c_int) {
+    #[cfg(unix)]
+    if guard_bytes > 0 && arena.region_id() == 0 {
+        // SAFETY: `arena.base_ptr()` is page-aligned and `[0..guard_bytes)` lies inside `arena`.
+        let _ = unsafe {
+            libc::mprotect(
+                arena.base_ptr().cast::<libc::c_void>(),
+                guard_bytes,
+                prot_flags,
+            )
+        };
+    }
+}
+
+/// Per-domain reusable fiber stack pool eliminating per-handler `mmap`/`munmap` churn.
+#[derive(Debug)]
+pub struct FiberStackPool<M: OsMemoryPort> {
+    /// Backing [`OsMemoryPort`] arena provider.
+    memory: M,
+    /// Baseline segment sizing class (`16 KiB` / `64 KiB` / `8 MiB`).
+    sizing: FiberSegmentSizing,
+    /// Guard-page protection mode.
+    guard_mode: FiberGuardMode,
+    /// Maximum idle segments retained in `free_list` before `munmap` eviction.
+    max_cached: usize,
+    /// LIFO freelist keeping cache-warm stack segments ready for $O(1)$ reuse.
+    free_list: Vec<PooledFiberStack>,
+    /// Cumulative hit/miss/recycle/evict/growth counters.
+    stats: FiberStackPoolStats,
+}
+
+impl<M: OsMemoryPort> FiberStackPool<M> {
+    /// Creates an empty [`FiberStackPool`] parameterized over `memory`, `sizing`, `guard_mode`, and `max_cached`.
+    ///
+    /// # Arguments
+    /// * `memory` - [`OsMemoryPort`] arena allocator.
+    /// * `sizing` - Baseline [`FiberSegmentSizing`].
+    /// * `guard_mode` - [`FiberGuardMode`] guard-page policy.
+    /// * `max_cached` - Maximum idle segments cached before unmapping.
+    ///
+    /// # Returns
+    /// Fresh [`FiberStackPool`].
+    #[must_use]
+    pub const fn new(
+        memory: M,
+        sizing: FiberSegmentSizing,
+        guard_mode: FiberGuardMode,
+        max_cached: usize,
+    ) -> Self {
+        Self {
+            memory,
+            sizing,
+            guard_mode,
+            max_cached,
+            free_list: Vec::new(),
+            stats: FiberStackPoolStats {
+                pool_hits: 0,
+                pool_misses: 0,
+                recycled: 0,
+                evictions: 0,
+                growth_events: 0,
+            },
+        }
+    }
+
+    /// Borrows the underlying [`OsMemoryPort`].
+    ///
+    /// # Returns
+    /// Reference to `M`.
+    #[must_use]
+    pub const fn memory_port(&self) -> &M {
+        &self.memory
+    }
+
+    /// Returns a snapshot of [`FiberStackPoolStats`].
+    ///
+    /// # Returns
+    /// Current [`FiberStackPoolStats`].
+    #[must_use]
+    pub const fn stats(&self) -> FiberStackPoolStats {
+        self.stats
+    }
+
+    /// Returns the number of idle segments currently cached in the freelist.
+    ///
+    /// # Returns
+    /// Cached segment count (`0..=max_cached`).
+    #[must_use]
+    pub const fn cached_count(&self) -> usize {
+        self.free_list.len()
+    }
+
+    /// Allocates a fresh segment of `usable_bytes` from `self.memory` and configures its guard page.
+    ///
+    /// # Arguments
+    /// * `usable_bytes` - Writable stack byte capacity.
+    ///
+    /// # Returns
+    /// Newly mapped [`PooledFiberStack`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `OsMemoryPort::allocate_arena` fails.
+    fn map_segment(&self, usable_bytes: usize) -> OlangResult<PooledFiberStack> {
+        let guard_bytes = match self.guard_mode {
+            FiberGuardMode::HardwareProtNone => host_vm_page_bytes(),
+            FiberGuardMode::Unprotected => 0,
+        };
+        let align = guard_bytes.max(4096);
+        let total_bytes = usable_bytes.saturating_add(guard_bytes);
+        let arena = self.memory.allocate_arena(total_bytes, align)?;
+        set_guard_page_protection(arena, guard_bytes, libc::PROT_NONE);
+        let usable_base_addr = arena
+            .base_ptr()
+            .expose_provenance()
+            .saturating_add(guard_bytes);
+        Ok(PooledFiberStack {
+            arena,
+            usable_base_addr,
+            usable_byte_len: usable_bytes,
+            guard_bytes,
+        })
+    }
+
+    /// Unprotects any guard page on `stack` and releases its backing [`ArenaRegion`].
+    ///
+    /// # Arguments
+    /// * `stack` - [`PooledFiberStack`] being unmapped.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `OsMemoryPort::release_arena` fails.
+    ///
+    /// # Safety
+    /// Caller must ensure no live fiber context or stack pointer references `stack`.
+    unsafe fn unmap_segment(&self, stack: PooledFiberStack) -> OlangResult<()> {
+        set_guard_page_protection(
+            stack.arena,
+            stack.guard_bytes,
+            libc::PROT_READ | libc::PROT_WRITE,
+        );
+        // SAFETY: Caller guarantees exclusive ownership with zero remaining references.
+        unsafe { self.memory.release_arena(stack.arena) }
+    }
+
+    /// Acquires a [`PooledFiberStack`], popping from the domain-local freelist on hit or mapping a
+    /// fresh guard-paged segment on miss.
+    ///
+    /// # Returns
+    /// Ready-to-use [`PooledFiberStack`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if mapping a fresh segment fails on pool miss.
+    pub fn acquire(&mut self) -> OlangResult<PooledFiberStack> {
+        if let Some(cached) = self.free_list.pop() {
+            self.stats.pool_hits = self.stats.pool_hits.saturating_add(1);
+            return Ok(cached);
+        }
+        let fresh = self.map_segment(self.sizing.usable_bytes())?;
+        self.stats.pool_misses = self.stats.pool_misses.saturating_add(1);
+        Ok(fresh)
+    }
+
+    /// Recycles a completed [`PooledFiberStack`] into the domain-local freelist when matching the
+    /// baseline segment size and below `max_cached`, or unmaps it immediately otherwise.
+    ///
+    /// # Arguments
+    /// * `stack` - Completed fiber stack segment.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if eviction unmapping fails.
+    ///
+    /// # Safety
+    /// Caller must ensure the owning fiber context has finished or been destroyed.
+    pub unsafe fn recycle(&mut self, stack: PooledFiberStack) -> OlangResult<()> {
+        if stack.usable_byte_len != self.sizing.usable_bytes()
+            || self.free_list.len() >= self.max_cached
+        {
+            self.stats.evictions = self.stats.evictions.saturating_add(1);
+            // SAFETY: Caller guarantees `stack` is no longer referenced by any fiber.
+            return unsafe { self.unmap_segment(stack) };
+        }
+        self.stats.recycled = self.stats.recycled.saturating_add(1);
+        self.free_list.push(stack);
+        Ok(())
+    }
+
+    /// Expands `stack` to at least `min_usable_bytes` (doubling capacity), copying the active
+    /// downward-growing suffix `[old_top - active_bytes_from_top .. old_top)` to the top of the
+    /// new segment, relocating interior 64-bit frame-link pointers, and releasing `stack`.
+    ///
+    /// # Arguments
+    /// * `stack` - Existing [`PooledFiberStack`] to expand.
+    /// * `active_bytes_from_top` - Active byte count below `old_top` (`0..=stack.usable_byte_len`).
+    /// * `min_usable_bytes` - Minimum required usable byte capacity after growth.
+    ///
+    /// # Returns
+    /// Grown [`PooledFiberStack`] with relocated active frames at its top.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `active_bytes_from_top > stack.usable_byte_len` or
+    /// allocating/releasing arenas fails.
+    ///
+    /// # Safety
+    /// Caller must ensure `stack` is suspended and no concurrent thread mutates it during relocation.
+    pub unsafe fn grow_segment(
+        &mut self,
+        stack: PooledFiberStack,
+        active_bytes_from_top: usize,
+        min_usable_bytes: usize,
+    ) -> OlangResult<PooledFiberStack> {
+        if active_bytes_from_top > stack.usable_byte_len {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "fiber-pool",
+                reason: format!(
+                    "active_bytes_from_top {active_bytes_from_top} exceeds usable_byte_len {}",
+                    stack.usable_byte_len
+                ),
+            });
+        }
+        let doubled = stack.usable_byte_len.saturating_mul(2);
+        let target_usable = doubled.max(min_usable_bytes.next_power_of_two());
+        let grown = self.map_segment(target_usable)?;
+
+        if active_bytes_from_top > 0 {
+            let old_end = stack.usable_base_addr.saturating_add(stack.usable_byte_len);
+            let new_end = grown.usable_base_addr.saturating_add(grown.usable_byte_len);
+            let old_active_low = old_end.saturating_sub(active_bytes_from_top);
+            let new_active_low = new_end.saturating_sub(active_bytes_from_top);
+            let src = core::ptr::with_exposed_provenance::<u8>(old_active_low);
+            let dst = core::ptr::with_exposed_provenance_mut::<u8>(new_active_low);
+            // SAFETY: Both `[old_active_low..old_end)` and `[new_active_low..new_end)` are valid disjoint ranges.
+            unsafe { core::ptr::copy_nonoverlapping(src, dst, active_bytes_from_top) };
+
+            let aligned_start = (new_active_low.saturating_add(7)) & !7_usize;
+            let mut cur = aligned_start;
+            while cur.saturating_add(8) <= new_end {
+                let wptr = core::ptr::with_exposed_provenance_mut::<usize>(cur);
+                // SAFETY: `cur` is 8-byte aligned within `[new_active_low..new_end)`.
+                let val = unsafe { wptr.read() };
+                if (old_active_low..old_end).contains(&val) {
+                    let delta_from_top = old_end.saturating_sub(val);
+                    let relocated = new_end.saturating_sub(delta_from_top);
+                    // SAFETY: Updating interior frame-pointer link in place.
+                    unsafe { wptr.write(relocated) };
+                }
+                cur = cur.saturating_add(8);
+            }
+        }
+
+        // SAFETY: `stack` contents were copied into `grown`; safe to release old arena.
+        if let Err(rel_err) = unsafe { self.unmap_segment(stack) } {
+            let _ = unsafe { self.unmap_segment(grown) };
+            return Err(rel_err);
+        }
+        self.stats.growth_events = self.stats.growth_events.saturating_add(1);
+        Ok(grown)
+    }
+}
+
+impl<M: OsMemoryPort> Drop for FiberStackPool<M> {
+    fn drop(&mut self) {
+        while let Some(stk) = self.free_list.pop() {
+            // SAFETY: Pool is dropping with exclusive ownership of all idle cached segments.
+            let _ = unsafe { self.unmap_segment(stk) };
+        }
+    }
+}
 
 /// GC scan triple returned for a suspended continuation (`(stack_range, handler_slots, saved_local_roots)`).
 pub(super) type ContinuationGcScan = (Option<(usize, usize)>, Vec<*mut u64>, *mut CamlRootsBlock);
@@ -84,8 +486,8 @@ enum FiberYieldEvent {
 struct HwFiberSlot {
     /// Architecture stack context handle in [`HostFiberArchPort`].
     arch_ctx: StackContextId,
-    /// Backing `mmap` stack region (`None` for `ROOT_HW_FIBER_ID`).
-    arena: Option<ArenaRegion>,
+    /// Backing pooled stack segment (`None` for `ROOT_HW_FIBER_ID`).
+    pooled_stack: Option<PooledFiberStack>,
     /// Lowest mapped stack byte address (`0` for root).
     stack_base: usize,
     /// Highest valid stack byte address (initial `sp` at fiber or thread entry).
@@ -115,6 +517,8 @@ unsafe impl Send for HwFiberSlot {}
 pub(super) struct DomainFiberEngine {
     /// Real `aarch64` / `x86_64` context switcher (`Box` gives stable address across switches).
     arch: Box<HostFiberArchPort>,
+    /// Per-domain reusable guard-paged fiber stack pool.
+    stack_pool: FiberStackPool<HostMemoryPort>,
     /// Currently executing hardware fiber identifier (`0` on domain root stack).
     active_fiber: u64,
     /// Monotonic fiber identifier counter (`>= 1`).
@@ -142,13 +546,19 @@ impl DomainFiberEngine {
     #[must_use]
     pub(super) fn new(root_stack_top: usize) -> Self {
         let arch = Box::new(HostFiberArchPort::new());
+        let stack_pool = FiberStackPool::new(
+            HostMemoryPort,
+            FiberSegmentSizing::DemandPaged8MiB,
+            FiberGuardMode::HardwareProtNone,
+            DEFAULT_FIBER_POOL_CAPACITY,
+        );
         let root_ctx = arch.create_root_context().unwrap_or(StackContextId(1));
         let mut fibers = BTreeMap::new();
         fibers.insert(
             ROOT_HW_FIBER_ID,
             HwFiberSlot {
                 arch_ctx: root_ctx,
-                arena: None,
+                pooled_stack: None,
                 stack_base: 0,
                 stack_top: root_stack_top,
                 parent: None,
@@ -163,6 +573,7 @@ impl DomainFiberEngine {
         );
         Self {
             arch,
+            stack_pool,
             active_fiber: ROOT_HW_FIBER_ID,
             next_fiber_id: 1,
             next_cont_id: 1,
@@ -191,20 +602,26 @@ impl DomainFiberEngine {
 
     /// Returns `(low_sp, high_top)` native stack bounds for the currently executing fiber,
     /// plus `(saved_sp, stack_top)` for all attached parent-handler fibers.
+    /// Appends GC scan intervals, handler closure slots, and saved `CAMLparam` chains for the active
+    /// fiber and any enclosing parent handler fibers directly into stack-first buffers (`0` heap allocations
+    /// when `0` continuations/parents are active).
     ///
     /// # Arguments
     /// * `current_sp` - Active stack pointer of the running fiber.
-    ///
-    /// # Returns
-    /// Tuple `(stack_ranges, handler_root_slots, saved_local_root_chains)`.
-    pub(super) fn active_and_parent_gc_scan_data(
+    /// * `ranges` - Stack-first destination receiving `(low_sp, stack_top)` intervals.
+    /// * `handler_slots` - Stack-first destination receiving handler/thunk `*mut u64` slots.
+    /// * `local_chains` - Stack-first destination receiving saved `*mut CamlRootsBlock` heads.
+    pub(super) fn collect_active_and_parent_gc_scan_into<
+        const R: usize,
+        const S: usize,
+        const C: usize,
+    >(
         &mut self,
         current_sp: usize,
-    ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {
-        let mut ranges = Vec::new();
-        let mut handler_slots = Vec::new();
-        let mut local_chains = Vec::new();
-
+        ranges: &mut super::StackFirstBuf<(usize, usize), R>,
+        handler_slots: &mut super::StackFirstBuf<*mut u64, S>,
+        local_chains: &mut super::StackFirstBuf<*mut CamlRootsBlock, C>,
+    ) {
         let mut cur_opt = Some(self.active_fiber);
         let mut is_active = true;
         let arch = &*self.arch;
@@ -230,7 +647,33 @@ impl DomainFiberEngine {
             handler_slots.push(&raw mut *slot.init_thunk);
             cur_opt = slot.parent;
         }
-        (ranges, handler_slots, local_chains)
+    }
+
+    /// Collects GC scan data for the active fiber and all parent handler fibers (`Vec`-backed wrapper).
+    ///
+    /// # Arguments
+    /// * `current_sp` - Active stack pointer of the running fiber.
+    ///
+    /// # Returns
+    /// Tuple `(stack_ranges, handler_root_slots, saved_local_root_chains)`.
+    pub(super) fn active_and_parent_gc_scan_data(
+        &mut self,
+        current_sp: usize,
+    ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {
+        let mut ranges = super::StackFirstBuf::<(usize, usize), 4>::new((0, 0));
+        let mut slots = super::StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
+        let mut chains = super::StackFirstBuf::<*mut CamlRootsBlock, 4>::new(core::ptr::null_mut());
+        self.collect_active_and_parent_gc_scan_into(
+            current_sp,
+            &mut ranges,
+            &mut slots,
+            &mut chains,
+        );
+        (
+            ranges.as_slice().to_vec(),
+            slots.as_slice().to_vec(),
+            chains.as_slice().to_vec(),
+        )
     }
 
     /// Returns native stack range, handler closure slots, and saved `CAMLparam` chain for a
@@ -257,31 +700,58 @@ impl DomainFiberEngine {
         Some((range, slots, slot.saved_local_roots))
     }
 
-    /// Collects GC scan data across ALL unconsumed continuations for minor GC promotion.
+    /// Appends GC scan data across all unconsumed continuations into stack-first buffers, returning
+    /// immediately with `0` allocations when `self.continuations.is_empty()`.
+    ///
+    /// # Arguments
+    /// * `ranges` - Stack-first destination receiving `(low_sp, stack_top)` intervals.
+    /// * `slots` - Stack-first destination receiving handler/thunk `*mut u64` slots.
+    /// * `chains` - Stack-first destination receiving saved `*mut CamlRootsBlock` heads.
+    pub(super) fn collect_all_continuations_minor_scan_into<
+        const R: usize,
+        const S: usize,
+        const C: usize,
+    >(
+        &mut self,
+        ranges: &mut super::StackFirstBuf<(usize, usize), R>,
+        slots: &mut super::StackFirstBuf<*mut u64, S>,
+        chains: &mut super::StackFirstBuf<*mut CamlRootsBlock, C>,
+    ) {
+        if self.continuations.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = self.continuations.keys().copied().collect();
+        let scans: Vec<ContinuationGcScan> = ids
+            .iter()
+            .filter_map(|&cid| self.continuation_gc_scan_data(cid))
+            .collect();
+        for (r_opt, s_vec, l_chain) in scans {
+            if let Some(r) = r_opt {
+                ranges.push(r);
+            }
+            slots.extend_slice(&s_vec);
+            if !l_chain.is_null() {
+                chains.push(l_chain);
+            }
+        }
+    }
+
+    /// Collects GC scan data across ALL unconsumed continuations for minor GC promotion (`Vec`-backed wrapper).
     ///
     /// # Returns
     /// Tuple of `(stack_ranges, handler_root_slots, saved_local_root_chains)`.
     pub(super) fn all_continuations_minor_scan_data(
         &mut self,
     ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {
-        let ids: Vec<i64> = self.continuations.keys().copied().collect();
-        let scans: Vec<ContinuationGcScan> = ids
-            .iter()
-            .filter_map(|&cid| self.continuation_gc_scan_data(cid))
-            .collect();
-        let mut ranges = Vec::new();
-        let mut slots = Vec::new();
-        let mut chains = Vec::new();
-        for (r_opt, s_vec, l_chain) in scans {
-            if let Some(r) = r_opt {
-                ranges.push(r);
-            }
-            slots.extend(s_vec);
-            if !l_chain.is_null() {
-                chains.push(l_chain);
-            }
-        }
-        (ranges, slots, chains)
+        let mut ranges = super::StackFirstBuf::<(usize, usize), 4>::new((0, 0));
+        let mut slots = super::StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
+        let mut chains = super::StackFirstBuf::<*mut CamlRootsBlock, 4>::new(core::ptr::null_mut());
+        self.collect_all_continuations_minor_scan_into(&mut ranges, &mut slots, &mut chains);
+        (
+            ranges.as_slice().to_vec(),
+            slots.as_slice().to_vec(),
+            chains.as_slice().to_vec(),
+        )
     }
 
     /// Destroys every unconsumed continuation NOT in `live_cont_ids` after major GC marking.
@@ -301,28 +771,33 @@ impl DomainFiberEngine {
             .filter_map(|fid| self.fibers.remove(&fid))
             .collect();
         for slot in &dead_slots {
-            release_fiber_slot(&self.arch, slot);
+            recycle_fiber_slot(&self.arch, &mut self.stack_pool, slot);
         }
     }
 }
 
-/// Releases the architecture context and backing `mmap` stack arena (if non-root) for `slot`.
+/// Destroys `slot.arch_ctx` and recycles `slot.pooled_stack` into `pool` (if non-root).
 ///
 /// # Arguments
 /// * `arch` - Owning [`HostFiberArchPort`] context table.
-/// * `slot` - Removed [`HwFiberSlot`] to tear down.
-fn release_fiber_slot(arch: &HostFiberArchPort, slot: &HwFiberSlot) {
+/// * `pool` - Domain-local [`FiberStackPool`] receiving reusable stack segments.
+/// * `slot` - Removed [`HwFiberSlot`] to recycle.
+fn recycle_fiber_slot(
+    arch: &HostFiberArchPort,
+    pool: &mut FiberStackPool<HostMemoryPort>,
+    slot: &HwFiberSlot,
+) {
     let _ = arch.destroy_context(slot.arch_ctx);
-    if let Some(arena) = slot.arena {
-        // SAFETY: `arena` is no longer referenced by any live execution context.
-        let _ = unsafe { HostMemoryPort.release_arena(arena) };
+    if let Some(stk) = slot.pooled_stack {
+        // SAFETY: `slot.arch_ctx` was just destroyed and `slot` was removed from `fibers`.
+        let _ = unsafe { pool.recycle(stk) };
     }
 }
 
 impl Drop for DomainFiberEngine {
     fn drop(&mut self) {
         while let Some((_, slot)) = self.fibers.pop_first() {
-            release_fiber_slot(&self.arch, &slot);
+            recycle_fiber_slot(&self.arch, &mut self.stack_pool, &slot);
         }
     }
 }
@@ -370,18 +845,18 @@ pub(super) fn create_fiber_continuation(
         let eng = &mut tctx.hw_fibers;
         let fid = eng.next_fiber_id;
         eng.next_fiber_id = eng.next_fiber_id.saturating_add(1);
-        let arena = HostMemoryPort.allocate_arena(HW_FIBER_STACK_BYTES, 4096)?;
+        let pooled = eng.stack_pool.acquire()?;
         let fid_usize = usize::try_from(fid).unwrap_or(0);
-        let (base, len) = (arena.base_ptr(), arena.byte_len());
+        let (base, len) = (pooled.usable_base_ptr(), pooled.usable_byte_len());
         let tramp: extern "C" fn(usize) -> ! = hw_fiber_entry_trampoline;
         let arch_ctx = eng.arch.init_stack_context(base, len, tramp, fid_usize)?;
-        let base_addr = arena.base_ptr().addr();
-        let top_addr = base_addr.saturating_add(arena.byte_len()) & !15_usize;
+        let base_addr = pooled.usable_base_addr();
+        let top_addr = pooled.stack_top_aligned16();
         eng.fibers.insert(
             fid,
             HwFiberSlot {
                 arch_ctx,
-                arena: Some(arena),
+                pooled_stack: Some(pooled),
                 stack_base: base_addr,
                 stack_top: top_addr,
                 parent: None,
@@ -706,7 +1181,7 @@ unsafe fn drive_fiber_step(
             FiberYieldEvent::Completed(_) | FiberYieldEvent::Raised(_)
         ) {
             for slot in core::iter::once(child_fid).filter_map(|fid| eng.fibers.remove(&fid)) {
-                release_fiber_slot(&eng.arch, &slot);
+                recycle_fiber_slot(&eng.arch, &mut eng.stack_pool, &slot);
             }
         }
         (ev, h, mode)

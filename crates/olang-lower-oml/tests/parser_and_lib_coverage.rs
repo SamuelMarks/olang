@@ -129,6 +129,11 @@ module {
             "func.func @id",
         ),
         (
+            OptPassPipeline::HlomlSroaRefs,
+            "demo-unit.mlir",
+            "func.func @id",
+        ),
+        (
             OptPassPipeline::HlomlOptimize,
             "demo-unit.mlir",
             "func.func @id",
@@ -653,6 +658,46 @@ fn oml_passes_all_branches_covered() -> OlangResult<()> {
     // Run coalesce_young_allocs a second time to also cover already-coalesced `coalesced_headers` skip!
     let opt_twice = olang_lower_oml::oml_passes::coalesce_young_allocs(&opt);
     check(opt_twice.functions.len() == 5, "5 functions preserved")?;
+
+    let mut dc_mb = MlirModuleBuilder::new();
+    let mut fb = olang_mlir::builder::FunctionBuilder::new(
+        "dc_caller",
+        SymbolVisibility::Public,
+        &[olang_mlir::builder::MlirType::Hloml(
+            olang_mlir::builder::HlomlType::Val,
+        )],
+        &[olang_mlir::builder::MlirType::Hloml(
+            olang_mlir::builder::HlomlType::Val,
+        )],
+    );
+    let a0 = fb
+        .entry_args()
+        .first()
+        .copied()
+        .unwrap_or(olang_mlir::builder::SsaVal {
+            id: 0,
+            ty: olang_mlir::builder::MlirType::Hloml(olang_mlir::builder::HlomlType::Val),
+        });
+    let r1 = fb.hloml().direct_call(
+        "List__rev",
+        &[a0],
+        olang_mlir::builder::MlirType::Hloml(olang_mlir::builder::HlomlType::Val),
+    );
+    let r2 = fb.emit_op1(
+        "hloml.direct_call",
+        &[r1],
+        Vec::new(),
+        olang_mlir::builder::MlirType::Hloml(olang_mlir::builder::HlomlType::Val),
+    );
+    fb.func_return(&[r2]);
+    dc_mb.add_function(fb.finish());
+    let mut dc_be = MeliorBackend::new();
+    let dc_oml_txt = lower_hloml_spec_to_oml("dc_oml", &dc_mb.finish(), &mut dc_be)?;
+    check(
+        dc_oml_txt.as_str().contains("@List__rev")
+            && dc_oml_txt.as_str().contains("@olang_direct_callee"),
+        "hloml.direct_call lowers both explicit SymRef and fallback callee",
+    )?;
     Ok(())
 }
 
@@ -714,7 +759,170 @@ fn all_lit_hloml_and_oml_fixtures_lower_cleanly() -> OlangResult<()> {
             })?;
             let _ = run_opt_pipeline(OptPassPipeline::OmlOptimize, fname, &src, &engine)?;
             let _ = run_opt_pipeline(OptPassPipeline::ConvertOmlToLlvm, fname, &src, &engine)?;
+            let _ = run_opt_pipeline(
+                OptPassPipeline::ConvertOmlToLlvmStatepoints,
+                fname,
+                &src,
+                &engine,
+            )?;
         }
     }
     Ok(())
+}
+
+/// Covers `run_hloml_stack_alloc`, `lower_hloml_spec_with_stack_alloc`, and
+/// `lower_hloml_spec_to_llvm_in_memory` in `lib.rs`.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn wave_02a_lib_stack_alloc_and_in_memory_covered() -> OlangResult<()> {
+    use melior::ir::operation::OperationLike;
+    use olang_lower_oml::{
+        lower_hloml_spec_to_llvm_in_memory, lower_hloml_spec_with_stack_alloc,
+        run_hloml_stack_alloc,
+    };
+    use olang_mlir::{
+        PersistentMlirSession,
+        builder::{FunctionBuilder, HlomlType, MlirType},
+    };
+
+    let mut be = MeliorBackend::new();
+    let engine = MlirEngine::<Unregistered>::new(&mut be).register_olang_dialects()?;
+    let hloml_src = r#"
+module {
+  func.func @stack_me(%x: !hloml.int, %sel: !hloml.int) -> !hloml.int {
+    %t = "hloml.construct_tuple"(%x, %x) : (!hloml.int, !hloml.int) -> !hloml.tuple
+    %v = "hloml.project_field"(%t, %sel) : (!hloml.tuple, !hloml.int) -> !hloml.int
+    return %v : !hloml.int
+  }
+}
+"#;
+    let from_stdin = run_hloml_stack_alloc("<stdin>", hloml_src, &engine)?;
+    check(
+        from_stdin.as_str().contains("hloml.stack_construct_tuple"),
+        "stdin stack alloc promotes local tuple",
+    )?;
+    let from_file = run_hloml_stack_alloc("unit.mlir", hloml_src, &engine)?;
+    check(
+        from_file.as_str().contains("hloml.stack_construct_tuple"),
+        "file stack alloc promotes local tuple",
+    )?;
+    check(
+        run_hloml_stack_alloc("<stdin>", "not_valid_mlir {{{", &engine).is_err(),
+        "stdin invalid mlir errors",
+    )?;
+    check(
+        run_hloml_stack_alloc("", hloml_src, &engine).is_err(),
+        "empty path errors",
+    )?;
+    check(
+        run_hloml_stack_alloc("bad.mlir", "not_valid_mlir {{{", &engine).is_err(),
+        "file invalid mlir errors",
+    )?;
+
+    let mut mb = MlirModuleBuilder::new();
+    let mut fb = FunctionBuilder::new(
+        "in_mem_fn",
+        SymbolVisibility::Public,
+        &[MlirType::Hloml(HlomlType::Int)],
+        &[MlirType::Hloml(HlomlType::Int)],
+    );
+    let x = fb
+        .entry_args()
+        .first()
+        .copied()
+        .unwrap_or_else(|| fb.arith_const_i64(0));
+    fb.func_return(&[x]);
+    mb.add_function(fb.finish());
+    let spec = mb.finish();
+
+    let mut be2 = MeliorBackend::new();
+    let promoted = lower_hloml_spec_with_stack_alloc("unit_sa", &spec, &mut be2)?;
+    check(
+        promoted.as_str().contains("@in_mem_fn"),
+        "lower_hloml_spec_with_stack_alloc verifies",
+    )?;
+
+    let session = PersistentMlirSession::new();
+    let in_mem_mod = lower_hloml_spec_to_llvm_in_memory("unit_mem", &spec, &session)?;
+    check(
+        in_mem_mod.as_operation().verify(),
+        "lower_hloml_spec_to_llvm_in_memory produces verified llvm module",
+    )
+}
+
+/// Covers all `parse_pretty_llvm_icmp` predicate and fallback/error branches in `mlir_parser.rs`.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn wave_02a_icmp_parser_branches_covered() -> OlangResult<()> {
+    use olang_mlir::builder::{BuiltinScalarType, MlirType};
+
+    let icmp_src = r#"
+module {
+  func.func @all_icmps(%a: i64, %b: i64) -> i1 {
+    %c0 = llvm.icmp "eq" %a, %b : i64
+    %c1 = llvm.icmp "ne" %a, %b : i64
+    %c2 = llvm.icmp "slt" %a, %b : i64
+    %c3 = llvm.icmp "sle" %a, %b : i64
+    %c4 = llvm.icmp "sgt" %a, %b : i64
+    %c5 = llvm.icmp "sge" %a, %b : i64
+    %c6 = llvm.icmp "ult" %a, %b : i64
+    %c7 = llvm.icmp "ule" %a, %b : i64
+    %c8 = llvm.icmp "ugt" %a, %b : i64
+    %c9 = llvm.icmp "uge" %a, %b : i64
+    %fall_no_quote = llvm.icmp %a, %b : i64
+    %fall_unknown = llvm.icmp "bogus" %a, %b : i64
+    %fall_one_op = llvm.icmp "eq" %a : i64
+    return %c9 : i1
+  }
+}
+"#;
+    let parsed_icmps =
+        parse_verified_mlir_to_spec("icmps.mlir", &VerifiedMlirText::new(icmp_src.to_owned()))?;
+    check(
+        parsed_icmps
+            .functions
+            .first()
+            .and_then(|f| f.blocks.first())
+            .and_then(|b| b.ops.first())
+            .is_some_and(|op| {
+                matches!(
+                    op,
+                    olang_mlir::builder::OpKind::Generic { results, .. }
+                        if results.first().map(|r| r.ty)
+                            == Some(MlirType::Builtin(BuiltinScalarType::I1))
+                )
+            }),
+        "all 10 llvm.icmp predicates and fallback forms parsed",
+    )?;
+
+    let bad_lhs = r#"
+module {
+  func.func @bad_l(%a: i64) -> i1 {
+    %c = llvm.icmp "eq" %missing_lhs, %a : i64
+    return %c : i1
+  }
+}
+"#;
+    check(
+        parse_verified_mlir_to_spec("bad_l.mlir", &VerifiedMlirText::new(bad_lhs.to_owned()))
+            .is_err(),
+        "undefined lhs in llvm.icmp errors",
+    )?;
+    let bad_rhs = r#"
+module {
+  func.func @bad_r(%a: i64) -> i1 {
+    %c = llvm.icmp "eq" %a, %missing_rhs : i64
+    return %c : i1
+  }
+}
+"#;
+    check(
+        parse_verified_mlir_to_spec("bad_r.mlir", &VerifiedMlirText::new(bad_rhs.to_owned()))
+            .is_err(),
+        "undefined rhs in llvm.icmp errors",
+    )
 }

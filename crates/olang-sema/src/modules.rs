@@ -1074,6 +1074,13 @@ fn apply_one_with_constraint(
                 local_scope_depth: None,
             });
             body.types.insert(tname.to_owned(), new_stamp);
+            for item in &mut body.ordered_items {
+                if let SigOrderedItem::Type(n, st) = item
+                    && n == tname
+                {
+                    *st = new_stamp;
+                }
+            }
             if params.is_empty() {
                 stamp_subst.insert(old_stamp, rhs_ty);
             }
@@ -2069,25 +2076,25 @@ fn replace_stamps_in_poly_row(
         .1)
 }
 
-/// Refines an unpacked first-class module `(val e : S with type t = ty)` signature with `constraints`.
+/// Substitutes `(type_name, TypeId)` package constraints into `sig_id` without sealing remaining abstract types.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
-/// * `sig_id` - Package base [`SigId`].
-/// * `constraints` - `(type_name, TypeId)` equations.
+/// * `sig_id` - Base package [`SigId`].
+/// * `constraints` - `(type_name, TypeId)` sharing equations.
 ///
 /// # Returns
-/// Refined [`SigId`].
+/// Constrained [`SigId`].
 ///
 /// # Errors
 /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
-pub fn refine_unpacked_package_sig(
+pub fn apply_package_constraints_to_sig(
     arena: &mut TypeArena,
     sig_id: SigId,
     constraints: &[(String, TypeId)],
 ) -> OlangResult<SigId> {
     if constraints.is_empty() {
-        return seal_ascribed_signature(arena, sig_id, None);
+        return Ok(sig_id);
     }
     let SemSig::Structure(mut body) = arena.get_sig(sig_id)?.clone() else {
         return Ok(sig_id);
@@ -2109,11 +2116,39 @@ pub fn refine_unpacked_package_sig(
                 local_scope_depth: None,
             });
             body.types.insert(tname.clone(), new_st);
+            for item in &mut body.ordered_items {
+                if let SigOrderedItem::Type(n, st) = item
+                    && n == tname
+                {
+                    *st = new_st;
+                }
+            }
             subst.insert(old_st, *cty);
         }
     }
     rewrite_body_stamps(arena, &mut body, &subst)?;
     Ok(arena.alloc_sig(SemSig::Structure(body)))
+}
+
+/// Refines an unpacked first-class module `(val e : S with type t = ty)` signature with `constraints`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `sig_id` - Package base [`SigId`].
+/// * `constraints` - `(type_name, TypeId)` equations.
+///
+/// # Returns
+/// Refined [`SigId`].
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+pub fn refine_unpacked_package_sig(
+    arena: &mut TypeArena,
+    sig_id: SigId,
+    constraints: &[(String, TypeId)],
+) -> OlangResult<SigId> {
+    let constrained = apply_package_constraints_to_sig(arena, sig_id, constraints)?;
+    seal_ascribed_signature(arena, constrained, None)
 }
 
 /// Checks `module rec A : SA = EA and B : SB = EB`, running Tarjan SCC static initialization safety

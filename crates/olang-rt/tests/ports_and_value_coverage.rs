@@ -687,3 +687,172 @@ fn runtime_value_closures_objects_and_forwards() -> OlangResult<()> {
     let _ = OcamlInt63::new(0)?;
     Ok(())
 }
+
+/// Exercises `config.rs` (`MinorHeapWords`, `MajorSliceIncrement`, `SpaceOverheadPct`,
+/// `BacktraceRecordingMode`, and `OcamlRunparamConfig::parse` / `from_env_pair` / `from_process_env`).
+///
+/// # Errors
+/// Returns [`OlangError`] if any runtime configuration validation or parser invariant fails.
+#[test]
+fn runparam_config_and_domain_types_cover_all_branches() -> OlangResult<()> {
+    use olang_rt::config::{
+        BacktraceRecordingMode, DEFAULT_MINOR_HEAP_WORDS, MAX_MINOR_HEAP_WORDS,
+        MIN_MINOR_HEAP_WORDS, MajorSliceIncrement, MinorHeapWords, OcamlRunparamConfig,
+        SpaceOverheadPct,
+    };
+
+    let clone_copy = |x: OcamlRunparamConfig| x;
+    let valid_minor = MinorHeapWords::try_new(65_536)?;
+    ensure(
+        MinorHeapWords::DEFAULT.words() == DEFAULT_MINOR_HEAP_WORDS
+            && MinorHeapWords::DEFAULT.byte_len() == 2 * 1024 * 1024
+            && valid_minor.words() == 65_536
+            && MinorHeapWords::try_new(MIN_MINOR_HEAP_WORDS - 1).is_err()
+            && MinorHeapWords::try_new(MAX_MINOR_HEAP_WORDS + 1).is_err()
+            && MinorHeapWords::clamped(1).words() == MIN_MINOR_HEAP_WORDS
+            && MinorHeapWords::clamped(usize::MAX).words() == MAX_MINOR_HEAP_WORDS
+            && MajorSliceIncrement::new(42).value() == 42
+            && SpaceOverheadPct::clamped(1).percent() == 10
+            && SpaceOverheadPct::clamped(99_999).percent() == 10_000,
+        "MinorHeapWords, MajorSliceIncrement, and SpaceOverheadPct bounds",
+    )?;
+
+    let parsed_all =
+        OcamlRunparamConfig::parse("s=512k, i=2M, o=1G, b=1, unknown=7, malformed, s=bad, i=, o=x");
+    let parsed_b_bare = OcamlRunparamConfig::parse("b, s=8192");
+    let parsed_b_zero = OcamlRunparamConfig::parse("b=0, o=80");
+    let from_primary = OcamlRunparamConfig::from_env_pair(Some("s=16k"), Some("s=32k"));
+    let from_legacy = OcamlRunparamConfig::from_env_pair(None, Some("s=32k"));
+    let from_none = OcamlRunparamConfig::from_env_pair(None, None);
+    let from_proc = OcamlRunparamConfig::from_process_env();
+
+    ensure(
+        parsed_all.minor_heap.words() == 524_288
+            && parsed_all.major_slice.value() == 2_097_152
+            && parsed_all.space_overhead.percent() == 10_000
+            && parsed_all.backtrace == BacktraceRecordingMode::Enabled
+            && parsed_b_bare.backtrace == BacktraceRecordingMode::Enabled
+            && parsed_b_bare.minor_heap.words() == 8_192
+            && parsed_b_zero.backtrace == BacktraceRecordingMode::Disabled
+            && parsed_b_zero.space_overhead.percent() == 80
+            && from_primary.minor_heap.words() == 16_384
+            && from_legacy.minor_heap.words() == 32_768
+            && from_none == OcamlRunparamConfig::DEFAULT
+            && clone_copy(from_proc) == from_proc
+            && parsed_all != parsed_b_zero
+            && !format!(
+                "{parsed_all:?}{:?}{:?}{:?}",
+                valid_minor, parsed_all.major_slice, parsed_all.space_overhead
+            )
+            .is_empty(),
+        "OcamlRunparamConfig parsing, env resolution, and traits",
+    )
+}
+
+/// Covers demand-paged [`OsMemoryPort::reserve_arena`], [`olang_rt::ffi::ArenaPoolCapacity`], and
+/// [`olang_rt::ffi::RetiredMinorArenaPool`] across misses, exact hits, capacity eviction, and traits.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn reserve_arena_and_retired_minor_arena_pool_cover_all_branches() -> OlangResult<()> {
+    use olang_rt::ffi::{ArenaPoolCapacity, RetiredMinorArenaPool};
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let host = HostMemoryPort;
+    ensure(
+        host.reserve_arena(0, 4096).is_err() && host.reserve_arena(4096, 3).is_err(),
+        "HostMemoryPort::reserve_arena validates byte_len and alignment",
+    )?;
+    let host_r = host.reserve_arena(65_536, 4096)?;
+    // SAFETY: Releasing freshly reserved host arena with no live pointers.
+    unsafe { host.release_arena(host_r)? };
+
+    let cap_def = ArenaPoolCapacity::default();
+    let cap_two = ArenaPoolCapacity::new(2);
+    let copy_cap = |c: ArenaPoolCapacity| c;
+    let mut hasher = DefaultHasher::new();
+    cap_two.hash(&mut hasher);
+    ensure(
+        cap_def == ArenaPoolCapacity::DEFAULT
+            && cap_def.max_arenas() == 8
+            && copy_cap(cap_two).max_arenas() == 2
+            && cap_two < cap_def
+            && hasher.finish() != 0
+            && !format!("{cap_two:?}").is_empty(),
+        "ArenaPoolCapacity constructors and derived traits",
+    )?;
+
+    let default_pool = RetiredMinorArenaPool::default();
+    ensure(
+        default_pool.capacity() == ArenaPoolCapacity::DEFAULT
+            && default_pool.cached_count() == 0
+            && default_pool.acquire_matching(4096, 4096).is_none()
+            && !format!("{default_pool:?}").is_empty(),
+        "RetiredMinorArenaPool default and empty miss",
+    )?;
+
+    let sim = SimulatedMemoryPort::new();
+    let pool = RetiredMinorArenaPool::new(cap_two);
+    let a1 = sim.reserve_arena(8192, 4096)?;
+    let a2 = sim.reserve_arena(16_384, 64)?;
+    let a3 = sim.reserve_arena(8192, 4096)?;
+    let a4 = sim.reserve_arena(8192, 4096)?;
+
+    // SAFETY: `a1..a4` were allocated from `sim` and have no live mutator references.
+    unsafe {
+        pool.recycle_or_release(a1, &sim)?;
+        pool.recycle_or_release(a2, &sim)?;
+        ensure(
+            pool.cached_count() == 2 && sim.active_region_count() == 4,
+            "two arenas retained under capacity",
+        )?;
+
+        // Non-matching byte_len and non-matching align both miss:
+        ensure(
+            pool.acquire_matching(32_768, 4096).is_none()
+                && pool.acquire_matching(8192, 64).is_none(),
+            "non-matching byte_len and align miss",
+        )?;
+
+        // Capacity-full eviction calls `sim.release_arena(a3)`:
+        pool.recycle_or_release(a3, &sim)?;
+        ensure(
+            pool.cached_count() == 2 && sim.active_region_count() == 3,
+            "capacity-full recycle_or_release evicts via release_arena",
+        )?;
+
+        // Capacity-full fault propagation when `release_arena` fails:
+        sim.inject_release_failure();
+        ensure(
+            pool.recycle_or_release(a4, &sim).is_err(),
+            "release_arena error propagated when pool is full",
+        )?;
+        sim.release_arena(a4)?;
+
+        // Exact-match hits drain the pool cleanly:
+        let hit_16k =
+            pool.acquire_matching(16_384, 64)
+                .ok_or_else(|| OlangError::RuntimeFault {
+                    subsystem: "test",
+                    reason: String::from("expected 16_384-byte arena hit"),
+                })?;
+        let hit_8k = pool
+            .acquire_matching(8192, 4096)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: String::from("expected 8192-byte arena hit"),
+            })?;
+        ensure(
+            hit_16k.byte_len() == 16_384 && hit_8k.byte_len() == 8192 && pool.cached_count() == 0,
+            "exact-size arena hits drained pool",
+        )?;
+        sim.release_arena(hit_16k)?;
+        sim.release_arena(hit_8k)?;
+        ensure(
+            sim.active_region_count() == 0,
+            "all simulated arenas released",
+        )
+    }
+}

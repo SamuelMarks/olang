@@ -9,6 +9,7 @@ publish.workspace = true
 description = "Mid-end HLOML optimizations and multi-level HLOML -> OML -> LLVM MLIR dialect conversion"
 
 [dependencies]
+melior.workspace = true
 olang-error.workspace = true
 olang-lower-hloml.workspace = true
 olang-mlir.workspace = true

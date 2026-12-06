@@ -21,14 +21,39 @@ use melior::{
         operation::{OperationBuilder, OperationLike},
         r#type::{FunctionType, IntegerType},
     },
-    utility::register_all_dialects,
 };
-use mlir_sys::{MlirLogicalResult, MlirModule, mlirLoadIRDLDialects};
+use mlir_sys::{
+    MlirLogicalResult, MlirModule, mlirDialectHandleInsertDialect, mlirDialectHandleLoadDialect,
+    mlirGetDialectHandle__arith__, mlirGetDialectHandle__cf__, mlirGetDialectHandle__func__,
+    mlirGetDialectHandle__irdl__, mlirGetDialectHandle__llvm__, mlirLoadIRDLDialects,
+    mlirRegisterAllLLVMTranslations,
+};
 use olang_error::{OlangError, OlangResult};
 use olang_types::paths::MlirSourcePath;
 
 /// Strongly typed `hloml`, `oml`, and `llvm` dialect builders and module specifications.
 pub mod builder;
+/// Direct in-memory `melior` / `mlir-sys` `llvm` dialect module and instruction builder.
+pub mod llvm_builder;
+
+pub use llvm_builder::LlvmDialectBuilder;
+pub use melior::ir::{
+    Block as MlirBlock, BlockLike as MlirBlockLike, Location as MlirLocation,
+    Module as InMemoryModule, Region as MlirRegion, RegionLike as MlirRegionLike,
+    Value as MlirValue,
+};
+
+/// Extracts the borrowed `mlir_sys::MlirModule` handle from an [`InMemoryModule`].
+///
+/// # Arguments
+/// * `module` - Verified [`InMemoryModule`] bound to a live [`PersistentMlirSession`].
+///
+/// # Returns
+/// Raw `mlir_sys::MlirModule` handle valid for the lifetime of `module`.
+#[must_use]
+pub const fn raw_mlir_module(module: &InMemoryModule<'_>) -> MlirModule {
+    module.to_raw()
+}
 
 use builder::{BlockId, MlirAttr, MlirModuleSpec, MlirType, OpKind, SsaVal, SymbolVisibility};
 
@@ -192,10 +217,32 @@ impl MeliorBackend {
     #[must_use]
     pub fn with_irdl_loader(irdl_loader: IrdlLoadFn) -> Self {
         let registry = DialectRegistry::new();
-        register_all_dialects(&registry);
         let context = Context::new();
-        context.append_dialect_registry(&registry);
-        context.load_all_available_dialects();
+        // SAFETY: Selectively registers and loads only the 5 upstream MLIR dialects used by `olang`
+        // (`llvm`, `func`, `cf`, `arith`, `irdl`), skipping ~35 unused upstream MLIR dialects.
+        unsafe {
+            let raw_reg = registry.to_raw();
+            let raw_ctx = context.to_raw();
+            for handle in [
+                mlirGetDialectHandle__llvm__(),
+                mlirGetDialectHandle__func__(),
+                mlirGetDialectHandle__cf__(),
+                mlirGetDialectHandle__arith__(),
+                mlirGetDialectHandle__irdl__(),
+            ] {
+                mlirDialectHandleInsertDialect(handle, raw_reg);
+            }
+            context.append_dialect_registry(&registry);
+            for handle in [
+                mlirGetDialectHandle__llvm__(),
+                mlirGetDialectHandle__func__(),
+                mlirGetDialectHandle__cf__(),
+                mlirGetDialectHandle__arith__(),
+                mlirGetDialectHandle__irdl__(),
+            ] {
+                let _ = mlirDialectHandleLoadDialect(handle, raw_ctx);
+            }
+        }
         Self {
             context,
             dialects: Vec::new(),
@@ -745,5 +792,198 @@ impl MlirEngine<'_, DialectsRegistered> {
     #[must_use]
     pub fn registered_dialects(&self) -> &[String] {
         self.backend.registered_dialects()
+    }
+}
+
+/// Lazy IRDL dialect registration state inside [`PersistentMlirSession`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum IrdlLoadState {
+    /// Neither `hloml` nor `oml` IRDL specification has been parsed or loaded into the session.
+    Unloaded,
+    /// Both `hloml` and `oml` IRDL dialect specifications have been parsed and registered.
+    Loaded,
+}
+
+/// Persistent single-context MLIR session reused across multi-unit compilations.
+///
+/// Registers **only** the `func`, `cf`, `arith`, `llvm`, and `irdl` dialects plus LLVM IR
+/// translation interfaces (never `mlirRegisterAllDialects`), and defers `hloml`/`oml` IRDL
+/// parsing lazily via [`IrdlLoadState`] until textual IRDL verification is explicitly requested.
+pub struct PersistentMlirSession {
+    /// Persistent `melior` [`Context`] shared across compiled units.
+    context: Context,
+    /// Current lazy IRDL dialect registration state (`Unloaded` by default).
+    irdl_state: IrdlLoadState,
+    /// Injectable C-API IRDL loader (defaults to `mlir_sys::mlirLoadIRDLDialects`).
+    irdl_loader: IrdlLoadFn,
+}
+
+impl std::fmt::Debug for PersistentMlirSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistentMlirSession")
+            .field("irdl_state", &self.irdl_state)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for PersistentMlirSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PersistentMlirSession {
+    /// Allocates a new [`PersistentMlirSession`] with minimal dialects (`func`, `cf`, `arith`, `llvm`, `irdl`)
+    /// and LLVM IR translation interfaces registered, keeping `irdl_state == IrdlLoadState::Unloaded`.
+    ///
+    /// # Returns
+    /// Initialized [`PersistentMlirSession`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_irdl_loader(mlirLoadIRDLDialects)
+    }
+
+    /// Allocates a [`PersistentMlirSession`] with an injectable C-API IRDL loader function.
+    ///
+    /// # Arguments
+    /// * `irdl_loader` - C-API function pointer invoked when lazy IRDL loading is triggered.
+    ///
+    /// # Returns
+    /// Initialized [`PersistentMlirSession`].
+    #[must_use]
+    pub fn with_irdl_loader(irdl_loader: IrdlLoadFn) -> Self {
+        let registry = DialectRegistry::new();
+        let context = Context::new();
+        // SAFETY: Selectively registers and loads only `func`, `cf`, `arith`, `llvm`, and `irdl`
+        // plus LLVM IR translation interfaces on the newly allocated `context`.
+        unsafe {
+            let raw_reg = registry.to_raw();
+            let raw_ctx = context.to_raw();
+            for handle in [
+                mlirGetDialectHandle__func__(),
+                mlirGetDialectHandle__cf__(),
+                mlirGetDialectHandle__arith__(),
+                mlirGetDialectHandle__llvm__(),
+                mlirGetDialectHandle__irdl__(),
+            ] {
+                mlirDialectHandleInsertDialect(handle, raw_reg);
+            }
+            context.append_dialect_registry(&registry);
+            for handle in [
+                mlirGetDialectHandle__func__(),
+                mlirGetDialectHandle__cf__(),
+                mlirGetDialectHandle__arith__(),
+                mlirGetDialectHandle__llvm__(),
+                mlirGetDialectHandle__irdl__(),
+            ] {
+                let _ = mlirDialectHandleLoadDialect(handle, raw_ctx);
+            }
+            mlirRegisterAllLLVMTranslations(raw_ctx);
+        }
+        Self {
+            context,
+            irdl_state: IrdlLoadState::Unloaded,
+            irdl_loader,
+        }
+    }
+
+    /// Borrows the underlying persistent `melior` [`Context`].
+    ///
+    /// # Returns
+    /// Shared reference to `self.context`.
+    #[must_use]
+    pub const fn context(&self) -> &Context {
+        &self.context
+    }
+
+    /// Returns whether `hloml` and `oml` IRDL dialects have been loaded into this session.
+    ///
+    /// # Returns
+    /// Current [`IrdlLoadState`].
+    #[must_use]
+    pub const fn irdl_state(&self) -> IrdlLoadState {
+        self.irdl_state
+    }
+
+    /// Creates a fresh [`LlvmDialectBuilder`] bound to this session's persistent [`Context`] without loading IRDL.
+    ///
+    /// # Returns
+    /// Initialized [`LlvmDialectBuilder`] for a single compilation unit.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if attribute initialization fails.
+    pub fn new_llvm_builder(&self) -> OlangResult<LlvmDialectBuilder<'_>> {
+        LlvmDialectBuilder::new_module(&self.context)
+    }
+
+    /// Lazily parses and loads the embedded `hloml` and `oml` IRDL dialect specifications on first demand.
+    ///
+    /// Subsequent calls when `self.irdl_state == IrdlLoadState::Loaded` are zero-cost no-ops.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirIrdlRegistration`] if IRDL parsing or registration fails.
+    pub fn ensure_irdl_loaded(&mut self) -> OlangResult<()> {
+        self.ensure_irdl_loaded_with_specs(HLOML_IRDL_SPEC, OML_IRDL_SPEC)
+    }
+
+    /// Lazily parses and registers explicit `hloml` and `oml` IRDL specification strings.
+    ///
+    /// # Arguments
+    /// * `hloml_spec` - `hloml.irdl.mlir` specification text.
+    /// * `oml_spec` - `oml.irdl.mlir` specification text.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirIrdlRegistration`] if parsing or `self.irdl_loader` fails.
+    pub fn ensure_irdl_loaded_with_specs(
+        &mut self,
+        hloml_spec: &str,
+        oml_spec: &str,
+    ) -> OlangResult<()> {
+        if self.irdl_state == IrdlLoadState::Loaded {
+            return Ok(());
+        }
+        for (dialect_name, spec_src) in [("hloml", hloml_spec), ("oml", oml_spec)] {
+            let module = Module::parse(&self.context, spec_src).ok_or_else(|| {
+                OlangError::MlirIrdlRegistration {
+                    dialect: dialect_name.to_owned(),
+                    reason: String::from("failed to parse IRDL specification module"),
+                }
+            })?;
+            // SAFETY: `module.to_raw()` is a live `MlirModule` bound to `self.context`.
+            let status = unsafe { (self.irdl_loader)(module.to_raw()) };
+            if status.value == 0 {
+                return Err(OlangError::MlirIrdlRegistration {
+                    dialect: dialect_name.to_owned(),
+                    reason: String::from("mlirLoadIRDLDialects returned logical failure"),
+                });
+            }
+        }
+        self.irdl_state = IrdlLoadState::Loaded;
+        Ok(())
+    }
+
+    /// Lazily loads `hloml` and `oml` IRDL dialects (if unloaded) and parses + verifies textual MLIR.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Source filename or diagnostic label.
+    /// * `mlir_source` - Textual `hloml`, `oml`, or `llvm` MLIR module source.
+    ///
+    /// # Returns
+    /// Canonical [`VerifiedMlirText`] representation.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirIrdlRegistration`] or [`OlangError::MlirParse`] on failure.
+    pub fn parse_and_verify_with_irdl(
+        &mut self,
+        artifact_name: &str,
+        mlir_source: &str,
+    ) -> OlangResult<VerifiedMlirText> {
+        self.ensure_irdl_loaded()?;
+        let module =
+            Module::parse(&self.context, mlir_source).ok_or_else(|| OlangError::MlirParse {
+                artifact: artifact_name.to_owned(),
+                diagnostic: String::from("MLIR parser or IRDL operation verifier rejected module"),
+            })?;
+        Ok(VerifiedMlirText::new(module.as_operation().to_string()))
     }
 }

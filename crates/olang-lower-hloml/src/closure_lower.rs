@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::OlangResult;
 use olang_mlir::builder::{
-    AttrFlag, FunctionBuilder, HlomlCmpPred, HlomlType, MlirType, SsaVal, SymbolVisibility,
+    AttrFlag, FunctionBuilder, FunctionSpec, HlomlCmpPred, HlomlType, MlirType, SsaVal,
+    SymbolVisibility,
 };
 use olang_syntax::ast::{
     AstArena, AttrPayload, CallArg, ConstructorHead, Expr, FuncParam, FunctionExpr, LetBinding,
@@ -26,6 +27,10 @@ use crate::{
     module_object_lower::{
         ActiveObjectSelf, ClassDesc, ModValDesc, bind_unpacked_module_with_slots,
         extract_mod_type_slot_names,
+    },
+    ocmx_lower::{
+        DirectEntryEligibility, TopLevelCapExportFn, ZeroCapFn, resolve_zero_cap_fn,
+        try_lower_cross_module_ocmx_call, try_lower_unit_ocmx_call, try_synthesize_direct_rec_fn,
     },
     pattern_compile::{
         ScrutineeSpec, bind_irrefutable_pattern, bind_pattern_with_sem_ty, collect_pattern_vars,
@@ -58,6 +63,10 @@ pub struct SavedScope {
     active_self: Option<ActiveObjectSelf>,
     /// Saved outer `rec_peers`.
     rec_peers: BTreeMap<String, crate::DirectRecPeer>,
+    /// Saved outer `zero_cap_fns`.
+    zero_cap_fns: BTreeMap<String, ZeroCapFn>,
+    /// Saved outer `const_bindings`.
+    const_bindings: BTreeMap<String, (olang_syntax::ast::Constant, Option<u32>)>,
     /// Saved outer `dynamic_scope_depth`.
     dynamic_scope_depth: u32,
     /// Ordered `(capture_name, outer_ssa_val)` pairs passed to `make_closure`.
@@ -88,7 +97,17 @@ impl SavedScope {
 
         let mut captures = Vec::new();
         for (k, v) in candidates {
-            let keep = allow.is_none_or(|set| k == SELF_CAPTURE_KEY || set.contains(&k));
+            let is_zero_cap = ctx
+                .zero_cap_fns
+                .get(&k)
+                .is_some_and(|z| z.defining_ssa_id == Some(v.id));
+            let is_imm_const = ctx
+                .const_bindings
+                .get(&k)
+                .is_some_and(|(_, def_id)| *def_id == Some(v.id));
+            let keep = !is_zero_cap
+                && !is_imm_const
+                && allow.is_none_or(|set| k == SELF_CAPTURE_KEY || set.contains(&k));
             if keep {
                 captures.push((k, v));
             }
@@ -99,6 +118,8 @@ impl SavedScope {
             classes: ctx.classes.clone(),
             active_self: ctx.active_self.clone(),
             rec_peers: ctx.rec_peers.clone(),
+            zero_cap_fns: ctx.zero_cap_fns.clone(),
+            const_bindings: ctx.const_bindings.clone(),
             dynamic_scope_depth: ctx.dynamic_scope_depth,
             captures,
         }
@@ -154,6 +175,26 @@ impl SavedScope {
             (None, _) | (Some(_), None) => None,
         };
         ctx.rec_peers.clear();
+        let mut sub_zero_caps = BTreeMap::new();
+        for (zname, zdesc) in &self.zero_cap_fns {
+            if !ctx.val_env.contains_key(zname) {
+                let mut sub_z = zdesc.clone();
+                sub_z.defining_ssa_id = None;
+                sub_zero_caps.insert(zname.clone(), sub_z);
+            }
+        }
+        ctx.zero_cap_fns = sub_zero_caps;
+        let mut sub_consts = BTreeMap::new();
+        for (cname, (cval, def_opt)) in &self.const_bindings {
+            let active = def_opt.map_or_else(
+                || !self.vals.contains_key(cname),
+                |def_id| self.vals.get(cname).is_some_and(|v| v.id == def_id),
+            );
+            if active && !ctx.val_env.contains_key(cname) {
+                sub_consts.insert(cname.clone(), (cval.clone(), None));
+            }
+        }
+        ctx.const_bindings = sub_consts;
         ctx.dynamic_scope_depth = self.dynamic_scope_depth.saturating_add(1);
     }
 
@@ -167,6 +208,8 @@ impl SavedScope {
         ctx.classes = self.classes;
         ctx.active_self = self.active_self;
         ctx.rec_peers = self.rec_peers;
+        ctx.zero_cap_fns = self.zero_cap_fns;
+        ctx.const_bindings = self.const_bindings;
         ctx.dynamic_scope_depth = self.dynamic_scope_depth;
     }
 }
@@ -1139,10 +1182,76 @@ fn lower_param_closure(
     let out = lower_expr(ctx, &mut sub_fb, body_id)?;
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
+    let (leading_opt_labels, eligibility) = classify_direct_params(params);
     ctx.module_builder.add_function(sub_fb.finish());
     saved.restore(ctx);
+    if outer_caps.is_empty() {
+        ctx.last_lifted_zero_cap = Some(ZeroCapFn {
+            sym: sym.clone(),
+            leading_opt_labels,
+            param_tys: eff_param_tys,
+            ret_ty,
+            eligibility,
+            defining_ssa_id: None,
+        });
+        ctx.last_lifted_cap_export = None;
+    } else if ctx.dynamic_scope_depth == 0 && eligibility == DirectEntryEligibility::Eligible {
+        ctx.last_lifted_zero_cap = None;
+        ctx.last_lifted_cap_export = Some(TopLevelCapExportFn {
+            arity: eff_param_tys.len(),
+            defining_ssa_id: None,
+        });
+    } else {
+        ctx.last_lifted_zero_cap = None;
+        ctx.last_lifted_cap_export = None;
+    }
 
     Ok(fb.hloml().make_closure(&sym, arity, &outer_caps))
+}
+
+/// Classifies `params` into `(leading_opt_labels, DirectEntryEligibility)` for `.ocmx` export and intra-unit direct calls.
+///
+/// Functions with zero or more leading `?opt` parameters followed by `>= 1` plain positional
+/// (`Nolabel` or `(module M : S)`) parameters are [`DirectEntryEligibility::Eligible`].
+///
+/// # Arguments
+/// * `params` - Formal [`FuncParam`] slice.
+///
+/// # Returns
+/// Pair `(leading_opt_labels, DirectEntryEligibility)`.
+fn classify_direct_params(params: &[FuncParam]) -> (Vec<String>, DirectEntryEligibility) {
+    let mut leading_opts = Vec::new();
+    let mut positional_count = 0usize;
+    for param in params {
+        match param {
+            FuncParam::NewType(_) => {}
+            FuncParam::Val {
+                label: ParamLabel::Optional(lbl),
+                ..
+            } if positional_count == 0 => {
+                leading_opts.push(lbl.as_str().to_owned());
+            }
+            FuncParam::Val {
+                label: ParamLabel::Nolabel,
+                default: None,
+                ..
+            }
+            | FuncParam::Module { .. } => {
+                positional_count = positional_count.saturating_add(1);
+            }
+            FuncParam::Val {
+                label: ParamLabel::Labeled(_) | ParamLabel::Optional(_) | ParamLabel::Nolabel,
+                ..
+            } => {
+                return (Vec::new(), DirectEntryEligibility::Ineligible);
+            }
+        }
+    }
+    if positional_count > 0 || leading_opts.is_empty() {
+        (leading_opts, DirectEntryEligibility::Eligible)
+    } else {
+        (Vec::new(), DirectEntryEligibility::Ineligible)
+    }
 }
 
 /// Computes runtime MLIR parameter types for `params` (erasing `(type a)` and defaulting empty to `!hloml.unit`).
@@ -1330,6 +1439,14 @@ fn lower_cases_closure(
     sub_fb.func_return(&[coerced]);
     ctx.module_builder.add_function(sub_fb.finish());
     saved.restore(ctx);
+    ctx.last_lifted_zero_cap = outer_caps.is_empty().then(|| ZeroCapFn {
+        sym: sym.clone(),
+        leading_opt_labels: Vec::new(),
+        param_tys: vec![v_ty],
+        ret_ty,
+        eligibility: DirectEntryEligibility::Eligible,
+        defining_ssa_id: None,
+    });
 
     Ok(fb.hloml().make_closure(&sym, 1, &outer_caps))
 }
@@ -1360,26 +1477,94 @@ pub fn lower_let_group(
     let mut evaluated = Vec::with_capacity(bindings.len());
     for b in bindings {
         let sem_ty = ctx.typed.expr_types.get(&b.expr).copied();
+        let bname_opt = single_pat_var_name(ctx.ast, b.pat);
+        ctx.last_lifted_zero_cap = None;
+        ctx.last_lifted_cap_export = None;
+        let alias_zero_cap = if has_runtime_func_params(&b.params) {
+            None
+        } else {
+            let inner_rhs = peel_let_rhs_expr(ctx.ast, b.expr);
+            if let Expr::Ident(q) = &ctx.ast.get(inner_rhs)?.kind
+                && q.module_path.is_none()
+            {
+                resolve_zero_cap_fn(ctx, &value_name_str(&q.name)).cloned()
+            } else {
+                None
+            }
+        };
         let val = if has_runtime_func_params(&b.params) {
-            if let Some(bname) = single_pat_var_name(ctx.ast, b.pat) {
-                ctx.fn_params.insert(bname, extract_param_specs(&b.params));
+            if let Some(bname) = &bname_opt {
+                ctx.fn_params
+                    .insert(bname.clone(), extract_param_specs(&b.params));
             }
             lower_param_closure(ctx, fb, "let_fn", &b.params, b.expr)?
         } else {
             if let Some(specs) = inspect_rhs_param_specs(ctx.ast, b.expr)
-                && let Some(bname) = single_pat_var_name(ctx.ast, b.pat)
+                && let Some(bname) = &bname_opt
             {
-                ctx.fn_params.insert(bname, specs);
+                ctx.fn_params.insert(bname.clone(), specs);
             }
             lower_expr(ctx, fb, b.expr)?
         };
-        evaluated.push((b.pat, val, sem_ty, b.span));
+        let (lifted_z, lifted_cap_exp) = if has_runtime_func_params(&b.params) {
+            (
+                ctx.last_lifted_zero_cap.take(),
+                ctx.last_lifted_cap_export.take(),
+            )
+        } else {
+            let inner_rhs = peel_let_rhs_expr(ctx.ast, b.expr);
+            if matches!(ctx.ast.get(inner_rhs)?.kind, Expr::Function(_)) {
+                (
+                    ctx.last_lifted_zero_cap.take(),
+                    ctx.last_lifted_cap_export.take(),
+                )
+            } else {
+                (alias_zero_cap, None)
+            }
+        };
+        let imm_const_lit = if has_runtime_func_params(&b.params) {
+            None
+        } else {
+            let inner_rhs = peel_let_rhs_expr(ctx.ast, b.expr);
+            match &ctx.ast.get(inner_rhs)?.kind {
+                Expr::Constant(
+                    c @ (olang_syntax::ast::Constant::Unit
+                    | olang_syntax::ast::Constant::Bool(_)
+                    | olang_syntax::ast::Constant::Char(_)
+                    | olang_syntax::ast::Constant::Int(_, olang_syntax::lexer::IntSuffix::Int63)),
+                ) => Some(c.clone()),
+                _ => None,
+            }
+        };
+        evaluated.push((
+            b.pat,
+            val,
+            sem_ty,
+            b.span,
+            bname_opt,
+            lifted_z,
+            lifted_cap_exp,
+            imm_const_lit,
+        ));
     }
-    for (pat_id, val, sem_ty, span) in evaluated {
+    for (pat_id, val, sem_ty, span, bname_opt, lifted_z, lifted_cap_exp, imm_const_lit) in evaluated
+    {
         let mut names = BTreeSet::new();
         collect_pattern_vars(ctx.ast, pat_id, &mut names)?;
         exported.extend(names);
         bind_pattern_with_sem_ty(ctx, fb, pat_id, ScrutineeSpec { val, sem_ty }, span)?;
+        if let Some(bname) = bname_opt {
+            let def_id = ctx.val_env.get(&bname).map(|v| v.id);
+            if let Some(mut z) = lifted_z {
+                z.defining_ssa_id = def_id;
+                ctx.zero_cap_fns.insert(bname, z);
+            } else if let Some(mut cap_exp) = lifted_cap_exp {
+                cap_exp.defining_ssa_id = def_id;
+                ctx.top_level_cap_exports.insert(bname, cap_exp);
+            } else if let Some(c) = imm_const_lit {
+                ctx.const_bindings.insert(bname, (c, def_id));
+            }
+        }
     }
     Ok(exported)
 }
@@ -1565,12 +1750,14 @@ struct RecPeerProto {
     name: String,
     /// Lifted `func.func` symbol name.
     sym: String,
+    /// Ordered leading `?opt` parameter label names.
+    leading_opt_labels: Vec<String>,
     /// Runtime parameter arity (`>= 1`).
     arity: usize,
     /// Lifted return [`MlirType`].
     ret_ty: MlirType,
-    /// Whether all parameters are plain positional (`Nolabel`, no default) eligible for direct `func.call`.
-    direct_eligible: bool,
+    /// Direct-entry `.ocmx` and `func.call` eligibility.
+    eligibility: DirectEntryEligibility,
 }
 
 /// Emits `hloml.make_rec_closures` for a mutually recursive group of `fun` and `function` definitions.
@@ -1610,22 +1797,17 @@ fn emit_rec_function_group(
     for (fname, params, body) in fn_entries {
         let sym = ctx.fresh_symbol(&format!("rec_{fname}"));
         let eff_tys = runtime_param_types(params);
-        let direct_eligible = params.iter().all(|p| {
-            matches!(
-                p,
-                FuncParam::Val {
-                    label: ParamLabel::Nolabel,
-                    default: None,
-                    ..
-                } | FuncParam::NewType(_)
-            )
-        });
+        let (leading_opt_labels, mut eligibility) = classify_direct_params(params);
+        if params.iter().any(|p| matches!(p, FuncParam::Module { .. })) {
+            eligibility = DirectEntryEligibility::Ineligible;
+        }
         protos.push(RecPeerProto {
             name: fname.clone(),
             sym,
+            leading_opt_labels,
             arity: eff_tys.len(),
             ret_ty: ctx.expr_mlir_type(*body),
-            direct_eligible,
+            eligibility,
         });
     }
     for (fname, arms) in fn_cases_entries {
@@ -1640,32 +1822,91 @@ fn emit_rec_function_group(
         protos.push(RecPeerProto {
             name: fname.clone(),
             sym,
+            leading_opt_labels: Vec::new(),
             arity: 1,
             ret_ty,
-            direct_eligible: true,
+            eligibility: DirectEntryEligibility::Eligible,
         });
     }
 
     let saved = SavedScope::capture(ctx, Some(&shared_free));
     let outer_caps = saved.outer_capture_vals();
     let lifted_syms: Vec<String> = protos.iter().map(|p| p.sym.clone()).collect();
+    let mut member_specs = Vec::with_capacity(protos.len());
     for ((_, params, body), proto) in fn_entries.iter().zip(protos.iter()) {
-        compile_rec_param_member(ctx, &saved, &protos, &proto.sym, params, *body)?;
+        member_specs.push(compile_rec_param_member(
+            ctx, &saved, &protos, &proto.sym, params, *body,
+        )?);
     }
     for ((_, arms), proto) in fn_cases_entries
         .iter()
         .zip(protos.iter().skip(fn_entries.len()))
     {
-        compile_rec_cases_member(ctx, &saved, &protos, &proto.sym, proto.ret_ty, arms)?;
+        member_specs.push(compile_rec_cases_member(
+            ctx,
+            &saved,
+            &protos,
+            &proto.sym,
+            proto.ret_ty,
+            arms,
+        )?);
     }
     saved.restore(ctx);
+
+    let single_direct_rec =
+        maybe_register_single_direct_rec(ctx, &protos, &member_specs, &outer_caps);
 
     let rec_closures = fb.hloml().make_rec_closures(&lifted_syms, &outer_caps);
     for (fname, &cl_val) in peer_names.iter().zip(rec_closures.iter()) {
         ctx.val_env.insert(fname.clone(), cl_val);
         exported.push(fname.clone());
     }
+    if let Some((rname, mut z)) = single_direct_rec {
+        z.defining_ssa_id = ctx.val_env.get(&rname).map(|v| v.id);
+        ctx.zero_cap_fns.insert(rname, z);
+    }
     Ok(())
+}
+
+/// Synthesizes and registers a `%self_cl`-free direct helper for eligible single-member `let rec` groups.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `protos` - Group [`RecPeerProto`] descriptors.
+/// * `member_specs` - Lifted [`FunctionSpec`]s parallel to `protos`.
+/// * `outer_caps` - Captured outer environment values.
+///
+/// # Returns
+/// Optional `(name, ZeroCapFn)` when `%self_cl` does not escape.
+fn maybe_register_single_direct_rec(
+    ctx: &mut LowerCtx<'_>,
+    protos: &[RecPeerProto],
+    member_specs: &[FunctionSpec],
+    outer_caps: &[SsaVal],
+) -> Option<(String, ZeroCapFn)> {
+    if let ([proto], [rec_spec]) = (protos, member_specs)
+        && outer_caps.is_empty()
+        && proto.eligibility == DirectEntryEligibility::Eligible
+    {
+        let direct_sym = format!("{}_direct", proto.sym);
+        try_synthesize_direct_rec_fn(rec_spec, &direct_sym).map(|dspec| {
+            let param_tys = dspec.arg_types.clone();
+            ctx.module_builder.add_function(dspec);
+            (
+                proto.name.clone(),
+                ZeroCapFn {
+                    sym: direct_sym,
+                    leading_opt_labels: proto.leading_opt_labels.clone(),
+                    param_tys,
+                    ret_ty: proto.ret_ty,
+                    eligibility: DirectEntryEligibility::Eligible,
+                    defining_ssa_id: None,
+                },
+            )
+        })
+    } else {
+        None
+    }
 }
 
 /// Registers mutually recursive [`crate::DirectRecPeer`] entries for the active lifted member body.
@@ -1686,7 +1927,9 @@ fn bind_rec_peers_in_member(
     ctx.rec_peers.clear();
     for (proto, &pv) in protos.iter().zip(entry.iter().skip(saved.captures.len())) {
         ctx.val_env.insert(proto.name.clone(), pv);
-        if proto.direct_eligible {
+        if proto.eligibility == DirectEntryEligibility::Eligible
+            && proto.leading_opt_labels.is_empty()
+        {
             ctx.rec_peers.insert(
                 proto.name.clone(),
                 crate::DirectRecPeer {
@@ -1710,6 +1953,9 @@ fn bind_rec_peers_in_member(
 /// * `params` - Formal [`FuncParam`]s.
 /// * `body_id` - Body [`ExprId`].
 ///
+/// # Returns
+/// Completed member [`olang_mlir::builder::FunctionSpec`].
+///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on lowering failure.
 fn compile_rec_param_member(
@@ -1719,7 +1965,7 @@ fn compile_rec_param_member(
     sym: &str,
     params: &[FuncParam],
     body_id: ExprId,
-) -> OlangResult<()> {
+) -> OlangResult<FunctionSpec> {
     let eff_tys = runtime_param_types(params);
     let mut arg_tys: Vec<MlirType> = saved.captures.iter().map(|(_, v)| v.ty).collect();
     for _ in protos {
@@ -1738,8 +1984,9 @@ fn compile_rec_param_member(
     let out = lower_expr(ctx, &mut sub_fb, body_id)?;
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
-    ctx.module_builder.add_function(sub_fb.finish());
-    Ok(())
+    let spec = sub_fb.finish();
+    ctx.module_builder.add_function(spec.clone());
+    Ok(spec)
 }
 
 /// Compiles one `function | arms` member of a `make_rec_closures` group.
@@ -1752,6 +1999,9 @@ fn compile_rec_param_member(
 /// * `ret_ty` - Member return [`MlirType`].
 /// * `arms` - [`MatchArm`] slice.
 ///
+/// # Returns
+/// Completed member [`olang_mlir::builder::FunctionSpec`].
+///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on arm lowering failure.
 fn compile_rec_cases_member(
@@ -1761,7 +2011,7 @@ fn compile_rec_cases_member(
     sym: &str,
     ret_ty: MlirType,
     arms: &[MatchArm],
-) -> OlangResult<()> {
+) -> OlangResult<FunctionSpec> {
     let v_ty = MlirType::Hloml(HlomlType::Val);
     let mut arg_tys: Vec<MlirType> = saved.captures.iter().map(|(_, v)| v.ty).collect();
     for _ in protos {
@@ -1789,8 +2039,9 @@ fn compile_rec_cases_member(
     )?;
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
-    ctx.module_builder.add_function(sub_fb.finish());
-    Ok(())
+    let spec = sub_fb.finish();
+    ctx.module_builder.add_function(spec.clone());
+    Ok(spec)
 }
 
 /// Pre-allocates a dummy heap block matching the shape of a constructive `let rec` data definition.
@@ -1963,6 +2214,7 @@ fn lower_call_args_rtl(
 /// # Arguments
 /// * `ctx` - Mutable [`LowerCtx`].
 /// * `fb` - Active [`FunctionBuilder`].
+/// * `call_expr_id` - Enclosing `Expr::Apply` [`ExprId`].
 /// * `func_id` - Callee [`ExprId`].
 /// * `args` - Call-site [`CallArg`] slice.
 /// * `expected_ty` - Expected return [`MlirType`].
@@ -1975,11 +2227,13 @@ fn lower_call_args_rtl(
 pub fn apply_expression(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
+    call_expr_id: ExprId,
     func_id: ExprId,
     args: &[CallArg],
     expected_ty: MlirType,
 ) -> OlangResult<SsaVal> {
-    if let Some(direct) = try_lower_builtin_call(ctx, fb, func_id, args, expected_ty)? {
+    if let Some(direct) = try_lower_builtin_call(ctx, fb, call_expr_id, func_id, args, expected_ty)?
+    {
         return Ok(direct);
     }
     let mut unwrapped_func = func_id;
@@ -1991,62 +2245,255 @@ pub fn apply_expression(
     }
     let func_kind = ctx.ast.get(unwrapped_func)?.kind.clone();
     if let Expr::SendMethod { recv, method_name } = func_kind {
-        let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
-        if let Expr::Ident(q) = &ctx.ast.get(recv)?.kind.clone()
-            && q.module_path.is_none()
-            && let Some(self_ctx) = &ctx.active_self
-        {
-            let recv_name = value_name_str(&q.name);
-            if !ctx.val_env.contains_key(&recv_name) {
-                let super_key = format!("{recv_name}#{}", method_name.as_str());
-                let tag = fb.hloml().const_int(compute_tag_hash_i64(&super_key));
-                return Ok(fb
-                    .hloml()
-                    .send_method(self_ctx.self_obj, tag, &arg_vals, expected_ty));
-            }
-        }
-        let recv_val = lower_expr(ctx, fb, recv)?;
-        let tag = fb
-            .hloml()
-            .const_int(compute_tag_hash_i64(method_name.as_str()));
-        return Ok(fb
-            .hloml()
-            .send_method(recv_val, tag, &arg_vals, expected_ty));
+        return lower_send_method_application(ctx, fb, recv, &method_name, args, expected_ty);
     }
     if let Expr::Ident(qid) = func_kind
-        && qid.module_path.is_none()
+        && let Some(res) = try_lower_ident_application(ctx, fb, func_id, &qid, args, expected_ty)?
     {
-        let key = value_name_str(&qid.name);
-        if let Some(peer) = ctx.rec_peers.get(&key).cloned()
-            && args.len() == peer.arity
-            && args.iter().all(|a| is_nolabel(&a.label))
-            && ctx.val_env.get(&key).is_some_and(|v| {
-                usize::try_from(v.id).unwrap_or(usize::MAX) < peer.prefix_args.len()
-            })
-        {
-            let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
-            let v_ty = MlirType::Hloml(HlomlType::Val);
-            let mut full_args =
-                Vec::with_capacity(peer.prefix_args.len().saturating_add(arg_vals.len()));
-            full_args.extend_from_slice(&peer.prefix_args);
-            for av in arg_vals {
-                full_args.push(fb.hloml().coerce_to(av, v_ty));
-            }
-            let raw = fb.func_call(&peer.sym, &full_args, peer.ret_ty);
-            return Ok(fb.hloml().coerce_to(raw, expected_ty));
-        }
-        if let Some(param_specs) = ctx.fn_params.get(&key).cloned() {
-            return lower_commuted_application(ctx, fb, func_id, &param_specs, args, expected_ty);
-        }
+        return Ok(res);
     }
 
     if let Some(sem_specs) = extract_sem_arrow_specs(ctx, func_id) {
         return lower_commuted_application(ctx, fb, func_id, &sem_specs, args, expected_ty);
     }
 
+    if args.iter().all(|a| is_nolabel(&a.label))
+        && let Some((root_func_id, combined_args)) =
+            try_flatten_nested_closure_apply(ctx, unwrapped_func, args)?
+    {
+        let arg_vals = lower_call_args_rtl(ctx, fb, &combined_args)?;
+        let callee_val = lower_expr(ctx, fb, root_func_id)?;
+        return Ok(fb.hloml().apply(callee_val, &arg_vals, expected_ty));
+    }
+
     let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
     let callee_val = lower_expr(ctx, fb, func_id)?;
     Ok(fb.hloml().apply(callee_val, &arg_vals, expected_ty))
+}
+
+/// Attempts direct `.ocmx`, recursive-peer, 0-capture, or labeled commutation dispatch for `Expr::Ident` callees.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `func_id` - Callee [`ExprId`].
+/// * `qid` - Callee [`olang_syntax::ast::QualIdent`].
+/// * `args` - Call-site [`CallArg`] slice.
+/// * `expected_ty` - Expected result [`MlirType`].
+///
+/// # Returns
+/// `Ok(Some(SsaVal))` if handled directly, or `Ok(None)` to fall back to closure application.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on argument lowering failure.
+fn try_lower_ident_application(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    func_id: ExprId,
+    qid: &olang_syntax::ast::QualIdent<olang_syntax::ast::ValueName>,
+    args: &[CallArg],
+    expected_ty: MlirType,
+) -> OlangResult<Option<SsaVal>> {
+    let key = value_name_str(&qid.name);
+    if let Some(mp) = &qid.module_path {
+        return try_lower_cross_module_ocmx_call(ctx, fb, mp, &key, args, expected_ty);
+    }
+    if let Some(peer) = ctx.rec_peers.get(&key).cloned()
+        && args.len() == peer.arity
+        && args.iter().all(|a| is_nolabel(&a.label))
+        && ctx
+            .val_env
+            .get(&key)
+            .is_some_and(|v| usize::try_from(v.id).unwrap_or(usize::MAX) < peer.prefix_args.len())
+    {
+        let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
+        let v_ty = MlirType::Hloml(HlomlType::Val);
+        let mut full_args =
+            Vec::with_capacity(peer.prefix_args.len().saturating_add(arg_vals.len()));
+        full_args.extend_from_slice(&peer.prefix_args);
+        for av in arg_vals {
+            full_args.push(fb.hloml().coerce_to(av, v_ty));
+        }
+        let raw = fb.func_call(&peer.sym, &full_args, peer.ret_ty);
+        return Ok(Some(fb.hloml().coerce_to(raw, expected_ty)));
+    }
+    if let Some(z) = resolve_zero_cap_fn(ctx, &key).cloned()
+        && z.eligibility == DirectEntryEligibility::Eligible
+        && args.iter().all(|a| is_nolabel(&a.label))
+        && (z.leading_opt_labels.is_empty() && args.len() == z.param_tys.len()
+            || !z.leading_opt_labels.is_empty()
+                && z.leading_opt_labels.len().saturating_add(args.len()) == z.param_tys.len())
+    {
+        let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
+        let omitted = z.param_tys.len().saturating_sub(arg_vals.len());
+        let mut full_vals = Vec::with_capacity(z.param_tys.len());
+        for _ in 0..omitted {
+            full_vals.push(fb.hloml().const_int(0));
+        }
+        full_vals.extend(arg_vals);
+        let mut coerced_args = Vec::with_capacity(full_vals.len());
+        for (av, &pty) in full_vals.into_iter().zip(z.param_tys.iter()) {
+            coerced_args.push(fb.hloml().coerce_to(av, pty));
+        }
+        let raw = fb.func_call(&z.sym, &coerced_args, z.ret_ty);
+        return Ok(Some(fb.hloml().coerce_to(raw, expected_ty)));
+    }
+    if let Some(param_specs) = ctx.fn_params.get(&key).cloned() {
+        return lower_commuted_application(ctx, fb, func_id, &param_specs, args, expected_ty)
+            .map(Some);
+    }
+    let shadowed = ctx.val_env.contains_key(&key)
+        || ctx
+            .active_self
+            .as_ref()
+            .is_some_and(|s| s.ivar_slots.contains_key(&key));
+    if !shadowed && ctx.typed.external_modules.contains_key("Stdlib") {
+        return try_lower_unit_ocmx_call(ctx, fb, "Stdlib", &key, args, expected_ty);
+    }
+    Ok(None)
+}
+
+/// Flattens chained positional `((f a0) a1) ... ak` applications over a dynamic closure callee into
+/// `(f, [a0, a1, ..., ak])` so a single variadic `hloml.apply` is emitted.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `cur_func` - Unwrapped inner callee [`ExprId`].
+/// * `outer_args` - Outermost positional [`CallArg`] slice.
+///
+/// # Returns
+/// `Ok(Some((root_callee, combined_args)))` when at least one inner positional closure application was peeled.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handles.
+fn try_flatten_nested_closure_apply(
+    ctx: &LowerCtx<'_>,
+    mut cur_func: ExprId,
+    outer_args: &[CallArg],
+) -> OlangResult<Option<(ExprId, Vec<CallArg>)>> {
+    let mut segments: Vec<Vec<CallArg>> = Vec::new();
+    while let Expr::Apply { func, args } = &ctx.ast.get(cur_func)?.kind {
+        if args.iter().any(|a| !is_nolabel(&a.label))
+            || extract_sem_arrow_specs(ctx, *func).is_some()
+        {
+            break;
+        }
+        let mut next = *func;
+        while let Expr::Attributed { expr, .. }
+        | Expr::Constraint { expr, .. }
+        | Expr::Coerce { expr, .. } = &ctx.ast.get(next)?.kind
+        {
+            next = *expr;
+        }
+        let can_peel = match &ctx.ast.get(next)?.kind {
+            Expr::Apply { .. } => true,
+            Expr::Ident(qid) => qid.module_path.as_ref().map_or_else(
+                || {
+                    let key = value_name_str(&qid.name);
+                    ctx.val_env.contains_key(&key)
+                        && !ctx.rec_peers.contains_key(&key)
+                        && resolve_zero_cap_fn(ctx, &key).is_none()
+                },
+                |mp| {
+                    let flat = crate::format_mod_path_flat(mp);
+                    let root = flat.split('.').next().unwrap_or(flat.as_str());
+                    ctx.mod_env.contains_key(root)
+                },
+            ),
+            Expr::Constant(_)
+            | Expr::Let { .. }
+            | Expr::LetOp { .. }
+            | Expr::LetLocalItem { .. }
+            | Expr::Function(_)
+            | Expr::Match { .. }
+            | Expr::Try { .. }
+            | Expr::Tuple(_)
+            | Expr::Construct { .. }
+            | Expr::PolyVariant { .. }
+            | Expr::Record { .. }
+            | Expr::Field { .. }
+            | Expr::SetField { .. }
+            | Expr::Array { .. }
+            | Expr::Index { .. }
+            | Expr::AtomicLoc { .. }
+            | Expr::IfThenElse { .. }
+            | Expr::Sequence { .. }
+            | Expr::While { .. }
+            | Expr::For { .. }
+            | Expr::Constraint { .. }
+            | Expr::Coerce { .. }
+            | Expr::SendMethod { .. }
+            | Expr::NewInstance(_)
+            | Expr::SetInstVar { .. }
+            | Expr::CloneObject(_)
+            | Expr::ImmediateObject(_)
+            | Expr::PackModule { .. }
+            | Expr::Assert(_)
+            | Expr::Lazy(_)
+            | Expr::Extension { .. }
+            | Expr::Attributed { .. } => false,
+        };
+        if !can_peel {
+            break;
+        }
+        segments.push(args.clone());
+        cur_func = next;
+    }
+    if segments.is_empty() {
+        return Ok(None);
+    }
+    let mut combined = Vec::new();
+    for seg in segments.into_iter().rev() {
+        combined.extend(seg);
+    }
+    combined.extend_from_slice(outer_args);
+    Ok(Some((cur_func, combined)))
+}
+
+/// Lowers an applied object/super method send (`obj#meth a0 ...`).
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `recv` - Receiver [`ExprId`].
+/// * `method_name` - Method [`LowerIdent`].
+/// * `args` - Call arguments.
+/// * `expected_ty` - Result [`MlirType`].
+///
+/// # Returns
+/// Method send result [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on receiver or argument lowering failure.
+fn lower_send_method_application(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    recv: ExprId,
+    method_name: &LowerIdent,
+    args: &[CallArg],
+    expected_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let arg_vals = lower_call_args_rtl(ctx, fb, args)?;
+    if let Expr::Ident(q) = &ctx.ast.get(recv)?.kind.clone()
+        && q.module_path.is_none()
+        && let Some(self_ctx) = &ctx.active_self
+    {
+        let recv_name = value_name_str(&q.name);
+        if !ctx.val_env.contains_key(&recv_name) {
+            let super_key = format!("{recv_name}#{}", method_name.as_str());
+            let tag = fb.hloml().const_int(compute_tag_hash_i64(&super_key));
+            return Ok(fb
+                .hloml()
+                .send_method(self_ctx.self_obj, tag, &arg_vals, expected_ty));
+        }
+    }
+    let recv_val = lower_expr(ctx, fb, recv)?;
+    let tag = fb
+        .hloml()
+        .const_int(compute_tag_hash_i64(method_name.as_str()));
+    Ok(fb
+        .hloml()
+        .send_method(recv_val, tag, &arg_vals, expected_ty))
 }
 
 /// Extracts [`ClosureParamSpec`]s from `ctx.typed.expr_types[func_id]` when the callee's semantic

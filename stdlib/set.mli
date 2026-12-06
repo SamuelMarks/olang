@@ -270,4 +270,4 @@ module type S = sig
 end
 
 (** Functor building a persistent height-balanced AVL set over an ordered element type. *)
-module Make (_ : OrderedType) : S
+module Make (Ord : OrderedType) : S with type elt = Ord.t

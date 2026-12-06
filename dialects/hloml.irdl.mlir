@@ -743,6 +743,14 @@ irdl.dialect @hloml {
     irdl.results(result: %res)
   }
 
+  /// Invokes a statically resolved cross-module OCaml direct entry symbol (`{callee = @Unit__fn}`).
+  irdl.operation @direct_call {
+    %any = irdl.any
+    %res = irdl.any
+    irdl.operands(args: variadic %any)
+    irdl.results(result: %res)
+  }
+
   /// Coerces a monomorphic `!hloml.*` SSA value into uniform polymorphic `!hloml.val`.
   irdl.operation @box_val {
     %src = irdl.any
@@ -757,5 +765,58 @@ irdl.dialect @hloml {
     %dst = irdl.any
     irdl.operands(boxed: %v)
     irdl.results(value: %dst)
+  }
+
+  /// Allocates an unboxed IEEE-754 `f64` array (`Double_array_tag = 254`) of `count` elements initialized to `init`.
+  irdl.operation @float_array_alloc {
+    %n = irdl.any
+    %f = irdl.any
+    %fa = irdl.any
+    irdl.operands(count: %n, init: %f)
+    irdl.results(res: %fa)
+  }
+
+  /// Loads an unboxed IEEE-754 `f64` element directly from a statically typed float array without boxing.
+  irdl.operation @float_array_get {
+    %arr = irdl.any
+    %idx = irdl.any
+    %f = irdl.any
+    irdl.operands(array: %arr, index: %idx)
+    irdl.results(elem: %f)
+  }
+
+  /// Stores an unboxed IEEE-754 `f64` element directly into a statically typed float array without `caml_modify`.
+  irdl.operation @float_array_set {
+    %arr = irdl.any
+    %idx = irdl.any
+    %f = irdl.any
+    %u = irdl.any
+    irdl.operands(array: %arr, index: %idx, value: %f)
+    irdl.results(res: %u)
+  }
+
+  /// Reads the unboxed double element count (`wosize`) of a statically typed float array.
+  irdl.operation @float_array_len {
+    %arr = irdl.any
+    %n = irdl.any
+    irdl.operands(array: %arr)
+    irdl.results(len: %n)
+  }
+
+  /// Constructs a non-escaping OCaml tuple on the current function's stack frame instead of the minor heap.
+  irdl.operation @stack_construct_tuple {
+    %any = irdl.any
+    %tup = irdl.any
+    irdl.operands(elements: variadic %any)
+    irdl.results(res: %tup)
+  }
+
+  /// Constructs a non-escaping OCaml algebraic data type block on the current function's stack frame.
+  irdl.operation @stack_construct_adt {
+    %tag = irdl.any
+    %any = irdl.any
+    %adt = irdl.any
+    irdl.operands(tag: %tag, fields: variadic %any)
+    irdl.results(res: %adt)
   }
 }

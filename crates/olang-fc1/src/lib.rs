@@ -9,11 +9,14 @@
 
 use std::path::{Path, PathBuf};
 
+use olang_codegen::{CrossModuleInlineMode, ImportedOcmxTable};
 use olang_error::{OlangError, OlangResult};
 use olang_lower_hloml::{
-    lower_implementation_to_hloml, lower_interface_to_hloml, lower_typed_module_to_spec,
+    lower_implementation_to_hloml, lower_interface_to_hloml, lower_typed_module_with_ocmx,
 };
-use olang_lower_oml::{lower_hloml_spec_to_llvm_dialect, lower_hloml_spec_to_oml};
+use olang_lower_oml::{
+    lower_hloml_spec_to_llvm_dialect, lower_hloml_spec_to_oml, lower_hloml_spec_with_stack_alloc,
+};
 use olang_mlir::{MeliorBackend, MlirBackendPort};
 use olang_ports::fs::FsPort;
 use olang_sema::{
@@ -93,6 +96,22 @@ pub enum Fc1Command {
         /// Optional `-o <path>` binary `.ocmi` output path for `-emit-cmi`.
         output_path: Option<PathBuf>,
     },
+    /// Emit optimized and stack-promoted `hloml` MLIR (`--hloml-stack-alloc`).
+    EmitHlomlStackAlloc {
+        /// Validated input source unit.
+        input: Fc1SourceInput,
+        /// Ordered `-I <dir>` search directories scanned for `.ocmi` interfaces.
+        include_dirs: Vec<PathBuf>,
+    },
+}
+
+/// Tracks whether `--hloml-stack-alloc` was requested during CLI argument parsing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StackAllocCliSelection {
+    /// Standard phase execution.
+    Standard,
+    /// `--hloml-stack-alloc` emission requested.
+    Requested,
 }
 
 /// Consumes the next CLI argument following `flag`.
@@ -135,6 +154,7 @@ impl Fc1Command {
         }
 
         let mut phase = FrontendPhase::SyntaxOnly;
+        let mut stack_sel = StackAllocCliSelection::Standard;
         let mut input: Option<Fc1SourceInput> = None;
         let mut include_dirs = Vec::new();
         let mut output_path = None;
@@ -145,6 +165,8 @@ impl Fc1Command {
                 include_dirs.push(take_path_arg("-I", &mut iter)?);
             } else if arg == "-o" {
                 output_path = Some(take_path_arg("-o", &mut iter)?);
+            } else if arg == "--hloml-stack-alloc" {
+                stack_sel = StackAllocCliSelection::Requested;
             } else if arg.starts_with('-') {
                 phase = FrontendPhase::from_cli_flag(arg)?;
             } else if input.is_none() {
@@ -164,12 +186,18 @@ impl Fc1Command {
             });
         };
 
-        Ok(Self::RunPhase {
-            phase,
-            input: validated_input,
-            include_dirs,
-            output_path,
-        })
+        match stack_sel {
+            StackAllocCliSelection::Requested => Ok(Self::EmitHlomlStackAlloc {
+                input: validated_input,
+                include_dirs,
+            }),
+            StackAllocCliSelection::Standard => Ok(Self::RunPhase {
+                phase,
+                input: validated_input,
+                include_dirs,
+                output_path,
+            }),
+        }
     }
 }
 
@@ -282,6 +310,30 @@ pub fn execute_fc1_with_backend(
                 emit_ocmi_output: output_path.clone(),
             };
             run_fc1_phase(*phase, input, &source_text, &sema_cfg, fs, backend)
+        }
+        Fc1Command::EmitHlomlStackAlloc {
+            input,
+            include_dirs,
+        } => {
+            let source_text = fs.read_to_string(input.as_path())?;
+            let sema_cfg = SemaConfig {
+                include_dirs: include_dirs.clone(),
+                emit_ocmi_output: None,
+            };
+            let typed = typecheck_unit(input, &source_text, &sema_cfg, fs)?;
+            let imported = ImportedOcmxTable::load_from_include_dirs(
+                &sema_cfg.include_dirs,
+                fs,
+                None,
+                CrossModuleInlineMode::Disabled,
+            )?;
+            let (hloml_spec, _) = lower_typed_module_with_ocmx(&typed, &imported)?;
+            let verified =
+                lower_hloml_spec_with_stack_alloc(&typed.unit_name, &hloml_spec, backend)?;
+            Ok(Fc1Execution {
+                stdout: verified.as_str().to_owned(),
+                stderr: format_warnings(&typed.warnings),
+            })
         }
     }
 }
@@ -440,7 +492,13 @@ fn run_midend_lowering_phase(
     backend: &mut dyn MlirBackendPort,
 ) -> OlangResult<Fc1Execution> {
     let typed = typecheck_unit(input, source_text, sema_cfg, fs)?;
-    let hloml_spec = lower_typed_module_to_spec(&typed)?;
+    let imported = ImportedOcmxTable::load_from_include_dirs(
+        &sema_cfg.include_dirs,
+        fs,
+        None,
+        CrossModuleInlineMode::Disabled,
+    )?;
+    let (hloml_spec, _) = lower_typed_module_with_ocmx(&typed, &imported)?;
     let verified = if phase == FrontendPhase::EmitOml {
         lower_hloml_spec_to_oml(&typed.unit_name, &hloml_spec, backend)?
     } else {
