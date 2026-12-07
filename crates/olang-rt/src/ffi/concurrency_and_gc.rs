@@ -2,7 +2,7 @@
 //! Multicore `Domain`/`DLS`/`Mutex`/`Condition`, `Lazy`/`Weak`/`Ephemeron`/`Gc`/`finalise`,
 //! `Array`/`Obj`/`Sys`, and exact `%gc_frame` native stack root scanning for `olang-rt`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
@@ -162,8 +162,8 @@ fn spawned_domain_table() -> &'static Mutex<BTreeMap<i64, JoinHandle<()>>> {
 ///
 /// # Returns
 /// Exact set of live young block first-field addresses (`u64`).
-fn build_exact_young_block_set(tctx: &ThreadDomainContext) -> HashSet<u64> {
-    let mut set = HashSet::new();
+fn build_exact_young_block_set(tctx: &ThreadDomainContext) -> BTreeSet<u64> {
+    let mut set = BTreeSet::new();
     let mut cur = tctx.state.young_ptr.addr();
     let yend = tctx.state.young_end.addr();
     while cur.saturating_add(8) <= yend {
@@ -261,7 +261,7 @@ unsafe fn collect_caml_roots_chain_slots(head: *mut CamlRootsBlock, out: &mut Ve
 /// * `out` - Destination root-slot pointer accumulator.
 fn collect_major_to_young_atomic_slots(
     major_heap: &MajorHeap<HostMemoryPort>,
-    young_set: &HashSet<u64>,
+    young_set: &BTreeSet<u64>,
     out: &mut Vec<*mut u64>,
 ) {
     for addr in major_heap.live_block_addresses() {
@@ -396,7 +396,7 @@ pub(super) fn promote_domain_minor_auto(
         } else {
             Vec::new()
         };
-        return with_gc_roots_and_frametables(|global_roots, frametables| {
+        with_gc_roots_and_frametables(|global_roots, frametables| {
             let mut ranges = StackFirstBuf::<(usize, usize), 4>::new((0, 0));
             let mut extra_slots = StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
             let mut saved_chains =
@@ -446,11 +446,12 @@ pub(super) fn promote_domain_minor_auto(
                     &mut tctx.minor_stats,
                 )
             }
-        });
+        })
+    } else {
+        with_gc_roots_frametables_and_inner(|roots, frametables, inner| {
+            promote_domain_minor_with_sp(tctx, roots, frametables, inner, caller_sp)
+        })
     }
-    with_gc_roots_frametables_and_inner(|roots, frametables, inner| {
-        promote_domain_minor_with_sp(tctx, roots, frametables, inner, caller_sp)
-    })
 }
 
 /// Promotes all live young blocks on `tctx` (scanning `%gc_frame` native stack slots, suspended
@@ -528,7 +529,7 @@ fn expand_reachable_continuations_fixed_point(
     frametables: &FrametableRegistry,
     seed_slots: &mut Vec<*mut u64>,
 ) -> BTreeSet<i64> {
-    let mut visited_blocks = HashSet::new();
+    let mut visited_blocks = BTreeSet::new();
     let mut reached_conts = BTreeSet::new();
     let mut cursor = 0_usize;
     let mut worklist = Vec::new();
@@ -600,7 +601,7 @@ fn enqueue_block_children(
     base: *const u64,
     hdr: DecodedHeader,
     major_heap: &MajorHeap<HostMemoryPort>,
-    visited: &mut HashSet<u64>,
+    visited: &mut BTreeSet<u64>,
     worklist: &mut Vec<u64>,
 ) {
     if !hdr.is_scannable() {
@@ -879,6 +880,40 @@ fn param_int(params: &[i64], idx: usize) -> i64 {
     param_rv(params, idx).to_int63().map_or(0, OcamlInt63::raw)
 }
 
+/// Allocates an OCaml array of `len_bits` elements initialized to `init_bits`.
+///
+/// # Arguments
+/// * `len_bits` - Tagged integer element count.
+/// * `init_bits` - Initial element `RuntimeValue` word.
+/// * `caller_sp` - Native stack anchor for young-to-major root promotion.
+///
+/// # Returns
+/// Raw signed `RuntimeValue` of the allocated array or `Atom(0)`.
+pub(super) fn make_vect_from_raw(len_bits: i64, init_bits: i64, caller_sp: usize) -> i64 {
+    let Ok(len) = usize::try_from(len_bits >> 1) else {
+        raise_named_with_rust_str("Invalid_argument", "Array.make");
+    };
+    if len == 0 {
+        return RuntimeValue::atom(BlockTag::Structured(0))
+            .raw()
+            .cast_signed();
+    }
+    let init_arg = RuntimeValue::from_raw(init_bits.cast_unsigned());
+    let wo = or_raise_invalid_arg(Wosize::new(u64::try_from(len).unwrap_or(0)));
+    // SAFETY: `init_arg` is a valid OCaml value; `read_double` succeeds iff `init_arg` is a `Double_tag` block.
+    let (tag, fill_word) = unsafe { init_arg.read_double() }.map_or_else(
+        |_| {
+            let [init] = ensure_promoted_to_major([init_arg], caller_sp);
+            (BlockTag::Structured(0), init.raw())
+        },
+        |f| (BlockTag::DoubleArray, f.to_bits()),
+    );
+    let arr = or_raise_invalid_arg(with_global_inner(|inner| {
+        inner.major_heap.alloc_shr(wo, tag, fill_word, None)
+    }));
+    arr.raw().cast_signed()
+}
+
 /// Dispatches `Array`, `Float.Array`, and `Atomic.make_contended` primitives.
 ///
 /// # Arguments
@@ -920,32 +955,11 @@ fn dispatch_array_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i
             or_raise_invalid_arg(unsafe { blk.write_double_field(idx, f) });
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
-        "caml_make_vect" => {
-            let Ok(len) = usize::try_from(param_int(params, 0)) else {
-                raise_named_with_rust_str("Invalid_argument", "Array.make");
-            };
-            if len == 0 {
-                return Some(
-                    RuntimeValue::atom(BlockTag::Structured(0))
-                        .raw()
-                        .cast_signed(),
-                );
-            }
-            let init_arg = param_rv(params, 1);
-            let wo = or_raise_invalid_arg(Wosize::new(u64::try_from(len).unwrap_or(0)));
-            // SAFETY: `init_arg` is a valid OCaml value; `read_double` succeeds iff `init_arg` is a `Double_tag` block.
-            let (tag, fill_word) = unsafe { init_arg.read_double() }.map_or_else(
-                |_| {
-                    let [init] = ensure_promoted_to_major([init_arg], caller_sp);
-                    (BlockTag::Structured(0), init.raw())
-                },
-                |f| (BlockTag::DoubleArray, f.to_bits()),
-            );
-            let arr = or_raise_invalid_arg(with_global_inner(|inner| {
-                inner.major_heap.alloc_shr(wo, tag, fill_word, None)
-            }));
-            Some(arr.raw().cast_signed())
-        }
+        "caml_make_vect" => Some(make_vect_from_raw(
+            params.first().copied().unwrap_or(1),
+            params.get(1).copied().unwrap_or(1),
+            caller_sp,
+        )),
         "caml_floatarray_create" | "caml_make_float_vect" => {
             let Ok(len) = usize::try_from(param_int(params, 0)) else {
                 raise_named_with_rust_str("Invalid_argument", "Float.Array.create");

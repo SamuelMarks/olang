@@ -368,29 +368,29 @@ fn verify_pass_pipelines_across_gc_and_lto_modes(
     for (opt, expected_sp_pipe, expected_sp_thin, expected_fb_pipe, expected_fb_thin) in [
         (
             OptimizationLevel::O0,
-            "default<O0>,rewrite-statepoints-for-gc",
-            "default<O0>,rewrite-statepoints-for-gc",
+            "default<O0>,rewrite-statepoints-for-gc,function(dce)",
+            "default<O0>,rewrite-statepoints-for-gc,function(dce)",
             "default<O0>",
             "default<O0>",
         ),
         (
             OptimizationLevel::O1,
-            "default<O1>,rewrite-statepoints-for-gc",
-            "thinlto-pre-link<O1>,rewrite-statepoints-for-gc",
+            "default<O1>,rewrite-statepoints-for-gc,function(dce)",
+            "thinlto-pre-link<O1>,rewrite-statepoints-for-gc,function(dce)",
             "default<O1>",
             "thinlto-pre-link<O1>",
         ),
         (
             OptimizationLevel::O2,
-            "default<O2>,rewrite-statepoints-for-gc",
-            "thinlto-pre-link<O2>,rewrite-statepoints-for-gc",
+            "default<O2>,rewrite-statepoints-for-gc,function(dce)",
+            "thinlto-pre-link<O2>,rewrite-statepoints-for-gc,function(dce)",
             "default<O2>",
             "thinlto-pre-link<O2>",
         ),
         (
             OptimizationLevel::O3,
-            "default<O3>,rewrite-statepoints-for-gc",
-            "thinlto-pre-link<O3>,rewrite-statepoints-for-gc",
+            "default<O3>,rewrite-statepoints-for-gc,function(dce)",
+            "thinlto-pre-link<O3>,rewrite-statepoints-for-gc,function(dce)",
             "default<O3>",
             "thinlto-pre-link<O3>",
         ),
@@ -2366,4 +2366,114 @@ fn slow_path_cold_attrs_vectorizers_and_unnamed_addr_globals_are_covered() -> Ol
         )?;
     }
     Ok(())
+}
+
+/// Verifies that `SLPVectorizer`-produced `inttoptr <N x i64> -> <N x ptr addrspace(1)>` casts
+/// live across a GC safepoint are scalarized cleanly before `rewrite-statepoints-for-gc`.
+///
+/// # Errors
+/// Returns [`OlangError`] if MLIR verification or `StatepointStackmaps` codegen fails.
+#[test]
+fn statepoint_slp_vectorized_inttoptr_scalarizes_without_crash() -> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let src = sample_source_unit()?;
+    let slp_gc_mlir_text = concat!(
+        "module {\n",
+        "  llvm.func @olang_rt_call_gc(!llvm.ptr, i64)\n",
+        "  llvm.func @slp_vec_inttoptr(%ds: !llvm.ptr, %dst: !llvm.ptr<1>, %x: i64) -> !llvm.ptr<1>",
+        " attributes {garbageCollector = \"statepoint-example\"} {\n",
+        "    %c6 = llvm.mlir.constant(6 : i64) : i64\n",
+        "    %c4 = llvm.mlir.constant(4 : i64) : i64\n",
+        "    %c1 = llvm.mlir.constant(1 : i64) : i64\n",
+        "    %a = llvm.add %x, %c6 : i64\n",
+        "    %b = llvm.add %x, %c4 : i64\n",
+        "    %pa = llvm.inttoptr %a : i64 to !llvm.ptr<1>\n",
+        "    %pb = llvm.inttoptr %b : i64 to !llvm.ptr<1>\n",
+        "    llvm.call @olang_rt_call_gc(%ds, %c6) : (!llvm.ptr, i64) -> ()\n",
+        "    %dst1 = llvm.getelementptr %dst[%c1] : (!llvm.ptr<1>, i64) -> !llvm.ptr<1>, i64\n",
+        "    llvm.store %pa, %dst : !llvm.ptr<1>, !llvm.ptr<1>\n",
+        "    llvm.store %pb, %dst1 : !llvm.ptr<1>, !llvm.ptr<1>\n",
+        "    llvm.return %dst : !llvm.ptr<1>\n",
+        "  }\n",
+        "}\n",
+    );
+    let slp_gc_mlir = VerifiedMlirText::new(String::from(slp_gc_mlir_text));
+    let req_slp_gc = CodegenRequest::new(
+        darwin.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::LlvmIrText,
+        src.clone(),
+    )
+    .with_gc_mode(GcRootLoweringMode::StatepointStackmaps);
+    let slp_out = compile_llvm_dialect_module(&backend, &slp_gc_mlir, &req_slp_gc)?;
+
+    let pure_leaf_mlir = VerifiedMlirText::new(String::from(
+        "module {\n  llvm.func @very_long_pure_leaf_function_name_without_statepoints(%x: i64) -> i64 {\n    llvm.return %x : i64\n  }\n}\n",
+    ));
+    let req_leaf_obj = CodegenRequest::new(
+        darwin,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src.clone(),
+    )
+    .with_gc_mode(GcRootLoweringMode::StatepointStackmaps);
+    let leaf_obj = compile_llvm_dialect_module(&backend, &pure_leaf_mlir, &req_leaf_obj)?;
+    let req_shadow_obj = CodegenRequest::new(
+        TargetTriple::new("x86_64-unknown-linux-gnu")?,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src.clone(),
+    )
+    .with_gc_mode(GcRootLoweringMode::ShadowStackFallback);
+    let shadow_leaf_obj = compile_llvm_dialect_module(&backend, &pure_leaf_mlir, &req_shadow_obj)?;
+    let req_elf_obj = CodegenRequest::new(
+        TargetTriple::new("x86_64-unknown-linux-gnu")?,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src,
+    )
+    .with_gc_mode(GcRootLoweringMode::StatepointStackmaps);
+    let elf_leaf_obj = compile_llvm_dialect_module(&backend, &pure_leaf_mlir, &req_elf_obj)?;
+    check(
+        !elf_leaf_obj.as_bytes().is_empty() && !shadow_leaf_obj.as_bytes().is_empty(),
+        "ELF statepoint and shadow-stack NativeObjects",
+    )?;
+    {
+        use olang_mlir::{MlirBlock, MlirRegion, MlirRegionLike as _};
+        let session = olang_mlir::PersistentMlirSession::new();
+        let b_leaf = session.new_llvm_builder()?;
+        let r_leaf = MlirRegion::new();
+        let blk_leaf = r_leaf.append_block(MlirBlock::new(&[]));
+        b_leaf.return_void(&blk_leaf)?;
+        b_leaf.define_func(
+            "very_long_pure_leaf_function_name_in_memory_only",
+            &[],
+            None,
+            olang_mlir::llvm_builder::LlvmFuncConfig::default(),
+            r_leaf,
+        )?;
+        let in_mem_leaf = b_leaf.finish_verified_module()?;
+        let in_mem_obj = backend.compile_in_memory_mlir_module(
+            olang_mlir::raw_mlir_module(&in_mem_leaf),
+            MlirDialectPurity::PureLlvmDialect,
+            None,
+            &req_leaf_obj,
+        )?;
+        let in_mem_elf_obj = backend.compile_in_memory_mlir_module(
+            olang_mlir::raw_mlir_module(&in_mem_leaf),
+            MlirDialectPurity::PureLlvmDialect,
+            None,
+            &req_elf_obj,
+        )?;
+        check(
+            !in_mem_obj.as_bytes().is_empty() && !in_mem_elf_obj.as_bytes().is_empty(),
+            "in-memory pure leaf Mach-O and ELF objs",
+        )?;
+    }
+    check(
+        String::from_utf8_lossy(slp_out.as_bytes()).contains("gc.statepoint")
+            && !leaf_obj.as_bytes().is_empty(),
+        "SLP-vectorized inttoptr scalarization and statepoint-free Mach-O NativeObject covered",
+    )
 }

@@ -99,62 +99,84 @@ pub(crate) fn block_idx_usize(id: BlockId) -> usize {
     usize::try_from(id.raw()).unwrap_or(usize::MAX)
 }
 
-/// Removes unreachable non-entry CFG blocks (`// no predecessors`) from `fn_spec`.
+/// DFS visit phase for iterative Reverse Post-Order (RPO) block ordering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RpoVisitPhase {
+    /// First arrival at `b_idx`: schedule `Exit` followed by successor `Enter`s.
+    Enter,
+    /// Post-visit completion of `b_idx` after all descendants have finished.
+    Exit,
+}
+
+/// Removes unreachable non-entry CFG blocks (`// no predecessors`) and reorders surviving blocks
+/// into Reverse Post-Order (RPO) so every dominating block `d` strictly precedes dominated `b`.
 ///
 /// # Arguments
-/// * `fn_spec` - Mutable [`FunctionSpec`] to compact.
+/// * `fn_spec` - Mutable [`FunctionSpec`] to compact and order.
 pub(crate) fn remove_unreachable_blocks(fn_spec: &mut FunctionSpec) {
     let total_blocks = fn_spec.blocks.len();
     if total_blocks <= 1 {
         return;
     }
-    let mut reachable = BTreeSet::new();
-    let mut worklist = vec![0_usize];
-    reachable.insert(0_usize);
+    let mut visited = BTreeSet::new();
+    let mut postorder = Vec::with_capacity(total_blocks);
+    let mut stack = vec![(0_usize, RpoVisitPhase::Enter)];
 
-    while let Some(b_idx) = worklist.pop() {
-        let _ = fn_spec.blocks.get(b_idx).map(|blk| {
-            for op in &blk.ops {
-                match op {
-                    OpKind::CfBr { dest, .. } => {
-                        let t = block_idx_usize(*dest);
-                        if reachable.insert(t) {
-                            worklist.push(t);
-                        }
-                    }
-                    OpKind::CfCondBr {
-                        true_dest,
-                        false_dest,
-                        ..
-                    } => {
-                        for d in [true_dest, false_dest] {
-                            let t = block_idx_usize(*d);
-                            if reachable.insert(t) {
-                                worklist.push(t);
-                            }
-                        }
-                    }
-                    OpKind::Generic { .. }
-                    | OpKind::FuncCall { .. }
-                    | OpKind::FuncReturn { .. } => {}
+    while let Some((b_idx, phase)) = stack.pop() {
+        match phase {
+            RpoVisitPhase::Enter => {
+                if !visited.insert(b_idx) {
+                    continue;
                 }
+                stack.push((b_idx, RpoVisitPhase::Exit));
+                let _ = fn_spec.blocks.get(b_idx).map(|blk| {
+                    for op in &blk.ops {
+                        match op {
+                            OpKind::CfBr { dest, .. } => {
+                                stack.push((block_idx_usize(*dest), RpoVisitPhase::Enter));
+                            }
+                            OpKind::CfCondBr {
+                                true_dest,
+                                false_dest,
+                                ..
+                            } => {
+                                for d in [true_dest, false_dest] {
+                                    stack.push((block_idx_usize(*d), RpoVisitPhase::Enter));
+                                }
+                            }
+                            OpKind::Generic { .. }
+                            | OpKind::FuncCall { .. }
+                            | OpKind::FuncReturn { .. } => {}
+                        }
+                    }
+                });
             }
-        });
+            RpoVisitPhase::Exit => postorder.push(b_idx),
+        }
     }
 
-    if reachable.len() == total_blocks {
+    postorder.reverse();
+    let rpo_order = postorder;
+    if rpo_order.len() == total_blocks
+        && rpo_order
+            .iter()
+            .enumerate()
+            .all(|(new_idx, &old_idx)| new_idx == old_idx)
+    {
         return;
     }
 
+    let mut old_blocks: BTreeMap<usize, _> = std::mem::take(&mut fn_spec.blocks)
+        .into_iter()
+        .enumerate()
+        .collect();
     let mut remap = BTreeMap::new();
-    let mut kept = Vec::with_capacity(reachable.len());
-    for (old_idx, blk) in std::mem::take(&mut fn_spec.blocks).into_iter().enumerate() {
-        if reachable.contains(&old_idx) {
-            let old_u32 = u32::try_from(old_idx).unwrap_or(u32::MAX);
-            let new_u32 = u32::try_from(kept.len()).unwrap_or(u32::MAX);
-            remap.insert(old_u32, BlockId::new(new_u32));
-            kept.push(blk);
-        }
+    let mut kept = Vec::with_capacity(rpo_order.len());
+    for &old_idx in &rpo_order {
+        let old_u32 = u32::try_from(old_idx).unwrap_or(u32::MAX);
+        let new_u32 = u32::try_from(kept.len()).unwrap_or(u32::MAX);
+        remap.insert(old_u32, BlockId::new(new_u32));
+        kept.extend(old_blocks.remove(&old_idx));
     }
     for blk in &mut kept {
         for op in &mut blk.ops {

@@ -42,28 +42,59 @@ let seeded_hash (seed : int) (x : 'a) : int =
 let hash (x : 'a) : int =
   caml_hash 10 100 0 x
 
-(** Domain-safe global flag controlling whether {!create} randomizes seeds by default. *)
-let randomized_default : bool Atomic.t = Atomic.make false
+(** Domain-safe runtime control primitive for default [Hashtbl] randomization ([0], [1], [2]). *)
+external raw_hashtbl_ctl : int -> int = "caml_hashtbl_ctl"
 
-(** Domain-safe SplitMix-style counter producing distinct non-zero per-table seeds. *)
-let seed_counter : int Atomic.t = Atomic.make 0x517cc1b7
+(** Allocates an OCaml array of length [n] initialized with [init] without pulling in [Array]. *)
+external make_vect : int -> 'a -> 'a array = "caml_make_vect"
+
+(** Tail-recursively reverses [xs] onto [acc] without pulling in [List].
+    @param acc Reversed prefix accumulated so far.
+    @param xs Remaining input list.
+    @return Reversed list. *)
+let rec rev_list_into (acc : 'a list) (xs : 'a list) : 'a list =
+  match xs with
+  | [] -> acc
+  | hd :: tl -> (rev_list_into [@tailcall]) (hd :: acc) tl
+
+(** Fills every slot of [arr] with [v] in place without pulling in [Array].
+    @param arr Target mutable array.
+    @param v Fill value. *)
+let fill_all (arr : 'a array) (v : 'a) : unit =
+  for i = 0 to Array.length arr - 1 do
+    Array.unsafe_set arr i v
+  done
+
+(** Maps [f] over [arr] into a fresh array without pulling in [Array].
+    @param f Element mapper.
+    @param arr Source array.
+    @return Mapped array of equal length. *)
+let map_array (f : 'a -> 'b) (arr : 'a array) : 'b array =
+  let n = Array.length arr in
+  if n = 0 then
+    [||]
+  else begin
+    let r = make_vect n (f (Array.unsafe_get arr 0)) in
+    for i = 1 to n - 1 do
+      Array.unsafe_set r i (f (Array.unsafe_get arr i))
+    done;
+    r
+  end
 
 (** Enables default hash-table randomization across all domains. *)
 let randomize () : unit =
-  Atomic.set randomized_default true
+  let _ = raw_hashtbl_ctl 0 in
+  ()
 
 (** Queries whether default hash-table randomization is enabled.
     @return [true] if enabled. *)
 let is_randomized () : bool =
-  Atomic.get randomized_default
+  raw_hashtbl_ctl 1 <> 0
 
 (** Mixes the next atomic SplitMix step to derive a fresh per-table seed.
     @return Fresh non-zero mixed integer seed. *)
 let fresh_random_seed () : int =
-  let raw = Atomic.fetch_and_add seed_counter 0x27d4eb2f in
-  let mixed = (raw lxor (raw lsr 15)) * 0x165667b1 in
-  let res = mixed lxor (mixed lsr 13) in
-  if res = 0 then 1 else res
+  raw_hashtbl_ctl 2
 
 (** Singly-linked bucket chain ordered from newest binding to oldest shadowed binding. *)
 type ('a, 'b) bucketlist =
@@ -124,14 +155,14 @@ let create ?(random : bool option) (n : int) : ('a, 'b) t =
   in
   let s = power_2_above n in
   let tbl_seed = if use_random then fresh_random_seed () else 0 in
-  { size = 0; data = Array.make s Empty; seed = tbl_seed; initial_size = s }
+  { size = 0; data = make_vect s Empty; seed = tbl_seed; initial_size = s }
 
 (** Clears all bindings while preserving current bucket count.
     @param tbl Target hash table. *)
 let clear (tbl : ('a, 'b) t) : unit =
   if tbl.size > 0 then begin
     tbl.size <- 0;
-    Array.fill tbl.data 0 (Array.length tbl.data) Empty
+    fill_all tbl.data Empty
   end
 
 (** Clears all bindings and shrinks bucket array to [abs tbl.initial_size].
@@ -139,7 +170,7 @@ let clear (tbl : ('a, 'b) t) : unit =
 let reset (tbl : ('a, 'b) t) : unit =
   let init_sz = if tbl.initial_size < 0 then -tbl.initial_size else tbl.initial_size in
   tbl.size <- 0;
-  tbl.data <- Array.make init_sz Empty
+  tbl.data <- make_vect init_sz Empty
 
 (** Tail-recursively clones remaining cells from [src] onto [dst] in place.
     @param dst Newly allocated predecessor [Cons] cell.
@@ -172,7 +203,7 @@ let copy_bucket (b : ('a, 'b) bucketlist) : ('a, 'b) bucketlist =
 let copy (tbl : ('a, 'b) t) : ('a, 'b) t =
   {
     size = tbl.size;
-    data = Array.map copy_bucket tbl.data;
+    data = map_array copy_bucket tbl.data;
     seed = tbl.seed;
     initial_size = tbl.initial_size;
   }
@@ -230,13 +261,15 @@ let reinsert_bucket_ordered
     (b : ('a, 'b) bucketlist) : unit =
   match b with
   | Empty -> ()
-  | Cons ({ next = Empty; _ } as single) ->
-    let nidx = key_index seed nsize single.key in
-    single.next <- Array.unsafe_get ndata nidx;
-    Array.unsafe_set ndata nidx b
-  | Cons _ ->
-    let oldest_first = rev_bucket_inplace Empty b in
-    relink_reversed_bucket seed nsize ndata oldest_first
+  | Cons single ->
+    if single.next == Empty then begin
+      let nidx = key_index seed nsize single.key in
+      single.next <- Array.unsafe_get ndata nidx;
+      Array.unsafe_set ndata nidx b
+    end else begin
+      let oldest_first = rev_bucket_inplace Empty b in
+      relink_reversed_bucket seed nsize ndata oldest_first
+    end
 
 (** Doubles the bucket array of [tbl] in place with zero [Cons] allocations
     while preserving multi-binding shadow order.
@@ -246,7 +279,7 @@ let resize (tbl : ('a, 'b) t) : unit =
   let osize = Array.length odata in
   let nsize = osize lsl 1 in
   if nsize <= (1 lsl 29) && nsize > osize then begin
-    let ndata = Array.make nsize Empty in
+    let ndata = make_vect nsize Empty in
     let seed = tbl.seed in
     tbl.data <- ndata;
     for i = 0 to osize - 1 do
@@ -297,9 +330,10 @@ let rec remove_after
 let remove (tbl : ('a, 'b) t) (key : 'a) : unit =
   let d = tbl.data in
   let i = key_index tbl.seed (Array.length d) key in
-  match Array.unsafe_get d i with
+  let head = Array.unsafe_get d i in
+  match head with
   | Empty -> ()
-  | Cons cell as head ->
+  | Cons cell ->
     if cell.key == key || cell.key = key then begin
       tbl.size <- tbl.size - 1;
       Array.unsafe_set d i cell.next
@@ -369,7 +403,7 @@ let find_opt (tbl : ('a, 'b) t) (key : 'a) : 'b option =
     @return List of matched values ordered newest-to-oldest. *)
 let rec find_all_rev (key : 'a) (acc : 'b list) (b : ('a, 'b) bucketlist) : 'b list =
   match b with
-  | Empty -> List.rev acc
+  | Empty -> rev_list_into [] acc
   | Cons { key = k; data; next } ->
     if k == key || k = key then
       (find_all_rev [@tailcall]) key (data :: acc) next
@@ -425,13 +459,14 @@ let replace (tbl : ('a, 'b) t) (key : 'a) (data : 'b) : unit =
   let d = tbl.data in
   let nb = Array.length d in
   let i = key_index tbl.seed nb key in
-  match Array.unsafe_get d i with
+  let l = Array.unsafe_get d i in
+  match l with
   | Empty ->
     Array.unsafe_set d i (Cons { key; data; next = Empty });
     let new_size = tbl.size + 1 in
     tbl.size <- new_size;
     if new_size > nb lsl 1 then resize tbl
-  | Cons cell as l ->
+  | Cons cell ->
     let k1 = cell.key in
     if k1 == key || k1 = key then begin
       if k1 != key then cell.key <- key;
@@ -580,7 +615,7 @@ let rebuild ?(random : bool option) (tbl : ('a, 'b) t) : ('a, 'b) t =
   let odata = tbl.data in
   let nb = Array.length odata in
   let nseed = if use_random then fresh_random_seed () else 0 in
-  let ndata = Array.make nb Empty in
+  let ndata = make_vect nb Empty in
   for i = 0 to nb - 1 do
     reinsert_bucket_ordered nseed nb ndata (copy_bucket (Array.unsafe_get odata i))
   done;
@@ -625,7 +660,7 @@ let stats (tbl : ('a, 'b) t) : statistics =
   let d = tbl.data in
   let nb = Array.length d in
   let mbl = max_bucket_len_loop d nb 0 0 in
-  let histo = Array.make (mbl + 1) 0 in
+  let histo = make_vect (mbl + 1) 0 in
   for i = 0 to nb - 1 do
     let l = bucket_length 0 (Array.unsafe_get d i) in
     Array.unsafe_set histo l (Array.unsafe_get histo l + 1)
@@ -1119,13 +1154,15 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
         (b : 'a bucketlist) : unit =
       match b with
       | Empty -> ()
-      | Cons ({ next = Empty; _ } as single) ->
-        let nidx = kindex seed nsize single.key in
-        single.next <- Array.unsafe_get ndata nidx;
-        Array.unsafe_set ndata nidx b
-      | Cons _ ->
-        let oldest_first = m_rev_bucket_inplace Empty b in
-        m_relink_reversed_bucket seed nsize ndata oldest_first
+      | Cons single ->
+        if single.next == Empty then begin
+          let nidx = kindex seed nsize single.key in
+          single.next <- Array.unsafe_get ndata nidx;
+          Array.unsafe_set ndata nidx b
+        end else begin
+          let oldest_first = m_rev_bucket_inplace Empty b in
+          m_relink_reversed_bucket seed nsize ndata oldest_first
+        end
 
     (** Doubles [tbl.m_data] in place with zero [Cons] allocations while preserving shadow order.
         @param tbl Target table. *)
@@ -1134,7 +1171,7 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
       let osize = Array.length odata in
       let nsize = osize lsl 1 in
       if nsize <= (1 lsl 29) && nsize > osize then begin
-        let ndata = Array.make nsize Empty in
+        let ndata = make_vect nsize Empty in
         let seed = tbl.m_seed in
         tbl.m_data <- ndata;
         for i = 0 to osize - 1 do
@@ -1154,21 +1191,21 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
       in
       let s = power_2_above n in
       let tbl_seed = if use_random then fresh_random_seed () else 0 in
-      { m_size = 0; m_data = Array.make s Empty; m_seed = tbl_seed; m_init = s }
+      { m_size = 0; m_data = make_vect s Empty; m_seed = tbl_seed; m_init = s }
 
     (** Clears all bindings while keeping capacity.
         @param tbl Target table. *)
     let clear (tbl : 'a t) : unit =
       if tbl.m_size > 0 then begin
         tbl.m_size <- 0;
-        Array.fill tbl.m_data 0 (Array.length tbl.m_data) Empty
+        fill_all tbl.m_data Empty
       end
 
     (** Clears all bindings and resets bucket array size.
         @param tbl Target table. *)
     let reset (tbl : 'a t) : unit =
       tbl.m_size <- 0;
-      tbl.m_data <- Array.make tbl.m_init Empty
+      tbl.m_data <- make_vect tbl.m_init Empty
 
     (** Clones [tbl] preserving shadow chains.
         @param tbl Source table.
@@ -1176,7 +1213,7 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
     let copy (tbl : 'a t) : 'a t =
       {
         m_size = tbl.m_size;
-        m_data = Array.map m_copy_bucket tbl.m_data;
+        m_data = map_array m_copy_bucket tbl.m_data;
         m_seed = tbl.m_seed;
         m_init = tbl.m_init;
       }
@@ -1222,9 +1259,10 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
     let remove (tbl : 'a t) (key : key) : unit =
       let d = tbl.m_data in
       let i = kindex tbl.m_seed (Array.length d) key in
-      match Array.unsafe_get d i with
+      let head = Array.unsafe_get d i in
+      match head with
       | Empty -> ()
-      | Cons cell as head ->
+      | Cons cell ->
         if H.equal cell.key key then begin
           tbl.m_size <- tbl.m_size - 1;
           Array.unsafe_set d i cell.next
@@ -1294,7 +1332,7 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
         @return Matched values ordered newest-to-oldest. *)
     let rec m_find_all_rev (key : key) (acc : 'a list) (b : 'a bucketlist) : 'a list =
       match b with
-      | Empty -> List.rev acc
+      | Empty -> rev_list_into [] acc
       | Cons { key = k; data; next } ->
         if H.equal k key then
           (m_find_all_rev [@tailcall]) key (data :: acc) next
@@ -1350,13 +1388,14 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
       let d = tbl.m_data in
       let nb = Array.length d in
       let i = kindex tbl.m_seed nb key in
-      match Array.unsafe_get d i with
+      let l = Array.unsafe_get d i in
+      match l with
       | Empty ->
         Array.unsafe_set d i (Cons { key; data; next = Empty });
         let new_size = tbl.m_size + 1 in
         tbl.m_size <- new_size;
         if new_size > nb lsl 1 then m_resize tbl
-      | Cons cell as l ->
+      | Cons cell ->
         let k1 = cell.key in
         if H.equal k1 key then begin
           if k1 != key then cell.key <- key;
@@ -1530,7 +1569,7 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
       let d = tbl.m_data in
       let nb = Array.length d in
       let mbl = m_max_bucket_len d nb 0 0 in
-      let histo = Array.make (mbl + 1) 0 in
+      let histo = make_vect (mbl + 1) 0 in
       for i = 0 to nb - 1 do
         let l = m_bucket_length 0 (Array.unsafe_get d i) in
         Array.unsafe_set histo l (Array.unsafe_get histo l + 1)

@@ -777,7 +777,28 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
         "RuntimeBuildProfile debug vs release precedence",
     )?;
 
-    // Exercise `discover(None, ...)` via manifest_root and `discover(Some("/olang"), ...)` (`exe_dir.parent() == None`):
+    verify_discover_edge_layouts(&vfs, &runner, &session, &llvm, &triple)?;
+    exercise_stdlib_cache_and_phases(&vfs, &runner, (&mut mlir, &session), &llvm, &tc, &triple)
+}
+
+/// Verifies `discover(None, ...)`, root-prefix `/olang`, empty `stdlib/`, and installed tarball layouts.
+///
+/// # Arguments
+/// * `vfs` - Shared [`InMemoryFs`].
+/// * `runner` - [`RecordedProcessRunner`].
+/// * `session` - [`PersistentMlirSession`].
+/// * `llvm` - [`MockLlvmTarget`].
+/// * `triple` - Host [`TargetTriple`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_discover_edge_layouts(
+    vfs: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    session: &PersistentMlirSession,
+    llvm: &MockLlvmTarget,
+    triple: &TargetTriple,
+) -> OlangResult<()> {
     let vfs_manifest = InMemoryFs::new();
     if let Some(repo_root) = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -791,7 +812,6 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
     vfs_root.write_bytes(Path::new("/share/olang/stdlib/stdlib.ml"), b"let v = 1\n")?;
     vfs_root.write_bytes(Path::new("/libolang_rt.a"), b"!<arch>\n")?;
     let root_tc = DriverToolchainPaths::discover(Some(Path::new("/olang")), &vfs_root)?;
-    // Empty stdlib dir (`no stdlib.ml`, missing `unix.ml` companion -> `obj_paths.is_empty()`):
     let empty_std_tc = DriverToolchainPaths {
         stdlib_src_dir: PathBuf::from("/empty_stdlib"),
         ..root_tc
@@ -801,24 +821,20 @@ fn driver_mocked_phases_and_link_errors_cover_all_branches() -> OlangResult<()> 
         &BTreeSet::new(),
         &[CompanionLibrary::Unix],
         OptimizationLevel::O2,
-        &triple,
-        (&vfs_root, &runner, &session, &llvm),
+        triple,
+        (&vfs_root, runner, session, llvm),
     )?;
-
-    // Also verify installed tarball layout (`<prefix>/bin/olang`, `lib/`, `include/caml`, `share/olang/stdlib`):
     vfs.write_bytes(
         Path::new("/inst/share/olang/stdlib/stdlib.ml"),
         b"let do_at_exit () = ()\n",
     )?;
     vfs.write_bytes(Path::new("/inst/lib/libolang_rt.a"), b"!<arch>\n")?;
     vfs.write_bytes(Path::new("/inst/include/caml/mlvalues.h"), b"/* h */\n")?;
-    let inst_tc = DriverToolchainPaths::discover(Some(Path::new("/inst/bin/olang")), &vfs)?;
+    let inst_tc = DriverToolchainPaths::discover(Some(Path::new("/inst/bin/olang")), vfs)?;
     check(
         inst_tc.rt_include_dir == Path::new("/inst/include"),
         "installed include/caml discovered",
-    )?;
-
-    exercise_stdlib_cache_and_phases(&vfs, &runner, (&mut mlir, &session), &llvm, &tc, &triple)
+    )
 }
 
 /// Exercises `ensure_stdlib_artifacts` (`ar` failure, success, cache hit) and mocked driver phases.
@@ -1175,6 +1191,15 @@ fn exercise_native_link_variants(
     push_proc(runner, 0, b"", b"");
     let _ = execute_driver_with_ports(&nostd_cmd, Some(tc), &mut ports)?;
 
+    // Unit retaining runtime effects (`EffectRuntimeUsage::RetainsEffectRuntime`):
+    vfs.write_bytes(
+        Path::new("/app/eff_retain.ml"),
+        b"external use_k : 'a -> 'b = \"caml_continuation_use\"\nlet keep k = use_k k\n",
+    )?;
+    let eff_cmd = OlangDriverCommand::parse(&args(&["-O0", "-nostdlib", "/app/eff_retain.ml"]))?;
+    push_proc(runner, 0, b"", b"");
+    let _ = execute_driver_with_ports(&eff_cmd, Some(tc), &mut ports)?;
+
     // Faulty codegen propagation:
     let bad_llvm = MockLlvmTarget::with_fault(
         TargetTriple::new("aarch64-apple-darwin")?,
@@ -1266,9 +1291,29 @@ fn verify_lazy_melior_and_in_memory_startup(
         "textual -emit-hloml initializes LazyMeliorBackend on demand",
     )?;
 
-    // Exercise `compile_startup_object` on both `OmitUnderStatepoints` (`emit_startup_entry_object`)
-    // and `ShadowStackTable` fallback (`Disabled` and `ThinLto`):
+    verify_startup_object_modes(vfs, runner, session, llvm)?;
+    verify_in_memory_export_wrappers_branches(session)
+}
+
+/// Exercises `compile_startup_object` across `OmitUnderStatepoints` (`emit_startup_entry_object`) and `ShadowStackTable` (`Disabled` + `ThinLto`).
+///
+/// # Arguments
+/// * `vfs` - [`InMemoryFs`].
+/// * `runner` - [`RecordedProcessRunner`].
+/// * `session` - [`PersistentMlirSession`].
+/// * `llvm` - [`MockLlvmTarget`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_startup_object_modes(
+    vfs: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    session: &PersistentMlirSession,
+    llvm: &MockLlvmTarget,
+) -> OlangResult<()> {
     let darwin_t = TargetTriple::new("aarch64-apple-darwin")?;
+    let macos_t = TargetTriple::new("aarch64-apple-macos")?;
+    let linux_t = TargetTriple::new("x86_64-unknown-linux-gnu")?;
     let mut lazy2 = LazyMeliorBackend::new();
     let ports = DriverPorts {
         fs: vfs,
@@ -1302,6 +1347,20 @@ fn verify_lazy_melior_and_in_memory_startup(
         &darwin_t,
         &ports,
     )?;
+    let fast_macos_obj = compile_startup_object(
+        &statepoint_units,
+        &args_nolto,
+        Path::new("/startup_work"),
+        &macos_t,
+        &ports,
+    )?;
+    let fast_linux_obj = compile_startup_object(
+        &statepoint_units,
+        &args_nolto,
+        Path::new("/startup_work"),
+        &linux_t,
+        &ports,
+    )?;
     let shadow_units = vec![
         LinkedUnitSpec::from_unit_name("A")
             .with_frametable_mode(FrametableRegistrationMode::ShadowStackTable),
@@ -1320,12 +1379,88 @@ fn verify_lazy_melior_and_in_memory_startup(
         &darwin_t,
         &ports,
     )?;
+    verify_classify_oml_effect_usage()?;
     check(
-        vfs.exists(&fast_obj) && vfs.exists(&fb_obj1) && vfs.exists(&fb_obj2),
+        vfs.exists(&fast_obj)
+            && vfs.exists(&fast_macos_obj)
+            && vfs.exists(&fast_linux_obj)
+            && vfs.exists(&fb_obj1)
+            && vfs.exists(&fb_obj2),
         "compile_startup_object covers fast C-API and ShadowStackTable fallback paths",
-    )?;
+    )
+}
 
-    verify_in_memory_export_wrappers_branches(session)
+/// Covers every branch of [`olang_driver::stdlib_cache::classify_oml_effect_usage`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected classification result.
+fn verify_classify_oml_effect_usage() -> OlangResult<()> {
+    use olang_driver::stdlib_cache::{EffectRuntimeUsage, classify_oml_effect_usage};
+    use olang_mlir::builder::{BlockSpec, FunctionSpec, MlirAttr, OpKind, SymbolVisibility};
+
+    let mk_mod = |op: OpKind| MlirModuleSpec {
+        functions: vec![FunctionSpec {
+            sym_name: String::from("f"),
+            visibility: SymbolVisibility::Public,
+            arg_types: Vec::new(),
+            ret_types: Vec::new(),
+            blocks: vec![BlockSpec {
+                args: Vec::new(),
+                ops: vec![
+                    op,
+                    OpKind::FuncReturn {
+                        operands: Vec::new(),
+                    },
+                ],
+            }],
+            num_ssa_vals: 0,
+        }],
+    };
+    for sym in [
+        "Effect__run",
+        "olang_global_Effect_Unhandled",
+        "olang_prim_Effect_perform",
+        "caml_effect_unhandled",
+        "caml_alloc_stack",
+        "caml_continuation_use",
+    ] {
+        let m_call = mk_mod(OpKind::FuncCall {
+            callee: String::from(sym),
+            args: Vec::new(),
+            results: Vec::new(),
+        });
+        let m_attr = mk_mod(OpKind::Generic {
+            op_name: String::from("oml.custom"),
+            operands: Vec::new(),
+            results: Vec::new(),
+            attrs: vec![
+                (String::from("n"), MlirAttr::I64(0)),
+                (String::from("s"), MlirAttr::Str(String::from("plain"))),
+                (String::from("c"), MlirAttr::SymRef(String::from(sym))),
+            ],
+        });
+        check(
+            classify_oml_effect_usage(&m_call) == EffectRuntimeUsage::RetainsEffectRuntime
+                && classify_oml_effect_usage(&m_attr) == EffectRuntimeUsage::RetainsEffectRuntime,
+            sym,
+        )?;
+    }
+    let m_fib = mk_mod(OpKind::Generic {
+        op_name: String::from("oml.alloc_fiber"),
+        operands: Vec::new(),
+        results: Vec::new(),
+        attrs: Vec::new(),
+    });
+    let m_none = mk_mod(OpKind::FuncCall {
+        callee: String::from("plain_helper"),
+        args: Vec::new(),
+        results: Vec::new(),
+    });
+    check(
+        classify_oml_effect_usage(&m_fib) == EffectRuntimeUsage::RetainsEffectRuntime
+            && classify_oml_effect_usage(&m_none) == EffectRuntimeUsage::NoneOrFusedAway,
+        "fiber op and plain helper classified accurately",
+    )
 }
 
 /// Exercises every branch of [`append_unit_export_wrappers_in_memory`] and [`extract_unit_stdlib_refs_mli`].
@@ -1352,25 +1487,18 @@ fn verify_in_memory_export_wrappers_branches(session: &PersistentMlirSession) ->
         "extract_unit_stdlib_refs_mli detects Stdlib.Hashtbl",
     )?;
 
-    // 1. StatepointStackmaps with predeclared externs + predeclared wrapper + Stdlib bare wrapper:
     let b1 = session.new_llvm_builder()?;
     b1.declare_external_global(
         "_LLVM_StackMaps",
         b1.i8_type(),
         LlvmGlobalMutability::Constant,
     )?;
-    b1.declare_external_func(
+    for sym in [
         "olang_rt_register_llvm_stackmaps",
-        &[b1.ptr_type()],
-        None,
-        GcLeafStatus::MayTriggerGc,
-    )?;
-    b1.declare_external_func(
         "caml_register_global_root",
-        &[b1.ptr_type()],
-        None,
-        GcLeafStatus::MayTriggerGc,
-    )?;
+    ] {
+        b1.declare_external_func(sym, &[b1.ptr_type()], None, GcLeafStatus::MayTriggerGc)?;
+    }
     b1.declare_external_func(
         "caml_domain_state_ptr",
         &[],
@@ -1431,8 +1559,24 @@ fn verify_in_memory_export_wrappers_branches(session: &PersistentMlirSession) ->
         "Stdlib StatepointStackmaps in-memory wrappers verified",
     )?;
 
-    // 2. ShadowStackFallback with non-Stdlib unit and fresh externs:
+    verify_shadow_stack_in_memory_wrappers(session)
+}
+
+/// Exercises `ShadowStackFallback` non-`Stdlib` in-memory wrapper synthesis with fresh externs.
+///
+/// # Arguments
+/// * `session` - Shared [`PersistentMlirSession`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_shadow_stack_in_memory_wrappers(session: &PersistentMlirSession) -> OlangResult<()> {
+    use olang_mlir::{
+        MlirBlock, MlirLocation, MlirRegion, MlirRegionLike as _, llvm_builder::LlvmFuncConfig,
+    };
+    use olang_types::compiler::GcRootLoweringMode;
+
     let b2 = session.new_llvm_builder()?;
+    let loc = MlirLocation::unknown(b2.context());
     let er2 = MlirRegion::new();
     let eb2 = er2.append_block(MlirBlock::new(&[(b2.ptr_type(), loc)]));
     let z2 = b2.const_i64(&eb2, 1)?;
@@ -1456,7 +1600,198 @@ fn verify_in_memory_export_wrappers_branches(session: &PersistentMlirSession) ->
     check(
         !olang_mlir::raw_mlir_module(&wrapped2).ptr.is_null(),
         "ShadowStackFallback in-memory wrappers verified",
-    )
+    )?;
+    verify_elf_wrappers_and_direct_macho_ld(session)
+}
+
+/// Covers ELF `__LLVM_StackMaps` in-memory/textual wrappers, [`olang_driver::startup::extract_first_block_arg`]
+/// empty-block error path, and every [`olang_driver::try_build_direct_macho_ld_spec`] branch.
+///
+/// # Arguments
+/// * `session` - Shared [`PersistentMlirSession`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_elf_wrappers_and_direct_macho_ld(session: &PersistentMlirSession) -> OlangResult<()> {
+    use olang_driver::startup::{append_unit_export_wrappers_with_mode, extract_first_block_arg};
+    use olang_mlir::{
+        MlirBlock, MlirLocation, MlirRegion, MlirRegionLike as _,
+        llvm_builder::{LlvmFuncConfig, LlvmGlobalMutability},
+    };
+    use olang_types::{GcLeafStatus, compiler::GcRootLoweringMode};
+
+    check(
+        extract_first_block_arg(&MlirBlock::new(&[])).is_err(),
+        "extract_first_block_arg errors on 0-arg block",
+    )?;
+
+    let loc = MlirLocation::unknown(session.context());
+    for predeclare in [false, true] {
+        let b = session.new_llvm_builder()?;
+        if predeclare {
+            b.declare_external_global(
+                "__LLVM_StackMaps",
+                b.i8_type(),
+                LlvmGlobalMutability::Constant,
+            )?;
+            b.declare_external_func(
+                "olang_rt_register_llvm_stackmaps",
+                &[b.ptr_type()],
+                None,
+                GcLeafStatus::MayTriggerGc,
+            )?;
+        }
+        let er = MlirRegion::new();
+        let eb = er.append_block(MlirBlock::new(&[(b.ptr_type(), loc)]));
+        let z = b.const_i64(&eb, 1)?;
+        let zp = b.inttoptr(&eb, z, b.gc_ptr_type())?;
+        b.return_val(&eb, zp)?;
+        b.define_func(
+            "Elf__entry",
+            &[b.ptr_type()],
+            Some(b.gc_ptr_type()),
+            LlvmFuncConfig::default(),
+            er,
+        )?;
+        let m = b.finish_verified_module()?;
+        let specs: &[(String, Vec<usize>)] = if predeclare {
+            &[]
+        } else {
+            &[(String::from("v"), vec![0_usize, 1_usize])]
+        };
+        let w = append_unit_export_wrappers_in_memory(
+            session,
+            m,
+            "Elf",
+            specs,
+            GcRootLoweringMode::StatepointStackmaps,
+            "__LLVM_StackMaps",
+        )?;
+        check(
+            !olang_mlir::raw_mlir_module(&w).ptr.is_null(),
+            "ELF wrapper ok",
+        )?;
+    }
+
+    let txt_pre = concat!(
+        "module {\n",
+        "  llvm.mlir.global external constant @__LLVM_StackMaps() {addr_space = 0 : i32} : i8\n",
+        "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)\n",
+        "  llvm.func @Txt__entry(!llvm.ptr) -> !llvm.ptr<1>\n",
+        "}\n",
+    );
+    let txt_empty = append_unit_export_wrappers_with_mode(
+        txt_pre,
+        "Txt",
+        &[],
+        GcRootLoweringMode::StatepointStackmaps,
+        "__LLVM_StackMaps",
+    );
+    let txt_hop = append_unit_export_wrappers_with_mode(
+        "module {\n  llvm.func @Stdlib__entry(!llvm.ptr) -> !llvm.ptr<1>\n}\n",
+        "Stdlib",
+        &[(String::from("sub_v"), vec![0_usize, 1_usize])],
+        GcRootLoweringMode::StatepointStackmaps,
+        "__LLVM_StackMaps",
+    );
+    check(
+        txt_empty.contains("@Txt__init") && txt_hop.contains("%mv1"),
+        "textual wrapper empty slots and Stdlib multi-hop path covered",
+    )?;
+    verify_direct_macho_ld_branches()
+}
+
+/// Covers every guard and version-parsing branch of [`olang_driver::try_build_direct_macho_ld_spec`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_direct_macho_ld_branches() -> OlangResult<()> {
+    use olang_driver::{stdlib_cache::PreparedStdlib, try_build_direct_macho_ld_spec};
+
+    let fs = InMemoryFs::new();
+    let mut tc = DriverToolchainPaths {
+        stdlib_src_dir: PathBuf::from("/stdlib"),
+        libolang_rt_path: PathBuf::from("/lib/libolang_rt.a"),
+        rt_include_dir: PathBuf::from("/inc"),
+        cache_root_dir: PathBuf::from("/cache"),
+        cc_bin: PathBuf::from("cc"),
+        ar_bin: PathBuf::from("ar"),
+    };
+    let objs = vec![PathBuf::from("/w/a.o")];
+    let exe = Path::new("/w/a.out");
+    let OlangDriverCommand::Compile(a_def) = OlangDriverCommand::parse(&args(&["/w/a.ml"]))? else {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("Compile"),
+        });
+    };
+    let OlangDriverCommand::Compile(a_dbg) = OlangDriverCommand::parse(&args(&["-g", "/w/a.ml"]))?
+    else {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("Compile"),
+        });
+    };
+    let OlangDriverCommand::Compile(a_lto) =
+        OlangDriverCommand::parse(&args(&["-flto=thin", "/w/a.ml"]))?
+    else {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("Compile"),
+        });
+    };
+    let linux_t = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let darwin23_x64 = TargetTriple::new("x86_64-apple-darwin23.4.0")?;
+    check(
+        try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &linux_t, &fs).is_none()
+            && try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_dbg, &darwin23_x64, &fs)
+                .is_none()
+            && try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_lto, &darwin23_x64, &fs)
+                .is_none()
+            && try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &darwin23_x64, &fs)
+                .is_none(),
+        "non-macho, debug, lto, and missing-ld return None",
+    )?;
+    tc.cc_bin = PathBuf::from("/custom/clang");
+    check(
+        try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &darwin23_x64, &fs).is_none(),
+        "custom cc_bin bypasses direct ld",
+    )?;
+    tc.cc_bin = PathBuf::from("cc");
+    fs.write_bytes(
+        Path::new("/Library/Developer/CommandLineTools/usr/bin/ld"),
+        b"ld",
+    )?;
+    check(
+        try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &darwin23_x64, &fs).is_none(),
+        "ld without MacOSX.sdk returns None",
+    )?;
+    fs.write_bytes(
+        Path::new("/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"),
+        b"sdk",
+    )?;
+    let missing_ps = PreparedStdlib {
+        cmi_dir: PathBuf::from("/cmi"),
+        archive_path: PathBuf::from("/missing/libstd.a"),
+        linked_units: Vec::new(),
+    };
+    check(
+        try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &darwin23_x64, &fs).is_some(),
+        "direct Mach-O ld without stdlib archive",
+    )?;
+    for raw_t in [
+        "x86_64-apple-darwin23.4.0",
+        "arm64-apple-darwin27.2.0",
+        "aarch64-apple-macos",
+        "arm64-apple-darwin27",
+        "arm64-apple-darwin.0",
+    ] {
+        let t = TargetTriple::new(raw_t)?;
+        let spec =
+            try_build_direct_macho_ld_spec(&tc, &objs, Some(&missing_ps), exe, &a_def, &t, &fs);
+        check(spec.is_some(), raw_t)?;
+    }
+    Ok(())
 }
 
 /// Exercises in-process `execute_driver` across `ShowVersion`, `-nostdlib`, and `LinkStdlib`.

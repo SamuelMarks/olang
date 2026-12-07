@@ -70,8 +70,9 @@ pub use startup::{
     synthesize_startup_llvm_mlir_for_target,
 };
 pub use stdlib_cache::{
-    CompiledMlUnit, DriverToolchainPaths, PreparedStdlib, STDLIB_STAT_INDEX_FILENAME, UnitLinkRole,
-    compile_ml_unit_for_role, compile_ml_unit_to_object, compile_ml_unit_with_ocmx,
+    CompiledMlUnit, DriverToolchainPaths, EffectRuntimeUsage, PreparedStdlib,
+    STDLIB_STAT_INDEX_FILENAME, UnitLinkRole, classify_oml_effect_usage, compile_ml_unit_for_role,
+    compile_ml_unit_to_object, compile_ml_unit_with_ocmx,
     refresh_ocmx_exports_from_optimized_hloml, resolve_stdlib_stat_index,
 };
 
@@ -158,13 +159,15 @@ impl MlirBackendPort for LazyMeliorBackend {
         artifact_name: &str,
         mlir_source: &str,
     ) -> OlangResult<VerifiedMlirText> {
-        match &self.inner {
-            Some(backend) => backend.parse_and_verify(artifact_name, mlir_source),
-            None => Err(OlangError::MlirParse {
-                artifact: artifact_name.to_owned(),
-                diagnostic: String::from("LazyMeliorBackend dialects not yet registered"),
-            }),
-        }
+        self.inner.as_ref().map_or_else(
+            || {
+                Err(OlangError::MlirParse {
+                    artifact: artifact_name.to_owned(),
+                    diagnostic: String::from("LazyMeliorBackend dialects not yet registered"),
+                })
+            },
+            |backend| backend.parse_and_verify(artifact_name, mlir_source),
+        )
     }
 
     fn build_and_verify_module(
@@ -172,13 +175,15 @@ impl MlirBackendPort for LazyMeliorBackend {
         artifact_name: &str,
         module_spec: &MlirModuleSpec,
     ) -> OlangResult<VerifiedMlirText> {
-        match &self.inner {
-            Some(backend) => backend.build_and_verify_module(artifact_name, module_spec),
-            None => Err(OlangError::MlirVerification {
-                artifact: artifact_name.to_owned(),
-                diagnostic: String::from("LazyMeliorBackend dialects not yet registered"),
-            }),
-        }
+        self.inner.as_ref().map_or_else(
+            || {
+                Err(OlangError::MlirVerification {
+                    artifact: artifact_name.to_owned(),
+                    diagnostic: String::from("LazyMeliorBackend dialects not yet registered"),
+                })
+            },
+            |backend| backend.build_and_verify_module(artifact_name, module_spec),
+        )
     }
 
     fn registered_dialects(&self) -> &[String] {
@@ -379,7 +384,7 @@ pub fn execute_driver_with_ports(
 /// * `args` - Driver CLI arguments.
 /// * `seed_refs` - Referenced external modules for selective `stdlib` `.ocmi` preparation.
 /// * `toolchain` - Optional [`DriverToolchainPaths`].
-/// * `ports` - Mutable [`DriverPorts`].
+/// * `ports` - [`DriverPorts`] bundle.
 ///
 /// # Returns
 /// Pair `(include_dirs, optional_prepared_stdlib)`.
@@ -390,7 +395,7 @@ fn resolve_include_dirs_and_stdlib(
     args: &OlangDriverArgs,
     seed_refs: &BTreeSet<String>,
     toolchain: Option<&DriverToolchainPaths>,
-    ports: &mut DriverPorts<'_>,
+    ports: &DriverPorts<'_>,
 ) -> OlangResult<(Vec<PathBuf>, Option<PreparedStdlib>)> {
     let mut dirs = args.include_dirs.clone();
     if args.stdlib_mode == StdlibLinkMode::LinkStdlib
@@ -772,7 +777,7 @@ fn compile_c_stub_to_object(
 /// # Arguments
 /// * `args` - Driver CLI configuration.
 /// * `toolchain` - Optional [`DriverToolchainPaths`].
-/// * `ports` - Mutable [`DriverPorts`].
+/// * `ports` - [`DriverPorts`] bundle.
 ///
 /// # Returns
 /// [`DriverExecution`].
@@ -782,7 +787,7 @@ fn compile_c_stub_to_object(
 fn run_single_codegen_mode(
     args: &OlangDriverArgs,
     toolchain: Option<&DriverToolchainPaths>,
-    ports: &mut DriverPorts<'_>,
+    ports: &DriverPorts<'_>,
 ) -> OlangResult<DriverExecution> {
     if args.output_kind == DriverOutputKind::NativeObject
         && let Some(DriverInput::CSource(c_path)) = args.inputs.first()
@@ -975,7 +980,7 @@ fn emit_single_unit_llvm_artifact(
 /// # Arguments
 /// * `args` - Driver CLI configuration.
 /// * `toolchain` - Optional [`DriverToolchainPaths`].
-/// * `ports` - Mutable [`DriverPorts`].
+/// * `ports` - [`DriverPorts`] bundle.
 ///
 /// # Returns
 /// [`DriverExecution`].
@@ -985,7 +990,7 @@ fn emit_single_unit_llvm_artifact(
 fn run_native_link_pipeline(
     args: &OlangDriverArgs,
     toolchain: Option<&DriverToolchainPaths>,
-    ports: &mut DriverPorts<'_>,
+    ports: &DriverPorts<'_>,
 ) -> OlangResult<DriverExecution> {
     let exe_out = args
         .output_path
@@ -1105,6 +1110,43 @@ fn collect_link_inputs(
     Ok(part)
 }
 
+/// Type-checks `.mli` inputs in `work_dir` and emits `.ocmi` interfaces prior to `.ml` compilation.
+///
+/// # Arguments
+/// * `mli_inputs` - Loaded `(path, source)` `.mli` units.
+/// * `args` - Driver CLI configuration.
+/// * `inc_dirs` - Resolved `-I` search directories.
+/// * `work_dir` - Ephemeral build directory.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Accumulated formatted warning output.
+///
+/// # Errors
+/// Returns [`OlangError`] on semantic or `.ocmi` emission failure.
+fn typecheck_mli_link_inputs(
+    mli_inputs: &[(PathBuf, String)],
+    args: &OlangDriverArgs,
+    inc_dirs: &[PathBuf],
+    work_dir: &Path,
+    fs: &dyn FsPort,
+) -> OlangResult<String> {
+    let mut stderr_acc = String::new();
+    for (mli_path, mli_src) in mli_inputs {
+        let cap = unit_name_from_path(mli_path)?;
+        let eff_mli =
+            with_implicit_stdlib_open(mli_path, mli_src, SourceFlavor::Intf, args, inc_dirs, fs);
+        let cfg = SemaConfig {
+            include_dirs: inc_dirs.to_vec(),
+            emit_ocmi_output: Some(work_dir.join(format!("{}.ocmi", cap.to_ascii_lowercase()))),
+        };
+        let typed = check_interface(mli_path, &eff_mli, &cfg, Some(fs))?;
+        stderr_acc.push_str(&process_unit_warnings(&typed.warnings, args, mli_path)?);
+        let _ = emit_verified_cmi(&typed, mli_path, &cfg, Some(fs))?;
+    }
+    Ok(stderr_acc)
+}
+
 /// Executes the staged build & link steps inside `work_dir`.
 ///
 /// # Arguments
@@ -1112,7 +1154,7 @@ fn collect_link_inputs(
 /// * `tc` - Resolved [`DriverToolchainPaths`].
 /// * `exe_out` - Target output executable path.
 /// * `work_dir` - Ephemeral build directory for `.ocmi` and `.o` intermediates.
-/// * `ports` - Mutable [`DriverPorts`].
+/// * `ports` - [`DriverPorts`] bundle.
 ///
 /// # Returns
 /// [`DriverExecution`].
@@ -1124,7 +1166,7 @@ fn build_and_link_in_workdir(
     tc: &DriverToolchainPaths,
     exe_out: &Path,
     work_dir: &Path,
-    ports: &mut DriverPorts<'_>,
+    ports: &DriverPorts<'_>,
 ) -> OlangResult<DriverExecution> {
     let part = collect_link_inputs(args, ports)?;
     let sorted_ml_indices = toposort_units(&part.ml_nodes)?;
@@ -1132,27 +1174,11 @@ fn build_and_link_in_workdir(
         resolve_include_dirs_and_stdlib(args, &part.all_ext_refs, Some(tc), ports)?;
     inc_dirs.insert(0, work_dir.to_path_buf());
 
-    let mut stderr_acc = String::new();
-    for (mli_path, mli_src) in &part.mli_inputs {
-        let cap = unit_name_from_path(mli_path)?;
-        let eff_mli = with_implicit_stdlib_open(
-            mli_path,
-            mli_src,
-            SourceFlavor::Intf,
-            args,
-            &inc_dirs,
-            ports.fs,
-        );
-        let cfg = SemaConfig {
-            include_dirs: inc_dirs.clone(),
-            emit_ocmi_output: Some(work_dir.join(format!("{}.ocmi", cap.to_ascii_lowercase()))),
-        };
-        let typed = check_interface(mli_path, &eff_mli, &cfg, Some(ports.fs))?;
-        stderr_acc.push_str(&process_unit_warnings(&typed.warnings, args, mli_path)?);
-        let _ = emit_verified_cmi(&typed, mli_path, &cfg, Some(ports.fs))?;
-    }
+    let mut stderr_acc =
+        typecheck_mli_link_inputs(&part.mli_inputs, args, &inc_dirs, work_dir, ports.fs)?;
 
     let triple = ports.llvm_target.host_target_triple()?;
+    let has_precompiled = !part.precompiled_units.is_empty();
     let mut linked_units: Vec<LinkedUnitSpec> =
         prepared_stdlib.as_ref().map_or_else(Vec::new, |ps| {
             ps.linked_units
@@ -1163,6 +1189,7 @@ fn build_and_link_in_workdir(
         });
     linked_units.extend(part.precompiled_units);
 
+    let mut any_unit_retains_effects = has_precompiled;
     let mut link_objects: Vec<PathBuf> = part.precompiled_objs;
     let ordered_ml: Vec<(&UnitDepNode, &String)> = sorted_ml_indices
         .into_iter()
@@ -1199,6 +1226,9 @@ fn build_and_link_in_workdir(
             &triple,
             (ports.fs, ports.mlir_session, ports.llvm_target),
         )?;
+        if compiled.effect_usage == EffectRuntimeUsage::RetainsEffectRuntime {
+            any_unit_retains_effects = true;
+        }
         stderr_acc.push_str(&process_unit_warnings(
             &compiled.warnings,
             args,
@@ -1211,6 +1241,10 @@ fn build_and_link_in_workdir(
         ports.fs.write_bytes(&obj_path, &compiled.object_bytes)?;
         linked_units.push(compiled.unit_spec);
         link_objects.push(obj_path);
+    }
+
+    if !any_unit_retains_effects {
+        linked_units.retain(|u| u.unit_name != "Effect");
     }
 
     for (c_idx, c_path) in part.c_inputs.iter().enumerate() {
@@ -1290,10 +1324,18 @@ pub fn compile_startup_object(
         return Ok(startup_obj);
     }
 
+    let startup_stackmap_symbol = {
+        let raw_triple = triple.as_str();
+        if raw_triple.contains("darwin") || raw_triple.contains("macos") {
+            None
+        } else {
+            Some(stackmap_symbol_for_triple(triple).to_owned())
+        }
+    };
     let startup_spec = StartupEntrySpec {
         target_triple: triple.clone(),
         lto_mode: args.lto_mode,
-        stackmap_symbol: Some(stackmap_symbol_for_triple(triple).to_owned()),
+        stackmap_symbol: startup_stackmap_symbol,
         unit_init_symbols: linked_units
             .iter()
             .map(|u| format!("{}__init", u.unit_sym))
@@ -1491,6 +1533,59 @@ pub fn try_build_direct_macho_ld_spec(
     })
 }
 
+/// Constructs the portable `cc`-driven link [`CommandSpec`] when direct Mach-O `ld` is bypassed.
+///
+/// # Arguments
+/// * `tc` - [`DriverToolchainPaths`].
+/// * `link_objects` - Ordered `.o` and `.a` inputs.
+/// * `prepared_stdlib` - Optional [`PreparedStdlib`] archive.
+/// * `exe_out` - Destination executable path.
+/// * `args` - Driver CLI configuration.
+/// * `triple` - Target [`TargetTriple`].
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// `cc` linker [`CommandSpec`].
+fn build_cc_fallback_link_spec(
+    tc: &DriverToolchainPaths,
+    link_objects: &[PathBuf],
+    prepared_stdlib: Option<&PreparedStdlib>,
+    exe_out: &Path,
+    args: &OlangDriverArgs,
+    triple: &TargetTriple,
+    fs: &dyn FsPort,
+) -> CommandSpec {
+    let mut link_args: Vec<OsString> = link_objects
+        .iter()
+        .map(|o| o.as_os_str().to_owned())
+        .collect();
+    if let Some(ps) = prepared_stdlib
+        && fs.exists(&ps.archive_path)
+    {
+        link_args.push(ps.archive_path.as_os_str().to_owned());
+    }
+    link_args.push(tc.libolang_rt_path.as_os_str().to_owned());
+    link_args.push(OsString::from("-lm"));
+    link_args.push(OsString::from("-lpthread"));
+    link_args.extend(native_linker_platform_flags(
+        triple,
+        args.debug_info,
+        args.lto_mode,
+        &default_llvm23_lto_dylib_candidates(),
+        fs,
+    ));
+    link_args.push(OsString::from("-o"));
+    link_args.push(exe_out.as_os_str().to_owned());
+
+    CommandSpec {
+        binary: tc.cc_bin.clone(),
+        args: link_args,
+        working_dir: None,
+        env: host_toolchain_env(),
+        timeout: TimeoutMillis::THIRTY_SECONDS,
+    }
+}
+
 /// Invokes direct Mach-O `ld` (or system `cc` fallback) linking `link_objects`, `stdlib`, and `libolang_rt.a` into `exe_out`.
 ///
 /// # Arguments
@@ -1513,7 +1608,7 @@ fn invoke_native_linker(
     triple: &TargetTriple,
     ports: &DriverPorts<'_>,
 ) -> OlangResult<()> {
-    let link_spec = if let Some(direct_ld) = try_build_direct_macho_ld_spec(
+    let link_spec = try_build_direct_macho_ld_spec(
         tc,
         link_objects,
         prepared_stdlib,
@@ -1521,39 +1616,18 @@ fn invoke_native_linker(
         args,
         triple,
         ports.fs,
-    ) {
-        direct_ld
-    } else {
-        let mut link_args: Vec<OsString> = link_objects
-            .iter()
-            .map(|o| o.as_os_str().to_owned())
-            .collect();
-        if let Some(ps) = prepared_stdlib
-            && ports.fs.exists(&ps.archive_path)
-        {
-            link_args.push(ps.archive_path.as_os_str().to_owned());
-        }
-        link_args.push(tc.libolang_rt_path.as_os_str().to_owned());
-        link_args.push(OsString::from("-lm"));
-        link_args.push(OsString::from("-lpthread"));
-        link_args.extend(native_linker_platform_flags(
+    )
+    .unwrap_or_else(|| {
+        build_cc_fallback_link_spec(
+            tc,
+            link_objects,
+            prepared_stdlib,
+            exe_out,
+            args,
             triple,
-            args.debug_info,
-            args.lto_mode,
-            &default_llvm23_lto_dylib_candidates(),
             ports.fs,
-        ));
-        link_args.push(OsString::from("-o"));
-        link_args.push(exe_out.as_os_str().to_owned());
-
-        CommandSpec {
-            binary: tc.cc_bin.clone(),
-            args: link_args,
-            working_dir: None,
-            env: host_toolchain_env(),
-            timeout: TimeoutMillis::THIRTY_SECONDS,
-        }
-    };
+        )
+    });
     let link_res = ports.runner.run_command(&link_spec)?;
     if !link_res.exit_code.is_success() {
         return Err(OlangError::NativeLink {
@@ -1565,7 +1639,7 @@ fn invoke_native_linker(
             ),
         });
     }
-    if ports.fs.exists(exe_out) {
+    if ports.fs.exists(exe_out) && !ports.fs.is_executable(exe_out) {
         ports.fs.set_executable(exe_out)?;
     }
     Ok(())

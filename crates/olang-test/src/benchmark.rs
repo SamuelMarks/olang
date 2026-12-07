@@ -220,6 +220,47 @@ fn extract_optional_scaled(
         })
 }
 
+/// Parses a single `hyperfine` result object (`schema_version: 2` or `1.x`) into [`SampleStats`].
+///
+/// # Arguments
+/// * `entry` - JSON object from `results[i]`.
+/// * `context` - Diagnostic label or file path.
+///
+/// # Returns
+/// Parsed [`SampleStats`].
+///
+/// # Errors
+/// Returns [`OlangError::JsonParse`] if required wall-clock fields are missing or malformed.
+fn parse_hyperfine_result_entry(entry: &Value, context: &str) -> OlangResult<SampleStats> {
+    if let Some(summary) = entry.get("summary") {
+        let wall = summary
+            .get("time_wall_clock")
+            .ok_or_else(|| OlangError::JsonParse {
+                context: context.to_owned(),
+                message: String::from("hyperfine v2 JSON missing 'summary.time_wall_clock'"),
+            })?;
+        let median_us = extract_required_scaled(wall, "median", 6, context)?;
+        let stddev_us = extract_optional_scaled(wall, "stddev", 6, context)?;
+        let peak_rss_bytes = summary.get("memory_peak_resident").map_or(Ok(0), |mem| {
+            extract_optional_scaled(mem, "median", 0, context)
+        })?;
+        return Ok(SampleStats {
+            median_us,
+            stddev_us,
+            peak_rss_bytes,
+        });
+    }
+
+    let median_us = extract_required_scaled(entry, "median", 6, context)?;
+    let stddev_us = extract_optional_scaled(entry, "stddev", 6, context)?;
+    let peak_rss_bytes = extract_optional_scaled(entry, "memory_bytes", 0, context)?;
+    Ok(SampleStats {
+        median_us,
+        stddev_us,
+        peak_rss_bytes,
+    })
+}
+
 /// Parses a `hyperfine --export-json` payload (supporting both `schema_version: 2` and `1.x` schemas).
 ///
 /// # Arguments
@@ -244,34 +285,43 @@ pub fn parse_hyperfine_json(context: &str, json_text: &str) -> OlangResult<Sampl
             context: context.to_owned(),
             message: String::from("hyperfine JSON missing non-empty 'results' array"),
         })?;
+    parse_hyperfine_result_entry(first, context)
+}
 
-    if let Some(summary) = first.get("summary") {
-        let wall = summary
-            .get("time_wall_clock")
-            .ok_or_else(|| OlangError::JsonParse {
-                context: context.to_owned(),
-                message: String::from("hyperfine v2 JSON missing 'summary.time_wall_clock'"),
-            })?;
-        let median_us = extract_required_scaled(wall, "median", 6, context)?;
-        let stddev_us = extract_optional_scaled(wall, "stddev", 6, context)?;
-        let peak_rss_bytes = summary.get("memory_peak_resident").map_or(Ok(0), |mem| {
-            extract_optional_scaled(mem, "median", 0, context)
-        })?;
-        return Ok(SampleStats {
-            median_us,
-            stddev_us,
-            peak_rss_bytes,
+/// Parses a 3-command interleaved `hyperfine --export-json` payload (`[ocamlopt, olang -O2, olang -O3]`).
+///
+/// # Arguments
+/// * `context` - JSON file path or diagnostic label.
+/// * `json_text` - Raw UTF-8 JSON text exported by `hyperfine`.
+///
+/// # Returns
+/// Triple `[ref_stats, o2_stats, o3_stats]` of [`SampleStats`].
+///
+/// # Errors
+/// Returns [`OlangError::JsonParse`] if JSON syntax is invalid or fewer than 3 `results` entries exist.
+pub fn parse_hyperfine_triplet_json(
+    context: &str,
+    json_text: &str,
+) -> OlangResult<[SampleStats; 3]> {
+    let doc: Value = serde_json::from_str(json_text).map_err(|err| OlangError::JsonParse {
+        context: context.to_owned(),
+        message: err.to_string(),
+    })?;
+    let Some([r0, r1, r2, ..]) = doc
+        .get("results")
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+    else {
+        return Err(OlangError::JsonParse {
+            context: context.to_owned(),
+            message: String::from("hyperfine JSON missing 3-element 'results' array"),
         });
-    }
-
-    let median_us = extract_required_scaled(first, "median", 6, context)?;
-    let stddev_us = extract_optional_scaled(first, "stddev", 6, context)?;
-    let peak_rss_bytes = extract_optional_scaled(first, "memory_bytes", 0, context)?;
-    Ok(SampleStats {
-        median_us,
-        stddev_us,
-        peak_rss_bytes,
-    })
+    };
+    Ok([
+        parse_hyperfine_result_entry(r0, context)?,
+        parse_hyperfine_result_entry(r1, context)?,
+        parse_hyperfine_result_entry(r2, context)?,
+    ])
 }
 
 /// Formats microseconds as milliseconds with two decimal places (e.g. `"12.34 ms"`).
@@ -659,42 +709,46 @@ fn verify_ocamlopt_version(ocamlopt_bin: &Path, runner: &dyn ProcessPort) -> Ola
     Ok(ver)
 }
 
-/// Executes `hyperfine` over `command_str` in `sandbox` and parses the exported JSON file.
+/// Executes `hyperfine -N` interleaving `commands` in `sandbox` and parses the exported triplet JSON.
 ///
 /// # Arguments
 /// * `hyperfine_bin` - Path to `hyperfine`.
 /// * `warmup_runs` - `--warmup` iteration count.
 /// * `measured_runs` - `--runs` iteration count.
 /// * `json_path` - Destination `--export-json` path inside `sandbox`.
-/// * `command_str` - Command string measured by `hyperfine`.
+/// * `commands` - `[ocamlopt_cmd, olang_o2_cmd, olang_o3_cmd]` command strings.
 /// * `sandbox` - Working directory [`SandboxDirPath`].
 /// * `ports` - `(fs, runner)` boundary ports.
 ///
 /// # Returns
-/// Parsed [`SampleStats`].
+/// Parsed `[ref_stats, o2_stats, o3_stats]` [`SampleStats`] array.
 ///
 /// # Errors
 /// Returns [`OlangError`] on `hyperfine` failure, missing export file, or invalid JSON.
-fn measure_with_hyperfine(
+fn measure_triplet_with_hyperfine(
     hyperfine_bin: &Path,
     warmup_runs: u32,
     measured_runs: u32,
     json_path: &Path,
-    command_str: &str,
+    commands: [&str; 3],
     sandbox: &SandboxDirPath,
     ports: (&dyn FsPort, &dyn ProcessPort),
-) -> OlangResult<SampleStats> {
+) -> OlangResult<[SampleStats; 3]> {
     let (fs, runner) = ports;
+    let [c0, c1, c2] = commands;
     let spec = CommandSpec {
         binary: hyperfine_bin.to_path_buf(),
         args: vec![
+            OsString::from("-N"),
             OsString::from("--warmup"),
             OsString::from(warmup_runs.to_string()),
             OsString::from("--runs"),
             OsString::from(measured_runs.to_string()),
             OsString::from("--export-json"),
             json_path.as_os_str().to_owned(),
-            OsString::from(command_str),
+            OsString::from(c0),
+            OsString::from(c1),
+            OsString::from(c2),
         ],
         working_dir: Some(sandbox.clone()),
         env: benchmark_subprocess_env(),
@@ -702,7 +756,7 @@ fn measure_with_hyperfine(
     };
     let _ = run_checked_stdout(&spec, runner)?;
     let raw_json = fs.read_to_string(json_path)?;
-    parse_hyperfine_json(&json_path.display().to_string(), &raw_json)
+    parse_hyperfine_triplet_json(&json_path.display().to_string(), &raw_json)
 }
 
 /// Compiles one staged `.ml` file, executes the binary once for stdout parity, and records binary size.
@@ -787,69 +841,33 @@ fn measure_all_compiler_modes(
 )> {
     let sb_dir = bench_sb.as_path();
     let ref_cmp_cmd = format!(
-        "{} -O2 {staged_ml_name} -o ocamlopt_bin",
+        "{} -O2 {staged_ml_name} -o ocamlopt_cmp_bin",
         tools.ocamlopt.display()
     );
     let two_cmp_cmd = format!(
-        "{} -O2 {staged_ml_name} -o olang_o2_bin",
+        "{} -O2 {staged_ml_name} -o olang_o2_cmp_bin",
         tools.olang.display()
     );
     let three_cmp_cmd = format!(
-        "{} -O3 {staged_ml_name} -o olang_o3_bin",
+        "{} -O3 {staged_ml_name} -o olang_o3_cmp_bin",
         tools.olang.display()
     );
 
-    let ref_cmp = measure_with_hyperfine(
+    let [ref_run, two_run, three_run] = measure_triplet_with_hyperfine(
         &tools.hyperfine,
         args.warmup_runs,
         args.measured_runs,
-        &sb_dir.join("compile_ocamlopt.json"),
-        &ref_cmp_cmd,
+        &sb_dir.join("run_all.json"),
+        ["./ocamlopt_bin", "./olang_o2_bin", "./olang_o3_bin"],
         bench_sb,
         ports,
     )?;
-    let two_cmp = measure_with_hyperfine(
+    let [ref_cmp, two_cmp, three_cmp] = measure_triplet_with_hyperfine(
         &tools.hyperfine,
         args.warmup_runs,
         args.measured_runs,
-        &sb_dir.join("compile_olang_o2.json"),
-        &two_cmp_cmd,
-        bench_sb,
-        ports,
-    )?;
-    let three_cmp = measure_with_hyperfine(
-        &tools.hyperfine,
-        args.warmup_runs,
-        args.measured_runs,
-        &sb_dir.join("compile_olang_o3.json"),
-        &three_cmp_cmd,
-        bench_sb,
-        ports,
-    )?;
-    let ref_run = measure_with_hyperfine(
-        &tools.hyperfine,
-        args.warmup_runs,
-        args.measured_runs,
-        &sb_dir.join("run_ocamlopt.json"),
-        "./ocamlopt_bin",
-        bench_sb,
-        ports,
-    )?;
-    let two_run = measure_with_hyperfine(
-        &tools.hyperfine,
-        args.warmup_runs,
-        args.measured_runs,
-        &sb_dir.join("run_olang_o2.json"),
-        "./olang_o2_bin",
-        bench_sb,
-        ports,
-    )?;
-    let three_run = measure_with_hyperfine(
-        &tools.hyperfine,
-        args.warmup_runs,
-        args.measured_runs,
-        &sb_dir.join("run_olang_o3.json"),
-        "./olang_o3_bin",
+        &sb_dir.join("compile_all.json"),
+        [&ref_cmp_cmd, &two_cmp_cmd, &three_cmp_cmd],
         bench_sb,
         ports,
     )?;

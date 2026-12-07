@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::OlangResult;
 use olang_mlir::builder::{BlockId, FunctionBuilder, HlomlCmpPred, HlomlType, MlirType, SsaVal};
-use olang_sema::types::{Ty, TypeId, UnboxedFlag};
+use olang_sema::types::{GadtFlag, SemTypeKind, Ty, TypeId, UnboxedFlag, builtin_stamps};
 use olang_syntax::ast::{
     AstArena, ClosedFlag, Constant, ConstructorHead, MatchArm, MatchRhs, Pattern, RecordPatField,
 };
@@ -734,6 +734,179 @@ fn compile_exn_arms_or_reraise(
     Ok(join_args.first().copied().unwrap_or(reraised))
 }
 
+/// Returns the total constructor count when `sem_ty` resolves to a boxed, closed, non-GADT
+/// algebraic variant with `>= 2` constructors (including built-in `'a list`).
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `sem_ty` - Optional scrutinee [`TypeId`].
+///
+/// # Returns
+/// `Some(ctor_count)` when `sem_ty` is a closed `>= 2`-constructor standard ADT, else `None`.
+fn closed_adt_ctor_count(ctx: &LowerCtx<'_>, sem_ty: Option<TypeId>) -> Option<usize> {
+    let ty_id = sem_ty?;
+    let arena = &ctx.typed.arena;
+    let Ty::Constr { stamp, .. } = arena.get(arena.peel_aliases_and_links(ty_id)).ok()? else {
+        return None;
+    };
+    if *stamp == builtin_stamps::LIST {
+        return Some(2);
+    }
+    let decl = arena.get_type_decl(*stamp)?;
+    let SemTypeKind::Variant(vctors) = &decl.kind else {
+        return None;
+    };
+    if decl.unboxed == UnboxedFlag::Boxed
+        && vctors.len() >= 2
+        && vctors.iter().all(|c| c.gadt_flag == GadtFlag::StandardAdt)
+    {
+        Some(vctors.len())
+    } else {
+        None
+    }
+}
+
+/// Checks whether a constructor payload sub-pattern cannot refute a matched constructor value.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `pat_id` - Payload [`PatId`].
+///
+/// # Returns
+/// `Ok(true)` if `pat_id` is irrefutable (`_`, variable, alias, constraint, closed tuple, or record of irrefutables).
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handle lookup.
+fn is_irrefutable_subpat(ast: &AstArena, pat_id: PatId) -> OlangResult<bool> {
+    match &ast.get(pat_id)?.kind {
+        Pattern::Any | Pattern::Var(_) | Pattern::Constant(Constant::Unit) => Ok(true),
+        Pattern::Alias { pat, .. } | Pattern::Constraint { pat, .. } => {
+            is_irrefutable_subpat(ast, *pat)
+        }
+        Pattern::Tuple {
+            items,
+            closed: ClosedFlag::Closed,
+        } => {
+            for (lbl, sub) in items {
+                if lbl.is_some() || !is_irrefutable_subpat(ast, *sub)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Pattern::Record { fields, .. } => {
+            for rf in fields {
+                if let Some(sub) = rf.pat
+                    && !is_irrefutable_subpat(ast, sub)?
+                {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::Tuple { .. }
+        | Pattern::Construct { .. }
+        | Pattern::PolyVariant { .. }
+        | Pattern::Array { .. }
+        | Pattern::Or { .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::Lazy(_)
+        | Pattern::UnpackModule { .. }
+        | Pattern::Exception(_)
+        | Pattern::Effect { .. }
+        | Pattern::Open { .. } => Ok(false),
+    }
+}
+
+/// Extracts the constructor name key from an unguarded top-level constructor pattern with irrefutable payload.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arm` - Candidate [`MatchArm`].
+///
+/// # Returns
+/// `Ok(Some(ctor_key))` when `arm` is an unguarded irrefutable constructor arm, else `Ok(None)`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handle lookup.
+fn irrefutable_ctor_arm_key(ast: &AstArena, arm: &MatchArm) -> OlangResult<Option<String>> {
+    if arm.guard.is_some() || !matches!(arm.rhs, MatchRhs::Expr(_)) {
+        return Ok(None);
+    }
+    let mut cur = arm.pat;
+    while let Pattern::Constraint { pat, .. } = &ast.get(cur)?.kind {
+        cur = *pat;
+    }
+    let Pattern::Construct { ctor, arg, .. } = &ast.get(cur)?.kind else {
+        return Ok(None);
+    };
+    match ctor {
+        ConstructorHead::Nil => Ok(Some(String::from("[]"))),
+        ConstructorHead::Cons(hd, tl) => {
+            if is_irrefutable_subpat(ast, *hd)? && is_irrefutable_subpat(ast, *tl)? {
+                Ok(Some(String::from("::")))
+            } else {
+                Ok(None)
+            }
+        }
+        ConstructorHead::Named(qctor) => match arg {
+            None => Ok(Some(qctor.name.as_str().to_owned())),
+            Some(sub) => {
+                if is_irrefutable_subpat(ast, *sub)? {
+                    Ok(Some(qctor.name.as_str().to_owned()))
+                } else {
+                    Ok(None)
+                }
+            }
+        },
+    }
+}
+
+/// Checks whether `val_arms` forms an exact, duplicate-free, unguarded irrefutable cover of all
+/// `expected_ctors` constructors of a closed non-GADT ADT.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `val_arms` - Value [`MatchArm`] slice.
+/// * `expected_ctors` - Declared constructor count of the scrutinee's closed ADT.
+///
+/// # Returns
+/// `Ok(true)` when the final arm is statically guaranteed to match without testing its tag.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handle lookup.
+fn arms_exhaust_closed_adt(
+    ast: &AstArena,
+    val_arms: &[MatchArm],
+    expected_ctors: usize,
+) -> OlangResult<bool> {
+    if val_arms.len() != expected_ctors {
+        return Ok(false);
+    }
+    let mut seen = BTreeSet::new();
+    for arm in val_arms {
+        let Some(key) = irrefutable_ctor_arm_key(ast, arm)? else {
+            return Ok(false);
+        };
+        if !seen.insert(key) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Controls whether top-level constructor pattern compilation emits a runtime tag test or omits it
+/// on the statically proven final arm of an exhaustive closed non-GADT ADT match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TagCheckMode {
+    /// Emit standard constructor tag comparison branching to `fail_blk` on mismatch.
+    CheckTag,
+    /// Omit the redundant top-level constructor tag check on the verified final exhaustive arm.
+    VerifiedFinalArm,
+}
+
 /// Compiles a Maranget value pattern-arm sequence with `when` guard backtracking and `Match_failure` fallback.
 ///
 /// # Arguments
@@ -757,13 +930,43 @@ pub fn compile_value_arms(
     res_ty: MlirType,
     match_span: SourceSpan,
 ) -> OlangResult<SsaVal> {
+    let exhaustive_adt = match closed_adt_ctor_count(ctx, scrut.sem_ty) {
+        Some(n) => arms_exhaust_closed_adt(ctx.ast, val_arms, n)?,
+        None => false,
+    };
     let (join_blk, join_args) = fb.create_block(&[res_ty]);
     let mut cur_blk = fb.current_block();
 
-    for arm in val_arms {
+    for (arm_idx, arm) in val_arms.iter().enumerate() {
         let MatchRhs::Expr(rhs_id) = arm.rhs else {
             continue;
         };
+        let is_final_exhaustive = exhaustive_adt && arm_idx.saturating_add(1) == val_arms.len();
+        if is_final_exhaustive {
+            fb.switch_to_block(cur_blk)?;
+            let mut bindings = PatBindings::default();
+            compile_single_pattern_with_mode(
+                ctx,
+                fb,
+                arm.pat,
+                scrut,
+                join_blk,
+                &mut bindings,
+                TagCheckMode::VerifiedFinalArm,
+            )?;
+            emit_guarded_arm_rhs(
+                ctx,
+                fb,
+                None,
+                rhs_id,
+                &bindings,
+                (join_blk, join_blk),
+                res_ty,
+            )?;
+            fb.switch_to_block(join_blk)?;
+            let fallback = join_args.first().copied().unwrap_or(scrut.val);
+            return Ok(fallback);
+        }
         let (next_row_blk, _) = fb.create_block(&[]);
         fb.switch_to_block(cur_blk)?;
         let mut bindings = PatBindings::default();
@@ -852,14 +1055,47 @@ pub fn compile_single_pattern(
     fail_blk: BlockId,
     bindings: &mut PatBindings,
 ) -> OlangResult<()> {
+    compile_single_pattern_with_mode(
+        ctx,
+        fb,
+        pat_id,
+        scrut,
+        fail_blk,
+        bindings,
+        TagCheckMode::CheckTag,
+    )
+}
+
+/// Compiles a single pattern test against `scrut` with explicit [`TagCheckMode`].
+///
+/// # Arguments
+/// * `ctx` - [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `pat_id` - Pattern [`PatId`].
+/// * `scrut` - [`ScrutineeSpec`].
+/// * `fail_blk` - Mismatch branch target [`BlockId`].
+/// * `bindings` - Output [`PatBindings`].
+/// * `tag_mode` - [`TagCheckMode`] governing top-level constructor tag checks.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handles.
+fn compile_single_pattern_with_mode(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    pat_id: PatId,
+    scrut: ScrutineeSpec,
+    fail_blk: BlockId,
+    bindings: &mut PatBindings,
+    tag_mode: TagCheckMode,
+) -> OlangResult<()> {
     let node = ctx.ast.get(pat_id)?.clone();
     match &node.kind {
-        Pattern::Any => {}
+        Pattern::Any | Pattern::Constant(Constant::Unit) => {}
         Pattern::Var(v) => {
             bindings.vals.insert(value_name_str(v), scrut.val);
         }
         Pattern::Alias { pat, alias } => {
-            compile_single_pattern(ctx, fb, *pat, scrut, fail_blk, bindings)?;
+            compile_single_pattern_with_mode(ctx, fb, *pat, scrut, fail_blk, bindings, tag_mode)?;
             bindings.vals.insert(alias.as_str().to_owned(), scrut.val);
         }
         Pattern::Constant(c) => {
@@ -873,7 +1109,15 @@ pub fn compile_single_pattern(
             compile_tuple_pattern(ctx, fb, scrut, items, *closed, fail_blk, bindings)?;
         }
         Pattern::Construct { ctor, arg, .. } => {
-            compile_construct_pattern(ctx, fb, scrut.val, ctor, *arg, fail_blk, bindings)?;
+            compile_construct_pattern(
+                ctx,
+                fb,
+                scrut.val,
+                ctor,
+                *arg,
+                (fail_blk, tag_mode),
+                bindings,
+            )?;
         }
         Pattern::PolyVariant { tag, arg } => {
             compile_poly_var_pattern(ctx, fb, scrut.val, tag.as_str(), *arg, fail_blk, bindings)?;
@@ -891,7 +1135,7 @@ pub fn compile_single_pattern(
             compile_shared_or_pattern(ctx, fb, scrut, (*left, *right), fail_blk, bindings)?;
         }
         Pattern::Constraint { pat: inner, .. } | Pattern::Open { pat: inner, .. } => {
-            compile_single_pattern(ctx, fb, *inner, scrut, fail_blk, bindings)?;
+            compile_single_pattern_with_mode(ctx, fb, *inner, scrut, fail_blk, bindings, tag_mode)?;
         }
         Pattern::Lazy(inner) => {
             let forced = fb
@@ -1198,6 +1442,33 @@ fn compile_tuple_pattern(
     Ok(())
 }
 
+/// Emits a single-instruction physical equality check (`scrut == Val_int(runtime_tag)`) for nullary
+/// ADT constructors (`[]`, `None`, `Empty`, `Nil`), avoiding multi-block `hloml.read_tag` header loads.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `scrut` - Scrutinee [`SsaVal`].
+/// * `runtime_tag` - 0-based immediate constructor tag.
+/// * `fail_blk` - Mismatch branch target [`BlockId`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on block switch failure.
+fn emit_imm_ctor_tag_check(
+    fb: &mut FunctionBuilder,
+    scrut: SsaVal,
+    runtime_tag: i64,
+    fail_blk: BlockId,
+) -> OlangResult<()> {
+    let s_val = fb.hloml().coerce_to(scrut, MlirType::Hloml(HlomlType::Val));
+    let c_tag = fb.hloml().const_int(runtime_tag);
+    let tag_val = fb.hloml().coerce_to(c_tag, MlirType::Hloml(HlomlType::Val));
+    let eq = fb.hloml().cmp(HlomlCmpPred::PhysEq, s_val, tag_val);
+    let cond = fb.hloml().bool_to_i1(eq);
+    let (cont_blk, _) = fb.create_block(&[]);
+    fb.cf_cond_br(cond, cont_blk, &[], fail_blk, &[]);
+    fb.switch_to_block(cont_blk)
+}
+
 /// Compiles ADT, list, `[@@unboxed]`, inline-record, and extensible constructor patterns.
 ///
 /// # Arguments
@@ -1206,7 +1477,7 @@ fn compile_tuple_pattern(
 /// * `scrut` - Scrutinee [`SsaVal`].
 /// * `ctor` - [`ConstructorHead`].
 /// * `arg` - Optional payload [`PatId`].
-/// * `fail_blk` - Mismatch target [`BlockId`].
+/// * `check_ctl` - Pair `(fail_blk, tag_mode)` of mismatch [`BlockId`] and [`TagCheckMode`].
 /// * `bindings` - Output [`PatBindings`].
 ///
 /// # Errors
@@ -1217,19 +1488,21 @@ fn compile_construct_pattern(
     scrut: SsaVal,
     ctor: &ConstructorHead<PatId>,
     arg: Option<PatId>,
-    fail_blk: BlockId,
+    check_ctl: (BlockId, TagCheckMode),
     bindings: &mut PatBindings,
 ) -> OlangResult<()> {
+    let (fail_blk, tag_mode) = check_ctl;
     match ctor {
-        ConstructorHead::Nil => {
-            let tag = fb.hloml().read_tag(scrut);
-            let zero = fb.hloml().const_int(0);
-            emit_eq_check(fb, tag, zero, fail_blk)
-        }
+        ConstructorHead::Nil => match tag_mode {
+            TagCheckMode::CheckTag => emit_imm_ctor_tag_check(fb, scrut, 0, fail_blk),
+            TagCheckMode::VerifiedFinalArm => Ok(()),
+        },
         ConstructorHead::Cons(hd_pat, tl_pat) => {
-            let tag = fb.hloml().read_tag(scrut);
-            let cons_disc = fb.hloml().const_int(4096);
-            emit_eq_check(fb, tag, cons_disc, fail_blk)?;
+            if tag_mode == TagCheckMode::CheckTag {
+                let tag = fb.hloml().read_tag(scrut);
+                let cons_disc = fb.hloml().const_int(4096);
+                emit_eq_check(fb, tag, cons_disc, fail_blk)?;
+            }
             let i0 = fb.hloml().const_int(0);
             let i1 = fb.hloml().const_int(1);
             let hd_v = fb
@@ -1289,23 +1562,23 @@ fn compile_construct_pattern(
                 }
                 return Ok(());
             }
-            let tag = fb.hloml().read_tag(scrut);
-            let target = if let Some(st_val) = dyn_exn {
-                st_val
-            } else {
-                let expected_tag = match desc.flavor {
-                    CtorFlavor::Adt => {
-                        if arg.is_some() {
-                            desc.runtime_tag.saturating_add(4096)
-                        } else {
-                            desc.runtime_tag
-                        }
-                    }
-                    CtorFlavor::Exn | CtorFlavor::Effect => compute_tag_hash_i64(cname),
-                };
-                fb.hloml().const_int(expected_tag)
-            };
-            emit_eq_check(fb, tag, target, fail_blk)?;
+            if tag_mode == TagCheckMode::CheckTag {
+                if desc.flavor == CtorFlavor::Adt && arg.is_none() {
+                    emit_imm_ctor_tag_check(fb, scrut, desc.runtime_tag, fail_blk)?;
+                } else {
+                    let tag = fb.hloml().read_tag(scrut);
+                    let target = if let Some(st_val) = dyn_exn {
+                        st_val
+                    } else {
+                        let expected_tag = match desc.flavor {
+                            CtorFlavor::Adt => desc.runtime_tag.saturating_add(4096),
+                            CtorFlavor::Exn | CtorFlavor::Effect => compute_tag_hash_i64(cname),
+                        };
+                        fb.hloml().const_int(expected_tag)
+                    };
+                    emit_eq_check(fb, tag, target, fail_blk)?;
+                }
+            }
             compile_ctor_arg_pattern(
                 ctx,
                 fb,

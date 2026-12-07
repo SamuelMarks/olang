@@ -16,8 +16,8 @@ use olang_test::{
     benchmark::{
         BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, BenchmarkCliArgs, BenchmarkWorkloadRow,
         CompilerModeMetrics, format_duration_ms, format_kib, format_mib, format_speed_ratio,
-        parse_hyperfine_json, parse_scaled_u64, render_benchmark_table,
-        upsert_benchmark_table_in_markdown,
+        parse_hyperfine_json, parse_hyperfine_triplet_json, parse_scaled_u64,
+        render_benchmark_table, upsert_benchmark_table_in_markdown,
     },
     cli::{CorpusSubcommand, OlangTestCommand},
     execute_olang_test,
@@ -1118,11 +1118,14 @@ fn benchmark_cli_parser_and_formatting_cover_all_branches() -> OlangResult<()> {
     exercise_hyperfine_json_and_table_rendering()
 }
 
-/// Exercises `parse_hyperfine_json` (v1 & v2), unit formatters, and `upsert_benchmark_table_in_markdown`.
+/// Exercises `parse_hyperfine_json` and `parse_hyperfine_triplet_json` (v1 & v2 schemas).
+///
+/// # Returns
+/// Parsed `v2` [`olang_test::benchmark::SampleStats`] sample for downstream table tests.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
-fn exercise_hyperfine_json_and_table_rendering() -> OlangResult<()> {
+fn exercise_hyperfine_json_parsing() -> OlangResult<olang_test::benchmark::SampleStats> {
     for bad_json in [
         "not json",
         "{}",
@@ -1166,9 +1169,40 @@ fn exercise_hyperfine_json_and_table_rendering() -> OlangResult<()> {
             && v2_no_mem.peak_rss_bytes == 0
             && v1_ok.median_us == 50_000
             && v1_ok.peak_rss_bytes == 1_048_576
+            && parse_hyperfine_triplet_json("bad", "not json").is_err()
+            && parse_hyperfine_triplet_json("short", r#"{"results":[{"median":0.01}]}"#).is_err()
+            && parse_hyperfine_triplet_json(
+                "bad0",
+                r#"{"results":[{},{"median":0.01},{"median":0.01}]}"#,
+            )
+            .is_err()
+            && parse_hyperfine_triplet_json(
+                "bad1",
+                r#"{"results":[{"median":0.01},{},{"median":0.01}]}"#,
+            )
+            .is_err()
+            && parse_hyperfine_triplet_json(
+                "bad2",
+                r#"{"results":[{"median":0.01},{"median":0.01},{}]}"#,
+            )
+            .is_err()
+            && parse_hyperfine_triplet_json(
+                "ok3",
+                r#"{"results":[{"median":0.01},{"median":0.02},{"median":0.03}]}"#,
+            )
+            .is_ok()
             && !format!("{v2_full:?}").is_empty(),
-        "hyperfine v1 and v2 parsing",
+        "hyperfine v1, v2, and triplet parsing",
     )?;
+    Ok(v2_full)
+}
+
+/// Exercises `parse_hyperfine_json` (v1 & v2), unit formatters, and `upsert_benchmark_table_in_markdown`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_hyperfine_json_and_table_rendering() -> OlangResult<()> {
+    let v2_full = exercise_hyperfine_json_parsing()?;
 
     check(
         format_duration_ms(12_345) == "12.35 ms"
@@ -1246,18 +1280,11 @@ fn seed_benchmark_vfs(vfs: &InMemoryFs) -> OlangResult<()> {
     vfs.write_bytes(Path::new("/repo/suite/bench_01.ml"), b"let () = ()\n")?;
     vfs.write_bytes(Path::new("/repo/suite/bench_02.ml"), b"let () = ()\n")?;
 
-    let hf_json = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}}]}"#;
+    let hf_json = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}},{"summary":{"time_wall_clock":{"median":0.015,"stddev":0.001},"memory_peak_resident":{"median":2097152.0}}},{"summary":{"time_wall_clock":{"median":0.012,"stddev":0.001},"memory_peak_resident":{"median":2097152.0}}}]}"#;
     for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
         vfs.write_bytes(&Path::new("/work/bench_01_0000").join(exe), &[0_u8; 4096])?;
     }
-    for jf in [
-        "compile_ocamlopt.json",
-        "compile_olang_o2.json",
-        "compile_olang_o3.json",
-        "run_ocamlopt.json",
-        "run_olang_o2.json",
-        "run_olang_o3.json",
-    ] {
+    for jf in ["compile_all.json", "run_all.json"] {
         vfs.write_bytes(&Path::new("/work/bench_01_0000").join(jf), hf_json)?;
     }
     Ok(())
@@ -1492,8 +1519,8 @@ fn exercise_benchmark_workload_faults(
         "oc != o3 parity mismatch",
     )?;
 
-    // Failure at each of the 6 hyperfine JSON steps (`0..6`) + missing/corrupt hyperfine JSON
-    for hf_ok in 0..6_usize {
+    // Failure at each of the 2 interleaved hyperfine JSON steps (`0..2`) + missing/corrupt JSON
+    for hf_ok in 0..2_usize {
         push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", hf_ok);
         check(
             execute_olang_test(&cmd, env, &vfs, &runner, http).is_err(),
@@ -1502,7 +1529,7 @@ fn exercise_benchmark_workload_faults(
     }
     let bad_hf_fs = InMemoryFs::new();
     seed_benchmark_vfs(&bad_hf_fs)?;
-    bad_hf_fs.inject_io_failure("/work/bench_01_0000/compile_ocamlopt.json");
+    bad_hf_fs.inject_io_failure("/work/bench_01_0000/run_all.json");
     push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 1);
     check(
         execute_olang_test(&cmd, env, &bad_hf_fs, &runner, http).is_err(),
@@ -1510,10 +1537,7 @@ fn exercise_benchmark_workload_faults(
     )?;
     let corrupt_hf_fs = InMemoryFs::new();
     seed_benchmark_vfs(&corrupt_hf_fs)?;
-    corrupt_hf_fs.write_bytes(
-        Path::new("/work/bench_01_0000/compile_ocamlopt.json"),
-        b"bad",
-    )?;
+    corrupt_hf_fs.write_bytes(Path::new("/work/bench_01_0000/run_all.json"), b"bad")?;
     push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 1);
     check(
         execute_olang_test(&cmd, env, &corrupt_hf_fs, &runner, http).is_err(),
@@ -1544,7 +1568,7 @@ fn exercise_benchmark_success_and_readonly_write(
     let vfs_single = InMemoryFs::new();
     seed_benchmark_vfs(&vfs_single)?;
     let runner = RecordedProcessRunner::new();
-    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 6);
+    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 2);
     let summary = execute_olang_test(
         &OlangTestCommand::Benchmark(clone_val(base_args)),
         env,
@@ -1571,21 +1595,14 @@ fn exercise_benchmark_success_and_readonly_write(
         format!("# H\n{BENCHMARK_TABLE_START}\n{BENCHMARK_TABLE_END}\n").as_bytes(),
     )?;
     vfs_nofilter.write_bytes(Path::new("/repo/suite/bench_01.ml"), b"let () = ()\n")?;
-    let hf_json = br#"{"results":[{"median":0.010,"stddev":0.001,"memory_bytes":1048576}]}"#;
+    let hf_json = br#"{"results":[{"median":0.010,"stddev":0.001,"memory_bytes":1048576},{"median":0.009,"stddev":0.001,"memory_bytes":1048576},{"median":0.008,"stddev":0.001,"memory_bytes":1048576}]}"#;
     for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
         vfs_nofilter.write_bytes(&Path::new("/work/bench_01_0000").join(exe), &[0_u8; 2048])?;
     }
-    for jf in [
-        "compile_ocamlopt.json",
-        "compile_olang_o2.json",
-        "compile_olang_o3.json",
-        "run_ocamlopt.json",
-        "run_olang_o2.json",
-        "run_olang_o3.json",
-    ] {
+    for jf in ["compile_all.json", "run_all.json"] {
         vfs_nofilter.write_bytes(&Path::new("/work/bench_01_0000").join(jf), hf_json)?;
     }
-    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 6);
+    push_workload_responses(&runner, b"42\n", b"42\n", b"42\n", 2);
     check(
         execute_olang_test(
             &OlangTestCommand::Benchmark(no_filter_args),
@@ -1633,14 +1650,7 @@ fn exercise_benchmark_readonly_write(
     for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
         std_fs.write_bytes(&tmp_ro.join("work").join("bench_01_0000").join(exe), b"EXE")?;
     }
-    for jf in [
-        "compile_ocamlopt.json",
-        "compile_olang_o2.json",
-        "compile_olang_o3.json",
-        "run_ocamlopt.json",
-        "run_olang_o2.json",
-        "run_olang_o3.json",
-    ] {
+    for jf in ["compile_all.json", "run_all.json"] {
         std_fs.write_bytes(&tmp_ro.join("work").join("bench_01_0000").join(jf), hf_json)?;
     }
     std::fs::set_permissions(
@@ -1692,7 +1702,7 @@ fn exercise_benchmark_readonly_write(
         ocamlopt_bin: None,
         hyperfine_bin: None,
     };
-    push_workload_responses(runner, b"1\n", b"1\n", b"1\n", 6);
+    push_workload_responses(runner, b"1\n", b"1\n", b"1\n", 2);
     let ro_res = execute_olang_test(
         &OlangTestCommand::Benchmark(ro_args),
         &ro_env,

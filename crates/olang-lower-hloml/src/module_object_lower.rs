@@ -600,11 +600,12 @@ fn lower_single_struct_item(
             if let ModExpr::Path(ModPath::Ident(u)) = &ctx.ast.get(expr)?.kind
                 && u.as_str() == "Stdlib"
                 && !ctx.mod_env.contains_key("Stdlib")
-                && let Some(&stdlib_sid) = ctx.typed.external_modules.get("Stdlib")
             {
-                for name in extract_sem_sig_slot_names(&ctx.typed.arena, stdlib_sid) {
-                    ctx.val_env.remove(&name);
-                }
+                let _ = ctx.typed.external_modules.get("Stdlib").map(|&stdlib_sid| {
+                    for name in extract_sem_sig_slot_names(&ctx.typed.arena, stdlib_sid) {
+                        ctx.val_env.remove(&name);
+                    }
+                });
             } else {
                 let mval = lower_mod_expr(ctx, fb, expr)?;
                 open_module_val_into_env(ctx, fb, &mval);

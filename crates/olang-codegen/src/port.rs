@@ -349,7 +349,7 @@ impl CodegenRequest {
     /// Returns the LLVM 23 new `PassManager` pipeline specification for `(self.gc_mode, self.lto_mode, self.opt_level)`.
     ///
     /// # Returns
-    /// `PassBuilder` pipeline string (appending `,rewrite-statepoints-for-gc` under [`GcRootLoweringMode::StatepointStackmaps`]).
+    /// `PassBuilder` pipeline string (appending `,rewrite-statepoints-for-gc,function(dce)` under [`GcRootLoweringMode::StatepointStackmaps`]).
     #[must_use]
     pub const fn llvm_pass_pipeline(&self) -> &'static str {
         match (self.gc_mode, self.lto_mode, self.opt_level) {
@@ -357,24 +357,24 @@ impl CodegenRequest {
                 GcRootLoweringMode::StatepointStackmaps,
                 LtoMode::Disabled | LtoMode::ThinLto,
                 OptimizationLevel::O0,
-            ) => "default<O0>,rewrite-statepoints-for-gc",
+            ) => "default<O0>,rewrite-statepoints-for-gc,function(dce)",
             (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O1) => {
-                "default<O1>,rewrite-statepoints-for-gc"
+                "default<O1>,rewrite-statepoints-for-gc,function(dce)"
             }
             (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O2) => {
-                "default<O2>,rewrite-statepoints-for-gc"
+                "default<O2>,rewrite-statepoints-for-gc,function(dce)"
             }
             (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O3) => {
-                "default<O3>,rewrite-statepoints-for-gc"
+                "default<O3>,rewrite-statepoints-for-gc,function(dce)"
             }
             (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O1) => {
-                "thinlto-pre-link<O1>,rewrite-statepoints-for-gc"
+                "thinlto-pre-link<O1>,rewrite-statepoints-for-gc,function(dce)"
             }
             (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O2) => {
-                "thinlto-pre-link<O2>,rewrite-statepoints-for-gc"
+                "thinlto-pre-link<O2>,rewrite-statepoints-for-gc,function(dce)"
             }
             (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O3) => {
-                "thinlto-pre-link<O3>,rewrite-statepoints-for-gc"
+                "thinlto-pre-link<O3>,rewrite-statepoints-for-gc,function(dce)"
             }
             (
                 GcRootLoweringMode::ShadowStackFallback,

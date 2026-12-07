@@ -16,7 +16,7 @@ pub mod program_entry;
 /// Compiler-lowered `@olang_rt_*` entrypoints and `Compare`/`Marshal`/`Runtime_events` C primitives.
 pub mod runtime_ops;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -33,7 +33,7 @@ use crate::domain::{CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
 use crate::gc_major::{MajorHeap, MajorSliceMode};
 use crate::gc_minor::{
     FrametableRegistry, GlobalRootSet, MAX_YOUNG_WOSIZE, MinorGcStats, RememberedSet,
-    caml_modify_barrier, is_young_block, try_alloc_young,
+    is_young_block, try_alloc_young,
 };
 use crate::marshal::{
     INT32_CUSTOM_OPS, INT64_CUSTOM_OPS, NATIVEINT_CUSTOM_OPS, alloc_boxed_int32, alloc_boxed_int64,
@@ -344,7 +344,7 @@ unsafe impl Send for ActiveExnTrap {}
 pub(crate) struct ThreadDomainContext {
     /// Stable heap-allocated `CamlDomainState` exposed to C via `caml_domain_state_ptr`.
     pub(crate) state: Box<CamlDomainState>,
-    /// Underlying `mmap` minor arena region.
+    /// Underlying demand-paged `mmap` minor arena region.
     pub(crate) minor_arena: ArenaRegion,
     /// Domain-local remembered set of major->young field slots.
     pub(crate) remembered: Box<RememberedSet>,
@@ -480,13 +480,33 @@ impl Drop for ThreadDomainContext {
     }
 }
 
-/// Returns the process-wide `ThreadId -> Box<ThreadDomainContext>` registry.
+/// Linear `(ThreadId, Box<ThreadDomainContext>)` domain registry avoiding CSPRNG hashing.
+type ThreadDomainList = Vec<(ThreadId, Box<ThreadDomainContext>)>;
+
+/// Returns the process-wide `(ThreadId, Box<ThreadDomainContext>)` registry without CSPRNG hashing.
 ///
 /// # Returns
-/// Static mutex-guarded domain context map.
-fn thread_domain_table() -> &'static Mutex<HashMap<ThreadId, Box<ThreadDomainContext>>> {
-    static TABLE: OnceLock<Mutex<HashMap<ThreadId, Box<ThreadDomainContext>>>> = OnceLock::new();
-    TABLE.get_or_init(|| Mutex::new(HashMap::new()))
+/// Static mutex-guarded domain context list.
+fn thread_domain_table() -> &'static Mutex<ThreadDomainList> {
+    static TABLE: OnceLock<Mutex<ThreadDomainList>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Removes and returns the [`ThreadDomainContext`] associated with `tid`, if present.
+///
+/// # Arguments
+/// * `tid` - Target OS [`ThreadId`].
+///
+/// # Returns
+/// Detached [`ThreadDomainContext`] box when found.
+fn remove_thread_domain_entry(tid: ThreadId) -> Option<Box<ThreadDomainContext>> {
+    let mut guard = thread_domain_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .iter()
+        .position(|(k, _)| *k == tid)
+        .map(|idx| guard.swap_remove(idx).1)
 }
 
 /// Shared Channel table alias mapping descriptor IDs to independently locked [`program_entry::RuntimeChannel`]s.
@@ -565,27 +585,16 @@ const BUILTIN_EXN_NAMES: [&str; 12] = [
     "Effect.Continuation_already_resumed",
 ];
 
-/// Returns the singleton [`GlobalFfiRuntime`], initializing standard exception tags on first use.
+/// Returns the singleton [`GlobalFfiRuntime`] without eagerly allocating `MajorHeap` slabs.
 ///
 /// # Returns
 /// Static reference to [`GlobalFfiRuntime`].
 pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
     static INSTANCE: OnceLock<GlobalFfiRuntime> = OnceLock::new();
     INSTANCE.get_or_init(|| {
-        let mut major_heap = MajorHeap::new(HostMemoryPort);
-        let mut global_roots = GlobalRootSet::new();
-        let mut named_values: BTreeMap<String, Box<isize>> = BTreeMap::new();
-        let mut next_oid = 1_i64;
-        for name in BUILTIN_EXN_NAMES {
-            let tag_blk = alloc_exn_constructor(&mut major_heap, name, next_oid);
-            next_oid = next_oid.saturating_add(1);
-            let mut slot = Box::new(to_c_val(tag_blk));
-            let slot_u64 = (&raw mut *slot).cast::<u64>();
-            let _ = global_roots.register_global(slot_u64);
-            named_values.insert(String::from(name), slot);
-        }
-        // Built-in exception constructors hold only major strings and immediate OIDs (zero young pointers).
-        let _ = major_heap.take_dirty_direct_shr_blocks();
+        let major_heap = MajorHeap::new(HostMemoryPort);
+        let global_roots = GlobalRootSet::new();
+        let named_values: BTreeMap<String, Box<isize>> = BTreeMap::new();
         let mut custom_ops = BTreeMap::new();
         custom_ops.insert(b"_i".to_vec(), (&raw const INT32_CUSTOM_OPS).addr());
         custom_ops.insert(b"_j".to_vec(), (&raw const INT64_CUSTOM_OPS).addr());
@@ -614,6 +623,38 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
             }),
         }
     })
+}
+
+/// Lazily populates [`BUILTIN_EXN_NAMES`] into [`GlobalFfiRuntime::named_values`] on first lookup.
+fn ensure_builtin_exns_registered() {
+    static REGISTERED: OnceLock<()> = OnceLock::new();
+    let () = *REGISTERED.get_or_init(|| {
+        let mut allocated: Vec<(&'static str, isize)> = Vec::with_capacity(BUILTIN_EXN_NAMES.len());
+        with_global_inner(|inner| {
+            let mut next_oid = 1_i64;
+            for name in BUILTIN_EXN_NAMES {
+                let tag_blk = alloc_exn_constructor(&mut inner.major_heap, name, next_oid);
+                next_oid = next_oid.saturating_add(1);
+                allocated.push((name, to_c_val(tag_blk)));
+            }
+            let _ = inner.major_heap.take_dirty_direct_shr_blocks();
+        });
+        let rt = global_runtime();
+        let mut nv_guard = rt
+            .named_values
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for (name, raw_val) in allocated {
+            nv_guard.entry(String::from(name)).or_insert_with(|| {
+                let mut slot = Box::new(raw_val);
+                let slot_u64 = (&raw mut *slot).cast::<u64>();
+                with_global_roots_write(|roots| {
+                    let _ = roots.register_global(slot_u64);
+                });
+                slot
+            });
+        }
+    });
 }
 
 /// Writes `words` sequentially into the payload words of a freshly allocated `blk`.
@@ -736,17 +777,13 @@ pub(crate) fn active_thread_domain_count() -> usize {
 pub(crate) fn detach_current_thread_domain() {
     tls_set_domain_ctx(ptr::null_mut());
     let tid = std::thread::current().id();
-    let _ = thread_domain_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&tid)
-        .map(|mut ctx| {
-            with_global_inner(|inner| {
-                inner
-                    .major_heap
-                    .release_domain_slabs(&mut ctx.state.major_slab_cache);
-            });
+    let _ = remove_thread_domain_entry(tid).map(|mut ctx| {
+        with_global_inner(|inner| {
+            inner
+                .major_heap
+                .release_domain_slabs(&mut ctx.state.major_slab_cache);
         });
+    });
 }
 
 /// Inserts or updates `(name, raw_val)` in `GlobalFfiRuntime::named_values` and roots new slots in `global_roots`.
@@ -793,13 +830,10 @@ fn attach_current_thread_domain_inner(preassigned_id: Option<usize>) -> *mut Thr
     let mut guard = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let ptr = {
-        let entry = guard.entry(tid).or_insert_with(|| {
-            let id = preassigned_id.unwrap_or_else(allocate_fresh_domain_id);
-            init_thread_domain_context_with_id(DomainId(id))
-        });
-        &raw mut **entry
-    };
+    let id = preassigned_id.unwrap_or_else(allocate_fresh_domain_id);
+    let mut boxed = init_thread_domain_context_with_id(DomainId(id));
+    let ptr = &raw mut *boxed;
+    guard.push((tid, boxed));
     drop(guard);
     tls_set_domain_ctx(ptr);
     ptr
@@ -946,6 +980,7 @@ pub(crate) fn with_gc_roots_and_frametables<
 >(
     f: F,
 ) -> R {
+    program_entry::ensure_linked_executable_stackmaps_registered();
     let roots_guard = global_runtime()
         .global_roots
         .read()
@@ -1010,6 +1045,7 @@ pub(crate) fn with_gc_roots_frametables_and_inner<
 >(
     f: F,
 ) -> R {
+    program_entry::ensure_linked_executable_stackmaps_registered();
     let rt = global_runtime();
     let roots_guard = rt
         .global_roots
@@ -1110,6 +1146,9 @@ pub(crate) fn or_raise_invalid_arg<T>(res: OlangResult<T>) -> T {
 /// # Returns
 /// `Some(val)` if registered, or `None`.
 pub(crate) fn lookup_named_slot_val(name: &str) -> Option<RuntimeValue> {
+    if BUILTIN_EXN_NAMES.contains(&name) {
+        ensure_builtin_exns_registered();
+    }
     let guard = global_runtime()
         .named_values
         .read()
@@ -1314,6 +1353,7 @@ pub(crate) fn alloc_custom_internal(
                 .major_slice(MajorSliceMode::Idle { work_budget: 32 }, &root_slots)
         };
     }
+    sync_global_inner_atomic_flags(global_runtime(), &guard);
     Ok(blk)
 }
 
@@ -1409,20 +1449,13 @@ pub unsafe extern "C" fn caml_modify(fp: *mut isize, val: isize) {
         }
     }
     with_thread_domain(|tctx| {
-        let mut guard = global_runtime()
-            .inner
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: `field_u64` is a valid heap block slot supplied by the caller.
-        let _ = unsafe {
-            caml_modify_barrier(
-                &tctx.state,
-                &mut tctx.remembered,
-                &mut guard.major_heap,
-                field_u64,
-                new_rv,
-            )
-        };
+        // SAFETY: Caller guarantees `field_u64` is a writable 8-byte-aligned heap field slot.
+        unsafe { field_u64.write(new_rv.raw()) };
+        let start = tctx.state.young_start.addr();
+        let end = tctx.state.young_end.addr();
+        if !(start..end).contains(&field_u64.addr()) && is_young_block(&tctx.state, new_rv) {
+            tctx.remembered.insert(field_u64);
+        }
     });
 }
 
@@ -2250,6 +2283,9 @@ pub unsafe extern "C" fn caml_named_value(name: *const c_char) -> *const isize {
     }
     // SAFETY: `name` was checked non-null.
     let key = String::from_utf8_lossy(unsafe { c_str_bytes(name) });
+    if BUILTIN_EXN_NAMES.contains(&key.as_ref()) {
+        ensure_builtin_exns_registered();
+    }
     let guard = global_runtime()
         .named_values
         .read()
@@ -2448,10 +2484,7 @@ pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
     let _ = promote_current_domain_minor();
     tls_set_domain_ctx(ptr::null_mut());
     let tid = std::thread::current().id();
-    let removed = thread_domain_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .remove(&tid);
+    let removed = remove_thread_domain_entry(tid);
     i32::from(removed.is_some())
 }
 

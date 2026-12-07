@@ -190,7 +190,7 @@ impl SavedScope {
                 || !self.vals.contains_key(cname),
                 |def_id| self.vals.get(cname).is_some_and(|v| v.id == def_id),
             );
-            if active && !ctx.val_env.contains_key(cname) {
+            if active {
                 sub_consts.insert(cname.clone(), (cval.clone(), None));
             }
         }
@@ -1526,14 +1526,16 @@ pub fn lower_let_group(
             None
         } else {
             let inner_rhs = peel_let_rhs_expr(ctx.ast, b.expr);
-            match &ctx.ast.get(inner_rhs)?.kind {
-                Expr::Constant(
-                    c @ (olang_syntax::ast::Constant::Unit
-                    | olang_syntax::ast::Constant::Bool(_)
-                    | olang_syntax::ast::Constant::Char(_)
-                    | olang_syntax::ast::Constant::Int(_, olang_syntax::lexer::IntSuffix::Int63)),
-                ) => Some(c.clone()),
-                _ => None,
+            if let Expr::Constant(
+                c @ (olang_syntax::ast::Constant::Unit
+                | olang_syntax::ast::Constant::Bool(_)
+                | olang_syntax::ast::Constant::Char(_)
+                | olang_syntax::ast::Constant::Int(_, olang_syntax::lexer::IntSuffix::Int63)),
+            ) = &ctx.ast.get(inner_rhs)?.kind
+            {
+                Some(c.clone())
+            } else {
+                None
             }
         };
         evaluated.push((

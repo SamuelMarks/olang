@@ -1862,6 +1862,24 @@ fn try_lower_unary_op(
             let exn = lower_expr(ctx, fb, arg_id)?;
             Ok(Some(fb.hloml().raise(exn, res_ty)))
         }
+        "float_of_int" | "float" => {
+            let v = lower_expr(ctx, fb, arg_id)?;
+            Ok(Some(fb.hloml().external_call(
+                "%floatofint",
+                AttrFlag::Disabled,
+                &[v],
+                MlirType::Hloml(HlomlType::Float),
+            )))
+        }
+        "int_of_float" | "truncate" => {
+            let v = lower_expr(ctx, fb, arg_id)?;
+            Ok(Some(fb.hloml().external_call(
+                "%intoffloat",
+                AttrFlag::Disabled,
+                &[v],
+                MlirType::Hloml(HlomlType::Int),
+            )))
+        }
         _ => Ok(None),
     }
 }
@@ -2242,6 +2260,67 @@ fn try_lower_float_array_module_intrinsic(
     }
 }
 
+/// Element-representation classification for [`ArrayStorageKind::GenericValue`] arrays.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GenericArrayElemKind {
+    /// Element type is statically non-`float` (never backed by a `Double_array_tag` block).
+    GuaranteedNonFloat,
+    /// Element type is polymorphic or may erase to `float` at runtime (`Double_array_tag` possible).
+    MaybeFloat,
+}
+
+/// Classifies whether a [`ArrayStorageKind::GenericValue`] receiver expression is statically guaranteed
+/// not to carry `Double_array_tag` (`254`) at runtime.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `arr_expr` - Receiver array [`ExprId`].
+///
+/// # Returns
+/// [`GenericArrayElemKind::GuaranteedNonFloat`] for concrete non-`float` / boxed-nominal element types;
+/// [`GenericArrayElemKind::MaybeFloat`] for polymorphic or `[@@unboxed]` element types.
+fn classify_generic_array_elem(ctx: &LowerCtx<'_>, arr_expr: ExprId) -> GenericArrayElemKind {
+    let Some(&arr_ty) = ctx.typed.expr_types.get(&arr_expr) else {
+        return GenericArrayElemKind::MaybeFloat;
+    };
+    let arena = &ctx.typed.arena;
+    let Ok(Ty::Constr { stamp, args, .. }) = arena.get(arena.peel_aliases_and_links(arr_ty)) else {
+        return GenericArrayElemKind::MaybeFloat;
+    };
+    let Some(&elem_ty) = args.first().filter(|_| *stamp == builtin_stamps::ARRAY) else {
+        return GenericArrayElemKind::MaybeFloat;
+    };
+    match arena.get(arena.peel_aliases_and_links(elem_ty)) {
+        Ok(
+            Ty::Prim(
+                PrimTy::Int
+                | PrimTy::Bool
+                | PrimTy::Char
+                | PrimTy::String
+                | PrimTy::Bytes
+                | PrimTy::Unit
+                | PrimTy::Int32
+                | PrimTy::Int64
+                | PrimTy::Nativeint
+                | PrimTy::Exn,
+            )
+            | Ty::Arrow { .. }
+            | Ty::Tuple(_)
+            | Ty::Object(_)
+            | Ty::PolyVariant(_)
+            | Ty::Package { .. },
+        ) => GenericArrayElemKind::GuaranteedNonFloat,
+        Ok(Ty::Constr { stamp: c_stamp, .. })
+            if arena
+                .get_type_decl(*c_stamp)
+                .is_some_and(|d| d.unboxed == UnboxedFlag::Boxed) =>
+        {
+            GenericArrayElemKind::GuaranteedNonFloat
+        }
+        _ => GenericArrayElemKind::MaybeFloat,
+    }
+}
+
 /// Lowers `Array`, `Float.Array`, and `Iarray` intrinsics, specializing `UniformFloat64` receivers/results
 /// directly to `hloml.float_array_{alloc,get,set,len}` while preserving polymorphic `GenericValue` ops.
 ///
@@ -2275,64 +2354,12 @@ fn try_lower_array_storage_intrinsic(
     if norm == "Float.Array" {
         return try_lower_float_array_module_intrinsic(ctx, fb, name, args);
     }
+    if norm == "Array"
+        && let Some(elem_out) = try_lower_array_elem_access_intrinsic(ctx, fb, name, args, res_ty)?
+    {
+        return Ok(Some(elem_out));
+    }
     match (norm, name, args) {
-        ("Array", "get", [arr_arg, idx_arg]) => {
-            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
-            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
-            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
-            let out = match storage {
-                ArrayStorageKind::UniformFloat64 => {
-                    fb.hloml()
-                        .float_array_get(arr_v, idx_v, BoundsCheckMode::Checked)
-                }
-                ArrayStorageKind::GenericValue => fb.hloml().array_get(arr_v, idx_v, res_ty),
-            };
-            Ok(Some(out))
-        }
-        ("Array", "unsafe_get", [arr_arg, idx_arg]) => {
-            match ctx.typed.expr_array_storage_kind(arr_arg.expr) {
-                ArrayStorageKind::UniformFloat64 => {
-                    let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
-                    let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
-                    Ok(Some(fb.hloml().float_array_get(
-                        arr_v,
-                        idx_v,
-                        BoundsCheckMode::ExplicitUnsafe,
-                    )))
-                }
-                ArrayStorageKind::GenericValue => Ok(None),
-            }
-        }
-        ("Array", "set", [arr_arg, idx_arg, val_arg]) => {
-            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
-            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
-            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
-            let val_v = lower_expr(ctx, fb, val_arg.expr)?;
-            let out = match storage {
-                ArrayStorageKind::UniformFloat64 => {
-                    fb.hloml()
-                        .float_array_set(arr_v, idx_v, val_v, BoundsCheckMode::Checked)
-                }
-                ArrayStorageKind::GenericValue => fb.hloml().array_set(arr_v, idx_v, val_v),
-            };
-            Ok(Some(out))
-        }
-        ("Array", "unsafe_set", [arr_arg, idx_arg, val_arg]) => {
-            match ctx.typed.expr_array_storage_kind(arr_arg.expr) {
-                ArrayStorageKind::UniformFloat64 => {
-                    let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
-                    let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
-                    let val_v = lower_expr(ctx, fb, val_arg.expr)?;
-                    Ok(Some(fb.hloml().float_array_set(
-                        arr_v,
-                        idx_v,
-                        val_v,
-                        BoundsCheckMode::ExplicitUnsafe,
-                    )))
-                }
-                ArrayStorageKind::GenericValue => Ok(None),
-            }
-        }
         ("Array", "length", [arr_arg]) => {
             let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
             let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
@@ -2352,6 +2379,20 @@ fn try_lower_array_storage_intrinsic(
                 ArrayStorageKind::GenericValue => Ok(None),
             }
         }
+        ("Array", "init", [len_arg, fn_arg]) if ctx.typed.unit_name != "Array" => {
+            try_lower_array_init_inline(ctx, fb, call_expr_id, len_arg.expr, fn_arg.expr, res_ty)
+        }
+        ("Array", "fold_left", [fn_arg, init_arg, arr_arg]) if ctx.typed.unit_name != "Array" => {
+            let out = lower_array_fold_left_inline(
+                ctx,
+                fb,
+                fn_arg.expr,
+                init_arg.expr,
+                arr_arg.expr,
+                res_ty,
+            )?;
+            Ok(Some(out))
+        }
         ("Iarray", "length", [arr_arg]) => {
             let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
             Ok(Some(fb.hloml().array_len(arr_v)))
@@ -2363,6 +2404,894 @@ fn try_lower_array_storage_intrinsic(
         }
         _ => Ok(None),
     }
+}
+
+/// Lowers `Array.{get,unsafe_get,set,unsafe_set}` into specialized float or generic HLOML ops.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `name` - `Array` member name.
+/// * `args` - Unlabeled [`CallArg`] slice.
+/// * `res_ty` - Expected result [`MlirType`].
+///
+/// # Returns
+/// `Ok(Some(SsaVal))` if matched, else `Ok(None)`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression lowering failure.
+fn try_lower_array_elem_access_intrinsic(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    name: &str,
+    args: &[CallArg],
+    res_ty: MlirType,
+) -> OlangResult<Option<SsaVal>> {
+    match (name, args) {
+        ("get", [arr_arg, idx_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let out = match storage {
+                ArrayStorageKind::UniformFloat64 => {
+                    fb.hloml()
+                        .float_array_get(arr_v, idx_v, BoundsCheckMode::Checked)
+                }
+                ArrayStorageKind::GenericValue => fb.hloml().array_get(arr_v, idx_v, res_ty),
+            };
+            Ok(Some(out))
+        }
+        ("unsafe_get", [arr_arg, idx_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let elem_kind = classify_generic_array_elem(ctx, arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let out = match (storage, elem_kind) {
+                (ArrayStorageKind::UniformFloat64, _) => {
+                    fb.hloml()
+                        .float_array_get(arr_v, idx_v, BoundsCheckMode::ExplicitUnsafe)
+                }
+                (ArrayStorageKind::GenericValue, GenericArrayElemKind::GuaranteedNonFloat) => {
+                    fb.hloml().project_field(arr_v, idx_v, res_ty)
+                }
+                (ArrayStorageKind::GenericValue, GenericArrayElemKind::MaybeFloat) => {
+                    fb.hloml().array_get(arr_v, idx_v, res_ty)
+                }
+            };
+            Ok(Some(out))
+        }
+        ("set", [arr_arg, idx_arg, val_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let val_v = lower_expr(ctx, fb, val_arg.expr)?;
+            let out = match storage {
+                ArrayStorageKind::UniformFloat64 => {
+                    fb.hloml()
+                        .float_array_set(arr_v, idx_v, val_v, BoundsCheckMode::Checked)
+                }
+                ArrayStorageKind::GenericValue => fb.hloml().array_set(arr_v, idx_v, val_v),
+            };
+            Ok(Some(out))
+        }
+        ("unsafe_set", [arr_arg, idx_arg, val_arg]) => {
+            let storage = ctx.typed.expr_array_storage_kind(arr_arg.expr);
+            let elem_kind = classify_generic_array_elem(ctx, arr_arg.expr);
+            let arr_v = lower_expr(ctx, fb, arr_arg.expr)?;
+            let idx_v = lower_expr(ctx, fb, idx_arg.expr)?;
+            let val_v = lower_expr(ctx, fb, val_arg.expr)?;
+            let out = match (storage, elem_kind) {
+                (ArrayStorageKind::UniformFloat64, _) => {
+                    fb.hloml()
+                        .float_array_set(arr_v, idx_v, val_v, BoundsCheckMode::ExplicitUnsafe)
+                }
+                (ArrayStorageKind::GenericValue, GenericArrayElemKind::GuaranteedNonFloat) => {
+                    fb.hloml().mutate_field(arr_v, idx_v, val_v)
+                }
+                (ArrayStorageKind::GenericValue, GenericArrayElemKind::MaybeFloat) => {
+                    fb.hloml().array_set(arr_v, idx_v, val_v)
+                }
+            };
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Checks whether `expr_id` denotes a compile-time positive 63-bit integer constant (`> 0`).
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `expr_id` - Candidate length [`ExprId`].
+///
+/// # Returns
+/// `Ok(true)` if `expr_id` is a literal or immutable `let`-bound `Int63` constant `> 0`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid AST handle lookup.
+fn is_known_positive_int63_expr(ctx: &LowerCtx<'_>, expr_id: ExprId) -> OlangResult<bool> {
+    let kind = &ctx.ast.get(expr_id)?.kind;
+    let const_opt = if let Expr::Constant(c) = kind {
+        Some(c)
+    } else if let Expr::Ident(qual) = kind
+        && qual.module_path.is_none()
+    {
+        ctx.const_bindings
+            .get(&value_name_str(&qual.name))
+            .map(|(c, _)| c)
+    } else {
+        None
+    };
+    let is_pos = matches!(
+        const_opt,
+        Some(Constant::Int(text, IntSuffix::Int63))
+            if OcamlInt63::from_wrapping_i64(parse_ocaml_int_lit(text)).raw() > 0
+    );
+    Ok(is_pos)
+}
+
+/// Lowers `Array.init len f` inline for `UniformFloat64` and `GuaranteedNonFloat` result arrays.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `call_expr_id` - Enclosing `Array.init` [`ExprId`].
+/// * `len_expr` - Length argument [`ExprId`].
+/// * `fn_expr` - Element generator [`ExprId`].
+/// * `res_ty` - Expected array result [`MlirType`].
+///
+/// # Returns
+/// `Ok(Some(arr))` when specialized inline, or `Ok(None)` for polymorphic `'a array`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
+fn try_lower_array_init_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    call_expr_id: ExprId,
+    len_expr: ExprId,
+    fn_expr: ExprId,
+    res_ty: MlirType,
+) -> OlangResult<Option<SsaVal>> {
+    let storage = ctx.typed.expr_array_storage_kind(call_expr_id);
+    let elem_kind = classify_generic_array_elem(ctx, call_expr_id);
+    if matches!(
+        (storage, elem_kind),
+        (
+            ArrayStorageKind::GenericValue,
+            GenericArrayElemKind::MaybeFloat
+        )
+    ) {
+        return Ok(None);
+    }
+    let known_positive = is_known_positive_int63_expr(ctx, len_expr)?;
+    let len_raw = lower_expr(ctx, fb, len_expr)?;
+    let len_v = fb
+        .hloml()
+        .coerce_to(len_raw, MlirType::Hloml(HlomlType::Int));
+    let fn_raw = lower_expr(ctx, fb, fn_expr)?;
+    let fn_cl = fb
+        .hloml()
+        .coerce_to(fn_raw, MlirType::Hloml(HlomlType::Closure));
+
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    if known_positive {
+        let (start_idx, init_arr) =
+            emit_positive_array_init_alloc(fb, storage, len_v, fn_cl, res_ty);
+        let (hdr_blk, hdr_args) = fb.create_block(&[MlirType::Hloml(HlomlType::Int)]);
+        let (body_blk, _) = fb.create_block(&[]);
+        let (done_blk, _) = fb.create_block(&[]);
+        fb.cf_br(hdr_blk, &[start_idx]);
+
+        let _ = fb.switch_to_block(hdr_blk);
+        let idx_phi = hdr_args.first().copied().unwrap_or(c0);
+        let cont_b = fb.hloml().cmp(HlomlCmpPred::Lt, idx_phi, len_v);
+        let cont_i1 = fb.hloml().bool_to_i1(cont_b);
+        fb.cf_cond_br(cont_i1, body_blk, &[], done_blk, &[]);
+
+        let _ = fb.switch_to_block(body_blk);
+        emit_array_init_body_step(fb, storage, init_arr, idx_phi, fn_cl);
+        let next_idx = fb.hloml().int_binop(HlomlIntBinOp::Add, idx_phi, c1);
+        fb.cf_br(hdr_blk, &[next_idx]);
+
+        let _ = fb.switch_to_block(done_blk);
+        return Ok(Some(init_arr));
+    }
+
+    let is_neg = fb.hloml().cmp(HlomlCmpPred::Lt, len_v, c0);
+    let neg_i1 = fb.hloml().bool_to_i1(is_neg);
+
+    let (err_blk, _) = fb.create_block(&[]);
+    let (non_neg_blk, _) = fb.create_block(&[]);
+    let (empty_blk, _) = fb.create_block(&[]);
+    let (pos_blk, _) = fb.create_block(&[]);
+    let (hdr_blk, hdr_args) = fb.create_block(&[MlirType::Hloml(HlomlType::Int), res_ty]);
+    let (body_blk, _) = fb.create_block(&[]);
+    let (join_blk, join_args) = fb.create_block(&[res_ty]);
+
+    fb.cf_cond_br(neg_i1, err_blk, &[], non_neg_blk, &[]);
+
+    let _ = fb.switch_to_block(err_blk);
+    let msg = fb.hloml().const_string("Array.init");
+    let exn = fb.hloml().make_exn("Invalid_argument", &[msg]);
+    let raised = fb.hloml().raise(exn, res_ty);
+    fb.cf_br(join_blk, &[raised]);
+
+    let _ = fb.switch_to_block(non_neg_blk);
+    let is_zero = fb.hloml().cmp(HlomlCmpPred::StructEq, len_v, c0);
+    let zero_i1 = fb.hloml().bool_to_i1(is_zero);
+    fb.cf_cond_br(zero_i1, empty_blk, &[], pos_blk, &[]);
+
+    let _ = fb.switch_to_block(empty_blk);
+    let raw_empty = fb.hloml().construct_array(&[]);
+    let empty_arr = fb.hloml().coerce_to(raw_empty, res_ty);
+    fb.cf_br(join_blk, &[empty_arr]);
+
+    let _ = fb.switch_to_block(pos_blk);
+    let (start_idx, init_arr) = emit_positive_array_init_alloc(fb, storage, len_v, fn_cl, res_ty);
+    fb.cf_br(hdr_blk, &[start_idx, init_arr]);
+
+    let _ = fb.switch_to_block(hdr_blk);
+    let idx_phi = hdr_args.first().copied().unwrap_or(c0);
+    let arr_phi = hdr_args.get(1).copied().unwrap_or(init_arr);
+    let cont_b = fb.hloml().cmp(HlomlCmpPred::Lt, idx_phi, len_v);
+    let cont_i1 = fb.hloml().bool_to_i1(cont_b);
+    fb.cf_cond_br(cont_i1, body_blk, &[], join_blk, &[arr_phi]);
+
+    let _ = fb.switch_to_block(body_blk);
+    emit_array_init_body_step(fb, storage, arr_phi, idx_phi, fn_cl);
+    let next_idx = fb.hloml().int_binop(HlomlIntBinOp::Add, idx_phi, c1);
+    fb.cf_br(hdr_blk, &[next_idx, arr_phi]);
+
+    let _ = fb.switch_to_block(join_blk);
+    Ok(Some(join_args.first().copied().unwrap_or(init_arr)))
+}
+
+/// Allocates the backing array (`len > 0`) for [`try_lower_array_init_inline`] and returns `(start_idx, arr)`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `storage` - [`ArrayStorageKind`] of the target array.
+/// * `len_v` - Positive `!hloml.int` length.
+/// * `fn_cl` - Element generator closure.
+/// * `res_ty` - Expected array result [`MlirType`].
+///
+/// # Returns
+/// Pair `(first_loop_index, allocated_array)`.
+fn emit_positive_array_init_alloc(
+    fb: &mut FunctionBuilder,
+    storage: ArrayStorageKind,
+    len_v: SsaVal,
+    fn_cl: SsaVal,
+    res_ty: MlirType,
+) -> (SsaVal, SsaVal) {
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    match storage {
+        ArrayStorageKind::UniformFloat64 => {
+            let zf = fb.hloml().const_float(0.0);
+            let fa = fb.hloml().float_array_alloc(len_v, zf);
+            (c0, fb.hloml().coerce_to(fa, res_ty))
+        }
+        ArrayStorageKind::GenericValue => {
+            let c0_val = fb.hloml().coerce_to(c0, MlirType::Hloml(HlomlType::Val));
+            let first = fb
+                .hloml()
+                .apply(fn_cl, &[c0_val], MlirType::Hloml(HlomlType::Val));
+            let len_val = fb.hloml().coerce_to(len_v, MlirType::Hloml(HlomlType::Val));
+            let arr = fb.hloml().external_call(
+                "caml_make_vect",
+                AttrFlag::Disabled,
+                &[len_val, first],
+                res_ty,
+            );
+            (c1, arr)
+        }
+    }
+}
+
+/// Emits one `arr.(idx) <- f idx` body iteration for [`try_lower_array_init_inline`].
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `storage` - [`ArrayStorageKind`] of `arr_v`.
+/// * `arr_v` - Target array [`SsaVal`].
+/// * `idx_phi` - Current `!hloml.int` index.
+/// * `fn_cl` - Element generator closure.
+fn emit_array_init_body_step(
+    fb: &mut FunctionBuilder,
+    storage: ArrayStorageKind,
+    arr_v: SsaVal,
+    idx_phi: SsaVal,
+    fn_cl: SsaVal,
+) {
+    let idx_boxed = fb
+        .hloml()
+        .coerce_to(idx_phi, MlirType::Hloml(HlomlType::Val));
+    match storage {
+        ArrayStorageKind::UniformFloat64 => {
+            let elem_f = fb
+                .hloml()
+                .apply(fn_cl, &[idx_boxed], MlirType::Hloml(HlomlType::Float));
+            let _ =
+                fb.hloml()
+                    .float_array_set(arr_v, idx_phi, elem_f, BoundsCheckMode::ExplicitUnsafe);
+        }
+        ArrayStorageKind::GenericValue => {
+            let elem_v = fb
+                .hloml()
+                .apply(fn_cl, &[idx_boxed], MlirType::Hloml(HlomlType::Val));
+            let _ = fb.hloml().mutate_field(arr_v, idx_phi, elem_v);
+        }
+    }
+}
+
+/// Lowers `Array.fold_left f init arr` inline across `UniformFloat64` and `GenericValue` arrays.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `fn_expr` - Step function [`ExprId`].
+/// * `init_expr` - Initial accumulator [`ExprId`].
+/// * `arr_expr` - Array [`ExprId`].
+/// * `res_ty` - Expected accumulator result [`MlirType`].
+///
+/// # Returns
+/// Final folded accumulator [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
+fn lower_array_fold_left_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    fn_expr: ExprId,
+    init_expr: ExprId,
+    arr_expr: ExprId,
+    res_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let storage = ctx.typed.expr_array_storage_kind(arr_expr);
+    let elem_kind = classify_generic_array_elem(ctx, arr_expr);
+    let fn_raw = lower_expr(ctx, fb, fn_expr)?;
+    let fn_cl = fb
+        .hloml()
+        .coerce_to(fn_raw, MlirType::Hloml(HlomlType::Closure));
+    let init_raw = lower_expr(ctx, fb, init_expr)?;
+    let init_v = fb.hloml().coerce_to(init_raw, res_ty);
+    let arr_v = lower_expr(ctx, fb, arr_expr)?;
+
+    let len_v = match storage {
+        ArrayStorageKind::UniformFloat64 => fb.hloml().float_array_len(arr_v),
+        ArrayStorageKind::GenericValue => fb.hloml().array_len(arr_v),
+    };
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    let (hdr_blk, hdr_args) = fb.create_block(&[MlirType::Hloml(HlomlType::Int), res_ty]);
+    let (body_blk, _) = fb.create_block(&[]);
+    let (exit_blk, exit_args) = fb.create_block(&[res_ty]);
+
+    fb.cf_br(hdr_blk, &[c0, init_v]);
+
+    let _ = fb.switch_to_block(hdr_blk);
+    let idx_phi = hdr_args.first().copied().unwrap_or(c0);
+    let acc_phi = hdr_args.get(1).copied().unwrap_or(init_v);
+    let cont_b = fb.hloml().cmp(HlomlCmpPred::Lt, idx_phi, len_v);
+    let cont_i1 = fb.hloml().bool_to_i1(cont_b);
+    fb.cf_cond_br(cont_i1, body_blk, &[], exit_blk, &[acc_phi]);
+
+    let _ = fb.switch_to_block(body_blk);
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let elem_raw = match (storage, elem_kind) {
+        (ArrayStorageKind::UniformFloat64, _) => {
+            fb.hloml()
+                .float_array_get(arr_v, idx_phi, BoundsCheckMode::ExplicitUnsafe)
+        }
+        (ArrayStorageKind::GenericValue, GenericArrayElemKind::GuaranteedNonFloat) => {
+            fb.hloml().project_field(arr_v, idx_phi, val_ty)
+        }
+        (ArrayStorageKind::GenericValue, GenericArrayElemKind::MaybeFloat) => {
+            fb.hloml().array_get(arr_v, idx_phi, val_ty)
+        }
+    };
+    let acc_boxed = fb.hloml().coerce_to(acc_phi, val_ty);
+    let elem_boxed = fb.hloml().coerce_to(elem_raw, val_ty);
+    let next_acc = fb.hloml().apply(fn_cl, &[acc_boxed, elem_boxed], res_ty);
+    let next_idx = fb.hloml().int_binop(HlomlIntBinOp::Add, idx_phi, c1);
+    fb.cf_br(hdr_blk, &[next_idx, next_acc]);
+
+    let _ = fb.switch_to_block(exit_blk);
+    Ok(exit_args.first().copied().unwrap_or(init_v))
+}
+
+/// Lowers `Queue.add x q` (`Queue.push x q`) inline using the 1-block `Cons { content; next }` representation.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `val_expr` - Enqueued element [`ExprId`].
+/// * `q_expr` - Target queue [`ExprId`].
+///
+/// # Returns
+/// `Val_unit` [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
+fn lower_queue_add_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    val_expr: ExprId,
+    q_expr: ExprId,
+) -> OlangResult<SsaVal> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let x_raw = lower_expr(ctx, fb, val_expr)?;
+    let x_v = fb.hloml().coerce_to(x_raw, val_ty);
+    let q_v = lower_expr(ctx, fb, q_expr)?;
+
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    let c2 = fb.hloml().const_int(2);
+    let nil_v = fb.hloml().coerce_to(c0, val_ty);
+    let cell_adt = fb.hloml().construct_adt(c0, &[x_v, nil_v]);
+    let cell_v = fb.hloml().coerce_to(cell_adt, val_ty);
+
+    let last_v = fb.hloml().project_field(q_v, c2, val_ty);
+    let is_empty = fb.hloml().cmp(HlomlCmpPred::PhysEq, last_v, nil_v);
+    let empty_i1 = fb.hloml().bool_to_i1(is_empty);
+
+    let (empty_blk, _) = fb.create_block(&[]);
+    let (non_empty_blk, _) = fb.create_block(&[]);
+    let (join_blk, _) = fb.create_block(&[]);
+    fb.cf_cond_br(empty_i1, empty_blk, &[], non_empty_blk, &[]);
+
+    let _ = fb.switch_to_block(empty_blk);
+    let _ = fb.hloml().mutate_field(q_v, c0, c1);
+    let _ = fb.hloml().mutate_field(q_v, c1, cell_v);
+    let _ = fb.hloml().mutate_field(q_v, c2, cell_v);
+    fb.cf_br(join_blk, &[]);
+
+    let _ = fb.switch_to_block(non_empty_blk);
+    let old_len = fb
+        .hloml()
+        .project_field(q_v, c0, MlirType::Hloml(HlomlType::Int));
+    let new_len = fb.hloml().int_binop(HlomlIntBinOp::Add, old_len, c1);
+    let _ = fb.hloml().mutate_field(q_v, c0, new_len);
+    let _ = fb.hloml().mutate_field(last_v, c1, cell_v);
+    let _ = fb.hloml().mutate_field(q_v, c2, cell_v);
+    fb.cf_br(join_blk, &[]);
+
+    let _ = fb.switch_to_block(join_blk);
+    Ok(fb.hloml().const_unit())
+}
+
+/// Lowers `List.init len f` inline via single-pass tail-modulo-cons left-to-right iteration.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `len_expr` - Length [`ExprId`].
+/// * `fn_expr` - Generator closure [`ExprId`].
+/// * `res_ty` - Expected list result [`MlirType`].
+///
+/// # Returns
+/// Constructed list [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
+fn lower_list_init_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    len_expr: ExprId,
+    fn_expr: ExprId,
+    res_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let len_raw = lower_expr(ctx, fb, len_expr)?;
+    let len_v = fb
+        .hloml()
+        .coerce_to(len_raw, MlirType::Hloml(HlomlType::Int));
+    let fn_raw = lower_expr(ctx, fb, fn_expr)?;
+    let fn_cl = fb
+        .hloml()
+        .coerce_to(fn_raw, MlirType::Hloml(HlomlType::Closure));
+
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    let nil_v = fb.hloml().coerce_to(c0, res_ty);
+    let nil_val = fb.hloml().coerce_to(c0, val_ty);
+
+    let is_neg = fb.hloml().cmp(HlomlCmpPred::Lt, len_v, c0);
+    let neg_i1 = fb.hloml().bool_to_i1(is_neg);
+    let (err_blk, _) = fb.create_block(&[]);
+    let (non_neg_blk, _) = fb.create_block(&[]);
+    let (pos_blk, _) = fb.create_block(&[]);
+    let (hdr_blk, hdr_args) = fb.create_block(&[MlirType::Hloml(HlomlType::Int), res_ty]);
+    let (body_blk, _) = fb.create_block(&[]);
+    let (join_blk, join_args) = fb.create_block(&[res_ty]);
+
+    fb.cf_cond_br(neg_i1, err_blk, &[], non_neg_blk, &[]);
+
+    let _ = fb.switch_to_block(err_blk);
+    let msg = fb.hloml().const_string("List.init");
+    let exn = fb.hloml().make_exn("Invalid_argument", &[msg]);
+    let raised = fb.hloml().raise(exn, res_ty);
+    fb.cf_br(join_blk, &[raised]);
+
+    let _ = fb.switch_to_block(non_neg_blk);
+    let is_zero = fb.hloml().cmp(HlomlCmpPred::StructEq, len_v, c0);
+    let zero_i1 = fb.hloml().bool_to_i1(is_zero);
+    fb.cf_cond_br(zero_i1, join_blk, &[nil_v], pos_blk, &[]);
+
+    let _ = fb.switch_to_block(pos_blk);
+    let c0_boxed = fb.hloml().coerce_to(c0, val_ty);
+    let first_v = fb.hloml().apply(fn_cl, &[c0_boxed], val_ty);
+    let head_adt = fb.hloml().construct_adt(c0, &[first_v, nil_val]);
+    let head_cell = fb.hloml().coerce_to(head_adt, res_ty);
+    fb.cf_br(hdr_blk, &[c1, head_cell]);
+
+    let _ = fb.switch_to_block(hdr_blk);
+    let idx_phi = hdr_args.first().copied().unwrap_or(c1);
+    let tail_phi = hdr_args.get(1).copied().unwrap_or(head_cell);
+    let cont_b = fb.hloml().cmp(HlomlCmpPred::Lt, idx_phi, len_v);
+    let cont_i1 = fb.hloml().bool_to_i1(cont_b);
+    fb.cf_cond_br(cont_i1, body_blk, &[], join_blk, &[head_cell]);
+
+    let _ = fb.switch_to_block(body_blk);
+    let idx_boxed = fb.hloml().coerce_to(idx_phi, val_ty);
+    let elem_v = fb.hloml().apply(fn_cl, &[idx_boxed], val_ty);
+    let next_adt = fb.hloml().construct_adt(c0, &[elem_v, nil_val]);
+    let next_cell = fb.hloml().coerce_to(next_adt, res_ty);
+    let _ = fb.hloml().mutate_field(tail_phi, c1, next_cell);
+    let next_idx = fb.hloml().int_binop(HlomlIntBinOp::Add, idx_phi, c1);
+    fb.cf_br(hdr_blk, &[next_idx, next_cell]);
+
+    let _ = fb.switch_to_block(join_blk);
+    Ok(join_args.first().copied().unwrap_or(nil_v))
+}
+
+/// Lowers `List.fold_left f init l` inline over standard `[]` / `hd :: tl` cons cells.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `fn_expr` - Step function [`ExprId`].
+/// * `init_expr` - Initial accumulator [`ExprId`].
+/// * `list_expr` - Input list [`ExprId`].
+/// * `res_ty` - Expected accumulator result [`MlirType`].
+///
+/// # Returns
+/// Final folded accumulator [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
+fn lower_list_fold_left_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    fn_expr: ExprId,
+    init_expr: ExprId,
+    list_expr: ExprId,
+    res_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let adt_ty = MlirType::Hloml(HlomlType::Adt);
+    let fn_raw = lower_expr(ctx, fb, fn_expr)?;
+    let fn_cl = fb
+        .hloml()
+        .coerce_to(fn_raw, MlirType::Hloml(HlomlType::Closure));
+    let init_raw = lower_expr(ctx, fb, init_expr)?;
+    let init_v = fb.hloml().coerce_to(init_raw, res_ty);
+    let list_raw = lower_expr(ctx, fb, list_expr)?;
+    let list_v = fb.hloml().coerce_to(list_raw, adt_ty);
+
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    let nil_val = fb.hloml().coerce_to(c0, val_ty);
+
+    let (hdr_blk, hdr_args) = fb.create_block(&[adt_ty, res_ty]);
+    let (body_blk, _) = fb.create_block(&[]);
+    let (exit_blk, exit_args) = fb.create_block(&[res_ty]);
+    fb.cf_br(hdr_blk, &[list_v, init_v]);
+
+    let _ = fb.switch_to_block(hdr_blk);
+    let cur_phi = hdr_args.first().copied().unwrap_or(list_v);
+    let acc_phi = hdr_args.get(1).copied().unwrap_or(init_v);
+    let cur_val = fb.hloml().coerce_to(cur_phi, val_ty);
+    let is_nil = fb.hloml().cmp(HlomlCmpPred::PhysEq, cur_val, nil_val);
+    let nil_i1 = fb.hloml().bool_to_i1(is_nil);
+    fb.cf_cond_br(nil_i1, exit_blk, &[acc_phi], body_blk, &[]);
+
+    let _ = fb.switch_to_block(body_blk);
+    let hd_v = fb.hloml().project_field(cur_phi, c0, val_ty);
+    let tl_v = fb.hloml().project_field(cur_phi, c1, adt_ty);
+    let acc_boxed = fb.hloml().coerce_to(acc_phi, val_ty);
+    let next_acc = fb.hloml().apply(fn_cl, &[acc_boxed, hd_v], res_ty);
+    fb.cf_br(hdr_blk, &[tl_v, next_acc]);
+
+    let _ = fb.switch_to_block(exit_blk);
+    Ok(exit_args.first().copied().unwrap_or(init_v))
+}
+
+/// Lowers `Float`/`Int` scalar conversions and `Queue`/`List` inline container intrinsics.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `prefix` - Qualified module prefix.
+/// * `name` - Member function name.
+/// * `args` - Call arguments.
+/// * `res_ty` - Expected result [`MlirType`].
+///
+/// # Returns
+/// `Ok(Some(SsaVal))` if lowered inline, else `Ok(None)`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression lowering failure.
+fn try_lower_scalar_and_container_intrinsic(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    prefix: &str,
+    name: &str,
+    args: &[CallArg],
+    res_ty: MlirType,
+) -> OlangResult<Option<SsaVal>> {
+    if args.iter().any(|a| !matches!(a.label, ParamLabel::Nolabel)) {
+        return Ok(None);
+    }
+    let norm_p = prefix.strip_prefix("Stdlib.").unwrap_or(prefix);
+    match (norm_p, name, args) {
+        ("Float", "of_int", [arg]) | ("Int", "to_float", [arg]) => {
+            let v = lower_expr(ctx, fb, arg.expr)?;
+            Ok(Some(fb.hloml().external_call(
+                "%floatofint",
+                AttrFlag::Disabled,
+                &[v],
+                MlirType::Hloml(HlomlType::Float),
+            )))
+        }
+        ("Int", "of_float", [arg]) | ("Float", "to_int", [arg]) => {
+            let v = lower_expr(ctx, fb, arg.expr)?;
+            Ok(Some(fb.hloml().external_call(
+                "%intoffloat",
+                AttrFlag::Disabled,
+                &[v],
+                MlirType::Hloml(HlomlType::Int),
+            )))
+        }
+        ("Queue", "create", [unit_arg]) if ctx.typed.unit_name != "Queue" => {
+            let _ = lower_expr(ctx, fb, unit_arg.expr)?;
+            let z0 = fb.hloml().const_int(0);
+            let z1 = fb.hloml().const_int(0);
+            let z2 = fb.hloml().const_int(0);
+            let rec = fb.hloml().construct_record(&[z0, z1, z2]);
+            Ok(Some(fb.hloml().coerce_to(rec, res_ty)))
+        }
+        ("Queue", "add" | "push", [val_arg, q_arg]) if ctx.typed.unit_name != "Queue" => Ok(Some(
+            lower_queue_add_inline(ctx, fb, val_arg.expr, q_arg.expr)?,
+        )),
+        ("Queue", "length", [q_arg]) if ctx.typed.unit_name != "Queue" => {
+            let q_raw = lower_expr(ctx, fb, q_arg.expr)?;
+            let q_rec = fb
+                .hloml()
+                .coerce_to(q_raw, MlirType::Hloml(HlomlType::Record));
+            let c0 = fb.hloml().const_int(0);
+            let len_v = fb
+                .hloml()
+                .project_field(q_rec, c0, MlirType::Hloml(HlomlType::Int));
+            Ok(Some(fb.hloml().coerce_to(len_v, res_ty)))
+        }
+        ("Queue", "take" | "pop", [q_arg]) if ctx.typed.unit_name != "Queue" => {
+            let Some(sym) = ctx
+                .imported_ocmx
+                .lookup("Queue", "take")
+                .map(|s| s.direct_entry_symbol.as_str().to_owned())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(lower_queue_take_inline(
+                ctx, fb, q_arg.expr, &sym, res_ty,
+            )?))
+        }
+        ("Hashtbl", "find_opt", [tbl_arg, key_arg]) if ctx.typed.unit_name != "Hashtbl" => {
+            let Some(sym) = ctx
+                .imported_ocmx
+                .lookup("Hashtbl", "find_opt")
+                .map(|s| s.direct_entry_symbol.as_str().to_owned())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(lower_hashtbl_find_opt_inline(
+                ctx,
+                fb,
+                tbl_arg.expr,
+                key_arg.expr,
+                &sym,
+                res_ty,
+            )?))
+        }
+        ("List", "init", [len_arg, fn_arg]) if ctx.typed.unit_name != "List" => Ok(Some(
+            lower_list_init_inline(ctx, fb, len_arg.expr, fn_arg.expr, res_ty)?,
+        )),
+        ("List", "fold_left", [fn_arg, init_arg, list_arg]) if ctx.typed.unit_name != "List" => {
+            Ok(Some(lower_list_fold_left_inline(
+                ctx,
+                fb,
+                fn_arg.expr,
+                init_arg.expr,
+                list_arg.expr,
+                res_ty,
+            )?))
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Lowers `Queue.take q` / `Queue.pop q` inline on non-empty queues, delegating empty-queue
+/// `Queue.Empty` exception raising to `take_sym` (`@Queue__take`).
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `q_expr` - Queue receiver [`ExprId`].
+/// * `take_sym` - Direct `.ocmx` symbol for `Queue.take`.
+/// * `res_ty` - Expected element result [`MlirType`].
+///
+/// # Returns
+/// Dequeued head element [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression lowering failure.
+fn lower_queue_take_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    q_expr: ExprId,
+    take_sym: &str,
+    res_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let int_ty = MlirType::Hloml(HlomlType::Int);
+    let q_raw = lower_expr(ctx, fb, q_expr)?;
+    let q_rec = fb
+        .hloml()
+        .coerce_to(q_raw, MlirType::Hloml(HlomlType::Record));
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    let c2 = fb.hloml().const_int(2);
+    let nil_v = fb.hloml().coerce_to(c0, val_ty);
+    let first_v = fb.hloml().project_field(q_rec, c1, val_ty);
+    let is_empty = fb.hloml().cmp(HlomlCmpPred::PhysEq, first_v, nil_v);
+    let empty_i1 = fb.hloml().bool_to_i1(is_empty);
+
+    let (empty_blk, _) = fb.create_block(&[]);
+    let (pop_blk, _) = fb.create_block(&[]);
+    let (single_blk, _) = fb.create_block(&[]);
+    let (multi_blk, _) = fb.create_block(&[]);
+    let (join_blk, join_args) = fb.create_block(&[res_ty]);
+    fb.cf_cond_br(empty_i1, empty_blk, &[], pop_blk, &[]);
+
+    let _ = fb.switch_to_block(empty_blk);
+    let q_boxed = fb.hloml().coerce_to(q_rec, val_ty);
+    let raised_v = fb.hloml().direct_call(take_sym, &[q_boxed], val_ty);
+    let raised_res = fb.hloml().coerce_to(raised_v, res_ty);
+    fb.cf_br(join_blk, &[raised_res]);
+
+    let _ = fb.switch_to_block(pop_blk);
+    let content_res = fb.hloml().project_field(first_v, c0, res_ty);
+    let next_v = fb.hloml().project_field(first_v, c1, val_ty);
+    let next_is_nil = fb.hloml().cmp(HlomlCmpPred::PhysEq, next_v, nil_v);
+    let next_nil_i1 = fb.hloml().bool_to_i1(next_is_nil);
+    fb.cf_cond_br(next_nil_i1, single_blk, &[], multi_blk, &[]);
+
+    let _ = fb.switch_to_block(single_blk);
+    let _ = fb.hloml().mutate_field(q_rec, c0, c0);
+    let _ = fb.hloml().mutate_field(q_rec, c1, nil_v);
+    let _ = fb.hloml().mutate_field(q_rec, c2, nil_v);
+    fb.cf_br(join_blk, &[content_res]);
+
+    let _ = fb.switch_to_block(multi_blk);
+    let old_len = fb.hloml().project_field(q_rec, c0, int_ty);
+    let new_len = fb.hloml().int_binop(HlomlIntBinOp::Sub, old_len, c1);
+    let _ = fb.hloml().mutate_field(q_rec, c0, new_len);
+    let _ = fb.hloml().mutate_field(q_rec, c1, next_v);
+    fb.cf_br(join_blk, &[content_res]);
+
+    let _ = fb.switch_to_block(join_blk);
+    Ok(join_args.first().copied().unwrap_or(content_res))
+}
+
+/// Lowers `Hashtbl.find_opt tbl key` with an inline empty/first-bucket probe (`caml_hash` + `=`),
+/// falling back to `find_opt_sym` (`@Hashtbl__find_opt`) only when a bucket chain has depth `>= 2`.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `tbl_expr` - Hash table [`ExprId`].
+/// * `key_expr` - Lookup key [`ExprId`].
+/// * `find_opt_sym` - Direct `.ocmx` symbol for `Hashtbl.find_opt`.
+/// * `res_ty` - Expected `'b option` [`MlirType`].
+///
+/// # Returns
+/// Optional lookup result [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on subexpression lowering failure.
+fn lower_hashtbl_find_opt_inline(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    tbl_expr: ExprId,
+    key_expr: ExprId,
+    find_opt_sym: &str,
+    res_ty: MlirType,
+) -> OlangResult<SsaVal> {
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let int_ty = MlirType::Hloml(HlomlType::Int);
+    let tbl_raw = lower_expr(ctx, fb, tbl_expr)?;
+    let key_raw = lower_expr(ctx, fb, key_expr)?;
+    let tbl_rec = fb
+        .hloml()
+        .coerce_to(tbl_raw, MlirType::Hloml(HlomlType::Record));
+
+    let c0 = fb.hloml().const_int(0);
+    let c1 = fb.hloml().const_int(1);
+    let c2 = fb.hloml().const_int(2);
+    let c10 = fb.hloml().const_int(10);
+    let c100 = fb.hloml().const_int(100);
+    let nil_v = fb.hloml().coerce_to(c0, val_ty);
+    let none_adt = fb.hloml().coerce_to(c0, MlirType::Hloml(HlomlType::Adt));
+    let none_res = fb.hloml().coerce_to(none_adt, res_ty);
+
+    let data_arr = fb
+        .hloml()
+        .project_field(tbl_rec, c1, MlirType::Hloml(HlomlType::Array));
+    let seed_int = fb.hloml().project_field(tbl_rec, c2, int_ty);
+    let nb = fb.hloml().array_len(data_arr);
+    let key_val = fb.hloml().coerce_to(key_raw, val_ty);
+    let h_int = fb.hloml().external_call(
+        "caml_hash",
+        AttrFlag::Enabled,
+        &[c10, c100, seed_int, key_val],
+        int_ty,
+    );
+    let mask = fb.hloml().int_binop(HlomlIntBinOp::Sub, nb, c1);
+    let idx = fb.hloml().int_binop(HlomlIntBinOp::And, h_int, mask);
+    let b_val = fb.hloml().project_field(data_arr, idx, val_ty);
+
+    let is_empty = fb.hloml().cmp(HlomlCmpPred::PhysEq, b_val, nil_v);
+    let empty_i1 = fb.hloml().bool_to_i1(is_empty);
+
+    let (cons_blk, _) = fb.create_block(&[]);
+    let (hit_blk, _) = fb.create_block(&[]);
+    let (miss1_blk, _) = fb.create_block(&[]);
+    let (chain_blk, _) = fb.create_block(&[]);
+    let (join_blk, join_args) = fb.create_block(&[res_ty]);
+    fb.cf_cond_br(empty_i1, join_blk, &[none_res], cons_blk, &[]);
+
+    let _ = fb.switch_to_block(cons_blk);
+    let k1 = fb.hloml().project_field(b_val, c0, key_raw.ty);
+    let d1 = fb.hloml().project_field(b_val, c1, val_ty);
+    let eq_b = fb.hloml().cmp(HlomlCmpPred::StructEq, k1, key_raw);
+    let eq_i1 = fb.hloml().bool_to_i1(eq_b);
+    fb.cf_cond_br(eq_i1, hit_blk, &[], miss1_blk, &[]);
+
+    let _ = fb.switch_to_block(hit_blk);
+    let some_adt = fb.hloml().construct_adt(c0, &[d1]);
+    let some_res = fb.hloml().coerce_to(some_adt, res_ty);
+    fb.cf_br(join_blk, &[some_res]);
+
+    let _ = fb.switch_to_block(miss1_blk);
+    let next1 = fb.hloml().project_field(b_val, c2, val_ty);
+    let next_empty = fb.hloml().cmp(HlomlCmpPred::PhysEq, next1, nil_v);
+    let next_empty_i1 = fb.hloml().bool_to_i1(next_empty);
+    fb.cf_cond_br(next_empty_i1, join_blk, &[none_res], chain_blk, &[]);
+
+    let _ = fb.switch_to_block(chain_blk);
+    let tbl_val = fb.hloml().coerce_to(tbl_rec, val_ty);
+    let slow_v = fb
+        .hloml()
+        .direct_call(find_opt_sym, &[tbl_val, key_val], val_ty);
+    let slow_res = fb.hloml().coerce_to(slow_v, res_ty);
+    fb.cf_br(join_blk, &[slow_res]);
+
+    let _ = fb.switch_to_block(join_blk);
+    Ok(join_args.first().copied().unwrap_or(none_res))
 }
 
 /// Lowers OCaml 5 `Effect`, `Domain`, `Atomic`, `Atomic.Loc`, `Lazy`, `Array`, `Float.Array`, `Iarray`, and `Oo` module intrinsics.
@@ -2394,6 +3323,11 @@ fn try_lower_qualified_intrinsic(
         try_lower_array_storage_intrinsic(ctx, fb, call_expr_id, prefix, name, args, res_ty)?
     {
         return Ok(Some(arr_val));
+    }
+    if let Some(sc_val) =
+        try_lower_scalar_and_container_intrinsic(ctx, fb, prefix, name, args, res_ty)?
+    {
+        return Ok(Some(sc_val));
     }
     let Some(kind) = classify_qualified_intrinsic(prefix, name, args.len()) else {
         return Ok(None);

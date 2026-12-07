@@ -1673,21 +1673,36 @@ fn persistent_session_and_llvm_dialect_builder_cover_all_branches() -> OlangResu
         "unit 1 verified in-memory without loading IRDL",
     )?;
 
+    verify_second_unit_session_reuse(&session)?;
+    verify_llvm_builder_error_paths(&session)?;
+    verify_llvm_builder_derived_traits()
+}
+
+/// Verifies second-unit `PersistentMlirSession` reuse and `from_existing_module` extension without IRDL loading.
+///
+/// # Arguments
+/// * `session` - Shared [`PersistentMlirSession`].
+///
+/// # Errors
+/// Returns [`OlangError`] on builder, verification, or invariant failure.
+fn verify_second_unit_session_reuse(
+    session: &olang_mlir::PersistentMlirSession,
+) -> OlangResult<()> {
+    use melior::ir::{Block, Region, RegionLike as _};
+    use olang_mlir::llvm_builder::LlvmFuncConfig;
+
     let b2 = session.new_llvm_builder()?;
     let r2 = Region::new();
     let e2 = r2.append_block(Block::new(&[]));
     b2.return_void(&e2)?;
     b2.define_func("unit2_init", &[], None, LlvmFuncConfig::default(), r2)?;
     let m2 = b2.finish_verified_module()?;
-    let m2_ext = extend_existing_llvm_module(&session, m2)?;
+    let m2_ext = extend_existing_llvm_module(session, m2)?;
     check(
         !olang_mlir::raw_mlir_module(&m2_ext).ptr.is_null()
             && session.irdl_state() == olang_mlir::IrdlLoadState::Unloaded,
         "unit 2 reused PersistentMlirSession and extended existing module without loading IRDL",
-    )?;
-
-    verify_llvm_builder_error_paths(&session)?;
-    verify_llvm_builder_derived_traits()
+    )
 }
 
 /// Exercises `from_existing_module`, `define_global_i64`, `declare_external_global`, `WeakOdr`,

@@ -676,6 +676,77 @@ fn declare_unit_wrapper_externs(
         })
 }
 
+/// Emits the cold first-time initialization block (`run_blk`) inside `@<U>__init`.
+///
+/// # Arguments
+/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `run_blk` - Cold initialization [`MlirBlock`].
+/// * `syms` - `(entry_fn, stackmap_sym)` symbol names.
+/// * `ptrs` - `(ds, cell)` runtime domain-state and `@olang_unit_mod_<U>` pointer values.
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if instruction construction fails.
+fn populate_unit_init_run_block<'c, 'b>(
+    b: &LlvmDialectBuilder<'c>,
+    run_blk: &'b MlirBlock<'c>,
+    syms: (&str, &str),
+    ptrs: (MlirValue<'c, 'b>, MlirValue<'c, 'b>),
+    gc_mode: GcRootLoweringMode,
+) -> OlangResult<()> {
+    let (entry_fn, stackmap_sym) = syms;
+    let (ds, cell) = ptrs;
+    let reg_sm = match gc_mode {
+        GcRootLoweringMode::StatepointStackmaps if stackmap_sym != "_LLVM_StackMaps" => b
+            .addressof_global(run_blk, stackmap_sym, b.ptr_type())
+            .and_then(|sm| {
+                b.call_direct(
+                    run_blk,
+                    "olang_rt_register_llvm_stackmaps",
+                    &[sm],
+                    None,
+                    LlvmTailKind::None,
+                )
+                .map(|_| ())
+            }),
+        GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::ShadowStackFallback => Ok(()),
+    };
+    reg_sm
+        .and_then(|()| {
+            b.call_direct(
+                run_blk,
+                "caml_register_global_root",
+                &[cell],
+                None,
+                LlvmTailKind::None,
+            )
+        })
+        .and_then(|_| match gc_mode {
+            GcRootLoweringMode::StatepointStackmaps => b
+                .call_direct(
+                    run_blk,
+                    entry_fn,
+                    &[ds],
+                    Some(b.gc_ptr_type()),
+                    LlvmTailKind::None,
+                )
+                .and_then(|mp_opt| b.ptrtoint(run_blk, mp_opt.unwrap_or(ds), b.i64_type())),
+            GcRootLoweringMode::ShadowStackFallback => b
+                .call_direct(
+                    run_blk,
+                    entry_fn,
+                    &[ds],
+                    Some(b.i64_type()),
+                    LlvmTailKind::None,
+                )
+                .and_then(|m_opt| b.const_i64(run_blk, 1).map(|fb| m_opt.unwrap_or(fb))),
+        })
+        .and_then(|mod_val| {
+            b.store_typed(run_blk, mod_val, cell, 0)
+                .and_then(|()| b.return_val(run_blk, mod_val))
+        })
+}
+
 /// Emits `@<U>__init(%ds: !llvm.ptr) -> i64` directly into `b`.
 ///
 /// # Arguments
@@ -696,10 +767,7 @@ fn build_unit_init_fn_in_memory(
     let entry_blk = region.append_block(MlirBlock::new(&[(b.ptr_type(), loc)]));
     let done_blk = region.append_block(MlirBlock::new(&[]));
     let run_blk = region.append_block(MlirBlock::new(&[]));
-    entry_blk
-        .argument(0)
-        .map(MlirValue::from)
-        .into_llvm_build_res()
+    extract_first_block_arg(&entry_blk)
         .and_then(|ds| {
             b.addressof_global(&entry_blk, mod_cell, b.ptr_type())
                 .and_then(|cell| {
@@ -722,64 +790,13 @@ fn build_unit_init_fn_in_memory(
                                 .and_then(|()| b.return_val(&done_blk, cur))
                         })
                         .and_then(|()| {
-                            let reg_sm = match gc_mode {
-                                GcRootLoweringMode::StatepointStackmaps
-                                    if stackmap_sym != "_LLVM_StackMaps" =>
-                                {
-                                    b.addressof_global(&run_blk, stackmap_sym, b.ptr_type())
-                                        .and_then(|sm| {
-                                            b.call_direct(
-                                                &run_blk,
-                                                "olang_rt_register_llvm_stackmaps",
-                                                &[sm],
-                                                None,
-                                                LlvmTailKind::None,
-                                            )
-                                            .map(|_| ())
-                                        })
-                                }
-                                GcRootLoweringMode::StatepointStackmaps
-                                | GcRootLoweringMode::ShadowStackFallback => Ok(()),
-                            };
-                            reg_sm
-                                .and_then(|()| {
-                                    b.call_direct(
-                                        &run_blk,
-                                        "caml_register_global_root",
-                                        &[cell],
-                                        None,
-                                        LlvmTailKind::None,
-                                    )
-                                })
-                                .and_then(|_| match gc_mode {
-                                    GcRootLoweringMode::StatepointStackmaps => b
-                                        .call_direct(
-                                            &run_blk,
-                                            entry_fn,
-                                            &[ds],
-                                            Some(b.gc_ptr_type()),
-                                            LlvmTailKind::None,
-                                        )
-                                        .and_then(|mp_opt| {
-                                            b.ptrtoint(&run_blk, mp_opt.unwrap_or(ds), b.i64_type())
-                                        }),
-                                    GcRootLoweringMode::ShadowStackFallback => b
-                                        .call_direct(
-                                            &run_blk,
-                                            entry_fn,
-                                            &[ds],
-                                            Some(b.i64_type()),
-                                            LlvmTailKind::None,
-                                        )
-                                        .and_then(|m_opt| {
-                                            b.const_i64(&run_blk, 1)
-                                                .map(|fallback| m_opt.unwrap_or(fallback))
-                                        }),
-                                })
-                                .and_then(|mod_val| {
-                                    b.store_typed(&run_blk, mod_val, cell, 0)
-                                        .and_then(|()| b.return_val(&run_blk, mod_val))
-                                })
+                            populate_unit_init_run_block(
+                                b,
+                                &run_blk,
+                                (entry_fn, stackmap_sym),
+                                (ds, cell),
+                                gc_mode,
+                            )
                         })
                 })
         })
@@ -854,12 +871,7 @@ fn build_chained_slot_loads_in_memory<'c, 'b>(
                 })
             })
         })
-        .and_then(|()| {
-            cont_blk
-                .argument(0)
-                .map(MlirValue::from)
-                .into_llvm_build_res()
-        })
+        .and_then(|()| extract_first_block_arg(cont_blk))
         .and_then(|mv0| {
             slot_path.iter().try_fold(mv0, |cur_val, &slot_idx| {
                 let idx_i64 = i64::try_from(slot_idx).unwrap_or(0);
@@ -924,10 +936,7 @@ fn build_slot_wrapper_pair_in_memory(
         let p_entry = p_reg.append_block(MlirBlock::new(&[(b.i64_type(), loc)]));
         let p_init = p_reg.append_block(MlirBlock::new(&[]));
         let p_cont = p_reg.append_block(MlirBlock::new(&[(b.i64_type(), loc)]));
-        p_entry
-            .argument(0)
-            .map(MlirValue::from)
-            .into_llvm_build_res()
+        extract_first_block_arg(&p_entry)
             .and_then(|a0| {
                 build_chained_slot_loads_in_memory(
                     b,
@@ -985,21 +994,23 @@ fn build_slot_wrapper_pair_in_memory(
     })
 }
 
-/// Extension helper mapping infallible single-argument `Block::argument(0)` extraction to [`OlangResult`].
-trait BlockArgResultExt<T> {
-    /// Converts a `Result<T, melior::Error>` into `OlangResult<T>`.
-    ///
-    /// # Errors
-    /// Returns [`olang_error::OlangError::LlvmDialectBuild`] if argument extraction fails.
-    fn into_llvm_build_res(self) -> OlangResult<T>;
-}
-
-impl<T, E: std::fmt::Display> BlockArgResultExt<T> for Result<T, E> {
-    fn into_llvm_build_res(self) -> OlangResult<T> {
-        self.map_err(|err| olang_error::OlangError::LlvmDialectBuild {
+/// Extracts argument `0` of `blk` as an [`MlirValue`], returning [`olang_error::OlangError::LlvmDialectBuild`] when absent.
+///
+/// # Arguments
+/// * `blk` - Target [`MlirBlock`].
+///
+/// # Returns
+/// First block argument [`MlirValue`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::LlvmDialectBuild`] if `blk` has zero arguments.
+pub fn extract_first_block_arg<'c, 'b>(blk: &'b MlirBlock<'c>) -> OlangResult<MlirValue<'c, 'b>> {
+    match blk.argument(0) {
+        Ok(arg) => Ok(MlirValue::from(arg)),
+        Err(err) => Err(olang_error::OlangError::LlvmDialectBuild {
             operation: String::from("Block::argument"),
             reason: err.to_string(),
-        })
+        }),
     }
 }
 

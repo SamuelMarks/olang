@@ -968,18 +968,174 @@ fn collect_direct_callees(fn_spec: &FunctionSpec) -> BTreeSet<String> {
     callees
 }
 
-/// Checks whether `fn_spec` is an acyclic, non-tail-calling, non-allocating candidate whose
+/// Collects loop header block IDs (`hdr_id >= 1`) in `fn_spec` whose loops are strictly progressing
+/// (`step >= 1`), constant-bounded (`<= 4096` iterations), call-free, and free of GC/heap ops.
+///
+/// # Arguments
+/// * `fn_spec` - Candidate `oml` [`FunctionSpec`].
+///
+/// # Returns
+/// Set of safe bounded loop header block indices whose backedge `oml.poll_safepoint`s are redundant.
+fn collect_bounded_leaf_loop_headers(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut safe_headers = BTreeSet::new();
+    if fn_spec.blocks.len() <= 1 {
+        return safe_headers;
+    }
+    let facts = collect_float_bounds_facts(fn_spec);
+    let static_closures = collect_static_closure_result_ids(fn_spec);
+
+    for (h_idx, hdr_blk) in fn_spec.blocks.iter().enumerate().skip(1) {
+        let hdr_id = u32::try_from(h_idx).unwrap_or(0);
+        let Some(OpKind::CfCondBr {
+            cond,
+            true_dest,
+            false_dest,
+            ..
+        }) = hdr_blk.ops.last()
+        else {
+            continue;
+        };
+        let cond_r = facts.root(cond.id);
+        let Some(&(pred_code, raw_lhs_id, rhs_r)) = facts.icmps.get(&cond_r) else {
+            continue;
+        };
+        if pred_code != 2 && pred_code != 3 {
+            continue;
+        }
+        let iv_id = facts
+            .param_affine
+            .get(&raw_lhs_id)
+            .filter(|&&(_, off)| off == 0)
+            .map_or(raw_lhs_id, |&(p, _)| p);
+        let Some(param_pos) = hdr_blk.args.iter().position(|a| a.id == iv_id) else {
+            continue;
+        };
+        let Some(bound_c) = facts.const_i64.get(&rhs_r).copied() else {
+            continue;
+        };
+        let Some(min_init) =
+            verify_strict_positive_loop_iv(fn_spec, &facts, hdr_id, param_pos, iv_id)
+        else {
+            continue;
+        };
+        if min_init < 0 || bound_c.saturating_sub(min_init) > 8_192 {
+            continue;
+        }
+        let Some(body_blocks) =
+            collect_guarded_loop_body_blocks(fn_spec, hdr_id, true_dest.raw(), false_dest.raw())
+        else {
+            continue;
+        };
+        let loop_is_gc_free = body_blocks
+            .iter()
+            .copied()
+            .chain(std::iter::once(hdr_id))
+            .all(|bid| {
+                fn_spec
+                    .blocks
+                    .get(usize::try_from(bid).unwrap_or(usize::MAX))
+                    .is_some_and(|blk| {
+                        blk.ops.iter().all(|op| match op {
+                            OpKind::FuncCall { .. } => false,
+                            OpKind::Generic {
+                                op_name, results, ..
+                            } => {
+                                op_name != "oml.direct_call"
+                                    && !generic_op_prevents_gc_leaf(
+                                        op_name,
+                                        results,
+                                        &static_closures,
+                                    )
+                            }
+                            OpKind::CfBr { .. }
+                            | OpKind::CfCondBr { .. }
+                            | OpKind::FuncReturn { .. } => true,
+                        })
+                    })
+            });
+        if loop_is_gc_free {
+            safe_headers.insert(hdr_id);
+        }
+    }
+    safe_headers
+}
+
+/// Verifies that `(hdr_id, param_pos)` (`iv_id`) receives constants on all forward preheader edges
+/// and strictly positive steps (`step >= 1`) on every backedge.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`].
+/// * `facts` - [`FloatBoundsFacts`].
+/// * `hdr_id` - Loop header block index.
+/// * `param_pos` - Parameter index inside `hdr_id`.
+/// * `iv_id` - Induction SSA ID.
+///
+/// # Returns
+/// `Some(min_init)` when valid and `>= 1` backedge exists.
+fn verify_strict_positive_loop_iv(
+    fn_spec: &FunctionSpec,
+    facts: &FloatBoundsFacts,
+    hdr_id: u32,
+    param_pos: usize,
+    iv_id: u32,
+) -> Option<i64> {
+    let mut min_init: Option<i64> = None;
+    let mut has_backedge = false;
+    for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
+        let src_b = u32::try_from(b_idx).unwrap_or(0);
+        let mut incoming: Vec<u32> = Vec::new();
+        match blk.ops.last() {
+            Some(OpKind::CfBr { dest, args }) if dest.raw() == hdr_id => {
+                incoming.push(facts.root(oml_op_at(args, param_pos).id));
+            }
+            Some(OpKind::CfCondBr {
+                true_dest,
+                true_args,
+                false_dest,
+                false_args,
+                ..
+            }) => {
+                if true_dest.raw() == hdr_id {
+                    incoming.push(facts.root(oml_op_at(true_args, param_pos).id));
+                }
+                if false_dest.raw() == hdr_id {
+                    incoming.push(facts.root(oml_op_at(false_args, param_pos).id));
+                }
+            }
+            _ => {}
+        }
+        for arg_r in incoming {
+            if src_b < hdr_id {
+                let init_c = *facts.const_i64.get(&arg_r)?;
+                min_init = Some(min_init.map_or(init_c, |m| m.min(init_c)));
+            } else {
+                let &(base_p, step) = facts.param_affine.get(&arg_r)?;
+                if base_p != iv_id || step <= 0 {
+                    return None;
+                }
+                has_backedge = true;
+            }
+        }
+    }
+    has_backedge.then_some(min_init?)
+}
+
+/// Checks whether `fn_spec` is a bounded, non-tail-calling, non-allocating candidate whose
 /// prologue `oml.poll_safepoint` is safe to prune iff all its direct callees are also candidates.
 ///
-/// Preserves `oml.poll_safepoint` on any function with CFG backedges or tail-position calls so
-/// unbounded tail-recursive spin loops (`wait_cell ()`) continue polling STW handshakes.
+/// Preserves `oml.poll_safepoint` on any function with unbounded CFG backedges or tail-position calls
+/// so unbounded tail-recursive or `while` spin loops (`wait_cell ()`) continue polling STW handshakes.
 ///
 /// # Arguments
 /// * `fn_spec` - [`FunctionSpec`] to inspect.
+/// * `safe_loop_headers` - Statically bounded leaf loop header IDs for `fn_spec`.
 ///
 /// # Returns
-/// `true` if `fn_spec` has no CFG backedges, no tail calls, and no heap/fiber/GC operations.
-fn is_acyclic_non_tail_safepoint_candidate(fn_spec: &FunctionSpec) -> bool {
+/// `true` if `fn_spec` has no unbounded CFG backedges, no tail calls, and no heap/fiber/GC operations.
+fn is_acyclic_non_tail_safepoint_candidate(
+    fn_spec: &FunctionSpec,
+    safe_loop_headers: &BTreeSet<u32>,
+) -> bool {
     if fn_spec.blocks.is_empty() {
         return false;
     }
@@ -989,7 +1145,7 @@ fn is_acyclic_non_tail_safepoint_candidate(fn_spec: &FunctionSpec) -> bool {
         for (op_idx, op) in blk.ops.iter().enumerate() {
             match op {
                 OpKind::CfBr { dest, .. } => {
-                    if dest.raw() <= cur_b {
+                    if dest.raw() <= cur_b && !safe_loop_headers.contains(&dest.raw()) {
                         return false;
                     }
                 }
@@ -998,7 +1154,11 @@ fn is_acyclic_non_tail_safepoint_candidate(fn_spec: &FunctionSpec) -> bool {
                     false_dest,
                     ..
                 } => {
-                    if true_dest.raw() <= cur_b || false_dest.raw() <= cur_b {
+                    let bad_t =
+                        true_dest.raw() <= cur_b && !safe_loop_headers.contains(&true_dest.raw());
+                    let bad_f =
+                        false_dest.raw() <= cur_b && !safe_loop_headers.contains(&false_dest.raw());
+                    if bad_t || bad_f {
                         return false;
                     }
                 }
@@ -1101,8 +1261,101 @@ pub fn compute_gc_leaf_set(module_spec: &MlirModuleSpec) -> BTreeSet<String> {
         .collect()
 }
 
-/// Runs `oml-prune-leaf-safepoints`: removes `oml.poll_safepoint` operations in bounded
-/// (acyclic), non-tail-calling, non-allocating intra-module leaf and structural-recursion SCCs.
+/// Checks whether `fn_spec` is an acyclic, non-tail-calling DAG in which every path from entry
+/// block `0` executes an `oml.alloc_small`, `oml.alloc_shr`, or `oml.float_array_alloc` safepoint.
+///
+/// # Arguments
+/// * `fn_spec` - Candidate `oml` [`FunctionSpec`].
+///
+/// # Returns
+/// `true` if `fn_spec`'s prologue `oml.poll_safepoint` is redundant across all paths.
+fn every_acyclic_path_hits_alloc_safepoint(fn_spec: &FunctionSpec) -> bool {
+    if fn_spec.blocks.is_empty() {
+        return false;
+    }
+    for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
+        let cur_b = u32::try_from(b_idx).unwrap_or(0);
+        for (op_idx, op) in blk.ops.iter().enumerate() {
+            match op {
+                OpKind::CfBr { dest, .. } if dest.raw() <= cur_b => return false,
+                OpKind::CfCondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                } if true_dest.raw() <= cur_b || false_dest.raw() <= cur_b => return false,
+                OpKind::FuncCall { results, .. } => {
+                    let res_id = oml_op_at(results, 0).id;
+                    if matches!(
+                        blk.ops.get(op_idx.saturating_add(1)),
+                        Some(OpKind::FuncReturn { operands })
+                            if operands.first().map(|r| r.id) == Some(res_id)
+                    ) {
+                        return false;
+                    }
+                }
+                OpKind::Generic {
+                    op_name, results, ..
+                } if op_name == "oml.direct_call" => {
+                    let res_id = oml_op_at(results, 0).id;
+                    if matches!(
+                        blk.ops.get(op_idx.saturating_add(1)),
+                        Some(OpKind::FuncReturn { operands })
+                            if operands.first().map(|r| r.id) == Some(res_id)
+                    ) {
+                        return false;
+                    }
+                }
+                OpKind::CfBr { .. }
+                | OpKind::CfCondBr { .. }
+                | OpKind::Generic { .. }
+                | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    let mut covered: BTreeMap<usize, bool> = BTreeMap::new();
+    for (b_idx, blk) in fn_spec.blocks.iter().enumerate().rev() {
+        let has_alloc = blk.ops.iter().any(|op| {
+            matches!(
+                op,
+                OpKind::Generic { op_name, .. }
+                    if matches!(
+                        op_name.as_str(),
+                        "oml.alloc_small" | "oml.alloc_shr" | "oml.float_array_alloc"
+                    )
+            )
+        });
+        let succ_covered = match blk.ops.last() {
+            Some(OpKind::CfBr { dest, .. }) => covered
+                .get(&usize::try_from(dest.raw()).unwrap_or(usize::MAX))
+                .copied()
+                .unwrap_or(false),
+            Some(OpKind::CfCondBr {
+                true_dest,
+                false_dest,
+                ..
+            }) => {
+                let tc = covered
+                    .get(&usize::try_from(true_dest.raw()).unwrap_or(usize::MAX))
+                    .copied()
+                    .unwrap_or(false);
+                let fc = covered
+                    .get(&usize::try_from(false_dest.raw()).unwrap_or(usize::MAX))
+                    .copied()
+                    .unwrap_or(false);
+                tc && fc
+            }
+            _ => false,
+        };
+        covered.insert(b_idx, has_alloc || succ_covered);
+    }
+    covered.get(&0).copied().unwrap_or(false)
+}
+
+/// Runs `oml-prune-leaf-safepoints` to eliminate redundant `oml.poll_safepoint` operations.
+///
+/// Prunes safepoints in bounded (acyclic), non-tail-calling, non-allocating intra-module leaf
+/// and structural-recursion SCCs as well as acyclic functions whose forward paths all execute
+/// an allocation safepoint.
 ///
 /// # Arguments
 /// * `module` - Input `oml` [`MlirModuleSpec`].
@@ -1113,10 +1366,15 @@ pub fn compute_gc_leaf_set(module_spec: &MlirModuleSpec) -> BTreeSet<String> {
 pub fn prune_leaf_safepoints(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut prunable = BTreeSet::new();
     let mut call_graph: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut safe_headers_map: BTreeMap<String, BTreeSet<u32>> = BTreeMap::new();
     for f in &module.functions {
-        if is_acyclic_non_tail_safepoint_candidate(f) {
+        let safe_hdrs = collect_bounded_leaf_loop_headers(f);
+        if is_acyclic_non_tail_safepoint_candidate(f, &safe_hdrs) {
             prunable.insert(f.sym_name.clone());
             call_graph.insert(f.sym_name.clone(), collect_direct_callees(f));
+        }
+        if !safe_hdrs.is_empty() {
+            safe_headers_map.insert(f.sym_name.clone(), safe_hdrs);
         }
     }
     let mut changed = true;
@@ -1138,8 +1396,31 @@ pub fn prune_leaf_safepoints(module: &MlirModuleSpec) -> MlirModuleSpec {
 
     let mut out = module.clone();
     for f in &mut out.functions {
-        if prunable.contains(&f.sym_name) {
-            for blk in &mut f.blocks {
+        let prune_whole_fn =
+            prunable.contains(&f.sym_name) || every_acyclic_path_hits_alloc_safepoint(f);
+        let safe_hdrs = safe_headers_map.get(&f.sym_name);
+        for (b_idx, blk) in f.blocks.iter_mut().enumerate() {
+            let cur_b = u32::try_from(b_idx).unwrap_or(0);
+            let is_bounded_backedge_blk = safe_hdrs.is_some_and(|hdrs| match blk.ops.last() {
+                Some(OpKind::CfBr { dest, .. }) => {
+                    dest.raw() <= cur_b && hdrs.contains(&dest.raw())
+                }
+                _ => false,
+            });
+            let blk_has_alloc_or_gc_call = blk.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    OpKind::Generic { op_name, .. }
+                        if matches!(
+                            op_name.as_str(),
+                            "oml.alloc_small"
+                                | "oml.alloc_shr"
+                                | "oml.float_array_alloc"
+                                | "oml.c_call_gc"
+                        )
+                )
+            });
+            if prune_whole_fn || blk_has_alloc_or_gc_call || is_bounded_backedge_blk {
                 blk.ops.retain(|op| {
                     !matches!(
                         op,

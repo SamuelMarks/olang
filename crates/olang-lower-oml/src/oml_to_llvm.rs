@@ -40,6 +40,12 @@ pub const DOMAIN_YOUNG_PTR_WORD: i64 = 0;
 /// Word offset `1` (`8` bytes) of `young_limit` inside `#[repr(C)] CamlDomainState`.
 pub const DOMAIN_YOUNG_LIMIT_WORD: i64 = 1;
 
+/// Word offset `2` (`16` bytes) of `young_start` inside `#[repr(C)] CamlDomainState`.
+pub const DOMAIN_YOUNG_START_WORD: i64 = 2;
+
+/// Word offset `3` (`24` bytes) of `young_end` inside `#[repr(C)] CamlDomainState`.
+pub const DOMAIN_YOUNG_END_WORD: i64 = 3;
+
 /// Word offset `6` (`48` bytes) of `exn_handler` inside `#[repr(C)] CamlDomainState`.
 pub const DOMAIN_EXN_HANDLER_WORD: i64 = 6;
 
@@ -1199,11 +1205,15 @@ fn check_tail_position(
 
 /// Formats the ` musttail` / ` tail` prefix modifier for an `llvm.call` instruction.
 ///
-/// Selects `musttail` when `is_tail == AttrFlag::Enabled` and caller/callee parameter & return types
-/// match identically (guaranteeing `O(1)` stack mutual tail recursion), or `tail` otherwise.
+/// Selects `musttail` when `is_tail == AttrFlag::Enabled`, caller/callee parameter & return types
+/// match identically, and LLVM's `musttail` invariants hold (always under `ShadowStackFallback`,
+/// or for `GcLeaf`-to-`GcLeaf` calls without local stack `alloca`s under `StatepointStackmaps`
+/// where neither caller nor callee is rewritten into a varargs `@llvm.experimental.gc.statepoint`),
+/// falling back to `tail` otherwise.
 ///
 /// # Arguments
 /// * `st` - Enclosing [`FnEmitState`].
+/// * `callee_leaf` - Callee [`GcLeafStatus`].
 /// * `arg_tys` - Call argument LLVM type strings.
 /// * `ret_ty` - Call return LLVM type string (`None` for void).
 /// * `is_tail` - Whether the call is in tail position.
@@ -1212,6 +1222,7 @@ fn check_tail_position(
 /// Tail-call modifier string (`" musttail"`, `" tail"`, or `""` for non-tail calls).
 fn format_tail_attr(
     st: &FnEmitState,
+    callee_leaf: GcLeafStatus,
     arg_tys: &[&str],
     ret_ty: Option<&str>,
     is_tail: AttrFlag,
@@ -1219,7 +1230,15 @@ fn format_tail_attr(
     if is_tail == AttrFlag::Disabled {
         return "";
     }
-    if st.fn_param_tys.as_slice() == arg_tys && st.fn_ret_ty == ret_ty {
+    let can_musttail = match st.gc_mode {
+        GcRootLoweringMode::ShadowStackFallback => true,
+        GcRootLoweringMode::StatepointStackmaps => {
+            callee_leaf == GcLeafStatus::GcLeaf
+                && st.gc_leaf_fns.contains(&st.fn_sym)
+                && st.stack_block_ptrs.is_empty()
+        }
+    };
+    if can_musttail && st.fn_param_tys.as_slice() == arg_tys && st.fn_ret_ty == ret_ty {
         " musttail"
     } else {
         " tail"
@@ -1820,7 +1839,9 @@ fn emit_heap_and_barrier_llvm_op(
             let i_s = oml_op_at(operands, 1);
             let v_s = oml_op_at(operands, 2);
             let (fptr, ptr_ty) = emit_field_gep(st, b_s, i_s);
-            let vt = if ptr_ty == "!llvm.ptr" && st.stack_block_ptrs.contains_key(&b_s.id) {
+            let vt = if plan.immediates.contains(&v_s.id)
+                || (ptr_ty == "!llvm.ptr" && st.stack_block_ptrs.contains_key(&b_s.id))
+            {
                 st.preferred_ssa_ty(v_s, plan)
             } else {
                 st.val_ty()
@@ -1830,24 +1851,173 @@ fn emit_heap_and_barrier_llvm_op(
                 .push(format!("    llvm.store {vv}, {fptr} : {vt}, {ptr_ty}"));
         }
         "oml.caml_modify" => {
-            let b_s = oml_op_at(operands, 1);
-            let i_s = oml_op_at(operands, 2);
-            let v_s = oml_op_at(operands, 3);
-            let (fptr, ptr_ty) = emit_field_gep(st, b_s, i_s);
-            let vt = st.val_ty();
-            mctx.require_rt_fn("caml_modify", &[ptr_ty, vt], None);
-            let vv = st.use_as_val_ty(v_s);
-            st.pre_safepoint(mctx, plan, site_key);
-            st.lines.push(format!(
-                "    llvm.call @caml_modify({fptr}, {vv}) : ({ptr_ty}, {vt}) -> ()"
-            ));
-            st.post_safepoint(plan, site_key);
+            emit_caml_modify_llvm(mctx, st, plan, site_key, operands);
         }
         "oml.poll_safepoint" => {
             emit_poll_safepoint_llvm(mctx, st, plan, site_key, operands);
         }
         _ => emit_runtime_and_atomic_llvm_op(mctx, st, plan, site_key, block_ops, op),
     }
+}
+
+/// Expands `oml.caml_modify(%ds, %blk, %idx, %val)` into an inline immediate/nursery fast-path store
+/// with a cold `@caml_modify` slow-path block when major-heap SATB or remembered-set tracking may apply.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `operands` - `[domain, blk, idx, val]`.
+fn emit_caml_modify_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    site_key: (usize, usize),
+    operands: &[SsaVal],
+) {
+    let ds_s = oml_op_at(operands, 0);
+    let b_s = oml_op_at(operands, 1);
+    let i_s = oml_op_at(operands, 2);
+    let v_s = oml_op_at(operands, 3);
+    let (fptr, ptr_ty) = emit_field_gep(st, b_s, i_s);
+    let vt = st.val_ty();
+    mctx.require_rt_fn("caml_modify", &[ptr_ty, vt], None);
+    let ds_v = st.use_val(ds_s);
+    let vv = st.use_as_val_ty(v_s);
+    let old_v = st.fresh_val();
+    st.lines
+        .push(format!("    {old_v} = llvm.load {fptr} : {ptr_ty} -> {vt}"));
+    let old_i = st.coerce_ssa(old_v, vt, "i64");
+    let new_i = st.coerce_ssa(vv.clone(), vt, "i64");
+    let both_odd = st.fresh_val();
+    let both_imm = st.fresh_val();
+    let fast_b = st.fresh_block();
+    let young_b = st.fresh_block();
+    let slow_b = st.fresh_block();
+    let cont_b = st.fresh_block();
+
+    st.lines
+        .push(format!("    {both_odd} = llvm.and {old_i}, {new_i} : i64"));
+    st.lines.push(format!(
+        "    {both_imm} = llvm.trunc {both_odd} : i64 to i1"
+    ));
+    st.lines.push(format!(
+        "    llvm.cond_br {both_imm} weights([2000, 1]), {fast_b}, {young_b}"
+    ));
+
+    st.lines.push(format!("  {young_b}:"));
+    let all_y = emit_caml_modify_nursery_check_llvm(st, &ds_v, (&fptr, ptr_ty), (&old_i, &new_i));
+    st.lines.push(format!(
+        "    llvm.cond_br {all_y} weights([2000, 1]), {fast_b}, {slow_b}"
+    ));
+
+    st.lines.push(format!("  {fast_b}:"));
+    st.lines
+        .push(format!("    llvm.store {vv}, {fptr} : {vt}, {ptr_ty}"));
+    st.lines.push(format!("    llvm.br {cont_b}"));
+
+    st.lines.push(format!("  {slow_b}:"));
+    st.pre_safepoint(mctx, plan, site_key);
+    st.lines.push(format!(
+        "    llvm.call @caml_modify({fptr}, {vv}) : ({ptr_ty}, {vt}) -> ()"
+    ));
+    st.lines.push(format!("    llvm.br {cont_b}"));
+
+    st.lines.push(format!("  {cont_b}:"));
+    st.post_safepoint(plan, site_key);
+}
+
+/// Emits `[young_start, young_end)` residency checks for `(fptr, old_i, new_i)` inside `young_b`.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `ds_v` - `!llvm.ptr` domain state SSA name.
+/// * `slot` - `(fptr, ptr_ty)` field address SSA name and type.
+/// * `words` - `(old_i, new_i)` `i64` field contents before and after mutation.
+///
+/// # Returns
+/// `i1` SSA name that is `true` when `fptr` lies in the nursery and both values are immediate or young.
+fn emit_caml_modify_nursery_check_llvm(
+    st: &mut FnEmitState,
+    ds_v: &str,
+    slot: (&str, &str),
+    words: (&str, &str),
+) -> String {
+    let (fptr, ptr_ty) = slot;
+    let (old_i, new_i) = words;
+    let fptr_i = st.fresh_val();
+    let start_idx = st.fresh_val();
+    let start_gep = st.fresh_val();
+    let ystart = st.fresh_val();
+    let end_idx = st.fresh_val();
+    let end_gep = st.fresh_val();
+    let yend = st.fresh_val();
+    let ysz = st.fresh_val();
+    let dst_off = st.fresh_val();
+    let dst_y = st.fresh_val();
+    let old_odd = st.fresh_val();
+    let old_off = st.fresh_val();
+    let old_y = st.fresh_val();
+    let old_ok = st.fresh_val();
+    let new_odd = st.fresh_val();
+    let new_off = st.fresh_val();
+    let new_y = st.fresh_val();
+    let new_ok = st.fresh_val();
+    let pair_ok = st.fresh_val();
+    let all_y = st.fresh_val();
+
+    st.lines.push(format!(
+        "    {fptr_i} = llvm.ptrtoint {fptr} : {ptr_ty} to i64"
+    ));
+    st.lines.push(format!(
+        "    {start_idx} = llvm.mlir.constant({DOMAIN_YOUNG_START_WORD} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {start_gep} = llvm.getelementptr {ds_v}[{start_idx}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {ystart} = llvm.load {start_gep} : !llvm.ptr -> i64"
+    ));
+    st.lines.push(format!(
+        "    {end_idx} = llvm.mlir.constant({DOMAIN_YOUNG_END_WORD} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {end_gep} = llvm.getelementptr {ds_v}[{end_idx}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {yend} = llvm.load {end_gep} : !llvm.ptr -> i64"
+    ));
+    st.lines
+        .push(format!("    {ysz} = llvm.sub {yend}, {ystart} : i64"));
+    st.lines
+        .push(format!("    {dst_off} = llvm.sub {fptr_i}, {ystart} : i64"));
+    st.lines.push(format!(
+        "    {dst_y} = llvm.icmp \"ult\" {dst_off}, {ysz} : i64"
+    ));
+    st.lines
+        .push(format!("    {old_odd} = llvm.trunc {old_i} : i64 to i1"));
+    st.lines
+        .push(format!("    {old_off} = llvm.sub {old_i}, {ystart} : i64"));
+    st.lines.push(format!(
+        "    {old_y} = llvm.icmp \"ult\" {old_off}, {ysz} : i64"
+    ));
+    st.lines
+        .push(format!("    {old_ok} = llvm.or {old_odd}, {old_y} : i1"));
+    st.lines
+        .push(format!("    {new_odd} = llvm.trunc {new_i} : i64 to i1"));
+    st.lines
+        .push(format!("    {new_off} = llvm.sub {new_i}, {ystart} : i64"));
+    st.lines.push(format!(
+        "    {new_y} = llvm.icmp \"ult\" {new_off}, {ysz} : i64"
+    ));
+    st.lines
+        .push(format!("    {new_ok} = llvm.or {new_odd}, {new_y} : i1"));
+    st.lines
+        .push(format!("    {pair_ok} = llvm.and {old_ok}, {new_ok} : i1"));
+    st.lines
+        .push(format!("    {all_y} = llvm.and {dst_y}, {pair_ok} : i1"));
+    all_y
 }
 
 /// Expands `oml.poll_safepoint(%ds)` into inline `young_ptr >= young_limit` check + cold `@olang_rt_call_gc`.
@@ -2196,27 +2366,18 @@ fn emit_runtime_and_atomic_llvm_op(
             let res = oml_op_at(results, 0);
             let off_i64 = st.use_as_i64(off_s);
             let vt = st.val_ty();
-            let out = if vt == "!llvm.ptr<1>" {
-                let base_v = st.use_as_val_ty(base_s);
-                let gep = st.fresh_val();
-                st.lines.push(format!(
-                    "    {gep} = llvm.getelementptr {base_v}[{off_i64}] : (!llvm.ptr<1>, i64) -> !llvm.ptr<1>, i64"
-                ));
-                gep
-            } else {
-                let base_i64 = st.use_as_i64(base_s);
-                let c3 = st.fresh_val();
-                let byte_off = st.fresh_val();
-                let addr_i64 = st.fresh_val();
-                st.lines
-                    .push(format!("    {c3} = llvm.mlir.constant(3 : i64) : i64"));
-                st.lines
-                    .push(format!("    {byte_off} = llvm.shl {off_i64}, {c3} : i64"));
-                st.lines.push(format!(
-                    "    {addr_i64} = llvm.add {base_i64}, {byte_off} : i64"
-                ));
-                st.coerce_ssa(addr_i64, "i64", vt)
-            };
+            let base_i64 = st.use_as_i64(base_s);
+            let c3 = st.fresh_val();
+            let byte_off = st.fresh_val();
+            let addr_i64 = st.fresh_val();
+            st.lines
+                .push(format!("    {c3} = llvm.mlir.constant(3 : i64) : i64"));
+            st.lines
+                .push(format!("    {byte_off} = llvm.shl {off_i64}, {c3} : i64"));
+            st.lines.push(format!(
+                "    {addr_i64} = llvm.add {base_i64}, {byte_off} : i64"
+            ));
+            let out = st.coerce_ssa(addr_i64, "i64", vt);
             st.define_typed(res.id, out, vt, plan);
         }
         "oml.apply_closure" => {
@@ -2454,15 +2615,25 @@ fn emit_direct_call_llvm(
         .collect();
     let ret_ty = lower_oml_type_to_llvm_str_with_mode(res.ty, st.gc_mode);
     let is_tail = check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
-    let tail_s = format_tail_attr(st, &arg_tys, Some(ret_ty), is_tail);
-    if callee == st.fn_sym && tail_s == " musttail" && try_emit_self_tail_loop_br(st, operands) {
+    let sig_matches = st.fn_param_tys.as_slice() == arg_tys && st.fn_ret_ty == Some(ret_ty);
+    if callee == st.fn_sym
+        && is_tail == AttrFlag::Enabled
+        && sig_matches
+        && try_emit_self_tail_loop_br(st, operands)
+    {
         return;
     }
+    let callee_is_leaf = st.gc_leaf_fns.contains(&callee);
+    let callee_leaf = if callee_is_leaf {
+        GcLeafStatus::GcLeaf
+    } else {
+        GcLeafStatus::MayTriggerGc
+    };
+    let tail_s = format_tail_attr(st, callee_leaf, &arg_tys, Some(ret_ty), is_tail);
     let mut arg_names = Vec::with_capacity(operands.len());
     for (&op_s, &aty) in operands.iter().zip(arg_tys.iter()) {
         arg_names.push(st.use_as_ty(op_s, aty));
     }
-    let callee_is_leaf = st.gc_leaf_fns.contains(&callee);
     if callee_is_leaf {
         mctx.require_leaf_rt_fn(&callee, &arg_tys, Some(ret_ty));
     } else {
@@ -2608,7 +2779,12 @@ fn emit_alloc_closure_llvm(
     st.lines
         .push(format!("    llvm.store {ar_imm}, {p1} : i64, {ptr_ty}"));
     for (e_idx, &env_s) in env_ops.iter().enumerate() {
-        let ev = st.use_as_val_ty(env_s);
+        let env_ty = if plan.immediates.contains(&env_s.id) {
+            "i64"
+        } else {
+            vt
+        };
+        let ev = st.use_as_ty(env_s, env_ty);
         let slot = i64::try_from(e_idx).unwrap_or(0).saturating_add(2);
         let sc = st.fresh_val();
         let sp = st.fresh_val();
@@ -2618,7 +2794,7 @@ fn emit_alloc_closure_llvm(
             "    {sp} = llvm.getelementptr {bptr}[{sc}] : ({ptr_ty}, i64) -> {ptr_ty}, i64"
         ));
         st.lines
-            .push(format!("    llvm.store {ev}, {sp} : {vt}, {ptr_ty}"));
+            .push(format!("    llvm.store {ev}, {sp} : {env_ty}, {ptr_ty}"));
     }
     st.define_typed(res.id, cl_blk, vt, plan);
 }
@@ -2728,7 +2904,11 @@ fn emit_apply_hdr_check_block(
     (cl_ptr, h_raw, code_w, ptr_ty)
 }
 
-/// Emits `0..=2`-capture inline indirect call arms (`wosize == 2..=4`) for [`emit_inline_apply_fast_path`].
+/// Maximum captured environment word count (`0..=4`, `wosize == 2..=6`) dispatched inline
+/// before falling back to `@olang_rt_apply1..4`.
+const MAX_INLINE_APPLY_CAPTURES: usize = 4;
+
+/// Emits `0..=4`-capture inline indirect call arms (`wosize == 2..=6`) for [`emit_inline_apply_fast_path`].
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
@@ -2758,9 +2938,9 @@ fn emit_inline_apply_capture_arms(
         "    {code_fn} = llvm.inttoptr {code_w} : i64 to !llvm.ptr"
     ));
 
-    for cap_k in 0_usize..=2_usize {
+    for cap_k in 0_usize..=MAX_INLINE_APPLY_CAPTURES {
         let hit_lbl = st.fresh_block();
-        let miss_lbl = if cap_k < 2 {
+        let miss_lbl = if cap_k < MAX_INLINE_APPLY_CAPTURES {
             st.fresh_block()
         } else {
             slow_lbl.to_owned()
@@ -2798,7 +2978,13 @@ fn emit_inline_apply_capture_arms(
         let mut param_tys = Vec::with_capacity(all_call_args.len());
         param_tys.push("!llvm.ptr");
         param_tys.resize(all_call_args.len(), vt);
-        let arm_tail = format_tail_attr(st, &param_tys, Some(vt), is_tail);
+        let arm_tail = format_tail_attr(
+            st,
+            GcLeafStatus::MayTriggerGc,
+            &param_tys,
+            Some(vt),
+            is_tail,
+        );
         let fast_out = st.fresh_val();
         st.lines.push(format!(
             "    {fast_out} = llvm.call{arm_tail} {code_fn}({}) : !llvm.ptr, ({}) -> {vt}",
@@ -2812,13 +2998,13 @@ fn emit_inline_apply_capture_arms(
                 .push(format!("    llvm.br {done_lbl}({fast_out} : {vt})"));
         }
 
-        if cap_k < 2 {
+        if cap_k < MAX_INLINE_APPLY_CAPTURES {
             st.lines.push(format!("  {miss_lbl}:"));
         }
     }
 }
 
-/// Emits the inline `0..=2`-capture exact-arity (`1..=4`) closure fast path falling back to `@olang_rt_apply1..4`.
+/// Emits the inline `0..=4`-capture exact-arity (`1..=4`) closure fast path falling back to `@olang_rt_apply1..4`.
 ///
 /// # Arguments
 /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -2901,7 +3087,7 @@ fn emit_inline_apply_fast_path(
     );
 
     st.lines.push(format!("  {slow_lbl}:"));
-    let slow_tail = format_tail_attr(st, &sig, Some(vt), is_tail);
+    let slow_tail = format_tail_attr(st, GcLeafStatus::MayTriggerGc, &sig, Some(vt), is_tail);
     let slow_out = st.fresh_val();
     let args_str = arg_vals.join(", ");
     let sig_str = sig.join(", ");
@@ -3527,7 +3713,8 @@ fn emit_scalar_llvm_passthrough(
     let src = oml_op_at(operands, 0);
     let res = oml_op_at(results, 0);
     match op_name {
-        "llvm.bitcast" | "llvm.trunc" | "llvm.sext" => {
+        "llvm.bitcast" | "llvm.trunc" | "llvm.sext" | "llvm.zext" | "llvm.sitofp"
+        | "llvm.fptosi" => {
             let sty = lower_oml_type_to_llvm_str_with_mode(
                 src.ty,
                 GcRootLoweringMode::ShadowStackFallback,
@@ -4116,7 +4303,7 @@ const fn format_llvm_func_gc_attr(
     let _ = has_any_safepoint;
     match (gc_mode, status) {
         (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => {
-            r#" attributes {garbageCollector = "statepoint-example", passthrough = ["gc-leaf-function"]}"#
+            r#" attributes {passthrough = ["gc-leaf-function"]}"#
         }
         (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => {
             r#" attributes {garbageCollector = "statepoint-example"}"#
@@ -4311,15 +4498,25 @@ fn emit_func_call_block_op(
     let call_res = results.first().copied();
     let call_ret_ty = call_res.map(|r| lower_oml_type_to_llvm_str_with_mode(r.ty, st.gc_mode));
     let is_tail = check_tail_position(block_ops, site_key.1, call_res, st.active_trap_depth);
-    let tail_s = format_tail_attr(st, &arg_tys, call_ret_ty, is_tail);
-    if callee == st.fn_sym && tail_s == " musttail" && try_emit_self_tail_loop_br(st, args) {
+    let sig_matches = st.fn_param_tys.as_slice() == arg_tys && st.fn_ret_ty == call_ret_ty;
+    if callee == st.fn_sym
+        && is_tail == AttrFlag::Enabled
+        && sig_matches
+        && try_emit_self_tail_loop_br(st, args)
+    {
         return;
     }
+    let callee_is_leaf = st.gc_leaf_fns.contains(callee);
+    let callee_leaf = if callee_is_leaf {
+        GcLeafStatus::GcLeaf
+    } else {
+        GcLeafStatus::MayTriggerGc
+    };
+    let tail_s = format_tail_attr(st, callee_leaf, &arg_tys, call_ret_ty, is_tail);
     let mut arg_names = Vec::with_capacity(args.len());
     for (&a, &aty) in args.iter().zip(arg_tys.iter()) {
         arg_names.push(st.use_as_ty(a, aty));
     }
-    let callee_is_leaf = st.gc_leaf_fns.contains(callee);
     if callee_is_leaf {
         mctx.require_leaf_rt_fn(callee, &arg_tys, call_ret_ty);
     } else {

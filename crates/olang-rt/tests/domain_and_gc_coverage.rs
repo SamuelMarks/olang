@@ -2231,6 +2231,12 @@ fn compact_frametable_fiber_roots_and_unrolled_slab_fast_alloc() -> OlangResult<
     )?;
 
     let mut heap = MajorHeap::new(SimulatedMemoryPort::new());
+    heap.memory_port().inject_fail_after(0);
+    ensure(
+        heap.alloc_shr(Wosize::new(1)?, BlockTag::Structured(0), 1, None)
+            .is_err(),
+        "MajorHeap::allocate_fresh_slab OOM propagated",
+    )?;
     let mut cache = DomainMajorSlabCache::new();
     for words in [1_u64, 2, 3, 4] {
         let ws = Wosize::new(words)?;
@@ -2240,6 +2246,10 @@ fn compact_frametable_fiber_roots_and_unrolled_slab_fast_alloc() -> OlangResult<
         let fast = unsafe { cache.try_alloc_local_fast(ws, BlockTag::Structured(0), 1)? };
         ensure(fast.is_some(), "unrolled try_alloc_local_fast hit")?;
     }
+    ensure(
+        !heap.has_block_raw(u64::MAX - 1),
+        "SimulatedMemoryPort lookup_slab_slot above max_slab_end",
+    )?;
     heap.release_domain_slabs(&mut cache);
     Ok(())
 }

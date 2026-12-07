@@ -805,5 +805,35 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     let fwd = call_prim("caml_lazy_make_forward", &[i1]);
     let _ = call_prim("caml_lazy_is_val", &[fwd]);
     let _ = call_prim("caml_record_backtrace", &[i1]);
+
+    let fmt_d = mk_str("%d");
+    let i42 = RuntimeValue::from_i64_wrapping(42).raw().cast_signed();
+    let i2 = RuntimeValue::from_i64_wrapping(2).raw().cast_signed();
+    let i10 = RuntimeValue::from_i64_wrapping(10).raw().cast_signed();
+    // SAFETY: Exercising direct I/O C entrypoints with valid tagged integers and live `String_tag` blocks.
+    unsafe {
+        let ds = ptr::null_mut();
+        let s42 = olang_rt::ffi::program_entry::olang_rt_io_format_int(ds, fmt_d, i42);
+        let slen = olang_rt::ffi::program_entry::olang_rt_io_string_len(ds, s42);
+        let ch = olang_rt::ffi::program_entry::olang_rt_io_open_desc_out(ds, i2);
+        let u1 = olang_rt::ffi::program_entry::olang_rt_io_output(ds, ch, s42, i0, slen);
+        let u2 = olang_rt::ffi::program_entry::olang_rt_io_output_char(ds, ch, i10);
+        let u3 = olang_rt::ffi::program_entry::olang_rt_io_flush(ds, ch);
+        let mv = olang_rt::ffi::program_entry::olang_rt_make_vect(ds, i2, i42);
+        let h0 = olang_rt::ffi::program_entry::olang_rt_hashtbl_ctl(ds, i0);
+        let h1 = olang_rt::ffi::program_entry::olang_rt_hashtbl_ctl(ds, i1);
+        let h2 = olang_rt::ffi::program_entry::olang_rt_hashtbl_ctl(ds, i2);
+        check(
+            slen == i2
+                && u1 == 1
+                && u2 == 1
+                && u3 == 1
+                && mv != 0
+                && h0 == 1
+                && h1 == 3
+                && (h2 & 1) == 1,
+            "direct olang_rt_io_*, make_vect, and hashtbl_ctl entrypoints run cleanly",
+        )?;
+    }
     Ok(())
 }

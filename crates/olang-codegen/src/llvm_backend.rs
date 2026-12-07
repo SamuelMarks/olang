@@ -14,20 +14,24 @@ use std::sync::{Mutex, Once, OnceLock};
 
 use mlir_sys::{
     LLVMAddAttributeAtIndex, LLVMAddFunction, LLVMAddGlobal, LLVMAppendBasicBlockInContext,
-    LLVMArrayType2, LLVMBool, LLVMBuildCall2, LLVMBuildRet, LLVMBuilderRef, LLVMConstArray2,
-    LLVMConstInt, LLVMContextCreate, LLVMContextDispose, LLVMContextRef,
-    LLVMCreateBuilderInContext, LLVMCreateEnumAttribute, LLVMDIBuilderRef, LLVMDisposeBuilder,
-    LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule, LLVMFunctionType,
-    LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock,
-    LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstInstruction, LLVMGetNextBasicBlock,
-    LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetNextInstruction, LLVMGetParam,
-    LLVMGetValueName2, LLVMInt8TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext,
-    LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMMemoryBufferRef,
-    LLVMModuleCreateWithNameInContext, LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning,
-    LLVMModuleRef, LLVMPointerTypeInContext, LLVMPositionBuilderAtEnd, LLVMPrintModuleToString,
-    LLVMSetAlignment, LLVMSetDataLayout, LLVMSetGlobalConstant, LLVMSetInitializer, LLVMSetSection,
-    LLVMSetSourceFileName, LLVMSetTarget, LLVMValueAsMetadata, LLVMVoidTypeInContext, MlirContext,
-    MlirLogicalResult, MlirModule, MlirPassManager, MlirStringRef,
+    LLVMArrayType2, LLVMBool, LLVMBuildCall2, LLVMBuildExtractElement, LLVMBuildInsertElement,
+    LLVMBuildIntToPtr, LLVMBuildRet, LLVMBuilderRef, LLVMConstArray2, LLVMConstInt,
+    LLVMContextCreate, LLVMContextDispose, LLVMContextRef, LLVMCreateBuilderInContext,
+    LLVMCreateEnumAttribute, LLVMDIBuilderRef, LLVMDisposeBuilder, LLVMDisposeMemoryBuffer,
+    LLVMDisposeMessage, LLVMDisposeModule, LLVMFunctionType, LLVMGetBufferSize, LLVMGetBufferStart,
+    LLVMGetElementType, LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock,
+    LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstInstruction, LLVMGetModuleContext,
+    LLVMGetNextBasicBlock, LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetNextInstruction,
+    LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetTypeKind, LLVMGetValueName2,
+    LLVMGetVectorSize, LLVMInstructionEraseFromParent, LLVMInt8TypeInContext,
+    LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMIsAIntToPtrInst, LLVMIsDeclaration,
+    LLVMIsGlobalConstant, LLVMMemoryBufferRef, LLVMModuleCreateWithNameInContext,
+    LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning, LLVMModuleRef, LLVMPointerTypeInContext,
+    LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore, LLVMPrintModuleToString,
+    LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout, LLVMSetGlobalConstant,
+    LLVMSetInitializer, LLVMSetSection, LLVMSetSourceFileName, LLVMSetTarget,
+    LLVMTypeKind_LLVMVectorTypeKind, LLVMTypeOf, LLVMValueAsMetadata, LLVMVoidTypeInContext,
+    MlirContext, MlirLogicalResult, MlirModule, MlirPassManager, MlirStringRef,
     mlirContextAppendDialectRegistry, mlirContextCreate, mlirContextDestroy,
     mlirCreateConversionArithToLLVMConversionPass,
     mlirCreateConversionConvertControlFlowToLLVMPass, mlirCreateConversionConvertFuncToLLVMPass,
@@ -916,32 +920,34 @@ impl Llvm23TargetBackend {
         artifact: &str,
     ) -> OlangResult<()> {
         let (tm, _triple_cstr) = self.create_target_machine(triple, opt_level, artifact)?;
-        let passes = if self.fault == BackendFault::InvalidPassPipeline {
+        let opt_passes = if self.fault == BackendFault::InvalidPassPipeline {
             c"not-a-valid-llvm-23-pass"
         } else {
-            pass_pipeline_cstr(gc_mode, opt_level, lto_mode)
+            opt_pipeline_cstr(opt_level, lto_mode)
         };
 
-        // SAFETY: `llvm_mod` and `tm.0` are valid non-null LLVM 23 handles; `pb_opts` is RAII
-        // disposed; non-null `LLVMErrorRef` is consumed by `LLVMGetErrorMessage` + `LLVMDisposeErrorMessage`.
-        unsafe {
-            let pb_opts = OwnedPassBuilderOptions(ffi::LLVMCreatePassBuilderOptions());
+        // SAFETY: `tm.0` is a valid non-null LLVM 23 target machine; `pb_opts` is RAII disposed.
+        let pb_opts = unsafe {
+            let opts = OwnedPassBuilderOptions(ffi::LLVMCreatePassBuilderOptions());
             if VECTORIZED_OPT_LEVELS.contains(&opt_level) {
-                ffi::LLVMPassBuilderOptionsSetLoopVectorization(pb_opts.0, 1);
-                ffi::LLVMPassBuilderOptionsSetSLPVectorization(pb_opts.0, 1);
-                ffi::LLVMPassBuilderOptionsSetLoopUnrolling(pb_opts.0, 1);
+                ffi::LLVMPassBuilderOptionsSetLoopVectorization(opts.0, 1);
+                ffi::LLVMPassBuilderOptionsSetSLPVectorization(opts.0, 1);
+                ffi::LLVMPassBuilderOptionsSetLoopUnrolling(opts.0, 1);
             }
-            let err_ref = ffi::LLVMRunPasses(llvm_mod, passes.as_ptr(), tm.0, pb_opts.0);
-            if !err_ref.is_null() {
-                let err_ptr = ffi::LLVMGetErrorMessage(err_ref);
-                let reason = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
-                ffi::LLVMDisposeErrorMessage(err_ptr);
-                return Err(OlangError::LlvmCodegen {
-                    target_triple: triple.as_str().to_owned(),
-                    artifact: artifact.to_owned(),
-                    reason,
-                });
-            }
+            opts
+        };
+
+        run_single_pass_pipeline(llvm_mod, opt_passes, tm.0, pb_opts.0, triple, artifact)?;
+        if gc_mode == GcRootLoweringMode::StatepointStackmaps {
+            scalarize_vector_inttoptrs_for_statepoints(llvm_mod);
+            run_single_pass_pipeline(
+                llvm_mod,
+                c"rewrite-statepoints-for-gc,function(dce)",
+                tm.0,
+                pb_opts.0,
+                triple,
+                artifact,
+            )?;
         }
         Ok(())
     }
@@ -1399,67 +1405,117 @@ const fn codegen_opt_level(opt_level: OptimizationLevel) -> c_uint {
     }
 }
 
-/// Maps `(gc_mode, opt_level, lto_mode)` to its static NUL-terminated LLVM 23 `PassBuilder` pipeline string.
+/// Maps `(opt_level, lto_mode)` to its static NUL-terminated LLVM 23 optimization pipeline string.
 ///
 /// # Arguments
-/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `opt_level` - Compiler [`OptimizationLevel`].
 /// * `lto_mode` - Selected [`LtoMode`].
 ///
 /// # Returns
 /// Static `&'static CStr` pipeline descriptor.
-const fn pass_pipeline_cstr(
-    gc_mode: GcRootLoweringMode,
-    opt_level: OptimizationLevel,
-    lto_mode: LtoMode,
-) -> &'static CStr {
-    match (gc_mode, lto_mode, opt_level) {
-        (
-            GcRootLoweringMode::StatepointStackmaps,
-            LtoMode::Disabled | LtoMode::ThinLto,
-            OptimizationLevel::O0,
-        ) => c"default<O0>,rewrite-statepoints-for-gc",
-        (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O1) => {
-            c"default<O1>,rewrite-statepoints-for-gc"
+const fn opt_pipeline_cstr(opt_level: OptimizationLevel, lto_mode: LtoMode) -> &'static CStr {
+    match (lto_mode, opt_level) {
+        (LtoMode::Disabled | LtoMode::ThinLto, OptimizationLevel::O0) => c"default<O0>",
+        (LtoMode::Disabled, OptimizationLevel::O1) => c"default<O1>",
+        (LtoMode::Disabled, OptimizationLevel::O2) => c"default<O2>",
+        (LtoMode::Disabled, OptimizationLevel::O3) => c"default<O3>",
+        (LtoMode::ThinLto, OptimizationLevel::O1) => c"thinlto-pre-link<O1>",
+        (LtoMode::ThinLto, OptimizationLevel::O2) => c"thinlto-pre-link<O2>",
+        (LtoMode::ThinLto, OptimizationLevel::O3) => c"thinlto-pre-link<O3>",
+    }
+}
+
+/// Runs a single NUL-terminated LLVM 23 `PassBuilder` pipeline over `llvm_mod`.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `passes` - Static NUL-terminated pass pipeline string.
+/// * `tm` - Target `LLVMTargetMachineRef`.
+/// * `pb_opts` - Configured `LLVMPassBuilderOptionsRef`.
+/// * `triple` - Validated [`TargetTriple`] for diagnostics.
+/// * `artifact` - Source unit filename for diagnostics.
+///
+/// # Errors
+/// Returns [`OlangError::LlvmCodegen`] if `LLVMRunPasses` returns a non-null `LLVMErrorRef`.
+fn run_single_pass_pipeline(
+    llvm_mod: LLVMModuleRef,
+    passes: &CStr,
+    tm: ffi::LLVMTargetMachineRef,
+    pb_opts: ffi::LLVMPassBuilderOptionsRef,
+    triple: &TargetTriple,
+    artifact: &str,
+) -> OlangResult<()> {
+    // SAFETY: `llvm_mod`, `tm`, and `pb_opts` are valid non-null LLVM 23 handles; non-null
+    // `LLVMErrorRef` is consumed and freed via `LLVMGetErrorMessage` + `LLVMDisposeErrorMessage`.
+    unsafe {
+        let err_ref = ffi::LLVMRunPasses(llvm_mod, passes.as_ptr(), tm, pb_opts);
+        if !err_ref.is_null() {
+            let err_ptr = ffi::LLVMGetErrorMessage(err_ref);
+            let reason = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
+            ffi::LLVMDisposeErrorMessage(err_ptr);
+            return Err(OlangError::LlvmCodegen {
+                target_triple: triple.as_str().to_owned(),
+                artifact: artifact.to_owned(),
+                reason,
+            });
         }
-        (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O2) => {
-            c"default<O2>,rewrite-statepoints-for-gc"
+    }
+    Ok(())
+}
+
+/// Expands SIMD vector `inttoptr <N x iK> -> <N x ptr addrspace(...)>` casts produced by
+/// `SLPVectorizer` into lane-wise `extractelement` + scalar `inttoptr` + `insertelement`
+/// sequences so LLVM 23's `RewriteStatepointsForGC` `findBasePointer` sees only scalar `inttoptr`s.
+///
+/// # Arguments
+/// * `llvm_mod` - Optimized `LLVMModuleRef` prior to `rewrite-statepoints-for-gc`.
+fn scalarize_vector_inttoptrs_for_statepoints(llvm_mod: LLVMModuleRef) {
+    // SAFETY: Iterates LLVM's intrusive function/block/instruction lists advancing `next_inst`
+    // before mutating/erasing `inst`. `builder` is owned and disposed via `LLVMDisposeBuilder`.
+    unsafe {
+        let ctx = LLVMGetModuleContext(llvm_mod);
+        let i32_ty = LLVMInt32TypeInContext(ctx);
+        let builder = LLVMCreateBuilderInContext(ctx);
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            let mut bb = LLVMGetFirstBasicBlock(func);
+            while !bb.is_null() {
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    let next_inst = LLVMGetNextInstruction(inst);
+                    if !LLVMIsAIntToPtrInst(inst).is_null() {
+                        let res_ty = LLVMTypeOf(inst);
+                        if LLVMGetTypeKind(res_ty) == LLVMTypeKind_LLVMVectorTypeKind {
+                            let lanes = LLVMGetVectorSize(res_ty);
+                            let elem_ptr_ty = LLVMGetElementType(res_ty);
+                            let src_vec = LLVMGetOperand(inst, 0);
+                            LLVMPositionBuilderBefore(builder, inst);
+                            let mut acc = LLVMGetPoison(res_ty);
+                            for lane in 0..lanes {
+                                let idx = LLVMConstInt(i32_ty, u64::from(lane), 0);
+                                let elem_int =
+                                    LLVMBuildExtractElement(builder, src_vec, idx, c"".as_ptr());
+                                let elem_ptr =
+                                    LLVMBuildIntToPtr(builder, elem_int, elem_ptr_ty, c"".as_ptr());
+                                acc = LLVMBuildInsertElement(
+                                    builder,
+                                    acc,
+                                    elem_ptr,
+                                    idx,
+                                    c"".as_ptr(),
+                                );
+                            }
+                            LLVMReplaceAllUsesWith(inst, acc);
+                            LLVMInstructionEraseFromParent(inst);
+                        }
+                    }
+                    inst = next_inst;
+                }
+                bb = LLVMGetNextBasicBlock(bb);
+            }
+            func = LLVMGetNextFunction(func);
         }
-        (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O3) => {
-            c"default<O3>,rewrite-statepoints-for-gc"
-        }
-        (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O1) => {
-            c"thinlto-pre-link<O1>,rewrite-statepoints-for-gc"
-        }
-        (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O2) => {
-            c"thinlto-pre-link<O2>,rewrite-statepoints-for-gc"
-        }
-        (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O3) => {
-            c"thinlto-pre-link<O3>,rewrite-statepoints-for-gc"
-        }
-        (
-            GcRootLoweringMode::ShadowStackFallback,
-            LtoMode::Disabled | LtoMode::ThinLto,
-            OptimizationLevel::O0,
-        ) => c"default<O0>",
-        (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O1) => {
-            c"default<O1>"
-        }
-        (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O2) => {
-            c"default<O2>"
-        }
-        (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O3) => {
-            c"default<O3>"
-        }
-        (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O1) => {
-            c"thinlto-pre-link<O1>"
-        }
-        (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O2) => {
-            c"thinlto-pre-link<O2>"
-        }
-        (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O3) => {
-            c"thinlto-pre-link<O3>"
-        }
+        LLVMDisposeBuilder(builder);
     }
 }
 
@@ -1725,7 +1781,6 @@ fn module_contains_gc_statepoints(llvm_mod: LLVMModuleRef) -> bool {
             let mut len: usize = 0;
             let ptr = LLVMGetValueName2(func, &raw mut len);
             if len >= PREFIX.len()
-                && !ptr.is_null()
                 && std::slice::from_raw_parts(ptr.cast::<u8>(), PREFIX.len()) == PREFIX
             {
                 return true;

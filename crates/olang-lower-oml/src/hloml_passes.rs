@@ -277,23 +277,149 @@ pub(crate) fn eliminate_dead_pure_ops(fn_spec: &mut FunctionSpec) {
     }
 }
 
-/// Collects SSA value IDs mutated in-place by `hloml.mutate_field` inside `fn_spec`.
+/// Records reverse dataflow edges from block parameters of `dest` back to incoming `args`.
+///
+/// # Arguments
+/// * `fn_spec` - Enclosing [`FunctionSpec`].
+/// * `dest` - Target [`BlockId`].
+/// * `args` - Incoming branch operand slice.
+/// * `rev_flow` - Reverse alias/containment map (`derived_ssa -> [origin_ssa]`).
+fn push_branch_param_flow(
+    fn_spec: &FunctionSpec,
+    dest: BlockId,
+    args: &[SsaVal],
+    rev_flow: &mut BTreeMap<u32, Vec<u32>>,
+) {
+    let empty_args: &[SsaVal] = &[];
+    let target_args = fn_spec
+        .blocks
+        .get(block_idx_usize(dest))
+        .map_or(empty_args, |b| b.args.as_slice());
+    for (param, arg) in target_args.iter().zip(args) {
+        rev_flow.entry(param.id).or_default().push(arg.id);
+    }
+}
+
+/// Checks whether an SSA value of `ty` can alias a mutable OCaml record or inline-record ADT.
+///
+/// # Arguments
+/// * `ty` - Candidate [`MlirType`].
+///
+/// # Returns
+/// `true` for `!hloml.adt`, `!hloml.record`, and dynamically typed `!hloml.val`.
+const fn may_carry_mutable_adt(ty: MlirType) -> bool {
+    matches!(
+        ty,
+        MlirType::Hloml(HlomlType::Adt | HlomlType::Record | HlomlType::Val)
+    )
+}
+
+/// Records direct mutation/call seeds and reverse alias/containment edges for one generic `hloml` op.
+///
+/// # Arguments
+/// * `op_name` - Operation name string.
+/// * `operands` - Operand slice.
+/// * `results` - Result slice.
+/// * `rev_flow` - Reverse alias/containment map (`derived_ssa -> [origin_ssa]`).
+/// * `mutated` - Seed set of directly mutated or call-escaped SSA IDs.
+fn record_mutation_op_flow(
+    op_name: &str,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    rev_flow: &mut BTreeMap<u32, Vec<u32>>,
+    mutated: &mut BTreeSet<u32>,
+) {
+    let res_id = hloml_op_at(results, 0).id;
+    match op_name {
+        "hloml.mutate_field" | "hloml.atomic_loc_make" => {
+            mutated.insert(hloml_op_at(operands, 0).id);
+        }
+        "hloml.apply" | "hloml.direct_call" | "hloml.external_call" | "hloml.make_closure" => {
+            for v in operands {
+                if may_carry_mutable_adt(v.ty) {
+                    mutated.insert(v.id);
+                }
+            }
+        }
+        "hloml.box_val" | "hloml.unbox_val" | "hloml.project_field" => {
+            rev_flow
+                .entry(res_id)
+                .or_default()
+                .push(hloml_op_at(operands, 0).id);
+        }
+        "hloml.construct_adt"
+        | "hloml.stack_construct_adt"
+        | "hloml.construct_tuple"
+        | "hloml.stack_construct_tuple"
+        | "hloml.construct_record" => {
+            let entry = rev_flow.entry(res_id).or_default();
+            for v in operands {
+                entry.push(v.id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects SSA value IDs whose fields may be mutated in-place (directly, via `box_val`/`unbox_val`
+/// casts, projected sub-aggregates, CFG block parameters, or opaque calls) inside `fn_spec`.
 ///
 /// # Arguments
 /// * `fn_spec` - [`FunctionSpec`] to inspect.
 ///
 /// # Returns
-/// [`BTreeSet`] of mutated base block SSA IDs.
+/// [`BTreeSet`] of potentially mutated aggregate SSA IDs.
 fn collect_mutated_ssa_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
     let mut mutated = BTreeSet::new();
+    let mut rev_flow: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
     for blk in &fn_spec.blocks {
         for op in &blk.ops {
-            if let OpKind::Generic {
-                op_name, operands, ..
-            } = op
-                && op_name == "hloml.mutate_field"
-            {
-                mutated.insert(hloml_op_at(operands, 0).id);
+            match op {
+                OpKind::FuncCall { args, .. } => {
+                    for v in args {
+                        if may_carry_mutable_adt(v.ty) {
+                            mutated.insert(v.id);
+                        }
+                    }
+                }
+                OpKind::CfBr { dest, args } => {
+                    push_branch_param_flow(fn_spec, *dest, args, &mut rev_flow);
+                }
+                OpKind::CfCondBr {
+                    true_dest,
+                    true_args,
+                    false_dest,
+                    false_args,
+                    ..
+                } => {
+                    push_branch_param_flow(fn_spec, *true_dest, true_args, &mut rev_flow);
+                    push_branch_param_flow(fn_spec, *false_dest, false_args, &mut rev_flow);
+                }
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    ..
+                } => {
+                    record_mutation_op_flow(
+                        op_name,
+                        operands,
+                        results,
+                        &mut rev_flow,
+                        &mut mutated,
+                    );
+                }
+                OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    let mut worklist: Vec<u32> = mutated.iter().copied().collect();
+    while let Some(cur) = worklist.pop() {
+        if let Some(preds) = rev_flow.get(&cur) {
+            for &pred in preds {
+                if mutated.insert(pred) {
+                    worklist.push(pred);
+                }
             }
         }
     }
@@ -2467,6 +2593,77 @@ pub fn inline_small_intra_unit_calls(module_spec: &mut MlirModuleSpec) {
     inline_intra_unit_calls_filtered(module_spec, InlineSiteFilter::PreSpecialize);
 }
 
+/// Temporary marker callee symbol used by [`peel_small_self_recursive_functions`].
+const PEEL_SELF_MARKER: &str = "__olang_peel_self__";
+
+/// Unrolls one level of non-tail self-recursive `FuncCall`s inside small (`<= 28` ops, exactly `2`
+/// non-tail self-calls) acyclic divide-and-conquer functions (`build_tree`, `checksum_tree`, etc.).
+///
+/// # Arguments
+/// * `module_spec` - Mutable [`MlirModuleSpec`] to transform in place.
+fn peel_small_self_recursive_functions(module_spec: &mut MlirModuleSpec) {
+    for f in &mut module_spec.functions {
+        if !is_inlineable_helper_shape(f, 28) {
+            continue;
+        }
+        let self_sym = f.sym_name.clone();
+        let orig_body = f.clone();
+        let mut marked_count = 0_usize;
+        for blk in &mut f.blocks {
+            let tail_ret_id = match blk.ops.last() {
+                Some(OpKind::FuncReturn { operands }) => operands.first().map(|r| r.id),
+                _ => None,
+            };
+            let tail_call_idx = blk.ops.len().wrapping_sub(2);
+            for (o_idx, op) in blk.ops.iter_mut().enumerate() {
+                if let OpKind::FuncCall {
+                    callee, results, ..
+                } = op
+                    && callee == &self_sym
+                    && !(o_idx == tail_call_idx && results.first().map(|r| r.id) == tail_ret_id)
+                {
+                    callee.clear();
+                    callee.push_str(PEEL_SELF_MARKER);
+                    marked_count = marked_count.saturating_add(1);
+                }
+            }
+        }
+        if marked_count != 2 {
+            for blk in &mut f.blocks {
+                for op in &mut blk.ops {
+                    if let OpKind::FuncCall { callee, .. } = op
+                        && callee == PEEL_SELF_MARKER
+                    {
+                        callee.clone_from(&self_sym);
+                    }
+                }
+            }
+            continue;
+        }
+        while let Some((site, c_args, c_res)) =
+            f.blocks.iter().enumerate().find_map(|(b_idx, blk)| {
+                blk.ops.iter().enumerate().find_map(|(o_idx, op)| match op {
+                    OpKind::FuncCall {
+                        callee,
+                        args,
+                        results,
+                    } if callee == PEEL_SELF_MARKER => {
+                        Some(((b_idx, o_idx), args.clone(), results.clone()))
+                    }
+                    OpKind::Generic { .. }
+                    | OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::FuncCall { .. }
+                    | OpKind::FuncReturn { .. } => None,
+                })
+            })
+        {
+            clone_and_inline_call_site(f, site, (&c_args, &c_res), &orig_body);
+        }
+        fold_pack_unpack_and_box_in_fn(f);
+    }
+}
+
 /// Plan describing how a bound argument of a specialized partial combinator is reconstructed.
 enum BoundArgPlan {
     /// Argument is captured as a single flat value at `cap_idx` with original [`MlirType`].
@@ -2480,8 +2677,8 @@ enum BoundArgPlan {
     ReconstructClosure {
         /// Target function symbol of the inner closure.
         callee: String,
-        /// Optional explicit arity attribute of the inner closure.
-        explicit_arity: Option<usize>,
+        /// Explicit arity attribute of the inner closure.
+        arity: usize,
         /// Starting offset in the flat capture parameter slice.
         cap_start: usize,
         /// Original [`MlirType`]s of the inner closure's flat captures.
@@ -2515,7 +2712,7 @@ fn emit_bound_arg_from_plan(
         }
         BoundArgPlan::ReconstructClosure {
             callee,
-            explicit_arity,
+            arity,
             cap_start,
             orig_cap_tys,
         } => {
@@ -2530,14 +2727,13 @@ fn emit_bound_arg_from_plan(
                 ty: MlirType::Hloml(HlomlType::Closure),
             };
             *fn_ssa = fn_ssa.saturating_add(1);
-            let mut cl_attrs = Vec::new();
-            if let Some(ar) = explicit_arity {
-                cl_attrs.push((
+            let cl_attrs = vec![
+                (
                     String::from("arity"),
-                    MlirAttr::I64(i64::try_from(*ar).unwrap_or(1)),
-                ));
-            }
-            cl_attrs.push((String::from("callee"), MlirAttr::SymRef(callee.clone())));
+                    MlirAttr::I64(i64::try_from(*arity).unwrap_or(1)),
+                ),
+                (String::from("callee"), MlirAttr::SymRef(callee.clone())),
+            ];
             body_ops.push(OpKind::Generic {
                 op_name: String::from("hloml.make_closure"),
                 operands: sub_hom,
@@ -2567,7 +2763,10 @@ fn build_bound_arg_plans(
     let mut plans: Vec<BoundArgPlan> = Vec::with_capacity(bound_args.len());
     for &b_val in bound_args {
         let unwrapped = boxed_origins.get(&b_val.id).copied().unwrap_or(b_val);
-        if let Some(sub_kc) = known_closures.get(&unwrapped.id) {
+        if let Some((sub_kc, arity)) = known_closures
+            .get(&unwrapped.id)
+            .and_then(|kc| kc.explicit_arity.map(|ar| (kc, ar)))
+        {
             let cap_start = raw_caps.len();
             let mut orig_cap_tys = Vec::with_capacity(sub_kc.prefix_args.len());
             for &sc in &sub_kc.prefix_args {
@@ -2577,7 +2776,7 @@ fn build_bound_arg_plans(
             }
             plans.push(BoundArgPlan::ReconstructClosure {
                 callee: sub_kc.callee.clone(),
-                explicit_arity: sub_kc.explicit_arity,
+                arity,
                 cap_start,
                 orig_cap_tys,
             });
@@ -2821,12 +3020,132 @@ fn match_partial_combinator_site(
             let raw = boxed_origins.get(&cap.id).copied().unwrap_or(*cap);
             known_closures
                 .get(&raw.id)
-                .is_some_and(|kc| &kc.callee != w_sym)
+                .is_some_and(|kc| kc.explicit_arity.is_some() && &kc.callee != w_sym)
         })
     {
         return Some((target_fn.clone(), operands.to_vec()));
     }
     None
+}
+
+/// Allocates a collision-free `@<base_sym>__partial_<N>` symbol name not present in `fn_map`.
+///
+/// # Arguments
+/// * `base_sym` - Target function symbol prefix.
+/// * `fn_map` - Currently defined module functions keyed by symbol name.
+/// * `partial_counter` - Monotonic counter incremented per candidate symbol.
+///
+/// # Returns
+/// Unique specialized helper symbol name.
+fn alloc_unique_partial_sym(
+    base_sym: &str,
+    fn_map: &BTreeMap<String, FunctionSpec>,
+    partial_counter: &mut usize,
+) -> String {
+    let mut spec_sym = format!("{base_sym}__partial_{}", *partial_counter);
+    *partial_counter = partial_counter.saturating_add(1);
+    while fn_map.contains_key(&spec_sym) {
+        spec_sym = format!("{base_sym}__partial_{}", *partial_counter);
+        *partial_counter = partial_counter.saturating_add(1);
+    }
+    spec_sym
+}
+
+/// Module-wide mutable tables threaded across [`specialize_partial_combinators_in_fn`].
+struct PartialCombinatorState {
+    /// Defined single-result functions keyed by symbol name.
+    fn_map: BTreeMap<String, FunctionSpec>,
+    /// Function `(arg_types, ret_types)` signatures keyed by symbol name.
+    fn_sigs: BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)>,
+    /// Newly synthesized `@*__partial_<N>` helper functions.
+    synthesized: Vec<FunctionSpec>,
+    /// Monotonic counter generating unique helper suffixes.
+    partial_counter: usize,
+}
+
+/// Rewrites partial-combinator sites within a single [`FunctionSpec`].
+///
+/// # Arguments
+/// * `f` - Mutable [`FunctionSpec`] being specialized.
+/// * `call_graph` - Module-wide function call graph.
+/// * `state` - Mutable [`PartialCombinatorState`].
+fn specialize_partial_combinators_in_fn(
+    f: &mut FunctionSpec,
+    call_graph: &BTreeMap<String, BTreeSet<String>>,
+    state: &mut PartialCombinatorState,
+) {
+    let host_sym = f.sym_name.clone();
+    let use_counts = count_ssa_uses(f);
+    let mutated_ids = collect_mutated_ssa_ids(f);
+    let (_, _, mut boxed_origins, _) = prescan_immutable_fn_defs(f, &mutated_ids);
+    let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
+    let mut next_ssa = f.num_ssa_vals;
+    let mut changed_fn = false;
+
+    for blk in &mut f.blocks {
+        let old_ops = std::mem::take(&mut blk.ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        for op in old_ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = &op
+            {
+                let res = hloml_op_at(results, 0);
+                if op_name == "hloml.box_val" {
+                    boxed_origins.insert(res.id, hloml_op_at(operands, 0));
+                } else if let Some((target_fn, bound_args)) = match_partial_combinator_site(
+                    (op_name, operands, results, attrs),
+                    &host_sym,
+                    &use_counts,
+                    call_graph,
+                    &state.fn_map,
+                    &known_closures,
+                    &boxed_origins,
+                ) {
+                    let spec_sym = alloc_unique_partial_sym(
+                        &target_fn.sym_name,
+                        &state.fn_map,
+                        &mut state.partial_counter,
+                    );
+                    let (synth_fn, new_kc) = synthesize_specialized_partial_fn(
+                        &target_fn,
+                        spec_sym.clone(),
+                        &bound_args,
+                        res,
+                        &known_closures,
+                        &boxed_origins,
+                        (&mut next_ssa, &mut new_ops),
+                    );
+                    state.fn_sigs.insert(
+                        spec_sym.clone(),
+                        (synth_fn.arg_types.clone(), synth_fn.ret_types.clone()),
+                    );
+                    state.fn_map.insert(spec_sym, synth_fn.clone());
+                    state.synthesized.push(synth_fn);
+                    known_closures.insert(res.id, new_kc);
+                    changed_fn = true;
+                    continue;
+                }
+                record_known_closure_def(
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                    &state.fn_sigs,
+                    &mut known_closures,
+                );
+            }
+            new_ops.push(op);
+        }
+        blk.ops = new_ops;
+    }
+    f.num_ssa_vals = next_ssa;
+    if changed_fn {
+        fold_pack_unpack_and_box_in_fn(f);
+    }
 }
 
 /// Specializes live under-saturated `hloml.apply`s and closure-capturing combinators across `module`.
@@ -2835,108 +3154,35 @@ fn match_partial_combinator_site(
 /// * `module` - Mutable [`MlirModuleSpec`] to specialize in place.
 fn specialize_partial_combinators(module: &mut MlirModuleSpec) {
     let call_graph = build_module_call_graph(&module.functions);
-    let mut fn_map: BTreeMap<String, FunctionSpec> = module
-        .functions
-        .iter()
-        .filter(|f| !f.blocks.is_empty() && f.ret_types.len() == 1)
-        .map(|f| (f.sym_name.clone(), f.clone()))
-        .collect();
-    let mut fn_sigs: BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)> = module
-        .functions
-        .iter()
-        .map(|f| {
-            (
-                f.sym_name.clone(),
-                (f.arg_types.clone(), f.ret_types.clone()),
-            )
-        })
-        .collect();
-
-    let mut synthesized: Vec<FunctionSpec> = Vec::new();
-    let mut partial_counter: usize = 0;
+    let mut state = PartialCombinatorState {
+        fn_map: module
+            .functions
+            .iter()
+            .filter(|f| !f.blocks.is_empty() && f.ret_types.len() == 1)
+            .map(|f| (f.sym_name.clone(), f.clone()))
+            .collect(),
+        fn_sigs: module
+            .functions
+            .iter()
+            .map(|f| {
+                (
+                    f.sym_name.clone(),
+                    (f.arg_types.clone(), f.ret_types.clone()),
+                )
+            })
+            .collect(),
+        synthesized: Vec::new(),
+        partial_counter: 0,
+    };
 
     for f in &mut module.functions {
-        if f.blocks.is_empty() {
-            continue;
-        }
-        let host_sym = f.sym_name.clone();
-        let use_counts = count_ssa_uses(f);
-        let mutated_ids = collect_mutated_ssa_ids(f);
-        let (_, _, mut boxed_origins, _) = prescan_immutable_fn_defs(f, &mutated_ids);
-        let mut known_closures: BTreeMap<u32, KnownClosure> = BTreeMap::new();
-        let mut next_ssa = f.num_ssa_vals;
-        let mut changed_fn = false;
-
-        for blk in &mut f.blocks {
-            let old_ops = std::mem::take(&mut blk.ops);
-            let mut new_ops = Vec::with_capacity(old_ops.len());
-            for op in old_ops {
-                if let OpKind::Generic {
-                    op_name,
-                    operands,
-                    results,
-                    attrs,
-                } = &op
-                {
-                    let res = hloml_op_at(results, 0);
-                    if op_name == "hloml.box_val" {
-                        boxed_origins.insert(res.id, hloml_op_at(operands, 0));
-                    } else if let Some((target_fn, bound_args)) = match_partial_combinator_site(
-                        (op_name, operands, results, attrs),
-                        &host_sym,
-                        &use_counts,
-                        &call_graph,
-                        &fn_map,
-                        &known_closures,
-                        &boxed_origins,
-                    ) {
-                        let mut spec_sym =
-                            format!("{}__partial_{partial_counter}", target_fn.sym_name);
-                        partial_counter = partial_counter.saturating_add(1);
-                        while fn_map.contains_key(&spec_sym) {
-                            spec_sym = format!("{}__partial_{partial_counter}", target_fn.sym_name);
-                            partial_counter = partial_counter.saturating_add(1);
-                        }
-                        let (synth_fn, new_kc) = synthesize_specialized_partial_fn(
-                            &target_fn,
-                            spec_sym.clone(),
-                            &bound_args,
-                            res,
-                            &known_closures,
-                            &boxed_origins,
-                            (&mut next_ssa, &mut new_ops),
-                        );
-                        fn_sigs.insert(
-                            spec_sym.clone(),
-                            (synth_fn.arg_types.clone(), synth_fn.ret_types.clone()),
-                        );
-                        fn_map.insert(spec_sym, synth_fn.clone());
-                        synthesized.push(synth_fn);
-                        known_closures.insert(res.id, new_kc);
-                        changed_fn = true;
-                        continue;
-                    }
-                    record_known_closure_def(
-                        op_name,
-                        operands,
-                        results,
-                        attrs,
-                        &fn_sigs,
-                        &mut known_closures,
-                    );
-                }
-                new_ops.push(op);
-            }
-            blk.ops = new_ops;
-        }
-        f.num_ssa_vals = next_ssa;
-        if changed_fn {
-            fold_pack_unpack_and_box_in_fn(f);
+        if !f.blocks.is_empty() {
+            specialize_partial_combinators_in_fn(f, &call_graph, &mut state);
         }
     }
 
-    if !synthesized.is_empty() {
-        let mut combined = synthesized;
+    if !state.synthesized.is_empty() {
+        let mut combined = state.synthesized;
         combined.append(&mut module.functions);
         module.functions = combined;
         optimize_synthesized_partial_helpers(module);
@@ -3296,8 +3542,544 @@ fn unbox_loop_carried_scalars(fn_spec: &mut FunctionSpec) {
     fn_spec.num_ssa_vals = next_ssa;
 }
 
-/// Runs `hloml-unbox-scalars-and-fold`: folds 63-bit two's-complement [`OcamlInt63`] constants
-/// and unboxes local basic-block and CFG loop `float`, `int32`, `int64`, and `nativeint` operations.
+/// Maximum iteration fuel for [`fold_bounded_pure_int_loops`] compile-time `OcamlInt63` evaluation.
+const MAX_PURE_INT_LOOP_STEPS: usize = 2_000_000;
+
+/// Pre-decoded integer comparison predicate for [`PureIntStep`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PureIntCmpPred {
+    /// `==` / `=`.
+    Eq,
+    /// `!=` / `<>`.
+    Ne,
+    /// `<`.
+    Lt,
+    /// `<=`.
+    Le,
+    /// `>`.
+    Gt,
+    /// `>=`.
+    Ge,
+}
+
+impl PureIntCmpPred {
+    /// Parses a `hloml.cmp` predicate attribute string.
+    ///
+    /// # Arguments
+    /// * `s` - Predicate attribute text.
+    ///
+    /// # Returns
+    /// Matching [`PureIntCmpPred`], or `None`.
+    fn from_attr(s: &str) -> Option<Self> {
+        match s {
+            "eq" | "phys_eq" => Some(Self::Eq),
+            "ne" | "phys_ne" => Some(Self::Ne),
+            "lt" => Some(Self::Lt),
+            "le" => Some(Self::Le),
+            "gt" => Some(Self::Gt),
+            "ge" => Some(Self::Ge),
+            _ => None,
+        }
+    }
+
+    /// Evaluates the predicate on two [`OcamlInt63`] values.
+    ///
+    /// # Arguments
+    /// * `lhs` - Left operand.
+    /// * `rhs` - Right operand.
+    ///
+    /// # Returns
+    /// [`AttrFlag::Enabled`] when true, [`AttrFlag::Disabled`] when false.
+    const fn eval(self, lhs: OcamlInt63, rhs: OcamlInt63) -> AttrFlag {
+        let a = lhs.raw();
+        let b = rhs.raw();
+        let ok = match self {
+            Self::Eq => a == b,
+            Self::Ne => a != b,
+            Self::Lt => a < b,
+            Self::Le => a <= b,
+            Self::Gt => a > b,
+            Self::Ge => a >= b,
+        };
+        if ok {
+            AttrFlag::Enabled
+        } else {
+            AttrFlag::Disabled
+        }
+    }
+}
+
+/// Pre-decoded side-effect-free instruction step operating on flat SSA-indexed slot slices.
+#[derive(Clone, Copy, Debug)]
+enum PureIntStep {
+    /// Writes a constant [`OcamlInt63`] into `dst`.
+    ConstInt {
+        /// Destination integer register slot index.
+        dst: usize,
+        /// Constant 63-bit integer value to store.
+        val: OcamlInt63,
+    },
+    /// Evaluates [`Int63BinOp`] on `(lhs, rhs)` into `dst`.
+    BinOp {
+        /// Binary 63-bit integer arithmetic/bitwise operator.
+        op: Int63BinOp,
+        /// Destination integer register slot index.
+        dst: usize,
+        /// Left-hand integer register slot index.
+        lhs: usize,
+        /// Right-hand integer register slot index.
+        rhs: usize,
+    },
+    /// Evaluates [`PureIntCmpPred`] on `(lhs, rhs)` into `bool_slots[dst]`.
+    Cmp {
+        /// Integer relational comparison predicate.
+        pred: PureIntCmpPred,
+        /// Destination boolean register slot index.
+        dst: usize,
+        /// Left-hand integer register slot index.
+        lhs: usize,
+        /// Right-hand integer register slot index.
+        rhs: usize,
+    },
+    /// Copies `bool_slots[src]` into `bool_slots[dst]`.
+    CopyBool {
+        /// Destination boolean register slot index.
+        dst: usize,
+        /// Source boolean register slot index.
+        src: usize,
+    },
+}
+
+/// Compiles a non-terminator slice of block [`OpKind`]s into flat [`PureIntStep`]s.
+///
+/// # Arguments
+/// * `ops` - Non-terminator block operations.
+/// * `raw_i64` - Mutable `SSA ID -> raw i64` map for `arith.constant`.
+/// * `defined_int` - Mutable `SSA slot -> bool` bitset tracking initialized integer slots.
+/// * `defined_bool` - Mutable `SSA slot -> bool` bitset tracking initialized boolean slots.
+///
+/// # Returns
+/// `Some(steps)` if every operation is a supported pure integer/boolean op, else `None`.
+fn compile_pure_int_steps(
+    ops: &[OpKind],
+    raw_i64: &mut BTreeMap<u32, i64>,
+    defined_int: &mut [AttrFlag],
+    defined_bool: &mut [AttrFlag],
+) -> Option<Vec<PureIntStep>> {
+    let mut steps = Vec::with_capacity(ops.len());
+    for op in ops {
+        let OpKind::Generic {
+            op_name,
+            operands,
+            results,
+            attrs,
+        } = op
+        else {
+            return None;
+        };
+        let dst = usize::try_from(hloml_op_at(results, 0).id).ok()?;
+        if op_name == "arith.constant" {
+            let Some(MlirAttr::I64(v)) = find_attr(attrs, "value") else {
+                return None;
+            };
+            raw_i64.insert(hloml_op_at(results, 0).id, *v);
+        } else if op_name == "hloml.const_int" {
+            let src_id = hloml_op_at(operands, 0).id;
+            let &v = raw_i64.get(&src_id)?;
+            *defined_int.get_mut(dst)? = AttrFlag::Enabled;
+            steps.push(PureIntStep::ConstInt {
+                dst,
+                val: OcamlInt63::from_wrapping_i64(v),
+            });
+        } else if let Some(bop) = Int63BinOp::from_op_name(op_name) {
+            let lhs = usize::try_from(hloml_op_at(operands, 0).id).ok()?;
+            let rhs = usize::try_from(hloml_op_at(operands, 1).id).ok()?;
+            if defined_int.get(lhs) != Some(&AttrFlag::Enabled)
+                || defined_int.get(rhs) != Some(&AttrFlag::Enabled)
+            {
+                return None;
+            }
+            *defined_int.get_mut(dst)? = AttrFlag::Enabled;
+            steps.push(PureIntStep::BinOp {
+                op: bop,
+                dst,
+                lhs,
+                rhs,
+            });
+        } else if op_name == "hloml.cmp" {
+            let lhs = usize::try_from(hloml_op_at(operands, 0).id).ok()?;
+            let rhs = usize::try_from(hloml_op_at(operands, 1).id).ok()?;
+            let Some(MlirAttr::Str(ps)) = find_attr(attrs, "predicate") else {
+                return None;
+            };
+            let pred = PureIntCmpPred::from_attr(ps)?;
+            if defined_int.get(lhs) != Some(&AttrFlag::Enabled)
+                || defined_int.get(rhs) != Some(&AttrFlag::Enabled)
+            {
+                return None;
+            }
+            *defined_bool.get_mut(dst)? = AttrFlag::Enabled;
+            steps.push(PureIntStep::Cmp {
+                pred,
+                dst,
+                lhs,
+                rhs,
+            });
+        } else if matches!(op_name.as_str(), "hloml.switch_int" | "hloml.bool_to_i1") {
+            let src = usize::try_from(hloml_op_at(operands, 0).id).ok()?;
+            if defined_bool.get(src) != Some(&AttrFlag::Enabled) {
+                return None;
+            }
+            *defined_bool.get_mut(dst)? = AttrFlag::Enabled;
+            steps.push(PureIntStep::CopyBool { dst, src });
+        } else {
+            return None;
+        }
+    }
+    Some(steps)
+}
+
+/// Executes a pre-decoded [`PureIntStep`] slice over flat `int_slots` and `bool_slots`.
+///
+/// # Arguments
+/// * `steps` - Pre-decoded [`PureIntStep`] slice.
+/// * `int_slots` - Mutable flat [`OcamlInt63`] register file.
+/// * `bool_slots` - Mutable flat [`AttrFlag`] boolean register file.
+///
+/// # Returns
+/// `true` if all arithmetic operations succeeded without division by zero, else `false`.
+#[inline]
+fn exec_pure_int_steps(
+    steps: &[PureIntStep],
+    int_slots: &mut [OcamlInt63],
+    bool_slots: &mut [AttrFlag],
+) -> bool {
+    let z_int = OcamlInt63::from_wrapping_i64(0);
+    let mut sink_int = z_int;
+    let mut sink_bool = AttrFlag::Disabled;
+    for step in steps {
+        match *step {
+            PureIntStep::ConstInt { dst, val } => {
+                *int_slots.get_mut(dst).unwrap_or(&mut sink_int) = val;
+            }
+            PureIntStep::BinOp { op, dst, lhs, rhs } => {
+                let lv = int_slots.get(lhs).copied().unwrap_or(z_int);
+                let rv = int_slots.get(rhs).copied().unwrap_or(z_int);
+                let Some(folded) = fold_int63_binop(op, lv, rv) else {
+                    return false;
+                };
+                *int_slots.get_mut(dst).unwrap_or(&mut sink_int) = folded;
+            }
+            PureIntStep::Cmp {
+                pred,
+                dst,
+                lhs,
+                rhs,
+            } => {
+                let lv = int_slots.get(lhs).copied().unwrap_or(z_int);
+                let rv = int_slots.get(rhs).copied().unwrap_or(z_int);
+                *bool_slots.get_mut(dst).unwrap_or(&mut sink_bool) = pred.eval(lv, rv);
+            }
+            PureIntStep::CopyBool { dst, src } => {
+                let flag = bool_slots.get(src).copied().unwrap_or(AttrFlag::Disabled);
+                *bool_slots.get_mut(dst).unwrap_or(&mut sink_bool) = flag;
+            }
+        }
+    }
+    true
+}
+
+/// Evaluates a candidate `(hdr_blk, body_ops, latch_args)` pure `!hloml.int` natural loop up to [`MAX_PURE_INT_LOOP_STEPS`].
+///
+/// # Arguments
+/// * `num_ssa` - Upper SSA slot count for flat register vectors.
+/// * `hdr_blk` - Loop header [`BlockSpec`] ending in `CfCondBr`.
+/// * `body_latch` - `(body_ops, latch_args)` of the single-predecessor latch block.
+/// * `cond_id` - Condition SSA ID of `hdr_blk`'s `CfCondBr`.
+/// * `init_vals` - Initial [`OcamlInt63`] values supplied by the preheader edge.
+/// * `base_raw_i64` - Function-wide `arith.constant` `i64` map.
+/// * `base_int63` - Function-wide invariant `hloml.const_int` map.
+///
+/// # Returns
+/// `Some(final_vals)` when the loop terminates cleanly within [`MAX_PURE_INT_LOOP_STEPS`], else `None`.
+fn run_pure_int_loop_interpreter(
+    num_ssa: u32,
+    hdr_blk: &BlockSpec,
+    body_latch: (&[OpKind], &[SsaVal]),
+    cond_id: u32,
+    init_vals: Vec<OcamlInt63>,
+    base_raw_i64: &BTreeMap<u32, i64>,
+    base_int63: &BTreeMap<u32, OcamlInt63>,
+) -> Option<Vec<OcamlInt63>> {
+    let (body_ops, latch_args) = body_latch;
+    let slot_cap = usize::try_from(num_ssa).ok()?.saturating_add(1);
+    let cond_slot = usize::try_from(cond_id).ok()?;
+    let hdr_non_term = hdr_blk.ops.len().checked_sub(1)?;
+    let mut int_slots = vec![OcamlInt63::from_wrapping_i64(0); slot_cap];
+    let mut bool_slots = vec![AttrFlag::Disabled; slot_cap];
+    let mut defined_int = vec![AttrFlag::Disabled; slot_cap];
+    let mut defined_bool = vec![AttrFlag::Disabled; slot_cap];
+    for (&ssa_id, &val) in base_int63 {
+        let idx = usize::try_from(ssa_id).ok()?;
+        *int_slots.get_mut(idx)? = val;
+        *defined_int.get_mut(idx)? = AttrFlag::Enabled;
+    }
+    let mut param_slots = Vec::with_capacity(hdr_blk.args.len());
+    for param in &hdr_blk.args {
+        let idx = usize::try_from(param.id).ok()?;
+        *defined_int.get_mut(idx)? = AttrFlag::Enabled;
+        param_slots.push(idx);
+    }
+    let mut raw_i64 = base_raw_i64.clone();
+    let hdr_steps = compile_pure_int_steps(
+        hdr_blk.ops.get(..hdr_non_term)?,
+        &mut raw_i64,
+        &mut defined_int,
+        &mut defined_bool,
+    )?;
+    if defined_bool.get(cond_slot) != Some(&AttrFlag::Enabled) {
+        return None;
+    }
+    let body_steps =
+        compile_pure_int_steps(body_ops, &mut raw_i64, &mut defined_int, &mut defined_bool)?;
+    let mut latch_slots = Vec::with_capacity(latch_args.len());
+    for arg in latch_args {
+        let idx = usize::try_from(arg.id).ok()?;
+        if defined_int.get(idx) != Some(&AttrFlag::Enabled) {
+            return None;
+        }
+        latch_slots.push(idx);
+    }
+
+    let z_int = OcamlInt63::from_wrapping_i64(0);
+    let mut sink_int = z_int;
+    let mut cur_vals = init_vals;
+    for _ in 0..MAX_PURE_INT_LOOP_STEPS {
+        for (&slot, &val) in param_slots.iter().zip(&cur_vals) {
+            *int_slots.get_mut(slot).unwrap_or(&mut sink_int) = val;
+        }
+        if !exec_pure_int_steps(&hdr_steps, &mut int_slots, &mut bool_slots) {
+            return None;
+        }
+        if bool_slots.get(cond_slot) == Some(&AttrFlag::Disabled) {
+            return Some(cur_vals);
+        }
+        if !exec_pure_int_steps(&body_steps, &mut int_slots, &mut bool_slots) {
+            return None;
+        }
+        for (val_dst, &l_slot) in cur_vals.iter_mut().zip(&latch_slots) {
+            *val_dst = int_slots.get(l_slot).copied().unwrap_or(z_int);
+        }
+    }
+    None
+}
+
+/// Collects constant `i64`/`OcamlInt63` SSA maps and CFG predecessor counts for `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - Inspected [`FunctionSpec`].
+///
+/// # Returns
+/// Tuple `(raw_i64, int63, pred_counts)`.
+fn collect_loop_fold_constants_and_preds(
+    fn_spec: &FunctionSpec,
+) -> (
+    BTreeMap<u32, i64>,
+    BTreeMap<u32, OcamlInt63>,
+    BTreeMap<usize, usize>,
+) {
+    let mut raw_i64 = BTreeMap::new();
+    let mut int63 = BTreeMap::new();
+    let mut pred_counts: BTreeMap<usize, usize> = BTreeMap::new();
+    let bump = |map: &mut BTreeMap<usize, usize>, idx: usize| {
+        let e = map.entry(idx).or_insert(0);
+        *e = e.saturating_add(1);
+    };
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } => {
+                    if op_name == "arith.constant"
+                        && let Some(MlirAttr::I64(v)) = find_attr(attrs, "value")
+                    {
+                        raw_i64.insert(hloml_op_at(results, 0).id, *v);
+                    } else if op_name == "hloml.const_int"
+                        && let Some(&v) = raw_i64.get(&hloml_op_at(operands, 0).id)
+                    {
+                        int63.insert(hloml_op_at(results, 0).id, OcamlInt63::from_wrapping_i64(v));
+                    }
+                }
+                OpKind::CfBr { dest, .. } => bump(&mut pred_counts, block_idx_usize(*dest)),
+                OpKind::CfCondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                } => {
+                    bump(&mut pred_counts, block_idx_usize(*true_dest));
+                    bump(&mut pred_counts, block_idx_usize(*false_dest));
+                }
+                OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    (raw_i64, int63, pred_counts)
+}
+
+/// Evaluates bounded pure-integer natural loops with known initial values at compile time.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to simplify in place.
+pub fn fold_bounded_pure_int_loops(fn_spec: &mut FunctionSpec) {
+    let (mut raw_i64, mut int63, pred_counts) = collect_loop_fold_constants_and_preds(fn_spec);
+
+    let mut folded_any = false;
+    let mut next_ssa = fn_spec.num_ssa_vals;
+    let num_blocks = fn_spec.blocks.len();
+    for pre_idx in 0..num_blocks {
+        let Some(OpKind::CfBr {
+            dest: hdr_id,
+            args: init_args,
+        }) = fn_spec
+            .blocks
+            .get(pre_idx)
+            .and_then(|b| b.ops.last())
+            .cloned()
+        else {
+            continue;
+        };
+        let hdr_idx = block_idx_usize(hdr_id);
+        if hdr_idx == pre_idx || pred_counts.get(&hdr_idx) != Some(&2) {
+            continue;
+        }
+        let Some(hdr_blk) = fn_spec.blocks.get(hdr_idx) else {
+            continue;
+        };
+        if hdr_blk.args.is_empty()
+            || hdr_blk.args.len() != init_args.len()
+            || !hdr_blk
+                .args
+                .iter()
+                .all(|p| p.ty == MlirType::Hloml(HlomlType::Int))
+        {
+            continue;
+        }
+        let mut init_vals = Vec::with_capacity(init_args.len());
+        for a in &init_args {
+            if let Some(&v) = int63.get(&a.id) {
+                init_vals.push(v);
+            }
+        }
+        if init_vals.len() != init_args.len() {
+            continue;
+        }
+        let Some(OpKind::CfCondBr {
+            cond,
+            true_dest: body_id,
+            true_args,
+            false_dest: exit_id,
+            false_args,
+        }) = hdr_blk.ops.last().cloned()
+        else {
+            continue;
+        };
+        let body_idx = block_idx_usize(body_id);
+        if !true_args.is_empty()
+            || !false_args.is_empty()
+            || exit_id == hdr_id
+            || exit_id == body_id
+            || pred_counts.get(&body_idx) != Some(&1)
+        {
+            continue;
+        }
+        let Some(body_blk) = fn_spec.blocks.get(body_idx) else {
+            continue;
+        };
+        let Some((OpKind::CfBr { dest, args }, body_ops)) = body_blk.ops.split_last() else {
+            continue;
+        };
+        if *dest != hdr_id || args.len() != hdr_blk.args.len() {
+            continue;
+        }
+        let Some(final_vals) = run_pure_int_loop_interpreter(
+            next_ssa,
+            hdr_blk,
+            (body_ops, args),
+            cond.id,
+            init_vals,
+            &raw_i64,
+            &int63,
+        ) else {
+            continue;
+        };
+        splice_folded_loop_constants(
+            fn_spec,
+            (pre_idx, hdr_idx, hdr_id, exit_id),
+            final_vals,
+            &mut next_ssa,
+            &mut raw_i64,
+            &mut int63,
+        );
+        folded_any = true;
+    }
+    if folded_any {
+        fn_spec.num_ssa_vals = next_ssa;
+        remove_unreachable_blocks(fn_spec);
+        fold_single_predecessor_block_args(fn_spec);
+    }
+}
+
+/// Replaces a folded pure-integer loop's preheader terminator and header body with `final_vals`.
+///
+/// # Arguments
+/// * `fn_spec` - Target [`FunctionSpec`].
+/// * `cfg_ids` - `(pre_idx, hdr_idx, hdr_id, exit_id)` loop block indices and [`BlockId`]s.
+/// * `final_vals` - Evaluated final [`OcamlInt63`] values for the loop header parameters.
+/// * `next_ssa` - Mutable SSA allocator.
+/// * `raw_i64` - Known `arith.constant` `i64` map.
+/// * `int63` - Known `!hloml.int` [`OcamlInt63`] map.
+fn splice_folded_loop_constants(
+    fn_spec: &mut FunctionSpec,
+    cfg_ids: (usize, usize, BlockId, BlockId),
+    final_vals: Vec<OcamlInt63>,
+    next_ssa: &mut u32,
+    raw_i64: &mut BTreeMap<u32, i64>,
+    int63: &mut BTreeMap<u32, OcamlInt63>,
+) {
+    let (pre_idx, hdr_idx, hdr_id, exit_id) = cfg_ids;
+    let mut final_vals = final_vals;
+    for (idx, blk) in fn_spec.blocks.iter_mut().enumerate() {
+        if idx == pre_idx {
+            let _ = blk.ops.pop();
+            let mut final_ssas = Vec::with_capacity(final_vals.len());
+            for val in std::mem::take(&mut final_vals) {
+                let res_ssa = SsaVal {
+                    id: *next_ssa,
+                    ty: MlirType::Hloml(HlomlType::Int),
+                };
+                *next_ssa = next_ssa.saturating_add(1);
+                emit_const_int63(val, res_ssa, next_ssa, raw_i64, int63, &mut blk.ops);
+                final_ssas.push(res_ssa);
+            }
+            blk.ops.push(OpKind::CfBr {
+                dest: hdr_id,
+                args: final_ssas,
+            });
+        } else if idx == hdr_idx {
+            blk.ops = vec![OpKind::CfBr {
+                dest: exit_id,
+                args: Vec::new(),
+            }];
+        }
+    }
+}
+
+/// Runs `hloml-unbox-scalars-and-fold`: folds 63-bit two's-complement [`OcamlInt63`] constants,
+/// evaluates bounded pure scalar loops, and unboxes local basic-block and CFG loop scalar operations.
 ///
 /// # Arguments
 /// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
@@ -3310,6 +4092,7 @@ pub fn unbox_scalars_and_fold(module: &MlirModuleSpec) -> MlirModuleSpec {
     for f in &mut out.functions {
         fold_scalars_and_unbox_in_fn(f);
         unbox_loop_carried_scalars(f);
+        fold_bounded_pure_int_loops(f);
         fold_scalars_and_unbox_in_fn(f);
     }
     out
@@ -5285,7 +6068,15 @@ pub fn optimize_hloml(module: &MlirModuleSpec) -> MlirModuleSpec {
     inline_intra_unit_calls_filtered(&mut s5, InlineSiteFilter::PostDevirtualize(&env_captured));
     let mut s6 = devirtualize_closures(&s5);
     inline_intra_unit_calls_filtered(&mut s6, InlineSiteFilter::PostDevirtualize(&env_captured));
-    let s7 = sroa_local_refs(&s6);
+    peel_small_self_recursive_functions(&mut s6);
+    let mut s7 = sroa_local_refs(&s6);
+    inline_single_call_private_helpers(&mut s7, &env_captured);
+    if devirtualize_homogeneous_closure_arrays(&mut s7) {
+        inline_intra_unit_calls_filtered(
+            &mut s7,
+            InlineSiteFilter::PostDevirtualize(&env_captured),
+        );
+    }
     let mut s8 = unbox_scalars_and_fold(&s7);
     for f in &mut s8.functions {
         forward_local_aggregates(f);
@@ -5293,6 +6084,466 @@ pub fn optimize_hloml(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut s9 = unbox_scalars_and_fold(&s8);
     prune_dead_private_functions(&mut s9);
     stack_alloc_locals(&s9)
+}
+
+/// Homogeneous closure layout `(callee, arity, num_caps)` shared across every element of a local array.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HomogeneousClosureShape {
+    /// Target function symbol bound by every `hloml.make_closure` stored into the array.
+    callee: String,
+    /// Exact saturation arity recorded on every `hloml.make_closure`.
+    arity: usize,
+    /// Exact captured environment word count (`operands.len()`) on every `hloml.make_closure`.
+    num_caps: usize,
+}
+
+/// Pair `(alias_roots, closure_shapes)` scanned across a single [`FunctionSpec`].
+type FnClosureShapeScan = (BTreeMap<u32, u32>, BTreeMap<u32, HomogeneousClosureShape>);
+
+/// Module-wide `(arg_types, ret_types)` function signature table.
+type HomogeneousFnSigMap = BTreeMap<String, (Vec<MlirType>, Vec<MlirType>)>;
+
+/// Call-site signature and operand bundle `(param_tys, ret_tys, supplied_args, call_res)`.
+type ClosureArrayCallSite<'a> = (&'a [MlirType], &'a [MlirType], &'a [SsaVal], SsaVal);
+
+/// Scans `f` for `box_val`/`unbox_val` alias chains and single-function `hloml.make_closure` shapes.
+///
+/// # Arguments
+/// * `f` - Inspected [`FunctionSpec`].
+///
+/// # Returns
+/// Pair `(alias_root, closure_shapes)`.
+fn collect_fn_closure_shapes(f: &FunctionSpec) -> FnClosureShapeScan {
+    let mut alias_root: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut shapes: BTreeMap<u32, HomogeneousClosureShape> = BTreeMap::new();
+    for blk in &f.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = op
+            {
+                let res_id = hloml_op_at(results, 0).id;
+                match op_name.as_str() {
+                    "hloml.box_val" | "hloml.unbox_val" => {
+                        let src = hloml_op_at(operands, 0).id;
+                        let root = alias_root.get(&src).copied().unwrap_or(src);
+                        alias_root.insert(res_id, root);
+                    }
+                    "hloml.make_closure" => {
+                        if let (Some(MlirAttr::SymRef(callee)), Some(MlirAttr::I64(ar))) =
+                            (find_attr(attrs, "callee"), find_attr(attrs, "arity"))
+                            && let Ok(arity) = usize::try_from(*ar)
+                            && arity >= 1
+                        {
+                            shapes.insert(
+                                res_id,
+                                HomogeneousClosureShape {
+                                    callee: callee.clone(),
+                                    arity,
+                                    num_caps: operands.len(),
+                                },
+                            );
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    (alias_root, shapes)
+}
+
+/// Discovers non-escaping local arrays in `f` whose initial and mutated elements all share one
+/// [`HomogeneousClosureShape`].
+///
+/// # Arguments
+/// * `f` - Inspected [`FunctionSpec`].
+/// * `alias_root` - `box_val`/`unbox_val` canonical root map.
+/// * `shapes` - Known `hloml.make_closure` shape table.
+///
+/// # Returns
+/// Map from verified array SSA ID to its shared [`HomogeneousClosureShape`].
+fn collect_verified_closure_arrays(
+    f: &FunctionSpec,
+    alias_root: &BTreeMap<u32, u32>,
+    shapes: &BTreeMap<u32, HomogeneousClosureShape>,
+) -> BTreeMap<u32, HomogeneousClosureShape> {
+    let root_of = |id: u32| alias_root.get(&id).copied().unwrap_or(id);
+    let mut cands: BTreeMap<u32, HomogeneousClosureShape> = BTreeMap::new();
+    for blk in &f.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                attrs,
+            } = op
+            {
+                let res_id = hloml_op_at(results, 0).id;
+                match op_name.as_str() {
+                    "hloml.construct_array" | "hloml.construct_iarray" => {
+                        if let Some(first_op) = operands.first()
+                            && let Some(first_sh) = shapes.get(&root_of(first_op.id))
+                            && operands
+                                .iter()
+                                .skip(1)
+                                .all(|o| shapes.get(&root_of(o.id)) == Some(first_sh))
+                        {
+                            cands.insert(res_id, first_sh.clone());
+                        }
+                    }
+                    "hloml.external_call" => {
+                        if matches!(
+                            find_attr(attrs, "callee"),
+                            Some(MlirAttr::Str(s)) if s == "caml_make_vect"
+                        ) && let Some(init_sh) =
+                            shapes.get(&root_of(hloml_op_at(operands, 1).id))
+                        {
+                            cands.insert(res_id, init_sh.clone());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    if cands.is_empty() {
+        return cands;
+    }
+    for blk in &f.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::CfBr { args, .. }
+                | OpKind::FuncCall { args, .. }
+                | OpKind::FuncReturn { operands: args } => {
+                    for v in args {
+                        cands.remove(&root_of(v.id));
+                    }
+                }
+                OpKind::CfCondBr {
+                    cond,
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    cands.remove(&root_of(cond.id));
+                    for v in true_args.iter().chain(false_args.iter()) {
+                        cands.remove(&root_of(v.id));
+                    }
+                }
+                OpKind::Generic {
+                    op_name, operands, ..
+                } => match op_name.as_str() {
+                    "hloml.box_val" | "hloml.unbox_val" => {}
+                    "hloml.array_get" | "hloml.array_len" => {
+                        for v in operands.iter().skip(1) {
+                            cands.remove(&root_of(v.id));
+                        }
+                    }
+                    "hloml.mutate_field" | "hloml.array_set" => {
+                        for v in operands.iter().skip(1) {
+                            cands.remove(&root_of(v.id));
+                        }
+                        let arr_r = root_of(hloml_op_at(operands, 0).id);
+                        let val_r = root_of(hloml_op_at(operands, 2).id);
+                        if cands
+                            .get(&arr_r)
+                            .is_some_and(|exp| shapes.get(&val_r) != Some(exp))
+                        {
+                            cands.remove(&arr_r);
+                        }
+                    }
+                    _ => {
+                        for v in operands {
+                            cands.remove(&root_of(v.id));
+                        }
+                    }
+                },
+            }
+        }
+    }
+    cands
+}
+
+/// Emits payload environment projections (`words 2 .. 2 + num_caps`) and a direct `FuncCall`
+/// replacing an exact-arity `hloml.apply` on an element of a homogeneous closure array.
+///
+/// # Arguments
+/// * `cl_op` - Loaded closure [`SsaVal`].
+/// * `shape` - Verified [`HomogeneousClosureShape`].
+/// * `site` - [`ClosureArrayCallSite`] signature and argument bundle.
+/// * `next_ssa` - Monotonic SSA counter.
+/// * `new_ops` - Output operation buffer.
+///
+/// # Returns
+/// Coerced call result [`SsaVal`] matching `res.ty`.
+fn emit_closure_array_direct_call(
+    cl_op: SsaVal,
+    shape: &HomogeneousClosureShape,
+    site: ClosureArrayCallSite<'_>,
+    next_ssa: &mut u32,
+    new_ops: &mut Vec<OpKind>,
+) -> SsaVal {
+    let (param_tys, ret_tys, supplied, res) = site;
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+    let cl_val = coerce_hloml_val(cl_op, val_ty, next_ssa, new_ops);
+    let mut full_args = Vec::with_capacity(param_tys.len());
+    for (cap_idx, &cap_pty) in param_tys.iter().take(shape.num_caps).enumerate() {
+        let word_ofs = i64::try_from(cap_idx.saturating_add(2)).unwrap_or(2);
+        let raw_c = SsaVal {
+            id: *next_ssa,
+            ty: MlirType::Builtin(BuiltinScalarType::I64),
+        };
+        *next_ssa = next_ssa.saturating_add(1);
+        new_ops.push(OpKind::Generic {
+            op_name: String::from("arith.constant"),
+            operands: Vec::new(),
+            results: vec![raw_c],
+            attrs: vec![(String::from("value"), MlirAttr::I64(word_ofs))],
+        });
+        let idx_int = SsaVal {
+            id: *next_ssa,
+            ty: MlirType::Hloml(HlomlType::Int),
+        };
+        *next_ssa = next_ssa.saturating_add(1);
+        new_ops.push(OpKind::Generic {
+            op_name: String::from("hloml.const_int"),
+            operands: vec![raw_c],
+            results: vec![idx_int],
+            attrs: Vec::new(),
+        });
+        let raw_cap = SsaVal {
+            id: *next_ssa,
+            ty: val_ty,
+        };
+        *next_ssa = next_ssa.saturating_add(1);
+        new_ops.push(OpKind::Generic {
+            op_name: String::from("hloml.project_field"),
+            operands: vec![cl_val, idx_int],
+            results: vec![raw_cap],
+            attrs: Vec::new(),
+        });
+        full_args.push(coerce_hloml_val(raw_cap, cap_pty, next_ssa, new_ops));
+    }
+    for (&sup_arg, &arg_pty) in supplied.iter().zip(param_tys.iter().skip(shape.num_caps)) {
+        full_args.push(coerce_hloml_val(sup_arg, arg_pty, next_ssa, new_ops));
+    }
+    let fn_ret_ty = ret_tys.first().copied().unwrap_or(res.ty);
+    let call_out = SsaVal {
+        id: *next_ssa,
+        ty: fn_ret_ty,
+    };
+    *next_ssa = next_ssa.saturating_add(1);
+    new_ops.push(OpKind::FuncCall {
+        callee: shape.callee.clone(),
+        args: full_args,
+        results: vec![call_out],
+    });
+    coerce_hloml_val(call_out, res.ty, next_ssa, new_ops)
+}
+
+/// Rewrites exact-arity `hloml.apply` sites fed by verified homogeneous closure arrays in `f`.
+///
+/// # Arguments
+/// * `f` - Mutable [`FunctionSpec`] to rewrite.
+/// * `fn_sigs` - Module signature table.
+///
+/// # Returns
+/// `true` if at least one `hloml.apply` site in `f` was rewritten to a direct `FuncCall`.
+fn rewrite_closure_array_applies_in_fn(
+    f: &mut FunctionSpec,
+    fn_sigs: &HomogeneousFnSigMap,
+) -> bool {
+    let (mut alias_root, shapes) = collect_fn_closure_shapes(f);
+    let cands = collect_verified_closure_arrays(f, &alias_root, &shapes);
+    if cands.is_empty() {
+        return false;
+    }
+    let mut slot_shapes: BTreeMap<u32, HomogeneousClosureShape> = BTreeMap::new();
+    let mut subst: BTreeMap<u32, SsaVal> = BTreeMap::new();
+    let mut next_ssa = f.num_ssa_vals;
+    let mut changed = false;
+
+    for blk in &mut f.blocks {
+        let old_ops = std::mem::take(&mut blk.ops);
+        let mut new_ops = Vec::with_capacity(old_ops.len());
+        for mut op in old_ops {
+            rewrite_op_operands(&mut op, &subst);
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                ..
+            } = &op
+            {
+                let res = hloml_op_at(results, 0);
+                match op_name.as_str() {
+                    "hloml.box_val" | "hloml.unbox_val" => {
+                        let src = hloml_op_at(operands, 0).id;
+                        let r = alias_root.get(&src).copied().unwrap_or(src);
+                        alias_root.insert(res.id, r);
+                    }
+                    "hloml.array_get" => {
+                        let arr_id = hloml_op_at(operands, 0).id;
+                        let arr_r = alias_root.get(&arr_id).copied().unwrap_or(arr_id);
+                        if let Some(sh) = cands.get(&arr_r) {
+                            slot_shapes.insert(res.id, sh.clone());
+                        }
+                    }
+                    "hloml.apply" => {
+                        let cl_op = hloml_op_at(operands, 0);
+                        let cl_r = alias_root.get(&cl_op.id).copied().unwrap_or(cl_op.id);
+                        let supplied = operands.get(1..).unwrap_or_default();
+                        if let Some(sh) = slot_shapes.get(&cl_r)
+                            && supplied.len() == sh.arity
+                            && let Some((param_tys, ret_tys)) = fn_sigs.get(&sh.callee)
+                            && param_tys.len() == sh.num_caps.saturating_add(sh.arity)
+                        {
+                            let direct_val = emit_closure_array_direct_call(
+                                cl_op,
+                                sh,
+                                (param_tys, ret_tys, supplied, res),
+                                &mut next_ssa,
+                                &mut new_ops,
+                            );
+                            subst.insert(res.id, direct_val);
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            new_ops.push(op);
+        }
+        blk.ops = new_ops;
+    }
+    f.num_ssa_vals = next_ssa;
+    changed
+}
+
+/// Devirtualizes exact-arity `hloml.apply` calls on closures loaded from non-escaping local arrays
+/// (`Array.init`, `Array.make`, `[| ... |]`) whose elements all share a single `(callee, arity, num_caps)`.
+///
+/// # Arguments
+/// * `module_spec` - Mutable [`MlirModuleSpec`] to optimize in place.
+///
+/// # Returns
+/// `true` if at least one closure-table `hloml.apply` in `module_spec` was rewritten to a direct `FuncCall`.
+pub fn devirtualize_homogeneous_closure_arrays(module_spec: &mut MlirModuleSpec) -> bool {
+    let fn_sigs: HomogeneousFnSigMap = module_spec
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.sym_name.clone(),
+                (f.arg_types.clone(), f.ret_types.clone()),
+            )
+        })
+        .collect();
+    let mut any_changed = false;
+    for f in &mut module_spec.functions {
+        if rewrite_closure_array_applies_in_fn(f, &fn_sigs) {
+            any_changed = true;
+        }
+    }
+    any_changed
+}
+
+/// Checks whether `f` contains an effect-handler or exception-try region op.
+///
+/// # Arguments
+/// * `f` - Inspected [`FunctionSpec`].
+///
+/// # Returns
+/// `true` if `f` contains `hloml.match_with_deep`, `hloml.match_with_shallow`, or `hloml.try_region`.
+fn fn_has_handler_or_try_op(f: &FunctionSpec) -> bool {
+    f.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+        matches!(
+            op,
+            OpKind::Generic { op_name, .. }
+                if matches!(
+                    op_name.as_str(),
+                    "hloml.match_with_deep" | "hloml.match_with_shallow" | "hloml.try_region"
+                )
+        )
+    })
+}
+
+/// Inlines private, non-recursive, environment-free single-call helper functions (`<= 16` blocks,
+/// `<= 100` ops) after scalar loop unboxing so helpers containing loops (`energy` in `nbody` or
+/// closure-table builders like `build_stage_table`) expose local array shapes in their sole caller.
+///
+/// # Arguments
+/// * `module_spec` - Mutable [`MlirModuleSpec`] to transform in place.
+/// * `env_captured` - Closure symbols capturing non-empty environments (preserved out-of-line).
+fn inline_single_call_private_helpers(
+    module_spec: &mut MlirModuleSpec,
+    env_captured: &BTreeSet<String>,
+) {
+    let mut call_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for f in &module_spec.functions {
+        for blk in &f.blocks {
+            for op in &blk.ops {
+                if let OpKind::FuncCall { callee, .. } = op {
+                    let entry = call_counts.entry(callee.clone()).or_insert(0);
+                    *entry = entry.saturating_add(1);
+                }
+            }
+        }
+    }
+    let call_graph = build_module_call_graph(&module_spec.functions);
+    let candidates: BTreeMap<String, FunctionSpec> = module_spec
+        .functions
+        .iter()
+        .filter(|f| {
+            f.visibility == SymbolVisibility::Private
+                && !f.blocks.is_empty()
+                && f.blocks.len() <= 16
+                && total_ops_in_fn(f) <= 100
+                && !f.sym_name.contains("__modspec_")
+                && !env_captured.contains(&f.sym_name)
+                && call_counts.get(&f.sym_name).copied() == Some(1)
+                && !call_graph_reaches(&call_graph, &f.sym_name, &f.sym_name)
+                && (fn_contains_generic_op(f, "hloml.float_array_get")
+                    || fn_contains_generic_op(f, "hloml.float_array_set")
+                    || fn_contains_generic_op(f, "hloml.make_closure"))
+                && !fn_has_handler_or_try_op(f)
+        })
+        .map(|f| (f.sym_name.clone(), f.clone()))
+        .collect();
+    if candidates.is_empty() {
+        return;
+    }
+
+    for f in &mut module_spec.functions {
+        let host_sym = f.sym_name.clone();
+        while f.blocks.len() <= 24
+            && let Some((site, c_args, c_res, callee_fn)) =
+                f.blocks.iter().enumerate().find_map(|(b_idx, blk)| {
+                    blk.ops.iter().enumerate().find_map(|(o_idx, op)| match op {
+                        OpKind::FuncCall {
+                            callee,
+                            args,
+                            results,
+                        } if callee != &host_sym => candidates
+                            .get(callee)
+                            .map(|cf| ((b_idx, o_idx), args.clone(), results.clone(), cf.clone())),
+                        OpKind::Generic { .. }
+                        | OpKind::CfBr { .. }
+                        | OpKind::CfCondBr { .. }
+                        | OpKind::FuncCall { .. }
+                        | OpKind::FuncReturn { .. } => None,
+                    })
+                })
+        {
+            clone_and_inline_call_site(f, site, (&c_args, &c_res), &callee_fn);
+            fold_pack_unpack_and_box_in_fn(f);
+        }
+    }
 }
 
 /// Runs [`optimize_hloml`] (including [`stack_alloc_locals`]) for full `hloml -> oml` (`-O2`/`-O3`) compilation.

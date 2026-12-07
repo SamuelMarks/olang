@@ -236,7 +236,7 @@ fn olang_opt_pass_pipelines_cover_all_flags_and_inputs() -> OlangResult<()> {
 
     let oml_sp_args = OlangOptArgs::parse(&[String::from("--convert-oml-to-llvm-statepoints")])?;
     let mut b_sp = MeliorBackend::new();
-    let sp_out = execute_olang_opt(&oml_sp_args, &mem, &oml_opt_out, &mut b_sp)?;
+    let sp_out = execute_olang_opt(&oml_sp_args, &mem, oml_src, &mut b_sp)?;
     check(
         sp_out.contains("statepoint-example"),
         "--convert-oml-to-llvm-statepoints emits statepoint GC attribute",

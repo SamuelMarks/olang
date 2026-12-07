@@ -5,7 +5,7 @@ use std::ffi::c_char;
 use std::fmt::Write as _;
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
@@ -219,8 +219,17 @@ pub unsafe extern "C" fn olang_rt_register_llvm_stackmap_range(
     });
 }
 
+/// Guards lazy one-time registration of the running executable's `.llvm_stackmaps` section.
+static EXECUTABLE_STACKMAPS_REGISTERED: OnceLock<()> = OnceLock::new();
+
+/// Lazily registers all linker-concatenated `.llvm_stackmaps` / `__llvm_stackmaps` tables present
+/// in the running executable image on the first GC or stack-root walk.
+pub(crate) fn ensure_linked_executable_stackmaps_registered() {
+    let () = *EXECUTABLE_STACKMAPS_REGISTERED.get_or_init(register_linked_executable_stackmaps);
+}
+
 /// Registers all linker-concatenated `.llvm_stackmaps` / `__llvm_stackmaps` tables present in the
-/// running executable image prior to `@olang_program_entry` execution.
+/// running executable image.
 fn register_linked_executable_stackmaps() {
     #[cfg(target_vendor = "apple")]
     {
@@ -422,7 +431,6 @@ pub unsafe extern "C" fn olang_rt_run_main(
     };
     let main_anchor: u64 = 0;
     let main_top = (&raw const main_anchor).addr();
-    register_linked_executable_stackmaps();
     super::with_thread_domain(|tctx| tctx.hw_fibers.update_root_stack_top(main_top));
     let ds = ensure_thread_domain_ptr();
     let outcome = catch_caml_exception(|| {
@@ -440,8 +448,10 @@ pub unsafe extern "C" fn olang_rt_run_main(
             for ch_id in open_output_channel_ids() {
                 let _ = flush_channel_by_id(ch_id);
             }
-            let _ = std::io::stdout().flush();
-            let _ = std::io::stderr().flush();
+            // SAFETY: `fflush(NULL)` flushes any open C stdio streams without initializing Rust `LineWriter`s.
+            unsafe {
+                let _ = libc::fflush(core::ptr::null_mut());
+            }
             0
         }
         ArchCatchOutcome::Raised(bits) => {
@@ -537,7 +547,7 @@ fn box_f64(val: f64) -> i64 {
         .cast_signed()
 }
 
-/// Allocates an OCaml `String_tag` block initialized from `bytes`.
+/// Allocates an OCaml `String_tag` block on the non-moving major heap initialized from `bytes`.
 ///
 /// # Arguments
 /// * `bytes` - Source byte slice.
@@ -548,6 +558,25 @@ fn alloc_str_bits(bytes: &[u8]) -> i64 {
     let rv = or_raise_invalid_arg(with_global_inner(|inner| {
         inner.major_heap.alloc_string(bytes)
     }));
+    rv.raw().cast_signed()
+}
+
+/// Allocates an OCaml `String_tag` block in the young nursery (falling back to major heap for large strings).
+///
+/// # Arguments
+/// * `bytes` - Source byte slice.
+///
+/// # Returns
+/// Raw `i64` `RuntimeValue` bits.
+fn alloc_young_str_bits(bytes: &[u8]) -> i64 {
+    let wosize_words = (bytes.len() / 8).saturating_add(1);
+    let rv = or_raise_invalid_arg(alloc_block_internal(
+        wosize_words,
+        BlockTag::String.to_byte(),
+        AllocTarget::YoungPreferred,
+    ));
+    // SAFETY: `rv` was freshly allocated with `wosize_words` words and `BlockTag::String`.
+    or_raise_invalid_arg(unsafe { rv.init_string_bytes(bytes) });
     rv.raw().cast_signed()
 }
 
@@ -1074,7 +1103,7 @@ fn dispatch_format_and_parse_prim(prim: &str, params: &[i64]) -> Option<i64> {
             } else {
                 format!("{n}")
             };
-            Some(alloc_str_bits(formatted.as_bytes()))
+            Some(alloc_young_str_bits(formatted.as_bytes()))
         }
         "caml_int_of_string"
         | "caml_int64_of_string"
@@ -1106,7 +1135,7 @@ fn dispatch_format_and_parse_prim(prim: &str, params: &[i64]) -> Option<i64> {
         }
         "caml_format_float" => {
             let s = format_g12_float(arg_f64(params, 1));
-            Some(alloc_str_bits(s.as_bytes()))
+            Some(alloc_young_str_bits(s.as_bytes()))
         }
         "caml_float_of_string" => {
             // SAFETY: `params[0]` is a live `String_tag` block.
@@ -1759,4 +1788,209 @@ unsafe fn olang_rt_stdlib_prim_inner(
         "Failure",
         &format!("unsupported runtime primitive '{prim}'"),
     )
+}
+
+/// Direct `caml_ml_string_length` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState` (unused; ABI-uniform with `oml.direct_call`).
+/// * `s_bits` - Tagged `String_tag` block word.
+///
+/// # Returns
+/// Tagged 63-bit byte length.
+///
+/// # Safety
+/// Caller must pass a live `String_tag` block in `s_bits`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_io_string_len(ds: *mut CamlDomainState, s_bits: i64) -> i64 {
+    let _ = ds;
+    // SAFETY: `s_bits` is a live `String_tag` block.
+    let len = or_raise_invalid_arg(unsafe {
+        RuntimeValue::from_raw(s_bits.cast_unsigned()).string_len()
+    });
+    RuntimeValue::from_i64_wrapping(i64::try_from(len).unwrap_or(0))
+        .raw()
+        .cast_signed()
+}
+
+/// Direct `caml_format_int` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `fmt_bits` - Format `String_tag` block (`"%d"`, `"%x"`, `"%X"`, `"%o"`, `"%u"`).
+/// * `n_bits` - Tagged 63-bit integer to format.
+///
+/// # Returns
+/// Newly allocated `String_tag` block word.
+///
+/// # Safety
+/// Caller must pass a live `String_tag` block in `fmt_bits`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_io_format_int(
+    ds: *mut CamlDomainState,
+    fmt_bits: i64,
+    n_bits: i64,
+) -> i64 {
+    let _ = ds;
+    dispatch_format_and_parse_prim("caml_format_int", &[fmt_bits, n_bits]).unwrap_or(1)
+}
+
+/// Direct `caml_ml_open_descriptor_out` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `fd_bits` - Tagged file descriptor integer (`1` = `stdout`, `2` = `stderr`).
+///
+/// # Returns
+/// Tagged channel handle integer.
+///
+/// # Safety
+/// Safe for any tagged 63-bit descriptor integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_io_open_desc_out(ds: *mut CamlDomainState, fd_bits: i64) -> i64 {
+    let _ = ds;
+    dispatch_channel_out_prim("caml_ml_open_descriptor_out", &[fd_bits]).unwrap_or(1)
+}
+
+/// Direct `caml_ml_output` / `caml_ml_output_bytes` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `ch_bits` - Tagged output channel handle.
+/// * `buf_bits` - Source `String_tag` block word.
+/// * `pos_bits` - Tagged start byte offset.
+/// * `len_bits` - Tagged byte count.
+///
+/// # Returns
+/// `Val_unit` (`1`).
+///
+/// # Safety
+/// Caller must pass a live `String_tag` block in `buf_bits`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_io_output(
+    ds: *mut CamlDomainState,
+    ch_bits: i64,
+    buf_bits: i64,
+    pos_bits: i64,
+    len_bits: i64,
+) -> i64 {
+    let _ = ds;
+    dispatch_channel_out_prim("caml_ml_output", &[ch_bits, buf_bits, pos_bits, len_bits])
+        .unwrap_or(1)
+}
+
+/// Direct `caml_ml_output_char` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `ch_bits` - Tagged output channel handle.
+/// * `byte_bits` - Tagged character code (`0..=255`).
+///
+/// # Returns
+/// `Val_unit` (`1`).
+///
+/// # Safety
+/// Safe for any tagged channel handle and byte integer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_io_output_char(
+    ds: *mut CamlDomainState,
+    ch_bits: i64,
+    byte_bits: i64,
+) -> i64 {
+    let _ = ds;
+    dispatch_channel_out_prim("caml_ml_output_char", &[ch_bits, byte_bits]).unwrap_or(1)
+}
+
+/// Domain-safe global flag controlling whether `Hashtbl.create` randomizes seeds by default.
+static HASHTBL_RANDOMIZED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Domain-safe SplitMix-style counter producing distinct non-zero `Hashtbl` seeds.
+static HASHTBL_SEED_COUNTER: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0x517c_c1b7);
+
+/// Executes `Hashtbl` randomization control operations (`0` = randomize, `1` = query, `2` = fresh seed).
+///
+/// # Arguments
+/// * `cmd` - Untagged command code (`0`, `1`, or `2`).
+///
+/// # Returns
+/// Raw tagged `RuntimeValue` result (`i64`).
+fn exec_hashtbl_ctl(cmd: i64) -> i64 {
+    use std::sync::atomic::Ordering;
+    match cmd {
+        0 => {
+            HASHTBL_RANDOMIZED.store(true, Ordering::SeqCst);
+            RuntimeValue::UNIT.raw().cast_signed()
+        }
+        1 => RuntimeValue::from_bool(HASHTBL_RANDOMIZED.load(Ordering::SeqCst))
+            .raw()
+            .cast_signed(),
+        _ => {
+            let raw = HASHTBL_SEED_COUNTER.fetch_add(0x27d4_eb2f, Ordering::SeqCst);
+            let mixed = (raw ^ (raw >> 15)).wrapping_mul(0x1656_67b1);
+            let res = (mixed ^ (mixed >> 13)) & 0x3fff_ffff;
+            let non_zero = res | 1;
+            RuntimeValue::from_i64_wrapping(non_zero)
+                .raw()
+                .cast_signed()
+        }
+    }
+}
+
+/// Direct `caml_ml_flush` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `ch_bits` - Tagged output channel handle.
+///
+/// # Returns
+/// `Val_unit` (`1`).
+///
+/// # Safety
+/// Safe for any tagged output channel handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_io_flush(ds: *mut CamlDomainState, ch_bits: i64) -> i64 {
+    let _ = ds;
+    dispatch_channel_out_prim("caml_ml_flush", &[ch_bits]).unwrap_or(1)
+}
+
+/// Direct `caml_make_vect` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `len_bits` - Tagged length integer.
+/// * `init_bits` - Initial element `RuntimeValue`.
+///
+/// # Returns
+/// Allocated OCaml array `RuntimeValue` (`i64`).
+///
+/// # Safety
+/// Caller must pass valid OCaml `RuntimeValue` bit patterns for `len_bits` and `init_bits`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_make_vect(
+    ds: *mut CamlDomainState,
+    len_bits: i64,
+    init_bits: i64,
+) -> i64 {
+    let _ = ds;
+    let anchor: u64 = 0;
+    super::concurrency_and_gc::make_vect_from_raw(len_bits, init_bits, (&raw const anchor).addr())
+}
+
+/// Direct `Hashtbl` randomization/seed control entrypoint avoiding module-state closure captures.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `cmd_bits` - Tagged integer command (`0` = `randomize`, `1` = `is_randomized`, `2` = `fresh_seed`).
+///
+/// # Returns
+/// Tagged integer/boolean/unit result (`i64`).
+///
+/// # Safety
+/// Safe for any tagged 63-bit integer `cmd_bits`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_hashtbl_ctl(ds: *mut CamlDomainState, cmd_bits: i64) -> i64 {
+    let _ = ds;
+    exec_hashtbl_ctl(cmd_bits >> 1)
 }

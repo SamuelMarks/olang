@@ -139,7 +139,7 @@ val const_num : int
 exception Boom
 module Sub : sig val z : int end
 ";
-    let lib_ml = r"
+    let lib_ml = r#"
 module type S = sig val k : int end
 let priv_helper (n : int) : int = n + 10
 let entry (x : int) : int = x + 1
@@ -166,15 +166,25 @@ let use_first_class (xs : int) : int =
   let local_shadow = 5 in
   let entry = 99 in
   let shadow_fn () = entry + local_shadow in
+  let cap_shadow = fun y -> local_shadow + y in
   let* a = shadow_fn () in
   let shadow_sub = fun z ->
     let inc = z + 1 in
     inc
   in
-  f xs + priv_helper a + entry + shadow_sub xs
+  f xs + priv_helper a + entry + shadow_sub xs + cap_shadow 0
 exception Boom
-module Sub = struct let z = 0 end
-";
+external poly_id_priv : 'a. 'a -> 'a = "%identity"
+external lbl_ext_priv : x:int -> int = "%identity"
+module Sub = struct
+  module Inner = struct let q = 0 end
+  let z = 0
+end
+open Sub.Inner
+module Stdlib = struct let local_std = 1 end
+open Stdlib
+module SelfAlias = Mylib
+"#;
     let (lib_sum, lib_ir) =
         compile_virtual_unit(&fs, &dir, "mylib", Some(lib_mli), lib_ml, &empty_tbl)?;
 
@@ -189,8 +199,8 @@ let wrap_id (v : 'a) : 'a = id_poly v
 "#;
     let (stdlib_sum, _) = compile_virtual_unit(&fs, &dir, "stdlib", None, stdlib_src, &empty_tbl)?;
     check(
-        stdlib_sum.exported_symbols.len() == 4,
-        "Stdlib exports 4 fns",
+        stdlib_sum.exported_symbols.len() == 5,
+        "Stdlib exports 5 fns",
     )?;
 
     let mut base_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Enabled);
@@ -255,7 +265,7 @@ let take_mod (module M : S) : int = M.k
         "FuncParam::Module unboxed cleanly in build_public_direct_fn_spec",
     )?;
 
-    let nometa_src = "let ext_only (x : int) : int = x + 3";
+    let nometa_src = "open Stdlib\nmodule StdAlias = Stdlib\nlet ext_only (x : int) : int = x + 3";
     let _ = compile_virtual_unit(fs, dir, "nometa", None, nometa_src, base_tbl)?;
 
     let mut direct_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Disabled);
@@ -1464,6 +1474,174 @@ fn wave01a_ocmx_unit_lookup_edge_branches_covered() -> OlangResult<()> {
             &mut ctx, &mut fb, u, f, slice, val_ty,
         )?;
         check(out.is_none(), "edge ocmx call returns None cleanly")?;
+    }
+    Ok(())
+}
+
+/// Covers `Array.init`, `Array.fold_left`, `classify_generic_array_elem`, `Queue`/`Hashtbl`/`List`
+/// self-unit & missing-`.ocmx` guards, and closed-ADT exhaustiveness branches in `pattern_compile`.
+///
+/// # Errors
+/// Returns [`OlangError`] on sema, lowering, or assertion failure.
+#[test]
+fn wave04a_array_container_and_closed_adt_pattern_branches_covered() -> OlangResult<()> {
+    let fs = InMemoryFs::new();
+    let dir = PathBuf::from("/wave04a_stdlib");
+    let full_tbl = build_stdlib_container_ocmx_table(&fs, &dir)?;
+    let cfg = SemaConfig {
+        include_dirs: vec![dir.clone()],
+        emit_ocmi_output: None,
+    };
+    let empty_ocmx = ImportedOcmxTable::new(CrossModuleInlineMode::Disabled);
+    let src = r"
+module M = struct
+  let n = 4
+end
+
+type unb = U of int [@@unboxed]
+type _ gadt2 = GI : int -> int gadt2 | GB : bool -> bool gadt2
+type lpair = LP1 of (x:int * int) | LP2
+type rec1 = { rf : int }
+type rwrap = RW1 of rec1 | RW2
+type (_, _) eq_w = ReflW : ('a, 'a) eq_w
+type maybe_void = HasVoid of (int, string) eq_w | NoVoid
+
+let test_array_init_and_fold
+    (dyn_n : int)
+    (poly_gen : int -> 'a)
+    (poly_step : 'acc -> 'a -> 'acc)
+    (poly_init : 'acc)
+    (poly_arr : 'a array)
+    (unb_arr : unb array) =
+  let c_pos = 3 in
+  let a1 = Array.init 4 (fun i -> i + 1) in
+  let a2 = Array.init c_pos (fun i -> float_of_int i) in
+  let a3 = Array.init 0 (fun i -> i) in
+  let a4 = Array.init M.n (fun i -> i) in
+  let a5 = Array.init dyn_n (fun i -> i + 2) in
+  let a6 = Array.init (1 + 2) (fun i -> float_of_int i) in
+  let a_poly = Array.init 2 poly_gen in
+  let s_int = Array.fold_left (fun acc x -> acc + x) 0 a1 in
+  let s_flt = Array.fold_left (fun acc x -> acc +. x) 0.0 a2 in
+  let s_poly = Array.fold_left poly_step poly_init poly_arr in
+  let u0 = Array.unsafe_get unb_arr 0 in
+  (a3, a4, a5, a6, a_poly, s_int, s_flt, s_poly, u0)
+
+let test_closed_adt_exhaustiveness
+    (type a)
+    (g : a gadt2)
+    (lp : lpair)
+    (rw : rwrap)
+    (mv : maybe_void)
+    (opt : int option)
+    (pair_opt : (int * int) option)
+    (xs : int list) : int =
+  let g_v = match g with GI k -> k | GB b -> if b then 1 else 0 in
+  let lp_v = match lp with LP1 (~x, _) -> x | LP2 -> 0 in
+  let pt_v = match pair_opt with Some (0, y) -> y | None -> 0 in
+  let rw_ok = match rw with RW1 { rf } -> rf | RW2 -> 0 in
+  let rw_ref = match rw with RW1 { rf = 0 } -> 1 | RW2 -> 2 in
+  let mv_v = match mv with NoVoid -> 0 | HasVoid _ -> . in
+  let grd_v = match opt with Some x when x > 0 -> x | None -> 0 in
+  let cst_v = match opt with (Some x : int option) -> x | None -> 0 in
+  let dup_v = match opt with Some x -> x | Some y -> y in
+  let l_hd = match xs with [] -> 0 | 0 :: _ -> 1 in
+  let l_tl = match xs with [] -> 0 | h :: [] -> h in
+  let l_nil_last = match xs with h :: _ -> h | [] -> 0 in
+  g_v + lp_v + pt_v + rw_ok + rw_ref + mv_v + grd_v + cst_v + dup_v + l_hd + l_tl + l_nil_last
+";
+    let cov_path = dir.join("wave04a_cov.ml");
+    fs.write_bytes(&cov_path, src.as_bytes())?;
+    let typed = check_implementation(&cov_path, src, &cfg, Some(&fs))?;
+    let (spec, _) = lower_typed_module_with_ocmx(&typed, &empty_ocmx)?;
+    check(
+        !spec.functions.is_empty(),
+        "wave04a array & pattern branches lowered",
+    )?;
+
+    verify_self_unit_and_classify_array_elem_fallbacks(&fs, &dir, &cfg, (&empty_ocmx, &full_tbl))
+}
+
+/// Covers self-unit guards (`Array`, `Queue`, `Hashtbl`, `List`), missing `.ocmx` fallbacks,
+/// and corrupted/non-`ARRAY` `expr_types` fallbacks in `classify_generic_array_elem`.
+///
+/// # Arguments
+/// * `fs` - Virtual [`InMemoryFs`] populated with stdlib `.ocmi`s.
+/// * `dir` - Virtual stdlib directory.
+/// * `cfg` - [`SemaConfig`] referencing `dir`.
+/// * `ocmx_pair` - `(empty_ocmx, full_ocmx)` [`ImportedOcmxTable`] pair.
+///
+/// # Errors
+/// Returns [`OlangError`] on sema, lowering, or assertion failure.
+fn verify_self_unit_and_classify_array_elem_fallbacks(
+    fs: &InMemoryFs,
+    dir: &Path,
+    cfg: &SemaConfig,
+    ocmx_pair: (&ImportedOcmxTable, &ImportedOcmxTable),
+) -> OlangResult<()> {
+    let (empty_ocmx, full_ocmx) = ocmx_pair;
+    let client_src = r"
+let run (q : int Queue.t) (t : (int, int) Hashtbl.t) =
+  let f1 = Float.of_int 1 +. Int.to_float 2 in
+  let i1 = Int.of_float f1 + Float.to_int f1 + int_of_float f1 in
+  let a = Array.fold_left ( + ) i1 (Array.init 1 (fun x -> x)) in
+  let qc = Queue.create () in
+  Queue.add 1 qc;
+  Queue.push 2 qc;
+  let ql = Queue.length qc in
+  let qt = Queue.take q + Queue.pop q in
+  let hf = Hashtbl.find_opt t 1 in
+  let li = List.fold_left ( + ) 0 (List.init 1 (fun x -> x)) in
+  (a, ql, qt, hf, li)
+";
+    let client_path = dir.join("container_client.ml");
+    fs.write_bytes(&client_path, client_src.as_bytes())?;
+    let mut client_typed = check_implementation(&client_path, client_src, cfg, Some(fs))?;
+    let _ = lower_typed_module_with_ocmx(&client_typed, full_ocmx)?;
+    for self_unit in ["Client", "Array", "Queue", "Hashtbl", "List"] {
+        client_typed.unit_name = String::from(self_unit);
+        let (sp, _) = lower_typed_module_with_ocmx(&client_typed, empty_ocmx)?;
+        check(!sp.functions.is_empty(), self_unit)?;
+    }
+
+    // Exercise `classify_generic_array_elem` fallbacks when `arr_expr` has:
+    // (1) missing `expr_types` entry, (2) non-`Ty::Constr` (`Ty::Var`), (3) non-`ARRAY` `Ty::Constr` (`LIST`).
+    for mode in 0..3_u8 {
+        let mut arr_t = check_implementation(
+            Path::new("arr_elem_fb.ml"),
+            "let f (xs : int array) = Array.unsafe_get xs 0",
+            &SemaConfig::default(),
+            None,
+        )?;
+        let (_, var_ty) = arr_t
+            .arena
+            .fresh_var(olang_types::compiler::TypeLevel::ROOT);
+        let non_array_constr = arr_t.arena.alloc(olang_sema::types::Ty::Constr {
+            stamp: olang_sema::types::builtin_stamps::LIST,
+            display_name: String::from("list"),
+            args: Vec::new(),
+        });
+        if let Some(unit) = &arr_t.ast_unit {
+            for &eid in arr_t.expr_types.clone().keys() {
+                if let Ok(node) = unit.arena.get(eid)
+                    && matches!(node.kind, olang_syntax::ast::Expr::Ident(ref q) if q.module_path.is_none())
+                {
+                    match mode {
+                        0 => {
+                            let _ = arr_t.expr_types.remove(&eid);
+                        }
+                        1 => {
+                            let _ = arr_t.expr_types.insert(eid, var_ty);
+                        }
+                        _ => {
+                            let _ = arr_t.expr_types.insert(eid, non_array_constr);
+                        }
+                    }
+                }
+            }
+        }
+        let (sp, _) = lower_typed_module_with_ocmx(&arr_t, empty_ocmx)?;
+        check(!sp.functions.is_empty(), "arr_elem_fb lowered")?;
     }
     Ok(())
 }

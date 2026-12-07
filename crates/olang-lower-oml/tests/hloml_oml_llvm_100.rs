@@ -347,7 +347,12 @@ module {
     %rf1 = "hloml.external_call"(%rf0) {primitive = "%field1"} : (!hloml.val) -> !hloml.val
     %rof = "hloml.external_call"(%rf1, %x) {primitive = "%obj_field"} : (!hloml.val, !hloml.val) -> !hloml.val
     %ros = "hloml.external_call"(%rof, %x, %x) {primitive = "%obj_set_field"} : (!hloml.val, !hloml.val, !hloml.val) -> !hloml.val
-    %r1 = "hloml.external_call"(%ros) {primitive = "caml_ml_flush"} : (!hloml.val) -> !hloml.val
+    %rsl = "hloml.external_call"(%ros) {primitive = "caml_ml_string_length"} : (!hloml.val) -> !hloml.val
+    %rfi = "hloml.external_call"(%rsl, %x) {primitive = "caml_format_int"} : (!hloml.val, !hloml.val) -> !hloml.val
+    %rod = "hloml.external_call"(%rfi) {primitive = "caml_ml_open_descriptor_out"} : (!hloml.val) -> !hloml.val
+    %rou = "hloml.external_call"(%rod, %rfi, %x, %x) {primitive = "caml_ml_output"} : (!hloml.val, !hloml.val, !hloml.val, !hloml.val) -> !hloml.val
+    %roc = "hloml.external_call"(%rod, %rou) {primitive = "caml_ml_output_char"} : (!hloml.val, !hloml.val) -> !hloml.val
+    %r1 = "hloml.external_call"(%roc) {primitive = "caml_ml_flush"} : (!hloml.val) -> !hloml.val
     %r2 = "hloml.external_call"(%r1) {primitive = "caml_ba_num_dims"} : (!hloml.val) -> !hloml.val
     %r3 = "hloml.external_call"() {primitive = "caml_runtime_events_start"} : () -> !hloml.val
     %r4 = "hloml.external_call"(%r2, %r3) {primitive = "caml_compare"} : (!hloml.val, !hloml.val) -> !hloml.val
@@ -2119,4 +2124,348 @@ fn wave_02a_short_icmp_and_invalid_parse_covered() -> OlangResult<()> {
         parse_in_memory_llvm_text("bad_syntax", "not_mlir {{{", &session).is_err(),
         "parse_in_memory_llvm_text rejects syntax error",
     )
+}
+
+/// Covers polymorphic `hloml.array_{get,set}`, inline Murmur3-32 `caml_hash`, and bounded loop safepoint pruning.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn wave_04a_inline_caml_hash_poly_array_and_bounded_loop_safepoints_covered() -> OlangResult<()> {
+    let hloml_src = r#"
+module {
+  func.func @poly_arr_and_hash(%arr: !hloml.array, %idx: !hloml.int, %v: !hloml.val) -> !hloml.val {
+    %e = "hloml.array_get"(%arr, %idx) : (!hloml.array, !hloml.int) -> !hloml.val
+    %u = "hloml.array_set"(%arr, %idx, %v) : (!hloml.array, !hloml.int, !hloml.val) -> !hloml.unit
+    %r10 = arith.constant 10 : i64
+    %r100 = arith.constant 100 : i64
+    %r0 = arith.constant 0 : i64
+    %c10 = "hloml.const_int"(%r10) : (i64) -> !hloml.int
+    %c100 = "hloml.const_int"(%r100) : (i64) -> !hloml.int
+    %c0 = "hloml.const_int"(%r0) : (i64) -> !hloml.int
+    %h4 = "hloml.external_call"(%c10, %c100, %c0, %e) {noalloc = true, primitive = "caml_hash"} : (!hloml.int, !hloml.int, !hloml.int, !hloml.val) -> !hloml.int
+    %h1 = "hloml.external_call"(%e) {noalloc = true, primitive = "caml_hash"} : (!hloml.val) -> !hloml.int
+    %ig = "hloml.external_call"(%e) {primitive = "%ignore"} : (!hloml.val) -> !hloml.unit
+    %fi = "hloml.external_call"(%c10) {primitive = "%floatofint"} : (!hloml.int) -> !hloml.float
+    %iof = "hloml.external_call"(%fi) {primitive = "%intoffloat"} : (!hloml.float) -> !hloml.int
+    %mv = "hloml.external_call"(%c10, %e) {primitive = "caml_make_vect"} : (!hloml.int, !hloml.val) -> !hloml.array
+    %hc = "hloml.external_call"(%c0) {primitive = "caml_hashtbl_ctl"} : (!hloml.int) -> !hloml.int
+    %s0 = "hloml.int_add"(%h4, %h1) : (!hloml.int, !hloml.int) -> !hloml.int
+    %s1 = "hloml.int_add"(%s0, %iof) : (!hloml.int, !hloml.int) -> !hloml.int
+    %sum = "hloml.int_add"(%s1, %hc) : (!hloml.int, !hloml.int) -> !hloml.int
+    %out = "hloml.box_val"(%sum) : (!hloml.int) -> !hloml.val
+    return %out : !hloml.val
+  }
+}
+"#;
+    let parsed = parse_verified_mlir_to_spec(
+        "poly_arr_hash.mlir",
+        &VerifiedMlirText::new(String::from(hloml_src)),
+    )?;
+    let oml = convert_hloml_to_oml(&parsed)?;
+    check(
+        !oml.functions.is_empty(),
+        "poly array_get/set and 4-arg/1-arg caml_hash lowered cleanly",
+    )?;
+
+    verify_bounded_loop_and_acyclic_alloc_safepoint_edges()
+}
+
+/// Builds preheader operations for [`build_oml_loop_variant_fn`].
+///
+/// # Arguments
+/// * `bounds` - `(init_n, bound_n, step_n)` constants.
+/// * `mode` - Loop variant selector.
+///
+/// # Returns
+/// Preheader [`OpKind`] vector.
+fn build_oml_loop_pre_ops(bounds: (i64, i64, i64), mode: u8) -> Vec<OpKind> {
+    let (init_n, bound_n, step_n) = bounds;
+    let ds_t = MlirType::Oml(OmlType::DomainState);
+    let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
+    let i1_t = MlirType::Builtin(BuiltinScalarType::I1);
+    let v = |id: u32, ty: MlirType| SsaVal { id, ty };
+    let c_i64 = |id: u32, n: i64| OpKind::Generic {
+        op_name: String::from("arith.constant"),
+        operands: Vec::new(),
+        results: vec![v(id, i64_t)],
+        attrs: vec![(String::from("value"), MlirAttr::I64(n))],
+    };
+    let mut pre_ops = vec![
+        OpKind::Generic {
+            op_name: String::from("oml.poll_safepoint"),
+            operands: vec![v(0, ds_t)],
+            results: Vec::new(),
+            attrs: Vec::new(),
+        },
+        c_i64(1, init_n),
+        c_i64(2, bound_n),
+        c_i64(5, step_n),
+    ];
+    if mode == 1 {
+        pre_ops.push(OpKind::Generic {
+            op_name: String::from("arith.constant"),
+            operands: Vec::new(),
+            results: vec![v(9, i1_t)],
+            attrs: vec![(String::from("value"), MlirAttr::Flag(AttrFlag::Enabled))],
+        });
+        pre_ops.push(OpKind::CfCondBr {
+            cond: v(9, i1_t),
+            true_dest: BlockId::new(1),
+            true_args: vec![v(1, i64_t)],
+            false_dest: BlockId::new(1),
+            false_args: vec![v(2, i64_t)],
+        });
+    } else {
+        pre_ops.push(OpKind::CfBr {
+            dest: BlockId::new(1),
+            args: if mode == 2 {
+                vec![v(1, i64_t), v(1, i64_t)]
+            } else {
+                vec![v(1, i64_t)]
+            },
+        });
+    }
+    pre_ops
+}
+
+/// Builds one synthetic 4-block `oml` loop [`FunctionSpec`] identified by `mode`.
+///
+/// # Arguments
+/// * `name` - Function symbol name.
+/// * `bounds` - `(init_n, bound_n, step_n)` constants.
+/// * `mode` - Loop variant selector (`0` = normal, `1` = cond backedge, `2` = other base, `3` = bad exit).
+/// * `body_extra` - Optional extra op in the loop body.
+///
+/// # Returns
+/// Synthetic [`FunctionSpec`].
+fn build_oml_loop_variant_fn(
+    name: &str,
+    bounds: (i64, i64, i64),
+    mode: u8,
+    body_extra: Option<OpKind>,
+) -> FunctionSpec {
+    let ds_t = MlirType::Oml(OmlType::DomainState);
+    let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
+    let i1_t = MlirType::Builtin(BuiltinScalarType::I1);
+    let v = |id: u32, ty: MlirType| SsaVal { id, ty };
+    let poll = || OpKind::Generic {
+        op_name: String::from("oml.poll_safepoint"),
+        operands: vec![v(0, ds_t)],
+        results: Vec::new(),
+        attrs: Vec::new(),
+    };
+    let step_lhs = if mode == 2 { 8_u32 } else { 3_u32 };
+    let exit_blk = BlockId::new(if mode == 3 { 2 } else { 3 });
+    let mut body_ops = vec![OpKind::Generic {
+        op_name: String::from("llvm.add"),
+        operands: vec![v(step_lhs, i64_t), v(5, i64_t)],
+        results: vec![v(6, i64_t)],
+        attrs: Vec::new(),
+    }];
+    if let Some(extra) = body_extra {
+        body_ops.push(extra);
+    }
+    let latch_args = if mode == 2 {
+        vec![v(6, i64_t), v(6, i64_t)]
+    } else {
+        vec![v(6, i64_t)]
+    };
+    body_ops.push(if mode == 1 {
+        OpKind::CfCondBr {
+            cond: v(4, i1_t),
+            true_dest: BlockId::new(1),
+            true_args: latch_args.clone(),
+            false_dest: BlockId::new(1),
+            false_args: latch_args,
+        }
+    } else {
+        OpKind::CfBr {
+            dest: BlockId::new(1),
+            args: latch_args,
+        }
+    });
+    let pre_ops = build_oml_loop_pre_ops(bounds, mode);
+    let hdr_args = if mode == 2 {
+        vec![v(3, i64_t), v(8, i64_t)]
+    } else {
+        vec![v(3, i64_t)]
+    };
+    FunctionSpec {
+        sym_name: String::from(name),
+        visibility: SymbolVisibility::Public,
+        arg_types: vec![ds_t],
+        ret_types: vec![i64_t],
+        blocks: vec![
+            BlockSpec {
+                args: vec![v(0, ds_t)],
+                ops: pre_ops,
+            },
+            BlockSpec {
+                args: hdr_args,
+                ops: vec![
+                    poll(),
+                    OpKind::Generic {
+                        op_name: String::from("llvm.icmp"),
+                        operands: vec![v(3, i64_t), v(2, i64_t)],
+                        results: vec![v(4, i1_t)],
+                        attrs: vec![(String::from("predicate"), MlirAttr::I64(2))],
+                    },
+                    OpKind::CfCondBr {
+                        cond: v(4, i1_t),
+                        true_dest: BlockId::new(2),
+                        true_args: Vec::new(),
+                        false_dest: exit_blk,
+                        false_args: Vec::new(),
+                    },
+                ],
+            },
+            BlockSpec {
+                args: Vec::new(),
+                ops: body_ops,
+            },
+            BlockSpec {
+                args: Vec::new(),
+                ops: vec![OpKind::FuncReturn {
+                    operands: vec![v(3, i64_t)],
+                }],
+            },
+        ],
+        num_ssa_vals: 10,
+    }
+}
+
+/// Builds an acyclic allocating `FunctionSpec` ending in a non-tail call followed by `return %arg1`.
+///
+/// # Arguments
+/// * `name` - Function symbol name.
+/// * `call_op` - Call [`OpKind`] producing SSA `%4` before `return %1`.
+///
+/// # Returns
+/// Synthetic [`FunctionSpec`].
+fn build_acyclic_nontail_call_fn(name: &str, call_op: OpKind) -> FunctionSpec {
+    let ds_t = MlirType::Oml(OmlType::DomainState);
+    let val_t = MlirType::Oml(OmlType::Value);
+    let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
+    let v = |id: u32, ty: MlirType| SsaVal { id, ty };
+    FunctionSpec {
+        sym_name: String::from(name),
+        visibility: SymbolVisibility::Public,
+        arg_types: vec![ds_t, val_t],
+        ret_types: vec![val_t],
+        blocks: vec![BlockSpec {
+            args: vec![v(0, ds_t), v(1, val_t)],
+            ops: vec![
+                OpKind::Generic {
+                    op_name: String::from("oml.poll_safepoint"),
+                    operands: vec![v(0, ds_t)],
+                    results: Vec::new(),
+                    attrs: Vec::new(),
+                },
+                OpKind::Generic {
+                    op_name: String::from("arith.constant"),
+                    operands: Vec::new(),
+                    results: vec![v(2, i64_t)],
+                    attrs: vec![(String::from("value"), MlirAttr::I64(1))],
+                },
+                OpKind::Generic {
+                    op_name: String::from("oml.alloc_small"),
+                    operands: vec![v(0, ds_t), v(2, i64_t), v(2, i64_t)],
+                    results: vec![v(3, val_t)],
+                    attrs: Vec::new(),
+                },
+                call_op,
+                OpKind::FuncReturn {
+                    operands: vec![v(1, val_t)],
+                },
+            ],
+        }],
+        num_ssa_vals: 5,
+    }
+}
+
+/// Builds synthetic `oml` [`FunctionSpec`]s covering every branch of `collect_bounded_leaf_loop_headers`,
+/// `verify_strict_positive_loop_iv`, and `every_acyclic_path_hits_alloc_safepoint`.
+///
+/// # Errors
+/// Returns [`OlangError`] on assertion failure.
+fn verify_bounded_loop_and_acyclic_alloc_safepoint_edges() -> OlangResult<()> {
+    use olang_lower_oml::oml_passes::prune_leaf_safepoints;
+
+    let ds_t = MlirType::Oml(OmlType::DomainState);
+    let val_t = MlirType::Oml(OmlType::Value);
+    let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
+    let v = |id: u32, ty: MlirType| SsaVal { id, ty };
+    let dcall_op = OpKind::Generic {
+        op_name: String::from("oml.direct_call"),
+        operands: vec![v(0, ds_t)],
+        results: vec![v(7, val_t)],
+        attrs: vec![(
+            String::from("callee"),
+            MlirAttr::SymRef(String::from("ext")),
+        )],
+    };
+    let alloc_op = OpKind::Generic {
+        op_name: String::from("oml.alloc_small"),
+        operands: vec![v(0, ds_t), v(1, i64_t), v(1, i64_t)],
+        results: vec![v(7, val_t)],
+        attrs: Vec::new(),
+    };
+    let spec = MlirModuleSpec {
+        functions: vec![
+            build_oml_loop_variant_fn("ok_bounded", (0, 16, 2), 0, None),
+            build_oml_loop_variant_fn("ok_cond_be", (0, 16, 2), 1, None),
+            build_oml_loop_variant_fn("zero_step", (0, 16, 0), 0, None),
+            build_oml_loop_variant_fn("other_base", (0, 16, 2), 2, None),
+            build_oml_loop_variant_fn("neg_init", (-2, 16, 2), 0, None),
+            build_oml_loop_variant_fn("huge_bound", (0, 20_000, 2), 0, None),
+            build_oml_loop_variant_fn("bad_exit_cfg", (0, 16, 2), 3, None),
+            build_oml_loop_variant_fn("loop_dcall", (0, 16, 2), 0, Some(dcall_op)),
+            build_oml_loop_variant_fn("loop_alloc", (0, 16, 2), 0, Some(alloc_op)),
+            build_oml_loop_variant_fn(
+                "loop_fcall",
+                (0, 16, 2),
+                0,
+                Some(OpKind::FuncCall {
+                    callee: String::from("ext"),
+                    args: vec![v(0, ds_t)],
+                    results: Vec::new(),
+                }),
+            ),
+            build_acyclic_nontail_call_fn(
+                "acyclic_nontail_ret",
+                OpKind::FuncCall {
+                    callee: String::from("ext_fn"),
+                    args: vec![v(0, ds_t)],
+                    results: vec![v(4, val_t)],
+                },
+            ),
+            build_acyclic_nontail_call_fn(
+                "acyclic_nontail_dcall",
+                OpKind::Generic {
+                    op_name: String::from("oml.direct_call"),
+                    operands: vec![v(0, ds_t)],
+                    results: vec![v(4, val_t)],
+                    attrs: vec![(
+                        String::from("callee"),
+                        MlirAttr::SymRef(String::from("ext_fn")),
+                    )],
+                },
+            ),
+        ],
+    };
+    let pruned = prune_leaf_safepoints(&spec);
+    let ok_fn = pruned
+        .functions
+        .iter()
+        .find(|f| f.sym_name == "ok_bounded")
+        .ok_or_else(|| OlangError::CliUsage {
+            tool: "wave_04a",
+            message: String::from("missing ok_bounded"),
+        })?;
+    let has_poll =
+        ok_fn.blocks.iter().flat_map(|b| &b.ops).any(
+            |op| matches!(op, OpKind::Generic { op_name, .. } if op_name == "oml.poll_safepoint"),
+        );
+    check(!has_poll, "ok_bounded loop safepoints pruned cleanly")
 }

@@ -18,7 +18,7 @@ use olang_lower_oml::{
 };
 use olang_mlir::{
     PersistentMlirSession, VerifiedMlirText,
-    builder::{FunctionSpec, MlirModuleSpec, SymbolVisibility},
+    builder::{FunctionSpec, MlirAttr, MlirModuleSpec, OpKind, SymbolVisibility},
     raw_mlir_module,
 };
 use olang_ports::{
@@ -225,6 +225,15 @@ pub struct PreparedStdlib {
     pub linked_units: Vec<LinkedUnitSpec>,
 }
 
+/// Indicates whether a post-optimization compilation unit retains live `Effect` runtime/module uses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectRuntimeUsage {
+    /// Unit still invokes `Effect` module symbols or low-level `oml` fiber operations.
+    RetainsEffectRuntime,
+    /// Unit references no `Effect` symbols or fiber operations (e.g. fused away by `hloml-fuse-local-effects`).
+    NoneOrFusedAway,
+}
+
 /// Complete compilation output for a single `.ml` implementation unit.
 pub struct CompiledMlUnit {
     /// Startup initialization descriptor (`@<Unit>__init`).
@@ -235,6 +244,71 @@ pub struct CompiledMlUnit {
     pub ocmx_summary: OcmxSummary,
     /// Non-fatal semantic diagnostics emitted while checking the unit.
     pub warnings: Vec<olang_sema::checker::SemaDiagnostic>,
+    /// Whether post-optimization `oml` IR retains live `Effect` runtime or module references.
+    pub effect_usage: EffectRuntimeUsage,
+}
+
+/// Checks whether a symbol or primitive name references the `Effect` stdlib unit or fiber runtime.
+///
+/// # Arguments
+/// * `sym` - Candidate symbol or C primitive string.
+///
+/// # Returns
+/// `true` if `sym` requires `@Effect__init` registration at startup.
+fn symbol_requires_effect_init(sym: &str) -> bool {
+    sym.starts_with("Effect__")
+        || sym.starts_with("olang_global_Effect_")
+        || sym.starts_with("olang_prim_Effect_")
+        || sym.starts_with("caml_effect_")
+        || matches!(sym, "caml_alloc_stack" | "caml_continuation_use")
+}
+
+/// Classifies whether a post-optimization `oml` [`MlirModuleSpec`] retains any `Effect` fiber/module uses.
+///
+/// # Arguments
+/// * `oml_spec` - Optimized `oml` [`MlirModuleSpec`].
+///
+/// # Returns
+/// [`EffectRuntimeUsage::RetainsEffectRuntime`] if any fiber op or `Effect` symbol remains,
+/// otherwise [`EffectRuntimeUsage::NoneOrFusedAway`].
+#[must_use]
+pub fn classify_oml_effect_usage(oml_spec: &MlirModuleSpec) -> EffectRuntimeUsage {
+    for func in &oml_spec.functions {
+        for blk in &func.blocks {
+            for op in &blk.ops {
+                match op {
+                    OpKind::FuncCall { callee, .. } if symbol_requires_effect_init(callee) => {
+                        return EffectRuntimeUsage::RetainsEffectRuntime;
+                    }
+                    OpKind::Generic { op_name, attrs, .. } => {
+                        if matches!(
+                            op_name.as_str(),
+                            "oml.alloc_fiber"
+                                | "oml.runstack"
+                                | "oml.perform_switch"
+                                | "oml.resume_fiber"
+                                | "oml.discontinue_fiber"
+                                | "oml.reperform_unhandled"
+                        ) {
+                            return EffectRuntimeUsage::RetainsEffectRuntime;
+                        }
+                        for (_, attr) in attrs {
+                            if let MlirAttr::SymRef(s) | MlirAttr::Str(s) = attr
+                                && symbol_requires_effect_init(s)
+                            {
+                                return EffectRuntimeUsage::RetainsEffectRuntime;
+                            }
+                        }
+                    }
+                    OpKind::FuncCall { .. }
+                    | OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::FuncReturn { .. } => {}
+                }
+            }
+        }
+    }
+    EffectRuntimeUsage::NoneOrFusedAway
 }
 
 /// Refreshes exported `.ocmx` purity classifications and `<= 24`-op inlineable snippets from
@@ -406,6 +480,7 @@ pub fn compile_ml_unit_for_role(
         Some(&mock_fallback),
         &req,
     )?;
+    let effect_usage = classify_oml_effect_usage(&oml_spec);
     let ocmx_summary = OcmxSummary {
         unit_name: UpperIdent::new(typed.unit_name.clone())?,
         target_triple: triple.clone(),
@@ -419,6 +494,7 @@ pub fn compile_ml_unit_for_role(
         object_bytes: out.as_bytes().to_vec(),
         ocmx_summary,
         warnings: typed.warnings,
+        effect_usage,
     })
 }
 
@@ -465,12 +541,12 @@ pub fn compile_ml_unit_to_object(
 /// 4-byte binary magic prefix (`"OLSI"`) for `stdlib-stat-index.bin`.
 const STDLIB_STAT_INDEX_MAGIC: [u8; 4] = *b"OLSI";
 
-/// Salted binary wire format version (`v17`) for `stdlib-stat-index.bin`.
+/// Salted binary wire format version (`v27`) for `stdlib-stat-index.bin`.
 ///
 /// Mixes `CARGO_PKG_VERSION`, [`OCMI_MAGIC`], and [`OCMX_MAGIC`] so compiler or format upgrades
 /// deterministically invalidate stale cached `stdlib` artifacts.
 pub const STDLIB_STAT_INDEX_VERSION: u32 = {
-    let mut hash: u32 = 0x811c_9dc5_u32 ^ 17_u32;
+    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001b_u32;
     let mut pkg = env!("CARGO_PKG_VERSION").as_bytes();
     while let Some((&b, rest)) = pkg.split_first() {
         hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
@@ -1063,8 +1139,8 @@ fn stage_stdlib_stem_artifacts(
             triple,
             (fs, mlir_session, llvm_target),
         )?;
-        fs.write_bytes(&obj_path, &compiled.object_bytes)?;
         compiled.ocmx_summary.write_to_fs(fs, &pool_ocmx)?;
+        fs.write_bytes(&obj_path, &compiled.object_bytes)?;
     }
 
     let staged_ocmx = mask_cmi_dir.join(&ocmx_fname);
