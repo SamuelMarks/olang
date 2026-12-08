@@ -74,7 +74,7 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 
 ## Performance Architecture
 
-`olang` `0.0.2` pairs **100% semantic conformance** (`173/173` LIT & differential oracle parity + `500/500` differential native fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
+`olang` `0.0.2` pairs **100% semantic conformance** (`175/175` LIT & differential oracle parity + `500/500` differential native fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
 
 ```mermaid
 flowchart LR
@@ -86,10 +86,10 @@ flowchart LR
 
 ### 1. Hardware-Register GC Stackmaps (`gc.statepoint` + `.llvm_stackmaps`) & `gc-leaf-function` SCCs
 
-**Where**: [`crates/olang-lower-oml/src/oml_to_llvm.rs`](crates/olang-lower-oml/src/oml_to_llvm.rs), [`crates/olang-lower-oml/src/oml_passes.rs`](crates/olang-lower-oml/src/oml_passes.rs), [`crates/olang-codegen/src/llvm_backend.rs`](crates/olang-codegen/src/llvm_backend.rs), and [`crates/olang-rt/src/frametable.rs`](crates/olang-rt/src/frametable.rs).
+**Where**: [`crates/olang-lower-oml/src/oml_to_llvm.rs`](crates/olang-lower-oml/src/oml_to_llvm.rs), [`crates/olang-lower-oml/src/oml_passes.rs`](crates/olang-lower-oml/src/oml_passes.rs), [`crates/olang-codegen/src/llvm_backend.rs`](crates/olang-codegen/src/llvm_backend.rs), [`crates/olang-rt/src/frametable.rs`](crates/olang-rt/src/frametable.rs), and [`crates/olang-rt/src/eh_frame.rs`](crates/olang-rt/src/eh_frame.rs).
 
 - `GcRootLoweringMode::StatepointStackmaps` lowers heap-traced `!oml.value` pointers as `ptr addrspace(1)` under LLVM's `gc "statepoint-example"` strategy while keeping provably tagged `ImmediateInt63` values in `i64` integer registers via fixed-point `ValueRepKind` parity dataflow.
-- LLVM 23's `RewriteStatepointsForGC` pass keeps live OCaml pointers in hardware callee/caller-saved registers across calls and allocations with zero volatile stack traffic, emitting compact StackMap v3 descriptors decoded lazily on collection by `StackMapSectionParser` into a flat sorted `FrametableRegistry`.
+- LLVM 23's `RewriteStatepointsForGC` pass keeps live OCaml pointers in hardware callee/caller-saved registers across calls and allocations with zero volatile stack traffic, emitting compact StackMap v3 descriptors decoded lazily on collection by `StackMapSectionParser` into a flat sorted `FrametableRegistry` and walked across active and suspended fiber frames via native Darwin/SysV frame stepping, pure-Rust ELF `.eh_frame_hdr`/`.eh_frame` DWARF unwinding, and Windows `.pdata` `RtlVirtualUnwind`.
 - `prune_leaf_safepoints` + `compute_gc_leaf_set` mark non-allocating acyclic and structural-recursion SCCs (`checksum_tree` in `05_adt_binary_tree_gc`) and constant-bounded call-free loops (`04_float_nbody_simd`) as `"gc-leaf-function"`, `FramePointerMode::None` is active at `-O2`/`-O3` when `-g` is omitted, and GC slow paths (`@olang_rt_call_gc`) carry LLVM `cold` + branch-weight metadata.
 - **Benchmark profile**: `01_int63_scalar_collatz_crc` executes in **`56.32 ms` (`0.26x`) at `-O2` and `52.74 ms` (`0.25x`) at `-O3`** (~`4x` faster than `ocamlopt 5.5.2`), collapsing all 16 tagged linear combinations into a register-only loop, while `05_adt_binary_tree_gc` runs in **`9.75 ms` (`0.78x`) at `-O2` and `11.86 ms` (`0.95x`) at `-O3`**.
 

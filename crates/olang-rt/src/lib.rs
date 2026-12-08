@@ -12,6 +12,8 @@ pub mod compare;
 pub mod config;
 /// Multicore domains, `CamlDomainState`, `Domain.DLS`, synchronization primitives, and STW safepoints.
 pub mod domain;
+/// Clean-room DWARF `.eh_frame_hdr` and `.eh_frame` virtual stack unwinder for ELF targets.
+pub mod eh_frame;
 /// `<caml/*.h>` and `@olang_rt_*` C FFI ABI entrypoints, `Bigarray`, `Callback`, and exception traps.
 pub mod ffi;
 /// Continuation fiber stacks, dynamic stack growth/shrinking, and `@olang_rt_*` effect switching.

@@ -237,18 +237,18 @@ mod win32_job {
     #[repr(C)]
     #[derive(Clone, Copy, Default)]
     struct IoCounters {
-        /// Read operation count.
-        read_operation_count: u64,
-        /// Write operation count.
-        write_operation_count: u64,
-        /// Other operation count.
-        other_operation_count: u64,
-        /// Read transfer byte count.
-        read_transfer_count: u64,
-        /// Write transfer byte count.
-        write_transfer_count: u64,
-        /// Other transfer byte count.
-        other_transfer_count: u64,
+        /// Read operations performed.
+        read_ops: u64,
+        /// Write operations performed.
+        write_ops: u64,
+        /// Non-read/write I/O operations performed.
+        other_ops: u64,
+        /// Bytes read.
+        read_bytes: u64,
+        /// Bytes written.
+        write_bytes: u64,
+        /// Non-read/write bytes transferred.
+        other_bytes: u64,
     }
 
     /// ABI-compatible Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
@@ -302,8 +302,7 @@ mod win32_job {
         let mut info = JobObjectExtendedLimitInformation::default();
         info.basic_limit_information.limit_flags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
-        let len =
-            u32::try_from(core::mem::size_of::<JobObjectExtendedLimitInformation>()).unwrap_or(0);
+        let len = u32::try_from(size_of::<JobObjectExtendedLimitInformation>()).unwrap_or(0);
         // SAFETY: `handle` is a valid Job Object and `info` points to an initialized `JobObjectExtendedLimitInformation`.
         let ok = unsafe {
             SetInformationJobObject(

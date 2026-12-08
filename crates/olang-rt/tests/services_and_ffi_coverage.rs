@@ -2,7 +2,9 @@
 //! Coverage suite for `compare`, `marshal` (`OSEC-2026-23`), `runtime_events` (`OSEC-2026-25`/`26`),
 //! `<caml/*.h>`, `@olang_rt_*`, and real compiled conformance C FFI stubs.
 
-use std::ffi::{CString, c_char, c_void};
+#[cfg(unix)]
+use std::ffi::CString;
+use std::ffi::{c_char, c_void};
 use std::ptr;
 
 use olang_error::{OlangError, OlangResult};

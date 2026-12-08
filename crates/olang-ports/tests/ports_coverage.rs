@@ -172,17 +172,21 @@ fn exercise_unix_fs_permission_errors(fs: StdFs, root: &Path) -> OlangResult<()>
     check(locked_walk_res.is_err(), "unreadable child dir err")
 }
 
-/// No-op counterpart on Windows where Unix `0o000` directory mode bits do not apply.
+/// Exercises missing-file error handling for [`FsPort::set_executable`] on Windows hosts.
 ///
 /// # Arguments
-/// * `_fs` - [`StdFs`] adapter.
-/// * `_root` - Temporary test directory.
+/// * `fs` - [`StdFs`] adapter.
+/// * `root` - Temporary test directory.
 ///
 /// # Errors
-/// Always returns `Ok(())`.
+/// Returns [`OlangError`] if missing-file check unexpectedly succeeds.
 #[cfg(windows)]
-const fn exercise_unix_fs_permission_errors(_fs: StdFs, _root: &Path) -> OlangResult<()> {
-    Ok(())
+fn exercise_unix_fs_permission_errors(fs: StdFs, root: &Path) -> OlangResult<()> {
+    check(
+        fs.set_executable(&root.join("missing_nonexistent_pe.exe"))
+            .is_err(),
+        "Windows missing executable metadata error",
+    )
 }
 
 /// Exercises portable timestamp conversion, Windows PE/extension executability, and Defender rename retries.

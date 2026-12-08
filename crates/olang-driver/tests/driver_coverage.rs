@@ -15,7 +15,7 @@ use olang_driver::{
     CompanionLibrary, DriverPorts, DriverToolchainPaths, LazyMeliorBackend, LinkedUnitSpec,
     MeliorInitState, OlangDriverCommand, StdlibLinkMode, UnitDepNode, append_unit_export_wrappers,
     append_unit_export_wrappers_in_memory, collect_nested_slot_paths, compile_ml_unit_to_object,
-    compile_startup_object, crate_id,
+    compile_startup_object, crate_id, default_llvm23_lto_candidates_for_triple,
     dep_graph::{extract_free_module_refs_ml, extract_free_module_refs_mli},
     dynamic_slot_names, execute_driver, execute_driver_with_ports, format_driver_error,
     native_linker_platform_flags, refresh_ocmx_exports_from_optimized_hloml,
@@ -23,8 +23,9 @@ use olang_driver::{
     startup::FrametableRegistrationMode,
     stdlib_cache::{
         RuntimeBuildProfile, STDLIB_READY_STAMP_FILENAME, STDLIB_STAT_INDEX_FILENAME,
-        STDLIB_STAT_INDEX_VERSION, StatCacheOutcome, compute_required_stdlib_stems,
-        ensure_stdlib_artifacts, extract_unit_stdlib_refs_ml, extract_unit_stdlib_refs_mli,
+        STDLIB_STAT_INDEX_VERSION, StatCacheOutcome, TargetToolchainQuery,
+        compute_required_stdlib_stems, ensure_stdlib_artifacts, extract_unit_stdlib_refs_ml,
+        extract_unit_stdlib_refs_mli, resolve_elf_lto_tools,
         resolve_stdlib_stat_index_with_outcome,
     },
     synthesize_startup_llvm_mlir, toposort_units, unit_name_from_path,
@@ -331,6 +332,7 @@ fn cli_parser_and_error_formatting_cover_all_branches() -> OlangResult<()> {
 fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
     let flag_fs = InMemoryFs::new();
     flag_fs.write_bytes(Path::new("/llvm23/lib/libLTO.dylib"), b"dylib")?;
+    flag_fs.write_bytes(Path::new("/llvm23/bin/ld.lld"), b"lld")?;
     let darwin_t = TargetTriple::new("aarch64-apple-darwin")?;
     let macos_t = TargetTriple::new("x86_64-apple-macosx")?;
     let linux_t = TargetTriple::new("x86_64-unknown-linux-gnu")?;
@@ -342,6 +344,13 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
         DebugInfoMode::Disabled,
         LtoMode::ThinLto,
         &[PathBuf::from("/llvm23/lib/libLTO.dylib")],
+        &flag_fs,
+    );
+    let macho_full_lto = native_linker_platform_flags(
+        &darwin_t,
+        DebugInfoMode::DwarfLineTables,
+        LtoMode::FullLto,
+        &[],
         &flag_fs,
     );
     let macho_dbg = native_linker_platform_flags(
@@ -365,6 +374,13 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
         &[],
         &flag_fs,
     );
+    let elf_full_lto_lld = native_linker_platform_flags(
+        &linux_t,
+        DebugInfoMode::DwarfLineTables,
+        LtoMode::FullLto,
+        &[PathBuf::from("/llvm23/bin/ld.lld")],
+        &flag_fs,
+    );
     let elf_dbg = native_linker_platform_flags(
         &fbsd_t,
         DebugInfoMode::DwarfLineTables,
@@ -379,21 +395,29 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
         &[],
         &flag_fs,
     );
+    let macho_cands = default_llvm23_lto_candidates_for_triple(&darwin_t);
+    let elf_cands = default_llvm23_lto_candidates_for_triple(&linux_t);
     check(
         macho_lto.len() == 7
             && macho_lto.contains(&std::ffi::OsString::from("-Wl,-dead_strip"))
             && macho_lto.contains(&std::ffi::OsString::from("-Wl,-x"))
             && macho_lto.contains(&std::ffi::OsString::from("-Wl,-S"))
             && macho_lto.contains(&std::ffi::OsString::from("-Wl,-exported_symbol,_main"))
+            && macho_full_lto.contains(&std::ffi::OsString::from("-flto"))
             && macho_dbg.len() == 2
             && macho_nolto.len() == 5
             && elf_lto.len() == 4
             && elf_lto.contains(&std::ffi::OsString::from("-Wl,--gc-sections"))
             && elf_lto.contains(&std::ffi::OsString::from("-Wl,-s"))
+            && elf_full_lto_lld.contains(&std::ffi::OsString::from("-flto"))
+            && elf_full_lto_lld.contains(&std::ffi::OsString::from("-fuse-ld=lld"))
             && elf_dbg.len() == 1
-            && win_flags.is_empty(),
+            && win_flags.is_empty()
+            && !macho_cands.is_empty()
+            && !elf_cands.is_empty(),
         "native_linker_platform_flags across Mach-O, ELF, and PE",
     )?;
+    verify_elf_lto_toolchain_discovery(&linux_t)?;
 
     let mut ghost_exports = vec![OcmxExportSymbol::new(
         NonEmptyText::new("ghost")?,
@@ -401,6 +425,170 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
         UncurriedSymbolName::new("Ghost__ghost")?,
     )];
     refresh_ocmx_exports_from_optimized_hloml(&MlirModuleSpec::default(), &mut ghost_exports);
+    Ok(())
+}
+
+/// Covers ELF LTO `clang` / `llvm-ar` / `lld` discovery and `-fuse-ld=lld` fallback link arguments.
+///
+/// # Arguments
+/// * `linux_t` - Validated Linux ELF [`TargetTriple`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected discovery or link-flag mismatch.
+fn verify_elf_lto_toolchain_discovery(linux_t: &TargetTriple) -> OlangResult<()> {
+    use olang_driver::cli::LinkerOverride;
+    use std::collections::BTreeMap;
+
+    let vfs = InMemoryFs::new();
+    let empty_env = BTreeMap::new();
+    let (fb_cc, fb_ar) = resolve_elf_lto_tools(&empty_env, &vfs);
+    check(
+        fb_cc == Path::new("cc") && fb_ar == Path::new("ar"),
+        "ELF LTO fallback defaults to cc and ar",
+    )?;
+
+    let mut path_env = BTreeMap::new();
+    let _ = path_env.insert(String::from("MLIR_SYS_230_PREFIX"), String::new());
+    let _ = path_env.insert(String::from("PATH"), String::from(":/custom/bin:"));
+    vfs.write_bytes(Path::new("/custom/bin/clang-23"), b"clang23")?;
+    vfs.write_bytes(Path::new("/custom/bin/llvm-ar-23"), b"ar23")?;
+    let (p_cc, p_ar) = resolve_elf_lto_tools(&path_env, &vfs);
+    check(
+        p_cc == Path::new("/custom/bin/clang-23") && p_ar == Path::new("/custom/bin/llvm-ar-23"),
+        "ELF LTO PATH discovery locates clang-23 and llvm-ar-23",
+    )?;
+
+    let mut prefix_env = BTreeMap::new();
+    let _ = prefix_env.insert(
+        String::from("MLIR_SYS_230_PREFIX"),
+        String::from("/opt/llvm23"),
+    );
+    vfs.write_bytes(Path::new("/opt/llvm23/bin/clang"), b"clang")?;
+    vfs.write_bytes(Path::new("/opt/llvm23/bin/llvm-ar"), b"llvm-ar")?;
+    let (pref_cc, pref_ar) = resolve_elf_lto_tools(&prefix_env, &vfs);
+    check(
+        pref_cc == Path::new("/opt/llvm23/bin/clang")
+            && pref_ar == Path::new("/opt/llvm23/bin/llvm-ar"),
+        "ELF LTO MLIR_SYS_230_PREFIX discovery locates clang and llvm-ar",
+    )?;
+
+    vfs.write_bytes(Path::new("/fake/stdlib/stdlib.ml"), b"let v = 1\n")?;
+    vfs.write_bytes(Path::new("/fake/target/debug/libolang_rt.a"), b"!<arch>\n")?;
+    let runner = RecordedProcessRunner::new();
+    let exe_hint = Path::new("/fake/target/debug/olang");
+
+    let tc_plain = DriverToolchainPaths::discover_for_target(
+        &TargetToolchainQuery {
+            exe_hint: Some(exe_hint),
+            profile: RuntimeBuildProfile::DebugPreferred,
+            target_triple: linux_t,
+            lto_mode: LtoMode::Disabled,
+            linker_override: LinkerOverride::Auto,
+            env: &prefix_env,
+        },
+        &vfs,
+        &runner,
+    )?;
+    let tc_lto = DriverToolchainPaths::discover_for_target(
+        &TargetToolchainQuery {
+            exe_hint: Some(exe_hint),
+            profile: RuntimeBuildProfile::DebugPreferred,
+            target_triple: linux_t,
+            lto_mode: LtoMode::ThinLto,
+            linker_override: LinkerOverride::Auto,
+            env: &prefix_env,
+        },
+        &vfs,
+        &runner,
+    )?;
+    let tc_force_lld = DriverToolchainPaths::discover_for_target(
+        &TargetToolchainQuery {
+            exe_hint: Some(exe_hint),
+            profile: RuntimeBuildProfile::DebugPreferred,
+            target_triple: linux_t,
+            lto_mode: LtoMode::Disabled,
+            linker_override: LinkerOverride::ForceLld,
+            env: &prefix_env,
+        },
+        &vfs,
+        &runner,
+    )?;
+    check(
+        tc_plain.cc_bin == Path::new("cc")
+            && tc_lto.cc_bin == Path::new("/opt/llvm23/bin/clang")
+            && tc_lto.ar_bin == Path::new("/opt/llvm23/bin/llvm-ar")
+            && tc_force_lld.cc_bin == Path::new("/opt/llvm23/bin/clang"),
+        "discover_for_target ELF LTO and ForceLld selection",
+    )?;
+    verify_elf_lld_link_driver_invocations(linux_t, &vfs, &runner, &tc_force_lld, &tc_lto)
+}
+
+/// Exercises ELF `-fuse-ld=lld` and `-flto=thin` link invocations through [`execute_driver_with_ports`].
+///
+/// # Arguments
+/// * `linux_t` - Linux ELF [`TargetTriple`].
+/// * `vfs` - In-memory filesystem containing `/w/a.ml`.
+/// * `runner` - Recorded process runner.
+/// * `tc_force_lld` - Toolchain paths discovered under `LinkerOverride::ForceLld`.
+/// * `tc_lto` - Toolchain paths discovered under `LtoMode::ThinLto`.
+///
+/// # Errors
+/// Returns [`OlangError`] if either link execution fails.
+fn verify_elf_lld_link_driver_invocations(
+    linux_t: &TargetTriple,
+    vfs: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    tc_force_lld: &DriverToolchainPaths,
+    tc_lto: &DriverToolchainPaths,
+) -> OlangResult<()> {
+    vfs.write_bytes(Path::new("/w/a.ml"), b"let x = 1\n")?;
+    push_proc(runner, 0, b"", b"");
+    push_proc(runner, 0, b"", b"");
+    let mut mlir = MeliorBackend::new();
+    let session = PersistentMlirSession::new();
+    let llvm = MockLlvmTarget::new(linux_t.clone());
+    let cmd_nolto_lld = OlangDriverCommand::parse(&args(&[
+        "-nostdlib",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "-fuse-ld=lld",
+        "/w/a.ml",
+        "-o",
+        "/w/out1",
+    ]))?;
+    let _ = execute_driver_with_ports(
+        &cmd_nolto_lld,
+        Some(tc_force_lld),
+        &mut DriverPorts {
+            fs: vfs,
+            runner,
+            mlir_backend: &mut mlir,
+            mlir_session: &session,
+            llvm_target: &llvm,
+        },
+    )?;
+    vfs.write_bytes(Path::new("/usr/lib/llvm-23/bin/ld.lld"), b"lld")?;
+    let cmd_lto_lld = OlangDriverCommand::parse(&args(&[
+        "-nostdlib",
+        "--target",
+        "x86_64-unknown-linux-gnu",
+        "-flto=thin",
+        "-fuse-ld=lld",
+        "/w/a.ml",
+        "-o",
+        "/w/out2",
+    ]))?;
+    let _ = execute_driver_with_ports(
+        &cmd_lto_lld,
+        Some(tc_lto),
+        &mut DriverPorts {
+            fs: vfs,
+            runner,
+            mlir_backend: &mut mlir,
+            mlir_session: &session,
+            llvm_target: &llvm,
+        },
+    )?;
     Ok(())
 }
 
@@ -1861,12 +2049,13 @@ fn end_to_end_native_executable_and_cli_binary_covered() -> OlangResult<()> {
     // Live multi-unit + C stub (`<caml/mlvalues.h>`) + Stdlib `at_exit` + uncaught exception test:
     let sb = std::env::temp_dir().join(format!("olang_e2e_drv_{}", std::process::id()));
     StdFs.create_dir_all(&sb)?;
+    let exe_suffix = std::env::consts::EXE_SUFFIX;
     let stub_c = sb.join("c_inc.c");
     let helper_ml = sb.join("helper.ml");
     let main_ml = sb.join("main_prog.ml");
     let exn_ml = sb.join("uncaught_prog.ml");
-    let ok_exe = sb.join("ok_prog");
-    let exn_exe = sb.join("exn_prog");
+    let ok_exe = sb.join(format!("ok_prog{exe_suffix}"));
+    let exn_exe = sb.join(format!("exn_prog{exe_suffix}"));
 
     StdFs.write_bytes(
         &stub_c,
@@ -1900,12 +2089,13 @@ fn end_to_end_native_executable_and_cli_binary_covered() -> OlangResult<()> {
     let run_ok = Command::new(&ok_exe)
         .output()
         .map_err(|e| OlangError::io("run ok_exe", e))?;
+    let ok_stdout = String::from_utf8_lossy(&run_ok.stdout).replace("\r\n", "\n");
+    let ok_stderr = String::from_utf8_lossy(&run_ok.stderr);
     check(
-        run_ok.status.code() == Some(0)
-            && String::from_utf8_lossy(&run_ok.stdout) == "olang e2e ok 42\nbye\n",
+        run_ok.status.code() == Some(0) && ok_stdout == "olang e2e ok 42\nbye\n",
         &format!(
-            "unexpected ok_exe output: {:?}",
-            String::from_utf8_lossy(&run_ok.stdout)
+            "unexpected ok_exe output: status={:?} stdout={ok_stdout:?} stderr={ok_stderr:?}",
+            run_ok.status.code()
         ),
     )?;
 
@@ -1919,7 +2109,7 @@ fn end_to_end_native_executable_and_cli_binary_covered() -> OlangResult<()> {
     let run_exn = Command::new(&exn_exe)
         .output()
         .map_err(|e| OlangError::io("run exn_exe", e))?;
-    let exn_stderr = String::from_utf8_lossy(&run_exn.stderr);
+    let exn_stderr = String::from_utf8_lossy(&run_exn.stderr).replace("\r\n", "\n");
     check(
         run_exn.status.code() == Some(2)
             && exn_stderr == "Fatal error: exception Failure(\"kaboom\")\n",
@@ -1952,7 +2142,7 @@ fn verify_thinlto_executable_e2e(
     main_ml: &Path,
     helper_ml: &Path,
 ) -> OlangResult<()> {
-    let lto_exe = sb.join("lto_prog");
+    let lto_exe = sb.join(format!("lto_prog{}", std::env::consts::EXE_SUFFIX));
     let build_lto = Command::new(olang_bin)
         .arg("-O2")
         .arg("-flto=thin")
@@ -1970,9 +2160,9 @@ fn verify_thinlto_executable_e2e(
     let run_lto = Command::new(&lto_exe)
         .output()
         .map_err(|e| OlangError::io("run lto_exe", e))?;
+    let lto_stdout = String::from_utf8_lossy(&run_lto.stdout).replace("\r\n", "\n");
     check(
-        run_lto.status.code() == Some(0)
-            && String::from_utf8_lossy(&run_lto.stdout) == "olang e2e ok 42\nbye\n",
+        run_lto.status.code() == Some(0) && lto_stdout == "olang e2e ok 42\nbye\n",
         "thinlto executable runs cleanly",
     )
 }

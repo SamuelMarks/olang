@@ -196,52 +196,52 @@ pub trait OsMemoryPort: std::fmt::Debug + Send + Sync {
 
 /// Zero-dependency Win32 virtual memory bindings to `kernel32.dll` (`VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `GetSystemInfo`).
 #[cfg(windows)]
-pub(crate) mod win32_mem {
+mod win32_mem {
     use core::ffi::c_void;
 
     /// Win32 `MEM_COMMIT` allocation type flag (`0x0000_1000`).
-    pub(crate) const MEM_COMMIT: u32 = 0x0000_1000;
+    pub(super) const MEM_COMMIT: u32 = 0x0000_1000;
     /// Win32 `MEM_RESERVE` allocation type flag (`0x0000_2000`).
-    pub(crate) const MEM_RESERVE: u32 = 0x0000_2000;
+    pub(super) const MEM_RESERVE: u32 = 0x0000_2000;
     /// Win32 `MEM_RELEASE` deallocation flag (`0x0000_8000`).
-    pub(crate) const MEM_RELEASE: u32 = 0x0000_8000;
+    pub(super) const MEM_RELEASE: u32 = 0x0000_8000;
     /// Win32 `MEM_RESET` page-discard hint flag (`0x0008_0000`).
-    pub(crate) const MEM_RESET: u32 = 0x0008_0000;
+    pub(super) const MEM_RESET: u32 = 0x0008_0000;
     /// Win32 `PAGE_NOACCESS` guard protection flag (`0x01`).
-    pub(crate) const PAGE_NOACCESS: u32 = 0x01;
+    pub(super) const PAGE_NOACCESS: u32 = 0x01;
     /// Win32 `PAGE_READWRITE` protection flag (`0x04`).
-    pub(crate) const PAGE_READWRITE: u32 = 0x04;
+    pub(super) const PAGE_READWRITE: u32 = 0x04;
     /// Standard Win32 `VirtualAlloc` reservation granularity in bytes (`64 KiB`).
-    pub(crate) const WIN32_ALLOC_GRANULARITY: usize = 65_536;
+    pub(super) const WIN32_ALLOC_GRANULARITY: usize = 65_536;
 
     /// ABI-exact Win32 `SYSTEM_INFO` structure populated by [`GetSystemInfo`].
     #[repr(C)]
-    pub(crate) struct SystemInfo {
+    pub(super) struct SystemInfo {
         /// Processor architecture and reserved word (`dwOemId`).
-        pub(crate) dw_oem_id: u32,
+        pub(super) dw_oem_id: u32,
         /// Host virtual memory page size in bytes (`dwPageSize`).
-        pub(crate) dw_page_size: u32,
+        pub(super) dw_page_size: u32,
         /// Lowest accessible user-mode virtual address.
-        pub(crate) lp_minimum_application_address: *mut c_void,
+        pub(super) lp_minimum_application_address: *mut c_void,
         /// Highest accessible user-mode virtual address.
-        pub(crate) lp_maximum_application_address: *mut c_void,
+        pub(super) lp_maximum_application_address: *mut c_void,
         /// Active processor affinity mask.
-        pub(crate) dw_active_processor_mask: usize,
+        pub(super) dw_active_processor_mask: usize,
         /// Logical processor count in the current group.
-        pub(crate) dw_number_of_processors: u32,
+        pub(super) dw_number_of_processors: u32,
         /// Legacy processor type identifier.
-        pub(crate) dw_processor_type: u32,
+        pub(super) dw_processor_type: u32,
         /// Virtual memory reservation granularity (`65,536` bytes).
-        pub(crate) dw_allocation_granularity: u32,
+        pub(super) dw_allocation_granularity: u32,
         /// Architecture-dependent processor level.
-        pub(crate) w_processor_level: u16,
+        pub(super) w_processor_level: u16,
         /// Architecture-dependent processor revision.
-        pub(crate) w_processor_revision: u16,
+        pub(super) w_processor_revision: u16,
     }
 
     unsafe extern "system" {
         /// Reserves, commits, or resets pages in the calling process virtual address space.
-        pub(crate) fn VirtualAlloc(
+        pub(super) fn VirtualAlloc(
             lp_address: *mut c_void,
             dw_size: usize,
             fl_allocation_type: u32,
@@ -249,14 +249,14 @@ pub(crate) mod win32_mem {
         ) -> *mut c_void;
 
         /// Releases or decommits a region of pages in the calling process virtual address space.
-        pub(crate) fn VirtualFree(
+        pub(super) fn VirtualFree(
             lp_address: *mut c_void,
             dw_size: usize,
             dw_free_type: u32,
         ) -> i32;
 
         /// Updates page protection flags on a committed region of virtual pages.
-        pub(crate) fn VirtualProtect(
+        pub(super) fn VirtualProtect(
             lp_address: *mut c_void,
             dw_size: usize,
             fl_new_protect: u32,
@@ -264,8 +264,59 @@ pub(crate) mod win32_mem {
         ) -> i32;
 
         /// Queries page size and allocation granularity of the running Windows system.
-        pub(crate) fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+        pub(super) fn GetSystemInfo(lp_system_info: *mut SystemInfo);
     }
+}
+
+/// Queries the Windows virtual memory page size (`dwPageSize >= 4096`) via `GetSystemInfo`.
+///
+/// # Returns
+/// Host page size in bytes.
+#[cfg(windows)]
+pub(crate) fn win32_host_page_size() -> usize {
+    let mut info = win32_mem::SystemInfo {
+        dw_oem_id: 0,
+        dw_page_size: 4096,
+        lp_minimum_application_address: core::ptr::null_mut(),
+        lp_maximum_application_address: core::ptr::null_mut(),
+        dw_active_processor_mask: 0,
+        dw_number_of_processors: 1,
+        dw_processor_type: 0,
+        dw_allocation_granularity: 65_536,
+        w_processor_level: 0,
+        w_processor_revision: 0,
+    };
+    // SAFETY: `GetSystemInfo` writes into stack-allocated `SystemInfo` with no preconditions.
+    unsafe { win32_mem::GetSystemInfo(&raw mut info) };
+    usize::try_from(info.dw_page_size).unwrap_or(4096).max(4096)
+}
+
+/// Updates Win32 page protection on `[base_ptr .. base_ptr + byte_len)`.
+///
+/// # Arguments
+/// * `base_ptr` - Page-aligned committed virtual address.
+/// * `byte_len` - Region length in bytes.
+/// * `allow_rw` - `0` for `PAGE_NOACCESS` guard page, non-zero for `PAGE_READWRITE`.
+///
+/// # Safety
+/// Caller must ensure `[base_ptr .. base_ptr + byte_len)` is a committed virtual memory range.
+#[cfg(windows)]
+pub(crate) unsafe fn win32_protect_pages(base_ptr: *mut u8, byte_len: usize, allow_rw: u8) {
+    let prot_flag = if allow_rw == 0 {
+        win32_mem::PAGE_NOACCESS
+    } else {
+        win32_mem::PAGE_READWRITE
+    };
+    let mut old_prot: u32 = 0;
+    // SAFETY: Caller guarantees `[base_ptr .. base_ptr + byte_len)` is committed.
+    let _ = unsafe {
+        win32_mem::VirtualProtect(
+            base_ptr.cast::<core::ffi::c_void>(),
+            byte_len,
+            prot_flag,
+            &raw mut old_prot,
+        )
+    };
 }
 
 /// Validates requested arena `byte_len` and power-of-two `align`.

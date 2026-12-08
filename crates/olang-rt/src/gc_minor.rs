@@ -198,6 +198,10 @@ mod win_unwind {
     }
 
     unsafe extern "system" {
+        /// Captures the executing thread's architectural register context on Windows `ARM64`.
+        #[cfg(target_arch = "aarch64")]
+        fn RtlCaptureContext(context_record: *mut ArchUnwindContext);
+
         /// Looks up the `.pdata` [`RuntimeFunction`] covering `control_pc`.
         fn RtlLookupFunctionEntry(
             control_pc: u64,
@@ -247,6 +251,7 @@ mod win_unwind {
         ///
         /// # Safety
         /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
+        #[cfg(target_arch = "x86_64")]
         pub(super) unsafe fn try_from_range(low_sp: usize, stack_top: usize) -> Option<Self> {
             let mut scan = low_sp.saturating_add(7) & !7_usize;
             while scan.saturating_add(8) <= stack_top {
@@ -272,6 +277,111 @@ mod win_unwind {
             None
         }
 
+        /// Anchors an exact `.pdata` unwind cursor on Windows `ARM64` from either a paused fiber
+        /// [`crate::arch::MachineContext`] or `RtlCaptureContext` on the live mutator stack.
+        ///
+        /// # Arguments
+        /// * `low_sp` - Lower stack address bound.
+        /// * `stack_top` - Upper stack address bound.
+        ///
+        /// # Returns
+        /// `Some(WinVirtualUnwindCursor)` positioned at the first frame with `low_sp < sp <= stack_top`,
+        /// or `None` for synthetic unit-test stack arrays.
+        ///
+        /// # Safety
+        /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
+        #[cfg(target_arch = "aarch64")]
+        pub(super) unsafe fn try_from_range(low_sp: usize, stack_top: usize) -> Option<Self> {
+            let (mut ctx, read_low) =
+                if let Some(mc) = crate::arch::lookup_paused_context_by_sp(low_sp) {
+                    let mut x = [0_u64; 29];
+                    for idx in 0..10_usize {
+                        let val = mc.words.get(idx).copied().unwrap_or(0);
+                        if let Some(dst) = x.get_mut(idx.saturating_add(19)) {
+                            *dst = val;
+                        }
+                    }
+                    let seeded_ctx = ArchUnwindContext {
+                        flags_and_cpsr: [0; 2],
+                        x,
+                        fp: mc.words.get(10).copied().unwrap_or(0),
+                        lr: mc.words.get(11).copied().unwrap_or(0),
+                        sp: mc.words.get(20).copied().unwrap_or(0),
+                        pc: mc.words.get(21).copied().unwrap_or(0),
+                        tail: [0; 80],
+                    };
+                    (seeded_ctx, low_sp)
+                } else {
+                    let mut captured = ArchUnwindContext {
+                        flags_and_cpsr: [0; 2],
+                        x: [0; 29],
+                        fp: 0,
+                        lr: 0,
+                        sp: 0,
+                        pc: 0,
+                        tail: [0; 80],
+                    };
+                    // SAFETY: `RtlCaptureContext` snapshots the calling thread's live ARM64 registers.
+                    unsafe { RtlCaptureContext(&raw mut captured) };
+                    let cap_sp = usize::try_from(captured.sp).unwrap_or(0);
+                    if cap_sp > low_sp
+                        || low_sp >= stack_top
+                        || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
+                    {
+                        return None;
+                    }
+                    (captured, cap_sp)
+                };
+
+            let mut nv_ptrs = KnonvolatileContextPointers {
+                integer_context: [core::ptr::null_mut(); 12],
+                floating_context: [core::ptr::null_mut(); 8],
+            };
+            loop {
+                let cur_pc = ctx.pc;
+                let cur_sp = usize::try_from(ctx.sp).unwrap_or(0);
+                if cur_pc == 0 || cur_sp >= stack_top {
+                    return None;
+                }
+                let mut image_base: u64 = 0;
+                // SAFETY: Read-only `.pdata` table query for `cur_pc`.
+                let fn_entry = unsafe {
+                    RtlLookupFunctionEntry(cur_pc, &raw mut image_base, core::ptr::null_mut())
+                };
+                if fn_entry.is_null() {
+                    return None;
+                }
+                let mut handler_data: *mut c_void = core::ptr::null_mut();
+                let mut establisher_frame: u64 = 0;
+                // SAFETY: Virtually unwinding one ARM64 activation frame inside `[read_low .. stack_top]`.
+                let _ = unsafe {
+                    RtlVirtualUnwind(
+                        UNW_FLAG_NHANDLER,
+                        image_base,
+                        cur_pc,
+                        fn_entry,
+                        &raw mut ctx,
+                        &raw mut handler_data,
+                        &raw mut establisher_frame,
+                        &raw mut nv_ptrs,
+                    )
+                };
+                let next_sp = usize::try_from(ctx.sp).unwrap_or(0);
+                if ctx.pc == 0 || next_sp <= cur_sp || next_sp > stack_top {
+                    return None;
+                }
+                if next_sp > low_sp {
+                    return Some(Self {
+                        ctx,
+                        nv_ptrs,
+                        stack_bounds: (read_low, stack_top),
+                        emitted_initial: false,
+                        finished: false,
+                    });
+                }
+            }
+        }
+
         /// Constructs a seeded [`WinVirtualUnwindCursor`] starting at `(rip, rsp)`.
         ///
         /// # Arguments
@@ -283,7 +393,7 @@ mod win_unwind {
         /// # Returns
         /// Seeded [`WinVirtualUnwindCursor`].
         #[cfg(target_arch = "x86_64")]
-        fn seeded(pc: u64, sp: u64, _pc_slot: usize, stack_bounds: (usize, usize)) -> Self {
+        const fn seeded(pc: u64, sp: u64, _pc_slot: usize, stack_bounds: (usize, usize)) -> Self {
             let mut gpr = [0_u64; 16];
             let [_, _, _, _, rsp_slot, ..] = &mut gpr;
             *rsp_slot = sp;
@@ -307,46 +417,6 @@ mod win_unwind {
             }
         }
 
-        /// Constructs a seeded [`WinVirtualUnwindCursor`] on Windows `ARM64`.
-        ///
-        /// # Arguments
-        /// * `pc` - Initial return PC (`ControlPc`).
-        /// * `sp` - Initial stack pointer at `pc`.
-        /// * `pc_slot` - Stack address where `lr` (`pc`) was saved (`fp` resides at `pc_slot - 8`).
-        /// * `stack_bounds` - Enclosing `(low_sp, stack_top)` bounds.
-        ///
-        /// # Returns
-        /// Seeded [`WinVirtualUnwindCursor`].
-        #[cfg(target_arch = "aarch64")]
-        fn seeded(pc: u64, sp: u64, pc_slot: usize, stack_bounds: (usize, usize)) -> Self {
-            let fp_val = if pc_slot >= stack_bounds.0.saturating_add(8) {
-                // SAFETY: `pc_slot - 8 .. pc_slot` lies inside `[low_sp .. stack_top)`.
-                unsafe {
-                    core::ptr::with_exposed_provenance::<u64>(pc_slot.saturating_sub(8)).read()
-                }
-            } else {
-                0
-            };
-            Self {
-                ctx: ArchUnwindContext {
-                    flags_and_cpsr: [0; 2],
-                    x: [0; 29],
-                    fp: fp_val,
-                    lr: pc,
-                    sp,
-                    pc,
-                    tail: [0; 80],
-                },
-                nv_ptrs: KnonvolatileContextPointers {
-                    integer_context: [core::ptr::null_mut(); 12],
-                    floating_context: [core::ptr::null_mut(); 8],
-                },
-                stack_bounds,
-                emitted_initial: false,
-                finished: false,
-            }
-        }
-
         /// Snapshots the current `(return_pc, call_sp, frame_fp)` and non-null CSR spill slots.
         ///
         /// # Returns
@@ -363,7 +433,7 @@ mod win_unwind {
                 (14, 14),
                 (15, 15),
             ];
-            let [_, _, _, _, rsp_v, rbp_v, ..] = self.ctx.gpr;
+            let [_, _, _, _, stack_reg, frame_reg, ..] = self.ctx.gpr;
             let mut csrs = Vec::new();
             for (ctx_idx, dwarf_reg) in WIN64_CTX_TO_DWARF {
                 if let Some(&ptr) = self.nv_ptrs.integer_context.get(ctx_idx)
@@ -377,8 +447,8 @@ mod win_unwind {
             }
             UnwoundFrame {
                 return_pc: self.ctx.rip,
-                call_sp: usize::try_from(rsp_v).unwrap_or(0),
-                frame_fp: usize::try_from(rbp_v).unwrap_or(0),
+                call_sp: usize::try_from(stack_reg).unwrap_or(0),
+                frame_fp: usize::try_from(frame_reg).unwrap_or(0),
                 stack_bounds: self.stack_bounds,
                 saved_csr_slots: csrs,
             }
@@ -471,6 +541,170 @@ mod win_unwind {
             }
             Some(self.snapshot_current())
         }
+    }
+}
+
+/// Linux/ELF `aarch64` `.eh_frame_hdr` + `.eh_frame` virtual stack unwinder backed by `dl_iterate_phdr`.
+#[cfg(all(unix, not(target_vendor = "apple"), target_arch = "aarch64"))]
+mod elf_aarch64_unwind {
+    use crate::eh_frame::{DwarfUnwindRegs, EhFrameModule, EhFrameUnwindCursor, EhModuleSegment};
+    use crate::frametable::{FrameUnwindCursor, StackMapArch, UnwoundFrame};
+
+    /// `dl_iterate_phdr` visitor appending each loaded ELF module's `PT_GNU_EH_FRAME` and `PT_LOAD` slices.
+    ///
+    /// # Arguments
+    /// * `info` - Pointer to `libc::dl_phdr_info` for the visited ELF object.
+    /// * `_size` - Byte size of `*info`.
+    /// * `data` - Type-erased `*mut Vec<EhFrameModule<'static>>` accumulator.
+    ///
+    /// # Returns
+    /// `0` to continue iterating across all loaded ELF objects.
+    unsafe extern "C" fn collect_phdr_module(
+        info: *mut libc::dl_phdr_info,
+        _size: libc::size_t,
+        data: *mut libc::c_void,
+    ) -> libc::c_int {
+        if info.is_null() || data.is_null() {
+            return 0;
+        }
+        // SAFETY: `dl_iterate_phdr` supplies a valid `dl_phdr_info` and our `Vec` pointer in `data`.
+        let (base_addr, phdr_ptr, phnum, out_vec) = unsafe {
+            let inf = &*info;
+            let vec_ref = &mut *data.cast::<Vec<EhFrameModule<'static>>>();
+            (
+                usize::try_from(inf.dlpi_addr).unwrap_or(0),
+                inf.dlpi_phdr,
+                usize::from(inf.dlpi_phnum),
+                vec_ref,
+            )
+        };
+        if phdr_ptr.is_null() || phnum == 0 {
+            return 0;
+        }
+        // SAFETY: `phdr_ptr` points to `phnum` contiguous `Elf64_Phdr` entries.
+        let phdrs = unsafe { core::slice::from_raw_parts(phdr_ptr, phnum) };
+        let mut load_segments = Vec::new();
+        let mut eh_hdr: Option<(usize, &'static [u8])> = None;
+        for ph in phdrs {
+            let vaddr = base_addr.wrapping_add(usize::try_from(ph.p_vaddr).unwrap_or(0));
+            let memsz = usize::try_from(ph.p_memsz).unwrap_or(0);
+            if ph.p_type == libc::PT_LOAD
+                && (ph.p_flags & libc::PF_R) != 0
+                && vaddr != 0
+                && memsz > 0
+            {
+                let ptr = core::ptr::with_exposed_provenance::<u8>(vaddr);
+                // SAFETY: Mapped readable `PT_LOAD` segment `[vaddr .. vaddr + memsz)` remains live during GC.
+                let bytes = unsafe { core::slice::from_raw_parts(ptr, memsz) };
+                load_segments.push(EhModuleSegment {
+                    base_addr: vaddr,
+                    bytes,
+                });
+            } else if ph.p_type == libc::PT_GNU_EH_FRAME && vaddr != 0 && memsz >= 12 {
+                let ptr = core::ptr::with_exposed_provenance::<u8>(vaddr);
+                // SAFETY: Mapped `PT_GNU_EH_FRAME` header `[vaddr .. vaddr + memsz)` is read-only static memory.
+                let bytes = unsafe { core::slice::from_raw_parts(ptr, memsz) };
+                eh_hdr = Some((vaddr, bytes));
+            }
+        }
+        if let Some((hdr_base_addr, hdr_bytes)) = eh_hdr
+            && !load_segments.is_empty()
+        {
+            out_vec.push(EhFrameModule {
+                hdr_base_addr,
+                hdr_bytes,
+                load_segments,
+            });
+        }
+        0
+    }
+
+    /// Virtually unwinds an active or paused `aarch64` ELF stack range `[low_sp .. stack_top)`.
+    ///
+    /// Returns `None` when `[low_sp .. stack_top)` is a synthetic unit-test array containing zero
+    /// real unwound activations, allowing seamless fallback to the linear word scanner.
+    ///
+    /// # Arguments
+    /// * `low_sp` - Lower stack address bound.
+    /// * `stack_top` - Upper stack address bound.
+    ///
+    /// # Returns
+    /// `Some(Vec<UnwoundFrame>)` for real active or paused fiber stacks, or `None` for synthetic buffers.
+    ///
+    /// # Safety
+    /// Caller must ensure `[low_sp .. stack_top)` belongs to a pinned readable stack.
+    pub(super) unsafe fn try_unwind_range(
+        low_sp: usize,
+        stack_top: usize,
+    ) -> Option<Vec<UnwoundFrame>> {
+        let mut modules: Vec<EhFrameModule<'static>> = Vec::new();
+        // SAFETY: `collect_phdr_module` only appends borrowed slices into `modules` during the call.
+        unsafe {
+            let _ = libc::dl_iterate_phdr(
+                Some(collect_phdr_module),
+                (&raw mut modules).cast::<libc::c_void>(),
+            );
+        }
+        if modules.is_empty() {
+            return None;
+        }
+        let (seed, read_low) = if let Some(mc) = crate::arch::lookup_paused_context_by_sp(low_sp) {
+            (DwarfUnwindRegs::from_aarch64_machine_context(&mc), low_sp)
+        } else {
+            let cur_pc: u64;
+            let stack_ptr: usize;
+            let frame_ptr: usize;
+            let link_reg: u64;
+            // SAFETY: Reading current `pc`, `sp`, `x29`, and `x30` without side effects.
+            unsafe {
+                core::arch::asm!(
+                    "adr {pc}, .",
+                    "mov {sp}, sp",
+                    "mov {fp}, x29",
+                    "mov {lr}, x30",
+                    pc = out(reg) cur_pc,
+                    sp = out(reg) stack_ptr,
+                    fp = out(reg) frame_ptr,
+                    lr = out(reg) link_reg,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            if stack_ptr > low_sp
+                || low_sp >= stack_top
+                || stack_top.saturating_sub(stack_ptr) > 128 * 1024 * 1024
+            {
+                return None;
+            }
+            (
+                DwarfUnwindRegs::from_live_seed(
+                    StackMapArch::Aarch64,
+                    cur_pc,
+                    stack_ptr,
+                    frame_ptr,
+                    link_reg,
+                ),
+                stack_ptr,
+            )
+        };
+
+        let read_stack_u64 = |addr: usize| -> Option<u64> {
+            if addr.trailing_zeros() >= 3 && addr >= read_low && addr.saturating_add(8) <= stack_top
+            {
+                // SAFETY: `addr .. addr + 8` is 8-byte aligned inside pinned `[read_low .. stack_top)`.
+                Some(unsafe { core::ptr::with_exposed_provenance::<u64>(addr).read() })
+            } else {
+                None
+            }
+        };
+        let mut cursor =
+            EhFrameUnwindCursor::new(&modules, seed, (read_low, stack_top), &read_stack_u64);
+        let mut frames = Vec::new();
+        while let Some(frame) = cursor.next_frame() {
+            if frame.call_sp > low_sp && frame.call_sp <= stack_top {
+                frames.push(frame);
+            }
+        }
+        (!frames.is_empty()).then_some(frames)
     }
 }
 
@@ -1017,80 +1251,130 @@ impl FrametableRegistry {
                         continue;
                     }
                 }
-                let mut cursor = low_sp.saturating_add(7) & !7_usize;
-                while cursor.saturating_add(8) <= stack_top {
-                    let pc_ptr = core::ptr::with_exposed_provenance::<u64>(cursor);
-                    // SAFETY: `cursor .. cursor + 8` lies within pinned stack `[low_sp .. stack_top)`.
-                    let candidate_pc = unsafe { pc_ptr.read() };
-                    if let Some(entry) = Self::find_site_in_sorted(sites, candidate_pc) {
-                        let call_sp = cursor.saturating_add(8);
-                        let fsize = usize::try_from(entry.frame_size_bytes).unwrap_or(0);
-                        let base_fp = match arch {
-                            StackMapArch::Aarch64 => {
-                                call_sp.saturating_add(fsize.saturating_sub(16))
-                            }
-                            StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
-                                call_sp.saturating_add(fsize.saturating_sub(8))
-                            }
-                        };
-                        let ctx = FrameSlotContext {
-                            call_sp,
-                            base_fp,
-                            stack_bounds: (low_sp, stack_top),
-                            saved_csrs: &[],
-                        };
-                        // SAFETY: `(low_sp, stack_top)` is a pinned mutator or continuation stack.
-                        unsafe {
-                            self.collect_entry_slots_for_frame(
-                                entry,
-                                arch,
-                                &ctx,
-                                out_slots,
-                                out_derived,
-                            );
-                        }
-                        let next_pc_slot = match arch {
-                            StackMapArch::Aarch64 => {
-                                call_sp.saturating_add(fsize.saturating_sub(8))
-                            }
-                            StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
-                                call_sp.saturating_add(fsize)
-                            }
-                        };
-                        let stepped = next_pc_slot.max(cursor.saturating_add(8));
-                        let fp_slot = stepped.saturating_sub(8);
-                        let bridged = if arch == StackMapArch::Aarch64
-                            && stepped.saturating_add(8) <= stack_top
-                        {
-                            // SAFETY: `fp_slot >= low_sp` and `stepped + 8 <= stack_top` inside pinned stack.
-                            let next_pc = unsafe {
-                                core::ptr::with_exposed_provenance::<u64>(stepped).read()
-                            };
-                            if Self::find_site_in_sorted(sites, next_pc).is_some() {
-                                None
-                            } else {
-                                // SAFETY: `fp_slot .. fp_slot + 8` holds caller's saved `x29` from `stp x29, x30`.
-                                let caller_fp_raw = unsafe {
-                                    core::ptr::with_exposed_provenance::<u64>(fp_slot).read()
+                #[cfg(all(unix, not(target_vendor = "apple"), target_arch = "aarch64"))]
+                {
+                    // SAFETY: `[low_sp .. stack_top)` is a pinned native or continuation stack on Linux `aarch64`.
+                    if let Some(elf_frames) =
+                        unsafe { elf_aarch64_unwind::try_unwind_range(low_sp, stack_top) }
+                    {
+                        for frame in elf_frames {
+                            if let Some(entry) = Self::find_site_in_sorted(sites, frame.return_pc) {
+                                let ctx = FrameSlotContext {
+                                    call_sp: frame.call_sp,
+                                    base_fp: frame.frame_fp,
+                                    stack_bounds: frame.stack_bounds,
+                                    saved_csrs: &frame.saved_csr_slots,
                                 };
-                                let caller_fp = usize::try_from(caller_fp_raw).unwrap_or(0);
-                                // SAFETY: `(stepped .. stack_top)` lies inside pinned `(low_sp .. stack_top)`.
+                                // SAFETY: `frame.stack_bounds` spans the pinned `[read_low .. stack_top)` stack.
                                 unsafe {
-                                    Self::bridge_foreign_fp_chain_sorted(
-                                        sites, caller_fp, stepped, stack_top,
-                                    )
+                                    self.collect_entry_slots_for_frame(
+                                        entry,
+                                        arch,
+                                        &ctx,
+                                        out_slots,
+                                        out_derived,
+                                    );
                                 }
                             }
-                        } else {
-                            None
-                        };
-                        cursor = bridged.unwrap_or(stepped);
-                    } else {
-                        cursor = cursor.saturating_add(8);
+                        }
+                        continue;
                     }
+                }
+                // SAFETY: `(low_sp, stack_top)` is a pinned mutator or continuation stack.
+                unsafe {
+                    self.walk_single_range_word_scan(
+                        sites,
+                        (low_sp, stack_top),
+                        arch,
+                        out_slots,
+                        out_derived,
+                    );
                 }
             }
         });
+    }
+
+    /// Scans a single `[low_sp .. stack_top)` stack interval via linear 8-byte word stepping and
+    /// Darwin `x29` foreign-frame bridging.
+    ///
+    /// # Arguments
+    /// * `sites` - Sorted [`CompactCallSiteEntry`] slice.
+    /// * `bounds` - `(low_sp, stack_top)` stack interval.
+    /// * `arch` - Target [`StackMapArch`].
+    /// * `out_slots` - Output vector receiving mutable base-pointer stack slot addresses.
+    /// * `out_derived` - Output vector receiving derived interior pointer fixups.
+    ///
+    /// # Safety
+    /// Caller must ensure `bounds` belongs to a pinned readable/writable stack.
+    unsafe fn walk_single_range_word_scan(
+        &self,
+        sites: &[CompactCallSiteEntry],
+        bounds: (usize, usize),
+        arch: StackMapArch,
+        out_slots: &mut Vec<*mut u64>,
+        out_derived: &mut Vec<DerivedPointerFixup>,
+    ) {
+        let (low_sp, stack_top) = bounds;
+        let mut cursor = low_sp.saturating_add(7) & !7_usize;
+        while cursor.saturating_add(8) <= stack_top {
+            let pc_ptr = core::ptr::with_exposed_provenance::<u64>(cursor);
+            // SAFETY: `cursor .. cursor + 8` lies within pinned stack `[low_sp .. stack_top)`.
+            let candidate_pc = unsafe { pc_ptr.read() };
+            if let Some(entry) = Self::find_site_in_sorted(sites, candidate_pc) {
+                let call_sp = cursor.saturating_add(8);
+                let fsize = usize::try_from(entry.frame_size_bytes).unwrap_or(0);
+                let base_fp = match arch {
+                    StackMapArch::Aarch64 => call_sp.saturating_add(fsize.saturating_sub(16)),
+                    StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+                        call_sp.saturating_add(fsize.saturating_sub(8))
+                    }
+                };
+                let ctx = FrameSlotContext {
+                    call_sp,
+                    base_fp,
+                    stack_bounds: (low_sp, stack_top),
+                    saved_csrs: &[],
+                };
+                // SAFETY: `(low_sp, stack_top)` is a pinned mutator or continuation stack.
+                unsafe {
+                    self.collect_entry_slots_for_frame(entry, arch, &ctx, out_slots, out_derived);
+                }
+                let next_pc_slot = match arch {
+                    StackMapArch::Aarch64 => call_sp.saturating_add(fsize.saturating_sub(8)),
+                    StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+                        call_sp.saturating_add(fsize)
+                    }
+                };
+                let stepped = next_pc_slot.max(cursor.saturating_add(8));
+                let fp_slot = stepped.saturating_sub(8);
+                let bridged = if arch == StackMapArch::Aarch64
+                    && stepped.saturating_add(8) <= stack_top
+                {
+                    // SAFETY: `fp_slot >= low_sp` and `stepped + 8 <= stack_top` inside pinned stack.
+                    let next_pc =
+                        unsafe { core::ptr::with_exposed_provenance::<u64>(stepped).read() };
+                    if Self::find_site_in_sorted(sites, next_pc).is_some() {
+                        None
+                    } else {
+                        // SAFETY: `fp_slot .. fp_slot + 8` holds caller's saved `x29` from `stp x29, x30`.
+                        let caller_fp_raw =
+                            unsafe { core::ptr::with_exposed_provenance::<u64>(fp_slot).read() };
+                        let caller_fp = usize::try_from(caller_fp_raw).unwrap_or(0);
+                        // SAFETY: `(stepped .. stack_top)` lies inside pinned `(low_sp .. stack_top)`.
+                        unsafe {
+                            Self::bridge_foreign_fp_chain_sorted(
+                                sites, caller_fp, stepped, stack_top,
+                            )
+                        }
+                    }
+                } else {
+                    None
+                };
+                cursor = bridged.unwrap_or(stepped);
+            } else {
+                cursor = cursor.saturating_add(8);
+            }
+        }
     }
 
     /// Walks a C/Rust frame-pointer (`x29`/`rbp`) chain against a pre-locked sorted `sites` slice.

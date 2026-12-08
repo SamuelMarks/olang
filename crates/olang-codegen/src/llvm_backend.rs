@@ -189,6 +189,9 @@ mod ffi {
     /// `LLVMExternalWeakLinkage` discriminant (`12`) from `llvm-c/Core.h`.
     pub(super) const LLVM_EXTERNAL_WEAK_LINKAGE: c_uint = 12;
 
+    /// `LLVMLocalUnnamedAddr` discriminant (`1`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_LOCAL_UNNAMED_ADDR: c_uint = 1;
+
     /// `LLVMGlobalUnnamedAddr` discriminant (`2`) from `llvm-c/Core.h`.
     pub(super) const LLVM_GLOBAL_UNNAMED_ADDR: c_uint = 2;
 
@@ -1985,19 +1988,27 @@ fn apply_slow_path_cold_attributes(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModul
     }
 }
 
-/// Marks `internal` and `private` constant globals with `LLVMGlobalUnnamedAddr` (`unnamed_addr`)
-/// so identical literals merge and Mach-O `-dead_strip` / ELF `--gc-sections` prune dead constants.
+/// Marks `internal` and `private` constant globals with `unnamed_addr` on Mach-O/COFF and
+/// `local_unnamed_addr` on ELF so Mach-O `-dead_strip` / ELF `--gc-sections` prune dead constants
+/// without placing `+8`-indexed OCaml heap blocks into fixed-entry-size ELF `SHF_MERGE` sections.
 ///
 /// # Arguments
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-fn apply_unnamed_addr_to_local_constants(llvm_mod: LLVMModuleRef) {
+/// * `obj_fmt` - Target [`ObjectContainerFormat`] selecting global vs local `unnamed_addr`.
+fn apply_unnamed_addr_to_local_constants(llvm_mod: LLVMModuleRef, obj_fmt: ObjectContainerFormat) {
+    let addr_mode = match obj_fmt {
+        ObjectContainerFormat::Elf => ffi::LLVM_LOCAL_UNNAMED_ADDR,
+        ObjectContainerFormat::MachO | ObjectContainerFormat::CoffPe => {
+            ffi::LLVM_GLOBAL_UNNAMED_ADDR
+        }
+    };
     // SAFETY: Iterates `llvm_mod`'s global variable list from `LLVMGetFirstGlobal` until null.
     unsafe {
         let mut gv = LLVMGetFirstGlobal(llvm_mod);
         while !gv.is_null() {
             let linkage = ffi::LLVMGetLinkage(gv);
             if LOCAL_CONSTANT_LINKAGES.contains(&linkage) && LLVMIsGlobalConstant(gv) != 0 {
-                ffi::LLVMSetUnnamedAddress(gv, ffi::LLVM_GLOBAL_UNNAMED_ADDR);
+                ffi::LLVMSetUnnamedAddress(gv, addr_mode);
             }
             gv = LLVMGetNextGlobal(gv);
         }
@@ -2052,7 +2063,7 @@ fn finalize_translated_llvm_module(
     );
     apply_frame_pointer_attributes(owned.module, request.frame_pointer);
     apply_slow_path_cold_attributes(owned.context, owned.module);
-    apply_unnamed_addr_to_local_constants(owned.module);
+    apply_unnamed_addr_to_local_constants(owned.module, obj_fmt);
     if obj_fmt == ObjectContainerFormat::CoffPe {
         apply_coff_uwtable_attributes(owned.context, owned.module);
         if request.target_triple.arch_family() == TargetArchFamily::X86_64 {

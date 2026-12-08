@@ -11,7 +11,8 @@ use olang_rt::{
     domain::CamlDomainState,
     ffi::{
         caml_alloc_shr, caml_copy_double, caml_copy_int32, caml_copy_int64, caml_copy_nativeint,
-        caml_copy_string, caml_domain_state_ptr, catch_caml_exception, from_c_val,
+        caml_copy_string, caml_domain_state_ptr, caml_register_global_root,
+        caml_remove_global_root, catch_caml_exception, from_c_val,
         program_entry::{
             format_uncaught_exception, olang_rt_init_argv, olang_rt_register_unit_frametable,
             olang_rt_run_main, olang_rt_stdlib_prim, olang_rt_try_region,
@@ -767,7 +768,11 @@ fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
 fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
-    let sblk = mk_str(".");
+    let mut sblk_slot: isize = isize::try_from(mk_str(".")).unwrap_or(1);
+    // SAFETY: `sblk_slot` remains pinned on this stack frame until `caml_remove_global_root` below.
+    unsafe {
+        caml_register_global_root(&raw mut sblk_slot);
+    }
 
     for q in [
         "caml_sys_get_argv",
@@ -790,6 +795,7 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     ] {
         let _ = call_prim(q, &[]);
     }
+    let sblk = i64::try_from(sblk_slot).unwrap_or(1);
     let _ = call_prim("caml_sys_file_exists", &[sblk]);
     let _ = call_prim("caml_sys_getenv", &[mk_str("PATH")]);
     let env_miss = catch_caml_exception(|| {
@@ -803,6 +809,10 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
 
     let _ = call_prim("caml_obj_tag", &[i0]);
     let _ = call_prim("caml_obj_tag", &[sblk]);
+    // SAFETY: Unregistering `sblk_slot` before it drops out of scope.
+    unsafe {
+        caml_remove_global_root(&raw mut sblk_slot);
+    }
     let _ = call_prim("caml_lazy_is_val", &[i0]);
     let fwd = call_prim("caml_lazy_make_forward", &[i1]);
     let _ = call_prim("caml_lazy_is_val", &[fwd]);

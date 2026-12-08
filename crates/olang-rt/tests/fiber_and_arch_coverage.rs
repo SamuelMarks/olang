@@ -7,7 +7,8 @@ use std::ptr;
 use olang_error::{OlangError, OlangResult};
 use olang_rt::arch::{
     ArchCatchOutcome, HostFiberArchPort, MIN_FIBER_STACK_BYTES, MachineContext,
-    arch_restore_context, arch_try_call, init_host_machine_context,
+    arch_restore_context, arch_try_call, init_host_machine_context, lookup_paused_context_by_sp,
+    record_paused_context_for_sp, remove_paused_context_for_sp,
 };
 use olang_rt::domain::DomainOutcome;
 use olang_rt::fiber::{
@@ -122,13 +123,31 @@ fn machine_context_calculators_and_host_arch_port() -> OlangResult<()> {
         )?;
     }
 
-    // `HostFiberArchPort` validation & error paths
+    // `HostFiberArchPort` validation, paused-context index, & error paths
+    record_paused_context_for_sp(0, def_ctx);
+    remove_paused_context_for_sp(0);
+    ensure(
+        lookup_paused_context_by_sp(0).is_none(),
+        "zero sp ignored by paused context index",
+    )?;
     let host_arch = HostFiberArchPort::new();
     let root = host_arch.create_root_context()?;
     let mem = HostMemoryPort;
     let stk = mem.allocate_arena(8192, 16)?;
     let _ = init_host_machine_context(stk.base_ptr(), stk.byte_len(), dummy_entry, 0)?;
     let child = host_arch.init_stack_context(stk.base_ptr(), stk.byte_len(), dummy_entry, 0)?;
+    let child_sp = host_arch
+        .saved_sp(child)
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: String::from("expected non-zero saved_sp for initialized child fiber"),
+        })?;
+    ensure(
+        host_arch.saved_sp(StackContextId(999)).is_none()
+            && host_arch.saved_sp(root).is_none()
+            && lookup_paused_context_by_sp(child_sp).is_some(),
+        "saved_sp populates paused context index for non-zero sp and returns None for root/unknown",
+    )?;
     // SAFETY: Testing error guards before any actual jump occurs.
     unsafe {
         ensure(
@@ -139,6 +158,10 @@ fn machine_context_calculators_and_host_arch_port() -> OlangResult<()> {
         )?;
     }
     host_arch.destroy_context(child)?;
+    ensure(
+        lookup_paused_context_by_sp(child_sp).is_none(),
+        "destroy_context evicts paused context entry",
+    )?;
     host_arch.destroy_context(root)?;
     ensure(host_arch.destroy_context(child).is_err(), "double destroy")?;
     // SAFETY: Releasing `stk`.

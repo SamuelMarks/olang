@@ -2365,7 +2365,38 @@ fn slow_path_cold_attrs_vectorizers_and_unnamed_addr_globals_are_covered() -> Ol
             "O2/O3 PassBuilder pipeline runs with LoopVectorization, SLPVectorization, and LoopUnrolling",
         )?;
     }
-    Ok(())
+    verify_elf_local_unnamed_addr(&backend, &mlir, &src)
+}
+
+/// Verifies that ELF targets lower local constants with `local_unnamed_addr` rather than global `unnamed_addr`.
+///
+/// # Arguments
+/// * `backend` - [`Llvm23TargetBackend`] instance.
+/// * `mlir` - Verified LLVM-dialect MLIR module.
+/// * `src` - Sample [`SourceUnitMetadata`].
+///
+/// # Errors
+/// Returns [`OlangError`] if `local_unnamed_addr` is absent on `aarch64-unknown-linux-gnu`.
+fn verify_elf_local_unnamed_addr(
+    backend: &Llvm23TargetBackend,
+    mlir: &VerifiedMlirText,
+    src: &SourceUnitMetadata,
+) -> OlangResult<()> {
+    let linux_arm64 = TargetTriple::new("aarch64-unknown-linux-gnu")?;
+    let req_elf_ll = CodegenRequest::new(
+        linux_arm64,
+        OptimizationLevel::O0,
+        CodegenArtifactKind::LlvmIrText,
+        src.clone(),
+    );
+    let elf_translated = backend.translate_mlir_to_llvm(mlir, &req_elf_ll)?;
+    let elf_ll_out = backend.emit_machine_artifact(&elf_translated, &req_elf_ll)?;
+    let elf_ll = String::from_utf8_lossy(elf_ll_out.as_bytes());
+    check(
+        elf_ll.contains("@k_intern = internal local_unnamed_addr constant i64 42")
+            && elf_ll.contains("@k_priv = private local_unnamed_addr constant [6 x i8]"),
+        "ELF targets use local_unnamed_addr so +8 interior heap blocks avoid SHF_MERGE",
+    )
 }
 
 /// Verifies that `SLPVectorizer`-produced `inttoptr <N x i64> -> <N x ptr addrspace(1)>` casts

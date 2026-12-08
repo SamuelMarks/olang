@@ -251,7 +251,7 @@ module {
 | [`olang-lower-hloml`](crates/olang-lower-hloml) | Library | Typed AST to `hloml` MLIR lowerer (`-emit-hloml`): Maranget pattern-matrix compiler, closure/`~lbl`/`?opt`/`let rec` lifting, `.ocmx`-guided direct calls, and module/functor/object/`[@@unboxed]` lowering |
 | [`olang-lower-oml`](crates/olang-lower-oml) | Library | Mid-end `hloml` optimizations (`ref`/tuple SROA, effect fusion, functor/closure specialization, stack promotion), `hloml -> oml` lowering, `oml` barrier/alloc/safepoint/`floatarray` passes, and `oml -> llvm` `gc.statepoint` (`.llvm_stackmaps`) conversion |
 | [`olang-codegen`](crates/olang-codegen) | Library | LLVM 23 native target backend (`LlvmTargetPort`), `RewriteStatepointsForGC`, ThinLTO, DWARF v4 debug info (`-g`), `.ll`/`.s`/`.o` emission, and `.ocmx` cross-module summary codec |
-| [`olang-rt`](crates/olang-rt) | Lib + Staticlib | Clean-room OCaml 5.5.2 runtime (`libolang_rt.a`): OS TLS `Domain`/STW GC, pooled `2 MiB` nurseries, `32 KiB` `BiBOP` slab/bitmap `MajorHeap`, StackMap v3 `FrametableRegistry`, pooled `aarch64`/`x86_64` continuation fibers, `Lazy`/`Weak`/`Ephemeron`/`Marshal`/`Runtime_events`, and `<caml/*.h>` C FFI |
+| [`olang-rt`](crates/olang-rt) | Lib + Staticlib | Clean-room OCaml 5.5.2 runtime (`libolang_rt.a` / `olang_rt.lib`): OS TLS `Domain`/STW GC, pooled `2 MiB` nurseries, `32 KiB` `BiBOP` slab/bitmap `MajorHeap`, StackMap v3 `FrametableRegistry` with ELF `.eh_frame` & Windows `.pdata` virtual unwinders, pooled `aarch64`/`x86_64` continuation fibers, `Lazy`/`Weak`/`Ephemeron`/`Marshal`/`Runtime_events`, and `<caml/*.h>` C FFI |
 | [`olang-driver`](crates/olang-driver) | Lib + Bin | Top-level `olang` native compiler driver: Kahn multi-unit dependency DAG sorter, `stdlib-stat-index.bin` cached `stdlib` archive builder, `.c` FFI stub compiler, `@olang_program_entry` synthesis, and dead-stripped native linker |
 | [`olang-lit-tools`](crates/olang-lit-tools) | Library | Pure-Rust nested-comment/raw-string-aware OCaml comment lexer and Flang-style `check-errors`, `check-symbols`, `check-cmi`, and `lit.site.cfg.py` drivers |
 | [`olang-oracle`](crates/olang-oracle) | Library | Isolated-sandbox black-box OCaml 5.5.2 differential oracle (`ocamlc.opt` vs. `ocamlopt.opt` calibration and `olang` vs. `ocamlopt.opt` comparison) |
@@ -344,7 +344,7 @@ olang/
      ```sh
      brew install llvm@23 lit
      ```
-   - On Linux or custom LLVM 23 installations, override the prefix via environment variables:
+   - On Linux or custom LLVM 23 installations, override the prefix via environment variables (and install `clang-23` + `lld-23` when linking `-flto=thin` / `-flto` bitcode archives on ELF):
      ```sh
      export MLIR_SYS_230_PREFIX="/path/to/llvm-23"
      export TABLEGEN_230_PREFIX="/path/to/llvm-23"
@@ -410,10 +410,10 @@ cargo run -p olang-driver -- -S -O3 -o unit.s unit.ml
 | `-O0`, `-O1`, `-O2`, `-O3` | Select MLIR + LLVM 23 optimization pipeline (default `-O2`) |
 | `-g` / `-gcodeview` / `-gdwarf-4` | Emit target-native debug info (`CodeView` `.debug$H` GHASH + `.pdb` on Windows MSVC; DWARF v4 on Linux/macOS) |
 | `--target <triple>` | Cross-compile or explicitly target `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`, Linux ELF, or macOS Mach-O |
-| `-flto=thin` / `-flto` (`-flto=full`) / `-fno-lto` | Enable LLVM 23 ThinLTO (with `lld-link` `/opt:lldltocache` and bitcode `olang_stdlib_*.lib`) or FullLTO |
+| `-flto=thin` / `-flto` (`-flto=full`) / `-fno-lto` | Enable LLVM 23 ThinLTO (with bitcode `libolang_stdlib_*.a` / `olang_stdlib_*.lib` via `clang`+`llvm-ar`+`lld` on ELF, Mach-O `ld`, and `lld-link` `/opt:lldltocache` on MSVC) or FullLTO |
 | `-march=x86-64-v3` / `-march=arm64-neon-lse` / `-march=native` / `-mcpu=<cpu>` | Enable 256-bit `AVX2`+`FMA3`+`BMI2`, ARMv8.1 `LSE` atomics, host-native CPU features, or an explicit target CPU |
 | `-fprofile-generate[=<dir>]` / `-fprofile-use=<path.profdata>` | Instrument binaries for LLVM 23 IR PGO or optimize with a merged `.profdata` profile |
-| `-fuse-ld=lld\|link` / `-mscrt=md\|mt` | Select `lld-link.exe` vs. Microsoft `link.exe` and dynamic `/MD` vs. static `/MT` Universal CRT on Windows MSVC |
+| `-fuse-ld=lld\|link` / `-mscrt=md\|mt` | Select LLVM `lld` (`ld.lld` on ELF, `lld-link.exe` vs. Microsoft `link.exe` on Windows MSVC) and dynamic `/MD` vs. static `/MT` Universal CRT |
 | `-w <spec>` / `-warn-error <spec>` | Configure OCaml warning filters and fatal warning promotion |
 | `unix.cmxa`/`.cma`, `str.cmxa`/`.cma`, `threads.cmxa`/`.cma`, `runtime_events.cmxa`/`.cma`, `.c`, `.o`/`.obj`, `.a`/`.lib` | Link clean-room OCaml 5.5.2 companion system libraries, C FFI stubs (`cc`/`clang-cl`/`cl`), native objects, and static archives |
 

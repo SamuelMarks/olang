@@ -6,7 +6,7 @@
 //! catch/unwind (`arch_try_call` / `arch_restore_context`), and [`HostFiberArchPort`](crate::arch::HostFiberArchPort).
 
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use olang_error::{OlangError, OlangResult};
 
@@ -1148,6 +1148,72 @@ fn read_current_win32_teb_stack_bounds() -> (u64, u64, u64) {
     (stack_base, stack_limit, dealloc_stack)
 }
 
+/// Global index mapping paused fiber `saved_sp` addresses to their [`MachineContext`] snapshots for GC unwinding.
+static PAUSED_CONTEXTS_BY_SP: OnceLock<Mutex<BTreeMap<usize, MachineContext>>> = OnceLock::new();
+
+/// Extracts the saved stack-pointer address from `mc` for the compiled host target ABI.
+///
+/// # Arguments
+/// * `mc` - Snapshot [`MachineContext`].
+///
+/// # Returns
+/// Saved stack pointer (`0` if uninitialized).
+fn extract_machine_context_sp(mc: &MachineContext) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    let raw_sp = mc.words.get(20).copied().unwrap_or(0);
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    let raw_sp = mc.words.get(6).copied().unwrap_or(0);
+    #[cfg(all(target_arch = "x86_64", windows))]
+    let raw_sp = mc.words.get(8).copied().unwrap_or(0);
+    usize::try_from(raw_sp).unwrap_or(0)
+}
+
+/// Records `mc` under non-zero `sp` in the global paused-context index so `.eh_frame` / `.pdata` GC unwinders
+/// can virtually unwind paused parent-handler and continuation fiber stacks.
+///
+/// # Arguments
+/// * `sp` - Paused stack pointer (`low_sp`).
+/// * `mc` - Saved [`MachineContext`] at `sp`.
+pub fn record_paused_context_for_sp(sp: usize, mc: MachineContext) {
+    if sp != 0 {
+        let mut map = PAUSED_CONTEXTS_BY_SP
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = map.insert(sp, mc);
+    }
+}
+
+/// Removes any cached [`MachineContext`] associated with `sp` when a fiber context is destroyed.
+///
+/// # Arguments
+/// * `sp` - Paused stack pointer (`low_sp`) to evict.
+pub fn remove_paused_context_for_sp(sp: usize) {
+    if sp != 0 {
+        let mut map = PAUSED_CONTEXTS_BY_SP
+            .get_or_init(|| Mutex::new(BTreeMap::new()))
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = map.remove(&sp);
+    }
+}
+
+/// Looks up the saved [`MachineContext`] of a paused fiber whose stack begins at `sp`.
+///
+/// # Arguments
+/// * `sp` - Lower stack address (`low_sp`) of a candidate fiber scan interval.
+///
+/// # Returns
+/// `Some(MachineContext)` if `sp` belongs to a registered paused fiber, else `None`.
+#[must_use]
+pub fn lookup_paused_context_by_sp(sp: usize) -> Option<MachineContext> {
+    let map = PAUSED_CONTEXTS_BY_SP
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.get(&sp).copied()
+}
+
 /// Synchronized table of heap-pinned [`MachineContext`] instances inside [`HostFiberArchPort`].
 #[derive(Debug, Default)]
 struct HostFiberArchState {
@@ -1258,16 +1324,18 @@ impl FiberArchPort for HostFiberArchPort {
     }
 
     fn destroy_context(&self, ctx: StackContextId) -> OlangResult<()> {
-        self.state
+        let removed = self
+            .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .slots
             .remove(&ctx)
-            .map(|_| ())
             .ok_or_else(|| OlangError::RuntimeFault {
                 subsystem: "arch",
                 reason: format!("unknown host fiber context {}", ctx.0),
-            })
+            })?;
+        remove_paused_context_for_sp(extract_machine_context_sp(&removed));
+        Ok(())
     }
 }
 
@@ -1288,14 +1356,13 @@ impl HostFiberArchPort {
         let mc_opt = guard.slots.get(&ctx).map(|b| **b);
         drop(guard);
         let mc = mc_opt?;
-        #[cfg(target_arch = "aarch64")]
-        let raw_sp = mc.words.get(20).copied().unwrap_or(0);
-        #[cfg(all(target_arch = "x86_64", not(windows)))]
-        let raw_sp = mc.words.get(6).copied().unwrap_or(0);
-        #[cfg(all(target_arch = "x86_64", windows))]
-        let raw_sp = mc.words.get(8).copied().unwrap_or(0);
-        let sp = usize::try_from(raw_sp).unwrap_or(0);
-        (sp != 0).then_some(sp)
+        let sp = extract_machine_context_sp(&mc);
+        if sp != 0 {
+            record_paused_context_for_sp(sp, mc);
+            Some(sp)
+        } else {
+            None
+        }
     }
 
     /// Permanently resumes `to` without saving the departing completed fiber's registers (`-> !`).

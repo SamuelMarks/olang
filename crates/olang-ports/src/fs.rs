@@ -168,21 +168,16 @@ fn host_set_executable(path: &Path) -> OlangResult<()> {
     std::fs::set_permissions(path, perms).map_err(|err| OlangError::io(path, err))
 }
 
-/// Verifies `path` exists and clears any read-only attribute on Windows hosts.
+/// Verifies `path` exists as a regular PE executable artifact on Windows hosts.
 ///
 /// # Arguments
 /// * `path` - Target file path.
 ///
 /// # Errors
-/// Returns [`OlangError::Io`] if metadata lookup or permission update fails.
+/// Returns [`OlangError::Io`] if metadata lookup fails.
 #[cfg(windows)]
 fn host_set_executable(path: &Path) -> OlangResult<()> {
-    let meta = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
-    let mut perms = meta.permissions();
-    if perms.readonly() {
-        perms.set_readonly(false);
-        std::fs::set_permissions(path, perms).map_err(|err| OlangError::io(path, err))?;
-    }
+    let _ = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
     Ok(())
 }
 

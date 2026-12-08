@@ -72,20 +72,23 @@ jobs:
           set -euo pipefail
           LLVM_ROOT="C:/llvm23"
           LLVM_PREFIX="C:/llvm23/Library"
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
           if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
-            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
-            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
-            MAMBA_EXE="${MAMBA_DIR}/Library/bin/micromamba.exe"
+            MAMBA_POSIX="${TEMP_POSIX}/micromamba"
+            MAMBA_MIXED="${TEMP_MIXED}/micromamba"
+            rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
+              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+            MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
             if [ "${RUNNER_ARCH}" = "ARM64" ]; then
               SUBDIR="win-arm64"
             else
               SUBDIR="win-64"
             fi
             if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
-              -r "${MAMBA_DIR}/root" \
+              -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
               -c conda-forge \
               --override-channels \
@@ -99,7 +102,7 @@ jobs:
               zstd \
               zstd-static \
               libxml2; then
-              SRC_DIR="${RUNNER_TEMP}/llvm-project-23"
+              SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
               cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
@@ -113,6 +116,9 @@ jobs:
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
             fi
+          fi
+          if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
+            cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
@@ -152,6 +158,8 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang-23 \
+            lld-23 \
             llvm-23-dev \
             llvm-23-tools \
             libmlir-23-dev \
@@ -349,20 +357,23 @@ jobs:
           set -euo pipefail
           LLVM_ROOT="C:/llvm23"
           LLVM_PREFIX="C:/llvm23/Library"
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
           if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
-            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
-            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
-            MAMBA_EXE="${MAMBA_DIR}/Library/bin/micromamba.exe"
+            MAMBA_POSIX="${TEMP_POSIX}/micromamba"
+            MAMBA_MIXED="${TEMP_MIXED}/micromamba"
+            rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
+              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+            MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
             if [ "${RUNNER_ARCH}" = "ARM64" ]; then
               SUBDIR="win-arm64"
             else
               SUBDIR="win-64"
             fi
             if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
-              -r "${MAMBA_DIR}/root" \
+              -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
               -c conda-forge \
               --override-channels \
@@ -376,7 +387,7 @@ jobs:
               zstd \
               zstd-static \
               libxml2; then
-              SRC_DIR="${RUNNER_TEMP}/llvm-project-23"
+              SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
               cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
@@ -390,6 +401,9 @@ jobs:
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
             fi
+          fi
+          if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
+            cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
@@ -429,6 +443,8 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang-23 \
+            lld-23 \
             llvm-23-dev \
             llvm-23-tools \
             libmlir-23-dev \
@@ -608,14 +624,17 @@ jobs:
           set -euo pipefail
           LLVM_ROOT="C:/llvm23"
           LLVM_PREFIX="C:/llvm23/Library"
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
           if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
-            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
-            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
-            CONDA_SUBDIR="win-64" "${MAMBA_DIR}/Library/bin/micromamba.exe" create -y \
-              -r "${MAMBA_DIR}/root" \
+            MAMBA_POSIX="${TEMP_POSIX}/micromamba"
+            MAMBA_MIXED="${TEMP_MIXED}/micromamba"
+            rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
+              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+            if ! CONDA_SUBDIR="win-64" "${MAMBA_POSIX}/Library/bin/micromamba.exe" create -y \
+              -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
               -c conda-forge \
               --override-channels \
@@ -628,7 +647,24 @@ jobs:
               zlib \
               zstd \
               zstd-static \
-              libxml2
+              libxml2; then
+              SRC_DIR="${TEMP_MIXED}/llvm-project-23"
+              rm -rf "${SRC_DIR}"
+              git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
+              cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
+                -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_BUILD_TOOLS=ON \
+                -DLLVM_INSTALL_UTILS=ON \
+                -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+              cmake --build "${SRC_DIR}/build" --target install
+              rm -rf "${SRC_DIR}"
+            fi
+          fi
+          if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
+            cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
@@ -781,20 +817,23 @@ jobs:
           set -euo pipefail
           LLVM_ROOT="C:/llvm23"
           LLVM_PREFIX="C:/llvm23/Library"
+          TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
+          TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
           if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
-            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
-            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
-            MAMBA_EXE="${MAMBA_DIR}/Library/bin/micromamba.exe"
+            MAMBA_POSIX="${TEMP_POSIX}/micromamba"
+            MAMBA_MIXED="${TEMP_MIXED}/micromamba"
+            rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
+              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+            MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
             if [ "${RUNNER_ARCH}" = "ARM64" ]; then
               SUBDIR="win-arm64"
             else
               SUBDIR="win-64"
             fi
             if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
-              -r "${MAMBA_DIR}/root" \
+              -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
               -c conda-forge \
               --override-channels \
@@ -808,7 +847,7 @@ jobs:
               zstd \
               zstd-static \
               libxml2; then
-              SRC_DIR="${RUNNER_TEMP}/llvm-project-23"
+              SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
               cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
@@ -822,6 +861,9 @@ jobs:
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
             fi
+          fi
+          if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
+            cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
@@ -856,6 +898,8 @@ jobs:
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
+            clang-23 \
+            lld-23 \
             llvm-23-dev \
             llvm-23-tools \
             libmlir-23-dev \
@@ -944,9 +988,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          PGO_DIR="${RUNNER_TEMP}/pgo-data"
-          PGO_TRAIN="${RUNNER_TEMP}/pgo-train"
-          PGO_PROFDATA="${RUNNER_TEMP}/olang-msvc.profdata"
+          TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
+          PGO_DIR="${TEMP_MIXED}/pgo-data"
+          PGO_TRAIN="${TEMP_MIXED}/pgo-train"
+          PGO_PROFDATA="${TEMP_MIXED}/olang-msvc.profdata"
           rm -rf "${PGO_DIR}" "${PGO_TRAIN}" "${PGO_PROFDATA}"
           mkdir -p "${PGO_DIR}" "${PGO_TRAIN}"
 

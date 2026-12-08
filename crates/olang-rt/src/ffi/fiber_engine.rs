@@ -154,21 +154,7 @@ fn host_vm_page_bytes() -> usize {
     }
     #[cfg(windows)]
     {
-        let mut info = crate::ports::win32_mem::SystemInfo {
-            dw_oem_id: 0,
-            dw_page_size: 4096,
-            lp_minimum_application_address: core::ptr::null_mut(),
-            lp_maximum_application_address: core::ptr::null_mut(),
-            dw_active_processor_mask: 0,
-            dw_number_of_processors: 1,
-            dw_processor_type: 0,
-            dw_allocation_granularity: 65_536,
-            w_processor_level: 0,
-            w_processor_revision: 0,
-        };
-        // SAFETY: `GetSystemInfo` writes into stack-allocated `SystemInfo` with no preconditions.
-        unsafe { crate::ports::win32_mem::GetSystemInfo(&raw mut info) };
-        usize::try_from(info.dw_page_size).unwrap_or(4096).max(4096)
+        crate::ports::win32_host_page_size()
     }
 }
 
@@ -206,20 +192,14 @@ fn set_guard_page_protection(arena: ArenaRegion, guard_bytes: usize, access: &Gu
         }
         #[cfg(windows)]
         {
-            let new_prot = match *access {
-                GuardPageAccess::NoAccess => crate::ports::win32_mem::PAGE_NOACCESS,
-                GuardPageAccess::ReadWrite => crate::ports::win32_mem::PAGE_READWRITE,
+            let allow_rw = match *access {
+                GuardPageAccess::NoAccess => 0_u8,
+                GuardPageAccess::ReadWrite => 1_u8,
             };
-            let mut old_prot: u32 = 0;
             // SAFETY: `arena.base_ptr()` is page-aligned and `[0..guard_bytes)` is committed in `arena`.
-            let _ = unsafe {
-                crate::ports::win32_mem::VirtualProtect(
-                    arena.base_ptr().cast::<core::ffi::c_void>(),
-                    guard_bytes,
-                    new_prot,
-                    &raw mut old_prot,
-                )
-            };
+            unsafe {
+                crate::ports::win32_protect_pages(arena.base_ptr(), guard_bytes, allow_rw);
+            }
         }
     }
 }

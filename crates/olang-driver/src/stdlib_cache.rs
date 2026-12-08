@@ -198,6 +198,67 @@ fn push_runtime_lib_candidates(
     }
 }
 
+/// Searches `bin_dirs` in order for the first existing executable matching any name in `tool_names`.
+///
+/// # Arguments
+/// * `bin_dirs` - Ordered directory candidates.
+/// * `tool_names` - Ordered executable basename candidates (e.g. `["clang-23", "clang"]`).
+/// * `fs` - [`FsPort`] probed via [`FsPort::exists`].
+///
+/// # Returns
+/// `Some(PathBuf)` of the first discovered binary, or `None` when none exist on `fs`.
+fn find_first_tool_in_dirs(
+    bin_dirs: &[PathBuf],
+    tool_names: &[&str],
+    fs: &dyn FsPort,
+) -> Option<PathBuf> {
+    for dir in bin_dirs {
+        for &name in tool_names {
+            let candidate = dir.join(name);
+            if fs.exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+/// Resolves LLVM 23 `clang` and `llvm-ar` binary paths on ELF targets when LTO or `lld` is active.
+///
+/// Probes `MLIR_SYS_230_PREFIX/bin` (from `env` and compile-time configuration), `/usr/lib/llvm-23/bin`,
+/// and colon-delimited `PATH` entries for `clang-23` / `clang` and `llvm-ar-23` / `llvm-ar`,
+/// falling back to `"cc"` and `"ar"` when absent on `fs`.
+///
+/// # Arguments
+/// * `env` - Host environment variable map (`MLIR_SYS_230_PREFIX`, `PATH`).
+/// * `fs` - [`FsPort`] probed for candidate tool binaries.
+///
+/// # Returns
+/// Pair `(cc_driver_path, archiver_path)`.
+#[must_use]
+pub fn resolve_elf_lto_tools(
+    env: &BTreeMap<String, String>,
+    fs: &dyn FsPort,
+) -> (PathBuf, PathBuf) {
+    let mut bin_dirs = Vec::new();
+    if let Some(rt_prefix) = env.get("MLIR_SYS_230_PREFIX").filter(|s| !s.is_empty()) {
+        bin_dirs.push(Path::new(rt_prefix).join("bin"));
+    }
+    let ct_prefix = option_env!("MLIR_SYS_230_PREFIX").unwrap_or("/usr/lib/llvm-23");
+    bin_dirs.push(Path::new(ct_prefix).join("bin"));
+    bin_dirs.push(PathBuf::from("/usr/lib/llvm-23/bin"));
+    if let Some(path_var) = env.get("PATH") {
+        for entry in path_var.split(':').filter(|s| !s.is_empty()) {
+            bin_dirs.push(PathBuf::from(entry));
+        }
+    }
+    let cc_bin = find_first_tool_in_dirs(&bin_dirs, &["clang-23", "clang"], fs)
+        .unwrap_or_else(|| PathBuf::from("cc"));
+    let ar_bin = find_first_tool_in_dirs(&bin_dirs, &["llvm-ar-23", "llvm-ar"], fs)
+        .unwrap_or_else(|| PathBuf::from("ar"));
+    (cc_bin, ar_bin)
+}
+
 /// Target-specific tool discovery configuration passed to [`DriverToolchainPaths::discover_for_target`].
 pub struct TargetToolchainQuery<'a> {
     /// Optional path to the running `olang` binary (`std::env::current_exe()`).
@@ -270,28 +331,43 @@ impl DriverToolchainPaths {
         let obj_fmt = query.target_triple.object_format();
         let naming = ArtifactNamingConvention::for_object_format(obj_fmt);
         let mut base = Self::discover_base_layout(query.exe_hint, query.profile, naming, fs)?;
-        if obj_fmt == ObjectContainerFormat::CoffPe {
-            let msvc = resolve_msvc_toolchain(
-                &MsvcDiscoveryRequest {
-                    target_triple: query.target_triple,
-                    exe_hint: query.exe_hint,
-                    lto_mode: query.lto_mode,
-                    linker_override: query.linker_override,
-                    env: query.env,
-                },
-                fs,
-                runner,
-            )?;
-            base.cc_bin.clone_from(&msvc.c_compiler.1);
-            base.ar_bin.clone_from(&msvc.archiver.1);
-            base.c_compiler = msvc.c_compiler;
-            base.archiver = msvc.archiver;
-            base.linker = msvc.linker;
-            base.msvc_lib_dirs = msvc.lib_dirs;
-            base.msvc_include_dirs = msvc.include_dirs;
-            base.msvc_profile_rt_lib = msvc.profile_rt_lib;
-        } else if obj_fmt == ObjectContainerFormat::MachO {
-            base.linker = (NativeLinkerFlavor::MachODirectLd, PathBuf::from("cc"));
+        match obj_fmt {
+            ObjectContainerFormat::CoffPe => {
+                let msvc = resolve_msvc_toolchain(
+                    &MsvcDiscoveryRequest {
+                        target_triple: query.target_triple,
+                        exe_hint: query.exe_hint,
+                        lto_mode: query.lto_mode,
+                        linker_override: query.linker_override,
+                        env: query.env,
+                    },
+                    fs,
+                    runner,
+                )?;
+                base.cc_bin.clone_from(&msvc.c_compiler.1);
+                base.ar_bin.clone_from(&msvc.archiver.1);
+                base.c_compiler = msvc.c_compiler;
+                base.archiver = msvc.archiver;
+                base.linker = msvc.linker;
+                base.msvc_lib_dirs = msvc.lib_dirs;
+                base.msvc_include_dirs = msvc.include_dirs;
+                base.msvc_profile_rt_lib = msvc.profile_rt_lib;
+            }
+            ObjectContainerFormat::MachO => {
+                base.linker = (NativeLinkerFlavor::MachODirectLd, PathBuf::from("cc"));
+            }
+            ObjectContainerFormat::Elf => {
+                if query.lto_mode != LtoMode::Disabled
+                    || query.linker_override == LinkerOverride::ForceLld
+                {
+                    let (clang_bin, llvm_ar_bin) = resolve_elf_lto_tools(query.env, fs);
+                    base.cc_bin.clone_from(&clang_bin);
+                    base.ar_bin.clone_from(&llvm_ar_bin);
+                    base.c_compiler = (CCompilerFlavor::PosixCc, clang_bin.clone());
+                    base.archiver = (StaticArchiverFlavor::PosixAr, llvm_ar_bin);
+                    base.linker = (NativeLinkerFlavor::PosixCcDriver, clang_bin);
+                }
+            }
         }
         Ok(base)
     }

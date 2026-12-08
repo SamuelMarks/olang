@@ -348,6 +348,10 @@ fn collect_dirty_direct_shr_young_slots<const S: usize>(
 ///
 /// # Returns
 /// Current frame pointer address as `usize`.
+#[cfg(not(any(
+    windows,
+    all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
+)))]
 #[inline]
 fn current_frame_pointer() -> usize {
     let fp: usize;
@@ -362,6 +366,47 @@ fn current_frame_pointer() -> usize {
         core::arch::asm!("mov {}, rbp", out(reg) fp, options(nomem, nostack, preserves_flags));
     }
     fp
+}
+
+/// Narrows `ranges[0]` via the active frame-pointer chain on Darwin and `x86_64` ELF targets.
+///
+/// # Arguments
+/// * `frametables` - Active [`FrametableRegistry`].
+/// * `ranges` - Mutable `(low_sp, stack_top)` scan intervals.
+///
+/// # Safety
+/// Caller must ensure `ranges[0]`, if present, spans a readable pinned stack segment.
+#[cfg(not(any(
+    windows,
+    all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
+)))]
+unsafe fn maybe_narrow_active_range(
+    frametables: &FrametableRegistry,
+    ranges: &mut [(usize, usize)],
+) {
+    // SAFETY: Caller upholds pinned stack readability for `ranges[0]`.
+    unsafe {
+        frametables.narrow_active_range_via_fp(current_frame_pointer(), ranges);
+    }
+}
+
+/// Leaves `ranges` intact on `.pdata` (Windows) and `.eh_frame` (Linux `aarch64`) virtual-unwind targets.
+///
+/// # Arguments
+/// * `frametables` - Active [`FrametableRegistry`].
+/// * `ranges` - Mutable `(low_sp, stack_top)` scan intervals.
+///
+/// # Safety
+/// Safe no-op preserving caller signature parity across target OSes.
+#[cfg(any(
+    windows,
+    all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
+))]
+const unsafe fn maybe_narrow_active_range(
+    frametables: &FrametableRegistry,
+    ranges: &mut [(usize, usize)],
+) {
+    let _ = (frametables, ranges);
 }
 
 /// Promotes all live young blocks on `tctx`, dispatching to the lock-free stackmap + thread-local
@@ -432,8 +477,7 @@ pub(super) fn promote_domain_minor_auto(
             let mut sink = ConcurrentSlabPromotionSink;
             // SAFETY: `ranges` spans the active pinned thread/fiber stack on this domain.
             unsafe {
-                frametables
-                    .narrow_active_range_via_fp(current_frame_pointer(), ranges.as_mut_slice());
+                maybe_narrow_active_range(frametables, ranges.as_mut_slice());
             }
             // SAFETY: All root slots in `bundle` and stack intervals in `ranges` are valid.
             unsafe {
@@ -577,7 +621,7 @@ fn expand_reachable_continuations_fixed_point(
                                 &mut unused_derived,
                             );
                         }
-                    } else if frametables.is_empty() {
+                    } else {
                         let s = scan_native_stack_ranges(&[r], |w| major_heap.has_block_raw(w));
                         seed_slots.extend(s);
                     }
@@ -648,7 +692,7 @@ pub(super) fn run_full_major_gc_cycle(caller_sp: usize) {
                 let mut unused_derived = Vec::new();
                 // SAFETY: `ranges` are the active and parent-handler stacks on this domain.
                 unsafe {
-                    frametables.narrow_active_range_via_fp(current_frame_pointer(), &mut ranges);
+                    maybe_narrow_active_range(frametables, &mut ranges);
                     frametables.walk_native_stack_ranges(
                         &ranges,
                         StackMapArch::current_host(),
@@ -656,7 +700,7 @@ pub(super) fn run_full_major_gc_cycle(caller_sp: usize) {
                         &mut unused_derived,
                     );
                 }
-            } else if frametables.is_empty() {
+            } else {
                 let stack_slots =
                     scan_native_stack_ranges(&ranges, |w| inner.major_heap.has_block_raw(w));
                 root_slots.extend(stack_slots);

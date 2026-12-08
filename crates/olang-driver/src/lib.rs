@@ -1619,8 +1619,13 @@ pub fn native_linker_platform_flags(
             flags.push(OsString::from("-Wl,-S"));
             flags.push(OsString::from("-Wl,-exported_symbol,_main"));
         }
-        if lto_mode == LtoMode::ThinLto {
-            flags.push(OsString::from("-flto=thin"));
+        if matches!(lto_mode, LtoMode::ThinLto | LtoMode::FullLto) {
+            let lto_flag = if lto_mode == LtoMode::ThinLto {
+                "-flto=thin"
+            } else {
+                "-flto"
+            };
+            flags.push(OsString::from(lto_flag));
             if let Some(dylib) = lto_dylib_candidates.iter().find(|p| fs.exists(p)) {
                 flags.push(OsString::from(format!(
                     "-Wl,-lto_library,{}",
@@ -1634,25 +1639,44 @@ pub fn native_linker_platform_flags(
             flags.push(OsString::from("-Wl,--gc-sections"));
             flags.push(OsString::from("-Wl,-s"));
         }
-        if lto_mode == LtoMode::ThinLto {
-            flags.push(OsString::from("-flto=thin"));
+        if matches!(lto_mode, LtoMode::ThinLto | LtoMode::FullLto) {
+            let lto_flag = if lto_mode == LtoMode::ThinLto {
+                "-flto=thin"
+            } else {
+                "-flto"
+            };
+            flags.push(OsString::from(lto_flag));
+            if lto_dylib_candidates.iter().any(|p| fs.exists(p)) {
+                flags.push(OsString::from("-fuse-ld=lld"));
+            }
         }
     }
     flags
 }
 
-/// Returns ordered candidate paths for LLVM 23's `libLTO.dylib` on macOS hosts.
+/// Returns ordered candidate paths for LLVM 23's `libLTO.dylib` on macOS hosts or `ld.lld` on ELF hosts.
+///
+/// # Arguments
+/// * `triple` - Target [`TargetTriple`] selecting Mach-O `libLTO.dylib` vs ELF `ld.lld` paths.
 ///
 /// # Returns
-/// Candidate `libLTO.dylib` filesystem paths.
-fn default_llvm23_lto_dylib_candidates() -> Vec<PathBuf> {
-    vec![
-        Path::new(option_env!("MLIR_SYS_230_PREFIX").unwrap_or("/opt/homebrew/opt/llvm@23"))
-            .join("lib")
-            .join("libLTO.dylib"),
-        PathBuf::from("/opt/homebrew/opt/llvm@23/lib/libLTO.dylib"),
-        PathBuf::from("/usr/local/opt/llvm@23/lib/libLTO.dylib"),
-    ]
+/// Candidate LTO support binary/library filesystem paths.
+#[must_use]
+pub fn default_llvm23_lto_candidates_for_triple(triple: &TargetTriple) -> Vec<PathBuf> {
+    let prefix = Path::new(option_env!("MLIR_SYS_230_PREFIX").unwrap_or("/usr/lib/llvm-23"));
+    match triple.object_format() {
+        ObjectContainerFormat::MachO => vec![
+            prefix.join("lib").join("libLTO.dylib"),
+            PathBuf::from("/opt/homebrew/opt/llvm@23/lib/libLTO.dylib"),
+            PathBuf::from("/usr/local/opt/llvm@23/lib/libLTO.dylib"),
+        ],
+        ObjectContainerFormat::Elf | ObjectContainerFormat::CoffPe => vec![
+            prefix.join("bin").join("ld.lld"),
+            PathBuf::from("/usr/lib/llvm-23/bin/ld.lld"),
+            PathBuf::from("/usr/bin/ld.lld-23"),
+            PathBuf::from("/usr/bin/ld.lld"),
+        ],
+    }
 }
 
 /// Ordered `(ld_binary, macos_sdk_root)` candidate pairs probed on Darwin hosts to bypass `/usr/bin/cc` `xcrun` overhead.
@@ -1813,9 +1837,14 @@ fn build_cc_fallback_link_spec(
         triple,
         args.debug_info,
         args.lto_mode,
-        &default_llvm23_lto_dylib_candidates(),
+        &default_llvm23_lto_candidates_for_triple(triple),
         fs,
     ));
+    if args.linker_override == LinkerOverride::ForceLld
+        && !link_args.contains(&OsString::from("-fuse-ld=lld"))
+    {
+        link_args.push(OsString::from("-fuse-ld=lld"));
+    }
     link_args.push(OsString::from("-o"));
     link_args.push(exe_out.as_os_str().to_owned());
 
