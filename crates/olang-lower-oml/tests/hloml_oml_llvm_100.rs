@@ -2469,3 +2469,220 @@ fn verify_bounded_loop_and_acyclic_alloc_safepoint_edges() -> OlangResult<()> {
         );
     check(!has_poll, "ok_bounded loop safepoints pruned cleanly")
 }
+
+/// OML fixture covering external `.ocmx` `tailcc` closure shims (static dedup + dynamic capture),
+/// void closure shims, `c_call_noalloc` extern global suppression, and non-leaf->leaf tail calls.
+const PHASE_M3_SHIMS_AND_TAIL_IR: &str = r#"
+module {
+  func.func private @void_priv(%ds: !oml.domain_state) {
+    return
+  }
+
+  func.func private @leaf_peer(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value {
+    return %x : !oml.value
+  }
+
+  func.func private @nonleaf_to_leaf_tail(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value {
+    %im = "oml.is_immediate"(%x) : (!oml.value) -> i1
+    cf.cond_br %im, ^tail_b, ^alloc_b
+  ^alloc_b:
+    %c0 = arith.constant 0 : i64
+    %c1 = arith.constant 1 : i64
+    %h = "oml.make_header"(%c1, %c0) : (i64, i64) -> !oml.header
+    %b = "oml.alloc_small"(%ds, %h) : (!oml.domain_state, !oml.header) -> !oml.value
+    "oml.store_init"(%b, %c0, %x) : (!oml.value, i64, !oml.value) -> ()
+    return %b : !oml.value
+  ^tail_b:
+    %r = "oml.direct_call"(%ds, %x) {callee = @leaf_peer} : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r : !oml.value
+  }
+
+  func.func @phase_m3_closures_and_ffi(%ds: !oml.domain_state, %cap: !oml.value) -> !oml.value {
+    %c0 = arith.constant 0 : i64
+    %c1 = arith.constant 1 : i64
+    %c2 = arith.constant 2 : i64
+    %c3 = arith.constant 3 : i64
+    %c247 = arith.constant 247 : i64
+    %h0 = "oml.make_header"(%c2, %c247) : (i64, i64) -> !oml.header
+    %h1 = "oml.make_header"(%c3, %c247) : (i64, i64) -> !oml.header
+    %vp = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "void_priv"} : (i64) -> !oml.c_ptr
+    %ep1 = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "Ext__static_fn"} : (i64) -> !oml.c_ptr
+    %ep2 = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "Ext__static_fn"} : (i64) -> !oml.c_ptr
+    %ep_dyn = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "Ext__dyn_fn"} : (i64) -> !oml.c_ptr
+    %cp_c = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "my_c_noalloc_fn"} : (i64) -> !oml.c_ptr
+    %cl_s1 = "oml.alloc_closure"(%ds, %h0, %ep1, %c1) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64) -> !oml.value
+    %cl_s2 = "oml.alloc_closure"(%ds, %h0, %ep2, %c1) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64) -> !oml.value
+    %cl_dyn = "oml.alloc_closure"(%ds, %h1, %ep_dyn, %c1, %cap) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64, !oml.value) -> !oml.value
+    %cres = "oml.c_call_noalloc"(%cp_c, %cl_s1, %cl_s2) : (!oml.c_ptr, !oml.value, !oml.value) -> !oml.value
+    %out = func.call @nonleaf_to_leaf_tail(%ds, %cl_dyn) : (!oml.domain_state, !oml.value) -> !oml.value
+    return %out : !oml.value
+  }
+}
+"#;
+
+/// Covers [`is_ocmx_direct_tailcc_symbol`], [`classify_oml_fn_calling_conv`], calling-convention
+/// prefix formatters, and `ccc`-to-`tailcc` closure shims.
+///
+/// # Errors
+/// Returns [`OlangError`] on assertion or verification failure.
+#[test]
+fn phase_m3_tailcc_classifiers_and_closure_shims_covered() -> OlangResult<()> {
+    use olang_lower_oml::oml_to_llvm::{
+        classify_oml_fn_calling_conv, format_call_cconv_prefix, format_func_cconv_prefix,
+        is_ocmx_direct_tailcc_symbol,
+    };
+    use olang_types::compiler::LlvmCallingConv;
+
+    check(
+        !is_ocmx_direct_tailcc_symbol("plain_fn")
+            && !is_ocmx_direct_tailcc_symbol("__leading")
+            && !is_ocmx_direct_tailcc_symbol("lower__fn")
+            && !is_ocmx_direct_tailcc_symbol("Upper__")
+            && !is_ocmx_direct_tailcc_symbol("Upper__entry")
+            && !is_ocmx_direct_tailcc_symbol("Upper__init")
+            && !is_ocmx_direct_tailcc_symbol("Upper__interface")
+            && is_ocmx_direct_tailcc_symbol("Upper__direct"),
+        "is_ocmx_direct_tailcc_symbol classifies all prefixes and reserved suffixes",
+    )?;
+    check(
+        classify_oml_fn_calling_conv("p", SymbolVisibility::Private, true)
+            == LlvmCallingConv::TailCc
+            && classify_oml_fn_calling_conv("ext_c", SymbolVisibility::Private, false)
+                == LlvmCallingConv::Ccc
+            && classify_oml_fn_calling_conv("Ext__p", SymbolVisibility::Private, false)
+                == LlvmCallingConv::TailCc
+            && classify_oml_fn_calling_conv("Foo__entry", SymbolVisibility::Public, true)
+                == LlvmCallingConv::Ccc
+            && classify_oml_fn_calling_conv("Foo__bar", SymbolVisibility::Public, true)
+                == LlvmCallingConv::TailCc,
+        "classify_oml_fn_calling_conv covers defined/declared and public/private combinations",
+    )?;
+    check(
+        format_func_cconv_prefix(LlvmCallingConv::Ccc).is_empty()
+            && format_func_cconv_prefix(LlvmCallingConv::TailCc) == "tailcc "
+            && format_func_cconv_prefix(LlvmCallingConv::FastCc) == "fastcc "
+            && format_func_cconv_prefix(LlvmCallingConv::Win64Cc) == "win64cc "
+            && format_call_cconv_prefix(LlvmCallingConv::Ccc).is_empty()
+            && format_call_cconv_prefix(LlvmCallingConv::TailCc) == " tailcc"
+            && format_call_cconv_prefix(LlvmCallingConv::FastCc) == " fastcc"
+            && format_call_cconv_prefix(LlvmCallingConv::Win64Cc) == " win64cc",
+        "func and call calling-convention prefix formatters cover all 4 variants",
+    )?;
+
+    let session = olang_mlir::PersistentMlirSession::new();
+    let spec = parse_verified_mlir_to_spec(
+        "phase_m3_shims.mlir",
+        &VerifiedMlirText::new(PHASE_M3_SHIMS_AND_TAIL_IR.to_owned()),
+    )?;
+    let (llvm_txt, _) = convert_oml_to_llvm_text_with_mode(
+        "phase_m3_shims",
+        &spec,
+        GcRootLoweringMode::StatepointStackmaps,
+    );
+    let parsed = olang_lower_oml::oml_to_llvm::parse_in_memory_llvm_text(
+        "phase_m3_shims",
+        &llvm_txt,
+        &session,
+    )?;
+    check(
+        parsed.as_operation().verify()
+            && llvm_txt.contains("@__olang_cshim_void_priv")
+            && llvm_txt.contains("@__olang_cshim_Ext__static_fn")
+            && llvm_txt.contains("@__olang_cshim_Ext__dyn_fn"),
+        "void, static external, and dynamic external tailcc closure shims verify cleanly",
+    )
+}
+
+/// Covers every branch of `select_builder_tail_kind` (`MustTail`, `Tail`, `None`) on the direct
+/// [`olang_mlir::LlvmDialectBuilder`] fast path.
+///
+/// # Errors
+/// Returns [`OlangError`] on builder or verification failure.
+#[test]
+fn phase_m3_direct_builder_tail_kind_branches_covered() -> OlangResult<()> {
+    use olang_lower_oml::convert_oml_to_llvm_in_memory;
+    use olang_mlir::PersistentMlirSession;
+
+    let builder_tail_ir = r#"
+module {
+  func.func private @Ext__nonleaf(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value
+
+  func.func private @leaf1(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value {
+    return %x : !oml.value
+  }
+
+  func.func private @leaf_musttail(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value {
+    %r = "oml.direct_call"(%ds, %x) {callee = @leaf1} : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r : !oml.value
+  }
+
+  func.func private @leaf_arity_diff(%ds: !oml.domain_state, %x: !oml.value, %y: !oml.value) -> !oml.value {
+    %r = func.call @leaf1(%ds, %x) : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r : !oml.value
+  }
+
+  func.func private @leaf_with_stack(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value {
+    %c0 = arith.constant 0 : i64
+    %c1 = arith.constant 1 : i64
+    %h = "oml.make_header"(%c1, %c0) : (i64, i64) -> !oml.header
+    %s = "oml.alloc_stack_block"(%h) : (!oml.header) -> !oml.value
+    "oml.store_init"(%s, %c0, %x) : (!oml.value, i64, !oml.value) -> ()
+    %r = func.call @leaf1(%ds, %x) : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r : !oml.value
+  }
+
+  func.func private @nonleaf_mixed(%ds: !oml.domain_state, %x: !oml.value, %cond: i1) -> !oml.value {
+    cf.cond_br %cond, ^a, ^b
+  ^a:
+    %r1 = "oml.direct_call"(%ds, %x) {callee = @Ext__nonleaf} : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r1 : !oml.value
+  ^b:
+    %r2 = func.call @leaf1(%ds, %x) : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r2 : !oml.value
+  }
+
+  func.func @pub_to_priv_tail(%ds: !oml.domain_state, %x: !oml.value) -> !oml.value {
+    %r = func.call @leaf1(%ds, %x) : (!oml.domain_state, !oml.value) -> !oml.value
+    return %r : !oml.value
+  }
+}
+"#;
+    let session = PersistentMlirSession::new();
+    let mut spec = parse_verified_mlir_to_spec(
+        "builder_tail.mlir",
+        &VerifiedMlirText::new(builder_tail_ir.to_owned()),
+    )?;
+    let ds_t = MlirType::Oml(OmlType::DomainState);
+    let val_t = MlirType::Oml(OmlType::Value);
+    let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
+    spec.functions.push(FunctionSpec {
+        sym_name: String::from("leaf_ret_mismatch"),
+        visibility: SymbolVisibility::Private,
+        arg_types: vec![ds_t, val_t],
+        ret_types: vec![i64_t],
+        blocks: vec![BlockSpec {
+            args: vec![SsaVal { id: 0, ty: ds_t }, SsaVal { id: 1, ty: val_t }],
+            ops: vec![
+                OpKind::FuncCall {
+                    callee: String::from("leaf1"),
+                    args: vec![SsaVal { id: 0, ty: ds_t }, SsaVal { id: 1, ty: val_t }],
+                    results: vec![SsaVal { id: 2, ty: val_t }],
+                },
+                OpKind::FuncReturn {
+                    operands: vec![SsaVal { id: 2, ty: val_t }],
+                },
+            ],
+        }],
+        num_ssa_vals: 3,
+    });
+    let built = convert_oml_to_llvm_in_memory(
+        "builder_tail_unit",
+        &spec,
+        GcRootLoweringMode::StatepointStackmaps,
+        &session,
+    )?;
+    check(
+        built.as_operation().verify(),
+        "direct builder module with MustTail, Tail, and None calls verifies cleanly",
+    )
+}

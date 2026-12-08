@@ -152,30 +152,75 @@ fn host_vm_page_bytes() -> usize {
         let raw = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
         usize::try_from(raw).unwrap_or(4096)
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        4096
+        let mut info = crate::ports::win32_mem::SystemInfo {
+            dw_oem_id: 0,
+            dw_page_size: 4096,
+            lp_minimum_application_address: core::ptr::null_mut(),
+            lp_maximum_application_address: core::ptr::null_mut(),
+            dw_active_processor_mask: 0,
+            dw_number_of_processors: 1,
+            dw_processor_type: 0,
+            dw_allocation_granularity: 65_536,
+            w_processor_level: 0,
+            w_processor_revision: 0,
+        };
+        // SAFETY: `GetSystemInfo` writes into stack-allocated `SystemInfo` with no preconditions.
+        unsafe { crate::ports::win32_mem::GetSystemInfo(&raw mut info) };
+        usize::try_from(info.dw_page_size).unwrap_or(4096).max(4096)
     }
 }
 
-/// Applies or removes `PROT_NONE` guard protection on `[arena.base_ptr() .. +guard_bytes)` when
-/// `guard_bytes > 0` and `arena` is an OS `mmap` mapping (`region_id == 0`).
+/// Target hardware protection state for a fiber stack's leading guard page.
+enum GuardPageAccess {
+    /// Fault on any read/write (`PROT_NONE` on POSIX, `PAGE_NOACCESS` on Windows).
+    NoAccess,
+    /// Restore normal read/write access prior to releasing the arena (`PROT_READ | PROT_WRITE` / `PAGE_READWRITE`).
+    ReadWrite,
+}
+
+/// Applies or removes hardware guard protection on `[arena.base_ptr() .. +guard_bytes)` when
+/// `guard_bytes > 0` and `arena` is an OS virtual mapping (`region_id == 0`).
 ///
 /// # Arguments
 /// * `arena` - Backing [`ArenaRegion`].
 /// * `guard_bytes` - Guard region byte count at `arena.base_ptr()`.
-/// * `prot_flags` - POSIX `libc::PROT_*` protection mask.
-fn set_guard_page_protection(arena: ArenaRegion, guard_bytes: usize, prot_flags: libc::c_int) {
-    #[cfg(unix)]
+/// * `access` - Desired [`GuardPageAccess`] state.
+fn set_guard_page_protection(arena: ArenaRegion, guard_bytes: usize, access: &GuardPageAccess) {
     if guard_bytes > 0 && arena.region_id() == 0 {
-        // SAFETY: `arena.base_ptr()` is page-aligned and `[0..guard_bytes)` lies inside `arena`.
-        let _ = unsafe {
-            libc::mprotect(
-                arena.base_ptr().cast::<libc::c_void>(),
-                guard_bytes,
-                prot_flags,
-            )
-        };
+        #[cfg(unix)]
+        {
+            let prot_flags = match *access {
+                GuardPageAccess::NoAccess => libc::PROT_NONE,
+                GuardPageAccess::ReadWrite => libc::PROT_READ | libc::PROT_WRITE,
+            };
+            // SAFETY: `arena.base_ptr()` is page-aligned and `[0..guard_bytes)` lies inside `arena`.
+            let _ = unsafe {
+                libc::mprotect(
+                    arena.base_ptr().cast::<libc::c_void>(),
+                    guard_bytes,
+                    prot_flags,
+                )
+            };
+        }
+        #[cfg(windows)]
+        {
+            let new_prot = match *access {
+                GuardPageAccess::NoAccess => crate::ports::win32_mem::PAGE_NOACCESS,
+                GuardPageAccess::ReadWrite => crate::ports::win32_mem::PAGE_READWRITE,
+            };
+            let mut old_prot: u32 = 0;
+            // SAFETY: `arena.base_ptr()` is page-aligned and `[0..guard_bytes)` is committed in `arena`.
+            let _ = unsafe {
+                crate::ports::win32_mem::VirtualProtect(
+                    arena.base_ptr().cast::<core::ffi::c_void>(),
+                    guard_bytes,
+                    new_prot,
+                    &raw mut old_prot,
+                )
+            };
+        }
     }
 }
 
@@ -275,7 +320,7 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
         let align = guard_bytes.max(4096);
         let total_bytes = usable_bytes.saturating_add(guard_bytes);
         let arena = self.memory.allocate_arena(total_bytes, align)?;
-        set_guard_page_protection(arena, guard_bytes, libc::PROT_NONE);
+        set_guard_page_protection(arena, guard_bytes, &GuardPageAccess::NoAccess);
         let usable_base_addr = arena
             .base_ptr()
             .expose_provenance()
@@ -299,11 +344,7 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
     /// # Safety
     /// Caller must ensure no live fiber context or stack pointer references `stack`.
     unsafe fn unmap_segment(&self, stack: PooledFiberStack) -> OlangResult<()> {
-        set_guard_page_protection(
-            stack.arena,
-            stack.guard_bytes,
-            libc::PROT_READ | libc::PROT_WRITE,
-        );
+        set_guard_page_protection(stack.arena, stack.guard_bytes, &GuardPageAccess::ReadWrite);
         // SAFETY: Caller guarantees exclusive ownership with zero remaining references.
         unsafe { self.memory.release_arena(stack.arena) }
     }

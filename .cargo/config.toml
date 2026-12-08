@@ -1,6 +1,15 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-# Workspace Cargo environment pointing mlir-sys 230 and tblgen to Homebrew LLVM/MLIR 23.
+# Workspace Cargo environment and Windows MSVC lld-link target defaults.
+# Note: `[env]` entries apply only when not already set in the host environment;
+# Windows CI and developers set `MLIR_SYS_230_PREFIX` / `TABLEGEN_230_PREFIX`
+# to a space-free LLVM/MLIR 23 installation (e.g. `C:/llvm23/Library`).
 
 [env]
 MLIR_SYS_230_PREFIX = "/opt/homebrew/opt/llvm@23"
 TABLEGEN_230_PREFIX = "/opt/homebrew/opt/llvm@23"
+
+[target.x86_64-pc-windows-msvc]
+linker = "lld-link.exe"
+
+[target.aarch64-pc-windows-msvc]
+linker = "lld-link.exe"

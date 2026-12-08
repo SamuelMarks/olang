@@ -6,16 +6,18 @@ use std::path::{Path, PathBuf};
 use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::{FsPort, InMemoryFs, StdFs};
 use olang_quality::{
+    WorkspacePathClass, classify_repo_rel_path,
     coverage_audit::{
         CoverageSummaryMetrics, VerifiedCoverageReport, audit_llvm_cov_summary_json,
         audit_llvm_cov_summary_str, compute_basis_points, measure_llvm_cov_summary_json,
         measure_llvm_cov_summary_str,
     },
     doc_audit::{
-        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_python_source,
-        audit_rust_source, audit_workspace_docs, is_stdlib_ocaml_unit,
+        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_powershell_source,
+        audit_python_source, audit_rust_source, audit_workspace_docs, is_stdlib_ocaml_unit,
     },
     hygiene::{audit_cargo_lock_bans, audit_rust_hygiene, audit_workspace_hygiene},
+    normalize_repo_rel_path,
     shields::{
         DocCoverageMetrics, ShieldKind, format_basis_points, measure_workspace_doc_coverage,
         render_shield_markdown, shield_color, update_readme_doc_shield, update_readme_test_shield,
@@ -506,11 +508,13 @@ fn doc_auditor_workspace_errors_cover_all_branches() -> OlangResult<()> {
     for &(bad_path, bad_bytes) in &[
         ("/e/a.rs", b"pub fn x() {}".as_slice()),
         ("/e/a.py", b"x = 1".as_slice()),
+        ("/e/a.ps1", b"$x = 1".as_slice()),
         ("/e/a.irdl.mlir", b"irdl.dialect @x {}".as_slice()),
         ("/e/a.h", b"int x;".as_slice()),
         ("/e/stdlib/a.ml", b"let x = 1".as_slice()),
         ("/e/u.rs", &[0xFF_u8]),
         ("/e/u.py", &[0xFF_u8]),
+        ("/e/u.ps1", &[0xFF_u8]),
         ("/e/u.irdl.mlir", &[0xFF_u8]),
         ("/e/u.h", &[0xFF_u8]),
         ("/e/stdlib/u.ml", &[0xFF_u8]),
@@ -672,6 +676,10 @@ impl FsPort for ReadOkWriteFailFs<'_> {
         ))
     }
 
+    fn remove_file(&self, path: &Path) -> OlangResult<()> {
+        self.inner.remove_file(path)
+    }
+
     fn create_dir_all(&self, dir: &Path) -> OlangResult<()> {
         self.inner.create_dir_all(dir)
     }
@@ -819,7 +827,9 @@ fn shields_workspace_updaters_and_errors_cover_all_branches() -> OlangResult<()>
         Path::new("/wf/cov.json"),
         br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#,
     )?;
+    wf_mem.write_bytes(Path::new("/wf/tmp.txt"), b"x")?;
     let wf = ReadOkWriteFailFs { inner: &wf_mem };
+    wf.remove_file(Path::new("/wf/tmp.txt"))?;
     wf.create_dir_all(Path::new("/wf/sub"))?;
     wf.set_executable(Path::new("/wf/README.md"))?;
     check(
@@ -864,6 +874,7 @@ fn shields_missing_and_utf8_errors_cover_all_branches() -> OlangResult<()> {
     for bad_file in [
         "/f/a.rs",
         "/f/b.py",
+        "/f/b2.ps1",
         "/f/c.irdl.mlir",
         "/f/d.h",
         "/f/stdlib/e.ml",
@@ -892,4 +903,150 @@ fn shields_missing_and_utf8_errors_cover_all_branches() -> OlangResult<()> {
 /// Static JSON byte slice.
 const fn perfect_cov_bytes() -> &'static [u8] {
     br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#
+}
+
+/// Exercises Windows backslash (`\`) path normalization and PowerShell `.ps1` doc auditing across all auditors.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn windows_backslash_paths_and_powershell_doc_audits_cover_all_branches() -> OlangResult<()> {
+    check(
+        normalize_repo_rel_path(Path::new(r".\crates\olang-rt\src\lib.rs"))
+            == "crates/olang-rt/src/lib.rs"
+            && normalize_repo_rel_path(Path::new(r".git\objects\pack\a.pack"))
+                == ".git/objects/pack/a.pack"
+            && is_stdlib_ocaml_unit(r"stdlib\stdlib.ml")
+            && !is_stdlib_ocaml_unit(r"crates\stdlib.ml"),
+        "normalize_repo_rel_path and backslash stdlib check",
+    )?;
+
+    audit_powershell_source(
+        Path::new("run.ps1"),
+        "#!/usr/bin/env pwsh\n# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n# Benchmark runner.\n$x = 1\n",
+    )?;
+    audit_powershell_source(
+        Path::new("block.ps1"),
+        "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n<# PowerShell block doc #>\n$x = 1\n",
+    )?;
+    check(
+        audit_powershell_source(
+            Path::new("undoc.ps1"),
+            "#!/usr/bin/env pwsh\n# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n#\n$x = 1\n",
+        )
+        .is_err(),
+        "undocumented PowerShell script rejected",
+    )?;
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(Path::new(r"/win/.git\objects\pack\a.pack"), &[0xFF_u8])?;
+    vfs.write_bytes(
+        Path::new(r"/win/target\debug\build\out.rs"),
+        b"fn bad() { panic!(); }",
+    )?;
+    vfs.write_bytes(
+        Path::new(r"/win/tests\lit.site.cfg.py"),
+        b"# generated without spdx or docstring",
+    )?;
+    vfs.write_bytes(
+        Path::new("/win/Cargo.lock"),
+        b"[[package]]\nname = \"derive_more\"\nversion = \"2.1.1\"\n",
+    )?;
+    vfs.write_bytes(
+        Path::new("/win/specs/01.md"),
+        b"<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->\n# Win Spec\n",
+    )?;
+    vfs.write_bytes(
+        Path::new(r"/win/tests\lit\OML\Inputs\helper.mlir"),
+        b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n",
+    )?;
+    vfs.write_bytes(
+        Path::new(r"/win/tests\conformance\01\t.ml"),
+        b"(* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)\n(* SPEC: specs/01.md#win-spec *)\n",
+    )?;
+    vfs.write_bytes(
+        Path::new(r"/win/crates\olang-rt\src\lib.rs"),
+        b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n//! Crate doc.\n",
+    )?;
+    vfs.write_bytes(
+        Path::new(r"/win/stdlib\stdlib.ml"),
+        b"(* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)\n(** Stdlib doc. *)\n",
+    )?;
+    vfs.write_bytes(
+        Path::new(r"/win/benchmarks\run_benchmarks.ps1"),
+        b"# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n# Windows benchmark launcher.\n",
+    )?;
+
+    let spdx_n = audit_workspace_spdx(Path::new("/win"), &vfs)?;
+    let hyg_n = audit_workspace_hygiene(Path::new("/win"), &vfs)?;
+    let doc_n = audit_workspace_docs(Path::new("/win"), &vfs)?;
+    let shield_m = measure_workspace_doc_coverage(Path::new("/win"), &vfs)?;
+    vfs.write_bytes(
+        Path::new(r"/win/benchmarks\bad.ps1"),
+        b"# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n$x = 1\n",
+    )?;
+    let shield_partial = measure_workspace_doc_coverage(Path::new("/win"), &vfs)?;
+    check(
+        spdx_n == 6
+            && hyg_n == 1
+            && doc_n == 3
+            && shield_m.percent_bps == 10_000
+            && shield_partial.compliant_files == 3
+            && shield_partial.total_files == 4,
+        "Windows backslash paths audited cleanly across spdx, hygiene, doc_audit, and shields",
+    )
+}
+
+/// Exercises [`WorkspacePathClass`] and [`classify_repo_rel_path`] across tool caches and PGO profiles.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn workspace_path_classification_covers_all_branches() -> OlangResult<()> {
+    let cls_src = classify_repo_rel_path(Path::new(".cargo/config.toml"));
+    let cls_eph = classify_repo_rel_path(Path::new(r".ruff_cache\.gitignore"));
+    let cls_exm = classify_repo_rel_path(Path::new("Cargo.lock"));
+    check(
+        cls_src == WorkspacePathClass::AuditableSource
+            && cls_eph == WorkspacePathClass::EphemeralArtifact
+            && cls_exm == WorkspacePathClass::SpdxExemptMetadata
+            && cls_src == clone_val(&cls_src)
+            && cls_src != cls_eph
+            && cls_eph != cls_exm
+            && !format!("{cls_src:?}{cls_eph:?}{cls_exm:?}").is_empty()
+            && !cls_src.is_ephemeral()
+            && !cls_exm.is_ephemeral()
+            && cls_eph.is_ephemeral()
+            && !cls_src.is_spdx_ignored()
+            && cls_eph.is_spdx_ignored()
+            && cls_exm.is_spdx_ignored()
+            && classify_repo_rel_path(Path::new("REPLY5.md"))
+                == WorkspacePathClass::SpdxExemptMetadata
+            && classify_repo_rel_path(Path::new("pgo.PROFRAW"))
+                == WorkspacePathClass::EphemeralArtifact
+            && classify_repo_rel_path(Path::new("pgo.PROFDATA"))
+                == WorkspacePathClass::EphemeralArtifact,
+        "WorkspacePathClass traits, predicates, and path classification",
+    )?;
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(Path::new("/c/.ruff_cache/.gitignore"), b"# ruff\n*\n")?;
+    vfs.write_bytes(Path::new("/c/.ruff_cache/0.16.1/blob"), &[0xFF_u8])?;
+    vfs.write_bytes(Path::new("/c/tests/__pycache__/lit.pyc"), &[0xFF_u8])?;
+    vfs.write_bytes(Path::new("/c/.pytest_cache/bad.py"), b"x = 1\n")?;
+    vfs.write_bytes(Path::new("/c/.mypy_cache/bad.rs"), b"fn f() { panic!(); }")?;
+    vfs.write_bytes(Path::new("/c/default_1.profraw"), &[0xFF_u8])?;
+    vfs.write_bytes(Path::new("/c/merged.profdata"), &[0xFF_u8])?;
+    vfs.write_bytes(Path::new("/c/Cargo.lock"), b"version = 4\n")?;
+    vfs.write_bytes(
+        Path::new("/c/src/lib.rs"),
+        b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n//! Clean crate.\n",
+    )?;
+    check(
+        audit_workspace_spdx(Path::new("/c"), &vfs)? == 1
+            && audit_workspace_docs(Path::new("/c"), &vfs)? == 1
+            && audit_workspace_hygiene(Path::new("/c"), &vfs)? == 1
+            && measure_workspace_doc_coverage(Path::new("/c"), &vfs)?.percent_bps == 10_000,
+        "ephemeral caches and profiles ignored across spdx, doc_audit, hygiene, and shields",
+    )
 }

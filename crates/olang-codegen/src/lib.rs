@@ -14,8 +14,9 @@ pub mod ocmx;
 pub mod port;
 
 pub use llvm_backend::{
-    BackendFault, Llvm23TargetBackend, ReusableMlirTranslationContext, initialize_llvm_23_targets,
-    normalize_bitcode_triple,
+    BackendFault, LLVM_INDEXED_PROFDATA_MAGIC, Llvm23TargetBackend, ReusableMlirTranslationContext,
+    initialize_llvm_23_targets, normalize_bitcode_triple, normalize_codeview_source_path,
+    resolve_cpu_and_features_strings, validate_pgo_profdata,
 };
 pub use ocmx::{
     ConstantClosureSummary, CrossModuleInlineMode, DirectCallAbi, ExactArity,
@@ -26,8 +27,8 @@ pub use ocmx::{
 pub use port::{
     CodegenArtifactKind, CodegenOptions, CodegenOutput, CodegenRequest, DebugInfoMode,
     FramePointerMode, GcRootLoweringMode, LlvmIrModule, LlvmTargetPort, LtoMode, MlirDialectPurity,
-    MockCodegenFault, MockLlvmTarget, SourceUnitMetadata, StartupEntrySpec,
-    compile_llvm_dialect_module,
+    MockCodegenFault, MockLlvmTarget, ObjectContainerFormat, PgoMode, SourceUnitMetadata,
+    StartupEntrySpec, TargetArchFamily, TargetCpuPolicy, compile_llvm_dialect_module,
 };
 
 /// Returns the canonical Cargo package identifier for [`olang_codegen`](crate).

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Filesystem port trait, OS `std::fs` implementation, and fault-injecting `InMemoryFs` fake.
+//! Filesystem port trait, cross-platform `std::fs` implementation, and fault-injecting `InMemoryFs` fake.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use olang_error::{OlangError, OlangResult};
 
@@ -17,6 +17,210 @@ pub struct FileStatMetadata {
     pub mtime_secs: i64,
     /// Last-modification subsecond nanoseconds (`0..1_000_000_000`).
     pub mtime_nanos: u32,
+}
+
+/// Bounded exponential-backoff retry configuration for atomic temp-file `rename` operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AtomicRenameRetryPolicy {
+    /// Maximum number of retry attempts after an initial transient lock failure (`5` by default).
+    pub max_retries: u32,
+    /// Initial retry delay in milliseconds (`2` ms by default, doubling per retry).
+    pub initial_backoff_ms: u64,
+    /// Whether `PermissionDenied` (`ERROR_ACCESS_DENIED`) is treated as a transient Windows scan lock.
+    pub treat_permission_denied_as_transient: bool,
+}
+
+impl Default for AtomicRenameRetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 5,
+            initial_backoff_ms: 2,
+            treat_permission_denied_as_transient: cfg!(windows),
+        }
+    }
+}
+
+/// Checks whether `err` represents a transient Windows file-sharing or antivirus scan lock.
+///
+/// # Arguments
+/// * `err` - I/O error returned by `rename`.
+/// * `policy` - Active [`AtomicRenameRetryPolicy`].
+///
+/// # Returns
+/// `true` when `err` is `ERROR_SHARING_VIOLATION` (`32`) or `PermissionDenied` on Windows.
+#[must_use]
+pub fn is_transient_rename_lock_error(
+    err: &std::io::Error,
+    policy: AtomicRenameRetryPolicy,
+) -> bool {
+    const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+    if err.raw_os_error() == Some(WIN32_ERROR_SHARING_VIOLATION) {
+        return true;
+    }
+    policy.treat_permission_denied_as_transient
+        && err.kind() == std::io::ErrorKind::PermissionDenied
+}
+
+/// Executes `rename_fn(from, to)` with bounded exponential backoff under `policy`.
+///
+/// # Arguments
+/// * `from` - Temporary source path.
+/// * `to` - Final destination path.
+/// * `policy` - [`AtomicRenameRetryPolicy`] controlling retry count and backoff.
+/// * `rename_fn` - Underlying rename operation (e.g. `std::fs::rename`).
+/// * `sleep_fn` - Backoff sleep callback (e.g. `std::thread::sleep`).
+///
+/// # Returns
+/// `Ok(())` once `rename_fn` succeeds within the configured retry budget.
+///
+/// # Errors
+/// Returns the last [`std::io::Error`] if `rename_fn` fails with a non-transient error or exhausts retries.
+pub fn rename_with_transient_retry(
+    from: &Path,
+    to: &Path,
+    policy: AtomicRenameRetryPolicy,
+    rename_fn: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
+    sleep_fn: &mut dyn FnMut(Duration),
+) -> std::io::Result<()> {
+    let mut attempt: u32 = 0;
+    let mut delay_ms = policy.initial_backoff_ms.max(1);
+    loop {
+        match rename_fn(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if attempt >= policy.max_retries || !is_transient_rename_lock_error(&err, policy) {
+                    return Err(err);
+                }
+                sleep_fn(Duration::from_millis(delay_ms));
+                attempt = attempt.saturating_add(1);
+                delay_ms = delay_ms.saturating_mul(2);
+            }
+        }
+    }
+}
+
+/// Converts a [`SystemTime`] into signed seconds and subsecond nanoseconds relative to [`UNIX_EPOCH`].
+///
+/// # Arguments
+/// * `modified` - File modification timestamp reported by `std::fs::Metadata::modified`.
+///
+/// # Returns
+/// `(mtime_secs, mtime_nanos)` pair handling both post-1970 and pre-1970 timestamps without casts.
+#[must_use]
+pub fn system_time_to_epoch_parts(modified: SystemTime) -> (i64, u32) {
+    match modified.duration_since(UNIX_EPOCH) {
+        Ok(dur) => (
+            i64::try_from(dur.as_secs()).unwrap_or(i64::MAX),
+            dur.subsec_nanos(),
+        ),
+        Err(pre_epoch) => {
+            let dur = pre_epoch.duration();
+            let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+            if dur.subsec_nanos() == 0 {
+                (secs.saturating_neg(), 0)
+            } else {
+                (
+                    secs.saturating_neg().saturating_sub(1),
+                    1_000_000_000_u32.saturating_sub(dur.subsec_nanos()),
+                )
+            }
+        }
+    }
+}
+
+/// Checks whether a Windows file qualifies as executable by suffix or PE `MZ` header.
+///
+/// # Arguments
+/// * `path` - File path whose extension is inspected case-insensitively.
+/// * `header_prefix` - Leading bytes of the file (`0..=2` bytes sufficient).
+///
+/// # Returns
+/// `true` if `path` carries a Windows executable suffix or `header_prefix` begins with `b"MZ"`.
+#[must_use]
+pub fn is_windows_executable_artifact(path: &Path, header_prefix: &[u8]) -> bool {
+    if matches!(header_prefix, [0x4D, 0x5A, ..]) {
+        return true;
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("exe")
+                || ext.eq_ignore_ascii_case("cmd")
+                || ext.eq_ignore_ascii_case("bat")
+                || ext.eq_ignore_ascii_case("com")
+        })
+}
+
+/// Marks `path` executable (`0o755`) on Unix hosts.
+///
+/// # Arguments
+/// * `path` - Target file path.
+///
+/// # Errors
+/// Returns [`OlangError::Io`] if metadata lookup or `chmod` fails.
+#[cfg(unix)]
+fn host_set_executable(path: &Path) -> OlangResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mut perms = std::fs::metadata(path)
+        .map_err(|err| OlangError::io(path, err))?
+        .permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(path, perms).map_err(|err| OlangError::io(path, err))
+}
+
+/// Verifies `path` exists and clears any read-only attribute on Windows hosts.
+///
+/// # Arguments
+/// * `path` - Target file path.
+///
+/// # Errors
+/// Returns [`OlangError::Io`] if metadata lookup or permission update fails.
+#[cfg(windows)]
+fn host_set_executable(path: &Path) -> OlangResult<()> {
+    let meta = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
+    let mut perms = meta.permissions();
+    if perms.readonly() {
+        perms.set_readonly(false);
+        std::fs::set_permissions(path, perms).map_err(|err| OlangError::io(path, err))?;
+    }
+    Ok(())
+}
+
+/// Checks Unix executable permission bits (`0o111`) on `path`.
+///
+/// # Arguments
+/// * `path` - Candidate file path.
+///
+/// # Returns
+/// `true` if `path` exists and has at least one execute bit set.
+#[cfg(unix)]
+fn host_is_executable(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| (meta.permissions().mode() & 0o111) != 0)
+}
+
+/// Checks Windows executability via regular-file metadata plus extension or `MZ` PE header magic.
+///
+/// # Arguments
+/// * `path` - Candidate file path.
+///
+/// # Returns
+/// `true` if `path` is an existing regular file with a Windows executable extension or `MZ` header.
+#[cfg(windows)]
+fn host_is_executable(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut magic = [0_u8; 2];
+    let n = std::fs::File::open(path)
+        .and_then(|f| f.take(2).read(&mut magic))
+        .unwrap_or(0);
+    let prefix = magic.get(..n).unwrap_or(&[]);
+    is_windows_executable_artifact(path, prefix)
 }
 
 /// Abstract filesystem interface enabling deterministic I/O fault injection in tests.
@@ -54,6 +258,15 @@ pub trait FsPort: std::fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns [`OlangError::Io`] if writing fails.
     fn write_bytes(&self, path: &Path, bytes: &[u8]) -> OlangResult<()>;
+
+    /// Removes a single regular file at `path`.
+    ///
+    /// # Arguments
+    /// * `path` - File path to remove.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] if `path` does not exist or cannot be removed.
+    fn remove_file(&self, path: &Path) -> OlangResult<()>;
 
     /// Recursively creates `dir` and all missing parent directories.
     ///
@@ -94,7 +307,7 @@ pub trait FsPort: std::fmt::Debug + Send + Sync {
     /// `true` if `path` exists.
     fn exists(&self, path: &Path) -> bool;
 
-    /// Marks `path` as owner/group/world executable (`0o755`) and verifies executable permission.
+    /// Marks `path` executable (`0o755` on Unix; verified writable file on Windows).
     ///
     /// # Arguments
     /// * `path` - File path to make executable.
@@ -103,13 +316,13 @@ pub trait FsPort: std::fmt::Debug + Send + Sync {
     /// Returns [`OlangError::Io`] if metadata lookup or permission update fails.
     fn set_executable(&self, path: &Path) -> OlangResult<()>;
 
-    /// Checks whether `path` currently has at least one executable permission bit (`0o111`) set.
+    /// Checks whether `path` is executable (`0o111` on Unix; `.exe`/`.cmd`/`.bat`/`.com` or `MZ` PE on Windows).
     ///
     /// # Arguments
     /// * `path` - File path to inspect.
     ///
     /// # Returns
-    /// `true` if `path` exists and has an executable bit set.
+    /// `true` if `path` exists and is executable on the host platform.
     fn is_executable(&self, path: &Path) -> bool;
 
     /// Queries `(byte_len, mtime_secs, mtime_nanos)` metadata for `path` without reading file contents.
@@ -146,11 +359,22 @@ impl FsPort for StdFs {
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
         let tmp_path = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
         std::fs::write(&tmp_path, bytes).map_err(|err| OlangError::io(path, err))?;
-        if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let rename_res = rename_with_transient_retry(
+            &tmp_path,
+            path,
+            AtomicRenameRetryPolicy::default(),
+            &mut |src, dst| std::fs::rename(src, dst),
+            &mut std::thread::sleep,
+        );
+        if let Err(err) = rename_res {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(OlangError::io(path, err));
         }
         Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> OlangResult<()> {
+        std::fs::remove_file(path).map_err(|err| OlangError::io(path, err))
     }
 
     fn create_dir_all(&self, dir: &Path) -> OlangResult<()> {
@@ -182,23 +406,21 @@ impl FsPort for StdFs {
     }
 
     fn set_executable(&self, path: &Path) -> OlangResult<()> {
-        let mut perms = std::fs::metadata(path)
-            .map_err(|err| OlangError::io(path, err))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms).map_err(|err| OlangError::io(path, err))
+        host_set_executable(path)
     }
 
     fn is_executable(&self, path: &Path) -> bool {
-        std::fs::metadata(path).is_ok_and(|meta| (meta.permissions().mode() & 0o111) != 0)
+        host_is_executable(path)
     }
 
     fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata> {
         let meta = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
+        let modified = meta.modified().unwrap_or(UNIX_EPOCH);
+        let (mtime_secs, mtime_nanos) = system_time_to_epoch_parts(modified);
         Ok(FileStatMetadata {
             byte_len: meta.len(),
-            mtime_secs: meta.mtime(),
-            mtime_nanos: u32::try_from(meta.mtime_nsec()).unwrap_or(0),
+            mtime_secs,
+            mtime_nanos,
         })
     }
 }
@@ -317,6 +539,20 @@ impl FsPort for InMemoryFs {
             path.to_path_buf(),
             (1_700_000_000_i64.saturating_add(tick), 0),
         );
+        drop(guard);
+        Ok(())
+    }
+
+    fn remove_file(&self, path: &Path) -> OlangResult<()> {
+        let mut guard = self.lock_checked(path)?;
+        if guard.files.remove(path).is_none() {
+            return Err(OlangError::io(
+                path,
+                std::io::Error::new(std::io::ErrorKind::NotFound, "cannot remove missing file"),
+            ));
+        }
+        let _ = guard.mtimes.remove(path);
+        let _ = guard.executables.remove(path);
         drop(guard);
         Ok(())
     }

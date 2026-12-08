@@ -642,19 +642,33 @@ pub fn upsert_benchmark_table_in_markdown(
     ))
 }
 
-/// Builds a sanitized subprocess environment forwarding toolchain variables and `OCAMLRUNPARAM=b=0`.
+/// Formats a filesystem [`Path`] for `hyperfine --shell=none` command strings.
+///
+/// Normalizes Windows `\` separators to `/` (preventing `hyperfine`'s internal `shell-words`
+/// splitter from interpreting path separators as escape characters) and wraps paths containing
+/// whitespace in double quotes.
+///
+/// # Arguments
+/// * `path` - Filesystem path to embed inside a `hyperfine` command string.
+///
+/// # Returns
+/// `hyperfine --shell=none`-safe path token string.
+#[must_use]
+pub fn format_hyperfine_path(path: &Path) -> String {
+    let normalized = path.to_string_lossy().replace('\\', "/");
+    if normalized.chars().any(char::is_whitespace) {
+        format!("\"{normalized}\"")
+    } else {
+        normalized
+    }
+}
+
+/// Builds a sanitized subprocess environment forwarding OS, SDK, LLVM/MLIR, and MSVC variables.
 ///
 /// # Returns
 /// Sanitized environment map for compiler, `hyperfine`, and benchmark binary subprocesses.
 fn benchmark_subprocess_env() -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    env.insert(String::from("OCAMLRUNPARAM"), String::from("b=0"));
-    env.extend(
-        ["PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR"]
-            .into_iter()
-            .filter_map(|key| std::env::var(key).ok().map(|val| (String::from(key), val))),
-    );
-    env
+    olang_oracle::build_toolchain_subprocess_env()
 }
 
 /// Runs `spec` via `runner`, returning [`OlangError::ProcessNonZeroExit`] on any non-zero exit code.
@@ -709,7 +723,7 @@ fn verify_ocamlopt_version(ocamlopt_bin: &Path, runner: &dyn ProcessPort) -> Ola
     Ok(ver)
 }
 
-/// Executes `hyperfine -N` interleaving `commands` in `sandbox` and parses the exported triplet JSON.
+/// Executes `hyperfine --shell=none` interleaving `commands` in `sandbox` and parses the triplet JSON.
 ///
 /// # Arguments
 /// * `hyperfine_bin` - Path to `hyperfine`.
@@ -739,7 +753,7 @@ fn measure_triplet_with_hyperfine(
     let spec = CommandSpec {
         binary: hyperfine_bin.to_path_buf(),
         args: vec![
-            OsString::from("-N"),
+            OsString::from("--shell=none"),
             OsString::from("--warmup"),
             OsString::from(warmup_runs.to_string()),
             OsString::from("--runs"),
@@ -783,9 +797,12 @@ fn compile_and_probe_once(
     ports: (&dyn FsPort, &dyn ProcessPort),
 ) -> OlangResult<(String, u64)> {
     let (fs, runner) = ports;
+    let host_cwd = std::env::current_dir().unwrap_or_default();
+    let abs_compiler = olang_oracle::absolutize_binary_with_cwd(compiler_bin, &host_cwd);
+    let abs_sandbox = olang_oracle::absolutize_dir_with_cwd(sandbox.as_path(), &host_cwd);
     let env = benchmark_subprocess_env();
     let compile_spec = CommandSpec {
-        binary: compiler_bin.to_path_buf(),
+        binary: abs_compiler,
         args: vec![
             OsString::from(opt_flag),
             OsString::from(staged_ml_name),
@@ -802,7 +819,7 @@ fn compile_and_probe_once(
     let bin_bytes = u64::try_from(fs.read_bytes(&exe_path)?.len()).unwrap_or(u64::MAX);
 
     let run_spec = CommandSpec {
-        binary: exe_path,
+        binary: abs_sandbox.join(exe_name),
         args: Vec::new(),
         working_dir: Some(sandbox.clone()),
         env,
@@ -840,25 +857,25 @@ fn measure_all_compiler_modes(
     CompilerModeMetrics,
 )> {
     let sb_dir = bench_sb.as_path();
-    let ref_cmp_cmd = format!(
-        "{} -O2 {staged_ml_name} -o ocamlopt_cmp_bin",
-        tools.ocamlopt.display()
-    );
-    let two_cmp_cmd = format!(
-        "{} -O2 {staged_ml_name} -o olang_o2_cmp_bin",
-        tools.olang.display()
-    );
-    let three_cmp_cmd = format!(
-        "{} -O3 {staged_ml_name} -o olang_o3_cmp_bin",
-        tools.olang.display()
-    );
+    let host_cwd = std::env::current_dir().unwrap_or_default();
+    let abs_sb_dir = olang_oracle::absolutize_dir_with_cwd(sb_dir, &host_cwd);
+    let abs_ocamlopt = olang_oracle::absolutize_binary_with_cwd(&tools.ocamlopt, &host_cwd);
+    let abs_olang = olang_oracle::absolutize_binary_with_cwd(&tools.olang, &host_cwd);
+    let ocamlopt_tok = format_hyperfine_path(&abs_ocamlopt);
+    let olang_tok = format_hyperfine_path(&abs_olang);
+    let ref_run_cmd = format_hyperfine_path(&abs_sb_dir.join("ocamlopt_bin.exe"));
+    let two_run_cmd = format_hyperfine_path(&abs_sb_dir.join("olang_o2_bin.exe"));
+    let three_run_cmd = format_hyperfine_path(&abs_sb_dir.join("olang_o3_bin.exe"));
+    let ref_cmp_cmd = format!("{ocamlopt_tok} -O2 {staged_ml_name} -o ocamlopt_cmp_bin.exe");
+    let two_cmp_cmd = format!("{olang_tok} -O2 {staged_ml_name} -o olang_o2_cmp_bin.exe");
+    let three_cmp_cmd = format!("{olang_tok} -O3 {staged_ml_name} -o olang_o3_cmp_bin.exe");
 
     let [ref_run, two_run, three_run] = measure_triplet_with_hyperfine(
         &tools.hyperfine,
         args.warmup_runs,
         args.measured_runs,
         &sb_dir.join("run_all.json"),
-        ["./ocamlopt_bin", "./olang_o2_bin", "./olang_o3_bin"],
+        [&ref_run_cmd, &two_run_cmd, &three_run_cmd],
         bench_sb,
         ports,
     )?;
@@ -928,7 +945,7 @@ fn benchmark_single_workload(
         &tools.ocamlopt,
         "-O2",
         &staged_ml_name,
-        "ocamlopt_bin",
+        "ocamlopt_bin.exe",
         &bench_sb,
         ports,
     )?;
@@ -936,7 +953,7 @@ fn benchmark_single_workload(
         &tools.olang,
         "-O2",
         &staged_ml_name,
-        "olang_o2_bin",
+        "olang_o2_bin.exe",
         &bench_sb,
         ports,
     )?;
@@ -944,7 +961,7 @@ fn benchmark_single_workload(
         &tools.olang,
         "-O3",
         &staged_ml_name,
-        "olang_o3_bin",
+        "olang_o3_bin.exe",
         &bench_sb,
         ports,
     )?;

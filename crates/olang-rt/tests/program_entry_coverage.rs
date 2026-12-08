@@ -704,7 +704,7 @@ fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
     let p_str = mk_str(&tmp.display().to_string());
 
     let bad_path = mk_str("/nonexistent_olang_dir_xyz_999/nope.txt");
-    let all_flags = build_int_list(&[7, 6, 5, 4, 3, 2, 1, 0]);
+    let all_flags = build_int_list(&[8, 7, 6, 5, 4, 3, 2, 1, 0]);
     let open_fail = catch_caml_exception(|| {
         let _ = call_prim("caml_sys_open", &[bad_path, all_flags, i0]);
         RuntimeValue::UNIT
@@ -778,6 +778,8 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
         "caml_sys_const_int_size",
         "caml_sys_const_big_endian",
         "caml_sys_const_ostype_unix",
+        "caml_sys_const_ostype_win32",
+        "caml_sys_const_ostype_cygwin",
         "caml_sys_getcwd",
         "caml_gc_minor",
         "caml_gc_full_major",
@@ -835,5 +837,119 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
             "direct olang_rt_io_*, make_vect, and hashtbl_ctl entrypoints run cleanly",
         )?;
     }
+    Ok(())
+}
+
+/// Exercises generic `Clone` implementations without triggering `clippy::clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Reference to clone.
+///
+/// # Returns
+/// Cloned value.
+fn clone_any<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Verifies [`HostOsType`] and [`ChannelTranslationMode`] `CRLF <-> LF` encoders/decoders,
+/// stream readers, derived traits, and `caml_ml_set_binary_mode` across all branches.
+///
+/// # Errors
+/// Returns [`OlangError`] if any OS config or `CRLF <-> LF` translation check fails.
+#[test]
+fn host_os_type_and_channel_crlf_translation_cover_all_branches() -> OlangResult<()> {
+    use olang_rt::ffi::program_entry::{ChannelTranslationMode, HostOsType};
+    use std::collections::HashSet;
+    use std::io::Cursor;
+
+    let copy_os = |o: HostOsType| o;
+    let copy_mode = |m: ChannelTranslationMode| m;
+
+    let mut os_set = HashSet::new();
+    let _ = os_set.insert(clone_any(&HostOsType::Unix));
+    let _ = os_set.insert(copy_os(HostOsType::Win32));
+    let _ = os_set.insert(HostOsType::Cygwin);
+    let mut mode_set = HashSet::new();
+    let _ = mode_set.insert(clone_any(&ChannelTranslationMode::default()));
+    let _ = mode_set.insert(copy_mode(ChannelTranslationMode::TextCrLf));
+
+    check(
+        os_set.len() == 3
+            && mode_set.len() == 2
+            && HostOsType::Unix.config_os_type_bytes() == b"Unix"
+            && HostOsType::Win32.config_os_type_bytes() == b"Win32"
+            && HostOsType::Cygwin.config_os_type_bytes() == b"Cygwin"
+            && HostOsType::Unix.is_unix()
+            && !HostOsType::Unix.is_win32()
+            && !HostOsType::Unix.is_cygwin()
+            && HostOsType::Win32.is_win32()
+            && !HostOsType::Win32.is_unix()
+            && HostOsType::Cygwin.is_cygwin()
+            && HostOsType::Unix.default_channel_translation() == ChannelTranslationMode::Binary
+            && HostOsType::Cygwin.default_channel_translation() == ChannelTranslationMode::Binary
+            && HostOsType::Win32.default_channel_translation() == ChannelTranslationMode::TextCrLf
+            && ChannelTranslationMode::from_binary_flag_on(HostOsType::Win32, true)
+                == ChannelTranslationMode::Binary
+            && ChannelTranslationMode::from_binary_flag_on(HostOsType::Win32, false)
+                == ChannelTranslationMode::TextCrLf
+            && !format!(
+                "{:?}{:?}",
+                HostOsType::current_host(),
+                ChannelTranslationMode::TextCrLf
+            )
+            .is_empty(),
+        "HostOsType and ChannelTranslationMode metadata and traits",
+    )?;
+
+    check(
+        ChannelTranslationMode::Binary.encode_output_bytes(b"a\nb") == b"a\nb"
+            && ChannelTranslationMode::TextCrLf.encode_output_bytes(b"a\nb\n") == b"a\r\nb\r\n"
+            && ChannelTranslationMode::Binary.decode_input_bytes(b"a\r\nb") == b"a\r\nb"
+            && ChannelTranslationMode::TextCrLf.decode_input_bytes(b"a\r\nb\rc\r") == b"a\nb\rc\r",
+        "encode_output_bytes and decode_input_bytes CRLF <-> LF roundtrips",
+    )?;
+
+    // Streaming `read_translated_byte` & `read_translated_into` across `\r\n`, bare `\r` + `'x'`, and trailing `\r` at EOF:
+    let mut cur_crlf = Cursor::new(b"a\r\n\rx\r".to_vec());
+    let mut stash = None;
+    let mut out_buf = [0_u8; 8];
+    let n_read = ChannelTranslationMode::TextCrLf.read_translated_into(
+        &mut cur_crlf,
+        &mut stash,
+        &mut out_buf,
+    );
+    check(
+        out_buf.get(..n_read) == Some(b"a\n\rx\r".as_slice())
+            && ChannelTranslationMode::TextCrLf
+                .read_translated_byte(&mut cur_crlf, &mut stash)
+                .is_none(),
+        "TextCrLf streaming read_translated_into & EOF",
+    )?;
+
+    // Exercise Binary mode with pre-populated stashed byte vs empty stash, plus exact buffer fill:
+    let mut cur_bin = Cursor::new(b"yz".to_vec());
+    let mut bin_stash = Some(b'x');
+    let mut two_buf = [0_u8; 2];
+    let mut two_buf2 = [0_u8; 2];
+    let n_bin1 = ChannelTranslationMode::Binary.read_translated_into(
+        &mut cur_bin,
+        &mut bin_stash,
+        &mut two_buf,
+    );
+    let n_bin2 = ChannelTranslationMode::Binary.read_translated_into(
+        &mut cur_bin,
+        &mut bin_stash,
+        &mut two_buf2,
+    );
+    check(
+        n_bin1 == 2 && two_buf == *b"xy" && n_bin2 == 1 && two_buf2.first() == Some(&b'z'),
+        "Binary read_translated_into drains stashed byte then fast-paths",
+    )?;
+
+    let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+    let out_fd = call_prim("caml_ml_open_descriptor_out", &[i1]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[out_fd, i0]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[out_fd, i1]);
     Ok(())
 }

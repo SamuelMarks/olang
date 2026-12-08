@@ -9,8 +9,8 @@ use olang_ports::fs::FsPort;
 use crate::{
     coverage_audit::{CoverageSummaryMetrics, compute_basis_points, measure_llvm_cov_summary_json},
     doc_audit::{
-        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_python_source,
-        audit_rust_source, is_stdlib_ocaml_unit,
+        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_powershell_source,
+        audit_python_source, audit_rust_source, is_stdlib_ocaml_unit,
     },
 };
 
@@ -194,24 +194,24 @@ pub fn measure_workspace_doc_coverage(
 
     for full_path in files {
         let rel = full_path.strip_prefix(repo_root).unwrap_or(&full_path);
-        let rel_str = rel.to_string_lossy();
-        if rel_str.starts_with(".git/")
-            || rel_str.starts_with("target/")
-            || rel_str == "tests/lit.site.cfg.py"
-        {
+        if crate::classify_repo_rel_path(rel).is_ephemeral() {
             continue;
         }
+        let rel_str = crate::normalize_repo_rel_path(rel);
 
-        let audit_outcome = if rel_str.ends_with(".rs") {
+        let audit_outcome = if crate::has_ascii_ext(&rel_str, "rs") {
             let src = fs.read_to_string(&full_path)?;
             Some(audit_rust_source(&full_path, &src))
-        } else if rel_str.ends_with(".py") {
+        } else if crate::has_ascii_ext(&rel_str, "py") {
             let src = fs.read_to_string(&full_path)?;
             Some(audit_python_source(&full_path, &src))
+        } else if crate::has_ascii_ext(&rel_str, "ps1") {
+            let src = fs.read_to_string(&full_path)?;
+            Some(audit_powershell_source(&full_path, &src))
         } else if rel_str.ends_with(".irdl.mlir") {
             let src = fs.read_to_string(&full_path)?;
             Some(audit_irdl_source(&full_path, &src))
-        } else if rel_str.ends_with(".h") {
+        } else if crate::has_ascii_ext(&rel_str, "h") {
             let src = fs.read_to_string(&full_path)?;
             Some(audit_c_header_source(&full_path, &src))
         } else if is_stdlib_ocaml_unit(&rel_str) {

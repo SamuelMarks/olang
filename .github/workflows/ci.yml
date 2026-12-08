@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-# Extensive CI, PyPI pre-commit hook execution, cross-platform LIT verification,
-# and tagged v* OS+arch binary/package releases for the olang OCaml 5.x compiler.
+# Extensive CI, PyPI pre-commit hook execution (Linux, macOS, Windows MSVC),
+# 6-target cross-platform LIT verification, MSVC OCaml 5.5.x differential oracle & benchmarks,
+# and Self-PGO optimized v* OS+arch binary/SDK/PDB GitHub Releases for olang.
 
 name: CI & Release
 
@@ -32,18 +33,98 @@ jobs:
   pre-commit:
     name: Pre-commit (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - label: linux-x86_64
             os: ubuntu-24.04
+            msvc_arch: x64
           - label: macos-aarch64
             os: macos-15
+            msvc_arch: arm64
+          - label: windows-x86_64-msvc
+            os: windows-2025
+            msvc_arch: x64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Activate MSVC Developer Command Prompt (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache space-free LLVM/MLIR 23 prefix (Windows MSVC)
+        id: cache-win-llvm23
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm23
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_ROOT="C:/llvm23"
+          LLVM_PREFIX="C:/llvm23/Library"
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
+            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
+            MAMBA_EXE="${MAMBA_DIR}/Library/bin/micromamba.exe"
+            if [ "${RUNNER_ARCH}" = "ARM64" ]; then
+              SUBDIR="win-arm64"
+            else
+              SUBDIR="win-64"
+            fi
+            if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_ROOT}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              "lld=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2; then
+              SRC_DIR="${RUNNER_TEMP}/llvm-project-23"
+              rm -rf "${SRC_DIR}"
+              git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
+              cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
+                -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_BUILD_TOOLS=ON \
+                -DLLVM_INSTALL_UTILS=ON \
+                -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+              cmake --build "${SRC_DIR}/build" --target install
+              rm -rf "${SRC_DIR}"
+            fi
+          fi
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
+          "${LLVM_PREFIX}/bin/llvm-config.exe" --version
+          "${LLVM_PREFIX}/bin/mlir-tblgen.exe" --version
+          "${LLVM_PREFIX}/bin/FileCheck.exe" --version
+          "${LLVM_PREFIX}/bin/lld-link.exe" --version
+          test -f "${LLVM_PREFIX}/bin/llvm-lib.exe"
 
       - name: Install LLVM/MLIR 23 and build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -221,22 +302,106 @@ jobs:
   cross-platform-test:
     name: Build, Lint, Test & LIT (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
+            msvc_arch: x64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
+            msvc_arch: arm64
           - os: macos-15
             target: aarch64-apple-darwin
+            msvc_arch: arm64
           - os: macos-15-intel
             target: x86_64-apple-darwin
+            msvc_arch: x64
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            msvc_arch: x64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            msvc_arch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Activate MSVC Developer Command Prompt (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache space-free LLVM/MLIR 23 prefix (Windows MSVC)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm23
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_ROOT="C:/llvm23"
+          LLVM_PREFIX="C:/llvm23/Library"
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
+            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
+            MAMBA_EXE="${MAMBA_DIR}/Library/bin/micromamba.exe"
+            if [ "${RUNNER_ARCH}" = "ARM64" ]; then
+              SUBDIR="win-arm64"
+            else
+              SUBDIR="win-64"
+            fi
+            if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_ROOT}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              "lld=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2; then
+              SRC_DIR="${RUNNER_TEMP}/llvm-project-23"
+              rm -rf "${SRC_DIR}"
+              git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
+              cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
+                -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_BUILD_TOOLS=ON \
+                -DLLVM_INSTALL_UTILS=ON \
+                -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+              cmake --build "${SRC_DIR}/build" --target install
+              rm -rf "${SRC_DIR}"
+            fi
+          fi
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
+          "${LLVM_PREFIX}/bin/llvm-config.exe" --version
+          "${LLVM_PREFIX}/bin/mlir-tblgen.exe" --version
+          "${LLVM_PREFIX}/bin/FileCheck.exe" --version
+          "${LLVM_PREFIX}/bin/lld-link.exe" --version
+          test -f "${LLVM_PREFIX}/bin/llvm-lib.exe"
 
       - name: Install LLVM/MLIR 23 and build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -371,7 +536,7 @@ jobs:
           RUSTDOCFLAGS: "-D warnings"
         run: |
           set -euo pipefail
-          cargo doc --workspace --no-deps --locked
+          cargo doc --workspace --no-deps --document-private-items --locked
 
       - name: Run workspace unit and integration tests
         shell: bash
@@ -391,8 +556,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          FILECHECK_BIN="${MLIR_SYS_230_PREFIX}/bin/FileCheck"
+          if [ -f "${FILECHECK_BIN}.exe" ]; then
+            FILECHECK_BIN="${FILECHECK_BIN}.exe"
+          fi
           cargo run --locked -p olang-test -- configure-lit \
-            --filecheck-bin "${MLIR_SYS_230_PREFIX}/bin/FileCheck"
+            --filecheck-bin "${FILECHECK_BIN}"
           lit -v \
             tests/lit/HLOML \
             tests/lit/OML \
@@ -414,15 +583,146 @@ jobs:
             cargo run --locked -p olang-test -- matrix --format markdown
           } >> "${GITHUB_STEP_SUMMARY}"
 
+  msvc-oracle-and-benchmarks:
+    name: MSVC Differential Oracle, Fuzzer & Benchmarks (x86_64-pc-windows-msvc)
+    runs-on: windows-2025
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Activate MSVC Developer Command Prompt (x64)
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Cache space-free LLVM/MLIR 23 prefix (Windows MSVC)
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm23
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_ROOT="C:/llvm23"
+          LLVM_PREFIX="C:/llvm23/Library"
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
+            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
+            CONDA_SUBDIR="win-64" "${MAMBA_DIR}/Library/bin/micromamba.exe" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_ROOT}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              "lld=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2
+          fi
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
+
+      - name: Set up official Windows MSVC OCaml 5.5.x oracle
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.5.x"
+          windows-compiler: msvc
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install hyperfine benchmark timer
+        uses: taiki-e/install-action@v2
+        with:
+          tool: hyperfine
+
+      - name: Set up Python and llvm-lit
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install lit from PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip lit
+
+      - name: Cache Cargo registry and release artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: msvc-oracle-x86_64-pc-windows-msvc
+
+      - name: Build release-optimized olang.exe, olang_rt.lib, and olang-test.exe
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --workspace --bins
+          cargo build --release --locked -p olang-rt
+
+      - name: Run OCaml 5.5.x MSVC differential conformance suites (01..15)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./target/release/olang-test.exe configure-lit \
+            --filecheck-bin "${MLIR_SYS_230_PREFIX}/bin/FileCheck.exe"
+          lit -v tests/conformance
+
+      - name: Run deterministic Windows MSVC differential fuzz batch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            FUZZ_COUNT=500
+          else
+            FUZZ_COUNT=100
+          fi
+          ./target/release/olang-test.exe fuzz-gen \
+            --seed 1 \
+            --count "${FUZZ_COUNT}" \
+            --out-dir "${RUNNER_TEMP}/msvc-fuzz" \
+            --mode compare \
+            --olang-bin ./target/release/olang.exe
+
+      - name: Run Windows MSVC hyperfine benchmark suite and publish summary
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          ./benchmarks/run_benchmarks.ps1 --warmup 2 --runs 5
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### Windows MSVC (`x86_64-pc-windows-msvc`) Benchmarks vs. `ocamlopt.opt.exe 5.5.x`'
+          Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
+          Get-Content -Path ./BENCHMARKS.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+
+      - name: Upload Windows MSVC benchmark report
+        uses: actions/upload-artifact@v7
+        with:
+          name: msvc-benchmarks-windows-x86_64
+          path: BENCHMARKS.md
+          retention-days: 14
+
   build-release:
     name: Build Release Package (${{ matrix.target }})
     needs:
       - pre-commit
       - deny
       - cross-platform-test
-    if: startsWith(github.ref, 'refs/tags/v')
+      - msvc-oracle-and-benchmarks
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 60
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
@@ -430,18 +730,105 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             platform: linux-x86_64
+            archive_ext: tar.gz
+            msvc_arch: x64
           - os: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             platform: linux-aarch64
+            archive_ext: tar.gz
+            msvc_arch: arm64
           - os: macos-15
             target: aarch64-apple-darwin
             platform: macos-aarch64
+            archive_ext: tar.gz
+            msvc_arch: arm64
           - os: macos-15-intel
             target: x86_64-apple-darwin
             platform: macos-x86_64
+            archive_ext: tar.gz
+            msvc_arch: x64
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            platform: windows-x86_64-msvc
+            archive_ext: zip
+            msvc_arch: x64
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            platform: windows-aarch64-msvc
+            archive_ext: zip
+            msvc_arch: arm64
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+
+      - name: Activate MSVC Developer Command Prompt (Windows)
+        if: runner.os == 'Windows'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.msvc_arch }}
+
+      - name: Cache space-free LLVM/MLIR 23 prefix (Windows MSVC)
+        if: runner.os == 'Windows'
+        uses: actions/cache@v6
+        with:
+          path: C:/llvm23
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+
+      - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          LLVM_ROOT="C:/llvm23"
+          LLVM_PREFIX="C:/llvm23/Library"
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+            rm -rf "${MAMBA_DIR}" "${LLVM_ROOT}"
+            mkdir -p "${MAMBA_DIR}" "${LLVM_ROOT}"
+            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest -o "${MAMBA_DIR}/mamba.tar.bz2"
+            tar -xjf "${MAMBA_DIR}/mamba.tar.bz2" -C "${MAMBA_DIR}" Library/bin/micromamba.exe
+            MAMBA_EXE="${MAMBA_DIR}/Library/bin/micromamba.exe"
+            if [ "${RUNNER_ARCH}" = "ARM64" ]; then
+              SUBDIR="win-arm64"
+            else
+              SUBDIR="win-64"
+            fi
+            if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
+              -r "${MAMBA_DIR}/root" \
+              -p "${LLVM_ROOT}" \
+              -c conda-forge \
+              --override-channels \
+              "llvmdev=23.*" \
+              "llvm-tools=23.*" \
+              "mlir=23.*" \
+              "libmlir=23.*" \
+              "libclang=23.*" \
+              "lld=23.*" \
+              zlib \
+              zstd \
+              zstd-static \
+              libxml2; then
+              SRC_DIR="${RUNNER_TEMP}/llvm-project-23"
+              rm -rf "${SRC_DIR}"
+              git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
+              cmake -G Ninja -S "${SRC_DIR}/llvm" -B "${SRC_DIR}/build" \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
+                -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_BUILD_TOOLS=ON \
+                -DLLVM_INSTALL_UTILS=ON \
+                -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
+              cmake --build "${SRC_DIR}/build" --target install
+              rm -rf "${SRC_DIR}"
+            fi
+          fi
+          echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
+          echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
 
       - name: Install LLVM/MLIR 23 and build dependencies (Linux)
         if: runner.os == 'Linux'
@@ -533,37 +920,81 @@ jobs:
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Set up Python for release packaging and LF SHA-256 generation
+        if: runner.os == 'Windows'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
       - name: Cache Cargo registry and release build artifacts
         uses: Swatinem/rust-cache@v2
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binaries and runtime static library
+      - name: Build release binaries and runtime static library (POSIX)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           cargo build --workspace --bins --release --locked
           cargo build -p olang-rt --release --locked
 
-      - name: Smoke-test release binaries
+      - name: Build 2-Stage Self-PGO + ThinLTO + lld-link release binaries and PDBs (Windows MSVC)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          PGO_DIR="${RUNNER_TEMP}/pgo-data"
+          PGO_TRAIN="${RUNNER_TEMP}/pgo-train"
+          PGO_PROFDATA="${RUNNER_TEMP}/olang-msvc.profdata"
+          rm -rf "${PGO_DIR}" "${PGO_TRAIN}" "${PGO_PROFDATA}"
+          mkdir -p "${PGO_DIR}" "${PGO_TRAIN}"
+
+          # Stage 1: Instrumented compiler training build (fresh stdlib + all 8 benchmarks at -O2 & -O3 -flto=thin)
+          rm -rf target/release/olang-stdlib-cache
+          cargo build -p olang-rt --release --locked
+          RUSTFLAGS="-C profile-generate=${PGO_DIR} -C linker=lld-link.exe" \
+            cargo build -p olang-driver --bins --release --locked
+
+          for bench in benchmarks/suite/*.ml; do
+            stem="$(basename "${bench}" .ml)"
+            LLVM_PROFILE_FILE="${PGO_DIR}/olang-%p-%m.profraw" \
+              ./target/release/olang.exe -O2 "${bench}" -o "${PGO_TRAIN}/${stem}_o2.exe"
+            LLVM_PROFILE_FILE="${PGO_DIR}/olang-%p-%m.profraw" \
+              ./target/release/olang.exe -O3 -flto=thin "${bench}" -o "${PGO_TRAIN}/${stem}_lto.exe"
+          done
+          llvm-profdata.exe merge -o "${PGO_PROFDATA}" "${PGO_DIR}"
+
+          # Stage 2: Final PGO-optimized release + external GHASH PDB build
+          cargo clean --release -p olang-driver -p olang-fc1 -p olang-opt -p olang-test
+          CARGO_PROFILE_RELEASE_STRIP=none \
+          RUSTFLAGS="-C profile-use=${PGO_PROFDATA} -C llvm-args=-pgo-warn-missing-function -C linker=lld-link.exe -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/INCREMENTAL:NO -C link-arg=/BREPRO -C link-arg=/DEBUG:GHASH -C link-arg=/PDBALTPATH:%_PDB%" \
+            cargo build --workspace --bins --release --locked
+          cargo build -p olang-rt --release --locked
+
+      - name: Smoke-test release binaries (POSIX)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           ./target/release/olang-fc1 --version
           ./target/release/olang-opt --dump-dialects
           ./target/release/olang-test --version
-          if [ -x ./target/release/olang ]; then
-            ./target/release/olang --version
-          fi
+          ./target/release/olang --version
 
-      - name: Package OS+arch release archive and SHA-256 checksum
+      - name: Package POSIX .tar.gz release archive and SHA-256 checksum
+        if: runner.os != 'Windows'
         shell: bash
         env:
-          TAG: ${{ github.ref_name }}
+          RAW_TAG: ${{ github.ref_name }}
           TARGET: ${{ matrix.target }}
           PLATFORM: ${{ matrix.platform }}
         run: |
           set -euo pipefail
+          TAG="${RAW_TAG}"
+          if [[ "${TAG}" != v* ]]; then
+            TAG="v0.0.2-${TAG}"
+          fi
           DIST_DIR="${RUNNER_TEMP}/olang-dist"
           PKG_NAME="olang-${TAG}-${PLATFORM}-${TARGET}"
           STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
@@ -577,9 +1008,7 @@ jobs:
             "${STAGE_DIR}/share/olang"
 
           for bin in olang olang-fc1 olang-opt olang-test; do
-            if [ -f "target/release/${bin}" ]; then
-              install -m 0755 "target/release/${bin}" "${STAGE_DIR}/bin/${bin}"
-            fi
+            install -m 0755 "target/release/${bin}" "${STAGE_DIR}/bin/${bin}"
           done
 
           install -m 0644 target/release/libolang_rt.a "${STAGE_DIR}/lib/libolang_rt.a"
@@ -599,13 +1028,121 @@ jobs:
           ls -lh "${DIST_DIR}/${ARCHIVE}" "${DIST_DIR}/${ARCHIVE}.sha256"
           cat "${DIST_DIR}/${ARCHIVE}.sha256"
 
-      - name: Upload OS+arch release artifact
+      - name: Stage, relocatably smoke-test, and package Windows MSVC .zip & -pdb.zip archives
+        if: runner.os == 'Windows'
+        shell: bash
+        env:
+          RAW_TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_TAG}"
+          if [[ "${TAG}" != v* ]]; then
+            TAG="v0.0.2-${TAG}"
+          fi
+          DIST_DIR="${RUNNER_TEMP}/olang-dist"
+          PKG_NAME="olang-${TAG}-${PLATFORM}-${TARGET}"
+          STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
+          PDB_DIR="${DIST_DIR}/${PKG_NAME}-pdb"
+
+          rm -rf "${DIST_DIR}"
+          mkdir -p \
+            "${STAGE_DIR}/bin" \
+            "${STAGE_DIR}/lib" \
+            "${STAGE_DIR}/include" \
+            "${STAGE_DIR}/share/olang" \
+            "${PDB_DIR}"
+
+          for bin in olang olang-fc1 olang-opt olang-test; do
+            cp "target/release/${bin}.exe" "${STAGE_DIR}/bin/${bin}.exe"
+            pdb_underscored="target/release/${bin//-/_}.pdb"
+            pdb_exact="target/release/${bin}.pdb"
+            if [ -f "${pdb_exact}" ]; then
+              cp "${pdb_exact}" "${PDB_DIR}/${bin}.pdb"
+            elif [ -f "${pdb_underscored}" ]; then
+              cp "${pdb_underscored}" "${PDB_DIR}/${bin}.pdb"
+            fi
+          done
+
+          cp target/release/olang_rt.lib "${STAGE_DIR}/lib/olang_rt.lib"
+          cp -R crates/olang-rt/include/caml "${STAGE_DIR}/include/caml"
+          cp -R dialects "${STAGE_DIR}/share/olang/dialects"
+          cp -R stdlib "${STAGE_DIR}/share/olang/stdlib"
+          cp LICENSE README.md REUSE.toml "${STAGE_DIR}/"
+
+          # Relocatable out-of-repo smoke tests (-O2, -O3, -O3 -flto=thin, -O2 -g CodeView/PDB)
+          SMOKE_DIR="${RUNNER_TEMP}/olang-msvc-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          (
+            cd "${SMOKE_DIR}"
+            "${STAGE_DIR}/bin/olang.exe" --version
+            "${STAGE_DIR}/bin/olang-fc1.exe" --version
+            "${STAGE_DIR}/bin/olang-opt.exe" --dump-dialects
+            "${STAGE_DIR}/bin/olang-test.exe" --version
+
+            cat > c_add.c << 'EOF'
+          #include <caml/mlvalues.h>
+          CAMLprim value smoke_c_add(value a, value b) { return Val_int(Int_val(a) + Int_val(b)); }
+          EOF
+            cat > helper.ml << 'EOF'
+          external c_add : int -> int -> int = "smoke_c_add"
+          type _ Effect.t += Ping : int -> int Effect.t
+          let compute (x : int) : int =
+            try Effect.perform (Ping x) with
+            | effect (Ping v), k -> Effect.Deep.continue k (c_add v 8)
+          EOF
+            cat > main.ml << 'EOF'
+          let () = print_int (Helper.compute 34); print_newline ()
+          EOF
+
+            "${STAGE_DIR}/bin/olang.exe" -O2 c_add.c helper.ml main.ml -o smoke_o2.exe
+            test "$(./smoke_o2.exe | tr -d '\r')" = "42"
+            "${STAGE_DIR}/bin/olang.exe" -O3 c_add.c helper.ml main.ml -o smoke_o3.exe
+            test "$(./smoke_o3.exe | tr -d '\r')" = "42"
+            "${STAGE_DIR}/bin/olang.exe" -O3 -flto=thin c_add.c helper.ml main.ml -o smoke_lto.exe
+            test "$(./smoke_lto.exe | tr -d '\r')" = "42"
+            "${STAGE_DIR}/bin/olang.exe" -O2 -g c_add.c helper.ml main.ml -o smoke_dbg.exe
+            test -f smoke_dbg.pdb
+            test "$(./smoke_dbg.exe | tr -d '\r')" = "42"
+          )
+          rm -rf "${STAGE_DIR}/lib/olang-stdlib-cache"
+
+          python - "${DIST_DIR}" "${PKG_NAME}" << 'PY'
+          import hashlib, os, sys, zipfile
+
+          dist_dir, pkg_name = sys.argv[1], sys.argv[2]
+          for folder_name, zip_name in [
+              (pkg_name, f"{pkg_name}.zip"),
+              (f"{pkg_name}-pdb", f"{pkg_name}-pdb.zip"),
+          ]:
+              src_root = os.path.join(dist_dir, folder_name)
+              zip_path = os.path.join(dist_dir, zip_name)
+              with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+                  for root, dirs, files in os.walk(src_root):
+                      dirs.sort()
+                      for fname in sorted(files):
+                          abs_p = os.path.join(root, fname)
+                          rel_p = os.path.relpath(abs_p, dist_dir).replace("\\", "/")
+                          zf.write(abs_p, rel_p)
+              with open(zip_path, "rb") as fh:
+                  digest = hashlib.sha256(fh.read()).hexdigest()
+              sha_line = f"{digest}  {zip_name}\n".encode("ascii")
+              with open(f"{zip_path}.sha256", "wb") as sf:
+                  sf.write(sha_line)
+              print(sha_line.decode("ascii"), end="")
+          PY
+
+      - name: Upload OS+arch release artifacts
         uses: actions/upload-artifact@v7
         with:
           name: release-${{ matrix.platform }}-${{ matrix.target }}
           path: |
             ${{ runner.temp }}/olang-dist/olang-*.tar.gz
             ${{ runner.temp }}/olang-dist/olang-*.tar.gz.sha256
+            ${{ runner.temp }}/olang-dist/olang-*.zip
+            ${{ runner.temp }}/olang-dist/olang-*.zip.sha256
           if-no-files-found: error
           retention-days: 7
 
@@ -626,17 +1163,17 @@ jobs:
           path: ${{ runner.temp }}/release-assets
           merge-multiple: true
 
-      - name: Assemble combined SHA256SUMS.txt and verify checksums
+      - name: Assemble combined SHA256SUMS.txt and verify all 8 archive checksums
         shell: bash
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}/release-assets"
-          cat olang-*.tar.gz.sha256 | sort -k2 > SHA256SUMS.txt
+          cat olang-*.tar.gz.sha256 olang-*.zip.sha256 | sort -k2 > SHA256SUMS.txt
           sha256sum --check SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release with OS+arch packages
+      - name: Create GitHub Release with POSIX .tar.gz and Windows MSVC .zip/-pdb.zip packages
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true
@@ -645,4 +1182,6 @@ jobs:
           files: |
             ${{ runner.temp }}/release-assets/olang-*.tar.gz
             ${{ runner.temp }}/release-assets/olang-*.tar.gz.sha256
+            ${{ runner.temp }}/release-assets/olang-*.zip
+            ${{ runner.temp }}/release-assets/olang-*.zip.sha256
             ${{ runner.temp }}/release-assets/SHA256SUMS.txt

@@ -229,11 +229,11 @@ pub fn audit_workspace_hygiene(repo_root: &Path, fs: &dyn FsPort) -> OlangResult
     let mut rs_count: usize = 0;
     for full_path in files {
         let rel = full_path.strip_prefix(repo_root).unwrap_or(&full_path);
-        let rel_str = rel.to_string_lossy();
-        if rel_str.starts_with(".git/") || rel_str.starts_with("target/") {
+        if crate::classify_repo_rel_path(rel).is_ephemeral() {
             continue;
         }
-        if rel_str.ends_with(".rs") {
+        let rel_str = crate::normalize_repo_rel_path(rel);
+        if crate::has_ascii_ext(&rel_str, "rs") {
             let source = fs.read_to_string(&full_path)?;
             audit_rust_hygiene(&full_path, &source)?;
             rs_count = rs_count.saturating_add(1);

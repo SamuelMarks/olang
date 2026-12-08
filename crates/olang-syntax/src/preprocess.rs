@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
-use olang_ports::process::{CommandSpec, ProcessPort};
+use olang_ports::process::{CommandSpec, ProcessPort, merge_essential_host_env};
 use olang_types::{modes::TimeoutMillis, span::LineNumber};
 
 use crate::source_map::SourceMap;
@@ -125,11 +125,13 @@ fn run_external_pp(
     };
     let mut args: Vec<OsString> = extra.iter().map(OsString::from).collect();
     args.push(file.as_os_str().to_owned());
+    let mut env = BTreeMap::new();
+    merge_essential_host_env(&mut env);
     let spec = CommandSpec {
         binary: PathBuf::from(prog),
         args,
         working_dir: None,
-        env: BTreeMap::new(),
+        env,
         timeout: TimeoutMillis::TEN_SECONDS,
     };
     let out = runner.run_command(&spec)?;

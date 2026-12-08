@@ -4,9 +4,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::OsString;
 use std::io::Read;
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -15,6 +14,379 @@ use olang_types::{
     modes::{ProcessExitCode, TimeoutMillis},
     paths::SandboxDirPath,
 };
+
+/// Essential OS environment variable names required for Windows DLL loading and temp I/O.
+pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 8] = [
+    "PATH",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+];
+
+/// Subprocess baseline environment inheritance policy when `env_clear()` is active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BaselineEnvPolicy {
+    /// Apply only the explicit entries present in [`CommandSpec::env`].
+    #[default]
+    StrictExactEnv,
+    /// Backfill missing [`ESSENTIAL_HOST_ENV_KEYS`] from the host environment so Windows
+    /// executables resolve `SystemRoot` and DLL search paths without `STATUS_DLL_NOT_FOUND`.
+    InheritOsEssentialVars,
+}
+
+/// Merges missing [`ESSENTIAL_HOST_ENV_KEYS`] from `host_vars` into `target` case-insensitively.
+///
+/// # Arguments
+/// * `target` - Subprocess environment map being prepared.
+/// * `host_vars` - Iterator of `(key, value)` environment pairs to backfill from.
+pub fn merge_essential_host_env_from(
+    target: &mut BTreeMap<String, String>,
+    host_vars: &[(String, String)],
+) {
+    for (key, val) in host_vars {
+        let is_essential = ESSENTIAL_HOST_ENV_KEYS
+            .iter()
+            .any(|cand| cand.eq_ignore_ascii_case(key));
+        let already_present = target
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(key));
+        if is_essential && !already_present {
+            target.insert(key.clone(), val.clone());
+        }
+    }
+}
+
+/// Backfills missing [`ESSENTIAL_HOST_ENV_KEYS`] from [`std::env::vars`] into `target`.
+///
+/// # Arguments
+/// * `target` - Subprocess environment map being prepared.
+pub fn merge_essential_host_env(target: &mut BTreeMap<String, String>) {
+    let pairs: Vec<(String, String)> = std::env::vars().collect();
+    merge_essential_host_env_from(target, &pairs);
+}
+
+/// Applies `policy` to a cloned or mutable environment map using `host_vars`.
+///
+/// # Arguments
+/// * `target` - Subprocess environment map to populate.
+/// * `policy` - [`BaselineEnvPolicy`] governing host environment inheritance.
+/// * `host_vars` - Slice of `(key, value)` pairs representing the host environment.
+pub fn apply_baseline_env_policy(
+    target: &mut BTreeMap<String, String>,
+    policy: BaselineEnvPolicy,
+    host_vars: &[(String, String)],
+) {
+    match policy {
+        BaselineEnvPolicy::StrictExactEnv => {}
+        BaselineEnvPolicy::InheritOsEssentialVars => {
+            merge_essential_host_env_from(target, host_vars);
+        }
+    }
+}
+
+/// Opaque OS job-object handle (`0` denotes inactive / unavailable).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JobHandle(pub usize);
+
+/// Injectable OS job-object function table for deterministic process-tree testing across all hosts.
+#[derive(Clone, Copy, Debug)]
+pub struct JobObjectApi {
+    /// Creates and configures a kill-on-close OS job object (`JobHandle(0)` on failure or non-Windows).
+    pub create_configured_job: fn() -> JobHandle,
+    /// Assigns raw child process handle `process_raw` to `job`, returning `true` on success.
+    pub assign_process: fn(job: JobHandle, process_raw: usize) -> bool,
+    /// Terminates every process in `job` with `exit_code`.
+    pub terminate_job: fn(job: JobHandle, exit_code: u32),
+    /// Closes `job`.
+    pub close_job: fn(job: JobHandle),
+}
+
+/// RAII guard closing an attached OS job object (and terminating leaked grandchildren if configured).
+#[derive(Debug)]
+pub struct ScopedJobTree {
+    /// Function table managing `job`.
+    api: JobObjectApi,
+    /// Active non-zero job handle.
+    job: JobHandle,
+}
+
+impl ScopedJobTree {
+    /// Creates a job via `api` and attaches `process_raw`, closing the job immediately if attachment fails.
+    ///
+    /// # Arguments
+    /// * `api` - [`JobObjectApi`] dispatch table.
+    /// * `process_raw` - Raw OS process handle (`0` skips job creation).
+    ///
+    /// # Returns
+    /// `Some(ScopedJobTree)` when a job was created and `process_raw` was attached, or `None` otherwise.
+    #[must_use]
+    pub fn attach(api: JobObjectApi, process_raw: usize) -> Option<Self> {
+        if process_raw == 0 {
+            return None;
+        }
+        let job = (api.create_configured_job)();
+        if job.0 == 0 {
+            return None;
+        }
+        if !(api.assign_process)(job, process_raw) {
+            (api.close_job)(job);
+            return None;
+        }
+        Some(Self { api, job })
+    }
+
+    /// Returns the underlying active [`JobHandle`].
+    ///
+    /// # Returns
+    /// Active [`JobHandle`].
+    #[must_use]
+    pub const fn handle(&self) -> JobHandle {
+        self.job
+    }
+
+    /// Terminates every process in the attached job tree with exit code `1`.
+    pub fn terminate_tree(&self) {
+        (self.api.terminate_job)(self.job, 1);
+    }
+}
+
+impl Drop for ScopedJobTree {
+    fn drop(&mut self) {
+        (self.api.close_job)(self.job);
+    }
+}
+
+/// Configures OS-specific process-group isolation flags on `cmd` prior to spawning.
+///
+/// # Arguments
+/// * `cmd` - [`Command`] builder to isolate.
+#[cfg(unix)]
+fn configure_command_isolation(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt as _;
+    cmd.process_group(0);
+}
+
+/// Configures Windows `CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW` process isolation flags on `cmd`.
+///
+/// # Arguments
+/// * `cmd` - [`Command`] builder to isolate.
+#[cfg(windows)]
+fn configure_command_isolation(cmd: &mut Command) {
+    use std::os::windows::process::CommandExt as _;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
+}
+
+/// Attaches a spawned [`Child`] to a host OS job tree when supported (no-op on Unix).
+///
+/// # Arguments
+/// * `_child` - Newly spawned child process.
+///
+/// # Returns
+/// Optional [`ScopedJobTree`] bound to `_child`.
+#[cfg(unix)]
+const fn attach_host_job_tree(_child: &Child) -> Option<ScopedJobTree> {
+    None
+}
+
+/// Win32 `kernel32.dll` job-object bindings for deterministic process-tree cleanup on Windows MSVC.
+#[cfg(windows)]
+mod win32_job {
+    use std::os::windows::io::AsRawHandle as _;
+    use std::process::Child;
+
+    use super::{JobHandle, JobObjectApi, ScopedJobTree};
+
+    /// Win32 `JobObjectExtendedLimitInformation` class code (`9`).
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+    /// Win32 `JOB_OBJECT_LIMIT_BREAKAWAY_OK` flag (`0x0000_0800`).
+    const JOB_OBJECT_LIMIT_BREAKAWAY_OK: u32 = 0x0000_0800;
+    /// Win32 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` flag (`0x0000_2000`).
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
+    /// ABI-compatible Win32 `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JobObjectBasicLimitInformation {
+        /// Per-process user time limit.
+        per_process_user_time_limit: i64,
+        /// Per-job user time limit.
+        per_job_user_time_limit: i64,
+        /// Limit flags bitmask.
+        limit_flags: u32,
+        /// Minimum working set size.
+        minimum_working_set_size: usize,
+        /// Maximum working set size.
+        maximum_working_set_size: usize,
+        /// Active process limit.
+        active_process_limit: u32,
+        /// Processor affinity mask.
+        affinity: usize,
+        /// Priority class.
+        priority_class: u32,
+        /// Scheduling class.
+        scheduling_class: u32,
+    }
+
+    /// ABI-compatible Win32 `IO_COUNTERS`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct IoCounters {
+        /// Read operation count.
+        read_operation_count: u64,
+        /// Write operation count.
+        write_operation_count: u64,
+        /// Other operation count.
+        other_operation_count: u64,
+        /// Read transfer byte count.
+        read_transfer_count: u64,
+        /// Write transfer byte count.
+        write_transfer_count: u64,
+        /// Other transfer byte count.
+        other_transfer_count: u64,
+    }
+
+    /// ABI-compatible Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct JobObjectExtendedLimitInformation {
+        /// Embedded basic limit fields.
+        basic_limit_information: JobObjectBasicLimitInformation,
+        /// Cumulative I/O counters.
+        io_info: IoCounters,
+        /// Per-process memory limit.
+        process_memory_limit: usize,
+        /// Job memory limit.
+        job_memory_limit: usize,
+        /// Peak process memory used.
+        peak_process_memory_used: usize,
+        /// Peak job memory used.
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(
+            security_attrs: *mut core::ffi::c_void,
+            name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn SetInformationJobObject(
+            job: *mut core::ffi::c_void,
+            info_class: i32,
+            info: *const core::ffi::c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(
+            job: *mut core::ffi::c_void,
+            process: *mut core::ffi::c_void,
+        ) -> i32;
+        fn TerminateJobObject(job: *mut core::ffi::c_void, exit_code: u32) -> i32;
+        fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    }
+
+    /// Creates a Win32 job object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    ///
+    /// # Returns
+    /// Non-zero [`JobHandle`] on success, or `JobHandle(0)` on failure.
+    fn win32_create_job() -> JobHandle {
+        // SAFETY: Passing null security attributes and null name creates an anonymous Win32 Job Object.
+        let handle = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
+        if handle.is_null() {
+            return JobHandle(0);
+        }
+        let mut info = JobObjectExtendedLimitInformation::default();
+        info.basic_limit_information.limit_flags =
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+        let len =
+            u32::try_from(core::mem::size_of::<JobObjectExtendedLimitInformation>()).unwrap_or(0);
+        // SAFETY: `handle` is a valid Job Object and `info` points to an initialized `JobObjectExtendedLimitInformation`.
+        let ok = unsafe {
+            SetInformationJobObject(
+                handle,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                core::ptr::from_ref(&info).cast::<core::ffi::c_void>(),
+                len,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: `handle` was returned by `CreateJobObjectW` and is not shared.
+            let _ = unsafe { CloseHandle(handle) };
+            return JobHandle(0);
+        }
+        JobHandle(handle.expose_provenance())
+    }
+
+    /// Assigns `process_raw` to `job`.
+    ///
+    /// # Arguments
+    /// * `job` - Active Win32 [`JobHandle`].
+    /// * `process_raw` - Raw Win32 process `HANDLE` integer.
+    ///
+    /// # Returns
+    /// `true` if `AssignProcessToJobObject` succeeded.
+    fn win32_assign_process(job: JobHandle, process_raw: usize) -> bool {
+        let job_ptr = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(job.0);
+        let proc_ptr = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(process_raw);
+        // SAFETY: `job_ptr` and `proc_ptr` are live Win32 kernel handles for the duration of `attach`.
+        unsafe { AssignProcessToJobObject(job_ptr, proc_ptr) != 0 }
+    }
+
+    /// Terminates all processes in `job` with `exit_code`.
+    ///
+    /// # Arguments
+    /// * `job` - Active Win32 [`JobHandle`].
+    /// * `exit_code` - Process exit status code.
+    fn win32_terminate_job(job: JobHandle, exit_code: u32) {
+        let job_ptr = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(job.0);
+        // SAFETY: `job_ptr` is an active Win32 Job Object owned by `ScopedJobTree`.
+        let _ = unsafe { TerminateJobObject(job_ptr, exit_code) };
+    }
+
+    /// Closes Win32 `job` handle.
+    ///
+    /// # Arguments
+    /// * `job` - Active Win32 [`JobHandle`].
+    fn win32_close_job(job: JobHandle) {
+        let job_ptr = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(job.0);
+        // SAFETY: `job_ptr` is owned exclusively by `ScopedJobTree` and closed at most once.
+        let _ = unsafe { CloseHandle(job_ptr) };
+    }
+
+    /// Attaches `child` to a new Win32 Job Object so timeouts kill the entire process tree.
+    ///
+    /// # Arguments
+    /// * `child` - Newly spawned Windows [`Child`].
+    ///
+    /// # Returns
+    /// Optional [`ScopedJobTree`] owning the Win32 Job Object.
+    pub(super) fn attach_win32_job_tree(child: &Child) -> Option<ScopedJobTree> {
+        let api = JobObjectApi {
+            create_configured_job: win32_create_job,
+            assign_process: win32_assign_process,
+            terminate_job: win32_terminate_job,
+            close_job: win32_close_job,
+        };
+        let raw = child.as_raw_handle().expose_provenance();
+        ScopedJobTree::attach(api, raw)
+    }
+}
+
+/// Attaches a spawned [`Child`] to a Win32 Job Object on Windows.
+///
+/// # Arguments
+/// * `child` - Newly spawned child process.
+///
+/// # Returns
+/// Optional [`ScopedJobTree`] bound to `child`.
+#[cfg(windows)]
+fn attach_host_job_tree(child: &Child) -> Option<ScopedJobTree> {
+    win32_job::attach_win32_job_tree(child)
+}
 
 /// Strongly typed subprocess invocation specification.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,7 +457,7 @@ pub trait ProcessPort: std::fmt::Debug + Send + Sync {
     fn run_command(&self, spec: &CommandSpec) -> OlangResult<CommandOutput>;
 }
 
-/// Production [`ProcessPort`] spawning isolated OS process groups with timeout enforcement.
+/// Production [`ProcessPort`] spawning isolated OS process groups / Win32 Job Objects with timeout enforcement.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OSProcessRunner;
 
@@ -116,8 +488,8 @@ impl ProcessPort for OSProcessRunner {
             .envs(&spec.env)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0);
+            .stderr(Stdio::piped());
+        configure_command_isolation(&mut cmd);
 
         if let Some(dir) = &spec.working_dir {
             cmd.current_dir(dir.as_path());
@@ -129,6 +501,7 @@ impl ProcessPort for OSProcessRunner {
             args_summary: format!("{:?}", spec.args),
             source: err,
         })?;
+        let job_guard = attach_host_job_tree(&child);
 
         let stdout_handle = spawn_pipe_reader(child.stdout.take());
         let stderr_handle = spawn_pipe_reader(child.stderr.take());
@@ -140,6 +513,7 @@ impl ProcessPort for OSProcessRunner {
             }
             let elapsed = start.elapsed();
             if elapsed >= limit {
+                let _ = job_guard.as_ref().map(ScopedJobTree::terminate_tree);
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();

@@ -28,6 +28,7 @@ use mlir_sys::{
 };
 use olang_error::{OlangError, OlangResult};
 use olang_types::GcLeafStatus;
+pub use olang_types::compiler::LlvmCallingConv;
 
 use crate::builder::{AttrFlag, LlvmIntBinOp};
 
@@ -108,11 +109,25 @@ pub enum LlvmFramePointer {
     All,
 }
 
-/// Configuration bundle for `llvm.func` definitions (`gc`, `"gc-leaf-function"`, `cold`, `"frame-pointer"`).
+/// Unwind-table metadata generation mode (`uwtable_kind`) attached to `llvm.func` definitions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LlvmUwTableMode {
+    /// Omit explicit `uwtable_kind` attribute.
+    #[default]
+    None,
+    /// Attach `#llvm.uwtableKind<sync>` generating PE `.pdata`/`.xdata` and ELF/Mach-O unwind tables.
+    SyncUwTable,
+}
+
+/// Configuration bundle for `llvm.func` definitions (`cconv`, `uwtable`, `gc`, `cold`, `"frame-pointer"`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct LlvmFuncConfig {
-    /// Symbol linkage (`external`, `internal`, or `private`).
+    /// Symbol linkage (`external`, `internal`, `private`, or `weak_odr`).
     pub linkage: LlvmLinkage,
+    /// Function calling convention (`Ccc`, `TailCc`, `FastCc`, or `Win64Cc`).
+    pub call_conv: LlvmCallingConv,
+    /// Synchronous unwind-table metadata attachment (`None` or `SyncUwTable`).
+    pub uwtable: LlvmUwTableMode,
     /// GC statepoint collector attachment (`None` or `StatepointExample`).
     pub gc_strategy: LlvmFuncGcStrategy,
     /// Interprocedural [`GcLeafStatus`] (`GcLeaf` attaches `"gc-leaf-function"`).
@@ -127,6 +142,8 @@ impl Default for LlvmFuncConfig {
     fn default() -> Self {
         Self {
             linkage: LlvmLinkage::External,
+            call_conv: LlvmCallingConv::Ccc,
+            uwtable: LlvmUwTableMode::None,
             gc_strategy: LlvmFuncGcStrategy::None,
             gc_leaf: GcLeafStatus::MayTriggerGc,
             coldness: LlvmColdness::Default,
@@ -367,12 +384,16 @@ pub enum LlvmTailKind {
 }
 
 /// Required LLVM dialect enum attributes pre-parsed once per [`LlvmDialectBuilder`].
-const REQUIRED_LLVM_ATTR_SYNTAXES: [&str; 10] = [
+const REQUIRED_LLVM_ATTR_SYNTAXES: [&str; 14] = [
     "#llvm.linkage<external>",
     "#llvm.linkage<internal>",
     "#llvm.linkage<private>",
     "#llvm.linkage<weak_odr>",
     "#llvm.cconv<ccc>",
+    "#llvm.cconv<tailcc>",
+    "#llvm.cconv<fastcc>",
+    "#llvm.cconv<win64cc>",
+    "#llvm.uwtableKind<sync>",
     "#llvm.fastmath<none>",
     "#llvm.fastmath<contract>",
     "#llvm.tailcallkind<none>",
@@ -380,19 +401,19 @@ const REQUIRED_LLVM_ATTR_SYNTAXES: [&str; 10] = [
     "#llvm.tailcallkind<musttail>",
 ];
 
-/// Parses the 10 canonical `#llvm.*` attributes once for `context`.
+/// Parses the 14 canonical `#llvm.*` attributes once for `context`.
 ///
 /// # Arguments
 /// * `context` - Active [`Context`] with the `llvm` dialect loaded.
 ///
 /// # Returns
-/// Fixed 10-element array of parsed [`Attribute`] handles.
+/// Fixed 14-element array of parsed [`Attribute`] handles.
 ///
 /// # Errors
 /// Returns [`OlangError::LlvmDialectBuild`] if the `llvm` dialect is not loaded in `context`.
-fn parse_cached_llvm_attrs(context: &Context) -> OlangResult<[Attribute<'_>; 10]> {
+fn parse_cached_llvm_attrs(context: &Context) -> OlangResult<[Attribute<'_>; 14]> {
     let placeholder = Attribute::unit(context);
-    let mut out = [placeholder; 10];
+    let mut out = [placeholder; 14];
     for (slot, syntax) in out.iter_mut().zip(REQUIRED_LLVM_ATTR_SYNTAXES) {
         *slot = Attribute::parse(context, syntax).ok_or_else(|| OlangError::LlvmDialectBuild {
             operation: String::from("LlvmDialectBuilder::new_module"),
@@ -436,6 +457,14 @@ pub struct LlvmDialectBuilder<'c> {
     attr_linkage_weak_odr: Attribute<'c>,
     /// Cached `#llvm.cconv<ccc>` attribute.
     attr_cconv_ccc: Attribute<'c>,
+    /// Cached `#llvm.cconv<tailcc>` attribute.
+    attr_cconv_tailcc: Attribute<'c>,
+    /// Cached `#llvm.cconv<fastcc>` attribute.
+    attr_cconv_fastcc: Attribute<'c>,
+    /// Cached `#llvm.cconv<win64cc>` attribute.
+    attr_cconv_win64cc: Attribute<'c>,
+    /// Cached `#llvm.uwtableKind<sync>` attribute.
+    attr_uwtable_sync: Attribute<'c>,
     /// Cached `#llvm.fastmath<none>` attribute.
     attr_fastmath_none: Attribute<'c>,
     /// Cached `#llvm.fastmath<contract>` attribute.
@@ -528,6 +557,10 @@ impl<'c> LlvmDialectBuilder<'c> {
             attr_linkage_private,
             attr_linkage_weak_odr,
             attr_cconv_ccc,
+            attr_cconv_tailcc,
+            attr_cconv_fastcc,
+            attr_cconv_win64cc,
+            attr_uwtable_sync,
             attr_fastmath_none,
             attr_fastmath_contract,
             attr_tail_none,
@@ -552,6 +585,10 @@ impl<'c> LlvmDialectBuilder<'c> {
             attr_linkage_private,
             attr_linkage_weak_odr,
             attr_cconv_ccc,
+            attr_cconv_tailcc,
+            attr_cconv_fastcc,
+            attr_cconv_win64cc,
+            attr_uwtable_sync,
             attr_fastmath_none,
             attr_fastmath_contract,
             attr_tail_none,
@@ -748,6 +785,22 @@ impl<'c> LlvmDialectBuilder<'c> {
         }
     }
 
+    /// Resolves a cached `#llvm.cconv<...>` attribute for `call_conv`.
+    ///
+    /// # Arguments
+    /// * `call_conv` - [`LlvmCallingConv`] variant.
+    ///
+    /// # Returns
+    /// Cached [`Attribute`].
+    const fn cconv_attr(&self, call_conv: LlvmCallingConv) -> Attribute<'c> {
+        match call_conv {
+            LlvmCallingConv::Ccc => self.attr_cconv_ccc,
+            LlvmCallingConv::TailCc => self.attr_cconv_tailcc,
+            LlvmCallingConv::FastCc => self.attr_cconv_fastcc,
+            LlvmCallingConv::Win64Cc => self.attr_cconv_win64cc,
+        }
+    }
+
     /// Resolves a cached `#llvm.fastmath<...>` attribute for `mode`.
     ///
     /// # Arguments
@@ -889,8 +942,38 @@ impl<'c> LlvmDialectBuilder<'c> {
         ret_type: Option<Type<'c>>,
         gc_leaf: GcLeafStatus,
     ) -> OlangResult<()> {
+        self.declare_external_func_with_cconv(
+            sym_name,
+            param_types,
+            ret_type,
+            gc_leaf,
+            LlvmCallingConv::Ccc,
+        )
+    }
+
+    /// Declares an external (bodyless) `llvm.func` symbol with an explicit [`LlvmCallingConv`].
+    ///
+    /// # Arguments
+    /// * `sym_name` - Unmangled external symbol name (without `@`).
+    /// * `param_types` - Ordered parameter [`Type`]s.
+    /// * `ret_type` - Return [`Type`], or `None` for `!llvm.void`.
+    /// * `gc_leaf` - [`GcLeafStatus`] (`GcLeaf` attaches `passthrough = ["gc-leaf-function"]`).
+    /// * `call_conv` - Calling convention (`Ccc`, `TailCc`, `FastCc`, or `Win64Cc`).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if `llvm.func` construction fails.
+    pub fn declare_external_func_with_cconv(
+        &self,
+        sym_name: &str,
+        param_types: &[Type<'c>],
+        ret_type: Option<Type<'c>>,
+        gc_leaf: GcLeafStatus,
+        call_conv: LlvmCallingConv,
+    ) -> OlangResult<()> {
         let cfg = LlvmFuncConfig {
             linkage: LlvmLinkage::External,
+            call_conv,
+            uwtable: LlvmUwTableMode::None,
             gc_strategy: LlvmFuncGcStrategy::None,
             gc_leaf,
             coldness: LlvmColdness::Default,
@@ -939,10 +1022,23 @@ impl<'c> LlvmDialectBuilder<'c> {
                 Identifier::new(self.context, "linkage"),
                 self.linkage_attr(config.linkage),
             ),
-            (Identifier::new(self.context, "CConv"), self.attr_cconv_ccc),
+            (
+                Identifier::new(self.context, "CConv"),
+                self.cconv_attr(config.call_conv),
+            ),
             (Identifier::new(self.context, "unnamed_addr"), unnamed_i64),
             (Identifier::new(self.context, "visibility_"), zero_i64),
         ];
+
+        match config.uwtable {
+            LlvmUwTableMode::None => {}
+            LlvmUwTableMode::SyncUwTable => {
+                attrs.push((
+                    Identifier::new(self.context, "uwtable_kind"),
+                    self.attr_uwtable_sync,
+                ));
+            }
+        }
 
         match config.gc_strategy {
             LlvmFuncGcStrategy::None => {}
@@ -2025,6 +2121,7 @@ impl<'c> LlvmDialectBuilder<'c> {
     /// * `operands` - Call operands (`args` for direct calls; `[fn_ptr, args...]` for indirect calls).
     /// * `ret_ty` - Optional return [`Type`] (`None` for `void`).
     /// * `tail_kind` - [`LlvmTailKind`] (`None`, `Tail`, or `MustTail`).
+    /// * `call_conv` - [`LlvmCallingConv`] matching the target callee declaration/definition.
     ///
     /// # Returns
     /// `Some(result_val)` if `ret_ty` is `Some`, or `None` for void calls.
@@ -2038,10 +2135,14 @@ impl<'c> LlvmDialectBuilder<'c> {
         operands: &[Value<'c, 'b>],
         ret_ty: Option<Type<'c>>,
         tail_kind: LlvmTailKind,
+        call_conv: LlvmCallingConv,
     ) -> OlangResult<Option<Value<'c, 'b>>> {
         let callee_ops_i32 = i32::try_from(operands.len()).unwrap_or(i32::MAX);
         let mut attrs: Vec<(Identifier<'c>, Attribute<'c>)> = vec![
-            (Identifier::new(self.context, "CConv"), self.attr_cconv_ccc),
+            (
+                Identifier::new(self.context, "CConv"),
+                self.cconv_attr(call_conv),
+            ),
             (
                 Identifier::new(self.context, "TailCallKind"),
                 self.tail_attr(tail_kind),
@@ -2100,7 +2201,34 @@ impl<'c> LlvmDialectBuilder<'c> {
         ret_ty: Option<Type<'c>>,
         tail_kind: LlvmTailKind,
     ) -> OlangResult<Option<Value<'c, 'b>>> {
-        self.emit_call_common(block, Some(callee), args, ret_ty, tail_kind)
+        self.call_direct_with_cconv(block, callee, args, ret_ty, tail_kind, LlvmCallingConv::Ccc)
+    }
+
+    /// Emits a direct `llvm.call` with an explicit [`LlvmCallingConv`] (`ccc`, `tailcc`, `fastcc`, `win64cc`).
+    ///
+    /// # Arguments
+    /// * `block` - Destination [`Block`].
+    /// * `callee` - Direct symbol name (without `@`).
+    /// * `args` - Call argument [`Value`] slice.
+    /// * `ret_ty` - Return [`Type`], or `None` for `!llvm.void`.
+    /// * `tail_kind` - [`LlvmTailKind`] (`None`, `Tail`, or `MustTail`).
+    /// * `call_conv` - [`LlvmCallingConv`] matching `@callee`.
+    ///
+    /// # Returns
+    /// `Some(result_val)` if `ret_ty` is `Some`, or `None` for void calls.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
+    pub fn call_direct_with_cconv<'b>(
+        &self,
+        block: &'b Block<'c>,
+        callee: &str,
+        args: &[Value<'c, 'b>],
+        ret_ty: Option<Type<'c>>,
+        tail_kind: LlvmTailKind,
+        call_conv: LlvmCallingConv,
+    ) -> OlangResult<Option<Value<'c, 'b>>> {
+        self.emit_call_common(block, Some(callee), args, ret_ty, tail_kind, call_conv)
     }
 
     /// Emits an indirect `llvm.call %fn_ptr(args...)` with `tail` / `musttail` support.
@@ -2125,10 +2253,37 @@ impl<'c> LlvmDialectBuilder<'c> {
         ret_ty: Option<Type<'c>>,
         tail_kind: LlvmTailKind,
     ) -> OlangResult<Option<Value<'c, 'b>>> {
+        self.call_indirect_with_cconv(block, fn_ptr, args, ret_ty, tail_kind, LlvmCallingConv::Ccc)
+    }
+
+    /// Emits an indirect `llvm.call %fn_ptr(args...)` with an explicit [`LlvmCallingConv`].
+    ///
+    /// # Arguments
+    /// * `block` - Destination [`Block`].
+    /// * `fn_ptr` - Code pointer `!llvm.ptr` [`Value`].
+    /// * `args` - Call argument [`Value`] slice.
+    /// * `ret_ty` - Return [`Type`], or `None` for `!llvm.void`.
+    /// * `tail_kind` - [`LlvmTailKind`] (`None`, `Tail`, or `MustTail`).
+    /// * `call_conv` - [`LlvmCallingConv`] matching `%fn_ptr`.
+    ///
+    /// # Returns
+    /// `Some(result_val)` if `ret_ty` is `Some`, or `None` for void calls.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
+    pub fn call_indirect_with_cconv<'b>(
+        &self,
+        block: &'b Block<'c>,
+        fn_ptr: Value<'c, 'b>,
+        args: &[Value<'c, 'b>],
+        ret_ty: Option<Type<'c>>,
+        tail_kind: LlvmTailKind,
+        call_conv: LlvmCallingConv,
+    ) -> OlangResult<Option<Value<'c, 'b>>> {
         let mut operands = Vec::with_capacity(args.len().saturating_add(1));
         operands.push(fn_ptr);
         operands.extend_from_slice(args);
-        self.emit_call_common(block, None, &operands, ret_ty, tail_kind)
+        self.emit_call_common(block, None, &operands, ret_ty, tail_kind, call_conv)
     }
 
     /// Emits an unconditional `llvm.br ^dest(dest_operands...)` terminator.

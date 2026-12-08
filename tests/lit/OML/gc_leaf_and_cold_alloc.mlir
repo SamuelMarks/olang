@@ -4,7 +4,7 @@
 // RUN: %olang_opt --oml-opt %s | %olang_opt --convert-oml-to-llvm-statepoints - | %FileCheck %s
 
 module {
-  // CHECK-LABEL: llvm.func @checksum_tree(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"]}
+  // CHECK-LABEL: llvm.func @checksum_tree(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}
   // CHECK-NOT: statepoint-example
   // CHECK-NOT: @olang_rt_call_gc
   func.func @checksum_tree(%ds: !oml.domain_state, %t: !oml.value) -> !oml.value {
@@ -37,7 +37,7 @@ module {
     return %out : !oml.value
   }
 
-  // CHECK-LABEL: llvm.func @build_leaf_and_check(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example"}
+  // CHECK-LABEL: llvm.func @build_leaf_and_check(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example", uwtable_kind = #llvm.uwtableKind<sync>}
   // CHECK: llvm.icmp "uge"
   // CHECK: llvm.cond_br {{.*}} weights([2000, 1])
   // CHECK: llvm.call @olang_rt_call_gc(

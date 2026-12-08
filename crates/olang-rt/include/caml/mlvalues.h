@@ -28,14 +28,24 @@ typedef uintnat mlsize_t;
 /** 8-bit heap block header tag (`0..=255`). */
 typedef unsigned int tag_t;
 
+#if defined(_WIN32) && (defined(_WINDLL) || defined(CAML_DLL))
+/** Windows DLL symbol export attribute for C FFI plugin entrypoints. */
+#define CAMLexport __declspec(dllexport)
+#else
+/** Default symbol export attribute for static or POSIX shared C FFI objects. */
+#define CAMLexport
+#endif
+
 #ifdef __cplusplus
+/** External runtime symbol linkage specifier. */
 #define CAMLextern extern "C"
-#define CAMLprim extern "C"
+/** C FFI primitive entry symbol linkage specifier. */
+#define CAMLprim extern "C" CAMLexport
 #else
 /** External runtime symbol linkage specifier. */
 #define CAMLextern extern
 /** C FFI primitive entry symbol linkage specifier. */
-#define CAMLprim
+#define CAMLprim CAMLexport
 #endif
 
 /** Tests whether `x` is a tagged immediate integer or constant constructor (`LSB == 1`). */

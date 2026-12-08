@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration tests achieving 100% function, line, region, and branch coverage for `olang-corpus`.
 
+use std::ffi::OsStr;
 use std::path::Path;
 
 use olang_corpus::{
     CorpusManifest, Sha256Verified, SpdxVerified, StagedSuite, Unverified, classify_license_text,
-    matches_corpus_glob, verify_staged_corpora,
+    matches_corpus_glob, resolve_tar_binary, sibling_olang_binary, verify_staged_corpora,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
@@ -567,4 +568,54 @@ fn assert_provenance_verification(
         )?;
     }
     Ok(())
+}
+
+/// Covers portable `resolve_tar_binary` (`PATH`, `SystemRoot\System32`, `/usr/bin`, fallback) and `sibling_olang_binary`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected discovery results.
+#[test]
+fn portable_tar_and_sibling_olang_discovery_cover_all_branches() -> OlangResult<()> {
+    let empty_fs = InMemoryFs::new();
+    check(
+        resolve_tar_binary(None, None, &empty_fs) == Path::new("tar"),
+        "fallback to bare tar when absent",
+    )?;
+
+    let usr_fs = InMemoryFs::new();
+    usr_fs.write_bytes(Path::new("/usr/bin/tar"), b"")?;
+    check(
+        resolve_tar_binary(Some(OsStr::new("/empty/dir")), None, &usr_fs)
+            == Path::new("/usr/bin/tar"),
+        "discovers /usr/bin/tar after missing PATH dir",
+    )?;
+
+    let sys_fs = InMemoryFs::new();
+    sys_fs.write_bytes(Path::new("/win/System32/tar.exe"), b"")?;
+    check(
+        resolve_tar_binary(None, Some(OsStr::new("/win")), &sys_fs)
+            == Path::new("/win/System32/tar.exe"),
+        "discovers SystemRoot/System32/tar.exe",
+    )?;
+
+    let path_fs = InMemoryFs::new();
+    path_fs.write_bytes(Path::new("/custom/bin/tar.exe"), b"")?;
+    check(
+        resolve_tar_binary(
+            Some(OsStr::new("/custom/bin")),
+            Some(OsStr::new("/win")),
+            &path_fs,
+        ) == Path::new("/custom/bin/tar.exe"),
+        "PATH tar.exe takes precedence over SystemRoot",
+    )?;
+
+    check(
+        sibling_olang_binary(Path::new("/bin/olang-test")) == Path::new("/bin/olang")
+            && sibling_olang_binary(Path::new("/bin/olang-test.opt")) == Path::new("/bin/olang")
+            && sibling_olang_binary(Path::new("/bin/olang-test.exe"))
+                == Path::new("/bin/olang.exe")
+            && sibling_olang_binary(Path::new("/bin/OLANG-TEST.EXE"))
+                == Path::new("/bin/olang.exe"),
+        "sibling_olang_binary preserves .exe suffix on Windows paths",
+    )
 }

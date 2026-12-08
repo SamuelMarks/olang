@@ -167,7 +167,7 @@ fn check_fc1_live_phases(
         "Fc1Execution traits",
     )?;
     check(
-        execute_fc1(ver_cmd, &mem)?.contains("olang-fc1 0.0.1"),
+        execute_fc1(ver_cmd, &mem)?.contains("olang-fc1 0.0.2"),
         "execute_fc1 --version",
     )?;
     let missing_err = execute_fc1(default_cmd, &mem);

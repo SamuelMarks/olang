@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Unified Flang-style LIT, differential oracle, corpus, fuzzer, audit, and matrix library for `olang`.
 
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15,7 +17,11 @@ use olang_lit_tools::{
     lit_config::{LitSitePaths, write_lit_site_cfg},
 };
 use olang_oracle::{OracleToolchain, run_diff_oracle};
-use olang_ports::{fs::FsPort, http::HttpArchivePort, process::ProcessPort};
+use olang_ports::{
+    fs::FsPort,
+    http::HttpArchivePort,
+    process::{CommandSpec, ProcessPort, merge_essential_host_env},
+};
 use olang_quality::{
     coverage_audit::audit_llvm_cov_summary_json,
     doc_audit::audit_workspace_docs,
@@ -23,7 +29,10 @@ use olang_quality::{
     shields::{format_basis_points, update_readme_doc_shield, update_readme_test_shield},
     spdx::audit_workspace_spdx,
 };
-use olang_types::{modes::ErrorCheckDriverMode, paths::SandboxDirPath};
+use olang_types::{
+    modes::{ErrorCheckDriverMode, TimeoutMillis},
+    paths::SandboxDirPath,
+};
 
 /// Replicable `olang` vs. `ocamlopt.opt` benchmark runner and surgical Markdown table updater.
 pub mod benchmark;
@@ -38,6 +47,62 @@ use matrix::compute_readiness_matrix;
 
 /// Monotonic per-process counter guaranteeing disjoint temporary sandbox directories across threads.
 static SANDBOX_SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Builds the ordered candidate executable filenames (`<bin_name>` and `<bin_name>.exe`) for lookup.
+///
+/// When `bin_name` already ends with `.exe` (case-insensitive), only `bin_name` is returned;
+/// otherwise (including extensionless binaries like `"olang"` and `.opt` binaries like `"ocamlc.opt"`),
+/// both `<bin_name>` and `<bin_name>.exe` are returned.
+///
+/// # Arguments
+/// * `bin_name` - Logical executable filename requested by a caller.
+///
+/// # Returns
+/// Ordered vector of candidate executable filenames to probe.
+#[must_use]
+pub fn candidate_binary_names(bin_name: &str) -> Vec<String> {
+    let already_exe = Path::new(bin_name)
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if already_exe {
+        vec![bin_name.to_owned()]
+    } else {
+        vec![bin_name.to_owned(), format!("{bin_name}.exe")]
+    }
+}
+
+/// Builds the ordered default binary search directory list from `PATH` and Windows `SystemRoot`.
+///
+/// Prioritizes all entries from `path_var` first (preserving `rustup` `~/.cargo/bin` and `opam`
+/// switch precedence), followed by standard LLVM 23 Homebrew keg-only prefixes, `<SystemRoot>\System32`
+/// when `system_root` is present, and `/usr/bin` for POSIX base utilities (`curl`, `tar`).
+///
+/// # Arguments
+/// * `path_var` - Optional `PATH` environment variable value.
+/// * `system_root` - Optional Windows `SystemRoot` environment variable value.
+///
+/// # Returns
+/// Ordered vector of candidate tool directories.
+#[must_use]
+pub fn build_discovery_search_dirs(
+    path_var: Option<&OsStr>,
+    system_root: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut search_dirs = Vec::new();
+    if let Some(raw_path) = path_var {
+        search_dirs.extend(std::env::split_paths(raw_path));
+    }
+    search_dirs.extend([
+        PathBuf::from("/opt/homebrew/opt/llvm@23/bin"),
+        PathBuf::from("/opt/homebrew/opt/llvm/bin"),
+        PathBuf::from("/opt/homebrew/bin"),
+    ]);
+    if let Some(sys_root) = system_root {
+        search_dirs.push(Path::new(sys_root).join("System32"));
+    }
+    search_dirs.push(PathBuf::from("/usr/bin"));
+    search_dirs
+}
 
 /// Deterministic environment descriptor used by `olang-test` to locate sibling and external tools.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -102,17 +167,22 @@ impl ToolDiscoveryEnv {
             });
         }
 
+        let candidates = candidate_binary_names(bin_name);
         if let Some(sibling_dir) = self.current_exe.parent() {
-            let sibling = sibling_dir.join(bin_name);
-            if fs.exists(&sibling) {
-                return Ok(sibling);
+            for candidate_name in &candidates {
+                let sibling = sibling_dir.join(candidate_name);
+                if fs.exists(&sibling) {
+                    return Ok(sibling);
+                }
             }
         }
 
         for dir in &self.search_dirs {
-            let candidate = dir.join(bin_name);
-            if fs.exists(&candidate) {
-                return Ok(candidate);
+            for candidate_name in &candidates {
+                let candidate = dir.join(candidate_name);
+                if fs.exists(&candidate) {
+                    return Ok(candidate);
+                }
             }
         }
 
@@ -120,6 +190,20 @@ impl ToolDiscoveryEnv {
             tool,
             message: format!("unable to locate required executable '{bin_name}'"),
         })
+    }
+
+    /// Resolves `bin_name` (or `<bin_name>.exe`) via [`Self::resolve_binary`], falling back to `bin_name`.
+    ///
+    /// # Arguments
+    /// * `bin_name` - Executable filename to probe (e.g. `"curl"` or `"cargo"`).
+    /// * `fs` - [`FsPort`] used to verify file existence.
+    ///
+    /// # Returns
+    /// Discovered existing [`PathBuf`], or `PathBuf::from(bin_name)` when not found in `fs`.
+    #[must_use]
+    pub fn resolve_binary_or_fallback(&self, bin_name: &str, fs: &dyn FsPort) -> PathBuf {
+        self.resolve_binary("olang-test", bin_name, None, fs)
+            .unwrap_or_else(|_| PathBuf::from(bin_name))
     }
 
     /// Resolves and verifies the black-box OCaml 5.x [`OracleToolchain`] (`ocamlc.opt` + `ocamlopt.opt`).
@@ -361,6 +445,35 @@ fn run_doc_shield(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<String> {
     ))
 }
 
+/// Resolves the Cargo target directory used by `pre-commit-coverage` and `pre-commit-test-shield`.
+///
+/// Prefers an explicit `--target-dir` override, then a non-empty `CARGO_TARGET_DIR` environment
+/// variable, and finally falls back to `<repo_root>/target`.
+///
+/// # Arguments
+/// * `repo_root` - Workspace root directory.
+/// * `explicit_target` - Optional CLI `--target-dir` override.
+/// * `env_target` - Optional `CARGO_TARGET_DIR` environment variable value.
+///
+/// # Returns
+/// Resolved target directory [`PathBuf`].
+#[must_use]
+pub fn resolve_coverage_target_dir(
+    repo_root: &Path,
+    explicit_target: Option<&Path>,
+    env_target: Option<&OsStr>,
+) -> PathBuf {
+    if let Some(dir) = explicit_target {
+        return dir.to_path_buf();
+    }
+    if let Some(raw) = env_target
+        && !raw.is_empty()
+    {
+        return PathBuf::from(raw);
+    }
+    repo_root.join("target")
+}
+
 /// Runs `test-shield` to add or update the `% test coverage` badge in `README.md`.
 ///
 /// # Arguments
@@ -379,6 +492,306 @@ fn run_test_shield(repo_root: &Path, summary_json: &Path, fs: &dyn FsPort) -> Ol
     Ok(format!(
         "test-shield: README.md test coverage shield set to {pct}\n"
     ))
+}
+
+/// Runs a `cargo` command inside `repo_root` via `runner` and enforces a zero exit status.
+///
+/// # Arguments
+/// * `cargo_bin` - Resolved `cargo` / `cargo.exe` executable path.
+/// * `repo_root` - Workspace root working directory.
+/// * `args` - Ordered `cargo` CLI arguments.
+/// * `env` - Environment variable map passed to `cargo`.
+/// * `runner` - [`ProcessPort`] executing the subprocess.
+///
+/// # Errors
+/// Returns [`OlangError`] if `repo_root` is empty, spawning fails, or `cargo` exits non-zero.
+fn run_checked_cargo(
+    cargo_bin: &Path,
+    repo_root: &Path,
+    args: Vec<OsString>,
+    env: BTreeMap<String, String>,
+    runner: &dyn ProcessPort,
+) -> OlangResult<()> {
+    let timeout = TimeoutMillis::new(900_000).unwrap_or(TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS);
+    let spec = CommandSpec {
+        binary: cargo_bin.to_path_buf(),
+        args,
+        working_dir: Some(SandboxDirPath::new(repo_root)?),
+        env,
+        timeout,
+    };
+    let out = runner.run_command(&spec)?;
+    if !out.exit_code.is_success() {
+        return Err(OlangError::ProcessNonZeroExit {
+            binary: cargo_bin.to_path_buf(),
+            exit_code: out.exit_code.raw_code(),
+            stderr: out.stderr_utf8()?,
+        });
+    }
+    Ok(())
+}
+
+/// Ensures `olang-rt` static archive exists (`libolang_rt.a` or `olang_rt.lib`) and runs `llvm-cov`.
+///
+/// # Arguments
+/// * `cargo_bin` - Resolved `cargo` / `cargo.exe` executable path.
+/// * `repo_root` - Workspace root directory.
+/// * `cov_target` - Resolved target directory (`CARGO_TARGET_DIR` or `<repo_root>/target`).
+/// * `summary_json` - Destination `llvm-cov-summary.json` path.
+/// * `base_env` - Inherited host environment map.
+/// * `fs` - [`FsPort`] implementation.
+/// * `runner` - [`ProcessPort`] implementation.
+///
+/// # Errors
+/// Returns [`OlangError`] if creating `cov_target` or running `cargo` fails.
+fn generate_llvm_cov_summary(
+    cargo_bin: &Path,
+    repo_root: &Path,
+    cov_target: &Path,
+    summary_json: &Path,
+    base_env: &BTreeMap<String, String>,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<()> {
+    fs.create_dir_all(cov_target)?;
+    let mut cov_env = base_env.clone();
+    cov_env.insert(
+        String::from("CARGO_TARGET_DIR"),
+        cov_target.to_string_lossy().into_owned(),
+    );
+
+    let debug_dir = cov_target.join("debug");
+    let has_rt =
+        fs.exists(&debug_dir.join("libolang_rt.a")) || fs.exists(&debug_dir.join("olang_rt.lib"));
+    if !has_rt {
+        run_checked_cargo(
+            cargo_bin,
+            repo_root,
+            vec![
+                OsString::from("build"),
+                OsString::from("-p"),
+                OsString::from("olang-rt"),
+                OsString::from("--quiet"),
+            ],
+            cov_env.clone(),
+            runner,
+        )?;
+    }
+
+    run_checked_cargo(
+        cargo_bin,
+        repo_root,
+        vec![
+            OsString::from("+nightly"),
+            OsString::from("llvm-cov"),
+            OsString::from("--workspace"),
+            OsString::from("--all-targets"),
+            OsString::from("--branch"),
+            OsString::from("--quiet"),
+            OsString::from("--json"),
+            OsString::from("--summary-only"),
+            OsString::from("--output-path"),
+            summary_json.as_os_str().to_owned(),
+        ],
+        cov_env,
+        runner,
+    )
+}
+
+/// Executes `pre-commit-lint` (`cargo clippy`, `cargo doc`, `spdx-audit`, `doc-audit`, `hygiene-audit`).
+///
+/// # Arguments
+/// * `repo_root` - Workspace root directory.
+/// * `env` - [`ToolDiscoveryEnv`] used to resolve `cargo` / `cargo.exe`.
+/// * `fs` - [`FsPort`] implementation.
+/// * `runner` - [`ProcessPort`] implementation.
+///
+/// # Returns
+/// Summary message reporting verified file counts.
+///
+/// # Errors
+/// Returns [`OlangError`] if `clippy`, `rustdoc`, or any in-process workspace auditor fails.
+fn execute_pre_commit_lint(
+    repo_root: &Path,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<String> {
+    let cargo_bin = env.resolve_binary_or_fallback("cargo", fs);
+    let mut base_env: BTreeMap<String, String> = std::env::vars().collect();
+    merge_essential_host_env(&mut base_env);
+
+    run_checked_cargo(
+        &cargo_bin,
+        repo_root,
+        vec![
+            OsString::from("clippy"),
+            OsString::from("--workspace"),
+            OsString::from("--all-targets"),
+            OsString::from("--quiet"),
+            OsString::from("--"),
+            OsString::from("-D"),
+            OsString::from("warnings"),
+        ],
+        base_env.clone(),
+        runner,
+    )?;
+
+    let mut doc_env = base_env;
+    doc_env.insert(String::from("RUSTDOCFLAGS"), String::from("-D warnings"));
+    run_checked_cargo(
+        &cargo_bin,
+        repo_root,
+        vec![
+            OsString::from("doc"),
+            OsString::from("--workspace"),
+            OsString::from("--no-deps"),
+            OsString::from("--document-private-items"),
+            OsString::from("--quiet"),
+        ],
+        doc_env,
+        runner,
+    )?;
+
+    let spdx_count = audit_workspace_spdx(repo_root, fs)?;
+    let doc_count = audit_workspace_docs(repo_root, fs)?;
+    let hygiene_count = audit_workspace_hygiene(repo_root, fs)?;
+    Ok(format!(
+        "pre-commit-lint: clippy, rustdoc, spdx ({spdx_count}), docs ({doc_count}), hygiene ({hygiene_count}) verified\n"
+    ))
+}
+
+/// Executes `pre-commit-coverage` (`cargo test`, `llvm-cov`, 100% coverage audit, and `test-shield`).
+///
+/// # Arguments
+/// * `repo_root` - Workspace root directory.
+/// * `target_dir` - Optional explicit `--target-dir` override.
+/// * `env` - [`ToolDiscoveryEnv`] used to resolve `cargo` / `cargo.exe`.
+/// * `fs` - [`FsPort`] implementation.
+/// * `runner` - [`ProcessPort`] implementation.
+///
+/// # Returns
+/// Summary message reporting verified function, line, and branch counts and updated `README.md` shield.
+///
+/// # Errors
+/// Returns [`OlangError`] if `cargo test`, `llvm-cov`, 100% coverage audit, or `README.md` update fails.
+fn execute_pre_commit_coverage(
+    repo_root: &Path,
+    target_dir: Option<&Path>,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<String> {
+    let cargo_bin = env.resolve_binary_or_fallback("cargo", fs);
+    let mut base_env: BTreeMap<String, String> = std::env::vars().collect();
+    merge_essential_host_env(&mut base_env);
+
+    let env_target = std::env::var_os("CARGO_TARGET_DIR");
+    let cov_target = resolve_coverage_target_dir(repo_root, target_dir, env_target.as_deref());
+    let summary_json = cov_target.join("llvm-cov-summary.json");
+
+    run_checked_cargo(
+        &cargo_bin,
+        repo_root,
+        vec![
+            OsString::from("test"),
+            OsString::from("--workspace"),
+            OsString::from("--quiet"),
+        ],
+        base_env.clone(),
+        runner,
+    )?;
+
+    generate_llvm_cov_summary(
+        &cargo_bin,
+        repo_root,
+        &cov_target,
+        &summary_json,
+        &base_env,
+        fs,
+        runner,
+    )?;
+    let report = audit_llvm_cov_summary_json(&summary_json, fs)?;
+    let shield = update_readme_test_shield(repo_root, &summary_json, fs)?;
+    let pct = format_basis_points(shield.overall_bps);
+    Ok(format!(
+        "pre-commit-coverage: 100.00% verified (functions={}, lines={}, branches={}, shield={pct})\n",
+        report.covered_functions, report.covered_lines, report.covered_branches
+    ))
+}
+
+/// Executes `pre-commit-test-shield`, generating `llvm-cov-summary.json` if absent before updating `README.md`.
+///
+/// # Arguments
+/// * `repo_root` - Workspace root directory containing `README.md`.
+/// * `target_dir` - Optional explicit `--target-dir` override.
+/// * `env` - [`ToolDiscoveryEnv`] used to resolve `cargo` / `cargo.exe`.
+/// * `fs` - [`FsPort`] implementation.
+/// * `runner` - [`ProcessPort`] implementation.
+///
+/// # Returns
+/// Summary message reporting the updated `% test coverage` shield value.
+///
+/// # Errors
+/// Returns [`OlangError`] if generating/reading `llvm-cov-summary.json` or updating `README.md` fails.
+fn execute_pre_commit_test_shield(
+    repo_root: &Path,
+    target_dir: Option<&Path>,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<String> {
+    let env_target = std::env::var_os("CARGO_TARGET_DIR");
+    let cov_target = resolve_coverage_target_dir(repo_root, target_dir, env_target.as_deref());
+    let summary_json = cov_target.join("llvm-cov-summary.json");
+    if !fs.exists(&summary_json) {
+        let cargo_bin = env.resolve_binary_or_fallback("cargo", fs);
+        let mut base_env: BTreeMap<String, String> = std::env::vars().collect();
+        merge_essential_host_env(&mut base_env);
+        generate_llvm_cov_summary(
+            &cargo_bin,
+            repo_root,
+            &cov_target,
+            &summary_json,
+            &base_env,
+            fs,
+            runner,
+        )?;
+    }
+    run_test_shield(repo_root, &summary_json, fs)
+}
+
+/// Executes `CheckErrors` against resolved `ocamlc.opt` or `olang-fc1`.
+///
+/// # Arguments
+/// * `mode` - Selected [`ErrorCheckDriverMode`].
+/// * `source_path` - Path to `.ml` or `.mli` semantic test file.
+/// * `compiler_bin` - Optional compiler path override.
+/// * `env` - [`ToolDiscoveryEnv`] supplying tool paths and ephemeral sandbox.
+/// * `fs` - [`FsPort`] implementation.
+/// * `runner` - [`ProcessPort`] implementation.
+///
+/// # Returns
+/// `"check-errors: ok\n"` confirmation string.
+///
+/// # Errors
+/// Returns [`OlangError`] if binary discovery or error verification fails.
+fn execute_check_errors_cmd(
+    mode: ErrorCheckDriverMode,
+    source_path: &Path,
+    compiler_bin: Option<&Path>,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<String> {
+    let default_bin = match mode {
+        ErrorCheckDriverMode::OracleOcamlc => "ocamlc.opt",
+        ErrorCheckDriverMode::OlangFc1 => "olang-fc1",
+    };
+    let resolved = env.resolve_binary("check-errors", default_bin, compiler_bin, fs)?;
+    let sb = env.next_ephemeral_sandbox();
+    run_check_errors(source_path, mode, &resolved, &sb, fs, runner)?;
+    Ok(String::from("check-errors: ok\n"))
 }
 
 /// Executes any parsed [`OlangTestCommand`] over injected OS boundary ports.
@@ -413,6 +826,17 @@ pub fn execute_olang_test(
             repo_root,
             summary_json,
         } => run_test_shield(repo_root, summary_json, fs),
+        OlangTestCommand::PreCommitLint { repo_root } => {
+            execute_pre_commit_lint(repo_root, env, fs, runner)
+        }
+        OlangTestCommand::PreCommitCoverage {
+            repo_root,
+            target_dir,
+        } => execute_pre_commit_coverage(repo_root, target_dir.as_deref(), env, fs, runner),
+        OlangTestCommand::PreCommitTestShield {
+            repo_root,
+            target_dir,
+        } => execute_pre_commit_test_shield(repo_root, target_dir.as_deref(), env, fs, runner),
         OlangTestCommand::ConfigureLit {
             repo_root,
             filecheck_bin,
@@ -421,20 +845,7 @@ pub fn execute_olang_test(
             mode,
             source_path,
             compiler_bin,
-        } => {
-            let default_bin = match mode {
-                ErrorCheckDriverMode::OracleOcamlc => "ocamlc.opt",
-                ErrorCheckDriverMode::OlangFc1 => "olang-fc1",
-            };
-            let resolved =
-                env.resolve_binary("check-errors", default_bin, compiler_bin.as_deref(), fs)?;
-            let sb = env.next_ephemeral_sandbox();
-            run_check_errors(source_path, *mode, &resolved, &sb, fs, runner)?;
-            Ok(String::from(
-                "check-errors: ok
-",
-            ))
-        }
+        } => execute_check_errors_cmd(*mode, source_path, compiler_bin.as_deref(), env, fs, runner),
         OlangTestCommand::CheckSymbols {
             source_path,
             fc1_bin,
@@ -442,10 +853,7 @@ pub fn execute_olang_test(
             let resolved =
                 env.resolve_binary("check-symbols", "olang-fc1", fc1_bin.as_deref(), fs)?;
             run_check_symbols(source_path, &resolved, fs, runner)?;
-            Ok(String::from(
-                "check-symbols: ok
-",
-            ))
+            Ok(String::from("check-symbols: ok\n"))
         }
         OlangTestCommand::CheckCmi {
             source_path,
@@ -453,10 +861,7 @@ pub fn execute_olang_test(
         } => {
             let resolved = env.resolve_binary("check-cmi", "olang-fc1", fc1_bin.as_deref(), fs)?;
             run_check_cmi(source_path, &resolved, fs, runner)?;
-            Ok(String::from(
-                "check-cmi: ok
-",
-            ))
+            Ok(String::from("check-cmi: ok\n"))
         }
         OlangTestCommand::DiffOracle {
             mode,
@@ -467,10 +872,7 @@ pub fn execute_olang_test(
             let tc = env.resolve_oracle_toolchain("diff-oracle", olang_bin.clone(), fs, runner)?;
             let sb = env.next_ephemeral_sandbox();
             let _ = run_diff_oracle(source_path, *mode, *policy, &tc, &sb, fs, runner)?;
-            Ok(String::from(
-                "diff-oracle: ok
-",
-            ))
+            Ok(String::from("diff-oracle: ok\n"))
         }
         OlangTestCommand::Corpus(sub) => execute_corpus_subcommand(sub, env, fs, runner, http),
         OlangTestCommand::FuzzGen {
@@ -483,8 +885,7 @@ pub fn execute_olang_test(
             let tc = env.resolve_oracle_toolchain("fuzz-gen", olang_bin.clone(), fs, runner)?;
             let verified = run_fuzz_batch(*seed, *count, out_dir, *mode, &tc, fs, runner)?;
             Ok(format!(
-                "fuzz-gen: {verified}/{count} synthesized OCaml 5 programs verified
-"
+                "fuzz-gen: {verified}/{count} synthesized OCaml 5 programs verified\n"
             ))
         }
         OlangTestCommand::Matrix { repo_root, format } => {

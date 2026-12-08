@@ -12,7 +12,7 @@ use olang_error::{OlangError, OlangResult};
 use olang_lit_tools::comment_lexer::extract_top_level_comments;
 use olang_ports::{
     fs::FsPort,
-    process::{CommandSpec, ProcessPort},
+    process::{CommandSpec, ProcessPort, merge_essential_host_env_from},
 };
 use olang_types::{
     modes::{ConcurrencyOutputPolicy, OracleRunMode, ProcessExitCode, TimeoutMillis},
@@ -56,6 +56,70 @@ impl OracleToolchain {
     }
 }
 
+/// Additional macOS SDK, Windows MSVC, and LLVM/MLIR 23 environment keys forwarded to compilers.
+pub const TOOLCHAIN_PASSTHROUGH_ENV_KEYS: [&str; 19] = [
+    "HOME",
+    "TMPDIR",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+    "VCINSTALLDIR",
+    "VCToolsInstallDir",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UniversalCRTSdkDir",
+    "UCRTVersion",
+    "MLIR_SYS_230_PREFIX",
+    "TABLEGEN_230_PREFIX",
+    "LIBCLANG_PATH",
+];
+
+/// Merges essential OS, macOS SDK, Windows MSVC, and LLVM/MLIR toolchain variables from `host_vars`.
+///
+/// Matches keys case-insensitively and preserves any entry already populated in `target`.
+///
+/// # Arguments
+/// * `target` - Subprocess environment map being prepared.
+/// * `host_vars` - Slice of `(key, value)` environment pairs to backfill from.
+pub fn merge_toolchain_env_from(
+    target: &mut BTreeMap<String, String>,
+    host_vars: &[(String, String)],
+) {
+    merge_essential_host_env_from(target, host_vars);
+    for (key, val) in host_vars {
+        let is_toolchain = TOOLCHAIN_PASSTHROUGH_ENV_KEYS
+            .iter()
+            .any(|cand| cand.eq_ignore_ascii_case(key));
+        let already_present = target
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(key));
+        if is_toolchain && !already_present {
+            target.insert(key.clone(), val.clone());
+        }
+    }
+}
+
+/// Builds a sanitized subprocess environment forwarding OS, SDK, LLVM/MLIR, and MSVC toolchain variables.
+///
+/// Sets `OCAMLRUNPARAM=b=0` for deterministic backtrace suppression while preserving `PATH`,
+/// Windows `SystemRoot` / `TEMP` / `INCLUDE` / `LIB`, and macOS `SDKROOT` / `DEVELOPER_DIR`.
+///
+/// # Returns
+/// Sanitized environment variable map for compiler, oracle, and benchmark subprocesses.
+#[must_use]
+pub fn build_toolchain_subprocess_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    env.insert(String::from("OCAMLRUNPARAM"), String::from("b=0"));
+    let host_vars: Vec<(String, String)> = std::env::vars().collect();
+    merge_toolchain_env_from(&mut env, &host_vars);
+    env
+}
+
 /// Runs `<compiler> -version` and returns the trimmed stdout version string.
 ///
 /// # Arguments
@@ -72,7 +136,7 @@ fn query_compiler_version(binary: &Path, runner: &dyn ProcessPort) -> OlangResul
         binary: binary.to_path_buf(),
         args: vec![OsString::from("-version")],
         working_dir: None,
-        env: BTreeMap::new(),
+        env: build_toolchain_subprocess_env(),
         timeout: TimeoutMillis::TEN_SECONDS,
     };
     let out = runner.run_command(&spec)?;
@@ -96,7 +160,24 @@ pub struct NormalizedExecution {
     pub stderr: String,
 }
 
-/// Normalizes CRLF line endings to LF and replaces `sandbox` paths with `<sandbox>`.
+/// Replaces exact, forward-slash, and backslash forms of `path` in `text` with `<sandbox>`.
+///
+/// # Arguments
+/// * `text` - Input text to scrub.
+/// * `path` - Sandbox directory path to redact.
+///
+/// # Returns
+/// Scrubbed string.
+fn scrub_path_variants(text: &str, path: &Path) -> String {
+    let sb_str = path.display().to_string();
+    let sb_fwd = sb_str.replace('\\', "/");
+    let sb_back = sb_str.replace('/', "\\");
+    text.replace(&sb_str, "<sandbox>")
+        .replace(&sb_fwd, "<sandbox>")
+        .replace(&sb_back, "<sandbox>")
+}
+
+/// Normalizes CRLF line endings to LF and replaces forward-slash and backslash `sandbox` paths with `<sandbox>`.
 ///
 /// # Arguments
 /// * `raw` - Raw captured text stream.
@@ -108,9 +189,42 @@ pub struct NormalizedExecution {
 pub fn normalize_stream(raw: &str, sandbox: &SandboxDirPath) -> String {
     let crlf = String::from_utf8_lossy(&[0x0D_u8, 0x0A_u8]);
     let lf = String::from_utf8_lossy(&[0x0A_u8]);
-    let sb_str = sandbox.as_path().display().to_string();
-    raw.replace(crlf.as_ref(), lf.as_ref())
-        .replace(&sb_str, "<sandbox>")
+    let lf_norm = raw.replace(crlf.as_ref(), lf.as_ref());
+    scrub_path_variants(&lf_norm, sandbox.as_path())
+}
+
+/// Resolves `dir` against `cwd` when `dir` is relative so child `current_dir` execution paths stay valid.
+///
+/// # Arguments
+/// * `dir` - Directory path (absolute or relative).
+/// * `cwd` - Host working directory used as base for relative paths.
+///
+/// # Returns
+/// Absolute [`PathBuf`].
+#[must_use]
+pub fn absolutize_dir_with_cwd(dir: &Path, cwd: &Path) -> PathBuf {
+    if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        cwd.join(dir)
+    }
+}
+
+/// Resolves multi-component relative executable paths against `cwd` while preserving bare `PATH` tool names.
+///
+/// # Arguments
+/// * `binary` - Executable path or bare command name (such as `"ocamlopt.opt"` or `"./target/release/olang"`).
+/// * `cwd` - Host working directory used as base for multi-component relative paths.
+///
+/// # Returns
+/// Resolved executable [`PathBuf`].
+#[must_use]
+pub fn absolutize_binary_with_cwd(binary: &Path, cwd: &Path) -> PathBuf {
+    if !binary.is_absolute() && binary.components().count() > 1 {
+        cwd.join(binary)
+    } else {
+        binary.to_path_buf()
+    }
 }
 
 /// Compares two [`NormalizedExecution`] records according to `policy`.
@@ -202,19 +316,6 @@ pub fn parse_test_directives(file: &Path, source: &str) -> OlangResult<TestHeade
     })
 }
 
-/// Builds a sanitized subprocess environment with `OCAMLRUNPARAM=b=0` and inherited `PATH`.
-///
-/// # Returns
-/// Environment variable map for compiler and test binary execution.
-fn build_clean_env() -> BTreeMap<String, String> {
-    let mut env = BTreeMap::new();
-    env.insert(String::from("OCAMLRUNPARAM"), String::from("b=0"));
-    let _ = std::env::var("PATH")
-        .ok()
-        .map(|p| env.insert(String::from("PATH"), p));
-    env
-}
-
 /// Compiles staged OCaml/C inputs into `exe_name` inside `sandbox` and executes the resulting binary.
 ///
 /// # Arguments
@@ -243,9 +344,12 @@ fn compile_and_execute(
     compile_args.push(OsString::from("-o"));
     compile_args.push(OsString::from(exe_name));
 
-    let env = build_clean_env();
+    let host_cwd = std::env::current_dir().unwrap_or_default();
+    let abs_compiler = absolutize_binary_with_cwd(compiler_bin, &host_cwd);
+    let abs_sandbox = absolutize_dir_with_cwd(sandbox.as_path(), &host_cwd);
+    let env = build_toolchain_subprocess_env();
     let compile_spec = CommandSpec {
-        binary: compiler_bin.to_path_buf(),
+        binary: abs_compiler,
         args: compile_args,
         working_dir: Some(sandbox.clone()),
         env: env.clone(),
@@ -261,17 +365,25 @@ fn compile_and_execute(
     }
 
     let run_spec = CommandSpec {
-        binary: Path::new(".").join(exe_name),
+        binary: abs_sandbox.join(exe_name),
         args: Vec::new(),
         working_dir: Some(sandbox.clone()),
         env,
         timeout: TimeoutMillis::THIRTY_SECONDS,
     };
     let run_out = runner.run_command(&run_spec)?;
+    let stdout_scrubbed = scrub_path_variants(
+        &normalize_stream(&run_out.stdout_utf8()?, sandbox),
+        &abs_sandbox,
+    );
+    let stderr_scrubbed = scrub_path_variants(
+        &normalize_stream(&run_out.stderr_utf8()?, sandbox),
+        &abs_sandbox,
+    );
     Ok(NormalizedExecution {
         exit_code: run_out.exit_code,
-        stdout: normalize_stream(&run_out.stdout_utf8()?, sandbox),
-        stderr: normalize_stream(&run_out.stderr_utf8()?, sandbox),
+        stdout: stdout_scrubbed,
+        stderr: stderr_scrubbed,
     })
 }
 

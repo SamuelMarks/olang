@@ -32,29 +32,14 @@ repos:
 
       - id: cargo-lint
         name: Lint workspace (clippy, rustdoc, SPDX, doc-audit, hygiene-audit)
-        entry: >-
-          bash -c 'set -euo pipefail &&
-          cargo clippy --workspace --all-targets --quiet -- -D warnings &&
-          RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --quiet &&
-          cargo run --quiet -p olang-test -- spdx-audit &&
-          cargo run --quiet -p olang-test -- doc-audit &&
-          cargo run --quiet -p olang-test -- hygiene-audit'
+        entry: cargo run --quiet -p olang-test -- pre-commit-lint
         language: system
         pass_filenames: false
         always_run: true
 
       - id: cargo-test
         name: Run workspace tests and verify 100% branch coverage
-        entry: >-
-          bash -c 'set -euo pipefail &&
-          COV_TARGET="${CARGO_TARGET_DIR:-target}" &&
-          mkdir -p "${COV_TARGET}" &&
-          cargo test --workspace --quiet &&
-          if [ ! -f "${COV_TARGET}/debug/libolang_rt.a" ]; then
-            CARGO_TARGET_DIR="${COV_TARGET}" cargo build -p olang-rt --quiet;
-          fi &&
-          CARGO_TARGET_DIR="${COV_TARGET}" cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path "${COV_TARGET}/llvm-cov-summary.json" &&
-          cargo run --quiet -p olang-test -- coverage-audit --summary-json "${COV_TARGET}/llvm-cov-summary.json"'
+        entry: cargo run --quiet -p olang-test -- pre-commit-coverage
         language: system
         pass_filenames: false
         always_run: true
@@ -68,17 +53,7 @@ repos:
 
       - id: readme-test-coverage-shield
         name: Add/update '% test coverage' shield in README.md
-        entry: >-
-          bash -c 'set -euo pipefail &&
-          COV_TARGET="${CARGO_TARGET_DIR:-target}" &&
-          mkdir -p "${COV_TARGET}" &&
-          if [ ! -f "${COV_TARGET}/llvm-cov-summary.json" ]; then
-            if [ ! -f "${COV_TARGET}/debug/libolang_rt.a" ]; then
-              CARGO_TARGET_DIR="${COV_TARGET}" cargo build -p olang-rt --quiet;
-            fi &&
-            CARGO_TARGET_DIR="${COV_TARGET}" cargo +nightly llvm-cov --workspace --all-targets --branch --quiet --json --summary-only --output-path "${COV_TARGET}/llvm-cov-summary.json";
-          fi &&
-          cargo run --quiet -p olang-test -- test-shield --summary-json "${COV_TARGET}/llvm-cov-summary.json"'
+        entry: cargo run --quiet -p olang-test -- pre-commit-test-shield
         language: system
         pass_filenames: false
         always_run: true

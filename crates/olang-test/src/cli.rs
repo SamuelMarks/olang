@@ -77,6 +77,25 @@ pub enum OlangTestCommand {
         /// Path to the exported `llvm-cov` summary JSON file.
         summary_json: PathBuf,
     },
+    /// Runs `cargo clippy`, `cargo doc`, `spdx-audit`, `doc-audit`, and `hygiene-audit` shell-free.
+    PreCommitLint {
+        /// Repository root directory.
+        repo_root: PathBuf,
+    },
+    /// Runs `cargo test`, `llvm-cov` export, 100% coverage audit, and `test-shield` shell-free.
+    PreCommitCoverage {
+        /// Repository root directory.
+        repo_root: PathBuf,
+        /// Optional explicit target directory override (`--target-dir`).
+        target_dir: Option<PathBuf>,
+    },
+    /// Ensures `<target>/llvm-cov-summary.json` exists and updates the `% test coverage` shield shell-free.
+    PreCommitTestShield {
+        /// Repository root directory.
+        repo_root: PathBuf,
+        /// Optional explicit target directory override (`--target-dir`).
+        target_dir: Option<PathBuf>,
+    },
     /// Generates `tests/lit.site.cfg.py` with validated `olang` and LLVM 23 `FileCheck` paths.
     ConfigureLit {
         /// Repository root directory.
@@ -199,6 +218,45 @@ fn parse_repo_root_only(
         }
     }
     Ok(root)
+}
+
+/// Parses optional `--repo-root <dir>` and `--target-dir <dir>` flags for `pre-commit-*` subcommands.
+///
+/// # Arguments
+/// * `tool` - Subcommand name for diagnostics.
+/// * `rest` - Remaining CLI tokens after the subcommand keyword.
+/// * `default_root` - Fallback repository root path.
+///
+/// # Returns
+/// Pair `(repo_root, optional_target_dir)`.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on unknown flags or missing flag values.
+fn parse_repo_and_target_dir(
+    tool: &'static str,
+    rest: &[String],
+    default_root: &Path,
+) -> OlangResult<(PathBuf, Option<PathBuf>)> {
+    let mut repo_root = default_root.to_path_buf();
+    let mut target_dir: Option<PathBuf> = None;
+    let mut iter = rest.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--repo-root" {
+            repo_root = PathBuf::from(take_flag_value(tool, "--repo-root", &mut iter)?);
+        } else if arg == "--target-dir" {
+            target_dir = Some(PathBuf::from(take_flag_value(
+                tool,
+                "--target-dir",
+                &mut iter,
+            )?));
+        } else {
+            return Err(OlangError::CliUsage {
+                tool,
+                message: format!("unexpected argument '{arg}'"),
+            });
+        }
+    }
+    Ok((repo_root, target_dir))
 }
 
 /// Parses `"calibrate"` or `"compare"` into [`OracleRunMode`].
@@ -861,6 +919,25 @@ impl OlangTestCommand {
                 repo_root: parse_repo_root_only("doc-shield", rest, default_repo_root)?,
             }),
             "test-shield" => parse_test_shield(rest, default_repo_root),
+            "pre-commit-lint" => Ok(Self::PreCommitLint {
+                repo_root: parse_repo_root_only("pre-commit-lint", rest, default_repo_root)?,
+            }),
+            "pre-commit-coverage" => {
+                let (repo_root, target_dir) =
+                    parse_repo_and_target_dir("pre-commit-coverage", rest, default_repo_root)?;
+                Ok(Self::PreCommitCoverage {
+                    repo_root,
+                    target_dir,
+                })
+            }
+            "pre-commit-test-shield" => {
+                let (repo_root, target_dir) =
+                    parse_repo_and_target_dir("pre-commit-test-shield", rest, default_repo_root)?;
+                Ok(Self::PreCommitTestShield {
+                    repo_root,
+                    target_dir,
+                })
+            }
             "coverage-audit" | "configure-lit" | "matrix" => {
                 parse_aux_subcommand(head.as_str(), rest, default_repo_root)
             }

@@ -7,7 +7,8 @@ use olang_error::{OlangError, OlangResult};
 use olang_lit_tools::{
     check_cmi::{extract_expected_cmi, run_check_cmi},
     check_errors::{
-        ErrorDirectiveSuite, OracleExpectation, parse_error_directives, run_check_errors,
+        ErrorDirectiveSuite, OracleExpectation, extract_diagnostic_line_number,
+        parse_error_directives, run_check_errors,
     },
     check_symbols::{parse_symbol_expectations, run_check_symbols},
     comment_lexer::{ExtractedComment, extract_top_level_comments},
@@ -322,12 +323,7 @@ fn check_errors_oracle_outcomes_and_live_ocamlc() -> OlangResult<()> {
 let bad : int = "not_int"
 "#,
     )?;
-    let mock_ocamlc = real_tmp.join("mock_ocamlc.sh");
-    StdFs.write_bytes(
-        &mock_ocamlc,
-        b"#!/bin/sh\nprintf '%s\\n' 'Error: type mismatch' >&2\nexit 2\n",
-    )?;
-    StdFs.set_executable(&mock_ocamlc)?;
+    let mock_ocamlc = write_mock_ocamlc_script(&real_tmp)?;
     run_check_errors(
         &live_ml,
         ErrorCheckDriverMode::OracleOcamlc,
@@ -350,6 +346,36 @@ let bad : int = "not_int"
     Ok(())
 }
 
+/// Writes a cross-platform mock `ocamlc` script (`mock_ocamlc.cmd` on Windows, `mock_ocamlc.sh` on Unix).
+///
+/// # Arguments
+/// * `dir` - Temporary directory where the mock compiler script is written.
+///
+/// # Returns
+/// Executable [`PathBuf`] to the mock `ocamlc` script.
+///
+/// # Errors
+/// Returns [`OlangError::Io`] if writing or marking the script executable fails.
+fn write_mock_ocamlc_script(dir: &Path) -> OlangResult<PathBuf> {
+    if cfg!(windows) {
+        let script = dir.join("mock_ocamlc.cmd");
+        StdFs.write_bytes(
+            &script,
+            b"@echo Error: type mismatch 1>&2\r\n@exit /b 2\r\n",
+        )?;
+        StdFs.set_executable(&script)?;
+        Ok(script)
+    } else {
+        let script = dir.join("mock_ocamlc.sh");
+        StdFs.write_bytes(
+            &script,
+            b"#!/bin/sh\nprintf '%s\\n' 'Error: type mismatch' >&2\nexit 2\n",
+        )?;
+        StdFs.set_executable(&script)?;
+        Ok(script)
+    }
+}
+
 /// Searches `PATH` and standard Unix/Homebrew prefixes for an optional host executable.
 ///
 /// # Arguments
@@ -366,9 +392,16 @@ fn discover_optional_host_bin(bin_name: &str) -> Option<PathBuf> {
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
     dirs.push(PathBuf::from("/usr/local/bin"));
     dirs.push(PathBuf::from("/usr/bin"));
-    dirs.into_iter()
-        .map(|dir| dir.join(bin_name))
-        .find(|candidate| StdFs.exists(candidate))
+    let exe_name = format!("{bin_name}.exe");
+    for dir in dirs {
+        for cand_name in [bin_name, exe_name.as_str()] {
+            let candidate = dir.join(cand_name);
+            if StdFs.exists(&candidate) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 /// Covers `run_check_errors` in `OlangFc1` mode across stub, matching, and mismatching diagnostics.
@@ -390,6 +423,36 @@ fn check_errors_olang_fc1_mode_covers_all_branches() -> OlangResult<()> {
 let x = 1",
     )?;
 
+    for (line_sample, sev, expected_num) in [
+        ("e.ml:1:1: warning: msg", "error:", None),
+        ("fatal error: boom", "error:", None),
+        ("nocolon: error: boom", "error:", None),
+        ("e.ml:14:badcol: error: boom", "error:", None),
+        ("noline:9: error: boom", "error:", None),
+        (":14:9: error: boom", "error:", None),
+        (r"C:\dir\e.ml:badline:9: error: boom", "error:", None),
+        (
+            "/a/b/test.ml:14:9: error: type mismatch",
+            "error:",
+            Some(14),
+        ),
+        (
+            r"C:\Users\runner\work\test.ml:14:9: error: type mismatch",
+            "error:",
+            Some(14),
+        ),
+        (
+            r"\\?\D:\work\dir\test.ml:14:9: warning: unused",
+            "warning:",
+            Some(14),
+        ),
+    ] {
+        check(
+            extract_diagnostic_line_number(line_sample, sev) == expected_num,
+            &format!("extract_diagnostic_line_number({line_sample:?}, {sev:?})"),
+        )?;
+    }
+
     for (path_s, code, stderr_s, should_pass) in [
         (
             "/e.ml",
@@ -402,7 +465,25 @@ let x = 1",
         ("/e.ml", 1, "e.ml:1:1: error: wrong msg", false),
         ("/c.ml", 1, "unexpected internal failure", false),
         ("/w.ml", 0, "w.ml:1:1: warning: unused", true),
+        (
+            "/w.ml",
+            0,
+            r"\\?\D:\work\sb\w.ml:1:1: warning: unused",
+            true,
+        ),
         ("/e2.ml", 1, "e2.ml:2:5: error: type mismatch", true),
+        (
+            "/e2.ml",
+            1,
+            r"C:\Users\runner\work\sb\e2.ml:2:5: error: type mismatch",
+            true,
+        ),
+        (
+            "/e2.ml",
+            1,
+            r"C:\Users\runner\work\sb\e2.ml:99:5: error: type mismatch",
+            false,
+        ),
     ] {
         runner.push_response(Ok(CommandOutput {
             exit_code: ProcessExitCode::new(code),

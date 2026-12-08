@@ -210,6 +210,7 @@ pub fn emit_public_ocmx_exports(
         .collect();
     let mut used_syms: BTreeSet<String> = fn_by_sym.keys().cloned().collect();
     used_syms.insert(format!("{unit_sym}__init"));
+    used_syms.insert(format!("{unit_sym}__interface"));
 
     let mut planned: Vec<(
         NonEmptyText,

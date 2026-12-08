@@ -26,7 +26,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1"
+version = "0.0.2"
 edition = "2024"
 license = "Apache-2.0 WITH LLVM-exception"
 publish = false
@@ -36,24 +36,24 @@ derive_more = { version = "2", default-features = false, features = ["std", "dis
 libc = "0.2"
 melior = "0.29"
 mlir-sys = "230"
-olang-codegen = { path = "crates/olang-codegen", version = "0.0.1" }
-olang-corpus = { path = "crates/olang-corpus", version = "0.0.1" }
-olang-driver = { path = "crates/olang-driver", version = "0.0.1" }
-olang-error = { path = "crates/olang-error", version = "0.0.1" }
-olang-fc1 = { path = "crates/olang-fc1", version = "0.0.1" }
-olang-fuzz-gen = { path = "crates/olang-fuzz-gen", version = "0.0.1" }
-olang-lit-tools = { path = "crates/olang-lit-tools", version = "0.0.1" }
-olang-lower-hloml = { path = "crates/olang-lower-hloml", version = "0.0.1" }
-olang-lower-oml = { path = "crates/olang-lower-oml", version = "0.0.1" }
-olang-mlir = { path = "crates/olang-mlir", version = "0.0.1" }
-olang-opt = { path = "crates/olang-opt", version = "0.0.1" }
-olang-oracle = { path = "crates/olang-oracle", version = "0.0.1" }
-olang-ports = { path = "crates/olang-ports", version = "0.0.1" }
-olang-quality = { path = "crates/olang-quality", version = "0.0.1" }
-olang-rt = { path = "crates/olang-rt", version = "0.0.1" }
-olang-sema = { path = "crates/olang-sema", version = "0.0.1" }
-olang-syntax = { path = "crates/olang-syntax", version = "0.0.1" }
-olang-types = { path = "crates/olang-types", version = "0.0.1" }
+olang-codegen = { path = "crates/olang-codegen", version = "0.0.2" }
+olang-corpus = { path = "crates/olang-corpus", version = "0.0.2" }
+olang-driver = { path = "crates/olang-driver", version = "0.0.2" }
+olang-error = { path = "crates/olang-error", version = "0.0.2" }
+olang-fc1 = { path = "crates/olang-fc1", version = "0.0.2" }
+olang-fuzz-gen = { path = "crates/olang-fuzz-gen", version = "0.0.2" }
+olang-lit-tools = { path = "crates/olang-lit-tools", version = "0.0.2" }
+olang-lower-hloml = { path = "crates/olang-lower-hloml", version = "0.0.2" }
+olang-lower-oml = { path = "crates/olang-lower-oml", version = "0.0.2" }
+olang-mlir = { path = "crates/olang-mlir", version = "0.0.2" }
+olang-opt = { path = "crates/olang-opt", version = "0.0.2" }
+olang-oracle = { path = "crates/olang-oracle", version = "0.0.2" }
+olang-ports = { path = "crates/olang-ports", version = "0.0.2" }
+olang-quality = { path = "crates/olang-quality", version = "0.0.2" }
+olang-rt = { path = "crates/olang-rt", version = "0.0.2" }
+olang-sema = { path = "crates/olang-sema", version = "0.0.2" }
+olang-syntax = { path = "crates/olang-syntax", version = "0.0.2" }
+olang-types = { path = "crates/olang-types", version = "0.0.2" }
 proc-macro2 = { version = "1", features = ["span-locations"] }
 quote = "1"
 serde = { version = "1", features = ["derive"] }

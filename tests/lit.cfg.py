@@ -43,6 +43,23 @@ class OlangShTest(lit.formats.ShTest):
         )
 
 
+def format_tool_substitution(raw_path):
+    """Normalize tool path separators and quote paths containing whitespace for lit ShTest.
+
+    Args:
+        raw_path: Raw executable path or fallback command name string.
+
+    Returns:
+        Forward-slash normalized path string, double-quoted when whitespace is present.
+    """
+    normalized = str(raw_path).replace("\\", "/")
+    if any(ch.isspace() for ch in normalized) and not (
+        normalized.startswith('"') and normalized.endswith('"')
+    ):
+        return f'"{normalized}"'
+    return normalized
+
+
 config.name = "olang"
 config.test_format = OlangShTest(False)
 config.suffixes = [".mlir", ".ml", ".mli"]
@@ -61,21 +78,63 @@ config.test_exec_root = getattr(
     os.path.abspath(os.path.join(config.test_source_root, "..", "target", "lit")),
 )
 
-for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR"):
+for env_key in (
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "PATHEXT",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+    "VCINSTALLDIR",
+    "VCToolsInstallDir",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UniversalCRTSdkDir",
+    "UCRTVersion",
+    "MLIR_SYS_230_PREFIX",
+    "TABLEGEN_230_PREFIX",
+    "LIBCLANG_PATH",
+):
     env_val = os.environ.get(env_key)
     if env_val is not None:
         config.environment[env_key] = env_val
 
 config.substitutions.append(
-    ("%olang_opt", getattr(config, "olang_opt_bin", "olang-opt"))
+    (
+        "%olang_opt",
+        format_tool_substitution(getattr(config, "olang_opt_bin", "olang-opt")),
+    )
 )
 config.substitutions.append(
-    ("%olang_fc1", getattr(config, "olang_fc1_bin", "olang-fc1"))
+    (
+        "%olang_fc1",
+        format_tool_substitution(getattr(config, "olang_fc1_bin", "olang-fc1")),
+    )
 )
 config.substitutions.append(
-    ("%olang_test", getattr(config, "olang_test_bin", "olang-test"))
+    (
+        "%olang_test",
+        format_tool_substitution(getattr(config, "olang_test_bin", "olang-test")),
+    )
 )
-config.substitutions.append(("%olang", getattr(config, "olang_bin", "olang")))
 config.substitutions.append(
-    ("%FileCheck", getattr(config, "filecheck_bin", "FileCheck"))
+    ("%olang", format_tool_substitution(getattr(config, "olang_bin", "olang")))
+)
+config.substitutions.append(
+    (
+        "%FileCheck",
+        format_tool_substitution(getattr(config, "filecheck_bin", "FileCheck")),
+    )
 )

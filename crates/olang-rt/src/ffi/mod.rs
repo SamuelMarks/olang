@@ -16,12 +16,12 @@ pub mod program_entry;
 /// Compiler-lowered `@olang_rt_*` entrypoints and `Compare`/`Marshal`/`Runtime_events` C primitives.
 pub mod runtime_ops;
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, c_char};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
-use std::thread::ThreadId;
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
@@ -96,6 +96,9 @@ impl Default for ArenaPoolCapacity {
         Self::DEFAULT
     }
 }
+
+/// Byte-size threshold (`1 MiB`) at or above which recycled minor arenas discard physical pages.
+const ARENA_PAGE_RESET_THRESHOLD_BYTES: usize = 1024 * 1024;
 
 /// Contention-isolated pool of retired minor-nursery [`ArenaRegion`]s recycled across `Domain.spawn` / `Domain.join`.
 #[derive(Debug)]
@@ -185,6 +188,10 @@ impl RetiredMinorArenaPool {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if guard.len() < self.capacity.max_arenas() {
+            if region.byte_len() >= ARENA_PAGE_RESET_THRESHOLD_BYTES {
+                // SAFETY: Caller guarantees `region` has no remaining live mutator references.
+                let _ = unsafe { mem.reset_arena_pages(region) };
+            }
             guard.push(region);
             return Ok(());
         }
@@ -362,107 +369,93 @@ pub(crate) struct ThreadDomainContext {
     pub(crate) runparam: OcamlRunparamConfig,
 }
 
-// SAFETY: Each `ThreadDomainContext` is accessed exclusively by its owning `ThreadId` (or under `THREAD_DOMAINS` lock).
+// SAFETY: Each `ThreadDomainContext` is accessed exclusively by its owning OS thread (or under `thread_domain_table` lock).
 unsafe impl Send for ThreadDomainContext {}
 
-/// Returns the initialized POSIX thread-specific data key storing `*mut ThreadDomainContext`.
-///
-/// # Returns
-/// Static reference to the process-wide `libc::pthread_key_t`.
-#[cfg(unix)]
-fn tls_domain_key() -> &'static libc::pthread_key_t {
-    static KEY: OnceLock<libc::pthread_key_t> = OnceLock::new();
-    KEY.get_or_init(|| {
-        let mut key: libc::pthread_key_t = 0;
-        // SAFETY: `key` is a valid stack pointer; explicit teardown runs on thread detach.
-        let _ = unsafe { libc::pthread_key_create(&raw mut key, None) };
-        key
-    })
+/// RAII thread-local teardown guard detaching any still-attached [`ThreadDomainContext`] when an OS thread terminates.
+struct TlsDomainExitGuard(
+    /// Armed heap-pinned [`ThreadDomainContext`] pointer cleared on explicit detach.
+    Cell<*mut ThreadDomainContext>,
+);
+
+impl Drop for TlsDomainExitGuard {
+    fn drop(&mut self) {
+        let raw = self.0.replace(ptr::null_mut());
+        if !raw.is_null() {
+            let _ = detach_domain_by_ctx_ptr(raw);
+        }
+    }
 }
 
-/// Reads the calling OS thread's cached `*mut ThreadDomainContext` from POSIX TSD (`tpidrro_el0` / `%fs`).
-///
-/// # Returns
-/// Cached `*mut ThreadDomainContext`, or `NULL` if this thread has not yet attached.
-#[cfg(unix)]
-#[inline]
-fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
-    let key = *tls_domain_key();
-    // SAFETY: `key` was created by `pthread_key_create` in `tls_domain_key`.
-    unsafe { libc::pthread_getspecific(key) }.cast::<ThreadDomainContext>()
-}
+thread_local! {
+    /// Fast-path per-thread `*mut ThreadDomainContext` slot (`1`-instruction static `.tls` access on MSVC/ELF/Mach-O).
+    static TLS_DOMAIN_CTX: Cell<*mut ThreadDomainContext> = const { Cell::new(ptr::null_mut()) };
 
-/// Updates the calling OS thread's cached `*mut ThreadDomainContext` in POSIX TSD.
-///
-/// # Arguments
-/// * `ptr` - Heap-pinned `*mut ThreadDomainContext` (or `NULL` on detach).
-#[cfg(unix)]
-#[inline]
-fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext) {
-    let key = *tls_domain_key();
-    // SAFETY: `key` was created by `pthread_key_create`; `ptr` is stored opaquely.
-    let _ = unsafe { libc::pthread_setspecific(key, ptr.cast::<libc::c_void>()) };
+    /// RAII thread-exit guard ensuring foreign C threads attached via `caml_c_thread_register` detach on thread exit.
+    static TLS_DOMAIN_EXIT_GUARD: TlsDomainExitGuard =
+        const { TlsDomainExitGuard(Cell::new(ptr::null_mut())) };
 }
 
 #[cfg(windows)]
 unsafe extern "system" {
-    /// Allocates a Win32 TEB TLS slot index.
-    ///
-    /// # Returns
-    /// Allocated TLS slot index.
-    fn TlsAlloc() -> u32;
-    /// Reads the calling thread's TEB TLS slot for `dw_tls_index`.
-    ///
-    /// # Arguments
-    /// * `dw_tls_index` - Win32 TLS slot index.
-    ///
-    /// # Returns
-    /// Stored opaque pointer value.
-    fn TlsGetValue(dw_tls_index: u32) -> *mut core::ffi::c_void;
-    /// Writes `lp_tls_value` into the calling thread's TEB TLS slot for `dw_tls_index`.
-    ///
-    /// # Arguments
-    /// * `dw_tls_index` - Win32 TLS slot index.
-    /// * `lp_tls_value` - Opaque pointer value to store.
-    ///
-    /// # Returns
-    /// Non-zero Win32 `BOOL` on success.
-    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut core::ffi::c_void) -> i32;
+    /// Allocates a Win32 Fiber-Local Storage (`FLS`) slot with an automatic thread-termination callback.
+    fn FlsAlloc(lp_callback: Option<unsafe extern "system" fn(*mut core::ffi::c_void)>) -> u32;
+    /// Stores `lp_fls_data` in the calling Win32 thread's `FLS` slot for `dw_fls_index`.
+    fn FlsSetValue(dw_fls_index: u32, lp_fls_data: *mut core::ffi::c_void) -> i32;
 }
 
-/// Returns the initialized Win32 TEB TLS slot index storing `*mut ThreadDomainContext`.
+/// Win32 `FlsAlloc` thread-exit callback detaching foreign C threads even when statically linked without `DllMain`.
+///
+/// # Arguments
+/// * `lp_fls_data` - Raw `*mut ThreadDomainContext` stored in the terminating thread's `FLS` slot.
+///
+/// # Safety
+/// Invoked by Windows `ntdll` during Win32 thread exit when the thread's `FLS` value is non-null.
+#[cfg(windows)]
+unsafe extern "system" fn on_win32_fls_thread_exit(lp_fls_data: *mut core::ffi::c_void) {
+    if !lp_fls_data.is_null() {
+        let _ = detach_domain_by_ctx_ptr(lp_fls_data.cast::<ThreadDomainContext>());
+    }
+}
+
+/// Returns the process-wide Win32 `FlsAlloc` cleanup slot index.
 ///
 /// # Returns
-/// Process-wide Win32 TLS slot index.
+/// Allocated Win32 `FLS` index (`u32::MAX` if `FLS_OUT_OF_INDEXES`).
 #[cfg(windows)]
-fn tls_domain_key() -> u32 {
-    static KEY: OnceLock<u32> = OnceLock::new();
-    *KEY.get_or_init(|| {
-        // SAFETY: `TlsAlloc` is thread-safe and requires no preconditions.
-        unsafe { TlsAlloc() }
+fn win32_fls_cleanup_index() -> u32 {
+    static FLS_KEY: OnceLock<u32> = OnceLock::new();
+    *FLS_KEY.get_or_init(|| {
+        // SAFETY: `FlsAlloc` is thread-safe and registers `on_win32_fls_thread_exit` with no preconditions.
+        unsafe { FlsAlloc(Some(on_win32_fls_thread_exit)) }
     })
 }
 
-/// Reads the calling OS thread's cached `*mut ThreadDomainContext` from Win32 TEB TLS.
+/// Reads the calling OS thread's cached `*mut ThreadDomainContext` from zero-lock static TLS.
 ///
 /// # Returns
-/// Cached `*mut ThreadDomainContext`, or `NULL` if unattached.
-#[cfg(windows)]
+/// Cached `*mut ThreadDomainContext`, or `NULL` if this thread has not yet attached.
 #[inline]
 fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
-    // SAFETY: `tls_domain_key()` returns the slot allocated by `TlsAlloc`.
-    unsafe { TlsGetValue(tls_domain_key()) }.cast::<ThreadDomainContext>()
+    TLS_DOMAIN_CTX.get()
 }
 
-/// Updates the calling OS thread's cached `*mut ThreadDomainContext` in Win32 TEB TLS.
+/// Updates the calling OS thread's cached `*mut ThreadDomainContext` and thread-exit teardown hooks.
 ///
 /// # Arguments
 /// * `ptr` - Heap-pinned `*mut ThreadDomainContext` (or `NULL` on detach).
-#[cfg(windows)]
 #[inline]
 fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext) {
-    // SAFETY: `tls_domain_key()` returns the slot allocated by `TlsAlloc`.
-    let _ = unsafe { TlsSetValue(tls_domain_key(), ptr.cast::<core::ffi::c_void>()) };
+    TLS_DOMAIN_CTX.set(ptr);
+    TLS_DOMAIN_EXIT_GUARD.with(|guard| guard.0.set(ptr));
+    #[cfg(windows)]
+    {
+        let idx = win32_fls_cleanup_index();
+        if idx != u32::MAX {
+            // SAFETY: `idx` was allocated by `FlsAlloc` and `ptr` is stored opaquely for thread-exit cleanup.
+            let _ = unsafe { FlsSetValue(idx, ptr.cast::<core::ffi::c_void>()) };
+        }
+    }
 }
 
 impl Drop for ThreadDomainContext {
@@ -480,10 +473,10 @@ impl Drop for ThreadDomainContext {
     }
 }
 
-/// Linear `(ThreadId, Box<ThreadDomainContext>)` domain registry avoiding CSPRNG hashing.
-type ThreadDomainList = Vec<(ThreadId, Box<ThreadDomainContext>)>;
+/// Linear `Box<ThreadDomainContext>` domain registry avoiding CSPRNG hashing.
+type ThreadDomainList = Vec<Box<ThreadDomainContext>>;
 
-/// Returns the process-wide `(ThreadId, Box<ThreadDomainContext>)` registry without CSPRNG hashing.
+/// Returns the process-wide `Box<ThreadDomainContext>` registry without CSPRNG hashing.
 ///
 /// # Returns
 /// Static mutex-guarded domain context list.
@@ -492,21 +485,42 @@ fn thread_domain_table() -> &'static Mutex<ThreadDomainList> {
     TABLE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Removes and returns the [`ThreadDomainContext`] associated with `tid`, if present.
+/// Removes and returns the [`ThreadDomainContext`] matching heap address `ctx_ptr`, if present.
 ///
 /// # Arguments
-/// * `tid` - Target OS [`ThreadId`].
+/// * `ctx_ptr` - Heap-pinned `*mut ThreadDomainContext` address.
 ///
 /// # Returns
 /// Detached [`ThreadDomainContext`] box when found.
-fn remove_thread_domain_entry(tid: ThreadId) -> Option<Box<ThreadDomainContext>> {
+fn remove_thread_domain_by_ptr(
+    ctx_ptr: *mut ThreadDomainContext,
+) -> Option<Box<ThreadDomainContext>> {
     let mut guard = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
         .iter()
-        .position(|(k, _)| *k == tid)
-        .map(|idx| guard.swap_remove(idx).1)
+        .position(|boxed| ptr::eq(&raw const **boxed, ctx_ptr.cast_const()))
+        .map(|idx| guard.swap_remove(idx))
+}
+
+/// Detaches `ctx_ptr` from `thread_domain_table()`, releasing claimed major slabs and recycling its minor arena.
+///
+/// # Arguments
+/// * `ctx_ptr` - Heap-pinned `*mut ThreadDomainContext` address.
+///
+/// # Returns
+/// `true` if `ctx_ptr` was still registered and detached, or `false` otherwise.
+fn detach_domain_by_ctx_ptr(ctx_ptr: *mut ThreadDomainContext) -> bool {
+    remove_thread_domain_by_ptr(ctx_ptr)
+        .map(|mut ctx| {
+            with_global_inner(|inner| {
+                inner
+                    .major_heap
+                    .release_domain_slabs(&mut ctx.state.major_slab_cache);
+            });
+        })
+        .is_some()
 }
 
 /// Shared Channel table alias mapping descriptor IDs to independently locked [`program_entry::RuntimeChannel`]s.
@@ -775,15 +789,9 @@ pub(crate) fn active_thread_domain_count() -> usize {
 
 /// Detaches a spawned OS thread domain upon exit, releasing claimed major slabs and recycling its minor arena via [`Drop`].
 pub(crate) fn detach_current_thread_domain() {
+    let raw = tls_get_domain_ctx();
     tls_set_domain_ctx(ptr::null_mut());
-    let tid = std::thread::current().id();
-    let _ = remove_thread_domain_entry(tid).map(|mut ctx| {
-        with_global_inner(|inner| {
-            inner
-                .major_heap
-                .release_domain_slabs(&mut ctx.state.major_slab_cache);
-        });
-    });
+    let _ = detach_domain_by_ctx_ptr(raw);
 }
 
 /// Inserts or updates `(name, raw_val)` in `GlobalFfiRuntime::named_values` and roots new slots in `global_roots`.
@@ -826,14 +834,13 @@ pub(crate) fn register_named_value_rust(name: &str, val: RuntimeValue) {
 /// Non-null `*mut ThreadDomainContext` stored in both `thread_domain_table()` and OS TLS.
 #[cold]
 fn attach_current_thread_domain_inner(preassigned_id: Option<usize>) -> *mut ThreadDomainContext {
-    let tid = std::thread::current().id();
     let mut guard = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let id = preassigned_id.unwrap_or_else(allocate_fresh_domain_id);
     let mut boxed = init_thread_domain_context_with_id(DomainId(id));
     let ptr = &raw mut *boxed;
-    guard.push((tid, boxed));
+    guard.push(boxed);
     drop(guard);
     tls_set_domain_ctx(ptr);
     ptr
@@ -2478,14 +2485,13 @@ pub unsafe extern "C" fn caml_c_thread_register() -> i32 {
 /// Caller must hold no unrooted OCaml pointers into the thread's minor arena.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
-    if tls_get_domain_ctx().is_null() {
+    let raw = tls_get_domain_ctx();
+    if raw.is_null() {
         return 0;
     }
     let _ = promote_current_domain_minor();
     tls_set_domain_ctx(ptr::null_mut());
-    let tid = std::thread::current().id();
-    let removed = remove_thread_domain_entry(tid);
-    i32::from(removed.is_some())
+    i32::from(detach_domain_by_ctx_ptr(raw))
 }
 
 /// Extracts an `OcamlInt63` raw `i64` from C `value` `v` (raising `Invalid_argument` if `v` is a block).

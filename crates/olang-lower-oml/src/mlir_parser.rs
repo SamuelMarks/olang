@@ -752,7 +752,14 @@ fn parse_pretty_llvm_op(
                 artifact: artifact.to_owned(),
                 diagnostic: format!("malformed cast '{rhs}'"),
             })?;
-        let dst_s = tys_s.split_once(" to ").map_or(tys_s, |(_, d)| d);
+        let raw_dst = tys_s.split_once(" to ").map_or(tys_s, |(_, d)| d);
+        let (dst_s, attrs) = if let Some((ty_part, attr_part)) = raw_dst.split_once('{') {
+            let trimmed = attr_part.trim();
+            let body = trimmed.strip_suffix('}').unwrap_or(trimmed);
+            (ty_part, parse_attr_dict(artifact, body)?)
+        } else {
+            (raw_dst, Vec::new())
+        };
         let dst_ty = parse_mlir_type(artifact, dst_s)?;
         let src = state.lookup(artifact, val_s)?;
         let results = bind_lhs_results(lhs, &[dst_ty], state);
@@ -760,7 +767,7 @@ fn parse_pretty_llvm_op(
             op_name: String::from("builtin.unrealized_conversion_cast"),
             operands: vec![src],
             results,
-            attrs: Vec::new(),
+            attrs,
         });
     }
 

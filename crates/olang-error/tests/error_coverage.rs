@@ -386,5 +386,36 @@ fn llvm_dialect_build_error_formats_and_has_no_source() -> OlangResult<()> {
         llvm_build_err.format_sema_diagnostic().is_none()
             && llvm_build_err.format_compiler_diagnostic().is_none(),
         "LlvmDialectBuild compiler_diagnostic is None",
-    )
+    )?;
+
+    let msvc_err = OlangError::MsvcToolchainDiscovery {
+        component: "lld-link.exe",
+        searched_locations: String::from("MLIR_SYS_230_PREFIX; PATH"),
+        reason: String::from("executable not found"),
+    };
+    let pe_err = OlangError::PeImageParse {
+        artifact: String::from("a.exe"),
+        offset: 64,
+        reason: String::from("invalid PE\\0\\0 signature"),
+    };
+    let pgo_err = OlangError::PgoProfile {
+        profile_path: PathBuf::from("olang.profdata"),
+        stage: "profile-use",
+        reason: String::from("profile file does not exist"),
+    };
+    check(
+        msvc_err.to_string().contains("lld-link.exe")
+            && pe_err.to_string().contains("offset 64")
+            && pgo_err.to_string().contains("olang.profdata"),
+        "MSVC/PE/PGO error display",
+    )?;
+    for err in [&msvc_err, &pe_err, &pgo_err] {
+        check(!format!("{err:?}").is_empty(), "MSVC/PE/PGO debug")?;
+        check(err.source().is_none(), "MSVC/PE/PGO sourceless")?;
+        check(
+            err.format_sema_diagnostic().is_none() && err.format_compiler_diagnostic().is_none(),
+            "MSVC/PE/PGO compiler_diagnostic is None",
+        )?;
+    }
+    Ok(())
 }

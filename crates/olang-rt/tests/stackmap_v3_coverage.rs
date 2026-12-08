@@ -12,9 +12,11 @@ use olang_rt::{
         olang_rt_try_region,
     },
     frametable::{
-        CallSiteRecord, DerivedPointerFixup, DerivedSlotRelocation, GcRelocationPair,
-        LLVM_STACKMAP_VERSION_V3, ParsedStackMapSection, STATEPOINT_PATCHPOINT_ID, StackMapArch,
-        StackMapLocation, StackMapSectionParser, StackSlotBase, apply_post_promotion_fixups,
+        CallSiteRecord, DerivedPointerFixup, DerivedSlotRelocation, FrameUnwindCursor,
+        GcRelocationPair, LLVM_STACKMAP_VERSION_V3, ParsedStackMapSection,
+        STATEPOINT_PATCHPOINT_ID, SavedCsrSlot, SimulatedUnwindCursor, StackMapArch,
+        StackMapLocation, StackMapSectionParser, StackSlotBase, UnwoundFrame,
+        apply_post_promotion_fixups, find_pe_stackmap_section, pe_mapped_size_of_image,
         resolve_frame_slot_ptr,
     },
     gc_major::MajorHeap,
@@ -143,6 +145,7 @@ fn build_valid_statepoint_section(
     let csr_reg = match arch {
         StackMapArch::Aarch64 => 19_u16,
         StackMapArch::X86_64 => 12_u16,
+        StackMapArch::X86_64Win64 => 4_u16,
     };
 
     let mut out = Vec::new();
@@ -216,7 +219,10 @@ fn build_valid_statepoint_section(
 fn stackmap_domain_types_and_valid_multi_arch_parsing() -> OlangResult<()> {
     let host_arch = StackMapArch::current_host();
     check(
-        matches!(host_arch, StackMapArch::Aarch64 | StackMapArch::X86_64),
+        matches!(
+            host_arch,
+            StackMapArch::Aarch64 | StackMapArch::X86_64 | StackMapArch::X86_64Win64
+        ),
         "host arch variant",
     )?;
     check(
@@ -229,14 +235,26 @@ fn stackmap_domain_types_and_valid_multi_arch_parsing() -> OlangResult<()> {
             && StackMapArch::X86_64.sp_dwarf_reg() == 7
             && StackMapArch::X86_64.fp_dwarf_reg() == 6
             && StackMapArch::X86_64.is_callee_saved_reg(3)
+            && !StackMapArch::X86_64.is_callee_saved_reg(4)
+            && !StackMapArch::X86_64.is_callee_saved_reg(5)
             && StackMapArch::X86_64.is_callee_saved_reg(15)
-            && !StackMapArch::X86_64.is_callee_saved_reg(0),
+            && !StackMapArch::X86_64.is_callee_saved_reg(0)
+            && StackMapArch::X86_64Win64.sp_dwarf_reg() == 7
+            && StackMapArch::X86_64Win64.fp_dwarf_reg() == 6
+            && StackMapArch::X86_64Win64.is_callee_saved_reg(4)
+            && StackMapArch::X86_64Win64.is_callee_saved_reg(5)
+            && !StackMapArch::X86_64Win64.is_callee_saved_reg(0),
         "StackMapArch DWARF register numbers and CSR predicates",
     )?;
 
     let mut arch_set = HashSet::new();
-    let _ = arch_set.insert(clone_val(&StackMapArch::Aarch64));
-    let _ = arch_set.insert(StackMapArch::X86_64);
+    for a in [
+        clone_val(&StackMapArch::Aarch64),
+        StackMapArch::X86_64,
+        StackMapArch::X86_64Win64,
+    ] {
+        let _ = arch_set.insert(a);
+    }
     let mut base_set = HashSet::new();
     let _ = base_set.insert(clone_val(&StackSlotBase::StackPointer));
     let _ = base_set.insert(StackSlotBase::FramePointer);
@@ -258,7 +276,7 @@ fn stackmap_domain_types_and_valid_multi_arch_parsing() -> OlangResult<()> {
     let parser = clone_val(&StackMapSectionParser);
     let extras_def = StackMapSiteExtras::default();
     check(
-        arch_set.len() == 2
+        arch_set.len() == 3
             && base_set.len() == 2
             && loc_set.len() == 1
             && rel_set.len() == 1
@@ -277,8 +295,19 @@ fn stackmap_domain_types_and_valid_multi_arch_parsing() -> OlangResult<()> {
             && !format!("{empty:?}").is_empty(),
         "empty section parses to 0 functions",
     )?;
+    verify_multi_arch_concat_parsing()
+}
 
-    for arch in [StackMapArch::Aarch64, StackMapArch::X86_64] {
+/// Verifies multi-module concatenated `StackMap` v3 parsing and measurement across all [`StackMapArch`] variants.
+///
+/// # Errors
+/// Returns [`OlangError`] if measurement or multi-module parsing fails.
+fn verify_multi_arch_concat_parsing() -> OlangResult<()> {
+    for arch in [
+        StackMapArch::Aarch64,
+        StackMapArch::X86_64,
+        StackMapArch::X86_64Win64,
+    ] {
         let sec1 = build_valid_statepoint_section(arch, 0x1000_0000, 0x24, 64);
         // SAFETY: `sec1` is a valid in-memory StackMap v3 buffer.
         let measured = unsafe { StackMapSectionParser::measure_section_byte_len(sec1.as_ptr())? };
@@ -500,7 +529,11 @@ fn verify_corrupt_record_variants() -> OlangResult<()> {
 /// Returns [`OlangError`] on failure.
 #[test]
 fn relocating_stack_walker_promotes_and_sweeps_across_aarch64_and_x86_64() -> OlangResult<()> {
-    for arch in [StackMapArch::Aarch64, StackMapArch::X86_64] {
+    for arch in [
+        StackMapArch::Aarch64,
+        StackMapArch::X86_64,
+        StackMapArch::X86_64Win64,
+    ] {
         verify_single_arch_stack_relocation(arch)?;
     }
     verify_ffi_stackmap_registration_and_try_region()
@@ -658,7 +691,7 @@ fn verify_single_arch_stack_relocation(arch: StackMapArch) -> OlangResult<()> {
     let high_addr = base_addr.saturating_add(256);
     let (fp_slot_idx, next_pc_idx): (usize, usize) = match arch {
         StackMapArch::Aarch64 => (10, 12),
-        StackMapArch::X86_64 => (11, 13),
+        StackMapArch::X86_64 | StackMapArch::X86_64Win64 => (11, 13),
     };
     let yraw = young_pair.raw();
     for (idx, val) in [
@@ -1254,5 +1287,447 @@ fn compact_flat_frametable_lazy_sort_and_dedup() -> OlangResult<()> {
             && reg.len() == 2
             && reg.sort_state() == IndexSortState::Sorted,
         "failed concatenated StackMap section rolls back partial entries",
+    )
+}
+
+/// Constructs a synthetic `PE32+` image with configurable sections and optional `COFF` string table.
+///
+/// # Arguments
+/// * `sections` - Slice of `(name_8bytes, virtual_addr, virtual_size)` section header entries.
+/// * `symtab` - Optional `(symtab_offset, num_symbols, string_table_payload)` tuple.
+/// * `image_len` - Total byte size of the synthetic image buffer (`>= 512`).
+///
+/// # Returns
+/// Synthetic `PE32+` byte vector.
+fn build_synthetic_pe32_plus_image(
+    sections: &[([u8; 8], u32, u32)],
+    symtab: Option<(u32, u32, &[u8])>,
+    image_len: usize,
+) -> Vec<u8> {
+    let mut img = vec![0_u8; image_len];
+    let pe_off: usize = 0x80;
+    let opt_size: u16 = 112;
+    let (sym_off, num_syms, strtab_bytes) = symtab.unwrap_or((0, 0, &[]));
+    if let Some(dos_magic) = img.get_mut(0..2) {
+        dos_magic.copy_from_slice(&0x5A4D_u16.to_le_bytes());
+    }
+    if let Some(lfanew) = img.get_mut(0x3C..0x40) {
+        lfanew.copy_from_slice(&0x80_u32.to_le_bytes());
+    }
+    if let Some(pe_sig) = img.get_mut(pe_off..pe_off.saturating_add(4)) {
+        pe_sig.copy_from_slice(b"PE\0\0");
+    }
+    let coff = pe_off.saturating_add(4);
+    let nsec = u16::try_from(sections.len()).unwrap_or(0);
+    if let Some(ns) = img.get_mut(coff.saturating_add(2)..coff.saturating_add(4)) {
+        ns.copy_from_slice(&nsec.to_le_bytes());
+    }
+    if let Some(st) = img.get_mut(coff.saturating_add(8)..coff.saturating_add(12)) {
+        st.copy_from_slice(&sym_off.to_le_bytes());
+    }
+    if let Some(nc) = img.get_mut(coff.saturating_add(12)..coff.saturating_add(16)) {
+        nc.copy_from_slice(&num_syms.to_le_bytes());
+    }
+    if let Some(oh) = img.get_mut(coff.saturating_add(16)..coff.saturating_add(18)) {
+        oh.copy_from_slice(&opt_size.to_le_bytes());
+    }
+    let opt_off = coff.saturating_add(20);
+    if let Some(om) = img.get_mut(opt_off..opt_off.saturating_add(2)) {
+        om.copy_from_slice(&0x020B_u16.to_le_bytes());
+    }
+    let img_sz_u32 = u32::try_from(image_len).unwrap_or(0);
+    if let Some(sz_slot) = img.get_mut(opt_off.saturating_add(56)..opt_off.saturating_add(60)) {
+        sz_slot.copy_from_slice(&img_sz_u32.to_le_bytes());
+    }
+    let sec_base = opt_off.saturating_add(usize::from(opt_size));
+    for (idx, &(name, va, vs)) in sections.iter().enumerate() {
+        let off = sec_base.saturating_add(idx.saturating_mul(40));
+        if let Some(n_dst) = img.get_mut(off..off.saturating_add(8)) {
+            n_dst.copy_from_slice(&name);
+        }
+        if let Some(vs_dst) = img.get_mut(off.saturating_add(8)..off.saturating_add(12)) {
+            vs_dst.copy_from_slice(&vs.to_le_bytes());
+        }
+        if let Some(va_dst) = img.get_mut(off.saturating_add(12)..off.saturating_add(16)) {
+            va_dst.copy_from_slice(&va.to_le_bytes());
+        }
+    }
+    if sym_off != 0 {
+        let str_base = usize::try_from(sym_off)
+            .unwrap_or(0)
+            .saturating_add(usize::try_from(num_syms).unwrap_or(0).saturating_mul(18));
+        if let Some(dst) = img.get_mut(str_base..str_base.saturating_add(strtab_bytes.len())) {
+            dst.copy_from_slice(strtab_bytes);
+        }
+    }
+    img
+}
+
+/// Verifies `PE32+` header validation, truncated `.llvm_st` and `COFF` string-table `/<offset>`
+/// `.llvm_stackmaps` discovery, and trailing zero-padding termination in `StackMapSectionParser`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any valid or malformed `PE32+` or zero-pad assertion fails.
+#[test]
+fn pe32_plus_stackmap_locator_and_trailing_zero_padding_all_branches() -> OlangResult<()> {
+    // Trailing zero-padding succeeds; `0` version followed by non-zero byte fails!
+    let mut padded = build_valid_statepoint_section(StackMapArch::X86_64Win64, 0x1000, 0x20, 48);
+    padded.extend_from_slice(&[0_u8; 24]);
+    let parsed_pad =
+        StackMapSectionParser::parse_section_bytes(&padded, StackMapArch::X86_64Win64)?;
+    let mut corrupted_pad =
+        build_valid_statepoint_section(StackMapArch::X86_64Win64, 0x1000, 0x20, 48);
+    corrupted_pad.extend_from_slice(&[0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    check(
+        parsed_pad.function_count == 1
+            && StackMapSectionParser::parse_section_bytes(
+                &corrupted_pad,
+                StackMapArch::X86_64Win64,
+            )
+            .is_err(),
+        "PE trailing zero-padding stops cleanly while non-zero garbage after version=0 errors",
+    )?;
+
+    // Valid PE32+ images: None, truncated `.llvm_st`, and COFF string-table `/4` -> `.llvm_stackmaps` + `/20` -> `.llvm_st`!
+    let none_img = build_synthetic_pe32_plus_image(
+        &[
+            (*b".text\0\0\0", 0x200, 0x40),
+            (*b"/4\0\0\0\0\0\0", 0x240, 0x20),
+        ],
+        None,
+        1024,
+    );
+    let trunc_img = build_synthetic_pe32_plus_image(&[(*b".llvm_st", 0x200, 0x80)], None, 1024);
+    let mut strtab = Vec::new();
+    let payload = b".llvm_stackmaps\0.llvm_st\0.rdata\0";
+    let total_strtab = u32::try_from(4_usize.saturating_add(payload.len())).unwrap_or(0);
+    strtab.extend_from_slice(&total_strtab.to_le_bytes());
+    strtab.extend_from_slice(payload);
+    let coff_long_img = build_synthetic_pe32_plus_image(
+        &[
+            (*b".text\0\0\0", 0x1E0, 0x10),
+            (*b"/29\0\0\0\0\0", 0x200, 0x10),
+            (*b"/4\0\0\0\0\0\0", 0x240, 0x60),
+        ],
+        Some((0x300, 1, &strtab)),
+        1024,
+    );
+    let coff_short_img = build_synthetic_pe32_plus_image(
+        &[(*b"/20\0\0\0\0\0", 0x260, 0x40)],
+        Some((0x300, 0, &strtab)),
+        1024,
+    );
+    check(
+        pe_mapped_size_of_image(&trunc_img)? == 1024
+            && find_pe_stackmap_section(&none_img)?.is_none()
+            && find_pe_stackmap_section(&trunc_img)? == Some((0x200, 0x80))
+            && find_pe_stackmap_section(&coff_long_img)? == Some((0x240, 0x60))
+            && find_pe_stackmap_section(&coff_short_img)? == Some((0x260, 0x40)),
+        "find_pe_stackmap_section & pe_mapped_size_of_image valid modes",
+    )?;
+
+    verify_malformed_pe32_plus_rejection_matrix(&trunc_img, &strtab)
+}
+
+/// Exercises every malformed `DOS`, `NT`, `OptionalHeader`, `SectionTable`, and `COFF` string-table
+/// error branch in [`find_pe_stackmap_section`] and [`pe_mapped_size_of_image`].
+///
+/// # Arguments
+/// * `base_img` - Baseline valid `1024`-byte `PE32+` image mutated per negative test case.
+/// * `valid_strtab` - Valid `COFF` string-table payload used to test string-offset failures.
+///
+/// # Errors
+/// Returns [`OlangError`] if any malformed `PE32+` input fails to return `Err(OlangError::PeImageParse)`.
+fn verify_malformed_pe32_plus_rejection_matrix(
+    base_img: &[u8],
+    valid_strtab: &[u8],
+) -> OlangResult<()> {
+    check(find_pe_stackmap_section(&[0_u8; 32]).is_err(), "short DOS")?;
+    let mut bad_mz = base_img.to_vec();
+    if let Some(s) = bad_mz.get_mut(0..2) {
+        s.copy_from_slice(b"NO");
+    }
+    let mut neg_lfanew = base_img.to_vec();
+    if let Some(s) = neg_lfanew.get_mut(0x3C..0x40) {
+        s.copy_from_slice(&(-4_i32).to_le_bytes());
+    }
+    let mut oob_lfanew = base_img.to_vec();
+    if let Some(s) = oob_lfanew.get_mut(0x3C..0x40) {
+        s.copy_from_slice(&2000_u32.to_le_bytes());
+    }
+    let mut bad_pe = base_img.to_vec();
+    if let Some(s) = bad_pe.get_mut(0x80..0x84) {
+        s.copy_from_slice(b"ELF\0");
+    }
+    let mut opt_oob = base_img.to_vec();
+    if let Some(s) = opt_oob.get_mut(0x94..0x96) {
+        s.copy_from_slice(&2000_u16.to_le_bytes());
+    }
+    let mut opt_zero = base_img.to_vec();
+    if let Some(s) = opt_zero.get_mut(0x94..0x96) {
+        s.copy_from_slice(&1_u16.to_le_bytes());
+    }
+    let mut opt_pe32 = base_img.to_vec();
+    if let Some(s) = opt_pe32.get_mut(0x98..0x9A) {
+        s.copy_from_slice(&0x010B_u16.to_le_bytes());
+    }
+    let mut opt_short56 = base_img.to_vec();
+    if let Some(s) = opt_short56.get_mut(0x94..0x96) {
+        s.copy_from_slice(&32_u16.to_le_bytes());
+    }
+    let mut sec_trunc = base_img.to_vec();
+    if let Some(s) = sec_trunc.get_mut(0x86..0x88) {
+        s.copy_from_slice(&99_u16.to_le_bytes());
+    }
+    let oob_va = build_synthetic_pe32_plus_image(&[(*b".llvm_st", 0x380, 0x200)], None, 1024);
+    check(
+        pe_mapped_size_of_image(&bad_mz).is_err()
+            && pe_mapped_size_of_image(&opt_short56).is_err()
+            && [
+                &bad_mz,
+                &neg_lfanew,
+                &oob_lfanew,
+                &bad_pe,
+                &opt_oob,
+                &opt_zero,
+                &opt_pe32,
+                &sec_trunc,
+                &oob_va,
+            ]
+            .into_iter()
+            .all(|bad| find_pe_stackmap_section(bad).is_err()),
+        "malformed PE32+ DOS/NT/section headers rejected",
+    )?;
+    verify_malformed_coff_strtab_names(valid_strtab)
+}
+
+/// Verifies malformed `COFF` `/<decimal_offset>` section names and truncated string tables return `Err`.
+///
+/// # Arguments
+/// * `valid_strtab` - Valid `COFF` string-table payload used to test string-offset bounds.
+///
+/// # Errors
+/// Returns [`OlangError`] if any malformed `COFF` string-table case fails to error.
+fn verify_malformed_coff_strtab_names(valid_strtab: &[u8]) -> OlangResult<()> {
+    let empty_slash = build_synthetic_pe32_plus_image(
+        &[(*b"/\0\0\0\0\0\0\0", 0x200, 0x10)],
+        Some((0x300, 0, valid_strtab)),
+        1024,
+    );
+    let non_digit_slash = build_synthetic_pe32_plus_image(
+        &[(*b"/4x\0\0\0\0\0", 0x200, 0x10)],
+        Some((0x300, 0, valid_strtab)),
+        1024,
+    );
+    let trunc_strtab_hdr = build_synthetic_pe32_plus_image(
+        &[(*b"/4\0\0\0\0\0\0", 0x200, 0x10)],
+        Some((1022, 0, &[])),
+        1024,
+    );
+    let oob_strtab_len = build_synthetic_pe32_plus_image(
+        &[(*b"/4\0\0\0\0\0\0", 0x200, 0x10)],
+        Some((0x380, 0, &500_u32.to_le_bytes())),
+        1024,
+    );
+    let small_ofs = build_synthetic_pe32_plus_image(
+        &[(*b"/2\0\0\0\0\0\0", 0x200, 0x10)],
+        Some((0x300, 0, valid_strtab)),
+        1024,
+    );
+    let large_ofs = build_synthetic_pe32_plus_image(
+        &[(*b"/999\0\0\0\0", 0x200, 0x10)],
+        Some((0x300, 0, valid_strtab)),
+        1024,
+    );
+    let unterm_strtab = [8_u32.to_le_bytes().as_slice(), b"abcd"].concat();
+    let unterm_img = build_synthetic_pe32_plus_image(
+        &[(*b"/4\0\0\0\0\0\0", 0x200, 0x10)],
+        Some((0x300, 0, &unterm_strtab)),
+        1024,
+    );
+    check(
+        [
+            &empty_slash,
+            &non_digit_slash,
+            &trunc_strtab_hdr,
+            &oob_strtab_len,
+            &small_ofs,
+            &large_ofs,
+            &unterm_img,
+        ]
+        .into_iter()
+        .all(|bad| find_pe_stackmap_section(bad).is_err()),
+        "malformed COFF string-table section names rejected",
+    )
+}
+
+/// Builds a [`SimulatedUnwindCursor`] chain exercising foreign-frame bridging, `%rsi` CSR matching,
+/// and misaligned/out-of-bounds CSR slot filtering.
+///
+/// # Arguments
+/// * `low` - Low stack buffer address.
+/// * `high` - High stack buffer address.
+///
+/// # Returns
+/// Configured [`SimulatedUnwindCursor`].
+///
+/// # Errors
+/// Returns [`OlangError`] if trait assertions on [`SimulatedUnwindCursor`] fail.
+fn build_mock_win64_unwind_cursor(low: usize, high: usize) -> OlangResult<SimulatedUnwindCursor> {
+    let call_sp = low.saturating_add(16);
+    let frame_fp = low.saturating_add(80);
+    let csr_ok = SavedCsrSlot {
+        dwarf_reg: 4,
+        slot_addr: low.saturating_add(8),
+    };
+    let f_foreign = UnwoundFrame {
+        return_pc: 0xDEAD_BEEF,
+        call_sp: low,
+        frame_fp,
+        stack_bounds: (low, high),
+        saved_csr_slots: vec![clone_val(&csr_ok)],
+    };
+    let f_ocaml = UnwoundFrame {
+        return_pc: 0x8800_0020,
+        call_sp,
+        frame_fp,
+        stack_bounds: (low, high),
+        saved_csr_slots: vec![
+            csr_ok,
+            SavedCsrSlot {
+                dwarf_reg: 5,
+                slot_addr: low.saturating_add(16),
+            },
+            SavedCsrSlot {
+                dwarf_reg: 4,
+                slot_addr: low.saturating_add(3),
+            },
+            SavedCsrSlot {
+                dwarf_reg: 4,
+                slot_addr: low.saturating_sub(8),
+            },
+            SavedCsrSlot {
+                dwarf_reg: 4,
+                slot_addr: high,
+            },
+        ],
+    };
+    let empty_cur = SimulatedUnwindCursor::default();
+    let cur = clone_val(&SimulatedUnwindCursor::new(vec![
+        clone_val(&f_foreign),
+        f_ocaml,
+    ]));
+    check(
+        empty_cur.remaining() == 0
+            && cur.remaining() == 2
+            && f_foreign == clone_val(&f_foreign)
+            && csr_ok == clone_val(&csr_ok)
+            && !format!("{empty_cur:?}{f_foreign:?}{csr_ok:?}").is_empty(),
+        "SimulatedUnwindCursor, UnwoundFrame, and SavedCsrSlot traits",
+    )?;
+    Ok(cur)
+}
+
+/// Verifies [`SimulatedUnwindCursor`], [`FrametableRegistry::walk_frames_with_cursor`], and
+/// `Win64` `%rsi`/`%rdi` spilled CSR root relocation across Cheney minor GC promotion.
+///
+/// # Errors
+/// Returns [`OlangError`] if cursor unwinding or CSR/derived root relocation fails.
+#[test]
+fn simulated_unwind_cursor_relocates_win64_rsi_rdi_csr_and_derived_roots() -> OlangResult<()> {
+    let mem = SimulatedMemoryPort::new();
+    let arena = mem.allocate_arena(16_384, 4096)?;
+    let mut caml_ds = CamlDomainState::from_minor_arena(DomainId(0), arena);
+    let mut stats = MinorGcStats::default();
+    let two = Wosize::new(2)?;
+    // SAFETY: Allocating two distinct young blocks in `caml_ds`'s minor arena.
+    let (young_sp, young_rsi) = unsafe {
+        let a = try_alloc_young(
+            &mut caml_ds,
+            two,
+            BlockTag::Structured(0),
+            RuntimeValue::from_i64_wrapping(11).raw(),
+            &mut stats,
+        )?
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "stackmap-test",
+            reason: String::from("young_sp alloc"),
+        })?;
+        let b = try_alloc_young(
+            &mut caml_ds,
+            two,
+            BlockTag::Structured(0),
+            RuntimeValue::from_i64_wrapping(22).raw(),
+            &mut stats,
+        )?
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "stackmap-test",
+            reason: String::from("young_rsi alloc"),
+        })?;
+        (a, b)
+    };
+
+    let mut reg = FrametableRegistry::new();
+    let sec = build_valid_statepoint_section(StackMapArch::X86_64Win64, 0x8800_0000, 0x20, 64);
+    let _ = reg.register_llvm_stackmap_bytes(0, &sec, StackMapArch::X86_64Win64)?;
+
+    let mut stack_buf = [0_u64; 16];
+    let low = stack_buf.as_mut_ptr().expose_provenance();
+    let high = low.saturating_add(128);
+    for (i, v) in [
+        (1_usize, young_rsi.raw()),
+        (3, young_sp.raw()),
+        (4, young_sp.raw().wrapping_add(8)),
+        (9, young_sp.raw()),
+    ] {
+        if let Some(slot) = stack_buf.get_mut(i) {
+            *slot = v;
+        }
+    }
+
+    let mut cur = build_mock_win64_unwind_cursor(low, high)?;
+    let mut slots = Vec::new();
+    let mut derived = Vec::new();
+    // SAFETY: `stack_buf` is stack-pinned across cursor walking and minor GC promotion.
+    unsafe {
+        reg.walk_frames_with_cursor(
+            &mut cur,
+            StackMapArch::X86_64Win64,
+            &mut slots,
+            &mut derived,
+        );
+    }
+    check(
+        cur.remaining() == 0
+            && slots.len() == 3
+            && derived.len() == 1
+            && cur.next_frame().is_none(),
+        "walk_frames_with_cursor bridged foreign frame and collected SP, FP, derived, and %rsi CSR slots",
+    )?;
+
+    let mut major = MajorHeap::new(SimulatedMemoryPort::new());
+    let globals = GlobalRootSet::new();
+    let mut remset = RememberedSet::new();
+    let mut bundle = MinorRootBundle {
+        frametables: &reg,
+        fiber_stacks: &[],
+        globals: &globals,
+        remembered_set: &mut remset,
+        extra_root_slots: &slots,
+    };
+    // SAFETY: Promoting `young_sp` and `young_rsi` and applying derived pointer fixups.
+    unsafe {
+        olang_rt::gc_minor::collect_minor(&mut caml_ds, &mut major, &mut bundle, &mut stats)?;
+        apply_post_promotion_fixups(&derived);
+        mem.release_arena(arena)?;
+    }
+    let promoted_rsi = stack_buf.get(1).copied().unwrap_or(0);
+    let promoted_sp = stack_buf.get(3).copied().unwrap_or(0);
+    let promoted_derived = stack_buf.get(4).copied().unwrap_or(0);
+    check(
+        promoted_rsi != young_rsi.raw()
+            && promoted_sp != young_sp.raw()
+            && promoted_derived == promoted_sp.wrapping_add(8),
+        "Cheney minor GC relocated %rsi CSR slot, SP/FP slots, and derived interior pointer",
     )
 }

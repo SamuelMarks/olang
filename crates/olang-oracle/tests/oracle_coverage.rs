@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration tests achieving 100% function, line, region, and branch coverage for `olang-oracle`.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_oracle::{
-    NormalizedExecution, OracleToolchain, TestHeaderDirectives, executions_equivalent,
-    normalize_stream, parse_test_directives, run_diff_oracle,
+    NormalizedExecution, OracleToolchain, TestHeaderDirectives, absolutize_binary_with_cwd,
+    absolutize_dir_with_cwd, build_toolchain_subprocess_env, executions_equivalent,
+    merge_toolchain_env_from, normalize_stream, parse_test_directives, run_diff_oracle,
 };
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
@@ -77,9 +79,16 @@ fn discover_optional_oracle_toolchain() -> Option<OracleToolchain> {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
-        dirs.into_iter()
-            .map(|dir| dir.join(bin_name))
-            .find(|candidate| StdFs.exists(candidate))
+        let exe_name = format!("{bin_name}.exe");
+        for dir in dirs {
+            for cand_name in [bin_name, exe_name.as_str()] {
+                let candidate = dir.join(cand_name);
+                if StdFs.exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     };
     Some(OracleToolchain {
         ocamlc_bin: find_bin("ocamlc.opt")?,
@@ -149,6 +158,47 @@ fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
     Ok(())
 }
 
+/// Covers `merge_toolchain_env_from` and `build_toolchain_subprocess_env` across OS, MSVC, and LLVM keys.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected environment merge results.
+#[test]
+fn toolchain_env_passthrough_covers_all_branches() -> OlangResult<()> {
+    let mut env_target = BTreeMap::new();
+    env_target.insert(String::from("INCLUDE"), String::from("C:\\Preset\\Include"));
+    let host_pairs = vec![
+        (String::from("SystemRoot"), String::from("C:\\Windows")),
+        (
+            String::from("include"),
+            String::from("C:\\IgnoredDuplicate"),
+        ),
+        (String::from("LIB"), String::from("C:\\MSVC\\lib\\x64")),
+        (String::from("VCToolsInstallDir"), String::from("C:\\MSVC")),
+        (
+            String::from("MLIR_SYS_230_PREFIX"),
+            String::from("C:/llvm23/Library"),
+        ),
+        (
+            String::from("UNTRUSTED_CUSTOM_VAR"),
+            String::from("drop_me"),
+        ),
+    ];
+    merge_toolchain_env_from(&mut env_target, &host_pairs);
+    let live_env = build_toolchain_subprocess_env();
+    check(
+        env_target.get("SystemRoot").map(String::as_str) == Some("C:\\Windows")
+            && env_target.get("INCLUDE").map(String::as_str) == Some("C:\\Preset\\Include")
+            && !env_target.contains_key("include")
+            && env_target.get("LIB").map(String::as_str) == Some("C:\\MSVC\\lib\\x64")
+            && env_target.get("VCToolsInstallDir").map(String::as_str) == Some("C:\\MSVC")
+            && env_target.get("MLIR_SYS_230_PREFIX").map(String::as_str)
+                == Some("C:/llvm23/Library")
+            && !env_target.contains_key("UNTRUSTED_CUSTOM_VAR")
+            && live_env.get("OCAMLRUNPARAM").map(String::as_str) == Some("b=0"),
+        "merge_toolchain_env_from forwards MSVC/LLVM/OS vars case-insensitively",
+    )
+}
+
 /// Covers `normalize_stream`, `executions_equivalent`, and `parse_test_directives`.
 ///
 /// # Errors
@@ -156,30 +206,50 @@ fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
 #[test]
 fn stream_normalizer_and_directives_cover_all_branches() -> OlangResult<()> {
     let sb = SandboxDirPath::new("/tmp/sb_xyz")?;
-    let mut crlf_in = String::from("at /tmp/sb_xyz/t.ml");
+    let mut crlf_in = String::from(r"at /tmp/sb_xyz/t.ml and \tmp\sb_xyz\t.ml");
     crlf_in.push(char::from(0x0D));
     crlf_in.push(char::from(0x0A));
-    let mut expected_norm = String::from("at <sandbox>/t.ml");
+    let mut expected_norm = String::from(r"at <sandbox>/t.ml and <sandbox>\t.ml");
     expected_norm.push(char::from(0x0A));
     check(
         normalize_stream(&crlf_in, &sb) == expected_norm,
-        "normalize CRLF & sandbox",
+        "normalize CRLF & POSIX/backslash sandbox",
     )?;
 
+    let win_sb = SandboxDirPath::new(r"C:\Users\runner\sb_xyz")?;
+    let win_stream = "fwd=C:/Users/runner/sb_xyz/t.ml back=C:\\Users\\runner\\sb_xyz\\t.ml\n";
+    check(
+        normalize_stream(win_stream, &win_sb) == "fwd=<sandbox>/t.ml back=<sandbox>\\t.ml\n",
+        "normalize Windows sandbox across forward and back slashes",
+    )?;
+    check(
+        absolutize_dir_with_cwd(Path::new("/abs/sb"), Path::new("/cwd")) == Path::new("/abs/sb")
+            && absolutize_dir_with_cwd(Path::new("rel/sb"), Path::new("/cwd"))
+                == Path::new("/cwd/rel/sb")
+            && absolutize_binary_with_cwd(Path::new("/abs/olang"), Path::new("/cwd"))
+                == Path::new("/abs/olang")
+            && absolutize_binary_with_cwd(Path::new("ocamlopt.opt"), Path::new("/cwd"))
+                == Path::new("ocamlopt.opt")
+            && absolutize_binary_with_cwd(Path::new("./target/release/olang"), Path::new("/cwd"))
+                == Path::new("/cwd/./target/release/olang"),
+        "absolutize_dir_with_cwd and absolutize_binary_with_cwd cover all branches",
+    )
+}
+
+/// Covers `executions_equivalent` and `parse_test_directives` across all policies and directive forms.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn executions_equivalent_and_directives_cover_all_branches() -> OlangResult<()> {
     let ex_ab = NormalizedExecution {
         exit_code: ProcessExitCode::new(0),
-        stdout: String::from(
-            r"a
-b",
-        ),
+        stdout: String::from("a\nb"),
         stderr: String::new(),
     };
     let ex_ba = NormalizedExecution {
         exit_code: ProcessExitCode::new(0),
-        stdout: String::from(
-            r"b
-a",
-        ),
+        stdout: String::from("b\na"),
         stderr: String::new(),
     };
     let ex_stderr = NormalizedExecution {
@@ -663,9 +733,17 @@ let () =
         &vfs,
         &rec_runner,
     )?;
+    let calls = rec_runner.calls();
     check(
-        rec_eff.stdout.trim() == "42" && rec_plain.stdout.trim() == "plain_ok",
-        "recorded calibration with and without C-STUBS",
+        rec_eff.stdout.trim() == "42"
+            && rec_plain.stdout.trim() == "plain_ok"
+            && calls
+                .get(1)
+                .is_some_and(|spec| spec.binary == Path::new("/cal/sb_eff/byte.exe"))
+            && calls
+                .get(3)
+                .is_some_and(|spec| spec.binary == Path::new("/cal/sb_eff/nat.exe")),
+        "recorded calibration with and without C-STUBS uses sandbox-explicit binary paths",
     )?;
 
     if let Some(live_tc) = discover_optional_oracle_toolchain()

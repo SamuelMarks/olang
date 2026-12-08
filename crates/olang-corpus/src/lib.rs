@@ -8,7 +8,7 @@
 //! [`AuditedSuite::stage_lit_suite`] -> [`StagedSuite`].
 
 use std::collections::BTreeMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
@@ -17,7 +17,7 @@ use olang_error::{OlangError, OlangResult};
 use olang_ports::{
     fs::FsPort,
     http::{ArchiveUrl, HttpArchivePort},
-    process::{CommandSpec, ProcessPort},
+    process::{CommandSpec, ProcessPort, merge_essential_host_env},
 };
 use olang_types::{
     modes::TimeoutMillis,
@@ -271,6 +271,60 @@ fn wrapper_corptest_filename(rel_path: &str) -> String {
     format!("run_{sanitized}.corptest")
 }
 
+/// Resolves the host `tar` / `tar.exe` executable from `PATH`, `SystemRoot\System32`, or `/usr/bin`.
+///
+/// Falls back to `"tar"` when no candidate path exists in `fs` (such as hermetic virtual filesystems).
+///
+/// # Arguments
+/// * `path_var` - Optional `PATH` environment variable value.
+/// * `system_root` - Optional Windows `SystemRoot` environment variable value.
+/// * `fs` - [`FsPort`] used to probe candidate executable paths.
+///
+/// # Returns
+/// Resolved [`PathBuf`] to `tar` or `tar.exe` (or `"tar"` fallback).
+#[must_use]
+pub fn resolve_tar_binary(
+    path_var: Option<&OsStr>,
+    system_root: Option<&OsStr>,
+    fs: &dyn FsPort,
+) -> PathBuf {
+    let mut dirs: Vec<PathBuf> =
+        path_var.map_or_else(Vec::new, |raw| std::env::split_paths(raw).collect());
+    if let Some(sys_root) = system_root {
+        dirs.push(Path::new(sys_root).join("System32"));
+    }
+    dirs.push(PathBuf::from("/usr/bin"));
+
+    for dir in dirs {
+        for name in ["tar", "tar.exe"] {
+            let candidate = dir.join(name);
+            if fs.exists(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    PathBuf::from("tar")
+}
+
+/// Derives the sibling `olang` (or `olang.exe`) compiler driver path from `olang_test_bin`.
+///
+/// # Arguments
+/// * `olang_test_bin` - Path to the `olang-test` or `olang-test.exe` executable.
+///
+/// # Returns
+/// Sibling `olang.exe` path when `olang_test_bin` carries an `.exe` suffix, otherwise `olang`.
+#[must_use]
+pub fn sibling_olang_binary(olang_test_bin: &Path) -> PathBuf {
+    let is_exe = olang_test_bin
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    if is_exe {
+        olang_test_bin.with_file_name("olang.exe")
+    } else {
+        olang_test_bin.with_file_name("olang")
+    }
+}
+
 /// Classifies upstream `LICENSE` / `UNLICENSE` file text into an allowlisted [`SpdxLicenseId`].
 ///
 /// # Arguments
@@ -440,8 +494,14 @@ impl<'a> DownloadedArchive<'a, Sha256Verified> {
         let tarball_path = suite_dir.join("archive.tar.gz");
         fs.write_bytes(&tarball_path, &self.bytes)?;
 
+        let path_var = std::env::var_os("PATH");
+        let system_root = std::env::var_os("SystemRoot");
+        let tar_bin = resolve_tar_binary(path_var.as_deref(), system_root.as_deref(), fs);
+        let mut tar_env = BTreeMap::new();
+        merge_essential_host_env(&mut tar_env);
+
         let tar_spec = CommandSpec {
-            binary: PathBuf::from("/usr/bin/tar"),
+            binary: tar_bin.clone(),
             args: vec![
                 OsString::from("-xzf"),
                 tarball_path.into_os_string(),
@@ -450,13 +510,13 @@ impl<'a> DownloadedArchive<'a, Sha256Verified> {
                 OsString::from("--strip-components=1"),
             ],
             working_dir: None,
-            env: BTreeMap::new(),
+            env: tar_env,
             timeout: TimeoutMillis::THIRTY_SECONDS,
         };
         let tar_out = runner.run_command(&tar_spec)?;
         if !tar_out.exit_code.is_success() {
             return Err(OlangError::ProcessNonZeroExit {
-                binary: PathBuf::from("/usr/bin/tar"),
+                binary: tar_bin,
                 exit_code: tar_out.exit_code.raw_code(),
                 stderr: tar_out.stderr_utf8()?,
             });
@@ -594,7 +654,7 @@ impl AuditedSuite<'_, SpdxVerified> {
             fs.write_bytes(&self.extracted_dir.join(wrapper_name), wrapper.as_bytes())?;
         }
 
-        let olang_bin = olang_test_bin.with_file_name("olang");
+        let olang_bin = sibling_olang_binary(olang_test_bin);
         let mut lit_cfg = String::new();
         let _ = writeln!(
             lit_cfg,
@@ -621,7 +681,7 @@ impl AuditedSuite<'_, SpdxVerified> {
         );
         let _ = writeln!(
             lit_cfg,
-            r#"for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR"):"#
+            r#"for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR", "SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion", "MLIR_SYS_230_PREFIX", "TABLEGEN_230_PREFIX", "LIBCLANG_PATH"):"#
         );
         let _ = writeln!(lit_cfg, "    env_val = os.environ.get(env_key)");
         let _ = writeln!(lit_cfg, "    if env_val is not None:");

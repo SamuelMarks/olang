@@ -462,21 +462,27 @@ let open_process_args_out (prog : string) (args : string array) : Stdlib.out_cha
       close p_write;
       raise exn_val
 
-(** [open_process_in cmd] runs `/bin/sh -c cmd` via [open_process_args_in]. *)
+(** [open_process_in cmd] runs `/bin/sh -c cmd` (or `cmd.exe /c cmd` on Windows) via [open_process_args_in]. *)
 let open_process_in (cmd : string) : Stdlib.in_channel =
-  open_process_args_in "/bin/sh" [| "/bin/sh"; "-c"; cmd |]
+  let sh = if Sys.win32 then "cmd.exe" else "/bin/sh" in
+  let flag = if Sys.win32 then "/c" else "-c" in
+  open_process_args_in sh [| sh; flag; cmd |]
 
-(** [open_process_out cmd] runs `/bin/sh -c cmd` via [open_process_args_out]. *)
+(** [open_process_out cmd] runs `/bin/sh -c cmd` (or `cmd.exe /c cmd` on Windows) via [open_process_args_out]. *)
 let open_process_out (cmd : string) : Stdlib.out_channel =
-  open_process_args_out "/bin/sh" [| "/bin/sh"; "-c"; cmd |]
+  let sh = if Sys.win32 then "cmd.exe" else "/bin/sh" in
+  let flag = if Sys.win32 then "/c" else "-c" in
+  open_process_args_out sh [| sh; flag; cmd |]
 
-(** [open_process cmd] opens bidirectional `(ic, oc)` pipes to `/bin/sh -c cmd`. *)
+(** [open_process cmd] opens bidirectional `(ic, oc)` pipes to `/bin/sh -c cmd` (or `cmd.exe /c cmd` on Windows). *)
 let open_process (cmd : string) : Stdlib.in_channel * Stdlib.out_channel =
+  let sh = if Sys.win32 then "cmd.exe" else "/bin/sh" in
+  let flag = if Sys.win32 then "/c" else "-c" in
   let in_r, in_w = pipe ~cloexec:true () in
   let out_r, out_w = pipe ~cloexec:true () in
   clear_close_on_exec in_w;
   clear_close_on_exec out_r;
-  match create_process "/bin/sh" [| "/bin/sh"; "-c"; cmd |] out_r in_w stderr with
+  match create_process sh [| sh; flag; cmd |] out_r in_w stderr with
   | pid ->
       close in_w;
       close out_r;

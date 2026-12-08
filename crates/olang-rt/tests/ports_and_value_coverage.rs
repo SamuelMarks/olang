@@ -856,3 +856,78 @@ fn reserve_arena_and_retired_minor_arena_pool_cover_all_branches() -> OlangResul
         )
     }
 }
+
+/// Covers [`OsMemoryPort::reset_arena_pages`] on [`HostMemoryPort`] and [`SimulatedMemoryPort`]
+/// plus `>= 1 MiB` page-reset recycling in [`olang_rt::ffi::RetiredMinorArenaPool`].
+///
+/// # Errors
+/// Returns [`OlangError`] if any page-reset or fault-injection branch fails.
+#[test]
+fn reset_arena_pages_host_simulated_and_large_pool_recycle() -> OlangResult<()> {
+    use olang_rt::ffi::{ArenaPoolCapacity, RetiredMinorArenaPool};
+
+    let host = HostMemoryPort;
+    let mapped = host.allocate_arena(16_384, 4096)?;
+    let null_reg = ArenaRegion::from_parts(ptr::null_mut(), 0, 8, ptr::null_mut(), 0, 0);
+    let zero_len_reg = ArenaRegion::from_parts(
+        ptr::without_provenance_mut(8),
+        0,
+        8,
+        ptr::without_provenance_mut(4096),
+        0,
+        0,
+    );
+    let bad_addr_reg = ArenaRegion::from_parts(
+        ptr::without_provenance_mut(8),
+        8,
+        8,
+        ptr::without_provenance_mut(1),
+        4096,
+        0,
+    );
+    // SAFETY: Writing non-zero word, resetting `mapped`, testing invalid descriptors, and releasing `mapped`.
+    unsafe {
+        mapped.word_ptr().write(0xDEAD_BEEF_CAFE_BABE);
+        host.reset_arena_pages(mapped)?;
+        ensure(
+            host.reset_arena_pages(null_reg).is_err()
+                && host.reset_arena_pages(zero_len_reg).is_err()
+                && host.reset_arena_pages(bad_addr_reg).is_err(),
+            "HostMemoryPort::reset_arena_pages error paths",
+        )?;
+        host.release_arena(mapped)?;
+    }
+
+    let sim = SimulatedMemoryPort::new();
+    let s_big = sim.reserve_arena(2 * 1024 * 1024, 4096)?;
+    let pool = RetiredMinorArenaPool::new(ArenaPoolCapacity::new(2));
+    // SAFETY: Testing simulated reset fault, normal reset, unknown reset, and large-arena pool reset.
+    unsafe {
+        s_big.word_ptr().write(0x1234_5678);
+        sim.inject_reset_failure();
+        ensure(
+            sim.reset_arena_pages(s_big).is_err() && sim.reset_count() == 0,
+            "injected SimulatedMemoryPort reset failure",
+        )?;
+        sim.reset_arena_pages(s_big)?;
+        ensure(
+            s_big.word_ptr().read() == 0 && sim.reset_count() == 1,
+            "SimulatedMemoryPort::reset_arena_pages zeroes words and increments reset_count",
+        )?;
+        let unknown = ArenaRegion::from_parts(ptr::null_mut(), 8, 8, ptr::null_mut(), 8, 777);
+        ensure(
+            sim.reset_arena_pages(unknown).is_err(),
+            "SimulatedMemoryPort::reset_arena_pages rejects unknown region",
+        )?;
+
+        pool.recycle_or_release(s_big, &sim)?;
+        ensure(
+            sim.reset_count() == 2 && pool.cached_count() == 1,
+            "RetiredMinorArenaPool resets >= 1 MiB retired minor arenas",
+        )?;
+        if let Some(reclaimed) = pool.acquire_matching(2 * 1024 * 1024, 4096) {
+            sim.release_arena(reclaimed)?;
+        }
+    }
+    Ok(())
+}

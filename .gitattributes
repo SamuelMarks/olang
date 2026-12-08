@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Enforce deterministic LF line endings across all OS checkouts so FNV-1a stdlib
+# cache digests and LLVM FileCheck byte offsets match on Linux, macOS, and Windows.
+
+* text=auto eol=lf
+*.rs text eol=lf
+*.ml text eol=lf
+*.mli text eol=lf
+*.mlir text eol=lf
+*.h text eol=lf
+*.c text eol=lf
+*.py text eol=lf
+*.toml text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.sh text eol=lf
+*.ps1 text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf

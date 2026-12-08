@@ -2325,13 +2325,31 @@ fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
     }
 }
 
+/// Win32 `kernel32.dll` dynamic library loader bindings for `#[cfg(windows)]` conformance `.dll` testing.
+#[cfg(windows)]
+mod win32_dll {
+    use core::ffi::{c_char, c_void};
+
+    unsafe extern "system" {
+        /// Loads a Windows `.dll` module by UTF-16 path.
+        pub(super) fn LoadLibraryW(lp_lib_file_name: *const u16) -> *mut c_void;
+        /// Resolves an exported symbol address from a loaded `.dll` module.
+        pub(super) fn GetProcAddress(
+            h_module: *mut c_void,
+            lp_proc_name: *const c_char,
+        ) -> *mut c_void;
+        /// Unloads a `.dll` module handle so its backing file lock on NTFS is released.
+        pub(super) fn FreeLibrary(h_lib_module: *mut c_void) -> i32;
+    }
+}
+
 /// Compiles the conformance `.c` FFI stubs (`ffi_stubs.c`, `ffi_unboxed.c`, `ffi_alloc.c`) into a temporary shared library.
 ///
 /// # Returns
-/// Path to the compiled temporary shared library.
+/// Path to the compiled temporary shared library (`.dylib` / `.so` on POSIX, `.dll` on Windows).
 ///
 /// # Errors
-/// Returns [`OlangError`] if locating the workspace root or invoking `cc` fails.
+/// Returns [`OlangError`] if locating the workspace root or invoking the host C compiler fails.
 fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
     let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let workspace_root = manifest_dir
@@ -2349,34 +2367,76 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
         std::env::consts::DLL_EXTENSION
     ));
 
-    let mut cc_cmd = std::process::Command::new("cc");
-    cc_cmd.arg("-shared").arg("-fPIC");
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
-        cc_cmd.arg("-Wl,-undefined,dynamic_lookup");
+        let mut cc_cmd = std::process::Command::new("cc");
+        cc_cmd.arg("-shared").arg("-fPIC");
+        #[cfg(target_os = "macos")]
+        {
+            cc_cmd.arg("-Wl,-undefined,dynamic_lookup");
+        }
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        {
+            cc_cmd.arg("-arch").arg("x86_64");
+        }
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            cc_cmd.arg("-arch").arg("arm64");
+        }
+        let status = cc_cmd
+            .arg("-I")
+            .arg(manifest_dir.join("include"))
+            .arg(inputs_dir.join("ffi_stubs.c"))
+            .arg(inputs_dir.join("ffi_unboxed.c"))
+            .arg(inputs_dir.join("ffi_alloc.c"))
+            .arg("-o")
+            .arg(&dylib_path)
+            .status()
+            .map_err(|e| OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: format!("cc failed: {e}"),
+            })?;
+        ensure(status.success(), "cc shared build")?;
     }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+
+    #[cfg(windows)]
     {
-        cc_cmd.arg("-arch").arg("x86_64");
-    }
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        cc_cmd.arg("-arch").arg("arm64");
-    }
-    let status = cc_cmd
-        .arg("-I")
-        .arg(manifest_dir.join("include"))
-        .arg(inputs_dir.join("ffi_stubs.c"))
-        .arg(inputs_dir.join("ffi_unboxed.c"))
-        .arg(inputs_dir.join("ffi_alloc.c"))
-        .arg("-o")
-        .arg(&dylib_path)
-        .status()
-        .map_err(|e| OlangError::RuntimeFault {
+        let cur_exe = std::env::current_exe().map_err(|e| OlangError::RuntimeFault {
             subsystem: "test",
-            reason: format!("cc failed: {e}"),
+            reason: format!("current_exe failed: {e}"),
         })?;
-    ensure(status.success(), "cc shared build")?;
+        let exe_import_lib = cur_exe.with_extension("lib");
+        let compiler = if std::process::Command::new("clang-cl.exe")
+            .arg("--version")
+            .output()
+            .is_ok()
+        {
+            "clang-cl.exe"
+        } else {
+            "cl.exe"
+        };
+        let mut fe_arg = std::ffi::OsString::from("/Fe:");
+        fe_arg.push(&dylib_path);
+        let status = std::process::Command::new(compiler)
+            .current_dir(std::env::temp_dir())
+            .arg("/nologo")
+            .arg("/LD")
+            .arg("/TC")
+            .arg("/I")
+            .arg(manifest_dir.join("include"))
+            .arg(inputs_dir.join("ffi_stubs.c"))
+            .arg(inputs_dir.join("ffi_unboxed.c"))
+            .arg(inputs_dir.join("ffi_alloc.c"))
+            .arg(&exe_import_lib)
+            .arg(fe_arg)
+            .status()
+            .map_err(|e| OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: format!("{compiler} /LD failed: {e}"),
+            })?;
+        ensure(status.success(), "MSVC /LD DLL build")?;
+    }
+
     Ok(dylib_path)
 }
 
@@ -2384,32 +2444,54 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
 /// against `<caml/*.h>` and executes them end-to-end against `olang-rt` including mid-stub GC callbacks.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `cc`, `dlopen`, `dlsym`, or any conformance C FFI stub invocation fails.
+/// Returns [`OlangError`] if compiling, loading, symbol lookup, or any conformance C FFI stub invocation fails.
 #[test]
 fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
     let dylib_path = compile_conformance_c_stubs_dylib()?;
 
-    let c_path = CString::new(dylib_path.to_string_lossy().as_bytes()).map_err(|e| {
-        OlangError::RuntimeFault {
-            subsystem: "test",
-            reason: format!("{e}"),
-        }
-    })?;
-
     // SAFETY: Loading and invoking compiled conformance C stubs against in-process `olang-rt`.
     unsafe {
         let _ = caml_domain_state_ptr();
-        let handle = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
-        let _ = std::fs::remove_file(&dylib_path);
-        ensure(!handle.is_null(), "dlopen")?;
+        #[cfg(unix)]
+        let (handle, p_affine, p_sum7, p_mix, p_alloc) = {
+            let c_path = CString::new(dylib_path.to_string_lossy().as_bytes()).map_err(|e| {
+                OlangError::RuntimeFault {
+                    subsystem: "test",
+                    reason: format!("{e}"),
+                }
+            })?;
+            let h = libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            ensure(!h.is_null(), "dlopen")?;
+            (
+                h,
+                libc::dlsym(h, c"olang_affine_noalloc".as_ptr()),
+                libc::dlsym(h, c"olang_sum7_bytecode".as_ptr()),
+                libc::dlsym(h, c"olang_mix_unboxed_bytecode".as_ptr()),
+                libc::dlsym(h, c"olang_alloc_and_callback_gc".as_ptr()),
+            )
+        };
 
-        let p_affine = libc::dlsym(handle, c"olang_affine_noalloc".as_ptr());
-        let p_sum7 = libc::dlsym(handle, c"olang_sum7_bytecode".as_ptr());
-        let p_mix = libc::dlsym(handle, c"olang_mix_unboxed_bytecode".as_ptr());
-        let p_alloc = libc::dlsym(handle, c"olang_alloc_and_callback_gc".as_ptr());
+        #[cfg(windows)]
+        let (handle, p_affine, p_sum7, p_mix, p_alloc) = {
+            let wide_path: Vec<u16> = dylib_path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(core::iter::once(0))
+                .collect();
+            let h = win32_dll::LoadLibraryW(wide_path.as_ptr());
+            ensure(!h.is_null(), "LoadLibraryW")?;
+            (
+                h,
+                win32_dll::GetProcAddress(h, c"olang_affine_noalloc".as_ptr()),
+                win32_dll::GetProcAddress(h, c"olang_sum7_bytecode".as_ptr()),
+                win32_dll::GetProcAddress(h, c"olang_mix_unboxed_bytecode".as_ptr()),
+                win32_dll::GetProcAddress(h, c"olang_alloc_and_callback_gc".as_ptr()),
+            )
+        };
+
         ensure(
             !p_affine.is_null() && !p_sum7.is_null() && !p_mix.is_null() && !p_alloc.is_null(),
-            "dlsym conformance stub symbols",
+            "conformance stub symbol lookup",
         )?;
 
         let affine_fn: unsafe extern "C" fn(isize, isize) -> isize = void_ptr_to_fn(p_affine);
@@ -2455,7 +2537,15 @@ fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
             "ffi_alloc CAMLparam2 + CAMLlocal3 mid-stub GC promotion",
         )?;
 
-        let _ = libc::dlclose(handle);
+        #[cfg(unix)]
+        {
+            let _ = libc::dlclose(handle);
+        }
+        #[cfg(windows)]
+        {
+            let _ = win32_dll::FreeLibrary(handle);
+        }
+        let _ = std::fs::remove_file(&dylib_path);
         let _ = ptr::null::<c_char>();
     }
     Ok(())
@@ -2726,4 +2816,30 @@ fn fast_immediate_compare_and_seeded_hash_coverage() -> OlangResult<()> {
             "seeded_hash and caml_hash immediate fast path + zero-budget edges",
         )
     }
+}
+
+/// Verifies that a foreign thread attaching via `caml_c_thread_register` and exiting **without**
+/// calling `caml_c_thread_unregister` detaches automatically via RAII `thread_local!` / `FlsAlloc` teardown.
+///
+/// # Errors
+/// Returns [`OlangError`] if thread spawn, registration, or automatic exit detach fails.
+#[test]
+fn foreign_thread_auto_detach_on_exit_without_unregister() -> OlangResult<()> {
+    let handle = std::thread::spawn(|| -> i32 {
+        // SAFETY: Exercising unattached `unregister -> 0`, `register -> 1`, young allocation, and exit without unregister!
+        unsafe {
+            let unattached = caml_c_thread_unregister();
+            let attached = caml_c_thread_register();
+            let blk = caml_alloc_small(2, 0);
+            i32::from(unattached == 0 && attached == 1 && blk != 0)
+        }
+    });
+    let status = handle.join().map_err(|_| OlangError::RuntimeFault {
+        subsystem: "test",
+        reason: String::from("foreign thread panicked"),
+    })?;
+    ensure(
+        status == 1,
+        "foreign thread registered and exited cleanly via TLS destructor",
+    )
 }

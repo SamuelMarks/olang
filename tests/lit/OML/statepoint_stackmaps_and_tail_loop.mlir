@@ -8,7 +8,7 @@
 // CHECK-NOT: gc-leaf-function
 
 module {
-  // CHECK-LABEL: llvm.func @self_tail_loop(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>, %arg2: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example"}
+  // CHECK-LABEL: llvm.func @self_tail_loop(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>, %arg2: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example", uwtable_kind = #llvm.uwtableKind<sync>}
   func.func @self_tail_loop(%ds: !oml.domain_state, %boxed: !oml.value, %n: !oml.value) -> !oml.value {
     // CHECK-NOT: llvm.alloca
     // CHECK-NOT: volatile

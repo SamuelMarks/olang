@@ -417,23 +417,56 @@ pub fn audit_ocaml_unit_source(path: &Path, source: &str) -> OlangResult<()> {
     Ok(())
 }
 
+/// Audits a PowerShell script (`*.ps1`) for a top-of-file documentation comment.
+///
+/// # Arguments
+/// * `path` - Path of the `.ps1` script.
+/// * `source` - UTF-8 PowerShell script source text.
+///
+/// # Errors
+/// Returns [`OlangError::DocCoverageViolation`] if no descriptive comment line appears in the first 10 lines.
+pub fn audit_powershell_source(path: &Path, source: &str) -> OlangResult<()> {
+    let has_doc = source.lines().take(10).any(|line| {
+        let trimmed = line.trim();
+        if trimmed.starts_with("<#") {
+            return true;
+        }
+        trimmed.starts_with('#')
+            && !trimmed.starts_with("#!")
+            && !trimmed.contains("SPDX-License-Identifier:")
+            && trimmed.trim_start_matches('#').trim().len() >= 3
+    });
+    if !has_doc {
+        return Err(OlangError::DocCoverageViolation {
+            file: path.to_path_buf(),
+            item_kind: "file",
+            item_name: path.display().to_string(),
+            missing_element: String::from(
+                "PowerShell script must contain a descriptive '#' or '<#' doc comment in its first 10 lines",
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Reports whether a repository-relative path is a clean-room OCaml stdlib unit (`stdlib/*.{ml,mli}`).
 ///
 /// # Arguments
-/// * `rel_str` - Repository-relative forward-slash path string.
+/// * `rel_str` - Repository-relative path string (forward-slash or backslash separated).
 ///
 /// # Returns
 /// `true` iff `rel_str` resides under `stdlib/` and ends in `.ml` or `.mli`.
 #[must_use]
 pub fn is_stdlib_ocaml_unit(rel_str: &str) -> bool {
-    rel_str.starts_with("stdlib/")
+    let norm = crate::normalize_repo_rel_path(Path::new(rel_str));
+    norm.starts_with("stdlib/")
         && matches!(
-            Path::new(rel_str).extension().and_then(|e| e.to_str()),
+            Path::new(&norm).extension().and_then(|e| e.to_str()),
             Some("ml" | "mli")
         )
 }
 
-/// Audits 100% of `.rs`, `.py`, `.irdl.mlir`, `.h`, and `stdlib/*.{ml,mli}` files in `repo_root`.
+/// Audits 100% of `.rs`, `.py`, `.ps1`, `.irdl.mlir`, `.h`, and `stdlib/*.{ml,mli}` files in `repo_root`.
 ///
 /// # Arguments
 /// * `repo_root` - Root path of the `olang` workspace.
@@ -449,26 +482,27 @@ pub fn audit_workspace_docs(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<us
     let mut checked: usize = 0;
     for full_path in files {
         let rel = full_path.strip_prefix(repo_root).unwrap_or(&full_path);
-        let rel_str = rel.to_string_lossy();
-        if rel_str.starts_with(".git/")
-            || rel_str.starts_with("target/")
-            || rel_str == "tests/lit.site.cfg.py"
-        {
+        if crate::classify_repo_rel_path(rel).is_ephemeral() {
             continue;
         }
-        if rel_str.ends_with(".rs") {
+        let rel_str = crate::normalize_repo_rel_path(rel);
+        if crate::has_ascii_ext(&rel_str, "rs") {
             let src = fs.read_to_string(&full_path)?;
             audit_rust_source(&full_path, &src)?;
             checked = checked.saturating_add(1);
-        } else if rel_str.ends_with(".py") {
+        } else if crate::has_ascii_ext(&rel_str, "py") {
             let src = fs.read_to_string(&full_path)?;
             audit_python_source(&full_path, &src)?;
+            checked = checked.saturating_add(1);
+        } else if crate::has_ascii_ext(&rel_str, "ps1") {
+            let src = fs.read_to_string(&full_path)?;
+            audit_powershell_source(&full_path, &src)?;
             checked = checked.saturating_add(1);
         } else if rel_str.ends_with(".irdl.mlir") {
             let src = fs.read_to_string(&full_path)?;
             audit_irdl_source(&full_path, &src)?;
             checked = checked.saturating_add(1);
-        } else if rel_str.ends_with(".h") {
+        } else if crate::has_ascii_ext(&rel_str, "h") {
             let src = fs.read_to_string(&full_path)?;
             audit_c_header_source(&full_path, &src)?;
             checked = checked.saturating_add(1);

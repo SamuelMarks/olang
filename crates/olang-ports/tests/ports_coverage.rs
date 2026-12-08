@@ -3,14 +3,23 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
-    fs::{FileStatMetadata, FsPort, InMemoryFs, StdFs},
+    fs::{
+        AtomicRenameRetryPolicy, FileStatMetadata, FsPort, InMemoryFs, StdFs,
+        is_transient_rename_lock_error, is_windows_executable_artifact,
+        rename_with_transient_retry, system_time_to_epoch_parts,
+    },
     http::{ArchiveUrl, CurlProcessFetcher, HttpArchivePort, StubArchiveFetcher},
-    process::{CommandOutput, CommandSpec, OSProcessRunner, ProcessPort, RecordedProcessRunner},
+    process::{
+        BaselineEnvPolicy, CommandOutput, CommandSpec, JobHandle, JobObjectApi, OSProcessRunner,
+        ProcessPort, RecordedProcessRunner, ScopedJobTree, apply_baseline_env_policy,
+        merge_essential_host_env, merge_essential_host_env_from,
+    },
 };
 use olang_types::{
     modes::{ProcessExitCode, TimeoutMillis},
@@ -47,7 +56,7 @@ fn clone_val<T: Clone>(val: &T) -> T {
     val.clone()
 }
 
-/// Tests `StdFs` across success, UTF-8 decode failure, permission error, and directory walk paths.
+/// Tests `StdFs` across success, UTF-8 decode failure, file removal, permission error, and directory walk paths.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
@@ -88,76 +97,190 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
     let bin_path = root.join("bad_utf8.bin");
     fs.write_bytes(&bin_path, &[0xFF_u8, 0xFE_u8])?;
     check(
-        fs.read_to_string(&bin_path).is_err(),
-        "invalid utf8 rejected",
-    )?;
-    check(
-        fs.read_bytes(&root.join("nope")).is_err(),
-        "read missing err",
-    )?;
-    check(
-        fs.read_to_string(&root.join("nope")).is_err(),
-        "read_to_string missing",
-    )?;
-    check(
-        fs.write_bytes(&root.join("no_parent").join("x"), b"1")
-            .is_err(),
-        "write missing parent err",
-    )?;
-    check(
-        fs.write_bytes(&root.join("nested"), b"1").is_err(),
-        "write over existing directory err",
-    )?;
-    check(
-        fs.write_bytes(Path::new("/"), b"1").is_err(),
-        "write over root err",
-    )?;
-    check(
-        fs.create_dir_all(&txt_path.join("under_file")).is_err(),
-        "create_dir_all under file err",
+        fs.read_to_string(&bin_path).is_err()
+            && fs.read_bytes(&root.join("nope")).is_err()
+            && fs.read_to_string(&root.join("nope")).is_err()
+            && fs
+                .write_bytes(&root.join("no_parent").join("x"), b"1")
+                .is_err()
+            && fs.write_bytes(&root.join("nested"), b"1").is_err()
+            && fs.create_dir_all(&txt_path.join("under_file")).is_err(),
+        "StdFs read/write/mkdir error branches",
     )?;
 
-    check(!fs.is_executable(&txt_path), "initially not executable")?;
     check(
-        !fs.is_executable(&root.join("nope")),
-        "missing not executable",
+        !fs.is_executable(&txt_path) && !fs.is_executable(&root.join("nope")),
+        "initially not executable",
     )?;
     fs.set_executable(&txt_path)?;
-    check(fs.is_executable(&txt_path), "executable after chmod")?;
+    #[cfg(unix)]
+    check(fs.is_executable(&txt_path), "executable after Unix chmod")?;
+    #[cfg(windows)]
+    {
+        let exe_path = root.join("sample.exe");
+        fs.write_bytes(&exe_path, b"MZ\x90\x00")?;
+        fs.set_executable(&exe_path)?;
+        check(fs.is_executable(&exe_path), "Windows PE executable")?;
+    }
     check(
         fs.set_executable(&root.join("nope")).is_err(),
         "chmod missing err",
     )?;
-    check(
-        fs.set_executable(Path::new("/etc/hosts")).is_err(),
-        "chmod /etc/hosts permission err",
-    )?;
 
     let listed = fs.list_files_recursive(&root)?;
-    check(listed.len() == 2, "recursive file list count")?;
     check(
-        fs.list_files_recursive(&root.join("nope")).is_err(),
-        "list missing root err",
+        listed.len() >= 2 && fs.list_files_recursive(&root.join("nope")).is_err(),
+        "recursive file list count and missing root err",
     )?;
-
-    let locked_dir = root.join("locked");
-    fs.create_dir_all(&locked_dir)?;
-    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))
-        .map_err(|err| OlangError::io(&locked_dir, err))?;
-    let locked_walk_res = fs.list_files_recursive(&root);
-    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755))
-        .map_err(|err| OlangError::io(&locked_dir, err))?;
-    check(locked_walk_res.is_err(), "unreadable child dir err")?;
+    fs.remove_file(&bin_path)?;
+    check(
+        !fs.exists(&bin_path) && fs.remove_file(&bin_path).is_err(),
+        "StdFs::remove_file ok and missing err",
+    )?;
+    exercise_unix_fs_permission_errors(fs, &root)?;
 
     fs.remove_dir_all(&root)?;
     check(
         fs.remove_dir_all(&root).is_err(),
         "remove already deleted dir err",
+    )
+}
+
+/// Exercises Unix-specific chmod/`0o000` unreadable child-directory error paths on `StdFs`.
+///
+/// # Arguments
+/// * `fs` - [`StdFs`] adapter under test.
+/// * `root` - Temporary test directory.
+///
+/// # Errors
+/// Returns an [`OlangError`] if expected permission errors are not observed.
+#[cfg(unix)]
+fn exercise_unix_fs_permission_errors(fs: StdFs, root: &Path) -> OlangResult<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    check(
+        fs.write_bytes(Path::new("/"), b"1").is_err()
+            && fs.set_executable(Path::new("/etc/hosts")).is_err(),
+        "Unix root write and /etc/hosts chmod errors",
     )?;
+    let locked_dir = root.join("locked");
+    fs.create_dir_all(&locked_dir)?;
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o000))
+        .map_err(|err| OlangError::io(&locked_dir, err))?;
+    let locked_walk_res = fs.list_files_recursive(root);
+    std::fs::set_permissions(&locked_dir, std::fs::Permissions::from_mode(0o755))
+        .map_err(|err| OlangError::io(&locked_dir, err))?;
+    check(locked_walk_res.is_err(), "unreadable child dir err")
+}
+
+/// No-op counterpart on Windows where Unix `0o000` directory mode bits do not apply.
+///
+/// # Arguments
+/// * `_fs` - [`StdFs`] adapter.
+/// * `_root` - Temporary test directory.
+///
+/// # Errors
+/// Always returns `Ok(())`.
+#[cfg(windows)]
+const fn exercise_unix_fs_permission_errors(_fs: StdFs, _root: &Path) -> OlangResult<()> {
     Ok(())
 }
 
-/// Tests `InMemoryFs` across virtual files, directories, executables, and injected faults.
+/// Exercises portable timestamp conversion, Windows PE/extension executability, and Defender rename retries.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn portable_timestamps_windows_exec_and_rename_retries_cover_all_branches() -> OlangResult<()> {
+    let post = system_time_to_epoch_parts(UNIX_EPOCH + Duration::new(42, 123));
+    let pre_exact = system_time_to_epoch_parts(UNIX_EPOCH - Duration::from_secs(10));
+    let pre_subsec = system_time_to_epoch_parts(UNIX_EPOCH - Duration::new(10, 250_000_000));
+    check(
+        post == (42, 123) && pre_exact == (-10, 0) && pre_subsec == (-11, 750_000_000),
+        "system_time_to_epoch_parts post/pre epoch branches",
+    )?;
+
+    check(
+        is_windows_executable_artifact(Path::new("olang.EXE"), b"")
+            && is_windows_executable_artifact(Path::new("run.Cmd"), b"")
+            && is_windows_executable_artifact(Path::new("build.BAT"), b"")
+            && is_windows_executable_artifact(Path::new("dos.com"), b"")
+            && is_windows_executable_artifact(Path::new("no_ext"), b"MZ\x90")
+            && !is_windows_executable_artifact(Path::new("readme.txt"), b"hi")
+            && !is_windows_executable_artifact(Path::new("no_ext"), b"EL"),
+        "is_windows_executable_artifact extension and MZ branches",
+    )?;
+
+    let def_pol = AtomicRenameRetryPolicy::default();
+    let win_pol = AtomicRenameRetryPolicy {
+        max_retries: 2,
+        initial_backoff_ms: 1,
+        treat_permission_denied_as_transient: true,
+    };
+    let posix_pol = AtomicRenameRetryPolicy {
+        treat_permission_denied_as_transient: false,
+        ..win_pol
+    };
+    check(
+        def_pol == clone_val(&def_pol)
+            && win_pol != posix_pol
+            && !format!("{win_pol:?}").is_empty(),
+        "AtomicRenameRetryPolicy traits",
+    )?;
+
+    let err_share = std::io::Error::from_raw_os_error(32);
+    let err_perm = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "defender");
+    let err_not_found = std::io::Error::new(std::io::ErrorKind::NotFound, "missing");
+    check(
+        is_transient_rename_lock_error(&err_share, posix_pol)
+            && is_transient_rename_lock_error(&err_perm, win_pol)
+            && !is_transient_rename_lock_error(&err_perm, posix_pol)
+            && !is_transient_rename_lock_error(&err_not_found, win_pol),
+        "is_transient_rename_lock_error branches",
+    )?;
+
+    let mut tries = 0_u32;
+    let mut sleeps = 0_u32;
+    rename_with_transient_retry(
+        Path::new("a"),
+        Path::new("b"),
+        win_pol,
+        &mut |_, _| {
+            tries = tries.saturating_add(1);
+            if tries < 3 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "busy",
+                ))
+            } else {
+                Ok(())
+            }
+        },
+        &mut |_| sleeps = sleeps.saturating_add(1),
+    )
+    .map_err(|err| OlangError::io("b", err))?;
+    check(tries == 3 && sleeps == 2, "transient retry succeeds")?;
+
+    let exhausted = rename_with_transient_retry(
+        Path::new("a"),
+        Path::new("b"),
+        win_pol,
+        &mut |_, _| Err(std::io::Error::from_raw_os_error(32)),
+        &mut |_| {},
+    );
+    let non_transient = rename_with_transient_retry(
+        Path::new("a"),
+        Path::new("b"),
+        win_pol,
+        &mut |_, _| Err(std::io::Error::new(std::io::ErrorKind::NotFound, "gone")),
+        &mut |_| {},
+    );
+    check(
+        exhausted.is_err() && non_transient.is_err(),
+        "exhausted and non-transient rename failures",
+    )
+}
+
+/// Tests `InMemoryFs` across virtual files, directories, file removal, executables, and injected faults.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
@@ -184,17 +307,11 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
     mem.write_bytes(Path::new(""), b"rootless")?;
 
     check(
-        mem.read_to_string(Path::new("/repo/sub/a.ml"))? == "let x = 1",
-        "mem read_to_string",
-    )?;
-    check(mem.exists(Path::new("/repo/sub/a.ml")), "file exists")?;
-    check(
-        mem.read_to_string(Path::new("/other/b.ml")).is_err(),
-        "mem utf8 err",
-    )?;
-    check(
-        mem.read_to_string(Path::new("/missing")).is_err(),
-        "mem missing err",
+        mem.read_to_string(Path::new("/repo/sub/a.ml"))? == "let x = 1"
+            && mem.exists(Path::new("/repo/sub/a.ml"))
+            && mem.read_to_string(Path::new("/other/b.ml")).is_err()
+            && mem.read_to_string(Path::new("/missing")).is_err(),
+        "mem read_to_string branches",
     )?;
 
     check(
@@ -202,10 +319,10 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
         "not exec yet",
     )?;
     mem.set_executable(Path::new("/repo/sub/a.ml"))?;
-    check(mem.is_executable(Path::new("/repo/sub/a.ml")), "exec set")?;
     check(
-        mem.set_executable(Path::new("/missing")).is_err(),
-        "chmod missing virtual file",
+        mem.is_executable(Path::new("/repo/sub/a.ml"))
+            && mem.set_executable(Path::new("/missing")).is_err(),
+        "exec set and missing chmod err",
     )?;
 
     let files = mem.list_files_recursive(Path::new("/repo"))?;
@@ -213,37 +330,111 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
         files == vec![PathBuf::from("/repo/sub/a.ml")],
         "mem list_files",
     )?;
+    mem.remove_file(Path::new("/other/b.ml"))?;
+    check(
+        !mem.exists(Path::new("/other/b.ml")) && mem.remove_file(Path::new("/other/b.ml")).is_err(),
+        "InMemoryFs::remove_file ok and missing err",
+    )?;
 
     mem.remove_dir_all(Path::new("/repo"))?;
     check(!mem.exists(Path::new("/repo/sub/a.ml")), "removed file")?;
 
     mem.inject_io_failure("/fault");
     check(
-        mem.write_bytes(Path::new("/fault"), b"1").is_err(),
-        "fault write",
-    )?;
-    check(mem.read_bytes(Path::new("/fault")).is_err(), "fault read")?;
-    check(
-        mem.create_dir_all(Path::new("/fault")).is_err(),
-        "fault mkdir",
-    )?;
-    check(
-        mem.remove_dir_all(Path::new("/fault")).is_err(),
-        "fault rmdir",
-    )?;
-    check(
-        mem.list_files_recursive(Path::new("/fault")).is_err(),
-        "fault list",
-    )?;
-    check(
-        mem.set_executable(Path::new("/fault")).is_err()
+        mem.write_bytes(Path::new("/fault"), b"1").is_err()
+            && mem.read_bytes(Path::new("/fault")).is_err()
+            && mem.remove_file(Path::new("/fault")).is_err()
+            && mem.create_dir_all(Path::new("/fault")).is_err()
+            && mem.remove_dir_all(Path::new("/fault")).is_err()
+            && mem.list_files_recursive(Path::new("/fault")).is_err()
+            && mem.set_executable(Path::new("/fault")).is_err()
             && mem.file_stat(Path::new("/fault")).is_err(),
-        "fault chmod and file_stat",
-    )?;
-    Ok(())
+        "InMemoryFs injected fault branches",
+    )
 }
 
-/// Tests `OSProcessRunner` and `RecordedProcessRunner` across exit 0, non-zero, timeout, and spawn error.
+/// Builds cross-platform echo, short-run, and long-sleep [`CommandSpec`] fixtures for `OSProcessRunner`.
+///
+/// # Arguments
+/// * `sandbox` - Portable temporary sandbox directory.
+/// * `env` - Subprocess environment map containing `GREETING=salut`.
+///
+/// # Returns
+/// Tuple `(spec_echo_greeting, spec_short_ok, spec_long_timeout)`.
+///
+/// # Errors
+/// Returns [`OlangError`] if timeout construction fails.
+fn build_host_test_commands(
+    sandbox: SandboxDirPath,
+    env: BTreeMap<String, String>,
+) -> OlangResult<(CommandSpec, CommandSpec, CommandSpec)> {
+    #[cfg(unix)]
+    {
+        let spec_ok = CommandSpec {
+            binary: PathBuf::from("/bin/sh"),
+            args: vec![
+                OsString::from("-c"),
+                OsString::from(r#"printf '%s' "$GREETING""#),
+            ],
+            working_dir: Some(sandbox),
+            env,
+            timeout: TimeoutMillis::new(2000)?,
+        };
+        let spec_short = CommandSpec {
+            binary: PathBuf::from("/bin/sleep"),
+            args: vec![OsString::from("0.02")],
+            working_dir: None,
+            env: BTreeMap::new(),
+            timeout: TimeoutMillis::new(2000)?,
+        };
+        let spec_timeout = CommandSpec {
+            binary: PathBuf::from("/bin/sleep"),
+            args: vec![OsString::from("5")],
+            working_dir: None,
+            env: BTreeMap::new(),
+            timeout: TimeoutMillis::new(15)?,
+        };
+        Ok((spec_ok, spec_short, spec_timeout))
+    }
+    #[cfg(windows)]
+    {
+        let mut base_env = BTreeMap::new();
+        merge_essential_host_env(&mut base_env);
+        let mut echo_env = base_env.clone();
+        echo_env.extend(env);
+        let spec_ok = CommandSpec {
+            binary: PathBuf::from("cmd.exe"),
+            args: vec![
+                OsString::from("/C"),
+                OsString::from("<nul set /p =%GREETING%"),
+            ],
+            working_dir: Some(sandbox),
+            env: echo_env,
+            timeout: TimeoutMillis::new(4000)?,
+        };
+        let spec_short = CommandSpec {
+            binary: PathBuf::from("cmd.exe"),
+            args: vec![OsString::from("/C"), OsString::from("exit 0")],
+            working_dir: None,
+            env: base_env.clone(),
+            timeout: TimeoutMillis::new(4000)?,
+        };
+        let spec_timeout = CommandSpec {
+            binary: PathBuf::from("ping.exe"),
+            args: vec![
+                OsString::from("-n"),
+                OsString::from("6"),
+                OsString::from("127.0.0.1"),
+            ],
+            working_dir: None,
+            env: base_env,
+            timeout: TimeoutMillis::new(15)?,
+        };
+        Ok((spec_ok, spec_short, spec_timeout))
+    }
+}
+
+/// Tests `OSProcessRunner` and `RecordedProcessRunner` across exit 0, timeout, and spawn error.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
@@ -257,27 +448,11 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
 
     let mut env = BTreeMap::new();
     env.insert(String::from("GREETING"), String::from("salut"));
-    let sandbox = SandboxDirPath::new("/tmp")?;
-    let spec_ok = CommandSpec {
-        binary: PathBuf::from("/bin/sh"),
-        args: vec![
-            OsString::from("-c"),
-            OsString::from(r#"printf '%s' "$GREETING""#),
-        ],
-        working_dir: Some(sandbox),
-        env,
-        timeout: TimeoutMillis::new(2000)?,
-    };
-    let spec_other = CommandSpec {
-        binary: PathBuf::from("/bin/true"),
-        args: Vec::new(),
-        working_dir: None,
-        env: BTreeMap::new(),
-        timeout: TimeoutMillis::new(2000)?,
-    };
+    let sandbox = SandboxDirPath::from_temp_dir();
+    let (spec_ok, spec_sleep_ok, spec_timeout) = build_host_test_commands(sandbox, env)?;
     check(
         spec_ok == clone_val(&spec_ok)
-            && spec_ok != spec_other
+            && spec_ok != spec_sleep_ok
             && !format!("{spec_ok:?}").is_empty(),
         "CommandSpec eq/clone/debug",
     )?;
@@ -285,31 +460,15 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
     let out_ok = runner.run_command(&spec_ok)?;
     check(
         out_ok.exit_code.is_success()
-            && out_ok.stdout_utf8()? == "salut"
+            && out_ok.stdout_utf8()?.trim() == "salut"
             && out_ok.stderr_utf8()?.is_empty(),
         "OSProcessRunner stdout/env",
     )?;
-
-    let spec_sleep_ok = CommandSpec {
-        binary: PathBuf::from("/bin/sleep"),
-        args: vec![OsString::from("0.02")],
-        working_dir: None,
-        env: BTreeMap::new(),
-        timeout: TimeoutMillis::new(2000)?,
-    };
     check(
-        runner.run_command(&spec_sleep_ok)?.exit_code.is_success(),
-        "short sleep ok",
+        runner.run_command(&spec_sleep_ok)?.exit_code.is_success()
+            && runner.run_command(&spec_timeout).is_err(),
+        "short command ok and timeout killed",
     )?;
-
-    let spec_timeout = CommandSpec {
-        binary: PathBuf::from("/bin/sleep"),
-        args: vec![OsString::from("5")],
-        working_dir: None,
-        env: BTreeMap::new(),
-        timeout: TimeoutMillis::new(15)?,
-    };
-    check(runner.run_command(&spec_timeout).is_err(), "timeout killed")?;
 
     let spec_missing = CommandSpec {
         binary: PathBuf::from("/nonexistent_olang_binary_xyz"),
@@ -339,21 +498,166 @@ fn process_runners_cover_all_branches() -> OlangResult<()> {
     )?;
 
     let recorded = RecordedProcessRunner::new();
-    check(
-        !format!("{recorded:?}").is_empty(),
-        "RecordedProcessRunner debug",
-    )?;
     recorded.push_response(Ok(out_ok.clone()));
-    let replayed = recorded.run_command(&spec_other)?;
+    let replayed = recorded.run_command(&spec_sleep_ok)?;
     check(
-        replayed == out_ok && recorded.calls().len() == 1,
-        "recorded replay",
-    )?;
+        !format!("{recorded:?}").is_empty()
+            && replayed == out_ok
+            && recorded.calls().len() == 1
+            && recorded.run_command(&spec_sleep_ok).is_err(),
+        "RecordedProcessRunner replay and exhausted queue err",
+    )
+}
+
+/// Counters tracking simulated [`JobObjectApi`] calls in `job_tree_and_baseline_env_cover_all_branches`.
+static JOB_TERMINATE_CALLS: AtomicUsize = AtomicUsize::new(0);
+/// Counter tracking simulated [`JobObjectApi::close_job`] invocations.
+static JOB_CLOSE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Simulated job creator returning `JobHandle(0)` (unavailable).
+///
+/// # Returns
+/// `JobHandle(0)`.
+const fn fake_create_null_job() -> JobHandle {
+    JobHandle(0)
+}
+
+/// Simulated job creator returning non-zero `JobHandle(77)`.
+///
+/// # Returns
+/// `JobHandle(77)`.
+const fn fake_create_ok_job() -> JobHandle {
+    JobHandle(77)
+}
+
+/// Simulated `assign_process` returning `false`.
+///
+/// # Arguments
+/// * `_job` - Target job handle.
+/// * `_proc_raw` - Target process handle.
+///
+/// # Returns
+/// `false`.
+const fn fake_assign_fail(_job: JobHandle, _proc_raw: usize) -> bool {
+    false
+}
+
+/// Simulated `assign_process` returning `true`.
+///
+/// # Arguments
+/// * `_job` - Target job handle.
+/// * `_proc_raw` - Target process handle.
+///
+/// # Returns
+/// `true`.
+const fn fake_assign_ok(_job: JobHandle, _proc_raw: usize) -> bool {
+    true
+}
+
+/// Simulated `terminate_job` incrementing [`JOB_TERMINATE_CALLS`].
+///
+/// # Arguments
+/// * `_job` - Target job handle.
+/// * `_code` - Termination code.
+fn fake_terminate_job(_job: JobHandle, _code: u32) {
+    let _ = JOB_TERMINATE_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Simulated `close_job` incrementing [`JOB_CLOSE_CALLS`].
+///
+/// # Arguments
+/// * `_job` - Target job handle.
+fn fake_close_job(_job: JobHandle) {
+    let _ = JOB_CLOSE_CALLS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Exercises `ScopedJobTree`, `JobObjectApi`, `BaselineEnvPolicy`, and `merge_essential_host_env`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
+    JOB_TERMINATE_CALLS.store(0, Ordering::SeqCst);
+    JOB_CLOSE_CALLS.store(0, Ordering::SeqCst);
+
+    let api_ok = JobObjectApi {
+        create_configured_job: fake_create_ok_job,
+        assign_process: fake_assign_ok,
+        terminate_job: fake_terminate_job,
+        close_job: fake_close_job,
+    };
+    let api_null = JobObjectApi {
+        create_configured_job: fake_create_null_job,
+        ..api_ok
+    };
+    let api_assign_fail = JobObjectApi {
+        assign_process: fake_assign_fail,
+        ..api_ok
+    };
     check(
-        recorded.run_command(&spec_other).is_err(),
-        "exhausted queue err",
+        !format!("{:?}{:?}", clone_val(&api_ok), clone_val(&JobHandle(1))).is_empty()
+            && JobHandle(1) != JobHandle(2)
+            && ScopedJobTree::attach(api_ok, 0).is_none()
+            && ScopedJobTree::attach(api_null, 99).is_none()
+            && ScopedJobTree::attach(api_assign_fail, 99).is_none()
+            && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 1,
+        "ScopedJobTree null/fail branches close leaked job",
     )?;
-    Ok(())
+
+    {
+        let Some(tree) = ScopedJobTree::attach(api_ok, 99) else {
+            return Err(OlangError::CliUsage {
+                tool: "ports_coverage",
+                message: String::from("expected Some(ScopedJobTree)"),
+            });
+        };
+        check(
+            tree.handle() == JobHandle(77) && !format!("{tree:?}").is_empty(),
+            "ScopedJobTree handle and debug",
+        )?;
+        tree.terminate_tree();
+    }
+    check(
+        JOB_TERMINATE_CALLS.load(Ordering::SeqCst) == 1
+            && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 2,
+        "ScopedJobTree terminate and Drop close",
+    )?;
+
+    let host_sample = vec![
+        (String::from("Path"), String::from("C:\\llvm23\\bin")),
+        (String::from("SystemRoot"), String::from("C:\\Windows")),
+        (String::from("UNRELATED_KEY"), String::from("ignored")),
+    ];
+    let mut env = BTreeMap::new();
+    env.insert(String::from("PATH"), String::from("/custom/bin"));
+    apply_baseline_env_policy(&mut env, BaselineEnvPolicy::default(), &host_sample);
+    check(
+        BaselineEnvPolicy::default() == BaselineEnvPolicy::StrictExactEnv
+            && clone_val(&BaselineEnvPolicy::StrictExactEnv)
+                != BaselineEnvPolicy::InheritOsEssentialVars
+            && !format!("{:?}", BaselineEnvPolicy::InheritOsEssentialVars).is_empty()
+            && env.len() == 1,
+        "StrictExactEnv leaves map untouched",
+    )?;
+    apply_baseline_env_policy(
+        &mut env,
+        BaselineEnvPolicy::InheritOsEssentialVars,
+        &host_sample,
+    );
+    merge_essential_host_env_from(
+        &mut env,
+        &[(String::from("TEMP"), String::from("C:\\Temp"))],
+    );
+    let mut live_env = BTreeMap::new();
+    merge_essential_host_env(&mut live_env);
+    check(
+        env.get("PATH").map(String::as_str) == Some("/custom/bin")
+            && !env.contains_key("Path")
+            && env.get("SystemRoot").map(String::as_str) == Some("C:\\Windows")
+            && env.get("TEMP").map(String::as_str) == Some("C:\\Temp")
+            && !env.contains_key("UNRELATED_KEY"),
+        "case-insensitive merge_essential_host_env",
+    )
 }
 
 /// Tests `ArchiveUrl`, `CurlProcessFetcher`, and `StubArchiveFetcher` across all branches.
@@ -368,16 +672,10 @@ fn http_archive_fetchers_cover_all_branches() -> OlangResult<()> {
         url_a.as_str() == "https://example.org/a.tar.gz"
             && url_a == clone_val(&url_a)
             && url_a < url_b
-            && !format!("{url_a:?}").is_empty(),
-        "ArchiveUrl valid/ord/eq",
-    )?;
-    check(
-        ArchiveUrl::parse("http://insecure.org/a").is_err(),
-        "http rejected",
-    )?;
-    check(
-        ArchiveUrl::parse("https://").is_err(),
-        "empty host rejected",
+            && !format!("{url_a:?}").is_empty()
+            && ArchiveUrl::parse("http://insecure.org/a").is_err()
+            && ArchiveUrl::parse("https://").is_err(),
+        "ArchiveUrl valid/ord/eq/invalid",
     )?;
 
     let recorded = RecordedProcessRunner::new();
@@ -399,25 +697,21 @@ fn http_archive_fetchers_cover_all_branches() -> OlangResult<()> {
         limit_ms: 50,
     }));
 
-    let curl = CurlProcessFetcher::new(&recorded, "/usr/bin/curl", TimeoutMillis::new(1000)?);
-    check(!format!("{curl:?}").is_empty(), "CurlProcessFetcher debug")?;
-    check(curl.download_bytes(&url_a)? == b"TAR_BYTES", "curl 200 ok")?;
+    let curl = CurlProcessFetcher::new(&recorded, "curl", TimeoutMillis::new(1000)?);
     check(
-        curl.download_bytes(&url_a).is_err(),
-        "curl 404 non-zero exit",
-    )?;
-    check(
-        curl.download_bytes(&url_a).is_err(),
-        "curl propagated runner err",
+        !format!("{curl:?}").is_empty()
+            && curl.download_bytes(&url_a)? == b"TAR_BYTES"
+            && curl.download_bytes(&url_a).is_err()
+            && curl.download_bytes(&url_a).is_err(),
+        "CurlProcessFetcher branches",
     )?;
 
     let stub = StubArchiveFetcher::new();
-    check(!format!("{stub:?}").is_empty(), "StubArchiveFetcher debug")?;
     stub.register_archive(url_a.clone(), vec![1_u8, 2_u8, 3_u8]);
     check(
-        stub.download_bytes(&url_a)? == vec![1_u8, 2_u8, 3_u8],
-        "stub hit",
-    )?;
-    check(stub.download_bytes(&url_b).is_err(), "stub 404 miss")?;
-    Ok(())
+        !format!("{stub:?}").is_empty()
+            && stub.download_bytes(&url_a)? == vec![1_u8, 2_u8, 3_u8]
+            && stub.download_bytes(&url_b).is_err(),
+        "StubArchiveFetcher branches",
+    )
 }

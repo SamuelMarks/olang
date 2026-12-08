@@ -19,7 +19,7 @@ use olang_mlir::builder::{
 };
 use olang_ports::fs::FsPort;
 use olang_types::{
-    compiler::{OptimizationLevel, TargetTriple, UpperIdent},
+    compiler::{LlvmCallingConv, OptimizationLevel, TargetTriple, UpperIdent},
     paths::NonEmptyText,
     provenance::Sha256Digest,
 };
@@ -290,9 +290,22 @@ impl UncurriedSymbolName {
 /// Direct-call native ABI convention used by exported `.ocmx` entrypoints.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DirectCallAbi {
-    /// Passes `%domain: !llvm.ptr` (`*mut CamlDomainState`) as argument `0` followed by `N` `i64` values.
+    /// Passes `%domain: !llvm.ptr` (`*mut CamlDomainState`) as argument `0` followed by `N` `i64` values under [`LlvmCallingConv::TailCc`].
     #[default]
     PassesDomainStateFirst,
+}
+
+impl DirectCallAbi {
+    /// Returns the MLIR `llvm`-dialect [`LlvmCallingConv`] used at `@<Unit>__<fn>` definitions and `oml.direct_call` sites.
+    ///
+    /// # Returns
+    /// [`LlvmCallingConv::TailCc`] for [`Self::PassesDomainStateFirst`].
+    #[must_use]
+    pub const fn llvm_calling_conv(self) -> LlvmCallingConv {
+        match self {
+            Self::PassesDomainStateFirst => LlvmCallingConv::TailCc,
+        }
+    }
 }
 
 /// Side-effect and algebraic-effect purity classification of an exported `.ocmx` function.

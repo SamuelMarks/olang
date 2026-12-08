@@ -34,23 +34,73 @@ use olang_syntax::{
     parser::parse_implementation,
 };
 use olang_types::{
-    compiler::{OptimizationLevel, TargetTriple, UpperIdent},
+    compiler::{
+        ArtifactNamingConvention, CCompilerFlavor, NativeLinkerFlavor, ObjectContainerFormat,
+        OptimizationLevel, PgoMode, StaticArchiverFlavor, TargetCpuPolicy, TargetTriple,
+        UpperIdent,
+    },
     modes::TimeoutMillis,
     paths::NonEmptyText,
     span::LineNumber,
 };
 
 use crate::{
-    cli::CompanionLibrary,
+    cli::{CompanionLibrary, LinkerOverride},
     dep_graph::{
         STDLIB_BUILD_ORDER, extract_free_module_refs_ml, extract_free_module_refs_mli,
         unit_name_from_path,
     },
+    msvc_toolchain::{MsvcDiscoveryRequest, resolve_msvc_toolchain},
     startup::{
         LinkedUnitSpec, append_unit_export_wrappers_in_memory, collect_nested_slot_paths,
         stackmap_symbol_for_triple,
     },
 };
+
+/// Environment variable names forwarded to native C compiler, archiver, and linker subprocesses.
+pub const HOST_TOOLCHAIN_ENV_KEYS: [&str; 26] = [
+    "PATH",
+    "PATHEXT",
+    "SystemRoot",
+    "WINDIR",
+    "SystemDrive",
+    "COMSPEC",
+    "TEMP",
+    "TMP",
+    "TMPDIR",
+    "HOME",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "SDKROOT",
+    "DEVELOPER_DIR",
+    "INCLUDE",
+    "LIB",
+    "LIBPATH",
+    "VCINSTALLDIR",
+    "VCToolsInstallDir",
+    "WindowsSdkDir",
+    "WindowsSDKVersion",
+    "UniversalCRTSdkDir",
+    "UCRTVersion",
+    "MLIR_SYS_230_PREFIX",
+    "ProgramFiles(x86)",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Builds a subprocess environment map forwarding essential POSIX, Windows OS, and MSVC/LLVM toolchain keys.
+///
+/// # Returns
+/// Populated environment map for `cc`/`cl`/`clang-cl`, `ar`/`llvm-lib`/`lib`, and `ld`/`lld-link`/`link` invocations.
+#[must_use]
+pub fn host_toolchain_env() -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for key in HOST_TOOLCHAIN_ENV_KEYS {
+        if let Ok(val) = std::env::var(key) {
+            env.insert(String::from(key), val);
+        }
+    }
+    env
+}
 
 /// Preferred Cargo build profile when probing fallback `target/{release,debug}/libolang_rt.a` paths.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,21 +130,88 @@ impl RuntimeBuildProfile {
     }
 }
 
-/// Resolved filesystem paths to `stdlib/`, `<caml/*.h>`, `libolang_rt.a`, cache dir, `cc`, and `ar`.
+/// Resolved filesystem paths to `stdlib/`, `<caml/*.h>`, `libolang_rt.a`/`olang_rt.lib`, cache dir, and native tools.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DriverToolchainPaths {
     /// Directory containing clean-room `stdlib/*.{mli,ml}` sources.
     pub stdlib_src_dir: PathBuf,
     /// Directory containing clean-room `<caml/*.h>` C FFI headers (`crates/olang-rt/include`).
     pub rt_include_dir: PathBuf,
-    /// Path to static runtime archive `libolang_rt.a` (never `libasmrun.a`).
+    /// Path to static runtime archive (`libolang_rt.a` on POSIX, `olang_rt.lib` on Windows MSVC).
     pub libolang_rt_path: PathBuf,
-    /// Persistent cache directory storing precompiled `stdlib` `.ocmi`, `.o`, and `libolang_stdlib.a`.
+    /// Persistent cache directory storing precompiled `stdlib` `.ocmi`, `.o`/`.obj`, and static archives.
     pub cache_root_dir: PathBuf,
-    /// System C compiler / linker driver (`cc`).
+    /// Legacy/POSIX system C compiler / linker driver path (`cc`, `cl.exe`, or `clang-cl.exe`).
     pub cc_bin: PathBuf,
-    /// Static archive indexer (`ar`).
+    /// Legacy/POSIX static archive indexer path (`ar`, `llvm-lib.exe`, or `lib.exe`).
     pub ar_bin: PathBuf,
+    /// Strongly typed C compiler flavor and executable path.
+    pub c_compiler: (CCompilerFlavor, PathBuf),
+    /// Strongly typed static archiver flavor and executable path.
+    pub archiver: (StaticArchiverFlavor, PathBuf),
+    /// Strongly typed native executable linker flavor and executable path.
+    pub linker: (NativeLinkerFlavor, PathBuf),
+    /// Ordered MSVC + Windows SDK `/LIBPATH:` library directories on COFF/PE targets.
+    pub msvc_lib_dirs: Vec<PathBuf>,
+    /// Ordered MSVC + Windows SDK `/I` header directories on COFF/PE targets.
+    pub msvc_include_dirs: Vec<PathBuf>,
+    /// Optional `clang_rt.profile-<arch>.lib` path linked under `-fprofile-generate` on COFF/PE.
+    pub msvc_profile_rt_lib: Option<PathBuf>,
+}
+
+/// Appends candidate runtime static archive paths under `exe_hint` and `repo_root` for `rt_filename`.
+///
+/// # Arguments
+/// * `out` - Candidate path accumulator.
+/// * `exe_hint` - Optional running `olang` executable path.
+/// * `repo_root` - Resolved repository or SDK root directory.
+/// * `profile` - [`RuntimeBuildProfile`] ordering `debug` vs `release`.
+/// * `rt_filename` - `"olang_rt.lib"` or `"libolang_rt.a"`.
+fn push_runtime_lib_candidates(
+    out: &mut Vec<PathBuf>,
+    exe_hint: Option<&Path>,
+    repo_root: &Path,
+    profile: RuntimeBuildProfile,
+    rt_filename: &str,
+) {
+    if let Some(exe_dir) = exe_hint.and_then(Path::parent) {
+        out.push(exe_dir.join(rt_filename));
+        out.extend(exe_dir.parent().into_iter().flat_map(|parent_dir| {
+            [
+                parent_dir.join(rt_filename),
+                parent_dir.join("lib").join(rt_filename),
+            ]
+        }));
+    }
+    out.push(repo_root.join("lib").join(rt_filename));
+    let debug_rt = repo_root.join("target").join("debug").join(rt_filename);
+    let release_rt = repo_root.join("target").join("release").join(rt_filename);
+    match profile {
+        RuntimeBuildProfile::DebugPreferred => {
+            out.push(debug_rt);
+            out.push(release_rt);
+        }
+        RuntimeBuildProfile::ReleasePreferred => {
+            out.push(release_rt);
+            out.push(debug_rt);
+        }
+    }
+}
+
+/// Target-specific tool discovery configuration passed to [`DriverToolchainPaths::discover_for_target`].
+pub struct TargetToolchainQuery<'a> {
+    /// Optional path to the running `olang` binary (`std::env::current_exe()`).
+    pub exe_hint: Option<&'a Path>,
+    /// Debug vs release runtime library fallback preference.
+    pub profile: RuntimeBuildProfile,
+    /// Target triple (`ObjectContainerFormat::CoffPe` triggers MSVC + Windows SDK + LLVM COFF discovery).
+    pub target_triple: &'a TargetTriple,
+    /// Active LTO mode (`ThinLto` / `FullLto` require `lld-link.exe` and `llvm-lib.exe` on COFF).
+    pub lto_mode: LtoMode,
+    /// Explicit CLI `-fuse-ld=` override.
+    pub linker_override: LinkerOverride,
+    /// Host environment variable snapshot.
+    pub env: &'a BTreeMap<String, String>,
 }
 
 impl DriverToolchainPaths {
@@ -108,12 +225,12 @@ impl DriverToolchainPaths {
     /// Validated [`DriverToolchainPaths`].
     ///
     /// # Errors
-    /// Returns [`OlangError::NativeLink`] if `stdlib/` or `libolang_rt.a` cannot be located.
+    /// Returns [`OlangError::NativeLink`] if `stdlib/` or `libolang_rt.a`/`olang_rt.lib` cannot be located.
     pub fn discover(exe_hint: Option<&Path>, fs: &dyn FsPort) -> OlangResult<Self> {
         Self::discover_with_profile(exe_hint, RuntimeBuildProfile::DebugPreferred, fs)
     }
 
-    /// Relocatably discovers `stdlib/` and `libolang_rt.a` honoring `profile` fallback order.
+    /// Relocatably discovers `stdlib/` and `libolang_rt.a`/`olang_rt.lib` honoring `profile` fallback order.
     ///
     /// # Arguments
     /// * `exe_hint` - Optional path to the running `olang` binary (`std::env::current_exe()`).
@@ -124,10 +241,78 @@ impl DriverToolchainPaths {
     /// Validated [`DriverToolchainPaths`].
     ///
     /// # Errors
-    /// Returns [`OlangError::NativeLink`] if `stdlib/` or `libolang_rt.a` cannot be located.
+    /// Returns [`OlangError::NativeLink`] if `stdlib/` or runtime static archive cannot be located.
     pub fn discover_with_profile(
         exe_hint: Option<&Path>,
         profile: RuntimeBuildProfile,
+        fs: &dyn FsPort,
+    ) -> OlangResult<Self> {
+        Self::discover_base_layout(exe_hint, profile, ArtifactNamingConvention::Posix, fs)
+    }
+
+    /// Discovers `stdlib/`, runtime static library, and target-appropriate POSIX or Windows MSVC tools.
+    ///
+    /// # Arguments
+    /// * `query` - [`TargetToolchainQuery`] describing target triple, LTO mode, linker override, and env.
+    /// * `fs` - [`FsPort`] implementation.
+    /// * `runner` - [`ProcessPort`] used for `vswhere.exe` fallback on Windows MSVC targets.
+    ///
+    /// # Returns
+    /// Fully populated [`DriverToolchainPaths`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::NativeLink`] or [`OlangError::MsvcToolchainDiscovery`] on missing artifacts/tools.
+    pub fn discover_for_target(
+        query: &TargetToolchainQuery<'_>,
+        fs: &dyn FsPort,
+        runner: &dyn ProcessPort,
+    ) -> OlangResult<Self> {
+        let obj_fmt = query.target_triple.object_format();
+        let naming = ArtifactNamingConvention::for_object_format(obj_fmt);
+        let mut base = Self::discover_base_layout(query.exe_hint, query.profile, naming, fs)?;
+        if obj_fmt == ObjectContainerFormat::CoffPe {
+            let msvc = resolve_msvc_toolchain(
+                &MsvcDiscoveryRequest {
+                    target_triple: query.target_triple,
+                    exe_hint: query.exe_hint,
+                    lto_mode: query.lto_mode,
+                    linker_override: query.linker_override,
+                    env: query.env,
+                },
+                fs,
+                runner,
+            )?;
+            base.cc_bin.clone_from(&msvc.c_compiler.1);
+            base.ar_bin.clone_from(&msvc.archiver.1);
+            base.c_compiler = msvc.c_compiler;
+            base.archiver = msvc.archiver;
+            base.linker = msvc.linker;
+            base.msvc_lib_dirs = msvc.lib_dirs;
+            base.msvc_include_dirs = msvc.include_dirs;
+            base.msvc_profile_rt_lib = msvc.profile_rt_lib;
+        } else if obj_fmt == ObjectContainerFormat::MachO {
+            base.linker = (NativeLinkerFlavor::MachODirectLd, PathBuf::from("cc"));
+        }
+        Ok(base)
+    }
+
+    /// Discovers `stdlib/`, `include/caml`, and `olang_rt.lib` / `libolang_rt.a` on `fs`.
+    ///
+    /// # Arguments
+    /// * `exe_hint` - Optional running `olang` executable path.
+    /// * `profile` - [`RuntimeBuildProfile`].
+    /// * `naming` - Preferred [`ArtifactNamingConvention`].
+    /// * `fs` - [`FsPort`] implementation.
+    ///
+    /// # Returns
+    /// Baseline [`DriverToolchainPaths`] prior to MSVC toolset discovery.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::NativeLink`] if `stdlib/` or runtime static archive is missing.
+    fn discover_base_layout(
+        exe_hint: Option<&Path>,
+        profile: RuntimeBuildProfile,
+        naming: ArtifactNamingConvention,
         fs: &dyn FsPort,
     ) -> OlangResult<Self> {
         let mut candidate_roots = Vec::new();
@@ -159,39 +344,35 @@ impl DriverToolchainPaths {
                 reason: String::from("could not locate clean-room stdlib/ directory"),
             })?;
 
+        let primary_rt = naming.runtime_static_lib_filename();
+        let secondary_rt = match naming {
+            ArtifactNamingConvention::Posix => "olang_rt.lib",
+            ArtifactNamingConvention::WindowsMsvc => "libolang_rt.a",
+        };
         let mut rt_candidates = Vec::new();
-        if let Some(exe_dir) = exe_hint.and_then(Path::parent) {
-            rt_candidates.push(exe_dir.join("libolang_rt.a"));
-            rt_candidates.extend(exe_dir.parent().into_iter().flat_map(|parent_dir| {
-                [
-                    parent_dir.join("libolang_rt.a"),
-                    parent_dir.join("lib").join("libolang_rt.a"),
-                ]
-            }));
-        }
-        rt_candidates.push(repo_root.join("lib").join("libolang_rt.a"));
-        let debug_rt = repo_root.join("target").join("debug").join("libolang_rt.a");
-        let release_rt = repo_root
-            .join("target")
-            .join("release")
-            .join("libolang_rt.a");
-        match profile {
-            RuntimeBuildProfile::DebugPreferred => {
-                rt_candidates.push(debug_rt);
-                rt_candidates.push(release_rt);
-            }
-            RuntimeBuildProfile::ReleasePreferred => {
-                rt_candidates.push(release_rt);
-                rt_candidates.push(debug_rt);
-            }
-        }
+        push_runtime_lib_candidates(
+            &mut rt_candidates,
+            exe_hint,
+            &repo_root,
+            profile,
+            primary_rt,
+        );
+        push_runtime_lib_candidates(
+            &mut rt_candidates,
+            exe_hint,
+            &repo_root,
+            profile,
+            secondary_rt,
+        );
 
         let libolang_rt_path = rt_candidates
             .into_iter()
             .find(|p| fs.exists(p))
             .ok_or_else(|| OlangError::NativeLink {
                 executable: PathBuf::from("olang"),
-                reason: String::from("could not locate clean-room libolang_rt.a static library"),
+                reason: format!(
+                    "could not locate clean-room {primary_rt} (or {secondary_rt}) static library"
+                ),
             })?;
 
         let installed_inc = repo_root.join("include");
@@ -203,13 +384,21 @@ impl DriverToolchainPaths {
 
         let default_cache_base = Path::new("target");
         let cache_base = libolang_rt_path.parent().unwrap_or(default_cache_base);
+        let cc_bin = PathBuf::from("cc");
+        let ar_bin = PathBuf::from("ar");
         Ok(Self {
             stdlib_src_dir,
             rt_include_dir,
             cache_root_dir: cache_base.join("olang-stdlib-cache"),
             libolang_rt_path,
-            cc_bin: PathBuf::from("cc"),
-            ar_bin: PathBuf::from("ar"),
+            cc_bin: cc_bin.clone(),
+            ar_bin: ar_bin.clone(),
+            c_compiler: (CCompilerFlavor::PosixCc, cc_bin.clone()),
+            archiver: (StaticArchiverFlavor::PosixAr, ar_bin),
+            linker: (NativeLinkerFlavor::PosixCcDriver, cc_bin),
+            msvc_lib_dirs: Vec::new(),
+            msvc_include_dirs: Vec::new(),
+            msvc_profile_rt_lib: None,
         })
     }
 }
@@ -349,6 +538,23 @@ pub enum UnitLinkRole {
     ExecutableLeaf,
 }
 
+/// Complete per-unit codegen configuration for [`compile_ml_unit_with_config`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnitCodegenConfig {
+    /// Optimization pipeline level (`O0`..`O3`).
+    pub opt_level: OptimizationLevel,
+    /// Debug info emission mode (`Disabled`, `DwarfLineTables`, `CodeViewPdb`).
+    pub debug_info: DebugInfoMode,
+    /// Link-time optimization mode (`Disabled`, `ThinLto`, `FullLto`).
+    pub lto_mode: LtoMode,
+    /// Target CPU microarchitecture vectorization/atomics policy.
+    pub cpu_policy: TargetCpuPolicy,
+    /// Profile-guided optimization mode.
+    pub pgo_mode: PgoMode,
+    /// Unit linkage role within the driver invocation.
+    pub role: UnitLinkRole,
+}
+
 /// Compiles a single `.ml` implementation into native/`ThinLTO` `.o` bytes alongside its [`OcmxSummary`].
 ///
 /// # Arguments
@@ -410,7 +616,40 @@ pub fn compile_ml_unit_for_role(
     triple: &TargetTriple,
     ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
 ) -> OlangResult<CompiledMlUnit> {
-    let (opt_level, debug_info, lto_mode, role) = codegen_modes;
+    let cfg = UnitCodegenConfig {
+        opt_level: codegen_modes.0,
+        debug_info: codegen_modes.1,
+        lto_mode: codegen_modes.2,
+        cpu_policy: TargetCpuPolicy::GenericBaseline,
+        pgo_mode: PgoMode::Disabled,
+        role: codegen_modes.3,
+    };
+    compile_ml_unit_with_config(ml_path, source_text, sema_cfg, &cfg, triple, ports)
+}
+
+/// Compiles a single `.ml` implementation under a complete [`UnitCodegenConfig`].
+///
+/// # Arguments
+/// * `ml_path` - Source `.ml` path.
+/// * `source_text` - UTF-8 OCaml implementation text.
+/// * `sema_cfg` - [`SemaConfig`] supplying `-I` search directories and optional `.ocmi` output.
+/// * `cfg` - [`UnitCodegenConfig`] carrying optimization, debug, LTO, CPU, PGO, and role settings.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// [`CompiledMlUnit`] containing [`LinkedUnitSpec`], object/bitcode bytes, [`OcmxSummary`], and warnings.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, `.ocmx` load, lowering, verification, or codegen failure.
+pub fn compile_ml_unit_with_config(
+    ml_path: &Path,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    cfg: &UnitCodegenConfig,
+    triple: &TargetTriple,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<CompiledMlUnit> {
     let (fs, mlir_session, llvm_target) = ports;
     let typed = check_implementation(ml_path, source_text, sema_cfg, Some(fs))?;
     if sema_cfg.emit_ocmi_output.is_some() {
@@ -420,22 +659,22 @@ pub fn compile_ml_unit_for_role(
         &sema_cfg.include_dirs,
         fs,
         Some(triple),
-        CrossModuleInlineMode::from_opt_level(opt_level),
+        CrossModuleInlineMode::from_opt_level(cfg.opt_level),
     )?;
     let (raw_hloml, mut ocmx_exports) = lower_typed_module_with_ocmx(&typed, &imported)?;
-    if role == UnitLinkRole::ExecutableLeaf {
+    if cfg.role == UnitLinkRole::ExecutableLeaf {
         ocmx_exports.clear();
     }
-    let hloml_spec = if opt_level == OptimizationLevel::O0 {
+    let hloml_spec = if cfg.opt_level == OptimizationLevel::O0 {
         raw_hloml
     } else {
         optimize_hloml(&raw_hloml)
     };
-    if role == UnitLinkRole::LibraryOrIntermediate {
+    if cfg.role == UnitLinkRole::LibraryOrIntermediate {
         refresh_ocmx_exports_from_optimized_hloml(&hloml_spec, &mut ocmx_exports);
     }
     let raw_oml = convert_hloml_to_oml(&hloml_spec)?;
-    let oml_spec = if opt_level == OptimizationLevel::O0 {
+    let oml_spec = if cfg.opt_level == OptimizationLevel::O0 {
         raw_oml
     } else {
         optimize_oml(&raw_oml)
@@ -467,12 +706,14 @@ pub fn compile_ml_unit_for_role(
     );
     let req = CodegenRequest::new(
         triple.clone(),
-        opt_level,
+        cfg.opt_level,
         CodegenArtifactKind::NativeObject,
         meta,
     )
-    .with_debug_info(debug_info)
-    .with_lto_mode(lto_mode);
+    .with_debug_info(cfg.debug_info)
+    .with_lto_mode(cfg.lto_mode)
+    .with_cpu_policy(cfg.cpu_policy.clone())
+    .with_pgo_mode(cfg.pgo_mode.clone());
     let mock_fallback = VerifiedMlirText::new(String::new());
     let out = llvm_target.compile_in_memory_mlir_module(
         raw_mlir_module(&wrapped_mod),
@@ -484,7 +725,7 @@ pub fn compile_ml_unit_for_role(
     let ocmx_summary = OcmxSummary {
         unit_name: UpperIdent::new(typed.unit_name.clone())?,
         target_triple: triple.clone(),
-        opt_level,
+        opt_level: cfg.opt_level,
         exported_symbols: ocmx_exports,
         constant_closures: Vec::new(),
         inlineable_functions: Vec::new(),
@@ -1070,14 +1311,40 @@ fn compute_stdlib_tree_digest(stdlib_dir: &Path, fs: &dyn FsPort) -> u64 {
     hash
 }
 
-/// Compiles (when absent in pool) and stages `.ocmi`, `.ocmx`, and `.o` artifacts for a single `stdlib` stem.
+/// Cache profile parameters keying `stdlib` `.ocmi`/`.ocmx`/`.o`/`.obj` and static library archives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StdlibCacheProfile<'a> {
+    /// Optimization level (`O0`..`O3`).
+    pub opt_level: OptimizationLevel,
+    /// Link-time optimization mode (`Disabled`, `ThinLto`, `FullLto`).
+    pub lto_mode: LtoMode,
+    /// Target CPU microarchitecture vectorization/atomics policy.
+    pub cpu_policy: &'a TargetCpuPolicy,
+}
+
+impl StdlibCacheProfile<'_> {
+    /// Returns the deterministic LTO cache slug (`"nolto"`, `"thinlto"`, or `"fulllto"`).
+    ///
+    /// # Returns
+    /// Static LTO cache token.
+    #[must_use]
+    pub const fn lto_slug(&self) -> &'static str {
+        match self.lto_mode {
+            LtoMode::Disabled => "nolto",
+            LtoMode::ThinLto => "thinlto",
+            LtoMode::FullLto => "fulllto",
+        }
+    }
+}
+
+/// Compiles (when absent in pool) and stages `.ocmi`, `.ocmx`, and `.o`/`.obj` artifacts for a single `stdlib` stem.
 ///
 /// # Arguments
 /// * `stem` - Lowercase `stdlib` unit stem.
 /// * `dirs` - `(stdlib_src_dir, cmi_pool_dir, obj_dir, mask_cmi_dir)` paths.
-/// * `opt_level` - [`OptimizationLevel`].
+/// * `profile` - [`StdlibCacheProfile`] governing optimization, LTO bitcode emission, and CPU tuning.
 /// * `triple` - Target [`TargetTriple`].
-/// * `ports` - `(fs, mlir_backend, llvm_target)` ports.
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
 ///
 /// # Returns
 /// Pair `(obj_path, LinkedUnitSpec)`.
@@ -1087,7 +1354,7 @@ fn compute_stdlib_tree_digest(stdlib_dir: &Path, fs: &dyn FsPort) -> u64 {
 fn stage_stdlib_stem_artifacts(
     stem: &str,
     dirs: (&Path, &Path, &Path, &Path),
-    opt_level: OptimizationLevel,
+    profile: &StdlibCacheProfile<'_>,
     triple: &TargetTriple,
     ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
 ) -> OlangResult<(PathBuf, LinkedUnitSpec)> {
@@ -1119,7 +1386,8 @@ fn stage_stdlib_stem_artifacts(
         }
     }
 
-    let obj_path = obj_dir.join(format!("{stem}.o"));
+    let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
+    let obj_path = obj_dir.join(format!("{stem}.{}", naming.object_extension()));
     if !fs.exists(&obj_path) {
         let raw_ml_src = fs.read_to_string(&ml_path)?;
         let ml_src = if stem == "stdlib" {
@@ -1131,11 +1399,19 @@ fn stage_stdlib_stem_artifacts(
             include_dirs: vec![mask_cmi_dir.to_path_buf()],
             emit_ocmi_output: None,
         };
-        let compiled = compile_ml_unit_with_ocmx(
+        let unit_cfg = UnitCodegenConfig {
+            opt_level: profile.opt_level,
+            debug_info: DebugInfoMode::Disabled,
+            lto_mode: profile.lto_mode,
+            cpu_policy: profile.cpu_policy.clone(),
+            pgo_mode: PgoMode::Disabled,
+            role: UnitLinkRole::LibraryOrIntermediate,
+        };
+        let compiled = compile_ml_unit_with_config(
             &ml_path,
             &ml_src,
             &cfg,
-            (opt_level, DebugInfoMode::Disabled, LtoMode::Disabled),
+            &unit_cfg,
             triple,
             (fs, mlir_session, llvm_target),
         )?;
@@ -1151,7 +1427,7 @@ fn stage_stdlib_stem_artifacts(
     Ok((obj_path, LinkedUnitSpec::from_unit_name(&cap_name)))
 }
 
-/// Builds and caches `.ocmi` interfaces, `.o` objects, and `libolang_stdlib.a` for required `stdlib` units.
+/// Builds and caches `.ocmi` interfaces, `.o`/`.obj` objects, and static `stdlib` archive (`LtoMode::Disabled`).
 ///
 /// # Arguments
 /// * `toolchain` - Resolved [`DriverToolchainPaths`].
@@ -1165,12 +1441,50 @@ fn stage_stdlib_stem_artifacts(
 /// [`PreparedStdlib`] ready for typechecking and native linking.
 ///
 /// # Errors
-/// Returns [`OlangError`] on `stdlib` compilation or `ar` archiving failure.
+/// Returns [`OlangError`] on `stdlib` compilation or static archiving failure.
 pub fn ensure_stdlib_artifacts(
     toolchain: &DriverToolchainPaths,
     seed_refs: &BTreeSet<String>,
     companions: &[CompanionLibrary],
     opt_level: OptimizationLevel,
+    triple: &TargetTriple,
+    ports: (
+        &dyn FsPort,
+        &dyn ProcessPort,
+        &PersistentMlirSession,
+        &dyn LlvmTargetPort,
+    ),
+) -> OlangResult<PreparedStdlib> {
+    let profile = StdlibCacheProfile {
+        opt_level,
+        lto_mode: LtoMode::Disabled,
+        cpu_policy: &TargetCpuPolicy::GenericBaseline,
+    };
+    ensure_stdlib_artifacts_with_profile(toolchain, seed_refs, companions, &profile, triple, ports)
+}
+
+/// Builds and caches `stdlib` `.ocmi`/`.ocmx`/`.o`/`.obj` and `.a`/`.lib` archives for `profile`.
+///
+/// Keys cached archives by `(opt_level, lto_mode, cpu_policy, triple, tree_digest)`.
+///
+/// # Arguments
+/// * `toolchain` - Resolved [`DriverToolchainPaths`].
+/// * `seed_refs` - External module names referenced by user units.
+/// * `companions` - Requested [`CompanionLibrary`] archives.
+/// * `profile` - [`StdlibCacheProfile`] controlling optimization, LTO bitcode, and CPU tuning.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - `(fs, runner, mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// [`PreparedStdlib`] ready for typechecking and native linking.
+///
+/// # Errors
+/// Returns [`OlangError`] on `stdlib` compilation or static archiving failure.
+pub fn ensure_stdlib_artifacts_with_profile(
+    toolchain: &DriverToolchainPaths,
+    seed_refs: &BTreeSet<String>,
+    companions: &[CompanionLibrary],
+    profile: &StdlibCacheProfile<'_>,
     triple: &TargetTriple,
     ports: (
         &dyn FsPort,
@@ -1186,8 +1500,10 @@ pub fn ensure_stdlib_artifacts(
         fs,
     )?;
     let profile_dir = toolchain.cache_root_dir.join(format!(
-        "v4-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{tree_digest:016x}",
-        opt_level.as_cli_flag().trim_start_matches('-'),
+        "v5-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{}-{}-{tree_digest:016x}",
+        profile.opt_level.as_cli_flag().trim_start_matches('-'),
+        profile.lto_slug(),
+        profile.cpu_policy.cache_key_token(),
         triple.as_str()
     ));
     let cmi_pool_dir = profile_dir.join("cmi");
@@ -1202,9 +1518,10 @@ pub fn ensure_stdlib_artifacts(
             stem_mask |= 1;
         }
     }
+    let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
     let mask_cmi_dir = profile_dir.join(format!("cmi_{stem_mask:018x}"));
     let ready_stamp = mask_cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
-    let archive_tag = format!("libolang_stdlib_{stem_mask:018x}.a");
+    let archive_tag = naming.format_static_lib_filename(&format!("olang_stdlib_{stem_mask:018x}"));
     let archive_path = profile_dir.join(archive_tag);
     if fs.exists(&archive_path) && fs.exists(&ready_stamp) {
         let mut linked_units = Vec::with_capacity(required_stems.len());
@@ -1235,7 +1552,7 @@ pub fn ensure_stdlib_artifacts(
                 &obj_dir,
                 &mask_cmi_dir,
             ),
-            opt_level,
+            profile,
             triple,
             (fs, mlir_session, llvm_target),
         )?;
@@ -1244,7 +1561,12 @@ pub fn ensure_stdlib_artifacts(
     }
 
     if !obj_paths.is_empty() {
-        archive_stdlib_objects(&toolchain.ar_bin, &archive_path, &obj_paths, fs, runner)?;
+        let effective_ar = if toolchain.archiver.0 == StaticArchiverFlavor::PosixAr {
+            (StaticArchiverFlavor::PosixAr, toolchain.ar_bin.as_path())
+        } else {
+            (toolchain.archiver.0, toolchain.archiver.1.as_path())
+        };
+        archive_stdlib_objects(effective_ar, &archive_path, &obj_paths, fs, runner)?;
     }
     fs.write_bytes(&ready_stamp, b"ready\n")?;
 
@@ -1255,53 +1577,63 @@ pub fn ensure_stdlib_artifacts(
     })
 }
 
-/// Archives `obj_paths` into `archive_path` atomically via `ar rcs` on a process-unique staging file.
+/// Archives `obj_paths` into `archive_path` atomically via `ar rcs` or `llvm-lib.exe` / `lib.exe /NOLOGO /OUT:...`.
 ///
 /// # Arguments
-/// * `ar_bin` - `ar` executable path.
-/// * `archive_path` - Destination `.a` archive path.
-/// * `obj_paths` - Member `.o` object paths.
-/// * `fs` - [`FsPort`] used for atomic staging publication.
+/// * `archiver` - `(StaticArchiverFlavor, executable_path)` pair.
+/// * `archive_path` - Destination `.a` or `.lib` archive path.
+/// * `obj_paths` - Member `.o` / `.obj` object paths.
+/// * `fs` - [`FsPort`] used for atomic staging publication and cleanup.
 /// * `runner` - [`ProcessPort`].
 ///
 /// # Errors
-/// Returns [`OlangError::NativeLink`] if `ar` exits non-zero.
+/// Returns [`OlangError::NativeLink`] if the archiver exits non-zero.
 fn archive_stdlib_objects(
-    ar_bin: &Path,
+    archiver: (StaticArchiverFlavor, &Path),
     archive_path: &Path,
     obj_paths: &[PathBuf],
     fs: &dyn FsPort,
     runner: &dyn ProcessPort,
 ) -> OlangResult<()> {
+    let (ar_flavor, ar_bin) = archiver;
+    let ar_ext = match ar_flavor {
+        StaticArchiverFlavor::PosixAr => "a",
+        StaticArchiverFlavor::LlvmLib | StaticArchiverFlavor::MsvcLibExe => "lib",
+    };
     let fname = archive_path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("libolang_stdlib.a");
-    let tmp_archive = archive_path.with_file_name(format!(".{fname}.tmp.{}.a", std::process::id()));
-    let mut ar_args = vec![OsString::from("rcs"), tmp_archive.as_os_str().to_owned()];
+    let tmp_archive =
+        archive_path.with_file_name(format!(".{fname}.tmp.{}.{ar_ext}", std::process::id()));
+    let mut ar_args = match ar_flavor {
+        StaticArchiverFlavor::PosixAr => {
+            vec![OsString::from("rcs"), tmp_archive.as_os_str().to_owned()]
+        }
+        StaticArchiverFlavor::LlvmLib | StaticArchiverFlavor::MsvcLibExe => {
+            let mut out_arg = OsString::from("/OUT:");
+            out_arg.push(tmp_archive.as_os_str());
+            vec![OsString::from("/NOLOGO"), out_arg]
+        }
+    };
     for op in obj_paths {
         ar_args.push(op.as_os_str().to_owned());
     }
-    let mut env = BTreeMap::new();
-    env.extend(
-        std::env::var("PATH")
-            .ok()
-            .map(|p| (String::from("PATH"), p)),
-    );
     let spec = CommandSpec {
         binary: ar_bin.to_path_buf(),
         args: ar_args,
         working_dir: None,
-        env,
+        env: host_toolchain_env(),
         timeout: TimeoutMillis::THIRTY_SECONDS,
     };
     let out = runner.run_command(&spec)?;
     if !out.exit_code.is_success() {
-        let _ = std::fs::remove_file(&tmp_archive);
+        let _ = fs.remove_file(&tmp_archive);
         return Err(OlangError::NativeLink {
             executable: archive_path.to_path_buf(),
             reason: format!(
-                "ar failed (exit {}): {}",
+                "static archiver '{}' failed (exit {}): {}",
+                ar_bin.display(),
                 out.exit_code.raw_code(),
                 out.stderr_utf8()?
             ),
@@ -1310,7 +1642,7 @@ fn archive_stdlib_objects(
     if fs.exists(&tmp_archive) {
         let ar_bytes = fs.read_bytes(&tmp_archive)?;
         fs.write_bytes(archive_path, &ar_bytes)?;
-        let _ = std::fs::remove_file(&tmp_archive);
+        let _ = fs.remove_file(&tmp_archive);
     }
     Ok(())
 }

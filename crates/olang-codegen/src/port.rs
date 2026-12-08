@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
-pub use olang_types::compiler::GcRootLoweringMode;
+pub use olang_types::compiler::{
+    GcRootLoweringMode, ObjectContainerFormat, PgoMode, TargetArchFamily, TargetCpuPolicy,
+};
 use olang_types::{
     compiler::{OptimizationLevel, TargetTriple},
     paths::NonEmptyText,
@@ -32,16 +34,32 @@ pub enum CodegenArtifactKind {
 }
 
 impl CodegenArtifactKind {
-    /// Returns the canonical file extension (without leading dot) for this artifact kind.
+    /// Returns the canonical POSIX file extension (without leading dot) for this artifact kind.
     ///
     /// # Returns
     /// `"ll"`, `"s"`, or `"o"`.
     #[must_use]
     pub const fn file_extension(self) -> &'static str {
-        match self {
-            Self::LlvmIrText => "ll",
-            Self::TargetAssembly => "s",
-            Self::NativeObject => "o",
+        self.file_extension_for_format(ObjectContainerFormat::Elf)
+    }
+
+    /// Returns the container-specific file extension (`"obj"` / `"asm"` on `CoffPe`, `"o"` / `"s"` on `MachO`/`Elf`).
+    ///
+    /// # Arguments
+    /// * `fmt` - Target [`ObjectContainerFormat`].
+    ///
+    /// # Returns
+    /// Canonical file extension without leading dot.
+    #[must_use]
+    pub const fn file_extension_for_format(self, fmt: ObjectContainerFormat) -> &'static str {
+        match (self, fmt) {
+            (Self::LlvmIrText, _) => "ll",
+            (Self::TargetAssembly, ObjectContainerFormat::CoffPe) => "asm",
+            (Self::TargetAssembly, ObjectContainerFormat::MachO | ObjectContainerFormat::Elf) => {
+                "s"
+            }
+            (Self::NativeObject, ObjectContainerFormat::CoffPe) => "obj",
+            (Self::NativeObject, ObjectContainerFormat::MachO | ObjectContainerFormat::Elf) => "o",
         }
     }
 }
@@ -49,21 +67,42 @@ impl CodegenArtifactKind {
 /// Debug metadata emission policy for LLVM 23 IR and native object code.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DebugInfoMode {
-    /// Omit DWARF debug metadata (default).
+    /// Omit debug metadata (default).
     #[default]
     Disabled,
-    /// Attach DWARF v4 OCaml compile-unit, subprogram, and instruction line tables (`-g`).
+    /// Attach DWARF v4 OCaml compile-unit, subprogram, and instruction line tables (`-gdwarf-4`, or `-g` on ELF/Mach-O).
     DwarfLineTables,
+    /// Attach Microsoft `CodeView` `.debug$S`/`.debug$T` and `.debug$H` GHASH metadata (`-gcodeview`, or `-g` on MSVC COFF).
+    CodeViewPdb,
+}
+
+impl DebugInfoMode {
+    /// Selects the target-native [`DebugInfoMode`] for the `-g` flag on `triple`.
+    ///
+    /// # Arguments
+    /// * `triple` - Validated [`TargetTriple`].
+    ///
+    /// # Returns
+    /// [`Self::CodeViewPdb`] on [`ObjectContainerFormat::CoffPe`], or [`Self::DwarfLineTables`] on Mach-O/ELF.
+    #[must_use]
+    pub fn default_for_g_flag(triple: &TargetTriple) -> Self {
+        match triple.object_format() {
+            ObjectContainerFormat::CoffPe => Self::CodeViewPdb,
+            ObjectContainerFormat::MachO | ObjectContainerFormat::Elf => Self::DwarfLineTables,
+        }
+    }
 }
 
 /// Link-time optimization mode governing LLVM pass pipelines and bitcode vs native object emission.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LtoMode {
-    /// Standard per-unit native machine object emission (`.o`).
+    /// Standard per-unit native machine object emission (`.o` / `.obj`).
     #[default]
     Disabled,
     /// Emit summary-indexed LLVM `ThinLTO` bitcode objects (`-flto=thin`).
     ThinLto,
+    /// Emit monolithic LLVM `FullLTO` bitcode objects (`-flto` / `-flto=full`).
+    FullLto,
 }
 
 /// Dialect purity guarantee for an in-memory `MlirModule` supplied to [`LlvmTargetPort::compile_in_memory_mlir_module`].
@@ -243,9 +282,13 @@ pub struct CodegenRequest {
     pub frame_pointer: FramePointerMode,
     /// GC stack-root lowering mode (`StatepointStackmaps` vs `ShadowStackFallback`).
     pub gc_mode: GcRootLoweringMode,
-    /// Link-time optimization mode (`Disabled` or `ThinLto`).
+    /// Link-time optimization mode (`Disabled`, `ThinLto`, or `FullLto`).
     pub lto_mode: LtoMode,
-    /// Requested output artifact kind (`.ll`, `.s`, or `.o`).
+    /// Microarchitectural target CPU & SIMD/LSE feature policy.
+    pub cpu_policy: TargetCpuPolicy,
+    /// Profile-guided optimization mode (`Disabled`, `InstrumentGenerate`, or `ProfileUse`).
+    pub pgo_mode: PgoMode,
+    /// Requested output artifact kind (`.ll`, `.s`/`.asm`, or `.o`/`.obj`).
     pub artifact_kind: CodegenArtifactKind,
     /// Source unit naming and DWARF file metadata.
     pub source_unit: SourceUnitMetadata,
@@ -283,6 +326,8 @@ impl CodegenRequest {
             frame_pointer,
             gc_mode: GcRootLoweringMode::StatepointStackmaps,
             lto_mode: LtoMode::Disabled,
+            cpu_policy: TargetCpuPolicy::GenericBaseline,
+            pgo_mode: PgoMode::Disabled,
             artifact_kind,
             source_unit,
         }
@@ -346,60 +391,62 @@ impl CodegenRequest {
         self
     }
 
-    /// Returns the LLVM 23 new `PassManager` pipeline specification for `(self.gc_mode, self.lto_mode, self.opt_level)`.
+    /// Overrides the [`TargetCpuPolicy`] on this request.
+    ///
+    /// # Arguments
+    /// * `cpu_policy` - Desired [`TargetCpuPolicy`] (`GenericBaseline`, `X86_64V3Avx2Fma`, `Arm64NeonLse`, `HostNative`, or `ExplicitCpu`).
     ///
     /// # Returns
-    /// `PassBuilder` pipeline string (appending `,rewrite-statepoints-for-gc,function(dce)` under [`GcRootLoweringMode::StatepointStackmaps`]).
+    /// Updated [`CodegenRequest`].
     #[must_use]
-    pub const fn llvm_pass_pipeline(&self) -> &'static str {
-        match (self.gc_mode, self.lto_mode, self.opt_level) {
-            (
-                GcRootLoweringMode::StatepointStackmaps,
-                LtoMode::Disabled | LtoMode::ThinLto,
-                OptimizationLevel::O0,
-            ) => "default<O0>,rewrite-statepoints-for-gc,function(dce)",
-            (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O1) => {
-                "default<O1>,rewrite-statepoints-for-gc,function(dce)"
+    pub fn with_cpu_policy(mut self, cpu_policy: TargetCpuPolicy) -> Self {
+        self.cpu_policy = cpu_policy;
+        self
+    }
+
+    /// Overrides the [`PgoMode`] on this request.
+    ///
+    /// # Arguments
+    /// * `pgo_mode` - Desired [`PgoMode`].
+    ///
+    /// # Returns
+    /// Updated [`CodegenRequest`].
+    #[must_use]
+    pub fn with_pgo_mode(mut self, pgo_mode: PgoMode) -> Self {
+        self.pgo_mode = pgo_mode;
+        self
+    }
+
+    /// Returns the LLVM 23 new `PassManager` pipeline specification for `(self.pgo_mode, self.gc_mode, self.lto_mode, self.opt_level)`.
+    ///
+    /// # Returns
+    /// `PassBuilder` pipeline string.
+    #[must_use]
+    pub fn llvm_pass_pipeline(&self) -> String {
+        let pgo_prefix = match &self.pgo_mode {
+            PgoMode::Disabled => "",
+            PgoMode::InstrumentGenerate(_) => "pgo-instr-gen,instrprof,",
+            PgoMode::ProfileUse(_) => "pgo-instr-use,",
+        };
+        let core_pipe = match (self.lto_mode, self.opt_level) {
+            (LtoMode::Disabled | LtoMode::ThinLto | LtoMode::FullLto, OptimizationLevel::O0) => {
+                "default<O0>"
             }
-            (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O2) => {
-                "default<O2>,rewrite-statepoints-for-gc,function(dce)"
-            }
-            (GcRootLoweringMode::StatepointStackmaps, LtoMode::Disabled, OptimizationLevel::O3) => {
-                "default<O3>,rewrite-statepoints-for-gc,function(dce)"
-            }
-            (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O1) => {
-                "thinlto-pre-link<O1>,rewrite-statepoints-for-gc,function(dce)"
-            }
-            (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O2) => {
-                "thinlto-pre-link<O2>,rewrite-statepoints-for-gc,function(dce)"
-            }
-            (GcRootLoweringMode::StatepointStackmaps, LtoMode::ThinLto, OptimizationLevel::O3) => {
-                "thinlto-pre-link<O3>,rewrite-statepoints-for-gc,function(dce)"
-            }
-            (
-                GcRootLoweringMode::ShadowStackFallback,
-                LtoMode::Disabled | LtoMode::ThinLto,
-                OptimizationLevel::O0,
-            ) => "default<O0>",
-            (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O1) => {
-                "default<O1>"
-            }
-            (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O2) => {
-                "default<O2>"
-            }
-            (GcRootLoweringMode::ShadowStackFallback, LtoMode::Disabled, OptimizationLevel::O3) => {
-                "default<O3>"
-            }
-            (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O1) => {
-                "thinlto-pre-link<O1>"
-            }
-            (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O2) => {
-                "thinlto-pre-link<O2>"
-            }
-            (GcRootLoweringMode::ShadowStackFallback, LtoMode::ThinLto, OptimizationLevel::O3) => {
-                "thinlto-pre-link<O3>"
-            }
-        }
+            (LtoMode::Disabled, OptimizationLevel::O1) => "default<O1>",
+            (LtoMode::Disabled, OptimizationLevel::O2) => "default<O2>",
+            (LtoMode::Disabled, OptimizationLevel::O3) => "default<O3>",
+            (LtoMode::ThinLto, OptimizationLevel::O1) => "thinlto-pre-link<O1>",
+            (LtoMode::ThinLto, OptimizationLevel::O2) => "thinlto-pre-link<O2>",
+            (LtoMode::ThinLto, OptimizationLevel::O3) => "thinlto-pre-link<O3>",
+            (LtoMode::FullLto, OptimizationLevel::O1) => "lto-pre-link<O1>",
+            (LtoMode::FullLto, OptimizationLevel::O2) => "lto-pre-link<O2>",
+            (LtoMode::FullLto, OptimizationLevel::O3) => "lto-pre-link<O3>",
+        };
+        let gc_suffix = match self.gc_mode {
+            GcRootLoweringMode::StatepointStackmaps => ",rewrite-statepoints-for-gc,function(dce)",
+            GcRootLoweringMode::ShadowStackFallback => "",
+        };
+        format!("{pgo_prefix}{core_pipe}{gc_suffix}")
     }
 }
 
@@ -776,6 +823,7 @@ impl LlvmTargetPort for MockLlvmTarget {
                 let dbg_marker = match request.debug_info {
                     DebugInfoMode::Disabled => "",
                     DebugInfoMode::DwarfLineTables => "!llvm.dbg.cu = !{!0}",
+                    DebugInfoMode::CodeViewPdb => "!llvm.dbg.cu = !{!0} ; CodeViewGHash",
                 };
                 let ir_text = format!(
                     r#"; ModuleID = '{unit}'{nl}source_filename = "{src}"{nl}target triple = "{triple}"{nl}; frame-pointer={fp}{nl}; mlir-bytes={len}{nl}{dbg}{nl}"#,
@@ -828,7 +876,7 @@ impl LlvmTargetPort for MockLlvmTarget {
                 | MockCodegenFault::TargetMachineCreation
                 | MockCodegenFault::ArtifactEmission => {
                     syn.ir_text.push_str("; passes=");
-                    syn.ir_text.push_str(request.llvm_pass_pipeline());
+                    syn.ir_text.push_str(&request.llvm_pass_pipeline());
                     syn.ir_text.push(char::from(0x0A_u8));
                     Ok(())
                 }
@@ -886,7 +934,7 @@ impl LlvmTargetPort for MockLlvmTarget {
                         LtoMode::Disabled => Ok(CodegenOutput::NativeObject(
                             self.canned_object_bytes.clone(),
                         )),
-                        LtoMode::ThinLto => Ok(CodegenOutput::NativeObject(
+                        LtoMode::ThinLto | LtoMode::FullLto => Ok(CodegenOutput::NativeObject(
                             DEFAULT_MOCK_BITCODE_BYTES.to_vec(),
                         )),
                     },
@@ -921,7 +969,7 @@ impl LlvmTargetPort for MockLlvmTarget {
                 LtoMode::Disabled => Ok(CodegenOutput::NativeObject(
                     self.canned_object_bytes.clone(),
                 )),
-                LtoMode::ThinLto => Ok(CodegenOutput::NativeObject(
+                LtoMode::ThinLto | LtoMode::FullLto => Ok(CodegenOutput::NativeObject(
                     DEFAULT_MOCK_BITCODE_BYTES.to_vec(),
                 )),
             },

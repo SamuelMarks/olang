@@ -31,3 +31,9 @@
 1. `match expr with | v -> e_val | exception ex -> e_exn | effect op_pat, k_pat -> e_eff` provides first-class deep effect handling syntax elaborating directly to `Effect.Deep.match_with` (OCaml 5.3+).
 2. In each `effect op_pat, k_pat -> e_eff` arm, `op_pat` is typed against `'a Effect.t`, `k_pat` is typed against `('a, 'res) Effect.Deep.continuation`, and `e_eff` is typed against the overall `match` result type `'res`.
 3. Effects performed inside `expr` that do not match any `effect` arm in the handler return `None` from the synthesized `effc` dispatcher, automatically forwarding (reperforming) the effect to the enclosing parent fiber.
+
+## Windows TEB Fiber Stack Switching and SEH Unwind
+
+1. On 64-bit Windows (`x86_64-pc-windows-msvc`), fiber context switching MUST save and restore all eight non-volatile general-purpose registers (`rbx`, `rbp`, `rdi`, `rsi`, `r12`..`r15`), `rsp`, resumption `rip`, and all ten 128-bit non-volatile SIMD registers (`xmm6`..`xmm15`), while reserving 32 bytes of 16-byte-aligned caller shadow space and passing the first integer/pointer argument in `rcx`.
+2. On Windows ARM64 (`aarch64-pc-windows-msvc`), fiber context switching MUST save and restore `x19`..`x30`, `d8`..`d15`, `sp`, and resumption `pc`, while leaving `x18` untouched as the reserved Windows Thread Environment Block (`TEB`) register.
+3. Every fiber stack switch on Windows MUST atomically save and update the current thread's `NT_TIB` / `TEB` stack-extent fields (`StackBase` at offset `0x08`, `StackLimit` at offset `0x10`, and `DeallocationStack` at offset `0x1478`) before modifying the hardware stack pointer so `__chkstk` stack-probe helpers, Win32 system calls, and `ntdll` structured exception unwinding validate stack addresses inside the active fiber stack.

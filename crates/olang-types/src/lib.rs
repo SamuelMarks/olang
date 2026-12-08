@@ -20,5 +20,8 @@ pub mod provenance;
 pub mod span;
 
 pub use compiler::{
-    AllocPlacement, ArrayStorageKind, BoundsCheckMode, EffectFusionKind, GcLeafStatus, ScalarEqHint,
+    AllocPlacement, ArrayStorageKind, ArtifactNamingConvention, BoundsCheckMode, CCompilerFlavor,
+    EffectFusionKind, GcLeafStatus, LlvmCallingConv, MsvcCrtLinkage, NativeLinkerFlavor,
+    ObjectContainerFormat, PgoMode, ScalarEqHint, StaticArchiverFlavor, TargetAbiEnv,
+    TargetArchFamily, TargetCpuPolicy,
 };

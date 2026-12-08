@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use olang_error::{OlangError, OlangResult};
 
 /// Guaranteed non-whitespace-empty UTF-8 string.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct NonEmptyText(String);
 
 impl NonEmptyText {

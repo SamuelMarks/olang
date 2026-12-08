@@ -25,6 +25,254 @@ use super::{
     with_channels_read, with_channels_write, with_global_inner, write_block_words_unchecked,
 };
 
+/// Host operating-system family reported by OCaml `Sys.os_type`, `Sys.unix`, `Sys.win32`, and `Sys.cygwin`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum HostOsType {
+    /// POSIX / Unix-like host (`"Unix"`).
+    Unix,
+    /// Native Windows / MSVC host (`"Win32"`).
+    Win32,
+    /// Cygwin POSIX compatibility environment (`"Cygwin"`).
+    Cygwin,
+}
+
+impl HostOsType {
+    /// Returns the [`HostOsType`] of the compiled runtime binary.
+    ///
+    /// # Returns
+    /// [`Self::Win32`] on `#[cfg(windows)]` targets, or [`Self::Unix`] on POSIX targets.
+    #[must_use]
+    pub const fn current_host() -> Self {
+        #[cfg(windows)]
+        {
+            Self::Win32
+        }
+        #[cfg(not(windows))]
+        {
+            Self::Unix
+        }
+    }
+
+    /// Returns the canonical `Sys.os_type` byte string (`"Unix"`, `"Win32"`, or `"Cygwin"`).
+    ///
+    /// # Returns
+    /// Static UTF-8 byte slice for `caml_sys_get_config`.
+    #[must_use]
+    pub const fn config_os_type_bytes(self) -> &'static [u8] {
+        match self {
+            Self::Unix => b"Unix",
+            Self::Win32 => b"Win32",
+            Self::Cygwin => b"Cygwin",
+        }
+    }
+
+    /// Tests whether `self` represents [`Self::Unix`].
+    ///
+    /// # Returns
+    /// `true` for [`Self::Unix`].
+    #[must_use]
+    pub const fn is_unix(self) -> bool {
+        matches!(self, Self::Unix)
+    }
+
+    /// Tests whether `self` represents [`Self::Win32`].
+    ///
+    /// # Returns
+    /// `true` for [`Self::Win32`].
+    #[must_use]
+    pub const fn is_win32(self) -> bool {
+        matches!(self, Self::Win32)
+    }
+
+    /// Tests whether `self` represents [`Self::Cygwin`].
+    ///
+    /// # Returns
+    /// `true` for [`Self::Cygwin`].
+    #[must_use]
+    pub const fn is_cygwin(self) -> bool {
+        matches!(self, Self::Cygwin)
+    }
+
+    /// Returns the default text-mode [`ChannelTranslationMode`] for channels opened on `self`.
+    ///
+    /// # Returns
+    /// [`ChannelTranslationMode::TextCrLf`] on [`Self::Win32`], or [`ChannelTranslationMode::Binary`] on `Unix`/`Cygwin`.
+    #[must_use]
+    pub const fn default_channel_translation(self) -> ChannelTranslationMode {
+        match self {
+            Self::Win32 => ChannelTranslationMode::TextCrLf,
+            Self::Unix | Self::Cygwin => ChannelTranslationMode::Binary,
+        }
+    }
+}
+
+/// End-of-line `CRLF <-> LF` byte translation discipline on an I/O `RuntimeChannel`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ChannelTranslationMode {
+    /// Raw 8-bit passthrough (`Open_binary` on all hosts, and `Open_text` on `Unix`/`Cygwin`).
+    #[default]
+    Binary,
+    /// Windows text mode translating `\n` -> `\r\n` on output and `\r\n` -> `\n` on input.
+    TextCrLf,
+}
+
+impl ChannelTranslationMode {
+    /// Resolves the [`ChannelTranslationMode`] for `is_binary` on `os`.
+    ///
+    /// # Arguments
+    /// * `os` - Target [`HostOsType`].
+    /// * `is_binary` - `true` for binary passthrough, `false` for OS-default text mode.
+    ///
+    /// # Returns
+    /// Selected [`ChannelTranslationMode`].
+    #[must_use]
+    pub const fn from_binary_flag_on(os: HostOsType, is_binary: bool) -> Self {
+        if is_binary {
+            Self::Binary
+        } else {
+            os.default_channel_translation()
+        }
+    }
+
+    /// Appends a single logical output `byte` into `out_buf`, expanding `\n` to `\r\n` under [`Self::TextCrLf`].
+    ///
+    /// # Arguments
+    /// * `byte` - Logical output byte.
+    /// * `out_buf` - Destination raw write buffer.
+    pub fn encode_output_byte(self, byte: u8, out_buf: &mut Vec<u8>) {
+        if self == Self::TextCrLf && byte == b'\n' {
+            out_buf.extend_from_slice(b"\r\n");
+        } else {
+            out_buf.push(byte);
+        }
+    }
+
+    /// Appends `data` into `out_buf`, expanding every `\n` to `\r\n` under [`Self::TextCrLf`].
+    ///
+    /// # Arguments
+    /// * `data` - Logical output byte slice.
+    /// * `out_buf` - Destination raw write buffer.
+    pub fn encode_output_slice(self, data: &[u8], out_buf: &mut Vec<u8>) {
+        match self {
+            Self::Binary => out_buf.extend_from_slice(data),
+            Self::TextCrLf => {
+                for &b in data {
+                    self.encode_output_byte(b, out_buf);
+                }
+            }
+        }
+    }
+
+    /// Encodes a logical output byte slice into a newly allocated raw byte vector.
+    ///
+    /// # Arguments
+    /// * `data` - Logical output byte slice.
+    ///
+    /// # Returns
+    /// Encoded raw byte vector.
+    #[must_use]
+    pub fn encode_output_bytes(self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        self.encode_output_slice(data, &mut out);
+        out
+    }
+
+    /// Decodes a raw input byte slice, collapsing `\r\n` pairs to `\n` under [`Self::TextCrLf`].
+    ///
+    /// # Arguments
+    /// * `raw_bytes` - Raw bytes read from an input source.
+    ///
+    /// # Returns
+    /// Logical byte vector with `\r\n` normalized to `\n` when [`Self::TextCrLf`] is active.
+    #[must_use]
+    pub fn decode_input_bytes(self, raw_bytes: &[u8]) -> Vec<u8> {
+        match self {
+            Self::Binary => raw_bytes.to_vec(),
+            Self::TextCrLf => {
+                let mut out = Vec::with_capacity(raw_bytes.len());
+                let mut idx = 0_usize;
+                while let Some(&b) = raw_bytes.get(idx) {
+                    if b == b'\r' && raw_bytes.get(idx.saturating_add(1)) == Some(&b'\n') {
+                        out.push(b'\n');
+                        idx = idx.saturating_add(2);
+                    } else {
+                        out.push(b);
+                        idx = idx.saturating_add(1);
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Reads one logical byte from `reader`, collapsing split `\r\n` sequences under [`Self::TextCrLf`].
+    ///
+    /// # Arguments
+    /// * `reader` - Underlying byte reader.
+    /// * `stashed` - Single-byte lookahead slot preserving a non-`\n` byte inspected after `\r`.
+    ///
+    /// # Returns
+    /// `Some(byte)` on read hit, or `None` on EOF.
+    pub fn read_translated_byte<R: std::io::Read>(
+        self,
+        reader: &mut R,
+        stashed: &mut Option<u8>,
+    ) -> Option<u8> {
+        let first = if let Some(prev) = stashed.take() {
+            prev
+        } else {
+            let mut one = [0_u8; 1];
+            let got = reader.read(&mut one).unwrap_or(0);
+            if got == 0 {
+                return None;
+            }
+            let [b] = one;
+            b
+        };
+        if self == Self::TextCrLf && first == b'\r' {
+            let mut next = [0_u8; 1];
+            let got = reader.read(&mut next).unwrap_or(0);
+            if got > 0 {
+                let [nb] = next;
+                if nb == b'\n' {
+                    return Some(b'\n');
+                }
+                *stashed = Some(nb);
+            }
+        }
+        Some(first)
+    }
+
+    /// Reads up to `dst.len()` logical bytes from `reader` into `dst`.
+    ///
+    /// # Arguments
+    /// * `reader` - Underlying byte reader.
+    /// * `stashed` - Single-byte lookahead slot.
+    /// * `dst` - Destination buffer.
+    ///
+    /// # Returns
+    /// Number of logical bytes written to `dst`.
+    pub fn read_translated_into<R: std::io::Read>(
+        self,
+        reader: &mut R,
+        stashed: &mut Option<u8>,
+        dst: &mut [u8],
+    ) -> usize {
+        if self == Self::Binary && stashed.is_none() {
+            return reader.read(dst).unwrap_or(0);
+        }
+        let mut count = 0_usize;
+        while let Some(slot) = dst.get_mut(count) {
+            let Some(byte) = self.read_translated_byte(reader, stashed) else {
+                break;
+            };
+            *slot = byte;
+            count = count.saturating_add(1);
+        }
+        count
+    }
+}
+
 /// Channel direction and buffering state managed by `GlobalFfiRuntime::channels`.
 #[derive(Debug)]
 pub(crate) struct RuntimeChannel {
@@ -38,6 +286,10 @@ pub(crate) struct RuntimeChannel {
     pub(crate) is_output: ChannelKind,
     /// Whether this channel remains open.
     pub(crate) state: ChannelLifecycle,
+    /// Binary vs Windows `CRLF` text translation discipline.
+    pub(crate) translation: ChannelTranslationMode,
+    /// Lookahead byte buffered when a standalone `\r` was not followed by `\n` in [`ChannelTranslationMode::TextCrLf`].
+    pub(crate) stashed_byte: Option<u8>,
 }
 
 /// Direction tag distinguishing input and output channels without boolean flags.
@@ -191,6 +443,20 @@ unsafe extern "C" {
     static __olang_stackmaps_end: u8;
 }
 
+/// Sentinel 16-byte `0`-record `StackMap` v3 header guaranteeing `.llvm_stackmaps` exists in every
+/// linked `PE/COFF` binary (anchored via `/INCLUDE:OLANG_COFF_STACKMAP_SENTINEL` under `/OPT:REF`).
+#[cfg(windows)]
+#[used]
+#[unsafe(no_mangle)]
+#[unsafe(link_section = ".llvm_stackmaps")]
+pub static OLANG_COFF_STACKMAP_SENTINEL: [u64; 2] = [3, 0];
+
+#[cfg(windows)]
+unsafe extern "C" {
+    /// MSVC / `lld-link` pseudo-symbol located at byte offset `0` (`IMAGE_DOS_HEADER`) of the loaded PE module.
+    static __ImageBase: u8;
+}
+
 /// Registers a contiguous `[start_ptr .. end_ptr)` range of linker-concatenated LLVM `StackMap` v3
 /// tables (`@olang_rt_register_llvm_stackmap_range`).
 ///
@@ -248,6 +514,29 @@ fn register_linked_executable_stackmaps() {
             let start = &raw const __olang_stackmaps_start;
             let end = (&raw const __olang_stackmaps_end).add(16);
             olang_rt_register_llvm_stackmap_range(start, end);
+        }
+    }
+    #[cfg(windows)]
+    {
+        let base_ptr = &raw const __ImageBase;
+        // SAFETY: The first `4096`-byte page at `__ImageBase` holds the loaded PE32+ DOS/NT/section headers.
+        let hdr_page = unsafe { core::slice::from_raw_parts(base_ptr, 4096) };
+        if let Ok(img_size) = crate::frametable::pe_mapped_size_of_image(hdr_page)
+            && img_size >= 4096
+        {
+            // SAFETY: `[__ImageBase .. __ImageBase + SizeOfImage)` is the mapped virtual span of the running PE32+ image.
+            let image_bytes = unsafe { core::slice::from_raw_parts(base_ptr, img_size) };
+            if let Ok(Some((va, vsize))) = crate::frametable::find_pe_stackmap_section(image_bytes)
+                && vsize > 0
+            {
+                // SAFETY: `find_pe_stackmap_section` verified `va + vsize <= img_size`.
+                unsafe {
+                    olang_rt_register_llvm_stackmap_range(
+                        base_ptr.add(va),
+                        base_ptr.add(va.saturating_add(vsize)),
+                    );
+                }
+            }
         }
     }
 }
@@ -1270,6 +1559,32 @@ fn dispatch_float_math_prim(prim: &str, params: &[i64]) -> Option<i64> {
     }
 }
 
+#[cfg(windows)]
+unsafe extern "C" {
+    /// Updates the UCRT text/binary translation mode on standard C file descriptor `fd`.
+    fn _setmode(fd: i32, mode: i32) -> i32;
+}
+
+/// Flushes `ch_id` and updates its [`ChannelTranslationMode`] (and UCRT `_setmode` on Windows `fd 0..=2`).
+///
+/// # Arguments
+/// * `ch_id` - Target channel handle.
+/// * `is_binary` - `true` for [`ChannelTranslationMode::Binary`], `false` for host default text mode.
+fn set_channel_binary_mode(ch_id: i64, is_binary: bool) {
+    let _ = flush_channel_by_id(ch_id);
+    let mode = ChannelTranslationMode::from_binary_flag_on(HostOsType::current_host(), is_binary);
+    let _ = with_channel_mut(ch_id, |ch| {
+        ch.translation = mode;
+    });
+    #[cfg(windows)]
+    if (0..=2).contains(&ch_id) {
+        let ucrt_flag = if is_binary { 0x8000 } else { 0x4000 };
+        let fd_i32 = i32::try_from(ch_id).unwrap_or(0);
+        // SAFETY: `fd_i32` is a standard CRT descriptor `0..=2` and `ucrt_flag` is `_O_BINARY` or `_O_TEXT`.
+        let _ = unsafe { _setmode(fd_i32, ucrt_flag) };
+    }
+}
+
 /// Dispatches buffered output channel (`caml_ml_*`) primitives.
 ///
 /// # Arguments
@@ -1295,6 +1610,8 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
                         write_buf: Vec::new(),
                         is_output,
                         state: ChannelLifecycle::Open,
+                        translation: HostOsType::current_host().default_channel_translation(),
+                        stashed_byte: None,
                     }))
                 });
                 fd
@@ -1311,7 +1628,10 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
         "caml_ml_output_char" => {
             let ch_id = arg_i64(params, 0);
             let [byte_val, ..] = arg_i64(params, 1).to_le_bytes();
-            let _ = with_channel_mut(ch_id, |ch| ch.write_buf.push(byte_val));
+            let _ = with_channel_mut(ch_id, |ch| {
+                ch.translation
+                    .encode_output_byte(byte_val, &mut ch.write_buf);
+            });
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_ml_output" | "caml_ml_output_bytes" => {
@@ -1323,7 +1643,9 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
                 .get(pos..pos.saturating_add(len))
                 .unwrap_or_default()
                 .to_vec();
-            let _ = with_channel_mut(ch_id, |ch| ch.write_buf.extend_from_slice(&data));
+            let _ = with_channel_mut(ch_id, |ch| {
+                ch.translation.encode_output_slice(&data, &mut ch.write_buf);
+            });
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_ml_close_channel" => {
@@ -1335,7 +1657,10 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
             });
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
-        "caml_ml_set_binary_mode" => Some(RuntimeValue::UNIT.raw().cast_signed()),
+        "caml_ml_set_binary_mode" => {
+            set_channel_binary_mode(arg_i64(params, 0), arg_i64(params, 1) != 0);
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
         "caml_sys_open" => Some(sys_open_file_channel(params)),
         "caml_ml_input" | "caml_ml_input_char" | "caml_ml_input_scan_line_full" => {
             Some(dispatch_file_read_prim(prim, params))
@@ -1405,6 +1730,7 @@ fn sys_open_file_channel(params: &[i64]) -> i64 {
     let mut flags = arg_rv(params, 1);
     let mut opts = OpenOptions::new();
     let mut is_out = ChannelKind::Input;
+    let mut translation = HostOsType::current_host().default_channel_translation();
     while flags.is_block() {
         // SAFETY: Cons cell `[hd, tl]`.
         let ord = unsafe { flags.read_field(0) }
@@ -1434,6 +1760,12 @@ fn sys_open_file_channel(params: &[i64]) -> i64 {
             5 => {
                 opts.create_new(true);
             }
+            6 => {
+                translation = ChannelTranslationMode::Binary;
+            }
+            7 => {
+                translation = HostOsType::current_host().default_channel_translation();
+            }
             _ => {}
         }
     }
@@ -1456,6 +1788,8 @@ fn sys_open_file_channel(params: &[i64]) -> i64 {
                 write_buf: Vec::new(),
                 is_output: is_out,
                 state: ChannelLifecycle::Open,
+                translation,
+                stashed_byte: None,
             })),
         );
         next_id
@@ -1480,10 +1814,11 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
             let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
             let mut tmp = vec![0_u8; len];
             let got = with_channel_mut(ch_id, |c| {
+                let mode = c.translation;
+                let stashed = &mut c.stashed_byte;
                 c.file
                     .as_mut()
-                    .and_then(|f| f.read(&mut tmp).ok())
-                    .unwrap_or(0)
+                    .map_or(0, |f| mode.read_translated_into(f, stashed, &mut tmp))
             })
             .unwrap_or(0);
             // SAFETY: `dst_rv` is a mutable `String_tag` block.
@@ -1501,20 +1836,20 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
                 .cast_signed()
         }
         "caml_ml_input_char" => {
-            let mut one = [0_u8; 1];
-            let got = with_channel_mut(ch_id, |c| {
+            let byte_opt = with_channel_mut(ch_id, |c| {
+                let mode = c.translation;
+                let stashed = &mut c.stashed_byte;
                 c.file
                     .as_mut()
-                    .and_then(|f| f.read(&mut one).ok())
-                    .unwrap_or(0)
+                    .and_then(|f| mode.read_translated_byte(f, stashed))
             })
-            .unwrap_or(0);
-            if got == 0 {
+            .flatten();
+            let Some(ch_byte) = byte_opt else {
                 let pkt = alloc_exn_packet_named("End_of_file", &[]);
                 // SAFETY: Raising `End_of_file` across active trap.
                 unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
-            }
-            RuntimeValue::from_i64_wrapping(i64::from(one[0]))
+            };
+            RuntimeValue::from_i64_wrapping(i64::from(ch_byte))
                 .raw()
                 .cast_signed()
         }
@@ -1575,6 +1910,7 @@ fn dispatch_file_seek_prim(prim: &str, params: &[i64]) -> i64 {
         "caml_ml_seek_in" | "caml_ml_seek_out" => {
             let pos = u64::try_from(arg_i64(params, 1).max(0)).unwrap_or(0);
             let _ = with_channel_mut(ch_id, |c| {
+                c.stashed_byte = None;
                 c.file
                     .as_mut()
                     .and_then(|f| f.seek(SeekFrom::Start(pos)).ok())
@@ -1647,7 +1983,10 @@ fn dispatch_sys_env_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(alloc_str_bits(exe.as_bytes()))
         }
         "caml_sys_get_config" => {
-            let os_rv = RuntimeValue::from_raw(alloc_str_bits(b"Unix").cast_unsigned());
+            let host_os = HostOsType::current_host();
+            let os_rv = RuntimeValue::from_raw(
+                alloc_str_bits(host_os.config_os_type_bytes()).cast_unsigned(),
+            );
             let ws_rv = RuntimeValue::from_i64_wrapping(64);
             let be_rv = RuntimeValue::from_bool(cfg!(target_endian = "big"));
             let tup = or_raise_invalid_arg(alloc_block_internal(3, 0, AllocTarget::MajorOnly));
@@ -1657,10 +1996,26 @@ fn dispatch_sys_env_prim(prim: &str, params: &[i64]) -> Option<i64> {
         }
         "caml_sys_const_word_size" => Some(RuntimeValue::from_i64_wrapping(64).raw().cast_signed()),
         "caml_sys_const_int_size" => Some(RuntimeValue::from_i64_wrapping(63).raw().cast_signed()),
-        "caml_sys_const_big_endian"
-        | "caml_sys_const_ostype_win32"
-        | "caml_sys_const_ostype_cygwin" => Some(RuntimeValue::FALSE.raw().cast_signed()),
-        "caml_sys_const_ostype_unix" => Some(RuntimeValue::TRUE.raw().cast_signed()),
+        "caml_sys_const_big_endian" => Some(
+            RuntimeValue::from_bool(cfg!(target_endian = "big"))
+                .raw()
+                .cast_signed(),
+        ),
+        "caml_sys_const_ostype_win32" => Some(
+            RuntimeValue::from_bool(HostOsType::current_host().is_win32())
+                .raw()
+                .cast_signed(),
+        ),
+        "caml_sys_const_ostype_cygwin" => Some(
+            RuntimeValue::from_bool(HostOsType::current_host().is_cygwin())
+                .raw()
+                .cast_signed(),
+        ),
+        "caml_sys_const_ostype_unix" => Some(
+            RuntimeValue::from_bool(HostOsType::current_host().is_unix())
+                .raw()
+                .cast_signed(),
+        ),
         "caml_sys_getenv" => {
             // SAFETY: `params[0]` is a `String_tag` environment variable name.
             let key_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });

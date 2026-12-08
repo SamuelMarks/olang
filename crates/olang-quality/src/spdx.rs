@@ -16,15 +16,9 @@ const REQUIRED_SPDX_HEADER: &str = "SPDX-License-Identifier: Apache-2.0 WITH LLV
 /// * `rel_path` - Path relative to the repository root.
 ///
 /// # Returns
-/// `true` if `rel_path` belongs to `.git/`, `target/`, `Cargo.lock`, `.DS_Store`, `lit.site.cfg.py`, or local `REPLY*` scratch notes.
+/// `true` if `rel_path` classifies as an ephemeral build/VCS/cache artifact or SPDX-exempt metadata (`Cargo.lock`, `REPLY*`).
 fn is_ignored_repo_path(rel_path: &Path) -> bool {
-    let text = rel_path.to_string_lossy();
-    text.starts_with(".git/")
-        || text.starts_with("target/")
-        || text.ends_with(".DS_Store")
-        || text == "Cargo.lock"
-        || text == "tests/lit.site.cfg.py"
-        || text.starts_with("REPLY")
+    crate::classify_repo_rel_path(rel_path).is_spdx_ignored()
 }
 
 /// Converts a Markdown heading line (`# ...`) into a GitHub-flavored lowercase anchor slug.
@@ -111,7 +105,7 @@ fn verify_test_spec_citation(
     content: &str,
     fs: &dyn FsPort,
 ) -> OlangResult<()> {
-    let rel_str = rel_path.to_string_lossy();
+    let rel_str = crate::normalize_repo_rel_path(rel_path);
     let is_test_tree =
         rel_str.starts_with("tests/lit/") || rel_str.starts_with("tests/conformance/");
     let is_test_ext = matches!(

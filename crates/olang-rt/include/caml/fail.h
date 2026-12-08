@@ -15,10 +15,16 @@ extern "C" {
 #endif
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+/** Non-returning function attribute for ISO C11 and later. */
 #define OLANG_NORETURN _Noreturn
+#elif defined(_MSC_VER)
+/** Non-returning function attribute for MSVC `cl.exe` in C and C++ modes. */
+#define OLANG_NORETURN __declspec(noreturn)
 #elif defined(__GNUC__) || defined(__clang__)
+/** Non-returning function attribute for GCC and Clang. */
 #define OLANG_NORETURN __attribute__((noreturn))
 #else
+/** Fallback empty non-returning function attribute. */
 #define OLANG_NORETURN
 #endif
 

@@ -13,8 +13,9 @@ use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
 use crate::domain::{CamlDomainState, CamlRootsBlock, STW_INTERRUPT_LIMIT};
 use crate::frametable::{
     CallSiteRecord, CompactCallSiteEntry, CompactLocKind, CompactStackMapLoc, DerivedPointerFixup,
-    DerivedSlotRelocation, GcRelocationPair, IndexSortState, StackMapArch, StackMapLocation,
-    StackMapSectionParser, StackSlotBase, apply_post_promotion_fixups, resolve_frame_slot_ptr,
+    DerivedSlotRelocation, FrameUnwindCursor, GcRelocationPair, IndexSortState, SavedCsrSlot,
+    StackMapArch, StackMapLocation, StackMapSectionParser, StackSlotBase,
+    apply_post_promotion_fixups, resolve_frame_slot_ptr,
 };
 use crate::gc_major::{MajorGcPhase, MajorHeap};
 use crate::ports::OsMemoryPort;
@@ -86,6 +87,389 @@ impl Default for CompactSiteIndex {
             sites: Vec::new(),
             sort_state: IndexSortState::Sorted,
             arch: StackMapArch::current_host(),
+        }
+    }
+}
+
+/// Per-frame coordinates passed into [`FrametableRegistry::collect_entry_slots_for_frame`].
+struct FrameSlotContext<'a> {
+    /// Active call-site stack pointer (`SP` / `RSP`).
+    call_sp: usize,
+    /// Active call-site frame pointer (`x29` / `RBP`).
+    base_fp: usize,
+    /// Enclosing `(low_sp, stack_top)` stack segment bounds.
+    stack_bounds: (usize, usize),
+    /// Spilled callee-saved register slots recovered from inner frames.
+    saved_csrs: &'a [SavedCsrSlot],
+}
+
+/// Windows `.pdata` / `.xdata` virtual unwinder backed by `RtlLookupFunctionEntry` and `RtlVirtualUnwind`.
+#[cfg(windows)]
+mod win_unwind {
+    use core::ffi::c_void;
+
+    use crate::frametable::{FrameUnwindCursor, SavedCsrSlot, UnwoundFrame};
+
+    /// `UNW_FLAG_NHANDLER` (`0x0`) flag requesting pure virtual register unwinding without exception handlers.
+    const UNW_FLAG_NHANDLER: u32 = 0;
+
+    /// `PE32+` `.pdata` function table entry on `x86_64` (`12` bytes) or `aarch64` (`8` bytes).
+    #[repr(C)]
+    #[cfg(target_arch = "x86_64")]
+    struct RuntimeFunction {
+        /// Function start RVA.
+        begin_address: u32,
+        /// Function end RVA.
+        end_address: u32,
+        /// `.xdata` `UNWIND_INFO` RVA.
+        unwind_data: u32,
+    }
+
+    /// `PE32+` `.pdata` function table entry on Windows `ARM64` (`8` bytes).
+    #[repr(C)]
+    #[cfg(target_arch = "aarch64")]
+    struct RuntimeFunction {
+        /// Function start RVA.
+        begin_address: u32,
+        /// Packed or `.xdata` unwind word.
+        unwind_data: u32,
+    }
+
+    /// `KNONVOLATILE_CONTEXT_POINTERS` on `x86_64` Windows tracking stack spill addresses of `Xmm0..15` and `Rax..R15`.
+    #[repr(C)]
+    #[cfg(target_arch = "x86_64")]
+    #[derive(Clone, Copy)]
+    struct KnonvolatileContextPointers {
+        /// Saved `Xmm0..Xmm15` 128-bit spill pointers.
+        floating_context: [*mut [u64; 2]; 16],
+        /// Saved `Rax..R15` 64-bit spill pointers (`Rbx=3, Rbp=5, Rsi=6, Rdi=7, R12..R15=12..15`).
+        integer_context: [*mut u64; 16],
+    }
+
+    /// `KNONVOLATILE_CONTEXT_POINTERS` on Windows `ARM64` tracking stack spill addresses of `X19..X30` and `D8..D15`.
+    #[repr(C)]
+    #[cfg(target_arch = "aarch64")]
+    #[derive(Clone, Copy)]
+    struct KnonvolatileContextPointers {
+        /// Saved `X19..X28, Fp (X29), Lr (X30)` 64-bit spill pointers.
+        integer_context: [*mut u64; 12],
+        /// Saved `D8..D15` 64-bit spill pointers.
+        floating_context: [*mut u64; 8],
+    }
+
+    /// `Win64` `CONTEXT` register snapshot (`1232` bytes, 16-byte aligned) mutated by `RtlVirtualUnwind`.
+    #[repr(C, align(16))]
+    #[cfg(target_arch = "x86_64")]
+    struct ArchUnwindContext {
+        /// Parameter home space `P1Home..P6Home`.
+        homes: [u64; 6],
+        /// `ContextFlags` and `MxCsr`.
+        flags_and_mxcsr: [u32; 2],
+        /// Segment selectors and `EFlags`.
+        segs_and_eflags: [u32; 4],
+        /// Hardware debug registers `Dr0..Dr7`.
+        debug_regs: [u64; 6],
+        /// Integer registers `Rax=0, Rcx=1, Rdx=2, Rbx=3, Rsp=4, Rbp=5, Rsi=6, Rdi=7, R8..R15=8..15`.
+        gpr: [u64; 16],
+        /// Instruction pointer `Rip`.
+        rip: u64,
+        /// `XMM_SAVE_AREA32`, vector registers, and debug control tail (`976` bytes).
+        tail: [u64; 122],
+    }
+
+    /// Windows `ARM64` `ARM64_NT_CONTEXT` register snapshot (`912` bytes, 16-byte aligned).
+    #[repr(C, align(16))]
+    #[cfg(target_arch = "aarch64")]
+    struct ArchUnwindContext {
+        /// `ContextFlags` and `Cpsr`.
+        flags_and_cpsr: [u32; 2],
+        /// General-purpose registers `X0..X28`.
+        x: [u64; 29],
+        /// Frame pointer `Fp` (`X29`).
+        fp: u64,
+        /// Link register `Lr` (`X30`).
+        lr: u64,
+        /// Stack pointer `Sp`.
+        sp: u64,
+        /// Program counter `Pc`.
+        pc: u64,
+        /// NEON `V0..V31`, `Fpcr`/`Fpsr`, and debug register tail (`640` bytes).
+        tail: [u64; 80],
+    }
+
+    unsafe extern "system" {
+        /// Looks up the `.pdata` [`RuntimeFunction`] covering `control_pc`.
+        fn RtlLookupFunctionEntry(
+            control_pc: u64,
+            image_base: *mut u64,
+            history_table: *mut c_void,
+        ) -> *const RuntimeFunction;
+
+        /// Virtually unwinds one `.pdata`/`.xdata` activation frame, updating `context_record` and `context_pointers`.
+        fn RtlVirtualUnwind(
+            handler_type: u32,
+            image_base: u64,
+            control_pc: u64,
+            function_entry: *const RuntimeFunction,
+            context_record: *mut ArchUnwindContext,
+            handler_data: *mut *mut c_void,
+            establisher_frame: *mut u64,
+            context_pointers: *mut KnonvolatileContextPointers,
+        ) -> *mut c_void;
+    }
+
+    /// Live Windows `.pdata` stack-unwinding cursor implementing [`FrameUnwindCursor`].
+    pub(super) struct WinVirtualUnwindCursor {
+        /// Active register snapshot advanced across `RtlVirtualUnwind` steps.
+        ctx: ArchUnwindContext,
+        /// Cumulative saved CSR spill addresses from inner frames.
+        nv_ptrs: KnonvolatileContextPointers,
+        /// Pinned `(low_sp, stack_top)` bounds of the scanned thread or fiber stack.
+        stack_bounds: (usize, usize),
+        /// Whether the initial frame anchored at the first `.pdata` return PC has been emitted.
+        emitted_initial: bool,
+        /// Whether unwinding has reached a leaf/unregistered PC or exited `stack_bounds`.
+        finished: bool,
+    }
+
+    impl WinVirtualUnwindCursor {
+        /// Attempts to anchor a `.pdata`-backed unwind cursor inside `[low_sp .. stack_top)`.
+        ///
+        /// Returns `None` if no word in `[low_sp .. stack_top)` resolves via `RtlLookupFunctionEntry`
+        /// (for example, synthetic unit-test stack arrays).
+        ///
+        /// # Arguments
+        /// * `low_sp` - Lower stack address bound.
+        /// * `stack_top` - Upper stack address bound.
+        ///
+        /// # Returns
+        /// `Some(WinVirtualUnwindCursor)` if a real `.pdata` return address is found, else `None`.
+        ///
+        /// # Safety
+        /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
+        pub(super) unsafe fn try_from_range(low_sp: usize, stack_top: usize) -> Option<Self> {
+            let mut scan = low_sp.saturating_add(7) & !7_usize;
+            while scan.saturating_add(8) <= stack_top {
+                // SAFETY: `scan .. scan + 8` lies within pinned `[low_sp .. stack_top)`.
+                let candidate_pc =
+                    unsafe { core::ptr::with_exposed_provenance::<u64>(scan).read() };
+                let mut img_base: u64 = 0;
+                // SAFETY: `RtlLookupFunctionEntry` is a read-only `.pdata` table query.
+                let fn_ent = unsafe {
+                    RtlLookupFunctionEntry(candidate_pc, &raw mut img_base, core::ptr::null_mut())
+                };
+                if !fn_ent.is_null() {
+                    let call_sp = u64::try_from(scan.saturating_add(8)).unwrap_or(0);
+                    return Some(Self::seeded(
+                        candidate_pc,
+                        call_sp,
+                        scan,
+                        (low_sp, stack_top),
+                    ));
+                }
+                scan = scan.saturating_add(8);
+            }
+            None
+        }
+
+        /// Constructs a seeded [`WinVirtualUnwindCursor`] starting at `(rip, rsp)`.
+        ///
+        /// # Arguments
+        /// * `pc` - Initial return PC (`ControlPc`).
+        /// * `sp` - Initial stack pointer at `pc`.
+        /// * `pc_slot` - Stack address where `pc` was stored.
+        /// * `stack_bounds` - Enclosing `(low_sp, stack_top)` bounds.
+        ///
+        /// # Returns
+        /// Seeded [`WinVirtualUnwindCursor`].
+        #[cfg(target_arch = "x86_64")]
+        fn seeded(pc: u64, sp: u64, _pc_slot: usize, stack_bounds: (usize, usize)) -> Self {
+            let mut gpr = [0_u64; 16];
+            let [_, _, _, _, rsp_slot, ..] = &mut gpr;
+            *rsp_slot = sp;
+            Self {
+                ctx: ArchUnwindContext {
+                    homes: [0; 6],
+                    flags_and_mxcsr: [0; 2],
+                    segs_and_eflags: [0; 4],
+                    debug_regs: [0; 6],
+                    gpr,
+                    rip: pc,
+                    tail: [0; 122],
+                },
+                nv_ptrs: KnonvolatileContextPointers {
+                    floating_context: [core::ptr::null_mut(); 16],
+                    integer_context: [core::ptr::null_mut(); 16],
+                },
+                stack_bounds,
+                emitted_initial: false,
+                finished: false,
+            }
+        }
+
+        /// Constructs a seeded [`WinVirtualUnwindCursor`] on Windows `ARM64`.
+        ///
+        /// # Arguments
+        /// * `pc` - Initial return PC (`ControlPc`).
+        /// * `sp` - Initial stack pointer at `pc`.
+        /// * `pc_slot` - Stack address where `lr` (`pc`) was saved (`fp` resides at `pc_slot - 8`).
+        /// * `stack_bounds` - Enclosing `(low_sp, stack_top)` bounds.
+        ///
+        /// # Returns
+        /// Seeded [`WinVirtualUnwindCursor`].
+        #[cfg(target_arch = "aarch64")]
+        fn seeded(pc: u64, sp: u64, pc_slot: usize, stack_bounds: (usize, usize)) -> Self {
+            let fp_val = if pc_slot >= stack_bounds.0.saturating_add(8) {
+                // SAFETY: `pc_slot - 8 .. pc_slot` lies inside `[low_sp .. stack_top)`.
+                unsafe {
+                    core::ptr::with_exposed_provenance::<u64>(pc_slot.saturating_sub(8)).read()
+                }
+            } else {
+                0
+            };
+            Self {
+                ctx: ArchUnwindContext {
+                    flags_and_cpsr: [0; 2],
+                    x: [0; 29],
+                    fp: fp_val,
+                    lr: pc,
+                    sp,
+                    pc,
+                    tail: [0; 80],
+                },
+                nv_ptrs: KnonvolatileContextPointers {
+                    integer_context: [core::ptr::null_mut(); 12],
+                    floating_context: [core::ptr::null_mut(); 8],
+                },
+                stack_bounds,
+                emitted_initial: false,
+                finished: false,
+            }
+        }
+
+        /// Snapshots the current `(return_pc, call_sp, frame_fp)` and non-null CSR spill slots.
+        ///
+        /// # Returns
+        /// Current [`UnwoundFrame`].
+        #[cfg(target_arch = "x86_64")]
+        fn snapshot_current(&self) -> UnwoundFrame {
+            const WIN64_CTX_TO_DWARF: [(usize, u16); 8] = [
+                (3, 3),
+                (5, 6),
+                (6, 4),
+                (7, 5),
+                (12, 12),
+                (13, 13),
+                (14, 14),
+                (15, 15),
+            ];
+            let [_, _, _, _, rsp_v, rbp_v, ..] = self.ctx.gpr;
+            let mut csrs = Vec::new();
+            for (ctx_idx, dwarf_reg) in WIN64_CTX_TO_DWARF {
+                if let Some(&ptr) = self.nv_ptrs.integer_context.get(ctx_idx)
+                    && !ptr.is_null()
+                {
+                    csrs.push(SavedCsrSlot {
+                        dwarf_reg,
+                        slot_addr: ptr.expose_provenance(),
+                    });
+                }
+            }
+            UnwoundFrame {
+                return_pc: self.ctx.rip,
+                call_sp: usize::try_from(rsp_v).unwrap_or(0),
+                frame_fp: usize::try_from(rbp_v).unwrap_or(0),
+                stack_bounds: self.stack_bounds,
+                saved_csr_slots: csrs,
+            }
+        }
+
+        /// Snapshots the current `(return_pc, call_sp, frame_fp)` and CSR spill slots on Windows `ARM64`.
+        ///
+        /// # Returns
+        /// Current [`UnwoundFrame`].
+        #[cfg(target_arch = "aarch64")]
+        fn snapshot_current(&self) -> UnwoundFrame {
+            let mut csrs = Vec::new();
+            for (idx, &ptr) in self.nv_ptrs.integer_context.iter().take(11).enumerate() {
+                if !ptr.is_null() {
+                    let dwarf_reg = 19_u16.saturating_add(u16::try_from(idx).unwrap_or(0));
+                    csrs.push(SavedCsrSlot {
+                        dwarf_reg,
+                        slot_addr: ptr.expose_provenance(),
+                    });
+                }
+            }
+            UnwoundFrame {
+                return_pc: self.ctx.pc,
+                call_sp: usize::try_from(self.ctx.sp).unwrap_or(0),
+                frame_fp: usize::try_from(self.ctx.fp).unwrap_or(0),
+                stack_bounds: self.stack_bounds,
+                saved_csr_slots: csrs,
+            }
+        }
+
+        /// Reads the current `(pc, sp)` pair from `self.ctx`.
+        ///
+        /// # Returns
+        /// `(control_pc, current_sp)`.
+        fn current_pc_and_sp(&self) -> (u64, usize) {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let [_, _, _, _, rsp_v, ..] = self.ctx.gpr;
+                (self.ctx.rip, usize::try_from(rsp_v).unwrap_or(0))
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                (self.ctx.pc, usize::try_from(self.ctx.sp).unwrap_or(0))
+            }
+        }
+    }
+
+    impl FrameUnwindCursor for WinVirtualUnwindCursor {
+        fn next_frame(&mut self) -> Option<UnwoundFrame> {
+            if self.finished {
+                return None;
+            }
+            if !self.emitted_initial {
+                self.emitted_initial = true;
+                return Some(self.snapshot_current());
+            }
+            let (control_pc, prev_sp) = self.current_pc_and_sp();
+            if control_pc == 0 || prev_sp >= self.stack_bounds.1 {
+                self.finished = true;
+                return None;
+            }
+            let mut image_base: u64 = 0;
+            // SAFETY: Querying `.pdata` entry for `control_pc`.
+            let fn_entry = unsafe {
+                RtlLookupFunctionEntry(control_pc, &raw mut image_base, core::ptr::null_mut())
+            };
+            if fn_entry.is_null() {
+                self.finished = true;
+                return None;
+            }
+            let mut handler_data: *mut c_void = core::ptr::null_mut();
+            let mut establisher_frame: u64 = 0;
+            // SAFETY: Virtually unwinding one frame inside pinned `self.stack_bounds`.
+            let _ = unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image_base,
+                    control_pc,
+                    fn_entry,
+                    &raw mut self.ctx,
+                    &raw mut handler_data,
+                    &raw mut establisher_frame,
+                    &raw mut self.nv_ptrs,
+                )
+            };
+            let (next_pc, next_sp) = self.current_pc_and_sp();
+            if next_pc == 0 || next_sp < self.stack_bounds.0 || next_sp > self.stack_bounds.1 {
+                self.finished = true;
+                return None;
+            }
+            Some(self.snapshot_current())
         }
     }
 }
@@ -464,12 +848,131 @@ impl FrametableRegistry {
         Ok(added_sites)
     }
 
+    /// Resolves `SP`/`FP`-relative stack root slots, derived interior pointer pairs, and spilled CSR
+    /// slots for a single matched [`CompactCallSiteEntry`].
+    ///
+    /// # Arguments
+    /// * `entry` - Matched [`CompactCallSiteEntry`] descriptor.
+    /// * `arch` - Target [`StackMapArch`] decoding `entry.csr_mask`.
+    /// * `ctx` - Activation coordinates `(call_sp, base_fp, stack_bounds, saved_csrs)`.
+    /// * `out_slots` - Destination mutable base-pointer stack slot accumulator.
+    /// * `out_derived` - Destination derived interior pointer fixup accumulator.
+    ///
+    /// # Safety
+    /// Caller must ensure `ctx.stack_bounds` spans a pinned readable/writable native or fiber stack.
+    unsafe fn collect_entry_slots_for_frame(
+        &self,
+        entry: CompactCallSiteEntry,
+        arch: StackMapArch,
+        ctx: &FrameSlotContext<'_>,
+        out_slots: &mut Vec<*mut u64>,
+        out_derived: &mut Vec<DerivedPointerFixup>,
+    ) {
+        for loc in self.site_locations(entry) {
+            if let Some(slot_ptr) = resolve_frame_slot_ptr(
+                loc.base,
+                loc.byte_offset,
+                ctx.call_sp,
+                ctx.base_fp,
+                ctx.stack_bounds,
+            ) {
+                out_slots.push(slot_ptr);
+            }
+        }
+        for rel in self.site_derived_pairs(entry) {
+            if let (Some(b_ptr), Some(d_ptr)) = (
+                resolve_frame_slot_ptr(
+                    rel.base_reg,
+                    rel.base_offset,
+                    ctx.call_sp,
+                    ctx.base_fp,
+                    ctx.stack_bounds,
+                ),
+                resolve_frame_slot_ptr(
+                    rel.derived_reg,
+                    rel.derived_offset,
+                    ctx.call_sp,
+                    ctx.base_fp,
+                    ctx.stack_bounds,
+                ),
+            ) {
+                // SAFETY: Both `b_ptr` and `d_ptr` were bounds-checked within `ctx.stack_bounds`.
+                let (init_b, init_d) = unsafe { (b_ptr.read(), d_ptr.read()) };
+                out_derived.push(DerivedPointerFixup {
+                    base_slot: b_ptr,
+                    derived_slot: d_ptr,
+                    initial_base: init_b,
+                    initial_derived: init_d,
+                });
+            }
+        }
+        if entry.csr_mask != 0 {
+            let (low, high) = ctx.stack_bounds;
+            for &SavedCsrSlot {
+                dwarf_reg,
+                slot_addr,
+            } in ctx.saved_csrs
+            {
+                if (arch.encode_csr_mask(&[dwarf_reg]) & entry.csr_mask) != 0
+                    && slot_addr.trailing_zeros() >= 3
+                    && slot_addr >= low
+                    && slot_addr.saturating_add(8) <= high
+                {
+                    out_slots.push(core::ptr::with_exposed_provenance_mut::<u64>(slot_addr));
+                }
+            }
+        }
+    }
+
+    /// Walks an activation chain yielded by any [`FrameUnwindCursor`] (such as Windows `.pdata`
+    /// `RtlVirtualUnwind` or [`crate::frametable::SimulatedUnwindCursor`]), collecting stack root
+    /// slots, derived interior fixups, and spilled callee-saved register slots.
+    ///
+    /// # Arguments
+    /// * `cursor` - Active [`FrameUnwindCursor`] stepping outward across call frames.
+    /// * `arch` - Target [`StackMapArch`].
+    /// * `out_slots` - Output vector receiving mutable root slot addresses.
+    /// * `out_derived` - Output vector receiving derived interior pointer fixups.
+    ///
+    /// # Safety
+    /// Caller must ensure every `stack_bounds` yielded by `cursor` belongs to a pinned readable/writable stack.
+    pub unsafe fn walk_frames_with_cursor<C: FrameUnwindCursor>(
+        &self,
+        cursor: &mut C,
+        arch: StackMapArch,
+        out_slots: &mut Vec<*mut u64>,
+        out_derived: &mut Vec<DerivedPointerFixup>,
+    ) {
+        self.with_sorted_sites(|sites, _| {
+            while let Some(frame) = cursor.next_frame() {
+                if let Some(entry) = Self::find_site_in_sorted(sites, frame.return_pc) {
+                    let ctx = FrameSlotContext {
+                        call_sp: frame.call_sp,
+                        base_fp: frame.frame_fp,
+                        stack_bounds: frame.stack_bounds,
+                        saved_csrs: &frame.saved_csr_slots,
+                    };
+                    // SAFETY: Caller upholds pinned stack readability/writability for `frame.stack_bounds`.
+                    unsafe {
+                        self.collect_entry_slots_for_frame(
+                            entry,
+                            arch,
+                            &ctx,
+                            out_slots,
+                            out_derived,
+                        );
+                    }
+                }
+            }
+        });
+    }
+
     /// Walks native thread and fiber stack `(low_sp, stack_top)` ranges using binary search over
     /// the lazily sorted [`CompactCallSiteEntry`] index, collecting `*mut u64` root slots and [`DerivedPointerFixup`]s.
     ///
     /// # Arguments
     /// * `ranges` - `(low_sp, stack_top)` stack address intervals to walk.
-    /// * `arch` - Target [`StackMapArch`] (`Aarch64` vs `X86_64` frame stepping).
+    /// * `arch` - Target [`StackMapArch`] (`Aarch64`, `X86_64`, or `X86_64Win64` frame stepping).
     /// * `out_slots` - Output vector receiving mutable base-pointer stack slot addresses.
     /// * `out_derived` - Output vector receiving derived interior pointer fixup descriptors.
     ///
@@ -485,6 +988,35 @@ impl FrametableRegistry {
     ) {
         self.with_sorted_sites(|sites, _| {
             for &(low_sp, stack_top) in ranges {
+                #[cfg(windows)]
+                {
+                    // SAFETY: `[low_sp .. stack_top)` is a pinned native/fiber stack on Windows.
+                    if let Some(mut win_cur) = unsafe {
+                        win_unwind::WinVirtualUnwindCursor::try_from_range(low_sp, stack_top)
+                    } {
+                        while let Some(frame) = win_cur.next_frame() {
+                            if let Some(entry) = Self::find_site_in_sorted(sites, frame.return_pc) {
+                                let ctx = FrameSlotContext {
+                                    call_sp: frame.call_sp,
+                                    base_fp: frame.frame_fp,
+                                    stack_bounds: frame.stack_bounds,
+                                    saved_csrs: &frame.saved_csr_slots,
+                                };
+                                // SAFETY: `frame.stack_bounds` lies inside `[low_sp .. stack_top)`.
+                                unsafe {
+                                    self.collect_entry_slots_for_frame(
+                                        entry,
+                                        arch,
+                                        &ctx,
+                                        out_slots,
+                                        out_derived,
+                                    );
+                                }
+                            }
+                        }
+                        continue;
+                    }
+                }
                 let mut cursor = low_sp.saturating_add(7) & !7_usize;
                 while cursor.saturating_add(8) <= stack_top {
                     let pc_ptr = core::ptr::with_exposed_provenance::<u64>(cursor);
@@ -497,51 +1029,33 @@ impl FrametableRegistry {
                             StackMapArch::Aarch64 => {
                                 call_sp.saturating_add(fsize.saturating_sub(16))
                             }
-                            StackMapArch::X86_64 => call_sp.saturating_add(fsize.saturating_sub(8)),
+                            StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+                                call_sp.saturating_add(fsize.saturating_sub(8))
+                            }
                         };
-                        for loc in self.site_locations(entry) {
-                            if let Some(slot_ptr) = resolve_frame_slot_ptr(
-                                loc.base,
-                                loc.byte_offset,
-                                call_sp,
-                                base_fp,
-                                (low_sp, stack_top),
-                            ) {
-                                out_slots.push(slot_ptr);
-                            }
-                        }
-                        for rel in self.site_derived_pairs(entry) {
-                            if let (Some(b_ptr), Some(d_ptr)) = (
-                                resolve_frame_slot_ptr(
-                                    rel.base_reg,
-                                    rel.base_offset,
-                                    call_sp,
-                                    base_fp,
-                                    (low_sp, stack_top),
-                                ),
-                                resolve_frame_slot_ptr(
-                                    rel.derived_reg,
-                                    rel.derived_offset,
-                                    call_sp,
-                                    base_fp,
-                                    (low_sp, stack_top),
-                                ),
-                            ) {
-                                // SAFETY: Both `b_ptr` and `d_ptr` were bounds-checked within `(low_sp, stack_top)`.
-                                let (init_b, init_d) = unsafe { (b_ptr.read(), d_ptr.read()) };
-                                out_derived.push(DerivedPointerFixup {
-                                    base_slot: b_ptr,
-                                    derived_slot: d_ptr,
-                                    initial_base: init_b,
-                                    initial_derived: init_d,
-                                });
-                            }
+                        let ctx = FrameSlotContext {
+                            call_sp,
+                            base_fp,
+                            stack_bounds: (low_sp, stack_top),
+                            saved_csrs: &[],
+                        };
+                        // SAFETY: `(low_sp, stack_top)` is a pinned mutator or continuation stack.
+                        unsafe {
+                            self.collect_entry_slots_for_frame(
+                                entry,
+                                arch,
+                                &ctx,
+                                out_slots,
+                                out_derived,
+                            );
                         }
                         let next_pc_slot = match arch {
                             StackMapArch::Aarch64 => {
                                 call_sp.saturating_add(fsize.saturating_sub(8))
                             }
-                            StackMapArch::X86_64 => call_sp.saturating_add(fsize),
+                            StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+                                call_sp.saturating_add(fsize)
+                            }
                         };
                         let stepped = next_pc_slot.max(cursor.saturating_add(8));
                         let fp_slot = stepped.saturating_sub(8);

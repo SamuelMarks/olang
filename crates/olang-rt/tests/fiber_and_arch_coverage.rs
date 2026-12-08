@@ -749,3 +749,96 @@ fn exercise_fiber_pool_growth_and_hardware_guard(
     // SAFETY: `hw_seg` has no active context; recycling exercises `Drop` unprotection & `munmap`.
     unsafe { hw_pool.recycle(hw_seg) }
 }
+
+/// Executes a `> 8 KiB` (`12 KiB`) stack-frame probe inside `arch_try_call` to stress `__chkstk` and SIMD preservation.
+///
+/// # Arguments
+/// * `seed` - Input seed mixed across stack pages.
+///
+/// # Returns
+/// Checksum across the `12 KiB` frame.
+extern "C" fn try_body_large_frame_probe(seed: usize) -> u64 {
+    let mut buf = [0_u64; 1536];
+    let base = u64::try_from(seed).unwrap_or(0);
+    for (idx, slot) in buf.iter_mut().enumerate() {
+        let step = u64::try_from(idx).unwrap_or(0);
+        // SAFETY: Volatile write forces real stack-page touches across > 8 KiB (`__chkstk` on Windows).
+        unsafe { ptr::write_volatile(slot, base.wrapping_add(step)) };
+    }
+    let first = buf.first().map_or(0, |p| unsafe { ptr::read_volatile(p) });
+    let last = buf.last().map_or(0, |p| unsafe { ptr::read_volatile(p) });
+    first.wrapping_add(last)
+}
+
+/// Verifies `36`-word (`288`-byte) [`MachineContext`] `Win64` and Windows `ARM64` `NT_TIB` layouts,
+/// guard-page bounds validation errors, and `> 8 KiB` stack-frame execution under `arch_try_call`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any `Win64` / Windows `ARM64` layout or stack probe invariant fails.
+#[test]
+fn win64_and_win_arm64_machine_context_layouts_and_large_frame_probe() -> OlangResult<()> {
+    ensure(
+        size_of::<MachineContext>() == 288 && align_of::<MachineContext>() == 16,
+        "MachineContext must be 288 bytes (36 u64 words) and 16-byte aligned",
+    )?;
+
+    let win64 = MachineContext::init_x86_64_win64_layout(
+        0x20_0000,
+        4096,
+        65_536,
+        0x1111_2222,
+        0x3333_4444,
+        0x5555_6666,
+    )?;
+    let expected_top = 0x20_0000_u64 + 65_536;
+    ensure(
+        win64.words.get(4) == Some(&0x3333_4444)
+            && win64.words.get(5) == Some(&0x5555_6666)
+            && win64.words.get(8) == Some(&(expected_top - 40))
+            && win64.words.get(9) == Some(&0x1111_2222)
+            && win64.words.get(30) == Some(&expected_top)
+            && win64.words.get(31) == Some(&(0x20_0000 + 4096))
+            && win64.words.get(32) == Some(&0x20_0000),
+        "Win64 MachineContext r12/r13/rsp(-40)/rip and NT_TIB [StackBase, StackLimit, DeallocationStack]",
+    )?;
+
+    let win_arm = MachineContext::init_aarch64_win_layout(
+        0x40_0000,
+        4096,
+        32_768,
+        0xAAAA_BBBB,
+        0xCCCC_DDDD,
+        0xEEEE_FFFF,
+    )?;
+    let arm_top = 0x40_0000_u64 + 32_768;
+    ensure(
+        win_arm.words.first() == Some(&0xCCCC_DDDD)
+            && win_arm.words.get(1) == Some(&0xEEEE_FFFF)
+            && win_arm.words.get(20) == Some(&arm_top)
+            && win_arm.words.get(21) == Some(&0xAAAA_BBBB)
+            && win_arm.words.get(30) == Some(&arm_top)
+            && win_arm.words.get(31) == Some(&(0x40_0000 + 4096))
+            && win_arm.words.get(32) == Some(&0x40_0000),
+        "Windows ARM64 MachineContext x19/x20/sp/pc and NT_TIB words",
+    )?;
+
+    ensure(
+        MachineContext::init_x86_64_win64_layout(0, 0, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_x86_64_win64_layout(0x10000, 7, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_x86_64_win64_layout(0x10000, 16_384, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_x86_64_win64_layout(0x10000, 6144, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_aarch64_win_layout(0, 0, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_aarch64_win_layout(0x10000, 3, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_aarch64_win_layout(0x10000, 12_288, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_aarch64_win_layout(0x10000, 4112, 8192, 0, 0, 0).is_err(),
+        "Win64 & Win-ARM64 guard-page bounds error matrix",
+    )?;
+
+    let mut ctx = MachineContext::zeroed();
+    // SAFETY: `ctx` is stack-pinned and 16-byte-aligned across `arch_try_call`.
+    let out = unsafe { arch_try_call(&raw mut ctx, try_body_large_frame_probe, 100) };
+    ensure(
+        out == ArchCatchOutcome::Returned(100 + (100 + 1535)),
+        ">8 KiB frame probe inside arch_try_call",
+    )
+}

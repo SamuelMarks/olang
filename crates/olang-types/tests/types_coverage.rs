@@ -183,16 +183,16 @@ fn spec_citations_and_sandbox_paths_cover_all_branches() -> OlangResult<()> {
         "empty anchor",
     )?;
 
-    let sb = SandboxDirPath::new("/tmp/olang-sb")?;
+    let sb = SandboxDirPath::new("olang-sb")?;
     let sb_temp = SandboxDirPath::from_temp_dir();
-    let sb_other = SandboxDirPath::new("/tmp/olang-sb2")?;
+    let sb_other = SandboxDirPath::new("olang-sb2")?;
     check(
-        sb.as_path() == Path::new("/tmp/olang-sb") && !sb_temp.as_path().as_os_str().is_empty(),
+        sb.as_path() == Path::new("olang-sb") && !sb_temp.as_path().as_os_str().is_empty(),
         "SandboxDirPath",
     )?;
     check(
-        sb.join_indexed_ml("fuzz", 3).as_path() == Path::new("/tmp/olang-sb/fuzz_0003.ml")
-            && sb.join_indexed_subdir("sb", 3).as_path() == Path::new("/tmp/olang-sb/sb_0003"),
+        sb.join_indexed_ml("fuzz", 3).as_path() == Path::new("olang-sb").join("fuzz_0003.ml")
+            && sb.join_indexed_subdir("sb", 3).as_path() == Path::new("olang-sb").join("sb_0003"),
         "SandboxDirPath indexed child builders",
     )?;
     check(sb == clone_val(&sb) && sb != sb_other, "SandboxDirPath eq")?;
@@ -951,5 +951,282 @@ fn optimization_and_representation_domain_enums_cover_all_branches() -> OlangRes
         ScalarEqHint::from_attr_str,
     )?;
 
+    Ok(())
+}
+
+/// Exercises `TargetArchFamily`, `ObjectContainerFormat`, `TargetAbiEnv`, `LlvmCallingConv`,
+/// `MsvcCrtLinkage`, `CCompilerFlavor`, `StaticArchiverFlavor`, `NativeLinkerFlavor`, and
+/// `ArtifactNamingConvention` attribute roundtrips.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        ArtifactNamingConvention, CCompilerFlavor, LlvmCallingConv, MsvcCrtLinkage,
+        NativeLinkerFlavor, ObjectContainerFormat, StaticArchiverFlavor, TargetAbiEnv,
+        TargetArchFamily,
+    };
+
+    check_attr_enum_domain(
+        &[
+            (TargetArchFamily::X86_64, "x86_64"),
+            (TargetArchFamily::Aarch64, "aarch64"),
+            (TargetArchFamily::Riscv64, "riscv64"),
+            (TargetArchFamily::Other, "other"),
+        ],
+        TargetArchFamily::as_attr_str,
+        TargetArchFamily::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (ObjectContainerFormat::MachO, "macho"),
+            (ObjectContainerFormat::Elf, "elf"),
+            (ObjectContainerFormat::CoffPe, "coff_pe"),
+        ],
+        ObjectContainerFormat::as_attr_str,
+        ObjectContainerFormat::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (TargetAbiEnv::PosixSysV, "posix_sysv"),
+            (TargetAbiEnv::AppleDarwin, "apple_darwin"),
+            (TargetAbiEnv::WindowsMsvc, "windows_msvc"),
+            (TargetAbiEnv::WindowsGnu, "windows_gnu"),
+        ],
+        TargetAbiEnv::as_attr_str,
+        TargetAbiEnv::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (LlvmCallingConv::Ccc, "ccc"),
+            (LlvmCallingConv::TailCc, "tailcc"),
+            (LlvmCallingConv::FastCc, "fastcc"),
+            (LlvmCallingConv::Win64Cc, "win64cc"),
+        ],
+        LlvmCallingConv::as_attr_str,
+        LlvmCallingConv::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (MsvcCrtLinkage::DynamicMd, "md"),
+            (MsvcCrtLinkage::StaticMt, "mt"),
+        ],
+        MsvcCrtLinkage::as_attr_str,
+        MsvcCrtLinkage::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (CCompilerFlavor::PosixCc, "posix_cc"),
+            (CCompilerFlavor::MsvcCl, "msvc_cl"),
+            (CCompilerFlavor::ClangCl, "clang_cl"),
+        ],
+        CCompilerFlavor::as_attr_str,
+        CCompilerFlavor::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (StaticArchiverFlavor::PosixAr, "posix_ar"),
+            (StaticArchiverFlavor::LlvmLib, "llvm_lib"),
+            (StaticArchiverFlavor::MsvcLibExe, "msvc_lib_exe"),
+        ],
+        StaticArchiverFlavor::as_attr_str,
+        StaticArchiverFlavor::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (NativeLinkerFlavor::MachODirectLd, "macho_direct_ld"),
+            (NativeLinkerFlavor::PosixCcDriver, "posix_cc_driver"),
+            (NativeLinkerFlavor::LldLinkCoff, "lld_link_coff"),
+            (NativeLinkerFlavor::MsvcLinkExe, "msvc_link_exe"),
+        ],
+        NativeLinkerFlavor::as_attr_str,
+        NativeLinkerFlavor::from_attr_str,
+    )?;
+    check_attr_enum_domain(
+        &[
+            (ArtifactNamingConvention::Posix, "posix"),
+            (ArtifactNamingConvention::WindowsMsvc, "windows_msvc"),
+        ],
+        ArtifactNamingConvention::as_attr_str,
+        ArtifactNamingConvention::from_attr_str,
+    )
+}
+
+/// Exercises `TargetTriple` classification, `LlvmCallingConv` syntax, `MsvcCrtLinkage`, and `ArtifactNamingConvention`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn target_triple_classification_and_artifact_naming_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        ArtifactNamingConvention, LlvmCallingConv, MsvcCrtLinkage, ObjectContainerFormat,
+        TargetAbiEnv, TargetArchFamily,
+    };
+
+    check(
+        LlvmCallingConv::default() == LlvmCallingConv::Ccc
+            && LlvmCallingConv::Ccc.mlir_attr_syntax() == "#llvm.cconv<ccc>"
+            && LlvmCallingConv::TailCc.mlir_attr_syntax() == "#llvm.cconv<tailcc>"
+            && LlvmCallingConv::FastCc.mlir_attr_syntax() == "#llvm.cconv<fastcc>"
+            && LlvmCallingConv::Win64Cc.mlir_attr_syntax() == "#llvm.cconv<win64cc>",
+        "LlvmCallingConv default and mlir_attr_syntax",
+    )?;
+
+    check(
+        MsvcCrtLinkage::default() == MsvcCrtLinkage::DynamicMd
+            && MsvcCrtLinkage::DynamicMd.cl_flag() == "/MD"
+            && MsvcCrtLinkage::StaticMt.cl_flag() == "/MT"
+            && MsvcCrtLinkage::from_cli_value("md")? == MsvcCrtLinkage::DynamicMd
+            && MsvcCrtLinkage::from_cli_value("/MD")? == MsvcCrtLinkage::DynamicMd
+            && MsvcCrtLinkage::from_cli_value("mt")? == MsvcCrtLinkage::StaticMt
+            && MsvcCrtLinkage::from_cli_value("/MT")? == MsvcCrtLinkage::StaticMt
+            && MsvcCrtLinkage::from_cli_value("bad").is_err(),
+        "MsvcCrtLinkage flags and CLI parser",
+    )?;
+
+    let triple_cases = [
+        (
+            "x86_64-pc-windows-msvc",
+            TargetArchFamily::X86_64,
+            TargetAbiEnv::WindowsMsvc,
+            ObjectContainerFormat::CoffPe,
+            ArtifactNamingConvention::WindowsMsvc,
+        ),
+        (
+            "amd64-pc-windows-gnu",
+            TargetArchFamily::X86_64,
+            TargetAbiEnv::WindowsGnu,
+            ObjectContainerFormat::CoffPe,
+            ArtifactNamingConvention::WindowsMsvc,
+        ),
+        (
+            "aarch64-pc-windows-msvc",
+            TargetArchFamily::Aarch64,
+            TargetAbiEnv::WindowsMsvc,
+            ObjectContainerFormat::CoffPe,
+            ArtifactNamingConvention::WindowsMsvc,
+        ),
+        (
+            "arm64-apple-ios",
+            TargetArchFamily::Aarch64,
+            TargetAbiEnv::AppleDarwin,
+            ObjectContainerFormat::MachO,
+            ArtifactNamingConvention::Posix,
+        ),
+        (
+            "arm64e-pc-darwin",
+            TargetArchFamily::Aarch64,
+            TargetAbiEnv::AppleDarwin,
+            ObjectContainerFormat::MachO,
+            ArtifactNamingConvention::Posix,
+        ),
+        (
+            "riscv64gc-unknown-linux-gnu",
+            TargetArchFamily::Riscv64,
+            TargetAbiEnv::PosixSysV,
+            ObjectContainerFormat::Elf,
+            ArtifactNamingConvention::Posix,
+        ),
+        (
+            "wasm32-unknown-wasi",
+            TargetArchFamily::Other,
+            TargetAbiEnv::PosixSysV,
+            ObjectContainerFormat::Elf,
+            ArtifactNamingConvention::Posix,
+        ),
+    ];
+    for &(raw, exp_arch, exp_abi, exp_fmt, exp_naming) in &triple_cases {
+        let t = TargetTriple::new(raw)?;
+        check(
+            t.arch_family() == exp_arch
+                && t.abi_env() == exp_abi
+                && t.object_format() == exp_fmt
+                && t.artifact_naming() == exp_naming,
+            "TargetTriple classification",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises `ArtifactNamingConvention`, `TargetCpuPolicy`, and `PgoMode` traits and helpers.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn target_cpu_policy_and_pgo_mode_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{ArtifactNamingConvention, PgoMode, TargetCpuPolicy};
+    use std::hash::{Hash as _, Hasher as _};
+    use std::path::PathBuf;
+
+    let posix_nm = ArtifactNamingConvention::Posix;
+    let msvc_nm = ArtifactNamingConvention::WindowsMsvc;
+    check(
+        posix_nm.object_extension() == "o"
+            && posix_nm.assembly_extension() == "s"
+            && posix_nm.static_lib_prefix() == "lib"
+            && posix_nm.static_lib_extension() == "a"
+            && posix_nm.executable_extension().is_empty()
+            && posix_nm.default_executable_name() == "a.out"
+            && posix_nm.runtime_static_lib_filename() == "libolang_rt.a"
+            && posix_nm.format_static_lib_filename("olang_stdlib_ff") == "libolang_stdlib_ff.a"
+            && msvc_nm.object_extension() == "obj"
+            && msvc_nm.assembly_extension() == "asm"
+            && msvc_nm.static_lib_prefix().is_empty()
+            && msvc_nm.static_lib_extension() == "lib"
+            && msvc_nm.executable_extension() == "exe"
+            && msvc_nm.default_executable_name() == "a.exe"
+            && msvc_nm.runtime_static_lib_filename() == "olang_rt.lib"
+            && msvc_nm.format_static_lib_filename("olang_stdlib_ff") == "olang_stdlib_ff.lib",
+        "ArtifactNamingConvention extensions and filenames",
+    )?;
+
+    let cpu_policies = [
+        (TargetCpuPolicy::default(), "generic"),
+        (TargetCpuPolicy::X86_64V3Avx2Fma, "x86-64-v3"),
+        (TargetCpuPolicy::Arm64NeonLse, "arm64-neon-lse"),
+        (TargetCpuPolicy::HostNative, "host-native"),
+        (
+            TargetCpuPolicy::ExplicitCpu(NonEmptyText::new("znver5")?),
+            "znver5",
+        ),
+    ];
+    for (idx, (pol, expected_tok)) in cpu_policies.iter().enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        pol.hash(&mut h);
+        let _ = h.finish();
+        check(
+            pol.cache_key_token() == *expected_tok
+                && pol == &clone_val(pol)
+                && !format!("{pol:?}").is_empty(),
+            "TargetCpuPolicy traits and cache_key_token",
+        )?;
+        for (other_idx, (other_pol, _)) in cpu_policies.iter().enumerate() {
+            if idx != other_idx {
+                check(pol != other_pol, "TargetCpuPolicy distinct variants ne")?;
+            }
+        }
+    }
+
+    let pgo_modes = [
+        PgoMode::default(),
+        PgoMode::InstrumentGenerate(None),
+        PgoMode::InstrumentGenerate(Some(PathBuf::from("pgo-dir"))),
+        PgoMode::ProfileUse(PathBuf::from("merged.profdata")),
+    ];
+    for (idx, mode) in pgo_modes.iter().enumerate() {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        mode.hash(&mut h);
+        let _ = h.finish();
+        check(
+            mode == &clone_val(mode) && !format!("{mode:?}").is_empty(),
+            "PgoMode traits",
+        )?;
+        for (other_idx, other_mode) in pgo_modes.iter().enumerate() {
+            if idx != other_idx {
+                check(mode != other_mode, "PgoMode distinct variants ne")?;
+            }
+        }
+    }
     Ok(())
 }

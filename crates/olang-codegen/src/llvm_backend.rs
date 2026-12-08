@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_uint};
 use std::mem::ManuallyDrop;
+use std::path::Path;
 use std::sync::{Mutex, Once, OnceLock};
 
 use mlir_sys::{
@@ -22,10 +23,11 @@ use mlir_sys::{
     LLVMGetElementType, LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock,
     LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstInstruction, LLVMGetModuleContext,
     LLVMGetNextBasicBlock, LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetNextInstruction,
-    LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetTypeKind, LLVMGetValueName2,
-    LLVMGetVectorSize, LLVMInstructionEraseFromParent, LLVMInt8TypeInContext,
-    LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMIsAIntToPtrInst, LLVMIsDeclaration,
-    LLVMIsGlobalConstant, LLVMMemoryBufferRef, LLVMModuleCreateWithNameInContext,
+    LLVMGetNumOperands, LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetSection,
+    LLVMGetTypeKind, LLVMGetValueName2, LLVMGetVectorSize, LLVMInstructionEraseFromParent,
+    LLVMInt8TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMIsAAllocaInst,
+    LLVMIsAIntToPtrInst, LLVMIsAReturnInst, LLVMIsDeclaration, LLVMIsGlobalConstant,
+    LLVMMemoryBufferRef, LLVMModuleCreateWithNameInContext,
     LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning, LLVMModuleRef, LLVMPointerTypeInContext,
     LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore, LLVMPrintModuleToString,
     LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout, LLVMSetGlobalConstant,
@@ -45,7 +47,11 @@ use mlir_sys::{
 };
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
-use olang_types::compiler::{OptimizationLevel, TargetTriple};
+use olang_ports::fs::{FsPort, StdFs};
+use olang_types::compiler::{
+    ObjectContainerFormat, OptimizationLevel, PgoMode, TargetArchFamily, TargetCpuPolicy,
+    TargetTriple,
+};
 
 use crate::port::{
     CodegenArtifactKind, CodegenOutput, CodegenRequest, DebugInfoMode, FramePointerMode,
@@ -55,7 +61,7 @@ use crate::port::{
 
 /// LLVM 23 target, pass-builder, error, and DWARF C-API declarations not re-exported by `mlir-sys`.
 mod ffi {
-    use std::ffi::{c_char, c_uint};
+    use std::ffi::{c_char, c_int, c_uint};
 
     use mlir_sys::{
         LLVMAttributeRef, LLVMBool, LLVMContextRef, LLVMDIBuilderRef, LLVMMemoryBufferRef,
@@ -81,6 +87,26 @@ mod ffi {
 
     /// Pointer to an LLVM target machine.
     pub(super) type LLVMTargetMachineRef = *mut LLVMOpaqueTargetMachine;
+
+    /// Opaque LLVM target machine options handle (`struct LLVMOpaqueTargetMachineOptions`).
+    #[repr(C)]
+    pub(super) struct LLVMOpaqueTargetMachineOptions {
+        /// Zero-sized private field preventing value construction in Rust.
+        _priv: [u8; 0],
+    }
+
+    /// Pointer to LLVM target machine creation options.
+    pub(super) type LLVMTargetMachineOptionsRef = *mut LLVMOpaqueTargetMachineOptions;
+
+    /// Opaque LLVM COMDAT group handle (`struct LLVMComdat`).
+    #[repr(C)]
+    pub(super) struct LLVMComdat {
+        /// Zero-sized private field preventing value construction in Rust.
+        _priv: [u8; 0],
+    }
+
+    /// Pointer to an LLVM COMDAT descriptor.
+    pub(super) type LLVMComdatRef = *mut LLVMComdat;
 
     /// Opaque LLVM target data layout descriptor (`struct LLVMOpaqueTargetData`).
     #[repr(C)]
@@ -130,11 +156,29 @@ mod ffi {
     /// `LLVMDWARFEmissionLineTablesOnly` discriminant (`2`) from `llvm-c/DebugInfo.h`.
     pub(super) const LLVM_DWARF_EMISSION_LINE_TABLES_ONLY: c_uint = 2;
 
+    /// `LLVMTailCallKindTail` discriminant (`1`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_TAIL_CALL_KIND_TAIL: c_uint = 1;
+
     /// `LLVMTailCallKindMustTail` discriminant (`2`) from `llvm-c/Core.h`.
     pub(super) const LLVM_TAIL_CALL_KIND_MUSTTAIL: c_uint = 2;
 
     /// `LLVMAttributeFunctionIndex` (`(unsigned)-1`) for call-site and function attributes.
     pub(super) const LLVM_ATTRIBUTE_FUNCTION_INDEX: c_uint = c_uint::MAX;
+
+    /// `LLVMExternalLinkage` discriminant (`0`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_EXTERNAL_LINKAGE: c_uint = 0;
+
+    /// `LLVMLinkOnceAnyLinkage` discriminant (`2`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_LINK_ONCE_ANY_LINKAGE: c_uint = 2;
+
+    /// `LLVMLinkOnceODRLinkage` discriminant (`3`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_LINK_ONCE_ODR_LINKAGE: c_uint = 3;
+
+    /// `LLVMWeakAnyLinkage` discriminant (`5`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_WEAK_ANY_LINKAGE: c_uint = 5;
+
+    /// `LLVMWeakODRLinkage` discriminant (`6`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_WEAK_ODR_LINKAGE: c_uint = 6;
 
     /// `LLVMInternalLinkage` discriminant (`8`) from `llvm-c/Core.h`.
     pub(super) const LLVM_INTERNAL_LINKAGE: c_uint = 8;
@@ -147,6 +191,18 @@ mod ffi {
 
     /// `LLVMGlobalUnnamedAddr` discriminant (`2`) from `llvm-c/Core.h`.
     pub(super) const LLVM_GLOBAL_UNNAMED_ADDR: c_uint = 2;
+
+    /// `LLVMAnyComdatSelectionKind` discriminant (`0`) from `llvm-c/Comdat.h`.
+    pub(super) const LLVM_ANY_COMDAT_SELECTION_KIND: c_uint = 0;
+
+    /// `LLVMNoDeduplicateComdatSelectionKind` discriminant (`3`) from `llvm-c/Comdat.h`.
+    pub(super) const LLVM_NO_DEDUPLICATE_COMDAT_SELECTION_KIND: c_uint = 3;
+
+    /// `LLVMGHCCallConv` discriminant (`10`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_GHC_CALL_CONV: c_uint = 10;
+
+    /// `LLVMTailCallConv` discriminant (`18`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_TAIL_CALL_CONV: c_uint = 18;
 
     unsafe extern "C" {
         /// Initializes `AArch64` target info in the global LLVM target registry.
@@ -185,6 +241,12 @@ mod ffi {
         /// Returns a heap-allocated default host target triple string (dispose via `LLVMDisposeMessage`).
         pub(super) fn LLVMGetDefaultTargetTriple() -> *mut c_char;
 
+        /// Returns a heap-allocated host CPU microarchitecture name (dispose via `LLVMDisposeMessage`).
+        pub(super) fn LLVMGetHostCPUName() -> *mut c_char;
+
+        /// Returns a heap-allocated comma-separated host CPU feature string (dispose via `LLVMDisposeMessage`).
+        pub(super) fn LLVMGetHostCPUFeatures() -> *mut c_char;
+
         /// Looks up a registered `LLVMTargetRef` matching `Triple`.
         pub(super) fn LLVMGetTargetFromTriple(
             Triple: *const c_char,
@@ -192,18 +254,50 @@ mod ffi {
             ErrorMessage: *mut *mut c_char,
         ) -> LLVMBool;
 
-        /// Creates a configured `LLVMTargetMachineRef` for `T` and `Triple`.
-        pub(super) fn LLVMCreateTargetMachine(
+        /// Allocates an `LLVMTargetMachineOptionsRef` option bag (`llvm-c/TargetMachine.h`).
+        pub(super) fn LLVMCreateTargetMachineOptions() -> LLVMTargetMachineOptionsRef;
+
+        /// Disposes an `LLVMTargetMachineOptionsRef` allocated by [`LLVMCreateTargetMachineOptions`].
+        pub(super) fn LLVMDisposeTargetMachineOptions(Options: LLVMTargetMachineOptionsRef);
+
+        /// Sets the target CPU string on `Options`.
+        pub(super) fn LLVMTargetMachineOptionsSetCPU(
+            Options: LLVMTargetMachineOptionsRef,
+            CPU: *const c_char,
+        );
+
+        /// Sets the comma-separated target feature string on `Options`.
+        pub(super) fn LLVMTargetMachineOptionsSetFeatures(
+            Options: LLVMTargetMachineOptionsRef,
+            Features: *const c_char,
+        );
+
+        /// Sets the `LLVMCodeGenOptLevel` on `Options`.
+        pub(super) fn LLVMTargetMachineOptionsSetCodeGenOptLevel(
+            Options: LLVMTargetMachineOptionsRef,
+            Level: c_uint,
+        );
+
+        /// Sets the `LLVMRelocMode` on `Options`.
+        pub(super) fn LLVMTargetMachineOptionsSetRelocMode(
+            Options: LLVMTargetMachineOptionsRef,
+            Reloc: c_uint,
+        );
+
+        /// Sets the `LLVMCodeModel` on `Options`.
+        pub(super) fn LLVMTargetMachineOptionsSetCodeModel(
+            Options: LLVMTargetMachineOptionsRef,
+            CodeModel: c_uint,
+        );
+
+        /// Creates a configured `LLVMTargetMachineRef` from `Options`.
+        pub(super) fn LLVMCreateTargetMachineWithOptions(
             T: LLVMTargetRef,
             Triple: *const c_char,
-            CPU: *const c_char,
-            Features: *const c_char,
-            Level: c_uint,
-            Reloc: c_uint,
-            CodeModel: c_uint,
+            Options: LLVMTargetMachineOptionsRef,
         ) -> LLVMTargetMachineRef;
 
-        /// Destroys an `LLVMTargetMachineRef` created by [`LLVMCreateTargetMachine`].
+        /// Destroys an `LLVMTargetMachineRef` created by [`LLVMCreateTargetMachineWithOptions`].
         pub(super) fn LLVMDisposeTargetMachine(T: LLVMTargetMachineRef);
 
         /// Creates an `LLVMTargetDataRef` describing `T`'s ABI data layout.
@@ -298,6 +392,35 @@ mod ffi {
 
         /// Attaches `A` at attribute slot `Idx` on call instruction `C`.
         pub(super) fn LLVMAddCallSiteAttribute(C: LLVMValueRef, Idx: c_uint, A: LLVMAttributeRef);
+
+        /// Looks up or creates a named `LLVMComdatRef` in `M` (`llvm-c/Comdat.h`).
+        pub(super) fn LLVMGetOrInsertComdat(M: LLVMModuleRef, Name: *const c_char)
+        -> LLVMComdatRef;
+
+        /// Attaches COMDAT group `C` to global/function `V`.
+        pub(super) fn LLVMSetComdat(V: LLVMValueRef, C: LLVMComdatRef);
+
+        /// Sets the `LLVMComdatSelectionKind` conflict-resolution mode on `C`.
+        pub(super) fn LLVMSetComdatSelectionKind(C: LLVMComdatRef, Kind: c_uint);
+
+        /// Queries the `LLVMCallConv` discriminant of function `Fn`.
+        pub(super) fn LLVMGetFunctionCallConv(Fn: LLVMValueRef) -> c_uint;
+
+        /// Sets the `LLVMCallConv` discriminant on function `Fn`.
+        pub(super) fn LLVMSetFunctionCallConv(Fn: LLVMValueRef, CC: c_uint);
+
+        /// Queries the `LLVMCallConv` discriminant of call instruction `Instr`.
+        pub(super) fn LLVMGetInstructionCallConv(Instr: LLVMValueRef) -> c_uint;
+
+        /// Sets the `LLVMCallConv` discriminant on call instruction `Instr`.
+        pub(super) fn LLVMSetInstructionCallConv(Instr: LLVMValueRef, CC: c_uint);
+
+        /// Parses LLVM global `cl::opt` command-line flags (`-pgo-test-profile-file=<path>`).
+        pub(super) fn LLVMParseCommandLineOptions(
+            argc: c_int,
+            argv: *const *const c_char,
+            Overview: *const c_char,
+        );
 
         /// Returns the current LLVM debug metadata schema version (`3`).
         pub(super) fn LLVMDebugMetadataVersion() -> c_uint;
@@ -598,6 +721,18 @@ impl Drop for OwnedTargetMachine {
     }
 }
 
+/// RAII guard for `LLVMTargetMachineOptionsRef`.
+struct OwnedTargetMachineOptions(ffi::LLVMTargetMachineOptionsRef);
+
+impl Drop for OwnedTargetMachineOptions {
+    fn drop(&mut self) {
+        // SAFETY: Uniquely owns options created via `LLVMCreateTargetMachineOptions`.
+        unsafe {
+            ffi::LLVMDisposeTargetMachineOptions(self.0);
+        }
+    }
+}
+
 /// RAII guard for `LLVMPassBuilderOptionsRef`.
 struct OwnedPassBuilderOptions(ffi::LLVMPassBuilderOptionsRef);
 
@@ -662,6 +797,151 @@ const COLD_RUNTIME_DECLARATIONS: [&[u8]; 5] = [
 /// Module-local linkages eligible for `LLVMGlobalUnnamedAddr` constant deduplication and dead-stripping.
 const LOCAL_CONSTANT_LINKAGES: [c_uint; 2] =
     [ffi::LLVM_INTERNAL_LINKAGE, ffi::LLVM_PRIVATE_LINKAGE];
+
+/// ODR and weak/linkonce linkages requiring `LLVMAnyComdatSelectionKind` (`comdat any`) on COFF/ELF.
+const ODR_ANY_COMDAT_LINKAGES: [c_uint; 4] = [
+    ffi::LLVM_LINK_ONCE_ANY_LINKAGE,
+    ffi::LLVM_LINK_ONCE_ODR_LINKAGE,
+    ffi::LLVM_WEAK_ANY_LINKAGE,
+    ffi::LLVM_WEAK_ODR_LINKAGE,
+];
+
+/// Canonical 8-byte little-endian magic header (`\xFFlprofi\x81`) of an LLVM indexed `.profdata` file.
+pub const LLVM_INDEXED_PROFDATA_MAGIC: [u8; 8] = [0xFF, b'l', b'p', b'r', b'o', b'f', b'i', 0x81];
+
+/// Global lock serializing `-pgo-test-profile-file=<path>` updates across `pgo-instr-use` runs.
+static PGO_CLI_LOCK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Validates that `profdata_path` exists in `fs`, contains no NUL byte, and begins with [`LLVM_INDEXED_PROFDATA_MAGIC`].
+///
+/// # Arguments
+/// * `fs` - Hexagonal [`FsPort`] filesystem reader.
+/// * `profdata_path` - Path to the merged `.profdata` artifact.
+///
+/// # Errors
+/// Returns [`OlangError::PgoProfile`] if reading fails, the path contains NUL, or the magic header is corrupt.
+pub fn validate_pgo_profdata(fs: &dyn FsPort, profdata_path: &Path) -> OlangResult<()> {
+    if profdata_path.to_string_lossy().contains('\0') {
+        return Err(OlangError::PgoProfile {
+            profile_path: profdata_path.to_path_buf(),
+            stage: "profile-use",
+            reason: String::from("PGO profile path contains interior NUL byte"),
+        });
+    }
+    let bytes = fs
+        .read_bytes(profdata_path)
+        .map_err(|err| OlangError::PgoProfile {
+            profile_path: profdata_path.to_path_buf(),
+            stage: "profile-use",
+            reason: format!("failed to read PGO profile: {err}"),
+        })?;
+    if bytes.get(..8) != Some(&LLVM_INDEXED_PROFDATA_MAGIC) {
+        return Err(OlangError::PgoProfile {
+            profile_path: profdata_path.to_path_buf(),
+            stage: "profile-use",
+            reason: String::from("invalid or corrupt LLVM indexed .profdata magic header"),
+        });
+    }
+    Ok(())
+}
+
+/// Resolves `(cpu_name, feature_csv)` strings for `(triple, cpu_policy)`.
+///
+/// # Arguments
+/// * `triple` - Target [`TargetTriple`].
+/// * `cpu_policy` - Requested [`TargetCpuPolicy`].
+///
+/// # Returns
+/// Pair `(cpu_string, features_string)` forwarded to `LLVMTargetMachineOptions`.
+#[must_use]
+pub fn resolve_cpu_and_features_strings(
+    triple: &TargetTriple,
+    cpu_policy: &TargetCpuPolicy,
+) -> (String, String) {
+    initialize_llvm_23_targets();
+    match cpu_policy {
+        TargetCpuPolicy::GenericBaseline => match triple.arch_family() {
+            TargetArchFamily::X86_64 => (String::from("x86-64"), String::new()),
+            TargetArchFamily::Aarch64 => (String::from("generic"), String::new()),
+            TargetArchFamily::Riscv64 | TargetArchFamily::Other => (String::new(), String::new()),
+        },
+        TargetCpuPolicy::X86_64V3Avx2Fma => (
+            String::from("x86-64-v3"),
+            String::from("+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
+        ),
+        TargetCpuPolicy::Arm64NeonLse => (
+            String::from("generic"),
+            String::from("+neon,+lse,+rcpc,+dotprod"),
+        ),
+        TargetCpuPolicy::HostNative => {
+            // SAFETY: `LLVMGetHostCPUName` and `LLVMGetHostCPUFeatures` return heap-allocated C strings
+            // disposed immediately inside `take_llvm_c_message` via `LLVMDisposeMessage`.
+            unsafe {
+                let cpu = take_llvm_c_message(ffi::LLVMGetHostCPUName(), "");
+                let feats = take_llvm_c_message(ffi::LLVMGetHostCPUFeatures(), "");
+                (cpu, feats)
+            }
+        }
+        TargetCpuPolicy::ExplicitCpu(cpu) => (cpu.as_str().to_owned(), String::new()),
+    }
+}
+
+/// Normalizes `(filename, directory)` strings for Microsoft `CodeView` `.debug$S` / PDB source tables.
+///
+/// Strips Windows verbatim `\\?\` prefixes and normalizes forward slashes to backslashes on Windows
+/// drive-letter (`C:\...`) and UNC (`\\server\share`) paths so Visual Studio, `WinDbg`, `llvm-pdbutil`,
+/// and WPA/ETW resolve `.ml` source lines accurately.
+///
+/// # Arguments
+/// * `file` - Source filename or relative path.
+/// * `dir` - Source directory path string.
+///
+/// # Returns
+/// Normalized `(filename, directory)` pair.
+#[must_use]
+pub fn normalize_codeview_source_path(file: &str, dir: &str) -> (String, String) {
+    let stripped_dir = dir.strip_prefix(r"\\?\UNC\").map_or_else(
+        || {
+            dir.strip_prefix(r"\\?\")
+                .map_or_else(|| dir.to_owned(), str::to_owned)
+        },
+        |unc_rest| format!(r"\\{unc_rest}"),
+    );
+    let is_win_path = stripped_dir.starts_with(r"\\")
+        || stripped_dir.starts_with("//")
+        || (stripped_dir
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+            && stripped_dir.as_bytes().get(1) == Some(&b':'));
+    if !is_win_path {
+        return (file.to_owned(), stripped_dir);
+    }
+    let norm_file = file.replace('/', r"\");
+    let mut norm_dir = stripped_dir.replace('/', r"\");
+    while norm_dir.len() > 3 && norm_dir.ends_with('\\') {
+        let _ = norm_dir.pop();
+    }
+    (norm_file, norm_dir)
+}
+
+/// Bundles pass-execution configuration forwarded to [`Llvm23TargetBackend::run_llvm_passes_raw`].
+struct CodegenPassSpec<'a> {
+    /// Target [`TargetTriple`].
+    triple: &'a TargetTriple,
+    /// Compiler [`OptimizationLevel`].
+    opt_level: OptimizationLevel,
+    /// Target [`TargetCpuPolicy`].
+    cpu_policy: &'a TargetCpuPolicy,
+    /// Active [`GcRootLoweringMode`].
+    gc_mode: GcRootLoweringMode,
+    /// Active [`LtoMode`].
+    lto_mode: LtoMode,
+    /// Active [`PgoMode`].
+    pgo_mode: &'a PgoMode,
+    /// Diagnostic artifact filename.
+    artifact: &'a str,
+}
 
 /// Production [`LlvmTargetPort`] adapter backed by LLVM 23 and MLIR 23 C APIs with persistent context/layout caches.
 pub struct Llvm23TargetBackend {
@@ -809,8 +1089,12 @@ impl Llvm23TargetBackend {
                 return Ok(pair);
             }
         }
-        let (tm, triple_cstr) =
-            self.create_target_machine(triple, OptimizationLevel::O0, artifact)?;
+        let (tm, triple_cstr) = self.create_target_machine(
+            triple,
+            OptimizationLevel::O0,
+            &TargetCpuPolicy::GenericBaseline,
+            artifact,
+        )?;
         // SAFETY: `tm.0` is a valid non-null `LLVMTargetMachineRef`; `dl_ptr` and `td` are
         // disposed immediately after copying the NUL-terminated data layout into `dl_cstr`.
         let dl_cstr = unsafe {
@@ -829,11 +1113,12 @@ impl Llvm23TargetBackend {
         Ok((triple_cstr, dl_cstr))
     }
 
-    /// Resolves `triple` and constructs a PIC [`OwnedTargetMachine`] paired with its [`CString`].
+    /// Resolves `triple` and constructs a PIC [`OwnedTargetMachine`] via `LLVMCreateTargetMachineWithOptions`.
     ///
     /// # Arguments
     /// * `triple` - Validated [`TargetTriple`].
     /// * `opt_level` - Compiler [`OptimizationLevel`].
+    /// * `cpu_policy` - Microarchitectural [`TargetCpuPolicy`].
     /// * `artifact` - Source unit filename for diagnostic context.
     ///
     /// # Returns
@@ -845,9 +1130,13 @@ impl Llvm23TargetBackend {
         &self,
         triple: &TargetTriple,
         opt_level: OptimizationLevel,
+        cpu_policy: &TargetCpuPolicy,
         artifact: &str,
     ) -> OlangResult<(OwnedTargetMachine, CString)> {
         let triple_cstr = cstring_for_codegen(triple.as_str(), triple.as_str(), artifact)?;
+        let (raw_cpu, raw_features) = resolve_cpu_and_features_strings(triple, cpu_policy);
+        let c_cpu = cstring_for_codegen(&raw_cpu, triple.as_str(), artifact)?;
+        let c_features = cstring_for_codegen(&raw_features, triple.as_str(), artifact)?;
         let mut target_ref: ffi::LLVMTargetRef = std::ptr::null_mut();
         let mut err_msg: *mut c_char = std::ptr::null_mut();
 
@@ -873,18 +1162,16 @@ impl Llvm23TargetBackend {
         let tm_ptr = if self.fault == BackendFault::NullTargetMachine {
             std::ptr::null_mut()
         } else {
-            // SAFETY: `target_ref` was populated by `LLVMGetTargetFromTriple` above; CPU and feature
-            // strings are static NUL-terminated C strings; PIC relocation is used across all targets.
+            // SAFETY: `target_ref` was populated by `LLVMGetTargetFromTriple`; `tm_opts` is RAII disposed
+            // immediately after `LLVMCreateTargetMachineWithOptions` copies all configuration strings.
             unsafe {
-                ffi::LLVMCreateTargetMachine(
-                    target_ref,
-                    triple_cstr.as_ptr(),
-                    c"".as_ptr(),
-                    c"".as_ptr(),
-                    cg_opt,
-                    ffi::LLVM_RELOC_PIC,
-                    ffi::LLVM_CODE_MODEL_DEFAULT,
-                )
+                let tm_opts = OwnedTargetMachineOptions(ffi::LLVMCreateTargetMachineOptions());
+                ffi::LLVMTargetMachineOptionsSetCPU(tm_opts.0, c_cpu.as_ptr());
+                ffi::LLVMTargetMachineOptionsSetFeatures(tm_opts.0, c_features.as_ptr());
+                ffi::LLVMTargetMachineOptionsSetCodeGenOptLevel(tm_opts.0, cg_opt);
+                ffi::LLVMTargetMachineOptionsSetRelocMode(tm_opts.0, ffi::LLVM_RELOC_PIC);
+                ffi::LLVMTargetMachineOptionsSetCodeModel(tm_opts.0, ffi::LLVM_CODE_MODEL_DEFAULT);
+                ffi::LLVMCreateTargetMachineWithOptions(target_ref, triple_cstr.as_ptr(), tm_opts.0)
             }
         };
 
@@ -892,44 +1179,35 @@ impl Llvm23TargetBackend {
             return Err(OlangError::LlvmCodegen {
                 target_triple: triple.as_str().to_owned(),
                 artifact: artifact.to_owned(),
-                reason: String::from("LLVMCreateTargetMachine returned null"),
+                reason: String::from("LLVMCreateTargetMachineWithOptions returned null"),
             });
         }
         Ok((OwnedTargetMachine(tm_ptr), triple_cstr))
     }
 
-    /// Runs LLVM 23's `PassBuilder` pipeline on `llvm_mod` with vectorization/unrolling enabled at `O2`/`O3`.
+    /// Runs LLVM 23's `PassBuilder` pipeline on `llvm_mod` with vectorization, LTO, PGO, and statepoints.
     ///
     /// # Arguments
     /// * `llvm_mod` - Validated `LLVMModuleRef` to optimize in place.
-    /// * `triple` - Validated [`TargetTriple`].
-    /// * `opt_level` - Compiler [`OptimizationLevel`].
-    /// * `gc_mode` - Active [`GcRootLoweringMode`].
-    /// * `lto_mode` - Active [`LtoMode`].
-    /// * `artifact` - Source unit filename for diagnostics.
+    /// * `spec` - [`CodegenPassSpec`] carrying target, opt level, CPU, GC, LTO, and PGO configuration.
     ///
     /// # Errors
-    /// Returns [`OlangError::LlvmCodegen`] if target machine creation or `LLVMRunPasses` fails.
+    /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::PgoProfile`] if profile validation or `LLVMRunPasses` fails.
     fn run_llvm_passes_raw(
         &self,
         llvm_mod: LLVMModuleRef,
-        triple: &TargetTriple,
-        opt_level: OptimizationLevel,
-        gc_mode: GcRootLoweringMode,
-        lto_mode: LtoMode,
-        artifact: &str,
+        spec: &CodegenPassSpec<'_>,
     ) -> OlangResult<()> {
-        let (tm, _triple_cstr) = self.create_target_machine(triple, opt_level, artifact)?;
-        let opt_passes = if self.fault == BackendFault::InvalidPassPipeline {
-            c"not-a-valid-llvm-23-pass"
-        } else {
-            opt_pipeline_cstr(opt_level, lto_mode)
-        };
-
+        let (tm, _triple_cstr) = self.create_target_machine(
+            spec.triple,
+            spec.opt_level,
+            spec.cpu_policy,
+            spec.artifact,
+        )?;
         // SAFETY: `tm.0` is a valid non-null LLVM 23 target machine; `pb_opts` is RAII disposed.
         let pb_opts = unsafe {
             let opts = OwnedPassBuilderOptions(ffi::LLVMCreatePassBuilderOptions());
-            if VECTORIZED_OPT_LEVELS.contains(&opt_level) {
+            if VECTORIZED_OPT_LEVELS.contains(&spec.opt_level) {
                 ffi::LLVMPassBuilderOptionsSetLoopVectorization(opts.0, 1);
                 ffi::LLVMPassBuilderOptionsSetSLPVectorization(opts.0, 1);
                 ffi::LLVMPassBuilderOptionsSetLoopUnrolling(opts.0, 1);
@@ -937,16 +1215,53 @@ impl Llvm23TargetBackend {
             opts
         };
 
-        run_single_pass_pipeline(llvm_mod, opt_passes, tm.0, pb_opts.0, triple, artifact)?;
-        if gc_mode == GcRootLoweringMode::StatepointStackmaps {
+        match spec.pgo_mode {
+            PgoMode::Disabled => {}
+            PgoMode::InstrumentGenerate(_) => {
+                run_single_pass_pipeline(
+                    llvm_mod,
+                    c"pgo-instr-gen,instrprof",
+                    tm.0,
+                    pb_opts.0,
+                    spec.triple,
+                    spec.artifact,
+                )?;
+            }
+            PgoMode::ProfileUse(profdata_path) => {
+                validate_pgo_profdata(&StdFs, profdata_path)?;
+                run_pgo_instr_use_pass(
+                    llvm_mod,
+                    profdata_path,
+                    tm.0,
+                    pb_opts.0,
+                    spec.triple,
+                    spec.artifact,
+                )?;
+            }
+        }
+
+        let opt_passes = if self.fault == BackendFault::InvalidPassPipeline {
+            c"not-a-valid-llvm-23-pass"
+        } else {
+            opt_pipeline_cstr(spec.opt_level, spec.lto_mode)
+        };
+        run_single_pass_pipeline(
+            llvm_mod,
+            opt_passes,
+            tm.0,
+            pb_opts.0,
+            spec.triple,
+            spec.artifact,
+        )?;
+        if spec.gc_mode == GcRootLoweringMode::StatepointStackmaps {
             scalarize_vector_inttoptrs_for_statepoints(llvm_mod);
             run_single_pass_pipeline(
                 llvm_mod,
                 c"rewrite-statepoints-for-gc,function(dce)",
                 tm.0,
                 pb_opts.0,
-                triple,
-                artifact,
+                spec.triple,
+                spec.artifact,
             )?;
         }
         Ok(())
@@ -956,8 +1271,7 @@ impl Llvm23TargetBackend {
     ///
     /// # Arguments
     /// * `llvm_mod` - Validated `LLVMModuleRef` to emit.
-    /// * `triple` - Validated [`TargetTriple`].
-    /// * `opt_level` - Compiler [`OptimizationLevel`].
+    /// * `target` - Tuple `(triple, opt_level, cpu_policy)` configuring target machine codegen.
     /// * `artifact` - Diagnostic artifact filename.
     /// * `file_type` - `LLVM_ASSEMBLY_FILE` or `LLVM_OBJECT_FILE`.
     ///
@@ -969,12 +1283,13 @@ impl Llvm23TargetBackend {
     fn emit_target_buffer_raw(
         &self,
         llvm_mod: LLVMModuleRef,
-        triple: &TargetTriple,
-        opt_level: OptimizationLevel,
+        target: (&TargetTriple, OptimizationLevel, &TargetCpuPolicy),
         artifact: &str,
         file_type: c_uint,
     ) -> OlangResult<Vec<u8>> {
-        let (tm, _triple_cstr) = self.create_target_machine(triple, opt_level, artifact)?;
+        let (triple, opt_level, cpu_policy) = target;
+        let (tm, _triple_cstr) =
+            self.create_target_machine(triple, opt_level, cpu_policy, artifact)?;
 
         let mut err_msg: *mut c_char = std::ptr::null_mut();
         let mut mem_buf: LLVMMemoryBufferRef = std::ptr::null_mut();
@@ -1077,10 +1392,11 @@ impl Llvm23TargetBackend {
         let triple_str = spec.target_triple.as_str();
         let (c_triple, dl_cstr) =
             self.resolve_target_data_layout_cstr(&spec.target_triple, STARTUP_ARTIFACT_NAME)?;
-        let bin_fmt = StartupBinaryFormat::from_triple(triple_str);
-        let c_stackmap_sym = match &spec.stackmap_symbol {
-            Some(sym) => {
-                let ir_sym = if bin_fmt == StartupBinaryFormat::MachO && sym == "__LLVM_StackMaps" {
+        let obj_fmt = spec.target_triple.object_format();
+        let c_stackmap_sym = match (obj_fmt, &spec.stackmap_symbol) {
+            (ObjectContainerFormat::CoffPe, _) | (_, None) => None,
+            (ObjectContainerFormat::MachO, Some(sym)) => {
+                let ir_sym = if sym == "__LLVM_StackMaps" {
                     "_LLVM_StackMaps"
                 } else {
                     sym.as_str()
@@ -1091,7 +1407,11 @@ impl Llvm23TargetBackend {
                     STARTUP_ARTIFACT_NAME,
                 )?)
             }
-            None => None,
+            (ObjectContainerFormat::Elf, Some(sym)) => Some(cstring_for_codegen(
+                sym.as_str(),
+                triple_str,
+                STARTUP_ARTIFACT_NAME,
+            )?),
         };
         let mut c_init_syms = Vec::with_capacity(spec.unit_init_symbols.len());
         for sym in &spec.unit_init_symbols {
@@ -1121,7 +1441,7 @@ impl Llvm23TargetBackend {
             populate_startup_functions(
                 llvm_ctx,
                 llvm_mod,
-                bin_fmt,
+                obj_fmt,
                 c_stackmap_sym.as_deref(),
                 &c_init_syms,
                 at_exit_policy,
@@ -1130,38 +1450,13 @@ impl Llvm23TargetBackend {
                 owned.module,
                 FramePointerMode::default_for_target(&spec.target_triple),
             );
+            if obj_fmt == ObjectContainerFormat::CoffPe {
+                apply_coff_uwtable_attributes(owned.context, owned.module);
+            }
+            apply_object_comdats(owned.module, obj_fmt);
             owned
         };
         Ok(owned)
-    }
-}
-
-/// Binary object container family governing `StackMap` symbol mangling and section sentinels.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StartupBinaryFormat {
-    /// Apple Darwin/macOS Mach-O container (`_` symbol prefixing).
-    MachO,
-    /// Non-Mach-O (ELF/COFF) container with verbatim symbol names.
-    NonMachO,
-}
-
-impl StartupBinaryFormat {
-    /// Classifies `raw_triple` into [`Self::MachO`] or [`Self::NonMachO`].
-    ///
-    /// # Arguments
-    /// * `raw_triple` - Target triple string slice.
-    ///
-    /// # Returns
-    /// [`Self::MachO`] for Darwin/macOS triples, otherwise [`Self::NonMachO`].
-    fn from_triple(raw_triple: &str) -> Self {
-        if ["darwin", "macos"]
-            .iter()
-            .any(|os_tag| raw_triple.contains(os_tag))
-        {
-            Self::MachO
-        } else {
-            Self::NonMachO
-        }
     }
 }
 
@@ -1180,7 +1475,7 @@ enum StdlibAtExitPolicy {
 /// * `llvm_ctx` - Active `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
 /// * `builder` - Active `LLVMBuilderRef` positioned inside `@olang_program_entry`.
-/// * `bin_fmt` - Target [`StartupBinaryFormat`].
+/// * `obj_fmt` - Target [`ObjectContainerFormat`] (`MachO` or `Elf`; omitted on `CoffPe`).
 /// * `sm_cstr` - Validated `StackMap` start symbol name.
 ///
 /// # Safety
@@ -1189,7 +1484,7 @@ unsafe fn emit_startup_stackmap_registration(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
     builder: LLVMBuilderRef,
-    bin_fmt: StartupBinaryFormat,
+    obj_fmt: ObjectContainerFormat,
     sm_cstr: &CStr,
 ) {
     // SAFETY: Caller guarantees live `llvm_ctx`, `llvm_mod`, and `builder` handles in the same context.
@@ -1199,7 +1494,7 @@ unsafe fn emit_startup_stackmap_registration(
         let i64_ty = LLVMInt64TypeInContext(llvm_ctx);
         let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
 
-        if bin_fmt == StartupBinaryFormat::NonMachO {
+        if obj_fmt == ObjectContainerFormat::Elf {
             let sentinel_arr_ty = LLVMArrayType2(i64_ty, 2);
             let mut sentinel_vals = [LLVMConstInt(i64_ty, 3, 0), LLVMConstInt(i64_ty, 0, 0)];
             let sentinel_init = LLVMConstArray2(i64_ty, sentinel_vals.as_mut_ptr(), 2);
@@ -1241,8 +1536,8 @@ unsafe fn emit_startup_stackmap_registration(
 /// # Arguments
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-/// * `bin_fmt` - Target [`StartupBinaryFormat`].
-/// * `stackmap_sym` - Optional validated `StackMap` symbol name.
+/// * `obj_fmt` - Target [`ObjectContainerFormat`].
+/// * `stackmap_sym` - Optional validated `StackMap` symbol name (`None` on `CoffPe`).
 /// * `c_init_syms` - Ordered `@<Unit>__init` function names.
 /// * `at_exit_policy` - [`StdlibAtExitPolicy`] controlling `@olang_prim_Stdlib_do_at_exit`.
 ///
@@ -1251,7 +1546,7 @@ unsafe fn emit_startup_stackmap_registration(
 unsafe fn populate_startup_functions(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
-    bin_fmt: StartupBinaryFormat,
+    obj_fmt: ObjectContainerFormat,
     stackmap_sym: Option<&CStr>,
     c_init_syms: &[CString],
     at_exit_policy: StdlibAtExitPolicy,
@@ -1280,7 +1575,7 @@ unsafe fn populate_startup_functions(
         LLVMPositionBuilderAtEnd(builder.0, entry_bb);
 
         if let Some(sm_cstr) = stackmap_sym {
-            emit_startup_stackmap_registration(llvm_ctx, llvm_mod, builder.0, bin_fmt, sm_cstr);
+            emit_startup_stackmap_registration(llvm_ctx, llvm_mod, builder.0, obj_fmt, sm_cstr);
         }
 
         let ds_param = LLVMGetParam(entry_fn, 0);
@@ -1415,14 +1710,61 @@ const fn codegen_opt_level(opt_level: OptimizationLevel) -> c_uint {
 /// Static `&'static CStr` pipeline descriptor.
 const fn opt_pipeline_cstr(opt_level: OptimizationLevel, lto_mode: LtoMode) -> &'static CStr {
     match (lto_mode, opt_level) {
-        (LtoMode::Disabled | LtoMode::ThinLto, OptimizationLevel::O0) => c"default<O0>",
+        (LtoMode::Disabled | LtoMode::ThinLto | LtoMode::FullLto, OptimizationLevel::O0) => {
+            c"default<O0>"
+        }
         (LtoMode::Disabled, OptimizationLevel::O1) => c"default<O1>",
         (LtoMode::Disabled, OptimizationLevel::O2) => c"default<O2>",
         (LtoMode::Disabled, OptimizationLevel::O3) => c"default<O3>",
         (LtoMode::ThinLto, OptimizationLevel::O1) => c"thinlto-pre-link<O1>",
         (LtoMode::ThinLto, OptimizationLevel::O2) => c"thinlto-pre-link<O2>",
         (LtoMode::ThinLto, OptimizationLevel::O3) => c"thinlto-pre-link<O3>",
+        (LtoMode::FullLto, OptimizationLevel::O1) => c"lto-pre-link<O1>",
+        (LtoMode::FullLto, OptimizationLevel::O2) => c"lto-pre-link<O2>",
+        (LtoMode::FullLto, OptimizationLevel::O3) => c"lto-pre-link<O3>",
     }
+}
+
+/// Configures `-pgo-test-profile-file=<profdata_path>` under [`PGO_CLI_LOCK`] and runs `pgo-instr-use`.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `profdata_path` - Validated `.profdata` filesystem path.
+/// * `tm` - Target `LLVMTargetMachineRef`.
+/// * `pb_opts` - Configured `LLVMPassBuilderOptionsRef`.
+/// * `triple` - Validated [`TargetTriple`] for diagnostics.
+/// * `artifact` - Source unit filename for diagnostics.
+///
+/// # Errors
+/// Returns [`OlangError::LlvmCodegen`] if `LLVMRunPasses` fails on `pgo-instr-use`.
+fn run_pgo_instr_use_pass(
+    llvm_mod: LLVMModuleRef,
+    profdata_path: &Path,
+    tm: ffi::LLVMTargetMachineRef,
+    pb_opts: ffi::LLVMPassBuilderOptionsRef,
+    triple: &TargetTriple,
+    artifact: &str,
+) -> OlangResult<()> {
+    let path_str = profdata_path.to_string_lossy().into_owned();
+    let flag_cstr = cstring_for_codegen(
+        &format!("-pgo-test-profile-file={path_str}"),
+        triple.as_str(),
+        artifact,
+    )?;
+    {
+        let mut guard = PGO_CLI_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.as_deref() != Some(path_str.as_str()) {
+            let argv = [c"olang".as_ptr(), flag_cstr.as_ptr()];
+            // SAFETY: `argv` holds 2 valid NUL-terminated C string pointers; serialized by `PGO_CLI_LOCK`.
+            unsafe {
+                ffi::LLVMParseCommandLineOptions(2, argv.as_ptr(), c"olang-pgo".as_ptr());
+            }
+            *guard = Some(path_str);
+        }
+    }
+    run_single_pass_pipeline(llvm_mod, c"pgo-instr-use", tm, pb_opts, triple, artifact)
 }
 
 /// Runs a single NUL-terminated LLVM 23 `PassBuilder` pipeline over `llvm_mod`.
@@ -1701,6 +2043,7 @@ fn finalize_translated_llvm_module(
         module: llvm_mod,
     };
 
+    let obj_fmt = request.target_triple.object_format();
     configure_module_target_and_source(
         owned.module,
         triple_cstr,
@@ -1710,18 +2053,229 @@ fn finalize_translated_llvm_module(
     apply_frame_pointer_attributes(owned.module, request.frame_pointer);
     apply_slow_path_cold_attributes(owned.context, owned.module);
     apply_unnamed_addr_to_local_constants(owned.module);
+    if obj_fmt == ObjectContainerFormat::CoffPe {
+        apply_coff_uwtable_attributes(owned.context, owned.module);
+        if request.target_triple.arch_family() == TargetArchFamily::X86_64 {
+            remap_win64_tailcc_to_ghccc(owned.module);
+        }
+    }
+    apply_object_comdats(owned.module, obj_fmt);
     if request.gc_mode == GcRootLoweringMode::StatepointStackmaps {
         mark_musttail_calls_gc_leaf(owned.context, owned.module);
     }
-    if request.debug_info == DebugInfoMode::DwarfLineTables {
-        attach_dwarf_line_tables(owned.context, owned.module, request);
+    match request.debug_info {
+        DebugInfoMode::Disabled => {}
+        DebugInfoMode::DwarfLineTables => {
+            attach_dwarf_line_tables(owned.context, owned.module, request);
+        }
+        DebugInfoMode::CodeViewPdb => {
+            attach_codeview_debug_tables(owned.context, owned.module, request);
+        }
     }
 
     Ok(LlvmIrModule(LlvmIrModuleInner::Native(owned)))
 }
 
-/// Marks `musttail` call sites with `"gc-leaf-function"` so `RewriteStatepointsForGC` preserves
-/// constant-space mutual tail calls (the caller frame is already retired at a `musttail` jump).
+/// Attaches `uwtable(sync)` (`UWTableKind::Sync = 1`) to all defined functions on COFF/PE targets.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+fn apply_coff_uwtable_attributes(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) {
+    let attr_name = b"uwtable";
+    // SAFETY: `llvm_ctx` and `llvm_mod` are valid live LLVM 23 handles; attaches `uwtable(sync)` (`1`)
+    // to every defined function so COFF `.obj` emission generates `.pdata` and `.xdata` SEH tables.
+    unsafe {
+        let uw_kind =
+            LLVMGetEnumAttributeKindForName(attr_name.as_ptr().cast::<c_char>(), attr_name.len());
+        let uw_attr = LLVMCreateEnumAttribute(llvm_ctx, uw_kind, 1);
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            if LLVMIsDeclaration(func) == 0 {
+                LLVMAddAttributeAtIndex(func, ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX, uw_attr);
+            }
+            func = LLVMGetNextFunction(func);
+        }
+    }
+}
+
+/// Remaps `LLVMTailCallConv` (`18`) functions and call instructions to `LLVMGHCCallConv` (`10`)
+/// on `x86_64-*-windows-msvc`, bypassing Win64's 32-byte shadow space and 4-register ceiling while
+/// guaranteeing constant-stack sibling `jmp` tail calls across differing parameter counts.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+fn remap_win64_tailcc_to_ghccc(llvm_mod: LLVMModuleRef) {
+    // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; mutates calling-convention discriminants in place.
+    unsafe {
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            if ffi::LLVMGetFunctionCallConv(func) == ffi::LLVM_TAIL_CALL_CONV {
+                ffi::LLVMSetFunctionCallConv(func, ffi::LLVM_GHC_CALL_CONV);
+            }
+            let mut bb = LLVMGetFirstBasicBlock(func);
+            while !bb.is_null() {
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    let call = ffi::LLVMIsACallInst(inst);
+                    if !call.is_null()
+                        && ffi::LLVMGetInstructionCallConv(call) == ffi::LLVM_TAIL_CALL_CONV
+                    {
+                        ffi::LLVMSetInstructionCallConv(call, ffi::LLVM_GHC_CALL_CONV);
+                    }
+                    inst = LLVMGetNextInstruction(inst);
+                }
+                bb = LLVMGetNextBasicBlock(bb);
+            }
+            func = LLVMGetNextFunction(func);
+        }
+    }
+}
+
+/// Attaches a self-named COMDAT group with `selection_kind` to `global_obj` when unnamed/unset checks pass.
+///
+/// # Arguments
+/// * `llvm_mod` - Owning `LLVMModuleRef`.
+/// * `global_obj` - Defined `LLVMValueRef` (`Function` or `GlobalVariable`).
+/// * `selection_kind` - `LLVM_ANY_COMDAT_SELECTION_KIND` or `LLVM_NO_DEDUPLICATE_COMDAT_SELECTION_KIND`.
+///
+/// # Safety
+/// Caller must pass valid `llvm_mod` and defined `global_obj` handles in the same module.
+unsafe fn attach_self_named_comdat(
+    llvm_mod: LLVMModuleRef,
+    global_obj: mlir_sys::LLVMValueRef,
+    selection_kind: c_uint,
+) {
+    // SAFETY: Caller guarantees valid `llvm_mod` and named `global_obj`; appends NUL terminator.
+    unsafe {
+        let mut name_len: usize = 0;
+        let name_ptr = LLVMGetValueName2(global_obj, std::ptr::from_mut(&mut name_len));
+        let name_bytes = std::slice::from_raw_parts(name_ptr.cast::<u8>(), name_len);
+        let mut nul_buf = Vec::with_capacity(name_len.saturating_add(1));
+        nul_buf.extend_from_slice(name_bytes);
+        nul_buf.push(0_u8);
+        let comdat = ffi::LLVMGetOrInsertComdat(llvm_mod, nul_buf.as_ptr().cast::<c_char>());
+        ffi::LLVMSetComdatSelectionKind(comdat, selection_kind);
+        ffi::LLVMSetComdat(global_obj, comdat);
+    }
+}
+
+/// Attaches per-function and per-data COMDAT groups on `CoffPe` and `Elf` targets (`comdat any` for
+/// `weak_odr`/`linkonce_odr` wrappers, `comdat nodeduplicate` for external definitions).
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `obj_fmt` - Target [`ObjectContainerFormat`].
+fn apply_object_comdats(llvm_mod: LLVMModuleRef, obj_fmt: ObjectContainerFormat) {
+    if obj_fmt == ObjectContainerFormat::MachO {
+        return;
+    }
+    // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; inspects linkages and attaches COMDATs
+    // only to defined global objects without custom explicit sections.
+    unsafe {
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            if LLVMIsDeclaration(func) == 0 {
+                let linkage = ffi::LLVMGetLinkage(func);
+                if ODR_ANY_COMDAT_LINKAGES.contains(&linkage) {
+                    attach_self_named_comdat(llvm_mod, func, ffi::LLVM_ANY_COMDAT_SELECTION_KIND);
+                } else if linkage == ffi::LLVM_EXTERNAL_LINKAGE {
+                    attach_self_named_comdat(
+                        llvm_mod,
+                        func,
+                        ffi::LLVM_NO_DEDUPLICATE_COMDAT_SELECTION_KIND,
+                    );
+                }
+            }
+            func = LLVMGetNextFunction(func);
+        }
+        let mut gv = LLVMGetFirstGlobal(llvm_mod);
+        while !gv.is_null() {
+            if LLVMIsDeclaration(gv) == 0 {
+                let sec_ptr = LLVMGetSection(gv);
+                let has_custom_sec = !sec_ptr.is_null() && *sec_ptr != 0;
+                if !has_custom_sec {
+                    let linkage = ffi::LLVMGetLinkage(gv);
+                    if ODR_ANY_COMDAT_LINKAGES.contains(&linkage) {
+                        attach_self_named_comdat(llvm_mod, gv, ffi::LLVM_ANY_COMDAT_SELECTION_KIND);
+                    } else if linkage == ffi::LLVM_EXTERNAL_LINKAGE {
+                        attach_self_named_comdat(
+                            llvm_mod,
+                            gv,
+                            ffi::LLVM_NO_DEDUPLICATE_COMDAT_SELECTION_KIND,
+                        );
+                    }
+                }
+            }
+            gv = LLVMGetNextGlobal(gv);
+        }
+    }
+}
+
+/// Checks whether defined `func` contains zero `alloca` instructions in its entry basic block.
+///
+/// # Arguments
+/// * `func` - Defined `LLVMValueRef` function.
+///
+/// # Returns
+/// `true` iff no `AllocaInst` appears in `func`'s entry basic block.
+///
+/// # Safety
+/// Caller must pass a valid defined function `LLVMValueRef`.
+unsafe fn function_has_no_entry_allocas(func: mlir_sys::LLVMValueRef) -> bool {
+    // SAFETY: Caller guarantees `func` is a valid defined `LLVMValueRef`.
+    unsafe {
+        let entry_bb = LLVMGetFirstBasicBlock(func);
+        let mut inst = LLVMGetFirstInstruction(entry_bb);
+        while !inst.is_null() {
+            if !LLVMIsAAllocaInst(inst).is_null() {
+                return false;
+            }
+            inst = LLVMGetNextInstruction(inst);
+        }
+        true
+    }
+}
+
+/// Checks whether `call` is a `musttail` call or a retired `tailcc`/`ghccc` `tail` call immediately
+/// followed by `ret` of `call` inside an `alloca`-free function.
+///
+/// # Arguments
+/// * `call` - Non-null `CallInst` `LLVMValueRef`.
+/// * `no_entry_allocas` - Whether the enclosing function has zero entry `alloca`s.
+///
+/// # Returns
+/// `true` iff the caller frame is retired at `call` and needs no `gc.statepoint` wrapper.
+///
+/// # Safety
+/// Caller must pass a valid `CallInst` `LLVMValueRef`.
+unsafe fn is_retired_tail_call_for_statepoints(
+    call: mlir_sys::LLVMValueRef,
+    no_entry_allocas: bool,
+) -> bool {
+    // SAFETY: Caller guarantees `call` is a valid `CallInst`.
+    unsafe {
+        let tk = ffi::LLVMGetTailCallKind(call);
+        if tk == ffi::LLVM_TAIL_CALL_KIND_MUSTTAIL {
+            return true;
+        }
+        let cc = ffi::LLVMGetInstructionCallConv(call);
+        if tk != ffi::LLVM_TAIL_CALL_KIND_TAIL
+            || !no_entry_allocas
+            || (cc != ffi::LLVM_TAIL_CALL_CONV && cc != ffi::LLVM_GHC_CALL_CONV)
+        {
+            return false;
+        }
+        let next = LLVMGetNextInstruction(call);
+        if LLVMIsAReturnInst(next).is_null() {
+            return false;
+        }
+        LLVMGetNumOperands(next) == 0 || LLVMGetOperand(next, 0) == call
+    }
+}
+
+/// Marks `musttail` and retired `tailcc`/`ghccc` `tail` call sites with `"gc-leaf-function"` so
+/// `RewriteStatepointsForGC` preserves constant-space mutual tail calls across differing arities.
 ///
 /// # Arguments
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
@@ -1729,7 +2283,7 @@ fn finalize_translated_llvm_module(
 fn mark_musttail_calls_gc_leaf(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) {
     let key = "gc-leaf-function";
     // SAFETY: `llvm_ctx` and `llvm_mod` are valid live LLVM 23 handles; walks every instruction
-    // of every defined function and attaches `"gc-leaf-function"` only on `musttail` `CallInst`s.
+    // of every defined function and attaches `"gc-leaf-function"` on retired tail `CallInst`s.
     unsafe {
         let leaf_attr = ffi::LLVMCreateStringAttribute(
             llvm_ctx,
@@ -1741,13 +2295,13 @@ fn mark_musttail_calls_gc_leaf(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef
         let mut func = LLVMGetFirstFunction(llvm_mod);
         while !func.is_null() {
             if LLVMIsDeclaration(func) == 0 {
+                let no_allocas = function_has_no_entry_allocas(func);
                 let mut bb = LLVMGetFirstBasicBlock(func);
                 while !bb.is_null() {
                     let mut inst = LLVMGetFirstInstruction(bb);
                     while !inst.is_null() {
                         let call = ffi::LLVMIsACallInst(inst);
-                        if !call.is_null()
-                            && ffi::LLVMGetTailCallKind(call) == ffi::LLVM_TAIL_CALL_KIND_MUSTTAIL
+                        if !call.is_null() && is_retired_tail_call_for_statepoints(call, no_allocas)
                         {
                             ffi::LLVMAddCallSiteAttribute(
                                 call,
@@ -1851,21 +2405,56 @@ fn add_dwarf_module_flags(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) {
     }
 }
 
-/// Synthesizes DWARF v4 OCaml compile-unit, file, subprogram, and instruction line-table metadata.
+/// Attaches `"CodeView"` (`1`), `"CodeViewGHash"` (`1`), and `"Debug Info Version"` (`3`) module flags.
 ///
 /// # Arguments
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-/// * `request` - [`CodegenRequest`] carrying source unit file, directory, line, and opt-level metadata.
-fn attach_dwarf_line_tables(
+fn add_codeview_module_flags(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) {
+    let cv_key = "CodeView";
+    let ghash_key = "CodeViewGHash";
+    let debug_info_ver_key = "Debug Info Version";
+    // SAFETY: `llvm_ctx` and `llvm_mod` are valid live LLVM 23 handles; enables `.debug$S`,
+    // `.debug$T`, and `.debug$H` GHASH emission for `lld-link /DEBUG:GHASH` without DWARF flags.
+    unsafe {
+        let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
+        let one_md = LLVMValueAsMetadata(LLVMConstInt(i32_ty, 1, 0));
+        let debug_schema_ver = LLVMValueAsMetadata(LLVMConstInt(
+            i32_ty,
+            u64::from(ffi::LLVMDebugMetadataVersion()),
+            0,
+        ));
+        for (key, md) in [
+            (cv_key, one_md),
+            (ghash_key, one_md),
+            (debug_info_ver_key, debug_schema_ver),
+        ] {
+            mlir_sys::LLVMAddModuleFlag(
+                llvm_mod,
+                LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning,
+                key.as_ptr().cast::<c_char>(),
+                key.len(),
+                md,
+            );
+        }
+    }
+}
+
+/// Synthesizes `DIFile`, `DICompileUnit`, `DISubprogram`, and per-instruction `DILocation` nodes.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `file_and_dir` - `(source_filename, source_directory)` pair.
+/// * `request` - [`CodegenRequest`] carrying line and opt-level metadata.
+fn populate_debug_line_tables(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
+    file_and_dir: (&str, &str),
     request: &CodegenRequest,
 ) {
-    add_dwarf_module_flags(llvm_ctx, llvm_mod);
+    let (file_str, dir_str) = file_and_dir;
     let producer = concat!("olang ", env!("CARGO_PKG_VERSION"), " (LLVM 23)");
-    let file_str = request.source_unit.source_filename.as_str();
-    let dir_str = request.source_unit.source_directory.to_string_lossy();
     let base_line: c_uint =
         u32::try_from(request.source_unit.default_line.get()).unwrap_or(u32::MAX);
     let is_optimized: LLVMBool = i32::from(request.opt_level != OptimizationLevel::O0);
@@ -1953,6 +2542,41 @@ fn attach_dwarf_line_tables(
             func = LLVMGetNextFunction(func);
         }
     }
+}
+
+/// Synthesizes DWARF v4 OCaml compile-unit, file, subprogram, and instruction line-table metadata.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `request` - [`CodegenRequest`] carrying source unit file, directory, line, and opt-level metadata.
+fn attach_dwarf_line_tables(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    request: &CodegenRequest,
+) {
+    add_dwarf_module_flags(llvm_ctx, llvm_mod);
+    let file_str = request.source_unit.source_filename.as_str();
+    let dir_str = request.source_unit.source_directory.to_string_lossy();
+    populate_debug_line_tables(llvm_ctx, llvm_mod, (file_str, dir_str.as_ref()), request);
+}
+
+/// Synthesizes Microsoft `CodeView` + `.debug$H` GHASH debug tables with normalized Windows source paths.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `request` - [`CodegenRequest`] carrying source unit file, directory, line, and opt-level metadata.
+fn attach_codeview_debug_tables(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    request: &CodegenRequest,
+) {
+    add_codeview_module_flags(llvm_ctx, llvm_mod);
+    let raw_file = request.source_unit.source_filename.as_str();
+    let raw_dir = request.source_unit.source_directory.to_string_lossy();
+    let (norm_file, norm_dir) = normalize_codeview_source_path(raw_file, raw_dir.as_ref());
+    populate_debug_line_tables(llvm_ctx, llvm_mod, (&norm_file, &norm_dir), request);
 }
 
 impl LlvmTargetPort for Llvm23TargetBackend {
@@ -2049,14 +2673,16 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             }
         };
 
-        self.run_llvm_passes_raw(
-            native.module,
-            &request.target_triple,
-            request.opt_level,
-            request.gc_mode,
-            request.lto_mode,
+        let spec = CodegenPassSpec {
+            triple: &request.target_triple,
+            opt_level: request.opt_level,
+            cpu_policy: &request.cpu_policy,
+            gc_mode: request.gc_mode,
+            lto_mode: request.lto_mode,
+            pgo_mode: &request.pgo_mode,
             artifact,
-        )
+        };
+        self.run_llvm_passes_raw(native.module, &spec)
     }
 
     fn emit_machine_artifact(
@@ -2092,8 +2718,11 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             CodegenArtifactKind::TargetAssembly => {
                 let raw_bytes = self.emit_target_buffer_raw(
                     native.module,
-                    &request.target_triple,
-                    request.opt_level,
+                    (
+                        &request.target_triple,
+                        request.opt_level,
+                        &request.cpu_policy,
+                    ),
                     artifact,
                     ffi::LLVM_ASSEMBLY_FILE,
                 )?;
@@ -2108,7 +2737,7 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             }
             CodegenArtifactKind::NativeObject => {
                 if request.gc_mode == GcRootLoweringMode::StatepointStackmaps
-                    && StartupBinaryFormat::from_triple(triple_str) == StartupBinaryFormat::MachO
+                    && request.target_triple.object_format() == ObjectContainerFormat::MachO
                     && module_contains_gc_statepoints(native.module)
                 {
                     const MACHO_KEEP_STACKMAPS_ASM: &[u8] = b".no_dead_strip __LLVM_StackMaps\n";
@@ -2125,12 +2754,15 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                 let obj_bytes = match request.lto_mode {
                     LtoMode::Disabled => self.emit_target_buffer_raw(
                         native.module,
-                        &request.target_triple,
-                        request.opt_level,
+                        (
+                            &request.target_triple,
+                            request.opt_level,
+                            &request.cpu_policy,
+                        ),
                         artifact,
                         ffi::LLVM_OBJECT_FILE,
                     )?,
-                    LtoMode::ThinLto => self.emit_bitcode_buffer_raw(
+                    LtoMode::ThinLto | LtoMode::FullLto => self.emit_bitcode_buffer_raw(
                         native.module,
                         &request.target_triple,
                         artifact,
@@ -2197,21 +2829,26 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             LtoMode::Disabled => self
                 .emit_target_buffer_raw(
                     owned.module,
-                    &spec.target_triple,
-                    OptimizationLevel::O1,
+                    (
+                        &spec.target_triple,
+                        OptimizationLevel::O1,
+                        &TargetCpuPolicy::GenericBaseline,
+                    ),
                     STARTUP_ARTIFACT_NAME,
                     ffi::LLVM_OBJECT_FILE,
                 )
                 .map(CodegenOutput::NativeObject),
-            LtoMode::ThinLto => {
-                self.run_llvm_passes_raw(
-                    owned.module,
-                    &spec.target_triple,
-                    OptimizationLevel::O1,
-                    GcRootLoweringMode::ShadowStackFallback,
-                    LtoMode::ThinLto,
-                    STARTUP_ARTIFACT_NAME,
-                )?;
+            LtoMode::ThinLto | LtoMode::FullLto => {
+                let pass_spec = CodegenPassSpec {
+                    triple: &spec.target_triple,
+                    opt_level: OptimizationLevel::O1,
+                    cpu_policy: &TargetCpuPolicy::GenericBaseline,
+                    gc_mode: GcRootLoweringMode::ShadowStackFallback,
+                    lto_mode: spec.lto_mode,
+                    pgo_mode: &PgoMode::Disabled,
+                    artifact: STARTUP_ARTIFACT_NAME,
+                };
+                self.run_llvm_passes_raw(owned.module, &pass_spec)?;
                 self.emit_bitcode_buffer_raw(
                     owned.module,
                     &spec.target_triple,

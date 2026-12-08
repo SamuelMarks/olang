@@ -1,29 +1,31 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Integration and CLI binary tests achieving 100% function, line, region, and branch coverage for `olang-test`.
 
-use std::os::unix::fs::PermissionsExt;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
-    fs::{FsPort, InMemoryFs, StdFs},
+    fs::{FsPort, InMemoryFs},
     http::{ArchiveUrl, StubArchiveFetcher},
-    process::{CommandOutput, RecordedProcessRunner},
+    process::{CommandOutput, CommandSpec, ProcessPort, RecordedProcessRunner},
 };
 use olang_test::{
     ToolDiscoveryEnv,
     benchmark::{
         BENCHMARK_TABLE_END, BENCHMARK_TABLE_START, BenchmarkCliArgs, BenchmarkWorkloadRow,
-        CompilerModeMetrics, format_duration_ms, format_kib, format_mib, format_speed_ratio,
-        parse_hyperfine_json, parse_hyperfine_triplet_json, parse_scaled_u64,
+        CompilerModeMetrics, format_duration_ms, format_hyperfine_path, format_kib, format_mib,
+        format_speed_ratio, parse_hyperfine_json, parse_hyperfine_triplet_json, parse_scaled_u64,
         render_benchmark_table, upsert_benchmark_table_in_markdown,
     },
+    build_discovery_search_dirs, candidate_binary_names,
     cli::{CorpusSubcommand, OlangTestCommand},
     execute_olang_test,
     matrix::{
         MatrixOutputFormat, ReadinessMatrixReport, SuiteReadinessRow, compute_readiness_matrix,
     },
+    resolve_coverage_target_dir,
 };
 use olang_types::{
     modes::{
@@ -170,6 +172,52 @@ fn cli_parser_audits_lit_and_matrix_cover_all_branches() -> OlangResult<()> {
             && OlangTestCommand::parse(&args(&["matrix", "--format"]), root).is_err()
             && OlangTestCommand::parse(&args(&["matrix", "--bad"]), root).is_err(),
         "matrix parser",
+    )
+}
+
+/// Exercises CLI parsing for `pre-commit-lint`, `pre-commit-coverage`, and `pre-commit-test-shield`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected parser results.
+#[test]
+fn cli_parser_pre_commit_subcommands_cover_all_branches() -> OlangResult<()> {
+    let root = Path::new("/repo");
+    check(
+        OlangTestCommand::parse(&args(&["pre-commit-lint"]), root).is_ok()
+            && OlangTestCommand::parse(&args(&["pre-commit-lint", "--repo-root", "/r"]), root)
+                .is_ok()
+            && OlangTestCommand::parse(&args(&["pre-commit-lint", "--bad"]), root).is_err()
+            && OlangTestCommand::parse(&args(&["pre-commit-coverage"]), root).is_ok()
+            && OlangTestCommand::parse(
+                &args(&[
+                    "pre-commit-coverage",
+                    "--repo-root",
+                    "/r",
+                    "--target-dir",
+                    "/t",
+                ]),
+                root,
+            )
+            .is_ok()
+            && OlangTestCommand::parse(&args(&["pre-commit-coverage", "--repo-root"]), root)
+                .is_err()
+            && OlangTestCommand::parse(&args(&["pre-commit-coverage", "--target-dir"]), root)
+                .is_err()
+            && OlangTestCommand::parse(&args(&["pre-commit-coverage", "--bad"]), root).is_err()
+            && OlangTestCommand::parse(&args(&["pre-commit-test-shield"]), root).is_ok()
+            && OlangTestCommand::parse(
+                &args(&[
+                    "pre-commit-test-shield",
+                    "--repo-root",
+                    "/r",
+                    "--target-dir",
+                    "/t",
+                ]),
+                root,
+            )
+            .is_ok()
+            && OlangTestCommand::parse(&args(&["pre-commit-test-shield", "--bad"]), root).is_err(),
+        "pre-commit-* parsers",
     )
 }
 
@@ -1209,8 +1257,12 @@ fn exercise_hyperfine_json_and_table_rendering() -> OlangResult<()> {
             && format_speed_ratio(75, 100) == "0.75x"
             && format_speed_ratio(100, 0) == "100.00x"
             && format_mib(2_621_440) == "2.5 MiB"
-            && format_kib(4096) == "4 KiB",
-        "formatting helpers",
+            && format_kib(4096) == "4 KiB"
+            && format_hyperfine_path(Path::new(r"C:\work\bench\olang_o2_bin.exe"))
+                == "C:/work/bench/olang_o2_bin.exe"
+            && format_hyperfine_path(Path::new(r"C:\Program Files\olang\bin\olang.exe"))
+                == "\"C:/Program Files/olang/bin/olang.exe\"",
+        "formatting and hyperfine path helpers",
     )?;
 
     let empty_tbl = render_benchmark_table(&[], "5.5.2");
@@ -1281,7 +1333,7 @@ fn seed_benchmark_vfs(vfs: &InMemoryFs) -> OlangResult<()> {
     vfs.write_bytes(Path::new("/repo/suite/bench_02.ml"), b"let () = ()\n")?;
 
     let hf_json = br#"{"results":[{"summary":{"time_wall_clock":{"median":0.020,"stddev":0.001},"memory_peak_resident":{"median":3145728.0}}},{"summary":{"time_wall_clock":{"median":0.015,"stddev":0.001},"memory_peak_resident":{"median":2097152.0}}},{"summary":{"time_wall_clock":{"median":0.012,"stddev":0.001},"memory_peak_resident":{"median":2097152.0}}}]}"#;
-    for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
+    for exe in ["ocamlopt_bin.exe", "olang_o2_bin.exe", "olang_o3_bin.exe"] {
         vfs.write_bytes(&Path::new("/work/bench_01_0000").join(exe), &[0_u8; 4096])?;
     }
     for jf in ["compile_all.json", "run_all.json"] {
@@ -1483,10 +1535,10 @@ fn exercise_benchmark_workload_faults(
         )?;
     }
 
-    // Missing compiled binary `ocamlopt_bin`
+    // Missing compiled binary `ocamlopt_bin.exe`
     let missing_bin_fs = InMemoryFs::new();
     seed_benchmark_vfs(&missing_bin_fs)?;
-    missing_bin_fs.inject_io_failure("/work/bench_01_0000/ocamlopt_bin");
+    missing_bin_fs.inject_io_failure("/work/bench_01_0000/ocamlopt_bin.exe");
     push_ok(&runner, b"5.5.2\n");
     push_ok(&runner, b"");
     check(
@@ -1596,7 +1648,7 @@ fn exercise_benchmark_success_and_readonly_write(
     )?;
     vfs_nofilter.write_bytes(Path::new("/repo/suite/bench_01.ml"), b"let () = ()\n")?;
     let hf_json = br#"{"results":[{"median":0.010,"stddev":0.001,"memory_bytes":1048576},{"median":0.009,"stddev":0.001,"memory_bytes":1048576},{"median":0.008,"stddev":0.001,"memory_bytes":1048576}]}"#;
-    for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
+    for exe in ["ocamlopt_bin.exe", "olang_o2_bin.exe", "olang_o3_bin.exe"] {
         vfs_nofilter.write_bytes(&Path::new("/work/bench_01_0000").join(exe), &[0_u8; 2048])?;
     }
     for jf in ["compile_all.json", "run_all.json"] {
@@ -1614,107 +1666,442 @@ fn exercise_benchmark_success_and_readonly_write(
         .is_ok(),
         "unfiltered benchmark suite success",
     )?;
-    exercise_benchmark_readonly_write(&runner, hf_json, http)
+    exercise_benchmark_final_write_fault(env, base_args, http)
 }
 
-/// Exercises the final `fs.write_bytes(&args.markdown_out, ...)` error branch on a `0o555` directory.
+/// [`ProcessPort`] wrapper injecting an [`InMemoryFs`] fault on `fault_path` once subprocess execution starts.
+#[derive(Debug)]
+struct FaultPathOnProcess<'a> {
+    /// Underlying recorded subprocess queue.
+    inner: RecordedProcessRunner,
+    /// Target virtual filesystem to fault after initial preflight reads succeed.
+    vfs: &'a InMemoryFs,
+    /// Virtual path marked failing on the first subprocess invocation.
+    fault_path: &'a str,
+}
+
+impl ProcessPort for FaultPathOnProcess<'_> {
+    fn run_command(&self, spec: &CommandSpec) -> OlangResult<CommandOutput> {
+        self.vfs.inject_io_failure(self.fault_path);
+        self.inner.run_command(spec)
+    }
+}
+
+/// [`ProcessPort`] wrapper writing a synthetic `100.00%` `llvm-cov-summary.json` when `llvm-cov` runs.
+#[derive(Debug)]
+struct MockLlvmCovWriterRunner<'a> {
+    /// Underlying recorded subprocess queue.
+    inner: RecordedProcessRunner,
+    /// Target virtual filesystem receiving `summary_path`.
+    vfs: &'a InMemoryFs,
+    /// Virtual `llvm-cov-summary.json` path populated on `llvm-cov` execution.
+    summary_path: &'a Path,
+}
+
+impl ProcessPort for MockLlvmCovWriterRunner<'_> {
+    fn run_command(&self, spec: &CommandSpec) -> OlangResult<CommandOutput> {
+        let out = self.inner.run_command(spec)?;
+        if out.exit_code.is_success()
+            && spec.args.iter().any(|arg| arg.to_str() == Some("llvm-cov"))
+        {
+            self.vfs.write_bytes(
+                self.summary_path,
+                br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#,
+            )?;
+        }
+        Ok(out)
+    }
+}
+
+/// Exercises the final `fs.write_bytes(&args.markdown_out, ...)` error branch cross-platform via [`InMemoryFs`].
 ///
 /// # Arguments
-/// * `runner` - [`RecordedProcessRunner`] fixture.
-/// * `hf_json` - Canned `hyperfine` JSON payload bytes.
+/// * `env` - Shared [`ToolDiscoveryEnv`].
+/// * `base_args` - Baseline [`BenchmarkCliArgs`].
 /// * `http` - [`StubArchiveFetcher`] fixture.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
-fn exercise_benchmark_readonly_write(
-    runner: &RecordedProcessRunner,
-    hf_json: &[u8],
+fn exercise_benchmark_final_write_fault(
+    env: &ToolDiscoveryEnv,
+    base_args: &BenchmarkCliArgs,
     http: &StubArchiveFetcher,
 ) -> OlangResult<()> {
-    let std_fs = StdFs;
-    let tmp_ro = std::env::temp_dir().join(format!("olang_bench_ro_{}", std::process::id()));
-    let _ = std_fs.remove_dir_all(&tmp_ro);
-    std_fs.create_dir_all(&tmp_ro.join("suite"))?;
-    std_fs.create_dir_all(&tmp_ro.join("bin"))?;
-    std_fs.create_dir_all(&tmp_ro.join("md_dir"))?;
-    std_fs.create_dir_all(&tmp_ro.join("work").join("bench_01_0000"))?;
-    for bin in ["ocamlopt.opt", "olang", "hyperfine"] {
-        std_fs.write_bytes(&tmp_ro.join("bin").join(bin), b"BIN")?;
-    }
-    let ro_md = tmp_ro.join("md_dir").join("BENCHMARKS.md");
-    std_fs.write_bytes(
-        &ro_md,
-        format!("{BENCHMARK_TABLE_START}\n{BENCHMARK_TABLE_END}").as_bytes(),
-    )?;
-    std_fs.write_bytes(&tmp_ro.join("suite").join("bench_01.ml"), b"let () = ()\n")?;
-    for exe in ["ocamlopt_bin", "olang_o2_bin", "olang_o3_bin"] {
-        std_fs.write_bytes(&tmp_ro.join("work").join("bench_01_0000").join(exe), b"EXE")?;
-    }
-    for jf in ["compile_all.json", "run_all.json"] {
-        std_fs.write_bytes(&tmp_ro.join("work").join("bench_01_0000").join(jf), hf_json)?;
-    }
-    std::fs::set_permissions(
-        tmp_ro.join("md_dir"),
-        std::fs::Permissions::from_mode(0o555),
-    )
-    .map_err(|e| OlangError::io(tmp_ro.join("md_dir"), e))?;
-    let ro_env = ToolDiscoveryEnv {
-        scratch_root: SandboxDirPath::new(&tmp_ro)?,
-        current_exe: tmp_ro.join("bin").join("olang-test"),
-        search_dirs: vec![tmp_ro.join("bin")],
-    };
-    let unreadable_suite = tmp_ro.join("unreadable_suite");
-    std_fs.create_dir_all(&unreadable_suite)?;
-    std::fs::set_permissions(&unreadable_suite, std::fs::Permissions::from_mode(0o000))
-        .map_err(|e| OlangError::io(&unreadable_suite, e))?;
-    let missing_suite_args = BenchmarkCliArgs {
-        suite_dir: unreadable_suite.clone(),
-        markdown_out: ro_md.clone(),
-        work_dir: SandboxDirPath::new(tmp_ro.join("work_missing"))?,
-        warmup_runs: 0,
-        measured_runs: 1,
-        suite_filter: None,
-        olang_bin: None,
-        ocamlopt_bin: None,
-        hyperfine_bin: None,
-    };
-    let unreadable_res = execute_olang_test(
-        &OlangTestCommand::Benchmark(missing_suite_args),
-        &ro_env,
-        &std_fs,
-        runner,
-        http,
-    );
-    std::fs::set_permissions(&unreadable_suite, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| OlangError::io(&unreadable_suite, e))?;
+    let suite_fault_fs = InMemoryFs::new();
+    seed_benchmark_vfs(&suite_fault_fs)?;
+    suite_fault_fs.inject_io_failure("/repo/suite");
+    let suite_fault_runner = RecordedProcessRunner::new();
+    push_ok(&suite_fault_runner, b"5.5.2\n");
     check(
-        unreadable_res.is_err(),
-        "unreadable suite_dir list_files_recursive error",
+        execute_olang_test(
+            &OlangTestCommand::Benchmark(clone_val(base_args)),
+            env,
+            &suite_fault_fs,
+            &suite_fault_runner,
+            http,
+        )
+        .is_err(),
+        "suite_dir list_files_recursive fault",
     )?;
-    let ro_args = BenchmarkCliArgs {
-        suite_dir: tmp_ro.join("suite"),
-        markdown_out: ro_md,
-        work_dir: SandboxDirPath::new(tmp_ro.join("work"))?,
-        warmup_runs: 0,
-        measured_runs: 1,
-        suite_filter: None,
-        olang_bin: None,
-        ocamlopt_bin: None,
-        hyperfine_bin: None,
+
+    let vfs = InMemoryFs::new();
+    seed_benchmark_vfs(&vfs)?;
+    let fault_runner = FaultPathOnProcess {
+        inner: RecordedProcessRunner::new(),
+        vfs: &vfs,
+        fault_path: "/repo/BENCHMARKS.md",
     };
-    push_workload_responses(runner, b"1\n", b"1\n", b"1\n", 2);
-    let ro_res = execute_olang_test(
-        &OlangTestCommand::Benchmark(ro_args),
-        &ro_env,
-        &std_fs,
-        runner,
+    push_workload_responses(&fault_runner.inner, b"42\n", b"42\n", b"42\n", 2);
+    let res = execute_olang_test(
+        &OlangTestCommand::Benchmark(clone_val(base_args)),
+        env,
+        &vfs,
+        &fault_runner,
         http,
     );
-    std::fs::set_permissions(
-        tmp_ro.join("md_dir"),
-        std::fs::Permissions::from_mode(0o755),
+    check(res.is_err(), "final markdown_out write failure")
+}
+
+/// Exercises Windows `.exe` tool discovery, `SystemRoot\System32` search dirs, and fallback binary lookup.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected discovery results.
+#[test]
+fn windows_exe_tool_discovery_covers_all_branches() -> OlangResult<()> {
+    check(
+        candidate_binary_names("olang") == vec![String::from("olang"), String::from("olang.exe")]
+            && candidate_binary_names("ocamlc.opt")
+                == vec![String::from("ocamlc.opt"), String::from("ocamlc.opt.exe")]
+            && candidate_binary_names("olang.exe") == vec![String::from("olang.exe")]
+            && candidate_binary_names("OLANG.EXE") == vec![String::from("OLANG.EXE")],
+        "candidate_binary_names handles extensionless, .opt, and .exe/.EXE inputs",
+    )?;
+
+    let minimal_dirs = build_discovery_search_dirs(None, None);
+    let windows_dirs = build_discovery_search_dirs(
+        Some(OsStr::new("/custom/llvm/bin")),
+        Some(OsStr::new("/Windows")),
+    );
+    check(
+        minimal_dirs.contains(&PathBuf::from("/usr/bin"))
+            && !minimal_dirs.contains(&PathBuf::from("/Windows/System32"))
+            && windows_dirs.contains(&PathBuf::from("/custom/llvm/bin"))
+            && windows_dirs.contains(&PathBuf::from("/Windows/System32")),
+        "build_discovery_search_dirs appends PATH, SystemRoot/System32, and /usr/bin",
+    )?;
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(Path::new("/cargo/bin/olang-fc1.exe"), b"MZ")?;
+    vfs.write_bytes(Path::new("/llvm23/bin/FileCheck.exe"), b"MZ")?;
+    vfs.write_bytes(Path::new("/opam/bin/ocamlc.opt.exe"), b"MZ")?;
+    vfs.write_bytes(Path::new("/Windows/System32/curl.exe"), b"MZ")?;
+
+    let env = ToolDiscoveryEnv {
+        scratch_root: SandboxDirPath::new("/sb")?,
+        current_exe: PathBuf::from("/cargo/bin/olang-test.exe"),
+        search_dirs: vec![
+            PathBuf::from("/llvm23/bin"),
+            PathBuf::from("/opam/bin"),
+            PathBuf::from("/Windows/System32"),
+        ],
+    };
+    check(
+        env.resolve_binary("t", "olang-fc1", None, &vfs)? == Path::new("/cargo/bin/olang-fc1.exe")
+            && env.resolve_binary("t", "olang-fc1.exe", None, &vfs)?
+                == Path::new("/cargo/bin/olang-fc1.exe")
+            && env.resolve_binary("t", "FileCheck", None, &vfs)?
+                == Path::new("/llvm23/bin/FileCheck.exe")
+            && env.resolve_binary("t", "ocamlc.opt", None, &vfs)?
+                == Path::new("/opam/bin/ocamlc.opt.exe")
+            && env.resolve_binary_or_fallback("curl", &vfs)
+                == Path::new("/Windows/System32/curl.exe")
+            && env.resolve_binary_or_fallback("missing-tool", &vfs) == Path::new("missing-tool"),
+        "resolve_binary and resolve_binary_or_fallback discover .exe tools deterministically",
     )
-    .map_err(|e| OlangError::io(tmp_ro.join("md_dir"), e))?;
-    std_fs.remove_dir_all(&tmp_ro)?;
-    check(ro_res.is_err(), "readonly markdown_out write failure")
+}
+
+/// Exercises `pre-commit-lint` across all subprocess and in-process auditor branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn pre_commit_lint_subcommand_covers_all_branches() -> OlangResult<()> {
+    let env = ToolDiscoveryEnv {
+        scratch_root: SandboxDirPath::new("/sb")?,
+        current_exe: PathBuf::from("/bin/olang-test"),
+        search_dirs: vec![PathBuf::from("/bin")],
+    };
+    let http = StubArchiveFetcher::new();
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+
+    // 1. Empty repo_root rejected by SandboxDirPath::new
+    check(
+        execute_olang_test(
+            &OlangTestCommand::PreCommitLint {
+                repo_root: PathBuf::new(),
+            },
+            &env,
+            &vfs,
+            &runner,
+            &http,
+        )
+        .is_err(),
+        "empty repo_root rejected",
+    )?;
+
+    let cmd = OlangTestCommand::PreCommitLint {
+        repo_root: PathBuf::from("/repo"),
+    };
+    // 2. clippy spawn error, non-zero + invalid UTF-8 stderr, non-zero + UTF-8 stderr, and doc failure
+    check(
+        execute_olang_test(&cmd, &env, &vfs, &runner, &http).is_err(),
+        "clippy spawn err",
+    )?;
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(1),
+        raw_stdout: Vec::new(),
+        raw_stderr: vec![0xFF_u8],
+        duration_ms: 1,
+    }));
+    check(
+        execute_olang_test(&cmd, &env, &vfs, &runner, &http).is_err(),
+        "clippy invalid utf8 stderr",
+    )?;
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(101),
+        raw_stdout: Vec::new(),
+        raw_stderr: b"clippy warning".to_vec(),
+        duration_ms: 1,
+    }));
+    check(
+        execute_olang_test(&cmd, &env, &vfs, &runner, &http).is_err(),
+        "clippy non-zero exit",
+    )?;
+    push_ok(&runner, b"");
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(1),
+        raw_stdout: Vec::new(),
+        raw_stderr: b"rustdoc broken link".to_vec(),
+        duration_ms: 1,
+    }));
+    check(
+        execute_olang_test(&cmd, &env, &vfs, &runner, &http).is_err(),
+        "cargo doc non-zero exit",
+    )?;
+    exercise_pre_commit_lint_auditors(&cmd, &env, &vfs, &runner, &http)
+}
+
+/// Exercises `pre-commit-lint` in-process SPDX, doc, and hygiene audit stages through full completion.
+///
+/// # Arguments
+/// * `cmd` - `PreCommitLint` command targeting `/repo`.
+/// * `env` - Shared [`ToolDiscoveryEnv`].
+/// * `vfs` - [`InMemoryFs`] fixture.
+/// * `runner` - [`RecordedProcessRunner`] fixture.
+/// * `http` - [`StubArchiveFetcher`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_pre_commit_lint_auditors(
+    cmd: &OlangTestCommand,
+    env: &ToolDiscoveryEnv,
+    vfs: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    http: &StubArchiveFetcher,
+) -> OlangResult<()> {
+    vfs.write_bytes(Path::new("/repo/src/lib.rs"), b"pub fn f() {}\n")?;
+    push_ok(runner, b"");
+    push_ok(runner, b"");
+    check(
+        execute_olang_test(cmd, env, vfs, runner, http).is_err(),
+        "spdx-audit failure in pre-commit-lint",
+    )?;
+
+    vfs.write_bytes(
+        Path::new("/repo/src/lib.rs"),
+        b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\npub fn f() {}\n",
+    )?;
+    push_ok(runner, b"");
+    push_ok(runner, b"");
+    check(
+        execute_olang_test(cmd, env, vfs, runner, http).is_err(),
+        "doc-audit failure in pre-commit-lint",
+    )?;
+
+    vfs.write_bytes(
+        Path::new("/repo/src/lib.rs"),
+        b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n//! Crate docs.\n\n/// Summary.\npub fn f() {}\n",
+    )?;
+    push_ok(runner, b"");
+    push_ok(runner, b"");
+    check(
+        execute_olang_test(cmd, env, vfs, runner, http).is_err(),
+        "hygiene-audit failure (missing Cargo.lock) in pre-commit-lint",
+    )?;
+
+    vfs.write_bytes(Path::new("/repo/Cargo.lock"), b"version = 4\n")?;
+    push_ok(runner, b"");
+    push_ok(runner, b"");
+    let ok_msg = execute_olang_test(cmd, env, vfs, runner, http)?;
+    let last_calls = runner.calls();
+    check(
+        ok_msg.contains("pre-commit-lint:")
+            && last_calls.last().is_some_and(|spec| {
+                spec.env.get("RUSTDOCFLAGS").map(String::as_str) == Some("-D warnings")
+            }),
+        "pre-commit-lint succeeds and sets RUSTDOCFLAGS=-D warnings",
+    )
+}
+
+/// Exercises `resolve_coverage_target_dir`, `pre-commit-coverage`, and `pre-commit-test-shield` across all branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn pre_commit_coverage_and_test_shield_cover_all_branches() -> OlangResult<()> {
+    check(
+        resolve_coverage_target_dir(
+            Path::new("/r"),
+            Some(Path::new("/explicit")),
+            Some(OsStr::new("/env")),
+        ) == Path::new("/explicit")
+            && resolve_coverage_target_dir(Path::new("/r"), None, Some(OsStr::new("/env")))
+                == Path::new("/env")
+            && resolve_coverage_target_dir(Path::new("/r"), None, Some(OsStr::new("")))
+                == Path::new("/r/target")
+            && resolve_coverage_target_dir(Path::new("/r"), None, None) == Path::new("/r/target"),
+        "resolve_coverage_target_dir precedence",
+    )?;
+
+    let env = ToolDiscoveryEnv {
+        scratch_root: SandboxDirPath::new("/sb")?,
+        current_exe: PathBuf::from("/bin/olang-test"),
+        search_dirs: vec![PathBuf::from("/bin")],
+    };
+    let http = StubArchiveFetcher::new();
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    let cov_cmd = OlangTestCommand::PreCommitCoverage {
+        repo_root: PathBuf::from("/repo"),
+        target_dir: Some(PathBuf::from("/cov")),
+    };
+
+    // 1. cargo test failure & cov_target mkdir fault & olang-rt build failure & llvm-cov failure
+    check(
+        execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
+        "cargo test err",
+    )?;
+    let mkdir_fail_fs = InMemoryFs::new();
+    mkdir_fail_fs.inject_io_failure("/cov");
+    push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cov_cmd, &env, &mkdir_fail_fs, &runner, &http).is_err(),
+        "cov_target mkdir fault",
+    )?;
+    push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
+        "olang-rt build err when neither .a nor .lib exists",
+    )?;
+    push_ok(&runner, b"");
+    push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
+        "llvm-cov err after olang-rt build",
+    )?;
+
+    // 2. libolang_rt.a present -> skips olang-rt build -> fails missing summary_json
+    vfs.write_bytes(Path::new("/cov/debug/libolang_rt.a"), b"AR")?;
+    push_ok(&runner, b"");
+    push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
+        "missing summary.json after llvm-cov",
+    )?;
+
+    // 3. olang_rt.lib present (Windows MSVC staticlib) -> skips olang-rt build -> fails missing README.md
+    let msvc_fs = InMemoryFs::new();
+    msvc_fs.write_bytes(Path::new("/cov/debug/olang_rt.lib"), b"LIB")?;
+    msvc_fs.write_bytes(
+        Path::new("/cov/llvm-cov-summary.json"),
+        br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#,
+    )?;
+    push_ok(&runner, b"");
+    push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cov_cmd, &env, &msvc_fs, &runner, &http).is_err(),
+        "missing README.md in pre-commit-coverage",
+    )?;
+
+    // 4. Full green pre-commit-coverage (building olang-rt when absent) + pre-commit-test-shield branches
+    let full_fs = InMemoryFs::new();
+    full_fs.write_bytes(
+        Path::new("/repo/README.md"),
+        b"<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->\n\n# olang\n",
+    )?;
+    let cov_writer = MockLlvmCovWriterRunner {
+        inner: RecordedProcessRunner::new(),
+        vfs: &full_fs,
+        summary_path: Path::new("/cov/llvm-cov-summary.json"),
+    };
+    for _ in 0..3 {
+        push_ok(&cov_writer.inner, b"");
+    }
+    let cov_ok = execute_olang_test(&cov_cmd, &env, &full_fs, &cov_writer, &http)?;
+    check(
+        cov_ok.contains("pre-commit-coverage: 100.00% verified"),
+        "pre-commit-coverage full green",
+    )?;
+
+    exercise_pre_commit_test_shield_branches(&env, &full_fs, &http)
+}
+
+/// Exercises `PreCommitTestShield` fast-path (existing summary) and slow-path (missing summary generation).
+///
+/// # Arguments
+/// * `env` - Shared [`ToolDiscoveryEnv`].
+/// * `existing_fs` - [`InMemoryFs`] already containing `/cov/llvm-cov-summary.json` and `/repo/README.md`.
+/// * `http` - [`StubArchiveFetcher`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn exercise_pre_commit_test_shield_branches(
+    env: &ToolDiscoveryEnv,
+    existing_fs: &InMemoryFs,
+    http: &StubArchiveFetcher,
+) -> OlangResult<()> {
+    let shield_cmd = OlangTestCommand::PreCommitTestShield {
+        repo_root: PathBuf::from("/repo"),
+        target_dir: Some(PathBuf::from("/cov")),
+    };
+    let empty_runner = RecordedProcessRunner::new();
+    let fast_ok = execute_olang_test(&shield_cmd, env, existing_fs, &empty_runner, http)?;
+    check(
+        fast_ok.contains("test-shield:") && empty_runner.calls().is_empty(),
+        "pre-commit-test-shield fast-path skips llvm-cov when summary exists",
+    )?;
+
+    let cold_fs = InMemoryFs::new();
+    cold_fs.write_bytes(
+        Path::new("/repo/README.md"),
+        b"<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->\n\n# olang\n",
+    )?;
+    cold_fs.write_bytes(Path::new("/cov/debug/olang_rt.lib"), b"LIB")?;
+    check(
+        execute_olang_test(&shield_cmd, env, &cold_fs, &empty_runner, http).is_err(),
+        "pre-commit-test-shield slow-path propagates llvm-cov failure",
+    )?;
+
+    let writer_runner = MockLlvmCovWriterRunner {
+        inner: RecordedProcessRunner::new(),
+        vfs: &cold_fs,
+        summary_path: Path::new("/cov/llvm-cov-summary.json"),
+    };
+    push_ok(&writer_runner.inner, b"");
+    let slow_ok = execute_olang_test(&shield_cmd, env, &cold_fs, &writer_runner, http)?;
+    check(
+        slow_ok.contains("test-shield:") && writer_runner.inner.calls().len() == 1,
+        "pre-commit-test-shield slow-path generates summary and updates README.md",
+    )
 }

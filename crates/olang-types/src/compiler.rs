@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Validated compiler pipeline modes, target triples, arena node indices, and OCaml 5.5.2 identifiers.
 
+use std::path::PathBuf;
+
 use olang_error::{OlangError, OlangResult};
+
+use crate::paths::NonEmptyText;
 
 /// Optimization level selectable on the `olang` and `olang-opt` command lines (`-O0`..`-O3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -188,6 +192,69 @@ impl TargetTriple {
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    /// Classifies the instruction-set architecture prefix of this target triple.
+    ///
+    /// # Returns
+    /// [`TargetArchFamily`] matching the leading architecture component.
+    #[must_use]
+    pub fn arch_family(&self) -> TargetArchFamily {
+        let lower = self.0.to_ascii_lowercase();
+        if lower.starts_with("x86_64-") || lower.starts_with("amd64-") {
+            TargetArchFamily::X86_64
+        } else if lower.starts_with("aarch64-")
+            || lower.starts_with("arm64-")
+            || lower.starts_with("arm64e-")
+        {
+            TargetArchFamily::Aarch64
+        } else if lower.starts_with("riscv64") {
+            TargetArchFamily::Riscv64
+        } else {
+            TargetArchFamily::Other
+        }
+    }
+
+    /// Classifies the operating-system and C/toolchain ABI environment of this target triple.
+    ///
+    /// # Returns
+    /// [`TargetAbiEnv`] distinguishing Darwin Mach-O, Windows MSVC, Windows GNU, and POSIX `SysV`.
+    #[must_use]
+    pub fn abi_env(&self) -> TargetAbiEnv {
+        let lower = self.0.to_ascii_lowercase();
+        if lower.contains("apple") || lower.contains("darwin") {
+            TargetAbiEnv::AppleDarwin
+        } else if lower.contains("windows") {
+            if lower.contains("gnu") {
+                TargetAbiEnv::WindowsGnu
+            } else {
+                TargetAbiEnv::WindowsMsvc
+            }
+        } else {
+            TargetAbiEnv::PosixSysV
+        }
+    }
+
+    /// Determines the binary object and executable container format for this target triple.
+    ///
+    /// # Returns
+    /// [`ObjectContainerFormat`] (`MachO`, `CoffPe`, or `Elf`).
+    #[must_use]
+    pub fn object_format(&self) -> ObjectContainerFormat {
+        match self.abi_env() {
+            TargetAbiEnv::AppleDarwin => ObjectContainerFormat::MachO,
+            TargetAbiEnv::WindowsMsvc | TargetAbiEnv::WindowsGnu => ObjectContainerFormat::CoffPe,
+            TargetAbiEnv::PosixSysV => ObjectContainerFormat::Elf,
+        }
+    }
+
+    /// Returns the canonical file-extension and library-naming convention for this target triple.
+    ///
+    /// # Returns
+    /// [`ArtifactNamingConvention`] (`Posix` or `WindowsMsvc`).
+    #[must_use]
+    pub fn artifact_naming(&self) -> ArtifactNamingConvention {
+        ArtifactNamingConvention::for_object_format(self.object_format())
     }
 }
 
@@ -1147,6 +1214,610 @@ impl ScalarEqHint {
         match raw {
             "generic_val" => Some(Self::GenericVal),
             "immediate_scalar" => Some(Self::ImmediateScalar),
+            _ => None,
+        }
+    }
+}
+
+/// Instruction-set architecture family derived from a [`TargetTriple`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetArchFamily {
+    /// 64-bit x86 (`x86_64` / `amd64`).
+    X86_64,
+    /// 64-bit ARM (`aarch64` / `arm64` / `arm64e`).
+    Aarch64,
+    /// 64-bit RISC-V (`riscv64` / `riscv64gc`).
+    Riscv64,
+    /// Any other LLVM target architecture prefix.
+    Other,
+}
+
+impl TargetArchFamily {
+    /// Returns the canonical lowercase token for `self`.
+    ///
+    /// # Returns
+    /// Static architecture family token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::X86_64 => "x86_64",
+            Self::Aarch64 => "aarch64",
+            Self::Riscv64 => "riscv64",
+            Self::Other => "other",
+        }
+    }
+
+    /// Parses a canonical token into a [`TargetArchFamily`].
+    ///
+    /// # Arguments
+    /// * `raw` - Architecture family token to decode.
+    ///
+    /// # Returns
+    /// `Some(family)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "x86_64" => Some(Self::X86_64),
+            "aarch64" => Some(Self::Aarch64),
+            "riscv64" => Some(Self::Riscv64),
+            "other" => Some(Self::Other),
+            _ => None,
+        }
+    }
+}
+
+/// Native binary object and executable container format derived from a [`TargetTriple`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ObjectContainerFormat {
+    /// Apple Mach-O object/executable container (`*-apple-*`).
+    MachO,
+    /// Executable and Linkable Format (`*-linux-*`, `*-freebsd-*`, etc.).
+    Elf,
+    /// Portable Executable / Common Object File Format (`*-windows-*`).
+    CoffPe,
+}
+
+impl ObjectContainerFormat {
+    /// Returns the canonical lowercase token for `self`.
+    ///
+    /// # Returns
+    /// Static container format token (`"macho"`, `"elf"`, or `"coff_pe"`).
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::MachO => "macho",
+            Self::Elf => "elf",
+            Self::CoffPe => "coff_pe",
+        }
+    }
+
+    /// Parses a canonical token into an [`ObjectContainerFormat`].
+    ///
+    /// # Arguments
+    /// * `raw` - Container format token to decode.
+    ///
+    /// # Returns
+    /// `Some(fmt)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "macho" => Some(Self::MachO),
+            "elf" => Some(Self::Elf),
+            "coff_pe" => Some(Self::CoffPe),
+            _ => None,
+        }
+    }
+}
+
+/// Operating-system and C/toolchain ABI environment classified from a [`TargetTriple`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TargetAbiEnv {
+    /// POSIX System V ELF ABI (Linux, BSD, etc.).
+    PosixSysV,
+    /// Apple Darwin Mach-O ABI (macOS, iOS).
+    AppleDarwin,
+    /// Native Windows Microsoft Visual C++ (`*-windows-msvc`) PE/COFF ABI.
+    WindowsMsvc,
+    /// Windows MinGW/GNU (`*-windows-gnu` / `*-windows-gnullvm`) PE/COFF ABI.
+    WindowsGnu,
+}
+
+impl TargetAbiEnv {
+    /// Returns the canonical lowercase token for `self`.
+    ///
+    /// # Returns
+    /// Static ABI environment token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::PosixSysV => "posix_sysv",
+            Self::AppleDarwin => "apple_darwin",
+            Self::WindowsMsvc => "windows_msvc",
+            Self::WindowsGnu => "windows_gnu",
+        }
+    }
+
+    /// Parses a canonical token into a [`TargetAbiEnv`].
+    ///
+    /// # Arguments
+    /// * `raw` - ABI environment token to decode.
+    ///
+    /// # Returns
+    /// `Some(env)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "posix_sysv" => Some(Self::PosixSysV),
+            "apple_darwin" => Some(Self::AppleDarwin),
+            "windows_msvc" => Some(Self::WindowsMsvc),
+            "windows_gnu" => Some(Self::WindowsGnu),
+            _ => None,
+        }
+    }
+}
+
+/// LLVM calling convention attached to lowered `llvm.func` definitions and `llvm.call` sites.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LlvmCallingConv {
+    /// Target platform C ABI (`#llvm.cconv<ccc>`).
+    #[default]
+    Ccc,
+    /// Guaranteed tail-call / register-rich calling convention (`#llvm.cconv<tailcc>`).
+    TailCc,
+    /// Fast internal LLVM register calling convention (`#llvm.cconv<fastcc>`).
+    FastCc,
+    /// Explicit Microsoft x64 calling convention (`#llvm.cconv<win64cc>`).
+    Win64Cc,
+}
+
+impl LlvmCallingConv {
+    /// Returns the MLIR `llvm` dialect `#llvm.cconv<...>` attribute syntax for `self`.
+    ///
+    /// # Returns
+    /// Static MLIR `#llvm.cconv<...>` syntax slice.
+    #[must_use]
+    pub const fn mlir_attr_syntax(self) -> &'static str {
+        match self {
+            Self::Ccc => "#llvm.cconv<ccc>",
+            Self::TailCc => "#llvm.cconv<tailcc>",
+            Self::FastCc => "#llvm.cconv<fastcc>",
+            Self::Win64Cc => "#llvm.cconv<win64cc>",
+        }
+    }
+
+    /// Returns the short LLVM calling-convention keyword (`"ccc"`, `"tailcc"`, `"fastcc"`, `"win64cc"`).
+    ///
+    /// # Returns
+    /// Static calling-convention keyword.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::Ccc => "ccc",
+            Self::TailCc => "tailcc",
+            Self::FastCc => "fastcc",
+            Self::Win64Cc => "win64cc",
+        }
+    }
+
+    /// Parses a short LLVM calling-convention keyword into an [`LlvmCallingConv`].
+    ///
+    /// # Arguments
+    /// * `raw` - Calling-convention keyword to decode.
+    ///
+    /// # Returns
+    /// `Some(cc)` if `raw` matches a supported keyword, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "ccc" => Some(Self::Ccc),
+            "tailcc" => Some(Self::TailCc),
+            "fastcc" => Some(Self::FastCc),
+            "win64cc" => Some(Self::Win64Cc),
+            _ => None,
+        }
+    }
+}
+
+/// Microsoft Visual C++ Universal CRT linkage mode (`/MD` vs `/MT`) keeping C stubs and `olang_rt.lib` aligned.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum MsvcCrtLinkage {
+    /// Dynamic multithreaded DLL CRT (`/MD` -> `msvcrt.lib` + `vcruntime.lib` + `ucrt.lib`).
+    #[default]
+    DynamicMd,
+    /// Static multithreaded CRT (`/MT` -> `libcmt.lib` + `libvcruntime.lib` + `libucrt.lib`).
+    StaticMt,
+}
+
+impl MsvcCrtLinkage {
+    /// Returns the `cl.exe` / `clang-cl.exe` compiler flag (`"/MD"` or `"/MT"`).
+    ///
+    /// # Returns
+    /// Static `cl.exe` CRT flag.
+    #[must_use]
+    pub const fn cl_flag(self) -> &'static str {
+        match self {
+            Self::DynamicMd => "/MD",
+            Self::StaticMt => "/MT",
+        }
+    }
+
+    /// Returns the lowercase canonical CLI/attribute value (`"md"` or `"mt"`).
+    ///
+    /// # Returns
+    /// Static lowercase CRT linkage token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::DynamicMd => "md",
+            Self::StaticMt => "mt",
+        }
+    }
+
+    /// Parses a lowercase canonical token (`"md"` or `"mt"`) into an [`MsvcCrtLinkage`].
+    ///
+    /// # Arguments
+    /// * `raw` - Token string to decode.
+    ///
+    /// # Returns
+    /// `Some(linkage)` if `raw` is `"md"` or `"mt"`, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "md" => Some(Self::DynamicMd),
+            "mt" => Some(Self::StaticMt),
+            _ => None,
+        }
+    }
+
+    /// Parses an `olang` CLI `-mscrt=<mode>` argument (`"md"`, `"/MD"`, `"mt"`, or `"/MT"`).
+    ///
+    /// # Arguments
+    /// * `raw` - Raw `-mscrt=` value supplied on the CLI.
+    ///
+    /// # Returns
+    /// Validated [`MsvcCrtLinkage`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] if `raw` is neither `md`/`/MD` nor `mt`/`/MT`.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "md" | "/MD" => Ok(Self::DynamicMd),
+            "mt" | "/MT" => Ok(Self::StaticMt),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!("expected -mscrt=md or -mscrt=mt, got '{other}'"),
+            }),
+        }
+    }
+}
+
+/// Host C compiler CLI flavor used to compile `.c` FFI stub units.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CCompilerFlavor {
+    /// POSIX `cc` / `clang` / `gcc` driver accepting `-c -O3 -I<dir> -o <out.o>`.
+    PosixCc,
+    /// Microsoft Visual C++ `cl.exe` accepting `/nologo /c /TC /MD /O2 /Z7 /I<dir> /Fo<out.obj>`.
+    MsvcCl,
+    /// LLVM `clang-cl.exe` accepting MSVC `/Fo` flags plus `/clang:-flto=thin` for cross-FFI `ThinLTO`.
+    ClangCl,
+}
+
+impl CCompilerFlavor {
+    /// Returns the canonical token for `self`.
+    ///
+    /// # Returns
+    /// Static compiler flavor token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::PosixCc => "posix_cc",
+            Self::MsvcCl => "msvc_cl",
+            Self::ClangCl => "clang_cl",
+        }
+    }
+
+    /// Parses a canonical token into a [`CCompilerFlavor`].
+    ///
+    /// # Arguments
+    /// * `raw` - Compiler flavor token to decode.
+    ///
+    /// # Returns
+    /// `Some(flavor)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "posix_cc" => Some(Self::PosixCc),
+            "msvc_cl" => Some(Self::MsvcCl),
+            "clang_cl" => Some(Self::ClangCl),
+            _ => None,
+        }
+    }
+}
+
+/// Static library archiver CLI flavor used to package precompiled `Stdlib` object archives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StaticArchiverFlavor {
+    /// POSIX `ar` / `llvm-ar` accepting `rcs <libfoo.a> <objs...>`.
+    PosixAr,
+    /// LLVM `llvm-lib.exe` accepting `/NOLOGO /OUT:<foo.lib> <objs...>` and indexing LLVM `ThinLTO` bitcode.
+    LlvmLib,
+    /// Microsoft Visual C++ `lib.exe` accepting `/NOLOGO /OUT:<foo.lib> <objs...>` for native COFF objects.
+    MsvcLibExe,
+}
+
+impl StaticArchiverFlavor {
+    /// Returns the canonical token for `self`.
+    ///
+    /// # Returns
+    /// Static archiver flavor token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::PosixAr => "posix_ar",
+            Self::LlvmLib => "llvm_lib",
+            Self::MsvcLibExe => "msvc_lib_exe",
+        }
+    }
+
+    /// Parses a canonical token into a [`StaticArchiverFlavor`].
+    ///
+    /// # Arguments
+    /// * `raw` - Archiver flavor token to decode.
+    ///
+    /// # Returns
+    /// `Some(flavor)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "posix_ar" => Some(Self::PosixAr),
+            "llvm_lib" => Some(Self::LlvmLib),
+            "msvc_lib_exe" => Some(Self::MsvcLibExe),
+            _ => None,
+        }
+    }
+}
+
+/// Native executable linker flavor selected by `olang-driver`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NativeLinkerFlavor {
+    /// Direct Apple `ld` invocation on Darwin Mach-O targets.
+    MachODirectLd,
+    /// POSIX `cc` / `clang` compiler-driver link invocation on ELF targets.
+    PosixCcDriver,
+    /// Direct LLVM `lld-link.exe` COFF/PE invocation supporting `ThinLTO`, `/OPT:REF`, `/OPT:ICF`, and `/DEBUG:GHASH`.
+    LldLinkCoff,
+    /// Direct Microsoft `link.exe` COFF/PE fallback invocation for non-LTO native COFF objects.
+    MsvcLinkExe,
+}
+
+impl NativeLinkerFlavor {
+    /// Returns the canonical token for `self`.
+    ///
+    /// # Returns
+    /// Static linker flavor token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::MachODirectLd => "macho_direct_ld",
+            Self::PosixCcDriver => "posix_cc_driver",
+            Self::LldLinkCoff => "lld_link_coff",
+            Self::MsvcLinkExe => "msvc_link_exe",
+        }
+    }
+
+    /// Parses a canonical token into a [`NativeLinkerFlavor`].
+    ///
+    /// # Arguments
+    /// * `raw` - Linker flavor token to decode.
+    ///
+    /// # Returns
+    /// `Some(flavor)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "macho_direct_ld" => Some(Self::MachODirectLd),
+            "posix_cc_driver" => Some(Self::PosixCcDriver),
+            "lld_link_coff" => Some(Self::LldLinkCoff),
+            "msvc_link_exe" => Some(Self::MsvcLinkExe),
+            _ => None,
+        }
+    }
+}
+
+/// Target CPU microarchitecture and SIMD/atomic instruction-set tuning policy for LLVM 23 `TargetMachine`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TargetCpuPolicy {
+    /// Portable baseline architecture (`x86-64` SSE2 / generic `aarch64`).
+    #[default]
+    GenericBaseline,
+    /// `x86-64-v3` microarchitecture unlocking 256-bit `AVX2`, hardware `FMA3`, `BMI1`/`BMI2`, `LZCNT`, and `POPCNT`.
+    X86_64V3Avx2Fma,
+    /// Modern ARM64 baseline unlocking `NEON`, ARMv8.1 `LSE` single-instruction atomics, `RCPC`, and `DotProd`.
+    Arm64NeonLse,
+    /// Detect and target the running host CPU and feature flags (`LLVMGetHostCPUName` / `LLVMGetHostCPUFeatures`).
+    HostNative,
+    /// Explicit validated LLVM `-mcpu=<name>` target CPU identifier.
+    ExplicitCpu(NonEmptyText),
+}
+
+impl TargetCpuPolicy {
+    /// Returns a deterministic slug suitable for keying `Stdlib` object/bitcode cache directories.
+    ///
+    /// # Returns
+    /// Cache-directory token identifying this CPU policy.
+    #[must_use]
+    pub fn cache_key_token(&self) -> &str {
+        match self {
+            Self::GenericBaseline => "generic",
+            Self::X86_64V3Avx2Fma => "x86-64-v3",
+            Self::Arm64NeonLse => "arm64-neon-lse",
+            Self::HostNative => "host-native",
+            Self::ExplicitCpu(cpu) => cpu.as_str(),
+        }
+    }
+}
+
+/// Profile-Guided Optimization (`-fprofile-generate` / `-fprofile-use`) pipeline configuration.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PgoMode {
+    /// Standard compilation without PGO instrumentation or profile consumption.
+    #[default]
+    Disabled,
+    /// Emit LLVM IR PGO counter instrumentation (`-fprofile-generate` or `-fprofile-generate=<dir>`).
+    InstrumentGenerate(Option<PathBuf>),
+    /// Consume a merged `.profdata` profile (`-fprofile-use=<path>`) for branch weights and hot inlining.
+    ProfileUse(PathBuf),
+}
+
+/// Platform artifact file-extension and library-naming convention derived from [`ObjectContainerFormat`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ArtifactNamingConvention {
+    /// POSIX Mach-O / ELF naming (`.o`, `.s`, `lib<name>.a`, `libolang_rt.a`, `a.out`).
+    Posix,
+    /// Windows MSVC PE/COFF naming (`.obj`, `.asm`, `<name>.lib`, `olang_rt.lib`, `a.exe`, `.pdb`).
+    WindowsMsvc,
+}
+
+impl ArtifactNamingConvention {
+    /// Selects the canonical artifact naming convention for `fmt`.
+    ///
+    /// # Arguments
+    /// * `fmt` - Target [`ObjectContainerFormat`].
+    ///
+    /// # Returns
+    /// [`ArtifactNamingConvention::WindowsMsvc`] for [`ObjectContainerFormat::CoffPe`], or [`ArtifactNamingConvention::Posix`] otherwise.
+    #[must_use]
+    pub const fn for_object_format(fmt: ObjectContainerFormat) -> Self {
+        match fmt {
+            ObjectContainerFormat::MachO | ObjectContainerFormat::Elf => Self::Posix,
+            ObjectContainerFormat::CoffPe => Self::WindowsMsvc,
+        }
+    }
+
+    /// Returns the relocatable object file extension without a leading dot (`"o"` or `"obj"`).
+    ///
+    /// # Returns
+    /// Object extension slice.
+    #[must_use]
+    pub const fn object_extension(self) -> &'static str {
+        match self {
+            Self::Posix => "o",
+            Self::WindowsMsvc => "obj",
+        }
+    }
+
+    /// Returns the textual assembly file extension without a leading dot (`"s"` or `"asm"`).
+    ///
+    /// # Returns
+    /// Assembly extension slice.
+    #[must_use]
+    pub const fn assembly_extension(self) -> &'static str {
+        match self {
+            Self::Posix => "s",
+            Self::WindowsMsvc => "asm",
+        }
+    }
+
+    /// Returns the static library filename prefix (`"lib"` on POSIX, `""` on Windows MSVC).
+    ///
+    /// # Returns
+    /// Static library prefix slice.
+    #[must_use]
+    pub const fn static_lib_prefix(self) -> &'static str {
+        match self {
+            Self::Posix => "lib",
+            Self::WindowsMsvc => "",
+        }
+    }
+
+    /// Returns the static library extension without a leading dot (`"a"` or `"lib"`).
+    ///
+    /// # Returns
+    /// Static library extension slice.
+    #[must_use]
+    pub const fn static_lib_extension(self) -> &'static str {
+        match self {
+            Self::Posix => "a",
+            Self::WindowsMsvc => "lib",
+        }
+    }
+
+    /// Returns the executable file extension without a leading dot (`""` on POSIX, `"exe"` on Windows MSVC).
+    ///
+    /// # Returns
+    /// Executable extension slice.
+    #[must_use]
+    pub const fn executable_extension(self) -> &'static str {
+        match self {
+            Self::Posix => "",
+            Self::WindowsMsvc => "exe",
+        }
+    }
+
+    /// Returns the default output executable filename when `-o` is omitted (`"a.out"` or `"a.exe"`).
+    ///
+    /// # Returns
+    /// Default output executable filename.
+    #[must_use]
+    pub const fn default_executable_name(self) -> &'static str {
+        match self {
+            Self::Posix => "a.out",
+            Self::WindowsMsvc => "a.exe",
+        }
+    }
+
+    /// Returns the canonical `olang-rt` static runtime archive filename (`"libolang_rt.a"` or `"olang_rt.lib"`).
+    ///
+    /// # Returns
+    /// Runtime static archive filename.
+    #[must_use]
+    pub const fn runtime_static_lib_filename(self) -> &'static str {
+        match self {
+            Self::Posix => "libolang_rt.a",
+            Self::WindowsMsvc => "olang_rt.lib",
+        }
+    }
+
+    /// Formats a static archive filename for `stem` (`"lib<stem>.a"` on POSIX, `"<stem>.lib"` on Windows MSVC).
+    ///
+    /// # Arguments
+    /// * `stem` - Base library stem without `lib` prefix or extension.
+    ///
+    /// # Returns
+    /// Formatted static archive filename.
+    #[must_use]
+    pub fn format_static_lib_filename(self, stem: &str) -> String {
+        format!(
+            "{}{stem}.{}",
+            self.static_lib_prefix(),
+            self.static_lib_extension()
+        )
+    }
+
+    /// Returns the canonical token for `self`.
+    ///
+    /// # Returns
+    /// Static naming-convention token.
+    #[must_use]
+    pub const fn as_attr_str(self) -> &'static str {
+        match self {
+            Self::Posix => "posix",
+            Self::WindowsMsvc => "windows_msvc",
+        }
+    }
+
+    /// Parses a canonical token into an [`ArtifactNamingConvention`].
+    ///
+    /// # Arguments
+    /// * `raw` - Naming-convention token to decode.
+    ///
+    /// # Returns
+    /// `Some(conv)` if `raw` matches a canonical token, or `None` otherwise.
+    #[must_use]
+    pub fn from_attr_str(raw: &str) -> Option<Self> {
+        match raw {
+            "posix" => Some(Self::Posix),
+            "windows_msvc" => Some(Self::WindowsMsvc),
             _ => None,
         }
     }

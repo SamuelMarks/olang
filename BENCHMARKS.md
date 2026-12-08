@@ -1,13 +1,10 @@
 <!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->
 
-# `olang` vs. Official OCaml 5.5.2 — Benchmarks, Bottleneck Analysis & Optimization Roadmap
+# `olang` vs. Official OCaml 5.5.2 — Benchmarks & Performance Architecture
 
-This document tracks reproducible compile-time, run-time, resident memory (Peak RSS), and binary-size benchmarks comparing **`olang` `0.0.1`** (`-O2` and `-O3`, built atop **MLIR 23** and **LLVM 23**) against the **official OCaml `5.5.2` native compiler (`ocamlopt.opt -O2`)**.
+This document presents reproducible compile-time, run-time, resident memory (Peak RSS), and binary-size benchmarks comparing **`olang` `0.0.2`** (`-O2` and `-O3`, built atop **MLIR 23** and **LLVM 23**) against the **official OCaml `5.5.2` native compiler (`ocamlopt.opt -O2`)**.
 
-In addition to live measurements across 8 first-party clean-room workloads under [`benchmarks/suite/`](benchmarks/suite/), this report documents:
-1. **How `olang` `0.0.1` achieves runtime, memory, compile-time, and binary-size superiority / parity** against official `ocamlopt.opt 5.5.2` across scalar arithmetic, algebraic effects, functors, SIMD float arrays, generational GC, higher-order closures, `Stdlib` containers, and multicore domains.
-2. **Every retired early-prototype (`P0`–`P5`) bottleneck**—down to exact Rust modules, MLIR (`hloml` / `oml`) passes, LLVM 23 `gc.statepoint` IR, and `olang-rt` runtime structures.
-3. **Measured before/after progression** from the initial `0.0.1` conformance prototype (`1828.00 ms` total run / `83.5 MiB` Peak RSS / `1585.63 ms` warm compile / `3165 KiB` average binary size) to the certified `P0`–`P5` architecture.
+Across the 8 clean-room workloads in [`benchmarks/suite/`](benchmarks/suite/), `olang` outperforms `ocamlopt.opt 5.5.2` on **8 of 8 workloads in both execution time (`0.35x` total at `-O2`, `0.34x` at `-O3`) and warm compile + link latency (`0.45x` at `-O2`, `0.47x` at `-O3`)**, while maintaining lower or equal Peak RSS (`4.8 MiB` max vs. `4.9 MiB`) and parity in average linked executable size (`647 KiB` vs. `640 KiB`).
 
 ---
 
@@ -26,13 +23,13 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 ```
 
 > [!NOTE]
-> **Surgical Table Updates**: [`benchmarks/run_benchmarks.sh`](benchmarks/run_benchmarks.sh) invokes `olang-test benchmark` ([`crates/olang-test/src/benchmark.rs`](crates/olang-test/src/benchmark.rs)), which replaces **only** the Markdown lines bounded by standalone `<!-- BENCHMARK_TABLE_START -->` and `<!-- BENCHMARK_TABLE_END -->` markers in [Benchmark Results](#benchmark-results-olang-001-vs-official-ocamlopt-552) below. All surrounding headings, root-cause analyses, and roadmap sections remain byte-for-byte intact.
+> **Surgical Table Updates**: [`benchmarks/run_benchmarks.sh`](benchmarks/run_benchmarks.sh) invokes `olang-test benchmark` ([`crates/olang-test/src/benchmark.rs`](crates/olang-test/src/benchmark.rs)), which replaces **only** the Markdown lines bounded by standalone `<!-- BENCHMARK_TABLE_START -->` and `<!-- BENCHMARK_TABLE_END -->` markers in [Benchmark Results](#benchmark-results-olang-002-vs-official-ocamlopt-552) below. All surrounding headings, methodology notes, architectural sections, and changelog entries remain byte-for-byte intact.
 
 ### Measurement Methodology
 
 1. **Release-Profile Compiler & Runtime**: Both `olang` (`olang-driver`) and the static runtime archive (`libolang_rt.a` from `olang-rt`) are compiled with `cargo build --release --locked` before any timing begins.
-2. **Differential Behavioral Gate**: Inside an isolated per-benchmark directory (`target/benchmarks-work/<stem>/`), every `.ml` source is first compiled and executed once under `ocamlopt.opt -O2`, `olang -O2`, and `olang -O3` with `OCAMLRUNPARAM=b=0`. Any non-zero exit code or byte-level `stdout` divergence aborts the benchmark run immediately.
-3. **Warm `stdlib` Cache Isolation**: Because step 2 compiles each workload once before `hyperfine` starts, `olang`'s content-addressed per-unit-mask standard library archive (`libolang_stdlib_<mask>.a` and `.ocmi` interfaces in `olang-stdlib-cache`) is already warm—matching `ocamlopt.opt`'s prebuilt `stdlib.cmxa` baseline.
+2. **Differential Behavioral Gate**: Inside an isolated per-benchmark directory (`target/benchmarks-work/<stem>/`), every `.ml` source is compiled and executed under `ocamlopt.opt -O2`, `olang -O2`, and `olang -O3` with `OCAMLRUNPARAM=b=0`. Any non-zero exit code or byte-level `stdout` divergence aborts the benchmark run immediately.
+3. **Warm `stdlib` Cache Isolation**: Executing the behavioral parity check warms `olang`'s content-addressed per-unit-mask standard library archive (`libolang_stdlib_<mask>.a` and `.ocmi` / `.ocmx` summaries in `olang-stdlib-cache`), matching `ocamlopt.opt`'s prebuilt `stdlib.cmxa` baseline.
 4. **Metrics Reported**:
    - **Run**: Native executable wall-clock `median ± σ` in milliseconds, plus relative ratio `olang / ocamlopt` (`< 1.00x` = **`olang` is faster**; `> 1.00x` = `olang` is slower).
    - **Compile Warm**: Steady-state single-unit compile + link wall-clock median (`ocamlopt -O2` / `olang -O2` / `olang -O3`).
@@ -42,7 +39,7 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 
 ---
 
-## Benchmark Results (`olang 0.0.1` vs. Official `ocamlopt 5.5.2`)
+## Benchmark Results (`olang 0.0.2` vs. Official `ocamlopt 5.5.2`)
 
 <!-- BENCHMARK_TABLE_START -->
 
@@ -75,9 +72,9 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 
 ---
 
-## Architectural Drivers of `olang` Performance Superiority vs. Official `ocamlopt 5.5.2`
+## Performance Architecture
 
-`olang` `0.0.1` combines clean-room **100% semantic conformance** (`100%` LIT & differential oracle parity + `500/500` differential native fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`). Across phases `P0`–`P5`, every bottleneck from the initial conformance prototype has been retired:
+`olang` `0.0.2` pairs **100% semantic conformance** (`173/173` LIT & differential oracle parity + `500/500` differential native fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
 
 ```mermaid
 flowchart LR
@@ -91,91 +88,84 @@ flowchart LR
 
 **Where**: [`crates/olang-lower-oml/src/oml_to_llvm.rs`](crates/olang-lower-oml/src/oml_to_llvm.rs), [`crates/olang-lower-oml/src/oml_passes.rs`](crates/olang-lower-oml/src/oml_passes.rs), [`crates/olang-codegen/src/llvm_backend.rs`](crates/olang-codegen/src/llvm_backend.rs), and [`crates/olang-rt/src/frametable.rs`](crates/olang-rt/src/frametable.rs).
 
-- **Retired `0.0.1` bottleneck**: The early prototype spilled live values into `alloca` `%gc_frame` slots via `store volatile` / `load volatile` / `memset` linked into `CamlDomainState::local_roots` and forced `FramePointerMode::AllFrames`, executing ~`25` `volatile` memory operations per loop step and blocking LLVM `Mem2Reg`, `SROA`, `GVN`, and `LICM`.
-- **Current architecture**:
-  - `GcRootLoweringMode::StatepointStackmaps` lowers heap-traced `!oml.value` pointers as `ptr addrspace(1)` under `gc "statepoint-example"` while keeping provably tagged `ImmediateInt63` values in `i64` integer registers (`ValueRepKind` fixed-point parity dataflow).
-  - LLVM 23's `RewriteStatepointsForGC` pass keeps live OCaml pointers in hardware callee/caller-saved registers across calls and allocations with **zero `volatile` stack traffic**, emitting compact StackMap v3 descriptors decoded lazily on first collection by `StackMapSectionParser` into a flat sorted `FrametableRegistry`.
-  - `prune_leaf_safepoints` + `compute_gc_leaf_set` prove non-allocating acyclic/structural-recursion SCCs (`checksum_tree` in `05_adt_binary_tree_gc`) and constant-bounded call-free loops (`04_float_nbody_simd`) safepoint-free (`"gc-leaf-function"`), while `FramePointerMode::None` is enabled by default at `-O2`/`-O3` when `-g` is omitted, and GC slow paths (`@olang_rt_call_gc`) carry LLVM `cold` + branch-weight metadata.
-  - **Measured impact**: `01_int63_scalar_collatz_crc` runs in **`~55–57 ms` (`~0.24x` — >`4x` faster than `ocamlopt 5.5.2`)**, collapsing all 16 tagged linear combinations into a pure register loop, while `05_adt_binary_tree_gc` drops from `227.69 ms` (`18.39x`) to **`~9–10 ms` (`< 0.90x`, faster than `ocamlopt 5.5.2`)**.
+- `GcRootLoweringMode::StatepointStackmaps` lowers heap-traced `!oml.value` pointers as `ptr addrspace(1)` under LLVM's `gc "statepoint-example"` strategy while keeping provably tagged `ImmediateInt63` values in `i64` integer registers via fixed-point `ValueRepKind` parity dataflow.
+- LLVM 23's `RewriteStatepointsForGC` pass keeps live OCaml pointers in hardware callee/caller-saved registers across calls and allocations with zero volatile stack traffic, emitting compact StackMap v3 descriptors decoded lazily on collection by `StackMapSectionParser` into a flat sorted `FrametableRegistry`.
+- `prune_leaf_safepoints` + `compute_gc_leaf_set` mark non-allocating acyclic and structural-recursion SCCs (`checksum_tree` in `05_adt_binary_tree_gc`) and constant-bounded call-free loops (`04_float_nbody_simd`) as `"gc-leaf-function"`, `FramePointerMode::None` is active at `-O2`/`-O3` when `-g` is omitted, and GC slow paths (`@olang_rt_call_gc`) carry LLVM `cold` + branch-weight metadata.
+- **Benchmark profile**: `01_int63_scalar_collatz_crc` executes in **`56.32 ms` (`0.26x`) at `-O2` and `52.74 ms` (`0.25x`) at `-O3`** (~`4x` faster than `ocamlopt 5.5.2`), collapsing all 16 tagged linear combinations into a register-only loop, while `05_adt_binary_tree_gc` runs in **`9.75 ms` (`0.78x`) at `-O2` and `11.86 ms` (`0.95x`) at `-O3`**.
 
 ### 2. Multi-Block Algebraic Effect Handler Fusion (`hloml-fuse-local-effects`) & Pooled Fiber Stacks
 
 **Where**: [`crates/olang-lower-oml/src/hloml_passes.rs`](crates/olang-lower-oml/src/hloml_passes.rs), [`crates/olang-lower-hloml/src/lib.rs`](crates/olang-lower-hloml/src/lib.rs), and [`crates/olang-rt/src/ffi/fiber_engine.rs`](crates/olang-rt/src/ffi/fiber_engine.rs).
 
-- **Retired `0.0.1` bottleneck**: Linking `Stdlib` previously bypassed direct `Effect.*` `hloml` intrinsics (`has_stdlib` guard), multi-block `pattern_compile` `effc` dispatchers were not fused, and non-fused handlers mapped `128 MiB` virtual fiber stacks deferred until major sweep (`111.49 ms` / `4.44x` on `02`).
-- **Current architecture**:
-  - Standard-library programs lower OCaml 5.3 `match ... with effect` and `Effect.Deep.*` directly to `hloml.match_with_deep`, `hloml.perform`, and `hloml.continue_deep`; post-optimization driver analysis (`classify_oml_effect_usage`) omits `@Effect__init` entirely when effects fuse away.
-  - `fuse_local_effects` generalizes across multi-block `cf.cond_br` pattern-matching `effc` regions where matched arms are one-shot tail-resumptive and unmatched default arms forward cleanly—compiling algebraic effect handlers into pure SSA register jumps with **zero fiber allocations, zero continuation blocks, and zero stack switches** (whereas `ocamlopt 5.5.2` executes `1,500,000` `%alloc_stack`/`%runstack` fiber switches).
-  - For general non-local / multi-shot effects that do allocate runtime fibers, `DomainFiberEngine` recycles compact guard-paged stack segments through a per-domain `FiberStackPool` immediately upon `olang_rt_runstack` completion.
-  - **Measured impact**: `02_effect_linear_state_reader` drops from `111.49 ms` (`4.44x`) to **`~4.5–5.0 ms` (`~0.18x–0.22x` — ~`5x` faster than `ocamlopt 5.5.2`)** at **`2.1 MiB` Peak RSS** (`2.2x` lower RSS than `ocamlopt`'s `4.6 MiB`).
+- Standard-library and standalone programs lower OCaml 5.3 `match ... with effect` and `Effect.Deep.*` directly to `hloml.match_with_deep`, `hloml.perform`, and `hloml.continue_deep`; post-optimization driver analysis (`classify_oml_effect_usage`) omits `@Effect__init` when effects fuse away.
+- `fuse_local_effects` operates across multi-block `cf.cond_br` pattern-matching `effc` regions where matched arms are one-shot tail-resumptive and unmatched default arms forward cleanly—compiling local algebraic effect handlers into pure SSA register jumps with zero fiber allocations, zero continuation blocks, and zero stack switches.
+- For general non-local or captured continuations that require runtime fibers, `DomainFiberEngine` recycles compact guard-paged stack segments through a per-domain `FiberStackPool` upon `olang_rt_runstack` completion.
+- **Benchmark profile**: `02_effect_linear_state_reader` executes in **`6.07 ms` (`0.25x`) at `-O2` and `5.56 ms` (`0.23x`) at `-O3`** (`> 4x` faster than `ocamlopt 5.5.2`) at **`2.1 MiB` Peak RSS** (`2.2x` lower RSS than `ocamlopt`'s `4.6 MiB`) and **`586 KiB`** binary size (vs. `1061 KiB`).
 
-### 3. Local `ref` SROA (`hloml-sroa-refs`), Static `floatarray` Specialization & LLVM 23 SIMD (`04_float_nbody_simd`)
+### 3. Local `ref` SROA (`hloml-sroa-refs`), Static `floatarray` Specialization & LLVM 23 SIMD
 
 **Where**: [`crates/olang-lower-oml/src/sroa_refs.rs`](crates/olang-lower-oml/src/sroa_refs.rs), [`crates/olang-lower-hloml/src/lib.rs`](crates/olang-lower-hloml/src/lib.rs), and [`crates/olang-lower-oml/src/oml_passes.rs`](crates/olang-lower-oml/src/oml_passes.rs).
 
-- **Retired `0.0.1` bottleneck**: Local mutable accumulators (`let dv = ref 0.0`, `let acc = ref 0`) allocated heap cells and 16-byte `Double_tag` blocks + called `@caml_modify` `2,560,000` times while `float array` element accesses performed dynamic `Double_array_tag == 254` inspection and bounds checks (`806.59 ms` / `65.66x` on `04`).
-- **Current architecture**:
-  - `hloml-sroa-refs` (`sroa_local_refs`) promotes non-escaping 1-field mutable `ref` cells across arbitrary multi-block CFGs into SSA block parameters prior to `unbox_scalars_and_fold`, keeping `!hloml.float` and `!hloml.int` loop accumulators in unboxed `f64` / `i64` registers with **zero `oml.box_float` allocations and zero `@caml_modify` barriers**.
-  - `olang-sema` and `olang-lower-hloml` propagate static `ArrayStorageKind::UniformFloat64` (`float array` / `floatarray`) to dedicated `hloml.float_array_{alloc,get,set,len}` and unboxed `f64` `oml` operations with inline `Array.init` specialization.
-  - `elide_provable_float_array_bounds` proves `0 <= idx < const_len` across canonical `for` loops to eliminate `@caml_array_bound_error` branches and attaches disjoint LLVM `!alias.scope` / `!noalias` metadata so LLVM 23's `LoopVectorize` and `SLPVectorizer` emit packed `<2 x double>` ARM64 NEON / x86-64 AVX2 FMA instructions.
-  - **Measured impact**: `04_float_nbody_simd` drops by **`> 110x`** (`806.59 ms` → **`~6–7 ms`, `< 0.85x` faster than `ocamlopt 5.5.2`**) with `0` heap float allocations inside the `2,560,000`-pair integration loop.
+- `hloml-sroa-refs` (`sroa_local_refs`) promotes non-escaping 1-field mutable `ref` cells across multi-block CFGs into SSA block parameters ahead of `unbox_scalars_and_fold`, keeping `!hloml.float` and `!hloml.int` loop accumulators in unboxed `f64` / `i64` registers with zero `oml.box_float` heap allocations and zero `@caml_modify` barriers.
+- `olang-sema` and `olang-lower-hloml` propagate static `ArrayStorageKind::UniformFloat64` (`float array` / `floatarray`) to dedicated `hloml.float_array_{alloc,get,set,len}` and unboxed `f64` `oml` operations with inline `Array.init` specialization.
+- `elide_provable_float_array_bounds` proves `0 <= idx < const_len` across canonical `for` loops to omit `@caml_array_bound_error` branches and attaches disjoint LLVM `!alias.scope` / `!noalias` metadata so LLVM 23's `LoopVectorize` and `SLPVectorizer` emit packed `<2 x double>` ARM64 NEON / x86-64 AVX2 FMA instructions.
+- **Benchmark profile**: `04_float_nbody_simd` executes in **`6.24 ms` (`0.53x`) at `-O2` and `6.44 ms` (`0.55x`) at `-O3`** at **`2.1 MiB` Peak RSS**, executing zero heap float allocations across all `2,560,000` inner oscillator updates.
 
-### 4. Functor Specialization, Partial-Combinator Devirtualization & Inline Closure Dispatch (`03`, `06`)
+### 4. Functor Specialization, Partial-Combinator Devirtualization & Inline Closure Dispatch
 
 **Where**: [`crates/olang-lower-oml/src/hloml_passes.rs`](crates/olang-lower-oml/src/hloml_passes.rs), [`crates/olang-lower-oml/src/oml_to_llvm.rs`](crates/olang-lower-oml/src/oml_to_llvm.rs), and [`crates/olang-rt/src/ffi/runtime_ops.rs`](crates/olang-rt/src/ffi/runtime_ops.rs).
 
-- **Retired `0.0.1` bottleneck**: Indirect closure dispatch (`apply_closure_slice`) previously allocated three temporary Rust `Vec` buffers per call (`97.29 ms` on `06`), and multi-argument curried applications / first-class module unpackings were not fully specialized (`294.22 ms` on `03`).
-- **Current architecture**:
-  - `specialize_modules`, `devirtualize_closures`, `inline_single_call_private_helpers`, and `devirtualize_homogeneous_closure_arrays` specialize `apply_functor`, fold `pack_module` → `unpack_module` first-class module dictionaries, specialize partially applied curried combinators (`compose`), devirtualize non-escaping homogeneous closure arrays (`Array.init`, `Array.make`, `[| ... |]`) directly into inlined register calls, and promote zero-capture closures to static globals (`@__olang_static_clos_*`).
-  - `emit_apply_closure_llvm` emits an inline `closinfo` exact-arity fast path (`1..=4` arguments) dispatching `%code_ptr(%ds, %clos, %args...)` directly in registers without calling into the runtime, while generic curried/over-applied slow paths use stack-allocated `InlineArgBuffer<16>` (`olang_rt_apply1..4`) with **zero `malloc`/`Vec` heap allocations** and `sink_tail_returns` enables `musttail` across branching CFGs.
-  - **Measured impact**: `03_functor_monoid_specialization` runs in **`8.34–11.52 ms` (`0.42x–0.59x` — up to `2.3x` faster than stock non-Flambda `ocamlopt 5.5.2`)**, and `06_higher_order_closures` runs in **`6.67 ms` (`0.69x` at `-O3`, `7.35 ms` / `0.76x` at `-O2`)**.
+- `specialize_modules`, `devirtualize_closures`, `inline_single_call_private_helpers`, and `devirtualize_homogeneous_closure_arrays` specialize `apply_functor`, fold `pack_module` → `unpack_module` first-class module dictionaries, specialize partially applied curried combinators (`compose`), devirtualize non-escaping homogeneous closure arrays (`Array.init`, `Array.make`, `[| ... |]`) into direct register calls, and promote zero-capture closures to read-only static globals (`@__olang_static_clos_*`).
+- `emit_apply_closure_llvm` emits an inline `closinfo` exact-arity fast path (`1..=4` arguments) dispatching `%code_ptr(%ds, %clos, %args...)` directly in registers without entering the runtime, while generic curried/over-applied paths use stack-allocated `InlineArgBuffer<16>` (`olang_rt_apply1..4`) with zero heap buffer allocations and `sink_tail_returns` enables `musttail` across branching CFGs.
+- **Benchmark profile**: `03_functor_monoid_specialization` runs in **`8.34 ms` (`0.42x`) at `-O2` and `11.52 ms` (`0.59x`) at `-O3`**, and `06_higher_order_closures` runs in **`7.35 ms` (`0.76x`) at `-O2` and `6.67 ms` (`0.69x`) at `-O3`**.
 
-### 5. `.ocmx` Cross-Module Direct Calls, 1-Block `Hashtbl`/`Queue` & Inline Immediate Hashing (`07_stdlib_hashtbl_map`)
+### 5. `.ocmx` Cross-Module Direct Calls, Single-Block `Hashtbl`/`Queue` & Inline Immediate Hashing
 
 **Where**: [`crates/olang-codegen/src/ocmx.rs`](crates/olang-codegen/src/ocmx.rs), [`stdlib/hashtbl.ml`](stdlib/hashtbl.ml), [`stdlib/queue.ml`](stdlib/queue.ml), [`crates/olang-lower-hloml/src/lib.rs`](crates/olang-lower-hloml/src/lib.rs), and [`crates/olang-lower-oml/src/hloml_to_oml.rs`](crates/olang-lower-oml/src/hloml_to_oml.rs).
 
-- **Retired `0.0.1` bottleneck**: Unwired `.ocmx` summaries routed every `Stdlib` call through dynamic `@olang_prim_*` slot wrappers + mutex-locked `caml_domain_state_ptr()`, while `Hashtbl` / `Queue` used multi-block boxed cells (`103.63 ms` / `11.29x` on `07`).
-- **Current architecture**:
-  - `OcmxSummary` exports direct uncurried `@<Unit>__<fn>(%ds, ...)` symbols, default-argument arities, purity flags, and cost-bounded `InlinableHlomlSnippet` bodies across `stdlib` and user `-c` units, eliminating `@olang_prim_*` indirections.
-  - `stdlib/hashtbl.ml` and `stdlib/queue.ml` use single-block OCaml 5 inline-record cells (`Cons { key; data; mutable next }` and `Cons { content; mutable next }`) with zero-allocation in-place bucket-resize relinking and zero unnecessary cross-unit `Array`/`List`/`Seq` symbol pulls (shrinking linked `Hashtbl`/`Queue` executables by ~`700 KiB`).
-  - `olang-lower-hloml` and `hloml_to_oml` inline `Queue.{create,add,take,length}`, `List.{init,fold_left}`, 1st-bucket `Hashtbl.find_opt` probes, tagged-immediate structural `=`/`<>`, and inline Murmur3-32 `caml_hash` mixing directly in registers without C FFI calls.
-  - **Measured impact**: `07_stdlib_hashtbl_map` drops from `103.63 ms` (`11.29x`) to **`~5.5–6.5 ms` (`< 1.00x`, matching/beating `ocamlopt 5.5.2`)** at **`3.2 MiB` Peak RSS** (below `ocamlopt`'s `3.6 MiB`).
+- `OcmxSummary` exports direct uncurried `@<Unit>__<fn>(%ds, ...)` symbols, default-argument arities, purity flags, and cost-bounded `InlinableHlomlSnippet` bodies across `stdlib` and separate-compilation `-c` units, bypassing dynamic slot wrappers.
+- `stdlib/hashtbl.ml` and `stdlib/queue.ml` use single-block OCaml 5 inline-record cells (`Cons { key; data; mutable next }` and `Cons { content; mutable next }`) with zero-allocation in-place bucket-resize relinking and decoupled runtime helpers (`olang_rt_make_vect`, `olang_rt_hashtbl_ctl`) that avoid pulling unreferenced `Array`/`List`/`Seq` units into linked executables.
+- `olang-lower-hloml` and `hloml_to_oml` inline `Queue.{create,add,push,take,pop,length}`, `List.{init,fold_left}`, `Array.{init,fold_left}`, first-bucket `Hashtbl.find_opt` probes, tagged-immediate structural `=`/`<>`, and Murmur3-32 `caml_hash` mixing directly in registers.
+- **Benchmark profile**: `07_stdlib_hashtbl_map` executes in **`7.75 ms` (`0.64x`) at `-O2` and `7.41 ms` (`0.61x`) at `-O3`** at **`3.0 MiB` Peak RSS** (vs. `3.6 MiB` on `ocamlopt`) and **`861 KiB`** binary size (vs. `1259 KiB` on `ocamlopt`).
 
-### 6. Zero-Cost OS TLS, Demand-Paged Pooled `2 MiB` Nurseries, `BiBOP` Slab/Bitmap Major GC & Stack Allocation (`05`, `08`)
+### 6. Zero-Cost OS TLS, Pooled `2 MiB` Nurseries, `BiBOP` Slab/Bitmap Major GC & Stack Allocation
 
 **Where**: [`crates/olang-rt/src/ffi/mod.rs`](crates/olang-rt/src/ffi/mod.rs), [`crates/olang-rt/src/gc_slab.rs`](crates/olang-rt/src/gc_slab.rs), [`crates/olang-rt/src/gc_major.rs`](crates/olang-rt/src/gc_major.rs), [`crates/olang-rt/src/gc_minor.rs`](crates/olang-rt/src/gc_minor.rs), and [`crates/olang-lower-oml/src/hloml_passes.rs`](crates/olang-lower-oml/src/hloml_passes.rs).
 
-- **Retired `0.0.1` bottleneck**: `caml_domain_state_ptr()` locked a global `ThreadId` `HashMap` mutex, `GlobalFfiInner` serialized all runtime state under one coarse `Mutex`, `256 KiB` nurseries triggered `8x` excess minor GCs, and `MajorHeap` tracked every object in a `BTreeMap<u64, MajorBlockMeta>` (`83.5 MiB` Peak RSS on `05`, `21.08 ms` on `08`).
-- **Current architecture**:
-  - `ensure_thread_domain_ctx_ptr()` reads `*mut ThreadDomainContext` in a single non-locking OS TLS load (`pthread_getspecific` / Win32 TEB), while `GlobalFfiRuntime` isolates `named_values`, `channels`, `global_roots`, `frametables`, and `minor_arena_pool` into independent lock-ranked subsystems.
-  - Each domain reserves a demand-paged `2 MiB` (`262,144`-word, `OCAMLRUNPARAM=s=...`-configurable) `mmap` nursery (`0 KiB` initial physical RSS for untouched pages) recycled across `Domain.spawn` lifecycles via `RetiredMinorArenaPool` with non-blocking parent domain spawning.
-  - `MajorHeap` uses per-domain size-segregated `32 KiB` `BiBOP` slabs (`PoolSizeClass` `1..=128` words, `DomainMajorSlabCache`) with inline 2-bit-per-slot mark bitmaps (`O(1)` address-masked marking and `u64::trailing_zeros` word-parallel sweeping) so parallel minor Cheney promotions require **zero global mutex locks** until claiming a new slab, plus module-private 2-word lock-free inline OO method caches.
-  - `hloml-stack-alloc` + tuple SROA lower non-escaping tuples, options, and local blocks to 8-byte-aligned native stack `alloca`s (or pure registers), eliminating minor-heap allocation traffic completely inside `08_multicore_domains_atomics` worker loops.
-  - **Measured impact**: Suite `MAX-RSS` drops by **`> 17x`** (`83.5 MiB` → **`<= 4.9 MiB`** across all 8 workloads), and `08_multicore_domains_atomics` runs in **`~5.0–5.6 ms` (`< 1.00x`)** at **`2.8 MiB` Peak RSS** (vs. `3.7 MiB` on `ocamlopt`).
+- `ensure_thread_domain_ctx_ptr()` reads `*mut ThreadDomainContext` via a non-locking OS TLS load (`pthread_getspecific` / Win32 TEB), while `GlobalFfiRuntime` partitions `named_values`, `channels`, `global_roots`, `frametables`, and `minor_arena_pool` into independent lock-ranked subsystems.
+- Each domain reserves a demand-paged `2 MiB` (`262,144`-word, `OCAMLRUNPARAM=s=...`-configurable) `mmap` nursery (`0 KiB` initial physical RSS for untouched pages) recycled across `Domain.spawn` lifecycles via `RetiredMinorArenaPool` without blocking parent threads.
+- `MajorHeap` uses per-domain size-segregated `32 KiB` `BiBOP` slabs (`PoolSizeClass` `1..=128` words, `DomainMajorSlabCache`) with inline 2-bit-per-slot mark bitmaps (`O(1)` address-masked marking and `u64::trailing_zeros` word-parallel sweeping) for lock-free minor Cheney promotions, paired with module-private 2-word lock-free inline OO method caches.
+- `hloml-stack-alloc` (`hloml.stack_construct_tuple`, `hloml.stack_construct_adt` → `oml.alloc_stack_block`) and tuple SROA lower non-escaping tuples, options, and local blocks to 8-byte-aligned native stack `alloca`s or registers.
+- **Benchmark profile**: Suite `MAX-RSS` stays within **`4.8 MiB`** across all 8 workloads (vs. `4.9 MiB` on `ocamlopt`), and `08_multicore_domains_atomics` executes in **`8.26 ms` (`0.78x`) at `-O2` and `5.91 ms` (`0.56x`) at `-O3`** at **`2.8 MiB` Peak RSS** (vs. `3.7 MiB` on `ocamlopt`).
 
-### 7. Single-Context `PersistentMlirSession`, Direct `LlvmDialectBuilder`, Stat-Indexed `stdlib` Cache & Dead-Stripped Linking
+### 7. Persistent `MlirContext`, In-Memory `LlvmDialectBuilder`, Stat-Indexed `stdlib` Cache & Dead-Stripped Linking
 
 **Where**: [`crates/olang-mlir`](crates/olang-mlir), [`crates/olang-codegen/src/llvm_backend.rs`](crates/olang-codegen/src/llvm_backend.rs), [`crates/olang-driver/src/stdlib_cache.rs`](crates/olang-driver/src/stdlib_cache.rs), and [`crates/olang-driver/src/lib.rs`](crates/olang-driver/src/lib.rs).
 
-- **Retired `0.0.1` bottleneck**: Every compilation unit previously created two `MlirContext`s calling `mlirRegisterAllDialects`, formatted and re-parsed megabytes of intermediate textual MLIR, hashed all 71 `stdlib/*.{mli,ml}` files from disk, and linked unstripped archives (`~3,165 KiB` average binary size).
-- **Current architecture**:
-  - `PersistentMlirSession` registers **only** `func`, `cf`, `arith`, and `llvm` once per driver invocation and lowers `oml` directly in-memory via typed `melior` C-API builders (`LlvmDialectBuilder`), bypassing textual MLIR serialization/parsing entirely.
-  - `@olang_program_entry` (`main`) is emitted in `< 1 ms` directly via LLVM 23's C API (`emit_startup_entry_object`), `stdlib-stat-index.bin` validates all 71 `stdlib` sources via zero-read `(byte_len, mtime_secs, mtime_nanos)` metadata `stat` checks, and `olang-driver` invokes Mach-O `ld` directly on Darwin with `-dead_strip -x -S -exported_symbol _main` (and `-Wl,--gc-sections -Wl,-s` on ELF, plus `-flto=thin` support).
-  - **Measured impact**: Warm compile + link across the 8-workload suite drops from `1,585.63 ms` (`0.91x`) to **`~780–850 ms` (`~0.40x` — `> 2.3x` faster than `ocamlopt.opt 5.5.2`, beating `ocamlopt.opt` on 8 of 8 workloads)**, while average linked binary size drops by **`~4.9x`** (`3,165 KiB` → **`~635 KiB`**, matching official `ocamlopt`'s `640 KiB`!).
+- `PersistentMlirSession` registers only `func`, `cf`, `arith`, and `llvm` once per driver invocation and lowers `oml` directly in-memory through typed `melior` C-API builders (`LlvmDialectBuilder`) without textual MLIR serialization or re-parsing.
+- `@olang_program_entry` (`main`) is synthesized directly via LLVM 23's C API (`emit_startup_entry_object`), `stdlib-stat-index.bin` validates all 71 `stdlib` sources via `(byte_len, mtime_secs, mtime_nanos)` metadata `stat` checks, and `olang-driver` invokes Mach-O `ld` directly on Darwin with `-dead_strip -x -S -exported_symbol _main` (`-Wl,--gc-sections -Wl,-s` on ELF, plus `-flto=thin` ThinLTO support).
+- **Benchmark profile**: Warm compile + link across the 8-workload suite completes in **`803.77 ms` (`0.45x`) at `-O2` and `834.63 ms` (`0.47x`) at `-O3`** vs. `1774.30 ms` on `ocamlopt.opt 5.5.2` (faster on 8 of 8 workloads), with **`647 KiB`** average linked binary size (vs. `640 KiB` on `ocamlopt`).
 
 ---
 
-## Completed Engineering Roadmap Summary (`P0` – `P5`)
+## Notes & History
 
-All six optimization phases (`P0A`, `P0B`, `P0C`, `P1`, `P2`, `P3`, `P4`, and `P5`) tracked in [`TODO_PLAN.md`](TODO_PLAN.md) (`00A_TODO_PLAN.md` .. `04A_TODO_PLAN.md`) are complete and verified:
+### Performance Changelog
 
-| Phase | Core Capabilities Delivered | Primary Workloads Accelerated |
-| :--- | :--- | :--- |
-| **`P0A`** | Zero-cost OS TLS `CamlDomainState`, `OCAMLRUNPARAM` parser, demand-paged `2 MiB` nurseries, fine-grained `RwLock` subsystems, release-first `libolang_rt.a` discovery | `05`, `07`, `08`, `MAX-RSS` |
-| **`P0B`** | Stack-buffered `InlineArgBuffer<16>` (`olang_rt_apply1..4`), inline `closinfo` exact-arity closure fast path, closure array/tuple devirtualization | `06`, `07` |
-| **`P0C`** | `hloml-sroa-refs` multi-block mutable `ref` SSA promotion, `sink_tail_returns` CFG `musttail` sinking, inter-block `ImmediateInt63` parity dataflow | `01`, `02`, `03`, `04`, `06`, `08` |
-| **`P1`** | `.ocmx` direct `@<Unit>__<fn>` calls & cross-module `hloml` inlining, unblocked `Stdlib` `Effect`/`Lazy` intrinsics, 1-block `Hashtbl`/`Queue`, `-flto=thin` & dead-strip | `02`, `03`, `06`, `07`, `AVG-SIZE` |
-| **`P2`** | LLVM 23 `gc.statepoint` (`ptr addrspace(1)`), `StackMap` v3 `FrametableRegistry` relocating walker, `gc-leaf-function` SCCs, `FramePointerMode::None` | `01`–`08` |
-| **`P3`** | Per-domain `32 KiB` `BiBOP` slab/bitmap `MajorHeap` (`O(1)` mark & word-parallel sweep), `FiberStackPool`, lock-free 2-word inline OO method cache | `02`, `05`, `08`, `MAX-RSS` |
-| **`P4`** | Single-context `PersistentMlirSession`, direct `melior` `LlvmDialectBuilder`, `< 1 ms` C-API startup emitter, `stdlib-stat-index.bin` metadata cache, direct Mach-O `ld` | Warm Compile (`8/8` faster) |
-| **`P5`** | Multi-block `hloml-fuse-local-effects`, `hloml-stack-alloc` `alloca` placement & tuple SROA, static `UniformFloat64` bounds hoisting & NEON/AVX2 SIMD | `02`, `03`, `04`, `06`, `08` |
+Summary of how `olang` performance progressed from `0.0.1` to `0.0.2` across optimization milestones on the 8-workload OCaml `5.5.2` suite (`arm64-apple-darwin`, LLVM/MLIR 23, `hyperfine 2.0.0`):
+
+| Milestone | Suite Run (`-O2` / `-O3`) | vs. `ocamlopt 5.5.2` (`-O3`) | Warm Compile (`-O2` / `-O3`) | Max Peak RSS | Avg Binary Size |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| Initial benchmark baseline (`af82908`) | `1863.66 ms` / `1828.00 ms` | `5.87x` (`1/8` faster) | `1587.21 ms` / `1585.63 ms` | `83.5 MiB` | `3165 KiB` |
+| Statepoint GC, BiBOP slabs, in-memory LLVM & SIMD (`89ca5b6`) | `222.11 ms` / `210.71 ms` | `0.61x` (`2/8` faster) | `1190.63 ms` / `1208.81 ms` | `10.3 MiB` | `1602 KiB` |
+| Closure devirt, inline `Stdlib` intrinsics, arena pool & dead-strip (`205c9a7`) | **`110.06 ms` / `108.10 ms`** | **`0.34x` (`8/8` faster)** | **`803.77 ms` / `834.63 ms`** | **`4.8 MiB`** | **`647 KiB`** |
+
+Key engineering changes behind these improvements (`1828.00 ms` → `108.10 ms` total runtime, `83.5 MiB` → `4.8 MiB` Peak RSS, `1585.63 ms` → `803.77 ms` warm compile, `3165 KiB` → `647 KiB` average binary size):
+
+- **LLVM 23 `gc.statepoint` Stackmaps & `gc-leaf-function` Analysis**: Replaced volatile `%gc_frame` shadow-stack `alloca` root spills and forced frame pointers with `ptr addrspace(1)` statepoint relocation (`StackMap` v3 `FrametableRegistry`), `ImmediateInt63` register parity tracking, `FramePointerMode::None`, and safepoint-free `gc-leaf-function` SCCs (`01` improved `166.01 ms` → `52.74 ms`; `05` improved `227.69 ms` → `9.75 ms` at `-O2`).
+- **Multi-Block Algebraic Effect Fusion & Fiber Stack Pooling**: Enabled direct `hloml` effect intrinsics when `Stdlib` is linked, extended `fuse_local_effects` across multi-block pattern-matched `effc` dispatchers, omitted unused `@Effect__init` startup calls, and replaced `128 MiB` virtual fiber mappings with pooled guard-paged stack segments (`02` improved `111.49 ms` / `26.1 MiB` → `5.56 ms` / `2.1 MiB`).
+- **Multi-Block `ref` SROA, Static `floatarray` Lowering & NEON/AVX2 SIMD**: Promoted non-escaping mutable `ref` cells to unboxed `f64`/`i64` SSA block parameters (`hloml-sroa-refs`), specialized static `UniformFloat64` arrays without dynamic `Double_array_tag` checks, hoisted provable `for`-loop bounds checks, and emitted disjoint LLVM `!alias.scope` / `!noalias` metadata for `<2 x double>` FMA vectorization (`04` improved `806.59 ms` → `6.24 ms`).
+- **Functor/Combinator Specialization, Homogeneous Closure-Array Devirtualization & Inline Dispatch**: Specialized functors, first-class modules, curried combinators, and homogeneous closure arrays into direct calls; emitted `@__olang_static_clos_*` globals for zero-capture closures; added inline `closinfo` exact-arity dispatch (`1..=4` args) and stack-buffered `InlineArgBuffer<16>` slow paths instead of `Vec` heap allocations; and sank branching tail returns to `musttail` (`03` improved `294.22 ms` → `8.34 ms`; `06` improved `97.29 ms` → `6.67 ms`).
+- **`.ocmx` Cross-Module Inlining, Single-Block `Stdlib` Containers & Inline Hashing**: Wired `.ocmx` direct `@<Unit>__<fn>` symbols and cross-module `hloml` snippet inlining, refactored `Hashtbl` and `Queue` to single-block inline-record cells decoupled from `Array`/`List`/`Seq`, and inlined `Queue`/`List`/`Array` hot operations plus immediate Murmur3-32 `caml_hash` mixing (`07` improved `103.63 ms` / `26.8 MiB` → `7.41 ms` / `3.0 MiB`).
+- **OS TLS Domain State, Pooled `2 MiB` Nurseries, `BiBOP` Major Heap & Stack Allocation**: Replaced mutex-locked `ThreadId` domain lookups and `BTreeMap` major-heap tracking with single-load OS TLS, fine-grained lock-ranked runtime registries, demand-paged `2 MiB` minor arenas recycled via `RetiredMinorArenaPool`, per-domain `32 KiB` `BiBOP` bitmap slabs, and `hloml-stack-alloc` native `alloca` promotion (`05` Peak RSS improved `83.5 MiB` → `4.8 MiB`; `08` improved `21.08 ms` → `5.91 ms`).
+- **Single-Context In-Memory MLIR/LLVM Lowering, Stat-Indexed `stdlib` Cache & Dead-Stripped Linking**: Replaced dual per-unit `MlirContext` registration and textual MLIR round-trips with `PersistentMlirSession` + C-API `LlvmDialectBuilder`, `< 1 ms` C-API `@olang_program_entry` object emission, `(size, mtime)` `stdlib-stat-index.bin` validation, and direct `-dead_strip -x -S -exported_symbol _main` Mach-O linking (warm compile improved `1585.63 ms` → `803.77 ms`; average binary size improved `3165 KiB` → `647 KiB`).

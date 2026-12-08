@@ -176,6 +176,96 @@ pub trait OsMemoryPort: std::fmt::Debug + Send + Sync {
     /// Caller must guarantee that `region` was allocated by `self`, has not already been released,
     /// and no live references or mutator pointers into `region` will be dereferenced afterward.
     unsafe fn release_arena(&self, region: ArenaRegion) -> OlangResult<()>;
+
+    /// Discards or resets physical backing pages of `region` while retaining its virtual address mapping.
+    ///
+    /// Invokes `libc::madvise(..., MADV_DONTNEED)` on POSIX and `VirtualAlloc(..., MEM_RESET, PAGE_READWRITE)`
+    /// on Windows so recycled arenas release resident physical RAM until faulted again.
+    ///
+    /// # Arguments
+    /// * `region` - Live [`ArenaRegion`] previously allocated by `self`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `region` is invalid or the OS page-reset call fails.
+    ///
+    /// # Safety
+    /// Caller must ensure `region` is currently mapped by `self` and no live data inside `region`
+    /// is expected to survive across the page reset.
+    unsafe fn reset_arena_pages(&self, region: ArenaRegion) -> OlangResult<()>;
+}
+
+/// Zero-dependency Win32 virtual memory bindings to `kernel32.dll` (`VirtualAlloc`, `VirtualFree`, `VirtualProtect`, `GetSystemInfo`).
+#[cfg(windows)]
+pub(crate) mod win32_mem {
+    use core::ffi::c_void;
+
+    /// Win32 `MEM_COMMIT` allocation type flag (`0x0000_1000`).
+    pub(crate) const MEM_COMMIT: u32 = 0x0000_1000;
+    /// Win32 `MEM_RESERVE` allocation type flag (`0x0000_2000`).
+    pub(crate) const MEM_RESERVE: u32 = 0x0000_2000;
+    /// Win32 `MEM_RELEASE` deallocation flag (`0x0000_8000`).
+    pub(crate) const MEM_RELEASE: u32 = 0x0000_8000;
+    /// Win32 `MEM_RESET` page-discard hint flag (`0x0008_0000`).
+    pub(crate) const MEM_RESET: u32 = 0x0008_0000;
+    /// Win32 `PAGE_NOACCESS` guard protection flag (`0x01`).
+    pub(crate) const PAGE_NOACCESS: u32 = 0x01;
+    /// Win32 `PAGE_READWRITE` protection flag (`0x04`).
+    pub(crate) const PAGE_READWRITE: u32 = 0x04;
+    /// Standard Win32 `VirtualAlloc` reservation granularity in bytes (`64 KiB`).
+    pub(crate) const WIN32_ALLOC_GRANULARITY: usize = 65_536;
+
+    /// ABI-exact Win32 `SYSTEM_INFO` structure populated by [`GetSystemInfo`].
+    #[repr(C)]
+    pub(crate) struct SystemInfo {
+        /// Processor architecture and reserved word (`dwOemId`).
+        pub(crate) dw_oem_id: u32,
+        /// Host virtual memory page size in bytes (`dwPageSize`).
+        pub(crate) dw_page_size: u32,
+        /// Lowest accessible user-mode virtual address.
+        pub(crate) lp_minimum_application_address: *mut c_void,
+        /// Highest accessible user-mode virtual address.
+        pub(crate) lp_maximum_application_address: *mut c_void,
+        /// Active processor affinity mask.
+        pub(crate) dw_active_processor_mask: usize,
+        /// Logical processor count in the current group.
+        pub(crate) dw_number_of_processors: u32,
+        /// Legacy processor type identifier.
+        pub(crate) dw_processor_type: u32,
+        /// Virtual memory reservation granularity (`65,536` bytes).
+        pub(crate) dw_allocation_granularity: u32,
+        /// Architecture-dependent processor level.
+        pub(crate) w_processor_level: u16,
+        /// Architecture-dependent processor revision.
+        pub(crate) w_processor_revision: u16,
+    }
+
+    unsafe extern "system" {
+        /// Reserves, commits, or resets pages in the calling process virtual address space.
+        pub(crate) fn VirtualAlloc(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_allocation_type: u32,
+            fl_protect: u32,
+        ) -> *mut c_void;
+
+        /// Releases or decommits a region of pages in the calling process virtual address space.
+        pub(crate) fn VirtualFree(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            dw_free_type: u32,
+        ) -> i32;
+
+        /// Updates page protection flags on a committed region of virtual pages.
+        pub(crate) fn VirtualProtect(
+            lp_address: *mut c_void,
+            dw_size: usize,
+            fl_new_protect: u32,
+            lpfl_old_protect: *mut u32,
+        ) -> i32;
+
+        /// Queries page size and allocation granularity of the running Windows system.
+        pub(crate) fn GetSystemInfo(lp_system_info: *mut SystemInfo);
+    }
 }
 
 /// Validates requested arena `byte_len` and power-of-two `align`.
@@ -202,53 +292,97 @@ fn validate_arena_request(byte_len: usize, align: usize) -> OlangResult<()> {
     Ok(())
 }
 
-/// Production [`OsMemoryPort`] backed by demand-paged anonymous POSIX `mmap` / `munmap`.
+/// Production [`OsMemoryPort`] backed by demand-paged POSIX `mmap`/`munmap` or Win32 `VirtualAlloc`/`VirtualFree`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct HostMemoryPort;
 
 impl OsMemoryPort for HostMemoryPort {
     fn reserve_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
         validate_arena_request(byte_len, align)?;
-        let extra = if align > DEFAULT_PAGE_ALIGN { align } else { 0 };
-        let raw_len = byte_len
-            .checked_add(extra)
-            .ok_or_else(|| OlangError::RuntimeFault {
-                subsystem: "os-memory",
-                reason: String::from("arena allocation size overflow"),
-            })?;
+        #[cfg(unix)]
+        {
+            let extra = if align > DEFAULT_PAGE_ALIGN { align } else { 0 };
+            let raw_len = byte_len
+                .checked_add(extra)
+                .ok_or_else(|| OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: String::from("arena allocation size overflow"),
+                })?;
 
-        // SAFETY: Demand-paged anonymous private `mmap` with `fd = -1` and `offset = 0` reserves
-        // virtual address space whose pages are zero-filled on first fault by the OS kernel with
-        // zero eager `write_bytes` touching (`0 KiB` physical RSS for untouched nursery pages).
-        let raw_ptr = unsafe {
-            libc::mmap(
-                core::ptr::null_mut(),
+            // SAFETY: Demand-paged anonymous private `mmap` with `fd = -1` and `offset = 0` reserves
+            // virtual address space whose pages are zero-filled on first fault by the OS kernel.
+            let raw_ptr = unsafe {
+                libc::mmap(
+                    core::ptr::null_mut(),
+                    raw_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANON,
+                    -1,
+                    0,
+                )
+            };
+            if core::ptr::eq(raw_ptr, libc::MAP_FAILED) {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: format!("mmap failed for {raw_len} bytes"),
+                });
+            }
+            let raw_u8 = raw_ptr.cast::<u8>();
+            let addr = raw_u8.expose_provenance();
+            let mask = align.saturating_sub(1);
+            let aligned_addr = addr.wrapping_add(mask) & !mask;
+            let aligned_ptr = std::ptr::with_exposed_provenance_mut::<u64>(aligned_addr);
+            Ok(ArenaRegion::from_parts(
+                aligned_ptr,
+                byte_len,
+                align,
+                raw_u8,
                 raw_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANON,
-                -1,
                 0,
-            )
-        };
-        if core::ptr::eq(raw_ptr, libc::MAP_FAILED) {
-            return Err(OlangError::RuntimeFault {
-                subsystem: "os-memory",
-                reason: format!("mmap failed for {raw_len} bytes"),
-            });
+            ))
         }
-        let raw_u8 = raw_ptr.cast::<u8>();
-        let addr = raw_u8.expose_provenance();
-        let mask = align.saturating_sub(1);
-        let aligned_addr = addr.wrapping_add(mask) & !mask;
-        let aligned_ptr = std::ptr::with_exposed_provenance_mut::<u64>(aligned_addr);
-        Ok(ArenaRegion::from_parts(
-            aligned_ptr,
-            byte_len,
-            align,
-            raw_u8,
-            raw_len,
-            0,
-        ))
+        #[cfg(windows)]
+        {
+            let extra = if align > win32_mem::WIN32_ALLOC_GRANULARITY {
+                align
+            } else {
+                0
+            };
+            let raw_len = byte_len
+                .checked_add(extra)
+                .ok_or_else(|| OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: String::from("arena allocation size overflow"),
+                })?;
+            // SAFETY: Demand-zeroed `VirtualAlloc` reserves and commits anonymous pages without eager writes.
+            let raw_ptr = unsafe {
+                win32_mem::VirtualAlloc(
+                    core::ptr::null_mut(),
+                    raw_len,
+                    win32_mem::MEM_RESERVE | win32_mem::MEM_COMMIT,
+                    win32_mem::PAGE_READWRITE,
+                )
+            };
+            if raw_ptr.is_null() {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: format!("VirtualAlloc failed for {raw_len} bytes"),
+                });
+            }
+            let raw_u8 = raw_ptr.cast::<u8>();
+            let addr = raw_u8.expose_provenance();
+            let mask = align.saturating_sub(1);
+            let aligned_addr = addr.wrapping_add(mask) & !mask;
+            let aligned_ptr = std::ptr::with_exposed_provenance_mut::<u64>(aligned_addr);
+            Ok(ArenaRegion::from_parts(
+                aligned_ptr,
+                byte_len,
+                align,
+                raw_u8,
+                raw_len,
+                0,
+            ))
+        }
     }
 
     fn allocate_arena(&self, byte_len: usize, align: usize) -> OlangResult<ArenaRegion> {
@@ -259,19 +393,86 @@ impl OsMemoryPort for HostMemoryPort {
         if region.raw_base().is_null() || region.raw_len() == 0 {
             return Err(OlangError::RuntimeFault {
                 subsystem: "os-memory",
-                reason: String::from("cannot munmap null or zero-length arena"),
+                reason: String::from("cannot release null or zero-length arena"),
             });
         }
-        // SAFETY: Caller upholds `OsMemoryPort::release_arena` contract for `[raw_base, raw_len)`.
-        let rc =
-            unsafe { libc::munmap(region.raw_base().cast::<libc::c_void>(), region.raw_len()) };
-        if rc != 0 {
+        #[cfg(unix)]
+        {
+            // SAFETY: Caller upholds `OsMemoryPort::release_arena` contract for `[raw_base, raw_len)`.
+            let rc =
+                unsafe { libc::munmap(region.raw_base().cast::<libc::c_void>(), region.raw_len()) };
+            if rc != 0 {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: format!("munmap returned non-zero status {rc}"),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: Caller upholds `release_arena` contract; Win32 `MEM_RELEASE` mandates `dwSize = 0`.
+            let ok = unsafe {
+                win32_mem::VirtualFree(
+                    region.raw_base().cast::<core::ffi::c_void>(),
+                    0,
+                    win32_mem::MEM_RELEASE,
+                )
+            };
+            if ok == 0 {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: String::from("VirtualFree(MEM_RELEASE) failed"),
+                });
+            }
+            Ok(())
+        }
+    }
+
+    unsafe fn reset_arena_pages(&self, region: ArenaRegion) -> OlangResult<()> {
+        if region.raw_base().is_null() || region.raw_len() == 0 {
             return Err(OlangError::RuntimeFault {
                 subsystem: "os-memory",
-                reason: format!("munmap returned non-zero status {rc}"),
+                reason: String::from("cannot reset null or zero-length arena"),
             });
         }
-        Ok(())
+        #[cfg(unix)]
+        {
+            // SAFETY: Caller guarantees `[raw_base, raw_len)` is a live mapping owned by `self`.
+            let rc = unsafe {
+                libc::madvise(
+                    region.raw_base().cast::<libc::c_void>(),
+                    region.raw_len(),
+                    libc::MADV_DONTNEED,
+                )
+            };
+            if rc != 0 {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: format!("madvise(MADV_DONTNEED) returned non-zero status {rc}"),
+                });
+            }
+            Ok(())
+        }
+        #[cfg(windows)]
+        {
+            // SAFETY: Caller guarantees `[raw_base, raw_len)` is a committed `VirtualAlloc` region.
+            let res = unsafe {
+                win32_mem::VirtualAlloc(
+                    region.raw_base().cast::<core::ffi::c_void>(),
+                    region.raw_len(),
+                    win32_mem::MEM_RESET,
+                    win32_mem::PAGE_READWRITE,
+                )
+            };
+            if res.is_null() {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-memory",
+                    reason: String::from("VirtualAlloc(MEM_RESET) failed"),
+                });
+            }
+            Ok(())
+        }
     }
 }
 
@@ -279,7 +480,7 @@ impl OsMemoryPort for HostMemoryPort {
 #[derive(Debug)]
 struct SimulatedSlab {
     /// Backing 64-bit word buffer keeping heap memory valid while mapped.
-    _words: Box<[u64]>,
+    words: Box<[u64]>,
     /// Usable byte size accounted against the simulated budget.
     byte_len: usize,
 }
@@ -301,6 +502,10 @@ struct SimulatedMemoryState {
     fail_countdown: Option<usize>,
     /// Whether the next `release_arena` call should fail with an injected fault.
     fail_next_release: bool,
+    /// Whether the next `reset_arena_pages` call should fail with an injected fault.
+    fail_next_reset: bool,
+    /// Cumulative number of successful `reset_arena_pages` operations executed.
+    reset_count: u64,
 }
 
 /// Deterministic fault-injectable [`OsMemoryPort`] for 100% branch unit testing.
@@ -332,6 +537,8 @@ impl SimulatedMemoryPort {
                 max_bytes_budget: usize::MAX,
                 fail_countdown: None,
                 fail_next_release: false,
+                fail_next_reset: false,
+                reset_count: 0,
             }),
         }
     }
@@ -364,6 +571,26 @@ impl SimulatedMemoryPort {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .fail_next_release = true;
+    }
+
+    /// Injects a one-shot failure on the next [`OsMemoryPort::reset_arena_pages`] call.
+    pub fn inject_reset_failure(&self) {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .fail_next_reset = true;
+    }
+
+    /// Returns the cumulative count of successful [`OsMemoryPort::reset_arena_pages`] calls.
+    ///
+    /// # Returns
+    /// Total arena page resets performed.
+    #[must_use]
+    pub fn reset_count(&self) -> u64 {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reset_count
     }
 
     /// Returns the total usable bytes currently live across active simulated arenas.
@@ -450,13 +677,7 @@ impl OsMemoryPort for SimulatedMemoryPort {
         let id = guard.next_id;
         guard.next_id = guard.next_id.saturating_add(1);
         guard.live_bytes = new_live;
-        guard.active.insert(
-            id,
-            SimulatedSlab {
-                _words: words,
-                byte_len,
-            },
-        );
+        guard.active.insert(id, SimulatedSlab { words, byte_len });
         drop(guard);
 
         Ok(ArenaRegion::from_parts(
@@ -497,6 +718,32 @@ impl OsMemoryPort for SimulatedMemoryPort {
             })?;
         guard.live_bytes = guard.live_bytes.saturating_sub(slab.byte_len);
         guard.released.insert(id);
+        drop(guard);
+        Ok(())
+    }
+
+    unsafe fn reset_arena_pages(&self, region: ArenaRegion) -> OlangResult<()> {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.fail_next_reset {
+            guard.fail_next_reset = false;
+            return Err(OlangError::RuntimeFault {
+                subsystem: "os-memory",
+                reason: String::from("injected SimulatedMemoryPort reset fault"),
+            });
+        }
+        let id = region.region_id();
+        let slab = guard
+            .active
+            .get_mut(&id)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "os-memory",
+                reason: format!("cannot reset unknown simulated arena {id}"),
+            })?;
+        slab.words.fill(0);
+        guard.reset_count = guard.reset_count.saturating_add(1);
         drop(guard);
         Ok(())
     }

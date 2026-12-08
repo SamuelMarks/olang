@@ -8,7 +8,7 @@ use std::path::Path;
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
     fs::FsPort,
-    process::{CommandSpec, ProcessPort},
+    process::{CommandSpec, ProcessPort, merge_essential_host_env},
 };
 use olang_types::{
     modes::{DiagnosticKind, ErrorCheckDriverMode, TimeoutMillis},
@@ -207,6 +207,31 @@ fn verify_oracle_outcome(
     Ok(())
 }
 
+/// Extracts the 1-based `<line>` number from `<path>:<line>:<col>: <sev_token> <msg>`.
+///
+/// Parses `:<line>:<col>:` from right to left immediately preceding `sev_token` so POSIX paths
+/// (`/dir/test.ml:14:9: error: ...`), Windows drive-letter paths (`C:\dir\test.ml:14:9: error: ...`),
+/// and Win32 verbatim UNC paths (`\\?\D:\dir\test.ml:14:9: error: ...`) all extract `14`.
+///
+/// # Arguments
+/// * `line` - Single diagnostic line emitted on `stderr`.
+/// * `sev_token` - Severity token (`"error:"` or `"warning:"`).
+///
+/// # Returns
+/// `Some(line_number)` when `<non_empty_path>:<line>:<col>: <sev_token>` is present, else `None`.
+#[must_use]
+pub fn extract_diagnostic_line_number(line: &str, sev_token: &str) -> Option<usize> {
+    let (prefix, _) = line.split_once(sev_token)?;
+    let coords = prefix.trim_end().strip_suffix(':')?;
+    let (before_col, col_str) = coords.rsplit_once(':')?;
+    let _col = col_str.trim().parse::<usize>().ok()?;
+    let (file_prefix, line_str) = before_col.rsplit_once(':')?;
+    if file_prefix.is_empty() {
+        return None;
+    }
+    line_str.trim().parse::<usize>().ok()
+}
+
 /// Verifies `olang-fc1 -fsyntax-only` diagnostics (`<file>:<line>:<col>: error|warning: <msg>`).
 ///
 /// # Arguments
@@ -238,13 +263,7 @@ fn verify_olang_diagnostics(
         };
         let expected_line = diag.target_line.get();
         let matched = stderr.lines().any(|line| {
-            let line_matches = line
-                .split(':')
-                .nth(1)
-                .and_then(|num| num.trim().parse::<usize>().ok())
-                == Some(expected_line);
-            line_matches
-                && line.contains(sev_token)
+            extract_diagnostic_line_number(line, sev_token) == Some(expected_line)
                 && line.contains(diag.message_substring.as_str())
         });
         if !matched {
@@ -316,9 +335,7 @@ pub fn run_check_errors(
 
     let mut env = BTreeMap::new();
     env.insert(String::from("OCAMLRUNPARAM"), String::from("b=0"));
-    let _ = std::env::var("PATH")
-        .ok()
-        .map(|path_val| env.insert(String::from("PATH"), path_val));
+    merge_essential_host_env(&mut env);
 
     let spec = CommandSpec {
         binary: compiler_bin.to_path_buf(),

@@ -1365,6 +1365,7 @@ fn populate_all_llvm_instructions(b: &olang_mlir::LlvmDialectBuilder<'_>) -> Ola
             gc_leaf: GcLeafStatus::MayTriggerGc,
             coldness: LlvmColdness::Default,
             frame_pointer: LlvmFramePointer::NonLeaf,
+            ..LlvmFuncConfig::default()
         },
         region,
     )
@@ -1376,8 +1377,9 @@ fn populate_all_llvm_instructions(b: &olang_mlir::LlvmDialectBuilder<'_>) -> Ola
 /// Returns an [`OlangError`] if any derived trait invariant fails.
 fn verify_llvm_config_traits() -> OlangResult<()> {
     use olang_mlir::llvm_builder::{
-        LlvmBuilderFault, LlvmColdness, LlvmFramePointer, LlvmFuncConfig, LlvmFuncGcStrategy,
-        LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability, LlvmLinkage,
+        LlvmBuilderFault, LlvmCallingConv, LlvmColdness, LlvmFramePointer, LlvmFuncConfig,
+        LlvmFuncGcStrategy, LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability, LlvmLinkage,
+        LlvmUwTableMode,
     };
     use olang_types::GcLeafStatus;
 
@@ -1418,10 +1420,13 @@ fn verify_llvm_config_traits() -> OlangResult<()> {
         LlvmFramePointer::NonLeaf,
         LlvmFramePointer::All,
     ])?;
+    check_copy_eq_hash_slice(&[LlvmUwTableMode::default(), LlvmUwTableMode::SyncUwTable])?;
     check_copy_eq_hash_slice(&[
         LlvmFuncConfig::default(),
         LlvmFuncConfig {
             linkage: LlvmLinkage::Private,
+            call_conv: LlvmCallingConv::TailCc,
+            uwtable: LlvmUwTableMode::SyncUwTable,
             gc_strategy: LlvmFuncGcStrategy::StatepointExample,
             gc_leaf: GcLeafStatus::GcLeaf,
             coldness: LlvmColdness::Cold,
@@ -1659,6 +1664,7 @@ fn persistent_session_and_llvm_dialect_builder_cover_all_branches() -> OlangResu
             gc_leaf: GcLeafStatus::GcLeaf,
             coldness: LlvmColdness::Cold,
             frame_pointer: LlvmFramePointer::All,
+            ..LlvmFuncConfig::default()
         },
         cold_region,
     )?;
@@ -1724,12 +1730,8 @@ fn extend_existing_llvm_module<'c>(
     use melior::ir::{Block, Region, RegionLike as _};
     use olang_mlir::{
         LlvmDialectBuilder,
-        llvm_builder::{
-            LlvmColdness, LlvmFramePointer, LlvmFuncConfig, LlvmFuncGcStrategy, LlvmGlobalConfig,
-            LlvmGlobalMutability, LlvmLinkage,
-        },
+        llvm_builder::{LlvmFuncConfig, LlvmGlobalConfig, LlvmGlobalMutability, LlvmLinkage},
     };
-    use olang_types::GcLeafStatus;
 
     let parsed_unnamed = melior::ir::Module::parse(session.context(), "module { module {} }")
         .ok_or_else(|| OlangError::MlirVerification {
@@ -1775,10 +1777,7 @@ fn extend_existing_llvm_module<'c>(
         Some(b.i64_type()),
         LlvmFuncConfig {
             linkage: LlvmLinkage::WeakOdr,
-            gc_strategy: LlvmFuncGcStrategy::None,
-            gc_leaf: GcLeafStatus::MayTriggerGc,
-            coldness: LlvmColdness::Default,
-            frame_pointer: LlvmFramePointer::None,
+            ..LlvmFuncConfig::default()
         },
         wr,
     )?;
@@ -1790,5 +1789,87 @@ fn extend_existing_llvm_module<'c>(
             && syms.contains("olang_prim_Demo_f"),
         "top_level_symbol_names tracks globals and weak_odr wrapper functions",
     )?;
+    exercise_cconv_and_uwtable_on_builder(&b)?;
     b.finish_verified_module()
+}
+
+/// Exercises `TailCc`, `FastCc`, `Win64Cc`, `SyncUwTable`, and `*_with_cconv` builders through MLIR verification.
+///
+/// # Arguments
+/// * `b` - Active [`olang_mlir::LlvmDialectBuilder`].
+///
+/// # Errors
+/// Returns [`OlangError`] if operation construction or verification fails.
+fn exercise_cconv_and_uwtable_on_builder(
+    b: &olang_mlir::LlvmDialectBuilder<'_>,
+) -> OlangResult<()> {
+    use melior::ir::{Block, Location, Region, RegionLike as _};
+    use olang_mlir::llvm_builder::{
+        LlvmCallingConv, LlvmFuncConfig, LlvmLinkage, LlvmTailKind, LlvmUwTableMode,
+    };
+    use olang_types::GcLeafStatus;
+
+    let loc = Location::unknown(b.context());
+    b.declare_external_func_with_cconv(
+        "Ext__fast_peer",
+        &[b.i64_type()],
+        Some(b.i64_type()),
+        GcLeafStatus::GcLeaf,
+        LlvmCallingConv::FastCc,
+    )?;
+    b.declare_external_func_with_cconv(
+        "Ext__win64_peer",
+        &[b.i64_type()],
+        Some(b.i64_type()),
+        GcLeafStatus::MayTriggerGc,
+        LlvmCallingConv::Win64Cc,
+    )?;
+
+    let reg = Region::new();
+    let entry = reg.append_block(Block::new(&[(b.ptr_type(), loc), (b.i64_type(), loc)]));
+    let fn_ptr = block_arg(&entry, 0)?;
+    let arg_x = block_arg(&entry, 1)?;
+    let fast_v = b
+        .call_direct_with_cconv(
+            &entry,
+            "Ext__fast_peer",
+            &[arg_x],
+            Some(b.i64_type()),
+            LlvmTailKind::None,
+            LlvmCallingConv::FastCc,
+        )?
+        .unwrap_or(arg_x);
+    let win_v = b
+        .call_direct_with_cconv(
+            &entry,
+            "Ext__win64_peer",
+            &[fast_v],
+            Some(b.i64_type()),
+            LlvmTailKind::None,
+            LlvmCallingConv::Win64Cc,
+        )?
+        .unwrap_or(fast_v);
+    let tail_v = b
+        .call_indirect_with_cconv(
+            &entry,
+            fn_ptr,
+            &[win_v],
+            Some(b.i64_type()),
+            LlvmTailKind::Tail,
+            LlvmCallingConv::TailCc,
+        )?
+        .unwrap_or(win_v);
+    b.return_val(&entry, tail_v)?;
+    b.define_func(
+        "Demo__tailcc_uwtable",
+        &[b.ptr_type(), b.i64_type()],
+        Some(b.i64_type()),
+        LlvmFuncConfig {
+            linkage: LlvmLinkage::External,
+            call_conv: LlvmCallingConv::TailCc,
+            uwtable: LlvmUwTableMode::SyncUwTable,
+            ..LlvmFuncConfig::default()
+        },
+        reg,
+    )
 }

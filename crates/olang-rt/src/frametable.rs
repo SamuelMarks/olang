@@ -34,27 +34,33 @@ const LOCATION_ENTRY_BYTES: usize = 12;
 /// Byte size of each `LiveOut` register descriptor inside a `StkMapRecord`.
 const LIVE_OUT_ENTRY_BYTES: usize = 4;
 
-/// Target CPU architecture governing DWARF `SP`/`FP` register numbers and return-address frame stepping.
+/// Target CPU architecture and calling ABI governing DWARF `SP`/`FP` registers and CSR masks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StackMapArch {
-    /// 64-bit ARM (`aarch64` / `arm64`: DWARF `SP = 31`, `FP = 29`, CSRs `x19..=x28` = `19..=28`).
+    /// 64-bit ARM (`aarch64` / `arm64`: DWARF `SP = 31`, `FP = 29`, CSRs `x19..=x29` = `19..=29`).
     Aarch64,
-    /// 64-bit x86 (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, CSRs `rbx=3, rbp=6, r12..=r15=12..=15`).
+    /// 64-bit x86 `SysV` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, CSRs `rbx=3, rbp=6, r12..=r15=12..=15`).
     X86_64,
+    /// 64-bit x86 Microsoft `Win64` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, CSRs `3, 4, 5, 6, 12..=15`).
+    X86_64Win64,
 }
 
 impl StackMapArch {
     /// Returns the [`StackMapArch`] of the compiled host runtime binary.
     ///
     /// # Returns
-    /// [`Self::Aarch64`] on `aarch64` hosts or [`Self::X86_64`] on `x86_64` and other 64-bit hosts.
+    /// [`Self::Aarch64`] on `aarch64`, [`Self::X86_64Win64`] on `x86_64` Windows, or [`Self::X86_64`] on POSIX `x86_64`.
     #[must_use]
     pub const fn current_host() -> Self {
         #[cfg(target_arch = "aarch64")]
         {
             Self::Aarch64
         }
-        #[cfg(not(target_arch = "aarch64"))]
+        #[cfg(all(not(target_arch = "aarch64"), windows))]
+        {
+            Self::X86_64Win64
+        }
+        #[cfg(all(not(target_arch = "aarch64"), not(windows)))]
         {
             Self::X86_64
         }
@@ -63,24 +69,24 @@ impl StackMapArch {
     /// Returns the DWARF hardware stack-pointer register number for this architecture.
     ///
     /// # Returns
-    /// `31` (`SP`) on [`Self::Aarch64`], or `7` (`%rsp`) on [`Self::X86_64`].
+    /// `31` (`SP`) on [`Self::Aarch64`], or `7` (`%rsp`) on [`Self::X86_64`] / [`Self::X86_64Win64`].
     #[must_use]
     pub const fn sp_dwarf_reg(self) -> u16 {
         match self {
             Self::Aarch64 => 31,
-            Self::X86_64 => 7,
+            Self::X86_64 | Self::X86_64Win64 => 7,
         }
     }
 
     /// Returns the DWARF hardware frame-pointer register number for this architecture.
     ///
     /// # Returns
-    /// `29` (`x29`) on [`Self::Aarch64`], or `6` (`%rbp`) on [`Self::X86_64`].
+    /// `29` (`x29`) on [`Self::Aarch64`], or `6` (`%rbp`) on [`Self::X86_64`] / [`Self::X86_64Win64`].
     #[must_use]
     pub const fn fp_dwarf_reg(self) -> u16 {
         match self {
             Self::Aarch64 => 29,
-            Self::X86_64 => 6,
+            Self::X86_64 | Self::X86_64Win64 => 6,
         }
     }
 
@@ -96,6 +102,7 @@ impl StackMapArch {
         match self {
             Self::Aarch64 => dwarf_reg >= 19 && dwarf_reg <= 29,
             Self::X86_64 => matches!(dwarf_reg, 3 | 6 | 12 | 13 | 14 | 15),
+            Self::X86_64Win64 => matches!(dwarf_reg, 3 | 4 | 5 | 6 | 12 | 13 | 14 | 15),
         }
     }
 
@@ -105,7 +112,7 @@ impl StackMapArch {
     /// * `regs` - Callee-saved DWARF register numbers.
     ///
     /// # Returns
-    /// Packed 16-bit CSR mask (`bits 0..=10` for `x19..=x29` on `Aarch64`, `bits 3/6/12..=15` on `X86_64`).
+    /// Packed 16-bit CSR mask (`bits 0..=10` for `x19..=x29` on `Aarch64`, `bits 3..=6, 12..=15` on `x86_64`).
     #[must_use]
     pub fn encode_csr_mask(self, regs: &[u16]) -> u16 {
         let mut mask = 0_u16;
@@ -113,7 +120,7 @@ impl StackMapArch {
             if self.is_callee_saved_reg(reg) {
                 let shift = match self {
                     Self::Aarch64 => reg.saturating_sub(19),
-                    Self::X86_64 => reg,
+                    Self::X86_64 | Self::X86_64Win64 => reg,
                 };
                 mask |= 1_u16 << shift;
             }
@@ -136,7 +143,7 @@ impl StackMapArch {
             let shift = u16::try_from(bits.trailing_zeros()).unwrap_or(0);
             let reg = match self {
                 Self::Aarch64 => shift.saturating_add(19),
-                Self::X86_64 => shift,
+                Self::X86_64 | Self::X86_64Win64 => shift,
             };
             out.push(reg);
             bits &= bits.wrapping_sub(1);
@@ -637,6 +644,10 @@ impl StackMapSectionParser {
         let mut total_fns: usize = 0;
         let mut scratch = StreamScratch::default();
         while cur.pos < bytes.len() {
+            let rem = bytes.get(cur.pos..).unwrap_or(&[]);
+            if rem.first() == Some(&0) && rem.iter().all(|&b| b == 0) {
+                break;
+            }
             let fn_cnt = visit_single_module(&mut cur, arch, &mut scratch, &mut on_site)?;
             total_fns = total_fns.saturating_add(fn_cnt);
         }
@@ -1080,4 +1091,425 @@ pub fn resolve_frame_slot_ptr(
     } else {
         None
     }
+}
+
+/// Saved stack-slot location of a single callee-saved register recovered while unwinding an activation chain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SavedCsrSlot {
+    /// DWARF hardware register number (`3..=15` on `x86_64`, `19..=29` on `aarch64`).
+    pub dwarf_reg: u16,
+    /// Exact 8-byte-aligned stack slot address where a deeper callee spilled this register.
+    pub slot_addr: usize,
+}
+
+/// Activation frame coordinates and spilled CSR slots yielded by a [`FrameUnwindCursor`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnwoundFrame {
+    /// Exact return PC (`ControlPc`) inside this activation frame.
+    pub return_pc: u64,
+    /// Active stack pointer (`Rsp` / `Sp`) of this frame at the call site.
+    pub call_sp: usize,
+    /// Active frame pointer (`Rbp` / `X29`) of this frame at the call site.
+    pub frame_fp: usize,
+    /// Validated `(low_sp, stack_top)` bounds of the enclosing native or fiber stack.
+    pub stack_bounds: (usize, usize),
+    /// Non-volatile register spill slots saved by inner frames (`KNONVOLATILE_CONTEXT_POINTERS`).
+    pub saved_csr_slots: Vec<SavedCsrSlot>,
+}
+
+/// Hexagonal cursor stepping outward from inner runtime/FFI frames through enclosing OCaml activations.
+pub trait FrameUnwindCursor {
+    /// Advances to the next enclosing activation frame, returning `None` at the bottom of the stack.
+    ///
+    /// # Returns
+    /// `Some(UnwoundFrame)` for the next activation, or `None` when unwinding finishes.
+    fn next_frame(&mut self) -> Option<UnwoundFrame>;
+}
+
+/// Deterministic in-memory [`FrameUnwindCursor`] driving `.pdata` / `CSR` GC root relocation tests on all OSes.
+#[derive(Clone, Debug, Default)]
+pub struct SimulatedUnwindCursor {
+    /// Ordered inner-to-outer sequence of mock activation frames.
+    frames: Vec<UnwoundFrame>,
+    /// Next unread index inside `frames`.
+    cursor: usize,
+}
+
+impl SimulatedUnwindCursor {
+    /// Creates a [`SimulatedUnwindCursor`] yielding `frames` in inner-to-outer order.
+    ///
+    /// # Arguments
+    /// * `frames` - Sequence of [`UnwoundFrame`] activations.
+    ///
+    /// # Returns
+    /// Fresh [`SimulatedUnwindCursor`].
+    #[must_use]
+    pub const fn new(frames: Vec<UnwoundFrame>) -> Self {
+        Self { frames, cursor: 0 }
+    }
+
+    /// Returns the number of remaining unvisited frames in this cursor.
+    ///
+    /// # Returns
+    /// Unvisited frame count.
+    #[must_use]
+    pub const fn remaining(&self) -> usize {
+        self.frames.len().saturating_sub(self.cursor)
+    }
+}
+
+impl FrameUnwindCursor for SimulatedUnwindCursor {
+    fn next_frame(&mut self) -> Option<UnwoundFrame> {
+        let frame = self.frames.get(self.cursor)?.clone();
+        self.cursor = self.cursor.saturating_add(1);
+        Some(frame)
+    }
+}
+
+/// Constructs an [`OlangError::PeImageParse`] diagnostic at byte `offset`.
+///
+/// # Arguments
+/// * `offset` - Zero-based byte offset within the PE/COFF image where validation failed.
+/// * `reason` - Explanation of the malformed header, magic, or section range.
+///
+/// # Returns
+/// [`OlangError::PeImageParse`] error value.
+fn pe_parse_err(offset: usize, reason: String) -> OlangError {
+    OlangError::PeImageParse {
+        artifact: String::from("pe-image"),
+        offset,
+        reason,
+    }
+}
+
+/// Validated `PE32+` NT and COFF file header coordinates extracted from an in-memory PE image.
+struct Pe32PlusHeaders<'a> {
+    /// Number of `IMAGE_SECTION_HEADER` entries (`FileHeader.NumberOfSections`).
+    num_sections: usize,
+    /// Byte offset of the COFF symbol table (`0` if stripped).
+    symtab_offset: usize,
+    /// Number of 18-byte COFF symbol records (`FileHeader.NumberOfSymbols`).
+    num_symbols: usize,
+    /// Byte offset of `IMAGE_OPTIONAL_HEADER64` within the image.
+    opt_offset: usize,
+    /// Borrowed `IMAGE_OPTIONAL_HEADER64` slice (`len == SizeOfOptionalHeader`).
+    opt_bytes: &'a [u8],
+    /// Byte offset of the first 40-byte `IMAGE_SECTION_HEADER`.
+    section_table_offset: usize,
+}
+
+/// Validates `IMAGE_DOS_HEADER` (`MZ` magic) and returns `e_lfanew` as a non-negative byte offset.
+///
+/// # Arguments
+/// * `image_bytes` - Raw PE32+ image byte slice.
+///
+/// # Returns
+/// Validated `PE\0\0` header offset (`e_lfanew`).
+///
+/// # Errors
+/// Returns [`OlangError::PeImageParse`] if `image_bytes.len() < 64`, `e_magic != 0x5A4D`, or `e_lfanew < 0`.
+fn parse_dos_lfanew(image_bytes: &[u8]) -> OlangResult<usize> {
+    let Some(dos_hdr) = image_bytes.first_chunk::<64>() else {
+        return Err(pe_parse_err(
+            0,
+            format!(
+                "PE DOS header shorter than 64 bytes (len={})",
+                image_bytes.len()
+            ),
+        ));
+    };
+    let &[m0, m1, .., l0, l1, l2, l3] = dos_hdr;
+    let dos_magic = u16::from_le_bytes([m0, m1]);
+    if dos_magic != 0x5A4D {
+        return Err(pe_parse_err(
+            0,
+            format!("invalid DOS MZ magic 0x{dos_magic:04x}"),
+        ));
+    }
+    let raw_lfanew = i32::from_le_bytes([l0, l1, l2, l3]);
+    usize::try_from(raw_lfanew)
+        .map_err(|_| pe_parse_err(0x3C, format!("negative e_lfanew {raw_lfanew}")))
+}
+
+/// Parses and validates `IMAGE_DOS_HEADER`, `PE\0\0` signature, COFF `FileHeader`, and `PE32+` `OptionalHeader`.
+///
+/// # Arguments
+/// * `image_bytes` - Raw PE32+ image prefix or full mapped image slice.
+///
+/// # Returns
+/// Validated [`Pe32PlusHeaders`].
+///
+/// # Errors
+/// Returns [`OlangError::PeImageParse`] if DOS/PE/PE32+ magic words or header bounds are malformed.
+fn parse_pe32_plus_headers(image_bytes: &[u8]) -> OlangResult<Pe32PlusHeaders<'_>> {
+    let pe_offset = parse_dos_lfanew(image_bytes)?;
+    let Some(nt_fixed) = image_bytes
+        .get(pe_offset..)
+        .and_then(<[u8]>::first_chunk::<24>)
+    else {
+        return Err(pe_parse_err(
+            pe_offset,
+            format!(
+                "truncated PE NT/COFF header at offset {pe_offset} (len={})",
+                image_bytes.len()
+            ),
+        ));
+    };
+    let &[
+        p0,
+        p1,
+        p2,
+        p3,
+        _,
+        _,
+        ns0,
+        ns1,
+        _,
+        _,
+        _,
+        _,
+        st0,
+        st1,
+        st2,
+        st3,
+        nc0,
+        nc1,
+        nc2,
+        nc3,
+        oh0,
+        oh1,
+        _,
+        _,
+    ] = nt_fixed;
+    if [p0, p1, p2, p3] != *b"PE\0\0" {
+        return Err(pe_parse_err(
+            pe_offset,
+            format!(
+                "invalid PE signature 0x{:08x}",
+                u32::from_le_bytes([p0, p1, p2, p3])
+            ),
+        ));
+    }
+    let opt_offset = pe_offset.saturating_add(24);
+    let opt_size = usize::from(u16::from_le_bytes([oh0, oh1]));
+    let section_table_offset = opt_offset.saturating_add(opt_size);
+    let Some(opt_bytes) = image_bytes.get(opt_offset..section_table_offset) else {
+        return Err(pe_parse_err(
+            opt_offset,
+            format!(
+                "PE OptionalHeader end {section_table_offset} exceeds image len {}",
+                image_bytes.len()
+            ),
+        ));
+    };
+    let Some(&[om0, om1]) = opt_bytes.first_chunk::<2>() else {
+        return Err(pe_parse_err(
+            opt_offset,
+            format!("PE OptionalHeader too small ({opt_size} bytes)"),
+        ));
+    };
+    let opt_magic = u16::from_le_bytes([om0, om1]);
+    if opt_magic != 0x020B {
+        return Err(pe_parse_err(
+            opt_offset,
+            format!("unsupported PE OptionalHeader magic 0x{opt_magic:04x} (expected 0x020b)"),
+        ));
+    }
+    Ok(Pe32PlusHeaders {
+        num_sections: usize::from(u16::from_le_bytes([ns0, ns1])),
+        symtab_offset: usize::try_from(u32::from_le_bytes([st0, st1, st2, st3])).unwrap_or(0),
+        num_symbols: usize::try_from(u32::from_le_bytes([nc0, nc1, nc2, nc3])).unwrap_or(0),
+        opt_offset,
+        opt_bytes,
+        section_table_offset,
+    })
+}
+
+/// Reads `OptionalHeader.SizeOfImage` (`+56`) from a `PE32+` header page (`__ImageBase`).
+///
+/// # Arguments
+/// * `header_bytes` - First `4096` (or more) bytes mapped at `__ImageBase`.
+///
+/// # Returns
+/// Total mapped byte span (`SizeOfImage`) of the `PE32+` module.
+///
+/// # Errors
+/// Returns [`OlangError::PeImageParse`] if `header_bytes` is not a valid `PE32+` header with `SizeOfImage`.
+pub fn pe_mapped_size_of_image(header_bytes: &[u8]) -> OlangResult<usize> {
+    let hdr = parse_pe32_plus_headers(header_bytes)?;
+    let Some(&[s0, s1, s2, s3]) = hdr.opt_bytes.get(56..).and_then(<[u8]>::first_chunk::<4>) else {
+        return Err(pe_parse_err(
+            hdr.opt_offset,
+            format!(
+                "PE32+ OptionalHeader ({} bytes) lacks SizeOfImage at +56",
+                hdr.opt_bytes.len()
+            ),
+        ));
+    };
+    Ok(usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])).unwrap_or(0))
+}
+
+/// Resolves a COFF `/<decimal_offset>` long section name against the image's COFF string table.
+///
+/// # Arguments
+/// * `image_bytes` - Complete PE/COFF image byte slice.
+/// * `hdr` - Parsed [`Pe32PlusHeaders`].
+/// * `sec_off` - Byte offset of the `IMAGE_SECTION_HEADER` being inspected.
+/// * `decimal_digits` - ASCII digits following `'/'` in `IMAGE_SECTION_HEADER.Name`.
+///
+/// # Returns
+/// NUL-trimmed section name byte slice from the COFF string table.
+///
+/// # Errors
+/// Returns [`OlangError::PeImageParse`] if the decimal offset or COFF string table is malformed or truncated.
+fn resolve_coff_long_section_name<'a>(
+    image_bytes: &'a [u8],
+    hdr: &Pe32PlusHeaders<'_>,
+    sec_off: usize,
+    decimal_digits: &[u8],
+) -> OlangResult<&'a [u8]> {
+    if decimal_digits.is_empty() {
+        return Err(pe_parse_err(
+            sec_off,
+            String::from("empty COFF string-table offset after '/'"),
+        ));
+    }
+    let mut str_ofs: usize = 0;
+    for &digit in decimal_digits {
+        if !digit.is_ascii_digit() {
+            return Err(pe_parse_err(
+                sec_off,
+                String::from("non-decimal COFF string-table section name"),
+            ));
+        }
+        str_ofs = str_ofs
+            .saturating_mul(10)
+            .saturating_add(usize::from(digit.saturating_sub(b'0')));
+    }
+    let strtab_base = hdr
+        .symtab_offset
+        .saturating_add(hdr.num_symbols.saturating_mul(18));
+    let Some(&[sz0, sz1, sz2, sz3]) = image_bytes
+        .get(strtab_base..)
+        .and_then(<[u8]>::first_chunk::<4>)
+    else {
+        return Err(pe_parse_err(
+            strtab_base,
+            String::from("truncated COFF string-table 4-byte size header"),
+        ));
+    };
+    let strtab_size = usize::try_from(u32::from_le_bytes([sz0, sz1, sz2, sz3])).unwrap_or(0);
+    let strtab_end = strtab_base.saturating_add(strtab_size);
+    let Some(strtab_slice) = image_bytes.get(strtab_base..strtab_end) else {
+        return Err(pe_parse_err(
+            strtab_base,
+            format!(
+                "COFF string table end {strtab_end} exceeds image len {}",
+                image_bytes.len()
+            ),
+        ));
+    };
+    if str_ofs < 4 || str_ofs >= strtab_size {
+        return Err(pe_parse_err(
+            strtab_base,
+            format!("COFF string-table offset {str_ofs} out of range 4..{strtab_size}"),
+        ));
+    }
+    let tail = strtab_slice.get(str_ofs..).unwrap_or(&[]);
+    let Some(nul_pos) = tail.iter().position(|&b| b == 0) else {
+        return Err(pe_parse_err(
+            strtab_base.saturating_add(str_ofs),
+            String::from("unterminated COFF string-table section name"),
+        ));
+    };
+    Ok(tail.get(..nul_pos).unwrap_or(&[]))
+}
+
+/// Locates the `.llvm_stackmaps` (or 8-byte truncated `.llvm_st`) section inside a `PE32+` image.
+///
+/// Validates `IMAGE_DOS_HEADER` (`MZ`), `e_lfanew`, `PE\0\0`, COFF `FileHeader` (including COFF
+/// string-table `/<decimal_offset>` long section names when `PointerToSymbolTable != 0`),
+/// `PE32+` `OptionalHeader`, and `IMAGE_SECTION_HEADER` virtual bounds.
+///
+/// # Arguments
+/// * `image_bytes` - Mapped `PE32+` executable/DLL byte slice starting at `__ImageBase`.
+///
+/// # Returns
+/// `Ok(Some((virtual_address, virtual_size)))` when `.llvm_stackmaps` / `.llvm_st` is present,
+/// or `Ok(None)` when no `StackMap` section exists in the image.
+///
+/// # Errors
+/// Returns [`OlangError::PeImageParse`] if DOS/PE/COFF headers, string-table references, or section bounds are invalid.
+pub fn find_pe_stackmap_section(image_bytes: &[u8]) -> OlangResult<Option<(usize, usize)>> {
+    let hdr = parse_pe32_plus_headers(image_bytes)?;
+    let sec_table_end = hdr
+        .section_table_offset
+        .saturating_add(hdr.num_sections.saturating_mul(40));
+    let Some(sec_table) = image_bytes.get(hdr.section_table_offset..sec_table_end) else {
+        return Err(pe_parse_err(
+            hdr.section_table_offset,
+            format!(
+                "truncated IMAGE_SECTION_HEADER table at {sec_table_end} (len={})",
+                image_bytes.len()
+            ),
+        ));
+    };
+    for (idx, sec_hdr) in sec_table.as_chunks::<40>().0.iter().enumerate() {
+        let sec_off = hdr
+            .section_table_offset
+            .saturating_add(idx.saturating_mul(40));
+        let &[
+            n0,
+            n1,
+            n2,
+            n3,
+            n4,
+            n5,
+            n6,
+            n7,
+            vs0,
+            vs1,
+            vs2,
+            vs3,
+            va0,
+            va1,
+            va2,
+            va3,
+            ..,
+        ] = sec_hdr;
+        let name_arr = [n0, n1, n2, n3, n4, n5, n6, n7];
+        let trimmed_len = name_arr.iter().position(|&b| b == 0).unwrap_or(8);
+        let raw_name = name_arr.get(..trimmed_len).unwrap_or(&[]);
+        let is_stackmap = if raw_name == b".llvm_st" {
+            true
+        } else if hdr.symtab_offset != 0 && raw_name.first() == Some(&b'/') {
+            let resolved = resolve_coff_long_section_name(
+                image_bytes,
+                &hdr,
+                sec_off,
+                raw_name.get(1..).unwrap_or(&[]),
+            )?;
+            resolved == b".llvm_stackmaps" || resolved == b".llvm_st"
+        } else {
+            false
+        };
+        if is_stackmap {
+            let virtual_size =
+                usize::try_from(u32::from_le_bytes([vs0, vs1, vs2, vs3])).unwrap_or(0);
+            let virtual_address =
+                usize::try_from(u32::from_le_bytes([va0, va1, va2, va3])).unwrap_or(0);
+            let end_va = virtual_address.saturating_add(virtual_size);
+            if end_va > image_bytes.len() {
+                return Err(pe_parse_err(
+                    sec_off,
+                    format!(
+                        "PE stackmap section [0x{virtual_address:x}..0x{end_va:x}) exceeds image len {}",
+                        image_bytes.len()
+                    ),
+                ));
+            }
+            return Ok(Some((virtual_address, virtual_size)));
+        }
+    }
+    Ok(None)
 }

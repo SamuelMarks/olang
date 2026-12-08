@@ -9,7 +9,7 @@
 
 (* CHECK-LABEL: define noundef ptr addrspace(1) @Statepoint_series_reduce_zero_spills__entry(
    CHECK-SAME: gc "statepoint-example"
-   CHECK-LABEL: define nonnull ptr addrspace(1) @Statepoint_series_reduce_zero_spills__series_reduce(
+   CHECK-LABEL: define {{(tailcc |ghccc )?}}nonnull ptr addrspace(1) @Statepoint_series_reduce_zero_spills__series_reduce(
    CHECK-SAME: #[[LEAF_ATTR:[0-9]+]] {
    CHECK-NOT: alloca
    CHECK-NOT: volatile

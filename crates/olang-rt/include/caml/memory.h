@@ -179,7 +179,12 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     caml__lframe_##x.tables[4] = &(u); \
     *caml__roots_head = &caml__lframe_##x
 
-/** Declares and roots a fixed-length local `value` array `x[size]`. */
+/**
+ * @brief Declares and roots a fixed-length local `value` array `x[size]`.
+ *
+ * Under ISO C17 and MSVC `cl.exe` (`/TC`, where C99 variable-length arrays are not supported),
+ * `size` must be a positive integer constant expression (`size >= 1`).
+ */
 #define CAMLlocalN(x, size) \
     value x[(size)]; \
     struct caml__roots_block caml__lnframe_##x; \

@@ -21,3 +21,9 @@
 1. `Str.string_partial_match` MUST validate match-state bounds on partial suffix transitions (`OSEC-2026-21`).
 2. `Unix.map_file` MUST check multi-dimensional element-count and byte-size multiplications for integer overflow before invoking OS memory mapping (`OSEC-2026-22`).
 3. `Filename.quote_command` MUST escape embedded quotes, trailing backslashes, and metacharacters safely under both POSIX shells and Windows `CreateProcess` command-line parsing rules (`OSEC-2026-24`).
+
+## Windows Win32 System and Channel Semantics
+
+1. When executing on native Windows (`*-windows-msvc`), `Sys.os_type` evaluates to `"Win32"`, `Sys.win32` evaluates to `true`, and `Sys.unix` and `Sys.cygwin` evaluate to `false`.
+2. Shell-backed process helpers in `Unix` (`system`, `open_process_in`, `open_process_out`, `open_process`) invoke `cmd.exe /c` when `Sys.win32` is `true` and `/bin/sh -c` on POSIX hosts.
+3. Buffered runtime channels (`In_channel`, `Out_channel`, `open_in_gen`, `open_out_gen`, `set_binary_mode_in`, `set_binary_mode_out`) honor `Open_text` CRLF (`\r\n` <-> `\n`) translation versus `Open_binary` verbatim byte streaming on Windows hosts.

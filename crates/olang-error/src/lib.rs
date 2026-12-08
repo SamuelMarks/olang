@@ -589,6 +589,47 @@ pub enum OlangError {
         /// Detailed builder or MLIR operation verifier failure message.
         reason: String,
     },
+
+    /// Visual Studio C++ toolset, Windows SDK/UCRT, or LLVM 23 COFF tool discovery failure.
+    #[display(
+        "MSVC toolchain discovery failed for '{component}' (searched: {searched_locations}): {reason}"
+    )]
+    #[from(ignore)]
+    MsvcToolchainDiscovery {
+        /// Missing or incompatible toolchain component (`cl.exe`, `lld-link.exe`, `ucrt.lib`, etc.).
+        component: &'static str,
+        /// Summary of environment variables, registry/vswhere queries, and directories probed.
+        searched_locations: String,
+        /// Actionable explanation of why discovery or validation failed.
+        reason: String,
+    },
+
+    /// Malformed DOS/PE/COFF header or invalid `.llvm_stackmaps` section bounds in a Windows image.
+    #[display("PE/COFF image parse error in '{artifact}' at byte offset {offset}: {reason}")]
+    #[from(ignore)]
+    PeImageParse {
+        /// Name or path of the PE/COFF executable or object artifact.
+        artifact: String,
+        /// Zero-based byte offset within the image where validation failed.
+        offset: usize,
+        /// Detailed explanation of the malformed header, magic, or section range.
+        reason: String,
+    },
+
+    /// Profile-Guided Optimization (`-fprofile-generate` / `-fprofile-use`) profile failure.
+    #[display(
+        "PGO profile error during '{stage}' at '{}': {reason}",
+        profile_path.display()
+    )]
+    #[from(ignore)]
+    PgoProfile {
+        /// Filesystem path to the `.profraw` directory or merged `.profdata` artifact.
+        profile_path: PathBuf,
+        /// PGO pipeline stage (`instrument-generate` or `profile-use`).
+        stage: &'static str,
+        /// Explanation of the missing, unreadable, or incompatible profile data.
+        reason: String,
+    },
 }
 
 impl OlangError {
@@ -736,7 +777,10 @@ impl OlangError {
             | Self::LlvmCodegen { .. }
             | Self::NativeLink { .. }
             | Self::RuntimeFault { .. }
-            | Self::LlvmDialectBuild { .. } => self.format_sema_diagnostic(),
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. } => self.format_sema_diagnostic(),
         }
     }
 
@@ -834,7 +878,10 @@ impl OlangError {
             | Self::LlvmCodegen { .. }
             | Self::NativeLink { .. }
             | Self::RuntimeFault { .. }
-            | Self::LlvmDialectBuild { .. } => None,
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. } => None,
         }
     }
 }

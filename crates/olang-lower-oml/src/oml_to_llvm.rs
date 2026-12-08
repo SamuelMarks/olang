@@ -21,11 +21,13 @@ use olang_mlir::{
     llvm_builder::{
         FastMathMode, LlvmColdness, LlvmFloatBinOp, LlvmFramePointer, LlvmFuncConfig,
         LlvmFuncGcStrategy, LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability, LlvmIcmpPred,
-        LlvmLinkage, LlvmTailKind,
+        LlvmLinkage, LlvmTailKind, LlvmUwTableMode,
     },
 };
 use olang_types::{
-    BoundsCheckMode, GcLeafStatus, compiler::GcRootLoweringMode, ocaml_abi::BlockTag,
+    BoundsCheckMode, GcLeafStatus,
+    compiler::{GcRootLoweringMode, LlvmCallingConv},
+    ocaml_abi::BlockTag,
     paths::MlirSourcePath,
 };
 
@@ -122,6 +124,110 @@ pub fn sanitize_frametable_unit(raw: &str) -> String {
         String::from("unit")
     } else {
         trimmed.to_owned()
+    }
+}
+
+/// Checks whether `sym` is a cross-module `.ocmx` direct uncurried entrypoint (`<UpperUnit>__<fn>`).
+///
+/// Excludes module startup and signature entrypoints (`<Unit>__entry`, `<Unit>__init`,
+/// `<Unit>__interface`) which are invoked by the C/runtime startup harness via `ccc`.
+///
+/// # Arguments
+/// * `sym` - Candidate function symbol name without leading `'@'`.
+///
+/// # Returns
+/// `true` iff `sym` uses [`LlvmCallingConv::TailCc`] as an `.ocmx` direct entrypoint.
+#[must_use]
+pub fn is_ocmx_direct_tailcc_symbol(sym: &str) -> bool {
+    let Some((unit_prefix, fn_suffix)) = sym.split_once("__") else {
+        return false;
+    };
+    let starts_upper = unit_prefix
+        .as_bytes()
+        .first()
+        .is_some_and(u8::is_ascii_uppercase);
+    starts_upper && !fn_suffix.is_empty() && !matches!(fn_suffix, "entry" | "init" | "interface")
+}
+
+/// Selects the [`LlvmCallingConv`] for an `oml` function definition or declaration.
+///
+/// Intra-module defined [`SymbolVisibility::Private`] functions and exported `.ocmx`
+/// `<UpperUnit>__<fn>` direct entrypoints use [`LlvmCallingConv::TailCc`]; runtime, FFI, and
+/// startup entrypoints use [`LlvmCallingConv::Ccc`].
+///
+/// # Arguments
+/// * `sym` - Function symbol name without leading `'@'`.
+/// * `visibility` - [`SymbolVisibility`] of the function.
+/// * `is_defined` - `true` when the function has a body in the current module.
+///
+/// # Returns
+/// Assigned [`LlvmCallingConv`].
+#[must_use]
+pub fn classify_oml_fn_calling_conv(
+    sym: &str,
+    visibility: SymbolVisibility,
+    is_defined: bool,
+) -> LlvmCallingConv {
+    if (is_defined && visibility == SymbolVisibility::Private) || is_ocmx_direct_tailcc_symbol(sym)
+    {
+        LlvmCallingConv::TailCc
+    } else {
+        LlvmCallingConv::Ccc
+    }
+}
+
+/// Resolves the [`LlvmCallingConv`] of `callee` against intra-module `fn_cconvs`.
+///
+/// # Arguments
+/// * `callee` - Callee symbol name without leading `'@'`.
+/// * `fn_cconvs` - Precomputed calling conventions for symbols in the current module.
+///
+/// # Returns
+/// Matching [`LlvmCallingConv`].
+fn resolve_callee_cconv(
+    callee: &str,
+    fn_cconvs: &BTreeMap<String, LlvmCallingConv>,
+) -> LlvmCallingConv {
+    fn_cconvs.get(callee).copied().unwrap_or_else(|| {
+        if is_ocmx_direct_tailcc_symbol(callee) {
+            LlvmCallingConv::TailCc
+        } else {
+            LlvmCallingConv::Ccc
+        }
+    })
+}
+
+/// Formats the MLIR `llvm.func` calling-convention prefix (`"tailcc "`, etc., or `""` for `Ccc`).
+///
+/// # Arguments
+/// * `cconv` - [`LlvmCallingConv`] to format.
+///
+/// # Returns
+/// Trailing-space prefix token for `llvm.func` headers.
+#[must_use]
+pub const fn format_func_cconv_prefix(cconv: LlvmCallingConv) -> &'static str {
+    match cconv {
+        LlvmCallingConv::Ccc => "",
+        LlvmCallingConv::TailCc => "tailcc ",
+        LlvmCallingConv::FastCc => "fastcc ",
+        LlvmCallingConv::Win64Cc => "win64cc ",
+    }
+}
+
+/// Formats the MLIR `llvm.call` calling-convention prefix (`" tailcc"`, etc., or `""` for `Ccc`).
+///
+/// # Arguments
+/// * `cconv` - [`LlvmCallingConv`] to format.
+///
+/// # Returns
+/// Leading-space prefix token placed between `llvm.call` and `tail` / `musttail` / `@callee`.
+#[must_use]
+pub const fn format_call_cconv_prefix(cconv: LlvmCallingConv) -> &'static str {
+    match cconv {
+        LlvmCallingConv::Ccc => "",
+        LlvmCallingConv::TailCc => " tailcc",
+        LlvmCallingConv::FastCc => " fastcc",
+        LlvmCallingConv::Win64Cc => " win64cc",
     }
 }
 
@@ -626,7 +732,7 @@ enum GcLeafAttr {
     LeafNoGc,
 }
 
-/// Signature of an external runtime or C helper declared via `llvm.func @name(...)`.
+/// Signature of an external runtime, `.ocmx`, or C helper declared via `llvm.func @name(...)`.
 struct ExternFnSig {
     /// Parameter LLVM type strings.
     params: Vec<&'static str>,
@@ -634,13 +740,31 @@ struct ExternFnSig {
     ret: Option<&'static str>,
     /// GC safepoint classification for LLVM `"statepoint-example"`.
     leaf: GcLeafAttr,
+    /// Calling convention of the external symbol.
+    cconv: LlvmCallingConv,
+}
+
+/// Synthesized `internal` `ccc`-to-`tailcc` closure/pointer entry shim descriptor.
+struct ClosureShimSpec {
+    /// Generated `@__olang_cshim_<target>` symbol name.
+    shim_sym: String,
+    /// Target `tailcc` function symbol name.
+    target_sym: String,
+    /// Lowered parameter LLVM types.
+    params: Vec<&'static str>,
+    /// Optional lowered return LLVM type.
+    ret: Option<&'static str>,
+    /// Interprocedural [`GcLeafStatus`] of `target_sym`.
+    leaf_status: GcLeafStatus,
 }
 
 /// Module-wide accumulator for external `llvm.mlir.global`, `llvm.func`, and frametable entries.
 struct ModuleEmitCtx {
     /// Functions defined or pre-declared in the input `MlirModuleSpec` (`sym -> (param_tys, ret_ty)`).
     module_fns: BTreeMap<String, (Vec<&'static str>, Option<&'static str>)>,
-    /// Referenced external runtime/FFI functions (`sym -> ExternFnSig`).
+    /// Assigned [`LlvmCallingConv`] for each symbol in `module_fns`.
+    fn_cconvs: BTreeMap<String, LlvmCallingConv>,
+    /// Referenced external runtime/FFI/`.ocmx` functions (`sym -> ExternFnSig`).
     extern_fns: BTreeMap<String, ExternFnSig>,
     /// First-use insertion order of `extern_fns` keys.
     extern_fn_order: Vec<String>,
@@ -652,22 +776,30 @@ struct ModuleEmitCtx {
     method_cache_globals: Vec<String>,
     /// Module-private static 0-capture `Closure_tag` globals `(global_sym, code_sym, arity)`.
     static_closures: Vec<(String, String, i64)>,
+    /// Deduplicated `ccc`-to-`tailcc` closure entry shims keyed by `target_sym`.
+    closure_shims: BTreeMap<String, ClosureShimSpec>,
     /// Collected GC frametable descriptor entries across all functions in the unit.
     frametable_sites: Vec<FrametableSiteEntry>,
 }
 
 impl ModuleEmitCtx {
-    /// Registers an external GC-capable runtime helper if not already defined in `module_fns`.
+    /// Registers an external GC-capable runtime helper (`Ccc`) if not already defined in `module_fns`.
     ///
     /// # Arguments
     /// * `sym` - Runtime symbol name.
     /// * `params` - Parameter LLVM dialect type slice.
     /// * `ret` - Optional return LLVM dialect type.
     fn require_rt_fn(&mut self, sym: &str, params: &[&'static str], ret: Option<&'static str>) {
-        self.register_extern_fn(sym, params, ret, GcLeafAttr::MayCollect);
+        self.register_extern_fn(
+            sym,
+            params,
+            ret,
+            GcLeafAttr::MayCollect,
+            LlvmCallingConv::Ccc,
+        );
     }
 
-    /// Registers a non-allocating leaf runtime/FFI helper (`"gc-leaf-function"` under statepoints).
+    /// Registers a non-allocating leaf runtime/FFI helper (`Ccc`, `"gc-leaf-function"` under statepoints).
     ///
     /// # Arguments
     /// * `sym` - External symbol name.
@@ -679,22 +811,24 @@ impl ModuleEmitCtx {
         params: &[&'static str],
         ret: Option<&'static str>,
     ) {
-        self.register_extern_fn(sym, params, ret, GcLeafAttr::LeafNoGc);
+        self.register_extern_fn(sym, params, ret, GcLeafAttr::LeafNoGc, LlvmCallingConv::Ccc);
     }
 
-    /// Inserts `sym` into `extern_fns` when absent from `module_fns`.
+    /// Inserts `sym` into `extern_fns` with explicit `cconv` when absent from `module_fns`.
     ///
     /// # Arguments
     /// * `sym` - External symbol name.
     /// * `params` - Parameter LLVM dialect type slice.
     /// * `ret` - Optional return LLVM dialect type.
     /// * `leaf` - [`GcLeafAttr`] classification.
+    /// * `cconv` - [`LlvmCallingConv`] of `sym`.
     fn register_extern_fn(
         &mut self,
         sym: &str,
         params: &[&'static str],
         ret: Option<&'static str>,
         leaf: GcLeafAttr,
+        cconv: LlvmCallingConv,
     ) {
         if !self.module_fns.contains_key(sym) {
             if !self.extern_fns.contains_key(sym) {
@@ -711,8 +845,97 @@ impl ModuleEmitCtx {
                     params: params.to_vec(),
                     ret,
                     leaf,
+                    cconv,
                 });
         }
+    }
+
+    /// Synthesizes or reuses an `internal` `ccc` entry shim `@__olang_cshim_<sym>` forwarding to
+    /// an intra-module `tailcc` function `sym` so C/runtime indirect callers (`olang_rt_apply*`) use `ccc`.
+    ///
+    /// # Arguments
+    /// * `sym` - Intra-module `tailcc` function symbol in `self.module_fns`.
+    /// * `gc_leaf_fns` - Intra-module `GcLeaf` function set.
+    ///
+    /// # Returns
+    /// Synthesized `@__olang_cshim_<sym>` symbol name.
+    fn ensure_ccc_shim_for_module_fn(
+        &mut self,
+        sym: &str,
+        gc_leaf_fns: &BTreeSet<String>,
+    ) -> String {
+        if let Some(existing) = self.closure_shims.get(sym) {
+            return existing.shim_sym.clone();
+        }
+        let (params, ret) = self.module_fns.get(sym).cloned().unwrap_or_default();
+        let shim_sym = format!("__olang_cshim_{sym}");
+        let leaf_status = if gc_leaf_fns.contains(sym) {
+            GcLeafStatus::GcLeaf
+        } else {
+            GcLeafStatus::MayTriggerGc
+        };
+        self.closure_shims.insert(
+            sym.to_owned(),
+            ClosureShimSpec {
+                shim_sym: shim_sym.clone(),
+                target_sym: sym.to_owned(),
+                params,
+                ret,
+                leaf_status,
+            },
+        );
+        shim_sym
+    }
+
+    /// Synthesizes or reuses an `internal` `ccc` closure `code_ptr` shim `@__olang_cshim_<sym>` for
+    /// either an intra-module or external `.ocmx` `tailcc` closure target.
+    ///
+    /// # Arguments
+    /// * `sym` - Target `tailcc` function symbol.
+    /// * `arity_and_caps` - `(arity, num_captures)` of the closure block.
+    /// * `val_ty` - Active boxed value LLVM type (`"!llvm.ptr<1>"` or `"i64"`).
+    /// * `gc_leaf_fns` - Intra-module `GcLeaf` function set.
+    ///
+    /// # Returns
+    /// Synthesized `@__olang_cshim_<sym>` symbol name.
+    fn ensure_ccc_closure_shim(
+        &mut self,
+        sym: &str,
+        arity_and_caps: (i64, usize),
+        val_ty: &'static str,
+        gc_leaf_fns: &BTreeSet<String>,
+    ) -> String {
+        if self.module_fns.contains_key(sym) {
+            return self.ensure_ccc_shim_for_module_fn(sym, gc_leaf_fns);
+        }
+        if let Some(existing) = self.closure_shims.get(sym) {
+            return existing.shim_sym.clone();
+        }
+        let (arity, num_caps) = arity_and_caps;
+        let arity_usz = usize::try_from(arity.max(1)).unwrap_or(1);
+        let total_params = 1_usize.saturating_add(num_caps).saturating_add(arity_usz);
+        let mut params = Vec::with_capacity(total_params);
+        params.push("!llvm.ptr");
+        params.resize(total_params, val_ty);
+        self.register_extern_fn(
+            sym,
+            &params,
+            Some(val_ty),
+            GcLeafAttr::MayCollect,
+            LlvmCallingConv::TailCc,
+        );
+        let shim_sym = format!("__olang_cshim_{sym}");
+        self.closure_shims.insert(
+            sym.to_owned(),
+            ClosureShimSpec {
+                shim_sym: shim_sym.clone(),
+                target_sym: sym.to_owned(),
+                params,
+                ret: Some(val_ty),
+                leaf_status: GcLeafStatus::MayTriggerGc,
+            },
+        );
+        shim_sym
     }
     /// Allocates a fresh module-private 2-word inline method cache global symbol.
     ///
@@ -745,6 +968,8 @@ impl ModuleEmitCtx {
 struct FnEmitState {
     /// Enclosing function symbol name (for self-tail-call loop detection).
     fn_sym: String,
+    /// Calling convention of the enclosing function (`Ccc` vs `TailCc`).
+    fn_cconv: LlvmCallingConv,
     /// Active GC root lowering strategy.
     gc_mode: GcRootLoweringMode,
     /// 0-based function index in the compilation unit.
@@ -1205,14 +1430,14 @@ fn check_tail_position(
 
 /// Formats the ` musttail` / ` tail` prefix modifier for an `llvm.call` instruction.
 ///
-/// Selects `musttail` when `is_tail == AttrFlag::Enabled`, caller/callee parameter & return types
-/// match identically, and LLVM's `musttail` invariants hold (always under `ShadowStackFallback`,
-/// or for `GcLeaf`-to-`GcLeaf` calls without local stack `alloca`s under `StatepointStackmaps`
-/// where neither caller nor callee is rewritten into a varargs `@llvm.experimental.gc.statepoint`),
-/// falling back to `tail` otherwise.
+/// Selects `musttail` when `is_tail == AttrFlag::Enabled`, caller/callee calling conventions,
+/// parameter types, and return types match identically, and LLVM's `musttail` invariants hold
+/// (always under `ShadowStackFallback`, or for `GcLeaf`-to-`GcLeaf` calls without local stack
+/// `alloca`s under `StatepointStackmaps`), falling back to `tail` otherwise.
 ///
 /// # Arguments
 /// * `st` - Enclosing [`FnEmitState`].
+/// * `callee_cc` - Callee [`LlvmCallingConv`].
 /// * `callee_leaf` - Callee [`GcLeafStatus`].
 /// * `arg_tys` - Call argument LLVM type strings.
 /// * `ret_ty` - Call return LLVM type string (`None` for void).
@@ -1222,6 +1447,7 @@ fn check_tail_position(
 /// Tail-call modifier string (`" musttail"`, `" tail"`, or `""` for non-tail calls).
 fn format_tail_attr(
     st: &FnEmitState,
+    callee_cc: LlvmCallingConv,
     callee_leaf: GcLeafStatus,
     arg_tys: &[&str],
     ret_ty: Option<&str>,
@@ -1230,14 +1456,15 @@ fn format_tail_attr(
     if is_tail == AttrFlag::Disabled {
         return "";
     }
-    let can_musttail = match st.gc_mode {
-        GcRootLoweringMode::ShadowStackFallback => true,
-        GcRootLoweringMode::StatepointStackmaps => {
-            callee_leaf == GcLeafStatus::GcLeaf
-                && st.gc_leaf_fns.contains(&st.fn_sym)
-                && st.stack_block_ptrs.is_empty()
-        }
-    };
+    let can_musttail = st.fn_cconv == callee_cc
+        && match st.gc_mode {
+            GcRootLoweringMode::ShadowStackFallback => true,
+            GcRootLoweringMode::StatepointStackmaps => {
+                callee_leaf == GcLeafStatus::GcLeaf
+                    && st.gc_leaf_fns.contains(&st.fn_sym)
+                    && st.stack_block_ptrs.is_empty()
+            }
+        };
     if can_musttail && st.fn_param_tys.as_slice() == arg_tys && st.fn_ret_ty == ret_ty {
         " musttail"
     } else {
@@ -1518,13 +1745,20 @@ fn emit_conversion_cast_llvm(
     let src = oml_op_at(operands, 0);
     let res = oml_op_at(results, 0);
     if let Some(MlirAttr::Str(sym)) = find_attr(attrs, "sym_name") {
-        st.known_c_syms.insert(res.id, sym.clone());
+        let addr_sym = if mctx.module_fns.contains_key(sym)
+            && mctx.fn_cconvs.get(sym) == Some(&LlvmCallingConv::TailCc)
+        {
+            mctx.ensure_ccc_shim_for_module_fn(sym, &st.gc_leaf_fns)
+        } else {
+            if !mctx.module_fns.contains_key(sym) && !mctx.extern_fns.contains_key(sym) {
+                mctx.extern_globals.insert(sym.clone());
+            }
+            sym.clone()
+        };
+        st.known_c_syms.insert(res.id, addr_sym.clone());
         let ptr_v = st.fresh_val();
-        if !mctx.module_fns.contains_key(sym) && !mctx.extern_fns.contains_key(sym) {
-            mctx.extern_globals.insert(sym.clone());
-        }
         st.lines.push(format!(
-            "    {ptr_v} = llvm.mlir.addressof @{sym} : !llvm.ptr"
+            "    {ptr_v} = llvm.mlir.addressof @{addr_sym} : !llvm.ptr"
         ));
         let dst_ty = st.preferred_ssa_ty(res, plan);
         let coerced = st.coerce_ssa(ptr_v, "!llvm.ptr", dst_ty);
@@ -2623,22 +2857,25 @@ fn emit_direct_call_llvm(
     {
         return;
     }
+    let callee_cc = resolve_callee_cconv(&callee, &mctx.fn_cconvs);
     let callee_is_leaf = st.gc_leaf_fns.contains(&callee);
     let callee_leaf = if callee_is_leaf {
         GcLeafStatus::GcLeaf
     } else {
         GcLeafStatus::MayTriggerGc
     };
-    let tail_s = format_tail_attr(st, callee_leaf, &arg_tys, Some(ret_ty), is_tail);
+    let cc_s = format_call_cconv_prefix(callee_cc);
+    let tail_s = format_tail_attr(st, callee_cc, callee_leaf, &arg_tys, Some(ret_ty), is_tail);
     let mut arg_names = Vec::with_capacity(operands.len());
     for (&op_s, &aty) in operands.iter().zip(arg_tys.iter()) {
         arg_names.push(st.use_as_ty(op_s, aty));
     }
-    if callee_is_leaf {
-        mctx.require_leaf_rt_fn(&callee, &arg_tys, Some(ret_ty));
+    let ext_leaf = if callee_is_leaf {
+        GcLeafAttr::LeafNoGc
     } else {
-        mctx.require_rt_fn(&callee, &arg_tys, Some(ret_ty));
-    }
+        GcLeafAttr::MayCollect
+    };
+    mctx.register_extern_fn(&callee, &arg_tys, Some(ret_ty), ext_leaf, callee_cc);
     if is_tail == AttrFlag::Enabled {
         st.clear_all_active_roots();
     } else if !callee_is_leaf {
@@ -2646,7 +2883,7 @@ fn emit_direct_call_llvm(
     }
     let out = st.fresh_val();
     st.lines.push(format!(
-        "    {out} = llvm.call{tail_s} @{callee}({}) : ({}) -> {ret_ty}",
+        "    {out} = llvm.call{cc_s}{tail_s} @{callee}({}) : ({}) -> {ret_ty}",
         arg_names.join(", "),
         arg_tys.join(", ")
     ));
@@ -2692,6 +2929,49 @@ fn try_emit_self_tail_loop_br(st: &mut FnEmitState, call_operands: &[SsaVal]) ->
     true
 }
 
+/// Emits a static read-only `@__olang_static_clos_<idx>` field-0 pointer reference.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `res_id` - Destination `oml.alloc_closure` SSA ID.
+/// * `code_sym` - Target code symbol name.
+/// * `arity` - Closure parameter arity.
+fn emit_static_closure_ref_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    res_id: u32,
+    code_sym: &str,
+    arity: i64,
+) {
+    let vt = st.val_ty();
+    let effective_code_sym =
+        if resolve_callee_cconv(code_sym, &mctx.fn_cconvs) == LlvmCallingConv::TailCc {
+            mctx.ensure_ccc_closure_shim(code_sym, (arity, 0), vt, &st.gc_leaf_fns)
+        } else {
+            code_sym.to_owned()
+        };
+    let clos_sym = mctx.alloc_static_closure_global(effective_code_sym, arity);
+    let p = st.fresh_val();
+    let base_i = st.fresh_val();
+    let c8 = st.fresh_val();
+    let fld0 = st.fresh_val();
+    st.lines.push(format!(
+        "    {p} = llvm.mlir.addressof @{clos_sym} : !llvm.ptr"
+    ));
+    st.lines.push(format!(
+        "    {base_i} = llvm.ptrtoint {p} : !llvm.ptr to i64"
+    ));
+    st.lines
+        .push(format!("    {c8} = llvm.mlir.constant(8 : i64) : i64"));
+    st.lines
+        .push(format!("    {fld0} = llvm.add {base_i}, {c8} : i64"));
+    let coerced = st.coerce_ssa(fld0, "i64", vt);
+    st.define_typed(res_id, coerced, vt, plan);
+}
+
 /// Lowers `oml.alloc_closure` inline bump allocation and code/arity/environment initialization.
 ///
 /// # Arguments
@@ -2715,30 +2995,33 @@ fn emit_alloc_closure_llvm(
     let ar_s = oml_op_at(operands, 3);
     let res = oml_op_at(results, 0);
     if let Some((code_sym, arity)) = plan.static_closures.get(&res.id) {
-        let clos_sym = mctx.alloc_static_closure_global(code_sym.clone(), *arity);
-        let vt = st.val_ty();
-        let p = st.fresh_val();
-        let base_i = st.fresh_val();
-        let c8 = st.fresh_val();
-        let fld0 = st.fresh_val();
-        st.lines.push(format!(
-            "    {p} = llvm.mlir.addressof @{clos_sym} : !llvm.ptr"
-        ));
-        st.lines.push(format!(
-            "    {base_i} = llvm.ptrtoint {p} : !llvm.ptr to i64"
-        ));
-        st.lines
-            .push(format!("    {c8} = llvm.mlir.constant(8 : i64) : i64"));
-        st.lines
-            .push(format!("    {fld0} = llvm.add {base_i}, {c8} : i64"));
-        let coerced = st.coerce_ssa(fld0, "i64", vt);
-        st.define_typed(res.id, coerced, vt, plan);
+        emit_static_closure_ref_llvm(mctx, st, plan, res.id, code_sym, *arity);
         return;
     }
     let env_ops = operands.get(4..).unwrap_or_default();
     let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
     let hdr_v = st.use_as_i64(hdr_s);
-    let code_v = st.use_as_ty(code_s, "!llvm.ptr");
+    let code_v = if let Some(orig_sym) = st
+        .known_c_syms
+        .get(&code_s.id)
+        .filter(|s| !s.starts_with("__olang_cshim_") && is_ocmx_direct_tailcc_symbol(s))
+        .cloned()
+    {
+        let ar_k = st.const_i64.get(&ar_s.id).copied().unwrap_or(1);
+        let shim_sym = mctx.ensure_ccc_closure_shim(
+            &orig_sym,
+            (ar_k, env_ops.len()),
+            st.val_ty(),
+            &st.gc_leaf_fns,
+        );
+        let pv = st.fresh_val();
+        st.lines.push(format!(
+            "    {pv} = llvm.mlir.addressof @{shim_sym} : !llvm.ptr"
+        ));
+        pv
+    } else {
+        st.use_as_ty(code_s, "!llvm.ptr")
+    };
     let ar_v = st.use_as_i64(ar_s);
     let total_words = i64::try_from(env_ops.len()).unwrap_or(0).saturating_add(3);
     let byte_sz = total_words.saturating_mul(8);
@@ -2980,6 +3263,7 @@ fn emit_inline_apply_capture_arms(
         param_tys.resize(all_call_args.len(), vt);
         let arm_tail = format_tail_attr(
             st,
+            LlvmCallingConv::Ccc,
             GcLeafStatus::MayTriggerGc,
             &param_tys,
             Some(vt),
@@ -3087,7 +3371,14 @@ fn emit_inline_apply_fast_path(
     );
 
     st.lines.push(format!("  {slow_lbl}:"));
-    let slow_tail = format_tail_attr(st, GcLeafStatus::MayTriggerGc, &sig, Some(vt), is_tail);
+    let slow_tail = format_tail_attr(
+        st,
+        LlvmCallingConv::Ccc,
+        GcLeafStatus::MayTriggerGc,
+        &sig,
+        Some(vt),
+        is_tail,
+    );
     let slow_out = st.fresh_val();
     let args_str = arg_vals.join(", ");
     let sig_str = sig.join(", ");
@@ -4232,7 +4523,7 @@ fn init_scratch_arg_alloca(st: &mut FnEmitState, max_scratch_words: usize) {
 /// Initializes a fresh [`FnEmitState`] for `fn_spec`.
 ///
 /// # Arguments
-/// * `fn_index` - 0-based function index within the compilation unit.
+/// * `fn_id` - `(fn_index, fn_cconv)` pair within the compilation unit.
 /// * `fn_spec` - Source `oml` [`FunctionSpec`].
 /// * `param_tys` - Lowered formal parameter LLVM types.
 /// * `ret_ty` - Lowered return LLVM type (`None` for void).
@@ -4243,7 +4534,7 @@ fn init_scratch_arg_alloca(st: &mut FnEmitState, max_scratch_words: usize) {
 /// # Returns
 /// Fresh [`FnEmitState`].
 fn new_fn_emit_state(
-    fn_index: u32,
+    fn_id: (u32, LlvmCallingConv),
     fn_spec: &FunctionSpec,
     param_tys: Vec<&'static str>,
     ret_ty: Option<&'static str>,
@@ -4251,12 +4542,14 @@ fn new_fn_emit_state(
     plan: &GcLivenessPlan,
     gc_leaf_fns: &BTreeSet<String>,
 ) -> FnEmitState {
+    let (fn_index, fn_cconv) = fn_id;
     let mut alloc_alias_scopes = BTreeMap::new();
     for (idx, &aid) in plan.distinct_double_allocs.iter().enumerate() {
         alloc_alias_scopes.insert(aid, idx);
     }
     FnEmitState {
         fn_sym: fn_spec.sym_name.clone(),
+        fn_cconv,
         gc_mode,
         fn_index,
         fn_ret_ty: ret_ty,
@@ -4286,7 +4579,7 @@ fn new_fn_emit_state(
     }
 }
 
-/// Selects the `llvm.func` GC / `gc-leaf-function` attribute suffix for `fn_spec`.
+/// Selects the `llvm.func` GC, `gc-leaf-function`, and synchronous `uwtable_kind` attribute suffix.
 ///
 /// # Arguments
 /// * `gc_mode` - Active [`GcRootLoweringMode`].
@@ -4294,7 +4587,7 @@ fn new_fn_emit_state(
 /// * `has_any_safepoint` - Whether the function body contains any GC safepoint site.
 ///
 /// # Returns
-/// Static attribute suffix (`""`, `gc-leaf-function`, or `garbageCollector = "statepoint-example"`).
+/// Static attribute suffix carrying `#llvm.uwtableKind<sync>` alongside GC attributes.
 const fn format_llvm_func_gc_attr(
     gc_mode: GcRootLoweringMode,
     status: GcLeafStatus,
@@ -4303,12 +4596,14 @@ const fn format_llvm_func_gc_attr(
     let _ = has_any_safepoint;
     match (gc_mode, status) {
         (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => {
-            r#" attributes {passthrough = ["gc-leaf-function"]}"#
+            r#" attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}"#
         }
         (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => {
-            r#" attributes {garbageCollector = "statepoint-example"}"#
+            r#" attributes {garbageCollector = "statepoint-example", uwtable_kind = #llvm.uwtableKind<sync>}"#
         }
-        (GcRootLoweringMode::ShadowStackFallback, _) => "",
+        (GcRootLoweringMode::ShadowStackFallback, _) => {
+            " attributes {uwtable_kind = #llvm.uwtableKind<sync>}"
+        }
     }
 }
 
@@ -4345,11 +4640,13 @@ fn emit_llvm_function(
         SymbolVisibility::Private => "internal ",
     };
 
+    let fn_cconv = resolve_callee_cconv(&fn_spec.sym_name, &mctx.fn_cconvs);
+    let cc_str = format_func_cconv_prefix(fn_cconv);
     let lf = char::from_u32(10).unwrap_or(' ');
     if fn_spec.blocks.is_empty() {
         let ret_sig = ret_ty.map_or_else(String::new, |rt| format!(" -> {rt}"));
         return format!(
-            "  llvm.func @{}({}){ret_sig}{lf}",
+            "  llvm.func {cc_str}@{}({}){ret_sig}{lf}",
             fn_spec.sym_name,
             param_tys.join(", ")
         );
@@ -4367,7 +4664,7 @@ fn emit_llvm_function(
             || !plan.stack_blocks.is_empty());
 
     let mut st = new_fn_emit_state(
-        fn_index,
+        (fn_index, fn_cconv),
         fn_spec,
         param_tys.clone(),
         ret_ty,
@@ -4388,7 +4685,7 @@ fn emit_llvm_function(
     };
     let gc_attr = format_llvm_func_gc_attr(gc_mode, leaf_status, plan.has_any_safepoint);
     st.lines.push(format!(
-        "  llvm.func {linkage}@{}({}){ret_sig}{gc_attr} {{",
+        "  llvm.func {linkage}{cc_str}@{}({}){ret_sig}{gc_attr} {{",
         fn_spec.sym_name,
         header_params.join(", ")
     ));
@@ -4506,22 +4803,25 @@ fn emit_func_call_block_op(
     {
         return;
     }
+    let callee_cc = resolve_callee_cconv(callee, &mctx.fn_cconvs);
     let callee_is_leaf = st.gc_leaf_fns.contains(callee);
     let callee_leaf = if callee_is_leaf {
         GcLeafStatus::GcLeaf
     } else {
         GcLeafStatus::MayTriggerGc
     };
-    let tail_s = format_tail_attr(st, callee_leaf, &arg_tys, call_ret_ty, is_tail);
+    let cc_s = format_call_cconv_prefix(callee_cc);
+    let tail_s = format_tail_attr(st, callee_cc, callee_leaf, &arg_tys, call_ret_ty, is_tail);
     let mut arg_names = Vec::with_capacity(args.len());
     for (&a, &aty) in args.iter().zip(arg_tys.iter()) {
         arg_names.push(st.use_as_ty(a, aty));
     }
-    if callee_is_leaf {
-        mctx.require_leaf_rt_fn(callee, &arg_tys, call_ret_ty);
+    let ext_leaf = if callee_is_leaf {
+        GcLeafAttr::LeafNoGc
     } else {
-        mctx.require_rt_fn(callee, &arg_tys, call_ret_ty);
-    }
+        GcLeafAttr::MayCollect
+    };
+    mctx.register_extern_fn(callee, &arg_tys, call_ret_ty, ext_leaf, callee_cc);
     if is_tail == AttrFlag::Enabled {
         st.clear_all_active_roots();
     } else if !callee_is_leaf {
@@ -4530,7 +4830,7 @@ fn emit_func_call_block_op(
     if let (Some(res), Some(rt)) = (call_res, call_ret_ty) {
         let out = st.fresh_val();
         st.lines.push(format!(
-            "    {out} = llvm.call{tail_s} @{callee}({}) : ({}) -> {rt}",
+            "    {out} = llvm.call{cc_s}{tail_s} @{callee}({}) : ({}) -> {rt}",
             arg_names.join(", "),
             arg_tys.join(", ")
         ));
@@ -4545,7 +4845,7 @@ fn emit_func_call_block_op(
         }
     } else {
         st.lines.push(format!(
-            "    llvm.call{tail_s} @{callee}({}) : ({}) -> ()",
+            "    llvm.call{cc_s}{tail_s} @{callee}({}) : ({}) -> ()",
             arg_names.join(", "),
             arg_tys.join(", ")
         ));
@@ -4715,6 +5015,7 @@ pub fn convert_oml_to_llvm_text_with_mode(
     gc_mode: GcRootLoweringMode,
 ) -> (String, Vec<FrametableSiteEntry>) {
     let mut module_fns = BTreeMap::new();
+    let mut fn_cconvs = BTreeMap::new();
     for f in &module.functions {
         let ptys: Vec<&'static str> = f
             .arg_types
@@ -4726,16 +5027,22 @@ pub fn convert_oml_to_llvm_text_with_mode(
             .first()
             .map(|&t| lower_oml_type_to_llvm_str_with_mode(t, gc_mode));
         module_fns.insert(f.sym_name.clone(), (ptys, rty));
+        fn_cconvs.insert(
+            f.sym_name.clone(),
+            classify_oml_fn_calling_conv(&f.sym_name, f.visibility, !f.blocks.is_empty()),
+        );
     }
 
     let mut mctx = ModuleEmitCtx {
         module_fns,
+        fn_cconvs,
         extern_fns: BTreeMap::new(),
         extern_fn_order: Vec::new(),
         extern_globals: BTreeSet::new(),
         string_globals: BTreeMap::new(),
         method_cache_globals: Vec::new(),
         static_closures: Vec::new(),
+        closure_shims: BTreeMap::new(),
         frametable_sites: Vec::new(),
     };
 
@@ -4785,9 +5092,60 @@ pub fn convert_oml_to_llvm_text_with_mode(
     for chunk in fn_chunks {
         out.push_str(&chunk);
     }
+    emit_closure_ccc_shims(&mut out, &mctx, gc_mode, lf);
     let _ = write!(out, "}}{lf}");
 
     (out, mctx.frametable_sites)
+}
+
+/// Emits synthesized `internal` `ccc`-to-`tailcc` closure and function-pointer shims into `out`.
+///
+/// # Arguments
+/// * `out` - Output MLIR buffer.
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+/// * `lf` - Newline character.
+fn emit_closure_ccc_shims(
+    out: &mut String,
+    mctx: &ModuleEmitCtx,
+    gc_mode: GcRootLoweringMode,
+    lf: char,
+) {
+    for shim in mctx.closure_shims.values() {
+        let header_params: Vec<String> = shim
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, &pty)| format!("%arg{i}: {pty}"))
+            .collect();
+        let call_args: Vec<String> = (0..shim.params.len()).map(|i| format!("%arg{i}")).collect();
+        let ret_sig = shim.ret.map_or_else(String::new, |rt| format!(" -> {rt}"));
+        let gc_attr = format_llvm_func_gc_attr(gc_mode, shim.leaf_status, true);
+        let _ = write!(
+            out,
+            "  llvm.func internal @{}({}){ret_sig}{gc_attr} {{{lf}",
+            shim.shim_sym,
+            header_params.join(", ")
+        );
+        if let Some(rt) = shim.ret {
+            let _ = write!(
+                out,
+                "    %0 = llvm.call tailcc tail @{}({}) : ({}) -> {rt}{lf}    llvm.return %0 : {rt}{lf}",
+                shim.target_sym,
+                call_args.join(", "),
+                shim.params.join(", ")
+            );
+        } else {
+            let _ = write!(
+                out,
+                "    llvm.call tailcc tail @{}({}) : ({}) -> (){lf}    llvm.return{lf}",
+                shim.target_sym,
+                call_args.join(", "),
+                shim.params.join(", ")
+            );
+        }
+        let _ = write!(out, "  }}{lf}");
+    }
 }
 
 /// Emits module-level static strings, inline method cache globals, external globals, and extern declarations.
@@ -4860,9 +5218,10 @@ fn emit_module_globals_and_externs(
         } else {
             ""
         };
+        let cc_str = format_func_cconv_prefix(sig.cconv);
         let _ = write!(
             out,
-            "  llvm.func @{esym}({}){ret_s}{leaf_attr}{lf}",
+            "  llvm.func {cc_str}@{esym}({}){ret_s}{leaf_attr}{lf}",
             sig.params.join(", ")
         );
     }
@@ -5282,12 +5641,23 @@ fn emit_builder_mem_and_hdr_op<'c, 'r>(
                     .get(&res.id)
                     .copied()
                     .map_or(Ok(true), |(base_p, payload_p)| {
-                        lookup_coerced_builder_val(b, block, vals, hdr_s, i64_t)
-                            .and_then(|hv| {
-                                b.const_i64(block, 768).and_then(|c768| {
-                                    b.int_binop(block, BuilderIntBinOp::Or, hv, c768)
-                                })
-                            })
+                        let static_pair = plan
+                            .stack_blocks
+                            .get(&res.id)
+                            .and_then(|&(wo_opt, tag_opt)| Some((wo_opt?, tag_opt?)));
+                        let hdr_val = if let Some((wo_k, tag_k)) = static_pair {
+                            let packed = (wo_k << 10) | (3_i64 << 8) | (tag_k & 0xFF);
+                            b.const_i64(block, packed)
+                        } else {
+                            lookup_coerced_builder_val(b, block, vals, hdr_s, i64_t).and_then(
+                                |hv| {
+                                    b.const_i64(block, 768).and_then(|c768| {
+                                        b.int_binop(block, BuilderIntBinOp::Or, hv, c768)
+                                    })
+                                },
+                            )
+                        };
+                        hdr_val
                             .and_then(|bh| b.store_typed(block, bh, base_p, 8))
                             .map(|()| {
                                 vals.insert(res.id, payload_p);
@@ -5300,139 +5670,204 @@ fn emit_builder_mem_and_hdr_op<'c, 'r>(
     })
 }
 
+/// Selects [`LlvmTailKind`] (`None`, `Tail`, or `MustTail`) for a direct [`LlvmDialectBuilder`] call.
+///
+/// # Arguments
+/// * `fctx` - Enclosing [`BuilderFnCtx`].
+/// * `callee` - Callee symbol name.
+/// * `callee_cc` - Callee [`LlvmCallingConv`].
+/// * `arg_tys` - Lowered call argument types.
+/// * `call_rt` - Lowered call return type.
+/// * `is_tail` - Whether the call is immediately followed by `FuncReturn` of its result.
+///
+/// # Returns
+/// [`LlvmTailKind`] for `call_direct_with_cconv`.
+fn select_builder_tail_kind<'c>(
+    fctx: &BuilderFnCtx<'_, 'c, '_>,
+    callee: &str,
+    callee_cc: LlvmCallingConv,
+    arg_tys: &[melior::ir::Type<'c>],
+    call_rt: Option<melior::ir::Type<'c>>,
+    is_tail: AttrFlag,
+) -> LlvmTailKind {
+    if is_tail == AttrFlag::Disabled {
+        return LlvmTailKind::None;
+    }
+    let can_musttail = fctx.fn_cconv == callee_cc
+        && fctx.gc_leaf_fns.contains(callee)
+        && fctx.is_leaf
+        && fctx.stack_ptrs.is_empty()
+        && fctx.param_tys == arg_tys
+        && fctx.ret_ty == call_rt;
+    if can_musttail {
+        LlvmTailKind::MustTail
+    } else {
+        LlvmTailKind::Tail
+    }
+}
+
 /// Emits field/float-array load/store, direct call, float, comparison, and integer ALU ops on `b`.
 ///
 /// # Arguments
-/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `fctx` - Mutable [`BuilderFnCtx`].
 /// * `block` - Current [`melior::ir::Block`].
-/// * `vals` - Mutable [`BuilderValMap`].
-/// * `stack_ptrs` - Hoisted [`BuilderStackPtrMap`].
-/// * `plan` - Function [`GcLivenessPlan`].
+/// * `site` - `(block_ops, op_idx)` for tail-position detection.
 /// * `op` - [`GenericOpView`] tuple.
 ///
 /// # Errors
 /// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
 fn emit_builder_generic_op<'c, 'r>(
-    b: &LlvmDialectBuilder<'c>,
+    fctx: &mut BuilderFnCtx<'_, 'c, 'r>,
     block: &'r melior::ir::Block<'c>,
-    vals: &mut BuilderValMap<'c, 'r>,
-    stack_ptrs: &BuilderStackPtrMap<'c, 'r>,
-    plan: &GcLivenessPlan,
+    site: (&[OpKind], usize),
     op: GenericOpView<'_>,
 ) -> OlangResult<()> {
-    emit_builder_mem_and_hdr_op(b, block, vals, stack_ptrs, plan, op).and_then(|done| {
-        if done {
-            return Ok(());
-        }
-        let (op_name, operands, results, _attrs) = op;
-        let res = oml_op_at(results, 0);
-        let i64_t = b.i64_type();
-        let f64_t = b.f64_type();
-        let gc_p = b.gc_ptr_type();
-        match op_name {
-            "oml.load_field" => {
-                let blk_s = oml_op_at(operands, 0);
-                let idx_s = oml_op_at(operands, 1);
-                let dst_t = builder_llvm_type(
-                    b,
-                    res.ty,
-                    (
-                        plan.stack_blocks.contains_key(&res.id),
-                        plan.immediates.contains(&res.id),
-                    ),
-                );
-                lookup_coerced_builder_val(b, block, vals, idx_s, i64_t)
-                    .and_then(|iv| {
-                        if let Some(&(_, payload_p)) = stack_ptrs.get(&blk_s.id) {
-                            b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
+    let b = fctx.b;
+    let plan = fctx.plan;
+    emit_builder_mem_and_hdr_op(b, block, &mut fctx.vals, &fctx.stack_ptrs, plan, op).and_then(
+        |done| {
+            if done {
+                return Ok(());
+            }
+            let (op_name, operands, results, _attrs) = op;
+            let res = oml_op_at(results, 0);
+            let i64_t = b.i64_type();
+            let gc_p = b.gc_ptr_type();
+            match op_name {
+                "oml.load_field" => {
+                    let blk_s = oml_op_at(operands, 0);
+                    let idx_s = oml_op_at(operands, 1);
+                    let dst_t = builder_llvm_type(
+                        b,
+                        res.ty,
+                        (
+                            plan.stack_blocks.contains_key(&res.id),
+                            plan.immediates.contains(&res.id),
+                        ),
+                    );
+                    lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t)
+                        .and_then(|iv| {
+                            if let Some(&(_, payload_p)) = fctx.stack_ptrs.get(&blk_s.id) {
+                                b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
+                            } else {
+                                lookup_coerced_builder_val(b, block, &fctx.vals, blk_s, gc_p)
+                                    .and_then(|gp| {
+                                        b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
+                                    })
+                            }
+                        })
+                        .and_then(|fp| b.load_typed(block, fp, dst_t, 8))
+                        .map(|v| {
+                            fctx.vals.insert(res.id, v);
+                        })
+                }
+                "oml.store_init" => {
+                    let blk_s = oml_op_at(operands, 0);
+                    let idx_s = oml_op_at(operands, 1);
+                    let elem_s = oml_op_at(operands, 2);
+                    lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t).and_then(|iv| {
+                        if let Some(&(_, payload_p)) = fctx.stack_ptrs.get(&blk_s.id) {
+                            let vt = builder_llvm_type(
+                                b,
+                                elem_s.ty,
+                                (
+                                    plan.stack_blocks.contains_key(&elem_s.id),
+                                    plan.immediates.contains(&elem_s.id),
+                                ),
+                            );
+                            lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, vt).and_then(
+                                |vv| {
+                                    b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
+                                        .and_then(|fp| b.store_typed(block, vv, fp, 8))
+                                },
+                            )
                         } else {
-                            lookup_coerced_builder_val(b, block, vals, blk_s, gc_p).and_then(|gp| {
-                                b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
-                            })
+                            lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, gc_p).and_then(
+                                |vv| {
+                                    lookup_coerced_builder_val(b, block, &fctx.vals, blk_s, gc_p)
+                                        .and_then(|gp| {
+                                            b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
+                                        })
+                                        .and_then(|fp| b.store_typed(block, vv, fp, 8))
+                                },
+                            )
                         }
                     })
-                    .and_then(|fp| b.load_typed(block, fp, dst_t, 8))
-                    .map(|v| {
-                        vals.insert(res.id, v);
-                    })
+                }
+                "oml.float_array_get" | "oml.float_array_set" => {
+                    emit_builder_float_array_op(fctx, block, op_name, operands, results)
+                }
+                _ => emit_builder_call_and_alu_op(fctx, block, site, op),
             }
-            "oml.store_init" => {
-                let blk_s = oml_op_at(operands, 0);
-                let idx_s = oml_op_at(operands, 1);
-                let elem_s = oml_op_at(operands, 2);
-                lookup_coerced_builder_val(b, block, vals, idx_s, i64_t).and_then(|iv| {
-                    if let Some(&(_, payload_p)) = stack_ptrs.get(&blk_s.id) {
-                        let vt = builder_llvm_type(
-                            b,
-                            elem_s.ty,
-                            (
-                                plan.stack_blocks.contains_key(&elem_s.id),
-                                plan.immediates.contains(&elem_s.id),
-                            ),
-                        );
-                        lookup_coerced_builder_val(b, block, vals, elem_s, vt).and_then(|vv| {
-                            b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
-                                .and_then(|fp| b.store_typed(block, vv, fp, 8))
-                        })
-                    } else {
-                        lookup_coerced_builder_val(b, block, vals, elem_s, gc_p).and_then(|vv| {
-                            lookup_coerced_builder_val(b, block, vals, blk_s, gc_p)
-                                .and_then(|gp| {
-                                    b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
-                                })
-                                .and_then(|fp| b.store_typed(block, vv, fp, 8))
-                        })
-                    }
-                })
-            }
-            "oml.float_array_get" => {
-                let arr_s = oml_op_at(operands, 0);
-                let idx_s = oml_op_at(operands, 1);
-                lookup_coerced_builder_val(b, block, vals, idx_s, i64_t)
-                    .and_then(|iv| {
-                        lookup_coerced_builder_val(b, block, vals, arr_s, gc_p)
-                            .and_then(|gp| b.gep_f64(block, gp, &[iv], LlvmGepBounds::InBounds))
-                    })
-                    .and_then(|ep| b.load_typed(block, ep, f64_t, 8))
-                    .map(|fv| {
-                        vals.insert(res.id, fv);
-                    })
-            }
-            "oml.float_array_set" => {
-                let arr_s = oml_op_at(operands, 0);
-                let idx_s = oml_op_at(operands, 1);
-                let elem_s = oml_op_at(operands, 2);
-                lookup_coerced_builder_val(b, block, vals, idx_s, i64_t).and_then(|iv| {
-                    lookup_coerced_builder_val(b, block, vals, elem_s, f64_t).and_then(|fv| {
-                        lookup_coerced_builder_val(b, block, vals, arr_s, gc_p)
-                            .and_then(|gp| b.gep_f64(block, gp, &[iv], LlvmGepBounds::InBounds))
-                            .and_then(|ep| b.store_typed(block, fv, ep, 8))
-                    })
-                })
-            }
-            _ => emit_builder_call_and_alu_op(b, block, vals, plan, op),
-        }
-    })
+        },
+    )
+}
+
+/// Emits unboxed `oml.float_array_get` and `oml.float_array_set` ops on `b`.
+///
+/// # Arguments
+/// * `fctx` - Mutable [`BuilderFnCtx`].
+/// * `block` - Current [`melior::ir::Block`].
+/// * `op_name` - `"oml.float_array_get"` or `"oml.float_array_set"`.
+/// * `operands` - Operation operands.
+/// * `results` - Operation results.
+///
+/// # Errors
+/// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
+fn emit_builder_float_array_op<'c, 'r>(
+    fctx: &mut BuilderFnCtx<'_, 'c, 'r>,
+    block: &'r melior::ir::Block<'c>,
+    op_name: &str,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+) -> OlangResult<()> {
+    let b = fctx.b;
+    let arr_s = oml_op_at(operands, 0);
+    let idx_s = oml_op_at(operands, 1);
+    let i64_t = b.i64_type();
+    let f64_t = b.f64_type();
+    let gc_p = b.gc_ptr_type();
+    if op_name == "oml.float_array_get" {
+        let res = oml_op_at(results, 0);
+        lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t)
+            .and_then(|iv| {
+                lookup_coerced_builder_val(b, block, &fctx.vals, arr_s, gc_p)
+                    .and_then(|gp| b.gep_f64(block, gp, &[iv], LlvmGepBounds::InBounds))
+            })
+            .and_then(|ep| b.load_typed(block, ep, f64_t, 8))
+            .map(|fv| {
+                fctx.vals.insert(res.id, fv);
+            })
+    } else {
+        let elem_s = oml_op_at(operands, 2);
+        lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t).and_then(|iv| {
+            lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, f64_t).and_then(|fv| {
+                lookup_coerced_builder_val(b, block, &fctx.vals, arr_s, gc_p)
+                    .and_then(|gp| b.gep_f64(block, gp, &[iv], LlvmGepBounds::InBounds))
+                    .and_then(|ep| b.store_typed(block, fv, ep, 8))
+            })
+        })
+    }
 }
 
 /// Emits `oml.direct_call` and floating-point (`contract`) ops on `b`, delegating integer ALU/icmp.
 ///
 /// # Arguments
-/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `fctx` - Mutable [`BuilderFnCtx`].
 /// * `block` - Current [`melior::ir::Block`].
-/// * `vals` - Mutable [`BuilderValMap`].
-/// * `plan` - Function [`GcLivenessPlan`].
+/// * `site` - `(block_ops, op_idx)` for tail-position detection.
 /// * `op` - [`GenericOpView`] tuple.
 ///
 /// # Errors
 /// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
 fn emit_builder_call_and_alu_op<'c, 'r>(
-    b: &LlvmDialectBuilder<'c>,
+    fctx: &mut BuilderFnCtx<'_, 'c, 'r>,
     block: &'r melior::ir::Block<'c>,
-    vals: &mut BuilderValMap<'c, 'r>,
-    plan: &GcLivenessPlan,
+    site: (&[OpKind], usize),
     op: GenericOpView<'_>,
 ) -> OlangResult<()> {
+    let b = fctx.b;
+    let plan = fctx.plan;
     let (op_name, operands, results, attrs) = op;
     let res = oml_op_at(results, 0);
     let f64_t = b.f64_type();
@@ -5442,30 +5877,32 @@ fn emit_builder_call_and_alu_op<'c, 'r>(
                 Some(MlirAttr::SymRef(s)) => s.as_str(),
                 _ => "olang_direct_callee",
             };
-            let call_rt = results
-                .first()
-                .map(|r| builder_llvm_type(b, r.ty, (false, false)));
+            let call_res = results.first().copied();
+            let call_rt = call_res.map(|r| builder_llvm_type(b, r.ty, (false, false)));
+            let arg_tys: Vec<melior::ir::Type<'c>> = operands
+                .iter()
+                .map(|&op_s| builder_llvm_type(b, op_s.ty, (false, false)))
+                .collect();
+            let callee_cc = resolve_callee_cconv(callee, fctx.fn_cconvs);
+            let is_tail = check_tail_position(site.0, site.1, call_res, 0);
+            let tail_kind =
+                select_builder_tail_kind(fctx, callee, callee_cc, &arg_tys, call_rt, is_tail);
             operands
                 .iter()
-                .map(|&op_s| {
-                    lookup_coerced_builder_val(
-                        b,
-                        block,
-                        vals,
-                        op_s,
-                        builder_llvm_type(b, op_s.ty, (false, false)),
-                    )
-                })
+                .zip(arg_tys.iter())
+                .map(|(&op_s, &aty)| lookup_coerced_builder_val(b, block, &fctx.vals, op_s, aty))
                 .collect::<OlangResult<Vec<_>>>()
                 .and_then(|call_args| {
-                    b.call_direct(block, callee, &call_args, call_rt, LlvmTailKind::None)
+                    b.call_direct_with_cconv(
+                        block, callee, &call_args, call_rt, tail_kind, callee_cc,
+                    )
                 })
                 .and_then(|opt_v| {
                     if let (Some(r0), Some(v)) = (results.first(), opt_v) {
                         let dst_t =
                             builder_llvm_type(b, r0.ty, (false, plan.immediates.contains(&r0.id)));
                         coerce_builder_val(b, block, v, dst_t).map(|cv| {
-                            vals.insert(r0.id, cv);
+                            fctx.vals.insert(r0.id, cv);
                         })
                     } else {
                         Ok(())
@@ -5474,10 +5911,10 @@ fn emit_builder_call_and_alu_op<'c, 'r>(
         }
         "llvm.fneg" => {
             let s0 = oml_op_at(operands, 0);
-            lookup_coerced_builder_val(b, block, vals, s0, f64_t)
+            lookup_coerced_builder_val(b, block, &fctx.vals, s0, f64_t)
                 .and_then(|fv| b.fneg(block, fv, FastMathMode::Contract))
                 .map(|v| {
-                    vals.insert(res.id, v);
+                    fctx.vals.insert(res.id, v);
                 })
         }
         "llvm.fadd" | "llvm.fsub" | "llvm.fmul" | "llvm.fdiv" => {
@@ -5489,16 +5926,16 @@ fn emit_builder_call_and_alu_op<'c, 'r>(
                 "llvm.fmul" => (LlvmFloatBinOp::Mul, FastMathMode::Contract),
                 _ => (LlvmFloatBinOp::Div, FastMathMode::Strict),
             };
-            lookup_coerced_builder_val(b, block, vals, s0, f64_t)
+            lookup_coerced_builder_val(b, block, &fctx.vals, s0, f64_t)
                 .and_then(|lv| {
-                    lookup_coerced_builder_val(b, block, vals, s1, f64_t)
+                    lookup_coerced_builder_val(b, block, &fctx.vals, s1, f64_t)
                         .and_then(|rv| b.float_binop(block, fop, lv, rv, fm))
                 })
                 .map(|v| {
-                    vals.insert(res.id, v);
+                    fctx.vals.insert(res.id, v);
                 })
         }
-        _ => emit_builder_icmp_and_int_binop(b, block, vals, op),
+        _ => emit_builder_icmp_and_int_binop(b, block, &mut fctx.vals, op),
     }
 }
 
@@ -5615,8 +6052,18 @@ struct BuilderFnCtx<'a, 'c, 'r> {
     block_refs: &'r [melior::ir::BlockRef<'c, 'r>],
     /// Canonicalized source [`FunctionSpec`].
     canonical: &'a FunctionSpec,
+    /// Calling convention of the enclosing function.
+    fn_cconv: LlvmCallingConv,
+    /// Whether the enclosing function is in `gc_leaf_fns`.
+    is_leaf: bool,
+    /// Lowered formal parameter [`melior::ir::Type`] slice.
+    param_tys: &'a [melior::ir::Type<'c>],
     /// Optional function return [`melior::ir::Type`].
     ret_ty: Option<melior::ir::Type<'c>>,
+    /// Intra-module calling-convention table.
+    fn_cconvs: &'a BTreeMap<String, LlvmCallingConv>,
+    /// Intra-module `GcLeaf` symbol set.
+    gc_leaf_fns: &'a BTreeSet<String>,
     /// Defined SSA value map.
     vals: BuilderValMap<'c, 'r>,
     /// Hoisted entry-block stack `alloca` pointer pairs.
@@ -5630,6 +6077,7 @@ struct BuilderFnCtx<'a, 'c, 'r> {
 /// # Arguments
 /// * `fctx` - Mutable [`BuilderFnCtx`].
 /// * `blk_ref` - Current [`melior::ir::Block`].
+/// * `site` - `(block_ops, op_idx)` for tail-position detection.
 /// * `op` - [`OpKind`] to emit.
 ///
 /// # Errors
@@ -5637,6 +6085,7 @@ struct BuilderFnCtx<'a, 'c, 'r> {
 fn emit_builder_block_op<'c, 'r>(
     fctx: &mut BuilderFnCtx<'_, 'c, 'r>,
     blk_ref: &'r melior::ir::Block<'c>,
+    site: (&[OpKind], usize),
     op: &OpKind,
 ) -> OlangResult<()> {
     let b = fctx.b;
@@ -5648,11 +6097,9 @@ fn emit_builder_block_op<'c, 'r>(
             results,
             attrs,
         } => emit_builder_generic_op(
-            b,
+            fctx,
             blk_ref,
-            &mut fctx.vals,
-            &fctx.stack_ptrs,
-            plan,
+            site,
             (
                 op_name.as_str(),
                 operands.as_slice(),
@@ -5665,22 +6112,22 @@ fn emit_builder_block_op<'c, 'r>(
             args,
             results,
         } => {
-            let call_rt = results
-                .first()
-                .map(|r| builder_llvm_type(b, r.ty, (false, false)));
+            let call_res = results.first().copied();
+            let call_rt = call_res.map(|r| builder_llvm_type(b, r.ty, (false, false)));
+            let arg_tys: Vec<melior::ir::Type<'c>> = args
+                .iter()
+                .map(|&a| builder_llvm_type(b, a.ty, (false, false)))
+                .collect();
+            let callee_cc = resolve_callee_cconv(callee, fctx.fn_cconvs);
+            let is_tail = check_tail_position(site.0, site.1, call_res, 0);
+            let tail_kind =
+                select_builder_tail_kind(fctx, callee, callee_cc, &arg_tys, call_rt, is_tail);
             args.iter()
-                .map(|&a| {
-                    lookup_coerced_builder_val(
-                        b,
-                        blk_ref,
-                        &fctx.vals,
-                        a,
-                        builder_llvm_type(b, a.ty, (false, false)),
-                    )
-                })
+                .zip(arg_tys.iter())
+                .map(|(&a, &aty)| lookup_coerced_builder_val(b, blk_ref, &fctx.vals, a, aty))
                 .collect::<OlangResult<Vec<_>>>()
                 .and_then(|cargs| {
-                    b.call_direct(blk_ref, callee, &cargs, call_rt, LlvmTailKind::None)
+                    b.call_direct_with_cconv(blk_ref, callee, &cargs, call_rt, tail_kind, callee_cc)
                 })
                 .and_then(|opt_v| {
                     if let (Some(r0), Some(v)) = (results.first(), opt_v) {
@@ -5788,6 +6235,7 @@ fn emit_builder_cond_br<'c, 'r>(
 /// * `b` - Active [`LlvmDialectBuilder`].
 /// * `module` - Input `oml` [`MlirModuleSpec`].
 /// * `defined_syms` - Intra-module defined symbol set.
+/// * `fn_cconvs` - Intra-module calling-convention table.
 /// * `declared_externs` - Mutable set of already-declared external symbols.
 ///
 /// # Errors
@@ -5796,6 +6244,7 @@ fn declare_builder_extern_callees<'c>(
     b: &LlvmDialectBuilder<'c>,
     module: &MlirModuleSpec,
     defined_syms: &BTreeSet<String>,
+    fn_cconvs: &BTreeMap<String, LlvmCallingConv>,
     declared_externs: &mut BTreeSet<String>,
 ) -> OlangResult<()> {
     module.functions.iter().try_for_each(|f| {
@@ -5813,7 +6262,13 @@ fn declare_builder_extern_callees<'c>(
                     let rty = results
                         .first()
                         .map(|r| builder_llvm_type(b, r.ty, (false, false)));
-                    b.declare_external_func(callee, &ptys, rty, GcLeafStatus::MayTriggerGc)
+                    b.declare_external_func_with_cconv(
+                        callee,
+                        &ptys,
+                        rty,
+                        GcLeafStatus::MayTriggerGc,
+                        resolve_callee_cconv(callee, fn_cconvs),
+                    )
                 }
                 OpKind::Generic {
                     op_name,
@@ -5834,7 +6289,13 @@ fn declare_builder_extern_callees<'c>(
                         let rty = results
                             .first()
                             .map(|r| builder_llvm_type(b, r.ty, (false, false)));
-                        b.declare_external_func(callee, &ptys, rty, GcLeafStatus::MayTriggerGc)
+                        b.declare_external_func_with_cconv(
+                            callee,
+                            &ptys,
+                            rty,
+                            GcLeafStatus::MayTriggerGc,
+                            resolve_callee_cconv(callee, fn_cconvs),
+                        )
                     } else {
                         Ok(())
                     }
@@ -5849,12 +6310,22 @@ fn declare_builder_extern_callees<'c>(
     })
 }
 
+/// Signature and module-level tables forwarded into [`populate_builder_function_blocks`].
+type BuilderFnSigCtx<'a, 'c> = (
+    LlvmCallingConv,
+    bool,
+    &'a [melior::ir::Type<'c>],
+    Option<melior::ir::Type<'c>>,
+    &'a BTreeMap<String, LlvmCallingConv>,
+    &'a BTreeSet<String>,
+);
+
 /// Populates all basic blocks of `canonical` inside `block_refs` using [`BuilderFnCtx`].
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
 /// * `canonical` - Canonicalized [`FunctionSpec`].
-/// * `ret_ty` - Optional return [`melior::ir::Type`].
+/// * `sig_ctx` - [`BuilderFnSigCtx`] tuple `(fn_cconv, is_leaf, param_tys, ret_ty, fn_cconvs, gc_leaf_fns)`.
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `block_refs` - Appended [`melior::ir::BlockRef`] slice.
 ///
@@ -5863,10 +6334,11 @@ fn declare_builder_extern_callees<'c>(
 fn populate_builder_function_blocks<'c, 'r>(
     b: &LlvmDialectBuilder<'c>,
     canonical: &FunctionSpec,
-    ret_ty: Option<melior::ir::Type<'c>>,
+    sig_ctx: BuilderFnSigCtx<'_, 'c>,
     plan: &GcLivenessPlan,
     block_refs: &'r [melior::ir::BlockRef<'c, 'r>],
 ) -> OlangResult<()> {
+    let (fn_cconv, is_leaf, param_tys, ret_ty, fn_cconvs, gc_leaf_fns) = sig_ctx;
     let mut stack_ptrs: BuilderStackPtrMap<'c, 'r> = BTreeMap::new();
     let init_allocas = block_refs.first().map_or(Ok(()), |entry_ref| {
         plan.stack_blocks
@@ -5890,7 +6362,12 @@ fn populate_builder_function_blocks<'c, 'r>(
             b,
             block_refs,
             canonical,
+            fn_cconv,
+            is_leaf,
+            param_tys,
             ret_ty,
+            fn_cconvs,
+            gc_leaf_fns,
             vals: BTreeMap::new(),
             stack_ptrs,
             plan,
@@ -5922,10 +6399,14 @@ fn populate_builder_function_blocks<'c, 'r>(
                         })
                     })
                     .and_then(|()| {
-                        src_blk
-                            .ops
-                            .iter()
-                            .try_for_each(|op| emit_builder_block_op(&mut fctx, blk, op))
+                        src_blk.ops.iter().enumerate().try_for_each(|(op_idx, op)| {
+                            emit_builder_block_op(
+                                &mut fctx,
+                                blk,
+                                (src_blk.ops.as_slice(), op_idx),
+                                op,
+                            )
+                        })
                     })
             })
     })
@@ -5936,6 +6417,7 @@ fn populate_builder_function_blocks<'c, 'r>(
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
 /// * `f` - Source [`FunctionSpec`].
+/// * `fn_cconvs` - Intra-module calling-convention table.
 /// * `gc_leaf_fns` - Intra-module `GcLeaf` symbol set.
 /// * `declared_externs` - Mutable set of already-declared external symbols.
 ///
@@ -5944,6 +6426,7 @@ fn populate_builder_function_blocks<'c, 'r>(
 fn emit_builder_function<'c>(
     b: &LlvmDialectBuilder<'c>,
     f: &FunctionSpec,
+    fn_cconvs: &BTreeMap<String, LlvmCallingConv>,
     gc_leaf_fns: &BTreeSet<String>,
     declared_externs: &mut BTreeSet<String>,
 ) -> OlangResult<()> {
@@ -5957,9 +6440,16 @@ fn emit_builder_function<'c>(
         .ret_types
         .first()
         .map(|&t| builder_llvm_type(b, t, (false, false)));
+    let fn_cconv = resolve_callee_cconv(&f.sym_name, fn_cconvs);
     if f.blocks.is_empty() {
         return if declared_externs.insert(f.sym_name.clone()) {
-            b.declare_external_func(&f.sym_name, &param_tys, ret_ty, GcLeafStatus::MayTriggerGc)
+            b.declare_external_func_with_cconv(
+                &f.sym_name,
+                &param_tys,
+                ret_ty,
+                GcLeafStatus::MayTriggerGc,
+                fn_cconv,
+            )
         } else {
             Ok(())
         };
@@ -5976,6 +6466,8 @@ fn emit_builder_function<'c>(
             SymbolVisibility::Public => LlvmLinkage::External,
             SymbolVisibility::Private => LlvmLinkage::Internal,
         },
+        call_conv: fn_cconv,
+        uwtable: LlvmUwTableMode::SyncUwTable,
         gc_strategy: LlvmFuncGcStrategy::StatepointExample,
         gc_leaf: if is_leaf {
             GcLeafStatus::GcLeaf
@@ -6016,8 +6508,21 @@ fn emit_builder_function<'c>(
         })
         .collect();
 
-    populate_builder_function_blocks(b, &canonical, ret_ty, &plan, &block_refs)
-        .and_then(|()| b.define_func(&canonical.sym_name, &param_tys, ret_ty, cfg, region))
+    populate_builder_function_blocks(
+        b,
+        &canonical,
+        (
+            fn_cconv,
+            is_leaf,
+            &param_tys,
+            ret_ty,
+            fn_cconvs,
+            gc_leaf_fns,
+        ),
+        &plan,
+        &block_refs,
+    )
+    .and_then(|()| b.define_func(&canonical.sym_name, &param_tys, ret_ty, cfg, region))
 }
 
 /// Builds a pure-builder-eligible `oml` [`MlirModuleSpec`] directly into `b` without string formatting.
@@ -6046,6 +6551,16 @@ fn build_direct_llvm_module<'c>(
         .filter(|f| !f.blocks.is_empty())
         .map(|f| f.sym_name.clone())
         .collect();
+    let fn_cconvs: BTreeMap<String, LlvmCallingConv> = module
+        .functions
+        .iter()
+        .map(|f| {
+            (
+                f.sym_name.clone(),
+                classify_oml_fn_calling_conv(&f.sym_name, f.visibility, !f.blocks.is_empty()),
+            )
+        })
+        .collect();
     let mut declared_externs: BTreeSet<String> = BTreeSet::new();
 
     b.emit_global_i64_array(
@@ -6057,12 +6572,13 @@ fn build_direct_llvm_module<'c>(
             alignment: 8,
         },
     )
-    .and_then(|()| declare_builder_extern_callees(&b, module, &defined_syms, &mut declared_externs))
     .and_then(|()| {
-        module
-            .functions
-            .iter()
-            .try_for_each(|f| emit_builder_function(&b, f, &gc_leaf_fns, &mut declared_externs))
+        declare_builder_extern_callees(&b, module, &defined_syms, &fn_cconvs, &mut declared_externs)
+    })
+    .and_then(|()| {
+        module.functions.iter().try_for_each(|f| {
+            emit_builder_function(&b, f, &fn_cconvs, &gc_leaf_fns, &mut declared_externs)
+        })
     })
     .and_then(|()| b.finish_verified_module())
 }

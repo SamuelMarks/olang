@@ -1,29 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Binary entrypoint for `olang-test` (unified LIT, oracle, corpus, fuzzer, audit, and matrix CLI).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use olang_ports::{fs::StdFs, http::CurlProcessFetcher, process::OSProcessRunner};
-use olang_test::{ToolDiscoveryEnv, cli::OlangTestCommand, execute_olang_test};
+use olang_test::{
+    ToolDiscoveryEnv, build_discovery_search_dirs, cli::OlangTestCommand, execute_olang_test,
+};
 use olang_types::{modes::TimeoutMillis, paths::SandboxDirPath};
 
-/// Builds the default [`ToolDiscoveryEnv`] from process environment variables and standard Homebrew/PATH locations.
+/// Builds the default [`ToolDiscoveryEnv`] from process environment variables and standard tool prefixes.
 ///
 /// # Returns
 /// Configured [`ToolDiscoveryEnv`].
 fn build_default_discovery_env() -> ToolDiscoveryEnv {
     let current_exe = std::env::current_exe().unwrap_or_default();
     let scratch_root = SandboxDirPath::from_temp_dir();
-
-    let mut search_dirs = vec![
-        PathBuf::from("/opt/homebrew/opt/llvm@23/bin"),
-        PathBuf::from("/opt/homebrew/opt/llvm/bin"),
-        PathBuf::from("/opt/homebrew/bin"),
-    ];
-    if let Ok(path_var) = std::env::var("PATH") {
-        search_dirs.extend(std::env::split_paths(&path_var));
-    }
+    let path_var = std::env::var_os("PATH");
+    let system_root = std::env::var_os("SystemRoot");
+    let search_dirs = build_discovery_search_dirs(path_var.as_deref(), system_root.as_deref());
 
     ToolDiscoveryEnv {
         scratch_root,
@@ -41,11 +37,8 @@ fn main() -> ExitCode {
     let default_root = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."));
 
     let env = build_default_discovery_env();
-    let http = CurlProcessFetcher::new(
-        &OSProcessRunner,
-        "/usr/bin/curl",
-        TimeoutMillis::THIRTY_SECONDS,
-    );
+    let curl_bin = env.resolve_binary_or_fallback("curl", &StdFs);
+    let http = CurlProcessFetcher::new(&OSProcessRunner, curl_bin, TimeoutMillis::THIRTY_SECONDS);
     let outcome = OlangTestCommand::parse(&raw_args, default_root)
         .and_then(|cmd| execute_olang_test(&cmd, &env, &StdFs, &OSProcessRunner, &http));
 

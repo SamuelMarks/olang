@@ -11,35 +11,35 @@ use olang_mlir::{
     InMemoryModule, LlvmDialectBuilder, MlirBlock, MlirBlockLike as _, MlirLocation, MlirRegion,
     MlirRegionLike as _, MlirValue, PersistentMlirSession,
     llvm_builder::{
-        LlvmColdness, LlvmFramePointer, LlvmFuncConfig, LlvmFuncGcStrategy, LlvmGepBounds,
-        LlvmGlobalConfig, LlvmGlobalMutability, LlvmIcmpPred, LlvmLinkage, LlvmTailKind,
+        LlvmFuncConfig, LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability, LlvmIcmpPred,
+        LlvmLinkage, LlvmTailKind,
     },
 };
 use olang_sema::types::{DynamicSlot, ModuleSigBody, SemSig, TypeArena};
 use olang_types::{
     GcLeafStatus,
-    compiler::{GcRootLoweringMode, TargetTriple},
+    compiler::{GcRootLoweringMode, ObjectContainerFormat, TargetTriple},
 };
 
 use crate::cli::StdlibLinkMode;
 
 /// Selects the MLIR `llvm`-dialect symbol name that mangles to the target's `.llvm_stackmaps` start label.
 ///
-/// Mach-O prepends `_` to symbol names, so `_LLVM_StackMaps` mangles to `__LLVM_StackMaps`;
-/// ELF/COFF targets emit symbol names verbatim, so `__LLVM_StackMaps` mangles to `__LLVM_StackMaps`.
+/// Mach-O prepends `_` to symbol names (`"_LLVM_StackMaps"`); ELF targets emit `"__LLVM_StackMaps"`
+/// verbatim; COFF/PE omits per-unit `StackMap` externs (`""`) because `olang-rt` discovers the
+/// merged `.llvm_stackmaps` PE section directly via `__ImageBase` + `OLANG_COFF_STACKMAP_SENTINEL`.
 ///
 /// # Arguments
 /// * `triple` - Target [`TargetTriple`].
 ///
 /// # Returns
-/// `"_LLVM_StackMaps"` for Darwin/macOS Mach-O triples, or `"__LLVM_StackMaps"` otherwise.
+/// `"_LLVM_StackMaps"` on Mach-O, `""` on COFF/PE, or `"__LLVM_StackMaps"` on ELF.
 #[must_use]
 pub fn stackmap_symbol_for_triple(triple: &TargetTriple) -> &'static str {
-    let raw = triple.as_str();
-    if raw.contains("darwin") || raw.contains("macos") {
-        "_LLVM_StackMaps"
-    } else {
-        "__LLVM_StackMaps"
+    match triple.object_format() {
+        ObjectContainerFormat::MachO => "_LLVM_StackMaps",
+        ObjectContainerFormat::CoffPe => "",
+        ObjectContainerFormat::Elf => "__LLVM_StackMaps",
     }
 }
 
@@ -262,7 +262,7 @@ fn emit_unit_init_fn(
 ) {
     let (init_fn, entry_fn, mod_cell, stackmap_sym) = names;
     let _ = writeln!(extra, "  llvm.func @{init_fn}(%ds: !llvm.ptr) -> i64 {{");
-    if gc_mode == GcRootLoweringMode::StatepointStackmaps {
+    if gc_mode == GcRootLoweringMode::StatepointStackmaps && !stackmap_sym.is_empty() {
         let _ = writeln!(
             extra,
             "    %sm = llvm.mlir.addressof @{stackmap_sym} : !llvm.ptr"
@@ -334,7 +334,7 @@ pub fn append_unit_export_wrappers_with_mode(
         extra,
         "  llvm.mlir.global external @{mod_cell}(1 : i64) {{addr_space = 0 : i32}} : i64"
     );
-    if gc_mode == GcRootLoweringMode::StatepointStackmaps {
+    if gc_mode == GcRootLoweringMode::StatepointStackmaps && !stackmap_sym.is_empty() {
         if !prefix.contains(&format!("@{stackmap_sym}")) {
             let _ = writeln!(
                 extra,
@@ -609,7 +609,9 @@ fn declare_unit_wrapper_externs(
     gc_mode: GcRootLoweringMode,
 ) -> OlangResult<()> {
     let step_sm = match gc_mode {
-        GcRootLoweringMode::StatepointStackmaps if stackmap_sym != "_LLVM_StackMaps" => {
+        GcRootLoweringMode::StatepointStackmaps
+            if !stackmap_sym.is_empty() && stackmap_sym != "_LLVM_StackMaps" =>
+        {
             let s1 = if existing.contains(stackmap_sym) {
                 Ok(())
             } else {
@@ -697,18 +699,21 @@ fn populate_unit_init_run_block<'c, 'b>(
     let (entry_fn, stackmap_sym) = syms;
     let (ds, cell) = ptrs;
     let reg_sm = match gc_mode {
-        GcRootLoweringMode::StatepointStackmaps if stackmap_sym != "_LLVM_StackMaps" => b
-            .addressof_global(run_blk, stackmap_sym, b.ptr_type())
-            .and_then(|sm| {
-                b.call_direct(
-                    run_blk,
-                    "olang_rt_register_llvm_stackmaps",
-                    &[sm],
-                    None,
-                    LlvmTailKind::None,
-                )
-                .map(|_| ())
-            }),
+        GcRootLoweringMode::StatepointStackmaps
+            if !stackmap_sym.is_empty() && stackmap_sym != "_LLVM_StackMaps" =>
+        {
+            b.addressof_global(run_blk, stackmap_sym, b.ptr_type())
+                .and_then(|sm| {
+                    b.call_direct(
+                        run_blk,
+                        "olang_rt_register_llvm_stackmaps",
+                        &[sm],
+                        None,
+                        LlvmTailKind::None,
+                    )
+                    .map(|_| ())
+                })
+        }
         GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::ShadowStackFallback => Ok(()),
     };
     reg_sm
@@ -909,10 +914,7 @@ fn build_slot_wrapper_pair_in_memory(
     let loc = MlirLocation::unknown(b.context());
     let weak_cfg = LlvmFuncConfig {
         linkage: LlvmLinkage::WeakOdr,
-        gc_strategy: LlvmFuncGcStrategy::None,
-        gc_leaf: GcLeafStatus::MayTriggerGc,
-        coldness: LlvmColdness::Default,
-        frame_pointer: LlvmFramePointer::None,
+        ..LlvmFuncConfig::default()
     };
     let g_sym = format!("olang_global_{key}");
     let step_g = if existing.contains(&g_sym) {
@@ -1124,15 +1126,19 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
             "  llvm.mlir.global external constant @__olang_stackmaps_start(dense<[3, 0]> : tensor<2xi64>) {{addr_space = 0 : i32, alignment = 8 : i64, section = \".llvm_stackmaps\"}} : !llvm.array<2 x i64>"
         );
     }
-    let _ = writeln!(
-        out,
-        "  llvm.mlir.global external constant @{stackmap_sym}() {{addr_space = 0 : i32}} : i8"
-    );
+    if !stackmap_sym.is_empty() {
+        let _ = writeln!(
+            out,
+            "  llvm.mlir.global external constant @{stackmap_sym}() {{addr_space = 0 : i32}} : i8"
+        );
+    }
     let _ = writeln!(out, "  llvm.func @olang_rt_init_argv(i32, !llvm.ptr)");
-    let _ = writeln!(
-        out,
-        "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)"
-    );
+    if !stackmap_sym.is_empty() {
+        let _ = writeln!(
+            out,
+            "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)"
+        );
+    }
     if linked_units
         .iter()
         .any(|u| u.frametable_mode == FrametableRegistrationMode::ShadowStackTable)
@@ -1156,14 +1162,16 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
         out,
         "  llvm.func @olang_program_entry(%ds: !llvm.ptr) -> i64 {{"
     );
-    let _ = writeln!(
-        out,
-        "    %sm_base = llvm.mlir.addressof @{stackmap_sym} : !llvm.ptr"
-    );
-    let _ = writeln!(
-        out,
-        "    llvm.call @olang_rt_register_llvm_stackmaps(%sm_base) : (!llvm.ptr) -> ()"
-    );
+    if !stackmap_sym.is_empty() {
+        let _ = writeln!(
+            out,
+            "    %sm_base = llvm.mlir.addressof @{stackmap_sym} : !llvm.ptr"
+        );
+        let _ = writeln!(
+            out,
+            "    llvm.call @olang_rt_register_llvm_stackmaps(%sm_base) : (!llvm.ptr) -> ()"
+        );
+    }
     for (idx, u) in linked_units.iter().enumerate() {
         let _ = writeln!(
             out,

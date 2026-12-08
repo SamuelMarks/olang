@@ -8,7 +8,7 @@ use std::path::Path;
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
     fs::FsPort,
-    process::{CommandSpec, ProcessPort},
+    process::{CommandSpec, ProcessPort, merge_essential_host_env},
 };
 use olang_types::{modes::TimeoutMillis, paths::NonEmptyText};
 
@@ -84,6 +84,8 @@ pub fn run_check_symbols(
     let source = fs.read_to_string(source_path)?;
     let expectations = parse_symbol_expectations(source_path, &source)?;
 
+    let mut env = BTreeMap::new();
+    merge_essential_host_env(&mut env);
     let spec = CommandSpec {
         binary: olang_fc1_bin.to_path_buf(),
         args: vec![
@@ -91,7 +93,7 @@ pub fn run_check_symbols(
             source_path.as_os_str().to_owned(),
         ],
         working_dir: None,
-        env: BTreeMap::new(),
+        env,
         timeout: TimeoutMillis::TEN_SECONDS,
     };
     let output = runner.run_command(&spec)?;
