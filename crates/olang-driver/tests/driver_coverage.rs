@@ -1895,15 +1895,12 @@ fn verify_elf_wrappers_and_direct_macho_ld(session: &PersistentMlirSession) -> O
     verify_direct_macho_ld_branches()
 }
 
-/// Covers every guard and version-parsing branch of [`olang_driver::try_build_direct_macho_ld_spec`].
+/// Builds a baseline Mach-O [`DriverToolchainPaths`] fixture for [`verify_direct_macho_ld_branches`].
 ///
-/// # Errors
-/// Returns [`OlangError`] on failure.
-fn verify_direct_macho_ld_branches() -> OlangResult<()> {
-    use olang_driver::{stdlib_cache::PreparedStdlib, try_build_direct_macho_ld_spec};
-
-    let fs = InMemoryFs::new();
-    let mut tc = DriverToolchainPaths {
+/// # Returns
+/// Synthetic [`DriverToolchainPaths`] configured for direct Mach-O `ld` probing.
+fn sample_direct_macho_toolchain() -> DriverToolchainPaths {
+    DriverToolchainPaths {
         stdlib_src_dir: PathBuf::from("/stdlib"),
         libolang_rt_path: PathBuf::from("/lib/libolang_rt.a"),
         rt_include_dir: PathBuf::from("/inc"),
@@ -1925,29 +1922,31 @@ fn verify_direct_macho_ld_branches() -> OlangResult<()> {
         msvc_lib_dirs: Vec::new(),
         msvc_include_dirs: Vec::new(),
         msvc_profile_rt_lib: None,
-    };
+    }
+}
+
+/// Covers every guard and version-parsing branch of [`olang_driver::try_build_direct_macho_ld_spec`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_direct_macho_ld_branches() -> OlangResult<()> {
+    use olang_driver::{stdlib_cache::PreparedStdlib, try_build_direct_macho_ld_spec};
+
+    let fs = InMemoryFs::new();
+    let mut tc = sample_direct_macho_toolchain();
     let objs = vec![PathBuf::from("/w/a.o")];
     let exe = Path::new("/w/a.out");
     let OlangDriverCommand::Compile(a_def) = OlangDriverCommand::parse(&args(&["/w/a.ml"]))? else {
-        return Err(OlangError::CliUsage {
-            tool: "olang",
-            message: String::from("Compile"),
-        });
+        return check(false, "Compile");
     };
     let OlangDriverCommand::Compile(a_dbg) = OlangDriverCommand::parse(&args(&["-g", "/w/a.ml"]))?
     else {
-        return Err(OlangError::CliUsage {
-            tool: "olang",
-            message: String::from("Compile"),
-        });
+        return check(false, "Compile");
     };
     let OlangDriverCommand::Compile(a_lto) =
         OlangDriverCommand::parse(&args(&["-flto=thin", "/w/a.ml"]))?
     else {
-        return Err(OlangError::CliUsage {
-            tool: "olang",
-            message: String::from("Compile"),
-        });
+        return check(false, "Compile");
     };
     let linux_t = TargetTriple::new("x86_64-unknown-linux-gnu")?;
     let darwin23_x64 = TargetTriple::new("x86_64-apple-darwin23.4.0")?;
@@ -1984,9 +1983,28 @@ fn verify_direct_macho_ld_branches() -> OlangResult<()> {
         archive_path: PathBuf::from("/missing/libstd.a"),
         linked_units: Vec::new(),
     };
+    fs.write_bytes(Path::new("/cache/libstd.a"), b"!<arch>\n")?;
+    let present_ps = PreparedStdlib {
+        cmi_dir: PathBuf::from("/cmi"),
+        archive_path: PathBuf::from("/cache/libstd.a"),
+        linked_units: Vec::new(),
+    };
+    let with_std = try_build_direct_macho_ld_spec(
+        &tc,
+        &objs,
+        Some(&present_ps),
+        exe,
+        &a_def,
+        &darwin23_x64,
+        &fs,
+    );
     check(
-        try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &darwin23_x64, &fs).is_some(),
-        "direct Mach-O ld without stdlib archive",
+        try_build_direct_macho_ld_spec(&tc, &objs, None, exe, &a_def, &darwin23_x64, &fs).is_some()
+            && with_std.is_some_and(|s| {
+                s.args
+                    .contains(&std::ffi::OsString::from("/cache/libstd.a"))
+            }),
+        "direct Mach-O ld with and without stdlib archive",
     )?;
     for raw_t in [
         "x86_64-apple-darwin23.4.0",
@@ -3202,11 +3220,13 @@ fn phase_m5_coff_lld_and_msvc_link_specs_covered() -> OlangResult<()> {
     check(
         x64_strs.contains(&String::from("/DEBUG:GHASH"))
             && x64_strs.contains(&String::from("/opt:lldlto=3"))
+            && x64_strs.iter().any(|s| s.starts_with("/lldltocache:"))
+            && !x64_strs.contains(&String::from("/CETCOMPAT"))
             && arm_strs.contains(&String::from("/MACHINE:ARM64"))
             && arm_strs.contains(&String::from("/DEBUG:FULL"))
             && arm_strs.contains(&String::from("libcmt.lib"))
             && arm_strs.contains(&String::from("clang_rt.profile-aarch64.lib")),
-        "lld-link x64 GHASH/ThinLTO and link.exe ARM64 /DEBUG:FULL + /MT verified",
+        "lld-link x64 GHASH/ThinLTO /lldltocache and link.exe ARM64 /DEBUG:FULL + /MT verified",
     )
 }
 
@@ -3503,11 +3523,25 @@ fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResul
         "-nostdlib",
         "/no/such.ml",
     ]))?;
+    let win_compile_only_cmd = OlangDriverCommand::parse(&args(&[
+        "--target",
+        "x86_64-pc-windows-msvc",
+        "-c",
+        "/no/such.ml",
+    ]))?;
     let mock_win = MockLlvmTarget::new(win_x64);
     let elf_ok_res = olang_driver::resolve_driver_toolchain(
         &elf_exe_cmd,
         Some(Path::new("/elf/bin/olang")),
         &BTreeMap::new(),
+        &vfs,
+        &runner,
+        &mock_win,
+    )?;
+    let win_nonlink_fb_res = olang_driver::resolve_driver_toolchain(
+        &win_compile_only_cmd,
+        Some(Path::new("/elf/bin/olang")),
+        &BTreeMap::from([(String::from("ProgramFiles(x86)"), String::from("/no_vs"))]),
         &vfs,
         &runner,
         &mock_win,
@@ -3523,6 +3557,7 @@ fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResul
     check(
         elf_tc.linker.0 == NativeLinkerFlavor::PosixCcDriver
             && elf_ok_res.is_some()
+            && win_nonlink_fb_res.is_some()
             && cl_spec.binary == Path::new("/vs/bin/cl.exe")
             && !coff_txt.contains("olang_rt_register_llvm_stackmaps")
             && matches!(msvc_err_res, Err(OlangError::MsvcToolchainDiscovery { .. }))

@@ -382,18 +382,21 @@ impl FsPort for StdFs {
     }
 
     fn list_files_recursive(&self, root: &Path) -> OlangResult<Vec<PathBuf>> {
-        let mut entries: Vec<PathBuf> = std::fs::read_dir(root)
-            .and_then(|rd| rd.map(|res| res.map(|entry| entry.path())).collect())
-            .map_err(|err| OlangError::io(root, err))?;
-        entries.sort();
+        let mut pending_dirs = vec![root.to_path_buf()];
         let mut files = Vec::new();
-        for entry in entries {
-            if entry.is_dir() {
-                files.extend(self.list_files_recursive(&entry)?);
-            } else {
-                files.push(entry);
+        while let Some(dir) = pending_dirs.pop() {
+            let entries: Vec<PathBuf> = std::fs::read_dir(&dir)
+                .and_then(|rd| rd.map(|res| res.map(|entry| entry.path())).collect())
+                .map_err(|err| OlangError::io(&dir, err))?;
+            for entry in entries {
+                if entry.is_dir() {
+                    pending_dirs.push(entry);
+                } else {
+                    files.push(entry);
+                }
             }
         }
+        files.sort();
         Ok(files)
     }
 

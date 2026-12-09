@@ -9,6 +9,7 @@ use olang_rt::domain::CamlDomainState;
 use olang_rt::ffi::program_entry::olang_rt_stdlib_prim;
 use olang_rt::ffi::runtime_ops::{
     olang_rt_dls_get, olang_rt_dls_set, olang_rt_domain_join, olang_rt_domain_spawn,
+    olang_rt_lookup_method,
 };
 use olang_rt::ffi::{
     caml_alloc_shr, caml_alloc_small, caml_c_thread_register, caml_c_thread_unregister,
@@ -126,6 +127,56 @@ const unsafe extern "C" fn hook_dls_set_fn(_ds: *mut CamlDomainState, _key: i64,
     RuntimeValue::UNIT.raw().cast_signed()
 }
 
+/// Exercises `olang_rt_lookup_method` cache miss, deterministic cache hit, and vtable-mismatch eviction
+/// in an isolated single-test process free of concurrent GC cache invalidations.
+///
+/// # Errors
+/// Returns [`OlangError`] if method lookup or inline-cache verification fails.
+fn verify_isolated_method_cache_hit_and_vtable_mismatch() -> OlangResult<()> {
+    let getter_cb: unsafe extern "C" fn(*mut CamlDomainState, i64) -> i64 = hook_dls_get_fn;
+    let cl_a = mk_closure_arity(fn_addr(getter_cb), 1).cast_unsigned();
+    let cl_b = mk_closure_arity(fn_addr(getter_cb), 1).cast_unsigned();
+    // SAFETY: Allocating two 4-word vtables `[1, 0, cl, tag=20]` and two `Object_tag` (`248`) blocks.
+    unsafe {
+        let vt_a = from_c_val(caml_alloc_shr(4, 0));
+        write_block_words_unchecked(
+            vt_a,
+            &[
+                tag_int(1).cast_unsigned(),
+                tag_int(0).cast_unsigned(),
+                cl_a,
+                tag_int(20).cast_unsigned(),
+            ],
+        );
+        let vt_b = from_c_val(caml_alloc_shr(4, 0));
+        write_block_words_unchecked(
+            vt_b,
+            &[
+                tag_int(1).cast_unsigned(),
+                tag_int(0).cast_unsigned(),
+                cl_b,
+                tag_int(20).cast_unsigned(),
+            ],
+        );
+        let obj_a = from_c_val(caml_alloc_shr(2, 248));
+        write_block_words_unchecked(obj_a, &[vt_a.raw(), tag_int(1).cast_unsigned()]);
+        let obj_b = from_c_val(caml_alloc_shr(2, 248));
+        write_block_words_unchecked(obj_b, &[vt_b.raw(), tag_int(2).cast_unsigned()]);
+
+        let miss_a = olang_rt_lookup_method(obj_a.raw().cast_signed(), 20, 7001);
+        let hit_a = olang_rt_lookup_method(obj_a.raw().cast_signed(), 20, 7001);
+        let mismatch_b = olang_rt_lookup_method(obj_b.raw().cast_signed(), 20, 7001);
+        let hit_b = olang_rt_lookup_method(obj_b.raw().cast_signed(), 20, 7001);
+        check(
+            miss_a == cl_a.cast_signed()
+                && hit_a == miss_a
+                && mismatch_b == cl_b.cast_signed()
+                && hit_b == mismatch_b,
+            "isolated olang_rt_lookup_method hit and vtable mismatch",
+        )
+    }
+}
+
 /// Deterministically covers single- vs multi-domain `caml_modify` and `None` vs `Some` `domain_hooks`.
 ///
 /// # Errors
@@ -200,6 +251,7 @@ fn single_domain_barrier_and_domain_hooks_covered() -> OlangResult<()> {
                 && hooked_get == tag_int(707)
                 && hooked_set == RuntimeValue::UNIT.raw().cast_signed(),
             "hooked spawn/join/dls_get/dls_set",
-        )
+        )?;
     }
+    verify_isolated_method_cache_hit_and_vtable_mismatch()
 }

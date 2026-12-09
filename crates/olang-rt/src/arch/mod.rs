@@ -786,6 +786,80 @@ pub unsafe fn arch_try_call(
     }
 }
 
+/// Naked `Win64` SEH-annotated catch helper (`sub rsp, 40; .seh_stackalloc 40`) executing `body(arg)`
+/// while keeping `.pdata`/`.xdata` `UNWIND_INFO` exact across `ntdll!RtlVirtualUnwind`.
+///
+/// # Arguments
+/// * `jmp_ctx` - Non-null 16-byte-aligned writable [`MachineContext`] storing the unwind landing pad.
+/// * `body` - `extern "C"` function invoked with `arg` in `rcx` and 32-byte `Win64` shadow space.
+/// * `arg` - Opaque word passed to `body`.
+/// * `out_payload` - Non-null writable `*mut u64` receiving the returned or raised payload word.
+///
+/// # Returns
+/// `0` when `body` returns normally, or `1` when [`arch_restore_context`] unwinds to landing pad `3:`.
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` (16-byte-aligned) and `out_payload` remain valid and pinned until
+/// `body` returns or unwinds.
+#[cfg(all(target_arch = "x86_64", windows))]
+#[unsafe(no_mangle)]
+#[unsafe(naked)]
+unsafe extern "C" fn olang_rt_raw_win64_try_call(
+    jmp_ctx: *mut MachineContext,
+    body: extern "C" fn(usize) -> u64,
+    arg: usize,
+    out_payload: *mut u64,
+) -> u64 {
+    core::arch::naked_asm!(
+        ".seh_proc olang_rt_raw_win64_try_call",
+        "sub rsp, 40",
+        ".seh_stackalloc 40",
+        ".seh_endprologue",
+        "mov [rsp + 32], r9",
+        "mov [rcx + 0],  rbx",
+        "mov [rcx + 8],  rbp",
+        "mov [rcx + 16], rdi",
+        "mov [rcx + 24], rsi",
+        "mov [rcx + 32], r12",
+        "mov [rcx + 40], r13",
+        "mov [rcx + 48], r14",
+        "mov [rcx + 56], r15",
+        "mov [rcx + 64], rsp",
+        "lea rax, [rip + 3f]",
+        "mov [rcx + 72], rax",
+        "movaps [rcx + 80],  xmm6",
+        "movaps [rcx + 96],  xmm7",
+        "movaps [rcx + 112], xmm8",
+        "movaps [rcx + 128], xmm9",
+        "movaps [rcx + 144], xmm10",
+        "movaps [rcx + 160], xmm11",
+        "movaps [rcx + 176], xmm12",
+        "movaps [rcx + 192], xmm13",
+        "movaps [rcx + 208], xmm14",
+        "movaps [rcx + 224], xmm15",
+        "mov rax, gs:[0x08]",
+        "mov [rcx + 240], rax",
+        "mov rax, gs:[0x10]",
+        "mov [rcx + 248], rax",
+        "mov rax, gs:[0x1478]",
+        "mov [rcx + 256], rax",
+        "mov rax, rdx",
+        "mov rcx, r8",
+        "call rax",
+        "mov r9, [rsp + 32]",
+        "mov [r9], rax",
+        "xor eax, eax",
+        "add rsp, 40",
+        "ret",
+        "3:",
+        "mov r9, [rsp + 32]",
+        "mov [r9], rdx",
+        "add rsp, 40",
+        "ret",
+        ".seh_endproc",
+    );
+}
+
 /// Executes `body(arg)` on Microsoft `Win64` while recording an unwind landing pad in `*jmp_ctx`.
 ///
 /// # Arguments
@@ -804,62 +878,10 @@ pub unsafe fn arch_try_call(
     body: extern "C" fn(usize) -> u64,
     arg: usize,
 ) -> ArchCatchOutcome {
-    let status: u64;
-    let payload: u64;
-    // SAFETY: Saves all `Win64` non-volatile GPRs (`rbx, rbp, rdi, rsi, r12..r15`), `xmm6..xmm15`, `rsp`,
-    // and `NT_TIB` stack bounds into `*jmp_ctx`, allocates 32-byte shadow space, and passes `arg` in `rcx`.
-    unsafe {
-        core::arch::asm!(
-            "mov [rcx + 0],  rbx",
-            "mov [rcx + 8],  rbp",
-            "mov [rcx + 16], rdi",
-            "mov [rcx + 24], rsi",
-            "mov [rcx + 32], r12",
-            "mov [rcx + 40], r13",
-            "mov [rcx + 48], r14",
-            "mov [rcx + 56], r15",
-            "mov [rcx + 64], rsp",
-            "lea rax, [rip + 3f]",
-            "mov [rcx + 72], rax",
-            "movaps [rcx + 80],  xmm6",
-            "movaps [rcx + 96],  xmm7",
-            "movaps [rcx + 112], xmm8",
-            "movaps [rcx + 128], xmm9",
-            "movaps [rcx + 144], xmm10",
-            "movaps [rcx + 160], xmm11",
-            "movaps [rcx + 176], xmm12",
-            "movaps [rcx + 192], xmm13",
-            "movaps [rcx + 208], xmm14",
-            "movaps [rcx + 224], xmm15",
-            "mov rax, gs:[0x08]",
-            "mov [rcx + 240], rax",
-            "mov rax, gs:[0x10]",
-            "mov [rcx + 248], rax",
-            "mov rax, gs:[0x1478]",
-            "mov [rcx + 256], rax",
-            "mov rbx, rcx",
-            "mov r12, rsp",
-            "and rsp, -16",
-            "sub rsp, 32",
-            "mov rax, rdx",
-            "mov rcx, r8",
-            "call rax",
-            "mov rsp, r12",
-            "mov rdx, rax",
-            "xor eax, eax",
-            "mov r12, [rbx + 32]",
-            "mov rbx, [rbx + 0]",
-            "jmp 4f",
-            "3:",
-            "4:",
-            in("rcx") jmp_ctx,
-            in("rdx") body,
-            in("r8") arg,
-            lateout("rax") status,
-            lateout("rdx") payload,
-            clobber_abi("C"),
-        );
-    }
+    let mut payload: u64 = 0;
+    // SAFETY: Caller guarantees `jmp_ctx` is 16-byte-aligned and valid until `body` returns or unwinds;
+    // `payload` resides on `arch_try_call`'s stack frame for the duration of `olang_rt_raw_win64_try_call`.
+    let status = unsafe { olang_rt_raw_win64_try_call(jmp_ctx, body, arg, &raw mut payload) };
     if status == 0 {
         ArchCatchOutcome::Returned(payload)
     } else {

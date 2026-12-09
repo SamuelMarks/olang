@@ -56,6 +56,14 @@ fn double_task(arg: usize) -> u64 {
     u64::try_from(arg).unwrap_or(0).saturating_mul(2)
 }
 
+/// Barrier set by [`host_contend_worker`] immediately before contending on `mtx`.
+static CONTEND_WORKER_ENTERED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Barrier set by the parent thread immediately before blocking in `HostSyncPort::park`.
+static PARENT_ENTERING_PARK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// Thread task parking and contending on a mutex + condvar + park slot in `HostSyncPort`.
 ///
 /// # Arguments
@@ -64,6 +72,8 @@ fn double_task(arg: usize) -> u64 {
 /// # Returns
 /// Exit status `1`.
 fn host_contend_worker(ctx_addr: usize) -> u64 {
+    use std::sync::atomic::Ordering;
+
     let ptr = ptr::with_exposed_provenance::<(
         Arc<HostSyncPort>,
         SyncMutexId,
@@ -72,10 +82,15 @@ fn host_contend_worker(ctx_addr: usize) -> u64 {
     )>(ctx_addr);
     // SAFETY: `ptr` lives on the parent stack until `join_thread` completes.
     let (sync, mtx, cv, park) = unsafe { &*ptr };
-    // Contend on `mtx` (initially held by owner 1), signal `cv`, then unpark `park`.
+    CONTEND_WORKER_ENTERED.store(true, Ordering::SeqCst);
+    // Contend on `mtx` (initially held by owner 1), signal `cv`, then wait for parent to block on `park`.
     let _ = sync.mutex_lock(*mtx, 2);
     let _ = sync.condvar_signal(*cv);
     let _ = sync.mutex_unlock(*mtx, 2);
+    while !PARENT_ENTERING_PARK.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(15));
     let _ = sync.unpark(*park);
     1
 }
@@ -258,25 +273,32 @@ fn host_and_simulated_sync_and_fiber_arch_ports() -> OlangResult<()> {
         "HostSyncPort error-checking mutex",
     )?;
 
+    CONTEND_WORKER_ENTERED.store(false, std::sync::atomic::Ordering::SeqCst);
+    PARENT_ENTERING_PARK.store(false, std::sync::atomic::Ordering::SeqCst);
     let shared = (Arc::clone(&host_sync), mtx, cv, park);
     let worker_tid = host_sync.spawn_thread(ThreadTask {
         entry: host_contend_worker,
         arg: (&raw const shared).expose_provenance(),
     })?;
-    // Give worker a brief moment to block on `mtx`, then `condvar_wait` releases `mtx` and awaits signal!
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    while !CONTEND_WORKER_ENTERED.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(15));
     host_sync.condvar_wait(cv, mtx, 1)?;
     host_sync.mutex_unlock(mtx, 1)?;
+    PARENT_ENTERING_PARK.store(true, std::sync::atomic::Ordering::SeqCst);
     host_sync.park(park)?;
     ensure(host_sync.join_thread(worker_tid)? == 1, "contend worker")?;
 
-    // Exercise `condvar_broadcast` waking a parked waiter + `try_lock` Acquired!
+    // Cover pre-notified `park` fast path (`!*permit == false`) deterministically, then `condvar_broadcast`:
+    host_sync.unpark(park)?;
+    host_sync.park(park)?;
     let waiter_tid = host_sync.spawn_thread(ThreadTask {
         entry: host_bcast_waiter,
         arg: (&raw const shared).expose_provenance(),
     })?;
     host_sync.park(park)?;
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    std::thread::sleep(std::time::Duration::from_millis(15));
     host_sync.condvar_broadcast(cv)?;
     ensure(host_sync.join_thread(waiter_tid)? == 7, "bcast waiter")?;
     ensure(

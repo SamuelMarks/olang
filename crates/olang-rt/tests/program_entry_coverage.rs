@@ -959,10 +959,13 @@ fn host_os_type_and_channel_crlf_translation_cover_all_branches() -> OlangResult
     let i_neg1 = RuntimeValue::from_i64_wrapping(-1).raw().cast_signed();
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+    let i2 = RuntimeValue::from_i64_wrapping(2).raw().cast_signed();
     let i9999 = RuntimeValue::from_i64_wrapping(9999).raw().cast_signed();
     let out_fd = call_prim("caml_ml_open_descriptor_out", &[i1]);
     let _ = call_prim("caml_ml_set_binary_mode", &[out_fd, i0]);
     let _ = call_prim("caml_ml_set_binary_mode", &[out_fd, i1]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[i2, i1]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[i2, i0]);
     let _ = call_prim("caml_ml_set_binary_mode", &[i_neg1, i0]);
     let _ = call_prim("caml_ml_set_binary_mode", &[i9999, i1]);
     exercise_pe_image_stackmap_registration_branches();

@@ -1620,10 +1620,11 @@ fn ffi_runtime_ops_compare_marshal_and_events() -> OlangResult<()> {
             .add(1)
             .write(RuntimeValue::from_i64_wrapping(1).raw());
         let m1 = olang_rt_lookup_method(obj.raw().cast_signed(), 20, 42);
-        ensure(
-            m1 == olang_rt_lookup_method(obj.raw().cast_signed(), 20, 42),
-            "method cache",
-        )?;
+        let mut all_match = true;
+        for _ in 0..64 {
+            all_match &= m1 == olang_rt_lookup_method(obj.raw().cast_signed(), 20, 42);
+        }
+        ensure(all_match, "method cache")?;
 
         let a8 = [1_i64, 2, 3, 4, 5, 6, 7, 8];
         let f0: extern "C" fn() -> i64 = c_ext0;
@@ -2408,14 +2409,10 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
             reason: format!("current_exe failed: {e}"),
         })?;
         let exe_import_lib = cur_exe.with_extension("lib");
-        let compiler = if std::process::Command::new("clang-cl.exe")
-            .arg("--version")
-            .output()
-            .is_ok()
-        {
-            "clang-cl.exe"
-        } else {
+        let compiler = if std::process::Command::new("cl.exe").output().is_ok() {
             "cl.exe"
+        } else {
+            "clang-cl.exe"
         };
         let mut fe_arg = std::ffi::OsString::from("/Fe:");
         fe_arg.push(&dylib_path);
@@ -2424,6 +2421,7 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
             .arg("/nologo")
             .arg("/LD")
             .arg("/TC")
+            .arg("/DCAML_DLL")
             .arg("/I")
             .arg(manifest_dir.join("include"))
             .arg(inputs_dir.join("ffi_stubs.c"))

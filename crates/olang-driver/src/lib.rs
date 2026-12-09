@@ -343,26 +343,23 @@ pub fn resolve_driver_toolchain(
     let needs_native_link_or_c =
         matches!(args.output_kind, DriverOutputKind::NativeExecutable) || has_c;
     let profile = stdlib_cache::RuntimeBuildProfile::from_opt_level(args.opt_level);
-    if needs_native_link_or_c {
-        let triple = resolve_effective_triple(args, llvm_target)?;
-        let query = TargetToolchainQuery {
-            exe_hint,
-            profile,
-            target_triple: &triple,
-            lto_mode: args.lto_mode,
-            linker_override: args.linker_override,
-            env,
-        };
-        return match DriverToolchainPaths::discover_for_target(&query, fs, runner) {
-            Ok(tc) => Ok(Some(tc)),
-            Err(err @ OlangError::MsvcToolchainDiscovery { .. }) => Err(err),
-            Err(_) => Ok(None),
-        };
+    if !needs_native_link_or_c && args.stdlib_mode != StdlibLinkMode::LinkStdlib {
+        return Ok(None);
     }
-    if args.stdlib_mode == StdlibLinkMode::LinkStdlib {
-        return Ok(DriverToolchainPaths::discover_with_profile(exe_hint, profile, fs).ok());
+    let triple = resolve_effective_triple(args, llvm_target)?;
+    let query = TargetToolchainQuery {
+        exe_hint,
+        profile,
+        target_triple: &triple,
+        lto_mode: args.lto_mode,
+        linker_override: args.linker_override,
+        env,
+    };
+    match DriverToolchainPaths::discover_for_target(&query, fs, runner) {
+        Ok(tc) => Ok(Some(tc)),
+        Err(err @ OlangError::MsvcToolchainDiscovery { .. }) if needs_native_link_or_c => Err(err),
+        Err(_) => Ok(DriverToolchainPaths::discover_with_profile(exe_hint, profile, fs).ok()),
     }
-    Ok(None)
 }
 
 /// Executes an [`OlangDriverCommand`] using production host ports (`OSProcessRunner`, `MeliorBackend`, `Llvm23TargetBackend`).
@@ -1980,9 +1977,6 @@ pub fn build_coff_msvc_link_spec(
         OsString::from("/DYNAMICBASE"),
         OsString::from("/NXCOMPAT"),
     ];
-    if arch == TargetArchFamily::X86_64 {
-        link_args.push(OsString::from("/CETCOMPAT"));
-    }
     for flag in ["/BREPRO", "/INCREMENTAL:NO", "/OPT:REF", "/OPT:ICF"] {
         link_args.push(OsString::from(flag));
     }
@@ -2010,7 +2004,7 @@ pub fn build_coff_msvc_link_spec(
         if args.lto_mode == LtoMode::ThinLto {
             let cache_dir = tc.cache_root_dir.join("thinlto-coff");
             let _ = fs.create_dir_all(&cache_dir);
-            let mut cache_flag = OsString::from("/opt:lldltocache:");
+            let mut cache_flag = OsString::from("/lldltocache:");
             cache_flag.push(cache_dir.as_os_str());
             link_args.push(cache_flag);
         }

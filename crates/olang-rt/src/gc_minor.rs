@@ -142,8 +142,65 @@ pub struct Win64UnwindContext {
     pub tail: [u64; 122],
 }
 
-/// Pluggable `.pdata` lookup and single-frame virtual-unwind function table for [`Win64VirtualUnwindCursor`].
+impl Win64UnwindContext {
+    /// Creates an all-zero [`Win64UnwindContext`].
+    ///
+    /// # Returns
+    /// Zero-initialized [`Win64UnwindContext`].
+    #[must_use]
+    pub const fn zeroed() -> Self {
+        Self {
+            homes: [0; 6],
+            flags_and_mxcsr: [0; 2],
+            segs_and_eflags: [0; 4],
+            debug_regs: [0; 6],
+            gpr: [0; 16],
+            rip: 0,
+            tail: [0; 122],
+        }
+    }
+
+    /// Seeds a [`Win64UnwindContext`] from a paused `Win64` fiber [`crate::arch::MachineContext`].
+    ///
+    /// # Arguments
+    /// * `mc` - Paused `Win64` [`crate::arch::MachineContext`] (`words[0..10]` = `rbx, rbp, rdi, rsi, r12..r15, rsp, rip`).
+    ///
+    /// # Returns
+    /// Populated [`Win64UnwindContext`].
+    #[must_use]
+    pub const fn from_win64_machine_context(mc: &crate::arch::MachineContext) -> Self {
+        let [
+            reg_bx,
+            frame_base,
+            dest_idx,
+            src_idx,
+            r12_val,
+            r13_val,
+            r14_val,
+            r15_val,
+            stack_ptr,
+            instr_ptr,
+            ..,
+        ] = mc.words;
+        Self {
+            homes: [0; 6],
+            flags_and_mxcsr: [0; 2],
+            segs_and_eflags: [0; 4],
+            debug_regs: [0; 6],
+            gpr: [
+                0, 0, 0, reg_bx, stack_ptr, frame_base, src_idx, dest_idx, 0, 0, 0, 0, r12_val,
+                r13_val, r14_val, r15_val,
+            ],
+            rip: instr_ptr,
+            tail: [0; 122],
+        }
+    }
+}
+
+/// Pluggable register-capture, `.pdata` lookup, and single-frame virtual-unwind function table for [`Win64VirtualUnwindCursor`].
 pub struct Win64UnwindBackend {
+    /// Captures the calling thread's live `Win64` register context (`ntdll!RtlCaptureContext`).
+    pub capture_fn: unsafe fn(ctx: *mut Win64UnwindContext),
     /// Resolves `control_pc` to its `.pdata` [`PeRuntimeFunctionX64`] entry (or `NULL` if unregistered).
     pub lookup_fn: unsafe fn(control_pc: u64, image_base: *mut u64) -> *const PeRuntimeFunctionX64,
     /// Virtually unwinds one `Win64` activation frame, updating `ctx` and `nv_ptrs`.
@@ -173,18 +230,20 @@ pub struct Win64VirtualUnwindCursor {
 }
 
 impl Win64VirtualUnwindCursor {
-    /// Attempts to anchor a `.pdata`-backed `Win64` unwind cursor inside `[low_sp .. stack_top)`.
+    /// Anchors an exact `.pdata`-backed `Win64` unwind cursor from either a paused fiber
+    /// [`crate::arch::MachineContext`] at `low_sp` or `backend.capture_fn` on the live mutator stack.
     ///
-    /// Returns `None` if no 8-byte word in `[low_sp .. stack_top)` resolves via `backend.lookup_fn`
-    /// (for example, synthetic unit-test stack arrays).
+    /// Steps `backend.virtual_unwind_fn` from the captured/paused context until `low_sp < rsp <= stack_top`,
+    /// preserving all non-volatile frame and general-purpose registers (`Rbp`, `Rbx`, `Rdi`, `Rsi`, `R12..R15`).
+    /// Returns `None` for synthetic unit-test stack arrays or out-of-range stacks.
     ///
     /// # Arguments
     /// * `low_sp` - Lower stack address bound.
     /// * `stack_top` - Upper stack address bound.
-    /// * `backend` - [`Win64UnwindBackend`] `.pdata` lookup and unwind provider.
+    /// * `backend` - [`Win64UnwindBackend`] capture, `.pdata` lookup, and unwind provider.
     ///
     /// # Returns
-    /// `Some(Win64VirtualUnwindCursor)` if a `.pdata` return address is found, else `None`.
+    /// `Some(Win64VirtualUnwindCursor)` positioned at the first frame inside `(low_sp .. stack_top]`, else `None`.
     ///
     /// # Safety
     /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
@@ -194,25 +253,67 @@ impl Win64VirtualUnwindCursor {
         stack_top: usize,
         backend: Win64UnwindBackend,
     ) -> Option<Self> {
-        let mut scan = low_sp.saturating_add(7) & !7_usize;
-        while scan.saturating_add(8) <= stack_top {
-            // SAFETY: `scan .. scan + 8` lies within pinned `[low_sp .. stack_top)`.
-            let candidate_pc = unsafe { core::ptr::with_exposed_provenance::<u64>(scan).read() };
-            let mut img_base: u64 = 0;
-            // SAFETY: `lookup_fn` performs a read-only `.pdata` table query for `candidate_pc`.
-            let fn_ent = unsafe { (backend.lookup_fn)(candidate_pc, &raw mut img_base) };
-            if !fn_ent.is_null() {
-                let call_sp = u64::try_from(scan.saturating_add(8)).unwrap_or(0);
-                return Some(Self::seeded_with_backend(
-                    candidate_pc,
-                    call_sp,
-                    (low_sp, stack_top),
-                    backend,
-                ));
+        let (mut ctx, read_low) = if let Some(mc) = crate::arch::lookup_paused_context_by_sp(low_sp)
+        {
+            (Win64UnwindContext::from_win64_machine_context(&mc), low_sp)
+        } else {
+            let mut captured = Win64UnwindContext::zeroed();
+            // SAFETY: `capture_fn` snapshots the calling thread's live Win64 register context.
+            unsafe { (backend.capture_fn)(&raw mut captured) };
+            let [_, _, _, _, rsp_val, ..] = captured.gpr;
+            let cap_sp = usize::try_from(rsp_val).unwrap_or(0);
+            if cap_sp > low_sp
+                || low_sp >= stack_top
+                || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
+            {
+                return None;
             }
-            scan = scan.saturating_add(8);
+            (captured, cap_sp)
+        };
+
+        let mut nv_ptrs = Win64NonvolatileContextPointers {
+            floating_context: [core::ptr::null_mut(); 16],
+            integer_context: [core::ptr::null_mut(); 16],
+        };
+        loop {
+            let [_, _, _, _, cur_rsp_u64, ..] = ctx.gpr;
+            let cur_pc = ctx.rip;
+            let cur_sp = usize::try_from(cur_rsp_u64).unwrap_or(0);
+            if cur_pc == 0 || cur_sp >= stack_top {
+                return None;
+            }
+            let mut image_base: u64 = 0;
+            // SAFETY: `lookup_fn` performs a read-only `.pdata` table query for `cur_pc`.
+            let fn_entry = unsafe { (backend.lookup_fn)(cur_pc, &raw mut image_base) };
+            if fn_entry.is_null() {
+                return None;
+            }
+            // SAFETY: Virtually unwinding one Win64 activation frame inside `[read_low .. stack_top]`.
+            unsafe {
+                (backend.virtual_unwind_fn)(
+                    image_base,
+                    cur_pc,
+                    fn_entry,
+                    &raw mut ctx,
+                    &raw mut nv_ptrs,
+                );
+            }
+            let [_, _, _, _, next_rsp_u64, ..] = ctx.gpr;
+            let next_sp = usize::try_from(next_rsp_u64).unwrap_or(0);
+            if ctx.rip == 0 || next_sp <= cur_sp || next_sp > stack_top {
+                return None;
+            }
+            if next_sp > low_sp {
+                return Some(Self {
+                    ctx,
+                    nv_ptrs,
+                    stack_bounds: (read_low, stack_top),
+                    backend,
+                    emitted_initial: false,
+                    finished: false,
+                });
+            }
         }
-        None
     }
 
     /// Constructs a seeded [`Win64VirtualUnwindCursor`] starting at `(pc, sp)`.
@@ -232,19 +333,12 @@ impl Win64VirtualUnwindCursor {
         stack_bounds: (usize, usize),
         backend: Win64UnwindBackend,
     ) -> Self {
-        let mut gpr = [0_u64; 16];
-        let [_, _, _, _, rsp_slot, ..] = &mut gpr;
+        let mut ctx = Win64UnwindContext::zeroed();
+        let [_, _, _, _, rsp_slot, ..] = &mut ctx.gpr;
         *rsp_slot = sp;
+        ctx.rip = pc;
         Self {
-            ctx: Win64UnwindContext {
-                homes: [0; 6],
-                flags_and_mxcsr: [0; 2],
-                segs_and_eflags: [0; 4],
-                debug_regs: [0; 6],
-                gpr,
-                rip: pc,
-                tail: [0; 122],
-            },
+            ctx,
             nv_ptrs: Win64NonvolatileContextPointers {
                 floating_context: [core::ptr::null_mut(); 16],
                 integer_context: [core::ptr::null_mut(); 16],
@@ -349,7 +443,7 @@ impl FrameUnwindCursor for Win64VirtualUnwindCursor {
             );
         }
         let (next_pc, next_sp) = self.current_pc_and_sp();
-        if next_pc == 0 || next_sp < self.stack_bounds.0 || next_sp > self.stack_bounds.1 {
+        if next_pc == 0 || next_sp <= prev_sp || next_sp > self.stack_bounds.1 {
             self.finished = true;
             return None;
         }
@@ -368,6 +462,9 @@ mod win64_ntdll {
     };
 
     unsafe extern "system" {
+        /// Snapshots the calling thread's live `Win64` register context (`Rip`, `Rsp`, `Rbp`, CSRs).
+        fn RtlCaptureContext(context_record: *mut Win64UnwindContext);
+
         /// Looks up the `.pdata` [`PeRuntimeFunctionX64`] covering `control_pc`.
         fn RtlLookupFunctionEntry(
             control_pc: u64,
@@ -386,6 +483,15 @@ mod win64_ntdll {
             establisher_frame: *mut u64,
             context_pointers: *mut Win64NonvolatileContextPointers,
         ) -> *mut c_void;
+    }
+
+    /// Captures the calling thread's live `Win64` register context via `ntdll!RtlCaptureContext`.
+    ///
+    /// # Arguments
+    /// * `ctx` - Writable [`Win64UnwindContext`] destination.
+    unsafe fn host_capture_fn(ctx: *mut Win64UnwindContext) {
+        // SAFETY: Caller supplies a valid 16-byte-aligned `Win64UnwindContext`.
+        unsafe { RtlCaptureContext(ctx) };
     }
 
     /// Queries `ntdll!RtlLookupFunctionEntry` without a history table.
@@ -435,6 +541,7 @@ mod win64_ntdll {
 
     /// Production `ntdll` [`Win64UnwindBackend`] on `x86_64-pc-windows-msvc`.
     pub(super) const HOST_BACKEND: Win64UnwindBackend = Win64UnwindBackend {
+        capture_fn: host_capture_fn,
         lookup_fn: host_lookup_fn,
         virtual_unwind_fn: host_virtual_unwind,
     };

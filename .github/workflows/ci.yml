@@ -660,6 +660,25 @@ jobs:
         with:
           arch: x64
 
+      - name: Prioritize MSVC and Windows SDK tools ahead of Cygwin in GITHUB_PATH
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vcDirs = @(
+            $env:PATH -split ';' |
+            Where-Object {
+              $_ -and ($_ -match 'Microsoft Visual Studio' -or $_ -match 'Windows Kits') -and (Test-Path -LiteralPath $_)
+            } |
+            Select-Object -Unique
+          )
+          if ($vcDirs.Count -eq 0) {
+            throw "No MSVC or Windows Kits directories found in PATH after msvc-dev-cmd"
+          }
+          [array]::Reverse($vcDirs)
+          foreach ($dir in $vcDirs) {
+            Add-Content -Path $env:GITHUB_PATH -Value $dir
+          }
+
       - name: Verify MSVC OCaml 5.5.x native and bytecode oracle
         shell: pwsh
         run: |

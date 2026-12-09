@@ -3,7 +3,7 @@
 
 use std::ptr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use olang_error::{OlangError, OlangResult};
 use olang_rt::domain::{
@@ -202,6 +202,58 @@ fn domain_state_dls_stw_and_multicore_spawn_join() -> OlangResult<()> {
     }
 }
 
+/// Spins until `flag` becomes `true`, then sleeps `settle_ms` so the peer thread enters its kernel wait.
+///
+/// # Arguments
+/// * `flag` - Synchronization [`AtomicBool`] set immediately prior to the blocking call.
+/// * `settle_ms` - Post-barrier settle duration in milliseconds.
+fn wait_for_flag_and_settle(flag: &AtomicBool, settle_ms: u64) {
+    while !flag.load(Ordering::SeqCst) {
+        std::thread::yield_now();
+    }
+    std::thread::sleep(std::time::Duration::from_millis(settle_ms));
+}
+
+/// Spawns two worker threads during an active STW handshake—one leaving a blocking section (`DomainId(2)`)
+/// and one registering a new domain (`DomainId(4)`)—and waits until both reach their STW barriers.
+///
+/// # Arguments
+/// * `stw` - Active [`StwCoordinator`] currently inside `run_stw_handshake`.
+/// * `s4` - [`CamlDomainState`] registered by the `DomainId(4)` contender thread.
+///
+/// # Returns
+/// Pair `(leave_handle, register_handle)` of spawned worker join handles.
+///
+/// # Errors
+/// Each returned worker [`std::thread::JoinHandle`] yields [`OlangError`] if its STW transition fails.
+fn spawn_active_stw_contenders(
+    stw: &Arc<StwCoordinator>,
+    s4: Arc<CamlDomainState>,
+) -> (
+    std::thread::JoinHandle<OlangResult<()>>,
+    std::thread::JoinHandle<OlangResult<()>>,
+) {
+    let (leave_ready, reg_ready) = (
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (sl, lr) = (Arc::clone(stw), Arc::clone(&leave_ready));
+    let leave_jh = std::thread::spawn(move || -> OlangResult<()> {
+        lr.store(true, Ordering::SeqCst);
+        sl.leave_blocking_section(DomainId(2))?;
+        sl.unregister_domain(DomainId(2))
+    });
+    let (sr, rr) = (Arc::clone(stw), Arc::clone(&reg_ready));
+    let reg_jh = std::thread::spawn(move || -> OlangResult<()> {
+        rr.store(true, Ordering::SeqCst);
+        sr.register_domain(DomainId(4), &s4);
+        sr.unregister_domain(DomainId(4))
+    });
+    wait_for_flag_and_settle(&leave_ready, 0);
+    wait_for_flag_and_settle(&reg_ready, 15);
+    (leave_jh, reg_jh)
+}
+
 /// Exercises multi-domain STW safepoint barriers, blocking sections, and dual-leader STW contention.
 ///
 /// # Errors
@@ -232,7 +284,6 @@ fn stw_multidomain_handshake_and_leader_race() -> OlangResult<()> {
     stw.unregister_domain(DomainId(3))?;
     stw.register_domain(DomainId(5), &s5);
 
-    let (stw_leave, stw_reg, s4_reg) = (Arc::clone(&stw), Arc::clone(&stw), Arc::clone(&s4));
     let (stw_leader2, s5_gate, stw_peer, s1_peer) = (
         Arc::clone(&stw),
         Arc::clone(&s5),
@@ -256,23 +307,13 @@ fn stw_multidomain_handshake_and_leader_race() -> OlangResult<()> {
         stw_leader2.run_stw_handshake(DomainId(5), cb_dyn)
     });
     let stw_in_cb = Arc::clone(&stw);
-    let (mut leave_jh_opt, mut reg_jh_opt) = (None, None);
-    let (mut stw_leave_slot, mut stw_reg_slot) = (Some(stw_leave), Some((stw_reg, s4_reg)));
+    let mut s4_slot = Some(s4);
+    let mut contender_jhs = None;
     let mut main_cb = |live: &[DomainId]| -> usize {
         let leader_poll = stw_in_cb.poll_safepoint(DomainId(0)).unwrap_or(true);
-        if let Some(sl) = stw_leave_slot.take() {
-            leave_jh_opt = Some(std::thread::spawn(move || -> OlangResult<()> {
-                sl.leave_blocking_section(DomainId(2))?;
-                sl.unregister_domain(DomainId(2))
-            }));
+        if let Some(s4_owned) = s4_slot.take() {
+            contender_jhs = Some(spawn_active_stw_contenders(&stw_in_cb, s4_owned));
         }
-        if let Some((sr, s4r)) = stw_reg_slot.take() {
-            reg_jh_opt = Some(std::thread::spawn(move || -> OlangResult<()> {
-                sr.register_domain(DomainId(4), &s4r);
-                sr.unregister_domain(DomainId(4))
-            }));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
         if leader_poll { 0 } else { live.len() }
     };
     let main_cb_dyn: &mut dyn FnMut(&[DomainId]) -> usize = &mut main_cb;
@@ -289,11 +330,9 @@ fn stw_multidomain_handshake_and_leader_race() -> OlangResult<()> {
         std::thread::yield_now();
     }
     let participated = peer_jh.join().unwrap_or(Ok(false))?;
-    if let Some(jh) = leave_jh_opt {
-        jh.join().unwrap_or(Ok(()))?;
-    }
-    if let Some(jh) = reg_jh_opt {
-        jh.join().unwrap_or(Ok(()))?;
+    if let Some((leave_jh, reg_jh)) = contender_jhs {
+        leave_jh.join().unwrap_or(Ok(()))?;
+        reg_jh.join().unwrap_or(Ok(()))?;
     }
     let l2_count = l2_waiter.join().unwrap_or(Ok(0))?;
     ensure(
@@ -402,12 +441,15 @@ fn domain_mutex_condition_and_semaphores() -> OlangResult<()> {
     let stw_w = Arc::clone(&stw);
     let dmtx_w = Arc::clone(&dmtx);
     let dcv_w = Arc::clone(&dcv);
+    let waiter_ready = Arc::new(AtomicBool::new(false));
+    let wr_cl = Arc::clone(&waiter_ready);
     let waiter = std::thread::spawn(move || -> OlangResult<()> {
+        wr_cl.store(true, Ordering::SeqCst);
         dmtx_w.lock(DomainId(1), &*sync_w, &stw_w)?;
         dcv_w.signal(&*sync_w)?;
         dmtx_w.unlock(DomainId(1), &*sync_w)
     });
-    std::thread::sleep(std::time::Duration::from_millis(5));
+    wait_for_flag_and_settle(&waiter_ready, 15);
     dcv.wait(DomainId(0), &dmtx, &*sync, &stw)?;
     dcv.broadcast(&*sync)?;
     dmtx.unlock(DomainId(0), &*sync)?;
@@ -487,10 +529,13 @@ fn counting_and_binary_semaphores() -> OlangResult<()> {
     let sync_c = Arc::clone(&sync);
     let stw_c = Arc::clone(&stw);
     let csem_c = Arc::clone(&csem);
+    let csem_acquiring = Arc::new(AtomicBool::new(false));
+    let ca_cl = Arc::clone(&csem_acquiring);
     let rel_jh = std::thread::spawn(move || -> OlangResult<()> {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        wait_for_flag_and_settle(&ca_cl, 15);
         csem_c.release(DomainId(1), &*sync_c, &stw_c)
     });
+    csem_acquiring.store(true, Ordering::SeqCst);
     csem.acquire(DomainId(0), &*sync, &stw)?;
     rel_jh.join().unwrap_or(Ok(()))?;
     csem.release(DomainId(0), &*sync, &stw)?;
@@ -509,10 +554,13 @@ fn counting_and_binary_semaphores() -> OlangResult<()> {
     let sync_b = Arc::clone(&sync);
     let stw_b = Arc::clone(&stw);
     let bsem_b = Arc::clone(&bsem);
+    let bsem_acquiring = Arc::new(AtomicBool::new(false));
+    let ba_cl = Arc::clone(&bsem_acquiring);
     let brel_jh = std::thread::spawn(move || -> OlangResult<()> {
-        std::thread::sleep(std::time::Duration::from_millis(5));
+        wait_for_flag_and_settle(&ba_cl, 15);
         bsem_b.release(DomainId(1), &*sync_b, &stw_b)
     });
+    bsem_acquiring.store(true, Ordering::SeqCst);
     bsem.acquire(DomainId(0), &*sync, &stw)?;
     brel_jh.join().unwrap_or(Ok(()))?;
     stw.unregister_domain(DomainId(1))?;
