@@ -57,7 +57,7 @@ impl OracleToolchain {
 }
 
 /// Additional macOS SDK, Windows MSVC, opam switch, and LLVM/MLIR 23 environment keys forwarded to compilers.
-pub const TOOLCHAIN_PASSTHROUGH_ENV_KEYS: [&str; 21] = [
+pub const TOOLCHAIN_PASSTHROUGH_ENV_KEYS: [&str; 26] = [
     "HOME",
     "TMPDIR",
     "SDKROOT",
@@ -74,6 +74,11 @@ pub const TOOLCHAIN_PASSTHROUGH_ENV_KEYS: [&str; 21] = [
     "WindowsSDKVersion",
     "UniversalCRTSdkDir",
     "UCRTVersion",
+    "ProgramFiles",
+    "ProgramFiles(x86)",
+    "PROCESSOR_ARCHITECTURE",
+    "FLEXDIR",
+    "FLEXLINKFLAGS",
     "OCAMLLIB",
     "CAML_LD_LIBRARY_PATH",
     "MLIR_SYS_230_PREFIX",

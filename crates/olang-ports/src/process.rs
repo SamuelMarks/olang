@@ -213,7 +213,7 @@ mod win32_job {
 
     /// ABI-compatible Win32 `JOBOBJECT_BASIC_LIMIT_INFORMATION`.
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct JobObjectBasicLimitInformation {
         /// Per-process user time limit.
         per_process_user_time_limit: i64,
@@ -237,7 +237,7 @@ mod win32_job {
 
     /// ABI-compatible Win32 `IO_COUNTERS`.
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct IoCounters {
         /// Read operations performed.
         read_ops: u64,
@@ -255,7 +255,7 @@ mod win32_job {
 
     /// ABI-compatible Win32 `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`.
     #[repr(C)]
-    #[derive(Clone, Copy, Default)]
+    #[derive(Default)]
     struct JobObjectExtendedLimitInformation {
         /// Embedded basic limit fields.
         basic_limit_information: JobObjectBasicLimitInformation,

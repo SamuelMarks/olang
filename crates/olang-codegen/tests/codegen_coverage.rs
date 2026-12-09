@@ -3152,3 +3152,68 @@ fn phase_m4_full_lto_macho_statepoint_and_ocmx_direct_call_covered() -> OlangRes
         "hloml.direct_call to external symbol is allowed in InlinableHlomlSnippet",
     )
 }
+
+/// Verifies that `RewriteStatepointsForGC` derived-pointer rematerialization strips temporary
+/// `declare void @__tmp_use(...)` prototypes from COFF `ThinLTO` and `FullLTO` bitcode `IRSymtab`
+/// tables across `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` (`lld-link` pre-LTO check).
+///
+/// # Errors
+/// Returns [`OlangError`] if bitcode or IR contains `__tmp_use` or omits `gc.statepoint` lowering.
+#[test]
+fn coff_lto_statepoint_rematerialization_strips_tmp_use_prototype() -> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let src = sample_source_unit()?;
+    let derived_sp_mlir = VerifiedMlirText::new(String::from(
+        r#"module {
+  llvm.func @ext_safepoint()
+  llvm.func @derived_live_across_safepoint(%base: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example"} {
+    %derived = llvm.getelementptr %base[8] : (!llvm.ptr<1>) -> !llvm.ptr<1>, i8
+    llvm.call @ext_safepoint() : () -> ()
+    llvm.return %derived : !llvm.ptr<1>
+  }
+}"#,
+    ));
+
+    for triple_raw in ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"] {
+        let triple = TargetTriple::new(triple_raw)?;
+        for lto_mode in [LtoMode::ThinLto, LtoMode::FullLto] {
+            let ir_out = compile_llvm_dialect_module(
+                &backend,
+                &derived_sp_mlir,
+                &CodegenRequest::new(
+                    triple.clone(),
+                    OptimizationLevel::O2,
+                    CodegenArtifactKind::LlvmIrText,
+                    src.clone(),
+                )
+                .with_lto_mode(lto_mode),
+            )?;
+            let ir_str = String::from_utf8_lossy(ir_out.as_bytes());
+            check(
+                ir_str.contains("llvm.experimental.gc.statepoint") && !ir_str.contains("__tmp_use"),
+                "post-RS4GC LTO LLVM IR lowers statepoints and strips __tmp_use prototype",
+            )?;
+
+            let bc_out = compile_llvm_dialect_module(
+                &backend,
+                &derived_sp_mlir,
+                &CodegenRequest::new(
+                    triple.clone(),
+                    OptimizationLevel::O2,
+                    CodegenArtifactKind::NativeObject,
+                    src.clone(),
+                )
+                .with_lto_mode(lto_mode),
+            )?;
+            let bc_bytes = bc_out.as_bytes();
+            let has_tmp_use_in_strtab = bc_bytes
+                .windows(b"__tmp_use".len())
+                .any(|window| window == b"__tmp_use");
+            check(
+                bc_bytes.starts_with(b"BC") && !has_tmp_use_in_strtab,
+                "COFF LTO bitcode IRSymtab STRTAB omits __tmp_use undefined symbol",
+            )?;
+        }
+    }
+    Ok(())
+}

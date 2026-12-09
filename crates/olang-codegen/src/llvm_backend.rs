@@ -1260,7 +1260,7 @@ impl Llvm23TargetBackend {
             scalarize_vector_inttoptrs_for_statepoints(llvm_mod);
             run_single_pass_pipeline(
                 llvm_mod,
-                c"rewrite-statepoints-for-gc,function(dce)",
+                c"rewrite-statepoints-for-gc,function(dce),strip-dead-prototypes",
                 tm.0,
                 pb_opts.0,
                 spec.triple,

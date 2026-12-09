@@ -804,7 +804,12 @@ mod win_arm64_unwind {
             };
             let next_pc = self.ctx.pc;
             let next_sp = usize::try_from(self.ctx.sp).unwrap_or(0);
-            if next_pc == 0 || next_sp < self.stack_bounds.0 || next_sp > self.stack_bounds.1 {
+            if next_pc == 0
+                || next_sp < prev_sp
+                || (next_sp == prev_sp && next_pc == control_pc)
+                || next_sp < self.stack_bounds.0
+                || next_sp > self.stack_bounds.1
+            {
                 self.finished = true;
                 return None;
             }

@@ -660,10 +660,14 @@ jobs:
         with:
           arch: x64
 
-      - name: Prioritize MSVC and Windows SDK tools ahead of Cygwin in GITHUB_PATH
+      - name: Prioritize MSVC, Windows SDK, and Git Bash ahead of Cygwin in GITHUB_PATH
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $gitBin = "C:\Program Files\Git\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $gitBin "bash.exe"))) {
+            throw "Expected Git for Windows bash.exe in $gitBin"
+          }
           $vcDirs = @(
             $env:PATH -split ';' |
             Where-Object {
@@ -674,6 +678,7 @@ jobs:
           if ($vcDirs.Count -eq 0) {
             throw "No MSVC or Windows Kits directories found in PATH after msvc-dev-cmd"
           }
+          Add-Content -Path $env:GITHUB_PATH -Value $gitBin
           [array]::Reverse($vcDirs)
           foreach ($dir in $vcDirs) {
             Add-Content -Path $env:GITHUB_PATH -Value $dir
@@ -685,12 +690,17 @@ jobs:
           $ErrorActionPreference = "Stop"
           $clSrc = (Get-Command cl.exe).Source
           $linkSrc = (Get-Command link.exe).Source
+          $bashSrc = (Get-Command bash.exe).Source
           $optSrc = (Get-Command ocamlopt.opt.exe).Source
           Write-Host "cl.exe:           $clSrc"
           Write-Host "link.exe:         $linkSrc"
+          Write-Host "bash.exe:         $bashSrc"
           Write-Host "ocamlopt.opt.exe: $optSrc"
           if ($linkSrc -match "cygwin" -or $linkSrc -match "Git\\usr\\bin") {
             throw "POSIX link.exe ($linkSrc) shadowed Microsoft COFF link.exe!"
+          }
+          if ($bashSrc -match "cygwin") {
+            throw "Cygwin bash.exe ($bashSrc) shadowed Git for Windows bash.exe!"
           }
           & ocamlc.opt.exe -version
           & ocamlopt.opt.exe -version
@@ -1075,6 +1085,8 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
 
       - name: Set up Python for release packaging and LF SHA-256 generation
         if: runner.os == 'Windows'
@@ -1120,7 +1132,13 @@ jobs:
             LLVM_PROFILE_FILE="${PGO_DIR}/olang-%p-%m.profraw" \
               ./target/release/olang.exe -O3 -flto=thin "${bench}" -o "${PGO_TRAIN}/${stem}_lto.exe"
           done
-          llvm-profdata.exe merge -o "${PGO_PROFDATA}" "${PGO_DIR}"
+          RUST_SYSROOT="$(cygpath -u "$(rustc --print sysroot)")"
+          RUST_PROFDATA="${RUST_SYSROOT}/lib/rustlib/${{ matrix.target }}/bin/llvm-profdata.exe"
+          if [ -x "${RUST_PROFDATA}" ]; then
+            "${RUST_PROFDATA}" merge -o "${PGO_PROFDATA}" "${PGO_DIR}"
+          else
+            llvm-profdata.exe merge -o "${PGO_PROFDATA}" "${PGO_DIR}"
+          fi
 
           # Stage 2: Final PGO-optimized release + external GHASH PDB build
           cargo clean --release -p olang-driver -p olang-fc1 -p olang-opt -p olang-test
