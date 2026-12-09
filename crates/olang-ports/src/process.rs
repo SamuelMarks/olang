@@ -95,8 +95,10 @@ pub struct JobHandle(pub usize);
 /// Injectable OS job-object function table for deterministic process-tree testing across all hosts.
 #[derive(Clone, Copy, Debug)]
 pub struct JobObjectApi {
-    /// Creates and configures a kill-on-close OS job object (`JobHandle(0)` on failure or non-Windows).
-    pub create_configured_job: fn() -> JobHandle,
+    /// Creates an unconfigured OS job object (`JobHandle(0)` on failure or non-Windows).
+    pub create_raw_job: fn() -> JobHandle,
+    /// Configures kill-on-close extended limits on `job`, returning `true` on success.
+    pub configure_job: fn(job: JobHandle) -> bool,
     /// Assigns raw child process handle `process_raw` to `job`, returning `true` on success.
     pub assign_process: fn(job: JobHandle, process_raw: usize) -> bool,
     /// Terminates every process in `job` with `exit_code`.
@@ -128,11 +130,11 @@ impl ScopedJobTree {
         if process_raw == 0 {
             return None;
         }
-        let job = (api.create_configured_job)();
+        let job = (api.create_raw_job)();
         if job.0 == 0 {
             return None;
         }
-        if !(api.assign_process)(job, process_raw) {
+        if !(api.configure_job)(job) || !(api.assign_process)(job, process_raw) {
             (api.close_job)(job);
             return None;
         }
@@ -289,35 +291,38 @@ mod win32_job {
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
     }
 
-    /// Creates a Win32 job object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+    /// Creates an anonymous Win32 job object handle.
     ///
     /// # Returns
     /// Non-zero [`JobHandle`] on success, or `JobHandle(0)` on failure.
-    fn win32_create_job() -> JobHandle {
+    fn win32_create_raw_job() -> JobHandle {
         // SAFETY: Passing null security attributes and null name creates an anonymous Win32 Job Object.
         let handle = unsafe { CreateJobObjectW(core::ptr::null_mut(), core::ptr::null()) };
-        if handle.is_null() {
-            return JobHandle(0);
-        }
+        JobHandle(handle.expose_provenance())
+    }
+
+    /// Configures `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK` on `job`.
+    ///
+    /// # Arguments
+    /// * `job` - Non-zero Win32 [`JobHandle`] returned by [`win32_create_raw_job`].
+    ///
+    /// # Returns
+    /// `true` if `SetInformationJobObject` succeeded.
+    fn win32_configure_job(job: JobHandle) -> bool {
+        let handle = core::ptr::with_exposed_provenance_mut::<core::ffi::c_void>(job.0);
         let mut info = JobObjectExtendedLimitInformation::default();
         info.basic_limit_information.limit_flags =
             JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
         let len = u32::try_from(size_of::<JobObjectExtendedLimitInformation>()).unwrap_or(0);
         // SAFETY: `handle` is a valid Job Object and `info` points to an initialized `JobObjectExtendedLimitInformation`.
-        let ok = unsafe {
+        unsafe {
             SetInformationJobObject(
                 handle,
                 JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
                 core::ptr::from_ref(&info).cast::<core::ffi::c_void>(),
                 len,
-            )
-        };
-        if ok == 0 {
-            // SAFETY: `handle` was returned by `CreateJobObjectW` and is not shared.
-            let _ = unsafe { CloseHandle(handle) };
-            return JobHandle(0);
+            ) != 0
         }
-        JobHandle(handle.expose_provenance())
     }
 
     /// Assigns `process_raw` to `job`.
@@ -365,7 +370,8 @@ mod win32_job {
     /// Optional [`ScopedJobTree`] owning the Win32 Job Object.
     pub(super) fn attach_win32_job_tree(child: &Child) -> Option<ScopedJobTree> {
         let api = JobObjectApi {
-            create_configured_job: win32_create_job,
+            create_raw_job: win32_create_raw_job,
+            configure_job: win32_configure_job,
             assign_process: win32_assign_process,
             terminate_job: win32_terminate_job,
             close_job: win32_close_job,

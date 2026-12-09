@@ -1188,7 +1188,7 @@ fn build_aapcs64_three_frame_fixture() -> (Vec<u8>, Vec<u8>, FrametableRegistry)
         0x61_0000,
         &[(0x60_0400, fde0), (0x60_0500, fde1), (0x60_0600, fde2)],
     );
-    let mut reg = FrametableRegistry::new();
+    let mut reg = FrametableRegistry::with_arch(StackMapArch::Aarch64);
     reg.register_call_site_record(&CallSiteRecord {
         patchpoint_id: STATEPOINT_PATCHPOINT_ID,
         function_addr: 0x60_0500,
@@ -1336,4 +1336,184 @@ fn verify_aapcs64_three_frame_gc_relocation() -> OlangResult<()> {
             && promoted_der == promoted_exn.wrapping_add(8),
         "Cheney minor GC promoted AAPCS64 ELF non-top-LR stack roots and spilled x19 CSR slot",
     )
+}
+
+/// Static `.pdata` fixture entry returned by [`fake_win64_lookup`] for registered test PCs.
+static FAKE_WIN64_PDATA_ENTRY: olang_rt::gc_minor::PeRuntimeFunctionX64 =
+    olang_rt::gc_minor::PeRuntimeFunctionX64 {
+        begin_address: 0x1000,
+        end_address: 0x1100,
+        unwind_data: 0x2000,
+    };
+
+/// Deterministic `.pdata` lookup double resolving PCs in `0x50_1000 ..= 0x50_1004`.
+///
+/// # Arguments
+/// * `control_pc` - Candidate return PC.
+/// * `image_base` - Output image base pointer.
+///
+/// # Returns
+/// Pointer to [`FAKE_WIN64_PDATA_ENTRY`] for `0x50_1000 ..= 0x50_1004`, else `NULL`.
+unsafe fn fake_win64_lookup(
+    control_pc: u64,
+    image_base: *mut u64,
+) -> *const olang_rt::gc_minor::PeRuntimeFunctionX64 {
+    if (0x50_1000..=0x50_1004).contains(&control_pc) {
+        // SAFETY: Caller passes a valid `image_base` output slot.
+        unsafe {
+            *image_base = 0x50_0000;
+        }
+        &raw const FAKE_WIN64_PDATA_ENTRY
+    } else {
+        core::ptr::null()
+    }
+}
+
+/// Deterministic `RtlVirtualUnwind` double exercising every `Win64VirtualUnwindCursor` step and guard branch.
+///
+/// # Arguments
+/// * `_image_base` - Simulated module image base.
+/// * `control_pc` - Current frame `Rip`.
+/// * `_fn_entry` - Simulated `.pdata` entry.
+/// * `ctx` - Mutable [`olang_rt::gc_minor::Win64UnwindContext`] updated to the simulated caller frame.
+/// * `nv_ptrs` - Mutable [`olang_rt::gc_minor::Win64NonvolatileContextPointers`] receiving CSR spill addresses.
+unsafe fn fake_win64_unwind(
+    _image_base: u64,
+    control_pc: u64,
+    _fn_entry: *const olang_rt::gc_minor::PeRuntimeFunctionX64,
+    ctx: *mut olang_rt::gc_minor::Win64UnwindContext,
+    nv_ptrs: *mut olang_rt::gc_minor::Win64NonvolatileContextPointers,
+) {
+    // SAFETY: Caller supplies valid `ctx` and `nv_ptrs` pointers.
+    let (ctx_ref, nv_ref) = unsafe { (&mut *ctx, &mut *nv_ptrs) };
+    let [_, _, _, _, stack_slot, frame_slot, ..] = &mut ctx_ref.gpr;
+    let cur_sp = *stack_slot;
+    match control_pc {
+        0x50_1000 => {
+            *stack_slot = cur_sp.saturating_add(16);
+            *frame_slot = cur_sp.saturating_add(24);
+            ctx_ref.rip = 0x50_1001;
+            let spill_ptr =
+                core::ptr::without_provenance_mut::<u64>(usize::try_from(cur_sp).unwrap_or(0));
+            let [_, _, _, slot_bx, ..] = &mut nv_ref.integer_context;
+            *slot_bx = spill_ptr;
+        }
+        0x50_1001 => {
+            *stack_slot = cur_sp.saturating_add(16);
+            ctx_ref.rip = 0x50_9999;
+        }
+        0x50_1002 => {
+            ctx_ref.rip = 0;
+        }
+        0x50_1003 => {
+            *stack_slot = cur_sp.saturating_sub(64);
+            ctx_ref.rip = 0x50_1001;
+        }
+        _ => {
+            *stack_slot = cur_sp.saturating_add(4096);
+            ctx_ref.rip = 0x50_1001;
+        }
+    }
+}
+
+/// Constructs a fresh [`olang_rt::gc_minor::Win64UnwindBackend`] wired to [`fake_win64_lookup`] and [`fake_win64_unwind`].
+///
+/// # Returns
+/// Simulated [`olang_rt::gc_minor::Win64UnwindBackend`].
+const fn make_fake_win64_backend() -> olang_rt::gc_minor::Win64UnwindBackend {
+    olang_rt::gc_minor::Win64UnwindBackend {
+        lookup_fn: fake_win64_lookup,
+        virtual_unwind_fn: fake_win64_unwind,
+    }
+}
+
+/// Exercises every branch of [`olang_rt::gc_minor::Win64VirtualUnwindCursor`] across all hosts.
+///
+/// # Errors
+/// Returns [`OlangError`] if any cursor step or termination branch deviates.
+#[test]
+fn win64_virtual_unwind_cursor_covers_all_branches() -> OlangResult<()> {
+    use olang_rt::gc_minor::Win64VirtualUnwindCursor;
+
+    let empty_stk = [0x1234_u64, 0x5678];
+    let e_low = empty_stk.as_ptr().expose_provenance();
+    let e_high = e_low.saturating_add(size_of_val(&empty_stk));
+    // SAFETY: `empty_stk` is a readable 16-byte stack array.
+    let none_cur = unsafe {
+        Win64VirtualUnwindCursor::try_from_range_with_backend(
+            e_low,
+            e_high,
+            make_fake_win64_backend(),
+        )
+    };
+    check(none_cur.is_none(), "unregistered PCs yield None")?;
+
+    let live_stk = [0_u64, 0x50_1000, 0, 0, 0, 0, 0, 0];
+    let low = live_stk.as_ptr().expose_provenance();
+    let high = low.saturating_add(size_of_val(&live_stk));
+    // SAFETY: `live_stk` is a readable 64-byte stack array.
+    let Some(mut cur) = (unsafe {
+        Win64VirtualUnwindCursor::try_from_range_with_backend(low, high, make_fake_win64_backend())
+    }) else {
+        return check(false, "expected anchored Win64VirtualUnwindCursor");
+    };
+    let f0 = cur.next_frame();
+    let f1 = cur.next_frame();
+    let f2 = cur.next_frame();
+    let f3 = cur.next_frame();
+    let f4 = cur.next_frame();
+    check(
+        f0.as_ref()
+            .is_some_and(|f| f.return_pc == 0x50_1000 && f.saved_csr_slots.is_empty())
+            && f1
+                .as_ref()
+                .is_some_and(|f| f.return_pc == 0x50_1001 && f.saved_csr_slots.len() == 1)
+            && f2.as_ref().is_some_and(|f| f.return_pc == 0x50_9999)
+            && f3.is_none()
+            && f4.is_none(),
+        "Win64VirtualUnwindCursor initial, spilled-rbx caller, unregistered stop, and idempotent finish",
+    )?;
+
+    let sp_mid = u64::try_from(low.saturating_add(16)).unwrap_or(0);
+    let sp_end = u64::try_from(high).unwrap_or(0);
+    for mut edge_cur in [
+        Win64VirtualUnwindCursor::seeded_with_backend(
+            0,
+            sp_mid,
+            (low, high),
+            make_fake_win64_backend(),
+        ),
+        Win64VirtualUnwindCursor::seeded_with_backend(
+            0x50_1000,
+            sp_end,
+            (low, high),
+            make_fake_win64_backend(),
+        ),
+        Win64VirtualUnwindCursor::seeded_with_backend(
+            0x50_1002,
+            sp_mid,
+            (low, high),
+            make_fake_win64_backend(),
+        ),
+        Win64VirtualUnwindCursor::seeded_with_backend(
+            0x50_1003,
+            sp_mid,
+            (low, high),
+            make_fake_win64_backend(),
+        ),
+        Win64VirtualUnwindCursor::seeded_with_backend(
+            0x50_1004,
+            sp_mid,
+            (low, high),
+            make_fake_win64_backend(),
+        ),
+    ] {
+        check(
+            edge_cur.next_frame().is_some()
+                && edge_cur.next_frame().is_none()
+                && edge_cur.next_frame().is_none(),
+            "Win64VirtualUnwindCursor guard termination branch",
+        )?;
+    }
+    Ok(())
 }

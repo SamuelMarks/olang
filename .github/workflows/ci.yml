@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         if: runner.os == 'Windows'
@@ -101,7 +101,8 @@ jobs:
               zlib \
               zstd \
               zstd-static \
-              libxml2; then
+              libxml2 \
+              libxml2-devel; then
               SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
@@ -120,6 +121,14 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
             cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
+          if [ ! -f "${LLVM_PREFIX}/lib/zstd.dll.lib" ] && [ -f "${LLVM_PREFIX}/lib/zstd.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/zstd.lib" "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
+          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          test -f "${LLVM_PREFIX}/lib/xml2.lib"
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -348,7 +357,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         if: runner.os == 'Windows'
@@ -386,7 +395,8 @@ jobs:
               zlib \
               zstd \
               zstd-static \
-              libxml2; then
+              libxml2 \
+              libxml2-devel; then
               SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
@@ -405,6 +415,14 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
             cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
+          if [ ! -f "${LLVM_PREFIX}/lib/zstd.dll.lib" ] && [ -f "${LLVM_PREFIX}/lib/zstd.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/zstd.lib" "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
+          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          test -f "${LLVM_PREFIX}/lib/xml2.lib"
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -607,16 +625,76 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      - name: Set up official Windows MSVC OCaml 5.5.x oracle
+        uses: ocaml/setup-ocaml@v3
+        env:
+          MSVS_PREFERENCE: "VS18.*;VS17.*;VS16.*"
+        with:
+          ocaml-compiler: "5.5.x"
+          windows-compiler: msvc
+
+      - name: Export MSVC opam switch toolchain paths
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $opamBin = (& opam var bin --switch=. 2>$null | Out-String).Trim()
+          if (-not $opamBin) {
+            $opamBin = Join-Path $env:GITHUB_WORKSPACE "_opam\bin"
+          }
+          $opamLib = (& opam var lib --switch=. 2>$null | Out-String).Trim()
+          if (-not $opamLib) {
+            $opamLib = Join-Path $env:GITHUB_WORKSPACE "_opam\lib"
+          }
+          if (-not (Test-Path -LiteralPath (Join-Path $opamBin "ocamlopt.opt.exe"))) {
+            throw "Expected ocamlopt.opt.exe in $opamBin"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $opamBin
+          $ocamlLib = Join-Path $opamLib "ocaml"
+          $stubLibs = "$(Join-Path $opamLib 'stublibs');$(Join-Path $ocamlLib 'stublibs');$ocamlLib"
+          Add-Content -Path $env:GITHUB_ENV -Value "OCAMLLIB=$ocamlLib"
+          Add-Content -Path $env:GITHUB_ENV -Value "CAML_LD_LIBRARY_PATH=$stubLibs"
+          Add-Content -Path $env:GITHUB_ENV -Value "BASH_ENV="
+
       - name: Activate MSVC Developer Command Prompt (x64)
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
 
+      - name: Verify MSVC OCaml 5.5.x native and bytecode oracle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $clSrc = (Get-Command cl.exe).Source
+          $linkSrc = (Get-Command link.exe).Source
+          $optSrc = (Get-Command ocamlopt.opt.exe).Source
+          Write-Host "cl.exe:           $clSrc"
+          Write-Host "link.exe:         $linkSrc"
+          Write-Host "ocamlopt.opt.exe: $optSrc"
+          if ($linkSrc -match "cygwin" -or $linkSrc -match "Git\\usr\\bin") {
+            throw "POSIX link.exe ($linkSrc) shadowed Microsoft COFF link.exe!"
+          }
+          & ocamlc.opt.exe -version
+          & ocamlopt.opt.exe -version
+          $smokeDir = Join-Path $env:RUNNER_TEMP "ocaml-msvc-smoke"
+          New-Item -ItemType Directory -Force -Path $smokeDir | Out-Null
+          $smokeMl = Join-Path $smokeDir "smoke.ml"
+          $smokeExe = Join-Path $smokeDir "smoke.exe"
+          Set-Content -Path $smokeMl -Value 'let () = print_endline "msvc-oracle-ok"' -NoNewline
+          & ocamlopt.opt.exe $smokeMl -o $smokeExe
+          if ($LASTEXITCODE -ne 0) {
+            throw "ocamlopt.opt.exe native smoke compile failed ($LASTEXITCODE)"
+          }
+          $smokeOut = (& $smokeExe | Out-String).Trim()
+          if ($smokeOut -ne "msvc-oracle-ok") {
+            throw "Unexpected smoke output: $smokeOut"
+          }
+          Remove-Item -Recurse -Force $smokeDir
+
       - name: Cache space-free LLVM/MLIR 23 prefix (Windows MSVC)
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         shell: bash
@@ -647,7 +725,8 @@ jobs:
               zlib \
               zstd \
               zstd-static \
-              libxml2; then
+              libxml2 \
+              libxml2-devel; then
               SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
@@ -666,17 +745,19 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
             cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
+          if [ ! -f "${LLVM_PREFIX}/lib/zstd.dll.lib" ] && [ -f "${LLVM_PREFIX}/lib/zstd.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/zstd.lib" "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
+          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          test -f "${LLVM_PREFIX}/lib/xml2.lib"
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
           echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
           echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
-
-      - name: Set up official Windows MSVC OCaml 5.5.x oracle
-        uses: ocaml/setup-ocaml@v3
-        with:
-          ocaml-compiler: "5.5.x"
-          windows-compiler: msvc
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -710,28 +791,31 @@ jobs:
           cargo build --release --locked -p olang-rt
 
       - name: Run OCaml 5.5.x MSVC differential conformance suites (01..15)
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          ./target/release/olang-test.exe configure-lit \
-            --filecheck-bin "${MLIR_SYS_230_PREFIX}/bin/FileCheck.exe"
-          lit -v tests/conformance
+          $ErrorActionPreference = "Stop"
+          & ./target/release/olang-test.exe configure-lit `
+            --filecheck-bin "$env:MLIR_SYS_230_PREFIX/bin/FileCheck.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & lit -v tests/conformance
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run deterministic Windows MSVC differential fuzz batch
-        shell: bash
+        shell: pwsh
         run: |
-          set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            FUZZ_COUNT=500
-          else
-            FUZZ_COUNT=100
-          fi
-          ./target/release/olang-test.exe fuzz-gen \
-            --seed 1 \
-            --count "${FUZZ_COUNT}" \
-            --out-dir "${RUNNER_TEMP}/msvc-fuzz" \
-            --mode compare \
+          $ErrorActionPreference = "Stop"
+          if ($env:GITHUB_REF -like "refs/tags/v*") {
+            $fuzzCount = 500
+          } else {
+            $fuzzCount = 100
+          }
+          & ./target/release/olang-test.exe fuzz-gen `
+            --seed 1 `
+            --count "$fuzzCount" `
+            --out-dir "$env:RUNNER_TEMP/msvc-fuzz" `
+            --mode compare `
             --olang-bin ./target/release/olang.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run Windows MSVC hyperfine benchmark suite and publish summary
         shell: pwsh
@@ -808,7 +892,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v1
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         if: runner.os == 'Windows'
@@ -846,7 +930,8 @@ jobs:
               zlib \
               zstd \
               zstd-static \
-              libxml2; then
+              libxml2 \
+              libxml2-devel; then
               SRC_DIR="${TEMP_MIXED}/llvm-project-23"
               rm -rf "${SRC_DIR}"
               git clone --depth 1 --branch release/23.x https://github.com/llvm/llvm-project.git "${SRC_DIR}"
@@ -865,6 +950,14 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/bin/FileCheck.exe" ] && [ -f "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" ]; then
             cp "${LLVM_PREFIX}/libexec/llvm/FileCheck.exe" "${LLVM_PREFIX}/bin/FileCheck.exe"
           fi
+          if [ ! -f "${LLVM_PREFIX}/lib/zstd.dll.lib" ] && [ -f "${LLVM_PREFIX}/lib/zstd.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/zstd.lib" "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
+            cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
+          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          test -f "${LLVM_PREFIX}/lib/xml2.lib"
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"

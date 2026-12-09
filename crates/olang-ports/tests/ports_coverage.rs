@@ -109,7 +109,9 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
     )?;
 
     check(
-        !fs.is_executable(&txt_path) && !fs.is_executable(&root.join("nope")),
+        !fs.is_executable(&txt_path)
+            && !fs.is_executable(&root)
+            && !fs.is_executable(&root.join("nope")),
         "initially not executable",
     )?;
     fs.set_executable(&txt_path)?;
@@ -534,6 +536,28 @@ const fn fake_create_ok_job() -> JobHandle {
     JobHandle(77)
 }
 
+/// Simulated `configure_job` returning `false`.
+///
+/// # Arguments
+/// * `_job` - Target job handle.
+///
+/// # Returns
+/// `false`.
+const fn fake_configure_fail(_job: JobHandle) -> bool {
+    false
+}
+
+/// Simulated `configure_job` returning `true`.
+///
+/// # Arguments
+/// * `_job` - Target job handle.
+///
+/// # Returns
+/// `true`.
+const fn fake_configure_ok(_job: JobHandle) -> bool {
+    true
+}
+
 /// Simulated `assign_process` returning `false`.
 ///
 /// # Arguments
@@ -585,13 +609,18 @@ fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
     JOB_CLOSE_CALLS.store(0, Ordering::SeqCst);
 
     let api_ok = JobObjectApi {
-        create_configured_job: fake_create_ok_job,
+        create_raw_job: fake_create_ok_job,
+        configure_job: fake_configure_ok,
         assign_process: fake_assign_ok,
         terminate_job: fake_terminate_job,
         close_job: fake_close_job,
     };
     let api_null = JobObjectApi {
-        create_configured_job: fake_create_null_job,
+        create_raw_job: fake_create_null_job,
+        ..api_ok
+    };
+    let api_cfg_fail = JobObjectApi {
+        configure_job: fake_configure_fail,
         ..api_ok
     };
     let api_assign_fail = JobObjectApi {
@@ -603,8 +632,9 @@ fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
             && JobHandle(1) != JobHandle(2)
             && ScopedJobTree::attach(api_ok, 0).is_none()
             && ScopedJobTree::attach(api_null, 99).is_none()
+            && ScopedJobTree::attach(api_cfg_fail, 99).is_none()
             && ScopedJobTree::attach(api_assign_fail, 99).is_none()
-            && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 1,
+            && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 2,
         "ScopedJobTree null/fail branches close leaked job",
     )?;
 
@@ -623,7 +653,7 @@ fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
     }
     check(
         JOB_TERMINATE_CALLS.load(Ordering::SeqCst) == 1
-            && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 2,
+            && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 3,
         "ScopedJobTree terminate and Drop close",
     )?;
 

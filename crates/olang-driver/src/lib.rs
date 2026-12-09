@@ -1634,6 +1634,7 @@ pub fn native_linker_platform_flags(
             }
         }
     } else if is_elf {
+        flags.push(OsString::from("-no-pie"));
         flags.push(OsString::from("-Wl,-z,stack-size=67108864"));
         if debug_info == DebugInfoMode::Disabled {
             flags.push(OsString::from("-Wl,--gc-sections"));

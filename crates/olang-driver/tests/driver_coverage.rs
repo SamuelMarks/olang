@@ -406,12 +406,14 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
             && macho_full_lto.contains(&std::ffi::OsString::from("-flto"))
             && macho_dbg.len() == 2
             && macho_nolto.len() == 5
-            && elf_lto.len() == 4
+            && elf_lto.len() == 5
+            && elf_lto.contains(&std::ffi::OsString::from("-no-pie"))
             && elf_lto.contains(&std::ffi::OsString::from("-Wl,--gc-sections"))
             && elf_lto.contains(&std::ffi::OsString::from("-Wl,-s"))
             && elf_full_lto_lld.contains(&std::ffi::OsString::from("-flto"))
             && elf_full_lto_lld.contains(&std::ffi::OsString::from("-fuse-ld=lld"))
-            && elf_dbg.len() == 1
+            && elf_dbg.len() == 2
+            && elf_dbg.contains(&std::ffi::OsString::from("-no-pie"))
             && win_flags.is_empty()
             && !macho_cands.is_empty()
             && !elf_cands.is_empty(),

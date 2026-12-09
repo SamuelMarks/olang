@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 /target
 /target/
+/_opam
+/_opam/
 .ruff_cache/
 __pycache__/
 .pytest_cache/

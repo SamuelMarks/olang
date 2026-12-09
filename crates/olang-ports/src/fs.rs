@@ -191,7 +191,8 @@ fn host_set_executable(path: &Path) -> OlangResult<()> {
 #[cfg(unix)]
 fn host_is_executable(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt as _;
-    std::fs::metadata(path).is_ok_and(|meta| (meta.permissions().mode() & 0o111) != 0)
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111) != 0)
 }
 
 /// Checks Windows executability via regular-file metadata plus extension or `MZ` PE header magic.

@@ -956,10 +956,76 @@ fn host_os_type_and_channel_crlf_translation_cover_all_branches() -> OlangResult
         "Binary read_translated_into drains stashed byte then fast-paths",
     )?;
 
+    let i_neg1 = RuntimeValue::from_i64_wrapping(-1).raw().cast_signed();
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
+    let i9999 = RuntimeValue::from_i64_wrapping(9999).raw().cast_signed();
     let out_fd = call_prim("caml_ml_open_descriptor_out", &[i1]);
     let _ = call_prim("caml_ml_set_binary_mode", &[out_fd, i0]);
     let _ = call_prim("caml_ml_set_binary_mode", &[out_fd, i1]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[i_neg1, i0]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[i9999, i1]);
+    exercise_pe_image_stackmap_registration_branches();
     Ok(())
+}
+
+/// Builds a synthetic `4096`-byte `PE32+` header page for testing [`olang_rt::ffi::program_entry::register_pe_image_stackmaps_from_base`].
+///
+/// # Arguments
+/// * `size_of_image` - `OptionalHeader.SizeOfImage` value.
+/// * `sec_name` - 8-byte `IMAGE_SECTION_HEADER.Name`.
+/// * `sec_va` - `IMAGE_SECTION_HEADER.VirtualAddress`.
+/// * `sec_vsize` - `IMAGE_SECTION_HEADER.VirtualSize`.
+///
+/// # Returns
+/// `4096`-byte synthetic `PE32+` page with a valid 16-byte `StackMap` v3 sentinel at `+0x200`.
+fn build_synthetic_pe32_page(
+    size_of_image: u32,
+    sec_name: [u8; 8],
+    sec_va: u32,
+    sec_vsize: u32,
+) -> [u8; 4096] {
+    let mut page = [0_u8; 4096];
+    let write_at = |buf: &mut [u8; 4096], offset: usize, src: &[u8]| {
+        if let Some(dst) = buf.get_mut(offset..offset.saturating_add(src.len())) {
+            dst.copy_from_slice(src);
+        }
+    };
+    write_at(&mut page, 0, b"MZ");
+    write_at(&mut page, 0x3C, &0x40_u32.to_le_bytes());
+    write_at(&mut page, 0x40, b"PE\0\0");
+    write_at(&mut page, 0x46, &1_u16.to_le_bytes());
+    write_at(&mut page, 0x54, &64_u16.to_le_bytes());
+    write_at(&mut page, 0x58, &0x020B_u16.to_le_bytes());
+    write_at(&mut page, 0x90, &size_of_image.to_le_bytes());
+    write_at(&mut page, 152, &sec_name);
+    write_at(&mut page, 160, &sec_vsize.to_le_bytes());
+    write_at(&mut page, 164, &sec_va.to_le_bytes());
+    write_at(&mut page, 0x200, &[3_u8, 0, 0, 0]);
+    page
+}
+
+/// Exercises every branch of [`olang_rt::ffi::program_entry::register_pe_image_stackmaps_from_base`].
+fn exercise_pe_image_stackmap_registration_branches() {
+    use olang_rt::ffi::program_entry::register_pe_image_stackmaps_from_base;
+
+    let invalid_hdr = [0_u8; 4096];
+    let tiny_img = build_synthetic_pe32_page(2048, *b".llvm_st", 0x200, 16);
+    let oob_sec = build_synthetic_pe32_page(4096, *b".llvm_st", 4096, 16);
+    let no_stackmap = build_synthetic_pe32_page(4096, *b".text\0\0\0", 0x200, 16);
+    let zero_vsize = build_synthetic_pe32_page(4096, *b".llvm_st", 0x200, 0);
+    let valid_stackmap = build_synthetic_pe32_page(4096, *b".llvm_st", 0x200, 16);
+    for page in [
+        &invalid_hdr,
+        &tiny_img,
+        &oob_sec,
+        &no_stackmap,
+        &zero_vsize,
+        &valid_stackmap,
+    ] {
+        // SAFETY: Each `page` is a `4096`-byte stack buffer with `SizeOfImage <= 4096`.
+        unsafe {
+            register_pe_image_stackmaps_from_base(page.as_ptr());
+        }
+    }
 }

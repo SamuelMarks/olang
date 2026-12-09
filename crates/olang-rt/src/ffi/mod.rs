@@ -413,9 +413,7 @@ unsafe extern "system" {
 /// Invoked by Windows `ntdll` during Win32 thread exit when the thread's `FLS` value is non-null.
 #[cfg(windows)]
 unsafe extern "system" fn on_win32_fls_thread_exit(lp_fls_data: *mut core::ffi::c_void) {
-    if !lp_fls_data.is_null() {
-        let _ = detach_domain_by_ctx_ptr(lp_fls_data.cast::<ThreadDomainContext>());
-    }
+    let _ = detach_domain_by_ctx_ptr(lp_fls_data.cast::<ThreadDomainContext>());
 }
 
 /// Returns the process-wide Win32 `FlsAlloc` cleanup slot index.
@@ -451,10 +449,9 @@ fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext) {
     #[cfg(windows)]
     {
         let idx = win32_fls_cleanup_index();
-        if idx != u32::MAX {
-            // SAFETY: `idx` was allocated by `FlsAlloc` and `ptr` is stored opaquely for thread-exit cleanup.
-            let _ = unsafe { FlsSetValue(idx, ptr.cast::<core::ffi::c_void>()) };
-        }
+        // SAFETY: `idx` was allocated by `FlsAlloc` (or rejected cleanly by `FlsSetValue` if `FLS_OUT_OF_INDEXES`)
+        // and `ptr` is stored opaquely for thread-exit cleanup.
+        let _ = unsafe { FlsSetValue(idx, ptr.cast::<core::ffi::c_void>()) };
     }
 }
 

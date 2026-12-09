@@ -494,6 +494,38 @@ pub(crate) fn ensure_linked_executable_stackmaps_registered() {
     let () = *EXECUTABLE_STACKMAPS_REGISTERED.get_or_init(register_linked_executable_stackmaps);
 }
 
+/// Scans a mapped `PE32+` image rooted at `base_ptr` (whose first `4096` bytes are readable) and
+/// registers its `.llvm_stackmaps` / `.llvm_st` section when present.
+///
+/// # Arguments
+/// * `base_ptr` - Base byte pointer of a mapped `PE32+` image (`>= 4096` readable bytes).
+///
+/// # Safety
+/// Caller must ensure `[base_ptr .. base_ptr + 4096)` is readable and, when
+/// [`crate::frametable::pe_mapped_size_of_image`] returns `Ok(img_size)` with `img_size >= 4096`,
+/// `[base_ptr .. base_ptr + img_size)` is readable.
+pub unsafe fn register_pe_image_stackmaps_from_base(base_ptr: *const u8) {
+    // SAFETY: Caller guarantees the first `4096`-byte page at `base_ptr` is readable.
+    let hdr_page = unsafe { core::slice::from_raw_parts(base_ptr, 4096) };
+    if let Ok(img_size) = crate::frametable::pe_mapped_size_of_image(hdr_page)
+        && img_size >= 4096
+    {
+        // SAFETY: Caller guarantees `[base_ptr .. base_ptr + img_size)` is mapped and readable.
+        let image_bytes = unsafe { core::slice::from_raw_parts(base_ptr, img_size) };
+        if let Ok(Some((va, vsize))) = crate::frametable::find_pe_stackmap_section(image_bytes)
+            && vsize > 0
+        {
+            // SAFETY: `find_pe_stackmap_section` verified `va + vsize <= img_size`.
+            unsafe {
+                olang_rt_register_llvm_stackmap_range(
+                    base_ptr.add(va),
+                    base_ptr.add(va.saturating_add(vsize)),
+                );
+            }
+        }
+    }
+}
+
 /// Registers all linker-concatenated `.llvm_stackmaps` / `__llvm_stackmaps` tables present in the
 /// running executable image.
 fn register_linked_executable_stackmaps() {
@@ -518,25 +550,10 @@ fn register_linked_executable_stackmaps() {
     }
     #[cfg(windows)]
     {
-        let base_ptr = &raw const __ImageBase;
-        // SAFETY: The first `4096`-byte page at `__ImageBase` holds the loaded PE32+ DOS/NT/section headers.
-        let hdr_page = unsafe { core::slice::from_raw_parts(base_ptr, 4096) };
-        if let Ok(img_size) = crate::frametable::pe_mapped_size_of_image(hdr_page)
-            && img_size >= 4096
-        {
-            // SAFETY: `[__ImageBase .. __ImageBase + SizeOfImage)` is the mapped virtual span of the running PE32+ image.
-            let image_bytes = unsafe { core::slice::from_raw_parts(base_ptr, img_size) };
-            if let Ok(Some((va, vsize))) = crate::frametable::find_pe_stackmap_section(image_bytes)
-                && vsize > 0
-            {
-                // SAFETY: `find_pe_stackmap_section` verified `va + vsize <= img_size`.
-                unsafe {
-                    olang_rt_register_llvm_stackmap_range(
-                        base_ptr.add(va),
-                        base_ptr.add(va.saturating_add(vsize)),
-                    );
-                }
-            }
+        let _ = core::hint::black_box(&raw const OLANG_COFF_STACKMAP_SENTINEL);
+        // SAFETY: `__ImageBase` points to the mapped `PE32+` image of the running executable.
+        unsafe {
+            register_pe_image_stackmaps_from_base(&raw const __ImageBase);
         }
     }
 }

@@ -14,9 +14,10 @@ pub mod shields;
 /// SPDX `Apache-2.0 WITH LLVM-exception` header and clean-room `SPEC:` traceability auditor.
 pub mod spdx;
 
-/// Ephemeral VCS and Python/linter cache directory names skipped anywhere inside a workspace tree.
-const EPHEMERAL_DIR_SEGMENTS: [&str; 5] = [
+/// Ephemeral VCS, opam switch, and Python/linter cache directory names skipped anywhere inside a workspace tree.
+const EPHEMERAL_DIR_SEGMENTS: [&str; 6] = [
     ".git",
+    "_opam",
     ".ruff_cache",
     "__pycache__",
     ".pytest_cache",

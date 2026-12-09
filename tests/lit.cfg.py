@@ -103,6 +103,8 @@ for env_key in (
     "WindowsSDKVersion",
     "UniversalCRTSdkDir",
     "UCRTVersion",
+    "OCAMLLIB",
+    "CAML_LD_LIBRARY_PATH",
     "MLIR_SYS_230_PREFIX",
     "TABLEGEN_230_PREFIX",
     "LIBCLANG_PATH",

@@ -126,13 +126,13 @@ fn host_and_simulated_memory_ports_all_branches() -> OlangResult<()> {
         host.allocate_arena(0, 8).is_err()
             && host.allocate_arena(64, 4).is_err()
             && host.allocate_arena(64, 12).is_err()
-            && host.allocate_arena(usize::MAX, 8192).is_err()
+            && host.allocate_arena(usize::MAX, 131_072).is_err()
             && host.allocate_arena(1_usize << 60, 4096).is_err(),
         "HostMemoryPort validation & mmap failure",
     )?;
 
     let r1 = host.allocate_arena(4096, 4096)?;
-    let r2 = host.allocate_arena(4096, 8192)?;
+    let r2 = host.allocate_arena(4096, 131_072)?;
     ensure(
         !r1.base_ptr().is_null()
             && !r1.word_ptr().is_null()
@@ -141,8 +141,8 @@ fn host_and_simulated_memory_ports_all_branches() -> OlangResult<()> {
             && !r1.raw_base().is_null()
             && r1.raw_len() >= 4096
             && r1.region_id() == 0
-            && r2.base_ptr().addr().trailing_zeros() >= 13,
-        "ArenaRegion getters & >4096 alignment",
+            && r2.base_ptr().addr().trailing_zeros() >= 17,
+        "ArenaRegion getters & >64KiB alignment",
     )?;
     // SAFETY: Releasing freshly allocated arenas and testing invalid munmap inputs.
     unsafe {
