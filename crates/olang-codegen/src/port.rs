@@ -170,8 +170,10 @@ pub enum FramePointerMode {
 impl FramePointerMode {
     /// Selects the baseline target [`FramePointerMode`] for `triple` at unoptimized or `-g` builds.
     ///
-    /// Returns [`Self::AllFrames`] on `aarch64`/`arm64` and `x86_64` for OCaml 5.4+ stack-walker
-    /// profiling parity, and [`Self::OmitIfLeaf`] on other target architectures.
+    /// Returns [`Self::None`] on `x86_64` COFF/PE (`Win64` unwinds exclusively via `.pdata`/`.xdata`
+    /// and reserves `%rbp` as `ghccc` argument register #1), [`Self::AllFrames`] on POSIX `x86_64`
+    /// and `aarch64`/`arm64` for OCaml 5.4+ stack-walker profiling parity, and [`Self::OmitIfLeaf`]
+    /// on other target architectures.
     ///
     /// # Arguments
     /// * `triple` - Validated [`TargetTriple`] being targeted.
@@ -180,18 +182,39 @@ impl FramePointerMode {
     /// Default [`FramePointerMode`] for `triple`.
     #[must_use]
     pub fn default_for_target(triple: &TargetTriple) -> Self {
-        let arch = triple.as_str().split('-').next().unwrap_or("");
-        match arch {
-            "aarch64" | "arm64" | "x86_64" => Self::AllFrames,
-            _ => Self::OmitIfLeaf,
+        match (triple.arch_family(), triple.object_format()) {
+            (TargetArchFamily::X86_64, ObjectContainerFormat::CoffPe) => Self::None,
+            (TargetArchFamily::Aarch64 | TargetArchFamily::X86_64, _) => Self::AllFrames,
+            (TargetArchFamily::Riscv64 | TargetArchFamily::Other, _) => Self::OmitIfLeaf,
+        }
+    }
+
+    /// Clamps `self` to [`Self::None`] on `x86_64` COFF/PE (`Win64`), where `%rbp` is reserved for
+    /// `ghccc` argument passing and stack unwinding uses `.pdata`/`.xdata` SEH tables.
+    ///
+    /// # Arguments
+    /// * `triple` - Validated [`TargetTriple`] being targeted.
+    ///
+    /// # Returns
+    /// [`Self::None`] on `Win64` COFF/PE, or `self` unchanged on all other targets.
+    #[must_use]
+    pub fn clamp_for_target(self, triple: &TargetTriple) -> Self {
+        if matches!(
+            (triple.arch_family(), triple.object_format()),
+            (TargetArchFamily::X86_64, ObjectContainerFormat::CoffPe)
+        ) {
+            Self::None
+        } else {
+            self
         }
     }
 
     /// Selects the default [`FramePointerMode`] given `(triple, opt_level, debug_info)`.
     ///
-    /// Returns [`Self::AllFrames`] whenever `-g` ([`DebugInfoMode::DwarfLineTables`]) is enabled,
-    /// [`Self::None`] at `-O2`/`-O3` without `-g` (matching `ocamlopt 5.5.2`'s `with_frame_pointers: false`),
-    /// and `Self::default_for_target(triple)` at `-O0`/`-O1`.
+    /// Always clamps to [`Self::None`] on `Win64` COFF/PE; otherwise returns [`Self::AllFrames`]
+    /// whenever `-g` ([`DebugInfoMode::DwarfLineTables`]) is enabled, [`Self::None`] at `-O2`/`-O3`
+    /// without `-g` (matching `ocamlopt 5.5.2`'s `with_frame_pointers: false`), and
+    /// `Self::default_for_target(triple)` at `-O0`/`-O1`.
     ///
     /// # Arguments
     /// * `triple` - Validated [`TargetTriple`] being targeted.
@@ -206,13 +229,14 @@ impl FramePointerMode {
         opt_level: OptimizationLevel,
         debug_info: DebugInfoMode,
     ) -> Self {
-        if debug_info == DebugInfoMode::DwarfLineTables {
+        let base = if debug_info == DebugInfoMode::DwarfLineTables {
             Self::AllFrames
         } else if matches!(opt_level, OptimizationLevel::O2 | OptimizationLevel::O3) {
             Self::None
         } else {
             Self::default_for_target(triple)
-        }
+        };
+        base.clamp_for_target(triple)
     }
 
     /// Returns the LLVM IR `"frame-pointer"` function attribute value string.
@@ -334,7 +358,8 @@ impl CodegenRequest {
     }
 
     /// Overrides the [`DebugInfoMode`] on this request, promoting [`FramePointerMode::None`]
-    /// to [`FramePointerMode::AllFrames`] when `-g` ([`DebugInfoMode::DwarfLineTables`]) is enabled.
+    /// to [`FramePointerMode::AllFrames`] when `-g` ([`DebugInfoMode::DwarfLineTables`]) is enabled
+    /// on targets that preserve frame pointers (clamped to [`FramePointerMode::None`] on `Win64` COFF/PE).
     ///
     /// # Arguments
     /// * `debug_info` - Desired [`DebugInfoMode`].
@@ -342,12 +367,12 @@ impl CodegenRequest {
     /// # Returns
     /// Updated [`CodegenRequest`].
     #[must_use]
-    pub const fn with_debug_info(mut self, debug_info: DebugInfoMode) -> Self {
+    pub fn with_debug_info(mut self, debug_info: DebugInfoMode) -> Self {
         self.debug_info = debug_info;
         if matches!(debug_info, DebugInfoMode::DwarfLineTables)
             && matches!(self.frame_pointer, FramePointerMode::None)
         {
-            self.frame_pointer = FramePointerMode::AllFrames;
+            self.frame_pointer = FramePointerMode::AllFrames.clamp_for_target(&self.target_triple);
         }
         self
     }

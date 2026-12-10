@@ -2061,7 +2061,12 @@ fn finalize_translated_llvm_module(
         dl_cstr,
         request.source_unit.source_filename.as_str(),
     );
-    apply_frame_pointer_attributes(owned.module, request.frame_pointer);
+    apply_frame_pointer_attributes(
+        owned.module,
+        request
+            .frame_pointer
+            .clamp_for_target(&request.target_triple),
+    );
     apply_slow_path_cold_attributes(owned.context, owned.module);
     apply_unnamed_addr_to_local_constants(owned.module, obj_fmt);
     if obj_fmt == ObjectContainerFormat::CoffPe {

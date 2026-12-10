@@ -2513,6 +2513,8 @@ module {
     %cl_s1 = "oml.alloc_closure"(%ds, %h0, %ep1, %c1) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64) -> !oml.value
     %cl_s2 = "oml.alloc_closure"(%ds, %h0, %ep2, %c1) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64) -> !oml.value
     %cl_dyn = "oml.alloc_closure"(%ds, %h1, %ep_dyn, %c1, %cap) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64, !oml.value) -> !oml.value
+    %infix_code = "oml.const_block_global"() {sym_name = "leaf_peer"} : () -> !oml.value
+    "oml.store_init"(%cl_dyn, %c0, %infix_code) : (!oml.value, i64, !oml.value) -> ()
     %cres = "oml.c_call_noalloc"(%cp_c, %cl_s1, %cl_s2) : (!oml.c_ptr, !oml.value, !oml.value) -> !oml.value
     %out = func.call @nonleaf_to_leaf_tail(%ds, %cl_dyn) : (!oml.domain_state, !oml.value) -> !oml.value
     return %out : !oml.value
@@ -2587,9 +2589,11 @@ fn phase_m3_tailcc_classifiers_and_closure_shims_covered() -> OlangResult<()> {
     check(
         parsed.as_operation().verify()
             && llvm_txt.contains("@__olang_cshim_void_priv")
+            && llvm_txt.contains("@__olang_cshim_leaf_peer")
+            && llvm_txt.contains("llvm.mlir.addressof @__olang_cshim_leaf_peer")
             && llvm_txt.contains("@__olang_cshim_Ext__static_fn")
             && llvm_txt.contains("@__olang_cshim_Ext__dyn_fn"),
-        "void, static external, and dynamic external tailcc closure shims verify cleanly",
+        "void, infix const_block_global, static external, and dynamic external tailcc closure shims verify cleanly",
     )
 }
 

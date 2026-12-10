@@ -3947,13 +3947,19 @@ fn emit_exn_and_scalar_llvm_op(
                 let coerced = st.coerce_ssa(fld0, "i64", vt);
                 st.define_typed(res.id, coerced, vt, plan);
             } else {
-                if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
-                    mctx.extern_globals.insert(sym.clone());
-                }
+                let addr_sym = if mctx.fn_cconvs.get(&sym) == Some(&LlvmCallingConv::TailCc) {
+                    mctx.ensure_ccc_shim_for_module_fn(&sym, &st.gc_leaf_fns)
+                } else {
+                    if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
+                        mctx.extern_globals.insert(sym.clone());
+                    }
+                    sym
+                };
                 let p = st.fresh_val();
                 let iv = st.fresh_val();
-                st.lines
-                    .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
+                st.lines.push(format!(
+                    "    {p} = llvm.mlir.addressof @{addr_sym} : !llvm.ptr"
+                ));
                 st.lines
                     .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
                 let coerced = st.coerce_ssa(iv, "i64", vt);

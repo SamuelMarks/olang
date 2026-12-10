@@ -858,12 +858,12 @@ pub fn compile_ml_unit_to_object(
 /// 4-byte binary magic prefix (`"OLSI"`) for `stdlib-stat-index.bin`.
 const STDLIB_STAT_INDEX_MAGIC: [u8; 4] = *b"OLSI";
 
-/// Salted binary wire format version (`v28`) for `stdlib-stat-index.bin`.
+/// Salted binary wire format version (`v29`) for `stdlib-stat-index.bin`.
 ///
 /// Mixes `CARGO_PKG_VERSION`, [`OCMI_MAGIC`], and [`OCMX_MAGIC`] so compiler or format upgrades
 /// deterministically invalidate stale cached `stdlib` artifacts.
 pub const STDLIB_STAT_INDEX_VERSION: u32 = {
-    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001c_u32;
+    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001d_u32;
     let mut pkg = env!("CARGO_PKG_VERSION").as_bytes();
     while let Some((&b, rest)) = pkg.split_first() {
         hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);

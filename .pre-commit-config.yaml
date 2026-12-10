@@ -24,36 +24,36 @@ repos:
         always_run: true
 
       - id: cargo-build
-        name: Build workspace crates, CLI binaries, and test targets
-        entry: cargo build --workspace --all-targets --quiet
+        name: Build workspace crates and CLI binaries
+        entry: cargo build --workspace --bins --lib --quiet
         language: system
         pass_filenames: false
         always_run: true
 
       - id: cargo-lint
         name: Lint workspace (clippy, rustdoc, SPDX, doc-audit, hygiene-audit)
-        entry: cargo run --quiet -p olang-test -- pre-commit-lint
+        entry: cargo run --quiet --bin olang-test -- pre-commit-lint
         language: system
         pass_filenames: false
         always_run: true
 
       - id: cargo-test
         name: Run workspace tests and verify 100% branch coverage
-        entry: cargo run --quiet -p olang-test -- pre-commit-coverage
+        entry: cargo run --quiet --bin olang-test -- pre-commit-coverage
         language: system
         pass_filenames: false
         always_run: true
 
       - id: readme-doc-coverage-shield
         name: Add/update '% doc coverage' shield in README.md
-        entry: cargo run --quiet -p olang-test -- doc-shield
+        entry: cargo run --quiet --bin olang-test -- doc-shield
         language: system
         pass_filenames: false
         always_run: true
 
       - id: readme-test-coverage-shield
         name: Add/update '% test coverage' shield in README.md
-        entry: cargo run --quiet -p olang-test -- pre-commit-test-shield
+        entry: cargo run --quiet --bin olang-test -- pre-commit-test-shield
         language: system
         pass_filenames: false
         always_run: true

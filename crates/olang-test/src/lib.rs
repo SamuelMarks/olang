@@ -512,7 +512,8 @@ fn run_checked_cargo(
     env: BTreeMap<String, String>,
     runner: &dyn ProcessPort,
 ) -> OlangResult<()> {
-    let timeout = TimeoutMillis::new(900_000).unwrap_or(TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS);
+    let timeout =
+        TimeoutMillis::new(1_800_000).unwrap_or(TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS);
     let spec = CommandSpec {
         binary: cargo_bin.to_path_buf(),
         args,
@@ -584,6 +585,20 @@ fn generate_llvm_cov_summary(
         vec![
             OsString::from("+nightly"),
             OsString::from("llvm-cov"),
+            OsString::from("clean"),
+            OsString::from("--profraw-only"),
+        ],
+        cov_env.clone(),
+        runner,
+    )?;
+
+    run_checked_cargo(
+        cargo_bin,
+        repo_root,
+        vec![
+            OsString::from("+nightly"),
+            OsString::from("llvm-cov"),
+            OsString::from("--no-clean"),
             OsString::from("--workspace"),
             OsString::from("--all-targets"),
             OsString::from("--branch"),
@@ -661,7 +676,7 @@ fn execute_pre_commit_lint(
     ))
 }
 
-/// Executes `pre-commit-coverage` (`cargo test`, `llvm-cov`, 100% coverage audit, and `test-shield`).
+/// Executes `pre-commit-coverage` (incremental `llvm-cov`, 100% coverage audit, and `test-shield`).
 ///
 /// # Arguments
 /// * `repo_root` - Workspace root directory.
@@ -674,7 +689,7 @@ fn execute_pre_commit_lint(
 /// Summary message reporting verified function, line, and branch counts and updated `README.md` shield.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `cargo test`, `llvm-cov`, 100% coverage audit, or `README.md` update fails.
+/// Returns [`OlangError`] if `llvm-cov` test execution, 100% coverage audit, or `README.md` update fails.
 fn execute_pre_commit_coverage(
     repo_root: &Path,
     target_dir: Option<&Path>,
@@ -689,18 +704,6 @@ fn execute_pre_commit_coverage(
     let env_target = std::env::var_os("CARGO_TARGET_DIR");
     let cov_target = resolve_coverage_target_dir(repo_root, target_dir, env_target.as_deref());
     let summary_json = cov_target.join("llvm-cov-summary.json");
-
-    run_checked_cargo(
-        &cargo_bin,
-        repo_root,
-        vec![
-            OsString::from("test"),
-            OsString::from("--workspace"),
-            OsString::from("--quiet"),
-        ],
-        base_env.clone(),
-        runner,
-    )?;
 
     generate_llvm_cov_summary(
         &cargo_bin,

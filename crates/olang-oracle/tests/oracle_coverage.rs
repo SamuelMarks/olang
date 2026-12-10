@@ -222,10 +222,15 @@ fn stream_normalizer_and_directives_cover_all_branches() -> OlangResult<()> {
         normalize_stream(win_stream, &win_sb) == "fwd=<sandbox>/t.ml back=<sandbox>\\t.ml\n",
         "normalize Windows sandbox across forward and back slashes",
     )?;
+    let host_tmp = std::env::temp_dir();
+    let host_tmp_bin = host_tmp.join("olang");
     check(
-        absolutize_dir_with_cwd(Path::new("/abs/sb"), Path::new("/cwd")) == Path::new("/abs/sb")
+        absolutize_dir_with_cwd(&host_tmp, Path::new("/cwd")) == host_tmp
+            && absolutize_dir_with_cwd(Path::new("/abs/sb"), Path::new("/cwd"))
+                == Path::new("/abs/sb")
             && absolutize_dir_with_cwd(Path::new("rel/sb"), Path::new("/cwd"))
                 == Path::new("/cwd/rel/sb")
+            && absolutize_binary_with_cwd(&host_tmp_bin, Path::new("/cwd")) == host_tmp_bin
             && absolutize_binary_with_cwd(Path::new("/abs/olang"), Path::new("/cwd"))
                 == Path::new("/abs/olang")
             && absolutize_binary_with_cwd(Path::new("ocamlopt.opt"), Path::new("/cwd"))

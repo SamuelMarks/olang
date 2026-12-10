@@ -79,14 +79,25 @@ jobs:
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
             mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
-              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
-            MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
             if [ "${RUNNER_ARCH}" = "ARM64" ]; then
               SUBDIR="win-arm64"
+              MAMBA_ASSET="micromamba-win-arm64.exe"
             else
               SUBDIR="win-64"
+              MAMBA_ASSET="micromamba-win-64.exe"
             fi
+            MAMBA_EXE="${MAMBA_POSIX}/micromamba.exe"
+            if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${MAMBA_EXE}" \
+              "https://github.com/mamba-org/micromamba-releases/releases/latest/download/${MAMBA_ASSET}"; then
+              MAMBA_ARCHIVE="${MAMBA_POSIX}/micromamba.tar.bz2"
+              curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_ARCHIVE}" \
+                "https://micro.mamba.pm/api/micromamba/${SUBDIR}/latest"
+              tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+              MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
+            fi
+            chmod +x "${MAMBA_EXE}"
             if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
               -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
@@ -180,6 +191,13 @@ jobs:
           echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
           echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
 
+      - name: Cache LLVM/MLIR 23 prefix (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        uses: actions/cache@v6
+        with:
+          path: /Users/runner/llvm23
+          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v2
+
       - name: Install LLVM/MLIR 23 (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -194,36 +212,48 @@ jobs:
             BREW_LIB="$(brew --prefix)/lib"
             echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
           else
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            LLVM_PREFIX="${RUNNER_TEMP}/llvm23"
-            rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
-            mkdir -p "${MAMBA_DIR}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
-              | tar -xvj -C "${MAMBA_DIR}" bin/micromamba
-            CONDA_SUBDIR=osx-64 "${MAMBA_DIR}/bin/micromamba" create -y \
-              -r "${MAMBA_DIR}/root" \
-              -p "${LLVM_PREFIX}" \
-              -c conda-forge \
-              --override-channels \
-              "llvmdev=23.*" \
-              "llvm-tools=23.*" \
-              "mlir=23.*" \
-              "libmlir=23.*" \
-              "libclang=23.*" \
-              zlib \
-              zstd \
-              zstd-static \
-              libxml2
-            if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
-              ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+            LLVM_PREFIX="/Users/runner/llvm23"
+            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ]; then
+              MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+              rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
+              mkdir -p "${MAMBA_DIR}"
+              MAMBA_EXE="${MAMBA_DIR}/micromamba"
+              if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_EXE}" \
+                "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64"; then
+                MAMBA_ARCHIVE="${MAMBA_DIR}/micromamba.tar.bz2"
+                curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                  -o "${MAMBA_ARCHIVE}" \
+                  "https://micro.mamba.pm/api/micromamba/osx-64/latest"
+                tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_DIR}" bin/micromamba
+                MAMBA_EXE="${MAMBA_DIR}/bin/micromamba"
+              fi
+              chmod +x "${MAMBA_EXE}"
+              CONDA_SUBDIR=osx-64 "${MAMBA_EXE}" create -y \
+                -r "${MAMBA_DIR}/root" \
+                -p "${LLVM_PREFIX}" \
+                -c conda-forge \
+                --override-channels \
+                "llvmdev=23.*" \
+                "llvm-tools=23.*" \
+                "mlir=23.*" \
+                "libmlir=23.*" \
+                "libclang=23.*" \
+                zlib \
+                zstd \
+                zstd-static \
+                libxml2
+              if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
+                ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+              fi
+              rm -f \
+                "${LLVM_PREFIX}/lib/libc++.dylib" \
+                "${LLVM_PREFIX}/lib/libc++.a" \
+                "${LLVM_PREFIX}/lib/libiconv.dylib" \
+                "${LLVM_PREFIX}/lib/libzstd.dylib" \
+                "${LLVM_PREFIX}/lib/libz.dylib" \
+                "${LLVM_PREFIX}/lib/libxml2.dylib"
             fi
-            rm -f \
-              "${LLVM_PREFIX}/lib/libc++.dylib" \
-              "${LLVM_PREFIX}/lib/libc++.a" \
-              "${LLVM_PREFIX}/lib/libiconv.dylib" \
-              "${LLVM_PREFIX}/lib/libzstd.dylib" \
-              "${LLVM_PREFIX}/lib/libz.dylib" \
-              "${LLVM_PREFIX}/lib/libxml2.dylib"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
@@ -373,14 +403,25 @@ jobs:
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
             mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
-              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
-            MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
             if [ "${RUNNER_ARCH}" = "ARM64" ]; then
               SUBDIR="win-arm64"
+              MAMBA_ASSET="micromamba-win-arm64.exe"
             else
               SUBDIR="win-64"
+              MAMBA_ASSET="micromamba-win-64.exe"
             fi
+            MAMBA_EXE="${MAMBA_POSIX}/micromamba.exe"
+            if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${MAMBA_EXE}" \
+              "https://github.com/mamba-org/micromamba-releases/releases/latest/download/${MAMBA_ASSET}"; then
+              MAMBA_ARCHIVE="${MAMBA_POSIX}/micromamba.tar.bz2"
+              curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_ARCHIVE}" \
+                "https://micro.mamba.pm/api/micromamba/${SUBDIR}/latest"
+              tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+              MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
+            fi
+            chmod +x "${MAMBA_EXE}"
             if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
               -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
@@ -474,6 +515,13 @@ jobs:
           echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
           echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
 
+      - name: Cache LLVM/MLIR 23 prefix (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        uses: actions/cache@v6
+        with:
+          path: /Users/runner/llvm23
+          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v2
+
       - name: Install LLVM/MLIR 23 (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -488,36 +536,48 @@ jobs:
             BREW_LIB="$(brew --prefix)/lib"
             echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
           else
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            LLVM_PREFIX="${RUNNER_TEMP}/llvm23"
-            rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
-            mkdir -p "${MAMBA_DIR}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
-              | tar -xvj -C "${MAMBA_DIR}" bin/micromamba
-            CONDA_SUBDIR=osx-64 "${MAMBA_DIR}/bin/micromamba" create -y \
-              -r "${MAMBA_DIR}/root" \
-              -p "${LLVM_PREFIX}" \
-              -c conda-forge \
-              --override-channels \
-              "llvmdev=23.*" \
-              "llvm-tools=23.*" \
-              "mlir=23.*" \
-              "libmlir=23.*" \
-              "libclang=23.*" \
-              zlib \
-              zstd \
-              zstd-static \
-              libxml2
-            if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
-              ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+            LLVM_PREFIX="/Users/runner/llvm23"
+            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ]; then
+              MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+              rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
+              mkdir -p "${MAMBA_DIR}"
+              MAMBA_EXE="${MAMBA_DIR}/micromamba"
+              if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_EXE}" \
+                "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64"; then
+                MAMBA_ARCHIVE="${MAMBA_DIR}/micromamba.tar.bz2"
+                curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                  -o "${MAMBA_ARCHIVE}" \
+                  "https://micro.mamba.pm/api/micromamba/osx-64/latest"
+                tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_DIR}" bin/micromamba
+                MAMBA_EXE="${MAMBA_DIR}/bin/micromamba"
+              fi
+              chmod +x "${MAMBA_EXE}"
+              CONDA_SUBDIR=osx-64 "${MAMBA_EXE}" create -y \
+                -r "${MAMBA_DIR}/root" \
+                -p "${LLVM_PREFIX}" \
+                -c conda-forge \
+                --override-channels \
+                "llvmdev=23.*" \
+                "llvm-tools=23.*" \
+                "mlir=23.*" \
+                "libmlir=23.*" \
+                "libclang=23.*" \
+                zlib \
+                zstd \
+                zstd-static \
+                libxml2
+              if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
+                ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+              fi
+              rm -f \
+                "${LLVM_PREFIX}/lib/libc++.dylib" \
+                "${LLVM_PREFIX}/lib/libc++.a" \
+                "${LLVM_PREFIX}/lib/libiconv.dylib" \
+                "${LLVM_PREFIX}/lib/libzstd.dylib" \
+                "${LLVM_PREFIX}/lib/libz.dylib" \
+                "${LLVM_PREFIX}/lib/libxml2.dylib"
             fi
-            rm -f \
-              "${LLVM_PREFIX}/lib/libc++.dylib" \
-              "${LLVM_PREFIX}/lib/libc++.a" \
-              "${LLVM_PREFIX}/lib/libiconv.dylib" \
-              "${LLVM_PREFIX}/lib/libzstd.dylib" \
-              "${LLVM_PREFIX}/lib/libz.dylib" \
-              "${LLVM_PREFIX}/lib/libxml2.dylib"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
@@ -738,9 +798,19 @@ jobs:
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
             mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
-              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
-            if ! CONDA_SUBDIR="win-64" "${MAMBA_POSIX}/Library/bin/micromamba.exe" create -y \
+            MAMBA_EXE="${MAMBA_POSIX}/micromamba.exe"
+            if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${MAMBA_EXE}" \
+              "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-win-64.exe"; then
+              MAMBA_ARCHIVE="${MAMBA_POSIX}/micromamba.tar.bz2"
+              curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_ARCHIVE}" \
+                "https://micro.mamba.pm/api/micromamba/win-64/latest"
+              tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+              MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
+            fi
+            chmod +x "${MAMBA_EXE}"
+            if ! CONDA_SUBDIR="win-64" "${MAMBA_EXE}" create -y \
               -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
               -c conda-forge \
@@ -937,14 +1007,25 @@ jobs:
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
             mkdir -p "${MAMBA_POSIX}" "${LLVM_ROOT}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/win-64/latest \
-              | tar -xj -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
-            MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
             if [ "${RUNNER_ARCH}" = "ARM64" ]; then
               SUBDIR="win-arm64"
+              MAMBA_ASSET="micromamba-win-arm64.exe"
             else
               SUBDIR="win-64"
+              MAMBA_ASSET="micromamba-win-64.exe"
             fi
+            MAMBA_EXE="${MAMBA_POSIX}/micromamba.exe"
+            if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${MAMBA_EXE}" \
+              "https://github.com/mamba-org/micromamba-releases/releases/latest/download/${MAMBA_ASSET}"; then
+              MAMBA_ARCHIVE="${MAMBA_POSIX}/micromamba.tar.bz2"
+              curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_ARCHIVE}" \
+                "https://micro.mamba.pm/api/micromamba/${SUBDIR}/latest"
+              tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_POSIX}" Library/bin/micromamba.exe
+              MAMBA_EXE="${MAMBA_POSIX}/Library/bin/micromamba.exe"
+            fi
+            chmod +x "${MAMBA_EXE}"
             if ! CONDA_SUBDIR="${SUBDIR}" "${MAMBA_EXE}" create -y \
               -r "${MAMBA_MIXED}/root" \
               -p "${LLVM_ROOT}" \
@@ -1033,6 +1114,13 @@ jobs:
           echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
           echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
 
+      - name: Cache LLVM/MLIR 23 prefix (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        uses: actions/cache@v6
+        with:
+          path: /Users/runner/llvm23
+          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v2
+
       - name: Install LLVM/MLIR 23 (macOS)
         if: runner.os == 'macOS'
         shell: bash
@@ -1047,36 +1135,48 @@ jobs:
             BREW_LIB="$(brew --prefix)/lib"
             echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
           else
-            MAMBA_DIR="${RUNNER_TEMP}/micromamba"
-            LLVM_PREFIX="${RUNNER_TEMP}/llvm23"
-            rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
-            mkdir -p "${MAMBA_DIR}"
-            curl -fsSL https://micro.mamba.pm/api/micromamba/osx-64/latest \
-              | tar -xvj -C "${MAMBA_DIR}" bin/micromamba
-            CONDA_SUBDIR=osx-64 "${MAMBA_DIR}/bin/micromamba" create -y \
-              -r "${MAMBA_DIR}/root" \
-              -p "${LLVM_PREFIX}" \
-              -c conda-forge \
-              --override-channels \
-              "llvmdev=23.*" \
-              "llvm-tools=23.*" \
-              "mlir=23.*" \
-              "libmlir=23.*" \
-              "libclang=23.*" \
-              zlib \
-              zstd \
-              zstd-static \
-              libxml2
-            if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
-              ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+            LLVM_PREFIX="/Users/runner/llvm23"
+            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ]; then
+              MAMBA_DIR="${RUNNER_TEMP}/micromamba"
+              rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
+              mkdir -p "${MAMBA_DIR}"
+              MAMBA_EXE="${MAMBA_DIR}/micromamba"
+              if ! curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                -o "${MAMBA_EXE}" \
+                "https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-osx-64"; then
+                MAMBA_ARCHIVE="${MAMBA_DIR}/micromamba.tar.bz2"
+                curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+                  -o "${MAMBA_ARCHIVE}" \
+                  "https://micro.mamba.pm/api/micromamba/osx-64/latest"
+                tar -xj -f "${MAMBA_ARCHIVE}" -C "${MAMBA_DIR}" bin/micromamba
+                MAMBA_EXE="${MAMBA_DIR}/bin/micromamba"
+              fi
+              chmod +x "${MAMBA_EXE}"
+              CONDA_SUBDIR=osx-64 "${MAMBA_EXE}" create -y \
+                -r "${MAMBA_DIR}/root" \
+                -p "${LLVM_PREFIX}" \
+                -c conda-forge \
+                --override-channels \
+                "llvmdev=23.*" \
+                "llvm-tools=23.*" \
+                "mlir=23.*" \
+                "libmlir=23.*" \
+                "libclang=23.*" \
+                zlib \
+                zstd \
+                zstd-static \
+                libxml2
+              if [ ! -x "${LLVM_PREFIX}/bin/FileCheck" ] && [ -x "${LLVM_PREFIX}/libexec/llvm/FileCheck" ]; then
+                ln -sf "${LLVM_PREFIX}/libexec/llvm/FileCheck" "${LLVM_PREFIX}/bin/FileCheck"
+              fi
+              rm -f \
+                "${LLVM_PREFIX}/lib/libc++.dylib" \
+                "${LLVM_PREFIX}/lib/libc++.a" \
+                "${LLVM_PREFIX}/lib/libiconv.dylib" \
+                "${LLVM_PREFIX}/lib/libzstd.dylib" \
+                "${LLVM_PREFIX}/lib/libz.dylib" \
+                "${LLVM_PREFIX}/lib/libxml2.dylib"
             fi
-            rm -f \
-              "${LLVM_PREFIX}/lib/libc++.dylib" \
-              "${LLVM_PREFIX}/lib/libc++.a" \
-              "${LLVM_PREFIX}/lib/libiconv.dylib" \
-              "${LLVM_PREFIX}/lib/libzstd.dylib" \
-              "${LLVM_PREFIX}/lib/libz.dylib" \
-              "${LLVM_PREFIX}/lib/libxml2.dylib"
           fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"

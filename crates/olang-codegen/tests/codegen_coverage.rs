@@ -291,35 +291,7 @@ fn crate_id_and_domain_types_cover_all_variants() -> OlangResult<()> {
     )?;
 
     let aarch64 = TargetTriple::new("aarch64-apple-darwin")?;
-    let arm64 = TargetTriple::new("arm64-apple-darwin")?;
-    let x86_64 = TargetTriple::new("x86_64-unknown-linux-gnu")?;
-    let riscv = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
-    check(
-        FramePointerMode::default() == FramePointerMode::AllFrames
-            && FramePointerMode::default_for_target(&aarch64) == FramePointerMode::AllFrames
-            && FramePointerMode::default_for_target(&arm64) == FramePointerMode::AllFrames
-            && FramePointerMode::default_for_target(&x86_64) == FramePointerMode::AllFrames
-            && FramePointerMode::default_for_target(&riscv) == FramePointerMode::OmitIfLeaf
-            && FramePointerMode::select_for_build(
-                &aarch64,
-                OptimizationLevel::O2,
-                DebugInfoMode::Disabled,
-            ) == FramePointerMode::None
-            && FramePointerMode::select_for_build(
-                &aarch64,
-                OptimizationLevel::O3,
-                DebugInfoMode::DwarfLineTables,
-            ) == FramePointerMode::AllFrames
-            && FramePointerMode::select_for_build(
-                &aarch64,
-                OptimizationLevel::O0,
-                DebugInfoMode::Disabled,
-            ) == FramePointerMode::AllFrames
-            && FramePointerMode::None.llvm_attr_value() == "none"
-            && FramePointerMode::AllFrames.llvm_attr_value() == "all"
-            && FramePointerMode::OmitIfLeaf.llvm_attr_value() == "non-leaf",
-        "frame pointer policies",
-    )?;
+    verify_frame_pointer_policies(&aarch64)?;
 
     let mut fp_set = HashSet::new();
     let _ = fp_set.insert(clone_val(&FramePointerMode::None));
@@ -351,6 +323,65 @@ fn crate_id_and_domain_types_cover_all_variants() -> OlangResult<()> {
     )?;
     verify_pass_pipelines_across_gc_and_lto_modes(&aarch64, &src)?;
     verify_codegen_outputs_and_fault_defaults()
+}
+
+/// Verifies [`FramePointerMode`] defaults, Win64 clamping, and build selection policies across target triples.
+///
+/// # Arguments
+/// * `aarch64` - Sample `aarch64-apple-darwin` [`TargetTriple`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_frame_pointer_policies(aarch64: &TargetTriple) -> OlangResult<()> {
+    let arm64 = TargetTriple::new("arm64-apple-darwin")?;
+    let x86_64 = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let win_x64 = TargetTriple::new("x86_64-pc-windows-msvc")?;
+    let win_arm64 = TargetTriple::new("aarch64-pc-windows-msvc")?;
+    let riscv = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
+    let wasm = TargetTriple::new("wasm32-unknown-unknown")?;
+    check(
+        FramePointerMode::default() == FramePointerMode::AllFrames
+            && FramePointerMode::default_for_target(aarch64) == FramePointerMode::AllFrames
+            && FramePointerMode::default_for_target(&arm64) == FramePointerMode::AllFrames
+            && FramePointerMode::default_for_target(&x86_64) == FramePointerMode::AllFrames
+            && FramePointerMode::default_for_target(&win_x64) == FramePointerMode::None
+            && FramePointerMode::default_for_target(&win_arm64) == FramePointerMode::AllFrames
+            && FramePointerMode::default_for_target(&riscv) == FramePointerMode::OmitIfLeaf
+            && FramePointerMode::default_for_target(&wasm) == FramePointerMode::OmitIfLeaf
+            && FramePointerMode::AllFrames.clamp_for_target(&win_x64) == FramePointerMode::None
+            && FramePointerMode::AllFrames.clamp_for_target(&win_arm64)
+                == FramePointerMode::AllFrames
+            && FramePointerMode::AllFrames.clamp_for_target(aarch64) == FramePointerMode::AllFrames
+            && FramePointerMode::select_for_build(
+                &win_x64,
+                OptimizationLevel::O0,
+                DebugInfoMode::Disabled,
+            ) == FramePointerMode::None
+            && FramePointerMode::select_for_build(
+                &win_x64,
+                OptimizationLevel::O2,
+                DebugInfoMode::DwarfLineTables,
+            ) == FramePointerMode::None
+            && FramePointerMode::select_for_build(
+                aarch64,
+                OptimizationLevel::O2,
+                DebugInfoMode::Disabled,
+            ) == FramePointerMode::None
+            && FramePointerMode::select_for_build(
+                aarch64,
+                OptimizationLevel::O3,
+                DebugInfoMode::DwarfLineTables,
+            ) == FramePointerMode::AllFrames
+            && FramePointerMode::select_for_build(
+                aarch64,
+                OptimizationLevel::O0,
+                DebugInfoMode::Disabled,
+            ) == FramePointerMode::AllFrames
+            && FramePointerMode::None.llvm_attr_value() == "none"
+            && FramePointerMode::AllFrames.llvm_attr_value() == "all"
+            && FramePointerMode::OmitIfLeaf.llvm_attr_value() == "non-leaf",
+        "frame pointer policies",
+    )
 }
 
 /// Verifies [`CodegenOptions::llvm_pass_pipeline`] across all `(gc_mode, lto_mode, opt_level)` combinations.
@@ -2855,11 +2886,23 @@ fn phase_m4_win64_tailcc_remap_and_arm64_sibling_jumps_covered() -> OlangResult<
         &backend,
         &tail_mlir,
         &CodegenRequest::new(
-            win_x64,
+            win_x64.clone(),
             OptimizationLevel::O2,
             CodegenArtifactKind::TargetAssembly,
             src.clone(),
         ),
+    )?;
+    let x64_o0_clamped_asm = compile_llvm_dialect_module(
+        &backend,
+        &tail_mlir,
+        &CodegenRequest::new(
+            win_x64,
+            OptimizationLevel::O0,
+            CodegenArtifactKind::TargetAssembly,
+            src.clone(),
+        )
+        .with_debug_info(DebugInfoMode::DwarfLineTables)
+        .with_frame_pointer(FramePointerMode::AllFrames),
     )?;
     let arm_tail_asm = compile_llvm_dialect_module(
         &backend,
@@ -2872,13 +2915,15 @@ fn phase_m4_win64_tailcc_remap_and_arm64_sibling_jumps_covered() -> OlangResult<
         ),
     )?;
     let x64_asm_s = String::from_utf8_lossy(x64_tail_asm.as_bytes());
+    let x64_o0_s = String::from_utf8_lossy(x64_o0_clamped_asm.as_bytes());
     let arm_asm_s = String::from_utf8_lossy(arm_tail_asm.as_bytes());
     check(
         x64_asm_s.contains("jmp\tPong__step7")
             && x64_asm_s.contains("jmp\tPing__step2")
+            && x64_o0_s.contains("Ping__step2:")
             && arm_asm_s.contains("b\tPong__step7")
             && arm_asm_s.contains("b\tPing__step2"),
-        "2->7->2 mutual tail calls emit constant-stack sibling jumps on Win64 x86_64 and ARM64",
+        "2->7->2 mutual tail calls emit constant-stack sibling jumps and clamp Win64 frame pointers at -O0",
     )
 }
 

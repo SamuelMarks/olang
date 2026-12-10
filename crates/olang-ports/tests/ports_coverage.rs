@@ -10,7 +10,7 @@ use std::time::{Duration, UNIX_EPOCH};
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
     fs::{
-        AtomicRenameRetryPolicy, FileStatMetadata, FsPort, InMemoryFs, StdFs,
+        AtomicRenameRetryPolicy, FileStatMetadata, FsPort, InMemoryFs, StdFs, is_pruned_walk_dir,
         is_transient_rename_lock_error, is_windows_executable_artifact,
         rename_with_transient_retry, system_time_to_epoch_parts,
     },
@@ -129,11 +129,7 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
         "chmod missing err",
     )?;
 
-    let listed = fs.list_files_recursive(&root)?;
-    check(
-        listed.len() >= 2 && fs.list_files_recursive(&root.join("nope")).is_err(),
-        "recursive file list count and missing root err",
-    )?;
+    verify_std_fs_recursive_walk_pruning(fs, &root)?;
     fs.remove_file(&bin_path)?;
     check(
         !fs.exists(&bin_path) && fs.remove_file(&bin_path).is_err(),
@@ -145,6 +141,34 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
     check(
         fs.remove_dir_all(&root).is_err(),
         "remove already deleted dir err",
+    )
+}
+
+/// Verifies [`is_pruned_walk_dir`] and [`StdFs::list_files_recursive`] pruning of `.git` and `target`.
+///
+/// # Arguments
+/// * `fs` - [`StdFs`] adapter under test.
+/// * `root` - Temporary directory containing nested test files.
+///
+/// # Errors
+/// Returns an [`OlangError`] if recursive listing or pruning assertions fail.
+fn verify_std_fs_recursive_walk_pruning(fs: StdFs, root: &Path) -> OlangResult<()> {
+    fs.create_dir_all(&root.join(".git"))?;
+    fs.write_bytes(&root.join(".git").join("HEAD"), b"ref: refs/heads/main\n")?;
+    fs.create_dir_all(&root.join("target"))?;
+    fs.write_bytes(&root.join("target").join("ignored.o"), b"obj")?;
+    let listed = fs.list_files_recursive(root)?;
+    check(
+        !is_pruned_walk_dir(Path::new(""))
+            && is_pruned_walk_dir(&root.join(".git"))
+            && is_pruned_walk_dir(&root.join("target"))
+            && !is_pruned_walk_dir(&root.join("nested"))
+            && listed.len() >= 2
+            && !listed
+                .iter()
+                .any(|p| p.ends_with("HEAD") || p.ends_with("ignored.o"))
+            && fs.list_files_recursive(&root.join("nope")).is_err(),
+        "recursive file list prunes .git/target and reports missing root err",
     )
 }
 

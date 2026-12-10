@@ -2179,12 +2179,8 @@ fn emit_make_rec_closures_op(
         let hdr_slot = fb.arith_const_i64(off_words.saturating_sub(1));
         fb.oml().store_init(root_cl, hdr_slot, infix_hdr_v);
 
-        let code_val = fb.emit_op1(
-            "oml.const_block_global",
-            &[],
-            vec![(String::from("sym_name"), MlirAttr::Str(sym_i.to_owned()))],
-            val_ty,
-        );
+        let code_ptr_i = emit_symbol_c_ptr(fb, sym_i);
+        let code_val = cast_type(fb, code_ptr_i, val_ty);
         let code_slot = fb.arith_const_i64(off_words);
         fb.oml().store_init(root_cl, code_slot, code_val);
 

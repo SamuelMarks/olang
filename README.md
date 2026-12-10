@@ -699,9 +699,9 @@ cargo run -p olang-test -- coverage-audit --summary-json target/llvm-cov-summary
 [`.pre-commit-config.yaml`](.pre-commit-config.yaml) configures automated [pre-commit](https://pre-commit.com/) hooks that run on every commit:
 
 1. **`cargo-fmt-fix`** & **`cargo-fmt-check`**: Auto-formats Rust sources via `cargo fmt --all` and re-verifies clean formatting via `cargo fmt --all -- --check`.
-2. **`cargo-build`**: Builds all workspace crates, CLI binaries, and test targets (`cargo build --workspace --all-targets`).
+2. **`cargo-build`**: Builds all workspace libraries and CLI binaries (`cargo build --workspace --bins --lib`).
 3. **`cargo-lint`**: Runs `cargo clippy --workspace --all-targets -- -D warnings`, `RUSTDOCFLAGS="-D warnings" cargo doc`, `spdx-audit`, `doc-audit`, and `hygiene-audit`.
-4. **`cargo-test`**: Executes `cargo test --workspace`, exports branch-level `llvm-cov` metrics, and verifies `100.00%` coverage via `coverage-audit`.
+4. **`cargo-test`**: Executes all workspace unit, binary, and integration tests under incremental branch-level `llvm-cov` and verifies `100.00%` coverage via `coverage-audit`.
 5. **`readme-doc-coverage-shield`** & **`readme-test-coverage-shield`**: Automatically adds or updates the `% doc coverage` and `% test coverage` Shields.io badges at the top of `README.md`.
 
 ```sh

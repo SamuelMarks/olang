@@ -200,24 +200,27 @@ pub fn normalize_stream(raw: &str, sandbox: &SandboxDirPath) -> String {
     scrub_path_variants(&lf_norm, sandbox.as_path())
 }
 
-/// Resolves `dir` against `cwd` when `dir` is relative so child `current_dir` execution paths stay valid.
+/// Resolves `dir` against `cwd` when `dir` is unrooted so child `current_dir` execution paths stay valid.
+///
+/// Treats both OS-native absolute paths (`C:\...`, `/...`) and rooted virtual filesystem paths (`/cal/...`)
+/// as already anchored via [`Path::has_root`].
 ///
 /// # Arguments
-/// * `dir` - Directory path (absolute or relative).
+/// * `dir` - Directory path (rooted/absolute or relative).
 /// * `cwd` - Host working directory used as base for relative paths.
 ///
 /// # Returns
-/// Absolute [`PathBuf`].
+/// Anchored [`PathBuf`].
 #[must_use]
 pub fn absolutize_dir_with_cwd(dir: &Path, cwd: &Path) -> PathBuf {
-    if dir.is_absolute() {
+    if dir.has_root() {
         dir.to_path_buf()
     } else {
         cwd.join(dir)
     }
 }
 
-/// Resolves multi-component relative executable paths against `cwd` while preserving bare `PATH` tool names.
+/// Resolves multi-component unrooted executable paths against `cwd` while preserving bare `PATH` tool names.
 ///
 /// # Arguments
 /// * `binary` - Executable path or bare command name (such as `"ocamlopt.opt"` or `"./target/release/olang"`).
@@ -227,7 +230,7 @@ pub fn absolutize_dir_with_cwd(dir: &Path, cwd: &Path) -> PathBuf {
 /// Resolved executable [`PathBuf`].
 #[must_use]
 pub fn absolutize_binary_with_cwd(binary: &Path, cwd: &Path) -> PathBuf {
-    if !binary.is_absolute() && binary.components().count() > 1 {
+    if !binary.has_root() && binary.components().count() > 1 {
         cwd.join(binary)
     } else {
         binary.to_path_buf()

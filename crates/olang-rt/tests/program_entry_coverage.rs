@@ -187,7 +187,6 @@ unsafe extern "C" fn main_entry_sys_exit(_ds: *mut CamlDomainState) -> i64 {
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn startup_argv_frametable_try_region_and_run_main_covered() -> OlangResult<()> {
     // SAFETY: Testing null/0 argv fallback and populated array.
     unsafe {
@@ -258,7 +257,6 @@ fn startup_argv_frametable_try_region_and_run_main_covered() -> OlangResult<()> 
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn uncaught_exception_formatter_covers_all_branches() -> OlangResult<()> {
     check(
         format_uncaught_exception(RuntimeValue::UNIT).contains("Out_of_memory"),
@@ -315,7 +313,6 @@ fn uncaught_exception_formatter_covers_all_branches() -> OlangResult<()> {
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn percent_int_cmp_and_field_intrinsics_covered() -> OlangResult<()> {
     // SAFETY: Attaching thread domain.
     let ds = unsafe { caml_domain_state_ptr() };
@@ -426,7 +423,6 @@ fn percent_int_cmp_and_field_intrinsics_covered() -> OlangResult<()> {
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn percent_float_and_boxed_int_intrinsics_covered() -> OlangResult<()> {
     let i10 = RuntimeValue::from_i64_wrapping(10).raw().cast_signed();
     let i3 = RuntimeValue::from_i64_wrapping(3).raw().cast_signed();
@@ -517,7 +513,6 @@ fn percent_float_and_boxed_int_intrinsics_covered() -> OlangResult<()> {
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn bytes_format_parse_and_float_math_primitives_covered() -> OlangResult<()> {
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i2 = RuntimeValue::from_i64_wrapping(2).raw().cast_signed();
@@ -676,7 +671,6 @@ fn build_int_list(ords: &[i64]) -> i64 {
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
@@ -721,6 +715,7 @@ fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
     let _ = call_prim("caml_ml_pos_out", &[wfd]);
     let _ = call_prim("caml_ml_channel_size", &[wfd]);
     let _ = call_prim("caml_ml_close_channel", &[wfd]);
+    let _ = call_prim("caml_ml_out_channels_list", &[]);
 
     let rfd = call_prim("caml_sys_open", &[p_str, build_int_list(&[0]), i0]);
     let _ = call_prim("caml_ml_output_char", &[rfd, ch_nl]);
@@ -764,7 +759,6 @@ fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
-#[test]
 fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
@@ -866,7 +860,6 @@ fn clone_any<T: Clone>(val: &T) -> T {
 ///
 /// # Errors
 /// Returns [`OlangError`] if any OS config or `CRLF <-> LF` translation check fails.
-#[test]
 fn host_os_type_and_channel_crlf_translation_cover_all_branches() -> OlangResult<()> {
     use olang_rt::ffi::program_entry::{ChannelTranslationMode, HostOsType};
     use std::collections::HashSet;
@@ -1031,4 +1024,22 @@ fn exercise_pe_image_stackmap_registration_branches() {
             register_pe_image_stackmaps_from_base(page.as_ptr());
         }
     }
+}
+
+/// Orchestrates all `program_entry` startup, `%...` intrinsic, `caml_*` primitive, channel I/O,
+/// `Gc.full_major`, and `PE32+` stackmap registration coverage stages sequentially so singleton
+/// `GlobalFfiRuntime` (`MajorHeap`, `FrametableRegistry`, `channels`, `argv_strings`) mutations never race.
+///
+/// # Errors
+/// Returns [`OlangError`] if any stage fails.
+#[test]
+fn program_entry_and_stdlib_primitives_all_branches_covered() -> OlangResult<()> {
+    channel_and_file_io_primitives_covered()?;
+    startup_argv_frametable_try_region_and_run_main_covered()?;
+    uncaught_exception_formatter_covers_all_branches()?;
+    percent_int_cmp_and_field_intrinsics_covered()?;
+    percent_float_and_boxed_int_intrinsics_covered()?;
+    bytes_format_parse_and_float_math_primitives_covered()?;
+    sys_gc_obj_lazy_and_domain_primitives_covered()?;
+    host_os_type_and_channel_crlf_translation_cover_all_branches()
 }

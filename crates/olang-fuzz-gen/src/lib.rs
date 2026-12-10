@@ -1025,7 +1025,7 @@ pub fn normalize_batch_toolchain(
     fs: &dyn FsPort,
 ) -> OracleToolchain {
     let resolved_olang = toolchain.olang_bin.as_ref().map(|bin| {
-        if bin.is_absolute() {
+        if bin.has_root() {
             return bin.clone();
         }
         let anchored = cwd.join(bin);

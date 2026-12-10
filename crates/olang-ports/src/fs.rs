@@ -334,6 +334,34 @@ pub trait FsPort: std::fmt::Debug + Send + Sync {
     fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata>;
 }
 
+/// Reports whether a child directory should be pruned during [`StdFs::list_files_recursive`] walks.
+///
+/// Skips VCS metadata (`.git`), Cargo build trees (`target`, `llvm-cov-target`), local opam switches
+/// (`_opam`), and Python tool caches (`.ruff_cache`, `__pycache__`, `.pytest_cache`, `.mypy_cache`).
+///
+/// # Arguments
+/// * `dir` - Candidate child directory path.
+///
+/// # Returns
+/// `true` if `dir`'s final path component matches a pruned ephemeral directory name.
+#[must_use]
+pub fn is_pruned_walk_dir(dir: &Path) -> bool {
+    let Some(os_name) = dir.file_name() else {
+        return false;
+    };
+    matches!(
+        os_name.to_string_lossy().as_ref(),
+        ".git"
+            | "_opam"
+            | "target"
+            | "llvm-cov-target"
+            | ".ruff_cache"
+            | "__pycache__"
+            | ".pytest_cache"
+            | ".mypy_cache"
+    )
+}
+
 /// Production [`FsPort`] backed by `std::fs`.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct StdFs;
@@ -390,7 +418,9 @@ impl FsPort for StdFs {
                 .map_err(|err| OlangError::io(&dir, err))?;
             for entry in entries {
                 if entry.is_dir() {
-                    pending_dirs.push(entry);
+                    if !is_pruned_walk_dir(&entry) {
+                        pending_dirs.push(entry);
+                    }
                 } else {
                     files.push(entry);
                 }

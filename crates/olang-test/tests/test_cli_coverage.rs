@@ -1702,7 +1702,10 @@ impl ProcessPort for MockLlvmCovWriterRunner<'_> {
     fn run_command(&self, spec: &CommandSpec) -> OlangResult<CommandOutput> {
         let out = self.inner.run_command(spec)?;
         if out.exit_code.is_success()
-            && spec.args.iter().any(|arg| arg.to_str() == Some("llvm-cov"))
+            && spec
+                .args
+                .iter()
+                .any(|arg| arg.to_str() == Some("--output-path"))
         {
             self.vfs.write_bytes(
                 self.summary_path,
@@ -1987,28 +1990,27 @@ fn pre_commit_coverage_and_test_shield_cover_all_branches() -> OlangResult<()> {
         target_dir: Some(PathBuf::from("/cov")),
     };
 
-    // 1. cargo test failure & cov_target mkdir fault & olang-rt build failure & llvm-cov failure
-    check(
-        execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
-        "cargo test err",
-    )?;
+    // 1. cov_target mkdir fault & olang-rt build failure & clean failure & llvm-cov failure
     let mkdir_fail_fs = InMemoryFs::new();
     mkdir_fail_fs.inject_io_failure("/cov");
-    push_ok(&runner, b"");
     check(
         execute_olang_test(&cov_cmd, &env, &mkdir_fail_fs, &runner, &http).is_err(),
         "cov_target mkdir fault",
     )?;
-    push_ok(&runner, b"");
     check(
         execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
         "olang-rt build err when neither .a nor .lib exists",
     )?;
     push_ok(&runner, b"");
+    check(
+        execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
+        "llvm-cov clean --profraw-only err after olang-rt build",
+    )?;
+    push_ok(&runner, b"");
     push_ok(&runner, b"");
     check(
         execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err(),
-        "llvm-cov err after olang-rt build",
+        "llvm-cov --no-clean err after clean",
     )?;
 
     // 2. libolang_rt.a present -> skips olang-rt build -> fails missing summary_json
@@ -2099,9 +2101,10 @@ fn exercise_pre_commit_test_shield_branches(
         summary_path: Path::new("/cov/llvm-cov-summary.json"),
     };
     push_ok(&writer_runner.inner, b"");
+    push_ok(&writer_runner.inner, b"");
     let slow_ok = execute_olang_test(&shield_cmd, env, &cold_fs, &writer_runner, http)?;
     check(
-        slow_ok.contains("test-shield:") && writer_runner.inner.calls().len() == 1,
+        slow_ok.contains("test-shield:") && writer_runner.inner.calls().len() == 2,
         "pre-commit-test-shield slow-path generates summary and updates README.md",
     )
 }

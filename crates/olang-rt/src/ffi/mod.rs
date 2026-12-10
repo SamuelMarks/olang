@@ -1337,6 +1337,7 @@ pub(crate) fn alloc_custom_internal(
     let ops_word = u64::try_from(ops.addr()).unwrap_or(0);
     // SAFETY: `ops` was checked non-null.
     let fin_hook = unsafe { (*ops).finalize };
+    let _ = ensure_thread_domain_ctx_ptr();
     let mut guard = global_runtime()
         .inner
         .lock()
@@ -1608,6 +1609,7 @@ pub(crate) fn alloc_block_internal(
             return Ok(young_blk);
         }
     }
+    let _ = ensure_thread_domain_ctx_ptr();
     let mut guard = global_runtime()
         .inner
         .lock()
@@ -1709,6 +1711,7 @@ pub unsafe extern "C" fn caml_alloc_tuple(wosize: usize) -> isize {
 /// Caller must root live locals across potential GC.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_alloc_string(len_bytes: usize) -> isize {
+    let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
@@ -1747,6 +1750,7 @@ pub unsafe extern "C" fn caml_alloc_initialized_string(
             // SAFETY: `bytes` was checked non-null and `len_bytes > 0`.
             unsafe { core::slice::from_raw_parts(bytes.cast::<u8>(), len_bytes) }
         };
+        let _ = ensure_thread_domain_ctx_ptr();
         let mut guard = global_runtime()
             .inner
             .lock()
@@ -1786,6 +1790,7 @@ pub unsafe extern "C" fn caml_copy_string(c_str: *const c_char) -> isize {
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_copy_double(d: f64) -> isize {
+    let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
@@ -1808,6 +1813,7 @@ pub unsafe extern "C" fn caml_copy_double(d: f64) -> isize {
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_copy_int32(i: i32) -> isize {
+    let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
@@ -1830,6 +1836,7 @@ pub unsafe extern "C" fn caml_copy_int32(i: i32) -> isize {
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_copy_int64(i: i64) -> isize {
+    let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
@@ -1852,6 +1859,7 @@ pub unsafe extern "C" fn caml_copy_int64(i: i64) -> isize {
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_copy_nativeint(i: isize) -> isize {
+    let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
@@ -1878,6 +1886,7 @@ pub unsafe extern "C" fn caml_alloc_float_array(len: usize) -> isize {
         return to_c_val(RuntimeValue::atom(BlockTag::Structured(0)));
     }
     let res = Wosize::new(u64::try_from(len).unwrap_or(u64::MAX)).and_then(|wo| {
+        let _ = ensure_thread_domain_ctx_ptr();
         let mut guard = global_runtime()
             .inner
             .lock()

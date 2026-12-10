@@ -426,13 +426,20 @@ fn assert_toolchain_normalization_and_retries(
     let none_tc = normalize_batch_toolchain(dummy_tc, cwd, Some(sib), &tfs);
     check(none_tc.olang_bin.is_none(), "none olang_bin preserved")?;
 
+    let host_abs_bin = std::env::temp_dir().join("olang");
+    let host_abs_tc = OracleToolchain {
+        olang_bin: Some(host_abs_bin.clone()),
+        ..dummy_tc.clone()
+    };
     let abs_tc = OracleToolchain {
         olang_bin: Some(PathBuf::from("/abs/olang")),
         ..dummy_tc.clone()
     };
     check(
-        normalize_batch_toolchain(&abs_tc, cwd, Some(sib), &tfs).olang_bin
-            == Some(PathBuf::from("/abs/olang")),
+        normalize_batch_toolchain(&host_abs_tc, cwd, Some(sib), &tfs).olang_bin
+            == Some(host_abs_bin)
+            && normalize_batch_toolchain(&abs_tc, cwd, Some(sib), &tfs).olang_bin
+                == Some(PathBuf::from("/abs/olang")),
         "absolute olang_bin preserved",
     )?;
 
@@ -475,6 +482,23 @@ fn assert_toolchain_normalization_and_retries(
         "relative olang_bin prefers cwd-anchored path when present",
     )?;
 
+    assert_fuzz_batch_timeout_retries(dummy_tc, fuzz_ok_dir, &tfs)
+}
+
+/// Covers seed-0 [`OlangError::ProcessTimeout`] single-retry and worker error propagation.
+///
+/// # Arguments
+/// * `dummy_tc` - Base [`OracleToolchain`] fixture.
+/// * `fuzz_ok_dir` - Validated [`SandboxDirPath`] fixture.
+/// * `tfs` - Shared [`InMemoryFs`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn assert_fuzz_batch_timeout_retries(
+    dummy_tc: &OracleToolchain,
+    fuzz_ok_dir: &SandboxDirPath,
+    tfs: &InMemoryFs,
+) -> OlangResult<()> {
     let runner = RecordedProcessRunner::new();
     runner.push_response(Err(OlangError::ProcessTimeout {
         binary: PathBuf::from("/bin/ocamlc.opt"),
@@ -493,7 +517,7 @@ fn assert_toolchain_normalization_and_retries(
             fuzz_ok_dir,
             OracleRunMode::CalibrateBytecodeVsNative,
             dummy_tc,
-            &tfs,
+            tfs,
             &runner,
         )
         .is_err(),
@@ -520,7 +544,7 @@ fn assert_toolchain_normalization_and_retries(
             fuzz_ok_dir,
             OracleRunMode::CalibrateBytecodeVsNative,
             dummy_tc,
-            &tfs,
+            tfs,
             &runner,
         )
         .is_err(),
@@ -543,9 +567,16 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
         dirs.push(PathBuf::from("/opt/homebrew/bin"));
         dirs.push(PathBuf::from("/usr/local/bin"));
         dirs.push(PathBuf::from("/usr/bin"));
-        dirs.into_iter()
-            .map(|dir| dir.join(bin_name))
-            .find(|candidate| StdFs.exists(candidate))
+        let exe_name = format!("{bin_name}.exe");
+        for dir in dirs {
+            for cand_name in [bin_name, exe_name.as_str()] {
+                let candidate = dir.join(cand_name);
+                if StdFs.exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
     };
     if let Some(ocamlc_bin) = find_bin("ocamlc.opt")
         && let Some(ocamlopt_bin) = find_bin("ocamlopt.opt")
