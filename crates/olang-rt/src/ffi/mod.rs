@@ -372,18 +372,71 @@ pub(crate) struct ThreadDomainContext {
 // SAFETY: Each `ThreadDomainContext` is accessed exclusively by its owning OS thread (or under `thread_domain_table` lock).
 unsafe impl Send for ThreadDomainContext {}
 
+/// Monotonic `1`-based thread-exit teardown token (`0` when unattached, `domain_id + 1` when attached).
+///
+/// Keying OS thread-exit teardown ([`TlsDomainExitGuard`] and Win32 `FlsAlloc`) by a monotonic
+/// [`DomainId`]-derived token instead of a recyclable `*mut ThreadDomainContext` heap address prevents
+/// ABA double-detach collisions when Win32 `ntdll!RtlProcessFlsData` frees a dying thread's context
+/// before `.CRT$XL*` runs `thread_local!` destructors.
+struct DomainExitToken(
+    /// Encoded `0` (unattached) or `domain_id + 1` (attached) token word.
+    usize,
+);
+
+impl DomainExitToken {
+    /// Sentinel token representing an unattached or already-detached OS thread.
+    const UNATTACHED: Self = Self(0);
+
+    /// Encodes a unique non-zero [`DomainExitToken`] for `domain_id`.
+    ///
+    /// # Arguments
+    /// * `domain_id` - Monotonic [`DomainId`] assigned to the attached [`ThreadDomainContext`].
+    ///
+    /// # Returns
+    /// Armed [`DomainExitToken`] (`domain_id + 1`).
+    const fn for_domain(domain_id: DomainId) -> Self {
+        Self(domain_id.0.saturating_add(1))
+    }
+
+    /// Decodes this token back into its `0`-based [`DomainId`], or `None` when [`Self::UNATTACHED`].
+    ///
+    /// # Returns
+    /// `Some(DomainId)` when armed, or `None` when [`Self::UNATTACHED`].
+    fn into_domain_id(self) -> Option<DomainId> {
+        self.0.checked_sub(1).map(DomainId)
+    }
+
+    /// Encodes this token as an opaque pointer-sized payload for Win32 `FlsSetValue` (`NULL` when unattached).
+    ///
+    /// # Returns
+    /// Provenance-free `*mut c_void` carrying the raw token bits.
+    #[cfg(windows)]
+    const fn to_fls_payload(&self) -> *mut core::ffi::c_void {
+        ptr::without_provenance_mut(self.0)
+    }
+
+    /// Reconstructs a [`DomainExitToken`] from a Win32 `FlsAlloc` callback payload.
+    ///
+    /// # Arguments
+    /// * `lp_fls_data` - Opaque pointer-sized payload delivered by `ntdll!RtlProcessFlsData`.
+    ///
+    /// # Returns
+    /// Decoded [`DomainExitToken`].
+    #[cfg(windows)]
+    fn from_fls_payload(lp_fls_data: *mut core::ffi::c_void) -> Self {
+        Self(lp_fls_data.addr())
+    }
+}
+
 /// RAII thread-local teardown guard detaching any still-attached [`ThreadDomainContext`] when an OS thread terminates.
 struct TlsDomainExitGuard(
-    /// Armed heap-pinned [`ThreadDomainContext`] pointer cleared on explicit detach.
-    Cell<*mut ThreadDomainContext>,
+    /// Armed monotonic [`DomainExitToken`] cleared to [`DomainExitToken::UNATTACHED`] on explicit detach.
+    Cell<DomainExitToken>,
 );
 
 impl Drop for TlsDomainExitGuard {
     fn drop(&mut self) {
-        let raw = self.0.replace(ptr::null_mut());
-        if !raw.is_null() {
-            let _ = detach_domain_by_ctx_ptr(raw);
-        }
+        let _ = detach_domain_by_token(self.0.replace(DomainExitToken::UNATTACHED));
     }
 }
 
@@ -393,7 +446,7 @@ thread_local! {
 
     /// RAII thread-exit guard ensuring foreign C threads attached via `caml_c_thread_register` detach on thread exit.
     static TLS_DOMAIN_EXIT_GUARD: TlsDomainExitGuard =
-        const { TlsDomainExitGuard(Cell::new(ptr::null_mut())) };
+        const { TlsDomainExitGuard(Cell::new(DomainExitToken::UNATTACHED)) };
 }
 
 #[cfg(windows)]
@@ -407,13 +460,13 @@ unsafe extern "system" {
 /// Win32 `FlsAlloc` thread-exit callback detaching foreign C threads even when statically linked without `DllMain`.
 ///
 /// # Arguments
-/// * `lp_fls_data` - Raw `*mut ThreadDomainContext` stored in the terminating thread's `FLS` slot.
+/// * `lp_fls_data` - Opaque [`DomainExitToken`] payload stored in the terminating thread's `FLS` slot.
 ///
 /// # Safety
 /// Invoked by Windows `ntdll` during Win32 thread exit when the thread's `FLS` value is non-null.
 #[cfg(windows)]
 unsafe extern "system" fn on_win32_fls_thread_exit(lp_fls_data: *mut core::ffi::c_void) {
-    let _ = detach_domain_by_ctx_ptr(lp_fls_data.cast::<ThreadDomainContext>());
+    let _ = detach_domain_by_token(DomainExitToken::from_fls_payload(lp_fls_data));
 }
 
 /// Returns the process-wide Win32 `FlsAlloc` cleanup slot index.
@@ -441,18 +494,38 @@ fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
 /// Updates the calling OS thread's cached `*mut ThreadDomainContext` and thread-exit teardown hooks.
 ///
 /// # Arguments
-/// * `ptr` - Heap-pinned `*mut ThreadDomainContext` (or `NULL` on detach).
+/// * `ptr` - Heap-pinned `*mut ThreadDomainContext` for the newly attached domain.
+/// * `exit_token` - Monotonic [`DomainExitToken`] identifying the attached domain on thread exit.
 #[inline]
-fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext) {
-    TLS_DOMAIN_CTX.set(ptr);
-    TLS_DOMAIN_EXIT_GUARD.with(|guard| guard.0.set(ptr));
+fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext, exit_token: DomainExitToken) {
     #[cfg(windows)]
     {
         let idx = win32_fls_cleanup_index();
+        let payload = exit_token.to_fls_payload();
         // SAFETY: `idx` was allocated by `FlsAlloc` (or rejected cleanly by `FlsSetValue` if `FLS_OUT_OF_INDEXES`)
-        // and `ptr` is stored opaquely for thread-exit cleanup.
-        let _ = unsafe { FlsSetValue(idx, ptr.cast::<core::ffi::c_void>()) };
+        // and `payload` encodes the monotonic `DomainExitToken` without pointer dereferencing.
+        let _ = unsafe { FlsSetValue(idx, payload) };
     }
+    TLS_DOMAIN_CTX.set(ptr);
+    TLS_DOMAIN_EXIT_GUARD.with(|guard| guard.0.set(exit_token));
+}
+
+/// Clears the calling OS thread's cached `*mut ThreadDomainContext` and thread-exit teardown hooks,
+/// returning the previously armed [`DomainExitToken`].
+///
+/// # Returns
+/// Previously armed [`DomainExitToken`] ([`DomainExitToken::UNATTACHED`] if none was attached).
+#[inline]
+fn tls_clear_domain_ctx() -> DomainExitToken {
+    TLS_DOMAIN_CTX.set(ptr::null_mut());
+    let prev = TLS_DOMAIN_EXIT_GUARD.with(|guard| guard.0.replace(DomainExitToken::UNATTACHED));
+    #[cfg(windows)]
+    {
+        let idx = win32_fls_cleanup_index();
+        // SAFETY: Resetting the calling Win32 thread's `FLS` slot to `NULL` disarms `on_win32_fls_thread_exit`.
+        let _ = unsafe { FlsSetValue(idx, DomainExitToken::UNATTACHED.to_fls_payload()) };
+    }
+    prev
 }
 
 impl Drop for ThreadDomainContext {
@@ -482,34 +555,35 @@ fn thread_domain_table() -> &'static Mutex<ThreadDomainList> {
     TABLE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-/// Removes and returns the [`ThreadDomainContext`] matching heap address `ctx_ptr`, if present.
+/// Removes and returns the [`ThreadDomainContext`] matching monotonic `domain_id`, if present.
 ///
 /// # Arguments
-/// * `ctx_ptr` - Heap-pinned `*mut ThreadDomainContext` address.
+/// * `domain_id` - Unique [`DomainId`] assigned when the thread attached.
 ///
 /// # Returns
 /// Detached [`ThreadDomainContext`] box when found.
-fn remove_thread_domain_by_ptr(
-    ctx_ptr: *mut ThreadDomainContext,
-) -> Option<Box<ThreadDomainContext>> {
+fn remove_thread_domain_by_id(domain_id: DomainId) -> Option<Box<ThreadDomainContext>> {
     let mut guard = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
         .iter()
-        .position(|boxed| ptr::eq(&raw const **boxed, ctx_ptr.cast_const()))
+        .position(|boxed| boxed.state.domain_id == domain_id.0)
         .map(|idx| guard.swap_remove(idx))
 }
 
-/// Detaches `ctx_ptr` from `thread_domain_table()`, releasing claimed major slabs and recycling its minor arena.
+/// Detaches the domain identified by `token` from `thread_domain_table()`, releasing claimed major
+/// slabs and recycling its minor arena without ABA heap-pointer ambiguity.
 ///
 /// # Arguments
-/// * `ctx_ptr` - Heap-pinned `*mut ThreadDomainContext` address.
+/// * `token` - Armed [`DomainExitToken`] (or [`DomainExitToken::UNATTACHED`]).
 ///
 /// # Returns
-/// `true` if `ctx_ptr` was still registered and detached, or `false` otherwise.
-fn detach_domain_by_ctx_ptr(ctx_ptr: *mut ThreadDomainContext) -> bool {
-    remove_thread_domain_by_ptr(ctx_ptr)
+/// `true` if `token` matched a registered domain and detached it, or `false` otherwise.
+fn detach_domain_by_token(token: DomainExitToken) -> bool {
+    token
+        .into_domain_id()
+        .and_then(remove_thread_domain_by_id)
         .map(|mut ctx| {
             with_global_inner(|inner| {
                 inner
@@ -786,9 +860,8 @@ pub(crate) fn active_thread_domain_count() -> usize {
 
 /// Detaches a spawned OS thread domain upon exit, releasing claimed major slabs and recycling its minor arena via [`Drop`].
 pub(crate) fn detach_current_thread_domain() {
-    let raw = tls_get_domain_ctx();
-    tls_set_domain_ctx(ptr::null_mut());
-    let _ = detach_domain_by_ctx_ptr(raw);
+    let token = tls_clear_domain_ctx();
+    let _ = detach_domain_by_token(token);
 }
 
 /// Inserts or updates `(name, raw_val)` in `GlobalFfiRuntime::named_values` and roots new slots in `global_roots`.
@@ -834,12 +907,12 @@ fn attach_current_thread_domain_inner(preassigned_id: Option<usize>) -> *mut Thr
     let mut guard = thread_domain_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let id = preassigned_id.unwrap_or_else(allocate_fresh_domain_id);
-    let mut boxed = init_thread_domain_context_with_id(DomainId(id));
+    let dom_id = DomainId(preassigned_id.unwrap_or_else(allocate_fresh_domain_id));
+    let mut boxed = init_thread_domain_context_with_id(dom_id);
     let ptr = &raw mut *boxed;
     guard.push(boxed);
     drop(guard);
-    tls_set_domain_ctx(ptr);
+    tls_set_domain_ctx(ptr, DomainExitToken::for_domain(dom_id));
     ptr
 }
 
@@ -2496,8 +2569,8 @@ pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
         return 0;
     }
     let _ = promote_current_domain_minor();
-    tls_set_domain_ctx(ptr::null_mut());
-    i32::from(detach_domain_by_ctx_ptr(raw))
+    let token = tls_clear_domain_ctx();
+    i32::from(detach_domain_by_token(token))
 }
 
 /// Extracts an `OcamlInt63` raw `i64` from C `value` `v` (raising `Invalid_argument` if `v` is a block).

@@ -934,13 +934,24 @@ pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payloa
 /// Caller must ensure `jmp_ctx` was populated by a still-live enclosing [`arch_try_call`] frame.
 #[cfg(all(target_arch = "aarch64", windows))]
 pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payload: u64) -> ! {
-    // SAFETY: Restores `NT_TIB` bounds via `x18`, callee-saved GPRs/FPRs, and `sp`, then jumps to `3f`.
+    // SAFETY: Restores `NT_TIB` bounds via `x18` without raising `StackLimit` on same-stack unwinds
+    // (preserving Windows guard-page commit watermarks for `__chkstk`), then restores registers and `sp`.
     unsafe {
         core::arch::asm!(
             "ldp x9,  x10, [x0, #240]",
+            "ldr x11, [x18, #0x08]",
+            "cmp x9,  x11",
+            "b.eq 2f",
             "stp x9,  x10, [x18, #0x08]",
             "ldr x9,  [x0, #256]",
             "str x9,  [x18, #0x1478]",
+            "b 3f",
+            "2:",
+            "ldr x11, [x18, #0x10]",
+            "cmp x10, x11",
+            "b.hs 3f",
+            "str x10, [x18, #0x10]",
+            "3:",
             "ldp x19, x20, [x0, #0]",
             "ldp x21, x22, [x0, #16]",
             "ldp x23, x24, [x0, #32]",
@@ -1003,15 +1014,26 @@ pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payloa
 /// Caller must ensure `jmp_ctx` was populated by a still-live enclosing [`arch_try_call`] frame.
 #[cfg(all(target_arch = "x86_64", windows))]
 pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payload: u64) -> ! {
-    // SAFETY: Restores `NT_TIB` stack bounds before `rsp`, restores `xmm6..xmm15` and `Win64` GPRs, and jumps to `3f`.
+    // SAFETY: Restores `NT_TIB` stack bounds before `rsp` without raising `TEB.NtTib.StackLimit` (`gs:[0x10]`)
+    // on same-stack unwinds after OS guard-page expansion (preventing `vcruntime!__chkstk` from probing into
+    // live caller stack frames), then restores `xmm6..xmm15` and `Win64` GPRs and jumps to `3f`.
     unsafe {
         core::arch::asm!(
             "mov rax, [rcx + 240]",
+            "cmp rax, gs:[0x08]",
+            "je 2f",
             "mov gs:[0x08], rax",
             "mov rax, [rcx + 248]",
             "mov gs:[0x10], rax",
             "mov rax, [rcx + 256]",
             "mov gs:[0x1478], rax",
+            "jmp 3f",
+            "2:",
+            "mov rax, [rcx + 248]",
+            "cmp rax, gs:[0x10]",
+            "jae 3f",
+            "mov gs:[0x10], rax",
+            "3:",
             "movaps xmm6,  [rcx + 80]",
             "movaps xmm7,  [rcx + 96]",
             "movaps xmm8,  [rcx + 112]",
@@ -1449,13 +1471,24 @@ pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
 /// Caller must ensure `to` points to an initialized [`MachineContext`] backed by a live stack.
 #[cfg(all(target_arch = "aarch64", windows))]
 pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
-    // SAFETY: Restores `NT_TIB` bounds via `x18` before switching `sp` and jumping to saved `pc`.
+    // SAFETY: Restores `NT_TIB` bounds via `x18` without raising `StackLimit` on the active stack,
+    // then switches `sp` and branches to saved `pc`.
     unsafe {
         core::arch::asm!(
             "ldp x9,  x10, [x0, #240]",
+            "ldr x11, [x18, #0x08]",
+            "cmp x9,  x11",
+            "b.eq 2f",
             "stp x9,  x10, [x18, #0x08]",
             "ldr x9,  [x0, #256]",
             "str x9,  [x18, #0x1478]",
+            "b 3f",
+            "2:",
+            "ldr x11, [x18, #0x10]",
+            "cmp x10, x11",
+            "b.hs 3f",
+            "str x10, [x18, #0x10]",
+            "3:",
             "ldp x19, x20, [x0, #0]",
             "ldp x21, x22, [x0, #16]",
             "ldp x23, x24, [x0, #32]",
@@ -1511,15 +1544,25 @@ pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
 /// Caller must ensure `to` points to an initialized 16-byte-aligned [`MachineContext`] backed by a live stack.
 #[cfg(all(target_arch = "x86_64", windows))]
 pub unsafe fn raw_jump_to_context(to: *const MachineContext) -> ! {
-    // SAFETY: Restores `NT_TIB` bounds before `rsp`, restores `Win64` SIMD/GPRs, and jumps to saved `rip`.
+    // SAFETY: Restores `NT_TIB` bounds before `rsp` without raising `TEB.NtTib.StackLimit` on the active stack,
+    // restores `Win64` SIMD/GPRs, and jumps to saved `rip`.
     unsafe {
         core::arch::asm!(
             "mov rax, [rcx + 240]",
+            "cmp rax, gs:[0x08]",
+            "je 2f",
             "mov gs:[0x08], rax",
             "mov rax, [rcx + 248]",
             "mov gs:[0x10], rax",
             "mov rax, [rcx + 256]",
             "mov gs:[0x1478], rax",
+            "jmp 3f",
+            "2:",
+            "mov rax, [rcx + 248]",
+            "cmp rax, gs:[0x10]",
+            "jae 3f",
+            "mov gs:[0x10], rax",
+            "3:",
             "movaps xmm6,  [rcx + 80]",
             "movaps xmm7,  [rcx + 96]",
             "movaps xmm8,  [rcx + 112]",

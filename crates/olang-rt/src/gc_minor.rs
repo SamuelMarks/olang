@@ -199,8 +199,8 @@ impl Win64UnwindContext {
 
 /// Pluggable register-capture, `.pdata` lookup, and single-frame virtual-unwind function table for [`Win64VirtualUnwindCursor`].
 pub struct Win64UnwindBackend {
-    /// Captures the calling thread's live `Win64` register context (`ntdll!RtlCaptureContext`).
-    pub capture_fn: unsafe fn(ctx: *mut Win64UnwindContext),
+    /// Captures the calling thread's live `Win64` register context directly in the caller's frame (`ntdll!RtlCaptureContext`).
+    pub capture_fn: unsafe extern "system" fn(ctx: *mut Win64UnwindContext),
     /// Resolves `control_pc` to its `.pdata` [`PeRuntimeFunctionX64`] entry (or `NULL` if unregistered).
     pub lookup_fn: unsafe fn(control_pc: u64, image_base: *mut u64) -> *const PeRuntimeFunctionX64,
     /// Virtually unwinds one `Win64` activation frame, updating `ctx` and `nv_ptrs`.
@@ -485,15 +485,6 @@ mod win64_ntdll {
         ) -> *mut c_void;
     }
 
-    /// Captures the calling thread's live `Win64` register context via `ntdll!RtlCaptureContext`.
-    ///
-    /// # Arguments
-    /// * `ctx` - Writable [`Win64UnwindContext`] destination.
-    unsafe fn host_capture_fn(ctx: *mut Win64UnwindContext) {
-        // SAFETY: Caller supplies a valid 16-byte-aligned `Win64UnwindContext`.
-        unsafe { RtlCaptureContext(ctx) };
-    }
-
     /// Queries `ntdll!RtlLookupFunctionEntry` without a history table.
     ///
     /// # Arguments
@@ -539,12 +530,18 @@ mod win64_ntdll {
         };
     }
 
-    /// Production `ntdll` [`Win64UnwindBackend`] on `x86_64-pc-windows-msvc`.
-    pub(super) const HOST_BACKEND: Win64UnwindBackend = Win64UnwindBackend {
-        capture_fn: host_capture_fn,
-        lookup_fn: host_lookup_fn,
-        virtual_unwind_fn: host_virtual_unwind,
-    };
+    /// Returns the production `ntdll` [`Win64UnwindBackend`] binding `RtlCaptureContext` directly
+    /// without an intermediate wrapper frame (preserving `Rsp`/`Rip` validity under `llvm-cov` debug builds).
+    ///
+    /// # Returns
+    /// Host `ntdll` [`Win64UnwindBackend`].
+    pub(super) fn host_backend() -> Win64UnwindBackend {
+        Win64UnwindBackend {
+            capture_fn: RtlCaptureContext,
+            lookup_fn: host_lookup_fn,
+            virtual_unwind_fn: host_virtual_unwind,
+        }
+    }
 }
 
 /// Windows `ARM64` `.pdata` / `.xdata` virtual unwinder backed by `RtlCaptureContext`,
@@ -1549,7 +1546,7 @@ impl FrametableRegistry {
                         Win64VirtualUnwindCursor::try_from_range_with_backend(
                             low_sp,
                             stack_top,
-                            win64_ntdll::HOST_BACKEND,
+                            win64_ntdll::host_backend(),
                         )
                     } {
                         // SAFETY: `win_cur` yields frames within pinned `[low_sp .. stack_top)`.

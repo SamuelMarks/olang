@@ -2429,15 +2429,15 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
         let status = dll_cmd
             .arg("/nologo")
             .arg("/LD")
-            .arg("/TC")
             .arg("/DCAML_DLL")
             .arg("/I")
             .arg(manifest_dir.join("include"))
             .arg(inputs_dir.join("ffi_stubs.c"))
             .arg(inputs_dir.join("ffi_unboxed.c"))
             .arg(inputs_dir.join("ffi_alloc.c"))
-            .arg(&exe_import_lib)
             .arg(fe_arg)
+            .arg("/link")
+            .arg(&exe_import_lib)
             .status()
             .map_err(|e| OlangError::RuntimeFault {
                 subsystem: "test",
@@ -2851,5 +2851,39 @@ fn foreign_thread_auto_detach_on_exit_without_unregister() -> OlangResult<()> {
     ensure(
         status == 1,
         "foreign thread registered and exited cleanly via TLS destructor",
-    )
+    )?;
+
+    for _wave in 0..4 {
+        let mut workers = Vec::with_capacity(6);
+        for idx in 0_i64..6 {
+            workers.push(std::thread::spawn(move || -> OlangResult<i32> {
+                // SAFETY: Concurrent short-lived foreign threads attach, allocate in their minor arenas,
+                // optionally promote minor heaps, and exit without explicit `caml_c_thread_unregister()`
+                // to stress ABA heap recycling between Win32 `FlsAlloc` and `.CRT$XL*` teardown.
+                unsafe {
+                    let reg = caml_c_thread_register();
+                    let blk = caml_alloc_small(2, 0);
+                    let tagged = to_c_val(RuntimeValue::from_i64_wrapping(idx));
+                    caml_modify(from_c_val(blk).as_block_ptr()?.cast::<isize>(), tagged);
+                    if idx.rem_euclid(2) == 0 {
+                        promote_current_domain_minor()?;
+                    }
+                    Ok(i32::from(
+                        reg == 1 && blk != 0 && !caml_domain_state_ptr().is_null(),
+                    ))
+                }
+            }));
+        }
+        for worker in workers {
+            let ok = worker.join().map_err(|_| OlangError::RuntimeFault {
+                subsystem: "test",
+                reason: String::from("concurrent foreign churn worker panicked"),
+            })??;
+            ensure(
+                ok == 1,
+                "concurrent foreign thread ABA exit-teardown churn succeeded",
+            )?;
+        }
+    }
+    Ok(())
 }

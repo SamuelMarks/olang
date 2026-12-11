@@ -793,8 +793,49 @@ extern "C" fn try_body_large_frame_probe(seed: usize) -> u64 {
     first.wrapping_add(last)
 }
 
+/// Recursively expands the calling OS thread stack across `depth` non-tail frames (`~1 KiB` each,
+/// avoiding `__chkstk` per frame) and unwinds non-locally to `*jmp_ctx` via [`arch_restore_context`].
+///
+/// # Arguments
+/// * `jmp_ctx` - Active [`MachineContext`] landing pad pointer.
+/// * `depth` - Remaining non-tail recursion frames before unwinding.
+#[inline(never)]
+fn grow_stack_then_unwind(jmp_ctx: *const MachineContext, depth: usize) -> ! {
+    let mut frame_touch = [0_u64; 128];
+    let tag = u64::try_from(depth).unwrap_or(0);
+    if let Some(first) = frame_touch.first_mut() {
+        // SAFETY: Volatile write forces real stack allocation and Windows guard-page fault advancement.
+        unsafe { ptr::write_volatile(first, tag) };
+    }
+    if let Some(last) = frame_touch.last_mut() {
+        // SAFETY: Volatile write touches the top of the `1 KiB` stack buffer.
+        unsafe { ptr::write_volatile(last, tag ^ 0x55AA) };
+    }
+    if depth == 0 {
+        let observed = frame_touch
+            .first()
+            .map_or(0, |p| unsafe { ptr::read_volatile(p) });
+        // SAFETY: `jmp_ctx` points to the enclosing `arch_try_call` landing pad on this thread stack.
+        unsafe { arch_restore_context(jmp_ctx, 0xCAFE_0000_u64.wrapping_add(observed)) };
+    }
+    grow_stack_then_unwind(jmp_ctx, depth.saturating_sub(1))
+}
+
+/// `extern "C"` `arch_try_call` body expanding a fresh OS thread stack by `> 256 KiB` before unwinding.
+///
+/// # Arguments
+/// * `ctx_addr` - Exposed address of the enclosing [`MachineContext`].
+///
+/// # Returns
+/// Unreachable (`-> !` via [`grow_stack_then_unwind`]).
+extern "C" fn try_body_deep_stack_grow_and_unwind(ctx_addr: usize) -> u64 {
+    let jmp_ctx = ptr::with_exposed_provenance::<MachineContext>(ctx_addr);
+    grow_stack_then_unwind(jmp_ctx, 300)
+}
+
 /// Verifies `36`-word (`288`-byte) [`MachineContext`] `Win64` and Windows `ARM64` `NT_TIB` layouts,
-/// guard-page bounds validation errors, and `> 8 KiB` stack-frame execution under `arch_try_call`.
+/// guard-page bounds validation errors, `> 8 KiB` stack-frame execution, and post-unwind `__chkstk`
+/// stack-limit preservation after deep OS guard-page expansion.
 ///
 /// # Errors
 /// Returns [`OlangError`] if any `Win64` / Windows `ARM64` layout or stack probe invariant fails.
@@ -863,5 +904,38 @@ fn win64_and_win_arm64_machine_context_layouts_and_large_frame_probe() -> OlangR
     ensure(
         out == ArchCatchOutcome::Returned(100 + (100 + 1535)),
         ">8 KiB frame probe inside arch_try_call",
+    )?;
+
+    let deep_thread = std::thread::Builder::new()
+        .stack_size(4 * 1024 * 1024)
+        .spawn(|| -> bool {
+            let mut unwind_ctx = MachineContext::zeroed();
+            let ctx_addr = (&raw const unwind_ctx).expose_provenance();
+            // SAFETY: `unwind_ctx` is stack-pinned on a fresh OS thread whose initial committed stack is
+            // expanded across `300` non-tail frames (`> 300 KiB`) before `arch_restore_context` unwinds;
+            // immediately invoking `try_body_large_frame_probe` (`12 KiB`, triggering `__chkstk` on Windows)
+            // verifies `TEB.NtTib.StackLimit` is never raised above live `RSP`.
+            let unwound = unsafe {
+                arch_try_call(
+                    &raw mut unwind_ctx,
+                    try_body_deep_stack_grow_and_unwind,
+                    ctx_addr,
+                )
+            };
+            let probe_after_unwind = core::hint::black_box(try_body_large_frame_probe)(77);
+            unwound == ArchCatchOutcome::Raised(0xCAFE_0000)
+                && probe_after_unwind == 77 + (77 + 1535)
+        })
+        .map_err(|e| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: format!("deep unwind thread spawn failed: {e}"),
+        })?;
+    let deep_ok = deep_thread.join().map_err(|_| OlangError::RuntimeFault {
+        subsystem: "test",
+        reason: String::from("deep unwind thread panicked"),
+    })?;
+    ensure(
+        deep_ok,
+        "deep OS stack growth + arch_restore_context preserves StackLimit across subsequent __chkstk",
     )
 }

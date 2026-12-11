@@ -1426,7 +1426,7 @@ static FAKE_WIN64_CAPTURE_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::
 ///
 /// # Arguments
 /// * `ctx` - Mutable [`olang_rt::gc_minor::Win64UnwindContext`] receiving simulated live registers.
-unsafe fn fake_win64_capture(ctx: *mut olang_rt::gc_minor::Win64UnwindContext) {
+unsafe extern "system" fn fake_win64_capture(ctx: *mut olang_rt::gc_minor::Win64UnwindContext) {
     // SAFETY: Caller supplies a valid writable `Win64UnwindContext`.
     let ctx_ref = unsafe { &mut *ctx };
     let [_, _, _, _, stack_slot, ..] = &mut ctx_ref.gpr;
