@@ -149,12 +149,12 @@ impl ToolDiscoveryEnv {
     ) -> OlangResult<PathBuf> {
         if let Some(override_path) = explicit {
             if fs.exists(override_path) {
-                let resolved = if override_path.is_relative() {
+                let resolved = if override_path.has_root() {
+                    override_path.to_path_buf()
+                } else {
                     std::env::current_dir()
                         .unwrap_or_default()
                         .join(override_path)
-                } else {
-                    override_path.to_path_buf()
                 };
                 return Ok(resolved);
             }

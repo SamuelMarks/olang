@@ -686,7 +686,7 @@ fn verify_single_arch_stack_relocation(arch: StackMapArch) -> OlangResult<()> {
     };
     let reg = setup_populated_registry(arch)?;
 
-    let mut stack_words = [0_u64; 32];
+    let mut stack_words = Box::new([0_u64; 32]);
     let base_addr = stack_words.as_mut_ptr().expose_provenance();
     let high_addr = base_addr.saturating_add(256);
     let (fp_slot_idx, next_pc_idx): (usize, usize) = match arch {
@@ -1085,10 +1085,10 @@ fn stackmap_foreign_fp_bridge_and_narrowing_cover_all_branches() -> OlangResult<
     let added = reg.register_llvm_stackmap_bytes(0x7000_0000, &sec, StackMapArch::Aarch64)?;
     check(added == 2, "registered 2 Aarch64 call sites")?;
 
-    // Layout a synthetic 16-word stack `[w0 .. w15]` without slice indexing:
-    let mut stack = [0_u64; 16];
+    // Layout a synthetic 16-word stack `[w0 .. w15]` on the heap (disjoint from the live OS stack):
+    let mut stack = Box::new([0_u64; 16]);
     let base = stack.as_ptr().addr();
-    let top = base.saturating_add(size_of_val(&stack));
+    let top = base.saturating_add(size_of_val(&*stack));
     let word_addr = |idx: usize| base.saturating_add(idx.saturating_mul(8));
     let set_word = |buf: &mut [u64; 16], idx: usize, val: u64| {
         if let Some(slot) = buf.get_mut(idx) {

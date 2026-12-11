@@ -1700,7 +1700,7 @@ fn archive_stdlib_objects(
         args: ar_args,
         working_dir: None,
         env: host_toolchain_env(),
-        timeout: TimeoutMillis::THIRTY_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     };
     let out = runner.run_command(&spec)?;
     if !out.exit_code.is_success() {

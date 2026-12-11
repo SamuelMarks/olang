@@ -870,7 +870,7 @@ pub fn build_c_stub_compile_spec(
         args: cc_args,
         working_dir: None,
         env: host_toolchain_env(),
-        timeout: TimeoutMillis::THIRTY_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     }
 }
 
@@ -1793,7 +1793,7 @@ pub fn try_build_direct_macho_ld_spec(
         args: ld_args,
         working_dir: None,
         env: host_toolchain_env(),
-        timeout: TimeoutMillis::THIRTY_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     })
 }
 
@@ -1851,7 +1851,7 @@ fn build_cc_fallback_link_spec(
         args: link_args,
         working_dir: None,
         env: host_toolchain_env(),
-        timeout: TimeoutMillis::THIRTY_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     }
 }
 
@@ -2047,7 +2047,7 @@ pub fn build_coff_msvc_link_spec(
         args: final_args,
         working_dir: None,
         env: host_toolchain_env(),
-        timeout: TimeoutMillis::THIRTY_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     })
 }
 

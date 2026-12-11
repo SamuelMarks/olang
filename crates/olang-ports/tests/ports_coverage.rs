@@ -221,11 +221,11 @@ fn exercise_unix_fs_permission_errors(fs: StdFs, root: &Path) -> OlangResult<()>
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
 fn portable_timestamps_windows_exec_and_rename_retries_cover_all_branches() -> OlangResult<()> {
-    let post = system_time_to_epoch_parts(UNIX_EPOCH + Duration::new(42, 123));
+    let post = system_time_to_epoch_parts(UNIX_EPOCH + Duration::new(42, 123_400));
     let pre_exact = system_time_to_epoch_parts(UNIX_EPOCH - Duration::from_secs(10));
     let pre_subsec = system_time_to_epoch_parts(UNIX_EPOCH - Duration::new(10, 250_000_000));
     check(
-        post == (42, 123) && pre_exact == (-10, 0) && pre_subsec == (-11, 750_000_000),
+        post == (42, 123_400) && pre_exact == (-10, 0) && pre_subsec == (-11, 750_000_000),
         "system_time_to_epoch_parts post/pre epoch branches",
     )?;
 
@@ -435,8 +435,10 @@ fn build_host_test_commands(
         let spec_ok = CommandSpec {
             binary: PathBuf::from("cmd.exe"),
             args: vec![
+                OsString::from("/D"),
                 OsString::from("/C"),
-                OsString::from("<nul set /p =%GREETING%"),
+                OsString::from("echo"),
+                OsString::from("%GREETING%"),
             ],
             working_dir: Some(sandbox),
             env: echo_env,
@@ -444,7 +446,12 @@ fn build_host_test_commands(
         };
         let spec_short = CommandSpec {
             binary: PathBuf::from("cmd.exe"),
-            args: vec![OsString::from("/C"), OsString::from("exit 0")],
+            args: vec![
+                OsString::from("/D"),
+                OsString::from("/C"),
+                OsString::from("exit"),
+                OsString::from("0"),
+            ],
             working_dir: None,
             env: base_env.clone(),
             timeout: TimeoutMillis::new(4000)?,

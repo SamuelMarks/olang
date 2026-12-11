@@ -2409,15 +2409,24 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
             reason: format!("current_exe failed: {e}"),
         })?;
         let exe_import_lib = cur_exe.with_extension("lib");
-        let compiler = if std::process::Command::new("cl.exe").output().is_ok() {
-            "cl.exe"
-        } else {
-            "clang-cl.exe"
-        };
+        let build_dir = std::env::temp_dir().join(format!("olang_ffi_dll_{}", std::process::id()));
+        std::fs::create_dir_all(&build_dir).map_err(|e| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: format!("create_dir_all failed: {e}"),
+        })?;
+        let use_cl = std::process::Command::new("cl.exe").output().is_ok();
+        let compiler = if use_cl { "cl.exe" } else { "clang-cl.exe" };
         let mut fe_arg = std::ffi::OsString::from("/Fe:");
         fe_arg.push(&dylib_path);
-        let status = std::process::Command::new(compiler)
-            .current_dir(std::env::temp_dir())
+        let mut dll_cmd = std::process::Command::new(compiler);
+        dll_cmd.current_dir(&build_dir);
+        if !use_cl {
+            #[cfg(target_arch = "aarch64")]
+            dll_cmd.arg("--target=aarch64-pc-windows-msvc");
+            #[cfg(target_arch = "x86_64")]
+            dll_cmd.arg("--target=x86_64-pc-windows-msvc");
+        }
+        let status = dll_cmd
             .arg("/nologo")
             .arg("/LD")
             .arg("/TC")
@@ -2434,6 +2443,7 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
                 subsystem: "test",
                 reason: format!("{compiler} /LD failed: {e}"),
             })?;
+        let _ = std::fs::remove_dir_all(&build_dir);
         ensure(status.success(), "MSVC /LD DLL build")?;
     }
 

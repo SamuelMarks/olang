@@ -124,6 +124,11 @@ jobs:
                 -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
+                -DLLVM_ENABLE_ZSTD=OFF \
+                -DLLVM_ENABLE_ZLIB=OFF \
+                -DLLVM_ENABLE_LIBXML2=OFF \
+                -DLLVM_INCLUDE_TESTS=OFF \
+                -DLLVM_INCLUDE_BENCHMARKS=OFF \
                 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
@@ -138,8 +143,13 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
             cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
           fi
-          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
-          test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          SYS_LIBS="$("${LLVM_PREFIX}/bin/llvm-config.exe" --system-libs)"
+          if [[ "${SYS_LIBS}" == *zstd* ]]; then
+            test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [[ "${SYS_LIBS}" == *xml2* ]]; then
+            test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -448,6 +458,11 @@ jobs:
                 -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
+                -DLLVM_ENABLE_ZSTD=OFF \
+                -DLLVM_ENABLE_ZLIB=OFF \
+                -DLLVM_ENABLE_LIBXML2=OFF \
+                -DLLVM_INCLUDE_TESTS=OFF \
+                -DLLVM_INCLUDE_BENCHMARKS=OFF \
                 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
@@ -462,8 +477,13 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
             cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
           fi
-          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
-          test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          SYS_LIBS="$("${LLVM_PREFIX}/bin/llvm-config.exe" --system-libs)"
+          if [[ "${SYS_LIBS}" == *zstd* ]]; then
+            test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [[ "${SYS_LIBS}" == *xml2* ]]; then
+            test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -836,6 +856,11 @@ jobs:
                 -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
+                -DLLVM_ENABLE_ZSTD=OFF \
+                -DLLVM_ENABLE_ZLIB=OFF \
+                -DLLVM_ENABLE_LIBXML2=OFF \
+                -DLLVM_INCLUDE_TESTS=OFF \
+                -DLLVM_INCLUDE_BENCHMARKS=OFF \
                 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
@@ -850,8 +875,13 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
             cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
           fi
-          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
-          test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          SYS_LIBS="$("${LLVM_PREFIX}/bin/llvm-config.exe" --system-libs)"
+          if [[ "${SYS_LIBS}" == *zstd* ]]; then
+            test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [[ "${SYS_LIBS}" == *xml2* ]]; then
+            test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -921,6 +951,7 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           ./benchmarks/run_benchmarks.ps1 --warmup 2 --runs 5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value '### Windows MSVC (`x86_64-pc-windows-msvc`) Benchmarks vs. `ocamlopt.opt.exe 5.5.x`'
           Add-Content -Path $env:GITHUB_STEP_SUMMARY -Value ""
           Get-Content -Path ./BENCHMARKS.md | Add-Content -Path $env:GITHUB_STEP_SUMMARY
@@ -1052,6 +1083,11 @@ jobs:
                 -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
+                -DLLVM_ENABLE_ZSTD=OFF \
+                -DLLVM_ENABLE_ZLIB=OFF \
+                -DLLVM_ENABLE_LIBXML2=OFF \
+                -DLLVM_INCLUDE_TESTS=OFF \
+                -DLLVM_INCLUDE_BENCHMARKS=OFF \
                 -DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreadedDLL
               cmake --build "${SRC_DIR}/build" --target install
               rm -rf "${SRC_DIR}"
@@ -1066,8 +1102,13 @@ jobs:
           if [ ! -f "${LLVM_PREFIX}/lib/xml2.lib" ] && [ -f "${LLVM_PREFIX}/lib/libxml2.lib" ]; then
             cp "${LLVM_PREFIX}/lib/libxml2.lib" "${LLVM_PREFIX}/lib/xml2.lib"
           fi
-          test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
-          test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          SYS_LIBS="$("${LLVM_PREFIX}/bin/llvm-config.exe" --system-libs)"
+          if [[ "${SYS_LIBS}" == *zstd* ]]; then
+            test -f "${LLVM_PREFIX}/lib/zstd.dll.lib"
+          fi
+          if [[ "${SYS_LIBS}" == *xml2* ]]; then
+            test -f "${LLVM_PREFIX}/lib/xml2.lib"
+          fi
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -1242,6 +1283,7 @@ jobs:
 
           # Stage 2: Final PGO-optimized release + external GHASH PDB build
           cargo clean --release -p olang-driver -p olang-fc1 -p olang-opt -p olang-test
+          CARGO_PROFILE_RELEASE_DEBUG=1 \
           CARGO_PROFILE_RELEASE_STRIP=none \
           RUSTFLAGS="-C profile-use=${PGO_PROFDATA} -C llvm-args=-pgo-warn-missing-function -C linker=lld-link.exe -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/INCREMENTAL:NO -C link-arg=/BREPRO -C link-arg=/DEBUG:GHASH -C link-arg=/PDBALTPATH:%_PDB%" \
             cargo build --workspace --bins --release --locked
@@ -1337,7 +1379,18 @@ jobs:
               cp "${pdb_exact}" "${PDB_DIR}/${bin}.pdb"
             elif [ -f "${pdb_underscored}" ]; then
               cp "${pdb_underscored}" "${PDB_DIR}/${bin}.pdb"
+            else
+              echo "Expected PDB for ${bin}.exe in target/release" >&2
+              exit 1
             fi
+          done
+
+          for pattern in "*zstd*.dll" "*xml2*.dll" "*zlib*.dll" "*iconv*.dll" "*charset*.dll"; do
+            for dll in "${MLIR_SYS_230_PREFIX}/bin/"${pattern}; do
+              if [ -f "${dll}" ]; then
+                cp "${dll}" "${STAGE_DIR}/bin/"
+              fi
+            done
           done
 
           cp target/release/olang_rt.lib "${STAGE_DIR}/lib/olang_rt.lib"
@@ -1352,10 +1405,10 @@ jobs:
           mkdir -p "${SMOKE_DIR}"
           (
             cd "${SMOKE_DIR}"
-            "${STAGE_DIR}/bin/olang.exe" --version
-            "${STAGE_DIR}/bin/olang-fc1.exe" --version
-            "${STAGE_DIR}/bin/olang-opt.exe" --dump-dialects
-            "${STAGE_DIR}/bin/olang-test.exe" --version
+            PATH="/c/Windows/System32" "${STAGE_DIR}/bin/olang.exe" --version
+            PATH="/c/Windows/System32" "${STAGE_DIR}/bin/olang-fc1.exe" --version
+            PATH="/c/Windows/System32" "${STAGE_DIR}/bin/olang-opt.exe" --dump-dialects
+            PATH="/c/Windows/System32" "${STAGE_DIR}/bin/olang-test.exe" --version
 
             cat > c_add.c << 'EOF'
           #include <caml/mlvalues.h>

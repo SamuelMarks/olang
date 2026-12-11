@@ -5,7 +5,7 @@
    RUN: %olang -nostdlib --target x86_64-pc-windows-msvc -O3 -march=x86-64-v3 -S %s -o %t.x64.asm && %FileCheck %s --check-prefix=X64-ASM --input-file=%t.x64.asm
    RUN: %olang -nostdlib --target aarch64-pc-windows-msvc -O2 -march=arm64-neon-lse -gcodeview -emit-llvm %s -o %t.arm64.ll && %FileCheck %s --check-prefix=ARM64-LL --input-file=%t.arm64.ll
    RUN: %olang -nostdlib --target aarch64-pc-windows-msvc -O2 -S %s -o %t.arm64.asm && %FileCheck %s --check-prefix=ARM64-ASM --input-file=%t.arm64.asm
-   RUN: rm -rf %t_dir && mkdir -p %t_dir && cp %s %t_dir/windows_msvc_cross_codegen.ml
+   RUN: rm -rf %t_dir && mkdir -p %t_dir && cat %s > %t_dir/windows_msvc_cross_codegen.ml
    RUN: %olang -nostdlib --target x86_64-pc-windows-msvc -O2 -g -c %t_dir/windows_msvc_cross_codegen.ml -o %t_dir/x64.obj
    RUN: %olang -nostdlib --target aarch64-pc-windows-msvc -O2 -g -c %t_dir/windows_msvc_cross_codegen.ml -o %t_dir/arm64.obj
    RUN: %olang -nostdlib --target x86_64-pc-windows-msvc -O3 -flto=thin -c %t_dir/windows_msvc_cross_codegen.ml -o %t_dir/x64.lto.obj

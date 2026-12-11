@@ -15,8 +15,8 @@ use olang_types::{
     paths::SandboxDirPath,
 };
 
-/// Essential OS environment variable names required for Windows DLL loading and temp I/O.
-pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 8] = [
+/// Essential OS and toolchain environment variable names required for Windows DLL loading, temp I/O, and relocated switches.
+pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 11] = [
     "PATH",
     "SystemRoot",
     "WINDIR",
@@ -25,6 +25,9 @@ pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 8] = [
     "PATHEXT",
     "TEMP",
     "TMP",
+    "OCAMLLIB",
+    "CAML_LD_LIBRARY_PATH",
+    "MLIR_SYS_230_PREFIX",
 ];
 
 /// Subprocess baseline environment inheritance policy when `env_clear()` is active.

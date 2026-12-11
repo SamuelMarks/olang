@@ -481,13 +481,16 @@ fn execute_audits_lit_and_checks_cover_all_branches() -> OlangResult<()> {
                 .is_err(),
         "resolve_binary misses",
     )?;
+    let host_rooted_bin = std::env::temp_dir().join("olang_explicit_bin");
+    vfs.write_bytes(&host_rooted_bin, b"")?;
     vfs.write_bytes(Path::new("/explicit/bin"), b"")?;
     vfs.write_bytes(Path::new("rel/bin"), b"")?;
     vfs.write_bytes(Path::new("/search/FileCheck"), b"")?;
     vfs.write_bytes(Path::new("/cargo/bin/olang-test"), b"")?;
     check(
-        env.resolve_binary("t", "x", Some(Path::new("/explicit/bin")), &vfs)?
-            == Path::new("/explicit/bin")
+        env.resolve_binary("t", "x", Some(&host_rooted_bin), &vfs)? == host_rooted_bin
+            && env.resolve_binary("t", "x", Some(Path::new("/explicit/bin")), &vfs)?
+                == Path::new("/explicit/bin")
             && env
                 .resolve_binary("t", "x", Some(Path::new("rel/bin")), &vfs)?
                 .ends_with("rel/bin")
@@ -1067,9 +1070,11 @@ fn exercise_corpus_positive_and_binary(
         .arg("--version")
         .output()
         .map_err(|e| OlangError::io(bin, e))?;
-    let ok_nopath = Command::new(bin)
+    let dll_only_path = std::env::var_os("MLIR_SYS_230_PREFIX")
+        .map_or_default(|prefix| PathBuf::from(prefix).join("bin"));
+    let ok_minimal_path = Command::new(bin)
         .arg("--version")
-        .env_remove("PATH")
+        .env("PATH", dll_only_path)
         .output()
         .map_err(|e| OlangError::io(bin, e))?;
     let bad_run = Command::new(bin)
@@ -1077,7 +1082,7 @@ fn exercise_corpus_positive_and_binary(
         .output()
         .map_err(|e| OlangError::io(bin, e))?;
     check(
-        ok_path.status.success() && ok_nopath.status.success() && !bad_run.status.success(),
+        ok_path.status.success() && ok_minimal_path.status.success() && !bad_run.status.success(),
         "olang-test main binary",
     )
 }
