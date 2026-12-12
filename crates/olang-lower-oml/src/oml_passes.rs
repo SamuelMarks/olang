@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use olang_mlir::builder::{
-    BuiltinScalarType, FunctionSpec, MlirAttr, MlirModuleSpec, MlirType, OmlType, OpKind, SsaVal,
+    AttrFlag, BuiltinScalarType, FunctionSpec, MlirAttr, MlirModuleSpec, MlirType, OmlType, OpKind,
+    SsaVal,
 };
 use olang_types::{BoundsCheckMode, GcLeafStatus};
 
@@ -23,26 +24,30 @@ const MAX_COALESCED_WOSIZE: i64 = 256;
 fn may_trigger_gc_or_safepoint(op: &OpKind) -> bool {
     match op {
         OpKind::FuncCall { .. } => true,
-        OpKind::Generic { op_name, .. } => matches!(
-            op_name.as_str(),
+        OpKind::Generic { op_name, attrs, .. } => match op_name.as_str() {
+            "oml.c_call_noalloc" => matches!(
+                find_attr(attrs, "wasm_may_gc"),
+                Some(MlirAttr::Flag(AttrFlag::Enabled))
+            ),
             "oml.poll_safepoint"
-                | "oml.alloc_small"
-                | "oml.alloc_shr"
-                | "oml.alloc_double_array"
-                | "oml.box_float"
-                | "oml.alloc_closure"
-                | "oml.alloc_fiber"
-                | "oml.apply_closure"
-                | "oml.direct_call"
-                | "oml.c_call_gc"
-                | "oml.caml_modify"
-                | "oml.runstack"
-                | "oml.perform_switch"
-                | "oml.resume_fiber"
-                | "oml.discontinue_fiber"
-                | "oml.reperform_unhandled"
-                | "oml.raise_value"
-        ),
+            | "oml.alloc_small"
+            | "oml.alloc_shr"
+            | "oml.alloc_double_array"
+            | "oml.box_float"
+            | "oml.alloc_closure"
+            | "oml.alloc_fiber"
+            | "oml.apply_closure"
+            | "oml.direct_call"
+            | "oml.c_call_gc"
+            | "oml.caml_modify"
+            | "oml.runstack"
+            | "oml.perform_switch"
+            | "oml.resume_fiber"
+            | "oml.discontinue_fiber"
+            | "oml.reperform_unhandled"
+            | "oml.raise_value" => true,
+            _ => false,
+        },
         OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => false,
     }
 }
@@ -904,11 +909,12 @@ pub(crate) fn collect_static_closure_result_ids(fn_spec: &FunctionSpec) -> BTree
 }
 
 /// Checks whether a single `OpKind::Generic` operation intrinsically allocates on the GC heap,
-/// switches fibers, invokes indirect closures, or enters C GC helpers (ignoring `poll_safepoint` and direct calls).
+/// switches fibers, invokes indirect closures, or enters C/Wasm GC helpers (ignoring `poll_safepoint` and direct calls).
 ///
 /// # Arguments
 /// * `op_name` - Generic operation name.
 /// * `results` - Result [`SsaVal`] slice.
+/// * `attrs` - Operation attribute slice.
 /// * `static_closures` - Static `oml.alloc_closure` result SSA IDs.
 ///
 /// # Returns
@@ -916,10 +922,15 @@ pub(crate) fn collect_static_closure_result_ids(fn_spec: &FunctionSpec) -> BTree
 fn generic_op_prevents_gc_leaf(
     op_name: &str,
     results: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
     static_closures: &BTreeSet<u32>,
 ) -> bool {
     match op_name {
         "oml.alloc_closure" => !static_closures.contains(&oml_op_at(results, 0).id),
+        "oml.c_call_noalloc" => matches!(
+            find_attr(attrs, "wasm_may_gc"),
+            Some(MlirAttr::Flag(AttrFlag::Enabled))
+        ),
         "oml.alloc_small"
         | "oml.alloc_shr"
         | "oml.alloc_double_array"
@@ -1038,12 +1049,16 @@ fn collect_bounded_leaf_loop_headers(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
                         blk.ops.iter().all(|op| match op {
                             OpKind::FuncCall { .. } => false,
                             OpKind::Generic {
-                                op_name, results, ..
+                                op_name,
+                                results,
+                                attrs,
+                                ..
                             } => {
                                 op_name != "oml.direct_call"
                                     && !generic_op_prevents_gc_leaf(
                                         op_name,
                                         results,
+                                        attrs,
                                         &static_closures,
                                     )
                             }
@@ -1173,7 +1188,10 @@ fn is_acyclic_non_tail_safepoint_candidate(
                     }
                 }
                 OpKind::Generic {
-                    op_name, results, ..
+                    op_name,
+                    results,
+                    attrs,
+                    ..
                 } => {
                     if op_name == "oml.direct_call" {
                         let res_id = oml_op_at(results, 0).id;
@@ -1184,7 +1202,8 @@ fn is_acyclic_non_tail_safepoint_candidate(
                         ) {
                             return false;
                         }
-                    } else if generic_op_prevents_gc_leaf(op_name, results, &static_closures) {
+                    } else if generic_op_prevents_gc_leaf(op_name, results, attrs, &static_closures)
+                    {
                         return false;
                     }
                 }
@@ -1222,10 +1241,13 @@ pub fn compute_gc_leaf_set(module_spec: &MlirModuleSpec) -> BTreeSet<String> {
         for blk in &f.blocks {
             for op in &blk.ops {
                 if let OpKind::Generic {
-                    op_name, results, ..
+                    op_name,
+                    results,
+                    attrs,
+                    ..
                 } = op
                     && (op_name == "oml.poll_safepoint"
-                        || generic_op_prevents_gc_leaf(op_name, results, &static_closures))
+                        || generic_op_prevents_gc_leaf(op_name, results, attrs, &static_closures))
                 {
                     initial = GcLeafStatus::MayTriggerGc;
                 }

@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::{
+    compiler::TargetTriple,
     modes::{ConcurrencyOutputPolicy, DeterministicSeed, ErrorCheckDriverMode, OracleRunMode},
     paths::{OcamlSourcePath, SandboxDirPath},
 };
 
-use crate::benchmark::BenchmarkCliArgs;
+use crate::benchmark::{BenchmarkCliArgs, BenchmarkSuiteMode};
 use crate::matrix::MatrixOutputFormat;
 
 /// Corpus management action selected under `olang-test corpus <action>`.
@@ -134,8 +135,14 @@ pub enum OlangTestCommand {
         policy: ConcurrencyOutputPolicy,
         /// Validated `.ml` test file path.
         source_path: OcamlSourcePath,
-        /// Optional path to `olang` native compiler (`--olang-bin`).
+        /// Optional path to `olang` compiler driver (`--olang-bin`).
         olang_bin: Option<PathBuf>,
+        /// Optional cross-compilation target triple (`--target <triple>` / `--target=<triple>`).
+        target_triple: Option<TargetTriple>,
+        /// Optional explicit `Wasmtime` CLI binary path (`--wasmtime-bin <path>`).
+        wasmtime_bin: Option<PathBuf>,
+        /// Optional explicit `wasi-sdk` sysroot directory (`--wasi-sysroot <dir>` / `--wasi-sysroot=<dir>`).
+        wasi_sysroot: Option<PathBuf>,
     },
     /// Manages out-of-tree permissive external test corpora under `target/corpus/`.
     Corpus(CorpusSubcommand),
@@ -149,8 +156,14 @@ pub enum OlangTestCommand {
         out_dir: SandboxDirPath,
         /// Differential oracle run mode (`calibrate` or `compare`).
         mode: OracleRunMode,
-        /// Optional path to `olang` native compiler (`--olang-bin`).
+        /// Optional path to `olang` compiler driver (`--olang-bin`).
         olang_bin: Option<PathBuf>,
+        /// Optional cross-compilation target triple (`--target <triple>` / `--target=<triple>`).
+        target_triple: Option<TargetTriple>,
+        /// Optional explicit `Wasmtime` CLI binary path (`--wasmtime-bin <path>`).
+        wasmtime_bin: Option<PathBuf>,
+        /// Optional explicit `wasi-sdk` sysroot directory (`--wasi-sysroot <dir>` / `--wasi-sysroot=<dir>`).
+        wasi_sysroot: Option<PathBuf>,
     },
     /// Computes and renders the per-suite compiler bring-up readiness matrix.
     Matrix {
@@ -442,20 +455,72 @@ fn parse_fc1_single_file(
     Ok((resolved_src, fc1_bin))
 }
 
-/// Parses `diff-oracle` flags (`--mode <calibrate|compare> [--policy ...] [--olang-bin ...] <file.ml>`).
+/// Optional `WebAssembly` target and runtime overrides shared by `diff-oracle` and `fuzz-gen`.
+#[derive(Default)]
+struct WasmOracleCliFlags {
+    /// Optional cross-compilation target triple (`--target`).
+    target_triple: Option<TargetTriple>,
+    /// Optional explicit `Wasmtime` CLI binary path (`--wasmtime-bin`).
+    wasmtime_bin: Option<PathBuf>,
+    /// Optional explicit `wasi-sdk` sysroot directory (`--wasi-sysroot`).
+    wasi_sysroot: Option<PathBuf>,
+}
+
+/// Applies `--target`, `--wasmtime-bin`, and `--wasi-sysroot` flags onto `wasm_flags`.
 ///
 /// # Arguments
-/// * `rest` - Tokens following `diff-oracle`.
+/// * `tool` - Subcommand name (`"diff-oracle"` or `"fuzz-gen"`) for error reporting.
+/// * `arg` - Current CLI argument token.
+/// * `iter` - Remaining CLI argument iterator.
+/// * `wasm_flags` - Mutable [`WasmOracleCliFlags`] accumulator.
+///
+/// # Returns
+/// `Ok(true)` if `arg` was consumed, `Ok(false)` if not a `WebAssembly` target flag.
+///
+/// # Errors
+/// Returns [`OlangError`] on missing flag values or invalid [`TargetTriple`] strings.
+fn apply_wasm_oracle_flag<'a>(
+    tool: &'static str,
+    arg: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    wasm_flags: &mut WasmOracleCliFlags,
+) -> OlangResult<bool> {
+    if arg == "--target" {
+        let raw = take_flag_value(tool, "--target", iter)?;
+        wasm_flags.target_triple = Some(TargetTriple::new(raw)?);
+    } else if let Some(raw) = arg.strip_prefix("--target=") {
+        wasm_flags.target_triple = Some(TargetTriple::new(raw)?);
+    } else if arg == "--wasmtime-bin" {
+        let raw = take_flag_value(tool, "--wasmtime-bin", iter)?;
+        wasm_flags.wasmtime_bin = Some(PathBuf::from(raw));
+    } else if let Some(raw) = arg.strip_prefix("--wasmtime-bin=") {
+        wasm_flags.wasmtime_bin = Some(PathBuf::from(raw));
+    } else if arg == "--wasi-sysroot" {
+        let raw = take_flag_value(tool, "--wasi-sysroot", iter)?;
+        wasm_flags.wasi_sysroot = Some(PathBuf::from(raw));
+    } else if let Some(raw) = arg.strip_prefix("--wasi-sysroot=") {
+        wasm_flags.wasi_sysroot = Some(PathBuf::from(raw));
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Parses `diff-oracle` (`oracle`) flags (`--mode`, `--policy`, `--olang-bin`, `--target`, `<file.ml>`).
+///
+/// # Arguments
+/// * `rest` - Tokens following `diff-oracle` or `oracle`.
 ///
 /// # Returns
 /// [`OlangTestCommand::DiffOracle`].
 ///
 /// # Errors
-/// Returns [`OlangError`] if required flags are missing or `<file.ml>` is not `.ml`.
+/// Returns [`OlangError`] if required flags are missing, target triple is invalid, or `<file.ml>` is not `.ml`.
 fn parse_diff_oracle(rest: &[String]) -> OlangResult<OlangTestCommand> {
     let mut mode = OracleRunMode::CalibrateBytecodeVsNative;
     let mut policy = ConcurrencyOutputPolicy::DeterministicExact;
     let mut olang_bin: Option<PathBuf> = None;
+    let mut wasm_flags = WasmOracleCliFlags::default();
     let mut raw_src: Option<&str> = None;
     let mut iter = rest.iter();
 
@@ -473,6 +538,8 @@ fn parse_diff_oracle(rest: &[String]) -> OlangResult<OlangTestCommand> {
                 "--olang-bin",
                 &mut iter,
             )?));
+        } else if apply_wasm_oracle_flag("diff-oracle", arg, &mut iter, &mut wasm_flags)? {
+            // WebAssembly target flag applied.
         } else if !arg.starts_with('-') && raw_src.is_none() {
             raw_src = Some(arg.as_str());
         } else {
@@ -492,6 +559,9 @@ fn parse_diff_oracle(rest: &[String]) -> OlangResult<OlangTestCommand> {
         policy,
         source_path: OcamlSourcePath::new(src_str)?,
         olang_bin,
+        target_triple: wasm_flags.target_triple,
+        wasmtime_bin: wasm_flags.wasmtime_bin,
+        wasi_sysroot: wasm_flags.wasi_sysroot,
     })
 }
 
@@ -557,7 +627,7 @@ fn parse_corpus(rest: &[String], default_root: &Path) -> OlangResult<OlangTestCo
     Ok(OlangTestCommand::Corpus(sub))
 }
 
-/// Parses `fuzz-gen` flags (`--seed <u64> --count <usize> --out-dir <dir> [--mode ...] [--olang-bin ...]`).
+/// Parses `fuzz-gen` flags (`--seed`, `--count`, `--out-dir`, `--mode`, `--olang-bin`, `--target`).
 ///
 /// # Arguments
 /// * `rest` - Tokens following `fuzz-gen`.
@@ -566,13 +636,14 @@ fn parse_corpus(rest: &[String], default_root: &Path) -> OlangResult<OlangTestCo
 /// [`OlangTestCommand::FuzzGen`].
 ///
 /// # Errors
-/// Returns [`OlangError`] if required flags are missing or numeric parsing fails.
+/// Returns [`OlangError`] if required flags are missing, target triple is invalid, or numeric parsing fails.
 fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
     let mut seed: Option<DeterministicSeed> = None;
     let mut count: Option<usize> = None;
     let mut out_dir: Option<SandboxDirPath> = None;
     let mut mode = OracleRunMode::CalibrateBytecodeVsNative;
     let mut olang_bin: Option<PathBuf> = None;
+    let mut wasm_flags = WasmOracleCliFlags::default();
     let mut iter = rest.iter();
 
     while let Some(arg) = iter.next() {
@@ -604,6 +675,8 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
                 "--olang-bin",
                 &mut iter,
             )?));
+        } else if apply_wasm_oracle_flag("fuzz-gen", arg, &mut iter, &mut wasm_flags)? {
+            // WebAssembly target flag applied.
         } else {
             return Err(OlangError::CliUsage {
                 tool: "fuzz-gen",
@@ -627,6 +700,9 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
         })?,
         mode,
         olang_bin,
+        target_triple: wasm_flags.target_triple,
+        wasmtime_bin: wasm_flags.wasmtime_bin,
+        wasi_sysroot: wasm_flags.wasi_sysroot,
     })
 }
 
@@ -776,6 +852,28 @@ fn parse_benchmark_u32(flag: &str, raw: &str) -> OlangResult<u32> {
     })
 }
 
+/// Consumes a benchmark path flag value and wraps it as `Some(PathBuf)`.
+///
+/// # Arguments
+/// * `flag` - Benchmark CLI flag name.
+/// * `iter` - Remaining CLI argument iterator.
+///
+/// # Returns
+/// `Some(PathBuf)` parsed from the next CLI token.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `iter` is exhausted.
+fn take_benchmark_opt_path<'a>(
+    flag: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+) -> OlangResult<Option<PathBuf>> {
+    Ok(Some(PathBuf::from(take_flag_value(
+        "benchmark",
+        flag,
+        iter,
+    )?)))
+}
+
 /// Parses `benchmark` CLI flags into [`OlangTestCommand::Benchmark`].
 ///
 /// # Arguments
@@ -794,9 +892,11 @@ fn parse_benchmark(rest: &[String], default_root: &Path) -> OlangResult<OlangTes
     let mut warmup_runs: u32 = 2;
     let mut measured_runs: u32 = 7;
     let mut suite_filter: Option<String> = None;
+    let mut mode = BenchmarkSuiteMode::HostNative;
     let mut olang_bin: Option<PathBuf> = None;
     let mut ocamlopt_bin: Option<PathBuf> = None;
     let mut hyperfine_bin: Option<PathBuf> = None;
+    let mut wasmtime_bin: Option<PathBuf> = None;
     let mut iter = rest.iter();
 
     while let Some(arg) = iter.next() {
@@ -808,49 +908,29 @@ fn parse_benchmark(rest: &[String], default_root: &Path) -> OlangResult<OlangTes
                 markdown_out =
                     PathBuf::from(take_flag_value("benchmark", "--markdown-out", &mut iter)?);
             }
-            "--work-dir" => {
-                work_dir_raw = Some(PathBuf::from(take_flag_value(
-                    "benchmark",
-                    "--work-dir",
-                    &mut iter,
-                )?));
-            }
+            "--work-dir" => work_dir_raw = take_benchmark_opt_path("--work-dir", &mut iter)?,
             "--warmup" => {
-                warmup_runs = parse_benchmark_u32(
-                    "--warmup",
-                    take_flag_value("benchmark", "--warmup", &mut iter)?,
-                )?;
+                let raw = take_flag_value("benchmark", "--warmup", &mut iter)?;
+                warmup_runs = parse_benchmark_u32("--warmup", raw)?;
             }
             "--runs" => {
-                measured_runs = parse_benchmark_u32(
-                    "--runs",
-                    take_flag_value("benchmark", "--runs", &mut iter)?,
-                )?;
+                let raw = take_flag_value("benchmark", "--runs", &mut iter)?;
+                measured_runs = parse_benchmark_u32("--runs", raw)?;
             }
             "--filter" => {
                 suite_filter =
                     Some(take_flag_value("benchmark", "--filter", &mut iter)?.to_owned());
             }
-            "--olang-bin" => {
-                olang_bin = Some(PathBuf::from(take_flag_value(
-                    "benchmark",
-                    "--olang-bin",
-                    &mut iter,
-                )?));
-            }
+            "--wasm" => mode = BenchmarkSuiteMode::WasmWasi,
+            "--olang-bin" => olang_bin = take_benchmark_opt_path("--olang-bin", &mut iter)?,
             "--ocamlopt-bin" => {
-                ocamlopt_bin = Some(PathBuf::from(take_flag_value(
-                    "benchmark",
-                    "--ocamlopt-bin",
-                    &mut iter,
-                )?));
+                ocamlopt_bin = take_benchmark_opt_path("--ocamlopt-bin", &mut iter)?;
             }
             "--hyperfine-bin" => {
-                hyperfine_bin = Some(PathBuf::from(take_flag_value(
-                    "benchmark",
-                    "--hyperfine-bin",
-                    &mut iter,
-                )?));
+                hyperfine_bin = take_benchmark_opt_path("--hyperfine-bin", &mut iter)?;
+            }
+            "--wasmtime-bin" => {
+                wasmtime_bin = take_benchmark_opt_path("--wasmtime-bin", &mut iter)?;
             }
             other => {
                 return Err(OlangError::CliUsage {
@@ -878,9 +958,11 @@ fn parse_benchmark(rest: &[String], default_root: &Path) -> OlangResult<OlangTes
         warmup_runs,
         measured_runs,
         suite_filter,
+        mode,
         olang_bin,
         ocamlopt_bin,
         hyperfine_bin,
+        wasmtime_bin,
     }))
 }
 
@@ -956,7 +1038,7 @@ impl OlangTestCommand {
                     fc1_bin,
                 })
             }
-            "diff-oracle" => parse_diff_oracle(rest),
+            "diff-oracle" | "oracle" => parse_diff_oracle(rest),
             "corpus" => parse_corpus(rest, default_repo_root),
             "fuzz-gen" => parse_fuzz_gen(rest),
             "benchmark" => parse_benchmark(rest, default_repo_root),

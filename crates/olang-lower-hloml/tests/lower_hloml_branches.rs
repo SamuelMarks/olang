@@ -204,6 +204,8 @@ fn check_descriptor_traits() -> OlangResult<()> {
         arity: 1,
         ret_ty: MlirType::Hloml(HlomlType::Val),
         abi_sig: None,
+        wasm_import: None,
+        wasm_unit_domain: AttrFlag::Disabled,
     };
     let ssa = SsaVal {
         id: 0,

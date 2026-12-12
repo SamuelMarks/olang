@@ -1,9 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Architecture-specific (`aarch64` POSIX/Windows & `x86_64` `SysV`/`Win64`) machine-context trampolines.
+//! Architecture-specific (`aarch64`, `x86_64`, and WebAssembly) machine-context and fiber trampolines.
 //!
 //! Provides [`MachineContext`](crate::arch::MachineContext), portable stack-frame initializer calculators for POSIX and
-//! Windows `aarch64` and `x86_64` ABIs (including `NT_TIB` / `TEB` stack bounds), non-local C exception
-//! catch/unwind (`arch_try_call` / `arch_restore_context`), and [`HostFiberArchPort`](crate::arch::HostFiberArchPort).
+//! Windows `aarch64` and `x86_64` ABIs (including `NT_TIB` / `TEB` stack bounds), non-local C/Wasm exception
+//! catch/unwind (`arch_try_call` / `arch_restore_context`), WebAssembly [`wasm_fiber`](crate::arch::wasm_fiber) schedulers, and
+//! [`HostFiberArchPort`](crate::arch::HostFiberArchPort).
+
+/// WebAssembly Asyncify and `WasmFX` algebraic effect fiber schedulers.
+pub mod wasm_fiber;
 
 use std::collections::BTreeMap;
 use std::sync::{Mutex, OnceLock};
@@ -1070,6 +1074,7 @@ pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payloa
 ///
 /// # Returns
 /// 64-bit virtual address.
+#[cfg(not(target_family = "wasm"))]
 fn naked_fn_addr(func: unsafe extern "C" fn() -> !) -> u64 {
     // SAFETY: On 64-bit `aarch64` and `x86_64`, thin `extern "C" fn` pointers have identical 8-byte size and alignment as `u64`.
     unsafe { core::ptr::from_ref(&func).cast::<u64>().read() }
@@ -1082,6 +1087,7 @@ fn naked_fn_addr(func: unsafe extern "C" fn() -> !) -> u64 {
 ///
 /// # Returns
 /// 64-bit virtual address.
+#[cfg(not(target_family = "wasm"))]
 fn fiber_entry_fn_addr(func: FiberEntryFn) -> u64 {
     // SAFETY: On 64-bit `aarch64` and `x86_64`, thin `extern "C" fn` pointers have identical 8-byte size and alignment as `u64`.
     unsafe { core::ptr::from_ref(&func).cast::<u64>().read() }
@@ -1100,6 +1106,7 @@ fn fiber_entry_fn_addr(func: FiberEntryFn) -> u64 {
 ///
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] if `stack_base` or `stack_byte_len` is invalid.
+#[cfg(not(target_family = "wasm"))]
 pub fn init_host_machine_context(
     stack_base: *mut u8,
     stack_byte_len: usize,
@@ -1202,6 +1209,7 @@ static PAUSED_CONTEXTS_BY_SP: OnceLock<Mutex<BTreeMap<usize, MachineContext>>> =
 ///
 /// # Returns
 /// Saved stack pointer (`0` if uninitialized).
+#[cfg(not(target_family = "wasm"))]
 fn extract_machine_context_sp(mc: &MachineContext) -> usize {
     #[cfg(target_arch = "aarch64")]
     let raw_sp = mc.words.get(20).copied().unwrap_or(0);
@@ -1258,7 +1266,446 @@ pub fn lookup_paused_context_by_sp(sp: usize) -> Option<MachineContext> {
     map.get(&sp).copied()
 }
 
+/// Active WebAssembly non-local OCaml exception transport mechanism.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WasmEhMode {
+    /// Portable MVP fallback unwinding via an [`wasm_fiber::AsyncifyVtable`] or trap context slot.
+    #[default]
+    AsyncifyUnwind,
+    /// Zero-cost native WebAssembly Exception Handling (`try_table` / `throw $__olang_caml_exn`).
+    NativeWasmTag,
+}
+
+/// Body callback signature passed to [`arch_try_call`] and [`WasmTryCallHook`].
+pub type WasmTryBodyFn = extern "C" fn(usize) -> u64;
+
+/// Registered native Wasm EH `try_table (catch $__olang_caml_exn ...)` trampoline hook.
+///
+/// Invokes `body(arg)`, writes the returned or caught `u64` word into `*out_payload`, and returns
+/// `0` on normal return or non-zero (`1`) when `$__olang_caml_exn` was caught.
+pub type WasmTryCallHook = unsafe extern "C" fn(
+    jmp_ctx: *mut MachineContext,
+    body: WasmTryBodyFn,
+    arg: usize,
+    out_payload: *mut u64,
+) -> i32;
+
+/// Registered native Wasm EH `throw $__olang_caml_exn` trampoline hook.
+pub type WasmThrowHook = unsafe extern "C" fn(jmp_ctx: *const MachineContext, raised_payload: u64);
+
+/// Registered `WebAssembly` hook reading the current linear shadow-stack pointer (`__stack_pointer`).
+pub type WasmGetSpHook = unsafe extern "C" fn() -> usize;
+
+/// Registered `WebAssembly` hook updating the linear shadow-stack pointer (`__stack_pointer`).
+pub type WasmSetSpHook = unsafe extern "C" fn(new_sp: usize);
+
+/// Process-wide `WebAssembly` exception handling and shadow-stack pointer hooks.
+#[derive(Clone, Copy, Debug, Default)]
+struct WasmEhHooks {
+    /// Optional native Wasm EH `try_table` trampoline registered by startup.
+    try_hook: Option<WasmTryCallHook>,
+    /// Optional native Wasm EH `throw` trampoline registered by startup.
+    throw_hook: Option<WasmThrowHook>,
+    /// Optional [`wasm_fiber::AsyncifyVtable`] used by [`WasmEhMode::AsyncifyUnwind`].
+    asyncify_vtable: Option<wasm_fiber::AsyncifyVtable>,
+    /// Optional hook reading `global.get __stack_pointer`.
+    get_sp_hook: Option<WasmGetSpHook>,
+    /// Optional hook writing `global.set __stack_pointer`.
+    set_sp_hook: Option<WasmSetSpHook>,
+}
+
+/// Returns the process-wide [`WasmEhHooks`] registry mutex.
+///
+/// # Returns
+/// Static mutex-guarded [`WasmEhHooks`].
+fn wasm_eh_hooks_cell() -> &'static Mutex<WasmEhHooks> {
+    static HOOKS: OnceLock<Mutex<WasmEhHooks>> = OnceLock::new();
+    HOOKS.get_or_init(|| Mutex::new(WasmEhHooks::default()))
+}
+
+/// Reads a snapshot of the active [`WasmEhHooks`].
+///
+/// # Returns
+/// Copy of [`WasmEhHooks`].
+fn wasm_eh_hooks_snapshot() -> WasmEhHooks {
+    *wasm_eh_hooks_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Registers or clears the native WebAssembly Exception Handling `try_table` trampoline hook.
+///
+/// # Arguments
+/// * `try_hook` - `Some(hook)` generated by `olang-codegen` Wasm startup, or `None` for Asyncify fallback.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_register_wasm_eh_trampoline(try_hook: Option<WasmTryCallHook>) {
+    let mut guard = wasm_eh_hooks_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.try_hook = try_hook;
+}
+
+/// Registers or clears the native WebAssembly Exception Handling `throw` trampoline hook.
+///
+/// # Arguments
+/// * `throw_hook` - `Some(hook)` executing `throw $__olang_caml_exn`, or `None`.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_register_wasm_eh_throw_trampoline(throw_hook: Option<WasmThrowHook>) {
+    let mut guard = wasm_eh_hooks_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.throw_hook = throw_hook;
+}
+
+/// Registers or clears the [`wasm_fiber::AsyncifyVtable`] used by [`WasmEhMode::AsyncifyUnwind`].
+///
+/// # Arguments
+/// * `vtable` - `Some(vtable)` enabling Asyncify exception unwinds, or `None`.
+pub fn olang_rt_register_wasm_eh_asyncify_vtable(vtable: Option<wasm_fiber::AsyncifyVtable>) {
+    let mut guard = wasm_eh_hooks_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.asyncify_vtable = vtable;
+}
+
+/// Registers or clears the `WebAssembly` linear shadow-stack pointer (`__stack_pointer`) hooks.
+///
+/// # Arguments
+/// * `get_sp` - Optional hook reading `__stack_pointer`.
+/// * `set_sp` - Optional hook updating `__stack_pointer`.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_register_wasm_sp_hooks(
+    get_sp: Option<WasmGetSpHook>,
+    set_sp: Option<WasmSetSpHook>,
+) {
+    let mut guard = wasm_eh_hooks_cell()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.get_sp_hook = get_sp;
+    guard.set_sp_hook = set_sp;
+}
+
+/// Reads the `WebAssembly` linear shadow-stack pointer via the registered hook (`0` if absent).
+///
+/// # Returns
+/// Current linear shadow-stack address, or `0` when no hook is registered.
+#[must_use]
+pub fn wasm_get_shadow_sp() -> usize {
+    // SAFETY: Registered `__olang_wasm_get_sp` reads `global.get __stack_pointer` without side effects.
+    wasm_eh_hooks_snapshot()
+        .get_sp_hook
+        .map_or(0, |hook| unsafe { hook() })
+}
+
+/// Updates the `WebAssembly` linear shadow-stack pointer via the registered hook when non-zero.
+///
+/// # Arguments
+/// * `new_sp` - Target linear shadow-stack address (`0` leaves `__stack_pointer` unchanged).
+///
+/// # Safety
+/// Caller must ensure non-zero `new_sp` points to a valid writable linear shadow-stack region.
+pub unsafe fn wasm_set_shadow_sp(new_sp: usize) {
+    if new_sp != 0
+        && let Some(hook) = wasm_eh_hooks_snapshot().set_sp_hook
+    {
+        // SAFETY: Caller guarantees non-zero `new_sp` is a valid linear shadow-stack pointer.
+        unsafe { hook(new_sp) };
+    }
+}
+
+/// Queries the currently active [`WasmEhMode`].
+///
+/// # Returns
+/// [`WasmEhMode::NativeWasmTag`] when a `try_table` trampoline is registered, else [`WasmEhMode::AsyncifyUnwind`].
+#[must_use]
+pub fn active_wasm_eh_mode() -> WasmEhMode {
+    if wasm_eh_hooks_snapshot().try_hook.is_some() {
+        WasmEhMode::NativeWasmTag
+    } else {
+        WasmEhMode::AsyncifyUnwind
+    }
+}
+
+/// Queries the currently registered [`wasm_fiber::AsyncifyVtable`] for exception unwinding.
+///
+/// # Returns
+/// `Option<wasm_fiber::AsyncifyVtable>`.
+#[must_use]
+pub fn active_wasm_eh_asyncify_vtable() -> Option<wasm_fiber::AsyncifyVtable> {
+    wasm_eh_hooks_snapshot().asyncify_vtable
+}
+
+/// Executes `body(arg)` under either the registered native Wasm EH `try_table` hook or the
+/// portable pure-Rust / Asyncify unwind state machine.
+///
+/// # Arguments
+/// * `jmp_ctx` - Optional writable [`MachineContext`] storing unwind status, payload, and Asyncify header pointer.
+/// * `body` - `extern "C"` function invoked with `arg`.
+/// * `arg` - Opaque word passed to `body`.
+/// * `asyncify` - Optional [`wasm_fiber::AsyncifyVtable`] for [`WasmEhMode::AsyncifyUnwind`].
+///
+/// # Returns
+/// [`ArchCatchOutcome::Returned`] on normal completion or [`ArchCatchOutcome::Raised`] on unwind.
+///
+/// # Safety
+/// If `jmp_ctx` is non-null, it must remain valid and writable until `body` returns or unwinds.
+pub unsafe fn wasm_eh_try_call(
+    jmp_ctx: *mut MachineContext,
+    body: WasmTryBodyFn,
+    arg: usize,
+    asyncify: Option<wasm_fiber::AsyncifyVtable>,
+) -> ArchCatchOutcome {
+    let hooks = wasm_eh_hooks_snapshot();
+    if let Some(hook) = hooks.try_hook {
+        let mut payload: u64 = 0;
+        // SAFETY: Caller guarantees `jmp_ctx` validity across `body`; `payload` is stack-pinned here.
+        let status = unsafe { hook(jmp_ctx, body, arg, &raw mut payload) };
+        return if status == 0 {
+            ArchCatchOutcome::Returned(payload)
+        } else {
+            ArchCatchOutcome::Raised(payload)
+        };
+    }
+    if jmp_ctx.is_null() {
+        return ArchCatchOutcome::Returned(body(arg));
+    }
+    let mut scratch = Box::new([0_u64; 512]);
+    let base_addr = scratch.as_mut_ptr().expose_provenance();
+    let hdr_reserved = size_of::<wasm_fiber::AsyncifyHeader>().max(16);
+    // SAFETY: `scratch` is a 4096-byte heap allocation; `jmp_ctx` was verified non-null above.
+    unsafe {
+        core::ptr::with_exposed_provenance_mut::<wasm_fiber::AsyncifyHeader>(base_addr).write(
+            wasm_fiber::AsyncifyHeader {
+                stack_ptr: base_addr.saturating_add(hdr_reserved),
+                stack_end: base_addr.saturating_add(4096),
+            },
+        );
+        let [w0, w1, w2, ..] = &mut (*jmp_ctx).words;
+        *w0 = 0;
+        *w1 = 0;
+        *w2 = u64::try_from(base_addr).unwrap_or(0);
+    }
+    let ret = body(arg);
+    if let Some(vt) = asyncify {
+        // SAFETY: Querying and stopping an active Asyncify exception unwind at the catch frame.
+        if wasm_fiber::AsyncifyState::from_raw(unsafe { (vt.get_state)() })
+            == wasm_fiber::AsyncifyState::Unwinding
+        {
+            unsafe { (vt.stop_unwind)() };
+        }
+    }
+    // SAFETY: `jmp_ctx` remains live for the duration of `wasm_eh_try_call`.
+    let (status, raised_word) = unsafe {
+        let [w0, w1, ..] = &(*jmp_ctx).words;
+        (*w0, *w1)
+    };
+    drop(scratch);
+    if status == 0 {
+        ArchCatchOutcome::Returned(ret)
+    } else {
+        ArchCatchOutcome::Raised(raised_word)
+    }
+}
+
+/// Initiates a WebAssembly exception unwind toward `jmp_ctx` carrying `raised_payload`.
+///
+/// # Arguments
+/// * `jmp_ctx` - Optional enclosing [`MachineContext`] initialized by [`wasm_eh_try_call`].
+/// * `raised_payload` - 64-bit raised OCaml exception packet word.
+/// * `asyncify` - Optional [`wasm_fiber::AsyncifyVtable`] for [`WasmEhMode::AsyncifyUnwind`].
+///
+/// # Safety
+/// If `jmp_ctx` is non-null, it must point to a live [`MachineContext`] owned by an enclosing catch frame.
+pub unsafe fn wasm_eh_begin_unwind(
+    jmp_ctx: *const MachineContext,
+    raised_payload: u64,
+    asyncify: Option<wasm_fiber::AsyncifyVtable>,
+) {
+    let hdr_addr_u64 = if jmp_ctx.is_null() {
+        0
+    } else {
+        let mut_ctx = jmp_ctx.cast_mut();
+        // SAFETY: Caller guarantees non-null `jmp_ctx` references the active trap `MachineContext`.
+        unsafe {
+            let [w0, w1, w2, ..] = &mut (*mut_ctx).words;
+            *w0 = 1;
+            *w1 = raised_payload;
+            *w2
+        }
+    };
+    let hooks = wasm_eh_hooks_snapshot();
+    if let Some(throw_fn) = hooks.throw_hook {
+        // SAFETY: Invoking registered native Wasm EH `throw $__olang_caml_exn` hook.
+        unsafe { throw_fn(jmp_ctx, raised_payload) };
+        return;
+    }
+    if let Some(vt) = asyncify
+        && hdr_addr_u64 != 0
+    {
+        let hdr_usize = usize::try_from(hdr_addr_u64).unwrap_or(0);
+        let hdr_ptr =
+            core::ptr::with_exposed_provenance_mut::<wasm_fiber::AsyncifyHeader>(hdr_usize);
+        // SAFETY: `hdr_ptr` points to the active `wasm_eh_try_call` scratch `AsyncifyHeader`.
+        unsafe { (vt.start_unwind)(hdr_ptr) };
+    }
+}
+
+/// Emits a WebAssembly `unreachable` trap instruction (`-> !`).
+#[cfg(target_family = "wasm")]
+fn wasm_unreachable_trap() -> ! {
+    #[cfg(target_arch = "wasm32")]
+    {
+        core::arch::wasm32::unreachable()
+    }
+    #[cfg(target_arch = "wasm64")]
+    {
+        core::arch::wasm64::unreachable()
+    }
+}
+
+/// Executes `body(arg)` on WebAssembly using native Wasm EH (`try_table`) or Asyncify unwind fallback.
+///
+/// # Arguments
+/// * `jmp_ctx` - Non-null writable [`MachineContext`] storing the active catch state.
+/// * `body` - `extern "C"` function invoked with `arg`.
+/// * `arg` - Opaque word passed to `body`.
+///
+/// # Returns
+/// [`ArchCatchOutcome::Returned`] or [`ArchCatchOutcome::Raised`].
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` remains valid and pinned until `body` returns or unwinds.
+#[cfg(target_family = "wasm")]
+pub unsafe fn arch_try_call(
+    jmp_ctx: *mut MachineContext,
+    body: extern "C" fn(usize) -> u64,
+    arg: usize,
+) -> ArchCatchOutcome {
+    // SAFETY: Caller guarantees `jmp_ctx` remains valid across `body`.
+    unsafe { wasm_eh_try_call(jmp_ctx, body, arg, active_wasm_eh_asyncify_vtable()) }
+}
+
+/// Unwinds non-locally on WebAssembly via native Wasm EH (`throw`) or Asyncify unwind (`-> !`).
+///
+/// # Arguments
+/// * `jmp_ctx` - Active [`MachineContext`] initialized by an enclosing [`arch_try_call`].
+/// * `raised_payload` - 64-bit exception `value` word delivered as [`ArchCatchOutcome::Raised`].
+///
+/// # Safety
+/// Caller must ensure `jmp_ctx` was populated by a still-live enclosing [`arch_try_call`] frame.
+#[cfg(target_family = "wasm")]
+pub unsafe fn arch_restore_context(jmp_ctx: *const MachineContext, raised_payload: u64) -> ! {
+    // SAFETY: Caller guarantees `jmp_ctx` belongs to a live enclosing `arch_try_call` frame.
+    unsafe { wasm_eh_begin_unwind(jmp_ctx, raised_payload, active_wasm_eh_asyncify_vtable()) };
+    wasm_unreachable_trap()
+}
+
+/// Production WebAssembly [`FiberArchPort`] delegating to [`wasm_fiber::AsyncifyFiberScheduler`].
+#[cfg(target_family = "wasm")]
+#[derive(Debug, Default)]
+pub struct HostFiberArchPort {
+    /// Underlying Binaryen Asyncify fiber scheduler (lazily binding `"asyncify"` imports).
+    inner: wasm_fiber::AsyncifyFiberScheduler,
+}
+
+#[cfg(target_family = "wasm")]
+impl HostFiberArchPort {
+    /// Creates a new WebAssembly [`HostFiberArchPort`].
+    ///
+    /// # Returns
+    /// Fresh [`HostFiberArchPort`] with lazy `"asyncify"` import binding.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reads the saved linear shadow-stack pointer for `ctx`, if registered and non-zero.
+    ///
+    /// # Arguments
+    /// * `ctx` - [`StackContextId`] registered in `self`.
+    ///
+    /// # Returns
+    /// `Some(saved_sp_addr)` when `ctx` has a non-zero saved shadow stack pointer, else `None`.
+    #[must_use]
+    pub fn saved_sp(&self, ctx: StackContextId) -> Option<usize> {
+        self.inner.saved_sp(ctx)
+    }
+
+    /// Initiates a one-way Asyncify unwind returning control to `to` (`-> !`).
+    ///
+    /// # Arguments
+    /// * `to` - Valid parent [`StackContextId`] registered in `self`.
+    ///
+    /// # Safety
+    /// Caller must ensure `to` is a valid live context in `self`.
+    pub unsafe fn jump_to_context_noreturn(&self, to: StackContextId) -> ! {
+        let _ = self.inner.prepare_return_to_context(to);
+        wasm_unreachable_trap()
+    }
+
+    /// Schedules `parent` as the next context after a child `WebAssembly` fiber finishes normally.
+    ///
+    /// # Arguments
+    /// * `parent` - Target parent [`StackContextId`] to rewind at the top-level driver loop.
+    pub fn wasm_schedule_completed_parent(&self, parent: StackContextId) {
+        self.inner.wasm_schedule_completed_parent(parent);
+    }
+
+    /// Checks whether an `Asyncify` vtable is installed on this port.
+    ///
+    /// # Returns
+    /// `true` when `Asyncify` unwinding/rewinding is active on `WebAssembly`.
+    #[must_use]
+    pub fn wasm_has_vtable(&self) -> bool {
+        self.inner.wasm_has_vtable()
+    }
+
+    /// Updates saved `__stack_pointer` after unwind and selects the next fiber quantum to drive.
+    ///
+    /// # Arguments
+    /// * `active_ctx` - Mutable [`StackContextId`] tracking the currently running context.
+    /// * `unwound_sp` - Optional saved `__stack_pointer` captured upon stopping an `Asyncify` unwind.
+    ///
+    /// # Returns
+    /// `Some((target_sp, rewind_hdr, step))` when a pending fiber switch is queued, or `None`.
+    pub fn wasm_prepare_next_step(
+        &self,
+        active_ctx: &mut StackContextId,
+        unwound_sp: Option<usize>,
+    ) -> Option<(usize, Option<usize>, wasm_fiber::WasmDirectTrampolineStep)> {
+        self.inner.wasm_prepare_next_step(active_ctx, unwound_sp)
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl FiberArchPort for HostFiberArchPort {
+    fn create_root_context(&self) -> OlangResult<StackContextId> {
+        self.inner.create_root_context()
+    }
+
+    fn init_stack_context(
+        &self,
+        stack_base: *mut u8,
+        stack_byte_len: usize,
+        entry: FiberEntryFn,
+        arg: usize,
+    ) -> OlangResult<StackContextId> {
+        self.inner
+            .init_stack_context(stack_base, stack_byte_len, entry, arg)
+    }
+
+    unsafe fn switch_stacks(&self, from: StackContextId, to: StackContextId) -> OlangResult<()> {
+        // SAFETY: Forwarding stack switch request to `AsyncifyFiberScheduler`.
+        unsafe { self.inner.switch_stacks(from, to) }
+    }
+
+    fn destroy_context(&self, ctx: StackContextId) -> OlangResult<()> {
+        self.inner.destroy_context(ctx)
+    }
+}
+
 /// Synchronized table of heap-pinned [`MachineContext`] instances inside [`HostFiberArchPort`].
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Default)]
 struct HostFiberArchState {
     /// Monotonic context identifier generator.
@@ -1268,12 +1715,14 @@ struct HostFiberArchState {
 }
 
 /// Production [`FiberArchPort`] executing real `aarch64` / `x86_64` callee-saved register & stack switches.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug, Default)]
 pub struct HostFiberArchPort {
     /// Synchronized pinned context table.
     state: Mutex<HostFiberArchState>,
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl HostFiberArchPort {
     /// Creates a new [`HostFiberArchPort`].
     ///
@@ -1285,6 +1734,7 @@ impl HostFiberArchPort {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl FiberArchPort for HostFiberArchPort {
     fn create_root_context(&self) -> OlangResult<StackContextId> {
         #[cfg(not(windows))]
@@ -1383,6 +1833,7 @@ impl FiberArchPort for HostFiberArchPort {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 impl HostFiberArchPort {
     /// Reads the saved stack pointer (`sp` on `aarch64`, `rsp` on `x86_64`) for `ctx`, if registered.
     ///

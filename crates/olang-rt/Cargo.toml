@@ -12,9 +12,11 @@ description = "Clean-room OCaml 5.5.2 multicore domains, generational/major GC, 
 crate-type = ["rlib", "staticlib"]
 
 [dependencies]
-libc.workspace = true
 olang-error.workspace = true
 olang-types.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 
 [lints]
 workspace = true

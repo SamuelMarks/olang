@@ -4,42 +4,47 @@
 //! Implements `CamlBaArray`, `CamlBaProxy`, `BIGARRAY_CUSTOM_OPS`, `caml_ba_byte_size`,
 //! `caml_ba_alloc`, and `caml_ba_alloc_dims_slice`.
 
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr;
 
 use olang_error::{OlangError, OlangResult};
 
 use crate::compare::CustomOperations;
+use crate::domain::AbiPtr64;
 use crate::value::RuntimeValue;
 
-use super::{alloc_custom_internal, or_raise_invalid_arg};
+use super::{CamlSize, CamlValue, alloc_custom_internal, or_raise_invalid_arg};
 
 /// Maximum dimensions supported by `<caml/bigarray.h>` (`16`).
 pub const CAML_BA_MAX_NUM_DIMS: usize = 16;
 
+/// SIMD128 byte alignment (`16` bytes) guaranteed for all runtime-managed `Bigarray` backing buffers.
+pub const CAML_BA_SIMD_ALIGN: usize = 16;
+
 /// Bitmask isolating `caml_ba_kind` (`0xFF`).
-pub const CAML_BA_KIND_MASK: isize = 0xFF;
+pub const CAML_BA_KIND_MASK: CamlValue = 0xFF;
 /// Bitmask isolating `caml_ba_layout` (`0x100`).
-pub const CAML_BA_LAYOUT_MASK: isize = 0x100;
+pub const CAML_BA_LAYOUT_MASK: CamlValue = 0x100;
 /// Bitmask isolating `caml_ba_managed` (`0x600`).
-pub const CAML_BA_MANAGED_MASK: isize = 0x600;
+pub const CAML_BA_MANAGED_MASK: CamlValue = 0x600;
 /// Externally owned C buffer flag (`0x000`).
-pub const CAML_BA_EXTERNAL: isize = 0x000;
+pub const CAML_BA_EXTERNAL: CamlValue = 0x000;
 /// Runtime-managed heap buffer flag (`0x200`).
-pub const CAML_BA_MANAGED: isize = 0x200;
+pub const CAML_BA_MANAGED: CamlValue = 0x200;
 /// `mmap`-backed buffer flag (`0x400`).
-pub const CAML_BA_MAPPED_FILE: isize = 0x400;
+pub const CAML_BA_MAPPED_FILE: CamlValue = 0x400;
 
 /// Reference-counted sharing proxy matching `struct caml_ba_proxy` in `<caml/bigarray.h>`.
 #[repr(C)]
 #[derive(Debug)]
 pub struct CamlBaProxy {
     /// Reference count across aliasing views.
-    pub refcount: isize,
+    pub refcount: CamlValue,
     /// Backing allocation pointer.
     pub data: *mut c_void,
     /// Backing allocation byte size.
-    pub size: usize,
+    pub size: CamlSize,
 }
 
 /// Inline `Custom_tag` payload matching `struct caml_ba_array` in `<caml/bigarray.h>`.
@@ -49,13 +54,84 @@ pub struct CamlBaArray {
     /// Element 0 data pointer (`NULL` when total element count is `0` and unmanaged).
     pub data: *mut c_void,
     /// Number of dimensions (`0..=CAML_BA_MAX_NUM_DIMS`).
-    pub num_dims: isize,
+    pub num_dims: CamlValue,
     /// Bitwise OR of kind, layout, and ownership flags.
-    pub flags: isize,
+    pub flags: CamlValue,
     /// Optional sharing proxy pointer (`NULL` when unshared).
     pub proxy: *mut CamlBaProxy,
     /// Extent of each dimension (`dim[0..num_dims]`).
-    pub dim: [isize; CAML_BA_MAX_NUM_DIMS],
+    pub dim: [CamlValue; CAML_BA_MAX_NUM_DIMS],
+}
+
+/// Internal custom-block payload storing [`CamlBaArray`] at offset `0` (`Data_custom_val(v)`)
+/// followed by the exact `std::alloc::Layout` byte capacity for zero-`libc` deallocation.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct CamlBaManagedPayload {
+    /// Public `<caml/bigarray.h>` descriptor at offset `0` of `Data_custom_val(v)`.
+    array: CamlBaArray,
+    /// Exact byte capacity allocated via [`alloc_bigarray_buffer`].
+    managed_alloc_bytes: usize,
+}
+
+/// Constructs the 16-byte-aligned (`SIMD128`-ready) [`Layout`] for a `Bigarray` buffer of `byte_len` bytes.
+///
+/// # Arguments
+/// * `byte_len` - Logical payload byte length (`0`-byte arrays allocate `1` aligned byte).
+///
+/// # Returns
+/// Validated 16-byte-aligned [`Layout`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `byte_len` overflows [`Layout::from_size_align`].
+pub fn bigarray_simd_layout(byte_len: usize) -> OlangResult<Layout> {
+    Layout::from_size_align(byte_len.max(1), CAML_BA_SIMD_ALIGN).map_err(|_| {
+        OlangError::RuntimeFault {
+            subsystem: "bigarray",
+            reason: format!("Bigarray layout overflow for {byte_len} bytes (OSEC-2026-22)"),
+        }
+    })
+}
+
+/// Allocates a zero-initialized 16-byte-aligned (`SIMD128`-ready) `CAML_BA_MANAGED` buffer without `libc`.
+///
+/// # Arguments
+/// * `byte_len` - Logical payload byte length (`0`-byte arrays allocate `1` aligned byte).
+///
+/// # Returns
+/// Pair `(buffer_ptr, allocated_byte_capacity)`.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if [`bigarray_simd_layout`] overflows or global allocation returns null.
+pub fn alloc_bigarray_buffer(byte_len: usize) -> OlangResult<(*mut c_void, usize)> {
+    let layout = bigarray_simd_layout(byte_len)?;
+    // SAFETY: `layout.size() >= 1` and `layout.align() == 16`.
+    let raw = unsafe { alloc_zeroed(layout) };
+    if raw.is_null() {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "bigarray",
+            reason: format!("alloc_zeroed failed for {byte_len}-byte Bigarray"),
+        });
+    }
+    Ok((raw.cast::<c_void>(), layout.size()))
+}
+
+/// Releases a 16-byte-aligned `CAML_BA_MANAGED` buffer previously allocated by [`alloc_bigarray_buffer`].
+///
+/// # Arguments
+/// * `ptr` - Backing buffer pointer (`NULL` is a safe no-op).
+/// * `alloc_bytes` - Byte capacity originally passed to [`alloc_bigarray_buffer`].
+///
+/// # Safety
+/// When `ptr` is non-null and `bigarray_simd_layout(alloc_bytes)` is `Ok`, `ptr` must have been
+/// allocated via [`alloc_bigarray_buffer`] with the matching byte capacity and not yet freed.
+pub unsafe fn free_bigarray_buffer(ptr: *mut c_void, alloc_bytes: usize) {
+    if !ptr.is_null()
+        && let Ok(layout) = bigarray_simd_layout(alloc_bytes)
+    {
+        // SAFETY: Caller guarantees `ptr` was allocated with `layout` by `alloc_bigarray_buffer`.
+        unsafe { dealloc(ptr.cast::<u8>(), layout) };
+    }
 }
 
 /// Returns the element byte width for `kind` (`flags & 0xFF`).
@@ -68,7 +144,7 @@ pub struct CamlBaArray {
 ///
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] on unknown `caml_ba_kind` codes (`OSEC-2026-22`).
-pub fn element_byte_width(kind: isize) -> OlangResult<usize> {
+pub fn element_byte_width(kind: CamlValue) -> OlangResult<usize> {
     match kind {
         0x02 | 0x03 | 0x0C => Ok(1),
         0x04 | 0x05 | 0x0D => Ok(2),
@@ -95,7 +171,7 @@ pub fn element_byte_width(kind: isize) -> OlangResult<usize> {
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] on invalid `num_dims`, negative dimensions, unknown kind,
 /// or arithmetic overflow (`OSEC-2026-22`).
-pub fn checked_bigarray_bytes(flags: isize, dims: &[isize]) -> OlangResult<usize> {
+pub fn checked_bigarray_bytes(flags: CamlValue, dims: &[CamlValue]) -> OlangResult<usize> {
     if dims.len() > CAML_BA_MAX_NUM_DIMS {
         return Err(OlangError::RuntimeFault {
             subsystem: "bigarray",
@@ -121,29 +197,30 @@ pub fn checked_bigarray_bytes(flags: isize, dims: &[isize]) -> OlangResult<usize
     Ok(total)
 }
 
-/// Custom finalizer releasing `CAML_BA_MANAGED` buffers (`libc::free`) on GC sweep.
+/// Custom finalizer releasing 16-byte-aligned `CAML_BA_MANAGED` buffers on GC sweep.
 ///
 /// # Arguments
-/// * `v` - Raw OCaml `value` of finalized `Bigarray` custom block.
+/// * `v` - Raw 64-bit OCaml `value` of finalized `Bigarray` custom block.
 ///
 /// # Safety
 /// Caller must pass a live `Custom_tag` `Bigarray` block whose managed buffer is uniquely owned
 /// (or shared via `CamlBaProxy` refcount).
-unsafe extern "C" fn bigarray_finalize(v: isize) {
-    let base = ptr::with_exposed_provenance_mut::<u64>(usize::from_ne_bytes(v.to_ne_bytes()));
-    // SAFETY: `Data_custom_val(v)` starts at `&Field(v, 1)`.
-    let desc_ptr = unsafe { base.add(1).cast::<CamlBaArray>() };
-    // SAFETY: `desc_ptr` is valid inside `v`.
-    let desc = unsafe { *desc_ptr };
+unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
+    let base = AbiPtr64::<u64>::from_raw_u64(v.cast_unsigned()).as_mut_ptr();
+    // SAFETY: `Data_custom_val(v)` starts at `&Field(v, 1)` and holds `CamlBaManagedPayload`.
+    let payload_ptr = unsafe { base.add(1).cast::<CamlBaManagedPayload>() };
+    // SAFETY: `payload_ptr` is valid inside `v`.
+    let payload = unsafe { *payload_ptr };
+    let desc = payload.array;
     if (desc.flags & CAML_BA_MANAGED_MASK) != CAML_BA_MANAGED {
         return;
     }
     if desc.proxy.is_null() {
         if !desc.data.is_null() {
-            // SAFETY: `desc.data` was allocated by `libc::calloc` in `alloc_bigarray_checked`.
-            unsafe { libc::free(desc.data) };
+            // SAFETY: `desc.data` was allocated with `payload.managed_alloc_bytes` via `alloc_bigarray_buffer`.
+            unsafe { free_bigarray_buffer(desc.data, payload.managed_alloc_bytes) };
             // SAFETY: Nulling `data` makes finalization idempotent.
-            unsafe { (*desc_ptr).data = ptr::null_mut() };
+            unsafe { (*payload_ptr).array.data = ptr::null_mut() };
         }
     } else {
         // SAFETY: `desc.proxy` was allocated via `Box::into_raw`.
@@ -151,14 +228,13 @@ unsafe extern "C" fn bigarray_finalize(v: isize) {
         // SAFETY: Updating `refcount` on live `proxy`.
         unsafe { (*desc.proxy).refcount = next_rc };
         if next_rc == 0 {
-            // SAFETY: Reclaiming proxy + backing `calloc` buffer on last reference drop.
+            // SAFETY: Reclaiming proxy + backing aligned buffer on last reference drop.
             let proxy_box = unsafe { Box::from_raw(desc.proxy) };
-            if !proxy_box.data.is_null() {
-                // SAFETY: `proxy_box.data` was allocated via `libc::calloc`.
-                unsafe { libc::free(proxy_box.data) };
-            }
+            let cap = usize::try_from(proxy_box.size).unwrap_or(1);
+            // SAFETY: `proxy_box.data` was allocated via `alloc_bigarray_buffer` with `cap` bytes.
+            unsafe { free_bigarray_buffer(proxy_box.data, cap) };
             // SAFETY: Nulling `proxy` makes finalization idempotent.
-            unsafe { (*desc_ptr).proxy = ptr::null_mut() };
+            unsafe { (*payload_ptr).array.proxy = ptr::null_mut() };
         }
     }
 }
@@ -179,7 +255,7 @@ pub static BIGARRAY_CUSTOM_OPS: CustomOperations = CustomOperations {
 ///
 /// # Arguments
 /// * `flags` - Bitwise OR of kind, layout, and managed flags.
-/// * `data` - Caller-supplied buffer pointer, or `null_mut()` to allocate zeroed `CAML_BA_MANAGED` memory.
+/// * `data` - Caller-supplied buffer pointer, or `null_mut()` to allocate zeroed 16B-aligned `CAML_BA_MANAGED` memory.
 /// * `dims` - Dimension extents (`len <= CAML_BA_MAX_NUM_DIMS`).
 ///
 /// # Returns
@@ -188,48 +264,45 @@ pub static BIGARRAY_CUSTOM_OPS: CustomOperations = CustomOperations {
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] on dimension/overflow errors or allocation failure.
 pub fn alloc_bigarray_checked(
-    flags: isize,
+    flags: CamlValue,
     data: *mut c_void,
-    dims: &[isize],
+    dims: &[CamlValue],
 ) -> OlangResult<RuntimeValue> {
     let byte_size = checked_bigarray_bytes(flags, dims)?;
     let ops = &raw const BIGARRAY_CUSTOM_OPS;
-    let blk = alloc_custom_internal(ops, size_of::<CamlBaArray>(), byte_size)?;
-    let (actual_data, final_flags) = if data.is_null() {
-        let alloc_len = byte_size.max(1);
-        // SAFETY: `alloc_len >= 1`; `calloc` returns zero-initialized heap memory or NULL.
-        let buf = unsafe { libc::calloc(alloc_len, 1) };
-        if buf.is_null() {
-            return Err(OlangError::RuntimeFault {
-                subsystem: "bigarray",
-                reason: format!("calloc failed for {byte_size}-byte Bigarray"),
-            });
-        }
-        (buf, (flags & !CAML_BA_MANAGED_MASK) | CAML_BA_MANAGED)
+    let blk = alloc_custom_internal(ops, size_of::<CamlBaManagedPayload>(), byte_size)?;
+    let (actual_data, final_flags, alloc_cap) = if data.is_null() {
+        let (buf, cap) = alloc_bigarray_buffer(byte_size)?;
+        (buf, (flags & !CAML_BA_MANAGED_MASK) | CAML_BA_MANAGED, cap)
     } else {
-        (data, flags)
+        (data, flags, byte_size.max(1))
     };
 
-    let mut dim_arr = [0_isize; CAML_BA_MAX_NUM_DIMS];
+    let mut dim_arr = [0_i64; CAML_BA_MAX_NUM_DIMS];
     for (dst, &src) in dim_arr.iter_mut().zip(dims.iter()) {
         *dst = src;
     }
-    let ndims_isize = isize::try_from(dims.len()).unwrap_or(0);
+    let ndims_i64 = i64::try_from(dims.len()).unwrap_or(0);
     let ptr = blk.as_block_ptr()?;
-    // SAFETY: `blk` was allocated with `size_of::<CamlBaArray>()` inline payload bytes at `Field(blk, 1)`.
+    // SAFETY: `blk` was allocated with `size_of::<CamlBaManagedPayload>()` inline payload bytes at `Field(blk, 1)`.
     unsafe {
-        ptr.add(1).cast::<CamlBaArray>().write(CamlBaArray {
-            data: actual_data,
-            num_dims: ndims_isize,
-            flags: final_flags,
-            proxy: ptr::null_mut(),
-            dim: dim_arr,
-        });
+        ptr.add(1)
+            .cast::<CamlBaManagedPayload>()
+            .write(CamlBaManagedPayload {
+                array: CamlBaArray {
+                    data: actual_data,
+                    num_dims: ndims_i64,
+                    flags: final_flags,
+                    proxy: ptr::null_mut(),
+                    dim: dim_arr,
+                },
+                managed_alloc_bytes: alloc_cap,
+            });
     }
     Ok(blk)
 }
 
-/// Convenience Rust helper matching `caml_ba_alloc_dims` over an `isize` dimension slice.
+/// Convenience Rust helper matching `caml_ba_alloc_dims` over a 64-bit `CamlValue` dimension slice.
 ///
 /// # Arguments
 /// * `flags` - `Bigarray` flags.
@@ -242,9 +315,9 @@ pub fn alloc_bigarray_checked(
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] on invalid dimensions or allocation failure.
 pub fn caml_ba_alloc_dims_slice(
-    flags: isize,
+    flags: CamlValue,
     data: *mut c_void,
-    dims: &[isize],
+    dims: &[CamlValue],
 ) -> OlangResult<RuntimeValue> {
     alloc_bigarray_checked(flags, data, dims)
 }
@@ -260,7 +333,7 @@ pub fn caml_ba_alloc_dims_slice(
 /// # Safety
 /// Caller must pass a valid readable `*const CamlBaArray` (or `NULL`, which raises `Invalid_argument`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_ba_byte_size(b: *const CamlBaArray) -> usize {
+pub unsafe extern "C" fn caml_ba_byte_size(b: *const CamlBaArray) -> CamlSize {
     let res = if b.is_null() {
         Err(OlangError::RuntimeFault {
             subsystem: "bigarray",
@@ -282,7 +355,7 @@ pub unsafe extern "C" fn caml_ba_byte_size(b: *const CamlBaArray) -> usize {
                 |dims| checked_bigarray_bytes(desc.flags, dims),
             )
     };
-    or_raise_invalid_arg(res)
+    u64::try_from(or_raise_invalid_arg(res)).unwrap_or(0)
 }
 
 /// Allocates a `Bigarray` descriptor (`<caml/bigarray.h>` `caml_ba_alloc`, `OSEC-2026-22`).
@@ -291,27 +364,27 @@ pub unsafe extern "C" fn caml_ba_byte_size(b: *const CamlBaArray) -> usize {
 /// * `flags` - Bitwise OR of `caml_ba_kind`, `caml_ba_layout`, and `caml_ba_managed`.
 /// * `num_dims` - Dimension count (`0..=CAML_BA_MAX_NUM_DIMS`).
 /// * `data` - Existing C buffer, or `NULL` to allocate zeroed `CAML_BA_MANAGED` storage.
-/// * `dim` - Pointer to `num_dims` `intnat` dimension extents (may be `NULL` when `num_dims == 0`).
+/// * `dim` - Pointer to `num_dims` 64-bit `intnat` dimension extents (may be `NULL` when `num_dims == 0`).
 ///
 /// # Returns
-/// Newly allocated `Bigarray` OCaml `value`.
+/// Newly allocated 64-bit `Bigarray` OCaml `value`.
 ///
 /// # Safety
-/// Caller must ensure `dim` points to at least `num_dims` readable `isize` elements when `num_dims > 0`,
+/// Caller must ensure `dim` points to at least `num_dims` readable `CamlValue` elements when `num_dims > 0`,
 /// and that `data` (if non-null) outlives externally managed views.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_ba_alloc(
     flags: i32,
     num_dims: i32,
     data: *mut c_void,
-    dim: *const isize,
-) -> isize {
+    dim: *const CamlValue,
+) -> CamlValue {
     let res = match usize::try_from(num_dims) {
         Err(_) => Err(OlangError::RuntimeFault {
             subsystem: "bigarray",
             reason: format!("negative Bigarray num_dims {num_dims} (OSEC-2026-22)"),
         }),
-        Ok(0) => alloc_bigarray_checked(isize::try_from(flags).unwrap_or(0), data, &[]),
+        Ok(0) => alloc_bigarray_checked(i64::from(flags), data, &[]),
         Ok(n) if n > CAML_BA_MAX_NUM_DIMS || dim.is_null() => Err(OlangError::RuntimeFault {
             subsystem: "bigarray",
             reason: format!("invalid Bigarray num_dims={n} or null dim pointer (OSEC-2026-22)"),
@@ -319,11 +392,11 @@ pub unsafe extern "C" fn caml_ba_alloc(
         Ok(n) => {
             // SAFETY: `n` is in `1..=CAML_BA_MAX_NUM_DIMS` and `dim` was checked non-null.
             let slice = unsafe { core::slice::from_raw_parts(dim, n) };
-            alloc_bigarray_checked(isize::try_from(flags).unwrap_or(0), data, slice)
+            alloc_bigarray_checked(i64::from(flags), data, slice)
         }
     };
     let blk = or_raise_invalid_arg(res);
-    isize::from_ne_bytes(blk.raw().to_ne_bytes())
+    blk.raw().cast_signed()
 }
 
 /// Reads the inline [`CamlBaArray`] descriptor from a validated `Bigarray` [`RuntimeValue`].
@@ -347,20 +420,20 @@ unsafe fn read_ba_desc(rv: RuntimeValue) -> OlangResult<(*mut CamlBaArray, CamlB
     Ok((dptr, unsafe { *dptr }))
 }
 
-/// Decodes an OCaml `int array` into a `Vec<isize>`.
+/// Decodes an OCaml `int array` into a `Vec<CamlValue>`.
 ///
 /// # Arguments
 /// * `arr` - OCaml `int array` [`RuntimeValue`].
 ///
 /// # Returns
-/// Decoded dimension/coordinate vector.
+/// Decoded 64-bit dimension/coordinate vector.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `arr` is malformed or an element overflows `isize`.
+/// Returns [`OlangError`] if `arr` is malformed.
 ///
 /// # Safety
 /// If non-immediate, `arr` must be a live OCaml array block.
-unsafe fn decode_int_array(arr: RuntimeValue) -> OlangResult<Vec<isize>> {
+unsafe fn decode_int_array(arr: RuntimeValue) -> OlangResult<Vec<CamlValue>> {
     if arr.is_immediate() {
         return Ok(Vec::new());
     }
@@ -370,9 +443,7 @@ unsafe fn decode_int_array(arr: RuntimeValue) -> OlangResult<Vec<isize>> {
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let elem = unsafe { arr.read_field(i)? };
-        let v = elem.to_int63()?.raw();
-        let isz = isize::try_from(v).unwrap_or(isize::MAX);
-        out.push(isz);
+        out.push(elem.to_int63()?.raw());
     }
     Ok(out)
 }
@@ -388,7 +459,7 @@ unsafe fn decode_int_array(arr: RuntimeValue) -> OlangResult<Vec<isize>> {
 ///
 /// # Errors
 /// Returns [`OlangError::RuntimeFault`] on rank mismatch or out-of-bounds coordinates.
-fn compute_ba_linear_offset(desc: &CamlBaArray, coords: &[isize]) -> OlangResult<usize> {
+fn compute_ba_linear_offset(desc: &CamlBaArray, coords: &[CamlValue]) -> OlangResult<usize> {
     let nd = usize::try_from(desc.num_dims).map_err(|_| OlangError::RuntimeFault {
         subsystem: "bigarray",
         reason: String::from("negative Bigarray rank"),
@@ -400,7 +471,7 @@ fn compute_ba_linear_offset(desc: &CamlBaArray, coords: &[isize]) -> OlangResult
         });
     }
     let is_fortran = (desc.flags & CAML_BA_LAYOUT_MASK) != 0;
-    let base_idx: isize = isize::from(is_fortran);
+    let base_idx = i64::from(is_fortran);
     let mut offset = 0_usize;
     if is_fortran {
         for axis in (0..nd).rev() {
@@ -581,20 +652,17 @@ unsafe fn write_ba_scalar(
 /// # Safety
 /// `dptr` must point to a valid live [`CamlBaArray`].
 unsafe fn ensure_ba_proxy(dptr: *mut CamlBaArray) -> *mut CamlBaProxy {
-    // SAFETY: `dptr` points to inline `CamlBaArray`.
-    let cur = unsafe { *dptr };
+    // SAFETY: `dptr` points to `CamlBaManagedPayload::array`.
+    let payload = unsafe { *dptr.cast::<CamlBaManagedPayload>() };
+    let cur = payload.array;
     if !cur.proxy.is_null() {
         unsafe { (*cur.proxy).refcount = (*cur.proxy).refcount.saturating_add(1) };
         return cur.proxy;
     }
-    let nd = usize::try_from(cur.num_dims)
-        .unwrap_or(0)
-        .min(CAML_BA_MAX_NUM_DIMS);
-    let sz = checked_bigarray_bytes(cur.flags, cur.dim.get(..nd).unwrap_or(&[])).unwrap_or(0);
     let proxy = Box::into_raw(Box::new(CamlBaProxy {
         refcount: 2,
         data: cur.data,
-        size: sz,
+        size: u64::try_from(payload.managed_alloc_bytes).unwrap_or(1),
     }));
     unsafe { (*dptr).proxy = proxy };
     proxy
@@ -619,10 +687,14 @@ unsafe fn ensure_ba_proxy(dptr: *mut CamlBaArray) -> *mut CamlBaProxy {
 unsafe fn alloc_ba_view(
     parent_dptr: *mut CamlBaArray,
     byte_offset: usize,
-    new_flags: isize,
-    new_dims: &[isize],
+    new_flags: CamlValue,
+    new_dims: &[CamlValue],
 ) -> OlangResult<RuntimeValue> {
-    let blk = alloc_custom_internal(&raw const BIGARRAY_CUSTOM_OPS, size_of::<CamlBaArray>(), 0)?;
+    let blk = alloc_custom_internal(
+        &raw const BIGARRAY_CUSTOM_OPS,
+        size_of::<CamlBaManagedPayload>(),
+        0,
+    )?;
     // SAFETY: Attaching refcounted proxy to `parent_dptr`.
     let parent_desc = unsafe { *parent_dptr };
     let proxy = if (parent_desc.flags & CAML_BA_MANAGED_MASK) == CAML_BA_MANAGED {
@@ -642,20 +714,25 @@ unsafe fn alloc_ba_view(
                 .cast::<c_void>()
         }
     };
-    let mut dim_arr = [0_isize; CAML_BA_MAX_NUM_DIMS];
+    let mut dim_arr = [0_i64; CAML_BA_MAX_NUM_DIMS];
     for (d, &s) in dim_arr.iter_mut().zip(new_dims.iter()) {
         *d = s;
     }
     let ptr = blk.as_block_ptr()?;
-    // SAFETY: Writing inline `CamlBaArray` view descriptor.
+    // SAFETY: Writing inline `CamlBaManagedPayload` view descriptor.
     unsafe {
-        ptr.add(1).cast::<CamlBaArray>().write(CamlBaArray {
-            data: view_data,
-            num_dims: isize::try_from(new_dims.len()).unwrap_or(0),
-            flags: new_flags,
-            proxy,
-            dim: dim_arr,
-        });
+        ptr.add(1)
+            .cast::<CamlBaManagedPayload>()
+            .write(CamlBaManagedPayload {
+                array: CamlBaArray {
+                    data: view_data,
+                    num_dims: i64::try_from(new_dims.len()).unwrap_or(0),
+                    flags: new_flags,
+                    proxy,
+                    dim: dim_arr,
+                },
+                managed_alloc_bytes: 0,
+            });
     }
     Ok(blk)
 }
@@ -698,8 +775,8 @@ fn ba_int_at(params: &[i64], idx: usize) -> i64 {
 pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Option<i64> {
     match prim {
         "caml_ba_create" => {
-            let kind = isize::try_from(ba_int_at(params, 0)).unwrap_or(0) & CAML_BA_KIND_MASK;
-            let lay = isize::try_from(ba_int_at(params, 1)).unwrap_or(0) & CAML_BA_LAYOUT_MASK;
+            let kind = ba_int_at(params, 0) & CAML_BA_KIND_MASK;
+            let lay = ba_int_at(params, 1) & CAML_BA_LAYOUT_MASK;
             // SAFETY: Decoding `dims : int array`.
             let dims = or_raise_invalid_arg(unsafe { decode_int_array(ba_rv_at(params, 2)) });
             let blk = or_raise_invalid_arg(alloc_bigarray_checked(
@@ -713,7 +790,7 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             // SAFETY: Reading `CamlBaArray::num_dims`.
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             Some(
-                RuntimeValue::from_i64_wrapping(i64::try_from(desc.num_dims).unwrap_or(0))
+                RuntimeValue::from_i64_wrapping(desc.num_dims)
                     .raw()
                     .cast_signed(),
             )
@@ -728,19 +805,19 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             if axis >= nd {
                 super::raise_named_with_rust_str("Invalid_argument", "Bigarray.dim");
             }
-            let d = i64::try_from(desc.dim.get(axis).copied().unwrap_or(0)).unwrap_or(0);
+            let d = desc.dim.get(axis).copied().unwrap_or(0);
             Some(RuntimeValue::from_i64_wrapping(d).raw().cast_signed())
         }
         "caml_ba_kind" => {
             // SAFETY: Reading `CamlBaArray::flags`.
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
-            let k = i64::try_from(desc.flags & CAML_BA_KIND_MASK).unwrap_or(0);
+            let k = desc.flags & CAML_BA_KIND_MASK;
             Some(RuntimeValue::from_i64_wrapping(k).raw().cast_signed())
         }
         "caml_ba_layout" => {
             // SAFETY: Reading `CamlBaArray::flags`.
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
-            let l = i64::try_from(desc.flags & CAML_BA_LAYOUT_MASK).unwrap_or(0);
+            let l = desc.flags & CAML_BA_LAYOUT_MASK;
             Some(RuntimeValue::from_i64_wrapping(l).raw().cast_signed())
         }
         "caml_ba_uint8_size_in_bytes" | "caml_ba_size_in_bytes" => {
@@ -778,7 +855,7 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             let mut coords = Vec::with_capacity(rank);
             for a in 0..rank {
-                coords.push(isize::try_from(ba_int_at(params, a.saturating_add(1))).unwrap_or(-1));
+                coords.push(ba_int_at(params, a.saturating_add(1)));
             }
             let off = or_raise_invalid_arg(compute_ba_linear_offset(&desc, &coords));
             Some(or_raise_invalid_arg(unsafe { read_ba_scalar(&desc, off) }))
@@ -793,7 +870,7 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             let mut coords = Vec::with_capacity(rank);
             for a in 0..rank {
-                coords.push(isize::try_from(ba_int_at(params, a.saturating_add(1))).unwrap_or(-1));
+                coords.push(ba_int_at(params, a.saturating_add(1)));
             }
             let off = or_raise_invalid_arg(compute_ba_linear_offset(&desc, &coords));
             or_raise_invalid_arg(unsafe {
@@ -818,7 +895,7 @@ fn dispatch_bigarray_view_prim(prim: &str, params: &[i64]) -> Option<i64> {
         "caml_ba_change_layout" => {
             // SAFETY: Creating reversed-dimension layout view.
             let (dptr, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
-            let new_lay = isize::try_from(ba_int_at(params, 1)).unwrap_or(0) & CAML_BA_LAYOUT_MASK;
+            let new_lay = ba_int_at(params, 1) & CAML_BA_LAYOUT_MASK;
             let nd = usize::try_from(desc.num_dims)
                 .unwrap_or(0)
                 .min(CAML_BA_MAX_NUM_DIMS);
@@ -840,8 +917,8 @@ fn dispatch_bigarray_view_prim(prim: &str, params: &[i64]) -> Option<i64> {
                 super::raise_named_with_rust_str("Invalid_argument", "Bigarray.sub");
             }
             let is_f = (desc.flags & CAML_BA_LAYOUT_MASK) != 0;
-            let raw_ofs = isize::try_from(ba_int_at(params, 1)).unwrap_or(-1);
-            let len = isize::try_from(ba_int_at(params, 2)).unwrap_or(-1);
+            let raw_ofs = ba_int_at(params, 1);
+            let len = ba_int_at(params, 2);
             let adj_ofs = if is_f {
                 raw_ofs.saturating_sub(1)
             } else {
@@ -873,7 +950,7 @@ fn dispatch_bigarray_view_prim(prim: &str, params: &[i64]) -> Option<i64> {
                 super::raise_named_with_rust_str("Invalid_argument", "Bigarray.slice");
             }
             let is_f = (desc.flags & CAML_BA_LAYOUT_MASK) != 0;
-            let mut full_coords = vec![isize::from(is_f); nd];
+            let mut full_coords = vec![i64::from(is_f); nd];
             let new_dims = if is_f {
                 let rem = nd.saturating_sub(fixed.len());
                 for (i, &v) in fixed.iter().enumerate() {
@@ -901,7 +978,8 @@ fn dispatch_bigarray_view_prim(prim: &str, params: &[i64]) -> Option<i64> {
             // SAFETY: Reshaping with total-element equality check (`OSEC-2026-22`).
             let (dptr, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             let new_dims = or_raise_invalid_arg(unsafe { decode_int_array(ba_rv_at(params, 1)) });
-            let old_sz = unsafe { caml_ba_byte_size(dptr.cast_const()) };
+            let old_sz =
+                usize::try_from(unsafe { caml_ba_byte_size(dptr.cast_const()) }).unwrap_or(0);
             let new_sz = or_raise_invalid_arg(checked_bigarray_bytes(desc.flags, &new_dims));
             if old_sz != new_sz {
                 super::raise_named_with_rust_str("Invalid_argument", "Bigarray.reshape");
@@ -928,8 +1006,8 @@ fn dispatch_bigarray_bulk_prim(prim: &str, params: &[i64]) -> Option<i64> {
             // SAFETY: Copying matching-shape Bigarray byte payloads.
             let (sp, sdesc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             let (dp, ddesc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 1)) });
-            let s_sz = unsafe { caml_ba_byte_size(sp.cast_const()) };
-            let d_sz = unsafe { caml_ba_byte_size(dp.cast_const()) };
+            let s_sz = usize::try_from(unsafe { caml_ba_byte_size(sp.cast_const()) }).unwrap_or(0);
+            let d_sz = usize::try_from(unsafe { caml_ba_byte_size(dp.cast_const()) }).unwrap_or(0);
             if s_sz != d_sz || sdesc.num_dims != ddesc.num_dims {
                 super::raise_named_with_rust_str("Invalid_argument", "Bigarray.blit");
             }
@@ -941,7 +1019,8 @@ fn dispatch_bigarray_bulk_prim(prim: &str, params: &[i64]) -> Option<i64> {
         "caml_ba_fill" => {
             // SAFETY: Filling every element of `desc` with scalar `ba_rv_at(params, 1)`.
             let (dptr, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
-            let total_bytes = unsafe { caml_ba_byte_size(dptr.cast_const()) };
+            let total_bytes =
+                usize::try_from(unsafe { caml_ba_byte_size(dptr.cast_const()) }).unwrap_or(0);
             let width = or_raise_invalid_arg(element_byte_width(desc.flags & CAML_BA_KIND_MASK));
             let count = total_bytes.checked_div(width.max(1)).unwrap_or(0);
             let fill_v = ba_rv_at(params, 1);

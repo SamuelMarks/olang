@@ -141,7 +141,10 @@ impl DwarfUnwindRegs {
                 *r30 = lr;
                 *r31 = sp_u64;
             }
-            StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+            StackMapArch::X86_64
+            | StackMapArch::X86_64Win64
+            | StackMapArch::Wasm32
+            | StackMapArch::Wasm64 => {
                 let [_, _, _, _, _, _, r6, r7, _, _, _, _, _, _, _, _, r16, ..] = &mut regs;
                 *r6 = fp_u64;
                 *r7 = sp_u64;
@@ -942,7 +945,10 @@ fn materialize_caller_frame(
             let [.., r31] = &mut next_regs;
             *r31 = cfa_u64;
         }
-        StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+        StackMapArch::X86_64
+        | StackMapArch::X86_64Win64
+        | StackMapArch::Wasm32
+        | StackMapArch::Wasm64 => {
             let [_, _, _, _, _, _, _, r7, ..] = &mut next_regs;
             *r7 = cfa_u64;
         }
@@ -962,7 +968,10 @@ fn materialize_caller_frame(
             let [.., r29, _, _] = next_regs;
             u64_to_usize(r29)
         }
-        StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+        StackMapArch::X86_64
+        | StackMapArch::X86_64Win64
+        | StackMapArch::Wasm32
+        | StackMapArch::Wasm64 => {
             let [_, _, _, _, _, _, r6, ..] = next_regs;
             u64_to_usize(r6)
         }
@@ -1148,7 +1157,10 @@ impl FrameUnwindCursor for EhFrameUnwindCursor<'_> {
                 let [.., r31] = self.state.regs;
                 u64_to_usize(r31)
             }
-            StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
+            StackMapArch::X86_64
+            | StackMapArch::X86_64Win64
+            | StackMapArch::Wasm32
+            | StackMapArch::Wasm64 => {
                 let [_, _, _, _, _, _, _, r7, ..] = self.state.regs;
                 u64_to_usize(r7)
             }

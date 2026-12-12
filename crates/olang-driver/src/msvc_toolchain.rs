@@ -48,16 +48,17 @@ impl MsvcTargetArch {
         match triple.arch_family() {
             TargetArchFamily::X86_64 => Ok(Self::X64),
             TargetArchFamily::Aarch64 => Ok(Self::Arm64),
-            TargetArchFamily::Riscv64 | TargetArchFamily::Other => {
-                Err(OlangError::MsvcToolchainDiscovery {
-                    component: "MSVC target architecture",
-                    searched_locations: triple.as_str().to_owned(),
-                    reason: format!(
-                        "Windows MSVC COFF linking supports x86_64 and aarch64, got '{}'",
-                        triple.as_str()
-                    ),
-                })
-            }
+            TargetArchFamily::Riscv64
+            | TargetArchFamily::Wasm32
+            | TargetArchFamily::Wasm64
+            | TargetArchFamily::Other => Err(OlangError::MsvcToolchainDiscovery {
+                component: "MSVC target architecture",
+                searched_locations: triple.as_str().to_owned(),
+                reason: format!(
+                    "Windows MSVC COFF linking supports x86_64 and aarch64, got '{}'",
+                    triple.as_str()
+                ),
+            }),
         }
     }
 

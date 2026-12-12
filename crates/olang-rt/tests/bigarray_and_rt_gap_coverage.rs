@@ -80,7 +80,7 @@ fn mk_str(s: &str) -> i64 {
 /// Raw `i64` `RuntimeValue` bits of the allocated array block.
 fn mk_int_array(dims: &[i64]) -> i64 {
     // SAFETY: Allocating `dims.len()`-word tag-0 array block in `MajorHeap`.
-    let blk = from_c_val(unsafe { caml_alloc_shr(dims.len(), 0) });
+    let blk = from_c_val(unsafe { caml_alloc_shr(u64::try_from(dims.len()).unwrap_or(0), 0) });
     let words: Vec<u64> = dims
         .iter()
         .map(|&d| RuntimeValue::from_i64_wrapping(d).raw())
@@ -420,7 +420,7 @@ fn bigarray_rank_2_3_and_generic_accessors_covered() -> OlangResult<()> {
         "caml_ba_create",
         [
             tag_int(0x08),
-            tag_int(i64::try_from(CAML_BA_LAYOUT_MASK).unwrap_or(0x100)),
+            tag_int(CAML_BA_LAYOUT_MASK),
             mk_int_array([2, 3].as_slice()),
         ]
         .as_slice(),
@@ -444,7 +444,7 @@ fn bigarray_rank_2_3_and_generic_accessors_covered() -> OlangResult<()> {
 /// Returns [`OlangError`] if any `Bigarray` view operation or bounds trap fails.
 #[test]
 fn bigarray_views_sub_slice_and_reshape_covered() -> OlangResult<()> {
-    let f_lay = tag_int(i64::try_from(CAML_BA_LAYOUT_MASK).unwrap_or(0x100));
+    let f_lay = tag_int(CAML_BA_LAYOUT_MASK);
     let ba_0d = call_prim(
         "caml_ba_create",
         [tag_int(0x08), tag_int(0), tag_int(0)].as_slice(),
@@ -573,7 +573,7 @@ fn bigarray_sub_slice_and_reshape_checks(ba_0d: i64, ba_c2: i64, fort_mat: i64) 
 /// Returns [`OlangError`] if any bulk operation or `OSEC-2026-22` trap check fails.
 #[test]
 fn bigarray_blit_fill_and_osec_2026_22_faults_covered() -> OlangResult<()> {
-    let f_lay = tag_int(i64::try_from(CAML_BA_LAYOUT_MASK).unwrap_or(0x100));
+    let f_lay = tag_int(CAML_BA_LAYOUT_MASK);
     let src2 = call_prim(
         "caml_ba_create",
         [tag_int(0x08), tag_int(0), mk_int_array([2].as_slice())].as_slice(),
@@ -689,10 +689,10 @@ fn check_osec_2026_22_descriptor_and_coord_faults(
 
         (*dptr).num_dims = 2;
         (*dptr).flags = 0x0B | CAML_BA_EXTERNAL;
-        let mut huge_dims = [0_isize; 16];
+        let mut huge_dims = [0_i64; 16];
         let [d0, d1, ..] = &mut huge_dims;
-        *d0 = 1_isize << 31;
-        *d1 = 1_isize << 31;
+        *d0 = 1_i64 << 31;
+        *d1 = 1_i64 << 31;
         (*dptr).dim = huge_dims;
         let big_coord = tag_int(1_i64 << 30);
         expect_unwind("read_ba_scalar byte_off overflow", || {
@@ -708,7 +708,7 @@ fn check_osec_2026_22_descriptor_and_coord_faults(
             )
         })?;
         (*dptr).num_dims = 1;
-        (*dptr).dim = [0_isize; 16];
+        (*dptr).dim = [0_i64; 16];
     }
     Ok(())
 }

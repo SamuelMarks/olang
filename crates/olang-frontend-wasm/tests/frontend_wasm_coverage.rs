@@ -1,0 +1,993 @@
+// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+//! Exhaustive unit, FFI, virtual-workspace, stdlib, and CLI binary tests achieving 100.00%
+//! function, line, and branch coverage for `olang-frontend-wasm` and `olang-check`.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::NonNull;
+use std::sync::Mutex;
+
+use olang_error::{OlangError, OlangResult};
+use olang_frontend_wasm::{
+    CompiledCmiArtifact, FRONTEND_WASM_VERSION, FrontendWasmRequest, FrontendWasmResponse,
+    MAX_FFI_ALLOC_BYTES, StdlibMode, WasmDiagnostic, WasmDiagnosticSeverity, WasmFrontendPhase,
+    WasmResponseStatus,
+    cli::{
+        CliDiagnosticFormat, CliExitStatus, OlangCheckCommand, execute_olang_check_cli,
+        execute_olang_check_command, format_cli_diagnostics, run_olang_check_main_with_io,
+    },
+    embedded_stdlib::{
+        EmbeddedStdlibUnit, VIRTUAL_STDLIB_DIR, collect_uppercase_identifiers,
+        compile_interface_to_ocmi_bytes, compile_units_with_cache, embedded_stdlib_units,
+        stage_all_embedded_stdlib_ocmis, stage_all_units_ocmis, stage_referenced_stdlib_ocmis,
+        stage_units_ocmis_for_sources,
+    },
+    engine::{FrontendSourceKind, classify_virtual_source_path, normalize_virtual_rel_path},
+    execute_frontend_json_bytes, execute_frontend_request, execute_frontend_request_with_fs,
+    ffi::{olang_fe_snapshot_last_response, olang_fe_write_allocated_slice},
+    olang_fe_alloc, olang_fe_free, olang_fe_response_len, olang_fe_response_ptr,
+    olang_fe_run_json_ptr, olang_fe_version_len, olang_fe_version_ptr,
+    protocol::{encode_hex_lowercase, strip_virtual_workspace_prefix},
+};
+use olang_ports::fs::{FsPort, InMemoryFs};
+use olang_sema::checker::SemaDiagnostic;
+use olang_types::modes::DiagnosticKind;
+
+/// Non-panicking assertion helper returning [`OlangResult`].
+///
+/// # Arguments
+/// * `cond` - Condition expected to hold.
+/// * `msg` - Diagnostic message returned when `cond` is `false`.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `cond` is `false`.
+fn check(cond: bool, msg: &str) -> OlangResult<()> {
+    if cond {
+        Ok(())
+    } else {
+        Err(OlangError::CliUsage {
+            tool: "frontend_wasm_coverage",
+            message: msg.to_owned(),
+        })
+    }
+}
+
+/// Clones any [`Clone`] value without triggering `clippy::clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Reference to clone.
+///
+/// # Returns
+/// Cloned value.
+fn clone_val<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Converts a slice of `&str` literals into owned `Vec<String>` CLI arguments.
+///
+/// # Arguments
+/// * `items` - Borrowed argument strings.
+///
+/// # Returns
+/// Owned `Vec<String>`.
+fn args_vec(items: &[&str]) -> Vec<String> {
+    items.iter().map(|&s| s.to_owned()).collect()
+}
+
+/// Builds a minimal [`FrontendWasmRequest`] for `(phase, filename, source)`.
+///
+/// # Arguments
+/// * `phase` - [`WasmFrontendPhase`] to run.
+/// * `filename` - Logical `.ml` or `.mli` filename.
+/// * `source` - UTF-8 OCaml source text.
+///
+/// # Returns
+/// Default-initialized [`FrontendWasmRequest`].
+fn make_req(phase: WasmFrontendPhase, filename: &str, source: &str) -> FrontendWasmRequest {
+    FrontendWasmRequest {
+        phase,
+        filename: filename.to_owned(),
+        source: source.to_owned(),
+        virtual_files: BTreeMap::new(),
+        precompiled_cmis: BTreeMap::new(),
+        stdlib_mode: StdlibMode::EmbeddedStdlib,
+    }
+}
+
+/// Covers all protocol structs, enums, derived traits, hex encoding, and diagnostic parsers.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn protocol_types_traits_and_diagnostics_covered() -> OlangResult<()> {
+    let phases = [
+        ("-E", WasmFrontendPhase::Preprocess),
+        ("-dump-tokens", WasmFrontendPhase::DumpTokens),
+        ("-fdebug-unparse", WasmFrontendPhase::FormatUnparse),
+        ("-fsyntax-only", WasmFrontendPhase::TypeAndEffectCheck),
+        ("-fdebug-dump-symbols", WasmFrontendPhase::DumpSymbols),
+        ("-emit-cmi", WasmFrontendPhase::EmitCmi),
+    ];
+    for (flag, expected) in phases {
+        let parsed = WasmFrontendPhase::from_cli_flag(flag)?;
+        let copied = parsed;
+        check(
+            parsed == expected
+                && copied == clone_val(&parsed)
+                && parsed.cli_flag() == flag
+                && !format!("{parsed:?}").is_empty(),
+            "WasmFrontendPhase roundtrip",
+        )?;
+    }
+    check(
+        WasmFrontendPhase::default() == WasmFrontendPhase::TypeAndEffectCheck
+            && WasmFrontendPhase::Preprocess != WasmFrontendPhase::EmitCmi
+            && WasmFrontendPhase::from_cli_flag("-unknown").is_err(),
+        "WasmFrontendPhase default and error",
+    )?;
+
+    let mode_def = StdlibMode::default();
+    let mode_core = StdlibMode::CorePreludeOnly;
+    let mode_copy = mode_def;
+    check(
+        mode_def == StdlibMode::EmbeddedStdlib
+            && mode_copy == clone_val(&mode_def)
+            && mode_def != mode_core
+            && !format!("{mode_def:?}{mode_core:?}").is_empty(),
+        "StdlibMode traits",
+    )?;
+
+    let sev_w = WasmDiagnosticSeverity::Warning;
+    let sev_e = WasmDiagnosticSeverity::Error;
+    let sev_copy = sev_w;
+    check(
+        sev_w.as_str() == "warning"
+            && sev_e.as_str() == "error"
+            && sev_copy == clone_val(&sev_w)
+            && sev_w != sev_e
+            && !format!("{sev_w:?}{sev_e:?}").is_empty(),
+        "WasmDiagnosticSeverity traits",
+    )?;
+
+    check_protocol_diagnostics_and_serde()
+}
+
+/// Covers [`WasmDiagnostic`], [`CompiledCmiArtifact`], [`FrontendWasmRequest`], and [`FrontendWasmResponse`].
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_protocol_diagnostics_and_serde() -> OlangResult<()> {
+    check(
+        strip_virtual_workspace_prefix("/workspace/sub/a.ml") == "sub/a.ml"
+            && strip_virtual_workspace_prefix("plain.ml") == "plain.ml"
+            && encode_hex_lowercase(&[0x00, 0xAB, 0xFF]) == "00abff",
+        "prefix strip and hex",
+    )?;
+
+    let sema_warn = SemaDiagnostic {
+        file: PathBuf::from("/workspace/w.ml"),
+        line: 3,
+        column: 5,
+        kind: DiagnosticKind::Warning,
+        message: String::from("non-exhaustive"),
+    };
+    let sema_err = SemaDiagnostic {
+        file: PathBuf::from("e.ml"),
+        line: 1,
+        column: 2,
+        kind: DiagnosticKind::Error,
+        message: String::from("fatal"),
+    };
+    let dw = WasmDiagnostic::from_sema_diagnostic(&sema_warn);
+    let de = WasmDiagnostic::from_sema_diagnostic(&sema_err);
+    check(
+        dw == clone_val(&dw)
+            && dw != de
+            && dw.file == "w.ml"
+            && dw.severity == WasmDiagnosticSeverity::Warning
+            && de.severity == WasmDiagnosticSeverity::Error
+            && dw.format_line() == "w.ml:3:5: warning: non-exhaustive"
+            && !format!("{dw:?}").is_empty(),
+        "from_sema_diagnostic",
+    )?;
+
+    let p_ok =
+        WasmDiagnostic::parse_compiler_error_line("/workspace/x.ml:12:7: error: bad", "f.ml");
+    let p_f1 = WasmDiagnostic::parse_compiler_error_line("plain message", "f.ml");
+    let p_f2 = WasmDiagnostic::parse_compiler_error_line("nocolon: error: msg", "f.ml");
+    let p_f3 = WasmDiagnostic::parse_compiler_error_line("one:7: error: msg", "f.ml");
+    let p_f4 = WasmDiagnostic::parse_compiler_error_line("x.ml:nan:7: error: msg", "f.ml");
+    let p_f5 = WasmDiagnostic::parse_compiler_error_line("x.ml:12:nan: error: msg", "f.ml");
+    check(
+        p_ok.file == "x.ml"
+            && p_ok.line == 12
+            && p_ok.column == 7
+            && p_f1.line == 0
+            && p_f1.format_line().starts_with("olang-check error:")
+            && p_f2.line == 0
+            && p_f3.line == 0
+            && p_f4.line == 0
+            && p_f5.line == 0,
+        "parse_compiler_error_line branches",
+    )?;
+
+    let syn_err = OlangError::Syntax {
+        file: PathBuf::from("/workspace/s.ml"),
+        line: 2,
+        column: 4,
+        expected: String::from("expr"),
+        found: String::from(";;"),
+    };
+    let cli_err = OlangError::CliUsage {
+        tool: "olang-check",
+        message: String::from("bad arg"),
+    };
+    check(
+        WasmDiagnostic::from_olang_error(&syn_err, "s.ml").line == 2
+            && WasmDiagnostic::from_olang_error(&cli_err, "/workspace/s.ml").line == 0,
+        "from_olang_error branches",
+    )?;
+
+    let art =
+        CompiledCmiArtifact::from_signature(String::from("Demo"), String::from("val x : int\n"));
+    let req_min: FrontendWasmRequest =
+        serde_json::from_str(r#"{"source":"let x = 1"}"#).map_err(|e| OlangError::JsonParse {
+            context: String::from("req"),
+            message: e.to_string(),
+        })?;
+    let resp_err = FrontendWasmResponse::from_error_diagnostic(WasmFrontendPhase::EmitCmi, p_f1);
+    let st_ok = WasmResponseStatus::Ok;
+    let st_cp = st_ok;
+    check(
+        art == clone_val(&art)
+            && req_min == clone_val(&req_min)
+            && req_min.filename == "main.ml"
+            && resp_err == clone_val(&resp_err)
+            && st_cp == clone_val(&st_ok)
+            && st_ok != WasmResponseStatus::Error
+            && !format!("{art:?}{req_min:?}{resp_err:?}{st_ok:?}").is_empty(),
+        "artifact/request/response traits",
+    )
+}
+
+/// Covers [`embedded_stdlib`] synthetic caching, diamond dependencies, all 71 stdlib units, and I/O faults.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn embedded_stdlib_cache_and_all_71_units_covered() -> OlangResult<()> {
+    let units = embedded_stdlib_units();
+    let first_u = units.first().copied().ok_or_else(|| OlangError::CliUsage {
+        tool: "test",
+        message: String::from("empty stdlib"),
+    })?;
+    let second_u = units.get(1).copied().ok_or_else(|| OlangError::CliUsage {
+        tool: "test",
+        message: String::from("missing second stdlib"),
+    })?;
+    let copy_u = first_u;
+    check(
+        units.len() == 71
+            && copy_u == clone_val(&first_u)
+            && first_u != second_u
+            && !format!("{first_u:?}").is_empty(),
+        "EmbeddedStdlibUnit metadata",
+    )?;
+
+    let mut ids = BTreeSet::new();
+    collect_uppercase_identifiers("let a_1' = List.map + Stdlib.Hashtbl.create 16", &mut ids);
+    check(
+        ids.contains("List") && ids.contains("Stdlib") && ids.contains("Hashtbl"),
+        "collect_uppercase_identifiers",
+    )?;
+
+    let scratch = InMemoryFs::new();
+    check(
+        compile_interface_to_ocmi_bytes(
+            Path::new("/s/ok.mli"),
+            "val v : int\n",
+            Path::new("/s"),
+            &scratch,
+        )
+        .is_ok()
+            && compile_interface_to_ocmi_bytes(
+                Path::new("/s/bad.mli"),
+                "val : broken",
+                Path::new("/s"),
+                &scratch,
+            )
+            .is_err(),
+        "compile_interface_to_ocmi_bytes ok and err",
+    )?;
+
+    check_custom_and_full_stdlib_staging()
+}
+
+/// Exercises partial/full cache hits, custom diamond graphs, broken `.mli` error paths, and full 71-unit staging.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_custom_and_full_stdlib_staging() -> OlangResult<()> {
+    let custom_units = [
+        EmbeddedStdlibUnit {
+            stem: "a_root",
+            module_name: "A_root",
+            ocmi_filename: "a_root.ocmi",
+            mli_source: "(* A_root self ref *) type t = int\n",
+        },
+        EmbeddedStdlibUnit {
+            stem: "b_mid",
+            module_name: "B_mid",
+            ocmi_filename: "b_mid.ocmi",
+            mli_source: "type u = A_root.t\n",
+        },
+        EmbeddedStdlibUnit {
+            stem: "c_top",
+            module_name: "C_top",
+            ocmi_filename: "c_top.ocmi",
+            mli_source: "val make : A_root.t -> B_mid.u\n",
+        },
+    ];
+    let cache: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    let mut sel_a = BTreeSet::new();
+    sel_a.insert(0);
+    let first_hit = compile_units_with_cache(&custom_units, &sel_a, &cache)?;
+    let cached_hit = compile_units_with_cache(&custom_units, &sel_a, &cache)?;
+    check(first_hit.len() == 1 && first_hit == cached_hit, "cache hit")?;
+
+    let target_fs = InMemoryFs::new();
+    let zero_staged = stage_units_ocmis_for_sources(
+        &custom_units,
+        &cache,
+        &target_fs,
+        Path::new(VIRTUAL_STDLIB_DIR),
+        &["let plain = 1 + 2"],
+    )?;
+    let three_staged = stage_units_ocmis_for_sources(
+        &custom_units,
+        &cache,
+        &target_fs,
+        Path::new(VIRTUAL_STDLIB_DIR),
+        &["let f (x : C_top.t) = x"],
+    )?;
+    let all_custom =
+        stage_all_units_ocmis(&custom_units, &cache, &target_fs, Path::new("/custom_all"))?;
+    check(
+        zero_staged == 0 && three_staged == 3 && all_custom == 3,
+        "diamond transitive closure and partial cache upgrade",
+    )?;
+
+    let broken_units = [EmbeddedStdlibUnit {
+        stem: "broken_u",
+        module_name: "Broken_u",
+        ocmi_filename: "broken_u.ocmi",
+        mli_source: "val : syntax_err",
+    }];
+    let broken_cache: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
+    check(
+        stage_units_ocmis_for_sources(
+            &broken_units,
+            &broken_cache,
+            &target_fs,
+            Path::new("/b"),
+            &["Broken_u.x"],
+        )
+        .is_err()
+            && stage_all_units_ocmis(&broken_units, &broken_cache, &target_fs, Path::new("/b"))
+                .is_err(),
+        "broken stdlib unit errors propagated",
+    )?;
+
+    let full_fs = InMemoryFs::new();
+    let count = stage_all_embedded_stdlib_ocmis(&full_fs, Path::new(VIRTUAL_STDLIB_DIR))?;
+    check(count == 71, "all 71 stdlib .mli units compile to .ocmi")?;
+
+    let fail_fs = InMemoryFs::new();
+    fail_fs.inject_io_failure("/fail_std/list.ocmi");
+    fail_fs.inject_io_failure("/fail_all/camlinternalformatbasics.ocmi");
+    check(
+        stage_referenced_stdlib_ocmis(&fail_fs, Path::new("/fail_std"), &["List.map"]).is_err()
+            && stage_all_embedded_stdlib_ocmis(&fail_fs, Path::new("/fail_all")).is_err(),
+        "stdlib write fault propagation",
+    )
+}
+
+/// Covers all 6 compiler phases, OCaml 5.5.2 stdlib + algebraic effects, and syntactic errors in [`engine`].
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn engine_all_six_phases_and_ocaml55_stdlib_effects_covered() -> OlangResult<()> {
+    let k_ml = FrontendSourceKind::Implementation;
+    let k_mli = FrontendSourceKind::Interface;
+    let k_cp = k_ml;
+    check(
+        k_cp == clone_val(&k_ml)
+            && k_ml != k_mli
+            && !format!("{k_ml:?}{k_mli:?}").is_empty()
+            && normalize_virtual_rel_path("./sub\\a.ml") == "sub/a.ml"
+            && normalize_virtual_rel_path("/workspace/b.mli") == "b.mli"
+            && classify_virtual_source_path("bad.txt").is_err(),
+        "FrontendSourceKind and path normalization",
+    )?;
+
+    let bad_file_resp = execute_frontend_request(&make_req(
+        WasmFrontendPhase::TypeAndEffectCheck,
+        "bad.txt",
+        "let x = 1",
+    ));
+    check(
+        bad_file_resp.status == WasmResponseStatus::Error,
+        "bad filename rejected",
+    )?;
+
+    let p_ok = execute_frontend_request(&make_req(
+        WasmFrontendPhase::Preprocess,
+        "p.ml",
+        "# 10 \"orig.ml\"\nlet x = 1\n",
+    ));
+    let p_err = execute_frontend_request(&make_req(
+        WasmFrontendPhase::Preprocess,
+        "p.ml",
+        "# 0 \"bad.ml\"",
+    ));
+    let t_ok = execute_frontend_request(&make_req(
+        WasmFrontendPhase::DumpTokens,
+        "t.ml",
+        "let x = 42\n",
+    ));
+    let t_err = execute_frontend_request(&make_req(
+        WasmFrontendPhase::DumpTokens,
+        "t.ml",
+        "(* unclosed",
+    ));
+    let f_ml = execute_frontend_request(&make_req(
+        WasmFrontendPhase::FormatUnparse,
+        "f.ml",
+        "let   add x y = x+y\n",
+    ));
+    let f_mli = execute_frontend_request(&make_req(
+        WasmFrontendPhase::FormatUnparse,
+        "f.mli",
+        "val   add : int->int->int\n",
+    ));
+    let f_err = execute_frontend_request(&make_req(
+        WasmFrontendPhase::FormatUnparse,
+        "f.ml",
+        "let = 1",
+    ));
+    check(
+        p_ok.status == WasmResponseStatus::Ok
+            && p_ok.output.contains("let x = 1")
+            && p_err.status == WasmResponseStatus::Error
+            && t_ok.output.contains("INT(42)")
+            && t_err.status == WasmResponseStatus::Error
+            && f_ml.output.contains("let add")
+            && f_mli.output.contains("val add : int -> int -> int")
+            && f_err.status == WasmResponseStatus::Error,
+        "syntactic phases ok and error",
+    )?;
+
+    check_engine_semantic_stdlib_and_effects()
+}
+
+/// Exercises `TypeAndEffectCheck`, `DumpSymbols`, and `EmitCmi` with 71-unit stdlib modules and OCaml 5.5 effects.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_engine_semantic_stdlib_and_effects() -> OlangResult<()> {
+    let ocaml55_src = r#"
+type _ Effect.t += Ask : int Effect.t
+
+let run_with_const (k_val : int) =
+  Effect.Deep.try_with
+    (fun () ->
+      let xs = List.map (fun v -> v + Effect.perform Ask) [1; 2; 3] in
+      let da = Dynarray.create () in
+      List.iter (Dynarray.add_last da) xs;
+      let tbl = Hashtbl.create 4 in
+      Hashtbl.replace tbl "len" (Dynarray.length da);
+      let p = Pair.make (Printf.sprintf "n=%d" k_val) (Atomic.make 9) in
+      (Pair.fst p, Atomic.get (Pair.snd p), Hashtbl.find_opt tbl "len"))
+    ()
+    { Effect.Deep.effc = (fun (type a) (eff : a Effect.t) ->
+        match eff with
+        | Ask -> Some (fun (k : (a, _) Effect.Deep.continuation) -> Effect.Deep.continue k k_val)
+        | _ -> None) }
+"#;
+    let check_resp = execute_frontend_request(&make_req(
+        WasmFrontendPhase::TypeAndEffectCheck,
+        "effects_demo.ml",
+        ocaml55_src,
+    ));
+    check(
+        check_resp.status == WasmResponseStatus::Ok
+            && check_resp.unit_name == "Effects_demo"
+            && check_resp
+                .inferred_signature
+                .as_deref()
+                .is_some_and(|s| s.contains("val run_with_const : int ->")),
+        "OCaml 5.5.2 algebraic effects + List + Dynarray + Hashtbl + Pair + Printf + Atomic",
+    )?;
+
+    let plain_resp = execute_frontend_request(&make_req(
+        WasmFrontendPhase::TypeAndEffectCheck,
+        "plain.ml",
+        "let x = 1 + 2\n",
+    ));
+    let mut core_only_req = make_req(
+        WasmFrontendPhase::TypeAndEffectCheck,
+        "nostd.ml",
+        "let d = Dynarray.create ()\n",
+    );
+    core_only_req.stdlib_mode = StdlibMode::CorePreludeOnly;
+    let core_only_resp = execute_frontend_request(&core_only_req);
+    check(
+        plain_resp.status == WasmResponseStatus::Ok
+            && core_only_resp.status == WasmResponseStatus::Error,
+        "zero-stdlib fast path and CorePreludeOnly rejection",
+    )?;
+
+    let warn_sym = execute_frontend_request(&make_req(
+        WasmFrontendPhase::DumpSymbols,
+        "warn.ml",
+        "let partial = function true -> 1\n",
+    ));
+    let mli_cmi = execute_frontend_request(&make_req(
+        WasmFrontendPhase::EmitCmi,
+        "sig_only.mli",
+        "type t = int\nval id : t -> t\n",
+    ));
+    check(
+        warn_sym.status == WasmResponseStatus::Ok
+            && warn_sym.output.contains("partial")
+            && warn_sym
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == WasmDiagnosticSeverity::Warning)
+            && mli_cmi.status == WasmResponseStatus::Ok
+            && mli_cmi.cmi_artifact.is_some(),
+        "DumpSymbols with warning and .mli EmitCmi",
+    )
+}
+
+/// Covers multi-file `virtual_files`, `precompiled_cmis`, peer errors, I/O faults, and JSON byte entrypoints.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn engine_virtual_workspace_precompiled_cmis_and_faults_covered() -> OlangResult<()> {
+    let ext_cmi_resp = execute_frontend_request(&make_req(
+        WasmFrontendPhase::EmitCmi,
+        "ext_mod.mli",
+        "val triple : int -> int\n",
+    ));
+    let Some(ext_art) = ext_cmi_resp.cmi_artifact else {
+        return check(false, "missing ext_mod cmi_artifact");
+    };
+
+    let mut ws_req = make_req(
+        WasmFrontendPhase::EmitCmi,
+        "app.ml",
+        "let run v = A_consumer.wrap (Util.inc (Pair_mod.base + Ext_mod.triple v))\n",
+    );
+    ws_req
+        .precompiled_cmis
+        .insert(ext_art.ocmi_filename, ext_art.ocmi_bytes);
+    ws_req.virtual_files.insert(
+        String::from("app.ml"),
+        String::from("ignored duplicate primary"),
+    );
+    ws_req.virtual_files.insert(
+        String::from("app.mli"),
+        String::from("val run : int -> Z_types.box\n"),
+    );
+    ws_req.virtual_files.insert(
+        String::from("a_consumer.mli"),
+        String::from("val wrap : int -> Z_types.box\n"),
+    );
+    ws_req.virtual_files.insert(
+        String::from("z_types.mli"),
+        String::from("type box = int\n"),
+    );
+    ws_req.virtual_files.insert(
+        String::from("util.ml"),
+        String::from("let inc x = x + 1\nlet warn_fn = function true -> 1\n"),
+    );
+    ws_req.virtual_files.insert(
+        String::from("pair_mod.mli"),
+        String::from("val base : int\n"),
+    );
+    ws_req.virtual_files.insert(
+        String::from("pair_mod.ml"),
+        String::from("let base = 10\nlet w = function false -> 0\n"),
+    );
+    let ws_resp = execute_frontend_request(&ws_req);
+    check(
+        ws_resp.status == WasmResponseStatus::Ok
+            && ws_resp.workspace_cmis.contains_key("a_consumer.ocmi")
+            && ws_resp.workspace_cmis.contains_key("z_types.ocmi")
+            && ws_resp.workspace_cmis.contains_key("util.ocmi")
+            && ws_resp.workspace_cmis.contains_key("pair_mod.ocmi")
+            && ws_resp.diagnostics.len() >= 2,
+        "multi-file virtual workspace DAG + sibling .mli + precompiled .ocmi",
+    )?;
+
+    check_engine_workspace_error_and_fault_branches()
+}
+
+/// Exercises peer semantic errors, bad virtual filenames, `InMemoryFs` write faults, and `execute_frontend_json_bytes`.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_engine_workspace_error_and_fault_branches() -> OlangResult<()> {
+    let mut bad_peers = make_req(WasmFrontendPhase::TypeAndEffectCheck, "m.ml", "let x = 1\n");
+    bad_peers.virtual_files.insert(
+        String::from("b1.mli"),
+        String::from("val x : Missing_one.t\n"),
+    );
+    bad_peers.virtual_files.insert(
+        String::from("b2.mli"),
+        String::from("val y : Missing_two.t\n"),
+    );
+    check(
+        execute_frontend_request(&bad_peers).status == WasmResponseStatus::Error,
+        "two failing cmi peers",
+    )?;
+
+    let mut bad_impl_peer = make_req(WasmFrontendPhase::TypeAndEffectCheck, "m.ml", "let x = 1\n");
+    bad_impl_peer
+        .virtual_files
+        .insert(String::from("p.mli"), String::from("val k : int\n"));
+    bad_impl_peer
+        .virtual_files
+        .insert(String::from("p.ml"), String::from("let k = \"wrong\"\n"));
+    check(
+        execute_frontend_request(&bad_impl_peer).status == WasmResponseStatus::Error,
+        "failing impl peer against sibling .mli",
+    )?;
+
+    let mut bad_vname = make_req(WasmFrontendPhase::TypeAndEffectCheck, "m.ml", "let x = 1\n");
+    bad_vname
+        .virtual_files
+        .insert(String::from("notes.txt"), String::from("hi"));
+    check(
+        execute_frontend_request(&bad_vname).status == WasmResponseStatus::Error,
+        "invalid virtual_files extension",
+    )?;
+
+    for fault_path in [
+        "/stdlib/list.ocmi",
+        "/workspace_cmis/pre.ocmi",
+        "/workspace/m.ml",
+        "/workspace/peer.mli",
+        "/workspace/peer.ocmi",
+    ] {
+        let mut req = make_req(
+            WasmFrontendPhase::TypeAndEffectCheck,
+            "m.ml",
+            "let xs = List.map ((+) 1) [1]\n",
+        );
+        if fault_path == "/workspace_cmis/pre.ocmi" {
+            req.precompiled_cmis
+                .insert(String::from("pre.ocmi"), vec![1, 2, 3]);
+        }
+        req.virtual_files
+            .insert(String::from("peer.mli"), String::from("val z : int\n"));
+        let mem = InMemoryFs::new();
+        mem.inject_io_failure(fault_path);
+        check(
+            execute_frontend_request_with_fs(&req, &mem).status == WasmResponseStatus::Error,
+            "injected virtual workspace I/O fault handled cleanly",
+        )?;
+    }
+
+    let ok_json = execute_frontend_json_bytes(br#"{"source":"let a = 1 + 2"}"#);
+    let bad_json = execute_frontend_json_bytes(b"{not valid json");
+    let bad_utf8 = execute_frontend_json_bytes(&[0xFF, 0xFE, 0xFD]);
+    check(
+        ok_json.contains(r#""status":"ok""#)
+            && bad_json.contains(r#""status":"error""#)
+            && bad_utf8.contains(r#""status":"error""#),
+        "execute_frontend_json_bytes ok, malformed json, and invalid utf8",
+    )
+}
+
+/// Covers all `extern "C"` linear-memory entrypoints and bounds/provenance checks in [`ffi`].
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn ffi_linear_memory_entrypoints_and_bounds_covered() -> OlangResult<()> {
+    let ver_ptr = olang_fe_version_ptr();
+    let ver_len = olang_fe_version_len();
+    // SAFETY: `olang_fe_version_ptr` and `olang_fe_version_len` point to static `FRONTEND_WASM_VERSION`.
+    let ver_bytes = unsafe { std::slice::from_raw_parts(ver_ptr, ver_len) };
+    check(
+        ver_bytes == FRONTEND_WASM_VERSION.as_bytes(),
+        "version ptr/len match FRONTEND_WASM_VERSION",
+    )?;
+
+    check(
+        olang_fe_alloc(0).is_null()
+            && olang_fe_alloc(MAX_FFI_ALLOC_BYTES.saturating_add(1)).is_null(),
+        "zero and oversized allocs return null",
+    )?;
+
+    let dangling: *mut u8 = NonNull::<u8>::dangling().as_ptr();
+    olang_fe_free(std::ptr::null_mut(), 0);
+    olang_fe_free(dangling, 8);
+    check(
+        !olang_fe_write_allocated_slice(std::ptr::null_mut(), b"x")
+            && !olang_fe_write_allocated_slice(dangling, b"x"),
+        "null and untracked write rejected",
+    )?;
+
+    let null_run_len = olang_fe_run_json_ptr(std::ptr::null(), 4);
+    let dang_run_len = olang_fe_run_json_ptr(dangling.cast_const(), 4);
+    check(
+        null_run_len > 0
+            && dang_run_len > 0
+            && String::from_utf8_lossy(&olang_fe_snapshot_last_response())
+                .contains(r#""status":"error""#),
+        "null and untracked run_json_ptr return JSON error response",
+    )?;
+
+    let payload = br#"{"phase":"format_unparse","filename":"a.ml","source":"let x=1+2"}"#;
+    let buf_ptr = olang_fe_alloc(payload.len());
+    check(!buf_ptr.is_null(), "valid alloc non-null")?;
+    check(
+        !olang_fe_write_allocated_slice(buf_ptr, &[0_u8; 128]),
+        "over-capacity write rejected",
+    )?;
+    check(
+        olang_fe_write_allocated_slice(buf_ptr, payload),
+        "in-bounds write succeeds",
+    )?;
+
+    let oob_len = olang_fe_run_json_ptr(buf_ptr.cast_const(), payload.len().saturating_add(1));
+    check(
+        oob_len > 0
+            && String::from_utf8_lossy(&olang_fe_snapshot_last_response())
+                .contains(r#""status":"error""#),
+        "over-length run_json_ptr rejected safely",
+    )?;
+
+    let ok_len = olang_fe_run_json_ptr(buf_ptr.cast_const(), payload.len());
+    let resp_ptr = olang_fe_response_ptr();
+    let resp_len = olang_fe_response_len();
+    // SAFETY: `resp_ptr` and `resp_len` point to the live `last_response` buffer prior to the next FFI call.
+    let raw_resp = unsafe { std::slice::from_raw_parts(resp_ptr, resp_len) };
+    let decoded_text =
+        std::str::from_utf8(raw_resp).map_err(|e| OlangError::utf8_slice("ffi", e))?;
+    check(
+        ok_len == resp_len
+            && decoded_text.contains(r#""status":"ok""#)
+            && decoded_text.contains("let x ="),
+        "valid FFI JSON execution roundtrip",
+    )?;
+
+    olang_fe_free(buf_ptr, payload.len().saturating_add(1));
+    olang_fe_free(buf_ptr, payload.len());
+    olang_fe_free(buf_ptr, payload.len());
+    Ok(())
+}
+
+/// Covers [`cli`] parsing, flags, `--json-diagnostics`, `-I`, `-o`, I/O errors, and `olang-check` binary execution.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn cli_driver_all_flags_faults_and_binary_covered() -> OlangResult<()> {
+    let fmt_def = CliDiagnosticFormat::default();
+    let fmt_json = CliDiagnosticFormat::JsonArray;
+    let fmt_cp = fmt_def;
+    let st_ok = CliExitStatus::Success;
+    let st_err = CliExitStatus::Failure;
+    let st_cp = st_ok;
+    check(
+        fmt_def == CliDiagnosticFormat::HumanText
+            && fmt_cp == clone_val(&fmt_def)
+            && fmt_def != fmt_json
+            && st_cp == clone_val(&st_ok)
+            && st_ok != st_err
+            && format!("{:?}", st_ok.to_exit_code()) != format!("{:?}", st_err.to_exit_code())
+            && format_cli_diagnostics(&[], fmt_json) == "[]\n"
+            && !format!("{fmt_def:?}{fmt_json:?}{st_ok:?}{st_err:?}").is_empty(),
+        "CLI enums and formatters",
+    )?;
+
+    let ver_cmd = OlangCheckCommand::parse(&args_vec(&["--version"]))?;
+    let full_cmd = OlangCheckCommand::parse(&args_vec(&[
+        "--no-stdlib",
+        "--json-diagnostics",
+        "-I",
+        "/inc",
+        "-o",
+        "/out/a.ocmi",
+        "-emit-cmi",
+        "a.ml",
+    ]))?;
+    check(
+        ver_cmd == OlangCheckCommand::ShowVersion
+            && ver_cmd == clone_val(&ver_cmd)
+            && ver_cmd != full_cmd
+            && !format!("{ver_cmd:?}{full_cmd:?}").is_empty(),
+        "OlangCheckCommand parse and traits",
+    )?;
+
+    for bad in [
+        args_vec(&[]),
+        args_vec(&["-E"]),
+        args_vec(&["-I"]),
+        args_vec(&["-o"]),
+        args_vec(&["-bad-phase", "a.ml"]),
+        args_vec(&["a.txt"]),
+        args_vec(&["a.ml", "b.ml"]),
+        args_vec(&["--json-diagnostics", "-bad-phase"]),
+    ] {
+        let out = execute_olang_check_cli(&bad, &InMemoryFs::new());
+        check(
+            out.status == CliExitStatus::Failure && !out.stderr.is_empty(),
+            "invalid CLI args fail cleanly",
+        )?;
+    }
+
+    check_cli_execution_and_binary()
+}
+
+/// Exercises CLI phase runs, `-I` `.ocmi` loading, sibling `.mli`, I/O fault injection, and the `olang-check` binary.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_cli_execution_and_binary() -> OlangResult<()> {
+    let fs = InMemoryFs::new();
+    fs.write_bytes(Path::new("/inc/ext.mli"), b"val k : int\n")?;
+    fs.write_bytes(Path::new("/inc/readme.txt"), b"ignored")?;
+    let cmi_build = execute_olang_check_cli(
+        &args_vec(&["-emit-cmi", "-o", "/inc/ext.ocmi", "/inc/ext.mli"]),
+        &fs,
+    );
+    check(
+        cmi_build.status == CliExitStatus::Success
+            && cmi_build == clone_val(&cmi_build)
+            && !format!("{cmi_build:?}").is_empty()
+            && fs.exists(Path::new("/inc/ext.ocmi")),
+        "CLI -emit-cmi writes .ocmi",
+    )?;
+
+    fs.write_bytes(
+        Path::new("/proj/app.ml"),
+        b"let y = List.length [Ext.k]\nlet w = function true -> 1\n",
+    )?;
+    fs.write_bytes(
+        Path::new("/proj/app.mli"),
+        b"val y : int\nval w : bool -> int\n",
+    )?;
+    fs.write_bytes(Path::new("/proj/plain.ml"), b"let z = Ext.k + 1\n")?;
+    fs.write_bytes(Path::new("/proj/bad.ml"), b"let z : int = \"bad\"\n")?;
+
+    let mut out_buf = Vec::new();
+    let mut err_buf = Vec::new();
+    let ver_exit =
+        run_olang_check_main_with_io(&args_vec(&["--version"]), &fs, &mut out_buf, &mut err_buf);
+    check(
+        !format!("{ver_exit:?}").is_empty()
+            && String::from_utf8_lossy(&out_buf).contains("olang-check 0.0.2"),
+        "run_olang_check_main_with_io --version",
+    )?;
+
+    for ok_args in [
+        args_vec(&["-E", "/proj/plain.ml"]),
+        args_vec(&["-dump-tokens", "/proj/plain.ml"]),
+        args_vec(&["-fdebug-unparse", "/proj/plain.ml"]),
+        args_vec(&["-fdebug-dump-symbols", "-I", "/inc", "/proj/plain.ml"]),
+        args_vec(&[
+            "-fsyntax-only",
+            "-I",
+            "/inc",
+            "-I",
+            "/missing_inc",
+            "-o",
+            "/unused.out",
+            "/proj/app.ml",
+        ]),
+        args_vec(&[
+            "--json-diagnostics",
+            "-fsyntax-only",
+            "-I",
+            "/inc",
+            "/proj/plain.ml",
+        ]),
+        args_vec(&["-emit-cmi", "/inc/ext.mli"]),
+    ] {
+        let res = execute_olang_check_cli(&ok_args, &fs);
+        check(res.status == CliExitStatus::Success, "CLI phase success")?;
+    }
+
+    check_cli_fault_branches_and_subprocess(&fs)
+}
+
+/// Covers remaining CLI error/fault paths and runs the compiled `olang-check` executable via `Command`.
+///
+/// # Arguments
+/// * `fs` - Populated [`InMemoryFs`] workspace.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_cli_fault_branches_and_subprocess(fs: &InMemoryFs) -> OlangResult<()> {
+    let sema_fail = execute_olang_check_cli(&args_vec(&["--json-diagnostics", "/proj/bad.ml"]), fs);
+    let missing_in = execute_olang_check_cli(&args_vec(&["/proj/missing.ml"]), fs);
+    check(
+        sema_fail.status == CliExitStatus::Failure
+            && sema_fail.stderr.starts_with('[')
+            && missing_in.status == CliExitStatus::Failure,
+        "CLI semantic and missing input errors",
+    )?;
+
+    fs.write_bytes(Path::new("/proj/raw.txt"), b"hi")?;
+    let direct_bad_ext = OlangCheckCommand::RunPhase {
+        phase: WasmFrontendPhase::TypeAndEffectCheck,
+        input_path: PathBuf::from("/proj/raw.txt"),
+        include_dirs: Vec::new(),
+        output_path: None,
+        stdlib_mode: StdlibMode::CorePreludeOnly,
+        diag_format: CliDiagnosticFormat::HumanText,
+    };
+    check(
+        execute_olang_check_command(&direct_bad_ext, fs).status == CliExitStatus::Failure,
+        "direct RunPhase bad extension handled",
+    )?;
+
+    fs.inject_io_failure("/locked/out.ocmi");
+    let out_fail = execute_olang_check_cli(
+        &args_vec(&["-emit-cmi", "-o", "/locked/out.ocmi", "/inc/ext.mli"]),
+        fs,
+    );
+    check(out_fail.status == CliExitStatus::Failure, "-o write error")?;
+
+    let fs_mli_fail = InMemoryFs::new();
+    fs_mli_fail.write_bytes(Path::new("/p/x.ml"), b"let a = 1\n")?;
+    fs_mli_fail.write_bytes(Path::new("/p/x.mli"), b"val a : int\n")?;
+    fs_mli_fail.inject_io_failure("/p/x.mli");
+    check(
+        execute_olang_check_cli(&args_vec(&["-I", "/p", "/p/x.ml"]), &fs_mli_fail).status
+            == CliExitStatus::Failure,
+        "sibling .mli read fault",
+    )?;
+
+    let fs_dir_fail = InMemoryFs::new();
+    fs_dir_fail.write_bytes(Path::new("/p/x.ml"), b"let a = 1\n")?;
+    fs_dir_fail.write_bytes(Path::new("/bad_inc/a.ocmi"), b"bad")?;
+    fs_dir_fail.inject_io_failure("/bad_inc");
+    check(
+        execute_olang_check_cli(&args_vec(&["-I", "/bad_inc", "/p/x.ml"]), &fs_dir_fail).status
+            == CliExitStatus::Failure,
+        "-I list_files_recursive fault",
+    )?;
+
+    let fs_cmi_fail = InMemoryFs::new();
+    fs_cmi_fail.write_bytes(Path::new("/p/x.ml"), b"let a = 1\n")?;
+    fs_cmi_fail.write_bytes(Path::new("/inc2/a.ocmi"), b"bad")?;
+    fs_cmi_fail.inject_io_failure("/inc2/a.ocmi");
+    check(
+        execute_olang_check_cli(&args_vec(&["-I", "/inc2", "/p/x.ml"]), &fs_cmi_fail).status
+            == CliExitStatus::Failure,
+        "-I .ocmi read_bytes fault",
+    )?;
+
+    let bin = env!("CARGO_BIN_EXE_olang-check");
+    let ok_proc = Command::new(bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| OlangError::io(bin, e))?;
+    let err_proc = Command::new(bin)
+        .args(["--json-diagnostics", "/nonexistent_olang_check_unit.ml"])
+        .output()
+        .map_err(|e| OlangError::io(bin, e))?;
+    check(
+        ok_proc.status.success() && !err_proc.status.success(),
+        "compiled olang-check binary exit codes",
+    )
+}

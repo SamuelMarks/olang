@@ -33,6 +33,7 @@ use olang_types::{
 
 use crate::{
     hloml_passes::find_attr,
+    hloml_to_oml::fn_wasm_export_name,
     oml_passes::{collect_provable_immediates, compute_gc_leaf_set, oml_op_at},
 };
 
@@ -98,7 +99,10 @@ pub const fn lower_oml_type_to_llvm_str_with_mode(
             MlirType::Oml(OmlType::DomainState | OmlType::Fiber | OmlType::CPtr | OmlType::Header)
             | MlirType::Builtin(_),
         )
-        | (GcRootLoweringMode::ShadowStackFallback, _) => lower_oml_type_to_llvm_str(ty),
+        | (
+            GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack,
+            _,
+        ) => lower_oml_type_to_llvm_str(ty),
     }
 }
 
@@ -273,6 +277,10 @@ fn is_gc_safepoint_op(
             "oml.direct_call" => {
                 !matches!(find_attr(attrs, "callee"), Some(MlirAttr::SymRef(c)) if gc_leaf_fns.contains(c))
             }
+            "oml.c_call_noalloc" => matches!(
+                find_attr(attrs, "wasm_may_gc"),
+                Some(MlirAttr::Flag(AttrFlag::Enabled))
+            ),
             "oml.poll_safepoint"
             | "oml.alloc_small"
             | "oml.alloc_shr"
@@ -342,7 +350,10 @@ fn collect_static_zero_cap_closures(fn_spec: &FunctionSpec) -> BTreeMap<u32, (St
     static_closures
 }
 
-/// Appends candidate GC-traced `!oml.value` operand IDs read by `op` into `out`.
+/// Appends candidate GC-traced `!oml.value` non-branch-argument operand IDs read by `op` into `out`.
+///
+/// Outgoing branch arguments on [`OpKind::CfBr`] and [`OpKind::CfCondBr`] are filtered separately
+/// against successor parameter liveness via [`collect_terminator_live_branch_args`].
 ///
 /// # Arguments
 /// * `op` - Inspected [`OpKind`].
@@ -355,30 +366,67 @@ fn collect_op_traced_uses(op: &OpKind, immediates: &BTreeSet<u32>, out: &mut BTr
         }
     };
     match op {
-        OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
+        OpKind::Generic { operands, .. }
+        | OpKind::FuncReturn { operands }
+        | OpKind::FuncCall { args: operands, .. } => {
             for &v in operands {
                 record(v);
             }
         }
-        OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
-            for &v in args {
-                record(v);
+        OpKind::CfCondBr { cond, .. } => {
+            record(*cond);
+        }
+        OpKind::CfBr { .. } => {}
+    }
+}
+
+/// Appends `!oml.value` branch arguments on `op` whose destination block parameter is live in
+/// `live_after_args` into `out`.
+///
+/// # Arguments
+/// * `op` - Terminator [`OpKind`] to inspect.
+/// * `fn_spec` - Enclosing `oml` [`FunctionSpec`].
+/// * `non_roots` - Immediate and stack-block SSA IDs excluded from pointer tracing.
+/// * `live_after_args` - Per-block live sets immediately after block entry parameters are bound.
+/// * `out` - Destination set of live `!oml.value` SSA IDs.
+fn collect_terminator_live_branch_args(
+    op: &OpKind,
+    fn_spec: &FunctionSpec,
+    non_roots: &BTreeSet<u32>,
+    live_after_args: &BTreeMap<usize, BTreeSet<u32>>,
+    out: &mut BTreeSet<u32>,
+) {
+    let empty = BTreeSet::new();
+    let mut record_edge = |dest_idx: usize, args: &[SsaVal]| {
+        let dest_params = fn_spec
+            .blocks
+            .get(dest_idx)
+            .map_or(&[][..], |b| b.args.as_slice());
+        let dest_live = live_after_args.get(&dest_idx).unwrap_or(&empty);
+        for (idx, &v) in args.iter().enumerate() {
+            let param_live = dest_params
+                .get(idx)
+                .is_none_or(|p| dest_live.contains(&p.id));
+            if v.ty == MlirType::Oml(OmlType::Value) && !non_roots.contains(&v.id) && param_live {
+                out.insert(v.id);
             }
         }
+    };
+    match op {
+        OpKind::CfBr { dest, args } => {
+            record_edge(usize::try_from(dest.raw()).unwrap_or(0), args);
+        }
         OpKind::CfCondBr {
-            cond,
+            true_dest,
             true_args,
+            false_dest,
             false_args,
             ..
         } => {
-            record(*cond);
-            for &v in true_args {
-                record(v);
-            }
-            for &v in false_args {
-                record(v);
-            }
+            record_edge(usize::try_from(true_dest.raw()).unwrap_or(0), true_args);
+            record_edge(usize::try_from(false_dest.raw()).unwrap_or(0), false_args);
         }
+        OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
     }
 }
 
@@ -495,8 +543,6 @@ struct GcLivenessPlan {
     distinct_double_allocs: Vec<u32>,
     /// Static 0-capture `oml.alloc_closure` result SSA IDs mapped to `(code_sym, arity)`.
     static_closures: BTreeMap<u32, (String, i64)>,
-    /// Whether this function contains at least one GC safepoint or statepoint-eligible call site.
-    has_any_safepoint: bool,
     /// Assigned 0-based `%gc_frame` slot (`0..64`) for each safepoint-crossing `!oml.value` SSA ID.
     root_slots: BTreeMap<u32, u32>,
     /// Live `!oml.value` SSA IDs at entry of each basic block (`block_idx -> set`).
@@ -505,14 +551,15 @@ struct GcLivenessPlan {
     live_across_op: BTreeMap<(usize, usize), BTreeSet<u32>>,
 }
 
-/// Block-level `(use_sets, def_sets, cfg_successors)` extracted prior to backward liveness iteration.
+/// Block-level `(body_uses, op_defs, arg_defs, cfg_successors)` extracted prior to backward liveness.
 type BlockUseDefSucc = (
+    BTreeMap<usize, BTreeSet<u32>>,
     BTreeMap<usize, BTreeSet<u32>>,
     BTreeMap<usize, BTreeSet<u32>>,
     BTreeMap<usize, Vec<usize>>,
 );
 
-/// Extracts per-block upward-exposed uses, definitions, and CFG successor indices for `fn_spec`.
+/// Extracts per-block upward-exposed body uses, op definitions, block-parameter definitions, and CFG successors.
 ///
 /// # Arguments
 /// * `fn_spec` - `oml` [`FunctionSpec`].
@@ -522,25 +569,27 @@ type BlockUseDefSucc = (
 /// [`BlockUseDefSucc`] tuple.
 fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> BlockUseDefSucc {
     let mut block_use = BTreeMap::new();
-    let mut block_def = BTreeMap::new();
+    let mut block_op_def = BTreeMap::new();
+    let mut block_arg_def = BTreeMap::new();
     let mut succs: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
 
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
-        let mut defs = BTreeSet::new();
+        let mut arg_defs = BTreeSet::new();
         for a in &blk.args {
-            defs.insert(a.id);
+            arg_defs.insert(a.id);
         }
+        let mut op_defs = BTreeSet::new();
         let mut uses = BTreeSet::new();
         let mut s_vec = Vec::new();
         for op in &blk.ops {
             let mut op_uses = BTreeSet::new();
             collect_op_traced_uses(op, immediates, &mut op_uses);
             for u in op_uses {
-                if !defs.contains(&u) {
+                if !op_defs.contains(&u) {
                     uses.insert(u);
                 }
             }
-            collect_op_defs(op, &mut defs);
+            collect_op_defs(op, &mut op_defs);
             match op {
                 OpKind::CfBr { dest, .. } => {
                     s_vec.push(usize::try_from(dest.raw()).unwrap_or(0));
@@ -557,10 +606,11 @@ fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> 
             }
         }
         block_use.insert(b_idx, uses);
-        block_def.insert(b_idx, defs);
+        block_op_def.insert(b_idx, op_defs);
+        block_arg_def.insert(b_idx, arg_defs);
         succs.insert(b_idx, s_vec);
     }
-    (block_use, block_def, succs)
+    (block_use, block_op_def, block_arg_def, succs)
 }
 
 /// Computes exact backward-dataflow liveness of GC-traced `!oml.value` roots across all safepoints in `fn_spec`.
@@ -583,18 +633,15 @@ fn analyze_gc_liveness(
     let immediates = collect_provable_immediates(fn_spec);
     let (stack_blocks, distinct_double_allocs) = collect_stack_blocks_and_double_allocs(fn_spec);
     let static_closures = collect_static_zero_cap_closures(fn_spec);
-    let has_any_safepoint = fn_spec.blocks.iter().any(|b| {
-        b.ops
-            .iter()
-            .any(|op| is_gc_safepoint_op(op, &static_closures, gc_leaf_fns))
-    });
-    if gc_mode == GcRootLoweringMode::StatepointStackmaps {
+    if gc_mode == GcRootLoweringMode::StatepointStackmaps
+        || (gc_mode == GcRootLoweringMode::WasmLinearShadowStack
+            && gc_leaf_fns.contains(&fn_spec.sym_name))
+    {
         return GcLivenessPlan {
             immediates,
             stack_blocks,
             distinct_double_allocs,
             static_closures,
-            has_any_safepoint,
             root_slots: BTreeMap::new(),
             live_in: BTreeMap::new(),
             live_across_op: BTreeMap::new(),
@@ -603,32 +650,53 @@ fn analyze_gc_liveness(
     let mut non_roots = immediates.clone();
     non_roots.extend(stack_blocks.keys().copied());
     let num_blocks = fn_spec.blocks.len();
-    let (block_use, block_def, succs) = compute_block_use_def(fn_spec, &non_roots);
+    let (block_use, block_op_def, block_arg_def, succs) =
+        compute_block_use_def(fn_spec, &non_roots);
 
+    let mut live_after_args: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
     let mut live_in: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
     let mut live_out: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
     for b_idx in 0..num_blocks {
+        live_after_args.insert(b_idx, BTreeSet::new());
         live_in.insert(b_idx, BTreeSet::new());
         live_out.insert(b_idx, BTreeSet::new());
     }
     loop {
         let mut changed = false;
-        for b_idx in (0..num_blocks).rev() {
+        for (b_idx, blk) in fn_spec.blocks.iter().enumerate().rev() {
             let mut new_out = BTreeSet::new();
             for &s_idx in succs.get(&b_idx).into_iter().flatten() {
                 for &v in live_in.get(&s_idx).into_iter().flatten() {
                     new_out.insert(v);
                 }
             }
-            let mut new_in = block_use.get(&b_idx).cloned().unwrap_or_default();
-            let defs = block_def.get(&b_idx);
+            for op in &blk.ops {
+                collect_terminator_live_branch_args(
+                    op,
+                    fn_spec,
+                    &non_roots,
+                    &live_after_args,
+                    &mut new_out,
+                );
+            }
+            let mut new_after = block_use.get(&b_idx).cloned().unwrap_or_default();
+            let op_defs = block_op_def.get(&b_idx);
             for v in &new_out {
-                if defs.is_none_or(|d| !d.contains(v)) {
-                    new_in.insert(*v);
+                if op_defs.is_none_or(|d| !d.contains(v)) {
+                    new_after.insert(*v);
                 }
             }
-            if live_out.get(&b_idx) != Some(&new_out) || live_in.get(&b_idx) != Some(&new_in) {
+            let arg_defs = block_arg_def.get(&b_idx);
+            let new_in: BTreeSet<u32> = new_after
+                .iter()
+                .copied()
+                .filter(|v| arg_defs.is_none_or(|d| !d.contains(v)))
+                .collect();
+            if live_out.get(&b_idx) != Some(&new_out)
+                || live_after_args.get(&b_idx) != Some(&new_after)
+            {
                 live_out.insert(b_idx, new_out);
+                live_after_args.insert(b_idx, new_after);
                 live_in.insert(b_idx, new_in);
                 changed = true;
             }
@@ -651,7 +719,6 @@ fn analyze_gc_liveness(
         stack_blocks,
         distinct_double_allocs,
         static_closures,
-        has_any_safepoint,
         root_slots,
         live_in,
         live_across_op,
@@ -732,7 +799,7 @@ enum GcLeafAttr {
     LeafNoGc,
 }
 
-/// Signature of an external runtime, `.ocmx`, or C helper declared via `llvm.func @name(...)`.
+/// Signature of an external runtime, `.ocmx`, or C/Wasm helper declared via `llvm.func @name(...)`.
 struct ExternFnSig {
     /// Parameter LLVM type strings.
     params: Vec<&'static str>,
@@ -742,6 +809,8 @@ struct ExternFnSig {
     leaf: GcLeafAttr,
     /// Calling convention of the external symbol.
     cconv: LlvmCallingConv,
+    /// Optional `(wasm_import_module, wasm_import_name)` passthrough pair for `[@@wasm_import]`.
+    wasm_import: Option<(String, String)>,
 }
 
 /// Synthesized `internal` `ccc`-to-`tailcc` closure/pointer entry shim descriptor.
@@ -830,6 +899,27 @@ impl ModuleEmitCtx {
         leaf: GcLeafAttr,
         cconv: LlvmCallingConv,
     ) {
+        self.register_extern_fn_full(sym, params, ret, leaf, cconv, None);
+    }
+
+    /// Inserts `sym` into `extern_fns` with optional `(wasm_import_module, wasm_import_name)` passthrough.
+    ///
+    /// # Arguments
+    /// * `sym` - External symbol name.
+    /// * `params` - Parameter LLVM dialect type slice.
+    /// * `ret` - Optional return LLVM dialect type.
+    /// * `leaf` - [`GcLeafAttr`] classification.
+    /// * `cconv` - [`LlvmCallingConv`] of `sym`.
+    /// * `wasm_import` - Optional `(module, name)` pair from `[@@wasm_import]`.
+    fn register_extern_fn_full(
+        &mut self,
+        sym: &str,
+        params: &[&'static str],
+        ret: Option<&'static str>,
+        leaf: GcLeafAttr,
+        cconv: LlvmCallingConv,
+        wasm_import: Option<(String, String)>,
+    ) {
         if !self.module_fns.contains_key(sym) {
             if !self.extern_fns.contains_key(sym) {
                 self.extern_fn_order.push(sym.to_owned());
@@ -840,12 +930,16 @@ impl ModuleEmitCtx {
                     if leaf == GcLeafAttr::MayCollect {
                         existing.leaf = GcLeafAttr::MayCollect;
                     }
+                    if existing.wasm_import.is_none() {
+                        existing.wasm_import.clone_from(&wasm_import);
+                    }
                 })
                 .or_insert_with(|| ExternFnSig {
                     params: params.to_vec(),
                     ret,
                     leaf,
                     cconv,
+                    wasm_import,
                 });
         }
     }
@@ -1004,8 +1098,10 @@ struct FnEmitState {
     gc_leaf_fns: BTreeSet<String>,
     /// Precomputed `%gc_frame` element pointer `%tN` per rooted `oml` SSA ID (`ssa_id -> slot_ptr`).
     root_slot_ptrs: BTreeMap<u32, String>,
-    /// Optional `(lr_field_ptr, prev_lr_ptr)` restoring `CamlDomainState::local_roots` on exit.
+    /// Optional `(lr_field_ptr, prev_lr_val)` restoring `CamlDomainState::local_roots` on exit.
     local_roots_restore: Option<(String, String)>,
+    /// Optional `%ds` `!llvm.ptr` already fetched via `@caml_domain_state_ptr` during frame setup.
+    cached_domain_state_ptr: Option<String>,
     /// Optional hoisted entry-block `!llvm.ptr` scratch buffer for `apply_n` and `c_call_gc`.
     scratch_arg_buf: Option<String>,
     /// Optional parameter types of `^tail_loop_header` (excluding leading `%arg0` domain pointer).
@@ -1032,7 +1128,22 @@ impl FnEmitState {
     const fn val_ty(&self) -> &'static str {
         match self.gc_mode {
             GcRootLoweringMode::StatepointStackmaps => "!llvm.ptr<1>",
-            GcRootLoweringMode::ShadowStackFallback => "i64",
+            GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+                "i64"
+            }
+        }
+    }
+
+    /// Returns `" volatile"` under [`GcRootLoweringMode::ShadowStackFallback`] or `""` otherwise.
+    ///
+    /// # Returns
+    /// Memory load/store volatility modifier slice.
+    const fn volatile_kw(&self) -> &'static str {
+        match self.gc_mode {
+            GcRootLoweringMode::ShadowStackFallback => " volatile",
+            GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::WasmLinearShadowStack => {
+                ""
+            }
         }
     }
 
@@ -1119,72 +1230,7 @@ impl FnEmitState {
     /// # Returns
     /// Coerced textual `%name` of type `to_ty`.
     fn coerce_ssa(&mut self, name: String, from_ty: &'static str, to_ty: &'static str) -> String {
-        if from_ty == to_ty {
-            return name;
-        }
-        match (from_ty, to_ty) {
-            ("!llvm.ptr" | "!llvm.ptr<1>", "i64") => {
-                let out = self.fresh_val();
-                self.lines.push(format!(
-                    "    {out} = llvm.ptrtoint {name} : {from_ty} to i64"
-                ));
-                out
-            }
-            ("i64", "!llvm.ptr" | "!llvm.ptr<1>") => {
-                let out = self.fresh_val();
-                self.lines
-                    .push(format!("    {out} = llvm.inttoptr {name} : i64 to {to_ty}"));
-                out
-            }
-            ("!llvm.ptr", "!llvm.ptr<1>") | ("!llvm.ptr<1>", "!llvm.ptr") => {
-                let mid = self.fresh_val();
-                let out = self.fresh_val();
-                self.lines.push(format!(
-                    "    {mid} = llvm.ptrtoint {name} : {from_ty} to i64"
-                ));
-                self.lines
-                    .push(format!("    {out} = llvm.inttoptr {mid} : i64 to {to_ty}"));
-                out
-            }
-            ("i1" | "i8" | "i32", "i64") => {
-                let out = self.fresh_val();
-                self.lines
-                    .push(format!("    {out} = llvm.zext {name} : {from_ty} to i64"));
-                out
-            }
-            ("i1" | "i8" | "i32", "!llvm.ptr" | "!llvm.ptr<1>") => {
-                let wide = self.fresh_val();
-                let out = self.fresh_val();
-                self.lines
-                    .push(format!("    {wide} = llvm.zext {name} : {from_ty} to i64"));
-                self.lines
-                    .push(format!("    {out} = llvm.inttoptr {wide} : i64 to {to_ty}"));
-                out
-            }
-            ("i64", "i1" | "i8" | "i32") => {
-                let out = self.fresh_val();
-                self.lines
-                    .push(format!("    {out} = llvm.trunc {name} : i64 to {to_ty}"));
-                out
-            }
-            ("!llvm.ptr" | "!llvm.ptr<1>", "i1" | "i8" | "i32") => {
-                let mid = self.fresh_val();
-                let out = self.fresh_val();
-                self.lines.push(format!(
-                    "    {mid} = llvm.ptrtoint {name} : {from_ty} to i64"
-                ));
-                self.lines
-                    .push(format!("    {out} = llvm.trunc {mid} : i64 to {to_ty}"));
-                out
-            }
-            _ => {
-                let out = self.fresh_val();
-                self.lines.push(format!(
-                    "    {out} = llvm.bitcast {name} : {from_ty} to {to_ty}"
-                ));
-                out
-            }
-        }
+        coerce_llvm_dialect_val(&mut self.lines, &mut self.next_tmp, name, from_ty, to_ty)
     }
 
     /// Resolves `val` and coerces it to `target_ty`.
@@ -1275,9 +1321,10 @@ impl FnEmitState {
                 .get(&val.id)
                 .cloned()
                 .unwrap_or_default();
+            let vkw = self.volatile_kw();
             let reloaded = self.fresh_val();
             self.lines.push(format!(
-                "    {reloaded} = llvm.load volatile {sp} : !llvm.ptr -> i64"
+                "    {reloaded} = llvm.load{vkw} {sp} : !llvm.ptr -> i64"
             ));
             self.ssa_names.insert(val.id, reloaded.clone());
             return reloaded;
@@ -1294,22 +1341,30 @@ impl FnEmitState {
     fn define_and_spill_if_rooted(&mut self, ssa_id: u32, name: String, plan: &GcLivenessPlan) {
         let _ = plan;
         if let Some(sp) = self.root_slot_ptrs.get(&ssa_id).cloned() {
-            self.lines.push(format!(
-                "    llvm.store volatile {name}, {sp} : i64, !llvm.ptr"
-            ));
+            let vkw = self.volatile_kw();
+            self.lines
+                .push(format!("    llvm.store{vkw} {name}, {sp} : i64, !llvm.ptr"));
             self.active_root_ids.insert(ssa_id);
         }
         self.dirty_roots.remove(&ssa_id);
         self.ssa_names.insert(ssa_id, name);
     }
 
-    /// Zeroes all remaining active `%gc_frame` slots prior to function return or tail call so
-    /// popped stack frames never leave stale heap pointers in unused stack memory.
+    /// Unlinks `CamlDomainState::local_roots` and zeroes active `%gc_frame` slots prior to return or tail call.
     fn clear_all_active_roots(&mut self) {
         if self.roots_popped_in_block {
             return;
         }
         self.roots_popped_in_block = true;
+        if self.gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+            if let Some((lr_slot, prev_lr)) = &self.local_roots_restore {
+                self.lines.push(format!(
+                    "    llvm.store {prev_lr}, {lr_slot} : i64, !llvm.ptr"
+                ));
+            }
+            self.active_root_ids.clear();
+            return;
+        }
         if let Some((lr_slot, prev_lr)) = &self.local_roots_restore {
             self.lines.push(format!(
                 "    llvm.store {prev_lr}, {lr_slot} : !llvm.ptr, !llvm.ptr"
@@ -1331,8 +1386,8 @@ impl FnEmitState {
         }
     }
 
-    /// Records a frametable entry for `(b_idx, op_idx)` prior to a GC/safepoint call and zeroes
-    /// any `%gc_frame` slots whose SSA values are no longer live across `site_key`.
+    /// Records a frametable entry for `(b_idx, op_idx)` prior to an unconditional GC/safepoint call
+    /// and zeroes any `%gc_frame` slots whose SSA values are no longer live across `site_key`.
     ///
     /// # Arguments
     /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -1343,6 +1398,44 @@ impl FnEmitState {
         mctx: &mut ModuleEmitCtx,
         plan: &GcLivenessPlan,
         site_key: (usize, usize),
+    ) {
+        self.pre_safepoint_scoped(mctx, plan, site_key, SafepointBranchScope::Unconditional);
+    }
+
+    /// Zeroes dead `%gc_frame` slots inside a conditional cold `@olang_rt_call_gc` branch without
+    /// marking them cleared on the non-collecting fast-path continuation.
+    ///
+    /// # Arguments
+    /// * `mctx` - Module [`ModuleEmitCtx`].
+    /// * `plan` - Function [`GcLivenessPlan`].
+    /// * `site_key` - `(block_idx, op_idx)` key.
+    fn pre_safepoint_cold(
+        &mut self,
+        mctx: &mut ModuleEmitCtx,
+        plan: &GcLivenessPlan,
+        site_key: (usize, usize),
+    ) {
+        self.pre_safepoint_scoped(
+            mctx,
+            plan,
+            site_key,
+            SafepointBranchScope::ConditionalColdPath,
+        );
+    }
+
+    /// Implementation of [`Self::pre_safepoint`] and [`Self::pre_safepoint_cold`] parameterized by `scope`.
+    ///
+    /// # Arguments
+    /// * `mctx` - Module [`ModuleEmitCtx`].
+    /// * `plan` - Function [`GcLivenessPlan`].
+    /// * `site_key` - `(block_idx, op_idx)` key.
+    /// * `scope` - [`SafepointBranchScope`] governing `active_root_ids` pruning.
+    fn pre_safepoint_scoped(
+        &mut self,
+        mctx: &mut ModuleEmitCtx,
+        plan: &GcLivenessPlan,
+        site_key: (usize, usize),
+        scope: SafepointBranchScope,
     ) {
         if self.gc_mode == GcRootLoweringMode::StatepointStackmaps {
             return;
@@ -1355,20 +1448,25 @@ impl FnEmitState {
             .filter(|id| !live_here.is_some_and(|set| set.contains(id)))
             .collect();
         if !dead_ids.is_empty() {
+            let vkw = self.volatile_kw();
             let z = self.fresh_val();
             self.lines
                 .push(format!("    {z} = llvm.mlir.constant(0 : i64) : i64"));
             for dead_id in dead_ids {
-                self.active_root_ids.remove(&dead_id);
+                if scope == SafepointBranchScope::Unconditional {
+                    self.active_root_ids.remove(&dead_id);
+                }
                 let sp = self
                     .root_slot_ptrs
                     .get(&dead_id)
                     .cloned()
                     .unwrap_or_default();
-                self.lines.push(format!(
-                    "    llvm.store volatile {z}, {sp} : i64, !llvm.ptr"
-                ));
+                self.lines
+                    .push(format!("    llvm.store{vkw} {z}, {sp} : i64, !llvm.ptr"));
             }
+        }
+        if self.gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+            return;
         }
         let mut bitmap: u64 = 0;
         for ssa_id in live_here.into_iter().flatten() {
@@ -1459,6 +1557,7 @@ fn format_tail_attr(
     let can_musttail = st.fn_cconv == callee_cc
         && match st.gc_mode {
             GcRootLoweringMode::ShadowStackFallback => true,
+            GcRootLoweringMode::WasmLinearShadowStack => st.stack_block_ptrs.is_empty(),
             GcRootLoweringMode::StatepointStackmaps => {
                 callee_leaf == GcLeafStatus::GcLeaf
                     && st.gc_leaf_fns.contains(&st.fn_sym)
@@ -1530,7 +1629,7 @@ fn emit_inline_bump_alloc(
 
     // Cold minor-GC slow-path:
     st.lines.push(format!("  {slow_lbl}:"));
-    st.pre_safepoint(mctx, plan, site_key);
+    st.pre_safepoint_cold(mctx, plan, site_key);
     st.lines.push(format!(
         "    llvm.call @olang_rt_call_gc({ds_name}, {byte_size_name}) : (!llvm.ptr, i64) -> ()"
     ));
@@ -2152,7 +2251,7 @@ fn emit_caml_modify_llvm(
     st.lines.push(format!("    llvm.br {cont_b}"));
 
     st.lines.push(format!("  {slow_b}:"));
-    st.pre_safepoint(mctx, plan, site_key);
+    st.pre_safepoint_cold(mctx, plan, site_key);
     st.lines.push(format!(
         "    llvm.call @caml_modify({fptr}, {vv}) : ({ptr_ty}, {vt}) -> ()"
     ));
@@ -2296,7 +2395,7 @@ fn emit_poll_safepoint_llvm(
     ));
 
     st.lines.push(format!("  {slow_b}:"));
-    st.pre_safepoint(mctx, plan, site_key);
+    st.pre_safepoint_cold(mctx, plan, site_key);
     let z0 = st.fresh_val();
     st.lines
         .push(format!("    {z0} = llvm.mlir.constant(0 : i64) : i64"));
@@ -3760,6 +3859,160 @@ fn emit_atomic_faa_llvm(
     st.define_typed(res.id, prev, "i64", plan);
 }
 
+/// Resolves formal LLVM C-ABI argument types and coerced SSA names for `oml.c_call_noalloc`,
+/// unpacking `c_arg_tys` when heterogeneous arguments were packed into `i64` for IRDL verification.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `args` - Variadic `oml.c_call_noalloc` argument [`SsaVal`] slice (excluding `callee_ptr`).
+/// * `attrs` - Operation attribute slice.
+///
+/// # Returns
+/// Pair `(arg_llvm_types, coerced_arg_ssa_names)`.
+fn resolve_c_call_noalloc_args(
+    st: &mut FnEmitState,
+    args: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
+) -> (Vec<&'static str>, Vec<String>) {
+    let packed_tys: Vec<&str> = match find_attr(attrs, "c_arg_tys") {
+        Some(MlirAttr::Str(s)) => s.split(',').collect(),
+        _ => Vec::new(),
+    };
+    let mut arg_tys = Vec::with_capacity(args.len());
+    let mut arg_names = Vec::with_capacity(args.len());
+    for (idx, &a_s) in args.iter().enumerate() {
+        let aty = match packed_tys.get(idx).copied() {
+            Some("f64") => "f64",
+            Some("i32") => "i32",
+            _ => lower_oml_type_to_llvm_str_with_mode(
+                a_s.ty,
+                GcRootLoweringMode::ShadowStackFallback,
+            ),
+        };
+        arg_tys.push(aty);
+        arg_names.push(st.use_as_ty(a_s, aty));
+    }
+    (arg_tys, arg_names)
+}
+
+/// Lowers `oml.c_call_noalloc` (including `c_ret_void`, `wasm_may_gc`, and `[@@wasm_import]` passthroughs).
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `operands` - `[callee_ptr, args...]`.
+/// * `results` - `[res]`.
+/// * `attrs` - Operation attributes (`c_ret_void`, `wasm_may_gc`, `wasm_import_module`, `wasm_import_name`).
+fn emit_c_call_noalloc_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    site_key: (usize, usize),
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
+) {
+    let c_s = oml_op_at(operands, 0);
+    let res = oml_op_at(results, 0);
+    let args = operands.get(1..).unwrap_or_default();
+    if args.is_empty()
+        && st.known_c_syms.get(&c_s.id).map(String::as_str) == Some("caml_domain_state_ptr")
+        && let Some(cached_ds) = st.cached_domain_state_ptr.clone()
+    {
+        st.define_typed(res.id, cached_ds, "!llvm.ptr", plan);
+        return;
+    }
+    let (arg_tys, arg_names) = resolve_c_call_noalloc_args(st, args, attrs);
+    let is_void = matches!(
+        find_attr(attrs, "c_ret_void"),
+        Some(MlirAttr::Flag(AttrFlag::Enabled))
+    );
+    let may_gc = matches!(
+        find_attr(attrs, "wasm_may_gc"),
+        Some(MlirAttr::Flag(AttrFlag::Enabled))
+    );
+    let wasm_imp = if let Some(MlirAttr::Str(m)) = find_attr(attrs, "wasm_import_module")
+        && let Some(MlirAttr::Str(n)) = find_attr(attrs, "wasm_import_name")
+    {
+        Some((m.clone(), n.clone()))
+    } else {
+        None
+    };
+    let leaf = if may_gc {
+        GcLeafAttr::MayCollect
+    } else {
+        GcLeafAttr::LeafNoGc
+    };
+    if may_gc {
+        st.pre_safepoint(mctx, plan, site_key);
+    }
+    if is_void {
+        if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned() {
+            mctx.register_extern_fn_full(
+                &sym,
+                &arg_tys,
+                None,
+                leaf,
+                LlvmCallingConv::Ccc,
+                wasm_imp,
+            );
+            st.lines.push(format!(
+                "    llvm.call @{sym}({}) : ({}) -> ()",
+                arg_names.join(", "),
+                arg_tys.join(", ")
+            ));
+        } else {
+            let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
+            st.lines.push(format!(
+                "    llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> ()",
+                arg_names.join(", "),
+                arg_tys.join(", ")
+            ));
+        }
+        if may_gc {
+            st.post_safepoint(plan, site_key);
+        }
+        let unit_v = st.fresh_val();
+        st.lines
+            .push(format!("    {unit_v} = llvm.mlir.constant(1 : i64) : i64"));
+        let dst_ty = st.preferred_ssa_ty(res, plan);
+        let coerced = st.coerce_ssa(unit_v, "i64", dst_ty);
+        st.define_typed(res.id, coerced, dst_ty, plan);
+        return;
+    }
+    let ret_ty =
+        lower_oml_type_to_llvm_str_with_mode(res.ty, GcRootLoweringMode::ShadowStackFallback);
+    let out = st.fresh_val();
+    if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned() {
+        mctx.register_extern_fn_full(
+            &sym,
+            &arg_tys,
+            Some(ret_ty),
+            leaf,
+            LlvmCallingConv::Ccc,
+            wasm_imp,
+        );
+        st.lines.push(format!(
+            "    {out} = llvm.call @{sym}({}) : ({}) -> {ret_ty}",
+            arg_names.join(", "),
+            arg_tys.join(", ")
+        ));
+    } else {
+        let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
+        st.lines.push(format!(
+            "    {out} = llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> {ret_ty}",
+            arg_names.join(", "),
+            arg_tys.join(", ")
+        ));
+    }
+    if may_gc {
+        st.post_safepoint(plan, site_key);
+    }
+    st.define_typed(res.id, out, ret_ty, plan);
+}
+
 /// Lowers `c_call_noalloc`, `c_call_gc`, exception traps, `const_block_global`, `frametable_anchor`,
 /// and embedded `llvm.*` scalar/float ops.
 ///
@@ -3780,40 +4033,7 @@ fn emit_ffi_exn_and_scalar_llvm_op(
 
     match op_name {
         "oml.c_call_noalloc" => {
-            let c_s = oml_op_at(operands, 0);
-            let res = oml_op_at(results, 0);
-            let args = operands.get(1..).unwrap_or_default();
-            let mut arg_tys = Vec::with_capacity(args.len());
-            let mut arg_names = Vec::with_capacity(args.len());
-            for &a_s in args {
-                let aty = lower_oml_type_to_llvm_str_with_mode(
-                    a_s.ty,
-                    GcRootLoweringMode::ShadowStackFallback,
-                );
-                arg_tys.push(aty);
-                arg_names.push(st.use_as_ty(a_s, aty));
-            }
-            let ret_ty = lower_oml_type_to_llvm_str_with_mode(
-                res.ty,
-                GcRootLoweringMode::ShadowStackFallback,
-            );
-            let out = st.fresh_val();
-            if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned() {
-                mctx.require_leaf_rt_fn(&sym, &arg_tys, Some(ret_ty));
-                st.lines.push(format!(
-                    "    {out} = llvm.call @{sym}({}) : ({}) -> {ret_ty}",
-                    arg_names.join(", "),
-                    arg_tys.join(", ")
-                ));
-            } else {
-                let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
-                st.lines.push(format!(
-                    "    {out} = llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> {ret_ty}",
-                    arg_names.join(", "),
-                    arg_tys.join(", ")
-                ));
-            }
-            st.define_typed(res.id, out, ret_ty, plan);
+            emit_c_call_noalloc_llvm(mctx, st, plan, site_key, operands, results, attrs);
         }
         "oml.c_call_gc" => {
             let ds_s = oml_op_at(operands, 0);
@@ -3914,13 +4134,17 @@ fn emit_exn_and_scalar_llvm_op(
             let ds_s = oml_op_at(operands, 0);
             let exn_s = oml_op_at(operands, 1);
             let res = oml_op_at(results, 0);
-            mctx.require_rt_fn("olang_rt_raise", &["!llvm.ptr", vt], Some(vt));
+            mctx.require_rt_fn("olang_rt_raise", &["!llvm.ptr", vt], None);
             let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
             let exn_v = st.use_as_val_ty(exn_s);
-            let out = st.fresh_val();
             st.lines.push(format!(
-                "    {out} = llvm.call @olang_rt_raise({ds_v}, {exn_v}) : (!llvm.ptr, {vt}) -> {vt}"
+                "    llvm.call @olang_rt_raise({ds_v}, {exn_v}) : (!llvm.ptr, {vt}) -> ()"
             ));
+            let unit_i64 = st.fresh_val();
+            st.lines.push(format!(
+                "    {unit_i64} = llvm.mlir.constant(1 : i64) : i64"
+            ));
+            let out = st.coerce_ssa(unit_i64, "i64", vt);
             st.define_typed(res.id, out, vt, plan);
         }
         "oml.const_block_global" => {
@@ -4132,19 +4356,229 @@ enum DomainArgPresence {
     Absent,
 }
 
-/// Allocates and zero-initializes `%gc_frame` stack root slots in the entry block when `root_slots` is non-empty,
-/// linking a `CamlRootsBlock` onto `CamlDomainState::local_roots` when `domain_arg == DomainArgPresence::Present`.
+/// Collects root SSA IDs in `plan.root_slots` guaranteed to be defined and spilled in `^entry`
+/// prior to the first GC safepoint or CFG branch terminator.
+///
+/// # Arguments
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `gc_leaf_fns` - Intra-module `GcLeaf` function symbols.
+///
+/// # Returns
+/// Set of root SSA IDs needing no upfront zero-initialization store in `^entry`.
+fn collect_pre_safepoint_initialized_roots(
+    fn_spec: &FunctionSpec,
+    plan: &GcLivenessPlan,
+    gc_leaf_fns: &BTreeSet<String>,
+) -> BTreeSet<u32> {
+    let mut pre_init = BTreeSet::new();
+    for entry_blk in fn_spec.blocks.iter().take(1) {
+        for arg in &entry_blk.args {
+            if plan.root_slots.contains_key(&arg.id) {
+                pre_init.insert(arg.id);
+            }
+        }
+        for op in &entry_blk.ops {
+            if is_gc_safepoint_op(op, &plan.static_closures, gc_leaf_fns)
+                || matches!(
+                    op,
+                    OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. }
+                )
+            {
+                break;
+            }
+            let mut defs = BTreeSet::new();
+            collect_op_defs(op, &mut defs);
+            for d in defs {
+                if plan.root_slots.contains_key(&d) {
+                    pre_init.insert(d);
+                }
+            }
+        }
+    }
+    pre_init
+}
+
+/// Emits a single coalesced `(8 + K) x i64` `[CamlRootsBlock | root_slots]` linear shadow-stack
+/// `alloca` and 64-bit `AbiPtr64` `local_roots` linking for [`GcRootLoweringMode::WasmLinearShadowStack`].
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `plan` - Function [`GcLivenessPlan`] with `K = plan.root_slots.len() >= 1`.
+/// * `domain_arg` - [`DomainArgPresence`] indicating whether `%arg0` is `*mut CamlDomainState`.
+fn init_wasm_coalesced_shadow_frame(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    fn_spec: &FunctionSpec,
+    plan: &GcLivenessPlan,
+    domain_arg: DomainArgPresence,
+) {
+    let pre_init = collect_pre_safepoint_initialized_roots(fn_spec, plan, &st.gc_leaf_fns);
+    let count = plan.root_slots.len();
+    let total_words = 8_usize.saturating_add(count);
+    let (tot_v, rb_v, zero_v) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
+    st.lines.push(format!(
+        "    {tot_v} = llvm.mlir.constant({total_words} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {rb_v} = llvm.alloca {tot_v} x i64 {{alignment = 8 : i64}} : (i64) -> !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {zero_v} = llvm.mlir.constant(0 : i64) : i64"));
+    for (&ssa_id, &slot) in &plan.root_slots {
+        let word_idx = 8_usize.saturating_add(usize::try_from(slot).unwrap_or(0));
+        let (sc, sp) = (st.fresh_val(), st.fresh_val());
+        st.lines.push(format!(
+            "    {sc} = llvm.mlir.constant({word_idx} : i64) : i64"
+        ));
+        st.lines.push(format!(
+            "    {sp} = llvm.getelementptr inbounds {rb_v}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+        if !pre_init.contains(&ssa_id) {
+            st.lines
+                .push(format!("    llvm.store {zero_v}, {sp} : i64, !llvm.ptr"));
+        }
+        st.root_slot_ptrs.insert(ssa_id, sp);
+    }
+    let ds_ptr = match domain_arg {
+        DomainArgPresence::Present => String::from("%arg0"),
+        DomainArgPresence::Absent => {
+            mctx.require_leaf_rt_fn("caml_domain_state_ptr", &[], Some("!llvm.ptr"));
+            let ds = st.fresh_val();
+            st.lines.push(format!(
+                "    {ds} = llvm.call @caml_domain_state_ptr() : () -> !llvm.ptr"
+            ));
+            st.cached_domain_state_ptr = Some(ds.clone());
+            ds
+        }
+    };
+    link_wasm_coalesced_roots_header(st, &ds_ptr, &rb_v, count, &zero_v);
+}
+
+/// Initializes the 8-word `CamlRootsBlock` prefix of `rb_v` and links it into `ds_ptr[9]` (`AbiPtr64`).
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
-/// * `root_slots` - Assigned `(ssa_id -> slot_idx)` map from `GcLivenessPlan`.
+/// * `ds_ptr` - `*mut CamlDomainState` `!llvm.ptr` SSA name.
+/// * `rb_v` - Coalesced `[CamlRootsBlock | root_slots]` `!llvm.ptr` SSA name.
+/// * `count` - Root slot count `K >= 1`.
+/// * `zero_v` - Zero `i64` constant SSA name.
+fn link_wasm_coalesced_roots_header(
+    st: &mut FnEmitState,
+    ds_ptr: &str,
+    rb_v: &str,
+    count: usize,
+    zero_v: &str,
+) {
+    for z_idx in 4..8 {
+        let (zi_c, zi_p) = (st.fresh_val(), st.fresh_val());
+        st.lines.push(format!(
+            "    {zi_c} = llvm.mlir.constant({z_idx} : i64) : i64"
+        ));
+        st.lines.push(format!(
+            "    {zi_p} = llvm.getelementptr inbounds {rb_v}[{zi_c}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+        st.lines
+            .push(format!("    llvm.store {zero_v}, {zi_p} : i64, !llvm.ptr"));
+    }
+    let (nine_v, lr_slot, prev_lr, one_v, ntables_p) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    let (two_v, cnt_v, nitems_p, three_v, rb_t0) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    let (eight_v, slots_p, slots_i64, rb_i64) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    st.lines
+        .push(format!("    {nine_v} = llvm.mlir.constant(9 : i64) : i64"));
+    st.lines.push(format!(
+        "    {lr_slot} = llvm.getelementptr inbounds {ds_ptr}[{nine_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {prev_lr} = llvm.load {lr_slot} : !llvm.ptr -> i64"
+    ));
+    st.lines
+        .push(format!("    llvm.store {prev_lr}, {rb_v} : i64, !llvm.ptr"));
+    st.lines
+        .push(format!("    {one_v} = llvm.mlir.constant(1 : i64) : i64"));
+    st.lines.push(format!(
+        "    {ntables_p} = llvm.getelementptr inbounds {rb_v}[{one_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {one_v}, {ntables_p} : i64, !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {two_v} = llvm.mlir.constant(2 : i64) : i64"));
+    st.lines.push(format!(
+        "    {cnt_v} = llvm.mlir.constant({count} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {nitems_p} = llvm.getelementptr inbounds {rb_v}[{two_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {cnt_v}, {nitems_p} : i64, !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {three_v} = llvm.mlir.constant(3 : i64) : i64"));
+    st.lines.push(format!(
+        "    {rb_t0} = llvm.getelementptr inbounds {rb_v}[{three_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines
+        .push(format!("    {eight_v} = llvm.mlir.constant(8 : i64) : i64"));
+    st.lines.push(format!(
+        "    {slots_p} = llvm.getelementptr inbounds {rb_v}[{eight_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {slots_i64} = llvm.ptrtoint {slots_p} : !llvm.ptr to i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {slots_i64}, {rb_t0} : i64, !llvm.ptr"
+    ));
+    st.lines.push(format!(
+        "    {rb_i64} = llvm.ptrtoint {rb_v} : !llvm.ptr to i64"
+    ));
+    st.lines.push(format!(
+        "    llvm.store {rb_i64}, {lr_slot} : i64, !llvm.ptr"
+    ));
+    st.local_roots_restore = Some((lr_slot, prev_lr));
+}
+
+/// Allocates and zero-initializes `%gc_frame` stack root slots in the entry block when `plan.root_slots` is non-empty,
+/// linking a `CamlRootsBlock` onto `CamlDomainState::local_roots`.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `plan` - Function [`GcLivenessPlan`].
 /// * `domain_arg` - [`DomainArgPresence`] indicating whether `%arg0` is `*mut CamlDomainState`.
 fn init_gc_frame_alloca(
+    mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
-    root_slots: &BTreeMap<u32, u32>,
+    fn_spec: &FunctionSpec,
+    plan: &GcLivenessPlan,
     domain_arg: DomainArgPresence,
 ) {
+    let root_slots = &plan.root_slots;
     if root_slots.is_empty() {
+        return;
+    }
+    if st.gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+        init_wasm_coalesced_shadow_frame(mctx, st, fn_spec, plan, domain_arg);
         return;
     }
     let count = root_slots.len();
@@ -4574,6 +5008,7 @@ fn new_fn_emit_state(
         gc_leaf_fns: gc_leaf_fns.clone(),
         root_slot_ptrs: BTreeMap::new(),
         local_roots_restore: None,
+        cached_domain_state_ptr: None,
         scratch_arg_buf: None,
         tail_loop_param_tys: None,
         emitted_self_tail_br: false,
@@ -4585,31 +5020,67 @@ fn new_fn_emit_state(
     }
 }
 
-/// Selects the `llvm.func` GC, `gc-leaf-function`, and synchronous `uwtable_kind` attribute suffix.
+/// Escapes `\` and `"` inside an MLIR string attribute literal body.
+///
+/// # Arguments
+/// * `raw` - Unescaped string slice.
+///
+/// # Returns
+/// Escaped string safe for embedding inside `"..."` in textual MLIR.
+fn escape_mlir_str_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Selects the `llvm.func` GC, `gc-leaf-function`, `wasm-export-name`, and `uwtable_kind` attribute suffix.
 ///
 /// # Arguments
 /// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `status` - Function [`GcLeafStatus`].
-/// * `has_any_safepoint` - Whether the function body contains any GC safepoint site.
+/// * `wasm_export` - Optional `[@@wasm_export]` symbol name.
 ///
 /// # Returns
-/// Static attribute suffix carrying `#llvm.uwtableKind<sync>` alongside GC attributes.
-const fn format_llvm_func_gc_attr(
+/// Formatted ` attributes {...}` suffix (empty under `WasmLinearShadowStack` without `wasm_export`).
+fn format_llvm_func_gc_attr(
     gc_mode: GcRootLoweringMode,
     status: GcLeafStatus,
-    has_any_safepoint: bool,
-) -> &'static str {
-    let _ = has_any_safepoint;
+    wasm_export: Option<&str>,
+) -> String {
+    if let Some(exp) = wasm_export {
+        let esc = escape_mlir_str_literal(exp);
+        return match (gc_mode, status) {
+            (GcRootLoweringMode::WasmLinearShadowStack, _) => {
+                format!(r#" attributes {{passthrough = [["wasm-export-name", "{esc}"]]}}"#)
+            }
+            (GcRootLoweringMode::ShadowStackFallback, _) => format!(
+                r#" attributes {{passthrough = [["wasm-export-name", "{esc}"]], uwtable_kind = #llvm.uwtableKind<sync>}}"#
+            ),
+            (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => format!(
+                r#" attributes {{passthrough = ["gc-leaf-function", ["wasm-export-name", "{esc}"]], uwtable_kind = #llvm.uwtableKind<sync>}}"#
+            ),
+            (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => format!(
+                r#" attributes {{garbageCollector = "statepoint-example", passthrough = [["wasm-export-name", "{esc}"]], uwtable_kind = #llvm.uwtableKind<sync>}}"#
+            ),
+        };
+    }
     match (gc_mode, status) {
-        (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => {
-            r#" attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}"#
-        }
-        (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => {
-            r#" attributes {garbageCollector = "statepoint-example", uwtable_kind = #llvm.uwtableKind<sync>}"#
-        }
+        (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => String::from(
+            r#" attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}"#,
+        ),
+        (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => String::from(
+            r#" attributes {garbageCollector = "statepoint-example", uwtable_kind = #llvm.uwtableKind<sync>}"#,
+        ),
         (GcRootLoweringMode::ShadowStackFallback, _) => {
-            " attributes {uwtable_kind = #llvm.uwtableKind<sync>}"
+            String::from(" attributes {uwtable_kind = #llvm.uwtableKind<sync>}")
         }
+        (GcRootLoweringMode::WasmLinearShadowStack, _) => String::new(),
     }
 }
 
@@ -4689,7 +5160,8 @@ fn emit_llvm_function(
     } else {
         GcLeafStatus::MayTriggerGc
     };
-    let gc_attr = format_llvm_func_gc_attr(gc_mode, leaf_status, plan.has_any_safepoint);
+    let wasm_export_opt = fn_wasm_export_name(fn_spec);
+    let gc_attr = format_llvm_func_gc_attr(gc_mode, leaf_status, wasm_export_opt.as_deref());
     st.lines.push(format!(
         "  llvm.func {linkage}{cc_str}@{}({}){ret_sig}{gc_attr} {{",
         fn_spec.sym_name,
@@ -4701,7 +5173,7 @@ fn emit_llvm_function(
     } else {
         DomainArgPresence::Absent
     };
-    init_gc_frame_alloca(&mut st, &plan.root_slots, domain_arg);
+    init_gc_frame_alloca(mctx, &mut st, fn_spec, &plan, domain_arg);
     init_stack_block_allocas(&mut st, &plan.stack_blocks);
     init_scratch_arg_alloca(&mut st, max_scratch_words);
 
@@ -5033,10 +5505,12 @@ pub fn convert_oml_to_llvm_text_with_mode(
             .first()
             .map(|&t| lower_oml_type_to_llvm_str_with_mode(t, gc_mode));
         module_fns.insert(f.sym_name.clone(), (ptys, rty));
-        fn_cconvs.insert(
-            f.sym_name.clone(),
-            classify_oml_fn_calling_conv(&f.sym_name, f.visibility, !f.blocks.is_empty()),
-        );
+        let cconv = if fn_wasm_export_name(f).is_some() {
+            LlvmCallingConv::Ccc
+        } else {
+            classify_oml_fn_calling_conv(&f.sym_name, f.visibility, !f.blocks.is_empty())
+        };
+        fn_cconvs.insert(f.sym_name.clone(), cconv);
     }
 
     let mut mctx = ModuleEmitCtx {
@@ -5069,29 +5543,30 @@ pub fn convert_oml_to_llvm_text_with_mode(
     let ft_sym = format!("olang_frametable_{sanitized_unit}");
     mctx.extern_globals.remove(&ft_sym);
 
-    let mut ft_words: Vec<i64> = Vec::with_capacity(
-        mctx.frametable_sites
-            .len()
-            .saturating_mul(3)
-            .saturating_add(1),
-    );
-    ft_words.push(i64::try_from(mctx.frametable_sites.len()).unwrap_or(0));
-    for entry in &mctx.frametable_sites {
-        let packed_loc = (i64::from(entry.fn_index) << 32) | i64::from(entry.site_index);
-        ft_words.push(packed_loc);
-        ft_words.push(i64::from(entry.num_frame_slots));
-        ft_words.push(i64::from_ne_bytes(entry.live_root_bitmap.to_ne_bytes()));
-    }
-    let ft_len = ft_words.len();
-    let ft_csv: Vec<String> = ft_words.iter().map(ToString::to_string).collect();
-
     let lf = char::from_u32(10).unwrap_or(' ');
     let mut out = format!("module {{{lf}");
-    let _ = write!(
-        out,
-        "  llvm.mlir.global external constant @{ft_sym}(dense<[{}]> : tensor<{ft_len}xi64>) {{addr_space = 0 : i32}} : !llvm.array<{ft_len} x i64>{lf}",
-        ft_csv.join(", ")
-    );
+    if gc_mode != GcRootLoweringMode::WasmLinearShadowStack {
+        let mut ft_words: Vec<i64> = Vec::with_capacity(
+            mctx.frametable_sites
+                .len()
+                .saturating_mul(3)
+                .saturating_add(1),
+        );
+        ft_words.push(i64::try_from(mctx.frametable_sites.len()).unwrap_or(0));
+        for entry in &mctx.frametable_sites {
+            let packed_loc = (i64::from(entry.fn_index) << 32) | i64::from(entry.site_index);
+            ft_words.push(packed_loc);
+            ft_words.push(i64::from(entry.num_frame_slots));
+            ft_words.push(i64::from_ne_bytes(entry.live_root_bitmap.to_ne_bytes()));
+        }
+        let ft_len = ft_words.len();
+        let ft_csv: Vec<String> = ft_words.iter().map(ToString::to_string).collect();
+        let _ = write!(
+            out,
+            "  llvm.mlir.global external constant @{ft_sym}(dense<[{}]> : tensor<{ft_len}xi64>) {{addr_space = 0 : i32}} : !llvm.array<{ft_len} x i64>{lf}",
+            ft_csv.join(", ")
+        );
+    }
 
     emit_module_globals_and_externs(&mut out, &mut mctx, gc_mode, lf);
 
@@ -5104,7 +5579,104 @@ pub fn convert_oml_to_llvm_text_with_mode(
     (out, mctx.frametable_sites)
 }
 
+/// Distinguishes unconditional safepoints from conditional cold `@olang_rt_call_gc` branches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SafepointBranchScope {
+    /// Safepoint dominates continuation within the block (`active_root_ids` may drop zeroed dead slots).
+    Unconditional,
+    /// Safepoint sits inside a conditional cold GC slow-path (`active_root_ids` must retain dead slots).
+    ConditionalColdPath,
+}
+
+/// Coerces an MLIR `llvm` dialect SSA `name` from `from_ty` to `to_ty`, appending conversion ops into `lines`.
+///
+/// # Arguments
+/// * `lines` - Destination MLIR instruction line buffer.
+/// * `next_tmp` - Monotonic `%tN` temporary counter.
+/// * `name` - Source SSA value `%name`.
+/// * `from_ty` - Source MLIR `llvm` dialect type.
+/// * `to_ty` - Target MLIR `llvm` dialect type.
+///
+/// # Returns
+/// Textual SSA `%name` of type `to_ty`.
+fn coerce_llvm_dialect_val(
+    lines: &mut Vec<String>,
+    next_tmp: &mut u32,
+    name: String,
+    from_ty: &'static str,
+    to_ty: &'static str,
+) -> String {
+    if from_ty == to_ty {
+        return name;
+    }
+    let mut mint = || {
+        let id = *next_tmp;
+        *next_tmp = next_tmp.saturating_add(1);
+        format!("%t{id}")
+    };
+    match (from_ty, to_ty) {
+        ("!llvm.ptr" | "!llvm.ptr<1>", "i64") => {
+            let out = mint();
+            lines.push(format!(
+                "    {out} = llvm.ptrtoint {name} : {from_ty} to i64"
+            ));
+            out
+        }
+        ("i64", "!llvm.ptr" | "!llvm.ptr<1>") => {
+            let out = mint();
+            lines.push(format!("    {out} = llvm.inttoptr {name} : i64 to {to_ty}"));
+            out
+        }
+        ("!llvm.ptr", "!llvm.ptr<1>") | ("!llvm.ptr<1>", "!llvm.ptr") => {
+            let mid = mint();
+            let out = mint();
+            lines.push(format!(
+                "    {mid} = llvm.ptrtoint {name} : {from_ty} to i64"
+            ));
+            lines.push(format!("    {out} = llvm.inttoptr {mid} : i64 to {to_ty}"));
+            out
+        }
+        ("i1" | "i8" | "i32", "i64") => {
+            let out = mint();
+            lines.push(format!("    {out} = llvm.zext {name} : {from_ty} to i64"));
+            out
+        }
+        ("i1" | "i8" | "i32", "!llvm.ptr" | "!llvm.ptr<1>") => {
+            let wide = mint();
+            let out = mint();
+            lines.push(format!("    {wide} = llvm.zext {name} : {from_ty} to i64"));
+            lines.push(format!("    {out} = llvm.inttoptr {wide} : i64 to {to_ty}"));
+            out
+        }
+        ("i64", "i1" | "i8" | "i32") => {
+            let out = mint();
+            lines.push(format!("    {out} = llvm.trunc {name} : i64 to {to_ty}"));
+            out
+        }
+        ("!llvm.ptr" | "!llvm.ptr<1>", "i1" | "i8" | "i32") => {
+            let mid = mint();
+            let out = mint();
+            lines.push(format!(
+                "    {mid} = llvm.ptrtoint {name} : {from_ty} to i64"
+            ));
+            lines.push(format!("    {out} = llvm.trunc {mid} : i64 to {to_ty}"));
+            out
+        }
+        _ => {
+            let out = mint();
+            lines.push(format!(
+                "    {out} = llvm.bitcast {name} : {from_ty} to {to_ty}"
+            ));
+            out
+        }
+    }
+}
+
 /// Emits synthesized `internal` `ccc`-to-`tailcc` closure and function-pointer shims into `out`.
+///
+/// OCaml closure entry shims (`%arg0: !llvm.ptr` domain state + value result) always expose the uniform
+/// `(!llvm.ptr, val_ty, ...) -> val_ty` indirect-call ABI expected by `olang_rt_apply*` and inline closure
+/// dispatch, coercing any `!llvm.ptr` / unboxed capture or result types across the `tailcc` call.
 ///
 /// # Arguments
 /// * `out` - Output MLIR buffer.
@@ -5117,30 +5689,62 @@ fn emit_closure_ccc_shims(
     gc_mode: GcRootLoweringMode,
     lf: char,
 ) {
+    let val_ty = lower_oml_type_to_llvm_str_with_mode(MlirType::Oml(OmlType::Value), gc_mode);
     for shim in mctx.closure_shims.values() {
-        let header_params: Vec<String> = shim
-            .params
-            .iter()
-            .enumerate()
-            .map(|(i, &pty)| format!("%arg{i}: {pty}"))
-            .collect();
-        let call_args: Vec<String> = (0..shim.params.len()).map(|i| format!("%arg{i}")).collect();
-        let ret_sig = shim.ret.map_or_else(String::new, |rt| format!(" -> {rt}"));
-        let gc_attr = format_llvm_func_gc_attr(gc_mode, shim.leaf_status, true);
+        let is_ocaml_clos = shim.ret.is_some();
+        let mut body_lines = Vec::new();
+        let mut next_tmp = 0_u32;
+        let mut header_params = Vec::with_capacity(shim.params.len());
+        let mut call_args = Vec::with_capacity(shim.params.len());
+        for (i, &pty) in shim.params.iter().enumerate() {
+            let ext_ty = if is_ocaml_clos && i > 0 { val_ty } else { pty };
+            let arg_name = format!("%arg{i}");
+            header_params.push(format!("{arg_name}: {ext_ty}"));
+            call_args.push(coerce_llvm_dialect_val(
+                &mut body_lines,
+                &mut next_tmp,
+                arg_name,
+                ext_ty,
+                pty,
+            ));
+        }
+        let shim_ret = if is_ocaml_clos {
+            Some(val_ty)
+        } else {
+            shim.ret
+        };
+        let ret_sig = shim_ret.map_or_else(String::new, |rt| format!(" -> {rt}"));
+        let gc_attr = format_llvm_func_gc_attr(gc_mode, shim.leaf_status, None);
         let _ = write!(
             out,
             "  llvm.func internal @{}({}){ret_sig}{gc_attr} {{{lf}",
             shim.shim_sym,
             header_params.join(", ")
         );
-        if let Some(rt) = shim.ret {
+        for line in &body_lines {
+            let _ = write!(out, "{line}{lf}");
+        }
+        if let (Some(rt), Some(ext_rt)) = (shim.ret, shim_ret) {
+            let tail_kw = if rt == ext_rt { " tail" } else { "" };
             let _ = write!(
                 out,
-                "    %0 = llvm.call tailcc tail @{}({}) : ({}) -> {rt}{lf}    llvm.return %0 : {rt}{lf}",
+                "    %0 = llvm.call tailcc{tail_kw} @{}({}) : ({}) -> {rt}{lf}",
                 shim.target_sym,
                 call_args.join(", "),
                 shim.params.join(", ")
             );
+            let mut ret_lines = Vec::new();
+            let ret_val = coerce_llvm_dialect_val(
+                &mut ret_lines,
+                &mut next_tmp,
+                String::from("%0"),
+                rt,
+                ext_rt,
+            );
+            for line in &ret_lines {
+                let _ = write!(out, "{line}{lf}");
+            }
+            let _ = write!(out, "    llvm.return {ret_val} : {ext_rt}{lf}");
         } else {
             let _ = write!(
                 out,
@@ -5190,7 +5794,7 @@ fn emit_module_globals_and_externs(
         let closinfo = (*arity << 1) | 1;
         let _ = write!(
             out,
-            "  llvm.mlir.global internal constant @{csym}() {{addr_space = 0 : i32, alignment = 8 : i64}} : !llvm.struct<(i64, !llvm.ptr, i64)> {{{lf}    %0 = llvm.mlir.constant({clos_hdr_word} : i64) : i64{lf}    %1 = llvm.mlir.addressof @{code_sym} : !llvm.ptr{lf}    %2 = llvm.mlir.constant({closinfo} : i64) : i64{lf}    %3 = llvm.mlir.undef : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %4 = llvm.insertvalue %0, %3[0] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %5 = llvm.insertvalue %1, %4[1] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %6 = llvm.insertvalue %2, %5[2] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    llvm.return %6 : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}  }}{lf}"
+            "  llvm.mlir.global internal constant @{csym}() {{addr_space = 0 : i32, alignment = 8 : i64}} : !llvm.struct<(i64, !llvm.ptr, i64)> {{{lf}    %0 = llvm.mlir.constant({clos_hdr_word} : i64) : i64{lf}    %1 = llvm.mlir.addressof @{code_sym} : !llvm.ptr{lf}    %2 = llvm.mlir.constant({closinfo} : i64) : i64{lf}    %3 = llvm.mlir.zero : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %4 = llvm.insertvalue %0, %3[0] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %5 = llvm.insertvalue %1, %4[1] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %6 = llvm.insertvalue %2, %5[2] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    llvm.return %6 : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}  }}{lf}"
         );
     }
 
@@ -5217,17 +5821,28 @@ fn emit_module_globals_and_externs(
         .filter_map(|s| mctx.extern_fns.get(s).map(|sig| (s, sig)))
     {
         let ret_s = sig.ret.map_or_else(String::new, |rt| format!(" -> {rt}"));
-        let leaf_attr = if gc_mode == GcRootLoweringMode::StatepointStackmaps
-            && sig.leaf == GcLeafAttr::LeafNoGc
-        {
-            r#" attributes {passthrough = ["gc-leaf-function"]}"#
+        let mut passthrough_items: Vec<String> = Vec::new();
+        if gc_mode == GcRootLoweringMode::StatepointStackmaps && sig.leaf == GcLeafAttr::LeafNoGc {
+            passthrough_items.push(String::from("\"gc-leaf-function\""));
+        }
+        if let Some((imp_mod, imp_name)) = &sig.wasm_import {
+            let em = escape_mlir_str_literal(imp_mod);
+            let en = escape_mlir_str_literal(imp_name);
+            passthrough_items.push(format!("[\"wasm-import-module\", \"{em}\"]"));
+            passthrough_items.push(format!("[\"wasm-import-name\", \"{en}\"]"));
+        }
+        let ext_attr = if passthrough_items.is_empty() {
+            String::new()
         } else {
-            ""
+            format!(
+                " attributes {{passthrough = [{}]}}",
+                passthrough_items.join(", ")
+            )
         };
         let cc_str = format_func_cconv_prefix(sig.cconv);
         let _ = write!(
             out,
-            "  llvm.func {cc_str}@{esym}({}){ret_s}{leaf_attr}{lf}",
+            "  llvm.func {cc_str}@{esym}({}){ret_s}{ext_attr}{lf}",
             sig.params.join(", ")
         );
     }
@@ -5299,12 +5914,25 @@ pub fn convert_oml_to_llvm_verified_with_mode(
 /// # Returns
 /// `true` when `module` can be constructed directly via [`LlvmDialectBuilder`] without text emission.
 fn is_direct_llvm_builder_module(module: &MlirModuleSpec, gc_mode: GcRootLoweringMode) -> bool {
-    if gc_mode != GcRootLoweringMode::StatepointStackmaps {
+    if !matches!(
+        gc_mode,
+        GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::WasmLinearShadowStack
+    ) {
         return false;
     }
+    let wasm_leaf_set =
+        (gc_mode == GcRootLoweringMode::WasmLinearShadowStack).then(|| compute_gc_leaf_set(module));
     for f in &module.functions {
         if f.blocks.is_empty() {
             continue;
+        }
+        if let Some(leaf_fns) = &wasm_leaf_set
+            && !leaf_fns.contains(&f.sym_name)
+            && !analyze_gc_liveness(f, gc_mode, leaf_fns)
+                .root_slots
+                .is_empty()
+        {
+            return false;
         }
         let param_tys: Vec<&'static str> = f
             .arg_types
@@ -5375,10 +6003,31 @@ type BuilderStackPtrMap<'c, 'r> =
 /// Map of defined in-memory SSA values (`ssa_id -> Value`).
 type BuilderValMap<'c, 'r> = BTreeMap<u32, melior::ir::Value<'c, 'r>>;
 
-/// Maps an [`MlirType`] directly to a `melior::ir::Type<'c>` on `b`.
+/// Returns the heap-block address pointer type (`!llvm.ptr<1>` under statepoints, `!llvm.ptr` otherwise).
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+///
+/// # Returns
+/// Address-space-1 or address-space-0 pointer [`melior::ir::Type`].
+const fn builder_heap_ptr_type<'c>(
+    b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
+) -> melior::ir::Type<'c> {
+    match gc_mode {
+        GcRootLoweringMode::StatepointStackmaps => b.gc_ptr_type(),
+        GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+            b.ptr_type()
+        }
+    }
+}
+
+/// Maps an [`MlirType`] directly to a `melior::ir::Type<'c>` on `b` under `gc_mode`.
+///
+/// # Arguments
+/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `ty` - Source [`MlirType`].
 /// * `is_stack_or_imm` - `(is_stack_blk, is_imm)` overrides for `!oml.value` SSA slots.
 ///
@@ -5386,6 +6035,7 @@ type BuilderValMap<'c, 'r> = BTreeMap<u32, melior::ir::Value<'c, 'r>>;
 /// Corresponding LLVM dialect [`melior::ir::Type`].
 const fn builder_llvm_type<'c>(
     b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
     ty: MlirType,
     is_stack_or_imm: (bool, bool),
 ) -> melior::ir::Type<'c> {
@@ -5404,7 +6054,12 @@ const fn builder_llvm_type<'c>(
         MlirType::Builtin(BuiltinScalarType::F64) => b.f64_type(),
         MlirType::Builtin(BuiltinScalarType::LlvmPtr)
         | MlirType::Oml(OmlType::DomainState | OmlType::Fiber | OmlType::CPtr) => b.ptr_type(),
-        MlirType::Oml(OmlType::Value) | MlirType::Hloml(_) => b.gc_ptr_type(),
+        MlirType::Oml(OmlType::Value) | MlirType::Hloml(_) => match gc_mode {
+            GcRootLoweringMode::StatepointStackmaps => b.gc_ptr_type(),
+            GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+                b.i64_type()
+            }
+        },
     }
 }
 
@@ -5486,6 +6141,7 @@ fn lookup_coerced_builder_val<'c, 'r>(
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `block` - Current [`melior::ir::Block`].
 /// * `vals` - Mutable [`BuilderValMap`].
 /// * `plan` - Function [`GcLivenessPlan`].
@@ -5498,6 +6154,7 @@ fn lookup_coerced_builder_val<'c, 'r>(
 /// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
 fn emit_builder_const_and_tag_op<'c, 'r>(
     b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
     block: &'r melior::ir::Block<'c>,
     vals: &mut BuilderValMap<'c, 'r>,
     plan: &GcLivenessPlan,
@@ -5530,8 +6187,12 @@ fn emit_builder_const_and_tag_op<'c, 'r>(
                     })
                 })
                 .and_then(|tagged| {
-                    let dst_t =
-                        builder_llvm_type(b, res.ty, (false, plan.immediates.contains(&res.id)));
+                    let dst_t = builder_llvm_type(
+                        b,
+                        gc_mode,
+                        res.ty,
+                        (false, plan.immediates.contains(&res.id)),
+                    );
                     coerce_builder_val(b, block, tagged, dst_t)
                 })
                 .map(|v| {
@@ -5547,7 +6208,12 @@ fn emit_builder_const_and_tag_op<'c, 'r>(
                         .and_then(|c1| b.int_binop(block, BuilderIntBinOp::Ashr, sv, c1))
                 })
                 .and_then(|u| {
-                    coerce_builder_val(b, block, u, builder_llvm_type(b, res.ty, (false, false)))
+                    coerce_builder_val(
+                        b,
+                        block,
+                        u,
+                        builder_llvm_type(b, gc_mode, res.ty, (false, false)),
+                    )
                 })
                 .map(|v| {
                     vals.insert(res.id, v);
@@ -5585,6 +6251,7 @@ fn emit_builder_const_and_tag_op<'c, 'r>(
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `block` - Current [`melior::ir::Block`].
 /// * `vals` - Mutable [`BuilderValMap`].
 /// * `stack_ptrs` - Hoisted [`BuilderStackPtrMap`].
@@ -5598,33 +6265,33 @@ fn emit_builder_const_and_tag_op<'c, 'r>(
 /// Returns [`OlangError::LlvmDialectBuild`] if instruction construction fails.
 fn emit_builder_mem_and_hdr_op<'c, 'r>(
     b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
     block: &'r melior::ir::Block<'c>,
     vals: &mut BuilderValMap<'c, 'r>,
     stack_ptrs: &BuilderStackPtrMap<'c, 'r>,
     plan: &GcLivenessPlan,
     op: GenericOpView<'_>,
 ) -> OlangResult<bool> {
-    emit_builder_const_and_tag_op(b, block, vals, plan, op).and_then(|handled| {
+    emit_builder_const_and_tag_op(b, gc_mode, block, vals, plan, op).and_then(|handled| {
         if handled {
             return Ok(true);
         }
         let (op_name, operands, results, _attrs) = op;
         let res = oml_op_at(results, 0);
         let i64_t = b.i64_type();
+        let heap_p = builder_heap_ptr_type(b, gc_mode);
         match op_name {
             "oml.header_tag" | "oml.header_wosize" => {
                 let blk_s = oml_op_at(operands, 0);
                 let load_hdr = if let Some(&(base_p, _)) = stack_ptrs.get(&blk_s.id) {
                     b.load_typed(block, base_p, i64_t, 8)
                 } else {
-                    lookup_coerced_builder_val(b, block, vals, blk_s, b.gc_ptr_type()).and_then(
-                        |gp| {
-                            b.const_i64(block, -1).and_then(|cm1| {
-                                b.gep_i64(block, gp, &[cm1], LlvmGepBounds::Unchecked)
-                                    .and_then(|hp| b.load_typed(block, hp, i64_t, 8))
-                            })
-                        },
-                    )
+                    lookup_coerced_builder_val(b, block, vals, blk_s, heap_p).and_then(|gp| {
+                        b.const_i64(block, -1).and_then(|cm1| {
+                            b.gep_i64(block, gp, &[cm1], LlvmGepBounds::Unchecked)
+                                .and_then(|hp| b.load_typed(block, hp, i64_t, 8))
+                        })
+                    })
                 };
                 load_hdr
                     .and_then(|hw| {
@@ -5700,11 +6367,11 @@ fn select_builder_tail_kind<'c>(
         return LlvmTailKind::None;
     }
     let can_musttail = fctx.fn_cconv == callee_cc
-        && fctx.gc_leaf_fns.contains(callee)
-        && fctx.is_leaf
         && fctx.stack_ptrs.is_empty()
         && fctx.param_tys == arg_tys
-        && fctx.ret_ty == call_rt;
+        && fctx.ret_ty == call_rt
+        && (fctx.gc_mode == GcRootLoweringMode::WasmLinearShadowStack
+            || (fctx.gc_leaf_fns.contains(callee) && fctx.is_leaf));
     if can_musttail {
         LlvmTailKind::MustTail
     } else {
@@ -5729,84 +6396,95 @@ fn emit_builder_generic_op<'c, 'r>(
     op: GenericOpView<'_>,
 ) -> OlangResult<()> {
     let b = fctx.b;
+    let gc_mode = fctx.gc_mode;
     let plan = fctx.plan;
-    emit_builder_mem_and_hdr_op(b, block, &mut fctx.vals, &fctx.stack_ptrs, plan, op).and_then(
-        |done| {
-            if done {
-                return Ok(());
+    emit_builder_mem_and_hdr_op(
+        b,
+        gc_mode,
+        block,
+        &mut fctx.vals,
+        &fctx.stack_ptrs,
+        plan,
+        op,
+    )
+    .and_then(|done| {
+        if done {
+            return Ok(());
+        }
+        let (op_name, operands, results, _attrs) = op;
+        let res = oml_op_at(results, 0);
+        let i64_t = b.i64_type();
+        let heap_p = builder_heap_ptr_type(b, gc_mode);
+        let val_w = builder_llvm_type(b, gc_mode, MlirType::Oml(OmlType::Value), (false, false));
+        match op_name {
+            "oml.load_field" => {
+                let blk_s = oml_op_at(operands, 0);
+                let idx_s = oml_op_at(operands, 1);
+                let dst_t = builder_llvm_type(
+                    b,
+                    gc_mode,
+                    res.ty,
+                    (
+                        plan.stack_blocks.contains_key(&res.id),
+                        plan.immediates.contains(&res.id),
+                    ),
+                );
+                lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t)
+                    .and_then(|iv| {
+                        if let Some(&(_, payload_p)) = fctx.stack_ptrs.get(&blk_s.id) {
+                            b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
+                        } else {
+                            lookup_coerced_builder_val(b, block, &fctx.vals, blk_s, heap_p)
+                                .and_then(|gp| {
+                                    b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
+                                })
+                        }
+                    })
+                    .and_then(|fp| b.load_typed(block, fp, dst_t, 8))
+                    .map(|v| {
+                        fctx.vals.insert(res.id, v);
+                    })
             }
-            let (op_name, operands, results, _attrs) = op;
-            let res = oml_op_at(results, 0);
-            let i64_t = b.i64_type();
-            let gc_p = b.gc_ptr_type();
-            match op_name {
-                "oml.load_field" => {
-                    let blk_s = oml_op_at(operands, 0);
-                    let idx_s = oml_op_at(operands, 1);
-                    let dst_t = builder_llvm_type(
-                        b,
-                        res.ty,
-                        (
-                            plan.stack_blocks.contains_key(&res.id),
-                            plan.immediates.contains(&res.id),
-                        ),
-                    );
-                    lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t)
-                        .and_then(|iv| {
-                            if let Some(&(_, payload_p)) = fctx.stack_ptrs.get(&blk_s.id) {
+            "oml.store_init" => {
+                let blk_s = oml_op_at(operands, 0);
+                let idx_s = oml_op_at(operands, 1);
+                let elem_s = oml_op_at(operands, 2);
+                lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t).and_then(|iv| {
+                    if let Some(&(_, payload_p)) = fctx.stack_ptrs.get(&blk_s.id) {
+                        let vt = builder_llvm_type(
+                            b,
+                            gc_mode,
+                            elem_s.ty,
+                            (
+                                plan.stack_blocks.contains_key(&elem_s.id),
+                                plan.immediates.contains(&elem_s.id),
+                            ),
+                        );
+                        lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, vt).and_then(
+                            |vv| {
                                 b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
-                            } else {
-                                lookup_coerced_builder_val(b, block, &fctx.vals, blk_s, gc_p)
+                                    .and_then(|fp| b.store_typed(block, vv, fp, 8))
+                            },
+                        )
+                    } else {
+                        lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, val_w).and_then(
+                            |vv| {
+                                lookup_coerced_builder_val(b, block, &fctx.vals, blk_s, heap_p)
                                     .and_then(|gp| {
                                         b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
                                     })
-                            }
-                        })
-                        .and_then(|fp| b.load_typed(block, fp, dst_t, 8))
-                        .map(|v| {
-                            fctx.vals.insert(res.id, v);
-                        })
-                }
-                "oml.store_init" => {
-                    let blk_s = oml_op_at(operands, 0);
-                    let idx_s = oml_op_at(operands, 1);
-                    let elem_s = oml_op_at(operands, 2);
-                    lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t).and_then(|iv| {
-                        if let Some(&(_, payload_p)) = fctx.stack_ptrs.get(&blk_s.id) {
-                            let vt = builder_llvm_type(
-                                b,
-                                elem_s.ty,
-                                (
-                                    plan.stack_blocks.contains_key(&elem_s.id),
-                                    plan.immediates.contains(&elem_s.id),
-                                ),
-                            );
-                            lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, vt).and_then(
-                                |vv| {
-                                    b.gep_i64(block, payload_p, &[iv], LlvmGepBounds::InBounds)
-                                        .and_then(|fp| b.store_typed(block, vv, fp, 8))
-                                },
-                            )
-                        } else {
-                            lookup_coerced_builder_val(b, block, &fctx.vals, elem_s, gc_p).and_then(
-                                |vv| {
-                                    lookup_coerced_builder_val(b, block, &fctx.vals, blk_s, gc_p)
-                                        .and_then(|gp| {
-                                            b.gep_i64(block, gp, &[iv], LlvmGepBounds::Unchecked)
-                                        })
-                                        .and_then(|fp| b.store_typed(block, vv, fp, 8))
-                                },
-                            )
-                        }
-                    })
-                }
-                "oml.float_array_get" | "oml.float_array_set" => {
-                    emit_builder_float_array_op(fctx, block, op_name, operands, results)
-                }
-                _ => emit_builder_call_and_alu_op(fctx, block, site, op),
+                                    .and_then(|fp| b.store_typed(block, vv, fp, 8))
+                            },
+                        )
+                    }
+                })
             }
-        },
-    )
+            "oml.float_array_get" | "oml.float_array_set" => {
+                emit_builder_float_array_op(fctx, block, op_name, operands, results)
+            }
+            _ => emit_builder_call_and_alu_op(fctx, block, site, op),
+        }
+    })
 }
 
 /// Emits unboxed `oml.float_array_get` and `oml.float_array_set` ops on `b`.
@@ -5832,7 +6510,7 @@ fn emit_builder_float_array_op<'c, 'r>(
     let idx_s = oml_op_at(operands, 1);
     let i64_t = b.i64_type();
     let f64_t = b.f64_type();
-    let gc_p = b.gc_ptr_type();
+    let gc_p = builder_heap_ptr_type(b, fctx.gc_mode);
     if op_name == "oml.float_array_get" {
         let res = oml_op_at(results, 0);
         lookup_coerced_builder_val(b, block, &fctx.vals, idx_s, i64_t)
@@ -5873,6 +6551,7 @@ fn emit_builder_call_and_alu_op<'c, 'r>(
     op: GenericOpView<'_>,
 ) -> OlangResult<()> {
     let b = fctx.b;
+    let gc_mode = fctx.gc_mode;
     let plan = fctx.plan;
     let (op_name, operands, results, attrs) = op;
     let res = oml_op_at(results, 0);
@@ -5884,10 +6563,10 @@ fn emit_builder_call_and_alu_op<'c, 'r>(
                 _ => "olang_direct_callee",
             };
             let call_res = results.first().copied();
-            let call_rt = call_res.map(|r| builder_llvm_type(b, r.ty, (false, false)));
+            let call_rt = call_res.map(|r| builder_llvm_type(b, gc_mode, r.ty, (false, false)));
             let arg_tys: Vec<melior::ir::Type<'c>> = operands
                 .iter()
-                .map(|&op_s| builder_llvm_type(b, op_s.ty, (false, false)))
+                .map(|&op_s| builder_llvm_type(b, gc_mode, op_s.ty, (false, false)))
                 .collect();
             let callee_cc = resolve_callee_cconv(callee, fctx.fn_cconvs);
             let is_tail = check_tail_position(site.0, site.1, call_res, 0);
@@ -5905,8 +6584,12 @@ fn emit_builder_call_and_alu_op<'c, 'r>(
                 })
                 .and_then(|opt_v| {
                     if let (Some(r0), Some(v)) = (results.first(), opt_v) {
-                        let dst_t =
-                            builder_llvm_type(b, r0.ty, (false, plan.immediates.contains(&r0.id)));
+                        let dst_t = builder_llvm_type(
+                            b,
+                            gc_mode,
+                            r0.ty,
+                            (false, plan.immediates.contains(&r0.id)),
+                        );
                         coerce_builder_val(b, block, v, dst_t).map(|cv| {
                             fctx.vals.insert(r0.id, cv);
                         })
@@ -6014,6 +6697,7 @@ fn emit_builder_icmp_and_int_binop<'c, 'r>(
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `block` - Current [`melior::ir::Block`].
 /// * `vals` - Active [`BuilderValMap`].
 /// * `plan` - Function [`GcLivenessPlan`].
@@ -6027,6 +6711,7 @@ fn emit_builder_icmp_and_int_binop<'c, 'r>(
 /// Returns [`OlangError::LlvmDialectBuild`] if coercion fails.
 fn collect_builder_br_args<'c, 'r>(
     b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
     block: &'r melior::ir::Block<'c>,
     vals: &BuilderValMap<'c, 'r>,
     plan: &GcLivenessPlan,
@@ -6039,6 +6724,7 @@ fn collect_builder_br_args<'c, 'r>(
             let tp = dest_params.get(i).copied().unwrap_or(a);
             let exp = builder_llvm_type(
                 b,
+                gc_mode,
                 tp.ty,
                 (
                     plan.stack_blocks.contains_key(&tp.id),
@@ -6054,6 +6740,8 @@ fn collect_builder_br_args<'c, 'r>(
 struct BuilderFnCtx<'a, 'c, 'r> {
     /// Active [`LlvmDialectBuilder`].
     b: &'a LlvmDialectBuilder<'c>,
+    /// Active [`GcRootLoweringMode`].
+    gc_mode: GcRootLoweringMode,
     /// Ordered [`melior::ir::BlockRef`] slice of the current function.
     block_refs: &'r [melior::ir::BlockRef<'c, 'r>],
     /// Canonicalized source [`FunctionSpec`].
@@ -6095,6 +6783,7 @@ fn emit_builder_block_op<'c, 'r>(
     op: &OpKind,
 ) -> OlangResult<()> {
     let b = fctx.b;
+    let gc_mode = fctx.gc_mode;
     let plan = fctx.plan;
     match op {
         OpKind::Generic {
@@ -6119,10 +6808,10 @@ fn emit_builder_block_op<'c, 'r>(
             results,
         } => {
             let call_res = results.first().copied();
-            let call_rt = call_res.map(|r| builder_llvm_type(b, r.ty, (false, false)));
+            let call_rt = call_res.map(|r| builder_llvm_type(b, gc_mode, r.ty, (false, false)));
             let arg_tys: Vec<melior::ir::Type<'c>> = args
                 .iter()
-                .map(|&a| builder_llvm_type(b, a.ty, (false, false)))
+                .map(|&a| builder_llvm_type(b, gc_mode, a.ty, (false, false)))
                 .collect();
             let callee_cc = resolve_callee_cconv(callee, fctx.fn_cconvs);
             let is_tail = check_tail_position(site.0, site.1, call_res, 0);
@@ -6137,8 +6826,12 @@ fn emit_builder_block_op<'c, 'r>(
                 })
                 .and_then(|opt_v| {
                     if let (Some(r0), Some(v)) = (results.first(), opt_v) {
-                        let pref =
-                            builder_llvm_type(b, r0.ty, (false, plan.immediates.contains(&r0.id)));
+                        let pref = builder_llvm_type(
+                            b,
+                            gc_mode,
+                            r0.ty,
+                            (false, plan.immediates.contains(&r0.id)),
+                        );
                         coerce_builder_val(b, blk_ref, v, pref).map(|cv| {
                             fctx.vals.insert(r0.id, cv);
                         })
@@ -6154,7 +6847,7 @@ fn emit_builder_block_op<'c, 'r>(
                 .blocks
                 .get(d_idx)
                 .map_or(&[][..], |db| db.args.as_slice());
-            collect_builder_br_args(b, blk_ref, &fctx.vals, plan, args, d_params).and_then(
+            collect_builder_br_args(b, gc_mode, blk_ref, &fctx.vals, plan, args, d_params).and_then(
                 |bargs| {
                     fctx.block_refs
                         .get(d_idx)
@@ -6218,20 +6911,35 @@ fn emit_builder_cond_br<'c, 'r>(
         .blocks
         .get(f_idx)
         .map_or(&[][..], |db| db.args.as_slice());
-    collect_builder_br_args(b, blk_ref, &fctx.vals, plan, true_edge.1, t_params).and_then(|targs| {
-        collect_builder_br_args(b, blk_ref, &fctx.vals, plan, false_edge.1, f_params).and_then(
-            |fargs| {
-                fctx.block_refs
-                    .get(t_idx)
-                    .zip(fctx.block_refs.get(f_idx))
-                    .map_or(Ok(()), |(t_ref, f_ref)| {
-                        lookup_coerced_builder_val(b, blk_ref, &fctx.vals, cond, b.i1_type())
-                            .and_then(|cv| {
-                                b.cond_br(blk_ref, cv, (t_ref, f_ref), (&targs, &fargs), None)
-                            })
-                    })
-            },
+    collect_builder_br_args(
+        b,
+        fctx.gc_mode,
+        blk_ref,
+        &fctx.vals,
+        plan,
+        true_edge.1,
+        t_params,
+    )
+    .and_then(|targs| {
+        collect_builder_br_args(
+            b,
+            fctx.gc_mode,
+            blk_ref,
+            &fctx.vals,
+            plan,
+            false_edge.1,
+            f_params,
         )
+        .and_then(|fargs| {
+            fctx.block_refs
+                .get(t_idx)
+                .zip(fctx.block_refs.get(f_idx))
+                .map_or(Ok(()), |(t_ref, f_ref)| {
+                    lookup_coerced_builder_val(b, blk_ref, &fctx.vals, cond, b.i1_type()).and_then(
+                        |cv| b.cond_br(blk_ref, cv, (t_ref, f_ref), (&targs, &fargs), None),
+                    )
+                })
+        })
     })
 }
 
@@ -6239,6 +6947,7 @@ fn emit_builder_cond_br<'c, 'r>(
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `module` - Input `oml` [`MlirModuleSpec`].
 /// * `defined_syms` - Intra-module defined symbol set.
 /// * `fn_cconvs` - Intra-module calling-convention table.
@@ -6248,6 +6957,7 @@ fn emit_builder_cond_br<'c, 'r>(
 /// Returns [`OlangError::LlvmDialectBuild`] if external declaration fails.
 fn declare_builder_extern_callees<'c>(
     b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
     module: &MlirModuleSpec,
     defined_syms: &BTreeSet<String>,
     fn_cconvs: &BTreeMap<String, LlvmCallingConv>,
@@ -6263,11 +6973,11 @@ fn declare_builder_extern_callees<'c>(
                 } if !defined_syms.contains(callee) && declared_externs.insert(callee.clone()) => {
                     let ptys: Vec<melior::ir::Type<'c>> = args
                         .iter()
-                        .map(|a| builder_llvm_type(b, a.ty, (false, false)))
+                        .map(|a| builder_llvm_type(b, gc_mode, a.ty, (false, false)))
                         .collect();
                     let rty = results
                         .first()
-                        .map(|r| builder_llvm_type(b, r.ty, (false, false)));
+                        .map(|r| builder_llvm_type(b, gc_mode, r.ty, (false, false)));
                     b.declare_external_func_with_cconv(
                         callee,
                         &ptys,
@@ -6290,11 +7000,11 @@ fn declare_builder_extern_callees<'c>(
                     {
                         let ptys: Vec<melior::ir::Type<'c>> = operands
                             .iter()
-                            .map(|a| builder_llvm_type(b, a.ty, (false, false)))
+                            .map(|a| builder_llvm_type(b, gc_mode, a.ty, (false, false)))
                             .collect();
                         let rty = results
                             .first()
-                            .map(|r| builder_llvm_type(b, r.ty, (false, false)));
+                            .map(|r| builder_llvm_type(b, gc_mode, r.ty, (false, false)));
                         b.declare_external_func_with_cconv(
                             callee,
                             &ptys,
@@ -6318,6 +7028,7 @@ fn declare_builder_extern_callees<'c>(
 
 /// Signature and module-level tables forwarded into [`populate_builder_function_blocks`].
 type BuilderFnSigCtx<'a, 'c> = (
+    GcRootLoweringMode,
     LlvmCallingConv,
     bool,
     &'a [melior::ir::Type<'c>],
@@ -6331,7 +7042,7 @@ type BuilderFnSigCtx<'a, 'c> = (
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
 /// * `canonical` - Canonicalized [`FunctionSpec`].
-/// * `sig_ctx` - [`BuilderFnSigCtx`] tuple `(fn_cconv, is_leaf, param_tys, ret_ty, fn_cconvs, gc_leaf_fns)`.
+/// * `sig_ctx` - [`BuilderFnSigCtx`] tuple `(gc_mode, fn_cconv, is_leaf, param_tys, ret_ty, fn_cconvs, gc_leaf_fns)`.
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `block_refs` - Appended [`melior::ir::BlockRef`] slice.
 ///
@@ -6344,7 +7055,7 @@ fn populate_builder_function_blocks<'c, 'r>(
     plan: &GcLivenessPlan,
     block_refs: &'r [melior::ir::BlockRef<'c, 'r>],
 ) -> OlangResult<()> {
-    let (fn_cconv, is_leaf, param_tys, ret_ty, fn_cconvs, gc_leaf_fns) = sig_ctx;
+    let (gc_mode, fn_cconv, is_leaf, param_tys, ret_ty, fn_cconvs, gc_leaf_fns) = sig_ctx;
     let mut stack_ptrs: BuilderStackPtrMap<'c, 'r> = BTreeMap::new();
     let init_allocas = block_refs.first().map_or(Ok(()), |entry_ref| {
         plan.stack_blocks
@@ -6366,6 +7077,7 @@ fn populate_builder_function_blocks<'c, 'r>(
     init_allocas.and_then(|()| {
         let mut fctx = BuilderFnCtx {
             b,
+            gc_mode,
             block_refs,
             canonical,
             fn_cconv,
@@ -6393,6 +7105,7 @@ fn populate_builder_function_blocks<'c, 'r>(
                             let raw_v: melior::ir::Value<'c, '_> = arg_v.into();
                             let pref_t = builder_llvm_type(
                                 b,
+                                gc_mode,
                                 ba.ty,
                                 (
                                     fctx.plan.stack_blocks.contains_key(&ba.id),
@@ -6418,10 +7131,57 @@ fn populate_builder_function_blocks<'c, 'r>(
     })
 }
 
-/// Defines or declares a single `oml` [`FunctionSpec`] on `b`.
+/// Constructs an [`LlvmFuncConfig`] for [`emit_builder_function`] under `gc_mode`.
+///
+/// # Arguments
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+/// * `visibility` - Function [`SymbolVisibility`].
+/// * `fn_cconv` - Function [`LlvmCallingConv`].
+/// * `is_leaf` - Whether the function is proven `GcLeaf`.
+///
+/// # Returns
+/// Configured [`LlvmFuncConfig`].
+const fn build_llvm_func_config_for_mode(
+    gc_mode: GcRootLoweringMode,
+    visibility: SymbolVisibility,
+    fn_cconv: LlvmCallingConv,
+    is_leaf: bool,
+) -> LlvmFuncConfig {
+    let (uwtable, gc_strategy, gc_leaf) = match gc_mode {
+        GcRootLoweringMode::StatepointStackmaps => (
+            LlvmUwTableMode::SyncUwTable,
+            LlvmFuncGcStrategy::StatepointExample,
+            if is_leaf {
+                GcLeafStatus::GcLeaf
+            } else {
+                GcLeafStatus::MayTriggerGc
+            },
+        ),
+        GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => (
+            LlvmUwTableMode::None,
+            LlvmFuncGcStrategy::None,
+            GcLeafStatus::MayTriggerGc,
+        ),
+    };
+    LlvmFuncConfig {
+        linkage: match visibility {
+            SymbolVisibility::Public => LlvmLinkage::External,
+            SymbolVisibility::Private => LlvmLinkage::Internal,
+        },
+        call_conv: fn_cconv,
+        uwtable,
+        gc_strategy,
+        gc_leaf,
+        coldness: LlvmColdness::Default,
+        frame_pointer: LlvmFramePointer::None,
+    }
+}
+
+/// Defines or declares a single `oml` [`FunctionSpec`] on `b` under `gc_mode`.
 ///
 /// # Arguments
 /// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `f` - Source [`FunctionSpec`].
 /// * `fn_cconvs` - Intra-module calling-convention table.
 /// * `gc_leaf_fns` - Intra-module `GcLeaf` symbol set.
@@ -6431,6 +7191,7 @@ fn populate_builder_function_blocks<'c, 'r>(
 /// Returns [`OlangError::LlvmDialectBuild`] if function emission fails.
 fn emit_builder_function<'c>(
     b: &LlvmDialectBuilder<'c>,
+    gc_mode: GcRootLoweringMode,
     f: &FunctionSpec,
     fn_cconvs: &BTreeMap<String, LlvmCallingConv>,
     gc_leaf_fns: &BTreeSet<String>,
@@ -6440,12 +7201,12 @@ fn emit_builder_function<'c>(
     let param_tys: Vec<melior::ir::Type<'c>> = f
         .arg_types
         .iter()
-        .map(|&t| builder_llvm_type(b, t, (false, false)))
+        .map(|&t| builder_llvm_type(b, gc_mode, t, (false, false)))
         .collect();
     let ret_ty = f
         .ret_types
         .first()
-        .map(|&t| builder_llvm_type(b, t, (false, false)));
+        .map(|&t| builder_llvm_type(b, gc_mode, t, (false, false)));
     let fn_cconv = resolve_callee_cconv(&f.sym_name, fn_cconvs);
     if f.blocks.is_empty() {
         return if declared_externs.insert(f.sym_name.clone()) {
@@ -6461,28 +7222,9 @@ fn emit_builder_function<'c>(
         };
     }
     let canonical = inline_trivial_return_branches(f);
-    let plan = analyze_gc_liveness(
-        &canonical,
-        GcRootLoweringMode::StatepointStackmaps,
-        gc_leaf_fns,
-    );
+    let plan = analyze_gc_liveness(&canonical, gc_mode, gc_leaf_fns);
     let is_leaf = gc_leaf_fns.contains(&canonical.sym_name);
-    let cfg = LlvmFuncConfig {
-        linkage: match canonical.visibility {
-            SymbolVisibility::Public => LlvmLinkage::External,
-            SymbolVisibility::Private => LlvmLinkage::Internal,
-        },
-        call_conv: fn_cconv,
-        uwtable: LlvmUwTableMode::SyncUwTable,
-        gc_strategy: LlvmFuncGcStrategy::StatepointExample,
-        gc_leaf: if is_leaf {
-            GcLeafStatus::GcLeaf
-        } else {
-            GcLeafStatus::MayTriggerGc
-        },
-        coldness: LlvmColdness::Default,
-        frame_pointer: LlvmFramePointer::None,
-    };
+    let cfg = build_llvm_func_config_for_mode(gc_mode, canonical.visibility, fn_cconv, is_leaf);
     let region = melior::ir::Region::new();
     let block_refs: Vec<melior::ir::BlockRef<'c, '_>> = canonical
         .blocks
@@ -6499,6 +7241,7 @@ fn emit_builder_function<'c>(
                         (
                             builder_llvm_type(
                                 b,
+                                gc_mode,
                                 ba.ty,
                                 (
                                     plan.stack_blocks.contains_key(&ba.id),
@@ -6518,6 +7261,7 @@ fn emit_builder_function<'c>(
         b,
         &canonical,
         (
+            gc_mode,
             fn_cconv,
             is_leaf,
             &param_tys,
@@ -6536,6 +7280,7 @@ fn emit_builder_function<'c>(
 /// # Arguments
 /// * `unit_name` - Compilation unit identifier for `@olang_frametable_<unit>`.
 /// * `module` - Input `oml` [`MlirModuleSpec`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
 /// * `b` - Owned [`LlvmDialectBuilder`] bound to a [`PersistentMlirSession`].
 ///
 /// # Returns
@@ -6546,6 +7291,7 @@ fn emit_builder_function<'c>(
 fn build_direct_llvm_module<'c>(
     unit_name: &str,
     module: &MlirModuleSpec,
+    gc_mode: GcRootLoweringMode,
     b: LlvmDialectBuilder<'c>,
 ) -> OlangResult<melior::ir::Module<'c>> {
     let gc_leaf_fns = compute_gc_leaf_set(module);
@@ -6569,24 +7315,43 @@ fn build_direct_llvm_module<'c>(
         .collect();
     let mut declared_externs: BTreeSet<String> = BTreeSet::new();
 
-    b.emit_global_i64_array(
-        &ft_sym,
-        &[0],
-        LlvmGlobalConfig {
-            linkage: LlvmLinkage::External,
-            mutability: LlvmGlobalMutability::Constant,
-            alignment: 8,
-        },
-    )
-    .and_then(|()| {
-        declare_builder_extern_callees(&b, module, &defined_syms, &fn_cconvs, &mut declared_externs)
-    })
-    .and_then(|()| {
-        module.functions.iter().try_for_each(|f| {
-            emit_builder_function(&b, f, &fn_cconvs, &gc_leaf_fns, &mut declared_externs)
+    let emit_ft = if gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+        Ok(())
+    } else {
+        b.emit_global_i64_array(
+            &ft_sym,
+            &[0],
+            LlvmGlobalConfig {
+                linkage: LlvmLinkage::External,
+                mutability: LlvmGlobalMutability::Constant,
+                alignment: 8,
+            },
+        )
+    };
+    emit_ft
+        .and_then(|()| {
+            declare_builder_extern_callees(
+                &b,
+                gc_mode,
+                module,
+                &defined_syms,
+                &fn_cconvs,
+                &mut declared_externs,
+            )
         })
-    })
-    .and_then(|()| b.finish_verified_module())
+        .and_then(|()| {
+            module.functions.iter().try_for_each(|f| {
+                emit_builder_function(
+                    &b,
+                    gc_mode,
+                    f,
+                    &fn_cconvs,
+                    &gc_leaf_fns,
+                    &mut declared_externs,
+                )
+            })
+        })
+        .and_then(|()| b.finish_verified_module())
 }
 
 /// Lowers an `oml` [`MlirModuleSpec`] into an in-memory verified `melior::ir::Module<'c>`.
@@ -6614,7 +7379,7 @@ pub fn convert_oml_to_llvm_with_builder<'c>(
     builder: LlvmDialectBuilder<'c>,
 ) -> OlangResult<melior::ir::Module<'c>> {
     if is_direct_llvm_builder_module(module, gc_mode) {
-        return build_direct_llvm_module(unit_name, module, builder);
+        return build_direct_llvm_module(unit_name, module, gc_mode, builder);
     }
     let (llvm_text, _sites) = convert_oml_to_llvm_text_with_mode(unit_name, module, gc_mode);
     parse_in_memory_llvm_text(unit_name, &llvm_text, session)

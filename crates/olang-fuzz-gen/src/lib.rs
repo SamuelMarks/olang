@@ -15,7 +15,10 @@ use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::Path;
 
 use olang_error::{OlangError, OlangResult};
-use olang_oracle::{OracleToolchain, run_diff_oracle};
+use olang_oracle::{
+    OracleTargetMode, OracleToolchain, absolutize_binary_with_cwd, absolutize_dir_with_cwd,
+    run_diff_oracle,
+};
 use olang_ports::{fs::FsPort, process::ProcessPort};
 use olang_types::{
     modes::{ConcurrencyOutputPolicy, DeterministicSeed, OracleRunMode},
@@ -1007,7 +1010,35 @@ pub fn shrink_failing_program(
 /// Maximum number of concurrent worker threads spawned after seed `0` warms caches.
 const MAX_FUZZ_WORKERS: usize = 12;
 
-/// Resolves relative `olang_bin` paths against `cwd` (or `sibling_dir` fallback) before entering sandboxes.
+/// Anchors relative `wasmtime_bin` and `wasi_sysroot` paths inside an [`OracleTargetMode`] against `cwd`.
+///
+/// # Arguments
+/// * `mode` - Input [`OracleTargetMode`] (`HostNative` or `WasmWasi`).
+/// * `cwd` - Working directory used to anchor relative `Wasmtime` or `wasi-sysroot` paths.
+///
+/// # Returns
+/// Normalized [`OracleTargetMode`] safe for per-seed sandbox `current_dir` execution.
+#[must_use]
+pub fn normalize_target_mode(mode: &OracleTargetMode, cwd: &Path) -> OracleTargetMode {
+    match mode {
+        OracleTargetMode::HostNative => OracleTargetMode::HostNative,
+        OracleTargetMode::WasmWasi {
+            triple,
+            wasmtime_bin,
+            wasi_sysroot,
+            extra_driver_flags,
+        } => OracleTargetMode::WasmWasi {
+            triple: triple.clone(),
+            wasmtime_bin: absolutize_binary_with_cwd(wasmtime_bin, cwd),
+            wasi_sysroot: wasi_sysroot
+                .as_ref()
+                .map(|sysroot| absolutize_dir_with_cwd(sysroot, cwd)),
+            extra_driver_flags: extra_driver_flags.clone(),
+        },
+    }
+}
+
+/// Resolves relative `olang_bin` and `WasmWasi` paths against `cwd` (or `sibling_dir` fallback) before sandboxes.
 ///
 /// # Arguments
 /// * `toolchain` - Input [`OracleToolchain`].
@@ -1016,7 +1047,7 @@ const MAX_FUZZ_WORKERS: usize = 12;
 /// * `fs` - [`FsPort`] used to probe candidate binary existence.
 ///
 /// # Returns
-/// Normalized [`OracleToolchain`] with an anchored `olang_bin` path when present.
+/// Normalized [`OracleToolchain`] with anchored `olang_bin` and [`OracleTargetMode`] paths when present.
 #[must_use]
 pub fn normalize_batch_toolchain(
     toolchain: &OracleToolchain,
@@ -1046,6 +1077,7 @@ pub fn normalize_batch_toolchain(
         ocamlc_bin: toolchain.ocamlc_bin.clone(),
         ocamlopt_bin: toolchain.ocamlopt_bin.clone(),
         olang_bin: resolved_olang,
+        target_mode: normalize_target_mode(&toolchain.target_mode, cwd),
     }
 }
 

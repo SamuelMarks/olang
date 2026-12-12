@@ -982,6 +982,39 @@ impl<'c> LlvmDialectBuilder<'c> {
         self.define_func(sym_name, param_types, ret_type, cfg, Region::new())
     }
 
+    /// Declares an external `WebAssembly` imported `llvm.func` attaching `wasm-import-module` and `wasm-import-name`.
+    ///
+    /// # Arguments
+    /// * `sym_name` - Local `llvm.func` symbol name (without `@`).
+    /// * `param_types` - Ordered parameter [`Type`]s.
+    /// * `ret_type` - Return [`Type`], or `None` for `!llvm.void`.
+    /// * `import_module` - `WebAssembly` import module namespace (e.g. `"env"`).
+    /// * `import_name` - `WebAssembly` import field name (e.g. `"host_fn"`).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if `llvm.func` construction fails.
+    pub fn declare_external_wasm_import(
+        &self,
+        sym_name: &str,
+        param_types: &[Type<'c>],
+        ret_type: Option<Type<'c>>,
+        import_module: &str,
+        import_name: &str,
+    ) -> OlangResult<()> {
+        let pairs = [
+            ("wasm-import-module", import_module),
+            ("wasm-import-name", import_name),
+        ];
+        self.define_func_with_passthrough(
+            sym_name,
+            param_types,
+            ret_type,
+            LlvmFuncConfig::default(),
+            &pairs,
+            Region::new(),
+        )
+    }
+
     /// Defines (or declares when `region` is empty) an `llvm.func` with linkage, GC, cold, and frame-pointer attributes.
     ///
     /// # Arguments
@@ -999,6 +1032,30 @@ impl<'c> LlvmDialectBuilder<'c> {
         param_types: &[Type<'c>],
         ret_type: Option<Type<'c>>,
         config: LlvmFuncConfig,
+        region: Region<'c>,
+    ) -> OlangResult<()> {
+        self.define_func_with_passthrough(sym_name, param_types, ret_type, config, &[], region)
+    }
+
+    /// Defines (or declares when `region` is empty) an `llvm.func` with extra `[key, value]` passthrough pairs.
+    ///
+    /// # Arguments
+    /// * `sym_name` - Function symbol name (without `@`).
+    /// * `param_types` - Ordered parameter [`Type`]s.
+    /// * `ret_type` - Return [`Type`], or `None` for `!llvm.void`.
+    /// * `config` - [`LlvmFuncConfig`] controlling linkage, calling convention, `uwtable`, and GC attributes.
+    /// * `extra_passthrough_pairs` - Additional `[key, value]` string pairs (e.g. `("wasm-export-name", "run")`).
+    /// * `region` - Populated CFG body [`Region`] (or empty [`Region`] for external declarations).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if `llvm.func` construction fails.
+    pub fn define_func_with_passthrough(
+        &self,
+        sym_name: &str,
+        param_types: &[Type<'c>],
+        ret_type: Option<Type<'c>>,
+        config: LlvmFuncConfig,
+        extra_passthrough_pairs: &[(&str, &str)],
         region: Region<'c>,
     ) -> OlangResult<()> {
         let ret = ret_type.unwrap_or(self.ty_void);
@@ -1050,6 +1107,35 @@ impl<'c> LlvmDialectBuilder<'c> {
             }
         }
 
+        let passthrough = self.collect_func_passthrough_attrs(config, extra_passthrough_pairs);
+        if !passthrough.is_empty() {
+            attrs.push((
+                Identifier::new(self.context, "passthrough"),
+                ArrayAttribute::new(self.context, &passthrough).into(),
+            ));
+        }
+
+        self.append_module_op(
+            "llvm.func",
+            OperationBuilder::new("llvm.func", self.loc)
+                .add_attributes(&attrs)
+                .add_regions([region]),
+        )
+    }
+
+    /// Collects `passthrough` attributes (`"gc-leaf-function"`, `"cold"`, `"frame-pointer"`, and custom pairs).
+    ///
+    /// # Arguments
+    /// * `config` - [`LlvmFuncConfig`] carrying leaf, coldness, and frame-pointer policies.
+    /// * `extra_pairs` - Additional `[key, value]` string pairs.
+    ///
+    /// # Returns
+    /// Ordered `passthrough` [`Attribute`] vector.
+    fn collect_func_passthrough_attrs(
+        &self,
+        config: LlvmFuncConfig,
+        extra_pairs: &[(&str, &str)],
+    ) -> Vec<Attribute<'c>> {
         let mut passthrough: Vec<Attribute<'c>> = Vec::new();
         match config.gc_leaf {
             GcLeafStatus::GcLeaf => {
@@ -1080,19 +1166,14 @@ impl<'c> LlvmDialectBuilder<'c> {
                 passthrough.push(ArrayAttribute::new(self.context, &pair).into());
             }
         }
-        if !passthrough.is_empty() {
-            attrs.push((
-                Identifier::new(self.context, "passthrough"),
-                ArrayAttribute::new(self.context, &passthrough).into(),
-            ));
+        for &(key, val) in extra_pairs {
+            let pair = [
+                StringAttribute::new(self.context, key).into(),
+                StringAttribute::new(self.context, val).into(),
+            ];
+            passthrough.push(ArrayAttribute::new(self.context, &pair).into());
         }
-
-        self.append_module_op(
-            "llvm.func",
-            OperationBuilder::new("llvm.func", self.loc)
-                .add_attributes(&attrs)
-                .add_regions([region]),
-        )
+        passthrough
     }
 
     /// Emits an `llvm.mlir.global` helper shared by byte and `i64` array global builders.

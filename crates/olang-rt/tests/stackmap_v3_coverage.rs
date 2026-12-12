@@ -6,7 +6,7 @@ use std::collections::HashSet;
 
 use olang_error::{OlangError, OlangResult};
 use olang_rt::{
-    domain::{CamlDomainState, DomainId},
+    domain::{AbiPtr64, CamlDomainState, DomainId},
     ffi::program_entry::{
         olang_rt_register_llvm_stackmap_range, olang_rt_register_llvm_stackmaps,
         olang_rt_try_region,
@@ -144,7 +144,7 @@ fn build_valid_statepoint_section(
     let fp_reg = arch.fp_dwarf_reg();
     let csr_reg = match arch {
         StackMapArch::Aarch64 => 19_u16,
-        StackMapArch::X86_64 => 12_u16,
+        StackMapArch::X86_64 | StackMapArch::Wasm32 | StackMapArch::Wasm64 => 12_u16,
         StackMapArch::X86_64Win64 => 4_u16,
     };
 
@@ -691,7 +691,10 @@ fn verify_single_arch_stack_relocation(arch: StackMapArch) -> OlangResult<()> {
     let high_addr = base_addr.saturating_add(256);
     let (fp_slot_idx, next_pc_idx): (usize, usize) = match arch {
         StackMapArch::Aarch64 => (10, 12),
-        StackMapArch::X86_64 | StackMapArch::X86_64Win64 => (11, 13),
+        StackMapArch::X86_64
+        | StackMapArch::X86_64Win64
+        | StackMapArch::Wasm32
+        | StackMapArch::Wasm64 => (11, 13),
     };
     let yraw = young_pair.raw();
     for (idx, val) in [
@@ -842,14 +845,14 @@ unsafe extern "C" fn yield_once_body(ds: *mut CamlDomainState, _arg: i64) -> i64
             ntables: 1,
             nitems: 1,
             tables: [
-                &raw mut local_imm,
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(&raw mut local_imm),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        (*active_ds).local_roots = &raw mut frame;
+        (*active_ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
         let res = olang_rt::ffi::runtime_ops::olang_rt_perform(active_ds.cast(), 1);
         (*active_ds).local_roots = frame.next;
         res
@@ -878,7 +881,7 @@ unsafe fn alloc_one_arg_closure(
         let p = core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(cl).unwrap_or(0));
         p.write(code_i64);
         p.add(1).write(3);
-        i64::try_from(cl).unwrap_or(1)
+        cl
     }
 }
 
@@ -895,8 +898,7 @@ fn verify_ffi_stackmap_registration_and_try_region() -> OlangResult<()> {
     unsafe {
         let _ = olang_rt::ffi::caml_domain_state_ptr();
         let yield_cl = alloc_one_arg_closure(yield_once_body);
-        let gc_str = olang_rt::ffi::caml_copy_string(gc_name.as_ptr());
-        let gc_str_i64 = i64::try_from(gc_str).unwrap_or(1);
+        let gc_str_i64 = olang_rt::ffi::caml_copy_string(gc_name.as_ptr());
         let raw_ft: [i64; 4] = [1, 0xCAFE, 2, 0b11];
         olang_rt::ffi::program_entry::olang_rt_register_unit_frametable(77, raw_ft.as_ptr());
         let cont1 = olang_rt::ffi::runtime_ops::olang_rt_alloc_stack(1, 1, 1);
@@ -908,14 +910,14 @@ fn verify_ffi_stackmap_registration_and_try_region() -> OlangResult<()> {
             ntables: 1,
             nitems: 2,
             tables: [
-                gc_roots_arr.as_mut_ptr(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(gc_roots_arr.as_mut_ptr()),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        (*ds).local_roots = &raw mut roots;
+        (*ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut roots);
         let unit_arg = 1_i64;
         let _ =
             olang_rt::ffi::program_entry::olang_rt_stdlib_prim(gc_str_i64, 1, &raw const unit_arg);
@@ -966,8 +968,8 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
     // SAFETY: Exercising stackmap-enabled `promote_domain_minor_auto` and `olang_rt_call_gc` with rooted locals.
     unsafe {
         let ds = olang_rt::ffi::caml_domain_state_ptr();
-        let minor_s = i64::try_from(olang_rt::ffi::caml_copy_string(minor_c.as_ptr())).unwrap_or(1);
-        let slice_s = i64::try_from(olang_rt::ffi::caml_copy_string(slice_c.as_ptr())).unwrap_or(1);
+        let minor_s = olang_rt::ffi::caml_copy_string(minor_c.as_ptr());
+        let slice_s = olang_rt::ffi::caml_copy_string(slice_c.as_ptr());
 
         // 1. Direct `caml_alloc_shr` `Closure` + `Structured` holding a young block (`dirty_direct_shr_blocks`),
         // plus two young blocks of the same size class (`claim` miss then `try_alloc_local_fast` hit!):
@@ -979,19 +981,18 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
         p_child.add(1).write(1);
         let p_peer =
             core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(y_peer).unwrap_or(0));
-        p_peer.write(i64::try_from(y_child).unwrap_or(1));
+        p_peer.write(y_child);
         p_peer.add(1).write(1);
 
         let dirty_cl = olang_rt::ffi::caml_alloc_shr(2, BlockTag::Closure.to_byte());
         let p_dcl =
-            core::ptr::with_exposed_provenance_mut::<isize>(usize::try_from(dirty_cl).unwrap_or(0));
+            core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(dirty_cl).unwrap_or(0));
         p_dcl.write(0x1000);
         p_dcl.add(1).write(1);
 
         let dirty_tup = olang_rt::ffi::caml_alloc_shr(2, 0);
-        let p_dtup = core::ptr::with_exposed_provenance_mut::<isize>(
-            usize::try_from(dirty_tup).unwrap_or(0),
-        );
+        let p_dtup =
+            core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(dirty_tup).unwrap_or(0));
         p_dtup.write(y_child);
         p_dtup.add(1).write(1);
 
@@ -1003,8 +1004,8 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
         let mut roots_arr = [
             minor_s.cast_unsigned(),
             slice_s.cast_unsigned(),
-            u64::try_from(y_peer.cast_unsigned()).unwrap_or(1),
-            u64::try_from(dirty_tup.cast_unsigned()).unwrap_or(1),
+            y_peer.cast_unsigned(),
+            dirty_tup.cast_unsigned(),
             k_susp.cast_unsigned(),
         ];
         let mut frame = olang_rt::domain::CamlRootsBlock {
@@ -1012,14 +1013,14 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
             ntables: 1,
             nitems: 5,
             tables: [
-                roots_arr.as_mut_ptr(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
-                core::ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(roots_arr.as_mut_ptr()),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        (*ds).local_roots = &raw mut frame;
+        (*ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
 
         let unit_arg = 1_i64;
         let [minor_u, ..] = roots_arr;
@@ -1049,18 +1050,15 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
         let y4 = olang_rt::ffi::caml_alloc_small(4, 0);
         core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(y1).unwrap_or(0)).write(1);
         let p3 = core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(y3).unwrap_or(0));
-        p3.write(i64::try_from(y1).unwrap_or(1));
+        p3.write(y1);
         p3.add(1).write(1);
         p3.add(2).write(1);
         let p4 = core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(y4).unwrap_or(0));
-        p4.write(i64::try_from(y3).unwrap_or(1));
+        p4.write(y3);
         p4.add(1).write(1);
         p4.add(2).write(1);
         p4.add(3).write(1);
-        roots_arr
-            .as_mut_ptr()
-            .add(2)
-            .write(u64::try_from(y4.cast_unsigned()).unwrap_or(1));
+        roots_arr.as_mut_ptr().add(2).write(y4.cast_unsigned());
         olang_rt::ffi::runtime_ops::olang_rt_call_gc(ds, 16);
 
         let _dirty_again = olang_rt::ffi::caml_alloc_shr(1, 0);

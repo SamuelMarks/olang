@@ -221,7 +221,7 @@ let remove_extension (name : string) : string =
   let elen = extension_len name in
   if elen = 0 then name else String.sub name 0 (String.length name - elen)
 
-(** Default temporary directory derived from environment (`TMPDIR` / `TEMP` / `"/tmp"`). *)
+(** Default temporary directory derived from environment (`TMPDIR` / `TEMP` / `"/tmp"` or `"."`). *)
 let default_temp_dir : string =
   if Sys.win32 then
     match Sys.getenv_opt "TEMP" with
@@ -230,7 +230,10 @@ let default_temp_dir : string =
   else
     match Sys.getenv_opt "TMPDIR" with
     | Some d when String.length d > 0 -> d
-    | _ -> "/tmp"
+    | _ ->
+        (match Sys.getenv_opt "TEMP" with
+        | Some d when String.length d > 0 -> d
+        | _ -> if Sys.file_exists "/tmp" then "/tmp" else ".")
 
 (** Domain-safe reference storing the active temporary directory. *)
 let current_temp_dir : string Atomic.t = Atomic.make default_temp_dir

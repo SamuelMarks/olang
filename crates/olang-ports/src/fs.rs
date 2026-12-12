@@ -151,6 +151,41 @@ pub fn is_windows_executable_artifact(path: &Path, header_prefix: &[u8]) -> bool
         })
 }
 
+/// Checks whether `bytes` begins with the 4-byte WebAssembly binary magic header `\0asm` (`[0x00, 0x61, 0x73, 0x6D]`).
+///
+/// # Arguments
+/// * `bytes` - Leading bytes of a candidate `.wasm` binary.
+///
+/// # Returns
+/// `true` if `bytes` has length `>= 4` and starts with `\0asm`.
+#[must_use]
+pub const fn has_wasm_binary_magic(bytes: &[u8]) -> bool {
+    matches!(bytes, [0x00, 0x61, 0x73, 0x6D, ..])
+}
+
+/// Returns a non-panicking process identifier nonce for temporary file naming on `WebAssembly`.
+///
+/// Avoids `std::process::id()`, which panics unconditionally in Rust `std` on `WebAssembly`
+/// (`wasm32-wasip1`, `wasm32-wasip2`, `wasm32-unknown-unknown`, and `wasm64-unknown-unknown`).
+///
+/// # Returns
+/// Constant `0` on `WebAssembly`.
+#[cfg(target_family = "wasm")]
+#[must_use]
+pub const fn current_process_nonce() -> u32 {
+    0
+}
+
+/// Returns the host OS process identifier nonce for temporary file naming.
+///
+/// # Returns
+/// Host OS process ID.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn current_process_nonce() -> u32 {
+    std::process::id()
+}
+
 /// Marks `path` executable (`0o755`) on Unix hosts.
 ///
 /// # Arguments
@@ -176,6 +211,19 @@ fn host_set_executable(path: &Path) -> OlangResult<()> {
 /// # Errors
 /// Returns [`OlangError::Io`] if metadata lookup fails.
 #[cfg(windows)]
+fn host_set_executable(path: &Path) -> OlangResult<()> {
+    let _ = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
+    Ok(())
+}
+
+/// Verifies `path` exists as a regular artifact on non-Unix, non-Windows (e.g. WASI) hosts.
+///
+/// # Arguments
+/// * `path` - Target file path.
+///
+/// # Errors
+/// Returns [`OlangError::Io`] if metadata lookup fails.
+#[cfg(not(any(unix, windows)))]
 fn host_set_executable(path: &Path) -> OlangResult<()> {
     let _ = std::fs::metadata(path).map_err(|err| OlangError::io(path, err))?;
     Ok(())
@@ -217,6 +265,30 @@ fn host_is_executable(path: &Path) -> bool {
         .unwrap_or(0);
     let prefix = magic.get(..n).unwrap_or(&[]);
     is_windows_executable_artifact(path, prefix)
+}
+
+/// Checks WebAssembly executability on non-Unix, non-Windows (e.g. WASI) hosts via `\0asm` binary magic.
+///
+/// # Arguments
+/// * `path` - Candidate file path.
+///
+/// # Returns
+/// `true` if `path` is an existing regular file starting with `\0asm`.
+#[cfg(not(any(unix, windows)))]
+fn host_is_executable(path: &Path) -> bool {
+    use std::io::Read as _;
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    let mut magic = [0_u8; 4];
+    let n = std::fs::File::open(path)
+        .and_then(|f| f.take(4).read(&mut magic))
+        .unwrap_or(0);
+    let prefix = magic.get(..n).unwrap_or(&[]);
+    has_wasm_binary_magic(prefix)
 }
 
 /// Abstract filesystem interface enabling deterministic I/O fault injection in tests.
@@ -381,7 +453,8 @@ impl FsPort for StdFs {
         static NEXT_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let seq = NEXT_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("out");
-        let tmp_path = path.with_file_name(format!(".{fname}.tmp.{}.{seq}", std::process::id()));
+        let tmp_path =
+            path.with_file_name(format!(".{fname}.tmp.{}.{seq}", current_process_nonce()));
         std::fs::write(&tmp_path, bytes).map_err(|err| OlangError::io(path, err))?;
         let rename_res = rename_with_transient_retry(
             &tmp_path,

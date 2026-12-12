@@ -4,7 +4,7 @@
 //! Implements `olang`'s self-contained runtime library (`rlib` + `staticlib` `libolang_rt.a`),
 //! built over hexagonal OS memory, synchronization, and fiber architecture ports.
 
-/// `aarch64` (Mach-O/ELF) and `x86_64` (SysV) callee-saved register & stack-pointer trampolines.
+/// `aarch64`, `x86_64`, and WebAssembly machine-context, exception, and fiber trampolines.
 pub mod arch;
 /// Polymorphic structural comparison (`caml_compare`), IEEE equality (`caml_equal`), and `caml_hash`.
 pub mod compare;

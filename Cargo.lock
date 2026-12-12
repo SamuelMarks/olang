@@ -386,6 +386,7 @@ dependencies = [
  "olang-mlir",
  "olang-opt",
  "olang-ports",
+ "olang-quality",
  "olang-rt",
  "olang-sema",
  "olang-syntax",
@@ -412,6 +413,19 @@ dependencies = [
  "olang-sema",
  "olang-syntax",
  "olang-types",
+]
+
+[[package]]
+name = "olang-frontend-wasm"
+version = "0.0.2"
+dependencies = [
+ "olang-error",
+ "olang-ports",
+ "olang-sema",
+ "olang-syntax",
+ "olang-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -451,6 +465,7 @@ name = "olang-lower-oml"
 version = "0.0.2"
 dependencies = [
  "melior",
+ "olang-codegen",
  "olang-error",
  "olang-lower-hloml",
  "olang-mlir",

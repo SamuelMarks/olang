@@ -7,11 +7,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use olang_error::{OlangError, OlangResult};
 use olang_rt::domain::{
-    BinarySemaphore, BinarySemaphoreInit, CamlDomainState, CamlRootsBlock, CountingSemaphore,
-    DlsKeyId, DomainCondition, DomainExecMode, DomainId, DomainLocalStorage, DomainManager,
-    DomainMutex, DomainOutcome, OFFSET_C_STACK, OFFSET_CURRENT_STACK, OFFSET_DLS_ROOT,
-    OFFSET_DOMAIN_ID, OFFSET_EXN_HANDLER, OFFSET_LOCAL_ROOTS, OFFSET_REMEMBERED_SET,
-    OFFSET_YOUNG_END, OFFSET_YOUNG_LIMIT, OFFSET_YOUNG_PTR, OFFSET_YOUNG_START, StwCoordinator,
+    AbiPtr64, BinarySemaphore, BinarySemaphoreInit, CamlDomainState, CamlRootsBlock,
+    CountingSemaphore, DlsKeyId, DomainCondition, DomainExecMode, DomainId, DomainLocalStorage,
+    DomainManager, DomainMutex, DomainOutcome, OFFSET_C_STACK, OFFSET_CURRENT_STACK,
+    OFFSET_DLS_ROOT, OFFSET_DOMAIN_ID, OFFSET_EXN_HANDLER, OFFSET_LOCAL_ROOTS,
+    OFFSET_REMEMBERED_SET, OFFSET_YOUNG_END, OFFSET_YOUNG_LIMIT, OFFSET_YOUNG_PTR,
+    OFFSET_YOUNG_START, StwCoordinator,
 };
 use olang_rt::gc_major::{
     EphemeronId, FinalizerCallbackId, LazyEvalOutcome, LazyForceMode, MajorGcPhase, MajorHeap,
@@ -781,46 +782,46 @@ fn minor_gc_c_local_roots_validation() -> OlangResult<()> {
     let mut out_slots = Vec::new();
     let mut dummy_slot = RuntimeValue::UNIT.raw();
     let mut bad_c_neg_tables = CamlRootsBlock {
-        next: ptr::null_mut(),
+        next: AbiPtr64::null(),
         ntables: -1,
         nitems: 1,
-        tables: [ptr::null_mut(); 5],
+        tables: [AbiPtr64::null(); 5],
     };
     let mut bad_c_ntables = CamlRootsBlock {
-        next: ptr::null_mut(),
+        next: AbiPtr64::null(),
         ntables: 9,
         nitems: 1,
-        tables: [ptr::null_mut(); 5],
+        tables: [AbiPtr64::null(); 5],
     };
     let mut bad_c_neg_items = CamlRootsBlock {
-        next: ptr::null_mut(),
+        next: AbiPtr64::null(),
         ntables: 1,
         nitems: -1,
         tables: [
-            &raw mut dummy_slot,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
+            AbiPtr64::from_mut_ptr(&raw mut dummy_slot),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
         ],
     };
     let mut ok_c_zero_items = CamlRootsBlock {
-        next: ptr::null_mut(),
+        next: AbiPtr64::null(),
         ntables: 1,
         nitems: 0,
         tables: [
-            &raw mut dummy_slot,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
+            AbiPtr64::from_mut_ptr(&raw mut dummy_slot),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
         ],
     };
     let mut bad_c_null = CamlRootsBlock {
-        next: ptr::null_mut(),
+        next: AbiPtr64::null(),
         ntables: 1,
         nitems: 1,
-        tables: [ptr::null_mut(); 5],
+        tables: [AbiPtr64::null(); 5],
     };
     // SAFETY: Stack-local `CamlRootsBlock` fixtures.
     unsafe {
@@ -986,7 +987,7 @@ fn minor_gc_global_roots_and_young_bump_bounds() -> OlangResult<()> {
     // SAFETY: Testing `try_alloc_young` bounds on mapped `young_arena`.
     unsafe {
         let saved_yp = ds.young_ptr;
-        ds.young_ptr = ptr::without_provenance_mut(8);
+        ds.young_ptr = AbiPtr64::from_raw_u64(8);
         ensure(
             try_alloc_young(
                 &mut ds,
@@ -1228,18 +1229,18 @@ fn minor_gc_barriers_and_cheney_promotion() -> OlangResult<()> {
 
         let mut c_root_slot = y_str.raw();
         let mut c_frame = CamlRootsBlock {
-            next: ptr::null_mut(),
+            next: AbiPtr64::null(),
             ntables: 1,
             nitems: 1,
             tables: [
-                &raw mut c_root_slot,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(&raw mut c_root_slot),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        ds.local_roots = &raw mut c_frame;
+        ds.local_roots = AbiPtr64::from_mut_ptr(&raw mut c_frame);
         let mut g_slot = y_dbl.raw();
         let mut gen_slot = y_infix_first.raw();
         globals.register_global(&raw mut g_slot)?;
@@ -1311,7 +1312,7 @@ static CUSTOM_FIN_COUNT: AtomicUsize = AtomicUsize::new(0);
 ///
 /// # Safety
 /// Safe atomic increment.
-unsafe extern "C" fn bump_custom_fin(_v: isize) {
+unsafe extern "C" fn bump_custom_fin(_v: i64) {
     let _ = CUSTOM_FIN_COUNT.fetch_add(1, Ordering::SeqCst);
 }
 

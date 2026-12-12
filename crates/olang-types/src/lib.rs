@@ -18,10 +18,17 @@ pub mod paths;
 pub mod provenance;
 /// 1-based line/column numbers and byte-offset source spans.
 pub mod span;
+/// Strongly typed WebAssembly target profiles, memory bounds, feature sets, and execution modes.
+pub mod wasm;
 
 pub use compiler::{
     AllocPlacement, ArrayStorageKind, ArtifactNamingConvention, BoundsCheckMode, CCompilerFlavor,
     EffectFusionKind, GcLeafStatus, LlvmCallingConv, MsvcCrtLinkage, NativeLinkerFlavor,
     ObjectContainerFormat, PgoMode, ScalarEqHint, StaticArchiverFlavor, TargetAbiEnv,
     TargetArchFamily, TargetCpuPolicy,
+};
+pub use wasm::{
+    PointerBitWidth, WASM_PAGE_SIZE_BYTES, WASM32_MAX_PAGES, WASM64_MAX_PAGES, WasmBindingsMode,
+    WasmEhMode, WasmExecModel, WasmFeatureFlag, WasmFeatureSet, WasmFiberMode, WasmMemoryBounds,
+    WasmMemorySharing, WasmOptMode, WasmPageCount, WasmStackBytes,
 };

@@ -16,7 +16,7 @@ use olang_lit_tools::{
     check_symbols::run_check_symbols,
     lit_config::{LitSitePaths, write_lit_site_cfg},
 };
-use olang_oracle::{OracleToolchain, run_diff_oracle};
+use olang_oracle::{OracleTargetMode, OracleToolchain, run_diff_oracle};
 use olang_ports::{
     fs::FsPort,
     http::HttpArchivePort,
@@ -30,8 +30,12 @@ use olang_quality::{
     spdx::audit_workspace_spdx,
 };
 use olang_types::{
-    modes::{ErrorCheckDriverMode, TimeoutMillis},
-    paths::SandboxDirPath,
+    compiler::TargetTriple,
+    modes::{
+        ConcurrencyOutputPolicy, DeterministicSeed, ErrorCheckDriverMode, OracleRunMode,
+        TimeoutMillis,
+    },
+    paths::{OcamlSourcePath, SandboxDirPath},
 };
 
 /// Replicable `olang` vs. `ocamlopt.opt` benchmark runner and surgical Markdown table updater.
@@ -102,6 +106,50 @@ pub fn build_discovery_search_dirs(
     }
     search_dirs.push(PathBuf::from("/usr/bin"));
     search_dirs
+}
+
+/// Appends `<WASMTIME_HOME>/bin`, `<HOME>/.wasmtime/bin`, and `<USERPROFILE>/.wasmtime/bin` to `search_dirs`.
+///
+/// Ensures `olang-test` discovers user-installed `wasmtime` binaries (`~/.wasmtime/bin/wasmtime`)
+/// automatically even when `~/.wasmtime/bin` is absent from the default non-login `PATH`.
+///
+/// # Arguments
+/// * `search_dirs` - Mutable binary discovery directory vector.
+/// * `wasmtime_home` - Optional `WASMTIME_HOME` environment variable value.
+/// * `home_dir` - Optional POSIX `HOME` environment variable value.
+/// * `user_profile` - Optional Windows `USERPROFILE` environment variable value.
+pub fn append_wasmtime_search_dirs(
+    search_dirs: &mut Vec<PathBuf>,
+    wasmtime_home: Option<&OsStr>,
+    home_dir: Option<&OsStr>,
+    user_profile: Option<&OsStr>,
+) {
+    if let Some(wt_home) = wasmtime_home
+        && !wt_home.is_empty()
+    {
+        search_dirs.push(Path::new(wt_home).join("bin"));
+    }
+    if let Some(home) = home_dir
+        && !home.is_empty()
+    {
+        search_dirs.push(Path::new(home).join(".wasmtime").join("bin"));
+    }
+    if let Some(profile) = user_profile
+        && !profile.is_empty()
+    {
+        search_dirs.push(Path::new(profile).join(".wasmtime").join("bin"));
+    }
+}
+
+/// Optional `WebAssembly` target parameters applied to an [`OracleToolchain`] via [`ToolDiscoveryEnv`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OracleWasmTargetSpec<'a> {
+    /// Optional target triple (`wasm32-*` / `wasm64-*` activates [`OracleTargetMode::WasmWasi`]).
+    pub target_triple: Option<&'a TargetTriple>,
+    /// Optional explicit `Wasmtime` CLI binary path override.
+    pub wasmtime_bin: Option<&'a Path>,
+    /// Optional explicit `wasi-sdk` sysroot directory override.
+    pub wasi_sysroot: Option<&'a Path>,
 }
 
 /// Deterministic environment descriptor used by `olang-test` to locate sibling and external tools.
@@ -228,13 +276,45 @@ impl ToolDiscoveryEnv {
     ) -> OlangResult<OracleToolchain> {
         let ocamlc_bin = self.resolve_binary(tool, "ocamlc.opt", None, fs)?;
         let ocamlopt_bin = self.resolve_binary(tool, "ocamlopt.opt", None, fs)?;
-        let tc = OracleToolchain {
-            ocamlc_bin,
-            ocamlopt_bin,
-            olang_bin,
-        };
+        let resolved_olang =
+            olang_bin.or_else(|| self.resolve_binary(tool, "olang", None, fs).ok());
+        let tc = OracleToolchain::new(ocamlc_bin, ocamlopt_bin, resolved_olang);
         let _ = tc.verify_ocaml5(runner)?;
         Ok(tc)
+    }
+
+    /// Configures [`OracleTargetMode::WasmWasi`] on `toolchain` when `wasm_spec.target_triple` is a `WebAssembly` triple.
+    ///
+    /// # Arguments
+    /// * `tool` - Subcommand name (`"diff-oracle"` or `"fuzz-gen"`) for error reporting.
+    /// * `toolchain` - Base version-verified [`OracleToolchain`].
+    /// * `wasm_spec` - Optional `WebAssembly` target triple, `wasmtime` override, and `wasi-sysroot`.
+    /// * `fs` - [`FsPort`] used to resolve `wasmtime`.
+    ///
+    /// # Returns
+    /// [`OracleToolchain`] configured with [`OracleTargetMode::WasmWasi`] for `WebAssembly` triples, or unchanged otherwise.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] if `wasm_spec.target_triple` is `WebAssembly` and `wasmtime` cannot be found.
+    pub fn configure_oracle_wasm_target(
+        &self,
+        tool: &'static str,
+        toolchain: OracleToolchain,
+        wasm_spec: OracleWasmTargetSpec<'_>,
+        fs: &dyn FsPort,
+    ) -> OlangResult<OracleToolchain> {
+        if let Some(triple) = wasm_spec.target_triple
+            && triple.is_wasm()
+        {
+            let resolved_wt = self.resolve_binary(tool, "wasmtime", wasm_spec.wasmtime_bin, fs)?;
+            let target_mode = OracleTargetMode::wasm_wasi(
+                triple.clone(),
+                resolved_wt,
+                wasm_spec.wasi_sysroot.map(Path::to_path_buf),
+            );
+            return Ok(toolchain.with_target_mode(target_mode));
+        }
+        Ok(toolchain)
     }
 }
 
@@ -797,6 +877,100 @@ fn execute_check_errors_cmd(
     Ok(String::from("check-errors: ok\n"))
 }
 
+/// Resolves a version-checked [`OracleToolchain`] and applies optional `WebAssembly` target settings.
+///
+/// # Arguments
+/// * `tool` - Subcommand name (`"diff-oracle"` or `"fuzz-gen"`).
+/// * `olang_bin` - Optional explicit `--olang-bin` path.
+/// * `wasm_spec` - Optional `WebAssembly` target triple, `wasmtime`, and `wasi-sysroot`.
+/// * `env` - [`ToolDiscoveryEnv`] supplying tool discovery paths.
+/// * `fs` - [`FsPort`] implementation.
+/// * `runner` - [`ProcessPort`] implementation.
+///
+/// # Returns
+/// Configured [`OracleToolchain`].
+///
+/// # Errors
+/// Returns [`OlangError`] if `ocamlc.opt`, `ocamlopt.opt`, or required `wasmtime` discovery fails.
+fn resolve_configured_oracle_toolchain(
+    tool: &'static str,
+    olang_bin: Option<PathBuf>,
+    wasm_spec: OracleWasmTargetSpec<'_>,
+    env: &ToolDiscoveryEnv,
+    fs: &dyn FsPort,
+    runner: &dyn ProcessPort,
+) -> OlangResult<OracleToolchain> {
+    let base_tc = env.resolve_oracle_toolchain(tool, olang_bin, fs, runner)?;
+    env.configure_oracle_wasm_target(tool, base_tc, wasm_spec, fs)
+}
+
+/// Executes [`OlangTestCommand::DiffOracle`] across host-native or `WebAssembly` targets.
+///
+/// # Arguments
+/// * `mode` - [`OracleRunMode`] (`calibrate` or `compare`).
+/// * `policy` - [`ConcurrencyOutputPolicy`] governing stdout comparison.
+/// * `source_path` - Validated `.ml` source path.
+/// * `olang_bin` - Optional explicit `--olang-bin` path.
+/// * `wasm_spec` - Optional `WebAssembly` target triple, `wasmtime`, and `wasi-sysroot`.
+/// * `env` - [`ToolDiscoveryEnv`] supplying tool paths and scratch sandboxes.
+/// * `ports` - `(fs, runner)` boundary ports.
+///
+/// # Returns
+/// `"diff-oracle: ok\n"` confirmation string.
+///
+/// # Errors
+/// Returns [`OlangError`] on toolchain resolution or differential oracle mismatch.
+fn execute_diff_oracle_cmd(
+    mode: OracleRunMode,
+    policy: ConcurrencyOutputPolicy,
+    source_path: &OcamlSourcePath,
+    olang_bin: Option<PathBuf>,
+    wasm_spec: OracleWasmTargetSpec<'_>,
+    env: &ToolDiscoveryEnv,
+    ports: (&dyn FsPort, &dyn ProcessPort),
+) -> OlangResult<String> {
+    let (fs, runner) = ports;
+    let tc =
+        resolve_configured_oracle_toolchain("diff-oracle", olang_bin, wasm_spec, env, fs, runner)?;
+    let sb = env.next_ephemeral_sandbox();
+    let _ = run_diff_oracle(source_path, mode, policy, &tc, &sb, fs, runner)?;
+    Ok(String::from("diff-oracle: ok\n"))
+}
+
+/// Executes [`OlangTestCommand::FuzzGen`] across host-native or `WebAssembly` targets.
+///
+/// # Arguments
+/// * `seed` - Starting [`DeterministicSeed`].
+/// * `count` - Number of synthesized OCaml 5 programs.
+/// * `out_dir` - Output [`SandboxDirPath`] for synthesized `.ml` programs.
+/// * `mode` - [`OracleRunMode`] (`calibrate` or `compare`).
+/// * `olang_bin` - Optional explicit `--olang-bin` path.
+/// * `wasm_spec` - Optional `WebAssembly` target triple, `wasmtime`, and `wasi-sysroot`.
+/// * `io_ctx` - `(env, fs, runner)` tool discovery and OS boundary ports.
+///
+/// # Returns
+/// Formatted `"fuzz-gen: <verified>/<count> ..."` summary line.
+///
+/// # Errors
+/// Returns [`OlangError`] on toolchain resolution, synthesis, or differential oracle failure.
+fn execute_fuzz_gen_cmd(
+    seed: DeterministicSeed,
+    count: usize,
+    out_dir: &SandboxDirPath,
+    mode: OracleRunMode,
+    olang_bin: Option<PathBuf>,
+    wasm_spec: OracleWasmTargetSpec<'_>,
+    io_ctx: (&ToolDiscoveryEnv, &dyn FsPort, &dyn ProcessPort),
+) -> OlangResult<String> {
+    let (env, fs, runner) = io_ctx;
+    let tc =
+        resolve_configured_oracle_toolchain("fuzz-gen", olang_bin, wasm_spec, env, fs, runner)?;
+    let verified = run_fuzz_batch(seed, count, out_dir, mode, &tc, fs, runner)?;
+    Ok(format!(
+        "fuzz-gen: {verified}/{count} synthesized OCaml 5 programs verified\n"
+    ))
+}
+
 /// Executes any parsed [`OlangTestCommand`] over injected OS boundary ports.
 ///
 /// # Arguments
@@ -871,12 +1045,22 @@ pub fn execute_olang_test(
             policy,
             source_path,
             olang_bin,
-        } => {
-            let tc = env.resolve_oracle_toolchain("diff-oracle", olang_bin.clone(), fs, runner)?;
-            let sb = env.next_ephemeral_sandbox();
-            let _ = run_diff_oracle(source_path, *mode, *policy, &tc, &sb, fs, runner)?;
-            Ok(String::from("diff-oracle: ok\n"))
-        }
+            target_triple,
+            wasmtime_bin,
+            wasi_sysroot,
+        } => execute_diff_oracle_cmd(
+            *mode,
+            *policy,
+            source_path,
+            olang_bin.clone(),
+            OracleWasmTargetSpec {
+                target_triple: target_triple.as_ref(),
+                wasmtime_bin: wasmtime_bin.as_deref(),
+                wasi_sysroot: wasi_sysroot.as_deref(),
+            },
+            env,
+            (fs, runner),
+        ),
         OlangTestCommand::Corpus(sub) => execute_corpus_subcommand(sub, env, fs, runner, http),
         OlangTestCommand::FuzzGen {
             seed,
@@ -884,13 +1068,22 @@ pub fn execute_olang_test(
             out_dir,
             mode,
             olang_bin,
-        } => {
-            let tc = env.resolve_oracle_toolchain("fuzz-gen", olang_bin.clone(), fs, runner)?;
-            let verified = run_fuzz_batch(*seed, *count, out_dir, *mode, &tc, fs, runner)?;
-            Ok(format!(
-                "fuzz-gen: {verified}/{count} synthesized OCaml 5 programs verified\n"
-            ))
-        }
+            target_triple,
+            wasmtime_bin,
+            wasi_sysroot,
+        } => execute_fuzz_gen_cmd(
+            *seed,
+            *count,
+            out_dir,
+            *mode,
+            olang_bin.clone(),
+            OracleWasmTargetSpec {
+                target_triple: target_triple.as_ref(),
+                wasmtime_bin: wasmtime_bin.as_deref(),
+                wasi_sysroot: wasi_sysroot.as_deref(),
+            },
+            (env, fs, runner),
+        ),
         OlangTestCommand::Matrix { repo_root, format } => {
             let report = compute_readiness_matrix(repo_root, fs)?;
             Ok(report.render(*format))

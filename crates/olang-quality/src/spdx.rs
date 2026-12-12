@@ -110,7 +110,7 @@ fn verify_test_spec_citation(
         rel_str.starts_with("tests/lit/") || rel_str.starts_with("tests/conformance/");
     let is_test_ext = matches!(
         rel_path.extension().and_then(|e| e.to_str()),
-        Some("ml" | "mli" | "mlir")
+        Some("ml" | "mli" | "mlir" | "wat")
     );
     if !is_test_tree || !is_test_ext || rel_str.contains("/Inputs/") {
         return Ok(());

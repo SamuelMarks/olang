@@ -15,8 +15,8 @@ use olang_types::{
     paths::SandboxDirPath,
 };
 
-/// Essential OS and toolchain environment variable names required for Windows DLL loading, temp I/O, and relocated switches.
-pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 11] = [
+/// Essential OS and toolchain environment variable names required for Windows DLL loading, temp I/O, WASM SDKs, and relocated switches.
+pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 16] = [
     "PATH",
     "SystemRoot",
     "WINDIR",
@@ -28,6 +28,11 @@ pub const ESSENTIAL_HOST_ENV_KEYS: [&str; 11] = [
     "OCAMLLIB",
     "CAML_LD_LIBRARY_PATH",
     "MLIR_SYS_230_PREFIX",
+    "WASI_SDK_PATH",
+    "WASI_SYSROOT",
+    "BINARYEN_ROOT",
+    "WASMTIME_HOME",
+    "OLANG_WASM_LD",
 ];
 
 /// Subprocess baseline environment inheritance policy when `env_clear()` is active.
@@ -186,6 +191,13 @@ fn configure_command_isolation(cmd: &mut Command) {
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     cmd.creation_flags(CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
 }
+
+/// No-op process-group isolation hook on non-Unix, non-Windows targets (e.g. WASI/Wasm).
+///
+/// # Arguments
+/// * `_cmd` - [`Command`] builder.
+#[cfg(not(any(unix, windows)))]
+const fn configure_command_isolation(_cmd: &mut Command) {}
 
 /// Attaches a spawned [`Child`] to a host OS job tree when supported (no-op on Unix).
 ///
@@ -394,6 +406,18 @@ mod win32_job {
 #[cfg(windows)]
 fn attach_host_job_tree(child: &Child) -> Option<ScopedJobTree> {
     win32_job::attach_win32_job_tree(child)
+}
+
+/// Attaches a spawned [`Child`] to a host OS job tree when supported (no-op on non-Unix, non-Windows targets).
+///
+/// # Arguments
+/// * `_child` - Newly spawned child process.
+///
+/// # Returns
+/// Always `None`.
+#[cfg(not(any(unix, windows)))]
+const fn attach_host_job_tree(_child: &Child) -> Option<ScopedJobTree> {
+    None
 }
 
 /// Strongly typed subprocess invocation specification.

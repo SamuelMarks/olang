@@ -34,6 +34,48 @@ const LOCATION_ENTRY_BYTES: usize = 12;
 /// Byte size of each `LiveOut` register descriptor inside a `StkMapRecord`.
 const LIVE_OUT_ENTRY_BYTES: usize = 4;
 
+/// Root-discovery discipline when LLVM `StackMap` v3 sections are absent (e.g., WebAssembly `ShadowStackExact`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ShadowStackRootMode {
+    /// Native conservative stack/heap word-pinning fallback when no `.llvm_stackmaps` section is registered.
+    ConservativeFallback,
+    /// Compiler-guaranteed exact `CamlRootsBlock` shadow-stack rooting (`ShadowStackExact` on WebAssembly).
+    ExactShadowStackActive,
+}
+
+impl ShadowStackRootMode {
+    /// Returns the default [`ShadowStackRootMode`] for the active compilation target.
+    ///
+    /// # Returns
+    /// [`Self::ExactShadowStackActive`] on WebAssembly targets, or [`Self::ConservativeFallback`] on native targets.
+    #[must_use]
+    pub const fn target_default() -> Self {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::ExactShadowStackActive
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::ConservativeFallback
+        }
+    }
+
+    /// Returns `true` when exact shadow-stack GC mode is active (`Self::ExactShadowStackActive`).
+    ///
+    /// # Returns
+    /// `true` if exact shadow-stack rooting is enabled.
+    #[must_use]
+    pub const fn is_exact(self) -> bool {
+        matches!(self, Self::ExactShadowStackActive)
+    }
+}
+
+impl Default for ShadowStackRootMode {
+    fn default() -> Self {
+        Self::target_default()
+    }
+}
+
 /// Target CPU architecture and calling ABI governing DWARF `SP`/`FP` registers and CSR masks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StackMapArch {
@@ -43,24 +85,46 @@ pub enum StackMapArch {
     X86_64,
     /// 64-bit x86 Microsoft `Win64` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, CSRs `3, 4, 5, 6, 12..=15`).
     X86_64Win64,
+    /// 32-bit WebAssembly (`wasm32`: opaque VM evaluation stack; GC roots live in `CamlRootsBlock`).
+    Wasm32,
+    /// 64-bit WebAssembly (`wasm64` / Memory64: opaque VM evaluation stack; GC roots live in `CamlRootsBlock`).
+    Wasm64,
 }
 
 impl StackMapArch {
     /// Returns the [`StackMapArch`] of the compiled host runtime binary.
     ///
     /// # Returns
-    /// [`Self::Aarch64`] on `aarch64`, [`Self::X86_64Win64`] on `x86_64` Windows, or [`Self::X86_64`] on POSIX `x86_64`.
+    /// Target [`StackMapArch`] matching the compiled binary architecture.
     #[must_use]
     pub const fn current_host() -> Self {
+        #[cfg(target_arch = "wasm32")]
+        {
+            Self::Wasm32
+        }
+        #[cfg(target_arch = "wasm64")]
+        {
+            Self::Wasm64
+        }
         #[cfg(target_arch = "aarch64")]
         {
             Self::Aarch64
         }
-        #[cfg(all(not(target_arch = "aarch64"), windows))]
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_arch = "wasm64"),
+            not(target_arch = "aarch64"),
+            windows
+        ))]
         {
             Self::X86_64Win64
         }
-        #[cfg(all(not(target_arch = "aarch64"), not(windows)))]
+        #[cfg(all(
+            not(target_arch = "wasm32"),
+            not(target_arch = "wasm64"),
+            not(target_arch = "aarch64"),
+            not(windows)
+        ))]
         {
             Self::X86_64
         }
@@ -69,24 +133,24 @@ impl StackMapArch {
     /// Returns the DWARF hardware stack-pointer register number for this architecture.
     ///
     /// # Returns
-    /// `31` (`SP`) on [`Self::Aarch64`], or `7` (`%rsp`) on [`Self::X86_64`] / [`Self::X86_64Win64`].
+    /// `31` (`SP`) on [`Self::Aarch64`], or `7` on `x86_64` / WebAssembly linear stack targets.
     #[must_use]
     pub const fn sp_dwarf_reg(self) -> u16 {
         match self {
             Self::Aarch64 => 31,
-            Self::X86_64 | Self::X86_64Win64 => 7,
+            Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => 7,
         }
     }
 
     /// Returns the DWARF hardware frame-pointer register number for this architecture.
     ///
     /// # Returns
-    /// `29` (`x29`) on [`Self::Aarch64`], or `6` (`%rbp`) on [`Self::X86_64`] / [`Self::X86_64Win64`].
+    /// `29` (`x29`) on [`Self::Aarch64`], or `6` on `x86_64` / WebAssembly linear stack targets.
     #[must_use]
     pub const fn fp_dwarf_reg(self) -> u16 {
         match self {
             Self::Aarch64 => 29,
-            Self::X86_64 | Self::X86_64Win64 => 6,
+            Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => 6,
         }
     }
 
@@ -96,13 +160,14 @@ impl StackMapArch {
     /// * `dwarf_reg` - DWARF register number from a `StackMap` `Location` or `LiveOut` entry.
     ///
     /// # Returns
-    /// `true` if `dwarf_reg` is callee-saved on `self`.
+    /// `true` if `dwarf_reg` is callee-saved on `self` (`false` on WebAssembly virtual registers).
     #[must_use]
     pub const fn is_callee_saved_reg(self, dwarf_reg: u16) -> bool {
         match self {
             Self::Aarch64 => dwarf_reg >= 19 && dwarf_reg <= 29,
             Self::X86_64 => matches!(dwarf_reg, 3 | 6 | 12 | 13 | 14 | 15),
             Self::X86_64Win64 => matches!(dwarf_reg, 3 | 4 | 5 | 6 | 12 | 13 | 14 | 15),
+            Self::Wasm32 | Self::Wasm64 => false,
         }
     }
 
@@ -120,7 +185,7 @@ impl StackMapArch {
             if self.is_callee_saved_reg(reg) {
                 let shift = match self {
                     Self::Aarch64 => reg.saturating_sub(19),
-                    Self::X86_64 | Self::X86_64Win64 => reg,
+                    Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => reg,
                 };
                 mask |= 1_u16 << shift;
             }
@@ -143,7 +208,7 @@ impl StackMapArch {
             let shift = u16::try_from(bits.trailing_zeros()).unwrap_or(0);
             let reg = match self {
                 Self::Aarch64 => shift.saturating_add(19),
-                Self::X86_64 | Self::X86_64Win64 => shift,
+                Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => shift,
             };
             out.push(reg);
             bits &= bits.wrapping_sub(1);

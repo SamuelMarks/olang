@@ -12,30 +12,33 @@ use olang_types::ocaml_abi::BlockTag;
 
 use crate::arch::{ArchCatchOutcome, MachineContext};
 use crate::compare::{FloatNanPolicy, StructuralOrdering, compare_values, seeded_hash};
-use crate::domain::{CamlDomainState, DomainId};
+use crate::domain::{AbiPtr64, CamlDomainState};
 use crate::marshal::{
     MarshalOptions, marshal_data_size, marshal_to_buffer, marshal_to_vec, unmarshal_from_slice,
+};
+use crate::ports::{
+    DomainThreadingSupport, SINGLE_THREADED_WASM_SPAWN_ERR, active_domain_threading_support,
 };
 use crate::runtime_events::CursorId;
 use crate::value::{DecodedHeader, RuntimeValue};
 
 use super::{
-    ActiveExnTrap, AllocTarget, alloc_block_internal, ensure_thread_domain_ptr, from_c_val,
-    global_runtime, or_raise_invalid_arg, promote_current_domain_minor, raise_named_with_rust_str,
-    raise_raw_bucket_noreturn, to_c_val, untag_c_int, with_global_inner, with_global_roots_write,
-    with_thread_domain, write_block_words_unchecked,
+    ActiveExnTrap, AllocTarget, CamlValue, alloc_block_internal, ensure_thread_domain_ptr,
+    from_c_val, global_runtime, or_raise_invalid_arg, promote_current_domain_minor,
+    raise_named_with_rust_str, raise_raw_bucket_noreturn, to_c_val, untag_c_int, with_global_inner,
+    with_global_roots_write, with_thread_domain, write_block_words_unchecked,
 };
 
 /// Untags C integer `v` into a non-negative `usize`, raising `Invalid_argument` if negative or non-immediate.
 ///
 /// # Arguments
-/// * `v` - Tagged OCaml `int` C `value`.
+/// * `v` - Tagged OCaml `int` 64-bit C `value`.
 /// * `subsystem` - Subsystem name for [`OlangError::RuntimeFault`].
 /// * `reason` - Diagnostic reason on negative input.
 ///
 /// # Returns
 /// Non-negative `usize`.
-fn untag_nonneg_usize(v: isize, subsystem: &'static str, reason: &'static str) -> usize {
+fn untag_nonneg_usize(v: CamlValue, subsystem: &'static str, reason: &'static str) -> usize {
     let raw = untag_c_int(v);
     let Ok(u) = usize::try_from(raw) else {
         return or_raise_invalid_arg(Err(OlangError::RuntimeFault {
@@ -65,7 +68,7 @@ pub unsafe extern "C" fn olang_rt_call_gc(ds: *mut CamlDomainState, byte_size: i
         ds
     };
     // SAFETY: `active_ds` is non-null and valid on the current thread.
-    let dom = DomainId(unsafe { (*active_ds).domain_id });
+    let dom = unsafe { (*active_ds).domain_id_typed() };
     let _ = global_runtime().stw.poll_safepoint(dom);
     or_raise_invalid_arg(promote_current_domain_minor());
     super::maybe_trigger_auto_major_at_safepoint(caller_sp);
@@ -108,7 +111,7 @@ pub unsafe extern "C" fn olang_rt_alloc_shr(ds: *mut CamlDomainState, header: i6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_alloc_double_array(ds: *mut CamlDomainState, count: i64) -> i64 {
     let _ = ds;
-    let res = usize::try_from(count).map_err(|_| OlangError::RuntimeFault {
+    let res = u64::try_from(count).map_err(|_| OlangError::RuntimeFault {
         subsystem: "alloc",
         reason: format!("negative float array count {count}"),
     });
@@ -312,7 +315,191 @@ impl<const N: usize> InlineArgBuffer<N> {
     }
 }
 
-/// Invokes a saturated closure `code_addr` with `(ds, all_args[0..m])` (`1 <= m <= 80`) without `Vec` allocation.
+/// Maps any identifier token to the `i64` type inside `define_exact_closure_dispatcher!`.
+macro_rules! closure_param_i64 {
+    ($id:ident) => {
+        i64
+    };
+}
+
+/// Generates an exact-arity closure dispatch helper matching slice patterns without ABI padding.
+macro_rules! define_exact_closure_dispatcher {
+    ($(#[$meta:meta])* $fn_name:ident { $( [$($arg:ident),+ $(,)?] ),+ $(,)? }) => {
+        $(#[$meta])*
+        unsafe fn $fn_name(
+            ds: *mut CamlDomainState,
+            code_addr: usize,
+            all_args: &[u64],
+        ) -> Option<i64> {
+            match *all_args {
+                $(
+                    [$($arg),+] => {
+                        type ExactClosureFn = unsafe extern "C" fn(
+                            *mut CamlDomainState,
+                            $(closure_param_i64!($arg)),+
+                        ) -> i64;
+                        // SAFETY: Caller guarantees `code_addr` matches exact arity `all_args.len()`.
+                        let f = unsafe { core::mem::transmute::<usize, ExactClosureFn>(code_addr) };
+                        // SAFETY: Passing exact `(*mut CamlDomainState, i64...)` signature with zero padding.
+                        Some(unsafe { f(ds, $($arg.cast_signed()),+) })
+                    }
+                )+
+                _ => None,
+            }
+        }
+    };
+}
+
+define_exact_closure_dispatcher! {
+    /// Dispatches exact-arity closures taking `1..=20` total capture + explicit argument words.
+    ///
+    /// # Arguments
+    /// * `ds` - Executing `*mut CamlDomainState`.
+    /// * `code_addr` - Non-zero compiled closure code address.
+    /// * `all_args` - Captured environment words followed by explicit arguments.
+    ///
+    /// # Returns
+    /// `Some(result)` when `all_args.len()` is in `1..=20`, else `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `code_addr` points to an `extern "C"` function matching `all_args.len()`.
+    call_closure_code_1_to_20 {
+        [a0],
+        [a0, a1],
+        [a0, a1, a2],
+        [a0, a1, a2, a3],
+        [a0, a1, a2, a3, a4],
+        [a0, a1, a2, a3, a4, a5],
+        [a0, a1, a2, a3, a4, a5, a6],
+        [a0, a1, a2, a3, a4, a5, a6, a7],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19],
+    }
+}
+
+define_exact_closure_dispatcher! {
+    /// Dispatches exact-arity closures taking `21..=40` total capture + explicit argument words.
+    ///
+    /// # Arguments
+    /// * `ds` - Executing `*mut CamlDomainState`.
+    /// * `code_addr` - Non-zero compiled closure code address.
+    /// * `all_args` - Captured environment words followed by explicit arguments.
+    ///
+    /// # Returns
+    /// `Some(result)` when `all_args.len()` is in `21..=40`, else `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `code_addr` points to an `extern "C"` function matching `all_args.len()`.
+    call_closure_code_21_to_40 {
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39],
+    }
+}
+
+define_exact_closure_dispatcher! {
+    /// Dispatches exact-arity closures taking `41..=60` total capture + explicit argument words.
+    ///
+    /// # Arguments
+    /// * `ds` - Executing `*mut CamlDomainState`.
+    /// * `code_addr` - Non-zero compiled closure code address.
+    /// * `all_args` - Captured environment words followed by explicit arguments.
+    ///
+    /// # Returns
+    /// `Some(result)` when `all_args.len()` is in `41..=60`, else `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `code_addr` points to an `extern "C"` function matching `all_args.len()`.
+    call_closure_code_41_to_60 {
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59],
+    }
+}
+
+define_exact_closure_dispatcher! {
+    /// Dispatches exact-arity closures taking `61..=80` total capture + explicit argument words.
+    ///
+    /// # Arguments
+    /// * `ds` - Executing `*mut CamlDomainState`.
+    /// * `code_addr` - Non-zero compiled closure code address.
+    /// * `all_args` - Captured environment words followed by explicit arguments.
+    ///
+    /// # Returns
+    /// `Some(result)` when `all_args.len()` is in `61..=80`, else `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `code_addr` points to an `extern "C"` function matching `all_args.len()`.
+    call_closure_code_61_to_80 {
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73, a74],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73, a74, a75],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73, a74, a75, a76],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73, a74, a75, a76, a77],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73, a74, a75, a76, a77, a78],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15, a16, a17, a18, a19, a20, a21, a22, a23, a24, a25, a26, a27, a28, a29, a30, a31, a32, a33, a34, a35, a36, a37, a38, a39, a40, a41, a42, a43, a44, a45, a46, a47, a48, a49, a50, a51, a52, a53, a54, a55, a56, a57, a58, a59, a60, a61, a62, a63, a64, a65, a66, a67, a68, a69, a70, a71, a72, a73, a74, a75, a76, a77, a78, a79],
+    }
+}
+
+/// Invokes a saturated closure `code_addr` with `(ds, all_args[0..m])` (`1 <= m <= 80`) using exact
+/// WebAssembly-safe `call_indirect` arity signatures (`0` padded indirect calls).
 ///
 /// # Arguments
 /// * `ds` - Executing `*mut CamlDomainState`.
@@ -323,7 +510,7 @@ impl<const N: usize> InlineArgBuffer<N> {
 /// Raw `i64` return word.
 ///
 /// # Errors
-/// Returns [`OlangError::RuntimeFault`] on null `code_addr` or unsupported word count.
+/// Returns [`OlangError::RuntimeFault`] on null `code_addr` or unsupported word count (`0` or `> 80`).
 ///
 /// # Safety
 /// Caller must ensure `code_addr` points to an `extern "C"` closure function matching `all_args.len()`.
@@ -338,218 +525,17 @@ unsafe fn call_closure_code(
             reason: String::from("null closure code pointer"),
         });
     }
-    match *all_args {
-        [a0] => {
-            // SAFETY: Saturated 1-word closure call `(ds, a0) -> i64`.
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(*mut CamlDomainState, i64) -> i64>(
-                    code_addr,
-                )
-            };
-            Ok(unsafe { f(ds, a0.cast_signed()) })
-        }
-        [a0, a1] => {
-            // SAFETY: Saturated 2-word closure call.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(*mut CamlDomainState, i64, i64) -> i64,
-                >(code_addr)
-            };
-            Ok(unsafe { f(ds, a0.cast_signed(), a1.cast_signed()) })
-        }
-        [a0, a1, a2] => {
-            // SAFETY: Saturated 3-word closure call.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64) -> i64,
-                >(code_addr)
-            };
-            Ok(unsafe { f(ds, a0.cast_signed(), a1.cast_signed(), a2.cast_signed()) })
-        }
-        [a0, a1, a2, a3] => {
-            // SAFETY: Saturated 4-word closure call.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64) -> i64,
-                >(code_addr)
-            };
-            Ok(unsafe {
-                f(
-                    ds,
-                    a0.cast_signed(),
-                    a1.cast_signed(),
-                    a2.cast_signed(),
-                    a3.cast_signed(),
-                )
-            })
-        }
-        [a0, a1, a2, a3, a4] => {
-            // SAFETY: Saturated 5-word closure call.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64, i64) -> i64,
-                >(code_addr)
-            };
-            Ok(unsafe {
-                f(
-                    ds,
-                    a0.cast_signed(),
-                    a1.cast_signed(),
-                    a2.cast_signed(),
-                    a3.cast_signed(),
-                    a4.cast_signed(),
-                )
-            })
-        }
-        [a0, a1, a2, a3, a4, a5] => {
-            // SAFETY: Saturated 6-word closure call.
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64, i64, i64, i64) -> i64,
-                >(code_addr)
-            };
-            Ok(unsafe {
-                f(
-                    ds,
-                    a0.cast_signed(),
-                    a1.cast_signed(),
-                    a2.cast_signed(),
-                    a3.cast_signed(),
-                    a4.cast_signed(),
-                    a5.cast_signed(),
-                )
-            })
-        }
-        _ if all_args.len() <= 80 => {
-            let mut buf = [0_i64; 80];
-            for (dst, &src) in buf.iter_mut().zip(all_args.iter()) {
-                *dst = src.cast_signed();
-            }
-            // SAFETY: Calling multi-capture closure (`7..=80` words) via C ABI caller-cleaned args.
-            Ok(unsafe { call_wide_closure_80(ds, code_addr, &buf) })
-        }
-        _ => Err(OlangError::RuntimeFault {
-            subsystem: "closure",
-            reason: format!("unsupported total closure word count {}", all_args.len()),
-        }),
-    }
-}
-
-/// Invokes a wide C-ABI closure (`7..=80` total capture + argument words) from a padded 80-word array.
-///
-/// # Arguments
-/// * `ds` - Executing `*mut CamlDomainState`.
-/// * `code_addr` - Non-zero compiled closure code address.
-/// * `w` - Padded 80-element `i64` argument buffer.
-///
-/// # Returns
-/// Raw `i64` return word.
-///
-/// # Safety
-/// Caller must ensure `code_addr` is a valid C-ABI closure function accepting `<= 80` `i64` words.
-unsafe fn call_wide_closure_80(ds: *mut CamlDomainState, code_addr: usize, w: &[i64; 80]) -> i64 {
-    type WideClosureFn = unsafe extern "C" fn(
-        *mut CamlDomainState,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-        i64,
-    ) -> i64;
-    // SAFETY: Caller guarantees `code_addr` is a valid C-ABI closure code pointer.
-    let f = unsafe { core::mem::transmute::<usize, WideClosureFn>(code_addr) };
-    // SAFETY: Caller-cleaned C ABI passes registers + stack words in exact prefix order.
+    // SAFETY: Caller guarantees `code_addr` matches exact arity `all_args.len()` when in `1..=80`.
     unsafe {
-        f(
-            ds, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12],
-            w[13], w[14], w[15], w[16], w[17], w[18], w[19], w[20], w[21], w[22], w[23], w[24],
-            w[25], w[26], w[27], w[28], w[29], w[30], w[31], w[32], w[33], w[34], w[35], w[36],
-            w[37], w[38], w[39], w[40], w[41], w[42], w[43], w[44], w[45], w[46], w[47], w[48],
-            w[49], w[50], w[51], w[52], w[53], w[54], w[55], w[56], w[57], w[58], w[59], w[60],
-            w[61], w[62], w[63], w[64], w[65], w[66], w[67], w[68], w[69], w[70], w[71], w[72],
-            w[73], w[74], w[75], w[76], w[77], w[78], w[79],
-        )
+        call_closure_code_1_to_20(ds, code_addr, all_args)
+            .or_else(|| call_closure_code_21_to_40(ds, code_addr, all_args))
+            .or_else(|| call_closure_code_41_to_60(ds, code_addr, all_args))
+            .or_else(|| call_closure_code_61_to_80(ds, code_addr, all_args))
     }
+    .ok_or_else(|| OlangError::RuntimeFault {
+        subsystem: "closure",
+        reason: format!("unsupported total closure word count {}", all_args.len()),
+    })
 }
 
 /// Allocates a partially applied `Closure_tag` block rooting `captured_u64` across young-heap GC.
@@ -581,16 +567,16 @@ unsafe fn alloc_partial_closure(
         let mut frame = crate::domain::CamlRootsBlock {
             next: (*active_ds).local_roots,
             ntables: 1,
-            nitems: isize::try_from(captured_u64.len()).unwrap_or(0),
+            nitems: i64::try_from(captured_u64.len()).unwrap_or(0),
             tables: [
-                captured_u64.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(captured_u64.as_mut_ptr()),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        (*active_ds).local_roots = &raw mut frame;
+        (*active_ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
         let res = alloc_block_internal(
             new_wosize,
             BlockTag::Closure.to_byte(),
@@ -719,16 +705,16 @@ unsafe fn apply_closure_slice(
         let mut rem_frame = crate::domain::CamlRootsBlock {
             next: prev_roots,
             ntables: 1,
-            nitems: isize::try_from(rem_count).unwrap_or(0),
+            nitems: i64::try_from(rem_count).unwrap_or(0),
             tables: [
-                rem_ptr,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(rem_ptr),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        unsafe { (*active_ds).local_roots = &raw mut rem_frame };
+        unsafe { (*active_ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut rem_frame) };
         let step_res = unsafe { call_closure_code(active_ds, code_addr, call_buf.as_slice()) };
         unsafe { (*active_ds).local_roots = prev_roots };
         closure_bits = step_res?.cast_unsigned();
@@ -989,11 +975,14 @@ pub unsafe extern "C" fn olang_rt_c_call_gc(
             let f = unsafe { core::mem::transmute::<usize, unsafe extern "C" fn() -> i64>(addr) };
             Ok(unsafe { f() })
         }
-        Ok(cnt) if cnt <= 8 && addr != 0 && !arg_ptr.is_null() => {
+        Ok(cnt) if addr != 0 && !arg_ptr.is_null() => {
             // SAFETY: `arg_ptr` is non-null with `cnt` elements.
             let s = unsafe { core::slice::from_raw_parts(arg_ptr, cnt) };
-            // SAFETY: `addr` and `s` match caller's C external declaration.
-            Ok(unsafe { dispatch_c_external(addr, s) })
+            // SAFETY: `addr` and `s` match caller's C external declaration when `cnt` is in `1..=16`.
+            unsafe { dispatch_c_external(addr, s) }.ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "ffi",
+                reason: format!("unsupported olang_rt_c_call_gc arity {cnt} (expected 0..=16)"),
+            })
         }
         _ => Err(OlangError::RuntimeFault {
             subsystem: "ffi",
@@ -1003,82 +992,58 @@ pub unsafe extern "C" fn olang_rt_c_call_gc(
     or_raise_invalid_arg(res)
 }
 
-/// Dispatches a validated `1..=8`-argument C `external` call.
-///
-/// # Arguments
-/// * `addr` - Non-zero C function address.
-/// * `args` - Validated slice of `1..=8` arguments.
-///
-/// # Returns
-/// Raw `i64` return word.
-///
-/// # Safety
-/// Caller must ensure `addr` has the matching `1..=8`-arg `extern "C"` signature.
-unsafe fn dispatch_c_external(addr: usize, args: &[i64]) -> i64 {
-    match *args {
-        [a0] => {
-            let f =
-                unsafe { core::mem::transmute::<usize, unsafe extern "C" fn(i64) -> i64>(addr) };
-            unsafe { f(a0) }
-        }
-        [a0, a1] => {
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(i64, i64) -> i64>(addr)
-            };
-            unsafe { f(a0, a1) }
-        }
-        [a0, a1, a2] => {
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(i64, i64, i64) -> i64>(addr)
-            };
-            unsafe { f(a0, a1, a2) }
-        }
-        [a0, a1, a2, a3] => {
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(i64, i64, i64, i64) -> i64>(addr)
-            };
-            unsafe { f(a0, a1, a2, a3) }
-        }
-        [a0, a1, a2, a3, a4] => {
-            let f = unsafe {
-                core::mem::transmute::<usize, unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64>(
-                    addr,
-                )
-            };
-            unsafe { f(a0, a1, a2, a3, a4) }
-        }
-        [a0, a1, a2, a3, a4, a5] => {
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(i64, i64, i64, i64, i64, i64) -> i64,
-                >(addr)
-            };
-            unsafe { f(a0, a1, a2, a3, a4, a5) }
-        }
-        [a0, a1, a2, a3, a4, a5, a6] => {
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64) -> i64,
-                >(addr)
-            };
-            unsafe { f(a0, a1, a2, a3, a4, a5, a6) }
-        }
-        _ => {
-            let mut buf = [0_i64; 8];
-            for (dst, &src) in buf.iter_mut().zip(args.iter()) {
-                *dst = src;
+/// Generates an exact-arity `extern "C" fn(i64, ...) -> i64` dispatcher without parameter padding.
+macro_rules! define_exact_c_external_dispatcher {
+    ($(#[$meta:meta])* $fn_name:ident { $( [$($arg:ident),+ $(,)?] ),+ $(,)? }) => {
+        $(#[$meta])*
+        unsafe fn $fn_name(addr: usize, args: &[i64]) -> Option<i64> {
+            match *args {
+                $(
+                    [$($arg),+] => {
+                        type ExactExtFn = unsafe extern "C" fn(
+                            $(closure_param_i64!($arg)),+
+                        ) -> i64;
+                        // SAFETY: Caller guarantees `addr` matches exact arity `args.len()`.
+                        let f = unsafe { core::mem::transmute::<usize, ExactExtFn>(addr) };
+                        // SAFETY: Invoking exact-arity C external with zero padded arguments.
+                        Some(unsafe { f($($arg),+) })
+                    }
+                )+
+                _ => None,
             }
-            let [a0, a1, a2, a3, a4, a5, a6, a7] = buf;
-            let f = unsafe {
-                core::mem::transmute::<
-                    usize,
-                    unsafe extern "C" fn(i64, i64, i64, i64, i64, i64, i64, i64) -> i64,
-                >(addr)
-            };
-            unsafe { f(a0, a1, a2, a3, a4, a5, a6, a7) }
         }
+    };
+}
+
+define_exact_c_external_dispatcher! {
+    /// Dispatches a validated `1..=16`-argument C `external` call with exact parameter arity.
+    ///
+    /// # Arguments
+    /// * `addr` - Non-zero C function address.
+    /// * `args` - Validated argument slice.
+    ///
+    /// # Returns
+    /// `Some(result)` when `args.len()` is in `1..=16`, or `None` when `> 16`.
+    ///
+    /// # Safety
+    /// Caller must ensure `addr` has the matching `1..=16`-arg `extern "C"` signature.
+    dispatch_c_external {
+        [a0],
+        [a0, a1],
+        [a0, a1, a2],
+        [a0, a1, a2, a3],
+        [a0, a1, a2, a3, a4],
+        [a0, a1, a2, a3, a4, a5],
+        [a0, a1, a2, a3, a4, a5, a6],
+        [a0, a1, a2, a3, a4, a5, a6, a7],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14],
+        [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14, a15],
     }
 }
 
@@ -1300,6 +1265,9 @@ pub unsafe extern "C" fn olang_rt_domain_spawn(closure: i64) -> i64 {
         // SAFETY: Invoking `Stdlib` `Domain.spawn` closure with `closure`.
         return unsafe { olang_rt_apply1(ds, spawn_cl.cast_signed(), closure) };
     }
+    if active_domain_threading_support() == DomainThreadingSupport::SingleThreadedWasm {
+        raise_named_with_rust_str("Sys_error", SINGLE_THREADED_WASM_SPAWN_ERR);
+    }
     let mut raw_word: u64 = closure.cast_unsigned();
     let ds_parent = ensure_thread_domain_ptr();
     // SAFETY: `frame` lives on the parent stack across `promote_current_domain_minor` and is popped immediately.
@@ -1309,14 +1277,14 @@ pub unsafe extern "C" fn olang_rt_domain_spawn(closure: i64) -> i64 {
             ntables: 1,
             nitems: 1,
             tables: [
-                &raw mut raw_word,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(&raw mut raw_word),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        (*ds_parent).local_roots = &raw mut frame;
+        (*ds_parent).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
         let _ = promote_current_domain_minor();
         (*ds_parent).local_roots = frame.next;
     }
@@ -1397,25 +1365,32 @@ pub unsafe extern "C" fn olang_rt_domain_join(handle: i64) -> i64 {
             "Domain.join: null or already joined handle",
         );
     }
-    let join_ptr =
-        ptr::with_exposed_provenance_mut::<std::thread::JoinHandle<ArchCatchOutcome>>(raw_addr);
-    // SAFETY: Reclaiming `Box` created in `olang_rt_domain_spawn` and zeroing word 1 against double-join.
-    let jh = unsafe {
-        ptr.add(1).write(0);
-        *Box::from_raw(join_ptr)
-    };
-    // SAFETY: Release STW participation while blocked waiting for child OS thread exit.
-    unsafe { super::caml_release_runtime_system() };
-    let join_res = jh.join();
-    unsafe { super::caml_acquire_runtime_system() };
-    let Ok(outcome) = join_res else {
-        raise_named_with_rust_str("Failure", "Domain.join: child thread panicked");
-    };
-    match outcome {
-        ArchCatchOutcome::Returned(bits) => bits.cast_signed(),
-        ArchCatchOutcome::Raised(exn_bits) => {
-            // SAFETY: Re-raising child domain's uncaught exception in joining domain!
-            unsafe { raise_raw_bucket_noreturn(exn_bits) }
+    #[cfg(target_os = "unknown")]
+    {
+        raise_named_with_rust_str("Sys_error", SINGLE_THREADED_WASM_SPAWN_ERR);
+    }
+    #[cfg(not(target_os = "unknown"))]
+    {
+        let join_ptr =
+            ptr::with_exposed_provenance_mut::<std::thread::JoinHandle<ArchCatchOutcome>>(raw_addr);
+        // SAFETY: Reclaiming `Box` created in `olang_rt_domain_spawn` and zeroing word 1 against double-join.
+        let jh = unsafe {
+            ptr.add(1).write(0);
+            *Box::from_raw(join_ptr)
+        };
+        // SAFETY: Release STW participation while blocked waiting for child OS thread exit.
+        unsafe { super::caml_release_runtime_system() };
+        let join_res = jh.join();
+        unsafe { super::caml_acquire_runtime_system() };
+        let Ok(outcome) = join_res else {
+            raise_named_with_rust_str("Failure", "Domain.join: child thread panicked");
+        };
+        match outcome {
+            ArchCatchOutcome::Returned(bits) => bits.cast_signed(),
+            ArchCatchOutcome::Raised(exn_bits) => {
+                // SAFETY: Re-raising child domain's uncaught exception in joining domain!
+                unsafe { raise_raw_bucket_noreturn(exn_bits) }
+            }
         }
     }
 }
@@ -1465,9 +1440,9 @@ pub unsafe extern "C" fn olang_rt_dls_set(key: i64, val: i64) -> i64 {
         // SAFETY: Invoking `Stdlib` `Domain.DLS.set` 2-arg closure with `[key, val]`.
         return or_raise_invalid_arg(unsafe { apply_closure_slice(ds, set_cl, &args) });
     }
-    let ptr = ptr::with_exposed_provenance_mut::<isize>(usize::try_from(key).unwrap_or(0));
+    let ptr = ptr::with_exposed_provenance_mut::<CamlValue>(usize::try_from(key).unwrap_or(0));
     // SAFETY: Standalone fallback stores `val` into slot 0 of `key`.
-    unsafe { super::caml_modify(ptr, isize::try_from(val).unwrap_or(0)) };
+    unsafe { super::caml_modify(ptr, val) };
     RuntimeValue::UNIT.raw().cast_signed()
 }
 
@@ -1540,7 +1515,7 @@ pub unsafe extern "C" fn olang_rt_promote_shared(val: i64) -> i64 {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_compare(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_compare(v1: CamlValue, v2: CamlValue) -> CamlValue {
     if ((v1 & v2) & 1) != 0 {
         let ord_i64 = match v1.cmp(&v2) {
             core::cmp::Ordering::Less => -1_i64,
@@ -1568,7 +1543,7 @@ pub unsafe extern "C" fn caml_compare(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn olang_rt_caml_compare(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn olang_rt_caml_compare(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller upholds `caml_compare` preconditions.
     unsafe { caml_compare(v1, v2) }
 }
@@ -1585,7 +1560,7 @@ pub unsafe extern "C" fn olang_rt_caml_compare(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_equal(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_equal(v1: CamlValue, v2: CamlValue) -> CamlValue {
     if ((v1 & v2) & 1) != 0 {
         return to_c_val(RuntimeValue::from_bool(v1 == v2));
     }
@@ -1608,7 +1583,7 @@ pub unsafe extern "C" fn caml_equal(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn olang_rt_caml_equal(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn olang_rt_caml_equal(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller upholds `caml_equal` preconditions.
     unsafe { caml_equal(v1, v2) }
 }
@@ -1625,7 +1600,7 @@ pub unsafe extern "C" fn olang_rt_caml_equal(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_notequal(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_notequal(v1: CamlValue, v2: CamlValue) -> CamlValue {
     if ((v1 & v2) & 1) != 0 {
         return to_c_val(RuntimeValue::from_bool(v1 != v2));
     }
@@ -1648,7 +1623,7 @@ pub unsafe extern "C" fn caml_notequal(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn olang_rt_caml_notequal(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn olang_rt_caml_notequal(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller upholds `caml_notequal` preconditions.
     unsafe { caml_notequal(v1, v2) }
 }
@@ -1665,7 +1640,7 @@ pub unsafe extern "C" fn olang_rt_caml_notequal(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_lessthan(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_lessthan(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::Ieee754)
@@ -1685,7 +1660,7 @@ pub unsafe extern "C" fn caml_lessthan(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_lessequal(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_lessequal(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::Ieee754)
@@ -1708,7 +1683,7 @@ pub unsafe extern "C" fn caml_lessequal(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_greaterthan(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_greaterthan(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::Ieee754)
@@ -1728,7 +1703,7 @@ pub unsafe extern "C" fn caml_greaterthan(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_greaterequal(v1: isize, v2: isize) -> isize {
+pub unsafe extern "C" fn caml_greaterequal(v1: CamlValue, v2: CamlValue) -> CamlValue {
     // SAFETY: Caller guarantees `v1` and `v2` are live values.
     let ord = or_raise_invalid_arg(unsafe {
         compare_values(from_c_val(v1), from_c_val(v2), FloatNanPolicy::Ieee754)
@@ -1753,12 +1728,17 @@ pub unsafe extern "C" fn caml_greaterequal(v1: isize, v2: isize) -> isize {
 /// # Safety
 /// Caller must pass valid live OCaml `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_hash(count: isize, limit: isize, seed: isize, obj: isize) -> isize {
+pub unsafe extern "C" fn caml_hash(
+    count: CamlValue,
+    limit: CamlValue,
+    seed: CamlValue,
+    obj: CamlValue,
+) -> CamlValue {
     let c = usize::try_from(untag_c_int(count).max(0)).unwrap_or(0);
     let l = usize::try_from(untag_c_int(limit).max(0)).unwrap_or(0);
     let [s0, s1, s2, s3, ..] = untag_c_int(seed).to_le_bytes();
     let seed_u32 = u32::from_le_bytes([s0, s1, s2, s3]);
-    let raw = u64::from_ne_bytes(obj.to_ne_bytes());
+    let raw = obj.cast_unsigned();
     if (raw & 1) != 0 && c > 0 && l > 0 {
         let h30 = crate::compare::hash_immediate_u30(seed_u32, raw);
         return to_c_val(RuntimeValue::from_i64_wrapping(i64::from(h30)));
@@ -1811,7 +1791,7 @@ unsafe fn parse_marshal_flag_list(mut list_val: RuntimeValue) -> OlangResult<Mar
 /// # Safety
 /// Caller must pass live `v` and `flags`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_output_value_to_bytes(v: isize, flags: isize) -> isize {
+pub unsafe extern "C" fn caml_output_value_to_bytes(v: CamlValue, flags: CamlValue) -> CamlValue {
     // SAFETY: `flags` is a valid OCaml list.
     let opts = or_raise_invalid_arg(unsafe { parse_marshal_flag_list(from_c_val(flags)) });
     // SAFETY: `v` is a live `RuntimeValue`.
@@ -1834,7 +1814,7 @@ pub unsafe extern "C" fn caml_output_value_to_bytes(v: isize, flags: isize) -> i
 /// # Safety
 /// Caller must pass live `v` and `flags`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_output_value_to_string(v: isize, flags: isize) -> isize {
+pub unsafe extern "C" fn caml_output_value_to_string(v: CamlValue, flags: CamlValue) -> CamlValue {
     // SAFETY: Identical runtime representation (`String_tag`).
     unsafe { caml_output_value_to_bytes(v, flags) }
 }
@@ -1855,12 +1835,12 @@ pub unsafe extern "C" fn caml_output_value_to_string(v: isize, flags: isize) -> 
 /// Caller must pass a live mutable `String_tag` `buff` and live `v`, `flags`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_output_value_to_buffer(
-    buff: isize,
-    ofs: isize,
-    len: isize,
-    v: isize,
-    flags: isize,
-) -> isize {
+    buff: CamlValue,
+    ofs: CamlValue,
+    len: CamlValue,
+    v: CamlValue,
+    flags: CamlValue,
+) -> CamlValue {
     // SAFETY: `flags` is a valid list.
     let opts = or_raise_invalid_arg(unsafe { parse_marshal_flag_list(from_c_val(flags)) });
     let ofs_u = untag_nonneg_usize(ofs, "marshal", "negative buffer offset");
@@ -1891,7 +1871,7 @@ pub unsafe extern "C" fn caml_output_value_to_buffer(
 /// # Safety
 /// Caller must pass a live `String_tag` `buff`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_input_value_from_bytes(buff: isize, ofs: isize) -> isize {
+pub unsafe extern "C" fn caml_input_value_from_bytes(buff: CamlValue, ofs: CamlValue) -> CamlValue {
     let ofs_u = untag_nonneg_usize(ofs, "marshal", "negative Marshal offset (OSEC-2026-23)");
     let buff_rv = from_c_val(buff);
     // SAFETY: `buff_rv` is a live `String_tag` block; copy bytes before locking `major_heap`.
@@ -1914,7 +1894,10 @@ pub unsafe extern "C" fn caml_input_value_from_bytes(buff: isize, ofs: isize) ->
 /// # Safety
 /// Caller must pass a live `String_tag` `str_val`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_input_value_from_string(str_val: isize, ofs: isize) -> isize {
+pub unsafe extern "C" fn caml_input_value_from_string(
+    str_val: CamlValue,
+    ofs: CamlValue,
+) -> CamlValue {
     // SAFETY: Identical runtime representation (`String_tag`).
     unsafe { caml_input_value_from_bytes(str_val, ofs) }
 }
@@ -1931,7 +1914,7 @@ pub unsafe extern "C" fn caml_input_value_from_string(str_val: isize, ofs: isize
 /// # Safety
 /// Caller must pass a live `String_tag` `buff`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_marshal_data_size(buff: isize, ofs: isize) -> isize {
+pub unsafe extern "C" fn caml_marshal_data_size(buff: CamlValue, ofs: CamlValue) -> CamlValue {
     let ofs_u = untag_nonneg_usize(
         ofs,
         "marshal",
@@ -1954,7 +1937,7 @@ pub unsafe extern "C" fn caml_marshal_data_size(buff: isize, ofs: isize) -> isiz
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_runtime_events_start() -> isize {
+pub unsafe extern "C" fn caml_runtime_events_start() -> CamlValue {
     or_raise_invalid_arg(with_global_inner(|inner| inner.events.start(1)));
     to_c_val(RuntimeValue::UNIT)
 }
@@ -1967,7 +1950,7 @@ pub unsafe extern "C" fn caml_runtime_events_start() -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_runtime_events_pause() -> isize {
+pub unsafe extern "C" fn caml_runtime_events_pause() -> CamlValue {
     or_raise_invalid_arg(with_global_inner(|inner| inner.events.pause(2)));
     to_c_val(RuntimeValue::UNIT)
 }
@@ -1980,7 +1963,7 @@ pub unsafe extern "C" fn caml_runtime_events_pause() -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_runtime_events_resume() -> isize {
+pub unsafe extern "C" fn caml_runtime_events_resume() -> CamlValue {
     or_raise_invalid_arg(with_global_inner(|inner| inner.events.resume(3)));
     to_c_val(RuntimeValue::UNIT)
 }
@@ -1996,7 +1979,7 @@ pub unsafe extern "C" fn caml_runtime_events_resume() -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_runtime_events_create_cursor(target: isize) -> isize {
+pub unsafe extern "C" fn caml_runtime_events_create_cursor(target: CamlValue) -> CamlValue {
     let _ = target;
     let id = with_global_inner(|inner| inner.events.create_cursor());
     to_c_val(RuntimeValue::from_i64_wrapping(
@@ -2015,7 +1998,7 @@ pub unsafe extern "C" fn caml_runtime_events_create_cursor(target: isize) -> isi
 /// # Safety
 /// Idempotent on any tagged cursor handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_runtime_events_free_cursor(cur: isize) -> isize {
+pub unsafe extern "C" fn caml_runtime_events_free_cursor(cur: CamlValue) -> CamlValue {
     let cid = CursorId(u64::try_from(untag_c_int(cur).max(0)).unwrap_or(0));
     with_global_inner(|inner| inner.events.free_cursor(cid));
     to_c_val(RuntimeValue::UNIT)
@@ -2034,7 +2017,7 @@ pub unsafe extern "C" fn caml_runtime_events_free_cursor(cur: isize) -> isize {
 /// # Safety
 /// Caller must pass a live tagged cursor handle.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_runtime_events_snapshot_rings(cur: isize) -> isize {
+pub unsafe extern "C" fn caml_runtime_events_snapshot_rings(cur: CamlValue) -> CamlValue {
     let cid = CursorId(u64::try_from(untag_c_int(cur).max(0)).unwrap_or(0));
     let snaps = or_raise_invalid_arg(with_global_inner(|inner| {
         inner.events.snapshot_for_cursor(cid)
@@ -2093,10 +2076,10 @@ pub unsafe extern "C" fn caml_runtime_events_snapshot_rings(cur: isize) -> isize
 /// Caller must pass a live boxed `int64` `new_tail_val`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_runtime_events_advance_cursor(
-    cur: isize,
-    dom_id: isize,
-    new_tail_val: isize,
-) -> isize {
+    cur: CamlValue,
+    dom_id: CamlValue,
+    new_tail_val: CamlValue,
+) -> CamlValue {
     let cid = CursorId(u64::try_from(untag_c_int(cur).max(0)).unwrap_or(0));
     let dom = usize::try_from(untag_c_int(dom_id).max(0)).unwrap_or(0);
     let tail_rv = from_c_val(new_tail_val);
@@ -2123,10 +2106,10 @@ pub unsafe extern "C" fn caml_runtime_events_advance_cursor(
 /// Caller must pass a live `String_tag` `buf` with at least `len` bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_runtime_events_user_write(
-    ev_id: isize,
-    buf: isize,
-    len: isize,
-) -> isize {
+    ev_id: CamlValue,
+    buf: CamlValue,
+    len: CamlValue,
+) -> CamlValue {
     let id_u32 = u32::try_from(untag_c_int(ev_id).max(0)).unwrap_or(0);
     let len_u = untag_nonneg_usize(
         len,
@@ -2147,7 +2130,7 @@ pub unsafe extern "C" fn caml_runtime_events_user_write(
     let sub = or_raise_invalid_arg(sub_res);
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is non-null on the calling thread.
-    let dom = unsafe { (*ds).domain_id };
+    let dom = unsafe { (*ds).domain_id_usize() };
     let res = with_global_inner(|inner| {
         inner
             .events

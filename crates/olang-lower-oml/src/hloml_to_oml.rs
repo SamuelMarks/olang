@@ -2833,7 +2833,103 @@ fn lower_domains_exn_and_ffi(
     Ok(())
 }
 
-/// Lowers `%identity`, `%obj_magic`, `%ignore`, `%obj_is_int`, `%floatofint`, `%intoffloat`, and `%fresh_exn_id`.
+/// Lowers `%wasm_*` inline scalar/value marshaling primitives emitted by `[@@wasm_export]` wrappers.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `prim` - Normalized `%wasm_*` primitive name.
+/// * `operands` - Source operand slice.
+/// * `results` - Source result slice.
+///
+/// # Returns
+/// `true` if `prim` was handled as a `WebAssembly` FFI marshaling intrinsic.
+fn try_lower_wasm_ffi_prim(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    prim: &str,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+) -> bool {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let i32_ty = MlirType::Builtin(BuiltinScalarType::I32);
+    match prim {
+        "%wasm_export_marker" => {
+            let out = emit_val_unit(fb);
+            state.bind_res_typed(fb, results, out);
+            true
+        }
+        "%wasm_box_bool_i32" => {
+            let raw_i32 = state.op_val(fb, operands, 0);
+            let wide = fb.emit_op1("llvm.zext", &[raw_i32], Vec::new(), i64_ty);
+            let z0 = fb.arith_const_i64(0);
+            let flag_i1 = emit_llvm_icmp(fb, LlvmIcmpPred::Ne, wide, z0);
+            let out = fb.oml().tag_int(flag_i1);
+            state.bind_res_typed(fb, results, out);
+            true
+        }
+        "%wasm_box_i32" => {
+            let raw_i32 = state.op_val(fb, operands, 0);
+            let sext_i64 = fb.emit_op1("llvm.sext", &[raw_i32], Vec::new(), i64_ty);
+            let payload = cast_type(fb, sext_i64, val_ty);
+            let sym_addr = emit_symbol_c_ptr(fb, "olang_custom_int32_ops");
+            let ops_val = cast_type(fb, sym_addr, val_ty);
+            let ctag = fb.arith_const_i64(i64::from(BlockTag::Custom.to_byte()));
+            let blk = emit_alloc_and_init_block(fb, state.domain, ctag, &[ops_val, payload]);
+            state.bind_res_typed(fb, results, blk);
+            true
+        }
+        "%wasm_unbox_int63" => {
+            let v = state.op_oml(fb, operands, 0);
+            let raw = fb.oml().untag_int(v);
+            state.bind_res(results, raw);
+            true
+        }
+        "%wasm_unbox_f64" => {
+            let fv = state.op_f64(fb, operands, 0);
+            state.bind_res(results, fv);
+            true
+        }
+        "%wasm_unbox_bool_i32" => {
+            let v = state.op_oml(fb, operands, 0);
+            let raw64 = fb.oml().untag_int(v);
+            let c1 = fb.arith_const_i64(1);
+            let bit64 = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, raw64, c1);
+            let out = fb.emit_op1("llvm.trunc", &[bit64], Vec::new(), i32_ty);
+            state.bind_res(results, out);
+            true
+        }
+        "%wasm_unbox_i32" | "%wasm_unbox_i64" => {
+            let v = state.op_oml(fb, operands, 0);
+            let c1 = fb.arith_const_i64(1);
+            let fld = fb.oml().load_field(v, c1);
+            let w = cast_type(fb, fld, i64_ty);
+            let out = if prim == "%wasm_unbox_i32" {
+                fb.emit_op1("llvm.trunc", &[w], Vec::new(), i32_ty)
+            } else {
+                w
+            };
+            state.bind_res(results, out);
+            true
+        }
+        "%wasm_unbox_raw_val" => {
+            let v = state.op_oml(fb, operands, 0);
+            let w = cast_type(fb, v, i64_ty);
+            state.bind_res(results, w);
+            true
+        }
+        "%wasm_box_raw_val" => {
+            let raw_i64 = state.op_val(fb, operands, 0);
+            let v = cast_type(fb, raw_i64, val_ty);
+            state.bind_res_typed(fb, results, v);
+            true
+        }
+        _ => false,
+    }
+}
+
+/// Lowers `%identity`, `%obj_magic`, `%ignore`, `%obj_is_int`, `%floatofint`, `%intoffloat`, `%fresh_exn_id`, and `%wasm_*`.
 ///
 /// # Arguments
 /// * `state` - Mutable [`FnLowerState`].
@@ -2851,6 +2947,9 @@ fn try_lower_inline_builtin_prim(
     operands: &[SsaVal],
     results: &[SsaVal],
 ) -> bool {
+    if try_lower_wasm_ffi_prim(state, fb, prim, operands, results) {
+        return true;
+    }
     match prim {
         "%identity" | "%obj_magic" => {
             let v = state.op_oml(fb, operands, 0);
@@ -2903,7 +3002,37 @@ fn try_lower_inline_builtin_prim(
     }
 }
 
-/// Lowers `hloml.external_call` primitives (`%identity`, `%floatofint`, `@olang_rt_io_*`, C FFI).
+/// Extracts `[@@wasm_import]` passthrough attributes (`wasm_import_module`, `wasm_import_name`, `wasm_may_gc`)
+/// from an `hloml.external_call` attribute list.
+///
+/// # Arguments
+/// * `attrs` - Source `hloml.external_call` attribute slice.
+/// * `is_noalloc` - Whether `[@@noalloc]` is attached to the external declaration.
+///
+/// # Returns
+/// Pair `(forwarded_oml_attrs, has_wasm_import)`.
+fn collect_wasm_import_call_attrs(
+    attrs: &[(String, MlirAttr)],
+    is_noalloc: bool,
+) -> (Vec<(String, MlirAttr)>, bool) {
+    let mut out = Vec::new();
+    if let Some(MlirAttr::Str(m)) = find_attr(attrs, "wasm_import_module")
+        && let Some(MlirAttr::Str(n)) = find_attr(attrs, "wasm_import_name")
+    {
+        out.push((String::from("wasm_import_module"), MlirAttr::Str(m.clone())));
+        out.push((String::from("wasm_import_name"), MlirAttr::Str(n.clone())));
+        if !is_noalloc {
+            out.push((
+                String::from("wasm_may_gc"),
+                MlirAttr::Flag(AttrFlag::Enabled),
+            ));
+        }
+        return (out, true);
+    }
+    (out, false)
+}
+
+/// Lowers `hloml.external_call` primitives (`%identity`, `%floatofint`, `@olang_rt_io_*`, C/Wasm FFI).
 ///
 /// # Arguments
 /// * `state` - Mutable [`FnLowerState`].
@@ -2966,6 +3095,7 @@ fn lower_external_call_op(
         find_attr(attrs, "noalloc"),
         Some(MlirAttr::Flag(AttrFlag::Enabled))
     );
+    let (wasm_attrs, has_wasm_import) = collect_wasm_import_call_attrs(attrs, is_noalloc);
     let c_ptr = emit_symbol_c_ptr(fb, &prim);
     let abi_opt = inline_abi_sig
         .as_deref()
@@ -2974,17 +3104,33 @@ fn lower_external_call_op(
             _ => None,
         });
     if let Some(abi_sig) = abi_opt {
-        lower_unboxed_c_call(state, fb, c_ptr, operands, results, abi_sig);
+        lower_unboxed_c_call(
+            state,
+            fb,
+            c_ptr,
+            operands,
+            results,
+            abi_sig,
+            (wasm_attrs, has_wasm_import),
+        );
         return;
     }
-    if is_noalloc {
+    if is_noalloc || has_wasm_import {
         let mut ops = Vec::with_capacity(operands.len().saturating_add(1));
         ops.push(c_ptr);
+        let mut anchored = Vec::new();
         for &o in operands {
-            ops.push(state.get_oml_val(fb, o));
+            let v = state.get_oml_val(fb, o);
+            if has_wasm_import && !is_noalloc {
+                anchored.push(v);
+            }
+            ops.push(v);
+        }
+        if !anchored.is_empty() {
+            fb.oml().frametable_anchor(&anchored);
         }
         let res_ty = results.first().map_or(val_ty, |r| lower_type_to_oml(r.ty));
-        let out = fb.emit_op1("oml.c_call_noalloc", &ops, Vec::new(), res_ty);
+        let out = fb.emit_op1("oml.c_call_noalloc", &ops, wasm_attrs, res_ty);
         state.bind_res(results, out);
     } else {
         let mut args = Vec::with_capacity(operands.len());
@@ -3003,40 +3149,35 @@ fn lower_external_call_op(
     }
 }
 
-/// Lowers an `[@unboxed]` / `[@untagged]` C FFI call carrying `abi_sig = "a0,a1,...->ret"`.
+/// Unboxes `operands` according to `arg_specs` for [`lower_unboxed_c_call`].
 ///
 /// # Arguments
-/// * `state` - Mutable [`FnLowerState`].
+/// * `state` - Active [`FnLowerState`].
 /// * `fb` - Active [`FunctionBuilder`].
-/// * `c_ptr` - Target C stub symbol pointer [`SsaVal`].
+/// * `c_ptr` - Callee symbol pointer [`SsaVal`].
 /// * `operands` - Source `hloml` operand slice.
-/// * `results` - Source `hloml` result slice.
-/// * `abi_sig` - Encoded `"arg0,arg1,...->ret"` C ABI descriptor.
-fn lower_unboxed_c_call(
-    state: &mut FnLowerState,
+/// * `arg_specs` - Parsed per-parameter ABI tags.
+/// * `anchor_vals` - Whether to anchor `!oml.value` arguments across a GC-capable `[@@wasm_import]`.
+///
+/// # Returns
+/// Lowered `oml.c_call_noalloc` operand vector starting with `c_ptr`.
+fn unbox_c_call_operands(
+    state: &FnLowerState,
     fb: &mut FunctionBuilder,
     c_ptr: SsaVal,
     operands: &[SsaVal],
-    results: &[SsaVal],
-    abi_sig: &str,
-) {
+    arg_specs: &[&str],
+    anchor_vals: AttrFlag,
+) -> Vec<SsaVal> {
     let val_ty = MlirType::Oml(OmlType::Value);
     let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
     let i32_ty = MlirType::Builtin(BuiltinScalarType::I32);
-    let f64_ty = MlirType::Builtin(BuiltinScalarType::F64);
-    let (arg_part, ret_part) = abi_sig.split_once("->").unwrap_or(("", "val"));
-    let arg_specs: Vec<&str> = if arg_part.is_empty() {
-        Vec::new()
-    } else {
-        arg_part.split(',').collect()
-    };
-
     let mut ops = Vec::with_capacity(operands.len().saturating_add(1));
+    let mut anchored = Vec::new();
     ops.push(c_ptr);
-    for (idx, &o) in operands.iter().enumerate() {
+    for (idx, _o) in operands.iter().enumerate() {
         let spec = arg_specs.get(idx).copied().unwrap_or("val");
         let v = state.op_oml(fb, operands, idx);
-        let _ = o;
         let lowered = match spec {
             "f64" => emit_unbox_float(fb, v),
             "i32" => {
@@ -3050,22 +3191,176 @@ fn lower_unboxed_c_call(
                 let lf = fb.oml().load_field(v, c1);
                 cast_type(fb, lf, i64_ty)
             }
+            "bool_i32" => {
+                let raw = fb.oml().untag_int(v);
+                let c1 = fb.arith_const_i64(1);
+                let bit = emit_llvm_i64_binop(fb, LlvmIntBinOp::And, raw, c1);
+                fb.emit_op1("llvm.trunc", &[bit], Vec::new(), i32_ty)
+            }
             "untagged" => fb.oml().untag_int(v),
-            _ => cast_type(fb, v, val_ty),
+            _ => {
+                let cv = cast_type(fb, v, val_ty);
+                if anchor_vals == AttrFlag::Enabled {
+                    anchored.push(cv);
+                }
+                cv
+            }
         };
         ops.push(lowered);
     }
+    if !anchored.is_empty() {
+        fb.oml().frametable_anchor(&anchored);
+    }
+    ops
+}
 
+/// Packs heterogeneous variadic `oml.c_call_noalloc` arguments into uniform `i64` SSA values
+/// (recording `c_arg_tys = "..."`) so `oml`'s `variadic %any` IRDL verifier constraint holds.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `ops` - Mutable `oml.c_call_noalloc` operand vector (`[c_ptr, arg0, ...]`).
+/// * `call_attrs` - Mutable attribute vector receiving `c_arg_tys` when heterogeneous.
+fn homogenize_c_call_noalloc_operands(
+    fb: &mut FunctionBuilder,
+    ops: &mut [SsaVal],
+    call_attrs: &mut Vec<(String, MlirAttr)>,
+) {
+    let c_args = ops.get(1..).unwrap_or_default();
+    let is_heterogeneous = c_args
+        .first()
+        .is_some_and(|first| c_args.iter().any(|v| v.ty != first.ty));
+    if !is_heterogeneous {
+        return;
+    }
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let mut tags = Vec::with_capacity(c_args.len());
+    for slot in ops.iter_mut().skip(1) {
+        let cur = *slot;
+        let (tag, packed) = match cur.ty {
+            MlirType::Builtin(BuiltinScalarType::F64) => (
+                "f64",
+                fb.emit_op1("llvm.bitcast", &[cur], Vec::new(), i64_ty),
+            ),
+            MlirType::Builtin(BuiltinScalarType::I32) => {
+                ("i32", fb.emit_op1("llvm.zext", &[cur], Vec::new(), i64_ty))
+            }
+            MlirType::Builtin(BuiltinScalarType::I64) => ("i64", cur),
+            MlirType::Hloml(_) | MlirType::Oml(_) | MlirType::Builtin(_) => {
+                ("i64", cast_type(fb, cur, i64_ty))
+            }
+        };
+        tags.push(tag);
+        *slot = packed;
+    }
+    call_attrs.push((String::from("c_arg_tys"), MlirAttr::Str(tags.join(","))));
+}
+
+/// Lowers an `[@unboxed]` / `[@untagged]` / `[@@wasm_import]` FFI call carrying `abi_sig = "a0,a1,...->ret"`.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `c_ptr` - Target C/Wasm symbol pointer [`SsaVal`].
+/// * `operands` - Source `hloml` operand slice.
+/// * `results` - Source `hloml` result slice.
+/// * `abi_sig` - Encoded `"arg0,arg1,...->ret"` C/Wasm ABI descriptor.
+/// * `wasm_import_ctx` - `(forwarded_wasm_attrs, has_wasm_import)` pair.
+fn lower_unboxed_c_call(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    c_ptr: SsaVal,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    abi_sig: &str,
+    wasm_import_ctx: (Vec<(String, MlirAttr)>, bool),
+) {
+    let (mut call_attrs, has_wasm_import) = wasm_import_ctx;
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let i32_ty = MlirType::Builtin(BuiltinScalarType::I32);
+    let f64_ty = MlirType::Builtin(BuiltinScalarType::F64);
+    let (arg_part, ret_part) = abi_sig.split_once("->").unwrap_or(("", "val"));
+    let arg_specs: Vec<&str> = if arg_part.is_empty() {
+        Vec::new()
+    } else {
+        arg_part.split(',').collect()
+    };
+    let may_gc = if matches!(
+        find_attr(&call_attrs, "wasm_may_gc"),
+        Some(MlirAttr::Flag(AttrFlag::Enabled))
+    ) {
+        AttrFlag::Enabled
+    } else {
+        AttrFlag::Disabled
+    };
+    let mut ops = unbox_c_call_operands(state, fb, c_ptr, operands, &arg_specs, may_gc);
+    homogenize_c_call_noalloc_operands(fb, &mut ops, &mut call_attrs);
+    if ret_part == "void" {
+        call_attrs.push((
+            String::from("c_ret_void"),
+            MlirAttr::Flag(AttrFlag::Enabled),
+        ));
+    }
     let c_ret_ty = match ret_part {
         "f64" => f64_ty,
-        "i32" => i32_ty,
+        "i32" | "bool_i32" => i32_ty,
         "i64" | "nat" | "untagged" => i64_ty,
         _ => val_ty,
     };
-    let raw_out = fb.emit_op1("oml.c_call_noalloc", &ops, Vec::new(), c_ret_ty);
-    let domain = state.domain;
-    let boxed_out = match ret_part {
+    let raw_out = fb.emit_op1("oml.c_call_noalloc", &ops, call_attrs, c_ret_ty);
+    let boxed_out = box_unboxed_c_call_return(state.domain, fb, raw_out, ret_part, has_wasm_import);
+    state.bind_res_typed(fb, results, boxed_out);
+}
+
+/// Boxes or tags the raw scalar result `raw_out` of an unboxed C/`WebAssembly` FFI call.
+///
+/// # Arguments
+/// * `domain` - Active `!oml.domain_state` [`SsaVal`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `raw_out` - Raw `oml.c_call_noalloc` result [`SsaVal`].
+/// * `ret_part` - Return ABI tag (`"f64"`, `"i32"`, `"i64"`, `"nat"`, `"bool_i32"`, `"untagged"`, `"void"`, `"val"`).
+/// * `inline_custom_box` - When `true` (`[@@wasm_import]`), allocates `Custom_tag` blocks inline instead of `c_call_gc`.
+///
+/// # Returns
+/// Boxed or tagged OCaml [`SsaVal`].
+fn box_unboxed_c_call_return(
+    domain: SsaVal,
+    fb: &mut FunctionBuilder,
+    raw_out: SsaVal,
+    ret_part: &str,
+    inline_custom_box: bool,
+) -> SsaVal {
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    match ret_part {
         "f64" => emit_box_float(fb, domain, raw_out),
+        "bool_i32" => {
+            let wide = fb.emit_op1("llvm.zext", &[raw_out], Vec::new(), i64_ty);
+            let z0 = fb.arith_const_i64(0);
+            let flag_i1 = emit_llvm_icmp(fb, LlvmIcmpPred::Ne, wide, z0);
+            fb.oml().tag_int(flag_i1)
+        }
+        "i32" if inline_custom_box => {
+            let ext = fb.emit_op1("llvm.sext", &[raw_out], Vec::new(), i64_ty);
+            let payload = cast_type(fb, ext, val_ty);
+            let sym_p = emit_symbol_c_ptr(fb, "olang_custom_int32_ops");
+            let ops_val = cast_type(fb, sym_p, val_ty);
+            let ctag = fb.arith_const_i64(i64::from(BlockTag::Custom.to_byte()));
+            emit_alloc_and_init_block(fb, domain, ctag, &[ops_val, payload])
+        }
+        "i64" | "nat" if inline_custom_box => {
+            let sym = if ret_part == "i64" {
+                "olang_custom_int64_ops"
+            } else {
+                "olang_custom_nativeint_ops"
+            };
+            let payload = cast_type(fb, raw_out, val_ty);
+            let sym_p = emit_symbol_c_ptr(fb, sym);
+            let ops_val = cast_type(fb, sym_p, val_ty);
+            let ctag = fb.arith_const_i64(i64::from(BlockTag::Custom.to_byte()));
+            emit_alloc_and_init_block(fb, domain, ctag, &[ops_val, payload])
+        }
         "i32" => {
             let ext = fb.emit_op1("llvm.sext", &[raw_out], Vec::new(), i64_ty);
             let fn_p = emit_symbol_c_ptr(fb, "caml_copy_int32");
@@ -3091,8 +3386,7 @@ fn lower_unboxed_c_call(
         }
         "untagged" => fb.oml().tag_int(raw_out),
         _ => raw_out,
-    };
-    state.bind_res_typed(fb, results, boxed_out);
+    }
 }
 
 /// Emits boxed `int32`/`nativeint` division or remainder by delegating to `%int64_div`/`%int64_mod`.
@@ -3611,6 +3905,62 @@ fn mark_immediate_block_args(
     }
 }
 
+/// Extracts the exported `WebAssembly` symbol name if `fn_spec` carries `wasm_export_name = "..."`.
+///
+/// # Arguments
+/// * `fn_spec` - Inspected `hloml` or `oml` [`FunctionSpec`].
+///
+/// # Returns
+/// `Some(export_name)` if `fn_spec` is a synthesized `[@@wasm_export]` C-ABI wrapper.
+pub(crate) fn fn_wasm_export_name(fn_spec: &FunctionSpec) -> Option<String> {
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic { attrs, .. } = op
+                && let Some(MlirAttr::Str(s)) = find_attr(attrs, "wasm_export_name")
+            {
+                return Some(s.clone());
+            }
+        }
+    }
+    None
+}
+
+/// Resolves `%domain: !oml.domain_state` and entry parameter offset for [`lower_function_to_oml`].
+///
+/// Synthesized `[@@wasm_export]` C-ABI wrappers preserve their exact C-ABI parameter list
+/// (`param_offset = 0`) and obtain `%domain` via `oml.c_call_noalloc(@caml_domain_state_ptr)`.
+///
+/// # Arguments
+/// * `fb` - Active [`FunctionBuilder`] positioned at `BlockId::ENTRY`.
+/// * `entry_args` - Lowered entry block formal arguments.
+/// * `has_leading_domain` - Whether `fn_spec` already declared a leading `!oml.domain_state` parameter.
+/// * `wasm_export_opt` - Optional `[@@wasm_export]` symbol name.
+///
+/// # Returns
+/// Pair `(domain_ssa, param_offset)`.
+fn prepare_oml_entry_domain(
+    fb: &mut FunctionBuilder,
+    entry_args: &[SsaVal],
+    has_leading_domain: bool,
+    wasm_export_opt: Option<String>,
+) -> (SsaVal, usize) {
+    if let Some(exp_name) = wasm_export_opt {
+        let fn_p = emit_symbol_c_ptr(fb, "caml_domain_state_ptr");
+        let ds = fb.emit_op1(
+            "oml.c_call_noalloc",
+            &[fn_p],
+            vec![(String::from("wasm_export_name"), MlirAttr::Str(exp_name))],
+            MlirType::Oml(OmlType::DomainState),
+        );
+        return (ds, 0);
+    }
+    let ds = entry_args.first().copied().unwrap_or(SsaVal {
+        id: 0,
+        ty: MlirType::Oml(OmlType::DomainState),
+    });
+    (ds, usize::from(!has_leading_domain))
+}
+
 /// Lowers a single `hloml` [`FunctionSpec`] into an `oml` [`FunctionSpec`].
 ///
 /// # Arguments
@@ -3632,9 +3982,10 @@ fn lower_function_to_oml(
         .arg_types
         .first()
         .is_some_and(|&t| t == MlirType::Oml(OmlType::DomainState));
+    let wasm_export_opt = fn_wasm_export_name(fn_spec);
 
     let mut lowered_arg_types = Vec::with_capacity(fn_spec.arg_types.len().saturating_add(1));
-    if !has_leading_domain {
+    if !has_leading_domain && wasm_export_opt.is_none() {
         lowered_arg_types.push(MlirType::Oml(OmlType::DomainState));
     }
     for &aty in &fn_spec.arg_types {
@@ -3664,13 +4015,10 @@ fn lower_function_to_oml(
         &lowered_ret_types,
     );
     let entry_args = fb.entry_args().to_vec();
-    let domain = entry_args.first().copied().unwrap_or(SsaVal {
-        id: 0,
-        ty: MlirType::Oml(OmlType::DomainState),
-    });
+    let (domain, param_offset) =
+        prepare_oml_entry_domain(&mut fb, &entry_args, has_leading_domain, wasm_export_opt);
 
     let mut val_map = BTreeMap::new();
-    let param_offset: usize = usize::from(!has_leading_domain);
     for (idx, &src_arg) in fn_spec
         .blocks
         .first()
@@ -3974,8 +4322,9 @@ pub fn convert_hloml_to_oml(module: &MlirModuleSpec) -> OlangResult<MlirModuleSp
             .arg_types
             .len()
             .saturating_sub(usize::from(already_has_domain));
+        let is_wasm_export = fn_wasm_export_name(f).is_some();
         fn_hloml_arities.insert(f.sym_name.clone(), hloml_param_len);
-        if !already_has_domain {
+        if !already_has_domain && !is_wasm_export {
             threaded_callees.insert(f.sym_name.clone());
         }
     }

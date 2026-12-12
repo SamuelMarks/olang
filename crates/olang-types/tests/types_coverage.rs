@@ -662,6 +662,10 @@ fn compiler_modes_pipelines_triples_and_arena_ids_cover_all_branches() -> OlangR
             "--convert-oml-to-llvm-statepoints",
             OptPassPipeline::ConvertOmlToLlvmStatepoints,
         ),
+        (
+            "--convert-oml-to-llvm-wasm",
+            OptPassPipeline::ConvertOmlToLlvmWasm,
+        ),
         ("--O2", OptPassPipeline::FullO2Pipeline),
     ] {
         let parsed = OptPassPipeline::from_cli_flag(flag)?;
@@ -688,15 +692,25 @@ fn compiler_gc_mode_and_target_triples_cover_all_branches() -> OlangResult<()> {
 
     let gc_def = GcRootLoweringMode::default();
     let gc_fb = GcRootLoweringMode::ShadowStackFallback;
+    let gc_wasm = GcRootLoweringMode::WasmLinearShadowStack;
     let mut gc_hasher = std::collections::hash_map::DefaultHasher::new();
     gc_def.hash(&mut gc_hasher);
     gc_fb.hash(&mut gc_hasher);
+    gc_wasm.hash(&mut gc_hasher);
     let _ = gc_hasher.finish();
+    let t_wasm_gc = TargetTriple::new("wasm32-wasip1")?;
+    let t_nat_gc = TargetTriple::new("x86_64-unknown-linux-gnu")?;
     check(
         gc_def == GcRootLoweringMode::StatepointStackmaps
+            && gc_def.uses_statepoints()
+            && !gc_fb.uses_statepoints()
+            && !gc_wasm.uses_statepoints()
+            && GcRootLoweringMode::default_for_target(&t_wasm_gc) == gc_wasm
+            && GcRootLoweringMode::default_for_target(&t_nat_gc) == gc_def
             && gc_def == clone_val(&gc_def)
             && gc_def != gc_fb
-            && !format!("{gc_def:?}{gc_fb:?}").is_empty(),
+            && gc_fb != gc_wasm
+            && !format!("{gc_def:?}{gc_fb:?}{gc_wasm:?}").is_empty(),
         "GcRootLoweringMode traits",
     )?;
 
@@ -955,17 +969,14 @@ fn optimization_and_representation_domain_enums_cover_all_branches() -> OlangRes
 }
 
 /// Exercises `TargetArchFamily`, `ObjectContainerFormat`, `TargetAbiEnv`, `LlvmCallingConv`,
-/// `MsvcCrtLinkage`, `CCompilerFlavor`, `StaticArchiverFlavor`, `NativeLinkerFlavor`, and
-/// `ArtifactNamingConvention` attribute roundtrips.
+/// and `MsvcCrtLinkage` attribute roundtrips.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
-fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
+fn target_arch_format_and_abi_attr_enums_cover_all_branches() -> OlangResult<()> {
     use olang_types::{
-        ArtifactNamingConvention, CCompilerFlavor, LlvmCallingConv, MsvcCrtLinkage,
-        NativeLinkerFlavor, ObjectContainerFormat, StaticArchiverFlavor, TargetAbiEnv,
-        TargetArchFamily,
+        LlvmCallingConv, MsvcCrtLinkage, ObjectContainerFormat, TargetAbiEnv, TargetArchFamily,
     };
 
     check_attr_enum_domain(
@@ -973,6 +984,8 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
             (TargetArchFamily::X86_64, "x86_64"),
             (TargetArchFamily::Aarch64, "aarch64"),
             (TargetArchFamily::Riscv64, "riscv64"),
+            (TargetArchFamily::Wasm32, "wasm32"),
+            (TargetArchFamily::Wasm64, "wasm64"),
             (TargetArchFamily::Other, "other"),
         ],
         TargetArchFamily::as_attr_str,
@@ -983,6 +996,7 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
             (ObjectContainerFormat::MachO, "macho"),
             (ObjectContainerFormat::Elf, "elf"),
             (ObjectContainerFormat::CoffPe, "coff_pe"),
+            (ObjectContainerFormat::Wasm, "wasm"),
         ],
         ObjectContainerFormat::as_attr_str,
         ObjectContainerFormat::from_attr_str,
@@ -993,6 +1007,10 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
             (TargetAbiEnv::AppleDarwin, "apple_darwin"),
             (TargetAbiEnv::WindowsMsvc, "windows_msvc"),
             (TargetAbiEnv::WindowsGnu, "windows_gnu"),
+            (TargetAbiEnv::WasiPreview1, "wasi_p1"),
+            (TargetAbiEnv::WasiPreview1Threads, "wasi_p1_threads"),
+            (TargetAbiEnv::WasiPreview2, "wasi_p2"),
+            (TargetAbiEnv::WasmFreestanding, "wasm_freestanding"),
         ],
         TargetAbiEnv::as_attr_str,
         TargetAbiEnv::from_attr_str,
@@ -1014,12 +1032,30 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
         ],
         MsvcCrtLinkage::as_attr_str,
         MsvcCrtLinkage::from_attr_str,
-    )?;
+    )
+}
+
+/// Exercises `CCompilerFlavor`, `StaticArchiverFlavor`, `NativeLinkerFlavor`, and
+/// `ArtifactNamingConvention` attribute roundtrips.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn toolchain_flavor_and_naming_attr_enums_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        ArtifactNamingConvention, CCompilerFlavor, NativeLinkerFlavor, StaticArchiverFlavor,
+    };
+
     check_attr_enum_domain(
         &[
             (CCompilerFlavor::PosixCc, "posix_cc"),
             (CCompilerFlavor::MsvcCl, "msvc_cl"),
             (CCompilerFlavor::ClangCl, "clang_cl"),
+            (CCompilerFlavor::WasiClang, "wasi_clang"),
+            (
+                CCompilerFlavor::FreestandingWasmClang,
+                "freestanding_wasm_clang",
+            ),
         ],
         CCompilerFlavor::as_attr_str,
         CCompilerFlavor::from_attr_str,
@@ -1027,6 +1063,7 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
     check_attr_enum_domain(
         &[
             (StaticArchiverFlavor::PosixAr, "posix_ar"),
+            (StaticArchiverFlavor::LlvmAr, "llvm_ar"),
             (StaticArchiverFlavor::LlvmLib, "llvm_lib"),
             (StaticArchiverFlavor::MsvcLibExe, "msvc_lib_exe"),
         ],
@@ -1039,6 +1076,8 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
             (NativeLinkerFlavor::PosixCcDriver, "posix_cc_driver"),
             (NativeLinkerFlavor::LldLinkCoff, "lld_link_coff"),
             (NativeLinkerFlavor::MsvcLinkExe, "msvc_link_exe"),
+            (NativeLinkerFlavor::WasmLd, "wasm_ld"),
+            (NativeLinkerFlavor::WasmComponentLd, "wasm_component_ld"),
         ],
         NativeLinkerFlavor::as_attr_str,
         NativeLinkerFlavor::from_attr_str,
@@ -1047,13 +1086,14 @@ fn msvc_and_coff_attr_enums_cover_all_branches() -> OlangResult<()> {
         &[
             (ArtifactNamingConvention::Posix, "posix"),
             (ArtifactNamingConvention::WindowsMsvc, "windows_msvc"),
+            (ArtifactNamingConvention::Wasm, "wasm"),
         ],
         ArtifactNamingConvention::as_attr_str,
         ArtifactNamingConvention::from_attr_str,
     )
 }
 
-/// Exercises `TargetTriple` classification, `LlvmCallingConv` syntax, `MsvcCrtLinkage`, and `ArtifactNamingConvention`.
+/// Exercises native `TargetTriple` classification, `LlvmCallingConv` syntax, and `MsvcCrtLinkage`.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
@@ -1085,7 +1125,7 @@ fn target_triple_classification_and_artifact_naming_cover_all_branches() -> Olan
         "MsvcCrtLinkage flags and CLI parser",
     )?;
 
-    let triple_cases = [
+    let native_cases = [
         (
             "x86_64-pc-windows-msvc",
             TargetArchFamily::X86_64,
@@ -1129,21 +1169,83 @@ fn target_triple_classification_and_artifact_naming_cover_all_branches() -> Olan
             ArtifactNamingConvention::Posix,
         ),
         (
-            "wasm32-unknown-wasi",
+            "sparc64-unknown-linux-gnu",
             TargetArchFamily::Other,
             TargetAbiEnv::PosixSysV,
             ObjectContainerFormat::Elf,
             ArtifactNamingConvention::Posix,
         ),
     ];
-    for &(raw, exp_arch, exp_abi, exp_fmt, exp_naming) in &triple_cases {
+    for &(raw, exp_arch, exp_abi, exp_fmt, exp_naming) in &native_cases {
         let t = TargetTriple::new(raw)?;
         check(
-            t.arch_family() == exp_arch
+            !t.is_wasm()
+                && t.arch_family() == exp_arch
                 && t.abi_env() == exp_abi
                 && t.object_format() == exp_fmt
                 && t.artifact_naming() == exp_naming,
-            "TargetTriple classification",
+            "Native TargetTriple classification",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises WebAssembly `TargetTriple` classification across WASI Preview 1/2, threads, freestanding, and Memory64.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_target_triple_classification_covers_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        ArtifactNamingConvention, ObjectContainerFormat, TargetAbiEnv, TargetArchFamily,
+    };
+
+    let wasm_cases = [
+        (
+            "wasm32-unknown-wasi",
+            TargetArchFamily::Wasm32,
+            TargetAbiEnv::WasiPreview1,
+        ),
+        (
+            "wasm32-wasip1",
+            TargetArchFamily::Wasm32,
+            TargetAbiEnv::WasiPreview1,
+        ),
+        (
+            "wasm32-wasip1-threads",
+            TargetArchFamily::Wasm32,
+            TargetAbiEnv::WasiPreview1Threads,
+        ),
+        (
+            "wasm32-wasip2",
+            TargetArchFamily::Wasm32,
+            TargetAbiEnv::WasiPreview2,
+        ),
+        (
+            "wasm32-unknown-unknown",
+            TargetArchFamily::Wasm32,
+            TargetAbiEnv::WasmFreestanding,
+        ),
+        (
+            "wasm32-custom-threads",
+            TargetArchFamily::Wasm32,
+            TargetAbiEnv::WasmFreestanding,
+        ),
+        (
+            "wasm64-unknown-unknown",
+            TargetArchFamily::Wasm64,
+            TargetAbiEnv::WasmFreestanding,
+        ),
+    ];
+    for &(raw, exp_arch, exp_abi) in &wasm_cases {
+        let t = TargetTriple::new(raw)?;
+        check(
+            t.is_wasm()
+                && t.arch_family() == exp_arch
+                && t.abi_env() == exp_abi
+                && t.object_format() == ObjectContainerFormat::Wasm
+                && t.artifact_naming() == ArtifactNamingConvention::Wasm,
+            "WASM TargetTriple classification",
         )?;
     }
     Ok(())
@@ -1161,6 +1263,7 @@ fn target_cpu_policy_and_pgo_mode_cover_all_branches() -> OlangResult<()> {
 
     let posix_nm = ArtifactNamingConvention::Posix;
     let msvc_nm = ArtifactNamingConvention::WindowsMsvc;
+    let wasm_nm = ArtifactNamingConvention::Wasm;
     check(
         posix_nm.object_extension() == "o"
             && posix_nm.assembly_extension() == "s"
@@ -1177,7 +1280,15 @@ fn target_cpu_policy_and_pgo_mode_cover_all_branches() -> OlangResult<()> {
             && msvc_nm.executable_extension() == "exe"
             && msvc_nm.default_executable_name() == "a.exe"
             && msvc_nm.runtime_static_lib_filename() == "olang_rt.lib"
-            && msvc_nm.format_static_lib_filename("olang_stdlib_ff") == "olang_stdlib_ff.lib",
+            && msvc_nm.format_static_lib_filename("olang_stdlib_ff") == "olang_stdlib_ff.lib"
+            && wasm_nm.object_extension() == "o"
+            && wasm_nm.assembly_extension() == "s"
+            && wasm_nm.static_lib_prefix() == "lib"
+            && wasm_nm.static_lib_extension() == "a"
+            && wasm_nm.executable_extension() == "wasm"
+            && wasm_nm.default_executable_name() == "a.wasm"
+            && wasm_nm.runtime_static_lib_filename() == "libolang_rt.a"
+            && wasm_nm.format_static_lib_filename("olang_stdlib_ff") == "libolang_stdlib_ff.a",
         "ArtifactNamingConvention extensions and filenames",
     )?;
 
@@ -1185,6 +1296,11 @@ fn target_cpu_policy_and_pgo_mode_cover_all_branches() -> OlangResult<()> {
         (TargetCpuPolicy::default(), "generic"),
         (TargetCpuPolicy::X86_64V3Avx2Fma, "x86-64-v3"),
         (TargetCpuPolicy::Arm64NeonLse, "arm64-neon-lse"),
+        (
+            TargetCpuPolicy::WasmSimd128TailCall,
+            "wasm-simd128-tailcall",
+        ),
+        (TargetCpuPolicy::WasmRelaxedSimd, "wasm-relaxed-simd"),
         (TargetCpuPolicy::HostNative, "host-native"),
         (
             TargetCpuPolicy::ExplicitCpu(NonEmptyText::new("znver5")?),
@@ -1229,4 +1345,410 @@ fn target_cpu_policy_and_pgo_mode_cover_all_branches() -> OlangResult<()> {
         }
     }
     Ok(())
+}
+
+/// Exercises `PointerBitWidth`, `WasmExecModel`, and `WasmPageCount` validation and bounds.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_pointer_exec_model_and_page_count_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        PointerBitWidth, TargetAbiEnv, TargetArchFamily, WASM_PAGE_SIZE_BYTES, WASM32_MAX_PAGES,
+        WASM64_MAX_PAGES, WasmExecModel, WasmPageCount,
+    };
+    use std::hash::{Hash as _, Hasher as _};
+
+    let b32 = TargetArchFamily::Wasm32.pointer_bit_width();
+    let b64 = TargetArchFamily::Wasm64.pointer_bit_width();
+    let mut ptr_hasher = std::collections::hash_map::DefaultHasher::new();
+    b32.hash(&mut ptr_hasher);
+    b64.hash(&mut ptr_hasher);
+    let _ = ptr_hasher.finish();
+    check(
+        b32 == PointerBitWidth::Bits32
+            && b32 == clone_val(&b32)
+            && b32 != b64
+            && b32.bit_width() == 32
+            && b32.byte_width() == 4
+            && b64.bit_width() == 64
+            && b64.byte_width() == 8
+            && TargetArchFamily::X86_64.pointer_bit_width() == PointerBitWidth::Bits64
+            && !format!("{b32:?}{b64:?}").is_empty(),
+        "PointerBitWidth traits and sizes",
+    )?;
+
+    check_attr_enum_domain(
+        &[
+            (WasmExecModel::Command, "command"),
+            (WasmExecModel::Reactor, "reactor"),
+        ],
+        WasmExecModel::as_attr_str,
+        WasmExecModel::from_attr_str,
+    )?;
+    check(
+        WasmExecModel::default_for_abi(TargetAbiEnv::WasmFreestanding) == WasmExecModel::Reactor
+            && WasmExecModel::default_for_abi(TargetAbiEnv::WasiPreview1) == WasmExecModel::Command
+            && WasmExecModel::default_for_abi(TargetAbiEnv::WasiPreview2) == WasmExecModel::Command
+            && WasmExecModel::from_cli_value("command")? == WasmExecModel::Command
+            && WasmExecModel::from_cli_value("reactor")? == WasmExecModel::Reactor
+            && WasmExecModel::from_cli_value("invalid").is_err(),
+        "WasmExecModel CLI and ABI defaults",
+    )?;
+
+    let p1 = WasmPageCount::new_for_arch(1, TargetArchFamily::Wasm32)?;
+    let p_max32 = WasmPageCount::from_exact_bytes(
+        u64::from(WASM32_MAX_PAGES) * WASM_PAGE_SIZE_BYTES,
+        TargetArchFamily::Wasm32,
+    )?;
+    let p_w64 = WasmPageCount::new_for_arch(WASM32_MAX_PAGES + 1, TargetArchFamily::Wasm64)?;
+    let mut page_hasher = std::collections::hash_map::DefaultHasher::new();
+    p1.hash(&mut page_hasher);
+    let _ = page_hasher.finish();
+    check(
+        p1.pages() == 1
+            && p1.byte_len() == WASM_PAGE_SIZE_BYTES
+            && p1 < p_max32
+            && p1 <= p_max32
+            && p1 == clone_val(&p1)
+            && !format!("{p1:?}{p_w64:?}").is_empty()
+            && WasmPageCount::new_for_arch(0, TargetArchFamily::Wasm32).is_err()
+            && WasmPageCount::new_for_arch(WASM32_MAX_PAGES + 1, TargetArchFamily::Wasm32).is_err()
+            && WasmPageCount::new_for_arch(WASM64_MAX_PAGES + 1, TargetArchFamily::Wasm64).is_err()
+            && WasmPageCount::from_exact_bytes(0, TargetArchFamily::Wasm32).is_err()
+            && WasmPageCount::from_exact_bytes(1024, TargetArchFamily::Wasm32).is_err()
+            && WasmPageCount::from_exact_bytes(
+                (u64::from(u32::MAX) + 2) * WASM_PAGE_SIZE_BYTES,
+                TargetArchFamily::Wasm64,
+            )
+            .is_err(),
+        "WasmPageCount validation and bounds",
+    )
+}
+
+/// Exercises `WasmStackBytes`, `WasmMemorySharing`, and `WasmMemoryBounds` invariants.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_stack_bytes_and_memory_bounds_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        TargetArchFamily, WASM_PAGE_SIZE_BYTES, WASM32_MAX_PAGES, WasmMemoryBounds,
+        WasmMemorySharing, WasmPageCount, WasmStackBytes,
+    };
+    use std::hash::{Hash as _, Hasher as _};
+
+    let p1 = WasmPageCount::new_for_arch(1, TargetArchFamily::Wasm32)?;
+    let p_max32 = WasmPageCount::new_for_arch(WASM32_MAX_PAGES, TargetArchFamily::Wasm32)?;
+    let stk_def = WasmStackBytes::default();
+    let stk_min = WasmStackBytes::new(WasmStackBytes::MIN_BYTES)?;
+    let mut stack_hasher = std::collections::hash_map::DefaultHasher::new();
+    stk_def.hash(&mut stack_hasher);
+    let _ = stack_hasher.finish();
+    check(
+        stk_def.bytes() == WasmStackBytes::DEFAULT_BYTES
+            && stk_min < stk_def
+            && stk_def == clone_val(&stk_def)
+            && !format!("{stk_def:?}").is_empty()
+            && WasmStackBytes::new(0).is_err()
+            && WasmStackBytes::new(WasmStackBytes::MIN_BYTES + 16).is_err()
+            && WasmStackBytes::new(WasmStackBytes::MAX_BYTES + WASM_PAGE_SIZE_BYTES).is_err(),
+        "WasmStackBytes validation",
+    )?;
+
+    let mb_def = WasmMemoryBounds::default();
+    let mb_unshared = WasmMemoryBounds::new(Some(p1), Some(p_max32), WasmMemorySharing::Unshared)?;
+    let mb_shared =
+        WasmMemoryBounds::new(Some(p1), Some(p_max32), WasmMemorySharing::SharedThreads)?;
+    let mut bounds_hasher = std::collections::hash_map::DefaultHasher::new();
+    mb_def.hash(&mut bounds_hasher);
+    mb_shared.hash(&mut bounds_hasher);
+    let _ = bounds_hasher.finish();
+    check(
+        mb_def.initial().is_none()
+            && mb_def.maximum().is_none()
+            && mb_def.sharing() == WasmMemorySharing::default()
+            && mb_unshared.initial() == Some(p1)
+            && mb_unshared.maximum() == Some(p_max32)
+            && mb_shared.sharing() == WasmMemorySharing::SharedThreads
+            && mb_unshared != mb_shared
+            && mb_shared == clone_val(&mb_shared)
+            && !format!("{mb_def:?}{mb_shared:?}").is_empty()
+            && WasmMemoryBounds::new(Some(p_max32), Some(p1), WasmMemorySharing::Unshared).is_err()
+            && WasmMemoryBounds::new(Some(p1), None, WasmMemorySharing::SharedThreads).is_err(),
+        "WasmMemoryBounds invariants",
+    )
+}
+
+/// Exercises `WasmFeatureFlag` LLVM/Binaryen tokens, aliases, and ordering.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_feature_flags_cover_all_branches() -> OlangResult<()> {
+    use olang_types::WasmFeatureFlag;
+    use std::hash::{Hash as _, Hasher as _};
+
+    let all_flags = [
+        (WasmFeatureFlag::Simd128, "simd128", "--enable-simd"),
+        (
+            WasmFeatureFlag::RelaxedSimd,
+            "relaxed-simd",
+            "--enable-relaxed-simd",
+        ),
+        (WasmFeatureFlag::TailCall, "tail-call", "--enable-tail-call"),
+        (
+            WasmFeatureFlag::BulkMemory,
+            "bulk-memory",
+            "--enable-bulk-memory",
+        ),
+        (
+            WasmFeatureFlag::MutableGlobals,
+            "mutable-globals",
+            "--enable-mutable-globals",
+        ),
+        (WasmFeatureFlag::SignExt, "sign-ext", "--enable-sign-ext"),
+        (
+            WasmFeatureFlag::NonTrappingFpToInt,
+            "nontrapping-fptoint",
+            "--enable-nontrapping-float-to-int",
+        ),
+        (
+            WasmFeatureFlag::ReferenceTypes,
+            "reference-types",
+            "--enable-reference-types",
+        ),
+        (
+            WasmFeatureFlag::MultiValue,
+            "multivalue",
+            "--enable-multivalue",
+        ),
+        (
+            WasmFeatureFlag::ExtendedConst,
+            "extended-const",
+            "--enable-extended-const",
+        ),
+        (
+            WasmFeatureFlag::ExceptionHandling,
+            "exception-handling",
+            "--enable-exception-handling",
+        ),
+        (WasmFeatureFlag::Atomics, "atomics", "--enable-threads"),
+        (WasmFeatureFlag::Memory64, "memory64", "--enable-memory64"),
+        (
+            WasmFeatureFlag::WideArithmetic,
+            "wide-arithmetic",
+            "--enable-wide-arithmetic",
+        ),
+    ];
+    for &(flag, llvm_tok, bin_tok) in &all_flags {
+        let mut flag_hasher = std::collections::hash_map::DefaultHasher::new();
+        flag.hash(&mut flag_hasher);
+        let _ = flag_hasher.finish();
+        check(
+            flag.llvm_feature_name() == llvm_tok
+                && flag.binaryen_enable_flag() == bin_tok
+                && WasmFeatureFlag::from_name(llvm_tok) == Some(flag)
+                && flag == clone_val(&flag)
+                && !format!("{flag:?}").is_empty(),
+            "WasmFeatureFlag roundtrip",
+        )?;
+    }
+    check(
+        WasmFeatureFlag::from_name("simd") == Some(WasmFeatureFlag::Simd128)
+            && WasmFeatureFlag::from_name("threads") == Some(WasmFeatureFlag::Atomics)
+            && WasmFeatureFlag::from_name("unknown-prop").is_none()
+            && WasmFeatureFlag::Simd128 < WasmFeatureFlag::WideArithmetic,
+        "WasmFeatureFlag aliases and Ord",
+    )
+}
+
+/// Exercises `WasmFeatureSet` presets, modifiers, target selection, and cache keys.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_feature_sets_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{TargetCpuPolicy, WasmFeatureFlag, WasmFeatureSet};
+    use std::hash::{Hash as _, Hasher as _};
+
+    let fs_mvp = WasmFeatureSet::empty_mvp();
+    let fs_def = WasmFeatureSet::default();
+    let fs_rel = WasmFeatureSet::max_performance_relaxed_simd();
+    let fs_thr = WasmFeatureSet::multicore_shared_threads();
+    let fs_m64 = WasmFeatureSet::memory64_modern();
+    let fs_mod = fs_def
+        .clone()
+        .with_enabled(WasmFeatureFlag::WideArithmetic)
+        .with_disabled(WasmFeatureFlag::TailCall);
+    let t_thr = TargetTriple::new("wasm32-wasip1-threads")?;
+    let t_w64 = TargetTriple::new("wasm64-unknown-unknown")?;
+    let t_p1 = TargetTriple::new("wasm32-wasip1")?;
+    let fs_for_thr = WasmFeatureSet::for_target_and_cpu(&t_thr, &TargetCpuPolicy::GenericBaseline);
+    let fs_for_w64 = WasmFeatureSet::for_target_and_cpu(&t_w64, &TargetCpuPolicy::WasmRelaxedSimd);
+    let fs_for_p1 =
+        WasmFeatureSet::for_target_and_cpu(&t_p1, &TargetCpuPolicy::WasmSimd128TailCall);
+    let mut set_hasher = std::collections::hash_map::DefaultHasher::new();
+    fs_def.hash(&mut set_hasher);
+    let _ = set_hasher.finish();
+    check(
+        fs_mvp.to_llvm_features_string().is_empty()
+            && fs_mvp.cache_key_token() == "mvp"
+            && fs_mvp.to_binaryen_flags().is_empty()
+            && fs_def.contains(WasmFeatureFlag::Simd128)
+            && !fs_def.contains(WasmFeatureFlag::RelaxedSimd)
+            && fs_rel.contains(WasmFeatureFlag::RelaxedSimd)
+            && fs_thr.contains(WasmFeatureFlag::Atomics)
+            && fs_m64.contains(WasmFeatureFlag::Memory64)
+            && fs_mod.contains(WasmFeatureFlag::WideArithmetic)
+            && !fs_mod.contains(WasmFeatureFlag::TailCall)
+            && fs_for_thr.contains(WasmFeatureFlag::Atomics)
+            && fs_for_w64.contains(WasmFeatureFlag::Memory64)
+            && fs_for_w64.contains(WasmFeatureFlag::RelaxedSimd)
+            && !fs_for_p1.contains(WasmFeatureFlag::Atomics)
+            && fs_def.to_llvm_features_string().contains("+simd128")
+            && fs_def.to_binaryen_flags().contains(&"--enable-tail-call")
+            && !fs_def.cache_key_token().is_empty()
+            && fs_def != fs_mvp
+            && !format!("{fs_def:?}").is_empty(),
+        "WasmFeatureSet builders and formatting",
+    )
+}
+
+/// Exercises `WasmEhMode` and `WasmFiberMode` CLI parsers and derived traits.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_eh_and_fiber_modes_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{WasmEhMode, WasmFiberMode};
+    use std::hash::{Hash as _, Hasher as _};
+
+    let eh_def = WasmEhMode::default();
+    let eh_async = WasmEhMode::AsyncifyUnwind;
+    let mut eh_hasher = std::collections::hash_map::DefaultHasher::new();
+    eh_def.hash(&mut eh_hasher);
+    let _ = eh_hasher.finish();
+    check(
+        eh_def == WasmEhMode::NativeWasmTag
+            && eh_def.as_attr_str() == "native"
+            && eh_async.as_attr_str() == "asyncify"
+            && WasmEhMode::from_cli_value("native")? == eh_def
+            && WasmEhMode::from_cli_value("asyncify")? == eh_async
+            && WasmEhMode::from_cli_value("bad").is_err()
+            && eh_def == clone_val(&eh_def)
+            && eh_def != eh_async
+            && !format!("{eh_def:?}{eh_async:?}").is_empty(),
+        "WasmEhMode coverage",
+    )?;
+
+    let fib_modes = [
+        (WasmFiberMode::default(), "auto"),
+        (WasmFiberMode::AlwaysAsyncify, "asyncify"),
+        (WasmFiberMode::WasmFxCont, "wasmfx"),
+        (WasmFiberMode::DisabledTrap, "trap"),
+    ];
+    for &(fm, tok) in &fib_modes {
+        let mut fiber_hasher = std::collections::hash_map::DefaultHasher::new();
+        fm.hash(&mut fiber_hasher);
+        let _ = fiber_hasher.finish();
+        check(
+            fm.as_attr_str() == tok
+                && WasmFiberMode::from_cli_value(tok)? == fm
+                && fm == clone_val(&fm)
+                && !format!("{fm:?}").is_empty(),
+            "WasmFiberMode roundtrip",
+        )?;
+    }
+    check(
+        WasmFiberMode::from_cli_value("bad").is_err()
+            && WasmFiberMode::AutoDemandAsyncify != WasmFiberMode::WasmFxCont,
+        "WasmFiberMode error and ne",
+    )
+}
+
+/// Exercises `WasmOptMode` and `WasmBindingsMode` CLI parsing, level resolution, and state transitions.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_opt_and_bindings_modes_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{WasmBindingsMode, WasmOptMode, compiler::OptimizationLevel};
+    use std::hash::{Hash as _, Hasher as _};
+
+    let opt_pairs = [
+        ("O2", WasmOptMode::O2, Some("-O2")),
+        ("-O2", WasmOptMode::O2, Some("-O2")),
+        ("O3", WasmOptMode::O3, Some("-O3")),
+        ("-O3", WasmOptMode::O3, Some("-O3")),
+        ("O4", WasmOptMode::O4, Some("-O4")),
+        ("-O4", WasmOptMode::O4, Some("-O4")),
+        ("Os", WasmOptMode::Os, Some("-Os")),
+        ("-Os", WasmOptMode::Os, Some("-Os")),
+        ("Oz", WasmOptMode::Oz, Some("-Oz")),
+        ("-Oz", WasmOptMode::Oz, Some("-Oz")),
+        ("off", WasmOptMode::Disabled, None),
+        ("none", WasmOptMode::Disabled, None),
+        ("disabled", WasmOptMode::Disabled, None),
+    ];
+    for &(raw, exp, exp_flag) in &opt_pairs {
+        let parsed = WasmOptMode::from_cli_value(raw)?;
+        let mut opt_hasher = std::collections::hash_map::DefaultHasher::new();
+        parsed.hash(&mut opt_hasher);
+        let _ = opt_hasher.finish();
+        check(
+            parsed == exp
+                && parsed.resolve_binaryen_level_flag(OptimizationLevel::O3) == exp_flag
+                && parsed == clone_val(&parsed)
+                && !format!("{parsed:?}").is_empty(),
+            "WasmOptMode parse and resolve",
+        )?;
+    }
+    let auto_opt = WasmOptMode::default();
+    check(
+        auto_opt == WasmOptMode::AutoByOptLevel
+            && auto_opt
+                .resolve_binaryen_level_flag(OptimizationLevel::O0)
+                .is_none()
+            && auto_opt
+                .resolve_binaryen_level_flag(OptimizationLevel::O1)
+                .is_none()
+            && auto_opt.resolve_binaryen_level_flag(OptimizationLevel::O2) == Some("-O2")
+            && auto_opt.resolve_binaryen_level_flag(OptimizationLevel::O3) == Some("-O3")
+            && auto_opt != WasmOptMode::Oz
+            && WasmOptMode::from_cli_value("O9").is_err(),
+        "WasmOptMode auto and error",
+    )?;
+
+    let bm_dis = WasmBindingsMode::default();
+    let bm_js = bm_dis.with_esm_ts();
+    let bm_wit = bm_dis.with_wit();
+    let bm_both1 = bm_js.with_wit();
+    let bm_both2 = bm_wit.with_esm_ts();
+    let mut bind_hasher = std::collections::hash_map::DefaultHasher::new();
+    bm_both1.hash(&mut bind_hasher);
+    let _ = bind_hasher.finish();
+    check(
+        bm_dis == WasmBindingsMode::Disabled
+            && !bm_dis.emits_esm_ts()
+            && !bm_dis.emits_wit()
+            && bm_js == WasmBindingsMode::EsmAndTypeScript
+            && bm_js.with_esm_ts() == bm_js
+            && bm_js.emits_esm_ts()
+            && !bm_js.emits_wit()
+            && bm_wit == WasmBindingsMode::WitOnly
+            && bm_wit.with_wit() == bm_wit
+            && !bm_wit.emits_esm_ts()
+            && bm_wit.emits_wit()
+            && bm_both1 == WasmBindingsMode::EsmTypeScriptAndWit
+            && bm_both1 == bm_both2
+            && bm_both1.with_esm_ts() == bm_both1
+            && bm_both1.with_wit() == bm_both1
+            && bm_both1.emits_esm_ts()
+            && bm_both1.emits_wit()
+            && bm_dis != bm_both1
+            && bm_both1 == clone_val(&bm_both1)
+            && !format!("{bm_dis:?}{bm_both1:?}").is_empty(),
+        "WasmBindingsMode transitions",
+    )
 }

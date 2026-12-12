@@ -242,6 +242,14 @@ fn olang_opt_pass_pipelines_cover_all_flags_and_inputs() -> OlangResult<()> {
         "--convert-oml-to-llvm-statepoints emits statepoint GC attribute",
     )?;
 
+    let oml_wasm_args = OlangOptArgs::parse(&[String::from("--convert-oml-to-llvm-wasm")])?;
+    let mut b_wasm = MeliorBackend::new();
+    let wasm_out = execute_olang_opt(&oml_wasm_args, &mem, &oml_opt_out, &mut b_wasm)?;
+    check(
+        wasm_out.contains("llvm.func @leaf") && !wasm_out.contains("@olang_frametable_"),
+        "--convert-oml-to-llvm-wasm omits frametable and statepoint attributes",
+    )?;
+
     let missing_pipe =
         OlangOptArgs::parse(&[String::from("--O2"), String::from("/p/missing.mlir")])?;
     let mut b_miss = MeliorBackend::new();

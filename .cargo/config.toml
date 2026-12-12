@@ -13,3 +13,15 @@ linker = "lld-link.exe"
 
 [target.aarch64-pc-windows-msvc]
 linker = "lld-link.exe"
+
+[target.wasm32-wasip1]
+rustflags = ["-C", "target-feature=+simd128,+tail-call,+exception-handling"]
+
+[target.wasm32-wasip1-threads]
+rustflags = ["-C", "target-feature=+simd128,+tail-call,+exception-handling,+atomics,+bulk-memory,+mutable-globals"]
+
+[target.wasm32-wasip2]
+rustflags = ["-C", "target-feature=+simd128,+tail-call,+exception-handling"]
+
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "target-feature=+simd128,+tail-call,+exception-handling"]

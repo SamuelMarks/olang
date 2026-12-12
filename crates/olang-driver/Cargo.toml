@@ -30,5 +30,8 @@ olang-sema.workspace = true
 olang-syntax.workspace = true
 olang-types.workspace = true
 
+[dev-dependencies]
+olang-quality.workspace = true
+
 [lints]
 workspace = true

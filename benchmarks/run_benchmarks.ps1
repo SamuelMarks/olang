@@ -11,6 +11,7 @@
 
 .EXAMPLE
     pwsh ./benchmarks/run_benchmarks.ps1 --warmup 2 --runs 7 --filter 01
+    pwsh ./benchmarks/run_benchmarks.ps1 --wasm --warmup 2 --runs 5
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -18,6 +19,7 @@ Set-StrictMode -Version Latest
 
 $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Definition
 $RepoRoot = (Resolve-Path -LiteralPath (Join-Path $ScriptDir '..')).Path
+$WasmMode = $args -contains '--wasm'
 
 Push-Location -LiteralPath $RepoRoot
 try {
@@ -33,16 +35,55 @@ try {
         exit 1
     }
 
-    Write-Host '==> Building release-optimized olang, olang_rt, and olang-test...'
-    & cargo build --release --locked -p olang-driver -p olang-rt -p olang-test
-    if ($LASTEXITCODE -ne 0) {
-        exit $LASTEXITCODE
+    $WorkDir = Join-Path $RepoRoot 'target/benchmarks-work'
+    if ($WasmMode) {
+        if (-not (Get-Command 'wasmtime' -ErrorAction SilentlyContinue)) {
+            $CandidateDirs = @()
+            if ($env:WASMTIME_HOME) {
+                $CandidateDirs += (Join-Path $env:WASMTIME_HOME 'bin')
+            }
+            if ($HOME) {
+                $CandidateDirs += (Join-Path $HOME '.wasmtime/bin')
+            }
+            if ($env:USERPROFILE) {
+                $CandidateDirs += (Join-Path $env:USERPROFILE '.wasmtime/bin')
+            }
+            foreach ($Dir in $CandidateDirs) {
+                if ((Test-Path -LiteralPath (Join-Path $Dir 'wasmtime.exe')) -or
+                    (Test-Path -LiteralPath (Join-Path $Dir 'wasmtime'))) {
+                    $env:PATH = "$Dir$([IO.Path]::PathSeparator)$($env:PATH)"
+                    break
+                }
+            }
+        }
+        if (-not (Get-Command 'wasmtime' -ErrorAction SilentlyContinue)) {
+            [Console]::Error.WriteLine(
+                "error: 'wasmtime' is required for --wasm benchmarks (checked PATH, WASMTIME_HOME/bin, and ~/.wasmtime/bin)."
+            )
+            exit 1
+        }
+        $WorkDir = Join-Path $RepoRoot 'target/benchmarks-wasm-work'
+        Write-Host '==> Building release-optimized olang, olang-test, and WASM libolang_rt.a runtimes...'
+        & cargo build --release --locked -p olang-driver -p olang-test
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+        & cargo build --release --locked -p olang-rt --target wasm32-wasip1 --target wasm32-wasip1-threads
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+    }
+    else {
+        Write-Host '==> Building release-optimized olang, olang_rt, and olang-test...'
+        & cargo build --release --locked -p olang-driver -p olang-rt -p olang-test
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
     }
 
     Write-Host '==> Running benchmark suite and updating table in BENCHMARKS.md...'
     $SuiteDir = Join-Path $RepoRoot 'benchmarks/suite'
     $MarkdownOut = Join-Path $RepoRoot 'BENCHMARKS.md'
-    $WorkDir = Join-Path $RepoRoot 'target/benchmarks-work'
 
     & cargo run --release --locked --quiet -p olang-test -- benchmark `
         --suite-dir $SuiteDir `

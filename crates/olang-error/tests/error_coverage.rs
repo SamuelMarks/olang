@@ -417,5 +417,43 @@ fn llvm_dialect_build_error_formats_and_has_no_source() -> OlangResult<()> {
             "MSVC/PE/PGO compiler_diagnostic is None",
         )?;
     }
+
+    let wasm_tc_err = OlangError::WasmToolchainDiscovery {
+        component: "wasm-ld",
+        target_triple: String::from("wasm32-wasip1"),
+        searched_locations: String::from("OLANG_WASM_LD; MLIR_SYS_230_PREFIX/bin; PATH"),
+        reason: String::from("wasm-ld binary not found"),
+    };
+    let wasm_bin_err = OlangError::WasmBinaryValidation {
+        artifact: PathBuf::from("app.wasm"),
+        offset: 8,
+        reason: String::from("truncated LEB128 section payload"),
+    };
+    let wasm_glue_err = OlangError::WasmBindingsGeneration {
+        artifact: PathBuf::from("app.mjs"),
+        target_profile: "wasm32-unknown-unknown",
+        reason: String::from("duplicate wasm_export symbol 'run'"),
+    };
+    let wasm_opt_err = OlangError::WasmOptimization {
+        binary_path: PathBuf::from("app.wasm"),
+        stage: "asyncify",
+        reason: String::from("unresolved asyncify import after pass"),
+    };
+    check(
+        wasm_tc_err.to_string().contains("wasm-ld")
+            && wasm_tc_err.to_string().contains("wasm32-wasip1")
+            && wasm_bin_err.to_string().contains("offset 8")
+            && wasm_glue_err.to_string().contains("app.mjs")
+            && wasm_opt_err.to_string().contains("asyncify"),
+        "WASM error variants display",
+    )?;
+    for err in [&wasm_tc_err, &wasm_bin_err, &wasm_glue_err, &wasm_opt_err] {
+        check(!format!("{err:?}").is_empty(), "WASM error debug")?;
+        check(err.source().is_none(), "WASM error sourceless")?;
+        check(
+            err.format_sema_diagnostic().is_none() && err.format_compiler_diagnostic().is_none(),
+            "WASM error compiler_diagnostic is None",
+        )?;
+    }
     Ok(())
 }

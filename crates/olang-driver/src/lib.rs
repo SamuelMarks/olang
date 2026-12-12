@@ -16,6 +16,12 @@ pub mod msvc_toolchain;
 pub mod startup;
 /// Relocatable `stdlib/` + `libolang_rt.a`/`olang_rt.lib` discovery and `.ocmi`/`.o`/`.obj` caching.
 pub mod stdlib_cache;
+/// Deterministic `.mjs`, `.d.ts`, and `.wit` `WebAssembly` host bindings generators.
+pub mod wasm_bindings;
+/// `wasm-ld` link builder, `Binaryen` `wasm-opt` (`--asyncify`), Split-DWARF, and Wasm validator.
+pub mod wasm_postlink;
+/// Port-abstracted `WebAssembly` linker, archiver, WASI CRT, `clang`, and `Binaryen` discovery.
+pub mod wasm_toolchain;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -24,16 +30,18 @@ use std::path::{Path, PathBuf};
 use olang_codegen::{
     CodegenArtifactKind, CodegenRequest, CrossModuleInlineMode, DebugInfoMode, ImportedOcmxTable,
     Llvm23TargetBackend, LlvmTargetPort, LtoMode, MlirDialectPurity, OcmxSummary,
-    SourceUnitMetadata, StartupEntrySpec, compile_llvm_dialect_module,
+    SourceUnitMetadata, StartupEntrySpec, WasmStartupCrtMode, WasmStartupEffectsMode,
+    compile_llvm_dialect_module,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_fc1 as _;
 use olang_lower_hloml::{
     lower_implementation_to_hloml, lower_interface_to_hloml, lower_typed_module_with_ocmx,
+    wasm_ffi::WasmModuleBindingsSpec,
 };
 use olang_lower_oml::{
     GcRootLoweringMode, hloml_passes::optimize_hloml, hloml_to_oml::convert_hloml_to_oml,
-    lower_hloml_spec_to_llvm_dialect, lower_hloml_spec_to_oml, oml_passes::optimize_oml,
+    lower_hloml_spec_to_llvm_dialect_with_mode, lower_hloml_spec_to_oml, oml_passes::optimize_oml,
     oml_to_llvm::convert_oml_to_llvm_in_memory,
 };
 use olang_mlir::{
@@ -56,10 +64,11 @@ use olang_syntax::{
     unparse::{parse_and_unparse_implementation, parse_and_unparse_interface},
 };
 use olang_types::{
+    WasmExecModel, WasmFeatureFlag, WasmFeatureSet, WasmOptMode,
     compiler::{
         ArtifactNamingConvention, CCompilerFlavor, DriverOutputKind, MsvcCrtLinkage,
-        NativeLinkerFlavor, ObjectContainerFormat, OptimizationLevel, PgoMode, TargetArchFamily,
-        TargetTriple, UpperIdent,
+        NativeLinkerFlavor, ObjectContainerFormat, OptimizationLevel, PgoMode, TargetAbiEnv,
+        TargetArchFamily, TargetTriple, UpperIdent,
     },
     modes::TimeoutMillis,
     paths::NonEmptyText,
@@ -68,23 +77,43 @@ use olang_types::{
 
 pub use cli::{
     CompanionLibrary, DebugFlagOrigin, DriverInput, LinkerOverride, OlangDriverArgs,
-    OlangDriverCommand, StdlibLinkMode,
+    OlangDriverCommand, StdlibLinkMode, WasmDwarfSplitMode, WasmExportPolicy, WasmWatEmitMode,
 };
 pub use dep_graph::{UnitDepNode, toposort_units, unit_name_from_path};
 pub use startup::{
-    FrametableRegistrationMode, LinkedUnitSpec, append_unit_export_wrappers,
-    append_unit_export_wrappers_in_memory, append_unit_export_wrappers_nested,
+    FrametableRegistrationMode, LinkedUnitSpec, UnitWrapperExportsAndCCalls,
+    append_unit_export_wrappers, append_unit_export_wrappers_in_memory,
+    append_unit_export_wrappers_in_memory_with_c_calls, append_unit_export_wrappers_nested,
     append_unit_export_wrappers_with_mode, collect_nested_slot_paths, dynamic_slot_names,
-    stackmap_symbol_for_triple, synthesize_startup_llvm_mlir,
-    synthesize_startup_llvm_mlir_for_target,
+    extract_oml_c_call_arities, stackmap_symbol_for_triple, synthesize_startup_llvm_mlir,
+    synthesize_startup_llvm_mlir_for_target, synthesize_wasi_crt_reactor_startup_llvm_mlir,
+    synthesize_wasm_noop_asyncify_stubs_mlir,
 };
 pub use stdlib_cache::{
     CompiledMlUnit, DriverToolchainPaths, EffectRuntimeUsage, HOST_TOOLCHAIN_ENV_KEYS,
     PreparedStdlib, STDLIB_STAT_INDEX_FILENAME, StdlibCacheProfile, TargetToolchainQuery,
     UnitCodegenConfig, UnitLinkRole, classify_oml_effect_usage, compile_ml_unit_for_role,
     compile_ml_unit_to_object, compile_ml_unit_with_config, compile_ml_unit_with_ocmx,
-    ensure_stdlib_artifacts_with_profile, host_toolchain_env,
-    refresh_ocmx_exports_from_optimized_hloml, resolve_stdlib_stat_index,
+    discover_runtime_archive_with, ensure_stdlib_artifacts_with_profile, host_toolchain_env,
+    push_target_runtime_lib_candidates, refresh_ocmx_exports_from_optimized_hloml,
+    resolve_stdlib_stat_index,
+};
+pub use wasm_bindings::{
+    EmittedWasmBindings, emit_wasm_host_bindings, generate_esm_mjs_source,
+    generate_typescript_dts_source, generate_wit_source, merge_wasm_module_bindings,
+    sanitize_wit_ident, wasm_profile_label,
+};
+pub use wasm_postlink::{
+    AsyncifyImportCheck, BINARYEN_ASYNCIFY_IMPORTS_ARG, WASM_COMPONENT_VERSION,
+    WASM_CORE_V1_VERSION, WASM_MAGIC, WasmBinaryInspection, WasmLdLinkRequest,
+    WasmStripCoordination, build_wasm_ld_link_spec, build_wasm_opt_spec, desugar_wat_return_calls,
+    emit_wasm_wat_disassembly, finalize_postlink_wasm_artifacts, requires_postlink_asyncify,
+    rewrite_wat_for_binaryen_asyncify, split_wasm_dwarf_sections, verify_wasm_binary_sections,
+    wire_wat_asyncify_get_state,
+};
+pub use wasm_toolchain::{
+    CStubRequirement, ResolvedWasmCCompiler, ResolvedWasmToolchain, WasiCrtArtifacts,
+    WasmCCompilerPair, WasmDiscoveryRequest, resolve_wasm_toolchain,
 };
 
 /// Returns the canonical Cargo package identifier for [`olang_driver`](crate).
@@ -347,17 +376,29 @@ pub fn resolve_driver_toolchain(
         return Ok(None);
     }
     let triple = resolve_effective_triple(args, llvm_target)?;
+    let c_stub_req = if has_c {
+        CStubRequirement::RequiresCCompiler
+    } else {
+        CStubRequirement::NoCStubs
+    };
     let query = TargetToolchainQuery {
         exe_hint,
         profile,
         target_triple: &triple,
         lto_mode: args.lto_mode,
         linker_override: args.linker_override,
+        wasi_sysroot: args.wasi_sysroot.as_deref(),
+        wasm_exec_model: args.wasm_exec_model,
+        c_stub_req,
         env,
     };
     match DriverToolchainPaths::discover_for_target(&query, fs, runner) {
         Ok(tc) => Ok(Some(tc)),
-        Err(err @ OlangError::MsvcToolchainDiscovery { .. }) if needs_native_link_or_c => Err(err),
+        Err(
+            err @ (OlangError::MsvcToolchainDiscovery { .. }
+            | OlangError::WasmToolchainDiscovery { .. }),
+        ) if needs_native_link_or_c => Err(err),
+        Err(OlangError::WasmToolchainDiscovery { .. }) => Ok(None),
         Err(_) => Ok(DriverToolchainPaths::discover_with_profile(exe_hint, profile, fs).ok()),
     }
 }
@@ -465,7 +506,8 @@ fn resolve_include_dirs_and_stdlib(
                 DriverInput::Interface(_)
                 | DriverInput::Implementation(_)
                 | DriverInput::CSource(_)
-                | DriverInput::NativeObject(_) => None,
+                | DriverInput::NativeObject(_)
+                | DriverInput::WitInterface(_) => None,
             })
             .collect();
         let triple = resolve_effective_triple(args, ports.llvm_target)?;
@@ -543,6 +585,7 @@ fn require_single_ml_or_mli(args: &OlangDriverArgs) -> OlangResult<(&Path, Sourc
             DriverInput::Interface(p) => return Ok((p.as_path(), SourceFlavor::Intf)),
             DriverInput::CSource(_)
             | DriverInput::NativeObject(_)
+            | DriverInput::WitInterface(_)
             | DriverInput::CompanionArchive(_) => {}
         }
     }
@@ -744,7 +787,16 @@ fn run_sema_or_mlir_text_mode(
     let verified = if args.output_kind == DriverOutputKind::OmlMlir {
         lower_hloml_spec_to_oml(&typed.unit_name, &hloml_spec, ports.mlir_backend)?
     } else {
-        lower_hloml_spec_to_llvm_dialect(&typed.unit_name, &hloml_spec, ports.mlir_backend)?
+        let gc_mode = effective_triple.as_ref().map_or(
+            GcRootLoweringMode::StatepointStackmaps,
+            GcRootLoweringMode::default_for_target,
+        );
+        lower_hloml_spec_to_llvm_dialect_with_mode(
+            &typed.unit_name,
+            &hloml_spec,
+            gc_mode,
+            ports.mlir_backend,
+        )?
     };
     deliver_text_output(
         args.output_path.as_deref(),
@@ -836,35 +888,45 @@ pub fn build_c_stub_compile_spec(
     triple: &TargetTriple,
     toolchain: Option<&DriverToolchainPaths>,
 ) -> CommandSpec {
-    let (flavor, cc_bin) = toolchain.map_or_else(
-        || (CCompilerFlavor::PosixCc, PathBuf::from("cc")),
-        |t| {
-            if t.c_compiler.0 == CCompilerFlavor::PosixCc {
-                (CCompilerFlavor::PosixCc, t.cc_bin.clone())
+    let (cc_bin, cc_args) = toolchain.map_or_else(
+        || {
+            (
+                PathBuf::from("cc"),
+                vec![
+                    OsString::from("-c"),
+                    OsString::from(args.opt_level.as_cli_flag()),
+                    c_path.as_os_str().to_owned(),
+                    OsString::from("-o"),
+                    out_obj.as_os_str().to_owned(),
+                ],
+            )
+        },
+        |tc| {
+            let (flavor, bin) = if tc.c_compiler.0 == CCompilerFlavor::PosixCc {
+                (CCompilerFlavor::PosixCc, tc.cc_bin.clone())
             } else {
-                t.c_compiler.clone()
-            }
+                tc.c_compiler.clone()
+            };
+            let v = match flavor {
+                CCompilerFlavor::MsvcCl | CCompilerFlavor::ClangCl => {
+                    build_msvc_cl_args(c_path, out_obj, flavor, args, triple, tc)
+                }
+                CCompilerFlavor::WasiClang | CCompilerFlavor::FreestandingWasmClang => {
+                    build_wasm_clang_args(c_path, out_obj, flavor, args, triple, tc)
+                }
+                CCompilerFlavor::PosixCc => vec![
+                    OsString::from("-c"),
+                    OsString::from(args.opt_level.as_cli_flag()),
+                    OsString::from("-I"),
+                    tc.rt_include_dir.as_os_str().to_owned(),
+                    c_path.as_os_str().to_owned(),
+                    OsString::from("-o"),
+                    out_obj.as_os_str().to_owned(),
+                ],
+            };
+            (bin, v)
         },
     );
-    let cc_args = match (flavor, toolchain) {
-        (CCompilerFlavor::MsvcCl | CCompilerFlavor::ClangCl, Some(tc)) => {
-            build_msvc_cl_args(c_path, out_obj, flavor, args, triple, tc)
-        }
-        (CCompilerFlavor::PosixCc | CCompilerFlavor::MsvcCl | CCompilerFlavor::ClangCl, _) => {
-            let mut v = vec![
-                OsString::from("-c"),
-                OsString::from(args.opt_level.as_cli_flag()),
-            ];
-            if let Some(tc) = toolchain {
-                v.push(OsString::from("-I"));
-                v.push(tc.rt_include_dir.as_os_str().to_owned());
-            }
-            v.push(c_path.as_os_str().to_owned());
-            v.push(OsString::from("-o"));
-            v.push(out_obj.as_os_str().to_owned());
-            v
-        }
-    };
     CommandSpec {
         binary: cc_bin,
         args: cc_args,
@@ -933,6 +995,69 @@ fn build_msvc_cl_args(
     let mut fo = OsString::from("/Fo");
     fo.push(out_obj.as_os_str());
     v.push(fo);
+    v
+}
+
+/// Builds LLVM `clang` cross-compilation flags for `WasiClang` and `FreestandingWasmClang` `.c` FFI stubs.
+///
+/// # Arguments
+/// * `c_path` - Input `.c` source path.
+/// * `out_obj` - Destination `.o` object path.
+/// * `flavor` - [`CCompilerFlavor`] (`WasiClang` or `FreestandingWasmClang`).
+/// * `args` - Driver CLI configuration.
+/// * `triple` - Target [`TargetTriple`].
+/// * `tc` - Resolved [`DriverToolchainPaths`].
+///
+/// # Returns
+/// Ordered `OsString` argument vector for `clang`.
+fn build_wasm_clang_args(
+    c_path: &Path,
+    out_obj: &Path,
+    flavor: CCompilerFlavor,
+    args: &OlangDriverArgs,
+    triple: &TargetTriple,
+    tc: &DriverToolchainPaths,
+) -> Vec<OsString> {
+    let mut v = vec![
+        OsString::from("-c"),
+        OsString::from(format!("--target={}", triple.as_str())),
+        OsString::from(args.opt_level.as_cli_flag()),
+        OsString::from("-msimd128"),
+        OsString::from("-mtail-call"),
+        OsString::from("-mbulk-memory"),
+    ];
+    let features = WasmFeatureSet::for_target_and_cpu(triple, &args.cpu_policy);
+    if features.contains(WasmFeatureFlag::RelaxedSimd) {
+        v.push(OsString::from("-mrelaxed-simd"));
+    }
+    if features.contains(WasmFeatureFlag::Atomics) {
+        v.push(OsString::from("-matomics"));
+    }
+    if args.effective_debug_info(triple) == DebugInfoMode::DwarfLineTables {
+        v.push(OsString::from("-gdwarf-4"));
+    }
+    match args.lto_mode {
+        LtoMode::Disabled => {}
+        LtoMode::ThinLto => v.push(OsString::from("-flto=thin")),
+        LtoMode::FullLto => v.push(OsString::from("-flto=full")),
+    }
+    if flavor == CCompilerFlavor::WasiClang {
+        if let Some(sr) = tc.wasi_crt.wasi_sysroot_dir.as_deref() {
+            v.push(OsString::from(format!("--sysroot={}", sr.display())));
+        }
+    } else {
+        v.push(OsString::from("-ffreestanding"));
+        v.push(OsString::from("-nostdlib"));
+        if let Some(res_inc) = tc.clang_resource_include_dir.as_deref() {
+            v.push(OsString::from("-isystem"));
+            v.push(res_inc.as_os_str().to_owned());
+        }
+    }
+    v.push(OsString::from("-I"));
+    v.push(tc.rt_include_dir.as_os_str().to_owned());
+    v.push(c_path.as_os_str().to_owned());
+    v.push(OsString::from("-o"));
+    v.push(out_obj.as_os_str().to_owned());
     v
 }
 
@@ -1099,16 +1224,17 @@ fn emit_single_unit_llvm_artifact(
     } else {
         optimize_oml(&raw_oml)
     };
-    let gc_mode = GcRootLoweringMode::StatepointStackmaps;
+    let gc_mode = GcRootLoweringMode::default_for_target(&triple);
     let base_mod =
         convert_oml_to_llvm_in_memory(&typed.unit_name, &oml_spec, gc_mode, ports.mlir_session)?;
     let slot_paths = collect_nested_slot_paths(&typed.sig_body, &typed.arena);
     let final_mod = if flavor == SourceFlavor::Impl {
-        append_unit_export_wrappers_in_memory(
+        let c_calls = extract_oml_c_call_arities(&oml_spec);
+        append_unit_export_wrappers_in_memory_with_c_calls(
             ports.mlir_session,
             base_mod,
             &typed.unit_name,
-            &slot_paths,
+            (&slot_paths, &c_calls),
             gc_mode,
             stackmap_symbol_for_triple(&triple),
         )?
@@ -1287,7 +1413,7 @@ fn collect_link_inputs(
                 }
                 part.precompiled_objs.push(o.clone());
             }
-            DriverInput::CompanionArchive(_) => {}
+            DriverInput::WitInterface(_) | DriverInput::CompanionArchive(_) => {}
         }
     }
     Ok(part)
@@ -1386,66 +1512,29 @@ fn build_and_link_in_workdir(
     linked_units.extend(part.precompiled_units);
 
     let mut link_objects: Vec<PathBuf> = part.precompiled_objs;
+    let mut wasm_unit_bindings: Vec<WasmModuleBindingsSpec> = Vec::new();
     let ordered_ml: Vec<(&UnitDepNode, &String)> = sorted_ml_indices
         .into_iter()
         .filter_map(|idx| part.ml_nodes.get(idx).zip(part.ml_sources.get(idx)))
         .collect();
     let total_ml = ordered_ml.len();
     for (ord, (node, src)) in ordered_ml.into_iter().enumerate() {
-        let is_leaf = ord.saturating_add(1) == total_ml;
-        let role = if is_leaf {
+        let role = if ord.saturating_add(1) == total_ml {
             UnitLinkRole::ExecutableLeaf
         } else {
             UnitLinkRole::LibraryOrIntermediate
         };
-        let eff_ml = with_implicit_stdlib_open(
-            &node.path,
-            src,
-            SourceFlavor::Impl,
-            args,
-            &inc_dirs,
-            ports.fs,
-        );
-        let unit_lower = node.unit_name.to_ascii_lowercase();
-        let cmi_out = work_dir.join(format!("{unit_lower}.ocmi"));
-        let cfg = SemaConfig {
-            include_dirs: inc_dirs.clone(),
-            emit_ocmi_output: (!is_leaf && !ports.fs.exists(&cmi_out)).then_some(cmi_out),
-        };
-        let unit_cfg = UnitCodegenConfig {
-            opt_level: args.opt_level,
-            debug_info: effective_dbg,
-            lto_mode: args.lto_mode,
-            cpu_policy: args.cpu_policy.clone(),
-            pgo_mode: args.pgo_mode.clone(),
-            role,
-        };
-        let compiled = compile_ml_unit_with_config(
-            &node.path,
-            &eff_ml,
-            &cfg,
-            &unit_cfg,
-            &triple,
-            (ports.fs, ports.mlir_session, ports.llvm_target),
+        let (compiled, warn_text, obj_path) = compile_ordered_ml_link_unit(
+            (ord, node, src, role),
+            (args, &triple, effective_dbg, obj_ext),
+            (&inc_dirs, work_dir),
+            ports,
         )?;
         if compiled.effect_usage == EffectRuntimeUsage::RetainsEffectRuntime {
             any_unit_retains_effects = true;
         }
-        stderr_acc.push_str(&process_unit_warnings(
-            &compiled.warnings,
-            args,
-            &node.path,
-        )?);
-        if role == UnitLinkRole::LibraryOrIntermediate {
-            compiled
-                .ocmx_summary
-                .write_to_fs(ports.fs, &work_dir.join(format!("{unit_lower}.ocmx")))?;
-        }
-        let obj_path = work_dir.join(format!(
-            "unit_{ord}_{}.{obj_ext}",
-            compiled.unit_spec.unit_sym
-        ));
-        ports.fs.write_bytes(&obj_path, &compiled.object_bytes)?;
+        stderr_acc.push_str(&warn_text);
+        wasm_unit_bindings.push(compiled.wasm_bindings);
         linked_units.push(compiled.unit_spec);
         link_objects.push(obj_path);
     }
@@ -1453,11 +1542,16 @@ fn build_and_link_in_workdir(
     if !any_unit_retains_effects {
         linked_units.retain(|u| u.unit_name != "Effect");
     }
-
     finalize_workdir_link(
         (&part.c_inputs, &linked_units, &mut link_objects),
-        prepared_stdlib.as_ref(),
-        (exe_out, work_dir, obj_ext),
+        &FinalLinkPlan {
+            prepared_stdlib: prepared_stdlib.as_ref(),
+            exe_out,
+            work_dir,
+            obj_ext,
+            wasm_unit_bindings: &wasm_unit_bindings,
+            any_unit_retains_effects,
+        },
         args,
         &triple,
         tc,
@@ -1470,51 +1564,145 @@ fn build_and_link_in_workdir(
     })
 }
 
-/// Compiles `.c` FFI stubs, synthesizes the startup object, and invokes the native linker.
+/// Compiles one topologically ordered `.ml` unit into `work_dir`, writing `.ocmi`/`.ocmx` and its `.o`.
+///
+/// # Arguments
+/// * `unit` - `(ord, node, src, role)` tuple for the ordered `.ml` compilation unit.
+/// * `target_cfg` - `(args, triple, effective_dbg, obj_ext)` compiler configuration tuple.
+/// * `dirs` - `(inc_dirs, work_dir)` include directories and scratch directory.
+/// * `ports` - [`DriverPorts`] bundle.
+///
+/// # Returns
+/// `(compiled, warn_text, obj_path)` containing the [`CompiledMlUnit`], rendered warnings, and `.o` path.
+///
+/// # Errors
+/// Returns [`OlangError`] on semantic, lowering, codegen, warning-as-error, or filesystem write failure.
+fn compile_ordered_ml_link_unit(
+    unit: (usize, &UnitDepNode, &str, UnitLinkRole),
+    target_cfg: (&OlangDriverArgs, &TargetTriple, DebugInfoMode, &str),
+    dirs: (&[PathBuf], &Path),
+    ports: &DriverPorts<'_>,
+) -> OlangResult<(CompiledMlUnit, String, PathBuf)> {
+    let (ord, node, src, role) = unit;
+    let (args, triple, effective_dbg, obj_ext) = target_cfg;
+    let (inc_dirs, work_dir) = dirs;
+    let is_leaf = role == UnitLinkRole::ExecutableLeaf;
+    let eff_ml = with_implicit_stdlib_open(
+        &node.path,
+        src,
+        SourceFlavor::Impl,
+        args,
+        inc_dirs,
+        ports.fs,
+    );
+    let unit_lower = node.unit_name.to_ascii_lowercase();
+    let cmi_out = work_dir.join(format!("{unit_lower}.ocmi"));
+    let cfg = SemaConfig {
+        include_dirs: inc_dirs.to_vec(),
+        emit_ocmi_output: (!is_leaf && !ports.fs.exists(&cmi_out)).then_some(cmi_out),
+    };
+    let unit_cfg = UnitCodegenConfig {
+        opt_level: args.opt_level,
+        debug_info: effective_dbg,
+        lto_mode: args.lto_mode,
+        cpu_policy: args.cpu_policy.clone(),
+        pgo_mode: args.pgo_mode.clone(),
+        role,
+    };
+    let compiled = compile_ml_unit_with_config(
+        &node.path,
+        &eff_ml,
+        &cfg,
+        &unit_cfg,
+        triple,
+        (ports.fs, ports.mlir_session, ports.llvm_target),
+    )?;
+    let warn_text = process_unit_warnings(&compiled.warnings, args, &node.path)?;
+    if role == UnitLinkRole::LibraryOrIntermediate {
+        compiled
+            .ocmx_summary
+            .write_to_fs(ports.fs, &work_dir.join(format!("{unit_lower}.ocmx")))?;
+    }
+    let obj_path = work_dir.join(format!(
+        "unit_{ord}_{}.{obj_ext}",
+        compiled.unit_spec.unit_sym
+    ));
+    ports.fs.write_bytes(&obj_path, &compiled.object_bytes)?;
+    Ok((compiled, warn_text, obj_path))
+}
+
+/// Artifact paths and `WebAssembly` post-link state threaded through final linking helpers.
+struct FinalLinkPlan<'a> {
+    /// Optional prepared `Stdlib` archive metadata.
+    prepared_stdlib: Option<&'a PreparedStdlib>,
+    /// Final destination executable or `.wasm` output path.
+    exe_out: &'a Path,
+    /// Ephemeral build directory.
+    work_dir: &'a Path,
+    /// Target object extension (`"o"` or `"obj"`).
+    obj_ext: &'a str,
+    /// Extracted `[@@wasm_export]` / `[@@wasm_import]` descriptors across compiled `.ml` units.
+    wasm_unit_bindings: &'a [WasmModuleBindingsSpec],
+    /// Whether any compiled `.ml` unit or `Stdlib` module retains non-local algebraic effect fibers.
+    any_unit_retains_effects: bool,
+}
+
+/// Compiles `.c` FFI stubs, synthesizes startup, and invokes the native or `WebAssembly` linker.
 ///
 /// # Arguments
 /// * `inputs` - `(c_inputs, linked_units, link_objects)` tuple.
-/// * `prepared_stdlib` - Optional prepared `Stdlib` archive metadata.
-/// * `locations` - `(exe_out, work_dir, obj_ext)` tuple.
+/// * `plan` - [`FinalLinkPlan`] describing output paths, `Stdlib`, and `WebAssembly` metadata.
 /// * `args` - Driver CLI configuration.
 /// * `triple` - Target triple.
 /// * `tc` - Resolved [`DriverToolchainPaths`].
 /// * `ports` - [`DriverPorts`] bundle.
 ///
 /// # Errors
-/// Returns [`OlangError`] on C stub compile, startup synthesis, or native link failure.
+/// Returns [`OlangError`] on C stub compile, startup synthesis, native link, `wasm-opt`, or bindings failure.
 fn finalize_workdir_link(
     inputs: (&[PathBuf], &[LinkedUnitSpec], &mut Vec<PathBuf>),
-    prepared_stdlib: Option<&PreparedStdlib>,
-    locations: (&Path, &Path, &str),
+    plan: &FinalLinkPlan<'_>,
     args: &OlangDriverArgs,
     triple: &TargetTriple,
     tc: &DriverToolchainPaths,
     ports: &DriverPorts<'_>,
 ) -> OlangResult<()> {
     let (c_inputs, linked_units, link_objects) = inputs;
-    let (exe_out, work_dir, obj_ext) = locations;
+    let obj_ext = plan.obj_ext;
+    let work_dir = plan.work_dir;
     for (c_idx, c_path) in c_inputs.iter().enumerate() {
         let c_obj = work_dir.join(format!("cstub_{c_idx}.{obj_ext}"));
         compile_c_stub_to_object(c_path, &c_obj, args, triple, Some(tc), ports.runner)?;
         link_objects.push(c_obj);
     }
 
-    let startup_obj = compile_startup_object(linked_units, args, work_dir, triple, ports)?;
-    link_objects.insert(0, startup_obj);
-    invoke_native_linker(
-        tc,
-        link_objects,
-        prepared_stdlib,
-        (exe_out, work_dir),
+    let wasm_effects_mode = if requires_postlink_asyncify(args, plan.any_unit_retains_effects) {
+        WasmStartupEffectsMode::DirectFiberDriver
+    } else {
+        WasmStartupEffectsMode::ElidedNoop
+    };
+    let startup_obj = compile_startup_object_with_wasm_effects(
+        linked_units,
         args,
+        work_dir,
         triple,
+        Some(tc),
+        wasm_effects_mode,
         ports,
-    )
+    )?;
+    link_objects.insert(0, startup_obj);
+    if triple.object_format() == ObjectContainerFormat::Wasm {
+        let exec_model = args.effective_wasm_exec_model(triple);
+        if let Some((crt1_obj, _)) = tc.wasi_crt.crt1_for_exec_model(exec_model)
+            && ports.fs.exists(crt1_obj)
+        {
+            link_objects.insert(0, crt1_obj.to_path_buf());
+        }
+    }
+    invoke_native_linker(tc, link_objects, plan, args, triple, ports)
 }
 
-/// Synthesizes and emits `@olang_program_entry` (`main`) into `olang_startup.o` via the `< 1 ms`
-/// LLVM C-API fast path (or MLIR fallback when legacy `ShadowStackTable` frametables are requested).
+/// Synthesizes and emits `@olang_program_entry` (`main`) into `olang_startup.o` without an explicit toolchain.
 ///
 /// # Arguments
 /// * `linked_units` - Ordered linked OCaml compilation units.
@@ -1535,14 +1723,86 @@ pub fn compile_startup_object(
     triple: &TargetTriple,
     ports: &DriverPorts<'_>,
 ) -> OlangResult<PathBuf> {
+    compile_startup_object_with_toolchain(linked_units, args, work_dir, triple, None, ports)
+}
+
+/// Synthesizes `olang_startup.o`, adapting `WebAssembly` startup generation to discovered WASI `crt1` objects.
+///
+/// # Arguments
+/// * `linked_units` - Ordered linked OCaml compilation units.
+/// * `args` - Driver CLI configuration.
+/// * `work_dir` - Ephemeral build directory.
+/// * `triple` - Target [`TargetTriple`].
+/// * `tc` - Optional [`DriverToolchainPaths`] inspected for WASI `crt1` / `libc.a`.
+/// * `ports` - [`DriverPorts`] bundle.
+///
+/// # Returns
+/// Path to written `olang_startup.o`.
+///
+/// # Errors
+/// Returns [`OlangError`] on LLVM codegen or I/O failure.
+pub fn compile_startup_object_with_toolchain(
+    linked_units: &[LinkedUnitSpec],
+    args: &OlangDriverArgs,
+    work_dir: &Path,
+    triple: &TargetTriple,
+    tc: Option<&DriverToolchainPaths>,
+    ports: &DriverPorts<'_>,
+) -> OlangResult<PathBuf> {
+    compile_startup_object_with_wasm_effects(
+        linked_units,
+        args,
+        work_dir,
+        triple,
+        tc,
+        WasmStartupEffectsMode::ElidedNoop,
+        ports,
+    )
+}
+
+/// Synthesizes `olang_startup.o` with an explicit [`WasmStartupEffectsMode`] for `WebAssembly` targets.
+///
+/// # Arguments
+/// * `linked_units` - Ordered linked OCaml compilation units.
+/// * `args` - Driver CLI configuration.
+/// * `work_dir` - Ephemeral build directory.
+/// * `triple` - Target [`TargetTriple`].
+/// * `tc` - Optional [`DriverToolchainPaths`] inspected for WASI `crt1` / `libc.a`.
+/// * `wasm_effects_mode` - [`WasmStartupEffectsMode`] controlling `@__olang_wasm_drive_child_fiber`.
+/// * `ports` - [`DriverPorts`] bundle.
+///
+/// # Returns
+/// Path to written `olang_startup.o`.
+///
+/// # Errors
+/// Returns [`OlangError`] on LLVM codegen or I/O failure.
+fn compile_startup_object_with_wasm_effects(
+    linked_units: &[LinkedUnitSpec],
+    args: &OlangDriverArgs,
+    work_dir: &Path,
+    triple: &TargetTriple,
+    tc: Option<&DriverToolchainPaths>,
+    wasm_effects_mode: WasmStartupEffectsMode,
+    ports: &DriverPorts<'_>,
+) -> OlangResult<PathBuf> {
     let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
     let startup_obj = work_dir.join(format!("olang_startup.{}", naming.object_extension()));
+    let exec_model = args.effective_wasm_exec_model(triple);
+    let has_wasi_crt = triple.object_format() == ObjectContainerFormat::Wasm
+        && tc
+            .and_then(|t| t.wasi_crt.crt1_for_exec_model(exec_model))
+            .is_some_and(|(crt1, libc)| ports.fs.exists(crt1) && ports.fs.exists(libc));
     let requires_shadow_stack_fallback = linked_units
         .iter()
         .any(|u| u.frametable_mode == FrametableRegistrationMode::ShadowStackTable);
-    if requires_shadow_stack_fallback {
-        let startup_mlir =
-            synthesize_startup_llvm_mlir_for_target(linked_units, args.stdlib_mode, triple);
+    let use_wasi_crt_reactor_ctors = has_wasi_crt && exec_model == WasmExecModel::Reactor;
+
+    if requires_shadow_stack_fallback || use_wasi_crt_reactor_ctors {
+        let startup_mlir = if use_wasi_crt_reactor_ctors {
+            synthesize_wasi_crt_reactor_startup_llvm_mlir(linked_units)
+        } else {
+            synthesize_startup_llvm_mlir_for_target(linked_units, args.stdlib_mode, triple)
+        };
         let verified_startup = VerifiedMlirText::new(startup_mlir);
         let startup_meta = SourceUnitMetadata::new(
             NonEmptyText::new("olang_program_entry")?,
@@ -1568,18 +1828,35 @@ pub fn compile_startup_object(
     }
 
     let startup_stackmap_symbol = match triple.object_format() {
-        ObjectContainerFormat::MachO | ObjectContainerFormat::CoffPe => None,
+        ObjectContainerFormat::MachO
+        | ObjectContainerFormat::CoffPe
+        | ObjectContainerFormat::Wasm => None,
         ObjectContainerFormat::Elf => Some(stackmap_symbol_for_triple(triple).to_owned()),
     };
-    let startup_spec = StartupEntrySpec {
-        target_triple: triple.clone(),
-        lto_mode: args.lto_mode,
-        stackmap_symbol: startup_stackmap_symbol,
-        unit_init_symbols: linked_units
+    let wasm_crt_mode = if has_wasi_crt {
+        WasmStartupCrtMode::ExternalCrtMain
+    } else {
+        WasmStartupCrtMode::StandaloneWasiStart
+    };
+    let startup_lto_mode = if triple.is_wasm() {
+        LtoMode::Disabled
+    } else {
+        args.lto_mode
+    };
+    let mut startup_spec = StartupEntrySpec::new(
+        triple.clone(),
+        startup_lto_mode,
+        startup_stackmap_symbol,
+        linked_units
             .iter()
             .map(|u| format!("{}__init", u.unit_sym))
             .collect(),
-    };
+    )
+    .with_wasm_crt_mode(wasm_crt_mode)
+    .with_wasm_effects_mode(wasm_effects_mode);
+    if triple.object_format() == ObjectContainerFormat::Wasm {
+        startup_spec = startup_spec.with_wasm_exec_model(exec_model);
+    }
     let startup_out = ports.llvm_target.emit_startup_entry_object(&startup_spec)?;
     ports.fs.write_bytes(&startup_obj, startup_out.as_bytes())?;
     Ok(startup_obj)
@@ -1674,6 +1951,7 @@ pub fn default_llvm23_lto_candidates_for_triple(triple: &TargetTriple) -> Vec<Pa
             PathBuf::from("/usr/bin/ld.lld-23"),
             PathBuf::from("/usr/bin/ld.lld"),
         ],
+        ObjectContainerFormat::Wasm => Vec::new(),
     }
 }
 
@@ -1716,8 +1994,9 @@ fn macho_platform_version_from_triple(raw_triple: &str) -> String {
     String::from("15.0.0")
 }
 
-/// Builds a direct Mach-O `ld` [`CommandSpec`] when `triple` targets Darwin, `debug_info` and `lto_mode`
-/// are `Disabled`, `tc.cc_bin` is the default `"cc"` shim, and a local `(ld, MacOSX.sdk)` pair exists on `fs`.
+/// Builds a direct Mach-O `ld` [`CommandSpec`] on Darwin when debug info and LTO are disabled.
+///
+/// Falls back to `None` unless `tc.cc_bin` is `"cc"` and a local `(ld, MacOSX.sdk)` pair exists on `fs`.
 ///
 /// # Arguments
 /// * `tc` - [`DriverToolchainPaths`].
@@ -1892,9 +2171,11 @@ fn append_coff_import_libraries(
         } else {
             let arch_tok = match triple.arch_family() {
                 TargetArchFamily::Aarch64 => "aarch64",
-                TargetArchFamily::X86_64 | TargetArchFamily::Riscv64 | TargetArchFamily::Other => {
-                    "x86_64"
-                }
+                TargetArchFamily::X86_64
+                | TargetArchFamily::Riscv64
+                | TargetArchFamily::Wasm32
+                | TargetArchFamily::Wasm64
+                | TargetArchFamily::Other => "x86_64",
             };
             link_args.push(OsString::from(format!("clang_rt.profile-{arch_tok}.lib")));
         }
@@ -1953,7 +2234,10 @@ pub fn build_coff_msvc_link_spec(
     let (exe_out, work_dir) = paths;
     let (linker_flavor, linker_bin) = match tc.linker.0 {
         NativeLinkerFlavor::LldLinkCoff | NativeLinkerFlavor::MsvcLinkExe => tc.linker.clone(),
-        NativeLinkerFlavor::MachODirectLd | NativeLinkerFlavor::PosixCcDriver => (
+        NativeLinkerFlavor::MachODirectLd
+        | NativeLinkerFlavor::PosixCcDriver
+        | NativeLinkerFlavor::WasmLd
+        | NativeLinkerFlavor::WasmComponentLd => (
             NativeLinkerFlavor::LldLinkCoff,
             PathBuf::from("lld-link.exe"),
         ),
@@ -2051,29 +2335,34 @@ pub fn build_coff_msvc_link_spec(
     })
 }
 
-/// Invokes COFF `lld-link.exe`/`link.exe`, direct Mach-O `ld`, or POSIX `cc` to link `exe_out`.
+/// Invokes `wasm-ld`/`wasm-component-ld`, COFF `lld-link.exe`/`link.exe`, Mach-O `ld`, or POSIX `cc`.
+///
+/// Invokes the platform linker (`ld`, `cc`, `lld-link`, `wasm-ld`, or `wasm-component-ld`).
 ///
 /// # Arguments
 /// * `tc` - [`DriverToolchainPaths`].
-/// * `link_objects` - Ordered `.o`/`.obj` and `.a`/`.lib` inputs.
-/// * `prepared_stdlib` - Optional [`PreparedStdlib`] archive.
-/// * `paths` - `(exe_out, work_dir)` destination executable and build directory paths.
-/// * `args` - Driver CLI configuration (`debug_info`, `lto_mode`, `pgo_mode`, `msvc_crt`).
+/// * `link_objects` - Ordered `.o`/`.obj` and `.a`/`.lib`/`.wasm` inputs.
+/// * `plan` - [`FinalLinkPlan`] containing `Stdlib`, output paths, and `WebAssembly` post-link state.
+/// * `args` - Driver CLI configuration.
 /// * `triple` - Target [`TargetTriple`].
 /// * `ports` - [`DriverPorts`].
 ///
 /// # Errors
-/// Returns [`OlangError::NativeLink`] on non-zero linker exit.
+/// Returns [`OlangError`] on non-zero linker exit, post-link `wasm-opt` failure, or bindings error.
 fn invoke_native_linker(
     tc: &DriverToolchainPaths,
     link_objects: &[PathBuf],
-    prepared_stdlib: Option<&PreparedStdlib>,
-    paths: (&Path, &Path),
+    plan: &FinalLinkPlan<'_>,
     args: &OlangDriverArgs,
     triple: &TargetTriple,
     ports: &DriverPorts<'_>,
 ) -> OlangResult<()> {
-    let (exe_out, work_dir) = paths;
+    let exe_out = plan.exe_out;
+    let work_dir = plan.work_dir;
+    let prepared_stdlib = plan.prepared_stdlib;
+    if triple.object_format() == ObjectContainerFormat::Wasm {
+        return invoke_wasm_linker_and_postlink(tc, link_objects, plan, args, triple, ports);
+    }
     let link_spec = if triple.object_format() == ObjectContainerFormat::CoffPe {
         build_coff_msvc_link_spec(
             tc,
@@ -2121,4 +2410,211 @@ fn invoke_native_linker(
         ports.fs.set_executable(exe_out)?;
     }
     Ok(())
+}
+
+/// Links a `WebAssembly` module or Component and runs post-link `wasm-opt`, DWARF, and bindings.
+///
+/// # Arguments
+/// * `tc` - [`DriverToolchainPaths`].
+/// * `link_objects` - Ordered `.o` and `.wasm` inputs.
+/// * `plan` - [`FinalLinkPlan`] containing `Stdlib`, output paths, and `WebAssembly` metadata.
+/// * `args` - Driver CLI configuration.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - [`DriverPorts`].
+///
+/// # Errors
+/// Returns [`OlangError`] on `wasm-ld` failure, `wasm-opt` failure, validation error, or bindings collision.
+fn invoke_wasm_linker_and_postlink(
+    tc: &DriverToolchainPaths,
+    link_objects: &[PathBuf],
+    plan: &FinalLinkPlan<'_>,
+    args: &OlangDriverArgs,
+    triple: &TargetTriple,
+    ports: &DriverPorts<'_>,
+) -> OlangResult<()> {
+    let exe_out = plan.exe_out;
+    let work_dir = plan.work_dir;
+    let prepared_stdlib = plan.prepared_stdlib;
+    let wasm_unit_bindings = plan.wasm_unit_bindings;
+    let any_unit_retains_effects = plan.any_unit_retains_effects;
+    let extra_exports = collect_wasm_extra_exports(wasm_unit_bindings);
+    let needs_asyncify = requires_postlink_asyncify(args, any_unit_retains_effects);
+    let is_wasip2 = triple.abi_env() == TargetAbiEnv::WasiPreview2;
+
+    let (strip_coord, linker_out) = if is_wasip2 && needs_asyncify {
+        (
+            WasmStripCoordination::CorePreAsyncifyForComponent,
+            work_dir.join("wasip2_pre_component_core.wasm"),
+        )
+    } else {
+        let explicit_opt = !matches!(
+            args.wasm_opt_mode,
+            WasmOptMode::AutoByOptLevel | WasmOptMode::Disabled
+        );
+        let will_run_opt = !is_wasip2
+            && (needs_asyncify
+                || (args
+                    .wasm_opt_mode
+                    .resolve_binaryen_level_flag(args.opt_level)
+                    .is_some()
+                    && (tc.wasm_opt_bin.is_some() || explicit_opt)));
+        let coord = if will_run_opt || args.wasm_dwarf_mode == WasmDwarfSplitMode::SplitDebugFile {
+            WasmStripCoordination::DeferStripToPostLink
+        } else {
+            WasmStripCoordination::StripInLinker
+        };
+        (coord, exe_out.to_path_buf())
+    };
+
+    let mut effective_objs = link_objects.to_vec();
+    if !needs_asyncify
+        && let Some(noop_obj) =
+            maybe_compile_wasm_noop_asyncify_object(tc, work_dir, args, triple, ports)?
+    {
+        effective_objs.push(noop_obj);
+    }
+
+    let link_spec = build_wasm_ld_link_spec(
+        &WasmLdLinkRequest {
+            tc,
+            link_objects: &effective_objs,
+            prepared_stdlib,
+            extra_exports: &extra_exports,
+            exe_out: &linker_out,
+            args,
+            triple,
+            strip_coord,
+        },
+        ports.fs,
+    )?;
+    let link_res = ports.runner.run_command(&link_spec)?;
+    if !link_res.exit_code.is_success() {
+        return Err(OlangError::NativeLink {
+            executable: exe_out.to_path_buf(),
+            reason: format!(
+                "wasm linker exited with code {}: {}",
+                link_res.exit_code.raw_code(),
+                link_res.stderr_utf8()?
+            ),
+        });
+    }
+
+    finalize_postlink_wasm_artifacts(
+        tc,
+        (&linker_out, exe_out, work_dir),
+        args,
+        triple,
+        needs_asyncify,
+        (ports.fs, ports.runner),
+    )?;
+    let _ = emit_wasm_host_bindings(
+        wasm_unit_bindings,
+        exe_out,
+        args.wasm_bindings_mode,
+        triple,
+        ports.fs,
+    )?;
+    Ok(())
+}
+
+/// Returns `true` when an FFI return type or any parameter type uses the `olang_wasm_*` string/bytes bridge.
+///
+/// # Arguments
+/// * `return_kind` - FFI return [`olang_lower_hloml::wasm_ffi::WasmAbiValueKind`].
+/// * `params` - FFI parameter descriptors.
+///
+/// # Returns
+/// `true` when `return_kind` or any entry in `params` is `String` or `Bytes`.
+fn wasm_sig_uses_string_bridge(
+    return_kind: olang_lower_hloml::wasm_ffi::WasmAbiValueKind,
+    params: &[olang_lower_hloml::wasm_ffi::WasmParamSpec],
+) -> bool {
+    use olang_lower_hloml::wasm_ffi::WasmAbiValueKind;
+    matches!(
+        return_kind,
+        WasmAbiValueKind::String | WasmAbiValueKind::Bytes
+    ) || params
+        .iter()
+        .any(|p| matches!(p.kind, WasmAbiValueKind::String | WasmAbiValueKind::Bytes))
+}
+
+/// Collects `[@@wasm_export]` symbol names plus `olang_wasm_*` string bridge helpers when required.
+///
+/// # Arguments
+/// * `wasm_unit_bindings` - Extracted `[@@wasm_export]` / `[@@wasm_import]` descriptors across units.
+///
+/// # Returns
+/// Ordered symbol names to export via `wasm-ld --export`.
+#[must_use]
+pub fn collect_wasm_extra_exports(wasm_unit_bindings: &[WasmModuleBindingsSpec]) -> Vec<String> {
+    let mut extra_exports: Vec<String> = Vec::new();
+    let mut uses_string_bridge = false;
+    for spec in wasm_unit_bindings {
+        for exp in &spec.exports {
+            extra_exports.push(exp.export_name.clone());
+            uses_string_bridge |= wasm_sig_uses_string_bridge(exp.return_kind, &exp.params);
+        }
+        for imp in &spec.imports {
+            uses_string_bridge |= wasm_sig_uses_string_bridge(imp.return_kind, &imp.params);
+        }
+    }
+    if uses_string_bridge {
+        for sym in [
+            "olang_wasm_alloc",
+            "olang_wasm_free",
+            "olang_wasm_alloc_ocaml_string",
+            "olang_wasm_ocaml_string_ptr",
+            "olang_wasm_ocaml_string_len",
+        ] {
+            extra_exports.push(String::from(sym));
+        }
+    }
+    extra_exports
+}
+
+/// Emits weak no-op `wasm_asyncify_leaf` definitions into `work_dir` when `--asyncify` is not required.
+///
+/// # Arguments
+/// * `tc` - [`DriverToolchainPaths`] referencing `libolang_rt.a`.
+/// * `work_dir` - Ephemeral build directory.
+/// * `args` - Driver CLI configuration.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - [`DriverPorts`].
+///
+/// # Returns
+/// `Ok(Some(obj_path))` when `libolang_rt.a` contains `wasm_asyncify_leaf` symbols, or `Ok(None)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on I/O or LLVM codegen failure.
+fn maybe_compile_wasm_noop_asyncify_object(
+    tc: &DriverToolchainPaths,
+    work_dir: &Path,
+    args: &OlangDriverArgs,
+    triple: &TargetTriple,
+    ports: &DriverPorts<'_>,
+) -> OlangResult<Option<PathBuf>> {
+    if !ports.fs.exists(&tc.libolang_rt_path) {
+        return Ok(None);
+    }
+    let rt_bytes = ports.fs.read_bytes(&tc.libolang_rt_path)?;
+    let Some(stub_mlir) = synthesize_wasm_noop_asyncify_stubs_mlir(&rt_bytes) else {
+        return Ok(None);
+    };
+    let obj_out = work_dir.join("olang_asyncify_noop.o");
+    let meta = SourceUnitMetadata::new(
+        NonEmptyText::new("olang_asyncify_noop")?,
+        NonEmptyText::new("olang_asyncify_noop.ml")?,
+        work_dir,
+        LineNumber::ONE,
+    );
+    let opt = match args.lto_mode {
+        LtoMode::Disabled => OptimizationLevel::O0,
+        LtoMode::ThinLto | LtoMode::FullLto => args.opt_level,
+    };
+    let req = CodegenRequest::new(triple.clone(), opt, CodegenArtifactKind::NativeObject, meta)
+        .with_lto_mode(args.lto_mode);
+    let compiled =
+        compile_llvm_dialect_module(ports.llvm_target, &VerifiedMlirText::new(stub_mlir), &req)?;
+    ports.fs.write_bytes(&obj_out, compiled.as_bytes())?;
+    Ok(Some(obj_out))
 }

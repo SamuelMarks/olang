@@ -12,8 +12,8 @@ use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
 
 use crate::arch::ArchCatchOutcome;
 use crate::compare::{FloatNanPolicy, StructuralOrdering, compare_values};
-use crate::domain::{CamlDomainState, CamlRootsBlock};
-use crate::frametable::{StackMapArch, StackMapSectionParser};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock};
+use crate::frametable::{ShadowStackRootMode, StackMapArch, StackMapSectionParser};
 use crate::gc_minor::FrametableDescriptor;
 use crate::marshal::{alloc_boxed_int32, alloc_boxed_int64, alloc_boxed_nativeint};
 use crate::value::{EXN_PACKET_TAG_BYTE, FORWARD_TAG_BYTE, RuntimeValue};
@@ -40,7 +40,7 @@ impl HostOsType {
     /// Returns the [`HostOsType`] of the compiled runtime binary.
     ///
     /// # Returns
-    /// [`Self::Win32`] on `#[cfg(windows)]` targets, or [`Self::Unix`] on POSIX targets.
+    /// [`Self::Win32`] on `#[cfg(windows)]` targets, or [`Self::Unix`] on POSIX and WebAssembly/WASI targets.
     #[must_use]
     pub const fn current_host() -> Self {
         #[cfg(windows)]
@@ -341,6 +341,42 @@ pub unsafe extern "C" fn olang_rt_init_argv(arg_count: i32, arg_ptrs: *const *co
     });
 }
 
+/// Replaces `Sys.argv` in the global runtime with `args` (defaulting to `["olang"]` when empty).
+///
+/// # Arguments
+/// * `args` - Collected command-line argument strings.
+pub fn populate_argv_from_vec(mut args: Vec<String>) {
+    if args.is_empty() {
+        args.push(String::from("olang"));
+    }
+    with_global_inner(|inner| {
+        inner.argv_strings = args;
+    });
+}
+
+/// Populates `Sys.argv` from WASI / host environment arguments when `_start` runs without `crt1-command.o`.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_wasi_populate_argv() {
+    let collected: Vec<String> = std::env::args_os()
+        .map(|os| os.to_string_lossy().into_owned())
+        .collect();
+    populate_argv_from_vec(collected);
+}
+
+/// Enables [`ShadowStackRootMode::ExactShadowStackActive`] on the process-wide [`crate::gc_minor::FrametableRegistry`].
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_exact_shadow_stack_gc() {
+    super::with_frametables_write(|ft| ft.enable_exact_shadow_stack_mode());
+}
+
+/// Updates the process-wide [`ShadowStackRootMode`] on [`crate::gc_minor::FrametableRegistry`].
+///
+/// # Arguments
+/// * `mode` - Desired [`ShadowStackRootMode`].
+pub fn olang_rt_set_shadow_stack_root_mode(mode: ShadowStackRootMode) {
+    super::with_frametables_write(|ft| ft.set_shadow_stack_root_mode(mode));
+}
+
 /// Registers a dense `@olang_frametable_<unit>` word array (`[count, loc, slots, bitmap, ...]`).
 ///
 /// # Arguments
@@ -526,8 +562,13 @@ pub unsafe fn register_pe_image_stackmaps_from_base(base_ptr: *const u8) {
     }
 }
 
+/// No-op executable `StackMap` registration on `WebAssembly` (uses `WasmLinearShadowStack`).
+#[cfg(target_family = "wasm")]
+const fn register_linked_executable_stackmaps() {}
+
 /// Registers all linker-concatenated `.llvm_stackmaps` / `__llvm_stackmaps` tables present in the
-/// running executable image.
+/// running native executable image.
+#[cfg(not(target_family = "wasm"))]
 fn register_linked_executable_stackmaps() {
     #[cfg(target_vendor = "apple")]
     {
@@ -607,15 +648,15 @@ pub unsafe extern "C" fn olang_rt_try_region(body: i64, handler: i64) -> i64 {
         ntables: 1,
         nitems: 1,
         tables: [
-            &raw mut handler_slot,
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
-            core::ptr::null_mut(),
+            AbiPtr64::from_mut_ptr(&raw mut handler_slot),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
         ],
     };
     // SAFETY: Linking `handler_slot` into `local_roots` across `body ()` execution.
-    unsafe { (*ds).local_roots = &raw mut root_frame };
+    unsafe { (*ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut root_frame) };
     let outcome = catch_caml_exception(|| {
         // SAFETY: `body` is a live unary closure receiving `()`.
         let out = unsafe { olang_rt_apply1(ds, body, unit_bits) };
@@ -717,6 +758,126 @@ pub fn format_uncaught_exception(bucket: RuntimeValue) -> String {
     String::from("Fatal error: exception Out_of_memory\n")
 }
 
+/// Executes one root-domain quantum (`@olang_program_entry` + `Stdlib.do_at_exit`) under an exception trap.
+///
+/// # Arguments
+/// * `entry` - Validated `@olang_program_entry` function pointer.
+/// * `ds` - Main domain `*mut CamlDomainState`.
+///
+/// # Returns
+/// [`ArchCatchOutcome`] of the root domain execution.
+///
+/// # Safety
+/// Caller must pass a valid compiled `@olang_program_entry` pointer and main-domain `ds`.
+#[inline(never)]
+unsafe fn run_root_main_quantum(
+    entry: unsafe extern "C" fn(*mut CamlDomainState) -> i64,
+    ds: *mut CamlDomainState,
+) -> ArchCatchOutcome {
+    catch_caml_exception(|| {
+        // SAFETY: Invoking compiled `@olang_program_entry` with valid main-domain pointer `ds`.
+        let res = unsafe { entry(ds) };
+        let at_exit_opt = super::global_runtime()
+            .named_values
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get("__olang_do_at_exit")
+            .map(|b| from_c_val(**b));
+        if let Some(at_exit_fn) = at_exit_opt {
+            let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
+            // SAFETY: `at_exit_fn` is a promoted `unit -> unit` closure registered by `Stdlib`.
+            let _ = unsafe { olang_rt_apply1(ds, at_exit_fn.raw().cast_signed(), unit_bits) };
+        }
+        RuntimeValue::from_raw(res.cast_unsigned())
+    })
+}
+
+/// Fetches the active domain's `HostFiberArchPort` pointer and root [`crate::ports::StackContextId`].
+///
+/// Marked `#[inline(never)]` so `drive_wasm_main_with_asyncify` contains zero closure calls.
+///
+/// # Returns
+/// Pair `(arch_ptr, root_ctx)` for the current domain.
+#[cfg(target_family = "wasm")]
+#[inline(never)]
+pub(super) fn wasm_current_arch_and_root_ctx() -> (
+    *const crate::arch::HostFiberArchPort,
+    crate::ports::StackContextId,
+) {
+    super::with_thread_domain(|tctx| tctx.hw_fibers.wasm_arch_and_root_ctx())
+}
+
+/// Drives `@olang_program_entry` across `Binaryen` `Asyncify` fiber switches on `WebAssembly`.
+///
+/// Marked `#[inline(never)]` so LLVM never merges `asyncify_stop_unwind` / `asyncify_start_rewind`
+/// into `olang_rt_run_main` (which contains `call_indirect` formatting/flushing paths).
+///
+/// # Arguments
+/// * `entry` - Validated `@olang_program_entry` function pointer.
+/// * `ds` - Main domain `*mut CamlDomainState`.
+///
+/// # Returns
+/// Final [`ArchCatchOutcome`] once the root fiber and all resumed child fibers settle.
+///
+/// # Safety
+/// Caller must pass a valid compiled `@olang_program_entry` pointer and main-domain `ds`.
+#[cfg(target_family = "wasm")]
+#[inline(never)]
+unsafe fn drive_wasm_main_with_asyncify(
+    entry: unsafe extern "C" fn(*mut CamlDomainState) -> i64,
+    ds: *mut CamlDomainState,
+) -> ArchCatchOutcome {
+    use crate::arch::wasm_fiber::WasmDirectTrampolineStep;
+    let initial_sp = crate::arch::wasm_get_shadow_sp();
+    let (arch_ptr, mut active_ctx) = wasm_current_arch_and_root_ctx();
+    // SAFETY: Running initial root domain quantum on main domain `ds`.
+    let mut outcome = unsafe { run_root_main_quantum(entry, ds) };
+    loop {
+        // SAFETY: `arch_ptr` borrows the main domain's `HostFiberArchPort` for the lifetime of main.
+        if !unsafe { (*arch_ptr).wasm_has_vtable() } {
+            break;
+        }
+        // SAFETY: Direct top-level call to `asyncify_get_state`/`asyncify_stop_unwind` so Binaryen
+        // `--asyncify` unconditionally treats this function as the root coroutine driver.
+        let unwound_sp = if unsafe { crate::arch::wasm_fiber::asyncify_get_state() } == 1 {
+            unsafe { crate::arch::wasm_fiber::asyncify_stop_unwind() };
+            Some(crate::arch::wasm_get_shadow_sp())
+        } else {
+            None
+        };
+        // SAFETY: Updating `active_ctx` and reading target stack/header on `arch_ptr`.
+        let Some((target_sp, rewind_hdr, step)) =
+            (unsafe { (*arch_ptr).wasm_prepare_next_step(&mut active_ctx, unwound_sp) })
+        else {
+            break;
+        };
+        // SAFETY: Switching linear shadow stack to `target`'s saved `__stack_pointer` before rewind/start.
+        unsafe { crate::arch::wasm_set_shadow_sp(target_sp) };
+        if let Some(hdr_addr) = rewind_hdr {
+            let hdr_ptr = core::ptr::with_exposed_provenance_mut(hdr_addr);
+            // SAFETY: Direct top-level call to `asyncify_start_rewind` right before re-entering target.
+            unsafe { crate::arch::wasm_fiber::asyncify_start_rewind(hdr_ptr) };
+        }
+        match step {
+            WasmDirectTrampolineStep::Idle => break,
+            WasmDirectTrampolineStep::DriveRoot => {
+                // SAFETY: Rewinding suspended root domain context back to its active yield site.
+                outcome = unsafe { run_root_main_quantum(entry, ds) };
+            }
+            WasmDirectTrampolineStep::DriveChild { fid_usize } => {
+                unsafe extern "C" {
+                    fn __olang_wasm_drive_child_fiber(fid_usize: usize);
+                }
+                // SAFETY: Direct call into `olang_startup.o`'s `@__olang_wasm_drive_child_fiber` bridge.
+                unsafe { __olang_wasm_drive_child_fiber(fid_usize) };
+            }
+        }
+    }
+    // SAFETY: Restoring main domain's initial linear shadow-stack pointer before process exit.
+    unsafe { crate::arch::wasm_set_shadow_sp(initial_sp) };
+    outcome
+}
+
 /// Runs the synthesized `@olang_program_entry` function on the main domain, catching uncaught OCaml
 /// exceptions (`stderr` + exit code `2`) and returning `0` on normal completion.
 ///
@@ -739,21 +900,20 @@ pub unsafe extern "C" fn olang_rt_run_main(
     let main_top = (&raw const main_anchor).addr();
     super::with_thread_domain(|tctx| tctx.hw_fibers.update_root_stack_top(main_top));
     let ds = ensure_thread_domain_ptr();
-    let outcome = catch_caml_exception(|| {
-        // SAFETY: Invoking compiled `@olang_program_entry` with valid main-domain pointer `ds`.
-        let res = unsafe { entry(ds) };
-        if let Some(at_exit_fn) = super::lookup_named_slot_val("__olang_do_at_exit") {
-            let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
-            // SAFETY: `at_exit_fn` is a promoted `unit -> unit` closure registered by `Stdlib`.
-            let _ = unsafe { olang_rt_apply1(ds, at_exit_fn.raw().cast_signed(), unit_bits) };
-        }
-        RuntimeValue::from_raw(res.cast_unsigned())
-    });
+    #[cfg(target_family = "wasm")]
+    // SAFETY: Driving `entry(ds)` under the WebAssembly Asyncify fiber trampoline loop.
+    let outcome = unsafe { drive_wasm_main_with_asyncify(entry, ds) };
+    #[cfg(not(target_family = "wasm"))]
+    // SAFETY: Executing `entry(ds)` on the native main-domain stack.
+    let outcome = unsafe { run_root_main_quantum(entry, ds) };
     match outcome {
         ArchCatchOutcome::Returned(_) => {
             for ch_id in open_output_channel_ids() {
                 let _ = flush_channel_by_id(ch_id);
             }
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            #[cfg(unix)]
             // SAFETY: `fflush(NULL)` flushes any open C stdio streams without initializing Rust `LineWriter`s.
             unsafe {
                 let _ = libc::fflush(core::ptr::null_mut());
@@ -768,8 +928,12 @@ pub unsafe extern "C" fn olang_rt_run_main(
                 return exit_code;
             }
             let msg = format_uncaught_exception(bucket);
-            let _ = std::io::stderr().write_all(msg.as_bytes());
-            let _ = std::io::stderr().flush();
+            if let Some(host_io) = crate::ports::active_wasm_host_io_port() {
+                let _ = host_io.write_stream(2, msg.as_bytes());
+            } else {
+                let _ = std::io::stderr().write_all(msg.as_bytes());
+                let _ = std::io::stderr().flush();
+            }
             2
         }
     }
@@ -982,7 +1146,10 @@ fn flush_channel_by_id(ch_id: i64) -> OlangResult<()> {
     };
     let pending = res?;
     if let Some((fd, data)) = pending {
-        if fd == 2 {
+        if let Some(host_io) = crate::ports::active_wasm_host_io_port() {
+            let host_fd = if fd == 2 { 2 } else { 1 };
+            host_io.write_stream(host_fd, &data)?;
+        } else if fd == 2 {
             let _ = std::io::stderr()
                 .write_all(&data)
                 .and_then(|()| std::io::stderr().flush());
@@ -1147,7 +1314,7 @@ fn dispatch_percent_mem_and_numeric(prim: &str, params: &[i64]) -> Option<i64> {
             };
             let ptr = or_raise_invalid_arg(arg_rv(params, 0).as_block_ptr());
             // SAFETY: Generational write barrier on mutable field `idx`.
-            unsafe { super::caml_modify(ptr.add(idx).cast::<isize>(), to_c_val(val)) };
+            unsafe { super::caml_modify(ptr.add(idx).cast::<super::CamlValue>(), to_c_val(val)) };
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "%makemutable" => {
@@ -2365,4 +2532,224 @@ pub unsafe extern "C" fn olang_rt_make_vect(
 pub unsafe extern "C" fn olang_rt_hashtbl_ctl(ds: *mut CamlDomainState, cmd_bits: i64) -> i64 {
     let _ = ds;
     exec_hashtbl_ctl(cmd_bits >> 1)
+}
+
+/// Host-side bidirectional aperture table mapping 64-bit native heap addresses to 32-bit Wasm handles.
+#[cfg(not(target_pointer_width = "32"))]
+#[derive(Debug, Default)]
+struct Wasm32PtrAperture {
+    /// Next non-zero handle counter (`>= 0x0010_0000`).
+    next_handle: u32,
+    /// Forward map from synthetic 32-bit handle to native heap address.
+    handle_to_addr: std::collections::BTreeMap<u32, usize>,
+    /// Reverse map from native heap address to synthetic 32-bit handle.
+    addr_to_handle: std::collections::BTreeMap<usize, u32>,
+}
+
+/// Returns the process-wide 64-bit-host [`Wasm32PtrAperture`] table.
+///
+/// # Returns
+/// Static mutex-guarded [`Wasm32PtrAperture`].
+#[cfg(not(target_pointer_width = "32"))]
+fn wasm32_ptr_aperture() -> &'static Mutex<Wasm32PtrAperture> {
+    static APERTURE: OnceLock<Mutex<Wasm32PtrAperture>> = OnceLock::new();
+    APERTURE.get_or_init(|| {
+        Mutex::new(Wasm32PtrAperture {
+            next_handle: 0x0010_0000,
+            handle_to_addr: std::collections::BTreeMap::new(),
+            addr_to_handle: std::collections::BTreeMap::new(),
+        })
+    })
+}
+
+/// Encodes a byte pointer into a 32-bit Wasm linear-memory offset (`u32`) or host aperture handle.
+///
+/// # Arguments
+/// * `ptr` - Raw byte pointer (`NULL` maps to `0`).
+///
+/// # Returns
+/// 32-bit linear-memory offset on 32-bit Wasm targets, or synthetic non-zero `u32` handle on 64-bit hosts.
+#[must_use]
+pub fn encode_wasm32_ptr_for_host(ptr: *const u8) -> u32 {
+    if ptr.is_null() {
+        return 0;
+    }
+    let addr = ptr.expose_provenance();
+    #[cfg(target_pointer_width = "32")]
+    {
+        u32::try_from(addr).unwrap_or(0)
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        let mut guard = wasm32_ptr_aperture()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(&existing) = guard.addr_to_handle.get(&addr) {
+            return existing;
+        }
+        let handle = guard.next_handle;
+        guard.next_handle = guard.next_handle.saturating_add(1);
+        guard.handle_to_addr.insert(handle, addr);
+        guard.addr_to_handle.insert(addr, handle);
+        handle
+    }
+}
+
+/// Decodes a 32-bit Wasm linear-memory offset (`u32`) or host aperture handle back into `*mut u8`.
+///
+/// # Arguments
+/// * `ptr` - 32-bit linear-memory offset or host aperture handle (`0` returns `NULL`).
+///
+/// # Returns
+/// Decoded `*mut u8`, or `NULL` when `ptr == 0` or unregistered on 64-bit hosts.
+#[must_use]
+pub fn decode_wasm32_ptr_for_host(ptr: u32) -> *mut u8 {
+    if ptr == 0 {
+        return core::ptr::null_mut();
+    }
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::try_from(ptr).map_or(
+            core::ptr::null_mut(),
+            core::ptr::with_exposed_provenance_mut,
+        )
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        let guard = wasm32_ptr_aperture()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.handle_to_addr.get(&ptr).copied().map_or(
+            core::ptr::null_mut(),
+            core::ptr::with_exposed_provenance_mut,
+        )
+    }
+}
+
+/// Removes and decodes a 32-bit Wasm linear-memory pointer (`u32`) for [`olang_wasm_free`].
+///
+/// # Arguments
+/// * `ptr` - Non-zero 32-bit linear-memory offset or host aperture handle.
+///
+/// # Returns
+/// Decoded `*mut u8`, or `NULL` if unregistered on 64-bit hosts.
+fn take_wasm32_ptr_for_free(ptr: u32) -> *mut u8 {
+    #[cfg(target_pointer_width = "32")]
+    {
+        usize::try_from(ptr).map_or(
+            core::ptr::null_mut(),
+            core::ptr::with_exposed_provenance_mut,
+        )
+    }
+    #[cfg(not(target_pointer_width = "32"))]
+    {
+        let mut guard = wasm32_ptr_aperture()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(addr) = guard.handle_to_addr.remove(&ptr) else {
+            return core::ptr::null_mut();
+        };
+        guard.addr_to_handle.remove(&addr);
+        drop(guard);
+        core::ptr::with_exposed_provenance_mut(addr)
+    }
+}
+
+/// Allocates a zeroed 16-byte-aligned linear-memory buffer of `byte_len` bytes for JS/Host callers.
+///
+/// # Arguments
+/// * `byte_len` - Number of bytes to allocate (`0` returns `0`).
+///
+/// # Returns
+/// 32-bit Wasm linear-memory byte offset (`0` when `byte_len == 0` or out of memory).
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_wasm_alloc(byte_len: u32) -> u32 {
+    if byte_len == 0 {
+        return 0;
+    }
+    let len = usize::try_from(byte_len).unwrap_or(0);
+    super::bigarray::alloc_bigarray_buffer(len).map_or(0, |(p, _)| {
+        encode_wasm32_ptr_for_host(p.cast::<u8>().cast_const())
+    })
+}
+
+/// Releases a linear-memory buffer previously allocated by [`olang_wasm_alloc`].
+///
+/// # Arguments
+/// * `ptr` - Linear-memory byte offset returned by [`olang_wasm_alloc`] (`0` is ignored).
+/// * `byte_len` - Exact `byte_len` passed to [`olang_wasm_alloc`] (`0` is ignored).
+///
+/// # Safety
+/// Caller must pass `(ptr, byte_len)` obtained from [`olang_wasm_alloc`] and not free it twice.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_wasm_free(ptr: u32, byte_len: u32) {
+    if ptr == 0 || byte_len == 0 {
+        return;
+    }
+    let raw = take_wasm32_ptr_for_free(ptr);
+    if !raw.is_null() {
+        let len = usize::try_from(byte_len).unwrap_or(0);
+        // SAFETY: Caller guarantees `(raw, len)` matches a live `olang_wasm_alloc` buffer.
+        unsafe { super::bigarray::free_bigarray_buffer(raw.cast::<core::ffi::c_void>(), len) };
+    }
+}
+
+/// Allocates a managed OCaml `String_tag` block copied from `[ptr .. ptr + byte_len)` in Wasm linear memory.
+///
+/// # Arguments
+/// * `ptr` - 32-bit linear-memory source byte offset (ignored when `byte_len == 0`).
+/// * `byte_len` - Number of UTF-8 / raw bytes to copy into the new OCaml string.
+///
+/// # Returns
+/// 64-bit OCaml `value` (`i64`) pointing to the newly allocated `String_tag` block.
+///
+/// # Safety
+/// When `byte_len > 0` and `ptr` resolves to a non-null address, `[ptr .. ptr + byte_len)` must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_wasm_alloc_ocaml_string(ptr: u32, byte_len: u32) -> i64 {
+    if byte_len == 0 {
+        return alloc_young_str_bits(&[]);
+    }
+    let src = decode_wasm32_ptr_for_host(ptr);
+    if src.is_null() {
+        return alloc_young_str_bits(&[]);
+    }
+    let len = usize::try_from(byte_len).unwrap_or(0);
+    // SAFETY: Caller guarantees `[src .. src + len)` is readable in Wasm linear memory.
+    let bytes = unsafe { core::slice::from_raw_parts(src.cast_const(), len) };
+    alloc_young_str_bits(bytes)
+}
+
+/// Returns the 32-bit Wasm linear-memory byte offset of an OCaml `String_tag` / `Bytes` payload.
+///
+/// # Arguments
+/// * `val` - 64-bit OCaml `value` (`i64`) referencing a live `String_tag` block.
+///
+/// # Returns
+/// 32-bit linear-memory byte pointer to byte `0` of `val`, or `0` if `val` is not a `String_tag` block.
+///
+/// # Safety
+/// If `val` is a block pointer (`val & 1 == 0`), it must reference a live OCaml heap block.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_wasm_ocaml_string_ptr(val: i64) -> u32 {
+    let rv = RuntimeValue::from_raw(val.cast_unsigned());
+    // SAFETY: `string_bytes()` checks immediate tag, alignment, non-nullness, and `BlockTag::String`.
+    unsafe { rv.string_bytes() }.map_or(0, |bytes| encode_wasm32_ptr_for_host(bytes.as_ptr()))
+}
+
+/// Returns the exact logical byte length (`caml_string_length`) of an OCaml `String_tag` / `Bytes` value.
+///
+/// # Arguments
+/// * `val` - 64-bit OCaml `value` (`i64`) referencing a live `String_tag` block.
+///
+/// # Returns
+/// Exact byte length of `val` as `u32`, or `0` if `val` is not a `String_tag` block.
+///
+/// # Safety
+/// If `val` is a block pointer (`val & 1 == 0`), it must reference a live OCaml heap block.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_wasm_ocaml_string_len(val: i64) -> u32 {
+    let rv = RuntimeValue::from_raw(val.cast_unsigned());
+    // SAFETY: `string_bytes()` checks immediate tag, alignment, non-nullness, and `BlockTag::String`.
+    unsafe { rv.string_bytes() }.map_or(0, |bytes| u32::try_from(bytes.len()).unwrap_or(u32::MAX))
 }

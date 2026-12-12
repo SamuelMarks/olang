@@ -491,3 +491,91 @@ fn fc1_binary_cli_exit_codes_covered() -> OlangResult<()> {
     )?;
     Ok(())
 }
+
+/// Covers `--target` and `--gc-mode` CLI flags and [`Fc1Command::EmitLlvmDialectWithGc`] execution.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn fc1_target_and_gc_mode_flags_covered() -> OlangResult<()> {
+    let mem = InMemoryFs::new();
+    mem.write_bytes(
+        Path::new("wasm_demo.ml"),
+        b"let add (x : int) (y : int) : int = x + y [@@wasm_export \"add\"]\n",
+    )?;
+    mem.write_bytes(Path::new("wasm_warn.ml"), b"let f = function true -> 1\n")?;
+
+    let cmd_target_space = Fc1Command::parse(&[
+        String::from("--target"),
+        String::from("wasm32-wasip1"),
+        String::from("-emit-llvm-dialect"),
+        String::from("-I"),
+        String::from("inc_w"),
+        String::from("wasm_demo.ml"),
+    ])?;
+    let cmd_target_eq = Fc1Command::parse(&[
+        String::from("--target=wasm32-unknown-unknown"),
+        String::from("-emit-llvm-dialect"),
+        String::from("wasm_warn.ml"),
+    ])?;
+    let cmd_target_oml = Fc1Command::parse(&[
+        String::from("--target=wasm32-wasip1"),
+        String::from("-emit-oml"),
+        String::from("wasm_demo.ml"),
+    ])?;
+    let cmd_gc_wasm = Fc1Command::parse(&[
+        String::from("--gc-mode=wasm-shadow-stack"),
+        String::from("wasm_demo.ml"),
+    ])?;
+    let cmd_gc_shadow = Fc1Command::parse(&[
+        String::from("--gc-mode"),
+        String::from("shadow-stack"),
+        String::from("wasm_demo.ml"),
+    ])?;
+    let cmd_gc_sp = Fc1Command::parse(&[
+        String::from("--target=wasm32-wasip1"),
+        String::from("--gc-mode=statepoints"),
+        String::from("wasm_demo.ml"),
+    ])?;
+
+    let wasm_ir = execute_fc1(&cmd_target_space, &mem)?;
+    let warn_exec = execute_fc1_full(&cmd_target_eq, &mem)?;
+    let shadow_ir = execute_fc1(&cmd_gc_shadow, &mem)?;
+    let sp_ir = execute_fc1(&cmd_gc_sp, &mem)?;
+    check(
+        wasm_ir.contains("wasm-export-name")
+            && !wasm_ir.contains("@olang_frametable_")
+            && warn_exec.stderr.contains("not exhaustive")
+            && execute_fc1(&cmd_target_oml, &mem)?.contains("oml.c_call_noalloc")
+            && execute_fc1(&cmd_gc_wasm, &mem)?.contains("wasm-export-name")
+            && shadow_ir.contains("@olang_frametable_")
+            && sp_ir.contains("statepoint-example"),
+        "target and gc-mode lowering modes verified",
+    )?;
+
+    let mut fail_be = FailingMlirBackend;
+    check(
+        execute_fc1_with_backend(&cmd_gc_wasm, &mem, &mut fail_be).is_err(),
+        "EmitLlvmDialectWithGc propagates backend failure",
+    )?;
+    let missing_cmd = Fc1Command::parse(&[
+        String::from("--gc-mode=wasm-shadow-stack"),
+        String::from("missing_wasm.ml"),
+    ])?;
+    check(
+        execute_fc1(&missing_cmd, &mem).is_err(),
+        "EmitLlvmDialectWithGc propagates missing input file error",
+    )?;
+    for bad in [
+        vec![String::from("--target")],
+        vec![String::from("--gc-mode")],
+        vec![String::from("--target=invalid"), String::from("a.ml")],
+        vec![String::from("--gc-mode=invalid"), String::from("a.ml")],
+    ] {
+        check(
+            Fc1Command::parse(&bad).is_err(),
+            "bad target/gc-mode rejected",
+        )?;
+    }
+    Ok(())
+}

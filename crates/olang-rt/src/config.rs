@@ -10,6 +10,9 @@ use olang_error::{OlangError, OlangResult};
 /// Default per-domain minor heap size in 64-bit words (`262,144` words = `2 MiB`).
 pub const DEFAULT_MINOR_HEAP_WORDS: usize = 262_144;
 
+/// Compact default WebAssembly per-domain minor heap size in 64-bit words (`65,536` words = `512 KiB`).
+pub const DEFAULT_WASM_MINOR_HEAP_WORDS: usize = 65_536;
+
 /// Minimum supported per-domain minor heap size in 64-bit words (`4,096` words = `32 KiB`).
 pub const MIN_MINOR_HEAP_WORDS: usize = 4_096;
 
@@ -35,6 +38,9 @@ pub struct MinorHeapWords(usize);
 impl MinorHeapWords {
     /// Default `2 MiB` (`262,144`-word) minor nursery capacity matching `ocamlopt 5.5.2`.
     pub const DEFAULT: Self = Self(DEFAULT_MINOR_HEAP_WORDS);
+
+    /// Compact `512 KiB` (`65,536`-word) default minor nursery capacity for WebAssembly linear memory.
+    pub const DEFAULT_WASM: Self = Self(DEFAULT_WASM_MINOR_HEAP_WORDS);
 
     /// Validates that `words` lies within `[MIN_MINOR_HEAP_WORDS, MAX_MINOR_HEAP_WORDS]`.
     ///
@@ -179,7 +185,31 @@ impl OcamlRunparamConfig {
         backtrace: BacktraceRecordingMode::Disabled,
     };
 
-    /// Parses an `OCAMLRUNPARAM` comma-separated specification string, ignoring unknown keys.
+    /// Compact WebAssembly runtime configuration (`512 KiB` nursery, `i=15`, `o=120`, `b=0`).
+    pub const DEFAULT_WASM: Self = Self {
+        minor_heap: MinorHeapWords::DEFAULT_WASM,
+        major_slice: MajorSliceIncrement::DEFAULT,
+        space_overhead: SpaceOverheadPct::DEFAULT,
+        backtrace: BacktraceRecordingMode::Disabled,
+    };
+
+    /// Returns the compile-target baseline [`OcamlRunparamConfig`] (`DEFAULT_WASM` on Wasm, `DEFAULT` on native).
+    ///
+    /// # Returns
+    /// Baseline [`OcamlRunparamConfig`] for the target architecture.
+    #[must_use]
+    pub const fn platform_default() -> Self {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::DEFAULT_WASM
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::DEFAULT
+        }
+    }
+
+    /// Parses an `OCAMLRUNPARAM` comma-separated specification string starting from [`Self::DEFAULT`].
     ///
     /// Supports OCaml 5 unit suffixes `k` (`* 1024`), `M` (`* 1_048_576`), and `G` (`* 1_073_741_824`)
     /// on numeric values for `s=`, `i=`, and `o=`, as well as bare `b` or `b=<0|1>`.
@@ -191,11 +221,23 @@ impl OcamlRunparamConfig {
     /// Parsed [`OcamlRunparamConfig`] falling back to [`Self::DEFAULT`] fields on malformed items.
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        let mut cfg = Self::DEFAULT;
+        Self::parse_with_default(raw, Self::DEFAULT)
+    }
+
+    /// Parses an `OCAMLRUNPARAM` comma-separated specification string overriding `base` fields.
+    ///
+    /// # Arguments
+    /// * `raw` - Raw `OCAMLRUNPARAM` / `CAMLRUNPARAM` string.
+    /// * `base` - Baseline [`OcamlRunparamConfig`] preserved for unspecified or malformed keys.
+    ///
+    /// # Returns
+    /// Parsed [`OcamlRunparamConfig`].
+    #[must_use]
+    pub fn parse_with_default(raw: &str, mut base: Self) -> Self {
         for token in raw.split(',') {
             let entry = token.trim();
             if entry == "b" {
-                cfg.backtrace = BacktraceRecordingMode::Enabled;
+                base.backtrace = BacktraceRecordingMode::Enabled;
                 continue;
             }
             let Some((key, val_raw)) = entry.split_once('=') else {
@@ -206,22 +248,22 @@ impl OcamlRunparamConfig {
             match key_trimmed {
                 "s" => {
                     if let Some(words) = parse_scaled_usize(val_trimmed) {
-                        cfg.minor_heap = MinorHeapWords::clamped(words);
+                        base.minor_heap = MinorHeapWords::clamped(words);
                     }
                 }
                 "i" => {
                     if let Some(inc) = parse_scaled_usize(val_trimmed) {
-                        cfg.major_slice = MajorSliceIncrement::new(inc);
+                        base.major_slice = MajorSliceIncrement::new(inc);
                     }
                 }
                 "o" => {
                     if let Some(pct_usize) = parse_scaled_usize(val_trimmed) {
                         let pct = u32::try_from(pct_usize).unwrap_or(u32::MAX);
-                        cfg.space_overhead = SpaceOverheadPct::clamped(pct);
+                        base.space_overhead = SpaceOverheadPct::clamped(pct);
                     }
                 }
                 "b" => {
-                    cfg.backtrace = if val_trimmed == "0" {
+                    base.backtrace = if val_trimmed == "0" {
                         BacktraceRecordingMode::Disabled
                     } else {
                         BacktraceRecordingMode::Enabled
@@ -230,7 +272,7 @@ impl OcamlRunparamConfig {
                 _ => {}
             }
         }
-        cfg
+        base
     }
 
     /// Resolves configuration from optional `OCAMLRUNPARAM` (preferred) and `CAMLRUNPARAM` strings.
@@ -243,20 +285,42 @@ impl OcamlRunparamConfig {
     /// Parsed [`OcamlRunparamConfig`] or [`Self::DEFAULT`] when neither variable is set.
     #[must_use]
     pub fn from_env_pair(ocamlrunparam: Option<&str>, camlrunparam: Option<&str>) -> Self {
+        Self::from_env_pair_with_default(ocamlrunparam, camlrunparam, Self::DEFAULT)
+    }
+
+    /// Resolves configuration from optional `OCAMLRUNPARAM` and `CAMLRUNPARAM` strings over `base`.
+    ///
+    /// # Arguments
+    /// * `ocamlrunparam` - Optional value of `OCAMLRUNPARAM`.
+    /// * `camlrunparam` - Optional value of legacy `CAMLRUNPARAM`.
+    /// * `base` - Baseline [`OcamlRunparamConfig`] used when unset or partially specified.
+    ///
+    /// # Returns
+    /// Resolved [`OcamlRunparamConfig`].
+    #[must_use]
+    pub fn from_env_pair_with_default(
+        ocamlrunparam: Option<&str>,
+        camlrunparam: Option<&str>,
+        base: Self,
+    ) -> Self {
         ocamlrunparam
             .or(camlrunparam)
-            .map_or(Self::DEFAULT, Self::parse)
+            .map_or(base, |raw| Self::parse_with_default(raw, base))
     }
 
     /// Reads `OCAMLRUNPARAM` / `CAMLRUNPARAM` from the current process environment.
     ///
     /// # Returns
-    /// Active [`OcamlRunparamConfig`].
+    /// Active [`OcamlRunparamConfig`] seeded from [`Self::platform_default`].
     #[must_use]
     pub fn from_process_env() -> Self {
         let primary = std::env::var("OCAMLRUNPARAM").ok();
         let legacy = std::env::var("CAMLRUNPARAM").ok();
-        Self::from_env_pair(primary.as_deref(), legacy.as_deref())
+        Self::from_env_pair_with_default(
+            primary.as_deref(),
+            legacy.as_deref(),
+            Self::platform_default(),
+        )
     }
 }
 

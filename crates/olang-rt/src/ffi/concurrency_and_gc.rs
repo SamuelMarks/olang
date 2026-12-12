@@ -12,23 +12,32 @@ use olang_error::OlangResult;
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::ArchCatchOutcome;
-use crate::domain::{CamlRootsBlock, DomainId, DomainOutcome};
+use crate::domain::{AbiPtr64, CamlRootsBlock, DomainOutcome};
 use crate::frametable::StackMapArch;
 use crate::gc_major::{
     EphemeronId, FinalizerCallbackId, LazyEvalOutcome, LazyForceMode, MajorHeap, MajorSliceMode,
     RunnableFinalizer, WeakArrayId,
 };
 use crate::gc_minor::{
-    FrametableRegistry, GlobalRootSet, MinorPromotionSink, MinorRootBundle,
-    collect_minor_with_stackmaps, collect_minor_with_stackmaps_and_sink, is_young_block,
+    FrametableRegistry, MinorPromotionSink, MinorRootBundle, collect_minor_with_sink,
+    is_young_block,
+};
+#[cfg(not(target_family = "wasm"))]
+use crate::gc_minor::{
+    GlobalRootSet, collect_minor_with_stackmaps, collect_minor_with_stackmaps_and_sink,
 };
 use crate::gc_slab::DomainMajorSlabCache;
 use crate::marshal::alloc_boxed_nativeint;
-use crate::ports::HostMemoryPort;
+use crate::ports::{
+    DomainThreadingSupport, HostMemoryPort, SINGLE_THREADED_WASM_SPAWN_ERR,
+    active_domain_threading_support, active_wasm_host_io_port,
+};
 use crate::value::{CONT_TAG_BYTE, DecodedHeader, FORWARD_TAG_BYTE, LAZY_TAG_BYTE, RuntimeValue};
 
+#[cfg(not(target_family = "wasm"))]
+use super::GlobalFfiInner;
 use super::{
-    AllocTarget, GlobalFfiInner, StackFirstBuf, ThreadDomainContext, active_thread_domain_count,
+    AllocTarget, StackFirstBuf, ThreadDomainContext, active_thread_domain_count,
     alloc_block_internal, allocate_fresh_domain_id, attach_thread_domain_with_id,
     caml_acquire_runtime_system, caml_release_runtime_system, catch_caml_exception,
     detach_current_thread_domain, ensure_thread_domain_ptr,
@@ -162,6 +171,7 @@ fn spawned_domain_table() -> &'static Mutex<BTreeMap<i64, JoinHandle<()>>> {
 ///
 /// # Returns
 /// Exact set of live young block first-field addresses (`u64`).
+#[cfg(not(target_family = "wasm"))]
 fn build_exact_young_block_set(tctx: &ThreadDomainContext) -> BTreeSet<u64> {
     let mut set = BTreeSet::new();
     let mut cur = tctx.state.young_ptr.addr();
@@ -190,6 +200,7 @@ fn build_exact_young_block_set(tctx: &ThreadDomainContext) -> BTreeSet<u64> {
 ///
 /// # Returns
 /// Mutable pointers to stack words matching `pred`.
+#[cfg(not(target_family = "wasm"))]
 fn scan_native_stack_ranges<F: Fn(u64) -> bool>(
     ranges: &[(usize, usize)],
     pred: F,
@@ -227,7 +238,8 @@ unsafe fn collect_caml_roots_chain_slots_with<F: FnMut(*mut u64)>(
         let frame = unsafe { &*head };
         let tables = usize::try_from(frame.ntables.max(0)).unwrap_or(0).min(5);
         let items = usize::try_from(frame.nitems.max(0)).unwrap_or(0);
-        for &tbl in frame.tables.iter().take(tables) {
+        for &tbl_abi in frame.tables.iter().take(tables) {
+            let tbl = tbl_abi.as_mut_ptr();
             if !tbl.is_null() {
                 for i in 0..items {
                     // SAFETY: Each registered table has `nitems` contiguous `u64` value slots.
@@ -235,7 +247,7 @@ unsafe fn collect_caml_roots_chain_slots_with<F: FnMut(*mut u64)>(
                 }
             }
         }
-        head = frame.next;
+        head = frame.next.as_mut_ptr();
     }
 }
 
@@ -259,6 +271,7 @@ unsafe fn collect_caml_roots_chain_slots(head: *mut CamlRootsBlock, out: &mut Ve
 /// * `major_heap` - Shared [`MajorHeap`] inspected for major-to-young references.
 /// * `young_set` - Exact set of young block addresses on the promoting domain.
 /// * `out` - Destination root-slot pointer accumulator.
+#[cfg(not(target_family = "wasm"))]
 fn collect_major_to_young_atomic_slots(
     major_heap: &MajorHeap<HostMemoryPort>,
     young_set: &BTreeSet<u64>,
@@ -273,14 +286,20 @@ fn collect_major_to_young_atomic_slots(
             continue;
         }
         let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
-        let start = usize::from(hdr.tag == BlockTag::Closure);
-        for idx in start..n {
+        let mut idx = usize::from(hdr.tag == BlockTag::Closure);
+        while idx < n {
             // SAFETY: `idx < wosize_words` on live block at `base`.
             let fptr = unsafe { base.add(idx) };
             let word = unsafe { fptr.read() };
+            if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(word).tag == BlockTag::Infix
+            {
+                idx = idx.saturating_add(2);
+                continue;
+            }
             if young_set.contains(&word) {
                 out.push(fptr);
             }
+            idx = idx.saturating_add(1);
         }
     }
 }
@@ -332,26 +351,37 @@ fn collect_dirty_direct_shr_young_slots<const S: usize>(
         // SAFETY: `addr` is a live scannable block in `MajorHeap` with header at `base[-1]`.
         let hdr = DecodedHeader::from_raw(unsafe { base.sub(1).read() });
         let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
-        let start = usize::from(hdr.tag == BlockTag::Closure);
-        for idx in start..n {
+        let mut idx = usize::from(hdr.tag == BlockTag::Closure);
+        while idx < n {
             // SAFETY: `idx < wosize_words` on live block at `base`.
             let fptr = unsafe { base.add(idx) };
             let word = unsafe { fptr.read() };
+            if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(word).tag == BlockTag::Infix
+            {
+                idx = idx.saturating_add(2);
+                continue;
+            }
             if is_young_block(state, RuntimeValue::from_raw(word)) {
                 out.push(fptr);
             }
+            idx = idx.saturating_add(1);
         }
     }
 }
 
-/// Reads the active hardware frame pointer register (`x29` on `aarch64`, `rbp` on `x86_64`).
+/// Reads the active hardware frame pointer register (`x29` on `aarch64`, `rbp` on `x86_64`, `0` on Wasm).
+///
+/// Reads the caller's active hardware frame pointer (`x29` on `aarch64`, `rbp` on `x86_64`).
 ///
 /// # Returns
 /// Current frame pointer address as `usize`.
-#[cfg(not(any(
-    windows,
-    all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
-)))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(
+        windows,
+        all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
+    ))
+))]
 #[inline]
 fn current_frame_pointer() -> usize {
     let fp: usize;
@@ -376,10 +406,13 @@ fn current_frame_pointer() -> usize {
 ///
 /// # Safety
 /// Caller must ensure `ranges[0]`, if present, spans a readable pinned stack segment.
-#[cfg(not(any(
-    windows,
-    all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
-)))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(
+        windows,
+        all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
+    ))
+))]
 unsafe fn maybe_narrow_active_range(
     frametables: &FrametableRegistry,
     ranges: &mut [(usize, usize)],
@@ -409,9 +442,27 @@ const unsafe fn maybe_narrow_active_range(
     let _ = (frametables, ranges);
 }
 
-/// Promotes all live young blocks on `tctx`, dispatching to the lock-free stackmap + thread-local
-/// `BiBOP` slab fast path when `.llvm_stackmaps` are registered or falling back to conservative
-/// stack/heap scanning in standalone C FFI tests.
+/// Drains dirty direct-`alloc_shr` block addresses and invalidates OO method caches when flagged.
+///
+/// # Returns
+/// Drained scannable major-block addresses allocated since the previous minor collection.
+fn take_dirty_shr_if_needed() -> Vec<u64> {
+    let rt = global_runtime();
+    let need_dirty = rt.has_dirty_direct_shr.load(Ordering::Acquire);
+    let need_icache = rt.has_inline_method_caches.load(Ordering::Acquire);
+    if need_dirty || need_icache {
+        with_global_inner(|inner| {
+            inner.invalidate_inline_method_caches();
+            inner.major_heap.take_dirty_direct_shr_blocks()
+        })
+    } else {
+        Vec::new()
+    }
+}
+
+/// Promotes all live young blocks on `tctx`, dispatching to the lock-free stackmap or exact
+/// shadow-stack + thread-local `BiBOP` slab fast path when `.llvm_stackmaps` or
+/// `ExactShadowStackActive` is enabled, or falling back to conservative scanning in C FFI tests.
 ///
 /// # Arguments
 /// * `tctx` - Promoting domain's [`ThreadDomainContext`].
@@ -428,19 +479,11 @@ pub(super) fn promote_domain_minor_auto(
         tctx.minor_stats.minor_collections = tctx.minor_stats.minor_collections.saturating_add(1);
         return Ok(());
     }
-    let has_stackmaps = with_gc_roots_and_frametables(|_, ft| ft.has_llvm_stackmaps());
-    if has_stackmaps {
-        let rt = global_runtime();
-        let need_dirty = rt.has_dirty_direct_shr.load(Ordering::Acquire);
-        let need_icache = rt.has_inline_method_caches.load(Ordering::Acquire);
-        let dirty = if need_dirty || need_icache {
-            with_global_inner(|inner| {
-                inner.invalidate_inline_method_caches();
-                inner.major_heap.take_dirty_direct_shr_blocks()
-            })
-        } else {
-            Vec::new()
-        };
+    let (has_stackmaps, exact_shadow) = with_gc_roots_and_frametables(|_, ft| {
+        (ft.has_llvm_stackmaps(), ft.is_exact_shadow_stack_mode())
+    });
+    if has_stackmaps || exact_shadow {
+        let dirty = take_dirty_shr_if_needed();
         with_gc_roots_and_frametables(|global_roots, frametables| {
             let mut ranges = StackFirstBuf::<(usize, usize), 4>::new((0, 0));
             let mut extra_slots = StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
@@ -475,23 +518,57 @@ pub(super) fn promote_domain_minor_auto(
                 extra_root_slots: extra_slots.as_slice(),
             };
             let mut sink = ConcurrentSlabPromotionSink;
-            // SAFETY: `ranges` spans the active pinned thread/fiber stack on this domain.
-            unsafe {
-                maybe_narrow_active_range(frametables, ranges.as_mut_slice());
+            #[cfg(target_family = "wasm")]
+            {
+                let _ = (has_stackmaps, &mut ranges);
+                // SAFETY: WebAssembly always uses `WasmLinearShadowStack` (`local_roots` chains).
+                unsafe {
+                    collect_minor_with_sink(
+                        &mut tctx.state,
+                        &mut sink,
+                        &mut bundle,
+                        &mut tctx.minor_stats,
+                    )
+                }
             }
-            // SAFETY: All root slots in `bundle` and stack intervals in `ranges` are valid.
-            unsafe {
-                collect_minor_with_stackmaps_and_sink(
-                    &mut tctx.state,
-                    &mut sink,
-                    &mut bundle,
-                    ranges.as_slice(),
-                    StackMapArch::current_host(),
-                    &mut tctx.minor_stats,
-                )
+            #[cfg(not(target_family = "wasm"))]
+            if has_stackmaps {
+                // SAFETY: `ranges` spans the active pinned thread/fiber stack on this domain.
+                unsafe {
+                    maybe_narrow_active_range(frametables, ranges.as_mut_slice());
+                }
+                // SAFETY: All root slots in `bundle` and stack intervals in `ranges` are valid.
+                unsafe {
+                    collect_minor_with_stackmaps_and_sink(
+                        &mut tctx.state,
+                        &mut sink,
+                        &mut bundle,
+                        ranges.as_slice(),
+                        StackMapArch::current_host(),
+                        &mut tctx.minor_stats,
+                    )
+                }
+            } else {
+                // SAFETY: Under `ExactShadowStackActive`, all live mutator roots are registered in
+                // `local_roots`, suspended fiber `saved_chains`/handler slots, `dls_state`, `globals`,
+                // `remembered_set`, and `dirty` direct-`alloc_shr` blocks.
+                unsafe {
+                    collect_minor_with_sink(
+                        &mut tctx.state,
+                        &mut sink,
+                        &mut bundle,
+                        &mut tctx.minor_stats,
+                    )
+                }
             }
         })
     } else {
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = caller_sp;
+            Ok(())
+        }
+        #[cfg(not(target_family = "wasm"))]
         with_gc_roots_frametables_and_inner(|roots, frametables, inner| {
             promote_domain_minor_with_sp(tctx, roots, frametables, inner, caller_sp)
         })
@@ -510,6 +587,7 @@ pub(super) fn promote_domain_minor_auto(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] if minor-to-major promotion fails.
+#[cfg(not(target_family = "wasm"))]
 pub(super) fn promote_domain_minor_with_sp(
     tctx: &mut ThreadDomainContext,
     global_roots: &GlobalRootSet,
@@ -609,6 +687,9 @@ fn expand_reachable_continuations_fixed_point(
                     // SAFETY: `l_chain` is the suspended fiber's saved `CAMLparam` chain.
                     unsafe { collect_caml_roots_chain_slots(l_chain, seed_slots) };
                 }
+                #[cfg(target_family = "wasm")]
+                let _ = (range_opt, frametables, arch);
+                #[cfg(not(target_family = "wasm"))]
                 if let Some(r) = range_opt {
                     if frametables.has_llvm_stackmaps() {
                         let mut unused_derived = Vec::new();
@@ -621,7 +702,7 @@ fn expand_reachable_continuations_fixed_point(
                                 &mut unused_derived,
                             );
                         }
-                    } else {
+                    } else if !frametables.is_exact_shadow_stack_mode() {
                         let s = scan_native_stack_ranges(&[r], |w| major_heap.has_block_raw(w));
                         seed_slots.extend(s);
                     }
@@ -652,13 +733,18 @@ fn enqueue_block_children(
         return;
     }
     let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
-    let start = usize::from(hdr.tag == BlockTag::Closure);
-    for i in start..n {
+    let mut i = usize::from(hdr.tag == BlockTag::Closure);
+    while i < n {
         // SAFETY: `i < wosize_words` on live `MajorHeap` block at `base`.
         let child = unsafe { base.add(i).read() };
+        if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(child).tag == BlockTag::Infix {
+            i = i.saturating_add(2);
+            continue;
+        }
         if major_heap.has_block_raw(child) && visited.insert(child) {
             worklist.push(child);
         }
+        i = i.saturating_add(1);
     }
 }
 
@@ -683,11 +769,14 @@ pub(super) fn run_full_major_gc_cycle(caller_sp: usize) {
                 tctx.hw_fibers.active_and_parent_gc_scan_data(caller_sp);
             root_slots.push(&raw mut *tctx.dls_state);
             global_roots.collect_slots(&mut root_slots);
-            saved_chains.push(tctx.state.local_roots);
+            saved_chains.push(tctx.state.local_roots.as_mut_ptr());
             for chain in saved_chains {
                 // SAFETY: Valid `CAMLparam` / `%gc_frame` root chains on active/parent stacks.
                 unsafe { collect_caml_roots_chain_slots(chain, &mut root_slots) };
             }
+            #[cfg(target_family = "wasm")]
+            let _ = &mut ranges;
+            #[cfg(not(target_family = "wasm"))]
             if frametables.has_llvm_stackmaps() {
                 let mut unused_derived = Vec::new();
                 // SAFETY: `ranges` are the active and parent-handler stacks on this domain.
@@ -700,7 +789,7 @@ pub(super) fn run_full_major_gc_cycle(caller_sp: usize) {
                         &mut unused_derived,
                     );
                 }
-            } else {
+            } else if !frametables.is_exact_shadow_stack_mode() {
                 let stack_slots =
                     scan_native_stack_ranges(&ranges, |w| inner.major_heap.has_block_raw(w));
                 root_slots.extend(stack_slots);
@@ -778,16 +867,16 @@ pub(super) fn ensure_promoted_to_major<const N: usize>(
             let mut frame = CamlRootsBlock {
                 next: (*ds).local_roots,
                 ntables: 1,
-                nitems: isize::try_from(N).unwrap_or(0),
+                nitems: i64::try_from(N).unwrap_or(0),
                 tables: [
-                    tbl_ptr,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
+                    AbiPtr64::from_mut_ptr(tbl_ptr),
+                    AbiPtr64::null(),
+                    AbiPtr64::null(),
+                    AbiPtr64::null(),
+                    AbiPtr64::null(),
                 ],
             };
-            (*ds).local_roots = &raw mut frame;
+            (*ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
             with_thread_domain(|tctx| {
                 or_raise_invalid_arg(promote_domain_minor_auto(tctx, caller_sp));
             });
@@ -1150,6 +1239,103 @@ fn obj_dup_or_retag(prim: &str, params: &[i64], caller_sp: usize) -> i64 {
     dst.raw().cast_signed()
 }
 
+/// Executes one root quantum of a spawned child domain's `entry_raw` thunk under `catch_caml_exception`.
+///
+/// # Arguments
+/// * `ds` - Child domain `*mut CamlDomainState`.
+/// * `entry_raw` - Raw `unit -> unit` closure word.
+///
+/// # Returns
+/// [`crate::arch::ArchCatchOutcome`] of the child domain quantum.
+///
+/// # Safety
+/// Caller must pass a valid child-domain `ds` and pinned `entry_raw` closure word.
+#[inline(never)]
+unsafe fn run_child_domain_quantum(
+    ds: *mut super::CamlDomainState,
+    entry_raw: u64,
+) -> ArchCatchOutcome {
+    catch_caml_exception(|| {
+        // SAFETY: Executing child domain entry thunk `entry ()` under exception trap.
+        let r = unsafe {
+            olang_rt_apply1(
+                ds,
+                entry_raw.cast_signed(),
+                RuntimeValue::UNIT.raw().cast_signed(),
+            )
+        };
+        RuntimeValue::from_raw(r.cast_unsigned())
+    })
+}
+
+/// Drives a spawned child domain's `entry_raw` thunk across `Binaryen` `Asyncify` fiber switches on `WebAssembly`.
+///
+/// # Arguments
+/// * `ds` - Child domain `*mut super::CamlDomainState`.
+/// * `entry_raw` - Raw `unit -> unit` closure word.
+///
+/// # Returns
+/// Final [`ArchCatchOutcome`] once the child domain root and all its fibers settle.
+///
+/// # Safety
+/// Caller must pass a valid child-domain `ds` and pinned `entry_raw` closure word.
+#[cfg(target_family = "wasm")]
+#[inline(never)]
+unsafe fn drive_wasm_child_domain_with_asyncify(
+    ds: *mut super::CamlDomainState,
+    entry_raw: u64,
+) -> ArchCatchOutcome {
+    use crate::arch::wasm_fiber::WasmDirectTrampolineStep;
+    let initial_sp = crate::arch::wasm_get_shadow_sp();
+    let (arch_ptr, mut active_ctx) = super::program_entry::wasm_current_arch_and_root_ctx();
+    // SAFETY: Running initial child-domain root quantum on `ds`.
+    let mut outcome = unsafe { run_child_domain_quantum(ds, entry_raw) };
+    loop {
+        // SAFETY: `arch_ptr` borrows the child domain's `HostFiberArchPort` for the thread lifetime.
+        if !unsafe { (*arch_ptr).wasm_has_vtable() } {
+            break;
+        }
+        // SAFETY: Direct top-level call to `asyncify_get_state`/`asyncify_stop_unwind` so Binaryen
+        // `--asyncify` unconditionally treats this function as a coroutine driver.
+        let unwound_sp = if unsafe { crate::arch::wasm_fiber::asyncify_get_state() } == 1 {
+            unsafe { crate::arch::wasm_fiber::asyncify_stop_unwind() };
+            Some(crate::arch::wasm_get_shadow_sp())
+        } else {
+            None
+        };
+        // SAFETY: Updating `active_ctx` and reading target stack/header on `arch_ptr`.
+        let Some((target_sp, rewind_hdr, step)) =
+            (unsafe { (*arch_ptr).wasm_prepare_next_step(&mut active_ctx, unwound_sp) })
+        else {
+            break;
+        };
+        // SAFETY: Switching linear shadow stack to `target`'s saved `__stack_pointer` before rewind/start.
+        unsafe { crate::arch::wasm_set_shadow_sp(target_sp) };
+        if let Some(hdr_addr) = rewind_hdr {
+            let hdr_ptr = core::ptr::with_exposed_provenance_mut(hdr_addr);
+            // SAFETY: Direct top-level call to `asyncify_start_rewind` right before re-entering target.
+            unsafe { crate::arch::wasm_fiber::asyncify_start_rewind(hdr_ptr) };
+        }
+        match step {
+            WasmDirectTrampolineStep::Idle => break,
+            WasmDirectTrampolineStep::DriveRoot => {
+                // SAFETY: Rewinding suspended child-domain root context back to its active yield site.
+                outcome = unsafe { run_child_domain_quantum(ds, entry_raw) };
+            }
+            WasmDirectTrampolineStep::DriveChild { fid_usize } => {
+                unsafe extern "C" {
+                    fn __olang_wasm_drive_child_fiber(fid_usize: usize);
+                }
+                // SAFETY: Direct call into `olang_startup.o`'s `@__olang_wasm_drive_child_fiber` bridge.
+                unsafe { __olang_wasm_drive_child_fiber(fid_usize) };
+            }
+        }
+    }
+    // SAFETY: Restoring child domain's initial linear shadow-stack pointer before thread exit.
+    unsafe { crate::arch::wasm_set_shadow_sp(initial_sp) };
+    outcome
+}
+
 /// Spawns a child OS domain thread and returns `(raw_handle, domain_id)`.
 ///
 /// # Arguments
@@ -1177,17 +1363,12 @@ fn spawn_child_domain(entry_fn: RuntimeValue) -> i64 {
         });
 
         let ds = ensure_thread_domain_ptr();
-        let _ = catch_caml_exception(|| {
-            // SAFETY: Executing child domain entry thunk `entry ()` under exception trap.
-            let r = unsafe {
-                olang_rt_apply1(
-                    ds,
-                    entry_raw.cast_signed(),
-                    RuntimeValue::UNIT.raw().cast_signed(),
-                )
-            };
-            RuntimeValue::from_raw(r.cast_unsigned())
-        });
+        #[cfg(target_family = "wasm")]
+        // SAFETY: Driving child domain `entry_raw` under the WebAssembly Asyncify fiber trampoline loop.
+        let _ = unsafe { drive_wasm_child_domain_with_asyncify(ds, entry_raw) };
+        #[cfg(not(target_family = "wasm"))]
+        // SAFETY: Executing child domain `entry_raw` on the native thread stack.
+        let _ = unsafe { run_child_domain_quantum(ds, entry_raw) };
 
         let exit_anchor: u64 = 0;
         let exit_sp = (&raw const exit_anchor).addr();
@@ -1236,8 +1417,14 @@ fn dispatch_domain_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_recommended_domain_count" => {
-            let n = std::thread::available_parallelism()
-                .map_or(4_i64, |nz| i64::try_from(nz.get()).unwrap_or(4));
+            let n = if active_domain_threading_support()
+                == DomainThreadingSupport::SingleThreadedWasm
+            {
+                1_i64
+            } else {
+                std::thread::available_parallelism()
+                    .map_or(4_i64, |nz| i64::try_from(nz.get()).unwrap_or(4))
+            };
             Some(
                 RuntimeValue::from_i64_wrapping(n.max(1))
                     .raw()
@@ -1251,6 +1438,9 @@ fn dispatch_domain_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_domain_spawn" => {
+            if active_domain_threading_support() == DomainThreadingSupport::SingleThreadedWasm {
+                raise_named_with_rust_str("Sys_error", SINGLE_THREADED_WASM_SPAWN_ERR);
+            }
             let raw_entry = param_rv(params, 0);
             let entry_fn = if with_thread_domain(|tctx| is_young_block(&tctx.state, raw_entry)) {
                 let [promoted] = ensure_promoted_to_major([raw_entry], caller_sp);
@@ -1573,7 +1763,7 @@ fn dispatch_lazy_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i6
             );
             // SAFETY: `lazy_blk` is a live block or immediate.
             let target_lazy = or_raise_invalid_arg(unsafe { lazy_blk.shortcut_forward() });
-            let dom_id = with_thread_domain(|tctx| DomainId(tctx.state.domain_id));
+            let dom_id = with_thread_domain(|tctx| tctx.state.domain_id_typed());
             let claim_res = with_global_inner(|inner| {
                 // SAFETY: `target_lazy` is a promoted live block in `inner.major_heap`.
                 unsafe {
@@ -2149,11 +2339,16 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_sys_random_seed" => {
-            let nanos = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0x5A5A_5A5A_i64, |d| {
-                    i64::try_from(d.as_nanos() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1)
-                });
+            let nanos = active_wasm_host_io_port().map_or_else(
+                || {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0x5A5A_5A5A_i64, |d| {
+                            i64::try_from(d.as_nanos() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1)
+                        })
+                },
+                |host_io| i64::try_from(host_io.random_u64() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1),
+            );
             let arr = or_raise_invalid_arg(with_global_inner(|inner| {
                 inner.major_heap.alloc_shr(
                     Wosize::new(1)?,
@@ -2175,10 +2370,15 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             };
             Some(RuntimeValue::from_bool(res).raw().cast_signed())
         }
-        "caml_sys_time" => {
-            let secs = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0.0, |d| d.as_secs_f64());
+        "caml_sys_time" | "caml_unix_gettimeofday" => {
+            let secs = active_wasm_host_io_port().map_or_else(
+                || {
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map_or(0.0, |d| d.as_secs_f64())
+                },
+                |host_io| host_io.clock_seconds_f64(),
+            );
             let b = or_raise_invalid_arg(with_global_inner(|inner| {
                 inner.major_heap.alloc_double(secs)
             }));

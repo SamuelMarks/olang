@@ -46,7 +46,7 @@ struct custom_operations {
 #define caml_custom_unordered ((int)0x80000000U)
 
 /** Accesses the `struct custom_operations *` pointer stored at word 0 of `v`. */
-#define Custom_ops_val(v) (*((const struct custom_operations *const *)(v)))
+#define Custom_ops_val(v) (*((const struct custom_operations *const *)(uintptr_t)(v)))
 
 /**
  * @brief Allocates a `Custom_tag` block with `size` inline payload bytes and GC pacing `mem`/`max`.

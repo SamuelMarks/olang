@@ -15,26 +15,28 @@ use std::sync::{Mutex, Once, OnceLock};
 
 use mlir_sys::{
     LLVMAddAttributeAtIndex, LLVMAddFunction, LLVMAddGlobal, LLVMAppendBasicBlockInContext,
-    LLVMArrayType2, LLVMBool, LLVMBuildCall2, LLVMBuildExtractElement, LLVMBuildInsertElement,
-    LLVMBuildIntToPtr, LLVMBuildRet, LLVMBuilderRef, LLVMConstArray2, LLVMConstInt,
-    LLVMContextCreate, LLVMContextDispose, LLVMContextRef, LLVMCreateBuilderInContext,
-    LLVMCreateEnumAttribute, LLVMDIBuilderRef, LLVMDisposeBuilder, LLVMDisposeMemoryBuffer,
-    LLVMDisposeMessage, LLVMDisposeModule, LLVMFunctionType, LLVMGetBufferSize, LLVMGetBufferStart,
-    LLVMGetElementType, LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock,
-    LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstInstruction, LLVMGetModuleContext,
-    LLVMGetNextBasicBlock, LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetNextInstruction,
-    LLVMGetNumOperands, LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetSection,
-    LLVMGetTypeKind, LLVMGetValueName2, LLVMGetVectorSize, LLVMInstructionEraseFromParent,
-    LLVMInt8TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMIsAAllocaInst,
-    LLVMIsAIntToPtrInst, LLVMIsAReturnInst, LLVMIsDeclaration, LLVMIsGlobalConstant,
-    LLVMMemoryBufferRef, LLVMModuleCreateWithNameInContext,
-    LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning, LLVMModuleRef, LLVMPointerTypeInContext,
-    LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore, LLVMPrintModuleToString,
-    LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout, LLVMSetGlobalConstant,
-    LLVMSetInitializer, LLVMSetSection, LLVMSetSourceFileName, LLVMSetTarget,
-    LLVMTypeKind_LLVMVectorTypeKind, LLVMTypeOf, LLVMValueAsMetadata, LLVMVoidTypeInContext,
-    MlirContext, MlirLogicalResult, MlirModule, MlirPassManager, MlirStringRef,
-    mlirContextAppendDialectRegistry, mlirContextCreate, mlirContextDestroy,
+    LLVMArrayType2, LLVMBool, LLVMBuildBr, LLVMBuildCall2, LLVMBuildCondBr,
+    LLVMBuildExtractElement, LLVMBuildICmp, LLVMBuildInsertElement, LLVMBuildIntToPtr,
+    LLVMBuildLoad2, LLVMBuildRet, LLVMBuildRetVoid, LLVMBuildStore, LLVMBuildUnreachable,
+    LLVMBuilderRef, LLVMConstArray2, LLVMConstInt, LLVMContextCreate, LLVMContextDispose,
+    LLVMContextRef, LLVMCreateBuilderInContext, LLVMCreateEnumAttribute, LLVMDIBuilderRef,
+    LLVMDisposeBuilder, LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule,
+    LLVMFunctionType, LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetElementType,
+    LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock, LLVMGetFirstFunction,
+    LLVMGetFirstGlobal, LLVMGetFirstInstruction, LLVMGetModuleContext, LLVMGetNextBasicBlock,
+    LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetNextInstruction, LLVMGetNumOperands,
+    LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetSection, LLVMGetTypeKind,
+    LLVMGetValueName2, LLVMGetVectorSize, LLVMInstructionEraseFromParent, LLVMInt1TypeInContext,
+    LLVMInt8TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext,
+    LLVMIntPredicate_LLVMIntNE, LLVMIsAAllocaInst, LLVMIsAIntToPtrInst, LLVMIsAReturnInst,
+    LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMMemoryBufferRef,
+    LLVMModuleCreateWithNameInContext, LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning,
+    LLVMModuleRef, LLVMPointerTypeInContext, LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore,
+    LLVMPrintModuleToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout,
+    LLVMSetGlobalConstant, LLVMSetInitializer, LLVMSetSection, LLVMSetSourceFileName,
+    LLVMSetTarget, LLVMTypeKind_LLVMVectorTypeKind, LLVMTypeOf, LLVMValueAsMetadata,
+    LLVMVoidTypeInContext, MlirContext, MlirLogicalResult, MlirModule, MlirPassManager,
+    MlirStringRef, mlirContextAppendDialectRegistry, mlirContextCreate, mlirContextDestroy,
     mlirCreateConversionArithToLLVMConversionPass,
     mlirCreateConversionConvertControlFlowToLLVMPass, mlirCreateConversionConvertFuncToLLVMPass,
     mlirCreateConversionReconcileUnrealizedCastsPass, mlirDialectHandleInsertDialect,
@@ -49,14 +51,15 @@ use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
 use olang_ports::fs::{FsPort, StdFs};
 use olang_types::compiler::{
-    ObjectContainerFormat, OptimizationLevel, PgoMode, TargetArchFamily, TargetCpuPolicy,
-    TargetTriple,
+    ObjectContainerFormat, OptimizationLevel, PgoMode, PointerBitWidth, TargetAbiEnv,
+    TargetArchFamily, TargetCpuPolicy, TargetTriple, WasmExecModel, WasmFeatureSet,
 };
 
 use crate::port::{
     CodegenArtifactKind, CodegenOutput, CodegenRequest, DebugInfoMode, FramePointerMode,
     GcRootLoweringMode, LlvmIrModule, LlvmIrModuleInner, LlvmTargetPort, LtoMode,
-    MlirDialectPurity, StartupEntrySpec,
+    MlirDialectPurity, StartupBinaryFormat, StartupEntrySpec, WasmStartupCrtMode,
+    WasmStartupEffectsMode,
 };
 
 /// LLVM 23 target, pass-builder, error, and DWARF C-API declarations not re-exported by `mlir-sys`.
@@ -138,6 +141,9 @@ mod ffi {
     /// Pointer to a fallible `llvm::Error` instance (null denotes `Error::success()`).
     pub(super) type LLVMErrorRef = *mut LLVMOpaqueError;
 
+    /// `LLVMRelocStatic` discriminant (`1`) from `llvm-c/TargetMachine.h`.
+    pub(super) const LLVM_RELOC_STATIC: c_uint = 1;
+
     /// `LLVMRelocPIC` discriminant (`2`) from `llvm-c/TargetMachine.h`.
     pub(super) const LLVM_RELOC_PIC: c_uint = 2;
 
@@ -201,6 +207,9 @@ mod ffi {
     /// `LLVMNoDeduplicateComdatSelectionKind` discriminant (`3`) from `llvm-c/Comdat.h`.
     pub(super) const LLVM_NO_DEDUPLICATE_COMDAT_SELECTION_KIND: c_uint = 3;
 
+    /// `LLVMCCallConv` discriminant (`0`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_C_CALL_CONV: c_uint = 0;
+
     /// `LLVMGHCCallConv` discriminant (`10`) from `llvm-c/Core.h`.
     pub(super) const LLVM_GHC_CALL_CONV: c_uint = 10;
 
@@ -240,6 +249,17 @@ mod ffi {
         pub(super) fn LLVMInitializeRISCVAsmPrinter();
         /// Initializes `RISCV` inline assembly parser.
         pub(super) fn LLVMInitializeRISCVAsmParser();
+
+        /// Initializes `WebAssembly` (`wasm32` / `wasm64`) target info in the global LLVM target registry.
+        pub(super) fn LLVMInitializeWebAssemblyTargetInfo();
+        /// Initializes `WebAssembly` target machine support.
+        pub(super) fn LLVMInitializeWebAssemblyTarget();
+        /// Initializes `WebAssembly` MC layer descriptors.
+        pub(super) fn LLVMInitializeWebAssemblyTargetMC();
+        /// Initializes `WebAssembly` assembly & object streamer printer.
+        pub(super) fn LLVMInitializeWebAssemblyAsmPrinter();
+        /// Initializes `WebAssembly` inline assembly parser.
+        pub(super) fn LLVMInitializeWebAssemblyAsmParser();
 
         /// Returns a heap-allocated default host target triple string (dispose via `LLVMDisposeMessage`).
         pub(super) fn LLVMGetDefaultTargetTriple() -> *mut c_char;
@@ -516,7 +536,7 @@ mod ffi {
 /// Thread-safe one-time LLVM 23 target registry initialization guard.
 static INIT_LLVM_23_TARGETS: Once = Once::new();
 
-/// Initializes `AArch64`, `X86`, and `RISCV` LLVM 23 targets, MC layers, and asm printers/parsers once.
+/// Initializes `AArch64`, `X86`, `RISCV`, and `WebAssembly` LLVM 23 targets once.
 pub fn initialize_llvm_23_targets() {
     INIT_LLVM_23_TARGETS.call_once(|| {
         // SAFETY: Invoked inside `std::sync::Once::call_once`, guaranteeing serialized one-time
@@ -539,6 +559,12 @@ pub fn initialize_llvm_23_targets() {
             ffi::LLVMInitializeRISCVTargetMC();
             ffi::LLVMInitializeRISCVAsmPrinter();
             ffi::LLVMInitializeRISCVAsmParser();
+
+            ffi::LLVMInitializeWebAssemblyTargetInfo();
+            ffi::LLVMInitializeWebAssemblyTarget();
+            ffi::LLVMInitializeWebAssemblyTargetMC();
+            ffi::LLVMInitializeWebAssemblyAsmPrinter();
+            ffi::LLVMInitializeWebAssemblyAsmParser();
         }
     });
 }
@@ -848,6 +874,178 @@ pub fn validate_pgo_profdata(fs: &dyn FsPort, profdata_path: &Path) -> OlangResu
     Ok(())
 }
 
+/// Returns the compile-time [`TargetArchFamily`] of the host running this compiler process.
+///
+/// # Returns
+/// Host [`TargetArchFamily`].
+const fn host_compile_arch_family() -> TargetArchFamily {
+    #[cfg(target_arch = "x86_64")]
+    {
+        TargetArchFamily::X86_64
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        TargetArchFamily::Aarch64
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        TargetArchFamily::Riscv64
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        TargetArchFamily::Wasm32
+    }
+    #[cfg(target_arch = "wasm64")]
+    {
+        TargetArchFamily::Wasm64
+    }
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "wasm32",
+        target_arch = "wasm64",
+    )))]
+    {
+        TargetArchFamily::Other
+    }
+}
+
+/// Non-`WebAssembly` native architecture classification for generic baseline CPU selection.
+#[derive(Clone, Copy)]
+enum NativeArchKind {
+    /// 64-bit `x86_64` (`"x86-64"` baseline CPU).
+    X86_64,
+    /// 64-bit `aarch64` / `arm64` (`"generic"` baseline CPU).
+    Aarch64,
+    /// Other native architecture (`""` default LLVM CPU).
+    OtherNative,
+}
+
+/// Returns the portable generic `(cpu, features)` pair for `arch`.
+///
+/// # Arguments
+/// * `arch` - Classified [`NativeArchKind`].
+///
+/// # Returns
+/// Baseline `(cpu_string, empty_features_string)` pair.
+fn generic_native_cpu_pair(arch: NativeArchKind) -> (String, String) {
+    match arch {
+        NativeArchKind::X86_64 => (String::from("x86-64"), String::new()),
+        NativeArchKind::Aarch64 => (String::from("generic"), String::new()),
+        NativeArchKind::OtherNative => (String::new(), String::new()),
+    }
+}
+
+/// Resolves `(cpu_name, feature_csv)` for `WebAssembly` (`wasm32-*` / `wasm64-*`) targets.
+///
+/// # Arguments
+/// * `triple` - `WebAssembly` [`TargetTriple`].
+/// * `cpu_policy` - Requested [`TargetCpuPolicy`].
+/// * `features_override` - Optional explicit [`WasmFeatureSet`] override.
+///
+/// # Returns
+/// Pair `(cpu_string, features_string)` for the `WebAssembly` target machine.
+fn resolve_wasm_cpu_and_features(
+    triple: &TargetTriple,
+    cpu_policy: &TargetCpuPolicy,
+    features_override: Option<&WasmFeatureSet>,
+) -> (String, String) {
+    let (cpu, effective_policy) = match cpu_policy {
+        TargetCpuPolicy::HostNative | TargetCpuPolicy::WasmRelaxedSimd => (
+            String::from("bleeding-edge"),
+            &TargetCpuPolicy::WasmRelaxedSimd,
+        ),
+        TargetCpuPolicy::GenericBaseline | TargetCpuPolicy::WasmSimd128TailCall => (
+            String::from("generic"),
+            &TargetCpuPolicy::WasmSimd128TailCall,
+        ),
+        TargetCpuPolicy::ExplicitCpu(explicit_cpu) => {
+            (explicit_cpu.as_str().to_owned(), cpu_policy)
+        }
+        TargetCpuPolicy::X86_64V3Avx2Fma | TargetCpuPolicy::Arm64NeonLse => {
+            (String::from("generic"), &TargetCpuPolicy::GenericBaseline)
+        }
+    };
+    let features = features_override.map_or_else(
+        || WasmFeatureSet::for_target_and_cpu(triple, effective_policy).to_llvm_features_string(),
+        WasmFeatureSet::to_llvm_features_string,
+    );
+    (cpu, features)
+}
+
+/// Resolves `(cpu_name, feature_csv)` honoring an optional [`WasmFeatureSet`] override.
+///
+/// # Arguments
+/// * `triple` - Target [`TargetTriple`].
+/// * `cpu_policy` - Requested [`TargetCpuPolicy`].
+/// * `wasm_features_override` - Optional [`WasmFeatureSet`] override on `WebAssembly` triples.
+///
+/// # Returns
+/// Pair `(cpu_string, features_string)`.
+fn resolve_cpu_and_features_for_target(
+    triple: &TargetTriple,
+    cpu_policy: &TargetCpuPolicy,
+    wasm_features_override: Option<&WasmFeatureSet>,
+) -> (String, String) {
+    initialize_llvm_23_targets();
+    let native_arch = match triple.arch_family() {
+        TargetArchFamily::Wasm32 | TargetArchFamily::Wasm64 => {
+            return resolve_wasm_cpu_and_features(triple, cpu_policy, wasm_features_override);
+        }
+        TargetArchFamily::X86_64 => NativeArchKind::X86_64,
+        TargetArchFamily::Aarch64 => NativeArchKind::Aarch64,
+        TargetArchFamily::Riscv64 | TargetArchFamily::Other => NativeArchKind::OtherNative,
+    };
+    match cpu_policy {
+        TargetCpuPolicy::GenericBaseline
+        | TargetCpuPolicy::WasmSimd128TailCall
+        | TargetCpuPolicy::WasmRelaxedSimd => generic_native_cpu_pair(native_arch),
+        TargetCpuPolicy::X86_64V3Avx2Fma => (
+            String::from("x86-64-v3"),
+            String::from("+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
+        ),
+        TargetCpuPolicy::Arm64NeonLse => (
+            String::from("generic"),
+            String::from("+neon,+lse,+rcpc,+dotprod"),
+        ),
+        TargetCpuPolicy::HostNative => {
+            if triple.arch_family() == host_compile_arch_family() {
+                // SAFETY: `LLVMGetHostCPUName` and `LLVMGetHostCPUFeatures` return heap-allocated C strings
+                // disposed immediately inside `take_llvm_c_message` via `LLVMDisposeMessage`.
+                unsafe {
+                    let cpu = take_llvm_c_message(ffi::LLVMGetHostCPUName(), "");
+                    let feats = take_llvm_c_message(ffi::LLVMGetHostCPUFeatures(), "");
+                    (cpu, feats)
+                }
+            } else {
+                generic_native_cpu_pair(native_arch)
+            }
+        }
+        TargetCpuPolicy::ExplicitCpu(cpu) => (cpu.as_str().to_owned(), String::new()),
+    }
+}
+
+/// Strips `+memory64` on `WebAssembly` triples since LLVM 23 selects 64-bit addressing from `wasm64-*`.
+///
+/// # Arguments
+/// * `triple` - Target [`TargetTriple`].
+/// * `raw_features` - Comma-separated `+feature` string.
+///
+/// # Returns
+/// LLVM 23 `TargetMachine`-compatible feature CSV string.
+fn sanitize_llvm23_target_features(triple: &TargetTriple, raw_features: String) -> String {
+    if triple.is_wasm() {
+        raw_features
+            .split(',')
+            .filter(|tok| !tok.is_empty() && *tok != "+memory64")
+            .collect::<Vec<&str>>()
+            .join(",")
+    } else {
+        raw_features
+    }
+}
+
 /// Resolves `(cpu_name, feature_csv)` strings for `(triple, cpu_policy)`.
 ///
 /// # Arguments
@@ -861,32 +1059,7 @@ pub fn resolve_cpu_and_features_strings(
     triple: &TargetTriple,
     cpu_policy: &TargetCpuPolicy,
 ) -> (String, String) {
-    initialize_llvm_23_targets();
-    match cpu_policy {
-        TargetCpuPolicy::GenericBaseline => match triple.arch_family() {
-            TargetArchFamily::X86_64 => (String::from("x86-64"), String::new()),
-            TargetArchFamily::Aarch64 => (String::from("generic"), String::new()),
-            TargetArchFamily::Riscv64 | TargetArchFamily::Other => (String::new(), String::new()),
-        },
-        TargetCpuPolicy::X86_64V3Avx2Fma => (
-            String::from("x86-64-v3"),
-            String::from("+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
-        ),
-        TargetCpuPolicy::Arm64NeonLse => (
-            String::from("generic"),
-            String::from("+neon,+lse,+rcpc,+dotprod"),
-        ),
-        TargetCpuPolicy::HostNative => {
-            // SAFETY: `LLVMGetHostCPUName` and `LLVMGetHostCPUFeatures` return heap-allocated C strings
-            // disposed immediately inside `take_llvm_c_message` via `LLVMDisposeMessage`.
-            unsafe {
-                let cpu = take_llvm_c_message(ffi::LLVMGetHostCPUName(), "");
-                let feats = take_llvm_c_message(ffi::LLVMGetHostCPUFeatures(), "");
-                (cpu, feats)
-            }
-        }
-        TargetCpuPolicy::ExplicitCpu(cpu) => (cpu.as_str().to_owned(), String::new()),
-    }
+    resolve_cpu_and_features_for_target(triple, cpu_policy, None)
 }
 
 /// Normalizes `(filename, directory)` strings for Microsoft `CodeView` `.debug$S` / PDB source tables.
@@ -928,6 +1101,18 @@ pub fn normalize_codeview_source_path(file: &str, dir: &str) -> (String, String)
     (norm_file, norm_dir)
 }
 
+/// Target triple, optimization level, CPU policy, and `WebAssembly` feature configuration for `TargetMachine`.
+struct TargetMachineSpec<'a> {
+    /// Target [`TargetTriple`].
+    triple: &'a TargetTriple,
+    /// Compiler [`OptimizationLevel`].
+    opt_level: OptimizationLevel,
+    /// Microarchitectural [`TargetCpuPolicy`].
+    cpu_policy: &'a TargetCpuPolicy,
+    /// Optional explicit [`WasmFeatureSet`] override.
+    wasm_features_override: Option<&'a WasmFeatureSet>,
+}
+
 /// Bundles pass-execution configuration forwarded to [`Llvm23TargetBackend::run_llvm_passes_raw`].
 struct CodegenPassSpec<'a> {
     /// Target [`TargetTriple`].
@@ -936,6 +1121,8 @@ struct CodegenPassSpec<'a> {
     opt_level: OptimizationLevel,
     /// Target [`TargetCpuPolicy`].
     cpu_policy: &'a TargetCpuPolicy,
+    /// Optional explicit [`WasmFeatureSet`] override.
+    wasm_features_override: Option<&'a WasmFeatureSet>,
     /// Active [`GcRootLoweringMode`].
     gc_mode: GcRootLoweringMode,
     /// Active [`LtoMode`].
@@ -1092,12 +1279,13 @@ impl Llvm23TargetBackend {
                 return Ok(pair);
             }
         }
-        let (tm, triple_cstr) = self.create_target_machine(
+        let tm_spec = TargetMachineSpec {
             triple,
-            OptimizationLevel::O0,
-            &TargetCpuPolicy::GenericBaseline,
-            artifact,
-        )?;
+            opt_level: OptimizationLevel::O0,
+            cpu_policy: &TargetCpuPolicy::GenericBaseline,
+            wasm_features_override: None,
+        };
+        let (tm, triple_cstr) = self.create_target_machine(&tm_spec, artifact)?;
         // SAFETY: `tm.0` is a valid non-null `LLVMTargetMachineRef`; `dl_ptr` and `td` are
         // disposed immediately after copying the NUL-terminated data layout into `dl_cstr`.
         let dl_cstr = unsafe {
@@ -1116,12 +1304,10 @@ impl Llvm23TargetBackend {
         Ok((triple_cstr, dl_cstr))
     }
 
-    /// Resolves `triple` and constructs a PIC [`OwnedTargetMachine`] via `LLVMCreateTargetMachineWithOptions`.
+    /// Resolves `tm_spec` and constructs an [`OwnedTargetMachine`] (`STATIC` on `WebAssembly`, `PIC` elsewhere).
     ///
     /// # Arguments
-    /// * `triple` - Validated [`TargetTriple`].
-    /// * `opt_level` - Compiler [`OptimizationLevel`].
-    /// * `cpu_policy` - Microarchitectural [`TargetCpuPolicy`].
+    /// * `tm_spec` - [`TargetMachineSpec`] carrying triple, opt level, CPU policy, and Wasm feature overrides.
     /// * `artifact` - Source unit filename for diagnostic context.
     ///
     /// # Returns
@@ -1131,15 +1317,19 @@ impl Llvm23TargetBackend {
     /// Returns [`OlangError::LlvmCodegen`] on interior NUL bytes, unknown target triple, or null machine.
     fn create_target_machine(
         &self,
-        triple: &TargetTriple,
-        opt_level: OptimizationLevel,
-        cpu_policy: &TargetCpuPolicy,
+        tm_spec: &TargetMachineSpec<'_>,
         artifact: &str,
     ) -> OlangResult<(OwnedTargetMachine, CString)> {
+        let triple = tm_spec.triple;
         let triple_cstr = cstring_for_codegen(triple.as_str(), triple.as_str(), artifact)?;
-        let (raw_cpu, raw_features) = resolve_cpu_and_features_strings(triple, cpu_policy);
+        let (raw_cpu, raw_features) = resolve_cpu_and_features_for_target(
+            triple,
+            tm_spec.cpu_policy,
+            tm_spec.wasm_features_override,
+        );
+        let llvm_features = sanitize_llvm23_target_features(triple, raw_features);
         let c_cpu = cstring_for_codegen(&raw_cpu, triple.as_str(), artifact)?;
-        let c_features = cstring_for_codegen(&raw_features, triple.as_str(), artifact)?;
+        let c_features = cstring_for_codegen(&llvm_features, triple.as_str(), artifact)?;
         let mut target_ref: ffi::LLVMTargetRef = std::ptr::null_mut();
         let mut err_msg: *mut c_char = std::ptr::null_mut();
 
@@ -1161,7 +1351,13 @@ impl Llvm23TargetBackend {
             });
         }
 
-        let cg_opt = codegen_opt_level(opt_level);
+        let cg_opt = codegen_opt_level(tm_spec.opt_level);
+        let reloc_mode = match triple.object_format() {
+            ObjectContainerFormat::Wasm => ffi::LLVM_RELOC_STATIC,
+            ObjectContainerFormat::MachO
+            | ObjectContainerFormat::Elf
+            | ObjectContainerFormat::CoffPe => ffi::LLVM_RELOC_PIC,
+        };
         let tm_ptr = if self.fault == BackendFault::NullTargetMachine {
             std::ptr::null_mut()
         } else {
@@ -1172,7 +1368,7 @@ impl Llvm23TargetBackend {
                 ffi::LLVMTargetMachineOptionsSetCPU(tm_opts.0, c_cpu.as_ptr());
                 ffi::LLVMTargetMachineOptionsSetFeatures(tm_opts.0, c_features.as_ptr());
                 ffi::LLVMTargetMachineOptionsSetCodeGenOptLevel(tm_opts.0, cg_opt);
-                ffi::LLVMTargetMachineOptionsSetRelocMode(tm_opts.0, ffi::LLVM_RELOC_PIC);
+                ffi::LLVMTargetMachineOptionsSetRelocMode(tm_opts.0, reloc_mode);
                 ffi::LLVMTargetMachineOptionsSetCodeModel(tm_opts.0, ffi::LLVM_CODE_MODEL_DEFAULT);
                 ffi::LLVMCreateTargetMachineWithOptions(target_ref, triple_cstr.as_ptr(), tm_opts.0)
             }
@@ -1201,12 +1397,13 @@ impl Llvm23TargetBackend {
         llvm_mod: LLVMModuleRef,
         spec: &CodegenPassSpec<'_>,
     ) -> OlangResult<()> {
-        let (tm, _triple_cstr) = self.create_target_machine(
-            spec.triple,
-            spec.opt_level,
-            spec.cpu_policy,
-            spec.artifact,
-        )?;
+        let tm_spec = TargetMachineSpec {
+            triple: spec.triple,
+            opt_level: spec.opt_level,
+            cpu_policy: spec.cpu_policy,
+            wasm_features_override: spec.wasm_features_override,
+        };
+        let (tm, _triple_cstr) = self.create_target_machine(&tm_spec, spec.artifact)?;
         // SAFETY: `tm.0` is a valid non-null LLVM 23 target machine; `pb_opts` is RAII disposed.
         let pb_opts = unsafe {
             let opts = OwnedPassBuilderOptions(ffi::LLVMCreatePassBuilderOptions());
@@ -1256,7 +1453,9 @@ impl Llvm23TargetBackend {
             spec.triple,
             spec.artifact,
         )?;
-        if spec.gc_mode == GcRootLoweringMode::StatepointStackmaps {
+        if spec.gc_mode == GcRootLoweringMode::StatepointStackmaps
+            && spec.triple.object_format() != ObjectContainerFormat::Wasm
+        {
             scalarize_vector_inttoptrs_for_statepoints(llvm_mod);
             run_single_pass_pipeline(
                 llvm_mod,
@@ -1274,7 +1473,7 @@ impl Llvm23TargetBackend {
     ///
     /// # Arguments
     /// * `llvm_mod` - Validated `LLVMModuleRef` to emit.
-    /// * `target` - Tuple `(triple, opt_level, cpu_policy)` configuring target machine codegen.
+    /// * `tm_spec` - [`TargetMachineSpec`] configuring target machine codegen.
     /// * `artifact` - Diagnostic artifact filename.
     /// * `file_type` - `LLVM_ASSEMBLY_FILE` or `LLVM_OBJECT_FILE`.
     ///
@@ -1286,13 +1485,12 @@ impl Llvm23TargetBackend {
     fn emit_target_buffer_raw(
         &self,
         llvm_mod: LLVMModuleRef,
-        target: (&TargetTriple, OptimizationLevel, &TargetCpuPolicy),
+        tm_spec: &TargetMachineSpec<'_>,
         artifact: &str,
         file_type: c_uint,
     ) -> OlangResult<Vec<u8>> {
-        let (triple, opt_level, cpu_policy) = target;
-        let (tm, _triple_cstr) =
-            self.create_target_machine(triple, opt_level, cpu_policy, artifact)?;
+        let triple = tm_spec.triple;
+        let (tm, _triple_cstr) = self.create_target_machine(tm_spec, artifact)?;
 
         let mut err_msg: *mut c_char = std::ptr::null_mut();
         let mut mem_buf: LLVMMemoryBufferRef = std::ptr::null_mut();
@@ -1381,7 +1579,24 @@ impl Llvm23TargetBackend {
         Ok(bytes)
     }
 
-    /// Synthesizes `@olang_program_entry` and `@main` directly in an [`OwnedLlvmModule`] via LLVM C APIs.
+    /// Synthesizes the startup LLVM 23 module for `spec` and renders its textual `.ll` IR.
+    ///
+    /// # Arguments
+    /// * `spec` - [`StartupEntrySpec`] specifying target triple, execution model, and unit initializers.
+    ///
+    /// # Returns
+    /// Textual LLVM 23 IR string for `olang_startup`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmCodegen`] if target lookup fails or any symbol contains an interior NUL byte.
+    pub fn emit_startup_entry_llvm_ir(&self, spec: &StartupEntrySpec) -> OlangResult<String> {
+        let owned = self.build_startup_llvm_module(spec)?;
+        // SAFETY: `owned.module` is a valid non-null `LLVMModuleRef`; `LLVMPrintModuleToString`
+        // returns an owned NUL-terminated buffer released by `take_llvm_c_message`.
+        Ok(unsafe { take_llvm_c_message(LLVMPrintModuleToString(owned.module), "") })
+    }
+
+    /// Synthesizes `@olang_program_entry` and target entrypoints (`@main`, `@_start`, `@_initialize`).
     ///
     /// # Arguments
     /// * `spec` - [`StartupEntrySpec`] specifying target triple, optional `StackMap` symbol, and unit initializers.
@@ -1396,8 +1611,9 @@ impl Llvm23TargetBackend {
         let (c_triple, dl_cstr) =
             self.resolve_target_data_layout_cstr(&spec.target_triple, STARTUP_ARTIFACT_NAME)?;
         let obj_fmt = spec.target_triple.object_format();
+        let bin_fmt = spec.binary_format();
         let c_stackmap_sym = match (obj_fmt, &spec.stackmap_symbol) {
-            (ObjectContainerFormat::CoffPe, _) | (_, None) => None,
+            (ObjectContainerFormat::CoffPe | ObjectContainerFormat::Wasm, _) | (_, None) => None,
             (ObjectContainerFormat::MachO, Some(sym)) => {
                 let ir_sym = if sym == "__LLVM_StackMaps" {
                     "_LLVM_StackMaps"
@@ -1425,6 +1641,21 @@ impl Llvm23TargetBackend {
         } else {
             StdlibAtExitPolicy::Skip
         };
+        let wasm_threading = if spec.target_triple.abi_env() == TargetAbiEnv::WasiPreview1Threads {
+            WasmStartupThreadingMode::WasiMulticoreThreads
+        } else {
+            WasmStartupThreadingMode::SingleDomain
+        };
+        let startup_cfg = StartupModuleConfig {
+            bin_fmt,
+            obj_fmt,
+            wasm_crt_mode: spec.wasm_crt_mode,
+            wasm_effects_mode: spec.wasm_effects_mode,
+            wasm_threading,
+            stackmap_sym: c_stackmap_sym.as_deref(),
+            c_init_syms: &c_init_syms,
+            at_exit_policy,
+        };
 
         // SAFETY: Constructs a self-contained LLVM 23 module in a fresh `LLVMContextRef` using
         // type-checked LLVM C-API calls; `populate_startup_functions` disposes its builder on drop.
@@ -1441,14 +1672,7 @@ impl Llvm23TargetBackend {
                 &dl_cstr,
                 STARTUP_ARTIFACT_NAME,
             );
-            populate_startup_functions(
-                llvm_ctx,
-                llvm_mod,
-                obj_fmt,
-                c_stackmap_sym.as_deref(),
-                &c_init_syms,
-                at_exit_policy,
-            );
+            populate_startup_functions(llvm_ctx, llvm_mod, &startup_cfg);
             apply_frame_pointer_attributes(
                 owned.module,
                 FramePointerMode::default_for_target(&spec.target_triple),
@@ -1461,6 +1685,26 @@ impl Llvm23TargetBackend {
         };
         Ok(owned)
     }
+}
+
+/// Configuration bundle passed to [`populate_startup_functions`].
+struct StartupModuleConfig<'a> {
+    /// Target [`StartupBinaryFormat`] (`MachO64`, `Elf64`, `CoffPe64`, or `Wasm`).
+    bin_fmt: StartupBinaryFormat,
+    /// Target [`ObjectContainerFormat`].
+    obj_fmt: ObjectContainerFormat,
+    /// `WebAssembly` command `_start` synthesis policy.
+    wasm_crt_mode: WasmStartupCrtMode,
+    /// `WebAssembly` child-fiber bridge policy (`ElidedNoop` vs `DirectFiberDriver`).
+    wasm_effects_mode: WasmStartupEffectsMode,
+    /// `WebAssembly` multicore domain threading startup policy.
+    wasm_threading: WasmStartupThreadingMode,
+    /// Optional validated `StackMap` symbol name (`None` on `CoffPe` and `Wasm`).
+    stackmap_sym: Option<&'a CStr>,
+    /// Ordered `@<Unit>__init` function names.
+    c_init_syms: &'a [CString],
+    /// Policy controlling `@olang_prim_Stdlib_do_at_exit`.
+    at_exit_policy: StdlibAtExitPolicy,
 }
 
 /// Policy governing whether `@olang_program_entry` invokes `@olang_prim_Stdlib_do_at_exit`.
@@ -1534,25 +1778,647 @@ unsafe fn emit_startup_stackmap_registration(
     }
 }
 
-/// Populates `@olang_program_entry` and `@main` inside `llvm_mod` via LLVM 23 C-API builder calls.
+/// Attaches a string attribute `key = val` at `LLVMAttributeFunctionIndex` on `func`.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `func` - Target function `LLVMValueRef`.
+/// * `key` - Attribute key string.
+/// * `val` - Attribute value string.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx` and function `LLVMValueRef` handles in the same context.
+unsafe fn attach_function_string_attr(
+    llvm_ctx: LLVMContextRef,
+    func: mlir_sys::LLVMValueRef,
+    key: &'static str,
+    val: &'static str,
+) {
+    let key_len = c_uint::try_from(key.len()).unwrap_or(c_uint::MAX);
+    let val_len = c_uint::try_from(val.len()).unwrap_or(c_uint::MAX);
+    // SAFETY: Caller guarantees valid `llvm_ctx` and `func`; `LLVMCreateStringAttribute` copies both slices.
+    unsafe {
+        let attr = ffi::LLVMCreateStringAttribute(
+            llvm_ctx,
+            key.as_ptr().cast::<c_char>(),
+            key_len,
+            val.as_ptr().cast::<c_char>(),
+            val_len,
+        );
+        LLVMAddAttributeAtIndex(func, ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX, attr);
+    }
+}
+
+/// Emits C-ABI `@main(i32 %argc, ptr %argv) -> i32` calling `@olang_rt_init_argv` and `@olang_rt_run_main`.
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `entry_fn` - Defined `@olang_program_entry` function value.
+/// * `run_main` - Pair `(run_main_ty, run_main_fn)` for `@olang_rt_run_main`.
+///
+/// # Returns
+/// Defined `@main` function `LLVMValueRef`.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, `builder`, and function/type handles.
+unsafe fn emit_c_main_startup_entry(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    entry_fn: mlir_sys::LLVMValueRef,
+    run_main: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+) -> mlir_sys::LLVMValueRef {
+    let (run_main_ty, run_main_fn) = run_main;
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
+        let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
+
+        let mut init_argv_params = [i32_ty, ptr_ty];
+        let init_argv_ty = LLVMFunctionType(void_ty, init_argv_params.as_mut_ptr(), 2, 0);
+        let init_argv_fn = LLVMAddFunction(llvm_mod, c"olang_rt_init_argv".as_ptr(), init_argv_ty);
+
+        let mut main_params = [i32_ty, ptr_ty];
+        let main_ty = LLVMFunctionType(i32_ty, main_params.as_mut_ptr(), 2, 0);
+        let main_fn = LLVMAddFunction(llvm_mod, c"main".as_ptr(), main_ty);
+        let main_bb = LLVMAppendBasicBlockInContext(llvm_ctx, main_fn, c"entry".as_ptr());
+        LLVMPositionBuilderAtEnd(builder, main_bb);
+
+        let arg_count = LLVMGetParam(main_fn, 0);
+        let arg_ptrs = LLVMGetParam(main_fn, 1);
+        let mut argv_args = [arg_count, arg_ptrs];
+        let _ = LLVMBuildCall2(
+            builder,
+            init_argv_ty,
+            init_argv_fn,
+            argv_args.as_mut_ptr(),
+            2,
+            c"".as_ptr(),
+        );
+        let mut run_args = [entry_fn];
+        let exit_code = LLVMBuildCall2(
+            builder,
+            run_main_ty,
+            run_main_fn,
+            run_args.as_mut_ptr(),
+            1,
+            c"code".as_ptr(),
+        );
+        let _ = LLVMBuildRet(builder, exit_code);
+        main_fn
+    }
+}
+
+/// Module-level `wasm32` assembly defining `__olang_caml_exn`, native Wasm EH trampolines, and `__stack_pointer` hooks.
+const WASM32_STARTUP_EH_AND_SP_ASM: &str = "\t.text\n\
+\t.globaltype\t__stack_pointer, i32\n\
+\t.globl\t__olang_caml_exn\n\
+\t.tagtype\t__olang_caml_exn i64\n\
+__olang_caml_exn:\n\
+\t.globl\t__olang_wasm_eh_throw_trampoline\n\
+\t.type\t__olang_wasm_eh_throw_trampoline,@function\n\
+__olang_wasm_eh_throw_trampoline:\n\
+\t.functype\t__olang_wasm_eh_throw_trampoline (i32, i64) -> ()\n\
+\tlocal.get\t1\n\
+\tthrow\t\t__olang_caml_exn\n\
+\tend_function\n\
+\t.globl\t__olang_wasm_eh_try_trampoline\n\
+\t.type\t__olang_wasm_eh_try_trampoline,@function\n\
+__olang_wasm_eh_try_trampoline:\n\
+\t.functype\t__olang_wasm_eh_try_trampoline (i32, i32, i32, i32) -> (i32)\n\
+\t.local\t\ti32, i64\n\
+\tglobal.get\t__stack_pointer\n\
+\tlocal.set\t4\n\
+\tblock\t\ti64\n\
+\ttry_table\t(catch __olang_caml_exn 0)\n\
+\tlocal.get\t2\n\
+\tlocal.get\t1\n\
+\tcall_indirect\t(i32) -> (i64)\n\
+\tlocal.set\t5\n\
+\tlocal.get\t3\n\
+\tlocal.get\t5\n\
+\ti64.store\t0\n\
+\ti32.const\t0\n\
+\treturn\n\
+\tend_try_table\n\
+\tunreachable\n\
+\tend_block\n\
+\tlocal.set\t5\n\
+\tlocal.get\t4\n\
+\tglobal.set\t__stack_pointer\n\
+\tlocal.get\t3\n\
+\tlocal.get\t5\n\
+\ti64.store\t0\n\
+\ti32.const\t1\n\
+\tend_function\n\
+\t.globl\t__olang_wasm_get_sp\n\
+\t.type\t__olang_wasm_get_sp,@function\n\
+__olang_wasm_get_sp:\n\
+\t.functype\t__olang_wasm_get_sp () -> (i32)\n\
+\tglobal.get\t__stack_pointer\n\
+\tend_function\n\
+\t.globl\t__olang_wasm_set_sp\n\
+\t.type\t__olang_wasm_set_sp,@function\n\
+__olang_wasm_set_sp:\n\
+\t.functype\t__olang_wasm_set_sp (i32) -> ()\n\
+\tlocal.get\t0\n\
+\tglobal.set\t__stack_pointer\n\
+\tend_function\n";
+
+/// Module-level `wasm64` assembly defining `__olang_caml_exn`, native Wasm EH trampolines, and `__stack_pointer` hooks.
+const WASM64_STARTUP_EH_AND_SP_ASM: &str = "\t.text\n\
+\t.globaltype\t__stack_pointer, i64\n\
+\t.globl\t__olang_caml_exn\n\
+\t.tagtype\t__olang_caml_exn i64\n\
+__olang_caml_exn:\n\
+\t.globl\t__olang_wasm_eh_throw_trampoline\n\
+\t.type\t__olang_wasm_eh_throw_trampoline,@function\n\
+__olang_wasm_eh_throw_trampoline:\n\
+\t.functype\t__olang_wasm_eh_throw_trampoline (i64, i64) -> ()\n\
+\tlocal.get\t1\n\
+\tthrow\t\t__olang_caml_exn\n\
+\tend_function\n\
+\t.globl\t__olang_wasm_eh_try_trampoline\n\
+\t.type\t__olang_wasm_eh_try_trampoline,@function\n\
+__olang_wasm_eh_try_trampoline:\n\
+\t.functype\t__olang_wasm_eh_try_trampoline (i64, i64, i64, i64) -> (i32)\n\
+\t.local\t\ti64, i64\n\
+\tglobal.get\t__stack_pointer\n\
+\tlocal.set\t4\n\
+\tblock\t\ti64\n\
+\ttry_table\t(catch __olang_caml_exn 0)\n\
+\tlocal.get\t2\n\
+\tlocal.get\t1\n\
+\ti32.wrap_i64\n\
+\tcall_indirect\t(i64) -> (i64)\n\
+\tlocal.set\t5\n\
+\tlocal.get\t3\n\
+\tlocal.get\t5\n\
+\ti64.store\t0\n\
+\ti32.const\t0\n\
+\treturn\n\
+\tend_try_table\n\
+\tunreachable\n\
+\tend_block\n\
+\tlocal.set\t5\n\
+\tlocal.get\t4\n\
+\tglobal.set\t__stack_pointer\n\
+\tlocal.get\t3\n\
+\tlocal.get\t5\n\
+\ti64.store\t0\n\
+\ti32.const\t1\n\
+\tend_function\n\
+\t.globl\t__olang_wasm_get_sp\n\
+\t.type\t__olang_wasm_get_sp,@function\n\
+__olang_wasm_get_sp:\n\
+\t.functype\t__olang_wasm_get_sp () -> (i64)\n\
+\tglobal.get\t__stack_pointer\n\
+\tend_function\n\
+\t.globl\t__olang_wasm_set_sp\n\
+\t.type\t__olang_wasm_set_sp,@function\n\
+__olang_wasm_set_sp:\n\
+\t.functype\t__olang_wasm_set_sp (i64) -> ()\n\
+\tlocal.get\t0\n\
+\tglobal.set\t__stack_pointer\n\
+\tend_function\n";
+
+/// Policy governing whether `@__olang_wasm_register_startup_hooks` enables WASI multicore threads.
+enum WasmStartupThreadingMode {
+    /// Standard single-domain `WebAssembly` runtime startup.
+    SingleDomain,
+    /// `wasm32-wasip1-threads` shared-memory multicore `Domain.spawn` startup.
+    WasiMulticoreThreads,
+}
+
+/// Declared LLVM function handles for inline-assembly Wasm EH and `__stack_pointer` trampolines.
+struct WasmStartupTrampolineDecls {
+    /// `@__olang_wasm_eh_try_trampoline` function handle.
+    try_tramp: mlir_sys::LLVMValueRef,
+    /// `@__olang_wasm_eh_throw_trampoline` function handle.
+    throw_tramp: mlir_sys::LLVMValueRef,
+    /// `@__olang_wasm_get_sp` function handle.
+    get_sp: mlir_sys::LLVMValueRef,
+    /// `@__olang_wasm_set_sp` function handle.
+    set_sp: mlir_sys::LLVMValueRef,
+}
+
+/// Appends Wasm EH / `__stack_pointer` module inline assembly and declares its four trampoline symbols.
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `pointer_width` - [`PointerBitWidth`] (`Bits32` or `Bits64`).
+///
+/// # Returns
+/// [`WasmStartupTrampolineDecls`] referencing the four inline-assembly symbols.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx` and `llvm_mod` handles in the same context.
+unsafe fn declare_wasm_startup_trampolines(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    pointer_width: PointerBitWidth,
+) -> WasmStartupTrampolineDecls {
+    let asm_src = match pointer_width {
+        PointerBitWidth::Bits32 => WASM32_STARTUP_EH_AND_SP_ASM,
+        PointerBitWidth::Bits64 => WASM64_STARTUP_EH_AND_SP_ASM,
+    };
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        mlir_sys::LLVMAppendModuleInlineAsm(
+            llvm_mod,
+            asm_src.as_ptr().cast::<c_char>(),
+            asm_src.len(),
+        );
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
+        let i64_ty = LLVMInt64TypeInContext(llvm_ctx);
+        let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
+        let word_ty = match pointer_width {
+            PointerBitWidth::Bits32 => i32_ty,
+            PointerBitWidth::Bits64 => i64_ty,
+        };
+        let mut try_params = [ptr_ty, ptr_ty, word_ty, ptr_ty];
+        let try_tramp_ty = LLVMFunctionType(i32_ty, try_params.as_mut_ptr(), 4, 0);
+        let try_tramp_fn = LLVMAddFunction(
+            llvm_mod,
+            c"__olang_wasm_eh_try_trampoline".as_ptr(),
+            try_tramp_ty,
+        );
+        let mut throw_params = [ptr_ty, i64_ty];
+        let throw_tramp_ty = LLVMFunctionType(void_ty, throw_params.as_mut_ptr(), 2, 0);
+        let throw_tramp_fn = LLVMAddFunction(
+            llvm_mod,
+            c"__olang_wasm_eh_throw_trampoline".as_ptr(),
+            throw_tramp_ty,
+        );
+        let get_sp_ty = LLVMFunctionType(word_ty, std::ptr::null_mut(), 0, 0);
+        let get_sp_fn = LLVMAddFunction(llvm_mod, c"__olang_wasm_get_sp".as_ptr(), get_sp_ty);
+        let mut set_sp_params = [word_ty];
+        let set_sp_ty = LLVMFunctionType(void_ty, set_sp_params.as_mut_ptr(), 1, 0);
+        let set_sp_fn = LLVMAddFunction(llvm_mod, c"__olang_wasm_set_sp".as_ptr(), set_sp_ty);
+        WasmStartupTrampolineDecls {
+            try_tramp: try_tramp_fn,
+            throw_tramp: throw_tramp_fn,
+            get_sp: get_sp_fn,
+            set_sp: set_sp_fn,
+        }
+    }
+}
+
+/// Appends Wasm EH / `__stack_pointer` inline assembly and emits `@__olang_wasm_register_startup_hooks()`.
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `pointer_width` - [`PointerBitWidth`] (`Bits32` or `Bits64`).
+/// * `wasm_threading` - [`WasmStartupThreadingMode`] controlling WASI multicore thread activation.
+///
+/// # Returns
+/// Pair `(void_fn_ty, hooks_fn)` for `@__olang_wasm_register_startup_hooks`.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, and `builder` handles.
+unsafe fn emit_wasm_startup_hooks_fn(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    pointer_width: PointerBitWidth,
+    wasm_threading: &WasmStartupThreadingMode,
+) -> (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef) {
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        let decls = declare_wasm_startup_trampolines(llvm_ctx, llvm_mod, pointer_width);
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
+
+        let mut one_ptr = [ptr_ty];
+        let reg_one_ty = LLVMFunctionType(void_ty, one_ptr.as_mut_ptr(), 1, 0);
+        let reg_try = LLVMAddFunction(
+            llvm_mod,
+            c"olang_rt_register_wasm_eh_trampoline".as_ptr(),
+            reg_one_ty,
+        );
+        let reg_throw = LLVMAddFunction(
+            llvm_mod,
+            c"olang_rt_register_wasm_eh_throw_trampoline".as_ptr(),
+            reg_one_ty,
+        );
+        let mut two_ptrs = [ptr_ty, ptr_ty];
+        let reg_sp_ty = LLVMFunctionType(void_ty, two_ptrs.as_mut_ptr(), 2, 0);
+        let reg_sp = LLVMAddFunction(
+            llvm_mod,
+            c"olang_rt_register_wasm_sp_hooks".as_ptr(),
+            reg_sp_ty,
+        );
+
+        let void_fn_ty = LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
+        let hooks_fn = LLVMAddFunction(
+            llvm_mod,
+            c"__olang_wasm_register_startup_hooks".as_ptr(),
+            void_fn_ty,
+        );
+        ffi::LLVMSetLinkage(hooks_fn, ffi::LLVM_INTERNAL_LINKAGE);
+        let bb = LLVMAppendBasicBlockInContext(llvm_ctx, hooks_fn, c"entry".as_ptr());
+        LLVMPositionBuilderAtEnd(builder, bb);
+
+        let mut a_try = [decls.try_tramp];
+        let _ = LLVMBuildCall2(
+            builder,
+            reg_one_ty,
+            reg_try,
+            a_try.as_mut_ptr(),
+            1,
+            c"".as_ptr(),
+        );
+        let mut a_throw = [decls.throw_tramp];
+        let _ = LLVMBuildCall2(
+            builder,
+            reg_one_ty,
+            reg_throw,
+            a_throw.as_mut_ptr(),
+            1,
+            c"".as_ptr(),
+        );
+        let mut a_sp = [decls.get_sp, decls.set_sp];
+        let _ = LLVMBuildCall2(
+            builder,
+            reg_sp_ty,
+            reg_sp,
+            a_sp.as_mut_ptr(),
+            2,
+            c"".as_ptr(),
+        );
+        match wasm_threading {
+            WasmStartupThreadingMode::SingleDomain => {}
+            WasmStartupThreadingMode::WasiMulticoreThreads => {
+                let en_thr = LLVMAddFunction(
+                    llvm_mod,
+                    c"olang_rt_enable_wasm_multicore_threads".as_ptr(),
+                    void_fn_ty,
+                );
+                let _ = LLVMBuildCall2(
+                    builder,
+                    void_fn_ty,
+                    en_thr,
+                    std::ptr::null_mut(),
+                    0,
+                    c"".as_ptr(),
+                );
+            }
+        }
+        let _ = LLVMBuildRetVoid(builder);
+        (void_fn_ty, hooks_fn)
+    }
+}
+
+/// Emits `@main` and `@__main_argc_argv` forwarding through `@__olang_wasm_register_startup_hooks`.
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `entry_fn` - Defined `@olang_program_entry` function value.
+/// * `run_main` - Pair `(run_main_ty, run_main_fn)` for `@olang_rt_run_main`.
+/// * `wasm_hooks` - Pair `(void_fn_ty, hooks_fn)` for `@__olang_wasm_register_startup_hooks`.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, `builder`, and function/type handles.
+unsafe fn emit_wasm_argc_argv_wrapper(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    entry_fn: mlir_sys::LLVMValueRef,
+    run_main: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+    wasm_hooks: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+) {
+    let (hooks_ty, hooks_fn) = wasm_hooks;
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
+        let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
+        let main_fn = emit_c_main_startup_entry(llvm_ctx, llvm_mod, builder, entry_fn, run_main);
+        let mut argc_argv_params = [i32_ty, ptr_ty];
+        let argc_argv_ty = LLVMFunctionType(i32_ty, argc_argv_params.as_mut_ptr(), 2, 0);
+        let argc_argv_fn = LLVMAddFunction(llvm_mod, c"__main_argc_argv".as_ptr(), argc_argv_ty);
+        let argc_argv_bb = LLVMAppendBasicBlockInContext(llvm_ctx, argc_argv_fn, c"entry".as_ptr());
+        LLVMPositionBuilderAtEnd(builder, argc_argv_bb);
+        let _ = LLVMBuildCall2(
+            builder,
+            hooks_ty,
+            hooks_fn,
+            std::ptr::null_mut(),
+            0,
+            c"".as_ptr(),
+        );
+        let mut fwd_args = [LLVMGetParam(argc_argv_fn, 0), LLVMGetParam(argc_argv_fn, 1)];
+        let fwd_code = LLVMBuildCall2(
+            builder,
+            argc_argv_ty,
+            main_fn,
+            fwd_args.as_mut_ptr(),
+            2,
+            c"code".as_ptr(),
+        );
+        let _ = LLVMBuildRet(builder, fwd_code);
+    }
+}
+
+/// Emits `WebAssembly` `Command` startup wrappers (`@main`, `@__main_argc_argv`, and freestanding `@_start`).
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `entry_fn` - Defined `@olang_program_entry` function value.
+/// * `run_main` - Pair `(run_main_ty, run_main_fn)` for `@olang_rt_run_main`.
+/// * `wasm_hooks` - Pair `(void_fn_ty, hooks_fn)` for `@__olang_wasm_register_startup_hooks`.
+/// * `crt_mode` - [`WasmStartupCrtMode`] controlling freestanding `@_start` synthesis.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, `builder`, and function/type handles.
+unsafe fn emit_wasm_command_entries(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    entry_fn: mlir_sys::LLVMValueRef,
+    run_main: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+    wasm_hooks: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+    crt_mode: WasmStartupCrtMode,
+) {
+    let (run_main_ty, run_main_fn) = run_main;
+    let (hooks_ty, hooks_fn) = wasm_hooks;
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        emit_wasm_argc_argv_wrapper(llvm_ctx, llvm_mod, builder, entry_fn, run_main, wasm_hooks);
+        if crt_mode == WasmStartupCrtMode::ExternalCrtMain {
+            return;
+        }
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
+
+        let void_fn_ty = LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
+        let pop_argv_fn = LLVMAddFunction(
+            llvm_mod,
+            c"olang_rt_wasi_populate_argv".as_ptr(),
+            void_fn_ty,
+        );
+        let mut proc_exit_params = [i32_ty];
+        let proc_exit_ty = LLVMFunctionType(void_ty, proc_exit_params.as_mut_ptr(), 1, 0);
+        let proc_exit_fn = LLVMAddFunction(llvm_mod, c"__wasi_proc_exit".as_ptr(), proc_exit_ty);
+        attach_function_string_attr(
+            llvm_ctx,
+            proc_exit_fn,
+            "wasm-import-module",
+            "wasi_snapshot_preview1",
+        );
+        attach_function_string_attr(llvm_ctx, proc_exit_fn, "wasm-import-name", "proc_exit");
+
+        let start_fn = LLVMAddFunction(llvm_mod, c"_start".as_ptr(), void_fn_ty);
+        attach_function_string_attr(llvm_ctx, start_fn, "wasm-export-name", "_start");
+        let start_entry_bb = LLVMAppendBasicBlockInContext(llvm_ctx, start_fn, c"entry".as_ptr());
+        let nonzero_bb = LLVMAppendBasicBlockInContext(llvm_ctx, start_fn, c"nonzero".as_ptr());
+        let done_bb = LLVMAppendBasicBlockInContext(llvm_ctx, start_fn, c"done".as_ptr());
+
+        LLVMPositionBuilderAtEnd(builder, start_entry_bb);
+        let _ = LLVMBuildCall2(
+            builder,
+            hooks_ty,
+            hooks_fn,
+            std::ptr::null_mut(),
+            0,
+            c"".as_ptr(),
+        );
+        let _ = LLVMBuildCall2(
+            builder,
+            void_fn_ty,
+            pop_argv_fn,
+            std::ptr::null_mut(),
+            0,
+            c"".as_ptr(),
+        );
+        let mut run_args = [entry_fn];
+        let code = LLVMBuildCall2(
+            builder,
+            run_main_ty,
+            run_main_fn,
+            run_args.as_mut_ptr(),
+            1,
+            c"code".as_ptr(),
+        );
+        let zero_i32 = LLVMConstInt(i32_ty, 0, 0);
+        let is_nz = LLVMBuildICmp(
+            builder,
+            LLVMIntPredicate_LLVMIntNE,
+            code,
+            zero_i32,
+            c"nz".as_ptr(),
+        );
+        let _ = LLVMBuildCondBr(builder, is_nz, nonzero_bb, done_bb);
+
+        LLVMPositionBuilderAtEnd(builder, nonzero_bb);
+        let mut exit_args = [code];
+        let _ = LLVMBuildCall2(
+            builder,
+            proc_exit_ty,
+            proc_exit_fn,
+            exit_args.as_mut_ptr(),
+            1,
+            c"".as_ptr(),
+        );
+        let _ = LLVMBuildUnreachable(builder);
+
+        LLVMPositionBuilderAtEnd(builder, done_bb);
+        let _ = LLVMBuildRetVoid(builder);
+    }
+}
+
+/// Emits idempotent `WebAssembly` `Reactor` `@_initialize()` guarded by `@__olang_wasm_initialized`.
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `entry_fn` - Defined `@olang_program_entry` function value.
+/// * `run_main` - Pair `(run_main_ty, run_main_fn)` for `@olang_rt_run_main`.
+/// * `wasm_hooks` - Pair `(void_fn_ty, hooks_fn)` for `@__olang_wasm_register_startup_hooks`.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, `builder`, and function/type handles.
+unsafe fn emit_wasm_reactor_entry(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    entry_fn: mlir_sys::LLVMValueRef,
+    run_main: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+    wasm_hooks: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+) {
+    let (run_main_ty, run_main_fn) = run_main;
+    let (hooks_ty, hooks_fn) = wasm_hooks;
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let i1_ty = LLVMInt1TypeInContext(llvm_ctx);
+
+        let init_flag_gv = LLVMAddGlobal(llvm_mod, i1_ty, c"__olang_wasm_initialized".as_ptr());
+        LLVMSetInitializer(init_flag_gv, LLVMConstInt(i1_ty, 0, 0));
+        ffi::LLVMSetLinkage(init_flag_gv, ffi::LLVM_INTERNAL_LINKAGE);
+        LLVMSetAlignment(init_flag_gv, 1);
+
+        let void_fn_ty = LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
+        let init_fn = LLVMAddFunction(llvm_mod, c"_initialize".as_ptr(), void_fn_ty);
+        attach_function_string_attr(llvm_ctx, init_fn, "wasm-export-name", "_initialize");
+        let entry_bb = LLVMAppendBasicBlockInContext(llvm_ctx, init_fn, c"entry".as_ptr());
+        let run_bb = LLVMAppendBasicBlockInContext(llvm_ctx, init_fn, c"init".as_ptr());
+        let done_bb = LLVMAppendBasicBlockInContext(llvm_ctx, init_fn, c"done".as_ptr());
+
+        LLVMPositionBuilderAtEnd(builder, entry_bb);
+        let already = LLVMBuildLoad2(builder, i1_ty, init_flag_gv, c"already".as_ptr());
+        let _ = LLVMBuildCondBr(builder, already, done_bb, run_bb);
+
+        LLVMPositionBuilderAtEnd(builder, run_bb);
+        let _ = LLVMBuildStore(builder, LLVMConstInt(i1_ty, 1, 0), init_flag_gv);
+        let _ = LLVMBuildCall2(
+            builder,
+            hooks_ty,
+            hooks_fn,
+            std::ptr::null_mut(),
+            0,
+            c"".as_ptr(),
+        );
+        let mut run_args = [entry_fn];
+        let _ = LLVMBuildCall2(
+            builder,
+            run_main_ty,
+            run_main_fn,
+            run_args.as_mut_ptr(),
+            1,
+            c"".as_ptr(),
+        );
+        let _ = LLVMBuildBr(builder, done_bb);
+
+        LLVMPositionBuilderAtEnd(builder, done_bb);
+        let _ = LLVMBuildRetVoid(builder);
+    }
+}
+
+/// Populates `@olang_program_entry` and target entrypoints (`@main`, `@_start`, `@_initialize`).
 ///
 /// # Arguments
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-/// * `obj_fmt` - Target [`ObjectContainerFormat`].
-/// * `stackmap_sym` - Optional validated `StackMap` symbol name (`None` on `CoffPe`).
-/// * `c_init_syms` - Ordered `@<Unit>__init` function names.
-/// * `at_exit_policy` - [`StdlibAtExitPolicy`] controlling `@olang_prim_Stdlib_do_at_exit`.
+/// * `cfg` - [`StartupModuleConfig`] specifying format, symbols, and `Stdlib` flush mode.
 ///
 /// # Safety
 /// Caller must pass valid non-null `llvm_ctx` and `llvm_mod` handles belonging to the same context.
 unsafe fn populate_startup_functions(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
-    obj_fmt: ObjectContainerFormat,
-    stackmap_sym: Option<&CStr>,
-    c_init_syms: &[CString],
-    at_exit_policy: StdlibAtExitPolicy,
+    cfg: &StartupModuleConfig<'_>,
 ) {
     // SAFETY: Caller guarantees valid `llvm_ctx` and `llvm_mod`; `OwnedLlvmBuilder` disposes on return.
     unsafe {
@@ -1560,10 +2426,6 @@ unsafe fn populate_startup_functions(
         let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
         let i64_ty = LLVMInt64TypeInContext(llvm_ctx);
         let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
-
-        let mut init_argv_params = [i32_ty, ptr_ty];
-        let init_argv_ty = LLVMFunctionType(void_ty, init_argv_params.as_mut_ptr(), 2, 0);
-        let init_argv_fn = LLVMAddFunction(llvm_mod, c"olang_rt_init_argv".as_ptr(), init_argv_ty);
 
         let mut run_main_params = [ptr_ty];
         let run_main_ty = LLVMFunctionType(i32_ty, run_main_params.as_mut_ptr(), 1, 0);
@@ -1577,12 +2439,28 @@ unsafe fn populate_startup_functions(
         let builder = OwnedLlvmBuilder(LLVMCreateBuilderInContext(llvm_ctx));
         LLVMPositionBuilderAtEnd(builder.0, entry_bb);
 
-        if let Some(sm_cstr) = stackmap_sym {
-            emit_startup_stackmap_registration(llvm_ctx, llvm_mod, builder.0, obj_fmt, sm_cstr);
+        if let Some(sm_cstr) = cfg.stackmap_sym {
+            emit_startup_stackmap_registration(llvm_ctx, llvm_mod, builder.0, cfg.obj_fmt, sm_cstr);
+        }
+        if matches!(cfg.bin_fmt, StartupBinaryFormat::Wasm { .. }) {
+            let exact_gc_ty = LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
+            let exact_gc_fn = LLVMAddFunction(
+                llvm_mod,
+                c"olang_rt_enable_exact_shadow_stack_gc".as_ptr(),
+                exact_gc_ty,
+            );
+            let _ = LLVMBuildCall2(
+                builder.0,
+                exact_gc_ty,
+                exact_gc_fn,
+                std::ptr::null_mut(),
+                0,
+                c"".as_ptr(),
+            );
         }
 
         let ds_param = LLVMGetParam(entry_fn, 0);
-        for init_cstr in c_init_syms {
+        for init_cstr in cfg.c_init_syms {
             let init_fn = LLVMAddFunction(llvm_mod, init_cstr.as_ptr(), unit_init_ty);
             let mut call_args = [ds_param];
             let _ = LLVMBuildCall2(
@@ -1596,7 +2474,7 @@ unsafe fn populate_startup_functions(
         }
 
         let unit_val = LLVMConstInt(i64_ty, 1, 0);
-        if at_exit_policy == StdlibAtExitPolicy::FlushAtExit {
+        if cfg.at_exit_policy == StdlibAtExitPolicy::FlushAtExit {
             let mut at_exit_params = [i64_ty];
             let at_exit_ty = LLVMFunctionType(i64_ty, at_exit_params.as_mut_ptr(), 1, 0);
             let at_exit_fn = LLVMAddFunction(
@@ -1615,34 +2493,140 @@ unsafe fn populate_startup_functions(
             );
         }
         let _ = LLVMBuildRet(builder.0, unit_val);
-
-        let mut main_params = [i32_ty, ptr_ty];
-        let main_ty = LLVMFunctionType(i32_ty, main_params.as_mut_ptr(), 2, 0);
-        let main_fn = LLVMAddFunction(llvm_mod, c"main".as_ptr(), main_ty);
-        let main_bb = LLVMAppendBasicBlockInContext(llvm_ctx, main_fn, c"entry".as_ptr());
-        LLVMPositionBuilderAtEnd(builder.0, main_bb);
-
-        let arg_count = LLVMGetParam(main_fn, 0);
-        let arg_ptrs = LLVMGetParam(main_fn, 1);
-        let mut argv_args = [arg_count, arg_ptrs];
-        let _ = LLVMBuildCall2(
+        dispatch_startup_target_entrypoints(
+            llvm_ctx,
+            llvm_mod,
             builder.0,
-            init_argv_ty,
-            init_argv_fn,
-            argv_args.as_mut_ptr(),
-            2,
-            c"".as_ptr(),
+            entry_fn,
+            (run_main_ty, run_main_fn),
+            cfg,
         );
-        let mut run_args = [entry_fn];
-        let exit_code = LLVMBuildCall2(
-            builder.0,
-            run_main_ty,
-            run_main_fn,
-            run_args.as_mut_ptr(),
-            1,
-            c"code".as_ptr(),
+    }
+}
+
+/// Emits `@__olang_wasm_drive_child_fiber`, either as a dead-strip no-op or direct fiber bridge.
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `pointer_width` - [`PointerBitWidth`] (`Bits32` or `Bits64`).
+/// * `effects_mode` - [`WasmStartupEffectsMode`] (`ElidedNoop` or `DirectFiberDriver`).
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, and `builder` handles.
+unsafe fn emit_wasm_child_fiber_bridge_fn(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    pointer_width: PointerBitWidth,
+    effects_mode: WasmStartupEffectsMode,
+) {
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let word_ty = match pointer_width {
+            PointerBitWidth::Bits32 => LLVMInt32TypeInContext(llvm_ctx),
+            PointerBitWidth::Bits64 => LLVMInt64TypeInContext(llvm_ctx),
+        };
+        let mut params = [word_ty];
+        let bridge_ty = LLVMFunctionType(void_ty, params.as_mut_ptr(), 1, 0);
+        let bridge_fn = LLVMAddFunction(
+            llvm_mod,
+            c"__olang_wasm_drive_child_fiber".as_ptr(),
+            bridge_ty,
         );
-        let _ = LLVMBuildRet(builder.0, exit_code);
+        let bb = LLVMAppendBasicBlockInContext(llvm_ctx, bridge_fn, c"entry".as_ptr());
+        LLVMPositionBuilderAtEnd(builder, bb);
+        match effects_mode {
+            WasmStartupEffectsMode::ElidedNoop => {}
+            WasmStartupEffectsMode::DirectFiberDriver => {
+                let impl_fn = LLVMAddFunction(
+                    llvm_mod,
+                    c"olang_rt_wasm_drive_child_fiber".as_ptr(),
+                    bridge_ty,
+                );
+                let mut fwd = [LLVMGetParam(bridge_fn, 0)];
+                let _ = LLVMBuildCall2(
+                    builder,
+                    bridge_ty,
+                    impl_fn,
+                    fwd.as_mut_ptr(),
+                    1,
+                    c"".as_ptr(),
+                );
+            }
+        }
+        let _ = LLVMBuildRetVoid(builder);
+    }
+}
+
+/// Emits format-specific host or `WebAssembly` entrypoints (`@main`, `@_start`, `@_initialize`).
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `builder` - Active `LLVMBuilderRef`.
+/// * `entry_fn` - Defined `@olang_program_entry` function value.
+/// * `run_main` - Pair `(run_main_ty, run_main_fn)` for `@olang_rt_run_main`.
+/// * `cfg` - [`StartupModuleConfig`] specifying binary format and Wasm options.
+///
+/// # Safety
+/// Caller must pass valid non-null `llvm_ctx`, `llvm_mod`, `builder`, and function/type handles.
+unsafe fn dispatch_startup_target_entrypoints(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    builder: LLVMBuilderRef,
+    entry_fn: mlir_sys::LLVMValueRef,
+    run_main: (mlir_sys::LLVMTypeRef, mlir_sys::LLVMValueRef),
+    cfg: &StartupModuleConfig<'_>,
+) {
+    // SAFETY: Caller guarantees valid handles within `llvm_ctx`.
+    unsafe {
+        match cfg.bin_fmt {
+            StartupBinaryFormat::MachO64
+            | StartupBinaryFormat::Elf64
+            | StartupBinaryFormat::CoffPe64 => {
+                let _ = emit_c_main_startup_entry(llvm_ctx, llvm_mod, builder, entry_fn, run_main);
+            }
+            StartupBinaryFormat::Wasm {
+                exec_model,
+                pointer_width,
+            } => {
+                let wasm_hooks = emit_wasm_startup_hooks_fn(
+                    llvm_ctx,
+                    llvm_mod,
+                    builder,
+                    pointer_width,
+                    &cfg.wasm_threading,
+                );
+                emit_wasm_child_fiber_bridge_fn(
+                    llvm_ctx,
+                    llvm_mod,
+                    builder,
+                    pointer_width,
+                    cfg.wasm_effects_mode,
+                );
+                match exec_model {
+                    WasmExecModel::Command => {
+                        emit_wasm_command_entries(
+                            llvm_ctx,
+                            llvm_mod,
+                            builder,
+                            entry_fn,
+                            run_main,
+                            wasm_hooks,
+                            cfg.wasm_crt_mode,
+                        );
+                    }
+                    WasmExecModel::Reactor => {
+                        emit_wasm_reactor_entry(
+                            llvm_ctx, llvm_mod, builder, entry_fn, run_main, wasm_hooks,
+                        );
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1998,9 +2982,9 @@ fn apply_slow_path_cold_attributes(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModul
 fn apply_unnamed_addr_to_local_constants(llvm_mod: LLVMModuleRef, obj_fmt: ObjectContainerFormat) {
     let addr_mode = match obj_fmt {
         ObjectContainerFormat::Elf => ffi::LLVM_LOCAL_UNNAMED_ADDR,
-        ObjectContainerFormat::MachO | ObjectContainerFormat::CoffPe => {
-            ffi::LLVM_GLOBAL_UNNAMED_ADDR
-        }
+        ObjectContainerFormat::MachO
+        | ObjectContainerFormat::CoffPe
+        | ObjectContainerFormat::Wasm => ffi::LLVM_GLOBAL_UNNAMED_ADDR,
     };
     // SAFETY: Iterates `llvm_mod`'s global variable list from `LLVMGetFirstGlobal` until null.
     unsafe {
@@ -2072,11 +3056,15 @@ fn finalize_translated_llvm_module(
     if obj_fmt == ObjectContainerFormat::CoffPe {
         apply_coff_uwtable_attributes(owned.context, owned.module);
         if request.target_triple.arch_family() == TargetArchFamily::X86_64 {
-            remap_win64_tailcc_to_ghccc(owned.module);
+            remap_tailcc_calling_conv(owned.module, ffi::LLVM_GHC_CALL_CONV);
         }
+    } else if obj_fmt == ObjectContainerFormat::Wasm {
+        remap_tailcc_calling_conv(owned.module, ffi::LLVM_C_CALL_CONV);
     }
     apply_object_comdats(owned.module, obj_fmt);
-    if request.gc_mode == GcRootLoweringMode::StatepointStackmaps {
+    if request.gc_mode == GcRootLoweringMode::StatepointStackmaps
+        && obj_fmt != ObjectContainerFormat::Wasm
+    {
         mark_musttail_calls_gc_leaf(owned.context, owned.module);
     }
     match request.debug_info {
@@ -2085,7 +3073,11 @@ fn finalize_translated_llvm_module(
             attach_dwarf_line_tables(owned.context, owned.module, request);
         }
         DebugInfoMode::CodeViewPdb => {
-            attach_codeview_debug_tables(owned.context, owned.module, request);
+            if obj_fmt == ObjectContainerFormat::Wasm {
+                attach_dwarf_line_tables(owned.context, owned.module, request);
+            } else {
+                attach_codeview_debug_tables(owned.context, owned.module, request);
+            }
         }
     }
 
@@ -2115,19 +3107,18 @@ fn apply_coff_uwtable_attributes(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleR
     }
 }
 
-/// Remaps `LLVMTailCallConv` (`18`) functions and call instructions to `LLVMGHCCallConv` (`10`)
-/// on `x86_64-*-windows-msvc`, bypassing Win64's 32-byte shadow space and 4-register ceiling while
-/// guaranteeing constant-stack sibling `jmp` tail calls across differing parameter counts.
+/// Remaps `LLVMTailCallConv` (`18`) functions and calls to `target_cc` (`ghccc` on Win64, `ccc` on `WebAssembly`).
 ///
 /// # Arguments
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-fn remap_win64_tailcc_to_ghccc(llvm_mod: LLVMModuleRef) {
+/// * `target_cc` - Destination `LLVMCallConv` discriminant (`LLVM_GHC_CALL_CONV` or `LLVM_C_CALL_CONV`).
+fn remap_tailcc_calling_conv(llvm_mod: LLVMModuleRef, target_cc: c_uint) {
     // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; mutates calling-convention discriminants in place.
     unsafe {
         let mut func = LLVMGetFirstFunction(llvm_mod);
         while !func.is_null() {
             if ffi::LLVMGetFunctionCallConv(func) == ffi::LLVM_TAIL_CALL_CONV {
-                ffi::LLVMSetFunctionCallConv(func, ffi::LLVM_GHC_CALL_CONV);
+                ffi::LLVMSetFunctionCallConv(func, target_cc);
             }
             let mut bb = LLVMGetFirstBasicBlock(func);
             while !bb.is_null() {
@@ -2137,7 +3128,7 @@ fn remap_win64_tailcc_to_ghccc(llvm_mod: LLVMModuleRef) {
                     if !call.is_null()
                         && ffi::LLVMGetInstructionCallConv(call) == ffi::LLVM_TAIL_CALL_CONV
                     {
-                        ffi::LLVMSetInstructionCallConv(call, ffi::LLVM_GHC_CALL_CONV);
+                        ffi::LLVMSetInstructionCallConv(call, target_cc);
                     }
                     inst = LLVMGetNextInstruction(inst);
                 }
@@ -2176,16 +3167,28 @@ unsafe fn attach_self_named_comdat(
     }
 }
 
-/// Attaches per-function and per-data COMDAT groups on `CoffPe` and `Elf` targets (`comdat any` for
-/// `weak_odr`/`linkonce_odr` wrappers, `comdat nodeduplicate` for external definitions).
+/// Policy governing whether `external` definitions receive `comdat nodeduplicate`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ExternalComdatPolicy {
+    /// Attach `LLVM_NO_DEDUPLICATE_COMDAT_SELECTION_KIND` (`Elf` and `CoffPe`).
+    EmitNoDeduplicate,
+    /// Omit `nodeduplicate` COMDATs (`Wasm`, where `WasmObjectWriter` supports only `comdat any`).
+    Omit,
+}
+
+/// Attaches COMDAT groups on `CoffPe`, `Elf`, and `Wasm` (`comdat any` only on `WasmObjectWriter`).
 ///
 /// # Arguments
 /// * `llvm_mod` - Target `LLVMModuleRef`.
 /// * `obj_fmt` - Target [`ObjectContainerFormat`].
 fn apply_object_comdats(llvm_mod: LLVMModuleRef, obj_fmt: ObjectContainerFormat) {
-    if obj_fmt == ObjectContainerFormat::MachO {
-        return;
-    }
+    let ext_policy = match obj_fmt {
+        ObjectContainerFormat::MachO => return,
+        ObjectContainerFormat::Elf | ObjectContainerFormat::CoffPe => {
+            ExternalComdatPolicy::EmitNoDeduplicate
+        }
+        ObjectContainerFormat::Wasm => ExternalComdatPolicy::Omit,
+    };
     // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; inspects linkages and attaches COMDATs
     // only to defined global objects without custom explicit sections.
     unsafe {
@@ -2195,7 +3198,9 @@ fn apply_object_comdats(llvm_mod: LLVMModuleRef, obj_fmt: ObjectContainerFormat)
                 let linkage = ffi::LLVMGetLinkage(func);
                 if ODR_ANY_COMDAT_LINKAGES.contains(&linkage) {
                     attach_self_named_comdat(llvm_mod, func, ffi::LLVM_ANY_COMDAT_SELECTION_KIND);
-                } else if linkage == ffi::LLVM_EXTERNAL_LINKAGE {
+                } else if ext_policy == ExternalComdatPolicy::EmitNoDeduplicate
+                    && linkage == ffi::LLVM_EXTERNAL_LINKAGE
+                {
                     attach_self_named_comdat(
                         llvm_mod,
                         func,
@@ -2214,7 +3219,9 @@ fn apply_object_comdats(llvm_mod: LLVMModuleRef, obj_fmt: ObjectContainerFormat)
                     let linkage = ffi::LLVMGetLinkage(gv);
                     if ODR_ANY_COMDAT_LINKAGES.contains(&linkage) {
                         attach_self_named_comdat(llvm_mod, gv, ffi::LLVM_ANY_COMDAT_SELECTION_KIND);
-                    } else if linkage == ffi::LLVM_EXTERNAL_LINKAGE {
+                    } else if ext_policy == ExternalComdatPolicy::EmitNoDeduplicate
+                        && linkage == ffi::LLVM_EXTERNAL_LINKAGE
+                    {
                         attach_self_named_comdat(
                             llvm_mod,
                             gv,
@@ -2693,6 +3700,7 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             triple: &request.target_triple,
             opt_level: request.opt_level,
             cpu_policy: &request.cpu_policy,
+            wasm_features_override: request.wasm_features_override.as_ref(),
             gc_mode: request.gc_mode,
             lto_mode: request.lto_mode,
             pgo_mode: &request.pgo_mode,
@@ -2732,13 +3740,15 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                 Ok(CodegenOutput::LlvmIrText(ir_text))
             }
             CodegenArtifactKind::TargetAssembly => {
+                let tm_spec = TargetMachineSpec {
+                    triple: &request.target_triple,
+                    opt_level: request.opt_level,
+                    cpu_policy: &request.cpu_policy,
+                    wasm_features_override: request.wasm_features_override.as_ref(),
+                };
                 let raw_bytes = self.emit_target_buffer_raw(
                     native.module,
-                    (
-                        &request.target_triple,
-                        request.opt_level,
-                        &request.cpu_policy,
-                    ),
+                    &tm_spec,
                     artifact,
                     ffi::LLVM_ASSEMBLY_FILE,
                 )?;
@@ -2767,14 +3777,16 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                         );
                     }
                 }
+                let tm_spec = TargetMachineSpec {
+                    triple: &request.target_triple,
+                    opt_level: request.opt_level,
+                    cpu_policy: &request.cpu_policy,
+                    wasm_features_override: request.wasm_features_override.as_ref(),
+                };
                 let obj_bytes = match request.lto_mode {
                     LtoMode::Disabled => self.emit_target_buffer_raw(
                         native.module,
-                        (
-                            &request.target_triple,
-                            request.opt_level,
-                            &request.cpu_policy,
-                        ),
+                        &tm_spec,
                         artifact,
                         ffi::LLVM_OBJECT_FILE,
                     )?,
@@ -2841,15 +3853,17 @@ impl LlvmTargetPort for Llvm23TargetBackend {
 
     fn emit_startup_entry_object(&self, spec: &StartupEntrySpec) -> OlangResult<CodegenOutput> {
         let owned = self.build_startup_llvm_module(spec)?;
+        let tm_spec = TargetMachineSpec {
+            triple: &spec.target_triple,
+            opt_level: OptimizationLevel::O1,
+            cpu_policy: &TargetCpuPolicy::GenericBaseline,
+            wasm_features_override: None,
+        };
         match spec.lto_mode {
             LtoMode::Disabled => self
                 .emit_target_buffer_raw(
                     owned.module,
-                    (
-                        &spec.target_triple,
-                        OptimizationLevel::O1,
-                        &TargetCpuPolicy::GenericBaseline,
-                    ),
+                    &tm_spec,
                     STARTUP_ARTIFACT_NAME,
                     ffi::LLVM_OBJECT_FILE,
                 )
@@ -2859,6 +3873,7 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                     triple: &spec.target_triple,
                     opt_level: OptimizationLevel::O1,
                     cpu_policy: &TargetCpuPolicy::GenericBaseline,
+                    wasm_features_override: None,
                     gc_mode: GcRootLoweringMode::ShadowStackFallback,
                     lto_mode: spec.lto_mode,
                     pgo_mode: &PgoMode::Disabled,

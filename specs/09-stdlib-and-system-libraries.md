@@ -27,3 +27,9 @@
 1. When executing on native Windows (`*-windows-msvc`), `Sys.os_type` evaluates to `"Win32"`, `Sys.win32` evaluates to `true`, and `Sys.unix` and `Sys.cygwin` evaluate to `false`.
 2. Shell-backed process helpers in `Unix` (`system`, `open_process_in`, `open_process_out`, `open_process`) invoke `cmd.exe /c` when `Sys.win32` is `true` and `/bin/sh -c` on POSIX hosts.
 3. Buffered runtime channels (`In_channel`, `Out_channel`, `open_in_gen`, `open_out_gen`, `set_binary_mode_in`, `set_binary_mode_out`) honor `Open_text` CRLF (`\r\n` <-> `\n`) translation versus `Open_binary` verbatim byte streaming on Windows hosts.
+
+## WebAssembly WASI and Freestanding System Semantics
+
+1. On all WebAssembly targets (`wasm32-*` and `wasm64-*`), `Sys.word_size` evaluates to `64`, `Sys.int_size` evaluates to `63`, `Nativeint.size` evaluates to `64`, and `Sys.big_endian` evaluates to `false`.
+2. On WASI targets (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`), `Sys.os_type` evaluates to `"Unix"` (`Sys.unix = true`), `Filename.dir_sep` is `"/"`, channels stream binary LF bytes without CRLF translation, and `Filename.get_temp_dir_name ()` falls back cleanly to `"."` when `"/tmp"` is not preopened in the capability sandbox.
+3. On freestanding WebAssembly (`wasm32-unknown-unknown` and `wasm64-unknown-unknown`), standard output/error channel flushes, monotonic/wall-clock queries (`Sys.time`, `Unix.gettimeofday`), and PRNG seeding (`Random.self_init`) route through clean `"olang_host"` host imports without invoking unsupported OS traps.

@@ -11,6 +11,7 @@ use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::compare::{CustomFixedLength, CustomOperations};
+use crate::domain::AbiPtr64;
 use crate::gc_major::MajorHeap;
 use crate::ports::OsMemoryPort;
 use crate::value::{CONT_TAG_BYTE, RuntimeValue, compute_string_layout};
@@ -96,9 +97,9 @@ static NATIVEINT_FIXED_LEN: CustomFixedLength = CustomFixedLength {
 ///
 /// # Safety
 /// Caller must pass valid live 2-word `Custom_tag` `int32` blocks.
-unsafe extern "C" fn custom_int32_compare(v1: isize, v2: isize) -> i32 {
-    let p1 = std::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v1.to_ne_bytes()));
-    let p2 = std::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v2.to_ne_bytes()));
+unsafe extern "C" fn custom_int32_compare(v1: i64, v2: i64) -> i32 {
+    let p1 = AbiPtr64::<u64>::from_raw_u64(v1.cast_unsigned()).as_const_ptr();
+    let p2 = AbiPtr64::<u64>::from_raw_u64(v2.cast_unsigned()).as_const_ptr();
     // SAFETY: Payload starts at `Field(v, 1)`.
     let a = unsafe { p1.add(1).cast::<i32>().read_unaligned() };
     // SAFETY: Payload starts at `Field(v, 1)`.
@@ -120,11 +121,11 @@ unsafe extern "C" fn custom_int32_compare(v1: isize, v2: isize) -> i32 {
 ///
 /// # Safety
 /// Caller must pass a valid live 2-word `Custom_tag` `int32` block.
-unsafe extern "C" fn custom_int32_hash(v: isize) -> isize {
-    let p = std::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v.to_ne_bytes()));
+unsafe extern "C" fn custom_int32_hash(v: i64) -> i64 {
+    let p = AbiPtr64::<u64>::from_raw_u64(v.cast_unsigned()).as_const_ptr();
     // SAFETY: Payload starts at `Field(v, 1)`.
     let n = unsafe { p.add(1).cast::<i32>().read_unaligned() };
-    isize::try_from(n).unwrap_or(0)
+    i64::from(n)
 }
 
 /// Structural comparison hook for `_j` / `_n` 64-bit signed integer custom blocks.
@@ -138,9 +139,9 @@ unsafe extern "C" fn custom_int32_hash(v: isize) -> isize {
 ///
 /// # Safety
 /// Caller must pass valid live 2-word `Custom_tag` `int64`/`nativeint` blocks.
-unsafe extern "C" fn custom_int64_compare(v1: isize, v2: isize) -> i32 {
-    let p1 = std::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v1.to_ne_bytes()));
-    let p2 = std::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v2.to_ne_bytes()));
+unsafe extern "C" fn custom_int64_compare(v1: i64, v2: i64) -> i32 {
+    let p1 = AbiPtr64::<u64>::from_raw_u64(v1.cast_unsigned()).as_const_ptr();
+    let p2 = AbiPtr64::<u64>::from_raw_u64(v2.cast_unsigned()).as_const_ptr();
     // SAFETY: Word 1 holds signed 64-bit integer payload.
     let a = unsafe { p1.add(1).cast::<i64>().read_unaligned() };
     // SAFETY: Word 1 holds signed 64-bit integer payload.
@@ -162,12 +163,12 @@ unsafe extern "C" fn custom_int64_compare(v1: isize, v2: isize) -> i32 {
 ///
 /// # Safety
 /// Caller must pass a valid live 2-word `Custom_tag` `int64`/`nativeint` block.
-const unsafe extern "C" fn custom_int64_hash(v: isize) -> isize {
-    let p = std::ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v.to_ne_bytes()));
+unsafe extern "C" fn custom_int64_hash(v: i64) -> i64 {
+    let p = AbiPtr64::<u64>::from_raw_u64(v.cast_unsigned()).as_const_ptr();
     // SAFETY: Word 1 holds signed 64-bit integer payload.
     let n = unsafe { p.add(1).cast::<u64>().read_unaligned() };
     let folded = n ^ (n >> 32);
-    isize::from_ne_bytes(folded.to_ne_bytes())
+    folded.cast_signed()
 }
 
 /// Canonical `custom_operations` vtable for boxed OCaml `int32` (`"_i"`).
@@ -603,7 +604,7 @@ impl EncoderState {
 unsafe fn encode_custom_block(enc: &mut EncoderState, blk: RuntimeValue) -> OlangResult<()> {
     let ptr = blk.as_block_ptr()?;
     // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
-    let ops = unsafe { ptr.cast::<*const CustomOperations>().read() };
+    let ops = AbiPtr64::<CustomOperations>::from_raw_u64(unsafe { ptr.read() }).as_const_ptr();
     if ops.is_null() {
         return Err(OlangError::RuntimeFault {
             subsystem: "marshal",

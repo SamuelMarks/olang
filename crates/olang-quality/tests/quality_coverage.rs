@@ -13,8 +13,10 @@ use olang_quality::{
         measure_llvm_cov_summary_str,
     },
     doc_audit::{
-        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_powershell_source,
-        audit_python_source, audit_rust_source, audit_workspace_docs, is_stdlib_ocaml_unit,
+        audit_c_header_source, audit_irdl_source, audit_js_ts_module_source,
+        audit_ocaml_unit_source, audit_powershell_source, audit_python_source, audit_rust_source,
+        audit_wat_source, audit_wit_source, audit_workspace_docs, is_js_or_ts_module,
+        is_stdlib_ocaml_unit,
     },
     hygiene::{audit_cargo_lock_bans, audit_rust_hygiene, audit_workspace_hygiene},
     normalize_repo_rel_path,
@@ -512,12 +514,18 @@ fn doc_auditor_workspace_errors_cover_all_branches() -> OlangResult<()> {
         ("/e/a.irdl.mlir", b"irdl.dialect @x {}".as_slice()),
         ("/e/a.h", b"int x;".as_slice()),
         ("/e/stdlib/a.ml", b"let x = 1".as_slice()),
+        ("/e/a.mjs", b"export const X = 1;".as_slice()),
+        ("/e/a.wat", b"(module)".as_slice()),
+        ("/e/a.wit", b"package a:b;".as_slice()),
         ("/e/u.rs", &[0xFF_u8]),
         ("/e/u.py", &[0xFF_u8]),
         ("/e/u.ps1", &[0xFF_u8]),
         ("/e/u.irdl.mlir", &[0xFF_u8]),
         ("/e/u.h", &[0xFF_u8]),
         ("/e/stdlib/u.ml", &[0xFF_u8]),
+        ("/e/u.mjs", &[0xFF_u8]),
+        ("/e/u.wat", &[0xFF_u8]),
+        ("/e/u.wit", &[0xFF_u8]),
     ] {
         let efs = InMemoryFs::new();
         efs.write_bytes(Path::new(bad_path), bad_bytes)?;
@@ -878,6 +886,9 @@ fn shields_missing_and_utf8_errors_cover_all_branches() -> OlangResult<()> {
         "/f/c.irdl.mlir",
         "/f/d.h",
         "/f/stdlib/e.ml",
+        "/f/g.mjs",
+        "/f/h.wat",
+        "/f/i.wit",
     ] {
         let ffs = InMemoryFs::new();
         ffs.write_bytes(Path::new(bad_file), &[0xFF_u8])?;
@@ -1049,4 +1060,233 @@ fn workspace_path_classification_covers_all_branches() -> OlangResult<()> {
             && measure_workspace_doc_coverage(Path::new("/c"), &vfs)?.percent_bps == 10_000,
         "ephemeral caches and profiles ignored across spdx, doc_audit, hygiene, and shields",
     )
+}
+
+/// Exercises `.mjs`, `.js`, `.d.ts`, and `.ts` `JSDoc`/`TSDoc` auditing across valid and invalid exports.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn js_and_ts_module_doc_auditors_cover_all_branches() -> OlangResult<()> {
+    check(
+        is_js_or_ts_module("sdk/olang.mjs")
+            && is_js_or_ts_module("sdk/olang.js")
+            && is_js_or_ts_module("sdk/olang.d.ts")
+            && is_js_or_ts_module("sdk/olang.ts")
+            && !is_js_or_ts_module("sdk/olang.wasm"),
+        "is_js_or_ts_module extension predicates",
+    )?;
+
+    let valid_mjs = r"/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
+/**
+ * Browser ES module wrapper for olang-frontend.wasm.
+ */
+
+/** Exported constant version string. */
+export const VERSION = '0.0.2';
+
+/**
+ * Frontend class wrapper.
+ */
+export class OlangFrontend {}
+
+/**
+ * Runs a side-effecting reset without returning a value.
+ * @param this - ignored receiver.
+ * @param _unused - ignored underscore parameter.
+ * @param {object} opts - reset configuration.
+ */
+export function resetState(this, _unused, opts = { a: [1, 2] }) {
+  if (!opts) {
+    return ;
+  }
+  const inner = { ok: true };
+}
+
+/**
+ * Multi-line async factory returning an instance.
+ * @param {string} wasmUrl - URL of the wasm binary.
+ * @param {(msg: string) => void} onLog - logger callback.
+ * @param {...string} flags - extra flags.
+ * @returns {Promise<OlangFrontend>} instantiated frontend.
+ */
+export async function createFrontend(
+  wasmUrl,
+  onLog,
+  ...flags
+) {
+  if (flags.length > 0) {
+    onLog(wasmUrl);
+  }
+  return new OlangFrontend();
+}
+
+export { OlangFrontend as DefaultFrontend };
+";
+    audit_js_ts_module_source(Path::new("olang.mjs"), valid_mjs)?;
+
+    let valid_dts = r"/* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
+/** Single-line module TSDoc header. */
+/** Result record interface. */
+export interface CheckResult { ok: boolean; }
+/** Diagnostic severity union. */
+export type Severity = 'error' | 'warning';
+/** Disposes resources synchronously. */
+export declare function dispose(): void;
+/** Flushes async state. */
+export declare async function flushAsync(): Promise<void>;
+/**
+ * Checks OCaml source code.
+ * @param $src - UTF-8 OCaml source string.
+ * @param opts - generic map option.
+ * @return {CheckResult} structured diagnostics.
+ */
+export declare function $check_source<T>(
+  $src: string,
+  opts?: Map<string, Array<T>>,
+): CheckResult;
+/**
+ * Invokes a typed callback.
+ * @param cb - nested arrow callback.
+ */
+export declare function runWithCallback
+  (cb: (a: number) => void): void;
+/** Void declaration before another export without braces. */
+export declare function bareDecl()
+/** Exported flag after bareDecl. */
+export const READY: boolean = true;
+";
+    audit_js_ts_module_source(Path::new("olang.d.ts"), valid_dts)?;
+
+    let bad_js_cases = [
+        "export const NO_MOD_DOC = 1;",
+        "/** Mod. */\n\nexport const UNDOC = 1;",
+        "/** Mod. */\n/** Fn. */\nexport function () {}",
+        "/** Mod. */\n/** Fn. */\nexport function unclosed(\n  x",
+        "/** Mod. */\n/** Fn. @param other - wrong. */\nexport function f(x) {}",
+        "/** Mod. */\n/** Fn. @param x - ok. */\nexport function f(x) {\n  return x;\n}",
+        "/** Mod. */\n/** Fn. @param x - ok. */\nexport declare function f(x: number): number;",
+    ];
+    for snippet in &bad_js_cases {
+        check(
+            audit_js_ts_module_source(Path::new("bad.mjs"), snippet).is_err(),
+            "invalid JS/TS JSDoc rejected",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises `.wat`, `.wit`, and `.wat` `SPEC:` provenance auditing across valid and invalid inputs.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wat_and_wit_doc_and_spec_auditors_cover_all_branches() -> OlangResult<()> {
+    let valid_wat = r#";; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+;;===--- sample.wat ---===;;
+;; Top-level WebAssembly module.
+(module
+  (func $internal_helper (param i32) (result i32)
+    local.get 0)
+  ;; Exported 64-bit addition entrypoint.
+  (func $add (export "add") (param i64 i64) (result i64)
+    local.get 0
+    local.get 1
+    i64.add)
+)
+"#;
+    audit_wat_source(Path::new("sample.wat"), valid_wat)?;
+    for bad_wat in [
+        "(module)",
+        ";;===--- banner ---===;;\n\n(module)",
+        ";;===--- banner ---===;;\n;; Mod.\n(module\n\n  (func (export \"f\"))\n)",
+        "(module)\n;;===--- banner after line 0 ---===;;",
+    ] {
+        check(
+            audit_wat_source(Path::new("bad.wat"), bad_wat).is_err(),
+            "invalid WAT doc rejected",
+        )?;
+    }
+
+    let component_wit = r"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+/// Clean-room OCaml WebAssembly component package.
+package olang:runtime@0.1.0;
+
+/// Host diagnostics interface.
+interface diagnostics {
+  /// Severity level enum.
+  enum level { info, err }
+  /// Source span record.
+  record span { line: u32 }
+  /// Outcome variant.
+  variant outcome { ok, fail(string) }
+  /// Resets host buffers without parameters.
+  reset: func();
+  /// Ignores anonymous colon token gracefully.
+  anon: func(: u32);
+  /// Emits `msg` at `lvl` and returns accepted byte count.
+  emit: func(msg: string, lvl: level) -> u32;
+}
+
+/// Exported component world.
+world olang-component {
+  /// Exported sub-interface.
+  export interface guest {
+    /// Evaluates `src` -> formatted string.
+    export eval: func(src: string) -> string;
+  }
+}
+";
+    audit_wit_source(Path::new("runtime.wit"), component_wit)?;
+    for rejected_wit in [
+        "// no package header\n",
+        "package olang:bad;\n",
+        "/// Pkg.\npackage olang:p;\ninterface undoc {}\n",
+        "/// Pkg.\npackage olang:p;\n/// Iface.\ninterface i {\n  /// Malformed.\n  f: func(x: u32\n}\n",
+        "/// Pkg.\npackage olang:p;\n/// Iface.\ninterface i {\n  /// Missing param name.\n  f: func(secret: u32);\n}\n",
+        "/// Pkg.\npackage olang:p;\n/// Iface.\ninterface i {\n  /// Mentions x only.\n  f: func(x: u32) -> u32;\n}\n",
+    ] {
+        check(
+            audit_wit_source(Path::new("bad.wit"), rejected_wit).is_err(),
+            "invalid WIT doc rejected",
+        )?;
+    }
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(
+        Path::new("/w/specs/06.md"),
+        b"<!-- SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception -->\n# Wasm Eh\n",
+    )?;
+    vfs.write_bytes(
+        Path::new("/w/tests/lit/WASM/eh.wat"),
+        format!(
+            ";; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n;; SPEC: specs/06.md#wasm-eh\n{}",
+            valid_wat.trim_start_matches(";; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n")
+        )
+        .as_bytes(),
+    )?;
+    vfs.write_bytes(Path::new("/w/sdk/olang.mjs"), valid_mjs_bytes())?;
+    vfs.write_bytes(Path::new("/w/wit/runtime.wit"), component_wit.as_bytes())?;
+    check(
+        audit_workspace_spdx(Path::new("/w"), &vfs)? == 4
+            && audit_workspace_docs(Path::new("/w"), &vfs)? == 3
+            && measure_workspace_doc_coverage(Path::new("/w"), &vfs)?.percent_bps == 10_000,
+        "virtual workspace audits .mjs, .wat (with SPEC:), and .wit",
+    )?;
+    vfs.write_bytes(
+        Path::new("/w/tests/lit/WASM/no_spec.wat"),
+        b";; SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n;;===--- x ---===;;\n;; M.\n(module)\n",
+    )?;
+    check(
+        audit_workspace_spdx(Path::new("/w"), &vfs).is_err(),
+        "WAT file in tests/lit without SPEC: rejected",
+    )
+}
+
+/// Returns a minimal valid SPDX + `JSDoc` `.mjs` module byte slice for workspace tests.
+///
+/// # Returns
+/// Static UTF-8 `.mjs` byte slice.
+const fn valid_mjs_bytes() -> &'static [u8] {
+    b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n/** Module doc. */\n/** Exported constant. */\nexport const OK = 1;\n"
 }

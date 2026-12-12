@@ -6,14 +6,23 @@ use std::path::{Path, PathBuf};
 use olang_codegen::{DebugInfoMode, LtoMode};
 use olang_error::{OlangError, OlangResult};
 use olang_types::{
+    WasmBindingsMode, WasmEhMode, WasmExecModel, WasmFiberMode, WasmMemoryBounds,
+    WasmMemorySharing, WasmOptMode, WasmPageCount, WasmStackBytes,
     compiler::{
-        DriverOutputKind, MsvcCrtLinkage, OptimizationLevel, PgoMode, TargetCpuPolicy, TargetTriple,
+        DriverOutputKind, MsvcCrtLinkage, OptimizationLevel, PgoMode, TargetAbiEnv,
+        TargetArchFamily, TargetCpuPolicy, TargetTriple,
     },
     paths::NonEmptyText,
 };
 
+/// Default `wasm32-wasip1-threads` shared linear-memory maximum (`256 MiB` = `268,435,456` bytes).
+pub const DEFAULT_WASM_SHARED_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Minimum `wasm32-wasip1-threads` shared linear-memory initial capacity (`16 MiB` = `16,777,216` bytes).
+pub const DEFAULT_WASM_SHARED_MIN_INITIAL_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Policy governing whether `stdlib` is automatically opened and linked.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StdlibLinkMode {
     /// Automatically include and link the clean-room `stdlib` archive (default).
     #[default]
@@ -58,17 +67,47 @@ impl LinkerOverride {
 }
 
 /// Records how `OlangDriverArgs::debug_info` was requested on the CLI.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum DebugFlagOrigin {
     /// Debug info was left disabled or explicitly pinned via `-gcodeview` / `-gdwarf-4`.
     #[default]
     ExplicitMode,
-    /// Generic `-g` was passed and should select `CodeViewPdb` on COFF/PE or `DwarfLineTables` on ELF/Mach-O.
+    /// Generic `-g` was passed and should select `CodeViewPdb` on COFF/PE or `DwarfLineTables` on ELF/Mach-O/`WebAssembly`.
     AutoFromDashG,
 }
 
+/// Symbol export policy forwarded to `wasm-ld` (`--wasm-export` vs `--wasm-export-all`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WasmExportPolicy {
+    /// Export only `_start`/`_initialize`, runtime helpers, `[@@wasm_export]`, and `--wasm-export=<sym>`.
+    #[default]
+    ExplicitOnly,
+    /// Pass `--export-all` to `wasm-ld` (`--wasm-export-all`).
+    ExportAll,
+}
+
+/// DWARF custom-section placement policy on `WebAssembly` (`--wasm-split-dwarf`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WasmDwarfSplitMode {
+    /// Keep `.debug_*` custom sections inline inside `<out>.wasm` (when `-g` is active).
+    #[default]
+    InlineSections,
+    /// Split `.debug_*` custom sections into `<out>.debug.wasm` and link via `external_debug_info`.
+    SplitDebugFile,
+}
+
+/// Companion `WebAssembly` Text (`.wat`) emission policy (`--emit-wat`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WasmWatEmitMode {
+    /// Do not emit a `.wat` disassembly file alongside `<out>.wasm`.
+    #[default]
+    Disabled,
+    /// Emit `<stem>.wat` via `wasm2wat`, `wasm-tools print`, or `wasm-opt -S`.
+    EmitWat,
+}
+
 /// Companion OCaml 5.5.2 system library requested via `.cmxa` or `.cma` archive inputs.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum CompanionLibrary {
     /// System call library (`unix.cmxa` / `unix.cma`).
     Unix,
@@ -105,8 +144,10 @@ pub enum DriverInput {
     Implementation(PathBuf),
     /// C FFI stub source file (`.c`).
     CSource(PathBuf),
-    /// Precompiled native object or static archive (`.o`, `.a`, `.obj`, or `.lib`).
+    /// Precompiled native/Wasm object or static archive (`.o`, `.a`, `.obj`, `.lib`, or `.wasm`).
     NativeObject(PathBuf),
+    /// WASI Preview 2 WIT interface definition file (`.wit`).
+    WitInterface(PathBuf),
     /// Companion system library archive (`unix.cmxa`, `str.cmxa`, `threads.cmxa`, `runtime_events.cmxa`).
     CompanionArchive(CompanionLibrary),
 }
@@ -148,11 +189,12 @@ impl DriverInput {
             Some("mli") => Ok(Self::Interface(path.to_path_buf())),
             Some("ml") => Ok(Self::Implementation(path.to_path_buf())),
             Some("c") => Ok(Self::CSource(path.to_path_buf())),
-            Some("o" | "a" | "obj" | "lib") => Ok(Self::NativeObject(path.to_path_buf())),
+            Some("o" | "a" | "obj" | "lib" | "wasm") => Ok(Self::NativeObject(path.to_path_buf())),
+            Some("wit") => Ok(Self::WitInterface(path.to_path_buf())),
             _ => Err(OlangError::CliUsage {
                 tool: "olang",
                 message: format!(
-                    "unsupported input file '{raw}' (expected .mli, .ml, .c, .o, .a, .obj, .lib, or companion .cmxa/.cma)"
+                    "unsupported input file '{raw}' (expected .mli, .ml, .c, .o, .a, .obj, .lib, .wasm, .wit, or companion .cmxa/.cma)"
                 ),
             }),
         }
@@ -188,6 +230,32 @@ pub struct OlangDriverArgs {
     pub linker_override: LinkerOverride,
     /// Windows MSVC CRT linkage mode (`-mscrt=md` / `-mscrt=mt`, default `DynamicMd`).
     pub msvc_crt: MsvcCrtLinkage,
+    /// Optional `WebAssembly` execution model override (`--wasm-exec-model=command|reactor`).
+    pub wasm_exec_model: Option<WasmExecModel>,
+    /// Optional `WebAssembly` initial linear-memory byte size (`--wasm-initial-memory=<bytes>`).
+    pub wasm_initial_memory_bytes: Option<u64>,
+    /// Optional `WebAssembly` maximum linear-memory byte size (`--wasm-max-memory=<bytes>`).
+    pub wasm_max_memory_bytes: Option<u64>,
+    /// Validated `WebAssembly` linear shadow-stack size (`--wasm-stack-size=<bytes>`, default `8 MiB`).
+    pub wasm_stack_bytes: WasmStackBytes,
+    /// Additional exported `WebAssembly` symbols (`--wasm-export=<symbol>`).
+    pub wasm_exports: Vec<String>,
+    /// Symbol export policy (`ExplicitOnly` vs `ExportAll` via `--wasm-export-all`).
+    pub wasm_export_policy: WasmExportPolicy,
+    /// Post-link `Binaryen` `wasm-opt` optimization policy (`--wasm-opt` / `--no-wasm-opt`).
+    pub wasm_opt_mode: WasmOptMode,
+    /// OCaml 5 algebraic effect fiber strategy on `WebAssembly` (`--wasm-effects=auto|asyncify|wasmfx|trap`).
+    pub wasm_fiber_mode: WasmFiberMode,
+    /// OCaml exception unwinding strategy on `WebAssembly` (`--wasm-eh=native|asyncify`).
+    pub wasm_eh_mode: WasmEhMode,
+    /// DWARF custom-section split policy (`--wasm-split-dwarf`).
+    pub wasm_dwarf_mode: WasmDwarfSplitMode,
+    /// Host bindings emission mode (`--emit-js` / `--emit-bindings` / `--emit-wit`).
+    pub wasm_bindings_mode: WasmBindingsMode,
+    /// Companion `.wat` disassembly emission mode (`--emit-wat`).
+    pub wasm_wat_mode: WasmWatEmitMode,
+    /// Optional explicit WASI sysroot directory (`--wasi-sysroot=<dir>`).
+    pub wasi_sysroot: Option<PathBuf>,
     /// Optional `-w <spec>` warning filter specification.
     pub warning_spec: Option<String>,
     /// Optional `-warn-error <spec>` fatal warning specification.
@@ -213,6 +281,72 @@ impl OlangDriverArgs {
             DebugFlagOrigin::AutoFromDashG => DebugInfoMode::default_for_g_flag(triple),
         }
     }
+
+    /// Resolves the active [`WasmExecModel`] for `triple` (`Reactor` on freestanding, `Command` on WASI).
+    ///
+    /// # Arguments
+    /// * `triple` - Resolved target [`TargetTriple`].
+    ///
+    /// # Returns
+    /// Effective [`WasmExecModel`].
+    #[must_use]
+    pub fn effective_wasm_exec_model(&self, triple: &TargetTriple) -> WasmExecModel {
+        self.wasm_exec_model
+            .unwrap_or_else(|| WasmExecModel::default_for_abi(triple.abi_env()))
+    }
+
+    /// Validates `WebAssembly` initial/maximum linear-memory bounds and stack headroom for `triple`.
+    ///
+    /// # Arguments
+    /// * `triple` - Target [`TargetTriple`].
+    ///
+    /// # Returns
+    /// Validated [`WasmMemoryBounds`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if page multiples are violated, `initial <= stack_size`, or `initial > maximum`.
+    pub fn effective_wasm_memory_bounds(
+        &self,
+        triple: &TargetTriple,
+    ) -> OlangResult<WasmMemoryBounds> {
+        let arch = triple.arch_family();
+        let stack_b = self.wasm_stack_bytes.bytes();
+        if let Some(explicit_init) = self.wasm_initial_memory_bytes
+            && explicit_init <= stack_b
+        {
+            return Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!(
+                    "--wasm-initial-memory ({explicit_init} bytes) must strictly exceed --wasm-stack-size ({stack_b} bytes)"
+                ),
+            });
+        }
+        if triple.abi_env() == TargetAbiEnv::WasiPreview1Threads {
+            let max_b = self
+                .wasm_max_memory_bytes
+                .unwrap_or(DEFAULT_WASM_SHARED_MAX_MEMORY_BYTES);
+            let default_init = stack_b
+                .saturating_add(8 * 1024 * 1024)
+                .max(DEFAULT_WASM_SHARED_MIN_INITIAL_BYTES);
+            let init_b = self.wasm_initial_memory_bytes.unwrap_or(default_init);
+            let init_pages = WasmPageCount::from_exact_bytes(init_b, arch)?;
+            let max_pages = WasmPageCount::from_exact_bytes(max_b, arch)?;
+            return WasmMemoryBounds::new(
+                Some(init_pages),
+                Some(max_pages),
+                WasmMemorySharing::SharedThreads,
+            );
+        }
+        let init_pages = self
+            .wasm_initial_memory_bytes
+            .map(|b| WasmPageCount::from_exact_bytes(b, arch))
+            .transpose()?;
+        let max_pages = self
+            .wasm_max_memory_bytes
+            .map(|b| WasmPageCount::from_exact_bytes(b, arch))
+            .transpose()?;
+        WasmMemoryBounds::new(init_pages, max_pages, WasmMemorySharing::Unshared)
+    }
 }
 
 /// Top-level command parsed from `olang` CLI arguments.
@@ -220,7 +354,7 @@ impl OlangDriverArgs {
 pub enum OlangDriverCommand {
     /// Print compiler version banner (`-version`, `--version`, or `-vnum`).
     ShowVersion,
-    /// Execute compilation and/or native linking.
+    /// Execute compilation and/or native/`WebAssembly` linking.
     Compile(Box<OlangDriverArgs>),
 }
 
@@ -242,6 +376,24 @@ fn take_next_value<'a>(
     iter.next().cloned().ok_or_else(|| OlangError::CliUsage {
         tool: "olang",
         message: format!("missing value after '{flag}'"),
+    })
+}
+
+/// Parses a `u64` integer value for a CLI byte-size flag.
+///
+/// # Arguments
+/// * `flag` - CLI flag label for diagnostics.
+/// * `raw` - Raw decimal integer string.
+///
+/// # Returns
+/// Parsed `u64` byte count.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `raw` is not a valid unsigned 64-bit integer.
+fn parse_u64_cli_bytes(flag: &str, raw: &str) -> OlangResult<u64> {
+    raw.parse::<u64>().map_err(|_| OlangError::CliUsage {
+        tool: "olang",
+        message: format!("invalid byte count '{raw}' for '{flag}'"),
     })
 }
 
@@ -284,11 +436,13 @@ fn parse_cpu_policy_flag(tok: &str) -> OlangResult<TargetCpuPolicy> {
             "native" => Ok(TargetCpuPolicy::HostNative),
             "x86-64-v3" => Ok(TargetCpuPolicy::X86_64V3Avx2Fma),
             "arm64-neon-lse" | "armv8.1-a" => Ok(TargetCpuPolicy::Arm64NeonLse),
+            "wasm-relaxed-simd" => Ok(TargetCpuPolicy::WasmRelaxedSimd),
+            "wasm-simd128" => Ok(TargetCpuPolicy::WasmSimd128TailCall),
             "generic" | "x86-64" => Ok(TargetCpuPolicy::GenericBaseline),
             other => Err(OlangError::CliUsage {
                 tool: "olang",
                 message: format!(
-                    "unsupported -march value '{other}' (expected native, x86-64-v3, arm64-neon-lse, or generic)"
+                    "unsupported -march value '{other}' (expected native, x86-64-v3, arm64-neon-lse, wasm-relaxed-simd, wasm-simd128, or generic)"
                 ),
             }),
         };
@@ -335,6 +489,166 @@ fn parse_pgo_flag(tok: &str) -> OlangResult<PgoMode> {
         });
     }
     Ok(PgoMode::ProfileUse(PathBuf::from(prof)))
+}
+
+/// Applies a `WebAssembly`-specific CLI flag token onto `args`.
+///
+/// # Arguments
+/// * `tok` - Current CLI flag token.
+/// * `iter` - Remaining CLI argument iterator.
+/// * `args` - Mutable [`OlangDriverArgs`] accumulator.
+///
+/// # Returns
+/// `Ok(true)` if `tok` was consumed, `Ok(false)` if not a `WebAssembly` flag.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid `WebAssembly` flag values.
+fn apply_wasm_cli_flag<'a>(
+    tok: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    args: &mut OlangDriverArgs,
+) -> OlangResult<bool> {
+    if let Some(raw) = tok
+        .strip_prefix("--wasm-exec-model=")
+        .or_else(|| tok.strip_prefix("-mexec-model="))
+    {
+        args.wasm_exec_model = Some(WasmExecModel::from_cli_value(raw)?);
+    } else if tok == "--wasm-exec-model" {
+        let raw = take_next_value("--wasm-exec-model", iter)?;
+        args.wasm_exec_model = Some(WasmExecModel::from_cli_value(&raw)?);
+    } else if apply_wasm_memory_or_export_flag(tok, iter, args)? {
+        // Memory/stack/export flag applied.
+    } else if tok == "--wasm-opt" {
+        args.wasm_opt_mode = WasmOptMode::O3;
+    } else if let Some(raw) = tok.strip_prefix("--wasm-opt=") {
+        args.wasm_opt_mode = WasmOptMode::from_cli_value(raw)?;
+    } else if tok == "--no-wasm-opt" {
+        args.wasm_opt_mode = WasmOptMode::Disabled;
+    } else if let Some(raw) = tok.strip_prefix("--wasm-effects=") {
+        args.wasm_fiber_mode = WasmFiberMode::from_cli_value(raw)?;
+    } else if tok == "--wasm-effects" {
+        let raw = take_next_value("--wasm-effects", iter)?;
+        args.wasm_fiber_mode = WasmFiberMode::from_cli_value(&raw)?;
+    } else if let Some(raw) = tok.strip_prefix("--wasm-eh=") {
+        args.wasm_eh_mode = WasmEhMode::from_cli_value(raw)?;
+    } else if tok == "--wasm-eh" {
+        let raw = take_next_value("--wasm-eh", iter)?;
+        args.wasm_eh_mode = WasmEhMode::from_cli_value(&raw)?;
+    } else if tok == "--wasm-relaxed-simd" {
+        args.cpu_policy = TargetCpuPolicy::WasmRelaxedSimd;
+    } else if tok == "--wasm-split-dwarf" {
+        args.wasm_dwarf_mode = WasmDwarfSplitMode::SplitDebugFile;
+    } else if matches!(tok, "--emit-js" | "--emit-bindings") {
+        args.wasm_bindings_mode = args.wasm_bindings_mode.with_esm_ts();
+    } else if tok == "--emit-wit" {
+        args.wasm_bindings_mode = args.wasm_bindings_mode.with_wit();
+    } else if tok == "--emit-wat" {
+        args.wasm_wat_mode = WasmWatEmitMode::EmitWat;
+    } else if let Some(dir) = tok.strip_prefix("--wasi-sysroot=") {
+        set_wasi_sysroot_arg(dir, args)?;
+    } else if tok == "--wasi-sysroot" {
+        let dir = take_next_value("--wasi-sysroot", iter)?;
+        set_wasi_sysroot_arg(&dir, args)?;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Validates and stores `--wasi-sysroot` onto `args`.
+///
+/// # Arguments
+/// * `raw` - Raw sysroot directory string.
+/// * `args` - Mutable [`OlangDriverArgs`] accumulator.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `raw` is empty.
+fn set_wasi_sysroot_arg(raw: &str, args: &mut OlangDriverArgs) -> OlangResult<()> {
+    if raw.trim().is_empty() {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("empty directory in '--wasi-sysroot'"),
+        });
+    }
+    args.wasi_sysroot = Some(PathBuf::from(raw));
+    Ok(())
+}
+
+/// Applies `--wasm-initial-memory`, `--wasm-max-memory`, `--wasm-stack-size`, and `--wasm-export*` flags.
+///
+/// # Arguments
+/// * `tok` - Current CLI flag token.
+/// * `iter` - Remaining CLI argument iterator.
+/// * `args` - Mutable [`OlangDriverArgs`] accumulator.
+///
+/// # Returns
+/// `Ok(true)` if `tok` was handled, `Ok(false)` otherwise.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid byte multiples or empty export names.
+fn apply_wasm_memory_or_export_flag<'a>(
+    tok: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    args: &mut OlangDriverArgs,
+) -> OlangResult<bool> {
+    if let Some(raw) = tok.strip_prefix("--wasm-initial-memory=") {
+        let b = parse_u64_cli_bytes("--wasm-initial-memory", raw)?;
+        let _ = WasmPageCount::from_exact_bytes(b, TargetArchFamily::Wasm64)?;
+        args.wasm_initial_memory_bytes = Some(b);
+    } else if tok == "--wasm-initial-memory" {
+        let raw = take_next_value("--wasm-initial-memory", iter)?;
+        let b = parse_u64_cli_bytes("--wasm-initial-memory", &raw)?;
+        let _ = WasmPageCount::from_exact_bytes(b, TargetArchFamily::Wasm64)?;
+        args.wasm_initial_memory_bytes = Some(b);
+    } else if let Some(raw) = tok.strip_prefix("--wasm-max-memory=") {
+        let b = parse_u64_cli_bytes("--wasm-max-memory", raw)?;
+        let _ = WasmPageCount::from_exact_bytes(b, TargetArchFamily::Wasm64)?;
+        args.wasm_max_memory_bytes = Some(b);
+    } else if tok == "--wasm-max-memory" {
+        let raw = take_next_value("--wasm-max-memory", iter)?;
+        let b = parse_u64_cli_bytes("--wasm-max-memory", &raw)?;
+        let _ = WasmPageCount::from_exact_bytes(b, TargetArchFamily::Wasm64)?;
+        args.wasm_max_memory_bytes = Some(b);
+    } else if let Some(raw) = tok.strip_prefix("--wasm-stack-size=") {
+        args.wasm_stack_bytes =
+            WasmStackBytes::new(parse_u64_cli_bytes("--wasm-stack-size", raw)?)?;
+    } else if tok == "--wasm-stack-size" {
+        let raw = take_next_value("--wasm-stack-size", iter)?;
+        args.wasm_stack_bytes =
+            WasmStackBytes::new(parse_u64_cli_bytes("--wasm-stack-size", &raw)?)?;
+    } else if let Some(sym) = tok.strip_prefix("--wasm-export=") {
+        push_validated_wasm_export(sym, args)?;
+    } else if tok == "--wasm-export" {
+        let sym = take_next_value("--wasm-export", iter)?;
+        push_validated_wasm_export(&sym, args)?;
+    } else if tok == "--wasm-export-all" {
+        args.wasm_export_policy = WasmExportPolicy::ExportAll;
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Validates and appends a `--wasm-export` symbol name onto `args.wasm_exports`.
+///
+/// # Arguments
+/// * `sym` - Candidate export symbol string.
+/// * `args` - Mutable [`OlangDriverArgs`] accumulator.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `sym` is blank.
+fn push_validated_wasm_export(sym: &str, args: &mut OlangDriverArgs) -> OlangResult<()> {
+    let trimmed = sym.trim();
+    if trimmed.is_empty() {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("empty symbol in '--wasm-export'"),
+        });
+    }
+    if !args.wasm_exports.iter().any(|e| e == trimmed) {
+        args.wasm_exports.push(trimmed.to_owned());
+    }
+    Ok(())
 }
 
 /// Applies a codegen/linker optimization or target flag token onto `args`.
@@ -385,10 +699,51 @@ fn apply_extended_codegen_flag<'a>(
         args.linker_override = LinkerOverride::from_cli_value(ld_val)?;
     } else if let Some(crt_val) = tok.strip_prefix("-mscrt=") {
         args.msvc_crt = MsvcCrtLinkage::from_cli_value(crt_val)?;
+    } else if apply_wasm_cli_flag(tok, iter, args)? {
+        // WebAssembly CLI flag applied.
     } else {
         return Ok(false);
     }
     Ok(true)
+}
+
+/// Constructs default [`OlangDriverArgs`] prior to CLI token folding.
+///
+/// # Returns
+/// Baseline [`OlangDriverArgs`].
+fn default_driver_args() -> OlangDriverArgs {
+    OlangDriverArgs {
+        output_kind: DriverOutputKind::NativeExecutable,
+        output_path: None,
+        target_triple: None,
+        include_dirs: Vec::new(),
+        stdlib_mode: StdlibLinkMode::LinkStdlib,
+        opt_level: OptimizationLevel::O2,
+        debug_info: DebugInfoMode::Disabled,
+        debug_origin: DebugFlagOrigin::ExplicitMode,
+        lto_mode: LtoMode::Disabled,
+        cpu_policy: TargetCpuPolicy::GenericBaseline,
+        pgo_mode: PgoMode::Disabled,
+        linker_override: LinkerOverride::Auto,
+        msvc_crt: MsvcCrtLinkage::DynamicMd,
+        wasm_exec_model: None,
+        wasm_initial_memory_bytes: None,
+        wasm_max_memory_bytes: None,
+        wasm_stack_bytes: WasmStackBytes::default(),
+        wasm_exports: Vec::new(),
+        wasm_export_policy: WasmExportPolicy::ExplicitOnly,
+        wasm_opt_mode: WasmOptMode::AutoByOptLevel,
+        wasm_fiber_mode: WasmFiberMode::AutoDemandAsyncify,
+        wasm_eh_mode: WasmEhMode::NativeWasmTag,
+        wasm_dwarf_mode: WasmDwarfSplitMode::InlineSections,
+        wasm_bindings_mode: WasmBindingsMode::Disabled,
+        wasm_wat_mode: WasmWatEmitMode::Disabled,
+        wasi_sysroot: None,
+        warning_spec: None,
+        warn_error_spec: None,
+        preprocessor_cmd: None,
+        inputs: Vec::new(),
+    }
 }
 
 impl OlangDriverCommand {
@@ -412,26 +767,7 @@ impl OlangDriverCommand {
             return Ok(Self::ShowVersion);
         }
 
-        let mut args = OlangDriverArgs {
-            output_kind: DriverOutputKind::NativeExecutable,
-            output_path: None,
-            target_triple: None,
-            include_dirs: Vec::new(),
-            stdlib_mode: StdlibLinkMode::LinkStdlib,
-            opt_level: OptimizationLevel::O2,
-            debug_info: DebugInfoMode::Disabled,
-            debug_origin: DebugFlagOrigin::ExplicitMode,
-            lto_mode: LtoMode::Disabled,
-            cpu_policy: TargetCpuPolicy::GenericBaseline,
-            pgo_mode: PgoMode::Disabled,
-            linker_override: LinkerOverride::Auto,
-            msvc_crt: MsvcCrtLinkage::DynamicMd,
-            warning_spec: None,
-            warn_error_spec: None,
-            preprocessor_cmd: None,
-            inputs: Vec::new(),
-        };
-
+        let mut args = default_driver_args();
         let mut iter = raw_args.iter();
         while let Some(tok) = iter.next() {
             if let Some(kind) = parse_output_kind_flag(tok) {
@@ -444,7 +780,7 @@ impl OlangDriverCommand {
             } else if tok == "-nostdlib" {
                 args.stdlib_mode = StdlibLinkMode::NoStdlib;
             } else if apply_extended_codegen_flag(tok, &mut iter, &mut args)? {
-                // Extended target/debug/LTO/CPU/PGO/MSVC flag applied.
+                // Extended target/debug/LTO/CPU/PGO/MSVC/Wasm flag applied.
             } else if tok == "-w" {
                 args.warning_spec = Some(take_next_value("-w", &mut iter)?);
             } else if tok == "-warn-error" {
@@ -467,6 +803,14 @@ impl OlangDriverCommand {
             && args.debug_origin == DebugFlagOrigin::AutoFromDashG
         {
             args.debug_info = DebugInfoMode::default_for_g_flag(triple);
+        }
+
+        if args.wasm_initial_memory_bytes.is_some() || args.wasm_max_memory_bytes.is_some() {
+            let check_triple = match &args.target_triple {
+                Some(t) => t.clone(),
+                None => TargetTriple::new("wasm32-wasip1")?,
+            };
+            let _ = args.effective_wasm_memory_bounds(&check_triple)?;
         }
 
         if args.inputs.is_empty() {

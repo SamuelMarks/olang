@@ -6,6 +6,11 @@ use std::path::PathBuf;
 use olang_error::{OlangError, OlangResult};
 
 use crate::paths::NonEmptyText;
+pub use crate::wasm::{
+    PointerBitWidth, WASM_PAGE_SIZE_BYTES, WASM32_MAX_PAGES, WASM64_MAX_PAGES, WasmBindingsMode,
+    WasmEhMode, WasmExecModel, WasmFeatureFlag, WasmFeatureSet, WasmFiberMode, WasmMemoryBounds,
+    WasmMemorySharing, WasmOptMode, WasmPageCount, WasmStackBytes,
+};
 
 /// Optimization level selectable on the `olang` and `olang-opt` command lines (`-O0`..`-O3`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -105,6 +110,8 @@ pub enum OptPassPipeline {
     ConvertOmlToLlvm,
     /// Lower `oml` operations to MLIR `llvm` dialect with `ptr addrspace(1)` `"statepoint-example"` GC (`--convert-oml-to-llvm-statepoints`).
     ConvertOmlToLlvmStatepoints,
+    /// Lower `oml` operations to MLIR `llvm` dialect with coalesced `WebAssembly` linear shadow-stack GC (`--convert-oml-to-llvm-wasm`).
+    ConvertOmlToLlvmWasm,
     /// Execute the complete `hloml -> oml -> llvm` optimization and lowering pipeline (`--O2`).
     FullO2Pipeline,
 }
@@ -118,6 +125,36 @@ pub enum GcRootLoweringMode {
     StatepointStackmaps,
     /// Fallback explicit `%gc_frame` `alloca` + `CamlDomainState::local_roots` linked shadow stack.
     ShadowStackFallback,
+    /// Coalesced `GcLeaf`-elided linear-memory `CamlRootsBlock` shadow stack on WebAssembly.
+    WasmLinearShadowStack,
+}
+
+impl GcRootLoweringMode {
+    /// Selects the default [`GcRootLoweringMode`] for `triple`.
+    ///
+    /// # Arguments
+    /// * `triple` - Target [`TargetTriple`].
+    ///
+    /// # Returns
+    /// [`Self::WasmLinearShadowStack`] on [`ObjectContainerFormat::Wasm`], or [`Self::StatepointStackmaps`] on native targets.
+    #[must_use]
+    pub fn default_for_target(triple: &TargetTriple) -> Self {
+        match triple.object_format() {
+            ObjectContainerFormat::Wasm => Self::WasmLinearShadowStack,
+            ObjectContainerFormat::MachO
+            | ObjectContainerFormat::Elf
+            | ObjectContainerFormat::CoffPe => Self::StatepointStackmaps,
+        }
+    }
+
+    /// Reports whether this mode lowers boxed `!oml.value` slots via `ptr addrspace(1)` LLVM statepoints.
+    ///
+    /// # Returns
+    /// `true` iff `self == Self::StatepointStackmaps`.
+    #[must_use]
+    pub const fn uses_statepoints(self) -> bool {
+        matches!(self, Self::StatepointStackmaps)
+    }
 }
 
 impl OptPassPipeline {
@@ -141,6 +178,7 @@ impl OptPassPipeline {
             "--oml-opt" => Ok(Self::OmlOptimize),
             "--convert-oml-to-llvm" => Ok(Self::ConvertOmlToLlvm),
             "--convert-oml-to-llvm-statepoints" => Ok(Self::ConvertOmlToLlvmStatepoints),
+            "--convert-oml-to-llvm-wasm" => Ok(Self::ConvertOmlToLlvmWasm),
             "--O2" => Ok(Self::FullO2Pipeline),
             other => Err(OlangError::CliUsage {
                 tool: "olang-opt",
@@ -210,19 +248,45 @@ impl TargetTriple {
             TargetArchFamily::Aarch64
         } else if lower.starts_with("riscv64") {
             TargetArchFamily::Riscv64
+        } else if lower.starts_with("wasm32-") {
+            TargetArchFamily::Wasm32
+        } else if lower.starts_with("wasm64-") {
+            TargetArchFamily::Wasm64
         } else {
             TargetArchFamily::Other
         }
     }
 
+    /// Reports whether this target triple targets 32-bit or 64-bit WebAssembly (`wasm32-*` / `wasm64-*`).
+    ///
+    /// # Returns
+    /// `true` for [`TargetArchFamily::Wasm32`] and [`TargetArchFamily::Wasm64`].
+    #[must_use]
+    pub fn is_wasm(&self) -> bool {
+        matches!(
+            self.arch_family(),
+            TargetArchFamily::Wasm32 | TargetArchFamily::Wasm64
+        )
+    }
+
     /// Classifies the operating-system and C/toolchain ABI environment of this target triple.
     ///
     /// # Returns
-    /// [`TargetAbiEnv`] distinguishing Darwin Mach-O, Windows MSVC, Windows GNU, and POSIX `SysV`.
+    /// [`TargetAbiEnv`] distinguishing WebAssembly (WASI p1/threads/p2/freestanding), Darwin Mach-O, Windows MSVC/GNU, and POSIX `SysV`.
     #[must_use]
     pub fn abi_env(&self) -> TargetAbiEnv {
         let lower = self.0.to_ascii_lowercase();
-        if lower.contains("apple") || lower.contains("darwin") {
+        if self.is_wasm() {
+            if lower.contains("wasip2") {
+                TargetAbiEnv::WasiPreview2
+            } else if lower.contains("threads") && lower.contains("wasi") {
+                TargetAbiEnv::WasiPreview1Threads
+            } else if lower.contains("wasi") {
+                TargetAbiEnv::WasiPreview1
+            } else {
+                TargetAbiEnv::WasmFreestanding
+            }
+        } else if lower.contains("apple") || lower.contains("darwin") {
             TargetAbiEnv::AppleDarwin
         } else if lower.contains("windows") {
             if lower.contains("gnu") {
@@ -238,10 +302,14 @@ impl TargetTriple {
     /// Determines the binary object and executable container format for this target triple.
     ///
     /// # Returns
-    /// [`ObjectContainerFormat`] (`MachO`, `CoffPe`, or `Elf`).
+    /// [`ObjectContainerFormat`] (`Wasm`, `MachO`, `CoffPe`, or `Elf`).
     #[must_use]
     pub fn object_format(&self) -> ObjectContainerFormat {
         match self.abi_env() {
+            TargetAbiEnv::WasiPreview1
+            | TargetAbiEnv::WasiPreview1Threads
+            | TargetAbiEnv::WasiPreview2
+            | TargetAbiEnv::WasmFreestanding => ObjectContainerFormat::Wasm,
             TargetAbiEnv::AppleDarwin => ObjectContainerFormat::MachO,
             TargetAbiEnv::WindowsMsvc | TargetAbiEnv::WindowsGnu => ObjectContainerFormat::CoffPe,
             TargetAbiEnv::PosixSysV => ObjectContainerFormat::Elf,
@@ -251,7 +319,7 @@ impl TargetTriple {
     /// Returns the canonical file-extension and library-naming convention for this target triple.
     ///
     /// # Returns
-    /// [`ArtifactNamingConvention`] (`Posix` or `WindowsMsvc`).
+    /// [`ArtifactNamingConvention`] (`Posix`, `WindowsMsvc`, or `Wasm`).
     #[must_use]
     pub fn artifact_naming(&self) -> ArtifactNamingConvention {
         ArtifactNamingConvention::for_object_format(self.object_format())
@@ -1228,11 +1296,29 @@ pub enum TargetArchFamily {
     Aarch64,
     /// 64-bit RISC-V (`riscv64` / `riscv64gc`).
     Riscv64,
+    /// 32-bit WebAssembly (`wasm32-*`).
+    Wasm32,
+    /// 64-bit Memory64 WebAssembly (`wasm64-*`).
+    Wasm64,
     /// Any other LLVM target architecture prefix.
     Other,
 }
 
 impl TargetArchFamily {
+    /// Returns the native pointer bit width for `self` (`32` bits on `Wasm32`, `64` bits on 64-bit architectures).
+    ///
+    /// # Returns
+    /// [`PointerBitWidth::Bits32`] for [`Self::Wasm32`], or [`PointerBitWidth::Bits64`] otherwise.
+    #[must_use]
+    pub const fn pointer_bit_width(self) -> PointerBitWidth {
+        match self {
+            Self::Wasm32 => PointerBitWidth::Bits32,
+            Self::X86_64 | Self::Aarch64 | Self::Riscv64 | Self::Wasm64 | Self::Other => {
+                PointerBitWidth::Bits64
+            }
+        }
+    }
+
     /// Returns the canonical lowercase token for `self`.
     ///
     /// # Returns
@@ -1243,6 +1329,8 @@ impl TargetArchFamily {
             Self::X86_64 => "x86_64",
             Self::Aarch64 => "aarch64",
             Self::Riscv64 => "riscv64",
+            Self::Wasm32 => "wasm32",
+            Self::Wasm64 => "wasm64",
             Self::Other => "other",
         }
     }
@@ -1260,13 +1348,15 @@ impl TargetArchFamily {
             "x86_64" => Some(Self::X86_64),
             "aarch64" => Some(Self::Aarch64),
             "riscv64" => Some(Self::Riscv64),
+            "wasm32" => Some(Self::Wasm32),
+            "wasm64" => Some(Self::Wasm64),
             "other" => Some(Self::Other),
             _ => None,
         }
     }
 }
 
-/// Native binary object and executable container format derived from a [`TargetTriple`].
+/// Binary object and executable container format derived from a [`TargetTriple`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ObjectContainerFormat {
     /// Apple Mach-O object/executable container (`*-apple-*`).
@@ -1275,19 +1365,22 @@ pub enum ObjectContainerFormat {
     Elf,
     /// Portable Executable / Common Object File Format (`*-windows-*`).
     CoffPe,
+    /// WebAssembly binary format (`\0asm\x01\0\0\0`, `wasm32-*` / `wasm64-*`).
+    Wasm,
 }
 
 impl ObjectContainerFormat {
     /// Returns the canonical lowercase token for `self`.
     ///
     /// # Returns
-    /// Static container format token (`"macho"`, `"elf"`, or `"coff_pe"`).
+    /// Static container format token (`"macho"`, `"elf"`, `"coff_pe"`, or `"wasm"`).
     #[must_use]
     pub const fn as_attr_str(self) -> &'static str {
         match self {
             Self::MachO => "macho",
             Self::Elf => "elf",
             Self::CoffPe => "coff_pe",
+            Self::Wasm => "wasm",
         }
     }
 
@@ -1304,6 +1397,7 @@ impl ObjectContainerFormat {
             "macho" => Some(Self::MachO),
             "elf" => Some(Self::Elf),
             "coff_pe" => Some(Self::CoffPe),
+            "wasm" => Some(Self::Wasm),
             _ => None,
         }
     }
@@ -1320,6 +1414,14 @@ pub enum TargetAbiEnv {
     WindowsMsvc,
     /// Windows MinGW/GNU (`*-windows-gnu` / `*-windows-gnullvm`) PE/COFF ABI.
     WindowsGnu,
+    /// WASI Preview 1 (`wasm32-wasip1`, `wasm32-wasi`, `wasm64-wasip1`).
+    WasiPreview1,
+    /// Multithreaded WASI Preview 1 with shared linear memory and atomics (`wasm32-wasip1-threads`).
+    WasiPreview1Threads,
+    /// WASI Preview 2 Component Model (`wasm32-wasip2`).
+    WasiPreview2,
+    /// Freestanding WebAssembly (`wasm32-unknown-unknown`, `wasm64-unknown-unknown`).
+    WasmFreestanding,
 }
 
 impl TargetAbiEnv {
@@ -1334,6 +1436,10 @@ impl TargetAbiEnv {
             Self::AppleDarwin => "apple_darwin",
             Self::WindowsMsvc => "windows_msvc",
             Self::WindowsGnu => "windows_gnu",
+            Self::WasiPreview1 => "wasi_p1",
+            Self::WasiPreview1Threads => "wasi_p1_threads",
+            Self::WasiPreview2 => "wasi_p2",
+            Self::WasmFreestanding => "wasm_freestanding",
         }
     }
 
@@ -1351,6 +1457,10 @@ impl TargetAbiEnv {
             "apple_darwin" => Some(Self::AppleDarwin),
             "windows_msvc" => Some(Self::WindowsMsvc),
             "windows_gnu" => Some(Self::WindowsGnu),
+            "wasi_p1" => Some(Self::WasiPreview1),
+            "wasi_p1_threads" => Some(Self::WasiPreview1Threads),
+            "wasi_p2" => Some(Self::WasiPreview2),
+            "wasm_freestanding" => Some(Self::WasmFreestanding),
             _ => None,
         }
     }
@@ -1500,6 +1610,10 @@ pub enum CCompilerFlavor {
     MsvcCl,
     /// LLVM `clang-cl.exe` accepting MSVC `/Fo` flags plus `/clang:-flto=thin` for cross-FFI `ThinLTO`.
     ClangCl,
+    /// LLVM `clang` cross-compiling to WASI (`--target=wasm32-wasip1 --sysroot=<wasi-sysroot>`).
+    WasiClang,
+    /// LLVM `clang` cross-compiling freestanding `<caml/*.h>` C stubs (`-ffreestanding`).
+    FreestandingWasmClang,
 }
 
 impl CCompilerFlavor {
@@ -1513,6 +1627,8 @@ impl CCompilerFlavor {
             Self::PosixCc => "posix_cc",
             Self::MsvcCl => "msvc_cl",
             Self::ClangCl => "clang_cl",
+            Self::WasiClang => "wasi_clang",
+            Self::FreestandingWasmClang => "freestanding_wasm_clang",
         }
     }
 
@@ -1529,6 +1645,8 @@ impl CCompilerFlavor {
             "posix_cc" => Some(Self::PosixCc),
             "msvc_cl" => Some(Self::MsvcCl),
             "clang_cl" => Some(Self::ClangCl),
+            "wasi_clang" => Some(Self::WasiClang),
+            "freestanding_wasm_clang" => Some(Self::FreestandingWasmClang),
             _ => None,
         }
     }
@@ -1537,8 +1655,10 @@ impl CCompilerFlavor {
 /// Static library archiver CLI flavor used to package precompiled `Stdlib` object archives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StaticArchiverFlavor {
-    /// POSIX `ar` / `llvm-ar` accepting `rcs <libfoo.a> <objs...>`.
+    /// POSIX `ar` accepting `rcs <libfoo.a> <objs...>`.
     PosixAr,
+    /// LLVM `llvm-ar` indexing WebAssembly `.o` and LLVM `ThinLTO` bitcode archives.
+    LlvmAr,
     /// LLVM `llvm-lib.exe` accepting `/NOLOGO /OUT:<foo.lib> <objs...>` and indexing LLVM `ThinLTO` bitcode.
     LlvmLib,
     /// Microsoft Visual C++ `lib.exe` accepting `/NOLOGO /OUT:<foo.lib> <objs...>` for native COFF objects.
@@ -1554,6 +1674,7 @@ impl StaticArchiverFlavor {
     pub const fn as_attr_str(self) -> &'static str {
         match self {
             Self::PosixAr => "posix_ar",
+            Self::LlvmAr => "llvm_ar",
             Self::LlvmLib => "llvm_lib",
             Self::MsvcLibExe => "msvc_lib_exe",
         }
@@ -1570,6 +1691,7 @@ impl StaticArchiverFlavor {
     pub fn from_attr_str(raw: &str) -> Option<Self> {
         match raw {
             "posix_ar" => Some(Self::PosixAr),
+            "llvm_ar" => Some(Self::LlvmAr),
             "llvm_lib" => Some(Self::LlvmLib),
             "msvc_lib_exe" => Some(Self::MsvcLibExe),
             _ => None,
@@ -1577,7 +1699,7 @@ impl StaticArchiverFlavor {
     }
 }
 
-/// Native executable linker flavor selected by `olang-driver`.
+/// Executable or WebAssembly module linker flavor selected by `olang-driver`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NativeLinkerFlavor {
     /// Direct Apple `ld` invocation on Darwin Mach-O targets.
@@ -1588,6 +1710,10 @@ pub enum NativeLinkerFlavor {
     LldLinkCoff,
     /// Direct Microsoft `link.exe` COFF/PE fallback invocation for non-LTO native COFF objects.
     MsvcLinkExe,
+    /// Direct LLVM `wasm-ld` WebAssembly linker (`--lto-O3`, `--gc-sections`, `--stack-first`).
+    WasmLd,
+    /// LLVM/Rust `wasm-component-ld` WASI Preview 2 (`wasm32-wasip2`) Component Model linker.
+    WasmComponentLd,
 }
 
 impl NativeLinkerFlavor {
@@ -1602,6 +1728,8 @@ impl NativeLinkerFlavor {
             Self::PosixCcDriver => "posix_cc_driver",
             Self::LldLinkCoff => "lld_link_coff",
             Self::MsvcLinkExe => "msvc_link_exe",
+            Self::WasmLd => "wasm_ld",
+            Self::WasmComponentLd => "wasm_component_ld",
         }
     }
 
@@ -1619,6 +1747,8 @@ impl NativeLinkerFlavor {
             "posix_cc_driver" => Some(Self::PosixCcDriver),
             "lld_link_coff" => Some(Self::LldLinkCoff),
             "msvc_link_exe" => Some(Self::MsvcLinkExe),
+            "wasm_ld" => Some(Self::WasmLd),
+            "wasm_component_ld" => Some(Self::WasmComponentLd),
             _ => None,
         }
     }
@@ -1627,13 +1757,17 @@ impl NativeLinkerFlavor {
 /// Target CPU microarchitecture and SIMD/atomic instruction-set tuning policy for LLVM 23 `TargetMachine`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TargetCpuPolicy {
-    /// Portable baseline architecture (`x86-64` SSE2 / generic `aarch64`).
+    /// Portable baseline architecture (`x86-64` SSE2 / generic `aarch64` / modern Wasm 3.0 baseline).
     #[default]
     GenericBaseline,
     /// `x86-64-v3` microarchitecture unlocking 256-bit `AVX2`, hardware `FMA3`, `BMI1`/`BMI2`, `LZCNT`, and `POPCNT`.
     X86_64V3Avx2Fma,
     /// Modern ARM64 baseline unlocking `NEON`, ARMv8.1 `LSE` single-instruction atomics, `RCPC`, and `DotProd`.
     Arm64NeonLse,
+    /// WebAssembly `SIMD128` + `Tail-Call` + `Bulk-Memory` + `Native-EH` standard baseline.
+    WasmSimd128TailCall,
+    /// WebAssembly `Relaxed-SIMD` profile unlocking single-instruction `f64x2.relaxed_madd` FMA vectorization.
+    WasmRelaxedSimd,
     /// Detect and target the running host CPU and feature flags (`LLVMGetHostCPUName` / `LLVMGetHostCPUFeatures`).
     HostNative,
     /// Explicit validated LLVM `-mcpu=<name>` target CPU identifier.
@@ -1651,6 +1785,8 @@ impl TargetCpuPolicy {
             Self::GenericBaseline => "generic",
             Self::X86_64V3Avx2Fma => "x86-64-v3",
             Self::Arm64NeonLse => "arm64-neon-lse",
+            Self::WasmSimd128TailCall => "wasm-simd128-tailcall",
+            Self::WasmRelaxedSimd => "wasm-relaxed-simd",
             Self::HostNative => "host-native",
             Self::ExplicitCpu(cpu) => cpu.as_str(),
         }
@@ -1676,6 +1812,8 @@ pub enum ArtifactNamingConvention {
     Posix,
     /// Windows MSVC PE/COFF naming (`.obj`, `.asm`, `<name>.lib`, `olang_rt.lib`, `a.exe`, `.pdb`).
     WindowsMsvc,
+    /// WebAssembly naming (`.o`, `.s`, `lib<name>.a`, `libolang_rt.a`, `a.wasm`).
+    Wasm,
 }
 
 impl ArtifactNamingConvention {
@@ -1685,12 +1823,13 @@ impl ArtifactNamingConvention {
     /// * `fmt` - Target [`ObjectContainerFormat`].
     ///
     /// # Returns
-    /// [`ArtifactNamingConvention::WindowsMsvc`] for [`ObjectContainerFormat::CoffPe`], or [`ArtifactNamingConvention::Posix`] otherwise.
+    /// Matching [`ArtifactNamingConvention`] (`Wasm`, `WindowsMsvc`, or `Posix`).
     #[must_use]
     pub const fn for_object_format(fmt: ObjectContainerFormat) -> Self {
         match fmt {
             ObjectContainerFormat::MachO | ObjectContainerFormat::Elf => Self::Posix,
             ObjectContainerFormat::CoffPe => Self::WindowsMsvc,
+            ObjectContainerFormat::Wasm => Self::Wasm,
         }
     }
 
@@ -1701,7 +1840,7 @@ impl ArtifactNamingConvention {
     #[must_use]
     pub const fn object_extension(self) -> &'static str {
         match self {
-            Self::Posix => "o",
+            Self::Posix | Self::Wasm => "o",
             Self::WindowsMsvc => "obj",
         }
     }
@@ -1713,19 +1852,19 @@ impl ArtifactNamingConvention {
     #[must_use]
     pub const fn assembly_extension(self) -> &'static str {
         match self {
-            Self::Posix => "s",
+            Self::Posix | Self::Wasm => "s",
             Self::WindowsMsvc => "asm",
         }
     }
 
-    /// Returns the static library filename prefix (`"lib"` on POSIX, `""` on Windows MSVC).
+    /// Returns the static library filename prefix (`"lib"` on POSIX/Wasm, `""` on Windows MSVC).
     ///
     /// # Returns
     /// Static library prefix slice.
     #[must_use]
     pub const fn static_lib_prefix(self) -> &'static str {
         match self {
-            Self::Posix => "lib",
+            Self::Posix | Self::Wasm => "lib",
             Self::WindowsMsvc => "",
         }
     }
@@ -1737,12 +1876,12 @@ impl ArtifactNamingConvention {
     #[must_use]
     pub const fn static_lib_extension(self) -> &'static str {
         match self {
-            Self::Posix => "a",
+            Self::Posix | Self::Wasm => "a",
             Self::WindowsMsvc => "lib",
         }
     }
 
-    /// Returns the executable file extension without a leading dot (`""` on POSIX, `"exe"` on Windows MSVC).
+    /// Returns the executable file extension without a leading dot (`""` on POSIX, `"exe"` on MSVC, `"wasm"` on Wasm).
     ///
     /// # Returns
     /// Executable extension slice.
@@ -1751,10 +1890,11 @@ impl ArtifactNamingConvention {
         match self {
             Self::Posix => "",
             Self::WindowsMsvc => "exe",
+            Self::Wasm => "wasm",
         }
     }
 
-    /// Returns the default output executable filename when `-o` is omitted (`"a.out"` or `"a.exe"`).
+    /// Returns the default output executable filename when `-o` is omitted (`"a.out"`, `"a.exe"`, or `"a.wasm"`).
     ///
     /// # Returns
     /// Default output executable filename.
@@ -1763,6 +1903,7 @@ impl ArtifactNamingConvention {
         match self {
             Self::Posix => "a.out",
             Self::WindowsMsvc => "a.exe",
+            Self::Wasm => "a.wasm",
         }
     }
 
@@ -1773,12 +1914,12 @@ impl ArtifactNamingConvention {
     #[must_use]
     pub const fn runtime_static_lib_filename(self) -> &'static str {
         match self {
-            Self::Posix => "libolang_rt.a",
+            Self::Posix | Self::Wasm => "libolang_rt.a",
             Self::WindowsMsvc => "olang_rt.lib",
         }
     }
 
-    /// Formats a static archive filename for `stem` (`"lib<stem>.a"` on POSIX, `"<stem>.lib"` on Windows MSVC).
+    /// Formats a static archive filename for `stem` (`"lib<stem>.a"` on POSIX/Wasm, `"<stem>.lib"` on Windows MSVC).
     ///
     /// # Arguments
     /// * `stem` - Base library stem without `lib` prefix or extension.
@@ -1803,6 +1944,7 @@ impl ArtifactNamingConvention {
         match self {
             Self::Posix => "posix",
             Self::WindowsMsvc => "windows_msvc",
+            Self::Wasm => "wasm",
         }
     }
 
@@ -1818,6 +1960,7 @@ impl ArtifactNamingConvention {
         match raw {
             "posix" => Some(Self::Posix),
             "windows_msvc" => Some(Self::WindowsMsvc),
+            "wasm" => Some(Self::Wasm),
             _ => None,
         }
     }

@@ -10,7 +10,7 @@ use std::time::Duration;
 use olang_error::{OlangError, OlangResult};
 use olang_rt::{
     arch::ArchCatchOutcome,
-    domain::{CamlDomainState, CamlRootsBlock},
+    domain::{AbiPtr64, CamlDomainState, CamlRootsBlock},
     ffi::{
         caml_alloc_shr, caml_alloc_small, caml_c_thread_register, caml_c_thread_unregister,
         caml_copy_double, caml_copy_string, caml_domain_state_ptr, caml_local_roots_ptr,
@@ -387,14 +387,14 @@ extern "C" fn cl_perform_with_local_roots(_ds: *mut CamlDomainState, eff: i64) -
             ntables: 2,
             nitems: 1,
             tables: [
-                &raw mut slot_u64,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(&raw mut slot_u64),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        *head_ptr = &raw mut frame;
+        *head_ptr = AbiPtr64::from_mut_ptr(&raw mut frame);
         let _ = call_prim("%perform", &[eff]);
         *head_ptr = prev;
         RuntimeValue::from_raw(slot_u64)
@@ -1244,14 +1244,14 @@ fn step_8_fiber_gc_scanning_frametables_and_drop() -> OlangResult<()> {
             ntables: 1,
             nitems: 7,
             tables: [
-                roots_arr.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(roots_arr.as_mut_ptr()),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        *head_ptr = &raw mut frame;
+        *head_ptr = AbiPtr64::from_mut_ptr(&raw mut frame);
         let _ = call_prim("caml_gc_minor", &[]);
         let _ = call_prim("caml_gc_full_major", &[]);
         *head_ptr = prev;
@@ -1297,14 +1297,14 @@ fn step_8b_frametable_mode_and_engine_drop(cl_ident: i64) -> OlangResult<()> {
             ntables: 1,
             nitems: 2,
             tables: [
-                rooted.as_mut_ptr(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
-                ptr::null_mut(),
+                AbiPtr64::from_mut_ptr(rooted.as_mut_ptr()),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
             ],
         };
-        *head_ptr = &raw mut frame;
+        *head_ptr = AbiPtr64::from_mut_ptr(&raw mut frame);
         olang_rt_register_unit_frametable(7, tbl.as_ptr());
         let _ = call_prim("caml_gc_full_major", &[]);
         *head_ptr = prev;

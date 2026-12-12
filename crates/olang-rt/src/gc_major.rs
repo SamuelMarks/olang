@@ -64,7 +64,7 @@ pub enum MajorSliceMode {
 }
 
 /// Optional C finalizer hook invoked when a `Custom_tag` (`255`) block is swept.
-pub type CustomFinalizeFn = unsafe extern "C" fn(isize);
+pub type CustomFinalizeFn = unsafe extern "C" fn(i64);
 
 /// Strongly typed handle to a managed `Weak` array registered in [`MajorHeap`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -1834,7 +1834,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             self.stats.live_words = self.stats.live_words.saturating_sub(exact_words);
             self.stats.last_swept_blocks = self.stats.last_swept_blocks.saturating_add(1);
             if let Some(fin_fn) = self.custom_finalizers.remove(&addr) {
-                let c_val = isize::try_from(addr).unwrap_or(0);
+                let c_val = addr.cast_signed();
                 // SAFETY: `c_val` is the valid `Custom_tag` block `value` right before reclamation.
                 unsafe { fin_fn(c_val) };
             }
@@ -1873,7 +1873,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             self.stats.live_words = self.stats.live_words.saturating_sub(entry.wosize_words);
             self.stats.last_swept_blocks = self.stats.last_swept_blocks.saturating_add(1);
             if let Some(fin_fn) = entry.custom_finalize {
-                let c_val = isize::try_from(addr).unwrap_or(0);
+                let c_val = addr.cast_signed();
                 // SAFETY: Invoking C finalizer prior to `release_arena`.
                 unsafe { fin_fn(c_val) };
             }

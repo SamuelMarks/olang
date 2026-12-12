@@ -15,7 +15,9 @@ use olang_lower_hloml::{
     lower_implementation_to_hloml, lower_interface_to_hloml, lower_typed_module_with_ocmx,
 };
 use olang_lower_oml::{
-    lower_hloml_spec_to_llvm_dialect, lower_hloml_spec_to_oml, lower_hloml_spec_with_stack_alloc,
+    GcRootLoweringMode, lower_hloml_spec_to_llvm_dialect,
+    lower_hloml_spec_to_llvm_dialect_with_mode, lower_hloml_spec_to_oml,
+    lower_hloml_spec_with_stack_alloc,
 };
 use olang_mlir::{MeliorBackend, MlirBackendPort};
 use olang_ports::fs::FsPort;
@@ -29,6 +31,7 @@ use olang_syntax::{
     unparse::{parse_and_unparse_implementation, parse_and_unparse_interface},
 };
 use olang_types::{
+    compiler::TargetTriple,
     modes::FrontendPhase,
     paths::{OcamlInterfacePath, OcamlSourcePath},
 };
@@ -103,6 +106,15 @@ pub enum Fc1Command {
         /// Ordered `-I <dir>` search directories scanned for `.ocmi` interfaces.
         include_dirs: Vec<PathBuf>,
     },
+    /// Emit MLIR `llvm` dialect under an explicit target or GC root lowering mode (`--target` / `--gc-mode`).
+    EmitLlvmDialectWithGc {
+        /// Selected [`GcRootLoweringMode`] (`StatepointStackmaps`, `ShadowStackFallback`, or `WasmLinearShadowStack`).
+        gc_mode: GcRootLoweringMode,
+        /// Validated input source unit.
+        input: Fc1SourceInput,
+        /// Ordered `-I <dir>` search directories scanned for `.ocmi` interfaces.
+        include_dirs: Vec<PathBuf>,
+    },
 }
 
 /// Tracks whether `--hloml-stack-alloc` was requested during CLI argument parsing.
@@ -137,6 +149,53 @@ fn take_path_arg<'a>(
         })
 }
 
+/// Consumes the next CLI string value following `flag`.
+///
+/// # Arguments
+/// * `flag` - Flag name (`"--target"` or `"--gc-mode"`).
+/// * `iter` - Remaining CLI argument iterator.
+///
+/// # Returns
+/// Borrowed value slice.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `iter` is exhausted.
+fn take_str_arg<'a>(
+    flag: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+) -> OlangResult<&'a str> {
+    iter.next()
+        .map(String::as_str)
+        .ok_or_else(|| OlangError::CliUsage {
+            tool: "olang-fc1",
+            message: format!("missing value after '{flag}'"),
+        })
+}
+
+/// Parses a `--gc-mode=<mode>` value (`statepoints`, `shadow-stack`, or `wasm-shadow-stack`).
+///
+/// # Arguments
+/// * `raw` - Mode string supplied to `--gc-mode`.
+///
+/// # Returns
+/// Validated [`GcRootLoweringMode`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on unknown mode strings.
+fn parse_fc1_gc_mode(raw: &str) -> OlangResult<GcRootLoweringMode> {
+    match raw {
+        "statepoints" => Ok(GcRootLoweringMode::StatepointStackmaps),
+        "shadow-stack" => Ok(GcRootLoweringMode::ShadowStackFallback),
+        "wasm-shadow-stack" => Ok(GcRootLoweringMode::WasmLinearShadowStack),
+        other => Err(OlangError::CliUsage {
+            tool: "olang-fc1",
+            message: format!(
+                "expected --gc-mode=statepoints|shadow-stack|wasm-shadow-stack, got '{other}'"
+            ),
+        }),
+    }
+}
+
 impl Fc1Command {
     /// Parses `olang-fc1` CLI arguments (excluding `argv[0]`).
     ///
@@ -155,6 +214,8 @@ impl Fc1Command {
 
         let mut phase = FrontendPhase::SyntaxOnly;
         let mut stack_sel = StackAllocCliSelection::Standard;
+        let mut target_gc: Option<GcRootLoweringMode> = None;
+        let mut explicit_gc: Option<GcRootLoweringMode> = None;
         let mut input: Option<Fc1SourceInput> = None;
         let mut include_dirs = Vec::new();
         let mut output_path = None;
@@ -167,6 +228,16 @@ impl Fc1Command {
                 output_path = Some(take_path_arg("-o", &mut iter)?);
             } else if arg == "--hloml-stack-alloc" {
                 stack_sel = StackAllocCliSelection::Requested;
+            } else if arg == "--target" {
+                let triple = TargetTriple::new(take_str_arg("--target", &mut iter)?)?;
+                target_gc = Some(GcRootLoweringMode::default_for_target(&triple));
+            } else if let Some(raw_triple) = arg.strip_prefix("--target=") {
+                let triple = TargetTriple::new(raw_triple)?;
+                target_gc = Some(GcRootLoweringMode::default_for_target(&triple));
+            } else if arg == "--gc-mode" {
+                explicit_gc = Some(parse_fc1_gc_mode(take_str_arg("--gc-mode", &mut iter)?)?);
+            } else if let Some(raw_mode) = arg.strip_prefix("--gc-mode=") {
+                explicit_gc = Some(parse_fc1_gc_mode(raw_mode)?);
             } else if arg.starts_with('-') {
                 phase = FrontendPhase::from_cli_flag(arg)?;
             } else if input.is_none() {
@@ -186,18 +257,29 @@ impl Fc1Command {
             });
         };
 
-        match stack_sel {
-            StackAllocCliSelection::Requested => Ok(Self::EmitHlomlStackAlloc {
+        if stack_sel == StackAllocCliSelection::Requested {
+            return Ok(Self::EmitHlomlStackAlloc {
                 input: validated_input,
                 include_dirs,
-            }),
-            StackAllocCliSelection::Standard => Ok(Self::RunPhase {
-                phase,
-                input: validated_input,
-                include_dirs,
-                output_path,
-            }),
+            });
         }
+        if let Some(gc_mode) = explicit_gc.or_else(|| {
+            (phase == FrontendPhase::EmitLlvmDialect)
+                .then_some(target_gc)
+                .flatten()
+        }) {
+            return Ok(Self::EmitLlvmDialectWithGc {
+                gc_mode,
+                input: validated_input,
+                include_dirs,
+            });
+        }
+        Ok(Self::RunPhase {
+            phase,
+            input: validated_input,
+            include_dirs,
+            output_path,
+        })
     }
 }
 
@@ -335,6 +417,26 @@ pub fn execute_fc1_with_backend(
                 stderr: format_warnings(&typed.warnings),
             })
         }
+        Fc1Command::EmitLlvmDialectWithGc {
+            gc_mode,
+            input,
+            include_dirs,
+        } => {
+            let source_text = fs.read_to_string(input.as_path())?;
+            let sema_cfg = SemaConfig {
+                include_dirs: include_dirs.clone(),
+                emit_ocmi_output: None,
+            };
+            run_midend_lowering_phase(
+                FrontendPhase::EmitLlvmDialect,
+                Some(*gc_mode),
+                input,
+                &source_text,
+                &sema_cfg,
+                fs,
+                backend,
+            )
+        }
     }
 }
 
@@ -463,7 +565,7 @@ fn run_fc1_phase(
             })
         }
         FrontendPhase::EmitOml | FrontendPhase::EmitLlvmDialect => {
-            run_midend_lowering_phase(phase, input, source_text, sema_cfg, fs, backend)
+            run_midend_lowering_phase(phase, None, input, source_text, sema_cfg, fs, backend)
         }
     }
 }
@@ -472,6 +574,7 @@ fn run_fc1_phase(
 ///
 /// # Arguments
 /// * `phase` - [`FrontendPhase::EmitOml`] or [`FrontendPhase::EmitLlvmDialect`].
+/// * `gc_override` - Optional explicit [`GcRootLoweringMode`] for `-emit-llvm-dialect`.
 /// * `input` - Validated [`Fc1SourceInput`].
 /// * `source_text` - UTF-8 source buffer.
 /// * `sema_cfg` - [`SemaConfig`].
@@ -485,6 +588,7 @@ fn run_fc1_phase(
 /// Returns an [`OlangError`] on semantic or MLIR lowering/verification failure.
 fn run_midend_lowering_phase(
     phase: FrontendPhase,
+    gc_override: Option<GcRootLoweringMode>,
     input: &Fc1SourceInput,
     source_text: &str,
     sema_cfg: &SemaConfig,
@@ -501,6 +605,8 @@ fn run_midend_lowering_phase(
     let (hloml_spec, _) = lower_typed_module_with_ocmx(&typed, &imported)?;
     let verified = if phase == FrontendPhase::EmitOml {
         lower_hloml_spec_to_oml(&typed.unit_name, &hloml_spec, backend)?
+    } else if let Some(gc_mode) = gc_override {
+        lower_hloml_spec_to_llvm_dialect_with_mode(&typed.unit_name, &hloml_spec, gc_mode, backend)?
     } else {
         lower_hloml_spec_to_llvm_dialect(&typed.unit_name, &hloml_spec, backend)?
     };

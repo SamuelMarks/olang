@@ -8,6 +8,8 @@ use olang_ports::fs::FsPort;
 use quote::ToTokens;
 use syn::{Attribute, Fields, FnArg, ImplItem, Item, Pat, ReturnType, Signature, TraitItem};
 
+pub use crate::wasm_doc_audit::{audit_js_ts_module_source, audit_wat_source, audit_wit_source};
+
 /// Triple-quote delimiter required at the start of Python docstrings.
 const PY_DOCSTRING_DELIM: &str = r#""""#;
 
@@ -466,7 +468,70 @@ pub fn is_stdlib_ocaml_unit(rel_str: &str) -> bool {
         )
 }
 
-/// Audits 100% of `.rs`, `.py`, `.ps1`, `.irdl.mlir`, `.h`, and `stdlib/*.{ml,mli}` files in `repo_root`.
+/// Reports whether `rel_str` is a `JavaScript` or `TypeScript` file (`.mjs`, `.js`, `.d.ts`, `.ts`).
+///
+/// # Arguments
+/// * `rel_str` - Normalized repository-relative path string.
+///
+/// # Returns
+/// `true` if `rel_str` ends with `.mjs`, `.js`, `.d.ts`, or `.ts`.
+#[must_use]
+pub fn is_js_or_ts_module(rel_str: &str) -> bool {
+    crate::has_ascii_ext(rel_str, "mjs")
+        || crate::has_ascii_ext(rel_str, "js")
+        || crate::has_ascii_ext(rel_str, "ts")
+}
+
+/// Audits a single repository file when its extension matches an audited language.
+///
+/// # Arguments
+/// * `rel_str` - Normalized repository-relative path string.
+/// * `full_path` - Full path to read via `fs`.
+/// * `fs` - [`FsPort`] used to read UTF-8 source contents.
+///
+/// # Returns
+/// `Ok(Some(audit_result))` if `rel_str` is an audited source file, or `Ok(None)` if ignored by doc audits.
+///
+/// # Errors
+/// Returns [`OlangError::Io`] or [`OlangError::Utf8`] if reading `full_path` fails.
+pub fn audit_single_repo_file_docs(
+    rel_str: &str,
+    full_path: &Path,
+    fs: &dyn FsPort,
+) -> OlangResult<Option<OlangResult<()>>> {
+    if crate::has_ascii_ext(rel_str, "rs") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_rust_source(full_path, &src)))
+    } else if crate::has_ascii_ext(rel_str, "py") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_python_source(full_path, &src)))
+    } else if crate::has_ascii_ext(rel_str, "ps1") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_powershell_source(full_path, &src)))
+    } else if rel_str.ends_with(".irdl.mlir") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_irdl_source(full_path, &src)))
+    } else if crate::has_ascii_ext(rel_str, "h") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_c_header_source(full_path, &src)))
+    } else if is_stdlib_ocaml_unit(rel_str) {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_ocaml_unit_source(full_path, &src)))
+    } else if is_js_or_ts_module(rel_str) {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_js_ts_module_source(full_path, &src)))
+    } else if crate::has_ascii_ext(rel_str, "wat") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_wat_source(full_path, &src)))
+    } else if crate::has_ascii_ext(rel_str, "wit") {
+        let src = fs.read_to_string(full_path)?;
+        Ok(Some(audit_wit_source(full_path, &src)))
+    } else {
+        Ok(None)
+    }
+}
+
+/// Audits 100% of tracked source, header, script, stdlib, and WASM files in `repo_root`.
 ///
 /// # Arguments
 /// * `repo_root` - Root path of the `olang` workspace.
@@ -486,29 +551,8 @@ pub fn audit_workspace_docs(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<us
             continue;
         }
         let rel_str = crate::normalize_repo_rel_path(rel);
-        if crate::has_ascii_ext(&rel_str, "rs") {
-            let src = fs.read_to_string(&full_path)?;
-            audit_rust_source(&full_path, &src)?;
-            checked = checked.saturating_add(1);
-        } else if crate::has_ascii_ext(&rel_str, "py") {
-            let src = fs.read_to_string(&full_path)?;
-            audit_python_source(&full_path, &src)?;
-            checked = checked.saturating_add(1);
-        } else if crate::has_ascii_ext(&rel_str, "ps1") {
-            let src = fs.read_to_string(&full_path)?;
-            audit_powershell_source(&full_path, &src)?;
-            checked = checked.saturating_add(1);
-        } else if rel_str.ends_with(".irdl.mlir") {
-            let src = fs.read_to_string(&full_path)?;
-            audit_irdl_source(&full_path, &src)?;
-            checked = checked.saturating_add(1);
-        } else if crate::has_ascii_ext(&rel_str, "h") {
-            let src = fs.read_to_string(&full_path)?;
-            audit_c_header_source(&full_path, &src)?;
-            checked = checked.saturating_add(1);
-        } else if is_stdlib_ocaml_unit(&rel_str) {
-            let src = fs.read_to_string(&full_path)?;
-            audit_ocaml_unit_source(&full_path, &src)?;
+        if let Some(audit_res) = audit_single_repo_file_docs(&rel_str, &full_path, fs)? {
+            audit_res?;
             checked = checked.saturating_add(1);
         }
     }

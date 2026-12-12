@@ -16,8 +16,8 @@ use olang_rt::compare::{
 use olang_rt::domain::CamlDomainState;
 use olang_rt::ffi::bigarray::{
     BIGARRAY_CUSTOM_OPS, CAML_BA_EXTERNAL, CAML_BA_MAX_NUM_DIMS, CamlBaArray, CamlBaProxy,
-    caml_ba_alloc, caml_ba_alloc_dims_slice, caml_ba_byte_size, checked_bigarray_bytes,
-    element_byte_width,
+    alloc_bigarray_buffer, caml_ba_alloc, caml_ba_alloc_dims_slice, caml_ba_byte_size,
+    checked_bigarray_bytes, element_byte_width,
 };
 use olang_rt::ffi::runtime_ops::{
     InlineArgBuffer, caml_compare, caml_equal, caml_greaterequal, caml_greaterthan, caml_hash,
@@ -98,9 +98,9 @@ fn ensure(cond: bool, msg: &str) -> OlangResult<()> {
 ///
 /// # Safety
 /// Caller must pass valid 2-word test custom blocks.
-unsafe extern "C" fn test_custom_cmp(v1: isize, v2: isize) -> i32 {
-    let p1 = ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v1.to_ne_bytes()));
-    let p2 = ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v2.to_ne_bytes()));
+unsafe extern "C" fn test_custom_cmp(v1: i64, v2: i64) -> i32 {
+    let p1 = ptr::with_exposed_provenance::<u64>(usize::try_from(v1.cast_unsigned()).unwrap_or(0));
+    let p2 = ptr::with_exposed_provenance::<u64>(usize::try_from(v2.cast_unsigned()).unwrap_or(0));
     // SAFETY: Word 1 holds test payload.
     let a = unsafe { p1.add(1).read() };
     // SAFETY: Word 1 holds test payload.
@@ -127,18 +127,22 @@ unsafe extern "C" fn test_custom_cmp(v1: isize, v2: isize) -> i32 {
 ///
 /// # Safety
 /// Caller must pass one immediate and one 2-word test custom block.
-unsafe extern "C" fn test_custom_cmp_ext(v1: isize, v2: isize) -> i32 {
+unsafe extern "C" fn test_custom_cmp_ext(v1: i64, v2: i64) -> i32 {
     let rv1 = from_c_val(v1);
     let rv2 = from_c_val(v2);
     let (lhs, rhs) = rv1.to_int63().map_or_else(
         |_| {
-            let p1 = ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v1.to_ne_bytes()));
+            let p1 = ptr::with_exposed_provenance::<u64>(
+                usize::try_from(v1.cast_unsigned()).unwrap_or(0),
+            );
             let i2 = rv2.to_int63().map_or(0, OcamlInt63::raw);
             // SAFETY: `v1` is a 2-word custom block.
             (unsafe { p1.add(1).read().cast_signed() }, i2)
         },
         |i1| {
-            let p2 = ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v2.to_ne_bytes()));
+            let p2 = ptr::with_exposed_provenance::<u64>(
+                usize::try_from(v2.cast_unsigned()).unwrap_or(0),
+            );
             // SAFETY: `v2` is a 2-word custom block.
             (i1.raw(), unsafe { p2.add(1).read().cast_signed() })
         },
@@ -160,11 +164,12 @@ unsafe extern "C" fn test_custom_cmp_ext(v1: isize, v2: isize) -> i32 {
 ///
 /// # Safety
 /// Caller must pass a 2-word test custom block.
-const unsafe extern "C" fn test_custom_hash(v: isize) -> isize {
-    let p = ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(v.to_ne_bytes()));
-    // SAFETY: Word 1 holds payload.
+const unsafe extern "C" fn test_custom_hash(v: i64) -> i64 {
+    let u = v.cast_unsigned();
+    // SAFETY: Word 1 holds payload (`usize == u64` on 64-bit host tests; `from_ne_bytes` is const).
+    let p = ptr::with_exposed_provenance::<u64>(usize::from_ne_bytes(u.to_ne_bytes()));
     let w = unsafe { p.add(1).read() } ^ 0x55;
-    isize::from_ne_bytes(w.to_ne_bytes())
+    w.cast_signed()
 }
 
 /// Custom vtable WITH `compare`, `compare_ext`, and `hash`.
@@ -1312,8 +1317,8 @@ extern "C" fn sample_cl_raise_not_found(_ds: *mut CamlDomainState, _arg: i64) ->
 ///
 /// # Safety
 /// Safe on an attached domain.
-unsafe fn build_test_closure(code_addr: usize, arity: u64, caps: &[RuntimeValue]) -> isize {
-    let wosize = caps.len().saturating_add(2);
+unsafe fn build_test_closure(code_addr: usize, arity: u64, caps: &[RuntimeValue]) -> i64 {
+    let wosize = u64::try_from(caps.len().saturating_add(2)).unwrap_or(2);
     // SAFETY: Allocating in shared major heap.
     let cl = unsafe { caml_alloc_shr(wosize, BlockTag::Closure.to_byte()) };
     if let Ok(p) = from_c_val(cl).as_block_ptr() {
@@ -1345,8 +1350,8 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
             "ds & roots",
         )?;
 
-        let mut g_root: isize = to_c_val(RuntimeValue::from_i64_wrapping(7));
-        let mut gen_root: isize = to_c_val(RuntimeValue::from_i64_wrapping(9));
+        let mut g_root: i64 = to_c_val(RuntimeValue::from_i64_wrapping(7));
+        let mut gen_root: i64 = to_c_val(RuntimeValue::from_i64_wrapping(9));
         caml_register_global_root(&raw mut g_root);
         caml_register_generational_global_root(&raw mut gen_root);
         caml_modify_generational_global_root(&raw mut gen_root, g_root);
@@ -1356,9 +1361,9 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
         let tup = caml_alloc_tuple(2);
         let young_pair = caml_alloc_small(1, 0);
         let shr_blk = caml_alloc_shr(2, 0);
-        caml_initialize(from_c_val(tup).as_block_ptr()?.cast::<isize>(), young_pair);
+        caml_initialize(from_c_val(tup).as_block_ptr()?.cast::<i64>(), young_pair);
         caml_modify(
-            from_c_val(shr_blk).as_block_ptr()?.cast::<isize>(),
+            from_c_val(shr_blk).as_block_ptr()?.cast::<i64>(),
             young_pair,
         );
         let _ = caml_alloc(0, 0);
@@ -1541,10 +1546,10 @@ fn ffi_callbacks_and_bigarray() -> OlangResult<()> {
         }
         ensure(
             element_byte_width(0x55).is_err()
-                && checked_bigarray_bytes(0, &[0_isize; CAML_BA_MAX_NUM_DIMS.saturating_add(1)])
+                && checked_bigarray_bytes(0, &[0_i64; CAML_BA_MAX_NUM_DIMS.saturating_add(1)])
                     .is_err()
                 && checked_bigarray_bytes(0, &[-1]).is_err()
-                && checked_bigarray_bytes(0x0B, &[isize::MAX, 2]).is_err(),
+                && checked_bigarray_bytes(0x0B, &[i64::MAX, 2]).is_err(),
             "ba bounds",
         )?;
         let mut ext_buf = [0_u64; 4];
@@ -1553,7 +1558,7 @@ fn ffi_callbacks_and_bigarray() -> OlangResult<()> {
             (&raw mut ext_buf).cast::<c_void>(),
             &[4],
         )?;
-        let dims2 = [3_isize, 4_isize];
+        let dims2 = [3_i64, 4_i64];
         let ba_mgd = caml_ba_alloc(0x00, 2, ptr::null_mut(), dims2.as_ptr());
         let _ = caml_ba_alloc(0x02, 0, ptr::null_mut(), ptr::null());
         let desc_ptr = from_c_val(ba_mgd)
@@ -1564,10 +1569,11 @@ fn ffi_callbacks_and_bigarray() -> OlangResult<()> {
         if let Some(fin) = BIGARRAY_CUSTOM_OPS.finalize {
             fin(to_c_val(ba_ext));
             fin(ba_mgd);
+            let (proxy_buf, proxy_cap) = alloc_bigarray_buffer(16)?;
             (*desc_ptr).proxy = Box::into_raw(Box::new(CamlBaProxy {
                 refcount: 2,
-                data: libc::calloc(16, 1),
-                size: 16,
+                data: proxy_buf,
+                size: u64::try_from(proxy_cap).unwrap_or(16),
             }));
             fin(ba_mgd);
             fin(ba_mgd);
@@ -2110,7 +2116,7 @@ fn ffi_multi_arity_closures_vtable_and_c_call_gc() -> OlangResult<()> {
         let _ = caml_alloc_small(2, 0);
         (*ds).clear_interrupt();
 
-        let zero_dims = [0_isize];
+        let zero_dims = [0_i64];
         let ext_null_ba = caml_ba_alloc(0x0200, 1, ptr::null_mut(), zero_dims.as_ptr());
         let proxy_null = Box::into_raw(Box::new(CamlBaProxy {
             refcount: 1,
@@ -2194,7 +2200,7 @@ fn ffi_alloc_and_bigarray_fault_traps() -> OlangResult<()> {
             proxy: ptr::null_mut(),
             dim: [0; CAML_BA_MAX_NUM_DIMS],
         };
-        let huge_dim = [1_isize << 60];
+        let huge_dim = [1_i64 << 60];
         expect_caml_unwind("alloc_small(0)", || caml_alloc_small(0, 0))?;
         expect_caml_unwind("alloc_small(300)", || caml_alloc_small(300, 0))?;
         expect_caml_unwind("init_string(null)", || {
@@ -2504,11 +2510,10 @@ fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
             "conformance stub symbol lookup",
         )?;
 
-        let affine_fn: unsafe extern "C" fn(isize, isize) -> isize = void_ptr_to_fn(p_affine);
-        let sum7_bc_fn: unsafe extern "C" fn(*mut isize, i32) -> isize = void_ptr_to_fn(p_sum7);
-        let mix_bc_fn: unsafe extern "C" fn(isize, isize, isize, isize, isize) -> isize =
-            void_ptr_to_fn(p_mix);
-        let alloc_cb_fn: unsafe extern "C" fn(isize, isize) -> isize = void_ptr_to_fn(p_alloc);
+        let affine_fn: unsafe extern "C" fn(i64, i64) -> i64 = void_ptr_to_fn(p_affine);
+        let sum7_bc_fn: unsafe extern "C" fn(*mut i64, i32) -> i64 = void_ptr_to_fn(p_sum7);
+        let mix_bc_fn: unsafe extern "C" fn(i64, i64, i64, i64, i64) -> i64 = void_ptr_to_fn(p_mix);
+        let alloc_cb_fn: unsafe extern "C" fn(i64, i64) -> i64 = void_ptr_to_fn(p_alloc);
 
         let v = |n: i64| to_c_val(RuntimeValue::from_i64_wrapping(n));
         let mut argv7 = [v(1), v(2), v(3), v(4), v(5), v(6), v(7)];
@@ -2536,7 +2541,7 @@ fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
 
         let v_cb = build_test_closure(cl1_addr(sample_cl_gc_mul2), 1, &[]);
         let v_seed = caml_alloc_small(2, 0);
-        let seed_ptr = from_c_val(v_seed).as_block_ptr()?.cast::<isize>();
+        let seed_ptr = from_c_val(v_seed).as_block_ptr()?.cast::<i64>();
         caml_initialize(seed_ptr, v(21));
         caml_initialize(seed_ptr.add(1), v(99));
         let out_tup = from_c_val(alloc_cb_fn(v_seed, v_cb));
@@ -2864,7 +2869,7 @@ fn foreign_thread_auto_detach_on_exit_without_unregister() -> OlangResult<()> {
                     let reg = caml_c_thread_register();
                     let blk = caml_alloc_small(2, 0);
                     let tagged = to_c_val(RuntimeValue::from_i64_wrapping(idx));
-                    caml_modify(from_c_val(blk).as_block_ptr()?.cast::<isize>(), tagged);
+                    caml_modify(from_c_val(blk).as_block_ptr()?.cast::<i64>(), tagged);
                     if idx.rem_euclid(2) == 0 {
                         promote_current_domain_minor()?;
                     }

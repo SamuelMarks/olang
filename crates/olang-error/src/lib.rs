@@ -630,6 +630,67 @@ pub enum OlangError {
         /// Explanation of the missing, unreadable, or incompatible profile data.
         reason: String,
     },
+
+    /// WebAssembly toolchain, WASI sysroot, or target runtime (`libolang_rt.a`) discovery failure.
+    #[display(
+        "WASM toolchain discovery failed for '{component}' (target '{target_triple}', searched: {searched_locations}): {reason}"
+    )]
+    #[from(ignore)]
+    WasmToolchainDiscovery {
+        /// Missing or incompatible WASM toolchain component (`wasm-ld`, `libolang_rt.a`, `wasi-sysroot`, etc.).
+        component: &'static str,
+        /// Target WebAssembly triple (`wasm32-wasip1`, `wasm32-unknown-unknown`, etc.).
+        target_triple: String,
+        /// Summary of environment variables and filesystem paths probed.
+        searched_locations: String,
+        /// Actionable explanation of why discovery or validation failed.
+        reason: String,
+    },
+
+    /// Malformed WebAssembly binary header, LEB128 section, or post-link import/export invariant failure.
+    #[display(
+        "WASM binary validation failed in '{}' at byte offset {offset}: {reason}",
+        artifact.display()
+    )]
+    #[from(ignore)]
+    WasmBinaryValidation {
+        /// Path to the `.wasm` module or relocatable `.o` object artifact.
+        artifact: PathBuf,
+        /// Zero-based byte offset within the binary where validation failed.
+        offset: usize,
+        /// Detailed explanation of the malformed magic, section bounds, or unresolved import/export.
+        reason: String,
+    },
+
+    /// WebAssembly ES Module (`.mjs`), TypeScript (`.d.ts`), or WIT (`.wit`) bindings generation failure.
+    #[display(
+        "WASM bindings generation failed for '{}' (profile '{target_profile}'): {reason}",
+        artifact.display()
+    )]
+    #[from(ignore)]
+    WasmBindingsGeneration {
+        /// Target bindings artifact path (`.mjs`, `.d.ts`, or `.wit`).
+        artifact: PathBuf,
+        /// Target WebAssembly profile label (`wasm32-unknown-unknown`, `wasm32-wasip2`, etc.).
+        target_profile: &'static str,
+        /// Explanation of the unsupported FFI type or conflicting export signature.
+        reason: String,
+    },
+
+    /// Post-link WebAssembly optimization (`wasm-opt`, `--asyncify`, split-DWARF, or componentization) failure.
+    #[display(
+        "WASM post-link optimization failed during '{stage}' on '{}': {reason}",
+        binary_path.display()
+    )]
+    #[from(ignore)]
+    WasmOptimization {
+        /// Path to the `.wasm` binary being optimized or componentized.
+        binary_path: PathBuf,
+        /// Optimization or packaging stage (`wasm-opt`, `asyncify`, `split-dwarf`, `wasip2-component`).
+        stage: &'static str,
+        /// Detailed optimizer or post-processor error reason.
+        reason: String,
+    },
 }
 
 impl OlangError {
@@ -780,7 +841,11 @@ impl OlangError {
             | Self::LlvmDialectBuild { .. }
             | Self::MsvcToolchainDiscovery { .. }
             | Self::PeImageParse { .. }
-            | Self::PgoProfile { .. } => self.format_sema_diagnostic(),
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. } => self.format_sema_diagnostic(),
         }
     }
 
@@ -881,7 +946,11 @@ impl OlangError {
             | Self::LlvmDialectBuild { .. }
             | Self::MsvcToolchainDiscovery { .. }
             | Self::PeImageParse { .. }
-            | Self::PgoProfile { .. } => None,
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. } => None,
         }
     }
 }

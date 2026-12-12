@@ -11,7 +11,7 @@ use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::{ArchCatchOutcome, HostFiberArchPort};
-use crate::domain::{CamlDomainState, CamlRootsBlock};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock};
 use crate::ports::{ArenaRegion, FiberArchPort, HostMemoryPort, OsMemoryPort, StackContextId};
 use crate::value::{CONT_TAG_BYTE, RuntimeValue};
 
@@ -42,6 +42,15 @@ pub enum FiberSegmentSizing {
 }
 
 impl FiberSegmentSizing {
+    /// Returns the default fiber stack segment class (`DemandPaged8MiB`, supporting `100,000+` frames).
+    ///
+    /// # Returns
+    /// Platform-appropriate [`FiberSegmentSizing`].
+    #[must_use]
+    pub const fn platform_default() -> Self {
+        Self::DemandPaged8MiB
+    }
+
     /// Returns the usable stack capacity in bytes for this sizing class.
     ///
     /// # Returns
@@ -51,6 +60,9 @@ impl FiberSegmentSizing {
         match self {
             Self::Small16KiB => 16 * 1024,
             Self::Medium64KiB => 64 * 1024,
+            #[cfg(target_family = "wasm")]
+            Self::DemandPaged8MiB => 24 * 1024 * 1024,
+            #[cfg(not(target_family = "wasm"))]
             Self::DemandPaged8MiB => 8 * 1024 * 1024,
         }
     }
@@ -61,8 +73,26 @@ impl FiberSegmentSizing {
 pub enum FiberGuardMode {
     /// Reserves one OS virtual page at the bottom of `mmap`-backed segments protected with `PROT_NONE`.
     HardwareProtNone,
-    /// Allocates usable stack bytes without `mprotect` (safe on heap-backed [`crate::ports::SimulatedMemoryPort`]).
+    /// Allocates usable stack bytes without `mprotect` (safe on WebAssembly and heap-backed [`crate::ports::SimulatedMemoryPort`]).
     Unprotected,
+}
+
+impl FiberGuardMode {
+    /// Returns the compile-target default guard-page mode (`Unprotected` on Wasm, `HardwareProtNone` on native).
+    ///
+    /// # Returns
+    /// Platform-appropriate [`FiberGuardMode`].
+    #[must_use]
+    pub const fn platform_default() -> Self {
+        #[cfg(target_family = "wasm")]
+        {
+            Self::Unprotected
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            Self::HardwareProtNone
+        }
+    }
 }
 
 /// Telemetry counters recorded by a per-domain [`FiberStackPool`].
@@ -140,10 +170,21 @@ impl PooledFiberStack {
     }
 }
 
+/// Returns the `WebAssembly` linear-memory page size (`65536`).
+///
+/// # Returns
+/// [`crate::ports::WASM_PAGE_BYTES`] (`65536`).
+#[cfg(target_family = "wasm")]
+#[must_use]
+const fn host_vm_page_bytes() -> usize {
+    crate::ports::WASM_PAGE_BYTES
+}
+
 /// Queries the host OS virtual memory page size (`4096` or `16384`).
 ///
 /// # Returns
-/// Power-of-two OS page size in bytes.
+/// Power-of-two page size in bytes.
+#[cfg(not(target_family = "wasm"))]
 #[must_use]
 fn host_vm_page_bytes() -> usize {
     #[cfg(unix)]
@@ -166,6 +207,21 @@ enum GuardPageAccess {
     ReadWrite,
 }
 
+/// No-op guard page protection hook on `WebAssembly` linear memory (no per-page MMU `mprotect`).
+///
+/// # Arguments
+/// * `arena` - Backing [`ArenaRegion`].
+/// * `guard_bytes` - Guard region byte count at `arena.base_ptr()`.
+/// * `access` - Desired [`GuardPageAccess`] state.
+#[cfg(target_family = "wasm")]
+const fn set_guard_page_protection(
+    arena: ArenaRegion,
+    guard_bytes: usize,
+    access: &GuardPageAccess,
+) {
+    let _ = (arena, guard_bytes, access);
+}
+
 /// Applies or removes hardware guard protection on `[arena.base_ptr() .. +guard_bytes)` when
 /// `guard_bytes > 0` and `arena` is an OS virtual mapping (`region_id == 0`).
 ///
@@ -173,6 +229,7 @@ enum GuardPageAccess {
 /// * `arena` - Backing [`ArenaRegion`].
 /// * `guard_bytes` - Guard region byte count at `arena.base_ptr()`.
 /// * `access` - Desired [`GuardPageAccess`] state.
+#[cfg(not(target_family = "wasm"))]
 fn set_guard_page_protection(arena: ArenaRegion, guard_bytes: usize, access: &GuardPageAccess) {
     if guard_bytes > 0 && arena.region_id() == 0 {
         #[cfg(unix)]
@@ -526,9 +583,9 @@ struct HwFiberSlot {
     /// Whether this fiber has already begun executing on its native stack.
     started: bool,
     /// Saved `CamlDomainState::exn_handler` while this fiber is not `active_fiber`.
-    saved_exn_handler: *mut u8,
+    saved_exn_handler: AbiPtr64<u8>,
     /// Saved `CamlDomainState::local_roots` while this fiber is not `active_fiber`.
-    saved_local_roots: *mut CamlRootsBlock,
+    saved_local_roots: AbiPtr64<CamlRootsBlock>,
 }
 
 // SAFETY: `HwFiberSlot` raw pointers belong exclusively to the owning `ThreadDomainContext` thread.
@@ -569,8 +626,8 @@ impl DomainFiberEngine {
         let arch = Box::new(HostFiberArchPort::new());
         let stack_pool = FiberStackPool::new(
             HostMemoryPort,
-            FiberSegmentSizing::DemandPaged8MiB,
-            FiberGuardMode::HardwareProtNone,
+            FiberSegmentSizing::platform_default(),
+            FiberGuardMode::platform_default(),
             DEFAULT_FIBER_POOL_CAPACITY,
         );
         let root_ctx = arch.create_root_context().unwrap_or(StackContextId(1));
@@ -588,8 +645,8 @@ impl DomainFiberEngine {
                 handlers: Box::new([RuntimeValue::UNIT.raw(); 3]),
                 init_thunk: Box::new(RuntimeValue::UNIT.raw()),
                 started: true,
-                saved_exn_handler: core::ptr::null_mut(),
-                saved_local_roots: core::ptr::null_mut(),
+                saved_exn_handler: AbiPtr64::null(),
+                saved_local_roots: AbiPtr64::null(),
             },
         );
         Self {
@@ -619,6 +676,19 @@ impl DomainFiberEngine {
         {
             *top_slot = candidate_top;
         }
+    }
+
+    /// Returns the root context's [`StackContextId`] and raw [`HostFiberArchPort`] pointer on `WebAssembly`.
+    ///
+    /// # Returns
+    /// Pair `(arch_ptr, root_ctx)`.
+    #[cfg(target_family = "wasm")]
+    pub(super) fn wasm_arch_and_root_ctx(&self) -> (*const HostFiberArchPort, StackContextId) {
+        let root_ctx = self
+            .fibers
+            .get(&ROOT_HW_FIBER_ID)
+            .map_or(StackContextId(1), |s| s.arch_ctx);
+        (&raw const *self.arch, root_ctx)
     }
 
     /// Returns `(low_sp, high_top)` native stack bounds for the currently executing fiber,
@@ -651,7 +721,7 @@ impl DomainFiberEngine {
             let sp = if is_active {
                 current_sp
             } else {
-                local_chains.push(slot.saved_local_roots);
+                local_chains.push(slot.saved_local_roots.as_mut_ptr());
                 arch.saved_sp(slot.arch_ctx).unwrap_or(0)
             };
             is_active = false;
@@ -718,7 +788,7 @@ impl DomainFiberEngine {
         let h_ptr = slot.handlers.as_mut_ptr();
         // SAFETY: `slot.handlers` is a heap-pinned `[u64; 3]`.
         let slots = unsafe { vec![h_ptr, h_ptr.add(1), h_ptr.add(2), &raw mut *slot.init_thunk] };
-        Some((range, slots, slot.saved_local_roots))
+        Some((range, slots, slot.saved_local_roots.as_mut_ptr()))
     }
 
     /// Appends GC scan data across all unconsumed continuations into stack-first buffers, returning
@@ -761,6 +831,7 @@ impl DomainFiberEngine {
     ///
     /// # Returns
     /// Tuple of `(stack_ranges, handler_root_slots, saved_local_root_chains)`.
+    #[cfg(not(target_family = "wasm"))]
     pub(super) fn all_continuations_minor_scan_data(
         &mut self,
     ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {
@@ -886,8 +957,8 @@ pub(super) fn create_fiber_continuation(
                 handlers: Box::new(handlers),
                 init_thunk: Box::new(init_thunk),
                 started: false,
-                saved_exn_handler: core::ptr::null_mut(),
-                saved_local_roots: core::ptr::null_mut(),
+                saved_exn_handler: AbiPtr64::null(),
+                saved_local_roots: AbiPtr64::null(),
             },
         );
         let cid = eng.next_cont_id;
@@ -975,11 +1046,16 @@ unsafe fn eval_resume_cmd(ds: *mut CamlDomainState, cmd: ResumeCmd) -> u64 {
     }
 }
 
-/// Hardware entry function (`FiberEntryFn`) invoked on a newly started fiber's `32 MiB` native stack.
+/// Executes the managed body of hardware fiber `fid_usize` until completion or uncaught exception,
+/// restoring the enclosing parent's domain state and returning `(arch_ptr, parent_ctx)`.
 ///
 /// # Arguments
-/// * `fid_usize` - Hardware fiber identifier passed via the first register argument.
-extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
+/// * `fid_usize` - Hardware fiber identifier.
+///
+/// # Returns
+/// Pair `(arch_ptr, parent_ctx)` identifying the parent context to resume.
+#[inline(never)]
+fn execute_hw_fiber_body(fid_usize: usize) -> (*const HostFiberArchPort, StackContextId) {
     let fid = u64::try_from(fid_usize).unwrap_or(1);
     let ds = ensure_thread_domain_ptr();
     let (kind, init_thunk, cmd) = with_thread_domain(|tctx| {
@@ -996,7 +1072,7 @@ extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
     });
 
     let outcome = catch_caml_exception(|| {
-        // SAFETY: Running on `fid`'s dedicated native stack with isolated `exn_handler`.
+        // SAFETY: Running on `fid`'s dedicated stack with isolated `exn_handler`.
         let first_v = unsafe { eval_resume_cmd(ds, cmd) };
         let final_v = if kind == HwFiberKind::Shallow {
             let refreshed_thunk = with_thread_domain(|tctx| {
@@ -1019,7 +1095,7 @@ extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
         ArchCatchOutcome::Raised(exn_raw) => FiberYieldEvent::Raised(exn_raw),
     };
 
-    let (arch_ptr, parent_ctx) = with_thread_domain(|tctx| {
+    with_thread_domain(|tctx| {
         let eng = &mut tctx.hw_fibers;
         eng.yield_event = event;
         let parent_id = eng
@@ -1032,7 +1108,7 @@ extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
             .fibers
             .get(&parent_id)
             .map_or(StackContextId(1), |p_slot| {
-                // SAFETY: Restoring parent's `exn_handler` and `local_roots` before jumping to parent stack.
+                // SAFETY: Restoring parent's `exn_handler` and `local_roots` before returning to parent.
                 unsafe {
                     (*ds).exn_handler = p_slot.saved_exn_handler;
                     (*ds).local_roots = p_slot.saved_local_roots;
@@ -1040,10 +1116,29 @@ extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
                 p_slot.arch_ctx
             });
         (&raw const *eng.arch, p_ctx)
-    });
+    })
+}
 
+/// Hardware entry function (`FiberEntryFn`) invoked on a newly started fiber's native stack.
+///
+/// # Arguments
+/// * `fid_usize` - Hardware fiber identifier passed via the first register argument.
+extern "C" fn hw_fiber_entry_trampoline(fid_usize: usize) -> ! {
+    let (arch_ptr, parent_ctx) = execute_hw_fiber_body(fid_usize);
     // SAFETY: `parent_ctx` is a valid suspended parent stack context in `*arch_ptr`.
     unsafe { (*arch_ptr).jump_to_context_noreturn(parent_ctx) }
+}
+
+/// Drives a child `WebAssembly` fiber quantum via the startup-synthesized `@__olang_wasm_drive_child_fiber` bridge.
+///
+/// # Arguments
+/// * `fid_usize` - Hardware fiber identifier to enter or rewind.
+#[cfg(target_family = "wasm")]
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_wasm_drive_child_fiber(fid_usize: usize) {
+    let (arch_ptr, parent_ctx) = execute_hw_fiber_body(fid_usize);
+    // SAFETY: `arch_ptr` points to the active domain's `HostFiberArchPort` across normal child completion.
+    unsafe { (*arch_ptr).wasm_schedule_completed_parent(parent_ctx) };
 }
 
 /// Dispatches the child `FiberYieldEvent` (`retc` / `exnc` / `effc`) on the parent stack.
@@ -1098,14 +1193,13 @@ unsafe fn dispatch_parent_yield_event(
             match eff_mode {
                 EffDispatchMode::TwoArgs => {
                     // SAFETY: Calling `effc eff k_blk` (2 curried args).
-                    let res = unsafe {
+                    unsafe {
                         caml_callback2(
-                            isize::from_ne_bytes(handlers[2].to_ne_bytes()),
-                            isize::from_ne_bytes(eff_raw.to_ne_bytes()),
-                            isize::from_ne_bytes(k_blk.raw().to_ne_bytes()),
+                            handlers[2].cast_signed(),
+                            eff_raw.cast_signed(),
+                            k_blk.raw().cast_signed(),
                         )
-                    };
-                    i64::from_ne_bytes(res.to_ne_bytes())
+                    }
                 }
                 EffDispatchMode::TuplePair => {
                     let two = or_raise_invalid_arg(Wosize::new(2));

@@ -15,10 +15,17 @@
 extern "C" {
 #endif
 
+#if defined(__wasm__)
+/** Signed 64-bit integer matching the uniform 64-bit OCaml word width on WebAssembly (`wasm32`/`wasm64`). */
+typedef int64_t intnat;
+/** Unsigned 64-bit integer matching the uniform 64-bit OCaml header width on WebAssembly (`wasm32`/`wasm64`). */
+typedef uint64_t uintnat;
+#else
 /** Signed pointer-width integer matching the uniform OCaml word width. */
 typedef intptr_t intnat;
 /** Unsigned pointer-width integer matching the uniform OCaml header width. */
 typedef uintptr_t uintnat;
+#endif
 /** Uniform 64-bit OCaml runtime word: LSB=1 immediate or LSB=0 block pointer. */
 typedef intnat value;
 /** Packed 64-bit GC block header (`[wosize:54 | color:2 | tag:8]`). */
@@ -27,6 +34,18 @@ typedef uintnat header_t;
 typedef uintnat mlsize_t;
 /** 8-bit heap block header tag (`0..=255`). */
 typedef unsigned int tag_t;
+
+#if defined(__wasm__)
+/** Exports a C function or global under WebAssembly export name `name`. */
+#define OLANG_WASM_EXPORT(name) __attribute__((export_name(name)))
+/** Imports a C function declaration from WebAssembly module `mod` and field `name`. */
+#define OLANG_WASM_IMPORT(mod, name) __attribute__((import_module(mod), import_name(name)))
+#else
+/** No-op WebAssembly export attribute on non-Wasm native targets. */
+#define OLANG_WASM_EXPORT(name)
+/** No-op WebAssembly import attribute on non-Wasm native targets. */
+#define OLANG_WASM_IMPORT(mod, name)
+#endif
 
 #if defined(_WIN32) && (defined(_WINDLL) || defined(CAML_DLL))
 /** Windows DLL symbol export attribute for C FFI plugin entrypoints. */
@@ -79,7 +98,7 @@ typedef unsigned int tag_t;
 #define Some_val(v) Field((v), 0)
 
 /** Accesses the 64-bit header word immediately preceding field 0 of `v`. */
-#define Hd_val(v) (((header_t *)(v))[-1])
+#define Hd_val(v) (((header_t *)(uintptr_t)(v))[-1])
 /** Extracts the 54-bit word count (`wosize`) from header `hd`. */
 #define Wosize_hd(hd) ((mlsize_t)((hd) >> 10))
 /** Extracts the 8-bit block tag from header `hd`. */
@@ -90,11 +109,11 @@ typedef unsigned int tag_t;
 #define Tag_val(v) Tag_hd(Hd_val(v))
 
 /** Accesses lvalue word slot `i` (`0`-based) inside structured heap block `x`. */
-#define Field(x, i) (((value *)(x))[i])
+#define Field(x, i) (((value *)(uintptr_t)(x))[i])
 /** Accesses signed byte `i` inside a string/bytes block `x`. */
-#define Byte(x, i) (((char *)(x))[i])
+#define Byte(x, i) (((char *)(uintptr_t)(x))[i])
 /** Accesses unsigned byte `i` inside a string/bytes block `x`. */
-#define Byte_u(x, i) (((unsigned char *)(x))[i])
+#define Byte_u(x, i) (((unsigned char *)(uintptr_t)(x))[i])
 
 /** Maximum structured GC-scanned constructor tag (`245`). */
 #define Last_scan_tag 245U
@@ -122,21 +141,21 @@ typedef unsigned int tag_t;
 #define Custom_tag 255U
 
 /** Reads the unboxed `double` from a `Double_tag` block `v`. */
-#define Double_val(v) (*((const double *)(v)))
+#define Double_val(v) (*((const double *)(uintptr_t)(v)))
 /** Writes `d` into a freshly allocated `Double_tag` block `v`. */
-#define Store_double_val(v, d) (*((double *)(v)) = (d))
+#define Store_double_val(v, d) (*((double *)(uintptr_t)(v)) = (d))
 /** Reads element `i` from a flat `Double_array_tag` block `v`. */
-#define Double_flat_field(v, i) (((const double *)(v))[i])
+#define Double_flat_field(v, i) (((const double *)(uintptr_t)(v))[i])
 /** Writes `d` to element `i` of a flat `Double_array_tag` block `v`. */
-#define Store_double_flat_field(v, i, d) (((double *)(v))[i] = (d))
+#define Store_double_flat_field(v, i, d) (((double *)(uintptr_t)(v))[i] = (d))
 
 /** Returns a `const char *` view of OCaml `string` block `v`. */
-#define String_val(v) ((const char *)(v))
+#define String_val(v) ((const char *)(uintptr_t)(v))
 /** Returns a mutable `unsigned char *` view of OCaml `bytes` block `v`. */
-#define Bytes_val(v) ((unsigned char *)(v))
+#define Bytes_val(v) ((unsigned char *)(uintptr_t)(v))
 
 /** Returns a `void *` pointer to the inline payload after the custom-ops pointer of `v`. */
-#define Data_custom_val(v) ((void *)&Field((v), 1))
+#define Data_custom_val(v) ((void *)((value *)(uintptr_t)(v) + 1))
 /** Reads unboxed `int32_t` payload from boxed OCaml `int32` block `v`. */
 #define Int32_val(v) (*((const int32_t *)Data_custom_val(v)))
 /** Reads unboxed `int64_t` payload from boxed OCaml `int64` block `v`. */

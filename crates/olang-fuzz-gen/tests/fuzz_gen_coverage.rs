@@ -7,14 +7,15 @@ use std::path::{Path, PathBuf};
 use olang_error::{OlangError, OlangResult};
 use olang_fuzz_gen::{
     DeterministicRng, FuzzConstructKind, SynthContext, SynthProgram, SynthStep,
-    normalize_batch_toolchain, run_fuzz_batch, shrink_failing_program,
+    normalize_batch_toolchain, normalize_target_mode, run_fuzz_batch, shrink_failing_program,
 };
-use olang_oracle::{OracleToolchain, run_diff_oracle};
+use olang_oracle::{OracleTargetMode, OracleToolchain, run_diff_oracle};
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
     process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
 };
 use olang_types::{
+    compiler::TargetTriple,
     modes::{ConcurrencyOutputPolicy, DeterministicSeed, OracleRunMode, ProcessExitCode},
     paths::SandboxDirPath,
 };
@@ -310,11 +311,11 @@ fn shrink_failing_program_covers_all_loop_and_predicate_branches() -> OlangResul
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
 fn run_fuzz_batch_covers_faults_and_mocked_success() -> OlangResult<()> {
-    let dummy_tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("/bin/ocamlc.opt"),
-        ocamlopt_bin: PathBuf::from("/bin/ocamlopt.opt"),
-        olang_bin: None,
-    };
+    let dummy_tc = OracleToolchain::new(
+        PathBuf::from("/bin/ocamlc.opt"),
+        PathBuf::from("/bin/ocamlopt.opt"),
+        None,
+    );
     let vfs = InMemoryFs::new();
     let runner = RecordedProcessRunner::new();
     let fuzz_dir = SandboxDirPath::new("/fuzz")?;
@@ -581,11 +582,7 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
     if let Some(ocamlc_bin) = find_bin("ocamlc.opt")
         && let Some(ocamlopt_bin) = find_bin("ocamlopt.opt")
     {
-        let live_tc = OracleToolchain {
-            ocamlc_bin,
-            ocamlopt_bin,
-            olang_bin: None,
-        };
+        let live_tc = OracleToolchain::new(ocamlc_bin, ocamlopt_bin, None);
         if !live_tc
             .verify_ocaml5(&OSProcessRunner)
             .is_ok_and(|v| v.starts_with("5."))
@@ -633,4 +630,91 @@ fn run_fuzz_batch_calibrates_against_live_ocaml5() -> OlangResult<()> {
         )?;
     }
     Ok(())
+}
+
+/// Covers [`normalize_target_mode`] and [`run_fuzz_batch`] with [`OracleTargetMode::WasmWasi`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected normalization or fuzz batch results.
+#[test]
+fn wasm_wasi_fuzz_batch_and_target_normalization_cover_all_branches() -> OlangResult<()> {
+    let cwd = Path::new("/repo");
+    check(
+        normalize_target_mode(&OracleTargetMode::HostNative, cwd) == OracleTargetMode::HostNative,
+        "HostNative target mode unchanged",
+    )?;
+
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let rel_mode = OracleTargetMode::wasm_wasi(
+        wasip1.clone(),
+        PathBuf::from("./tools/wasmtime"),
+        Some(PathBuf::from("sdk/wasi-sysroot")),
+    );
+    let expected_rel = OracleTargetMode::wasm_wasi(
+        wasip1.clone(),
+        PathBuf::from("/repo/./tools/wasmtime"),
+        Some(PathBuf::from("/repo/sdk/wasi-sysroot")),
+    );
+    check(
+        normalize_target_mode(&rel_mode, cwd) == expected_rel,
+        "relative wasmtime_bin and wasi_sysroot anchored to cwd",
+    )?;
+
+    let bare_mode = OracleTargetMode::wasm_wasi(wasip1, PathBuf::from("wasmtime"), None)
+        .with_extra_driver_flags(vec![String::from("-O2")]);
+    check(
+        normalize_target_mode(&bare_mode, cwd) == bare_mode,
+        "bare PATH wasmtime and None sysroot preserved",
+    )?;
+
+    let threads_triple = TargetTriple::new("wasm32-wasip1-threads")?;
+    let wasm_tc = OracleToolchain::new(
+        PathBuf::from("/bin/ocamlc.opt"),
+        PathBuf::from("/bin/ocamlopt.opt"),
+        Some(PathBuf::from("/bin/olang")),
+    )
+    .with_target_mode(
+        OracleTargetMode::wasm_wasi(
+            threads_triple,
+            PathBuf::from("/bin/wasmtime"),
+            Some(PathBuf::from("/sdk/wasi-sysroot")),
+        )
+        .with_extra_driver_flags(vec![String::from("-O2")]),
+    );
+
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    for _ in 0..(3 * 4) {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: b"108\n".to_vec(),
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+    }
+    let wasm_fuzz_dir = SandboxDirPath::new("/fuzz_wasm")?;
+    let verified = run_fuzz_batch(
+        DeterministicSeed::new(500),
+        3,
+        &wasm_fuzz_dir,
+        OracleRunMode::CompareOlangVsNative,
+        &wasm_tc,
+        &vfs,
+        &runner,
+    )?;
+    let calls = runner.calls();
+    check(
+        verified == 3
+            && calls.iter().any(|c| {
+                c.binary == Path::new("/bin/olang")
+                    && c.args
+                        .iter()
+                        .any(|a| a.to_string_lossy() == "wasm32-wasip1-threads")
+            })
+            && calls.iter().any(|c| {
+                c.binary == Path::new("/bin/wasmtime")
+                    && c.args.iter().any(|a| a.to_string_lossy() == "threads=y")
+            }),
+        "run_fuzz_batch executes WasmWasi compare batch via olang --target and wasmtime",
+    )
 }

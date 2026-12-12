@@ -11,6 +11,7 @@ members = [
     "crates/olang-mlir",
     "crates/olang-opt",
     "crates/olang-fc1",
+    "crates/olang-frontend-wasm",
     "crates/olang-syntax",
     "crates/olang-sema",
     "crates/olang-lower-hloml",

@@ -16,6 +16,7 @@ olang-mlir.workspace = true
 olang-types.workspace = true
 
 [dev-dependencies]
+olang-codegen.workspace = true
 olang-ports.workspace = true
 olang-quality.workspace = true
 olang-sema.workspace = true

@@ -12,7 +12,10 @@ use olang_lit_tools::{
     },
     check_symbols::{parse_symbol_expectations, run_check_symbols},
     comment_lexer::{ExtractedComment, extract_top_level_comments},
-    lit_config::{LitSitePaths, write_lit_site_cfg},
+    lit_config::{
+        LIT_PASSTHROUGH_ENV_KEYS, LIT_WASM_RT_FEATURES, LitSitePaths, LitWasmDiscovery,
+        discover_lit_wasm_tools, write_lit_site_cfg, write_lit_site_cfg_with_env,
+    },
 };
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
@@ -679,4 +682,235 @@ val x : int
         "lit.site.cfg.py written",
     )?;
     Ok(())
+}
+
+/// Covers `discover_lit_wasm_tools` and `write_lit_site_cfg_with_env` across empty and populated layouts.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn lit_wasm_discovery_and_site_cfg_cover_all_branches() -> OlangResult<()> {
+    check(
+        LIT_PASSTHROUGH_ENV_KEYS.len() == 6 && LIT_WASM_RT_FEATURES.len() == 4,
+        "LIT WASM constants",
+    )?;
+    let def_disc = LitWasmDiscovery::default();
+    check(
+        def_disc == clone_val(&def_disc) && !format!("{def_disc:?}").is_empty(),
+        "LitWasmDiscovery default/clone/eq/debug",
+    )?;
+
+    let vfs = InMemoryFs::new();
+    let empty_bin_paths = LitSitePaths {
+        repo_root: PathBuf::from("/repo"),
+        lit_exec_root: PathBuf::from("/repo/target/lit"),
+        olang_bin: PathBuf::new(),
+        olang_fc1_bin: PathBuf::from("olang-fc1"),
+        olang_opt_bin: PathBuf::from("olang-opt"),
+        olang_test_bin: PathBuf::from("olang-test"),
+        filecheck_bin: PathBuf::from("FileCheck"),
+    };
+    let empty_env = std::collections::BTreeMap::new();
+    let none_disc = discover_lit_wasm_tools(&empty_bin_paths, &empty_env, &vfs);
+    check(
+        none_disc.wasmtime_bin.is_none()
+            && none_disc.wasm_opt_bin.is_none()
+            && none_disc.node_bin.is_none()
+            && none_disc.olang_frontend_wasm.is_none()
+            && none_disc.olang_check_wasm.is_none()
+            && none_disc.available_features.is_empty()
+            && none_disc.forwarded_env.is_empty()
+            && none_disc != def_disc,
+        "empty discovery produces no WASM features",
+    )?;
+
+    let bare_paths = LitSitePaths {
+        olang_bin: PathBuf::from("olang"),
+        ..empty_bin_paths.clone()
+    };
+    let mut blank_env = std::collections::BTreeMap::new();
+    blank_env.insert(String::from("wasmtime_home"), String::new());
+    blank_env.insert(String::from("UNRELATED_KEY"), String::from("val"));
+    let bare_disc = discover_lit_wasm_tools(&bare_paths, &blank_env, &vfs);
+    check(
+        bare_disc.available_features.is_empty() && bare_disc.forwarded_env.is_empty(),
+        "blank env values ignored",
+    )?;
+
+    assert_lit_wasm_fallbacks_and_full_site_cfg(&empty_bin_paths)
+}
+
+/// Exercises fallback SDK/PATH/debug locations and full `write_lit_site_cfg_with_env` emission.
+///
+/// # Arguments
+/// * `base_paths` - Template [`LitSitePaths`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected discovery or config generation results.
+fn assert_lit_wasm_fallbacks_and_full_site_cfg(base_paths: &LitSitePaths) -> OlangResult<()> {
+    let sdk_fs = InMemoryFs::new();
+    sdk_fs.write_bytes(Path::new("/home/dev/.wasmtime/bin/wasmtime.exe"), b"wt")?;
+    sdk_fs.write_bytes(Path::new("/usr/bin/wasm-opt.exe"), b"wo")?;
+    sdk_fs.write_bytes(Path::new("/usr/bin/node.exe"), b"nd")?;
+    sdk_fs.create_dir_all(Path::new("/opt/wasi-sdk/share/wasi-sysroot"))?;
+    sdk_fs.write_bytes(
+        Path::new("/repo/share/olang/wasm/olang_frontend_wasm.wasm"),
+        b"\0asm",
+    )?;
+    sdk_fs.write_bytes(
+        Path::new("/repo/share/olang/wasm/olang-check.wasm"),
+        b"\0asm",
+    )?;
+    let joined_path = std::env::join_paths([Path::new(""), Path::new("/usr/bin")])
+        .map_err(|err| OlangError::CliUsage {
+            tool: "lit_tools_coverage",
+            message: err.to_string(),
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let mut fallback_env = std::collections::BTreeMap::new();
+    fallback_env.insert(String::from("HOME"), String::from("/home/dev"));
+    fallback_env.insert(String::from("USERPROFILE"), String::from("/users/dev"));
+    fallback_env.insert(String::from("PATH"), joined_path.clone());
+    let sdk_disc = discover_lit_wasm_tools(base_paths, &fallback_env, &sdk_fs);
+    check(
+        sdk_disc.wasmtime_bin == Some(PathBuf::from("/home/dev/.wasmtime/bin/wasmtime.exe"))
+            && sdk_disc.wasm_opt_bin == Some(PathBuf::from("/usr/bin/wasm-opt.exe"))
+            && sdk_disc.node_bin == Some(PathBuf::from("/usr/bin/node.exe"))
+            && sdk_disc.available_features.contains("wasi-sdk")
+            && sdk_disc.available_features.contains("olang-frontend-wasm")
+            && sdk_disc.available_features.contains("olang-check-wasm"),
+        "fallback HOME/PATH/SDK discovery",
+    )?;
+
+    assert_full_lit_site_cfg_generation(&joined_path)
+}
+
+/// Verifies full 10-feature `write_lit_site_cfg_with_env` emission and `tests/lit.cfg.py` invariants.
+///
+/// # Arguments
+/// * `joined_path` - Platform-joined `PATH` string containing `/usr/bin`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected config contents.
+fn assert_full_lit_site_cfg_generation(joined_path: &str) -> OlangResult<()> {
+    let full_fs = InMemoryFs::new();
+    let paths = LitSitePaths {
+        repo_root: PathBuf::from("/repo"),
+        lit_exec_root: PathBuf::from("/custom_target/lit"),
+        olang_bin: PathBuf::from("/sdk/bin/olang"),
+        olang_fc1_bin: PathBuf::from("/sdk/bin/olang-fc1"),
+        olang_opt_bin: PathBuf::from("/sdk/bin/olang-opt"),
+        olang_test_bin: PathBuf::from("/sdk/bin/olang-test"),
+        filecheck_bin: PathBuf::from("/llvm/bin/FileCheck"),
+    };
+    for req in [
+        "/sdk/bin/olang",
+        "/sdk/bin/olang-fc1",
+        "/sdk/bin/olang-opt",
+        "/sdk/bin/olang-test",
+        "/llvm/bin/FileCheck",
+        "/wt/bin/wasmtime",
+        "/binaryen/bin/wasm-opt",
+        "/usr/bin/node",
+        "/repo/lib/wasm32-wasip1/libolang_rt.a",
+        "/sdk/bin/lib/wasm32-wasip1-threads/libolang_rt.a",
+        "/sdk/lib/wasm32-wasip2/libolang_rt.a",
+        "/custom_target/wasm32-unknown-unknown/debug/libolang_rt.a",
+        "/custom_target/wasm32-unknown-unknown/release/olang_frontend_wasm.wasm",
+        "/custom_target/wasm32-wasip1/debug/olang-check.wasm",
+    ] {
+        full_fs.write_bytes(Path::new(req), b"bin")?;
+    }
+    full_fs.create_dir_all(Path::new("/wasi-sdk/share/wasi-sysroot"))?;
+    let mut env = std::collections::BTreeMap::new();
+    env.insert(String::from("WASMTIME_HOME"), String::from("/wt"));
+    env.insert(String::from("BINARYEN_ROOT"), String::from("/binaryen"));
+    env.insert(String::from("WASI_SDK_PATH"), String::from("/wasi-sdk"));
+    env.insert(
+        String::from("WASI_SYSROOT"),
+        String::from("/missing-sysroot"),
+    );
+    env.insert(
+        String::from("OLANG_WASM_LD"),
+        String::from("/llvm/bin/wasm-ld"),
+    );
+    env.insert(
+        String::from("CARGO_TARGET_DIR"),
+        String::from("/custom_target"),
+    );
+    env.insert(String::from("PATH"), joined_path.to_owned());
+
+    let dest = Path::new("/repo/tests/lit.site.cfg.py");
+    write_lit_site_cfg_with_env(dest, &paths, &env, &full_fs)?;
+    let rendered = full_fs.read_to_string(dest)?;
+    for expected in [
+        "wasmtime",
+        "wasm-opt",
+        "wasi-sdk",
+        "node",
+        "wasm-rt-wasip1",
+        "wasm-rt-wasip1-threads",
+        "wasm-rt-wasip2",
+        "wasm-rt-unknown",
+        "olang-frontend-wasm",
+        "olang-check-wasm",
+        "config.wasmtime_bin",
+        "config.wasm_opt_bin",
+        "config.node_bin",
+        "config.olang_frontend_wasm",
+        "config.olang_frontend_mjs",
+        "config.olang_check_wasm",
+        r#"config.environment["CARGO_TARGET_DIR"]"#,
+    ] {
+        check(
+            rendered.contains(expected),
+            &format!("missing '{expected}'"),
+        )?;
+    }
+
+    assert_repo_lit_cfg_py_doc_and_substitutions()
+}
+
+/// Audits the repository `tests/lit.cfg.py` for docstrings, `.wat` suffix, env keys, and substitution order.
+///
+/// # Errors
+/// Returns an [`OlangError`] if `tests/lit.cfg.py` violates doc or substitution invariants.
+fn assert_repo_lit_cfg_py_doc_and_substitutions() -> OlangResult<()> {
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| OlangError::CliUsage {
+            tool: "lit_tools_coverage",
+            message: String::from("missing workspace root"),
+        })?;
+    let lit_cfg_path = repo_root.join("tests").join("lit.cfg.py");
+    let py_src = StdFs.read_to_string(&lit_cfg_path)?;
+    let lines: Vec<&str> = py_src.lines().collect();
+    for (idx, &raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with("def ") || trimmed.starts_with("class ") {
+            let has_doc = lines
+                .get(idx.saturating_add(1))
+                .is_some_and(|next| next.trim().starts_with(r#""""#));
+            check(
+                has_doc,
+                &format!("Python docstring required after '{trimmed}'"),
+            )?;
+        }
+    }
+    let idx_fe = py_src.find("%olang_frontend_wasm").unwrap_or(usize::MAX);
+    let idx_mjs = py_src.find("%olang_frontend_mjs").unwrap_or(usize::MAX);
+    let idx_chk = py_src.find("%olang_check_wasm").unwrap_or(usize::MAX);
+    let idx_olang = py_src.find(r#"("%olang","#).unwrap_or(0);
+    check(
+        py_src.contains(r#"".wat""#)
+            && py_src.contains("%wasmtime")
+            && py_src.contains("%wasm_opt")
+            && py_src.contains("%node")
+            && idx_fe < idx_olang
+            && idx_mjs < idx_olang
+            && idx_chk < idx_olang,
+        "tests/lit.cfg.py suffixes and prefix-safe substitution order",
+    )
 }

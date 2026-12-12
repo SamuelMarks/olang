@@ -2,9 +2,11 @@
 
 # `olang` vs. Official OCaml 5.5.2 — Benchmarks & Performance Architecture
 
-This document presents reproducible compile-time, run-time, resident memory (Peak RSS), and binary-size benchmarks comparing **`olang` `0.0.2`** (`-O2` and `-O3`, built atop **MLIR 23** and **LLVM 23**) against the **official OCaml `5.5.2` native compiler (`ocamlopt.opt -O2`)**.
+This document presents reproducible compile-time, run-time, resident memory (Peak RSS), and binary-size benchmarks comparing **`olang` `0.0.2`** (native `-O2`/`-O3` and WebAssembly `wasm32-wasip1` / `wasm32-wasip1-threads` on `wasmtime`, built atop **MLIR 23** and **LLVM 23**) against the **official OCaml `5.5.2` native compiler (`ocamlopt.opt -O2`)**.
 
-Across the 8 clean-room workloads in [`benchmarks/suite/`](benchmarks/suite/), `olang` outperforms `ocamlopt.opt 5.5.2` on **8 of 8 workloads in both execution time (`0.35x` total at `-O2`, `0.34x` at `-O3`) and warm compile + link latency (`0.45x` at `-O2`, `0.47x` at `-O3`)**, while maintaining lower or equal Peak RSS (`4.8 MiB` max vs. `4.9 MiB`) and parity in average linked executable size (`647 KiB` vs. `640 KiB`).
+Across the 8 clean-room workloads in [`benchmarks/suite/`](benchmarks/suite/):
+- **Native (`arm64-apple-darwin`)**: `olang` outperforms `ocamlopt.opt 5.5.2` on **8 of 8 workloads in both execution time (`0.35x` total at `-O2`, `0.34x` at `-O3`) and warm compile + link latency (`0.45x` at `-O2`, `0.47x` at `-O3`)**, while maintaining lower or equal Peak RSS (`4.8 MiB` max vs. `4.9 MiB`) and parity in average linked executable size (`647 KiB` vs. `640 KiB`).
+- **WebAssembly (`wasm32-wasip1` & `wasm32-wasip1-threads` on `wasmtime`)**: `olang` completes the 8-workload suite in **`204.41 ms` (`0.50x`) at `-O2` and `197.99 ms` (`0.48x`) at `-O3 -flto=thin --wasm-opt=O3`** vs. `410.69 ms` on native `ocamlopt.opt 5.5.2` (**over `2x` faster than native `ocamlopt`** even with `wasmtime` startup and Cranelift JIT compilation included inside every timed sample), with **`364 KiB` average `.wasm` binary size** (vs. `640 KiB` native `ocamlopt`; `127.3 KiB` raw / `45.2 KiB` gzipped minimal freestanding `hello.wasm`).
 
 ---
 
@@ -20,10 +22,14 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 # Customize warmup/sample counts or run a single workload substring:
 ./benchmarks/run_benchmarks.sh --warmup 3 --runs 10
 ./benchmarks/run_benchmarks.sh --warmup 1 --runs 5 --filter 01_int63
+
+# Cross-compile all 8 workloads to WebAssembly (`wasm32-wasip1` / `wasm32-wasip1-threads`),
+# execute under `wasmtime` vs. native `ocamlopt.opt 5.5.2`, and update the WASM table:
+./benchmarks/run_benchmarks.sh --wasm --warmup 2 --runs 5
 ```
 
 > [!NOTE]
-> **Surgical Table Updates**: [`benchmarks/run_benchmarks.sh`](benchmarks/run_benchmarks.sh) invokes `olang-test benchmark` ([`crates/olang-test/src/benchmark.rs`](crates/olang-test/src/benchmark.rs)), which replaces **only** the Markdown lines bounded by standalone `<!-- BENCHMARK_TABLE_START -->` and `<!-- BENCHMARK_TABLE_END -->` markers in [Benchmark Results](#benchmark-results-olang-002-vs-official-ocamlopt-552) below. All surrounding headings, methodology notes, architectural sections, and changelog entries remain byte-for-byte intact.
+> **Surgical Table Updates**: [`benchmarks/run_benchmarks.sh`](benchmarks/run_benchmarks.sh) (and [`benchmarks/run_benchmarks.ps1`](benchmarks/run_benchmarks.ps1)) invokes `olang-test benchmark` ([`crates/olang-test/src/benchmark.rs`](crates/olang-test/src/benchmark.rs)), which replaces **only** the Markdown lines bounded by standalone `<!-- BENCHMARK_TABLE_START -->` / `<!-- BENCHMARK_TABLE_END -->` markers (or `<!-- WASM_BENCHMARK_TABLE_START -->` / `<!-- WASM_BENCHMARK_TABLE_END -->` under `--wasm`) below. All surrounding headings, methodology notes, architectural sections, and changelog entries remain byte-for-byte intact.
 
 ### Measurement Methodology
 
@@ -72,16 +78,44 @@ Re-running the benchmark suite requires `ocamlopt.opt` (`5.5.2` / `5.x`) and [`h
 
 ---
 
+## WebAssembly Benchmark Results (`olang 0.0.2` `wasm32-wasip1` / `wasip1-threads` on Wasmtime vs. Native `ocamlopt 5.5.2`)
+
+The table below compares **`olang` `0.0.2` cross-compiled to WebAssembly** (`wasm32-wasip1` for `01`..`07` and `wasm32-wasip1-threads` for `08_multicore_domains_atomics`, at `-O2` and `-O3 -flto=thin --wasm-opt=O3`) and executed under **`wasmtime`** (`-W tail-call=y -W exceptions=y`, plus `-S threads=y -W threads=y` on `08`) directly against **native host `ocamlopt.opt 5.5.2 -O2`** (including `wasmtime` startup + Cranelift JIT compilation inside each timed `hyperfine` sample):
+
+<!-- WASM_BENCHMARK_TABLE_START -->
+
+| Benchmark | `ocamlopt 5.5.2` Native Run | `olang wasm32 -O2` `wasmtime` Run | `olang wasm32 -O3` `wasmtime` Run | Compile Warm (`ocamlopt` / `wasm -O2` / `wasm -O3`) | Peak RSS (`ocamlopt` / `wasm -O2` / `wasm -O3`) | Binary Size (`ocamlopt` / `.wasm -O2` / `.wasm -O3`) |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_int63_scalar_collatz_crc` | 266.69 ms ± 9.90 ms | 39.52 ms ± 1.41 ms (**0.15x**) | 37.48 ms ± 2.89 ms (**0.14x**) | 684.72 ms / 822.14 ms / 2500.76 ms | 2.1 MiB / 19.3 MiB / 19.2 MiB | 376 KiB / 336 KiB / 330 KiB |
+| `02_effect_linear_state_reader` | 62.33 ms ± 18.18 ms | 23.56 ms ± 7.46 ms (**0.38x**) | 19.60 ms ± 1.49 ms (**0.31x**) | 755.98 ms / 939.50 ms / 1675.11 ms | 4.7 MiB / 19.2 MiB / 19.2 MiB | 1061 KiB / 336 KiB / 330 KiB |
+| `03_functor_monoid_specialization` | 27.14 ms ± 9.06 ms | 22.90 ms ± 2.45 ms (**0.84x**) | 24.10 ms ± 10.10 ms (**0.89x**) | 760.94 ms / 1130.76 ms / 3321.18 ms | 2.1 MiB / 19.2 MiB / 19.2 MiB | 377 KiB / 336 KiB / 330 KiB |
+| `04_float_nbody_simd` | 14.19 ms ± 13.67 ms | 22.82 ms ± 4.28 ms (**1.61x**) | 24.92 ms ± 3.47 ms (**1.76x**) | 531.13 ms / 946.26 ms / 1945.41 ms | 2.3 MiB / 19.3 MiB / 19.3 MiB | 528 KiB / 337 KiB / 332 KiB |
+| `05_adt_binary_tree_gc` | 10.46 ms ± 1.32 ms | 22.50 ms ± 1.25 ms (**2.15x**) | 22.35 ms ± 0.70 ms (**2.14x**) | 472.42 ms / 557.34 ms / 1129.19 ms | 4.9 MiB / 21.3 MiB / 21.3 MiB | 376 KiB / 337 KiB / 331 KiB |
+| `06_higher_order_closures` | 7.90 ms ± 1.46 ms | 26.97 ms ± 2.17 ms (**3.41x**) | 24.26 ms ± 2.03 ms (**3.07x**) | 497.75 ms / 561.53 ms / 1186.77 ms | 2.2 MiB / 19.3 MiB / 19.3 MiB | 528 KiB / 339 KiB / 333 KiB |
+| `07_stdlib_hashtbl_map` | 14.73 ms ± 1.32 ms | 28.72 ms ± 4.47 ms (**1.95x**) | 28.73 ms ± 3.21 ms (**1.95x**) | 629.09 ms / 748.34 ms / 2209.51 ms | 3.6 MiB / 20.3 MiB / 20.3 MiB | 1259 KiB / 364 KiB / 357 KiB |
+| `08_multicore_domains_atomics` | 7.25 ms ± 0.23 ms | 17.42 ms ± 0.84 ms (**2.40x**) | 16.54 ms ± 0.18 ms (**2.28x**) | 502.14 ms / 4058.84 ms / 4599.44 ms | 3.6 MiB / 26.0 MiB / 25.8 MiB | 611 KiB / 586 KiB / 569 KiB |
+| **TOTAL / MAX-RSS / AVG-SIZE** | **410.69 ms** | **204.41 ms (0.50x)** | **197.99 ms (0.48x)** | **4834.17 ms / 9764.70 ms / 18567.38 ms** | **4.9 MiB / 26.0 MiB / 25.8 MiB** | **640 KiB / 371 KiB / 364 KiB** |
+
+<!-- WASM_BENCHMARK_TABLE_END -->
+
+### WebAssembly Execution & Lowering Architecture
+
+- **Uniform 64-Bit OCaml Value ABI on `wasm32` (`i64`)**: `olang` preserves full 63-bit OCaml `int` precision (`Int.min_int` / `Int.max_int`) across 32-bit linear memory by passing all OCaml values as `i64` WebAssembly locals (`LSB = 1` immediate, `LSB = 0` zero-extended 32-bit heap address) and tracing boxed heap pointers through an explicit linear-memory shadow stack (`GcRootLoweringMode::WasmLinearShadowStack`) rather than `gc.statepoint`.
+- **Hardware-Mapped Wasm Proposals (`tail-call`, `simd128`, `exception-handling`, `threads`)**: `[@tailcall]` lowers to WebAssembly `return_call` / `return_call_indirect`, static `floatarray` kernels lower to `v128` `f64x2` SIMD128 instructions, `raise` / `try ... with` unwind zero-cost via native WebAssembly Exception Handling tags (`--wasm-eh=native`), and `08_multicore_domains_atomics` spawns parallel WASI threads over shared linear memory using `i64.atomic.rmw` and `memory.atomic.{wait32,notify}`.
+- **Zero-Overhead Demand-Driven `Asyncify` (`--wasm-effects=auto`)**: Post-optimization `classify_oml_effect_usage` inspects lowered `oml` before linking; when algebraic effects are absent or fuse completely via `hloml-fuse-local-effects` (including `02_effect_linear_state_reader`), `olang` links lightweight no-op fiber stubs and runs `wasm-opt -O3` **without** `--asyncify`, reserving Binaryen `Asyncify` stack-capture instrumentation strictly for programs that capture non-local continuations.
+
+---
+
 ## Performance Architecture
 
-`olang` `0.0.2` pairs **100% semantic conformance** (`175/175` LIT & differential oracle parity + `500/500` differential native fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
+`olang` `0.0.2` pairs **100% semantic conformance** (`185/185` LIT & differential oracle parity + `500/500` native and `500/500` `wasm32-wasip1` WebAssembly differential fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
 
 ```mermaid
 flowchart LR
   SRC["OCaml 5.5.2 Source + .ocmi / .ocmx"] --> HLOML["hloml MLIR\n(Effect Fusion, ref/Tuple SROA,\nStack Alloc, Functor & Closure Spec)"]
   HLOML --> OML["oml MLIR\n(Static floatarray Bounds Hoisting,\nImmediate Parity, Bump Coalescing,\ngc-leaf SCCs & Inline Hash/Eq)"]
-  OML --> LLVM["LLVM 23 (Single MlirContext)\n(LlvmDialectBuilder, gc.statepoint,\n.llvm_stackmaps, NEON/AVX2 SIMD)"]
-  LLVM --> RT["olang-rt + Dead-Stripped Stdlib\n(OS TLS Domain, 2 MiB Pooled Nursery,\nBiBOP Slab/Bitmap Major GC, Fiber Pool)"]
+  OML --> LLVM["LLVM 23 (Single MlirContext)\n(gc.statepoint & WasmLinearShadowStack,\nNEON/AVX2/SIMD128 & Wasm return_call)"]
+  LLVM --> RT["olang-rt + Dead-Stripped Stdlib\n(OS TLS & WASI Threads, 2 MiB Nursery,\nBiBOP Major GC, Native & Asyncify Fibers)"]
 ```
 
 ### 1. Hardware-Register GC Stackmaps (`gc.statepoint` + `.llvm_stackmaps`) & `gc-leaf-function` SCCs
@@ -159,6 +193,7 @@ Summary of how `olang` performance progressed from `0.0.1` to `0.0.2` across opt
 | Initial benchmark baseline (`af82908`) | `1863.66 ms` / `1828.00 ms` | `5.87x` (`1/8` faster) | `1587.21 ms` / `1585.63 ms` | `83.5 MiB` | `3165 KiB` |
 | Statepoint GC, BiBOP slabs, in-memory LLVM & SIMD (`89ca5b6`) | `222.11 ms` / `210.71 ms` | `0.61x` (`2/8` faster) | `1190.63 ms` / `1208.81 ms` | `10.3 MiB` | `1602 KiB` |
 | Closure devirt, inline `Stdlib` intrinsics, arena pool & dead-strip (`205c9a7`) | **`110.06 ms` / `108.10 ms`** | **`0.34x` (`8/8` faster)** | **`803.77 ms` / `834.63 ms`** | **`4.8 MiB`** | **`647 KiB`** |
+| WebAssembly (`wasm32-wasip1`/`threads` on `wasmtime`, `002664f`) | **`204.41 ms` / `197.99 ms`** | **`0.48x` vs. native `ocamlopt`** | **`9764.70 ms` / `18567.38 ms`** | **`25.8 MiB` (`wasmtime`)** | **`364 KiB` (`.wasm`)** |
 
 Key engineering changes behind these improvements (`1828.00 ms` → `108.10 ms` total runtime, `83.5 MiB` → `4.8 MiB` Peak RSS, `1585.63 ms` → `803.77 ms` warm compile, `3165 KiB` → `647 KiB` average binary size):
 
@@ -169,3 +204,4 @@ Key engineering changes behind these improvements (`1828.00 ms` → `108.10 ms` 
 - **`.ocmx` Cross-Module Inlining, Single-Block `Stdlib` Containers & Inline Hashing**: Wired `.ocmx` direct `@<Unit>__<fn>` symbols and cross-module `hloml` snippet inlining, refactored `Hashtbl` and `Queue` to single-block inline-record cells decoupled from `Array`/`List`/`Seq`, and inlined `Queue`/`List`/`Array` hot operations plus immediate Murmur3-32 `caml_hash` mixing (`07` improved `103.63 ms` / `26.8 MiB` → `7.41 ms` / `3.0 MiB`).
 - **OS TLS Domain State, Pooled `2 MiB` Nurseries, `BiBOP` Major Heap & Stack Allocation**: Replaced mutex-locked `ThreadId` domain lookups and `BTreeMap` major-heap tracking with single-load OS TLS, fine-grained lock-ranked runtime registries, demand-paged `2 MiB` minor arenas recycled via `RetiredMinorArenaPool`, per-domain `32 KiB` `BiBOP` bitmap slabs, and `hloml-stack-alloc` native `alloca` promotion (`05` Peak RSS improved `83.5 MiB` → `4.8 MiB`; `08` improved `21.08 ms` → `5.91 ms`).
 - **Single-Context In-Memory MLIR/LLVM Lowering, Stat-Indexed `stdlib` Cache & Dead-Stripped Linking**: Replaced dual per-unit `MlirContext` registration and textual MLIR round-trips with `PersistentMlirSession` + C-API `LlvmDialectBuilder`, `< 1 ms` C-API `@olang_program_entry` object emission, `(size, mtime)` `stdlib-stat-index.bin` validation, and direct `-dead_strip -x -S -exported_symbol _main` Mach-O linking (warm compile improved `1585.63 ms` → `803.77 ms`; average binary size improved `3165 KiB` → `647 KiB`).
+- **WebAssembly 64-Bit Value ABI, `return_call`, SIMD128, Demand-Driven `Asyncify` & Leaf Dead-Stripping**: Preserved 63-bit `OcamlInt63` in hardware Wasm `i64` registers with `WasmLinearShadowStack` exact GC rooting, lowered tail calls to `return_call` / `return_call_indirect` and `floatarray` loops to `v128` SIMD128, gated Binaryen `--asyncify` and `@__olang_wasm_drive_child_fiber` strictly on unfused non-local effects, and elided unused executable-leaf `hloml.pack_module` allocations (`197.99 ms` / `0.48x` 8-workload `wasmtime` total vs. `410.69 ms` native `ocamlopt`; `364 KiB` average `.wasm` and `127.3 KiB` raw / `45.2 KiB` gzipped freestanding `hello.wasm`).

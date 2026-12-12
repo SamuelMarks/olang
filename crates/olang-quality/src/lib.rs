@@ -5,7 +5,7 @@ use std::path::Path;
 
 /// `llvm-cov` JSON summary parser enforcing 100.00% function, line, and branch test coverage.
 pub mod coverage_audit;
-/// 100% documentation coverage auditor across Rust, scripts, headers, `stdlib`, and IRDL.
+/// Multi-language 100% documentation coverage auditor.
 pub mod doc_audit;
 /// Token-stream code hygiene (`unwrap`/`panic!`/`#[allow]`) and `Cargo.lock` crate ban auditor.
 pub mod hygiene;
@@ -13,6 +13,8 @@ pub mod hygiene;
 pub mod shields;
 /// SPDX `Apache-2.0 WITH LLVM-exception` header and clean-room `SPEC:` traceability auditor.
 pub mod spdx;
+/// `WebAssembly` `.mjs`/`.d.ts`, `.wat`, and `.wit` doc coverage auditors.
+pub mod wasm_doc_audit;
 
 /// Ephemeral VCS, opam switch, and Python/linter cache directory names skipped anywhere inside a workspace tree.
 const EPHEMERAL_DIR_SEGMENTS: [&str; 6] = [

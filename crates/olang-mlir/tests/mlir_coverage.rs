@@ -1824,6 +1824,7 @@ fn exercise_cconv_and_uwtable_on_builder(
         GcLeafStatus::MayTriggerGc,
         LlvmCallingConv::Win64Cc,
     )?;
+    exercise_wasm_passthrough_on_builder(b)?;
 
     let reg = Region::new();
     let entry = reg.append_block(Block::new(&[(b.ptr_type(), loc), (b.i64_type(), loc)]));
@@ -1871,5 +1872,47 @@ fn exercise_cconv_and_uwtable_on_builder(
             ..LlvmFuncConfig::default()
         },
         reg,
+    )
+}
+
+/// Exercises `declare_external_wasm_import` and `define_func_with_passthrough` on `b`.
+///
+/// # Arguments
+/// * `b` - Active [`olang_mlir::LlvmDialectBuilder`].
+///
+/// # Errors
+/// Returns [`OlangError`] if operation construction fails.
+fn exercise_wasm_passthrough_on_builder(b: &olang_mlir::LlvmDialectBuilder<'_>) -> OlangResult<()> {
+    use melior::ir::{Block, Location, Region, RegionLike as _};
+    use olang_mlir::llvm_builder::{LlvmFuncConfig, LlvmTailKind};
+
+    let loc = Location::unknown(b.context());
+    b.declare_external_wasm_import(
+        "host_ping",
+        &[b.i64_type()],
+        Some(b.i64_type()),
+        "env",
+        "ping",
+    )?;
+    let wasm_exp_reg = Region::new();
+    let wasm_exp_entry = wasm_exp_reg.append_block(Block::new(&[(b.i64_type(), loc)]));
+    let wasm_in = block_arg(&wasm_exp_entry, 0)?;
+    let wasm_out = b
+        .call_direct(
+            &wasm_exp_entry,
+            "host_ping",
+            &[wasm_in],
+            Some(b.i64_type()),
+            LlvmTailKind::None,
+        )?
+        .unwrap_or(wasm_in);
+    b.return_val(&wasm_exp_entry, wasm_out)?;
+    b.define_func_with_passthrough(
+        "exported_ping",
+        &[b.i64_type()],
+        Some(b.i64_type()),
+        LlvmFuncConfig::default(),
+        &[("wasm-export-name", "exported_ping")],
+        wasm_exp_reg,
     )
 }

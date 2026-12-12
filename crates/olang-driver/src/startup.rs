@@ -10,6 +10,7 @@ use olang_lower_oml::oml_to_llvm::sanitize_frametable_unit;
 use olang_mlir::{
     InMemoryModule, LlvmDialectBuilder, MlirBlock, MlirBlockLike as _, MlirLocation, MlirRegion,
     MlirRegionLike as _, MlirValue, PersistentMlirSession,
+    builder::{MlirAttr, MlirModuleSpec, OpKind},
     llvm_builder::{
         LlvmFuncConfig, LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability, LlvmIcmpPred,
         LlvmLinkage, LlvmTailKind,
@@ -33,12 +34,12 @@ use crate::cli::StdlibLinkMode;
 /// * `triple` - Target [`TargetTriple`].
 ///
 /// # Returns
-/// `"_LLVM_StackMaps"` on Mach-O, `""` on COFF/PE, or `"__LLVM_StackMaps"` on ELF.
+/// `"_LLVM_StackMaps"` on Mach-O, `""` on COFF/PE and `WebAssembly`, or `"__LLVM_StackMaps"` on ELF.
 #[must_use]
 pub fn stackmap_symbol_for_triple(triple: &TargetTriple) -> &'static str {
     match triple.object_format() {
         ObjectContainerFormat::MachO => "_LLVM_StackMaps",
-        ObjectContainerFormat::CoffPe => "",
+        ObjectContainerFormat::CoffPe | ObjectContainerFormat::Wasm => "",
         ObjectContainerFormat::Elf => "__LLVM_StackMaps",
     }
 }
@@ -323,11 +324,16 @@ pub fn append_unit_export_wrappers_with_mode(
     let entry_fn = format!("{unit_sym}__entry");
     let val_ty = match gc_mode {
         GcRootLoweringMode::StatepointStackmaps => "!llvm.ptr<1>",
-        GcRootLoweringMode::ShadowStackFallback => "i64",
+        GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+            "i64"
+        }
     };
 
     let trimmed = llvm_mlir.trim_end();
     let mut prefix = trimmed.strip_suffix('}').unwrap_or(trimmed).to_owned();
+    if gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+        prefix = rewrite_wasm_extern_fn_stubs_textual(&prefix);
+    }
 
     let mut extra = String::new();
     let _ = writeln!(
@@ -496,7 +502,7 @@ fn emit_slot_wrapper_pair(
                 );
                 let _ = writeln!(extra, "    %rv = llvm.ptrtoint %rvp : !llvm.ptr<1> to i64");
             }
-            GcRootLoweringMode::ShadowStackFallback => {
+            GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
                 let _ = writeln!(
                     extra,
                     "    %rv = llvm.call @olang_rt_apply1(%ds, %cl, %a0) : (!llvm.ptr, i64, i64) -> i64"
@@ -506,6 +512,205 @@ fn emit_slot_wrapper_pair(
         let _ = writeln!(extra, "    llvm.return %rv : i64");
         let _ = writeln!(extra, "  }}");
     }
+}
+
+/// `WebAssembly` Harvard-architecture external function signature shape for address-taken symbols.
+enum WasmExternFnShape {
+    /// `() -> !llvm.ptr` (`@caml_domain_state_ptr`).
+    ZeroToPtr,
+    /// `(i32) -> i64` (`@caml_copy_int32`).
+    I32ToI64,
+    /// `(i64, ..N) -> i64` (`@olang_global_*`, `@olang_prim_*`, runtime helpers, and `N`-arg C externals).
+    UniformI64ToI64(usize),
+    /// `(i64, i64, !llvm.ptr) -> i64` (`@olang_rt_stdlib_prim`).
+    StdlibPrim,
+}
+
+/// Extracts `(c_symbol -> arity)` from `oml.c_call_gc` operations inside `oml_spec`.
+///
+/// # Arguments
+/// * `oml_spec` - Lowered `oml` [`MlirModuleSpec`].
+///
+/// # Returns
+/// Map from external C function symbol name to its `i64` parameter count.
+#[must_use]
+pub fn extract_oml_c_call_arities(oml_spec: &MlirModuleSpec) -> BTreeMap<String, usize> {
+    let mut arities = BTreeMap::new();
+    for func in &oml_spec.functions {
+        let mut sym_by_ssa: BTreeMap<u32, String> = BTreeMap::new();
+        for blk in &func.blocks {
+            for op in &blk.ops {
+                if let OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } = op
+                {
+                    if op_name == "builtin.unrealized_conversion_cast"
+                        && let Some(res) = results.first()
+                        && let Some((_, MlirAttr::Str(sym))) =
+                            attrs.iter().find(|(k, _)| k == "sym_name")
+                    {
+                        sym_by_ssa.insert(res.id, sym.clone());
+                    } else if op_name == "oml.c_call_gc"
+                        && let Some(fn_val) = operands.get(1)
+                        && let Some(sym) = sym_by_ssa.get(&fn_val.id)
+                    {
+                        arities.insert(sym.clone(), operands.len().saturating_sub(2));
+                    }
+                }
+            }
+        }
+    }
+    arities
+}
+
+/// Classifies whether an uninitialized external global stub `@sym` is actually a `WebAssembly` function symbol.
+///
+/// # Arguments
+/// * `sym` - Top-level symbol name without `@`.
+/// * `c_call_arities` - Optional `oml.c_call_gc` `(symbol -> arity)` map for user C externals.
+///
+/// # Returns
+/// `Some(WasmExternFnShape)` for function symbols, or `None` for real data globals (`*_ops`, etc.).
+fn classify_wasm_extern_fn_shape(
+    sym: &str,
+    c_call_arities: &BTreeMap<String, usize>,
+) -> Option<WasmExternFnShape> {
+    if sym.starts_with("olang_global_") {
+        Some(WasmExternFnShape::UniformI64ToI64(0))
+    } else if sym.starts_with("olang_prim_")
+        || matches!(
+            sym,
+            "olang_rt_promote_shared"
+                | "olang_rt_make_lazy"
+                | "olang_rt_force_lazy"
+                | "olang_rt_domain_spawn"
+                | "olang_rt_domain_join"
+                | "olang_rt_dls_get"
+                | "caml_copy_int64"
+                | "caml_copy_nativeint"
+        )
+    {
+        Some(WasmExternFnShape::UniformI64ToI64(1))
+    } else if sym == "olang_rt_stdlib_prim" {
+        Some(WasmExternFnShape::StdlibPrim)
+    } else if matches!(sym, "olang_rt_try_region" | "olang_rt_dls_set") {
+        Some(WasmExternFnShape::UniformI64ToI64(2))
+    } else if sym == "caml_hash" {
+        Some(WasmExternFnShape::UniformI64ToI64(4))
+    } else if sym == "caml_copy_int32" {
+        Some(WasmExternFnShape::I32ToI64)
+    } else if sym == "caml_domain_state_ptr" {
+        Some(WasmExternFnShape::ZeroToPtr)
+    } else {
+        c_call_arities
+            .get(sym)
+            .copied()
+            .map(WasmExternFnShape::UniformI64ToI64)
+    }
+}
+
+/// Rewrites `llvm.mlir.global external @<fn>() ... : i64` stubs into `llvm.func` declarations in textual MLIR.
+///
+/// # Arguments
+/// * `prefix` - Textual MLIR `llvm`-dialect module body prefix.
+///
+/// # Returns
+/// Rewritten textual MLIR prefix with `WASM_SYMBOL_TYPE_FUNCTION`-compatible declarations.
+fn rewrite_wasm_extern_fn_stubs_textual(prefix: &str) -> String {
+    let empty_arities = BTreeMap::new();
+    let lf = char::from(0x0A_u8);
+    let mut out = String::with_capacity(prefix.len());
+    for line in prefix.lines() {
+        let trimmed = line.trim();
+        let replaced = trimmed
+            .strip_prefix("llvm.mlir.global external @")
+            .and_then(|rest| rest.strip_suffix("() {addr_space = 0 : i32} : i64"))
+            .and_then(|sym| {
+                classify_wasm_extern_fn_shape(sym, &empty_arities).map(|shape| match shape {
+                    WasmExternFnShape::ZeroToPtr => {
+                        format!("  llvm.func @{sym}() -> !llvm.ptr")
+                    }
+                    WasmExternFnShape::I32ToI64 => {
+                        format!("  llvm.func @{sym}(i32) -> i64")
+                    }
+                    WasmExternFnShape::StdlibPrim => {
+                        format!("  llvm.func @{sym}(i64, i64, !llvm.ptr) -> i64")
+                    }
+                    WasmExternFnShape::UniformI64ToI64(n) => {
+                        let params = vec!["i64"; n].join(", ");
+                        format!("  llvm.func @{sym}({params}) -> i64")
+                    }
+                })
+            });
+        out.push_str(replaced.as_deref().unwrap_or(line));
+        out.push(lf);
+    }
+    out
+}
+
+/// Converts uninitialized external `llvm.mlir.global` function placeholders into `llvm.func` declarations on Wasm.
+///
+/// # Arguments
+/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+/// * `c_call_arities` - `(symbol -> arity)` map extracted from `oml.c_call_gc`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if external function declaration fails.
+fn rewrite_wasm_extern_fn_stubs_in_memory(
+    b: &LlvmDialectBuilder<'_>,
+    gc_mode: GcRootLoweringMode,
+    c_call_arities: &BTreeMap<String, usize>,
+) -> OlangResult<()> {
+    if gc_mode != GcRootLoweringMode::WasmLinearShadowStack {
+        return Ok(());
+    }
+    let pre_syms = b.top_level_symbol_names();
+    let mut candidates = Vec::new();
+    for sym in pre_syms {
+        if let Some(shape) = classify_wasm_extern_fn_shape(&sym, c_call_arities) {
+            b.remove_external_global_stub(&sym);
+            candidates.push((sym, shape));
+        }
+    }
+    let post_syms = b.top_level_symbol_names();
+    for (sym, shape) in candidates {
+        if !post_syms.contains(&sym) {
+            match shape {
+                WasmExternFnShape::ZeroToPtr => b.declare_external_func(
+                    &sym,
+                    &[],
+                    Some(b.ptr_type()),
+                    GcLeafStatus::MayTriggerGc,
+                )?,
+                WasmExternFnShape::I32ToI64 => b.declare_external_func(
+                    &sym,
+                    &[b.i32_type()],
+                    Some(b.i64_type()),
+                    GcLeafStatus::MayTriggerGc,
+                )?,
+                WasmExternFnShape::StdlibPrim => b.declare_external_func(
+                    &sym,
+                    &[b.i64_type(), b.i64_type(), b.ptr_type()],
+                    Some(b.i64_type()),
+                    GcLeafStatus::MayTriggerGc,
+                )?,
+                WasmExternFnShape::UniformI64ToI64(n) => {
+                    let params = vec![b.i64_type(); n];
+                    b.declare_external_func(
+                        &sym,
+                        &params,
+                        Some(b.i64_type()),
+                        GcLeafStatus::MayTriggerGc,
+                    )?;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Appends `@olang_unit_mod_<U>`, `@<U>__init`, and `@olang_global_*` / `@olang_prim_*` `weak_odr`
@@ -532,6 +737,44 @@ pub fn append_unit_export_wrappers_in_memory<'c>(
     gc_mode: GcRootLoweringMode,
     stackmap_sym: &str,
 ) -> OlangResult<InMemoryModule<'c>> {
+    append_unit_export_wrappers_in_memory_with_c_calls(
+        session,
+        module,
+        unit_name,
+        (slot_paths, &BTreeMap::new()),
+        gc_mode,
+        stackmap_sym,
+    )
+}
+
+/// Borrowed `(slot_paths, c_call_arities)` pair passed to [`append_unit_export_wrappers_in_memory_with_c_calls`].
+pub type UnitWrapperExportsAndCCalls<'a> =
+    (&'a [(String, Vec<usize>)], &'a BTreeMap<String, usize>);
+
+/// Appends in-memory unit export wrappers while normalizing `WebAssembly` `oml.c_call_gc` function stubs.
+///
+/// # Arguments
+/// * `session` - Shared [`PersistentMlirSession`] owning `module`.
+/// * `module` - Base lowered [`InMemoryModule`] defining `@<U>__entry`.
+/// * `unit_name` - Capitalized OCaml unit name.
+/// * `slots_and_c_calls` - [`UnitWrapperExportsAndCCalls`] `(slot_paths, c_call_arities)` pair.
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+/// * `stackmap_sym` - Target-mangled `StackMap` section start symbol name.
+///
+/// # Returns
+/// Re-verified [`InMemoryModule`] ready for direct LLVM IR translation.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if MLIR `llvm` dialect construction or verification fails.
+pub fn append_unit_export_wrappers_in_memory_with_c_calls<'c>(
+    session: &'c PersistentMlirSession,
+    module: InMemoryModule<'c>,
+    unit_name: &str,
+    slots_and_c_calls: UnitWrapperExportsAndCCalls<'_>,
+    gc_mode: GcRootLoweringMode,
+    stackmap_sym: &str,
+) -> OlangResult<InMemoryModule<'c>> {
+    let (slot_paths, c_call_arities) = slots_and_c_calls;
     let unit_sym = sanitize_symbol(unit_name);
     let mod_cell = format!("olang_unit_mod_{unit_sym}");
     let entry_fn = format!("{unit_sym}__entry");
@@ -554,6 +797,7 @@ pub fn append_unit_export_wrappers_in_memory<'c>(
             b.remove_external_global_stub(&format!("olang_global_{key}"));
             b.remove_external_global_stub(&format!("olang_prim_{key}"));
         }
+        rewrite_wasm_extern_fn_stubs_in_memory(&b, gc_mode, c_call_arities)?;
         let existing = b.top_level_symbol_names();
         b.define_global_i64(
             &mod_cell,
@@ -630,7 +874,9 @@ fn declare_unit_wrapper_externs(
                 }
             })
         }
-        GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::ShadowStackFallback => Ok(()),
+        GcRootLoweringMode::StatepointStackmaps
+        | GcRootLoweringMode::ShadowStackFallback
+        | GcRootLoweringMode::WasmLinearShadowStack => Ok(()),
     };
     step_sm
         .and_then(|()| {
@@ -665,7 +911,8 @@ fn declare_unit_wrapper_externs(
                 } else {
                     let val_ty = match gc_mode {
                         GcRootLoweringMode::StatepointStackmaps => b.gc_ptr_type(),
-                        GcRootLoweringMode::ShadowStackFallback => b.i64_type(),
+                        GcRootLoweringMode::ShadowStackFallback
+                        | GcRootLoweringMode::WasmLinearShadowStack => b.i64_type(),
                     };
                     b.declare_external_func(
                         "olang_rt_apply1",
@@ -714,7 +961,9 @@ fn populate_unit_init_run_block<'c, 'b>(
                     .map(|_| ())
                 })
         }
-        GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::ShadowStackFallback => Ok(()),
+        GcRootLoweringMode::StatepointStackmaps
+        | GcRootLoweringMode::ShadowStackFallback
+        | GcRootLoweringMode::WasmLinearShadowStack => Ok(()),
     };
     reg_sm
         .and_then(|()| {
@@ -736,15 +985,16 @@ fn populate_unit_init_run_block<'c, 'b>(
                     LlvmTailKind::None,
                 )
                 .and_then(|mp_opt| b.ptrtoint(run_blk, mp_opt.unwrap_or(ds), b.i64_type())),
-            GcRootLoweringMode::ShadowStackFallback => b
-                .call_direct(
+            GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+                b.call_direct(
                     run_blk,
                     entry_fn,
                     &[ds],
                     Some(b.i64_type()),
                     LlvmTailKind::None,
                 )
-                .and_then(|m_opt| b.const_i64(run_blk, 1).map(|fb| m_opt.unwrap_or(fb))),
+                .and_then(|m_opt| b.const_i64(run_blk, 1).map(|fb| m_opt.unwrap_or(fb)))
+            }
         })
         .and_then(|mod_val| {
             b.store_typed(run_blk, mod_val, cell, 0)
@@ -977,7 +1227,8 @@ fn build_slot_wrapper_pair_in_memory(
                                     b.ptrtoint(&p_cont, rvp_opt.unwrap_or(clp), b.i64_type())
                                 })
                             }),
-                        GcRootLoweringMode::ShadowStackFallback => b
+                        GcRootLoweringMode::ShadowStackFallback
+                        | GcRootLoweringMode::WasmLinearShadowStack => b
                             .call_direct(
                                 &p_cont,
                                 "olang_rt_apply1",
@@ -1210,4 +1461,109 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
     let _ = writeln!(out, "  }}");
     out.push_str("}\n");
     out
+}
+
+/// Synthesizes an MLIR `llvm`-dialect startup module for a WASI `Reactor` linked with `crt1-reactor.o`.
+///
+/// Registers `@__olang_wasi_reactor_ctor` in `llvm.mlir.global_ctors` so `crt1-reactor.o`'s
+/// `_initialize` (`__wasm_call_ctors`) initializes `olang-rt` and all linked OCaml units without
+/// colliding with `crt1-reactor.o`'s strong `_initialize` definition.
+///
+/// # Arguments
+/// * `linked_units` - Ordered `stdlib` and user units to initialize.
+///
+/// # Returns
+/// Textual MLIR `llvm`-dialect module source.
+#[must_use]
+pub fn synthesize_wasi_crt_reactor_startup_llvm_mlir(linked_units: &[LinkedUnitSpec]) -> String {
+    let mut out = String::from("module {\n");
+    let _ = writeln!(out, "  llvm.func @olang_rt_enable_exact_shadow_stack_gc()");
+    let _ = writeln!(out, "  llvm.func @olang_rt_run_main(!llvm.ptr) -> i32");
+    for u in linked_units {
+        let _ = writeln!(out, "  llvm.func @{}__init(!llvm.ptr) -> i64", u.unit_sym);
+    }
+    let _ = writeln!(
+        out,
+        "  llvm.func @olang_program_entry(%ds: !llvm.ptr) -> i64 {{"
+    );
+    let _ = writeln!(
+        out,
+        "    llvm.call @olang_rt_enable_exact_shadow_stack_gc() : () -> ()"
+    );
+    for (idx, u) in linked_units.iter().enumerate() {
+        let _ = writeln!(
+            out,
+            "    %u{idx} = llvm.call @{}__init(%ds) : (!llvm.ptr) -> i64",
+            u.unit_sym
+        );
+    }
+    let _ = writeln!(out, "    %unit_val = llvm.mlir.constant(1 : i64) : i64");
+    let _ = writeln!(out, "    llvm.return %unit_val : i64");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(out, "  llvm.func @__olang_wasi_reactor_ctor() {{");
+    let _ = writeln!(
+        out,
+        "    %entry_ptr = llvm.mlir.addressof @olang_program_entry : !llvm.ptr"
+    );
+    let _ = writeln!(
+        out,
+        "    %code = llvm.call @olang_rt_run_main(%entry_ptr) : (!llvm.ptr) -> i32"
+    );
+    let _ = writeln!(out, "    llvm.return");
+    let _ = writeln!(out, "  }}");
+    let _ = writeln!(
+        out,
+        "  llvm.mlir.global_ctors ctors = [@__olang_wasi_reactor_ctor], priorities = [65535 : i32], data = [#llvm.zero]"
+    );
+    out.push_str("}\n");
+    out
+}
+
+/// Extracts the Rust v0 crate disambiguator hash for `wasm_asyncify_leaf` from `rt_archive_bytes` and synthesizes weak no-op MLIR stubs.
+///
+/// Used when linking a `WebAssembly` artifact that does not require `Binaryen` `--asyncify` so
+/// `wasm-ld` and `wasm-component-ld` resolve `libolang_rt.a`'s `wasm_asyncify_leaf` references
+/// without emitting external `"asyncify"` imports.
+///
+/// # Arguments
+/// * `rt_archive_bytes` - Raw bytes of `libolang_rt.a`.
+///
+/// # Returns
+/// `Some(llvm_mlir)` defining the 5 weak `wasm_asyncify_leaf` functions when found, or `None`.
+#[must_use]
+pub fn synthesize_wasm_noop_asyncify_stubs_mlir(rt_archive_bytes: &[u8]) -> Option<String> {
+    const PREFIX: &[u8] = b"_RNvNtNtNtCs";
+    const MID: &[u8] = b"_8olang_rt4arch10wasm_fiber18wasm_asyncify_leaf";
+    let mid_pos = rt_archive_bytes.windows(MID.len()).position(|w| w == MID)?;
+    let search_start = mid_pos.saturating_sub(PREFIX.len().saturating_add(24));
+    let before_mid = rt_archive_bytes.get(search_start..mid_pos)?;
+    let rel_pref = before_mid
+        .windows(PREFIX.len())
+        .rposition(|w| w == PREFIX)?;
+    let hash_bytes = before_mid.get(rel_pref.saturating_add(PREFIX.len())..)?;
+    if hash_bytes.is_empty() || !hash_bytes.iter().all(u8::is_ascii_alphanumeric) {
+        return None;
+    }
+    let hash_str = std::str::from_utf8(hash_bytes).ok()?;
+    let stem = format!("_RNvNtNtNtCs{hash_str}_8olang_rt4arch10wasm_fiber18wasm_asyncify_leaf");
+    let mut out = String::from("module {\n");
+    for suffix in ["21asyncify_start_unwind", "21asyncify_start_rewind"] {
+        let _ = writeln!(out, "  llvm.func weak @{stem}{suffix}(%p: !llvm.ptr) {{");
+        let _ = writeln!(out, "    llvm.return");
+        let _ = writeln!(out, "  }}");
+    }
+    for suffix in ["20asyncify_stop_unwind", "20asyncify_stop_rewind"] {
+        let _ = writeln!(out, "  llvm.func weak @{stem}{suffix}() {{");
+        let _ = writeln!(out, "    llvm.return");
+        let _ = writeln!(out, "  }}");
+    }
+    let _ = writeln!(
+        out,
+        "  llvm.func weak @{stem}18asyncify_get_state() -> i32 {{"
+    );
+    let _ = writeln!(out, "    %z = llvm.mlir.constant(0 : i32) : i32");
+    let _ = writeln!(out, "    llvm.return %z : i32");
+    let _ = writeln!(out, "  }}");
+    out.push_str("}\n");
+    Some(out)
 }

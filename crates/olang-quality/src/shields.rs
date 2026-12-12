@@ -8,10 +8,7 @@ use olang_ports::fs::FsPort;
 
 use crate::{
     coverage_audit::{CoverageSummaryMetrics, compute_basis_points, measure_llvm_cov_summary_json},
-    doc_audit::{
-        audit_c_header_source, audit_irdl_source, audit_ocaml_unit_source, audit_powershell_source,
-        audit_python_source, audit_rust_source, is_stdlib_ocaml_unit,
-    },
+    doc_audit::audit_single_repo_file_docs,
 };
 
 /// URL prefix shared by workspace documentation coverage Shields.io badges.
@@ -198,30 +195,7 @@ pub fn measure_workspace_doc_coverage(
             continue;
         }
         let rel_str = crate::normalize_repo_rel_path(rel);
-
-        let audit_outcome = if crate::has_ascii_ext(&rel_str, "rs") {
-            let src = fs.read_to_string(&full_path)?;
-            Some(audit_rust_source(&full_path, &src))
-        } else if crate::has_ascii_ext(&rel_str, "py") {
-            let src = fs.read_to_string(&full_path)?;
-            Some(audit_python_source(&full_path, &src))
-        } else if crate::has_ascii_ext(&rel_str, "ps1") {
-            let src = fs.read_to_string(&full_path)?;
-            Some(audit_powershell_source(&full_path, &src))
-        } else if rel_str.ends_with(".irdl.mlir") {
-            let src = fs.read_to_string(&full_path)?;
-            Some(audit_irdl_source(&full_path, &src))
-        } else if crate::has_ascii_ext(&rel_str, "h") {
-            let src = fs.read_to_string(&full_path)?;
-            Some(audit_c_header_source(&full_path, &src))
-        } else if is_stdlib_ocaml_unit(&rel_str) {
-            let src = fs.read_to_string(&full_path)?;
-            Some(audit_ocaml_unit_source(&full_path, &src))
-        } else {
-            None
-        };
-
-        if let Some(res) = audit_outcome {
+        if let Some(res) = audit_single_repo_file_docs(&rel_str, &full_path, fs)? {
             total_files = total_files.saturating_add(1);
             if res.is_ok() {
                 compliant_files = compliant_files.saturating_add(1);

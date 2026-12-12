@@ -6,15 +6,18 @@ use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_oracle::{
-    NormalizedExecution, OracleToolchain, TestHeaderDirectives, absolutize_binary_with_cwd,
-    absolutize_dir_with_cwd, build_toolchain_subprocess_env, executions_equivalent,
-    merge_toolchain_env_from, normalize_stream, parse_test_directives, run_diff_oracle,
+    NormalizedExecution, OracleTargetMode, OracleToolchain, TestHeaderDirectives,
+    absolutize_binary_with_cwd, absolutize_dir_with_cwd, build_toolchain_subprocess_env,
+    build_wasm_olang_compile_args, build_wasmtime_run_args, discover_wasmtime_binary,
+    executions_equivalent, merge_toolchain_env_from, normalize_stream, parse_test_directives,
+    run_diff_oracle,
 };
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
     process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
 };
 use olang_types::{
+    compiler::TargetTriple,
     modes::{ConcurrencyOutputPolicy, OracleRunMode, ProcessExitCode},
     paths::{OcamlSourcePath, SandboxDirPath},
 };
@@ -90,11 +93,11 @@ fn discover_optional_oracle_toolchain() -> Option<OracleToolchain> {
         }
         None
     };
-    Some(OracleToolchain {
-        ocamlc_bin: find_bin("ocamlc.opt")?,
-        ocamlopt_bin: find_bin("ocamlopt.opt")?,
-        olang_bin: None,
-    })
+    Some(OracleToolchain::new(
+        find_bin("ocamlc.opt")?,
+        find_bin("ocamlopt.opt")?,
+        None,
+    ))
 }
 
 /// Covers `OracleToolchain::verify_ocaml5` across live OCaml 5 and recorded success/failure cases.
@@ -103,11 +106,11 @@ fn discover_optional_oracle_toolchain() -> Option<OracleToolchain> {
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
 fn toolchain_version_verification_covers_all_branches() -> OlangResult<()> {
-    let tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("ocamlc.opt"),
-        ocamlopt_bin: PathBuf::from("ocamlopt.opt"),
-        olang_bin: None,
-    };
+    let tc = OracleToolchain::new(
+        PathBuf::from("ocamlc.opt"),
+        PathBuf::from("ocamlopt.opt"),
+        None,
+    );
     let tc_other = OracleToolchain {
         olang_bin: Some(PathBuf::from("olang")),
         ..tc.clone()
@@ -306,6 +309,7 @@ fn executions_equivalent_and_directives_cover_all_branches() -> OlangResult<()> 
 (* C-STUBS: Inputs/a.c Inputs/b.c *)
 (* EXPECT-EXIT: 2 *)
 (* EXPECT-STDOUT: hello *)
+(* RUN-ARGS: --alpha beta *)
 ",
     )?;
     let dirs_default = parse_test_directives(Path::new("t.ml"), "let () = ()")?;
@@ -313,6 +317,7 @@ fn executions_equivalent_and_directives_cover_all_branches() -> OlangResult<()> 
         dirs.c_stubs.len() == 2
             && dirs.expected_exit == ProcessExitCode::new(2)
             && dirs.expected_stdout_substrings == [String::from("hello")]
+            && dirs.run_args == [String::from("--alpha"), String::from("beta")]
             && dirs == clone_val(&dirs)
             && dirs != dirs_default
             && !format!("{dirs:?}").is_empty(),
@@ -336,11 +341,7 @@ fn executions_equivalent_and_directives_cover_all_branches() -> OlangResult<()> 
 #[test]
 fn diff_oracle_staging_faults_cover_all_regions() -> OlangResult<()> {
     let sb = SandboxDirPath::new("/sb")?;
-    let tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("ocamlc"),
-        ocamlopt_bin: PathBuf::from("ocamlopt"),
-        olang_bin: None,
-    };
+    let tc = OracleToolchain::new(PathBuf::from("ocamlc"), PathBuf::from("ocamlopt"), None);
     let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
     let mem = InMemoryFs::new();
     let runner = RecordedProcessRunner::new();
@@ -443,11 +444,7 @@ fn diff_oracle_staging_faults_cover_all_regions() -> OlangResult<()> {
 #[test]
 fn diff_oracle_subprocess_and_utf8_errors_cover_all_regions() -> OlangResult<()> {
     let sb = SandboxDirPath::new("/sb")?;
-    let tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("ocamlc"),
-        ocamlopt_bin: PathBuf::from("ocamlopt"),
-        olang_bin: None,
-    };
+    let tc = OracleToolchain::new(PathBuf::from("ocamlc"), PathBuf::from("ocamlopt"), None);
     let ml_path = OcamlSourcePath::new("/suite/t.ml")?;
     let cfs = InMemoryFs::new();
     cfs.write_bytes(
@@ -537,11 +534,8 @@ fn diff_oracle_calibration_mismatches_and_compare_mode() -> OlangResult<()> {
 let () = ()",
     )?;
     let runner = RecordedProcessRunner::new();
-    let tc_no_olang = OracleToolchain {
-        ocamlc_bin: PathBuf::from("ocamlc"),
-        ocamlopt_bin: PathBuf::from("ocamlopt"),
-        olang_bin: None,
-    };
+    let tc_no_olang =
+        OracleToolchain::new(PathBuf::from("ocamlc"), PathBuf::from("ocamlopt"), None);
 
     runner.push_response(Ok(ok_out("")));
     runner.push_response(Ok(ok_out("ok")));
@@ -606,11 +600,8 @@ fn diff_oracle_compare_mode_covers_all_branches() -> OlangResult<()> {
     let cfs = InMemoryFs::new();
     cfs.write_bytes(ml_path.as_path(), b"let () = ()")?;
     let runner = RecordedProcessRunner::new();
-    let tc_no_olang = OracleToolchain {
-        ocamlc_bin: PathBuf::from("ocamlc"),
-        ocamlopt_bin: PathBuf::from("ocamlopt"),
-        olang_bin: None,
-    };
+    let tc_no_olang =
+        OracleToolchain::new(PathBuf::from("ocamlc"), PathBuf::from("ocamlopt"), None);
 
     check(
         run_diff_oracle(
@@ -708,11 +699,11 @@ let () =
     vfs.write_bytes(Path::new("/cal/Inputs/add_stub.c"), stub_src)?;
     vfs.write_bytes(Path::new("/cal/eff.ml"), eff_ml_src)?;
     vfs.write_bytes(Path::new("/cal/plain.ml"), plain_ml_src)?;
-    let rec_tc = OracleToolchain {
-        ocamlc_bin: PathBuf::from("ocamlc.opt"),
-        ocamlopt_bin: PathBuf::from("ocamlopt.opt"),
-        olang_bin: None,
-    };
+    let rec_tc = OracleToolchain::new(
+        PathBuf::from("ocamlc.opt"),
+        PathBuf::from("ocamlopt.opt"),
+        None,
+    );
     let rec_runner = RecordedProcessRunner::new();
     for expected_out in ["42\n", "plain_ok\n"] {
         rec_runner.push_response(Ok(ok_out("")));
@@ -778,4 +769,312 @@ let () =
         let _ = StdFs.remove_dir_all(&tmp_root);
     }
     Ok(())
+}
+
+/// Covers [`OracleTargetMode`] traits/builders, [`discover_wasmtime_binary`], and WASM CLI arg builders.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn wasm_target_mode_and_wasmtime_discovery_cover_all_branches() -> OlangResult<()> {
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let wasip1_threads = TargetTriple::new("wasm32-wasip1-threads")?;
+    let host_mode = OracleTargetMode::default();
+    let host_flagged = clone_val(&host_mode).with_extra_driver_flags(vec![String::from("-O2")]);
+    let wasm_mode = OracleTargetMode::wasm_wasi(
+        wasip1.clone(),
+        PathBuf::from("/wt/bin/wasmtime"),
+        Some(PathBuf::from("/wasi-sysroot")),
+    )
+    .with_extra_driver_flags(vec![String::from("-O2"), String::from("-flto=thin")]);
+
+    check(
+        host_mode == OracleTargetMode::HostNative
+            && host_flagged == OracleTargetMode::HostNative
+            && !host_mode.is_wasm()
+            && wasm_mode.is_wasm()
+            && wasm_mode == clone_val(&wasm_mode)
+            && wasm_mode != host_mode
+            && !format!("{wasm_mode:?}").is_empty(),
+        "OracleTargetMode default/clone/eq/debug/builders",
+    )?;
+
+    let fs = InMemoryFs::new();
+    let empty_env = BTreeMap::new();
+    check(
+        discover_wasmtime_binary(&fs, &empty_env)
+            .err()
+            .is_some_and(|e| e.to_string().contains("<none>")),
+        "discover_wasmtime_binary empty env reports <none>",
+    )?;
+
+    let joined_path = std::env::join_paths([Path::new(""), Path::new("/path_dir")])
+        .map_err(|err| OlangError::CliUsage {
+            tool: "oracle_coverage",
+            message: err.to_string(),
+        })?
+        .to_string_lossy()
+        .into_owned();
+    let mut env = BTreeMap::new();
+    env.insert(String::from("WASMTIME_HOME"), String::new());
+    env.insert(String::from("HOME"), String::from("/home_dir"));
+    env.insert(String::from("USERPROFILE"), String::from("/user_dir"));
+    env.insert(String::from("PATH"), joined_path);
+    check(
+        discover_wasmtime_binary(&fs, &env)
+            .err()
+            .is_some_and(|e| e.to_string().contains("/home_dir/.wasmtime/bin")),
+        "discover_wasmtime_binary reports searched dirs",
+    )?;
+
+    fs.write_bytes(Path::new("/path_dir/wasmtime"), b"wt")?;
+    check(
+        discover_wasmtime_binary(&fs, &env)? == Path::new("/path_dir/wasmtime"),
+        "PATH fallback",
+    )?;
+    fs.write_bytes(Path::new("/user_dir/.wasmtime/bin/wasmtime.exe"), b"wt")?;
+    check(
+        discover_wasmtime_binary(&fs, &env)? == Path::new("/user_dir/.wasmtime/bin/wasmtime.exe"),
+        "USERPROFILE precedes PATH",
+    )?;
+    fs.write_bytes(Path::new("/home_dir/.wasmtime/bin/wasmtime"), b"wt")?;
+    check(
+        discover_wasmtime_binary(&fs, &env)? == Path::new("/home_dir/.wasmtime/bin/wasmtime"),
+        "HOME precedes USERPROFILE",
+    )?;
+    env.insert(String::from("WASMTIME_HOME"), String::from("/wt_home"));
+    fs.write_bytes(Path::new("/wt_home/bin/wasmtime"), b"wt")?;
+    check(
+        discover_wasmtime_binary(&fs, &env)? == Path::new("/wt_home/bin/wasmtime"),
+        "WASMTIME_HOME precedes HOME",
+    )?;
+
+    assert_wasm_compile_and_wasmtime_arg_builders(&wasip1, &wasip1_threads)
+}
+
+/// Verifies [`build_wasm_olang_compile_args`] and [`build_wasmtime_run_args`] for `wasip1` and `wasip1-threads`.
+///
+/// # Arguments
+/// * `wasip1` - Validated `wasm32-wasip1` [`TargetTriple`].
+/// * `wasip1_threads` - Validated `wasm32-wasip1-threads` [`TargetTriple`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected CLI argument vectors.
+fn assert_wasm_compile_and_wasmtime_arg_builders(
+    wasip1: &TargetTriple,
+    wasip1_threads: &TargetTriple,
+) -> OlangResult<()> {
+    let inputs = vec![std::ffi::OsString::from("t.ml")];
+    let out_wasm = Path::new("/sb/olang_out.wasm");
+    let plain_compile = build_wasm_olang_compile_args(wasip1, None, &[], &inputs, out_wasm);
+    let full_compile = build_wasm_olang_compile_args(
+        wasip1_threads,
+        Some(Path::new("/sysroot")),
+        &[String::from("-O2")],
+        &inputs,
+        out_wasm,
+    );
+    let plain_run = build_wasmtime_run_args(wasip1, Path::new("/sb"), out_wasm, &[]);
+    let threaded_run = build_wasmtime_run_args(
+        wasip1_threads,
+        Path::new("/sb"),
+        out_wasm,
+        &[String::from("--n"), String::from("4")],
+    );
+
+    check(
+        plain_compile.len() == 6
+            && plain_compile
+                .iter()
+                .any(|a| a.to_string_lossy() == "--wasm-stack-size=16777216")
+            && full_compile
+                .iter()
+                .any(|a| a.to_string_lossy() == "--wasi-sysroot=/sysroot")
+            && plain_run
+                == [
+                    "run",
+                    "-W",
+                    "tail-call=y",
+                    "-W",
+                    "exceptions=y",
+                    "-W",
+                    "max-wasm-stack=33554432",
+                    "--dir",
+                    "/sb::.",
+                    "/sb/olang_out.wasm",
+                ]
+            && threaded_run
+                == [
+                    "run",
+                    "-W",
+                    "tail-call=y",
+                    "-W",
+                    "exceptions=y",
+                    "-W",
+                    "max-wasm-stack=33554432",
+                    "-S",
+                    "threads=y",
+                    "-W",
+                    "threads=y",
+                    "-W",
+                    "shared-memory=y",
+                    "--dir",
+                    "/sb::.",
+                    "/sb/olang_out.wasm",
+                    "--",
+                    "--n",
+                    "4",
+                ],
+        "WASM olang & wasmtime CLI builders match WASI Preview 1 and threads flags",
+    )
+}
+
+/// Covers [`run_diff_oracle`] in `CompareOlangVsNative` under [`OracleTargetMode::WasmWasi`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn diff_oracle_wasm_wasi_compare_covers_all_branches() -> OlangResult<()> {
+    let sb = SandboxDirPath::new("/sb_wasm")?;
+    let ml_path = OcamlSourcePath::new("/suite/w.ml")?;
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(Path::new("/suite/Inputs/stub.c"), b"int s;")?;
+    vfs.write_bytes(
+        ml_path.as_path(),
+        b"(* C-STUBS: Inputs/stub.c *)\n(* RUN-ARGS: --flag *)\nlet () = ()\n",
+    )?;
+    let runner = RecordedProcessRunner::new();
+
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let tc_wasip1 = OracleToolchain::new(
+        PathBuf::from("ocamlc.opt"),
+        PathBuf::from("ocamlopt.opt"),
+        Some(PathBuf::from("/bin/olang")),
+    )
+    .with_target_mode(OracleTargetMode::wasm_wasi(
+        wasip1,
+        PathBuf::from("/bin/wasmtime"),
+        None,
+    ));
+
+    runner.push_response(Ok(ok_out("")));
+    runner.push_response(Ok(ok_out("42\n")));
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(1),
+        raw_stdout: Vec::new(),
+        raw_stderr: b"wasm-ld failed".to_vec(),
+        duration_ms: 1,
+    }));
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CompareOlangVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc_wasip1,
+            &sb,
+            &vfs,
+            &runner,
+        )
+        .is_err(),
+        "WasmWasi olang compile failure propagated",
+    )?;
+
+    runner.push_response(Ok(ok_out("")));
+    runner.push_response(Ok(ok_out("42\n")));
+    runner.push_response(Ok(ok_out("")));
+    check(
+        run_diff_oracle(
+            &ml_path,
+            OracleRunMode::CompareOlangVsNative,
+            ConcurrencyOutputPolicy::DeterministicExact,
+            &tc_wasip1,
+            &sb,
+            &vfs,
+            &runner,
+        )
+        .is_err(),
+        "WasmWasi wasmtime spawn error propagated",
+    )?;
+
+    assert_wasm_wasi_parity_and_threads(&ml_path, &sb, &vfs, &tc_wasip1)
+}
+
+/// Verifies `WasmWasi` output mismatch detection and `wasm32-wasip1-threads` parity execution.
+///
+/// # Arguments
+/// * `ml_path` - Validated `.ml` test path.
+/// * `sb` - Sandbox directory path.
+/// * `vfs` - Populated [`InMemoryFs`].
+/// * `tc_wasip1` - `wasm32-wasip1` [`OracleToolchain`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected oracle results.
+fn assert_wasm_wasi_parity_and_threads(
+    ml_path: &OcamlSourcePath,
+    sb: &SandboxDirPath,
+    vfs: &InMemoryFs,
+    tc_wasip1: &OracleToolchain,
+) -> OlangResult<()> {
+    let runner = RecordedProcessRunner::new();
+    runner.push_response(Ok(ok_out("")));
+    runner.push_response(Ok(ok_out("42\n")));
+    runner.push_response(Ok(ok_out("")));
+    runner.push_response(Ok(ok_out("99\n")));
+    check(
+        matches!(
+            run_diff_oracle(
+                ml_path,
+                OracleRunMode::CompareOlangVsNative,
+                ConcurrencyOutputPolicy::DeterministicExact,
+                tc_wasip1,
+                sb,
+                vfs,
+                &runner,
+            ),
+            Err(OlangError::OracleComparisonMismatch { .. })
+        ),
+        "WasmWasi stdout mismatch rejected",
+    )?;
+
+    let threads_triple = TargetTriple::new("wasm32-wasip1-threads")?;
+    let tc_threads = tc_wasip1.clone().with_target_mode(
+        OracleTargetMode::wasm_wasi(
+            threads_triple,
+            PathBuf::from("/bin/wasmtime"),
+            Some(PathBuf::from("/sdk/wasi-sysroot")),
+        )
+        .with_extra_driver_flags(vec![String::from("-O2")]),
+    );
+    for _ in 0..2 {
+        runner.push_response(Ok(ok_out("")));
+        runner.push_response(Ok(ok_out("42\n")));
+    }
+    let verified = run_diff_oracle(
+        ml_path,
+        OracleRunMode::CompareOlangVsNative,
+        ConcurrencyOutputPolicy::DeterministicExact,
+        &tc_threads,
+        sb,
+        vfs,
+        &runner,
+    )?;
+    let calls = runner.calls();
+    check(
+        verified.stdout == "42\n"
+            && calls.get(6).is_some_and(|c| {
+                c.binary == Path::new("/bin/olang")
+                    && c.args
+                        .iter()
+                        .any(|a| a.to_string_lossy() == "wasm32-wasip1-threads")
+                    && c.args
+                        .iter()
+                        .any(|a| a.to_string_lossy() == "--wasi-sysroot=/sdk/wasi-sysroot")
+            })
+            && calls.get(7).is_some_and(|c| {
+                c.binary == Path::new("/bin/wasmtime")
+                    && c.args.iter().any(|a| a.to_string_lossy() == "threads=y")
+                    && c.args.iter().any(|a| a.to_string_lossy() == "--flag")
+            }),
+        "wasm32-wasip1-threads invokes olang --target and wasmtime -S/-W threads=y",
+    )
 }

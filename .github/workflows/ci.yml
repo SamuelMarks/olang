@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Extensive CI, PyPI pre-commit hook execution (Linux, macOS, Windows MSVC),
-# 6-target cross-platform LIT verification, MSVC OCaml 5.5.x differential oracle & benchmarks,
-# and Self-PGO optimized v* OS+arch binary/SDK/PDB GitHub Releases for olang.
+# 6-platform native + 5-target WebAssembly LIT verification, MSVC & Wasmtime OCaml 5.5.x
+# differential oracles/fuzzers/benchmarks, and 11-archive v* OS+arch + WASM SDK GitHub Releases.
 
 name: CI & Release
 
@@ -63,7 +63,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v3
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         if: runner.os == 'Windows'
@@ -74,7 +74,7 @@ jobs:
           LLVM_PREFIX="C:/llvm23/Library"
           TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
           TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
-          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ] || ! "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly; then
             MAMBA_POSIX="${TEMP_POSIX}/micromamba"
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
@@ -121,7 +121,7 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
                 -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
-                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86;WebAssembly" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
                 -DLLVM_ENABLE_ZSTD=OFF \
@@ -157,9 +157,11 @@ jobs:
           echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
           echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
           "${LLVM_PREFIX}/bin/llvm-config.exe" --version
+          "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly
           "${LLVM_PREFIX}/bin/mlir-tblgen.exe" --version
           "${LLVM_PREFIX}/bin/FileCheck.exe" --version
           "${LLVM_PREFIX}/bin/lld-link.exe" --version
+          "${LLVM_PREFIX}/bin/wasm-ld.exe" --version
           test -f "${LLVM_PREFIX}/bin/llvm-lib.exe"
 
       - name: Install LLVM/MLIR 23 and build dependencies (Linux)
@@ -173,6 +175,9 @@ jobs:
             curl \
             gnupg \
             pkg-config \
+            xz-utils \
+            unzip \
+            zip \
             zlib1g-dev \
             libzstd-dev \
             libffi-dev \
@@ -196,6 +201,7 @@ jobs:
             mlir-23-tools \
             libpolly-23-dev \
             libclang-23-dev
+          /usr/lib/llvm-23/bin/llvm-config --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
@@ -206,24 +212,26 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /Users/runner/llvm23
-          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v3
 
-      - name: Install LLVM/MLIR 23 (macOS)
+      - name: Install LLVM/MLIR 23 and lld 23 (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_ARCH}" = "ARM64" ]; then
-            if ! brew info llvm@23 >/dev/null 2>&1; then
+            if ! brew info llvm@23 lld@23 >/dev/null 2>&1; then
               brew update
             fi
-            brew install llvm@23
+            brew install llvm@23 lld@23
             LLVM_PREFIX="$(brew --prefix llvm@23)"
+            LLD_PREFIX="$(brew --prefix lld@23)"
             BREW_LIB="$(brew --prefix)/lib"
             echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
+            echo "${LLD_PREFIX}/bin" >> "${GITHUB_PATH}"
           else
             LLVM_PREFIX="/Users/runner/llvm23"
-            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ]; then
+            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ] || [ ! -x "${LLVM_PREFIX}/bin/wasm-ld" ]; then
               MAMBA_DIR="${RUNNER_TEMP}/micromamba"
               rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
               mkdir -p "${MAMBA_DIR}"
@@ -249,6 +257,7 @@ jobs:
                 "mlir=23.*" \
                 "libmlir=23.*" \
                 "libclang=23.*" \
+                "lld=23.*" \
                 zlib \
                 zstd \
                 zstd-static \
@@ -265,23 +274,171 @@ jobs:
                 "${LLVM_PREFIX}/lib/libxml2.dylib"
             fi
           fi
+          "${LLVM_PREFIX}/bin/llvm-config" --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
           echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
 
-      - name: Verify LLVM/MLIR 23 toolchain
+      - name: Verify LLVM/MLIR 23 toolchain and WebAssembly target
         shell: bash
         run: |
           set -euo pipefail
           llvm-config --version
+          llvm-config --targets-built | grep -q WebAssembly
           mlir-tblgen --version
           FileCheck --version
+          wasm-ld --version
 
-      - name: Install Rust stable toolchain
+      - name: Install Rust stable toolchain with WebAssembly targets
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt, llvm-tools-preview, rust-docs
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Set up Node.js 22 LTS for WebAssembly host execution
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Cache WebAssembly SDK, Binaryen, Wasmtime & wasm-tools
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.os == 'Windows' && 'C:/olang-wasm-tools' || '~/olang-wasm-tools' }}
+          key: wasm-tools-${{ runner.os }}-${{ runner.arch }}-wasi35-bin134a-wt48.0.11-wtools1.264.0-v1
+
+      - name: Provision WebAssembly SDK & Runtime Tools (wasi-sdk, binaryen, wasmtime, wasm-tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASI_VER="35"
+          WASI_FULL="35.0"
+          BINARYEN_VER="version_134.a"
+          WASMTIME_VER="v48.0.11"
+          WASM_TOOLS_VER="1.264.0"
+
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            WASM_ROOT="C:/olang-wasm-tools"
+            DL_DIR="$(cygpath -m "${RUNNER_TEMP}")/wasm-dl"
+            EXE_EXT=".exe"
+            TAR_CMD="/c/Windows/System32/tar.exe"
+          else
+            WASM_ROOT="${HOME}/olang-wasm-tools"
+            DL_DIR="${RUNNER_TEMP}/wasm-dl"
+            EXE_EXT=""
+            TAR_CMD="tar"
+          fi
+
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-linux.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-linux.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-linux.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz"
+              ;;
+            Linux-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-linux.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-aarch64-linux.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-linux.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-linux.tar.gz"
+              ;;
+            macOS-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-macos.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-arm64-macos.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-macos.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-macos.tar.gz"
+              ;;
+            macOS-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-macos.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-macos.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-macos.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-macos.tar.gz"
+              ;;
+            Windows-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-windows.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-windows.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-windows.zip"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-windows.zip"
+              ;;
+            Windows-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-windows.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-arm64-windows.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-windows.zip"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-windows.zip"
+              ;;
+            *)
+              echo "Unsupported RUNNER_OS-RUNNER_ARCH: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+
+          WASI_SDK_PATH="${WASM_ROOT}/wasi-sdk"
+          WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
+          BINARYEN_ROOT="${WASM_ROOT}/binaryen"
+          WASMTIME_HOME="${WASM_ROOT}/wasmtime"
+          mkdir -p "${DL_DIR}"
+
+          if [ ! -d "${WASI_SYSROOT}/include" ]; then
+            rm -rf "${WASI_SDK_PATH}"
+            mkdir -p "${WASI_SDK_PATH}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASI_ASSET}" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_VER}/${WASI_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASI_ASSET}" -C "${WASI_SDK_PATH}" --strip-components=1
+          fi
+
+          if [ ! -f "${BINARYEN_ROOT}/bin/wasm-opt${EXE_EXT}" ]; then
+            rm -rf "${BINARYEN_ROOT}"
+            mkdir -p "${BINARYEN_ROOT}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${BINARYEN_ASSET}" \
+              "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/${BINARYEN_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${BINARYEN_ASSET}" -C "${BINARYEN_ROOT}" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasmtime${EXE_EXT}" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASMTIME_ASSET}" \
+              "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${WASMTIME_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASMTIME_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasm-tools${EXE_EXT}" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASM_TOOLS_ASSET}" \
+              "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/${WASM_TOOLS_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASM_TOOLS_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          rm -rf "${DL_DIR}"
+
+          {
+            echo "WASI_SDK_PATH=${WASI_SDK_PATH}"
+            echo "WASI_SYSROOT=${WASI_SYSROOT}"
+            echo "BINARYEN_ROOT=${BINARYEN_ROOT}"
+            echo "WASMTIME_HOME=${WASMTIME_HOME}"
+          } >> "${GITHUB_ENV}"
+
+          {
+            echo "${WASI_SDK_PATH}/bin"
+            echo "${BINARYEN_ROOT}/bin"
+            echo "${WASMTIME_HOME}/bin"
+            if [ -n "${MLIR_SYS_230_PREFIX:-}" ] && [ -d "${MLIR_SYS_230_PREFIX}/bin" ]; then
+              echo "${MLIR_SYS_230_PREFIX}/bin"
+            fi
+            if [ "${RUNNER_OS}" = "macOS" ] && [ "${RUNNER_ARCH}" = "ARM64" ] && command -v brew >/dev/null 2>&1; then
+              echo "$(brew --prefix lld@23)/bin"
+            fi
+          } >> "${GITHUB_PATH}"
+
+          "${BINARYEN_ROOT}/bin/wasm-opt${EXE_EXT}" --version
+          "${WASMTIME_HOME}/bin/wasmtime${EXE_EXT}" --version
+          "${WASMTIME_HOME}/bin/wasm-tools${EXE_EXT}" --version
+          wasm-ld --version
+          node --version
+          test -d "${WASI_SYSROOT}/include"
 
       - name: Install Rust nightly toolchain for branch coverage
         shell: bash
@@ -397,7 +554,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v3
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         if: runner.os == 'Windows'
@@ -408,7 +565,7 @@ jobs:
           LLVM_PREFIX="C:/llvm23/Library"
           TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
           TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
-          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ] || ! "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly; then
             MAMBA_POSIX="${TEMP_POSIX}/micromamba"
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
@@ -455,7 +612,7 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
                 -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
-                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86;WebAssembly" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
                 -DLLVM_ENABLE_ZSTD=OFF \
@@ -491,9 +648,11 @@ jobs:
           echo "CARGO_TARGET_AARCH64_PC_WINDOWS_MSVC_LINKER=lld-link.exe" >> "${GITHUB_ENV}"
           echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
           "${LLVM_PREFIX}/bin/llvm-config.exe" --version
+          "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly
           "${LLVM_PREFIX}/bin/mlir-tblgen.exe" --version
           "${LLVM_PREFIX}/bin/FileCheck.exe" --version
           "${LLVM_PREFIX}/bin/lld-link.exe" --version
+          "${LLVM_PREFIX}/bin/wasm-ld.exe" --version
           test -f "${LLVM_PREFIX}/bin/llvm-lib.exe"
 
       - name: Install LLVM/MLIR 23 and build dependencies (Linux)
@@ -507,6 +666,9 @@ jobs:
             curl \
             gnupg \
             pkg-config \
+            xz-utils \
+            unzip \
+            zip \
             zlib1g-dev \
             libzstd-dev \
             libffi-dev \
@@ -530,6 +692,7 @@ jobs:
             mlir-23-tools \
             libpolly-23-dev \
             libclang-23-dev
+          /usr/lib/llvm-23/bin/llvm-config --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
@@ -540,24 +703,26 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /Users/runner/llvm23
-          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v3
 
-      - name: Install LLVM/MLIR 23 (macOS)
+      - name: Install LLVM/MLIR 23 and lld 23 (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_ARCH}" = "ARM64" ]; then
-            if ! brew info llvm@23 >/dev/null 2>&1; then
+            if ! brew info llvm@23 lld@23 >/dev/null 2>&1; then
               brew update
             fi
-            brew install llvm@23
+            brew install llvm@23 lld@23
             LLVM_PREFIX="$(brew --prefix llvm@23)"
+            LLD_PREFIX="$(brew --prefix lld@23)"
             BREW_LIB="$(brew --prefix)/lib"
             echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
+            echo "${LLD_PREFIX}/bin" >> "${GITHUB_PATH}"
           else
             LLVM_PREFIX="/Users/runner/llvm23"
-            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ]; then
+            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ] || [ ! -x "${LLVM_PREFIX}/bin/wasm-ld" ]; then
               MAMBA_DIR="${RUNNER_TEMP}/micromamba"
               rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
               mkdir -p "${MAMBA_DIR}"
@@ -583,6 +748,7 @@ jobs:
                 "mlir=23.*" \
                 "libmlir=23.*" \
                 "libclang=23.*" \
+                "lld=23.*" \
                 zlib \
                 zstd \
                 zstd-static \
@@ -599,15 +765,171 @@ jobs:
                 "${LLVM_PREFIX}/lib/libxml2.dylib"
             fi
           fi
+          "${LLVM_PREFIX}/bin/llvm-config" --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
           echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
 
-      - name: Install Rust stable toolchain
+      - name: Verify LLVM/MLIR 23 toolchain and WebAssembly target
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm-config --version
+          llvm-config --targets-built | grep -q WebAssembly
+          mlir-tblgen --version
+          FileCheck --version
+          wasm-ld --version
+
+      - name: Install Rust stable toolchain with WebAssembly targets
         uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy, rustfmt, llvm-tools-preview, rust-docs
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Set up Node.js 22 LTS for WebAssembly host execution
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Cache WebAssembly SDK, Binaryen, Wasmtime & wasm-tools
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.os == 'Windows' && 'C:/olang-wasm-tools' || '~/olang-wasm-tools' }}
+          key: wasm-tools-${{ runner.os }}-${{ runner.arch }}-wasi35-bin134a-wt48.0.11-wtools1.264.0-v1
+
+      - name: Provision WebAssembly SDK & Runtime Tools (wasi-sdk, binaryen, wasmtime, wasm-tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASI_VER="35"
+          WASI_FULL="35.0"
+          BINARYEN_VER="version_134.a"
+          WASMTIME_VER="v48.0.11"
+          WASM_TOOLS_VER="1.264.0"
+
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            WASM_ROOT="C:/olang-wasm-tools"
+            DL_DIR="$(cygpath -m "${RUNNER_TEMP}")/wasm-dl"
+            EXE_EXT=".exe"
+            TAR_CMD="/c/Windows/System32/tar.exe"
+          else
+            WASM_ROOT="${HOME}/olang-wasm-tools"
+            DL_DIR="${RUNNER_TEMP}/wasm-dl"
+            EXE_EXT=""
+            TAR_CMD="tar"
+          fi
+
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-linux.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-linux.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-linux.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz"
+              ;;
+            Linux-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-linux.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-aarch64-linux.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-linux.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-linux.tar.gz"
+              ;;
+            macOS-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-macos.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-arm64-macos.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-macos.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-macos.tar.gz"
+              ;;
+            macOS-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-macos.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-macos.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-macos.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-macos.tar.gz"
+              ;;
+            Windows-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-windows.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-windows.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-windows.zip"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-windows.zip"
+              ;;
+            Windows-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-windows.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-arm64-windows.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-windows.zip"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-windows.zip"
+              ;;
+            *)
+              echo "Unsupported RUNNER_OS-RUNNER_ARCH: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+
+          WASI_SDK_PATH="${WASM_ROOT}/wasi-sdk"
+          WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
+          BINARYEN_ROOT="${WASM_ROOT}/binaryen"
+          WASMTIME_HOME="${WASM_ROOT}/wasmtime"
+          mkdir -p "${DL_DIR}"
+
+          if [ ! -d "${WASI_SYSROOT}/include" ]; then
+            rm -rf "${WASI_SDK_PATH}"
+            mkdir -p "${WASI_SDK_PATH}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASI_ASSET}" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_VER}/${WASI_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASI_ASSET}" -C "${WASI_SDK_PATH}" --strip-components=1
+          fi
+
+          if [ ! -f "${BINARYEN_ROOT}/bin/wasm-opt${EXE_EXT}" ]; then
+            rm -rf "${BINARYEN_ROOT}"
+            mkdir -p "${BINARYEN_ROOT}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${BINARYEN_ASSET}" \
+              "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/${BINARYEN_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${BINARYEN_ASSET}" -C "${BINARYEN_ROOT}" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasmtime${EXE_EXT}" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASMTIME_ASSET}" \
+              "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${WASMTIME_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASMTIME_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasm-tools${EXE_EXT}" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASM_TOOLS_ASSET}" \
+              "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/${WASM_TOOLS_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASM_TOOLS_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          rm -rf "${DL_DIR}"
+
+          {
+            echo "WASI_SDK_PATH=${WASI_SDK_PATH}"
+            echo "WASI_SYSROOT=${WASI_SYSROOT}"
+            echo "BINARYEN_ROOT=${BINARYEN_ROOT}"
+            echo "WASMTIME_HOME=${WASMTIME_HOME}"
+          } >> "${GITHUB_ENV}"
+
+          {
+            echo "${WASI_SDK_PATH}/bin"
+            echo "${BINARYEN_ROOT}/bin"
+            echo "${WASMTIME_HOME}/bin"
+            if [ -n "${MLIR_SYS_230_PREFIX:-}" ] && [ -d "${MLIR_SYS_230_PREFIX}/bin" ]; then
+              echo "${MLIR_SYS_230_PREFIX}/bin"
+            fi
+            if [ "${RUNNER_OS}" = "macOS" ] && [ "${RUNNER_ARCH}" = "ARM64" ] && command -v brew >/dev/null 2>&1; then
+              echo "$(brew --prefix lld@23)/bin"
+            fi
+          } >> "${GITHUB_PATH}"
+
+          "${BINARYEN_ROOT}/bin/wasm-opt${EXE_EXT}" --version
+          "${WASMTIME_HOME}/bin/wasmtime${EXE_EXT}" --version
+          "${WASMTIME_HOME}/bin/wasm-tools${EXE_EXT}" --version
+          wasm-ld --version
+          node --version
+          test -d "${WASI_SYSROOT}/include"
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -666,7 +988,19 @@ jobs:
           cargo run --locked -p olang-test -- doc-audit
           cargo run --locked -p olang-test -- hygiene-audit
 
-      - name: Configure and run LLVM LIT & FileCheck suites
+      - name: Cross-compile WebAssembly runtime archives and frontend WebAssembly modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p olang-rt \
+            --target wasm32-wasip1 \
+            --target wasm32-wasip1-threads \
+            --target wasm32-wasip2 \
+            --target wasm32-unknown-unknown
+          cargo build --release --locked -p olang-frontend-wasm --lib --target wasm32-unknown-unknown
+          cargo build --release --locked -p olang-frontend-wasm --bin olang-check --target wasm32-wasip1
+
+      - name: Configure and run LLVM LIT & FileCheck suites (including WebAssembly)
         shell: bash
         run: |
           set -euo pipefail
@@ -683,6 +1017,7 @@ jobs:
             tests/lit/Lexer \
             tests/lit/Parser \
             tests/lit/Lower \
+            tests/lit/WASM \
             tests/lit/Semantics/cmi_interface_roundtrip.mli \
             tests/lit/Semantics/fc1_negative_semantics.ml \
             tests/lit/Semantics/symbol_resolution_dump.ml
@@ -803,7 +1138,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v3
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         shell: bash
@@ -813,7 +1148,7 @@ jobs:
           LLVM_PREFIX="C:/llvm23/Library"
           TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
           TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
-          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ] || ! "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly; then
             MAMBA_POSIX="${TEMP_POSIX}/micromamba"
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
@@ -853,7 +1188,7 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
                 -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
-                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86;WebAssembly" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
                 -DLLVM_ENABLE_ZSTD=OFF \
@@ -882,6 +1217,7 @@ jobs:
           if [[ "${SYS_LIBS}" == *xml2* ]]; then
             test -f "${LLVM_PREFIX}/lib/xml2.lib"
           fi
+          "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -963,6 +1299,282 @@ jobs:
           path: BENCHMARKS.md
           retention-days: 14
 
+  wasm-oracle-fuzz-and-benchmarks:
+    name: WebAssembly Differential Oracle, Fuzzer & Benchmarks (wasm32-wasip1 / threads)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up official Linux OCaml 5.5.x oracle
+        uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: "5.5.x"
+
+      - name: Export Linux opam switch toolchain paths and verify OCaml 5.5.x oracle
+        shell: bash
+        run: |
+          set -euo pipefail
+          OPAM_BIN="$(opam var bin)"
+          OPAM_LIB="$(opam var lib)"
+          test -x "${OPAM_BIN}/ocamlopt.opt"
+          test -x "${OPAM_BIN}/ocamlc.opt"
+          echo "${OPAM_BIN}" >> "${GITHUB_PATH}"
+          echo "OCAMLLIB=${OPAM_LIB}/ocaml" >> "${GITHUB_ENV}"
+          "${OPAM_BIN}/ocamlc.opt" -version
+          "${OPAM_BIN}/ocamlopt.opt" -version
+
+      - name: Install LLVM/MLIR 23 and build dependencies (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            pkg-config \
+            xz-utils \
+            unzip \
+            zip \
+            zlib1g-dev \
+            libzstd-dev \
+            libffi-dev \
+            libxml2-dev \
+            libncurses-dev
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
+          CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+          ARCH="$(dpkg --print-architecture)"
+          echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 \
+            lld-23 \
+            llvm-23-dev \
+            llvm-23-tools \
+            libmlir-23-dev \
+            mlir-23-tools \
+            libpolly-23-dev \
+            libclang-23-dev
+          /usr/lib/llvm-23/bin/llvm-config --targets-built | grep -q WebAssembly
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
+          echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Rust stable toolchain with WebAssembly targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Set up Node.js 22 LTS for WebAssembly host execution
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Cache WebAssembly SDK, Binaryen, Wasmtime & wasm-tools
+        uses: actions/cache@v6
+        with:
+          path: ~/olang-wasm-tools
+          key: wasm-tools-${{ runner.os }}-${{ runner.arch }}-wasi35-bin134a-wt48.0.11-wtools1.264.0-v1
+
+      - name: Provision WebAssembly SDK & Runtime Tools (wasi-sdk, binaryen, wasmtime, wasm-tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASI_VER="35"
+          WASI_FULL="35.0"
+          BINARYEN_VER="version_134.a"
+          WASMTIME_VER="v48.0.11"
+          WASM_TOOLS_VER="1.264.0"
+          WASM_ROOT="${HOME}/olang-wasm-tools"
+          DL_DIR="${RUNNER_TEMP}/wasm-dl"
+
+          WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-linux.tar.gz"
+          BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-linux.tar.gz"
+          WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-linux.tar.xz"
+          WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz"
+
+          WASI_SDK_PATH="${WASM_ROOT}/wasi-sdk"
+          WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
+          BINARYEN_ROOT="${WASM_ROOT}/binaryen"
+          WASMTIME_HOME="${WASM_ROOT}/wasmtime"
+          mkdir -p "${DL_DIR}"
+
+          if [ ! -d "${WASI_SYSROOT}/include" ]; then
+            rm -rf "${WASI_SDK_PATH}"
+            mkdir -p "${WASI_SDK_PATH}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASI_ASSET}" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_VER}/${WASI_ASSET}"
+            tar -xf "${DL_DIR}/${WASI_ASSET}" -C "${WASI_SDK_PATH}" --strip-components=1
+          fi
+
+          if [ ! -f "${BINARYEN_ROOT}/bin/wasm-opt" ]; then
+            rm -rf "${BINARYEN_ROOT}"
+            mkdir -p "${BINARYEN_ROOT}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${BINARYEN_ASSET}" \
+              "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/${BINARYEN_ASSET}"
+            tar -xf "${DL_DIR}/${BINARYEN_ASSET}" -C "${BINARYEN_ROOT}" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasmtime" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASMTIME_ASSET}" \
+              "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${WASMTIME_ASSET}"
+            tar -xf "${DL_DIR}/${WASMTIME_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasm-tools" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASM_TOOLS_ASSET}" \
+              "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/${WASM_TOOLS_ASSET}"
+            tar -xf "${DL_DIR}/${WASM_TOOLS_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          rm -rf "${DL_DIR}"
+
+          {
+            echo "WASI_SDK_PATH=${WASI_SDK_PATH}"
+            echo "WASI_SYSROOT=${WASI_SYSROOT}"
+            echo "BINARYEN_ROOT=${BINARYEN_ROOT}"
+            echo "WASMTIME_HOME=${WASMTIME_HOME}"
+          } >> "${GITHUB_ENV}"
+
+          {
+            echo "${WASI_SDK_PATH}/bin"
+            echo "${BINARYEN_ROOT}/bin"
+            echo "${WASMTIME_HOME}/bin"
+            echo "/usr/lib/llvm-23/bin"
+          } >> "${GITHUB_PATH}"
+
+          "${BINARYEN_ROOT}/bin/wasm-opt" --version
+          "${WASMTIME_HOME}/bin/wasmtime" --version
+          "${WASMTIME_HOME}/bin/wasm-tools" --version
+          wasm-ld --version
+          node --version
+          test -d "${WASI_SYSROOT}/include"
+
+      - name: Install hyperfine benchmark timer
+        uses: taiki-e/install-action@v2
+        with:
+          tool: hyperfine
+
+      - name: Set up Python and llvm-lit
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Install lit from PyPI
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip lit
+
+      - name: Cache Cargo registry and WebAssembly oracle artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-oracle-x86_64-unknown-linux-gnu
+
+      - name: Build release binaries, 4 WebAssembly runtimes, and WebAssembly frontend modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --workspace --bins
+          cargo build --release --locked -p olang-rt
+          cargo build --release --locked -p olang-rt \
+            --target wasm32-wasip1 \
+            --target wasm32-wasip1-threads \
+            --target wasm32-wasip2 \
+            --target wasm32-unknown-unknown
+          cargo build --release --locked -p olang-frontend-wasm --lib --target wasm32-unknown-unknown
+          cargo build --release --locked -p olang-frontend-wasm --bin olang-check --target wasm32-wasip1
+
+      - name: Run OCaml 5.5.x WebAssembly differential conformance suites (01..15 under Wasmtime)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ORACLE_CMD="oracle"
+          if ./target/release/olang-test oracle 2>&1 | grep -q "unknown subcommand"; then
+            ORACLE_CMD="diff-oracle"
+          fi
+          MULTISET_POLICY="multiset-lines"
+          if ./target/release/olang-test "${ORACLE_CMD}" --policy multiset-lines 2>&1 | grep -q "expected --policy"; then
+            MULTISET_POLICY="unordered-lines"
+          fi
+
+          COUNT=0
+          for ml_file in $(find tests/conformance -name '*.ml' | sort); do
+            case "${ml_file}" in
+              */Inputs/*)
+                continue
+                ;;
+              *11_domains_atomics_and_dls/*|*10_multicore_domains_atomics/*)
+                WASM_TARGET="wasm32-wasip1-threads"
+                ;;
+              *)
+                WASM_TARGET="wasm32-wasip1"
+                ;;
+            esac
+
+            POLICY_ARGS=()
+            if grep -qE "CONCURRENCY-MULTISET|--policy[[:space:]]+(unordered-lines|multiset-lines)" "${ml_file}"; then
+              POLICY_ARGS=(--policy "${MULTISET_POLICY}")
+            fi
+
+            ./target/release/olang-test "${ORACLE_CMD}" \
+              --mode compare \
+              --target "${WASM_TARGET}" \
+              --olang-bin ./target/release/olang \
+              "${POLICY_ARGS[@]}" \
+              "${ml_file}"
+            COUNT=$((COUNT + 1))
+          done
+          echo "Verified ${COUNT} WebAssembly conformance programs under Wasmtime vs. ocamlopt.opt 5.5.x."
+
+      - name: Run deterministic WebAssembly differential fuzz batch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            FUZZ_COUNT=500
+          else
+            FUZZ_COUNT=100
+          fi
+          ./target/release/olang-test fuzz-gen \
+            --seed 1 \
+            --count "${FUZZ_COUNT}" \
+            --out-dir "${RUNNER_TEMP}/wasm-fuzz" \
+            --mode compare \
+            --target wasm32-wasip1 \
+            --olang-bin ./target/release/olang
+
+      - name: Run WebAssembly hyperfine benchmark suite and publish summary
+        shell: bash
+        run: |
+          set -euo pipefail
+          ./benchmarks/run_benchmarks.sh --wasm --warmup 2 --runs 5
+          {
+            echo '### WebAssembly (`wasm32-wasip1` & `wasm32-wasip1-threads` on `wasmtime`) Benchmarks vs. `ocamlopt.opt 5.5.x`'
+            echo ""
+            cat ./BENCHMARKS.md
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: Upload WebAssembly benchmark report
+        uses: actions/upload-artifact@v7
+        with:
+          name: wasm-benchmarks-ubuntu-x86_64
+          path: BENCHMARKS.md
+          retention-days: 14
+
   build-release:
     name: Build Release Package (${{ matrix.target }})
     needs:
@@ -970,6 +1582,7 @@ jobs:
       - deny
       - cross-platform-test
       - msvc-oracle-and-benchmarks
+      - wasm-oracle-fuzz-and-benchmarks
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -1022,7 +1635,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: C:/llvm23
-          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-win-${{ runner.os }}-${{ runner.arch }}-v3
 
       - name: Install LLVM/MLIR 23 (Windows MSVC C:/llvm23)
         if: runner.os == 'Windows'
@@ -1033,7 +1646,7 @@ jobs:
           LLVM_PREFIX="C:/llvm23/Library"
           TEMP_POSIX="$(cygpath -u "${RUNNER_TEMP}")"
           TEMP_MIXED="$(cygpath -m "${RUNNER_TEMP}")"
-          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ]; then
+          if [ ! -f "${LLVM_PREFIX}/bin/llvm-config.exe" ] || ! "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly; then
             MAMBA_POSIX="${TEMP_POSIX}/micromamba"
             MAMBA_MIXED="${TEMP_MIXED}/micromamba"
             rm -rf "${MAMBA_POSIX}" "${LLVM_ROOT}"
@@ -1080,7 +1693,7 @@ jobs:
                 -DCMAKE_BUILD_TYPE=Release \
                 -DCMAKE_INSTALL_PREFIX="${LLVM_PREFIX}" \
                 -DLLVM_ENABLE_PROJECTS="mlir;clang;lld" \
-                -DLLVM_TARGETS_TO_BUILD="AArch64;X86" \
+                -DLLVM_TARGETS_TO_BUILD="AArch64;X86;WebAssembly" \
                 -DLLVM_BUILD_TOOLS=ON \
                 -DLLVM_INSTALL_UTILS=ON \
                 -DLLVM_ENABLE_ZSTD=OFF \
@@ -1109,6 +1722,7 @@ jobs:
           if [[ "${SYS_LIBS}" == *xml2* ]]; then
             test -f "${LLVM_PREFIX}/lib/xml2.lib"
           fi
+          "${LLVM_PREFIX}/bin/llvm-config.exe" --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/bin" >> "${GITHUB_ENV}"
@@ -1127,6 +1741,9 @@ jobs:
             curl \
             gnupg \
             pkg-config \
+            xz-utils \
+            unzip \
+            zip \
             zlib1g-dev \
             libzstd-dev \
             libffi-dev \
@@ -1150,6 +1767,7 @@ jobs:
             mlir-23-tools \
             libpolly-23-dev \
             libclang-23-dev
+          /usr/lib/llvm-23/bin/llvm-config --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
@@ -1160,24 +1778,26 @@ jobs:
         uses: actions/cache@v6
         with:
           path: /Users/runner/llvm23
-          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v2
+          key: llvm23-macos-${{ runner.os }}-${{ runner.arch }}-v3
 
-      - name: Install LLVM/MLIR 23 (macOS)
+      - name: Install LLVM/MLIR 23 and lld 23 (macOS)
         if: runner.os == 'macOS'
         shell: bash
         run: |
           set -euo pipefail
           if [ "${RUNNER_ARCH}" = "ARM64" ]; then
-            if ! brew info llvm@23 >/dev/null 2>&1; then
+            if ! brew info llvm@23 lld@23 >/dev/null 2>&1; then
               brew update
             fi
-            brew install llvm@23
+            brew install llvm@23 lld@23
             LLVM_PREFIX="$(brew --prefix llvm@23)"
+            LLD_PREFIX="$(brew --prefix lld@23)"
             BREW_LIB="$(brew --prefix)/lib"
             echo "LIBRARY_PATH=${LLVM_PREFIX}/lib:${BREW_LIB}" >> "${GITHUB_ENV}"
+            echo "${LLD_PREFIX}/bin" >> "${GITHUB_PATH}"
           else
             LLVM_PREFIX="/Users/runner/llvm23"
-            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ]; then
+            if [ ! -x "${LLVM_PREFIX}/bin/llvm-config" ] || [ ! -x "${LLVM_PREFIX}/bin/wasm-ld" ]; then
               MAMBA_DIR="${RUNNER_TEMP}/micromamba"
               rm -rf "${MAMBA_DIR}" "${LLVM_PREFIX}"
               mkdir -p "${MAMBA_DIR}"
@@ -1203,6 +1823,7 @@ jobs:
                 "mlir=23.*" \
                 "libmlir=23.*" \
                 "libclang=23.*" \
+                "lld=23.*" \
                 zlib \
                 zstd \
                 zstd-static \
@@ -1219,15 +1840,171 @@ jobs:
                 "${LLVM_PREFIX}/lib/libxml2.dylib"
             fi
           fi
+          "${LLVM_PREFIX}/bin/llvm-config" --targets-built | grep -q WebAssembly
           echo "MLIR_SYS_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "TABLEGEN_230_PREFIX=${LLVM_PREFIX}" >> "${GITHUB_ENV}"
           echo "LIBCLANG_PATH=${LLVM_PREFIX}/lib" >> "${GITHUB_ENV}"
           echo "${LLVM_PREFIX}/bin" >> "${GITHUB_PATH}"
 
-      - name: Install Rust stable toolchain
+      - name: Verify LLVM/MLIR 23 toolchain and WebAssembly target
+        shell: bash
+        run: |
+          set -euo pipefail
+          llvm-config --version
+          llvm-config --targets-built | grep -q WebAssembly
+          mlir-tblgen --version
+          FileCheck --version
+          wasm-ld --version
+
+      - name: Install Rust stable toolchain with WebAssembly targets
         uses: dtolnay/rust-toolchain@stable
         with:
           components: llvm-tools-preview
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Set up Node.js 22 LTS for WebAssembly host execution
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Cache WebAssembly SDK, Binaryen, Wasmtime & wasm-tools
+        uses: actions/cache@v6
+        with:
+          path: ${{ runner.os == 'Windows' && 'C:/olang-wasm-tools' || '~/olang-wasm-tools' }}
+          key: wasm-tools-${{ runner.os }}-${{ runner.arch }}-wasi35-bin134a-wt48.0.11-wtools1.264.0-v1
+
+      - name: Provision WebAssembly SDK & Runtime Tools (wasi-sdk, binaryen, wasmtime, wasm-tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASI_VER="35"
+          WASI_FULL="35.0"
+          BINARYEN_VER="version_134.a"
+          WASMTIME_VER="v48.0.11"
+          WASM_TOOLS_VER="1.264.0"
+
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            WASM_ROOT="C:/olang-wasm-tools"
+            DL_DIR="$(cygpath -m "${RUNNER_TEMP}")/wasm-dl"
+            EXE_EXT=".exe"
+            TAR_CMD="/c/Windows/System32/tar.exe"
+          else
+            WASM_ROOT="${HOME}/olang-wasm-tools"
+            DL_DIR="${RUNNER_TEMP}/wasm-dl"
+            EXE_EXT=""
+            TAR_CMD="tar"
+          fi
+
+          case "${RUNNER_OS}-${RUNNER_ARCH}" in
+            Linux-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-linux.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-linux.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-linux.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz"
+              ;;
+            Linux-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-linux.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-aarch64-linux.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-linux.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-linux.tar.gz"
+              ;;
+            macOS-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-macos.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-arm64-macos.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-macos.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-macos.tar.gz"
+              ;;
+            macOS-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-macos.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-macos.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-macos.tar.xz"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-macos.tar.gz"
+              ;;
+            Windows-X64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-windows.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-windows.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-windows.zip"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-windows.zip"
+              ;;
+            Windows-ARM64)
+              WASI_ASSET="wasi-sdk-${WASI_FULL}-arm64-windows.tar.gz"
+              BINARYEN_ASSET="binaryen-${BINARYEN_VER}-arm64-windows.tar.gz"
+              WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-aarch64-windows.zip"
+              WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-aarch64-windows.zip"
+              ;;
+            *)
+              echo "Unsupported RUNNER_OS-RUNNER_ARCH: ${RUNNER_OS}-${RUNNER_ARCH}" >&2
+              exit 1
+              ;;
+          esac
+
+          WASI_SDK_PATH="${WASM_ROOT}/wasi-sdk"
+          WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
+          BINARYEN_ROOT="${WASM_ROOT}/binaryen"
+          WASMTIME_HOME="${WASM_ROOT}/wasmtime"
+          mkdir -p "${DL_DIR}"
+
+          if [ ! -d "${WASI_SYSROOT}/include" ]; then
+            rm -rf "${WASI_SDK_PATH}"
+            mkdir -p "${WASI_SDK_PATH}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASI_ASSET}" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_VER}/${WASI_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASI_ASSET}" -C "${WASI_SDK_PATH}" --strip-components=1
+          fi
+
+          if [ ! -f "${BINARYEN_ROOT}/bin/wasm-opt${EXE_EXT}" ]; then
+            rm -rf "${BINARYEN_ROOT}"
+            mkdir -p "${BINARYEN_ROOT}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${BINARYEN_ASSET}" \
+              "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/${BINARYEN_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${BINARYEN_ASSET}" -C "${BINARYEN_ROOT}" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasmtime${EXE_EXT}" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASMTIME_ASSET}" \
+              "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${WASMTIME_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASMTIME_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasm-tools${EXE_EXT}" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASM_TOOLS_ASSET}" \
+              "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/${WASM_TOOLS_ASSET}"
+            "${TAR_CMD}" -xf "${DL_DIR}/${WASM_TOOLS_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          rm -rf "${DL_DIR}"
+
+          {
+            echo "WASI_SDK_PATH=${WASI_SDK_PATH}"
+            echo "WASI_SYSROOT=${WASI_SYSROOT}"
+            echo "BINARYEN_ROOT=${BINARYEN_ROOT}"
+            echo "WASMTIME_HOME=${WASMTIME_HOME}"
+          } >> "${GITHUB_ENV}"
+
+          {
+            echo "${WASI_SDK_PATH}/bin"
+            echo "${BINARYEN_ROOT}/bin"
+            echo "${WASMTIME_HOME}/bin"
+            if [ -n "${MLIR_SYS_230_PREFIX:-}" ] && [ -d "${MLIR_SYS_230_PREFIX}/bin" ]; then
+              echo "${MLIR_SYS_230_PREFIX}/bin"
+            fi
+            if [ "${RUNNER_OS}" = "macOS" ] && [ "${RUNNER_ARCH}" = "ARM64" ] && command -v brew >/dev/null 2>&1; then
+              echo "$(brew --prefix lld@23)/bin"
+            fi
+          } >> "${GITHUB_PATH}"
+
+          "${BINARYEN_ROOT}/bin/wasm-opt${EXE_EXT}" --version
+          "${WASMTIME_HOME}/bin/wasmtime${EXE_EXT}" --version
+          "${WASMTIME_HOME}/bin/wasm-tools${EXE_EXT}" --version
+          wasm-ld --version
+          node --version
+          test -d "${WASI_SYSROOT}/include"
 
       - name: Set up Python for release packaging and LF SHA-256 generation
         if: runner.os == 'Windows'
@@ -1240,15 +2017,20 @@ jobs:
         with:
           key: release-${{ matrix.target }}
 
-      - name: Build release binaries and runtime static library (POSIX)
+      - name: Build release binaries and host/WebAssembly runtime static libraries (POSIX)
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           cargo build --workspace --bins --release --locked
           cargo build -p olang-rt --release --locked
+          cargo build -p olang-rt --release --locked \
+            --target wasm32-wasip1 \
+            --target wasm32-wasip1-threads \
+            --target wasm32-wasip2 \
+            --target wasm32-unknown-unknown
 
-      - name: Build 2-Stage Self-PGO + ThinLTO + lld-link release binaries and PDBs (Windows MSVC)
+      - name: Build 2-Stage Self-PGO + ThinLTO + lld-link release binaries, PDBs, and WebAssembly runtimes (Windows MSVC)
         if: runner.os == 'Windows'
         shell: bash
         run: |
@@ -1288,6 +2070,11 @@ jobs:
           RUSTFLAGS="-C profile-use=${PGO_PROFDATA} -C llvm-args=-pgo-warn-missing-function -C linker=lld-link.exe -C link-arg=/OPT:REF -C link-arg=/OPT:ICF -C link-arg=/INCREMENTAL:NO -C link-arg=/BREPRO -C link-arg=/DEBUG:GHASH -C link-arg=/PDBALTPATH:%_PDB%" \
             cargo build --workspace --bins --release --locked
           cargo build -p olang-rt --release --locked
+          cargo build -p olang-rt --release --locked \
+            --target wasm32-wasip1 \
+            --target wasm32-wasip1-threads \
+            --target wasm32-wasip2 \
+            --target wasm32-unknown-unknown
 
       - name: Smoke-test release binaries (POSIX)
         if: runner.os != 'Windows'
@@ -1299,7 +2086,7 @@ jobs:
           ./target/release/olang-test --version
           ./target/release/olang --version
 
-      - name: Package POSIX .tar.gz release archive and SHA-256 checksum
+      - name: Stage, relocatably smoke-test (native + WASI + ESM WebAssembly), and package POSIX .tar.gz release archive
         if: runner.os != 'Windows'
         shell: bash
         env:
@@ -1316,23 +2103,67 @@ jobs:
           PKG_NAME="olang-${TAG}-${PLATFORM}-${TARGET}"
           STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
           ARCHIVE="${PKG_NAME}.tar.gz"
+          RUST_SYSROOT="$(rustc --print sysroot)"
 
           rm -rf "${DIST_DIR}"
           mkdir -p \
             "${STAGE_DIR}/bin" \
             "${STAGE_DIR}/lib" \
             "${STAGE_DIR}/include" \
-            "${STAGE_DIR}/share/olang"
+            "${STAGE_DIR}/share/olang/wasm"
 
           for bin in olang olang-fc1 olang-opt olang-test; do
             install -m 0755 "target/release/${bin}" "${STAGE_DIR}/bin/${bin}"
           done
 
           install -m 0644 target/release/libolang_rt.a "${STAGE_DIR}/lib/libolang_rt.a"
+          for wasm_triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2 wasm32-unknown-unknown; do
+            mkdir -p "${STAGE_DIR}/lib/${wasm_triple}"
+            install -m 0644 "target/${wasm_triple}/release/libolang_rt.a" "${STAGE_DIR}/lib/${wasm_triple}/libolang_rt.a"
+          done
+          for wasi_triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2; do
+            SELF_CONTAINED="${RUST_SYSROOT}/lib/rustlib/${wasi_triple}/lib/self-contained"
+            for crt_file in libc.a crt1-command.o crt1-reactor.o; do
+              install -m 0644 "${SELF_CONTAINED}/${crt_file}" "${STAGE_DIR}/lib/${wasi_triple}/${crt_file}"
+            done
+          done
+
+          install -m 0644 \
+            crates/olang-frontend-wasm/js/olang-frontend.mjs \
+            crates/olang-frontend-wasm/js/olang-frontend.d.ts \
+            "${STAGE_DIR}/share/olang/wasm/"
           cp -R crates/olang-rt/include/caml "${STAGE_DIR}/include/caml"
           cp -R dialects "${STAGE_DIR}/share/olang/dialects"
           cp -R stdlib "${STAGE_DIR}/share/olang/stdlib"
           install -m 0644 LICENSE README.md REUSE.toml "${STAGE_DIR}/"
+
+          # Relocatable out-of-repo smoke tests (Native, WASI WebAssembly on Wasmtime, and Freestanding ESM on Node)
+          SMOKE_DIR="${RUNNER_TEMP}/olang-posix-smoke"
+          rm -rf "${SMOKE_DIR}"
+          mkdir -p "${SMOKE_DIR}"
+          (
+            cd "${SMOKE_DIR}"
+            cat > wasm_smoke.ml << 'EOF'
+          let () = print_int (34 + 8); print_newline ()
+          EOF
+            cat > web_smoke.ml << 'EOF'
+          let answer (x : int) : int = x + 8 [@@wasm_export "answer"]
+          EOF
+
+            "${STAGE_DIR}/bin/olang" -O3 wasm_smoke.ml -o native_smoke
+            test "$(./native_smoke)" = "42"
+
+            "${STAGE_DIR}/bin/olang" -O3 --target wasm32-wasip1 wasm_smoke.ml -o wasm_smoke.wasm
+            test "$(wasmtime run -W tail-call=y -W exceptions=y wasm_smoke.wasm | tr -d '\r')" = "42"
+
+            "${STAGE_DIR}/bin/olang" -O3 --target wasm32-unknown-unknown --emit-js --emit-wit web_smoke.ml -o web_smoke.wasm
+            WEB_OUT="$(node --input-type=module -e 'import { instantiate } from "./web_smoke.mjs"; const inst = await instantiate(); console.log(String(inst.exports.answer(34)));' | tr -d '\r')"
+            test "${WEB_OUT}" = "42"
+            install -m 0644 web_smoke.wit "${STAGE_DIR}/share/olang/wasm/olang.wit"
+          )
+          rm -rf \
+            "${STAGE_DIR}/lib/olang-stdlib-cache" \
+            "${STAGE_DIR}/lib"/wasm32-*/olang-stdlib-cache
 
           tar -C "${DIST_DIR}" -czf "${DIST_DIR}/${ARCHIVE}" "${PKG_NAME}"
 
@@ -1345,7 +2176,7 @@ jobs:
           ls -lh "${DIST_DIR}/${ARCHIVE}" "${DIST_DIR}/${ARCHIVE}.sha256"
           cat "${DIST_DIR}/${ARCHIVE}.sha256"
 
-      - name: Stage, relocatably smoke-test, and package Windows MSVC .zip & -pdb.zip archives
+      - name: Stage, relocatably smoke-test (native + WASI + ESM WebAssembly), and package Windows MSVC .zip & -pdb.zip archives
         if: runner.os == 'Windows'
         shell: bash
         env:
@@ -1362,13 +2193,14 @@ jobs:
           PKG_NAME="olang-${TAG}-${PLATFORM}-${TARGET}"
           STAGE_DIR="${DIST_DIR}/${PKG_NAME}"
           PDB_DIR="${DIST_DIR}/${PKG_NAME}-pdb"
+          RUST_SYSROOT="$(cygpath -u "$(rustc --print sysroot)")"
 
           rm -rf "${DIST_DIR}"
           mkdir -p \
             "${STAGE_DIR}/bin" \
             "${STAGE_DIR}/lib" \
             "${STAGE_DIR}/include" \
-            "${STAGE_DIR}/share/olang" \
+            "${STAGE_DIR}/share/olang/wasm" \
             "${PDB_DIR}"
 
           for bin in olang olang-fc1 olang-opt olang-test; do
@@ -1394,12 +2226,27 @@ jobs:
           done
 
           cp target/release/olang_rt.lib "${STAGE_DIR}/lib/olang_rt.lib"
+          for wasm_triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2 wasm32-unknown-unknown; do
+            mkdir -p "${STAGE_DIR}/lib/${wasm_triple}"
+            cp "target/${wasm_triple}/release/libolang_rt.a" "${STAGE_DIR}/lib/${wasm_triple}/libolang_rt.a"
+          done
+          for wasi_triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2; do
+            SELF_CONTAINED="${RUST_SYSROOT}/lib/rustlib/${wasi_triple}/lib/self-contained"
+            for crt_file in libc.a crt1-command.o crt1-reactor.o; do
+              cp "${SELF_CONTAINED}/${crt_file}" "${STAGE_DIR}/lib/${wasi_triple}/${crt_file}"
+            done
+          done
+
+          cp \
+            crates/olang-frontend-wasm/js/olang-frontend.mjs \
+            crates/olang-frontend-wasm/js/olang-frontend.d.ts \
+            "${STAGE_DIR}/share/olang/wasm/"
           cp -R crates/olang-rt/include/caml "${STAGE_DIR}/include/caml"
           cp -R dialects "${STAGE_DIR}/share/olang/dialects"
           cp -R stdlib "${STAGE_DIR}/share/olang/stdlib"
           cp LICENSE README.md REUSE.toml "${STAGE_DIR}/"
 
-          # Relocatable out-of-repo smoke tests (-O2, -O3, -O3 -flto=thin, -O2 -g CodeView/PDB)
+          # Relocatable out-of-repo smoke tests (-O2, -O3, -O3 -flto=thin, -O2 -g CodeView/PDB, WASI Wasmtime, and ESM Node)
           SMOKE_DIR="${RUNNER_TEMP}/olang-msvc-smoke"
           rm -rf "${SMOKE_DIR}"
           mkdir -p "${SMOKE_DIR}"
@@ -1424,6 +2271,12 @@ jobs:
             cat > main.ml << 'EOF'
           let () = print_int (Helper.compute 34); print_newline ()
           EOF
+            cat > wasm_smoke.ml << 'EOF'
+          let () = print_int (34 + 8); print_newline ()
+          EOF
+            cat > web_smoke.ml << 'EOF'
+          let answer (x : int) : int = x + 8 [@@wasm_export "answer"]
+          EOF
 
             "${STAGE_DIR}/bin/olang.exe" -O2 c_add.c helper.ml main.ml -o smoke_o2.exe
             test "$(./smoke_o2.exe | tr -d '\r')" = "42"
@@ -1434,8 +2287,18 @@ jobs:
             "${STAGE_DIR}/bin/olang.exe" -O2 -g c_add.c helper.ml main.ml -o smoke_dbg.exe
             test -f smoke_dbg.pdb
             test "$(./smoke_dbg.exe | tr -d '\r')" = "42"
+
+            "${STAGE_DIR}/bin/olang.exe" -O3 --target wasm32-wasip1 wasm_smoke.ml -o wasm_smoke.wasm
+            test "$(wasmtime run -W tail-call=y -W exceptions=y wasm_smoke.wasm | tr -d '\r')" = "42"
+
+            "${STAGE_DIR}/bin/olang.exe" -O3 --target wasm32-unknown-unknown --emit-js --emit-wit web_smoke.ml -o web_smoke.wasm
+            WEB_OUT="$(node --input-type=module -e 'import { instantiate } from "./web_smoke.mjs"; const inst = await instantiate(); console.log(String(inst.exports.answer(34)));' | tr -d '\r')"
+            test "${WEB_OUT}" = "42"
+            cp web_smoke.wit "${STAGE_DIR}/share/olang/wasm/olang.wit"
           )
-          rm -rf "${STAGE_DIR}/lib/olang-stdlib-cache"
+          rm -rf \
+            "${STAGE_DIR}/lib/olang-stdlib-cache" \
+            "${STAGE_DIR}/lib"/wasm32-*/olang-stdlib-cache
 
           python - "${DIST_DIR}" "${PKG_NAME}" << 'PY'
           import hashlib, os, sys, zipfile
@@ -1474,34 +2337,451 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+  build-wasm-release:
+    name: Build Universal WebAssembly SDK & Split-DWARF Packages
+    needs:
+      - pre-commit
+      - deny
+      - cross-platform-test
+      - msvc-oracle-and-benchmarks
+      - wasm-oracle-fuzz-and-benchmarks
+    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM/MLIR 23 and build dependencies (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            pkg-config \
+            xz-utils \
+            unzip \
+            zip \
+            zlib1g-dev \
+            libzstd-dev \
+            libffi-dev \
+            libxml2-dev \
+            libncurses-dev
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
+          CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+          ARCH="$(dpkg --print-architecture)"
+          echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 \
+            lld-23 \
+            llvm-23-dev \
+            llvm-23-tools \
+            libmlir-23-dev \
+            mlir-23-tools \
+            libpolly-23-dev \
+            libclang-23-dev
+          /usr/lib/llvm-23/bin/llvm-config --targets-built | grep -q WebAssembly
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
+          echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Rust stable toolchain with WebAssembly targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1, wasm32-wasip1-threads, wasm32-wasip2, wasm32-unknown-unknown
+
+      - name: Set up Node.js 22 LTS for WebAssembly SDK smoke verification
+        uses: actions/setup-node@v7
+        with:
+          node-version: "22"
+
+      - name: Set up Python for Split-DWARF extraction and deterministic packaging
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+
+      - name: Cache WebAssembly SDK, Binaryen, Wasmtime & wasm-tools
+        uses: actions/cache@v6
+        with:
+          path: ~/olang-wasm-tools
+          key: wasm-tools-${{ runner.os }}-${{ runner.arch }}-wasi35-bin134a-wt48.0.11-wtools1.264.0-v1
+
+      - name: Provision WebAssembly SDK & Runtime Tools (wasi-sdk, binaryen, wasmtime, wasm-tools)
+        shell: bash
+        run: |
+          set -euo pipefail
+          WASI_VER="35"
+          WASI_FULL="35.0"
+          BINARYEN_VER="version_134.a"
+          WASMTIME_VER="v48.0.11"
+          WASM_TOOLS_VER="1.264.0"
+          WASM_ROOT="${HOME}/olang-wasm-tools"
+          DL_DIR="${RUNNER_TEMP}/wasm-dl"
+
+          WASI_ASSET="wasi-sdk-${WASI_FULL}-x86_64-linux.tar.gz"
+          BINARYEN_ASSET="binaryen-${BINARYEN_VER}-x86_64-linux.tar.gz"
+          WASMTIME_ASSET="wasmtime-${WASMTIME_VER}-x86_64-linux.tar.xz"
+          WASM_TOOLS_ASSET="wasm-tools-${WASM_TOOLS_VER}-x86_64-linux.tar.gz"
+
+          WASI_SDK_PATH="${WASM_ROOT}/wasi-sdk"
+          WASI_SYSROOT="${WASI_SDK_PATH}/share/wasi-sysroot"
+          BINARYEN_ROOT="${WASM_ROOT}/binaryen"
+          WASMTIME_HOME="${WASM_ROOT}/wasmtime"
+          mkdir -p "${DL_DIR}"
+
+          if [ ! -d "${WASI_SYSROOT}/include" ]; then
+            rm -rf "${WASI_SDK_PATH}"
+            mkdir -p "${WASI_SDK_PATH}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASI_ASSET}" \
+              "https://github.com/WebAssembly/wasi-sdk/releases/download/wasi-sdk-${WASI_VER}/${WASI_ASSET}"
+            tar -xf "${DL_DIR}/${WASI_ASSET}" -C "${WASI_SDK_PATH}" --strip-components=1
+          fi
+
+          if [ ! -f "${BINARYEN_ROOT}/bin/wasm-opt" ]; then
+            rm -rf "${BINARYEN_ROOT}"
+            mkdir -p "${BINARYEN_ROOT}"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${BINARYEN_ASSET}" \
+              "https://github.com/WebAssembly/binaryen/releases/download/${BINARYEN_VER}/${BINARYEN_ASSET}"
+            tar -xf "${DL_DIR}/${BINARYEN_ASSET}" -C "${BINARYEN_ROOT}" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasmtime" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASMTIME_ASSET}" \
+              "https://github.com/bytecodealliance/wasmtime/releases/download/${WASMTIME_VER}/${WASMTIME_ASSET}"
+            tar -xf "${DL_DIR}/${WASMTIME_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          if [ ! -f "${WASMTIME_HOME}/bin/wasm-tools" ]; then
+            mkdir -p "${WASMTIME_HOME}/bin"
+            curl --retry 5 --retry-delay 2 --retry-all-errors -fsSL \
+              -o "${DL_DIR}/${WASM_TOOLS_ASSET}" \
+              "https://github.com/bytecodealliance/wasm-tools/releases/download/v${WASM_TOOLS_VER}/${WASM_TOOLS_ASSET}"
+            tar -xf "${DL_DIR}/${WASM_TOOLS_ASSET}" -C "${WASMTIME_HOME}/bin" --strip-components=1
+          fi
+
+          rm -rf "${DL_DIR}"
+
+          {
+            echo "WASI_SDK_PATH=${WASI_SDK_PATH}"
+            echo "WASI_SYSROOT=${WASI_SYSROOT}"
+            echo "BINARYEN_ROOT=${BINARYEN_ROOT}"
+            echo "WASMTIME_HOME=${WASMTIME_HOME}"
+          } >> "${GITHUB_ENV}"
+
+          {
+            echo "${WASI_SDK_PATH}/bin"
+            echo "${BINARYEN_ROOT}/bin"
+            echo "${WASMTIME_HOME}/bin"
+            echo "/usr/lib/llvm-23/bin"
+          } >> "${GITHUB_PATH}"
+
+          "${BINARYEN_ROOT}/bin/wasm-opt" --version
+          "${WASMTIME_HOME}/bin/wasmtime" --version
+          "${WASMTIME_HOME}/bin/wasm-tools" --version
+          wasm-ld --version
+          node --version
+          test -d "${WASI_SYSROOT}/include"
+
+      - name: Cache Cargo registry and WebAssembly release artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-release-ubuntu-x86_64
+
+      - name: Build host olang driver, 4 WebAssembly runtimes, and DWARF-enabled WebAssembly frontend modules
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p olang-driver --bins
+          cargo build --release --locked -p olang-rt \
+            --target wasm32-wasip1 \
+            --target wasm32-wasip1-threads \
+            --target wasm32-wasip2 \
+            --target wasm32-unknown-unknown
+          CARGO_PROFILE_RELEASE_DEBUG=1 \
+          CARGO_PROFILE_RELEASE_STRIP=none \
+            cargo build --release --locked -p olang-frontend-wasm --lib --target wasm32-unknown-unknown
+          CARGO_PROFILE_RELEASE_DEBUG=1 \
+          CARGO_PROFILE_RELEASE_STRIP=none \
+            cargo build --release --locked -p olang-frontend-wasm --bin olang-check --target wasm32-wasip1
+
+      - name: Optimize, Split-DWARF, smoke-test, and package olang-wasm-sdk.{tar.gz,zip} & olang-wasm-debug.tar.gz
+        shell: bash
+        env:
+          RAW_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${RAW_TAG}"
+          if [[ "${TAG}" != v* ]]; then
+            TAG="v0.0.2-${TAG}"
+          fi
+          DIST_DIR="${RUNNER_TEMP}/olang-wasm-dist"
+          WORK_DIR="${RUNNER_TEMP}/olang-wasm-work"
+          SDK_NAME="olang-${TAG}-wasm-sdk"
+          DBG_NAME="olang-${TAG}-wasm-debug"
+          SDK_DIR="${DIST_DIR}/${SDK_NAME}"
+          DBG_DIR="${DIST_DIR}/${DBG_NAME}"
+          RUST_SYSROOT="$(rustc --print sysroot)"
+
+          rm -rf "${DIST_DIR}" "${WORK_DIR}"
+          mkdir -p \
+            "${SDK_DIR}/bin" \
+            "${SDK_DIR}/web" \
+            "${SDK_DIR}/lib" \
+            "${SDK_DIR}/include" \
+            "${SDK_DIR}/share/olang/wit" \
+            "${DBG_DIR}" \
+            "${WORK_DIR}"
+
+          # 1. Binaryen wasm-opt with debuginfo preserved, followed by Split-DWARF extraction + production stripping
+          wasm-opt --all-features -g -O3 --converge \
+            target/wasm32-wasip1/release/olang-check.wasm \
+            -o "${WORK_DIR}/olang-check.opt.wasm"
+          wasm-opt --all-features -g -Oz --converge \
+            target/wasm32-unknown-unknown/release/olang_frontend_wasm.wasm \
+            -o "${WORK_DIR}/olang-frontend.opt.wasm"
+
+          python - "${WORK_DIR}" "${SDK_DIR}" "${DBG_DIR}" << 'PY'
+          import os, subprocess, sys
+
+          work_dir, sdk_dir, dbg_dir = sys.argv[1], sys.argv[2], sys.argv[3]
+          WASM_HEADER = b"\x00asm\x01\x00\x00\x00"
+
+          def encode_uleb128(val: int) -> bytes:
+              out = bytearray()
+              while True:
+                  low = val & 0x7F
+                  val >>= 7
+                  if val == 0:
+                      out.append(low)
+                      return bytes(out)
+                  out.append(low | 0x80)
+
+          def decode_uleb128(buf: bytes, pos: int) -> tuple[int, int]:
+              res, shift = 0, 0
+              while True:
+                  b = buf[pos]
+                  pos += 1
+                  res |= (b & 0x7F) << shift
+                  if (b & 0x80) == 0:
+                      return res, pos
+                  shift += 7
+
+          def split_and_strip(in_wasm: str, prod_out: str, dbg_out: str, dbg_filename: str) -> None:
+              with open(in_wasm, "rb") as fh:
+                  raw = fh.read()
+              assert raw[:8] == WASM_HEADER, f"Invalid Wasm header in {in_wasm}"
+              dbg_buf = bytearray(WASM_HEADER)
+              dbg_sections = 0
+              pos = 8
+              while pos < len(raw):
+                  sec_start = pos
+                  sec_id = raw[pos]
+                  pos += 1
+                  sec_len, pos = decode_uleb128(raw, pos)
+                  sec_end = pos + sec_len
+                  if sec_id == 0:
+                      name_len, name_pos = decode_uleb128(raw, pos)
+                      sec_name = raw[name_pos : name_pos + name_len].decode("utf-8", errors="replace")
+                      if sec_name.startswith(".debug_"):
+                          dbg_buf.extend(raw[sec_start:sec_end])
+                          dbg_sections += 1
+                  pos = sec_end
+              assert dbg_sections > 0, f"Expected DWARF .debug_* sections in {in_wasm}"
+              with open(dbg_out, "wb") as df:
+                  df.write(dbg_buf)
+
+              stripped_tmp = in_wasm + ".stripped"
+              subprocess.run(
+                  ["wasm-opt", "--all-features", "--strip-debug", in_wasm, "-o", stripped_tmp],
+                  check=True,
+              )
+              with open(stripped_tmp, "rb") as sf:
+                  prod_buf = bytearray(sf.read())
+              sec_name_bytes = b"external_debug_info"
+              url_bytes = dbg_filename.encode("utf-8")
+              payload = encode_uleb128(len(sec_name_bytes)) + sec_name_bytes + url_bytes
+              prod_buf.append(0x00)
+              prod_buf.extend(encode_uleb128(len(payload)))
+              prod_buf.extend(payload)
+              with open(prod_out, "wb") as pf:
+                  pf.write(prod_buf)
+
+          split_and_strip(
+              os.path.join(work_dir, "olang-check.opt.wasm"),
+              os.path.join(sdk_dir, "bin", "olang-check.wasm"),
+              os.path.join(dbg_dir, "olang-check.debug.wasm"),
+              "olang-check.debug.wasm",
+          )
+          split_and_strip(
+              os.path.join(work_dir, "olang-frontend.opt.wasm"),
+              os.path.join(sdk_dir, "web", "olang-frontend.wasm"),
+              os.path.join(dbg_dir, "olang-frontend.debug.wasm"),
+              "olang-frontend.debug.wasm",
+          )
+          PY
+
+          wasm-tools validate "${SDK_DIR}/bin/olang-check.wasm"
+          wasm-tools validate "${SDK_DIR}/web/olang-frontend.wasm"
+          wasm-tools validate "${DBG_DIR}/olang-check.debug.wasm"
+          wasm-tools validate "${DBG_DIR}/olang-frontend.debug.wasm"
+
+          # 2. Stage Browser/Node ES Module & TypeScript Frontend SDK + Universal Runtime Host Loader + WIT
+          install -m 0644 \
+            crates/olang-frontend-wasm/js/olang-frontend.mjs \
+            crates/olang-frontend-wasm/js/olang-frontend.d.ts \
+            "${SDK_DIR}/web/"
+
+          cat > "${WORK_DIR}/olang_host_template.ml" << 'EOF'
+          let olang_abi_version () : int = 552 [@@wasm_export "olang_abi_version"]
+          EOF
+          ./target/release/olang -O3 --target wasm32-unknown-unknown --emit-js \
+            "${WORK_DIR}/olang_host_template.ml" -o "${WORK_DIR}/olang-runtime-host.wasm"
+          ./target/release/olang -O3 --target wasm32-unknown-unknown --emit-wit \
+            "${WORK_DIR}/olang_host_template.ml" -o "${WORK_DIR}/olang.wasm"
+
+          install -m 0644 \
+            "${WORK_DIR}/olang-runtime-host.mjs" \
+            "${WORK_DIR}/olang-runtime-host.d.ts" \
+            "${SDK_DIR}/web/"
+          install -m 0644 "${WORK_DIR}/olang.wit" "${SDK_DIR}/share/olang/wit/olang.wit"
+
+          # 3. Stage all 4 cross-compiled WebAssembly libolang_rt.a archives + self-contained WASI CRT + headers/stdlib/dialects
+          for wasm_triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2 wasm32-unknown-unknown; do
+            mkdir -p "${SDK_DIR}/lib/${wasm_triple}"
+            install -m 0644 "target/${wasm_triple}/release/libolang_rt.a" "${SDK_DIR}/lib/${wasm_triple}/libolang_rt.a"
+          done
+          for wasi_triple in wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2; do
+            SELF_CONTAINED="${RUST_SYSROOT}/lib/rustlib/${wasi_triple}/lib/self-contained"
+            for crt_file in libc.a crt1-command.o crt1-reactor.o; do
+              install -m 0644 "${SELF_CONTAINED}/${crt_file}" "${SDK_DIR}/lib/${wasi_triple}/${crt_file}"
+            done
+          done
+
+          cp -R crates/olang-rt/include/caml "${SDK_DIR}/include/caml"
+          cp -R dialects "${SDK_DIR}/share/olang/dialects"
+          cp -R stdlib "${SDK_DIR}/share/olang/stdlib"
+          install -m 0644 LICENSE README.md REUSE.toml "${SDK_DIR}/"
+
+          # 4. End-to-end Wasmtime & Node.js smoke tests on staged production WebAssembly artifacts
+          wasmtime run "${SDK_DIR}/bin/olang-check.wasm" --version
+          cat > "${WORK_DIR}/smoke_check.ml" << 'EOF'
+          type _ Effect.t += Tick : int -> int Effect.t
+          let run (x : int) : int =
+            match Effect.perform (Tick x) with
+            | v -> v
+            | effect (Tick n), k -> Effect.Deep.continue k (n + 2)
+          EOF
+          wasmtime run --dir="${WORK_DIR}::." "${SDK_DIR}/bin/olang-check.wasm" -fsyntax-only smoke_check.ml
+
+          (
+            cd "${SDK_DIR}/web"
+            node --input-type=module -e '
+              import { readFile } from "node:fs/promises";
+              import { createOlangFrontend } from "./olang-frontend.mjs";
+              const bytes = await readFile(new URL("./olang-frontend.wasm", import.meta.url));
+              const fe = await createOlangFrontend(bytes);
+              const res = fe.check("let answer : int = 40 + 2");
+              if (res.status !== "ok" || !String(res.inferred_signature).includes("val answer : int")) {
+                throw new Error("olang-frontend.wasm smoke check failed: " + JSON.stringify(res));
+              }
+              console.log(fe.version(), "->", res.inferred_signature.trim());
+            '
+          )
+
+          node --input-type=module -e '
+            import { pathToFileURL } from "node:url";
+            const hostMod = await import(pathToFileURL(process.argv[1]).href);
+            const inst = await hostMod.instantiate({ wasmSource: pathToFileURL(process.argv[2]) });
+            if (inst.exports.olang_abi_version() !== 552n) {
+              throw new Error("Unexpected olang-runtime-host ABI version");
+            }
+          ' "${SDK_DIR}/web/olang-runtime-host.mjs" "${WORK_DIR}/olang-runtime-host.wasm"
+
+          # 5. Package .tar.gz, .zip, and LF <64_hex>  <filename>\n .sha256 sidecars
+          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/${SDK_NAME}.tar.gz" "${SDK_NAME}"
+          tar -C "${DIST_DIR}" -czf "${DIST_DIR}/${DBG_NAME}.tar.gz" "${DBG_NAME}"
+
+          python - "${DIST_DIR}" "${SDK_NAME}" "${DBG_NAME}" << 'PY'
+          import hashlib, os, sys, zipfile
+
+          dist_dir, sdk_name, dbg_name = sys.argv[1], sys.argv[2], sys.argv[3]
+          sdk_src = os.path.join(dist_dir, sdk_name)
+          sdk_zip = os.path.join(dist_dir, f"{sdk_name}.zip")
+          with zipfile.ZipFile(sdk_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+              for root, dirs, files in os.walk(sdk_src):
+                  dirs.sort()
+                  for fname in sorted(files):
+                      abs_p = os.path.join(root, fname)
+                      rel_p = os.path.relpath(abs_p, dist_dir).replace("\\", "/")
+                      zf.write(abs_p, rel_p)
+
+          for archive_name in [f"{sdk_name}.tar.gz", f"{sdk_name}.zip", f"{dbg_name}.tar.gz"]:
+              archive_path = os.path.join(dist_dir, archive_name)
+              with open(archive_path, "rb") as fh:
+                  digest = hashlib.sha256(fh.read()).hexdigest()
+              sha_line = f"{digest}  {archive_name}\n".encode("ascii")
+              with open(f"{archive_path}.sha256", "wb") as sf:
+                  sf.write(sha_line)
+              print(sha_line.decode("ascii"), end="")
+          PY
+
+          ls -lh "${DIST_DIR}"/olang-*
+
+      - name: Upload Universal WebAssembly SDK and Split-DWARF release artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: release-wasm-sdk
+          path: |
+            ${{ runner.temp }}/olang-wasm-dist/olang-*.tar.gz
+            ${{ runner.temp }}/olang-wasm-dist/olang-*.tar.gz.sha256
+            ${{ runner.temp }}/olang-wasm-dist/olang-*.zip
+            ${{ runner.temp }}/olang-wasm-dist/olang-*.zip.sha256
+          if-no-files-found: error
+          retention-days: 7
+
   release:
     name: Publish GitHub Release (${{ github.ref_name }})
     needs:
       - build-release
+      - build-wasm-release
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
       contents: write
     steps:
-      - name: Download all OS+arch release artifacts
+      - name: Download all OS+arch and WebAssembly release artifacts
         uses: actions/download-artifact@v8
         with:
           pattern: release-*
           path: ${{ runner.temp }}/release-assets
           merge-multiple: true
 
-      - name: Assemble combined SHA256SUMS.txt and verify all 8 archive checksums
+      - name: Assemble combined SHA256SUMS.txt and verify all 11 archive checksums
         shell: bash
         run: |
           set -euo pipefail
           cd "${RUNNER_TEMP}/release-assets"
           cat olang-*.tar.gz.sha256 olang-*.zip.sha256 | sort -k2 > SHA256SUMS.txt
+          [ "$(wc -l < SHA256SUMS.txt | tr -d ' ')" = "11" ]
           sha256sum --check SHA256SUMS.txt
           ls -lh
           cat SHA256SUMS.txt
 
-      - name: Create GitHub Release with POSIX .tar.gz and Windows MSVC .zip/-pdb.zip packages
+      - name: Create GitHub Release with POSIX .tar.gz, Windows MSVC .zip/-pdb.zip, and WebAssembly SDK packages
         uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true

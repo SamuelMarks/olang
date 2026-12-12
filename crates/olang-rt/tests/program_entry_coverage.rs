@@ -762,7 +762,7 @@ fn channel_and_file_io_primitives_covered() -> OlangResult<()> {
 fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     let i0 = RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
     let i1 = RuntimeValue::from_i64_wrapping(1).raw().cast_signed();
-    let mut sblk_slot: isize = isize::try_from(mk_str(".")).unwrap_or(1);
+    let mut sblk_slot: i64 = mk_str(".");
     // SAFETY: `sblk_slot` remains pinned on this stack frame until `caml_remove_global_root` below.
     unsafe {
         caml_register_global_root(&raw mut sblk_slot);
@@ -789,8 +789,7 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     ] {
         let _ = call_prim(q, &[]);
     }
-    let sblk = i64::try_from(sblk_slot).unwrap_or(1);
-    let _ = call_prim("caml_sys_file_exists", &[sblk]);
+    let _ = call_prim("caml_sys_file_exists", &[sblk_slot]);
     let _ = call_prim("caml_sys_getenv", &[mk_str("PATH")]);
     let env_miss = catch_caml_exception(|| {
         let _ = call_prim("caml_sys_getenv", &[mk_str("__OLANG_NONEXISTENT_ENV__")]);
@@ -802,7 +801,7 @@ fn sys_gc_obj_lazy_and_domain_primitives_covered() -> OlangResult<()> {
     )?;
 
     let _ = call_prim("caml_obj_tag", &[i0]);
-    let _ = call_prim("caml_obj_tag", &[sblk]);
+    let _ = call_prim("caml_obj_tag", &[sblk_slot]);
     // SAFETY: Unregistering `sblk_slot` before it drops out of scope.
     unsafe {
         caml_remove_global_root(&raw mut sblk_slot);

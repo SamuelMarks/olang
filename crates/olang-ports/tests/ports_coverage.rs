@@ -10,7 +10,8 @@ use std::time::{Duration, UNIX_EPOCH};
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
     fs::{
-        AtomicRenameRetryPolicy, FileStatMetadata, FsPort, InMemoryFs, StdFs, is_pruned_walk_dir,
+        AtomicRenameRetryPolicy, FileStatMetadata, FsPort, InMemoryFs, StdFs,
+        current_process_nonce, has_wasm_binary_magic, is_pruned_walk_dir,
         is_transient_rename_lock_error, is_windows_executable_artifact,
         rename_with_transient_retry, system_time_to_epoch_parts,
     },
@@ -236,8 +237,12 @@ fn portable_timestamps_windows_exec_and_rename_retries_cover_all_branches() -> O
             && is_windows_executable_artifact(Path::new("dos.com"), b"")
             && is_windows_executable_artifact(Path::new("no_ext"), b"MZ\x90")
             && !is_windows_executable_artifact(Path::new("readme.txt"), b"hi")
-            && !is_windows_executable_artifact(Path::new("no_ext"), b"EL"),
-        "is_windows_executable_artifact extension and MZ branches",
+            && !is_windows_executable_artifact(Path::new("no_ext"), b"EL")
+            && has_wasm_binary_magic(b"\0asm\x01\0\0\0")
+            && !has_wasm_binary_magic(b"\0as")
+            && !has_wasm_binary_magic(b"ELF\x7F")
+            && current_process_nonce() == std::process::id(),
+        "is_windows_executable_artifact, has_wasm_binary_magic, and current_process_nonce",
     )?;
 
     let def_pol = AtomicRenameRetryPolicy::default();
@@ -630,12 +635,12 @@ fn fake_close_job(_job: JobHandle) {
     let _ = JOB_CLOSE_CALLS.fetch_add(1, Ordering::SeqCst);
 }
 
-/// Exercises `ScopedJobTree`, `JobObjectApi`, `BaselineEnvPolicy`, and `merge_essential_host_env`.
+/// Exercises `ScopedJobTree` and `JobObjectApi` across attach, failure, terminate, and drop branches.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
 #[test]
-fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
+fn job_tree_lifecycle_covers_all_branches() -> OlangResult<()> {
     JOB_TERMINATE_CALLS.store(0, Ordering::SeqCst);
     JOB_CLOSE_CALLS.store(0, Ordering::SeqCst);
 
@@ -686,8 +691,15 @@ fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
         JOB_TERMINATE_CALLS.load(Ordering::SeqCst) == 1
             && JOB_CLOSE_CALLS.load(Ordering::SeqCst) == 3,
         "ScopedJobTree terminate and Drop close",
-    )?;
+    )
+}
 
+/// Exercises `BaselineEnvPolicy` and `merge_essential_host_env` including WebAssembly SDK variables.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn baseline_env_and_wasm_vars_cover_all_branches() -> OlangResult<()> {
     let host_sample = vec![
         (String::from("Path"), String::from("C:\\llvm23\\bin")),
         (String::from("SystemRoot"), String::from("C:\\Windows")),
@@ -711,7 +723,23 @@ fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
     );
     merge_essential_host_env_from(
         &mut env,
-        &[(String::from("TEMP"), String::from("C:\\Temp"))],
+        &[
+            (String::from("TEMP"), String::from("C:\\Temp")),
+            (String::from("WASI_SDK_PATH"), String::from("/opt/wasi-sdk")),
+            (
+                String::from("WASI_SYSROOT"),
+                String::from("/opt/wasi-sdk/share/wasi-sysroot"),
+            ),
+            (String::from("BINARYEN_ROOT"), String::from("/opt/binaryen")),
+            (
+                String::from("WASMTIME_HOME"),
+                String::from("/home/ci/.wasmtime"),
+            ),
+            (
+                String::from("OLANG_WASM_LD"),
+                String::from("/opt/llvm/bin/wasm-ld"),
+            ),
+        ],
     );
     let mut live_env = BTreeMap::new();
     merge_essential_host_env(&mut live_env);
@@ -720,8 +748,14 @@ fn job_tree_and_baseline_env_cover_all_branches() -> OlangResult<()> {
             && !env.contains_key("Path")
             && env.get("SystemRoot").map(String::as_str) == Some("C:\\Windows")
             && env.get("TEMP").map(String::as_str) == Some("C:\\Temp")
+            && env.get("WASI_SDK_PATH").map(String::as_str) == Some("/opt/wasi-sdk")
+            && env.get("WASI_SYSROOT").map(String::as_str)
+                == Some("/opt/wasi-sdk/share/wasi-sysroot")
+            && env.get("BINARYEN_ROOT").map(String::as_str) == Some("/opt/binaryen")
+            && env.get("WASMTIME_HOME").map(String::as_str) == Some("/home/ci/.wasmtime")
+            && env.get("OLANG_WASM_LD").map(String::as_str) == Some("/opt/llvm/bin/wasm-ld")
             && !env.contains_key("UNRELATED_KEY"),
-        "case-insensitive merge_essential_host_env",
+        "case-insensitive merge_essential_host_env including WASM SDK env vars",
     )
 }
 

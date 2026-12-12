@@ -7,6 +7,8 @@
 //! `Semaphore` (`Counting` and `Binary`), and `young_limit = u64::MAX` Stop-The-World handshakes
 //! cooperating cleanly with blocking C sections (`enter_blocking_section` / `leave_blocking_section`).
 
+use core::hash::{Hash, Hasher};
+use core::marker::PhantomData;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -24,6 +26,147 @@ pub const STW_INTERRUPT_LIMIT: u64 = u64::MAX;
 
 /// Default per-domain minor heap size in bytes (`2 MiB` = `262,144` 64-bit words, matching OCaml 5.5.2).
 pub const DEFAULT_MINOR_HEAP_BYTES: usize = 2 * 1024 * 1024;
+
+/// Compact default WebAssembly per-domain minor heap size in bytes (`512 KiB` = `65,536` 64-bit words).
+pub const DEFAULT_WASM_MINOR_HEAP_BYTES: usize = 512 * 1024;
+
+/// Fixed 64-bit little-endian pointer wrapper guaranteeing identical 8-byte size and alignment
+/// inside `#[repr(C)]` runtime structs across 32-bit WebAssembly (`wasm32`) and 64-bit targets.
+#[repr(C, align(8))]
+pub struct AbiPtr64<T>(
+    /// Zero-extended 64-bit pointer address with exposed provenance.
+    u64,
+    /// Variance and pointee-type marker.
+    PhantomData<*mut T>,
+);
+
+impl<T> AbiPtr64<T> {
+    /// Returns a null 64-bit ABI pointer (`0`).
+    ///
+    /// # Returns
+    /// Null [`AbiPtr64`].
+    #[must_use]
+    pub const fn null() -> Self {
+        Self(0, PhantomData)
+    }
+
+    /// Wraps a raw 64-bit integer address into an [`AbiPtr64`].
+    ///
+    /// # Arguments
+    /// * `raw` - Raw 64-bit zero-extended pointer address.
+    ///
+    /// # Returns
+    /// [`AbiPtr64`] storing `raw`.
+    #[must_use]
+    pub const fn from_raw_u64(raw: u64) -> Self {
+        Self(raw, PhantomData)
+    }
+
+    /// Exposes provenance of `ptr` and stores its zero-extended 64-bit address.
+    ///
+    /// # Arguments
+    /// * `ptr` - Mutable native pointer (`NULL` encodes as `0`).
+    ///
+    /// # Returns
+    /// [`AbiPtr64`] encoding `ptr`.
+    #[must_use]
+    pub fn from_mut_ptr(ptr: *mut T) -> Self {
+        let raw = u64::try_from(ptr.expose_provenance()).unwrap_or(0);
+        Self(raw, PhantomData)
+    }
+
+    /// Exposes provenance of `ptr` and stores its zero-extended 64-bit address.
+    ///
+    /// # Arguments
+    /// * `ptr` - Const native pointer (`NULL` encodes as `0`).
+    ///
+    /// # Returns
+    /// [`AbiPtr64`] encoding `ptr`.
+    #[must_use]
+    pub fn from_const_ptr(ptr: *const T) -> Self {
+        let raw = u64::try_from(ptr.expose_provenance()).unwrap_or(0);
+        Self(raw, PhantomData)
+    }
+
+    /// Returns the raw 64-bit encoded address word.
+    ///
+    /// # Returns
+    /// Raw `u64` address (`0` when null).
+    #[must_use]
+    pub const fn raw(self) -> u64 {
+        self.0
+    }
+
+    /// Converts the 64-bit encoded address into a target-width `usize` (`0` if out of range on 32-bit targets).
+    ///
+    /// # Returns
+    /// Target pointer-width byte address.
+    #[must_use]
+    pub fn addr(self) -> usize {
+        usize::try_from(self.0).unwrap_or(0)
+    }
+
+    /// Tests whether this pointer is null (`raw == 0`).
+    ///
+    /// # Returns
+    /// `true` when null.
+    #[must_use]
+    pub const fn is_null(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Reconstructs a mutable pointer `*mut T` with exposed provenance (`null_mut()` when `addr() == 0`).
+    ///
+    /// # Returns
+    /// Mutable native pointer `*mut T`.
+    #[must_use]
+    pub fn as_mut_ptr(self) -> *mut T {
+        core::ptr::with_exposed_provenance_mut::<T>(self.addr())
+    }
+
+    /// Reconstructs a const pointer `*const T` with exposed provenance (`null()` when `addr() == 0`).
+    ///
+    /// # Returns
+    /// Const native pointer `*const T`.
+    #[must_use]
+    pub fn as_const_ptr(self) -> *const T {
+        core::ptr::with_exposed_provenance::<T>(self.addr())
+    }
+}
+
+impl<T> Clone for AbiPtr64<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for AbiPtr64<T> {}
+
+impl<T> Default for AbiPtr64<T> {
+    fn default() -> Self {
+        Self::null()
+    }
+}
+
+impl<T> PartialEq for AbiPtr64<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+}
+
+impl<T> Eq for AbiPtr64<T> {}
+
+impl<T> Hash for AbiPtr64<T> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl<T> core::fmt::Debug for AbiPtr64<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "AbiPtr64(0x{:016x})", self.0)
+    }
+}
 
 /// Byte offset of `young_ptr` inside [`CamlDomainState`] (`0`).
 pub const OFFSET_YOUNG_PTR: usize = core::mem::offset_of!(CamlDomainState, young_ptr);
@@ -53,13 +196,13 @@ pub const OFFSET_DOMAIN_ID: usize = core::mem::offset_of!(CamlDomainState, domai
 #[derive(Clone, Copy, Debug)]
 pub struct CamlRootsBlock {
     /// Previous caller frame in the domain's local-roots linked list.
-    pub next: *mut Self,
+    pub next: AbiPtr64<Self>,
     /// Number of active pointer tables (`0..=5`).
-    pub ntables: isize,
+    pub ntables: i64,
     /// Number of `value` slots per table (`>= 0`).
-    pub nitems: isize,
+    pub nitems: i64,
     /// Pointers to stack-allocated `value` variables or arrays scanned/updated by GC.
-    pub tables: [*mut u64; 5],
+    pub tables: [AbiPtr64<u64>; 5],
 }
 
 /// Per-domain C-ABI runtime state matching `struct caml_domain_state` in `<caml/domain_state.h>`.
@@ -67,30 +210,49 @@ pub struct CamlRootsBlock {
 #[derive(Debug)]
 pub struct CamlDomainState {
     /// Offset `0`: Bump-allocation cursor moving downward from `young_end` toward `young_start`.
-    pub young_ptr: *mut u64,
+    pub young_ptr: AbiPtr64<u64>,
     /// Offset `8`: Lower allocation bound (`young_start` address normally, `u64::MAX` on STW interrupt).
     pub young_limit: AtomicU64,
     /// Offset `16`: Lowest word address of the domain's minor heap arena.
-    pub young_start: *mut u64,
+    pub young_start: AbiPtr64<u64>,
     /// Offset `24`: One-past-end word address of the domain's minor heap arena.
-    pub young_end: *mut u64,
+    pub young_end: AbiPtr64<u64>,
     /// Offset `32`: Active continuation fiber stack descriptor pointer.
-    pub current_stack: *mut u8,
+    pub current_stack: AbiPtr64<u8>,
     /// Offset `40`: Saved C call-stack descriptor across OCaml-to-C transitions.
-    pub c_stack: *mut u8,
+    pub c_stack: AbiPtr64<u8>,
     /// Offset `48`: Top exception trap / C `caml_callback*_exn` handler frame pointer.
-    pub exn_handler: *mut u8,
+    pub exn_handler: AbiPtr64<u8>,
     /// Offset `56`: Per-domain `Domain.DLS` root word.
     pub dls_root: u64,
     /// Offset `64`: Major-to-minor generational `caml_modify` remembered-set buffer pointer.
-    pub remembered_set: *mut u8,
+    pub remembered_set: AbiPtr64<u8>,
     /// Offset `72`: Head of the `CAMLparam*` / `CAMLlocal*` shadow-stack root chain.
-    pub local_roots: *mut CamlRootsBlock,
+    pub local_roots: AbiPtr64<CamlRootsBlock>,
     /// Offset `80`: Unique non-negative integer identifier of this domain (`0` for main domain).
-    pub domain_id: usize,
+    pub domain_id: u64,
     /// Offset `88`: Thread-local active `BiBOP` slab cache per [`crate::gc_slab::PoolSizeClass`].
     pub major_slab_cache: crate::gc_slab::DomainMajorSlabCache,
 }
+
+/// Compile-time ABI layout assertions for [`AbiPtr64`], [`CamlDomainState`], and [`CamlRootsBlock`].
+const _: () = {
+    assert!(size_of::<AbiPtr64<u8>>() == 8);
+    assert!(align_of::<AbiPtr64<u8>>() == 8);
+    assert!(OFFSET_YOUNG_PTR == 0);
+    assert!(OFFSET_YOUNG_LIMIT == 8);
+    assert!(OFFSET_YOUNG_START == 16);
+    assert!(OFFSET_YOUNG_END == 24);
+    assert!(OFFSET_CURRENT_STACK == 32);
+    assert!(OFFSET_C_STACK == 40);
+    assert!(OFFSET_EXN_HANDLER == 48);
+    assert!(OFFSET_DLS_ROOT == 56);
+    assert!(OFFSET_REMEMBERED_SET == 64);
+    assert!(OFFSET_LOCAL_ROOTS == 72);
+    assert!(OFFSET_DOMAIN_ID == 80);
+    assert!(size_of::<CamlRootsBlock>() == 64);
+    assert!(align_of::<CamlRootsBlock>() == 8);
+};
 
 // SAFETY: Each `CamlDomainState` is mutated locally by its owning mutator domain or inspected while
 // all mutators are paused at a Stop-The-World barrier, while cross-domain signaling uses `AtomicU64`.
@@ -113,21 +275,41 @@ impl CamlDomainState {
         let start_ptr = minor_arena.word_ptr();
         // SAFETY: `minor_arena` has `word_count * 8 <= byte_len` mapped bytes starting at `start_ptr`.
         let end_ptr = unsafe { start_ptr.add(word_count) };
-        let limit_addr = u64::try_from(start_ptr.addr()).unwrap_or(0);
+        let start_abi = AbiPtr64::from_mut_ptr(start_ptr);
+        let end_abi = AbiPtr64::from_mut_ptr(end_ptr);
+        let dom_u64 = u64::try_from(domain_id.0).unwrap_or(0);
         Self {
-            young_ptr: end_ptr,
-            young_limit: AtomicU64::new(limit_addr),
-            young_start: start_ptr,
-            young_end: end_ptr,
-            current_stack: core::ptr::null_mut(),
-            c_stack: core::ptr::null_mut(),
-            exn_handler: core::ptr::null_mut(),
+            young_ptr: end_abi,
+            young_limit: AtomicU64::new(start_abi.raw()),
+            young_start: start_abi,
+            young_end: end_abi,
+            current_stack: AbiPtr64::null(),
+            c_stack: AbiPtr64::null(),
+            exn_handler: AbiPtr64::null(),
             dls_root: RuntimeValue::UNIT.raw(),
-            remembered_set: core::ptr::null_mut(),
-            local_roots: core::ptr::null_mut(),
-            domain_id: domain_id.0,
+            remembered_set: AbiPtr64::null(),
+            local_roots: AbiPtr64::null(),
+            domain_id: dom_u64,
             major_slab_cache: crate::gc_slab::DomainMajorSlabCache::new(),
         }
+    }
+
+    /// Returns this domain's identifier as a target-width `usize`.
+    ///
+    /// # Returns
+    /// Zero-based domain identifier.
+    #[must_use]
+    pub fn domain_id_usize(&self) -> usize {
+        usize::try_from(self.domain_id).unwrap_or(0)
+    }
+
+    /// Returns this domain's strongly typed [`DomainId`].
+    ///
+    /// # Returns
+    /// [`DomainId`] wrapper for `self.domain_id`.
+    #[must_use]
+    pub fn domain_id_typed(&self) -> DomainId {
+        DomainId(self.domain_id_usize())
     }
 
     /// Returns the baseline non-interrupted `young_limit` address (`young_start`).
@@ -135,8 +317,8 @@ impl CamlDomainState {
     /// # Returns
     /// 64-bit address of `young_start`.
     #[must_use]
-    pub fn normal_young_limit(&self) -> u64 {
-        u64::try_from(self.young_start.addr()).unwrap_or(0)
+    pub const fn normal_young_limit(&self) -> u64 {
+        self.young_start.raw()
     }
 
     /// Triggers an asynchronous safepoint/GC interrupt on this domain (`young_limit = u64::MAX`).

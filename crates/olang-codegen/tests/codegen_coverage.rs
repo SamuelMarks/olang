@@ -338,7 +338,9 @@ fn verify_frame_pointer_policies(aarch64: &TargetTriple) -> OlangResult<()> {
     let win_x64 = TargetTriple::new("x86_64-pc-windows-msvc")?;
     let win_arm64 = TargetTriple::new("aarch64-pc-windows-msvc")?;
     let riscv = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
-    let wasm = TargetTriple::new("wasm32-unknown-unknown")?;
+    let other = TargetTriple::new("sparc64-unknown-linux-gnu")?;
+    let wasm32 = TargetTriple::new("wasm32-unknown-unknown")?;
+    let wasm64 = TargetTriple::new("wasm64-unknown-unknown")?;
     check(
         FramePointerMode::default() == FramePointerMode::AllFrames
             && FramePointerMode::default_for_target(aarch64) == FramePointerMode::AllFrames
@@ -347,8 +349,13 @@ fn verify_frame_pointer_policies(aarch64: &TargetTriple) -> OlangResult<()> {
             && FramePointerMode::default_for_target(&win_x64) == FramePointerMode::None
             && FramePointerMode::default_for_target(&win_arm64) == FramePointerMode::AllFrames
             && FramePointerMode::default_for_target(&riscv) == FramePointerMode::OmitIfLeaf
-            && FramePointerMode::default_for_target(&wasm) == FramePointerMode::OmitIfLeaf
+            && FramePointerMode::default_for_target(&other) == FramePointerMode::OmitIfLeaf
+            && FramePointerMode::default_for_target(&wasm32) == FramePointerMode::None
+            && FramePointerMode::default_for_target(&wasm64) == FramePointerMode::None
             && FramePointerMode::AllFrames.clamp_for_target(&win_x64) == FramePointerMode::None
+            && FramePointerMode::AllFrames.clamp_for_target(&wasm32) == FramePointerMode::None
+            && FramePointerMode::AllFrames.clamp_for_target(&wasm64) == FramePointerMode::None
+            && FramePointerMode::AllFrames.clamp_for_target(&x86_64) == FramePointerMode::AllFrames
             && FramePointerMode::AllFrames.clamp_for_target(&win_arm64)
                 == FramePointerMode::AllFrames
             && FramePointerMode::AllFrames.clamp_for_target(aarch64) == FramePointerMode::AllFrames
@@ -356,6 +363,11 @@ fn verify_frame_pointer_policies(aarch64: &TargetTriple) -> OlangResult<()> {
                 &win_x64,
                 OptimizationLevel::O0,
                 DebugInfoMode::Disabled,
+            ) == FramePointerMode::None
+            && FramePointerMode::select_for_build(
+                &wasm32,
+                OptimizationLevel::O3,
+                DebugInfoMode::DwarfLineTables,
             ) == FramePointerMode::None
             && FramePointerMode::select_for_build(
                 &win_x64,
@@ -2676,6 +2688,7 @@ fn phase_m4_codeview_paths_and_cpu_policies_covered() -> OlangResult<()> {
     let win_arm = TargetTriple::new("aarch64-pc-windows-msvc")?;
     let darwin = TargetTriple::new("aarch64-apple-darwin")?;
     let riscv = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
+    let other = TargetTriple::new("sparc64-unknown-linux-gnu")?;
     let wasm = TargetTriple::new("wasm32-unknown-unknown")?;
 
     check(
@@ -2704,7 +2717,19 @@ fn phase_m4_codeview_paths_and_cpu_policies_covered() -> OlangResult<()> {
             && resolve_cpu_and_features_strings(&riscv, &TargetCpuPolicy::GenericBaseline)
                 .0
                 .is_empty()
-            && resolve_cpu_and_features_strings(&wasm, &TargetCpuPolicy::GenericBaseline)
+            && resolve_cpu_and_features_strings(&other, &TargetCpuPolicy::GenericBaseline)
+                .0
+                .is_empty()
+            && resolve_cpu_and_features_strings(&wasm, &TargetCpuPolicy::GenericBaseline).0
+                == "generic"
+            && resolve_cpu_and_features_strings(&win_x64, &TargetCpuPolicy::WasmSimd128TailCall).0
+                == "x86-64"
+            && resolve_cpu_and_features_strings(&win_arm, &TargetCpuPolicy::WasmRelaxedSimd).0
+                == "generic"
+            && resolve_cpu_and_features_strings(&riscv, &TargetCpuPolicy::HostNative)
+                .0
+                .is_empty()
+            && !resolve_cpu_and_features_strings(&win_x64, &TargetCpuPolicy::HostNative)
                 .0
                 .is_empty()
             && resolve_cpu_and_features_strings(&win_x64, &TargetCpuPolicy::X86_64V3Avx2Fma)
@@ -2717,7 +2742,7 @@ fn phase_m4_codeview_paths_and_cpu_policies_covered() -> OlangResult<()> {
                 .0
                 .is_empty()
             && resolve_cpu_and_features_strings(&win_x64, &explicit).0 == "znver4",
-        "resolve_cpu_and_features_strings covers all 5 policies and arch families",
+        "resolve_cpu_and_features_strings covers all policies and arch families",
     )
 }
 
@@ -3259,6 +3284,465 @@ fn coff_lto_statepoint_rematerialization_strips_tmp_use_prototype() -> OlangResu
                 "COFF LTO bitcode IRSymtab STRTAB omits __tmp_use undefined symbol",
             )?;
         }
+    }
+    Ok(())
+}
+
+/// Canonical 8-byte `WebAssembly` binary magic and version header (`\0asm\x01\0\0\0`).
+const WASM_OBJECT_MAGIC: [u8; 8] = [0x00, b'a', b's', b'm', 0x01, 0x00, 0x00, 0x00];
+
+/// Builds a rich `WebAssembly` MLIR `llvm`-dialect module with `tailcc` `musttail`, `f64x2` SIMD, and ODR globals.
+///
+/// # Returns
+/// [`VerifiedMlirText`] exercising mutual `return_call`, `f64x2` FMA, and ODR vs external COMDATs.
+fn sample_wasm_tailcall_simd_comdat_mlir() -> VerifiedMlirText {
+    VerifiedMlirText::new(String::from(
+        r#"module {
+  llvm.mlir.global external @wasm_ext_gv(7 : i64) {addr_space = 0 : i32} : i64
+  llvm.mlir.global weak_odr @olang_global_Wasm_slot(1 : i64) {addr_space = 0 : i32} : i64
+  llvm.mlir.global internal constant @wasm_local_ro(9 : i64) {addr_space = 0 : i32} : i64
+  llvm.func weak_odr @olang_prim_Wasm_id(%x: i64) -> i64 attributes {passthrough = ["noinline"]} {
+    %gp = llvm.mlir.addressof @olang_global_Wasm_slot : !llvm.ptr
+    %gv = llvm.load %gp : !llvm.ptr -> i64
+    %sum = llvm.add %x, %gv : i64
+    llvm.return %sum : i64
+  }
+  llvm.func tailcc @Wasm__pong(%ds: !llvm.ptr, %n: i64, %acc: i64) -> i64 attributes {passthrough = ["noinline"]} {
+    %c0 = llvm.mlir.constant(0 : i64) : i64
+    %c1 = llvm.mlir.constant(1 : i64) : i64
+    %done = llvm.icmp "sle" %n, %c0 : i64
+    llvm.cond_br %done, ^exit, ^rec
+  ^rec:
+    %n1 = llvm.sub %n, %c1 : i64
+    %acc1 = llvm.add %acc, %n : i64
+    %r = llvm.call tailcc musttail @Wasm__ping(%ds, %n1, %acc1) : (!llvm.ptr, i64, i64) -> i64
+    llvm.return %r : i64
+  ^exit:
+    llvm.return %acc : i64
+  }
+  llvm.func tailcc @Wasm__ping(%ds: !llvm.ptr, %n: i64, %acc: i64) -> i64 attributes {passthrough = ["noinline"]} {
+    %r = llvm.call tailcc musttail @Wasm__pong(%ds, %n, %acc) : (!llvm.ptr, i64, i64) -> i64
+    llvm.return %r : i64
+  }
+  llvm.func @Wasm__simd_madd(%a: vector<2xf64>, %b: vector<2xf64>, %c: vector<2xf64>) -> vector<2xf64> {
+    %m = llvm.fmul %a, %b {fastmathFlags = #llvm.fastmath<contract>} : vector<2xf64>
+    %r = llvm.fadd %m, %c {fastmathFlags = #llvm.fastmath<contract>} : vector<2xf64>
+    llvm.return %r : vector<2xf64>
+  }
+}"#,
+    ))
+}
+
+/// Verifies Phase W5 Wasm startup types, extensions, and pass pipelines.
+///
+/// # Errors
+/// Returns [`OlangError`] on assertion failure.
+#[test]
+fn phase_w5_wasm_port_types_and_pipelines_covered() -> OlangResult<()> {
+    use olang_codegen::{
+        ObjectContainerFormat, PointerBitWidth, StartupBinaryFormat, WasmExecModel,
+        WasmFeatureFlag, WasmFeatureSet, WasmStartupCrtMode, WasmStartupEffectsMode,
+    };
+
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let linux = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let win_x64 = TargetTriple::new("x86_64-pc-windows-msvc")?;
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let wasip2 = TargetTriple::new("wasm32-wasip2")?;
+    let wasm64_unk = TargetTriple::new("wasm64-unknown-unknown")?;
+    let src = sample_source_unit()?;
+
+    let mut fmt_set = HashSet::new();
+    let _ = fmt_set.insert(clone_val(&StartupBinaryFormat::for_target(&darwin, None)));
+    let _ = fmt_set.insert(StartupBinaryFormat::for_target(&linux, None));
+    let _ = fmt_set.insert(StartupBinaryFormat::for_target(&win_x64, None));
+    let _ = fmt_set.insert(StartupBinaryFormat::for_target(&wasip1, None));
+    let _ = fmt_set.insert(StartupBinaryFormat::for_target(&wasm64_unk, None));
+    let mut crt_set = HashSet::new();
+    let _ = crt_set.insert(clone_val(&WasmStartupCrtMode::default()));
+    let _ = crt_set.insert(WasmStartupCrtMode::ExternalCrtMain);
+    let mut eff_set = HashSet::new();
+    let _ = eff_set.insert(clone_val(&WasmStartupEffectsMode::default()));
+    let _ = eff_set.insert(WasmStartupEffectsMode::DirectFiberDriver);
+    let custom_spec = StartupEntrySpec::new(wasip2, LtoMode::Disabled, None, Vec::new())
+        .with_wasm_exec_model(WasmExecModel::Reactor)
+        .with_wasm_crt_mode(WasmStartupCrtMode::ExternalCrtMain)
+        .with_wasm_effects_mode(WasmStartupEffectsMode::DirectFiberDriver);
+    check(
+        fmt_set.len() == 5
+            && crt_set.len() == 2
+            && eff_set.len() == 2
+            && WasmStartupCrtMode::default() == WasmStartupCrtMode::StandaloneWasiStart
+            && WasmStartupEffectsMode::default() == WasmStartupEffectsMode::ElidedNoop
+            && custom_spec.binary_format()
+                == StartupBinaryFormat::Wasm {
+                    exec_model: WasmExecModel::Reactor,
+                    pointer_width: PointerBitWidth::Bits32,
+                }
+            && StartupBinaryFormat::for_target(&wasm64_unk, None)
+                == StartupBinaryFormat::Wasm {
+                    exec_model: WasmExecModel::Reactor,
+                    pointer_width: PointerBitWidth::Bits64,
+                }
+            && CodegenArtifactKind::LlvmIrText
+                .file_extension_for_format(ObjectContainerFormat::Wasm)
+                == "ll"
+            && CodegenArtifactKind::TargetAssembly
+                .file_extension_for_format(ObjectContainerFormat::Wasm)
+                == "s"
+            && CodegenArtifactKind::NativeObject
+                .file_extension_for_format(ObjectContainerFormat::Wasm)
+                == "o"
+            && DebugInfoMode::default_for_g_flag(&wasip1) == DebugInfoMode::DwarfLineTables
+            && !format!("{fmt_set:?}{crt_set:?}{eff_set:?}{custom_spec:?}").is_empty(),
+        "StartupBinaryFormat, WasmStartupCrtMode, Wasm extensions, and DebugInfoMode covered",
+    )?;
+
+    let wasm_req = CodegenRequest::new(
+        wasip1,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    )
+    .with_debug_info(DebugInfoMode::DwarfLineTables)
+    .with_wasm_features(WasmFeatureSet::max_performance_relaxed_simd());
+    let wasm_sp_override = wasm_req
+        .clone()
+        .with_gc_mode(GcRootLoweringMode::StatepointStackmaps);
+    let native_wasm_gc = CodegenRequest::new(
+        darwin,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::LlvmIrText,
+        src,
+    )
+    .with_gc_mode(GcRootLoweringMode::WasmLinearShadowStack);
+    check(
+        wasm_req.gc_mode == GcRootLoweringMode::WasmLinearShadowStack
+            && wasm_req.frame_pointer == FramePointerMode::None
+            && wasm_req.llvm_pass_pipeline() == "default<O2>"
+            && wasm_sp_override.llvm_pass_pipeline() == "default<O2>"
+            && native_wasm_gc.llvm_pass_pipeline() == "default<O2>"
+            && wasm_req
+                .wasm_features_override
+                .as_ref()
+                .is_some_and(|f| f.contains(WasmFeatureFlag::RelaxedSimd)),
+        "Wasm CodegenRequest defaults, frame-pointer clamp, and pass pipelines covered",
+    )
+}
+
+/// Verifies Wasm CPU and proposal feature strings across all 5 Wasm triples.
+///
+/// # Errors
+/// Returns [`OlangError`] on assertion failure.
+#[test]
+fn phase_w5_wasm_cpu_and_feature_policies_covered() -> OlangResult<()> {
+    use olang_codegen::{TargetCpuPolicy, resolve_cpu_and_features_strings};
+
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let wasip1_threads = TargetTriple::new("wasm32-wasip1-threads")?;
+    let wasip2 = TargetTriple::new("wasm32-wasip2")?;
+    let wasm32_unk = TargetTriple::new("wasm32-unknown-unknown")?;
+    let wasm64_unk = TargetTriple::new("wasm64-unknown-unknown")?;
+    let lime1 = TargetCpuPolicy::ExplicitCpu(NonEmptyText::new("lime1")?);
+    check(
+        resolve_cpu_and_features_strings(&wasip1, &TargetCpuPolicy::GenericBaseline).0 == "generic"
+            && resolve_cpu_and_features_strings(&wasip2, &TargetCpuPolicy::WasmSimd128TailCall).0
+                == "generic"
+            && resolve_cpu_and_features_strings(&wasm32_unk, &TargetCpuPolicy::WasmRelaxedSimd).0
+                == "bleeding-edge"
+            && resolve_cpu_and_features_strings(&wasip1, &TargetCpuPolicy::HostNative)
+                .1
+                .contains("+relaxed-simd")
+            && resolve_cpu_and_features_strings(&wasip1, &lime1).0 == "lime1"
+            && resolve_cpu_and_features_strings(&wasip1, &TargetCpuPolicy::X86_64V3Avx2Fma).0
+                == "generic"
+            && resolve_cpu_and_features_strings(&wasip1, &TargetCpuPolicy::Arm64NeonLse).0
+                == "generic"
+            && resolve_cpu_and_features_strings(&wasip1_threads, &TargetCpuPolicy::GenericBaseline)
+                .1
+                .contains("+atomics")
+            && resolve_cpu_and_features_strings(&wasm64_unk, &TargetCpuPolicy::GenericBaseline)
+                .1
+                .contains("+memory64"),
+        "resolve_cpu_and_features_strings covers all Wasm triples and CPU policies",
+    )
+}
+
+/// Verifies real LLVM 23 Wasm tail calls, SIMD128, static reloc, and ODR COMDATs.
+///
+/// # Errors
+/// Returns [`OlangError`] on codegen or assertion failure.
+#[test]
+fn phase_w5_wasm_tail_calls_simd128_and_static_reloc_covered() -> OlangResult<()> {
+    use olang_codegen::{TargetCpuPolicy, WasmFeatureSet};
+
+    let backend = Llvm23TargetBackend::new();
+    let src = sample_source_unit()?;
+    let wasm_mlir = sample_wasm_tailcall_simd_comdat_mlir();
+
+    for raw_triple in [
+        "wasm32-wasip1",
+        "wasm32-wasip1-threads",
+        "wasm32-wasip2",
+        "wasm32-unknown-unknown",
+        "wasm64-unknown-unknown",
+    ] {
+        let triple = TargetTriple::new(raw_triple)?;
+        let ir_out = compile_llvm_dialect_module(
+            &backend,
+            &wasm_mlir,
+            &CodegenRequest::new(
+                triple.clone(),
+                OptimizationLevel::O2,
+                CodegenArtifactKind::LlvmIrText,
+                src.clone(),
+            ),
+        )?;
+        let ir_str = String::from_utf8_lossy(ir_out.as_bytes());
+        check(
+            ir_str.contains("$olang_prim_Wasm_id = comdat any")
+                && ir_str.contains("$olang_global_Wasm_slot = comdat any")
+                && !ir_str.contains("nodeduplicate")
+                && ir_str.contains(r#""frame-pointer"="none""#),
+            "Wasm LLVM IR attaches comdat any only to ODR symbols and omits nodeduplicate",
+        )?;
+
+        let asm_out = compile_llvm_dialect_module(
+            &backend,
+            &wasm_mlir,
+            &CodegenRequest::new(
+                triple.clone(),
+                OptimizationLevel::O3,
+                CodegenArtifactKind::TargetAssembly,
+                src.clone(),
+            )
+            .with_cpu_policy(TargetCpuPolicy::WasmRelaxedSimd),
+        )?;
+        let asm_str = String::from_utf8_lossy(asm_out.as_bytes());
+        check(
+            asm_str.contains("return_call")
+                && asm_str.contains("f64x2")
+                && asm_str.contains("f64x2.relaxed_madd")
+                && !asm_str.contains("GOT.mem")
+                && !asm_str.contains("GOT.func")
+                && !asm_str.contains("__memory_base"),
+            "Wasm -O3 TargetAssembly emits return_call + f64x2.relaxed_madd with zero PIC GOT imports",
+        )?;
+
+        let obj_out = compile_llvm_dialect_module(
+            &backend,
+            &wasm_mlir,
+            &CodegenRequest::new(
+                triple,
+                OptimizationLevel::O3,
+                CodegenArtifactKind::NativeObject,
+                src.clone(),
+            ),
+        )?;
+        check(
+            obj_out.as_bytes().get(..8) == Some(&WASM_OBJECT_MAGIC),
+            "Wasm NativeObject begins with 8-byte \\0asm\\x01\\0\\0\\0 header",
+        )?;
+    }
+
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let mvp_obj = compile_llvm_dialect_module(
+        &backend,
+        &sample_llvm_dialect_mlir(),
+        &CodegenRequest::new(
+            wasip1,
+            OptimizationLevel::O2,
+            CodegenArtifactKind::NativeObject,
+            src,
+        )
+        .with_gc_mode(GcRootLoweringMode::StatepointStackmaps)
+        .with_wasm_features(WasmFeatureSet::empty_mvp()),
+    )?;
+    check(
+        mvp_obj.as_bytes().get(..8) == Some(&WASM_OBJECT_MAGIC),
+        "Wasm MVP feature override and StatepointStackmaps suppression emit valid Wasm object",
+    )
+}
+
+/// Verifies DWARF v4 debug sections and `ThinLTO`/`FullLTO` bitcode on Wasm.
+///
+/// # Errors
+/// Returns [`OlangError`] on codegen or assertion failure.
+#[test]
+fn phase_w5_wasm_dwarf_line_tables_and_lto_bitcode_covered() -> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let src = sample_source_unit()?;
+    let mlir = sample_wasm_tailcall_simd_comdat_mlir();
+
+    for raw_triple in [
+        "wasm32-wasip1",
+        "wasm32-wasip1-threads",
+        "wasm64-unknown-unknown",
+    ] {
+        let triple = TargetTriple::new(raw_triple)?;
+        let dbg_asm = compile_llvm_dialect_module(
+            &backend,
+            &mlir,
+            &CodegenRequest::new(
+                triple.clone(),
+                OptimizationLevel::O2,
+                CodegenArtifactKind::TargetAssembly,
+                src.clone(),
+            )
+            .with_debug_info(DebugInfoMode::DwarfLineTables),
+        )?;
+        let dbg_obj = compile_llvm_dialect_module(
+            &backend,
+            &mlir,
+            &CodegenRequest::new(
+                triple.clone(),
+                OptimizationLevel::O2,
+                CodegenArtifactKind::NativeObject,
+                src.clone(),
+            )
+            .with_debug_info(DebugInfoMode::DwarfLineTables),
+        )?;
+        let asm_s = String::from_utf8_lossy(dbg_asm.as_bytes());
+        let obj_s = String::from_utf8_lossy(dbg_obj.as_bytes());
+        check(
+            asm_s.contains(".debug_info")
+                && asm_s.contains(".debug_line")
+                && asm_s.contains(".debug_abbrev")
+                && asm_s.contains(".debug_str")
+                && dbg_obj.as_bytes().get(..8) == Some(&WASM_OBJECT_MAGIC)
+                && obj_s.contains(".debug_info")
+                && obj_s.contains(".debug_line"),
+            "Wasm -g emits DWARF v4 .debug_info, .debug_line, .debug_abbrev, and .debug_str sections",
+        )?;
+
+        for lto_mode in [LtoMode::ThinLto, LtoMode::FullLto] {
+            let bc_out = compile_llvm_dialect_module(
+                &backend,
+                &mlir,
+                &CodegenRequest::new(
+                    triple.clone(),
+                    OptimizationLevel::O3,
+                    CodegenArtifactKind::NativeObject,
+                    src.clone(),
+                )
+                .with_lto_mode(lto_mode),
+            )?;
+            check(
+                bc_out.as_bytes().get(..4) == Some(&[b'B', b'C', 0xC0, 0xDE]),
+                "Wasm ThinLto and FullLto emit LLVM BC\\xC0\\xDE bitcode",
+            )?;
+        }
+    }
+
+    let cv_on_wasm = compile_llvm_dialect_module(
+        &backend,
+        &sample_llvm_dialect_mlir(),
+        &CodegenRequest::new(
+            TargetTriple::new("wasm32-wasip1")?,
+            OptimizationLevel::O1,
+            CodegenArtifactKind::TargetAssembly,
+            src,
+        )
+        .with_debug_info(DebugInfoMode::CodeViewPdb),
+    )?;
+    check(
+        String::from_utf8_lossy(cv_on_wasm.as_bytes()).contains(".debug_line"),
+        "CodeViewPdb on ObjectContainerFormat::Wasm falls back cleanly to DWARF v4 custom sections",
+    )
+}
+
+/// Verifies `StartupBinaryFormat::Wasm` `Command` and `Reactor` startup synthesis.
+///
+/// # Errors
+/// Returns [`OlangError`] on startup synthesis or assertion failure.
+#[test]
+fn phase_w5_wasm_startup_command_and_reactor_synthesis_covered() -> OlangResult<()> {
+    use olang_codegen::{WasmExecModel, WasmStartupCrtMode, WasmStartupEffectsMode};
+
+    let backend = Llvm23TargetBackend::new();
+    let unknown = TargetTriple::new("unknownarch99-unknown-elf")?;
+    check(
+        backend
+            .emit_startup_entry_llvm_ir(&StartupEntrySpec::new(
+                unknown,
+                LtoMode::Disabled,
+                None,
+                Vec::new(),
+            ))
+            .is_err(),
+        "emit_startup_entry_llvm_ir propagates unknown-target error",
+    )?;
+
+    for cmd_triple_raw in ["wasm32-wasip1", "wasm32-wasip1-threads", "wasm32-wasip2"] {
+        let cmd_triple = TargetTriple::new(cmd_triple_raw)?;
+        let cmd_spec = StartupEntrySpec::new(
+            cmd_triple.clone(),
+            LtoMode::Disabled,
+            Some(String::from("__llvm_stackmaps")),
+            vec![String::from("Stdlib__init"), String::from("Main__init")],
+        );
+        let cmd_ir = backend.emit_startup_entry_llvm_ir(&cmd_spec)?;
+        let cmd_obj = backend.emit_startup_entry_object(&cmd_spec)?;
+        let cmd_obj_s = String::from_utf8_lossy(cmd_obj.as_bytes());
+        check(
+            cmd_ir.contains("@olang_rt_enable_exact_shadow_stack_gc()")
+                && cmd_ir.contains("@olang_rt_wasi_populate_argv()")
+                && cmd_ir.contains(r#""wasm-export-name"="_start""#)
+                && cmd_ir.contains(r#""wasm-import-module"="wasi_snapshot_preview1""#)
+                && cmd_ir.contains(r#""wasm-import-name"="proc_exit""#)
+                && cmd_ir.contains("@__wasi_proc_exit")
+                && cmd_ir.contains("define i32 @main(")
+                && !cmd_ir.contains("__llvm_stackmaps")
+                && !cmd_ir.contains("__olang_stackmaps_start")
+                && cmd_obj.as_bytes().get(..8) == Some(&WASM_OBJECT_MAGIC)
+                && cmd_obj_s.contains("_start")
+                && cmd_obj_s.contains("__wasi_proc_exit"),
+            "Wasm Command StandaloneWasiStart emits _start, __wasi_proc_exit, main, and zero stackmaps",
+        )?;
+
+        let ext_crt_spec = StartupEntrySpec::new(cmd_triple, LtoMode::Disabled, None, Vec::new())
+            .with_wasm_crt_mode(WasmStartupCrtMode::ExternalCrtMain)
+            .with_wasm_effects_mode(WasmStartupEffectsMode::DirectFiberDriver);
+        let ext_ir = backend.emit_startup_entry_llvm_ir(&ext_crt_spec)?;
+        let ext_obj = backend.emit_startup_entry_object(&ext_crt_spec)?;
+        check(
+            ext_ir.contains("define i32 @main(")
+                && ext_ir.contains("define i32 @__main_argc_argv(")
+                && ext_ir.contains("@olang_rt_wasm_drive_child_fiber(")
+                && !ext_ir.contains("@_start")
+                && !ext_ir.contains("@__wasi_proc_exit")
+                && ext_obj.as_bytes().get(..8) == Some(&WASM_OBJECT_MAGIC),
+            "Wasm Command ExternalCrtMain emits main/__main_argc_argv and omits standalone _start",
+        )?;
+    }
+
+    for reactor_triple_raw in ["wasm32-unknown-unknown", "wasm64-unknown-unknown"] {
+        let reactor_triple = TargetTriple::new(reactor_triple_raw)?;
+        let reactor_spec = StartupEntrySpec::new(
+            reactor_triple.clone(),
+            LtoMode::Disabled,
+            None,
+            vec![String::from("App__init")],
+        );
+        let reactor_ir = backend.emit_startup_entry_llvm_ir(&reactor_spec)?;
+        let reactor_obj = backend.emit_startup_entry_object(&reactor_spec)?;
+        let reactor_obj_s = String::from_utf8_lossy(reactor_obj.as_bytes());
+        let reactor_lto = backend.emit_startup_entry_object(
+            &StartupEntrySpec::new(reactor_triple, LtoMode::ThinLto, None, Vec::new())
+                .with_wasm_exec_model(WasmExecModel::Reactor),
+        )?;
+        check(
+            reactor_ir.contains("@__olang_wasm_initialized = internal")
+                && reactor_ir.contains("@olang_rt_enable_exact_shadow_stack_gc()")
+                && reactor_ir.contains(r#""wasm-export-name"="_initialize""#)
+                && !reactor_ir.contains("@_start")
+                && !reactor_ir.contains("define i32 @main(")
+                && reactor_obj.as_bytes().get(..8) == Some(&WASM_OBJECT_MAGIC)
+                && reactor_obj_s.contains("_initialize")
+                && reactor_obj_s.contains("__olang_wasm_initialized")
+                && reactor_lto.as_bytes().get(..4) == Some(&[b'B', b'C', 0xC0, 0xDE]),
+            "Wasm Reactor startup emits idempotent _initialize, __olang_wasm_initialized, and ThinLTO bitcode",
+        )?;
     }
     Ok(())
 }

@@ -765,6 +765,7 @@ fn all_lit_hloml_and_oml_fixtures_lower_cleanly() -> OlangResult<()> {
                 &src,
                 &engine,
             )?;
+            let _ = run_opt_pipeline(OptPassPipeline::ConvertOmlToLlvmWasm, fname, &src, &engine)?;
         }
     }
     Ok(())

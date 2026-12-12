@@ -177,6 +177,16 @@ pub fn run_opt_pipeline(
                 engine,
             )
         }
+        OptPassPipeline::ConvertOmlToLlvmWasm => {
+            let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
+            let unit_stem = unit_label.strip_suffix(".mlir").unwrap_or(unit_label);
+            convert_oml_to_llvm_verified_with_mode(
+                unit_stem,
+                &spec,
+                GcRootLoweringMode::WasmLinearShadowStack,
+                engine,
+            )
+        }
         OptPassPipeline::FullO2Pipeline => {
             let spec = parse_verified_mlir_to_spec(unit_label, &initial_verified)?;
             let hloml_opt = optimize_hloml(&spec);
@@ -235,18 +245,41 @@ pub fn lower_hloml_spec_to_llvm_dialect(
     hloml_spec: &MlirModuleSpec,
     backend: &mut dyn MlirBackendPort,
 ) -> OlangResult<VerifiedMlirText> {
+    lower_hloml_spec_to_llvm_dialect_with_mode(
+        unit_name,
+        hloml_spec,
+        GcRootLoweringMode::StatepointStackmaps,
+        backend,
+    )
+}
+
+/// Optimizes and lowers a `hloml` [`MlirModuleSpec`] to verified MLIR `llvm` dialect [`VerifiedMlirText`]
+/// under an explicit [`GcRootLoweringMode`] (`StatepointStackmaps`, `ShadowStackFallback`, or `WasmLinearShadowStack`).
+///
+/// # Arguments
+/// * `unit_name` - Compilation unit label.
+/// * `hloml_spec` - High-level `hloml` [`MlirModuleSpec`].
+/// * `gc_mode` - Selected [`GcRootLoweringMode`].
+/// * `backend` - [`MlirBackendPort`] implementation.
+///
+/// # Returns
+/// Verified MLIR `llvm` dialect [`VerifiedMlirText`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on IRDL registration, lowering, or verification failure.
+pub fn lower_hloml_spec_to_llvm_dialect_with_mode(
+    unit_name: &str,
+    hloml_spec: &MlirModuleSpec,
+    gc_mode: GcRootLoweringMode,
+    backend: &mut dyn MlirBackendPort,
+) -> OlangResult<VerifiedMlirText> {
     let engine = MlirEngine::new(backend).register_olang_dialects()?;
     let hloml_opt = optimize_hloml(hloml_spec);
     let oml_raw = convert_hloml_to_oml(&hloml_opt)?;
     let oml_opt = optimize_oml(&oml_raw);
     let _verified_oml = engine.build_and_verify_module(unit_name, &oml_opt)?;
     let clean_unit = sanitize_frametable_unit(unit_name);
-    convert_oml_to_llvm_verified_with_mode(
-        &clean_unit,
-        &oml_opt,
-        GcRootLoweringMode::StatepointStackmaps,
-        &engine,
-    )
+    convert_oml_to_llvm_verified_with_mode(&clean_unit, &oml_opt, gc_mode, &engine)
 }
 
 /// Optimizes and lowers a `hloml` [`MlirModuleSpec`] directly to an in-memory verified
@@ -267,14 +300,37 @@ pub fn lower_hloml_spec_to_llvm_in_memory<'c>(
     hloml_spec: &MlirModuleSpec,
     session: &'c PersistentMlirSession,
 ) -> OlangResult<melior::ir::Module<'c>> {
+    lower_hloml_spec_to_llvm_in_memory_with_mode(
+        unit_name,
+        hloml_spec,
+        GcRootLoweringMode::StatepointStackmaps,
+        session,
+    )
+}
+
+/// Optimizes and lowers a `hloml` [`MlirModuleSpec`] directly to an in-memory verified
+/// `melior::ir::Module<'c>` inside `session` under an explicit [`GcRootLoweringMode`].
+///
+/// # Arguments
+/// * `unit_name` - Compilation unit label.
+/// * `hloml_spec` - High-level `hloml` [`MlirModuleSpec`].
+/// * `gc_mode` - Selected [`GcRootLoweringMode`].
+/// * `session` - Persistent [`PersistentMlirSession`] context.
+///
+/// # Returns
+/// Verified in-memory [`melior::ir::Module`] in the MLIR `llvm` dialect.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on lowering or MLIR verification failure.
+pub fn lower_hloml_spec_to_llvm_in_memory_with_mode<'c>(
+    unit_name: &str,
+    hloml_spec: &MlirModuleSpec,
+    gc_mode: GcRootLoweringMode,
+    session: &'c PersistentMlirSession,
+) -> OlangResult<melior::ir::Module<'c>> {
     let hloml_opt = optimize_hloml(hloml_spec);
     let oml_raw = convert_hloml_to_oml(&hloml_opt)?;
     let oml_opt = optimize_oml(&oml_raw);
     let clean_unit = sanitize_frametable_unit(unit_name);
-    convert_oml_to_llvm_in_memory(
-        &clean_unit,
-        &oml_opt,
-        GcRootLoweringMode::StatepointStackmaps,
-        session,
-    )
+    convert_oml_to_llvm_in_memory(&clean_unit, &oml_opt, gc_mode, session)
 }

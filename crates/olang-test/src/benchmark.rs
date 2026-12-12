@@ -16,11 +16,61 @@ use serde_json::Value;
 
 use crate::ToolDiscoveryEnv;
 
-/// Opening HTML comment marker delimiting the auto-generated table inside `BENCHMARKS.md`.
+/// Opening HTML comment marker delimiting the auto-generated native table inside `BENCHMARKS.md`.
 pub const BENCHMARK_TABLE_START: &str = "<!-- BENCHMARK_TABLE_START -->";
 
-/// Closing HTML comment marker delimiting the auto-generated table inside `BENCHMARKS.md`.
+/// Closing HTML comment marker delimiting the auto-generated native table inside `BENCHMARKS.md`.
 pub const BENCHMARK_TABLE_END: &str = "<!-- BENCHMARK_TABLE_END -->";
+
+/// Opening HTML comment marker delimiting the auto-generated `WebAssembly` table inside `BENCHMARKS.md`.
+pub const WASM_BENCHMARK_TABLE_START: &str = "<!-- WASM_BENCHMARK_TABLE_START -->";
+
+/// Closing HTML comment marker delimiting the auto-generated `WebAssembly` table inside `BENCHMARKS.md`.
+pub const WASM_BENCHMARK_TABLE_END: &str = "<!-- WASM_BENCHMARK_TABLE_END -->";
+
+/// Execution target mode for `olang-test benchmark` (`HostNative` by default, or `WasmWasi` via `--wasm`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BenchmarkSuiteMode {
+    /// Benchmark host-native executables against `ocamlopt.opt -O2` (`BENCHMARK_TABLE_*`).
+    #[default]
+    HostNative,
+    /// Benchmark `wasm32-wasip1*` `.wasm` modules under `Wasmtime` against `ocamlopt.opt -O2` (`WASM_BENCHMARK_TABLE_*`).
+    WasmWasi,
+}
+
+impl BenchmarkSuiteMode {
+    /// Returns the `(start_marker, end_marker)` HTML comment delimiter pair in `BENCHMARKS.md`.
+    ///
+    /// # Returns
+    /// `(BENCHMARK_TABLE_START, BENCHMARK_TABLE_END)` for [`Self::HostNative`], or
+    /// `(WASM_BENCHMARK_TABLE_START, WASM_BENCHMARK_TABLE_END)` for [`Self::WasmWasi`].
+    #[must_use]
+    pub const fn table_markers(self) -> (&'static str, &'static str) {
+        match self {
+            Self::HostNative => (BENCHMARK_TABLE_START, BENCHMARK_TABLE_END),
+            Self::WasmWasi => (WASM_BENCHMARK_TABLE_START, WASM_BENCHMARK_TABLE_END),
+        }
+    }
+}
+
+/// Selects the WASI target triple (`wasm32-wasip1-threads` vs `wasm32-wasip1`) for a benchmark stem.
+///
+/// Stems containing `"multicore"` or `"domains"` (such as `bench_08_multicore_domains_atomics`)
+/// target `"wasm32-wasip1-threads"`; all other stems target `"wasm32-wasip1"`.
+///
+/// # Arguments
+/// * `stem` - Benchmark `.ml` filename stem.
+///
+/// # Returns
+/// Static `WebAssembly` target triple string.
+#[must_use]
+pub fn wasm_benchmark_triple_for_stem(stem: &str) -> &'static str {
+    if stem.contains("multicore") || stem.contains("domains") {
+        "wasm32-wasip1-threads"
+    } else {
+        "wasm32-wasip1"
+    }
+}
 
 /// Strongly typed CLI configuration for `olang-test benchmark`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -37,12 +87,16 @@ pub struct BenchmarkCliArgs {
     pub measured_runs: u32,
     /// Optional substring filter restricting which `.ml` stems are benchmarked.
     pub suite_filter: Option<String>,
-    /// Optional explicit path override for the `olang` native compiler binary.
+    /// Execution target mode (`HostNative` or `WasmWasi` via `--wasm`).
+    pub mode: BenchmarkSuiteMode,
+    /// Optional explicit path override for the `olang` compiler driver binary.
     pub olang_bin: Option<PathBuf>,
     /// Optional explicit path override for the official `ocamlopt.opt` 5.x binary.
     pub ocamlopt_bin: Option<PathBuf>,
     /// Optional explicit path override for the `hyperfine` binary.
     pub hyperfine_bin: Option<PathBuf>,
+    /// Optional explicit path override for the `wasmtime` binary (`--wasmtime-bin`).
+    pub wasmtime_bin: Option<PathBuf>,
 }
 
 /// Statistical wall-clock timing and peak resident memory summary parsed from `hyperfine` JSON.
@@ -80,14 +134,27 @@ pub struct BenchmarkWorkloadRow {
     pub olang_o3: CompilerModeMetrics,
 }
 
+/// Mode-specific resolved runtime tool path for a benchmark suite execution.
+enum ResolvedBenchMode {
+    /// Host-native executable benchmarking (`ocamlopt.opt` vs native `olang`).
+    HostNative,
+    /// `WebAssembly` benchmarking via a verified `wasmtime` CLI path.
+    WasmWasi {
+        /// Verified `wasmtime` executable path.
+        wasmtime: PathBuf,
+    },
+}
+
 /// Resolved external executable paths used during a benchmark run.
 struct BenchToolPaths {
     /// Verified `ocamlopt.opt` 5.x compiler path.
     ocamlopt: PathBuf,
-    /// Verified `olang` native compiler path.
+    /// Verified `olang` compiler driver path.
     olang: PathBuf,
     /// Verified `hyperfine` timing harness path.
     hyperfine: PathBuf,
+    /// Active target execution mode and optional `wasmtime` binary path.
+    mode: ResolvedBenchMode,
 }
 
 /// Parses a non-negative JSON decimal or scientific-notation token into a scaled `u64` (`raw * 10^frac_digits`).
@@ -453,21 +520,49 @@ fn append_workload_row(out: &mut String, row: &BenchmarkWorkloadRow) {
     );
 }
 
-/// Renders a GitHub-flavored Markdown comparison table across all measured [`BenchmarkWorkloadRow`]s.
+/// Renders a `Markdown` comparison table for `HostNative` [`BenchmarkWorkloadRow`]s.
 ///
 /// # Arguments
 /// * `rows` - Ordered slice of completed workload measurements.
 /// * `ocamlopt_version` - Verified official OCaml compiler version string (e.g. `"5.5.2"`).
 ///
 /// # Returns
-/// Complete Markdown table text (without outer HTML comment markers).
+/// Complete `Markdown` table text (without outer HTML comment markers).
 #[must_use]
 pub fn render_benchmark_table(rows: &[BenchmarkWorkloadRow], ocamlopt_version: &str) -> String {
+    render_benchmark_table_for_mode(rows, ocamlopt_version, BenchmarkSuiteMode::HostNative)
+}
+
+/// Renders a `Markdown` comparison table for `rows` under `mode` (`HostNative` or `WasmWasi`).
+///
+/// # Arguments
+/// * `rows` - Ordered slice of completed workload measurements.
+/// * `ocamlopt_version` - Verified official OCaml compiler version string (e.g. `"5.5.2"`).
+/// * `mode` - Active [`BenchmarkSuiteMode`] selecting native vs `Wasmtime` column headers.
+///
+/// # Returns
+/// Complete `Markdown` table text (without outer HTML comment markers).
+#[must_use]
+pub fn render_benchmark_table_for_mode(
+    rows: &[BenchmarkWorkloadRow],
+    ocamlopt_version: &str,
+    mode: BenchmarkSuiteMode,
+) -> String {
     let mut out = String::new();
-    let _ = writeln!(
-        out,
-        "| Benchmark | `ocamlopt {ocamlopt_version}` Run | `olang -O2` Run (vs `ocamlopt`) | `olang -O3` Run (vs `ocamlopt`) | Compile Warm (`ocamlopt` / `-O2` / `-O3`) | Peak RSS (`ocamlopt` / `-O2` / `-O3`) | Binary Size (`ocamlopt` / `-O2` / `-O3`) |"
-    );
+    match mode {
+        BenchmarkSuiteMode::HostNative => {
+            let _ = writeln!(
+                out,
+                "| Benchmark | `ocamlopt {ocamlopt_version}` Run | `olang -O2` Run (vs `ocamlopt`) | `olang -O3` Run (vs `ocamlopt`) | Compile Warm (`ocamlopt` / `-O2` / `-O3`) | Peak RSS (`ocamlopt` / `-O2` / `-O3`) | Binary Size (`ocamlopt` / `-O2` / `-O3`) |"
+            );
+        }
+        BenchmarkSuiteMode::WasmWasi => {
+            let _ = writeln!(
+                out,
+                "| Benchmark | `ocamlopt {ocamlopt_version}` Native Run | `olang wasm32 -O2` `wasmtime` Run | `olang wasm32 -O3` `wasmtime` Run | Compile Warm (`ocamlopt` / `wasm -O2` / `wasm -O3`) | Peak RSS (`ocamlopt` / `wasm -O2` / `wasm -O3`) | Binary Size (`ocamlopt` / `.wasm -O2` / `.wasm -O3`) |"
+            );
+        }
+    }
     let _ = writeln!(out, "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |");
 
     let mut sum_ref_run: u64 = 0;
@@ -524,27 +619,32 @@ pub fn render_benchmark_table(rows: &[BenchmarkWorkloadRow], ocamlopt_version: &
     out
 }
 
-/// Line-scanner state used by [`split_benchmark_table_markers`].
+/// Line-scanner state used by [`split_table_markers_for_mode`].
 enum MarkerScanState {
-    /// Scanning lines prior to a standalone [`BENCHMARK_TABLE_START`] marker line.
+    /// Scanning lines prior to a standalone opening marker line.
     BeforeStart,
-    /// Skipping previous table lines until a standalone [`BENCHMARK_TABLE_END`] marker line.
+    /// Skipping previous table lines until a standalone closing marker line.
     InsideTable,
-    /// Copying all trailing Markdown lines verbatim after [`BENCHMARK_TABLE_END`].
+    /// Copying all trailing `Markdown` lines verbatim after the closing marker.
     AfterEnd,
 }
 
-/// Splits `markdown` around standalone [`BENCHMARK_TABLE_START`] and [`BENCHMARK_TABLE_END`] lines.
+/// Splits `markdown` around the standalone opening and closing table markers for `mode`.
 ///
 /// # Arguments
 /// * `markdown` - Existing UTF-8 contents of `BENCHMARKS.md`.
+/// * `mode` - [`BenchmarkSuiteMode`] selecting native vs `WebAssembly` table markers.
 ///
 /// # Returns
 /// Pair `(lines_before_start_marker, lines_after_end_marker)`.
 ///
 /// # Errors
-/// Returns [`OlangError::CliUsage`] if standalone [`BENCHMARK_TABLE_START`] or [`BENCHMARK_TABLE_END`] lines are missing or out of order.
-fn split_benchmark_table_markers(markdown: &str) -> OlangResult<(Vec<&str>, Vec<&str>)> {
+/// Returns [`OlangError::CliUsage`] if the standalone markers for `mode` are missing or out of order.
+fn split_table_markers_for_mode(
+    markdown: &str,
+    mode: BenchmarkSuiteMode,
+) -> OlangResult<(Vec<&str>, Vec<&str>)> {
+    let (start_marker, end_marker) = mode.table_markers();
     let mut state = MarkerScanState::BeforeStart;
     let mut before_lines: Vec<&str> = Vec::new();
     let mut after_lines: Vec<&str> = Vec::new();
@@ -552,14 +652,14 @@ fn split_benchmark_table_markers(markdown: &str) -> OlangResult<(Vec<&str>, Vec<
     for line in markdown.split('\n') {
         match state {
             MarkerScanState::BeforeStart => {
-                if line.trim() == BENCHMARK_TABLE_START {
+                if line.trim() == start_marker {
                     state = MarkerScanState::InsideTable;
                 } else {
                     before_lines.push(line);
                 }
             }
             MarkerScanState::InsideTable => {
-                if line.trim() == BENCHMARK_TABLE_END {
+                if line.trim() == end_marker {
                     state = MarkerScanState::AfterEnd;
                 }
             }
@@ -572,32 +672,33 @@ fn split_benchmark_table_markers(markdown: &str) -> OlangResult<(Vec<&str>, Vec<
     match state {
         MarkerScanState::BeforeStart => Err(OlangError::CliUsage {
             tool: "benchmark",
-            message: format!("missing '{BENCHMARK_TABLE_START}' marker in target Markdown file"),
+            message: format!("missing '{start_marker}' marker in target Markdown file"),
         }),
         MarkerScanState::InsideTable => Err(OlangError::CliUsage {
             tool: "benchmark",
-            message: format!(
-                "missing '{BENCHMARK_TABLE_END}' marker after '{BENCHMARK_TABLE_START}'"
-            ),
+            message: format!("missing '{end_marker}' marker after '{start_marker}'"),
         }),
         MarkerScanState::AfterEnd => Ok((before_lines, after_lines)),
     }
 }
 
-/// Reassembles `before_lines`, `rendered_table`, and `after_lines` bounded by canonical table markers.
+/// Reassembles `before_lines`, `rendered_table`, and `after_lines` bounded by `mode`'s table markers.
 ///
 /// # Arguments
-/// * `before_lines` - Document lines preceding [`BENCHMARK_TABLE_START`].
-/// * `rendered_table` - Rendered Markdown table text.
-/// * `after_lines` - Document lines following [`BENCHMARK_TABLE_END`].
+/// * `before_lines` - Document lines preceding the opening marker.
+/// * `rendered_table` - Rendered `Markdown` table text.
+/// * `after_lines` - Document lines following the closing marker.
+/// * `mode` - [`BenchmarkSuiteMode`] selecting native vs `WebAssembly` table markers.
 ///
 /// # Returns
-/// Complete reassembled Markdown document string.
-fn splice_benchmark_table(
+/// Complete reassembled `Markdown` document string.
+fn splice_table_for_mode(
     before_lines: &[&str],
     rendered_table: &str,
     after_lines: &[&str],
+    mode: BenchmarkSuiteMode,
 ) -> String {
+    let (start_marker, end_marker) = mode.table_markers();
     let trimmed = rendered_table.trim();
     let mut out_lines: Vec<&str> = Vec::with_capacity(
         before_lines
@@ -606,24 +707,50 @@ fn splice_benchmark_table(
             .saturating_add(5),
     );
     out_lines.extend_from_slice(before_lines);
-    out_lines.push(BENCHMARK_TABLE_START);
+    out_lines.push(start_marker);
     out_lines.push("");
     out_lines.push(trimmed);
     out_lines.push("");
-    out_lines.push(BENCHMARK_TABLE_END);
+    out_lines.push(end_marker);
     out_lines.extend_from_slice(after_lines);
     out_lines.join("\n")
+}
+
+/// Replaces **only** the region bounded by `mode`'s standalone table markers inside `markdown`.
+///
+/// # Arguments
+/// * `markdown` - Existing UTF-8 contents of `BENCHMARKS.md`.
+/// * `rendered_table` - Freshly rendered `Markdown` table text.
+/// * `mode` - [`BenchmarkSuiteMode`] selecting native vs `WebAssembly` table markers.
+///
+/// # Returns
+/// Updated `BENCHMARKS.md` document text.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `mode`'s standalone markers are missing or out of order.
+pub fn upsert_benchmark_table_for_mode(
+    markdown: &str,
+    rendered_table: &str,
+    mode: BenchmarkSuiteMode,
+) -> OlangResult<String> {
+    let (before_lines, after_lines) = split_table_markers_for_mode(markdown, mode)?;
+    Ok(splice_table_for_mode(
+        &before_lines,
+        rendered_table,
+        &after_lines,
+        mode,
+    ))
 }
 
 /// Replaces **only** the region bounded by standalone [`BENCHMARK_TABLE_START`] and [`BENCHMARK_TABLE_END`] lines inside `markdown`.
 ///
 /// Line-anchored matching guarantees that all surrounding headings, inline backticked marker
-/// references in prose, root-cause analyses, and roadmap sections in `BENCHMARKS.md` remain
+/// references in prose, `WebAssembly` tables, and roadmap sections in `BENCHMARKS.md` remain
 /// byte-for-byte untouched.
 ///
 /// # Arguments
 /// * `markdown` - Existing UTF-8 contents of `BENCHMARKS.md`.
-/// * `rendered_table` - Freshly rendered Markdown table produced by [`render_benchmark_table`].
+/// * `rendered_table` - Freshly rendered `Markdown` table produced by [`render_benchmark_table`].
 ///
 /// # Returns
 /// Updated `BENCHMARKS.md` document text.
@@ -634,12 +761,7 @@ pub fn upsert_benchmark_table_in_markdown(
     markdown: &str,
     rendered_table: &str,
 ) -> OlangResult<String> {
-    let (before_lines, after_lines) = split_benchmark_table_markers(markdown)?;
-    Ok(splice_benchmark_table(
-        &before_lines,
-        rendered_table,
-        &after_lines,
-    ))
+    upsert_benchmark_table_for_mode(markdown, rendered_table, BenchmarkSuiteMode::HostNative)
 }
 
 /// Formats a filesystem [`Path`] for `hyperfine --shell=none` command strings.
@@ -829,14 +951,168 @@ fn compile_and_probe_once(
     Ok((stdout, bin_bytes))
 }
 
+/// Builds `wasmtime` CLI arguments executing `wasm_path` for `triple`.
+///
+/// # Arguments
+/// * `triple` - Target WASI triple (`"wasm32-wasip1"` or `"wasm32-wasip1-threads"`).
+/// * `wasm_path` - Path to the compiled `.wasm` module.
+///
+/// # Returns
+/// Ordered [`OsString`] argument vector for `wasmtime`.
+fn build_wasmtime_bench_args(triple: &str, wasm_path: &Path) -> Vec<OsString> {
+    let mut args = vec![
+        OsString::from("run"),
+        OsString::from("-W"),
+        OsString::from("tail-call=y"),
+        OsString::from("-W"),
+        OsString::from("exceptions=y"),
+    ];
+    if triple == "wasm32-wasip1-threads" {
+        args.push(OsString::from("-S"));
+        args.push(OsString::from("threads=y"));
+        args.push(OsString::from("-W"));
+        args.push(OsString::from("threads=y"));
+        args.push(OsString::from("-W"));
+        args.push(OsString::from("shared-memory=y"));
+    }
+    args.push(wasm_path.as_os_str().to_owned());
+    args
+}
+
+/// Cross-compiles one staged `.ml` file to `.wasm`, runs it under `Wasmtime`, and records size.
+///
+/// # Arguments
+/// * `olang_bin` - `olang` compiler driver binary path.
+/// * `wasmtime_bin` - `wasmtime` runtime binary path.
+/// * `triple` - Target WASI triple (`"wasm32-wasip1"` or `"wasm32-wasip1-threads"`).
+/// * `opt_flags` - `olang` optimization flags (`&["-O2"]` or `&["-O3", "-flto=thin", "--wasm-opt=O3"]`).
+/// * `staged_io` - `(staged_ml_name, wasm_name)` inside `sandbox`.
+/// * `sandbox` - Isolated per-benchmark [`SandboxDirPath`].
+/// * `ports` - `(fs, runner)` boundary ports.
+///
+/// # Returns
+/// Pair `(normalized_stdout, wasm_size_bytes)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on compile failure, missing `.wasm` output, or `Wasmtime` failure.
+fn compile_and_probe_wasm_once(
+    olang_bin: &Path,
+    wasmtime_bin: &Path,
+    triple: &str,
+    opt_flags: &[&str],
+    staged_io: (&str, &str),
+    sandbox: &SandboxDirPath,
+    ports: (&dyn FsPort, &dyn ProcessPort),
+) -> OlangResult<(String, u64)> {
+    let (fs, runner) = ports;
+    let (staged_ml_name, wasm_name) = staged_io;
+    let host_cwd = std::env::current_dir().unwrap_or_default();
+    let abs_compiler = olang_oracle::absolutize_binary_with_cwd(olang_bin, &host_cwd);
+    let abs_wasmtime = olang_oracle::absolutize_binary_with_cwd(wasmtime_bin, &host_cwd);
+    let abs_sandbox = olang_oracle::absolutize_dir_with_cwd(sandbox.as_path(), &host_cwd);
+    let env = benchmark_subprocess_env();
+
+    let mut compile_args = vec![OsString::from("--target"), OsString::from(triple)];
+    compile_args.extend(opt_flags.iter().map(OsString::from));
+    compile_args.push(OsString::from(staged_ml_name));
+    compile_args.push(OsString::from("-o"));
+    compile_args.push(OsString::from(wasm_name));
+
+    let compile_spec = CommandSpec {
+        binary: abs_compiler,
+        args: compile_args,
+        working_dir: Some(sandbox.clone()),
+        env: env.clone(),
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
+    };
+    let _ = run_checked_stdout(&compile_spec, runner)?;
+
+    let wasm_path = sandbox.as_path().join(wasm_name);
+    let wasm_bytes = u64::try_from(fs.read_bytes(&wasm_path)?.len()).unwrap_or(u64::MAX);
+
+    let run_spec = CommandSpec {
+        binary: abs_wasmtime,
+        args: build_wasmtime_bench_args(triple, &abs_sandbox.join(wasm_name)),
+        working_dir: Some(sandbox.clone()),
+        env,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
+    };
+    let stdout = run_checked_stdout(&run_spec, runner)?;
+    Ok((stdout, wasm_bytes))
+}
+
+/// Builds the `(run_commands, compile_commands)` string triplets passed to `hyperfine --shell=none`.
+///
+/// # Arguments
+/// * `staged_ml_name` - Staged `<stem>.ml` filename inside `abs_sb_dir`.
+/// * `stem` - Workload filename stem (used to select `wasm32-wasip1-threads` vs `wasm32-wasip1`).
+/// * `abs_sb_dir` - Anchored sandbox directory path.
+/// * `host_cwd` - Host working directory used to anchor relative binary paths.
+/// * `tools` - Resolved [`BenchToolPaths`].
+///
+/// # Returns
+/// Pair `([ref_run, o2_run, o3_run], [ref_cmp, o2_cmp, o3_cmp])`.
+fn build_hyperfine_command_triplets(
+    staged_ml_name: &str,
+    stem: &str,
+    abs_sb_dir: &Path,
+    host_cwd: &Path,
+    tools: &BenchToolPaths,
+) -> ([String; 3], [String; 3]) {
+    let abs_ocamlopt = olang_oracle::absolutize_binary_with_cwd(&tools.ocamlopt, host_cwd);
+    let abs_olang = olang_oracle::absolutize_binary_with_cwd(&tools.olang, host_cwd);
+    let ocamlopt_tok = format_hyperfine_path(&abs_ocamlopt);
+    let olang_tok = format_hyperfine_path(&abs_olang);
+    let ref_run_cmd = format_hyperfine_path(&abs_sb_dir.join("ocamlopt_bin.exe"));
+    let ref_cmp_cmd = format!("{ocamlopt_tok} -O2 {staged_ml_name} -o ocamlopt_cmp_bin.exe");
+
+    match &tools.mode {
+        ResolvedBenchMode::HostNative => {
+            let two_run_cmd = format_hyperfine_path(&abs_sb_dir.join("olang_o2_bin.exe"));
+            let three_run_cmd = format_hyperfine_path(&abs_sb_dir.join("olang_o3_bin.exe"));
+            let two_cmp_cmd = format!("{olang_tok} -O2 {staged_ml_name} -o olang_o2_cmp_bin.exe");
+            let three_cmp_cmd = format!("{olang_tok} -O3 {staged_ml_name} -o olang_o3_cmp_bin.exe");
+            (
+                [ref_run_cmd, two_run_cmd, three_run_cmd],
+                [ref_cmp_cmd, two_cmp_cmd, three_cmp_cmd],
+            )
+        }
+        ResolvedBenchMode::WasmWasi { wasmtime } => {
+            let abs_wt = olang_oracle::absolutize_binary_with_cwd(wasmtime, host_cwd);
+            let wt_tok = format_hyperfine_path(&abs_wt);
+            let triple = wasm_benchmark_triple_for_stem(stem);
+            let wt_flags = if triple == "wasm32-wasip1-threads" {
+                "run -W tail-call=y -W exceptions=y -S threads=y -W threads=y -W shared-memory=y"
+            } else {
+                "run -W tail-call=y -W exceptions=y"
+            };
+            let o2_wasm = format_hyperfine_path(&abs_sb_dir.join("olang_o2_bin.wasm"));
+            let o3_wasm = format_hyperfine_path(&abs_sb_dir.join("olang_o3_bin.wasm"));
+            let two_run_cmd = format!("{wt_tok} {wt_flags} {o2_wasm}");
+            let three_run_cmd = format!("{wt_tok} {wt_flags} {o3_wasm}");
+            let two_cmp_cmd = format!(
+                "{olang_tok} --target {triple} -O2 {staged_ml_name} -o olang_o2_cmp_bin.wasm"
+            );
+            let three_cmp_cmd = format!(
+                "{olang_tok} --target {triple} -O3 -flto=thin --wasm-opt=O3 {staged_ml_name} -o olang_o3_cmp_bin.wasm"
+            );
+            (
+                [ref_run_cmd, two_run_cmd, three_run_cmd],
+                [ref_cmp_cmd, two_cmp_cmd, three_cmp_cmd],
+            )
+        }
+    }
+}
+
 /// Measures all six `hyperfine` compile & run series inside `bench_sb` for a validated workload.
 ///
 /// # Arguments
 /// * `staged_ml_name` - Staged `<stem>.ml` filename inside `bench_sb`.
+/// * `stem` - Workload filename stem.
 /// * `bench_sb` - Isolated workload [`SandboxDirPath`].
 /// * `args` - [`BenchmarkCliArgs`] supplying warmup and run counts.
 /// * `tools` - Resolved [`BenchToolPaths`].
-/// * `sizes` - `[ocamlopt_bytes, olang_o2_bytes, olang_o3_bytes]` executable sizes.
+/// * `sizes` - `[ocamlopt_bytes, olang_o2_bytes, olang_o3_bytes]` binary/module sizes.
 /// * `ports` - `(fs, runner)` boundary ports.
 ///
 /// # Returns
@@ -846,6 +1122,7 @@ fn compile_and_probe_once(
 /// Returns [`OlangError`] if any `hyperfine` run or JSON parse fails.
 fn measure_all_compiler_modes(
     staged_ml_name: &str,
+    stem: &str,
     bench_sb: &SandboxDirPath,
     args: &BenchmarkCliArgs,
     tools: &BenchToolPaths,
@@ -859,16 +1136,8 @@ fn measure_all_compiler_modes(
     let sb_dir = bench_sb.as_path();
     let host_cwd = std::env::current_dir().unwrap_or_default();
     let abs_sb_dir = olang_oracle::absolutize_dir_with_cwd(sb_dir, &host_cwd);
-    let abs_ocamlopt = olang_oracle::absolutize_binary_with_cwd(&tools.ocamlopt, &host_cwd);
-    let abs_olang = olang_oracle::absolutize_binary_with_cwd(&tools.olang, &host_cwd);
-    let ocamlopt_tok = format_hyperfine_path(&abs_ocamlopt);
-    let olang_tok = format_hyperfine_path(&abs_olang);
-    let ref_run_cmd = format_hyperfine_path(&abs_sb_dir.join("ocamlopt_bin.exe"));
-    let two_run_cmd = format_hyperfine_path(&abs_sb_dir.join("olang_o2_bin.exe"));
-    let three_run_cmd = format_hyperfine_path(&abs_sb_dir.join("olang_o3_bin.exe"));
-    let ref_cmp_cmd = format!("{ocamlopt_tok} -O2 {staged_ml_name} -o ocamlopt_cmp_bin.exe");
-    let two_cmp_cmd = format!("{olang_tok} -O2 {staged_ml_name} -o olang_o2_cmp_bin.exe");
-    let three_cmp_cmd = format!("{olang_tok} -O3 {staged_ml_name} -o olang_o3_cmp_bin.exe");
+    let ([ref_run_cmd, two_run_cmd, three_run_cmd], [ref_cmp_cmd, two_cmp_cmd, three_cmp_cmd]) =
+        build_hyperfine_command_triplets(staged_ml_name, stem, &abs_sb_dir, &host_cwd, tools);
 
     let [ref_run, two_run, three_run] = measure_triplet_with_hyperfine(
         &tools.hyperfine,
@@ -908,10 +1177,10 @@ fn measure_all_compiler_modes(
     ))
 }
 
-/// Benchmarks a single `.ml` source file across `ocamlopt.opt -O2`, `olang -O2`, and `olang -O3`.
+/// Benchmarks a single `.ml` source file across `ocamlopt.opt -O2` and `olang` (`-O2` / `-O3`).
 ///
-/// First compiles and runs all three configurations once—both verifying exact `stdout` parity
-/// against official `ocamlopt.opt` and pre-warming `olang`'s per-mask `stdlib` archive cache—before
+/// First compiles and runs all three configurations once—verifying exact `stdout` parity against
+/// official `ocamlopt.opt` and pre-warming `olang`'s per-mask `stdlib` archive cache—before
 /// invoking `hyperfine` to measure warm compilation and execution latencies + peak RSS.
 ///
 /// # Arguments
@@ -949,22 +1218,49 @@ fn benchmark_single_workload(
         &bench_sb,
         ports,
     )?;
-    let (two_out, two_bytes) = compile_and_probe_once(
-        &tools.olang,
-        "-O2",
-        &staged_ml_name,
-        "olang_o2_bin.exe",
-        &bench_sb,
-        ports,
-    )?;
-    let (three_out, three_bytes) = compile_and_probe_once(
-        &tools.olang,
-        "-O3",
-        &staged_ml_name,
-        "olang_o3_bin.exe",
-        &bench_sb,
-        ports,
-    )?;
+    let ((two_out, two_bytes), (three_out, three_bytes)) = match &tools.mode {
+        ResolvedBenchMode::HostNative => (
+            compile_and_probe_once(
+                &tools.olang,
+                "-O2",
+                &staged_ml_name,
+                "olang_o2_bin.exe",
+                &bench_sb,
+                ports,
+            )?,
+            compile_and_probe_once(
+                &tools.olang,
+                "-O3",
+                &staged_ml_name,
+                "olang_o3_bin.exe",
+                &bench_sb,
+                ports,
+            )?,
+        ),
+        ResolvedBenchMode::WasmWasi { wasmtime } => {
+            let triple = wasm_benchmark_triple_for_stem(stem);
+            (
+                compile_and_probe_wasm_once(
+                    &tools.olang,
+                    wasmtime,
+                    triple,
+                    &["-O2"],
+                    (&staged_ml_name, "olang_o2_bin.wasm"),
+                    &bench_sb,
+                    ports,
+                )?,
+                compile_and_probe_wasm_once(
+                    &tools.olang,
+                    wasmtime,
+                    triple,
+                    &["-O3", "-flto=thin", "--wasm-opt=O3"],
+                    (&staged_ml_name, "olang_o3_bin.wasm"),
+                    &bench_sb,
+                    ports,
+                )?,
+            )
+        }
+    };
 
     if ref_out != two_out || ref_out != three_out {
         return Err(OlangError::OracleComparisonMismatch {
@@ -980,6 +1276,7 @@ fn benchmark_single_workload(
 
     let (ocamlopt, olang_o2, olang_o3) = measure_all_compiler_modes(
         &staged_ml_name,
+        stem,
         &bench_sb,
         args,
         tools,
@@ -1062,8 +1359,19 @@ pub fn run_benchmark_suite(
     runner: &dyn ProcessPort,
 ) -> OlangResult<String> {
     let existing_md = fs.read_to_string(&args.markdown_out)?;
-    let (md_before, md_after) = split_benchmark_table_markers(&existing_md)?;
+    let (md_before, md_after) = split_table_markers_for_mode(&existing_md, args.mode)?;
 
+    let resolved_mode = match args.mode {
+        BenchmarkSuiteMode::HostNative => ResolvedBenchMode::HostNative,
+        BenchmarkSuiteMode::WasmWasi => ResolvedBenchMode::WasmWasi {
+            wasmtime: env.resolve_binary(
+                "benchmark",
+                "wasmtime",
+                args.wasmtime_bin.as_deref(),
+                fs,
+            )?,
+        },
+    };
     let tools = BenchToolPaths {
         ocamlopt: env.resolve_binary(
             "benchmark",
@@ -1078,6 +1386,7 @@ pub fn run_benchmark_suite(
             args.hyperfine_bin.as_deref(),
             fs,
         )?,
+        mode: resolved_mode,
     };
     let ocamlopt_ver = verify_ocamlopt_version(&tools.ocamlopt, runner)?;
     let workloads = collect_suite_workloads(&args.suite_dir, args.suite_filter.as_deref(), fs)?;
@@ -1093,8 +1402,8 @@ pub fn run_benchmark_suite(
         )?);
     }
 
-    let table = render_benchmark_table(&rows, &ocamlopt_ver);
-    let updated_md = splice_benchmark_table(&md_before, &table, &md_after);
+    let table = render_benchmark_table_for_mode(&rows, &ocamlopt_ver, args.mode);
+    let updated_md = splice_table_for_mode(&md_before, &table, &md_after, args.mode);
     fs.write_bytes(&args.markdown_out, updated_md.as_bytes())?;
 
     Ok(format!(

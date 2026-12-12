@@ -486,6 +486,9 @@ fn verify_elf_lto_toolchain_discovery(linux_t: &TargetTriple) -> OlangResult<()>
             target_triple: linux_t,
             lto_mode: LtoMode::Disabled,
             linker_override: LinkerOverride::Auto,
+            wasi_sysroot: None,
+            wasm_exec_model: None,
+            c_stub_req: olang_driver::CStubRequirement::NoCStubs,
             env: &prefix_env,
         },
         &vfs,
@@ -498,6 +501,9 @@ fn verify_elf_lto_toolchain_discovery(linux_t: &TargetTriple) -> OlangResult<()>
             target_triple: linux_t,
             lto_mode: LtoMode::ThinLto,
             linker_override: LinkerOverride::Auto,
+            wasi_sysroot: None,
+            wasm_exec_model: None,
+            c_stub_req: olang_driver::CStubRequirement::NoCStubs,
             env: &prefix_env,
         },
         &vfs,
@@ -510,6 +516,9 @@ fn verify_elf_lto_toolchain_discovery(linux_t: &TargetTriple) -> OlangResult<()>
             target_triple: linux_t,
             lto_mode: LtoMode::Disabled,
             linker_override: LinkerOverride::ForceLld,
+            wasi_sysroot: None,
+            wasm_exec_model: None,
+            c_stub_req: olang_driver::CStubRequirement::NoCStubs,
             env: &prefix_env,
         },
         &vfs,
@@ -1414,8 +1423,9 @@ fn exercise_native_link_variants(
     verify_lazy_melior_and_in_memory_startup(vfs, runner, session, llvm, tc)
 }
 
-/// Covers [`LazyMeliorBackend`], [`append_unit_export_wrappers_in_memory`], [`compile_startup_object`]
-/// (`emit_startup_entry_object` fast path + `ShadowStackTable` fallback), and [`extract_unit_stdlib_refs_mli`].
+/// Covers [`LazyMeliorBackend`], [`append_unit_export_wrappers_in_memory`], and [`compile_startup_object`].
+///
+/// Exercises both the `emit_startup_entry_object` fast path and `ShadowStackTable` fallback.
 ///
 /// # Arguments
 /// * `vfs` - [`InMemoryFs`].
@@ -1798,8 +1808,7 @@ fn verify_shadow_stack_in_memory_wrappers(session: &PersistentMlirSession) -> Ol
     verify_elf_wrappers_and_direct_macho_ld(session)
 }
 
-/// Covers ELF `__LLVM_StackMaps` in-memory/textual wrappers, [`olang_driver::startup::extract_first_block_arg`]
-/// empty-block error path, and every [`olang_driver::try_build_direct_macho_ld_spec`] branch.
+/// Covers ELF `__LLVM_StackMaps` wrappers and [`olang_driver::try_build_direct_macho_ld_spec`] branches.
 ///
 /// # Arguments
 /// * `session` - Shared [`PersistentMlirSession`].
@@ -1922,6 +1931,13 @@ fn sample_direct_macho_toolchain() -> DriverToolchainPaths {
         msvc_lib_dirs: Vec::new(),
         msvc_include_dirs: Vec::new(),
         msvc_profile_rt_lib: None,
+        wasm_ld_bin: None,
+        clang_resource_include_dir: None,
+        wasi_crt: olang_driver::WasiCrtArtifacts::default(),
+        wasm_opt_bin: None,
+        wasm2wat_bin: None,
+        wasm_tools_bin: None,
+        wasi_adapter_wasm: None,
     }
 }
 
@@ -2742,6 +2758,9 @@ fn phase_m5_arm64_env_toolchain_discovery_covered() -> OlangResult<()> {
             target_triple: &win_arm,
             lto_mode: LtoMode::Disabled,
             linker_override: LinkerOverride::ForceLld,
+            wasi_sysroot: None,
+            wasm_exec_model: None,
+            c_stub_req: olang_driver::CStubRequirement::NoCStubs,
             env: &env_arm,
         },
         &vfs,
@@ -3015,6 +3034,9 @@ fn phase_m5_vswhere_and_sdk_failure_modes_covered() -> OlangResult<()> {
             target_triple: &darwin,
             lto_mode: LtoMode::Disabled,
             linker_override: LinkerOverride::Auto,
+            wasi_sysroot: None,
+            wasm_exec_model: None,
+            c_stub_req: olang_driver::CStubRequirement::NoCStubs,
             env: &sdk_only_env,
         },
         &empty_vfs,
@@ -3058,6 +3080,13 @@ fn sample_msvc_toolchain_paths() -> DriverToolchainPaths {
             PathBuf::from("/sdk/include/ucrt"),
         ],
         msvc_profile_rt_lib: Some(PathBuf::from("/llvm/lib/clang_rt.profile-x86_64.lib")),
+        wasm_ld_bin: None,
+        clang_resource_include_dir: None,
+        wasi_crt: olang_driver::WasiCrtArtifacts::default(),
+        wasm_opt_bin: None,
+        wasm2wat_bin: None,
+        wasm_tools_bin: None,
+        wasi_adapter_wasm: None,
     }
 }
 
@@ -3458,12 +3487,12 @@ fn phase_m5_remaining_edge_branches_covered() -> OlangResult<()> {
     )
 }
 
-/// Covers `Elf` `discover_for_target`, `MsvcCl` C stub spec, COFF textual wrappers, and `execute_driver` errors.
+/// Covers `Elf` `discover_for_target`, `MsvcCl` C stub spec, and COFF textual wrappers.
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
 #[test]
-fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResult<()> {
+fn phase_m5_elf_target_and_msvc_cl_stub_spec_covered() -> OlangResult<()> {
     use olang_driver::{
         LinkerOverride, TargetToolchainQuery, build_c_stub_compile_spec,
         startup::append_unit_export_wrappers_with_mode,
@@ -3484,6 +3513,9 @@ fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResul
             target_triple: &linux,
             lto_mode: LtoMode::Disabled,
             linker_override: LinkerOverride::Auto,
+            wasi_sysroot: None,
+            wasm_exec_model: None,
+            c_stub_req: olang_driver::CStubRequirement::NoCStubs,
             env: &BTreeMap::new(),
         },
         &vfs,
@@ -3510,6 +3542,27 @@ fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResul
         GcRootLoweringMode::StatepointStackmaps,
         "",
     );
+    check(
+        elf_tc.linker.0 == NativeLinkerFlavor::PosixCcDriver
+            && cl_spec.binary == Path::new("/vs/bin/cl.exe")
+            && !coff_txt.contains("olang_rt_register_llvm_stackmaps"),
+        "Elf discover_for_target, MsvcCl spec, and CoffPe textual wrappers",
+    )
+}
+
+/// Covers `resolve_driver_toolchain` and `execute_driver` fallback and error branches.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[test]
+fn phase_m5_resolve_driver_toolchain_and_execute_driver_errors_covered() -> OlangResult<()> {
+    use std::collections::BTreeMap;
+
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    vfs.write_bytes(Path::new("/elf/stdlib/stdlib.ml"), b"let x = 1\n")?;
+    vfs.write_bytes(Path::new("/elf/lib/libolang_rt.a"), b"!<arch>\n")?;
+    let win_x64 = TargetTriple::new("x86_64-pc-windows-msvc")?;
     let empty_fs = InMemoryFs::new();
     let win_exe_cmd = OlangDriverCommand::parse(&args(&[
         "--target",
@@ -3530,9 +3583,11 @@ fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResul
         "/no/such.ml",
     ]))?;
     let mock_win = MockLlvmTarget::new(win_x64);
+    let no_vs = BTreeMap::from([(String::from("ProgramFiles(x86)"), String::from("/no_vs"))]);
+    let bin_h = Some(Path::new("/elf/bin/olang"));
     let elf_ok_res = olang_driver::resolve_driver_toolchain(
         &elf_exe_cmd,
-        Some(Path::new("/elf/bin/olang")),
+        bin_h,
         &BTreeMap::new(),
         &vfs,
         &runner,
@@ -3540,28 +3595,25 @@ fn phase_m5_elf_target_msvc_cl_and_execute_driver_errors_covered() -> OlangResul
     )?;
     let win_nonlink_fb_res = olang_driver::resolve_driver_toolchain(
         &win_compile_only_cmd,
-        Some(Path::new("/elf/bin/olang")),
-        &BTreeMap::from([(String::from("ProgramFiles(x86)"), String::from("/no_vs"))]),
+        bin_h,
+        &no_vs,
         &vfs,
         &runner,
         &mock_win,
     )?;
     let msvc_err_res = olang_driver::resolve_driver_toolchain(
         &win_exe_cmd,
-        Some(Path::new("/elf/bin/olang")),
-        &BTreeMap::from([(String::from("ProgramFiles(x86)"), String::from("/no_vs"))]),
+        bin_h,
+        &no_vs,
         &vfs,
         &runner,
         &mock_win,
     );
     check(
-        elf_tc.linker.0 == NativeLinkerFlavor::PosixCcDriver
-            && elf_ok_res.is_some()
+        elf_ok_res.is_some()
             && win_nonlink_fb_res.is_some()
-            && cl_spec.binary == Path::new("/vs/bin/cl.exe")
-            && !coff_txt.contains("olang_rt_register_llvm_stackmaps")
             && matches!(msvc_err_res, Err(OlangError::MsvcToolchainDiscovery { .. }))
             && execute_driver(&elf_exe_cmd, &empty_fs).is_err(),
-        "Elf discover_for_target, MsvcCl spec, CoffPe textual wrappers, and MsvcToolchainDiscovery propagation",
+        "resolve_driver_toolchain and execute_driver error propagation",
     )
 }

@@ -29,7 +29,7 @@ use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 use crate::arch::{ArchCatchOutcome, MachineContext, arch_restore_context, arch_try_call};
 use crate::compare::CustomOperations;
 use crate::config::OcamlRunparamConfig;
-use crate::domain::{CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
 use crate::gc_major::{MajorHeap, MajorSliceMode};
 use crate::gc_minor::{
     FrametableRegistry, GlobalRootSet, MAX_YOUNG_WOSIZE, MinorGcStats, RememberedSet,
@@ -43,8 +43,14 @@ use crate::ports::{ArenaRegion, HostMemoryPort, OsMemoryPort};
 use crate::runtime_events::RuntimeEventsHub;
 use crate::value::{EXN_PACKET_TAG_BYTE, RuntimeValue};
 
+/// Uniform 64-bit signed OCaml `value` / `intnat` ABI word across native 64-bit and WebAssembly targets.
+pub type CamlValue = i64;
+
+/// Uniform 64-bit unsigned OCaml `mlsize_t` / `uintnat` ABI word across native 64-bit and WebAssembly targets.
+pub type CamlSize = u64;
+
 /// Exception result tag bit (`0b10`) matching `<caml/callback.h>` `Make_exception_result`.
-pub const EXCEPTION_RESULT_TAG: isize = 2;
+pub const EXCEPTION_RESULT_TAG: CamlValue = 2;
 
 /// Monotonic domain ID counter for attached OS / C and `Domain.spawn` threads.
 static NEXT_THREAD_DOMAIN_ID: AtomicUsize = AtomicUsize::new(0);
@@ -339,9 +345,9 @@ pub(crate) struct ActiveExnTrap {
     /// Saved machine context (`field 0`, passed directly to `arch_try_call` / `arch_restore_context`).
     pub(crate) ctx: MachineContext,
     /// Previous `CamlDomainState::exn_handler` pointer.
-    pub(crate) prev_exn_handler: *mut u8,
+    pub(crate) prev_exn_handler: AbiPtr64<u8>,
     /// Saved `CamlDomainState::local_roots` head restored on unwind.
-    pub(crate) saved_local_roots: *mut CamlRootsBlock,
+    pub(crate) saved_local_roots: AbiPtr64<CamlRootsBlock>,
 }
 
 // SAFETY: `ActiveExnTrap` pointers belong exclusively to the owning thread's `ThreadDomainContext`.
@@ -532,7 +538,7 @@ impl Drop for ThreadDomainContext {
     fn drop(&mut self) {
         let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_sub(1, Ordering::SeqCst);
         let rt = global_runtime();
-        let dom = DomainId(self.state.domain_id);
+        let dom = self.state.domain_id_typed();
         let _ = rt.stw.unregister_domain(dom);
         // SAFETY: `self.minor_arena` was reserved from `HostMemoryPort`, evacuated before detach,
         // and is uniquely owned by this dying `ThreadDomainContext`.
@@ -568,7 +574,7 @@ fn remove_thread_domain_by_id(domain_id: DomainId) -> Option<Box<ThreadDomainCon
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard
         .iter()
-        .position(|boxed| boxed.state.domain_id == domain_id.0)
+        .position(|boxed| boxed.state.domain_id_typed() == domain_id)
         .map(|idx| guard.swap_remove(idx))
 }
 
@@ -643,7 +649,7 @@ pub(crate) struct GlobalFfiRuntime {
     /// Lock-free indicator set `Release` when OO inline method caches are active.
     pub(crate) has_inline_method_caches: AtomicBool,
     /// Reader-writer table of `Callback.register` and built-in exception slots.
-    pub(crate) named_values: RwLock<BTreeMap<String, Box<isize>>>,
+    pub(crate) named_values: RwLock<BTreeMap<String, Box<CamlValue>>>,
     /// Reader-writer table of per-channel mutexes isolating I/O from GC and other channels.
     pub(crate) channels: RwLock<ChannelTable>,
     /// Reader-writer C global and generational root registry isolated from `major_heap` allocation.
@@ -679,7 +685,7 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
     INSTANCE.get_or_init(|| {
         let major_heap = MajorHeap::new(HostMemoryPort);
         let global_roots = GlobalRootSet::new();
-        let named_values: BTreeMap<String, Box<isize>> = BTreeMap::new();
+        let named_values: BTreeMap<String, Box<CamlValue>> = BTreeMap::new();
         let mut custom_ops = BTreeMap::new();
         custom_ops.insert(b"_i".to_vec(), (&raw const INT32_CUSTOM_OPS).addr());
         custom_ops.insert(b"_j".to_vec(), (&raw const INT64_CUSTOM_OPS).addr());
@@ -714,7 +720,8 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
 fn ensure_builtin_exns_registered() {
     static REGISTERED: OnceLock<()> = OnceLock::new();
     let () = *REGISTERED.get_or_init(|| {
-        let mut allocated: Vec<(&'static str, isize)> = Vec::with_capacity(BUILTIN_EXN_NAMES.len());
+        let mut allocated: Vec<(&'static str, CamlValue)> =
+            Vec::with_capacity(BUILTIN_EXN_NAMES.len());
         with_global_inner(|inner| {
             let mut next_oid = 1_i64;
             for name in BUILTIN_EXN_NAMES {
@@ -784,28 +791,28 @@ fn alloc_exn_constructor(
     blk
 }
 
-/// Converts a [`RuntimeValue`] to a C `value` (`isize`).
+/// Converts a [`RuntimeValue`] to a 64-bit C `value` ([`CamlValue`]).
 ///
 /// # Arguments
 /// * `v` - Source [`RuntimeValue`].
 ///
 /// # Returns
-/// Equivalent C `value` (`isize`).
+/// Equivalent 64-bit C `value` ([`CamlValue`]).
 #[must_use]
-pub const fn to_c_val(v: RuntimeValue) -> isize {
-    isize::from_ne_bytes(v.raw().to_ne_bytes())
+pub const fn to_c_val(v: RuntimeValue) -> CamlValue {
+    v.raw().cast_signed()
 }
 
-/// Converts a C `value` (`isize`) to a [`RuntimeValue`].
+/// Converts a 64-bit C `value` ([`CamlValue`]) to a [`RuntimeValue`].
 ///
 /// # Arguments
-/// * `v` - Raw C `value` (`isize`).
+/// * `v` - Raw 64-bit C `value` ([`CamlValue`]).
 ///
 /// # Returns
 /// Equivalent [`RuntimeValue`].
 #[must_use]
-pub const fn from_c_val(v: isize) -> RuntimeValue {
-    RuntimeValue::from_raw(u64::from_ne_bytes(v.to_ne_bytes()))
+pub const fn from_c_val(v: CamlValue) -> RuntimeValue {
+    RuntimeValue::from_raw(v.cast_unsigned())
 }
 
 /// Initializes a fresh [`ThreadDomainContext`] for `dom_id`, reusing a pooled minor arena when available.
@@ -814,7 +821,7 @@ pub const fn from_c_val(v: isize) -> RuntimeValue {
 /// * `dom_id` - Pre-allocated unique [`DomainId`] for the attaching OS thread.
 ///
 /// # Returns
-/// Initialized [`ThreadDomainContext`] sized according to `OCAMLRUNPARAM` (default `2 MiB`).
+/// Initialized [`ThreadDomainContext`] sized according to `OCAMLRUNPARAM`.
 fn init_thread_domain_context_with_id(dom_id: DomainId) -> Box<ThreadDomainContext> {
     let stack_anchor: u64 = 0;
     let init_sp = (&raw const stack_anchor).addr();
@@ -832,7 +839,7 @@ fn init_thread_domain_context_with_id(dom_id: DomainId) -> Box<ThreadDomainConte
         });
     let mut remembered = Box::new(RememberedSet::new());
     let mut state = Box::new(CamlDomainState::from_minor_arena(dom_id, arena));
-    state.remembered_set = (&raw mut *remembered).cast::<u8>();
+    state.remembered_set = AbiPtr64::from_mut_ptr((&raw mut *remembered).cast::<u8>());
     let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_add(1, Ordering::SeqCst);
     rt.stw.register_domain(dom_id, &state);
     let empty_arr = RuntimeValue::atom(BlockTag::Structured(0)).raw();
@@ -868,8 +875,8 @@ pub(crate) fn detach_current_thread_domain() {
 ///
 /// # Arguments
 /// * `name` - Registered C callback / exception lookup key.
-/// * `raw_val` - C `value` (`isize`) to store.
-fn upsert_named_value_slot(name: &str, raw_val: isize) {
+/// * `raw_val` - 64-bit C `value` ([`CamlValue`]) to store.
+fn upsert_named_value_slot(name: &str, raw_val: CamlValue) {
     let mut guard = global_runtime()
         .named_values
         .write()
@@ -1211,6 +1218,20 @@ pub(crate) fn maybe_trigger_auto_major_at_safepoint(caller_sp: usize) {
 pub(crate) fn or_raise_invalid_arg<T>(res: OlangResult<T>) -> T {
     match res {
         Ok(val) => val,
+        #[cfg(target_family = "wasm")]
+        Err(err) => {
+            if let OlangError::RuntimeFault { reason, .. } = &err {
+                raise_named_with_rust_str("Invalid_argument", reason);
+            }
+            if let OlangError::InvalidDomainValue { constraint, .. } = &err {
+                raise_named_with_rust_str("Invalid_argument", constraint);
+            }
+            if let OlangError::IntegerOutOfRange { bounds, .. } = &err {
+                raise_named_with_rust_str("Invalid_argument", bounds);
+            }
+            raise_named_with_rust_str("Invalid_argument", "olang_rt fault");
+        }
+        #[cfg(not(target_family = "wasm"))]
         Err(err) => raise_named_with_rust_str("Invalid_argument", &err.to_string()),
     }
 }
@@ -1223,9 +1244,7 @@ pub(crate) fn or_raise_invalid_arg<T>(res: OlangResult<T>) -> T {
 /// # Returns
 /// `Some(val)` if registered, or `None`.
 pub(crate) fn lookup_named_slot_val(name: &str) -> Option<RuntimeValue> {
-    if BUILTIN_EXN_NAMES.contains(&name) {
-        ensure_builtin_exns_registered();
-    }
+    ensure_builtin_exns_registered();
     let guard = global_runtime()
         .named_values
         .read()
@@ -1322,7 +1341,7 @@ pub(crate) fn raise_named_with_rust_str(exn_name: &str, msg: &str) -> ! {
 pub(crate) unsafe fn raise_raw_bucket_noreturn(bucket_bits: u64) -> ! {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is valid for the current thread; `exn_handler` was set from a 16B-aligned `ActiveExnTrap`.
-    let trap_addr = unsafe { (*ds).exn_handler }.expose_provenance();
+    let trap_addr = unsafe { (*ds).exn_handler }.addr();
     let trap_ptr = ptr::with_exposed_provenance::<ActiveExnTrap>(trap_addr);
     // SAFETY: `trap_ptr` points to the live `ActiveExnTrap` on an ancestor stack frame.
     unsafe {
@@ -1366,9 +1385,9 @@ pub fn catch_caml_exception<F: FnMut() -> RuntimeValue>(mut body: F) -> ArchCatc
         prev_exn_handler: prev_exn,
         saved_local_roots: saved_roots,
     };
+    let trap_abi = AbiPtr64::from_mut_ptr((&raw mut trap).cast::<u8>());
     // SAFETY: `trap` is 16B-aligned on the stack for the duration of `arch_try_call`.
-    let _ = (&raw mut trap).expose_provenance();
-    unsafe { (*ds).exn_handler = (&raw mut trap).cast::<u8>() };
+    unsafe { (*ds).exn_handler = trap_abi };
 
     let mut dyn_ref: &mut dyn FnMut() -> RuntimeValue = &mut body;
     let dyn_addr = (&raw mut dyn_ref).expose_provenance();
@@ -1470,12 +1489,12 @@ pub unsafe extern "C" fn caml_domain_state_ptr() -> *mut CamlDomainState {
 /// Returns `&Caml_state->local_roots` (`<caml/memory.h>` `CAMLparam*` / `CAMLlocal*`).
 ///
 /// # Returns
-/// Non-null `*mut *mut CamlRootsBlock`.
+/// Non-null `*mut AbiPtr64<CamlRootsBlock>`.
 ///
 /// # Safety
 /// Returned pointer addresses the calling thread's TLS `CamlDomainState::local_roots` field.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_local_roots_ptr() -> *mut *mut CamlRootsBlock {
+pub unsafe extern "C" fn caml_local_roots_ptr() -> *mut AbiPtr64<CamlRootsBlock> {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is non-null and valid on the current thread.
     unsafe { &raw mut (*ds).local_roots }
@@ -1492,10 +1511,10 @@ pub unsafe extern "C" fn caml_local_roots_ptr() -> *mut *mut CamlRootsBlock {
 /// # Safety
 /// Caller must pass a live `String_tag` heap block `s`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_string_length(s: isize) -> usize {
+pub unsafe extern "C" fn caml_string_length(s: CamlValue) -> CamlSize {
     let v = from_c_val(s);
     // SAFETY: Caller guarantees `s` is a live `String_tag` block.
-    or_raise_invalid_arg(unsafe { v.string_len() })
+    u64::try_from(or_raise_invalid_arg(unsafe { v.string_len() })).unwrap_or(0)
 }
 
 /// Generational GC write barrier storing `val` into `*fp` (`<caml/memory.h>` `Store_field`).
@@ -1507,7 +1526,7 @@ pub unsafe extern "C" fn caml_string_length(s: isize) -> usize {
 /// # Safety
 /// Caller must ensure `fp` points to a valid mutable heap-block field word.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_modify(fp: *mut isize, val: isize) {
+pub unsafe extern "C" fn caml_modify(fp: *mut CamlValue, val: CamlValue) {
     if fp.is_null() {
         return;
     }
@@ -1546,7 +1565,7 @@ pub unsafe extern "C" fn caml_modify(fp: *mut isize, val: isize) {
 /// # Safety
 /// Caller must ensure `fp` is a valid writable slot inside a freshly allocated block.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_initialize(fp: *mut isize, val: isize) {
+pub unsafe extern "C" fn caml_initialize(fp: *mut CamlValue, val: CamlValue) {
     // SAFETY: Delegating to `caml_modify` preserves major->young remembered-set invariants safely.
     unsafe { caml_modify(fp, val) };
 }
@@ -1559,7 +1578,7 @@ pub unsafe extern "C" fn caml_initialize(fp: *mut isize, val: isize) {
 /// # Safety
 /// Caller must keep `root_addr` valid and word-aligned until `caml_remove_global_root`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_register_global_root(root_addr: *mut isize) {
+pub unsafe extern "C" fn caml_register_global_root(root_addr: *mut CamlValue) {
     with_global_roots_write(|roots| {
         let _ = roots.register_global(root_addr.cast::<u64>());
     });
@@ -1573,7 +1592,7 @@ pub unsafe extern "C" fn caml_register_global_root(root_addr: *mut isize) {
 /// # Safety
 /// Safe for any pointer previously passed to `caml_register_global_root`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_remove_global_root(root_addr: *mut isize) {
+pub unsafe extern "C" fn caml_remove_global_root(root_addr: *mut CamlValue) {
     with_global_roots_write(|roots| {
         roots.remove_global(root_addr.cast::<u64>());
     });
@@ -1587,7 +1606,7 @@ pub unsafe extern "C" fn caml_remove_global_root(root_addr: *mut isize) {
 /// # Safety
 /// Caller must keep `root_addr` valid until `caml_remove_generational_global_root`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_register_generational_global_root(root_addr: *mut isize) {
+pub unsafe extern "C" fn caml_register_generational_global_root(root_addr: *mut CamlValue) {
     with_global_roots_write(|roots| {
         let _ = roots.register_generational(root_addr.cast::<u64>());
     });
@@ -1601,7 +1620,7 @@ pub unsafe extern "C" fn caml_register_generational_global_root(root_addr: *mut 
 /// # Safety
 /// Safe for any pointer previously passed to `caml_register_generational_global_root`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_remove_generational_global_root(root_addr: *mut isize) {
+pub unsafe extern "C" fn caml_remove_generational_global_root(root_addr: *mut CamlValue) {
     with_global_roots_write(|roots| {
         roots.remove_generational(root_addr.cast::<u64>());
     });
@@ -1617,8 +1636,8 @@ pub unsafe extern "C" fn caml_remove_generational_global_root(root_addr: *mut is
 /// Caller must pass a valid writable `value *` slot.
 #[unsafe(no_mangle)]
 pub const unsafe extern "C" fn caml_modify_generational_global_root(
-    root_addr: *mut isize,
-    newval: isize,
+    root_addr: *mut CamlValue,
+    newval: CamlValue,
 ) {
     if !root_addr.is_null() {
         // SAFETY: `root_addr` was checked non-null; generational roots are scanned by minor/major GC.
@@ -1704,9 +1723,10 @@ pub(crate) fn alloc_block_internal(
 /// # Safety
 /// Caller must ensure live `value` locals are rooted via `CAMLparam*` / `CAMLlocal*`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc(wosize: usize, tag: u8) -> isize {
+pub unsafe extern "C" fn caml_alloc(wosize: CamlSize, tag: u8) -> CamlValue {
+    let wo_usize = usize::try_from(wosize).unwrap_or(usize::MAX);
     to_c_val(or_raise_invalid_arg(alloc_block_internal(
-        wosize,
+        wo_usize,
         tag,
         AllocTarget::YoungPreferred,
     )))
@@ -1724,14 +1744,15 @@ pub unsafe extern "C" fn caml_alloc(wosize: usize, tag: u8) -> isize {
 /// # Safety
 /// Caller must initialize all `wosize` fields before the next GC safepoint.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc_small(wosize: usize, tag: u8) -> isize {
-    let res = if wosize == 0 || u64::try_from(wosize).unwrap_or(u64::MAX) > MAX_YOUNG_WOSIZE {
+pub unsafe extern "C" fn caml_alloc_small(wosize: CamlSize, tag: u8) -> CamlValue {
+    let res = if wosize == 0 || wosize > MAX_YOUNG_WOSIZE {
         Err(OlangError::RuntimeFault {
             subsystem: "alloc",
             reason: format!("caml_alloc_small: wosize {wosize} outside 1..={MAX_YOUNG_WOSIZE}"),
         })
     } else {
-        alloc_block_internal(wosize, tag, AllocTarget::YoungPreferred)
+        let wo_usize = usize::try_from(wosize).unwrap_or(usize::MAX);
+        alloc_block_internal(wo_usize, tag, AllocTarget::YoungPreferred)
     };
     to_c_val(or_raise_invalid_arg(res))
 }
@@ -1748,9 +1769,10 @@ pub unsafe extern "C" fn caml_alloc_small(wosize: usize, tag: u8) -> isize {
 /// # Safety
 /// Safe when called from an attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc_shr(wosize: usize, tag: u8) -> isize {
+pub unsafe extern "C" fn caml_alloc_shr(wosize: CamlSize, tag: u8) -> CamlValue {
+    let wo_usize = usize::try_from(wosize).unwrap_or(usize::MAX);
     to_c_val(or_raise_invalid_arg(alloc_block_internal(
-        wosize,
+        wo_usize,
         tag,
         AllocTarget::MajorOnly,
     )))
@@ -1767,7 +1789,7 @@ pub unsafe extern "C" fn caml_alloc_shr(wosize: usize, tag: u8) -> isize {
 /// # Safety
 /// Caller must root live locals across potential GC.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc_tuple(wosize: usize) -> isize {
+pub unsafe extern "C" fn caml_alloc_tuple(wosize: CamlSize) -> CamlValue {
     // SAFETY: Same invariants as `caml_alloc(wosize, 0)`.
     unsafe { caml_alloc(wosize, 0) }
 }
@@ -1783,14 +1805,15 @@ pub unsafe extern "C" fn caml_alloc_tuple(wosize: usize) -> isize {
 /// # Safety
 /// Caller must root live locals across potential GC.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc_string(len_bytes: usize) -> isize {
+pub unsafe extern "C" fn caml_alloc_string(len_bytes: CamlSize) -> CamlValue {
+    let len_usize = usize::try_from(len_bytes).unwrap_or(usize::MAX);
     let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.major_heap.alloc_string(&vec![0_u8; len_bytes])
+        guard.major_heap.alloc_string(&vec![0_u8; len_usize])
     };
     to_c_val(or_raise_invalid_arg(res))
 }
@@ -1808,20 +1831,21 @@ pub unsafe extern "C" fn caml_alloc_string(len_bytes: usize) -> isize {
 /// Caller must ensure `bytes` points to at least `len_bytes` readable bytes when `len_bytes > 0`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_alloc_initialized_string(
-    len_bytes: usize,
+    len_bytes: CamlSize,
     bytes: *const c_char,
-) -> isize {
-    let res = if len_bytes > 0 && bytes.is_null() {
+) -> CamlValue {
+    let len_usize = usize::try_from(len_bytes).unwrap_or(usize::MAX);
+    let res = if len_usize > 0 && bytes.is_null() {
         Err(OlangError::RuntimeFault {
             subsystem: "alloc",
             reason: String::from("caml_alloc_initialized_string: null source with len_bytes > 0"),
         })
     } else {
-        let slice = if len_bytes == 0 {
+        let slice = if len_usize == 0 {
             &[][..]
         } else {
-            // SAFETY: `bytes` was checked non-null and `len_bytes > 0`.
-            unsafe { core::slice::from_raw_parts(bytes.cast::<u8>(), len_bytes) }
+            // SAFETY: `bytes` was checked non-null and `len_usize > 0`.
+            unsafe { core::slice::from_raw_parts(bytes.cast::<u8>(), len_usize) }
         };
         let _ = ensure_thread_domain_ctx_ptr();
         let mut guard = global_runtime()
@@ -1844,11 +1868,12 @@ pub unsafe extern "C" fn caml_alloc_initialized_string(
 /// # Safety
 /// Caller must pass `NULL` or a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_copy_string(c_str: *const c_char) -> isize {
+pub unsafe extern "C" fn caml_copy_string(c_str: *const c_char) -> CamlValue {
     // SAFETY: `c_str` is `NULL` or NUL-terminated per contract.
     let bytes = unsafe { c_str_bytes(c_str) };
+    let len_u64 = u64::try_from(bytes.len()).unwrap_or(0);
     // SAFETY: `bytes` is a valid slice.
-    unsafe { caml_alloc_initialized_string(bytes.len(), bytes.as_ptr().cast::<c_char>()) }
+    unsafe { caml_alloc_initialized_string(len_u64, bytes.as_ptr().cast::<c_char>()) }
 }
 
 /// Boxes an IEEE-754 `double` into a `Double_tag` (`253`) block (`<caml/alloc.h>`).
@@ -1862,7 +1887,7 @@ pub unsafe extern "C" fn caml_copy_string(c_str: *const c_char) -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_copy_double(d: f64) -> isize {
+pub unsafe extern "C" fn caml_copy_double(d: f64) -> CamlValue {
     let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
@@ -1885,7 +1910,7 @@ pub unsafe extern "C" fn caml_copy_double(d: f64) -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_copy_int32(i: i32) -> isize {
+pub unsafe extern "C" fn caml_copy_int32(i: i32) -> CamlValue {
     let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
@@ -1908,7 +1933,7 @@ pub unsafe extern "C" fn caml_copy_int32(i: i32) -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_copy_int64(i: i64) -> isize {
+pub unsafe extern "C" fn caml_copy_int64(i: i64) -> CamlValue {
     let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
@@ -1923,7 +1948,7 @@ pub unsafe extern "C" fn caml_copy_int64(i: i64) -> isize {
 /// Boxes a signed `intnat` into a `Custom_tag` (`"_n"`) block (`<caml/alloc.h>`).
 ///
 /// # Arguments
-/// * `i` - Signed native word integer.
+/// * `i` - Signed 64-bit native word integer.
 ///
 /// # Returns
 /// Boxed `nativeint` `value`.
@@ -1931,14 +1956,14 @@ pub unsafe extern "C" fn caml_copy_int64(i: i64) -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_copy_nativeint(i: isize) -> isize {
+pub unsafe extern "C" fn caml_copy_nativeint(i: CamlValue) -> CamlValue {
     let _ = ensure_thread_domain_ctx_ptr();
     let res = {
         let mut guard = global_runtime()
             .inner
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        alloc_boxed_nativeint(&mut guard.major_heap, i64::try_from(i).unwrap_or(0))
+        alloc_boxed_nativeint(&mut guard.major_heap, i)
     };
     to_c_val(or_raise_invalid_arg(res))
 }
@@ -1954,11 +1979,11 @@ pub unsafe extern "C" fn caml_copy_nativeint(i: isize) -> isize {
 /// # Safety
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc_float_array(len: usize) -> isize {
+pub unsafe extern "C" fn caml_alloc_float_array(len: CamlSize) -> CamlValue {
     if len == 0 {
         return to_c_val(RuntimeValue::atom(BlockTag::Structured(0)));
     }
-    let res = Wosize::new(u64::try_from(len).unwrap_or(u64::MAX)).and_then(|wo| {
+    let res = Wosize::new(len).and_then(|wo| {
         let _ = ensure_thread_domain_ctx_ptr();
         let mut guard = global_runtime()
             .inner
@@ -1982,7 +2007,7 @@ pub unsafe extern "C" fn caml_alloc_float_array(len: usize) -> isize {
 /// # Safety
 /// Caller must ensure `v` is a valid OCaml `value`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_alloc_some(v: isize) -> isize {
+pub unsafe extern "C" fn caml_alloc_some(v: CamlValue) -> CamlValue {
     let blk = or_raise_invalid_arg(alloc_block_internal(1, 0, AllocTarget::YoungPreferred));
     // SAFETY: `blk` is a freshly allocated 1-word block.
     unsafe { write_block_words_unchecked(blk, &[from_c_val(v).raw()]) };
@@ -1997,7 +2022,7 @@ pub unsafe extern "C" fn caml_alloc_some(v: isize) -> isize {
 /// # Safety
 /// Must be called inside an active OCaml exception trap (`catch_caml_exception` / `caml_callback_exn`).
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_raise(bucket: isize) -> ! {
+pub unsafe extern "C" fn caml_raise(bucket: CamlValue) -> ! {
     // SAFETY: Caller guarantees an active `exn_handler` trap frame.
     unsafe { raise_raw_bucket_noreturn(from_c_val(bucket).raw()) }
 }
@@ -2010,7 +2035,7 @@ pub unsafe extern "C" fn caml_raise(bucket: isize) -> ! {
 /// # Safety
 /// Must be called inside an active OCaml exception trap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_raise_constant(tag: isize) -> ! {
+pub unsafe extern "C" fn caml_raise_constant(tag: CamlValue) -> ! {
     let name = extract_exn_ctor_name(from_c_val(tag));
     let bucket = alloc_exn_packet_named(&name, &[]);
     // SAFETY: Unwinding to active exception trap.
@@ -2026,7 +2051,7 @@ pub unsafe extern "C" fn caml_raise_constant(tag: isize) -> ! {
 /// # Safety
 /// Must be called inside an active OCaml exception trap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_raise_with_arg(tag: isize, arg: isize) -> ! {
+pub unsafe extern "C" fn caml_raise_with_arg(tag: CamlValue, arg: CamlValue) -> ! {
     let name = extract_exn_ctor_name(from_c_val(tag));
     let bucket = alloc_exn_packet_named(&name, &[from_c_val(arg).raw()]);
     // SAFETY: Unwinding to active exception trap.
@@ -2042,7 +2067,7 @@ pub unsafe extern "C" fn caml_raise_with_arg(tag: isize, arg: isize) -> ! {
 /// # Safety
 /// Must be called inside an active OCaml exception trap with valid `msg`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_raise_with_string(tag: isize, msg: *const c_char) -> ! {
+pub unsafe extern "C" fn caml_raise_with_string(tag: CamlValue, msg: *const c_char) -> ! {
     // SAFETY: `msg` is `NULL` or a NUL-terminated C string.
     let s = unsafe { caml_copy_string(msg) };
     // SAFETY: Unwinding to active exception trap.
@@ -2107,7 +2132,7 @@ pub unsafe extern "C" fn caml_raise_stack_overflow() -> ! {
 /// # Safety
 /// Must be called inside an active OCaml exception trap.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_raise_sys_error(msg: isize) -> ! {
+pub unsafe extern "C" fn caml_raise_sys_error(msg: CamlValue) -> ! {
     let tag = lookup_named_slot_val("Sys_error").unwrap_or(RuntimeValue::UNIT);
     // SAFETY: Unwinding to active exception trap.
     unsafe { caml_raise_with_arg(to_c_val(tag), msg) }
@@ -2167,17 +2192,10 @@ pub unsafe extern "C" fn caml_array_bound_error() -> ! {
 /// # Safety
 /// Caller must pass a valid live closure `value`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_callback(closure: isize, arg: isize) -> isize {
+pub unsafe extern "C" fn caml_callback(closure: CamlValue, arg: CamlValue) -> CamlValue {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: Delegating to `olang_rt_apply1`.
-    let res = unsafe {
-        runtime_ops::olang_rt_apply1(
-            ds,
-            i64::from_ne_bytes(closure.to_ne_bytes()),
-            i64::from_ne_bytes(arg.to_ne_bytes()),
-        )
-    };
-    isize::from_ne_bytes(res.to_ne_bytes())
+    unsafe { runtime_ops::olang_rt_apply1(ds, closure, arg) }
 }
 
 /// Applies `closure` to `arg1`, `arg2` (`<caml/callback.h>`).
@@ -2193,7 +2211,11 @@ pub unsafe extern "C" fn caml_callback(closure: isize, arg: isize) -> isize {
 /// # Safety
 /// Caller must pass a valid live closure `value`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_callback2(closure: isize, arg1: isize, arg2: isize) -> isize {
+pub unsafe extern "C" fn caml_callback2(
+    closure: CamlValue,
+    arg1: CamlValue,
+    arg2: CamlValue,
+) -> CamlValue {
     let mut pair = [arg1, arg2];
     // SAFETY: `pair` has 2 elements.
     unsafe { caml_callbackN(closure, 2, pair.as_mut_ptr()) }
@@ -2214,11 +2236,11 @@ pub unsafe extern "C" fn caml_callback2(closure: isize, arg1: isize, arg2: isize
 /// Caller must pass a valid live closure `value`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_callback3(
-    closure: isize,
-    arg1: isize,
-    arg2: isize,
-    arg3: isize,
-) -> isize {
+    closure: CamlValue,
+    arg1: CamlValue,
+    arg2: CamlValue,
+    arg3: CamlValue,
+) -> CamlValue {
     let mut triple = [arg1, arg2, arg3];
     // SAFETY: `triple` has 3 elements.
     unsafe { caml_callbackN(closure, 3, triple.as_mut_ptr()) }
@@ -2237,18 +2259,14 @@ pub unsafe extern "C" fn caml_callback3(
 /// # Safety
 /// Caller must ensure `args` points to `narg` valid `value`s.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_callbackN(closure: isize, narg: i32, args: *mut isize) -> isize {
+pub unsafe extern "C" fn caml_callbackN(
+    closure: CamlValue,
+    narg: i32,
+    args: *mut CamlValue,
+) -> CamlValue {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: Delegating to `olang_rt_apply_n`.
-    let res = unsafe {
-        runtime_ops::olang_rt_apply_n(
-            ds,
-            i64::from_ne_bytes(closure.to_ne_bytes()),
-            i64::from(narg),
-            args.cast_const().cast::<i64>(),
-        )
-    };
-    isize::from_ne_bytes(res.to_ne_bytes())
+    unsafe { runtime_ops::olang_rt_apply_n(ds, closure, i64::from(narg), args.cast_const()) }
 }
 
 /// Encodes an [`ArchCatchOutcome`] into `<caml/callback.h>` `caml_callback*_exn` return format.
@@ -2257,13 +2275,11 @@ pub unsafe extern "C" fn caml_callbackN(closure: isize, narg: i32, args: *mut is
 /// * `outcome` - [`ArchCatchOutcome`].
 ///
 /// # Returns
-/// Normal `value` or `(bucket | 2)`.
-const fn encode_exn_outcome(outcome: ArchCatchOutcome) -> isize {
+/// Normal 64-bit `value` or `(bucket | 2)`.
+const fn encode_exn_outcome(outcome: ArchCatchOutcome) -> CamlValue {
     match outcome {
-        ArchCatchOutcome::Returned(bits) => isize::from_ne_bytes(bits.to_ne_bytes()),
-        ArchCatchOutcome::Raised(bucket_bits) => {
-            isize::from_ne_bytes(bucket_bits.to_ne_bytes()) | EXCEPTION_RESULT_TAG
-        }
+        ArchCatchOutcome::Returned(bits) => bits.cast_signed(),
+        ArchCatchOutcome::Raised(bucket_bits) => bucket_bits.cast_signed() | EXCEPTION_RESULT_TAG,
     }
 }
 
@@ -2279,7 +2295,7 @@ const fn encode_exn_outcome(outcome: ArchCatchOutcome) -> isize {
 /// # Safety
 /// Caller must pass a valid live closure `value`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_callback_exn(closure: isize, arg: isize) -> isize {
+pub unsafe extern "C" fn caml_callback_exn(closure: CamlValue, arg: CamlValue) -> CamlValue {
     encode_exn_outcome(catch_caml_exception(|| {
         // SAFETY: Inside `catch_caml_exception` trap.
         from_c_val(unsafe { caml_callback(closure, arg) })
@@ -2299,7 +2315,11 @@ pub unsafe extern "C" fn caml_callback_exn(closure: isize, arg: isize) -> isize 
 /// # Safety
 /// Caller must pass a valid live closure `value`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_callback2_exn(closure: isize, arg1: isize, arg2: isize) -> isize {
+pub unsafe extern "C" fn caml_callback2_exn(
+    closure: CamlValue,
+    arg1: CamlValue,
+    arg2: CamlValue,
+) -> CamlValue {
     encode_exn_outcome(catch_caml_exception(|| {
         // SAFETY: Inside `catch_caml_exception` trap.
         from_c_val(unsafe { caml_callback2(closure, arg1, arg2) })
@@ -2321,11 +2341,11 @@ pub unsafe extern "C" fn caml_callback2_exn(closure: isize, arg1: isize, arg2: i
 /// Caller must pass a valid live closure `value`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_callback3_exn(
-    closure: isize,
-    arg1: isize,
-    arg2: isize,
-    arg3: isize,
-) -> isize {
+    closure: CamlValue,
+    arg1: CamlValue,
+    arg2: CamlValue,
+    arg3: CamlValue,
+) -> CamlValue {
     encode_exn_outcome(catch_caml_exception(|| {
         // SAFETY: Inside `catch_caml_exception` trap.
         from_c_val(unsafe { caml_callback3(closure, arg1, arg2, arg3) })
@@ -2345,7 +2365,11 @@ pub unsafe extern "C" fn caml_callback3_exn(
 /// # Safety
 /// Caller must pass `narg` readable `value`s at `args`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_callbackN_exn(closure: isize, narg: i32, args: *mut isize) -> isize {
+pub unsafe extern "C" fn caml_callbackN_exn(
+    closure: CamlValue,
+    narg: i32,
+    args: *mut CamlValue,
+) -> CamlValue {
     encode_exn_outcome(catch_caml_exception(|| {
         // SAFETY: Inside `catch_caml_exception` trap.
         from_c_val(unsafe { caml_callbackN(closure, narg, args) })
@@ -2358,12 +2382,12 @@ pub unsafe extern "C" fn caml_callbackN_exn(closure: isize, narg: i32, args: *mu
 /// * `name` - NUL-terminated registration key.
 ///
 /// # Returns
-/// Stable `*const isize` slot pointer, or `NULL` if unregistered.
+/// Stable `*const CamlValue` slot pointer, or `NULL` if unregistered.
 ///
 /// # Safety
 /// Caller must pass `NULL` or a valid NUL-terminated C string.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_named_value(name: *const c_char) -> *const isize {
+pub unsafe extern "C" fn caml_named_value(name: *const c_char) -> *const CamlValue {
     if name.is_null() {
         return ptr::null();
     }
@@ -2393,7 +2417,10 @@ pub unsafe extern "C" fn caml_named_value(name: *const c_char) -> *const isize {
 /// # Safety
 /// Caller must pass a live `String_tag` `name_val` and valid `val`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn caml_register_named_value(name_val: isize, val: isize) -> isize {
+pub unsafe extern "C" fn caml_register_named_value(
+    name_val: CamlValue,
+    val: CamlValue,
+) -> CamlValue {
     let key_rv = from_c_val(name_val);
     // SAFETY: Caller guarantees `name_val` is a `String_tag` block.
     let bytes = or_raise_invalid_arg(unsafe { key_rv.string_bytes() }).to_vec();
@@ -2444,12 +2471,16 @@ pub unsafe extern "C" fn caml_main(argv: *mut *mut c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_alloc_custom(
     ops: *const CustomOperations,
-    size: usize,
-    mem: usize,
-    max: usize,
-) -> isize {
+    size: CamlSize,
+    mem: CamlSize,
+    max: CamlSize,
+) -> CamlValue {
     let _ = max;
-    to_c_val(or_raise_invalid_arg(alloc_custom_internal(ops, size, mem)))
+    let sz_usize = usize::try_from(size).unwrap_or(usize::MAX);
+    let mem_usize = usize::try_from(mem).unwrap_or(usize::MAX);
+    to_c_val(or_raise_invalid_arg(alloc_custom_internal(
+        ops, sz_usize, mem_usize,
+    )))
 }
 
 /// Allocates a `Custom_tag` block tracking `mem` off-heap bytes (`<caml/custom.h>`).
@@ -2467,10 +2498,14 @@ pub unsafe extern "C" fn caml_alloc_custom(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_alloc_custom_mem(
     ops: *const CustomOperations,
-    size: usize,
-    mem: usize,
-) -> isize {
-    to_c_val(or_raise_invalid_arg(alloc_custom_internal(ops, size, mem)))
+    size: CamlSize,
+    mem: CamlSize,
+) -> CamlValue {
+    let sz_usize = usize::try_from(size).unwrap_or(usize::MAX);
+    let mem_usize = usize::try_from(mem).unwrap_or(usize::MAX);
+    to_c_val(or_raise_invalid_arg(alloc_custom_internal(
+        ops, sz_usize, mem_usize,
+    )))
 }
 
 /// Registers a `custom_operations` table for `Marshal` lookup by `ops->identifier` (`<caml/custom.h>`).
@@ -2507,7 +2542,7 @@ pub unsafe extern "C" fn caml_register_custom_operations(ops: *const CustomOpera
 pub unsafe extern "C" fn caml_release_runtime_system() {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is valid on the calling thread.
-    let dom = DomainId(unsafe { (*ds).domain_id });
+    let dom = unsafe { (*ds).domain_id_typed() };
     let _ = global_runtime().stw.enter_blocking_section(dom);
 }
 
@@ -2519,7 +2554,7 @@ pub unsafe extern "C" fn caml_release_runtime_system() {
 pub unsafe extern "C" fn caml_acquire_runtime_system() {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is valid on the calling thread.
-    let dom = DomainId(unsafe { (*ds).domain_id });
+    let dom = unsafe { (*ds).domain_id_typed() };
     let _ = global_runtime().stw.leave_blocking_section(dom);
 }
 
@@ -2576,10 +2611,10 @@ pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
 /// Extracts an `OcamlInt63` raw `i64` from C `value` `v` (raising `Invalid_argument` if `v` is a block).
 ///
 /// # Arguments
-/// * `v` - C `value`.
+/// * `v` - 64-bit C `value` ([`CamlValue`]).
 ///
 /// # Returns
 /// Untagged signed 63-bit integer.
-pub(crate) fn untag_c_int(v: isize) -> i64 {
+pub(crate) fn untag_c_int(v: CamlValue) -> i64 {
     or_raise_invalid_arg(from_c_val(v).to_int63().map(OcamlInt63::raw))
 }

@@ -12,7 +12,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
 pub use olang_types::compiler::{
-    GcRootLoweringMode, ObjectContainerFormat, PgoMode, TargetArchFamily, TargetCpuPolicy,
+    GcRootLoweringMode, ObjectContainerFormat, PgoMode, PointerBitWidth, TargetArchFamily,
+    TargetCpuPolicy, WasmExecModel, WasmFeatureFlag, WasmFeatureSet,
 };
 use olang_types::{
     compiler::{OptimizationLevel, TargetTriple},
@@ -43,7 +44,7 @@ impl CodegenArtifactKind {
         self.file_extension_for_format(ObjectContainerFormat::Elf)
     }
 
-    /// Returns the container-specific file extension (`"obj"` / `"asm"` on `CoffPe`, `"o"` / `"s"` on `MachO`/`Elf`).
+    /// Returns the container-specific file extension (`"obj"`/`"asm"` on `CoffPe`, `"o"`/`"s"` elsewhere).
     ///
     /// # Arguments
     /// * `fmt` - Target [`ObjectContainerFormat`].
@@ -55,11 +56,19 @@ impl CodegenArtifactKind {
         match (self, fmt) {
             (Self::LlvmIrText, _) => "ll",
             (Self::TargetAssembly, ObjectContainerFormat::CoffPe) => "asm",
-            (Self::TargetAssembly, ObjectContainerFormat::MachO | ObjectContainerFormat::Elf) => {
-                "s"
-            }
+            (
+                Self::TargetAssembly,
+                ObjectContainerFormat::MachO
+                | ObjectContainerFormat::Elf
+                | ObjectContainerFormat::Wasm,
+            ) => "s",
             (Self::NativeObject, ObjectContainerFormat::CoffPe) => "obj",
-            (Self::NativeObject, ObjectContainerFormat::MachO | ObjectContainerFormat::Elf) => "o",
+            (
+                Self::NativeObject,
+                ObjectContainerFormat::MachO
+                | ObjectContainerFormat::Elf
+                | ObjectContainerFormat::Wasm,
+            ) => "o",
         }
     }
 }
@@ -83,12 +92,14 @@ impl DebugInfoMode {
     /// * `triple` - Validated [`TargetTriple`].
     ///
     /// # Returns
-    /// [`Self::CodeViewPdb`] on [`ObjectContainerFormat::CoffPe`], or [`Self::DwarfLineTables`] on Mach-O/ELF.
+    /// [`Self::CodeViewPdb`] on [`ObjectContainerFormat::CoffPe`], or [`Self::DwarfLineTables`] on Mach-O/ELF/`WebAssembly`.
     #[must_use]
     pub fn default_for_g_flag(triple: &TargetTriple) -> Self {
         match triple.object_format() {
             ObjectContainerFormat::CoffPe => Self::CodeViewPdb,
-            ObjectContainerFormat::MachO | ObjectContainerFormat::Elf => Self::DwarfLineTables,
+            ObjectContainerFormat::MachO
+            | ObjectContainerFormat::Elf
+            | ObjectContainerFormat::Wasm => Self::DwarfLineTables,
         }
     }
 }
@@ -115,7 +126,69 @@ pub enum MlirDialectPurity {
     RequiresStandardConversion,
 }
 
-/// Specification for `< 1 ms` direct LLVM C-API synthesis of the executable `@main` startup object.
+/// Binary container and entrypoint ABI format synthesized for `olang_startup.o`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StartupBinaryFormat {
+    /// 64-bit Apple Mach-O startup object (`_LLVM_StackMaps` + C `@main`).
+    MachO64,
+    /// 64-bit System V ELF startup object (`.llvm_stackmaps` sentinel + C `@main`).
+    Elf64,
+    /// 64-bit Windows PE/COFF startup object (`uwtable(sync)` + C `@main`, zero `StackMap` globals).
+    CoffPe64,
+    /// 32-bit or 64-bit `WebAssembly` startup object (`@_start` command or `@_initialize` reactor).
+    Wasm {
+        /// `WebAssembly` execution model (`Command` vs `Reactor`).
+        exec_model: WasmExecModel,
+        /// Target linear-memory pointer bit width (`Bits32` or `Bits64`).
+        pointer_width: PointerBitWidth,
+    },
+}
+
+impl StartupBinaryFormat {
+    /// Resolves the [`StartupBinaryFormat`] for `triple` and optional explicit `wasm_exec_model`.
+    ///
+    /// # Arguments
+    /// * `triple` - Validated target [`TargetTriple`].
+    /// * `wasm_exec_model` - Optional [`WasmExecModel`] override (`None` selects `default_for_abi`).
+    ///
+    /// # Returns
+    /// Target-matched [`StartupBinaryFormat`].
+    #[must_use]
+    pub fn for_target(triple: &TargetTriple, wasm_exec_model: Option<WasmExecModel>) -> Self {
+        match triple.object_format() {
+            ObjectContainerFormat::MachO => Self::MachO64,
+            ObjectContainerFormat::Elf => Self::Elf64,
+            ObjectContainerFormat::CoffPe => Self::CoffPe64,
+            ObjectContainerFormat::Wasm => Self::Wasm {
+                exec_model: wasm_exec_model
+                    .unwrap_or_else(|| WasmExecModel::default_for_abi(triple.abi_env())),
+                pointer_width: triple.arch_family().pointer_bit_width(),
+            },
+        }
+    }
+}
+
+/// C runtime `_start` synthesis policy for [`WasmExecModel::Command`] startup objects.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WasmStartupCrtMode {
+    /// Emit both exported `@_start()` and `@main(argc, argv)` for zero-`wasi-sdk` WASI linking.
+    #[default]
+    StandaloneWasiStart,
+    /// Emit only `@main(argc, argv)` so `wasi-sdk` `crt1-command.o` supplies `_start`.
+    ExternalCrtMain,
+}
+
+/// Child-fiber dispatch policy for `WebAssembly` startup objects (`@__olang_wasm_drive_child_fiber`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WasmStartupEffectsMode {
+    /// Emit a no-op `@__olang_wasm_drive_child_fiber` so `wasm-ld --gc-sections` strips the fiber engine.
+    #[default]
+    ElidedNoop,
+    /// Emit a direct call to `@olang_rt_wasm_drive_child_fiber` for `Binaryen` `--asyncify` effect stacks.
+    DirectFiberDriver,
+}
+
+/// Specification for `< 1 ms` direct LLVM C-API synthesis of the executable startup object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StartupEntrySpec {
     /// Validated LLVM target triple for the startup object.
@@ -126,14 +199,20 @@ pub struct StartupEntrySpec {
     pub stackmap_symbol: Option<String>,
     /// Ordered per-unit initialization symbol names (`@<Unit>__init`) invoked by `@olang_program_entry`.
     pub unit_init_symbols: Vec<String>,
+    /// Optional `WebAssembly` execution model override (`None` uses [`WasmExecModel::default_for_abi`]).
+    pub wasm_exec_model: Option<WasmExecModel>,
+    /// `WebAssembly` command `_start` synthesis policy (`StandaloneWasiStart` vs `ExternalCrtMain`).
+    pub wasm_crt_mode: WasmStartupCrtMode,
+    /// `WebAssembly` child-fiber bridge policy (`ElidedNoop` vs `DirectFiberDriver`).
+    pub wasm_effects_mode: WasmStartupEffectsMode,
 }
 
 impl StartupEntrySpec {
-    /// Constructs a [`StartupEntrySpec`] for direct LLVM C-API `@main` startup object synthesis.
+    /// Constructs a [`StartupEntrySpec`] for direct LLVM C-API startup object synthesis.
     ///
     /// # Arguments
-    /// * `target_triple` - Validated target triple (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, etc.).
-    /// * `lto_mode` - Link-time optimization mode (`Disabled` or `ThinLto`).
+    /// * `target_triple` - Validated target triple (`aarch64-apple-darwin`, `wasm32-wasip1`, etc.).
+    /// * `lto_mode` - Link-time optimization mode (`Disabled`, `ThinLto`, or `FullLto`).
     /// * `stackmap_symbol` - Optional `StackMap` v3 start symbol name (`Some("__LLVM_StackMaps")`, `Some("__llvm_stackmaps")`, or `None`).
     /// * `unit_init_symbols` - Ordered `@<Unit>__init` function names.
     ///
@@ -151,7 +230,58 @@ impl StartupEntrySpec {
             lto_mode,
             stackmap_symbol,
             unit_init_symbols,
+            wasm_exec_model: None,
+            wasm_crt_mode: WasmStartupCrtMode::StandaloneWasiStart,
+            wasm_effects_mode: WasmStartupEffectsMode::ElidedNoop,
         }
+    }
+
+    /// Overrides the [`WasmExecModel`] (`Command` vs `Reactor`) on this startup specification.
+    ///
+    /// # Arguments
+    /// * `exec_model` - Explicit [`WasmExecModel`] to synthesize when targeting `WebAssembly`.
+    ///
+    /// # Returns
+    /// Updated [`StartupEntrySpec`].
+    #[must_use]
+    pub const fn with_wasm_exec_model(mut self, exec_model: WasmExecModel) -> Self {
+        self.wasm_exec_model = Some(exec_model);
+        self
+    }
+
+    /// Overrides the [`WasmStartupCrtMode`] (`StandaloneWasiStart` vs `ExternalCrtMain`).
+    ///
+    /// # Arguments
+    /// * `crt_mode` - Desired [`WasmStartupCrtMode`].
+    ///
+    /// # Returns
+    /// Updated [`StartupEntrySpec`].
+    #[must_use]
+    pub const fn with_wasm_crt_mode(mut self, crt_mode: WasmStartupCrtMode) -> Self {
+        self.wasm_crt_mode = crt_mode;
+        self
+    }
+
+    /// Overrides the [`WasmStartupEffectsMode`] (`ElidedNoop` vs `DirectFiberDriver`).
+    ///
+    /// # Arguments
+    /// * `effects_mode` - Desired [`WasmStartupEffectsMode`].
+    ///
+    /// # Returns
+    /// Updated [`StartupEntrySpec`].
+    #[must_use]
+    pub const fn with_wasm_effects_mode(mut self, effects_mode: WasmStartupEffectsMode) -> Self {
+        self.wasm_effects_mode = effects_mode;
+        self
+    }
+
+    /// Resolves the [`StartupBinaryFormat`] selected by `self.target_triple` and `self.wasm_exec_model`.
+    ///
+    /// # Returns
+    /// Resolved [`StartupBinaryFormat`].
+    #[must_use]
+    pub fn binary_format(&self) -> StartupBinaryFormat {
+        StartupBinaryFormat::for_target(&self.target_triple, self.wasm_exec_model)
     }
 }
 
@@ -170,10 +300,9 @@ pub enum FramePointerMode {
 impl FramePointerMode {
     /// Selects the baseline target [`FramePointerMode`] for `triple` at unoptimized or `-g` builds.
     ///
-    /// Returns [`Self::None`] on `x86_64` COFF/PE (`Win64` unwinds exclusively via `.pdata`/`.xdata`
-    /// and reserves `%rbp` as `ghccc` argument register #1), [`Self::AllFrames`] on POSIX `x86_64`
-    /// and `aarch64`/`arm64` for OCaml 5.4+ stack-walker profiling parity, and [`Self::OmitIfLeaf`]
-    /// on other target architectures.
+    /// Returns [`Self::None`] on `WebAssembly` (`wasm32`/`wasm64`) and `x86_64` COFF/PE (`Win64`
+    /// unwinds via `.pdata`/`.xdata` and reserves `%rbp` for `ghccc`), [`Self::AllFrames`] on POSIX
+    /// `x86_64` and `aarch64`/`arm64`, and [`Self::OmitIfLeaf`] on other target architectures.
     ///
     /// # Arguments
     /// * `triple` - Validated [`TargetTriple`] being targeted.
@@ -183,25 +312,26 @@ impl FramePointerMode {
     #[must_use]
     pub fn default_for_target(triple: &TargetTriple) -> Self {
         match (triple.arch_family(), triple.object_format()) {
-            (TargetArchFamily::X86_64, ObjectContainerFormat::CoffPe) => Self::None,
+            (TargetArchFamily::Wasm32 | TargetArchFamily::Wasm64, _)
+            | (TargetArchFamily::X86_64, ObjectContainerFormat::CoffPe) => Self::None,
             (TargetArchFamily::Aarch64 | TargetArchFamily::X86_64, _) => Self::AllFrames,
             (TargetArchFamily::Riscv64 | TargetArchFamily::Other, _) => Self::OmitIfLeaf,
         }
     }
 
-    /// Clamps `self` to [`Self::None`] on `x86_64` COFF/PE (`Win64`), where `%rbp` is reserved for
-    /// `ghccc` argument passing and stack unwinding uses `.pdata`/`.xdata` SEH tables.
+    /// Clamps `self` to [`Self::None`] on `WebAssembly` (`wasm32`/`wasm64`) and `x86_64` COFF/PE (`Win64`).
     ///
     /// # Arguments
     /// * `triple` - Validated [`TargetTriple`] being targeted.
     ///
     /// # Returns
-    /// [`Self::None`] on `Win64` COFF/PE, or `self` unchanged on all other targets.
+    /// [`Self::None`] on `WebAssembly` and `Win64` COFF/PE, or `self` unchanged on all other targets.
     #[must_use]
     pub fn clamp_for_target(self, triple: &TargetTriple) -> Self {
         if matches!(
             (triple.arch_family(), triple.object_format()),
-            (TargetArchFamily::X86_64, ObjectContainerFormat::CoffPe)
+            (TargetArchFamily::Wasm32 | TargetArchFamily::Wasm64, _)
+                | (TargetArchFamily::X86_64, ObjectContainerFormat::CoffPe)
         ) {
             Self::None
         } else {
@@ -304,12 +434,14 @@ pub struct CodegenRequest {
     pub debug_info: DebugInfoMode,
     /// Frame-pointer preservation policy.
     pub frame_pointer: FramePointerMode,
-    /// GC stack-root lowering mode (`StatepointStackmaps` vs `ShadowStackFallback`).
+    /// GC stack-root lowering mode (`StatepointStackmaps`, `ShadowStackFallback`, or `WasmLinearShadowStack`).
     pub gc_mode: GcRootLoweringMode,
     /// Link-time optimization mode (`Disabled`, `ThinLto`, or `FullLto`).
     pub lto_mode: LtoMode,
     /// Microarchitectural target CPU & SIMD/LSE feature policy.
     pub cpu_policy: TargetCpuPolicy,
+    /// Optional explicit `WebAssembly` proposal feature-set override (`None` derives from `(target_triple, cpu_policy)`).
+    pub wasm_features_override: Option<WasmFeatureSet>,
     /// Profile-guided optimization mode (`Disabled`, `InstrumentGenerate`, or `ProfileUse`).
     pub pgo_mode: PgoMode,
     /// Requested output artifact kind (`.ll`, `.s`/`.asm`, or `.o`/`.obj`).
@@ -322,9 +454,10 @@ pub struct CodegenRequest {
 pub type CodegenOptions = CodegenRequest;
 
 impl CodegenRequest {
-    /// Creates a [`CodegenRequest`] with [`DebugInfoMode::Disabled`], [`LtoMode::Disabled`],
-    /// [`GcRootLoweringMode::StatepointStackmaps`], and build-appropriate [`FramePointerMode`]
-    /// ([`FramePointerMode::None`] at `-O2`/`-O3`, target default at `-O0`/`-O1`).
+    /// Creates a [`CodegenRequest`] with target-default [`GcRootLoweringMode`] and [`FramePointerMode`].
+    ///
+    /// Defaults to [`DebugInfoMode::Disabled`], [`LtoMode::Disabled`],
+    /// [`GcRootLoweringMode::default_for_target`], and [`FramePointerMode::select_for_build`].
     ///
     /// # Arguments
     /// * `target_triple` - Validated target triple.
@@ -343,14 +476,16 @@ impl CodegenRequest {
     ) -> Self {
         let frame_pointer =
             FramePointerMode::select_for_build(&target_triple, opt_level, DebugInfoMode::Disabled);
+        let gc_mode = GcRootLoweringMode::default_for_target(&target_triple);
         Self {
             target_triple,
             opt_level,
             debug_info: DebugInfoMode::Disabled,
             frame_pointer,
-            gc_mode: GcRootLoweringMode::StatepointStackmaps,
+            gc_mode,
             lto_mode: LtoMode::Disabled,
             cpu_policy: TargetCpuPolicy::GenericBaseline,
+            wasm_features_override: None,
             pgo_mode: PgoMode::Disabled,
             artifact_kind,
             source_unit,
@@ -419,13 +554,26 @@ impl CodegenRequest {
     /// Overrides the [`TargetCpuPolicy`] on this request.
     ///
     /// # Arguments
-    /// * `cpu_policy` - Desired [`TargetCpuPolicy`] (`GenericBaseline`, `X86_64V3Avx2Fma`, `Arm64NeonLse`, `HostNative`, or `ExplicitCpu`).
+    /// * `cpu_policy` - Desired [`TargetCpuPolicy`].
     ///
     /// # Returns
     /// Updated [`CodegenRequest`].
     #[must_use]
     pub fn with_cpu_policy(mut self, cpu_policy: TargetCpuPolicy) -> Self {
         self.cpu_policy = cpu_policy;
+        self
+    }
+
+    /// Overrides the [`WasmFeatureSet`] forwarded to the `WebAssembly` LLVM 23 `TargetMachine`.
+    ///
+    /// # Arguments
+    /// * `features` - Explicit [`WasmFeatureSet`] override.
+    ///
+    /// # Returns
+    /// Updated [`CodegenRequest`].
+    #[must_use]
+    pub fn with_wasm_features(mut self, features: WasmFeatureSet) -> Self {
+        self.wasm_features_override = Some(features);
         self
     }
 
@@ -467,9 +615,16 @@ impl CodegenRequest {
             (LtoMode::FullLto, OptimizationLevel::O2) => "lto-pre-link<O2>",
             (LtoMode::FullLto, OptimizationLevel::O3) => "lto-pre-link<O3>",
         };
-        let gc_suffix = match self.gc_mode {
-            GcRootLoweringMode::StatepointStackmaps => ",rewrite-statepoints-for-gc,function(dce)",
-            GcRootLoweringMode::ShadowStackFallback => "",
+        let gc_suffix = if self.target_triple.object_format() == ObjectContainerFormat::Wasm {
+            ""
+        } else {
+            match self.gc_mode {
+                GcRootLoweringMode::StatepointStackmaps => {
+                    ",rewrite-statepoints-for-gc,function(dce)"
+                }
+                GcRootLoweringMode::ShadowStackFallback
+                | GcRootLoweringMode::WasmLinearShadowStack => "",
+            }
         };
         format!("{pgo_prefix}{core_pipe}{gc_suffix}")
     }

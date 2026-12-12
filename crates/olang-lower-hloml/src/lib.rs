@@ -57,6 +57,13 @@ pub mod module_object_lower;
 pub mod ocmx_lower;
 /// Maranget pattern-matrix compiler, shared `|` join blocks, `when` guards, and 5.3 `effect` arms.
 pub mod pattern_compile;
+/// `WebAssembly` `[@@wasm_export]` / `[@@wasm_import]` FFI metadata extraction and wrapper synthesis.
+pub mod wasm_ffi;
+
+pub use wasm_ffi::{
+    WasmAbiValueKind, WasmExportSpec, WasmImportSpec, WasmModuleBindingsSpec, WasmParamSpec,
+    extract_wasm_module_bindings,
+};
 
 use closure_lower::{
     ClosureParamSpec, apply_expression, collect_free_vars_expr, lift_zero_arg_thunk,
@@ -148,6 +155,10 @@ pub struct ExternalDesc {
     pub ret_ty: MlirType,
     /// Optional `[@unboxed]` / `[@untagged]` C ABI descriptor (`"f64,i32,...->f64"`).
     pub abi_sig: Option<String>,
+    /// Optional `[@@wasm_import "mod" "name"]` `(import_module, import_name)` pair.
+    pub wasm_import: Option<(String, String)>,
+    /// Whether this `[@@wasm_import]` primitive takes a sole `unit` domain lowered to `0` `WebAssembly` arguments.
+    pub wasm_unit_domain: AttrFlag,
 }
 
 /// Stateful lowering context shared across all `hloml` lowering submodules.
@@ -1011,35 +1022,41 @@ pub fn register_external_meta(
         _ => (arrow_arity, arrow_elig),
     };
     let ret_ty = MlirType::Hloml(HlomlType::Val);
-    let abi_sig = extract_external_c_abi_sig(ctx, ext.ty, &ext.attrs);
-    ctx.externals.insert(
-        name.clone(),
-        ExternalDesc {
-            primitive: prim.clone(),
-            noalloc,
-            arity,
-            ret_ty,
-            abi_sig: abi_sig.clone(),
-        },
-    );
+    let explicit_abi = extract_external_c_abi_sig(ctx, ext.ty, &ext.attrs);
+    let (abi_sig, wasm_import, wasm_unit_domain) =
+        match wasm_ffi::extract_external_wasm_import(ctx.typed, ctx.ast, ext, &[]) {
+            Some((imp, wasm_sig, sole_unit)) => (
+                explicit_abi.or(Some(wasm_sig)),
+                Some((imp.import_module, imp.import_name)),
+                if sole_unit {
+                    AttrFlag::Enabled
+                } else {
+                    AttrFlag::Disabled
+                },
+            ),
+            None => (explicit_abi, None, AttrFlag::Disabled),
+        };
+    let ext_desc = ExternalDesc {
+        primitive: prim,
+        noalloc,
+        arity,
+        ret_ty,
+        abi_sig,
+        wasm_import,
+        wasm_unit_domain,
+    };
+    ctx.externals.insert(name.clone(), ext_desc.clone());
     let stub_sym = ctx.fresh_symbol("ext_wrap");
     let effective_arity = arity.max(1);
     let arg_tys = vec![MlirType::Hloml(HlomlType::Val); effective_arity];
     let mut wrap_fb =
         FunctionBuilder::new(&stub_sym, SymbolVisibility::Private, &arg_tys, &[ret_ty]);
-    let call_args: Vec<SsaVal> = if arity == 0 {
+    let call_args: Vec<SsaVal> = if arity == 0 || ext_desc.wasm_unit_domain == AttrFlag::Enabled {
         Vec::new()
     } else {
         wrap_fb.entry_args().to_vec()
     };
-    let res = emit_hloml_external_call(
-        &mut wrap_fb,
-        &prim,
-        noalloc,
-        abi_sig.as_deref(),
-        &call_args,
-        ret_ty,
-    );
+    let res = emit_hloml_external_call(&mut wrap_fb, &ext_desc, &call_args, ret_ty);
     wrap_fb.func_return(&[res]);
     ctx.module_builder.add_function(wrap_fb.finish());
 
@@ -1066,13 +1083,11 @@ pub fn register_external_meta(
     (name, cl)
 }
 
-/// Emits `hloml.external_call` carrying an optional `@@abi:<sig>` suffix for `[@unboxed]` / `[@untagged]` C stubs.
+/// Emits `hloml.external_call` carrying optional `@@abi:<sig>` and `[@@wasm_import]` metadata.
 ///
 /// # Arguments
 /// * `fb` - Active [`FunctionBuilder`].
-/// * `prim` - Native C symbol name.
-/// * `noalloc` - `[@@noalloc]` [`AttrFlag`].
-/// * `abi_sig` - Optional `[@unboxed]`/`[@untagged]` ABI signature string.
+/// * `ext` - Resolved [`ExternalDesc`].
 /// * `args` - Lowered argument [`SsaVal`]s.
 /// * `ret_ty` - Lowered return [`MlirType`].
 ///
@@ -1080,18 +1095,40 @@ pub fn register_external_meta(
 /// Result [`SsaVal`].
 fn emit_hloml_external_call(
     fb: &mut FunctionBuilder,
-    prim: &str,
-    noalloc: AttrFlag,
-    abi_sig: Option<&str>,
+    ext: &ExternalDesc,
     args: &[SsaVal],
     ret_ty: MlirType,
 ) -> SsaVal {
-    if let Some(sig) = abi_sig {
-        let encoded = format!("{prim}@@abi:{sig}");
-        fb.hloml().external_call(&encoded, noalloc, args, ret_ty)
-    } else {
-        fb.hloml().external_call(prim, noalloc, args, ret_ty)
+    let encoded_prim = ext.abi_sig.as_ref().map_or_else(
+        || ext.primitive.clone(),
+        |sig| format!("{}@@abi:{sig}", ext.primitive),
+    );
+    if let Some((imp_mod, imp_name)) = &ext.wasm_import {
+        let call_ops: &[SsaVal] = if ext.wasm_unit_domain == AttrFlag::Enabled {
+            &[]
+        } else {
+            args
+        };
+        return fb.emit_op1(
+            "hloml.external_call",
+            call_ops,
+            vec![
+                (String::from("primitive"), MlirAttr::Str(encoded_prim)),
+                (String::from("noalloc"), MlirAttr::Flag(ext.noalloc)),
+                (
+                    String::from("wasm_import_module"),
+                    MlirAttr::Str(imp_mod.clone()),
+                ),
+                (
+                    String::from("wasm_import_name"),
+                    MlirAttr::Str(imp_name.clone()),
+                ),
+            ],
+            ret_ty,
+        );
     }
+    fb.hloml()
+        .external_call(&encoded_prim, ext.noalloc, args, ret_ty)
 }
 
 /// Classifies a single `external` parameter or return [`TypeExprId`] under `[@unboxed]` / `[@untagged]`.
@@ -1614,14 +1651,7 @@ pub fn try_lower_builtin_call(
         for a in args {
             eval_args.push(lower_expr(ctx, fb, a.expr)?);
         }
-        return Ok(Some(emit_hloml_external_call(
-            fb,
-            &ext.primitive,
-            ext.noalloc,
-            ext.abi_sig.as_deref(),
-            &eval_args,
-            res_ty,
-        )));
+        return Ok(Some(emit_hloml_external_call(fb, &ext, &eval_args, res_ty)));
     }
 
     if mod_prefix.is_none() && !ctx.val_env.contains_key(&name) {
@@ -4628,6 +4658,7 @@ pub fn lower_typed_module_with_ocmx(
     let mut module_spec = std::mem::take(&mut ctx.module_builder).finish();
     module_spec.functions.push(entry_spec);
     let ocmx_exports = emit_public_ocmx_exports(&unit_sym, &ctx, typed, &mut module_spec);
+    wasm_ffi::emit_wasm_export_wrappers(&unit_sym, &ctx, typed, unit, &mut module_spec)?;
     Ok((module_spec, ocmx_exports))
 }
 

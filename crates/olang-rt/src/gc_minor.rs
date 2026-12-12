@@ -6,16 +6,17 @@
 
 use std::collections::BTreeSet;
 use std::sync::RwLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
 
-use crate::domain::{CamlDomainState, CamlRootsBlock, STW_INTERRUPT_LIMIT};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock, STW_INTERRUPT_LIMIT};
 use crate::frametable::{
     CallSiteRecord, CompactCallSiteEntry, CompactLocKind, CompactStackMapLoc, DerivedPointerFixup,
     DerivedSlotRelocation, FrameUnwindCursor, GcRelocationPair, IndexSortState, SavedCsrSlot,
-    StackMapArch, StackMapLocation, StackMapSectionParser, StackSlotBase, UnwoundFrame,
-    apply_post_promotion_fixups, resolve_frame_slot_ptr,
+    ShadowStackRootMode, StackMapArch, StackMapLocation, StackMapSectionParser, StackSlotBase,
+    UnwoundFrame, apply_post_promotion_fixups, resolve_frame_slot_ptr,
 };
 use crate::gc_major::{MajorGcPhase, MajorHeap};
 use crate::ports::OsMemoryPort;
@@ -79,16 +80,6 @@ struct CompactSiteIndex {
     sort_state: IndexSortState,
     /// Target [`StackMapArch`] used to encode/decode 16-bit CSR bitmasks.
     arch: StackMapArch,
-}
-
-impl Default for CompactSiteIndex {
-    fn default() -> Self {
-        Self {
-            sites: Vec::new(),
-            sort_state: IndexSortState::Sorted,
-            arch: StackMapArch::current_host(),
-        }
-    }
 }
 
 /// Per-frame coordinates passed into [`FrametableRegistry::collect_entry_slots_for_frame`].
@@ -980,7 +971,7 @@ mod elf_aarch64_unwind {
 }
 
 /// Compact flat registry indexing all `@olang_frametable_*` and `.llvm_stackmaps` descriptors by `return_pc`.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FrametableRegistry {
     /// Flat contiguous `24`-byte call-site descriptors lazily sorted before binary search.
     entries: RwLock<CompactSiteIndex>,
@@ -990,6 +981,14 @@ pub struct FrametableRegistry {
     derived_pairs: Vec<DerivedSlotRelocation>,
     /// Deduplicated in-memory section addresses registered via `@olang_rt_register_llvm_stackmaps`.
     registered_stackmap_sections: BTreeSet<usize>,
+    /// Lock-free indicator active when all mutator roots are registered via exact `CamlRootsBlock` frames.
+    exact_shadow_stack_active: AtomicBool,
+}
+
+impl Default for FrametableRegistry {
+    fn default() -> Self {
+        Self::with_arch(StackMapArch::current_host())
+    }
 }
 
 impl FrametableRegistry {
@@ -1020,7 +1019,46 @@ impl FrametableRegistry {
             locs: Vec::new(),
             derived_pairs: Vec::new(),
             registered_stackmap_sections: BTreeSet::new(),
+            exact_shadow_stack_active: AtomicBool::new(
+                ShadowStackRootMode::target_default().is_exact(),
+            ),
         }
+    }
+
+    /// Returns `true` when [`ShadowStackRootMode::ExactShadowStackActive`] is enabled on this registry.
+    ///
+    /// # Returns
+    /// `true` when minor/major GC may skip conservative native stack and nursery word scans.
+    #[must_use]
+    pub fn is_exact_shadow_stack_mode(&self) -> bool {
+        self.exact_shadow_stack_active.load(Ordering::Acquire)
+    }
+
+    /// Returns the active [`ShadowStackRootMode`] configured on this registry.
+    ///
+    /// # Returns
+    /// [`ShadowStackRootMode::ExactShadowStackActive`] or [`ShadowStackRootMode::ConservativeFallback`].
+    #[must_use]
+    pub fn shadow_stack_root_mode(&self) -> ShadowStackRootMode {
+        if self.is_exact_shadow_stack_mode() {
+            ShadowStackRootMode::ExactShadowStackActive
+        } else {
+            ShadowStackRootMode::ConservativeFallback
+        }
+    }
+
+    /// Updates the [`ShadowStackRootMode`] of this registry atomically (`Release` store).
+    ///
+    /// # Arguments
+    /// * `mode` - Desired [`ShadowStackRootMode`].
+    pub fn set_shadow_stack_root_mode(&self, mode: ShadowStackRootMode) {
+        self.exact_shadow_stack_active
+            .store(mode.is_exact(), Ordering::Release);
+    }
+
+    /// Enables [`ShadowStackRootMode::ExactShadowStackActive`] on this registry (`@olang_rt_enable_exact_shadow_stack_gc`).
+    pub fn enable_exact_shadow_stack_mode(&self) {
+        self.set_shadow_stack_root_mode(ShadowStackRootMode::ExactShadowStackActive);
     }
 
     /// Returns the current [`IndexSortState`] without triggering lazy sorting.
@@ -1657,9 +1695,10 @@ impl FrametableRegistry {
                 let fsize = usize::try_from(entry.frame_size_bytes).unwrap_or(0);
                 let base_fp = match arch {
                     StackMapArch::Aarch64 => call_sp.saturating_add(fsize.saturating_sub(16)),
-                    StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
-                        call_sp.saturating_add(fsize.saturating_sub(8))
-                    }
+                    StackMapArch::X86_64
+                    | StackMapArch::X86_64Win64
+                    | StackMapArch::Wasm32
+                    | StackMapArch::Wasm64 => call_sp.saturating_add(fsize.saturating_sub(8)),
                 };
                 let ctx = FrameSlotContext {
                     call_sp,
@@ -1673,9 +1712,10 @@ impl FrametableRegistry {
                 }
                 let next_pc_slot = match arch {
                     StackMapArch::Aarch64 => call_sp.saturating_add(fsize.saturating_sub(8)),
-                    StackMapArch::X86_64 | StackMapArch::X86_64Win64 => {
-                        call_sp.saturating_add(fsize)
-                    }
+                    StackMapArch::X86_64
+                    | StackMapArch::X86_64Win64
+                    | StackMapArch::Wasm32
+                    | StackMapArch::Wasm64 => call_sp.saturating_add(fsize),
                 };
                 let stepped = next_pc_slot.max(cursor.saturating_add(8));
                 let fp_slot = stepped.saturating_sub(8);
@@ -2042,7 +2082,8 @@ pub unsafe fn collect_c_local_roots(
                 .tables
                 .get(t_idx)
                 .copied()
-                .unwrap_or(core::ptr::null_mut());
+                .unwrap_or_default()
+                .as_mut_ptr();
             if nitems > 0 && tbl_ptr.is_null() {
                 return Err(OlangError::RuntimeFault {
                     subsystem: "gc-roots",
@@ -2058,7 +2099,7 @@ pub unsafe fn collect_c_local_roots(
             }
             t_idx = t_idx.saturating_add(1);
         }
-        cur = frame.next;
+        cur = frame.next.as_mut_ptr();
     }
     Ok(())
 }
@@ -2329,9 +2370,7 @@ pub unsafe fn try_alloc_young(
     if wosize.words() > MAX_YOUNG_WOSIZE {
         return Ok(None);
     }
-    let limit = domain_state
-        .young_limit
-        .load(std::sync::atomic::Ordering::Acquire);
+    let limit = domain_state.young_limit.load(Ordering::Acquire);
     if limit == STW_INTERRUPT_LIMIT {
         return Ok(None);
     }
@@ -2347,8 +2386,8 @@ pub unsafe fn try_alloc_young(
 
     // SAFETY: `new_addr >= young_limit >= young_start` and `cur_addr <= young_end`, so `young_ptr.sub(total_words)`
     // lies strictly within the domain's mapped minor arena.
-    let hdr_ptr = unsafe { domain_state.young_ptr.sub(total_words) };
-    domain_state.young_ptr = hdr_ptr;
+    let hdr_ptr = unsafe { domain_state.young_ptr.as_mut_ptr().sub(total_words) };
+    domain_state.young_ptr = AbiPtr64::from_mut_ptr(hdr_ptr);
     let hdr = GcHeaderWord::encode(wosize, GcColor::Zero, tag);
     // SAFETY: `hdr_ptr` has `total_words` writable words inside the minor arena.
     let val = unsafe { RuntimeValue::init_block_at(hdr_ptr, hdr, fill_word)? };
@@ -2553,7 +2592,7 @@ pub unsafe fn collect_minor_with_sink<S: MinorPromotionSink>(
         unsafe { fiber.collect_root_slots(roots.frametables, &mut slot_ptrs)? };
     }
     // SAFETY: Caller guarantees `domain_state.local_roots` forms a valid `CamlRootsBlock` chain.
-    unsafe { collect_c_local_roots(domain_state.local_roots, &mut slot_ptrs)? };
+    unsafe { collect_c_local_roots(domain_state.local_roots.as_mut_ptr(), &mut slot_ptrs)? };
     roots.globals.collect_slots(&mut slot_ptrs);
     roots.remembered_set.collect_slots(&mut slot_ptrs);
     slot_ptrs.extend_from_slice(roots.extra_root_slots);

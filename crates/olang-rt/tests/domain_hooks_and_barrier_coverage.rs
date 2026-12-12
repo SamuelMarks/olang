@@ -188,10 +188,7 @@ fn single_domain_barrier_and_domain_hooks_covered() -> OlangResult<()> {
         let _ = caml_domain_state_ptr();
         let shr_cell = caml_alloc_shr(1, 0);
         let y_first = caml_alloc_small(1, 0);
-        caml_modify(
-            from_c_val(shr_cell).as_block_ptr()?.cast::<isize>(),
-            y_first,
-        );
+        caml_modify(from_c_val(shr_cell).as_block_ptr()?.cast::<i64>(), y_first);
     }
 
     let attached_second = std::thread::spawn(|| {
@@ -211,9 +208,9 @@ fn single_domain_barrier_and_domain_hooks_covered() -> OlangResult<()> {
         let shr_cell = caml_alloc_shr(1, 0);
         let y_val = caml_alloc_small(1, 0);
         let y_dst = caml_alloc_small(1, 0);
-        caml_modify(from_c_val(shr_cell).as_block_ptr()?.cast::<isize>(), 1);
-        caml_modify(from_c_val(y_dst).as_block_ptr()?.cast::<isize>(), y_val);
-        caml_modify(from_c_val(shr_cell).as_block_ptr()?.cast::<isize>(), y_val);
+        caml_modify(from_c_val(shr_cell).as_block_ptr()?.cast::<i64>(), 1);
+        caml_modify(from_c_val(y_dst).as_block_ptr()?.cast::<i64>(), y_val);
+        caml_modify(from_c_val(shr_cell).as_block_ptr()?.cast::<i64>(), y_val);
 
         let dls_key = from_c_val(caml_alloc_shr(1, 0));
         write_block_words_unchecked(dls_key, &[tag_int(11).cast_unsigned()]);

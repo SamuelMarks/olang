@@ -27,8 +27,10 @@ pub use ocmx::{
 pub use port::{
     CodegenArtifactKind, CodegenOptions, CodegenOutput, CodegenRequest, DebugInfoMode,
     FramePointerMode, GcRootLoweringMode, LlvmIrModule, LlvmTargetPort, LtoMode, MlirDialectPurity,
-    MockCodegenFault, MockLlvmTarget, ObjectContainerFormat, PgoMode, SourceUnitMetadata,
-    StartupEntrySpec, TargetArchFamily, TargetCpuPolicy, compile_llvm_dialect_module,
+    MockCodegenFault, MockLlvmTarget, ObjectContainerFormat, PgoMode, PointerBitWidth,
+    SourceUnitMetadata, StartupBinaryFormat, StartupEntrySpec, TargetArchFamily, TargetCpuPolicy,
+    WasmExecModel, WasmFeatureFlag, WasmFeatureSet, WasmStartupCrtMode, WasmStartupEffectsMode,
+    compile_llvm_dialect_module,
 };
 
 /// Returns the canonical Cargo package identifier for [`olang_codegen`](crate).

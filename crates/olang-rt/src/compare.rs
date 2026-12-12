@@ -3,12 +3,14 @@
 //!
 //! Implements `caml_compare`, `caml_equal`, and `caml_hash` for `olang-rt`.
 
+use core::ffi::{CStr, c_void};
 use std::collections::{BTreeSet, VecDeque};
 use std::ffi::c_char;
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
 
+use crate::domain::AbiPtr64;
 use crate::value::{CONT_TAG_BYTE, RuntimeValue};
 
 /// Sentinel returned by `custom_operations::compare` when operands are IEEE-unordered (`NaN`).
@@ -19,9 +21,9 @@ pub const CAML_CUSTOM_UNORDERED: i32 = i32::MIN;
 #[derive(Clone, Copy, Debug)]
 pub struct CustomFixedLength {
     /// Serialized byte size on 32-bit architectures.
-    pub bsize_32: isize,
+    pub bsize_32: i64,
     /// Serialized byte size on 64-bit architectures.
-    pub bsize_64: isize,
+    pub bsize_64: i64,
 }
 
 /// C-ABI `struct custom_operations` virtual method table matching `<caml/custom.h>`.
@@ -31,17 +33,17 @@ pub struct CustomOperations {
     /// NUL-terminated custom type identifier (e.g. `"_i"`, `"_j"`, `"_n"`).
     pub identifier: *const c_char,
     /// Optional GC sweep finalizer (`void (*finalize)(value v)`).
-    pub finalize: Option<unsafe extern "C" fn(isize)>,
+    pub finalize: Option<unsafe extern "C" fn(i64)>,
     /// Optional structural comparison hook (`int (*compare)(value v1, value v2)`).
-    pub compare: Option<unsafe extern "C" fn(isize, isize) -> i32>,
+    pub compare: Option<unsafe extern "C" fn(i64, i64) -> i32>,
     /// Optional structural hash hook (`intnat (*hash)(value v)`).
-    pub hash: Option<unsafe extern "C" fn(isize) -> isize>,
+    pub hash: Option<unsafe extern "C" fn(i64) -> i64>,
     /// Optional `Marshal` serializer hook (`void (*serialize)(value v, uintnat *b32, uintnat *b64)`).
-    pub serialize: Option<unsafe extern "C" fn(isize, *mut usize, *mut usize)>,
+    pub serialize: Option<unsafe extern "C" fn(i64, *mut u64, *mut u64)>,
     /// Optional `Marshal` deserializer hook (`uintnat (*deserialize)(void *dst)`).
-    pub deserialize: Option<unsafe extern "C" fn(*mut libc::c_void) -> usize>,
+    pub deserialize: Option<unsafe extern "C" fn(*mut c_void) -> u64>,
     /// Optional cross-type scalar comparison hook (`int (*compare_ext)(value v1, value v2)`).
-    pub compare_ext: Option<unsafe extern "C" fn(isize, isize) -> i32>,
+    pub compare_ext: Option<unsafe extern "C" fn(i64, i64) -> i32>,
     /// Optional fixed serialized byte-length descriptor.
     pub fixed_length: *const CustomFixedLength,
 }
@@ -65,6 +67,22 @@ pub enum StructuralOrdering {
 }
 
 impl StructuralOrdering {
+    /// Converts a standard total [`core::cmp::Ordering`] into [`Self`].
+    ///
+    /// # Arguments
+    /// * `ord` - Standard three-way [`core::cmp::Ordering`].
+    ///
+    /// # Returns
+    /// Corresponding [`StructuralOrdering`].
+    #[must_use]
+    pub const fn from_ordering(ord: core::cmp::Ordering) -> Self {
+        match ord {
+            core::cmp::Ordering::Less => Self::Less,
+            core::cmp::Ordering::Equal => Self::Equal,
+            core::cmp::Ordering::Greater => Self::Greater,
+        }
+    }
+
     /// Converts a signed integer result (`< 0`, `0`, `> 0`, or [`CAML_CUSTOM_UNORDERED`]) into [`Self`].
     ///
     /// # Arguments
@@ -119,11 +137,8 @@ pub enum FloatNanPolicy {
 /// [`StructuralOrdering`].
 #[must_use]
 pub fn compare_f64(lhs: f64, rhs: f64, policy: FloatNanPolicy) -> StructuralOrdering {
-    match lhs.partial_cmp(&rhs) {
-        Some(core::cmp::Ordering::Less) => StructuralOrdering::Less,
-        Some(core::cmp::Ordering::Greater) => StructuralOrdering::Greater,
-        Some(core::cmp::Ordering::Equal) => StructuralOrdering::Equal,
-        None => match policy {
+    lhs.partial_cmp(&rhs).map_or_else(
+        || match policy {
             FloatNanPolicy::Ieee754 => StructuralOrdering::Unordered,
             FloatNanPolicy::TotalOrder => match (lhs.is_nan(), rhs.is_nan()) {
                 (true, true) => StructuralOrdering::Equal,
@@ -131,7 +146,8 @@ pub fn compare_f64(lhs: f64, rhs: f64, policy: FloatNanPolicy) -> StructuralOrde
                 (false, _) => StructuralOrdering::Greater,
             },
         },
-    }
+        StructuralOrdering::from_ordering,
+    )
 }
 
 /// Assigns a canonical rank to block tags when comparing heterogeneous blocks structurally.
@@ -169,9 +185,9 @@ unsafe fn compare_custom_blocks(
     let p1 = v1.as_block_ptr()?;
     let p2 = v2.as_block_ptr()?;
     // SAFETY: Caller guarantees word 0 of each `Custom_tag` block holds `*const CustomOperations`.
-    let ops1 = unsafe { p1.cast::<*const CustomOperations>().read() };
+    let ops1 = AbiPtr64::<CustomOperations>::from_raw_u64(unsafe { p1.read() }).as_const_ptr();
     // SAFETY: Same for `p2`.
-    let ops2 = unsafe { p2.cast::<*const CustomOperations>().read() };
+    let ops2 = AbiPtr64::<CustomOperations>::from_raw_u64(unsafe { p2.read() }).as_const_ptr();
     if ops1.is_null() || ops2.is_null() {
         return Err(OlangError::RuntimeFault {
             subsystem: "compare",
@@ -190,9 +206,11 @@ unsafe fn compare_custom_blocks(
                 reason: String::from("compare: custom_operations has null identifier"),
             });
         }
-        // SAFETY: Both `id1` and `id2` are valid C strings.
-        let cmp = unsafe { libc::strcmp(id1, id2) };
-        return Ok(StructuralOrdering::from_c_int(cmp));
+        // SAFETY: Both `id1` and `id2` are valid NUL-terminated C strings.
+        let s1 = unsafe { CStr::from_ptr(id1).to_bytes() };
+        // SAFETY: Same for `id2`.
+        let s2 = unsafe { CStr::from_ptr(id2).to_bytes() };
+        return Ok(StructuralOrdering::from_ordering(s1.cmp(s2)));
     }
     // SAFETY: `ops1` was checked non-null.
     let Some(cmp_fn) = (unsafe { (*ops1).compare }) else {
@@ -201,8 +219,8 @@ unsafe fn compare_custom_blocks(
             reason: String::from("compare: abstract value"),
         });
     };
-    let raw1 = isize::from_ne_bytes(v1.raw().to_ne_bytes());
-    let raw2 = isize::from_ne_bytes(v2.raw().to_ne_bytes());
+    let raw1 = v1.raw().cast_signed();
+    let raw2 = v2.raw().cast_signed();
     // SAFETY: `v1` and `v2` share the same `CustomOperations` vtable `ops1`.
     let c_res = unsafe { cmp_fn(raw1, raw2) };
     if c_res == CAML_CUSTOM_UNORDERED && policy == FloatNanPolicy::TotalOrder {
@@ -456,13 +474,14 @@ unsafe fn compare_values_slow(
                 if hb.tag == BlockTag::Custom {
                     let pb = b.as_block_ptr()?;
                     // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
-                    let ops = unsafe { pb.cast::<*const CustomOperations>().read() };
+                    let ops = AbiPtr64::<CustomOperations>::from_raw_u64(unsafe { pb.read() })
+                        .as_const_ptr();
                     if !ops.is_null()
                         // SAFETY: `ops` is non-null.
                         && let Some(ext_fn) = unsafe { (*ops).compare_ext }
                     {
-                        let ca = isize::from_ne_bytes(a.raw().to_ne_bytes());
-                        let cb = isize::from_ne_bytes(b.raw().to_ne_bytes());
+                        let ca = a.raw().cast_signed();
+                        let cb = b.raw().cast_signed();
                         // SAFETY: Invoking registered `compare_ext(imm, custom)`.
                         return Ok(StructuralOrdering::from_c_int(unsafe { ext_fn(ca, cb) }));
                     }
@@ -480,13 +499,14 @@ unsafe fn compare_values_slow(
                 if ha.tag == BlockTag::Custom {
                     let pa = a.as_block_ptr()?;
                     // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
-                    let ops = unsafe { pa.cast::<*const CustomOperations>().read() };
+                    let ops = AbiPtr64::<CustomOperations>::from_raw_u64(unsafe { pa.read() })
+                        .as_const_ptr();
                     if !ops.is_null()
                         // SAFETY: `ops` is non-null.
                         && let Some(ext_fn) = unsafe { (*ops).compare_ext }
                     {
-                        let ca = isize::from_ne_bytes(a.raw().to_ne_bytes());
-                        let cb = isize::from_ne_bytes(b.raw().to_ne_bytes());
+                        let ca = a.raw().cast_signed();
+                        let cb = b.raw().cast_signed();
                         // SAFETY: Invoking registered `compare_ext(custom, imm)`.
                         return Ok(StructuralOrdering::from_c_int(unsafe { ext_fn(ca, cb) }));
                     }
@@ -744,12 +764,13 @@ pub unsafe fn seeded_hash(
                 remaining_nodes = remaining_nodes.saturating_sub(1);
                 let p = v.as_block_ptr()?;
                 // SAFETY: Word 0 of `Custom_tag` holds `*const CustomOperations`.
-                let ops = unsafe { p.cast::<*const CustomOperations>().read() };
+                let ops =
+                    AbiPtr64::<CustomOperations>::from_raw_u64(unsafe { p.read() }).as_const_ptr();
                 if !ops.is_null()
                     // SAFETY: `ops` is non-null.
                     && let Some(hash_fn) = unsafe { (*ops).hash }
                 {
-                    let cv = isize::from_ne_bytes(v.raw().to_ne_bytes());
+                    let cv = v.raw().cast_signed();
                     // SAFETY: Invoking registered `ops->hash(v)`.
                     let ch = unsafe { hash_fn(cv) };
                     let [b0, b1, b2, b3, ..] = ch.to_le_bytes();
