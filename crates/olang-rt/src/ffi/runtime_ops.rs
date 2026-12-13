@@ -67,11 +67,16 @@ pub unsafe extern "C" fn olang_rt_call_gc(ds: *mut CamlDomainState, byte_size: i
     } else {
         ds
     };
+    with_thread_domain(|tctx| {
+        tctx.last_safepoint_sp
+            .store(caller_sp, std::sync::atomic::Ordering::Release);
+    });
     // SAFETY: `active_ds` is non-null and valid on the current thread.
     let dom = unsafe { (*active_ds).domain_id_typed() };
     let _ = global_runtime().stw.poll_safepoint(dom);
     or_raise_invalid_arg(promote_current_domain_minor());
     super::maybe_trigger_auto_major_at_safepoint(caller_sp);
+    super::signals::poll_and_deliver_pending_signals();
 }
 
 /// Allocates a major-heap block directly from an encoded `GcHeaderWord` (`@olang_rt_alloc_shr`).
@@ -1761,7 +1766,9 @@ pub unsafe extern "C" fn caml_hash(
 ///
 /// # Safety
 /// Caller must pass a live OCaml list `RuntimeValue`.
-unsafe fn parse_marshal_flag_list(mut list_val: RuntimeValue) -> OlangResult<MarshalOptions> {
+pub(super) unsafe fn parse_marshal_flag_list(
+    mut list_val: RuntimeValue,
+) -> OlangResult<MarshalOptions> {
     let mut ords = Vec::new();
     while list_val.is_block() {
         // SAFETY: Cons cell `[hd, tl]`.
@@ -1879,6 +1886,14 @@ pub unsafe extern "C" fn caml_input_value_from_bytes(buff: CamlValue, ofs: CamlV
     let val = or_raise_invalid_arg(with_global_inner(|inner| {
         unmarshal_from_slice(&bytes, ofs_u, &mut inner.major_heap)
     }));
+    // SAFETY: `val` is either immediate (`read_header` returns `Err` -> `0` words) or a freshly allocated `MajorHeap` block.
+    let words = unsafe { val.read_header() }.map_or(0, |hdr| hdr.wosize_words);
+    super::memprof::maybe_sample_allocation(
+        val,
+        words,
+        false,
+        super::memprof::MemprofAllocSource::Marshal,
+    );
     to_c_val(val)
 }
 
@@ -1929,6 +1944,62 @@ pub unsafe extern "C" fn caml_marshal_data_size(buff: CamlValue, ofs: CamlValue)
     ))
 }
 
+/// Serializes `v` to output channel `chan` (`Marshal.to_channel`).
+///
+/// # Arguments
+/// * `chan` - Tagged output channel handle.
+/// * `v` - Root `value` to serialize.
+/// * `flags` - OCaml `extern_flags list`.
+///
+/// # Returns
+/// `Val_unit`.
+///
+/// # Safety
+/// Caller must pass a valid output channel handle and live `v`, `flags`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_output_value(
+    chan: CamlValue,
+    v: CamlValue,
+    flags: CamlValue,
+) -> CamlValue {
+    super::program_entry::marshal_output_value_to_channel(chan, v, flags)
+}
+
+/// Deserializes one `Marshal` frame from input channel `chan` (`Marshal.from_channel`, **`OSEC-2026-23`**).
+///
+/// # Arguments
+/// * `chan` - Tagged input channel handle.
+///
+/// # Returns
+/// Reconstructed OCaml `value`.
+///
+/// # Safety
+/// Caller must pass a valid input channel handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_input_value(chan: CamlValue) -> CamlValue {
+    super::program_entry::marshal_input_value_from_channel(chan)
+}
+
+/// Computes payload byte length from the 20-byte `Marshal` header at `str_val[ofs]` (`stdlib/marshal.ml`).
+///
+/// # Arguments
+/// * `str_val` - `String_tag` buffer `value`.
+/// * `ofs` - Tagged byte offset.
+///
+/// # Returns
+/// Tagged payload byte count.
+///
+/// # Safety
+/// Caller must pass a live `String_tag` `str_val`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_marshal_string_data_size(
+    str_val: CamlValue,
+    ofs: CamlValue,
+) -> CamlValue {
+    // SAFETY: `String_tag` and `Bytes` share identical `String_tag` memory layout in `olang-rt`.
+    unsafe { caml_marshal_data_size(str_val, ofs) }
+}
+
 /// Starts `Runtime_events` ring buffers (`Runtime_events.start`).
 ///
 /// # Returns
@@ -1938,7 +2009,8 @@ pub unsafe extern "C" fn caml_marshal_data_size(buff: CamlValue, ofs: CamlValue)
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_runtime_events_start() -> CamlValue {
-    or_raise_invalid_arg(with_global_inner(|inner| inner.events.start(1)));
+    let ts = crate::runtime_events::monotonic_now_ns();
+    or_raise_invalid_arg(with_global_inner(|inner| inner.events.start(ts)));
     to_c_val(RuntimeValue::UNIT)
 }
 
@@ -1951,7 +2023,8 @@ pub unsafe extern "C" fn caml_runtime_events_start() -> CamlValue {
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_runtime_events_pause() -> CamlValue {
-    or_raise_invalid_arg(with_global_inner(|inner| inner.events.pause(2)));
+    let ts = crate::runtime_events::monotonic_now_ns();
+    or_raise_invalid_arg(with_global_inner(|inner| inner.events.pause(ts)));
     to_c_val(RuntimeValue::UNIT)
 }
 
@@ -1964,7 +2037,8 @@ pub unsafe extern "C" fn caml_runtime_events_pause() -> CamlValue {
 /// Safe on any attached mutator domain.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_runtime_events_resume() -> CamlValue {
-    or_raise_invalid_arg(with_global_inner(|inner| inner.events.resume(3)));
+    let ts = crate::runtime_events::monotonic_now_ns();
+    or_raise_invalid_arg(with_global_inner(|inner| inner.events.resume(ts)));
     to_c_val(RuntimeValue::UNIT)
 }
 
@@ -2131,11 +2205,12 @@ pub unsafe extern "C" fn caml_runtime_events_user_write(
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is non-null on the calling thread.
     let dom = unsafe { (*ds).domain_id_usize() };
+    let ts = crate::runtime_events::monotonic_now_ns();
     let res = with_global_inner(|inner| {
         inner
             .events
             .domain_ring_mut(dom)
-            .and_then(|ring| ring.emit_user(10, id_u32, &sub))
+            .and_then(|ring| ring.emit_user(ts, id_u32, &sub))
     });
     or_raise_invalid_arg(res);
     to_c_val(RuntimeValue::UNIT)

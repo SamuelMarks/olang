@@ -7,21 +7,25 @@ use std::path::{Path, PathBuf};
 use olang_error::{OlangError, OlangResult};
 use olang_syntax::{
     ast::{
-        AstArena, FunctorParam, ModExpr, ModPath, ModType, ModTypeName, SigItem, StructItem,
-        WithConstraint,
+        AstArena, Expr, FuncParam, FunctionExpr, FunctorParam, LocalDeclItem, ModExpr, ModPath,
+        ModType, ModTypeName, Pattern, SigItem, StructItem, TypeExpr, WithConstraint,
     },
     lexer::{TokenKind, tokenize},
     parser::{parse_implementation, parse_interface},
 };
-use olang_types::compiler::{ModExprId, ModTypeId, SigItemId, StructItemId};
+use olang_types::compiler::{
+    ExprId, ModExprId, ModTypeId, PatId, SigItemId, StructItemId, TypeExprId,
+    is_ocaml_ident_continue,
+};
 
-/// Canonical 71-unit acyclic compilation sequence from `stdlib/BUILD_ORDER.md`.
-pub const STDLIB_BUILD_ORDER: [&str; 71] = [
+/// Canonical 80-unit acyclic compilation sequence from `stdlib/BUILD_ORDER.md`.
+pub const STDLIB_BUILD_ORDER: [&str; 80] = [
     "camlinternalFormatBasics",
     "camlinternalAtomic",
     "camlinternalLazy",
     "camlinternalMod",
     "camlinternalOO",
+    "oo",
     "stdlib",
     "unit",
     "bool",
@@ -34,6 +38,7 @@ pub const STDLIB_BUILD_ORDER: [&str; 71] = [
     "int64",
     "nativeint",
     "float",
+    "complex",
     "bytes",
     "bytesLabels",
     "string",
@@ -57,6 +62,8 @@ pub const STDLIB_BUILD_ORDER: [&str; 71] = [
     "hashtbl",
     "map",
     "set",
+    "moreLabels",
+    "stdLabels",
     "buffer",
     "digest",
     "random",
@@ -64,6 +71,7 @@ pub const STDLIB_BUILD_ORDER: [&str; 71] = [
     "parsing",
     "effect",
     "atomic",
+    "type",
     "mutex",
     "condition",
     "semaphore",
@@ -88,7 +96,75 @@ pub const STDLIB_BUILD_ORDER: [&str; 71] = [
     "unixLabels",
     "str",
     "runtime_events",
+    "thread",
+    "event",
+    "dynlink",
+    "std_exit",
 ];
+
+/// Controls whether pure `module M = Target` aliases record dependency edges (`-no-alias-deps`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AliasDepsMode {
+    /// Record pure module-alias targets as dependencies (standard OCaml default).
+    #[default]
+    TrackAliasDeps,
+    /// Omit pure `module M = Target` alias targets from compile/link dependencies (`-no-alias-deps`).
+    NoAliasDeps,
+}
+
+/// Lexically scoped byte-offset interval `[start, end)` during which a local module `name` shadows external units.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ScopedModuleBinding {
+    /// Bound uppercase module identifier (`"M"`).
+    name: String,
+    /// Inclusive start byte offset in the source buffer.
+    start: usize,
+    /// Exclusive end byte offset in the source buffer.
+    end: usize,
+}
+
+/// Accumulator threaded through AST module-reference and lexical-scope traversal.
+struct DepScanContext {
+    /// Policy governing pure `module M = Target` aliases (`-no-alias-deps`).
+    alias_mode: AliasDepsMode,
+    /// Recorded local module binding intervals.
+    scopes: Vec<ScopedModuleBinding>,
+    /// Byte spans `(start, end)` of skipped pure module-alias items under [`AliasDepsMode::NoAliasDeps`].
+    skipped_alias_spans: Vec<(usize, usize)>,
+    /// Discovered free external root module names.
+    out: BTreeSet<String>,
+}
+
+/// Reports whether `name` is shadowed by a local module binding at `byte_offset`.
+///
+/// # Arguments
+/// * `scopes` - Recorded [`ScopedModuleBinding`] intervals.
+/// * `name` - Candidate uppercase module identifier.
+/// * `byte_offset` - Source byte offset of the reference.
+///
+/// # Returns
+/// `true` if `byte_offset` falls inside `[start, end)` of any binding for `name`.
+fn is_module_bound_at(scopes: &[ScopedModuleBinding], name: &str, byte_offset: usize) -> bool {
+    scopes
+        .iter()
+        .any(|s| s.name == name && byte_offset >= s.start && byte_offset < s.end)
+}
+
+/// Builds the active bound-module set at `byte_offset` from `scopes`.
+///
+/// # Arguments
+/// * `scopes` - Recorded [`ScopedModuleBinding`] intervals.
+/// * `byte_offset` - Source byte offset of the AST node.
+///
+/// # Returns
+/// Set of module names bound at `byte_offset`.
+fn bound_set_at(scopes: &[ScopedModuleBinding], byte_offset: usize) -> BTreeSet<String> {
+    scopes
+        .iter()
+        .filter(|s| byte_offset >= s.start && byte_offset < s.end)
+        .map(|s| s.name.clone())
+        .collect()
+}
 
 /// Derives the canonical OCaml uppercase compilation unit name from a file path (`foo_bar.ml` -> `"Foo_bar"`).
 ///
@@ -120,7 +196,11 @@ pub fn unit_name_from_path(path: &Path) -> OlangResult<String> {
     let mut out = String::with_capacity(stem.len());
     out.push(first.to_ascii_uppercase());
     for ch in chars {
-        out.push(ch);
+        if is_ocaml_ident_continue(ch) {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
     }
     Ok(out)
 }
@@ -152,7 +232,7 @@ fn collect_mod_path_roots(mp: &ModPath, bound: &BTreeSet<String>, out: &mut BTre
 /// * `arena` - Owning [`AstArena`].
 /// * `mt_id` - Target [`ModTypeId`].
 /// * `bound` - Locally bound module names.
-/// * `out` - Output external module set.
+/// * `ctx` - Mutable [`DepScanContext`].
 ///
 /// # Errors
 /// Returns [`OlangError`] on out-of-bounds arena indices.
@@ -160,41 +240,51 @@ fn collect_mod_type_refs(
     arena: &AstArena,
     mt_id: ModTypeId,
     bound: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
+    ctx: &mut DepScanContext,
 ) -> OlangResult<()> {
-    match &arena.get(mt_id)?.kind {
+    let mt_node = arena.get(mt_id)?;
+    let mt_end = mt_node.span.end().get();
+    match &mt_node.kind {
         ModType::Path(q) => {
             if let Some(mp) = &q.module_path {
-                collect_mod_path_roots(mp, bound, out);
+                collect_mod_path_roots(mp, bound, &mut ctx.out);
             } else if let ModTypeName::Upper(u) = &q.name
                 && !bound.contains(u.as_str())
             {
-                out.insert(u.as_str().to_owned());
+                ctx.out.insert(u.as_str().to_owned());
             }
         }
-        ModType::Alias(mp) => collect_mod_path_roots(mp, bound, out),
-        ModType::Sig(items) => collect_sig_items_refs(arena, items, bound.clone(), out)?,
+        ModType::Alias(mp) => collect_mod_path_roots(mp, bound, &mut ctx.out),
+        ModType::Sig(items) => {
+            collect_sig_items_refs(arena, items, mt_end, bound.clone(), ctx)?;
+        }
         ModType::Functor { param, result } => {
             let mut inner_bound = bound.clone();
             if let FunctorParam::Named { name, sig_ty } = param {
-                collect_mod_type_refs(arena, *sig_ty, &inner_bound, out)?;
+                collect_mod_type_refs(arena, *sig_ty, &inner_bound, ctx)?;
                 if let Some(n) = name {
+                    let sig_end = arena.get(*sig_ty)?.span.end().get();
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: n.as_str().to_owned(),
+                        start: sig_end,
+                        end: mt_end,
+                    });
                     inner_bound.insert(n.as_str().to_owned());
                 }
             }
-            collect_mod_type_refs(arena, *result, &inner_bound, out)?;
+            collect_mod_type_refs(arena, *result, &inner_bound, ctx)?;
         }
         ModType::With { base, constraints } => {
-            collect_mod_type_refs(arena, *base, bound, out)?;
+            collect_mod_type_refs(arena, *base, bound, ctx)?;
             for c in constraints {
                 if let WithConstraint::ModuleEq { target, .. }
                 | WithConstraint::ModuleSubst { target, .. } = c
                 {
-                    collect_mod_path_roots(target, bound, out);
+                    collect_mod_path_roots(target, bound, &mut ctx.out);
                 }
             }
         }
-        ModType::ModuleTypeOf(me) => collect_mod_expr_refs(arena, *me, bound, out)?,
+        ModType::ModuleTypeOf(me) => collect_mod_expr_refs(arena, *me, bound, ctx)?,
     }
     Ok(())
 }
@@ -205,7 +295,7 @@ fn collect_mod_type_refs(
 /// * `arena` - Owning [`AstArena`].
 /// * `me_id` - Target [`ModExprId`].
 /// * `bound` - Locally bound module names.
-/// * `out` - Output external module set.
+/// * `ctx` - Mutable [`DepScanContext`].
 ///
 /// # Errors
 /// Returns [`OlangError`] on out-of-bounds arena indices.
@@ -213,97 +303,147 @@ fn collect_mod_expr_refs(
     arena: &AstArena,
     me_id: ModExprId,
     bound: &BTreeSet<String>,
-    out: &mut BTreeSet<String>,
+    ctx: &mut DepScanContext,
 ) -> OlangResult<()> {
-    match &arena.get(me_id)?.kind {
-        ModExpr::Path(mp) => collect_mod_path_roots(mp, bound, out),
-        ModExpr::Struct(items) => collect_struct_items_refs(arena, items, bound.clone(), out)?,
+    let me_node = arena.get(me_id)?;
+    let me_end = me_node.span.end().get();
+    match &me_node.kind {
+        ModExpr::Path(mp) => collect_mod_path_roots(mp, bound, &mut ctx.out),
+        ModExpr::Struct(items) => {
+            collect_struct_items_refs(arena, items, me_end, bound.clone(), ctx)?;
+        }
         ModExpr::Functor { param, body } => {
             let mut inner_bound = bound.clone();
             if let FunctorParam::Named { name, sig_ty } = param {
-                collect_mod_type_refs(arena, *sig_ty, &inner_bound, out)?;
+                collect_mod_type_refs(arena, *sig_ty, &inner_bound, ctx)?;
                 if let Some(n) = name {
+                    let sig_end = arena.get(*sig_ty)?.span.end().get();
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: n.as_str().to_owned(),
+                        start: sig_end,
+                        end: me_end,
+                    });
                     inner_bound.insert(n.as_str().to_owned());
                 }
             }
-            collect_mod_expr_refs(arena, *body, &inner_bound, out)?;
+            collect_mod_expr_refs(arena, *body, &inner_bound, ctx)?;
         }
         ModExpr::Apply { functor, arg } => {
-            collect_mod_expr_refs(arena, *functor, bound, out)?;
+            collect_mod_expr_refs(arena, *functor, bound, ctx)?;
             if let Some(a) = arg {
-                collect_mod_expr_refs(arena, *a, bound, out)?;
+                collect_mod_expr_refs(arena, *a, bound, ctx)?;
             }
         }
         ModExpr::Constraint { expr, sig_ty } => {
-            collect_mod_expr_refs(arena, *expr, bound, out)?;
-            collect_mod_type_refs(arena, *sig_ty, bound, out)?;
+            collect_mod_expr_refs(arena, *expr, bound, ctx)?;
+            collect_mod_type_refs(arena, *sig_ty, bound, ctx)?;
         }
         ModExpr::Unpack { sig_ty, .. } => {
             if let Some(pkg) = sig_ty
                 && let Some(mp) = &pkg.path.module_path
             {
-                collect_mod_path_roots(mp, bound, out);
+                collect_mod_path_roots(mp, bound, &mut ctx.out);
             }
         }
     }
     Ok(())
 }
 
-/// Walks ordered [`StructItemId`]s accumulating external module references while tracking local `module` bindings.
+/// Walks ordered [`StructItemId`]s accumulating external module references while tracking scoped `module` bindings.
 ///
 /// # Arguments
 /// * `arena` - Owning [`AstArena`].
 /// * `items` - Ordered structure item handles.
+/// * `block_end` - Exclusive end byte offset of the enclosing structure or file.
 /// * `bound` - Initial locally bound module names.
-/// * `out` - Output external module set.
+/// * `ctx` - Mutable [`DepScanContext`].
 ///
 /// # Errors
 /// Returns [`OlangError`] on out-of-bounds arena indices.
 fn collect_struct_items_refs(
     arena: &AstArena,
     items: &[StructItemId],
+    block_end: usize,
     mut bound: BTreeSet<String>,
-    out: &mut BTreeSet<String>,
+    ctx: &mut DepScanContext,
 ) -> OlangResult<()> {
     for &id in items {
-        match &arena.get(id)?.kind {
+        let item_node = arena.get(id)?;
+        let item_start = item_node.span.start().get();
+        let item_end = item_node.span.end().get();
+        match &item_node.kind {
             StructItem::Module(mb) => {
-                let mut inner_bound = bound.clone();
-                for p in &mb.params {
-                    if let FunctorParam::Named { name, sig_ty } = p {
-                        collect_mod_type_refs(arena, *sig_ty, &inner_bound, out)?;
-                        if let Some(n) = name {
-                            inner_bound.insert(n.as_str().to_owned());
+                let is_pure_alias = ctx.alias_mode == AliasDepsMode::NoAliasDeps
+                    && mb.params.is_empty()
+                    && mb.sig_ty.is_none()
+                    && matches!(arena.get(mb.expr)?.kind, ModExpr::Path(_));
+                if is_pure_alias {
+                    ctx.skipped_alias_spans.push((item_start, item_end));
+                } else {
+                    let mut inner_bound = bound.clone();
+                    for p in &mb.params {
+                        if let FunctorParam::Named { name, sig_ty } = p {
+                            collect_mod_type_refs(arena, *sig_ty, &inner_bound, ctx)?;
+                            if let Some(n) = name {
+                                let sig_end = arena.get(*sig_ty)?.span.end().get();
+                                ctx.scopes.push(ScopedModuleBinding {
+                                    name: n.as_str().to_owned(),
+                                    start: sig_end,
+                                    end: item_end,
+                                });
+                                inner_bound.insert(n.as_str().to_owned());
+                            }
                         }
                     }
+                    if let Some(st) = mb.sig_ty {
+                        collect_mod_type_refs(arena, st, &inner_bound, ctx)?;
+                    }
+                    collect_mod_expr_refs(arena, mb.expr, &inner_bound, ctx)?;
                 }
-                if let Some(st) = mb.sig_ty {
-                    collect_mod_type_refs(arena, st, &inner_bound, out)?;
-                }
-                collect_mod_expr_refs(arena, mb.expr, &inner_bound, out)?;
                 if let Some(n) = &mb.name {
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: n.as_str().to_owned(),
+                        start: item_start,
+                        end: block_end,
+                    });
                     bound.insert(n.as_str().to_owned());
                 }
             }
             StructItem::RecModule(rbs) => {
                 for rb in rbs {
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: rb.name.as_str().to_owned(),
+                        start: item_start,
+                        end: block_end,
+                    });
                     bound.insert(rb.name.as_str().to_owned());
                 }
                 for rb in rbs {
-                    collect_mod_type_refs(arena, rb.sig_ty, &bound, out)?;
-                    collect_mod_expr_refs(arena, rb.expr, &bound, out)?;
+                    collect_mod_type_refs(arena, rb.sig_ty, &bound, ctx)?;
+                    collect_mod_expr_refs(arena, rb.expr, &bound, ctx)?;
                 }
             }
             StructItem::ModuleType {
                 sig_ty: Some(st), ..
             } => {
-                collect_mod_type_refs(arena, *st, &bound, out)?;
+                collect_mod_type_refs(arena, *st, &bound, ctx)?;
             }
             StructItem::Open { expr, .. } | StructItem::Include(expr) => {
-                collect_mod_expr_refs(arena, *expr, &bound, out)?;
+                collect_mod_expr_refs(arena, *expr, &bound, ctx)?;
+            }
+            StructItem::Value { bindings, .. } => {
+                for b in bindings {
+                    if let Pattern::UnpackModule { name: Some(n), .. } = &arena.get(b.pat)?.kind {
+                        ctx.scopes.push(ScopedModuleBinding {
+                            name: n.as_str().to_owned(),
+                            start: item_end,
+                            end: block_end,
+                        });
+                        bound.insert(n.as_str().to_owned());
+                    }
+                }
             }
             StructItem::Eval(_)
-            | StructItem::Value { .. }
             | StructItem::External(_)
             | StructItem::Type { .. }
             | StructItem::TypeExt(_)
@@ -318,62 +458,90 @@ fn collect_struct_items_refs(
     Ok(())
 }
 
-/// Walks ordered [`SigItemId`]s accumulating external module references while tracking local `module` specs.
+/// Walks ordered [`SigItemId`]s accumulating external module references while tracking scoped `module` specs.
 ///
 /// # Arguments
 /// * `arena` - Owning [`AstArena`].
 /// * `items` - Ordered signature item handles.
+/// * `block_end` - Exclusive end byte offset of the enclosing signature or file.
 /// * `bound` - Initial locally bound module names.
-/// * `out` - Output external module set.
+/// * `ctx` - Mutable [`DepScanContext`].
 ///
 /// # Errors
 /// Returns [`OlangError`] on out-of-bounds arena indices.
 fn collect_sig_items_refs(
     arena: &AstArena,
     items: &[SigItemId],
+    block_end: usize,
     mut bound: BTreeSet<String>,
-    out: &mut BTreeSet<String>,
+    ctx: &mut DepScanContext,
 ) -> OlangResult<()> {
     for &id in items {
-        match &arena.get(id)?.kind {
+        let item_node = arena.get(id)?;
+        let item_start = item_node.span.start().get();
+        let item_end = item_node.span.end().get();
+        match &item_node.kind {
             SigItem::Module {
                 name,
                 params,
                 sig_ty,
             } => {
-                let mut inner_bound = bound.clone();
-                for p in params {
-                    if let FunctorParam::Named {
-                        name: pn,
-                        sig_ty: pst,
-                    } = p
-                    {
-                        collect_mod_type_refs(arena, *pst, &inner_bound, out)?;
-                        if let Some(n) = pn {
-                            inner_bound.insert(n.as_str().to_owned());
+                let is_pure_alias = ctx.alias_mode == AliasDepsMode::NoAliasDeps
+                    && params.is_empty()
+                    && matches!(arena.get(*sig_ty)?.kind, ModType::Alias(_));
+                if is_pure_alias {
+                    ctx.skipped_alias_spans.push((item_start, item_end));
+                } else {
+                    let mut inner_bound = bound.clone();
+                    for p in params {
+                        if let FunctorParam::Named {
+                            name: pn,
+                            sig_ty: pst,
+                        } = p
+                        {
+                            collect_mod_type_refs(arena, *pst, &inner_bound, ctx)?;
+                            if let Some(n) = pn {
+                                let sig_end = arena.get(*pst)?.span.end().get();
+                                ctx.scopes.push(ScopedModuleBinding {
+                                    name: n.as_str().to_owned(),
+                                    start: sig_end,
+                                    end: item_end,
+                                });
+                                inner_bound.insert(n.as_str().to_owned());
+                            }
                         }
                     }
+                    collect_mod_type_refs(arena, *sig_ty, &inner_bound, ctx)?;
                 }
-                collect_mod_type_refs(arena, *sig_ty, &inner_bound, out)?;
                 if let Some(n) = name {
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: n.as_str().to_owned(),
+                        start: item_start,
+                        end: block_end,
+                    });
                     bound.insert(n.as_str().to_owned());
                 }
             }
             SigItem::RecModule(rbs) => {
                 for (n, _) in rbs {
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: n.as_str().to_owned(),
+                        start: item_start,
+                        end: block_end,
+                    });
                     bound.insert(n.as_str().to_owned());
                 }
                 for (_, st) in rbs {
-                    collect_mod_type_refs(arena, *st, &bound, out)?;
+                    collect_mod_type_refs(arena, *st, &bound, ctx)?;
                 }
             }
             SigItem::ModuleType {
                 sig_ty: Some(st), ..
             } => {
-                collect_mod_type_refs(arena, *st, &bound, out)?;
+                collect_mod_type_refs(arena, *st, &bound, ctx)?;
             }
-            SigItem::Open { path, .. } => collect_mod_path_roots(path, &bound, out),
-            SigItem::Include(st) => collect_mod_type_refs(arena, *st, &bound, out)?,
+            SigItem::Open { path, .. } => collect_mod_path_roots(path, &bound, &mut ctx.out),
+            SigItem::Include(st) => collect_mod_type_refs(arena, *st, &bound, ctx)?,
             SigItem::Value { .. }
             | SigItem::External(_)
             | SigItem::Type { .. }
@@ -389,25 +557,212 @@ fn collect_sig_items_refs(
     Ok(())
 }
 
-/// Scans lexical tokens for dotted root module prefixes `M.` while ignoring locally defined `module M` names.
+/// Records scoped module parameters (`(module M : S)`) inside `params` across `[sig_end, scope_end)`.
+///
+/// # Arguments
+/// * `arena` - Owning [`AstArena`].
+/// * `params` - Formal function parameters.
+/// * `scope_end` - Exclusive end byte offset of the enclosing function or binding.
+/// * `ctx` - Mutable [`DepScanContext`].
+///
+/// # Errors
+/// Returns [`OlangError`] on out-of-bounds arena handles.
+fn collect_func_params_module_scopes(
+    arena: &AstArena,
+    params: &[FuncParam],
+    scope_end: usize,
+    ctx: &mut DepScanContext,
+) -> OlangResult<()> {
+    for param in params {
+        if let FuncParam::Module { name, sig_ty } = param {
+            let st_node = arena.get(*sig_ty)?;
+            let active_bound = bound_set_at(&ctx.scopes, st_node.span.start().get());
+            collect_mod_type_refs(arena, *sig_ty, &active_bound, ctx)?;
+            if let Some(n) = name {
+                ctx.scopes.push(ScopedModuleBinding {
+                    name: n.as_str().to_owned(),
+                    start: st_node.span.end().get(),
+                    end: scope_end,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Inspects a `let module ... in body` / `let open ... in body` / `let module type ...` item for scopes and refs.
+///
+/// # Arguments
+/// * `arena` - Owning [`AstArena`].
+/// * `item` - [`LocalDeclItem`] node.
+/// * `expr_start` - Start byte offset of the `LetLocalItem` expression.
+/// * `body_span` - `(body_start, body_end)` byte offsets of the `in body` continuation.
+/// * `ctx` - Mutable [`DepScanContext`].
+///
+/// # Errors
+/// Returns [`OlangError`] on out-of-bounds arena handles.
+fn collect_local_decl_item_scopes_and_refs(
+    arena: &AstArena,
+    item: &LocalDeclItem,
+    expr_start: usize,
+    body_span: (usize, usize),
+    ctx: &mut DepScanContext,
+) -> OlangResult<()> {
+    let (body_start, body_end) = body_span;
+    let active_bound = bound_set_at(&ctx.scopes, expr_start);
+    match item {
+        LocalDeclItem::Module(mb) => {
+            let is_pure_alias = ctx.alias_mode == AliasDepsMode::NoAliasDeps
+                && mb.params.is_empty()
+                && mb.sig_ty.is_none()
+                && matches!(arena.get(mb.expr)?.kind, ModExpr::Path(_));
+            if is_pure_alias {
+                ctx.skipped_alias_spans
+                    .push((mb.span.start().get(), mb.span.end().get()));
+            } else {
+                let mut inner_bound = active_bound;
+                for p in &mb.params {
+                    if let FunctorParam::Named { name, sig_ty } = p {
+                        collect_mod_type_refs(arena, *sig_ty, &inner_bound, ctx)?;
+                        if let Some(n) = name {
+                            let sig_end = arena.get(*sig_ty)?.span.end().get();
+                            ctx.scopes.push(ScopedModuleBinding {
+                                name: n.as_str().to_owned(),
+                                start: sig_end,
+                                end: mb.span.end().get(),
+                            });
+                            inner_bound.insert(n.as_str().to_owned());
+                        }
+                    }
+                }
+                if let Some(st) = mb.sig_ty {
+                    collect_mod_type_refs(arena, st, &inner_bound, ctx)?;
+                }
+                collect_mod_expr_refs(arena, mb.expr, &inner_bound, ctx)?;
+            }
+            if let Some(n) = &mb.name {
+                ctx.scopes.push(ScopedModuleBinding {
+                    name: n.as_str().to_owned(),
+                    start: body_start,
+                    end: body_end,
+                });
+            }
+        }
+        LocalDeclItem::Open { expr, .. } => {
+            collect_mod_expr_refs(arena, *expr, &active_bound, ctx)?;
+        }
+        LocalDeclItem::ModuleType {
+            sig_ty: Some(st), ..
+        } => {
+            collect_mod_type_refs(arena, *st, &active_bound, ctx)?;
+        }
+        LocalDeclItem::Type { .. }
+        | LocalDeclItem::ModuleType { sig_ty: None, .. }
+        | LocalDeclItem::Class(_)
+        | LocalDeclItem::ClassType(_)
+        | LocalDeclItem::Exception(_) => {}
+    }
+    Ok(())
+}
+
+/// Walks arena expression, type-expression, and pattern pools collecting local module scopes (`let module M = ... in`)
+/// and expression-embedded module references (`let open`, `(module M)`, `M.(p)`).
+///
+/// # Arguments
+/// * `arena` - Parsed [`AstArena`].
+/// * `ctx` - Mutable [`DepScanContext`].
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid nested arena handles.
+fn collect_arena_local_module_scopes_and_refs(
+    arena: &AstArena,
+    ctx: &mut DepScanContext,
+) -> OlangResult<()> {
+    let mut expr_raw = 0_u32;
+    while let Ok(enode) = arena.get(ExprId::new(expr_raw)) {
+        expr_raw = expr_raw.saturating_add(1);
+        let estart = enode.span.start().get();
+        let eend = enode.span.end().get();
+        if let Expr::LetLocalItem { item, body } = &enode.kind {
+            let bnode = arena.get(*body)?;
+            collect_local_decl_item_scopes_and_refs(
+                arena,
+                item,
+                estart,
+                (bnode.span.start().get(), bnode.span.end().get()),
+                ctx,
+            )?;
+        } else if let Expr::PackModule { expr, sig_ty } = &enode.kind {
+            let active_bound = bound_set_at(&ctx.scopes, estart);
+            collect_mod_expr_refs(arena, *expr, &active_bound, ctx)?;
+            if let Some(pkg) = sig_ty
+                && let Some(mp) = &pkg.path.module_path
+            {
+                collect_mod_path_roots(mp, &active_bound, &mut ctx.out);
+            }
+        } else if let Expr::Function(FunctionExpr::Fun { params, .. }) = &enode.kind {
+            collect_func_params_module_scopes(arena, params, eend, ctx)?;
+        } else if let Expr::Let { bindings, body, .. } = &enode.kind {
+            let bspan = arena.get(*body)?.span;
+            for b in bindings {
+                collect_func_params_module_scopes(arena, &b.params, b.span.end().get(), ctx)?;
+                if let Pattern::UnpackModule { name: Some(n), .. } = &arena.get(b.pat)?.kind {
+                    ctx.scopes.push(ScopedModuleBinding {
+                        name: n.as_str().to_owned(),
+                        start: bspan.start().get(),
+                        end: bspan.end().get(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut ty_raw = 0_u32;
+    while let Ok(tnode) = arena.get(TypeExprId::new(ty_raw)) {
+        ty_raw = ty_raw.saturating_add(1);
+        if let TypeExpr::ModArrow { name, sig_ty, body } = &tnode.kind {
+            let active_bound = bound_set_at(&ctx.scopes, tnode.span.start().get());
+            collect_mod_type_refs(arena, *sig_ty, &active_bound, ctx)?;
+            let bspan = arena.get(*body)?.span;
+            ctx.scopes.push(ScopedModuleBinding {
+                name: name.as_str().to_owned(),
+                start: bspan.start().get(),
+                end: bspan.end().get(),
+            });
+        } else if let TypeExpr::Package(pkg) = &tnode.kind
+            && let Some(mp) = &pkg.path.module_path
+        {
+            let active_bound = bound_set_at(&ctx.scopes, tnode.span.start().get());
+            collect_mod_path_roots(mp, &active_bound, &mut ctx.out);
+        }
+    }
+
+    let mut pat_raw = 0_u32;
+    while let Ok(pnode) = arena.get(PatId::new(pat_raw)) {
+        pat_raw = pat_raw.saturating_add(1);
+        if let Pattern::Open { module_path, .. } = &pnode.kind {
+            let active_bound = bound_set_at(&ctx.scopes, pnode.span.start().get());
+            collect_mod_path_roots(module_path, &active_bound, &mut ctx.out);
+        }
+    }
+    Ok(())
+}
+
+/// Scans lexical tokens for dotted root module prefixes `M.`, honoring exact AST [`ScopedModuleBinding`] intervals.
 ///
 /// # Arguments
 /// * `path` - Source file path.
 /// * `source` - UTF-8 OCaml source text.
-/// * `self_unit` - Enclosing compilation unit name.
-/// * `out` - Output external module set.
+/// * `ctx` - [`DepScanContext`] carrying AST module scope intervals and skipped alias spans.
 ///
 /// # Errors
 /// Returns [`OlangError`] on lexical failure.
 fn scan_dotted_module_tokens(
     path: &Path,
     source: &str,
-    self_unit: &str,
-    out: &mut BTreeSet<String>,
+    ctx: &mut DepScanContext,
 ) -> OlangResult<()> {
     let (tokens, _) = tokenize(path, source)?;
-    let mut local_defs = BTreeSet::new();
-    local_defs.insert(self_unit.to_owned());
     for (idx, cur) in tokens.iter().enumerate() {
         if let TokenKind::Upper(u) = &cur.kind {
             let prev_kind = idx
@@ -415,18 +770,17 @@ fn scan_dotted_module_tokens(
                 .and_then(|p| tokens.get(p))
                 .map(|t| &t.kind);
             let next_kind = tokens.get(idx.saturating_add(1)).map(|t| &t.kind);
-            if matches!(
-                prev_kind,
-                Some(TokenKind::Keyword(
-                    olang_syntax::lexer::Keyword::Module | olang_syntax::lexer::Keyword::And
-                ))
-            ) {
-                local_defs.insert(u.as_str().to_owned());
-            } else if !matches!(prev_kind, Some(TokenKind::Dot))
+            let tok_offset = cur.span.start().get();
+            let in_skipped_alias = ctx
+                .skipped_alias_spans
+                .iter()
+                .any(|&(s, e)| tok_offset >= s && tok_offset < e);
+            if !in_skipped_alias
+                && !matches!(prev_kind, Some(TokenKind::Dot))
                 && matches!(next_kind, Some(TokenKind::Dot))
-                && !local_defs.contains(u.as_str())
+                && !is_module_bound_at(&ctx.scopes, u.as_str(), tok_offset)
             {
-                out.insert(u.as_str().to_owned());
+                ctx.out.insert(u.as_str().to_owned());
             }
         }
     }
@@ -445,15 +799,45 @@ fn scan_dotted_module_tokens(
 /// # Errors
 /// Returns [`OlangError`] on lexical or syntax errors.
 pub fn extract_free_module_refs_ml(path: &Path, source: &str) -> OlangResult<BTreeSet<String>> {
+    extract_free_module_refs_ml_with_mode(path, source, AliasDepsMode::TrackAliasDeps)
+}
+
+/// Extracts free external uppercase module references from `.ml` source honoring `alias_mode` (`-no-alias-deps`).
+///
+/// # Arguments
+/// * `path` - `.ml` file path.
+/// * `source` - UTF-8 OCaml implementation text.
+/// * `alias_mode` - [`AliasDepsMode`] controlling pure `module M = Target` alias edges.
+///
+/// # Returns
+/// Sorted set of referenced external module unit names.
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+pub fn extract_free_module_refs_ml_with_mode(
+    path: &Path,
+    source: &str,
+    alias_mode: AliasDepsMode,
+) -> OlangResult<BTreeSet<String>> {
     let self_unit = unit_name_from_path(path)?;
     let unit = parse_implementation(path, source)?;
     let mut bound = BTreeSet::new();
     bound.insert(self_unit.clone());
-    let mut out = BTreeSet::new();
-    collect_struct_items_refs(&unit.arena, &unit.items, bound, &mut out)?;
-    scan_dotted_module_tokens(path, source, &self_unit, &mut out)?;
-    out.remove(&self_unit);
-    Ok(out)
+    let mut ctx = DepScanContext {
+        alias_mode,
+        scopes: vec![ScopedModuleBinding {
+            name: self_unit.clone(),
+            start: 0,
+            end: usize::MAX,
+        }],
+        skipped_alias_spans: Vec::new(),
+        out: BTreeSet::new(),
+    };
+    collect_struct_items_refs(&unit.arena, &unit.items, usize::MAX, bound, &mut ctx)?;
+    collect_arena_local_module_scopes_and_refs(&unit.arena, &mut ctx)?;
+    scan_dotted_module_tokens(path, source, &mut ctx)?;
+    ctx.out.remove(&self_unit);
+    Ok(ctx.out)
 }
 
 /// Extracts all free external uppercase module references from a `.mli` interface unit.
@@ -468,15 +852,45 @@ pub fn extract_free_module_refs_ml(path: &Path, source: &str) -> OlangResult<BTr
 /// # Errors
 /// Returns [`OlangError`] on lexical or syntax errors.
 pub fn extract_free_module_refs_mli(path: &Path, source: &str) -> OlangResult<BTreeSet<String>> {
+    extract_free_module_refs_mli_with_mode(path, source, AliasDepsMode::TrackAliasDeps)
+}
+
+/// Extracts free external uppercase module references from `.mli` source honoring `alias_mode` (`-no-alias-deps`).
+///
+/// # Arguments
+/// * `path` - `.mli` file path.
+/// * `source` - UTF-8 OCaml interface text.
+/// * `alias_mode` - [`AliasDepsMode`] controlling pure `module M = Target` alias edges.
+///
+/// # Returns
+/// Sorted set of referenced external module unit names.
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+pub fn extract_free_module_refs_mli_with_mode(
+    path: &Path,
+    source: &str,
+    alias_mode: AliasDepsMode,
+) -> OlangResult<BTreeSet<String>> {
     let self_unit = unit_name_from_path(path)?;
     let unit = parse_interface(path, source)?;
     let mut bound = BTreeSet::new();
     bound.insert(self_unit.clone());
-    let mut out = BTreeSet::new();
-    collect_sig_items_refs(&unit.arena, &unit.items, bound, &mut out)?;
-    scan_dotted_module_tokens(path, source, &self_unit, &mut out)?;
-    out.remove(&self_unit);
-    Ok(out)
+    let mut ctx = DepScanContext {
+        alias_mode,
+        scopes: vec![ScopedModuleBinding {
+            name: self_unit.clone(),
+            start: 0,
+            end: usize::MAX,
+        }],
+        skipped_alias_spans: Vec::new(),
+        out: BTreeSet::new(),
+    };
+    collect_sig_items_refs(&unit.arena, &unit.items, usize::MAX, bound, &mut ctx)?;
+    collect_arena_local_module_scopes_and_refs(&unit.arena, &mut ctx)?;
+    scan_dotted_module_tokens(path, source, &mut ctx)?;
+    ctx.out.remove(&self_unit);
+    Ok(ctx.out)
 }
 
 /// Node in a multi-unit compilation dependency DAG.

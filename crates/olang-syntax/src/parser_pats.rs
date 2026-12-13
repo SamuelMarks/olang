@@ -212,10 +212,10 @@ impl Parser {
         self.parse_simple_pattern()
     }
 
-    /// Checks whether `Upper` begins a local module-open pattern `M.(p)` or `M.[p]` rather than a constructor.
+    /// Checks whether `Upper` begins a local module-open pattern (`M.(p)`, `M.[p]`, `M.[|p|]`, `M.{x}`) rather than a constructor.
     ///
     /// # Returns
-    /// `true` if a module path is followed by `.(` or `.[`.
+    /// `true` if a module path is followed by `.(`, `.[`, `.[|`, or `.{`.
     fn is_local_open_pat_start(&self) -> bool {
         let mut idx: usize = 0;
         while matches!(self.peek_at(idx), TokenKind::Upper(_))
@@ -223,7 +223,7 @@ impl Parser {
         {
             if matches!(
                 self.peek_at(idx.saturating_add(2)),
-                TokenKind::LParen | TokenKind::LBracket
+                TokenKind::LParen | TokenKind::LBracket | TokenKind::LArray | TokenKind::LBrace
             ) {
                 return true;
             }
@@ -357,7 +357,7 @@ impl Parser {
         }
     }
 
-    /// Parses an uppercase-led `simple_pattern`: either `M.(p)` / `M.[p]` local open or nullary `Ctor`.
+    /// Parses an uppercase-led `simple_pattern`: either `M.(p)` / `M.[p]` / `M.[|p|]` / `M.{x}` local open or nullary `Ctor`.
     ///
     /// # Arguments
     /// * `start` - Span of leading uppercase identifier.
@@ -373,14 +373,16 @@ impl Parser {
     ) -> OlangResult<PatId> {
         if self.is_local_open_pat_start() {
             let mp = self.parse_mod_path(false)?;
-            let _ = self.expect_if(|k| matches!(k, TokenKind::Dot), "'.'")?;
+            let _ = self.bump();
+            let sub_start = self.span();
             let inner = if matches!(self.peek(), TokenKind::LParen) {
-                let _ = self.bump();
-                let p = self.parse_pattern()?;
-                let _ = self.expect_if(|k| matches!(k, TokenKind::RParen), "')'")?;
-                p
+                self.parse_paren_pattern(sub_start)?
+            } else if matches!(self.peek(), TokenKind::LBracket) {
+                self.parse_list_pattern(sub_start)?
+            } else if matches!(self.peek(), TokenKind::LArray) {
+                self.parse_array_pattern(sub_start)?
             } else {
-                self.parse_list_pattern(self.span())?
+                self.parse_record_pattern(sub_start)?
             };
             let span = self.join_span(start);
             return Ok(self.arena.alloc(

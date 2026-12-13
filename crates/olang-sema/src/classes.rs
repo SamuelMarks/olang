@@ -60,7 +60,7 @@ pub fn check_immediate_object(
     body: &ObjectBody,
     span: SourceSpan,
 ) -> OlangResult<TypeId> {
-    let elab = elaborate_object_body(tc, body, span)?;
+    let elab = elaborate_object_body(tc, body, span, false)?;
     if let Some(virt) = elab.virtual_members.iter().next() {
         let loc = tc.source_map.resolve_offset(span.start());
         return Err(OlangError::TypeMismatch {
@@ -153,16 +153,30 @@ pub fn check_class_decls(
         let (obj_alias_stamp, placeholder_row) =
             register_class_obj_placeholder(tc, decl.name.as_str(), &param_vars);
 
-        let info = elaborate_class_expr(
+        let mut info = elaborate_class_expr(
             tc,
             decl.body,
             decl.name.as_str(),
             decl.virtual_flag,
             &param_vars,
         )?;
+        let ascribed_sig_info = if let Some(sig_ct_id) = decl.sig_ty {
+            Some(elaborate_class_type(
+                tc,
+                sig_ct_id,
+                decl.name.as_str(),
+                decl.virtual_flag,
+                &param_vars,
+            )?)
+        } else {
+            None
+        };
         tc.env.pop_scope();
         tc.env
             .insert_type(decl.name.as_str(), obj_alias_stamp, None);
+
+        validate_concrete_and_ascribed_class(tc, decl, &mut info, ascribed_sig_info)?;
+
         if let Ty::Object(target_row) = tc.arena.get(info.constructor_ty)?.clone() {
             tc.arena.set_obj_row(
                 placeholder_row,
@@ -173,23 +187,6 @@ pub fn check_class_decls(
                     level: tc.level,
                 },
             )?;
-        }
-
-        if decl.virtual_flag == VirtualFlag::Concrete
-            && let Some(vname) = info.virtual_members.iter().next()
-        {
-            let loc = tc.source_map.resolve_offset(decl.span.start());
-            return Err(OlangError::TypeMismatch {
-                file: loc.file,
-                line: loc.line.get(),
-                column: loc.column.get(),
-                expected_ty: String::from("concrete class"),
-                actual_ty: format!("virtual member '{vname}'"),
-                detail: format!(
-                    "non-virtual class '{}' has virtual member '{vname}'",
-                    decl.name.as_str()
-                ),
-            });
         }
 
         let mut ctor_ty = info.constructor_ty;
@@ -218,6 +215,51 @@ pub fn check_class_decls(
         out.push(final_info);
     }
     Ok(out)
+}
+
+/// Validates concrete virtual-member checks and `class c : ct = ...` signature conformance/sealing.
+///
+/// # Arguments
+/// * `tc` - Mutable [`TypeChecker`].
+/// * `decl` - Surface [`ClassDecl`].
+/// * `info` - Mutable elaborated [`ClassInfo`].
+/// * `ascribed_sig_info` - Optional elaborated `decl.sig_ty` [`ClassInfo`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] on unimplemented virtual members or incompatible signature.
+fn validate_concrete_and_ascribed_class(
+    tc: &mut TypeChecker<'_>,
+    decl: &ClassDecl,
+    info: &mut ClassInfo,
+    ascribed_sig_info: Option<ClassInfo>,
+) -> OlangResult<()> {
+    if decl.virtual_flag == VirtualFlag::Concrete
+        && let Some(vname) = info.virtual_members.iter().next()
+    {
+        let loc = tc.source_map.resolve_offset(decl.span.start());
+        return Err(OlangError::TypeMismatch {
+            file: loc.file,
+            line: loc.line.get(),
+            column: loc.column.get(),
+            expected_ty: String::from("concrete class"),
+            actual_ty: format!("virtual member '{vname}'"),
+            detail: format!(
+                "non-virtual class '{}' has virtual member '{vname}'",
+                decl.name.as_str()
+            ),
+        });
+    }
+    if let Some(sig_info) = ascribed_sig_info {
+        let site = span_to_site(tc.source_map, decl.span);
+        check_subtype(
+            tc.arena,
+            info.constructor_ty,
+            sig_info.constructor_ty,
+            &site,
+        )?;
+        *info = sig_info;
+    }
+    Ok(())
 }
 
 /// Elaborates `class type ...` or `.mli` `class ... : ct` declarations.
@@ -343,7 +385,7 @@ fn elaborate_class_expr(
             instantiate_class_info(tc, &base, &args, name, virtual_flag, param_vars)
         }
         ClassExpr::Structure(body) => {
-            let elab = elaborate_object_body(tc, &body, node.span)?;
+            let elab = elaborate_object_body(tc, &body, node.span, true)?;
             Ok(ClassInfo {
                 stamp: tc.arena.fresh_stamp(),
                 name: name.to_owned(),
@@ -840,9 +882,10 @@ fn merge_internal_methods(
 /// * `tc` - Active [`TypeChecker`].
 /// * `body` - Surface [`ObjectBody`].
 /// * `span` - Enclosing [`SourceSpan`].
+/// * `is_class_body` - `true` for extensible `class` bodies (`'self` stays `Open` until `new`), `false` for immediate objects.
 ///
 /// # Returns
-/// [`ElaboratedObject`] containing both internal `self_ty` and external `public_ty`.
+/// [`ElaboratedObject`] containing external `public_ty` and member tables.
 ///
 /// # Errors
 /// Returns [`OlangError`] on method/ivar typing mismatches.
@@ -850,6 +893,7 @@ fn elaborate_object_body(
     tc: &mut TypeChecker<'_>,
     body: &ObjectBody,
     span: SourceSpan,
+    is_class_body: bool,
 ) -> OlangResult<ElaboratedObject> {
     let mut st = ObjectPass1State::default();
     tc.env.push_scope();
@@ -858,22 +902,12 @@ fn elaborate_object_body(
     }
 
     let self_entries = merge_internal_methods(&st.public_methods, &st.private_methods);
-    let (_, self_ty) = tc.arena.alloc_obj_row(ObjRowState {
+    let (_, internal_self_ty) = tc.arena.alloc_obj_row(ObjRowState {
         methods: self_entries,
         open_flag: ClosedFlag::Open,
         link: None,
         level: tc.level,
     });
-
-    let prev_obj = tc.active_self_ty.replace(self_ty);
-    if let Some(self_pat) = body.self_pat {
-        let pb = tc.check_pattern(self_pat, self_ty, None)?;
-        tc.commit_pat_bindings(&pb);
-    }
-
-    check_object_methods_and_initializers(tc, body, &st.method_slots, span)?;
-    tc.active_self_ty = prev_obj;
-    tc.env.pop_scope();
 
     let pub_entries: BTreeMap<String, ObjMethodEntry> = st
         .public_methods
@@ -889,11 +923,40 @@ fn elaborate_object_body(
         })
         .collect();
     let (_, public_ty) = tc.arena.alloc_obj_row(ObjRowState {
-        methods: pub_entries,
+        methods: pub_entries.clone(),
         open_flag: ClosedFlag::Closed,
         link: None,
         level: tc.level,
     });
+    let public_self_ty = if is_class_body {
+        tc.arena
+            .alloc_obj_row(ObjRowState {
+                methods: pub_entries,
+                open_flag: ClosedFlag::Open,
+                link: None,
+                level: olang_types::compiler::TypeLevel::new(u32::MAX),
+            })
+            .1
+    } else {
+        public_ty
+    };
+
+    let prev_obj = tc.active_self_ty.replace(public_self_ty);
+    let mut self_binder_names = BTreeSet::new();
+    if let Some(self_pat) = body.self_pat {
+        let pb = tc.check_pattern(self_pat, public_self_ty, None)?;
+        self_binder_names.extend(pb.vars.keys().cloned());
+        tc.commit_pat_bindings(&pb);
+    }
+    let prev_internal = tc
+        .active_internal_self
+        .replace((self_binder_names, internal_self_ty));
+
+    let methods_res = check_object_methods_and_initializers(tc, body, &st.method_slots, span);
+    tc.active_internal_self = prev_internal;
+    tc.active_self_ty = prev_obj;
+    tc.env.pop_scope();
+    methods_res?;
 
     Ok(ElaboratedObject {
         public_ty,
@@ -1021,7 +1084,77 @@ pub fn check_new_instance(
         vars: info.type_params,
         body: info.constructor_ty,
     };
-    tc.arena.instantiate(&scheme, tc.level)
+    let inst = tc.arena.instantiate(&scheme, tc.level)?;
+    close_self_walk(tc.arena, inst, &info.public_methods, &mut BTreeSet::new())?;
+    Ok(inst)
+}
+
+/// Recursively seals cloned open `'self` [`crate::types::ObjRowId`]s matching `public_methods` inside `ty`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `ty` - Inspected [`TypeId`].
+/// * `public_methods` - Public method table of the instantiated class.
+/// * `visited` - Cycle guard set.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn close_self_walk(
+    arena: &mut TypeArena,
+    ty: TypeId,
+    public_methods: &BTreeMap<String, TypeId>,
+    visited: &mut BTreeSet<TypeId>,
+) -> OlangResult<()> {
+    let r = arena.repr(ty)?;
+    if !visited.insert(r) {
+        return Ok(());
+    }
+    match arena.get(r)?.clone() {
+        Ty::Arrow {
+            domain, codomain, ..
+        } => {
+            close_self_walk(arena, domain, public_methods, visited)?;
+            close_self_walk(arena, codomain, public_methods, visited)
+        }
+        Ty::Tuple(items) => {
+            for (_, sub) in items {
+                close_self_walk(arena, sub, public_methods, visited)?;
+            }
+            Ok(())
+        }
+        Ty::Constr { args, .. } => {
+            for a in args {
+                close_self_walk(arena, a, public_methods, visited)?;
+            }
+            Ok(())
+        }
+        Ty::Poly(scheme) => close_self_walk(arena, scheme.body, public_methods, visited),
+        Ty::Object(oid) => {
+            let (canon, row) = arena.repr_obj_row(oid)?;
+            let row_cloned = row.clone();
+            if row_cloned.open_flag == ClosedFlag::Open
+                && row_cloned.methods.keys().eq(public_methods.keys())
+            {
+                arena.set_obj_row(
+                    canon,
+                    ObjRowState {
+                        open_flag: ClosedFlag::Closed,
+                        ..row_cloned.clone()
+                    },
+                )?;
+            }
+            for entry in row_cloned.methods.values() {
+                close_self_walk(arena, entry.ty, public_methods, visited)?;
+            }
+            Ok(())
+        }
+        Ty::Var(_)
+        | Ty::Prim(_)
+        | Ty::Skolem(_)
+        | Ty::ModArrow { .. }
+        | Ty::PolyVariant(_)
+        | Ty::Package { .. } => Ok(()),
+    }
 }
 
 /// Checks structural width and depth subtyping `sub <: sup` for `(expr :> target)` coercions!
@@ -1092,7 +1225,7 @@ fn subtype_inner(
     } = left
     {
         let same_head = matches!(&right, Ty::Constr { stamp: sb, .. } if *sb == sa);
-        if !same_head && let Some(exp_a) = arena.expand_manifest(sa, aa)? {
+        if !same_head && let Some(exp_a) = arena.expand_manifest_including_private(sa, aa)? {
             return subtype_inner(arena, exp_a, b, site, visited);
         }
     }

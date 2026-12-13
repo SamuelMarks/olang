@@ -346,7 +346,8 @@ fn cmi_codec_separate_compilation_and_symbol_dumps_covered() -> OlangResult<()> 
         type abstract_t
         type +'a alias_t = 'a list
         type color = Red | Rgb of int * int * int | Named of { label : string }
-        type rec_t = { a : int; mutable b : string } [@@unboxed]
+        type rec_t = { a : int } [@@unboxed]
+        type rec_mut_t = { ma : int; mutable mb : string }
         type open_t = ..
         type 'a open_reexp = 'a Effect.t = ..
         type ext_t = external "ext_tag"

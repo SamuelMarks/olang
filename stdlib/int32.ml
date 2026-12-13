@@ -106,8 +106,62 @@ let erem (x : int32) (y : int32) : int32 =
   let r = rem x y in
   if r >= 0l then r else if y > 0l then add r y else sub r y
 
+(** Floor 32-bit signed division rounding toward $-\infty$ (OCaml 5.5+). *)
+let fdiv (x : int32) (y : int32) : int32 =
+  let q = div x y in
+  let r = rem x y in
+  if r <> 0l && logxor x y < 0l then sub q 1l else q
+
+(** Ceiling 32-bit signed division rounding toward $+\infty$ (OCaml 5.5+). *)
+let cdiv (x : int32) (y : int32) : int32 =
+  let q = div x y in
+  let r = rem x y in
+  if r <> 0l && logxor x y >= 0l then add q 1l else q
+
 (** Zero-extends [x] into a non-negative 63-bit OCaml [int]. *)
 let to_uint63 (x : int32) : int = to_int x land 0xffffffff
+
+(** Number of `1`-bits in the 32-bit binary representation of [x] (OCaml 5.5+). *)
+let popcount (x : int32) : int =
+  let u0 = to_uint63 x in
+  let u1 = u0 - ((u0 lsr 1) land 0x55555555) in
+  let u2 = (u1 land 0x33333333) + ((u1 lsr 2) land 0x33333333) in
+  let u3 = (u2 + (u2 lsr 4)) land 0x0f0f0f0f in
+  ((u3 * 0x01010101) lsr 24) land 0x3f
+
+(** Number of leading `0`-bits in the 32-bit binary representation of [x] (OCaml 5.5+). *)
+let leading_zeros (x : int32) : int =
+  let u0 = to_uint63 x in
+  if u0 = 0 then
+    32
+  else
+    let (u1, n1) = if u0 lsr 16 = 0 then (u0 lsl 16, 16) else (u0, 0) in
+    let (u2, n2) = if u1 lsr 24 = 0 then (u1 lsl 8, n1 + 8) else (u1, n1) in
+    let (u3, n3) = if u2 lsr 28 = 0 then (u2 lsl 4, n2 + 4) else (u2, n2) in
+    let (u4, n4) = if u3 lsr 30 = 0 then (u3 lsl 2, n3 + 2) else (u3, n3) in
+    if u4 lsr 31 = 0 then n4 + 1 else n4
+
+(** Number of trailing `0`-bits in the 32-bit binary representation of [x] (OCaml 5.5+). *)
+let trailing_zeros (x : int32) : int =
+  let u0 = to_uint63 x in
+  if u0 = 0 then
+    32
+  else
+    let (u1, n1) = if u0 land 0xffff = 0 then (u0 lsr 16, 16) else (u0, 0) in
+    let (u2, n2) = if u1 land 0xff = 0 then (u1 lsr 8, n1 + 8) else (u1, n1) in
+    let (u3, n3) = if u2 land 0xf = 0 then (u2 lsr 4, n2 + 4) else (u2, n2) in
+    let (u4, n4) = if u3 land 0x3 = 0 then (u3 lsr 2, n3 + 2) else (u3, n3) in
+    if u4 land 0x1 = 0 then n4 + 1 else n4
+
+(** Number of leading sign bits in [x] excluding the sign bit itself (OCaml 5.5+). *)
+let leading_sign_bits (x : int32) : int =
+  if x >= 0l then leading_zeros x - 1 else leading_zeros (lognot x) - 1
+
+(** Minimal two's-complement bit width (`1 .. 32`) needed to represent [x] (OCaml 5.5+). *)
+let signed_bitsize (x : int32) : int = size - leading_sign_bits x
+
+(** Minimal unsigned 32-bit width (`0 .. 32`) needed to represent [x] (OCaml 5.5+). *)
+let unsigned_bitsize (x : int32) : int = size - leading_zeros x
 
 (** Unsigned 32-bit division via exact 63-bit unsigned arithmetic on 64-bit targets. *)
 let unsigned_div (x : int32) (y : int32) : int32 =

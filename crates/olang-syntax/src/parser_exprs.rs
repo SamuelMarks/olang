@@ -2,14 +2,14 @@
 //! Expression (`Expr`), Pratt operator-precedence loop, `let`/`match`/`try`, and `object` body parser methods.
 
 use olang_error::OlangResult;
-use olang_types::compiler::{ExprId, LabelIdent, LowerIdent, OperatorIdent};
+use olang_types::compiler::{AttrName, ExprId, LabelIdent, LowerIdent, OperatorIdent};
 
 use crate::{
     ast::{
-        ArrayKind, AttrStyle, CallArg, ClassField, Constant, ConstructorHead, DirectionFlag, Expr,
-        FunctionExpr, IndexBracket, LetBinding, LetOpBinding, LocalDeclItem, MatchArm, MatchRhs,
-        MutableFlag, ObjectBody, OverrideFlag, ParamLabel, Pattern, PrivateFlag, QualIdent,
-        RecFlag, RecordExprField, ValueName, VirtualFlag,
+        ArrayKind, AttrPayload, AttrStyle, Attribute, CallArg, ClassField, Constant,
+        ConstructorHead, DirectionFlag, Expr, FunctionExpr, IndexBracket, LetBinding, LetOpBinding,
+        LocalDeclItem, MatchArm, MatchRhs, MutableFlag, ObjectBody, OverrideFlag, ParamLabel,
+        Pattern, PrivateFlag, QualIdent, RecFlag, RecordExprField, ValueName, VirtualFlag,
     },
     lexer::{Keyword, TokenKind},
     parser::{Assoc, InfixDescriptor, Parser, classify_infix_token},
@@ -90,7 +90,40 @@ impl Parser {
         }
     }
 
-    /// Parses `let [rec] ... in body` or OCaml 5.5 generalized `let type/module/module type/class/exception/open ... in body`.
+    /// Wraps `expr` in an optional `%ext` [`Expr::Extension`] and zero or more post-keyword `[@...]` [`Expr::Attributed`] nodes.
+    ///
+    /// # Arguments
+    /// * `start` - Opening keyword span.
+    /// * `ext` - Optional `%ext` extension identifier.
+    /// * `attrs` - Post-keyword `[@...]` attributes.
+    /// * `expr` - Inner expression ID.
+    ///
+    /// # Returns
+    /// Wrapped [`ExprId`].
+    pub(crate) fn wrap_kw_ext_and_attrs(
+        &mut self,
+        start: olang_types::span::SourceSpan,
+        ext: Option<AttrName>,
+        attrs: Vec<Attribute>,
+        mut expr: ExprId,
+    ) -> ExprId {
+        let span = self.join_span(start);
+        if let Some(name) = ext {
+            expr = self.arena.alloc(
+                Expr::Extension {
+                    name,
+                    payload: AttrPayload::Expr(expr),
+                },
+                span,
+            );
+        }
+        for attr in attrs {
+            expr = self.arena.alloc(Expr::Attributed { expr, attr }, span);
+        }
+        expr
+    }
+
+    /// Parses `let [%ext] [rec] ... in body` or OCaml 5.5 generalized `let type/module/module type/class/exception/open ... in body`.
     ///
     /// # Arguments
     /// * `start` - Span of `let`.
@@ -105,17 +138,19 @@ impl Parser {
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext_name = self.try_parse_percent_ext()?;
         if let Some(item) = self.try_parse_local_decl_after_let(start)? {
             let _ = self.expect_kw(Keyword::In)?;
             let body = self.parse_expr()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(
+            let local_expr = self.arena.alloc(
                 Expr::LetLocalItem {
                     item: Box::new(item),
                     body,
                 },
                 span,
-            ));
+            );
+            return Ok(self.wrap_kw_ext_and_attrs(start, ext_name, Vec::new(), local_expr));
         }
 
         let mut post_kw_attrs = self.parse_post_kw_decl_attrs()?;
@@ -130,19 +165,21 @@ impl Parser {
         first_b.attrs = post_kw_attrs;
         let mut bindings = vec![first_b];
         while self.eat_kw(Keyword::And) {
+            let _ = self.try_parse_percent_ext()?;
             bindings.push(self.parse_let_binding()?);
         }
         let _ = self.expect_kw(Keyword::In)?;
         let body = self.parse_expr()?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(
+        let let_expr = self.arena.alloc(
             Expr::Let {
                 rec_flag,
                 bindings,
                 body,
             },
             span,
-        ))
+        );
+        Ok(self.wrap_kw_ext_and_attrs(start, ext_name, Vec::new(), let_expr))
     }
 
     /// Parses zero or more post-keyword `[@...]` attributes (such as `let[@inline never]`) as binding-level [`AttrStyle::DeclAtAt`] attributes.
@@ -152,7 +189,7 @@ impl Parser {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError::Syntax`] on malformed attribute syntax.
-    pub(crate) fn parse_post_kw_decl_attrs(&mut self) -> OlangResult<Vec<crate::ast::Attribute>> {
+    pub(crate) fn parse_post_kw_decl_attrs(&mut self) -> OlangResult<Vec<Attribute>> {
         let mut out = Vec::new();
         while matches!(self.peek(), TokenKind::LBracketAt) {
             out.push(self.parse_attribute(AttrStyle::DeclAtAt)?);
@@ -366,7 +403,7 @@ impl Parser {
         })
     }
 
-    /// Parses `fun p1 p2 [: ret_ty] -> body`.
+    /// Parses `fun [%ext] [@attr] p1 p2 [: ret_ty] -> body`.
     ///
     /// # Arguments
     /// * `start` - Span of `fun`.
@@ -378,6 +415,8 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] if parameters or `->` are missing.
     fn parse_fun_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let mut params = vec![self.parse_func_param()?];
         while self.is_func_param_start() {
             params.push(self.parse_func_param()?);
@@ -390,17 +429,18 @@ impl Parser {
         let _ = self.expect_if(|k| matches!(k, TokenKind::Arrow), "'->' in fun")?;
         let body = self.parse_expr()?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(
+        let fun_expr = self.arena.alloc(
             Expr::Function(FunctionExpr::Fun {
                 params,
                 ret_ty,
                 body,
             }),
             span,
-        ))
+        );
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, fun_expr))
     }
 
-    /// Parses `function | p1 [when g] -> e1 | ...`.
+    /// Parses `function [%ext] [@attr] | p1 [when g] -> e1 | ...`.
     ///
     /// # Arguments
     /// * `start` - Span of `function`.
@@ -415,14 +455,17 @@ impl Parser {
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let arms = self.parse_match_arms()?;
         let span = self.join_span(start);
-        Ok(self
+        let fn_expr = self
             .arena
-            .alloc(Expr::Function(FunctionExpr::Cases(arms)), span))
+            .alloc(Expr::Function(FunctionExpr::Cases(arms)), span);
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, fn_expr))
     }
 
-    /// Parses `match scrutinee with | ...` (including `exception`, OCaml 5.3 `effect`, and `.` refutation arms).
+    /// Parses `match [%ext] [@attr] scrutinee with | ...` (including `exception`, OCaml 5.3 `effect`, and `.` refutation arms).
     ///
     /// # Arguments
     /// * `start` - Span of `match`.
@@ -434,14 +477,17 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on missing `with` or invalid arms.
     fn parse_match_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let scrutinee = self.parse_expr()?;
         let _ = self.expect_kw(Keyword::With)?;
         let arms = self.parse_match_arms()?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(Expr::Match { scrutinee, arms }, span))
+        let match_expr = self.arena.alloc(Expr::Match { scrutinee, arms }, span);
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, match_expr))
     }
 
-    /// Parses `try body with | ...`.
+    /// Parses `try [%ext] [@attr] body with | ...`.
     ///
     /// # Arguments
     /// * `start` - Span of `try`.
@@ -453,11 +499,14 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on missing `with` or invalid arms.
     fn parse_try_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let body = self.parse_expr()?;
         let _ = self.expect_kw(Keyword::With)?;
         let arms = self.parse_match_arms()?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(Expr::Try { body, arms }, span))
+        let try_expr = self.arena.alloc(Expr::Try { body, arms }, span);
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, try_expr))
     }
 
     /// Parses one or more `| pat [when guard] -> (expr | .)` arms.
@@ -506,7 +555,7 @@ impl Parser {
         })
     }
 
-    /// Parses `if cond then then_br [else else_br]` (binding tighter than `;` per OCaml rules).
+    /// Parses `if [%ext] [@attr] cond then then_br [else else_br]` (binding tighter than `;` per OCaml rules).
     ///
     /// # Arguments
     /// * `start` - Span of `if`.
@@ -518,6 +567,8 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] if `then` is missing.
     fn parse_if_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let cond = self.parse_expr()?;
         let _ = self.expect_kw(Keyword::Then)?;
         let then_br = self.parse_no_seq_expr()?;
@@ -527,14 +578,15 @@ impl Parser {
             None
         };
         let span = self.join_span(start);
-        Ok(self.arena.alloc(
+        let if_expr = self.arena.alloc(
             Expr::IfThenElse {
                 cond,
                 then_br,
                 else_br,
             },
             span,
-        ))
+        );
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, if_expr))
     }
 
     /// Parses `while cond do body done`.
@@ -1285,15 +1337,8 @@ impl Parser {
 
         if matches!(self.peek(), TokenKind::LParen) {
             self.parse_paren_expr(start)
-        } else if self.eat_kw(Keyword::Begin) {
-            if self.eat_kw(Keyword::End) {
-                let span = self.join_span(start);
-                Ok(self.arena.alloc(Expr::Constant(Constant::Unit), span))
-            } else {
-                let inner = self.parse_expr()?;
-                let _ = self.expect_kw(Keyword::End)?;
-                Ok(inner)
-            }
+        } else if self.at_kw(Keyword::Begin) {
+            self.parse_begin_expr(start)
         } else if matches!(self.peek(), TokenKind::LBracket) {
             self.parse_list_expr(start)
         } else if matches!(self.peek(), TokenKind::LArray) {
@@ -1317,7 +1362,83 @@ impl Parser {
         }
     }
 
-    /// Parses an uppercase-led expression: `M.x`, `M.( + )`, `M.(expr)` local open, `Ctor`, or `M.Ctor`.
+    /// Parses `begin [%ext] [@attr] [expr] end`.
+    ///
+    /// # Arguments
+    /// * `start` - Span of `begin`.
+    ///
+    /// # Returns
+    /// Arena-allocated [`ExprId`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::Syntax`] on malformed body or missing `end`.
+    fn parse_begin_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
+        let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
+        if self.eat_kw(Keyword::End) {
+            let span = self.join_span(start);
+            let empty_expr = if let Some(name) = ext {
+                self.arena.alloc(
+                    Expr::Extension {
+                        name,
+                        payload: AttrPayload::Empty,
+                    },
+                    span,
+                )
+            } else {
+                self.arena.alloc(Expr::Constant(Constant::Unit), span)
+            };
+            Ok(self.wrap_kw_ext_and_attrs(start, None, attrs, empty_expr))
+        } else {
+            let inner = self.parse_expr()?;
+            let _ = self.expect_kw(Keyword::End)?;
+            Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, inner))
+        }
+    }
+
+    /// Parses `(expr)`, `[...]`, `[|...|]`, `{...}`, `{<...>}`, or `begin ... end` immediately after `ModPath.` in a local open.
+    ///
+    /// # Arguments
+    /// * `start` - Span of the leading uppercase module identifier.
+    ///
+    /// # Returns
+    /// `Ok(Some(body_expr_id))` when a local-open delimiter matched, or `Ok(None)` otherwise.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::Syntax`] on malformed local-open body expressions.
+    fn try_parse_local_open_body(
+        &mut self,
+        start: olang_types::span::SourceSpan,
+    ) -> OlangResult<Option<ExprId>> {
+        let sub_start = self.span();
+        if matches!(self.peek(), TokenKind::LParen) {
+            let _ = self.bump();
+            let body = if self.eat_if(|k| matches!(k, TokenKind::RParen)) {
+                self.arena
+                    .alloc(Expr::Constant(Constant::Unit), self.join_span(start))
+            } else {
+                let e = self.parse_expr()?;
+                let _ = self.expect_if(|k| matches!(k, TokenKind::RParen), "')'")?;
+                e
+            };
+            Ok(Some(body))
+        } else if matches!(self.peek(), TokenKind::LBracket) {
+            Ok(Some(self.parse_list_expr(sub_start)?))
+        } else if matches!(self.peek(), TokenKind::LArray) {
+            Ok(Some(self.parse_array_expr(sub_start)?))
+        } else if matches!(self.peek(), TokenKind::LBrace) {
+            Ok(Some(self.parse_record_expr(sub_start)?))
+        } else if matches!(self.peek(), TokenKind::LObjCopy) {
+            Ok(Some(self.parse_clone_object_expr(sub_start)?))
+        } else if self.at_kw(Keyword::Begin) {
+            Ok(Some(self.parse_begin_expr(sub_start)?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Parses an uppercase-led expression: `M.x`, `M.( + )`, `M.(..)`/`M.[..]`/`M.[|..|]`/`M.{..}`/`M.{<..>}`/`M.begin..end` local opens, `Ctor`, or `M.Ctor`.
     ///
     /// # Arguments
     /// * `start` - Span of leading uppercase identifier.
@@ -1358,16 +1479,7 @@ impl Parser {
                     span,
                 ));
             }
-            if matches!(self.peek(), TokenKind::LParen) {
-                let _ = self.bump();
-                let body = if self.eat_if(|k| matches!(k, TokenKind::RParen)) {
-                    self.arena
-                        .alloc(Expr::Constant(Constant::Unit), self.join_span(start))
-                } else {
-                    let e = self.parse_expr()?;
-                    let _ = self.expect_if(|k| matches!(k, TokenKind::RParen), "')'")?;
-                    e
-                };
+            if let Some(body) = self.try_parse_local_open_body(start)? {
                 let span = self.join_span(start);
                 let me = self.arena.alloc(crate::ast::ModExpr::Path(mp), start);
                 return Ok(self.arena.alloc(

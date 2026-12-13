@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! OCaml 5.5.2 source preprocessor (`-E`): BOM/CRLF normalization, `-pp` filtering, and `#line` validation.
+//! OCaml 5.5.2 source preprocessor (`-E`): BOM/CRLF/shebang normalization, `-pp` filtering, and `#line` validation.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -145,7 +145,41 @@ fn run_external_pp(
     out.stdout_utf8()
 }
 
-/// Normalizes `raw_source` (BOM + CRLF), optionally runs `-pp`, validates `#line` directives, and builds [`SourceMap`].
+/// Extracts a leading `#!...` interpreter shebang line at byte 0 (after optional UTF-8 BOM `\u{FEFF}`).
+///
+/// # Arguments
+/// * `raw_source` - Raw UTF-8 source text.
+///
+/// # Returns
+/// `Some(shebang_line)` (without trailing `\r` or `\n`) if `raw_source` starts with `#!`, or `None`.
+#[must_use]
+pub fn extract_leading_shebang(raw_source: &str) -> Option<&str> {
+    let without_bom = raw_source.strip_prefix('\u{FEFF}').unwrap_or(raw_source);
+    if !without_bom.starts_with("#!") {
+        return None;
+    }
+    let first_line = without_bom.split('\n').next().unwrap_or(without_bom);
+    Some(first_line.strip_suffix('\r').unwrap_or(first_line))
+}
+
+/// Strips a leading `#!...` shebang line from LF-normalized text while keeping its `\n` so line numbers stay aligned.
+///
+/// # Arguments
+/// * `lf_source` - BOM-stripped, LF-normalized source text.
+///
+/// # Returns
+/// Source text with any leading `#!...` characters before `\n` replaced by an empty first line.
+fn strip_leading_shebang(lf_source: &str) -> String {
+    if lf_source.starts_with("#!") {
+        lf_source.find('\n').map_or_else(String::new, |nl_idx| {
+            lf_source.get(nl_idx..).unwrap_or_default().to_owned()
+        })
+    } else {
+        lf_source.to_owned()
+    }
+}
+
+/// Normalizes `raw_source` (BOM + CRLF + `#!` shebang), optionally runs `-pp`, validates `#line` directives, and builds [`SourceMap`].
 ///
 /// # Arguments
 /// * `file` - Source `.ml` or `.mli` path.
@@ -182,7 +216,8 @@ pub fn preprocess_source(
     let without_bom = filtered.strip_prefix('\u{FEFF}').unwrap_or(&filtered);
     let crlf = String::from_utf8_lossy(&[0x0D_u8, 0x0A_u8]);
     let lf = String::from_utf8_lossy(&[0x0A_u8]);
-    let normalized = without_bom.replace(crlf.as_ref(), lf.as_ref());
+    let lf_normalized = without_bom.replace(crlf.as_ref(), lf.as_ref());
+    let normalized = strip_leading_shebang(&lf_normalized);
 
     let mut source_map = SourceMap::new(file, &normalized);
     let mut phys_line = LineNumber::ONE;

@@ -8,9 +8,9 @@ use olang_types::compiler::{
 
 use crate::{
     ast::{
-        AttrStyle, ClassDecl, ClassExpr, ClassSigField, ClassType, ClassTypeDecl, Expr,
-        FunctorParam, ModExpr, ModType, ModuleBinding, ParamLabel, RecFlag, RecModuleBinding,
-        SigItem, StructItem, TypeParam, VirtualFlag,
+        AttrPayload, AttrStyle, ClassDecl, ClassExpr, ClassSigField, ClassType, ClassTypeDecl,
+        Constant, Expr, FunctorParam, LocalDeclItem, ModExpr, ModType, ModuleBinding, ParamLabel,
+        RecFlag, RecModuleBinding, SigItem, StructItem, TypeParam, VirtualFlag,
     },
     lexer::{Keyword, TokenKind},
     parser::Parser,
@@ -663,6 +663,7 @@ impl Parser {
         &mut self,
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<ModuleBinding> {
+        let mut attrs = self.parse_post_kw_decl_attrs()?;
         let name = if self.eat_if(|k| matches!(k, TokenKind::Underscore)) {
             None
         } else {
@@ -679,7 +680,7 @@ impl Parser {
         };
         let _ = self.expect_if(|k| matches!(k, TokenKind::Equal), "'=' in module binding")?;
         let expr = self.parse_mod_expr()?;
-        let attrs = self.parse_decl_atat_attrs()?;
+        attrs.extend(self.parse_decl_atat_attrs()?);
         let span = self.join_span(start);
         Ok(ModuleBinding {
             name,
@@ -818,7 +819,7 @@ impl Parser {
             .alloc_with_attrs(StructItem::Eval(expr), span, attrs))
     }
 
-    /// Parses `module [type | rec] ...` as a [`StructItemId`].
+    /// Parses `module [%ext] [@attr] [type | rec] ...` as a [`StructItemId`].
     ///
     /// # Arguments
     /// * `start` - Span of `module`.
@@ -832,35 +833,88 @@ impl Parser {
         &mut self,
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<StructItemId> {
+        let ext_name = self.try_parse_percent_ext()?;
+        let mut lead_attrs = self.parse_post_kw_decl_attrs()?;
         if self.eat_kw(Keyword::Type) {
+            lead_attrs.extend(self.parse_post_kw_decl_attrs()?);
             let name = self.parse_mod_type_name()?;
             let sig_ty = if self.eat_if(|k| matches!(k, TokenKind::Equal)) {
                 Some(self.parse_mod_type()?)
             } else {
                 None
             };
-            let attrs = self.parse_decl_atat_attrs()?;
+            lead_attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
+            if let Some(ext) = ext_name {
+                let unit_body = self.arena.alloc(Expr::Constant(Constant::Unit), span);
+                let inner = self.arena.alloc(
+                    Expr::LetLocalItem {
+                        item: Box::new(LocalDeclItem::ModuleType { name, sig_ty }),
+                        body: unit_body,
+                    },
+                    span,
+                );
+                return Ok(self.arena.alloc_with_attrs(
+                    StructItem::Extension {
+                        name: ext,
+                        payload: AttrPayload::Expr(inner),
+                    },
+                    span,
+                    lead_attrs,
+                ));
+            }
             return Ok(self.arena.alloc_with_attrs(
                 StructItem::ModuleType { name, sig_ty },
                 span,
-                attrs,
+                lead_attrs,
             ));
         }
         if self.eat_kw(Keyword::Rec) {
-            let mut recs = vec![self.parse_rec_module_binding()?];
+            lead_attrs.extend(self.parse_post_kw_decl_attrs()?);
+            let mut first_rec = self.parse_rec_module_binding()?;
+            lead_attrs.append(&mut first_rec.attrs);
+            first_rec.attrs = lead_attrs;
+            let mut recs = vec![first_rec];
             while self.eat_kw(Keyword::And) {
                 recs.push(self.parse_rec_module_binding()?);
             }
             let span = self.join_span(start);
+            if let Some(ext) = ext_name {
+                return Ok(self.arena.alloc(
+                    StructItem::Extension {
+                        name: ext,
+                        payload: AttrPayload::Empty,
+                    },
+                    span,
+                ));
+            }
             return Ok(self.arena.alloc(StructItem::RecModule(recs), span));
         }
-        let mb = self.parse_module_binding_after_kw(start)?;
+        let mut mb = self.parse_module_binding_after_kw(start)?;
+        lead_attrs.append(&mut mb.attrs);
+        mb.attrs = lead_attrs;
         let span = mb.span;
+        if let Some(ext) = ext_name {
+            let unit_body = self.arena.alloc(Expr::Constant(Constant::Unit), span);
+            let inner = self.arena.alloc(
+                Expr::LetLocalItem {
+                    item: Box::new(LocalDeclItem::Module(mb)),
+                    body: unit_body,
+                },
+                span,
+            );
+            return Ok(self.arena.alloc(
+                StructItem::Extension {
+                    name: ext,
+                    payload: AttrPayload::Expr(inner),
+                },
+                span,
+            ));
+        }
         Ok(self.arena.alloc(StructItem::Module(mb), span))
     }
 
-    /// Parses `let ...` at structure level into either [`StructItem::Value`] or [`StructItem::Eval`] (when `in` follows).
+    /// Parses `let [%ext] ...` at structure level into [`StructItem::Value`], [`StructItem::Extension`], or [`StructItem::Eval`] (when `in` follows).
     ///
     /// # Arguments
     /// * `start` - Span of `let`.
@@ -874,6 +928,7 @@ impl Parser {
         &mut self,
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<StructItemId> {
+        let ext_name = self.try_parse_percent_ext()?;
         if let Some(local_item) = self.try_parse_local_decl_after_let(start)? {
             let _ = self.expect_kw(Keyword::In)?;
             let body = self.parse_expr()?;
@@ -885,11 +940,12 @@ impl Parser {
                 },
                 expr_span,
             );
+            let wrapped = self.wrap_kw_ext_and_attrs(start, ext_name, Vec::new(), let_expr);
             let attrs = self.parse_decl_atat_attrs()?;
             let span = self.join_span(start);
             return Ok(self
                 .arena
-                .alloc_with_attrs(StructItem::Eval(let_expr), span, attrs));
+                .alloc_with_attrs(StructItem::Eval(wrapped), span, attrs));
         }
 
         let mut post_kw_attrs = self.parse_post_kw_decl_attrs()?;
@@ -904,6 +960,7 @@ impl Parser {
         first_b.attrs = post_kw_attrs;
         let mut bindings = vec![first_b];
         while self.eat_kw(Keyword::And) {
+            let _ = self.try_parse_percent_ext()?;
             bindings.push(self.parse_let_binding()?);
         }
         if self.eat_kw(Keyword::In) {
@@ -917,19 +974,38 @@ impl Parser {
                 },
                 expr_span,
             );
+            let wrapped = self.wrap_kw_ext_and_attrs(start, ext_name, Vec::new(), let_expr);
             let attrs = self.parse_decl_atat_attrs()?;
             let span = self.join_span(start);
             return Ok(self
                 .arena
-                .alloc_with_attrs(StructItem::Eval(let_expr), span, attrs));
+                .alloc_with_attrs(StructItem::Eval(wrapped), span, attrs));
         }
         let span = self.join_span(start);
+        if let Some(name) = ext_name {
+            let unit_body = self.arena.alloc(Expr::Constant(Constant::Unit), span);
+            let inner = self.arena.alloc(
+                Expr::Let {
+                    rec_flag,
+                    bindings,
+                    body: unit_body,
+                },
+                span,
+            );
+            return Ok(self.arena.alloc(
+                StructItem::Extension {
+                    name,
+                    payload: AttrPayload::Expr(inner),
+                },
+                span,
+            ));
+        }
         Ok(self
             .arena
             .alloc(StructItem::Value { rec_flag, bindings }, span))
     }
 
-    /// Parses one `Name : Sig = ModExpr [@@attrs]` clause inside `module rec`.
+    /// Parses one `[@attr] Name : Sig = ModExpr [@@attrs]` clause inside `module rec`.
     ///
     /// # Returns
     /// Parsed [`RecModuleBinding`].
@@ -938,12 +1014,13 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] if `:` or `=` is missing.
     fn parse_rec_module_binding(&mut self) -> OlangResult<RecModuleBinding> {
         let start = self.span();
+        let mut attrs = self.parse_post_kw_decl_attrs()?;
         let name = self.expect_upper()?;
         let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':' in module rec")?;
         let sig_ty = self.parse_mod_type()?;
         let _ = self.expect_if(|k| matches!(k, TokenKind::Equal), "'=' in module rec")?;
         let expr = self.parse_mod_expr()?;
-        let attrs = self.parse_decl_atat_attrs()?;
+        attrs.extend(self.parse_decl_atat_attrs()?);
         let span = self.join_span(start);
         Ok(RecModuleBinding {
             name,
@@ -1008,10 +1085,11 @@ impl Parser {
         }
 
         if self.eat_kw(Keyword::Val) {
+            let mut attrs = self.parse_post_kw_decl_attrs()?;
             let name = self.parse_value_name()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':' after val name")?;
             let ty = self.parse_poly_or_type_expr()?;
-            let attrs = self.parse_decl_atat_attrs()?;
+            attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
             return Ok(self
                 .arena
@@ -1083,7 +1161,7 @@ impl Parser {
         ))
     }
 
-    /// Parses `module [type | rec] ...` as a [`SigItemId`].
+    /// Parses `module [@attr] [type | rec] ...` as a [`SigItemId`].
     ///
     /// # Arguments
     /// * `start` - Span of `module`.
@@ -1097,14 +1175,16 @@ impl Parser {
         &mut self,
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<SigItemId> {
+        let mut attrs = self.parse_post_kw_decl_attrs()?;
         if self.eat_kw(Keyword::Type) {
+            attrs.extend(self.parse_post_kw_decl_attrs()?);
             let name = self.parse_mod_type_name()?;
             let sig_ty = if self.eat_if(|k| matches!(k, TokenKind::Equal)) {
                 Some(self.parse_mod_type()?)
             } else {
                 None
             };
-            let attrs = self.parse_decl_atat_attrs()?;
+            attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
             return Ok(self.arena.alloc_with_attrs(
                 SigItem::ModuleType { name, sig_ty },
@@ -1113,12 +1193,16 @@ impl Parser {
             ));
         }
         if self.eat_kw(Keyword::Rec) {
+            attrs.extend(self.parse_post_kw_decl_attrs()?);
             let mut recs = vec![self.parse_rec_sig_module()?];
             while self.eat_kw(Keyword::And) {
                 recs.push(self.parse_rec_sig_module()?);
             }
+            attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(SigItem::RecModule(recs), span));
+            return Ok(self
+                .arena
+                .alloc_with_attrs(SigItem::RecModule(recs), span, attrs));
         }
         let name = if self.eat_if(|k| matches!(k, TokenKind::Underscore)) {
             None
@@ -1140,7 +1224,7 @@ impl Parser {
             )?;
             self.parse_mod_type()?
         };
-        let attrs = self.parse_decl_atat_attrs()?;
+        attrs.extend(self.parse_decl_atat_attrs()?);
         let span = self.join_span(start);
         Ok(self.arena.alloc_with_attrs(
             SigItem::Module {

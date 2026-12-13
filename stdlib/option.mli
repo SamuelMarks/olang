@@ -49,3 +49,24 @@ val to_result : none:'e -> 'a option -> ('a, 'e) result
 
 (** Converts `None` to `[]` and `Some v` to `[v]`. *)
 val to_list : 'a option -> 'a list
+
+(** Converts `None` to {!Seq.empty} and `Some v` to `Seq.return v`. *)
+val to_seq : 'a option -> 'a Stdlib.Seq_base.t
+
+(** Returns `Some v` for the head element of sequence [s], or `None` if [s] is empty. *)
+val of_seq : 'a Stdlib.Seq_base.t -> 'a option
+
+(** Monadic and applicative binding operators for ['a option] (OCaml 5.5). *)
+module Syntax : sig
+  (** Functorial map binding (`let+ x = o in ...`). *)
+  val ( let+ ) : 'a option -> ('a -> 'b) -> 'b option
+
+  (** Applicative product (`and+ y = o2`). *)
+  val ( and+ ) : 'a option -> 'b option -> ('a * 'b) option
+
+  (** Monadic bind (`let* x = o in ...`). *)
+  val ( let* ) : 'a option -> ('a -> 'b option) -> 'b option
+
+  (** Monadic product (`and* y = o2`). *)
+  val ( and* ) : 'a option -> 'b option -> ('a * 'b) option
+end

@@ -7,16 +7,16 @@
 //! * Emits an `unused` match-case warning when an arm's pattern is completely subsumed by prior
 //!   unguarded arms.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
-use olang_error::OlangResult;
+use olang_error::{OlangResult, warnings::OcamlWarningNumber};
 use olang_syntax::ast::{
     BoolLit, Constant, ConstructorHead, MatchArm, MatchRhs, Pattern, PolyVariantKind,
 };
-use olang_types::{compiler::PatId, modes::DiagnosticKind, span::SourceSpan};
+use olang_types::{compiler::PatId, span::SourceSpan};
 
 use crate::{
-    checker::{SemaDiagnostic, TypeChecker},
+    checker::TypeChecker,
     gadts::is_ctor_inhabited,
     types::{CtorPayload, PrimTy, SemTypeKind, Ty, TypeArena, TypeId, builtin_stamps},
 };
@@ -48,6 +48,8 @@ enum HeadToken {
     },
     /// Tuple of fixed `arity`.
     Tuple(usize),
+    /// Nominal or inline record product constructor with canonical ordered field names.
+    Record(Vec<String>),
     /// Array literal of fixed `len`.
     Array(usize),
     /// Scalar literal (`int`, `char`, `string`, `float`) formatted canonically.
@@ -97,7 +99,7 @@ pub fn analyze_match_arms(
             continue;
         }
 
-        let norm = lower_norm_pat(tc, arm.pat)?;
+        let norm = lower_norm_pat(tc, arm.pat, scrutinee_ty)?;
         if !is_useful(
             tc.arena,
             &prior_unguarded,
@@ -105,14 +107,11 @@ pub fn analyze_match_arms(
             &[scrutinee_ty],
             0,
         )? {
-            let loc = tc.source_map.resolve_offset(arm.span.start());
-            tc.warnings.push(SemaDiagnostic {
-                file: loc.file,
-                line: loc.line.get(),
-                column: loc.column.get(),
-                kind: DiagnosticKind::Warning,
-                message: String::from("this match case is unused"),
-            });
+            tc.emit_warning(
+                arm.span,
+                OcamlWarningNumber::REDUNDANT_CASE,
+                "this match case is unused",
+            )?;
         }
 
         if arm.guard.is_none() {
@@ -125,65 +124,52 @@ pub fn analyze_match_arms(
     }
 
     if let Some(witness) = find_uncovered_witness(tc.arena, &prior_unguarded, &[scrutinee_ty], 0)? {
-        let loc = tc.source_map.resolve_offset(match_span.start());
-        tc.warnings.push(SemaDiagnostic {
-            file: loc.file,
-            line: loc.line.get(),
-            column: loc.column.get(),
-            kind: DiagnosticKind::Warning,
-            message: format!("this pattern-matching is not exhaustive (missing: {witness})"),
-        });
+        tc.emit_warning(
+            match_span,
+            OcamlWarningNumber::PARTIAL_MATCH,
+            format!("this pattern-matching is not exhaustive (missing: {witness})"),
+        )?;
     }
     Ok(())
 }
 
-/// Converts a surface [`PatId`] into a [`NormPat`], expanding `#type` dispatch patterns.
+/// Converts a surface [`PatId`] into a [`NormPat`], specializing `Pattern::Record` and `#type` dispatch patterns.
 ///
 /// # Arguments
 /// * `tc` - Active [`TypeChecker`].
 /// * `pat_id` - [`PatId`].
+/// * `col_ty` - Expected column [`TypeId`] of `pat_id`.
 ///
 /// # Returns
 /// Normalized [`NormPat`].
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid arena handles.
-fn lower_norm_pat(tc: &mut TypeChecker<'_>, pat_id: PatId) -> OlangResult<NormPat> {
+fn lower_norm_pat(tc: &mut TypeChecker<'_>, pat_id: PatId, col_ty: TypeId) -> OlangResult<NormPat> {
     let node = tc.ast.get(pat_id)?.clone();
     match &node.kind {
         Pattern::Any
         | Pattern::Var(_)
-        | Pattern::Record { .. }
         | Pattern::UnpackModule { .. }
         | Pattern::Exception(_)
         | Pattern::Effect { .. } => Ok(NormPat::Wildcard),
-        Pattern::TypeDispatch(qtype) => {
-            let (stamp, _) =
-                tc.env
-                    .resolve_type_stamp(tc.arena, qtype, tc.source_map, node.span, tc.symbols)?;
-            let tags =
-                crate::rows::expand_poly_type_dispatch(tc.arena, stamp, tc.source_map, node.span)?;
-            let mut acc: Option<NormPat> = None;
-            for (tag, spec) in tags {
-                let arity = usize::from(!matches!(spec, crate::types::PolyTagSpec::Nullary));
-                let np = NormPat::Constructed(
-                    HeadToken::PolyTag { tag, arity },
-                    vec![NormPat::Wildcard; arity],
-                );
-                acc = Some(match acc {
-                    None => np,
-                    Some(prev) => NormPat::Or(Box::new(prev), Box::new(np)),
-                });
-            }
-            Ok(acc.unwrap_or(NormPat::Wildcard))
-        }
+        Pattern::Record { fields, .. } => lower_record_norm_pat(tc, fields, col_ty),
+        Pattern::TypeDispatch(qtype) => lower_type_dispatch_norm_pat(tc, qtype, node.span),
         Pattern::Alias { pat, .. }
         | Pattern::Constraint { pat, .. }
-        | Pattern::Lazy(pat)
-        | Pattern::Open { pat, .. } => lower_norm_pat(tc, *pat),
+        | Pattern::Open { pat, .. } => lower_norm_pat(tc, *pat, col_ty),
+        Pattern::Lazy(pat) => {
+            let root = tc.arena.repr(col_ty)?;
+            let inner_ty = if let Ty::Constr { args, .. } = tc.arena.get(root)?.clone() {
+                args.first().copied().unwrap_or(col_ty)
+            } else {
+                col_ty
+            };
+            lower_norm_pat(tc, *pat, inner_ty)
+        }
         Pattern::Or { left, right } => Ok(NormPat::Or(
-            Box::new(lower_norm_pat(tc, *left)?),
-            Box::new(lower_norm_pat(tc, *right)?),
+            Box::new(lower_norm_pat(tc, *left, col_ty)?),
+            Box::new(lower_norm_pat(tc, *right, col_ty)?),
         )),
         Pattern::Constant(c) => Ok(constant_to_norm(c)),
         Pattern::Interval { lo, hi } => Ok(NormPat::Constructed(
@@ -191,55 +177,142 @@ fn lower_norm_pat(tc: &mut TypeChecker<'_>, pat_id: PatId) -> OlangResult<NormPa
             Vec::new(),
         )),
         Pattern::Tuple { items, .. } => {
+            let tok = HeadToken::Tuple(items.len());
+            let sub_tys = sub_column_types(tc.arena, col_ty, &tok)?;
             let mut subs = Vec::with_capacity(items.len());
-            for (_, p) in items {
-                subs.push(lower_norm_pat(tc, *p)?);
+            for (idx, (_, p)) in items.iter().enumerate() {
+                let sty = sub_tys.get(idx).copied().unwrap_or(col_ty);
+                subs.push(lower_norm_pat(tc, *p, sty)?);
             }
-            Ok(NormPat::Constructed(HeadToken::Tuple(subs.len()), subs))
+            Ok(NormPat::Constructed(tok, subs))
         }
         Pattern::Array { elems, .. } => {
+            let tok = HeadToken::Array(elems.len());
+            let sub_tys = sub_column_types(tc.arena, col_ty, &tok)?;
             let mut subs = Vec::with_capacity(elems.len());
-            for &p in elems {
-                subs.push(lower_norm_pat(tc, p)?);
+            for (idx, &p) in elems.iter().enumerate() {
+                let sty = sub_tys.get(idx).copied().unwrap_or(col_ty);
+                subs.push(lower_norm_pat(tc, p, sty)?);
             }
-            Ok(NormPat::Constructed(HeadToken::Array(subs.len()), subs))
+            Ok(NormPat::Constructed(tok, subs))
         }
         Pattern::PolyVariant { tag, arg } => {
+            let tok = HeadToken::PolyTag {
+                tag: tag.as_str().to_owned(),
+                arity: usize::from(arg.is_some()),
+            };
             let subs = if let Some(a) = arg {
-                vec![lower_norm_pat(tc, *a)?]
+                let sub_tys = sub_column_types(tc.arena, col_ty, &tok)?;
+                let sty = sub_tys.first().copied().unwrap_or(col_ty);
+                vec![lower_norm_pat(tc, *a, sty)?]
             } else {
                 Vec::new()
             };
-            Ok(NormPat::Constructed(
-                HeadToken::PolyTag {
-                    tag: tag.as_str().to_owned(),
-                    arity: subs.len(),
-                },
-                subs,
-            ))
+            Ok(NormPat::Constructed(tok, subs))
         }
         Pattern::Construct { ctor, arg, .. } => match ctor {
             ConstructorHead::Nil => Ok(NormPat::Constructed(HeadToken::Nil, Vec::new())),
-            ConstructorHead::Cons(hd, tl) => Ok(NormPat::Constructed(
-                HeadToken::Cons,
-                vec![lower_norm_pat(tc, *hd)?, lower_norm_pat(tc, *tl)?],
-            )),
+            ConstructorHead::Cons(hd, tl) => {
+                let sub_tys = sub_column_types(tc.arena, col_ty, &HeadToken::Cons)?;
+                let elem_ty = sub_tys.first().copied().unwrap_or(col_ty);
+                Ok(NormPat::Constructed(
+                    HeadToken::Cons,
+                    vec![
+                        lower_norm_pat(tc, *hd, elem_ty)?,
+                        lower_norm_pat(tc, *tl, col_ty)?,
+                    ],
+                ))
+            }
             ConstructorHead::Named(qc) => {
+                let tok = HeadToken::Variant {
+                    name: qc.name.as_str().to_owned(),
+                    arity: usize::from(arg.is_some()),
+                };
                 let subs = if let Some(a) = arg {
-                    vec![lower_norm_pat(tc, *a)?]
+                    let sub_tys = sub_column_types(tc.arena, col_ty, &tok)?;
+                    let sty = sub_tys.first().copied().unwrap_or(col_ty);
+                    vec![lower_norm_pat(tc, *a, sty)?]
                 } else {
                     Vec::new()
                 };
-                Ok(NormPat::Constructed(
-                    HeadToken::Variant {
-                        name: qc.name.as_str().to_owned(),
-                        arity: subs.len(),
-                    },
-                    subs,
-                ))
+                Ok(NormPat::Constructed(tok, subs))
             }
         },
     }
+}
+
+/// Lowers a [`Pattern::Record`] into a product [`HeadToken::Record`] in Maranget's matrix.
+///
+/// # Arguments
+/// * `tc` - Mutable [`TypeChecker`].
+/// * `fields` - Record field sub-patterns.
+/// * `col_ty` - Scrutinee column [`TypeId`].
+///
+/// # Returns
+/// Lowered [`NormPat`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on invalid arena handles.
+fn lower_record_norm_pat(
+    tc: &mut TypeChecker<'_>,
+    fields: &[olang_syntax::ast::RecordPatField],
+    col_ty: TypeId,
+) -> OlangResult<NormPat> {
+    let Some(canon_fields) = extract_record_fields(tc.arena, col_ty)? else {
+        return Ok(NormPat::Wildcard);
+    };
+    let mut names = Vec::with_capacity(canon_fields.len());
+    let mut subs = Vec::with_capacity(canon_fields.len());
+    for (fname, fty) in canon_fields {
+        let sub_norm = if let Some(rf) = fields.iter().find(|r| r.field.name.as_str() == fname) {
+            if let Some(sp) = rf.pat {
+                lower_norm_pat(tc, sp, fty)?
+            } else {
+                NormPat::Wildcard
+            }
+        } else {
+            NormPat::Wildcard
+        };
+        names.push(fname);
+        subs.push(sub_norm);
+    }
+    Ok(NormPat::Constructed(HeadToken::Record(names), subs))
+}
+
+/// Lowers a `#type_path` polymorphic-variant dispatch pattern into an [`NormPat::Or`] chain.
+///
+/// # Arguments
+/// * `tc` - Mutable [`TypeChecker`].
+/// * `qtype` - Qualified type path.
+/// * `span` - Pattern [`SourceSpan`].
+///
+/// # Returns
+/// Expanded [`NormPat`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on unbound or non-polymorphic-variant type paths.
+fn lower_type_dispatch_norm_pat(
+    tc: &mut TypeChecker<'_>,
+    qtype: &olang_syntax::ast::QualIdent<olang_types::compiler::LowerIdent>,
+    span: SourceSpan,
+) -> OlangResult<NormPat> {
+    let (stamp, _) = tc
+        .env
+        .resolve_type_stamp(tc.arena, qtype, tc.source_map, span, tc.symbols)?;
+    let tags = crate::rows::expand_poly_type_dispatch(tc.arena, stamp, tc.source_map, span)?;
+    let mut acc: Option<NormPat> = None;
+    for (tag, spec) in tags {
+        let arity = usize::from(!matches!(spec, crate::types::PolyTagSpec::Nullary));
+        let np = NormPat::Constructed(
+            HeadToken::PolyTag { tag, arity },
+            vec![NormPat::Wildcard; arity],
+        );
+        acc = Some(match acc {
+            None => np,
+            Some(prev) => NormPat::Or(Box::new(prev), Box::new(np)),
+        });
+    }
+    Ok(acc.unwrap_or(NormPat::Wildcard))
 }
 
 /// Converts a [`Constant`] into a nullary [`NormPat::Constructed`].
@@ -366,66 +439,115 @@ fn find_uncovered_witness(
     col_tys: &[TypeId],
     depth: u8,
 ) -> OlangResult<Option<String>> {
+    Ok(find_uncovered_witness_vec(arena, matrix, col_tys, depth)?
+        .and_then(|v| v.into_iter().next()))
+}
+
+/// Multi-column Maranget uncovered-witness synthesizer returning one witness string per column in `col_tys`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `matrix` - Unguarded pattern rows.
+/// * `col_tys` - Column [`TypeId`]s.
+/// * `depth` - Recursion bound.
+///
+/// # Returns
+/// `Ok(Some(witness_vec))` when non-exhaustive, `Ok(None)` when exhaustive.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena handles.
+fn find_uncovered_witness_vec(
+    arena: &mut TypeArena,
+    matrix: &[Vec<NormPat>],
+    col_tys: &[TypeId],
+    depth: u8,
+) -> OlangResult<Option<Vec<String>>> {
     if depth > 10 {
         return Ok(None);
     }
     let Some(&head_ty) = col_tys.first() else {
         return Ok(if matrix.is_empty() {
-            Some(String::from("_"))
+            Some(Vec::new())
         } else {
             None
         });
     };
+    if matrix.is_empty() && depth > 0 {
+        return Ok(Some(vec![String::from("_"); col_tys.len()]));
+    }
     let tail_tys = col_tys.get(1..).unwrap_or(&[]);
-    let used_heads = collect_column0_heads(matrix);
 
     if let Some(complete_sig) = complete_type_signature(arena, head_ty)? {
         if complete_sig.is_empty() {
-            // Provably uninhabited GADT / empty type -> exhaustive with 0 arms!
             return Ok(None);
         }
         for tok in &complete_sig {
             let sub_tys = sub_column_types(arena, head_ty, tok)?;
+            let arity = sub_tys.len();
             let mut next_tys = sub_tys;
             next_tys.extend_from_slice(tail_tys);
             let spec_m = specialize_matrix(matrix, tok);
-            if let Some(sub_witness) =
-                find_uncovered_witness(arena, &spec_m, &next_tys, depth.saturating_add(1))?
+            if let Some(sub_vec) =
+                find_uncovered_witness_vec(arena, &spec_m, &next_tys, depth.saturating_add(1))?
             {
-                return Ok(Some(format_head_witness(tok, &sub_witness)));
+                let child_args = sub_vec.get(..arity).unwrap_or(&[]);
+                let mut out = Vec::with_capacity(1_usize.saturating_add(tail_tys.len()));
+                out.push(format_head_witness(tok, child_args));
+                out.extend(sub_vec.into_iter().skip(arity));
+                return Ok(Some(out));
             }
         }
         return Ok(None);
     }
 
-    // Infinite/open domain (`int`, `string`, `array`, open `[> ...]`): require wildcard default matrix!
-    let _ = used_heads;
     let def_m = default_matrix(matrix);
-    if find_uncovered_witness(arena, &def_m, tail_tys, depth.saturating_add(1))?.is_some() {
-        return Ok(Some(String::from("_")));
+    if let Some(tail_vec) =
+        find_uncovered_witness_vec(arena, &def_m, tail_tys, depth.saturating_add(1))?
+    {
+        let mut out = Vec::with_capacity(1_usize.saturating_add(tail_vec.len()));
+        out.push(String::from("_"));
+        out.extend(tail_vec);
+        return Ok(Some(out));
     }
     Ok(None)
 }
 
-/// Formats a [`HeadToken`] witness string for exhaustiveness diagnostics.
+/// Formats a [`HeadToken`] witness string from its `child_args` sub-witnesses for exhaustiveness diagnostics.
 ///
 /// # Arguments
 /// * `tok` - Missing [`HeadToken`].
-/// * `sub` - Sub-witness string.
+/// * `child_args` - Sub-column witness strings (`len == head_token_arity(tok)`).
 ///
 /// # Returns
-/// Formatted OCaml constructor witness (`"Blue"`, `"None"`, `"true"`).
-fn format_head_witness(tok: &HeadToken, sub: &str) -> String {
+/// Formatted OCaml constructor witness (`"Blue"`, `"None"`, `"{ a = false; b = false }"`).
+fn format_head_witness(tok: &HeadToken, child_args: &[String]) -> String {
+    let first = child_args.first().map_or("_", String::as_str);
     match tok {
         HeadToken::Bool(b) => b.to_string(),
         HeadToken::Unit | HeadToken::Array(_) | HeadToken::Scalar(_) => String::from("()"),
         HeadToken::Nil => String::from("[]"),
-        HeadToken::Cons => format!("({sub} :: _)"),
+        HeadToken::Cons => format!("({first} :: _)"),
         HeadToken::Variant { name, arity: 0 } => name.clone(),
-        HeadToken::Variant { name, .. } => format!("{name} _"),
+        HeadToken::Variant { name, .. } => format!("{name} {first}"),
         HeadToken::PolyTag { tag, arity: 0 } => format!("`{tag}"),
-        HeadToken::PolyTag { tag, .. } => format!("`{tag} _"),
-        HeadToken::Tuple(n) => format!("({})", vec!["_"; *n].join(", ")),
+        HeadToken::PolyTag { tag, .. } => format!("`{tag} {first}"),
+        HeadToken::Tuple(n) => {
+            let elems: Vec<&str> = (0..*n)
+                .map(|i| child_args.get(i).map_or("_", String::as_str))
+                .collect();
+            format!("({})", elems.join(", "))
+        }
+        HeadToken::Record(names) => {
+            let fields: Vec<String> = names
+                .iter()
+                .enumerate()
+                .map(|(i, fname)| {
+                    let v = child_args.get(i).map_or("_", String::as_str);
+                    format!("{fname} = {v}")
+                })
+                .collect();
+            format!("{{ {} }}", fields.join("; "))
+        }
     }
 }
 
@@ -476,7 +598,10 @@ fn complete_type_signature(
                             return complete_type_signature(arena, expanded);
                         }
                     }
-                    SemTypeKind::Record(_) => return Ok(None),
+                    SemTypeKind::Record(fields) => {
+                        let names = fields.into_iter().map(|f| f.name).collect();
+                        return Ok(Some(vec![HeadToken::Record(names)]));
+                    }
                     SemTypeKind::Abstract | SemTypeKind::Open | SemTypeKind::External(_) => {
                         return Ok(None);
                     }
@@ -551,6 +676,11 @@ fn sub_column_types(
             }
             Ok(vec![unit_ty; *n])
         }
+        HeadToken::Record(_) => Ok(extract_record_fields(arena, root)?
+            .into_iter()
+            .flatten()
+            .map(|(_, t)| t)
+            .collect()),
         HeadToken::Cons => {
             let elem = if let Ty::Constr { args, .. } = arena.get(root)?.clone() {
                 args.into_iter().next().unwrap_or(unit_ty)
@@ -588,7 +718,20 @@ fn sub_column_types(
                 let slots: Vec<_> = ts.into_iter().map(|t| (None, t)).collect();
                 return Ok(vec![arena.alloc(Ty::Tuple(slots))]);
             }
-            Ok(vec![unit_ty; *arity])
+            if let Some(CtorPayload::InlineRecord(ifields)) = found_payload {
+                return Ok(ifields
+                    .iter()
+                    .take(1)
+                    .map(|first_f| {
+                        arena.alloc(Ty::Constr {
+                            stamp: first_f.owner_stamp,
+                            display_name: first_f.owner_name.clone(),
+                            args: first_f.owner_args.clone(),
+                        })
+                    })
+                    .collect());
+            }
+            Ok(vec![root; *arity])
         }
         HeadToken::PolyTag { tag, arity } => {
             if *arity == 0 {
@@ -743,5 +886,45 @@ const fn head_token_arity(tok: &HeadToken) -> usize {
         HeadToken::Cons => 2,
         HeadToken::Variant { arity, .. } | HeadToken::PolyTag { arity, .. } => *arity,
         HeadToken::Tuple(n) | HeadToken::Array(n) => *n,
+        HeadToken::Record(names) => names.len(),
     }
+}
+
+/// Extracts canonical ordered `(field_name, instantiated_field_ty)` pairs if `ty` resolves to a record type.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `ty` - Candidate column [`TypeId`].
+///
+/// # Returns
+/// `Ok(Some(fields))` when `ty` is a record (after expanding public aliases), or `Ok(None)` otherwise.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena handles.
+fn extract_record_fields(
+    arena: &mut TypeArena,
+    ty: TypeId,
+) -> OlangResult<Option<Vec<(String, TypeId)>>> {
+    let root = arena.repr(ty)?;
+    let Ty::Constr { stamp, args, .. } = arena.get(root)?.clone() else {
+        return Ok(None);
+    };
+    let Some((param_vars, SemTypeKind::Record(dfields))) = arena
+        .get_type_decl(stamp)
+        .map(|d| (d.param_vars.clone(), d.kind.clone()))
+    else {
+        return Ok(None);
+    };
+    let mut subst = BTreeMap::new();
+    for (&pv, &at) in param_vars.iter().zip(args.iter()) {
+        subst.insert(pv, at);
+    }
+    let mut pm = BTreeMap::new();
+    let mut om = BTreeMap::new();
+    let mut out = Vec::with_capacity(dfields.len());
+    for f in dfields {
+        let fty = arena.substitute_vars(f.field_ty, &subst, &mut pm, &mut om)?;
+        out.push((f.name, fty));
+    }
+    Ok(Some(out))
 }

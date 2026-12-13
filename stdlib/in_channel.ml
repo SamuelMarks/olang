@@ -47,6 +47,9 @@ external raw_input_char : t -> char = "caml_ml_input_char"
 (** Reads up to [len] bytes into validated slice `buf[pos .. pos + len - 1]`. *)
 external raw_input : t -> bytes -> int -> int -> int = "caml_ml_input"
 
+(** Reads a newline-terminated line using the buffered runtime channel scanner. *)
+external raw_scan_line : t -> string = "caml_ml_input_scan_line_full"
+
 (** Sets binary/text translation mode on [ic]. *)
 external set_binary_mode : t -> bool -> unit = "caml_ml_set_binary_mode"
 
@@ -59,9 +62,18 @@ external isatty : t -> bool = "caml_ml_isatty"
 (** Standard input channel (`fd = 0`). *)
 let stdin : t = open_fd_in 0
 
-(** [open_gen flags perm path] opens [path] and wraps the descriptor in a buffered [t]. *)
+(** Checks whether [flags] requests binary mode via [Open_binary]. *)
+let rec has_binary_flag (flags : open_flag list) : bool =
+  match flags with
+  | [] -> false
+  | Open_binary :: _ -> true
+  | _ :: rest -> has_binary_flag rest
+
+(** [open_gen flags perm path] opens [path], configures binary/text translation, and returns [t]. *)
 let open_gen (flags : open_flag list) (perm : int) (path : string) : t =
-  open_fd_in (sys_open path flags perm)
+  let ic = open_fd_in (sys_open path flags perm) in
+  set_binary_mode ic (has_binary_flag flags);
+  ic
 
 (** [open_bin path] opens [path] read-only in binary mode. *)
 let open_bin (path : string) : t = open_gen [ Open_rdonly; Open_binary ] 0 path
@@ -135,31 +147,9 @@ let really_input_string (ic : t) (len : int) : string option =
     | Some _ -> Some (Bytes.unsafe_to_string buf)
     | None -> None)
 
-(** [input_line ic] accumulates characters up to `LF` (stripping optional trailing `CR`), or [None] at EOF. *)
+(** [input_line ic] reads a newline-terminated line via the buffered runtime scanner, or [None] at EOF. *)
 let input_line (ic : t) : string option =
-  match input_char ic with
-  | None -> None
-  | Some first_c ->
-      if first_c = ch_lf then
-        Some ""
-      else (
-        let b = Buffer.create 80 in
-        Buffer.add_char b first_c;
-        let rec loop () =
-          match input_char ic with
-          | None -> Buffer.contents b
-          | Some c when c = ch_lf ->
-              let s = Buffer.contents b in
-              let slen = String.length s in
-              if slen > 0 && s.[slen - 1] = ch_cr then
-                String.sub s 0 (slen - 1)
-              else
-                s
-          | Some c ->
-              Buffer.add_char b c;
-              loop ()
-        in
-        Some (loop ()))
+  try Some (raw_scan_line ic) with End_of_file -> None
 
 (** [input_all ic] reads 64 KiB chunks into a [Buffer.t] until EOF. *)
 let input_all (ic : t) : string =

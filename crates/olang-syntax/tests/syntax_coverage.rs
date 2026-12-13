@@ -9,8 +9,14 @@ use olang_ports::{
     process::{CommandOutput, RecordedProcessRunner},
 };
 use olang_syntax::{
-    lexer::{IntSuffix, Keyword, TokenKind, tokenize, tokenize_and_format},
-    preprocess::{PreprocessConfig, parse_line_directive, preprocess_source},
+    format::format_ocaml_source_preserving_comments,
+    lexer::{
+        Comment, IntSuffix, Keyword, TokenKind, tokenize, tokenize_and_format,
+        tokenize_with_comments,
+    },
+    preprocess::{
+        PreprocessConfig, extract_leading_shebang, parse_line_directive, preprocess_source,
+    },
     source_map::{LogicalLocation, SourceMap},
     unparse::{parse_and_unparse_implementation, parse_and_unparse_interface},
 };
@@ -172,8 +178,24 @@ fn preprocessor_covers_directives_bom_crlf_and_external_pp() -> OlangResult<()> 
     check(
         unit_clone.text == "# 10 \"v.ml\"\nlet x = 1\n"
             && unit_clone.source_map.directive_count() == 1
+            && extract_leading_shebang(bom_crlf).is_none()
             && !format!("{unit_clone:?}").is_empty(),
         "BOM + CRLF stripped and directive registered",
+    )?;
+
+    let shebang_src = "\u{FEFF}#!/usr/bin/env ocaml\r\nlet x = 1\r\n";
+    let sb_unit = preprocess_source(f, shebang_src, &cfg_default, None)?;
+    let sb_loc = sb_unit.source_map.resolve_offset(ByteOffset::new(1));
+    let sb_only = preprocess_source(f, "#!/usr/bin/env ocaml", &cfg_default, None)?;
+    check(
+        extract_leading_shebang(shebang_src) == Some("#!/usr/bin/env ocaml")
+            && extract_leading_shebang("#!/usr/bin/env ocaml") == Some("#!/usr/bin/env ocaml")
+            && sb_unit.text == "\nlet x = 1\n"
+            && sb_loc.line.get() == 2
+            && sb_loc.column.get() == 1
+            && sb_unit.source_map.physical_line(ByteOffset::new(1)) == 2
+            && sb_only.text.is_empty(),
+        "leading #! shebang stripped while keeping line 2 at line 2",
     )
 }
 
@@ -425,6 +447,8 @@ fn lexer_rejects_all_malformed_tokens_and_escapes() -> OlangResult<()> {
     let bad_inputs = [
         "# 0 \"bad.ml\"\n",
         "(* unterminated comment",
+        "(* \"unterminated string in comment",
+        "(* {|unterminated raw in comment",
         "\"unterminated string",
         "\"\\",
         "\"\\z\"",
@@ -443,9 +467,13 @@ fn lexer_rejects_all_malformed_tokens_and_escapes() -> OlangResult<()> {
         "\"\\u{ZZZZ}\"",
         "\"\\u{D800}\"",
         "{|unterminated raw",
+        "{%42|bad|}",
+        "{%foo.|bad|}",
+        "{%foo bad}",
+        "{%foo}",
+        "{%foo|unclosed",
         "'\\z'",
         "'\\n",
-        "'ab'",
         "0x",
         "0x.p1",
         "0x1.0p+",
@@ -462,6 +490,10 @@ fn lexer_rejects_all_malformed_tokens_and_escapes() -> OlangResult<()> {
     }
     let _ = tokenize(p, "\x0C '' '\n'\n# 1 \"eof_no_nl.ml\"")?;
     for eof_or_edge in [
+        "#!/usr/bin/env ocaml\nlet%lwt x = 1 and%lwt y = 2 in x + y",
+        "(* \"*)\" \"\\\"*)\" \"\\\\\" {|*)|} {λ|*)|λ} { rec } '\"' '\\\"' '\\x41' don't '' '\n' *)",
+        "{λ_delim|utf8 raw|λ_delim} {%sql|SELECT 1|} {%M.let\tλ|q|λ} {%_|u|} {%%gql d|x|d}",
+        "'foo_1' 'a'' 'a'1 '_a' 'ab' 'a' '_' '0'",
         "0x1.",
         "'",
         "'a_b",
@@ -472,6 +504,22 @@ fn lexer_rejects_all_malformed_tokens_and_escapes() -> OlangResult<()> {
     ] {
         let _ = tokenize(p, eof_or_edge)?;
     }
+    let (let_pct_toks, comments, _) =
+        tokenize_with_comments(p, "(* doc *) let%lwt x = 1 and%lwt y = 2")?;
+    let cloned_comments: Vec<Comment> = clone_val(&comments);
+    check(
+        cloned_comments.len() == 1
+            && !format!("{cloned_comments:?}").is_empty()
+            && matches!(
+                let_pct_toks.first().map(|t| &t.kind),
+                Some(TokenKind::Keyword(Keyword::Let))
+            )
+            && matches!(
+                let_pct_toks.get(1).map(|t| &t.kind),
+                Some(TokenKind::InfixOp(op)) if op.as_str() == "%"
+            ),
+        "let%lwt tokenizes as KW(let) + INFIX_OP(%) + IDENT(lwt) and captures comments",
+    )?;
     let (q_toks, _) = tokenize(p, "~?+ ~9 ?9 ~ ?")?;
     check(
         matches!(
@@ -512,12 +560,24 @@ fn lexer_tokenizes_entire_conformance_and_lit_corpus() -> OlangResult<()> {
                     u1 == u2,
                     &format!("mli idempotence failed for {}", path.display()),
                 )?;
+                let f1 = format_ocaml_source_preserving_comments(&path, &content)?;
+                let f2 = format_ocaml_source_preserving_comments(&path, &f1)?;
+                check(
+                    f1 == f2,
+                    &format!("mli format idempotence failed for {}", path.display()),
+                )?;
             } else {
                 let u1 = parse_and_unparse_implementation(&path, &content)?;
                 let u2 = parse_and_unparse_implementation(&path, &u1)?;
                 check(
                     u1 == u2,
                     &format!("ml idempotence failed for {}", path.display()),
+                )?;
+                let f1 = format_ocaml_source_preserving_comments(&path, &content)?;
+                let f2 = format_ocaml_source_preserving_comments(&path, &f1)?;
+                check(
+                    f1 == f2,
+                    &format!("ml format idempotence failed for {}", path.display()),
                 )?;
             }
         }

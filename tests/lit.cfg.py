@@ -86,6 +86,16 @@ def discover_external_tool(config_attr, stem, extra_dirs):
     return shutil.which(stem, path=search_path) or shutil.which(stem)
 
 
+def resolve_sibling_tool(config_attr, stem):
+    """Locate a workspace binary via site-config attribute, `%olang` sibling directory, or `PATH`."""
+    configured = getattr(config, config_attr, None)
+    if configured and os.path.isfile(configured):
+        return configured
+    olang_bin = getattr(config, "olang_bin", None)
+    extra_dirs = [os.path.dirname(os.path.abspath(olang_bin))] if olang_bin else []
+    return discover_external_tool(config_attr, stem, extra_dirs) or stem
+
+
 def collect_cargo_target_dirs(repo_root):
     """Collect candidate Cargo `target/` directories for cross-built WebAssembly artifacts."""
     dirs = []
@@ -318,6 +328,20 @@ config.substitutions.append(
 )
 config.substitutions.append(
     ("%olang_check_wasm", format_tool_substitution(_check_wasm_path))
+)
+config.substitutions.append(
+    (
+        "%olang_bc",
+        format_tool_substitution(resolve_sibling_tool("olang_bc_bin", "olang-bc")),
+    )
+)
+config.substitutions.append(
+    (
+        "%olang_tools",
+        format_tool_substitution(
+            resolve_sibling_tool("olang_tools_bin", "olang-tools")
+        ),
+    )
 )
 config.substitutions.append(
     ("%olang", format_tool_substitution(getattr(config, "olang_bin", "olang")))

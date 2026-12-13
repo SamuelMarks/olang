@@ -842,3 +842,38 @@ let set_int64_be (b : bytes) (i : int) (v : int64) : unit =
 (** Writes 64-bit native-endian integer at [i]. *)
 let set_int64_ne (b : bytes) (i : int) (v : int64) : unit =
   if host_big_endian () then set_int64_be b i v else set_int64_le b i v
+
+(** Helper reading live bytes of [b] from [i] upward. *)
+let rec to_seq_aux (b : bytes) (i : int) () : char Stdlib.Seq_base.node =
+  if i >= length b then Stdlib.Seq_base.Nil
+  else Stdlib.Seq_base.Cons (unsafe_get b i, to_seq_aux b (i + 1))
+
+(** Returns a lazy sequence reading live bytes of [b]. *)
+let to_seq (b : bytes) : char Stdlib.Seq_base.t = to_seq_aux b 0
+
+(** Helper reading live indexed bytes of [b] from [i] upward. *)
+let rec to_seqi_aux (b : bytes) (i : int) () : (int * char) Stdlib.Seq_base.node =
+  if i >= length b then Stdlib.Seq_base.Nil
+  else Stdlib.Seq_base.Cons ((i, unsafe_get b i), to_seqi_aux b (i + 1))
+
+(** Returns an indexed lazy sequence reading live bytes of [b]. *)
+let to_seqi (b : bytes) : (int * char) Stdlib.Seq_base.t = to_seqi_aux b 0
+
+(** Materializes character sequence [s] into a fresh [bytes] buffer via geometric growth. *)
+let of_seq (s : char Stdlib.Seq_base.t) : bytes =
+  let rec loop (buf : bytes) (len : int) (cap : int) (cur : char Stdlib.Seq_base.t) : bytes =
+    match cur () with
+    | Stdlib.Seq_base.Nil -> if len = cap then buf else sub buf 0 len
+    | Stdlib.Seq_base.Cons (c, tl) ->
+        let buf', cap' =
+          if len < cap then (buf, cap)
+          else (
+            let next_cap = if cap = 0 then 16 else cap * 2 in
+            let grown = create next_cap in
+            if len > 0 then unsafe_blit buf 0 grown 0 len;
+            (grown, next_cap))
+        in
+        unsafe_set buf' len c;
+        loop buf' (len + 1) cap' tl
+  in
+  loop empty 0 0 s

@@ -6,8 +6,10 @@
 //! frame-pointer preservation policies ([`FramePointerMode`]), alongside a deterministic
 //! fault-injecting [`MockLlvmTarget`] test double.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
@@ -383,6 +385,175 @@ impl FramePointerMode {
     }
 }
 
+/// Maximum number of lowered function line maps retained in the global cross-stage source-line cache.
+pub const MAX_REGISTERED_FUNCTION_LINE_MAPS: usize = 2048;
+
+/// Per-instruction `.ml` source-line mapping strategy for a compiled function body.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InstructionLineMapping {
+    /// Exact 1-to-1 per-instruction 1-based line numbers (`None` or out-of-range falls back to `default_line`).
+    Exact(Vec<Option<LineNumber>>),
+    /// Ordered lowered `.ml` expression source lines mapped proportionally across expanded LLVM instructions.
+    ProportionalSpans(Vec<LineNumber>),
+}
+
+/// Source-line attribution for a single compiled function (`!DISubprogram`) and its instructions (`!DILocation`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FunctionLineMap {
+    /// 1-based `.ml` source line where the function is defined.
+    pub definition_line: LineNumber,
+    /// Per-instruction source-line mapping strategy.
+    pub instruction_lines: InstructionLineMapping,
+}
+
+impl FunctionLineMap {
+    /// Constructs an exact per-instruction [`FunctionLineMap`].
+    ///
+    /// # Arguments
+    /// * `definition_line` - 1-based function definition [`LineNumber`].
+    /// * `lines` - Ordered optional 1-based [`LineNumber`] per instruction (`None` falls back to `default_line`).
+    ///
+    /// # Returns
+    /// Configured [`FunctionLineMap`].
+    #[must_use]
+    pub const fn exact(definition_line: LineNumber, lines: Vec<Option<LineNumber>>) -> Self {
+        Self {
+            definition_line,
+            instruction_lines: InstructionLineMapping::Exact(lines),
+        }
+    }
+
+    /// Constructs a proportional `.ml` expression-span [`FunctionLineMap`].
+    ///
+    /// # Arguments
+    /// * `definition_line` - 1-based function definition [`LineNumber`].
+    /// * `spans` - Ordered 1-based `.ml` expression [`LineNumber`]s recorded during `hloml` lowering.
+    ///
+    /// # Returns
+    /// Configured [`FunctionLineMap`].
+    #[must_use]
+    pub const fn proportional(definition_line: LineNumber, spans: Vec<LineNumber>) -> Self {
+        Self {
+            definition_line,
+            instruction_lines: InstructionLineMapping::ProportionalSpans(spans),
+        }
+    }
+
+    /// Resolves the 1-based [`LineNumber`] for 0-based instruction `inst_idx` out of `total_insts`.
+    ///
+    /// # Arguments
+    /// * `inst_idx` - 0-based instruction index within the defined function.
+    /// * `total_insts` - Total number of LLVM instructions (`>= 1`) in the defined function.
+    /// * `fallback_line` - Unit `default_line` used when an exact slot has no explicit line.
+    ///
+    /// # Returns
+    /// Resolved 1-based [`LineNumber`].
+    #[must_use]
+    pub fn resolve_instruction_line(
+        &self,
+        inst_idx: usize,
+        total_insts: usize,
+        fallback_line: LineNumber,
+    ) -> LineNumber {
+        match &self.instruction_lines {
+            InstructionLineMapping::Exact(lines) => lines
+                .get(inst_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(fallback_line),
+            InstructionLineMapping::ProportionalSpans(spans) => {
+                let denom = total_insts.max(1);
+                let idx = inst_idx
+                    .saturating_mul(spans.len())
+                    .checked_div(denom)
+                    .unwrap_or(0);
+                spans.get(idx).copied().unwrap_or(self.definition_line)
+            }
+        }
+    }
+}
+
+/// Bounded FIFO-evicting map storing lowered `.ml` function source-line mappings across pipeline stages.
+#[derive(Default)]
+struct LoweredLineRegistry {
+    /// Insertion-ordered symbol queue bounding `entries` to [`MAX_REGISTERED_FUNCTION_LINE_MAPS`].
+    order: VecDeque<String>,
+    /// Active `sym_name -> FunctionLineMap` entries.
+    entries: BTreeMap<String, FunctionLineMap>,
+}
+
+/// Returns the process-global thread-safe lowered-function source-line registry.
+///
+/// # Returns
+/// Static [`Mutex`]-guarded [`LoweredLineRegistry`].
+fn global_lowered_line_registry() -> &'static Mutex<LoweredLineRegistry> {
+    /// Global [`OnceLock`] cell owning the [`LoweredLineRegistry`].
+    static REGISTRY: OnceLock<Mutex<LoweredLineRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(LoweredLineRegistry::default()))
+}
+
+/// Registers `.ml` source-line attribution for a lowered function symbol (`@Unit__fn`).
+///
+/// # Arguments
+/// * `sym_name` - Lifted or exported LLVM/MLIR function symbol name.
+/// * `line_map` - Resolved `.ml` [`FunctionLineMap`] for `sym_name`.
+pub fn register_lowered_function_lines(sym_name: impl Into<String>, line_map: FunctionLineMap) {
+    insert_lowered_function_lines(sym_name.into(), line_map);
+}
+
+/// Inserts `line_map` under `key` in [`global_lowered_line_registry`] with bounded FIFO eviction.
+///
+/// # Arguments
+/// * `key` - Owned LLVM/MLIR function symbol name.
+/// * `line_map` - Resolved `.ml` [`FunctionLineMap`].
+fn insert_lowered_function_lines(key: String, line_map: FunctionLineMap) {
+    let mut guard = global_lowered_line_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !guard.entries.contains_key(&key) {
+        if guard.entries.len() >= MAX_REGISTERED_FUNCTION_LINE_MAPS {
+            let _ = guard
+                .order
+                .pop_front()
+                .and_then(|oldest| guard.entries.remove(&oldest));
+        }
+        guard.order.push_back(key.clone());
+    }
+    let _ = guard.entries.insert(key, line_map);
+}
+
+/// Looks up previously registered `.ml` source-line attribution for `sym_name`.
+///
+/// # Arguments
+/// * `sym_name` - LLVM/MLIR function symbol name.
+///
+/// # Returns
+/// Cloned [`FunctionLineMap`] when `sym_name` was registered during `.ml` lowering.
+#[must_use]
+pub fn lookup_lowered_function_lines(sym_name: &str) -> Option<FunctionLineMap> {
+    global_lowered_line_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .entries
+        .get(sym_name)
+        .cloned()
+}
+
+/// Checks whether LLVM 23's backend for `triple` implements `TargetOpcode::STATEPOINT` stackmap emission.
+///
+/// # Arguments
+/// * `triple` - Validated target [`TargetTriple`].
+///
+/// # Returns
+/// `true` on `x86_64` and `aarch64`, where LLVM 23 `AsmPrinter` lowers `@llvm.experimental.gc.statepoint`.
+#[must_use]
+pub fn target_supports_llvm_statepoints(triple: &TargetTriple) -> bool {
+    matches!(
+        triple.arch_family(),
+        TargetArchFamily::X86_64 | TargetArchFamily::Aarch64
+    )
+}
+
 /// Source compilation unit metadata attached to LLVM modules and DWARF `DIFile`/`DICompileUnit` nodes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceUnitMetadata {
@@ -392,8 +563,10 @@ pub struct SourceUnitMetadata {
     pub source_filename: NonEmptyText,
     /// Directory containing `source_filename` for DWARF `DIFile` resolution.
     pub source_directory: PathBuf,
-    /// Base 1-based source line number attributed to synthesized subprograms.
+    /// Base 1-based source line number attributed when a function or instruction has no explicit source line.
     pub default_line: LineNumber,
+    /// Optional explicit per-function `.ml` source-line mappings keyed by LLVM function symbol name.
+    pub function_lines: BTreeMap<String, FunctionLineMap>,
 }
 
 impl SourceUnitMetadata {
@@ -403,7 +576,7 @@ impl SourceUnitMetadata {
     /// * `unit_name` - Validated non-empty compilation unit name.
     /// * `source_filename` - Validated non-empty source file name.
     /// * `source_directory` - Directory path containing the source unit.
-    /// * `default_line` - Base 1-based [`LineNumber`] for DWARF subprogram attribution.
+    /// * `default_line` - Base 1-based [`LineNumber`] for DWARF subprogram fallback attribution.
     ///
     /// # Returns
     /// Populated [`SourceUnitMetadata`].
@@ -419,7 +592,26 @@ impl SourceUnitMetadata {
             source_filename,
             source_directory: source_directory.into(),
             default_line,
+            function_lines: BTreeMap::new(),
         }
+    }
+
+    /// Attaches an explicit [`FunctionLineMap`] for defined function symbol `sym_name`.
+    ///
+    /// # Arguments
+    /// * `sym_name` - LLVM/MLIR function symbol name.
+    /// * `line_map` - [`FunctionLineMap`] describing `sym_name`'s definition and instruction lines.
+    ///
+    /// # Returns
+    /// Updated [`SourceUnitMetadata`].
+    #[must_use]
+    pub fn with_function_line_map(
+        mut self,
+        sym_name: impl Into<String>,
+        line_map: FunctionLineMap,
+    ) -> Self {
+        let _ = self.function_lines.insert(sym_name.into(), line_map);
+        self
     }
 }
 
@@ -615,9 +807,7 @@ impl CodegenRequest {
             (LtoMode::FullLto, OptimizationLevel::O2) => "lto-pre-link<O2>",
             (LtoMode::FullLto, OptimizationLevel::O3) => "lto-pre-link<O3>",
         };
-        let gc_suffix = if self.target_triple.object_format() == ObjectContainerFormat::Wasm {
-            ""
-        } else {
+        let gc_suffix = if target_supports_llvm_statepoints(&self.target_triple) {
             match self.gc_mode {
                 GcRootLoweringMode::StatepointStackmaps => {
                     ",rewrite-statepoints-for-gc,function(dce)"
@@ -625,6 +815,8 @@ impl CodegenRequest {
                 GcRootLoweringMode::ShadowStackFallback
                 | GcRootLoweringMode::WasmLinearShadowStack => "",
             }
+        } else {
+            ""
         };
         format!("{pgo_prefix}{core_pipe}{gc_suffix}")
     }

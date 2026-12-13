@@ -49,6 +49,9 @@ type geometry = {
 (** Constructs a {!geometry} record prior to [formatter] field shadowing. *)
 let make_geometry (max_indent : int) (margin : int) : geometry = { max_indent; margin }
 
+(** ASCII backspace (`0x08`). *)
+let ch_bs : char = Char.chr 8
+
 (** ASCII line-feed (`0x0A`). *)
 let ch_lf : char = Char.chr 10
 
@@ -113,6 +116,10 @@ type pp_token =
       fits : string * int * string;
       breaks : string * int * string;
     }
+  | Tok_tbreak of int * int
+  | Tok_set_tab
+  | Tok_tbegin
+  | Tok_tend
   | Tok_begin of int * box_kind
   | Tok_end
   | Tok_newline
@@ -146,6 +153,7 @@ type formatter = {
   mutable print_stack : print_frame list;
   mutable stag_stack : stag list;
   mutable tbox_stops : int list;
+  mutable tbox_stack : int list list;
   mutable left_total : int;
   mutable right_total : int;
   mutable space_left : int;
@@ -199,7 +207,8 @@ let formatter_of_out_functions (out_fns : formatter_out_functions) : formatter =
     scan_stack = [];
     print_stack = [];
     stag_stack = [];
-    tbox_stops = [ 0 ];
+    tbox_stops = [];
+    tbox_stack = [];
     left_total = 1;
     right_total = 1;
     space_left = 78;
@@ -267,6 +276,28 @@ let break_new_line (ppf : formatter) (offset : int) (width : int) : unit =
   ppf.space_left <- ppf.margin - ppf.curr_indent;
   ppf.out_fns.out_indent ppf.curr_indent
 
+(** Inserts column [col] into sorted ascending tab-stop list [stops] without duplicates. *)
+let rec insert_tab_stop (col : int) (stops : int list) : int list =
+  match stops with
+  | [] -> [ col ]
+  | hd :: tl ->
+      if col < hd then col :: stops
+      else if col = hd then stops
+      else hd :: insert_tab_stop col tl
+
+(** Finds the smallest tab stop strictly greater than [col] in [stops]. *)
+let rec find_next_tab_stop (col : int) (stops : int list) : int option =
+  match stops with
+  | [] -> None
+  | hd :: tl -> if hd > col then Some hd else find_next_tab_stop col tl
+
+(** Emits [n] spaces on the active line of [ppf] when `n > 0`. *)
+let emit_inline_spaces (ppf : formatter) (n : int) : unit =
+  if n > 0 then (
+    ppf.out_fns.out_spaces n;
+    ppf.space_left <- ppf.space_left - n;
+    ppf.is_new_line <- false)
+
 (** Executes one resolved token [elem] from the front of [ppf.queue]. *)
 let format_pp_token (ppf : formatter) (size : int) (tok : pp_token) : unit =
   match tok with
@@ -275,6 +306,34 @@ let format_pp_token (ppf : formatter) (size : int) (tok : pp_token) : unit =
         ppf.skip_next <- false
       else
         output_raw ppf s size
+  | Tok_tbegin ->
+      ppf.tbox_stack <- ppf.tbox_stops :: ppf.tbox_stack;
+      ppf.tbox_stops <- []
+  | Tok_tend -> (
+      match ppf.tbox_stack with
+      | [] -> ppf.tbox_stops <- []
+      | prev :: rest ->
+          ppf.tbox_stops <- prev;
+          ppf.tbox_stack <- rest)
+  | Tok_set_tab ->
+      let col = ppf.margin - ppf.space_left in
+      ppf.tbox_stops <- insert_tab_stop col ppf.tbox_stops
+  | Tok_tbreak (width, offset) -> (
+      if ppf.skip_next then
+        ppf.skip_next <- false
+      else
+        let current_col = ppf.margin - ppf.space_left in
+        match ppf.tbox_stops with
+        | [] ->
+            let sp = if width < 0 then 0 else width in
+            if size + sp <= ppf.space_left then
+              emit_inline_spaces ppf sp
+            else
+              break_new_line ppf offset ppf.margin
+        | first_tab :: _ -> (
+            match find_next_tab_stop current_col ppf.tbox_stops with
+            | Some target_col -> emit_inline_spaces ppf (target_col - current_col)
+            | None -> break_new_line ppf (first_tab + offset) ppf.margin))
   | Tok_begin (off, kind) ->
       let insertion_point = ppf.margin - ppf.space_left in
       let box_indent =
@@ -379,11 +438,11 @@ let rec set_size (ppf : formatter) (break_only : bool) : unit =
         ppf.scan_stack <- []
       else (
         match top.q_elem.token with
-        | Tok_break _ ->
+        | Tok_break _ | Tok_tbreak _ ->
             top.q_elem.elem_size <- ppf.right_total + top.q_elem.elem_size;
             ppf.scan_stack <- rest;
             if not break_only then set_size ppf break_only
-        | Tok_begin _ ->
+        | Tok_begin _ | Tok_tbegin ->
             if not break_only then (
               top.q_elem.elem_size <- ppf.right_total + top.q_elem.elem_size;
               ppf.scan_stack <- rest)
@@ -436,30 +495,48 @@ let pp_close_box (ppf : formatter) () : unit =
       set_size ppf false);
     if ppf.cur_boxes > 0 then ppf.cur_boxes <- ppf.cur_boxes - 1)
 
-(** [pp_open_tbox ppf ()] opens a tabulation box. *)
-let pp_open_tbox (ppf : formatter) () : unit = open_box_gen ppf 0 Box_hbox
+(** [pp_open_tbox ppf ()] opens a tabulation box scoping its own tab-stop list. *)
+let pp_open_tbox (ppf : formatter) () : unit =
+  ppf.cur_boxes <- ppf.cur_boxes + 1;
+  if ppf.cur_boxes < ppf.max_boxes then
+    let elem =
+      {
+        elem_size = -ppf.right_total;
+        token = Tok_tbegin;
+        length = 0;
+      }
+    in
+    scan_push ppf false elem
 
-(** [pp_close_tbox ppf ()] closes a tabulation box. *)
-let pp_close_tbox (ppf : formatter) () : unit = pp_close_box ppf ()
+(** [pp_close_tbox ppf ()] closes the innermost tabulation box on [ppf]. *)
+let pp_close_tbox (ppf : formatter) () : unit =
+  if ppf.cur_boxes > 0 then (
+    if ppf.cur_boxes < ppf.max_boxes then (
+      Queue.add { elem_size = 0; token = Tok_tend; length = 0 } ppf.queue;
+      set_size ppf true;
+      set_size ppf false);
+    ppf.cur_boxes <- ppf.cur_boxes - 1)
 
-(** [pp_set_tab ppf ()] records the current column as a tab stop. *)
+(** [pp_set_tab ppf ()] enqueues a tab-stop marker at the current insertion point. *)
 let pp_set_tab (ppf : formatter) () : unit =
-  let col = ppf.margin - ppf.space_left in
-  ppf.tbox_stops <- List.sort Int.compare (col :: ppf.tbox_stops)
+  if ppf.cur_boxes < ppf.max_boxes then
+    enqueue_advance ppf { elem_size = 0; token = Tok_set_tab; length = 0 }
 
-(** [pp_print_tbreak ppf width _offset] advances to the next tab stop or inserts [width] spaces. *)
-let pp_print_tbreak (ppf : formatter) (width : int) (_offset : int) : unit =
-  let sp = if width < 0 then 0 else width in
-  let elem =
-    {
-      elem_size = -ppf.right_total;
-      token = Tok_break { fits = ("", sp, ""); breaks = ("", 0, "") };
-      length = sp;
-    }
-  in
-  scan_push ppf true elem;
-  ppf.right_total <- ppf.right_total + sp;
-  advance_left ppf
+(** [pp_print_tbreak ppf width offset] advances to the next tab stop in [ppf.tbox_stops]
+    or wraps to the first tab stop plus [offset]. *)
+let pp_print_tbreak (ppf : formatter) (width : int) (offset : int) : unit =
+  if ppf.cur_boxes < ppf.max_boxes then (
+    let sp = if width < 0 then 0 else width in
+    let elem =
+      {
+        elem_size = -ppf.right_total;
+        token = Tok_tbreak (width, offset);
+        length = sp;
+      }
+    in
+    scan_push ppf true elem;
+    ppf.right_total <- ppf.right_total + sp;
+    advance_left ppf)
 
 (** [pp_print_tab ppf ()] advances to the next tab stop (`pp_print_tbreak ppf 0 0`). *)
 let pp_print_tab (ppf : formatter) () : unit = pp_print_tbreak ppf 0 0
@@ -560,6 +637,8 @@ let drain_formatter (ppf : formatter) (with_newline : bool) : unit =
   if with_newline then ppf.out_fns.out_newline ();
   ppf.scan_stack <- [];
   ppf.print_stack <- [];
+  ppf.tbox_stops <- [];
+  ppf.tbox_stack <- [];
   ppf.left_total <- 1;
   ppf.right_total <- 1;
   ppf.curr_indent <- 0;
@@ -747,6 +826,11 @@ let open_hbox () : unit = pp_open_hbox (get_std_formatter ()) ()
 let open_vbox (indent : int) : unit = pp_open_vbox (get_std_formatter ()) indent
 let open_hvbox (indent : int) : unit = pp_open_hvbox (get_std_formatter ()) indent
 let open_hovbox (indent : int) : unit = pp_open_hovbox (get_std_formatter ()) indent
+let open_tbox () : unit = pp_open_tbox (get_std_formatter ()) ()
+let close_tbox () : unit = pp_close_tbox (get_std_formatter ()) ()
+let set_tab () : unit = pp_set_tab (get_std_formatter ()) ()
+let print_tab () : unit = pp_print_tab (get_std_formatter ()) ()
+let print_tbreak (w : int) (off : int) : unit = pp_print_tbreak (get_std_formatter ()) w off
 let print_string (s : string) : unit = pp_print_string (get_std_formatter ()) s
 let print_int (n : int) : unit = pp_print_int (get_std_formatter ()) n
 let print_float (f : float) : unit = pp_print_float (get_std_formatter ()) f
@@ -871,49 +955,102 @@ let extract_fmt_string (fmt : ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.
   else
     ""
 
+(** Appends OCaml-escaped representation of [c] into [b], escaping [quote_ch], backslash,
+    `\n`, `\r`, `\t`, `\b`, and non-printable bytes (`< 32` or `> 126`) as `\DDD`. *)
+let append_escaped_char (b : Buffer.t) (quote_ch : char) (c : char) : unit =
+  if c = quote_ch then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b quote_ch)
+  else if c = ch_bslash then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b ch_bslash)
+  else if c = ch_lf then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 'n')
+  else if c = ch_cr then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 'r')
+  else if c = ch_tab then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 't')
+  else if c = ch_bs then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 'b')
+  else
+    let code = Char.code c in
+    if code < 32 || code > 126 then (
+      Buffer.add_char b ch_bslash;
+      Buffer.add_char b (Char.chr (48 + (code / 100)));
+      Buffer.add_char b (Char.chr (48 + ((code / 10) mod 10)));
+      Buffer.add_char b (Char.chr (48 + (code mod 10))))
+    else
+      Buffer.add_char b c
+
 (** Escapes OCaml string [s] for `%S` pretty-printing. *)
 let escape_ocaml_string (s : string) : string =
   let n = String.length s in
   let b = Buffer.create (n + 4) in
   Buffer.add_char b ch_dquote;
   for i = 0 to n - 1 do
-    let c = s.[i] in
-    if c = ch_dquote then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b ch_dquote)
-    else if c = ch_bslash then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b ch_bslash)
-    else if c = ch_lf then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b 'n')
-    else if c = ch_cr then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b 'r')
-    else if c = ch_tab then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b 't')
-    else
-      Buffer.add_char b c
+    append_escaped_char b ch_dquote s.[i]
   done;
   Buffer.add_char b ch_dquote;
   Buffer.contents b
 
 (** Escapes OCaml char [c] for `%C` pretty-printing. *)
 let escape_ocaml_char (c : char) : string =
-  let sq = String.make 1 ch_squote in
-  let body =
-    if c = ch_squote then String.make 1 ch_bslash ^ sq
-    else if c = ch_bslash then String.make 2 ch_bslash
-    else if c = ch_lf then String.make 1 ch_bslash ^ "n"
-    else if c = ch_cr then String.make 1 ch_bslash ^ "r"
-    else if c = ch_tab then String.make 1 ch_bslash ^ "t"
-    else String.make 1 c
-  in
-  sq ^ body ^ sq
+  let b = Buffer.create 6 in
+  Buffer.add_char b ch_squote;
+  append_escaped_char b ch_squote c;
+  Buffer.add_char b ch_squote;
+  Buffer.contents b
 
-(** Parses `@[...]` box specification inside format string [fstr] starting after `@[`. *)
-let parse_at_box (ppf : formatter) (fstr : string) (start : int) : int =
+(** Pads formatted text [txt] to [w_opt] columns (`left` when `minus` or `w < 0`). *)
+let apply_padding (minus : bool) (zero_pad : bool) (w_opt : int option) (txt : string) : string =
+  match w_opt with
+  | None -> txt
+  | Some raw_w ->
+      let left = minus || raw_w < 0 in
+      let w = if raw_w < 0 then -raw_w else raw_w in
+      let len = String.length txt in
+      if len >= w then
+        txt
+      else
+        let pad_ch = if zero_pad && not left then '0' else ' ' in
+        let pad = String.make (w - len) pad_ch in
+        if left then txt ^ pad else pad ^ txt
+
+(** Tests whether [flags] contains `-`. *)
+let has_flag_char (flags : string) (target : char) : bool =
+  let n = String.length flags in
+  let rec loop i =
+    if i >= n then false else if flags.[i] = target then true else loop (i + 1)
+  in
+  loop 0
+
+(** Tests whether [flags] contains `#`, `+`, ` `, or `0` turning `%b` into binary integer formatting. *)
+let has_int_binary_flag (flags : string) : bool =
+  has_flag_char flags '#'
+  || has_flag_char flags '+'
+  || has_flag_char flags ' '
+  || has_flag_char flags '0'
+
+(** Formats [f] with OCaml `%F` trailing-dot semantics. *)
+let format_ocaml_float_literal (f : float) : string =
+  let raw = prim_fmt_float "%.12g" f in
+  let len = String.length raw in
+  let rec has_dot i =
+    if i >= len then false
+    else
+      match raw.[i] with
+      | '.' | 'e' | 'E' | 'n' | 'N' | 'i' | 'I' -> true
+      | _ -> has_dot (i + 1)
+  in
+  if has_dot 0 then raw else raw ^ "."
+
+(** Parses `@[...]` box specification inside format string [fstr] starting after `@[`,
+    returning `(box_action, next_index)`. *)
+let parse_at_box_op (fstr : string) (start : int) : (formatter -> unit) * int =
   let len = String.length fstr in
   if start < len && fstr.[start] = '<' then (
     let rec find_gt j = if j >= len || fstr.[j] = '>' then j else find_gt (j + 1) in
@@ -941,20 +1078,23 @@ let parse_at_box (ppf : formatter) (fstr : string) (start : int) : int =
       incr i
     done;
     let ind = if neg then - !indent else !indent in
-    (match kind_str with
-    | "h" -> pp_open_hbox ppf ()
-    | "v" -> pp_open_vbox ppf ind
-    | "hv" -> pp_open_hvbox ppf ind
-    | "hov" -> pp_open_hovbox ppf ind
-    | "b" | "" -> pp_open_box ppf ind
-    | _ -> pp_open_box ppf ind);
-    if gt < len then gt + 1 else len)
-  else (
-    pp_open_box ppf 0;
-    start)
+    let op =
+      match kind_str with
+      | "h" -> fun ppf -> pp_open_hbox ppf ()
+      | "v" -> fun ppf -> pp_open_vbox ppf ind
+      | "hv" -> fun ppf -> pp_open_hvbox ppf ind
+      | "hov" -> fun ppf -> pp_open_hovbox ppf ind
+      | "t" -> fun ppf -> pp_open_tbox ppf ()
+      | "b" | "" -> fun ppf -> pp_open_box ppf ind
+      | _ -> fun ppf -> pp_open_box ppf ind
+    in
+    (op, if gt < len then gt + 1 else len))
+  else
+    ((fun ppf -> pp_open_box ppf 0), start)
 
-(** Parses `@;<nspaces offset>` break specification inside [fstr] starting after `@;`. *)
-let parse_at_break (ppf : formatter) (fstr : string) (start : int) : int =
+(** Parses `@;<nspaces offset>` break specification inside [fstr] starting after `@;`,
+    returning `(break_action, next_index)`. *)
+let parse_at_break_op (fstr : string) (start : int) : (formatter -> unit) * int =
   let len = String.length fstr in
   if start < len && fstr.[start] = '<' then (
     let rec find_gt j = if j >= len || fstr.[j] = '>' then j else find_gt (j + 1) in
@@ -985,30 +1125,37 @@ let parse_at_break (ppf : formatter) (fstr : string) (start : int) : int =
     in
     let sp = read_int () in
     let off = if !idx < slen then read_int () else 0 in
-    pp_print_break ppf sp off;
-    if gt < len then gt + 1 else len)
-  else (
-    pp_print_space ppf ();
-    start)
+    ((fun ppf -> pp_print_break ppf sp off), if gt < len then gt + 1 else len))
+  else
+    ((fun ppf -> pp_print_space ppf ()), start)
+
+(** Execution driver mode for [run_pp_format]: direct formatter execution, symbolic deferred recording,
+    silent argument consumption, or legacy `unit -> string` [ksprintf] mode. *)
+type ('b, 'c) pp_exec_mode = {
+  active : bool;
+  emit_op : (formatter -> unit) -> unit;
+  custom_a : ('b -> Obj.t -> 'c) -> Obj.t -> unit;
+  custom_t : ('b -> 'c) -> unit;
+}
 
 (** Core continuation-passing interpreter for [Format] handling both `@` Oppen directives and `%` conversions. *)
 let run_pp_format
-    (ppf_opt : formatter option)
+    (mode : ('b, 'c) pp_exec_mode)
     (fstr : string)
     (finish : unit -> 'd) : 'a =
   let slen = String.length fstr in
-  let with_ppf fn =
-    match ppf_opt with
-    | Some ppf -> fn ppf
-    | None -> ()
+  let with_ppf (fn : formatter -> unit) : unit =
+    if mode.active then mode.emit_op fn
   in
+  let open_tbox_depth = ref 0 in
   let rec scan (pos : int) : Obj.t =
     let rec find_special i =
       if i >= slen || fstr.[i] = '%' || fstr.[i] = '@' then i else find_special (i + 1)
     in
     let sp = find_special pos in
-    if sp > pos then
-      with_ppf (fun ppf -> pp_print_string ppf (String.sub fstr pos (sp - pos)));
+    if sp > pos then (
+      let chunk = String.sub fstr pos (sp - pos) in
+      with_ppf (fun ppf -> pp_print_string ppf chunk));
     if sp >= slen then
       Obj.repr (finish ())
     else if fstr.[sp] = '@' then
@@ -1022,19 +1169,19 @@ let run_pp_format
     else
       let c = fstr.[i] in
       if c = '[' then (
-        let next_i =
-          match ppf_opt with
-          | Some ppf -> parse_at_box ppf fstr (i + 1)
-          | None ->
-              if i + 1 < slen && fstr.[i + 1] = '<' then (
-                let rec skip_gt j = if j >= slen || fstr.[j] = '>' then j + 1 else skip_gt (j + 1) in
-                skip_gt (i + 2))
-              else
-                i + 1
+        let is_tbox =
+          i + 2 < slen && fstr.[i + 1] = '<' && fstr.[i + 2] = 't'
         in
+        let op, next_i = parse_at_box_op fstr (i + 1) in
+        if is_tbox then incr open_tbox_depth;
+        with_ppf op;
         scan next_i)
       else if c = ']' then (
-        with_ppf (fun ppf -> pp_close_box ppf ());
+        if !open_tbox_depth > 0 then (
+          decr open_tbox_depth;
+          with_ppf (fun ppf -> pp_close_tbox ppf ()))
+        else
+          with_ppf (fun ppf -> pp_close_box ppf ());
         scan (i + 1))
       else if c = ' ' then (
         with_ppf (fun ppf -> pp_print_space ppf ());
@@ -1043,17 +1190,15 @@ let run_pp_format
         with_ppf (fun ppf -> pp_print_cut ppf ());
         scan (i + 1))
       else if c = ';' then (
-        let next_i =
-          match ppf_opt with
-          | Some ppf -> parse_at_break ppf fstr (i + 1)
-          | None ->
-              if i + 1 < slen && fstr.[i + 1] = '<' then (
-                let rec skip_gt j = if j >= slen || fstr.[j] = '>' then j + 1 else skip_gt (j + 1) in
-                skip_gt (i + 2))
-              else
-                i + 1
-        in
+        let op, next_i = parse_at_break_op fstr (i + 1) in
+        with_ppf op;
         scan next_i)
+      else if c = '>' then (
+        with_ppf (fun ppf -> pp_set_tab ppf ());
+        scan (i + 1))
+      else if c = ch_tab then (
+        with_ppf (fun ppf -> pp_print_tab ppf ());
+        scan (i + 1))
       else if c = '.' then (
         with_ppf (fun ppf -> pp_print_newline ppf ());
         scan (i + 1))
@@ -1144,6 +1289,8 @@ let run_pp_format
       Obj.repr (finish ())
     else
       let c = fstr.[i] in
+      let minus = has_flag_char flags '-' in
+      let zero_pad = has_flag_char flags '0' in
       match c with
       | ('l' | 'n' | 'L') when Option.is_none imod ->
           parse_pct_conv (i + 1) flags w_opt p_opt (Some c)
@@ -1158,56 +1305,95 @@ let run_pp_format
           match imod with
           | None ->
               Obj.repr (fun (n : int) ->
-                  with_ppf (fun ppf -> pp_print_string ppf (prim_fmt_int spec n));
+                  let txt = prim_fmt_int spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
                   scan (i + 1))
           | Some 'l' ->
               Obj.repr (fun (n : int32) ->
-                  with_ppf (fun ppf -> pp_print_string ppf (prim_fmt_int32 spec n));
+                  let txt = prim_fmt_int32 spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
                   scan (i + 1))
           | Some 'L' ->
               Obj.repr (fun (n : int64) ->
-                  with_ppf (fun ppf -> pp_print_string ppf (prim_fmt_int64 spec n));
+                  let txt = prim_fmt_int64 spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
                   scan (i + 1))
           | _ ->
               Obj.repr (fun (n : nativeint) ->
-                  with_ppf (fun ppf -> pp_print_string ppf (prim_fmt_nativeint spec n));
+                  let txt = prim_fmt_nativeint spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
+                  scan (i + 1)))
+      | 'b' when Option.is_some imod || has_int_binary_flag flags -> (
+          let spec = make_spec flags w_opt p_opt 'b' in
+          match imod with
+          | None ->
+              Obj.repr (fun (n : int) ->
+                  let txt = prim_fmt_int spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
+                  scan (i + 1))
+          | Some 'l' ->
+              Obj.repr (fun (n : int32) ->
+                  let txt = prim_fmt_int32 spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
+                  scan (i + 1))
+          | Some 'L' ->
+              Obj.repr (fun (n : int64) ->
+                  let txt = prim_fmt_int64 spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
+                  scan (i + 1))
+          | _ ->
+              Obj.repr (fun (n : nativeint) ->
+                  let txt = prim_fmt_nativeint spec n in
+                  with_ppf (fun ppf -> pp_print_string ppf txt);
                   scan (i + 1)))
       | 'f' | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
           let spec = make_spec flags w_opt p_opt c in
           Obj.repr (fun (x : float) ->
-              with_ppf (fun ppf -> pp_print_string ppf (prim_fmt_float spec x));
+              let txt = prim_fmt_float spec x in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 'F' ->
           Obj.repr (fun (x : float) ->
-              with_ppf (fun ppf -> pp_print_float ppf x);
+              let txt = apply_padding minus zero_pad w_opt (format_ocaml_float_literal x) in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 's' ->
           Obj.repr (fun (s : string) ->
-              with_ppf (fun ppf -> pp_print_string ppf s);
+              let clipped =
+                match p_opt with
+                | Some p when p >= 0 && p < String.length s -> String.sub s 0 p
+                | _ -> s
+              in
+              let txt = apply_padding minus false w_opt clipped in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 'S' ->
           Obj.repr (fun (s : string) ->
-              with_ppf (fun ppf -> pp_print_string ppf (escape_ocaml_string s));
+              let txt = apply_padding minus false w_opt (escape_ocaml_string s) in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 'c' ->
           Obj.repr (fun (ch : char) ->
-              with_ppf (fun ppf -> pp_print_char ppf ch);
+              let txt = apply_padding minus false w_opt (String.make 1 ch) in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 'C' ->
           Obj.repr (fun (ch : char) ->
-              with_ppf (fun ppf -> pp_print_string ppf (escape_ocaml_char ch));
+              let txt = apply_padding minus false w_opt (escape_ocaml_char ch) in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 'B' | 'b' ->
           Obj.repr (fun (bv : bool) ->
-              with_ppf (fun ppf -> pp_print_bool ppf bv);
+              let txt = apply_padding minus false w_opt (if bv then "true" else "false") in
+              with_ppf (fun ppf -> pp_print_string ppf txt);
               scan (i + 1))
       | 'a' ->
-          Obj.repr (fun (printer : formatter -> Obj.t -> unit) (arg : Obj.t) ->
-              with_ppf (fun ppf -> printer ppf arg);
+          Obj.repr (fun (printer : 'b -> Obj.t -> 'c) (arg : Obj.t) ->
+              if mode.active then mode.custom_a printer arg;
               scan (i + 1))
       | 't' ->
-          Obj.repr (fun (thunk : formatter -> unit) ->
-              with_ppf (fun ppf -> thunk ppf);
+          Obj.repr (fun (thunk : 'b -> 'c) ->
+              if mode.active then mode.custom_t thunk;
               scan (i + 1))
       | _ -> scan (i + 1)
   in
@@ -1218,11 +1404,27 @@ let kfprintf
     (k : formatter -> 'd)
     (ppf : formatter)
     (fmt : ('a, formatter, unit, 'd) format4) : 'a =
-  run_pp_format (Some ppf) (extract_fmt_string fmt) (fun () -> k ppf)
+  let mode =
+    {
+      active = true;
+      emit_op = (fun op -> op ppf);
+      custom_a = (fun printer arg -> printer ppf arg);
+      custom_t = (fun thunk -> thunk ppf);
+    }
+  in
+  run_pp_format mode (extract_fmt_string fmt) (fun () -> k ppf)
 
 (** [ikfprintf k x fmt] silently consumes arguments and invokes [k x]. *)
 let ikfprintf (k : 'b -> 'd) (x : 'b) (fmt : ('a, 'b, 'c, 'd) format4) : 'a =
-  run_pp_format None (extract_fmt_string fmt) (fun () -> k x)
+  let mode =
+    {
+      active = false;
+      emit_op = (fun _ -> ());
+      custom_a = (fun _ _ -> ());
+      custom_t = (fun _ -> ());
+    }
+  in
+  run_pp_format mode (extract_fmt_string fmt) (fun () -> k x)
 
 (** [fprintf ppf fmt] pretty-prints to [ppf]. *)
 let fprintf (ppf : formatter) (fmt : ('a, formatter, unit) format) : 'a =
@@ -1255,23 +1457,24 @@ let kasprintf (k : string -> 'd) (fmt : ('a, formatter, unit, 'd) format4) : 'a 
 let asprintf (fmt : ('a, formatter, unit, string) format4) : 'a =
   kasprintf (fun s -> s) fmt
 
-(** Replay step recorded by [kdprintf] so deferred closures can render onto any target [formatter]. *)
-type replay_op = formatter -> unit
-
-(** [kdprintf k fmt] captures all formatting actions and passes a replay closure to [k]. *)
+(** [kdprintf k fmt] captures symbolic formatting operations as a deferred closure
+    `fun target -> ...` so rendering uses [target]'s live margin, boxes, and tags. *)
 let kdprintf
     (k : (formatter -> unit) -> 'd)
     (fmt : ('a, formatter, unit, 'd) format4) : 'a =
-  let buf = Buffer.create 64 in
-  let ppf = formatter_of_buffer buf in
-  kfprintf
-    (fun p ->
-      pp_print_flush p ();
-      let rendered = Buffer.contents buf in
-      let op : replay_op = fun target -> pp_print_string target rendered in
-      k op)
-    ppf
-    fmt
+  let rev_ops : (formatter -> unit) list ref = ref [] in
+  let record (op : formatter -> unit) : unit = rev_ops := op :: !rev_ops in
+  let mode =
+    {
+      active = true;
+      emit_op = record;
+      custom_a = (fun printer arg -> record (fun target -> printer target arg));
+      custom_t = (fun thunk -> record (fun target -> thunk target));
+    }
+  in
+  run_pp_format mode (extract_fmt_string fmt) (fun () ->
+      let ops = List.rev !rev_ops in
+      k (fun (target : formatter) -> List.iter (fun op -> op target) ops))
 
 (** [dprintf fmt] returns a deferred `formatter -> unit` closure. *)
 let dprintf (fmt : ('a, formatter, unit, formatter -> unit) format4) : 'a =
@@ -1281,7 +1484,15 @@ let dprintf (fmt : ('a, formatter, unit, formatter -> unit) format4) : 'a =
 let ksprintf (k : string -> 'd) (fmt : ('a, unit, string, 'd) format4) : 'a =
   let buf = Buffer.create 64 in
   let ppf = formatter_of_buffer buf in
-  run_pp_format (Some ppf) (extract_fmt_string fmt) (fun () ->
+  let mode =
+    {
+      active = true;
+      emit_op = (fun op -> op ppf);
+      custom_a = (fun printer arg -> pp_print_string ppf (printer () arg));
+      custom_t = (fun thunk -> pp_print_string ppf (thunk ()));
+    }
+  in
+  run_pp_format mode (extract_fmt_string fmt) (fun () ->
       pp_print_flush ppf ();
       k (Buffer.contents buf))
 

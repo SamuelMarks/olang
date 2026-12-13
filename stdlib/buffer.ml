@@ -619,16 +619,16 @@ let output_buffer : out_channel -> t -> unit = lift_out Impl.output_buffer
 let truncate : t -> int -> unit = lift_arg Impl.truncate
 
 (** Returns lazy character sequence over [b]. *)
-let to_seq : t -> unit -> unit -> char option = lift_arg Impl.to_seq
+let to_seq : t -> char Seq.t = lift_arg Impl.to_seq
 
 (** Returns indexed lazy character sequence over [b]. *)
-let to_seqi : t -> unit -> unit -> (int * char) option = lift_arg Impl.to_seqi
+let to_seqi : t -> (int * char) Seq.t = lift_arg Impl.to_seqi
 
 (** Appends characters of [s] onto [b]. *)
-let add_seq : t -> (unit -> unit -> char option) -> unit = lift_arg Impl.add_seq
+let add_seq : t -> char Seq.t -> unit = lift_arg Impl.add_seq
 
 (** Builds fresh buffer from sequence [s]. *)
-let of_seq : (unit -> unit -> char option) -> t = lift_ret Impl.of_seq
+let of_seq : char Seq.t -> t = lift_ret Impl.of_seq
 
 (** Appends unsigned 8-bit integer to [b]. *)
 let add_uint8 : t -> int -> unit = lift_arg Impl.add_uint8

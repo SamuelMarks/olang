@@ -1152,6 +1152,21 @@ impl FrametableRegistry {
             .and_then(|idx| sites.get(idx).copied())
     }
 
+    /// Appends a [`FrametableDescriptor`] after applying signed ASLR `vm_slide` to `desc.return_pc`.
+    ///
+    /// # Arguments
+    /// * `desc` - Safepoint descriptor to register.
+    /// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes.
+    pub fn register_frametable_with_slide(
+        &mut self,
+        mut desc: FrametableDescriptor,
+        vm_slide: i64,
+    ) {
+        desc.return_pc =
+            crate::frametable::apply_vm_slide(desc.return_pc, vm_slide).unwrap_or(desc.return_pc);
+        self.register_descriptor(desc);
+    }
+
     /// Appends a [`FrametableDescriptor`] in $O(1)$ amortized time, marking [`IndexSortState::Unsorted`].
     ///
     /// # Arguments
@@ -1364,6 +1379,30 @@ impl FrametableRegistry {
         bytes: &[u8],
         arch: StackMapArch,
     ) -> OlangResult<usize> {
+        self.register_llvm_stackmap_bytes_with_slide(section_id, bytes, arch, 0)
+    }
+
+    /// Streams and appends an LLVM `StackMap` v3 byte slice while applying ASLR `vm_slide` to all
+    /// function and return PCs, and registers each function entry in the `Marshal.Closures` code table.
+    ///
+    /// # Arguments
+    /// * `section_id` - Unique address of the static section (`0` disables address deduplication in unit tests).
+    /// * `bytes` - Raw `.llvm_stackmaps` / `__llvm_stackmaps` byte slice.
+    /// * `arch` - Target [`StackMapArch`].
+    /// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes.
+    ///
+    /// # Returns
+    /// Number of call-site entries newly appended (`0` if `section_id` was already registered).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `bytes` fails `StackMap` v3 validation or `vm_slide` overflows.
+    pub fn register_llvm_stackmap_bytes_with_slide(
+        &mut self,
+        section_id: usize,
+        bytes: &[u8],
+        arch: StackMapArch,
+        vm_slide: i64,
+    ) -> OlangResult<usize> {
         if section_id != 0 && self.registered_stackmap_sections.contains(&section_id) {
             return Ok(0);
         }
@@ -1378,16 +1417,18 @@ impl FrametableRegistry {
         let orig_derived_len = self.derived_pairs.len();
         let mut added_sites = 0_usize;
 
-        let parse_res = StackMapSectionParser::visit_section_bytes(bytes, arch, |site| {
-            self.append_compact_call_site(
-                site.return_pc,
-                site.frame_size_bytes,
-                site.relocations,
-                site.callee_saved_live_outs,
-                arch,
-            );
-            added_sites = added_sites.saturating_add(1);
-        });
+        let parse_res =
+            StackMapSectionParser::visit_section_bytes_with_slide(bytes, arch, vm_slide, |site| {
+                crate::marshal::register_code_pointer(site.function_addr);
+                self.append_compact_call_site(
+                    site.return_pc,
+                    site.frame_size_bytes,
+                    site.relocations,
+                    site.callee_saved_live_outs,
+                    arch,
+                );
+                added_sites = added_sites.saturating_add(1);
+            });
         if let Err(err) = parse_res {
             self.locs.truncate(orig_locs_len);
             self.derived_pairs.truncate(orig_derived_len);
@@ -1694,9 +1735,13 @@ impl FrametableRegistry {
                 let call_sp = cursor.saturating_add(8);
                 let fsize = usize::try_from(entry.frame_size_bytes).unwrap_or(0);
                 let base_fp = match arch {
-                    StackMapArch::Aarch64 => call_sp.saturating_add(fsize.saturating_sub(16)),
+                    StackMapArch::Aarch64 | StackMapArch::Riscv64 => {
+                        call_sp.saturating_add(fsize.saturating_sub(16))
+                    }
                     StackMapArch::X86_64
                     | StackMapArch::X86_64Win64
+                    | StackMapArch::S390x
+                    | StackMapArch::Ppc64le
                     | StackMapArch::Wasm32
                     | StackMapArch::Wasm64 => call_sp.saturating_add(fsize.saturating_sub(8)),
                 };
@@ -1711,9 +1756,13 @@ impl FrametableRegistry {
                     self.collect_entry_slots_for_frame(entry, arch, &ctx, out_slots, out_derived);
                 }
                 let next_pc_slot = match arch {
-                    StackMapArch::Aarch64 => call_sp.saturating_add(fsize.saturating_sub(8)),
+                    StackMapArch::Aarch64 | StackMapArch::Riscv64 => {
+                        call_sp.saturating_add(fsize.saturating_sub(8))
+                    }
                     StackMapArch::X86_64
                     | StackMapArch::X86_64Win64
+                    | StackMapArch::S390x
+                    | StackMapArch::Ppc64le
                     | StackMapArch::Wasm32
                     | StackMapArch::Wasm64 => call_sp.saturating_add(fsize),
                 };
@@ -2328,12 +2377,38 @@ pub unsafe fn caml_modify_barrier<M: OsMemoryPort>(
 /// Cumulative minor GC allocation and promotion counters for a domain.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MinorGcStats {
-    /// Cumulative payload + header words bump-allocated in the minor arena.
+    /// Cumulative payload words bump-allocated in the minor arena.
     pub minor_allocated_words: u64,
     /// Cumulative payload words promoted from minor to major heap.
     pub promoted_words: u64,
     /// Number of completed minor GC collections on this domain.
     pub minor_collections: u64,
+    /// Arena words (`wosize + 1`) already accounted via [`try_alloc_young`] in the active nursery cycle.
+    pub accounted_arena_words: u64,
+}
+
+impl MinorGcStats {
+    /// Returns cumulative minor-allocated words including any inline compiler bump allocations
+    /// currently occupying `[young_ptr, young_end)` that bypassed [`try_alloc_young`].
+    ///
+    /// # Arguments
+    /// * `domain_state` - Owning [`CamlDomainState`] whose nursery pointers are inspected.
+    ///
+    /// # Returns
+    /// Cumulative minor-allocated words on this domain.
+    #[must_use]
+    pub fn effective_minor_words(&self, domain_state: &CamlDomainState) -> u64 {
+        let used_arena_words = u64::try_from(
+            domain_state
+                .young_end
+                .addr()
+                .saturating_sub(domain_state.young_ptr.addr())
+                / 8,
+        )
+        .unwrap_or(0);
+        let inline_extra = used_arena_words.saturating_sub(self.accounted_arena_words);
+        self.minor_allocated_words.saturating_add(inline_extra)
+    }
 }
 
 /// Fast-path per-domain minor bump allocator (`oml.alloc_small` / `caml_alloc_small`).
@@ -2392,6 +2467,9 @@ pub unsafe fn try_alloc_young(
     // SAFETY: `hdr_ptr` has `total_words` writable words inside the minor arena.
     let val = unsafe { RuntimeValue::init_block_at(hdr_ptr, hdr, fill_word)? };
     stats.minor_allocated_words = stats.minor_allocated_words.saturating_add(wosize.words());
+    stats.accounted_arena_words = stats
+        .accounted_arena_words
+        .saturating_add(u64::try_from(total_words).unwrap_or(0));
     Ok(Some(val))
 }
 
@@ -2490,6 +2568,9 @@ unsafe fn evacuate_value<S: MinorPromotionSink>(
 
     // SAFETY: `resolved` lies inside `[young_start, young_end)`.
     let hdr = unsafe { resolved.read_header()? };
+    if hdr.wosize_words == 0 {
+        return Ok(RuntimeValue::atom(hdr.tag));
+    }
 
     // Handle `Infix_tag (249)` interior closure pointers by evacuating the enclosing `Closure_tag (247)` first!
     if hdr.tag == BlockTag::Infix {
@@ -2649,6 +2730,8 @@ pub unsafe fn collect_minor_with_sink<S: MinorPromotionSink>(
     }
 
     roots.remembered_set.clear();
+    stats.minor_allocated_words = stats.effective_minor_words(domain_state);
+    stats.accounted_arena_words = 0;
     domain_state.young_ptr = domain_state.young_end;
     stats.minor_collections = stats.minor_collections.saturating_add(1);
     Ok(())

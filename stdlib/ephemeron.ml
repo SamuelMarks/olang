@@ -661,25 +661,20 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
     if nb = 0 then
       Seq.empty
     else
-      fun () ->
-        let bi = ref 0 in
-        let cur = ref snap.(0) in
-        let rec pull () =
-          match !cur with
-          | [] ->
-              incr bi;
-              if !bi >= nb then
-                None
-              else (
-                cur := snap.(!bi);
-                pull ())
-          | e :: rest -> (
-              cur := rest;
-              match C.read_cell e.ephem with
-              | Some pair -> Some pair
-              | None -> pull ())
-        in
-        pull
+      let rec aux (bi : int) (cur : 'a entry list) () : (key * 'a) Seq.node =
+        match cur with
+        | [] ->
+          let next_bi = bi + 1 in
+          if next_bi >= nb then
+            Seq.Nil
+          else
+            aux next_bi snap.(next_bi) ()
+        | e :: rest ->
+          (match C.read_cell e.ephem with
+           | Some pair -> Seq.Cons (pair, aux bi rest)
+           | None -> aux bi rest ())
+      in
+      aux 0 snap.(0)
 
   (** [to_seq_keys tbl] maps [fst] across [to_seq tbl].
       @param tbl Weak-key table.

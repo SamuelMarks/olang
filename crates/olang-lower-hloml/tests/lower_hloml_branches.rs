@@ -196,6 +196,7 @@ fn check_descriptor_traits() -> OlangResult<()> {
         atomic: AtomicFieldFlag::Standard,
         unboxed: UnboxedFlag::Boxed,
         has_mutable_field: false,
+        is_flat_float: false,
         all_fields: vec![String::from("a")],
     };
     let ed = ExternalDesc {

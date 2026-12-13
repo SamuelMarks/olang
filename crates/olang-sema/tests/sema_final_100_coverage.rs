@@ -1318,7 +1318,6 @@ and A : sig val f : unit g_unit -> int end = struct
   module Unp = (val pkg_val : PKG_S)
   include struct let inc_v = Ext.v end
   open Ext
-  [%%custom_item]
   ;; B.g 0
   let () =
     let helper x = B.g x in
@@ -1421,7 +1420,6 @@ let ir_val = IR { a = 42 }
 
 let rec _ = fun x -> x
 let anon_mod_fn (module _ : S_PACK) = 42
-let ext_expr = [%my_ext]
 let annot_fun = fun (x : int) : int -> x
 let neg_ident = let n = 5 in - n
 let opt_f ?(a = 1) ~b c = a + b + c
@@ -1486,6 +1484,8 @@ fn check_checker_error_and_helper_branches() -> OlangResult<()> {
         "let id z = z let rec bad_tup = (1, id bad_tup)",
         "type r = { a : r } let id z = z let rec bad_r = { a = id bad_r }",
         "let rec bad_app = bad_app 1",
+        "[%%custom_item]",
+        "let ext_expr = [%my_ext]",
     ];
     for c in err_cases {
         check(run_impl(c).is_err(), c)?;

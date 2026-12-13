@@ -251,12 +251,12 @@ fn check_protocol_diagnostics_and_serde() -> OlangResult<()> {
     )
 }
 
-/// Covers [`embedded_stdlib`] synthetic caching, diamond dependencies, all 71 stdlib units, and I/O faults.
+/// Covers [`embedded_stdlib`] synthetic caching, diamond dependencies, all 80 stdlib units, and I/O faults.
 ///
 /// # Errors
 /// Returns [`OlangError`] on any assertion failure.
 #[test]
-fn embedded_stdlib_cache_and_all_71_units_covered() -> OlangResult<()> {
+fn embedded_stdlib_cache_and_all_80_units_covered() -> OlangResult<()> {
     let units = embedded_stdlib_units();
     let first_u = units.first().copied().ok_or_else(|| OlangError::CliUsage {
         tool: "test",
@@ -268,7 +268,7 @@ fn embedded_stdlib_cache_and_all_71_units_covered() -> OlangResult<()> {
     })?;
     let copy_u = first_u;
     check(
-        units.len() == 71
+        units.len() == 80
             && copy_u == clone_val(&first_u)
             && first_u != second_u
             && !format!("{first_u:?}").is_empty(),
@@ -381,7 +381,8 @@ fn check_custom_and_full_stdlib_staging() -> OlangResult<()> {
 
     let full_fs = InMemoryFs::new();
     let count = stage_all_embedded_stdlib_ocmis(&full_fs, Path::new(VIRTUAL_STDLIB_DIR))?;
-    check(count == 71, "all 71 stdlib .mli units compile to .ocmi")?;
+    check(count == 80, "all 80 stdlib .mli units compile to .ocmi")?;
+    verify_all_80_stdlib_ml_implementations()?;
 
     let fail_fs = InMemoryFs::new();
     fail_fs.inject_io_failure("/fail_std/list.ocmi");
@@ -391,6 +392,41 @@ fn check_custom_and_full_stdlib_staging() -> OlangResult<()> {
             && stage_all_embedded_stdlib_ocmis(&fail_fs, Path::new("/fail_all")).is_err(),
         "stdlib write fault propagation",
     )
+}
+
+/// Typechecks every `stdlib/*.ml` implementation against its paired `.mli` interface through `olang-sema`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any `stdlib/*.ml` unit cannot be read or fails semantic checking.
+fn verify_all_80_stdlib_ml_implementations() -> OlangResult<()> {
+    let stdlib_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
+    for unit in embedded_stdlib_units() {
+        let ml_path = stdlib_root.join(format!("{}.ml", unit.stem));
+        let ml_src = std::fs::read_to_string(&ml_path).map_err(|e| OlangError::CliUsage {
+            tool: "stdlib_ml_check",
+            message: format!("failed to read {}: {e}", ml_path.display()),
+        })?;
+        let mut req = make_req(
+            WasmFrontendPhase::TypeAndEffectCheck,
+            &format!("{}.ml", unit.stem),
+            &ml_src,
+        );
+        req.virtual_files
+            .insert(format!("{}.mli", unit.stem), unit.mli_source.to_owned());
+        let resp = execute_frontend_request(&req);
+        if resp.status != WasmResponseStatus::Ok {
+            let details: Vec<String> = resp
+                .diagnostics
+                .iter()
+                .map(WasmDiagnostic::format_line)
+                .collect();
+            return Err(OlangError::CliUsage {
+                tool: "stdlib_ml_check",
+                message: format!("{}.ml failed sema: {}", unit.stem, details.join("; ")),
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Covers all 6 compiler phases, OCaml 5.5.2 stdlib + algebraic effects, and syntactic errors in [`engine`].

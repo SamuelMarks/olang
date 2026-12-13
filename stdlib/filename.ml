@@ -341,8 +341,8 @@ let quote_unix (s : string) : string =
   Buffer.contents b
 
 (** Windows `CommandLineToArgvW` / CRT argument quoting (`OSEC-2026-24`):
-    doubles `k` backslashes before embedded `"` to `2k + 1` backslashes and doubles `k` trailing
-    backslashes before the closing `"` to `2k` backslashes so trailing `` never escapes `"`. *)
+    doubles `k` backslashes before embedded double-quotes to `2k + 1` backslashes and doubles `k`
+    trailing backslashes before the closing double-quote to `2k` backslashes. *)
 let quote_win32_crt (s : string) : string =
   reject_nul_bytes "Filename.quote" s;
   let len = String.length s in
@@ -376,7 +376,7 @@ let quote_win32_crt (s : string) : string =
   Buffer.add_char b ch_dquote;
   Buffer.contents b
 
-(** Escapes `cmd.exe` shell metacharacters (`( ) % ! ^ " < > & |`) with `^` (`OSEC-2026-24`). *)
+(** Escapes `cmd.exe` shell metacharacters (`( ) % ! ^ < > & |` and double-quote) with `^` (`OSEC-2026-24`). *)
 let escape_cmd_exe_meta (s : string) : string =
   let len = String.length s in
   let b = Buffer.create (len + 8) in
@@ -389,7 +389,7 @@ let escape_cmd_exe_meta (s : string) : string =
   done;
   Buffer.contents b
 
-(** Quotes a redirection target path on Win32 (`OSEC-2026-24`), rejecting embedded `"`, CR, LF, NUL. *)
+(** Quotes a redirection target path on Win32 (`OSEC-2026-24`), rejecting embedded double-quote, CR, LF, NUL. *)
 let quote_win32_redirection (path : string) : string =
   reject_nul_bytes "Filename.quote_command" path;
   for i = 0 to String.length path - 1 do

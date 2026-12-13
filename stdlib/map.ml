@@ -20,6 +20,8 @@ module type S = sig
   val empty : 'a t
   (** Tests whether map is empty. *)
   val is_empty : 'a t -> bool
+  (** Tests whether map has exactly one binding. *)
+  val is_singleton : 'a t -> bool
   (** Key membership test. *)
   val mem : key -> 'a t -> bool
   (** Inserts or replaces a binding. *)
@@ -190,6 +192,14 @@ module Make (Ord : OrderedType) : S with type key = Ord.t = struct
     match m with
     | Empty -> true
     | Node _ -> false
+
+  (** Tests whether [m] has exactly one binding in [O(1)] time.
+      @param m Map.
+      @return [true] iff [m] is a leaf [Node]. *)
+  let is_singleton (m : 'a t) : bool =
+    match m with
+    | Node { l = Empty; r = Empty; _ } -> true
+    | _ -> false
 
   (** Inserts or replaces [(x, data)] in [m] with physical sharing when unchanged.
       @param x Key.

@@ -20,6 +20,8 @@ module type S = sig
   val empty : t
   (** Tests whether set is empty. *)
   val is_empty : t -> bool
+  (** Tests whether set has exactly one element. *)
+  val is_singleton : t -> bool
   (** Element membership test. *)
   val mem : elt -> t -> bool
   (** Inserts element. *)
@@ -168,6 +170,12 @@ module Make (Ord : OrderedType) : S with type elt = Ord.t = struct
     match s with
     | Empty -> true
     | Node _ -> false
+
+  (** Tests whether [s] has exactly one element in [O(1)] time. *)
+  let is_singleton (s : t) : bool =
+    match s with
+    | Node { l = Empty; r = Empty; _ } -> true
+    | _ -> false
 
   (** Singleton set containing [x]. *)
   let singleton (x : elt) : t =

@@ -1207,10 +1207,16 @@ static PAUSED_CONTEXTS_BY_SP: OnceLock<Mutex<BTreeMap<usize, MachineContext>>> =
 /// # Arguments
 /// * `mc` - Snapshot [`MachineContext`].
 ///
+/// Extracts the architecture stack pointer (`sp` / `rsp`) saved inside `mc`.
+///
+/// # Arguments
+/// * `mc` - Saved [`MachineContext`].
+///
 /// # Returns
 /// Saved stack pointer (`0` if uninitialized).
 #[cfg(not(target_family = "wasm"))]
-fn extract_machine_context_sp(mc: &MachineContext) -> usize {
+#[must_use]
+pub fn extract_machine_context_sp(mc: &MachineContext) -> usize {
     #[cfg(target_arch = "aarch64")]
     let raw_sp = mc.words.get(20).copied().unwrap_or(0);
     #[cfg(all(target_arch = "x86_64", not(windows)))]
@@ -1218,6 +1224,31 @@ fn extract_machine_context_sp(mc: &MachineContext) -> usize {
     #[cfg(all(target_arch = "x86_64", windows))]
     let raw_sp = mc.words.get(8).copied().unwrap_or(0);
     usize::try_from(raw_sp).unwrap_or(0)
+}
+
+/// Extracts the architecture frame pointer (`x29` on `aarch64`, `rbp` on `x86_64`) saved inside `mc`.
+///
+/// # Arguments
+/// * `mc` - Saved [`MachineContext`].
+///
+/// # Returns
+/// Saved frame pointer (`0` if uninitialized).
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+pub fn extract_machine_context_fp(mc: &MachineContext) -> usize {
+    #[cfg(target_arch = "aarch64")]
+    let raw_fp = mc.words.get(10).copied().unwrap_or(0);
+    #[cfg(target_arch = "x86_64")]
+    let raw_fp = mc.words.get(1).copied().unwrap_or(0);
+    usize::try_from(raw_fp).unwrap_or(0)
+}
+
+/// Returns the global paused [`MachineContext`] index keyed by stack pointer (`low_sp`).
+///
+/// # Returns
+/// Static mutex-guarded `BTreeMap<usize, MachineContext>`.
+fn paused_contexts_table() -> &'static Mutex<BTreeMap<usize, MachineContext>> {
+    PAUSED_CONTEXTS_BY_SP.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 /// Records `mc` under non-zero `sp` in the global paused-context index so `.eh_frame` / `.pdata` GC unwinders
@@ -1228,8 +1259,7 @@ fn extract_machine_context_sp(mc: &MachineContext) -> usize {
 /// * `mc` - Saved [`MachineContext`] at `sp`.
 pub fn record_paused_context_for_sp(sp: usize, mc: MachineContext) {
     if sp != 0 {
-        let mut map = PAUSED_CONTEXTS_BY_SP
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
+        let mut map = paused_contexts_table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = map.insert(sp, mc);
@@ -1242,8 +1272,7 @@ pub fn record_paused_context_for_sp(sp: usize, mc: MachineContext) {
 /// * `sp` - Paused stack pointer (`low_sp`) to evict.
 pub fn remove_paused_context_for_sp(sp: usize) {
     if sp != 0 {
-        let mut map = PAUSED_CONTEXTS_BY_SP
-            .get_or_init(|| Mutex::new(BTreeMap::new()))
+        let mut map = paused_contexts_table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = map.remove(&sp);
@@ -1259,8 +1288,7 @@ pub fn remove_paused_context_for_sp(sp: usize) {
 /// `Some(MachineContext)` if `sp` belongs to a registered paused fiber, else `None`.
 #[must_use]
 pub fn lookup_paused_context_by_sp(sp: usize) -> Option<MachineContext> {
-    let map = PAUSED_CONTEXTS_BY_SP
-        .get_or_init(|| Mutex::new(BTreeMap::new()))
+    let map = paused_contexts_table()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     map.get(&sp).copied()
@@ -1879,6 +1907,53 @@ impl HostFiberArchPort {
         };
         // SAFETY: Caller guarantees `to` exists in `self.slots` so `to_ptr` is non-null and valid.
         unsafe { raw_jump_to_context(to_ptr) }
+    }
+
+    /// Exports and removes a suspended fiber's [`MachineContext`] from this domain's [`HostFiberArchPort`]
+    /// so the continuation can migrate across OS domains.
+    ///
+    /// # Arguments
+    /// * `ctx` - Suspended [`StackContextId`] to detach.
+    ///
+    /// # Returns
+    /// Removed [`MachineContext`] snapshot.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `ctx` is not registered in `self`.
+    pub fn export_and_remove_context(&self, ctx: StackContextId) -> OlangResult<MachineContext> {
+        let removed = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .slots
+            .remove(&ctx)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "arch",
+                reason: format!("unknown host fiber context {} on export", ctx.0),
+            })?;
+        let mc = *removed;
+        record_paused_context_for_sp(extract_machine_context_sp(&mc), mc);
+        Ok(mc)
+    }
+
+    /// Imports a migrated [`MachineContext`] into this domain's [`HostFiberArchPort`] prior to resumption.
+    ///
+    /// # Arguments
+    /// * `mc` - Migrated [`MachineContext`] snapshot.
+    ///
+    /// # Returns
+    /// Fresh [`StackContextId`] registered in `self`.
+    #[must_use]
+    pub fn import_context(&self, mc: MachineContext) -> StackContextId {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.next_id = guard.next_id.saturating_add(1);
+        let id = StackContextId(guard.next_id);
+        guard.slots.insert(id, Box::new(mc));
+        drop(guard);
+        id
     }
 }
 

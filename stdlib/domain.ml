@@ -196,7 +196,7 @@ let rec run_domain_at_exit () : unit =
       fn ();
       run_domain_at_exit ()
 
-(** Mutex serializing [before_first_spawn] registration against the first [spawn] call. *)
+(** Mutex serializing [before_first_spawn] registration and dense index recycling. *)
 let spawn_gate_mtx : Mutex.t = Mutex.create ()
 
 (** Tracks whether [spawn] has ever been invoked (`false` until the first [spawn]). *)
@@ -204,6 +204,46 @@ let has_spawned : bool ref = ref false
 
 (** Reversed queue of [before_first_spawn] callbacks awaiting first [spawn]. *)
 let pre_spawn_hooks : (unit -> unit) list ref = ref []
+
+(** Atomic count of currently executing domains (`1` initially for the main domain). *)
+let active_domains : int Atomic.t = Atomic.make 1
+
+(** Next unallocated dense domain index (`0` is permanently assigned to the main domain). *)
+let next_dense_index : int ref = ref 1
+
+(** Recycled dense indices released by terminated child domains. *)
+let free_dense_indices : int list ref = ref []
+
+(** Per-domain DLS slot holding the calling domain's dense index (`0` by default on main). *)
+let self_index_key : int DLS.key = DLS.new_key (fun () -> 0)
+
+(** [self_index ()] returns a dense 0-based index unique among currently running domains. *)
+let self_index () : int = DLS.get self_index_key
+
+(** [count ()] returns the number of currently running execution domains (`>= 1`). *)
+let count () : int = Atomic.get active_domains
+
+(** Acquires the lowest available dense domain index and increments [active_domains]. *)
+let acquire_domain_index () : int =
+  let idx =
+    Mutex.protect spawn_gate_mtx (fun () ->
+        match !free_dense_indices with
+        | hd :: tl ->
+            free_dense_indices := tl;
+            hd
+        | [] ->
+            let cur = !next_dense_index in
+            next_dense_index := cur + 1;
+            cur)
+  in
+  Atomic.incr active_domains;
+  idx
+
+(** Releases [idx] back to [free_dense_indices] and decrements [active_domains]. *)
+let release_domain_index (idx : int) : unit =
+  Atomic.decr active_domains;
+  Mutex.protect spawn_gate_mtx (fun () ->
+      free_dense_indices := idx :: !free_dense_indices)
 
 (** [before_first_spawn fn] appends [fn] to run before the first child domain is created.
     @param fn Hook function. *)
@@ -266,9 +306,11 @@ let get_id (d : 'a t) : id = (of_domain d).dom_id
 let spawn (f : unit -> 'a) : 'a t =
   trigger_first_spawn_hooks ();
   let initial_dls = DLS.snapshot_for_child () in
+  let child_idx = acquire_domain_index () in
   let outcome_cell : 'a outcome Atomic.t = Atomic.make Running in
   let entry () =
     set_dls_state initial_dls;
+    DLS.set self_index_key child_idx;
     let res =
       match f () with
       | v -> (
@@ -279,9 +321,16 @@ let spawn (f : unit -> 'a) : 'a t =
           (try run_domain_at_exit () with _ -> ());
           Raised exn_body
     in
-    Atomic.set outcome_cell res
+    Atomic.set outcome_cell res;
+    release_domain_index child_idx
   in
-  let raw, dom_id = raw_spawn entry in
+  let raw, dom_id =
+    match raw_spawn entry with
+    | pair -> pair
+    | exception exn_spawn ->
+        release_domain_index child_idx;
+        raise exn_spawn
+  in
   to_domain
     {
       dom_id;

@@ -572,6 +572,24 @@ pub struct TypeDeclInfo {
     pub local_scope_depth: Option<u32>,
 }
 
+impl TypeDeclInfo {
+    /// Returns the record fields slice when `self.kind` is [`SemTypeKind::Record`], or `&[]` otherwise.
+    ///
+    /// # Returns
+    /// Slice of [`FieldInfo`] entries.
+    #[must_use]
+    pub const fn record_fields(&self) -> &[FieldInfo] {
+        match &self.kind {
+            SemTypeKind::Record(fs) => fs.as_slice(),
+            SemTypeKind::Abstract
+            | SemTypeKind::Alias(_)
+            | SemTypeKind::Variant(_)
+            | SemTypeKind::Open
+            | SemTypeKind::External(_) => &[],
+        }
+    }
+}
+
 /// Resolved class or class-type metadata supporting inheritance, `new`, and `#cls` rows.
 #[derive(Clone, Debug)]
 pub struct ClassInfo {
@@ -665,6 +683,8 @@ pub struct ModuleSigBody {
     pub ordered_items: Vec<SigOrderedItem>,
     /// Dynamic runtime slots in physical block slot order.
     pub dynamic_slots: Vec<DynamicSlot>,
+    /// Optional per-component [`olang_types::span::SourceSpan`] table `(namespace_tag, item_name) -> span`.
+    pub item_spans: BTreeMap<(u8, String), olang_types::span::SourceSpan>,
 }
 
 /// Ordered signature item entry used to emit deterministic canonical `.ocmi` interfaces.
@@ -709,6 +729,9 @@ pub struct ModuleCoercion {
     pub sub_coercions: BTreeMap<usize, Self>,
 }
 
+/// Cached `.ocmi` digest, path, and embedded dependency assumptions registered during `-I` directory scanning.
+type AvailableCmiMeta = ([u8; 32], std::path::PathBuf, Vec<(String, [u8; 32])>);
+
 /// Central rollback-capable type, row, stamp, skolem, and signature arena for `olang-sema`.
 #[derive(Clone, Debug)]
 pub struct TypeArena {
@@ -740,6 +763,18 @@ pub struct TypeArena {
     obj_trail: Vec<(ObjRowId, ObjRowState)>,
     /// Undo log for `skolem_eqs` insertions `(SkolemId, previous_entry)`.
     skolem_trail: Vec<(SkolemId, Option<TypeId>)>,
+    /// Creation [`TypeLevel`] recorded for each minted [`SkolemId`].
+    skolem_levels: BTreeMap<SkolemId, TypeLevel>,
+    /// Creation [`TypeLevel`] recorded for OCaml 5.5 local `let type` [`StampId`]s.
+    local_stamp_levels: BTreeMap<StampId, TypeLevel>,
+    /// `(owner_stamp, ctor_name)` set of `private` extensible variant constructors (`+= private ...`).
+    private_ext_ctors: BTreeSet<(StampId, String)>,
+    /// Synthetic parameterized `with type 'a t := ...` alias stamps expanded eagerly during stamp rewriting.
+    destructive_alias_stamps: BTreeSet<StampId>,
+    /// Imported `.ocmi` interface SHA-256 assumption digests keyed by canonical module name.
+    cmi_assumptions: BTreeMap<String, [u8; 32]>,
+    /// Catalog of available `-I` `.ocmi` interfaces `(self_digest, path, embedded_assumptions)` activated on reference.
+    available_cmis: BTreeMap<String, AvailableCmiMeta>,
 }
 
 /// Built-in [`StampId`] constants for core parameterized OCaml 5.5.2 types.
@@ -816,6 +851,12 @@ impl TypeArena {
             poly_trail: Vec::new(),
             obj_trail: Vec::new(),
             skolem_trail: Vec::new(),
+            skolem_levels: BTreeMap::new(),
+            local_stamp_levels: BTreeMap::new(),
+            private_ext_ctors: BTreeSet::new(),
+            destructive_alias_stamps: BTreeSet::new(),
+            cmi_assumptions: BTreeMap::new(),
+            available_cmis: BTreeMap::new(),
         }
     }
 
@@ -887,7 +928,7 @@ impl TypeArena {
         fresh
     }
 
-    /// Mints a fresh rigid skolem [`Ty::Skolem`] and returns `(SkolemInfo, TypeId)`.
+    /// Mints a fresh rigid skolem [`Ty::Skolem`] at [`TypeLevel::ROOT`] and returns `(SkolemInfo, TypeId)`.
     ///
     /// # Arguments
     /// * `name` - Source-level skolem identifier.
@@ -902,8 +943,29 @@ impl TypeArena {
         scope_depth: u32,
         origin: SkolemOrigin,
     ) -> (SkolemInfo, TypeId) {
+        self.fresh_skolem_at_level(name, scope_depth, TypeLevel::ROOT, origin)
+    }
+
+    /// Mints a fresh rigid skolem [`Ty::Skolem`] at `level` and returns `(SkolemInfo, TypeId)`.
+    ///
+    /// # Arguments
+    /// * `name` - Source-level skolem identifier.
+    /// * `scope_depth` - Lexical/branch depth for non-escape checking.
+    /// * `level` - Creation [`TypeLevel`] preventing outer unification variables from capturing this skolem.
+    /// * `origin` - [`SkolemOrigin`] category.
+    ///
+    /// # Returns
+    /// Pair `(SkolemInfo, TypeId)`.
+    pub fn fresh_skolem_at_level(
+        &mut self,
+        name: impl Into<String>,
+        scope_depth: u32,
+        level: TypeLevel,
+        origin: SkolemOrigin,
+    ) -> (SkolemInfo, TypeId) {
         let id = SkolemId::new(self.next_skolem);
         self.next_skolem = self.next_skolem.saturating_add(1);
+        self.skolem_levels.insert(id, level);
         let info = SkolemInfo {
             id,
             name: name.into(),
@@ -912,6 +974,203 @@ impl TypeArena {
         };
         let ty = self.alloc(Ty::Skolem(info.clone()));
         (info, ty)
+    }
+
+    /// Queries the creation [`TypeLevel`] of a minted [`SkolemId`].
+    ///
+    /// # Arguments
+    /// * `id` - Target [`SkolemId`].
+    ///
+    /// # Returns
+    /// Recorded [`TypeLevel`] (defaulting to [`TypeLevel::ROOT`]).
+    #[must_use]
+    pub fn skolem_level(&self, id: SkolemId) -> TypeLevel {
+        self.skolem_levels
+            .get(&id)
+            .copied()
+            .unwrap_or(TypeLevel::ROOT)
+    }
+
+    /// Records the creation [`TypeLevel`] of an OCaml 5.5 local `let type` [`StampId`].
+    ///
+    /// # Arguments
+    /// * `stamp` - Generative local [`StampId`].
+    /// * `level` - Active creation [`TypeLevel`].
+    pub fn set_local_stamp_level(&mut self, stamp: StampId, level: TypeLevel) {
+        self.local_stamp_levels.insert(stamp, level);
+    }
+
+    /// Queries the creation [`TypeLevel`] of a local `let type` [`StampId`], if local.
+    ///
+    /// # Arguments
+    /// * `stamp` - Candidate [`StampId`].
+    ///
+    /// # Returns
+    /// `Some(level)` if `stamp` was introduced by an inner `let type`, else `None`.
+    #[must_use]
+    pub fn local_stamp_level(&self, stamp: StampId) -> Option<TypeLevel> {
+        self.local_stamp_levels.get(&stamp).copied()
+    }
+
+    /// Marks an extensible variant constructor `(owner_stamp, ctor_name)` as `private` (`+= private ...`).
+    ///
+    /// # Arguments
+    /// * `owner_stamp` - Extensible variant [`StampId`].
+    /// * `ctor_name` - Constructor uppercase identifier.
+    pub fn mark_private_ext_ctor(&mut self, owner_stamp: StampId, ctor_name: impl Into<String>) {
+        self.private_ext_ctors
+            .insert((owner_stamp, ctor_name.into()));
+    }
+
+    /// Checks whether an extensible variant constructor `(owner_stamp, ctor_name)` is `private`.
+    ///
+    /// # Arguments
+    /// * `owner_stamp` - Extensible variant [`StampId`].
+    /// * `ctor_name` - Constructor uppercase identifier.
+    ///
+    /// # Returns
+    /// `true` if `ctor_name` was declared via `+= private ...` and sealed against construction.
+    #[must_use]
+    pub fn is_private_ext_ctor(&self, owner_stamp: StampId, ctor_name: &str) -> bool {
+        self.private_ext_ctors
+            .contains(&(owner_stamp, ctor_name.to_owned()))
+    }
+
+    /// Marks `stamp` as a destructive `with type :=` synthetic alias that should inline when rewriting types.
+    ///
+    /// # Arguments
+    /// * `stamp` - Synthetic [`StampId`] created for `with type :=`.
+    pub fn mark_destructive_alias(&mut self, stamp: StampId) {
+        self.destructive_alias_stamps.insert(stamp);
+    }
+
+    /// Checks whether `stamp` is a destructive `with type :=` synthetic alias.
+    ///
+    /// # Arguments
+    /// * `stamp` - Candidate [`StampId`].
+    ///
+    /// # Returns
+    /// `true` if `stamp` was created by `with type :=`.
+    #[must_use]
+    pub fn is_destructive_alias(&self, stamp: StampId) -> bool {
+        self.destructive_alias_stamps.contains(&stamp)
+    }
+
+    /// Snapshot of currently active branch-local GADT skolem equations.
+    ///
+    /// # Returns
+    /// Cloned `SkolemId -> TypeId` map.
+    #[must_use]
+    pub fn active_skolem_equations(&self) -> BTreeMap<SkolemId, TypeId> {
+        self.skolem_eqs.clone()
+    }
+
+    /// Records and verifies an imported `.ocmi` interface SHA-256 assumption digest.
+    ///
+    /// # Arguments
+    /// * `importing_unit` - Name of the unit importing `interface_name`.
+    /// * `interface_name` - Canonical uppercase module name of the dependency.
+    /// * `digest` - 32-byte SHA-256 interface digest.
+    /// * `artifact_path` - Path of the `.ocmi` artifact asserting this assumption.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InconsistentAssumptions`] if a conflicting digest was already recorded.
+    pub fn record_cmi_assumption(
+        &mut self,
+        importing_unit: &str,
+        interface_name: &str,
+        digest: [u8; 32],
+        artifact_path: &std::path::Path,
+    ) -> OlangResult<()> {
+        if let Some(prev) = self.cmi_assumptions.get(interface_name)
+            && *prev != digest
+        {
+            return Err(OlangError::InconsistentAssumptions {
+                importing_unit: importing_unit.to_owned(),
+                interface_name: interface_name.to_owned(),
+                digest_mismatch: format!(
+                    "expected {}, found {}",
+                    format_digest_hex(prev),
+                    format_digest_hex(&digest)
+                ),
+                artifact_path: artifact_path.to_path_buf(),
+            });
+        }
+        self.cmi_assumptions
+            .insert(interface_name.to_owned(), digest);
+        Ok(())
+    }
+
+    /// Returns all recorded `.ocmi` interface SHA-256 assumptions in deterministic module-name order.
+    ///
+    /// # Returns
+    /// Vector of `(module_name, sha256_digest)` pairs.
+    #[must_use]
+    pub fn cmi_assumptions(&self) -> Vec<(String, [u8; 32])> {
+        self.cmi_assumptions
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
+
+    /// Registers an available `-I` `.ocmi` module's digest and embedded assumptions for on-reference activation.
+    ///
+    /// # Arguments
+    /// * `module_name` - Canonical uppercase module name.
+    /// * `self_digest` - 32-byte SHA-256 digest of `module_name`'s canonical interface.
+    /// * `artifact_path` - `.ocmi` file path.
+    /// * `assumptions` - Embedded `(dep_module, dep_digest)` assumptions from `artifact_path`.
+    pub fn register_available_cmi(
+        &mut self,
+        module_name: &str,
+        self_digest: [u8; 32],
+        artifact_path: std::path::PathBuf,
+        assumptions: Vec<(String, [u8; 32])>,
+    ) {
+        self.available_cmis.insert(
+            module_name.to_owned(),
+            (self_digest, artifact_path, assumptions),
+        );
+    }
+
+    /// Activates `module_name` when referenced by the current compilation unit, verifying and recording
+    /// its SHA-256 digest and all transitive `.ocmi` assumptions!
+    ///
+    /// # Arguments
+    /// * `module_name` - Referenced root module name.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InconsistentAssumptions`] if `module_name` or any transitive dependency
+    /// conflicts with the available `.ocmi` digests.
+    pub fn activate_cmi_module(&mut self, module_name: &str) -> OlangResult<()> {
+        let mut visiting = BTreeSet::new();
+        self.activate_cmi_inner(module_name, &mut visiting)
+    }
+
+    /// Cycle-guarded recursive worker for [`Self::activate_cmi_module`].
+    ///
+    /// # Arguments
+    /// * `module_name` - Target module name.
+    /// * `visiting` - Active recursion set.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InconsistentAssumptions`] on conflicting SHA-256 digests.
+    fn activate_cmi_inner(
+        &mut self,
+        module_name: &str,
+        visiting: &mut BTreeSet<String>,
+    ) -> OlangResult<()> {
+        if !visiting.insert(module_name.to_owned()) {
+            return Ok(());
+        }
+        if let Some((self_digest, path, deps)) = self.available_cmis.get(module_name).cloned() {
+            self.record_cmi_assumption(module_name, module_name, self_digest, &path)?;
+            for (dep_mod, dep_digest) in deps {
+                self.activate_cmi_inner(&dep_mod, visiting)?;
+                self.record_cmi_assumption(module_name, &dep_mod, dep_digest, &path)?;
+            }
+        }
+        Ok(())
     }
 
     /// Allocates a [`PolyRowState`] and returns `(PolyRowId, TypeId)`.
@@ -1230,6 +1489,32 @@ impl TypeArena {
         self.sigs.iter()
     }
 
+    /// Returns `(stamp, display_name)` if `ty` is a [`Ty::Constr`], or `(fallback_stamp, fallback_name)` otherwise.
+    ///
+    /// # Arguments
+    /// * `ty` - Inspected [`TypeId`].
+    /// * `fallback_stamp` - Fallback [`StampId`] when `ty` is not [`Ty::Constr`].
+    /// * `fallback_name` - Fallback display name when `ty` is not [`Ty::Constr`].
+    ///
+    /// # Returns
+    /// Pair `(StampId, String)`.
+    #[must_use]
+    pub fn constr_stamp_and_name_or(
+        &self,
+        ty: TypeId,
+        fallback_stamp: StampId,
+        fallback_name: &str,
+    ) -> (StampId, String) {
+        match self.get(ty) {
+            Ok(Ty::Constr {
+                stamp,
+                display_name,
+                ..
+            }) => (*stamp, display_name.clone()),
+            _ => (fallback_stamp, fallback_name.to_owned()),
+        }
+    }
+
     /// Records a branch-local GADT type equation `skolem == rhs` on the undoable trail.
     ///
     /// # Arguments
@@ -1328,6 +1613,7 @@ impl TypeArena {
                 Ty::Constr { stamp, args, .. } => {
                     if args.is_empty()
                         && let Some(decl) = self.type_decls.get(stamp)
+                        && decl.private_flag == PrivateFlag::Public
                         && decl.param_vars.is_empty()
                         && let SemTypeKind::Alias(manifest) = decl.kind
                     {
@@ -1524,14 +1810,16 @@ impl TypeArena {
         }
     }
 
-    /// Expands a parameterized type alias (`Ty::Constr` whose [`TypeDeclInfo`] has a `manifest`) one step.
+    /// Expands a public parameterized type alias (`Ty::Constr` whose [`TypeDeclInfo`] has a `manifest`) one step.
+    ///
+    /// Does NOT expand `private` type abbreviations (`type t = private int`), which require explicit `:>` coercion.
     ///
     /// # Arguments
     /// * `stamp` - Type constructor [`StampId`].
     /// * `args` - Applied type argument slice.
     ///
     /// # Returns
-    /// `Ok(Some(expanded_ty))` if `stamp` is a transparent alias/manifest, or `Ok(None)` if nominal/abstract.
+    /// `Ok(Some(expanded_ty))` if `stamp` is a public transparent alias/manifest, or `Ok(None)` if nominal/abstract/private.
     ///
     /// # Errors
     /// Returns [`OlangError::InvalidDomainValue`] if any internal handle is invalid.
@@ -1540,9 +1828,52 @@ impl TypeArena {
         stamp: StampId,
         args: &[TypeId],
     ) -> OlangResult<Option<TypeId>> {
+        self.expand_manifest_inner(stamp, args, false)
+    }
+
+    /// Expands a parameterized type alias or `private` type abbreviation one step (used on the subtype side of `:>`).
+    ///
+    /// # Arguments
+    /// * `stamp` - Type constructor [`StampId`].
+    /// * `args` - Applied type argument slice.
+    ///
+    /// # Returns
+    /// `Ok(Some(expanded_ty))` if `stamp` carries a manifest (public or `private`), or `Ok(None)` if opaque.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if any internal handle is invalid.
+    pub fn expand_manifest_including_private(
+        &mut self,
+        stamp: StampId,
+        args: &[TypeId],
+    ) -> OlangResult<Option<TypeId>> {
+        self.expand_manifest_inner(stamp, args, true)
+    }
+
+    /// Internal manifest expansion helper parameterized by `allow_private`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Type constructor [`StampId`].
+    /// * `args` - Applied type argument slice.
+    /// * `allow_private` - Whether `PrivateFlag::Private` manifests may be expanded.
+    ///
+    /// # Returns
+    /// Optional expanded [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if any internal handle is invalid.
+    fn expand_manifest_inner(
+        &mut self,
+        stamp: StampId,
+        args: &[TypeId],
+        allow_private: bool,
+    ) -> OlangResult<Option<TypeId>> {
         let Some(decl) = self.type_decls.get(&stamp).cloned() else {
             return Ok(None);
         };
+        if !allow_private && decl.private_flag == PrivateFlag::Private {
+            return Ok(None);
+        }
         let Some(manifest) = decl.manifest else {
             return Ok(None);
         };
@@ -1971,6 +2302,43 @@ impl TypeArena {
         self.fmt_inner(ty, false, &mut var_names, &mut visited_rows)
     }
 
+    /// Pre-seeds a `TypeVarId -> String` alpha-renaming map with `'a`, `'b`, ... for `param_vars`.
+    ///
+    /// # Arguments
+    /// * `param_vars` - Ordered formal type parameter [`TypeVarId`]s.
+    ///
+    /// # Returns
+    /// Seeded variable name map matching formal declaration order.
+    #[must_use]
+    pub fn seed_param_var_names(param_vars: &[TypeVarId]) -> BTreeMap<TypeVarId, String> {
+        param_vars
+            .iter()
+            .enumerate()
+            .map(|(i, &v)| (v, alpha_var_name(i, false)))
+            .collect()
+    }
+
+    /// Formats `ty` using a caller-supplied `var_names` map so multi-parameter declarations
+    /// preserve consistent `'a`, `'b`, ... names across all constructors and fields.
+    ///
+    /// # Arguments
+    /// * `ty` - [`TypeId`] to format.
+    /// * `wrap_arrow_or_tuple` - Whether top-level arrows or tuples must be parenthesized.
+    /// * `var_names` - Shared variable alpha-renaming map.
+    ///
+    /// # Returns
+    /// Canonical OCaml type string.
+    #[must_use]
+    pub fn format_type_seeded(
+        &self,
+        ty: TypeId,
+        wrap_arrow_or_tuple: bool,
+        var_names: &mut BTreeMap<TypeVarId, String>,
+    ) -> String {
+        let mut visited_rows = BTreeSet::new();
+        self.fmt_inner(ty, wrap_arrow_or_tuple, var_names, &mut visited_rows)
+    }
+
     /// Formats a [`TypeScheme`] into canonical OCaml syntax (`'a -> 'a` or `int`).
     ///
     /// # Arguments
@@ -2303,4 +2671,21 @@ fn alpha_var_name(idx: usize, is_weak: bool) -> String {
     } else {
         format!("'{ch}{cycle}")
     }
+}
+
+/// Renders a 32-byte SHA-256 digest as a 64-character lowercase hexadecimal string.
+///
+/// # Arguments
+/// * `digest` - 32-byte SHA-256 digest array.
+///
+/// # Returns
+/// Lowercase 64-character hex string.
+#[must_use]
+pub fn format_digest_hex(digest: &[u8; 32]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }

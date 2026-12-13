@@ -78,14 +78,14 @@ val fold : ('acc -> 'a -> 'acc) -> 'acc -> 'a t -> 'acc
 (** Returns a lazy sequence of elements from top to bottom of [s].
     @param s Source stack.
     @return Lazy sequence. *)
-val to_seq : 'a t -> unit -> unit -> 'a option
+val to_seq : 'a t -> 'a Seq.t
 
 (** Pushes elements of [seq] onto [s] in sequence order.
     @param s Target stack.
     @param seq Source sequence. *)
-val add_seq : 'a t -> (unit -> unit -> 'a option) -> unit
+val add_seq : 'a t -> 'a Seq.t -> unit
 
 (** Creates a fresh stack by pushing elements of [seq] in order.
     @param seq Source sequence.
     @return Fresh stack. *)
-val of_seq : (unit -> unit -> 'a option) -> 'a t
+val of_seq : 'a Seq.t -> 'a t

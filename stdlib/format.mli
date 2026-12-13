@@ -82,17 +82,32 @@ val open_hovbox : int -> unit
 (** [pp_open_tbox ppf ()] opens a tabulation box on [ppf]. *)
 val pp_open_tbox : formatter -> unit -> unit
 
+(** [open_tbox ()] opens a tabulation box on [std_formatter]. *)
+val open_tbox : unit -> unit
+
 (** [pp_close_tbox ppf ()] closes the innermost tabulation box on [ppf]. *)
 val pp_close_tbox : formatter -> unit -> unit
+
+(** [close_tbox ()] closes the innermost tabulation box on [std_formatter]. *)
+val close_tbox : unit -> unit
 
 (** [pp_set_tab ppf ()] records a tab stop at the current column on [ppf]. *)
 val pp_set_tab : formatter -> unit -> unit
 
+(** [set_tab ()] records a tab stop on [std_formatter]. *)
+val set_tab : unit -> unit
+
 (** [pp_print_tab ppf ()] advances to the next tab stop on [ppf]. *)
 val pp_print_tab : formatter -> unit -> unit
 
+(** [print_tab ()] advances to the next tab stop on [std_formatter]. *)
+val print_tab : unit -> unit
+
 (** [pp_print_tbreak ppf width offset] emits a tabular break hint on [ppf]. *)
 val pp_print_tbreak : formatter -> int -> int -> unit
+
+(** [print_tbreak width offset] emits a tabular break hint on [std_formatter]. *)
+val print_tbreak : int -> int -> unit
 
 (** [pp_print_string ppf s] enqueues string [s] with display width [String.length s] on [ppf]. *)
 val pp_print_string : formatter -> string -> unit
@@ -286,7 +301,7 @@ val formatter_of_buffer : Buffer.t -> formatter
 val make_synchronized_formatter :
   (string -> int -> int -> unit) ->
   (unit -> unit) ->
-  [ `Domain_dls_key of formatter option ]
+  formatter Domain.DLS.key
 
 (** Root-domain standard output formatter. *)
 val std_formatter : formatter
@@ -322,7 +337,7 @@ val pp_print_seq :
   ?pp_sep:(formatter -> unit -> unit) ->
   (formatter -> 'a -> unit) ->
   formatter ->
-  (unit -> unit -> 'a option) ->
+  'a Seq.t ->
   unit
 
 (** [pp_print_array ?pp_sep pp_v ppf arr] prints elements of [arr] separated by [pp_sep]. *)

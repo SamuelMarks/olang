@@ -96,6 +96,52 @@ pub fn parse_and_unparse_interface(file: &Path, raw_source: &str) -> OlangResult
     unparse_interface(&unit)
 }
 
+/// Unparses a single [`StructItemId`] (terminated by `;;`, without trailing newline) alongside its [`olang_types::span::SourceSpan`].
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `id` - Target [`StructItemId`].
+///
+/// # Returns
+/// Pair `(item_span, canonical_item_text)`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] if `id` or any child ID is out of bounds.
+pub(crate) fn unparse_single_struct_item(
+    arena: &AstArena,
+    id: StructItemId,
+) -> OlangResult<(olang_types::span::SourceSpan, String)> {
+    let node = arena.get(id)?;
+    let mut u = Unparser::new(arena);
+    u.emit_struct_item_kind(&node.kind)?;
+    u.emit_attrs(&node.attrs)?;
+    u.out.push_str(";;");
+    Ok((node.span, u.out))
+}
+
+/// Unparses a single [`SigItemId`] (terminated by `;;`, without trailing newline) alongside its [`olang_types::span::SourceSpan`].
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `id` - Target [`SigItemId`].
+///
+/// # Returns
+/// Pair `(item_span, canonical_item_text)`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] if `id` or any child ID is out of bounds.
+pub(crate) fn unparse_single_sig_item(
+    arena: &AstArena,
+    id: SigItemId,
+) -> OlangResult<(olang_types::span::SourceSpan, String)> {
+    let node = arena.get(id)?;
+    let mut u = Unparser::new(arena);
+    u.emit_sig_item_kind(&node.kind)?;
+    u.emit_attrs(&node.attrs)?;
+    u.out.push_str(";;");
+    Ok((node.span, u.out))
+}
+
 /// Stateful string builder traversing an [`AstArena`].
 struct Unparser<'a> {
     /// Borrowed syntax arena.

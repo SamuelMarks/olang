@@ -108,32 +108,32 @@ module type S = sig
   (** [to_seq tbl] produces a lazy sequence of live [(key, value)] pairs in [tbl].
       @param tbl Weak-key hash table.
       @return Sequence of live bindings. *)
-  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
+  val to_seq : 'a t -> (key * 'a) Seq.t
 
   (** [to_seq_keys tbl] produces a lazy sequence of live keys in [tbl].
       @param tbl Weak-key hash table.
       @return Sequence of live keys. *)
-  val to_seq_keys : _ t -> unit -> unit -> key option
+  val to_seq_keys : _ t -> key Seq.t
 
   (** [to_seq_values tbl] produces a lazy sequence of live values in [tbl].
       @param tbl Weak-key hash table.
       @return Sequence of live values. *)
-  val to_seq_values : 'a t -> unit -> unit -> 'a option
+  val to_seq_values : 'a t -> 'a Seq.t
 
   (** [add_seq tbl seq] adds every [(k, d)] pair from [seq] into [tbl].
       @param tbl Destination weak-key hash table.
       @param seq Source sequence of bindings. *)
-  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** [replace_seq tbl seq] replaces every [(k, d)] pair from [seq] in [tbl].
       @param tbl Destination weak-key hash table.
       @param seq Source sequence of bindings. *)
-  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** [of_seq seq] builds a fresh weak-key hash table populated from [seq].
       @param seq Source sequence of [(k, d)] pairs.
       @return Newly populated weak-key hash table. *)
-  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
+  val of_seq : (key * 'a) Seq.t -> 'a t
 
   (** [clean tbl] purges all collected dead ephemeron cells from [tbl]'s buckets.
       @param tbl Weak-key hash table to compact. *)
@@ -205,22 +205,22 @@ module type SeededS = sig
   val stats : 'a t -> statistics
 
   (** [to_seq tbl] yields live [(k, d)] pairs lazily. *)
-  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
+  val to_seq : 'a t -> (key * 'a) Seq.t
 
   (** [to_seq_keys tbl] yields live keys lazily. *)
-  val to_seq_keys : _ t -> unit -> unit -> key option
+  val to_seq_keys : _ t -> key Seq.t
 
   (** [to_seq_values tbl] yields live values lazily. *)
-  val to_seq_values : 'a t -> unit -> unit -> 'a option
+  val to_seq_values : 'a t -> 'a Seq.t
 
   (** [add_seq tbl seq] inserts all bindings from [seq]. *)
-  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** [replace_seq tbl seq] replaces all bindings from [seq]. *)
-  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** [of_seq seq] builds a fresh seeded weak-key table from [seq]. *)
-  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
+  val of_seq : (key * 'a) Seq.t -> 'a t
 
   (** [clean tbl] purges collected dead ephemerons from [tbl]. *)
   val clean : 'a t -> unit

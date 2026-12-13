@@ -317,103 +317,153 @@ let check_boundary (s : string) (slen : int) (pos : int) (op : inst) : bool =
   | I_word_end -> prev_word && not curr_word
   | _ -> false
 
-(** Core backtracking VM with cycle guard (`visited` table per `(pc, pos)`) and explicit
-    [OSEC-2026-21] partial-suffix state & string bounds verification.
-    @param partial When [true], reaching `pos = slen` at a character-consuming state succeeds (`OSEC-2026-21`). *)
-let exec_vm (r : regexp) (s : string) (start : int) (partial : bool) : bool =
+(** Explicit backtracking stack frame for the stack-based [Str] VM (`O(1)` heap overhead per offset). *)
+type backtrack_frame =
+  | Bt_alt of int * int * int list
+  | Bt_restore of int * int
+
+(** Tests whether [pc] has already been traversed along the active zero-width [eps_path]. *)
+let rec mem_eps (pc : int) (eps_path : int list) : bool =
+  match eps_path with
+  | [] -> false
+  | hd :: tl -> hd = pc || mem_eps pc tl
+
+(** Core stack-based backtracking VM with per-branch epsilon-loop guard (`eps_path`),
+    exact capture-register undo (`Bt_restore`) preserving backreference soundness,
+    and explicit [OSEC-2026-21] partial-suffix & string bounds verification.
+    Allocates zero `plen * span` matrices (`O(1)` setup). *)
+let exec_vm_into
+    (r : regexp)
+    (s : string)
+    (start : int)
+    (partial : bool)
+    (regs : int array) : bool =
   let slen = String.length s in
   if start < 0 || start > slen then
     invalid_arg "Str: start index out of bounds (OSEC-2026-21)";
   let plen = Array.length r.prog in
-  if plen = 0 then false
+  if plen = 0 then
+    false
   else (
-    let regs = Array.make 20 (-1) in
-    let span = slen - start + 1 in
-    let visited = Array.make (plen * span) false in
-    let rec step (pc : int) (pos : int) : bool =
+    Array.fill regs 0 20 (-1);
+    let rec backtrack (stack : backtrack_frame list) : bool =
+      match stack with
+      | [] -> false
+      | Bt_restore (slot, prev) :: rest ->
+          regs.(slot) <- prev;
+          (backtrack [@tailcall]) rest
+      | Bt_alt (pc, pos, eps_path) :: rest ->
+          (step [@tailcall]) pc pos eps_path rest
+    and step (pc : int) (pos : int) (eps_path : int list) (stack : backtrack_frame list) : bool =
       (* OSEC-2026-21: Strictly verify both program-counter and string-cursor bounds on every transition. *)
       if pc < 0 || pc >= plen || pos < start || pos > slen then
-        false
+        (backtrack [@tailcall]) stack
       else
-        let v_idx = (pc * span) + (pos - start) in
         match r.prog.(pc) with
         | I_accept -> true
         | I_jump target ->
-            if visited.(v_idx) then false
-            else (
-              visited.(v_idx) <- true;
-              step target pos)
+            if mem_eps pc eps_path then
+              (backtrack [@tailcall]) stack
+            else
+              (step [@tailcall]) target pos (pc :: eps_path) stack
         | I_split (t1, t2) ->
-            if visited.(v_idx) then false
-            else (
-              visited.(v_idx) <- true;
-              if step t1 pos then true else step t2 pos)
+            if mem_eps pc eps_path then
+              (backtrack [@tailcall]) stack
+            else
+              let eps' = pc :: eps_path in
+              (step [@tailcall]) t1 pos eps' (Bt_alt (t2, pos, eps') :: stack)
         | I_save slot ->
-            if slot < 0 || slot >= 20 || visited.(v_idx) then
-              false
-            else (
-              visited.(v_idx) <- true;
+            if slot < 0 || slot >= 20 || mem_eps pc eps_path then
+              (backtrack [@tailcall]) stack
+            else
               let prev = regs.(slot) in
               regs.(slot) <- pos;
-              if step (pc + 1) pos then
-                true
-              else (
-                regs.(slot) <- prev;
-                false))
+              (step [@tailcall]) (pc + 1) pos (pc :: eps_path) (Bt_restore (slot, prev) :: stack)
         | (I_bol | I_eol | I_word_bound | I_not_word_bound | I_word_beg | I_word_end) as bop ->
-            if partial && pos = slen && bop <> I_bol then
-              (* At end-of-input in partial mode: check if either boundary holds now or more chars could satisfy it. *)
-              if check_boundary s slen pos bop && step (pc + 1) pos then true
-              else bop <> I_eol
+            if mem_eps pc eps_path then
+              (backtrack [@tailcall]) stack
+            else if partial && pos = slen && bop <> I_bol then
+              let eps' = pc :: eps_path in
+              if check_boundary s slen pos bop then
+                if bop <> I_eol then
+                  (step [@tailcall]) (pc + 1) pos eps' (Bt_alt (plen - 1, pos, []) :: stack)
+                else
+                  (step [@tailcall]) (pc + 1) pos eps' stack
+              else if bop <> I_eol then
+                true
+              else
+                (backtrack [@tailcall]) stack
             else if check_boundary s slen pos bop then
-              step (pc + 1) pos
+              (step [@tailcall]) (pc + 1) pos (pc :: eps_path) stack
             else
-              false
+              (backtrack [@tailcall]) stack
         | I_char expected ->
             if pos = slen then
-              partial
+              if partial then true else (backtrack [@tailcall]) stack
             else
               let actual = fold_char r.case_fold s.[pos] in
-              actual = expected && step (pc + 1) (pos + 1)
+              if actual = expected then
+                (step [@tailcall]) (pc + 1) (pos + 1) [] stack
+              else
+                (backtrack [@tailcall]) stack
         | I_any ->
             if pos = slen then
-              partial
+              if partial then true else (backtrack [@tailcall]) stack
+            else if s.[pos] <> ch_lf then
+              (step [@tailcall]) (pc + 1) (pos + 1) [] stack
             else
-              s.[pos] <> ch_lf && step (pc + 1) (pos + 1)
+              (backtrack [@tailcall]) stack
         | I_charset tbl ->
             if pos = slen then
-              partial
+              if partial then true else (backtrack [@tailcall]) stack
             else
               let code = Char.code s.[pos] in
-              code >= 0 && code < 256 && tbl.(code) && step (pc + 1) (pos + 1)
+              if code >= 0 && code < 256 && tbl.(code) then
+                (step [@tailcall]) (pc + 1) (pos + 1) [] stack
+              else
+                (backtrack [@tailcall]) stack
         | I_backref g ->
             let b_idx = 2 * g in
             let e_idx = b_idx + 1 in
             if b_idx < 0 || e_idx >= 20 || regs.(b_idx) < 0 || regs.(e_idx) < regs.(b_idx) then
-              false
+              (backtrack [@tailcall]) stack
             else
               let g_start = regs.(b_idx) in
               let g_len = regs.(e_idx) - g_start in
-              let rec cmp k =
-                if k >= g_len then
-                  step (pc + 1) (pos + g_len)
-                else if pos + k >= slen then
-                  partial
+              if g_len = 0 then
+                if mem_eps pc eps_path then
+                  (backtrack [@tailcall]) stack
                 else
-                  let ca = fold_char r.case_fold s.[g_start + k] in
-                  let cb = fold_char r.case_fold s.[pos + k] in
-                  ca = cb && cmp (k + 1)
-              in
-              cmp 0
+                  (step [@tailcall]) (pc + 1) pos (pc :: eps_path) stack
+              else
+                let rec cmp k =
+                  if k >= g_len then
+                    `Matched
+                  else if pos + k >= slen then
+                    if partial then `Partial else `Failed
+                  else
+                    let ca = fold_char r.case_fold s.[g_start + k] in
+                    let cb = fold_char r.case_fold s.[pos + k] in
+                    if ca = cb then cmp (k + 1) else `Failed
+                in
+                (match cmp 0 with
+                | `Matched -> (step [@tailcall]) (pc + 1) (pos + g_len) [] stack
+                | `Partial -> true
+                | `Failed -> (backtrack [@tailcall]) stack)
     in
-    let matched = step 0 start in
-    let slot = Domain.DLS.get match_regs_dls in
+    let matched = step 0 start [] [] in
     if matched then (
       if regs.(1) < 0 then regs.(1) <- slen;
-      slot := Some regs;
+      let slot = Domain.DLS.get match_regs_dls in
+      slot := Some (Array.copy regs);
       true)
     else
       false)
+
+(** Runs [exec_vm_into] with a fresh 20-slot register vector. *)
+let exec_vm (r : regexp) (s : string) (start : int) (partial : bool) : bool =
+  let regs = Array.make 20 (-1) in
+  exec_vm_into r s start partial regs
 
 (** [string_match r s start] matches [r] anchored at [start]. *)
 let string_match (r : regexp) (s : string) (start : int) : bool =
@@ -423,26 +473,28 @@ let string_match (r : regexp) (s : string) (start : int) : bool =
 let string_partial_match (r : regexp) (s : string) (start : int) : bool =
   exec_vm r s start true
 
-(** [search_forward r s start] scans forward from [start] to `String.length s`. *)
+(** [search_forward r s start] scans forward from [start] to `String.length s` reusing a single 20-int scratch buffer. *)
 let search_forward (r : regexp) (s : string) (start : int) : int =
   let slen = String.length s in
   if start < 0 || start > slen then
     invalid_arg "Str.search_forward: start index out of bounds";
+  let regs = Array.make 20 (-1) in
   let rec loop i =
     if i > slen then raise Not_found
-    else if exec_vm r s i false then i
+    else if exec_vm_into r s i false regs then i
     else loop (i + 1)
   in
   loop start
 
-(** [search_backward r s last] scans backward from [last] down to `0`. *)
+(** [search_backward r s last] scans backward from [last] down to `0` reusing a single 20-int scratch buffer. *)
 let search_backward (r : regexp) (s : string) (last : int) : int =
   let slen = String.length s in
   if last < 0 || last > slen then
     invalid_arg "Str.search_backward: start index out of bounds";
+  let regs = Array.make 20 (-1) in
   let rec loop i =
     if i < 0 then raise Not_found
-    else if exec_vm r s i false then i
+    else if exec_vm_into r s i false regs then i
     else loop (i - 1)
   in
   loop last
@@ -496,7 +548,7 @@ let replace_matched (templ : string) (s : string) : string =
       | '&' | '0' -> Buffer.add_string b (matched_string s)
       | '1' .. '9' ->
           let g = Char.code esc - 48 in
-          (try Buffer.add_string b (matched_group g s) with Not_found -> ())
+          Buffer.add_string b (matched_group g s)
       | _ ->
           if esc = ch_bslash then Buffer.add_char b ch_bslash
           else (
@@ -585,31 +637,45 @@ let bounded_split_delim (r : regexp) (s : string) (max_pieces : int) : string li
 (** [split_delim r s] splits [s] with unbounded piece count preserving empties. *)
 let split_delim (r : regexp) (s : string) : string list = bounded_split_delim r s 0
 
-(** [bounded_split r s max_pieces] strips leading and trailing delimiter matches before splitting. *)
+(** [bounded_split r s max_pieces] strips a leading delimiter match and drops a trailing
+    delimiter match only when splitting reaches the end of [s], preserving any trailing
+    delimiter inside the unsplit remainder when [max_pieces] stops splitting early. *)
 let bounded_split (r : regexp) (s : string) (max_pieces : int) : string list =
   let slen = String.length s in
-  let start_pos =
-    if slen > 0 && string_match r s 0 then match_end () else 0
-  in
-  let end_pos =
-    let rec trim_end p =
-      if p <= start_pos then start_pos
-      else
-        (* Check if a delimiter ends right at p. *)
-        let rec find_ending i =
-          if i >= p then p
-          else if string_match r s i && match_end () = p && match_end () > i then i
-          else find_ending (i + 1)
-        in
-        let cut = find_ending start_pos in
-        if cut < p then cut else p
-    in
-    trim_end slen
-  in
-  if start_pos >= end_pos then
+  if slen = 0 then
     []
   else
-    bounded_split_delim r (String.sub s start_pos (end_pos - start_pos)) max_pieces
+    let start_pos =
+      if string_match r s 0 then
+        let e0 = match_end () in
+        if e0 > 0 then e0 else 0
+      else
+        0
+    in
+    let limit = if max_pieces <= 0 then -1 lsr 1 else max_pieces in
+    let rec collect (pos : int) (pieces_left : int) (acc : string list) : string list =
+      if pos >= slen then
+        List.rev acc
+      else if pieces_left = 1 then
+        List.rev (String.sub s pos (slen - pos) :: acc)
+      else
+        match search_forward r s pos with
+        | m_beg ->
+            let m_end = match_end () in
+            if m_end = m_beg then
+              if m_beg + 1 >= slen then
+                List.rev (String.sub s pos (slen - pos) :: acc)
+              else
+                (match search_forward r s (pos + 1) with
+                | m2 ->
+                    let e2 = match_end () in
+                    collect e2 (pieces_left - 1) (String.sub s pos (m2 - pos) :: acc)
+                | exception Not_found -> List.rev (String.sub s pos (slen - pos) :: acc))
+            else
+              collect m_end (pieces_left - 1) (String.sub s pos (m_beg - pos) :: acc)
+        | exception Not_found -> List.rev (String.sub s pos (slen - pos) :: acc)
+    in
+    collect start_pos limit []
 
 (** [split r s] splits [s] stripping leading/trailing delimiters. *)
 let split (r : regexp) (s : string) : string list = bounded_split r s 0

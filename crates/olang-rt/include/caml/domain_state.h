@@ -100,6 +100,18 @@ _Static_assert(offsetof(struct caml_domain_state, domain_id) == 80, "OFFSET_DOMA
  */
 CAMLextern struct caml_domain_state *caml_domain_state_ptr(void);
 
+/** Evaluates to the calling OS thread's active `struct caml_domain_state *` pointer. */
+#define Caml_state (caml_domain_state_ptr())
+
+/** Accesses `field` on the calling OS thread's active `Caml_state`. */
+#define Caml_state_field(field) (Caml_state->field)
+
+/** Tests whether `v` is a heap block residing in the calling domain's minor (`young`) arena. */
+#define Is_young(v) \
+    (Is_block(v) && \
+     (const uintnat *)(uintptr_t)(v) >= (const uintnat *)Caml_state->young_start && \
+     (const uintnat *)(uintptr_t)(v) < (const uintnat *)Caml_state->young_end)
+
 #ifdef __cplusplus
 }
 #endif

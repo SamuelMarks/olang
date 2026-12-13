@@ -134,22 +134,23 @@ impl DwarfUnwindRegs {
         let mut regs = [0_u64; 32];
         let sp_u64 = u64::try_from(sp).unwrap_or(0);
         let fp_u64 = u64::try_from(fp).unwrap_or(0);
-        match arch {
-            StackMapArch::Aarch64 => {
-                let [.., r29, r30, r31] = &mut regs;
-                *r29 = fp_u64;
-                *r30 = lr;
-                *r31 = sp_u64;
-            }
+        let sp_idx = usize::from(arch.sp_dwarf_reg());
+        let fp_idx = usize::from(arch.fp_dwarf_reg());
+        let ra_idx = usize::from(arch.ra_dwarf_reg());
+        let _ = regs.get_mut(fp_idx).map(|slot| *slot = fp_u64);
+        let _ = regs.get_mut(sp_idx).map(|slot| *slot = sp_u64);
+        let ra_seed = match arch {
+            StackMapArch::Aarch64
+            | StackMapArch::Riscv64
+            | StackMapArch::S390x
+            | StackMapArch::Ppc64le => lr,
             StackMapArch::X86_64
             | StackMapArch::X86_64Win64
             | StackMapArch::Wasm32
-            | StackMapArch::Wasm64 => {
-                let [_, _, _, _, _, _, r6, r7, _, _, _, _, _, _, _, _, r16, ..] = &mut regs;
-                *r6 = fp_u64;
-                *r7 = sp_u64;
-                *r16 = pc;
-            }
+            | StackMapArch::Wasm64 => pc,
+        };
+        if let Some(slot) = regs.get_mut(ra_idx) {
+            *slot = ra_seed;
         }
         Self { arch, pc, regs }
     }
@@ -940,19 +941,8 @@ fn materialize_caller_frame(
         };
     }
 
-    match state.arch {
-        StackMapArch::Aarch64 => {
-            let [.., r31] = &mut next_regs;
-            *r31 = cfa_u64;
-        }
-        StackMapArch::X86_64
-        | StackMapArch::X86_64Win64
-        | StackMapArch::Wasm32
-        | StackMapArch::Wasm64 => {
-            let [_, _, _, _, _, _, _, r7, ..] = &mut next_regs;
-            *r7 = cfa_u64;
-        }
-    }
+    let sp_idx = usize::from(state.arch.sp_dwarf_reg());
+    let _ = next_regs.get_mut(sp_idx).map(|sp_slot| *sp_slot = cfa_u64);
     let raw_ra = next_regs.get(ra_reg).copied().unwrap_or(0);
     let next_pc = if row.ra_signed && state.arch == StackMapArch::Aarch64 {
         strip_aarch64_pac(raw_ra)
@@ -963,19 +953,8 @@ fn materialize_caller_frame(
         return None;
     }
 
-    let frame_fp = match state.arch {
-        StackMapArch::Aarch64 => {
-            let [.., r29, _, _] = next_regs;
-            u64_to_usize(r29)
-        }
-        StackMapArch::X86_64
-        | StackMapArch::X86_64Win64
-        | StackMapArch::Wasm32
-        | StackMapArch::Wasm64 => {
-            let [_, _, _, _, _, _, r6, ..] = next_regs;
-            u64_to_usize(r6)
-        }
-    };
+    let fp_idx = usize::from(state.arch.fp_dwarf_reg());
+    let frame_fp = u64_to_usize(next_regs.get(fp_idx).copied().unwrap_or(0));
     let mut csr_vec = Vec::new();
     for (idx, slot_opt) in saved_csrs.iter().enumerate() {
         if let Some(slot_addr) = *slot_opt {
@@ -1152,19 +1131,8 @@ impl FrameUnwindCursor for EhFrameUnwindCursor<'_> {
         if self.finished {
             return None;
         }
-        let prev_sp = match self.state.arch {
-            StackMapArch::Aarch64 => {
-                let [.., r31] = self.state.regs;
-                u64_to_usize(r31)
-            }
-            StackMapArch::X86_64
-            | StackMapArch::X86_64Win64
-            | StackMapArch::Wasm32
-            | StackMapArch::Wasm64 => {
-                let [_, _, _, _, _, _, _, r7, ..] = self.state.regs;
-                u64_to_usize(r7)
-            }
-        };
+        let sp_idx = usize::from(self.state.arch.sp_dwarf_reg());
+        let prev_sp = u64_to_usize(self.state.regs.get(sp_idx).copied().unwrap_or(0));
         if prev_sp >= self.stack_bounds.1 {
             self.finished = true;
             return None;

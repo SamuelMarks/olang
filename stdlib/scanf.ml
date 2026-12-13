@@ -57,6 +57,8 @@ module Scanning = struct
     mutable has_peeked : bool;
     mutable at_eof : bool;
     mutable char_count : int;
+    mutable line_count : int;
+    mutable token_count : int;
     mutable closed : bool;
   }
 
@@ -118,14 +120,17 @@ module Scanning = struct
     if not ib.has_peeked then refill ib;
     ib.curr_char
 
-  (** Advances past the currently peeked character in [ib]. *)
+  (** Advances past the currently peeked character in [ib], updating [char_count] and [line_count]. *)
   let junk_char (ib_h : in_channel) : unit =
     let ib = of_ib ib_h in
     if not ib.has_peeked then refill ib;
-    if Option.is_some ib.curr_char then (
-      ib.char_count <- ib.char_count + 1;
-      ib.curr_char <- None;
-      ib.has_peeked <- false)
+    match ib.curr_char with
+    | None -> ()
+    | Some c ->
+        ib.char_count <- ib.char_count + 1;
+        if c = ch_lf then ib.line_count <- ib.line_count + 1;
+        ib.curr_char <- None;
+        ib.has_peeked <- false
 
   (** Reads and consumes one character from [ib] or raises [End_of_file]. *)
   let next_char (ib : in_channel) : char =
@@ -135,62 +140,52 @@ module Scanning = struct
         junk_char ib;
         c
 
-  (** Returns current consumed character count of [ib]. *)
+  (** Returns current consumed character count of [ib] (`%n`). *)
   let count_chars (ib : in_channel) : int = (of_ib ib).char_count
+
+  (** Returns current newline count of [ib] (`%l`). *)
+  let count_lines (ib : in_channel) : int = (of_ib ib).line_count
+
+  (** Returns current scanned token count of [ib] (`%N` / `%L`). *)
+  let count_tokens (ib : in_channel) : int = (of_ib ib).token_count
+
+  (** Increments the scanned token counter on [ib]. *)
+  let incr_tokens (ib : in_channel) : unit =
+    let r = of_ib ib in
+    r.token_count <- r.token_count + 1
+
+  (** Allocates a fresh [in_channel_repr] around [src] and [src_name]. *)
+  let make_ib (src : source) (src_name : string) : in_channel =
+    to_ib
+      {
+        src;
+        src_name;
+        curr_char = None;
+        has_peeked = false;
+        at_eof = false;
+        char_count = 0;
+        line_count = 0;
+        token_count = 0;
+        closed = false;
+      }
 
   (** [from_string s] builds an in-memory scanning buffer over [s]. *)
   let from_string (s : string) : in_channel =
-    to_ib
-      {
-        src = Src_string (s, ref 0);
-        src_name = "unnamed character string";
-        curr_char = None;
-        has_peeked = false;
-        at_eof = false;
-        char_count = 0;
-        closed = false;
-      }
+    make_ib (Src_string (s, ref 0)) "unnamed character string"
 
   (** [from_function fn] builds a scanning buffer backed by [fn]. *)
   let from_function (fn : unit -> char) : in_channel =
-    to_ib
-      {
-        src = Src_fn fn;
-        src_name = "unnamed function";
-        curr_char = None;
-        has_peeked = false;
-        at_eof = false;
-        char_count = 0;
-        closed = false;
-      }
+    make_ib (Src_fn fn) "unnamed function"
 
   (** [from_channel ic] wraps [Stdlib.in_channel] [ic]. *)
   let from_channel (ic : Stdlib.in_channel) : in_channel =
-    to_ib
-      {
-        src = Src_chan (ic, false);
-        src_name = "unnamed pervasives input channel";
-        curr_char = None;
-        has_peeked = false;
-        at_eof = false;
-        char_count = 0;
-        closed = false;
-      }
+    make_ib (Src_chan (ic, false)) "unnamed pervasives input channel"
 
   (** Helper opening [fname] with [flags]. *)
   let open_file_gen (fname : file_name) (flags : Stdlib.open_flag list) : in_channel =
     let fd = sys_open fname flags 0 in
     let ic = open_fd_in fd in
-    to_ib
-      {
-        src = Src_chan (ic, true);
-        src_name = fname;
-        curr_char = None;
-        has_peeked = false;
-        at_eof = false;
-        char_count = 0;
-        closed = false;
-      }
+    make_ib (Src_chan (ic, true)) fname
 
   (** [open_in fname] opens [fname] in text mode. *)
   let open_in (fname : file_name) : in_channel =
@@ -216,17 +211,7 @@ module Scanning = struct
       | Src_string _ | Src_fn _ -> ())
 
   (** Shared [stdin] scanning buffer. *)
-  let stdin : in_channel =
-    to_ib
-      {
-        src = Src_chan (open_fd_in 0, false);
-        src_name = "-";
-        curr_char = None;
-        has_peeked = false;
-        at_eof = false;
-        char_count = 0;
-        closed = false;
-      }
+  let stdin : in_channel = make_ib (Src_chan (open_fd_in 0, false)) "-"
 
   (** [end_of_input ib] peeks ahead and returns [true] iff no characters remain. *)
   let end_of_input (ib : in_channel) : bool = Option.is_none (peek_char ib)
@@ -331,7 +316,7 @@ let extract_fmt_string (fmt : ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.
   else
     ""
 
-(** Reads an integer token up to [max_w] chars in [base] (`0` for auto `0x`/`0o`/`0b`/`10`). *)
+(** Reads a non-greedy integer token up to [max_w] chars according to [conv]. *)
 let scan_int_token (ib : Scanning.in_channel) (max_w : int) (conv : char) : string =
   skip_ws ib;
   if Scanning.end_of_input ib then raise End_of_file;
@@ -345,6 +330,65 @@ let scan_int_token (ib : Scanning.in_channel) (max_w : int) (conv : char) : stri
   (match Scanning.peek_char ib with
   | Some ('+' | '-') when !rem > 0 && conv <> 'u' -> take_one ()
   | _ -> ());
+  let digits = ref 0 in
+  let consume_digits (pred : char -> bool) : unit =
+    let rec loop () =
+      if !rem > 0 then
+        match Scanning.peek_char ib with
+        | Some c when pred c ->
+            if c <> '_' then incr digits;
+            take_one ();
+            loop ()
+        | _ -> ()
+    in
+    loop ()
+  in
+  if conv = 'i' then (
+    match Scanning.peek_char ib with
+    | Some '0' when !rem > 0 -> (
+        take_one ();
+        incr digits;
+        if !rem > 0 then
+          match Scanning.peek_char ib with
+          | Some ('x' | 'X') ->
+              take_one ();
+              digits := 0;
+              consume_digits (fun c -> hex_val c >= 0 || c = '_')
+          | Some ('o' | 'O') ->
+              take_one ();
+              digits := 0;
+              consume_digits (fun c -> (c >= '0' && c <= '7') || c = '_')
+          | Some ('b' | 'B') ->
+              take_one ();
+              digits := 0;
+              consume_digits (fun c -> c = '0' || c = '1' || c = '_')
+          | _ -> consume_digits (fun c -> (c >= '0' && c <= '9') || c = '_'))
+    | _ -> consume_digits (fun c -> (c >= '0' && c <= '9') || c = '_'))
+  else (
+    let pred =
+      match conv with
+      | 'x' | 'X' -> fun c -> hex_val c >= 0 || c = '_'
+      | 'o' -> fun c -> (c >= '0' && c <= '7') || c = '_'
+      | 'b' -> fun c -> c = '0' || c = '1' || c = '_'
+      | _ -> fun c -> (c >= '0' && c <= '9') || c = '_'
+    in
+    (* Allow optional 0x / 0o / 0b prefix on %x / %o / %b when present. *)
+    (match (conv, Scanning.peek_char ib) with
+    | (('x' | 'X' | 'o' | 'b'), Some '0') when !rem > 0 -> (
+        take_one ();
+        incr digits;
+        match (conv, Scanning.peek_char ib) with
+        | (('x' | 'X'), Some ('x' | 'X'))
+        | ('o', Some ('o' | 'O'))
+        | ('b', Some ('b' | 'B'))
+          when !rem > 0 ->
+            take_one ();
+            digits := 0
+        | _ -> ())
+    | _ -> ());
+    consume_digits pred);
+  if !digits = 0 then raise (Scan_failure "Scanf: invalid integer token");
+  let raw = Buffer.contents b in
   let prefix =
     match conv with
     | 'x' | 'X' -> "0x"
@@ -352,54 +396,139 @@ let scan_int_token (ib : Scanning.in_channel) (max_w : int) (conv : char) : stri
     | 'b' -> "0b"
     | _ -> ""
   in
-  let valid_digit c =
-    match conv with
-    | 'x' | 'X' -> hex_val c >= 0 || c = '_'
-    | 'o' -> (c >= '0' && c <= '7') || c = '_'
-    | 'b' -> c = '0' || c = '1' || c = '_'
-    | 'i' -> hex_val c >= 0 || c = 'x' || c = 'X' || c = 'o' || c = 'O' || c = 'b' || c = 'B' || c = '_'
-    | _ -> (c >= '0' && c <= '9') || c = '_'
-  in
-  let digits = ref 0 in
-  let rec loop () =
-    if !rem > 0 then
-      match Scanning.peek_char ib with
-      | Some c when valid_digit c ->
-          if c <> '_' then incr digits;
-          take_one ();
-          loop ()
-      | _ -> ()
-  in
-  loop ();
-  if !digits = 0 then raise (Scan_failure "Scanf: invalid integer token");
-  let raw = Buffer.contents b in
   if String.length prefix = 0 then
     raw
-  else if String.length raw > 0 && (raw.[0] = '+' || raw.[0] = '-') then
-    String.sub raw 0 1 ^ prefix ^ String.sub raw 1 (String.length raw - 1)
   else
-    prefix ^ raw
+    let sign_ofs =
+      if String.length raw > 0 && (raw.[0] = '+' || raw.[0] = '-') then 1 else 0
+    in
+    let has_base_pfx =
+      String.length raw >= sign_ofs + 2
+      && raw.[sign_ofs] = '0'
+      &&
+      match raw.[sign_ofs + 1] with
+      | 'x' | 'X' | 'o' | 'O' | 'b' | 'B' -> true
+      | _ -> false
+    in
+    if has_base_pfx then
+      raw
+    else if sign_ofs = 1 then
+      String.sub raw 0 1 ^ prefix ^ String.sub raw 1 (String.length raw - 1)
+    else
+      prefix ^ raw
 
-(** Reads a floating-point token up to [max_w] characters from [ib]. *)
+(** Converts ASCII uppercase letter [c] to lowercase. *)
+let ascii_lower (c : char) : char =
+  if c >= 'A' && c <= 'Z' then Char.chr (Char.code c + 32) else c
+
+(** Reads a non-greedy floating-point token up to [max_w] characters from [ib]
+    (stopping cleanly before trailing unit letters such as `"km"` in `"3.14km"`). *)
 let scan_float_token (ib : Scanning.in_channel) (max_w : int) : float =
   skip_ws ib;
   if Scanning.end_of_input ib then raise End_of_file;
   let b = Buffer.create 24 in
   let rem = ref max_w in
-  let rec loop () =
-    if !rem > 0 then
-      match Scanning.peek_char ib with
-      | Some c
-        when (c >= '0' && c <= '9')
-             || c = '.' || c = '+' || c = '-' || c = 'e' || c = 'E'
-             || c = 'p' || c = 'P' || c = 'x' || c = 'X' || c = '_'
-             || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ->
-          Buffer.add_char b (Scanning.next_char ib);
-          decr rem;
-          loop ()
-      | _ -> ()
+  let take_one () =
+    let c = Scanning.next_char ib in
+    Buffer.add_char b c;
+    decr rem
   in
-  loop ();
+  let take_matching_word (word : string) : unit =
+    let wlen = String.length word in
+    let i = ref 0 in
+    while
+      !i < wlen
+      && !rem > 0
+      &&
+      match Scanning.peek_char ib with
+      | Some c -> ascii_lower c = word.[!i]
+      | None -> false
+    do
+      take_one ();
+      incr i
+    done
+  in
+  let consume_while (pred : char -> bool) : int =
+    let count = ref 0 in
+    let rec loop () =
+      if !rem > 0 then
+        match Scanning.peek_char ib with
+        | Some c when pred c ->
+            if c <> '_' then incr count;
+            take_one ();
+            loop ()
+        | _ -> ()
+    in
+    loop ();
+    !count
+  in
+  let is_dec_or_us c = (c >= '0' && c <= '9') || c = '_' in
+  let is_hex_or_us c = hex_val c >= 0 || c = '_' in
+  (match Scanning.peek_char ib with
+  | Some ('+' | '-') when !rem > 0 -> take_one ()
+  | _ -> ());
+  (match Scanning.peek_char ib with
+  | Some ('n' | 'N') when !rem > 0 -> take_matching_word "nan"
+  | Some ('i' | 'I') when !rem > 0 ->
+      take_matching_word "inf";
+      (match Scanning.peek_char ib with
+      | Some ('i' | 'I') when !rem > 0 -> take_matching_word "inity"
+      | _ -> ())
+  | Some '0' when !rem > 0 -> (
+      take_one ();
+      match Scanning.peek_char ib with
+      | Some ('x' | 'X') when !rem > 0 -> (
+          take_one ();
+          let d1 = consume_while is_hex_or_us in
+          let d2 =
+            match Scanning.peek_char ib with
+            | Some '.' when !rem > 0 ->
+                take_one ();
+                consume_while is_hex_or_us
+            | _ -> 0
+          in
+          if d1 + d2 > 0 then
+            match Scanning.peek_char ib with
+            | Some ('p' | 'P') when !rem > 0 ->
+                take_one ();
+                (match Scanning.peek_char ib with
+                | Some ('+' | '-') when !rem > 0 -> take_one ()
+                | _ -> ());
+                ignore (consume_while is_dec_or_us)
+            | _ -> ())
+      | _ -> (
+          let _ = consume_while is_dec_or_us in
+          (match Scanning.peek_char ib with
+          | Some '.' when !rem > 0 ->
+              take_one ();
+              ignore (consume_while is_dec_or_us)
+          | _ -> ());
+          match Scanning.peek_char ib with
+          | Some ('e' | 'E') when !rem > 0 ->
+              take_one ();
+              (match Scanning.peek_char ib with
+              | Some ('+' | '-') when !rem > 0 -> take_one ()
+              | _ -> ());
+              ignore (consume_while is_dec_or_us)
+          | _ -> ()))
+  | _ -> (
+      let d1 = consume_while is_dec_or_us in
+      let d2 =
+        match Scanning.peek_char ib with
+        | Some '.' when !rem > 0 ->
+            take_one ();
+            consume_while is_dec_or_us
+        | _ -> 0
+      in
+      if d1 + d2 > 0 then
+        match Scanning.peek_char ib with
+        | Some ('e' | 'E') when !rem > 0 ->
+            take_one ();
+            (match Scanning.peek_char ib with
+            | Some ('+' | '-') when !rem > 0 -> take_one ()
+            | _ -> ());
+            ignore (consume_while is_dec_or_us)
+        | _ -> ()));
   match Stdlib.float_of_string_opt (Buffer.contents b) with
   | Some v -> v
   | None -> raise (Scan_failure "Scanf: invalid float token")
@@ -498,6 +627,87 @@ let scan_charset (ib : Scanning.in_channel) (fstr : string) (start : int) (max_w
   take ();
   (next_fmt, Buffer.contents b)
 
+(** Tests whether [c] is an integer conversion character following `l`, `n`, or `L` modifiers. *)
+let is_boxed_int_subconv (c : char) : bool =
+  c = 'd' || c = 'i' || c = 'u' || c = 'x' || c = 'X' || c = 'o' || c = 'b'
+
+(** Scans a boolean literal (`"true"` or `"false"`) up to [max_w] characters from [ib]. *)
+let scan_bool_token (ib : Scanning.in_channel) (max_w : int) : bool =
+  skip_ws ib;
+  if Scanning.end_of_input ib then raise End_of_file;
+  match Scanning.peek_char ib with
+  | Some 't' ->
+      let word = "true" in
+      let limit = if max_w < 4 then max_w else 4 in
+      if limit < 4 then raise (Scan_failure "Scanf: truncated boolean 'true'");
+      for i = 0 to 3 do
+        let c = Scanning.next_char ib in
+        if c <> word.[i] then raise (Scan_failure "Scanf: expected boolean 'true'")
+      done;
+      true
+  | Some 'f' ->
+      let word = "false" in
+      let limit = if max_w < 5 then max_w else 5 in
+      if limit < 5 then raise (Scan_failure "Scanf: truncated boolean 'false'");
+      for i = 0 to 4 do
+        let c = Scanning.next_char ib in
+        if c <> word.[i] then raise (Scan_failure "Scanf: expected boolean 'false'")
+      done;
+      false
+  | _ -> raise (Scan_failure "Scanf: expected boolean 'true' or 'false'")
+
+(** Counts the number of `%r` custom-reader arguments required by [fstr] prior to [receiver]. *)
+let count_custom_readers (fstr : string) : int =
+  let slen = String.length fstr in
+  let count = ref 0 in
+  let idx = ref 0 in
+  while !idx < slen do
+    let fc = fstr.[!idx] in
+    if fc = '@' then
+      idx := (if !idx + 1 < slen then !idx + 2 else slen)
+    else if fc <> '%' then
+      incr idx
+    else (
+      incr idx;
+      if !idx < slen && fstr.[!idx] = '_' then incr idx;
+      while
+        !idx < slen
+        &&
+        match fstr.[!idx] with
+        | '#' | '+' | '-' | ' ' | '0' -> true
+        | _ -> false
+      do
+        incr idx
+      done;
+      while !idx < slen && fstr.[!idx] >= '0' && fstr.[!idx] <= '9' do
+        incr idx
+      done;
+      if !idx < slen && fstr.[!idx] = '.' then (
+        incr idx;
+        while !idx < slen && fstr.[!idx] >= '0' && fstr.[!idx] <= '9' do
+          incr idx
+        done);
+      if
+        !idx + 1 < slen
+        && (fstr.[!idx] = 'l' || fstr.[!idx] = 'n' || fstr.[!idx] = 'L')
+        && is_boxed_int_subconv fstr.[!idx + 1]
+      then
+        idx := !idx + 2
+      else if !idx < slen then (
+        let conv = fstr.[!idx] in
+        incr idx;
+        if conv = 'r' then
+          incr count
+        else if conv = '[' then (
+          if !idx < slen && fstr.[!idx] = '^' then incr idx;
+          if !idx < slen && (fstr.[!idx] = ']' || fstr.[!idx] = '-') then incr idx;
+          while !idx < slen && fstr.[!idx] <> ']' do
+            incr idx
+          done;
+          if !idx < slen then incr idx)))
+  done;
+  !count
+
 (** Applies curried [receiver] inside [fn_ref] to scanned value [v] unless [ignored] is set. *)
 let apply_arg (fn_ref : Obj.t ref) (ignored : bool) (v : 'x) : unit =
   if not ignored then fn_ref := (Obj.magic !fn_ref : 'x -> Obj.t) v
@@ -506,9 +716,11 @@ let apply_arg (fn_ref : Obj.t ref) (ignored : bool) (v : 'x) : unit =
 let execute_scan
     (ib : Scanning.in_channel)
     (fstr : string)
+    (readers : (Scanning.in_channel -> Obj.t) array)
     (receiver : Obj.t) : Obj.t =
   let slen = String.length fstr in
   let cur_fn = ref receiver in
+  let reader_idx = ref 0 in
   let idx = ref 0 in
   while !idx < slen do
     let fc = fstr.[!idx] in
@@ -537,6 +749,19 @@ let execute_scan
         else
           false
       in
+      let int_bin_flag = ref false in
+      while
+        !idx < slen
+        &&
+        match fstr.[!idx] with
+        | '#' | '+' | ' ' | '0' ->
+            int_bin_flag := true;
+            true
+        | '-' -> true
+        | _ -> false
+      do
+        incr idx
+      done;
       let width = ref (-1 lsr 1) in
       if !idx < slen && fstr.[!idx] >= '0' && fstr.[!idx] <= '9' then (
         let w = ref 0 in
@@ -545,8 +770,17 @@ let execute_scan
           incr idx
         done;
         width := !w);
+      if !idx < slen && fstr.[!idx] = '.' then (
+        incr idx;
+        while !idx < slen && fstr.[!idx] >= '0' && fstr.[!idx] <= '9' do
+          incr idx
+        done);
       let imod =
-        if !idx < slen && (fstr.[!idx] = 'l' || fstr.[!idx] = 'n' || fstr.[!idx] = 'L') then (
+        if
+          !idx + 1 < slen
+          && (fstr.[!idx] = 'l' || fstr.[!idx] = 'n' || fstr.[!idx] = 'L')
+          && is_boxed_int_subconv fstr.[!idx + 1]
+        then (
           let m = fstr.[!idx] in
           incr idx;
           Some m)
@@ -564,10 +798,17 @@ let execute_scan
             skip_ws ib;
             if not (Scanning.end_of_input ib) then
               raise (Scan_failure "Scanf: expected end of input")
-        | 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'b'
-          when Option.is_some imod || conv <> 'b' || true -> (
-            (* Note: %B is boolean; %b in OCaml Scanf is binary integer (or boolean in legacy). *)
+        | 'B' ->
+            let bv = scan_bool_token ib !width in
+            Scanning.incr_tokens ib;
+            apply_arg cur_fn ignored bv
+        | 'b' when Option.is_none imod && not !int_bin_flag ->
+            let bv = scan_bool_token ib !width in
+            Scanning.incr_tokens ib;
+            apply_arg cur_fn ignored bv
+        | 'd' | 'i' | 'u' | 'x' | 'X' | 'o' | 'b' -> (
             let tok = scan_int_token ib !width conv in
+            Scanning.incr_tokens ib;
             match imod with
             | None -> (
                 match Stdlib.int_of_string_opt tok with
@@ -587,25 +828,8 @@ let execute_scan
                 | None -> raise (Scan_failure "Scanf: nativeint syntax error")))
         | 'f' | 'F' | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
             let fv = scan_float_token ib !width in
+            Scanning.incr_tokens ib;
             apply_arg cur_fn ignored fv
-        | 'B' -> (
-            skip_ws ib;
-            let b = Buffer.create 8 in
-            let rem = ref (if !width < 5 then !width else 5) in
-            let rec rd () =
-              if !rem > 0 then
-                match Scanning.peek_char ib with
-                | Some c when (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ->
-                    Buffer.add_char b (Scanning.next_char ib);
-                    decr rem;
-                    rd ()
-                | _ -> ()
-            in
-            rd ();
-            match Buffer.contents b with
-            | "true" -> apply_arg cur_fn ignored true
-            | "false" -> apply_arg cur_fn ignored false
-            | _ -> raise (Scan_failure "Scanf: expected boolean 'true' or 'false'"))
         | 's' ->
             skip_ws ib;
             let b = Buffer.create 32 in
@@ -620,9 +844,11 @@ let execute_scan
                 | _ -> ()
             in
             rd ();
+            Scanning.incr_tokens ib;
             apply_arg cur_fn ignored (Buffer.contents b)
         | 'S' ->
             let s = scan_quoted_string ib !width in
+            Scanning.incr_tokens ib;
             apply_arg cur_fn ignored s
         | 'c' ->
             let ch =
@@ -633,38 +859,56 @@ let execute_scan
               else
                 Scanning.next_char ib
             in
+            Scanning.incr_tokens ib;
             apply_arg cur_fn ignored ch
         | 'C' ->
             let ch = scan_quoted_char ib in
+            Scanning.incr_tokens ib;
             apply_arg cur_fn ignored ch
         | '[' ->
             let next_i, s = scan_charset ib fstr !idx !width in
             idx := next_i;
+            Scanning.incr_tokens ib;
             apply_arg cur_fn ignored s
-        | 'N' | 'n' | 'l' ->
-            apply_arg cur_fn ignored (Scanning.count_chars ib)
+        | 'l' -> apply_arg cur_fn ignored (Scanning.count_lines ib)
+        | 'n' -> apply_arg cur_fn ignored (Scanning.count_chars ib)
+        | 'N' | 'L' -> apply_arg cur_fn ignored (Scanning.count_tokens ib)
         | 'r' ->
-            let reader : Scanning.in_channel -> Obj.t = Obj.obj !cur_fn in
+            if !reader_idx >= Array.length readers then
+              raise (Scan_failure "Scanf: missing custom reader argument");
+            let reader = readers.(!reader_idx) in
+            incr reader_idx;
             let v = reader ib in
-            let next_fn : Obj.t -> Obj.t = Obj.obj !cur_fn in
-            cur_fn := next_fn v
+            Scanning.incr_tokens ib;
+            apply_arg cur_fn ignored v
         | _ -> ()))
   done;
   !cur_fn
 
-(** Counts whether [fstr] contains zero value-producing conversions (`receiver` is not a function, or unit?).
-    In OCaml's [scanner] type `('a, ..., 'a -> 'd, 'd) format6 -> 'c`:
-    - When format has >= 1 conversion, `'c` is `'a -> 'd`, so the scanner takes `receiver : 'a` and returns `'d`!
-    - When format has 0 conversions (`""` or `"hello"`), `'a = 'd`, so `'c` is ALSO `'d -> 'd` (still takes `receiver`!). *)
+(** Curries [rem] `%r` custom-reader arguments before accepting [receiver] and invoking [run_fn]. *)
+let rec curry_readers_then_receiver
+    (rem : int)
+    (rev_readers : (Scanning.in_channel -> Obj.t) list)
+    (run_fn : (Scanning.in_channel -> Obj.t) array -> Obj.t -> Obj.t) : Obj.t =
+  if rem <= 0 then
+    let readers_arr = Array.of_list (List.rev rev_readers) in
+    Obj.repr (fun (receiver : Obj.t) -> run_fn readers_arr receiver)
+  else
+    Obj.repr (fun (rdr : Scanning.in_channel -> Obj.t) ->
+        curry_readers_then_receiver (rem - 1) (rdr :: rev_readers) run_fn)
+
+(** [kscanf ib ef fmt] scans from [ib] after currying any `%r` readers and [receiver]. *)
 let kscanf
     (ib : Scanning.in_channel)
     (ef : Scanning.in_channel -> exn -> 'd)
     (fmt : ('a, Scanning.in_channel, 'b, 'c, 'a -> 'd, 'd) CamlinternalFormatBasics.format6) : 'c =
   let fstr = extract_fmt_string fmt in
-  (Obj.magic (fun (receiver : 'a) : 'd ->
-       try (Obj.obj (execute_scan ib fstr (Obj.repr receiver)) : 'd) with
-       | (Scan_failure _ | Failure _ | End_of_file | Invalid_argument _) as exn_val ->
-           ef ib exn_val)
+  let n_readers = count_custom_readers fstr in
+  (Obj.magic
+     (curry_readers_then_receiver n_readers [] (fun readers_arr receiver ->
+          try execute_scan ib fstr readers_arr receiver with
+          | (Scan_failure _ | Failure _ | End_of_file | Invalid_argument _) as exn_val ->
+              Obj.repr (ef ib exn_val)))
     : 'c)
 
 (** [bscanf ib fmt] scans from [ib], re-raising any scan error directly. *)
@@ -698,9 +942,13 @@ let bscanf_opt
       ('a, Scanning.in_channel, 'b, 'c, 'a -> 'd option, 'd) CamlinternalFormatBasics.format6) :
     'c =
   let fstr = extract_fmt_string fmt in
-  (Obj.magic (fun (receiver : 'a) : 'd option ->
-       try Some (Obj.obj (execute_scan ib fstr (Obj.repr receiver)) : 'd) with
-       | Scan_failure _ | Failure _ | End_of_file | Invalid_argument _ -> None)
+  let n_readers = count_custom_readers fstr in
+  (Obj.magic
+     (curry_readers_then_receiver n_readers [] (fun readers_arr receiver ->
+          match execute_scan ib fstr readers_arr receiver with
+          | v -> Obj.repr (Some (Obj.obj v : 'd))
+          | exception (Scan_failure _ | Failure _ | End_of_file | Invalid_argument _) ->
+              Obj.repr (None : 'd option)))
     : 'c)
 
 (** [sscanf_opt s fmt] scans string [s] into [Some _] or [None]. *)

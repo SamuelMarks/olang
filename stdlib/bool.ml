@@ -14,6 +14,15 @@ let ( && ) (a : bool) (b : bool) : bool = if a then b else false
 (** Short-circuiting logical disjunction. *)
 let ( || ) (a : bool) (b : bool) : bool = if a then true else b
 
+(** Eager logical conjunction (OCaml 5.5+). *)
+let logand (b1 : bool) (b2 : bool) : bool = if b1 then b2 else false
+
+(** Eager logical disjunction (OCaml 5.5+). *)
+let logor (b1 : bool) (b2 : bool) : bool = if b1 then true else b2
+
+(** Logical exclusive-or (OCaml 5.5+). *)
+let logxor (b1 : bool) (b2 : bool) : bool = if b1 then not b2 else b2
+
 (** Boolean equality test. *)
 let equal (b1 : bool) (b2 : bool) : bool = if b1 then b2 else not b2
 

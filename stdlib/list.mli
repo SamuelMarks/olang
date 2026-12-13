@@ -206,3 +206,9 @@ val fast_sort : ('a -> 'a -> int) -> 'a list -> 'a list
 
 (** [sort_uniq cmp xs] sorts [xs] and eliminates duplicate elements (`cmp x y = 0`). *)
 val sort_uniq : ('a -> 'a -> int) -> 'a list -> 'a list
+
+(** [to_seq xs] lazily traverses [xs] from head to tail. *)
+val to_seq : 'a list -> 'a Stdlib.Seq_base.t
+
+(** [of_seq seq] eagerly evaluates [seq] into a list preserving order tail-recursively. *)
+val of_seq : 'a Stdlib.Seq_base.t -> 'a list

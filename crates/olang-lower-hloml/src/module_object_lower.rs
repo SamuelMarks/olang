@@ -28,7 +28,7 @@ use crate::{
     compute_tag_hash_i64, lower_expr,
     pattern_compile::bind_irrefutable_pattern,
     register_exception_meta, register_external_meta, register_type_decls_meta,
-    register_type_ext_meta,
+    register_type_ext_meta_with_stamps,
 };
 
 /// Runtime representation of a lowered OCaml module or functor in `hloml`.
@@ -563,7 +563,11 @@ fn lower_single_struct_item(
             push_module_slot(slot_vals, slot_names, name, cl);
         }
         StructItem::Type { decls, .. } => register_type_decls_meta(ctx, &decls),
-        StructItem::TypeExt(ext) => register_type_ext_meta(ctx, &ext),
+        StructItem::TypeExt(ext) => {
+            for (cname, stamp) in register_type_ext_meta_with_stamps(ctx, fb, &ext) {
+                push_module_slot(slot_vals, slot_names, cname, stamp);
+            }
+        }
         StructItem::Exception(exn) => {
             let exn_token = register_exception_meta(ctx, fb, &exn);
             push_module_slot(

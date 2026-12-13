@@ -605,3 +605,18 @@ let sort_uniq (cmp : 'a -> 'a -> int) (xs : 'a list) : 'a list =
         | x :: tl -> if cmp prev x = 0 then dedup prev acc tl else dedup x (x :: acc) tl
       in
       dedup first [ first ] rest
+
+(** Lazily traverses [xs] as a {!Stdlib.Seq_base.t}. *)
+let rec to_seq (xs : 'a list) : 'a Stdlib.Seq_base.t =
+  match xs with
+  | [] -> fun () -> Stdlib.Seq_base.Nil
+  | x :: tl -> fun () -> Stdlib.Seq_base.Cons (x, to_seq tl)
+
+(** Materializes [seq] into a list tail-recursively. *)
+let of_seq (seq : 'a Stdlib.Seq_base.t) : 'a list =
+  let rec loop (acc : 'a list) (cur : 'a Stdlib.Seq_base.t) : 'a list =
+    match cur () with
+    | Stdlib.Seq_base.Nil -> rev acc
+    | Stdlib.Seq_base.Cons (x, tl) -> loop (x :: acc) tl
+  in
+  loop [] seq

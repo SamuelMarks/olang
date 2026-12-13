@@ -105,3 +105,12 @@ let starts_with ~(prefix : bytes) (b : bytes) : bool = Bytes.starts_with ~prefix
 
 (** Suffix test. *)
 let ends_with ~(suffix : bytes) (b : bytes) : bool = Bytes.ends_with ~suffix b
+
+(** Returns a lazy sequence reading live bytes of [b]. *)
+let to_seq (b : bytes) : char Stdlib.Seq_base.t = Bytes.to_seq b
+
+(** Returns an indexed lazy sequence reading live bytes of [b]. *)
+let to_seqi (b : bytes) : (int * char) Stdlib.Seq_base.t = Bytes.to_seqi b
+
+(** Materializes character sequence [s] into a fresh [bytes] buffer. *)
+let of_seq (s : char Stdlib.Seq_base.t) : bytes = Bytes.of_seq s

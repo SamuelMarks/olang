@@ -2302,3 +2302,60 @@ fn compact_frametable_fiber_roots_and_unrolled_slab_fast_alloc() -> OlangResult<
     heap.release_domain_slabs(&mut cache);
     Ok(())
 }
+
+/// Verifies 0-word young blocks (`hdr.wosize_words == 0`) evacuate to `RuntimeValue::atom` without
+/// writing a forwarding pointer into the adjacent young block's header.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected minor GC failure.
+#[test]
+fn zero_word_young_block_evacuates_to_atom_without_clobbering_neighbor() -> OlangResult<()> {
+    let z_arena = HostMemoryPort.allocate_arena(4096, 16)?;
+    let mut z_dom = CamlDomainState::from_minor_arena(DomainId(9), z_arena);
+    let mut z_heap = MajorHeap::new(HostMemoryPort);
+    let mut z_stats = MinorGcStats::default();
+    // SAFETY: `z_dom` owns `z_arena`; bumping 1-word block then 0-word block header downward in `[young_start, young_end)`.
+    let (mut y_neighbor_raw, mut y_zero_raw) = unsafe {
+        let one_rv = try_alloc_young(
+            &mut z_dom,
+            Wosize::new(1)?,
+            BlockTag::Structured(0),
+            RuntimeValue::from_i64_wrapping(77).raw(),
+            &mut z_stats,
+        )?
+        .ok_or_else(|| OlangError::RuntimeFault {
+            subsystem: "test",
+            reason: String::from("1-word young alloc failed"),
+        })?;
+        let zero_hdr_ptr = z_dom.young_ptr.as_mut_ptr().sub(1);
+        z_dom.young_ptr = AbiPtr64::from_mut_ptr(zero_hdr_ptr);
+        let zero_hdr =
+            GcHeaderWord::encode(Wosize::new(0)?, GcColor::Zero, BlockTag::Structured(0));
+        zero_hdr_ptr.write(zero_hdr.raw());
+        let zero_rv = RuntimeValue::from_block_ptr(zero_hdr_ptr.add(1))?;
+        (one_rv.raw(), zero_rv.raw())
+    };
+    let z_ft = FrametableRegistry::new();
+    let z_globals = GlobalRootSet::new();
+    let mut z_rem = RememberedSet::new();
+    let z_extra = [&raw mut y_zero_raw, &raw mut y_neighbor_raw];
+    let mut z_bundle = MinorRootBundle {
+        frametables: &z_ft,
+        fiber_stacks: &[],
+        globals: &z_globals,
+        remembered_set: &mut z_rem,
+        extra_root_slots: &z_extra,
+    };
+    // SAFETY: Both extra root slots are live aligned stack `u64` words.
+    unsafe {
+        collect_minor(&mut z_dom, &mut z_heap, &mut z_bundle, &mut z_stats)?;
+        ensure(
+            y_zero_raw == RuntimeValue::atom(BlockTag::Structured(0)).raw()
+                && RuntimeValue::from_raw(y_neighbor_raw).read_field(0)?
+                    == RuntimeValue::from_i64_wrapping(77),
+            "0-word young block evacuates to canonical atom without clobbering adjacent young block",
+        )?;
+        HostMemoryPort.release_arena(z_arena)?;
+    }
+    Ok(())
+}

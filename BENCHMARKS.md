@@ -108,7 +108,7 @@ The table below compares **`olang` `0.0.2` cross-compiled to WebAssembly** (`was
 
 ## Performance Architecture
 
-`olang` `0.0.2` pairs **100% semantic conformance** (`185/185` LIT & differential oracle parity + `500/500` native and `500/500` `wasm32-wasip1` WebAssembly differential fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
+`olang` `0.0.2` pairs **100% semantic conformance** (`190/190` LIT & differential oracle parity + `500/500` native and `500/500` `wasm32-wasip1` WebAssembly differential fuzz seeds against `ocamlopt.opt 5.5.2`), **100% documentation coverage**, and **100.00% branch test coverage** with a two-tier MLIR (`hloml` → `oml`) + LLVM 23 backend and a contention-isolated multicore/fiber runtime (`olang-rt`):
 
 ```mermaid
 flowchart LR
@@ -177,7 +177,7 @@ flowchart LR
 **Where**: [`crates/olang-mlir`](crates/olang-mlir), [`crates/olang-codegen/src/llvm_backend.rs`](crates/olang-codegen/src/llvm_backend.rs), [`crates/olang-driver/src/stdlib_cache.rs`](crates/olang-driver/src/stdlib_cache.rs), and [`crates/olang-driver/src/lib.rs`](crates/olang-driver/src/lib.rs).
 
 - `PersistentMlirSession` registers only `func`, `cf`, `arith`, and `llvm` once per driver invocation and lowers `oml` directly in-memory through typed `melior` C-API builders (`LlvmDialectBuilder`) without textual MLIR serialization or re-parsing.
-- `@olang_program_entry` (`main`) is synthesized directly via LLVM 23's C API (`emit_startup_entry_object`), `stdlib-stat-index.bin` validates all 71 `stdlib` sources via `(byte_len, mtime_secs, mtime_nanos)` metadata `stat` checks, and `olang-driver` invokes Mach-O `ld` directly on Darwin with `-dead_strip -x -S -exported_symbol _main` (`-Wl,--gc-sections -Wl,-s` on ELF, plus `-flto=thin` ThinLTO support).
+- `@olang_program_entry` (`main`) is synthesized directly via LLVM 23's C API (`emit_startup_entry_object`), `stdlib-stat-index.bin` validates all 80 `stdlib` units (`160` `.ml`/`.mli` sources) via `(byte_len, mtime_secs, mtime_nanos)` metadata `stat` checks, and `olang-driver` invokes Mach-O `ld` directly on Darwin with `-dead_strip -x -S -exported_symbol _main` (`-Wl,--gc-sections -Wl,-s` with default PIE on ELF, plus `-flto=thin` ThinLTO support).
 - **Benchmark profile**: Warm compile + link across the 8-workload suite completes in **`803.77 ms` (`0.45x`) at `-O2` and `834.63 ms` (`0.47x`) at `-O3`** vs. `1774.30 ms` on `ocamlopt.opt 5.5.2` (faster on 8 of 8 workloads), with **`647 KiB`** average linked binary size (vs. `640 KiB` on `ocamlopt`).
 
 ---

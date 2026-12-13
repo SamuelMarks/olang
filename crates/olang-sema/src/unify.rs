@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::{OlangError, OlangResult};
-use olang_syntax::ast::{AstArena, ConstructorHead, Expr, ParamLabel, Variance};
+use olang_syntax::ast::{
+    AstArena, ConstructorHead, Expr, InjectivityFlag, ParamLabel, PrivateFlag, Variance,
+};
 use olang_types::{
     compiler::{ExprId, SkolemId, StampId, TypeLevel, TypeVarId},
     span::SourceSpan,
@@ -17,8 +19,8 @@ use olang_types::{
 use crate::{
     rows::{unify_obj_rows, unify_poly_rows},
     types::{
-        Expansiveness, Polarity, PolyTagSpec, SkolemOrigin, SnapshotId, Ty, TypeArena, TypeId,
-        TypeScheme, TypeVarState, WeakFlag, builtin_stamps,
+        Expansiveness, Polarity, PolyTagSpec, SemTypeKind, SkolemOrigin, SnapshotId, Ty, TypeArena,
+        TypeId, TypeScheme, TypeVarState, WeakFlag, builtin_stamps,
     },
 };
 
@@ -241,20 +243,7 @@ fn unify_structural(
     match (left, right) {
         (Ty::Prim(pa), Ty::Prim(pb)) if pa == pb => Ok(()),
         (Ty::Skolem(sa), Ty::Skolem(sb)) if sa.id == sb.id => Ok(()),
-        (Ty::Tuple(ia), Ty::Tuple(ib)) => {
-            if ia.len() != ib.len() {
-                return Err(ctx.site.mismatch(arena, a, b, "tuple arity mismatch"));
-            }
-            for ((la, ta), (lb, tb)) in ia.iter().zip(ib.iter()) {
-                if la != lb {
-                    return Err(ctx
-                        .site
-                        .mismatch(arena, a, b, "labeled tuple label mismatch"));
-                }
-                unify_inner(arena, *ta, *tb, ctx)?;
-            }
-            Ok(())
-        }
+        (Ty::Tuple(ia), Ty::Tuple(ib)) => unify_tuple_types(arena, a, b, &ia, &ib, ctx),
         (
             Ty::Arrow {
                 label: la,
@@ -299,7 +288,12 @@ fn unify_structural(
                 ..
             },
         ) if sa == sb && aa.len() == ab.len() => {
-            for (ta, tb) in aa.iter().zip(ab.iter()) {
+            for (idx, (ta, tb)) in aa.iter().zip(ab.iter()).enumerate() {
+                if ctx.mode == UnifyMode::GadtEquation
+                    && !constructor_param_injective(arena, sa, idx)
+                {
+                    continue;
+                }
                 unify_inner(arena, *ta, *tb, ctx)?;
             }
             Ok(())
@@ -321,7 +315,77 @@ fn unify_structural(
                 constraints: cb,
             },
         ) => unify_package_types(arena, a, b, (&na, sa, &ca), (&nb, sb, &cb), ctx),
+        (
+            Ty::Constr {
+                stamp,
+                display_name,
+                ..
+            },
+            _,
+        )
+        | (
+            _,
+            Ty::Constr {
+                stamp,
+                display_name,
+                ..
+            },
+        ) if is_private_abbreviation(arena, stamp) => Err(private_abbrev_error(&display_name, ctx)),
         _ => Err(ctx.site.mismatch(arena, a, b, "incompatible types")),
+    }
+}
+
+/// Unifies two [`Ty::Tuple`] payloads elementwise, checking arity and optional element labels.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `a` - Original left [`TypeId`].
+/// * `b` - Original right [`TypeId`].
+/// * `ia` - Left tuple slots.
+/// * `ib` - Right tuple slots.
+/// * `ctx` - Mutable [`UnifyCtx`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] on arity, label, or element type mismatch.
+fn unify_tuple_types(
+    arena: &mut TypeArena,
+    a: TypeId,
+    b: TypeId,
+    ia: &[(Option<olang_types::compiler::LabelIdent>, TypeId)],
+    ib: &[(Option<olang_types::compiler::LabelIdent>, TypeId)],
+    ctx: &mut UnifyCtx<'_>,
+) -> OlangResult<()> {
+    if ia.len() != ib.len() {
+        return Err(ctx.site.mismatch(arena, a, b, "tuple arity mismatch"));
+    }
+    for ((la, ta), (lb, tb)) in ia.iter().zip(ib.iter()) {
+        if la != lb {
+            return Err(ctx
+                .site
+                .mismatch(arena, a, b, "labeled tuple label mismatch"));
+        }
+        unify_inner(arena, *ta, *tb, ctx)?;
+    }
+    Ok(())
+}
+
+/// Constructs a [`OlangError::PrivateTypeViolation`] for implicit unification of a `private` abbreviation.
+///
+/// # Arguments
+/// * `display_name` - Name of the `private` type abbreviation.
+/// * `ctx` - Unification context for source location.
+///
+/// # Returns
+/// Configured [`OlangError::PrivateTypeViolation`].
+fn private_abbrev_error(display_name: &str, ctx: &UnifyCtx<'_>) -> OlangError {
+    OlangError::PrivateTypeViolation {
+        file: ctx.site.file.clone(),
+        line: ctx.site.line,
+        column: ctx.site.column,
+        type_name: display_name.to_owned(),
+        reason: String::from(
+            "private type abbreviation cannot be unified implicitly without ':>' coercion",
+        ),
     }
 }
 
@@ -414,7 +478,25 @@ fn unify_package_types(
     Ok(())
 }
 
-/// Checks alpha-equivalence of two first-class [`TypeScheme`]s (`'a. 'a -> 'a`).
+/// Checks whether `stamp` is a `private` type abbreviation (`type t = private rhs`).
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `stamp` - Candidate [`StampId`].
+///
+/// # Returns
+/// `true` iff `stamp` has `private_flag == PrivateFlag::Private` and a `manifest`.
+#[must_use]
+fn is_private_abbreviation(arena: &TypeArena, stamp: StampId) -> bool {
+    arena
+        .get_type_decl(stamp)
+        .is_some_and(|decl| decl.private_flag == PrivateFlag::Private && decl.manifest.is_some())
+}
+
+/// Checks alpha-equivalence of two first-class [`TypeScheme`]s (`'a 'b. ...` vs `'b 'a. ...`).
+///
+/// Uses mutual subsumption (`sa <= sb` and `sb <= sa`) so reordered universal quantifiers unify
+/// while strictly rejecting non-isomorphic schemes.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
@@ -438,26 +520,58 @@ fn unify_poly_schemes(
             "polymorphic quantifier arity mismatch",
         ));
     }
-    let mut subst_a = BTreeMap::new();
-    let mut subst_b = BTreeMap::new();
-    for (&va, &vb) in sa.vars.iter().zip(sb.vars.iter()) {
-        let (_, sk_ty) = arena.fresh_skolem("poly", u32::MAX, SkolemOrigin::PolyCheck);
-        subst_a.insert(va, sk_ty);
-        subst_b.insert(vb, sk_ty);
+    poly_scheme_subsumes(arena, sa, sb, ctx)?;
+    poly_scheme_subsumes(arena, sb, sa, ctx)
+}
+
+/// Verifies one-directional polymorphic scheme subsumption (`general <= specific`).
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `general` - Scheme instantiated with fresh unification variables.
+/// * `specific` - Scheme skolemized with fresh rigid `PolyCheck` skolems.
+/// * `ctx` - Mutable [`UnifyCtx`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] if `general` cannot instantiate to `specific`.
+fn poly_scheme_subsumes(
+    arena: &mut TypeArena,
+    general: &TypeScheme,
+    specific: &TypeScheme,
+    ctx: &mut UnifyCtx<'_>,
+) -> OlangResult<()> {
+    let poly_lvl = TypeLevel::new(u32::MAX - 1);
+    let mut subst_gen = BTreeMap::new();
+    for &vg in &general.vars {
+        let (_, fresh_ty) = arena.fresh_var(poly_lvl);
+        subst_gen.insert(vg, fresh_ty);
     }
-    let body_a = arena.substitute_vars(
-        sa.body,
-        &subst_a,
+    let mut subst_spec = BTreeMap::new();
+    for &vs in &specific.vars {
+        let (_, sk_ty) =
+            arena.fresh_skolem_at_level("poly", u32::MAX, poly_lvl, SkolemOrigin::PolyCheck);
+        subst_spec.insert(vs, sk_ty);
+    }
+    let body_gen = arena.substitute_vars(
+        general.body,
+        &subst_gen,
         &mut BTreeMap::new(),
         &mut BTreeMap::new(),
     )?;
-    let body_b = arena.substitute_vars(
-        sb.body,
-        &subst_b,
+    let body_spec = arena.substitute_vars(
+        specific.body,
+        &subst_spec,
         &mut BTreeMap::new(),
         &mut BTreeMap::new(),
     )?;
-    unify_inner(arena, body_a, body_b, ctx)
+    unify_inner(arena, body_gen, body_spec, ctx).map_err(|_| {
+        ctx.site.mismatch(
+            arena,
+            general.body,
+            specific.body,
+            "polymorphic scheme mismatch",
+        )
+    })
 }
 
 /// Compares two [`ParamLabel`]s for structural equality.
@@ -545,38 +659,19 @@ fn occurs_and_adjust_levels(
     let root = arena.repr(ty)?;
     let node = arena.get(root)?.clone();
     match node {
-        Ty::Var(other) => {
-            if other == state.target_var {
-                return if under_row {
-                    Ok(())
-                } else {
-                    Err(state.site.mismatch(
-                        arena,
-                        root,
-                        state.orig_var_ty,
-                        "cyclic type fails occurs check",
-                    ))
-                };
-            }
-            let (level, weak) = arena.unbound_info(other)?;
-            let clamped_level = level.min(state.max_level);
-            let clamped_weak = if state.outer_weak == WeakFlag::WeakMonomorphic {
-                WeakFlag::WeakMonomorphic
-            } else {
-                weak
-            };
-            if clamped_level != level || clamped_weak != weak {
-                arena.set_var_state(
-                    other,
-                    TypeVarState::Unbound {
-                        level: clamped_level,
-                        weak: clamped_weak,
-                    },
-                )?;
+        Ty::Var(other) => occurs_var_node(arena, root, other, under_row, state),
+        Ty::Prim(_) => Ok(()),
+        Ty::Skolem(sk) => {
+            if arena.skolem_level(sk.id) > state.max_level {
+                return Err(OlangError::GadtScopeEscape {
+                    file: state.site.file.clone(),
+                    line: state.site.line,
+                    column: state.site.column,
+                    skolem_name: sk.name,
+                });
             }
             Ok(())
         }
-        Ty::Prim(_) | Ty::Skolem(_) => Ok(()),
         Ty::Tuple(items) => {
             for (_, item_ty) in items {
                 occurs_and_adjust_levels(arena, item_ty, under_row, state)?;
@@ -592,7 +687,22 @@ fn occurs_and_adjust_levels(
         Ty::ModArrow { codomain, .. } => {
             occurs_and_adjust_levels(arena, codomain, under_row, state)
         }
-        Ty::Constr { args, .. } => {
+        Ty::Constr {
+            stamp,
+            display_name,
+            args,
+        } => {
+            if arena
+                .local_stamp_level(stamp)
+                .is_some_and(|lvl| lvl > state.max_level)
+            {
+                return Err(OlangError::GadtScopeEscape {
+                    file: state.site.file.clone(),
+                    line: state.site.line,
+                    column: state.site.column,
+                    skolem_name: display_name,
+                });
+            }
             for a in args {
                 occurs_and_adjust_levels(arena, a, under_row, state)?;
             }
@@ -636,6 +746,55 @@ fn occurs_and_adjust_levels(
             Ok(())
         }
     }
+}
+
+/// Checks occurs and adjusts level/weakness on an unbound [`Ty::Var`] leaf during occurs check.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `root` - Canonical [`TypeId`] of `other`.
+/// * `other` - Unbound [`TypeVarId`].
+/// * `under_row` - Whether inside an equirecursive row type.
+/// * `state` - Shared [`OccursState`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] on non-row cyclic occurs failure.
+fn occurs_var_node(
+    arena: &mut TypeArena,
+    root: TypeId,
+    other: TypeVarId,
+    under_row: bool,
+    state: &OccursState<'_>,
+) -> OlangResult<()> {
+    if other == state.target_var {
+        return if under_row {
+            Ok(())
+        } else {
+            Err(state.site.mismatch(
+                arena,
+                root,
+                state.orig_var_ty,
+                "cyclic type fails occurs check",
+            ))
+        };
+    }
+    let (level, weak) = arena.unbound_info(other)?;
+    let clamped_level = level.min(state.max_level);
+    let clamped_weak = if state.outer_weak == WeakFlag::WeakMonomorphic {
+        WeakFlag::WeakMonomorphic
+    } else {
+        weak
+    };
+    if clamped_level != level || clamped_weak != weak {
+        arena.set_var_state(
+            other,
+            TypeVarState::Unbound {
+                level: clamped_level,
+                weak: clamped_weak,
+            },
+        )?;
+    }
+    Ok(())
 }
 
 /// Checks whether a [`SkolemId`] occurs inside `ty`.
@@ -975,6 +1134,35 @@ pub fn constructor_param_variance(arena: &TypeArena, stamp: StampId, idx: usize)
         .get_type_decl(stamp)
         .and_then(|d| d.variances.get(idx).copied())
         .unwrap_or(Variance::Invariant)
+}
+
+/// Checks whether the `idx`-th parameter of type constructor `stamp` is injective for GADT equations.
+///
+/// Nominal generative types (`Variant`, `Record`, `Open`, `External`, and built-in stamps) are
+/// always injective; `Abstract` and `Alias` constructors are injective only when parameter `idx`
+/// carries [`InjectivityFlag::Injective`] (declared via `!'a` or inferred from an injective manifest).
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `stamp` - Type constructor [`StampId`].
+/// * `idx` - 0-based parameter position.
+///
+/// # Returns
+/// `true` iff `T(... tau_idx ...) == T(... sigma_idx ...)` implies `tau_idx == sigma_idx`.
+#[must_use]
+pub fn constructor_param_injective(arena: &TypeArena, stamp: StampId, idx: usize) -> bool {
+    let Some(decl) = arena.get_type_decl(stamp) else {
+        return true;
+    };
+    match decl.kind {
+        SemTypeKind::Variant(_)
+        | SemTypeKind::Record(_)
+        | SemTypeKind::Open
+        | SemTypeKind::External(_) => true,
+        SemTypeKind::Abstract | SemTypeKind::Alias(_) => {
+            decl.injectivities.get(idx).copied() == Some(InjectivityFlag::Injective)
+        }
+    }
 }
 
 /// Multiplies an enclosing [`Polarity`] by a type constructor parameter's [`Variance`].

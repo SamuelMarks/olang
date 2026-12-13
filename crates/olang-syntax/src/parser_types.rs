@@ -635,7 +635,7 @@ impl Parser {
         }
     }
 
-    /// Checks whether `tok` starts a formal [`TypeParam`] (`'a`, `_`, `+`, `-`, `+!`, `-!`, `!`).
+    /// Checks whether `tok` starts a formal [`TypeParam`] (`'a`, `_`, `+`, `-`, `+!`, `-!`, `!`, `!+`, `!-`).
     ///
     /// # Arguments
     /// * `tok` - Candidate [`TokenKind`].
@@ -645,10 +645,21 @@ impl Parser {
     fn is_type_param_token(tok: &TokenKind) -> bool {
         matches!(tok, TokenKind::TypeVar(_) | TokenKind::Underscore)
             || matches!(tok, TokenKind::InfixOp(op) if matches!(op.as_str(), "+" | "-" | "+!" | "-!"))
-            || matches!(tok, TokenKind::PrefixOp(op) if op.as_str() == "!")
+            || matches!(tok, TokenKind::PrefixOp(op) if matches!(op.as_str(), "!" | "!+" | "!-"))
     }
 
-    /// Parses one [`TypeParam`] (`'a`, `_`, `+'a`, `-'a`, `!'a`, `+!'a`, `-!'a`).
+    /// Reports whether `tok` is the standalone prefix `!` operator (`TokenKind::PrefixOp("!")`).
+    ///
+    /// # Arguments
+    /// * `tok` - Candidate [`TokenKind`].
+    ///
+    /// # Returns
+    /// `true` iff `tok` is `PrefixOp("!")`.
+    fn is_bang_prefix_tok(tok: &TokenKind) -> bool {
+        matches!(tok, TokenKind::PrefixOp(p) if p.as_str() == "!")
+    }
+
+    /// Parses one [`TypeParam`] (`'a`, `_`, `+'a`, `-'a`, `!'a`, `+!'a`, `-!'a`, `!+'a`, `!-'a`).
     ///
     /// # Returns
     /// Parsed [`TypeParam`].
@@ -664,10 +675,16 @@ impl Parser {
                 "+" => {
                     let _ = self.bump();
                     variance = Variance::Covariant;
+                    if self.eat_if(Self::is_bang_prefix_tok) {
+                        injectivity = InjectivityFlag::Injective;
+                    }
                 }
                 "-" => {
                     let _ = self.bump();
                     variance = Variance::Contravariant;
+                    if self.eat_if(Self::is_bang_prefix_tok) {
+                        injectivity = InjectivityFlag::Injective;
+                    }
                 }
                 "+!" => {
                     let _ = self.bump();
@@ -681,9 +698,33 @@ impl Parser {
                 }
                 _ => {}
             }
-        } else if matches!(self.peek(), TokenKind::PrefixOp(op) if op.as_str() == "!") {
-            let _ = self.bump();
-            injectivity = InjectivityFlag::Injective;
+        } else if let TokenKind::PrefixOp(op) = self.peek().clone() {
+            match op.as_str() {
+                "!" => {
+                    let _ = self.bump();
+                    injectivity = InjectivityFlag::Injective;
+                    if let TokenKind::InfixOp(sign_op) = self.peek() {
+                        if sign_op.as_str() == "+" {
+                            let _ = self.bump();
+                            variance = Variance::Covariant;
+                        } else if sign_op.as_str() == "-" {
+                            let _ = self.bump();
+                            variance = Variance::Contravariant;
+                        }
+                    }
+                }
+                "!+" => {
+                    let _ = self.bump();
+                    variance = Variance::Covariant;
+                    injectivity = InjectivityFlag::Injective;
+                }
+                "!-" => {
+                    let _ = self.bump();
+                    variance = Variance::Contravariant;
+                    injectivity = InjectivityFlag::Injective;
+                }
+                _ => {}
+            }
         }
 
         if let TokenKind::TypeVar(tv) = self.peek().clone() {
@@ -720,7 +761,9 @@ impl Parser {
         &mut self,
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<Result<TypeExtension, (crate::ast::RecFlag, Vec<TypeDecl>)>> {
+        let mut lead_attrs = self.parse_post_kw_decl_attrs()?;
         let rec_flag = if self.eat_kw(Keyword::Nonrec) {
+            lead_attrs.extend(self.parse_post_kw_decl_attrs()?);
             crate::ast::RecFlag::NonRecursive
         } else {
             crate::ast::RecFlag::Recursive
@@ -739,14 +782,14 @@ impl Parser {
             while self.eat_if(|k| matches!(k, TokenKind::Pipe)) {
                 constructors.push(self.parse_constructor_decl()?);
             }
-            let attrs = self.parse_decl_atat_attrs()?;
+            lead_attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
             return Ok(Ok(TypeExtension {
                 params,
                 path,
                 private_flag,
                 constructors,
-                attrs,
+                attrs: lead_attrs,
                 span,
             }));
         }
@@ -754,13 +797,19 @@ impl Parser {
         if path.module_path.is_some() {
             return Err(self.syntax_err("'+=' after qualified extensible type path"));
         }
-        let first_decl = self.finish_type_decl(start, params, path.name)?;
+        let mut first_decl = self.finish_type_decl(start, params, path.name)?;
+        lead_attrs.append(&mut first_decl.attrs);
+        first_decl.attrs = lead_attrs;
         let mut decls = vec![first_decl];
         while self.eat_kw(Keyword::And) {
             let d_start = self.prev_span();
+            let mut d_attrs = self.parse_post_kw_decl_attrs()?;
             let d_params = self.parse_type_params()?;
             let d_name = self.expect_lower()?;
-            decls.push(self.finish_type_decl(d_start, d_params, d_name)?);
+            let mut decl = self.finish_type_decl(d_start, d_params, d_name)?;
+            d_attrs.append(&mut decl.attrs);
+            decl.attrs = d_attrs;
+            decls.push(decl);
         }
         Ok(Err((rec_flag, decls)))
     }

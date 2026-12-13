@@ -24,6 +24,12 @@ let init (n : int) ~(f : int -> char) : string = String.init n f
 (** Empty string `""`. *)
 let empty : string = String.empty
 
+(** Returns [true] iff `length s = 0`. *)
+let is_empty (s : string) : bool = String.is_empty s
+
+(** Returns a 1-byte string containing [c]. *)
+let of_char (c : char) : string = String.of_char c
+
 (** Extracts `[pos .. pos + len)` into a fresh string. *)
 let sub (s : string) ~(pos : int) ~(len : int) : string = String.sub s pos len
 
@@ -93,6 +99,24 @@ let drop_suffix ~(suffix : string) (s : string) : string option = String.drop_su
 (** Strips both [prefix] and [suffix] when present. *)
 let cut_affix ~(prefix : string) ~(suffix : string) (s : string) : string option =
   String.cut_affix ~prefix ~suffix s
+
+(** Takes at most the first [n] bytes of [s]. *)
+let take_first (n : int) (s : string) : string = String.take_first n s
+
+(** Takes at most the last [n] bytes of [s]. *)
+let take_last (n : int) (s : string) : string = String.take_last n s
+
+(** Drops at most the first [n] bytes of [s]. *)
+let drop_first (n : int) (s : string) : string = String.drop_first n s
+
+(** Drops at most the last [n] bytes of [s]. *)
+let drop_last (n : int) (s : string) : string = String.drop_last n s
+
+(** Splits [s] into `(take_first n s, drop_first n s)`. *)
+let cut_first (n : int) (s : string) : string * string = String.cut_first n s
+
+(** Splits [s] into `(drop_last n s, take_last n s)`. *)
+let cut_last (n : int) (s : string) : string * string = String.cut_last n s
 
 (** Crochemore-Perrin `O(m)` / `O(1)`-space maximal lexicographical suffix computation. *)
 let cp_max_suffix (pat_byte : int -> int) (m : int) (use_le : bool) : int * int =
@@ -370,3 +394,23 @@ let seeded_hash (seed : int) (s : t) : int = String.seeded_hash seed s
 
 (** Unseeded 30-bit string hash. *)
 let hash (s : t) : int = String.hash s
+
+(** Returns a lazy sequence of characters in [s]. *)
+let to_seq (s : string) : char Stdlib.Seq_base.t = String.to_seq s
+
+(** Returns an indexed lazy sequence of characters in [s]. *)
+let to_seqi (s : string) : (int * char) Stdlib.Seq_base.t = String.to_seqi s
+
+(** Materializes character sequence [seq] into a fresh immutable [string]. *)
+let of_seq (seq : char Stdlib.Seq_base.t) : string = String.of_seq seq
+
+(** UTF-8 Damerau-Levenshtein edit distance capped at [limit]. *)
+let edit_distance ?(limit : int option) (s0 : string) (s1 : string) : int =
+  String.edit_distance ?limit s0 s1
+
+(** Spellchecker selecting closest words from [iter_dict] within `max_dist s`. *)
+let spellcheck
+    ?(max_dist : (string -> int) option)
+    (iter_dict : (string -> unit) -> unit)
+    (s : string) : string list =
+  String.spellcheck ?max_dist iter_dict s

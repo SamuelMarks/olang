@@ -5,8 +5,21 @@
 //! writers, and bounds-checked monotonic cursor polling guaranteeing safety and termination.
 
 use std::collections::BTreeMap;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use olang_error::{OlangError, OlangResult};
+
+/// Returns a monotonically non-decreasing nanosecond timestamp relative to the process `Runtime_events` epoch (`>= 1`).
+///
+/// # Returns
+/// Monotonic elapsed nanoseconds since first `Runtime_events` clock query (`>= 1`).
+#[must_use]
+pub fn monotonic_now_ns() -> u64 {
+    static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = PROCESS_EPOCH.get_or_init(Instant::now).elapsed().as_nanos();
+    u64::try_from(elapsed).unwrap_or(u64::MAX).max(1)
+}
 
 /// Minimum valid ring-buffer capacity in 64-bit words (`8` words = `64` bytes).
 pub const MIN_RING_WORDS: usize = 8;

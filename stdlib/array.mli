@@ -293,17 +293,17 @@ val fast_sort : ('a -> 'a -> int) -> 'a array -> unit
 (** Returns a lazy sequence reading live elements of [a] from index [0] upward.
     @param a Source array.
     @return Lazy sequence over [a]. *)
-val to_seq : 'a array -> unit -> unit -> 'a option
+val to_seq : 'a array -> 'a Seq.t
 
 (** Returns a lazy sequence of [(index, element)] pairs over [a].
     @param a Source array.
     @return Indexed lazy sequence over [a]. *)
-val to_seqi : 'a array -> unit -> unit -> (int * 'a) option
+val to_seqi : 'a array -> (int * 'a) Seq.t
 
 (** Materializes lazy sequence [s] into a fresh array.
     @param s Source sequence.
     @return Fresh array of consumed elements. *)
-val of_seq : (unit -> unit -> 'a option) -> 'a array
+val of_seq : 'a Seq.t -> 'a array
 
 (** Unchecked element read at [i]; dispatches on [Double_array_tag = 254].
     @param a Source array.

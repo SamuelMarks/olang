@@ -217,29 +217,18 @@ let transfer (q1 : 'a t) (q2 : 'a t) : unit =
     @param q Source queue.
     @return Lazy sequence. *)
 let to_seq (q : 'a t) : 'a Seq.t =
-  let head = q.first in
-  fun () ->
-    let cur = ref head in
-    fun () ->
-      match !cur with
-      | Nil -> None
-      | Cons { content; next } ->
-        cur := next;
-        Some content
+  let rec aux (c : 'a cell) () : 'a Seq.node =
+    match c with
+    | Nil -> Seq.Nil
+    | Cons { content; next } -> Seq.Cons (content, aux next)
+  in
+  aux q.first
 
 (** Enqueues elements from [s] onto [q].
     @param q Target queue.
     @param s Source sequence. *)
 let add_seq (q : 'a t) (s : 'a Seq.t) : unit =
-  let next = s () in
-  let rec loop () : unit =
-    match next () with
-    | None -> ()
-    | Some x ->
-      add x q;
-      loop ()
-  in
-  loop ()
+  Seq.iter (fun x -> add x q) s
 
 (** Builds a fresh queue from lazy sequence [s].
     @param s Source sequence.

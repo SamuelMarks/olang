@@ -16,6 +16,26 @@ val ( && ) : bool -> bool -> bool
 (** Short-circuiting logical disjunction (`a || b`). *)
 val ( || ) : bool -> bool -> bool
 
+(** [logand b1 b2] computes the logical conjunction of [b1] and [b2], evaluating both
+    arguments eagerly (OCaml 5.5+).
+    @param b1 first boolean.
+    @param b2 second boolean.
+    @return `true` iff both [b1] and [b2] are `true`. *)
+val logand : bool -> bool -> bool
+
+(** [logor b1 b2] computes the logical disjunction of [b1] and [b2], evaluating both
+    arguments eagerly (OCaml 5.5+).
+    @param b1 first boolean.
+    @param b2 second boolean.
+    @return `true` iff at least one of [b1] or [b2] is `true`. *)
+val logor : bool -> bool -> bool
+
+(** [logxor b1 b2] computes the logical exclusive-or of [b1] and [b2] (OCaml 5.5+).
+    @param b1 first boolean.
+    @param b2 second boolean.
+    @return `true` iff [b1] and [b2] differ. *)
+val logxor : bool -> bool -> bool
+
 (** [equal b1 b2] returns [true] iff [b1] and [b2] have identical truth values.
     @param b1 first boolean.
     @param b2 second boolean.

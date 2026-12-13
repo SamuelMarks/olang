@@ -127,6 +127,73 @@ let erem (x : int64) (y : int64) : int64 =
   let r = rem x y in
   if r >= 0L then r else if y > 0L then add r y else sub r y
 
+(** Floor 64-bit signed division rounding toward $-\infty$ (OCaml 5.5+). *)
+let fdiv (x : int64) (y : int64) : int64 =
+  let q = div x y in
+  let r = rem x y in
+  if r <> 0L && logxor x y < 0L then sub q 1L else q
+
+(** Ceiling 64-bit signed division rounding toward $+\infty$ (OCaml 5.5+). *)
+let cdiv (x : int64) (y : int64) : int64 =
+  let q = div x y in
+  let r = rem x y in
+  if r <> 0L && logxor x y >= 0L then add q 1L else q
+
+(** Counts set bits in a 32-bit unsigned integer chunk (`0 .. 0xffffffff`). *)
+let pop32 (u0 : int) : int =
+  let u1 = u0 - ((u0 lsr 1) land 0x55555555) in
+  let u2 = (u1 land 0x33333333) + ((u1 lsr 2) land 0x33333333) in
+  let u3 = (u2 + (u2 lsr 4)) land 0x0f0f0f0f in
+  ((u3 * 0x01010101) lsr 24) land 0x3f
+
+(** Counts leading zero bits in a 32-bit unsigned integer chunk (`0 .. 0xffffffff`). *)
+let clz32 (u0 : int) : int =
+  if u0 = 0 then
+    32
+  else
+    let (u1, n1) = if u0 lsr 16 = 0 then (u0 lsl 16, 16) else (u0, 0) in
+    let (u2, n2) = if u1 lsr 24 = 0 then (u1 lsl 8, n1 + 8) else (u1, n1) in
+    let (u3, n3) = if u2 lsr 28 = 0 then (u2 lsl 4, n2 + 4) else (u2, n2) in
+    let (u4, n4) = if u3 lsr 30 = 0 then (u3 lsl 2, n3 + 2) else (u3, n3) in
+    if u4 lsr 31 = 0 then n4 + 1 else n4
+
+(** Counts trailing zero bits in a 32-bit unsigned integer chunk (`0 .. 0xffffffff`). *)
+let ctz32 (u0 : int) : int =
+  if u0 = 0 then
+    32
+  else
+    let (u1, n1) = if u0 land 0xffff = 0 then (u0 lsr 16, 16) else (u0, 0) in
+    let (u2, n2) = if u1 land 0xff = 0 then (u1 lsr 8, n1 + 8) else (u1, n1) in
+    let (u3, n3) = if u2 land 0xf = 0 then (u2 lsr 4, n2 + 4) else (u2, n2) in
+    let (u4, n4) = if u3 land 0x3 = 0 then (u3 lsr 2, n3 + 2) else (u3, n3) in
+    if u4 land 0x1 = 0 then n4 + 1 else n4
+
+(** Number of `1`-bits in the 64-bit binary representation of [x] (OCaml 5.5+). *)
+let popcount (x : int64) : int =
+  let lo = to_int (logand x 0xffffffffL) in
+  let hi = to_int (shift_right_logical x 32) in
+  pop32 lo + pop32 hi
+
+(** Number of leading `0`-bits in the 64-bit binary representation of [x] (OCaml 5.5+). *)
+let leading_zeros (x : int64) : int =
+  let hi = to_int (shift_right_logical x 32) in
+  if hi <> 0 then clz32 hi else 32 + clz32 (to_int (logand x 0xffffffffL))
+
+(** Number of trailing `0`-bits in the 64-bit binary representation of [x] (OCaml 5.5+). *)
+let trailing_zeros (x : int64) : int =
+  let lo = to_int (logand x 0xffffffffL) in
+  if lo <> 0 then ctz32 lo else 32 + ctz32 (to_int (shift_right_logical x 32))
+
+(** Number of leading sign bits in [x] excluding the sign bit itself (OCaml 5.5+). *)
+let leading_sign_bits (x : int64) : int =
+  if x >= 0L then leading_zeros x - 1 else leading_zeros (lognot x) - 1
+
+(** Minimal two's-complement bit width (`1 .. 64`) needed to represent [x] (OCaml 5.5+). *)
+let signed_bitsize (x : int64) : int = size - leading_sign_bits x
+
+(** Minimal unsigned 64-bit width (`0 .. 64`) needed to represent [x] (OCaml 5.5+). *)
+let unsigned_bitsize (x : int64) : int = size - leading_zeros x
+
 (** Unsigned 64-bit division via half-word reduction when MSB is set. *)
 let unsigned_div (n : int64) (d : int64) : int64 =
   if d = 0L then raise Division_by_zero

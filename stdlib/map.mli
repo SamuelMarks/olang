@@ -30,6 +30,11 @@ module type S = sig
       @return [true] iff [m] is empty. *)
   val is_empty : 'a t -> bool
 
+  (** Tests whether map [m] contains exactly one binding (OCaml 5.5+).
+      @param m Source map.
+      @return [true] iff [cardinal m = 1]. *)
+  val is_singleton : 'a t -> bool
+
   (** Tests whether [k] is bound in [m].
       @param k Lookup key.
       @param m Source map.
@@ -253,29 +258,29 @@ module type S = sig
   (** Returns a lazy sequence of bindings in increasing key order.
       @param m Source map.
       @return Increasing lazy binding sequence. *)
-  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
+  val to_seq : 'a t -> (key * 'a) Seq.t
 
   (** Returns a lazy sequence of bindings in decreasing key order.
       @param m Source map.
       @return Decreasing lazy binding sequence. *)
-  val to_rev_seq : 'a t -> unit -> unit -> (key * 'a) option
+  val to_rev_seq : 'a t -> (key * 'a) Seq.t
 
   (** Returns a lazy sequence of bindings with keys [>= low] in increasing key order.
       @param low Inclusive lower key bound.
       @param m Source map.
       @return Filtered increasing lazy binding sequence. *)
-  val to_seq_from : key -> 'a t -> unit -> unit -> (key * 'a) option
+  val to_seq_from : key -> 'a t -> (key * 'a) Seq.t
 
   (** Adds every [(k, v)] yielded by [s] into [m].
       @param s Source binding sequence.
       @param m Initial map.
       @return Updated persistent map. *)
-  val add_seq : (unit -> unit -> (key * 'a) option) -> 'a t -> 'a t
+  val add_seq : (key * 'a) Seq.t -> 'a t -> 'a t
 
   (** Builds a map from lazy binding sequence [s].
       @param s Source binding sequence.
       @return Persistent map. *)
-  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
+  val of_seq : (key * 'a) Seq.t -> 'a t
 end
 
 (** Functor building a persistent height-balanced AVL map over ordered keys. *)

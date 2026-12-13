@@ -352,6 +352,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "olang-bc"
+version = "0.0.2"
+dependencies = [
+ "olang-error",
+ "olang-ports",
+ "olang-sema",
+ "olang-syntax",
+ "olang-types",
+ "sha2",
+]
+
+[[package]]
 name = "olang-codegen"
 version = "0.0.2"
 dependencies = [
@@ -571,6 +583,21 @@ dependencies = [
  "olang-ports",
  "olang-quality",
  "olang-types",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
+name = "olang-tools"
+version = "0.0.2"
+dependencies = [
+ "olang-codegen",
+ "olang-error",
+ "olang-ports",
+ "olang-sema",
+ "olang-syntax",
+ "olang-types",
+ "serde",
  "serde_json",
  "sha2",
 ]

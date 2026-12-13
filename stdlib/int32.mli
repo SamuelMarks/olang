@@ -47,6 +47,12 @@ val ediv : int32 -> int32 -> int32
 (** Non-negative Euclidean 32-bit remainder; raises [Division_by_zero] when divisor is `0l`. *)
 val erem : int32 -> int32 -> int32
 
+(** Floor 32-bit signed division rounding toward $-\infty$ (OCaml 5.5+); raises [Division_by_zero] when divisor is `0l`. *)
+val fdiv : int32 -> int32 -> int32
+
+(** Ceiling 32-bit signed division rounding toward $+\infty$ (OCaml 5.5+); raises [Division_by_zero] when divisor is `0l`. *)
+val cdiv : int32 -> int32 -> int32
+
 (** Unsigned 32-bit division; raises [Division_by_zero] when divisor is `0l`. *)
 val unsigned_div : int32 -> int32 -> int32
 
@@ -82,6 +88,24 @@ val shift_right : int32 -> int -> int32
 
 (** Logical zero-extending shift right (`0 <= k < 32`). *)
 val shift_right_logical : int32 -> int -> int32
+
+(** Number of `1`-bits in the 32-bit binary representation of [x] (OCaml 5.5+). *)
+val popcount : int32 -> int
+
+(** Number of leading `0`-bits in the 32-bit binary representation of [x] (`32` for `0l`) (OCaml 5.5+). *)
+val leading_zeros : int32 -> int
+
+(** Number of trailing `0`-bits in the 32-bit binary representation of [x] (`32` for `0l`) (OCaml 5.5+). *)
+val trailing_zeros : int32 -> int
+
+(** Number of leading sign bits in [x] excluding the sign bit itself (OCaml 5.5+). *)
+val leading_sign_bits : int32 -> int
+
+(** Minimal two's-complement bit width (`1 .. 32`) needed to represent [x] (OCaml 5.5+). *)
+val signed_bitsize : int32 -> int
+
+(** Minimal unsigned 32-bit width (`0 .. 32`) needed to represent [x] (OCaml 5.5+). *)
+val unsigned_bitsize : int32 -> int
 
 (** Converts an OCaml [int] (modulo $2^{32}$) to [int32]. *)
 val of_int : int -> int32

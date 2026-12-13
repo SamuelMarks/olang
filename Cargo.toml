@@ -24,6 +24,8 @@ members = [
     "crates/olang-corpus",
     "crates/olang-fuzz-gen",
     "crates/olang-test",
+    "crates/olang-bc",
+    "crates/olang-tools",
 ]
 
 [workspace.package]

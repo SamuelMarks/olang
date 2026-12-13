@@ -76,15 +76,40 @@ impl Default for ShadowStackRootMode {
     }
 }
 
-/// Target CPU architecture and calling ABI governing DWARF `SP`/`FP` registers and CSR masks.
+/// Host-testable architectural register and ABI summary for a [`StackMapArch`] target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ArchRegisterDescriptor {
+    /// Target [`StackMapArch`].
+    pub arch: StackMapArch,
+    /// Canonical target architecture identifier (`"aarch64"`, `"x86_64"`, `"riscv64"`, `"s390x"`, `"powerpc64le"`, etc.).
+    pub arch_name: &'static str,
+    /// DWARF hardware stack-pointer register number.
+    pub sp_dwarf_reg: u16,
+    /// DWARF hardware frame-pointer register number.
+    pub fp_dwarf_reg: u16,
+    /// DWARF return-address / link-register column number.
+    pub ra_dwarf_reg: u16,
+    /// Number of general-purpose callee-saved registers tracked in 16-bit `StackMap` CSR masks.
+    pub csr_count: u16,
+    /// Native code/data pointer width in bytes (`4` on `Wasm32`, `8` on 64-bit targets).
+    pub pointer_byte_width: u8,
+}
+
+/// Target CPU architecture and calling ABI governing DWARF `SP`/`FP`/`RA` registers and CSR masks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum StackMapArch {
-    /// 64-bit ARM (`aarch64` / `arm64`: DWARF `SP = 31`, `FP = 29`, CSRs `x19..=x29` = `19..=29`).
+    /// 64-bit ARM (`aarch64` / `arm64`: DWARF `SP = 31`, `FP = 29`, `RA = 30`, CSRs `x19..=x29` = `19..=29`).
     Aarch64,
-    /// 64-bit x86 `SysV` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, CSRs `rbx=3, rbp=6, r12..=r15=12..=15`).
+    /// 64-bit x86 `SysV` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, `RA = 16`, CSRs `rbx=3, rbp=6, r12..=r15=12..=15`).
     X86_64,
-    /// 64-bit x86 Microsoft `Win64` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, CSRs `3, 4, 5, 6, 12..=15`).
+    /// 64-bit x86 Microsoft `Win64` (`x86_64`: DWARF `RSP = 7`, `RBP = 6`, `RA = 16`, CSRs `3, 4, 5, 6, 12..=15`).
     X86_64Win64,
+    /// 64-bit RISC-V (`riscv64gc` psABI: DWARF `SP = 2`, `FP = 8`, `RA = 1`, CSRs `s0..s11` = `8, 9, 18..=27`).
+    Riscv64,
+    /// 64-bit IBM z/Architecture (`s390x` ELF ABI: DWARF `SP = 15`, `FP = 11`, `RA = 14`, CSRs `%r6..=%r15` = `6..=15`).
+    S390x,
+    /// 64-bit PowerPC `ELFv2` (`powerpc64le`: DWARF `SP = 1`, `FP = 31`, `RA = 65`, CSRs `r14..=r29` = `14..=29`).
+    Ppc64le,
     /// 32-bit WebAssembly (`wasm32`: opaque VM evaluation stack; GC roots live in `CamlRootsBlock`).
     Wasm32,
     /// 64-bit WebAssembly (`wasm64` / Memory64: opaque VM evaluation stack; GC roots live in `CamlRootsBlock`).
@@ -133,24 +158,90 @@ impl StackMapArch {
     /// Returns the DWARF hardware stack-pointer register number for this architecture.
     ///
     /// # Returns
-    /// `31` (`SP`) on [`Self::Aarch64`], or `7` on `x86_64` / WebAssembly linear stack targets.
+    /// Platform DWARF `SP` register number (`31` on `Aarch64`, `7` on `x86_64`/Wasm, `2` on `Riscv64`, `15` on `S390x`, `1` on `Ppc64le`).
     #[must_use]
     pub const fn sp_dwarf_reg(self) -> u16 {
         match self {
             Self::Aarch64 => 31,
             Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => 7,
+            Self::Riscv64 => 2,
+            Self::S390x => 15,
+            Self::Ppc64le => 1,
         }
     }
 
     /// Returns the DWARF hardware frame-pointer register number for this architecture.
     ///
     /// # Returns
-    /// `29` (`x29`) on [`Self::Aarch64`], or `6` on `x86_64` / WebAssembly linear stack targets.
+    /// Platform DWARF `FP` register number (`29` on `Aarch64`, `6` on `x86_64`/Wasm, `8` on `Riscv64`, `11` on `S390x`, `31` on `Ppc64le`).
     #[must_use]
     pub const fn fp_dwarf_reg(self) -> u16 {
         match self {
             Self::Aarch64 => 29,
             Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => 6,
+            Self::Riscv64 => 8,
+            Self::S390x => 11,
+            Self::Ppc64le => 31,
+        }
+    }
+
+    /// Returns the DWARF return-address / link-register column number for this architecture.
+    ///
+    /// # Returns
+    /// Platform DWARF `RA` column (`30` on `Aarch64`, `16` on `x86_64`/Wasm, `1` on `Riscv64`, `14` on `S390x`, `65` on `Ppc64le`).
+    #[must_use]
+    pub const fn ra_dwarf_reg(self) -> u16 {
+        match self {
+            Self::Aarch64 => 30,
+            Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => 16,
+            Self::Riscv64 => 1,
+            Self::S390x => 14,
+            Self::Ppc64le => 65,
+        }
+    }
+
+    /// Returns the canonical LLVM/OCaml architecture identifier for `self`.
+    ///
+    /// # Returns
+    /// Static architecture identifier string.
+    #[must_use]
+    pub const fn triple_arch_name(self) -> &'static str {
+        match self {
+            Self::Aarch64 => "aarch64",
+            Self::X86_64 => "x86_64",
+            Self::X86_64Win64 => "x86_64-win64",
+            Self::Riscv64 => "riscv64",
+            Self::S390x => "s390x",
+            Self::Ppc64le => "powerpc64le",
+            Self::Wasm32 => "wasm32",
+            Self::Wasm64 => "wasm64",
+        }
+    }
+
+    /// Returns a complete host-testable [`ArchRegisterDescriptor`] summarizing `self`'s DWARF ABI.
+    ///
+    /// # Returns
+    /// Populated [`ArchRegisterDescriptor`].
+    #[must_use]
+    pub const fn describe_registers(self) -> ArchRegisterDescriptor {
+        let (csr_count, pointer_byte_width) = match self {
+            Self::Aarch64 => (11, 8),
+            Self::X86_64 => (6, 8),
+            Self::X86_64Win64 => (8, 8),
+            Self::Riscv64 => (12, 8),
+            Self::S390x => (10, 8),
+            Self::Ppc64le => (16, 8),
+            Self::Wasm32 => (0, 4),
+            Self::Wasm64 => (0, 8),
+        };
+        ArchRegisterDescriptor {
+            arch: self,
+            arch_name: self.triple_arch_name(),
+            sp_dwarf_reg: self.sp_dwarf_reg(),
+            fp_dwarf_reg: self.fp_dwarf_reg(),
+            ra_dwarf_reg: self.ra_dwarf_reg(),
+            csr_count,
+            pointer_byte_width,
         }
     }
 
@@ -167,6 +258,11 @@ impl StackMapArch {
             Self::Aarch64 => dwarf_reg >= 19 && dwarf_reg <= 29,
             Self::X86_64 => matches!(dwarf_reg, 3 | 6 | 12 | 13 | 14 | 15),
             Self::X86_64Win64 => matches!(dwarf_reg, 3 | 4 | 5 | 6 | 12 | 13 | 14 | 15),
+            Self::Riscv64 => {
+                dwarf_reg == 8 || dwarf_reg == 9 || (dwarf_reg >= 18 && dwarf_reg <= 27)
+            }
+            Self::S390x => dwarf_reg >= 6 && dwarf_reg <= 15,
+            Self::Ppc64le => dwarf_reg >= 14 && dwarf_reg <= 29,
             Self::Wasm32 | Self::Wasm64 => false,
         }
     }
@@ -177,7 +273,7 @@ impl StackMapArch {
     /// * `regs` - Callee-saved DWARF register numbers.
     ///
     /// # Returns
-    /// Packed 16-bit CSR mask (`bits 0..=10` for `x19..=x29` on `Aarch64`, `bits 3..=6, 12..=15` on `x86_64`).
+    /// Packed 16-bit CSR mask bijective with [`Self::decode_csr_mask`].
     #[must_use]
     pub fn encode_csr_mask(self, regs: &[u16]) -> u16 {
         let mut mask = 0_u16;
@@ -185,7 +281,19 @@ impl StackMapArch {
             if self.is_callee_saved_reg(reg) {
                 let shift = match self {
                     Self::Aarch64 => reg.saturating_sub(19),
-                    Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => reg,
+                    Self::Riscv64 => {
+                        if reg <= 9 {
+                            reg.saturating_sub(8)
+                        } else {
+                            reg.saturating_sub(16)
+                        }
+                    }
+                    Self::Ppc64le => reg.saturating_sub(14),
+                    Self::X86_64
+                    | Self::X86_64Win64
+                    | Self::S390x
+                    | Self::Wasm32
+                    | Self::Wasm64 => reg,
                 };
                 mask |= 1_u16 << shift;
             }
@@ -208,7 +316,17 @@ impl StackMapArch {
             let shift = u16::try_from(bits.trailing_zeros()).unwrap_or(0);
             let reg = match self {
                 Self::Aarch64 => shift.saturating_add(19),
-                Self::X86_64 | Self::X86_64Win64 | Self::Wasm32 | Self::Wasm64 => shift,
+                Self::Riscv64 => {
+                    if shift <= 1 {
+                        shift.saturating_add(8)
+                    } else {
+                        shift.saturating_add(16)
+                    }
+                }
+                Self::Ppc64le => shift.saturating_add(14),
+                Self::X86_64 | Self::X86_64Win64 | Self::S390x | Self::Wasm32 | Self::Wasm64 => {
+                    shift
+                }
             };
             out.push(reg);
             bits &= bits.wrapping_sub(1);
@@ -700,6 +818,30 @@ impl StackMapSectionParser {
     pub fn visit_section_bytes<F: FnMut(&StreamedCallSite<'_>)>(
         bytes: &[u8],
         arch: StackMapArch,
+        on_site: F,
+    ) -> OlangResult<usize> {
+        Self::visit_section_bytes_with_slide(bytes, arch, 0, on_site)
+    }
+
+    /// Streams all call-site records across `bytes`, applying ASLR `vm_slide` to every non-zero
+    /// `StkSizeRecord.function_addr` so PIE executables resolve `.llvm_stackmaps` return PCs accurately.
+    ///
+    /// # Arguments
+    /// * `bytes` - Raw `.llvm_stackmaps` / `__llvm_stackmaps` section bytes.
+    /// * `arch` - Target [`StackMapArch`] used to classify `SP`, `FP`, and callee-saved registers.
+    /// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes (`0` when unslid or pre-relocated).
+    /// * `on_site` - Visitor invoked in order for each validated [`StreamedCallSite`].
+    ///
+    /// # Returns
+    /// Total number of `StkSizeRecord` function entries encountered across `bytes`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on malformed headers, truncated records, slide overflow,
+    /// out-of-bounds constant pool indices, unknown location tags, or mismatched record counts.
+    pub fn visit_section_bytes_with_slide<F: FnMut(&StreamedCallSite<'_>)>(
+        bytes: &[u8],
+        arch: StackMapArch,
+        vm_slide: i64,
         mut on_site: F,
     ) -> OlangResult<usize> {
         if bytes.is_empty() {
@@ -713,7 +855,7 @@ impl StackMapSectionParser {
             if rem.first() == Some(&0) && rem.iter().all(|&b| b == 0) {
                 break;
             }
-            let fn_cnt = visit_single_module(&mut cur, arch, &mut scratch, &mut on_site)?;
+            let fn_cnt = visit_single_module(&mut cur, arch, vm_slide, &mut scratch, &mut on_site)?;
             total_fns = total_fns.saturating_add(fn_cnt);
         }
         Ok(total_fns)
@@ -738,8 +880,29 @@ impl StackMapSectionParser {
         bytes: &[u8],
         arch: StackMapArch,
     ) -> OlangResult<ParsedStackMapSection> {
+        Self::parse_section_bytes_with_slide(bytes, arch, 0)
+    }
+
+    /// Parses one or more concatenated LLVM `StackMap` v3 tables from `bytes` on `arch`,
+    /// applying ASLR `vm_slide` to every non-zero function base address.
+    ///
+    /// # Arguments
+    /// * `bytes` - Raw `.llvm_stackmaps` / `__llvm_stackmaps` section bytes.
+    /// * `arch` - Target [`StackMapArch`].
+    /// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes.
+    ///
+    /// # Returns
+    /// Decoded [`ParsedStackMapSection`] with slid `function_addr` and `return_pc` addresses.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] on structural validation failure or `vm_slide` overflow.
+    pub fn parse_section_bytes_with_slide(
+        bytes: &[u8],
+        arch: StackMapArch,
+        vm_slide: i64,
+    ) -> OlangResult<ParsedStackMapSection> {
         let mut all_sites = Vec::new();
-        let total_fns = Self::visit_section_bytes(bytes, arch, |site| {
+        let total_fns = Self::visit_section_bytes_with_slide(bytes, arch, vm_slide, |site| {
             all_sites.push(CallSiteRecord {
                 patchpoint_id: site.patchpoint_id,
                 function_addr: site.function_addr,
@@ -846,11 +1009,29 @@ fn parse_header_from_cursor(cur: &mut ByteCursor<'_>) -> OlangResult<(usize, usi
     Ok((num_fns, num_consts, num_recs))
 }
 
+/// Applies signed ASLR virtual-memory slide `vm_slide` to a non-zero static virtual address.
+///
+/// # Arguments
+/// * `static_addr` - Static link-time virtual address (`0` remains `0`).
+/// * `vm_slide` - Signed ASLR slide delta in bytes.
+///
+/// # Returns
+/// `Some(runtime_addr)` on valid non-overflowing slide, or `None` on arithmetic overflow/underflow.
+#[must_use]
+pub const fn apply_vm_slide(static_addr: u64, vm_slide: i64) -> Option<u64> {
+    if static_addr == 0 {
+        Some(0)
+    } else {
+        static_addr.checked_add_signed(vm_slide)
+    }
+}
+
 /// Streams one complete `StackMap` v3 module starting at `cur.pos` using `scratch`.
 ///
 /// # Arguments
 /// * `cur` - Active [`ByteCursor`].
 /// * `arch` - Target [`StackMapArch`].
+/// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes.
 /// * `scratch` - Reusable [`StreamScratch`] buffers.
 /// * `on_site` - Visitor receiving each [`StreamedCallSite`].
 ///
@@ -858,10 +1039,11 @@ fn parse_header_from_cursor(cur: &mut ByteCursor<'_>) -> OlangResult<(usize, usi
 /// Number of functions in this module.
 ///
 /// # Errors
-/// Returns [`OlangError::RuntimeFault`] on structural or bounds validation failure.
+/// Returns [`OlangError::RuntimeFault`] on structural, slide, or bounds validation failure.
 fn visit_single_module<F: FnMut(&StreamedCallSite<'_>)>(
     cur: &mut ByteCursor<'_>,
     arch: StackMapArch,
+    vm_slide: i64,
     scratch: &mut StreamScratch,
     on_site: &mut F,
 ) -> OlangResult<usize> {
@@ -870,7 +1052,14 @@ fn visit_single_module<F: FnMut(&StreamedCallSite<'_>)>(
     scratch.functions.reserve(num_fns);
     let mut sum_fn_records: usize = 0;
     for _ in 0..num_fns {
-        let fn_addr = cur.read_u64_le("StkSizeRecord.function_addr")?;
+        let raw_fn_addr = cur.read_u64_le("StkSizeRecord.function_addr")?;
+        let fn_addr =
+            apply_vm_slide(raw_fn_addr, vm_slide).ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "llvm-stackmap",
+                reason: format!(
+                    "ASLR vm_slide {vm_slide} overflowed function_addr 0x{raw_fn_addr:016x}"
+                ),
+            })?;
         let stack_sz = cur.read_u64_le("StkSizeRecord.stack_size")?;
         let rec_cnt_u64 = cur.read_u64_le("StkSizeRecord.record_count")?;
         if rec_cnt_u64 > u64::from(u32::MAX) {
@@ -1577,4 +1766,377 @@ pub fn find_pe_stackmap_section(image_bytes: &[u8]) -> OlangResult<Option<(usize
         }
     }
     Ok(None)
+}
+
+/// Runtime virtual-address interval and ASLR slide of a loaded executable or shared-object image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LoadedImageSlide {
+    /// Inclusive runtime virtual start address of the image's executable/header mapping.
+    pub runtime_start: usize,
+    /// Exclusive runtime virtual end address of the image's executable/header mapping.
+    pub runtime_end: usize,
+    /// Signed ASLR virtual-memory slide applied by the OS dynamic loader (`runtime_vma - static_vma`).
+    pub vm_slide: i64,
+}
+
+/// Resolves the ASLR `vm_slide` for `section_addr` across a table of [`LoadedImageSlide`] descriptors.
+///
+/// # Arguments
+/// * `section_addr` - Runtime address of a `.llvm_stackmaps` section or symbol (`0` selects main image `0`).
+/// * `images` - Slice of loaded module intervals (index `0` is the main executable image).
+///
+/// # Returns
+/// Matching image's `vm_slide`, falling back to `images[0]` when `section_addr == 0`, or `0` when unmatched.
+#[must_use]
+pub fn resolve_slide_for_section_in_images(
+    section_addr: usize,
+    images: &[LoadedImageSlide],
+) -> i64 {
+    if section_addr == 0 {
+        return images.first().map_or(0, |img| img.vm_slide);
+    }
+    images
+        .iter()
+        .find(|img| section_addr >= img.runtime_start && section_addr < img.runtime_end)
+        .map_or(0, |img| img.vm_slide)
+}
+
+/// Determines whether `candidate_slide` must be added to `raw_fn_addr` from `.llvm_stackmaps`.
+///
+/// On PIE targets where the dynamic loader has already relocated 64-bit pointers inside `.llvm_stackmaps`,
+/// `raw_fn_addr` already lies inside `text_bounds` and must NOT be double-slid (`returns 0`); when
+/// `.llvm_stackmaps` carries unslid static link VMAs, `raw_fn_addr + candidate_slide` lands inside
+/// `text_bounds` and `candidate_slide` is returned.
+///
+/// # Arguments
+/// * `raw_fn_addr` - Raw `StkSizeRecord.function_addr` read from `.llvm_stackmaps`.
+/// * `candidate_slide` - OS-reported ASLR VM slide for the containing image.
+/// * `text_bounds` - Optional `(runtime_text_start, runtime_text_end)` of the containing image.
+///
+/// # Returns
+/// Effective `vm_slide` to apply (`0` or `candidate_slide`).
+#[must_use]
+pub fn detect_needed_stackmap_slide(
+    raw_fn_addr: u64,
+    candidate_slide: i64,
+    text_bounds: Option<(u64, u64)>,
+) -> i64 {
+    if candidate_slide == 0 || raw_fn_addr == 0 {
+        return 0;
+    }
+    let Some((lo, hi)) = text_bounds else {
+        return candidate_slide;
+    };
+    if raw_fn_addr >= lo && raw_fn_addr < hi {
+        return 0;
+    }
+    if raw_fn_addr
+        .checked_add_signed(candidate_slide)
+        .is_some_and(|slid| slid >= lo && slid < hi)
+    {
+        candidate_slide
+    } else {
+        0
+    }
+}
+
+/// Peeks the first `StkSizeRecord.function_addr` from a raw LLVM `StackMap` v3 byte slice if present.
+///
+/// # Arguments
+/// * `bytes` - Raw `.llvm_stackmaps` / `__llvm_stackmaps` byte slice.
+///
+/// # Returns
+/// `Some(raw_fn_addr)` when `bytes` begins with a v3 header having `num_functions >= 1`, else `None`.
+#[must_use]
+pub fn peek_first_stackmap_function_addr(bytes: &[u8]) -> Option<u64> {
+    let &[
+        ver,
+        _,
+        _,
+        _,
+        f0,
+        f1,
+        f2,
+        f3,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        a0,
+        a1,
+        a2,
+        a3,
+        a4,
+        a5,
+        a6,
+        a7,
+    ] = bytes.first_chunk::<24>()?;
+    if ver != LLVM_STACKMAP_VERSION_V3 || u32::from_le_bytes([f0, f1, f2, f3]) == 0 {
+        return None;
+    }
+    Some(u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]))
+}
+
+/// Parses the slid `[text_start, text_end)` virtual bounds of `__TEXT` (`LC_SEGMENT_64 = 0x19`)
+/// from a 64-bit Mach-O header byte slice (`MH_MAGIC_64 = 0xFEED_FACF`).
+///
+/// # Arguments
+/// * `hdr_bytes` - Mapped Mach-O header + load-command prefix slice (typically `4096` bytes).
+/// * `vm_slide` - Signed ASLR VM slide reported by `dyld` for this image.
+///
+/// # Returns
+/// `Some((runtime_text_start, runtime_text_end))` on a valid 64-bit Mach-O `__TEXT` segment, else `None`.
+#[must_use]
+pub fn parse_macho64_text_bounds(hdr_bytes: &[u8], vm_slide: i64) -> Option<(u64, u64)> {
+    let (ncmds, cmds_end) = parse_macho64_header_counts(hdr_bytes)?;
+    let mut off = 32_usize;
+    for _ in 0..ncmds {
+        let &[c0, c1, c2, c3, z0, z1, z2, z3] = hdr_bytes
+            .get(off..cmds_end)
+            .and_then(<[u8]>::first_chunk::<8>)?;
+        let cmd = u32::from_le_bytes([c0, c1, c2, c3]);
+        let cmdsize = usize::try_from(u32::from_le_bytes([z0, z1, z2, z3])).unwrap_or(0);
+        if cmdsize < 8 {
+            return None;
+        }
+        let next_off = off.saturating_add(cmdsize);
+        if cmd == 0x19
+            && let Some(seg) = hdr_bytes.get(off..next_off)
+            && let Some(seg_fixed) = seg.first_chunk::<40>()
+        {
+            let &[
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                sn0,
+                sn1,
+                sn2,
+                sn3,
+                sn4,
+                sn5,
+                sn6,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                _,
+                v0,
+                v1,
+                v2,
+                v3,
+                v4,
+                v5,
+                v6,
+                v7,
+                l0,
+                l1,
+                l2,
+                l3,
+                l4,
+                l5,
+                l6,
+                l7,
+            ] = seg_fixed;
+            if [sn0, sn1, sn2, sn3, sn4, sn5, sn6] == *b"__TEXT\0" {
+                let vmaddr = u64::from_le_bytes([v0, v1, v2, v3, v4, v5, v6, v7]);
+                let vmsize = u64::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7]);
+                let start = vmaddr.checked_add_signed(vm_slide)?;
+                let end = start.checked_add(vmsize)?;
+                return (end > start).then_some((start, end));
+            }
+        }
+        off = next_off;
+    }
+    None
+}
+
+/// Validates a 32-byte `mach_header_64` prefix (`MH_MAGIC_64 = 0xFEED_FACF`) and returns `(ncmds, cmds_end)`.
+///
+/// # Arguments
+/// * `hdr_bytes` - Mapped Mach-O header + load-command prefix slice.
+///
+/// # Returns
+/// `Some((ncmds, cmds_end))` when `hdr_bytes` starts with `MH_MAGIC_64`, else `None`.
+fn parse_macho64_header_counts(hdr_bytes: &[u8]) -> Option<(usize, usize)> {
+    let &[
+        m0,
+        m1,
+        m2,
+        m3,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        n0,
+        n1,
+        n2,
+        n3,
+        s0,
+        s1,
+        s2,
+        s3,
+        ..,
+    ] = hdr_bytes.first_chunk::<32>()?;
+    if u32::from_le_bytes([m0, m1, m2, m3]) != 0xFEED_FACF {
+        return None;
+    }
+    let ncmds = usize::try_from(u32::from_le_bytes([n0, n1, n2, n3])).unwrap_or(0);
+    let sizeofcmds = usize::try_from(u32::from_le_bytes([s0, s1, s2, s3])).unwrap_or(0);
+    let cmds_end = 32_usize.saturating_add(sizeofcmds).min(hdr_bytes.len());
+    Some((ncmds, cmds_end))
+}
+
+/// Queries `(vm_slide, text_bounds)` for `target_addr` across a slice of Mach-O `(header, vm_slide)` entries.
+///
+/// # Arguments
+/// * `target_addr` - Runtime address inside the target image (`0` selects the first valid image).
+/// * `images` - Loaded Mach-O image entries `Option<(header_slice, vm_slide)>`.
+///
+/// # Returns
+/// Pair `(vm_slide, Some((text_start, text_end)))` for the matching or main image, or `(0, None)`.
+#[must_use]
+pub fn query_macho_image_slide_with(
+    target_addr: usize,
+    images: &[Option<(&[u8], i64)>],
+) -> (i64, Option<(u64, u64)>) {
+    let target_u64 = u64::try_from(target_addr).unwrap_or(0);
+    let mut fallback: Option<(i64, (u64, u64))> = None;
+    for entry in images {
+        if let Some((hdr_slice, slide)) = *entry
+            && let Some((lo, hi)) = parse_macho64_text_bounds(hdr_slice, slide)
+        {
+            if fallback.is_none() {
+                fallback = Some((slide, (lo, hi)));
+            }
+            if target_u64 >= lo && target_u64 < hi {
+                return (slide, Some((lo, hi)));
+            }
+        }
+    }
+    fallback.map_or((0, None), |(slide, bounds)| (slide, Some(bounds)))
+}
+
+/// Queries the host OS dynamic loader (`dyld` on Apple Darwin, `dl_iterate_phdr` on ELF) for the
+/// ASLR `vm_slide` and runtime executable segment bounds containing `target_addr`.
+///
+/// # Arguments
+/// * `target_addr` - Runtime address inside the target binary (`0` queries the primary executable image).
+///
+/// # Returns
+/// Pair `(vm_slide, optional_runtime_text_bounds)`.
+#[must_use]
+pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64, u64)>) {
+    #[cfg(target_vendor = "apple")]
+    {
+        unsafe extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_header(image_index: u32) -> *const u8;
+            fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
+        }
+        // SAFETY: `dyld` image count and header/slide accessors are read-only process metadata queries.
+        let count = unsafe { _dyld_image_count() };
+        let mut images = Vec::with_capacity(usize::try_from(count).unwrap_or(0));
+        for idx in 0..count {
+            // SAFETY: `idx < count` yields a mapped `mach_header_64` page or `NULL`.
+            let hdr_ptr = unsafe { _dyld_get_image_header(idx) };
+            let entry = (!hdr_ptr.is_null()).then(|| {
+                // SAFETY: Every mapped Mach-O image header resides at the start of at least one 4 KiB page.
+                let hdr_page = unsafe { core::slice::from_raw_parts(hdr_ptr, 4096) };
+                // SAFETY: `idx < count` is valid for `_dyld_get_image_vmaddr_slide`.
+                let vm_delta =
+                    i64::try_from(unsafe { _dyld_get_image_vmaddr_slide(idx) }).unwrap_or(0);
+                (hdr_page, vm_delta)
+            });
+            images.push(entry);
+        }
+        query_macho_image_slide_with(target_addr, &images)
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    {
+        #[repr(C)]
+        struct ElfSlideQuery {
+            target: u64,
+            matched: Option<(i64, (u64, u64))>,
+            fallback: Option<(i64, (u64, u64))>,
+        }
+        unsafe extern "C" fn visit_phdr(
+            info: *mut libc::dl_phdr_info,
+            _size: libc::size_t,
+            data: *mut libc::c_void,
+        ) -> libc::c_int {
+            if info.is_null() || data.is_null() {
+                return 0;
+            }
+            // SAFETY: `dl_iterate_phdr` passes valid `info` and `ElfSlideQuery` pointers.
+            let (inf, q) = unsafe { (&*info, &mut *data.cast::<ElfSlideQuery>()) };
+            if inf.dlpi_phdr.is_null() || inf.dlpi_phnum == 0 {
+                return 0;
+            }
+            let base = u64::from(inf.dlpi_addr);
+            let slide = base.cast_signed();
+            // SAFETY: `dlpi_phdr` has `dlpi_phnum` entries.
+            let phdrs =
+                unsafe { core::slice::from_raw_parts(inf.dlpi_phdr, usize::from(inf.dlpi_phnum)) };
+            let mut seg_lo = u64::MAX;
+            let mut seg_hi = 0_u64;
+            for ph in phdrs {
+                if ph.p_type == libc::PT_LOAD && ph.p_memsz > 0 {
+                    let lo = base.wrapping_add(u64::from(ph.p_vaddr));
+                    let hi = lo.saturating_add(u64::from(ph.p_memsz));
+                    seg_lo = seg_lo.min(lo);
+                    seg_hi = seg_hi.max(hi);
+                }
+            }
+            if seg_lo < seg_hi {
+                if q.fallback.is_none() {
+                    q.fallback = Some((slide, (seg_lo, seg_hi)));
+                }
+                if q.target >= seg_lo && q.target < seg_hi {
+                    q.matched = Some((slide, (seg_lo, seg_hi)));
+                    return 1;
+                }
+            }
+            0
+        }
+        let mut query = ElfSlideQuery {
+            target: u64::try_from(target_addr).unwrap_or(0),
+            matched: None,
+            fallback: None,
+        };
+        // SAFETY: `visit_phdr` inspects read-only ELF program headers synchronously.
+        unsafe {
+            let _ =
+                libc::dl_iterate_phdr(Some(visit_phdr), (&raw mut query).cast::<libc::c_void>());
+        }
+        query
+            .matched
+            .or(query.fallback)
+            .map_or((0, None), |(s, b)| (s, Some(b)))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = target_addr;
+        (0, None)
+    }
 }

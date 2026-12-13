@@ -3,20 +3,20 @@
 //! `Array`/`Obj`/`Sys`, and exact `%gc_frame` native stack root scanning for `olang-rt`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::{JoinHandle, ThreadId};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use olang_error::OlangResult;
-use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
+use olang_types::ocaml_abi::{BlockTag, GcHeaderWord, OcamlInt63, Wosize};
 
 use crate::arch::ArchCatchOutcome;
-use crate::domain::{AbiPtr64, CamlRootsBlock, DomainOutcome};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock, DomainId, DomainOutcome};
 use crate::frametable::StackMapArch;
 use crate::gc_major::{
-    EphemeronId, FinalizerCallbackId, LazyEvalOutcome, LazyForceMode, MajorHeap, MajorSliceMode,
-    RunnableFinalizer, WeakArrayId,
+    EphemeronId, FinalizerCallbackId, LazyEvalOutcome, LazyForceMode, MajorGcPhase, MajorHeap,
+    MajorSliceMode, RunnableFinalizer, WeakArrayId,
 };
 use crate::gc_minor::{
     FrametableRegistry, MinorPromotionSink, MinorRootBundle, collect_minor_with_sink,
@@ -37,19 +37,29 @@ use crate::value::{CONT_TAG_BYTE, DecodedHeader, FORWARD_TAG_BYTE, LAZY_TAG_BYTE
 #[cfg(not(target_family = "wasm"))]
 use super::GlobalFfiInner;
 use super::{
-    AllocTarget, StackFirstBuf, ThreadDomainContext, active_thread_domain_count,
+    AllocTarget, CAML_SCANNING_ONLY_YOUNG_VALUES, StackFirstBuf, ThreadDomainContext,
     alloc_block_internal, allocate_fresh_domain_id, attach_thread_domain_with_id,
     caml_acquire_runtime_system, caml_release_runtime_system, catch_caml_exception,
-    detach_current_thread_domain, ensure_thread_domain_ptr,
+    collect_scan_roots_hook_slots, detach_current_thread_domain, ensure_thread_domain_ptr,
     fiber_engine::dispatch_effect_stdlib_prim, global_runtime, or_raise_invalid_arg,
     raise_named_with_rust_str, raise_raw_bucket_noreturn, register_named_value_rust,
-    runtime_ops::olang_rt_apply1, with_gc_roots_and_frametables,
-    with_gc_roots_frametables_and_inner, with_global_inner, with_global_roots_write,
-    with_thread_domain, write_block_words_unchecked,
+    runtime_ops::olang_rt_apply1, with_all_thread_domains, with_gc_roots_and_frametables,
+    with_gc_roots_frametables_and_inner, with_gc_roots_frametables_and_inner_no_poll,
+    with_global_inner, with_global_inner_no_poll, with_global_roots_write, with_thread_domain,
+    write_block_words_unchecked,
 };
 
 /// Monotonic identifier generator for OS mutexes, condition variables, and spawned domains.
 static NEXT_SYNC_HANDLE_ID: AtomicI64 = AtomicI64::new(1);
+
+/// Monotonic token generator keying leak-free `Gc.finalise` / `Gc.finalise_last` callback roots.
+static NEXT_FINALISER_TOKEN: AtomicU64 = AtomicU64::new(1);
+
+/// Re-entrancy guard preventing recursive finaliser execution until completion or `Gc.finalise_release`.
+static FINALISER_RUNNING_GUARD: AtomicBool = AtomicBool::new(false);
+
+/// Global flag tracking `Sys.enable_runtime_warnings` / `Sys.runtime_warnings_enabled`.
+static RUNTIME_WARNINGS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Safe error-checking OS mutex (`PTHREAD_MUTEX_ERRORCHECK` semantics) backing `Mutex.t`.
 struct ManagedMutex {
@@ -321,7 +331,7 @@ impl MinorPromotionSink for ConcurrentSlabPromotionSink {
         if let Some(fast_val) = unsafe { cache.try_alloc_local_fast(wosize, tag, 0)? } {
             return Ok(fast_val);
         }
-        with_global_inner(|inner| {
+        with_global_inner_no_poll(|inner| {
             inner
                 .major_heap
                 .alloc_shr_with_domain_cache(cache, wosize, tag, 0)
@@ -341,7 +351,7 @@ impl MinorPromotionSink for ConcurrentSlabPromotionSink {
 /// * `dirty_blocks` - Drained raw addresses from [`MajorHeap::take_dirty_direct_shr_blocks`].
 /// * `out` - Stack-first destination root-slot pointer accumulator.
 fn collect_dirty_direct_shr_young_slots<const S: usize>(
-    state: &crate::domain::CamlDomainState,
+    state: &CamlDomainState,
     dirty_blocks: &[u64],
     out: &mut StackFirstBuf<*mut u64, S>,
 ) {
@@ -468,100 +478,129 @@ fn take_dirty_shr_if_needed() -> Vec<u64> {
 /// * `tctx` - Promoting domain's [`ThreadDomainContext`].
 /// * `caller_sp` - Approximate native stack pointer of the mutator triggering minor GC.
 ///
+/// Runs minor GC on `tctx` using exact `.llvm_stackmaps` or `ExactShadowStackActive` root buffers.
+///
+/// # Arguments
+/// * `tctx` - Calling domain's [`ThreadDomainContext`].
+/// * `caller_sp` - Active native stack pointer at the safepoint.
+/// * `has_stackmaps` - Whether at least one `.llvm_stackmaps` section is registered.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on minor promotion failure.
+fn promote_domain_minor_exact_or_stackmap(
+    tctx: &mut ThreadDomainContext,
+    caller_sp: usize,
+    has_stackmaps: bool,
+) -> OlangResult<()> {
+    let dirty = take_dirty_shr_if_needed();
+    with_gc_roots_and_frametables(|global_roots, frametables| {
+        let mut ranges = StackFirstBuf::<(usize, usize), 4>::new((0, 0));
+        let mut extra_slots = StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
+        let mut saved_chains = StackFirstBuf::<*mut CamlRootsBlock, 4>::new(core::ptr::null_mut());
+        tctx.hw_fibers.collect_active_and_parent_gc_scan_into(
+            caller_sp,
+            &mut ranges,
+            &mut extra_slots,
+            &mut saved_chains,
+        );
+        tctx.hw_fibers.collect_all_continuations_minor_scan_into(
+            &mut ranges,
+            &mut extra_slots,
+            &mut saved_chains,
+        );
+        extra_slots.push(&raw mut *tctx.dls_state);
+        let mut hook_slots = Vec::new();
+        collect_scan_roots_hook_slots(
+            CAML_SCANNING_ONLY_YOUNG_VALUES,
+            &raw mut *tctx.state,
+            &mut hook_slots,
+        );
+        extra_slots.extend_slice(&hook_slots);
+        for &chain in saved_chains.as_slice() {
+            // SAFETY: `chain` was saved from a valid fiber's `CamlDomainState::local_roots`.
+            unsafe {
+                collect_caml_roots_chain_slots_with(chain, |slot| extra_slots.push(slot));
+            };
+        }
+        if !dirty.is_empty() {
+            collect_dirty_direct_shr_young_slots(&tctx.state, &dirty, &mut extra_slots);
+        }
+        let mut bundle = MinorRootBundle {
+            frametables,
+            fiber_stacks: &[],
+            globals: global_roots,
+            remembered_set: &mut tctx.remembered,
+            extra_root_slots: extra_slots.as_slice(),
+        };
+        let mut sink = ConcurrentSlabPromotionSink;
+        #[cfg(target_family = "wasm")]
+        {
+            let _ = (has_stackmaps, &mut ranges);
+            // SAFETY: WebAssembly always uses `WasmLinearShadowStack` (`local_roots` chains).
+            unsafe {
+                collect_minor_with_sink(
+                    &mut tctx.state,
+                    &mut sink,
+                    &mut bundle,
+                    &mut tctx.minor_stats,
+                )
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        if has_stackmaps {
+            // SAFETY: `ranges` spans the active pinned thread/fiber stack on this domain.
+            unsafe {
+                maybe_narrow_active_range(frametables, ranges.as_mut_slice());
+            }
+            // SAFETY: All root slots in `bundle` and stack intervals in `ranges` are valid.
+            unsafe {
+                collect_minor_with_stackmaps_and_sink(
+                    &mut tctx.state,
+                    &mut sink,
+                    &mut bundle,
+                    ranges.as_slice(),
+                    StackMapArch::current_host(),
+                    &mut tctx.minor_stats,
+                )
+            }
+        } else {
+            // SAFETY: Under `ExactShadowStackActive`, all live mutator roots are registered.
+            unsafe {
+                collect_minor_with_sink(
+                    &mut tctx.state,
+                    &mut sink,
+                    &mut bundle,
+                    &mut tctx.minor_stats,
+                )
+            }
+        }
+    })
+}
+
+/// Promotes the calling domain's minor heap automatically using `StackMap`, exact shadow stack, or conservative scan.
+///
+/// # Arguments
+/// * `tctx` - Calling domain's [`ThreadDomainContext`].
+/// * `caller_sp` - Active native stack pointer at the safepoint.
+///
 /// # Errors
 /// Returns [`olang_error::OlangError`] if minor-to-major promotion fails.
 pub(super) fn promote_domain_minor_auto(
     tctx: &mut ThreadDomainContext,
     caller_sp: usize,
 ) -> OlangResult<()> {
+    tctx.last_safepoint_sp.store(caller_sp, Ordering::Release);
     if tctx.state.young_ptr == tctx.state.young_end {
         tctx.remembered.clear();
         tctx.minor_stats.minor_collections = tctx.minor_stats.minor_collections.saturating_add(1);
         return Ok(());
     }
+    let dom_id = tctx.state.domain_id_typed().0;
     let (has_stackmaps, exact_shadow) = with_gc_roots_and_frametables(|_, ft| {
         (ft.has_llvm_stackmaps(), ft.is_exact_shadow_stack_mode())
     });
-    if has_stackmaps || exact_shadow {
-        let dirty = take_dirty_shr_if_needed();
-        with_gc_roots_and_frametables(|global_roots, frametables| {
-            let mut ranges = StackFirstBuf::<(usize, usize), 4>::new((0, 0));
-            let mut extra_slots = StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
-            let mut saved_chains =
-                StackFirstBuf::<*mut CamlRootsBlock, 4>::new(core::ptr::null_mut());
-            tctx.hw_fibers.collect_active_and_parent_gc_scan_into(
-                caller_sp,
-                &mut ranges,
-                &mut extra_slots,
-                &mut saved_chains,
-            );
-            tctx.hw_fibers.collect_all_continuations_minor_scan_into(
-                &mut ranges,
-                &mut extra_slots,
-                &mut saved_chains,
-            );
-            extra_slots.push(&raw mut *tctx.dls_state);
-            for &chain in saved_chains.as_slice() {
-                // SAFETY: `chain` was saved from a valid fiber's `CamlDomainState::local_roots`.
-                unsafe {
-                    collect_caml_roots_chain_slots_with(chain, |slot| extra_slots.push(slot));
-                };
-            }
-            if !dirty.is_empty() {
-                collect_dirty_direct_shr_young_slots(&tctx.state, &dirty, &mut extra_slots);
-            }
-            let mut bundle = MinorRootBundle {
-                frametables,
-                fiber_stacks: &[],
-                globals: global_roots,
-                remembered_set: &mut tctx.remembered,
-                extra_root_slots: extra_slots.as_slice(),
-            };
-            let mut sink = ConcurrentSlabPromotionSink;
-            #[cfg(target_family = "wasm")]
-            {
-                let _ = (has_stackmaps, &mut ranges);
-                // SAFETY: WebAssembly always uses `WasmLinearShadowStack` (`local_roots` chains).
-                unsafe {
-                    collect_minor_with_sink(
-                        &mut tctx.state,
-                        &mut sink,
-                        &mut bundle,
-                        &mut tctx.minor_stats,
-                    )
-                }
-            }
-            #[cfg(not(target_family = "wasm"))]
-            if has_stackmaps {
-                // SAFETY: `ranges` spans the active pinned thread/fiber stack on this domain.
-                unsafe {
-                    maybe_narrow_active_range(frametables, ranges.as_mut_slice());
-                }
-                // SAFETY: All root slots in `bundle` and stack intervals in `ranges` are valid.
-                unsafe {
-                    collect_minor_with_stackmaps_and_sink(
-                        &mut tctx.state,
-                        &mut sink,
-                        &mut bundle,
-                        ranges.as_slice(),
-                        StackMapArch::current_host(),
-                        &mut tctx.minor_stats,
-                    )
-                }
-            } else {
-                // SAFETY: Under `ExactShadowStackActive`, all live mutator roots are registered in
-                // `local_roots`, suspended fiber `saved_chains`/handler slots, `dls_state`, `globals`,
-                // `remembered_set`, and `dirty` direct-`alloc_shr` blocks.
-                unsafe {
-                    collect_minor_with_sink(
-                        &mut tctx.state,
-                        &mut sink,
-                        &mut bundle,
-                        &mut tctx.minor_stats,
-                    )
-                }
-            }
-        })
+    let res = if has_stackmaps || exact_shadow {
+        promote_domain_minor_exact_or_stackmap(tctx, caller_sp, has_stackmaps)
     } else {
         #[cfg(target_family = "wasm")]
         {
@@ -572,7 +611,13 @@ pub(super) fn promote_domain_minor_auto(
         with_gc_roots_frametables_and_inner(|roots, frametables, inner| {
             promote_domain_minor_with_sp(tctx, roots, frametables, inner, caller_sp)
         })
+    };
+    res?;
+    let actions = super::memprof::collect_post_minor_memprof_actions(dom_id);
+    if !actions.is_empty() {
+        super::memprof::run_post_minor_memprof_actions(actions);
     }
+    Ok(())
 }
 
 /// Promotes all live young blocks on `tctx` (scanning `%gc_frame` native stack slots, suspended
@@ -605,6 +650,11 @@ pub(super) fn promote_domain_minor_with_sp(
     saved_chains.extend(cont_chains);
 
     extra_slots.push(&raw mut *tctx.dls_state);
+    collect_scan_roots_hook_slots(
+        CAML_SCANNING_ONLY_YOUNG_VALUES,
+        &raw mut *tctx.state,
+        &mut extra_slots,
+    );
     for chain in saved_chains {
         // SAFETY: `chain` was saved from a valid fiber's `CamlDomainState::local_roots`.
         unsafe { collect_caml_roots_chain_slots(chain, &mut extra_slots) };
@@ -645,11 +695,58 @@ pub(super) fn promote_domain_minor_with_sp(
 ///
 /// # Returns
 /// Set of transitively reachable continuation IDs.
+#[cfg(target_family = "wasm")]
 fn expand_reachable_continuations_fixed_point(
     tctx: &mut ThreadDomainContext,
     major_heap: &MajorHeap<HostMemoryPort>,
     frametables: &FrametableRegistry,
     seed_slots: &mut Vec<*mut u64>,
+) -> BTreeSet<i64> {
+    expand_reachable_continuations_with(major_heap, frametables, seed_slots, |cid| {
+        tctx.hw_fibers.continuation_gc_scan_data(cid)
+    })
+}
+
+/// Discovers all `Cont_tag` continuation IDs transitively reachable from `seed_slots` in
+/// `major_heap` on native targets.
+///
+/// # Arguments
+/// * `tctx` - Active [`ThreadDomainContext`].
+/// * `major_heap` - Shared [`MajorHeap`].
+/// * `frametables` - [`FrametableRegistry`] indexing `.llvm_stackmaps` return PCs.
+/// * `seed_slots` - Root slot worklist extended with reachable continuation roots.
+///
+/// # Returns
+/// Set of transitively reachable continuation IDs.
+#[cfg(not(target_family = "wasm"))]
+fn expand_reachable_continuations_fixed_point(
+    tctx: &ThreadDomainContext,
+    major_heap: &MajorHeap<HostMemoryPort>,
+    frametables: &FrametableRegistry,
+    seed_slots: &mut Vec<*mut u64>,
+) -> BTreeSet<i64> {
+    expand_reachable_continuations_with(major_heap, frametables, seed_slots, |cid| {
+        tctx.hw_fibers.continuation_gc_scan_data(cid)
+    })
+}
+
+/// Fixed-point graph expander collecting reachable `Cont_tag` continuations using `lookup_cont`.
+///
+/// # Arguments
+/// * `major_heap` - Shared [`MajorHeap`].
+/// * `frametables` - [`FrametableRegistry`] indexing `.llvm_stackmaps` return PCs.
+/// * `seed_slots` - Root slot worklist extended with reachable continuation roots.
+/// * `lookup_cont` - Closure resolving a continuation ID into its [`super::fiber_engine::ContinuationGcScan`].
+///
+/// # Returns
+/// Set of transitively reachable continuation IDs.
+fn expand_reachable_continuations_with<
+    F: FnMut(i64) -> Option<(Option<(usize, usize)>, Vec<*mut u64>, *mut CamlRootsBlock)>,
+>(
+    major_heap: &MajorHeap<HostMemoryPort>,
+    frametables: &FrametableRegistry,
+    seed_slots: &mut Vec<*mut u64>,
+    mut lookup_cont: F,
 ) -> BTreeSet<i64> {
     let mut visited_blocks = BTreeSet::new();
     let mut reached_conts = BTreeSet::new();
@@ -678,9 +775,7 @@ fn expand_reachable_continuations_fixed_point(
             let cid = RuntimeValue::from_raw(unsafe { base.read() })
                 .to_int63()
                 .map_or(-1, OcamlInt63::raw);
-            if let Some((range_opt, h_slots, l_chain)) =
-                tctx.hw_fibers.continuation_gc_scan_data(cid)
-            {
+            if let Some((range_opt, h_slots, l_chain)) = lookup_cont(cid) {
                 let _ = reached_conts.insert(cid);
                 seed_slots.extend(h_slots);
                 if !l_chain.is_null() {
@@ -748,96 +843,261 @@ fn enqueue_block_children(
     }
 }
 
-/// Runs a complete major GC cycle (`Gc.full_major` / `Gc.major` / `Gc.compact`), sweeping dead
-/// blocks, clearing dead `Weak`/`Ephemeron` entries, releasing unreachable fibers, and invoking
-/// queued `Gc.finalise` and `Gc.finalise_last` callbacks.
+/// Scans unpromoted young nursery blocks `[young_ptr, young_end)` on a paused peer domain,
+/// pushing any payload `*mut u64` slots that reference `MajorHeap` blocks into `root_slots`.
+///
+/// # Arguments
+/// * `state` - Paused peer domain's [`CamlDomainState`].
+/// * `major_heap` - Shared [`MajorHeap`] membership oracle.
+/// * `root_slots` - Destination root-slot buffer.
+fn collect_peer_young_to_major_slots(
+    state: &CamlDomainState,
+    major_heap: &MajorHeap<HostMemoryPort>,
+    root_slots: &mut Vec<*mut u64>,
+) {
+    let mut cur = state.young_ptr.addr();
+    let end = state.young_end.addr();
+    while cur.saturating_add(8) <= end {
+        let hdr_ptr = core::ptr::with_exposed_provenance_mut::<u64>(cur);
+        // SAFETY: `cur` walks aligned block headers inside `[young_ptr, young_end)` of a paused domain.
+        let hdr = DecodedHeader::from_raw(unsafe { hdr_ptr.read() });
+        let wo = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        let step_bytes = wo.saturating_add(1).saturating_mul(8);
+        if hdr.is_scannable() {
+            // SAFETY: `[hdr_ptr + 1 .. hdr_ptr + 1 + wo)` lies inside `[young_ptr, young_end)`.
+            let base = unsafe { hdr_ptr.add(1) };
+            let mut idx = usize::from(hdr.tag == BlockTag::Closure);
+            while idx < wo {
+                // SAFETY: `idx < wo` inside validated young block.
+                let fptr = unsafe { base.add(idx) };
+                // SAFETY: Reading aligned 64-bit payload slot.
+                let word = unsafe { fptr.read() };
+                if hdr.tag == BlockTag::Closure
+                    && DecodedHeader::from_raw(word).tag == BlockTag::Infix
+                {
+                    idx = idx.saturating_add(2);
+                    continue;
+                }
+                if major_heap.has_block_raw(word) {
+                    root_slots.push(fptr);
+                }
+                idx = idx.saturating_add(1);
+            }
+        }
+        cur = cur.saturating_add(step_bytes);
+    }
+}
+
+/// Collects root slots across all live attached domains under an active STW barrier.
+///
+/// # Arguments
+/// * `domains` - Mutable slice of all attached [`ThreadDomainContext`] boxes.
+/// * `leader_dom` - [`DomainId`] of the domain driving the Major GC cycle or slice.
+/// * `caller_sp` - Native stack pointer of `leader_dom`.
+/// * `global_roots` - Shared [`GlobalRootSet`].
+/// * `frametables` - Shared [`FrametableRegistry`].
+/// * `inner` - Locked [`GlobalFfiInner`].
+///
+/// # Returns
+/// Pair `(root_slots, live_continuation_ids)`.
+fn collect_all_domains_major_roots(
+    domains: &mut [Box<ThreadDomainContext>],
+    leader_dom: DomainId,
+    caller_sp: usize,
+    global_roots: &GlobalRootSet,
+    frametables: &FrametableRegistry,
+    inner: &mut GlobalFfiInner,
+) -> (Vec<*mut u64>, BTreeSet<i64>) {
+    let mut root_slots = Vec::new();
+    global_roots.collect_slots(&mut root_slots);
+    for dom_ctx in domains.iter_mut() {
+        inner
+            .major_heap
+            .release_domain_slabs(&mut dom_ctx.state.major_slab_cache);
+        let dom_id = dom_ctx.state.domain_id_typed();
+        let sp = if dom_id == leader_dom {
+            caller_sp
+        } else {
+            dom_ctx.last_safepoint_sp.load(Ordering::Acquire)
+        };
+        let (mut ranges, slots, mut chains) = dom_ctx.hw_fibers.active_and_parent_gc_scan_data(sp);
+        root_slots.extend(slots);
+        root_slots.push(&raw mut *dom_ctx.dls_state);
+        root_slots.push(&raw mut dom_ctx.state.dls_root);
+        collect_scan_roots_hook_slots(0, &raw mut *dom_ctx.state, &mut root_slots);
+        chains.push(dom_ctx.state.local_roots.as_mut_ptr());
+        for chain in chains {
+            // SAFETY: Valid `CAMLparam` / `%gc_frame` root chains on stopped domain stacks.
+            unsafe { collect_caml_roots_chain_slots(chain, &mut root_slots) };
+        }
+        #[cfg(target_family = "wasm")]
+        let _ = &mut ranges;
+        #[cfg(not(target_family = "wasm"))]
+        if frametables.has_llvm_stackmaps() {
+            let mut unused_derived = Vec::new();
+            // SAFETY: `ranges` belong to stopped/leader domain stacks during STW.
+            unsafe {
+                maybe_narrow_active_range(frametables, &mut ranges);
+                frametables.walk_native_stack_ranges(
+                    &ranges,
+                    StackMapArch::current_host(),
+                    &mut root_slots,
+                    &mut unused_derived,
+                );
+            }
+        } else if !frametables.is_exact_shadow_stack_mode() {
+            let stack_slots =
+                scan_native_stack_ranges(&ranges, |w| inner.major_heap.has_block_raw(w));
+            root_slots.extend(stack_slots);
+        }
+        if dom_id != leader_dom {
+            collect_peer_young_to_major_slots(&dom_ctx.state, &inner.major_heap, &mut root_slots);
+        }
+    }
+    let live_conts = domains.first_mut().map_or_default(|first_dom| {
+        expand_reachable_continuations_fixed_point(
+            first_dom,
+            &inner.major_heap,
+            frametables,
+            &mut root_slots,
+        )
+    });
+    (root_slots, live_conts)
+}
+
+/// Drains and executes queued `RunnableFinalizer`s under [`FINALISER_RUNNING_GUARD`], unregistering
+/// and freeing each completed finaliser's `Box<u64>` root slot and isolating per-callback exceptions.
+pub(super) fn drain_and_run_finalisers() {
+    if FINALISER_RUNNING_GUARD
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let ds = ensure_thread_domain_ptr();
+    loop {
+        let next_opt = with_global_inner(|inner| {
+            let fin = inner.major_heap.pop_runnable_finalizer()?;
+            let tok = match fin {
+                RunnableFinalizer::FirstPass { callback, .. }
+                | RunnableFinalizer::LastPass { callback } => callback.0,
+            };
+            let slot_box = inner.finaliser_roots.remove(&tok);
+            Some((fin, slot_box))
+        });
+        let Some((fin, slot_opt)) = next_opt else {
+            break;
+        };
+        let _ = slot_opt.map(|mut boxed| {
+            let cb_raw = *boxed;
+            let ptr = &raw mut *boxed;
+            with_global_roots_write(|roots| {
+                roots.remove_global(ptr);
+            });
+            drop(boxed);
+            let arg_raw = match fin {
+                RunnableFinalizer::FirstPass { target, .. } => target.raw(),
+                RunnableFinalizer::LastPass { .. } => RuntimeValue::UNIT.raw(),
+            };
+            catch_caml_exception(|| {
+                // SAFETY: `cb_raw` and `arg_raw` are valid live `MajorHeap` values; exceptions are isolated per finaliser.
+                let r = unsafe { olang_rt_apply1(ds, cb_raw.cast_signed(), arg_raw.cast_signed()) };
+                RuntimeValue::from_raw(r.cast_unsigned())
+            })
+        });
+    }
+    FINALISER_RUNNING_GUARD.store(false, Ordering::Release);
+}
+
+/// Coordinates a multi-domain Major GC cycle (`slice_budget == None`) or incremental slice
+/// (`slice_budget == Some(budget)`), excluding `BlockingSection` threads from stalling STW.
+///
+/// # Arguments
+/// * `caller_sp` - Approximate caller stack pointer for root scanning.
+/// * `slice_budget` - `None` for full major collection, or `Some(budget)` for `Gc.major_slice`.
+///
+/// # Returns
+/// Work budget processed (for `caml_gc_major_slice`).
+fn run_major_gc_coordinated(caller_sp: usize, slice_budget: Option<usize>) -> usize {
+    let (leader_dom, default_inc) = with_thread_domain(|tctx| {
+        or_raise_invalid_arg(promote_domain_minor_auto(tctx, caller_sp));
+        (
+            tctx.state.domain_id_typed(),
+            tctx.runparam.major_slice.value().max(64),
+        )
+    });
+    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |_live| {
+        with_all_thread_domains(|domains| {
+            with_gc_roots_frametables_and_inner_no_poll(|global_roots, frametables, inner| {
+                inner.invalidate_inline_method_caches();
+                let (root_slots, live_conts) = collect_all_domains_major_roots(
+                    domains,
+                    leader_dom,
+                    caller_sp,
+                    global_roots,
+                    frametables,
+                    inner,
+                );
+                if let Some(req_budget) = slice_budget {
+                    let budget = if req_budget == 0 {
+                        default_inc
+                    } else {
+                        req_budget
+                    };
+                    // SAFETY: `root_slots` contains validated `*mut u64` slots across all live domains.
+                    let work_done = or_raise_invalid_arg(unsafe {
+                        inner.major_heap.major_slice(
+                            MajorSliceMode::Standard {
+                                work_budget: budget,
+                            },
+                            &root_slots,
+                        )
+                    });
+                    let finished_cycle = inner.major_heap.phase() == MajorGcPhase::Idle;
+                    if finished_cycle {
+                        let _ = domains.first_mut().map(|first_dom| {
+                            first_dom
+                                .hw_fibers
+                                .sweep_unreachable_continuations(&live_conts);
+                        });
+                    }
+                    (work_done, finished_cycle)
+                } else {
+                    // SAFETY: `root_slots` contains validated `*mut u64` slots across all live domains.
+                    or_raise_invalid_arg(unsafe {
+                        inner.major_heap.collect_full_major(&root_slots)
+                    });
+                    let _ = domains.first_mut().map(|first_dom| {
+                        first_dom
+                            .hw_fibers
+                            .sweep_unreachable_continuations(&live_conts);
+                    });
+                    for dom_ctx in domains.iter_mut() {
+                        if dom_ctx.state.domain_id_typed() == leader_dom {
+                            dom_ctx.remembered.clear();
+                        }
+                    }
+                    (0_usize, true)
+                }
+            })
+        })
+    });
+    let (used_budget, finished_cycle) = or_raise_invalid_arg(stw_res);
+    if finished_cycle {
+        super::memprof::run_post_major_memprof_deallocs(|raw| {
+            with_global_inner(|inner| inner.major_heap.has_block_raw(raw))
+        });
+    }
+    drain_and_run_finalisers();
+    used_budget
+}
+
+/// Runs a complete multi-domain major GC cycle (`Gc.full_major` / `Gc.major` / `Gc.compact`).
 ///
 /// # Arguments
 /// * `caller_sp` - Approximate caller stack pointer for root scanning.
 pub(super) fn run_full_major_gc_cycle(caller_sp: usize) {
-    let runnable = with_thread_domain(|tctx| {
-        or_raise_invalid_arg(promote_domain_minor_auto(tctx, caller_sp));
-        if active_thread_domain_count() > 1 {
-            return Vec::new();
-        }
-        with_gc_roots_frametables_and_inner(|global_roots, frametables, inner| {
-            inner.invalidate_inline_method_caches();
-            inner
-                .major_heap
-                .release_domain_slabs(&mut tctx.state.major_slab_cache);
-            let (mut ranges, mut root_slots, mut saved_chains) =
-                tctx.hw_fibers.active_and_parent_gc_scan_data(caller_sp);
-            root_slots.push(&raw mut *tctx.dls_state);
-            global_roots.collect_slots(&mut root_slots);
-            saved_chains.push(tctx.state.local_roots.as_mut_ptr());
-            for chain in saved_chains {
-                // SAFETY: Valid `CAMLparam` / `%gc_frame` root chains on active/parent stacks.
-                unsafe { collect_caml_roots_chain_slots(chain, &mut root_slots) };
-            }
-            #[cfg(target_family = "wasm")]
-            let _ = &mut ranges;
-            #[cfg(not(target_family = "wasm"))]
-            if frametables.has_llvm_stackmaps() {
-                let mut unused_derived = Vec::new();
-                // SAFETY: `ranges` are the active and parent-handler stacks on this domain.
-                unsafe {
-                    maybe_narrow_active_range(frametables, &mut ranges);
-                    frametables.walk_native_stack_ranges(
-                        &ranges,
-                        StackMapArch::current_host(),
-                        &mut root_slots,
-                        &mut unused_derived,
-                    );
-                }
-            } else if !frametables.is_exact_shadow_stack_mode() {
-                let stack_slots =
-                    scan_native_stack_ranges(&ranges, |w| inner.major_heap.has_block_raw(w));
-                root_slots.extend(stack_slots);
-            }
-
-            let live_conts = expand_reachable_continuations_fixed_point(
-                tctx,
-                &inner.major_heap,
-                frametables,
-                &mut root_slots,
-            );
-
-            // SAFETY: `root_slots` contains only validated `*mut u64` slots.
-            or_raise_invalid_arg(unsafe { inner.major_heap.collect_full_major(&root_slots) });
-            tctx.hw_fibers.sweep_unreachable_continuations(&live_conts);
-            tctx.remembered.clear();
-
-            let mut ready = Vec::new();
-            while let Some(fin) = inner.major_heap.pop_runnable_finalizer() {
-                ready.push(fin);
-            }
-            ready
-        })
-    });
-
-    if !runnable.is_empty() {
-        let ds = ensure_thread_domain_ptr();
-        for fin in runnable {
-            match fin {
-                RunnableFinalizer::FirstPass { callback, target } => {
-                    // SAFETY: Invoking `Gc.finalise` callback with resurrected `target`.
-                    let _ = unsafe {
-                        olang_rt_apply1(ds, callback.0.cast_signed(), target.raw().cast_signed())
-                    };
-                }
-                RunnableFinalizer::LastPass { callback } => {
-                    // SAFETY: Invoking `Gc.finalise_last` callback with `()`.
-                    let _ = unsafe {
-                        olang_rt_apply1(
-                            ds,
-                            callback.0.cast_signed(),
-                            RuntimeValue::UNIT.raw().cast_signed(),
-                        )
-                    };
-                }
-            }
-        }
-    }
+    let _ = run_major_gc_coordinated(caller_sp, None);
 }
 
 /// Promotes `vals` to `MajorHeap` if any value currently resides in the calling thread's young
@@ -1185,18 +1445,153 @@ fn dispatch_obj_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<i64
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_obj_reachable_words" => {
-            let rv = param_rv(params, 0);
-            let count = if rv.is_immediate() {
-                0_i64
-            } else {
-                // SAFETY: Reading header of root block.
-                let hdr = or_raise_invalid_arg(unsafe { rv.read_header() });
-                i64::try_from(hdr.wosize_words.saturating_add(1)).unwrap_or(1)
-            };
-            Some(RuntimeValue::from_i64_wrapping(count).raw().cast_signed())
+            Some(compute_obj_reachable_words(param_rv(params, 0), caller_sp))
         }
+        "caml_obj_truncate" => Some(obj_truncate_impl(params)),
+        "caml_obj_add_offset" => Some(obj_add_offset_impl(params)),
         _ => None,
     }
+}
+
+/// Traverses the reachable heap subgraph from `raw_root` (`Obj.reachable_words`), handling sharing,
+/// cycles, zero-sized atoms (`0` words), `Closure_tag`, and `Infix_tag` interior pointers.
+///
+/// # Arguments
+/// * `raw_root` - Starting [`RuntimeValue`].
+/// * `caller_sp` - Approximate caller stack pointer for nursery promotion.
+///
+/// # Returns
+/// Tagged OCaml integer word count (`sum(wosize + 1)` across distinct reachable heap blocks).
+fn compute_obj_reachable_words(raw_root: RuntimeValue, caller_sp: usize) -> i64 {
+    if raw_root.is_immediate() {
+        return RuntimeValue::from_i64_wrapping(0).raw().cast_signed();
+    }
+    let [root] = ensure_promoted_to_major([raw_root], caller_sp);
+    let total = with_global_inner(|inner| -> u64 {
+        let mut visited = BTreeSet::new();
+        let mut worklist = vec![root];
+        let mut words_sum = 0_u64;
+        while let Some(cur) = worklist.pop() {
+            // SAFETY: `cur` is a promoted or heap-reachable non-immediate `RuntimeValue`.
+            let Some(hdr) = (unsafe { cur.read_header() })
+                .ok()
+                .filter(|h| h.wosize_words > 0)
+            else {
+                continue;
+            };
+            let resolved_opt = if hdr.tag == BlockTag::Infix {
+                // SAFETY: `cur` carries `Infix_tag` inside an enclosing `Closure_tag` block.
+                unsafe { cur.resolve_enclosing_closure() }
+                    .ok()
+                    .and_then(|enc| unsafe { enc.read_header() }.ok().map(|ehdr| (enc, ehdr)))
+            } else {
+                Some((cur, hdr))
+            };
+            let Some((blk, blk_hdr)) = resolved_opt else {
+                continue;
+            };
+            if !inner.major_heap.contains_block(blk) || !visited.insert(blk.raw()) {
+                continue;
+            }
+            words_sum = words_sum.saturating_add(blk_hdr.wosize_words.saturating_add(1));
+            if !blk_hdr.is_scannable() {
+                continue;
+            }
+            let _ = blk.as_block_ptr().ok().map(|base| {
+                let len = usize::try_from(blk_hdr.wosize_words).unwrap_or(0);
+                let mut idx = usize::from(blk_hdr.tag == BlockTag::Closure);
+                while idx < len {
+                    // SAFETY: `idx < blk_hdr.wosize_words` on live `MajorHeap` block `blk`.
+                    let child_raw = unsafe { base.add(idx).read() };
+                    if blk_hdr.tag == BlockTag::Closure
+                        && DecodedHeader::from_raw(child_raw).tag == BlockTag::Infix
+                    {
+                        idx = idx.saturating_add(2);
+                        continue;
+                    }
+                    let child_rv = RuntimeValue::from_raw(child_raw);
+                    if child_rv.is_block() {
+                        worklist.push(child_rv);
+                    }
+                    idx = idx.saturating_add(1);
+                }
+            });
+        }
+        words_sum
+    });
+    let count_i64 = i64::try_from(total).unwrap_or(i64::MAX >> 1);
+    RuntimeValue::from_i64_wrapping(count_i64)
+        .raw()
+        .cast_signed()
+}
+
+/// Shrinks a heap block's `wosize` in-place (`Obj.truncate : t -> int -> unit`).
+///
+/// # Arguments
+/// * `params` - `[block_val, new_wosize_int]`.
+///
+/// # Returns
+/// `Val_unit` bits.
+fn obj_truncate_impl(params: &[i64]) -> i64 {
+    let blk = param_rv(params, 0);
+    let new_sz = param_int(params, 1);
+    if blk.is_immediate() || new_sz <= 0 {
+        raise_named_with_rust_str("Invalid_argument", "Obj.truncate");
+    }
+    // SAFETY: `blk` was verified non-immediate.
+    let hdr = or_raise_invalid_arg(unsafe { blk.read_header() });
+    let new_u64 = u64::try_from(new_sz).unwrap_or(0);
+    if new_u64 > hdr.wosize_words
+        || hdr.tag == BlockTag::Infix
+        || hdr.tag == BlockTag::Forward
+        || hdr.tag.to_byte() >= 251
+    {
+        raise_named_with_rust_str("Invalid_argument", "Obj.truncate");
+    }
+    if new_u64 < hdr.wosize_words {
+        let new_wo = or_raise_invalid_arg(Wosize::new(new_u64));
+        let new_hdr = GcHeaderWord::encode(new_wo, hdr.color, hdr.tag);
+        // SAFETY: Rewriting `blk`'s header with `0 < new_wosize < old_wosize` preserves block alignment and color.
+        or_raise_invalid_arg(unsafe { blk.write_raw_header(new_hdr.raw()) });
+    }
+    RuntimeValue::UNIT.raw().cast_signed()
+}
+
+/// Advances a block pointer by a word-aligned byte offset (`Obj.add_offset : t -> int32 -> t`).
+///
+/// # Arguments
+/// * `params` - `[block_val, byte_offset_int32_or_int]`.
+///
+/// # Returns
+/// Interior [`RuntimeValue`] pointer (`Infix_tag` or `ofs == 0`).
+fn obj_add_offset_impl(params: &[i64]) -> i64 {
+    let blk = param_rv(params, 0);
+    let ofs_arg = param_rv(params, 1);
+    let byte_ofs = if ofs_arg.is_immediate() {
+        or_raise_invalid_arg(ofs_arg.to_int63()).raw()
+    } else {
+        let cptr = or_raise_invalid_arg(ofs_arg.as_block_ptr());
+        // SAFETY: `ofs_arg` is a 2-word boxed `Int32` (`"_i"`) custom block per `stdlib/obj.ml`.
+        i64::from(unsafe { cptr.add(1).cast::<i32>().read_unaligned() })
+    };
+    if byte_ofs == 0 {
+        return blk.raw().cast_signed();
+    }
+    if blk.is_immediate() || byte_ofs < 0 || (byte_ofs & 7) != 0 {
+        raise_named_with_rust_str("Invalid_argument", "Obj.add_offset");
+    }
+    // SAFETY: `blk` was verified non-immediate.
+    let hdr = or_raise_invalid_arg(unsafe { blk.read_header() });
+    let word_ofs = u64::try_from(byte_ofs / 8).unwrap_or(u64::MAX);
+    if word_ofs >= hdr.wosize_words {
+        raise_named_with_rust_str("Invalid_argument", "Obj.add_offset");
+    }
+    let base = or_raise_invalid_arg(blk.as_block_ptr());
+    let ofs_usize = usize::try_from(word_ofs).unwrap_or(0);
+    // SAFETY: `word_ofs < hdr.wosize_words` within live heap block `blk`.
+    let interior =
+        or_raise_invalid_arg(RuntimeValue::from_block_ptr(unsafe { base.add(ofs_usize) }));
+    interior.raw().cast_signed()
 }
 
 /// Implements `caml_obj_dup` and `caml_obj_with_tag`.
@@ -1251,10 +1646,7 @@ fn obj_dup_or_retag(prim: &str, params: &[i64], caller_sp: usize) -> i64 {
 /// # Safety
 /// Caller must pass a valid child-domain `ds` and pinned `entry_raw` closure word.
 #[inline(never)]
-unsafe fn run_child_domain_quantum(
-    ds: *mut super::CamlDomainState,
-    entry_raw: u64,
-) -> ArchCatchOutcome {
+unsafe fn run_child_domain_quantum(ds: *mut CamlDomainState, entry_raw: u64) -> ArchCatchOutcome {
     catch_caml_exception(|| {
         // SAFETY: Executing child domain entry thunk `entry ()` under exception trap.
         let r = unsafe {
@@ -1282,7 +1674,7 @@ unsafe fn run_child_domain_quantum(
 #[cfg(target_family = "wasm")]
 #[inline(never)]
 unsafe fn drive_wasm_child_domain_with_asyncify(
-    ds: *mut super::CamlDomainState,
+    ds: *mut CamlDomainState,
     entry_raw: u64,
 ) -> ArchCatchOutcome {
     use crate::arch::wasm_fiber::WasmDirectTrampolineStep;
@@ -1442,12 +1834,10 @@ fn dispatch_domain_prim(prim: &str, params: &[i64], caller_sp: usize) -> Option<
                 raise_named_with_rust_str("Sys_error", SINGLE_THREADED_WASM_SPAWN_ERR);
             }
             let raw_entry = param_rv(params, 0);
-            let entry_fn = if with_thread_domain(|tctx| is_young_block(&tctx.state, raw_entry)) {
-                let [promoted] = ensure_promoted_to_major([raw_entry], caller_sp);
-                promoted
-            } else {
-                raw_entry
-            };
+            let [entry_fn] = ensure_promoted_to_major([raw_entry], caller_sp);
+            with_thread_domain(|tctx| {
+                or_raise_invalid_arg(promote_domain_minor_auto(tctx, caller_sp));
+            });
             Some(spawn_child_domain(entry_fn))
         }
         "caml_domain_join" => {
@@ -1990,9 +2380,7 @@ fn dispatch_ephemeron_prim(prim: &str, params: &[i64], caller_sp: usize) -> Opti
             let eid = extract_ephem_id(param_rv(params, 0));
             let idx = usize::try_from(param_int(params, 1).max(0)).unwrap_or(0);
             let ok = with_global_inner(|inner| {
-                // SAFETY: Checking ephemeron key `idx`.
-                or_raise_invalid_arg(unsafe { inner.major_heap.ephemeron_get_key(eid, idx) })
-                    .is_some()
+                or_raise_invalid_arg(inner.major_heap.ephemeron_check_key(eid, idx))
             });
             Some(RuntimeValue::from_bool(ok).raw().cast_signed())
         }
@@ -2022,8 +2410,7 @@ fn dispatch_ephemeron_prim(prim: &str, params: &[i64], caller_sp: usize) -> Opti
         "caml_ephemeron_check_data" => {
             let eid = extract_ephem_id(param_rv(params, 0));
             let ok = with_global_inner(|inner| {
-                // SAFETY: Checking ephemeron data.
-                or_raise_invalid_arg(unsafe { inner.major_heap.ephemeron_get_data(eid) }).is_some()
+                or_raise_invalid_arg(inner.major_heap.ephemeron_check_data(eid))
             });
             Some(RuntimeValue::from_bool(ok).raw().cast_signed())
         }
@@ -2102,17 +2489,7 @@ fn dispatch_gc_cycle_and_finaliser_prim(
         }
         "caml_gc_major_slice" => {
             let budget = usize::try_from(param_int(params, 0).max(0)).unwrap_or(0);
-            with_global_inner(|inner| {
-                // SAFETY: `Idle` slice only advances an already-started cycle.
-                let _ = unsafe {
-                    inner.major_heap.major_slice(
-                        MajorSliceMode::Idle {
-                            work_budget: budget,
-                        },
-                        &[],
-                    )
-                };
-            });
+            let _ = run_major_gc_coordinated(caller_sp, Some(budget));
             Some(RuntimeValue::from_i64_wrapping(0).raw().cast_signed())
         }
         "caml_final_register" | "caml_final_register_called_without_value" => {
@@ -2122,43 +2499,89 @@ fn dispatch_gc_cycle_and_finaliser_prim(
                 raise_named_with_rust_str("Invalid_argument", "Gc.finalise");
             }
             let [cb, tgt] = ensure_promoted_to_major([raw_cb, raw_tgt], caller_sp);
+            let token = NEXT_FINALISER_TOKEN.fetch_add(1, Ordering::Relaxed);
             let mut cb_pin = Box::new(cb.raw());
             let cb_pin_ptr = &raw mut *cb_pin;
             with_global_roots_write(|roots| {
                 let _ = roots.register_global(cb_pin_ptr);
             });
-            with_global_inner(|inner| {
-                let cb_id = FinalizerCallbackId(cb.raw());
+            let reg_res = with_global_inner(|inner| {
+                let cb_id = FinalizerCallbackId(token);
                 let res = if prim == "caml_final_register" {
                     inner.major_heap.register_finalise(cb_id, tgt)
                 } else {
                     inner.major_heap.register_finalise_last(cb_id, tgt)
                 };
-                or_raise_invalid_arg(res);
+                if res.is_ok() {
+                    inner.finaliser_roots.insert(token, cb_pin);
+                    None
+                } else {
+                    Some((res, cb_pin))
+                }
             });
-            core::mem::forget(cb_pin);
+            if let Some((err_res, mut rejected_box)) = reg_res {
+                let ptr = &raw mut *rejected_box;
+                with_global_roots_write(|roots| {
+                    roots.remove_global(ptr);
+                });
+                drop(rejected_box);
+                or_raise_invalid_arg(err_res);
+            }
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_pin_immortal_const" => {
             let raw = param_rv(params, 0);
             let [promoted] = ensure_promoted_to_major([raw], caller_sp);
+            let token = NEXT_FINALISER_TOKEN.fetch_add(1, Ordering::Relaxed);
             let mut pin = Box::new(promoted.raw());
             let pin_ptr = &raw mut *pin;
             with_global_roots_write(|roots| {
                 let _ = roots.register_global(pin_ptr);
             });
-            core::mem::forget(pin);
+            with_global_inner(|inner| {
+                inner.finaliser_roots.insert(token, pin);
+            });
             Some(promoted.raw().cast_signed())
         }
-        "caml_final_release"
-        | "caml_eventlog_pause"
-        | "caml_eventlog_resume"
-        | "caml_gc_set"
-        | "caml_memprof_stop"
-        | "caml_memprof_discard" => Some(RuntimeValue::UNIT.raw().cast_signed()),
-        "caml_memprof_start" => Some(RuntimeValue::from_i64_wrapping(1).raw().cast_signed()),
+        "caml_final_release" => {
+            FINALISER_RUNNING_GUARD.store(false, Ordering::Release);
+            drain_and_run_finalisers();
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_eventlog_pause" => {
+            // SAFETY: Safe on any attached mutator domain.
+            let _ = unsafe { super::runtime_ops::caml_runtime_events_pause() };
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_eventlog_resume" => {
+            // SAFETY: Safe on any attached mutator domain.
+            let _ = unsafe { super::runtime_ops::caml_runtime_events_resume() };
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_gc_set" => Some(super::memprof::handle_caml_gc_set(params)),
+        "caml_memprof_start" => Some(super::memprof::handle_caml_memprof_start(params)),
+        "caml_memprof_stop" => Some(super::memprof::handle_caml_memprof_stop()),
+        "caml_memprof_discard" => Some(super::memprof::handle_caml_memprof_discard(params)),
         _ => None,
     }
+}
+
+/// Sums `(minor_words, promoted_words, minor_collections)` across all currently attached domains
+/// plus previously retired secondary domains.
+///
+/// # Returns
+/// Cumulative `(minor_words, promoted_words, minor_collections)` tuple.
+#[must_use]
+fn aggregate_process_minor_counters() -> (u64, u64, u64) {
+    let (mut min_w, mut prom_w, mut min_c) = super::memprof::retired_domain_minor_totals();
+    with_all_thread_domains(|domains| {
+        for dom in domains.iter() {
+            min_w = min_w.saturating_add(dom.minor_stats.effective_minor_words(&dom.state));
+            prom_w = prom_w.saturating_add(dom.minor_stats.promoted_words);
+            min_c = min_c.saturating_add(dom.minor_stats.minor_collections);
+        }
+    });
+    (min_w, prom_w, min_c)
 }
 
 /// Dispatches `Gc` statistics and control-record primitives.
@@ -2179,24 +2602,31 @@ fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
             Some(RuntimeValue::from_i64_wrapping(free).raw().cast_signed())
         }
         "caml_gc_minor_words" => {
-            let mw = with_thread_domain(|tctx| {
-                f64::from(u32::try_from(tctx.minor_stats.promoted_words).unwrap_or(u32::MAX))
-            });
+            let (min_w, _, _) = aggregate_process_minor_counters();
+            let mw = super::memprof::u64_to_f64(min_w);
             let b =
                 or_raise_invalid_arg(with_global_inner(|inner| inner.major_heap.alloc_double(mw)));
             Some(b.raw().cast_signed())
         }
         "caml_gc_counters" => {
-            let promoted_cnt = with_thread_domain(|tctx| {
-                f64::from(u32::try_from(tctx.minor_stats.promoted_words).unwrap_or(u32::MAX))
+            let (min_w, prom_w, _) = aggregate_process_minor_counters();
+            with_all_thread_domains(|domains| {
+                with_global_inner(|inner| {
+                    for dom in domains.iter_mut() {
+                        inner
+                            .major_heap
+                            .flush_domain_cache_stats(&mut dom.state.major_slab_cache);
+                    }
+                });
             });
             let tup = with_global_inner(|inner| -> OlangResult<RuntimeValue> {
-                let maj = f64::from(
-                    u32::try_from(inner.major_heap.stats().live_words).unwrap_or(u32::MAX),
-                );
-                let f0 = inner.major_heap.alloc_double(promoted_cnt)?;
-                let f1 = inner.major_heap.alloc_double(promoted_cnt)?;
-                let f2 = inner.major_heap.alloc_double(maj)?;
+                let min_f = super::memprof::u64_to_f64(min_w);
+                let prom_f = super::memprof::u64_to_f64(prom_w);
+                let maj_f =
+                    super::memprof::u64_to_f64(inner.major_heap.stats().major_allocated_words);
+                let f0 = inner.major_heap.alloc_double(min_f)?;
+                let f1 = inner.major_heap.alloc_double(prom_f)?;
+                let f2 = inner.major_heap.alloc_double(maj_f)?;
                 let (tag0, unit) = (BlockTag::Structured(0), RuntimeValue::UNIT.raw());
                 let blk = inner
                     .major_heap
@@ -2208,36 +2638,7 @@ fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
             Some(or_raise_invalid_arg(tup).raw().cast_signed())
         }
         "caml_gc_stat" | "caml_gc_quick_stat" => Some(build_gc_stat_record()),
-        "caml_gc_get" => {
-            let cfg = with_thread_domain(|tctx| tctx.runparam);
-            let ctrl = with_global_inner(|inner| -> OlangResult<RuntimeValue> {
-                let ti = |n: i64| RuntimeValue::from_i64_wrapping(n).raw();
-                let minor_words = i64::try_from(cfg.minor_heap.words()).unwrap_or(262_144);
-                let major_inc = i64::try_from(cfg.major_slice.value()).unwrap_or(15);
-                let space_ovh = i64::from(cfg.space_overhead.percent());
-                let words = [
-                    ti(minor_words),
-                    ti(major_inc),
-                    ti(space_ovh),
-                    ti(0),
-                    ti(500),
-                    ti(1_048_576),
-                    ti(2),
-                    ti(1),
-                    ti(44),
-                    ti(100),
-                    ti(70_000),
-                ];
-                let (tag0, unit) = (BlockTag::Structured(0), RuntimeValue::UNIT.raw());
-                let blk = inner
-                    .major_heap
-                    .alloc_shr(Wosize::new(11)?, tag0, unit, None)?;
-                // SAFETY: `blk` has 11 words matching `Gc.control`.
-                unsafe { write_block_words_unchecked(blk, &words) };
-                Ok(blk)
-            });
-            Some(or_raise_invalid_arg(ctrl).raw().cast_signed())
-        }
+        "caml_gc_get" => Some(super::memprof::handle_caml_gc_get()),
         _ => None,
     }
 }
@@ -2247,19 +2648,22 @@ fn dispatch_gc_stats_prim(prim: &str) -> Option<i64> {
 /// # Returns
 /// Tagged OCaml heap pointer to the allocated `Gc.stat` record.
 fn build_gc_stat_record() -> i64 {
-    let mstats = with_thread_domain(|tctx| {
+    let (min_w, prom_w, min_cols) = aggregate_process_minor_counters();
+    with_all_thread_domains(|domains| {
         with_global_inner(|inner| {
-            inner
-                .major_heap
-                .flush_domain_cache_stats(&mut tctx.state.major_slab_cache);
+            for dom in domains.iter_mut() {
+                inner
+                    .major_heap
+                    .flush_domain_cache_stats(&mut dom.state.major_slab_cache);
+            }
         });
-        tctx.minor_stats
     });
     let rec = with_global_inner(|inner| -> OlangResult<RuntimeValue> {
         let st = inner.major_heap.stats();
-        let prom_f = f64::from(u32::try_from(mstats.promoted_words).unwrap_or(u32::MAX));
-        let maj_f = f64::from(u32::try_from(st.live_words).unwrap_or(u32::MAX));
-        let f_min = inner.major_heap.alloc_double(prom_f)?;
+        let min_f = super::memprof::u64_to_f64(min_w);
+        let prom_f = super::memprof::u64_to_f64(prom_w);
+        let maj_f = super::memprof::u64_to_f64(st.major_allocated_words);
+        let f_min = inner.major_heap.alloc_double(min_f)?;
         let f_prom = inner.major_heap.alloc_double(prom_f)?;
         let f_maj = inner.major_heap.alloc_double(maj_f)?;
         let tag_int = |u: u64| RuntimeValue::from_i64_wrapping(i64::try_from(u).unwrap_or(0)).raw();
@@ -2269,7 +2673,7 @@ fn build_gc_stat_record() -> i64 {
             f_min.raw(),
             f_prom.raw(),
             f_maj.raw(),
-            tag_int(mstats.minor_collections),
+            tag_int(min_cols),
             tag_int(st.major_collections),
             tag_us(st.live_words),
             tag_int(1),
@@ -2370,12 +2774,20 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             };
             Some(RuntimeValue::from_bool(res).raw().cast_signed())
         }
-        "caml_sys_time" | "caml_unix_gettimeofday" => {
+        "caml_sys_time" => {
+            let secs = query_process_cpu_time_seconds();
+            let b = or_raise_invalid_arg(with_global_inner(|inner| {
+                inner.major_heap.alloc_double(secs)
+            }));
+            Some(b.raw().cast_signed())
+        }
+        "caml_unix_gettimeofday" => {
             let secs = active_wasm_host_io_port().map_or_else(
                 || {
                     SystemTime::now()
                         .duration_since(UNIX_EPOCH)
-                        .map_or(0.0, |d| d.as_secs_f64())
+                        .unwrap_or_default()
+                        .as_secs_f64()
                 },
                 |host_io| host_io.clock_seconds_f64(),
             );
@@ -2384,18 +2796,99 @@ fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> {
             }));
             Some(b.raw().cast_signed())
         }
-        "caml_runtime_variant" | "caml_runtime_parameters" => {
+        "caml_runtime_variant" => {
             let s = or_raise_invalid_arg(with_global_inner(|inner| {
                 inner.major_heap.alloc_string(b"")
             }));
             Some(s.raw().cast_signed())
         }
-        "caml_get_exception_raw_backtrace" | "caml_get_current_callstack" => Some(
-            RuntimeValue::atom(BlockTag::Structured(0))
-                .raw()
-                .cast_signed(),
+        "caml_runtime_parameters" => {
+            let (bt, min_w, maj_i, sp_o, verb) = with_thread_domain(|tctx| {
+                let verb = with_global_inner(|inn| inn.gc_control.map_or(0, |c| c.verbose));
+                (
+                    u8::from(tctx.backtrace_enabled),
+                    tctx.runparam.minor_heap.words(),
+                    tctx.runparam.major_slice.value(),
+                    tctx.runparam.space_overhead.percent(),
+                    verb,
+                )
+            });
+            let formatted = format!("b={bt},s={min_w},i={maj_i},o={sp_o},v={verb}");
+            let s = or_raise_invalid_arg(with_global_inner(|inner| {
+                inner.major_heap.alloc_string(formatted.as_bytes())
+            }));
+            Some(s.raw().cast_signed())
+        }
+        "caml_install_signal_handler" => {
+            let sp_anchor: u64 = 0;
+            Some(super::signals::handle_caml_install_signal_handler(
+                params,
+                (&raw const sp_anchor).addr(),
+            ))
+        }
+        _ => dispatch_warnings_and_backtrace_prim(prim, params),
+    }
+}
+
+/// Dispatches runtime-warning toggles and `Printexc` backtrace primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches, else `None`.
+fn dispatch_warnings_and_backtrace_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_sys_enable_runtime_warnings" | "caml_ml_enable_runtime_warnings" => {
+            let enable = param_rv(params, 0) != RuntimeValue::FALSE;
+            RUNTIME_WARNINGS_ENABLED.store(enable, Ordering::Release);
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_sys_runtime_warnings_enabled" | "caml_ml_runtime_warnings_enabled" => {
+            let enabled = RUNTIME_WARNINGS_ENABLED.load(Ordering::Acquire);
+            Some(RuntimeValue::from_bool(enabled).raw().cast_signed())
+        }
+        "caml_record_backtrace" => Some(super::backtrace::handle_caml_record_backtrace(params)),
+        "caml_backtrace_status" => Some(super::backtrace::handle_caml_backtrace_status()),
+        "caml_get_exception_raw_backtrace" => {
+            Some(super::backtrace::handle_caml_get_exception_raw_backtrace())
+        }
+        "caml_get_current_callstack" => {
+            Some(super::backtrace::handle_caml_get_current_callstack(params))
+        }
+        "caml_resolve_raw_backtrace_slot" => Some(
+            super::backtrace::handle_caml_resolve_raw_backtrace_slot(params),
         ),
-        "caml_resolve_raw_backtrace_slot" => Some(encode_ocaml_option(None)),
         _ => None,
+    }
+}
+
+/// Queries cumulative user + system CPU time consumed by the current process in seconds (`Sys.time`).
+///
+/// # Returns
+/// Process CPU time in seconds (`getrusage(RUSAGE_SELF)` on Unix).
+#[must_use]
+fn query_process_cpu_time_seconds() -> f64 {
+    if let Some(host_io) = active_wasm_host_io_port() {
+        return host_io.clock_seconds_f64();
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `libc::rusage` is a plain-old-data C struct safe to zero-initialize and pass to `getrusage`.
+        let mut usage: libc::rusage = unsafe { core::mem::zeroed() };
+        // SAFETY: `getrusage(RUSAGE_SELF, &mut usage)` is thread-safe and writes into `usage`.
+        let _ = unsafe { libc::getrusage(libc::RUSAGE_SELF, &raw mut usage) };
+        let user_whole = super::memprof::u64_to_f64(usage.ru_utime.tv_sec.max(0).cast_unsigned());
+        let user_micros =
+            f64::from(u32::try_from(usage.ru_utime.tv_usec.max(0)).unwrap_or(0)) * 1.0e-6;
+        let sys_whole = super::memprof::u64_to_f64(usage.ru_stime.tv_sec.max(0).cast_unsigned());
+        let sys_micros =
+            f64::from(u32::try_from(usage.ru_stime.tv_usec.max(0)).unwrap_or(0)) * 1.0e-6;
+        (user_whole + user_micros) + (sys_whole + sys_micros)
+    }
+    #[cfg(not(unix))]
+    {
+        0.0
     }
 }

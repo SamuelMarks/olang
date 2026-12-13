@@ -138,3 +138,9 @@ let fast_sort ~(cmp : 'a -> 'a -> int) (xs : 'a list) : 'a list = List.fast_sort
 
 (** Sort and deduplicate. *)
 let sort_uniq ~(cmp : 'a -> 'a -> int) (xs : 'a list) : 'a list = List.sort_uniq cmp xs
+
+(** Converts [xs] to a lazy sequence. *)
+let to_seq (xs : 'a list) : 'a Stdlib.Seq_base.t = List.to_seq xs
+
+(** Materializes [seq] into a list. *)
+let of_seq (seq : 'a Stdlib.Seq_base.t) : 'a list = List.of_seq seq

@@ -1224,6 +1224,41 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         Ok(val_opt)
     }
 
+    /// Checks whether key `key_idx` of `ephem_id` is currently populated without shading it (`Ephemeron.K*.check_key`).
+    ///
+    /// Unlike [`Self::ephemeron_get_key`], querying presence does not hand a strong reference to the
+    /// mutator and therefore must never shade/darken a white key during [`MajorGcPhase::Marking`].
+    ///
+    /// # Arguments
+    /// * `ephem_id` - [`EphemeronId`] handle.
+    /// * `key_idx` - Zero-based key index.
+    ///
+    /// # Returns
+    /// `true` if key `key_idx` is currently set, `false` if unset or cleared.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `ephem_id` is unknown or `key_idx` is out of bounds.
+    pub fn ephemeron_check_key(&self, ephem_id: EphemeronId, key_idx: usize) -> OlangResult<bool> {
+        let entry = self
+            .ephemerons
+            .get(&ephem_id)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "ephemeron",
+                reason: format!("unknown EphemeronId {}", ephem_id.0),
+            })?;
+        let val_opt = entry
+            .keys
+            .get(key_idx)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "ephemeron",
+                reason: format!(
+                    "ephemeron key index {key_idx} out of bounds for arity {}",
+                    entry.keys.len()
+                ),
+            })?;
+        Ok(val_opt.is_some())
+    }
+
     /// Sets or clears the associated `data` value of `ephem_id` (`Ephemeron.K*.set_data` / `unset_data`).
     ///
     /// # Arguments
@@ -1281,6 +1316,27 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             unsafe { self.shade_value(d)? };
         }
         Ok(d_opt)
+    }
+
+    /// Checks whether the `data` slot of `ephem_id` is currently populated without shading it (`Ephemeron.K*.check_data`).
+    ///
+    /// # Arguments
+    /// * `ephem_id` - [`EphemeronId`] handle.
+    ///
+    /// # Returns
+    /// `true` if `data` is currently set, `false` if unset or cleared.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `ephem_id` is unknown.
+    pub fn ephemeron_check_data(&self, ephem_id: EphemeronId) -> OlangResult<bool> {
+        let entry = self
+            .ephemerons
+            .get(&ephem_id)
+            .ok_or_else(|| OlangError::RuntimeFault {
+                subsystem: "ephemeron",
+                reason: format!("unknown EphemeronId {}", ephem_id.0),
+            })?;
+        Ok(entry.data.is_some())
     }
 
     /// Registers a first-pass `Gc.finalise` callback on a heap-allocated `target` block.

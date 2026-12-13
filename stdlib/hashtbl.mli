@@ -72,12 +72,27 @@ val mem : ('a, 'b) t -> 'a -> bool
     @param key Key whose newest binding should be removed. *)
 val remove : ('a, 'b) t -> 'a -> unit
 
+(** Removes the most recent binding of [key] in [tbl] and returns [Some old_data],
+    or returns [None] if [key] was unbound (OCaml 5.5+).
+    @param tbl Target hash table.
+    @param key Key whose newest binding should be removed.
+    @return Previous bound value if present. *)
+val find_and_remove : ('a, 'b) t -> 'a -> 'b option
+
 (** Replaces the most recent binding of [key] with [data], or adds [(key, data)]
     if [key] was unbound.
     @param tbl Target hash table.
     @param key Lookup key.
     @param data Replacement value. *)
 val replace : ('a, 'b) t -> 'a -> 'b -> unit
+
+(** Replaces the most recent binding of [key] with [data] and returns [Some old_data],
+    or adds [(key, data)] and returns [None] if [key] was unbound (OCaml 5.5+).
+    @param tbl Target hash table.
+    @param key Lookup key.
+    @param data Replacement value.
+    @return Previous bound value if present. *)
+val find_and_replace : ('a, 'b) t -> 'a -> 'b -> 'b option
 
 (** Applies [f key data] to every binding in [tbl] (including shadowed bindings).
     @param f Binding callback.
@@ -123,32 +138,32 @@ val stats : ('a, 'b) t -> statistics
 (** Returns a lazy sequence of [(key, data)] pairs over [tbl].
     @param tbl Source hash table.
     @return Lazy binding sequence. *)
-val to_seq : ('a, 'b) t -> unit -> unit -> ('a * 'b) option
+val to_seq : ('a, 'b) t -> ('a * 'b) Seq.t
 
 (** Returns a lazy sequence of keys in [tbl].
     @param tbl Source hash table.
     @return Lazy key sequence. *)
-val to_seq_keys : ('a, 'b) t -> unit -> unit -> 'a option
+val to_seq_keys : ('a, 'b) t -> 'a Seq.t
 
 (** Returns a lazy sequence of values in [tbl].
     @param tbl Source hash table.
     @return Lazy value sequence. *)
-val to_seq_values : ('a, 'b) t -> unit -> unit -> 'b option
+val to_seq_values : ('a, 'b) t -> 'b Seq.t
 
 (** Adds each [(key, data)] from [s] to [tbl] via {!add}.
     @param tbl Target hash table.
     @param s Source binding sequence. *)
-val add_seq : ('a, 'b) t -> (unit -> unit -> ('a * 'b) option) -> unit
+val add_seq : ('a, 'b) t -> ('a * 'b) Seq.t -> unit
 
 (** Inserts each [(key, data)] from [s] into [tbl] via {!replace}.
     @param tbl Target hash table.
     @param s Source binding sequence. *)
-val replace_seq : ('a, 'b) t -> (unit -> unit -> ('a * 'b) option) -> unit
+val replace_seq : ('a, 'b) t -> ('a * 'b) Seq.t -> unit
 
 (** Creates a fresh hash table populated from [s] via {!replace_seq}.
     @param s Source binding sequence.
     @return Fresh hash table. *)
-val of_seq : (unit -> unit -> ('a * 'b) option) -> ('a, 'b) t
+val of_seq : ('a * 'b) Seq.t -> ('a, 'b) t
 
 (** Unseeded structural hash function ([seeded_hash 0 x]).
     @param x Value to hash.
@@ -230,6 +245,13 @@ module type S = sig
       @param k Key to remove once. *)
   val remove : 'a t -> key -> unit
 
+  (** Removes the most recent binding of [k] in [tbl] and returns [Some old_val],
+      or returns [None] if [k] was unbound (OCaml 5.5+).
+      @param tbl Target table.
+      @param k Key to remove once.
+      @return Previous bound value if present. *)
+  val find_and_remove : 'a t -> key -> 'a option
+
   (** Looks up the most recent binding of [k] in [tbl].
       @param tbl Source table.
       @param k Lookup key.
@@ -254,6 +276,14 @@ module type S = sig
       @param k Lookup key.
       @param v Replacement value. *)
   val replace : 'a t -> key -> 'a -> unit
+
+  (** Replaces the newest binding of [k] with [v] and returns [Some old_val],
+      or inserts [(k, v)] and returns [None] if absent (OCaml 5.5+).
+      @param tbl Target table.
+      @param k Lookup key.
+      @param v Replacement value.
+      @return Previous bound value if present. *)
+  val find_and_replace : 'a t -> key -> 'a -> 'a option
 
   (** Tests whether [k] has at least one binding in [tbl].
       @param tbl Source table.
@@ -291,32 +321,32 @@ module type S = sig
   (** Returns a lazy sequence of [(key, value)] bindings in [tbl].
       @param tbl Source table.
       @return Lazy binding sequence. *)
-  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
+  val to_seq : 'a t -> (key * 'a) Seq.t
 
   (** Returns a lazy sequence of keys in [tbl].
       @param tbl Source table.
       @return Lazy key sequence. *)
-  val to_seq_keys : 'a t -> unit -> unit -> key option
+  val to_seq_keys : 'a t -> key Seq.t
 
   (** Returns a lazy sequence of values in [tbl].
       @param tbl Source table.
       @return Lazy value sequence. *)
-  val to_seq_values : 'a t -> unit -> unit -> 'a option
+  val to_seq_values : 'a t -> 'a Seq.t
 
   (** Adds every binding yielded by [s] into [tbl] via {!add}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** Inserts every binding yielded by [s] into [tbl] via {!replace}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** Builds a fresh table populated from [s] via {!replace_seq}.
       @param s Source binding sequence.
       @return Fresh hash table. *)
-  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
+  val of_seq : (key * 'a) Seq.t -> 'a t
 end
 
 (** Functor building a monomorphic-key hash table over an unseeded hashed key module. *)
@@ -378,6 +408,13 @@ module type SeededS = sig
       @param k Key to remove once. *)
   val remove : 'a t -> key -> unit
 
+  (** Removes the most recent binding of [k] in [tbl] and returns [Some old_val],
+      or returns [None] if [k] was unbound (OCaml 5.5+).
+      @param tbl Target table.
+      @param k Key to remove once.
+      @return Previous bound value if present. *)
+  val find_and_remove : 'a t -> key -> 'a option
+
   (** Looks up the most recent binding of [k] in [tbl].
       @param tbl Source table.
       @param k Lookup key.
@@ -402,6 +439,14 @@ module type SeededS = sig
       @param k Lookup key.
       @param v Replacement value. *)
   val replace : 'a t -> key -> 'a -> unit
+
+  (** Replaces the newest binding of [k] with [v] and returns [Some old_val],
+      or inserts [(k, v)] and returns [None] if absent (OCaml 5.5+).
+      @param tbl Target table.
+      @param k Lookup key.
+      @param v Replacement value.
+      @return Previous bound value if present. *)
+  val find_and_replace : 'a t -> key -> 'a -> 'a option
 
   (** Tests whether [k] has at least one binding in [tbl].
       @param tbl Source table.
@@ -439,32 +484,32 @@ module type SeededS = sig
   (** Returns a lazy sequence of [(key, value)] bindings in [tbl].
       @param tbl Source table.
       @return Lazy binding sequence. *)
-  val to_seq : 'a t -> unit -> unit -> (key * 'a) option
+  val to_seq : 'a t -> (key * 'a) Seq.t
 
   (** Returns a lazy sequence of keys in [tbl].
       @param tbl Source table.
       @return Lazy key sequence. *)
-  val to_seq_keys : 'a t -> unit -> unit -> key option
+  val to_seq_keys : 'a t -> key Seq.t
 
   (** Returns a lazy sequence of values in [tbl].
       @param tbl Source table.
       @return Lazy value sequence. *)
-  val to_seq_values : 'a t -> unit -> unit -> 'a option
+  val to_seq_values : 'a t -> 'a Seq.t
 
   (** Adds every binding yielded by [s] into [tbl] via {!add}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val add_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val add_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** Inserts every binding yielded by [s] into [tbl] via {!replace}.
       @param tbl Target table.
       @param s Source binding sequence. *)
-  val replace_seq : 'a t -> (unit -> unit -> (key * 'a) option) -> unit
+  val replace_seq : 'a t -> (key * 'a) Seq.t -> unit
 
   (** Builds a fresh table populated from [s] via {!replace_seq}.
       @param s Source binding sequence.
       @return Fresh seeded hash table. *)
-  val of_seq : (unit -> unit -> (key * 'a) option) -> 'a t
+  val of_seq : (key * 'a) Seq.t -> 'a t
 end
 
 (** Functor building a randomized/seeded monomorphic-key hash table over a seeded hashed key module. *)

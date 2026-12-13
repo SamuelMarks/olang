@@ -308,29 +308,29 @@ val to_list : 'a t -> 'a list
 (** Materializes lazy sequence [s] into a fresh dynamic array.
     @param s Source sequence.
     @return Fresh dynamic array. *)
-val of_seq : (unit -> unit -> 'a option) -> 'a t
+val of_seq : 'a Seq.t -> 'a t
 
 (** Returns a lazy sequence over [d] that raises [Invalid_argument] if [length d]
     changes before completion.
     @param d Source dynamic array.
     @return Modification-checked lazy sequence. *)
-val to_seq : 'a t -> unit -> unit -> 'a option
+val to_seq : 'a t -> 'a Seq.t
 
 (** Returns a re-entrant lazy sequence over [d] tolerating growth/shrinkage by
     stopping once [i >= length d].
     @param d Source dynamic array.
     @return Re-entrant lazy sequence. *)
-val to_seq_reentrant : 'a t -> unit -> unit -> 'a option
+val to_seq_reentrant : 'a t -> 'a Seq.t
 
 (** Returns an indexed lazy sequence over [d] with modification checking.
     @param d Source dynamic array.
     @return Modification-checked indexed lazy sequence. *)
-val to_seqi : 'a t -> unit -> unit -> (int * 'a) option
+val to_seqi : 'a t -> (int * 'a) Seq.t
 
 (** Returns a re-entrant indexed lazy sequence over [d].
     @param d Source dynamic array.
     @return Re-entrant indexed lazy sequence. *)
-val to_seqi_reentrant : 'a t -> unit -> unit -> (int * 'a) option
+val to_seqi_reentrant : 'a t -> (int * 'a) Seq.t
 
 (** Returns the current allocated backing capacity of [d] (>= [length d]).
     @param d Dynamic array.

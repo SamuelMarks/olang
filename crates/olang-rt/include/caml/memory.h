@@ -182,6 +182,68 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xframe_##x, 0, &(x)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
 
+/** Appends 2 additional `value` parameters to an active `CAMLparam*` scope. */
+#define CAMLxparam2(x, y) \
+    struct caml__roots_block caml__xframe_##x; \
+    CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
+    caml__xframe_##x.ntables = 2; \
+    caml__xframe_##x.nitems = 1; \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 0, &(x)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 1, &(y)); \
+    CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
+
+/** Appends 3 additional `value` parameters to an active `CAMLparam*` scope. */
+#define CAMLxparam3(x, y, z) \
+    struct caml__roots_block caml__xframe_##x; \
+    CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
+    caml__xframe_##x.ntables = 3; \
+    caml__xframe_##x.nitems = 1; \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 0, &(x)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 1, &(y)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 2, &(z)); \
+    CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
+
+/** Appends 4 additional `value` parameters to an active `CAMLparam*` scope. */
+#define CAMLxparam4(x, y, z, w) \
+    struct caml__roots_block caml__xframe_##x; \
+    CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
+    caml__xframe_##x.ntables = 4; \
+    caml__xframe_##x.nitems = 1; \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 0, &(x)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 1, &(y)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 2, &(z)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 3, &(w)); \
+    CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
+
+/** Appends 5 additional `value` parameters to an active `CAMLparam*` scope. */
+#define CAMLxparam5(x, y, z, w, u) \
+    struct caml__roots_block caml__xframe_##x; \
+    CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
+    caml__xframe_##x.ntables = 5; \
+    caml__xframe_##x.nitems = 1; \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 0, &(x)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 1, &(y)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 2, &(z)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 3, &(w)); \
+    CAML__SET_ROOT_TABLE(caml__xframe_##x, 4, &(u)); \
+    CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
+
+/** Opens a C stub root scope registering an existing `value` array `x[0..size)` (`size` elements). */
+#define CAMLparamN(x, size) \
+    CAMLparam0(); \
+    caml__frame.ntables = ((size) > 0) ? 1 : 0; \
+    caml__frame.nitems = (intnat)(size); \
+    CAML__SET_ROOT_TABLE(caml__frame, 0, &((x)[0]))
+
+/** Appends an existing `value` array `x[0..size)` to an active `CAMLparam*` scope. */
+#define CAMLxparamN(x, size) \
+    struct caml__roots_block caml__xnframe_##x; \
+    CAML__SET_ROOT_NEXT(caml__xnframe_##x, *caml__roots_head); \
+    caml__xnframe_##x.ntables = ((size) > 0) ? 1 : 0; \
+    caml__xnframe_##x.nitems = (intnat)(size); \
+    CAML__SET_ROOT_TABLE(caml__xnframe_##x, 0, &((x)[0])); \
+    CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xnframe_##x)
+
 /** Declares and zero-initializes (`Val_unit`) 1 GC-rooted local `value` variable. */
 #define CAMLlocal1(x) \
     value x = Val_unit; \
@@ -281,8 +343,56 @@ CAMLextern void caml_remove_global_root(value *root_addr);
 /** Restores the caller's `local_roots` pointer and returns OCaml `value` `result`. */
 #define CAMLreturn(result) CAMLreturnT(value, (result))
 
+/** Opaque pointer to an off-heap C runtime block allocated by `caml_stat_alloc*`. */
+typedef void *caml_stat_block;
+
+/**
+ * @brief Allocates `sz` bytes on the off-heap C allocator, raising `Out_of_memory` on failure.
+ * @param sz Requested byte count.
+ * @return Non-null off-heap pointer.
+ */
+CAMLextern caml_stat_block caml_stat_alloc(mlsize_t sz);
+
+/**
+ * @brief Allocates `sz` bytes on the off-heap C allocator, returning `NULL` on failure.
+ * @param sz Requested byte count.
+ * @return Allocated off-heap pointer or `NULL`.
+ */
+CAMLextern caml_stat_block caml_stat_alloc_noexc(mlsize_t sz);
+
+/**
+ * @brief Releases an off-heap C block allocated by `caml_stat_alloc*` / `caml_stat_strdup`.
+ * @param b Block pointer (`NULL` is a safe no-op).
+ */
+CAMLextern void caml_stat_free(caml_stat_block b);
+
+/**
+ * @brief Resizes off-heap C block `b` to `sz` bytes, raising `Out_of_memory` on failure.
+ * @param b Existing block pointer (or `NULL`).
+ * @param sz New byte count.
+ * @return Resized off-heap pointer.
+ */
+CAMLextern caml_stat_block caml_stat_resize(caml_stat_block b, mlsize_t sz);
+
+/**
+ * @brief Resizes off-heap C block `b` to `sz` bytes, returning `NULL` on failure.
+ * @param b Existing block pointer (or `NULL`).
+ * @param sz New byte count.
+ * @return Resized off-heap pointer or `NULL`.
+ */
+CAMLextern caml_stat_block caml_stat_resize_noexc(caml_stat_block b, mlsize_t sz);
+
+/**
+ * @brief Duplicates NUL-terminated C string `s` on the `caml_stat_*` allocator (`Out_of_memory` on failure).
+ * @param s Source NUL-terminated C string.
+ * @return Newly allocated NUL-terminated C string copy.
+ */
+CAMLextern char *caml_stat_strdup(const char *s);
+
 #ifdef __cplusplus
 }
 #endif
+
+#include <caml/domain_state.h>
 
 #endif /* OLANG_CAML_MEMORY_H */

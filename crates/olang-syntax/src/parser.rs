@@ -539,6 +539,21 @@ impl Parser {
         Ok(attrs)
     }
 
+    /// Checks if the current token is `%` (`InfixOp("%")`) and consumes `%` followed by a dotted extension [`AttrName`].
+    ///
+    /// # Returns
+    /// `Ok(Some(AttrName))` when `%ext` is present after a keyword, or `Ok(None)` otherwise.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Syntax`] if `%` is not followed by a valid extension identifier.
+    pub(crate) fn try_parse_percent_ext(&mut self) -> OlangResult<Option<AttrName>> {
+        if self.eat_if(|k| matches!(k, TokenKind::InfixOp(op) if op.as_str() == "%")) {
+            Ok(Some(self.parse_attr_name()?))
+        } else {
+            Ok(None)
+        }
+    }
+
     /// Parses an unsigned atomic literal constant (`IntLit`, `FloatLit`, `CharLit`, `StringLit`, `RawStringLit`, `true`, `false`).
     ///
     /// # Returns
@@ -639,6 +654,8 @@ pub(crate) fn classify_infix_token(kind: &TokenKind) -> Option<(u8, Assoc, Infix
             (25, Assoc::Right)
         } else if s == "&&" || s == "&" {
             (30, Assoc::Right)
+        } else if s.starts_with('#') {
+            (95, Assoc::Left)
         } else if s.starts_with("**") {
             (90, Assoc::Right)
         } else if s.starts_with('*') || s.starts_with('/') || s.starts_with('%') {
@@ -656,6 +673,32 @@ pub(crate) fn classify_infix_token(kind: &TokenKind) -> Option<(u8, Assoc, Infix
     }
 }
 
+/// Parses a pre-tokenized `.ml` token stream into an [`ImplementationUnit`] and [`SourceMap`].
+///
+/// # Arguments
+/// * `tokens` - Lexical token stream ending with [`TokenKind::Eof`].
+/// * `source_map` - [`SourceMap`] resolving byte offsets to logical coordinates.
+///
+/// # Returns
+/// Pair of [`ImplementationUnit`] and [`SourceMap`].
+///
+/// # Errors
+/// Returns [`OlangError::Syntax`] on malformed structure items.
+pub(crate) fn parse_implementation_tokens(
+    tokens: Vec<Token>,
+    source_map: SourceMap,
+) -> OlangResult<(ImplementationUnit, SourceMap)> {
+    let mut parser = Parser::new(tokens, source_map);
+    let items = parser.parse_struct_items_until(false)?;
+    Ok((
+        ImplementationUnit {
+            arena: parser.arena,
+            items,
+        },
+        parser.source_map,
+    ))
+}
+
 /// Parses an OCaml 5.5.2 `.ml` implementation source buffer into an [`ImplementationUnit`] and [`SourceMap`].
 ///
 /// # Arguments
@@ -671,16 +714,8 @@ pub fn parse_implementation_with_source_map(
     file: &Path,
     raw_source: &str,
 ) -> OlangResult<(ImplementationUnit, SourceMap)> {
-    let (tokens, source_map) = tokenize(file, raw_source)?;
-    let mut parser = Parser::new(tokens, source_map);
-    let items = parser.parse_struct_items_until(false)?;
-    Ok((
-        ImplementationUnit {
-            arena: parser.arena,
-            items,
-        },
-        parser.source_map,
-    ))
+    tokenize(file, raw_source)
+        .and_then(|(tokens, source_map)| parse_implementation_tokens(tokens, source_map))
 }
 
 /// Parses an OCaml 5.5.2 `.ml` implementation source buffer into an [`ImplementationUnit`].
@@ -698,6 +733,32 @@ pub fn parse_implementation(file: &Path, raw_source: &str) -> OlangResult<Implem
     parse_implementation_with_source_map(file, raw_source).map(|(unit, _)| unit)
 }
 
+/// Parses a pre-tokenized `.mli` token stream into an [`InterfaceUnit`] and [`SourceMap`].
+///
+/// # Arguments
+/// * `tokens` - Lexical token stream ending with [`TokenKind::Eof`].
+/// * `source_map` - [`SourceMap`] resolving byte offsets to logical coordinates.
+///
+/// # Returns
+/// Pair of [`InterfaceUnit`] and [`SourceMap`].
+///
+/// # Errors
+/// Returns [`OlangError::Syntax`] on malformed signature items.
+pub(crate) fn parse_interface_tokens(
+    tokens: Vec<Token>,
+    source_map: SourceMap,
+) -> OlangResult<(InterfaceUnit, SourceMap)> {
+    let mut parser = Parser::new(tokens, source_map);
+    let items = parser.parse_sig_items_until(false)?;
+    Ok((
+        InterfaceUnit {
+            arena: parser.arena,
+            items,
+        },
+        parser.source_map,
+    ))
+}
+
 /// Parses an OCaml 5.5.2 `.mli` interface source buffer into an [`InterfaceUnit`] and [`SourceMap`].
 ///
 /// # Arguments
@@ -713,16 +774,8 @@ pub fn parse_interface_with_source_map(
     file: &Path,
     raw_source: &str,
 ) -> OlangResult<(InterfaceUnit, SourceMap)> {
-    let (tokens, source_map) = tokenize(file, raw_source)?;
-    let mut parser = Parser::new(tokens, source_map);
-    let items = parser.parse_sig_items_until(false)?;
-    Ok((
-        InterfaceUnit {
-            arena: parser.arena,
-            items,
-        },
-        parser.source_map,
-    ))
+    tokenize(file, raw_source)
+        .and_then(|(tokens, source_map)| parse_interface_tokens(tokens, source_map))
 }
 
 /// Parses an OCaml 5.5.2 `.mli` interface source buffer into an [`InterfaceUnit`].

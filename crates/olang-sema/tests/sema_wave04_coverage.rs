@@ -126,8 +126,17 @@ fn format6_literals_and_printf_specifiers_covered() -> OlangResult<()> {
         let s_words : string =
           sprintf "%ld %Ld %nd %% %a %t" 1l 2L 3n (fun () (_n : int) -> "p") 99 (fun () -> "t")
         let s_at : string = sprintf "box@,sep and trailing@"
-        let s_trail_pct : string = sprintf "dangling%"
         let s_raw : string = sprintf {|raw %s|} "ok"
+        "#,
+    )?;
+    err_ml(
+        r#"
+        type ('a, 'b, 'c, 'd, 'e, 'f) format6 =
+          (('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string
+        type ('a, 'b, 'c, 'd) format4 = ('a, 'b, 'c, 'c, 'c, 'd) format6
+        type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4
+        external sprintf : ('a, unit, string) format -> 'a = "caml_sprintf"
+        let s_trail_pct : string = sprintf "dangling%"
         "#,
     )?;
 

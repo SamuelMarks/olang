@@ -51,8 +51,8 @@ use olang_types::{
 use crate::{
     cli::{CompanionLibrary, LinkerOverride},
     dep_graph::{
-        STDLIB_BUILD_ORDER, extract_free_module_refs_ml, extract_free_module_refs_mli,
-        unit_name_from_path,
+        AliasDepsMode, STDLIB_BUILD_ORDER, extract_free_module_refs_ml_with_mode,
+        extract_free_module_refs_mli_with_mode, unit_name_from_path,
     },
     msvc_toolchain::{MsvcDiscoveryRequest, resolve_msvc_toolchain},
     startup::{
@@ -608,6 +608,24 @@ impl DriverToolchainPaths {
     }
 }
 
+/// Resolves the clean-room `stdlib/` directory path for `-where`, `-config`, and `-I +<subdir>` probes.
+///
+/// Falls back to the workspace `stdlib/` path when probing an empty in-memory test filesystem.
+///
+/// # Arguments
+/// * `exe_hint` - Optional running `olang` executable path.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Resolved `stdlib/` [`PathBuf`].
+#[must_use]
+pub fn discover_stdlib_dir_fallback(exe_hint: Option<&Path>, fs: &dyn FsPort) -> PathBuf {
+    if let Ok((_, stdlib_dir)) = discover_repo_and_stdlib_dir(exe_hint, fs) {
+        return stdlib_dir;
+    }
+    PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../stdlib"))
+}
+
 /// Discovers `(repo_root, stdlib_src_dir)` relative to `exe_hint` or `CARGO_MANIFEST_DIR`.
 ///
 /// # Arguments
@@ -879,6 +897,16 @@ pub enum UnitLinkRole {
     ExecutableLeaf,
 }
 
+/// Cross-module `.ocmx` optimization boundary policy (`-opaque`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OpaqueMode {
+    /// Load `.ocmx` cross-module summaries and export inlineable `hloml` bodies (default).
+    #[default]
+    StandardCrossModule,
+    /// Disable `.ocmx` cross-module body loading and omit exported inline summaries (`-opaque`).
+    Opaque,
+}
+
 /// Complete per-unit codegen configuration for [`compile_ml_unit_with_config`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnitCodegenConfig {
@@ -894,6 +922,8 @@ pub struct UnitCodegenConfig {
     pub pgo_mode: PgoMode,
     /// Unit linkage role within the driver invocation.
     pub role: UnitLinkRole,
+    /// Cross-module `.ocmx` opacity policy (`-opaque`).
+    pub opaque_mode: OpaqueMode,
 }
 
 /// Compiles a single `.ml` implementation into native/`ThinLTO` `.o` bytes alongside its [`OcmxSummary`].
@@ -964,6 +994,7 @@ pub fn compile_ml_unit_for_role(
         cpu_policy: TargetCpuPolicy::GenericBaseline,
         pgo_mode: PgoMode::Disabled,
         role: codegen_modes.3,
+        opaque_mode: OpaqueMode::StandardCrossModule,
     };
     compile_ml_unit_with_config(ml_path, source_text, sema_cfg, &cfg, triple, ports)
 }
@@ -997,12 +1028,15 @@ pub fn compile_ml_unit_with_config(
     if sema_cfg.emit_ocmi_output.is_some() {
         let _ = emit_verified_cmi(&typed, ml_path, sema_cfg, Some(fs))?;
     }
-    let imported = ImportedOcmxTable::load_from_include_dirs(
-        &sema_cfg.include_dirs,
-        fs,
-        Some(triple),
-        CrossModuleInlineMode::from_opt_level(cfg.opt_level),
-    )?;
+    let imported = match cfg.opaque_mode {
+        OpaqueMode::Opaque => ImportedOcmxTable::default(),
+        OpaqueMode::StandardCrossModule => ImportedOcmxTable::load_from_include_dirs(
+            &sema_cfg.include_dirs,
+            fs,
+            Some(triple),
+            CrossModuleInlineMode::from_opt_level(cfg.opt_level),
+        )?,
+    };
     let (oml_spec, ocmx_exports, leaf_needs_global_slots) =
         lower_and_optimize_unit_to_oml(&typed, &imported, cfg)?;
     let gc_mode = GcRootLoweringMode::default_for_target(triple);
@@ -1102,7 +1136,9 @@ fn lower_and_optimize_unit_to_oml(
     } else {
         optimize_hloml(&raw_hloml)
     };
-    if cfg.role == UnitLinkRole::LibraryOrIntermediate {
+    if cfg.opaque_mode == OpaqueMode::Opaque {
+        ocmx_exports.clear();
+    } else if cfg.role == UnitLinkRole::LibraryOrIntermediate {
         refresh_ocmx_exports_from_optimized_hloml(&hloml_spec, &mut ocmx_exports);
     }
     let raw_oml = convert_hloml_to_oml(&hloml_spec)?;
@@ -1221,12 +1257,12 @@ pub fn compile_ml_unit_to_object(
 /// 4-byte binary magic prefix (`"OLSI"`) for `stdlib-stat-index.bin`.
 const STDLIB_STAT_INDEX_MAGIC: [u8; 4] = *b"OLSI";
 
-/// Salted binary wire format version (`v29`) for `stdlib-stat-index.bin`.
+/// Salted binary wire format version (`v30`) for `stdlib-stat-index.bin`.
 ///
 /// Mixes `CARGO_PKG_VERSION`, [`OCMI_MAGIC`], and [`OCMX_MAGIC`] so compiler or format upgrades
 /// deterministically invalidate stale cached `stdlib` artifacts.
 pub const STDLIB_STAT_INDEX_VERSION: u32 = {
-    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001d_u32;
+    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001e_u32;
     let mut pkg = env!("CARGO_PKG_VERSION").as_bytes();
     while let Some((&b, rest)) = pkg.split_first() {
         hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
@@ -1476,7 +1512,27 @@ fn append_qualified_stdlib_token_refs(
 /// # Errors
 /// Returns [`OlangError`] on lexical or syntax errors.
 pub fn extract_unit_stdlib_refs_ml(path: &Path, source: &str) -> OlangResult<BTreeSet<String>> {
-    let mut refs = extract_free_module_refs_ml(path, source)?;
+    extract_unit_stdlib_refs_ml_with_mode(path, source, AliasDepsMode::TrackAliasDeps)
+}
+
+/// Extracts `.ml` free uppercase and `Stdlib.<Module>` references honoring `alias_mode` (`-no-alias-deps`).
+///
+/// # Arguments
+/// * `path` - `.ml` file path.
+/// * `source` - UTF-8 OCaml implementation text.
+/// * `alias_mode` - [`AliasDepsMode`].
+///
+/// # Returns
+/// Sorted set of referenced module names.
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+pub fn extract_unit_stdlib_refs_ml_with_mode(
+    path: &Path,
+    source: &str,
+    alias_mode: AliasDepsMode,
+) -> OlangResult<BTreeSet<String>> {
+    let mut refs = extract_free_module_refs_ml_with_mode(path, source, alias_mode)?;
     append_qualified_stdlib_token_refs(path, source, &mut refs)?;
     Ok(refs)
 }
@@ -1494,7 +1550,27 @@ pub fn extract_unit_stdlib_refs_ml(path: &Path, source: &str) -> OlangResult<BTr
 /// # Errors
 /// Returns [`OlangError`] on lexical or syntax errors.
 pub fn extract_unit_stdlib_refs_mli(path: &Path, source: &str) -> OlangResult<BTreeSet<String>> {
-    let mut refs = extract_free_module_refs_mli(path, source)?;
+    extract_unit_stdlib_refs_mli_with_mode(path, source, AliasDepsMode::TrackAliasDeps)
+}
+
+/// Extracts `.mli` free uppercase and `Stdlib.<Module>` references honoring `alias_mode` (`-no-alias-deps`).
+///
+/// # Arguments
+/// * `path` - `.mli` file path.
+/// * `source` - UTF-8 OCaml interface text.
+/// * `alias_mode` - [`AliasDepsMode`].
+///
+/// # Returns
+/// Sorted set of referenced module names.
+///
+/// # Errors
+/// Returns [`OlangError`] on lexical or syntax errors.
+pub fn extract_unit_stdlib_refs_mli_with_mode(
+    path: &Path,
+    source: &str,
+    alias_mode: AliasDepsMode,
+) -> OlangResult<BTreeSet<String>> {
+    let mut refs = extract_free_module_refs_mli_with_mode(path, source, alias_mode)?;
     append_qualified_stdlib_token_refs(path, source, &mut refs)?;
     Ok(refs)
 }
@@ -1861,6 +1937,7 @@ fn stage_stdlib_stem_artifacts(
             cpu_policy: profile.cpu_policy.clone(),
             pgo_mode: PgoMode::Disabled,
             role: UnitLinkRole::LibraryOrIntermediate,
+            opaque_mode: OpaqueMode::StandardCrossModule,
         };
         let compiled = compile_ml_unit_with_config(
             &ml_path,
@@ -1955,7 +2032,7 @@ pub fn ensure_stdlib_artifacts_with_profile(
         fs,
     )?;
     let profile_dir = toolchain.cache_root_dir.join(format!(
-        "v7-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{}-{}-{}-{tree_digest:016x}",
+        "v8-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{}-{}-{}-{tree_digest:016x}",
         profile.opt_level.as_cli_flag().trim_start_matches('-'),
         profile.lto_slug(),
         profile.cpu_policy.cache_key_token(),
@@ -1975,9 +2052,9 @@ pub fn ensure_stdlib_artifacts_with_profile(
         }
     }
     let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
-    let mask_cmi_dir = profile_dir.join(format!("cmi_{stem_mask:018x}"));
+    let mask_cmi_dir = profile_dir.join(format!("cmi_{stem_mask:020x}"));
     let ready_stamp = mask_cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
-    let archive_tag = naming.format_static_lib_filename(&format!("olang_stdlib_{stem_mask:018x}"));
+    let archive_tag = naming.format_static_lib_filename(&format!("olang_stdlib_{stem_mask:020x}"));
     let archive_path = profile_dir.join(archive_tag);
     if fs.exists(&archive_path) && fs.exists(&ready_stamp) {
         let mut linked_units = Vec::with_capacity(required_stems.len());
@@ -2044,7 +2121,7 @@ pub fn ensure_stdlib_artifacts_with_profile(
 ///
 /// # Errors
 /// Returns [`OlangError::NativeLink`] if the archiver exits non-zero.
-fn archive_stdlib_objects(
+pub fn archive_stdlib_objects(
     archiver: (StaticArchiverFlavor, &Path),
     archive_path: &Path,
     obj_paths: &[PathBuf],

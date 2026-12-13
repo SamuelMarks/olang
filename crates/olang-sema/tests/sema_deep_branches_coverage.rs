@@ -1433,14 +1433,13 @@ fn modules_classes_and_checker_remaining_branches_covered() -> OlangResult<()> {
         module type s_low = sig val z : u end
         include s_low
         module _ : sig end
-        [%%custom.sig_ext]
         "#,
     )?;
+    check(ok_mli("[%%custom.sig_ext]").is_err(), "sig_ext rejected")?;
 
     ok_ml(
         r"
         1 + 2;;
-        [%%custom.struct_ext]
         module _ = struct let v = 1 end
         module type AbsMT
         module type low_mt = sig type t end
@@ -1572,8 +1571,6 @@ fn check_oop_and_checker_branches() -> OlangResult<()> {
           bytes_v.[0] <- 'x';
           let _ = ba.{0} in
           ba.{0} <- 99;
-          let standalone_clone () = {< ghost_iv = 1 >} in
-          let _ = standalone_clone in
           let annotated_fn (x : _) : int = (x + 1) [@attr] in
           let nonrec_demo =
             let type t1 = int in
@@ -1583,6 +1580,11 @@ fn check_oop_and_checker_branches() -> OlangResult<()> {
           let _ = tup_cycle in
           nonrec_demo
         "#,
+    )?;
+    err_ml("[%%custom.struct_ext]", "custom.struct_ext")?;
+    err_ml(
+        "let standalone_clone () = {< ghost_iv = 1 >}",
+        "inside a class or object body",
     )?;
 
     ok_ml(

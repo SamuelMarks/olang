@@ -100,3 +100,12 @@ val starts_with : prefix:bytes -> bytes -> bool
 
 (** Suffix test. *)
 val ends_with : suffix:bytes -> bytes -> bool
+
+(** Returns a lazy sequence reading live bytes of [b]. *)
+val to_seq : bytes -> char Stdlib.Seq_base.t
+
+(** Returns an indexed lazy sequence reading live bytes of [b]. *)
+val to_seqi : bytes -> (int * char) Stdlib.Seq_base.t
+
+(** Materializes character sequence [s] into a fresh [bytes] buffer. *)
+val of_seq : char Stdlib.Seq_base.t -> bytes

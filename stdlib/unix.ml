@@ -139,6 +139,24 @@ type socket_bool_option =
   | SO_DEBUG | SO_BROADCAST | SO_REUSEADDR | SO_KEEPALIVE | SO_DONTROUTE
   | SO_OOBINLINE | SO_ACCEPTCONN | TCP_NODELAY | IPV6_ONLY | SO_REUSEPORT
 
+(** Address resolution entry returned by {!getaddrinfo}. *)
+type addr_info = {
+  ai_family : socket_domain;
+  ai_socktype : socket_type;
+  ai_protocol : int;
+  ai_addr : sockaddr;
+  ai_canonname : string;
+}
+
+(** Resolution hint options passed to {!getaddrinfo}. *)
+type getaddrinfo_option =
+  | AI_FAMILY of socket_domain
+  | AI_SOCKTYPE of socket_type
+  | AI_PROTOCOL of int
+  | AI_NUMERICHOST
+  | AI_CANONNAME
+  | AI_PASSIVE
+
 (** ASCII line-feed (`0x0A`). *)
 let nl : string = String.make 1 (Char.chr 10)
 
@@ -150,6 +168,7 @@ let () =
 external error_message : error -> string = "caml_unix_error_message"
 external unsafe_environment : unit -> string array = "caml_unix_environment_unsafe"
 external putenv : string -> string -> unit = "caml_unix_putenv"
+external unsetenv : string -> unit = "caml_unix_unsetenv"
 external execv : string -> string array -> 'a = "caml_unix_execv"
 external execve : string -> string array -> string array -> 'a = "caml_unix_execve"
 external execvp : string -> string array -> 'a = "caml_unix_execvp"
@@ -183,6 +202,7 @@ external rename : string -> string -> unit = "caml_unix_rename"
 external raw_link : bool option -> string -> string -> unit = "caml_unix_link"
 external raw_symlink : bool option -> string -> string -> unit = "caml_unix_symlink"
 external readlink : string -> string = "caml_unix_readlink"
+external realpath : string -> string = "caml_unix_realpath"
 external has_symlink : unit -> bool = "caml_unix_has_symlink"
 external chmod : string -> file_perm -> unit = "caml_unix_chmod"
 external fchmod : file_descr -> file_perm -> unit = "caml_unix_fchmod"
@@ -271,6 +291,7 @@ external raw_sendto :
 external getsockopt : file_descr -> socket_bool_option -> bool = "caml_unix_getsockopt"
 external setsockopt : file_descr -> socket_bool_option -> bool -> unit = "caml_unix_setsockopt"
 external gethostname : unit -> string = "caml_unix_gethostname"
+external getaddrinfo : string -> string -> getaddrinfo_option list -> addr_info list = "caml_unix_getaddrinfo"
 
 (** Low-level validated `mmap` primitive invoked ONLY after [OSEC-2026-22] overflow checks pass. *)
 external raw_map_file :

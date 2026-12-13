@@ -577,22 +577,59 @@ fn marshal_roundtrip_sharing_cycles_and_closures() -> OlangResult<()> {
         )?;
         let mut dst_heap = MajorHeap::new(olang_rt::ports::HostMemoryPort);
         let decoded = unmarshal_from_slice(&bytes, 0, &mut dst_heap)?;
+        let (_, dec_oid) = decoded.read_field(6)?.read_object_header_fields()?;
         ensure(
-            compare_values(tup, decoded, FloatNanPolicy::TotalOrder)? == StructuralOrdering::Equal,
-            "cyclic DAG round-trip",
+            dec_oid.raw() != 55,
+            "unmarshaled Object_tag receives fresh Oo.id",
         )?;
+        for idx in [0_usize, 1, 2, 3, 4, 5, 7, 8] {
+            let ord = compare_values(
+                tup.read_field(idx)?,
+                decoded.read_field(idx)?,
+                FloatNanPolicy::TotalOrder,
+            )?;
+            ensure(
+                ord == StructuralOrdering::Equal,
+                "cyclic DAG round-trip field equality",
+            )?;
+        }
 
+        verify_marshal_closure_and_buffer_edges(&bytes, cl, cyc, opts_def, &mut dst_heap)
+    }
+}
+
+/// Verifies closure marshaling rejection/acceptance and `marshal_to_buffer` bounds checks.
+///
+/// # Arguments
+/// * `bytes` - Reference serialized DAG frame.
+/// * `cl` - Boxed closure [`RuntimeValue`].
+/// * `cyc` - Cyclic block [`RuntimeValue`].
+/// * `opts_def` - Default [`MarshalOptions`].
+/// * `dst_heap` - Destination [`MajorHeap`] for unmarshaling.
+///
+/// # Errors
+/// Returns [`OlangError`] on assertion failure.
+///
+/// # Safety
+/// `cl` and `cyc` must point to live blocks in the caller's `MajorHeap`.
+unsafe fn verify_marshal_closure_and_buffer_edges(
+    bytes: &[u8],
+    cl: RuntimeValue,
+    cyc: RuntimeValue,
+    opts_def: MarshalOptions,
+    dst_heap: &mut MajorHeap<olang_rt::ports::HostMemoryPort>,
+) -> OlangResult<()> {
+    // SAFETY: `cl` and `cyc` are valid live blocks in the caller's `MajorHeap`.
+    unsafe {
         ensure(marshal_to_vec(cl, opts_def).is_err(), "forbid closures")?;
         let cl_opts = MarshalOptions {
             sharing: MarshalSharingMode::NoSharing,
             closures: MarshalClosureMode::AllowClosures,
             compat: MarshalCompatMode::Native64,
         };
-        let cl_dec = unmarshal_from_slice(&marshal_to_vec(cl, cl_opts)?, 0, &mut dst_heap)?;
-        ensure(
-            cl_dec.read_header()?.tag == BlockTag::Closure,
-            "closure round-trip",
-        )?;
+        let cl_dec = unmarshal_from_slice(&marshal_to_vec(cl, cl_opts)?, 0, dst_heap)?;
+        let cl_tag = cl_dec.read_header()?.tag;
+        ensure(cl_tag == BlockTag::Closure, "closure round-trip")?;
 
         let mut scratch = vec![0_u8; bytes.len().saturating_add(8)];
         let slen = scratch.len();
@@ -1571,16 +1608,20 @@ fn ffi_callbacks_and_bigarray() -> OlangResult<()> {
             fin(ba_mgd);
             let (proxy_buf, proxy_cap) = alloc_bigarray_buffer(16)?;
             (*desc_ptr).proxy = Box::into_raw(Box::new(CamlBaProxy {
-                refcount: 2,
+                refcount: std::sync::atomic::AtomicUsize::new(2),
                 data: proxy_buf,
                 size: u64::try_from(proxy_cap).unwrap_or(16),
+                origin: olang_rt::ffi::bigarray::BaBufferOrigin::RustAligned {
+                    alloc_bytes: proxy_cap,
+                },
             }));
             fin(ba_mgd);
             fin(ba_mgd);
             (*desc_ptr).proxy = Box::into_raw(Box::new(CamlBaProxy {
-                refcount: 1,
+                refcount: std::sync::atomic::AtomicUsize::new(1),
                 data: ptr::null_mut(),
                 size: 0,
+                origin: olang_rt::ffi::bigarray::BaBufferOrigin::Borrowed,
             }));
             fin(ba_mgd);
             fin(ba_mgd);
@@ -2119,9 +2160,10 @@ fn ffi_multi_arity_closures_vtable_and_c_call_gc() -> OlangResult<()> {
         let zero_dims = [0_i64];
         let ext_null_ba = caml_ba_alloc(0x0200, 1, ptr::null_mut(), zero_dims.as_ptr());
         let proxy_null = Box::into_raw(Box::new(CamlBaProxy {
-            refcount: 1,
+            refcount: std::sync::atomic::AtomicUsize::new(1),
             data: ptr::null_mut(),
             size: 0,
+            origin: olang_rt::ffi::bigarray::BaBufferOrigin::Borrowed,
         }));
         (*from_c_val(ext_null_ba)
             .as_block_ptr()?

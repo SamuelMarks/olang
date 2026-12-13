@@ -306,19 +306,18 @@ fn unify_poly_tag_specs(
         ) => Ok(PolyTagSpec::Nullary),
         (PolyTagSpec::Single(p), PolyTagSpec::Conjunctive { payloads, .. })
         | (PolyTagSpec::Conjunctive { payloads, .. }, PolyTagSpec::Single(p)) => {
-            for candidate in &payloads {
-                let snap = arena.snapshot();
-                if unify_inner(arena, p, *candidate, ctx).is_ok() {
-                    return Ok(PolyTagSpec::Single(p));
-                }
-                arena.rollback(snap);
+            if payloads.is_empty() {
+                return Err(ctx.site.mismatch(
+                    arena,
+                    actual_ty,
+                    expected_ty,
+                    format!("tag `{tag} payload does not match empty conjunctive specification"),
+                ));
             }
-            Err(ctx.site.mismatch(
-                arena,
-                actual_ty,
-                expected_ty,
-                format!("tag `{tag} payload does not match any conjunctive alternative"),
-            ))
+            for candidate in &payloads {
+                unify_inner(arena, p, *candidate, ctx)?;
+            }
+            Ok(PolyTagSpec::Single(p))
         }
         (
             PolyTagSpec::Conjunctive {

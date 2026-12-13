@@ -6,18 +6,19 @@
 ![test coverage](https://img.shields.io/badge/test_coverage-100%25-brightgreen)
 [![CI & Release](https://github.com/SamuelMarks/olang/actions/workflows/ci.yml/badge.svg)](https://github.com/SamuelMarks/olang/actions/workflows/ci.yml)
 
-**`olang`** is a clean-room **OCaml 5.0–5.5.2** compiler, multi-level MLIR optimizer, LLVM 23 native & WebAssembly code generator, multicore/fiber/GC runtime (`olang-rt`), pure-Rust WebAssembly compiler frontend (`olang-frontend-wasm`), newly authored 71-unit standard library (`stdlib/`), and differential verification harness written in **Rust** atop **LLVM / MLIR 23** (`melior` + `mlir-sys`). Modeled on the architecture and testing discipline of **[LLVM Flang](https://flang.llvm.org/)** (`flang`, `flang -fc1`, `HLFIR` → `FIR`, `fir-opt`, `flang-rt`, `llvm-lit`, and `FileCheck`), `olang` targets the full **OCaml 5.0, 5.1, 5.2, 5.3, 5.4, and 5.5 (`5.5.2`)** language series—spanning OCaml 5.0 deep/shallow algebraic effect handlers, multicore `Domain`s, `Atomic`s, GADTs, row-polymorphic variants/objects, and applicative/generative functors; OCaml 5.3 `match ... with effect` arms and UTF-8 identifiers; OCaml 5.4 labeled tuples, immutable `iarray`, and interior `[@atomic]` record fields; and OCaml 5.5.2 polymorphic parameters and modular explicits. It ships with a brand-new, clean-room **71-unit `stdlib/` and companion library suite** targeting **OCaml 5.0–5.5.2** APIs (`Stdlib`, `Effect`, `Domain`, `Atomic`, `Dynarray` [5.2], `Iarray`/`Pair`/`Pqueue`/`Repr`/`Atomic.Loc` [5.4], Two-Way `String`/`Bytes` search [5.5], and `OSEC-2026-21..26`-hardened `Unix`, `Str`, `Threads`, and `Runtime_events`, pre-indexed with `.ocmi`/`.ocmx` cross-module inlining summaries), and compiles to first-class **Windows MSVC** (`x86_64-pc-windows-msvc` & `aarch64-pc-windows-msvc` PE/COFF with `cl.exe`/`clang-cl.exe`, `link.exe`/`lld-link.exe`, Win32 `FlsAlloc`/TEB fibers, `.pdata` unwinding, and `CodeView` `.pdb` symbols), **Linux ELF** (`x86_64` & `aarch64`), **macOS Mach-O** (`aarch64` & `x86_64`), and **five WebAssembly (WASM) targets** (`wasm32-wasip1`, `wasm32-wasip1-threads` shared-memory multicore, `wasm32-wasip2` Component Model + `.wit`, `wasm32-unknown-unknown` Browser/Node ESM `.mjs`/TypeScript `.d.ts`, and `wasm64-unknown-unknown` Memory64, plus `olang-frontend.wasm` & `olang-check.wasm`) under the **`Apache-2.0 WITH LLVM-exception`** license.
+**`olang`** is a clean-room **OCaml 5.0–5.5.2** compiler, multi-level MLIR optimizer, LLVM 23 native & WebAssembly code generator, fast portable bytecode compiler/VM/REPL/time-travel debugger (`olang-bc`), OCaml Platform developer & LSP tooling suite (`olang-tools`), multicore/fiber/GC runtime (`olang-rt`), pure-Rust WebAssembly compiler frontend (`olang-frontend-wasm`), newly authored 80-unit standard & companion library suite (`stdlib/`), and differential verification harness written in **Rust** atop **LLVM / MLIR 23** (`melior` + `mlir-sys`). Modeled on the architecture and testing discipline of **[LLVM Flang](https://flang.llvm.org/)** (`flang`, `flang -fc1`, `HLFIR` → `FIR`, `fir-opt`, `flang-rt`, `llvm-lit`, and `FileCheck`), `olang` targets the full **OCaml 5.0, 5.1, 5.2, 5.3, 5.4, and 5.5 (`5.5.2`)** language series—spanning OCaml 5.0 deep/shallow algebraic effect handlers, multicore `Domain`s, `Atomic`s, GADTs, row-polymorphic variants/objects, and applicative/generative functors; OCaml 5.3 `match ... with effect` arms and UTF-8 identifiers; OCaml 5.4 labeled tuples, immutable `iarray`, and interior `[@atomic]` record fields; and OCaml 5.5.2 polymorphic parameters, modular explicits, and `let type` local generative types. It ships with a brand-new, clean-room **80-unit `stdlib/` and companion library suite** targeting **OCaml 5.0–5.5.2** APIs (`Stdlib`, `Complex`, `Type`, `Oo`, `MoreLabels`, `StdLabels`, `Std_exit`, `Effect`, `Domain`, `Atomic`, `Dynarray` [5.2], `Iarray`/`Pair`/`Pqueue`/`Repr`/`Atomic.Loc` [5.4], Two-Way & edit-distance `String`/`Bytes` search [5.5], and `OSEC-2026-21..26`-hardened `Unix`, `Str`, `Thread`/`Event`, `Dynlink`, and `Runtime_events`, pre-indexed with SHA-256-verified `.ocmi` interfaces and `.ocmx` cross-module inlining summaries), and compiles to first-class **Windows MSVC** (`x86_64-pc-windows-msvc` & `aarch64-pc-windows-msvc` PE/COFF with `cl.exe`/`clang-cl.exe`, `link.exe`/`lld-link.exe`, Win32 `FlsAlloc`/TEB fibers, `.pdata` unwinding, and `CodeView` `.pdb` symbols), **Linux & BSD ELF** (`x86_64`, `aarch64`, `riscv64`, `s390x`, and `ppc64le`, default ASLR PIE), **macOS Mach-O** (`aarch64` & `x86_64`), and **five WebAssembly (WASM) targets** (`wasm32-wasip1`, `wasm32-wasip1-threads` shared-memory multicore, `wasm32-wasip2` Component Model + `.wit`, `wasm32-unknown-unknown` Browser/Node ESM `.mjs`/TypeScript `.d.ts`, and `wasm64-unknown-unknown` Memory64, plus `olang-frontend.wasm` & `olang-check.wasm`) under the **`Apache-2.0 WITH LLVM-exception`** license.
 
 | Property | Details |
 | :--- | :--- |
-| **Source Language** | OCaml `5.0`–`5.5.2` (`.ml` implementations, `.mli` interfaces, `.c` `<caml/*.h>` FFI stubs, `.wit` component interfaces) |
-| **Clean-Room `stdlib/`** | New 71-unit `Apache-2.0 WITH LLVM-exception` standard & companion libraries targeting OCaml `5.0`–`5.5.2` (`Stdlib`, `Effect`, `Domain`, `Dynarray`, `Iarray`, `Pair`, `Pqueue`, `Repr`, `Unix`, `Str`, `Threads`, `Runtime_events`) |
-| **Implementation Language** | Rust (Edition 2024, 20-crate workspace, strict typestate & hexagonal port architecture) |
-| **Native Host Targets** | Windows MSVC (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` PE/COFF + `.pdb`), Linux ELF (`x86_64`, `aarch64`), macOS Mach-O (`aarch64`, `x86_64`) |
+| **Source Language** | OCaml `5.0`–`5.5.2` (`.ml` implementations, `.mli` interfaces, `.mll` lexers, `.mly` grammars, `.c` `<caml/*.h>` FFI stubs, `.wit` component interfaces) |
+| **Clean-Room `stdlib/`** | New 80-unit `Apache-2.0 WITH LLVM-exception` standard & companion libraries targeting OCaml `5.0`–`5.5.2` (`Stdlib`, `Complex`, `Type`, `Oo`, `Effect`, `Domain`, `Dynarray`, `Iarray`, `Pair`, `Pqueue`, `Repr`, `Unix`, `Str`, `Thread`/`Event`, `Dynlink`, `Runtime_events`) |
+| **Implementation Language** | Rust (Edition 2024, 22-crate workspace, strict typestate & hexagonal port architecture) |
+| **Native Host Targets** | Windows MSVC (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc` PE/COFF + `.pdb`), Linux & BSD ELF (`x86_64`, `aarch64`, `riscv64`, `s390x`, `ppc64le`, default PIE), macOS Mach-O (`aarch64`, `x86_64`) |
 | **WebAssembly Targets & SDK** | `wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`, `--emit-js` (`.mjs`/`.d.ts`), `--emit-wit` (`.wit`), plus `olang-frontend.wasm` & `olang-check.wasm` |
-| **Compiler Backend & Dialects** | LLVM 23 & MLIR 23 (`melior` `0.29`, `mlir-sys` `230`, IRDL `hloml` & `oml` dialects, native `gc.statepoint` stackmaps, Wasm `WasmLinearShadowStack` + `return_call` + SIMD128) |
-| **Runtime (`olang-rt`)** | `libolang_rt.a` / `olang_rt.lib`: OS TLS, Win32 `FlsAlloc` & WASI-threads domains, pooled `2 MiB` nurseries, `32 KiB` `BiBOP` slab/bitmap major GC, native & Asyncify fibers, `<caml/*.h>` C FFI |
-| **Verification Stack** | `llvm-lit` + `FileCheck` + `wasmtime` & Node.js end-to-end suites (`185/185`), black-box `ocamlopt.opt` `5.5.2` native & Wasmtime differential oracles, deterministic 1,000-seed native & 500-seed WASM fuzzers |
+| **Compiler Backend & Dialects** | LLVM 23 & MLIR 23 (`melior` `0.29`, `mlir-sys` `230`, IRDL `hloml` & `oml` dialects, `[@tail_mod_cons]`, flat `float` records, native `gc.statepoint` stackmaps, Wasm `WasmLinearShadowStack` + `return_call` + SIMD128) |
+| **Bytecode & Platform Tools** | `olang-bc` (`olangc`/`olangrun` sub-`5ms` bytecode, `olang-repl`, time-travel `olang-debug`) & `olang-tools` (`olang-lex`, `olang-yacc`, `olang-dep`, `olang-objinfo`, comment-preserving `olang-fmt`, `olang-doc`, `olang-lsp`) |
+| **Runtime (`olang-rt`)** | `libolang_rt.a` / `olang_rt.lib`: OS TLS, Win32 `FlsAlloc` & WASI-threads domains, pooled `2 MiB` nurseries, `32 KiB` `BiBOP` slab/bitmap STW major GC, `Gc.Memprof`, POSIX signals, native & Asyncify fibers, 24 `<caml/*.h>` C FFI headers |
+| **Verification Stack** | `llvm-lit` + `FileCheck` + `wasmtime` & Node.js end-to-end suites (`190/190`), black-box `ocamlopt.opt` `5.5.2` native & Wasmtime differential oracles, deterministic 1,000-seed native & 500-seed WASM fuzzers |
 | **Benchmarks** | [`BENCHMARKS.md`](BENCHMARKS.md) — 8-workload native (`0.34x`) & WebAssembly `wasmtime` (`0.48x`) `hyperfine` suites vs. `ocamlopt.opt` `5.5.2` |
 | **License** | [`Apache-2.0 WITH LLVM-exception`](LICENSE) across 100% of tracked files ([REUSE](REUSE.toml)-compliant) |
 
@@ -38,6 +39,8 @@
    - [`olang` — Native & WebAssembly OCaml 5.5.2 Compiler & Linker Driver](#olang--native--webassembly-ocaml-552-compiler--linker-driver)
    - [`olang-opt` — MLIR Dialect Optimizer & Diagnostic Verifier](#olang-opt--mlir-dialect-optimizer--diagnostic-verifier)
    - [`olang-fc1` — Compiler Frontend Phase Driver](#olang-fc1--compiler-frontend-phase-driver)
+   - [`olang-bc` — Fast Bytecode Compiler (`olangc`), Portable VM (`olangrun`), REPL & Time-Travel Debugger](#olang-bc--fast-bytecode-compiler-olangc-portable-vm-olangrun-repl--time-travel-debugger)
+   - [`olang-tools` — Lex/Yacc Generators, Dependency Analyzer, Artifact Inspector, Formatter, Docgen & LSP](#olang-tools--lexyacc-generators-dependency-analyzer-artifact-inspector-formatter-docgen--lsp)
    - [`olang-test` — Unified LIT, Oracle, Corpus, Fuzzer & Audit Harness](#olang-test--unified-lit-oracle-corpus-fuzzer--audit-harness)
 8. [WebAssembly (WASM) Targets, Optimization, Host Bindings & Browser Frontend SDK](#webassembly-wasm-targets-optimization-host-bindings--browser-frontend-sdk)
    - [Supported WebAssembly Target Profiles](#supported-webassembly-target-profiles)
@@ -73,7 +76,7 @@ The reference OCaml native compiler (`ocamlopt`) lowers typed Lambda/Flambda IR 
 
 1. **Compile-Time Typestates**: Invalid state transitions are unrepresentable at compile time. For example, `MlirEngine<Unregistered>` cannot parse or verify OCaml MLIR modules until `.register_olang_dialects()` transitions it to `MlirEngine<DialectsRegistered>`. Likewise, external corpus archives progress linearly through `DownloadedArchive<Unverified>` → `DownloadedArchive<Sha256Verified>` → `AuditedSuite<SpdxVerified>` → `StagedSuite`.
 2. **Hexagonal Ports & Deterministic Testability**: Filesystem access (`FsPort`), subprocess execution (`ProcessPort`), HTTP archive retrieval (`HttpArchivePort`), MLIR context management (`MlirBackendPort`), LLVM 23 target code generation (`LlvmTargetPort`), and runtime arena/thread/fiber primitives (`OsMemoryPort`, `OsSyncPort`, `FiberArchPort`) are abstracted behind explicit traits, enabling deterministic in-memory simulation alongside real OS integration tests.
-3. **Single Unified Error Type**: All 20 workspace crates return `OlangResult<T> = Result<T, OlangError>`, backed by one exhaustive, structured error enum (`olang-error`) derived via `derive_more`—with zero dynamic error boxing (`anyhow`, `eyre`, `Box<dyn Error>`) and zero panics/unwraps.
+3. **Single Unified Error Type**: All 22 workspace crates return `OlangResult<T> = Result<T, OlangError>`, backed by one exhaustive, structured error enum (`olang-error`) derived via `derive_more`—with zero dynamic error boxing (`anyhow`, `eyre`, `Box<dyn Error>`) and zero panics/unwraps.
 
 ---
 
@@ -127,7 +130,7 @@ Modeled on `flang -fc1` and `clang -cc1`, the `olang-fc1` frontend driver expose
 | `-emit-oml` | `emit-oml` | Representation & GC lowering to the Low-Level OCaml 5 MLIR dialect (`oml`) |
 | `-emit-llvm-dialect` | `emit-llvm-dialect` | Final MLIR conversion to the `llvm` dialect for native code generation |
 
-> **Release-Readiness Status**: All 20 workspace crates, the `hloml` and `oml` IRDL dialects and multi-level optimization passes (`olang-lower-hloml`, `olang-lower-oml`, `olang-opt`), the LLVM 23 native & 5-target WebAssembly code generator (`olang-codegen`), the multicore/GC/fiber/`<caml/*.h>` runtime (`olang-rt`), the pure-Rust WebAssembly compiler frontend & ES Module SDK (`olang-frontend-wasm`), the 71-unit clean-room standard library (`stdlib/`), the top-level native/WebAssembly compiler & linker driver (`olang`), and the full differential verification stack (`olang-test`, `olang-oracle`, `olang-fuzz-gen`, `olang-corpus`) are **complete and verified** against `ocamlopt.opt` `5.5.2` across Linux, macOS, Windows MSVC, Wasmtime, and Node.js.
+> **Release-Readiness Status**: All 22 workspace crates, the `hloml` and `oml` IRDL dialects and multi-level optimization passes (`olang-lower-hloml`, `olang-lower-oml`, `olang-opt`), the LLVM 23 native & 5-target WebAssembly code generator (`olang-codegen`), the multicore/GC/fiber/`<caml/*.h>` runtime (`olang-rt`), the fast bytecode compiler/VM/REPL/time-travel debugger (`olang-bc`), the OCaml Platform lexer/parser/formatter/docgen/LSP suite (`olang-tools`), the pure-Rust WebAssembly compiler frontend & ES Module SDK (`olang-frontend-wasm`), the 80-unit clean-room standard library (`stdlib/`), the top-level Dune-compatible native/WebAssembly compiler & archive/plugin linker driver (`olang`), and the full differential verification stack (`olang-test`, `olang-oracle`, `olang-fuzz-gen`, `olang-corpus`) are **complete and verified** against `ocamlopt.opt` `5.5.2` across Linux, macOS, Windows MSVC, Wasmtime, and Node.js.
 
 ---
 
@@ -243,25 +246,27 @@ module {
 
 ## Workspace Architecture & Crate Reference
 
-`olang` is organized as a 20-crate Cargo workspace (`resolver = "3"`, Rust Edition 2024):
+`olang` is organized as a 22-crate Cargo workspace (`resolver = "3"`, Rust Edition 2024):
 
 | Crate | Kind | Role in the Compiler, Runtime & Harness |
 | :--- | :--- | :--- |
-| [`olang-error`](crates/olang-error) | Library | Workspace-wide `OlangError` enum & `OlangResult<T>` derived via `derive_more` (`Display`, `Error`, `From`) |
+| [`olang-error`](crates/olang-error) | Library | Workspace-wide `OlangError` enum & `OlangResult<T>` derived via `derive_more` (`Display`, `Error`, `From`), plus all 74 OCaml warning codes (`OcamlWarningNumber`, `WarningFilterSet` `-w`/`-warn-error`) |
 | [`olang-types`](crates/olang-types) | Library | Validated domain newtypes: source/MLIR/sandbox paths, spans, OCaml 5 ABI primitives (`OcamlInt63`, `GcHeaderWord`, `BlockTag`, `PolyVariantTagHash`), native & WebAssembly target/feature/memory models, compiler modes, and SHA-256/SPDX provenance types |
 | [`olang-ports`](crates/olang-ports) | Library | Hexagonal boundary traits (`FsPort`, `ProcessPort`, `HttpArchivePort`) with production OS adapters (`StdFs`, `OSProcessRunner`, `CurlProcessFetcher`) and deterministic test doubles |
 | [`olang-quality`](crates/olang-quality) | Library | Automated workspace auditors for SPDX headers & `SPEC:` anchors (`spdx`), 100% Rust/Python/PowerShell/IRDL/C/`stdlib`/`.mjs`/`.d.ts`/`.wat`/`.wit` documentation (`doc_audit`), token-stream & `Cargo.lock` hygiene (`hygiene`), and 100% branch coverage (`coverage_audit`) |
 | [`olang-mlir`](crates/olang-mlir) | Library | Typestate `melior` + LLVM/MLIR 23 engine (`Unregistered` → `DialectsRegistered`), `PersistentMlirSession`, C-API `LlvmDialectBuilder`, and builders embedding `hloml.irdl.mlir` and `oml.irdl.mlir` |
 | [`olang-opt`](crates/olang-opt) | Lib + Bin | MLIR dialect pass runner (`--hloml-canonicalize`, `--hloml-sroa-refs`, `--hloml-stack-alloc`, `--hloml-opt`, `--convert-hloml-to-oml`, `--oml-opt`, `--convert-oml-to-llvm`, `--convert-oml-to-llvm-statepoints`, `--O2`), roundtrip verifier, and `// -----` diagnostic checker (cf. Flang `fir-opt`) |
-| [`olang-fc1`](crates/olang-fc1) | Lib + Bin | Compiler frontend phase driver accepting `.ml`/`.mli` inputs, `-I <dir>`, `-o <path>`, `--version`, `--hloml-stack-alloc`, and phase flags `-E` through `-emit-llvm-dialect` (cf. `flang -fc1`) |
-| [`olang-frontend-wasm`](crates/olang-frontend-wasm) | Lib (`cdylib` + `rlib`) + Bin | Pure-Rust OCaml 5.5.2 compiler frontend compiled to WebAssembly: `olang_frontend_wasm.wasm` + zero-dependency `OlangFrontend` Browser/Node ES Module & TypeScript SDK (`js/olang-frontend.{mjs,d.ts}`) and standalone `olang-check` / `olang-check.wasm` WASI CLI embedding all 71 `stdlib/*.mli` interfaces |
-| [`olang-syntax`](crates/olang-syntax) | Library | Clean-room OCaml 5.5.2 `#line` preprocessor (`-E`), UTF-8 lexer (`-dump-tokens`), arena AST, recursive-descent/Pratt parser, and canonical pretty-printer (`-fdebug-unparse`) |
-| [`olang-sema`](crates/olang-sema) | Library | OCaml 5.5.2 lexical/symbol resolver, Hindley-Milner/GADT/row/object/functor/5.5 modular-explicit typechecker, Maranget exhaustiveness analyzer, and `.ocmi` interface codec |
-| [`olang-lower-hloml`](crates/olang-lower-hloml) | Library | Typed AST to `hloml` MLIR lowerer (`-emit-hloml`): Maranget pattern-matrix compiler, closure/`~lbl`/`?opt`/`let rec` lifting, `.ocmx`-guided direct calls, module/functor/object/`[@@unboxed]` lowering, and `[@@wasm_export]`/`[@@wasm_import]` C-ABI wrapper synthesis |
-| [`olang-lower-oml`](crates/olang-lower-oml) | Library | Mid-end `hloml` optimizations (`ref`/tuple SROA, effect fusion, functor/closure specialization, stack promotion), `hloml -> oml` lowering, `oml` barrier/alloc/safepoint/`floatarray` passes, and `oml -> llvm` (`gc.statepoint` native & `WasmLinearShadowStack` + `return_call` + native Wasm EH) conversion |
-| [`olang-codegen`](crates/olang-codegen) | Library | LLVM 23 native & 5-target WebAssembly backend (`LlvmTargetPort`), `RewriteStatepointsForGC`, ThinLTO, DWARF v4 / `CodeView` PDB debug info (`-g`), `.ll`/`.s`/`.o` emission, and `.ocmx` cross-module summary codec |
-| [`olang-rt`](crates/olang-rt) | Lib + Staticlib | Clean-room OCaml 5.5.2 runtime (`libolang_rt.a` / `olang_rt.lib`): OS TLS & WASI-threads `Domain`/STW GC, pooled `2 MiB` nurseries, `32 KiB` `BiBOP` slab/bitmap `MajorHeap`, StackMap v3 `FrametableRegistry` & `WasmLinearShadowStack`, native & Asyncify continuation fibers, `Lazy`/`Weak`/`Ephemeron`/`Marshal`/`Runtime_events`, and `<caml/*.h>` C FFI |
-| [`olang-driver`](crates/olang-driver) | Lib + Bin | Top-level `olang` native & WebAssembly compiler driver: Kahn dependency DAG sorter, `stdlib-stat-index.bin` cached `stdlib` archive builder, `.c` FFI stub compiler, `wasm-ld`/`wasm-component-ld` + Binaryen `wasm-opt`/`--asyncify` + Split-DWARF pipeline, and `.mjs`/`.d.ts`/`.wit` host bindings generator |
+| [`olang-fc1`](crates/olang-fc1) | Lib + Bin | Compiler frontend phase driver accepting `.ml`/`.mli` inputs, `-I <dir>`, `-o <path>`, `-pp`/`-ppx`, `--version`, `--hloml-stack-alloc`, and phase flags `-E` through `-emit-llvm-dialect` (cf. `flang -fc1`) |
+| [`olang-frontend-wasm`](crates/olang-frontend-wasm) | Lib (`cdylib` + `rlib`) + Bin | Pure-Rust OCaml 5.5.2 compiler frontend compiled to WebAssembly: `olang_frontend_wasm.wasm` + zero-dependency `OlangFrontend` Browser/Node ES Module & TypeScript SDK (`js/olang-frontend.{mjs,d.ts}`) and standalone `olang-check` / `olang-check.wasm` WASI CLI embedding all 80 `stdlib/*.mli` interfaces |
+| [`olang-syntax`](crates/olang-syntax) | Library | Clean-room OCaml 5.5.2 `#!` shebang & `#line` preprocessor (`-E`), UTF-8 lexer (`-dump-tokens`), `KEYWORD%ext` & `{%ext\|...\|}` extensions, arena AST, recursive-descent/Pratt parser, canonical unparser (`-fdebug-unparse`), and comment-preserving formatter (`format.rs`) |
+| [`olang-sema`](crates/olang-sema) | Library | OCaml 5.5.2 lexical/symbol resolver, sound Hindley-Milner/GADT/`let type`/variance/injectivity/`private`/row/object/functor/5.5 modular-explicit typechecker, `format6` validator, Maranget exhaustiveness analyzer, and SHA-256 assumption-checked `.ocmi` interface codec |
+| [`olang-lower-hloml`](crates/olang-lower-hloml) | Library | Typed AST to `hloml` MLIR lowerer (`-emit-hloml`): Maranget pattern-matrix compiler, `[@tail_mod_cons]` destination-passing lowering, flat `Double_array_tag` float records, closure/`~lbl`/`?opt`/`let rec` lifting, `.ocmx`-guided direct calls, module/functor/object/`[@@unboxed]` lowering, and `[@@wasm_export]`/`[@@wasm_import]` C-ABI wrapper synthesis |
+| [`olang-lower-oml`](crates/olang-lower-oml) | Library | Mid-end `hloml` optimizations (`ref`/tuple SROA, effect fusion, functor/closure specialization, stack promotion), `hloml -> oml` lowering (closed `caml_*` C primitive table & GC-framed `[@unboxed]` C calls), `oml` barrier/alloc/safepoint/`floatarray` passes, and `oml -> llvm` (`gc.statepoint` native & `WasmLinearShadowStack` + `return_call` + native Wasm EH) conversion |
+| [`olang-codegen`](crates/olang-codegen) | Library | LLVM 23 native (`x86_64`, `aarch64`, `riscv64`, `s390x`, `ppc64le`, default ELF PIE) & 5-target WebAssembly backend (`LlvmTargetPort`), `RewriteStatepointsForGC`, ThinLTO, real `.ml`-span DWARF v4 / `CodeView` PDB debug info (`-g`), `.ll`/`.s`/`.o` emission, and `.ocmx` cross-module summary codec |
+| [`olang-rt`](crates/olang-rt) | Lib + Staticlib | Clean-room OCaml 5.5.2 runtime (`libolang_rt.a` / `olang_rt.lib`): OS TLS & WASI-threads `Domain`/STW GC, pooled `2 MiB` nurseries, `32 KiB` `BiBOP` slab/bitmap `MajorHeap`, `Gc.Memprof`, POSIX signals, StackMap v3 `FrametableRegistry` (ASLR PIE slide) & `WasmLinearShadowStack`, native & Asyncify continuation fibers, `Lazy`/`Weak`/`Ephemeron`/intext `Marshal`/`Runtime_events`/`Unix`, and 24 `<caml/*.h>` C FFI headers |
+| [`olang-driver`](crates/olang-driver) | Lib + Bin | Top-level `olang` Dune/opam-compatible native & WebAssembly compiler driver: `-config`/`-where`/`-vnum`, `-open`/`-no-alias-deps`/`-opaque`/`-H`, `.cmxa` (`-a`) & `.cmxs` (`-shared`) archives, `-pack`, `-output-obj*`, `-ppx`/`-pp`, AST-scoped Kahn dependency DAG sorter, `stdlib-stat-index.bin` cached `stdlib` builder, `.c` FFI compiler, `wasm-ld`/`wasm-opt`, and `.mjs`/`.d.ts`/`.wit` bindings generator |
+| [`olang-bc`](crates/olang-bc) | Lib + Bin | Fast single-pass OCaml 5.5.2 bytecode compiler (`olangc` emitting SHA-256-verified `.ocmo`/`.ocma` & `#!` executables), portable VM (`olangrun`), stateful incremental interactive toplevel (`olang-repl`), and checkpoint time-travel debugger (`olang-debug` with `backstep` / `reverse_continue`) |
+| [`olang-tools`](crates/olang-tools) | Lib + Bin | Clean-room OCaml Platform developer suite: `olang-lex` (`.mll` DFA generator), `olang-yacc` (`.mly` LALR(1) generator), `olang-dep` (Makefile/module dependency analyzer), `olang-objinfo` (`.ocmi`/`.ocmx`/`.cmxa`/`.ocmt`/`.ocmo`/`.ocma` inspector), `olang-fmt` (comment-preserving formatter), `olang-doc` (HTML/Markdown doc generator), and `olang-lsp` (JSON-RPC 2.0 Language Server) |
 | [`olang-lit-tools`](crates/olang-lit-tools) | Library | Pure-Rust nested-comment/raw-string-aware OCaml comment lexer and Flang-style `check-errors`, `check-symbols`, `check-cmi`, and native + Wasmtime/Node `lit.site.cfg.py` drivers |
 | [`olang-oracle`](crates/olang-oracle) | Library | Isolated-sandbox black-box OCaml 5.5.2 differential oracle (`ocamlc.opt` vs. `ocamlopt.opt` calibration and `olang` native & `wasmtime` WASI vs. `ocamlopt.opt` comparison) |
 | [`olang-corpus`](crates/olang-corpus) | Library | Typestate lockfile manager fetching, SHA-256-verifying, SPDX-auditing, and staging permissive third-party OCaml 5 suites under `target/corpus/` |
@@ -277,7 +282,7 @@ olang/
 ├── .cargo/config.toml         # Default LLVM/MLIR 23 prefix & per-target wasm32-* codegen features
 ├── .github/workflows/ci.yml   # 6-OS native + 5-target WebAssembly CI, differential oracles & 11-archive releases
 ├── .pre-commit-config.yaml    # PyPI pre-commit hooks (fmt, build, lint, test, README shields)
-├── Cargo.toml                 # 20-crate workspace manifest & strict rustc/rustdoc/clippy lints
+├── Cargo.toml                 # 22-crate workspace manifest & strict rustc/rustdoc/clippy lints
 ├── BENCHMARKS.md              # Live native & WebAssembly (wasmtime) benchmarks vs. ocamlopt 5.5.2
 ├── LICENSE                    # Full Apache License 2.0 with LLVM Exceptions text
 ├── README.md                  # Project documentation
@@ -290,7 +295,7 @@ olang/
 │   └── suite/                 # 8 clean-room OCaml 5.5.2 benchmark workloads (01..08)
 ├── corpus/
 │   └── manifest.toml          # Lockfile (commit + SHA-256 + SPDX) for out-of-tree OCaml 5 suites
-├── crates/                    # All 20 first-party Rust crates + `<caml/*.h>` headers + `olang-frontend.{mjs,d.ts}` + 100%-coverage tests
+├── crates/                    # All 22 first-party Rust crates + 24 `<caml/*.h>` headers + `olang-frontend.{mjs,d.ts}` + 100%-coverage tests
 ├── dialects/
 │   ├── hloml.irdl.mlir        # High-Level OCaml 5 MLIR dialect specification (IRDL)
 │   └── oml.irdl.mlir          # Low-Level OCaml 5 runtime/GC/fiber MLIR dialect specification (IRDL)
@@ -304,12 +309,13 @@ olang/
 │   ├── 06-effects-and-fibers.md
 │   ├── 07-domains-atomics-and-memory-model.md
 │   ├── 08-runtime-representation-and-ffi.md
-│   └── 09-stdlib-and-system-libraries.md
-├── stdlib/                    # Clean-room OCaml 5.5.2 standard & companion libraries (71 units + BUILD_ORDER.md)
+│   ├── 09-stdlib-and-system-libraries.md
+│   └── 10-artifacts-build-and-platform-tools.md
+├── stdlib/                    # Clean-room OCaml 5.5.2 standard & companion libraries (80 units + BUILD_ORDER.md)
 └── tests/
     ├── lit.cfg.py             # Primary llvm-lit suite configuration
     ├── lit.site.cfg.py.in     # Template instantiated by `olang-test configure-lit`
-    ├── conformance/           # 117 end-to-end differential oracle execution tests across 16 suites
+    ├── conformance/           # 118 end-to-end differential oracle execution tests across 16 suites
     │   ├── 01_primitives_and_literals/
     │   ├── 02_algebraic_types_and_patterns/
     │   ├── 03_functions_closures_and_recursion/
@@ -326,7 +332,7 @@ olang/
     │   ├── 13_ocaml53_effect_syntax_and_utf8/
     │   ├── 14_ocaml54_labeled_tuples_iarray_atomic_fields/
     │   └── 15_ocaml55_modular_explicits_poly_params_ext_types/
-    └── lit/                   # Flang-structured compiler phase, MLIR dialect & WebAssembly LIT suites (68 tests)
+    └── lit/                   # Flang-structured compiler phase, MLIR dialect, platform tooling & WebAssembly LIT suites (72 tests)
         ├── Driver/            # CLI flag & phase routing tests
         ├── Evaluate/          # Constant folding, exhaustiveness & GADT refutation tests
         ├── HLOML/             # High-level dialect roundtrip, optimization & diagnostic LIT tests
@@ -379,7 +385,7 @@ olang/
 ### Build, Lint & Test
 
 ```sh
-# Build all workspace crates and CLI binaries (olang, olang-opt, olang-fc1, olang-check, olang-test)
+# Build all workspace crates and CLI binaries (olang, olang-opt, olang-fc1, olang-bc, olang-tools, olang-check, olang-test)
 cargo build --workspace
 
 # Cross-compile WebAssembly runtime static archives and pure-Rust WebAssembly frontend artifacts
@@ -391,7 +397,7 @@ cargo build --release -p olang-frontend-wasm --bin olang-check --target wasm32-w
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --document-private-items
 
-# Execute all Rust unit and integration tests across all 20 crates
+# Execute all Rust unit and integration tests across all 22 crates
 cargo test --workspace
 ```
 
@@ -427,16 +433,23 @@ cargo run -p olang-driver -- -S -O3 -o unit.s unit.ml
 
 | Flag | Description |
 | :--- | :--- |
-| `-version`, `--version`, `-vnum` | Print the `olang` version string |
-| `-o <path>` | Write compiled executable, `.wasm`, object, assembly, LLVM IR, MLIR, or `.ocmi` to `<path>` |
-| `-c` | Compile `.mli` → `.ocmi`, `.ml` → `.o` + `.ocmi` + `.ocmx`, or `.c` → `.o` without linking |
+| `-version`, `--version` / `-vnum` | Print the full `olang` version banner (`-version`) or exact OCaml compatibility version `"5.5.2"` (`-vnum`) |
+| `-where` / `-config` / `-config-var <key>` | Print `stdlib` installation path, full `ocamlopt -config` key-value table, or a single configuration variable (for `dune` / `opam`) |
+| `-o <path>` | Write compiled executable, `.cmxa`/`.cmxs`, `.wasm`, object, assembly, LLVM IR, MLIR, or `.ocmi` to `<path>` |
+| `-c` | Compile `.mli` → `.ocmi`, `.ml` → `.o` + `.ocmi` + `.ocmx`, or `.c` → `.o` without linking (retaining `.s` when combined with `-c -S`) |
+| `-a` / `-shared` / `-pack` / `-for-pack <P>` | Build `.cmxa` + static library archive (`-a`), dynamically loadable `.cmxs` shared plugin (`-shared`), or packed composite module (`-pack` / `-for-pack`) |
+| `-output-obj` / `-output-complete-obj` | Emit embeddable native object/archive/shared library exporting `caml_startup` / `caml_shutdown` for C/C++/Rust host applications |
 | `-S` / `-emit-llvm` | Emit target native/WebAssembly assembly (`.s`) or textual LLVM 23 IR (`.ll`) |
 | `-emit-hloml` / `-emit-oml` / `-emit-llvm-dialect` | Emit verified `hloml`, `oml`, or MLIR `llvm` dialect IR |
-| `-E` / `-pp <cmd>` / `-dump-tokens` / `-fdebug-unparse` | Preprocess, run an external source filter, dump tokens, or canonically unparse |
-| `-emit-cmi` / `-I <dir>` / `-nostdlib` | Emit `.ocmi` interface, add `.ocmi`/`.ocmx` search path, or disable automatic `stdlib` linking |
+| `-E` / `-pp <cmd>` / `-ppx <cmd>` / `-dump-tokens` / `-fdebug-unparse` | Preprocess, run external text (`-pp`) or AST (`-ppx`) rewriters, dump tokens, or canonically unparse |
+| `-emit-cmi` / `-bin-annot` / `-cmi-file <path>` | Emit `.ocmi` interface, emit `.ocmt` binary typed annotations (`-bin-annot`), or check `.ml` against an explicit `.ocmi` (`-cmi-file`) |
+| `-I <dir>` / `-I +<lib>` / `-H <dir>` / `-nostdlib` | Add visible (`-I`), `stdlib`-relative (`-I +unix`), or OCaml 5.2+ hidden transitive (`-H`) `.ocmi`/`.ocmx` search paths, or disable `stdlib` linking |
+| `-open <Module>` / `-no-alias-deps` / `-opaque` | Implicitly open `<Module>`, defer alias-only dependencies (`dune` wrapped libraries), or compile against opaque interfaces |
+| `-impl <file>` / `-intf <file>` / `-intf-suffix <ext>` | Treat arbitrary source paths (e.g. `foo.pp.ml`) as implementation or interface units |
+| `-linkall` / `-ccopt <arg>` / `-cclib <arg>` / `-no-pie` | Retain all linked units and `@<Unit>__init` initializers, forward C compiler/linker flags, or opt out of default ELF ASLR PIE |
 | `-O0`, `-O1`, `-O2`, `-O3` | Select MLIR + LLVM 23 optimization pipeline (default `-O2`) |
-| `-g` / `-gcodeview` / `-gdwarf-4` | Emit target-native debug info (`CodeView` `.debug$H` GHASH + `.pdb` on Windows MSVC; DWARF v4 on Linux, macOS, and WebAssembly) |
-| `--target <triple>` (or `--target=<triple>`) | Target Linux ELF, macOS Mach-O, Windows MSVC (`x86_64`/`aarch64-pc-windows-msvc`), or WebAssembly (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`) |
+| `-g` / `-gcodeview` / `-gdwarf-4` | Emit target-native debug info (`CodeView` `.debug$H` GHASH + `.pdb` on Windows MSVC; real `.ml`-span DWARF v4 on Linux, macOS, and WebAssembly) |
+| `--target <triple>` (or `--target=<triple>`) | Target Linux/BSD ELF (`x86_64`, `aarch64`, `riscv64`, `s390x`, `ppc64le`), macOS Mach-O, Windows MSVC (`x86_64`/`aarch64-pc-windows-msvc`), or WebAssembly (`wasm32-wasip1`, `wasm32-wasip1-threads`, `wasm32-wasip2`, `wasm32-unknown-unknown`, `wasm64-unknown-unknown`) |
 | `-flto=thin` / `-flto` (`-flto=full`) / `-fno-lto` | Enable LLVM 23 ThinLTO (including `wasm-ld --lto-O3 --thinlto-cache-dir=...`, ELF `ld.lld`, Mach-O `ld`, and MSVC `lld-link`) or FullLTO |
 | `-march=x86-64-v3` / `-march=arm64-neon-lse` / `-march=wasm-simd128` / `-march=wasm-relaxed-simd` / `-march=native` / `-mcpu=<cpu>` | Select target vectorization/atomics policy (`AVX2`+`FMA3`, ARMv8.1 `LSE`, Wasm `+simd128`+`+tail-call`, Wasm `+relaxed-simd`, host-native, or explicit CPU) |
 | `--wasm-exec-model=command\|reactor` (`-mexec-model=...`) | Override WebAssembly execution model (`command` `_start` default on WASI; `reactor` `_initialize` default on `*-unknown-unknown`) |
@@ -450,8 +463,8 @@ cargo run -p olang-driver -- -S -O3 -o unit.s unit.ml
 | `--wasi-sysroot=<dir>` | Override `wasi-sdk` sysroot path (auto-discovered from `WASI_SYSROOT` and `WASI_SDK_PATH`) |
 | `-fprofile-generate[=<dir>]` / `-fprofile-use=<path.profdata>` | Instrument binaries for LLVM 23 IR PGO or optimize with a merged `.profdata` profile |
 | `-fuse-ld=lld\|link` / `-mscrt=md\|mt` | Select LLVM `lld` (`ld.lld` on ELF, `lld-link.exe` vs. Microsoft `link.exe` on Windows MSVC) and dynamic `/MD` vs. static `/MT` Universal CRT |
-| `-w <spec>` / `-warn-error <spec>` | Configure OCaml warning filters and fatal warning promotion |
-| `unix.cmxa`/`.cma`, `str.cmxa`/`.cma`, `threads.cmxa`/`.cma`, `runtime_events.cmxa`/`.cma`, `.c`, `.o`/`.obj`, `.a`/`.lib`, `.wasm`, `.wit` | Link clean-room OCaml 5.5.2 companion system libraries, C FFI stubs, native/Wasm objects & archives, and WASI 0.2 WIT interfaces |
+| `-w <spec>` / `-warn-error <spec>` | Configure OCaml 5.5 numbered/mnemonic warning filters (`1..=74`) and fatal warning promotion |
+| `unix.cmxa`/`.cma`, `str.cmxa`/`.cma`, `threads.cmxa`/`.cma`, `dynlink.cmxa`/`.cma`, `runtime_events.cmxa`/`.cma`, user `.cmxa`/`.cmx`, `.c`, `.o`/`.obj`, `.a`/`.lib`, `.wasm`, `.wit` | Link clean-room OCaml 5.5.2 companion system libraries, user `.cmxa` archives, C FFI stubs, native/Wasm objects & archives, and WASI 0.2 WIT interfaces |
 
 ---
 
@@ -504,6 +517,43 @@ cargo run -p olang-fc1 -- --hloml-stack-alloc path/to/unit.ml
 cargo run -p olang-fc1 -- -emit-oml path/to/unit.ml
 cargo run -p olang-fc1 -- -emit-llvm-dialect path/to/unit.ml
 ```
+
+---
+
+### `olang-bc` — Fast Bytecode Compiler (`olangc`), Portable VM (`olangrun`), REPL & Time-Travel Debugger
+
+`olang-bc` ([`crates/olang-bc`](crates/olang-bc)) provides sub-`5 ms` single-pass OCaml 5.5.2 bytecode compilation (`OLANGBC\x01` + SHA-256 `.ocmo` objects, `.ocma` archives, and `#!/usr/bin/env olangrun` executables), a deterministic register/stack VM supporting deep algebraic effects, a stateful interactive REPL, and a checkpoint-backed time-travel debugger:
+
+```sh
+# Compile `.ml`/`.mli` units or link a portable bytecode executable (`compile` / `olangc` persona)
+cargo run -p olang-bc -- compile -c -I build/ lib.ml
+cargo run -p olang-bc -- compile -I build/ -o app.bc build/lib.ocmo main.ml
+
+# Execute a linked bytecode executable, `.ocmo`, or `#!` `.ml` script (`run` / `olangrun` persona)
+cargo run -p olang-bc -- run app.bc
+
+# Evaluate interactive OCaml 5.5 phrases & `#directory`/`#load`/`#use`/`#show`/`#trace` directives (`repl` / `olang-repl`)
+cargo run -p olang-bc -- repl -e 'let sq x = x * x;; #show sq;; sq 21;;'
+
+# Step forward and backward (`backstep` / `reverse_continue`) restoring PC, stack, heap & stdout (`debug` / `olang-debug`)
+cargo run -p olang-bc -- debug -e 'b fn bump; c; locals; c; rc; locals; q' app.bc
+```
+
+---
+
+### `olang-tools` — Lex/Yacc Generators, Dependency Analyzer, Artifact Inspector, Formatter, Docgen & LSP
+
+`olang-tools` ([`crates/olang-tools`](crates/olang-tools)) consolidates the clean-room OCaml Platform developer toolchain into a single zero-`unwrap` Rust binary (invocable via subcommands or `argv[0]` symlink personas `olang-lex`, `olang-yacc`, `olang-dep`, `olang-objinfo`, `olang-fmt`, `olang-doc`, and `olang-lsp`):
+
+| Subcommand / Persona | Synopsis & Responsibility |
+| :--- | :--- |
+| `lex` (`olang-lex`) | `olang-tools lex [-q] [-o <out.ml>] <lexer.mll>` — Compile `.mll` regular-expression lexer rules into deterministic OCaml scanners |
+| `yacc` (`olang-yacc`) | `olang-tools yacc [-v] [-q] [-b <stem>] <grammar.mly>` — Compile `.mly` grammars into LALR(1) `.ml`/`.mli` parsers + `.output` conflict reports |
+| `dep` (`olang-dep`) | `olang-tools dep [-modules \| -sort \| -native \| -bytecode] [-one-line] [-I <dir>] [-open <Mod>] <files...>` — AST-scoped dependency graph & Makefile generator |
+| `objinfo` (`olang-objinfo`) | `olang-tools objinfo [--json] <files...>` — Inspect `.ocmi`, `.ocmx`, `.cmxa`, `.ocmt`, `.ocmo`, and `.ocma` SHA-256 digests, assumptions & exported symbols |
+| `fmt` (`olang-fmt`) | `olang-tools fmt [--check \| --write] [files...]` — Comment-preserving canonical OCaml 5.5 source formatter |
+| `doc` (`olang-doc`) | `olang-tools doc [--html \| --markdown] [-o <file-or-dir>] <files...>` — Generate HTML or Markdown API documentation from `(** ... *)` doc comments |
+| `lsp` (`olang-lsp`) | `olang-tools lsp [--stdio] [-I <dir>]` — JSON-RPC 2.0 Language Server (`publishDiagnostics`, `hover`, `definition`, `completion`, `documentSymbol`, `formatting`) |
 
 ---
 
@@ -594,7 +644,7 @@ console.log(app.exports.greetAndSum("Ada", 34, 8)); // => "Ada: 42"
 
 ### Browser & Node.js Frontend SDK (`olang-frontend.wasm`) & WASI CLI (`olang-check.wasm`)
 
-[`crates/olang-frontend-wasm`](crates/olang-frontend-wasm) compiles the pure-Rust OCaml 5.5.2 preprocessor, lexer, parser, canonical formatter, Hindley-Milner + GADT + functor + row/object + algebraic effect typechecker, symbol resolver, and `.ocmi` interface compiler—with all 71 clean-room `stdlib/*.mli` signatures embedded in memory—directly to WebAssembly with zero LLVM/C runtime dependencies:
+[`crates/olang-frontend-wasm`](crates/olang-frontend-wasm) compiles the pure-Rust OCaml 5.5.2 preprocessor, lexer, parser, canonical formatter, Hindley-Milner + GADT + functor + row/object + algebraic effect typechecker, symbol resolver, and `.ocmi` interface compiler—with all 80 clean-room `stdlib/*.mli` signatures embedded in memory—directly to WebAssembly with zero LLVM/C runtime dependencies:
 
 ```ts
 // Browser (`fetch`) or Node.js (`readFile`) ES Module & TypeScript SDK (`olang-frontend.{mjs,d.ts}`)
@@ -669,15 +719,15 @@ cargo run -p olang-test -- configure-lit
 lit -v tests/lit.site.cfg.py
 ```
 
-Modeled directly on `llvm-project/flang/test/` and `llvm-test-suite/Fortran`, the test hierarchy spans **185 first-party SPDX- and `SPEC:`-verified tests across 26 suites** (`185/185` `llvm-lit` `PASS`, `0` `XFAIL`):
+Modeled directly on `llvm-project/flang/test/` and `llvm-test-suite/Fortran`, the test hierarchy spans **190 first-party SPDX- and `SPEC:`-verified tests across 26 suites** (`190/190` `llvm-lit` `PASS`, `0` `XFAIL`):
 
 - **MLIR Dialect Roundtrip, Optimization & Negative Verification Suites** (`37/37 PASS` via `olang-opt` + `FileCheck`):
   - **`tests/lit/HLOML/`** (`17/17`): `primitives_and_arith.mlir`, `adt_and_records.mlir`, `closures_and_currying.mlir`, `poly_variants_and_objects.mlir`, `modules_and_functors.mlir`, `effects_deep_and_shallow.mlir`, `domains_and_atomics.mlir`, `aggregates_iarray_and_atomic_loc.mlir`, `dialect_float_array_and_stack_alloc.mlir`, `modules_and_closures_opt.mlir`, `functor_and_combinator_inline.mlir`, `scalars_and_effects_opt.mlir`, `multi_block_effect_fusion.mlir`, `sroa_refs_and_float_loop.mlir`, `stack_alloc_escape.mlir`, `invalid_ops_diagnostics.mlir`, and `invalid_ocaml55_ops_diagnostics.mlir`.
   - **`tests/lit/OML/`** (`20/20`): `tagged_immediates_and_headers.mlir`, `minor_heap_and_write_barrier.mlir`, `unboxed_float_arrays.mlir`, `dialect_float_array_and_stack_alloc.mlir`, `float_array_simd_f64.mlir`, `fiber_stack_switching.mlir`, `atomics_and_c_ffi.mlir`, `closures_exceptions_and_atomic_fields.mlir`, `inline_closure_apply_fast_path.mlir`, `inline_method_cache.mlir`, `barriers_allocs_and_safepoints_opt.mlir`, `gc_leaf_and_cold_alloc.mlir`, `stack_alloc_alloca.mlir`, `tail_return_sinking_and_immediates.mlir`, `llvm_frametable_and_tailcall_opt.mlir`, `statepoint_stackmaps_and_tail_loop.mlir`, `win64_tailcc_and_uwtable.mlir`, `wasm_linear_shadow_stack_and_ffi.mlir`, `invalid_oml_diagnostics.mlir`, and `invalid_closures_and_traps_diagnostics.mlir`.
-- **Frontend Phase, Lowering, Runtime, Semantic & WebAssembly LIT Suites** (`31/31 PASS` via `olang`, `olang-fc1`, `olang-lit-tools`, `wasmtime`, `node` & `FileCheck`):
-  - **`tests/lit/Driver/`** (`5/5`), **`tests/lit/Lexer/`** (`2/2`), **`tests/lit/Parser/`** (`1/1`), **`tests/lit/Semantics/`** (`9/9`: value restriction, GADT existential escape, closed polymorphic variants, object row unification, functor generativity, effect continuation types, symbol dumps, `.ocmi` roundtrips), **`tests/lit/Evaluate/`** (`3/3`), **`tests/lit/Lower/`** (`2/2`), **`tests/lit/Runtime/`** (`1/1`), and **`tests/lit/WASM/`** (`8/8`: `wasm32-wasip1` 63-bit immediates & `return_call` TCO, `v128` SIMD128 & GC, native Wasm EH & Asyncify deep/shallow algebraic effects, `<caml/*.h>` C FFI stubs, `wasm32-wasip1-threads` multicore domains & atomics, `wasm32-wasip2` Component Model execution, `wasm32-unknown-unknown` Node.js ESM bindings, and `olang-frontend.wasm` / `olang-check.wasm` browser/WASI SDK verification).
-- **End-to-End Differential Conformance Suites** (`117/117 PASS` across all 16 OCaml 5.0–5.5.2 conformance suites in both `--mode calibrate` and `--mode compare` vs. `ocamlopt.opt` `5.5.2`):
-  - **`tests/conformance/01_primitives_and_literals/`** through **`tests/conformance/15_ocaml55_modular_explicits_poly_params_ext_types/`** (63-bit immediates, IEEE-754 floats, ADTs & Maranget pattern matrices, closures & `10,000,000`-step TCO, GADTs, polymorphic variants, `50,000`-frame exception unwinding, generational write barriers, flat float arrays & SIMD loops, Bigarray, applicative/generative/recursive/first-class modules, objects, inline method caches & diamond inheritance, deep/shallow algebraic effect handlers, multi-arm effect fusion & `100,000`-frame fibers, multicore domains/atomics/DLS/STW GC, single-block `Hashtbl`/`Queue`, `Lazy`/`Weak`/`Ephemeron`/`<caml/*.h>` C FFI, OCaml 5.3 `effect` syntax & `Dynarray`, OCaml 5.4 labeled tuples/`iarray`/`[@atomic]` fields/`Pair`/`Pqueue`/`Repr`, and OCaml 5.5.2 modular explicits, polymorphic parameters, two-way `String` search, and `OSEC-2026-21..26` hardening).
+- **Frontend Phase, Driver, Bytecode/Tooling, Lowering, Runtime, Semantic & WebAssembly LIT Suites** (`35/35 PASS` via `olang`, `olang-fc1`, `olang-bc`, `olang-tools`, `olang-lit-tools`, `wasmtime`, `node` & `FileCheck`):
+  - **`tests/lit/Driver/`** (`8/8`: including Dune/opam probes, `.cmxa` archives, ELF PIE, `olang-bc` REPL/time-travel debugger, and `olang-tools` lex/yacc/dep/objinfo/fmt/doc/LSP), **`tests/lit/Lexer/`** (`2/2`), **`tests/lit/Parser/`** (`1/1`), **`tests/lit/Semantics/`** (`10/10`: value restriction, GADT existential escape, `private` type & variance/injectivity soundness, closed polymorphic variants, object row unification, functor generativity, effect continuation types, symbol dumps, `.ocmi` roundtrips), **`tests/lit/Evaluate/`** (`3/3`), **`tests/lit/Lower/`** (`2/2`), **`tests/lit/Runtime/`** (`1/1`), and **`tests/lit/WASM/`** (`8/8`: `wasm32-wasip1` 63-bit immediates & `return_call` TCO, `v128` SIMD128 & GC, native Wasm EH & Asyncify deep/shallow algebraic effects, `<caml/*.h>` C FFI stubs, `wasm32-wasip1-threads` multicore domains & atomics, `wasm32-wasip2` Component Model execution, `wasm32-unknown-unknown` Node.js ESM bindings, and `olang-frontend.wasm` / `olang-check.wasm` browser/WASI SDK verification).
+- **End-to-End Differential Conformance Suites** (`118/118 PASS` across all 16 OCaml 5.0–5.5.2 conformance suites in both `--mode calibrate` and `--mode compare` vs. `ocamlopt.opt` `5.5.2`):
+  - **`tests/conformance/01_primitives_and_literals/`** through **`tests/conformance/15_ocaml55_modular_explicits_poly_params_ext_types/`** (63-bit immediates, IEEE-754 floats, ADTs & Maranget pattern matrices, closures, `10,000,000`-step TCO & `[@tail_mod_cons]`, GADTs & generative `Type.Id`, polymorphic variants, `50,000`-frame exception unwinding, generational write barriers, flat float records/arrays & SIMD loops, Bigarray, applicative/generative/recursive/first-class modules, objects/`Oo`, inline method caches & diamond inheritance, deep/shallow algebraic effect handlers, multi-arm effect fusion & `100,000`-frame fibers, multicore domains/atomics/DLS/STW GC, single-block `Hashtbl`/`Queue`, `Lazy`/`Weak`/`Ephemeron`/`<caml/*.h>` C FFI, OCaml 5.3 `effect` syntax & `Dynarray`, OCaml 5.4 labeled tuples/`iarray`/`[@atomic]` fields/`Pair`/`Pqueue`/`Repr`, and OCaml 5.5.2 modular explicits, polymorphic parameters, `Complex`/`Seq`/two-way & edit-distance `String` APIs, and `OSEC-2026-21..26` hardening).
 
 Inspect the live compiler readiness dashboard at any time with `olang-test matrix`:
 
@@ -699,8 +749,8 @@ Inspect the live compiler readiness dashboard at any time with `olang-test matri
 | conformance/12_stdlib_lazy_weak_ephemeron_ffi | 9 | 9 | 9 | 9 | 0 |
 | conformance/13_ocaml53_effect_syntax_and_utf8 | 5 | 5 | 5 | 5 | 0 |
 | conformance/14_ocaml54_labeled_tuples_iarray_atomic_fields | 6 | 6 | 6 | 6 | 0 |
-| conformance/15_ocaml55_modular_explicits_poly_params_ext_types | 7 | 7 | 7 | 7 | 0 |
-| lit/Driver | 5 | 5 | 0 | 5 | 0 |
+| conformance/15_ocaml55_modular_explicits_poly_params_ext_types | 8 | 8 | 8 | 8 | 0 |
+| lit/Driver | 8 | 8 | 0 | 6 | 0 |
 | lit/Evaluate | 3 | 3 | 3 | 3 | 0 |
 | lit/HLOML | 17 | 17 | 0 | 17 | 0 |
 | lit/Lexer | 2 | 2 | 0 | 2 | 0 |
@@ -708,9 +758,9 @@ Inspect the live compiler readiness dashboard at any time with `olang-test matri
 | lit/OML | 20 | 20 | 0 | 20 | 0 |
 | lit/Parser | 1 | 1 | 0 | 1 | 0 |
 | lit/Runtime | 1 | 1 | 0 | 1 | 0 |
-| lit/Semantics | 9 | 9 | 6 | 9 | 0 |
+| lit/Semantics | 10 | 10 | 6 | 10 | 0 |
 | lit/WASM | 8 | 8 | 0 | 7 | 0 |
-| TOTAL | 185 | 185 | 126 | 184 | 0 |
+| TOTAL | 190 | 190 | 127 | 187 | 0 |
 ```
 
 ---
@@ -829,7 +879,8 @@ All language grammar rules, typing judgments, operational semantics, and runtime
 | [`specs/06-effects-and-fibers.md`](specs/06-effects-and-fibers.md) | Extensible `'a Effect.t` declarations, deep vs. shallow handlers, one-shot continuation linearity & `discontinue`, fiber stacks |
 | [`specs/07-domains-atomics-and-memory-model.md`](specs/07-domains-atomics-and-memory-model.md) | `Domain.spawn`/`join` lifecycle, sequentially consistent `Atomic.t` & data-race-free local memory model, STW GC handshakes |
 | [`specs/08-runtime-representation-and-ffi.md`](specs/08-runtime-representation-and-ffi.md) | Tagged immediates & 64-bit block headers, flat `floatarray` & `caml_modify` write barriers, lazy/weak/ephemerons, C FFI |
-| [`specs/09-stdlib-and-system-libraries.md`](specs/09-stdlib-and-system-libraries.md) | OCaml 5.5.2 `Stdlib` modules (`Dynarray`, `Iarray`, `Pair`, `Pqueue`, `Repr`, two-way `String`), `Unix`/`Str`/`Runtime_events`, and `OSEC-2026-21..26` hardening |
+| [`specs/09-stdlib-and-system-libraries.md`](specs/09-stdlib-and-system-libraries.md) | OCaml 5.5.2 80-unit `Stdlib` modules (`Complex`, `Type`, `Oo`, `Dynarray`, `Iarray`, `Pair`, `Pqueue`, `Repr`, two-way `String`), `Unix`/`Str`/`Thread`/`Event`/`Dynlink`/`Runtime_events`, and `OSEC-2026-21..26` hardening |
+| [`specs/10-artifacts-build-and-platform-tools.md`](specs/10-artifacts-build-and-platform-tools.md) | SHA-256 `.ocmi` assumption digests, `.cmxa`/`.cmxs`/`.ocmt` archive & annotation formats, `dune`/`opam` CLI flags, DWARF/PIE relocation, `olang-bc` bytecode/REPL/time-travel debugger, and `olang-tools` lex/yacc/dep/fmt/doc/objinfo/LSP |
 
 ---
 

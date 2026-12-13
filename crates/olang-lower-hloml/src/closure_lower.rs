@@ -19,7 +19,7 @@ use olang_syntax::ast::{
 };
 use olang_types::{
     compiler::{ExprId, LowerIdent, PatId},
-    span::{ByteOffset, SourceSpan},
+    span::{ByteOffset, LineNumber, SourceSpan},
 };
 
 use crate::{
@@ -69,6 +69,10 @@ pub struct SavedScope {
     const_bindings: BTreeMap<String, (olang_syntax::ast::Constant, Option<u32>)>,
     /// Saved outer `dynamic_scope_depth`.
     dynamic_scope_depth: u32,
+    /// Saved outer `active_fn_line_spans`.
+    active_fn_line_spans: Vec<LineNumber>,
+    /// Saved outer `active_tmc`.
+    active_tmc: Option<crate::tmc_lower::ActiveTmcContext>,
     /// Ordered `(capture_name, outer_ssa_val)` pairs passed to `make_closure`.
     pub captures: Vec<(String, SsaVal)>,
 }
@@ -121,6 +125,8 @@ impl SavedScope {
             zero_cap_fns: ctx.zero_cap_fns.clone(),
             const_bindings: ctx.const_bindings.clone(),
             dynamic_scope_depth: ctx.dynamic_scope_depth,
+            active_fn_line_spans: ctx.active_fn_line_spans.clone(),
+            active_tmc: ctx.active_tmc.clone(),
             captures,
         }
     }
@@ -196,6 +202,8 @@ impl SavedScope {
         }
         ctx.const_bindings = sub_consts;
         ctx.dynamic_scope_depth = self.dynamic_scope_depth.saturating_add(1);
+        ctx.active_fn_line_spans.clear();
+        ctx.active_tmc = None;
     }
 
     /// Restores `ctx` environments back to the enclosing function's state.
@@ -211,6 +219,8 @@ impl SavedScope {
         ctx.zero_cap_fns = self.zero_cap_fns;
         ctx.const_bindings = self.const_bindings;
         ctx.dynamic_scope_depth = self.dynamic_scope_depth;
+        ctx.active_fn_line_spans = self.active_fn_line_spans;
+        ctx.active_tmc = self.active_tmc;
     }
 }
 
@@ -275,7 +285,7 @@ pub fn collect_free_vars_expr(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid AST handles.
-fn scan_expr_free_vars(
+pub(crate) fn scan_expr_free_vars(
     ast: &AstArena,
     expr_id: ExprId,
     bound: &mut BTreeSet<String>,
@@ -836,7 +846,7 @@ fn scan_let_free_vars(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid AST handles.
-fn scan_params_free_vars(
+pub(crate) fn scan_params_free_vars(
     ast: &AstArena,
     params: &[FuncParam],
     bound: &mut BTreeSet<String>,
@@ -965,7 +975,7 @@ fn scan_pattern_free_refs(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid AST handles.
-fn scan_arms_free_vars(
+pub(crate) fn scan_arms_free_vars(
     ast: &AstArena,
     arms: &[MatchArm],
     bound: &BTreeSet<String>,
@@ -1097,7 +1107,8 @@ pub fn lift_zero_arg_thunk(
     let out = lower_expr(ctx, &mut sub_fb, expr_id)?;
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
-    ctx.module_builder.add_function(sub_fb.finish());
+    let thunk_span = ctx.ast.get(expr_id)?.span;
+    ctx.register_finished_fn(sub_fb.finish(), thunk_span);
     saved.restore(ctx);
 
     Ok(fb.hloml().make_closure(&sym, 1, &outer_caps))
@@ -1183,7 +1194,7 @@ fn lower_param_closure(
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
     let (leading_opt_labels, eligibility) = classify_direct_params(params);
-    ctx.module_builder.add_function(sub_fb.finish());
+    ctx.register_finished_fn(sub_fb.finish(), body_span);
     saved.restore(ctx);
     if outer_caps.is_empty() {
         ctx.last_lifted_zero_cap = Some(ZeroCapFn {
@@ -1219,7 +1230,9 @@ fn lower_param_closure(
 ///
 /// # Returns
 /// Pair `(leading_opt_labels, DirectEntryEligibility)`.
-fn classify_direct_params(params: &[FuncParam]) -> (Vec<String>, DirectEntryEligibility) {
+pub(crate) fn classify_direct_params(
+    params: &[FuncParam],
+) -> (Vec<String>, DirectEntryEligibility) {
     let mut leading_opts = Vec::new();
     let mut positional_count = 0usize;
     for param in params {
@@ -1261,7 +1274,7 @@ fn classify_direct_params(params: &[FuncParam]) -> (Vec<String>, DirectEntryElig
 ///
 /// # Returns
 /// Non-empty [`MlirType`] parameter list.
-fn runtime_param_types(params: &[FuncParam]) -> Vec<MlirType> {
+pub(crate) fn runtime_param_types(params: &[FuncParam]) -> Vec<MlirType> {
     let tys: Vec<MlirType> = params
         .iter()
         .filter_map(|p| match p {
@@ -1437,7 +1450,7 @@ fn lower_cases_closure(
     )?;
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
-    ctx.module_builder.add_function(sub_fb.finish());
+    ctx.register_finished_fn(sub_fb.finish(), span);
     saved.restore(ctx);
     ctx.last_lifted_zero_cap = outer_caps.is_empty().then(|| ZeroCapFn {
         sym: sym.clone(),
@@ -1590,7 +1603,7 @@ fn has_runtime_func_params(params: &[FuncParam]) -> bool {
 ///
 /// # Returns
 /// Unwrapped inner [`ExprId`].
-fn peel_let_rhs_expr(ast: &AstArena, mut expr_id: ExprId) -> ExprId {
+pub(crate) fn peel_let_rhs_expr(ast: &AstArena, mut expr_id: ExprId) -> ExprId {
     while let Ok(node) = ast.get(expr_id) {
         if let Expr::Constraint { expr, .. }
         | Expr::Coerce { expr, .. }
@@ -1629,7 +1642,7 @@ fn inspect_rhs_param_specs(ast: &AstArena, expr_id: ExprId) -> Option<Vec<Closur
 ///
 /// # Returns
 /// Optional bound variable name.
-fn single_pat_var_name(ast: &AstArena, pat_id: PatId) -> Option<String> {
+pub(crate) fn single_pat_var_name(ast: &AstArena, pat_id: PatId) -> Option<String> {
     match &ast.get(pat_id).ok()?.kind {
         Pattern::Var(vn) => Some(value_name_str(vn)),
         Pattern::Constraint { pat, .. } => single_pat_var_name(ast, *pat),
@@ -1669,6 +1682,9 @@ fn lower_rec_let_group(
     fb: &mut FunctionBuilder,
     bindings: &[LetBinding],
 ) -> OlangResult<Vec<String>> {
+    if let Some(tmc_exported) = crate::tmc_lower::try_lower_tmc_rec_group(ctx, fb, bindings)? {
+        return Ok(tmc_exported);
+    }
     let mut fn_entries: Vec<(String, Vec<FuncParam>, ExprId)> = Vec::new();
     let mut fn_cases_entries: Vec<(String, Vec<MatchArm>)> = Vec::new();
     let mut data_entries: Vec<(String, ExprId)> = Vec::new();
@@ -1987,7 +2003,7 @@ fn compile_rec_param_member(
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
     let spec = sub_fb.finish();
-    ctx.module_builder.add_function(spec.clone());
+    ctx.register_finished_fn(spec.clone(), body_span);
     Ok(spec)
 }
 
@@ -2042,7 +2058,7 @@ fn compile_rec_cases_member(
     let coerced = sub_fb.hloml().coerce_to(out, ret_ty);
     sub_fb.func_return(&[coerced]);
     let spec = sub_fb.finish();
-    ctx.module_builder.add_function(spec.clone());
+    ctx.register_finished_fn(spec.clone(), span);
     Ok(spec)
 }
 

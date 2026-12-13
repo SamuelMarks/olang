@@ -101,14 +101,14 @@ val transfer : 'a t -> 'a t -> unit
 (** Returns a lazy sequence traversing [q] from head to tail.
     @param q Source queue.
     @return Lazy sequence. *)
-val to_seq : 'a t -> unit -> unit -> 'a option
+val to_seq : 'a t -> 'a Seq.t
 
 (** Enqueues every element of [s] onto [q].
     @param q Target queue.
     @param s Source sequence. *)
-val add_seq : 'a t -> (unit -> unit -> 'a option) -> unit
+val add_seq : 'a t -> 'a Seq.t -> unit
 
 (** Creates a fresh queue populated from [s].
     @param s Source sequence.
     @return Fresh queue. *)
-val of_seq : (unit -> unit -> 'a option) -> 'a t
+val of_seq : 'a Seq.t -> 'a t

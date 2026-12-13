@@ -278,8 +278,12 @@ impl ChannelTranslationMode {
 pub(crate) struct RuntimeChannel {
     /// Underlying OS descriptor number (`0` = stdin, `1` = stdout, `2` = stderr, `>= 3` = file).
     pub(crate) fd: i64,
-    /// Optional owned [`File`] handle for descriptors opened via `caml_sys_open`.
+    /// Optional owned [`File`] handle for descriptors opened via `caml_sys_open` or POSIX `fd >= 3`.
     pub(crate) file: Option<File>,
+    /// Buffered raw input bytes pre-fetched from `file` in `8 KiB` chunks.
+    pub(crate) read_buf: Vec<u8>,
+    /// Next unread byte index inside `read_buf` (`0 <= read_pos <= read_buf.len()`).
+    pub(crate) read_pos: usize,
     /// Pending buffered output bytes flushed by `caml_ml_flush` / `Stdlib.do_at_exit`.
     pub(crate) write_buf: Vec<u8>,
     /// Whether this channel is registered in `caml_ml_out_channels_list`.
@@ -290,6 +294,50 @@ pub(crate) struct RuntimeChannel {
     pub(crate) translation: ChannelTranslationMode,
     /// Lookahead byte buffered when a standalone `\r` was not followed by `\n` in [`ChannelTranslationMode::TextCrLf`].
     pub(crate) stashed_byte: Option<u8>,
+    /// Whether output writes buffer in `write_buf` (`true`) or flush immediately (`false`).
+    pub(crate) buffered: bool,
+}
+
+/// Default input read-ahead buffer chunk size (`8192` bytes) for [`BufferedChannelReader`].
+const CHANNEL_READ_BUF_BYTES: usize = 8192;
+
+/// Borrowed `8 KiB`-buffered [`std::io::Read`] adapter over a [`RuntimeChannel`]'s `(file, read_buf, read_pos)`.
+struct BufferedChannelReader<'a> {
+    /// Underlying open [`File`].
+    file: &'a mut File,
+    /// Channel read-ahead byte buffer.
+    buf: &'a mut Vec<u8>,
+    /// Read cursor inside `buf`.
+    pos: &'a mut usize,
+}
+
+impl std::io::Read for BufferedChannelReader<'_> {
+    fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        if *self.pos >= self.buf.len() {
+            self.buf.clear();
+            *self.pos = 0;
+            if dst.len() >= CHANNEL_READ_BUF_BYTES {
+                return self.file.read(dst);
+            }
+            let mut chunk = [0_u8; CHANNEL_READ_BUF_BYTES];
+            let got = self.file.read(&mut chunk)?;
+            self.buf
+                .extend_from_slice(chunk.get(..got).unwrap_or_default());
+            if got == 0 {
+                return Ok(0);
+            }
+        }
+        let avail = self.buf.len().saturating_sub(*self.pos).min(dst.len());
+        for (slot, &byte) in dst
+            .iter_mut()
+            .zip(self.buf.iter().skip(*self.pos))
+            .take(avail)
+        {
+            *slot = byte;
+        }
+        *self.pos = self.pos.saturating_add(avail);
+        Ok(avail)
+    }
 }
 
 /// Direction tag distinguishing input and output channels without boolean flags.
@@ -493,8 +541,67 @@ unsafe extern "C" {
     static __ImageBase: u8;
 }
 
+/// Registers a single [`FrametableDescriptor`] in the global frametable registry with ASLR `vm_slide`.
+///
+/// # Arguments
+/// * `desc` - Safepoint [`FrametableDescriptor`].
+/// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes.
+pub fn register_frametable_with_slide(desc: FrametableDescriptor, vm_slide: i64) {
+    super::with_frametables_write(|frametables| {
+        frametables.register_frametable_with_slide(desc, vm_slide);
+    });
+}
+
 /// Registers a contiguous `[start_ptr .. end_ptr)` range of linker-concatenated LLVM `StackMap` v3
-/// tables (`@olang_rt_register_llvm_stackmap_range`).
+/// tables with an explicit ASLR `vm_slide` (`@olang_rt_register_llvm_stackmap_range_with_slide`).
+///
+/// # Arguments
+/// * `start_ptr` - Start byte address of the merged `.llvm_stackmaps` / `__llvm_stackmaps` section.
+/// * `end_ptr` - One-past-end byte address of the merged section.
+/// * `vm_slide` - Signed ASLR virtual-memory slide offset in bytes.
+///
+/// # Safety
+/// Caller must pass `NULL` pointers or a valid static `[start_ptr .. end_ptr)` byte range.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_register_llvm_stackmap_range_with_slide(
+    start_ptr: *const u8,
+    end_ptr: *const u8,
+    vm_slide: i64,
+) {
+    let start_addr = start_ptr.addr();
+    let end_addr = end_ptr.addr();
+    if start_ptr.is_null() || end_ptr.is_null() || end_addr <= start_addr {
+        return;
+    }
+    let byte_len = end_addr.saturating_sub(start_addr);
+    // SAFETY: Caller guarantees `[start_ptr .. start_ptr + byte_len)` is a valid static section slice.
+    let bytes = unsafe { core::slice::from_raw_parts(start_ptr, byte_len) };
+    let arch = StackMapArch::current_host();
+    super::with_frametables_write(|frametables| {
+        let _ =
+            frametables.register_llvm_stackmap_bytes_with_slide(start_addr, bytes, arch, vm_slide);
+    });
+}
+
+/// Computes the effective ASLR `vm_slide` needed for a mapped `.llvm_stackmaps` `bytes` slice at `section_addr`.
+///
+/// # Arguments
+/// * `section_addr` - Runtime address of the `.llvm_stackmaps` section.
+/// * `bytes` - Raw `.llvm_stackmaps` byte slice.
+///
+/// # Returns
+/// Signed `vm_slide` (`0` when already relocated or unslid).
+fn auto_detect_section_vm_slide(section_addr: usize, bytes: &[u8]) -> i64 {
+    let Some(first_fn) = crate::frametable::peek_first_stackmap_function_addr(bytes) else {
+        return 0;
+    };
+    let (candidate_slide, text_bounds) =
+        crate::frametable::query_host_image_slide_for_addr(section_addr);
+    crate::frametable::detect_needed_stackmap_slide(first_fn, candidate_slide, text_bounds)
+}
+
+/// Registers a contiguous `[start_ptr .. end_ptr)` range of linker-concatenated LLVM `StackMap` v3
+/// tables (`@olang_rt_register_llvm_stackmap_range`), automatically applying any PIE ASLR VM slide.
 ///
 /// # Arguments
 /// * `start_ptr` - Start byte address of the merged `.llvm_stackmaps` / `__llvm_stackmaps` section.
@@ -515,10 +622,9 @@ pub unsafe extern "C" fn olang_rt_register_llvm_stackmap_range(
     let byte_len = end_addr.saturating_sub(start_addr);
     // SAFETY: Caller guarantees `[start_ptr .. start_ptr + byte_len)` is a valid static section slice.
     let bytes = unsafe { core::slice::from_raw_parts(start_ptr, byte_len) };
-    let arch = StackMapArch::current_host();
-    super::with_frametables_write(|frametables| {
-        let _ = frametables.register_llvm_stackmap_bytes(start_addr, bytes, arch);
-    });
+    let slide = auto_detect_section_vm_slide(start_addr, bytes);
+    // SAFETY: Forwarding validated `[start_ptr .. end_ptr)` and `slide`.
+    unsafe { olang_rt_register_llvm_stackmap_range_with_slide(start_ptr, end_ptr, slide) };
 }
 
 /// Guards lazy one-time registration of the running executable's `.llvm_stackmaps` section.
@@ -619,9 +725,10 @@ pub unsafe extern "C" fn olang_rt_register_llvm_stackmaps(section_ptr: *const u8
     // SAFETY: `measure_section_byte_len` computed the exact self-delimited byte length of this static table.
     let bytes = unsafe { core::slice::from_raw_parts(section_ptr, byte_len) };
     let sec_id = section_ptr.addr();
+    let slide = auto_detect_section_vm_slide(sec_id, bytes);
     let arch = StackMapArch::current_host();
     super::with_frametables_write(|frametables| {
-        let _ = frametables.register_llvm_stackmap_bytes(sec_id, bytes, arch);
+        let _ = frametables.register_llvm_stackmap_bytes_with_slide(sec_id, bytes, arch, slide);
     });
 }
 
@@ -1333,14 +1440,11 @@ fn dispatch_percent_mem_and_numeric(prim: &str, params: &[i64]) -> Option<i64> {
         "%subfloat" => Some(box_f64(arg_f64(params, 0) - arg_f64(params, 1))),
         "%mulfloat" => Some(box_f64(arg_f64(params, 0) * arg_f64(params, 1))),
         "%divfloat" => Some(box_f64(arg_f64(params, 0) / arg_f64(params, 1))),
-        "%floatofint" => {
-            let f = arg_i64(params, 0).to_string().parse::<f64>().unwrap_or(0.0);
-            Some(box_f64(f))
-        }
+        "%floatofint" => Some(box_f64(super::numeric_prims::i64_to_f64(arg_i64(
+            params, 0,
+        )))),
         "%intoffloat" => {
-            let n = format!("{:.0}", arg_f64(params, 0).trunc())
-                .parse::<i64>()
-                .unwrap_or(0);
+            let n = super::numeric_prims::f64_trunc_to_i64(arg_f64(params, 0));
             Some(RuntimeValue::from_i64_wrapping(n).raw().cast_signed())
         }
         _ => dispatch_percent_boxed_int_and_len(prim, params),
@@ -1434,7 +1538,7 @@ fn dispatch_percent_boxed_int_and_len(prim: &str, params: &[i64]) -> Option<i64>
                     .cast_signed(),
             )
         }
-        _ => None,
+        _ => super::numeric_prims::dispatch_percent_int32_and_nativeint(prim, params),
     }
 }
 
@@ -1557,25 +1661,15 @@ fn blit_bytes_slice(params: &[i64]) {
 fn dispatch_format_and_parse_prim(prim: &str, params: &[i64]) -> Option<i64> {
     match prim {
         "caml_format_int" | "caml_int64_format" | "caml_int32_format" | "caml_nativeint_format" => {
-            // SAFETY: `params[0]` is format string `"%d"` / `"%x"` / `"%X"` / `"%o"` / `"%u"`.
+            // SAFETY: `params[0]` is a live `String_tag` format specification.
             let fmt_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
             let fmt_s = String::from_utf8_lossy(fmt_bytes);
-            let n = match prim {
-                "caml_format_int" => arg_i64(params, 1),
-                "caml_int32_format" => i64::from(read_custom_i32(arg_rv(params, 1))),
-                _ => read_custom_i64(arg_rv(params, 1)),
+            let (n, bit_width) = match prim {
+                "caml_format_int" => (arg_i64(params, 1), 63_u32),
+                "caml_int32_format" => (i64::from(read_custom_i32(arg_rv(params, 1))), 32_u32),
+                _ => (read_custom_i64(arg_rv(params, 1)), 64_u32),
             };
-            let formatted = if fmt_s.ends_with('x') {
-                format!("{n:x}")
-            } else if fmt_s.ends_with('X') {
-                format!("{n:X}")
-            } else if fmt_s.ends_with('o') {
-                format!("{n:o}")
-            } else if fmt_s.ends_with('u') {
-                format!("{}", n.cast_unsigned())
-            } else {
-                format!("{n}")
-            };
+            let formatted = super::unix_ops::format_ocaml_int_spec(&fmt_s, n, bit_width);
             Some(alloc_young_str_bits(formatted.as_bytes()))
         }
         "caml_int_of_string"
@@ -1607,7 +1701,10 @@ fn dispatch_format_and_parse_prim(prim: &str, params: &[i64]) -> Option<i64> {
             }
         }
         "caml_format_float" => {
-            let s = format_g12_float(arg_f64(params, 1));
+            // SAFETY: `params[0]` is a live `String_tag` float format specification.
+            let fmt_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
+            let fmt_s = String::from_utf8_lossy(fmt_bytes);
+            let s = super::unix_ops::format_ocaml_float_spec(&fmt_s, arg_f64(params, 1));
             Some(alloc_young_str_bits(s.as_bytes()))
         }
         "caml_float_of_string" => {
@@ -1651,30 +1748,6 @@ fn parse_signed_ocaml_int_str(cleaned: &str) -> Option<i64> {
     } else {
         mag.cast_signed()
     })
-}
-
-/// Formats a finite `f64` with `%.12g`-compatible significant digits.
-///
-/// # Arguments
-/// * `x` - Finite IEEE-754 `f64`.
-///
-/// # Returns
-/// Compact decimal or scientific string.
-fn format_g12_float(x: f64) -> String {
-    if x == 0.0 {
-        return if x.is_sign_negative() {
-            String::from("-0")
-        } else {
-            String::from("0")
-        };
-    }
-    let abs = x.abs();
-    if (1e-4..1e12).contains(&abs) {
-        let s = format!("{x:.12}");
-        s.trim_end_matches('0').trim_end_matches('.').to_owned()
-    } else {
-        format!("{x:e}")
-    }
 }
 
 /// Dispatches IEEE-754 transcendental/bitcast float primitives (`caml_*_float`, `caml_int64_*_float`).
@@ -1739,7 +1812,7 @@ fn dispatch_float_math_prim(prim: &str, params: &[i64]) -> Option<i64> {
             unsafe { write_block_words_unchecked(pair, &[f_part, i_part]) };
             Some(pair.raw().cast_signed())
         }
-        _ => None,
+        _ => super::numeric_prims::dispatch_extended_float_and_boxed_int_prim(prim, params),
     }
 }
 
@@ -1747,6 +1820,17 @@ fn dispatch_float_math_prim(prim: &str, params: &[i64]) -> Option<i64> {
 unsafe extern "C" {
     /// Updates the UCRT text/binary translation mode on standard C file descriptor `fd`.
     fn _setmode(fd: i32, mode: i32) -> i32;
+}
+
+/// Overrides the [`ChannelTranslationMode`] of open channel `ch_id` directly (used by cross-OS CRLF tests).
+///
+/// # Arguments
+/// * `ch_id` - Target channel handle ID.
+/// * `mode` - Desired [`ChannelTranslationMode`].
+pub fn set_channel_translation_mode(ch_id: i64, mode: ChannelTranslationMode) {
+    let _ = with_channel_mut(ch_id, |ch| {
+        ch.translation = mode;
+    });
 }
 
 /// Flushes `ch_id` and updates its [`ChannelTranslationMode`] (and UCRT `_setmode` on Windows `fd 0..=2`).
@@ -1777,6 +1861,39 @@ fn set_channel_binary_mode(ch_id: i64, is_binary: bool) {
 ///
 /// # Returns
 /// `Some(result_bits)` when handled, or `None`.
+/// Appends raw or CRLF-translated output bytes to `ch_id`, flushing immediately if unbuffered.
+///
+/// # Arguments
+/// * `ch_id` - Output channel handle ID.
+/// * `raw_mode` - `true` to append `bytes` verbatim (`output_int`), `false` to apply channel CRLF translation.
+/// * `bytes` - Payload bytes to write.
+///
+/// # Returns
+/// `Val_unit` encoded as `i64`.
+fn append_channel_output_bytes(ch_id: i64, raw_mode: bool, bytes: &[u8]) -> i64 {
+    let unbuf = with_channel_mut(ch_id, |ch| {
+        if raw_mode {
+            ch.write_buf.extend_from_slice(bytes);
+        } else {
+            ch.translation.encode_output_slice(bytes, &mut ch.write_buf);
+        }
+        !ch.buffered
+    })
+    .unwrap_or(false);
+    if unbuf && let Err(err) = flush_channel_by_id(ch_id) {
+        raise_named_with_rust_str("Sys_error", &err.to_string());
+    }
+    RuntimeValue::UNIT.raw().cast_signed()
+}
+
+/// Dispatches channel I/O and `Sys.exit` primitives (`caml_ml_*`, `caml_sys_open`, `caml_sys_exit`).
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
 fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
     match prim {
         "caml_ml_open_descriptor_in" | "caml_ml_open_descriptor_out" => {
@@ -1786,20 +1903,7 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
             } else {
                 ChannelKind::Input
             };
-            let handle = with_channels_write(|channels| {
-                channels.entry(fd).or_insert_with(|| {
-                    Arc::new(Mutex::new(RuntimeChannel {
-                        fd,
-                        file: None,
-                        write_buf: Vec::new(),
-                        is_output,
-                        state: ChannelLifecycle::Open,
-                        translation: HostOsType::current_host().default_channel_translation(),
-                        stashed_byte: None,
-                    }))
-                });
-                fd
-            });
+            let handle = open_descriptor_channel(fd, is_output);
             Some(RuntimeValue::from_i64_wrapping(handle).raw().cast_signed())
         }
         "caml_ml_out_channels_list" => Some(build_open_out_channels_list()),
@@ -1810,16 +1914,14 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_ml_output_char" => {
-            let ch_id = arg_i64(params, 0);
             let [byte_val, ..] = arg_i64(params, 1).to_le_bytes();
-            let _ = with_channel_mut(ch_id, |ch| {
-                ch.translation
-                    .encode_output_byte(byte_val, &mut ch.write_buf);
-            });
-            Some(RuntimeValue::UNIT.raw().cast_signed())
+            Some(append_channel_output_bytes(
+                arg_i64(params, 0),
+                false,
+                &[byte_val],
+            ))
         }
         "caml_ml_output" | "caml_ml_output_bytes" => {
-            let ch_id = arg_i64(params, 0);
             let pos = usize::try_from(arg_i64(params, 2).max(0)).unwrap_or(0);
             let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
             // SAFETY: `params[1]` is a live `String_tag` block.
@@ -1827,16 +1929,24 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
                 .get(pos..pos.saturating_add(len))
                 .unwrap_or_default()
                 .to_vec();
-            let _ = with_channel_mut(ch_id, |ch| {
-                ch.translation.encode_output_slice(&data, &mut ch.write_buf);
-            });
-            Some(RuntimeValue::UNIT.raw().cast_signed())
+            Some(append_channel_output_bytes(
+                arg_i64(params, 0),
+                false,
+                &data,
+            ))
+        }
+        "caml_ml_output_int" => {
+            let [b0, b1, b2, b3, ..] = arg_i64(params, 1).to_le_bytes();
+            let be = i32::from_le_bytes([b0, b1, b2, b3]).to_be_bytes();
+            Some(append_channel_output_bytes(arg_i64(params, 0), true, &be))
         }
         "caml_ml_close_channel" => {
             let ch_id = arg_i64(params, 0);
             let _ = flush_channel_by_id(ch_id);
             let _ = with_channel_mut(ch_id, |ch| {
                 ch.file = None;
+                ch.read_buf.clear();
+                ch.read_pos = 0;
                 ch.state = ChannelLifecycle::Closed;
             });
             Some(RuntimeValue::UNIT.raw().cast_signed())
@@ -1846,21 +1956,28 @@ fn dispatch_channel_out_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_sys_open" => Some(sys_open_file_channel(params)),
-        "caml_ml_input" | "caml_ml_input_char" | "caml_ml_input_scan_line_full" => {
-            Some(dispatch_file_read_prim(prim, params))
-        }
+        "caml_ml_input"
+        | "caml_ml_input_char"
+        | "caml_ml_input_int"
+        | "caml_ml_input_scan_line_full" => Some(dispatch_file_read_prim(prim, params)),
         "caml_ml_pos_in"
         | "caml_ml_pos_out"
         | "caml_ml_seek_in"
         | "caml_ml_seek_out"
-        | "caml_ml_channel_size" => Some(dispatch_file_seek_prim(prim, params)),
+        | "caml_ml_channel_size"
+        | "caml_ml_pos_in_64"
+        | "caml_ml_pos_out_64"
+        | "caml_ml_seek_in_64"
+        | "caml_ml_seek_out_64"
+        | "caml_ml_channel_size_64" => Some(dispatch_file_seek_prim(prim, params)),
         "caml_sys_exit" => {
             let code_rv = RuntimeValue::from_i64_wrapping(arg_i64(params, 0));
             let pkt = alloc_exn_packet_named("__olang_sys_exit", &[code_rv.raw()]);
             // SAFETY: Unwinding synthetic process-exit packet to `olang_rt_run_main`.
             unsafe { raise_raw_bucket_noreturn(pkt.raw()) }
         }
-        _ => dispatch_sys_env_prim(prim, params),
+        _ => dispatch_channel_attr_and_marshal_prim(prim, params)
+            .or_else(|| dispatch_sys_env_prim(prim, params)),
     }
 }
 
@@ -1900,13 +2017,91 @@ fn build_open_out_channels_list() -> i64 {
     list.raw().cast_signed()
 }
 
+/// Opens or wraps a descriptor `fd` into a [`RuntimeChannel`] (`caml_ml_open_descriptor_{in,out}`).
+///
+/// # Arguments
+/// * `fd` - Raw OS or synthetic descriptor integer.
+/// * `is_output` - Channel direction ([`ChannelKind::Input`] or [`ChannelKind::Output`]).
+///
+/// # Returns
+/// Channel handle key registered in `GlobalFfiRuntime::channels`.
+fn open_descriptor_channel(fd: i64, is_output: ChannelKind) -> i64 {
+    with_channels_write(|channels| {
+        #[cfg(unix)]
+        if let Ok(fd_i32) = i32::try_from(fd)
+            && (3..10_000).contains(&fd_i32)
+            // SAFETY: `libc::fcntl(fd_i32, F_GETFD)` safely probes whether `fd_i32` is a live kernel descriptor.
+            && unsafe { libc::fcntl(fd_i32, libc::F_GETFD) } != -1
+        {
+            use std::os::fd::{AsRawFd as _, FromRawFd as _};
+            let already_owned = channels.values().any(|mtx| {
+                let g = mtx
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                g.state == ChannelLifecycle::Open
+                    && g.file.as_ref().is_some_and(|f| f.as_raw_fd() == fd_i32)
+            });
+            let adopt_fd = if already_owned {
+                // SAFETY: Duplicating live OS descriptor so bidirectional `ic` + `oc` never double-close `fd_i32`.
+                unsafe { libc::dup(fd_i32) }
+            } else {
+                fd_i32
+            };
+            // SAFETY: `adopt_fd >= 0` is uniquely owned by this new `File`.
+            let wrapped = (adopt_fd >= 0).then(|| unsafe { File::from_raw_fd(adopt_fd) });
+            let next_id = channels
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(9_999)
+                .max(9_999)
+                .saturating_add(1);
+            channels.insert(
+                next_id,
+                Arc::new(Mutex::new(RuntimeChannel {
+                    fd,
+                    file: wrapped,
+                    read_buf: Vec::new(),
+                    read_pos: 0,
+                    write_buf: Vec::new(),
+                    is_output,
+                    state: ChannelLifecycle::Open,
+                    translation: HostOsType::current_host().default_channel_translation(),
+                    stashed_byte: None,
+                    buffered: true,
+                })),
+            );
+            return next_id;
+        }
+        let entry = channels.entry(fd).or_insert_with(|| {
+            Arc::new(Mutex::new(RuntimeChannel {
+                fd,
+                file: None,
+                read_buf: Vec::new(),
+                read_pos: 0,
+                write_buf: Vec::new(),
+                is_output,
+                state: ChannelLifecycle::Open,
+                translation: HostOsType::current_host().default_channel_translation(),
+                stashed_byte: None,
+                buffered: true,
+            }))
+        });
+        entry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .state = ChannelLifecycle::Open;
+        fd
+    })
+}
+
 /// Opens a host file according to OCaml `open_flag list` (`caml_sys_open`).
 ///
 /// # Arguments
 /// * `params` - `[path_str, flag_list, perm]`.
 ///
 /// # Returns
-/// Tagged synthetic descriptor ID (`>= 100`).
+/// Tagged synthetic descriptor ID (`>= 10_000`).
 fn sys_open_file_channel(params: &[i64]) -> i64 {
     // SAFETY: `params[0]` is a live `String_tag` path.
     let path_bytes = or_raise_invalid_arg(unsafe { arg_rv(params, 0).string_bytes() });
@@ -1961,19 +2156,29 @@ fn sys_open_file_channel(params: &[i64]) -> i64 {
             .keys()
             .next_back()
             .copied()
-            .unwrap_or(99)
-            .max(99)
+            .unwrap_or(9_999)
+            .max(9_999)
             .saturating_add(1);
+        #[cfg(unix)]
+        let raw_fd = {
+            use std::os::fd::AsRawFd as _;
+            i64::from(file.as_raw_fd())
+        };
+        #[cfg(not(unix))]
+        let raw_fd = next_id;
         channels.insert(
             next_id,
             Arc::new(Mutex::new(RuntimeChannel {
-                fd: next_id,
+                fd: raw_fd,
                 file: Some(file),
+                read_buf: Vec::new(),
+                read_pos: 0,
                 write_buf: Vec::new(),
                 is_output: is_out,
                 state: ChannelLifecycle::Open,
                 translation,
                 stashed_byte: None,
+                buffered: true,
             })),
         );
         next_id
@@ -1998,11 +2203,22 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
             let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
             let mut tmp = vec![0_u8; len];
             let got = with_channel_mut(ch_id, |c| {
-                let mode = c.translation;
-                let stashed = &mut c.stashed_byte;
-                c.file
-                    .as_mut()
-                    .map_or(0, |f| mode.read_translated_into(f, stashed, &mut tmp))
+                let RuntimeChannel {
+                    file,
+                    read_buf,
+                    read_pos,
+                    translation,
+                    stashed_byte,
+                    ..
+                } = c;
+                file.as_mut().map_or(0, |f| {
+                    let mut rdr = BufferedChannelReader {
+                        file: f,
+                        buf: read_buf,
+                        pos: read_pos,
+                    };
+                    translation.read_translated_into(&mut rdr, stashed_byte, &mut tmp)
+                })
             })
             .unwrap_or(0);
             // SAFETY: `dst_rv` is a mutable `String_tag` block.
@@ -2021,11 +2237,22 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
         }
         "caml_ml_input_char" => {
             let byte_opt = with_channel_mut(ch_id, |c| {
-                let mode = c.translation;
-                let stashed = &mut c.stashed_byte;
-                c.file
-                    .as_mut()
-                    .and_then(|f| mode.read_translated_byte(f, stashed))
+                let RuntimeChannel {
+                    file,
+                    read_buf,
+                    read_pos,
+                    translation,
+                    stashed_byte,
+                    ..
+                } = c;
+                file.as_mut().and_then(|f| {
+                    let mut rdr = BufferedChannelReader {
+                        file: f,
+                        buf: read_buf,
+                        pos: read_pos,
+                    };
+                    translation.read_translated_byte(&mut rdr, stashed_byte)
+                })
             })
             .flatten();
             let Some(ch_byte) = byte_opt else {
@@ -2037,11 +2264,38 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
                 .raw()
                 .cast_signed()
         }
+        "caml_ml_input_int" => {
+            let mut buf4 = [0_u8; 4];
+            let ok = with_channel_mut(ch_id, |c| {
+                let RuntimeChannel {
+                    file,
+                    read_buf,
+                    read_pos,
+                    ..
+                } = c;
+                file.as_mut().is_some_and(|f| {
+                    let mut rdr = BufferedChannelReader {
+                        file: f,
+                        buf: read_buf,
+                        pos: read_pos,
+                    };
+                    rdr.read_exact(&mut buf4).is_ok()
+                })
+            })
+            .unwrap_or(false);
+            if !ok {
+                let pkt = alloc_exn_packet_named("End_of_file", &[]);
+                // SAFETY: Raising `End_of_file` across active trap.
+                unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+            }
+            let val = i64::from(i32::from_be_bytes(buf4));
+            RuntimeValue::from_i64_wrapping(val).raw().cast_signed()
+        }
         _ => read_channel_line(ch_id),
     }
 }
 
-/// Reads a single LF/CRLF-terminated line from `ch_id` (`caml_ml_input_scan_line_full`).
+/// Reads a single LF/CRLF-terminated line from `ch_id` using its `8 KiB` buffered reader (`caml_ml_input_scan_line_full`).
 ///
 /// # Arguments
 /// * `ch_id` - Input channel handle.
@@ -2050,27 +2304,43 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
 /// Allocated `String_tag` line word.
 fn read_channel_line(ch_id: i64) -> i64 {
     let mut line = Vec::new();
-    let mut one = [0_u8; 1];
-    let mut any = false;
-    loop {
-        let got = with_channel_mut(ch_id, |c| {
-            c.file
-                .as_mut()
-                .and_then(|f| f.read(&mut one).ok())
-                .unwrap_or(0)
-        })
-        .unwrap_or(0);
-        if got == 0 {
-            break;
+    let any = with_channel_mut(ch_id, |c| {
+        let Some(ref mut f) = c.file else {
+            return false;
+        };
+        let mut saw_any = false;
+        if let Some(stashed) = c.stashed_byte.take() {
+            saw_any = true;
+            if stashed != b'\r' {
+                line.push(stashed);
+            }
         }
-        any = true;
-        if one[0] == b'\n' {
-            break;
+        loop {
+            if c.read_pos >= c.read_buf.len() {
+                c.read_buf.clear();
+                c.read_pos = 0;
+                let mut chunk = [0_u8; CHANNEL_READ_BUF_BYTES];
+                let got = f.read(&mut chunk).unwrap_or(0);
+                c.read_buf
+                    .extend_from_slice(chunk.get(..got).unwrap_or_default());
+                if got == 0 {
+                    break;
+                }
+            }
+            let avail = c.read_buf.get(c.read_pos..).unwrap_or_default();
+            saw_any = true;
+            if let Some(nl_rel) = avail.iter().position(|&b| b == b'\n') {
+                let seg = avail.get(..nl_rel).unwrap_or_default();
+                line.extend(seg.iter().copied().filter(|&b| b != b'\r'));
+                c.read_pos = c.read_pos.saturating_add(nl_rel).saturating_add(1);
+                break;
+            }
+            line.extend(avail.iter().copied().filter(|&b| b != b'\r'));
+            c.read_pos = c.read_buf.len();
         }
-        if one[0] != b'\r' {
-            line.push(one[0]);
-        }
-    }
+        saw_any
+    })
+    .unwrap_or(false);
     if !any {
         let pkt = alloc_exn_packet_named("End_of_file", &[]);
         // SAFETY: Raising `End_of_file` across active trap.
@@ -2091,27 +2361,53 @@ fn dispatch_file_seek_prim(prim: &str, params: &[i64]) -> i64 {
     let ch_id = arg_i64(params, 0);
     let _ = flush_channel_by_id(ch_id);
     match prim {
-        "caml_ml_seek_in" | "caml_ml_seek_out" => {
-            let pos = u64::try_from(arg_i64(params, 1).max(0)).unwrap_or(0);
-            let _ = with_channel_mut(ch_id, |c| {
+        "caml_ml_seek_in" | "caml_ml_seek_out" | "caml_ml_seek_in_64" | "caml_ml_seek_out_64" => {
+            let raw_pos = if prim.ends_with("_64") {
+                read_custom_i64(arg_rv(params, 1))
+            } else {
+                arg_i64(params, 1)
+            };
+            let Ok(pos) = u64::try_from(raw_pos) else {
+                raise_named_with_rust_str("Sys_error", "Invalid argument: negative seek offset");
+            };
+            let ok = with_channel_mut(ch_id, |c| {
                 c.stashed_byte = None;
+                c.read_buf.clear();
+                c.read_pos = 0;
                 c.file
                     .as_mut()
-                    .and_then(|f| f.seek(SeekFrom::Start(pos)).ok())
-            });
+                    .is_none_or(|f| f.seek(SeekFrom::Start(pos)).is_ok())
+            })
+            .unwrap_or(true);
+            if !ok {
+                raise_named_with_rust_str("Sys_error", "seek failed");
+            }
             RuntimeValue::UNIT.raw().cast_signed()
         }
-        "caml_ml_pos_in" | "caml_ml_pos_out" => {
+        "caml_ml_pos_in" | "caml_ml_pos_out" | "caml_ml_pos_in_64" | "caml_ml_pos_out_64" => {
             let pos = with_channel_mut(ch_id, |c| {
-                c.file
+                let base = c
+                    .file
                     .as_mut()
                     .and_then(|f| f.stream_position().ok())
-                    .unwrap_or(0)
+                    .unwrap_or(0);
+                if prim.contains("pos_in") {
+                    let unread =
+                        u64::try_from(c.read_buf.len().saturating_sub(c.read_pos)).unwrap_or(0);
+                    base.saturating_sub(unread)
+                        .saturating_sub(u64::from(c.stashed_byte.is_some()))
+                } else {
+                    base.saturating_add(u64::try_from(c.write_buf.len()).unwrap_or(0))
+                }
             })
             .unwrap_or(0);
-            RuntimeValue::from_i64_wrapping(i64::try_from(pos).unwrap_or(0))
-                .raw()
-                .cast_signed()
+            if prim.ends_with("_64") {
+                box_i64(pos.cast_signed())
+            } else {
+                RuntimeValue::from_i64_wrapping(i64::try_from(pos).unwrap_or(0))
+                    .raw()
+                    .cast_signed()
+            }
         }
         _ => {
             let sz = with_channel_mut(ch_id, |c| {
@@ -2121,10 +2417,289 @@ fn dispatch_file_seek_prim(prim: &str, params: &[i64]) -> i64 {
                     .map_or(0, |m| m.len())
             })
             .unwrap_or(0);
-            RuntimeValue::from_i64_wrapping(i64::try_from(sz).unwrap_or(0))
-                .raw()
-                .cast_signed()
+            if prim.ends_with("_64") {
+                box_i64(sz.cast_signed())
+            } else {
+                RuntimeValue::from_i64_wrapping(i64::try_from(sz).unwrap_or(0))
+                    .raw()
+                    .cast_signed()
+            }
         }
+    }
+}
+
+/// Extracts `Ok(val)` from an I/O result or raises OCaml `Sys_error` across the active trap.
+///
+/// # Arguments
+/// * `res` - Host I/O result.
+///
+/// # Returns
+/// Unwrapped `T`.
+fn unwrap_io_or_sys_error<T>(res: std::io::Result<T>) -> T {
+    match res {
+        Ok(val) => val,
+        Err(err) => raise_named_with_rust_str("Sys_error", &err.to_string()),
+    }
+}
+
+/// Extracts `Ok(val)` from an [`OlangResult`] or raises OCaml `Failure` across the active trap.
+///
+/// # Arguments
+/// * `res` - Runtime result.
+///
+/// # Returns
+/// Unwrapped `T`.
+fn unwrap_or_raise_failure<T>(res: OlangResult<T>) -> T {
+    match res {
+        Ok(val) => val,
+        Err(err) => raise_named_with_rust_str("Failure", &err.to_string()),
+    }
+}
+
+/// Serializes `val_c` to output channel `chan_c` with `flags_c` (`caml_output_value`).
+///
+/// # Arguments
+/// * `chan_c` - Tagged output channel handle.
+/// * `val_c` - Root `CamlValue` to serialize.
+/// * `flags_c` - OCaml `extern_flags list`.
+///
+/// # Returns
+/// `Val_unit`.
+pub(super) fn marshal_output_value_to_channel(
+    chan_c: super::CamlValue,
+    val_c: super::CamlValue,
+    flags_c: super::CamlValue,
+) -> super::CamlValue {
+    let ch_id = super::untag_c_int(chan_c);
+    // SAFETY: `flags_c` is a live OCaml `extern_flags list`.
+    let opts = or_raise_invalid_arg(unsafe {
+        super::runtime_ops::parse_marshal_flag_list(from_c_val(flags_c))
+    });
+    // SAFETY: `val_c` is a live OCaml value.
+    let bytes =
+        or_raise_invalid_arg(unsafe { crate::marshal::marshal_to_vec(from_c_val(val_c), opts) });
+    let Some(unbuf) = with_channel_mut(ch_id, |ch| {
+        if ch.state == ChannelLifecycle::Closed {
+            return None;
+        }
+        ch.write_buf.extend_from_slice(&bytes);
+        Some(!ch.buffered)
+    })
+    .flatten() else {
+        raise_named_with_rust_str("Sys_error", "output_value: closed or unknown channel");
+    };
+    if unbuf && let Err(err) = flush_channel_by_id(ch_id) {
+        raise_named_with_rust_str("Sys_error", &err.to_string());
+    }
+    to_c_val(RuntimeValue::UNIT)
+}
+
+/// Deserializes one `Marshal` frame from input channel `chan_c` (`caml_input_value`, **`OSEC-2026-23`**).
+///
+/// # Arguments
+/// * `chan_c` - Tagged input channel handle.
+///
+/// # Returns
+/// Reconstructed `CamlValue`.
+pub(super) fn marshal_input_value_from_channel(chan_c: super::CamlValue) -> super::CamlValue {
+    let ch_id = super::untag_c_int(chan_c);
+    let mut hdr_bytes = [0_u8; crate::marshal::MARSHAL_HEADER_BYTES];
+    let hdr_ok = with_channel_mut(ch_id, |ch| {
+        let RuntimeChannel {
+            file,
+            read_buf,
+            read_pos,
+            stashed_byte,
+            ..
+        } = ch;
+        file.as_mut().is_some_and(|f| {
+            let mut rdr = BufferedChannelReader {
+                file: f,
+                buf: read_buf,
+                pos: read_pos,
+            };
+            ChannelTranslationMode::Binary.read_translated_into(
+                &mut rdr,
+                stashed_byte,
+                &mut hdr_bytes,
+            ) == crate::marshal::MARSHAL_HEADER_BYTES
+        })
+    })
+    .unwrap_or(false);
+    if !hdr_ok {
+        let pkt = alloc_exn_packet_named("End_of_file", &[]);
+        // SAFETY: Raising `End_of_file` across active trap.
+        unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+    }
+    let parsed = unwrap_or_raise_failure(crate::marshal::parse_header(&hdr_bytes, 0));
+    let mut body = vec![0_u8; parsed.data_len];
+    let body_ok = with_channel_mut(ch_id, |ch| {
+        let RuntimeChannel {
+            file,
+            read_buf,
+            read_pos,
+            ..
+        } = ch;
+        file.as_mut().is_some_and(|f| {
+            let mut rdr = BufferedChannelReader {
+                file: f,
+                buf: read_buf,
+                pos: read_pos,
+            };
+            rdr.read_exact(&mut body).is_ok()
+        })
+    })
+    .unwrap_or(false);
+    if !body_ok {
+        drop(body);
+        let pkt = alloc_exn_packet_named("End_of_file", &[]);
+        // SAFETY: Raising `End_of_file` across active trap.
+        unsafe { raise_raw_bucket_noreturn(pkt.raw()) };
+    }
+    let total_len = crate::marshal::MARSHAL_HEADER_BYTES.saturating_add(parsed.data_len);
+    let mut frame = Vec::with_capacity(total_len);
+    frame.extend_from_slice(&hdr_bytes);
+    frame.extend_from_slice(&body);
+    drop(body);
+    let decoded = unwrap_or_raise_failure(with_global_inner(|inner| {
+        crate::marshal::unmarshal_from_slice(&frame, 0, &mut inner.major_heap)
+    }));
+    // SAFETY: `decoded` is either immediate (`read_header` returns `Err` -> `0`) or a valid `MajorHeap` block.
+    let words = unsafe { decoded.read_header() }.map_or(0, |hdr| hdr.wosize_words);
+    super::memprof::maybe_sample_allocation(
+        decoded,
+        words,
+        false,
+        super::memprof::MemprofAllocSource::Marshal,
+    );
+    to_c_val(decoded)
+}
+
+/// Queries whether descriptor or channel `ch_id` is attached to an interactive terminal (`isatty`).
+///
+/// # Arguments
+/// * `ch_id` - Channel or file descriptor number.
+///
+/// # Returns
+/// `true` if `ch_id` refers to a TTY.
+#[must_use]
+fn query_channel_isatty(ch_id: i64) -> bool {
+    use std::io::IsTerminal as _;
+    if let Some(Some(file_tty)) =
+        with_channel_mut(ch_id, |ch| ch.file.as_ref().map(File::is_terminal))
+    {
+        return file_tty;
+    }
+    match ch_id {
+        0 => std::io::stdin().is_terminal(),
+        1 => std::io::stdout().is_terminal(),
+        2 => std::io::stderr().is_terminal(),
+        _ => {
+            #[cfg(unix)]
+            {
+                i32::try_from(ch_id)
+                    .ok()
+                    .filter(|&fd_i32| (0..100).contains(&fd_i32))
+                    // SAFETY: `libc::isatty` is thread-safe for any integer file descriptor.
+                    .is_some_and(|fd_i32| unsafe { libc::isatty(fd_i32) } == 1)
+            }
+            #[cfg(not(unix))]
+            {
+                false
+            }
+        }
+    }
+}
+
+/// Dispatches channel mode/buffering/isatty queries and `Marshal` primitives (`stdlib/{in_channel,out_channel,marshal}.ml`).
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_channel_attr_and_marshal_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_channel_descriptor" => {
+            let arg_fd = arg_i64(params, 0);
+            let raw_fd = with_channel_mut(arg_fd, |ch| ch.fd).unwrap_or(arg_fd);
+            Some(RuntimeValue::from_i64_wrapping(raw_fd).raw().cast_signed())
+        }
+        "caml_ml_is_binary_mode" | "caml_ml_binary_mode" => {
+            let is_bin = with_channel_mut(arg_i64(params, 0), |ch| {
+                ch.translation == ChannelTranslationMode::Binary
+            })
+            .unwrap_or(true);
+            Some(RuntimeValue::from_bool(is_bin).raw().cast_signed())
+        }
+        "caml_ml_set_buffered" => {
+            let ch_id = arg_i64(params, 0);
+            let want_buf = arg_i64(params, 1) != 0;
+            if !want_buf && let Err(err) = flush_channel_by_id(ch_id) {
+                raise_named_with_rust_str("Sys_error", &err.to_string());
+            }
+            let _ = with_channel_mut(ch_id, |ch| {
+                ch.buffered = want_buf;
+            });
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_ml_is_buffered" => {
+            let is_buf = with_channel_mut(arg_i64(params, 0), |ch| ch.buffered).unwrap_or(true);
+            Some(RuntimeValue::from_bool(is_buf).raw().cast_signed())
+        }
+        "caml_ml_isatty" | "caml_sys_isatty" => {
+            let tty = query_channel_isatty(arg_i64(params, 0));
+            Some(RuntimeValue::from_bool(tty).raw().cast_signed())
+        }
+        "caml_output_value" => Some(marshal_output_value_to_channel(
+            arg_rv(params, 0).raw().cast_signed(),
+            arg_rv(params, 1).raw().cast_signed(),
+            arg_rv(params, 2).raw().cast_signed(),
+        )),
+        "caml_input_value" => Some(marshal_input_value_from_channel(
+            arg_rv(params, 0).raw().cast_signed(),
+        )),
+        "caml_output_value_to_bytes" | "caml_output_value_to_string" => {
+            // SAFETY: Forwarding live OCaml `value` and `flags` list.
+            Some(unsafe {
+                super::runtime_ops::caml_output_value_to_bytes(
+                    arg_rv(params, 0).raw().cast_signed(),
+                    arg_rv(params, 1).raw().cast_signed(),
+                )
+            })
+        }
+        "caml_output_value_to_buffer" => {
+            // SAFETY: Forwarding live `Bytes` slice and `value`/`flags`.
+            Some(unsafe {
+                super::runtime_ops::caml_output_value_to_buffer(
+                    arg_rv(params, 0).raw().cast_signed(),
+                    arg_rv(params, 1).raw().cast_signed(),
+                    arg_rv(params, 2).raw().cast_signed(),
+                    arg_rv(params, 3).raw().cast_signed(),
+                    arg_rv(params, 4).raw().cast_signed(),
+                )
+            })
+        }
+        "caml_input_value_from_bytes" | "caml_input_value_from_string" => {
+            // SAFETY: Forwarding live `String_tag` buffer and tagged offset.
+            Some(unsafe {
+                super::runtime_ops::caml_input_value_from_bytes(
+                    arg_rv(params, 0).raw().cast_signed(),
+                    arg_rv(params, 1).raw().cast_signed(),
+                )
+            })
+        }
+        "caml_marshal_data_size" | "caml_marshal_string_data_size" => {
+            // SAFETY: Forwarding live `String_tag` buffer and tagged offset.
+            Some(unsafe {
+                super::runtime_ops::caml_marshal_data_size(
+                    arg_rv(params, 0).raw().cast_signed(),
+                    arg_rv(params, 1).raw().cast_signed(),
+                )
+            })
+        }
+        _ => None,
     }
 }
 
@@ -2218,11 +2793,180 @@ fn dispatch_sys_env_prim(prim: &str, params: &[i64]) -> Option<i64> {
             Some(RuntimeValue::from_bool(exists).raw().cast_signed())
         }
         "caml_sys_getcwd" => {
-            let cwd = std::env::current_dir().unwrap_or_default();
+            let cwd = unwrap_io_or_sys_error(std::env::current_dir());
             Some(alloc_str_bits(cwd.to_string_lossy().as_bytes()))
         }
-        _ => dispatch_gc_obj_domain_prim(prim, params),
+        _ => dispatch_sys_fs_and_proc_prim(prim, params)
+            .or_else(|| dispatch_gc_obj_domain_prim(prim, params)),
     }
+}
+
+/// Extracts an UTF-8 path string from `params[idx]` (`String_tag`), raising `Invalid_argument` if invalid.
+///
+/// # Arguments
+/// * `params` - Raw parameter slice.
+/// * `idx` - Argument index.
+///
+/// # Returns
+/// Borrowed-converted `String` path.
+fn extract_sys_path_arg(params: &[i64], idx: usize) -> String {
+    // SAFETY: `params[idx]` is a live `String_tag` block passed to a `Sys` primitive.
+    let bytes = or_raise_invalid_arg(unsafe { arg_rv(params, idx).string_bytes() });
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Dispatches `Sys` filesystem mutation, directory listing, descriptor close, and `Sys.command` primitives.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_sys_fs_and_proc_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_sys_chdir" => {
+            let dir = extract_sys_path_arg(params, 0);
+            if let Err(err) = std::env::set_current_dir(&dir) {
+                raise_named_with_rust_str("Sys_error", &format!("{dir}: {err}"));
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_sys_mkdir" => {
+            let dir = extract_sys_path_arg(params, 0);
+            let perm = u32::try_from(arg_i64(params, 1).max(0)).unwrap_or(0o777);
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                builder.mode(perm);
+            }
+            #[cfg(not(unix))]
+            let _ = perm;
+            if let Err(err) = builder.create(&dir) {
+                raise_named_with_rust_str("Sys_error", &format!("{dir}: {err}"));
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_sys_rmdir" => {
+            let dir = extract_sys_path_arg(params, 0);
+            if let Err(err) = std::fs::remove_dir(&dir) {
+                raise_named_with_rust_str("Sys_error", &format!("{dir}: {err}"));
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_sys_read_directory" => {
+            let dir = extract_sys_path_arg(params, 0);
+            let rd = unwrap_io_or_sys_error(std::fs::read_dir(&dir));
+            let mut names = Vec::new();
+            for entry_res in rd {
+                let entry = unwrap_io_or_sys_error(entry_res);
+                names.push(entry.file_name().to_string_lossy().into_owned());
+            }
+            if names.is_empty() {
+                return Some(
+                    RuntimeValue::atom(BlockTag::Structured(0))
+                        .raw()
+                        .cast_signed(),
+                );
+            }
+            let mut elem_words = Vec::with_capacity(names.len());
+            for name in &names {
+                elem_words.push(alloc_str_bits(name.as_bytes()).cast_unsigned());
+            }
+            let arr = or_raise_invalid_arg(alloc_block_internal(
+                elem_words.len(),
+                0,
+                AllocTarget::MajorOnly,
+            ));
+            // SAFETY: `arr` has `elem_words.len()` slots.
+            unsafe { write_block_words_unchecked(arr, &elem_words) };
+            Some(arr.raw().cast_signed())
+        }
+        "caml_sys_remove" => {
+            let path = extract_sys_path_arg(params, 0);
+            if let Err(err) = std::fs::remove_file(&path) {
+                raise_named_with_rust_str("Sys_error", &format!("{path}: {err}"));
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_sys_rename" => {
+            let src = extract_sys_path_arg(params, 0);
+            let dst = extract_sys_path_arg(params, 1);
+            if let Err(err) = std::fs::rename(&src, &dst) {
+                raise_named_with_rust_str("Sys_error", &format!("{src} -> {dst}: {err}"));
+            }
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_sys_system_command" => {
+            Some(exec_sys_system_command(&extract_sys_path_arg(params, 0)))
+        }
+        "caml_sys_close" => Some(exec_sys_close(arg_i64(params, 0))),
+        _ => None,
+    }
+}
+
+/// Runs a shell command (`Sys.command`) while releasing the OCaml runtime system so concurrent domains
+/// can run Major GC unimpeded while the child process executes.
+///
+/// # Arguments
+/// * `cmd` - Shell command string.
+///
+/// # Returns
+/// Tagged process exit code (`Val_int(status)`).
+fn exec_sys_system_command(cmd: &str) -> i64 {
+    #[cfg(windows)]
+    let mut child = std::process::Command::new("cmd");
+    #[cfg(windows)]
+    let configured = child.args(["/C", cmd]);
+    #[cfg(not(windows))]
+    let mut child = std::process::Command::new("/bin/sh");
+    #[cfg(not(windows))]
+    let configured = child.args(["-c", cmd]);
+    // SAFETY: Releasing STW mutator participation around blocking child process wait.
+    unsafe { super::caml_release_runtime_system() };
+    let status_res = configured.status();
+    unsafe { super::caml_acquire_runtime_system() };
+    let status = unwrap_io_or_sys_error(status_res);
+    let code = i64::from(status.code().unwrap_or(128));
+    RuntimeValue::from_i64_wrapping(code).raw().cast_signed()
+}
+
+/// Closes a synthetic `caml_sys_open` descriptor or raw POSIX file descriptor (`caml_sys_close`).
+///
+/// # Arguments
+/// * `fd` - Descriptor integer.
+///
+/// # Returns
+/// `Val_unit` bits.
+fn exec_sys_close(fd: i64) -> i64 {
+    if fd < 0 {
+        raise_named_with_rust_str("Sys_error", "Bad file descriptor");
+    }
+    let _ = flush_channel_by_id(fd);
+    let closed_in_table = with_channel_mut(fd, |ch| {
+        let was_open = ch.state == ChannelLifecycle::Open;
+        ch.file = None;
+        ch.state = ChannelLifecycle::Closed;
+        was_open
+    });
+    if let Some(was_open) = closed_in_table {
+        if !was_open {
+            raise_named_with_rust_str("Sys_error", "Bad file descriptor: already closed");
+        }
+        return RuntimeValue::UNIT.raw().cast_signed();
+    }
+    #[cfg(unix)]
+    if let Ok(fd_i32) = i32::try_from(fd)
+        && fd_i32 >= 3
+    {
+        // SAFETY: Closing caller-supplied raw POSIX file descriptor `>= 3`.
+        if unsafe { libc::close(fd_i32) } != 0 {
+            raise_named_with_rust_str("Sys_error", "Bad file descriptor");
+        }
+        return RuntimeValue::UNIT.raw().cast_signed();
+    }
+    raise_named_with_rust_str("Sys_error", "Bad file descriptor")
 }
 
 /// Dispatches `Obj`, `Lazy`, `Gc`, `Domain`, and `Printexc` runtime queries.
@@ -2245,8 +2989,6 @@ fn dispatch_gc_obj_domain_prim(prim: &str, params: &[i64]) -> Option<i64> {
             unsafe { write_block_words_unchecked(blk, &[arg_rv(params, 0).raw()]) };
             Some(blk.raw().cast_signed())
         }
-        "caml_record_backtrace" => Some(RuntimeValue::UNIT.raw().cast_signed()),
-        "caml_backtrace_status" => Some(RuntimeValue::FALSE.raw().cast_signed()),
         _ => None,
     }
 }
@@ -2296,6 +3038,7 @@ unsafe fn olang_rt_stdlib_prim_inner(
     arg_ptr: *const i64,
     caller_sp: usize,
 ) -> i64 {
+    let _mutator = super::ScopedMutatorEntry::enter(caller_sp);
     let name_rv = RuntimeValue::from_raw(prim_str_bits.cast_unsigned());
     // SAFETY: `name_rv` is a static or heap `String_tag` block naming the primitive.
     let prim_bytes = or_raise_invalid_arg(unsafe { name_rv.string_bytes() });
@@ -2320,6 +3063,7 @@ unsafe fn olang_rt_stdlib_prim_inner(
         .or_else(|| {
             super::concurrency_and_gc::dispatch_concurrency_gc_sys_prim(&prim, params, caller_sp)
         })
+        .or_else(|| super::unix_ops::dispatch_unix_oo_mod_dynlink_prim(&prim, params))
     {
         return res;
     }

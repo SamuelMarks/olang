@@ -7,6 +7,8 @@
 
 /// Arena-allocated OCaml 5.5.2 surface AST nodes (`AstArena`, `Expr`, `Pattern`, `TypeExpr`, `StructItem`, `SigItem`).
 pub mod ast;
+/// Comment- and `#!` shebang-preserving canonical OCaml 5.5.2 source formatter.
+pub mod format;
 /// Lossless UTF-8 OCaml 5.5.2 lexical analyzer and `-dump-tokens` formatter.
 pub mod lexer;
 /// Recursive-descent and Pratt parser entrypoints (`parse_implementation`, `parse_interface`).
@@ -25,3 +27,6 @@ pub mod preprocess;
 pub mod source_map;
 /// Deterministic canonical pretty-printer (`unparse_implementation`, `unparse_interface`).
 pub mod unparse;
+
+/// Re-exported comment- and `#!` shebang-preserving canonical OCaml 5.5.2 formatter.
+pub use format::format_ocaml_source_preserving_comments;

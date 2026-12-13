@@ -832,43 +832,36 @@ let fast_sort (cmp : 'a -> 'a -> int) (a : 'a array) : unit =
     @param a Source array.
     @return Lazy sequence. *)
 let to_seq (a : 'a array) : 'a Seq.t =
-  fun () ->
-    let idx = ref 0 in
-    fun () ->
-      let cur = !idx in
-      if cur >= length a then
-        None
-      else begin
-        idx := cur + 1;
-        Some (unsafe_get a cur)
-      end
+  let rec aux (i : int) () : 'a Seq.node =
+    if i >= length a then
+      Seq.Nil
+    else
+      Seq.Cons (unsafe_get a i, aux (i + 1))
+  in
+  aux 0
 
 (** Produces an indexed lazy sequence reading [a] live on demand.
     @param a Source array.
     @return Indexed lazy sequence. *)
 let to_seqi (a : 'a array) : (int * 'a) Seq.t =
-  fun () ->
-    let idx = ref 0 in
-    fun () ->
-      let cur = !idx in
-      if cur >= length a then
-        None
-      else begin
-        idx := cur + 1;
-        Some (cur, unsafe_get a cur)
-      end
+  let rec aux (i : int) () : (int * 'a) Seq.node =
+    if i >= length a then
+      Seq.Nil
+    else
+      Seq.Cons ((i, unsafe_get a i), aux (i + 1))
+  in
+  aux 0
 
 (** Materializes lazy sequence [s] into a fresh array via reversed list accumulation.
     @param s Source sequence.
     @return Fresh array. *)
 let of_seq (s : 'a Seq.t) : 'a array =
-  let next = s () in
-  let rec collect (count : int) (rev_acc : 'a list) : int * 'a list =
-    match next () with
-    | None -> (count, rev_acc)
-    | Some x -> collect (count + 1) (x :: rev_acc)
+  let rec collect (count : int) (rev_acc : 'a list) (cur : 'a Seq.t) : int * 'a list =
+    match cur () with
+    | Seq.Nil -> (count, rev_acc)
+    | Seq.Cons (x, next) -> collect (count + 1) (x :: rev_acc) next
   in
-  let (n, rev_items) = collect 0 [] in
+  let (n, rev_items) = collect 0 [] s in
   match rev_items with
   | [] -> [||]
   | last :: rest ->

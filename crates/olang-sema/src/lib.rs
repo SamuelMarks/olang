@@ -22,6 +22,7 @@ pub mod checker;
 pub mod classes;
 /// `.ocmi` binary/canonical interface codec and `-I <dir>` separate-compilation loader.
 pub mod cmi;
+pub use cmi::load_ocmi_module_on_demand;
 /// GADTs, existential skolemization, non-escape checking, and `.` refutation verification.
 pub mod gadts;
 /// Structures, signatures, applicative/generative functors, `module rec` Tarjan SCC, and 5.5 modular explicits.
@@ -139,6 +140,7 @@ pub fn check_implementation(
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
     let (unit, source_map) = parse_implementation_with_source_map(file, raw_source)?;
+    let unit_name = module_name_from_path(file);
     let mut arena = TypeArena::new();
     let mut env = LexicalEnv::new();
     bootstrap_prelude(&mut arena, &mut env);
@@ -189,7 +191,7 @@ pub fn check_implementation(
     }
 
     Ok(TypedModule {
-        unit_name: module_name_from_path(file),
+        unit_name,
         arena,
         unit_sig: final_sig_id,
         sig_body,
@@ -223,6 +225,7 @@ pub fn check_interface(
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
     let (unit, source_map) = parse_interface_with_source_map(file, raw_source)?;
+    let unit_name = module_name_from_path(file);
     let mut arena = TypeArena::new();
     let mut env = LexicalEnv::new();
     bootstrap_prelude(&mut arena, &mut env);
@@ -240,7 +243,7 @@ pub fn check_interface(
     let unit_sig = arena.alloc_sig(SemSig::Structure(Box::new(sig_body.clone())));
 
     Ok(TypedModule {
-        unit_name: module_name_from_path(file),
+        unit_name,
         arena,
         unit_sig,
         sig_body,
@@ -328,8 +331,10 @@ pub fn emit_verified_cmi(
         module_name: typed.unit_name.clone(),
         canonical_signature: canonical,
     };
-    let encoded = cmi.encode_bytes();
-    let decoded = CompiledInterface::decode_bytes(source_path, &encoded)?;
+    let mut assumptions = typed.arena.cmi_assumptions();
+    assumptions.retain(|(m, _)| m != &typed.unit_name);
+    let encoded = cmi.encode_bytes_with_assumptions(&assumptions);
+    let (decoded, _) = CompiledInterface::decode_bytes_with_assumptions(source_path, &encoded)?;
     if let (Some(out_path), Some(fs_port)) = (&config.emit_ocmi_output, fs) {
         fs_port.write_bytes(out_path, &encoded)?;
     }

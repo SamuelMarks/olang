@@ -230,6 +230,114 @@ unsafe fn compare_custom_blocks(
     }
 }
 
+/// Inline capacity (in pairs) for zero-allocation structural comparison worklist and cycle tracking.
+const INLINE_COMPARE_PAIR_CAP: usize = 16;
+
+/// Stack-first DFS worklist avoiding heap `Vec` allocation when active comparison depth is `<= N`.
+struct InlineCompareStack<const N: usize> {
+    /// Fixed stack-resident pair buffer.
+    inline: [(RuntimeValue, RuntimeValue); N],
+    /// Number of active pairs stored in `inline` (`0..=N`).
+    inline_len: usize,
+    /// Heap overflow stack used only when active DFS depth exceeds `N`.
+    overflow: Vec<(RuntimeValue, RuntimeValue)>,
+}
+
+impl<const N: usize> InlineCompareStack<N> {
+    /// Creates an empty zero-allocation [`InlineCompareStack`].
+    ///
+    /// # Returns
+    /// Empty stack with `0` heap allocations.
+    const fn new() -> Self {
+        Self {
+            inline: [(RuntimeValue::UNIT, RuntimeValue::UNIT); N],
+            inline_len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    /// Pushes `pair` onto the comparison DFS stack.
+    ///
+    /// # Arguments
+    /// * `pair` - `(lhs, rhs)` [`RuntimeValue`] pair to compare.
+    fn push(&mut self, pair: (RuntimeValue, RuntimeValue)) {
+        if self.overflow.is_empty()
+            && let Some(slot) = self.inline.get_mut(self.inline_len)
+        {
+            *slot = pair;
+            self.inline_len = self.inline_len.saturating_add(1);
+        } else {
+            self.overflow.push(pair);
+        }
+    }
+
+    /// Pops the most recently pushed `(lhs, rhs)` pair from the stack.
+    ///
+    /// # Returns
+    /// `Some((lhs, rhs))` if non-empty, or `None`.
+    fn pop(&mut self) -> Option<(RuntimeValue, RuntimeValue)> {
+        if let Some(pair) = self.overflow.pop() {
+            Some(pair)
+        } else if self.inline_len > 0 {
+            self.inline_len = self.inline_len.saturating_sub(1);
+            self.inline.get(self.inline_len).copied()
+        } else {
+            None
+        }
+    }
+}
+
+/// Stack-first visited `(lhs_raw, rhs_raw)` pair set that tracks up to `N` block pairs inline
+/// on the stack before falling back to a heap [`BTreeSet`] for deep or cyclic graphs.
+struct InlineVisitedPairs<const N: usize> {
+    /// Stack-resident array holding the first `N` visited block pairs.
+    inline: [(u64, u64); N],
+    /// Number of populated entries in `inline` (`0..=N`).
+    inline_len: usize,
+    /// Lazy [`BTreeSet`] allocated only when more than `N` distinct pairs are visited.
+    overflow: Option<BTreeSet<(u64, u64)>>,
+}
+
+impl<const N: usize> InlineVisitedPairs<N> {
+    /// Creates an empty zero-allocation [`InlineVisitedPairs`] tracker.
+    ///
+    /// # Returns
+    /// Empty visited-pair tracker.
+    const fn new() -> Self {
+        Self {
+            inline: [(0, 0); N],
+            inline_len: 0,
+            overflow: None,
+        }
+    }
+
+    /// Records `pair` if not yet visited.
+    ///
+    /// # Arguments
+    /// * `pair` - Raw `(lhs_addr, rhs_addr)` heap block pair.
+    ///
+    /// # Returns
+    /// `true` if `pair` was newly inserted, or `false` if already visited (cycle/DAG confluence).
+    fn insert(&mut self, pair: (u64, u64)) -> bool {
+        let active_inline = self.inline.get(..self.inline_len).unwrap_or(&[]);
+        if active_inline.contains(&pair) {
+            return false;
+        }
+        if let Some(set) = self.overflow.as_mut() {
+            return set.insert(pair);
+        }
+        if let Some(slot) = self.inline.get_mut(self.inline_len) {
+            *slot = pair;
+            self.inline_len = self.inline_len.saturating_add(1);
+            return true;
+        }
+        let mut set = BTreeSet::new();
+        let _ = set.insert(pair);
+        self.overflow = Some(set);
+        true
+    }
+}
+
 /// Pair of live heap blocks sharing `tag` during [`compare_values`].
 #[derive(Clone, Copy)]
 struct SameTagBlockPair {
@@ -250,8 +358,8 @@ struct SameTagBlockPair {
 /// # Arguments
 /// * `pair` - [`SameTagBlockPair`] descriptor.
 /// * `policy` - [`FloatNanPolicy`].
-/// * `stack` - DFS comparison worklist.
-/// * `visited_pairs` - Cycle-detection pair set.
+/// * `stack` - Stack-first DFS comparison worklist.
+/// * `visited_pairs` - Stack-first cycle-detection pair set.
 ///
 /// # Returns
 /// `Some(ord)` when a decisive inequality/unordered result is found, or `None` to continue DFS.
@@ -264,8 +372,8 @@ struct SameTagBlockPair {
 unsafe fn compare_same_tag_blocks(
     pair: SameTagBlockPair,
     policy: FloatNanPolicy,
-    stack: &mut Vec<(RuntimeValue, RuntimeValue)>,
-    visited_pairs: &mut BTreeSet<(u64, u64)>,
+    stack: &mut InlineCompareStack<INLINE_COMPARE_PAIR_CAP>,
+    visited_pairs: &mut InlineVisitedPairs<INLINE_COMPARE_PAIR_CAP>,
 ) -> OlangResult<Option<StructuralOrdering>> {
     let SameTagBlockPair {
         a,
@@ -443,8 +551,8 @@ unsafe fn compare_values_slow(
     policy: FloatNanPolicy,
 ) -> OlangResult<StructuralOrdering> {
     let mut next_pair: Option<(RuntimeValue, RuntimeValue)> = Some((left, right));
-    let mut stack: Vec<(RuntimeValue, RuntimeValue)> = Vec::new();
-    let mut visited_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
+    let mut stack = InlineCompareStack::<INLINE_COMPARE_PAIR_CAP>::new();
+    let mut visited_pairs = InlineVisitedPairs::<INLINE_COMPARE_PAIR_CAP>::new();
 
     while let Some((a, b)) = next_pair.take().or_else(|| stack.pop()) {
         let ra = a.raw();

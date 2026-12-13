@@ -9,6 +9,9 @@ type ('a, 'b, 'c, 'd) format4 =
 (** Three-parameter format-string alias over [format4]. *)
 type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4
 
+(** ASCII backspace (`0x08`). *)
+let ch_bs : char = Char.chr 8
+
 (** ASCII horizontal tab (`0x09`). *)
 let ch_tab : char = Char.chr 9
 
@@ -95,6 +98,37 @@ let extract_fmt_string (fmt : ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.
   else
     ""
 
+(** Appends OCaml-escaped representation of [c] into [b], escaping [quote_ch], backslash,
+    `\n`, `\r`, `\t`, `\b`, and non-printable bytes (`< 32` or `> 126`) as `\DDD`. *)
+let append_escaped_char (b : Buffer.t) (quote_ch : char) (c : char) : unit =
+  if c = quote_ch then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b quote_ch)
+  else if c = ch_bslash then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b ch_bslash)
+  else if c = ch_lf then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 'n')
+  else if c = ch_cr then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 'r')
+  else if c = ch_tab then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 't')
+  else if c = ch_bs then (
+    Buffer.add_char b ch_bslash;
+    Buffer.add_char b 'b')
+  else
+    let code = Char.code c in
+    if code < 32 || code > 126 then (
+      Buffer.add_char b ch_bslash;
+      Buffer.add_char b (Char.chr (48 + (code / 100)));
+      Buffer.add_char b (Char.chr (48 + ((code / 10) mod 10)));
+      Buffer.add_char b (Char.chr (48 + (code mod 10))))
+    else
+      Buffer.add_char b c
+
 (** Escapes OCaml string [s] for `%S` output (`"..."`).
     @param s Raw string.
     @return Escaped and double-quoted string. *)
@@ -103,30 +137,7 @@ let escape_ocaml_string (s : string) : string =
   let b = Buffer.create (n + 4) in
   Buffer.add_char b ch_dquote;
   for i = 0 to n - 1 do
-    let c = s.[i] in
-    if c = ch_dquote then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b ch_dquote)
-    else if c = ch_bslash then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b ch_bslash)
-    else if c = ch_lf then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b 'n')
-    else if c = ch_cr then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b 'r')
-    else if c = ch_tab then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b 't')
-    else if Char.code c < 32 || Char.code c > 126 then (
-      let code = Char.code c in
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b (Char.chr (48 + (code / 100)));
-      Buffer.add_char b (Char.chr (48 + ((code / 10) mod 10)));
-      Buffer.add_char b (Char.chr (48 + (code mod 10))))
-    else
-      Buffer.add_char b c
+    append_escaped_char b ch_dquote s.[i]
   done;
   Buffer.add_char b ch_dquote;
   Buffer.contents b
@@ -135,16 +146,24 @@ let escape_ocaml_string (s : string) : string =
     @param c Raw character.
     @return Escaped and single-quoted character literal. *)
 let escape_ocaml_char (c : char) : string =
-  let s = String.make 1 ch_squote in
-  let body =
-    if c = ch_squote then String.make 1 ch_bslash ^ s
-    else if c = ch_bslash then String.make 2 ch_bslash
-    else if c = ch_lf then String.make 1 ch_bslash ^ "n"
-    else if c = ch_cr then String.make 1 ch_bslash ^ "r"
-    else if c = ch_tab then String.make 1 ch_bslash ^ "t"
-    else String.make 1 c
+  let b = Buffer.create 6 in
+  Buffer.add_char b ch_squote;
+  append_escaped_char b ch_squote c;
+  Buffer.add_char b ch_squote;
+  Buffer.contents b
+
+(** Tests whether [flags] contains an integer-only flag (`#`, `+`, ` `, or `0`) turning `%b` into binary int. *)
+let has_int_binary_flag (flags : string) : bool =
+  let n = String.length flags in
+  let rec loop i =
+    if i >= n then
+      false
+    else
+      match flags.[i] with
+      | '#' | '+' | ' ' | '0' -> true
+      | _ -> loop (i + 1)
   in
-  s ^ body ^ s
+  loop 0
 
 (** Pads formatted text [txt] to [width] characters (`left_align` when `width < 0` or `minus = true`).
     @param minus Left-justify flag.
@@ -220,6 +239,7 @@ let run_format
     (emit_str : string -> unit)
     (flush_fn : unit -> unit)
     (out_witness : 'b)
+    (handle_res : 'c -> unit)
     (active : bool)
     (fstr : string)
     (finish : unit -> 'd) : 'a =
@@ -329,50 +349,26 @@ let run_format
               Obj.repr (fun (n : nativeint) ->
                   if active then emit_str (prim_fmt_nativeint spec n);
                   scan (i + 1)))
-      | 'f' ->
-          let prec = match prec_opt with Some p -> if p < 0 then 0 else p | None -> 6 in
-          Obj.repr (fun (x : float) ->
-              if active then (
-                let raw =
-                  if Float.is_nan x then
-                    "nan"
-                  else if Float.is_infinite x then
-                    if x < 0.0 then "-inf" else "inf"
-                  else
-                    let neg = Float.sign_bit x in
-                    let prefix =
-                      if neg then
-                        "-"
-                      else if String.contains flags '+' then
-                        "+"
-                      else if String.contains flags ' ' then
-                        " "
-                      else
-                        ""
-                    in
-                    let ax = Float.abs x in
-                    let rec pow10 k acc = if k <= 0 then acc else pow10 (k - 1) (acc *. 10.0) in
-                    let scale = pow10 prec 1.0 in
-                    let scaled = Float.round (ax *. scale) in
-                    let int_part = Float.trunc (scaled /. scale) in
-                    let frac_part = scaled -. (int_part *. scale) in
-                    let int_s = prim_fmt_int "%d" (int_of_float int_part) in
-                    if prec = 0 then
-                      if String.contains flags '#' then prefix ^ int_s ^ "." else prefix ^ int_s
-                    else
-                      let frac_i = int_of_float (Float.round frac_part) in
-                      let frac_raw = prim_fmt_int "%d" frac_i in
-                      let pad_zeros =
-                        if String.length frac_raw < prec then
-                          String.make (prec - String.length frac_raw) '0' ^ frac_raw
-                        else
-                          frac_raw
-                      in
-                      prefix ^ int_s ^ "." ^ pad_zeros
-                in
-                emit_str (apply_padding minus zero_pad width_opt raw));
-              scan (i + 1))
-      | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
+      | 'b' when Option.is_some int_mod || has_int_binary_flag flags -> (
+          let spec = build_numeric_spec flags width_opt prec_opt 'b' in
+          match int_mod with
+          | None ->
+              Obj.repr (fun (n : int) ->
+                  if active then emit_str (prim_fmt_int spec n);
+                  scan (i + 1))
+          | Some 'l' ->
+              Obj.repr (fun (n : int32) ->
+                  if active then emit_str (prim_fmt_int32 spec n);
+                  scan (i + 1))
+          | Some 'L' ->
+              Obj.repr (fun (n : int64) ->
+                  if active then emit_str (prim_fmt_int64 spec n);
+                  scan (i + 1))
+          | _ ->
+              Obj.repr (fun (n : nativeint) ->
+                  if active then emit_str (prim_fmt_nativeint spec n);
+                  scan (i + 1)))
+      | 'f' | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
           let spec = build_numeric_spec flags width_opt prec_opt c in
           Obj.repr (fun (x : float) ->
               if active then emit_str (prim_fmt_float spec x);
@@ -416,12 +412,12 @@ let run_format
                 emit_str (apply_padding minus false width_opt s));
               scan (i + 1))
       | 'a' ->
-          Obj.repr (fun (printer : 'b -> Obj.t -> unit) (arg : Obj.t) ->
-              if active then printer out_witness arg;
+          Obj.repr (fun (printer : 'b -> Obj.t -> 'c) (arg : Obj.t) ->
+              if active then handle_res (printer out_witness arg);
               scan (i + 1))
       | 't' ->
-          Obj.repr (fun (thunk : 'b -> unit) ->
-              if active then thunk out_witness;
+          Obj.repr (fun (thunk : 'b -> 'c) ->
+              if active then handle_res (thunk out_witness);
               scan (i + 1))
       | _ -> scan (i + 1)
   in
@@ -440,6 +436,7 @@ let kfprintf
     (fun s -> raw_output oc s 0 (String.length s))
     (fun () -> raw_flush oc)
     oc
+    (fun () -> ())
     true
     (extract_fmt_string fmt)
     (fun () -> k oc)
@@ -450,7 +447,14 @@ let kfprintf
     @param fmt Format specification.
     @return Curried no-op consumer. *)
 let ikfprintf (k : 'b -> 'd) (oc : 'b) (fmt : ('a, 'b, 'c, 'd) format4) : 'a =
-  run_format (fun _ -> ()) (fun () -> ()) oc false (extract_fmt_string fmt) (fun () -> k oc)
+  run_format
+    (fun _ -> ())
+    (fun () -> ())
+    oc
+    (fun _ -> ())
+    false
+    (extract_fmt_string fmt)
+    (fun () -> k oc)
 
 (** [fprintf oc fmt] formats into [oc] and returns [()].
     @param oc Output channel.
@@ -489,6 +493,7 @@ let kbprintf
     (fun s -> Buffer.add_string buf s)
     (fun () -> ())
     buf
+    (fun () -> ())
     true
     (extract_fmt_string fmt)
     (fun () -> k buf)
@@ -524,13 +529,21 @@ let ibprintf (buf : Buffer.t) (fmt : ('a, Buffer.t, unit) format) : 'a =
     @return Curried consumer. *)
 let ksprintf (k : string -> 'd) (fmt : ('a, unit, string, 'd) format4) : 'a =
   let buf = Buffer.create 64 in
+  let emit s = Buffer.add_string buf s in
   run_format
-    (fun s -> Buffer.add_string buf s)
+    emit
     (fun () -> ())
     ()
+    emit
     true
     (extract_fmt_string fmt)
     (fun () -> k (Buffer.contents buf))
+
+(** [kprintf k fmt] is a deprecated synonym for {!ksprintf}.
+    @param k Continuation receiving the formatted string.
+    @param fmt Format specification.
+    @return Curried consumer. *)
+let kprintf (k : string -> 'd) (fmt : ('a, unit, string, 'd) format4) : 'a = ksprintf k fmt
 
 (** [sprintf fmt] formats arguments into a freshly allocated [string].
     @param fmt Format specification.

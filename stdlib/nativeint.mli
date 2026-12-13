@@ -47,6 +47,12 @@ val ediv : nativeint -> nativeint -> nativeint
 (** Non-negative Euclidean remainder; raises [Division_by_zero] when divisor is `0n`. *)
 val erem : nativeint -> nativeint -> nativeint
 
+(** Floor signed division rounding toward $-\infty$ (OCaml 5.5+); raises [Division_by_zero] when divisor is `0n`. *)
+val fdiv : nativeint -> nativeint -> nativeint
+
+(** Ceiling signed division rounding toward $+\infty$ (OCaml 5.5+); raises [Division_by_zero] when divisor is `0n`. *)
+val cdiv : nativeint -> nativeint -> nativeint
+
 (** Unsigned machine-word division; raises [Division_by_zero] when divisor is `0n`. *)
 val unsigned_div : nativeint -> nativeint -> nativeint
 
@@ -82,6 +88,24 @@ val shift_right : nativeint -> int -> nativeint
 
 (** Logical zero-extending shift right. *)
 val shift_right_logical : nativeint -> int -> nativeint
+
+(** Number of `1`-bits in the binary representation of [x] (OCaml 5.5+). *)
+val popcount : nativeint -> int
+
+(** Number of leading `0`-bits in the binary representation of [x] (`size` for `0n`) (OCaml 5.5+). *)
+val leading_zeros : nativeint -> int
+
+(** Number of trailing `0`-bits in the binary representation of [x] (`size` for `0n`) (OCaml 5.5+). *)
+val trailing_zeros : nativeint -> int
+
+(** Number of leading sign bits in [x] excluding the sign bit itself (OCaml 5.5+). *)
+val leading_sign_bits : nativeint -> int
+
+(** Minimal two's-complement bit width (`1 .. size`) needed to represent [x] (OCaml 5.5+). *)
+val signed_bitsize : nativeint -> int
+
+(** Minimal unsigned bit width (`0 .. size`) needed to represent [x] (OCaml 5.5+). *)
+val unsigned_bitsize : nativeint -> int
 
 (** Widens an OCaml [int] to [nativeint]. *)
 val of_int : int -> nativeint

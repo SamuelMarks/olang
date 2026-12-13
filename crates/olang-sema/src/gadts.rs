@@ -35,7 +35,7 @@ pub struct InstantiatedCtor {
     pub minted_existentials: Vec<SkolemInfo>,
 }
 
-/// Registers `(type a b)` locally abstract type parameters in `env`, returning minted [`SkolemInfo`]s.
+/// Registers `(type a b)` locally abstract type parameters in `env` at [`TypeLevel::ROOT`].
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
@@ -51,9 +51,35 @@ pub fn bind_locally_abstract_types(
     names: &[LowerIdent],
     scope_depth: u32,
 ) -> Vec<SkolemInfo> {
+    bind_locally_abstract_types_at_level(arena, env, names, scope_depth, TypeLevel::ROOT)
+}
+
+/// Registers `(type a b)` locally abstract type parameters in `env` at `level`, returning minted [`SkolemInfo`]s.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+/// * `names` - Locally abstract type identifiers.
+/// * `scope_depth` - Active scope depth for escape checking.
+/// * `level` - Creation [`TypeLevel`] preventing outer unification variables from capturing local types.
+///
+/// # Returns
+/// Vector of minted [`SkolemInfo`]s.
+pub fn bind_locally_abstract_types_at_level(
+    arena: &mut TypeArena,
+    env: &mut LexicalEnv,
+    names: &[LowerIdent],
+    scope_depth: u32,
+    level: TypeLevel,
+) -> Vec<SkolemInfo> {
     let mut out = Vec::with_capacity(names.len());
     for n in names {
-        let (sk, ty) = arena.fresh_skolem(n.as_str(), scope_depth, SkolemOrigin::LocallyAbstract);
+        let (sk, ty) = arena.fresh_skolem_at_level(
+            n.as_str(),
+            scope_depth,
+            level,
+            SkolemOrigin::LocallyAbstract,
+        );
         env.insert_rigid_type(n.as_str(), ty);
         out.push(sk);
     }
@@ -127,7 +153,8 @@ pub fn instantiate_ctor_pat(
         let sk_name = explicit_binders
             .get(idx)
             .map_or_else(|| format!("${orig_name}"), |id| id.as_str().to_owned());
-        let (sk_info, sk_ty) = arena.fresh_skolem(&sk_name, scope_depth, SkolemOrigin::Existential);
+        let (sk_info, sk_ty) =
+            arena.fresh_skolem_at_level(&sk_name, scope_depth, level, SkolemOrigin::Existential);
         if let Some(explicit) = explicit_binders.get(idx) {
             env.insert_rigid_type(explicit.as_str(), sk_ty);
         }

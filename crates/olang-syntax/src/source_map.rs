@@ -96,6 +96,33 @@ impl SourceMap {
         self.directives.len()
     }
 
+    /// Resolves a [`ByteOffset`] to its 1-based physical line number in the normalized buffer (ignoring `#line` directives).
+    ///
+    /// # Arguments
+    /// * `offset` - Byte offset into the normalized source buffer (clamped to `source.len()`).
+    ///
+    /// # Returns
+    /// 1-based physical line number.
+    #[must_use]
+    pub fn physical_line(&self, offset: ByteOffset) -> usize {
+        let clamped = offset.get().min(self.source.len());
+        self.physical_line_index(clamped).saturating_add(1)
+    }
+
+    /// Returns the 0-based physical line index containing `clamped_byte`.
+    ///
+    /// # Arguments
+    /// * `clamped_byte` - Clamped byte offset (`<= self.source.len()`).
+    ///
+    /// # Returns
+    /// 0-based index into `self.line_starts`.
+    fn physical_line_index(&self, clamped_byte: usize) -> usize {
+        match self.line_starts.binary_search(&clamped_byte) {
+            Ok(exact_idx) => exact_idx,
+            Err(insert_idx) => insert_idx.saturating_sub(1),
+        }
+    }
+
     /// Resolves a [`ByteOffset`] in the source buffer to its 1-based [`LogicalLocation`].
     ///
     /// # Arguments
@@ -106,10 +133,7 @@ impl SourceMap {
     #[must_use]
     pub fn resolve_offset(&self, offset: ByteOffset) -> LogicalLocation {
         let clamped = offset.get().min(self.source.len());
-        let phys_line_idx = match self.line_starts.binary_search(&clamped) {
-            Ok(exact_idx) => exact_idx,
-            Err(insert_idx) => insert_idx.saturating_sub(1),
-        };
+        let phys_line_idx = self.physical_line_index(clamped);
         let line_start_byte = self.line_starts.get(phys_line_idx).copied().unwrap_or(0);
         let prefix_str = self
             .source

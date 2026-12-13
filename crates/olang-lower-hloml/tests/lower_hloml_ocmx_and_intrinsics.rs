@@ -183,7 +183,6 @@ end
 open Sub.Inner
 module Stdlib = struct let local_std = 1 end
 open Stdlib
-module SelfAlias = Mylib
 "#;
     let (lib_sum, lib_ir) =
         compile_virtual_unit(&fs, &dir, "mylib", Some(lib_mli), lib_ml, &empty_tbl)?;
@@ -344,8 +343,8 @@ fn stdlib_effect_and_lazy_intrinsics_unblocked_while_domain_and_shallow_preserve
 type 'a t = ..
 module Deep : sig
   type (-'a, +'b) continuation
-  type (-'a, 'b) effect_handler = {
-    retc : 'a -> 'b;
+  type ('a, 'b) effect_handler = {
+    mutable retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'b) continuation -> 'b) option;
   }

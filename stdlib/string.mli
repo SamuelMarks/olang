@@ -27,6 +27,12 @@ val init : int -> (int -> char) -> string
 (** Empty string `""`. *)
 val empty : string
 
+(** [is_empty s] returns [true] iff `length s = 0` (OCaml 5.5). *)
+val is_empty : string -> bool
+
+(** [of_char c] returns a 1-byte string containing [c] (OCaml 5.5). *)
+val of_char : char -> string
+
 (** Copies mutable [bytes] into a fresh immutable [string]. *)
 val of_bytes : bytes -> string
 
@@ -138,6 +144,24 @@ val drop_suffix : suffix:string -> string -> string option
 (** [cut_affix ~prefix ~suffix s] strips both [prefix] and [suffix] when `s = prefix ^ body ^ suffix`,
     returning `Some body` or `None` if either affix is missing or overlaps (OCaml 5.5). *)
 val cut_affix : prefix:string -> suffix:string -> string -> string option
+
+(** [take_first n s] returns at most the first [n] bytes of [s] (`""` when `n <= 0`, [s] when `n >= length s`) (OCaml 5.5). *)
+val take_first : int -> string -> string
+
+(** [take_last n s] returns at most the last [n] bytes of [s] (`""` when `n <= 0`, [s] when `n >= length s`) (OCaml 5.5). *)
+val take_last : int -> string -> string
+
+(** [drop_first n s] drops at most the first [n] bytes of [s] ([s] when `n <= 0`, `""` when `n >= length s`) (OCaml 5.5). *)
+val drop_first : int -> string -> string
+
+(** [drop_last n s] drops at most the last [n] bytes of [s] ([s] when `n <= 0`, `""` when `n >= length s`) (OCaml 5.5). *)
+val drop_last : int -> string -> string
+
+(** [cut_first n s] splits [s] into `(take_first n s, drop_first n s)` (OCaml 5.5). *)
+val cut_first : int -> string -> string * string
+
+(** [cut_last n s] splits [s] into `(drop_last n s, take_last n s)` (OCaml 5.5). *)
+val cut_last : int -> string -> string * string
 
 (** [find_first ?start ~sub s] finds the smallest index `i >= start` (default `0`) where [sub]
     occurs in [s], running in worst-case `O(n + m)` time and `O(1)` space via Crochemore-Perrin
@@ -257,3 +281,21 @@ val get_int64_le : string -> int -> int64
 
 (** Unchecked byte read at [i]. *)
 val unsafe_get : string -> int -> char
+
+(** [to_seq s] returns a lazy sequence over the characters of [s]. *)
+val to_seq : string -> char Stdlib.Seq_base.t
+
+(** [to_seqi s] returns an indexed lazy sequence of [(index, char)] pairs over [s]. *)
+val to_seqi : string -> (int * char) Stdlib.Seq_base.t
+
+(** [of_seq seq] materializes character sequence [seq] into a fresh immutable [string]. *)
+val of_seq : char Stdlib.Seq_base.t -> string
+
+(** [edit_distance ?limit s0 s1] computes the UTF-8 Damerau-Levenshtein (optimal string alignment)
+    distance between [s0] and [s1], capped at [limit] (default `Int.max_int`) (OCaml 5.4/5.5). *)
+val edit_distance : ?limit:int -> string -> string -> int
+
+(** [spellcheck ?max_dist iter_dict s] returns the closest dictionary entries yielded by [iter_dict]
+    within `max_dist s` UTF-8 edits of [s] (OCaml 5.4/5.5). *)
+val spellcheck :
+  ?max_dist:(string -> int) -> ((string -> unit) -> unit) -> string -> string list

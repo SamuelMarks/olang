@@ -577,6 +577,8 @@ impl LexicalEnv {
                     if let Some(&(stamp, sig_id, sym_opt)) = frame.modules.get(u.as_str()) {
                         if let Some(sym) = sym_opt {
                             symbols.record_ref(source_map.resolve_offset(span.start()), sym);
+                        } else {
+                            arena.activate_cmi_module(u.as_str())?;
                         }
                         return Ok((stamp, sig_id, u.as_str().to_owned()));
                     }
@@ -815,6 +817,33 @@ impl LexicalEnv {
         span: SourceSpan,
         symbols: &mut SymbolTable,
     ) -> OlangResult<CtorInfo> {
+        self.resolve_ctor_with_expected(arena, qctor, None, source_map, span, symbols)
+    }
+
+    /// Resolves a variant, GADT, or exception constructor, supporting type-directed disambiguation via `expected_owner`.
+    ///
+    /// # Arguments
+    /// * `arena` - Mutable [`TypeArena`].
+    /// * `qctor` - Qualified or unqualified constructor [`UpperIdent`].
+    /// * `expected_owner` - Optional expected variant [`StampId`].
+    /// * `source_map` - [`SourceMap`].
+    /// * `span` - Reference [`SourceSpan`].
+    /// * `symbols` - [`SymbolTable`].
+    ///
+    /// # Returns
+    /// Cloned [`CtorInfo`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::NameResolution`] if unbound.
+    pub fn resolve_ctor_with_expected(
+        &mut self,
+        arena: &mut TypeArena,
+        qctor: &QualIdent<UpperIdent>,
+        expected_owner: Option<StampId>,
+        source_map: &SourceMap,
+        span: SourceSpan,
+        symbols: &mut SymbolTable,
+    ) -> OlangResult<CtorInfo> {
         let raw = qctor.name.as_str();
         if let Some(mp) = &qctor.module_path {
             let (_, sig_id, _) = self.resolve_mod_path(arena, mp, source_map, span, symbols)?;
@@ -830,6 +859,24 @@ impl LexicalEnv {
             return body.ctors.get(raw).cloned().ok_or_else(|| {
                 name_err(source_map, span, raw, "constructor", "unbound constructor")
             });
+        }
+        if let Some(owner_stamp) = expected_owner {
+            for frame in self.frames_rev() {
+                if let Some((info, sym_opt)) = frame.ctors.get(raw)
+                    && info.owner_stamp == owner_stamp
+                {
+                    if let Some(sym) = *sym_opt {
+                        symbols.record_ref(source_map.resolve_offset(span.start()), sym);
+                    }
+                    return Ok(info.clone());
+                }
+            }
+            if let Some(decl) = arena.get_type_decl(owner_stamp)
+                && let SemTypeKind::Variant(ctors) = &decl.kind
+                && let Some(found) = ctors.iter().find(|c| c.name == raw)
+            {
+                return Ok(found.clone());
+            }
         }
         for frame in self.frames_rev() {
             if let Some((info, sym_opt)) = frame.ctors.get(raw) {

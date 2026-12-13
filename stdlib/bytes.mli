@@ -285,3 +285,12 @@ val unsafe_blit : bytes -> int -> bytes -> int -> int -> unit
 
 (** Unchecked string-to-bytes blit. *)
 val unsafe_blit_string : string -> int -> bytes -> int -> int -> unit
+
+(** [to_seq b] returns a lazy sequence reading live bytes of [b] from index [0] upward. *)
+val to_seq : bytes -> char Stdlib.Seq_base.t
+
+(** [to_seqi b] returns a lazy sequence of [(index, char)] pairs reading [b] live. *)
+val to_seqi : bytes -> (int * char) Stdlib.Seq_base.t
+
+(** [of_seq s] materializes lazy character sequence [s] into a fresh [bytes] buffer. *)
+val of_seq : char Stdlib.Seq_base.t -> bytes

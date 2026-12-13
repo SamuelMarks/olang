@@ -139,22 +139,22 @@ val truncate : t -> int -> unit
 (** Returns a lazy sequence of characters in [b].
     @param b Source buffer.
     @return Lazy character sequence. *)
-val to_seq : t -> unit -> unit -> char option
+val to_seq : t -> char Seq.t
 
 (** Returns an indexed lazy sequence of [(offset, char)] pairs in [b].
     @param b Source buffer.
     @return Indexed lazy character sequence. *)
-val to_seqi : t -> unit -> unit -> (int * char) option
+val to_seqi : t -> (int * char) Seq.t
 
 (** Appends every character of [s] onto [b].
     @param b Target buffer.
     @param s Source character sequence. *)
-val add_seq : t -> (unit -> unit -> char option) -> unit
+val add_seq : t -> char Seq.t -> unit
 
 (** Creates a fresh buffer populated from [s].
     @param s Source character sequence.
     @return Fresh buffer. *)
-val of_seq : (unit -> unit -> char option) -> t
+val of_seq : char Seq.t -> t
 
 (** Appends the low 8 unsigned bits of [x] to [b].
     @param b Target buffer.

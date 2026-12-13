@@ -11,8 +11,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::{OlangError, OlangResult};
 use olang_syntax::ast::{
-    AstArena, Expr, FunctorParam, ModExpr, ModPath, ModType, ModuleBinding, PrivateFlag,
-    RecModuleBinding, SigItem, StructItem, Variance, WithConstraint,
+    AstArena, Attribute, ClassField, ConstructorHead, Expr, FunctorParam, InjectivityFlag,
+    LocalDeclItem, ModExpr, ModPath, ModType, ModuleBinding, PrivateFlag, RecModuleBinding,
+    SigItem, StructItem, Variance, VirtualFlag, WithConstraint,
 };
 use olang_types::{
     compiler::{ModExprId, ModTypeId, SigItemId, StampId, StructItemId, TypeLevel},
@@ -20,13 +21,15 @@ use olang_types::{
 };
 
 use crate::{
-    checker::TypeChecker,
-    classes::{check_class_decls, check_class_type_decls},
+    checker::{TypeChecker, extract_attr_string_payload},
+    classes::{check_class_decls, check_class_type_decls, check_subtype},
+    gadts::check_no_scope_escape,
     resolve::{Namespace, mod_type_name_str, value_name_key},
     types::{
-        DynamicSlot, ModuleCoercion, ModuleSigBody, PolyTagSpec, SemFunctorParam, SemSig,
-        SemTypeKind, SigId, SigModuleEntry, SigOrderedItem, SigValueEntry, Ty, TypeArena,
-        TypeDeclInfo, TypeId, TypeScheme, UnboxedFlag,
+        ClassInfo, CtorInfo, CtorPayload, DynamicSlot, FieldInfo, ModuleCoercion, ModuleSigBody,
+        PolyTagSpec, PrimTy, SemFunctorParam, SemSig, SemTypeKind, SigId, SigModuleEntry,
+        SigOrderedItem, SigValueEntry, SkolemOrigin, Ty, TypeArena, TypeDeclInfo, TypeId,
+        TypeScheme, UnboxedFlag,
     },
     unify::{UnifyMode, generalize, span_to_site, unify},
 };
@@ -91,7 +94,10 @@ fn check_single_struct_item(
             let _ = tc.check_expr(expr_id, None)?;
         }
         StructItem::Value { rec_flag, bindings } => {
+            let pat_depth = tc.scope_depth.saturating_add(1);
             for (name, scheme) in tc.check_let_bindings(rec_flag, &bindings)? {
+                check_no_scope_escape(tc.arena, scheme.body, pat_depth, tc.source_map, node.span)?;
+                body.item_spans.insert((2, name.clone()), node.span);
                 body.values.insert(
                     name.clone(),
                     SigValueEntry {
@@ -105,6 +111,7 @@ fn check_single_struct_item(
         }
         StructItem::External(ext) => {
             let (name, scheme) = tc.register_external_decl(&ext)?;
+            body.item_spans.insert((2, name.clone()), ext.span);
             body.values.insert(
                 name.clone(),
                 SigValueEntry {
@@ -117,6 +124,10 @@ fn check_single_struct_item(
         }
         StructItem::Type { rec_flag, decls } => {
             let infos = tc.register_type_decls(rec_flag, &decls, None)?;
+            for (d, info) in decls.iter().zip(infos.iter()) {
+                body.item_spans
+                    .insert((1, info.display_name.clone()), d.span);
+            }
             export_type_decls_to_body(&infos, body);
         }
         StructItem::TypeExt(ext) => {
@@ -126,6 +137,7 @@ fn check_single_struct_item(
         }
         StructItem::Exception(exn) => {
             let c = tc.register_exception_decl(&exn)?;
+            body.item_spans.insert((3, c.name.clone()), exn.span);
             body.ordered_items
                 .push(SigOrderedItem::Exception(c.name.clone()));
             body.dynamic_slots
@@ -145,7 +157,8 @@ fn check_single_struct_item(
         }
         StructItem::Include(expr) => include_struct_expr(tc, expr, node.span, body)?,
         StructItem::Class(cdecls) => {
-            for c in check_class_decls(tc, &cdecls, false)? {
+            for (cd, c) in cdecls.iter().zip(check_class_decls(tc, &cdecls, false)?) {
+                body.item_spans.insert((6, c.name.clone()), cd.span);
                 body.ordered_items
                     .push(SigOrderedItem::Class(c.name.clone()));
                 body.dynamic_slots.push(DynamicSlot::Class(c.name.clone()));
@@ -153,13 +166,20 @@ fn check_single_struct_item(
             }
         }
         StructItem::ClassType(ctdecls) => {
-            for ct in check_class_type_decls(tc, &ctdecls, false)? {
+            for (ctd, ct) in ctdecls
+                .iter()
+                .zip(check_class_type_decls(tc, &ctdecls, false)?)
+            {
+                body.item_spans.insert((7, ct.name.clone()), ctd.span);
                 body.ordered_items
                     .push(SigOrderedItem::ClassType(ct.name.clone()));
                 body.class_types.insert(ct.name.clone(), ct);
             }
         }
-        StructItem::FloatingAttr(_) | StructItem::Extension { .. } => {}
+        StructItem::FloatingAttr(attr) => apply_floating_warning_attr(tc, &attr)?,
+        StructItem::Extension { name, payload } => {
+            tc.check_item_extension(name.as_str(), &payload, node.span)?;
+        }
     }
     Ok(())
 }
@@ -210,6 +230,7 @@ fn export_struct_module(
     body: &mut ModuleSigBody,
 ) -> OlangResult<()> {
     if let Some((mname, mstamp, msig)) = check_module_binding(tc, mb)? {
+        body.item_spans.insert((4, mname.clone()), mb.span);
         body.modules.insert(
             mname.clone(),
             SigModuleEntry {
@@ -284,6 +305,7 @@ fn export_struct_mod_type(
         None,
     );
     tc.env.insert_mod_type(key.clone(), sid, Some(sym));
+    body.item_spans.insert((5, key.clone()), span);
     body.mod_types.insert(key.clone(), sid);
     body.ordered_items
         .push(SigOrderedItem::ModuleType(key, sig_ty.map(|_| sid)));
@@ -400,6 +422,7 @@ fn export_sig_value(
         Some(scheme.clone()),
     );
     tc.env.insert_value(key.clone(), scheme.clone(), Some(sym));
+    body.item_spans.insert((2, key.clone()), span);
     body.values.insert(
         key.clone(),
         SigValueEntry {
@@ -431,6 +454,7 @@ fn check_single_sig_item(
         SigItem::Value { name, ty } => export_sig_value(tc, &name, ty, node.span, body)?,
         SigItem::External(ext) => {
             let (key, scheme) = tc.register_external_decl(&ext)?;
+            body.item_spans.insert((2, key.clone()), ext.span);
             body.values.insert(
                 key.clone(),
                 SigValueEntry {
@@ -443,6 +467,10 @@ fn check_single_sig_item(
         }
         SigItem::Type { rec_flag, decls } => {
             let infos = tc.register_type_decls(rec_flag, &decls, None)?;
+            for (d, info) in decls.iter().zip(infos.iter()) {
+                body.item_spans
+                    .insert((1, info.display_name.clone()), d.span);
+            }
             export_type_decls_to_body(&infos, body);
         }
         SigItem::TypeExt(ext) => {
@@ -452,6 +480,7 @@ fn check_single_sig_item(
         }
         SigItem::Exception(exn) => {
             let c = tc.register_exception_decl(&exn)?;
+            body.item_spans.insert((3, c.name.clone()), exn.span);
             body.ordered_items
                 .push(SigOrderedItem::Exception(c.name.clone()));
             body.dynamic_slots
@@ -464,7 +493,9 @@ fn check_single_sig_item(
             sig_ty,
         } => export_sig_module(tc, name.as_ref(), &params, sig_ty, node.span, body)?,
         SigItem::RecModule(specs) => check_sig_rec_modules(tc, &specs, body)?,
-        SigItem::ModuleType { name, sig_ty } => export_sig_mod_type(tc, &name, sig_ty, body)?,
+        SigItem::ModuleType { name, sig_ty } => {
+            export_sig_mod_type(tc, &name, sig_ty, node.span, body)?;
+        }
         SigItem::Open { path, .. } => {
             let (_, sig_id, _) =
                 tc.env
@@ -481,7 +512,11 @@ fn check_single_sig_item(
             }
         }
         SigItem::Class(cdecls) => {
-            for c in check_class_type_decls(tc, &cdecls, true)? {
+            for (cd, c) in cdecls
+                .iter()
+                .zip(check_class_type_decls(tc, &cdecls, true)?)
+            {
+                body.item_spans.insert((6, c.name.clone()), cd.span);
                 body.ordered_items
                     .push(SigOrderedItem::Class(c.name.clone()));
                 body.dynamic_slots.push(DynamicSlot::Class(c.name.clone()));
@@ -489,13 +524,20 @@ fn check_single_sig_item(
             }
         }
         SigItem::ClassType(ctdecls) => {
-            for ct in check_class_type_decls(tc, &ctdecls, false)? {
+            for (ctd, ct) in ctdecls
+                .iter()
+                .zip(check_class_type_decls(tc, &ctdecls, false)?)
+            {
+                body.item_spans.insert((7, ct.name.clone()), ctd.span);
                 body.ordered_items
                     .push(SigOrderedItem::ClassType(ct.name.clone()));
                 body.class_types.insert(ct.name.clone(), ct);
             }
         }
-        SigItem::FloatingAttr(_) | SigItem::Extension { .. } => {}
+        SigItem::FloatingAttr(attr) => apply_floating_warning_attr(tc, &attr)?,
+        SigItem::Extension { name, payload } => {
+            tc.check_item_extension(name.as_str(), &payload, node.span)?;
+        }
     }
     Ok(())
 }
@@ -532,6 +574,7 @@ fn export_sig_module(
         tc.env
             .insert_module(uname.as_str(), mstamp, msig, Some(sym));
         prefix_abstract_types_in_sig(tc.arena, msig, uname.as_str(), false)?;
+        body.item_spans.insert((4, uname.as_str().to_owned()), span);
         body.modules.insert(
             uname.as_str().to_owned(),
             SigModuleEntry {
@@ -553,6 +596,7 @@ fn export_sig_module(
 /// * `tc` - Active [`TypeChecker`].
 /// * `name` - [`olang_syntax::ast::ModTypeName`].
 /// * `sig_ty` - Optional [`ModTypeId`].
+/// * `span` - Item [`SourceSpan`].
 /// * `body` - Mutable [`ModuleSigBody`].
 ///
 /// # Errors
@@ -561,6 +605,7 @@ fn export_sig_mod_type(
     tc: &mut TypeChecker<'_>,
     name: &olang_syntax::ast::ModTypeName,
     sig_ty: Option<ModTypeId>,
+    span: SourceSpan,
     body: &mut ModuleSigBody,
 ) -> OlangResult<()> {
     let sid = if let Some(mt) = sig_ty {
@@ -570,9 +615,34 @@ fn export_sig_mod_type(
     };
     let key = mod_type_name_str(name).to_owned();
     tc.env.insert_mod_type(key.clone(), sid, None);
+    body.item_spans.insert((5, key.clone()), span);
     body.mod_types.insert(key.clone(), sid);
     body.ordered_items
         .push(SigOrderedItem::ModuleType(key, sig_ty.map(|_| sid)));
+    Ok(())
+}
+
+/// Applies `[@@@warning "..."]` / `[@@@ocaml.warning "..."]` and `[@@@warnerror "..."]` attributes to `tc.warning_filters`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `attr` - Surface [`Attribute`].
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if an explicit warning filter string is syntactically invalid.
+fn apply_floating_warning_attr(tc: &mut TypeChecker<'_>, attr: &Attribute) -> OlangResult<()> {
+    let aname = attr.name.as_str();
+    if matches!(aname, "warning" | "ocaml.warning" | "w") {
+        if let Some(spec) = extract_attr_string_payload(tc.ast, &attr.payload) {
+            tc.warning_filters.apply_warning_spec(&spec)?;
+        }
+    } else if matches!(
+        aname,
+        "warnerror" | "ocaml.warnerror" | "warn_error" | "ocaml.warn_error"
+    ) && let Some(spec) = extract_attr_string_payload(tc.ast, &attr.payload)
+    {
+        tc.warning_filters.apply_warn_error_spec(&spec)?;
+    }
     Ok(())
 }
 
@@ -1046,133 +1116,381 @@ fn apply_one_with_constraint(
             private_flag,
             ty,
         } => {
-            let tname = path.name.as_str();
-            let Some(&old_stamp) = body.types.get(tname) else {
-                return Err(sig_err(tc, span, tname, "unbound type in 'with type'"));
-            };
-            tc.type_var_env.clear();
-            let mut pvars = Vec::with_capacity(params.len());
-            for p in params {
-                let (v, vty) = tc.arena.fresh_var(TypeLevel::ROOT);
-                if let Some(n) = &p.name {
-                    tc.type_var_env.insert(n.clone(), vty);
-                }
-                pvars.push(v);
-            }
-            let rhs_ty = tc.lower_type_expr(*ty)?;
-            let new_stamp = tc.arena.fresh_stamp();
-            tc.arena.register_type_decl(TypeDeclInfo {
-                stamp: new_stamp,
-                display_name: tname.to_owned(),
-                param_vars: pvars,
-                variances: params.iter().map(|p| p.variance).collect(),
-                injectivities: params.iter().map(|p| p.injectivity).collect(),
-                manifest: Some(rhs_ty),
-                kind: SemTypeKind::Alias(rhs_ty),
-                private_flag: *private_flag,
-                unboxed: UnboxedFlag::Boxed,
-                local_scope_depth: None,
-            });
-            body.types.insert(tname.to_owned(), new_stamp);
-            for item in &mut body.ordered_items {
-                if let SigOrderedItem::Type(n, st) = item
-                    && n == tname
-                {
-                    *st = new_stamp;
-                }
-            }
-            if params.is_empty() {
-                stamp_subst.insert(old_stamp, rhs_ty);
-            }
+            let prefix = split_optional_with_prefix(path.module_path.as_ref());
+            apply_with_type_at_path(
+                tc,
+                body,
+                &prefix,
+                (params, path.name.as_str(), *private_flag, *ty, false),
+                stamp_subst,
+                span,
+            )
         }
         WithConstraint::TypeSubst { params, path, ty } => {
-            let tname = path.name.as_str();
-            let Some(old_stamp) = body.types.remove(tname) else {
-                return Err(sig_err(tc, span, tname, "unbound type in 'with type :='"));
-            };
-            body.ordered_items
-                .retain(|it| !matches!(it, SigOrderedItem::Type(n, _) if n == tname));
-            tc.type_var_env.clear();
-            for p in params {
-                let (_, vty) = tc.arena.fresh_var(TypeLevel::ROOT);
-                if let Some(n) = &p.name {
-                    tc.type_var_env.insert(n.clone(), vty);
-                }
-            }
-            let rhs_ty = tc.lower_type_expr(*ty)?;
-            stamp_subst.insert(old_stamp, rhs_ty);
+            let prefix = split_optional_with_prefix(path.module_path.as_ref());
+            apply_with_type_at_path(
+                tc,
+                body,
+                &prefix,
+                (params, path.name.as_str(), PrivateFlag::Public, *ty, true),
+                stamp_subst,
+                span,
+            )
         }
         WithConstraint::ModuleEq { path, target } => {
-            let mname = terminal_mod_name(path);
+            let (head, tail) = split_nonempty_with_mod_path(path);
             let (tst, tsig, _) =
                 tc.env
                     .resolve_mod_path(tc.arena, target, tc.source_map, span, tc.symbols)?;
-            if !body.modules.contains_key(&mname) {
-                return Err(sig_err(tc, span, &mname, "unbound module in 'with module'"));
-            }
-            body.modules.insert(
-                mname,
-                SigModuleEntry {
-                    stamp: tst,
-                    sig_id: tsig,
-                },
-            );
+            apply_with_module_at_path(
+                tc,
+                body,
+                (&head, &tail),
+                (tst, tsig, false),
+                stamp_subst,
+                span,
+            )
         }
         WithConstraint::ModuleSubst { path, target } => {
-            apply_with_module_subst(tc, path, target, body, stamp_subst, span)?;
+            let (head, tail) = split_nonempty_with_mod_path(path);
+            let (tst, tsig, _) =
+                tc.env
+                    .resolve_mod_path(tc.arena, target, tc.source_map, span, tc.symbols)?;
+            apply_with_module_at_path(
+                tc,
+                body,
+                (&head, &tail),
+                (tst, tsig, true),
+                stamp_subst,
+                span,
+            )
+        }
+    }
+}
+
+/// Formats an optional `with type` submodule prefix into ordered segment names.
+///
+/// # Arguments
+/// * `mp_opt` - Optional [`ModPath`] prefix.
+///
+/// # Returns
+/// Ordered uppercase module segment names.
+fn split_optional_with_prefix(mp_opt: Option<&ModPath>) -> Vec<String> {
+    mp_opt.map_or_else(Vec::new, |mp| {
+        crate::resolve::format_mod_path(mp)
+            .split('.')
+            .map(str::to_owned)
+            .collect()
+    })
+}
+
+/// Splits a `with module` [`ModPath`] into `(first_segment, remaining_segments)`.
+///
+/// # Arguments
+/// * `mp` - Target [`ModPath`].
+///
+/// # Returns
+/// Pair `(head, tail)` of uppercase module segment names.
+fn split_nonempty_with_mod_path(mp: &ModPath) -> (String, Vec<String>) {
+    let formatted = crate::resolve::format_mod_path(mp);
+    let mut parts = formatted.split('.').map(str::to_owned);
+    let head = parts.next().unwrap_or_default();
+    let tail: Vec<String> = parts.collect();
+    (head, tail)
+}
+
+/// Descends `prefix` inside `body` to apply a `with type =` or `with type :=` constraint (including parameterized types!).
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `body` - Target [`ModuleSigBody`].
+/// * `prefix` - Submodule path prefix (`[]` for top-level `with type t`).
+/// * `spec` - `(params, tname, private_flag, rhs_ty_id, destructive)`.
+/// * `stamp_subst` - Accumulated `StampId -> TypeId` map.
+/// * `span` - [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on unbound submodule/type or arity mismatch.
+fn apply_with_type_at_path(
+    tc: &mut TypeChecker<'_>,
+    body: &mut ModuleSigBody,
+    prefix: &[String],
+    spec: (
+        &[olang_syntax::ast::TypeParam],
+        &str,
+        PrivateFlag,
+        olang_types::compiler::TypeExprId,
+        bool,
+    ),
+    stamp_subst: &mut BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    if let Some((head, tail)) = prefix.split_first() {
+        let Some(sub_entry) = body.modules.get(head).cloned() else {
+            return Err(sig_err(
+                tc,
+                span,
+                head,
+                "unbound submodule in 'with type' path",
+            ));
+        };
+        let SemSig::Structure(mut sub_body) = tc.arena.get_sig(sub_entry.sig_id)?.clone() else {
+            return Err(sig_err(
+                tc,
+                span,
+                head,
+                "cannot project 'with type' through functor submodule",
+            ));
+        };
+        apply_with_type_at_path(tc, &mut sub_body, tail, spec, stamp_subst, span)?;
+        let new_sub_sig = tc.arena.alloc_sig(SemSig::Structure(sub_body));
+        body.modules.insert(
+            head.clone(),
+            SigModuleEntry {
+                stamp: sub_entry.stamp,
+                sig_id: new_sub_sig,
+            },
+        );
+        return Ok(());
+    }
+    let (params, tname, private_flag, ty, destructive) = spec;
+    let old_stamp = if destructive {
+        let Some(st) = body.types.remove(tname) else {
+            return Err(sig_err(tc, span, tname, "unbound type in 'with type :='"));
+        };
+        body.ordered_items
+            .retain(|it| !matches!(it, SigOrderedItem::Type(n, _) if n == tname));
+        st
+    } else {
+        let Some(&st) = body.types.get(tname) else {
+            return Err(sig_err(tc, span, tname, "unbound type in 'with type'"));
+        };
+        st
+    };
+    if tc
+        .arena
+        .get_type_decl(old_stamp)
+        .is_some_and(|old_decl| old_decl.param_vars.len() != params.len())
+    {
+        return Err(sig_err(
+            tc,
+            span,
+            tname,
+            "type parameter arity mismatch in 'with type' constraint",
+        ));
+    }
+    let (new_stamp, rhs_ty) = register_with_type_alias(tc, params, tname, private_flag, ty)?;
+    if destructive {
+        tc.arena.mark_destructive_alias(new_stamp);
+        if params.is_empty() {
+            stamp_subst.insert(old_stamp, rhs_ty);
+        } else {
+            let alias_con = tc.arena.alloc(Ty::Constr {
+                stamp: new_stamp,
+                display_name: tname.to_owned(),
+                args: Vec::new(),
+            });
+            stamp_subst.insert(old_stamp, alias_con);
+        }
+    } else {
+        body.types.insert(tname.to_owned(), new_stamp);
+        for item in &mut body.ordered_items {
+            if let SigOrderedItem::Type(n, st) = item
+                && n == tname
+            {
+                *st = new_stamp;
+            }
+        }
+        if params.is_empty() && private_flag == PrivateFlag::Public {
+            stamp_subst.insert(old_stamp, rhs_ty);
+        } else {
+            let alias_con = tc.arena.alloc(Ty::Constr {
+                stamp: new_stamp,
+                display_name: tname.to_owned(),
+                args: Vec::new(),
+            });
+            stamp_subst.insert(old_stamp, alias_con);
         }
     }
     Ok(())
 }
 
-/// Applies a destructive `with module M := Target` substitution to `body`.
+/// Lowers and registers the replacement alias [`TypeDeclInfo`] for `with type`.
 ///
 /// # Arguments
 /// * `tc` - Active [`TypeChecker`].
-/// * `path` - Erased [`ModPath`].
-/// * `target` - Replacement [`ModPath`].
+/// * `params` - Type parameter list.
+/// * `tname` - Target type name.
+/// * `private_flag` - [`PrivateFlag`].
+/// * `ty` - Replacement [`olang_types::compiler::TypeExprId`].
+///
+/// # Returns
+/// Pair `(new_stamp, rhs_ty)` registered in `tc.arena`.
+///
+/// # Errors
+/// Returns [`OlangError`] on type lowering failure.
+fn register_with_type_alias(
+    tc: &mut TypeChecker<'_>,
+    params: &[olang_syntax::ast::TypeParam],
+    tname: &str,
+    private_flag: PrivateFlag,
+    ty: olang_types::compiler::TypeExprId,
+) -> OlangResult<(StampId, TypeId)> {
+    tc.type_var_env.clear();
+    let mut pvars = Vec::with_capacity(params.len());
+    for p in params {
+        let (v, vty) = tc.arena.fresh_var(TypeLevel::ROOT);
+        if let Some(n) = &p.name {
+            tc.type_var_env.insert(n.clone(), vty);
+        }
+        pvars.push(v);
+    }
+    let rhs_ty = tc.lower_type_expr(ty)?;
+    let new_stamp = tc.arena.fresh_stamp();
+    tc.arena.register_type_decl(TypeDeclInfo {
+        stamp: new_stamp,
+        display_name: tname.to_owned(),
+        param_vars: pvars,
+        variances: params.iter().map(|p| p.variance).collect(),
+        injectivities: params.iter().map(|p| p.injectivity).collect(),
+        manifest: Some(rhs_ty),
+        kind: SemTypeKind::Alias(rhs_ty),
+        private_flag,
+        unboxed: UnboxedFlag::Boxed,
+        local_scope_depth: None,
+    });
+    Ok((new_stamp, rhs_ty))
+}
+
+/// Descends `path_parts` inside `body` to apply `with module M = Target` or `with module M := Target`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
 /// * `body` - Mutable [`ModuleSigBody`].
-/// * `stamp_subst` - Accumulated `StampId -> TypeId` substitution map.
+/// * `path_parts` - `(head, tail)` submodule path segments.
+/// * `target_spec` - `(target_stamp, target_sig_id, destructive)`.
+/// * `stamp_subst` - Accumulated `StampId -> TypeId` map.
 /// * `span` - [`SourceSpan`].
 ///
 /// # Errors
-/// Returns [`OlangError::ModuleSignatureMismatch`] if `path` is missing.
-fn apply_with_module_subst(
+/// Returns [`OlangError::ModuleSignatureMismatch`] if any module component is missing.
+fn apply_with_module_at_path(
     tc: &mut TypeChecker<'_>,
-    path: &ModPath,
-    target: &ModPath,
     body: &mut ModuleSigBody,
+    path_parts: (&str, &[String]),
+    target_spec: (StampId, SigId, bool),
     stamp_subst: &mut BTreeMap<StampId, TypeId>,
     span: SourceSpan,
 ) -> OlangResult<()> {
-    let mname = terminal_mod_name(path);
-    let (_, tsig, _) =
-        tc.env
-            .resolve_mod_path(tc.arena, target, tc.source_map, span, tc.symbols)?;
-    let Some(removed) = body.modules.remove(&mname) else {
-        return Err(sig_err(
+    let (head, tail) = path_parts;
+    if let Some((next_head, next_tail)) = tail.split_first() {
+        let Some(sub_entry) = body.modules.get(head).cloned() else {
+            return Err(sig_err(
+                tc,
+                span,
+                head,
+                "unbound submodule in 'with module' path",
+            ));
+        };
+        let SemSig::Structure(mut sub_body) = tc.arena.get_sig(sub_entry.sig_id)?.clone() else {
+            return Err(sig_err(
+                tc,
+                span,
+                head,
+                "cannot project 'with module' through functor submodule",
+            ));
+        };
+        apply_with_module_at_path(
             tc,
+            &mut sub_body,
+            (next_head, next_tail),
+            target_spec,
+            stamp_subst,
             span,
-            &mname,
-            "unbound module in 'with module :='",
-        ));
+        )?;
+        let new_sub_sig = tc.arena.alloc_sig(SemSig::Structure(sub_body));
+        body.modules.insert(
+            head.to_owned(),
+            SigModuleEntry {
+                stamp: sub_entry.stamp,
+                sig_id: new_sub_sig,
+            },
+        );
+        return Ok(());
+    }
+    let (tst, tsig, destructive) = target_spec;
+    let old_entry = if destructive {
+        let Some(removed) = body.modules.remove(head) else {
+            return Err(sig_err(
+                tc,
+                span,
+                head,
+                "unbound module in 'with module :='",
+            ));
+        };
+        body.ordered_items
+            .retain(|it| !matches!(it, SigOrderedItem::Module(n) if n == head));
+        body.dynamic_slots
+            .retain(|s| !matches!(s, DynamicSlot::Module(n) if n == head));
+        removed
+    } else {
+        let Some(existing) = body.modules.get(head).cloned() else {
+            return Err(sig_err(tc, span, head, "unbound module in 'with module'"));
+        };
+        body.modules.insert(
+            head.to_owned(),
+            SigModuleEntry {
+                stamp: tst,
+                sig_id: tsig,
+            },
+        );
+        existing
     };
-    body.ordered_items
-        .retain(|it| !matches!(it, SigOrderedItem::Module(n) if n == &mname));
-    body.dynamic_slots
-        .retain(|s| !matches!(s, DynamicSlot::Module(n) if n == &mname));
+    collect_module_type_sharing_subst(tc.arena, old_entry.sig_id, tsig, stamp_subst)
+}
+
+/// Aligns matching nested type stamps from `old_sig` onto `new_sig` when refining `with module`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `old_sig` - Replaced submodule [`SigId`].
+/// * `new_sig` - Target submodule [`SigId`].
+/// * `stamp_subst` - Destination `StampId -> TypeId` map.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn collect_module_type_sharing_subst(
+    arena: &mut TypeArena,
+    old_sig: SigId,
+    new_sig: SigId,
+    stamp_subst: &mut BTreeMap<StampId, TypeId>,
+) -> OlangResult<()> {
     if let (SemSig::Structure(old_m), SemSig::Structure(new_m)) = (
-        tc.arena.get_sig(removed.sig_id)?.clone(),
-        tc.arena.get_sig(tsig)?.clone(),
+        arena.get_sig(old_sig)?.clone(),
+        arena.get_sig(new_sig)?.clone(),
     ) {
         for (tn, &ost) in &old_m.types {
             if let Some(&nst) = new_m.types.get(tn) {
-                let repl = tc.arena.alloc(Ty::Constr {
+                let disp = arena
+                    .get_type_decl(nst)
+                    .map_or(tn.as_str(), |d| d.display_name.as_str())
+                    .to_owned();
+                let repl = arena.alloc(Ty::Constr {
                     stamp: nst,
-                    display_name: tn.clone(),
+                    display_name: disp,
                     args: Vec::new(),
                 });
                 stamp_subst.insert(ost, repl);
+            }
+        }
+        for (sub_n, old_sub) in &old_m.modules {
+            if let Some(new_sub) = new_m.modules.get(sub_n) {
+                collect_module_type_sharing_subst(
+                    arena,
+                    old_sub.sig_id,
+                    new_sub.sig_id,
+                    stamp_subst,
+                )?;
             }
         }
     }
@@ -1198,6 +1516,30 @@ pub fn check_sig_subsumption(
     target_sig: SigId,
     span: SourceSpan,
 ) -> OlangResult<ModuleCoercion> {
+    check_sig_subsumption_mode(tc, impl_sig, target_sig, span, false)
+}
+
+/// Internal signature subsumption worker parameterized by `in_mod_type_spec` (for `module type` equivalence).
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `impl_sig` - Implementation [`SigId`].
+/// * `target_sig` - Target [`SigId`].
+/// * `span` - [`SourceSpan`] for error reporting.
+/// * `in_mod_type_spec` - Whether comparing nested `module type` specifications.
+///
+/// # Returns
+/// [`ModuleCoercion`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on missing or incompatible components.
+fn check_sig_subsumption_mode(
+    tc: &mut TypeChecker<'_>,
+    impl_sig: SigId,
+    target_sig: SigId,
+    span: SourceSpan,
+    in_mod_type_spec: bool,
+) -> OlangResult<ModuleCoercion> {
     let left = tc.arena.get_sig(impl_sig)?.clone();
     let right = tc.arena.get_sig(target_sig)?.clone();
     match (left, right) {
@@ -1221,13 +1563,19 @@ pub fn check_sig_subsumption(
                         ..
                     },
                 ) => {
-                    let _ = check_sig_subsumption(tc, s_targ, s_impl, span)?;
+                    let _ = check_sig_subsumption_mode(tc, s_targ, s_impl, span, in_mod_type_spec)?;
                     let r_impl_aligned = if t_name.is_some() {
                         align_functor_result_param_stamps(tc.arena, r_impl, s_impl, s_targ)?
                     } else {
                         r_impl
                     };
-                    return check_sig_subsumption(tc, r_impl_aligned, r_targ, span);
+                    return check_sig_subsumption_mode(
+                        tc,
+                        r_impl_aligned,
+                        r_targ,
+                        span,
+                        in_mod_type_spec,
+                    );
                 }
                 _ => {
                     return Err(sig_err(
@@ -1238,10 +1586,10 @@ pub fn check_sig_subsumption(
                     ));
                 }
             }
-            check_sig_subsumption(tc, r_impl, r_targ, span)
+            check_sig_subsumption_mode(tc, r_impl, r_targ, span, in_mod_type_spec)
         }
         (SemSig::Structure(ibody), SemSig::Structure(tbody)) => {
-            check_structure_subsumption(tc, &ibody, &tbody, span)
+            check_structure_subsumption(tc, &ibody, &tbody, span, in_mod_type_spec)
         }
         _ => Err(sig_err(
             tc,
@@ -1259,6 +1607,7 @@ pub fn check_sig_subsumption(
 /// * `ibody` - Implementation [`ModuleSigBody`].
 /// * `tbody` - Target [`ModuleSigBody`].
 /// * `span` - [`SourceSpan`] for error reporting.
+/// * `in_mod_type_spec` - Whether checking nested `module type` equivalence.
 ///
 /// # Returns
 /// [`ModuleCoercion`].
@@ -1270,47 +1619,61 @@ fn check_structure_subsumption(
     ibody: &ModuleSigBody,
     tbody: &ModuleSigBody,
     span: SourceSpan,
+    in_mod_type_spec: bool,
 ) -> OlangResult<ModuleCoercion> {
+    let item_sp = |tag: u8, name: &str| -> SourceSpan {
+        tbody
+            .item_spans
+            .get(&(tag, name.to_owned()))
+            .copied()
+            .unwrap_or(span)
+    };
     let mut type_align: BTreeMap<StampId, TypeId> = BTreeMap::new();
+    let mut aligned_type_pairs = Vec::with_capacity(tbody.types.len());
     for (tname, &targ_stamp) in &tbody.types {
+        let ispan = item_sp(1, tname);
         let Some(&impl_stamp) = ibody.types.get(tname) else {
             return Err(sig_err(
                 tc,
-                span,
+                ispan,
                 tname,
                 "missing required type declaration",
             ));
         };
-        let targ_decl = tc.arena.get_type_decl(targ_stamp).cloned();
-        let impl_decl = tc.arena.get_type_decl(impl_stamp).cloned();
-        if let (Some(td), Some(id)) = (&targ_decl, &impl_decl) {
-            if td.param_vars.len() != id.param_vars.len() {
-                return Err(sig_err(tc, span, tname, "type constructor arity mismatch"));
-            }
-            if let Some(tman) = td.manifest {
-                let impl_ty = id.manifest.unwrap_or_else(|| {
-                    tc.arena.alloc(Ty::Constr {
-                        stamp: impl_stamp,
-                        display_name: id.display_name.clone(),
-                        args: Vec::new(),
-                    })
-                });
-                let site = span_to_site(tc.source_map, span);
-                unify(tc.arena, impl_ty, tman, UnifyMode::Standard, &site)
-                    .map_err(|_| sig_err(tc, span, tname, "manifest type equation mismatch"))?;
-            }
+        if let Some(id) = tc.arena.get_type_decl(impl_stamp).cloned() {
             let impl_con = tc.arena.alloc(Ty::Constr {
                 stamp: impl_stamp,
-                display_name: id.display_name.clone(),
+                display_name: id.display_name,
                 args: Vec::new(),
             });
             type_align.insert(targ_stamp, impl_con);
         }
+        aligned_type_pairs.push((tname.as_str(), impl_stamp, targ_stamp, ispan));
     }
 
+    for (tname, impl_stamp, targ_stamp, ispan) in aligned_type_pairs {
+        check_type_decl_subsumption(
+            tc,
+            tname,
+            impl_stamp,
+            targ_stamp,
+            &type_align,
+            (ispan, in_mod_type_spec),
+        )?;
+    }
+
+    check_exceptions_and_mod_types_subsumption(tc, ibody, tbody, &type_align, span)?;
+    check_classes_subsumption(tc, ibody, tbody, &type_align, span)?;
+
     for (vname, targ_val) in &tbody.values {
+        let ispan = item_sp(2, vname);
         let Some(impl_val) = ibody.values.get(vname) else {
-            return Err(sig_err(tc, span, vname, "missing required value component"));
+            return Err(sig_err(
+                tc,
+                ispan,
+                vname,
+                "missing required value component",
+            ));
         };
         check_scheme_instance(
             tc,
@@ -1318,18 +1681,26 @@ fn check_structure_subsumption(
             &targ_val.scheme,
             &type_align,
             vname,
-            span,
+            ispan,
         )?;
     }
 
     let mut sub_by_name = BTreeMap::new();
     for (mname, targ_mod) in &tbody.modules {
+        let ispan = item_sp(4, mname);
         let Some(impl_mod) = ibody.modules.get(mname) else {
-            return Err(sig_err(tc, span, mname, "missing required submodule"));
+            return Err(sig_err(tc, ispan, mname, "missing required submodule"));
         };
         let is_struct = matches!(tc.arena.get_sig(impl_mod.sig_id), Ok(SemSig::Structure(_)))
             && matches!(tc.arena.get_sig(targ_mod.sig_id), Ok(SemSig::Structure(_)));
-        let sub_c = check_sig_subsumption(tc, impl_mod.sig_id, targ_mod.sig_id, span)?;
+        let aligned_targ_sig = rewrite_sig_stamps(tc.arena, targ_mod.sig_id, &type_align)?;
+        let sub_c = check_sig_subsumption_mode(
+            tc,
+            impl_mod.sig_id,
+            aligned_targ_sig,
+            ispan,
+            in_mod_type_spec,
+        )?;
         if is_struct {
             sub_by_name.insert(mname.clone(), sub_c);
         }
@@ -1356,6 +1727,633 @@ fn check_structure_subsumption(
     })
 }
 
+/// Verifies arity, variance/injectivity, `private`, manifest, variant constructor, and record field conformance for `tname`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `tname` - Type component name.
+/// * `impl_stamp` - Implementation [`StampId`].
+/// * `targ_stamp` - Target specification [`StampId`].
+/// * `type_align` - Sibling stamp alignment map.
+/// * `span_mode` - `(span, in_mod_type_spec)`.
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on representation, variance, injectivity, or manifest mismatch.
+fn check_type_decl_subsumption(
+    tc: &mut TypeChecker<'_>,
+    tname: &str,
+    impl_stamp: StampId,
+    targ_stamp: StampId,
+    type_align: &BTreeMap<StampId, TypeId>,
+    span_mode: (SourceSpan, bool),
+) -> OlangResult<()> {
+    let (span, in_mod_type_spec) = span_mode;
+    let (Some(td), Some(id)) = (
+        tc.arena.get_type_decl(targ_stamp).cloned(),
+        tc.arena.get_type_decl(impl_stamp).cloned(),
+    ) else {
+        return Ok(());
+    };
+    if td.param_vars.len() != id.param_vars.len() {
+        return Err(sig_err(tc, span, tname, "type constructor arity mismatch"));
+    }
+    if td.private_flag == PrivateFlag::Public
+        && id.private_flag == PrivateFlag::Private
+        && !matches!(td.kind, SemTypeKind::Abstract)
+    {
+        return Err(sig_err(
+            tc,
+            span,
+            tname,
+            "private implementation type cannot satisfy public signature specification",
+        ));
+    }
+    if matches!(td.kind, SemTypeKind::Abstract) {
+        for (&tv, &iv) in td.variances.iter().zip(id.variances.iter()) {
+            if matches!(tv, Variance::Covariant | Variance::Contravariant) && iv != tv {
+                return Err(sig_err(tc, span, tname, "type parameter variance mismatch"));
+            }
+        }
+        for (&ti, &ii) in td.injectivities.iter().zip(id.injectivities.iter()) {
+            if ti == InjectivityFlag::Injective && ii != InjectivityFlag::Injective {
+                return Err(sig_err(
+                    tc,
+                    span,
+                    tname,
+                    "type parameter injectivity '!' specification not satisfied",
+                ));
+            }
+        }
+    }
+
+    let snap = tc.arena.snapshot();
+    let res = check_type_body_and_manifest_subsumption(
+        tc,
+        tname,
+        (&id, impl_stamp),
+        &td,
+        type_align,
+        (span, in_mod_type_spec),
+    );
+    tc.arena.rollback(snap);
+    res
+}
+
+/// Returns `true` when `ty` is a single-tag exact `` [ `Witness ... ] `` phantom manifest used in `.mli` module types.
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `ty` - Manifest [`TypeId`].
+///
+/// # Returns
+/// `true` if `ty` resolves to a 1-tag [`olang_syntax::ast::PolyVariantKind::Exact`] row.
+fn is_single_tag_exact_poly_witness(arena: &TypeArena, ty: TypeId) -> bool {
+    arena
+        .repr(ty)
+        .ok()
+        .and_then(|root| match arena.get(root).ok()? {
+            Ty::PolyVariant(rid) => arena.repr_poly_row(*rid).ok(),
+            Ty::Var(_)
+            | Ty::Prim(_)
+            | Ty::Tuple(_)
+            | Ty::Arrow { .. }
+            | Ty::ModArrow { .. }
+            | Ty::Constr { .. }
+            | Ty::Skolem(_)
+            | Ty::Poly(_)
+            | Ty::Object(_)
+            | Ty::Package { .. } => None,
+        })
+        .is_some_and(|(_, row)| {
+            row.kind == olang_syntax::ast::PolyVariantKind::Exact && row.tags.len() == 1
+        })
+}
+
+/// Checks manifest equation and concrete `Variant`/`Record`/`Open` representation conformance under parameter skolems.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `tname` - Type component name.
+/// * `impl_pair` - `(&impl_decl, impl_stamp)`.
+/// * `td` - Target [`TypeDeclInfo`].
+/// * `type_align` - Stamp alignment map.
+/// * `span_mode` - `(span, in_mod_type_spec)`.
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on manifest, constructor, or field mismatch.
+fn check_type_body_and_manifest_subsumption(
+    tc: &mut TypeChecker<'_>,
+    tname: &str,
+    impl_pair: (&TypeDeclInfo, StampId),
+    td: &TypeDeclInfo,
+    type_align: &BTreeMap<StampId, TypeId>,
+    span_mode: (SourceSpan, bool),
+) -> OlangResult<()> {
+    let (span, in_mod_type_spec) = span_mode;
+    let (id, impl_stamp) = impl_pair;
+    let site = span_to_site(tc.source_map, span);
+    let mut subst_i = BTreeMap::new();
+    let mut subst_t = BTreeMap::new();
+    let mut sk_args = Vec::with_capacity(td.param_vars.len());
+    for (&iv, &tv) in id.param_vars.iter().zip(td.param_vars.iter()) {
+        let (_, sk_ty) = tc
+            .arena
+            .fresh_skolem("$tparam", u32::MAX, SkolemOrigin::PolyCheck);
+        subst_i.insert(iv, sk_ty);
+        subst_t.insert(tv, sk_ty);
+        sk_args.push(sk_ty);
+    }
+    let skip_phantom_mod_type_manifest = in_mod_type_spec
+        && id.manifest.is_none()
+        && matches!(id.kind, SemTypeKind::Abstract)
+        && td
+            .manifest
+            .is_some_and(|tm| is_single_tag_exact_poly_witness(tc.arena, tm));
+    if let Some(tman) = td.manifest
+        && !skip_phantom_mod_type_manifest
+    {
+        let raw_impl = if let Some(iman) = id.manifest {
+            tc.arena
+                .substitute_vars(iman, &subst_i, &mut BTreeMap::new(), &mut BTreeMap::new())?
+        } else {
+            tc.arena.alloc(Ty::Constr {
+                stamp: impl_stamp,
+                display_name: id.display_name.clone(),
+                args: sk_args,
+            })
+        };
+        let inst_tman =
+            tc.arena
+                .substitute_vars(tman, &subst_t, &mut BTreeMap::new(), &mut BTreeMap::new())?;
+        let aligned_tman = replace_stamps_in_ty(tc.arena, inst_tman, type_align)?;
+        unify(tc.arena, raw_impl, aligned_tman, UnifyMode::Standard, &site)
+            .map_err(|_| sig_err(tc, span, tname, "manifest type equation mismatch"))?;
+    }
+    match (&id.kind, &td.kind) {
+        (_, SemTypeKind::Abstract | SemTypeKind::Alias(_))
+        | (SemTypeKind::Open, SemTypeKind::Open) => Ok(()),
+        (SemTypeKind::External(ia), SemTypeKind::External(ta)) if ia == ta => Ok(()),
+        (SemTypeKind::Variant(ics), SemTypeKind::Variant(tcs)) => check_variant_ctors_subsumption(
+            tc,
+            tname,
+            ics,
+            tcs,
+            (&subst_i, &subst_t),
+            type_align,
+            span,
+        ),
+        (SemTypeKind::Record(ifs), SemTypeKind::Record(tfs)) => check_record_fields_subsumption(
+            tc,
+            tname,
+            ifs,
+            tfs,
+            (&subst_i, &subst_t),
+            type_align,
+            span,
+        ),
+        _ => Err(sig_err(
+            tc,
+            span,
+            tname,
+            "type representation kind does not match signature specification",
+        )),
+    }
+}
+
+/// Checks variant constructor names, arities, payloads, and GADT return indices between `ics` and `tcs`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `tname` - Type component name.
+/// * `ics` - Implementation [`CtorInfo`] slice.
+/// * `tcs` - Target [`CtorInfo`] slice.
+/// * `substs` - `(&impl_param_subst, &targ_param_subst)`.
+/// * `type_align` - Stamp alignment map.
+/// * `span` - Item [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on mismatched constructors.
+fn check_variant_ctors_subsumption(
+    tc: &mut TypeChecker<'_>,
+    tname: &str,
+    ics: &[CtorInfo],
+    tcs: &[CtorInfo],
+    substs: (
+        &BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+        &BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+    ),
+    type_align: &BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    if ics.len() != tcs.len() {
+        return Err(sig_err(
+            tc,
+            span,
+            tname,
+            "variant constructor count mismatch",
+        ));
+    }
+    for (ic, tc_ctor) in ics.iter().zip(tcs.iter()) {
+        if ic.name != tc_ctor.name {
+            return Err(sig_err(
+                tc,
+                span,
+                &tc_ctor.name,
+                "variant constructor name or order mismatch",
+            ));
+        }
+        check_single_ctor_subsumption(tc, ic, tc_ctor, substs, type_align, span)?;
+    }
+    Ok(())
+}
+
+/// Checks payload and GADT return compatibility for a single constructor pair `(ic, tc_ctor)`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `ic` - Implementation [`CtorInfo`].
+/// * `tc_ctor` - Target [`CtorInfo`].
+/// * `substs` - `(&impl_param_subst, &targ_param_subst)`.
+/// * `type_align` - Stamp alignment map.
+/// * `span` - Item [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on constructor payload or return mismatch.
+fn check_single_ctor_subsumption(
+    tc: &mut TypeChecker<'_>,
+    ic: &CtorInfo,
+    tc_ctor: &CtorInfo,
+    substs: (
+        &BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+        &BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+    ),
+    type_align: &BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    let site = span_to_site(tc.source_map, span);
+    let (mut si, mut st) = (substs.0.clone(), substs.1.clone());
+    if ic.gadt_flag == crate::types::GadtFlag::GeneralizedGadt
+        || tc_ctor.gadt_flag == crate::types::GadtFlag::GeneralizedGadt
+    {
+        for &uv in &ic.universal_vars {
+            si.entry(uv)
+                .or_insert_with(|| tc.arena.fresh_var(TypeLevel::new(u32::MAX - 1)).1);
+        }
+        for (_, ev) in &ic.existential_vars {
+            si.entry(*ev)
+                .or_insert_with(|| tc.arena.fresh_var(TypeLevel::new(u32::MAX - 1)).1);
+        }
+        for &uv in &tc_ctor.universal_vars {
+            st.entry(uv).or_insert_with(|| {
+                tc.arena
+                    .fresh_skolem("$gadt_sig", u32::MAX, SkolemOrigin::PolyCheck)
+                    .1
+            });
+        }
+        for (_, ev) in &tc_ctor.existential_vars {
+            st.entry(*ev).or_insert_with(|| {
+                tc.arena
+                    .fresh_skolem("$gadt_ex", u32::MAX, SkolemOrigin::PolyCheck)
+                    .1
+            });
+        }
+    }
+    match (&ic.payload, &tc_ctor.payload) {
+        (CtorPayload::Nullary, CtorPayload::Nullary) => {}
+        (CtorPayload::Tuple(its), CtorPayload::Tuple(tts)) if its.len() == tts.len() => {
+            for (&it, &tt) in its.iter().zip(tts.iter()) {
+                let i_inst = tc.arena.substitute_vars(
+                    it,
+                    &si,
+                    &mut BTreeMap::new(),
+                    &mut BTreeMap::new(),
+                )?;
+                let t_inst = tc.arena.substitute_vars(
+                    tt,
+                    &st,
+                    &mut BTreeMap::new(),
+                    &mut BTreeMap::new(),
+                )?;
+                let t_aligned = replace_stamps_in_ty(tc.arena, t_inst, type_align)?;
+                unify(tc.arena, i_inst, t_aligned, UnifyMode::Standard, &site).map_err(|_| {
+                    sig_err(tc, span, &tc_ctor.name, "constructor payload type mismatch")
+                })?;
+            }
+        }
+        (CtorPayload::InlineRecord(ifs), CtorPayload::InlineRecord(tfs)) => {
+            check_record_fields_subsumption(
+                tc,
+                &tc_ctor.name,
+                ifs,
+                tfs,
+                (&si, &st),
+                type_align,
+                span,
+            )?;
+        }
+        _ => {
+            return Err(sig_err(
+                tc,
+                span,
+                &tc_ctor.name,
+                "constructor payload arity or inline-record mismatch",
+            ));
+        }
+    }
+    for (&ira, &tra) in ic.ret_args.iter().zip(tc_ctor.ret_args.iter()) {
+        let i_inst =
+            tc.arena
+                .substitute_vars(ira, &si, &mut BTreeMap::new(), &mut BTreeMap::new())?;
+        let t_inst =
+            tc.arena
+                .substitute_vars(tra, &st, &mut BTreeMap::new(), &mut BTreeMap::new())?;
+        let t_aligned = replace_stamps_in_ty(tc.arena, t_inst, type_align)?;
+        unify(tc.arena, i_inst, t_aligned, UnifyMode::Standard, &site)
+            .map_err(|_| sig_err(tc, span, &tc_ctor.name, "GADT return type mismatch"))?;
+    }
+    Ok(())
+}
+
+/// Checks record field names, order, mutability, `[@atomic]`, and field types between `ifs` and `tfs`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `owner` - Record or constructor name.
+/// * `ifs` - Implementation [`FieldInfo`] slice.
+/// * `tfs` - Target [`FieldInfo`] slice.
+/// * `substs` - `(&impl_param_subst, &targ_param_subst)`.
+/// * `type_align` - Stamp alignment map.
+/// * `span` - Item [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on field name, mutability, `[@atomic]`, or type mismatch.
+fn check_record_fields_subsumption(
+    tc: &mut TypeChecker<'_>,
+    owner: &str,
+    ifs: &[FieldInfo],
+    tfs: &[FieldInfo],
+    substs: (
+        &BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+        &BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+    ),
+    type_align: &BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    if ifs.len() != tfs.len() {
+        return Err(sig_err(tc, span, owner, "record field count mismatch"));
+    }
+    let site = span_to_site(tc.source_map, span);
+    for (ifld, tfld) in ifs.iter().zip(tfs.iter()) {
+        if ifld.name != tfld.name {
+            return Err(sig_err(
+                tc,
+                span,
+                &tfld.name,
+                "record field name or order mismatch",
+            ));
+        }
+        if ifld.mutability != tfld.mutability || ifld.atomic != tfld.atomic {
+            return Err(sig_err(
+                tc,
+                span,
+                &tfld.name,
+                "record field mutability or [@atomic] mismatch",
+            ));
+        }
+        let i_inst = tc.arena.substitute_vars(
+            ifld.field_ty,
+            substs.0,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )?;
+        let t_inst = tc.arena.substitute_vars(
+            tfld.field_ty,
+            substs.1,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )?;
+        let t_aligned = replace_stamps_in_ty(tc.arena, t_inst, type_align)?;
+        unify(tc.arena, i_inst, t_aligned, UnifyMode::Standard, &site)
+            .map_err(|_| sig_err(tc, span, &tfld.name, "record field type mismatch"))?;
+    }
+    Ok(())
+}
+
+/// Verifies `exception` declarations and `module type` specifications in `tbody` against `ibody`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `ibody` - Implementation [`ModuleSigBody`].
+/// * `tbody` - Target [`ModuleSigBody`].
+/// * `type_align` - Stamp alignment map.
+/// * `span` - Fallback [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on missing or incompatible `exception` or `module type` items.
+fn check_exceptions_and_mod_types_subsumption(
+    tc: &mut TypeChecker<'_>,
+    ibody: &ModuleSigBody,
+    tbody: &ModuleSigBody,
+    type_align: &BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    let empty_s = BTreeMap::new();
+    for item in &tbody.ordered_items {
+        match item {
+            SigOrderedItem::Exception(ename) => {
+                let ispan = tbody
+                    .item_spans
+                    .get(&(3, ename.clone()))
+                    .copied()
+                    .unwrap_or(span);
+                tbody.ctors.get(ename).into_iter().try_for_each(|t_exn| {
+                    let Some(i_exn) = ibody
+                        .ctors
+                        .get(ename)
+                        .filter(|c| c.owner_stamp == PrimTy::Exn.builtin_stamp())
+                    else {
+                        return Err(sig_err(
+                            tc,
+                            ispan,
+                            ename,
+                            "missing required exception declaration",
+                        ));
+                    };
+                    let snap = tc.arena.snapshot();
+                    let res = check_single_ctor_subsumption(
+                        tc,
+                        i_exn,
+                        t_exn,
+                        (&empty_s, &empty_s),
+                        type_align,
+                        ispan,
+                    );
+                    tc.arena.rollback(snap);
+                    res
+                })?;
+            }
+            SigOrderedItem::ModuleType(mtname, targ_sid_opt) => {
+                let ispan = tbody
+                    .item_spans
+                    .get(&(5, mtname.clone()))
+                    .copied()
+                    .unwrap_or(span);
+                let Some(&impl_mt_sid) = ibody.mod_types.get(mtname) else {
+                    return Err(sig_err(
+                        tc,
+                        ispan,
+                        mtname,
+                        "missing required module type declaration",
+                    ));
+                };
+                if let Some(targ_mt_sid) = targ_sid_opt {
+                    let impl_has_manifest = ibody.ordered_items.iter().any(
+                        |it| matches!(it, SigOrderedItem::ModuleType(n, Some(_)) if n == mtname),
+                    );
+                    if !impl_has_manifest {
+                        return Err(sig_err(
+                            tc,
+                            ispan,
+                            mtname,
+                            "abstract module type cannot satisfy manifest module type specification",
+                        ));
+                    }
+                    let aligned_targ = rewrite_sig_stamps(tc.arena, *targ_mt_sid, type_align)?;
+                    let _ = check_sig_subsumption_mode(tc, impl_mt_sid, aligned_targ, ispan, true)?;
+                    let _ = check_sig_subsumption_mode(tc, aligned_targ, impl_mt_sid, ispan, true)?;
+                }
+            }
+            SigOrderedItem::Type(..)
+            | SigOrderedItem::Value(_)
+            | SigOrderedItem::Module(_)
+            | SigOrderedItem::Class(_)
+            | SigOrderedItem::ClassType(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `class` and `class type` specifications in `tbody` against `ibody`.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `ibody` - Implementation [`ModuleSigBody`].
+/// * `tbody` - Target [`ModuleSigBody`].
+/// * `type_align` - Stamp alignment map.
+/// * `span` - Fallback [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on missing or incompatible `class` / `class type` specs.
+fn check_classes_subsumption(
+    tc: &mut TypeChecker<'_>,
+    ibody: &ModuleSigBody,
+    tbody: &ModuleSigBody,
+    type_align: &BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    for (cname, t_cls) in &tbody.classes {
+        let ispan = tbody
+            .item_spans
+            .get(&(6, cname.clone()))
+            .copied()
+            .unwrap_or(span);
+        let Some(i_cls) = ibody.classes.get(cname) else {
+            return Err(sig_err(
+                tc,
+                ispan,
+                cname,
+                "missing required class specification",
+            ));
+        };
+        check_single_class_info_subsumption(tc, cname, i_cls, t_cls, type_align, ispan)?;
+    }
+    for (ctname, t_ct) in &tbody.class_types {
+        let ispan = tbody
+            .item_spans
+            .get(&(7, ctname.clone()))
+            .copied()
+            .unwrap_or(span);
+        let Some(i_ct) = ibody.class_types.get(ctname) else {
+            return Err(sig_err(
+                tc,
+                ispan,
+                ctname,
+                "missing required class type specification",
+            ));
+        };
+        check_single_class_info_subsumption(tc, ctname, i_ct, t_ct, type_align, ispan)?;
+    }
+    Ok(())
+}
+
+/// Verifies virtuality, parameter arity, and constructor/object type conformance between two [`ClassInfo`]s.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `name` - Class or class-type name.
+/// * `i_cls` - Implementation [`ClassInfo`].
+/// * `t_cls` - Target [`ClassInfo`].
+/// * `type_align` - Stamp alignment map.
+/// * `span` - Item [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::ModuleSignatureMismatch`] on arity, virtuality, or method/ivar mismatch.
+fn check_single_class_info_subsumption(
+    tc: &mut TypeChecker<'_>,
+    name: &str,
+    i_cls: &ClassInfo,
+    t_cls: &ClassInfo,
+    type_align: &BTreeMap<StampId, TypeId>,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    if i_cls.type_params.len() != t_cls.type_params.len() {
+        return Err(sig_err(
+            tc,
+            span,
+            name,
+            "class type parameter arity mismatch",
+        ));
+    }
+    if t_cls.virtual_flag == VirtualFlag::Concrete && i_cls.virtual_flag == VirtualFlag::Virtual {
+        return Err(sig_err(
+            tc,
+            span,
+            name,
+            "virtual class cannot satisfy concrete class specification",
+        ));
+    }
+    let snap = tc.arena.snapshot();
+    let res = (|| {
+        let mut si = BTreeMap::new();
+        let mut st = BTreeMap::new();
+        for (&iv, &tv) in i_cls.type_params.iter().zip(t_cls.type_params.iter()) {
+            let (_, sk) = tc
+                .arena
+                .fresh_skolem("$cparam", u32::MAX, SkolemOrigin::PolyCheck);
+            si.insert(iv, sk);
+            st.insert(tv, sk);
+        }
+        let i_ty = tc.arena.substitute_vars(
+            i_cls.constructor_ty,
+            &si,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )?;
+        let t_ty = tc.arena.substitute_vars(
+            t_cls.constructor_ty,
+            &st,
+            &mut BTreeMap::new(),
+            &mut BTreeMap::new(),
+        )?;
+        let t_aligned = replace_stamps_in_ty(tc.arena, t_ty, type_align)?;
+        let site = span_to_site(tc.source_map, span);
+        check_subtype(tc.arena, i_ty, t_aligned, &site)
+            .map_err(|_| sig_err(tc, span, name, "class signature mismatch"))
+    })();
+    tc.arena.rollback(snap);
+    res
+}
+
 /// Verifies that `impl_scheme` is at least as polymorphic as `targ_scheme` under `type_align`.
 ///
 /// # Arguments
@@ -1380,9 +2378,9 @@ fn check_scheme_instance(
     let inst_impl = tc.arena.instantiate(impl_scheme, tc.level.next_nested())?;
     let mut skolem_subst = BTreeMap::new();
     for &qv in &targ_scheme.vars {
-        let (_, sk_ty) =
-            tc.arena
-                .fresh_skolem("$sig", u32::MAX, crate::types::SkolemOrigin::PolyCheck);
+        let (_, sk_ty) = tc
+            .arena
+            .fresh_skolem("$sig", u32::MAX, SkolemOrigin::PolyCheck);
         skolem_subst.insert(qv, sk_ty);
     }
     let skolemized_targ = tc.arena.substitute_vars(
@@ -1435,12 +2433,42 @@ fn seal_ascribed_signature(
     };
     let mut stamp_subst = BTreeMap::new();
     for (tname, &old_stamp) in &body.types.clone() {
-        if let Some(decl) = arena.get_type_decl(old_stamp).cloned()
-            && decl.manifest.is_none()
-            && matches!(decl.kind, SemTypeKind::Abstract)
+        if let Some(mut decl) = arena.get_type_decl(old_stamp).cloned()
+            && ((decl.manifest.is_none() && matches!(decl.kind, SemTypeKind::Abstract))
+                || decl.private_flag == PrivateFlag::Private)
         {
             let fresh = arena.fresh_stamp();
             let disp = mod_prefix.map_or_else(|| tname.clone(), |p| format!("{p}.{tname}"));
+            match &mut decl.kind {
+                SemTypeKind::Variant(ctors) => {
+                    for c in ctors {
+                        c.owner_stamp = fresh;
+                        c.owner_name.clone_from(&disp);
+                    }
+                    for bc in body.ctors.values_mut() {
+                        if bc.owner_stamp == old_stamp {
+                            bc.owner_stamp = fresh;
+                            bc.owner_name.clone_from(&disp);
+                        }
+                    }
+                }
+                SemTypeKind::Record(fields) => {
+                    for f in fields {
+                        f.owner_stamp = fresh;
+                        f.owner_name.clone_from(&disp);
+                    }
+                    for bf in body.fields.values_mut() {
+                        if bf.owner_stamp == old_stamp {
+                            bf.owner_stamp = fresh;
+                            bf.owner_name.clone_from(&disp);
+                        }
+                    }
+                }
+                SemTypeKind::Abstract
+                | SemTypeKind::Alias(_)
+                | SemTypeKind::Open
+                | SemTypeKind::External(_) => {}
+            }
             arena.register_type_decl(TypeDeclInfo {
                 stamp: fresh,
                 display_name: disp.clone(),
@@ -1464,6 +2492,10 @@ fn seal_ascribed_signature(
     }
     if !stamp_subst.is_empty() {
         rewrite_body_stamps(arena, &mut body, &stamp_subst)?;
+    }
+    for (sub_name, mentry) in &mut body.modules {
+        let sub_prefix = mod_prefix.map_or_else(|| sub_name.clone(), |p| format!("{p}.{sub_name}"));
+        mentry.sig_id = seal_ascribed_signature(arena, mentry.sig_id, Some(&sub_prefix))?;
     }
     Ok(arena.alloc_sig(SemSig::Structure(body)))
 }
@@ -1921,8 +2953,47 @@ fn rewrite_body_stamps(
     for v in body.values.values_mut() {
         v.scheme.body = replace_stamps_in_ty(arena, v.scheme.body, &val_subst)?;
     }
+    for c in body.ctors.values_mut() {
+        rewrite_ctor_payload_stamps(arena, &mut c.payload, &val_subst)?;
+        for ra in &mut c.ret_args {
+            *ra = replace_stamps_in_ty(arena, *ra, &val_subst)?;
+        }
+    }
+    for f in body.fields.values_mut() {
+        f.field_ty = replace_stamps_in_ty(arena, f.field_ty, &val_subst)?;
+    }
     for mentry in body.modules.values_mut() {
         mentry.sig_id = rewrite_sig_stamps(arena, mentry.sig_id, &val_subst)?;
+    }
+    Ok(())
+}
+
+/// Rewrites `StampId`s inside a [`CtorPayload`].
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `payload` - Mutable [`CtorPayload`].
+/// * `subst` - `StampId -> TypeId` map.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn rewrite_ctor_payload_stamps(
+    arena: &mut TypeArena,
+    payload: &mut CtorPayload,
+    subst: &BTreeMap<StampId, TypeId>,
+) -> OlangResult<()> {
+    match payload {
+        CtorPayload::Nullary => {}
+        CtorPayload::Tuple(ts) => {
+            for t in ts {
+                *t = replace_stamps_in_ty(arena, *t, subst)?;
+            }
+        }
+        CtorPayload::InlineRecord(fs) => {
+            for f in fs {
+                f.field_ty = replace_stamps_in_ty(arena, f.field_ty, subst)?;
+            }
+        }
     }
     Ok(())
 }
@@ -1950,39 +3021,28 @@ fn replace_stamps_in_ty(
     let root = arena.repr(ty)?;
     let node = arena.get(root)?.clone();
     match node {
-        Ty::Var(_) | Ty::Prim(_) | Ty::Skolem(_) | Ty::Object(_) | Ty::Package { .. } => Ok(root),
+        Ty::Var(_) | Ty::Prim(_) | Ty::Skolem(_) => Ok(root),
+        Ty::Object(oid) => replace_stamps_in_obj_row(arena, oid, subst),
+        Ty::Package {
+            sig_name,
+            sig_id,
+            constraints,
+        } => {
+            let mut ncs = Vec::with_capacity(constraints.len());
+            for (k, ct) in constraints {
+                ncs.push((k, replace_stamps_in_ty(arena, ct, subst)?));
+            }
+            Ok(arena.alloc(Ty::Package {
+                sig_name,
+                sig_id,
+                constraints: ncs,
+            }))
+        }
         Ty::Constr {
             stamp,
             display_name,
             args,
-        } => {
-            let mut new_args = Vec::with_capacity(args.len());
-            for a in args {
-                new_args.push(replace_stamps_in_ty(arena, a, subst)?);
-            }
-            if let Some(&repl) = subst.get(&stamp) {
-                if new_args.is_empty() {
-                    return Ok(repl);
-                }
-                if let Ok(Ty::Constr {
-                    stamp: actual_st,
-                    display_name: actual_disp,
-                    ..
-                }) = arena.get(repl).cloned()
-                {
-                    return Ok(arena.alloc(Ty::Constr {
-                        stamp: actual_st,
-                        display_name: actual_disp,
-                        args: new_args,
-                    }));
-                }
-            }
-            Ok(arena.alloc(Ty::Constr {
-                stamp,
-                display_name,
-                args: new_args,
-            }))
-        }
+        } => replace_stamps_in_constr(arena, stamp, display_name, args, subst),
         Ty::Tuple(items) => {
             let mut out = Vec::with_capacity(items.len());
             for (l, sub) in items {
@@ -2026,6 +3086,84 @@ fn replace_stamps_in_ty(
         }
         Ty::PolyVariant(rid) => replace_stamps_in_poly_row(arena, rid, subst),
     }
+}
+
+/// Rewrites `StampId` references inside a [`Ty::Constr`] node, expanding destructive aliases.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `stamp` - Original constructor [`StampId`].
+/// * `display_name` - Constructor display name.
+/// * `args` - Original constructor argument [`TypeId`]s.
+/// * `subst` - Stamp replacement map.
+///
+/// # Returns
+/// Rewritten [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn replace_stamps_in_constr(
+    arena: &mut TypeArena,
+    stamp: StampId,
+    display_name: String,
+    args: Vec<TypeId>,
+    subst: &BTreeMap<StampId, TypeId>,
+) -> OlangResult<TypeId> {
+    let mut new_args = Vec::with_capacity(args.len());
+    for a in args {
+        new_args.push(replace_stamps_in_ty(arena, a, subst)?);
+    }
+    if let Some(&repl) = subst.get(&stamp) {
+        if new_args.is_empty() {
+            return Ok(repl);
+        }
+        let (actual_st, actual_disp) = arena.constr_stamp_and_name_or(repl, stamp, &display_name);
+        if arena.is_destructive_alias(actual_st) {
+            return Ok(arena.expand_manifest(actual_st, &new_args)?.unwrap_or(repl));
+        }
+        return Ok(arena.alloc(Ty::Constr {
+            stamp: actual_st,
+            display_name: actual_disp,
+            args: new_args,
+        }));
+    }
+    Ok(arena.alloc(Ty::Constr {
+        stamp,
+        display_name,
+        args: new_args,
+    }))
+}
+
+/// Replaces `StampId`s inside an [`crate::types::ObjRowId`].
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `oid` - [`crate::types::ObjRowId`].
+/// * `subst` - `StampId -> TypeId` map.
+///
+/// # Returns
+/// Updated [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn replace_stamps_in_obj_row(
+    arena: &mut TypeArena,
+    oid: crate::types::ObjRowId,
+    subst: &BTreeMap<StampId, TypeId>,
+) -> OlangResult<TypeId> {
+    let (_, row) = arena.repr_obj_row(oid)?;
+    let row_clone = row.clone();
+    let mut new_methods = BTreeMap::new();
+    for (mname, mut entry) in row_clone.methods {
+        entry.ty = replace_stamps_in_ty(arena, entry.ty, subst)?;
+        new_methods.insert(mname, entry);
+    }
+    Ok(arena
+        .alloc_obj_row(crate::types::ObjRowState {
+            methods: new_methods,
+            ..row_clone
+        })
+        .1)
 }
 
 /// Replaces `StampId`s inside a [`crate::types::PolyRowId`].
@@ -2469,72 +3607,351 @@ fn collect_expr_deps(
     guarded: bool,
     edges: &mut Vec<(usize, InitEdgeKind)>,
 ) -> OlangResult<()> {
-    match &ast.get(id)?.kind {
+    let kind = &ast.get(id)?.kind;
+    match kind {
         Expr::Function(olang_syntax::ast::FunctionExpr::Fun { body, .. }) | Expr::Lazy(body) => {
-            collect_expr_deps(ast, arena, *body, peers, true, edges)?;
+            collect_expr_deps(ast, arena, *body, peers, true, edges)
         }
         Expr::Function(olang_syntax::ast::FunctionExpr::Cases(arms)) => {
-            for arm in arms {
-                if let olang_syntax::ast::MatchRhs::Expr(e) = arm.rhs {
-                    collect_expr_deps(ast, arena, e, peers, true, edges)?;
-                }
-            }
+            collect_match_arm_deps(ast, arena, arms, peers, true, edges)
         }
         Expr::Ident(qv) => {
             if let Some(mp) = &qv.module_path {
-                let mem_key = value_name_key(&qv.name);
-                record_mod_path_dep(arena, mp, Some(&mem_key), peers, guarded, edges);
+                record_mod_path_dep(
+                    arena,
+                    mp,
+                    Some(&value_name_key(&qv.name)),
+                    peers,
+                    guarded,
+                    edges,
+                );
             }
+            Ok(())
         }
         Expr::Apply { func, args } => {
             collect_expr_deps(ast, arena, *func, peers, guarded, edges)?;
-            for a in args {
-                collect_expr_deps(ast, arena, a.expr, peers, guarded, edges)?;
-            }
+            args.iter()
+                .try_for_each(|a| collect_expr_deps(ast, arena, a.expr, peers, guarded, edges))
         }
         Expr::Let { bindings, body, .. } => {
             for b in bindings {
-                let b_guarded = guarded || !b.params.is_empty();
-                collect_expr_deps(ast, arena, b.expr, peers, b_guarded, edges)?;
+                let b_g = guarded || !b.params.is_empty();
+                collect_expr_deps(ast, arena, b.expr, peers, b_g, edges)?;
             }
-            collect_expr_deps(ast, arena, *body, peers, guarded, edges)?;
+            collect_expr_deps(ast, arena, *body, peers, guarded, edges)
         }
-        Expr::Sequence { first, second } => {
+        Expr::LetOp {
+            first, ands, body, ..
+        } => collect_let_op_deps(ast, arena, (first, ands, *body), peers, guarded, edges),
+        Expr::LetLocalItem { item, body } => {
+            collect_local_item_deps(ast, arena, item, peers, guarded, edges)?;
+            collect_expr_deps(ast, arena, *body, peers, guarded, edges)
+        }
+        Expr::Sequence { first, second }
+        | Expr::SetField {
+            base: first,
+            value: second,
+            ..
+        }
+        | Expr::While {
+            cond: first,
+            body: second,
+        } => {
             collect_expr_deps(ast, arena, *first, peers, guarded, edges)?;
-            collect_expr_deps(ast, arena, *second, peers, guarded, edges)?;
+            collect_expr_deps(ast, arena, *second, peers, guarded, edges)
         }
-        Expr::Tuple(items) => {
-            for (_, e) in items {
-                collect_expr_deps(ast, arena, *e, peers, guarded, edges)?;
-            }
+        Expr::IfThenElse {
+            cond,
+            then_br,
+            else_br,
+        } => {
+            collect_expr_deps(ast, arena, *cond, peers, guarded, edges)?;
+            collect_expr_deps(ast, arena, *then_br, peers, guarded, edges)?;
+            else_br.map_or(Ok(()), |eb| {
+                collect_expr_deps(ast, arena, eb, peers, guarded, edges)
+            })
         }
-        Expr::Constant(_)
-        | Expr::LetOp { .. }
-        | Expr::LetLocalItem { .. }
-        | Expr::Match { .. }
+        Expr::Match { .. }
         | Expr::Try { .. }
+        | Expr::Tuple(_)
         | Expr::Construct { .. }
         | Expr::PolyVariant { .. }
-        | Expr::Record { .. }
         | Expr::Field { .. }
-        | Expr::SetField { .. }
-        | Expr::Index { .. }
         | Expr::AtomicLoc { .. }
-        | Expr::Array { .. }
-        | Expr::IfThenElse { .. }
-        | Expr::While { .. }
-        | Expr::For { .. }
         | Expr::Constraint { .. }
         | Expr::Coerce { .. }
         | Expr::SendMethod { .. }
-        | Expr::NewInstance(_)
         | Expr::SetInstVar { .. }
+        | Expr::Assert(_)
+        | Expr::Attributed { .. }
+        | Expr::Record { .. }
+        | Expr::Index { .. }
+        | Expr::Array { .. }
+        | Expr::For { .. }
         | Expr::CloneObject(_)
         | Expr::ImmediateObject(_)
         | Expr::PackModule { .. }
-        | Expr::Assert(_)
+        | Expr::Constant(_)
+        | Expr::NewInstance(_)
+        | Expr::Extension { .. } => {
+            collect_aggregate_expr_deps(ast, arena, kind, peers, guarded, edges)
+        }
+    }
+}
+
+/// Collects `module rec` peer references inside pattern-matching, data-structure, loop, and OO expressions.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `kind` - Surface [`Expr`] node.
+/// * `peers` - Peer map.
+/// * `guarded` - Whether inside `fun` or `lazy`.
+/// * `edges` - Output edge vector.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn collect_aggregate_expr_deps(
+    ast: &AstArena,
+    arena: &TypeArena,
+    kind: &Expr,
+    peers: &BTreeMap<String, (usize, SigId)>,
+    guarded: bool,
+    edges: &mut Vec<(usize, InitEdgeKind)>,
+) -> OlangResult<()> {
+    match kind {
+        Expr::Match { scrutinee, arms }
+        | Expr::Try {
+            body: scrutinee,
+            arms,
+        } => {
+            collect_expr_deps(ast, arena, *scrutinee, peers, guarded, edges)?;
+            collect_match_arm_deps(ast, arena, arms, peers, guarded, edges)
+        }
+        Expr::Tuple(items) => items
+            .iter()
+            .try_for_each(|(_, e)| collect_expr_deps(ast, arena, *e, peers, guarded, edges)),
+        Expr::Construct { ctor, arg } => {
+            if let ConstructorHead::Cons(hd, tl) = ctor {
+                collect_expr_deps(ast, arena, *hd, peers, guarded, edges)?;
+                collect_expr_deps(ast, arena, *tl, peers, guarded, edges)?;
+            }
+            arg.map_or(Ok(()), |a| {
+                collect_expr_deps(ast, arena, a, peers, guarded, edges)
+            })
+        }
+        Expr::PolyVariant { arg: Some(a), .. }
+        | Expr::Field { base: a, .. }
+        | Expr::AtomicLoc { base: a, .. }
+        | Expr::Constraint { expr: a, .. }
+        | Expr::Coerce { expr: a, .. }
+        | Expr::SendMethod { recv: a, .. }
+        | Expr::SetInstVar { value: a, .. }
+        | Expr::Assert(a)
+        | Expr::Attributed { expr: a, .. } => {
+            collect_expr_deps(ast, arena, *a, peers, guarded, edges)
+        }
+        Expr::Record { base, fields } => {
+            if let Some(b) = base {
+                collect_expr_deps(ast, arena, *b, peers, guarded, edges)?;
+            }
+            fields
+                .iter()
+                .filter_map(|rf| rf.value)
+                .try_for_each(|v| collect_expr_deps(ast, arena, v, peers, guarded, edges))
+        }
+        Expr::Index {
+            base,
+            indices,
+            assign,
+            ..
+        } => {
+            collect_expr_deps(ast, arena, *base, peers, guarded, edges)?;
+            for &i in indices {
+                collect_expr_deps(ast, arena, i, peers, guarded, edges)?;
+            }
+            assign.map_or(Ok(()), |a| {
+                collect_expr_deps(ast, arena, a, peers, guarded, edges)
+            })
+        }
+        Expr::Array { elems, .. } => elems
+            .iter()
+            .try_for_each(|e| collect_expr_deps(ast, arena, *e, peers, guarded, edges)),
+        Expr::For {
+            start,
+            finish,
+            body,
+            ..
+        } => {
+            collect_expr_deps(ast, arena, *start, peers, guarded, edges)?;
+            collect_expr_deps(ast, arena, *finish, peers, guarded, edges)?;
+            collect_expr_deps(ast, arena, *body, peers, guarded, edges)
+        }
+        Expr::CloneObject(updates) => updates
+            .iter()
+            .try_for_each(|(_, ue)| collect_expr_deps(ast, arena, *ue, peers, guarded, edges)),
+        Expr::ImmediateObject(obody) => {
+            collect_immediate_obj_deps(ast, arena, obody, peers, guarded, edges)
+        }
+        Expr::PackModule { expr, .. } => {
+            collect_mod_expr_deps(ast, arena, *expr, peers, guarded, edges)
+        }
+        Expr::Constant(_)
+        | Expr::PolyVariant { arg: None, .. }
+        | Expr::NewInstance(_)
         | Expr::Extension { .. }
-        | Expr::Attributed { .. } => {}
+        | Expr::Function(_)
+        | Expr::Lazy(_)
+        | Expr::Ident(_)
+        | Expr::Apply { .. }
+        | Expr::Let { .. }
+        | Expr::LetOp { .. }
+        | Expr::LetLocalItem { .. }
+        | Expr::Sequence { .. }
+        | Expr::SetField { .. }
+        | Expr::While { .. }
+        | Expr::IfThenElse { .. } => Ok(()),
+    }
+}
+
+/// Collects `module rec` peer references inside a `let* ... and+ ... in ...` expression.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `let_op` - `(first, ands, body)` components of `Expr::LetOp`.
+/// * `peers` - Peer map.
+/// * `guarded` - Whether guarded.
+/// * `edges` - Output edge vector.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn collect_let_op_deps(
+    ast: &AstArena,
+    arena: &TypeArena,
+    let_op: (
+        &olang_syntax::ast::LetOpBinding,
+        &[(String, olang_syntax::ast::LetOpBinding)],
+        olang_types::compiler::ExprId,
+    ),
+    peers: &BTreeMap<String, (usize, SigId)>,
+    guarded: bool,
+    edges: &mut Vec<(usize, InitEdgeKind)>,
+) -> OlangResult<()> {
+    let (first, ands, body) = let_op;
+    let f_g = guarded || !first.params.is_empty();
+    collect_expr_deps(ast, arena, first.expr, peers, f_g, edges)?;
+    for (_, ab) in ands {
+        let a_g = guarded || !ab.params.is_empty();
+        collect_expr_deps(ast, arena, ab.expr, peers, a_g, edges)?;
+    }
+    collect_expr_deps(ast, arena, body, peers, guarded, edges)
+}
+
+/// Collects `module rec` peer references inside match/try/cases arms.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `arms` - Match arms.
+/// * `peers` - Peer map.
+/// * `guarded` - Whether guarded.
+/// * `edges` - Output edge vector.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn collect_match_arm_deps(
+    ast: &AstArena,
+    arena: &TypeArena,
+    arms: &[olang_syntax::ast::MatchArm],
+    peers: &BTreeMap<String, (usize, SigId)>,
+    guarded: bool,
+    edges: &mut Vec<(usize, InitEdgeKind)>,
+) -> OlangResult<()> {
+    for arm in arms {
+        if let Some(g) = arm.guard {
+            collect_expr_deps(ast, arena, g, peers, guarded, edges)?;
+        }
+        if let olang_syntax::ast::MatchRhs::Expr(e) = arm.rhs {
+            collect_expr_deps(ast, arena, e, peers, guarded, edges)?;
+        }
+    }
+    Ok(())
+}
+
+/// Collects `module rec` peer references inside a local `let module` / `let open` item.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `item` - [`LocalDeclItem`].
+/// * `peers` - Peer map.
+/// * `guarded` - Whether guarded.
+/// * `edges` - Output edge vector.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn collect_local_item_deps(
+    ast: &AstArena,
+    arena: &TypeArena,
+    item: &LocalDeclItem,
+    peers: &BTreeMap<String, (usize, SigId)>,
+    guarded: bool,
+    edges: &mut Vec<(usize, InitEdgeKind)>,
+) -> OlangResult<()> {
+    match item {
+        LocalDeclItem::Module(mb) => collect_mod_expr_deps(
+            ast,
+            arena,
+            mb.expr,
+            peers,
+            guarded || !mb.params.is_empty(),
+            edges,
+        ),
+        LocalDeclItem::Open { expr, .. } => {
+            collect_mod_expr_deps(ast, arena, *expr, peers, guarded, edges)
+        }
+        LocalDeclItem::Type { .. }
+        | LocalDeclItem::ModuleType { .. }
+        | LocalDeclItem::Class(_)
+        | LocalDeclItem::ClassType(_)
+        | LocalDeclItem::Exception(_) => Ok(()),
+    }
+}
+
+/// Collects `module rec` peer references inside an immediate `object ... end` expression.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `obody` - [`olang_syntax::ast::ObjectBody`].
+/// * `peers` - Peer map.
+/// * `guarded` - Whether guarded.
+/// * `edges` - Output edge vector.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn collect_immediate_obj_deps(
+    ast: &AstArena,
+    arena: &TypeArena,
+    obody: &olang_syntax::ast::ObjectBody,
+    peers: &BTreeMap<String, (usize, SigId)>,
+    guarded: bool,
+    edges: &mut Vec<(usize, InitEdgeKind)>,
+) -> OlangResult<()> {
+    for f in &obody.fields {
+        match f {
+            ClassField::Val { init: Some(e), .. } | ClassField::Initializer(e) => {
+                collect_expr_deps(ast, arena, *e, peers, guarded, edges)?;
+            }
+            ClassField::Method { body: Some(e), .. } => {
+                collect_expr_deps(ast, arena, *e, peers, true, edges)?;
+            }
+            ClassField::Inherit { .. }
+            | ClassField::Val { init: None, .. }
+            | ClassField::Method { body: None, .. }
+            | ClassField::Constraint(..) => {}
+        }
     }
     Ok(())
 }
@@ -2612,6 +4029,7 @@ fn splice_sig_body(dest: &mut ModuleSigBody, inc: &ModuleSigBody) {
     dest.class_types.extend(inc.class_types.clone());
     dest.ordered_items.extend(inc.ordered_items.clone());
     dest.dynamic_slots.extend(inc.dynamic_slots.clone());
+    dest.item_spans.extend(inc.item_spans.clone());
 }
 
 /// Constructs an [`OlangError::ModuleSignatureMismatch`] at `span`.

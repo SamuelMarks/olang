@@ -29,6 +29,15 @@ val get_id : 'a t -> id
     @return Current domain's [id]. *)
 val self : unit -> id
 
+(** [self_index ()] returns a dense 0-based integer index unique among currently running
+    domains (`0` on the main domain), recycling indices of terminated domains (OCaml 5.3+).
+    @return Dense non-negative index for domain-partitioned tables. *)
+val self_index : unit -> int
+
+(** [count ()] returns the number of currently active execution domains (`>= 1`) (OCaml 5.5+).
+    @return Live running domain count. *)
+val count : unit -> int
+
 (** [cpu_relax ()] emits an architecture pause/yield hint (`YIELD` on AArch64, `PAUSE` on x86_64)
     and polls for pending STW GC safepoints inside spin-wait loops. *)
 val cpu_relax : unit -> unit

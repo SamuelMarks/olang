@@ -8,6 +8,9 @@ use std::path::{Path, PathBuf};
 
 use derive_more::{Display, Error, From};
 
+/// Strongly typed OCaml 5.5 numbered warning codes (`1..=74`) and `-w` / `-warn-error` filter parser.
+pub mod warnings;
+
 /// Standard result alias used across every `olang` crate and CLI binary.
 pub type OlangResult<T> = Result<T, OlangError>;
 
@@ -691,6 +694,182 @@ pub enum OlangError {
         /// Detailed optimizer or post-processor error reason.
         reason: String,
     },
+
+    /// Unexpanded `[%ext ...]` or `[%%ext ...]` PPX extension node survived into semantic checking.
+    #[display(
+        "uninterpreted extension '{ext_name}' in '{}' at {line}:{column}",
+        file.display()
+    )]
+    #[from(ignore)]
+    UninterpretedExtension {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Name of the unexpanded extension node.
+        ext_name: String,
+    },
+
+    /// Imported `.ocmi` / `.ocmx` SHA-256 assumption digest mismatched during separate compilation or linking.
+    #[display(
+        "inconsistent assumptions over interface '{interface_name}' imported by '{importing_unit}' at '{}' ({digest_mismatch})",
+        artifact_path.display()
+    )]
+    #[from(ignore)]
+    InconsistentAssumptions {
+        /// Compilation unit importing the stale interface.
+        importing_unit: String,
+        /// Module name whose interface digest mismatched.
+        interface_name: String,
+        /// Summary of expected vs observed SHA-256 interface digests.
+        digest_mismatch: String,
+        /// Path of the conflicting `.ocmi` or `.ocmx` artifact.
+        artifact_path: PathBuf,
+    },
+
+    /// Direct construction or implicit unification violated a `private` type or `private` row declaration.
+    #[display(
+        "private type error in '{}' at {line}:{column} on '{type_name}': {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    PrivateTypeViolation {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Name of the `private` type constructor.
+        type_name: String,
+        /// Explanation of the forbidden construction or non-coerced unification.
+        reason: String,
+    },
+
+    /// Declared variance (`+`, `-`) or injectivity (`!`) annotation contradicted type definition body.
+    #[display(
+        "variance/injectivity error in '{}' at {line}:{column} on '{type_name}': {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    InvalidVarianceOrInjectivity {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Name of the offending type constructor.
+        type_name: String,
+        /// Explanation of the variance or injectivity contradiction.
+        reason: String,
+    },
+
+    /// Invalid `[@@unboxed]`, `[@@immediate]`, or `[@@immediate64]` representation attribute on a type declaration.
+    #[display(
+        "representation attribute error in '{}' at {line}:{column} on '{type_name}': {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    UnboxedAttributeInvalid {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Name of the offending type declaration.
+        type_name: String,
+        /// Explanation of why unboxing or immediacy is illegal.
+        reason: String,
+    },
+
+    /// Unguarded cyclic type abbreviation (`type t = t` or non-`-rectypes` cycle).
+    #[display(
+        "cyclic type abbreviation in '{}' at {line}:{column}: {cycle_path}",
+        file.display()
+    )]
+    #[from(ignore)]
+    CyclicTypeAbbreviation {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Description of the cyclic type abbreviation path.
+        cycle_path: String,
+    },
+
+    /// Invalid or truncated `Printf` / `Format` / `Scanf` format-string specifier.
+    #[display(
+        "invalid format string in '{}' at {line}:{column}: {reason}",
+        file.display()
+    )]
+    #[from(ignore)]
+    FormatStringInvalid {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Detailed explanation of the invalid conversion specifier.
+        reason: String,
+    },
+
+    /// Library archive (`.cmxa`/`.ocmxa`), shared plugin (`.cmxs`), or `-pack` packaging failure.
+    #[display(
+        "archive packaging error ({format}) at '{}': {reason}",
+        archive_path.display()
+    )]
+    #[from(ignore)]
+    ArchivePackaging {
+        /// Target archive or plugin output path.
+        archive_path: PathBuf,
+        /// Archive format (`cmxa`, `cmxs`, `cma`, `pack`).
+        format: &'static str,
+        /// Explanation of the packaging or assumption failure.
+        reason: String,
+    },
+
+    /// Bytecode compilation (`olangc`), verification, or VM execution (`olangrun`) failure.
+    #[display("bytecode error in '{artifact}': {reason}")]
+    #[from(ignore)]
+    BytecodeExecution {
+        /// Bytecode file or phrase label.
+        artifact: String,
+        /// Detailed verification or execution error reason.
+        reason: String,
+    },
+
+    /// Lexer/parser generator (`olang-lex`, `olang-yacc`) or platform tool (`olang-dep`, `olang-doc`) error.
+    #[display("tool '{tool}' error in '{}' at {line}:{column}: {reason}", path.display())]
+    #[from(ignore)]
+    ToolGeneration {
+        /// Platform tool name (`olang-lex`, `olang-yacc`, `olang-dep`, `olang-doc`, `olang-fmt`).
+        tool: &'static str,
+        /// Input grammar or source path.
+        path: PathBuf,
+        /// 1-based line number.
+        line: usize,
+        /// 1-based column number.
+        column: usize,
+        /// Detailed error description.
+        reason: String,
+    },
+
+    /// JSON-RPC Language Server Protocol (`olang-lsp`) framing or request failure.
+    #[display("LSP protocol error ({method}): {reason}")]
+    #[from(ignore)]
+    LspProtocol {
+        /// JSON-RPC method or transport stage.
+        method: String,
+        /// Detailed protocol error description.
+        reason: String,
+    },
 }
 
 impl OlangError {
@@ -773,35 +952,9 @@ impl OlangError {
                 *column,
                 format!("syntax error: expected {expected}, found {found}"),
             )),
-            Self::NameResolution {
-                file,
-                line,
-                column,
-                symbol,
-                namespace,
-                reason,
-            } => Some(fmt_loc_err(
-                file,
-                *line,
-                *column,
-                format!("{reason} ({namespace} '{symbol}')"),
-            )),
-            Self::TypeMismatch {
-                file,
-                line,
-                column,
-                expected_ty,
-                actual_ty,
-                detail,
-            } => Some(fmt_loc_err(
-                file,
-                *line,
-                *column,
-                format!(
-                    "expression of type {actual_ty} is not compatible with type {expected_ty} ({detail})"
-                ),
-            )),
-            Self::GadtScopeEscape { .. }
+            Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::GadtScopeEscape { .. }
             | Self::ModuleSignatureMismatch { .. }
             | Self::RecursiveModuleUnsafe { .. }
             | Self::PatternCheck { .. }
@@ -845,11 +998,119 @@ impl OlangError {
             | Self::WasmToolchainDiscovery { .. }
             | Self::WasmBinaryValidation { .. }
             | Self::WasmBindingsGeneration { .. }
-            | Self::WasmOptimization { .. } => self.format_sema_diagnostic(),
+            | Self::WasmOptimization { .. }
+            | Self::UninterpretedExtension { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
+            | Self::UnboxedAttributeInvalid { .. }
+            | Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => self.format_typing_diagnostic(),
         }
     }
 
-    /// Formats GADT, module, pattern, and AST-lowering compiler diagnostics with source coordinates.
+    /// Formats name-resolution, type-mismatch, and downstream semantic diagnostics.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for typing/semantic/lowering diagnostics, or `None` otherwise.
+    #[must_use]
+    fn format_typing_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::NameResolution {
+                file,
+                line,
+                column,
+                symbol,
+                namespace,
+                reason,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("{reason} ({namespace} '{symbol}')"),
+            )),
+            Self::TypeMismatch {
+                file,
+                line,
+                column,
+                expected_ty,
+                actual_ty,
+                detail,
+            } => Some(fmt_type_mismatch(
+                file,
+                *line,
+                *column,
+                expected_ty,
+                actual_ty,
+                detail,
+            )),
+            Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. }
+            | Self::UninterpretedExtension { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
+            | Self::UnboxedAttributeInvalid { .. }
+            | Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => self.format_sema_diagnostic(),
+        }
+    }
+
+    /// Formats GADT, module, pattern, soundness, and AST-lowering compiler diagnostics with source coordinates.
     ///
     /// # Returns
     /// `Some(formatted_line)` for advanced semantic/lowering diagnostics, or `None` otherwise.
@@ -879,34 +1140,16 @@ impl OlangError {
                 *column,
                 format!("signature mismatch for '{component}': {reason}"),
             )),
-            Self::RecursiveModuleUnsafe {
-                file,
-                line,
-                cycle_summary,
-            } => Some(fmt_loc_err(
-                file,
-                *line,
-                1,
-                format!("unsafe recursive definition: {cycle_summary}"),
-            )),
-            Self::PatternCheck {
-                file,
-                line,
-                column,
-                reason,
-            } => Some(fmt_loc_err(file, *line, *column, reason)),
-            Self::AstLowering {
-                phase,
-                file,
-                line,
-                reason,
-            } => Some(fmt_loc_err(
-                file,
-                *line,
-                1,
-                format!("lowering ({phase}): {reason}"),
-            )),
-            Self::Preprocess { .. }
+            Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::UninterpretedExtension { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
+            | Self::UnboxedAttributeInvalid { .. }
+            | Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::Preprocess { .. }
             | Self::Lexical { .. }
             | Self::Syntax { .. }
             | Self::NameResolution { .. }
@@ -950,9 +1193,439 @@ impl OlangError {
             | Self::WasmToolchainDiscovery { .. }
             | Self::WasmBinaryValidation { .. }
             | Self::WasmBindingsGeneration { .. }
-            | Self::WasmOptimization { .. } => None,
+            | Self::WasmOptimization { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => self.format_lowering_diagnostic(),
         }
     }
+
+    /// Formats recursive-module, pattern-matrix, AST-lowering, and soundness diagnostics.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for lowering/soundness variants, or `None` otherwise.
+    #[must_use]
+    fn format_lowering_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::RecursiveModuleUnsafe {
+                file,
+                line,
+                cycle_summary,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                1,
+                format!("unsafe recursive definition: {cycle_summary}"),
+            )),
+            Self::PatternCheck {
+                file,
+                line,
+                column,
+                reason,
+            } => Some(fmt_loc_err(file, *line, *column, reason)),
+            Self::AstLowering {
+                phase,
+                file,
+                line,
+                reason,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                1,
+                format!("lowering ({phase}): {reason}"),
+            )),
+            Self::UninterpretedExtension { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
+            | Self::UnboxedAttributeInvalid { .. }
+            | Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => self.format_soundness_diagnostic(),
+        }
+    }
+
+    /// Formats OCaml 5.5 extension, private-type, and variance/injectivity diagnostics.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for soundness/format variants, or `None` otherwise.
+    #[must_use]
+    fn format_soundness_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::UninterpretedExtension {
+                file,
+                line,
+                column,
+                ext_name,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("uninterpreted extension '{ext_name}'"),
+            )),
+            Self::PrivateTypeViolation {
+                file,
+                line,
+                column,
+                type_name,
+                reason,
+            } => Some(fmt_named_type_err(
+                file,
+                *line,
+                *column,
+                "private type",
+                type_name,
+                reason,
+            )),
+            Self::UnboxedAttributeInvalid { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
+            | Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => self.format_variance_and_unboxed_diagnostic(),
+        }
+    }
+
+    /// Formats variance/injectivity and unboxed-representation diagnostics.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for variance/representation/format variants, or `None` otherwise.
+    #[must_use]
+    fn format_variance_and_unboxed_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::InvalidVarianceOrInjectivity {
+                file,
+                line,
+                column,
+                type_name,
+                reason,
+            } => Some(fmt_named_type_err(
+                file, *line, *column, "type", type_name, reason,
+            )),
+            Self::UnboxedAttributeInvalid {
+                file,
+                line,
+                column,
+                type_name,
+                reason,
+            } => Some(fmt_named_type_err(
+                file,
+                *line,
+                *column,
+                "unboxed/immediate type",
+                type_name,
+                reason,
+            )),
+            Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. }
+            | Self::UninterpretedExtension { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => self.format_repr_diagnostic(),
+        }
+    }
+
+    /// Formats cyclic-abbreviation and format6 diagnostics.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for cyclic/format variants, or `None` otherwise.
+    #[must_use]
+    fn format_repr_diagnostic(&self) -> Option<String> {
+        match self {
+            Self::CyclicTypeAbbreviation {
+                file,
+                line,
+                column,
+                cycle_path,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("cyclic type abbreviation: {cycle_path}"),
+            )),
+            Self::FormatStringInvalid {
+                file,
+                line,
+                column,
+                reason,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("invalid format string: {reason}"),
+            )),
+            Self::InvalidVarianceOrInjectivity { .. }
+            | Self::UnboxedAttributeInvalid { .. }
+            | Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. }
+            | Self::UninterpretedExtension { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. } => None,
+        }
+    }
+}
+
+/// Formats a named-type semantic diagnostic line (`<kind> '<type_name>': <reason>`).
+///
+/// # Arguments
+/// * `file` - Source [`Path`].
+/// * `line` - 1-based line number.
+/// * `col` - 1-based column number.
+/// * `kind` - Type category prefix (`"type"`, `"private type"`, etc.).
+/// * `type_name` - Offending type constructor name.
+/// * `reason` - Rejection explanation.
+///
+/// # Returns
+/// Formatted diagnostic string.
+fn fmt_named_type_err(
+    file: &Path,
+    line: usize,
+    col: usize,
+    kind: &str,
+    type_name: &str,
+    reason: &str,
+) -> String {
+    fmt_loc_err(file, line, col, format!("{kind} '{type_name}': {reason}"))
+}
+
+/// Formats a type-mismatch compiler diagnostic line.
+///
+/// # Arguments
+/// * `file` - Source [`Path`].
+/// * `line` - 1-based line number.
+/// * `col` - 1-based column number.
+/// * `expected_ty` - Expected type expression.
+/// * `actual_ty` - Actual inferred type expression.
+/// * `detail` - Unification failure detail.
+///
+/// # Returns
+/// Formatted diagnostic string.
+fn fmt_type_mismatch(
+    file: &Path,
+    line: usize,
+    col: usize,
+    expected_ty: &str,
+    actual_ty: &str,
+    detail: &str,
+) -> String {
+    fmt_loc_err(
+        file,
+        line,
+        col,
+        format!(
+            "expression of type {actual_ty} is not compatible with type {expected_ty} ({detail})"
+        ),
+    )
 }
 
 /// Formats `<file>:<line>:<col>: error: <msg>`.

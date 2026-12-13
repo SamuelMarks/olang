@@ -130,3 +130,9 @@ val fast_sort : cmp:('a -> 'a -> int) -> 'a list -> 'a list
 
 (** Sorts and removes duplicates (`cmp x y = 0`). *)
 val sort_uniq : cmp:('a -> 'a -> int) -> 'a list -> 'a list
+
+(** Converts [xs] to a lazy sequence. *)
+val to_seq : 'a list -> 'a Stdlib.Seq_base.t
+
+(** Materializes [seq] into a list. *)
+val of_seq : 'a Stdlib.Seq_base.t -> 'a list

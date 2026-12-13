@@ -68,10 +68,8 @@ pub fn check_effect_arm_pattern(
         args: vec![eff_res_ty, result_ty],
     });
     let b2 = tc.check_pattern(cont_pat, expected_cont_ty, None)?;
-    for (k, v) in b2.vars {
-        b1.vars.insert(k, v);
-    }
-    b1.existentials.extend(b2.existentials);
+    let cont_span = tc.ast.get(cont_pat)?.span;
+    b1.merge_disjoint(b2, tc.source_map, cont_span)?;
     Ok(b1)
 }
 
@@ -140,10 +138,7 @@ pub fn check_tuple_pattern(
             tc.arena.fresh_var(tc.level).1
         };
         let sub_b = tc.check_pattern(*sub_pat, elem_ty, None)?;
-        for (k, v) in sub_b.vars {
-            combined.vars.insert(k, v);
-        }
-        combined.existentials.extend(sub_b.existentials);
+        combined.merge_disjoint(sub_b, tc.source_map, span)?;
         pat_slots.push((lbl.clone(), elem_ty));
     }
     let tup_ty = tc.arena.alloc(Ty::Tuple(pat_slots));
@@ -196,10 +191,7 @@ fn match_projected_tuple_pattern(
         };
         used.insert(slot_idx);
         let sub_b = tc.check_pattern(*sub_pat, slot_ty, None)?;
-        for (k, v) in sub_b.vars {
-            combined.vars.insert(k, v);
-        }
-        combined.existentials.extend(sub_b.existentials);
+        combined.merge_disjoint(sub_b, tc.source_map, span)?;
     }
     if closed == ClosedFlag::Closed && used.len() != slots.len() {
         let loc = tc.source_map.resolve_offset(span.start());
@@ -435,26 +427,8 @@ pub fn check_poly_argument(
     }
 
     let inner_depth = tc.scope_depth.saturating_add(1);
-    let mut skolem_subst = BTreeMap::new();
-    let mut bound_skolems = Vec::new();
-    for (i, &qv) in expected_scheme.vars.iter().enumerate() {
-        let (sk_name, origin) = newtype_names
-            .get(i)
-            .map_or(("$poly_arg", SkolemOrigin::PolyCheck), |nt| {
-                (nt.as_str(), SkolemOrigin::LocallyAbstract)
-            });
-        let (_, sk_ty) = tc.arena.fresh_skolem(sk_name, inner_depth, origin);
-        skolem_subst.insert(qv, sk_ty);
-        if let Some(nt) = newtype_names.get(i) {
-            bound_skolems.push((nt.clone(), sk_ty));
-        }
-    }
-    let rigid_target = tc.arena.substitute_vars(
-        expected_scheme.body,
-        &skolem_subst,
-        &mut BTreeMap::new(),
-        &mut BTreeMap::new(),
-    )?;
+    let (rigid_target, bound_skolems) =
+        skolemize_poly_arg_scheme(tc, expected_scheme, &newtype_names, inner_depth)?;
 
     let actual_ty = if let Some((rest_params, ret_ty, body)) = fun_parts {
         let saved_depth = tc.scope_depth;
@@ -469,8 +443,13 @@ pub fn check_poly_argument(
                 .into_iter()
                 .skip(bound_skolems.len())
                 .collect();
-            let _ =
-                crate::gadts::bind_locally_abstract_types(tc.arena, tc.env, &extra, inner_depth);
+            let _ = crate::gadts::bind_locally_abstract_types_at_level(
+                tc.arena,
+                tc.env,
+                &extra,
+                inner_depth,
+                tc.level,
+            );
         }
         let res = tc.check_params_and_body(&rest_params, body, Some(rigid_target), span);
         let checked = match res {
@@ -499,14 +478,20 @@ pub fn check_poly_argument(
         tc.level = crate::checker::prev_level(tc.level);
         res?
     } else {
-        let poly_exp = tc.arena.alloc(Ty::Poly(expected_scheme.clone()));
-        let raw = tc.check_expr(arg_expr, Some(poly_exp))?;
-        let root = tc.arena.repr(raw)?;
-        if let Ty::Poly(arg_scheme) = tc.arena.get(root)?.clone() {
-            tc.arena.instantiate(&arg_scheme, tc.level)?
-        } else {
-            raw
-        }
+        let saved_level = tc.level;
+        tc.level = saved_level.next_nested();
+        let res = (|| -> OlangResult<TypeId> {
+            let poly_exp = tc.arena.alloc(Ty::Poly(expected_scheme.clone()));
+            let raw = tc.check_expr(arg_expr, Some(poly_exp))?;
+            let root = tc.arena.repr(raw)?;
+            if let Ty::Poly(arg_scheme) = tc.arena.get(root)?.clone() {
+                tc.arena.instantiate(&arg_scheme, tc.level)
+            } else {
+                Ok(raw)
+            }
+        })();
+        tc.level = saved_level;
+        res?
     };
 
     let site = span_to_site(tc.source_map, span);
@@ -517,6 +502,50 @@ pub fn check_poly_argument(
         UnifyMode::Standard,
         &site,
     )
+}
+
+/// Skolemizes `expected_scheme` for [`check_poly_argument`], binding matching `(type a)` prefixes.
+///
+/// # Arguments
+/// * `tc` - Mutable [`TypeChecker`].
+/// * `expected_scheme` - Expected [`TypeScheme`].
+/// * `newtype_names` - Leading `(type a ...)` parameter names on the argument function.
+/// * `inner_depth` - Inner scope depth for minted skolems.
+///
+/// # Returns
+/// Pair `(rigid_target_ty, bound_named_skolems)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn skolemize_poly_arg_scheme(
+    tc: &mut TypeChecker<'_>,
+    expected_scheme: &TypeScheme,
+    newtype_names: &[LowerIdent],
+    inner_depth: u32,
+) -> OlangResult<(TypeId, Vec<(LowerIdent, TypeId)>)> {
+    let mut skolem_subst = BTreeMap::new();
+    let mut bound_skolems = Vec::new();
+    for (i, &qv) in expected_scheme.vars.iter().enumerate() {
+        let (sk_name, origin) = newtype_names
+            .get(i)
+            .map_or(("$poly_arg", SkolemOrigin::PolyCheck), |nt| {
+                (nt.as_str(), SkolemOrigin::LocallyAbstract)
+            });
+        let (_, sk_ty) =
+            tc.arena
+                .fresh_skolem_at_level(sk_name, inner_depth, tc.level.next_nested(), origin);
+        skolem_subst.insert(qv, sk_ty);
+        if let Some(nt) = newtype_names.get(i) {
+            bound_skolems.push((nt.clone(), sk_ty));
+        }
+    }
+    let rigid_target = tc.arena.substitute_vars(
+        expected_scheme.body,
+        &skolem_subst,
+        &mut BTreeMap::new(),
+        &mut BTreeMap::new(),
+    )?;
+    Ok((rigid_target, bound_skolems))
 }
 
 /// Checks an **OCaml 5.5** generalized local declaration `let <item> in body`, enforcing that no
@@ -540,8 +569,10 @@ pub fn check_let_local_item(
     expected: Option<TypeId>,
 ) -> OlangResult<TypeId> {
     let saved_depth = tc.scope_depth;
+    let saved_level = tc.level;
     let inner_depth = saved_depth.saturating_add(1);
     tc.scope_depth = inner_depth;
+    tc.level = saved_level.next_nested();
     tc.env.push_scope();
 
     let decl_res = match item {
@@ -573,12 +604,14 @@ pub fn check_let_local_item(
 
     if let Err(err) = decl_res {
         tc.env.pop_scope();
+        tc.level = saved_level;
         tc.scope_depth = saved_depth;
         return Err(err);
     }
 
     let body_res = tc.check_expr(body, expected);
     tc.env.pop_scope();
+    tc.level = saved_level;
     tc.scope_depth = saved_depth;
 
     let body_ty = body_res?;

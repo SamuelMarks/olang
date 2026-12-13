@@ -55,6 +55,14 @@ val ediv : int -> int -> int
     @return non-negative Euclidean remainder. *)
 val erem : int -> int -> int
 
+(** [fdiv x y] computes floor integer division rounding toward $-\infty$ (OCaml 5.5+).
+    Raises [Division_by_zero] when `y = 0`. *)
+val fdiv : int -> int -> int
+
+(** [cdiv x y] computes ceiling integer division rounding toward $+\infty$ (OCaml 5.5+).
+    Raises [Division_by_zero] when `y = 0`. *)
+val cdiv : int -> int -> int
+
 (** Successor `x + 1` (wrapping). *)
 val succ : int -> int
 
@@ -84,6 +92,24 @@ val shift_right : int -> int -> int
 
 (** Logical zero-extending shift right `x lsr k` (`0 <= k < 63`). *)
 val shift_right_logical : int -> int -> int
+
+(** [popcount x] returns the number of `1`-bits in the 63-bit binary representation of [x] (OCaml 5.5+). *)
+val popcount : int -> int
+
+(** [leading_zeros x] returns the number of leading `0`-bits in the 63-bit binary representation of [x] (`63` for `0`) (OCaml 5.5+). *)
+val leading_zeros : int -> int
+
+(** [trailing_zeros x] returns the number of trailing `0`-bits in the 63-bit binary representation of [x] (`63` for `0`) (OCaml 5.5+). *)
+val trailing_zeros : int -> int
+
+(** [leading_sign_bits x] returns the number of leading sign bits in [x] excluding the sign bit itself (OCaml 5.5+). *)
+val leading_sign_bits : int -> int
+
+(** [signed_bitsize x] returns the minimal number of bits (`1 .. size`) needed to represent [x] in two's complement (OCaml 5.5+). *)
+val signed_bitsize : int -> int
+
+(** [unsigned_bitsize x] returns the minimal number of bits (`0 .. size`) needed to represent [x] as an unsigned 63-bit value (OCaml 5.5+). *)
+val unsigned_bitsize : int -> int
 
 (** Equality predicate on integers. *)
 val equal : int -> int -> bool

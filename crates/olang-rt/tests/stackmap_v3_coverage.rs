@@ -146,6 +146,9 @@ fn build_valid_statepoint_section(
         StackMapArch::Aarch64 => 19_u16,
         StackMapArch::X86_64 | StackMapArch::Wasm32 | StackMapArch::Wasm64 => 12_u16,
         StackMapArch::X86_64Win64 => 4_u16,
+        StackMapArch::Riscv64 => 18_u16,
+        StackMapArch::S390x => 6_u16,
+        StackMapArch::Ppc64le => 14_u16,
     };
 
     let mut out = Vec::new();
@@ -690,9 +693,11 @@ fn verify_single_arch_stack_relocation(arch: StackMapArch) -> OlangResult<()> {
     let base_addr = stack_words.as_mut_ptr().expose_provenance();
     let high_addr = base_addr.saturating_add(256);
     let (fp_slot_idx, next_pc_idx): (usize, usize) = match arch {
-        StackMapArch::Aarch64 => (10, 12),
+        StackMapArch::Aarch64 | StackMapArch::Riscv64 => (10, 12),
         StackMapArch::X86_64
         | StackMapArch::X86_64Win64
+        | StackMapArch::S390x
+        | StackMapArch::Ppc64le
         | StackMapArch::Wasm32
         | StackMapArch::Wasm64 => (11, 13),
     };

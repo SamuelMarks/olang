@@ -6,12 +6,17 @@ use std::process::Command;
 
 use olang_error::{OlangError, OlangResult};
 use olang_fc1::{
-    Fc1Command, Fc1Execution, Fc1SourceInput, execute_fc1, execute_fc1_full,
-    execute_fc1_with_backend, format_fc1_error,
+    Fc1Command, Fc1Execution, Fc1FilterOptions, Fc1SourceInput, PpxInputOrigin, PpxSyntaxKind,
+    decode_ppx_output_payload, execute_fc1, execute_fc1_full, execute_fc1_with_backend,
+    execute_fc1_with_ports, format_fc1_error, load_filtered_source, run_ppx_pipeline,
+    split_shell_words,
 };
-use olang_mlir::{MlirBackendPort, VerifiedMlirText};
-use olang_ports::fs::{FsPort, InMemoryFs};
-use olang_types::modes::FrontendPhase;
+use olang_mlir::{MeliorBackend, MlirBackendPort, VerifiedMlirText};
+use olang_ports::{
+    fs::{FsPort, InMemoryFs},
+    process::{CommandOutput, RecordedProcessRunner},
+};
+use olang_types::modes::{FrontendPhase, ProcessExitCode};
 
 /// Non-panicking boolean assertion helper.
 ///
@@ -578,4 +583,419 @@ fn fc1_target_and_gc_mode_flags_covered() -> OlangResult<()> {
         )?;
     }
     Ok(())
+}
+
+/// Enqueues a synthetic [`CommandOutput`] response on `runner`.
+///
+/// # Arguments
+/// * `runner` - [`RecordedProcessRunner`] queue.
+/// * `code` - Process exit status code.
+/// * `stdout` - Raw stdout bytes.
+/// * `stderr` - Raw stderr bytes.
+fn push_fc1_proc(runner: &RecordedProcessRunner, code: i32, stdout: &[u8], stderr: &[u8]) {
+    runner.push_response(Ok(CommandOutput {
+        exit_code: ProcessExitCode::new(code),
+        raw_stdout: stdout.to_vec(),
+        raw_stderr: stderr.to_vec(),
+        duration_ms: 1,
+    }));
+}
+
+/// Covers [`split_shell_words`] and [`decode_ppx_output_payload`] across all quote, escape, JSON, and error branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn fc1_shell_splitting_and_ppx_payload_decoding_covered() -> OlangResult<()> {
+    let parsed = split_shell_words(
+        "olang-fc1",
+        "  ppx_rewriter  'single quoted'  \"double \\\" \\\\ \\n\"  esc\\ space  \"\"  ",
+    )?;
+    check(
+        parsed
+            == vec![
+                String::from("ppx_rewriter"),
+                String::from("single quoted"),
+                String::from("double \" \\ \\n"),
+                String::from("esc space"),
+                String::new(),
+            ],
+        "split_shell_words quotes and escapes",
+    )?;
+    check(
+        split_shell_words("olang-fc1", "one_word")? == vec![String::from("one_word")],
+        "split_shell_words trailing active token",
+    )?;
+    for bad_cmd in ["", "   ", "cmd \\", "'unclosed", "\"unclosed", "\"esc\\"] {
+        check(
+            split_shell_words("olang-fc1", bad_cmd).is_err(),
+            "split_shell_words malformed rejected",
+        )?;
+    }
+
+    let fp = Path::new("ppx_unit.ml");
+    check(
+        decode_ppx_output_payload(fp, "let x = 1\n")? == "let x = 1\n"
+            && decode_ppx_output_payload(fp, "  { field = 1 }\n")? == "  { field = 1 }\n"
+            && decode_ppx_output_payload(
+                fp,
+                " { \"source\" : \"let s = \\\"hi\\\"\\n\\r\\t\\\\\\z\" } \n",
+            )? == "let s = \"hi\"\n\r\t\\z",
+        "decode_ppx_output_payload raw, OCaml record, and JSON escapes",
+    )?;
+    for bad_json in [
+        "{\"other\": \"x\"}",
+        "{\"source\" \"x\"}",
+        "{\"source\": 42}",
+        "{\"source\": \"unterminated",
+        "{\"source\": \"trailing\\",
+        "{\"source\": \"ok\" trailing",
+    ] {
+        check(
+            decode_ppx_output_payload(fp, bad_json).is_err(),
+            "decode_ppx_output_payload malformed JSON rejected",
+        )?;
+    }
+    Ok(())
+}
+
+/// Covers [`run_ppx_pipeline`], [`load_filtered_source`], and [`execute_fc1_with_ports`] (`-pp` and `-ppx`).
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn fc1_pp_and_ppx_pipeline_and_commands_covered() -> OlangResult<()> {
+    let mem = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    let fp_ml = Path::new("/ppx/mod_a.ml");
+    let fp_mli = Path::new("/ppx/mod_a.mli");
+    mem.write_bytes(fp_ml, b"let base = 1\n")?;
+    mem.write_bytes(fp_mli, b"val base : int\n")?;
+
+    // Empty ppx slice fast path & trait coverage:
+    let fopts = Fc1FilterOptions::default();
+    let k_ml = PpxSyntaxKind::Implementation;
+    let k_mli = PpxSyntaxKind::Interface;
+    let o_dir = PpxInputOrigin::DirectSourceFile;
+    let o_buf = PpxInputOrigin::PreprocessedBuffer;
+    check(
+        fopts == clone_val(&fopts)
+            && k_ml == clone_val(&k_ml)
+            && k_ml != k_mli
+            && o_dir == clone_val(&o_dir)
+            && o_dir != o_buf
+            && !format!("{fopts:?}{k_ml:?}{o_dir:?}").is_empty(),
+        "PPX enum and struct traits",
+    )?;
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let a = 1", &[], o_dir, &mem, &runner)? == "let a = 1",
+        "empty ppx pipeline no-op",
+    )?;
+
+    // Multi-stage `.ml` + `.mli` + `--as-ppx` file output + `--as-ppx` stdout fallback:
+    let pid = std::process::id();
+    let as_ppx_out = PathBuf::from(format!("/ppx/.olang_ppx_out_{pid}_1.ml"));
+    mem.write_bytes(&as_ppx_out, b"{\"source\": \"let base = 42\"}")?;
+    push_fc1_proc(&runner, 0, b"let base = 10\n", b"");
+    push_fc1_proc(&runner, 0, b"ignored stdout", b"");
+    let multi = run_ppx_pipeline(
+        fp_ml,
+        k_ml,
+        "let base = 1",
+        &[String::from("ppx_one"), String::from("ppx_two --as-ppx")],
+        o_dir,
+        &mem,
+        &runner,
+    )?;
+    check(
+        multi == "let base = 42" && !mem.exists(&as_ppx_out),
+        "multi-stage ppx with --as-ppx out file",
+    )?;
+
+    push_fc1_proc(&runner, 0, b"val base : int\n", b"");
+    let mli_as_ppx = run_ppx_pipeline(
+        fp_mli,
+        k_mli,
+        "val base : int",
+        &[String::from("ppx_mli --as-ppx")],
+        o_dir,
+        &mem,
+        &runner,
+    )?;
+    check(
+        mli_as_ppx.contains("val base"),
+        "--as-ppx stdout fallback on .mli",
+    )?;
+
+    push_fc1_proc(&runner, 0, b"val base : int\n", b"");
+    let mli_direct = run_ppx_pipeline(
+        fp_mli,
+        k_mli,
+        "val base : int",
+        &[String::from("ppx_mli_direct")],
+        o_dir,
+        &mem,
+        &runner,
+    )?;
+    check(mli_direct.contains("val base"), "direct .mli ppx stage")?;
+
+    exercise_ppx_error_and_fc1_command_branches(&mem, &runner, fp_ml, fp_mli)
+}
+
+/// Exercises failure branches in [`run_ppx_pipeline`], [`load_filtered_source`], and [`Fc1Command::WithFilters`].
+///
+/// # Arguments
+/// * `mem` - [`InMemoryFs`] test filesystem.
+/// * `runner` - [`RecordedProcessRunner`] queue.
+/// * `fp_ml` - `.ml` test path.
+/// * `fp_mli` - `.mli` test path.
+///
+/// # Errors
+/// Returns [`OlangError`] if any expected branch behaves unexpectedly.
+fn exercise_ppx_error_and_fc1_command_branches(
+    mem: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    fp_ml: &Path,
+    fp_mli: &Path,
+) -> OlangResult<()> {
+    let k_ml = PpxSyntaxKind::Implementation;
+    let k_mli = PpxSyntaxKind::Interface;
+    let o_dir = PpxInputOrigin::DirectSourceFile;
+    let o_buf = PpxInputOrigin::PreprocessedBuffer;
+
+    // Invalid input syntax (unstaged & staged), bad command string, runner error, non-zero exit, bad output syntax:
+    check(
+        run_ppx_pipeline(
+            fp_ml,
+            k_ml,
+            "let =",
+            &[String::from("ppx")],
+            o_dir,
+            mem,
+            runner,
+        )
+        .is_err()
+            && run_ppx_pipeline(
+                fp_mli,
+                k_mli,
+                "val :",
+                &[String::from("ppx")],
+                o_dir,
+                mem,
+                runner,
+            )
+            .is_err()
+            && run_ppx_pipeline(
+                fp_ml,
+                k_ml,
+                "let =",
+                &[String::from("ppx")],
+                o_buf,
+                mem,
+                runner,
+            )
+            .is_err()
+            && run_ppx_pipeline(
+                fp_mli,
+                k_mli,
+                "val :",
+                &[String::from("ppx")],
+                o_buf,
+                mem,
+                runner,
+            )
+            .is_err()
+            && run_ppx_pipeline(
+                fp_ml,
+                k_ml,
+                "let x = 1",
+                &[String::new()],
+                o_dir,
+                mem,
+                runner,
+            )
+            .is_err(),
+        "ppx syntax and command validation errors",
+    )?;
+    exercise_ppx_spawn_and_exit_error_branches(mem, runner, fp_ml)?;
+    exercise_fc1_filtered_commands(mem, runner, fp_ml, fp_mli)
+}
+
+/// Exercises staged/unstaged PPX spawn errors, non-zero exits, invalid transformed ASTs, and non-UTF-8 outputs.
+///
+/// # Arguments
+/// * `mem` - In-memory filesystem.
+/// * `runner` - Recorded mock process runner.
+/// * `fp_ml` - `.ml` test path.
+///
+/// # Errors
+/// Returns [`OlangError`] if any expected error path succeeds unexpectedly.
+fn exercise_ppx_spawn_and_exit_error_branches(
+    mem: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    fp_ml: &Path,
+) -> OlangResult<()> {
+    let k_ml = PpxSyntaxKind::Implementation;
+    let o_dir = PpxInputOrigin::DirectSourceFile;
+    let ppx = [String::from("ppx")];
+    let as_ppx = [String::from("ppx --as-ppx")];
+    runner.push_response(Err(OlangError::CliUsage {
+        tool: "ppx",
+        message: String::from("spawn failed"),
+    }));
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &as_ppx, o_dir, mem, runner).is_err(),
+        "staged runner spawn error cleans up and propagates",
+    )?;
+    runner.push_response(Err(OlangError::CliUsage {
+        tool: "ppx",
+        message: String::from("spawn failed direct"),
+    }));
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &ppx, o_dir, mem, runner).is_err(),
+        "unstaged runner spawn error propagates",
+    )?;
+    push_fc1_proc(runner, 2, b"", b"ppx boom");
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &ppx, o_dir, mem, runner).is_err(),
+        "unstaged non-zero exit error",
+    )?;
+    push_fc1_proc(runner, 2, b"", b"as-ppx boom");
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &as_ppx, o_dir, mem, runner).is_err(),
+        "--as-ppx non-zero exit error",
+    )?;
+    push_fc1_proc(runner, 0, b"let =", b"");
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &ppx, o_dir, mem, runner).is_err(),
+        "invalid transformed AST rejected",
+    )?;
+    push_fc1_proc(runner, 1, b"", &[0xFF]);
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &ppx, o_dir, mem, runner).is_err(),
+        "non-utf8 stderr error",
+    )?;
+    push_fc1_proc(runner, 0, &[0xFF], b"");
+    check(
+        run_ppx_pipeline(fp_ml, k_ml, "let x = 1", &ppx, o_dir, mem, runner).is_err(),
+        "non-utf8 stdout error",
+    )
+}
+
+/// Covers [`load_filtered_source`] and [`Fc1Command::WithFilters`] across `RunPhase`, `EmitHlomlStackAlloc`, and `EmitLlvmDialectWithGc`.
+///
+/// # Arguments
+/// * `mem` - [`InMemoryFs`] test filesystem.
+/// * `runner` - [`RecordedProcessRunner`] queue.
+/// * `fp_ml` - `.ml` test path.
+/// * `fp_mli` - `.mli` test path.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected command execution results.
+fn exercise_fc1_filtered_commands(
+    mem: &InMemoryFs,
+    runner: &RecordedProcessRunner,
+    fp_ml: &Path,
+    fp_mli: &Path,
+) -> OlangResult<()> {
+    check(
+        load_filtered_source(
+            Path::new("/nope.ml"),
+            PpxSyntaxKind::Implementation,
+            None,
+            &[],
+            mem,
+            runner,
+        )
+        .is_err()
+            && load_filtered_source(
+                fp_ml,
+                PpxSyntaxKind::Implementation,
+                Some("'unclosed"),
+                &[],
+                mem,
+                runner,
+            )
+            .is_err(),
+        "load_filtered_source read and bad -pp errors",
+    )?;
+    push_fc1_proc(runner, 1, b"", b"pp fail");
+    check(
+        load_filtered_source(
+            fp_ml,
+            PpxSyntaxKind::Implementation,
+            Some("my_pp"),
+            &[],
+            mem,
+            runner,
+        )
+        .is_err(),
+        "load_filtered_source -pp failure",
+    )?;
+
+    for bad_cli in [
+        vec![String::from("-pp")],
+        vec![String::from("-ppx")],
+        vec![String::from("-pp"), String::new(), String::from("a.ml")],
+        vec![
+            String::from("-ppx"),
+            String::from("'bad"),
+            String::from("a.ml"),
+        ],
+    ] {
+        check(
+            Fc1Command::parse(&bad_cli).is_err(),
+            "bad -pp/-ppx CLI rejected",
+        )?;
+    }
+
+    let impl_arg = fp_ml.to_string_lossy().into_owned();
+    let intf_arg = fp_mli.to_string_lossy().into_owned();
+    let cmd_phase = Fc1Command::parse(&[
+        String::from("-pp"),
+        String::from("pp_tool --flag"),
+        String::from("-ppx"),
+        String::from("ppx_tool"),
+        String::from("-emit-cmi"),
+        intf_arg,
+    ])?;
+    let cmd_sa = Fc1Command::parse(&[
+        String::from("--hloml-stack-alloc"),
+        String::from("-ppx"),
+        String::from("ppx_sa"),
+        impl_arg.clone(),
+    ])?;
+    let cmd_gc = Fc1Command::parse(&[
+        String::from("--gc-mode=wasm-shadow-stack"),
+        String::from("-pp"),
+        String::from("pp_gc"),
+        impl_arg,
+    ])?;
+
+    let mut be = MeliorBackend::new();
+    push_fc1_proc(runner, 0, b"val base : int\n", b"");
+    push_fc1_proc(runner, 0, b"val base : int\n", b"");
+    let res_phase = execute_fc1_with_ports(&cmd_phase, mem, runner, &mut be)?;
+    push_fc1_proc(runner, 0, b"let base = 99\n", b"");
+    let res_sa = execute_fc1_with_ports(&cmd_sa, mem, runner, &mut be)?;
+    push_fc1_proc(runner, 0, b"let base = 77\n", b"");
+    let res_gc = execute_fc1_with_ports(&cmd_gc, mem, runner, &mut be)?;
+    check(
+        res_phase.stdout.contains("val base : int")
+            && res_sa.stdout.contains("func.func")
+            && res_gc.stdout.contains("llvm.func"),
+        "WithFilters executed across RunPhase, EmitHlomlStackAlloc, and EmitLlvmDialectWithGc",
+    )?;
+
+    // Error propagation inside WithFilters for EmitHlomlStackAlloc & EmitLlvmDialectWithGc:
+    push_fc1_proc(runner, 1, b"", b"ppx sa fail");
+    check(
+        execute_fc1_with_ports(&cmd_sa, mem, runner, &mut be).is_err(),
+        "WithFilters EmitHlomlStackAlloc filter error",
+    )?;
+    push_fc1_proc(runner, 1, b"", b"pp gc fail");
+    check(
+        execute_fc1_with_ports(&cmd_gc, mem, runner, &mut be).is_err(),
+        "WithFilters EmitLlvmDialectWithGc filter error",
+    )
 }

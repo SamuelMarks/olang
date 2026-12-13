@@ -60,3 +60,21 @@ val to_option : ('a, 'e) result -> 'a option
 
 (** Converts `Ok v` to `[v]` and `Error _` to `[]`. *)
 val to_list : ('a, 'e) result -> 'a list
+
+(** Converts `Ok v` to a singleton sequence and `Error _` to an empty sequence. *)
+val to_seq : ('a, 'e) result -> 'a Stdlib.Seq_base.t
+
+(** Monadic and applicative binding operators for [('a, 'e) result] (OCaml 5.5). *)
+module Syntax : sig
+  (** Functorial map binding (`let+ x = r in ...`). *)
+  val ( let+ ) : ('a, 'e) result -> ('a -> 'b) -> ('b, 'e) result
+
+  (** Applicative product (`and+ y = r2`). *)
+  val ( and+ ) : ('a, 'e) result -> ('b, 'e) result -> ('a * 'b, 'e) result
+
+  (** Monadic bind (`let* x = r in ...`). *)
+  val ( let* ) : ('a, 'e) result -> ('a -> ('b, 'e) result) -> ('b, 'e) result
+
+  (** Monadic product (`and* y = r2`). *)
+  val ( and* ) : ('a, 'e) result -> ('b, 'e) result -> ('a * 'b, 'e) result
+end

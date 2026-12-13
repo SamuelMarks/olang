@@ -138,7 +138,19 @@ pub fn try_synthesize_direct_rec_fn(
             }
         }
     }
+    propagate_registered_fn_lines(&rec_spec.sym_name, direct_sym);
     Some(cloned)
+}
+
+/// Copies any registered `.ml` source-line attribution from `src_sym` to synthesized wrapper `dst_sym`.
+///
+/// # Arguments
+/// * `src_sym` - Source lifted function symbol name.
+/// * `dst_sym` - Synthesized direct-entry or public export function symbol name.
+fn propagate_registered_fn_lines(src_sym: &str, dst_sym: &str) {
+    if let Some(fmap) = olang_codegen::lookup_lowered_function_lines(src_sym) {
+        olang_codegen::register_lowered_function_lines(dst_sym.to_owned(), fmap);
+    }
 }
 
 /// Checks whether `op` references `SsaVal { id: 0 }` (`%self_cl`) anywhere other than `args[0]`
@@ -283,21 +295,13 @@ pub fn emit_public_ocmx_exports(
 
     let mut exports = Vec::with_capacity(planned.len());
     for (name_txt, arity, kind, uncurried_sym) in planned {
-        let (pub_spec, snippet) = match kind {
-            PlannedDirectKind::ZeroCapture(orig_spec) => {
-                let spec = build_public_direct_fn_spec(
-                    &orig_spec,
-                    uncurried_sym.as_str(),
-                    &internal_to_public,
-                );
-                let snip = InlinableHlomlSnippet::try_from_module_fn(&spec, &public_syms);
-                (spec, snip)
-            }
-            PlannedDirectKind::GlobalSlotClosure(global_sym) => (
-                build_global_slot_direct_fn_spec(uncurried_sym.as_str(), &global_sym, arity),
-                None,
-            ),
-        };
+        let (pub_spec, snippet) = materialize_planned_ocmx_export(
+            kind,
+            uncurried_sym.as_str(),
+            arity,
+            &internal_to_public,
+            &public_syms,
+        );
         let purity = classify_hloml_fn_purity(&pub_spec);
         module_spec.functions.push(pub_spec);
         exports.push(
@@ -307,6 +311,38 @@ pub fn emit_public_ocmx_exports(
         );
     }
     exports
+}
+
+/// Materializes the [`FunctionSpec`] and optional [`InlinableHlomlSnippet`] for a planned `.ocmx` export.
+///
+/// # Arguments
+/// * `kind` - [`PlannedDirectKind`] describing either a zero-capture function or a global closure slot.
+/// * `pub_sym` - Public uncurried linker symbol name (`<Unit>__<fn>`).
+/// * `arity` - Validated [`ExactArity`] of the exported function.
+/// * `internal_to_public` - Mapping from private lifted symbol names to public `.ocmx` symbol names.
+/// * `public_syms` - Set of all public linker symbols in the compilation unit.
+///
+/// # Returns
+/// Pair `(FunctionSpec, Option<InlinableHlomlSnippet>)`.
+fn materialize_planned_ocmx_export(
+    kind: PlannedDirectKind,
+    pub_sym: &str,
+    arity: ExactArity,
+    internal_to_public: &BTreeMap<String, String>,
+    public_syms: &BTreeSet<String>,
+) -> (FunctionSpec, Option<InlinableHlomlSnippet>) {
+    match kind {
+        PlannedDirectKind::ZeroCapture(orig_spec) => {
+            propagate_registered_fn_lines(&orig_spec.sym_name, pub_sym);
+            let spec = build_public_direct_fn_spec(&orig_spec, pub_sym, internal_to_public);
+            let snip = InlinableHlomlSnippet::try_from_module_fn(&spec, public_syms);
+            (spec, snip)
+        }
+        PlannedDirectKind::GlobalSlotClosure(global_sym) => (
+            build_global_slot_direct_fn_spec(pub_sym, &global_sym, arity),
+            None,
+        ),
+    }
 }
 
 /// Synthesizes a public `(!hloml.val, ...) -> !hloml.val` direct entrypoint dispatching through `global_sym`.

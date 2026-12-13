@@ -84,3 +84,28 @@ let to_option (r : ('a, 'e) result) : 'a option =
 (** Converts `Ok v` to `[v]` and `Error _` to `[]`. *)
 let to_list (r : ('a, 'e) result) : 'a list =
   match r with Ok v -> [ v ] | Error _ -> []
+
+(** Empty delayed sequence helper. *)
+let empty_seq () : 'a Stdlib.Seq_base.node = Stdlib.Seq_base.Nil
+
+(** Converts `Ok v` to a singleton sequence and `Error _` to an empty sequence. *)
+let to_seq (r : ('a, 'e) result) : 'a Stdlib.Seq_base.t =
+  match r with Ok v -> (fun () -> Stdlib.Seq_base.Cons (v, empty_seq)) | Error _ -> empty_seq
+
+(** Monadic and applicative binding operators for [('a, 'e) result] (OCaml 5.5). *)
+module Syntax = struct
+  (** Functorial map binding. *)
+  let ( let+ ) (r : ('a, 'e) result) (f : 'a -> 'b) : ('b, 'e) result = map f r
+
+  (** Applicative product. *)
+  let ( and+ ) (r1 : ('a, 'e) result) (r2 : ('b, 'e) result) : ('a * 'b, 'e) result =
+    match r1 with
+    | Error e -> Error e
+    | Ok x -> ( match r2 with Error e -> Error e | Ok y -> Ok (x, y))
+
+  (** Monadic bind. *)
+  let ( let* ) (r : ('a, 'e) result) (f : 'a -> ('b, 'e) result) : ('b, 'e) result = bind r f
+
+  (** Monadic product. *)
+  let ( and* ) : ('a, 'e) result -> ('b, 'e) result -> ('a * 'b, 'e) result = ( and+ )
+end

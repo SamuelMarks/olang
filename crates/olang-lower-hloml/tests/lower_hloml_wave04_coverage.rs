@@ -181,7 +181,7 @@ let test_ba (b2 : (int, int, int) ba2) (b3 : (int, int, int) ba3) (b4 : (int, in
             && ir.contains("caml_ba_get_2")
             && ir.contains("caml_ba_get_3")
             && ir.contains("caml_ba_get_generic")
-            && ir.contains("@@abi:f64,i32,i64,nat,val->untagged"),
+            && ir.contains("@@abi:f64,i32,i64,nat,f64->untagged"),
         "macros, C ABI tags, Bigarray 2D/3D/generic, and const records emitted",
     )
 }

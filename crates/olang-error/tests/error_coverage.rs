@@ -457,3 +457,193 @@ fn llvm_dialect_build_error_formats_and_has_no_source() -> OlangResult<()> {
     }
     Ok(())
 }
+
+/// Verifies all OCaml 5.5 soundness, archive, bytecode, tooling, and LSP `OlangError` variants.
+///
+/// # Errors
+/// Returns an [`OlangError`] if any variant display or diagnostic formatting branch fails.
+#[test]
+fn soundness_archive_and_tooling_variants_format_cleanly() -> OlangResult<()> {
+    let diag_variants = [
+        OlangError::UninterpretedExtension {
+            file: PathBuf::from("ext.ml"),
+            line: 2,
+            column: 5,
+            ext_name: String::from("lwt"),
+        },
+        OlangError::PrivateTypeViolation {
+            file: PathBuf::from("priv.ml"),
+            line: 3,
+            column: 7,
+            type_name: String::from("t"),
+            reason: String::from("cannot construct private type directly"),
+        },
+        OlangError::InvalidVarianceOrInjectivity {
+            file: PathBuf::from("var.ml"),
+            line: 4,
+            column: 1,
+            type_name: String::from("cell"),
+            reason: String::from("covariant parameter appears in mutable position"),
+        },
+        OlangError::UnboxedAttributeInvalid {
+            file: PathBuf::from("unb.ml"),
+            line: 5,
+            column: 1,
+            type_name: String::from("bad"),
+            reason: String::from("unboxed type must have a single field"),
+        },
+        OlangError::CyclicTypeAbbreviation {
+            file: PathBuf::from("cyc.ml"),
+            line: 6,
+            column: 1,
+            cycle_path: String::from("t -> t"),
+        },
+        OlangError::FormatStringInvalid {
+            file: PathBuf::from("fmt.ml"),
+            line: 7,
+            column: 12,
+            reason: String::from("unknown specifier '%z'"),
+        },
+    ];
+    for err in &diag_variants {
+        check(!err.to_string().is_empty(), "soundness display")?;
+        check(!format!("{err:?}").is_empty(), "soundness debug")?;
+        check(err.source().is_none(), "soundness sourceless")?;
+        check(
+            err.format_sema_diagnostic().is_some() && err.format_compiler_diagnostic().is_some(),
+            "soundness compiler diagnostic",
+        )?;
+    }
+
+    let infra_variants = [
+        OlangError::InconsistentAssumptions {
+            importing_unit: String::from("Main"),
+            interface_name: String::from("Helper"),
+            digest_mismatch: String::from("expected aaaa, found bbbb"),
+            artifact_path: PathBuf::from("helper.ocmi"),
+        },
+        OlangError::ArchivePackaging {
+            archive_path: PathBuf::from("lib.cmxa"),
+            format: "cmxa",
+            reason: String::from("duplicate unit"),
+        },
+        OlangError::BytecodeExecution {
+            artifact: String::from("app.bc"),
+            reason: String::from("stack underflow"),
+        },
+        OlangError::ToolGeneration {
+            tool: "olang-lex",
+            path: PathBuf::from("lexer.mll"),
+            line: 10,
+            column: 4,
+            reason: String::from("unterminated character class"),
+        },
+        OlangError::LspProtocol {
+            method: String::from("textDocument/hover"),
+            reason: String::from("missing Content-Length"),
+        },
+    ];
+    for err in &infra_variants {
+        check(!err.to_string().is_empty(), "infra display")?;
+        check(!format!("{err:?}").is_empty(), "infra debug")?;
+        check(err.source().is_none(), "infra sourceless")?;
+        check(
+            err.format_sema_diagnostic().is_none() && err.format_compiler_diagnostic().is_none(),
+            "infra compiler diagnostic None",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises `Clone::clone` polymorphically without triggering `clippy::clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Reference to any [`Clone`] value.
+///
+/// # Returns
+/// Cloned `T` value.
+fn clone_via_trait<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Verifies `OcamlWarningNumber` and `WarningFilterSet` `-w` / `-warn-error` specification branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] if any warning number or filter transition behaves unexpectedly.
+#[test]
+fn warning_numbers_and_filter_specs_cover_all_branches() -> OlangResult<()> {
+    use olang_error::warnings::{OcamlWarningNumber, WarningDisposition, WarningFilterSet};
+    use std::collections::HashSet;
+
+    check(OcamlWarningNumber::new(0).is_err(), "code 0 rejected")?;
+    check(OcamlWarningNumber::new(75).is_err(), "code 75 rejected")?;
+    let w8 = OcamlWarningNumber::new(8)?;
+    let w11 = OcamlWarningNumber::new(11)?;
+    let mut set = HashSet::new();
+    let _ = set.insert(w8);
+    check(
+        w8 == clone_via_trait(&w8)
+            && w8.partial_cmp(&w11).is_some()
+            && w8.cmp(&w11).is_lt()
+            && w8.code() == 8
+            && !format!("{w8:?}").is_empty(),
+        "OcamlWarningNumber traits",
+    )?;
+    for mnem in [
+        "ignored-partial-application",
+        "partial-match",
+        "missing-record-field-pattern",
+        "non-unit-statement",
+        "redundant-case",
+        "unused-case",
+        "not-principal",
+        "unused-argument",
+        "nonreturning-statement",
+        "useless-record-with",
+        "unused-var",
+        "unused-var-strict",
+    ] {
+        check(OcamlWarningNumber::from_mnemonic(mnem).is_some(), mnem)?;
+    }
+    check(
+        OcamlWarningNumber::from_mnemonic("unknown-warn").is_none(),
+        "unknown mnemonic",
+    )?;
+
+    let mut filter = WarningFilterSet::default();
+    let disp_copy = clone_via_trait(&WarningDisposition::EmitWarning);
+    check(
+        filter == clone_via_trait(&filter)
+            && disp_copy == WarningDisposition::EmitWarning
+            && !format!("{filter:?}").is_empty(),
+        "WarningFilterSet traits",
+    )?;
+    check(
+        filter.disposition(OcamlWarningNumber::PARTIAL_MATCH) == WarningDisposition::EmitWarning
+            && !format!("{:?}", WarningDisposition::EmitWarning).is_empty(),
+        "default W8 enabled",
+    )?;
+    filter.apply_warning_spec("")?;
+    filter.apply_warning_spec(" , +a -40..42-partial-match@11+A,-8 ")?;
+    check(
+        filter.disposition(OcamlWarningNumber::PARTIAL_MATCH) == WarningDisposition::Suppressed,
+        "W8 suppressed",
+    )?;
+    check(
+        filter.disposition(OcamlWarningNumber::REDUNDANT_CASE) == WarningDisposition::FatalError,
+        "W11 fatal via @11",
+    )?;
+    filter.apply_warn_error_spec("-a+26@10-10")?;
+    check(
+        filter.disposition(OcamlWarningNumber::UNUSED_VAR) == WarningDisposition::FatalError
+            && filter.disposition(OcamlWarningNumber::NON_UNIT_STATEMENT)
+                == WarningDisposition::EmitWarning,
+        "warn-error transitions",
+    )?;
+    for bad in [
+        "8", "++8", "+42..40", "+abc", "+ab-1", "+ab-", "+999", "+0", "+", "+1..bad", "+bad..5",
+    ] {
+        check(filter.apply_warning_spec(bad).is_err(), bad)?;
+    }
+    Ok(())
+}

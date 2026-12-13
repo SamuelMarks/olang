@@ -7,8 +7,10 @@
 use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use olang_error::{OlangError, OlangResult};
+use olang_types::ocaml_abi::{BlockTag, Wosize};
 
 use crate::compare::CustomOperations;
 use crate::domain::AbiPtr64;
@@ -35,16 +37,32 @@ pub const CAML_BA_MANAGED: CamlValue = 0x200;
 /// `mmap`-backed buffer flag (`0x400`).
 pub const CAML_BA_MAPPED_FILE: CamlValue = 0x400;
 
+/// Provenance of a `Bigarray` backing buffer so finalization invokes the matching deallocator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaBufferOrigin {
+    /// Zero-initialized 16-byte-aligned buffer allocated by [`alloc_bigarray_buffer`].
+    RustAligned {
+        /// Byte capacity passed to [`alloc_bigarray_buffer`].
+        alloc_bytes: usize,
+    },
+    /// Externally allocated C heap buffer (`libc::malloc` / `caml_stat_alloc`) transferred with `CAML_BA_MANAGED`.
+    ExternalCMalloc,
+    /// Caller-owned or view-aliased buffer not directly freed (`CAML_BA_EXTERNAL` / `CAML_BA_MAPPED_FILE` / view).
+    Borrowed,
+}
+
 /// Reference-counted sharing proxy matching `struct caml_ba_proxy` in `<caml/bigarray.h>`.
 #[repr(C)]
 #[derive(Debug)]
 pub struct CamlBaProxy {
-    /// Reference count across aliasing views.
-    pub refcount: CamlValue,
+    /// Atomic reference count across aliasing views across domains.
+    pub refcount: AtomicUsize,
     /// Backing allocation pointer.
     pub data: *mut c_void,
     /// Backing allocation byte size.
     pub size: CamlSize,
+    /// Allocation provenance of `data` for safe reclamation on last drop.
+    pub origin: BaBufferOrigin,
 }
 
 /// Inline `Custom_tag` payload matching `struct caml_ba_array` in `<caml/bigarray.h>`.
@@ -64,14 +82,14 @@ pub struct CamlBaArray {
 }
 
 /// Internal custom-block payload storing [`CamlBaArray`] at offset `0` (`Data_custom_val(v)`)
-/// followed by the exact `std::alloc::Layout` byte capacity for zero-`libc` deallocation.
+/// followed by [`BaBufferOrigin`] provenance so `RustAligned` and `ExternalCMalloc` buffers never cross-free.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct CamlBaManagedPayload {
     /// Public `<caml/bigarray.h>` descriptor at offset `0` of `Data_custom_val(v)`.
     array: CamlBaArray,
-    /// Exact byte capacity allocated via [`alloc_bigarray_buffer`].
-    managed_alloc_bytes: usize,
+    /// Provenance of `array.data` when unproxied (transferred to [`CamlBaProxy::origin`] on first view).
+    origin: BaBufferOrigin,
 }
 
 /// Constructs the 16-byte-aligned (`SIMD128`-ready) [`Layout`] for a `Bigarray` buffer of `byte_len` bytes.
@@ -197,14 +215,40 @@ pub fn checked_bigarray_bytes(flags: CamlValue, dims: &[CamlValue]) -> OlangResu
     Ok(total)
 }
 
-/// Custom finalizer releasing 16-byte-aligned `CAML_BA_MANAGED` buffers on GC sweep.
+/// Releases a `Bigarray` backing buffer according to its [`BaBufferOrigin`] provenance.
+///
+/// # Arguments
+/// * `ptr` - Backing buffer pointer (`NULL` is a safe no-op).
+/// * `origin` - [`BaBufferOrigin`] provenance tag.
+///
+/// # Safety
+/// When `ptr` is non-null, `origin` must accurately reflect how `ptr` was allocated and `ptr`
+/// must not have been freed yet.
+pub unsafe fn release_ba_buffer_by_origin(ptr: *mut c_void, origin: BaBufferOrigin) {
+    if ptr.is_null() {
+        return;
+    }
+    match origin {
+        BaBufferOrigin::RustAligned { alloc_bytes } => {
+            // SAFETY: Caller guarantees `ptr` was allocated via `alloc_bigarray_buffer` with `alloc_bytes`.
+            unsafe { free_bigarray_buffer(ptr, alloc_bytes) };
+        }
+        BaBufferOrigin::ExternalCMalloc => {
+            // SAFETY: Caller transferred a `libc::malloc`/`caml_stat_alloc` buffer via `CAML_BA_MANAGED`.
+            unsafe { libc::free(ptr) };
+        }
+        BaBufferOrigin::Borrowed => {}
+    }
+}
+
+/// Custom finalizer releasing `CAML_BA_MANAGED` buffers according to [`BaBufferOrigin`] on GC sweep.
 ///
 /// # Arguments
 /// * `v` - Raw 64-bit OCaml `value` of finalized `Bigarray` custom block.
 ///
 /// # Safety
 /// Caller must pass a live `Custom_tag` `Bigarray` block whose managed buffer is uniquely owned
-/// (or shared via `CamlBaProxy` refcount).
+/// (or shared via atomic `CamlBaProxy` refcount).
 unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
     let base = AbiPtr64::<u64>::from_raw_u64(v.cast_unsigned()).as_mut_ptr();
     // SAFETY: `Data_custom_val(v)` starts at `&Field(v, 1)` and holds `CamlBaManagedPayload`.
@@ -217,22 +261,19 @@ unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
     }
     if desc.proxy.is_null() {
         if !desc.data.is_null() {
-            // SAFETY: `desc.data` was allocated with `payload.managed_alloc_bytes` via `alloc_bigarray_buffer`.
-            unsafe { free_bigarray_buffer(desc.data, payload.managed_alloc_bytes) };
+            // SAFETY: `desc.data` matches `payload.origin` and is uniquely owned by this unproxied block.
+            unsafe { release_ba_buffer_by_origin(desc.data, payload.origin) };
             // SAFETY: Nulling `data` makes finalization idempotent.
             unsafe { (*payload_ptr).array.data = ptr::null_mut() };
         }
     } else {
-        // SAFETY: `desc.proxy` was allocated via `Box::into_raw`.
-        let next_rc = unsafe { (*desc.proxy).refcount.saturating_sub(1) };
-        // SAFETY: Updating `refcount` on live `proxy`.
-        unsafe { (*desc.proxy).refcount = next_rc };
-        if next_rc == 0 {
-            // SAFETY: Reclaiming proxy + backing aligned buffer on last reference drop.
+        // SAFETY: `desc.proxy` was allocated via `Box::into_raw` with atomic `refcount`.
+        let prev_rc = unsafe { (*desc.proxy).refcount.fetch_sub(1, Ordering::AcqRel) };
+        if prev_rc == 1 {
+            // SAFETY: Reclaiming proxy + backing buffer on last atomic reference drop.
             let proxy_box = unsafe { Box::from_raw(desc.proxy) };
-            let cap = usize::try_from(proxy_box.size).unwrap_or(1);
-            // SAFETY: `proxy_box.data` was allocated via `alloc_bigarray_buffer` with `cap` bytes.
-            unsafe { free_bigarray_buffer(proxy_box.data, cap) };
+            // SAFETY: `proxy_box.data` matches `proxy_box.origin`.
+            unsafe { release_ba_buffer_by_origin(proxy_box.data, proxy_box.origin) };
             // SAFETY: Nulling `proxy` makes finalization idempotent.
             unsafe { (*payload_ptr).array.proxy = ptr::null_mut() };
         }
@@ -271,11 +312,17 @@ pub fn alloc_bigarray_checked(
     let byte_size = checked_bigarray_bytes(flags, dims)?;
     let ops = &raw const BIGARRAY_CUSTOM_OPS;
     let blk = alloc_custom_internal(ops, size_of::<CamlBaManagedPayload>(), byte_size)?;
-    let (actual_data, final_flags, alloc_cap) = if data.is_null() {
+    let (actual_data, final_flags, origin) = if data.is_null() {
         let (buf, cap) = alloc_bigarray_buffer(byte_size)?;
-        (buf, (flags & !CAML_BA_MANAGED_MASK) | CAML_BA_MANAGED, cap)
+        (
+            buf,
+            (flags & !CAML_BA_MANAGED_MASK) | CAML_BA_MANAGED,
+            BaBufferOrigin::RustAligned { alloc_bytes: cap },
+        )
+    } else if (flags & CAML_BA_MANAGED_MASK) == CAML_BA_MANAGED {
+        (data, flags, BaBufferOrigin::ExternalCMalloc)
     } else {
-        (data, flags, byte_size.max(1))
+        (data, flags, BaBufferOrigin::Borrowed)
     };
 
     let mut dim_arr = [0_i64; CAML_BA_MAX_NUM_DIMS];
@@ -296,7 +343,7 @@ pub fn alloc_bigarray_checked(
                     proxy: ptr::null_mut(),
                     dim: dim_arr,
                 },
-                managed_alloc_bytes: alloc_cap,
+                origin,
             });
     }
     Ok(blk)
@@ -505,6 +552,53 @@ fn compute_ba_linear_offset(desc: &CamlBaArray, coords: &[CamlValue]) -> OlangRe
     Ok(offset)
 }
 
+/// Allocates a 2-word `Double_array_tag` (`Complex.t = { re : float; im : float }`) block in `MajorHeap`.
+///
+/// # Arguments
+/// * `re` - Real part (`f64`).
+/// * `im` - Imaginary part (`f64`).
+///
+/// # Returns
+/// Allocated `Complex.t` [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`OlangError`] if allocation fails.
+fn alloc_complex_pair(re: f64, im: f64) -> OlangResult<RuntimeValue> {
+    super::with_global_inner(|inner| {
+        let wosize = Wosize::new(2)?;
+        let blk = inner
+            .major_heap
+            .alloc_shr(wosize, BlockTag::DoubleArray, 0, None)?;
+        // SAFETY: `blk` was freshly allocated as a 2-word `Double_array_tag` block.
+        unsafe {
+            blk.write_double_field(0, re)?;
+            blk.write_double_field(1, im)?;
+        }
+        Ok(blk)
+    })
+}
+
+/// Reads `(re, im)` from an OCaml `Complex.t` (`Double_array_tag` 2-float record).
+///
+/// # Arguments
+/// * `val` - Source `Complex.t` [`RuntimeValue`].
+///
+/// # Returns
+/// Pair `(re, im)`.
+///
+/// # Errors
+/// Returns [`OlangError`] if `val` is not a `Double_array_tag` block with at least 2 float fields.
+///
+/// # Safety
+/// Caller must ensure `val` is a live OCaml `RuntimeValue`.
+unsafe fn read_complex_pair(val: RuntimeValue) -> OlangResult<(f64, f64)> {
+    // SAFETY: Caller guarantees `val` is a live `RuntimeValue`.
+    let re = unsafe { val.read_double_field(0)? };
+    // SAFETY: Reading imaginary field 1 of `Complex.t`.
+    let im = unsafe { val.read_double_field(1)? };
+    Ok((re, im))
+}
+
 /// Reads element `elem_idx` of `desc` and boxes/tags it according to `desc.flags & CAML_BA_KIND_MASK`.
 ///
 /// # Arguments
@@ -533,7 +627,8 @@ unsafe fn read_ba_scalar(desc: &CamlBaArray, elem_idx: usize) -> OlangResult<i64
     let addr = unsafe { p.add(byte_off) };
     let out_rv = match kind {
         0x00 => {
-            let v = f64::from(unsafe { addr.cast::<f32>().read_unaligned() });
+            let bits = unsafe { addr.cast::<u32>().read_unaligned() };
+            let v = super::numeric_prims::f32_bits_to_f64(bits);
             super::with_global_inner(|inner| inner.major_heap.alloc_double(v))?
         }
         0x01 => {
@@ -545,32 +640,44 @@ unsafe fn read_ba_scalar(desc: &CamlBaArray, elem_idx: usize) -> OlangResult<i64
         0x04 => RuntimeValue::from_i64_wrapping(i64::from(unsafe {
             addr.cast::<i16>().read_unaligned()
         })),
-        0x05 | 0x0D => RuntimeValue::from_i64_wrapping(i64::from(unsafe {
+        0x05 => RuntimeValue::from_i64_wrapping(i64::from(unsafe {
             addr.cast::<u16>().read_unaligned()
         })),
         0x06 => {
             let v = unsafe { addr.cast::<i32>().read_unaligned() };
-            let r = super::with_global_inner(|i| {
-                crate::marshal::alloc_boxed_int32(&mut i.major_heap, v)
-            });
-            r?
+            super::with_global_inner(|i| crate::marshal::alloc_boxed_int32(&mut i.major_heap, v))?
         }
         0x07 => {
             let v = unsafe { addr.cast::<i64>().read_unaligned() };
-            let r = super::with_global_inner(|i| {
-                crate::marshal::alloc_boxed_int64(&mut i.major_heap, v)
-            });
-            r?
+            super::with_global_inner(|i| crate::marshal::alloc_boxed_int64(&mut i.major_heap, v))?
         }
         0x08 => RuntimeValue::from_i64_wrapping(unsafe { addr.cast::<i64>().read_unaligned() }),
         0x09 => {
+            use crate::marshal::alloc_boxed_nativeint;
             let v = unsafe { addr.cast::<i64>().read_unaligned() };
-            let r = super::with_global_inner(|i| {
-                crate::marshal::alloc_boxed_nativeint(&mut i.major_heap, v)
-            });
-            r?
+            super::with_global_inner(|i| alloc_boxed_nativeint(&mut i.major_heap, v))?
         }
-        _ => RuntimeValue::UNIT,
+        0x0A => {
+            let re = super::numeric_prims::f32_bits_to_f64(unsafe {
+                addr.cast::<u32>().read_unaligned()
+            });
+            let im = super::numeric_prims::f32_bits_to_f64(unsafe {
+                addr.add(4).cast::<u32>().read_unaligned()
+            });
+            alloc_complex_pair(re, im)?
+        }
+        0x0D => {
+            let bits = unsafe { addr.cast::<u16>().read_unaligned() };
+            let v = super::numeric_prims::f16_bits_to_f64(bits);
+            super::with_global_inner(|inner| inner.major_heap.alloc_double(v))?
+        }
+        _ => {
+            // `element_byte_width(kind)` already rejected all codes outside `0x00..=0x0D`,
+            // leaving `0x0B` (`CAML_BA_COMPLEX64`: two IEEE-754 `f64`s).
+            let re = unsafe { addr.cast::<f64>().read_unaligned() };
+            let im = unsafe { addr.add(8).cast::<f64>().read_unaligned() };
+            alloc_complex_pair(re, im)?
+        }
     };
     Ok(out_rv.raw().cast_signed())
 }
@@ -606,8 +713,8 @@ unsafe fn write_ba_scalar(
     match kind {
         0x00 => {
             let f = unsafe { val.read_double()? };
-            let f32_v = format!("{f:.9e}").parse::<f32>().unwrap_or(0.0);
-            unsafe { addr.cast::<f32>().write_unaligned(f32_v) };
+            let bits = super::numeric_prims::f64_to_f32_bits(f);
+            unsafe { addr.cast::<u32>().write_unaligned(bits) };
         }
         0x01 => {
             let f = unsafe { val.read_double()? };
@@ -617,7 +724,7 @@ unsafe fn write_ba_scalar(
             let b = u8::try_from(val.to_int63()?.raw() & 0xFF).unwrap_or(0);
             unsafe { addr.write(b) };
         }
-        0x04 | 0x05 | 0x0D => {
+        0x04 | 0x05 => {
             let w = u16::try_from(val.to_int63()?.raw() & 0xFFFF).unwrap_or(0);
             unsafe { addr.cast::<u16>().write_unaligned(w) };
         }
@@ -636,18 +743,39 @@ unsafe fn write_ba_scalar(
             let w = val.to_int63()?.raw();
             unsafe { addr.cast::<i64>().write_unaligned(w) };
         }
-        _ => {}
+        0x0A => {
+            let (re, im) = unsafe { read_complex_pair(val)? };
+            let re_bits = super::numeric_prims::f64_to_f32_bits(re);
+            let im_bits = super::numeric_prims::f64_to_f32_bits(im);
+            unsafe {
+                addr.cast::<u32>().write_unaligned(re_bits);
+                addr.add(4).cast::<u32>().write_unaligned(im_bits);
+            }
+        }
+        0x0D => {
+            let f = unsafe { val.read_double()? };
+            let bits = super::numeric_prims::f64_to_f16_bits(f);
+            unsafe { addr.cast::<u16>().write_unaligned(bits) };
+        }
+        _ => {
+            // `0x0B` (`CAML_BA_COMPLEX64`: two IEEE-754 `f64`s).
+            let (re, im) = unsafe { read_complex_pair(val)? };
+            unsafe {
+                addr.cast::<f64>().write_unaligned(re);
+                addr.add(8).cast::<f64>().write_unaligned(im);
+            }
+        }
     }
     Ok(())
 }
 
-/// Ensures `dptr` has a heap-allocated [`CamlBaProxy`] so derived views share refcounted backing storage.
+/// Ensures `dptr` has a heap-allocated [`CamlBaProxy`] so derived views share atomically refcounted backing storage.
 ///
 /// # Arguments
 /// * `dptr` - Mutable pointer to the parent [`CamlBaArray`] descriptor.
 ///
 /// # Returns
-/// Non-null `*mut CamlBaProxy` with incremented reference count.
+/// Non-null `*mut CamlBaProxy` with incremented atomic reference count.
 ///
 /// # Safety
 /// `dptr` must point to a valid live [`CamlBaArray`].
@@ -656,13 +784,20 @@ unsafe fn ensure_ba_proxy(dptr: *mut CamlBaArray) -> *mut CamlBaProxy {
     let payload = unsafe { *dptr.cast::<CamlBaManagedPayload>() };
     let cur = payload.array;
     if !cur.proxy.is_null() {
-        unsafe { (*cur.proxy).refcount = (*cur.proxy).refcount.saturating_add(1) };
+        unsafe {
+            (*cur.proxy).refcount.fetch_add(1, Ordering::AcqRel);
+        }
         return cur.proxy;
     }
+    let alloc_sz = match payload.origin {
+        BaBufferOrigin::RustAligned { alloc_bytes } => alloc_bytes,
+        BaBufferOrigin::ExternalCMalloc | BaBufferOrigin::Borrowed => 0,
+    };
     let proxy = Box::into_raw(Box::new(CamlBaProxy {
-        refcount: 2,
+        refcount: AtomicUsize::new(2),
         data: cur.data,
-        size: u64::try_from(payload.managed_alloc_bytes).unwrap_or(1),
+        size: u64::try_from(alloc_sz).unwrap_or(0),
+        origin: payload.origin,
     }));
     unsafe { (*dptr).proxy = proxy };
     proxy
@@ -690,11 +825,8 @@ unsafe fn alloc_ba_view(
     new_flags: CamlValue,
     new_dims: &[CamlValue],
 ) -> OlangResult<RuntimeValue> {
-    let blk = alloc_custom_internal(
-        &raw const BIGARRAY_CUSTOM_OPS,
-        size_of::<CamlBaManagedPayload>(),
-        0,
-    )?;
+    let sz = size_of::<CamlBaManagedPayload>();
+    let blk = alloc_custom_internal(&raw const BIGARRAY_CUSTOM_OPS, sz, 0)?;
     // SAFETY: Attaching refcounted proxy to `parent_dptr`.
     let parent_desc = unsafe { *parent_dptr };
     let proxy = if (parent_desc.flags & CAML_BA_MANAGED_MASK) == CAML_BA_MANAGED {
@@ -731,7 +863,7 @@ unsafe fn alloc_ba_view(
                     proxy,
                     dim: dim_arr,
                 },
-                managed_alloc_bytes: 0,
+                origin: BaBufferOrigin::Borrowed,
             });
     }
     Ok(blk)

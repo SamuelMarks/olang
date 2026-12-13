@@ -3746,3 +3746,230 @@ fn phase_w5_wasm_startup_command_and_reactor_synthesis_covered() -> OlangResult<
     }
     Ok(())
 }
+
+/// Verifies `SystemZ` (`s390x-unknown-linux-gnu`, `z14`) and `PowerPC` (`powerpc64le-unknown-linux-gnu`, `pwr9`)
+/// LLVM 23 target initialization, CPU resolution, `.ll`, `.s` assembly, and ELF64 `.o` emission.
+///
+/// # Errors
+/// Returns [`OlangError`] if CPU selection, assembly, or ELF64 `e_machine` headers fail.
+#[test]
+fn systemz_s390x_and_powerpc64le_targets_emit_assembly_and_elf64_objects() -> OlangResult<()> {
+    use olang_codegen::{
+        TargetCpuPolicy, resolve_cpu_and_features_strings, target_supports_llvm_statepoints,
+    };
+
+    let backend = Llvm23TargetBackend::new();
+    let src = sample_source_unit()?;
+    let mlir = sample_llvm_dialect_mlir();
+    let s390x = TargetTriple::new("s390x-unknown-linux-gnu")?;
+    let ppc64le = TargetTriple::new("powerpc64le-unknown-linux-gnu")?;
+    let ppc_short = TargetTriple::new("ppc64le-unknown-linux-gnu")?;
+    let riscv = TargetTriple::new("riscv64-unknown-linux-gnu")?;
+
+    check(
+        resolve_cpu_and_features_strings(&s390x, &TargetCpuPolicy::GenericBaseline).0 == "z14"
+            && resolve_cpu_and_features_strings(&s390x, &TargetCpuPolicy::HostNative).0 == "z14"
+            && resolve_cpu_and_features_strings(&ppc64le, &TargetCpuPolicy::GenericBaseline).0
+                == "pwr9"
+            && resolve_cpu_and_features_strings(&ppc64le, &TargetCpuPolicy::HostNative).0 == "pwr9"
+            && resolve_cpu_and_features_strings(&ppc_short, &TargetCpuPolicy::GenericBaseline).0
+                == "pwr9"
+            && !target_supports_llvm_statepoints(&s390x)
+            && !target_supports_llvm_statepoints(&ppc64le),
+        "s390x selects z14 and powerpc64le/ppc64le selects pwr9",
+    )?;
+
+    let s390x_asm_req = CodegenRequest::new(
+        s390x.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    );
+    let s390x_obj_req = CodegenRequest::new(
+        s390x,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src.clone(),
+    );
+    let s390x_asm = compile_llvm_dialect_module(&backend, &mlir, &s390x_asm_req)?;
+    let s390x_obj = compile_llvm_dialect_module(&backend, &mlir, &s390x_obj_req)?;
+    let s390x_asm_s = String::from_utf8_lossy(s390x_asm.as_bytes());
+    check(
+        s390x_asm_req.llvm_pass_pipeline() == "default<O2>"
+            && s390x_asm_s.contains("ocaml_add")
+            && s390x_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F'])
+            && s390x_obj.as_bytes().get(18..20) == Some(&[0x00, 22]),
+        "SystemZ s390x emits ELF64 big-endian EM_S390 (22) relocatable object",
+    )?;
+
+    let ppc_asm_req = CodegenRequest::new(
+        ppc64le.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    );
+    let ppc_obj_req = CodegenRequest::new(
+        ppc64le,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src.clone(),
+    );
+    let ppc_asm = compile_llvm_dialect_module(&backend, &mlir, &ppc_asm_req)?;
+    let ppc_obj = compile_llvm_dialect_module(&backend, &mlir, &ppc_obj_req)?;
+    let ppc_asm_s = String::from_utf8_lossy(ppc_asm.as_bytes());
+    let riscv_obj_req = CodegenRequest::new(
+        riscv,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src,
+    );
+    let riscv_obj = compile_llvm_dialect_module(&backend, &mlir, &riscv_obj_req)?;
+    check(
+        ppc_asm_s.contains(".abiversion 2")
+            && ppc_asm_s.contains("ocaml_add")
+            && ppc_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F'])
+            && ppc_obj.as_bytes().get(18..20) == Some(&[21, 0x00])
+            && riscv_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F']),
+        "PowerPC64LE pwr9 emits ELFv2 EM_PPC64 (21) object and RISC-V remaps tailcc cleanly",
+    )
+}
+
+/// Verifies [`FunctionLineMap`] resolution and [`register_lowered_function_lines`] FIFO eviction.
+///
+/// # Errors
+/// Returns [`OlangError`] if exact, proportional, or bounded-registry behavior fails.
+#[test]
+fn function_line_map_and_lowered_line_registry_are_covered() -> OlangResult<()> {
+    use olang_codegen::{
+        FunctionLineMap, InstructionLineMapping, MAX_REGISTERED_FUNCTION_LINE_MAPS,
+        lookup_lowered_function_lines, register_lowered_function_lines,
+    };
+
+    let base7 = LineNumber::new(7)?;
+    let l10 = LineNumber::new(10)?;
+    let l24 = LineNumber::new(24)?;
+    let l31 = LineNumber::new(31)?;
+    let l88 = LineNumber::new(88)?;
+    let l95 = LineNumber::new(95)?;
+
+    let exact_map = FunctionLineMap::exact(l24, vec![Some(l31), None]);
+    let prop_map = FunctionLineMap::proportional(l88, vec![l88, l95]);
+    let empty_prop = FunctionLineMap::proportional(l10, Vec::new());
+    check(
+        exact_map == clone_val(&exact_map)
+            && matches!(
+                exact_map.instruction_lines,
+                InstructionLineMapping::Exact(_)
+            )
+            && exact_map.resolve_instruction_line(0, 3, base7) == l31
+            && exact_map.resolve_instruction_line(1, 3, base7) == base7
+            && exact_map.resolve_instruction_line(5, 3, base7) == base7
+            && prop_map.resolve_instruction_line(0, 2, base7) == l88
+            && prop_map.resolve_instruction_line(1, 2, base7) == l95
+            && empty_prop.resolve_instruction_line(0, 2, base7) == l10
+            && !format!("{exact_map:?}{prop_map:?}").is_empty(),
+        "FunctionLineMap exact and proportional resolution",
+    )?;
+
+    for idx in 0..=MAX_REGISTERED_FUNCTION_LINE_MAPS {
+        register_lowered_function_lines(format!("Evict__fn_{idx}"), empty_prop.clone());
+    }
+    register_lowered_function_lines("RegUnit__compute", prop_map.clone());
+    register_lowered_function_lines("RegUnit__compute", prop_map.clone());
+    check(
+        lookup_lowered_function_lines("RegUnit__compute") == Some(prop_map),
+        "bounded lowered line registry insert, update, and FIFO eviction",
+    )
+}
+
+/// Verifies real `.ml` 1-based source line numbers in DWARF and `CodeView` via MLIR `loc(...)`,
+/// explicit [`FunctionLineMap`]s, and [`register_lowered_function_lines`] with `base_line` fallback.
+///
+/// # Errors
+/// Returns [`OlangError`] if DWARF `!DISubprogram` / `!DILocation` lines do not match expected `.ml` lines.
+#[test]
+fn dwarf_and_codeview_propagate_real_ml_source_lines_and_fallback() -> OlangResult<()> {
+    use olang_codegen::{FunctionLineMap, register_lowered_function_lines};
+
+    let backend = Llvm23TargetBackend::new();
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let base7 = LineNumber::new(7)?;
+    let exact_map =
+        FunctionLineMap::exact(LineNumber::new(24)?, vec![Some(LineNumber::new(31)?), None]);
+    let prop_map = FunctionLineMap::proportional(
+        LineNumber::new(88)?,
+        vec![LineNumber::new(88)?, LineNumber::new(95)?],
+    );
+    register_lowered_function_lines("RegUnit__compute", prop_map);
+
+    let loc_mlir = VerifiedMlirText::new(String::from(
+        r#"module {
+  llvm.func @ext_decl(i64) -> i64
+  llvm.func @Loc__fn_with_head(%x: i64) -> i64 {
+    %c1 = llvm.mlir.constant(1 : i64) : i64
+    llvm.br ^bb1(%x : i64) loc("demo.ml":42:5)
+  ^bb1(%p: i64):
+    %y = llvm.add %p, %c1 : i64 loc("demo.ml":57:9)
+    %z = llvm.add %y, %c1 : i64 loc(unknown)
+    %w = llvm.add %z, %c1 : i64 loc("demo.ml":0:1)
+    llvm.return %w : i64
+  } loc("demo.ml":40:1)
+  llvm.func @Loc__inst_only(%x: i64) -> i64 {
+    %y = llvm.add %x, %x : i64 loc("demo.ml":73:3)
+    llvm.return %y : i64
+  }
+  llvm.func @Loc__fallback(%x: i64) -> i64 {
+    llvm.return %x : i64
+  }
+  llvm.func @Explicit__mapped(%x: i64) -> i64 {
+    %y = llvm.add %x, %x : i64
+    %z = llvm.add %y, %x : i64
+    llvm.return %z : i64
+  }
+  llvm.func @RegUnit__compute(%x: i64) -> i64 {
+    %y = llvm.add %x, %x : i64
+    llvm.return %y : i64
+  }
+}"#,
+    ));
+
+    let meta = SourceUnitMetadata::new(
+        NonEmptyText::new("Demo")?,
+        NonEmptyText::new("demo.ml")?,
+        "/src",
+        base7,
+    )
+    .with_function_line_map("Explicit__mapped", exact_map);
+    let req = CodegenRequest::new(
+        darwin,
+        OptimizationLevel::O0,
+        CodegenArtifactKind::LlvmIrText,
+        meta,
+    )
+    .with_debug_info(DebugInfoMode::DwarfLineTables);
+    let ir_out = compile_llvm_dialect_module(&backend, &loc_mlir, &req)?;
+    let ir = String::from_utf8_lossy(ir_out.as_bytes());
+    let ctx = ReusableMlirTranslationContext::new();
+    let in_mem = parse_in_memory_test_module(&ctx, loc_mlir.as_str())?;
+    let in_mem_out = backend.compile_in_memory_mlir_module(
+        in_mem.0,
+        MlirDialectPurity::PureLlvmDialect,
+        None,
+        &req,
+    )?;
+    let in_mem_ir = String::from_utf8_lossy(in_mem_out.as_bytes());
+    check(
+        ir.contains(r#"name: "Loc__fn_with_head""#)
+            && ir.contains("line: 40,")
+            && ir.contains("line: 42,")
+            && ir.contains("line: 57,")
+            && ir.contains("line: 73,")
+            && ir.contains("line: 24,")
+            && ir.contains("line: 31,")
+            && ir.contains("line: 88,")
+            && ir.contains("line: 95,")
+            && ir.contains("line: 7,")
+            && in_mem_ir.contains("line: 57,"),
+        "DWARF subprograms and instructions carry exact .ml source lines and base_line fallback",
+    )
+}

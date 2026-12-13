@@ -6,11 +6,18 @@
 //! fiber frames during minor/major GC, and releasing unreachable continuations on major sweep.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::{ArchCatchOutcome, HostFiberArchPort};
+#[cfg(not(target_family = "wasm"))]
+use crate::arch::{
+    MachineContext, extract_machine_context_fp, extract_machine_context_sp,
+    remove_paused_context_for_sp,
+};
 use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock};
 use crate::ports::{ArenaRegion, FiberArchPort, HostMemoryPort, OsMemoryPort, StackContextId};
 use crate::value::{CONT_TAG_BYTE, RuntimeValue};
@@ -29,6 +36,12 @@ const ROOT_HW_FIBER_ID: u64 = 0;
 
 /// Sentinel stored in `Field(k, 0)` once a one-shot continuation `k` has been consumed.
 const CONSUMED_CONT_SENTINEL: i64 = -1;
+
+/// Process-wide monotonic hardware fiber ID generator (`>= 1`) preventing cross-domain ID collisions.
+static NEXT_GLOBAL_FIBER_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Process-wide monotonic continuation token generator (`>= 1`) enabling cross-domain migration.
+static NEXT_GLOBAL_CONT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Validated usable byte sizing class for pooled per-domain fiber stack segments.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -588,10 +601,49 @@ struct HwFiberSlot {
     saved_local_roots: AbiPtr64<CamlRootsBlock>,
 }
 
-// SAFETY: `HwFiberSlot` raw pointers belong exclusively to the owning `ThreadDomainContext` thread.
+// SAFETY: `HwFiberSlot` raw pointers belong exclusively to the active owning domain or synchronized global continuation table.
 unsafe impl Send for HwFiberSlot {}
 
-/// Per-domain hardware coroutine scheduler, continuation table, and stack-root provider.
+/// Cross-domain suspended continuation record owned by the global continuation registry while unconsumed.
+#[cfg(not(target_family = "wasm"))]
+struct GlobalSuspendedContinuation {
+    /// Globally unique hardware fiber ID (`>= 1`).
+    fid: u64,
+    /// Saved register & stack-pointer snapshot exported from the suspending domain's [`HostFiberArchPort`].
+    machine_ctx: MachineContext,
+    /// Detached fiber stack, handler closures, and saved `CAMLparam` root chain.
+    slot: HwFiberSlot,
+}
+
+#[cfg(not(target_family = "wasm"))]
+/// Returns the process-wide table of unconsumed one-shot continuations supporting cross-domain migration.
+///
+/// # Returns
+/// Reference to the global suspended-continuation mutex map.
+fn global_continuation_table() -> &'static Mutex<BTreeMap<i64, GlobalSuspendedContinuation>> {
+    static TABLE: OnceLock<Mutex<BTreeMap<i64, GlobalSuspendedContinuation>>> = OnceLock::new();
+    TABLE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Allocates a fresh globally unique hardware fiber identifier (`>= 1`).
+///
+/// # Returns
+/// Monotonically increasing fiber identifier.
+#[must_use]
+fn next_global_fiber_id() -> u64 {
+    NEXT_GLOBAL_FIBER_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocates a fresh globally unique positive continuation identifier (`>= 1`).
+///
+/// # Returns
+/// Monotonically increasing continuation identifier.
+#[must_use]
+fn next_global_cont_id() -> i64 {
+    i64::try_from(NEXT_GLOBAL_CONT_ID.fetch_add(1, Ordering::Relaxed)).unwrap_or(1)
+}
+
+/// Per-domain hardware coroutine scheduler, active fiber table, and stack-root provider.
 pub(super) struct DomainFiberEngine {
     /// Real `aarch64` / `x86_64` context switcher (`Box` gives stable address across switches).
     arch: Box<HostFiberArchPort>,
@@ -599,13 +651,10 @@ pub(super) struct DomainFiberEngine {
     stack_pool: FiberStackPool<HostMemoryPort>,
     /// Currently executing hardware fiber identifier (`0` on domain root stack).
     active_fiber: u64,
-    /// Monotonic fiber identifier counter (`>= 1`).
-    next_fiber_id: u64,
-    /// Monotonic continuation token counter (`>= 1`).
-    next_cont_id: i64,
-    /// Live fiber table keyed by fiber ID.
+    /// Live fiber table keyed by fiber ID (active + enclosing parent fibers on this domain).
     fibers: BTreeMap<u64, HwFiberSlot>,
-    /// Unconsumed one-shot continuations mapping `cont_id -> fiber_id`.
+    /// Wasm-only domain-local continuation table (`native` uses `global_continuation_table()`).
+    #[cfg(target_family = "wasm")]
     continuations: BTreeMap<i64, u64>,
     /// Mailbox holding the pending [`ResumeCmd`] across `switch_stacks`.
     resume_cmd: ResumeCmd,
@@ -653,13 +702,45 @@ impl DomainFiberEngine {
             arch,
             stack_pool,
             active_fiber: ROOT_HW_FIBER_ID,
-            next_fiber_id: 1,
-            next_cont_id: 1,
             fibers,
+            #[cfg(target_family = "wasm")]
             continuations: BTreeMap::new(),
             resume_cmd: ResumeCmd::ReturnVal(RuntimeValue::UNIT.raw()),
             yield_event: FiberYieldEvent::Completed(RuntimeValue::UNIT.raw()),
         }
+    }
+
+    /// Returns `(low_addr, stack_top)` intervals for the active fiber and any enclosing parent
+    /// handler fibers on this domain for native frame-pointer callstack walking.
+    ///
+    /// # Arguments
+    /// * `current_sp` - Current frame/stack pointer on the calling thread.
+    ///
+    /// # Returns
+    /// Vector of mapped `(low_addr, high_addr)` stack bounds.
+    #[must_use]
+    pub(super) fn active_stack_bounds_for_backtrace(
+        &self,
+        current_sp: usize,
+    ) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let mut cur_opt = Some(self.active_fiber);
+        let mut first = true;
+        while let Some(slot) = cur_opt.and_then(|fid| self.fibers.get(&fid)) {
+            let low = if slot.stack_base != 0 {
+                slot.stack_base
+            } else if first {
+                current_sp
+            } else {
+                self.arch.saved_sp(slot.arch_ctx).unwrap_or(0)
+            };
+            first = false;
+            if low < slot.stack_top {
+                out.push((low, slot.stack_top));
+            }
+            cur_opt = slot.parent;
+        }
+        out
     }
 
     /// Updates the root stack top if `candidate_top` lies higher on the downward-growing thread stack.
@@ -713,18 +794,43 @@ impl DomainFiberEngine {
         handler_slots: &mut super::StackFirstBuf<*mut u64, S>,
         local_chains: &mut super::StackFirstBuf<*mut CamlRootsBlock, C>,
     ) {
-        let mut cur_opt = Some(self.active_fiber);
-        let mut is_active = true;
         let arch = &*self.arch;
+        let active_id = self.active_fiber;
         let fibers = &mut self.fibers;
-        while let Some(slot) = cur_opt.and_then(|fid| fibers.get_mut(&fid)) {
-            let sp = if is_active {
+        #[cfg(target_family = "wasm")]
+        {
+            let mut cur_opt = Some(active_id);
+            let mut is_active = true;
+            while let Some(slot) = cur_opt.and_then(|fid| fibers.get_mut(&fid)) {
+                let sp = if is_active {
+                    current_sp
+                } else {
+                    local_chains.push(slot.saved_local_roots.as_mut_ptr());
+                    arch.saved_sp(slot.arch_ctx).unwrap_or(0)
+                };
+                is_active = false;
+                if sp < slot.stack_top {
+                    ranges.push((sp.max(slot.stack_base), slot.stack_top));
+                }
+                let h_ptr = slot.handlers.as_mut_ptr();
+                // SAFETY: `slot.handlers` is a heap-pinned `[u64; 3]` array.
+                unsafe {
+                    handler_slots.push(h_ptr);
+                    handler_slots.push(h_ptr.add(1));
+                    handler_slots.push(h_ptr.add(2));
+                }
+                handler_slots.push(&raw mut *slot.init_thunk);
+                cur_opt = slot.parent;
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        for (&fid, slot) in fibers.iter_mut() {
+            let sp = if fid == active_id {
                 current_sp
             } else {
                 local_chains.push(slot.saved_local_roots.as_mut_ptr());
                 arch.saved_sp(slot.arch_ctx).unwrap_or(0)
             };
-            is_active = false;
             if sp < slot.stack_top {
                 ranges.push((sp.max(slot.stack_base), slot.stack_top));
             }
@@ -736,7 +842,6 @@ impl DomainFiberEngine {
                 handler_slots.push(h_ptr.add(2));
             }
             handler_slots.push(&raw mut *slot.init_thunk);
-            cur_opt = slot.parent;
         }
     }
 
@@ -775,6 +880,7 @@ impl DomainFiberEngine {
     ///
     /// # Returns
     /// `Some((stack_range, handler_slots, saved_local_roots))` when `cont_id` is live.
+    #[cfg(target_family = "wasm")]
     pub(super) fn continuation_gc_scan_data(&mut self, cont_id: i64) -> Option<ContinuationGcScan> {
         let fid = *self.continuations.get(&cont_id)?;
         let slot = self.fibers.get_mut(&fid)?;
@@ -791,13 +897,49 @@ impl DomainFiberEngine {
         Some((range, slots, slot.saved_local_roots.as_mut_ptr()))
     }
 
+    /// Looks up GC root scan metadata for unconsumed continuation `cont_id` on native targets.
+    ///
+    /// # Arguments
+    /// * `cont_id` - Monotonic continuation identifier stored inside `Cont_tag`.
+    ///
+    /// # Returns
+    /// `Some((stack_range, handler_slots, saved_local_roots))` when `cont_id` is live.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn continuation_gc_scan_data(&self, cont_id: i64) -> Option<ContinuationGcScan> {
+        let _ = self;
+        let mut guard = global_continuation_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = guard.get_mut(&cont_id)?;
+        let range = if entry.slot.started {
+            let sp = extract_machine_context_sp(&entry.machine_ctx);
+            (sp != 0).then(|| (sp.max(entry.slot.stack_base), entry.slot.stack_top))
+        } else {
+            None
+        };
+        let h_ptr = entry.slot.handlers.as_mut_ptr();
+        // SAFETY: `entry.slot.handlers` is a heap-pinned `[u64; 3]`.
+        let slots = unsafe {
+            vec![
+                h_ptr,
+                h_ptr.add(1),
+                h_ptr.add(2),
+                &raw mut *entry.slot.init_thunk,
+            ]
+        };
+        let saved_roots = entry.slot.saved_local_roots.as_mut_ptr();
+        drop(guard);
+        Some((range, slots, saved_roots))
+    }
+
     /// Appends GC scan data across all unconsumed continuations into stack-first buffers, returning
-    /// immediately with `0` allocations when `self.continuations.is_empty()`.
+    /// immediately with `0` allocations when no continuations are suspended.
     ///
     /// # Arguments
     /// * `ranges` - Stack-first destination receiving `(low_sp, stack_top)` intervals.
     /// * `slots` - Stack-first destination receiving handler/thunk `*mut u64` slots.
     /// * `chains` - Stack-first destination receiving saved `*mut CamlRootsBlock` heads.
+    #[cfg(target_family = "wasm")]
     pub(super) fn collect_all_continuations_minor_scan_into<
         const R: usize,
         const S: usize,
@@ -808,10 +950,54 @@ impl DomainFiberEngine {
         slots: &mut super::StackFirstBuf<*mut u64, S>,
         chains: &mut super::StackFirstBuf<*mut CamlRootsBlock, C>,
     ) {
-        if self.continuations.is_empty() {
+        let ids: Vec<i64> = self.continuations.keys().copied().collect();
+        if ids.is_empty() {
             return;
         }
-        let ids: Vec<i64> = self.continuations.keys().copied().collect();
+        let scans: Vec<ContinuationGcScan> = ids
+            .iter()
+            .filter_map(|&cid| self.continuation_gc_scan_data(cid))
+            .collect();
+        for (r_opt, s_vec, l_chain) in scans {
+            if let Some(r) = r_opt {
+                ranges.push(r);
+            }
+            slots.extend_slice(&s_vec);
+            if !l_chain.is_null() {
+                chains.push(l_chain);
+            }
+        }
+    }
+
+    /// Appends GC scan data across all unconsumed continuations into stack-first buffers on native targets.
+    ///
+    /// # Arguments
+    /// * `ranges` - Stack-first destination receiving `(low_sp, stack_top)` intervals.
+    /// * `slots` - Stack-first destination receiving handler/thunk `*mut u64` slots.
+    /// * `chains` - Stack-first destination receiving saved `*mut CamlRootsBlock` heads.
+    #[cfg(not(target_family = "wasm"))]
+    pub(super) fn collect_all_continuations_minor_scan_into<
+        const R: usize,
+        const S: usize,
+        const C: usize,
+    >(
+        &self,
+        ranges: &mut super::StackFirstBuf<(usize, usize), R>,
+        slots: &mut super::StackFirstBuf<*mut u64, S>,
+        chains: &mut super::StackFirstBuf<*mut CamlRootsBlock, C>,
+    ) {
+        if super::active_thread_domain_count() > 1 {
+            return;
+        }
+        let ids: Vec<i64> = global_continuation_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .keys()
+            .copied()
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
         let scans: Vec<ContinuationGcScan> = ids
             .iter()
             .filter_map(|&cid| self.continuation_gc_scan_data(cid))
@@ -833,7 +1019,7 @@ impl DomainFiberEngine {
     /// Tuple of `(stack_ranges, handler_root_slots, saved_local_root_chains)`.
     #[cfg(not(target_family = "wasm"))]
     pub(super) fn all_continuations_minor_scan_data(
-        &mut self,
+        &self,
     ) -> (Vec<(usize, usize)>, Vec<*mut u64>, Vec<*mut CamlRootsBlock>) {
         let mut ranges = super::StackFirstBuf::<(usize, usize), 4>::new((0, 0));
         let mut slots = super::StackFirstBuf::<*mut u64, 16>::new(core::ptr::null_mut());
@@ -851,19 +1037,48 @@ impl DomainFiberEngine {
     /// # Arguments
     /// * `live_cont_ids` - Set of continuation IDs marked reachable during major GC.
     pub(super) fn sweep_unreachable_continuations(&mut self, live_cont_ids: &BTreeSet<i64>) {
-        let dead_conts: Vec<i64> = self
-            .continuations
-            .keys()
-            .copied()
-            .filter(|cid| !live_cont_ids.contains(cid))
-            .collect();
-        let dead_slots: Vec<HwFiberSlot> = dead_conts
-            .iter()
-            .filter_map(|cid| self.continuations.remove(cid))
-            .filter_map(|fid| self.fibers.remove(&fid))
-            .collect();
-        for slot in &dead_slots {
-            recycle_fiber_slot(&self.arch, &mut self.stack_pool, slot);
+        #[cfg(target_family = "wasm")]
+        {
+            let dead_conts: Vec<i64> = self
+                .continuations
+                .keys()
+                .copied()
+                .filter(|cid| !live_cont_ids.contains(cid))
+                .collect();
+            let dead_slots: Vec<HwFiberSlot> = dead_conts
+                .iter()
+                .filter_map(|cid| self.continuations.remove(cid))
+                .filter_map(|fid| self.fibers.remove(&fid))
+                .collect();
+            for slot in &dead_slots {
+                recycle_fiber_slot(&self.arch, &mut self.stack_pool, slot);
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let dead_entries: Vec<GlobalSuspendedContinuation> = {
+                let mut guard = global_continuation_table()
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let dead_cids: Vec<i64> = guard
+                    .keys()
+                    .copied()
+                    .filter(|cid| !live_cont_ids.contains(cid))
+                    .collect();
+                let mut removed = Vec::with_capacity(dead_cids.len());
+                for cid in dead_cids {
+                    let _ = guard.remove(&cid).map(|ent| removed.push(ent));
+                }
+                drop(guard);
+                removed
+            };
+            for entry in &dead_entries {
+                remove_paused_context_for_sp(extract_machine_context_sp(&entry.machine_ctx));
+                let _ = entry.slot.pooled_stack.map(|stk| {
+                    // SAFETY: `entry` was detached from `global_continuation_table` after Major GC proved it unreachable.
+                    unsafe { self.stack_pool.recycle(stk) }
+                });
+            }
         }
     }
 }
@@ -933,10 +1148,20 @@ pub(super) fn create_fiber_continuation(
     handlers: [u64; 3],
     init_thunk: u64,
 ) -> OlangResult<RuntimeValue> {
+    let sp_anchor: u64 = 0;
+    let promoted = super::concurrency_and_gc::ensure_promoted_to_major(
+        [
+            RuntimeValue::from_raw(handlers[0]),
+            RuntimeValue::from_raw(handlers[1]),
+            RuntimeValue::from_raw(handlers[2]),
+            RuntimeValue::from_raw(init_thunk),
+        ],
+        (&raw const sp_anchor).addr(),
+    );
+    let [h0, h1, h2, th] = promoted.map(RuntimeValue::raw);
     with_thread_domain(|tctx| -> OlangResult<i64> {
         let eng = &mut tctx.hw_fibers;
-        let fid = eng.next_fiber_id;
-        eng.next_fiber_id = eng.next_fiber_id.saturating_add(1);
+        let fid = next_global_fiber_id();
         let pooled = eng.stack_pool.acquire()?;
         let fid_usize = usize::try_from(fid).unwrap_or(0);
         let (base, len) = (pooled.usable_base_ptr(), pooled.usable_byte_len());
@@ -944,63 +1169,103 @@ pub(super) fn create_fiber_continuation(
         let arch_ctx = eng.arch.init_stack_context(base, len, tramp, fid_usize)?;
         let base_addr = pooled.usable_base_addr();
         let top_addr = pooled.stack_top_aligned16();
-        eng.fibers.insert(
-            fid,
-            HwFiberSlot {
-                arch_ctx,
-                pooled_stack: Some(pooled),
-                stack_base: base_addr,
-                stack_top: top_addr,
-                parent: None,
-                kind,
-                eff_mode,
-                handlers: Box::new(handlers),
-                init_thunk: Box::new(init_thunk),
-                started: false,
-                saved_exn_handler: AbiPtr64::null(),
-                saved_local_roots: AbiPtr64::null(),
-            },
-        );
-        let cid = eng.next_cont_id;
-        eng.next_cont_id = eng.next_cont_id.saturating_add(1);
-        eng.continuations.insert(cid, fid);
+        let slot = HwFiberSlot {
+            arch_ctx,
+            pooled_stack: Some(pooled),
+            stack_base: base_addr,
+            stack_top: top_addr,
+            parent: None,
+            kind,
+            eff_mode,
+            handlers: Box::new([h0, h1, h2]),
+            init_thunk: Box::new(th),
+            started: false,
+            saved_exn_handler: AbiPtr64::null(),
+            saved_local_roots: AbiPtr64::null(),
+        };
+        let cid = next_global_cont_id();
+        #[cfg(target_family = "wasm")]
+        {
+            eng.fibers.insert(fid, slot);
+            eng.continuations.insert(cid, fid);
+        }
+        #[cfg(not(target_family = "wasm"))]
+        {
+            let mc = eng.arch.export_and_remove_context(arch_ctx)?;
+            global_continuation_table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(
+                    cid,
+                    GlobalSuspendedContinuation {
+                        fid,
+                        machine_ctx: mc,
+                        slot,
+                    },
+                );
+        }
         Ok(cid)
     })
     .and_then(alloc_cont_block)
 }
 
-/// Consumes a one-shot `Cont_tag` block (or already-extracted tagged `raw_fiber`), raising
-/// `Effect.Continuation_already_resumed` if already consumed.
+/// Consumes a one-shot `Cont_tag` block (or already-extracted tagged `raw_fiber`), migrating the
+/// suspended fiber onto the calling domain if suspended on another domain and raising
+/// `Effect.Continuation_already_resumed` on double consumption.
 ///
 /// # Arguments
 /// * `cont_or_fib` - `Cont_tag` block or tagged raw fiber ID [`RuntimeValue`].
 ///
 /// # Returns
-/// Consumed hardware fiber identifier (`fid >= 1`).
+/// Consumed hardware fiber identifier (`fid >= 1`) installed on the calling domain.
 pub(super) fn consume_cont_or_raw_fiber(cont_or_fib: RuntimeValue) -> u64 {
     if cont_or_fib.is_immediate() {
         let raw_id = cont_or_fib.to_int63().map_or(-1, OcamlInt63::raw);
         if raw_id <= 0 {
             raise_continuation_already_resumed();
         }
-        return u64::try_from(raw_id).unwrap_or(1);
-    }
-    // SAFETY: `cont_or_fib` is a live `Cont_tag` heap block.
-    let cid = or_raise_invalid_arg(unsafe { cont_or_fib.read_field(0) })
-        .to_int63()
-        .map_or(CONSUMED_CONT_SENTINEL, OcamlInt63::raw);
-    if cid == CONSUMED_CONT_SENTINEL {
-        raise_continuation_already_resumed();
+        let fid = u64::try_from(raw_id).unwrap_or(1);
+        let exists = with_thread_domain(|tctx| tctx.hw_fibers.fibers.contains_key(&fid));
+        if !exists {
+            raise_continuation_already_resumed();
+        }
+        return fid;
     }
     let sentinel_word = RuntimeValue::from_i64_wrapping(CONSUMED_CONT_SENTINEL).raw();
     let ptr = or_raise_invalid_arg(cont_or_fib.as_block_ptr());
-    // SAFETY: Overwriting `Field(k, 0)` with immediate sentinel `-1`.
-    unsafe { ptr.write(sentinel_word) };
-    let fid_opt = with_thread_domain(|tctx| tctx.hw_fibers.continuations.remove(&cid));
-    let Some(fid) = fid_opt else {
+    // SAFETY: `ptr` is an 8-byte-aligned `u64` slot (`Field(k, 0)`) of live `Cont_tag` block `cont_or_fib`;
+    // atomic `swap` provides a lock-free one-shot cross-domain claim!
+    let prev_word = unsafe { AtomicU64::from_ptr(ptr).swap(sentinel_word, Ordering::AcqRel) };
+    let cid = RuntimeValue::from_raw(prev_word)
+        .to_int63()
+        .map_or(CONSUMED_CONT_SENTINEL, OcamlInt63::raw);
+    if cid <= 0 {
         raise_continuation_already_resumed();
-    };
-    fid
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let fid_opt = with_thread_domain(|tctx| tctx.hw_fibers.continuations.remove(&cid));
+        let Some(fid) = fid_opt else {
+            raise_continuation_already_resumed();
+        };
+        fid
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let entry_opt = global_continuation_table()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&cid);
+        let Some(mut entry) = entry_opt else {
+            raise_continuation_already_resumed();
+        };
+        with_thread_domain(|tctx| {
+            let eng = &mut tctx.hw_fibers;
+            entry.slot.arch_ctx = eng.arch.import_context(entry.machine_ctx);
+            eng.fibers.insert(entry.fid, entry.slot);
+        });
+        entry.fid
+    }
 }
 
 /// Raises `Effect.Continuation_already_resumed` across the active exception trap (`-> !`).
@@ -1075,15 +1340,18 @@ fn execute_hw_fiber_body(fid_usize: usize) -> (*const HostFiberArchPort, StackCo
         // SAFETY: Running on `fid`'s dedicated stack with isolated `exn_handler`.
         let first_v = unsafe { eval_resume_cmd(ds, cmd) };
         let final_v = if kind == HwFiberKind::Shallow {
+            let cur_ds = ensure_thread_domain_ptr();
             let refreshed_thunk = with_thread_domain(|tctx| {
                 tctx.hw_fibers
                     .fibers
                     .get(&fid)
                     .map_or(init_thunk, |s| *s.init_thunk)
             });
-            // SAFETY: Invoking shallow fiber body closure with initial input `first_v`.
-            (unsafe { olang_rt_apply1(ds, refreshed_thunk.cast_signed(), first_v.cast_signed()) })
-                .cast_unsigned()
+            // SAFETY: Invoking shallow fiber body closure on the currently executing domain `cur_ds`.
+            (unsafe {
+                olang_rt_apply1(cur_ds, refreshed_thunk.cast_signed(), first_v.cast_signed())
+            })
+            .cast_unsigned()
         } else {
             first_v
         };
@@ -1095,6 +1363,7 @@ fn execute_hw_fiber_body(fid_usize: usize) -> (*const HostFiberArchPort, StackCo
         ArchCatchOutcome::Raised(exn_raw) => FiberYieldEvent::Raised(exn_raw),
     };
 
+    let exit_ds = ensure_thread_domain_ptr();
     with_thread_domain(|tctx| {
         let eng = &mut tctx.hw_fibers;
         eng.yield_event = event;
@@ -1108,10 +1377,10 @@ fn execute_hw_fiber_body(fid_usize: usize) -> (*const HostFiberArchPort, StackCo
             .fibers
             .get(&parent_id)
             .map_or(StackContextId(1), |p_slot| {
-                // SAFETY: Restoring parent's `exn_handler` and `local_roots` before returning to parent.
+                // SAFETY: Restoring parent's `exn_handler` and `local_roots` on `exit_ds` (which may differ from initial `ds` after cross-domain migration).
                 unsafe {
-                    (*ds).exn_handler = p_slot.saved_exn_handler;
-                    (*ds).local_roots = p_slot.saved_local_roots;
+                    (*exit_ds).exn_handler = p_slot.saved_exn_handler;
+                    (*exit_ds).local_roots = p_slot.saved_local_roots;
                 }
                 p_slot.arch_ctx
             });
@@ -1141,6 +1410,51 @@ pub extern "C" fn olang_rt_wasm_drive_child_fiber(fid_usize: usize) {
     unsafe { (*arch_ptr).wasm_schedule_completed_parent(parent_ctx) };
 }
 
+/// Promotes `eff_raw`, `handlers`, and the yielding child fiber's private minor roots to `MajorHeap`
+/// before publishing a suspended continuation to `global_continuation_table()` in multi-domain mode.
+///
+/// # Arguments
+/// * `ds` - Executing domain's `*mut CamlDomainState`.
+/// * `eff_raw` - Performed effect packet word.
+/// * `handlers` - `[retc, exnc, effc]` handler closure words.
+///
+/// # Returns
+/// Post-promotion `(eff_raw, handlers)` pair.
+///
+/// # Safety
+/// `ds` must be valid on the calling thread.
+#[cfg(not(target_family = "wasm"))]
+unsafe fn promote_yielding_fiber_roots(
+    ds: *mut CamlDomainState,
+    eff_raw: u64,
+    handlers: [u64; 3],
+) -> (u64, [u64; 3]) {
+    let [h0, h1, h2] = handlers;
+    let mut rooted_words = [eff_raw, h0, h1, h2];
+    let mut frame = CamlRootsBlock {
+        next: unsafe { (*ds).local_roots },
+        ntables: 1,
+        nitems: 4,
+        tables: [
+            AbiPtr64::from_mut_ptr(rooted_words.as_mut_ptr()),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+        ],
+    };
+    // SAFETY: `ds` belongs to the calling thread; `frame` is popped immediately after promotion.
+    let res = unsafe {
+        (*ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
+        let r = super::promote_current_domain_minor();
+        (*ds).local_roots = frame.next;
+        r
+    };
+    or_raise_invalid_arg(res);
+    let [prom_eff, nh0, nh1, nh2] = rooted_words;
+    (prom_eff, [nh0, nh1, nh2])
+}
+
 /// Dispatches the child `FiberYieldEvent` (`retc` / `exnc` / `effc`) on the parent stack.
 ///
 /// # Arguments
@@ -1159,7 +1473,7 @@ unsafe fn dispatch_parent_yield_event(
     ds: *mut CamlDomainState,
     child_fid: u64,
     event: FiberYieldEvent,
-    handlers: [u64; 3],
+    mut handlers: [u64; 3],
     eff_mode: EffDispatchMode,
 ) -> i64 {
     match event {
@@ -1178,14 +1492,42 @@ unsafe fn dispatch_parent_yield_event(
             // SAFETY: Calling `exnc(exn)` on parent stack after releasing child stack.
             unsafe { olang_rt_apply1(ds, handlers[1].cast_signed(), exn_raw.cast_signed()) }
         }
-        FiberYieldEvent::Performed(eff_raw) => {
-            let cid = with_thread_domain(|tctx| {
-                let eng = &mut tctx.hw_fibers;
-                let cid = eng.next_cont_id;
-                eng.next_cont_id = eng.next_cont_id.saturating_add(1);
-                eng.continuations.insert(cid, child_fid);
-                cid
+        FiberYieldEvent::Performed(mut eff_raw) => {
+            let cid = next_global_cont_id();
+            #[cfg(target_family = "wasm")]
+            with_thread_domain(|tctx| {
+                tctx.hw_fibers.continuations.insert(cid, child_fid);
             });
+            #[cfg(not(target_family = "wasm"))]
+            {
+                if super::active_thread_domain_count() > 1 {
+                    // SAFETY: `ds` is valid on the calling parent stack.
+                    (eff_raw, handlers) =
+                        unsafe { promote_yielding_fiber_roots(ds, eff_raw, handlers) };
+                }
+                let mut detached = with_thread_domain(|tctx| {
+                    let eng = &mut tctx.hw_fibers;
+                    eng.fibers.remove(&child_fid).and_then(|slot| {
+                        eng.arch
+                            .export_and_remove_context(slot.arch_ctx)
+                            .ok()
+                            .map(|mc| (mc, slot))
+                    })
+                });
+                for (mc, slot) in core::iter::from_fn(|| detached.take()) {
+                    global_continuation_table()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            cid,
+                            GlobalSuspendedContinuation {
+                                fid: child_fid,
+                                machine_ctx: mc,
+                                slot,
+                            },
+                        );
+                }
+            }
             let k_blk = or_raise_invalid_arg(alloc_cont_block(cid));
             if RuntimeValue::from_raw(handlers[2]).is_immediate() {
                 return k_blk.raw().cast_signed();
@@ -1249,6 +1591,9 @@ unsafe fn drive_fiber_step(
             let eng = &mut tctx.hw_fibers;
             eng.update_root_stack_top(anchor_addr);
             let caller_id = eng.active_fiber;
+            if child_fid == caller_id {
+                return None;
+            }
             let caller_ctx = {
                 let caller_slot = eng.fibers.get_mut(&caller_id)?;
                 // SAFETY: Saving caller's `exn_handler` and `local_roots` before entering `child_fid`.
@@ -1385,9 +1730,10 @@ pub(super) unsafe fn perform_on_active_fiber(ds: *mut CamlDomainState, eff_raw: 
     // SAFETY: Switching from child `cur_ctx` back to `parent_ctx`; resumes here on `continue` / `discontinue`.
     or_raise_invalid_arg(unsafe { (*arch_ptr).switch_stacks(cur_ctx, parent_ctx) });
 
+    let resumed_ds = ensure_thread_domain_ptr();
     let cmd = with_thread_domain(|tctx| tctx.hw_fibers.resume_cmd);
-    // SAFETY: Evaluating resumption command (`ApplyFn` / `ReturnVal` / `RaiseExn`) on resumed child stack.
-    (unsafe { eval_resume_cmd(ds, cmd) }).cast_signed()
+    // SAFETY: Evaluating resumption command (`ApplyFn` / `ReturnVal` / `RaiseExn`) on `resumed_ds` (supports cross-domain migration).
+    (unsafe { eval_resume_cmd(resumed_ds, cmd) }).cast_signed()
 }
 
 /// Forwards an unhandled effect `eff_raw` from a handler stack to the enclosing handler, then
@@ -1499,14 +1845,14 @@ pub(super) fn dispatch_effect_stdlib_prim(prim: &str, params: &[i64]) -> Option<
             // SAFETY: Forwarding unhandled effect `params[0]` and chaining `params[1]`.
             Some(unsafe { reperform_and_chain(ds, arg_u64(0), RuntimeValue::from_raw(arg_u64(1))) })
         }
-        "caml_get_continuation_callstack" => Some(
-            RuntimeValue::atom(BlockTag::Structured(0))
-                .raw()
-                .cast_signed(),
-        ),
+        "caml_get_continuation_callstack" => {
+            Some(inspect_continuation_callstack(arg_u64(0), arg_u64(1)))
+        }
         "%raise_with_backtrace" => {
-            // SAFETY: Raising `params[0]` across active trap.
-            unsafe { raise_raw_bucket_noreturn(arg_u64(0)) }
+            super::backtrace::handle_raise_with_backtrace(
+                RuntimeValue::from_raw(arg_u64(0)),
+                RuntimeValue::from_raw(arg_u64(1)),
+            );
         }
         _ => None,
     }
@@ -1583,4 +1929,64 @@ pub(super) unsafe fn discontinue_from_compiler_op(
     let fid = consume_cont_or_raw_fiber(RuntimeValue::from_raw(cont_or_fib.cast_unsigned()));
     // SAFETY: Discontinuing `fid` with `exn_val`.
     unsafe { drive_fiber_step(ds, fid, ResumeCmd::RaiseExn(exn_val.cast_unsigned()), None) }
+}
+
+/// Captures up to `max_raw` frame-pointer return PCs from an unconsumed `Cont_tag` fiber stack
+/// without consuming the continuation (`caml_get_continuation_callstack`).
+///
+/// # Arguments
+/// * `cont_raw` - Raw `Cont_tag` block word.
+/// * `max_raw` - Tagged maximum frame count word.
+///
+/// # Returns
+/// Allocated OCaml `raw_backtrace` (`int array`) word.
+fn inspect_continuation_callstack(cont_raw: u64, max_raw: u64) -> i64 {
+    let max_n = RuntimeValue::from_raw(max_raw)
+        .to_int63()
+        .map_or(16, OcamlInt63::raw);
+    let max_frames = usize::try_from(max_n.max(0)).unwrap_or(0).min(4096);
+    let cont_rv = RuntimeValue::from_raw(cont_raw);
+    if max_frames == 0 || cont_rv.is_immediate() {
+        return RuntimeValue::atom(BlockTag::Structured(0))
+            .raw()
+            .cast_signed();
+    }
+    // SAFETY: `cont_rv` is a non-immediate `Cont_tag` block.
+    let cid = unsafe { cont_rv.read_field(0) }
+        .ok()
+        .and_then(|v| v.to_int63().ok())
+        .map_or(CONSUMED_CONT_SENTINEL, OcamlInt63::raw);
+    if cid <= 0 {
+        return RuntimeValue::atom(BlockTag::Structured(0))
+            .raw()
+            .cast_signed();
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = (cid, max_frames);
+        RuntimeValue::atom(BlockTag::Structured(0))
+            .raw()
+            .cast_signed()
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let bounds_opt = {
+            let guard = global_continuation_table()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.get(&cid).filter(|e| e.slot.started).map(|e| {
+                (
+                    extract_machine_context_fp(&e.machine_ctx),
+                    e.slot.stack_base,
+                    e.slot.stack_top,
+                )
+            })
+        };
+        let pcs = bounds_opt.map_or_else(Vec::new, |(fp, lo, hi)| {
+            super::backtrace::walk_fp_chain_within_ranges(fp, &[(lo, hi)], max_frames)
+        });
+        super::backtrace::alloc_raw_backtrace_array(&pcs)
+            .raw()
+            .cast_signed()
+    }
 }

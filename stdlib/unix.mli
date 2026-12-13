@@ -37,6 +37,9 @@ val getenv : string -> string
 (** [putenv name value] sets `name=value` in the current process environment. *)
 val putenv : string -> string -> unit
 
+(** [unsetenv name] removes environment variable [name] from the current process environment. *)
+val unsetenv : string -> unit
+
 (** Termination or stop status reported by [waitpid] and [close_process*]. *)
 type process_status =
   | WEXITED of int
@@ -278,6 +281,9 @@ val symlink : ?to_dir:bool -> string -> string -> unit
 
 (** [readlink path] reads the target string of symbolic link [path]. *)
 val readlink : string -> string
+
+(** [realpath path] resolves all symbolic links and relative components of [path] to its canonical absolute path. *)
+val realpath : string -> string
 
 (** [has_symlink ()] reports whether the host OS supports symbolic links. *)
 val has_symlink : unit -> bool
@@ -609,3 +615,24 @@ val setsockopt : file_descr -> socket_bool_option -> bool -> unit
 
 (** [gethostname ()] returns the local machine's network host name. *)
 val gethostname : unit -> string
+
+(** Address resolution entry returned by {!getaddrinfo}. *)
+type addr_info = {
+  ai_family : socket_domain;
+  ai_socktype : socket_type;
+  ai_protocol : int;
+  ai_addr : sockaddr;
+  ai_canonname : string;
+}
+
+(** Resolution hint options passed to {!getaddrinfo}. *)
+type getaddrinfo_option =
+  | AI_FAMILY of socket_domain
+  | AI_SOCKTYPE of socket_type
+  | AI_PROTOCOL of int
+  | AI_NUMERICHOST
+  | AI_CANONNAME
+  | AI_PASSIVE
+
+(** [getaddrinfo host service opts] resolves [host] and [service] into matching socket endpoints. *)
+val getaddrinfo : string -> string -> getaddrinfo_option list -> addr_info list

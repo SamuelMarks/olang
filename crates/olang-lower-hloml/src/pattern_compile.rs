@@ -10,7 +10,7 @@ use olang_syntax::ast::{
     AstArena, ClosedFlag, Constant, ConstructorHead, MatchArm, MatchRhs, Pattern, RecordPatField,
 };
 use olang_types::{
-    compiler::{ExprId, LabelIdent, PatId},
+    compiler::{BoundsCheckMode, ExprId, LabelIdent, PatId},
     ocaml_abi::OcamlInt63,
     span::SourceSpan,
 };
@@ -1765,6 +1765,14 @@ fn compile_record_pattern(
             .is_some_and(|m| m.unboxed == UnboxedFlag::Unboxed)
         {
             scrut.val
+        } else if meta.as_ref().is_some_and(|m| m.is_flat_float) {
+            let slot = meta.as_ref().map_or(0, |m| m.slot_index);
+            let idx = fb.hloml().const_int(slot);
+            let fa = fb
+                .hloml()
+                .coerce_to(scrut.val, MlirType::Hloml(HlomlType::FloatArray));
+            fb.hloml()
+                .float_array_get(fa, idx, BoundsCheckMode::ProvablyInBounds)
         } else {
             let slot = meta.as_ref().map_or(0, |m| m.slot_index);
             let idx = fb.hloml().const_int(slot);

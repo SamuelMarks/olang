@@ -668,64 +668,56 @@ let really_input_string (ic : in_channel) (len : int) : string =
 let close_in_noerr (ic : in_channel) : unit = try close_in ic with _ -> ()
 
 (** Writes a single character to {!stdout}. *)
-let print_char (c : char) : unit = output_char (caml_ml_open_descriptor_out 1) c
+let print_char (c : char) : unit = output_char stdout c
 
 (** Writes a string to {!stdout}. *)
-let print_string (s : string) : unit =
-  unsafe_output_string (caml_ml_open_descriptor_out 1) s 0 (str_len s)
+let print_string (s : string) : unit = output_string stdout s
 
 (** Writes a mutable byte sequence to {!stdout}. *)
-let print_bytes (b : bytes) : unit =
-  unsafe_output_bytes (caml_ml_open_descriptor_out 1) b 0 (bytes_len b)
+let print_bytes (b : bytes) : unit = output_bytes stdout b
 
 (** Writes a decimal integer to {!stdout}. *)
-let print_int (n : int) : unit =
-  let s = caml_format_int "%d" n in
-  unsafe_output_string (caml_ml_open_descriptor_out 1) s 0 (str_len s)
+let print_int (n : int) : unit = output_string stdout (string_of_int n)
 
 (** Writes a formatted float to {!stdout}. *)
-let print_float (x : float) : unit = output_string (caml_ml_open_descriptor_out 1) (string_of_float x)
+let print_float (x : float) : unit = output_string stdout (string_of_float x)
 
 (** Writes a string and newline to {!stdout} and flushes {!stdout}. *)
 let print_endline (s : string) : unit =
-  let oc = caml_ml_open_descriptor_out 1 in
-  unsafe_output_string oc s 0 (str_len s);
-  output_byte oc 10;
-  flush oc
+  output_string stdout s;
+  output_byte stdout 10;
+  flush stdout
 
 (** Writes a newline to {!stdout} and flushes {!stdout}. *)
-let print_newline (_ : unit) : unit =
-  let oc = caml_ml_open_descriptor_out 1 in
-  output_byte oc 10;
-  flush oc
+let print_newline () : unit =
+  output_byte stdout 10;
+  flush stdout
 
 (** Writes a single character to {!stderr}. *)
-let prerr_char (c : char) : unit = output_char (caml_ml_open_descriptor_out 2) c
+let prerr_char (c : char) : unit = output_char stderr c
 
 (** Writes a string to {!stderr}. *)
-let prerr_string (s : string) : unit = output_string (caml_ml_open_descriptor_out 2) s
+let prerr_string (s : string) : unit = output_string stderr s
 
 (** Writes a mutable byte sequence to {!stderr}. *)
-let prerr_bytes (b : bytes) : unit = output_bytes (caml_ml_open_descriptor_out 2) b
+let prerr_bytes (b : bytes) : unit = output_bytes stderr b
 
 (** Writes a decimal integer to {!stderr}. *)
-let prerr_int (n : int) : unit = output_string (caml_ml_open_descriptor_out 2) (string_of_int n)
+let prerr_int (n : int) : unit = output_string stderr (string_of_int n)
 
 (** Writes a formatted float to {!stderr}. *)
-let prerr_float (x : float) : unit = output_string (caml_ml_open_descriptor_out 2) (string_of_float x)
+let prerr_float (x : float) : unit = output_string stderr (string_of_float x)
 
 (** Writes a string and newline to {!stderr} and flushes {!stderr}. *)
 let prerr_endline (s : string) : unit =
-  let ec = caml_ml_open_descriptor_out 2 in
-  output_string ec s;
-  output_char ec (unsafe_char_of_int 10);
-  flush ec
+  output_string stderr s;
+  output_char stderr (unsafe_char_of_int 10);
+  flush stderr
 
 (** Writes a newline to {!stderr} and flushes {!stderr}. *)
 let prerr_newline () : unit =
-  let ec = caml_ml_open_descriptor_out 2 in
-  output_char ec (unsafe_char_of_int 10);
-  flush ec
+  output_char stderr (unsafe_char_of_int 10);
+  flush stderr
 
 (** Flushes {!stdout} and reads one line from {!stdin}. *)
 let read_line () : string =
@@ -763,6 +755,17 @@ module LargeFile = struct
 
   (** Returns the 64-bit byte length of [ic]. *)
   external in_channel_length : in_channel -> int64 = "caml_ml_channel_size_64"
+end
+
+(** Minimal core delayed-sequence types shared with top-level [Seq]. *)
+module Seq_base = struct
+  (** One-step evaluated sequence view (`Nil` or `Cons (head, tail)`). *)
+  type +'a node =
+    | Nil
+    | Cons of 'a * (unit -> 'a node)
+
+  (** Covariant delayed sequence thunk yielding a {!node}. *)
+  type +'a t = unit -> 'a node
 end
 
 (** Multicore-safe stack of registered [at_exit] callbacks. *)

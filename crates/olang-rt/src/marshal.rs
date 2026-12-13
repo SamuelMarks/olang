@@ -5,7 +5,7 @@
 //! back-reference bounds verification prior to any heap or table allocation.
 
 use std::collections::BTreeMap;
-use std::ffi::CStr;
+use std::ffi::{CStr, c_void};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
@@ -14,7 +14,24 @@ use crate::compare::{CustomFixedLength, CustomOperations};
 use crate::domain::AbiPtr64;
 use crate::gc_major::MajorHeap;
 use crate::ports::OsMemoryPort;
-use crate::value::{CONT_TAG_BYTE, RuntimeValue, compute_string_layout};
+use crate::value::{CONT_TAG_BYTE, DecodedHeader, RuntimeValue, compute_string_layout};
+
+/// Clean-room `<caml/intext.h>` custom serialization/deserialization cursor, `Oo.id` minting, and code table.
+pub mod intext;
+pub use intext::{
+    caml_deserialize_block_1, caml_deserialize_block_2, caml_deserialize_block_4,
+    caml_deserialize_block_8, caml_deserialize_block_float_8, caml_deserialize_error,
+    caml_deserialize_float_4, caml_deserialize_float_8, caml_deserialize_sint_1,
+    caml_deserialize_sint_2, caml_deserialize_sint_4, caml_deserialize_sint_8,
+    caml_deserialize_uint_1, caml_deserialize_uint_2, caml_deserialize_uint_4,
+    caml_deserialize_uint_8, caml_fresh_oo_id, caml_serialize_block_1, caml_serialize_block_2,
+    caml_serialize_block_4, caml_serialize_block_8, caml_serialize_block_float_8,
+    caml_serialize_float_4, caml_serialize_float_8, caml_serialize_int_1, caml_serialize_int_2,
+    caml_serialize_int_4, caml_serialize_int_8, caml_set_oo_id, clear_code_ranges, fresh_oo_id,
+    is_registered_code_pointer, lookup_custom_operations_by_id, register_code_pointer,
+    register_code_range, register_custom_operations_table, unregister_code_pointer,
+    unregister_custom_operations_by_id,
+};
 
 /// Fixed 20-byte header size matching `Marshal.header_size` (`4`B magic + `16`B sizes).
 pub const MARSHAL_HEADER_BYTES: usize = 20;
@@ -67,6 +84,12 @@ const OP_CUSTOM_INT64: u8 = 0x0A;
 const OP_CUSTOM_NATIVEINT: u8 = 0x0B;
 /// Wire opcode for a relative shared-object back-reference (`4`B `rel_ofs` in `1..=objects.len()`).
 const OP_BACKREF: u8 = 0x0C;
+/// Wire opcode for a registered `CustomOperations` block (`2`B `id_len` + `id` + `8`B `b32` + `8`B `b64` + `4`B `len` + bytes).
+const OP_CUSTOM_GENERIC: u8 = 0x0D;
+/// Wire opcode for an interior `Infix_tag` (`249`) pointer (`4`B word offset + enclosing `Closure_tag` item).
+const OP_INFIX: u8 = 0x0E;
+/// Wire opcode for a multi-entry `Closure_tag` (`247`) block with embedded `Infix_tag` headers (`4`B `prefix_words` + raw prefix + `4`B `env_len` + env).
+const OP_CLOSURE_MULTI: u8 = 0x0F;
 
 /// Fixed serialized byte-length descriptor for `_i` (`int32`: 4 bytes on 32/64-bit).
 static INT32_FIXED_LEN: CustomFixedLength = CustomFixedLength {
@@ -627,14 +650,12 @@ unsafe fn encode_custom_block(enc: &mut EncoderState, blk: RuntimeValue) -> Olan
             let v = unsafe { ptr.add(1).cast::<i32>().read_unaligned() };
             enc.payload.push(OP_CUSTOM_INT32);
             enc.payload.extend_from_slice(&v.to_be_bytes());
-            Ok(())
         }
         b"_j" => {
             // SAFETY: `_j` stores an 8-byte `i64` at `Field(blk, 1)`.
             let v = unsafe { ptr.add(1).cast::<i64>().read_unaligned() };
             enc.payload.push(OP_CUSTOM_INT64);
             enc.payload.extend_from_slice(&v.to_be_bytes());
-            Ok(())
         }
         b"_n" => {
             // SAFETY: `_n` stores a signed 64-bit native integer at `Field(blk, 1)`.
@@ -649,16 +670,56 @@ unsafe fn encode_custom_block(enc: &mut EncoderState, blk: RuntimeValue) -> Olan
             }
             enc.payload.push(OP_CUSTOM_NATIVEINT);
             enc.payload.extend_from_slice(&v.to_be_bytes());
-            Ok(())
         }
-        other => Err(OlangError::RuntimeFault {
-            subsystem: "marshal",
-            reason: format!(
-                "Marshal: unsupported custom block '{}'",
-                String::from_utf8_lossy(other)
-            ),
-        }),
+        other => {
+            // SAFETY: `ops` was checked non-null.
+            let Some(ser_fn) = (unsafe { (*ops).serialize }) else {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "marshal",
+                    reason: format!(
+                        "Marshal: unsupported custom block '{}'",
+                        String::from_utf8_lossy(other)
+                    ),
+                });
+            };
+            let Ok(id_len_u16) = u16::try_from(other.len()) else {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "marshal",
+                    reason: String::from("Marshal: custom identifier exceeds 65535 bytes"),
+                });
+            };
+            // SAFETY: `ops` is a live `CustomOperations` table with valid NUL-terminated `identifier`.
+            unsafe { register_custom_operations_table(ops) };
+            // SAFETY: `blk` is a live `Custom_tag` block matching `ops`.
+            let (custom_bytes, bsize_32, bsize_64) =
+                unsafe { intext::run_custom_serialize_hook(ser_fn, blk.raw().cast_signed()) };
+            if enc.options.compat == MarshalCompatMode::Compat32 && bsize_32 > u64::from(u32::MAX) {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "marshal",
+                    reason: format!(
+                        "Marshal.Compat_32: custom bsize_32 {bsize_32} overflows 32 bits"
+                    ),
+                });
+            }
+            let max_bytes_u64 = u64::try_from(MAX_MARSHAL_DATA_BYTES).unwrap_or(0);
+            let wire_u64 = u64::try_from(custom_bytes.len()).unwrap_or(u64::MAX);
+            if bsize_64.max(wire_u64) > max_bytes_u64 {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "marshal",
+                    reason: String::from("Marshal: custom block exceeds MAX_MARSHAL_DATA_BYTES"),
+                });
+            }
+            let wire_len_u32 = u32::try_from(custom_bytes.len()).unwrap_or(0);
+            enc.payload.push(OP_CUSTOM_GENERIC);
+            enc.payload.extend_from_slice(&id_len_u16.to_be_bytes());
+            enc.payload.extend_from_slice(other);
+            enc.payload.extend_from_slice(&bsize_32.to_be_bytes());
+            enc.payload.extend_from_slice(&bsize_64.to_be_bytes());
+            enc.payload.extend_from_slice(&wire_len_u32.to_be_bytes());
+            enc.payload.extend_from_slice(&custom_bytes);
+        }
     }
+    Ok(())
 }
 
 /// Encodes a `Closure_tag` (`247`) block when `MarshalClosureMode::AllowClosures` is active.
@@ -693,17 +754,59 @@ unsafe fn encode_closure_block(
         });
     }
     let wosize_u32 = u32::try_from(wosize_words).unwrap_or(2);
+    let wosize_usize = usize::try_from(wosize_words).unwrap_or(2);
     let ptr = blk.as_block_ptr()?;
     // SAFETY: `wosize_words >= 2` verified above.
     let code_word = unsafe { ptr.read() };
     // SAFETY: `wosize_words >= 2` verified above.
     let arity_word = unsafe { ptr.add(1).read() };
-    let env_len = wosize_u32.saturating_sub(2);
-    enc.payload.push(OP_CLOSURE);
-    enc.payload.extend_from_slice(&code_word.to_be_bytes());
-    enc.payload.extend_from_slice(&arity_word.to_be_bytes());
-    enc.payload.extend_from_slice(&env_len.to_be_bytes());
-    push_fields_reverse(blk, wosize_words, 2, work)
+    if code_word == 0 || arity_word == 0 {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("Marshal: Closure_tag block has zero code or arity word"),
+        });
+    }
+    register_code_pointer(code_word);
+    let raw_info = arity_word >> 1;
+    let packed_env_start = usize::try_from(raw_info >> 32).unwrap_or(0);
+    let env_start = if packed_env_start >= 2 && packed_env_start <= wosize_usize {
+        packed_env_start
+    } else {
+        2
+    };
+    if env_start == 2 {
+        let env_len = wosize_u32.saturating_sub(2);
+        enc.payload.push(OP_CLOSURE);
+        enc.payload.extend_from_slice(&code_word.to_be_bytes());
+        enc.payload.extend_from_slice(&arity_word.to_be_bytes());
+        enc.payload.extend_from_slice(&env_len.to_be_bytes());
+        push_fields_reverse(blk, wosize_words, 2, work)
+    } else {
+        let prefix_u32 = u32::try_from(env_start).unwrap_or(2);
+        let env_len_u32 = u32::try_from(wosize_usize.saturating_sub(env_start)).unwrap_or(0);
+        enc.payload.push(OP_CLOSURE_MULTI);
+        enc.payload.extend_from_slice(&prefix_u32.to_be_bytes());
+        let mut prev_was_infix_hdr = false;
+        for idx in 0..env_start {
+            // SAFETY: `idx < env_start <= wosize_usize`.
+            let prefix_entry = unsafe { ptr.add(idx).read() };
+            if prev_was_infix_hdr {
+                if prefix_entry == 0 {
+                    return Err(OlangError::RuntimeFault {
+                        subsystem: "marshal",
+                        reason: String::from("Marshal: embedded Infix_tag has null code pointer"),
+                    });
+                }
+                register_code_pointer(prefix_entry);
+                prev_was_infix_hdr = false;
+            } else if idx >= 2 && DecodedHeader::from_raw(prefix_entry).tag == BlockTag::Infix {
+                prev_was_infix_hdr = true;
+            }
+            enc.payload.extend_from_slice(&prefix_entry.to_be_bytes());
+        }
+        enc.payload.extend_from_slice(&env_len_u32.to_be_bytes());
+        push_fields_reverse(blk, wosize_words, env_start, work)
+    }
 }
 
 /// Encodes one non-immediate heap block into `enc`, pushing any child values onto `work` in reverse order.
@@ -751,6 +854,7 @@ unsafe fn encode_heap_block(
         });
     }
     if hdr.tag != BlockTag::Forward
+        && hdr.tag != BlockTag::Infix
         && let Some(rel_ofs) = enc.check_or_record_object(blk.raw(), hdr.wosize_words)
     {
         enc.payload.push(OP_BACKREF);
@@ -802,10 +906,14 @@ unsafe fn encode_heap_block(
             // SAFETY: `blk` has `Closure_tag`.
             unsafe { encode_closure_block(enc, blk, hdr.wosize_words, work)? };
         }
-        BlockTag::Infix | BlockTag::Structured(CONT_TAG_BYTE) => {
+        BlockTag::Infix => {
+            // SAFETY: `blk` is a live `Infix_tag` block.
+            unsafe { encode_infix_block(enc, blk, hdr.wosize_words, work)? };
+        }
+        BlockTag::Structured(CONT_TAG_BYTE) => {
             return Err(OlangError::RuntimeFault {
                 subsystem: "marshal",
-                reason: String::from("Marshal: unsupported infix or continuation value"),
+                reason: String::from("Marshal: unsupported continuation value"),
             });
         }
         BlockTag::AbstractNoScan | BlockTag::Lazy => {
@@ -821,6 +929,40 @@ unsafe fn encode_heap_block(
             push_fields_reverse(blk, hdr.wosize_words, 0, work)?;
         }
     }
+    Ok(())
+}
+
+/// Encodes an interior `Infix_tag` (`249`) closure pointer by emitting `OP_INFIX` + word offset + enclosing `Closure_tag`.
+///
+/// # Arguments
+/// * `enc` - Active [`EncoderState`].
+/// * `blk` - Live `Infix_tag` [`RuntimeValue`].
+/// * `offset_words` - Header `wosize` word offset from the enclosing `Closure_tag` block.
+/// * `work` - Preorder DFS stack receiving the enclosing `Closure_tag` block.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if closures are forbidden or `blk` is not embedded inside a `Closure_tag`.
+///
+/// # Safety
+/// Caller must ensure `blk` is a live `Infix_tag` block.
+unsafe fn encode_infix_block(
+    enc: &mut EncoderState,
+    blk: RuntimeValue,
+    offset_words: u64,
+    work: &mut Vec<RuntimeValue>,
+) -> OlangResult<()> {
+    if enc.options.closures == MarshalClosureMode::ForbidClosures {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("Marshal: functional value (Closures flag not set)"),
+        });
+    }
+    // SAFETY: `blk` is a live `Infix_tag` block; `resolve_enclosing_closure` validates parent `Closure_tag`.
+    let enclosing = unsafe { blk.resolve_enclosing_closure()? };
+    let ofs_u32 = u32::try_from(offset_words).unwrap_or(0);
+    enc.payload.push(OP_INFIX);
+    enc.payload.extend_from_slice(&ofs_u32.to_be_bytes());
+    work.push(enclosing);
     Ok(())
 }
 
@@ -961,6 +1103,8 @@ struct PendingSlot {
     parent: RuntimeValue,
     /// Raw word index inside `parent` (`0..wosize`).
     word_index: usize,
+    /// When `true` (`Field(obj, 1)` of `Object_tag = 248`), replaces the serialized `oid` with [`fresh_oo_id`].
+    refresh_oo_id: bool,
 }
 
 /// Mutable bounds-checked reader and object back-reference table for `OSEC-2026-23` deserialization.
@@ -1090,7 +1234,97 @@ fn decode_one_item<M: OsMemoryPort>(
     heap: &mut MajorHeap<M>,
     pending: &mut Vec<PendingSlot>,
 ) -> OlangResult<RuntimeValue> {
-    let op = dec.read_u8()?;
+    let mut total_infix_offset = 0_usize;
+    let mut op = dec.read_u8()?;
+    while op == OP_INFIX {
+        let ofs = usize::try_from(dec.next_u32()?).unwrap_or(0);
+        if !(3..=MAX_MARSHAL_BLOCK_WOSIZE).contains(&ofs) {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "marshal",
+                reason: format!("invalid Marshal Infix_tag word offset {ofs} (OSEC-2026-23)"),
+            });
+        }
+        total_infix_offset = total_infix_offset.saturating_add(ofs);
+        if total_infix_offset > MAX_MARSHAL_BLOCK_WOSIZE {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "marshal",
+                reason: String::from("Marshal Infix_tag cumulative offset overflow (OSEC-2026-23)"),
+            });
+        }
+        op = dec.read_u8()?;
+    }
+    let base_val = decode_non_infix_item(op, dec, heap, pending)?;
+    if total_infix_offset == 0 {
+        return Ok(base_val);
+    }
+    resolve_decoded_infix_pointer(base_val, total_infix_offset)
+}
+
+/// Validates and offsets a decoded enclosing `Closure_tag` block by `infix_offset` words into an interior `Infix_tag` [`RuntimeValue`].
+///
+/// # Arguments
+/// * `base_val` - Enclosing `Closure_tag` block [`RuntimeValue`].
+/// * `infix_offset` - Non-zero word offset (`>= 3`) from `base_val` field 0.
+///
+/// # Returns
+/// Interior `Infix_tag` [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `base_val` is not a `Closure_tag` block or lacks a matching embedded `Infix_tag` header.
+fn resolve_decoded_infix_pointer(
+    base_val: RuntimeValue,
+    infix_offset: usize,
+) -> OlangResult<RuntimeValue> {
+    if base_val.is_immediate() {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("Marshal OP_INFIX target is immediate, expected Closure_tag"),
+        });
+    }
+    // SAFETY: `base_val` was just allocated or looked up in `dec.objects` inside `MajorHeap`.
+    let base_hdr = unsafe { base_val.read_header()? };
+    let base_wosize = usize::try_from(base_hdr.wosize_words).unwrap_or(0);
+    if base_hdr.tag != BlockTag::Closure || infix_offset.saturating_add(1) >= base_wosize {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("Marshal OP_INFIX target out of bounds of Closure_tag block"),
+        });
+    }
+    let base_ptr = base_val.as_block_ptr()?;
+    // SAFETY: `infix_offset - 1 < base_wosize` verified above.
+    let raw_infix_hdr = unsafe { base_ptr.add(infix_offset.saturating_sub(1)).read() };
+    let infix_hdr = DecodedHeader::from_raw(raw_infix_hdr);
+    if infix_hdr.tag != BlockTag::Infix
+        || usize::try_from(infix_hdr.wosize_words).unwrap_or(0) != infix_offset
+    {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("Marshal OP_INFIX embedded header mismatch (OSEC-2026-23)"),
+        });
+    }
+    // SAFETY: `infix_offset < base_wosize` points to field 0 of the embedded `Infix_tag` closure.
+    RuntimeValue::from_block_ptr(unsafe { base_ptr.add(infix_offset) })
+}
+
+/// Decodes a non-`OP_INFIX` wire opcode from `dec` into `heap`.
+///
+/// # Arguments
+/// * `op` - Non-infix wire opcode byte.
+/// * `dec` - Active [`DecoderState`].
+/// * `heap` - Target [`MajorHeap`].
+/// * `pending` - DFS slot stack.
+///
+/// # Returns
+/// Decoded [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on any malformed wire frame (`OSEC-2026-23`).
+fn decode_non_infix_item<M: OsMemoryPort>(
+    op: u8,
+    dec: &mut DecoderState<'_>,
+    heap: &mut MajorHeap<M>,
+    pending: &mut Vec<PendingSlot>,
+) -> OlangResult<RuntimeValue> {
     match op {
         OP_IMM63 => {
             let raw_i64 = dec.next_u64()?.cast_signed();
@@ -1148,6 +1382,7 @@ fn decode_one_item<M: OsMemoryPort>(
             dec.push_object(b);
             Ok(b)
         }
+        OP_CUSTOM_GENERIC => decode_custom_generic(dec, heap),
         OP_BACKREF => {
             let rel = usize::try_from(dec.next_u32()?).unwrap_or(0);
             (rel >= 1)
@@ -1162,12 +1397,89 @@ fn decode_one_item<M: OsMemoryPort>(
                     ),
                 })
         }
-        OP_BLOCK | OP_OBJECT | OP_CLOSURE => decode_compound_block(op, dec, heap, pending),
+        OP_BLOCK | OP_OBJECT | OP_CLOSURE | OP_CLOSURE_MULTI => {
+            decode_compound_block(op, dec, heap, pending)
+        }
         other => Err(OlangError::RuntimeFault {
             subsystem: "marshal",
             reason: format!("unknown Marshal wire opcode 0x{other:02x} (OSEC-2026-23)"),
         }),
     }
+}
+
+/// Decodes a user-registered `Custom_tag` block (`OP_CUSTOM_GENERIC`) via `CustomOperations::deserialize`.
+///
+/// # Arguments
+/// * `dec` - Active [`DecoderState`].
+/// * `heap` - Target [`MajorHeap`].
+///
+/// # Returns
+/// Newly allocated and deserialized `Custom_tag` [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on unknown custom identifier, missing `deserialize`, size mismatch,
+/// or `OSEC-2026-23` truncation.
+fn decode_custom_generic<M: OsMemoryPort>(
+    dec: &mut DecoderState<'_>,
+    heap: &mut MajorHeap<M>,
+) -> OlangResult<RuntimeValue> {
+    let id_hi = dec.read_u8()?;
+    let id_lo = dec.read_u8()?;
+    let id_len = usize::from(u16::from_be_bytes([id_hi, id_lo]));
+    let id_bytes = dec.next_bytes(id_len)?;
+    let _bsize_32 = dec.next_u64()?;
+    let bsize_64 = dec.next_u64()?;
+    let wire_len = usize::try_from(dec.next_u32()?).unwrap_or(0);
+    let max_u64 = u64::try_from(MAX_MARSHAL_DATA_BYTES).unwrap_or(0);
+    if bsize_64 > max_u64 {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: format!("custom block bsize_64={bsize_64} exceeds MAX_MARSHAL_DATA_BYTES"),
+        });
+    }
+    let Some(ops_ptr) = lookup_custom_operations_by_id(id_bytes) else {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: format!(
+                "Marshal: unknown custom identifier '{}'",
+                String::from_utf8_lossy(id_bytes)
+            ),
+        });
+    };
+    // SAFETY: `ops_ptr` was registered from a static `CustomOperations` table.
+    let Some(deser_fn) = (unsafe { (*ops_ptr).deserialize }) else {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: format!(
+                "Marshal: custom identifier '{}' lacks deserialize hook",
+                String::from_utf8_lossy(id_bytes)
+            ),
+        });
+    };
+    dec.ensure_object_budget()?;
+    let custom_wire = dec.next_bytes(wire_len)?;
+    let payload_bytes = usize::try_from(bsize_64).unwrap_or(0);
+    let payload_words = payload_bytes.saturating_add(7) / 8;
+    let total_words = payload_words.saturating_add(1);
+    let wosize = Wosize::new(u64::try_from(total_words).unwrap_or(1))?;
+    let blk = heap.alloc_shr(wosize, BlockTag::Custom, 0, None)?;
+    let ptr = blk.as_block_ptr()?;
+    let ops_raw = u64::try_from(ops_ptr.expose_provenance()).unwrap_or(0);
+    // SAFETY: `blk` was allocated with `1 + payload_words` zeroed 64-bit words.
+    let reported_bsize = unsafe {
+        ptr.write(ops_raw);
+        intext::run_custom_deserialize_hook(deser_fn, custom_wire, ptr.add(1).cast::<c_void>())?
+    };
+    if reported_bsize > bsize_64 {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: format!(
+                "custom deserialize wrote {reported_bsize} bytes into bsize_64={bsize_64} (OSEC-2026-23)"
+            ),
+        });
+    }
+    dec.push_object(blk);
+    Ok(blk)
 }
 
 /// Decodes a `Double_array_tag` (`254`) block after verifying `count * 8 <= remaining_bytes` (`OSEC-2026-23`).
@@ -1247,7 +1559,7 @@ fn decode_compound_block<M: OsMemoryPort>(
                 None,
             )?;
             dec.push_object(blk);
-            enqueue_pending_slots(blk, 0, count, pending);
+            enqueue_pending_slots(blk, 0, count, false, pending);
             Ok(blk)
         }
         OP_OBJECT => {
@@ -1262,17 +1574,22 @@ fn decode_compound_block<M: OsMemoryPort>(
             let wosize = Wosize::new(u64::try_from(count).unwrap_or(0))?;
             let blk = heap.alloc_shr(wosize, BlockTag::Object, RuntimeValue::UNIT.raw(), None)?;
             dec.push_object(blk);
-            enqueue_pending_slots(blk, 0, count, pending);
+            enqueue_pending_slots(blk, 0, count, true, pending);
             Ok(blk)
         }
-        _ => {
+        OP_CLOSURE => {
             let code_word = dec.next_u64()?;
             let arity_word = dec.next_u64()?;
             let env_len = usize::try_from(dec.next_u32()?).unwrap_or(0);
-            if code_word == 0 || arity_word == 0 || env_len > MAX_MARSHAL_BLOCK_WOSIZE {
+            if !is_registered_code_pointer(code_word)
+                || arity_word == 0
+                || env_len > MAX_MARSHAL_BLOCK_WOSIZE
+            {
                 return Err(OlangError::RuntimeFault {
                     subsystem: "marshal",
-                    reason: String::from("invalid Marshal Closure_tag header (OSEC-2026-23)"),
+                    reason: String::from(
+                        "invalid or unregistered Marshal Closure_tag header (OSEC-2026-23)",
+                    ),
                 });
             }
             dec.ensure_object_budget()?;
@@ -1286,23 +1603,91 @@ fn decode_compound_block<M: OsMemoryPort>(
                 ptr.add(1).write(arity_word);
             }
             dec.push_object(blk);
-            enqueue_pending_slots(blk, 2, total_words, pending);
+            enqueue_pending_slots(blk, 2, total_words, false, pending);
             Ok(blk)
         }
+        _ => decode_multi_closure_block(dec, heap, pending),
     }
+}
+
+/// Decodes a multi-entry `Closure_tag` block containing embedded `Infix_tag` headers (`OP_CLOSURE_MULTI`),
+/// validating every code pointer against the registered code table prior to allocation (`OSEC-2026-23`).
+///
+/// # Arguments
+/// * `dec` - Active [`DecoderState`].
+/// * `heap` - Target [`MajorHeap`].
+/// * `pending` - DFS slot stack receiving captured environment slots.
+///
+/// # Returns
+/// Newly allocated multi-entry `Closure_tag` [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on invalid prefix/environment sizes or unregistered code pointers.
+fn decode_multi_closure_block<M: OsMemoryPort>(
+    dec: &mut DecoderState<'_>,
+    heap: &mut MajorHeap<M>,
+    pending: &mut Vec<PendingSlot>,
+) -> OlangResult<RuntimeValue> {
+    let prefix_words = usize::try_from(dec.next_u32()?).unwrap_or(0);
+    if !(3..=MAX_MARSHAL_BLOCK_WOSIZE).contains(&prefix_words) {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: format!("invalid multi-closure prefix_words={prefix_words} (OSEC-2026-23)"),
+        });
+    }
+    let prefix_bytes = dec.next_bytes(prefix_words.saturating_mul(8))?;
+    let env_len = usize::try_from(dec.next_u32()?).unwrap_or(0);
+    if env_len > MAX_MARSHAL_BLOCK_WOSIZE {
+        return Err(OlangError::RuntimeFault {
+            subsystem: "marshal",
+            reason: String::from("multi-closure env_len exceeds MAX_MARSHAL_BLOCK_WOSIZE"),
+        });
+    }
+    let (chunks, _) = prefix_bytes.as_chunks::<8>();
+    let mut prev_was_infix_hdr = false;
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let word = u64::from_be_bytes(chunk);
+        if idx == 0 || prev_was_infix_hdr {
+            if !is_registered_code_pointer(word) {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "marshal",
+                    reason: String::from(
+                        "unregistered code pointer in multi-entry Closure_tag (OSEC-2026-23)",
+                    ),
+                });
+            }
+            prev_was_infix_hdr = false;
+        } else if idx >= 2 && DecodedHeader::from_raw(word).tag == BlockTag::Infix {
+            prev_was_infix_hdr = true;
+        }
+    }
+    dec.ensure_object_budget()?;
+    let total_words = prefix_words.saturating_add(env_len);
+    let wosize = Wosize::new(u64::try_from(total_words).unwrap_or(3))?;
+    let blk = heap.alloc_shr(wosize, BlockTag::Closure, RuntimeValue::UNIT.raw(), None)?;
+    let ptr = blk.as_block_ptr()?;
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        // SAFETY: `idx < prefix_words <= total_words`.
+        unsafe { ptr.add(idx).write(u64::from_be_bytes(chunk)) };
+    }
+    dec.push_object(blk);
+    enqueue_pending_slots(blk, prefix_words, total_words, false, pending);
+    Ok(blk)
 }
 
 /// Pushes child slots `start .. end` onto `pending` in reverse order so slot `start` is decoded first.
 ///
 /// # Arguments
 /// * `parent` - Newly allocated compound block [`RuntimeValue`].
-/// * `start` - First child word index (`0` or `2`).
+/// * `start` - First child word index (`0`, `2`, or `prefix_words`).
 /// * `end` - Exclusive upper child word index (`wosize`).
+/// * `is_object` - `true` when `parent` has `Object_tag` (`248`) so `Field(parent, 1)` receives [`fresh_oo_id`].
 /// * `pending` - Destination DFS slot stack.
 fn enqueue_pending_slots(
     parent: RuntimeValue,
     start: usize,
     end: usize,
+    is_object: bool,
     pending: &mut Vec<PendingSlot>,
 ) {
     let mut idx = end;
@@ -1311,6 +1696,7 @@ fn enqueue_pending_slots(
         pending.push(PendingSlot {
             parent,
             word_index: idx,
+            refresh_oo_id: is_object && idx == 1,
         });
     }
 }
@@ -1358,9 +1744,14 @@ pub fn unmarshal_from_slice<M: OsMemoryPort>(
 
     while let Some(slot) = pending.pop() {
         let child = decode_one_item(&mut dec, heap, &mut pending)?;
+        let stored = if slot.refresh_oo_id {
+            RuntimeValue::from_i64_wrapping(fresh_oo_id())
+        } else {
+            child
+        };
         let ptr = slot.parent.as_block_ptr()?;
         // SAFETY: `slot.parent` was freshly allocated in `heap` with `slot.word_index < wosize`.
-        unsafe { ptr.add(slot.word_index).write(child.raw()) };
+        unsafe { ptr.add(slot.word_index).write(stored.raw()) };
     }
 
     if dec.cursor != dec.payload.len() || dec.objects.len() != dec.declared_objects {

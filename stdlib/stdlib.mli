@@ -623,6 +623,17 @@ module LargeFile : sig
   val in_channel_length : in_channel -> int64
 end
 
+(** Minimal core delayed-sequence types shared with top-level [Seq]. *)
+module Seq_base : sig
+  (** One-step evaluated sequence view (`Nil` or `Cons (head, tail)`). *)
+  type +'a node =
+    | Nil
+    | Cons of 'a * (unit -> 'a node)
+
+  (** Covariant delayed sequence thunk yielding a {!node}. *)
+  type +'a t = unit -> 'a node
+end
+
 (** [at_exit fn] registers [fn] to be executed in LIFO order when the program terminates via {!exit}
     or normal completion of the main domain. Multicore-safe via lock-free atomic push.
     @param fn cleanup callback taking [unit]. *)

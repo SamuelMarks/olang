@@ -72,6 +72,12 @@ val ikfprintf : ('b -> 'd) -> 'b -> ('a, 'b, 'c, 'd) format4 -> 'a
     @return Curried argument consumer returning ['d]. *)
 val ksprintf : (string -> 'd) -> ('a, unit, string, 'd) format4 -> 'a
 
+(** [kprintf k fmt ...] is a deprecated synonym for {!ksprintf}.
+    @param k Final continuation receiving the formatted [string].
+    @param fmt Typed format specification.
+    @return Curried argument consumer returning ['d]. *)
+val kprintf : (string -> 'd) -> ('a, unit, string, 'd) format4 -> 'a
+
 (** [kbprintf k buf fmt ...] formats into [buf] and invokes [k buf] when complete.
     @param k Final continuation receiving [buf].
     @param buf Destination [Buffer.t].

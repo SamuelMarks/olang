@@ -241,17 +241,23 @@ fn cli_parser_and_error_formatting_cover_all_branches() -> OlangResult<()> {
         "source diagnostic error",
     )?;
 
-    for vflag in ["-version", "--version", "-vnum"] {
+    for vflag in ["-version", "--version"] {
         check(
             OlangDriverCommand::parse(&args(&[vflag]))? == OlangDriverCommand::ShowVersion,
             "version flag",
         )?;
     }
+    check(
+        OlangDriverCommand::parse(&args(&["-vnum"]))?
+            == OlangDriverCommand::Probe(olang_driver::DriverProbeQuery::VersionNumber),
+        "-vnum probe flag",
+    )?;
 
     for c in [
         CompanionLibrary::Unix,
         CompanionLibrary::Str,
         CompanionLibrary::Threads,
+        CompanionLibrary::Dynlink,
         CompanionLibrary::RuntimeEvents,
     ] {
         check(!c.unit_stems().is_empty(), "companion stems")?;
@@ -307,7 +313,14 @@ fn cli_parser_and_error_formatting_cover_all_branches() -> OlangResult<()> {
         return check(false, "expected Compile");
     }
     verify_linker_platform_flags_and_ocmx_refresh()?;
+    verify_invalid_cli_invocations_rejected()
+}
 
+/// Verifies that malformed CLI option sequences and unsupported input extensions return errors.
+///
+/// # Errors
+/// Returns [`OlangError`] if any invalid CLI argument sequence unexpectedly parses.
+fn verify_invalid_cli_invocations_rejected() -> OlangResult<()> {
     for bad in [
         &[][..],
         &["-o"],
@@ -406,14 +419,14 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
             && macho_full_lto.contains(&std::ffi::OsString::from("-flto"))
             && macho_dbg.len() == 2
             && macho_nolto.len() == 5
-            && elf_lto.len() == 5
-            && elf_lto.contains(&std::ffi::OsString::from("-no-pie"))
+            && elf_lto.len() == 4
+            && !elf_lto.contains(&std::ffi::OsString::from("-no-pie"))
             && elf_lto.contains(&std::ffi::OsString::from("-Wl,--gc-sections"))
             && elf_lto.contains(&std::ffi::OsString::from("-Wl,-s"))
             && elf_full_lto_lld.contains(&std::ffi::OsString::from("-flto"))
             && elf_full_lto_lld.contains(&std::ffi::OsString::from("-fuse-ld=lld"))
-            && elf_dbg.len() == 2
-            && elf_dbg.contains(&std::ffi::OsString::from("-no-pie"))
+            && elf_dbg.len() == 1
+            && !elf_dbg.contains(&std::ffi::OsString::from("-no-pie"))
             && win_flags.is_empty()
             && !macho_cands.is_empty()
             && !elf_cands.is_empty(),

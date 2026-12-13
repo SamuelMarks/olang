@@ -5,31 +5,43 @@
 //! `<caml/mlvalues.h>`, `<caml/memory.h>`, `<caml/alloc.h>`, `<caml/fail.h>`,
 //! `<caml/callback.h>`, `<caml/custom.h>`, `<caml/threads.h>`, and `<caml/bigarray.h>`.
 
+/// Native frame-pointer callstack walker, raw backtrace storage, and `Printexc` slot resolution.
+pub mod backtrace;
 /// `<caml/bigarray.h>` descriptors, `OSEC-2026-22` checked byte sizing, and `caml_ba_*` exports.
 pub mod bigarray;
 /// Multicore `Domain`/`DLS`/`Mutex`/`Condition`, `Lazy`/`Weak`/`Ephemeron`/`Gc`, and native stack root scanning.
 mod concurrency_and_gc;
 /// Native hardware-coroutine fiber engine and reusable [`fiber_engine::FiberStackPool`] for `Effect` handlers.
 pub mod fiber_engine;
+/// Statistical memory profiler (`Gc.Memprof`), `Gc.control` state, and retired domain counters.
+pub mod memprof;
+/// IEEE-754 `Float` (`erf`, `erfc`, `frexp`, `nextafter`, `f16`/`f32`) and boxed `Int*` primitives.
+pub mod numeric_prims;
 /// Program entry (`@olang_rt_run_main`), `Sys.argv`, frametables, uncaught exceptions, and `Stdlib` primitives.
 pub mod program_entry;
 /// Compiler-lowered `@olang_rt_*` entrypoints and `Compare`/`Marshal`/`Runtime_events` C primitives.
 pub mod runtime_ops;
+/// Asynchronous POSIX signals (`caml_install_signal_handler`), pending bitmask, and safepoint delivery.
+pub mod signals;
+/// POSIX/cross-platform `Unix` syscalls, `CamlinternalOO`, `CamlinternalMod`, and `Dynlink` primitives.
+pub mod unix_ops;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::{CStr, c_char};
+use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::{ArchCatchOutcome, MachineContext, arch_restore_context, arch_try_call};
 use crate::compare::CustomOperations;
-use crate::config::OcamlRunparamConfig;
-use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock, DomainId, StwCoordinator};
+use crate::config::{BacktraceRecordingMode, OcamlRunparamConfig};
+use crate::domain::{
+    AbiPtr64, CamlDomainState, CamlRootsBlock, DomainExecMode, DomainId, StwCoordinator,
+};
 use crate::gc_major::{MajorHeap, MajorSliceMode};
 use crate::gc_minor::{
     FrametableRegistry, GlobalRootSet, MAX_YOUNG_WOSIZE, MinorGcStats, RememberedSet,
@@ -373,6 +385,12 @@ pub(crate) struct ThreadDomainContext {
     pub(crate) next_trap_tok: i64,
     /// Parsed `OCAMLRUNPARAM` / `CAMLRUNPARAM` sizing and pacing settings for this domain.
     pub(crate) runparam: OcamlRunparamConfig,
+    /// Most recent safepoint / blocking-section native stack pointer observed on this domain.
+    pub(crate) last_safepoint_sp: AtomicUsize,
+    /// Whether automatic backtrace capture on `raise` (`Printexc.record_backtrace`) is active on this domain.
+    pub(crate) backtrace_enabled: bool,
+    /// Most recently captured raw return-PC backtrace on this domain.
+    pub(crate) last_raw_backtrace: Vec<u64>,
 }
 
 // SAFETY: Each `ThreadDomainContext` is accessed exclusively by its owning OS thread (or under `thread_domain_table` lock).
@@ -536,6 +554,11 @@ fn tls_clear_domain_ctx() -> DomainExitToken {
 
 impl Drop for ThreadDomainContext {
     fn drop(&mut self) {
+        memprof::record_retired_domain_minor_stats(
+            self.minor_stats.effective_minor_words(&self.state),
+            self.minor_stats.promoted_words,
+            self.minor_stats.minor_collections,
+        );
         let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_sub(1, Ordering::SeqCst);
         let rt = global_runtime();
         let dom = self.state.domain_id_typed();
@@ -591,7 +614,7 @@ fn detach_domain_by_token(token: DomainExitToken) -> bool {
         .into_domain_id()
         .and_then(remove_thread_domain_by_id)
         .map(|mut ctx| {
-            with_global_inner(|inner| {
+            with_global_inner_no_poll(|inner| {
                 inner
                     .major_heap
                     .release_domain_slabs(&mut ctx.state.major_slab_cache);
@@ -619,6 +642,10 @@ pub(crate) struct GlobalFfiInner {
     pub(crate) argv_strings: Vec<String>,
     /// Optional `Stdlib` `Domain` hooks `[spawn, join, dls_get, dls_set]` pinned in `global_roots`.
     pub(crate) domain_hooks: Option<[u64; 4]>,
+    /// Optional user-configured `Gc.control` settings applied via `caml_gc_set`.
+    pub(crate) gc_control: Option<memprof::GcControlParams>,
+    /// Managed GC-rooted `Box<u64>` slots for active `Gc.finalise` / `Gc.finalise_last` closures.
+    pub(crate) finaliser_roots: BTreeMap<u64, Box<u64>>,
 }
 
 impl GlobalFfiInner {
@@ -711,6 +738,8 @@ pub(crate) fn global_runtime() -> &'static GlobalFfiRuntime {
                 inline_method_cache_slots: BTreeSet::new(),
                 argv_strings: vec![String::from("olang")],
                 domain_hooks: None,
+                gc_control: None,
+                finaliser_roots: BTreeMap::new(),
             }),
         }
     })
@@ -843,6 +872,7 @@ fn init_thread_domain_context_with_id(dom_id: DomainId) -> Box<ThreadDomainConte
     let _ = ACTIVE_THREAD_DOMAIN_COUNT.fetch_add(1, Ordering::SeqCst);
     rt.stw.register_domain(dom_id, &state);
     let empty_arr = RuntimeValue::atom(BlockTag::Structured(0)).raw();
+    let bt_on = runparam.backtrace == BacktraceRecordingMode::Enabled;
     Box::new(ThreadDomainContext {
         state,
         minor_arena: arena,
@@ -853,6 +883,9 @@ fn init_thread_domain_context_with_id(dom_id: DomainId) -> Box<ThreadDomainConte
         dynamic_traps: BTreeMap::new(),
         next_trap_tok: 1,
         runparam,
+        last_safepoint_sp: AtomicUsize::new(init_sp),
+        backtrace_enabled: bt_on,
+        last_raw_backtrace: Vec::new(),
     })
 }
 
@@ -911,16 +944,101 @@ pub(crate) fn register_named_value_rust(name: &str, val: RuntimeValue) {
 /// Non-null `*mut ThreadDomainContext` stored in both `thread_domain_table()` and OS TLS.
 #[cold]
 fn attach_current_thread_domain_inner(preassigned_id: Option<usize>) -> *mut ThreadDomainContext {
-    let mut guard = thread_domain_table()
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dom_id = DomainId(preassigned_id.unwrap_or_else(allocate_fresh_domain_id));
     let mut boxed = init_thread_domain_context_with_id(dom_id);
     let ptr = &raw mut *boxed;
+    let mut guard = thread_domain_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     guard.push(boxed);
     drop(guard);
     tls_set_domain_ctx(ptr, DomainExitToken::for_domain(dom_id));
     ptr
+}
+
+/// Runs `f` with exclusive access to all currently attached [`ThreadDomainContext`] boxes (`rank 1`).
+///
+/// # Arguments
+/// * `f` - Closure inspecting or mutating `&mut [Box<ThreadDomainContext>]`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_all_thread_domains<R, F: FnOnce(&mut [Box<ThreadDomainContext>]) -> R>(
+    f: F,
+) -> R {
+    let mut guard = thread_domain_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    f(&mut guard)
+}
+
+/// Sets the safepoint interrupt limit on every attached domain so asynchronous POSIX signals
+/// are delivered promptly at the next allocation or safepoint.
+pub(crate) fn interrupt_all_active_domains_for_signal() {
+    let guard = thread_domain_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for dom in guard.iter() {
+        dom.state.signal_interrupt();
+    }
+}
+
+/// Restores `normal_young_limit()` on every attached domain once queued asynchronous POSIX signals
+/// have been drained so fast-path minor bump allocation resumes immediately.
+pub(crate) fn clear_all_domains_signal_interrupt() {
+    let guard = thread_domain_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    for dom in guard.iter() {
+        dom.state.clear_interrupt();
+    }
+}
+
+/// RAII guard temporarily transitioning a `BlockingSection` thread (e.g., registered via
+/// `caml_c_thread_register` without an explicit `caml_acquire_runtime_system`) into `Mutator` mode
+/// for the duration of a runtime primitive, restoring `BlockingSection` on drop.
+pub(crate) struct ScopedMutatorEntry {
+    /// `Some(dom)` when this guard transitioned `dom` from `BlockingSection` to `Mutator`.
+    reenter_blocking: Option<DomainId>,
+}
+
+impl ScopedMutatorEntry {
+    /// Enters `Mutator` mode if the calling attached thread is currently in `BlockingSection`.
+    ///
+    /// # Arguments
+    /// * `caller_sp` - Approximate caller stack pointer recorded on `last_safepoint_sp`.
+    ///
+    /// # Returns
+    /// Armed [`ScopedMutatorEntry`] guard.
+    #[must_use]
+    pub(crate) fn enter(caller_sp: usize) -> Self {
+        let ctx_ptr = ensure_thread_domain_ctx_ptr();
+        // SAFETY: `ctx_ptr` belongs to the calling OS thread.
+        let dom = unsafe {
+            (*ctx_ptr)
+                .last_safepoint_sp
+                .store(caller_sp, Ordering::Release);
+            (*ctx_ptr).state.domain_id_typed()
+        };
+        let stw = &global_runtime().stw;
+        if stw.domain_mode(dom).ok() == Some(DomainExecMode::BlockingSection) {
+            let _ = stw.leave_blocking_section(dom);
+            return Self {
+                reenter_blocking: Some(dom),
+            };
+        }
+        Self {
+            reenter_blocking: None,
+        }
+    }
+}
+
+impl Drop for ScopedMutatorEntry {
+    fn drop(&mut self) {
+        if let Some(dom) = self.reenter_blocking {
+            let _ = global_runtime().stw.enter_blocking_section(dom);
+        }
+    }
 }
 
 /// Attaches a newly spawned child domain thread using `preassigned_id` reserved prior to `std::thread::spawn`.
@@ -1115,6 +1233,48 @@ pub fn has_inline_method_caches_flag() -> bool {
         .load(Ordering::Acquire)
 }
 
+/// Polls any pending STW barrier on the calling mutator thread before acquiring ranked locks.
+pub(crate) fn poll_current_domain_stw_if_attached() {
+    let sp_anchor: u64 = 0;
+    let dom = with_thread_domain(|tctx| {
+        tctx.last_safepoint_sp
+            .store((&raw const sp_anchor).addr(), Ordering::Release);
+        tctx.state.domain_id_typed()
+    });
+    let _ = global_runtime().stw.poll_safepoint(dom);
+}
+
+/// Acquires `GlobalFfiRuntime::inner` while cooperating with active STW handshakes on contention.
+///
+/// # Arguments
+/// * `rt` - Singleton [`GlobalFfiRuntime`].
+///
+/// # Returns
+/// Locked [`MutexGuard`] over [`GlobalFfiInner`].
+fn lock_inner_stw_aware(rt: &'static GlobalFfiRuntime) -> MutexGuard<'static, GlobalFfiInner> {
+    if let Ok(fast_guard) = rt.inner.try_lock() {
+        return fast_guard;
+    }
+    let sp_anchor: u64 = 0;
+    let raw = tls_get_domain_ctx();
+    let dom_opt = (!raw.is_null()).then(|| {
+        // SAFETY: `raw` is the calling thread's live `ThreadDomainContext`.
+        unsafe {
+            (*raw)
+                .last_safepoint_sp
+                .store((&raw const sp_anchor).addr(), Ordering::Release);
+            (*raw).state.domain_id_typed()
+        }
+    });
+    loop {
+        let _ = dom_opt.map(|dom| rt.stw.poll_safepoint(dom));
+        if let Ok(guard) = rt.inner.try_lock() {
+            return guard;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// Executes `f` holding shared read guards on `global_roots` (rank 2) and `frametables` (rank 3)
 /// followed by `inner` (rank 4).
 ///
@@ -1130,6 +1290,24 @@ pub(crate) fn with_gc_roots_frametables_and_inner<
     f: F,
 ) -> R {
     program_entry::ensure_linked_executable_stackmaps_registered();
+    poll_current_domain_stw_if_attached();
+    with_gc_roots_frametables_and_inner_no_poll(f)
+}
+
+/// Acquires `global_roots` (rank 2), `frametables` (rank 3), and `inner` (rank 4) without polling
+/// STW (`rank 0`), safe to invoke while already inside an STW callback holding `thread_domain_table()` (`rank 1`).
+///
+/// # Arguments
+/// * `f` - Closure operating on `(&GlobalRootSet, &FrametableRegistry, &mut GlobalFfiInner)`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_gc_roots_frametables_and_inner_no_poll<
+    R,
+    F: FnOnce(&GlobalRootSet, &FrametableRegistry, &mut GlobalFfiInner) -> R,
+>(
+    f: F,
+) -> R {
     let rt = global_runtime();
     let roots_guard = rt
         .global_roots
@@ -1151,6 +1329,26 @@ pub(crate) fn with_gc_roots_frametables_and_inner<
     out
 }
 
+/// Executes `f` under the process-wide [`GlobalFfiInner`] mutex (`rank 4`) without polling STW (`rank 0`),
+/// for callers already holding outer `global_roots`/`frametables` guards or detaching a domain context.
+///
+/// # Arguments
+/// * `f` - Closure operating on `&mut GlobalFfiInner`.
+///
+/// # Returns
+/// Result of `f`.
+pub(crate) fn with_global_inner_no_poll<R, F: FnOnce(&mut GlobalFfiInner) -> R>(f: F) -> R {
+    let rt = global_runtime();
+    let mut guard = rt
+        .inner
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let out = f(&mut guard);
+    sync_global_inner_atomic_flags(rt, &guard);
+    drop(guard);
+    out
+}
+
 /// Executes `f` under the process-wide [`GlobalFfiInner`] mutex, dropping the lock immediately on return.
 ///
 /// # Arguments
@@ -1160,10 +1358,7 @@ pub(crate) fn with_gc_roots_frametables_and_inner<
 /// Result of `f`.
 pub(crate) fn with_global_inner<R, F: FnOnce(&mut GlobalFfiInner) -> R>(f: F) -> R {
     let rt = global_runtime();
-    let mut guard = rt
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut guard = lock_inner_stw_aware(rt);
     let out = f(&mut guard);
     sync_global_inner_atomic_flags(rt, &guard);
     drop(guard);
@@ -1180,18 +1375,16 @@ pub(crate) fn with_global_inner<R, F: FnOnce(&mut GlobalFfiInner) -> R>(f: F) ->
 pub fn promote_current_domain_minor() -> OlangResult<()> {
     let sp_anchor: u64 = 0;
     let caller_sp = (&raw const sp_anchor).addr();
+    let _mutator = ScopedMutatorEntry::enter(caller_sp);
     with_thread_domain(|tctx| concurrency_and_gc::promote_domain_minor_auto(tctx, caller_sp))
 }
 
-/// Runs an automatic major GC cycle after `@olang_rt_call_gc` when single-domain live words exceed
-/// the configured `OCAMLRUNPARAM` `o=<space_overhead>` threshold.
+/// Runs an automatic major GC cycle after `@olang_rt_call_gc` across single- or multi-domain
+/// workloads when live words exceed the configured `OCAMLRUNPARAM` `o=<space_overhead>` threshold.
 ///
 /// # Arguments
 /// * `caller_sp` - Native stack pointer anchored at or below `@olang_rt_call_gc`.
 pub(crate) fn maybe_trigger_auto_major_at_safepoint(caller_sp: usize) {
-    if active_thread_domain_count() > 1 {
-        return;
-    }
     let space_ovh = with_thread_domain(|tctx| {
         usize::try_from(tctx.runparam.space_overhead.percent()).unwrap_or(120)
     });
@@ -1338,7 +1531,14 @@ pub(crate) fn raise_named_with_rust_str(exn_name: &str, msg: &str) -> ! {
 /// Caller must ensure an active [`ActiveExnTrap`] frame is installed on the current domain's
 /// `exn_handler` (via [`catch_caml_exception`] or [`caml_callback_exn`]) and no Rust `Drop` guards
 /// are live between this call and the trap frame.
-pub(crate) unsafe fn raise_raw_bucket_noreturn(bucket_bits: u64) -> ! {
+/// Unwinds across `CamlDomainState::exn_handler` without overwriting `last_raw_backtrace`.
+///
+/// # Arguments
+/// * `bucket_bits` - Raw 64-bit OCaml exception packet word.
+///
+/// # Safety
+/// Caller must ensure an active [`ActiveExnTrap`] frame is installed on the current domain.
+unsafe fn raise_raw_bucket_without_backtrace(bucket_bits: u64) -> ! {
     let ds = ensure_thread_domain_ptr();
     // SAFETY: `ds` is valid for the current thread; `exn_handler` was set from a 16B-aligned `ActiveExnTrap`.
     let trap_addr = unsafe { (*ds).exn_handler }.addr();
@@ -1349,6 +1549,40 @@ pub(crate) unsafe fn raise_raw_bucket_noreturn(bucket_bits: u64) -> ! {
         (*ds).local_roots = (*trap_ptr).saved_local_roots;
         arch_restore_context(&raw const (*trap_ptr).ctx, bucket_bits)
     }
+}
+
+/// Restores `local_roots` and `exn_handler` from `CamlDomainState::exn_handler` and unwinds via
+/// [`arch_restore_context`], recording a raw PC backtrace when `backtrace_enabled` is active.
+///
+/// # Arguments
+/// * `bucket_bits` - Raw 64-bit OCaml exception packet word.
+///
+/// # Safety
+/// Caller must ensure an active [`ActiveExnTrap`] frame is installed on the current domain's
+/// `exn_handler` (via [`catch_caml_exception`] or [`caml_callback_exn`]) and no Rust `Drop` guards
+/// are live between this call and the trap frame.
+pub(crate) unsafe fn raise_raw_bucket_noreturn(bucket_bits: u64) -> ! {
+    backtrace::maybe_record_backtrace_on_raise();
+    // SAFETY: Caller upholds `raise_raw_bucket_without_backtrace` trap contract.
+    unsafe { raise_raw_bucket_without_backtrace(bucket_bits) }
+}
+
+/// Raises an OCaml exception [`RuntimeValue`] while recording a fresh callstack backtrace.
+///
+/// # Arguments
+/// * `exn_rv` - Exception packet [`RuntimeValue`].
+pub(crate) fn raise_caml_value(exn_rv: RuntimeValue) -> ! {
+    // SAFETY: Invoked inside an active OCaml exception trap context.
+    unsafe { raise_raw_bucket_noreturn(exn_rv.raw()) }
+}
+
+/// Raises an OCaml exception [`RuntimeValue`] while preserving `last_raw_backtrace` (`%raise_with_backtrace`).
+///
+/// # Arguments
+/// * `exn_rv` - Exception packet [`RuntimeValue`].
+pub(crate) fn raise_caml_value_preserving_backtrace(exn_rv: RuntimeValue) -> ! {
+    // SAFETY: Invoked inside an active OCaml exception trap context.
+    unsafe { raise_raw_bucket_without_backtrace(exn_rv.raw()) }
 }
 
 /// Body trampoline invoked by [`arch_try_call`] inside [`catch_caml_exception`].
@@ -1430,27 +1664,32 @@ pub(crate) fn alloc_custom_internal(
     // SAFETY: `ops` was checked non-null.
     let fin_hook = unsafe { (*ops).finalize };
     let _ = ensure_thread_domain_ctx_ptr();
-    let mut guard = global_runtime()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let blk = guard
-        .major_heap
-        .alloc_shr(wosize, BlockTag::Custom, 0, fin_hook)?;
-    let ptr = blk.as_block_ptr()?;
-    // SAFETY: Word 0 of `Custom_tag` block stores `ops`.
-    unsafe { ptr.write(ops_word) };
-    if dependent_bytes >= 65_536 {
-        let mut blk_root = blk.raw();
-        let root_slots: [*mut u64; 1] = [&raw mut blk_root];
-        // SAFETY: `blk_root` is a valid root slot during opportunistic idle pacing slice.
-        let _ = unsafe {
-            guard
-                .major_heap
-                .major_slice(MajorSliceMode::Idle { work_budget: 32 }, &root_slots)
-        };
-    }
-    sync_global_inner_atomic_flags(global_runtime(), &guard);
+    let blk_res = with_global_inner(|guard| -> OlangResult<RuntimeValue> {
+        let blk = guard
+            .major_heap
+            .alloc_shr(wosize, BlockTag::Custom, 0, fin_hook)?;
+        let ptr = blk.as_block_ptr()?;
+        // SAFETY: Word 0 of `Custom_tag` block stores `ops`.
+        unsafe { ptr.write(ops_word) };
+        if dependent_bytes >= 65_536 {
+            let mut blk_root = blk.raw();
+            let root_slots: [*mut u64; 1] = [&raw mut blk_root];
+            // SAFETY: `blk_root` is a valid root slot during opportunistic idle pacing slice.
+            let _ = unsafe {
+                guard
+                    .major_heap
+                    .major_slice(MajorSliceMode::Idle { work_budget: 32 }, &root_slots)
+            };
+        }
+        Ok(blk)
+    });
+    let blk = blk_res?;
+    memprof::maybe_sample_allocation(
+        blk,
+        wosize.words(),
+        false,
+        memprof::MemprofAllocSource::Custom,
+    );
     Ok(blk)
 }
 
@@ -1534,7 +1773,7 @@ pub unsafe extern "C" fn caml_modify(fp: *mut CamlValue, val: CamlValue) {
     let caller_sp = (&raw const sp_anchor).addr();
     let field_u64 = fp.cast::<u64>();
     let mut new_rv = from_c_val(val);
-    if NEXT_THREAD_DOMAIN_ID.load(Ordering::Relaxed) > 1 {
+    if active_thread_domain_count() > 1 {
         let should_promote = with_thread_domain(|tctx| {
             let ystart = tctx.state.young_start.addr();
             let yend = tctx.state.young_end.addr();
@@ -1682,8 +1921,16 @@ pub(crate) fn alloc_block_internal(
             }
         });
         if let Some(young_blk) = first_try_res? {
+            memprof::maybe_sample_allocation(
+                young_blk,
+                wo.words(),
+                true,
+                memprof::MemprofAllocSource::Normal,
+            );
             return Ok(young_blk);
         }
+        poll_current_domain_stw_if_attached();
+        signals::poll_and_deliver_pending_signals();
         promote_current_domain_minor()?;
         let second_try_res = with_thread_domain(|tctx| {
             // SAFETY: Minor arena was just reset by `promote_current_domain_minor`.
@@ -1698,17 +1945,25 @@ pub(crate) fn alloc_block_internal(
             }
         });
         if let Some(young_blk) = second_try_res? {
+            memprof::maybe_sample_allocation(
+                young_blk,
+                wo.words(),
+                true,
+                memprof::MemprofAllocSource::Normal,
+            );
             return Ok(young_blk);
         }
     }
     let _ = ensure_thread_domain_ctx_ptr();
-    let mut guard = global_runtime()
-        .inner
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard
-        .major_heap
-        .alloc_shr(wo, tag, RuntimeValue::UNIT.raw(), None)
+    let unit_raw = RuntimeValue::UNIT.raw();
+    let maj_blk = with_global_inner(|g| g.major_heap.alloc_shr(wo, tag, unit_raw, None))?;
+    memprof::maybe_sample_allocation(
+        maj_blk,
+        wo.words(),
+        false,
+        memprof::MemprofAllocSource::Normal,
+    );
+    Ok(maj_blk)
 }
 
 /// Allocates a block of `wosize` words with `tag` (`<caml/alloc.h>`).
@@ -2525,6 +2780,8 @@ pub unsafe extern "C" fn caml_register_custom_operations(ops: *const CustomOpera
     if id_ptr.is_null() {
         return;
     }
+    // SAFETY: `ops` is a valid static `CustomOperations` table with NUL-terminated `identifier`.
+    unsafe { crate::marshal::register_custom_operations_table(ops) };
     // SAFETY: `id_ptr` is a valid NUL-terminated C string.
     let id = unsafe { c_str_bytes(id_ptr) }.to_vec();
     let mut guard = global_runtime()
@@ -2540,9 +2797,12 @@ pub unsafe extern "C" fn caml_register_custom_operations(ops: *const CustomOpera
 /// Caller must not dereference or allocate OCaml heap blocks until `caml_acquire_runtime_system`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_release_runtime_system() {
-    let ds = ensure_thread_domain_ptr();
-    // SAFETY: `ds` is valid on the calling thread.
-    let dom = unsafe { (*ds).domain_id_typed() };
+    let sp_anchor: u64 = 0;
+    let sp = (&raw const sp_anchor).addr();
+    let dom = with_thread_domain(|tctx| {
+        tctx.last_safepoint_sp.store(sp, Ordering::Release);
+        tctx.state.domain_id_typed()
+    });
     let _ = global_runtime().stw.enter_blocking_section(dom);
 }
 
@@ -2556,6 +2816,7 @@ pub unsafe extern "C" fn caml_acquire_runtime_system() {
     // SAFETY: `ds` is valid on the calling thread.
     let dom = unsafe { (*ds).domain_id_typed() };
     let _ = global_runtime().stw.leave_blocking_section(dom);
+    signals::poll_and_deliver_pending_signals();
 }
 
 /// Legacy alias for [`caml_release_runtime_system`] (`<caml/threads.h>`).
@@ -2580,6 +2841,9 @@ pub unsafe extern "C" fn caml_leave_blocking_section() {
 
 /// Attaches a foreign C thread to an OCaml domain slot (`<caml/threads.h>`).
 ///
+/// Newly registered foreign C threads begin in `BlockingSection` mode (matching OCaml 5
+/// `<caml/threads.h>`) so foreign C threads do not block Major GC until `caml_acquire_runtime_system`.
+///
 /// # Returns
 /// `1` on success, `0` on allocation failure.
 ///
@@ -2587,7 +2851,18 @@ pub unsafe extern "C" fn caml_leave_blocking_section() {
 /// Safe to invoke from any foreign POSIX thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_c_thread_register() -> i32 {
-    i32::from(!ensure_thread_domain_ptr().is_null())
+    let was_unattached = tls_get_domain_ctx().is_null();
+    let _ = ensure_thread_domain_ptr();
+    if was_unattached {
+        let sp_anchor: u64 = 0;
+        let dom = with_thread_domain(|tctx| {
+            tctx.last_safepoint_sp
+                .store((&raw const sp_anchor).addr(), Ordering::Release);
+            tctx.state.domain_id_typed()
+        });
+        let _ = global_runtime().stw.enter_blocking_section(dom);
+    }
+    1
 }
 
 /// Detaches a foreign C thread previously registered via [`caml_c_thread_register`] (`<caml/threads.h>`).
@@ -2603,9 +2878,273 @@ pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
     if raw.is_null() {
         return 0;
     }
+    // SAFETY: `raw` is the calling thread's live `ThreadDomainContext`.
+    let dom = unsafe { (*raw).state.domain_id_typed() };
+    let stw = &global_runtime().stw;
+    if stw.domain_mode(dom).ok() == Some(DomainExecMode::BlockingSection) {
+        let _ = stw.leave_blocking_section(dom);
+    }
     let _ = promote_current_domain_minor();
     let token = tls_clear_domain_ctx();
     i32::from(detach_domain_by_token(token))
+}
+
+/// Callback action signature invoked by [`caml_scan_roots_hook`] (`<caml/roots.h>` `scanning_action`).
+pub type CamlScanningAction =
+    unsafe extern "C" fn(opq: *mut c_void, val: CamlValue, slot_ptr: *mut CamlValue);
+
+/// Function pointer type of [`caml_scan_roots_hook`] (`<caml/roots.h>` `scan_roots_hook`).
+pub type CamlScanRootsHookFn = unsafe extern "C" fn(
+    action: CamlScanningAction,
+    fflags: i32,
+    fdata: *mut c_void,
+    dom_st: *mut CamlDomainState,
+);
+
+/// `<caml/roots.h>` flag indicating only young nursery values need scanning during Minor GC (`1`).
+pub const CAML_SCANNING_ONLY_YOUNG_VALUES: i32 = 1;
+
+/// C-ABI-transparent atomic function-pointer cell backing [`caml_scan_roots_hook`] (`<caml/roots.h>`).
+#[repr(transparent)]
+pub struct ScanRootsHookCell(
+    /// Raw function address (`0` when `NULL`).
+    AtomicUsize,
+);
+
+impl ScanRootsHookCell {
+    /// Creates a `NULL`-initialized [`ScanRootsHookCell`].
+    ///
+    /// # Returns
+    /// Zeroed hook cell.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(AtomicUsize::new(0))
+    }
+
+    /// Atomically installs `hook` (`None` clears to `NULL`) and returns the previous hook address.
+    ///
+    /// # Arguments
+    /// * `hook` - Optional [`CamlScanRootsHookFn`] callback.
+    ///
+    /// # Returns
+    /// Previous raw hook address (`0` if previously `NULL`).
+    pub fn store_hook(&self, hook: Option<CamlScanRootsHookFn>) -> usize {
+        let addr = hook.map_or(0_usize, |f| {
+            const { assert!(size_of::<CamlScanRootsHookFn>() == size_of::<usize>()) };
+            // SAFETY: Thin `extern "C" fn` pointer has `usize` representation.
+            unsafe { ptr::from_ref(&f).cast::<usize>().read() }
+        });
+        self.0.swap(addr, Ordering::AcqRel)
+    }
+
+    /// Loads the currently installed hook function address (`0` if `NULL`).
+    ///
+    /// # Returns
+    /// Raw hook function address.
+    #[must_use]
+    pub fn load_addr(&self) -> usize {
+        self.0.load(Ordering::Acquire)
+    }
+}
+
+impl Default for ScanRootsHookCell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Global custom root-scanning hook chain exported for `<caml/roots.h>` C extensions.
+#[unsafe(no_mangle)]
+pub static caml_scan_roots_hook: ScanRootsHookCell = ScanRootsHookCell::new();
+
+/// Trampoline `scanning_action` appending C-reported `value *` root slots into a `Vec<*mut u64>`.
+///
+/// # Arguments
+/// * `opq` - Non-null `*mut Vec<*mut u64>` accumulator passed as `fdata`.
+/// * `_val` - Current `value` stored at `*slot_ptr`.
+/// * `slot_ptr` - Non-null writable `value *` root slot.
+///
+/// # Safety
+/// `opq` must point to a valid `Vec<*mut u64>` for the duration of [`collect_scan_roots_hook_slots`].
+unsafe extern "C" fn push_scanned_root_slot(
+    opq: *mut c_void,
+    _val: CamlValue,
+    slot_ptr: *mut CamlValue,
+) {
+    if !opq.is_null() && !slot_ptr.is_null() {
+        let vec_ptr = opq.cast::<Vec<*mut u64>>();
+        // SAFETY: `opq` was created from `&raw mut *out` inside `collect_scan_roots_hook_slots`.
+        unsafe { (*vec_ptr).push(slot_ptr.cast::<u64>()) };
+    }
+}
+
+/// Invokes [`caml_scan_roots_hook`] (when non-null) for `dom_st`, appending reported `*mut u64` slots to `out`.
+///
+/// # Arguments
+/// * `fflags` - `CAML_SCANNING_ONLY_YOUNG_VALUES` (`1`) for minor GC or `0` for major GC.
+/// * `dom_st` - Domain state pointer passed to the C hook.
+/// * `out` - Destination root-slot buffer.
+pub(crate) fn collect_scan_roots_hook_slots(
+    fflags: i32,
+    dom_st: *mut CamlDomainState,
+    out: &mut Vec<*mut u64>,
+) {
+    let addr = caml_scan_roots_hook.load_addr();
+    if addr == 0 {
+        return;
+    }
+    const { assert!(size_of::<CamlScanRootsHookFn>() == size_of::<usize>()) };
+    // SAFETY: Non-zero `addr` was written by C or `ScanRootsHookCell::store_hook` as a `CamlScanRootsHookFn`.
+    let hook_fn: CamlScanRootsHookFn =
+        unsafe { ptr::from_ref(&addr).cast::<CamlScanRootsHookFn>().read() };
+    let opq = ptr::from_mut::<Vec<*mut u64>>(out).cast::<c_void>();
+    // SAFETY: Invoking installed `<caml/roots.h>` hook with valid accumulator `opq` and `dom_st`.
+    unsafe { hook_fn(push_scanned_root_slot, fflags, opq, dom_st) };
+}
+
+/// Allocates `sz` off-heap C heap bytes without raising (`<caml/memory.h>` `caml_stat_alloc_noexc`).
+///
+/// # Arguments
+/// * `sz` - Requested byte size (`0` allocates a minimal 1-byte block matching `malloc(1)`).
+///
+/// # Returns
+/// Non-null `*mut c_void` on success, or `NULL` on OOM.
+///
+/// # Safety
+/// Returned pointer must be released via [`caml_stat_free`] or resized via [`caml_stat_resize_noexc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_stat_alloc_noexc(sz: CamlSize) -> *mut c_void {
+    let Ok(signed_len) = isize::try_from(sz) else {
+        return ptr::null_mut();
+    };
+    let bytes = signed_len.cast_unsigned();
+    #[cfg(unix)]
+    {
+        // SAFETY: `libc::malloc` is thread-safe for any positive allocation size.
+        unsafe { libc::malloc(bytes.max(1)) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = bytes;
+        ptr::null_mut()
+    }
+}
+
+/// Allocates `sz` off-heap bytes or raises OCaml `Out_of_memory` on failure (`<caml/memory.h>`).
+///
+/// # Arguments
+/// * `sz` - Requested byte count.
+///
+/// # Returns
+/// Non-null `*mut c_void`.
+///
+/// # Safety
+/// Must be called on an attached domain inside an active exception trap if OOM can occur.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_stat_alloc(sz: CamlSize) -> *mut c_void {
+    // SAFETY: Delegating to `caml_stat_alloc_noexc`.
+    let p = unsafe { caml_stat_alloc_noexc(sz) };
+    if p.is_null() {
+        // SAFETY: Raising `Out_of_memory` across active trap.
+        unsafe { caml_raise_out_of_memory() };
+    }
+    p
+}
+
+/// Releases an off-heap block previously allocated by `caml_stat_alloc*` (`<caml/memory.h>`).
+///
+/// # Arguments
+/// * `block` - Pointer returned by `caml_stat_alloc*` / `caml_stat_resize*` (or `NULL`).
+///
+/// # Safety
+/// Caller must guarantee `block` is `NULL` or an unfreed `caml_stat_*` allocation.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_stat_free(block: *mut c_void) {
+    if !block.is_null() {
+        #[cfg(unix)]
+        // SAFETY: Caller guarantees `block` came from `caml_stat_alloc*` (`libc::malloc`/`realloc`).
+        unsafe {
+            libc::free(block);
+        }
+    }
+}
+
+/// Resizes an off-heap `caml_stat_alloc*` block without raising (`<caml/memory.h>`).
+///
+/// # Arguments
+/// * `block` - Existing `caml_stat_*` pointer (or `NULL`).
+/// * `sz` - New byte size.
+///
+/// # Returns
+/// Resized `*mut c_void`, or `NULL` on OOM (leaving `block` intact).
+///
+/// # Safety
+/// Caller must pass `NULL` or a live `caml_stat_*` pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_stat_resize_noexc(block: *mut c_void, sz: CamlSize) -> *mut c_void {
+    let Ok(signed_len) = isize::try_from(sz) else {
+        return ptr::null_mut();
+    };
+    let bytes = signed_len.cast_unsigned();
+    #[cfg(unix)]
+    {
+        // SAFETY: `block` is `NULL` or a live `libc::malloc` pointer.
+        unsafe { libc::realloc(block, bytes.max(1)) }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (block, bytes);
+        ptr::null_mut()
+    }
+}
+
+/// Resizes an off-heap `caml_stat_alloc*` block or raises `Out_of_memory` (`<caml/memory.h>`).
+///
+/// # Arguments
+/// * `block` - Existing `caml_stat_*` pointer (or `NULL`).
+/// * `sz` - New byte size.
+///
+/// # Returns
+/// Non-null resized `*mut c_void`.
+///
+/// # Safety
+/// Caller must pass `NULL` or a live `caml_stat_*` pointer inside an active exception trap.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_stat_resize(block: *mut c_void, sz: CamlSize) -> *mut c_void {
+    // SAFETY: Delegating to `caml_stat_resize_noexc`.
+    let p = unsafe { caml_stat_resize_noexc(block, sz) };
+    if p.is_null() {
+        // SAFETY: Raising `Out_of_memory` across active trap.
+        unsafe { caml_raise_out_of_memory() };
+    }
+    p
+}
+
+/// Duplicates NUL-terminated C string `s` into a `caml_stat_alloc` buffer (`<caml/memory.h>`).
+///
+/// # Arguments
+/// * `s` - NUL-terminated C string (`NULL` duplicates `""`).
+///
+/// # Returns
+/// Newly allocated NUL-terminated `*mut c_char` (freeable with [`caml_stat_free`]).
+///
+/// # Safety
+/// Caller must pass `NULL` or a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn caml_stat_strdup(s: *const c_char) -> *mut c_char {
+    // SAFETY: `s` is `NULL` or NUL-terminated per contract.
+    let bytes = unsafe { c_str_bytes(s) };
+    let total = u64::try_from(bytes.len().saturating_add(1)).unwrap_or(1);
+    // SAFETY: Allocating `bytes.len() + 1` bytes via `caml_stat_alloc`.
+    let dst = unsafe { caml_stat_alloc(total) }.cast::<u8>();
+    // SAFETY: `dst` has `bytes.len() + 1` writable bytes.
+    unsafe {
+        if !bytes.is_empty() {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), dst, bytes.len());
+        }
+        dst.add(bytes.len()).write(0);
+    }
+    dst.cast::<c_char>()
 }
 
 /// Extracts an `OcamlInt63` raw `i64` from C `value` `v` (raising `Invalid_argument` if `v` is a block).

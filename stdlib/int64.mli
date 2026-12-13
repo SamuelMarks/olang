@@ -47,6 +47,12 @@ val ediv : int64 -> int64 -> int64
 (** Non-negative Euclidean 64-bit remainder; raises [Division_by_zero] when divisor is `0L`. *)
 val erem : int64 -> int64 -> int64
 
+(** Floor 64-bit signed division rounding toward $-\infty$ (OCaml 5.5+); raises [Division_by_zero] when divisor is `0L`. *)
+val fdiv : int64 -> int64 -> int64
+
+(** Ceiling 64-bit signed division rounding toward $+\infty$ (OCaml 5.5+); raises [Division_by_zero] when divisor is `0L`. *)
+val cdiv : int64 -> int64 -> int64
+
 (** Unsigned 64-bit division; raises [Division_by_zero] when divisor is `0L`. *)
 val unsigned_div : int64 -> int64 -> int64
 
@@ -82,6 +88,24 @@ val shift_right : int64 -> int -> int64
 
 (** Logical zero-extending shift right (`0 <= k < 64`). *)
 val shift_right_logical : int64 -> int -> int64
+
+(** Number of `1`-bits in the 64-bit binary representation of [x] (OCaml 5.5+). *)
+val popcount : int64 -> int
+
+(** Number of leading `0`-bits in the 64-bit binary representation of [x] (`64` for `0L`) (OCaml 5.5+). *)
+val leading_zeros : int64 -> int
+
+(** Number of trailing `0`-bits in the 64-bit binary representation of [x] (`64` for `0L`) (OCaml 5.5+). *)
+val trailing_zeros : int64 -> int
+
+(** Number of leading sign bits in [x] excluding the sign bit itself (OCaml 5.5+). *)
+val leading_sign_bits : int64 -> int
+
+(** Minimal two's-complement bit width (`1 .. 64`) needed to represent [x] (OCaml 5.5+). *)
+val signed_bitsize : int64 -> int
+
+(** Minimal unsigned 64-bit width (`0 .. 64`) needed to represent [x] (OCaml 5.5+). *)
+val unsigned_bitsize : int64 -> int
 
 (** Widens a 63-bit OCaml [int] to [int64]. *)
 val of_int : int -> int64

@@ -24,12 +24,21 @@ external char_code : char -> int = "%identity"
 (** Empty string `""`. *)
 let empty : string = ""
 
+(** Returns [true] iff `length s = 0` (OCaml 5.5). *)
+let is_empty (s : string) : bool = length s = 0
+
+(** Allocates an array without depending on Tier-4 [Array]. *)
+external make_int_vect : int -> int -> int array = "caml_make_vect"
+
 (** Bounds-checked byte read at [i]. *)
 let get (s : string) (i : int) : char =
   if i < 0 || i >= length s then invalid_arg "index out of bounds" else unsafe_get s i
 
 (** Allocates an immutable string of length [n] filled with [c]. *)
 let make (n : int) (c : char) : string = Bytes.unsafe_to_string (Bytes.make n c)
+
+(** Returns a 1-byte string containing [c] (OCaml 5.5). *)
+let of_char (c : char) : string = make 1 c
 
 (** Allocates a string of length [n] with index [i] set to `f i`. *)
 let init (n : int) (f : int -> char) : string = Bytes.unsafe_to_string (Bytes.init n f)
@@ -656,3 +665,183 @@ let get_int64_be (s : string) (i : int) : int64 = Bytes.get_int64_be (Bytes.unsa
 
 (** Reads 64-bit little-endian integer at [i]. *)
 let get_int64_le (s : string) (i : int) : int64 = Bytes.get_int64_le (Bytes.unsafe_of_string s) i
+
+(** Takes at most the first [n] bytes of [s] (OCaml 5.5). *)
+let take_first (n : int) (s : string) : string =
+  if n <= 0 then ""
+  else
+    let len = length s in
+    if n >= len then s else sub s 0 n
+
+(** Takes at most the last [n] bytes of [s] (OCaml 5.5). *)
+let take_last (n : int) (s : string) : string =
+  if n <= 0 then ""
+  else
+    let len = length s in
+    if n >= len then s else sub s (len - n) n
+
+(** Drops at most the first [n] bytes of [s] (OCaml 5.5). *)
+let drop_first (n : int) (s : string) : string =
+  if n <= 0 then s
+  else
+    let len = length s in
+    if n >= len then "" else sub s n (len - n)
+
+(** Drops at most the last [n] bytes of [s] (OCaml 5.5). *)
+let drop_last (n : int) (s : string) : string =
+  if n <= 0 then s
+  else
+    let len = length s in
+    if n >= len then "" else sub s 0 (len - n)
+
+(** Splits [s] at byte [n] from the start into `(take_first n s, drop_first n s)` (OCaml 5.5). *)
+let cut_first (n : int) (s : string) : string * string =
+  if n <= 0 then ("", s)
+  else
+    let len = length s in
+    if n >= len then (s, "") else (sub s 0 n, sub s n (len - n))
+
+(** Splits [s] at byte [n] from the end into `(drop_last n s, take_last n s)` (OCaml 5.5). *)
+let cut_last (n : int) (s : string) : string * string =
+  if n <= 0 then (s, "")
+  else
+    let len = length s in
+    if n >= len then ("", s) else (sub s 0 (len - n), sub s (len - n) n)
+
+(** Helper lazily yielding characters of [s] from index [i]. *)
+let rec to_seq_aux (s : string) (len : int) (i : int) () : char Stdlib.Seq_base.node =
+  if i >= len then Stdlib.Seq_base.Nil
+  else Stdlib.Seq_base.Cons (unsafe_get s i, to_seq_aux s len (i + 1))
+
+(** Returns a lazy sequence of characters in [s]. *)
+let to_seq (s : string) : char Stdlib.Seq_base.t = to_seq_aux s (length s) 0
+
+(** Helper lazily yielding [(index, char)] pairs of [s] from index [i]. *)
+let rec to_seqi_aux (s : string) (len : int) (i : int) () : (int * char) Stdlib.Seq_base.node =
+  if i >= len then Stdlib.Seq_base.Nil
+  else Stdlib.Seq_base.Cons ((i, unsafe_get s i), to_seqi_aux s len (i + 1))
+
+(** Returns an indexed lazy sequence of characters in [s]. *)
+let to_seqi (s : string) : (int * char) Stdlib.Seq_base.t = to_seqi_aux s (length s) 0
+
+(** Materializes character sequence [seq] into a fresh immutable [string]. *)
+let of_seq (seq : char Stdlib.Seq_base.t) : string = Bytes.unsafe_to_string (Bytes.of_seq seq)
+
+(** Counts decoded UTF-8 scalar values in [s]. *)
+let utf_8_uchar_length (s : string) : int =
+  let slen = length s in
+  let rec count (i : int) (acc : int) : int =
+    if i >= slen then acc
+    else
+      let d = get_utf_8_uchar s i in
+      count (i + Uchar.utf_decode_length d) (acc + 1)
+  in
+  count 0 0
+
+(** Decodes [s] into an array of UTF-8 scalar code points. *)
+let decode_utf_8_uchars (s : string) : int array * int =
+  let n = utf_8_uchar_length s in
+  if n = 0 then ([||], 0)
+  else (
+    let arr = make_int_vect n 0 in
+    let slen = length s in
+    let rec fill (byte_i : int) (idx : int) : unit =
+      if byte_i < slen && idx < n then (
+        let d = get_utf_8_uchar s byte_i in
+        arr.(idx) <- Uchar.to_int (Uchar.utf_decode_uchar d);
+        fill (byte_i + Uchar.utf_decode_length d) (idx + 1))
+    in
+    fill 0 0;
+    (arr, n))
+
+(** Computes UTF-8 optimal string alignment (Damerau-Levenshtein) edit distance capped at [limit]. *)
+let edit_distance ?(limit : int = Int.max_int) (s0 : string) (s1 : string) : int =
+  if limit <= 0 then 0
+  else if equal s0 s1 then 0
+  else (
+    let raw_u0, raw_n0 = decode_utf_8_uchars s0 in
+    let raw_u1, raw_n1 = decode_utf_8_uchars s1 in
+    let u0, n0, u1, n1 =
+      if raw_n0 <= raw_n1 then (raw_u0, raw_n0, raw_u1, raw_n1)
+      else (raw_u1, raw_n1, raw_u0, raw_n0)
+    in
+    if n1 - n0 >= limit then limit
+    else if n0 = 0 then if n1 < limit then n1 else limit
+    else (
+      let v_prev2 = ref (make_int_vect (n0 + 1) 0) in
+      let v_prev1 = ref (make_int_vect (n0 + 1) 0) in
+      let v_curr = ref (make_int_vect (n0 + 1) 0) in
+      for i = 0 to n0 do
+        (!v_prev1).(i) <- i
+      done;
+      let j = ref 1 in
+      let aborted = ref false in
+      while !j <= n1 && not !aborted do
+        let curr = !v_curr in
+        let prev1 = !v_prev1 in
+        let prev2 = !v_prev2 in
+        let jj = !j in
+        curr.(0) <- jj;
+        let row_min = ref jj in
+        let ch1 = u1.(jj - 1) in
+        for i = 1 to n0 do
+          let ch0 = u0.(i - 1) in
+          let cost = if ch0 = ch1 then 0 else 1 in
+          let del = prev1.(i) + 1 in
+          let ins = curr.(i - 1) + 1 in
+          let sub_c = prev1.(i - 1) + cost in
+          let d0 = if del < ins then del else ins in
+          let d1 = if d0 < sub_c then d0 else sub_c in
+          let d =
+            if i > 1 && jj > 1 && ch0 = u1.(jj - 2) && u0.(i - 2) = ch1 then
+              let tr = prev2.(i - 2) + 1 in
+              if tr < d1 then tr else d1
+            else d1
+          in
+          curr.(i) <- d;
+          if d < !row_min then row_min := d
+        done;
+        if !row_min >= limit then aborted := true
+        else (
+          v_prev2 := prev1;
+          v_prev1 := curr;
+          v_curr := prev2;
+          j := jj + 1)
+      done;
+      if !aborted then limit
+      else
+        let ans = (!v_prev1).(n0) in
+        if ans < limit then ans else limit))
+
+(** Default maximum edit distance heuristic for {!spellcheck} based on UTF-8 length. *)
+let default_max_dist (s : string) : int =
+  match utf_8_uchar_length s with
+  | 0 | 1 | 2 -> 0
+  | 3 | 4 -> 1
+  | _ -> 2
+
+(** Tests string membership in [xs]. *)
+let rec mem_str (target : string) (xs : string list) : bool =
+  match xs with [] -> false | h :: t -> equal target h || mem_str target t
+
+(** Returns the closest dictionary words yielded by [iter_dict] within `max_dist s` edits of [s]. *)
+let spellcheck
+    ?(max_dist : string -> int = default_max_dist)
+    (iter_dict : (string -> unit) -> unit)
+    (s : string) : string list =
+  let max_d = max_dist s in
+  if max_d < 0 then []
+  else (
+    let min_d = ref (if max_d = Int.max_int then Int.max_int else max_d + 1) in
+    let rev_acc = ref [] in
+    iter_dict (fun word ->
+        let lim = !min_d in
+        let d = edit_distance ~limit:lim s word in
+        if d < lim then (
+          min_d := d;
+          rev_acc := [ word ])
+        else if d = lim && d <= max_d then
+          rev_acc := word :: !rev_acc);
+    if !min_d > max_d then []
+    else if !min_d = 0 && mem_str s !rev_acc then [ s ]
+    else rev_strs !rev_acc)

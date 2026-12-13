@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Embedded 71-unit OCaml 5.5.2 `stdlib/*.mli` virtual library and lazy `.ocmi` interface cache.
+//! Embedded 80-unit OCaml 5.5.2 `stdlib/*.mli` virtual library and lazy `.ocmi` interface cache.
 //!
-//! Bundles all 71 clean-room `stdlib/*.mli` signatures directly inside `olang-frontend-wasm` and
+//! Bundles all 80 clean-room `stdlib/*.mli` signatures directly inside `olang-frontend-wasm` and
 //! compiles transitive `.ocmi` interfaces on demand into an in-memory cache so browser and WASI
 //! compilation sessions resolve the complete OCaml 5.5.2 standard library with zero disk I/O.
 
@@ -32,8 +32,8 @@ pub struct EmbeddedStdlibUnit {
     pub mli_source: &'static str,
 }
 
-/// Complete 71-unit OCaml 5.5.2 `stdlib/*.mli` table ordered in acyclic topological build sequence.
-pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 71] = [
+/// Complete 80-unit OCaml 5.5.2 `stdlib/*.mli` table ordered in acyclic topological build sequence.
+pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 80] = [
     EmbeddedStdlibUnit {
         stem: "camlinternalFormatBasics",
         module_name: "CamlinternalFormatBasics",
@@ -63,6 +63,12 @@ pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 71] = [
         module_name: "CamlinternalOO",
         ocmi_filename: "camlinternaloo.ocmi",
         mli_source: include_str!("../../../stdlib/camlinternalOO.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "oo",
+        module_name: "Oo",
+        ocmi_filename: "oo.ocmi",
+        mli_source: include_str!("../../../stdlib/oo.mli"),
     },
     EmbeddedStdlibUnit {
         stem: "stdlib",
@@ -135,6 +141,12 @@ pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 71] = [
         module_name: "Float",
         ocmi_filename: "float.ocmi",
         mli_source: include_str!("../../../stdlib/float.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "complex",
+        module_name: "Complex",
+        ocmi_filename: "complex.ocmi",
+        mli_source: include_str!("../../../stdlib/complex.mli"),
     },
     EmbeddedStdlibUnit {
         stem: "bytes",
@@ -275,6 +287,18 @@ pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 71] = [
         mli_source: include_str!("../../../stdlib/set.mli"),
     },
     EmbeddedStdlibUnit {
+        stem: "moreLabels",
+        module_name: "MoreLabels",
+        ocmi_filename: "morelabels.ocmi",
+        mli_source: include_str!("../../../stdlib/moreLabels.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "stdLabels",
+        module_name: "StdLabels",
+        ocmi_filename: "stdlabels.ocmi",
+        mli_source: include_str!("../../../stdlib/stdLabels.mli"),
+    },
+    EmbeddedStdlibUnit {
         stem: "buffer",
         module_name: "Buffer",
         ocmi_filename: "buffer.ocmi",
@@ -315,6 +339,12 @@ pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 71] = [
         module_name: "Atomic",
         ocmi_filename: "atomic.ocmi",
         mli_source: include_str!("../../../stdlib/atomic.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "type",
+        module_name: "Type",
+        ocmi_filename: "type.ocmi",
+        mli_source: include_str!("../../../stdlib/type.mli"),
     },
     EmbeddedStdlibUnit {
         stem: "mutex",
@@ -460,12 +490,36 @@ pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 71] = [
         ocmi_filename: "runtime_events.ocmi",
         mli_source: include_str!("../../../stdlib/runtime_events.mli"),
     },
+    EmbeddedStdlibUnit {
+        stem: "thread",
+        module_name: "Thread",
+        ocmi_filename: "thread.ocmi",
+        mli_source: include_str!("../../../stdlib/thread.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "event",
+        module_name: "Event",
+        ocmi_filename: "event.ocmi",
+        mli_source: include_str!("../../../stdlib/event.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "dynlink",
+        module_name: "Dynlink",
+        ocmi_filename: "dynlink.ocmi",
+        mli_source: include_str!("../../../stdlib/dynlink.mli"),
+    },
+    EmbeddedStdlibUnit {
+        stem: "std_exit",
+        module_name: "Std_exit",
+        ocmi_filename: "std_exit.ocmi",
+        mli_source: include_str!("../../../stdlib/std_exit.mli"),
+    },
 ];
 
 /// Pre-indexed module-name lookup and `.mli` dependency adjacency list for [`EMBEDDED_STDLIB_UNITS`].
 #[derive(Debug)]
 struct StdlibDepGraph {
-    /// Maps capitalized OCaml module name (`"List"`) to its topological index in `0..71`.
+    /// Maps capitalized OCaml module name (`"List"`) to its topological index in `0..80`.
     by_module_name: BTreeMap<&'static str, usize>,
     /// Maps each unit index to the topological indices of `.mli` modules it references.
     direct_deps: Vec<Vec<usize>>,
@@ -477,10 +531,10 @@ static STDLIB_DEP_GRAPH: OnceLock<StdlibDepGraph> = OnceLock::new();
 /// Process-wide lazily populated cache of compiled `.ocmi` bytes keyed by `ocmi_filename`.
 static STDLIB_OCMI_CACHE: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap::new());
 
-/// Returns the static slice of all 71 embedded OCaml 5.5.2 `stdlib/*.mli` descriptors.
+/// Returns the static slice of all 80 embedded OCaml 5.5.2 `stdlib/*.mli` descriptors.
 ///
 /// # Returns
-/// Borrowed slice of 71 [`EmbeddedStdlibUnit`] items in topological build order.
+/// Borrowed slice of 80 [`EmbeddedStdlibUnit`] items in topological build order.
 #[must_use]
 pub const fn embedded_stdlib_units() -> &'static [EmbeddedStdlibUnit] {
     &EMBEDDED_STDLIB_UNITS
@@ -753,14 +807,14 @@ pub fn stage_referenced_stdlib_ocmis(
     )
 }
 
-/// Compiles (if uncached) and stages all 71 embedded OCaml 5.5.2 `stdlib` `.ocmi` units into `stdlib_dir`.
+/// Compiles (if uncached) and stages all 80 embedded OCaml 5.5.2 `stdlib` `.ocmi` units into `stdlib_dir`.
 ///
 /// # Arguments
-/// * `fs` - Target [`FsPort`] receiving all 71 `.ocmi` files.
+/// * `fs` - Target [`FsPort`] receiving all 80 `.ocmi` files.
 /// * `stdlib_dir` - Directory path on `fs` (typically [`VIRTUAL_STDLIB_DIR`]).
 ///
 /// # Returns
-/// Total number of staged `.ocmi` units (`71`).
+/// Total number of staged `.ocmi` units (`80`).
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on interface compilation or `fs.write_bytes` failure.

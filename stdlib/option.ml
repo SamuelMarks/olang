@@ -63,3 +63,30 @@ let to_result ~(none : 'e) (o : 'a option) : ('a, 'e) result =
 
 (** Converts `None` to `[]` and `Some v` to `[v]`. *)
 let to_list (o : 'a option) : 'a list = match o with None -> [] | Some v -> [ v ]
+
+(** Empty delayed sequence helper. *)
+let empty_seq () : 'a Stdlib.Seq_base.node = Stdlib.Seq_base.Nil
+
+(** Converts `None` to an empty sequence and `Some v` to a singleton sequence. *)
+let to_seq (o : 'a option) : 'a Stdlib.Seq_base.t =
+  match o with None -> empty_seq | Some v -> fun () -> Stdlib.Seq_base.Cons (v, empty_seq)
+
+(** Extracts the first element of [s] as `Some v`, or `None` if empty. *)
+let of_seq (s : 'a Stdlib.Seq_base.t) : 'a option =
+  match s () with Stdlib.Seq_base.Nil -> None | Stdlib.Seq_base.Cons (v, _) -> Some v
+
+(** Monadic and applicative binding operators for ['a option] (OCaml 5.5). *)
+module Syntax = struct
+  (** Functorial map binding. *)
+  let ( let+ ) (o : 'a option) (f : 'a -> 'b) : 'b option = map f o
+
+  (** Applicative product. *)
+  let ( and+ ) (o1 : 'a option) (o2 : 'b option) : ('a * 'b) option =
+    match (o1, o2) with Some x, Some y -> Some (x, y) | _ -> None
+
+  (** Monadic bind. *)
+  let ( let* ) (o : 'a option) (f : 'a -> 'b option) : 'b option = bind o f
+
+  (** Monadic product. *)
+  let ( and* ) : 'a option -> 'b option -> ('a * 'b) option = ( and+ )
+end

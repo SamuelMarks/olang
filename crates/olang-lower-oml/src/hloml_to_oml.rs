@@ -902,42 +902,393 @@ fn emit_exn_or_eff_packet(
     emit_exn_or_eff_packet_ext(state, fb, tag_name, payload, None)
 }
 
+/// Closed sorted table of built-in `Stdlib` and `olang-rt` `caml_*` runtime primitives routed
+/// through `@olang_rt_stdlib_prim` (excluding direct C-ABI symbols and third-party FFI stubs).
+const ROUTED_STDLIB_CAML_PRIMS: &[&str] = &[
+    "caml_acos_float",
+    "caml_acosh_float",
+    "caml_alloc_shallow_fiber",
+    "caml_alloc_stack",
+    "caml_asin_float",
+    "caml_asinh_float",
+    "caml_atan2_float",
+    "caml_atan_float",
+    "caml_atanh_float",
+    "caml_atomic_make_contended",
+    "caml_ba_blit",
+    "caml_ba_change_layout",
+    "caml_ba_create",
+    "caml_ba_dim",
+    "caml_ba_fill",
+    "caml_ba_get_1",
+    "caml_ba_get_2",
+    "caml_ba_get_3",
+    "caml_ba_get_generic",
+    "caml_ba_kind",
+    "caml_ba_layout",
+    "caml_ba_num_dims",
+    "caml_ba_reshape",
+    "caml_ba_set_1",
+    "caml_ba_set_2",
+    "caml_ba_set_3",
+    "caml_ba_set_generic",
+    "caml_ba_size_in_bytes",
+    "caml_ba_slice",
+    "caml_ba_sub",
+    "caml_ba_uint8_size_in_bytes",
+    "caml_backtrace_status",
+    "caml_blit_bytes",
+    "caml_blit_string",
+    "caml_bytes_get",
+    "caml_bytes_of_string",
+    "caml_bytes_set",
+    "caml_bytes_unsafe_get",
+    "caml_bytes_unsafe_set",
+    "caml_cbrt_float",
+    "caml_ceil_float",
+    "caml_channel_descriptor",
+    "caml_continuation_use",
+    "caml_copysign_float",
+    "caml_cos_float",
+    "caml_cosh_float",
+    "caml_create_bytes",
+    "caml_create_local_bytes",
+    "caml_domain_dls_get",
+    "caml_domain_dls_set",
+    "caml_domain_join",
+    "caml_domain_register_hooks",
+    "caml_domain_self",
+    "caml_domain_spawn",
+    "caml_dynlink_is_native",
+    "caml_dynlink_load_shared",
+    "caml_effect_register_exns",
+    "caml_ephemeron_blit_data",
+    "caml_ephemeron_blit_key",
+    "caml_ephemeron_check_data",
+    "caml_ephemeron_check_key",
+    "caml_ephemeron_create",
+    "caml_ephemeron_get_data",
+    "caml_ephemeron_get_data_copy",
+    "caml_ephemeron_get_key",
+    "caml_ephemeron_get_key_copy",
+    "caml_ephemeron_set_data",
+    "caml_ephemeron_set_key",
+    "caml_ephemeron_unset_data",
+    "caml_ephemeron_unset_key",
+    "caml_erf_float",
+    "caml_erfc_float",
+    "caml_eventlog_pause",
+    "caml_eventlog_resume",
+    "caml_exp2_float",
+    "caml_exp_float",
+    "caml_expm1_float",
+    "caml_fill_bytes",
+    "caml_final_register",
+    "caml_final_register_called_without_value",
+    "caml_final_release",
+    "caml_float_of_string",
+    "caml_floatarray_create",
+    "caml_floatarray_get",
+    "caml_floatarray_set",
+    "caml_floor_float",
+    "caml_fma_float",
+    "caml_fmod_float",
+    "caml_format_float",
+    "caml_format_int",
+    "caml_frexp_float",
+    "caml_gc_compaction",
+    "caml_gc_counters",
+    "caml_gc_full_major",
+    "caml_gc_get",
+    "caml_gc_major",
+    "caml_gc_major_slice",
+    "caml_gc_minor",
+    "caml_gc_minor_words",
+    "caml_gc_quick_stat",
+    "caml_gc_set",
+    "caml_gc_stat",
+    "caml_get_continuation_callstack",
+    "caml_get_current_callstack",
+    "caml_get_exception_raw_backtrace",
+    "caml_get_minor_free",
+    "caml_hashtbl_ctl",
+    "caml_hypot_float",
+    "caml_input_value",
+    "caml_install_signal_handler",
+    "caml_int32_bits_of_float",
+    "caml_int32_float_of_bits",
+    "caml_int32_format",
+    "caml_int32_of_float",
+    "caml_int32_of_string",
+    "caml_int32_to_float",
+    "caml_int64_bits_of_float",
+    "caml_int64_float_of_bits",
+    "caml_int64_format",
+    "caml_int64_of_float",
+    "caml_int64_of_int32",
+    "caml_int64_of_nativeint",
+    "caml_int64_of_string",
+    "caml_int64_to_float",
+    "caml_int64_to_int32",
+    "caml_int64_to_nativeint",
+    "caml_int_of_string",
+    "caml_lazy_force_block",
+    "caml_lazy_force_val_block",
+    "caml_lazy_from_val",
+    "caml_lazy_is_val",
+    "caml_lazy_make_block",
+    "caml_lazy_make_forward",
+    "caml_ldexp_float",
+    "caml_log10_float",
+    "caml_log1p_float",
+    "caml_log2_float",
+    "caml_log_float",
+    "caml_make_float_vect",
+    "caml_make_vect",
+    "caml_marshal_string_data_size",
+    "caml_memprof_discard",
+    "caml_memprof_start",
+    "caml_memprof_stop",
+    "caml_ml_binary_mode",
+    "caml_ml_bytes_length",
+    "caml_ml_channel_size",
+    "caml_ml_channel_size_64",
+    "caml_ml_close_channel",
+    "caml_ml_condition_broadcast",
+    "caml_ml_condition_new",
+    "caml_ml_condition_signal",
+    "caml_ml_condition_wait",
+    "caml_ml_domain_cpu_relax",
+    "caml_ml_enable_runtime_warnings",
+    "caml_ml_flush",
+    "caml_ml_input",
+    "caml_ml_input_char",
+    "caml_ml_input_int",
+    "caml_ml_input_scan_line_full",
+    "caml_ml_is_binary_mode",
+    "caml_ml_is_buffered",
+    "caml_ml_isatty",
+    "caml_ml_mutex_lock",
+    "caml_ml_mutex_new",
+    "caml_ml_mutex_try_lock",
+    "caml_ml_mutex_unlock",
+    "caml_ml_open_descriptor_in",
+    "caml_ml_open_descriptor_out",
+    "caml_ml_out_channels_list",
+    "caml_ml_output",
+    "caml_ml_output_bytes",
+    "caml_ml_output_char",
+    "caml_ml_output_int",
+    "caml_ml_pos_in",
+    "caml_ml_pos_in_64",
+    "caml_ml_pos_out",
+    "caml_ml_pos_out_64",
+    "caml_ml_runtime_warnings_enabled",
+    "caml_ml_seek_in",
+    "caml_ml_seek_in_64",
+    "caml_ml_seek_out",
+    "caml_ml_seek_out_64",
+    "caml_ml_set_binary_mode",
+    "caml_ml_set_buffered",
+    "caml_ml_string_length",
+    "caml_mod_alloc_slots",
+    "caml_mod_get_slot",
+    "caml_mod_overwrite_block",
+    "caml_mod_set_slot",
+    "caml_modf_float",
+    "caml_nativeint_format",
+    "caml_nativeint_of_float",
+    "caml_nativeint_of_int32",
+    "caml_nativeint_of_string",
+    "caml_nativeint_to_float",
+    "caml_nativeint_to_int32",
+    "caml_nextafter_float",
+    "caml_obj_add_offset",
+    "caml_obj_block",
+    "caml_obj_dup",
+    "caml_obj_raw_field",
+    "caml_obj_reachable_words",
+    "caml_obj_set_raw_field",
+    "caml_obj_tag",
+    "caml_obj_truncate",
+    "caml_obj_with_tag",
+    "caml_oo_alloc_object",
+    "caml_oo_clone_object",
+    "caml_oo_is_null_self",
+    "caml_output_value",
+    "caml_pin_immortal_const",
+    "caml_power_float",
+    "caml_recommended_domain_count",
+    "caml_record_backtrace",
+    "caml_register_named_value",
+    "caml_resolve_raw_backtrace_slot",
+    "caml_round_float",
+    "caml_runtime_parameters",
+    "caml_runtime_variant",
+    "caml_shallow_continue",
+    "caml_shallow_continue_bc",
+    "caml_sin_float",
+    "caml_sinh_float",
+    "caml_sqrt_float",
+    "caml_string_get",
+    "caml_string_of_bytes",
+    "caml_string_unsafe_get",
+    "caml_sys_argv",
+    "caml_sys_chdir",
+    "caml_sys_close",
+    "caml_sys_const_big_endian",
+    "caml_sys_const_int_size",
+    "caml_sys_const_ostype_cygwin",
+    "caml_sys_const_ostype_unix",
+    "caml_sys_const_ostype_win32",
+    "caml_sys_const_word_size",
+    "caml_sys_enable_runtime_warnings",
+    "caml_sys_executable_name",
+    "caml_sys_exit",
+    "caml_sys_file_exists",
+    "caml_sys_get_argv",
+    "caml_sys_get_config",
+    "caml_sys_getcwd",
+    "caml_sys_getenv",
+    "caml_sys_is_directory",
+    "caml_sys_is_regular_file",
+    "caml_sys_isatty",
+    "caml_sys_mkdir",
+    "caml_sys_open",
+    "caml_sys_random_seed",
+    "caml_sys_read_directory",
+    "caml_sys_remove",
+    "caml_sys_rename",
+    "caml_sys_rmdir",
+    "caml_sys_runtime_warnings_enabled",
+    "caml_sys_system_command",
+    "caml_sys_time",
+    "caml_sys_unsafe_getenv_opt",
+    "caml_tan_float",
+    "caml_tanh_float",
+    "caml_trunc_float",
+    "caml_unix_accept",
+    "caml_unix_access",
+    "caml_unix_bind",
+    "caml_unix_chdir",
+    "caml_unix_chmod",
+    "caml_unix_chown",
+    "caml_unix_clear_close_on_exec",
+    "caml_unix_clear_nonblock",
+    "caml_unix_close",
+    "caml_unix_closedir",
+    "caml_unix_connect",
+    "caml_unix_create_process",
+    "caml_unix_create_process_bc",
+    "caml_unix_create_process_native",
+    "caml_unix_dup",
+    "caml_unix_dup2",
+    "caml_unix_environment_unsafe",
+    "caml_unix_error_message",
+    "caml_unix_execv",
+    "caml_unix_execve",
+    "caml_unix_execvp",
+    "caml_unix_execvpe",
+    "caml_unix_exit",
+    "caml_unix_fchmod",
+    "caml_unix_fchown",
+    "caml_unix_fork",
+    "caml_unix_fstat",
+    "caml_unix_fstat_64",
+    "caml_unix_fsync",
+    "caml_unix_ftruncate",
+    "caml_unix_ftruncate_64",
+    "caml_unix_getaddrinfo",
+    "caml_unix_getcwd",
+    "caml_unix_getegid",
+    "caml_unix_geteuid",
+    "caml_unix_getgid",
+    "caml_unix_gethostname",
+    "caml_unix_getpeername",
+    "caml_unix_getpid",
+    "caml_unix_getppid",
+    "caml_unix_getsockname",
+    "caml_unix_getsockopt",
+    "caml_unix_gettimeofday",
+    "caml_unix_getuid",
+    "caml_unix_gmtime",
+    "caml_unix_has_symlink",
+    "caml_unix_inet_addr_of_string",
+    "caml_unix_isatty",
+    "caml_unix_kill",
+    "caml_unix_link",
+    "caml_unix_listen",
+    "caml_unix_localtime",
+    "caml_unix_lockf",
+    "caml_unix_lseek",
+    "caml_unix_lseek_64",
+    "caml_unix_lstat",
+    "caml_unix_lstat_64",
+    "caml_unix_map_file",
+    "caml_unix_map_file_bytecode",
+    "caml_unix_mkdir",
+    "caml_unix_mkfifo",
+    "caml_unix_mktime",
+    "caml_unix_nice",
+    "caml_unix_open",
+    "caml_unix_opendir",
+    "caml_unix_pause",
+    "caml_unix_pipe",
+    "caml_unix_putenv",
+    "caml_unix_read",
+    "caml_unix_readdir",
+    "caml_unix_readlink",
+    "caml_unix_realpath",
+    "caml_unix_recv",
+    "caml_unix_recvfrom",
+    "caml_unix_rename",
+    "caml_unix_rewinddir",
+    "caml_unix_rmdir",
+    "caml_unix_select",
+    "caml_unix_send",
+    "caml_unix_sendto",
+    "caml_unix_sendto_native",
+    "caml_unix_set_close_on_exec",
+    "caml_unix_set_nonblock",
+    "caml_unix_setsockopt",
+    "caml_unix_shutdown",
+    "caml_unix_sigpending",
+    "caml_unix_sigprocmask",
+    "caml_unix_single_write",
+    "caml_unix_sleep",
+    "caml_unix_socket",
+    "caml_unix_socketpair",
+    "caml_unix_stat",
+    "caml_unix_stat_64",
+    "caml_unix_string_of_inet_addr",
+    "caml_unix_symlink",
+    "caml_unix_time",
+    "caml_unix_times",
+    "caml_unix_truncate",
+    "caml_unix_truncate_64",
+    "caml_unix_umask",
+    "caml_unix_unlink",
+    "caml_unix_unsetenv",
+    "caml_unix_wait",
+    "caml_unix_waitpid",
+    "caml_unix_write",
+    "caml_weak_blit",
+    "caml_weak_check",
+    "caml_weak_create",
+    "caml_weak_get",
+    "caml_weak_get_copy",
+    "caml_weak_set",
+];
+
 /// Checks whether `prim` should be dispatched through `@olang_rt_stdlib_prim`.
 ///
 /// # Arguments
 /// * `prim` - `external` primitive symbol string.
 ///
 /// # Returns
-/// `true` for `%...` intrinsics and built-in `caml_*` `Stdlib` primitives not directly exported as C functions.
+/// `true` for `%...` intrinsics and built-in `Stdlib` `caml_*` primitives in [`ROUTED_STDLIB_CAML_PRIMS`].
 fn is_routed_stdlib_prim(prim: &str) -> bool {
-    if prim.starts_with('%') {
-        return true;
-    }
-    if !prim.starts_with("caml_") || prim.starts_with("caml_runtime_events_") {
-        return false;
-    }
-    !matches!(
-        prim,
-        "caml_ba_alloc"
-            | "caml_ba_byte_size"
-            | "caml_c_primitive"
-            | "caml_demo"
-            | "caml_ext_fn"
-            | "caml_compare"
-            | "caml_equal"
-            | "caml_notequal"
-            | "caml_lessthan"
-            | "caml_lessequal"
-            | "caml_greaterthan"
-            | "caml_greaterequal"
-            | "caml_hash"
-            | "caml_output_value_to_bytes"
-            | "caml_output_value_to_string"
-            | "caml_output_value_to_buffer"
-            | "caml_input_value_from_bytes"
-            | "caml_input_value_from_string"
-            | "caml_marshal_data_size"
-    )
+    prim.starts_with('%') || ROUTED_STDLIB_CAML_PRIMS.binary_search(&prim).is_ok()
 }
 
 /// Emits zero-checked and `Int.min_int / -1`-safe 63-bit integer `/` or `mod`, raising
@@ -3111,7 +3462,7 @@ fn lower_external_call_op(
             operands,
             results,
             abi_sig,
-            (wasm_attrs, has_wasm_import),
+            (wasm_attrs, has_wasm_import, is_noalloc),
         );
         return;
     }
@@ -3265,7 +3616,7 @@ fn homogenize_c_call_noalloc_operands(
 /// * `operands` - Source `hloml` operand slice.
 /// * `results` - Source `hloml` result slice.
 /// * `abi_sig` - Encoded `"arg0,arg1,...->ret"` C/Wasm ABI descriptor.
-/// * `wasm_import_ctx` - `(forwarded_wasm_attrs, has_wasm_import)` pair.
+/// * `call_ctx` - `(forwarded_wasm_attrs, has_wasm_import, is_noalloc)` tuple.
 fn lower_unboxed_c_call(
     state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
@@ -3273,9 +3624,9 @@ fn lower_unboxed_c_call(
     operands: &[SsaVal],
     results: &[SsaVal],
     abi_sig: &str,
-    wasm_import_ctx: (Vec<(String, MlirAttr)>, bool),
+    call_ctx: (Vec<(String, MlirAttr)>, bool, bool),
 ) {
-    let (mut call_attrs, has_wasm_import) = wasm_import_ctx;
+    let (mut call_attrs, has_wasm_import, is_noalloc) = call_ctx;
     let val_ty = MlirType::Oml(OmlType::Value);
     let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
     let i32_ty = MlirType::Builtin(BuiltinScalarType::I32);
@@ -3286,13 +3637,16 @@ fn lower_unboxed_c_call(
     } else {
         arg_part.split(',').collect()
     };
-    let may_gc = if matches!(
-        find_attr(&call_attrs, "wasm_may_gc"),
-        Some(MlirAttr::Flag(AttrFlag::Enabled))
-    ) {
-        AttrFlag::Enabled
-    } else {
+    let may_gc = if is_noalloc {
         AttrFlag::Disabled
+    } else {
+        if !has_wasm_import {
+            call_attrs.push((
+                String::from("wasm_may_gc"),
+                MlirAttr::Flag(AttrFlag::Enabled),
+            ));
+        }
+        AttrFlag::Enabled
     };
     let mut ops = unbox_c_call_operands(state, fb, c_ptr, operands, &arg_specs, may_gc);
     homogenize_c_call_noalloc_operands(fb, &mut ops, &mut call_attrs);
@@ -3363,23 +3717,31 @@ fn box_unboxed_c_call_return(
         }
         "i32" => {
             let ext = fb.emit_op1("llvm.sext", &[raw_out], Vec::new(), i64_ty);
+            let payload = cast_type(fb, ext, val_ty);
             let fn_p = emit_symbol_c_ptr(fb, "caml_copy_int32");
-            fb.emit_op1("oml.c_call_gc", &[domain, fn_p, ext], Vec::new(), val_ty)
+            fb.emit_op1(
+                "oml.c_call_gc",
+                &[domain, fn_p, payload],
+                Vec::new(),
+                val_ty,
+            )
         }
         "i64" => {
+            let payload = cast_type(fb, raw_out, val_ty);
             let fn_p = emit_symbol_c_ptr(fb, "caml_copy_int64");
             fb.emit_op1(
                 "oml.c_call_gc",
-                &[domain, fn_p, raw_out],
+                &[domain, fn_p, payload],
                 Vec::new(),
                 val_ty,
             )
         }
         "nat" => {
+            let payload = cast_type(fb, raw_out, val_ty);
             let fn_p = emit_symbol_c_ptr(fb, "caml_copy_nativeint");
             fb.emit_op1(
                 "oml.c_call_gc",
-                &[domain, fn_p, raw_out],
+                &[domain, fn_p, payload],
                 Vec::new(),
                 val_ty,
             )

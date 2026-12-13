@@ -340,6 +340,49 @@ let remove (tbl : ('a, 'b) t) (key : 'a) : unit =
     end else
       remove_after tbl key head cell.next
 
+(** Unlinks the first cell after [prev] matching [key] and returns [Some old_data].
+    @param tbl Target hash table.
+    @param key Key to remove once.
+    @param prev Predecessor [Cons] cell in the chain.
+    @param curr Candidate cell ([prev.next]).
+    @return Previous bound value if removed. *)
+let rec find_and_remove_after
+    (tbl : ('a, 'b) t)
+    (key : 'a)
+    (prev : ('a, 'b) bucketlist)
+    (curr : ('a, 'b) bucketlist) : 'b option =
+  match curr with
+  | Empty -> None
+  | Cons cell ->
+    let next = cell.next in
+    if cell.key == key || cell.key = key then begin
+      tbl.size <- tbl.size - 1;
+      (match prev with
+       | Empty -> ()
+       | Cons prev_cell -> prev_cell.next <- next);
+      Some cell.data
+    end else
+      (find_and_remove_after [@tailcall]) tbl key curr next
+
+(** Removes the newest binding equal to [key] in [tbl] and returns [Some old_data],
+    or returns [None] if [key] was unbound (OCaml 5.5+).
+    @param tbl Target hash table.
+    @param key Key to remove once.
+    @return Previous bound value if present. *)
+let find_and_remove (tbl : ('a, 'b) t) (key : 'a) : 'b option =
+  let d = tbl.data in
+  let i = key_index tbl.seed (Array.length d) key in
+  let head = Array.unsafe_get d i in
+  match head with
+  | Empty -> None
+  | Cons cell ->
+    if cell.key == key || cell.key = key then begin
+      tbl.size <- tbl.size - 1;
+      Array.unsafe_set d i cell.next;
+      Some cell.data
+    end else
+      find_and_remove_after tbl key head cell.next
+
 (** Tail-recursive lookup fallback for bucket chains of depth 3 or greater.
     @param key Lookup key.
     @param b Bucket chain tail starting at the 3rd cell.
@@ -477,6 +520,62 @@ let replace (tbl : ('a, 'b) t) (key : 'a) (data : 'b) : unit =
       tbl.size <- new_size;
       if new_size > nb lsl 1 then resize tbl
     end
+
+(** Replaces the newest binding of [key] in place along [b], returning [Some old_data] if found.
+    @param key Lookup key.
+    @param data Replacement value.
+    @param b Bucket chain.
+    @return Previous bound value if found. *)
+let rec find_and_replace_in_bucket
+    (key : 'a)
+    (data : 'b)
+    (b : ('a, 'b) bucketlist) : 'b option =
+  match b with
+  | Empty -> None
+  | Cons cell ->
+    let k = cell.key in
+    if k == key || k = key then begin
+      let old = cell.data in
+      if k != key then cell.key <- key;
+      cell.data <- data;
+      Some old
+    end else
+      (find_and_replace_in_bucket [@tailcall]) key data cell.next
+
+(** Replaces the newest binding of [key] with [data] and returns [Some old_data],
+    or inserts [(key, data)] and returns [None] if [key] was unbound (OCaml 5.5+).
+    @param tbl Target hash table.
+    @param key Lookup key.
+    @param data Replacement value.
+    @return Previous bound value if present. *)
+let find_and_replace (tbl : ('a, 'b) t) (key : 'a) (data : 'b) : 'b option =
+  let d = tbl.data in
+  let nb = Array.length d in
+  let i = key_index tbl.seed nb key in
+  let l = Array.unsafe_get d i in
+  match l with
+  | Empty ->
+    Array.unsafe_set d i (Cons { key; data; next = Empty });
+    let new_size = tbl.size + 1 in
+    tbl.size <- new_size;
+    if new_size > nb lsl 1 then resize tbl;
+    None
+  | Cons cell ->
+    let k1 = cell.key in
+    if k1 == key || k1 = key then begin
+      let old = cell.data in
+      if k1 != key then cell.key <- key;
+      cell.data <- data;
+      Some old
+    end else (
+      match find_and_replace_in_bucket key data cell.next with
+      | Some _ as prev -> prev
+      | None ->
+        Array.unsafe_set d i (Cons { key; data; next = l });
+        let new_size = tbl.size + 1 in
+        tbl.size <- new_size;
+        if new_size > nb lsl 1 then resize tbl;
+        None)
 
 (** Tail-recursive membership fallback along deeper collision chains.
     @param key Lookup key.
@@ -672,141 +771,98 @@ let stats (tbl : ('a, 'b) t) : statistics =
     bucket_histogram = histo;
   }
 
-(** Advances pull cursor [(idx_ref, buck_ref)] to the next [(key, data)] pair in [tbl_data].
+(** Produces a persistent lazy sequence node stream of [(key, data)] pairs over [tbl_data].
     @param tbl_data Snapshot of bucket array.
     @param nb Length of [tbl_data].
-    @param idx_ref Mutable next bucket index.
-    @param buck_ref Mutable active bucket chain.
-    @return Next [Some (key, data)] or [None]. *)
-let rec next_seq_pair
+    @param idx Next bucket index to inspect when [buck] is exhausted.
+    @param buck Active bucket chain.
+    @return Persistent lazy sequence. *)
+let rec seq_pairs_of_buckets
     (tbl_data : ('a, 'b) bucketlist array)
     (nb : int)
-    (idx_ref : int ref)
-    (buck_ref : ('a, 'b) bucketlist ref) : ('a * 'b) option =
-  match !buck_ref with
+    (idx : int)
+    (buck : ('a, 'b) bucketlist) () : ('a * 'b) Seq.node =
+  match buck with
   | Cons { key; data; next } ->
-    buck_ref := next;
-    Some (key, data)
+    Seq.Cons ((key, data), seq_pairs_of_buckets tbl_data nb idx next)
   | Empty ->
-    let i = !idx_ref in
-    if i >= nb then
-      None
-    else begin
-      idx_ref := i + 1;
-      buck_ref := Array.unsafe_get tbl_data i;
-      (next_seq_pair [@tailcall]) tbl_data nb idx_ref buck_ref
-    end
+    if idx >= nb then
+      Seq.Nil
+    else
+      seq_pairs_of_buckets tbl_data nb (idx + 1) (Array.unsafe_get tbl_data idx) ()
 
-(** Advances pull cursor [(idx_ref, buck_ref)] to the next key in [tbl_data].
+(** Produces a persistent lazy sequence node stream of keys over [tbl_data].
     @param tbl_data Snapshot of bucket array.
     @param nb Length of [tbl_data].
-    @param idx_ref Mutable next bucket index.
-    @param buck_ref Mutable active bucket chain.
-    @return Next [Some key] or [None]. *)
-let rec next_seq_key
+    @param idx Next bucket index to inspect when [buck] is exhausted.
+    @param buck Active bucket chain.
+    @return Persistent lazy key sequence. *)
+let rec seq_keys_of_buckets
     (tbl_data : ('a, 'b) bucketlist array)
     (nb : int)
-    (idx_ref : int ref)
-    (buck_ref : ('a, 'b) bucketlist ref) : 'a option =
-  match !buck_ref with
+    (idx : int)
+    (buck : ('a, 'b) bucketlist) () : 'a Seq.node =
+  match buck with
   | Cons { key; next; _ } ->
-    buck_ref := next;
-    Some key
+    Seq.Cons (key, seq_keys_of_buckets tbl_data nb idx next)
   | Empty ->
-    let i = !idx_ref in
-    if i >= nb then
-      None
-    else begin
-      idx_ref := i + 1;
-      buck_ref := Array.unsafe_get tbl_data i;
-      (next_seq_key [@tailcall]) tbl_data nb idx_ref buck_ref
-    end
+    if idx >= nb then
+      Seq.Nil
+    else
+      seq_keys_of_buckets tbl_data nb (idx + 1) (Array.unsafe_get tbl_data idx) ()
 
-(** Advances pull cursor [(idx_ref, buck_ref)] to the next value in [tbl_data].
+(** Produces a persistent lazy sequence node stream of values over [tbl_data].
     @param tbl_data Snapshot of bucket array.
     @param nb Length of [tbl_data].
-    @param idx_ref Mutable next bucket index.
-    @param buck_ref Mutable active bucket chain.
-    @return Next [Some data] or [None]. *)
-let rec next_seq_value
+    @param idx Next bucket index to inspect when [buck] is exhausted.
+    @param buck Active bucket chain.
+    @return Persistent lazy value sequence. *)
+let rec seq_values_of_buckets
     (tbl_data : ('a, 'b) bucketlist array)
     (nb : int)
-    (idx_ref : int ref)
-    (buck_ref : ('a, 'b) bucketlist ref) : 'b option =
-  match !buck_ref with
+    (idx : int)
+    (buck : ('a, 'b) bucketlist) () : 'b Seq.node =
+  match buck with
   | Cons { data; next; _ } ->
-    buck_ref := next;
-    Some data
+    Seq.Cons (data, seq_values_of_buckets tbl_data nb idx next)
   | Empty ->
-    let i = !idx_ref in
-    if i >= nb then
-      None
-    else begin
-      idx_ref := i + 1;
-      buck_ref := Array.unsafe_get tbl_data i;
-      (next_seq_value [@tailcall]) tbl_data nb idx_ref buck_ref
-    end
+    if idx >= nb then
+      Seq.Nil
+    else
+      seq_values_of_buckets tbl_data nb (idx + 1) (Array.unsafe_get tbl_data idx) ()
 
 (** Produces a lazy sequence of [(key, data)] pairs over [tbl].
     @param tbl Source hash table.
     @return Lazy binding sequence. *)
 let to_seq (tbl : ('a, 'b) t) : ('a * 'b) Seq.t =
   let tbl_data = tbl.data in
-  let nb = Array.length tbl_data in
-  fun () ->
-    let idx_ref = ref 0 in
-    let buck_ref = ref Empty in
-    fun () -> next_seq_pair tbl_data nb idx_ref buck_ref
+  seq_pairs_of_buckets tbl_data (Array.length tbl_data) 0 Empty
 
 (** Produces a lazy sequence of keys over [tbl].
     @param tbl Source hash table.
     @return Lazy key sequence. *)
 let to_seq_keys (tbl : ('a, 'b) t) : 'a Seq.t =
   let tbl_data = tbl.data in
-  let nb = Array.length tbl_data in
-  fun () ->
-    let idx_ref = ref 0 in
-    let buck_ref = ref Empty in
-    fun () -> next_seq_key tbl_data nb idx_ref buck_ref
+  seq_keys_of_buckets tbl_data (Array.length tbl_data) 0 Empty
 
 (** Produces a lazy sequence of values over [tbl].
     @param tbl Source hash table.
     @return Lazy value sequence. *)
 let to_seq_values (tbl : ('a, 'b) t) : 'b Seq.t =
   let tbl_data = tbl.data in
-  let nb = Array.length tbl_data in
-  fun () ->
-    let idx_ref = ref 0 in
-    let buck_ref = ref Empty in
-    fun () -> next_seq_value tbl_data nb idx_ref buck_ref
+  seq_values_of_buckets tbl_data (Array.length tbl_data) 0 Empty
 
 (** Adds each binding from [s] into [tbl] via {!add}.
     @param tbl Target hash table.
     @param s Source binding sequence. *)
 let add_seq (tbl : ('a, 'b) t) (s : ('a * 'b) Seq.t) : unit =
-  let next = s () in
-  let rec loop () : unit =
-    match next () with
-    | None -> ()
-    | Some (k, v) ->
-      add tbl k v;
-      loop ()
-  in
-  loop ()
+  Seq.iter (fun (k, v) -> add tbl k v) s
 
 (** Inserts each binding from [s] into [tbl] via {!replace}.
     @param tbl Target hash table.
     @param s Source binding sequence. *)
 let replace_seq (tbl : ('a, 'b) t) (s : ('a * 'b) Seq.t) : unit =
-  let next = s () in
-  let rec loop () : unit =
-    match next () with
-    | None -> ()
-    | Some (k, v) ->
-      replace tbl k v;
-      loop ()
-  in
-  loop ()
+  Seq.iter (fun (k, v) -> replace tbl k v) s
 
 (** Builds a fresh hash table from [s] via {!replace_seq}.
     @param s Source binding sequence.
@@ -860,6 +916,11 @@ module type S = sig
       @param tbl Target table.
       @param k Key to remove once. *)
   val remove : 'a t -> key -> unit
+  (** Removes newest binding for key and returns its previous value.
+      @param tbl Target table.
+      @param k Key to remove once.
+      @return Previous bound value if present. *)
+  val find_and_remove : 'a t -> key -> 'a option
   (** Finds newest binding or raises [Not_found].
       @param tbl Source table.
       @param k Lookup key.
@@ -880,6 +941,12 @@ module type S = sig
       @param k Lookup key.
       @param v Replacement value. *)
   val replace : 'a t -> key -> 'a -> unit
+  (** Replaces newest binding or inserts, returning any previous bound value.
+      @param tbl Target table.
+      @param k Lookup key.
+      @param v Replacement value.
+      @return Previous bound value if present. *)
+  val find_and_replace : 'a t -> key -> 'a -> 'a option
   (** Membership test.
       @param tbl Source table.
       @param k Lookup key.
@@ -979,6 +1046,11 @@ module type SeededS = sig
       @param tbl Target table.
       @param k Key to remove once. *)
   val remove : 'a t -> key -> unit
+  (** Removes newest binding for key and returns its previous value.
+      @param tbl Target table.
+      @param k Key to remove once.
+      @return Previous bound value if present. *)
+  val find_and_remove : 'a t -> key -> 'a option
   (** Finds newest binding or raises [Not_found].
       @param tbl Source table.
       @param k Lookup key.
@@ -999,6 +1071,12 @@ module type SeededS = sig
       @param k Lookup key.
       @param v Replacement value. *)
   val replace : 'a t -> key -> 'a -> unit
+  (** Replaces newest binding or inserts, returning any previous bound value.
+      @param tbl Target table.
+      @param k Lookup key.
+      @param v Replacement value.
+      @return Previous bound value if present. *)
+  val find_and_replace : 'a t -> key -> 'a -> 'a option
   (** Membership test.
       @param tbl Source table.
       @param k Lookup key.
@@ -1269,6 +1347,49 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
         end else
           m_remove_after tbl key head cell.next
 
+    (** Unlinks the first cell after [prev] matching [key] under [H.equal] and returns [Some old_data].
+        @param tbl Target table.
+        @param key Key to remove once.
+        @param prev Predecessor [Cons] cell.
+        @param curr Candidate cell.
+        @return Previous bound value if removed. *)
+    let rec m_find_and_remove_after
+        (tbl : 'a t)
+        (key : key)
+        (prev : 'a bucketlist)
+        (curr : 'a bucketlist) : 'a option =
+      match curr with
+      | Empty -> None
+      | Cons cell ->
+        let next = cell.next in
+        if H.equal cell.key key then begin
+          tbl.m_size <- tbl.m_size - 1;
+          (match prev with
+           | Empty -> ()
+           | Cons prev_cell -> prev_cell.next <- next);
+          Some cell.data
+        end else
+          (m_find_and_remove_after [@tailcall]) tbl key curr next
+
+    (** Removes the newest binding matching [H.equal _ key] and returns [Some old_data],
+        or returns [None] if unbound.
+        @param tbl Target table.
+        @param key Key to remove once.
+        @return Previous bound value if present. *)
+    let find_and_remove (tbl : 'a t) (key : key) : 'a option =
+      let d = tbl.m_data in
+      let i = kindex tbl.m_seed (Array.length d) key in
+      let head = Array.unsafe_get d i in
+      match head with
+      | Empty -> None
+      | Cons cell ->
+        if H.equal cell.key key then begin
+          tbl.m_size <- tbl.m_size - 1;
+          Array.unsafe_set d i cell.next;
+          Some cell.data
+        end else
+          m_find_and_remove_after tbl key head cell.next
+
     (** Tail-recursive lookup fallback along chains of depth 3 or greater.
         @param key Lookup key.
         @param b Remaining bucket chain.
@@ -1406,6 +1527,62 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
           tbl.m_size <- new_size;
           if new_size > nb lsl 1 then m_resize tbl
         end
+
+    (** Updates the newest matching cell in [b] in place and returns [Some old_data].
+        @param key Lookup key.
+        @param data Replacement value.
+        @param b Bucket chain.
+        @return Previous bound value if found. *)
+    let rec find_and_replace_custom
+        (key : key)
+        (data : 'a)
+        (b : 'a bucketlist) : 'a option =
+      match b with
+      | Empty -> None
+      | Cons cell ->
+        let k = cell.key in
+        if H.equal k key then begin
+          let old = cell.data in
+          if k != key then cell.key <- key;
+          cell.data <- data;
+          Some old
+        end else
+          (find_and_replace_custom [@tailcall]) key data cell.next
+
+    (** Replaces newest binding of [key] and returns [Some old_data], or inserts
+        [(key, data)] and returns [None].
+        @param tbl Target table.
+        @param key Lookup key.
+        @param data Replacement value.
+        @return Previous bound value if present. *)
+    let find_and_replace (tbl : 'a t) (key : key) (data : 'a) : 'a option =
+      let d = tbl.m_data in
+      let nb = Array.length d in
+      let i = kindex tbl.m_seed nb key in
+      let l = Array.unsafe_get d i in
+      match l with
+      | Empty ->
+        Array.unsafe_set d i (Cons { key; data; next = Empty });
+        let new_size = tbl.m_size + 1 in
+        tbl.m_size <- new_size;
+        if new_size > nb lsl 1 then m_resize tbl;
+        None
+      | Cons cell ->
+        let k1 = cell.key in
+        if H.equal k1 key then begin
+          let old = cell.data in
+          if k1 != key then cell.key <- key;
+          cell.data <- data;
+          Some old
+        end else (
+          match find_and_replace_custom key data cell.next with
+          | Some _ as prev -> prev
+          | None ->
+            Array.unsafe_set d i (Cons { key; data; next = l });
+            let new_size = tbl.m_size + 1 in
+            tbl.m_size <- new_size;
+            if new_size > nb lsl 1 then m_resize tbl;
+            None)
 
     (** Tail-recursive membership fallback along deeper collision chains.
         @param key Lookup key.
@@ -1581,141 +1758,98 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
         bucket_histogram = histo;
       }
 
-    (** Advances pull cursor [(idx_ref, buck_ref)] to the next [(key, data)] pair in [d].
+    (** Produces a persistent lazy sequence node stream of [(key, data)] pairs over [d].
         @param d Snapshot of bucket array.
         @param nb Length of [d].
-        @param idx_ref Mutable next bucket index.
-        @param buck_ref Mutable active bucket chain.
-        @return Next [Some (key, data)] or [None]. *)
-    let rec m_next_seq_pair
+        @param idx Next bucket index when [buck] is exhausted.
+        @param buck Active bucket chain.
+        @return Persistent lazy sequence. *)
+    let rec m_seq_pairs
         (d : 'a bucketlist array)
         (nb : int)
-        (idx_ref : int ref)
-        (buck_ref : 'a bucketlist ref) : (key * 'a) option =
-      match !buck_ref with
+        (idx : int)
+        (buck : 'a bucketlist) () : (key * 'a) Seq.node =
+      match buck with
       | Cons { key; data; next } ->
-        buck_ref := next;
-        Some (key, data)
+        Seq.Cons ((key, data), m_seq_pairs d nb idx next)
       | Empty ->
-        let i = !idx_ref in
-        if i >= nb then
-          None
-        else begin
-          idx_ref := i + 1;
-          buck_ref := Array.unsafe_get d i;
-          (m_next_seq_pair [@tailcall]) d nb idx_ref buck_ref
-        end
+        if idx >= nb then
+          Seq.Nil
+        else
+          m_seq_pairs d nb (idx + 1) (Array.unsafe_get d idx) ()
 
-    (** Advances pull cursor [(idx_ref, buck_ref)] to the next key in [d].
+    (** Produces a persistent lazy sequence node stream of keys over [d].
         @param d Snapshot of bucket array.
         @param nb Length of [d].
-        @param idx_ref Mutable next bucket index.
-        @param buck_ref Mutable active bucket chain.
-        @return Next [Some key] or [None]. *)
-    let rec m_next_seq_key
+        @param idx Next bucket index when [buck] is exhausted.
+        @param buck Active bucket chain.
+        @return Persistent lazy key sequence. *)
+    let rec m_seq_keys
         (d : 'a bucketlist array)
         (nb : int)
-        (idx_ref : int ref)
-        (buck_ref : 'a bucketlist ref) : key option =
-      match !buck_ref with
+        (idx : int)
+        (buck : 'a bucketlist) () : key Seq.node =
+      match buck with
       | Cons { key; next; _ } ->
-        buck_ref := next;
-        Some key
+        Seq.Cons (key, m_seq_keys d nb idx next)
       | Empty ->
-        let i = !idx_ref in
-        if i >= nb then
-          None
-        else begin
-          idx_ref := i + 1;
-          buck_ref := Array.unsafe_get d i;
-          (m_next_seq_key [@tailcall]) d nb idx_ref buck_ref
-        end
+        if idx >= nb then
+          Seq.Nil
+        else
+          m_seq_keys d nb (idx + 1) (Array.unsafe_get d idx) ()
 
-    (** Advances pull cursor [(idx_ref, buck_ref)] to the next value in [d].
+    (** Produces a persistent lazy sequence node stream of values over [d].
         @param d Snapshot of bucket array.
         @param nb Length of [d].
-        @param idx_ref Mutable next bucket index.
-        @param buck_ref Mutable active bucket chain.
-        @return Next [Some data] or [None]. *)
-    let rec m_next_seq_value
+        @param idx Next bucket index when [buck] is exhausted.
+        @param buck Active bucket chain.
+        @return Persistent lazy value sequence. *)
+    let rec m_seq_values
         (d : 'a bucketlist array)
         (nb : int)
-        (idx_ref : int ref)
-        (buck_ref : 'a bucketlist ref) : 'a option =
-      match !buck_ref with
+        (idx : int)
+        (buck : 'a bucketlist) () : 'a Seq.node =
+      match buck with
       | Cons { data; next; _ } ->
-        buck_ref := next;
-        Some data
+        Seq.Cons (data, m_seq_values d nb idx next)
       | Empty ->
-        let i = !idx_ref in
-        if i >= nb then
-          None
-        else begin
-          idx_ref := i + 1;
-          buck_ref := Array.unsafe_get d i;
-          (m_next_seq_value [@tailcall]) d nb idx_ref buck_ref
-        end
+        if idx >= nb then
+          Seq.Nil
+        else
+          m_seq_values d nb (idx + 1) (Array.unsafe_get d idx) ()
 
     (** Returns a lazy sequence of bindings in [tbl].
         @param tbl Source table.
         @return Lazy binding sequence. *)
     let to_seq (tbl : 'a t) : (key * 'a) Seq.t =
       let d = tbl.m_data in
-      let nb = Array.length d in
-      fun () ->
-        let idx_ref = ref 0 in
-        let buck_ref = ref Empty in
-        fun () -> m_next_seq_pair d nb idx_ref buck_ref
+      m_seq_pairs d (Array.length d) 0 Empty
 
     (** Returns a lazy sequence of keys in [tbl].
         @param tbl Source table.
         @return Lazy key sequence. *)
     let to_seq_keys (tbl : 'a t) : key Seq.t =
       let d = tbl.m_data in
-      let nb = Array.length d in
-      fun () ->
-        let idx_ref = ref 0 in
-        let buck_ref = ref Empty in
-        fun () -> m_next_seq_key d nb idx_ref buck_ref
+      m_seq_keys d (Array.length d) 0 Empty
 
     (** Returns a lazy sequence of values in [tbl].
         @param tbl Source table.
         @return Lazy value sequence. *)
     let to_seq_values (tbl : 'a t) : 'a Seq.t =
       let d = tbl.m_data in
-      let nb = Array.length d in
-      fun () ->
-        let idx_ref = ref 0 in
-        let buck_ref = ref Empty in
-        fun () -> m_next_seq_value d nb idx_ref buck_ref
+      m_seq_values d (Array.length d) 0 Empty
 
     (** Adds each binding from [s] into [tbl].
         @param tbl Target table.
         @param s Source binding sequence. *)
     let add_seq (tbl : 'a t) (s : (key * 'a) Seq.t) : unit =
-      let next = s () in
-      let rec loop () : unit =
-        match next () with
-        | None -> ()
-        | Some (k, v) ->
-          add tbl k v;
-          loop ()
-      in
-      loop ()
+      Seq.iter (fun (k, v) -> add tbl k v) s
 
     (** Replaces each binding from [s] in [tbl].
         @param tbl Target table.
         @param s Source binding sequence. *)
     let replace_seq (tbl : 'a t) (s : (key * 'a) Seq.t) : unit =
-      let next = s () in
-      let rec loop () : unit =
-        match next () with
-        | None -> ()
-        | Some (k, v) ->
-          replace tbl k v;
-          loop ()
-      in
-      loop ()
+      Seq.iter (fun (k, v) -> replace tbl k v) s
 
     (** Creates a fresh table populated from [s].
         @param s Source binding sequence.
@@ -1772,6 +1906,13 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
       @param k Key to remove once. *)
   let remove (tbl : 'a t) (k : key) : unit = Impl.remove (to_impl tbl) k
 
+  (** Removes the newest binding matching [k] and returns [Some old_val], or [None].
+      @param tbl Target table.
+      @param k Key to remove once.
+      @return Previous bound value if present. *)
+  let find_and_remove (tbl : 'a t) (k : key) : 'a option =
+    Impl.find_and_remove (to_impl tbl) k
+
   (** Finds the newest value bound to [k] or raises [Not_found].
       @param tbl Source table.
       @param k Lookup key.
@@ -1795,6 +1936,14 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
       @param k Lookup key.
       @param v Replacement value. *)
   let replace (tbl : 'a t) (k : key) (v : 'a) : unit = Impl.replace (to_impl tbl) k v
+
+  (** Replaces the newest binding of [k] or inserts [(k, v)], returning any previous value.
+      @param tbl Target table.
+      @param k Lookup key.
+      @param v Replacement value.
+      @return Previous bound value if present. *)
+  let find_and_replace (tbl : 'a t) (k : key) (v : 'a) : 'a option =
+    Impl.find_and_replace (to_impl tbl) k v
 
   (** Tests whether [k] is bound in [tbl].
       @param tbl Source table.
@@ -1908,6 +2057,9 @@ module Make (H : HashedType) : S with type key = H.t = struct
   (** Removes the newest binding of a key. *)
   let remove : 'a t -> key -> unit = Base.remove
 
+  (** Removes the newest binding of a key and returns its previous value. *)
+  let find_and_remove : 'a t -> key -> 'a option = Base.find_and_remove
+
   (** Finds the newest binding of a key, raising [Not_found] if unbound. *)
   let find : 'a t -> key -> 'a = Base.find
 
@@ -1919,6 +2071,9 @@ module Make (H : HashedType) : S with type key = H.t = struct
 
   (** Replaces the newest binding of a key or inserts a new one. *)
   let replace : 'a t -> key -> 'a -> unit = Base.replace
+
+  (** Replaces the newest binding of a key or inserts a new one, returning any previous value. *)
+  let find_and_replace : 'a t -> key -> 'a -> 'a option = Base.find_and_replace
 
   (** Tests whether a key is bound. *)
   let mem : 'a t -> key -> bool = Base.mem

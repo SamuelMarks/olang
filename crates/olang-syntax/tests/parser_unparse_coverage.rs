@@ -11,7 +11,12 @@ use olang_syntax::{
         IndexBracket, InjectivityFlag, InterfaceUnit, MutableFlag, OverrideFlag, PolyVariantKind,
         PresenceFlag, PrivateFlag, RecFlag, Variance, VirtualFlag,
     },
+    format::{
+        format_implementation_with_comments, format_interface_with_comments,
+        format_ocaml_source_preserving_comments,
+    },
     parser::{parse_implementation, parse_interface},
+    source_map::SourceMap,
     unparse::{
         parse_and_unparse_implementation, parse_and_unparse_interface, unparse_implementation,
         unparse_interface,
@@ -173,8 +178,17 @@ fn ast_flag_enums_and_arena_out_of_bounds_errors_covered() -> OlangResult<()> {
         arena: AstArena::new(),
         items: vec![SigItemId::new(99)],
     };
+    let empty_sm = SourceMap::new(Path::new("oob.ml"), "");
     check(unparse_implementation(&bad_ml).is_err(), "unparse ml oob")?;
-    check(unparse_interface(&bad_mli).is_err(), "unparse mli oob")
+    check(unparse_interface(&bad_mli).is_err(), "unparse mli oob")?;
+    check(
+        format_implementation_with_comments(None, &bad_ml, &[], &empty_sm).is_err(),
+        "format ml oob",
+    )?;
+    check(
+        format_interface_with_comments(None, &bad_mli, &[], &empty_sm).is_err(),
+        "format mli oob",
+    )
 }
 
 /// Exercises every `TypeExpr`, `TypeDecl`, `TypeExtension`, `ExceptionDecl`, and `ExternalDecl` form.
@@ -216,9 +230,14 @@ type pv_empty = [ ]
 type pkg1 = (module S)
 type pkg2 = (module M.N.S with type t = int and type M.u = string)
 
-type (+'a, -'b, !'c, +!'d, -!'e, _) variance_params = unit
-type !'a inj_single_param = 'a
-type 'a single_param = 'a
+type (+'a, -'b, !'c, +!'d, -!'e, !+'f, !-'g, + !'h, - !'i, ! +'j, ! -'k, _) variance_params = unit
+type !'a_1' inj_single_param = 'a_1'
+type 'foo_1' primed_param = 'foo_1'
+type 'a'' double_primed_param = 'a''
+type[@type_attr] nonrec[@nonrec_attr] attr_t1 = int and[@and_attr] attr_t2 = string
+type[@ext_lead_attr] exn += AttrExt of int
+{%%quoted_item_ext|raw item payload|}
+{%%quoted_delim_ext λ|utf8 payload|λ}
 type priv_alias = private int
 type open_ext = ..
 type priv_open_ext = private ..
@@ -307,7 +326,10 @@ let test_pats x =
   | (module M) -> 14
   | (module _ : S with type t = int) -> 15
   | M.(a, b) -> a + b
+  | M.() -> 0
   | M.N.[a; b] -> a + b
+  | M.[| a; b |] -> a + b
+  | M.{ f1 = a; _ } -> a
   | effect (Ping n), k when n > 0 -> n
   | exception ExBare -> 16
   | _ -> .
@@ -420,9 +442,24 @@ let expr_suite r arr str ba obj packed =
     let n_ops = ("a" ^ "b", 2 ** 3, 9 * 3 / 2 % 2 + 4 - 1) in
     let kw_ops = (7 mod 3) land (1 lor 2) lxor (1 lsl 2) lsr 1 asr 1 in
     let open_rhs = 1 + let z = 2 in z in
-    (M.(), M.(a + b), M.N.( + ), M.N.Ctor, Ctor 1, `Tag, `Tag 1, b_ops, n_ops, kw_ops, open_rhs)
+    (M.(), M.(a + b), M.[a; b], M.[| a; b |], M.{ fa = 1 }, M.{< vz = 1 >}, M.begin a; b end, M.N.( + ), M.N.Ctor, Ctor 1, `Tag, `Tag 1, b_ops, n_ops, kw_ops, open_rhs, 2 ** 3 #+ 4 ## 5)
   in
-  (tried, tup, lst, arrs, loc, seq_b, casts, mcall, inst, imm1, imm2, pk1, pk2, ops)
+  let ppx_and_attrs =
+    let%lwt lx = 1 and%lwt ly = 2 in
+    let%ext open M in
+    let f_ppx = fun%lwt[@fun_a] z -> z in
+    let fn_ppx = function%lwt[@fn_a] | 0 -> 1 | n -> n in
+    let m_ppx = match%lwt[@match_a] lx with | 0 -> ly | n -> n in
+    let t_ppx = try%lwt[@try_a] m_ppx with | _ -> 0 in
+    let i_ppx = if%lwt[@if_a] true then t_ppx else 0 in
+    let b1 = begin%b_ext end in
+    let b2 = begin%b_ext[@b_a] i_ppx end in
+    let b3 = begin[@b_unit_a] end in
+    let q_ext = {%sql|SELECT 1|} in
+    let q_utf8 = {λ|hello|λ} in
+    (f_ppx, fn_ppx, b1, b2, b3, q_ext, q_utf8)
+  in
+  (tried, tup, lst, arrs, loc, seq_b, casts, mcall, inst, imm1, imm2, pk1, pk2, ops, ppx_and_attrs)
 "#;
     verify_ml_roundtrip("exprs_full.ml", src)
 }
@@ -435,6 +472,15 @@ let expr_suite r arr str ba obj packed =
 fn modules_functors_classes_and_interfaces_roundtrip() -> OlangResult<()> {
     let impl_source = r"
 module Empty = struct end
+module[@mod_lead_attr] AttrMod = Empty
+module%ppx_m PpxMod = Empty
+module%ppx_mt type PpxMT = sig end
+module%ppx_mr rec PpxRA : sig end = struct end
+module[@mt_lead1] type[@mt_lead2] AttrMT = sig end
+module[@mr_lead1] rec[@mr_lead2] AttrRA : sig end = struct end and[@mr_and] AttrRB : sig end = struct end
+let%ppx_top ppx_v = 1 and%ppx_top ppx_v2 = 2
+let%ppx_top_in ppx_x = 1 in ppx_x
+let%ppx_top_open open Empty in 1
 module _ = Empty
 module FunM () (X : S) (_ : S) : R = functor () (Y : S) -> (Empty : S)
 module AppM = FunM () (Empty) ((val packed)) ((val packed : S with type t = int)) ((Empty))
@@ -485,6 +531,7 @@ and ct2 = M.plain_ct
 [%%sig_ext: int] [@@sig_ext_attr]
 
 val v_id : int [@@val_attr]
+val[@val_post_attr] v_post : int
 val ( + ) : int -> int -> int
 external ext_s : int -> int = "c_s"
 
@@ -494,10 +541,13 @@ type exn += SigExt of int
 exception SigExn of string
 
 module SubM () (X : S) : S [@@m_attr]
+module[@m_post] SubPost : S
 module _ : S
 module AliasM = M.N.Target
 module rec SRecA : S and SRecB : M.S
+module[@sr_post1] rec[@sr_post2] SRecC : S
 module type SubS = sig val k : int end [@@ms_attr]
+module[@ms_post1] type[@ms_post2] SubSPost = sig end
 module type lower_abs
 
 open M.N [@@so_attr]
@@ -537,9 +587,12 @@ fn parser_rejects_malformed_constructs_cleanly() -> OlangResult<()> {
         "type t = x:int",
         "type t = (+) a",
         "type (int) t = int",
-        "type !+ 'a t = 'a",
+        "type !* 'a t = 'a",
+        "type ! * 'a t = 'a",
+        "type + !* 'a t = 'a",
         "type ('a, *) t = 'a",
-        "type ('a, !+ 'b) t = 'a",
+        "type ('a, !* 'b) t = 'a",
+        "let% 42 = 1",
         "type t = < m : int +",
         "type t = [< `A + ]",
         "type t = [ `A of int + ]",
@@ -590,4 +643,58 @@ fn parser_rejects_malformed_constructs_cleanly() -> OlangResult<()> {
         check(parse_interface(p_mli, snippet).is_err(), snippet)?;
     }
     Ok(())
+}
+
+/// Exercises `format_ocaml_source_preserving_comments` across shebangs, `.ml`/`.mli`, comments, and errors.
+///
+/// # Errors
+/// Returns [`OlangError`] if comment preservation, idempotence, or error diagnostics fail.
+#[test]
+fn formatter_preserves_shebangs_and_comments_idempotently() -> OlangResult<()> {
+    let impl_src = concat!(
+        "#!/usr/bin/env ocaml\n",
+        "(** Top module documentation. *)\n",
+        "(* Nested (* \"*)\" {|*)|} *) comment *)\n",
+        "let a = 1 + 2 (* trailing on a *)\n",
+        "let b = 3 let c = (* inside c *) 4 (* trailing on c *)\n",
+        "(* Footer comment *)\n",
+    );
+    let impl_path = Path::new("script.ml");
+    let f1 = format_ocaml_source_preserving_comments(impl_path, impl_src)?;
+    let f2 = format_ocaml_source_preserving_comments(impl_path, &f1)?;
+    check(
+        f1 == f2
+            && f1.starts_with("#!/usr/bin/env ocaml\n")
+            && f1.contains("(** Top module documentation. *)\n")
+            && f1.contains("let a = ( + ) 1 2;; (* trailing on a *)\n")
+            && f1.contains("(* inside c *)\nlet c = 4;; (* trailing on c *)\n")
+            && f1.ends_with("(* Footer comment *)\n"),
+        "ml formatter preserves shebang and all comment positions idempotently",
+    )?;
+
+    let intf_src = "(** Interface doc *)\nval x : int (* x doc *)\n(* end mli *)\n";
+    let intf_path = Path::new("api.mli");
+    let mf1 = format_ocaml_source_preserving_comments(intf_path, intf_src)?;
+    let mf2 = format_ocaml_source_preserving_comments(intf_path, &mf1)?;
+    check(
+        mf1 == mf2
+            && mf1.contains("(** Interface doc *)\n")
+            && mf1.contains("val x : int;; (* x doc *)\n")
+            && mf1.ends_with("(* end mli *)\n"),
+        "mli formatter preserves comments idempotently",
+    )?;
+
+    let empty_f = format_ocaml_source_preserving_comments(impl_path, "")?;
+    let only_comments = format_ocaml_source_preserving_comments(impl_path, "(* solo *)")?;
+    check(
+        empty_f.is_empty() && only_comments == "(* solo *)\n",
+        "empty and comment-only files format cleanly",
+    )?;
+
+    check(
+        format_ocaml_source_preserving_comments(impl_path, "(* unclosed").is_err()
+            && format_ocaml_source_preserving_comments(impl_path, "let = 1").is_err()
+            && format_ocaml_source_preserving_comments(intf_path, "let x = 1").is_err(),
+        "formatter propagates lexical and .ml/.mli syntax errors",
+    )
 }

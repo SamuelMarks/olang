@@ -315,20 +315,24 @@ fn ffi_named_value_infix_closure_alloc_stack_lazy_and_promote() -> OlangResult<(
     }
 }
 
-/// Covers `caml_ba_create`, metadata queries, and all 13 `caml_ba_kind`s.
+/// Covers `caml_ba_create`, metadata queries, and all 14 `caml_ba_kind`s (`0x00..=0x0D`).
 ///
 /// # Errors
 /// Returns [`OlangError`] if any `Bigarray` scalar read/write or metadata check fails.
 #[test]
 fn bigarray_create_metadata_and_all_kinds_covered() -> OlangResult<()> {
-    // SAFETY: Allocating boxed scalars and invoking `caml_ba_*` stdlib primitives.
-    let (f_val, i32_val, i64_val, nat_val) = unsafe {
+    // SAFETY: Allocating boxed scalars (`float`, `int32`, `int64`, `nativeint`, and 2-float `Complex.t`) and invoking `caml_ba_*`.
+    let (f_val, i32_val, i64_val, nat_val, cplx_val) = unsafe {
         let _ = caml_domain_state_ptr();
+        let cplx = from_c_val(caml_alloc_shr(2, BlockTag::DoubleArray.to_byte()));
+        cplx.write_double_field(0, 1.5)?;
+        cplx.write_double_field(1, -2.25)?;
         (
             from_c_val(caml_copy_double(1.5)).raw().cast_signed(),
             from_c_val(caml_copy_int32(-123)).raw().cast_signed(),
             from_c_val(caml_copy_int64(456_789)).raw().cast_signed(),
             from_c_val(caml_copy_nativeint(-321)).raw().cast_signed(),
+            cplx.raw().cast_signed(),
         )
     };
 
@@ -342,7 +346,7 @@ fn bigarray_create_metadata_and_all_kinds_covered() -> OlangResult<()> {
     )?;
 
     let dims_1d = mk_int_array([2].as_slice());
-    let kind_samples: [(i64, i64); 13] = [
+    let kind_samples: [(i64, i64); 14] = [
         (0x00, f_val),
         (0x01, f_val),
         (0x02, tag_int(-5)),
@@ -353,9 +357,10 @@ fn bigarray_create_metadata_and_all_kinds_covered() -> OlangResult<()> {
         (0x07, i64_val),
         (0x08, tag_int(999)),
         (0x09, nat_val),
-        (0x0A, tag_int(0)),
+        (0x0A, cplx_val),
+        (0x0B, cplx_val),
         (0x0C, tag_int(65)),
-        (0x0D, tag_int(0x3C00)),
+        (0x0D, f_val),
     ];
     for (k_code, sample) in kind_samples {
         let ba = call_prim(
@@ -365,6 +370,20 @@ fn bigarray_create_metadata_and_all_kinds_covered() -> OlangResult<()> {
         let _ = call_prim("caml_ba_set_1", [ba, tag_int(0), sample].as_slice());
         let got = call_prim("caml_ba_get_1", [ba, tag_int(0)].as_slice());
         check(got != 0, "scalar get_1 non-null")?;
+        if k_code == 0x00 || k_code == 0x0D {
+            // SAFETY: `0x00` (`Float32`) and `0x0D` (`Float16`) return boxed `Double_tag` blocks.
+            let got_f = unsafe { RuntimeValue::from_raw(got.cast_unsigned()).read_double()? };
+            check((got_f - 1.5).abs() < 1e-6, "Float32/Float16 1.5 roundtrip")?;
+        } else if k_code == 0x0A || k_code == 0x0B {
+            // SAFETY: `0x0A` (`Complex32`) and `0x0B` (`Complex64`) return 2-float `Double_array_tag` blocks.
+            let got_rv = RuntimeValue::from_raw(got.cast_unsigned());
+            let re = unsafe { got_rv.read_double_field(0)? };
+            let im = unsafe { got_rv.read_double_field(1)? };
+            check(
+                (re - 1.5).abs() < 1e-6 && (im - (-2.25)).abs() < 1e-6,
+                "Complex32/Complex64 roundtrip",
+            )?;
+        }
     }
     bigarray_rank_2_3_and_generic_accessors_covered()
 }

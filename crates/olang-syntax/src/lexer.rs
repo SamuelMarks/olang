@@ -488,6 +488,15 @@ pub struct Token {
     pub span: SourceSpan,
 }
 
+/// Positioned OCaml `(* ... *)` or `(** ... *)` block comment captured during tokenization.
+#[derive(Clone, Debug)]
+pub struct Comment {
+    /// Exact comment text including outer `(*` and `*)` delimiters.
+    pub text: String,
+    /// Half-open byte span `[start, end)` in the preprocessed source buffer.
+    pub span: SourceSpan,
+}
+
 /// Reports whether `ch` belongs to OCaml's symbolic operator character class.
 ///
 /// # Arguments
@@ -507,7 +516,7 @@ fn is_operator_char(ch: char) -> bool {
 /// # Returns
 /// `true` if `ch` is a valid OCaml `letop` lead character.
 fn is_letop_lead(ch: char) -> bool {
-    "$&*+-/<=>@^|%".contains(ch)
+    "$&*+-/<=>@^|".contains(ch)
 }
 
 /// Constructs an [`OlangError::Lexical`] resolved at `byte_idx` via `source_map`.
@@ -545,23 +554,133 @@ const fn tok(kind: TokenKind, start: usize, end: usize) -> Token {
     }
 }
 
-/// Skips an arbitrarily nested `(* ... *)` OCaml block comment starting at `open_idx`.
+/// Scans a raw-string delimiter tag (`[a-z_]` and UTF-8 lowercase identifier start chars) starting at `delim_start`.
+///
+/// # Arguments
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `delim_start` - Starting byte index of the delimiter tag.
+///
+/// # Returns
+/// Exclusive end byte index of the delimiter tag.
+fn scan_raw_string_delim(source: &str, delim_start: usize) -> usize {
+    let mut cursor = delim_start;
+    let tail = source.get(delim_start..).unwrap_or_default();
+    for ch in tail.chars() {
+        if is_ocaml_lower_start(ch) {
+            cursor = cursor.saturating_add(ch.len_utf8());
+        } else {
+            break;
+        }
+    }
+    cursor
+}
+
+/// Scans for the matching closing `|{delim}}` of a raw string starting after `|` at `pipe_idx`.
+///
+/// # Arguments
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `pipe_idx` - Byte index of the opening `|`.
+/// * `delim` - Opening delimiter tag string.
+///
+/// # Returns
+/// `Some((body_string, next_byte_idx))` when `|{delim}}` is found, or `None` at EOF.
+fn find_raw_string_end(source: &str, pipe_idx: usize, delim: &str) -> Option<(String, usize)> {
+    let bytes = source.as_bytes();
+    let closing = format!("|{delim}}}");
+    let closing_bytes = closing.as_bytes();
+    let body_start = pipe_idx.saturating_add(1);
+    let mut cursor = body_start;
+    while cursor < bytes.len() {
+        if bytes
+            .get(cursor..cursor.saturating_add(closing_bytes.len()))
+            .is_some_and(|tail| tail == closing_bytes)
+        {
+            let body = source
+                .get(body_start..cursor)
+                .unwrap_or_default()
+                .to_owned();
+            return Some((body, cursor.saturating_add(closing_bytes.len())));
+        }
+        cursor = cursor.saturating_add(1);
+    }
+    None
+}
+
+/// Skips over a double-quoted `"..."` string literal inside a `(* ... *)` comment (handling `\\` and `\"`).
 ///
 /// # Arguments
 /// * `bytes` - Preprocessed UTF-8 byte buffer.
-/// * `open_idx` - Byte index of the outermost `(`.
-/// * `source_map` - [`SourceMap`] for error reporting.
+/// * `quote_idx` - Byte index of the opening `"`.
 ///
 /// # Returns
-/// Byte index immediately after the matching outermost `*)`.
+/// Byte index immediately after the closing `"`, or `bytes.len()` if EOF is reached first.
+fn skip_string_in_comment(bytes: &[u8], quote_idx: usize) -> usize {
+    let mut cursor = quote_idx.saturating_add(1);
+    while let Some(&b) = bytes.get(cursor) {
+        if b == b'"' {
+            return cursor.saturating_add(1);
+        }
+        if b == b'\\' {
+            cursor = cursor.saturating_add(2);
+        } else {
+            cursor = cursor.saturating_add(1);
+        }
+    }
+    bytes.len()
+}
+
+/// Skips over a `{delim|...|delim}` raw string inside a `(* ... *)` comment, or advances 1 byte for an ordinary `{`.
 ///
-/// # Errors
-/// Returns [`OlangError::Lexical`] if EOF is reached before the comment closes.
-fn skip_nested_comment(
-    bytes: &[u8],
-    open_idx: usize,
-    source_map: &SourceMap,
-) -> OlangResult<usize> {
+/// # Arguments
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `brace_idx` - Byte index of `{`.
+///
+/// # Returns
+/// `Some(next_idx)` after `|delim}` (or `brace_idx + 1` if not `{delim|`), or `None` if `{delim|` is unclosed at EOF.
+fn skip_brace_in_comment(source: &str, brace_idx: usize) -> Option<usize> {
+    let delim_start = brace_idx.saturating_add(1);
+    let pipe_idx = scan_raw_string_delim(source, delim_start);
+    if source.as_bytes().get(pipe_idx) != Some(&b'|') {
+        return Some(brace_idx.saturating_add(1));
+    }
+    let delim = source.get(delim_start..pipe_idx).unwrap_or_default();
+    find_raw_string_end(source, pipe_idx, delim).map(|(_, end)| end)
+}
+
+/// Skips a `'c'` or `'\c'` character literal inside a comment (so `'"'` never opens a string), or advances 1 byte for apostrophes.
+///
+/// # Arguments
+/// * `bytes` - Preprocessed UTF-8 byte buffer.
+/// * `quote_idx` - Byte index of `'`.
+///
+/// # Returns
+/// Next byte index after the character literal or single apostrophe.
+fn skip_quote_in_comment(bytes: &[u8], quote_idx: usize) -> usize {
+    if bytes.get(quote_idx.saturating_add(1)) == Some(&b'\\')
+        && bytes.get(quote_idx.saturating_add(3)) == Some(&b'\'')
+    {
+        quote_idx.saturating_add(4)
+    } else if !matches!(
+        bytes.get(quote_idx.saturating_add(1)),
+        Some(b'\'' | 0x0A) | None
+    ) && bytes.get(quote_idx.saturating_add(2)) == Some(&b'\'')
+    {
+        quote_idx.saturating_add(3)
+    } else {
+        quote_idx.saturating_add(1)
+    }
+}
+
+/// Scans a nested `(* ... *)` comment while skipping `"..."`, `'c'`, and `{delim|...|delim}` literals.
+///
+/// # Arguments
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `open_idx` - Byte index of the outermost `(`.
+///
+/// # Returns
+/// `Some(end_idx)` after the matching outermost `*)`, or `None` if EOF is reached first.
+fn try_skip_comment_lexical(source: &str, open_idx: usize) -> Option<usize> {
+    let bytes = source.as_bytes();
     let mut cursor = open_idx.saturating_add(2);
     let mut depth: usize = 1;
     while cursor < bytes.len() {
@@ -572,17 +691,71 @@ fn skip_nested_comment(
             depth = depth.saturating_sub(1);
             cursor = cursor.saturating_add(2);
             if depth == 0 {
-                return Ok(cursor);
+                return Some(cursor);
+            }
+        } else if bytes.get(cursor) == Some(&b'"') {
+            cursor = skip_string_in_comment(bytes, cursor);
+        } else if bytes.get(cursor) == Some(&b'{') {
+            cursor = skip_brace_in_comment(source, cursor)?;
+        } else if bytes.get(cursor) == Some(&b'\'') {
+            cursor = skip_quote_in_comment(bytes, cursor);
+        } else {
+            cursor = cursor.saturating_add(1);
+        }
+    }
+    None
+}
+
+/// Fallback `(* ... *)` nesting scanner used when a prose comment contains an unpaired `"` or `{delim|`.
+///
+/// # Arguments
+/// * `bytes` - Preprocessed UTF-8 byte buffer.
+/// * `open_idx` - Byte index of the outermost `(`.
+///
+/// # Returns
+/// `Some(end_idx)` after the matching outermost `*)`, or `None` if the comment is unterminated.
+fn try_skip_comment_plain_nesting(bytes: &[u8], open_idx: usize) -> Option<usize> {
+    let mut cursor = open_idx.saturating_add(2);
+    let mut depth: usize = 1;
+    while cursor < bytes.len() {
+        if bytes.get(cursor..cursor.saturating_add(2)) == Some(b"(*") {
+            depth = depth.saturating_add(1);
+            cursor = cursor.saturating_add(2);
+        } else if bytes.get(cursor..cursor.saturating_add(2)) == Some(b"*)") {
+            depth = depth.saturating_sub(1);
+            cursor = cursor.saturating_add(2);
+            if depth == 0 {
+                return Some(cursor);
             }
         } else {
             cursor = cursor.saturating_add(1);
         }
     }
-    Err(lex_err(
-        source_map,
-        open_idx,
-        "unterminated (* ... *) block comment",
-    ))
+    None
+}
+
+/// Skips an arbitrarily nested `(* ... *)` OCaml block comment starting at `open_idx`.
+///
+/// Respects nested `(* ... *)`, double-quoted strings `"..."`, character literals `'"'`, and raw strings `{id|...|id}`.
+///
+/// # Arguments
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `open_idx` - Byte index of the outermost `(`.
+/// * `source_map` - [`SourceMap`] for error reporting.
+///
+/// # Returns
+/// Byte index immediately after the matching outermost `*)`.
+///
+/// # Errors
+/// Returns [`OlangError::Lexical`] if EOF is reached before the comment closes.
+fn skip_nested_comment(
+    source: &str,
+    open_idx: usize,
+    source_map: &SourceMap,
+) -> OlangResult<usize> {
+    try_skip_comment_lexical(source, open_idx)
+        .or_else(|| try_skip_comment_plain_nesting(source.as_bytes(), open_idx))
+        .ok_or_else(|| lex_err(source_map, open_idx, "unterminated (* ... *) block comment"))
 }
 
 /// Decodes a single-byte OCaml escape sequence (`\n`, `\xHH`, `\065`, `\o101`, etc.) starting after `\`.
@@ -804,14 +977,7 @@ fn try_lex_raw_string(
 ) -> OlangResult<Option<(Token, usize)>> {
     let bytes = source.as_bytes();
     let delim_start = brace_idx.saturating_add(1);
-    let mut cursor = delim_start;
-    while let Some(&b) = bytes.get(cursor) {
-        if b.is_ascii_lowercase() || b == b'_' {
-            cursor = cursor.saturating_add(1);
-        } else {
-            break;
-        }
-    }
+    let cursor = scan_raw_string_delim(source, delim_start);
     if bytes.get(cursor) != Some(&b'|') {
         return Ok(None);
     }
@@ -820,27 +986,11 @@ fn try_lex_raw_string(
         .get(delim_start..cursor)
         .unwrap_or_default()
         .to_owned();
-    let closing = format!("|{delim}}}");
-    let closing_bytes = closing.as_bytes();
-    let body_start = cursor.saturating_add(1);
-    cursor = body_start;
-
-    while cursor < bytes.len() {
-        if bytes
-            .get(cursor..cursor.saturating_add(closing_bytes.len()))
-            .is_some_and(|tail| tail == closing_bytes)
-        {
-            let body = source
-                .get(body_start..cursor)
-                .unwrap_or_default()
-                .to_owned();
-            let end = cursor.saturating_add(closing_bytes.len());
-            return Ok(Some((
-                tok(TokenKind::RawStringLit(delim, body), brace_idx, end),
-                end,
-            )));
-        }
-        cursor = cursor.saturating_add(1);
+    if let Some((body, end)) = find_raw_string_end(source, cursor, &delim) {
+        return Ok(Some((
+            tok(TokenKind::RawStringLit(delim, body), brace_idx, end),
+            end,
+        )));
     }
 
     Err(lex_err(
@@ -848,6 +998,128 @@ fn try_lex_raw_string(
         brace_idx,
         format!("unterminated raw string literal '{{{delim}|'"),
     ))
+}
+
+/// Lexes a quoted-string extension `{%ext [delim]|...| [delim]}` or `{%%ext [delim]|...| [delim]}`
+/// into its canonical `[%ext {delim|...|delim}]` / `[%%ext {delim|...|delim}]` token sequence.
+///
+/// # Arguments
+/// * `source` - Preprocessed UTF-8 source text.
+/// * `brace_idx` - Byte index of `{` in `{%`.
+/// * `out_tokens` - Output token vector receiving the desugared extension tokens.
+/// * `source_map` - [`SourceMap`] for error reporting.
+///
+/// # Returns
+/// Byte index immediately after the closing `}`.
+///
+/// # Errors
+/// Returns [`OlangError::Lexical`] on missing extension name, missing `|`, or unterminated body.
+fn lex_quoted_extension(
+    source: &str,
+    brace_idx: usize,
+    out_tokens: &mut Vec<Token>,
+    source_map: &SourceMap,
+) -> OlangResult<usize> {
+    let bytes = source.as_bytes();
+    let (open_kind, mut cursor) = if bytes.get(brace_idx.saturating_add(2)) == Some(&b'%') {
+        (
+            TokenKind::LBracketPercentPercent,
+            brace_idx.saturating_add(3),
+        )
+    } else {
+        (TokenKind::LBracketPercent, brace_idx.saturating_add(2))
+    };
+    let mut ext_tokens = vec![tok(open_kind, brace_idx, cursor)];
+
+    loop {
+        let seg_tail = source.get(cursor..).unwrap_or_default();
+        let first = seg_tail.chars().next().unwrap_or('\0');
+        if !(first.is_ascii_uppercase() || is_ocaml_lower_start(first)) {
+            return Err(lex_err(
+                source_map,
+                brace_idx,
+                "expected extension identifier after '{%'",
+            ));
+        }
+        let seg_end = scan_ident_end(source, cursor, first.len_utf8());
+        let word = source.get(cursor..seg_end).unwrap_or_default();
+        let seg_kind = UpperIdent::new(word).map_or_else(
+            |_| {
+                Keyword::from_ident(word).map_or_else(
+                    || LowerIdent::new(word).map_or(TokenKind::Underscore, TokenKind::Lower),
+                    TokenKind::Keyword,
+                )
+            },
+            TokenKind::Upper,
+        );
+        ext_tokens.push(tok(seg_kind, cursor, seg_end));
+        cursor = seg_end;
+        if bytes.get(cursor) == Some(&b'.') {
+            let dot_end = cursor.saturating_add(1);
+            ext_tokens.push(tok(TokenKind::Dot, cursor, dot_end));
+            cursor = dot_end;
+        } else {
+            break;
+        }
+    }
+
+    let delim = if bytes.get(cursor) == Some(&b'|') {
+        String::new()
+    } else if matches!(bytes.get(cursor), Some(b' ' | b'\t' | 0x0A)) {
+        while matches!(bytes.get(cursor), Some(b' ' | b'\t' | 0x0A)) {
+            cursor = cursor.saturating_add(1);
+        }
+        let delim_start = cursor;
+        cursor = scan_raw_string_delim(source, delim_start);
+        if bytes.get(cursor) != Some(&b'|') {
+            return Err(lex_err(
+                source_map,
+                brace_idx,
+                "expected '|' after delimiter in quoted string extension",
+            ));
+        }
+        source
+            .get(delim_start..cursor)
+            .unwrap_or_default()
+            .to_owned()
+    } else {
+        return Err(lex_err(
+            source_map,
+            brace_idx,
+            "expected '|' or whitespace in quoted string extension",
+        ));
+    };
+
+    let (body, end) = find_raw_string_end(source, cursor, &delim).ok_or_else(|| {
+        lex_err(
+            source_map,
+            brace_idx,
+            format!("unterminated quoted string extension '{{{delim}|'"),
+        )
+    })?;
+
+    let raw_end = end.saturating_sub(1);
+    out_tokens.extend(ext_tokens);
+    out_tokens.push(tok(TokenKind::RawStringLit(delim, body), cursor, raw_end));
+    out_tokens.push(tok(TokenKind::RBracket, raw_end, end));
+    Ok(end)
+}
+
+/// Checks whether `'c'` is immediately continued by identifier characters (forming `'c'rest`, e.g. `'a''` or `'a'1`).
+///
+/// # Arguments
+/// * `first` - Byte immediately after the opening `'`.
+/// * `after_second_quote` - Optional byte immediately after the second `'`.
+///
+/// # Returns
+/// `true` if `'first'` is the prefix of a longer primed type variable rather than a 1-byte `char` literal.
+const fn is_continued_primed_tyvar(first: u8, after_second_quote: Option<u8>) -> bool {
+    let valid_start = first.is_ascii_alphabetic() || first == b'_';
+    let valid_cont = matches!(
+        after_second_quote,
+        Some(b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'\'')
+    );
+    valid_start && valid_cont
 }
 
 /// Lexes `'...'` character literals, `'a` type variables, or standalone `'` starting at `quote_idx`.
@@ -888,6 +1160,7 @@ fn lex_single_quote(
         && ch_byte != b'\''
         && ch_byte != 0x0A
         && bytes.get(quote_idx.saturating_add(2)) == Some(&b'\'')
+        && !is_continued_primed_tyvar(ch_byte, bytes.get(quote_idx.saturating_add(3)).copied())
     {
         let end = quote_idx.saturating_add(3);
         return Ok((tok(TokenKind::CharLit(ch_byte), quote_idx, end), end));
@@ -900,20 +1173,13 @@ fn lex_single_quote(
     {
         let mut len = first.len_utf8();
         for ch in chars {
-            if ch.is_alphanumeric() || ch == '_' {
+            if ch.is_alphanumeric() || ch == '_' || ch == '\'' {
                 len = len.saturating_add(ch.len_utf8());
             } else {
                 break;
             }
         }
         let end = next1.saturating_add(len);
-        if bytes.get(end) == Some(&b'\'') {
-            return Err(lex_err(
-                source_map,
-                quote_idx,
-                "multi-character literal is not a valid OCaml char",
-            ));
-        }
         let tv_name = source.get(next1..end).unwrap_or_default().to_owned();
         return Ok((tok(TokenKind::TypeVar(tv_name), quote_idx, end), end));
     }
@@ -1566,24 +1832,29 @@ fn lex_backtick_tag(
     Ok((tok(TokenKind::BacktickTag(pv), idx, end), end))
 }
 
-/// Tokenizes `raw_source` (running [`preprocess_source`] first) into an ordered [`Token`] stream ending with [`TokenKind::Eof`].
+/// Tokenizes `raw_source` (running [`preprocess_source`] first) into an ordered [`Token`] stream,
+/// captured [`Comment`] list, and [`SourceMap`].
 ///
 /// # Arguments
 /// * `file` - Source `.ml` or `.mli` path.
 /// * `raw_source` - UTF-8 source contents.
 ///
 /// # Returns
-/// Pair `(tokens, source_map)`.
+/// Triple `(tokens, comments, source_map)`.
 ///
 /// # Errors
 /// Returns [`OlangError::Preprocess`] or [`OlangError::Lexical`] on malformed `#line` directives or tokens.
-pub fn tokenize(file: &Path, raw_source: &str) -> OlangResult<(Vec<Token>, SourceMap)> {
+pub fn tokenize_with_comments(
+    file: &Path,
+    raw_source: &str,
+) -> OlangResult<(Vec<Token>, Vec<Comment>, SourceMap)> {
     let prep = preprocess_source(file, raw_source, &PreprocessConfig::default(), None)?;
     let source = prep.text.as_str();
     let bytes = source.as_bytes();
     let source_map = prep.source_map;
 
     let mut tokens = Vec::new();
+    let mut comments = Vec::new();
     let mut idx: usize = 0;
     let mut at_line_start = true;
 
@@ -1610,7 +1881,17 @@ pub fn tokenize(file: &Path, raw_source: &str) -> OlangResult<(Vec<Token>, Sourc
             continue;
         }
         if bytes.get(idx..idx.saturating_add(2)) == Some(b"(*") {
-            idx = skip_nested_comment(bytes, idx, &source_map)?;
+            let end_idx = skip_nested_comment(source, idx, &source_map)?;
+            let text = source.get(idx..end_idx).unwrap_or_default().to_owned();
+            comments.push(Comment {
+                text,
+                span: SourceSpan::from_ordered(ByteOffset::new(idx), end_idx.saturating_sub(idx)),
+            });
+            idx = end_idx;
+            continue;
+        }
+        if bytes.get(idx..idx.saturating_add(2)) == Some(b"{%") {
+            idx = lex_quoted_extension(source, idx, &mut tokens, &source_map)?;
             continue;
         }
 
@@ -1620,7 +1901,22 @@ pub fn tokenize(file: &Path, raw_source: &str) -> OlangResult<(Vec<Token>, Sourc
     }
 
     tokens.push(tok(TokenKind::Eof, bytes.len(), bytes.len()));
-    Ok((tokens, source_map))
+    Ok((tokens, comments, source_map))
+}
+
+/// Tokenizes `raw_source` (running [`preprocess_source`] first) into an ordered [`Token`] stream ending with [`TokenKind::Eof`].
+///
+/// # Arguments
+/// * `file` - Source `.ml` or `.mli` path.
+/// * `raw_source` - UTF-8 source contents.
+///
+/// # Returns
+/// Pair `(tokens, source_map)`.
+///
+/// # Errors
+/// Returns [`OlangError::Preprocess`] or [`OlangError::Lexical`] on malformed `#line` directives or tokens.
+pub fn tokenize(file: &Path, raw_source: &str) -> OlangResult<(Vec<Token>, SourceMap)> {
+    tokenize_with_comments(file, raw_source).map(|(tokens, _, source_map)| (tokens, source_map))
 }
 
 /// Tokenizes `raw_source` and renders a canonical multi-line token stream for `olang-fc1 -dump-tokens`.

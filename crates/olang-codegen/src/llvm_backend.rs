@@ -28,24 +28,29 @@ use mlir_sys::{
     LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetSection, LLVMGetTypeKind,
     LLVMGetValueName2, LLVMGetVectorSize, LLVMInstructionEraseFromParent, LLVMInt1TypeInContext,
     LLVMInt8TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext,
-    LLVMIntPredicate_LLVMIntNE, LLVMIsAAllocaInst, LLVMIsAIntToPtrInst, LLVMIsAReturnInst,
-    LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMMemoryBufferRef,
+    LLVMIntPredicate_LLVMIntNE, LLVMIsAAllocaInst, LLVMIsAIntToPtrInst, LLVMIsAPHINode,
+    LLVMIsAReturnInst, LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMMemoryBufferRef,
     LLVMModuleCreateWithNameInContext, LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning,
     LLVMModuleRef, LLVMPointerTypeInContext, LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore,
     LLVMPrintModuleToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout,
     LLVMSetGlobalConstant, LLVMSetInitializer, LLVMSetSection, LLVMSetSourceFileName,
     LLVMSetTarget, LLVMTypeKind_LLVMVectorTypeKind, LLVMTypeOf, LLVMValueAsMetadata,
-    LLVMVoidTypeInContext, MlirContext, MlirLogicalResult, MlirModule, MlirPassManager,
-    MlirStringRef, mlirContextAppendDialectRegistry, mlirContextCreate, mlirContextDestroy,
-    mlirCreateConversionArithToLLVMConversionPass,
+    LLVMVoidTypeInContext, MlirBlock, MlirContext, MlirLocation, MlirLogicalResult, MlirModule,
+    MlirOperation, MlirPassManager, MlirStringRef, mlirBlockGetFirstOperation,
+    mlirBlockGetNextInRegion, mlirContextAppendDialectRegistry, mlirContextCreate,
+    mlirContextDestroy, mlirCreateConversionArithToLLVMConversionPass,
     mlirCreateConversionConvertControlFlowToLLVMPass, mlirCreateConversionConvertFuncToLLVMPass,
     mlirCreateConversionReconcileUnrealizedCastsPass, mlirDialectHandleInsertDialect,
     mlirDialectHandleLoadDialect, mlirDialectRegistryCreate, mlirDialectRegistryDestroy,
     mlirGetDialectHandle__arith__, mlirGetDialectHandle__cf__, mlirGetDialectHandle__func__,
-    mlirGetDialectHandle__llvm__, mlirModuleCreateParse, mlirModuleDestroy, mlirModuleGetContext,
-    mlirModuleGetOperation, mlirPassManagerAddOwnedPass, mlirPassManagerCreate,
-    mlirPassManagerDestroy, mlirPassManagerRunOnOp, mlirRegisterAllLLVMTranslations,
-    mlirTranslateModuleToLLVMIR,
+    mlirGetDialectHandle__llvm__, mlirIdentifierStr, mlirLocationFileLineColRangeGetFilename,
+    mlirLocationFileLineColRangeGetStartLine, mlirLocationIsAFileLineColRange,
+    mlirModuleCreateParse, mlirModuleDestroy, mlirModuleGetBody, mlirModuleGetContext,
+    mlirModuleGetOperation, mlirOperationGetAttributeByName, mlirOperationGetLocation,
+    mlirOperationGetName, mlirOperationGetNextInBlock, mlirOperationGetRegion,
+    mlirPassManagerAddOwnedPass, mlirPassManagerCreate, mlirPassManagerDestroy,
+    mlirPassManagerRunOnOp, mlirRegionGetFirstBlock, mlirRegisterAllLLVMTranslations,
+    mlirStringAttrGetValue, mlirTranslateModuleToLLVMIR,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
@@ -59,7 +64,7 @@ use crate::port::{
     CodegenArtifactKind, CodegenOutput, CodegenRequest, DebugInfoMode, FramePointerMode,
     GcRootLoweringMode, LlvmIrModule, LlvmIrModuleInner, LlvmTargetPort, LtoMode,
     MlirDialectPurity, StartupBinaryFormat, StartupEntrySpec, WasmStartupCrtMode,
-    WasmStartupEffectsMode,
+    WasmStartupEffectsMode, lookup_lowered_function_lines, target_supports_llvm_statepoints,
 };
 
 /// LLVM 23 target, pass-builder, error, and DWARF C-API declarations not re-exported by `mlir-sys`.
@@ -260,6 +265,28 @@ mod ffi {
         pub(super) fn LLVMInitializeWebAssemblyAsmPrinter();
         /// Initializes `WebAssembly` inline assembly parser.
         pub(super) fn LLVMInitializeWebAssemblyAsmParser();
+
+        /// Initializes `SystemZ` (`s390x`) target info in the global LLVM target registry.
+        pub(super) fn LLVMInitializeSystemZTargetInfo();
+        /// Initializes `SystemZ` (`s390x`) target machine support.
+        pub(super) fn LLVMInitializeSystemZTarget();
+        /// Initializes `SystemZ` (`s390x`) MC layer descriptors.
+        pub(super) fn LLVMInitializeSystemZTargetMC();
+        /// Initializes `SystemZ` (`s390x`) assembly & object streamer printer.
+        pub(super) fn LLVMInitializeSystemZAsmPrinter();
+        /// Initializes `SystemZ` (`s390x`) inline assembly parser.
+        pub(super) fn LLVMInitializeSystemZAsmParser();
+
+        /// Initializes `PowerPC` (`powerpc64le` / `ppc64le`) target info in the global LLVM target registry.
+        pub(super) fn LLVMInitializePowerPCTargetInfo();
+        /// Initializes `PowerPC` (`powerpc64le` / `ppc64le`) target machine support.
+        pub(super) fn LLVMInitializePowerPCTarget();
+        /// Initializes `PowerPC` (`powerpc64le` / `ppc64le`) MC layer descriptors.
+        pub(super) fn LLVMInitializePowerPCTargetMC();
+        /// Initializes `PowerPC` (`powerpc64le` / `ppc64le`) assembly & object streamer printer.
+        pub(super) fn LLVMInitializePowerPCAsmPrinter();
+        /// Initializes `PowerPC` (`powerpc64le` / `ppc64le`) inline assembly parser.
+        pub(super) fn LLVMInitializePowerPCAsmParser();
 
         /// Returns a heap-allocated default host target triple string (dispose via `LLVMDisposeMessage`).
         pub(super) fn LLVMGetDefaultTargetTriple() -> *mut c_char;
@@ -536,7 +563,7 @@ mod ffi {
 /// Thread-safe one-time LLVM 23 target registry initialization guard.
 static INIT_LLVM_23_TARGETS: Once = Once::new();
 
-/// Initializes `AArch64`, `X86`, `RISCV`, and `WebAssembly` LLVM 23 targets once.
+/// Initializes `AArch64`, `X86`, `RISCV`, `WebAssembly`, `SystemZ`, and `PowerPC` LLVM 23 targets once.
 pub fn initialize_llvm_23_targets() {
     INIT_LLVM_23_TARGETS.call_once(|| {
         // SAFETY: Invoked inside `std::sync::Once::call_once`, guaranteeing serialized one-time
@@ -565,6 +592,18 @@ pub fn initialize_llvm_23_targets() {
             ffi::LLVMInitializeWebAssemblyTargetMC();
             ffi::LLVMInitializeWebAssemblyAsmPrinter();
             ffi::LLVMInitializeWebAssemblyAsmParser();
+
+            ffi::LLVMInitializeSystemZTargetInfo();
+            ffi::LLVMInitializeSystemZTarget();
+            ffi::LLVMInitializeSystemZTargetMC();
+            ffi::LLVMInitializeSystemZAsmPrinter();
+            ffi::LLVMInitializeSystemZAsmParser();
+
+            ffi::LLVMInitializePowerPCTargetInfo();
+            ffi::LLVMInitializePowerPCTarget();
+            ffi::LLVMInitializePowerPCTargetMC();
+            ffi::LLVMInitializePowerPCAsmPrinter();
+            ffi::LLVMInitializePowerPCAsmParser();
         }
     });
 }
@@ -918,8 +957,30 @@ enum NativeArchKind {
     X86_64,
     /// 64-bit `aarch64` / `arm64` (`"generic"` baseline CPU).
     Aarch64,
+    /// 64-bit IBM `SystemZ` `s390x` (`"z14"` baseline CPU).
+    S390x,
+    /// 64-bit little-endian `PowerPC` `powerpc64le` / `ppc64le` (`"pwr9"` baseline CPU).
+    PowerPc64Le,
     /// Other native architecture (`""` default LLVM CPU).
     OtherNative,
+}
+
+/// Classifies `TargetArchFamily::Other` / `Riscv64` triples into `S390x`, `PowerPc64Le`, or `OtherNative`.
+///
+/// # Arguments
+/// * `triple` - Validated target [`TargetTriple`].
+///
+/// # Returns
+/// Matching [`NativeArchKind`].
+fn classify_other_native_arch(triple: &TargetTriple) -> NativeArchKind {
+    let lower = triple.as_str().to_ascii_lowercase();
+    if lower.starts_with("s390x-") {
+        NativeArchKind::S390x
+    } else if lower.starts_with("powerpc64le-") || lower.starts_with("ppc64le-") {
+        NativeArchKind::PowerPc64Le
+    } else {
+        NativeArchKind::OtherNative
+    }
 }
 
 /// Returns the portable generic `(cpu, features)` pair for `arch`.
@@ -933,6 +994,8 @@ fn generic_native_cpu_pair(arch: NativeArchKind) -> (String, String) {
     match arch {
         NativeArchKind::X86_64 => (String::from("x86-64"), String::new()),
         NativeArchKind::Aarch64 => (String::from("generic"), String::new()),
+        NativeArchKind::S390x => (String::from("z14"), String::new()),
+        NativeArchKind::PowerPc64Le => (String::from("pwr9"), String::new()),
         NativeArchKind::OtherNative => (String::new(), String::new()),
     }
 }
@@ -995,7 +1058,7 @@ fn resolve_cpu_and_features_for_target(
         }
         TargetArchFamily::X86_64 => NativeArchKind::X86_64,
         TargetArchFamily::Aarch64 => NativeArchKind::Aarch64,
-        TargetArchFamily::Riscv64 | TargetArchFamily::Other => NativeArchKind::OtherNative,
+        TargetArchFamily::Riscv64 | TargetArchFamily::Other => classify_other_native_arch(triple),
     };
     match cpu_policy {
         TargetCpuPolicy::GenericBaseline
@@ -1454,7 +1517,7 @@ impl Llvm23TargetBackend {
             spec.artifact,
         )?;
         if spec.gc_mode == GcRootLoweringMode::StatepointStackmaps
-            && spec.triple.object_format() != ObjectContainerFormat::Wasm
+            && target_supports_llvm_statepoints(spec.triple)
         {
             scalarize_vector_inttoptrs_for_statepoints(llvm_mod);
             run_single_pass_pipeline(
@@ -2999,15 +3062,165 @@ fn apply_unnamed_addr_to_local_constants(llvm_mod: LLVMModuleRef, obj_fmt: Objec
     }
 }
 
-/// Validates and configures a newly translated `(llvm_ctx, llvm_mod)` pair with target layout,
-/// frame pointers, `cold` slow-path attributes, `unnamed_addr` constants, GC leaf tags, and DWARF.
+/// Extracted MLIR `FileLineCol` debug line metadata for a single defined `llvm.func`.
+struct ExtractedFnDebugLocs {
+    /// Explicit 1-based line from the `llvm.func` operation location, when present.
+    fn_line: Option<c_uint>,
+    /// Per-basic-block 1-based instruction lines (excluding `llvm.mlir.*` constant ops).
+    block_inst_lines: Vec<Vec<Option<c_uint>>>,
+}
+
+impl ExtractedFnDebugLocs {
+    /// Returns the explicit 1-based line recorded at `(bb_idx, non_phi_idx)`.
+    ///
+    /// # Arguments
+    /// * `bb_idx` - 0-based basic block index.
+    /// * `non_phi_idx` - 0-based non-PHI instruction index within block `bb_idx`.
+    ///
+    /// # Returns
+    /// `Some(line)` when that MLIR operation carried an explicit `FileLineCol` location.
+    fn line_at(&self, bb_idx: usize, non_phi_idx: usize) -> Option<c_uint> {
+        self.block_inst_lines
+            .get(bb_idx)
+            .and_then(|blk| blk.get(non_phi_idx).copied().flatten())
+    }
+
+    /// Returns the first explicit 1-based instruction line anywhere in this function, if any.
+    ///
+    /// # Returns
+    /// First `Some(line)` in `self.block_inst_lines`, or `None`.
+    fn first_inst_line(&self) -> Option<c_uint> {
+        self.block_inst_lines
+            .iter()
+            .flat_map(|blk| blk.iter().copied())
+            .flatten()
+            .next()
+    }
+}
+
+/// Extracts an explicit 1-based source line from `loc` when `loc` is a `FileLineColRange` with a non-empty filename.
 ///
 /// # Arguments
-/// * `llvm_ctx` - Newly created `LLVMContextRef` owning `llvm_mod`.
-/// * `llvm_mod` - Result of `mlirTranslateModuleToLLVMIR` (may be null on translation failure).
-/// * `triple_cstr` - Validated NUL-terminated target triple string.
-/// * `dl_cstr` - Cached NUL-terminated LLVM ABI data-layout string.
+/// * `loc` - Live `MlirLocation` handle.
+///
+/// # Returns
+/// `Some(line)` when `loc` has a non-empty filename and `start_line >= 1`, else `None`.
+///
+/// # Safety
+/// Caller must pass a valid `MlirLocation` belonging to a live `MlirContext`.
+unsafe fn extract_explicit_mlir_line(loc: MlirLocation) -> Option<c_uint> {
+    // SAFETY: Caller guarantees `loc` is live in the active `MlirContext`.
+    unsafe {
+        if !mlirLocationIsAFileLineColRange(loc) {
+            return None;
+        }
+        let fname = mlirIdentifierStr(mlirLocationFileLineColRangeGetFilename(loc));
+        let fname_bytes = std::slice::from_raw_parts(fname.data.cast::<u8>(), fname.length);
+        let raw_line = mlirLocationFileLineColRangeGetStartLine(loc);
+        let line = u32::try_from(raw_line).unwrap_or(0);
+        (fname_bytes != b"-" && line > 0).then_some(line)
+    }
+}
+
+/// Collects explicit MLIR `FileLineCol` locations per defined `llvm.func` prior to LLVM IR translation.
+///
+/// # Arguments
+/// * `mlir_mod` - Verified `llvm`-dialect `MlirModule`.
+///
+/// # Returns
+/// Map from defined function symbol name to [`ExtractedFnDebugLocs`].
+fn extract_mlir_module_debug_locs(mlir_mod: MlirModule) -> HashMap<String, ExtractedFnDebugLocs> {
+    let mut out = HashMap::new();
+    let sym_attr_key = MlirStringRef {
+        data: c"sym_name".as_ptr(),
+        length: 8,
+    };
+    // SAFETY: `mlir_mod` is a non-null verified `llvm`-dialect `MlirModule` owned by the caller.
+    unsafe {
+        let body: MlirBlock = mlirModuleGetBody(mlir_mod);
+        let mut top_op: MlirOperation = mlirBlockGetFirstOperation(body);
+        while !top_op.ptr.is_null() {
+            let op_ident = mlirIdentifierStr(mlirOperationGetName(top_op));
+            let op_bytes = std::slice::from_raw_parts(op_ident.data.cast::<u8>(), op_ident.length);
+            if op_bytes == b"llvm.func" {
+                let reg = mlirOperationGetRegion(top_op, 0);
+                let mut blk = mlirRegionGetFirstBlock(reg);
+                if !blk.ptr.is_null() {
+                    let sym_attr = mlirOperationGetAttributeByName(top_op, sym_attr_key);
+                    let sym_ref = mlirStringAttrGetValue(sym_attr);
+                    let sym_bytes =
+                        std::slice::from_raw_parts(sym_ref.data.cast::<u8>(), sym_ref.length);
+                    let sym_name = String::from_utf8_lossy(sym_bytes).into_owned();
+                    let fn_line = extract_explicit_mlir_line(mlirOperationGetLocation(top_op));
+                    let mut block_inst_lines = Vec::new();
+                    while !blk.ptr.is_null() {
+                        let mut inst_lines = Vec::new();
+                        let mut inner_op = mlirBlockGetFirstOperation(blk);
+                        while !inner_op.ptr.is_null() {
+                            let in_id = mlirIdentifierStr(mlirOperationGetName(inner_op));
+                            let in_b =
+                                std::slice::from_raw_parts(in_id.data.cast::<u8>(), in_id.length);
+                            if !in_b.starts_with(b"llvm.mlir.") {
+                                inst_lines.push(extract_explicit_mlir_line(
+                                    mlirOperationGetLocation(inner_op),
+                                ));
+                            }
+                            inner_op = mlirOperationGetNextInBlock(inner_op);
+                        }
+                        block_inst_lines.push(inst_lines);
+                        blk = mlirBlockGetNextInRegion(blk);
+                    }
+                    let _ = out.insert(
+                        sym_name,
+                        ExtractedFnDebugLocs {
+                            fn_line,
+                            block_inst_lines,
+                        },
+                    );
+                }
+            }
+            top_op = mlirOperationGetNextInBlock(top_op);
+        }
+    }
+    out
+}
+
+/// Counts the total number of LLVM IR instructions across all basic blocks of defined `func`.
+///
+/// # Arguments
+/// * `func` - Defined function `LLVMValueRef`.
+///
+/// # Returns
+/// Instruction count (`>= 1` for every valid defined LLVM function).
+///
+/// # Safety
+/// Caller must pass a valid non-declaration function `LLVMValueRef`.
+unsafe fn count_defined_fn_instructions(func: mlir_sys::LLVMValueRef) -> usize {
+    // SAFETY: Caller guarantees `func` is a valid defined function in a live `LLVMModuleRef`.
+    unsafe {
+        let mut count: usize = 0;
+        let mut bb = LLVMGetFirstBasicBlock(func);
+        while !bb.is_null() {
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                count = count.saturating_add(1);
+                inst = LLVMGetNextInstruction(inst);
+            }
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+        count
+    }
+}
+
+/// Finalizes a translated `LLVMModuleRef`, applying data layout, attributes, COMDATs, and debug tables.
+///
+/// # Arguments
+/// * `llvm_ctx` - Freshly allocated `LLVMContextRef`.
+/// * `llvm_mod` - Translated `LLVMModuleRef` (may be null on translation failure).
+/// * `triple_cstr` - Validated target triple C string.
+/// * `dl_cstr` - Validated target data layout C string.
 /// * `request` - Codegen configuration for frame pointers, GC mode, and DWARF debug info.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
 ///
 /// # Returns
 /// Configured [`LlvmIrModule`].
@@ -3020,6 +3233,7 @@ fn finalize_translated_llvm_module(
     triple_cstr: &CStr,
     dl_cstr: &CStr,
     request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
 ) -> OlangResult<LlvmIrModule> {
     if llvm_mod.is_null() {
         // SAFETY: `llvm_mod` failed to materialize, so `llvm_ctx` has no live modules and must be disposed.
@@ -3058,25 +3272,27 @@ fn finalize_translated_llvm_module(
         if request.target_triple.arch_family() == TargetArchFamily::X86_64 {
             remap_tailcc_calling_conv(owned.module, ffi::LLVM_GHC_CALL_CONV);
         }
-    } else if obj_fmt == ObjectContainerFormat::Wasm {
+    } else if obj_fmt == ObjectContainerFormat::Wasm
+        || request.target_triple.arch_family() == TargetArchFamily::Riscv64
+    {
         remap_tailcc_calling_conv(owned.module, ffi::LLVM_C_CALL_CONV);
     }
     apply_object_comdats(owned.module, obj_fmt);
     if request.gc_mode == GcRootLoweringMode::StatepointStackmaps
-        && obj_fmt != ObjectContainerFormat::Wasm
+        && target_supports_llvm_statepoints(&request.target_triple)
     {
         mark_musttail_calls_gc_leaf(owned.context, owned.module);
     }
     match request.debug_info {
         DebugInfoMode::Disabled => {}
         DebugInfoMode::DwarfLineTables => {
-            attach_dwarf_line_tables(owned.context, owned.module, request);
+            attach_dwarf_line_tables(owned.context, owned.module, request, mlir_locs);
         }
         DebugInfoMode::CodeViewPdb => {
             if obj_fmt == ObjectContainerFormat::Wasm {
-                attach_dwarf_line_tables(owned.context, owned.module, request);
+                attach_dwarf_line_tables(owned.context, owned.module, request, mlir_locs);
             } else {
-                attach_codeview_debug_tables(owned.context, owned.module, request);
+                attach_codeview_debug_tables(owned.context, owned.module, request, mlir_locs);
             }
         }
     }
@@ -3463,6 +3679,116 @@ fn add_codeview_module_flags(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) 
     }
 }
 
+/// Attaches `DISubprogram` and per-instruction `DILocation` metadata to defined `func` using real `.ml` source lines.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `dib` - Active `LLVMDIBuilderRef`.
+/// * `di_file` - Owning `DIFile` metadata node.
+/// * `subr_ty` - Shared `DISubroutineType` metadata node.
+/// * `func` - Defined function `LLVMValueRef`.
+/// * `request` - [`CodegenRequest`] carrying source line mappings and optimization level.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
+///
+/// # Safety
+/// Caller must pass valid live LLVM handles belonging to the same `LLVMModuleRef` and `LLVMContextRef`.
+unsafe fn attach_function_debug_locations(
+    llvm_ctx: LLVMContextRef,
+    dib: LLVMDIBuilderRef,
+    di_file: mlir_sys::LLVMMetadataRef,
+    subr_ty: mlir_sys::LLVMMetadataRef,
+    func: mlir_sys::LLVMValueRef,
+    request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
+) {
+    let base_line: c_uint =
+        u32::try_from(request.source_unit.default_line.get()).unwrap_or(u32::MAX);
+    let is_optimized: LLVMBool = i32::from(request.opt_level != OptimizationLevel::O0);
+    // SAFETY: Caller guarantees live handles; attaches one `DISubprogram` and scoped `DILocation`s.
+    unsafe {
+        let mut name_len: usize = 0;
+        let name_ptr = LLVMGetValueName2(func, std::ptr::from_mut(&mut name_len));
+        let name_bytes = std::slice::from_raw_parts(name_ptr.cast::<u8>(), name_len);
+        let fn_name = String::from_utf8_lossy(name_bytes);
+        let line_map = request
+            .source_unit
+            .function_lines
+            .get(fn_name.as_ref())
+            .cloned()
+            .or_else(|| lookup_lowered_function_lines(fn_name.as_ref()));
+        let mlir_fn = mlir_locs.get(fn_name.as_ref());
+        let mlir_fn_line = mlir_fn.and_then(|m| m.fn_line);
+        let fn_line = line_map.as_ref().map_or_else(
+            || {
+                mlir_fn_line
+                    .or_else(|| mlir_fn.and_then(ExtractedFnDebugLocs::first_inst_line))
+                    .unwrap_or(base_line)
+            },
+            |fmap| u32::try_from(fmap.definition_line.get()).unwrap_or(u32::MAX),
+        );
+        let sp = ffi::LLVMDIBuilderCreateFunction(
+            dib,
+            di_file,
+            name_ptr,
+            name_len,
+            name_ptr,
+            name_len,
+            di_file,
+            fn_line,
+            subr_ty,
+            0,
+            1,
+            fn_line,
+            0,
+            is_optimized,
+        );
+        ffi::LLVMSetSubprogram(func, sp);
+
+        let total_insts = count_defined_fn_instructions(func);
+        let mut global_inst_idx: usize = 0;
+        let mut bb_idx: usize = 0;
+        let mut bb = LLVMGetFirstBasicBlock(func);
+        while !bb.is_null() {
+            let mut non_phi_in_bb: usize = 0;
+            let mut inst = LLVMGetFirstInstruction(bb);
+            while !inst.is_null() {
+                let mlir_inst_line = if LLVMIsAPHINode(inst).is_null() {
+                    let cur_non_phi = non_phi_in_bb;
+                    non_phi_in_bb = non_phi_in_bb.saturating_add(1);
+                    mlir_fn.and_then(|m| m.line_at(bb_idx, cur_non_phi))
+                } else {
+                    None
+                };
+                let inst_line = mlir_inst_line.unwrap_or_else(|| {
+                    line_map.as_ref().map_or_else(
+                        || mlir_fn_line.unwrap_or(base_line),
+                        |fmap| {
+                            let resolved = fmap.resolve_instruction_line(
+                                global_inst_idx,
+                                total_insts,
+                                request.source_unit.default_line,
+                            );
+                            u32::try_from(resolved.get()).unwrap_or(u32::MAX)
+                        },
+                    )
+                });
+                let loc = ffi::LLVMDIBuilderCreateDebugLocation(
+                    llvm_ctx,
+                    inst_line,
+                    1,
+                    sp,
+                    std::ptr::null_mut(),
+                );
+                ffi::LLVMInstructionSetDebugLoc(inst, loc);
+                global_inst_idx = global_inst_idx.saturating_add(1);
+                inst = LLVMGetNextInstruction(inst);
+            }
+            bb_idx = bb_idx.saturating_add(1);
+            bb = LLVMGetNextBasicBlock(bb);
+        }
+    }
+}
+
 /// Synthesizes `DIFile`, `DICompileUnit`, `DISubprogram`, and per-instruction `DILocation` nodes.
 ///
 /// # Arguments
@@ -3470,16 +3796,16 @@ fn add_codeview_module_flags(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) 
 /// * `llvm_mod` - Target `LLVMModuleRef`.
 /// * `file_and_dir` - `(source_filename, source_directory)` pair.
 /// * `request` - [`CodegenRequest`] carrying line and opt-level metadata.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
 fn populate_debug_line_tables(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
     file_and_dir: (&str, &str),
     request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
 ) {
     let (file_str, dir_str) = file_and_dir;
     let producer = concat!("olang ", env!("CARGO_PKG_VERSION"), " (LLVM 23)");
-    let base_line: c_uint =
-        u32::try_from(request.source_unit.default_line.get()).unwrap_or(u32::MAX);
     let is_optimized: LLVMBool = i32::from(request.opt_level != OptimizationLevel::O0);
 
     // SAFETY: `llvm_ctx` and `llvm_mod` are valid live LLVM 23 handles. Every instruction inside
@@ -3519,48 +3845,11 @@ fn populate_debug_line_tables(
             ffi::LLVMDIBuilderCreateSubroutineType(dib.0, di_file, std::ptr::null_mut(), 0, 0);
 
         let mut func = LLVMGetFirstFunction(llvm_mod);
-        let mut fn_line = base_line;
         while !func.is_null() {
             if LLVMIsDeclaration(func) == 0 {
-                let mut name_len: usize = 0;
-                let name_ptr = LLVMGetValueName2(func, std::ptr::from_mut(&mut name_len));
-                let sp = ffi::LLVMDIBuilderCreateFunction(
-                    dib.0,
-                    di_file,
-                    name_ptr,
-                    name_len,
-                    name_ptr,
-                    name_len,
-                    di_file,
-                    fn_line,
-                    subr_ty,
-                    0,
-                    1,
-                    fn_line,
-                    0,
-                    is_optimized,
+                attach_function_debug_locations(
+                    llvm_ctx, dib.0, di_file, subr_ty, func, request, mlir_locs,
                 );
-                ffi::LLVMSetSubprogram(func, sp);
-
-                let mut inst_line = fn_line;
-                let mut bb = LLVMGetFirstBasicBlock(func);
-                while !bb.is_null() {
-                    let mut inst = LLVMGetFirstInstruction(bb);
-                    while !inst.is_null() {
-                        let loc = ffi::LLVMDIBuilderCreateDebugLocation(
-                            llvm_ctx,
-                            inst_line,
-                            1,
-                            sp,
-                            std::ptr::null_mut(),
-                        );
-                        ffi::LLVMInstructionSetDebugLoc(inst, loc);
-                        inst_line = inst_line.saturating_add(1);
-                        inst = LLVMGetNextInstruction(inst);
-                    }
-                    bb = LLVMGetNextBasicBlock(bb);
-                }
-                fn_line = inst_line.saturating_add(1);
             }
             func = LLVMGetNextFunction(func);
         }
@@ -3573,15 +3862,23 @@ fn populate_debug_line_tables(
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
 /// * `request` - [`CodegenRequest`] carrying source unit file, directory, line, and opt-level metadata.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
 fn attach_dwarf_line_tables(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
     request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
 ) {
     add_dwarf_module_flags(llvm_ctx, llvm_mod);
     let file_str = request.source_unit.source_filename.as_str();
     let dir_str = request.source_unit.source_directory.to_string_lossy();
-    populate_debug_line_tables(llvm_ctx, llvm_mod, (file_str, dir_str.as_ref()), request);
+    populate_debug_line_tables(
+        llvm_ctx,
+        llvm_mod,
+        (file_str, dir_str.as_ref()),
+        request,
+        mlir_locs,
+    );
 }
 
 /// Synthesizes Microsoft `CodeView` + `.debug$H` GHASH debug tables with normalized Windows source paths.
@@ -3590,16 +3887,24 @@ fn attach_dwarf_line_tables(
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
 /// * `request` - [`CodegenRequest`] carrying source unit file, directory, line, and opt-level metadata.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
 fn attach_codeview_debug_tables(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
     request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
 ) {
     add_codeview_module_flags(llvm_ctx, llvm_mod);
     let raw_file = request.source_unit.source_filename.as_str();
     let raw_dir = request.source_unit.source_directory.to_string_lossy();
     let (norm_file, norm_dir) = normalize_codeview_source_path(raw_file, raw_dir.as_ref());
-    populate_debug_line_tables(llvm_ctx, llvm_mod, (&norm_file, &norm_dir), request);
+    populate_debug_line_tables(
+        llvm_ctx,
+        llvm_mod,
+        (&norm_file, &norm_dir),
+        request,
+        mlir_locs,
+    );
 }
 
 impl LlvmTargetPort for Llvm23TargetBackend {
@@ -3638,7 +3943,7 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             length: mlir_bytes.len(),
         };
 
-        let (llvm_ctx, llvm_mod) = {
+        let (llvm_ctx, llvm_mod, mlir_locs) = {
             let lease = self.checkout_mlir_context();
             let mlir_ctx = lease.raw_context();
             // SAFETY: `mlir_ctx` is exclusively leased from `self.mlir_ctx_pool` and `str_ref` borrows `mlir`.
@@ -3660,6 +3965,11 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                     reason: String::from("MLIR func/cf/arith-to-llvm conversion pipeline failed"),
                 });
             }
+            let locs = if request.debug_info == DebugInfoMode::Disabled {
+                HashMap::new()
+            } else {
+                extract_mlir_module_debug_locs(mlir_mod.0)
+            };
 
             // SAFETY: `LLVMContextCreate` allocates a fresh owned LLVM context, and
             // `mlirTranslateModuleToLLVMIR` translates `mlir_mod.0` into an `LLVMModuleRef` in `ctx`.
@@ -3667,11 +3977,13 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                 let ctx = LLVMContextCreate();
                 let op = mlirModuleGetOperation(mlir_mod.0);
                 let module = mlirTranslateModuleToLLVMIR(op, ctx);
-                (ctx, module)
+                (ctx, module, locs)
             }
         };
 
-        finalize_translated_llvm_module(llvm_ctx, llvm_mod, &c_triple, &dl_cstr, request)
+        finalize_translated_llvm_module(
+            llvm_ctx, llvm_mod, &c_triple, &dl_cstr, request, &mlir_locs,
+        )
     }
 
     fn run_llvm_passes(
@@ -3837,6 +4149,11 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                 });
             }
         }
+        let mlir_locs = if req.debug_info == DebugInfoMode::Disabled {
+            HashMap::new()
+        } else {
+            extract_mlir_module_debug_locs(raw_module)
+        };
         // SAFETY: `LLVMContextCreate` allocates a fresh owned LLVM context, and
         // `mlirTranslateModuleToLLVMIR` translates `raw_module` without taking ownership of `raw_module`.
         let (llvm_ctx, llvm_mod) = unsafe {
@@ -3845,8 +4162,9 @@ impl LlvmTargetPort for Llvm23TargetBackend {
             let module = mlirTranslateModuleToLLVMIR(op, ctx);
             (ctx, module)
         };
-        let mut ir_module =
-            finalize_translated_llvm_module(llvm_ctx, llvm_mod, &c_triple, &dl_cstr, req)?;
+        let mut ir_module = finalize_translated_llvm_module(
+            llvm_ctx, llvm_mod, &c_triple, &dl_cstr, req, &mlir_locs,
+        )?;
         self.run_llvm_passes(&mut ir_module, req)?;
         self.emit_machine_artifact(&ir_module, req)
     }

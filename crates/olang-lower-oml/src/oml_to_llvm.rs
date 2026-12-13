@@ -728,10 +728,51 @@ fn analyze_gc_liveness(
 /// Pair `(root_slots, live_across_op)` produced by [`collect_safepoint_root_spills`].
 type SafepointRootSpills = (BTreeMap<u32, u32>, BTreeMap<(usize, usize), BTreeSet<u32>>);
 
-/// Scans basic blocks in reverse instruction order to compute safepoint-crossing root slots and site sets.
+/// Checks whether `op` at `op_idx` in `ops` is a retired tail-position call (`trap_depth == 0`)
+/// that unlinks `CamlDomainState::local_roots` before transferring control to the callee.
 ///
 /// # Arguments
-/// * `fn_spec` - `oml` [`FunctionSpec`].
+/// * `ops` - Block [`OpKind`] slice.
+/// * `op_idx` - 0-based index of `op` in `ops`.
+/// * `op` - Candidate [`OpKind`].
+/// * `fn_has_exn_trap` - Whether the enclosing function pushes any `oml.push_exn_trap` frames.
+///
+/// # Returns
+/// `true` when the caller frame's `local_roots` entry is already popped prior to `op`.
+fn is_retired_tail_call_op(
+    ops: &[OpKind],
+    op_idx: usize,
+    op: &OpKind,
+    fn_has_exn_trap: bool,
+) -> bool {
+    if fn_has_exn_trap {
+        return false;
+    }
+    match op {
+        OpKind::FuncCall { results, .. } => {
+            check_tail_position(ops, op_idx, results.first().copied(), 0) == AttrFlag::Enabled
+        }
+        OpKind::Generic {
+            op_name,
+            operands,
+            results,
+            ..
+        } => {
+            let is_eligible_call = op_name == "oml.direct_call"
+                || (op_name == "oml.apply_closure"
+                    && (1..=4).contains(&operands.len().saturating_sub(2)));
+            is_eligible_call
+                && check_tail_position(ops, op_idx, results.first().copied(), 0)
+                    == AttrFlag::Enabled
+        }
+        OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => false,
+    }
+}
+
+/// Assigns compact `%gc_frame` slots and computes exact live-across-safepoint root sets.
+///
+/// # Arguments
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
 /// * `live_out` - Per-block live-out root sets.
 /// * `non_roots` - Immediate and stack-block SSA IDs excluded from GC root spilling.
 /// * `static_closures` - Static 0-capture closure map.
@@ -748,6 +789,14 @@ fn collect_safepoint_root_spills(
 ) -> SafepointRootSpills {
     let mut live_across_op: BTreeMap<(usize, usize), BTreeSet<u32>> = BTreeMap::new();
     let mut all_spilled_ids: BTreeSet<u32> = BTreeSet::new();
+    let fn_has_exn_trap = fn_spec.blocks.iter().any(|b| {
+        b.ops.iter().any(|o| {
+            matches!(
+                o,
+                OpKind::Generic { op_name, .. } if op_name == "oml.push_exn_trap"
+            )
+        })
+    });
 
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
         let mut cur_live = live_out.get(&b_idx).cloned().unwrap_or_default();
@@ -770,7 +819,9 @@ fn collect_safepoint_root_spills(
                     }
                 }
             }
-            if is_gc_safepoint_op(op, static_closures, gc_leaf_fns) {
+            if is_retired_tail_call_op(&blk.ops, op_idx, op, fn_has_exn_trap) {
+                pending_anchor.clear();
+            } else if is_gc_safepoint_op(op, static_closures, gc_leaf_fns) {
                 let mut site_roots = cur_live.clone();
                 site_roots.extend(pending_anchor.iter().copied());
                 pending_anchor.clear();
@@ -1078,8 +1129,10 @@ struct FnEmitState {
     next_aux_blk: u32,
     /// Monotonic safepoint site counter within this function.
     next_site_idx: u32,
-    /// Mapping from `oml` `SsaVal.id` to current active textual `%name` in the current block.
+    /// Mapping from `oml` `SsaVal.id` to its original dominating textual `%name` definition.
     ssa_names: BTreeMap<u32, String>,
+    /// Intra-block reloaded `%name` overrides populated after a GC safepoint in the active block.
+    block_reloaded_names: BTreeMap<u32, String>,
     /// Actual lowered MLIR `llvm` dialect type of each defined `SsaVal.id` (`"i64"` vs `"!llvm.ptr<1>"`, etc.).
     ssa_actual_tys: BTreeMap<u32, &'static str>,
     /// Known static `(sym_name)` origin of `!oml.c_ptr` values (`ssa_id -> sym_name`).
@@ -1100,6 +1153,10 @@ struct FnEmitState {
     root_slot_ptrs: BTreeMap<u32, String>,
     /// Optional `(lr_field_ptr, prev_lr_val)` restoring `CamlDomainState::local_roots` on exit.
     local_roots_restore: Option<(String, String)>,
+    /// Deferred `WasmLinearShadowStack` `CamlRootsBlock` header link sunk past a safepoint-free exit path.
+    deferred_wasm_link: Option<DeferredWasmRootsLink>,
+    /// Dominating work-subgraph `(work_sub_blocks, lr_field_ptr, prev_lr_val)` gating sunk Wasm `local_roots` restore.
+    wasm_sunk_restore: Option<(BTreeSet<usize>, String, String)>,
     /// Optional `%ds` `!llvm.ptr` already fetched via `@caml_domain_state_ptr` during frame setup.
     cached_domain_state_ptr: Option<String>,
     /// Optional hoisted entry-block `!llvm.ptr` scratch buffer for `apply_n` and `c_call_gc`.
@@ -1326,10 +1383,14 @@ impl FnEmitState {
             self.lines.push(format!(
                 "    {reloaded} = llvm.load{vkw} {sp} : !llvm.ptr -> i64"
             ));
-            self.ssa_names.insert(val.id, reloaded.clone());
+            self.block_reloaded_names.insert(val.id, reloaded.clone());
             return reloaded;
         }
-        self.ssa_names.get(&val.id).cloned().unwrap_or_default()
+        self.block_reloaded_names
+            .get(&val.id)
+            .or_else(|| self.ssa_names.get(&val.id))
+            .cloned()
+            .unwrap_or_default()
     }
 
     /// Binds `ssa_id` to `name`, and if `ssa_id` has an assigned `%gc_frame` root slot, spills `name` immediately.
@@ -1347,6 +1408,7 @@ impl FnEmitState {
             self.active_root_ids.insert(ssa_id);
         }
         self.dirty_roots.remove(&ssa_id);
+        self.block_reloaded_names.remove(&ssa_id);
         self.ssa_names.insert(ssa_id, name);
     }
 
@@ -1493,6 +1555,7 @@ impl FnEmitState {
             return;
         }
         for &ssa_id in plan.live_across_op.get(&site_key).into_iter().flatten() {
+            self.block_reloaded_names.remove(&ssa_id);
             self.dirty_roots.insert(ssa_id);
         }
     }
@@ -2218,31 +2281,23 @@ fn emit_caml_modify_llvm(
     mctx.require_rt_fn("caml_modify", &[ptr_ty, vt], None);
     let ds_v = st.use_val(ds_s);
     let vv = st.use_as_val_ty(v_s);
-    let old_v = st.fresh_val();
-    st.lines
-        .push(format!("    {old_v} = llvm.load {fptr} : {ptr_ty} -> {vt}"));
-    let old_i = st.coerce_ssa(old_v, vt, "i64");
     let new_i = st.coerce_ssa(vv.clone(), vt, "i64");
-    let both_odd = st.fresh_val();
-    let both_imm = st.fresh_val();
+    let new_imm = st.fresh_val();
     let fast_b = st.fresh_block();
     let young_b = st.fresh_block();
     let slow_b = st.fresh_block();
     let cont_b = st.fresh_block();
 
     st.lines
-        .push(format!("    {both_odd} = llvm.and {old_i}, {new_i} : i64"));
+        .push(format!("    {new_imm} = llvm.trunc {new_i} : i64 to i1"));
     st.lines.push(format!(
-        "    {both_imm} = llvm.trunc {both_odd} : i64 to i1"
-    ));
-    st.lines.push(format!(
-        "    llvm.cond_br {both_imm} weights([2000, 1]), {fast_b}, {young_b}"
+        "    llvm.cond_br {new_imm} weights([2000, 1]), {fast_b}, {young_b}"
     ));
 
     st.lines.push(format!("  {young_b}:"));
-    let all_y = emit_caml_modify_nursery_check_llvm(st, &ds_v, (&fptr, ptr_ty), (&old_i, &new_i));
+    let dst_y = emit_caml_modify_nursery_check_llvm(st, &ds_v, (&fptr, ptr_ty));
     st.lines.push(format!(
-        "    llvm.cond_br {all_y} weights([2000, 1]), {fast_b}, {slow_b}"
+        "    llvm.cond_br {dst_y} weights([2000, 1]), {fast_b}, {slow_b}"
     ));
 
     st.lines.push(format!("  {fast_b}:"));
@@ -2261,24 +2316,21 @@ fn emit_caml_modify_llvm(
     st.post_safepoint(plan, site_key);
 }
 
-/// Emits `[young_start, young_end)` residency checks for `(fptr, old_i, new_i)` inside `young_b`.
+/// Emits `[young_start, young_end)` residency check on `fptr` inside `young_b`.
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
 /// * `ds_v` - `!llvm.ptr` domain state SSA name.
 /// * `slot` - `(fptr, ptr_ty)` field address SSA name and type.
-/// * `words` - `(old_i, new_i)` `i64` field contents before and after mutation.
 ///
 /// # Returns
-/// `i1` SSA name that is `true` when `fptr` lies in the nursery and both values are immediate or young.
+/// `i1` SSA name that is `true` when `fptr` lies inside `[young_start, young_end)`.
 fn emit_caml_modify_nursery_check_llvm(
     st: &mut FnEmitState,
     ds_v: &str,
     slot: (&str, &str),
-    words: (&str, &str),
 ) -> String {
     let (fptr, ptr_ty) = slot;
-    let (old_i, new_i) = words;
     let fptr_i = st.fresh_val();
     let start_idx = st.fresh_val();
     let start_gep = st.fresh_val();
@@ -2289,16 +2341,6 @@ fn emit_caml_modify_nursery_check_llvm(
     let ysz = st.fresh_val();
     let dst_off = st.fresh_val();
     let dst_y = st.fresh_val();
-    let old_odd = st.fresh_val();
-    let old_off = st.fresh_val();
-    let old_y = st.fresh_val();
-    let old_ok = st.fresh_val();
-    let new_odd = st.fresh_val();
-    let new_off = st.fresh_val();
-    let new_y = st.fresh_val();
-    let new_ok = st.fresh_val();
-    let pair_ok = st.fresh_val();
-    let all_y = st.fresh_val();
 
     st.lines.push(format!(
         "    {fptr_i} = llvm.ptrtoint {fptr} : {ptr_ty} to i64"
@@ -2328,29 +2370,7 @@ fn emit_caml_modify_nursery_check_llvm(
     st.lines.push(format!(
         "    {dst_y} = llvm.icmp \"ult\" {dst_off}, {ysz} : i64"
     ));
-    st.lines
-        .push(format!("    {old_odd} = llvm.trunc {old_i} : i64 to i1"));
-    st.lines
-        .push(format!("    {old_off} = llvm.sub {old_i}, {ystart} : i64"));
-    st.lines.push(format!(
-        "    {old_y} = llvm.icmp \"ult\" {old_off}, {ysz} : i64"
-    ));
-    st.lines
-        .push(format!("    {old_ok} = llvm.or {old_odd}, {old_y} : i1"));
-    st.lines
-        .push(format!("    {new_odd} = llvm.trunc {new_i} : i64 to i1"));
-    st.lines
-        .push(format!("    {new_off} = llvm.sub {new_i}, {ystart} : i64"));
-    st.lines.push(format!(
-        "    {new_y} = llvm.icmp \"ult\" {new_off}, {ysz} : i64"
-    ));
-    st.lines
-        .push(format!("    {new_ok} = llvm.or {new_odd}, {new_y} : i1"));
-    st.lines
-        .push(format!("    {pair_ok} = llvm.and {old_ok}, {new_ok} : i1"));
-    st.lines
-        .push(format!("    {all_y} = llvm.and {dst_y}, {pair_ok} : i1"));
-    all_y
+    dst_y
 }
 
 /// Expands `oml.poll_safepoint(%ds)` into inline `young_ptr >= young_limit` check + cold `@olang_rt_call_gc`.
@@ -4399,8 +4419,163 @@ fn collect_pre_safepoint_initialized_roots(
     pre_init
 }
 
-/// Emits a single coalesced `(8 + K) x i64` `[CamlRootsBlock | root_slots]` linear shadow-stack
-/// `alloca` and 64-bit `AbiPtr64` `local_roots` linking for [`GcRootLoweringMode::WasmLinearShadowStack`].
+/// Deferred `CamlRootsBlock` header initialization sunk to a dominating non-leaf block under `WasmLinearShadowStack`.
+struct DeferredWasmRootsLink {
+    /// Dominating work-entry basic block index where `CamlRootsBlock` must be linked into `local_roots`.
+    work_block_idx: usize,
+    /// Complete set of basic block indices reachable from `work_block_idx` (all strictly dominated by `work_block_idx`).
+    work_sub_blocks: BTreeSet<usize>,
+    /// Whether `%arg0` is `*mut CamlDomainState`.
+    domain_arg: DomainArgPresence,
+    /// Entry-allocated coalesced `[CamlRootsBlock | root_slots]` `!llvm.ptr` SSA name.
+    rb_v: String,
+    /// Root slot count `K >= 1`.
+    count: usize,
+    /// Zero `i64` constant SSA name defined in `^entry`.
+    zero_v: String,
+}
+
+/// Checks whether block `b_idx` of `fn_spec` contains zero live-across-safepoint sites in `plan`.
+///
+/// # Arguments
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `b_idx` - 0-based basic block index.
+///
+/// # Returns
+/// `true` when `b_idx` executes zero GC safepoint operations.
+fn block_has_zero_safepoints(fn_spec: &FunctionSpec, plan: &GcLivenessPlan, b_idx: usize) -> bool {
+    let op_cnt = fn_spec.blocks.get(b_idx).map_or(0, |b| b.ops.len());
+    !(0..op_cnt).any(|op_idx| plan.live_across_op.contains_key(&(b_idx, op_idx)))
+}
+
+/// Discovers a dominating `(work_block_idx, work_sub_blocks)` subgraph under `WasmLinearShadowStack`
+/// when `^bb0` has zero safepoints and branches between a disjoint safepoint-free `return` block and `work_block_idx`.
+///
+/// # Arguments
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `use_tail_loop` - Whether `^tail_loop_header` prologue splitting is active.
+///
+/// # Returns
+/// `Some((work_block_idx, work_sub_blocks))` when `CamlRootsBlock` linking can be skipped on the fast-exit path.
+fn discover_wasm_deferred_link_block(
+    fn_spec: &FunctionSpec,
+    plan: &GcLivenessPlan,
+    use_tail_loop: bool,
+) -> Option<(usize, BTreeSet<usize>)> {
+    if use_tail_loop || fn_spec.blocks.len() < 3 || !block_has_zero_safepoints(fn_spec, plan, 0) {
+        return None;
+    }
+    let Some(OpKind::CfCondBr {
+        true_dest,
+        false_dest,
+        ..
+    }) = fn_spec.blocks.first().and_then(|b0| b0.ops.last())
+    else {
+        return None;
+    };
+    let t_idx = usize::try_from(true_dest.raw()).unwrap_or(0);
+    let f_idx = usize::try_from(false_dest.raw()).unwrap_or(0);
+    for (fast_idx, work_idx) in [(t_idx, f_idx), (f_idx, t_idx)] {
+        let is_fast_ret = block_has_zero_safepoints(fn_spec, plan, fast_idx)
+            && matches!(
+                fn_spec.blocks.get(fast_idx).and_then(|b| b.ops.last()),
+                Some(OpKind::FuncReturn { .. })
+            );
+        if is_fast_ret {
+            let mut work_sub = BTreeSet::new();
+            let mut stack = vec![work_idx];
+            while let Some(cur) = stack.pop() {
+                if !work_sub.insert(cur) {
+                    continue;
+                }
+                for op in fn_spec
+                    .blocks
+                    .get(cur)
+                    .map_or(&[][..], |b| b.ops.as_slice())
+                {
+                    match op {
+                        OpKind::CfBr { dest, .. } => {
+                            stack.push(usize::try_from(dest.raw()).unwrap_or(0));
+                        }
+                        OpKind::CfCondBr {
+                            true_dest: td,
+                            false_dest: fd,
+                            ..
+                        } => {
+                            stack.push(usize::try_from(td.raw()).unwrap_or(0));
+                            stack.push(usize::try_from(fd.raw()).unwrap_or(0));
+                        }
+                        OpKind::Generic { .. }
+                        | OpKind::FuncCall { .. }
+                        | OpKind::FuncReturn { .. } => {}
+                    }
+                }
+            }
+            let disjoint_and_ordered = work_sub.first() == Some(&work_idx)
+                && !work_sub.contains(&fast_idx)
+                && work_sub.len().saturating_add(2) == fn_spec.blocks.len();
+            if disjoint_and_ordered {
+                return Some((work_idx, work_sub));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves the `*mut CamlDomainState` `!llvm.ptr` SSA name (`"%arg0"` or `@caml_domain_state_ptr()`).
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `domain_arg` - [`DomainArgPresence`].
+///
+/// # Returns
+/// `!llvm.ptr` SSA name for `CamlDomainState`.
+fn resolve_wasm_domain_ptr(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    domain_arg: DomainArgPresence,
+) -> String {
+    match domain_arg {
+        DomainArgPresence::Present => String::from("%arg0"),
+        DomainArgPresence::Absent => {
+            mctx.require_leaf_rt_fn("caml_domain_state_ptr", &[], Some("!llvm.ptr"));
+            let ds = st.fresh_val();
+            st.lines.push(format!(
+                "    {ds} = llvm.call @caml_domain_state_ptr() : () -> !llvm.ptr"
+            ));
+            st.cached_domain_state_ptr = Some(ds.clone());
+            ds
+        }
+    }
+}
+
+/// Emits `link_wasm_coalesced_roots_header` for `deferred` at the top of its dominating work block.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `deferred` - [`DeferredWasmRootsLink`] captured in `^entry`.
+fn emit_deferred_wasm_roots_link(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    deferred: &DeferredWasmRootsLink,
+) {
+    let ds_ptr = resolve_wasm_domain_ptr(mctx, st, deferred.domain_arg);
+    let (lr_slot, prev_lr) = link_wasm_coalesced_roots_header(
+        st,
+        &ds_ptr,
+        &deferred.rb_v,
+        deferred.count,
+        &deferred.zero_v,
+    );
+    st.wasm_sunk_restore = Some((deferred.work_sub_blocks.clone(), lr_slot, prev_lr));
+}
+
+/// Allocates a single coalesced `[CamlRootsBlock (8 x i64) | root_slots (K x i64)]` stack frame
+/// under `WasmLinearShadowStack`, sinking `local_roots` linking when `deferred_work_blk` is `Some`.
 ///
 /// # Arguments
 /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -4408,12 +4583,14 @@ fn collect_pre_safepoint_initialized_roots(
 /// * `fn_spec` - Canonicalized [`FunctionSpec`].
 /// * `plan` - Function [`GcLivenessPlan`] with `K = plan.root_slots.len() >= 1`.
 /// * `domain_arg` - [`DomainArgPresence`] indicating whether `%arg0` is `*mut CamlDomainState`.
+/// * `deferred_work_blk` - Optional dominating `(work_block_idx, work_sub_blocks)` to sink `local_roots` linking into.
 fn init_wasm_coalesced_shadow_frame(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     fn_spec: &FunctionSpec,
     plan: &GcLivenessPlan,
     domain_arg: DomainArgPresence,
+    deferred_work_blk: Option<(usize, BTreeSet<usize>)>,
 ) {
     let pre_init = collect_pre_safepoint_initialized_roots(fn_spec, plan, &st.gc_leaf_fns);
     let count = plan.root_slots.len();
@@ -4442,19 +4619,19 @@ fn init_wasm_coalesced_shadow_frame(
         }
         st.root_slot_ptrs.insert(ssa_id, sp);
     }
-    let ds_ptr = match domain_arg {
-        DomainArgPresence::Present => String::from("%arg0"),
-        DomainArgPresence::Absent => {
-            mctx.require_leaf_rt_fn("caml_domain_state_ptr", &[], Some("!llvm.ptr"));
-            let ds = st.fresh_val();
-            st.lines.push(format!(
-                "    {ds} = llvm.call @caml_domain_state_ptr() : () -> !llvm.ptr"
-            ));
-            st.cached_domain_state_ptr = Some(ds.clone());
-            ds
-        }
-    };
-    link_wasm_coalesced_roots_header(st, &ds_ptr, &rb_v, count, &zero_v);
+    if let Some((work_block_idx, work_sub_blocks)) = deferred_work_blk {
+        st.deferred_wasm_link = Some(DeferredWasmRootsLink {
+            work_block_idx,
+            work_sub_blocks,
+            domain_arg,
+            rb_v,
+            count,
+            zero_v,
+        });
+    } else {
+        let ds_ptr = resolve_wasm_domain_ptr(mctx, st, domain_arg);
+        let _ = link_wasm_coalesced_roots_header(st, &ds_ptr, &rb_v, count, &zero_v);
+    }
 }
 
 /// Initializes the 8-word `CamlRootsBlock` prefix of `rb_v` and links it into `ds_ptr[9]` (`AbiPtr64`).
@@ -4465,13 +4642,16 @@ fn init_wasm_coalesced_shadow_frame(
 /// * `rb_v` - Coalesced `[CamlRootsBlock | root_slots]` `!llvm.ptr` SSA name.
 /// * `count` - Root slot count `K >= 1`.
 /// * `zero_v` - Zero `i64` constant SSA name.
+///
+/// # Returns
+/// Pair `(lr_slot_ptr_ssa, prev_local_roots_i64_ssa)`.
 fn link_wasm_coalesced_roots_header(
     st: &mut FnEmitState,
     ds_ptr: &str,
     rb_v: &str,
     count: usize,
     zero_v: &str,
-) {
+) -> (String, String) {
     for z_idx in 4..8 {
         let (zi_c, zi_p) = (st.fresh_val(), st.fresh_val());
         st.lines.push(format!(
@@ -4554,7 +4734,8 @@ fn link_wasm_coalesced_roots_header(
     st.lines.push(format!(
         "    llvm.store {rb_i64}, {lr_slot} : i64, !llvm.ptr"
     ));
-    st.local_roots_restore = Some((lr_slot, prev_lr));
+    st.local_roots_restore = Some((lr_slot.clone(), prev_lr.clone()));
+    (lr_slot, prev_lr)
 }
 
 /// Allocates and zero-initializes `%gc_frame` stack root slots in the entry block when `plan.root_slots` is non-empty,
@@ -4566,19 +4747,22 @@ fn link_wasm_coalesced_roots_header(
 /// * `fn_spec` - Canonicalized [`FunctionSpec`].
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `domain_arg` - [`DomainArgPresence`] indicating whether `%arg0` is `*mut CamlDomainState`.
+/// * `use_tail_loop` - Whether `^tail_loop_header` prologue splitting is active.
 fn init_gc_frame_alloca(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     fn_spec: &FunctionSpec,
     plan: &GcLivenessPlan,
     domain_arg: DomainArgPresence,
+    use_tail_loop: bool,
 ) {
     let root_slots = &plan.root_slots;
     if root_slots.is_empty() {
         return;
     }
     if st.gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
-        init_wasm_coalesced_shadow_frame(mctx, st, fn_spec, plan, domain_arg);
+        let deferred = discover_wasm_deferred_link_block(fn_spec, plan, use_tail_loop);
+        init_wasm_coalesced_shadow_frame(mctx, st, fn_spec, plan, domain_arg, deferred);
         return;
     }
     let count = root_slots.len();
@@ -4998,6 +5182,7 @@ fn new_fn_emit_state(
         next_aux_blk: 0,
         next_site_idx: 0,
         ssa_names: BTreeMap::new(),
+        block_reloaded_names: BTreeMap::new(),
         ssa_actual_tys: BTreeMap::new(),
         known_c_syms: BTreeMap::new(),
         const_i64: BTreeMap::new(),
@@ -5008,6 +5193,8 @@ fn new_fn_emit_state(
         gc_leaf_fns: gc_leaf_fns.clone(),
         root_slot_ptrs: BTreeMap::new(),
         local_roots_restore: None,
+        deferred_wasm_link: None,
+        wasm_sunk_restore: None,
         cached_domain_state_ptr: None,
         scratch_arg_buf: None,
         tail_loop_param_tys: None,
@@ -5173,7 +5360,7 @@ fn emit_llvm_function(
     } else {
         DomainArgPresence::Absent
     };
-    init_gc_frame_alloca(mctx, &mut st, fn_spec, &plan, domain_arg);
+    init_gc_frame_alloca(mctx, &mut st, fn_spec, &plan, domain_arg, use_tail_loop);
     init_stack_block_allocas(&mut st, &plan.stack_blocks);
     init_scratch_arg_alloca(&mut st, max_scratch_words);
 
@@ -5192,19 +5379,45 @@ fn emit_llvm_function(
         }
     }
 
-    for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
-        if b_idx > 0 {
-            emit_non_entry_block_header(&mut st, &plan, b_idx, &blk.args);
-        }
-        for (op_idx, op) in blk.ops.iter().enumerate() {
-            emit_llvm_block_op(mctx, &mut st, &plan, (b_idx, op_idx), fn_spec, ret_ty, op);
-        }
-    }
+    emit_llvm_function_blocks(mctx, &mut st, &plan, fn_spec, ret_ty);
 
     st.lines.push(String::from("  }"));
     let mut joined = st.lines.join(&String::from(lf));
     joined.push(lf);
     joined
+}
+
+/// Emits all basic blocks and operations of `fn_spec` into `st`.
+///
+/// # Arguments
+/// * `mctx` - Mutable [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Computed [`GcLivenessPlan`].
+/// * `fn_spec` - Canonical `oml` [`FunctionSpec`].
+/// * `ret_ty` - Optional LLVM return type string.
+fn emit_llvm_function_blocks(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    fn_spec: &FunctionSpec,
+    ret_ty: Option<&'static str>,
+) {
+    for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
+        if b_idx > 0 {
+            emit_non_entry_block_header(st, plan, b_idx, &blk.args);
+            if let Some(def) = st.deferred_wasm_link.take_if(|d| d.work_block_idx == b_idx) {
+                emit_deferred_wasm_roots_link(mctx, st, &def);
+            }
+            if let Some((sub_blks, lr_slot, prev_lr)) = &st.wasm_sunk_restore {
+                st.local_roots_restore = sub_blks
+                    .contains(&b_idx)
+                    .then(|| (lr_slot.clone(), prev_lr.clone()));
+            }
+        }
+        for (op_idx, op) in blk.ops.iter().enumerate() {
+            emit_llvm_block_op(mctx, st, plan, (b_idx, op_idx), fn_spec, ret_ty, op);
+        }
+    }
 }
 
 /// Emits `^bb{b_idx}(...)` header, spills incoming block arguments, and reloads live-in GC roots.
@@ -5235,6 +5448,7 @@ fn emit_non_entry_block_header(
             .push(format!("  ^bb{b_idx}({}):", b_params.join(", ")));
     }
     st.dirty_roots.clear();
+    st.block_reloaded_names.clear();
     st.emitted_self_tail_br = false;
     st.roots_popped_in_block = false;
     st.active_root_ids = st.root_slot_ptrs.keys().copied().collect();
