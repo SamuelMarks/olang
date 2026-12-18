@@ -123,6 +123,13 @@ let concat_map ~(f : 'a -> 'b list) (xs : 'a list) : 'b list = List.concat_map f
 (** Tail-recursive boolean partition. *)
 let partition ~(f : 'a -> bool) (xs : 'a list) : 'a list * 'a list = List.partition f xs
 
+(** Tail-recursive Either-tagged partition under [~f].
+    @param f Element classifier returning [Either.Left b] or [Either.Right c].
+    @param xs Input list to partition.
+    @return Pair [(lefts, rights)] preserving relative element order. *)
+let partition_map ~(f : 'a -> ('b, 'c) Either.t) (xs : 'a list) : 'b list * 'c list =
+  List.partition_map f xs
+
 (** Stable merge of two sorted lists. *)
 let merge ~(cmp : 'a -> 'a -> int) (l1 : 'a list) (l2 : 'a list) : 'a list =
   List.merge cmp l1 l2

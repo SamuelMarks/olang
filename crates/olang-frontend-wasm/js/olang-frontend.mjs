@@ -21,15 +21,18 @@ const REQUIRED_WASM_EXPORTS = Object.freeze([
 ]);
 
 /**
- * Frozen map of all 6 pure-frontend compiler phase identifiers accepted by `olang-frontend-wasm`.
+ * Frozen map of all 9 pure-frontend compiler phase identifiers accepted by `olang-frontend-wasm`.
  */
 export const OLANG_FRONTEND_PHASES = Object.freeze({
   PREPROCESS: "preprocess",
   DUMP_TOKENS: "dump_tokens",
   FORMAT_UNPARSE: "format_unparse",
+  FORMAT_SOURCE: "format_source",
   TYPE_AND_EFFECT_CHECK: "type_and_effect_check",
   DUMP_SYMBOLS: "dump_symbols",
   EMIT_CMI: "emit_cmi",
+  COMPLETE_AT: "complete_at",
+  HOVER_AT: "hover_at",
 });
 
 /**
@@ -99,7 +102,7 @@ function buildPhaseRequest(phase, source, options = {}) {
     ?? (opts.noStdlib === true
       ? OLANG_STDLIB_MODES.CORE_PRELUDE_ONLY
       : OLANG_STDLIB_MODES.EMBEDDED_STDLIB);
-  return {
+  const req = {
     phase,
     filename,
     source,
@@ -107,6 +110,15 @@ function buildPhaseRequest(phase, source, options = {}) {
     precompiled_cmis: precompiledCmis,
     stdlib_mode: stdlibMode,
   };
+  const cursorLine = opts.cursorLine ?? opts.cursor_line;
+  const cursorCharacter = opts.cursorCharacter ?? opts.cursor_character;
+  if (typeof cursorLine === "number") {
+    req.cursor_line = cursorLine;
+  }
+  if (typeof cursorCharacter === "number") {
+    req.cursor_character = cursorCharacter;
+  }
+  return req;
 }
 
 /**
@@ -218,6 +230,19 @@ export class OlangFrontend {
   }
 
   /**
+   * Parses and canonically formats OCaml 5.5.2 `.ml` or `.mli` source code while preserving comments (`-format`).
+   *
+   * @param {string} source - UTF-8 OCaml `.ml` or `.mli` source text.
+   * @param {object} [options] - Optional `filename` (`"api.mli"` for interface formatting).
+   * @returns {object} `FrontendWasmResponse` containing comment-preserving formatted OCaml code in `output`.
+   */
+  formatSource(source, options = {}) {
+    return this.runRequest(
+      buildPhaseRequest(OLANG_FRONTEND_PHASES.FORMAT_SOURCE, source, options),
+    );
+  }
+
+  /**
    * Runs full OCaml 5.5.2 type, GADT, functor, row/object, and algebraic effect checking (`-fsyntax-only`).
    *
    * @param {string} source - UTF-8 OCaml `.ml` or `.mli` source text.
@@ -253,6 +278,38 @@ export class OlangFrontend {
   compileCmi(source, options = {}) {
     return this.runRequest(
       buildPhaseRequest(OLANG_FRONTEND_PHASES.EMIT_CMI, source, options),
+    );
+  }
+
+  /**
+   * Computes error-recovering OCaml 5.5.2 completions at 0-based UTF-16 `(line, character)` against the 80-unit `stdlib`.
+   *
+   * @param {string} source - UTF-8 OCaml `.ml` or `.mli` buffer (including broken buffers like `let y = List.`).
+   * @param {number} line - 0-based cursor line index.
+   * @param {number} character - 0-based UTF-16 code-unit character offset within `line`.
+   * @param {object} [options] - Optional `filename`, `virtualFiles`, `precompiledCmis`, and `stdlibMode`.
+   * @returns {object} `FrontendWasmResponse` with structured `completions` and broken-buffer `diagnostics`.
+   */
+  completeAt(source, line, character, options = {}) {
+    const merged = { ...(options ?? {}), cursorLine: line, cursorCharacter: character };
+    return this.runRequest(
+      buildPhaseRequest(OLANG_FRONTEND_PHASES.COMPLETE_AT, source, merged),
+    );
+  }
+
+  /**
+   * Computes error-recovering OCaml 5.5.2 hover type and signature info at 0-based UTF-16 `(line, character)`.
+   *
+   * @param {string} source - UTF-8 OCaml `.ml` or `.mli` buffer.
+   * @param {number} line - 0-based cursor line index.
+   * @param {number} character - 0-based UTF-16 code-unit character offset within `line`.
+   * @param {object} [options] - Optional `filename`, `virtualFiles`, `precompiledCmis`, and `stdlibMode`.
+   * @returns {object} `FrontendWasmResponse` with structured `hover` card and broken-buffer `diagnostics`.
+   */
+  hoverAt(source, line, character, options = {}) {
+    const merged = { ...(options ?? {}), cursorLine: line, cursorCharacter: character };
+    return this.runRequest(
+      buildPhaseRequest(OLANG_FRONTEND_PHASES.HOVER_AT, source, merged),
     );
   }
 }

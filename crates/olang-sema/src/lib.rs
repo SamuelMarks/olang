@@ -7,14 +7,14 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use olang_error::OlangResult;
+use olang_error::{OlangResult, warnings::WarningFilterSet};
 use olang_ports::fs::FsPort;
 use olang_syntax::{
     ast::ImplementationUnit,
     parser::{parse_implementation_with_source_map, parse_interface_with_source_map},
     source_map::SourceMap,
 };
-use olang_types::compiler::{ArrayStorageKind, ExprId, ScalarEqHint};
+use olang_types::compiler::{ArrayStorageKind, ExprId, PatId, ScalarEqHint};
 
 /// Core expression, pattern, `let`, and type-declaration typechecker.
 pub mod checker;
@@ -22,7 +22,12 @@ pub mod checker;
 pub mod classes;
 /// `.ocmi` binary/canonical interface codec and `-I <dir>` separate-compilation loader.
 pub mod cmi;
-pub use cmi::load_ocmi_module_on_demand;
+pub use cmi::{
+    BinarySemSigGraph, CompiledInterface, CompiledTypedArtifact, OCMI_MAGIC, OCMI_V2_MAGIC,
+    OCMT_V2_MAGIC, PersistentSigLoader, load_ocmi_module_on_demand,
+};
+/// Compile-time `CamlinternalFormatBasics` GADT AST synthesis for OCaml 5.5 format strings.
+pub mod format_gadt;
 /// GADTs, existential skolemization, non-escape checking, and `.` refutation verification.
 pub mod gadts;
 /// Structures, signatures, applicative/generative functors, `module rec` Tarjan SCC, and 5.5 modular explicits.
@@ -41,20 +46,42 @@ pub mod types;
 pub mod unify;
 
 use checker::{SemaDiagnostic, TypeChecker};
-use cmi::{
-    CompiledInterface, format_sig_body_canonical, load_include_ocmi_dirs, module_name_from_path,
+use cmi::{decode_binary_cmi_v2, load_include_ocmi_dirs, module_name_from_path};
+use format_gadt::FormatGadtNode;
+use modules::{
+    check_sig_items, check_sig_subsumption, check_struct_items,
+    emit_unexported_struct_unused_warnings,
 };
-use modules::{check_sig_items, check_sig_subsumption, check_struct_items};
-use resolve::{LexicalEnv, SymbolTable, bootstrap_prelude};
-use types::{ModuleCoercion, ModuleSigBody, SemSig, SigId, TypeArena, TypeId};
+use olang_error::warnings::OcamlWarningNumber;
+use resolve::{HiddenLookupMode, LexicalEnv, SymbolTable, bootstrap_prelude};
+use types::{
+    ExtractedDocstring, LexicalScopeSnapshot, ModuleCoercion, ModuleSigBody, ResolvedIndexOp,
+    SemSig, SigId, TypeArena, TypeId,
+};
+
+/// Controls whether pure `module M = Target` aliases resolve `Target` eagerly or defer under `-no-alias-deps`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SemaAliasDepsMode {
+    /// Resolve `module M = Target` eagerly at definition time (standard OCaml default).
+    #[default]
+    TrackAliasDeps,
+    /// Defer root `module M = Target` resolution until `M` is projected (`-no-alias-deps`).
+    NoAliasDeps,
+}
 
 /// Configuration options supplied to `olang-sema` entrypoints.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SemaConfig {
-    /// Ordered `-I <dir>` search directories scanned for `.ocmi` compiled interfaces.
+    /// Ordered `-I <dir>` search directories scanned for visible `.ocmi` compiled interfaces.
     pub include_dirs: Vec<PathBuf>,
+    /// Ordered `-H <dir>` hidden search directories supplying transitive `.ocmi` types without exposing root module names.
+    pub hidden_include_dirs: Vec<PathBuf>,
     /// Optional output path where `-emit-cmi` should persist binary `.ocmi` bytes.
     pub emit_ocmi_output: Option<PathBuf>,
+    /// Active OCaml 5.5 numbered warning filter configuration (`-w` / `-warn-error`).
+    pub warning_filters: WarningFilterSet,
+    /// Whether pure `module M = Target` aliases defer external `.ocmi` resolution (`-no-alias-deps`).
+    pub alias_deps: SemaAliasDepsMode,
 }
 
 /// Complete semantic analysis product for a `.ml` or `.mli` compilation unit.
@@ -72,6 +99,18 @@ pub struct TypedModule {
     pub external_modules: BTreeMap<String, SigId>,
     /// Decorated inferred [`TypeId`] per AST [`ExprId`].
     pub expr_types: BTreeMap<ExprId, TypeId>,
+    /// Count of leading [`olang_syntax::ast::ParamLabel::Optional`] parameters erased (`?opt:None`) per [`ExprId`].
+    pub erased_optional_args: BTreeMap<ExprId, usize>,
+    /// Decorated inferred [`TypeId`] per AST [`PatId`].
+    pub pat_types: BTreeMap<PatId, TypeId>,
+    /// Resolved custom and `Bigarray` indexing operator symbols keyed by [`ExprId`].
+    pub resolved_index_ops: BTreeMap<ExprId, ResolvedIndexOp>,
+    /// Synthesized compile-time `CamlinternalFormatBasics` GADT AST trees keyed by [`ExprId`].
+    pub format_gadt_ast: BTreeMap<ExprId, FormatGadtNode>,
+    /// Local lexical scope snapshots for `olang-lsp` completion and `.ocmt` v2 serialization.
+    pub scope_snapshots: Vec<LexicalScopeSnapshot>,
+    /// Extracted `(** ... *)` docstrings attached to declarations.
+    pub docstrings: Vec<ExtractedDocstring>,
     /// Optional `.mli` runtime slot-thinning [`ModuleCoercion`] when checked against a sibling `.mli`.
     pub mli_coercion: Option<ModuleCoercion>,
     /// Resolved `DEF` / `REF` [`SymbolTable`].
@@ -120,13 +159,89 @@ impl TypedModule {
     }
 }
 
+/// Loads `-H` hidden `.ocmi` directories and `-I` visible `.ocmi` directories into `(arena, env)`,
+/// keeping `-H` modules invisible to top-level user lookups while preserving transitive type resolution.
+///
+/// # Arguments
+/// * `config` - [`SemaConfig`] supplying `hidden_include_dirs` and `include_dirs`.
+/// * `fs_port` - [`FsPort`] used to read `.ocmi` artifacts.
+/// * `arena` - Mutable [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on malformed `.ocmi` files or inconsistent assumptions.
+fn load_configured_ocmi_dirs(
+    config: &SemaConfig,
+    fs_port: &dyn FsPort,
+    arena: &mut TypeArena,
+    env: &mut LexicalEnv,
+) -> OlangResult<()> {
+    if !config.hidden_include_dirs.is_empty() {
+        let baseline = env.root_module_sigs();
+        let mut hidden_scratch = env.clone();
+        let _ = load_include_ocmi_dirs(
+            &config.hidden_include_dirs,
+            fs_port,
+            arena,
+            &mut hidden_scratch,
+        )?;
+        for (mname, sig_id) in hidden_scratch.root_module_sigs() {
+            if baseline.get(&mname) != Some(&sig_id) {
+                let st = arena.fresh_stamp();
+                env.insert_hidden_module(mname, st, sig_id);
+            }
+        }
+    }
+    env.set_hidden_lookup_mode(HiddenLookupMode::Enabled);
+    let load_res = load_include_ocmi_dirs(&config.include_dirs, fs_port, arena, env);
+    env.set_hidden_lookup_mode(HiddenLookupMode::Disabled);
+    let _ = load_res?;
+    Ok(())
+}
+
+/// Resolves [`SemaAliasDepsMode`] for `unit_name`, forcing [`SemaAliasDepsMode::NoAliasDeps`] on
+/// `"Stdlib"` so its companion module aliases (`module Arg = Arg`, ...) compile before leaf units.
+///
+/// # Arguments
+/// * `unit_name` - Capitalized compilation unit name.
+/// * `configured` - Caller-requested [`SemaAliasDepsMode`].
+///
+/// # Returns
+/// Effective [`SemaAliasDepsMode`].
+fn effective_alias_deps_for_unit(
+    unit_name: &str,
+    configured: SemaAliasDepsMode,
+) -> SemaAliasDepsMode {
+    if unit_name == "Stdlib" {
+        SemaAliasDepsMode::NoAliasDeps
+    } else {
+        configured
+    }
+}
+
+/// Implicitly opens `Stdlib` into the pervasive root scope whenever `stdlib.ocmi` is loaded
+/// and the current compilation unit is not `Stdlib` itself.
+///
+/// # Arguments
+/// * `unit_name` - Capitalized name of the compilation unit being checked.
+/// * `arena` - Active [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+pub fn auto_open_pervasive_stdlib(unit_name: &str, arena: &TypeArena, env: &mut LexicalEnv) {
+    if unit_name != "Stdlib"
+        && let Some(&stdlib_sid) = env.root_module_sigs().get("Stdlib")
+        && let Ok(SemSig::Structure(sbody)) = arena.get_sig(stdlib_sid)
+    {
+        env.open_sig_body(sbody);
+    }
+}
+
 /// Type-checks a `.ml` implementation unit (automatically checking against a sibling `.mli` if present on `fs`!).
 ///
 /// # Arguments
 /// * `file` - Path to the `.ml` source file.
 /// * `raw_source` - UTF-8 OCaml implementation text.
-/// * `config` - [`SemaConfig`] (`-I` search paths).
-/// * `fs` - Optional [`FsPort`] used to load `-I` `.ocmi` files and optional sibling `.mli`.
+/// * `config` - [`SemaConfig`] (`-I` and `-H` search paths, warning filters).
+/// * `fs` - Optional [`FsPort`] used to load `-I`/`-H` `.ocmi` files and optional sibling `.mli`.
 ///
 /// # Returns
 /// Decorated [`TypedModule`].
@@ -145,50 +260,51 @@ pub fn check_implementation(
     let mut env = LexicalEnv::new();
     bootstrap_prelude(&mut arena, &mut env);
     if let Some(fs_port) = fs {
-        let _ = load_include_ocmi_dirs(&config.include_dirs, fs_port, &mut arena, &mut env)?;
+        load_configured_ocmi_dirs(config, fs_port, &mut arena, &mut env)?;
     }
     let external_modules = env.root_module_sigs();
+    if fs.is_some() {
+        auto_open_pervasive_stdlib(&unit_name, &arena, &mut env);
+    }
 
     let mut symbols = SymbolTable::new();
-    let (mut sig_body, expr_types, warnings, mut mli_coercion) = {
+    let (
+        mut sig_body,
+        expr_types,
+        erased_optional_args,
+        pat_types,
+        resolved_index_ops,
+        format_gadt_ast,
+        scope_snapshots,
+        docstrings,
+        mut warnings,
+        end_warning_filters,
+    ) = {
         let mut tc = TypeChecker::new(&unit.arena, &source_map, &mut arena, &mut env, &mut symbols);
+        tc.warning_filters = config.warning_filters;
+        tc.alias_deps = effective_alias_deps_for_unit(&unit_name, config.alias_deps);
         let body = check_struct_items(&mut tc, &unit.items)?;
-        (body, tc.expr_types, tc.warnings, None)
+        (
+            body,
+            tc.expr_types,
+            tc.erased_optional_args,
+            tc.pat_types,
+            tc.resolved_index_ops,
+            tc.format_gadt_ast,
+            tc.scope_snapshots,
+            tc.docstrings,
+            tc.warnings,
+            tc.warning_filters,
+        )
     };
 
     let impl_sig_id = arena.alloc_sig(SemSig::Structure(Box::new(sig_body.clone())));
-    let mut final_sig_id = impl_sig_id;
-
-    // If a sibling `<stem>.mli` exists alongside `<stem>.ml` in the same `-I` directory, enforce signature conformance!
-    let mli_candidate = file.with_extension("mli");
-    if let Some(fs_port) = fs
-        && !config.include_dirs.is_empty()
-        && fs_port.exists(&mli_candidate)
-    {
-        let mli_src = fs_port.read_to_string(&mli_candidate)?;
-        let (mli_unit, mli_map) = parse_interface_with_source_map(&mli_candidate, &mli_src)?;
-        let mut mli_syms = SymbolTable::new();
-        let mli_body = {
-            let mut tc = TypeChecker::new(
-                &mli_unit.arena,
-                &mli_map,
-                &mut arena,
-                &mut env,
-                &mut mli_syms,
-            );
-            let b = check_sig_items(&mut tc, &mli_unit.items)?;
-            let target_sig = tc.arena.alloc_sig(SemSig::Structure(Box::new(b.clone())));
-            let zero_span = olang_types::span::SourceSpan::from_ordered(
-                olang_types::span::ByteOffset::new(0),
-                0,
-            );
-            let coercion = check_sig_subsumption(&mut tc, impl_sig_id, target_sig, zero_span)?;
-            mli_coercion = Some(coercion);
-            final_sig_id = target_sig;
-            b
-        };
-        sig_body = mli_body;
-    }
+    let (final_sig_id, mli_coercion) = check_sibling_mli_and_warnings(
+        (file, config, fs, end_warning_filters),
+        (&unit, &source_map),
+        (&mut arena, &mut env, &mut symbols),
+        (impl_sig_id, &mut sig_body, &mut warnings),
+    )?;
 
     Ok(TypedModule {
         unit_name,
@@ -197,6 +313,12 @@ pub fn check_implementation(
         sig_body,
         external_modules,
         expr_types,
+        erased_optional_args,
+        pat_types,
+        resolved_index_ops,
+        format_gadt_ast,
+        scope_snapshots,
+        docstrings,
         mli_coercion,
         symbols,
         warnings,
@@ -205,13 +327,75 @@ pub fn check_implementation(
     })
 }
 
+/// Checks optional sibling `.mli` signature conformance and emits unexported-unused or `W70` warnings.
+///
+/// # Arguments
+/// * `file_cfg` - Tuple `(file, config, fs, end_warning_filters)`.
+/// * `impl_src` - Pair `(&unit, &source_map)` of the parsed `.ml` implementation.
+/// * `state` - Mutable triple `(&mut arena, &mut env, &mut symbols)`.
+/// * `outputs` - Triple `(impl_sig_id, &mut sig_body, &mut warnings)`.
+///
+/// # Returns
+/// Pair `(final_sig_id, mli_coercion)`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on `.mli` I/O, parse, signature mismatch, or fatal warning errors.
+fn check_sibling_mli_and_warnings(
+    file_cfg: (&Path, &SemaConfig, Option<&dyn FsPort>, WarningFilterSet),
+    impl_src: (&ImplementationUnit, &SourceMap),
+    state: (&mut TypeArena, &mut LexicalEnv, &mut SymbolTable),
+    outputs: (SigId, &mut ModuleSigBody, &mut Vec<SemaDiagnostic>),
+) -> OlangResult<(SigId, Option<ModuleCoercion>)> {
+    let (file, config, fs, end_warning_filters) = file_cfg;
+    let (unit, source_map) = impl_src;
+    let (arena, env, symbols) = state;
+    let (impl_sig_id, sig_body, warnings) = outputs;
+    let Some(fs_port) = fs else {
+        return Ok((impl_sig_id, None));
+    };
+    let zero_span =
+        olang_types::span::SourceSpan::from_ordered(olang_types::span::ByteOffset::new(0), 0);
+    let mli_candidate = file.with_extension("mli");
+    if !fs_port.exists(&mli_candidate) {
+        let mut warn_tc = TypeChecker::new(&unit.arena, source_map, arena, env, symbols);
+        warn_tc.warning_filters = end_warning_filters;
+        warn_tc.emit_warning(
+            zero_span,
+            OcamlWarningNumber::MISSING_MLI,
+            "cannot find interface file.",
+        )?;
+        warnings.extend(warn_tc.warnings);
+        return Ok((impl_sig_id, None));
+    }
+    let mli_src = fs_port.read_to_string(&mli_candidate)?;
+    let (mli_unit, mli_map) = parse_interface_with_source_map(&mli_candidate, &mli_src)?;
+    let mut mli_syms = SymbolTable::new();
+    let (mli_body, target_sig, coercion) = {
+        let mut tc = TypeChecker::new(&mli_unit.arena, &mli_map, arena, env, &mut mli_syms);
+        tc.warning_filters = config.warning_filters;
+        tc.alias_deps =
+            effective_alias_deps_for_unit(&module_name_from_path(file), config.alias_deps);
+        let b = check_sig_items(&mut tc, &mli_unit.items)?;
+        let target = tc.arena.alloc_sig(SemSig::Structure(Box::new(b.clone())));
+        let c = check_sig_subsumption(&mut tc, impl_sig_id, target, zero_span)?;
+        warnings.extend(tc.warnings);
+        (b, target, c)
+    };
+    let mut warn_tc = TypeChecker::new(&unit.arena, source_map, arena, env, symbols);
+    warn_tc.warning_filters = end_warning_filters;
+    emit_unexported_struct_unused_warnings(&mut warn_tc, impl_sig_id, target_sig, zero_span)?;
+    warnings.extend(warn_tc.warnings);
+    *sig_body = mli_body;
+    Ok((target_sig, Some(coercion)))
+}
+
 /// Type-checks a `.mli` interface unit.
 ///
 /// # Arguments
 /// * `file` - Path to the `.mli` interface file.
 /// * `raw_source` - UTF-8 OCaml signature text.
-/// * `config` - [`SemaConfig`] (`-I` search paths).
-/// * `fs` - Optional [`FsPort`] used to load `-I` `.ocmi` files.
+/// * `config` - [`SemaConfig`] (`-I` and `-H` search paths, warning filters).
+/// * `fs` - Optional [`FsPort`] used to load `-I`/`-H` `.ocmi` files.
 ///
 /// # Returns
 /// Decorated [`TypedModule`].
@@ -230,15 +414,20 @@ pub fn check_interface(
     let mut env = LexicalEnv::new();
     bootstrap_prelude(&mut arena, &mut env);
     if let Some(fs_port) = fs {
-        let _ = load_include_ocmi_dirs(&config.include_dirs, fs_port, &mut arena, &mut env)?;
+        load_configured_ocmi_dirs(config, fs_port, &mut arena, &mut env)?;
     }
     let external_modules = env.root_module_sigs();
+    if fs.is_some() {
+        auto_open_pervasive_stdlib(&unit_name, &arena, &mut env);
+    }
 
     let mut symbols = SymbolTable::new();
-    let (sig_body, warnings) = {
+    let (sig_body, docstrings, warnings) = {
         let mut tc = TypeChecker::new(&unit.arena, &source_map, &mut arena, &mut env, &mut symbols);
+        tc.warning_filters = config.warning_filters;
+        tc.alias_deps = effective_alias_deps_for_unit(&unit_name, config.alias_deps);
         let body = check_sig_items(&mut tc, &unit.items)?;
-        (body, tc.warnings)
+        (body, tc.docstrings, tc.warnings)
     };
     let unit_sig = arena.alloc_sig(SemSig::Structure(Box::new(sig_body.clone())));
 
@@ -249,6 +438,12 @@ pub fn check_interface(
         sig_body,
         external_modules,
         expr_types: BTreeMap::new(),
+        erased_optional_args: BTreeMap::new(),
+        pat_types: BTreeMap::new(),
+        resolved_index_ops: BTreeMap::new(),
+        format_gadt_ast: BTreeMap::new(),
+        scope_snapshots: Vec::new(),
+        docstrings,
         mli_coercion: None,
         symbols,
         warnings,
@@ -326,15 +521,8 @@ pub fn emit_verified_cmi(
     config: &SemaConfig,
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<String> {
-    let canonical = format_sig_body_canonical(&typed.arena, &typed.sig_body);
-    let cmi = CompiledInterface {
-        module_name: typed.unit_name.clone(),
-        canonical_signature: canonical,
-    };
-    let mut assumptions = typed.arena.cmi_assumptions();
-    assumptions.retain(|(m, _)| m != &typed.unit_name);
-    let encoded = cmi.encode_bytes_with_assumptions(&assumptions);
-    let (decoded, _) = CompiledInterface::decode_bytes_with_assumptions(source_path, &encoded)?;
+    let (_, encoded) = CompiledInterface::encode_v2_from_typed(typed)?;
+    let (decoded, _, _) = decode_binary_cmi_v2(source_path, &encoded)?;
     if let (Some(out_path), Some(fs_port)) = (&config.emit_ocmi_output, fs) {
         fs_port.write_bytes(out_path, &encoded)?;
     }

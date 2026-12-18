@@ -2,7 +2,7 @@
 //! Coverage suite for multi-domain Major GC, `Gc.Memprof`, finalisers, cross-domain fibers,
 //! async POSIX signals, backtraces, `caml_stat_*`, and `caml_scan_roots_hook`.
 
-use std::ffi::{CString, c_char, c_void};
+use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
@@ -32,18 +32,19 @@ use olang_rt::ffi::signals::{
 };
 use olang_rt::ffi::{
     CamlScanningAction, CamlValue, ScanRootsHookCell, caml_acquire_runtime_system,
-    caml_alloc_custom, caml_alloc_shr, caml_alloc_small, caml_c_thread_register,
-    caml_c_thread_unregister, caml_copy_double, caml_copy_int32, caml_copy_int64, caml_copy_string,
-    caml_domain_state_ptr, caml_modify, caml_register_custom_operations, caml_register_global_root,
-    caml_release_runtime_system, caml_remove_global_root, caml_scan_roots_hook, caml_stat_alloc,
-    caml_stat_alloc_noexc, caml_stat_free, caml_stat_resize, caml_stat_resize_noexc,
-    caml_stat_strdup, catch_caml_exception, from_c_val, write_block_words_unchecked,
+    caml_alloc_custom, caml_alloc_initialized_string, caml_alloc_shr, caml_alloc_small,
+    caml_c_thread_register, caml_c_thread_unregister, caml_copy_double, caml_copy_int32,
+    caml_copy_int64, caml_domain_state_ptr, caml_modify, caml_register_custom_operations,
+    caml_register_global_root, caml_release_runtime_system, caml_remove_global_root,
+    caml_scan_roots_hook, caml_stat_alloc, caml_stat_alloc_noexc, caml_stat_free, caml_stat_resize,
+    caml_stat_resize_noexc, caml_stat_strdup, catch_caml_exception, from_c_val,
+    write_block_words_unchecked,
 };
 use olang_rt::gc_major::{EphemeronId, MajorHeap};
 use olang_rt::gc_minor::{FrametableDescriptor, FrametableRegistry};
 use olang_rt::ports::{FiberArchPort, HostMemoryPort, OsMemoryPort, StackContextId};
 use olang_rt::value::RuntimeValue;
-use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, OcamlInt63, Wosize};
+use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
 
 /// Counter incremented by custom finaliser callbacks.
 static FINALISER_RUN_COUNT: AtomicUsize = AtomicUsize::new(0);
@@ -142,9 +143,9 @@ fn fn_u64_2(func: extern "C" fn(*mut CamlDomainState, i64, i64) -> i64) -> u64 {
 /// # Returns
 /// Raw `i64` OCaml string value.
 fn mk_str(text: &str) -> i64 {
-    let cs = CString::new(text).unwrap_or_default();
-    // SAFETY: `cs` is a valid NUL-terminated C string.
-    unsafe { caml_copy_string(cs.as_ptr()) }
+    let len_u64 = u64::try_from(text.len()).unwrap_or(0);
+    // SAFETY: `text.as_ptr()` points to `text.len()` readable UTF-8 bytes.
+    unsafe { caml_alloc_initialized_string(len_u64, text.as_ptr().cast::<c_char>()) }
 }
 
 /// Invokes `olang_rt_stdlib_prim` for `prim` with `params`.
@@ -156,6 +157,7 @@ fn mk_str(text: &str) -> i64 {
 /// # Returns
 /// Raw `i64` return word.
 fn call_prim(prim: &str, params: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let name = mk_str(prim);
     let len = i64::try_from(params.len()).unwrap_or(0);
     let p = if params.is_empty() {
@@ -177,7 +179,7 @@ fn call_prim(prim: &str, params: &[i64]) -> i64 {
 /// Raw `i64` `Closure_tag` value.
 fn mk_closure(code_u64: u64, arity: u64) -> i64 {
     // SAFETY: Allocating 2-word `Closure_tag` block in `MajorHeap`.
-    let blk = from_c_val(unsafe { caml_alloc_shr(2, BlockTag::Closure.to_byte()) });
+    let blk = from_c_val(unsafe { caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())) });
     let info = (arity << 1) | 1;
     // SAFETY: `blk` has 2 payload slots.
     unsafe { write_block_words_unchecked(blk, &[code_u64, info]) };
@@ -387,9 +389,7 @@ extern "C" fn cross_domain_fiber_body(ds: *mut CamlDomainState, _arg: i64) -> i6
     }
     // SAFETY: Performing algebraic effect `Val_int(42)` on an active `runstack` fiber.
     let resumed = unsafe { olang_rt_perform(ds.cast::<c_void>(), tag_int(42)) };
-    let v = RuntimeValue::from_raw(resumed.cast_unsigned())
-        .to_int63()
-        .map_or(0, OcamlInt63::raw);
+    let v = resumed >> 1;
     tag_int(v.saturating_add(10))
 }
 
@@ -481,8 +481,8 @@ fn exercise_blocking_peer_and_domain_teardown() -> OlangResult<()> {
                 y_tuple,
                 &[maj_target.cast_unsigned(), tag_int(3).cast_unsigned()],
             );
-            let _y_noscan = caml_alloc_small(1, BlockTag::String.to_byte());
-            let y_cl = from_c_val(caml_alloc_small(5, BlockTag::Closure.to_byte()));
+            let _y_noscan = caml_alloc_small(1, u32::from(BlockTag::String.to_byte()));
+            let y_cl = from_c_val(caml_alloc_small(5, u32::from(BlockTag::Closure.to_byte())));
             let inf_hdr =
                 GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Infix).raw();
             write_block_words_unchecked(y_cl, &[0x1000, 3, inf_hdr, 0x2000, 3]);
@@ -601,6 +601,40 @@ fn exercise_gc_control_counters_and_major_slices() -> OlangResult<()> {
     Ok(())
 }
 
+/// Allocates unrooted finaliser targets and ephemeron key/data in a separate non-inlined stack frame
+/// so unoptimized debug temporaries lie strictly below caller `SP` when `Gc.major_slice` runs.
+///
+/// # Arguments
+/// * `eph_root` - Rooted ephemeron handle.
+/// * `cb_ok` - Normal finaliser callback closure.
+/// * `cb_raise` - Exception-raising finaliser callback closure.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[inline(never)]
+fn setup_unrooted_finalisers_and_ephemeron(
+    eph_root: CamlValue,
+    cb_ok: CamlValue,
+    cb_raise: CamlValue,
+) -> OlangResult<()> {
+    // SAFETY: Allocating dead blocks for finalisers and ephemeron key/data in transient stack frame.
+    let t1 = unsafe { caml_alloc_shr(2, 0) };
+    let t2 = unsafe { caml_alloc_shr(2, 0) };
+    let t3 = unsafe { caml_alloc_shr(2, 0) };
+    let ekey = unsafe { caml_alloc_shr(2, 0) };
+    let edata = unsafe { caml_alloc_shr(2, 0) };
+    let _ = call_prim("caml_final_register", &[cb_raise, t1]);
+    let _ = call_prim("caml_final_register", &[cb_ok, t2]);
+    let _ = call_prim("caml_final_register_called_without_value", &[cb_ok, t3]);
+    let _ = call_prim("caml_ephemeron_set_key", &[eph_root, tag_int(0), ekey]);
+    let _ = call_prim("caml_ephemeron_set_data", &[eph_root, edata]);
+    check(
+        call_prim("caml_ephemeron_check_key", &[eph_root, tag_int(0)]) == tag_int(1)
+            && call_prim("caml_ephemeron_check_data", &[eph_root]) == tag_int(1),
+        "ephemeron key & data present before Major GC",
+    )
+}
+
 /// Exercises leak-free `Gc.finalise`, `Gc.finalise_last`, exception-isolated finalisers,
 /// `caml_final_release`, and non-shading `caml_ephemeron_check_key` / `caml_ephemeron_check_data`.
 ///
@@ -614,24 +648,7 @@ fn exercise_finalisers_and_nonshading_ephemeron() -> OlangResult<()> {
     let mut eph_root: CamlValue = call_prim("caml_ephemeron_create", &[tag_int(1)]);
     unsafe { caml_register_global_root(&raw mut eph_root) };
 
-    {
-        // SAFETY: Allocating dead blocks for finalisers and ephemeron key/data.
-        let t1 = unsafe { caml_alloc_shr(2, 0) };
-        let t2 = unsafe { caml_alloc_shr(2, 0) };
-        let t3 = unsafe { caml_alloc_shr(2, 0) };
-        let ekey = unsafe { caml_alloc_shr(2, 0) };
-        let edata = unsafe { caml_alloc_shr(2, 0) };
-        let _ = call_prim("caml_final_register", &[cb_raise, t1]);
-        let _ = call_prim("caml_final_register", &[cb_ok, t2]);
-        let _ = call_prim("caml_final_register_called_without_value", &[cb_ok, t3]);
-        let _ = call_prim("caml_ephemeron_set_key", &[eph_root, tag_int(0), ekey]);
-        let _ = call_prim("caml_ephemeron_set_data", &[eph_root, edata]);
-        check(
-            call_prim("caml_ephemeron_check_key", &[eph_root, tag_int(0)]) == tag_int(1)
-                && call_prim("caml_ephemeron_check_data", &[eph_root]) == tag_int(1),
-            "ephemeron key & data present before Major GC",
-        )?;
-    }
+    setup_unrooted_finalisers_and_ephemeron(eph_root, cb_ok, cb_raise)?;
 
     // Start an incremental slice, check key mid-cycle (must NOT shade/darken dead `ekey`!), then finish Major GC:
     let _ = call_prim("caml_gc_major_slice", &[tag_int(1)]);
@@ -671,7 +688,7 @@ fn exercise_obj_reachable_words_truncate_and_offset() -> OlangResult<()> {
 
         let packed_info = (((5_u64 << 32) | 1_u64) << 1) | 1_u64;
         let infix_hdr = GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Infix).raw();
-        let multi_cl = from_c_val(caml_alloc_shr(6, BlockTag::Closure.to_byte()));
+        let multi_cl = from_c_val(caml_alloc_shr(6, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(
             multi_cl,
             &[
@@ -793,6 +810,33 @@ fn build_memprof_tracker(use_none: bool) -> i64 {
     trk.raw().cast_signed()
 }
 
+/// Allocates one unrooted young block, one unrooted major block, and one `Marshal` roundtrip
+/// inside a transient non-inlined stack frame so those blocks lie strictly below caller `SP` when GC runs.
+#[inline(never)]
+fn alloc_unrooted_memprof_samples() {
+    // SAFETY: Unrooted young, major, and Marshal allocations that become unreachable once this frame returns.
+    unsafe {
+        let _dead_young = caml_alloc_small(3, 0);
+        let _dead_major = caml_alloc_shr(4, 0);
+        let m_bytes = caml_output_value_to_bytes(mk_str("memprof_marshal"), tag_int(0));
+        let _ = caml_input_value_from_bytes(m_bytes, tag_int(0));
+    }
+}
+
+/// Allocates and registers a global-rooted young block in a transient stack frame so it promotes on minor GC
+/// and later dies on major GC once `caml_remove_global_root` is called.
+///
+/// # Arguments
+/// * `root_slot` - Caller-owned global-root slot.
+#[inline(never)]
+fn alloc_rooted_young_for_memprof(root_slot: *mut CamlValue) {
+    // SAFETY: Writing freshly allocated young block into `root_slot` and registering as a global root.
+    unsafe {
+        root_slot.write(caml_alloc_small(3, 0));
+        caml_register_global_root(root_slot);
+    }
+}
+
 /// Covers statistical `Gc.Memprof` (`start`, `stop`, `discard`) across minor promotion, minor death,
 /// major sweep, `Marshal` allocations, `None` trackers, and invalid-argument traps.
 ///
@@ -859,16 +903,14 @@ fn memprof_statistical_sampling_lifecycle_and_faults() -> OlangResult<()> {
 
     // Full lifecycle at `sampling_rate = 1.0`:
     let sess = call_prim("caml_memprof_start", &[rate_one, tag_int(8), tracker]);
-    // SAFETY: Root one young block so it promotes -> later dies in major, leave another young block unrooted so it dies in minor, plus major & Marshal allocs!
+    let mut promoted_root: CamlValue = 1;
+    alloc_rooted_young_for_memprof(&raw mut promoted_root);
+    alloc_unrooted_memprof_samples();
+    let _ = call_prim("caml_gc_minor", &[]);
+    // SAFETY: Unregistering and scrubbing `promoted_root` so it dies on the upcoming `caml_gc_full_major`.
     unsafe {
-        let mut promoted_root = caml_alloc_small(3, 0);
-        caml_register_global_root(&raw mut promoted_root);
-        let _dead_young = caml_alloc_small(3, 0);
-        let _dead_major = caml_alloc_shr(4, 0);
-        let m_bytes = caml_output_value_to_bytes(mk_str("memprof_marshal"), tag_int(0));
-        let _ = caml_input_value_from_bytes(m_bytes, tag_int(0));
-        let _ = call_prim("caml_gc_minor", &[]);
         caml_remove_global_root(&raw mut promoted_root);
+        ptr::write_volatile(&raw mut promoted_root, 1);
     }
     let _ = call_prim("caml_gc_full_major", &[]);
     let _ = call_prim("caml_memprof_stop", &[]);
@@ -881,7 +923,7 @@ fn memprof_statistical_sampling_lifecycle_and_faults() -> OlangResult<()> {
             && (mask & 4) != 0
             && (mask & 8) != 0
             && (mask & 16) != 0,
-        "Memprof fired alloc_minor, alloc_major, promote, dealloc_minor, and dealloc_major",
+        &format!("Memprof mask={mask:#07b} expected 0b11111"),
     )
 }
 
@@ -1001,7 +1043,7 @@ fn exercise_signals_and_safepoint_delivery() -> OlangResult<()> {
     }
     check(
         convert_ocaml_signal_number(0).is_none()
-            && convert_ocaml_signal_number(99).is_none()
+            && convert_ocaml_signal_number(199).is_none()
             && convert_ocaml_signal_number(-99).is_none()
             && convert_ocaml_signal_number(31) == Some(31)
             && rev_convert_signal_number(62) == 62,
@@ -1281,7 +1323,7 @@ fn exercise_remaining_gc_memprof_signal_and_backtrace_edges() -> OlangResult<()>
     // SAFETY: Testing malformed standalone `Infix_tag` + off-heap stack block on `Obj.reachable_words`,
     // boxed `Int32` offset, `Obj.truncate` equal/Infix/Forward, and `Atom(0)` rejected by `MajorHeap::register_finalise`.
     unsafe {
-        let orphan_infix = caml_alloc_shr(1, BlockTag::Infix.to_byte());
+        let orphan_infix = caml_alloc_shr(1, u32::from(BlockTag::Infix.to_byte()));
         let _ = call_prim("caml_obj_reachable_words", &[orphan_infix]);
         let mut stack_fake = [
             GcHeaderWord::encode(Wosize::new(1)?, GcColor::Zero, BlockTag::Structured(0)).raw(),
@@ -1293,8 +1335,8 @@ fn exercise_remaining_gc_memprof_signal_and_backtrace_edges() -> OlangResult<()>
         let i32_ofs = caml_copy_int32(0);
         let _ = call_prim("caml_obj_add_offset", &[tup.raw().cast_signed(), i32_ofs]);
         let _ = call_prim("caml_obj_truncate", &[tup.raw().cast_signed(), tag_int(4)]);
-        let fwd_blk = from_c_val(caml_alloc_shr(1, BlockTag::Forward.to_byte()));
-        let mcl = from_c_val(caml_alloc_shr(5, BlockTag::Closure.to_byte()));
+        let fwd_blk = from_c_val(caml_alloc_shr(1, u32::from(BlockTag::Forward.to_byte())));
+        let mcl = from_c_val(caml_alloc_shr(5, u32::from(BlockTag::Closure.to_byte())));
         let inf_h = GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Infix).raw();
         write_block_words_unchecked(mcl, &[0x1000, 3, inf_h, 0x2000, 3]);
         let inf_ptr = RuntimeValue::from_block_ptr(mcl.as_block_ptr()?.add(3))?;
@@ -1422,7 +1464,7 @@ fn exercise_signal_fiber_and_backtrace_edges() -> OlangResult<()> {
     // Signals & backtrace remaining edge branches:
     record_os_signal_from_trampoline(-1);
     record_os_signal_from_trampoline(0);
-    record_os_signal_from_trampoline(99);
+    record_os_signal_from_trampoline(199);
     // SAFETY: Testing invalid `caml_record_signal`, empty pending poll, unhandled signal bit, multi-bit raising restore, and SIGSTOP/0-arg traps.
     unsafe {
         caml_record_signal(0);

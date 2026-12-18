@@ -6,7 +6,8 @@
 //! [`CallSiteRecord`](crate::frametable::CallSiteRecord)s and
 //! [`FrametableDescriptor`](crate::gc_minor::FrametableDescriptor) entries, resolving `SP`- and
 //! `FP`-relative stack root slots, derived interior pointer pairs, and callee-saved live-out
-//! registers across `aarch64` and `x86_64` frames without mutator `volatile` shadow-stack spills.
+//! registers across `aarch64`, `x86_64`, `riscv64`, `s390x`, and `powerpc64le` frames without
+//! mutator `volatile` shadow-stack spills.
 
 use olang_error::{OlangError, OlangResult};
 
@@ -135,23 +136,51 @@ impl StackMapArch {
         {
             Self::Aarch64
         }
-        #[cfg(all(
-            not(target_arch = "wasm32"),
-            not(target_arch = "wasm64"),
-            not(target_arch = "aarch64"),
-            windows
-        ))]
+        #[cfg(target_arch = "riscv64")]
+        {
+            Self::Riscv64
+        }
+        #[cfg(target_arch = "s390x")]
+        {
+            Self::S390x
+        }
+        #[cfg(target_arch = "powerpc64")]
+        {
+            Self::Ppc64le
+        }
+        #[cfg(all(target_arch = "x86_64", windows))]
         {
             Self::X86_64Win64
         }
         #[cfg(all(
-            not(target_arch = "wasm32"),
-            not(target_arch = "wasm64"),
-            not(target_arch = "aarch64"),
+            not(any(
+                target_arch = "wasm32",
+                target_arch = "wasm64",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "powerpc64",
+                all(target_arch = "x86_64", windows),
+            )),
             not(windows)
         ))]
         {
             Self::X86_64
+        }
+        #[cfg(all(
+            not(any(
+                target_arch = "wasm32",
+                target_arch = "wasm64",
+                target_arch = "aarch64",
+                target_arch = "riscv64",
+                target_arch = "s390x",
+                target_arch = "powerpc64",
+                target_arch = "x86_64",
+            )),
+            windows
+        ))]
+        {
+            Self::X86_64Win64
         }
     }
 
@@ -332,6 +361,132 @@ impl StackMapArch {
             bits &= bits.wrapping_sub(1);
         }
         out
+    }
+
+    /// Checks whether `dwarf_reg` is a general-purpose callee-saved register tracked during DWARF /
+    /// compact-unwind / `.pdata` stack unwinding (including `r30..=r31` on `Ppc64le`).
+    ///
+    /// # Arguments
+    /// * `dwarf_reg` - DWARF register number.
+    ///
+    /// # Returns
+    /// `true` if `dwarf_reg` is preserved across calls in [`crate::arch::MachineContext`].
+    #[must_use]
+    pub const fn is_unwind_tracked_csr(self, dwarf_reg: u16) -> bool {
+        match self {
+            Self::Ppc64le => dwarf_reg >= 14 && dwarf_reg <= 31,
+            Self::Aarch64
+            | Self::X86_64
+            | Self::X86_64Win64
+            | Self::Riscv64
+            | Self::S390x
+            | Self::Wasm32
+            | Self::Wasm64 => self.is_callee_saved_reg(dwarf_reg),
+        }
+    }
+
+    /// Returns the static `(dwarf_reg, machine_context_word_index)` mapping for all general-purpose
+    /// callee-saved registers stored inside [`crate::arch::MachineContext::words`] on `self`.
+    ///
+    /// # Returns
+    /// Static slice of `(dwarf_reg, word_idx)` pairs (`&[]` on WebAssembly targets).
+    #[must_use]
+    pub const fn machine_context_gpr_csr_words(self) -> &'static [(u16, usize)] {
+        const AARCH64_WORDS: &[(u16, usize)] = &[
+            (19, 0),
+            (20, 1),
+            (21, 2),
+            (22, 3),
+            (23, 4),
+            (24, 5),
+            (25, 6),
+            (26, 7),
+            (27, 8),
+            (28, 9),
+            (29, 10),
+        ];
+        const X86_64_SYSV_WORDS: &[(u16, usize)] =
+            &[(3, 0), (6, 1), (12, 2), (13, 3), (14, 4), (15, 5)];
+        const X86_64_WIN64_WORDS: &[(u16, usize)] = &[
+            (3, 0),
+            (6, 1),
+            (5, 2),
+            (4, 3),
+            (12, 4),
+            (13, 5),
+            (14, 6),
+            (15, 7),
+        ];
+        const RISCV64_WORDS: &[(u16, usize)] = &[
+            (8, 2),
+            (9, 3),
+            (18, 4),
+            (19, 5),
+            (20, 6),
+            (21, 7),
+            (22, 8),
+            (23, 9),
+            (24, 10),
+            (25, 11),
+            (26, 12),
+            (27, 13),
+        ];
+        const S390X_WORDS: &[(u16, usize)] = &[
+            (6, 0),
+            (7, 1),
+            (8, 2),
+            (9, 3),
+            (10, 4),
+            (11, 5),
+            (12, 6),
+            (13, 7),
+            (14, 8),
+            (15, 9),
+        ];
+        const PPC64LE_WORDS: &[(u16, usize)] = &[
+            (14, 2),
+            (15, 3),
+            (16, 4),
+            (17, 5),
+            (18, 6),
+            (19, 7),
+            (20, 8),
+            (21, 9),
+            (22, 10),
+            (23, 11),
+            (24, 12),
+            (25, 13),
+            (26, 14),
+            (27, 15),
+            (28, 16),
+            (29, 17),
+            (30, 18),
+            (31, 19),
+        ];
+        match self {
+            Self::Aarch64 => AARCH64_WORDS,
+            Self::X86_64 => X86_64_SYSV_WORDS,
+            Self::X86_64Win64 => X86_64_WIN64_WORDS,
+            Self::Riscv64 => RISCV64_WORDS,
+            Self::S390x => S390X_WORDS,
+            Self::Ppc64le => PPC64LE_WORDS,
+            Self::Wasm32 | Self::Wasm64 => &[],
+        }
+    }
+
+    /// Resolves `dwarf_reg` to its [`crate::arch::MachineContext::words`] index on `self` when
+    /// `dwarf_reg` is a general-purpose callee-saved register.
+    ///
+    /// # Arguments
+    /// * `dwarf_reg` - DWARF hardware register number.
+    ///
+    /// # Returns
+    /// `Some(word_idx)` inside [`crate::arch::MachineContext::words`], or `None`.
+    #[must_use]
+    pub fn machine_context_csr_word_index(self, dwarf_reg: u16) -> Option<usize> {
+        self.machine_context_gpr_csr_words()
+            .iter()
+            .find_map(|&(reg, idx)| (reg == dwarf_reg).then_some(idx))
     }
 }
 
@@ -1963,6 +2118,119 @@ pub fn parse_macho64_text_bounds(hdr_bytes: &[u8], vm_slide: i64) -> Option<(u64
     None
 }
 
+/// Discovered slid runtime bounds of `__TEXT`, `__TEXT,__unwind_info`, and `__TEXT,__eh_frame` in a 64-bit Mach-O image.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Macho64UnwindSections {
+    /// Inclusive-exclusive slid runtime `(text_start, text_end)` virtual bounds of `__TEXT`.
+    pub text_bounds: (u64, u64),
+    /// Optional slid `(runtime_addr, byte_len)` of `__TEXT,__unwind_info`.
+    pub unwind_info: Option<(usize, usize)>,
+    /// Optional slid `(runtime_addr, byte_len)` of `__TEXT,__eh_frame`.
+    pub eh_frame: Option<(usize, usize)>,
+}
+
+/// Parses `__TEXT` bounds and `__unwind_info` / `__eh_frame` runtime section ranges from a 64-bit Mach-O header.
+///
+/// # Arguments
+/// * `hdr_bytes` - Mapped `mach_header_64` + load-command byte slice.
+/// * `vm_slide` - Signed ASLR VM slide reported by `dyld` for this image.
+///
+/// # Returns
+/// `Some(Macho64UnwindSections)` when `hdr_bytes` carries a valid `__TEXT` `LC_SEGMENT_64`, else `None`.
+#[must_use]
+pub fn parse_macho64_unwind_sections(
+    hdr_bytes: &[u8],
+    vm_slide: i64,
+) -> Option<Macho64UnwindSections> {
+    let (ncmds, cmds_end) = parse_macho64_header_counts(hdr_bytes)?;
+    let mut off = 32_usize;
+    for _ in 0..ncmds {
+        let &[c0, c1, c2, c3, z0, z1, z2, z3] = hdr_bytes
+            .get(off..cmds_end)
+            .and_then(<[u8]>::first_chunk::<8>)?;
+        let cmd = u32::from_le_bytes([c0, c1, c2, c3]);
+        let cmdsize = usize::try_from(u32::from_le_bytes([z0, z1, z2, z3])).unwrap_or(0);
+        if cmdsize < 8 {
+            return None;
+        }
+        let next_off = off.saturating_add(cmdsize);
+        if cmd == 0x19
+            && let Some(seg) = hdr_bytes.get(off..next_off)
+            && let Some(parsed) = decode_macho64_text_unwind_cmd(seg, vm_slide)
+        {
+            return Some(parsed);
+        }
+        off = next_off;
+    }
+    None
+}
+
+/// Decodes a single 64-bit Mach-O `LC_SEGMENT_64` load command if its segment name is `"__TEXT"`.
+///
+/// # Arguments
+/// * `seg` - Raw `LC_SEGMENT_64` byte slice (`>= 72` bytes for a valid segment header).
+/// * `vm_slide` - Signed ASLR VM slide.
+///
+/// # Returns
+/// `Some(Macho64UnwindSections)` when `seg` is a valid `"__TEXT"` segment, else `None`.
+fn decode_macho64_text_unwind_cmd(seg: &[u8], vm_slide: i64) -> Option<Macho64UnwindSections> {
+    if seg.len() < 72 || seg.get(8..15) != Some(b"__TEXT\0") {
+        return None;
+    }
+    let vmaddr = seg
+        .get(24..32)
+        .and_then(<[u8]>::first_chunk::<8>)
+        .copied()
+        .map_or(0, u64::from_le_bytes);
+    let vmsize = seg
+        .get(32..40)
+        .and_then(<[u8]>::first_chunk::<8>)
+        .copied()
+        .map_or(0, u64::from_le_bytes);
+    let nsects = seg
+        .get(64..68)
+        .and_then(<[u8]>::first_chunk::<4>)
+        .copied()
+        .map_or(0, |b| usize::try_from(u32::from_le_bytes(b)).unwrap_or(0));
+    let text_start = vmaddr.checked_add_signed(vm_slide)?;
+    let text_end = text_start.checked_add(vmsize)?;
+    if text_end <= text_start {
+        return None;
+    }
+    let sects_bytes = seg.get(72..72_usize.saturating_add(nsects.saturating_mul(80)))?;
+    let mut unwind_info = None;
+    let mut eh_frame = None;
+    for shdr in sects_bytes.as_chunks::<80>().0 {
+        let sname = shdr.get(..16).unwrap_or(&[]);
+        let saddr_raw = shdr
+            .get(32..40)
+            .and_then(<[u8]>::first_chunk::<8>)
+            .copied()
+            .map_or(0, u64::from_le_bytes);
+        let ssize_raw = shdr
+            .get(40..48)
+            .and_then(<[u8]>::first_chunk::<8>)
+            .copied()
+            .map_or(0, u64::from_le_bytes);
+        if ssize_raw > 0
+            && let Some(slid) = saddr_raw.checked_add_signed(vm_slide)
+        {
+            let addr_u = usize::try_from(slid).unwrap_or(usize::MAX);
+            let size_u = usize::try_from(ssize_raw).unwrap_or(usize::MAX);
+            if sname == b"__unwind_info\0\0\0" {
+                unwind_info = Some((addr_u, size_u));
+            } else if sname == b"__eh_frame\0\0\0\0\0\0" {
+                eh_frame = Some((addr_u, size_u));
+            }
+        }
+    }
+    Some(Macho64UnwindSections {
+        text_bounds: (text_start, text_end),
+        unwind_info,
+        eh_frame,
+    })
+}
+
 /// Validates a 32-byte `mach_header_64` prefix (`MH_MAGIC_64 = 0xFEED_FACF`) and returns `(ncmds, cmds_end)`.
 ///
 /// # Arguments
@@ -2136,6 +2404,7 @@ pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64,
     }
     #[cfg(not(unix))]
     {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         let _ = target_addr;
         (0, None)
     }

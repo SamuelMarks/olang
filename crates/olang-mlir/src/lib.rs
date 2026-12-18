@@ -15,11 +15,12 @@ use melior::{
         Attribute, Block, BlockLike, BlockRef, Identifier, Location, Module, Operation, Region,
         RegionLike, Type, Value,
         attribute::{
-            DenseI64ArrayAttribute, FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute,
-            StringAttribute, TypeAttribute,
+            DenseElementsAttribute, DenseI32ArrayAttribute, DenseI64ArrayAttribute,
+            FlatSymbolRefAttribute, FloatAttribute, IntegerAttribute, StringAttribute,
+            TypeAttribute,
         },
         operation::{OperationBuilder, OperationLike},
-        r#type::{FunctionType, IntegerType},
+        r#type::{FunctionType, IntegerType, RankedTensorType},
     },
 };
 use mlir_sys::{
@@ -55,7 +56,9 @@ pub const fn raw_mlir_module(module: &InMemoryModule<'_>) -> MlirModule {
     module.to_raw()
 }
 
-use builder::{BlockId, MlirAttr, MlirModuleSpec, MlirType, OpKind, SsaVal, SymbolVisibility};
+use builder::{
+    BlockId, MlirAttr, MlirModuleSpec, MlirOpLocation, MlirType, OpKind, SsaVal, SymbolVisibility,
+};
 
 /// Embedded High-Level OCaml 5 MLIR dialect specification (`dialects/hloml.irdl.mlir`).
 pub const HLOML_IRDL_SPEC: &str = include_str!("../../../dialects/hloml.irdl.mlir");
@@ -440,7 +443,187 @@ fn lookup_block<'c, 'r>(
         })
 }
 
+/// Borrowed operands and jump-table arms for [`MeliorBackend::materialize_cf_switch`].
+struct CfSwitchSpec<'a> {
+    /// Signless integer selector [`SsaVal`].
+    flag: SsaVal,
+    /// Fallback target [`BlockId`] when `flag` matches no entry in `cases`.
+    default_dest: BlockId,
+    /// Block arguments forwarded along the `default_dest` edge.
+    default_args: &'a [SsaVal],
+    /// Ordered `(case_value, target_block, target_args)` jump-table arms.
+    cases: &'a [(i64, BlockId, Vec<SsaVal>)],
+}
+
 impl MeliorBackend {
+    /// Materializes an optional [`MlirOpLocation`] (including recursive `inlined_at` callsite chains)
+    /// into a real `melior::ir::Location` (`Location::new` / `Location::call_site`).
+    ///
+    /// # Arguments
+    /// * `src_loc` - Optional [`MlirOpLocation`] coordinate.
+    ///
+    /// # Returns
+    /// Bound [`Location`] in `self.context`.
+    fn materialize_loc(&self, src_loc: Option<&MlirOpLocation>) -> Location<'_> {
+        let Some(loc) = src_loc else {
+            return Location::unknown(&self.context);
+        };
+        let base = Location::new(
+            &self.context,
+            &loc.file,
+            usize::try_from(loc.line).unwrap_or(1),
+            usize::try_from(loc.col).unwrap_or(1),
+        );
+        loc.inlined_at.as_ref().map_or(base, |caller| {
+            Location::call_site(base, self.materialize_loc(Some(caller)))
+        })
+    }
+
+    /// Returns `usize::MAX` when [`BuilderFault::FailValExtract`] is active, or `pos` otherwise.
+    ///
+    /// # Arguments
+    /// * `pos` - Zero-based argument or result slot index.
+    ///
+    /// # Returns
+    /// Effective extraction index passed to `Block::argument` / `Operation::result`.
+    const fn val_idx(&self, pos: usize) -> usize {
+        if matches!(self.builder_fault, BuilderFault::FailValExtract) {
+            usize::MAX
+        } else {
+            pos
+        }
+    }
+
+    /// Builds `builder` into an [`Operation`], injecting failure when [`BuilderFault::FailOpBuild`] is active.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Module diagnostic label.
+    /// * `op_name` - MLIR operation name used when injecting [`BuilderFault::FailOpBuild`].
+    /// * `loc` - Source [`Location`] attached to the operation.
+    /// * `builder` - Configured [`OperationBuilder`].
+    ///
+    /// # Returns
+    /// Constructed [`Operation`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] if `OperationBuilder::build` fails.
+    fn build_checked_op<'c>(
+        &self,
+        artifact_name: &str,
+        op_name: &str,
+        loc: Location<'c>,
+        builder: OperationBuilder<'c>,
+    ) -> OlangResult<Operation<'c>> {
+        let active = if self.builder_fault == BuilderFault::FailOpBuild {
+            OperationBuilder::new(op_name, loc).enable_result_type_inference()
+        } else {
+            builder
+        };
+        map_melior_op(artifact_name, active.build())
+    }
+
+    /// Materializes a single [`builder::FunctionSpec`] into a `func.func` `melior::ir::Operation`.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Diagnostic artifact label.
+    /// * `fn_spec` - Function specification to materialize.
+    ///
+    /// # Returns
+    /// Built `func.func` [`Operation`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] if type resolution or operation assembly fails.
+    fn materialize_function_op(
+        &self,
+        artifact_name: &str,
+        fn_spec: &builder::FunctionSpec,
+    ) -> OlangResult<Operation<'_>> {
+        let loc = Location::unknown(&self.context);
+        let mut arg_tys = Vec::with_capacity(fn_spec.arg_types.len());
+        for &ty in &fn_spec.arg_types {
+            arg_tys.push(self.resolve_type(artifact_name, ty)?);
+        }
+        let mut ret_tys = Vec::with_capacity(fn_spec.ret_types.len());
+        for &ty in &fn_spec.ret_types {
+            ret_tys.push(self.resolve_type(artifact_name, ty)?);
+        }
+
+        let region = Region::new();
+        {
+            let mut ssa_slots: BTreeMap<u32, Value<'_, '_>> = BTreeMap::new();
+            let mut block_refs: Vec<BlockRef<'_, '_>> = Vec::with_capacity(fn_spec.blocks.len());
+            for blk_spec in &fn_spec.blocks {
+                let mut blk_arg_tys = Vec::with_capacity(blk_spec.args.len());
+                for arg in &blk_spec.args {
+                    blk_arg_tys.push((self.resolve_type(artifact_name, arg.ty)?, loc));
+                }
+                let blk_ref = region.append_block(Block::new(&blk_arg_tys));
+                for (pos, arg_ssa) in blk_spec.args.iter().enumerate() {
+                    let arg_val = map_melior_val(
+                        artifact_name,
+                        blk_ref.argument(self.val_idx(pos)).map(Value::from),
+                    )?;
+                    let _ = ssa_slots.insert(arg_ssa.id, arg_val);
+                }
+                block_refs.push(blk_ref);
+            }
+            for (b_idx, (blk_ref, blk_spec)) in block_refs.iter().zip(&fn_spec.blocks).enumerate() {
+                let b_u32 = u32::try_from(b_idx).unwrap_or(0);
+                for (o_idx, op_spec) in blk_spec.ops.iter().enumerate() {
+                    let o_u32 = u32::try_from(o_idx).unwrap_or(0);
+                    let op_loc = self.materialize_loc(
+                        fn_spec
+                            .debug
+                            .op_locs
+                            .get(&(b_u32, o_u32))
+                            .or(fn_spec.debug.fn_loc.as_ref()),
+                    );
+                    let (op, res_handles) = self.materialize_op(
+                        artifact_name,
+                        op_spec,
+                        op_loc,
+                        &ssa_slots,
+                        &block_refs,
+                    )?;
+                    let op_ref = blk_ref.append_operation(op);
+                    for (res_pos, res_ssa) in res_handles.iter().enumerate() {
+                        let res_val = map_melior_val(
+                            artifact_name,
+                            op_ref.result(self.val_idx(res_pos)).map(Value::from),
+                        )?;
+                        let _ = ssa_slots.insert(res_ssa.id, res_val);
+                    }
+                }
+            }
+        }
+
+        let fn_type = FunctionType::new(&self.context, &arg_tys, &ret_tys);
+        let mut fn_attrs = vec![
+            (
+                Identifier::new(&self.context, "sym_name"),
+                StringAttribute::new(&self.context, &fn_spec.sym_name).into(),
+            ),
+            (
+                Identifier::new(&self.context, "function_type"),
+                TypeAttribute::new(fn_type.into()).into(),
+            ),
+        ];
+        if fn_spec.visibility == SymbolVisibility::Private {
+            fn_attrs.push((
+                Identifier::new(&self.context, "sym_visibility"),
+                StringAttribute::new(&self.context, "private").into(),
+            ));
+        }
+        let fn_loc = self.materialize_loc(fn_spec.debug.fn_loc.as_ref());
+        map_melior_op(
+            artifact_name,
+            OperationBuilder::new("func.func", fn_loc)
+                .add_attributes(&fn_attrs)
+                .add_regions([region])
+                .build(),
+        )
+    }
+
     /// Materializes a single [`OpKind`] into a `melior::ir::Operation`.
     ///
     /// # Arguments
@@ -470,12 +653,6 @@ impl MeliorBackend {
                 results,
                 attrs,
             } => {
-                if self.builder_fault == BuilderFault::FailOpBuild {
-                    let fail_op = OperationBuilder::new(op_name, loc)
-                        .enable_result_type_inference()
-                        .build();
-                    let _ = map_melior_op(artifact_name, fail_op)?;
-                }
                 let operand_vals = lookup_ssa_slice(artifact_name, operands, ssa_slots)?;
                 let mut result_tys = Vec::with_capacity(results.len());
                 for r in results {
@@ -485,13 +662,14 @@ impl MeliorBackend {
                 for (k, v) in attrs {
                     named_attrs.push((Identifier::new(&self.context, k), self.lower_attr(v)));
                 }
-                let op = map_melior_op(
+                let op = self.build_checked_op(
                     artifact_name,
+                    op_name,
+                    loc,
                     OperationBuilder::new(op_name, loc)
                         .add_operands(&operand_vals)
                         .add_results(&result_tys)
-                        .add_attributes(&named_attrs)
-                        .build(),
+                        .add_attributes(&named_attrs),
                 )?;
                 Ok((op, results.clone()))
             }
@@ -517,6 +695,23 @@ impl MeliorBackend {
                     Vec::new(),
                 ))
             }
+            OpKind::CfSwitch {
+                flag,
+                default_dest,
+                default_args,
+                cases,
+            } => self.materialize_cf_switch(
+                artifact_name,
+                loc,
+                &CfSwitchSpec {
+                    flag: *flag,
+                    default_dest: *default_dest,
+                    default_args,
+                    cases,
+                },
+                ssa_slots,
+                block_refs,
+            ),
             OpKind::FuncCall {
                 callee,
                 args,
@@ -538,6 +733,93 @@ impl MeliorBackend {
                 Ok((func::r#return(&ret_vals, loc), Vec::new()))
             }
         }
+    }
+
+    /// Materializes an [`OpKind::CfSwitch`] multi-way branch operation in `cf` dialect form.
+    ///
+    /// # Arguments
+    /// * `artifact_name` - Module diagnostic label used on verification errors.
+    /// * `loc` - Source [`Location`] attached to the `cf.switch` operation.
+    /// * `switch_spec` - Borrowed [`CfSwitchSpec`] describing the selector, default edge, and case arms.
+    /// * `ssa_slots` - Previously materialized SSA values keyed by numeric [`SsaVal::id`].
+    /// * `block_refs` - Ordered [`BlockRef`] handles inside the enclosing function region.
+    ///
+    /// # Returns
+    /// Pair `(cf_switch_op, empty_results)`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::MlirVerification`] on invalid SSA/block references, type failure, or dense attribute error.
+    fn materialize_cf_switch<'c, 'r>(
+        &'c self,
+        artifact_name: &str,
+        loc: Location<'c>,
+        switch_spec: &CfSwitchSpec<'_>,
+        ssa_slots: &BTreeMap<u32, Value<'c, 'r>>,
+        block_refs: &'r [BlockRef<'c, 'r>],
+    ) -> OlangResult<(Operation<'c>, Vec<SsaVal>)> {
+        let CfSwitchSpec {
+            flag,
+            default_dest,
+            default_args,
+            cases,
+        } = *switch_spec;
+        let flag_val = lookup_ssa_one(artifact_name, flag, ssa_slots)?;
+        let flag_ty = self.resolve_type(artifact_name, flag.ty)?;
+        let def_blk = lookup_block(artifact_name, default_dest, block_refs)?;
+        let def_vals = lookup_ssa_slice(artifact_name, default_args, ssa_slots)?;
+        let mut succs = Vec::with_capacity(cases.len().saturating_add(1));
+        succs.push(def_blk);
+        let mut all_ops = Vec::new();
+        all_ops.push(flag_val);
+        all_ops.extend_from_slice(&def_vals);
+        let mut case_int_attrs = Vec::with_capacity(cases.len());
+        let mut case_seg_lens = Vec::with_capacity(cases.len());
+        let mut total_case_ops: i32 = 0;
+        for (cv, c_dest, c_args) in cases {
+            succs.push(lookup_block(artifact_name, *c_dest, block_refs)?);
+            let c_vals = lookup_ssa_slice(artifact_name, c_args, ssa_slots)?;
+            let seg_len = i32::try_from(c_vals.len()).unwrap_or(i32::MAX);
+            case_seg_lens.push(seg_len);
+            total_case_ops = total_case_ops.saturating_add(seg_len);
+            all_ops.extend_from_slice(&c_vals);
+            case_int_attrs.push(IntegerAttribute::new(flag_ty, *cv).into());
+        }
+        let def_len = i32::try_from(def_vals.len()).unwrap_or(i32::MAX);
+        let mut sw_attrs: Vec<(Identifier<'c>, Attribute<'c>)> = vec![
+            (
+                Identifier::new(&self.context, "case_operand_segments"),
+                DenseI32ArrayAttribute::new(&self.context, &case_seg_lens).into(),
+            ),
+            (
+                Identifier::new(&self.context, "operand_segment_sizes"),
+                DenseI32ArrayAttribute::new(&self.context, &[1, def_len, total_case_ops]).into(),
+            ),
+        ];
+        if !case_int_attrs.is_empty() {
+            let dim = u64::try_from(case_int_attrs.len()).unwrap_or(0);
+            let tensor_ty: Type<'c> = if self.builder_fault == BuilderFault::FailOpBuild {
+                flag_ty
+            } else {
+                RankedTensorType::new(&[dim], flag_ty, None).into()
+            };
+            let dense = DenseElementsAttribute::new(tensor_ty, &case_int_attrs).map_err(|err| {
+                OlangError::MlirVerification {
+                    artifact: artifact_name.to_owned(),
+                    diagnostic: err.to_string(),
+                }
+            })?;
+            sw_attrs.push((Identifier::new(&self.context, "case_values"), dense.into()));
+        }
+        let op = self.build_checked_op(
+            artifact_name,
+            "cf.switch",
+            loc,
+            OperationBuilder::new("cf.switch", loc)
+                .add_operands(&all_ops)
+                .add_attributes(&sw_attrs)
+                .add_successors(&succs),
+        )?;
+        Ok((op, Vec::new()))
     }
 }
 
@@ -584,91 +866,10 @@ impl MlirBackendPort for MeliorBackend {
     ) -> OlangResult<VerifiedMlirText> {
         let loc = Location::unknown(&self.context);
         let module = Module::new(loc);
-
         for fn_spec in &module_spec.functions {
-            let mut arg_tys = Vec::with_capacity(fn_spec.arg_types.len());
-            for &ty in &fn_spec.arg_types {
-                arg_tys.push(self.resolve_type(artifact_name, ty)?);
-            }
-            let mut ret_tys = Vec::with_capacity(fn_spec.ret_types.len());
-            for &ty in &fn_spec.ret_types {
-                ret_tys.push(self.resolve_type(artifact_name, ty)?);
-            }
-
-            let region = Region::new();
-            {
-                let mut ssa_slots: BTreeMap<u32, Value<'_, '_>> = BTreeMap::new();
-                let mut block_refs: Vec<BlockRef<'_, '_>> =
-                    Vec::with_capacity(fn_spec.blocks.len());
-
-                for blk_spec in &fn_spec.blocks {
-                    let mut blk_arg_tys = Vec::with_capacity(blk_spec.args.len());
-                    for arg in &blk_spec.args {
-                        blk_arg_tys.push((self.resolve_type(artifact_name, arg.ty)?, loc));
-                    }
-                    let blk_ref = region.append_block(Block::new(&blk_arg_tys));
-                    if self.builder_fault == BuilderFault::FailValExtract {
-                        let _ = map_melior_val(
-                            artifact_name,
-                            blk_ref.argument(usize::MAX).map(Value::from),
-                        )?;
-                    }
-                    for (pos, arg_ssa) in blk_spec.args.iter().enumerate() {
-                        let arg_val =
-                            map_melior_val(artifact_name, blk_ref.argument(pos).map(Value::from))?;
-                        let _ = ssa_slots.insert(arg_ssa.id, arg_val);
-                    }
-                    block_refs.push(blk_ref);
-                }
-
-                for (blk_ref, blk_spec) in block_refs.iter().zip(&fn_spec.blocks) {
-                    for op_spec in &blk_spec.ops {
-                        let (op, res_handles) = self.materialize_op(
-                            artifact_name,
-                            op_spec,
-                            loc,
-                            &ssa_slots,
-                            &block_refs,
-                        )?;
-                        let op_ref = blk_ref.append_operation(op);
-                        for (res_pos, res_ssa) in res_handles.iter().enumerate() {
-                            let res_val = map_melior_val(
-                                artifact_name,
-                                op_ref.result(res_pos).map(Value::from),
-                            )?;
-                            let _ = ssa_slots.insert(res_ssa.id, res_val);
-                        }
-                    }
-                }
-            }
-
-            let fn_type = FunctionType::new(&self.context, &arg_tys, &ret_tys);
-            let mut fn_attrs = vec![
-                (
-                    Identifier::new(&self.context, "sym_name"),
-                    StringAttribute::new(&self.context, &fn_spec.sym_name).into(),
-                ),
-                (
-                    Identifier::new(&self.context, "function_type"),
-                    TypeAttribute::new(fn_type.into()).into(),
-                ),
-            ];
-            if fn_spec.visibility == SymbolVisibility::Private {
-                fn_attrs.push((
-                    Identifier::new(&self.context, "sym_visibility"),
-                    StringAttribute::new(&self.context, "private").into(),
-                ));
-            }
-            let fn_op = map_melior_op(
-                artifact_name,
-                OperationBuilder::new("func.func", loc)
-                    .add_attributes(&fn_attrs)
-                    .add_regions([region])
-                    .build(),
-            )?;
+            let fn_op = self.materialize_function_op(artifact_name, fn_spec)?;
             let _ = module.body().append_operation(fn_op);
         }
-
         let is_valid =
             self.builder_fault != BuilderFault::FailModuleVerify && module.as_operation().verify();
         if !is_valid {

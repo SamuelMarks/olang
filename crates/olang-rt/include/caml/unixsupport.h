@@ -26,12 +26,12 @@ extern "C" {
 #if defined(_WIN32)
 /** Encodes integer/handle descriptor `fd` into an OCaml `Unix.file_descr` `value`. */
 #define Val_fd(fd) Val_long((intnat)(fd))
-/** Extracts the integer/handle descriptor from an OCaml `Unix.file_descr` `value`. */
+/** Extracts the integer/handle descriptor from OCaml `Unix.file_descr` `value` `v`. */
 #define Fd_val(v) ((intnat)Long_val(v))
 #else
 /** Encodes POSIX `int` file descriptor `fd` into an OCaml `Unix.file_descr` `value`. */
 #define Val_fd(fd) Val_int((int)(fd))
-/** Extracts POSIX `int` file descriptor from an OCaml `Unix.file_descr` `value`. */
+/** Extracts POSIX `int` file descriptor from OCaml `Unix.file_descr` `value` `v`. */
 #define Fd_val(v) Int_val(v)
 #endif
 
@@ -43,6 +43,21 @@ static inline CAMLnoreturn_start void olang_unix_sys_error(const char *cmdname) 
 static inline void olang_unix_sys_error(const char *cmdname) {
     caml_raise_sys_error(caml_copy_string(cmdname != NULL ? cmdname : "unix error"));
 }
+
+/**
+ * @brief Raises `Unix.Unix_error` using the thread's current `errno` for system call `cmdname` and `cmdarg`.
+ * @param cmdname NUL-terminated system-call name.
+ * @param cmdarg Optional OCaml `String_tag` argument or `Nothing` (`0`).
+ */
+CAMLextern CAMLnoreturn_start void uerror(const char *cmdname, value cmdarg) CAMLnoreturn_end;
+
+/**
+ * @brief Raises `Unix.Unix_error` with explicit POSIX `errcode`, `cmdname`, and optional `cmdarg`.
+ * @param errcode POSIX `errno` integer code.
+ * @param cmdname NUL-terminated system-call name.
+ * @param cmdarg Optional OCaml `String_tag` argument or `Nothing` (`0`).
+ */
+CAMLextern CAMLnoreturn_start void unix_error(int errcode, const char *cmdname, value cmdarg) CAMLnoreturn_end;
 
 #ifdef __cplusplus
 }

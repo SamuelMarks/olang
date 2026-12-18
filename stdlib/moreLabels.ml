@@ -8,7 +8,7 @@ module Hashtbl = struct
   type ('a, 'b) t = ('a, 'b) Hashtbl.t
 
   (** Bucket distribution diagnostics record alias. *)
-  type statistics = [ `Hashtbl_statistics of int ] = {
+  type statistics = Hashtbl.statistics = {
     num_bindings : int;
     num_buckets : int;
     max_bucket_length : int;
@@ -58,7 +58,7 @@ module Hashtbl = struct
 
   module type S = sig
     type key
-    type 'a t = [ `Hashtbl_mono_t of 'a option ]
+    type !'a t
     val create : int -> 'a t
     val clear : 'a t -> unit
     val reset : 'a t -> unit
@@ -123,7 +123,7 @@ module Hashtbl = struct
 
   module type SeededS = sig
     type key
-    type 'a t = [ `Hashtbl_mono_t of 'a option ]
+    type !'a t
     val create : ?random:bool -> int -> 'a t
     val clear : 'a t -> unit
     val reset : 'a t -> unit
@@ -190,7 +190,7 @@ module Map = struct
 
   module type S = sig
     type key
-    type +'a t = [ `Map_t of 'a option ]
+    type +'a t
     val empty : 'a t
     val is_empty : 'a t -> bool
     val is_singleton : 'a t -> bool

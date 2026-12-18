@@ -127,6 +127,7 @@ fn rd_str(bits: i64) -> String {
 /// # Returns
 /// Raw `i64` result word.
 fn call_prim_cstr(prim: &str, params: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let name_bits = mk_str(prim);
     let n = i64::try_from(params.len()).unwrap_or(0);
     let p = if params.is_empty() {
@@ -173,7 +174,7 @@ fn mk_block(tag: u8, words: &[i64]) -> i64 {
     }
     let wo = u64::try_from(words.len()).unwrap_or(1);
     // SAFETY: Allocating `wo`-word structured block on major heap.
-    let blk = from_c_val(unsafe { caml_alloc_shr(wo, tag) });
+    let blk = from_c_val(unsafe { caml_alloc_shr(wo, u32::from(tag)) });
     let uwords: Vec<u64> = words.iter().map(|&w| w.cast_unsigned()).collect();
     // SAFETY: `blk` was freshly allocated with `words.len()` slots.
     unsafe { write_block_words_unchecked(blk, &uwords) };

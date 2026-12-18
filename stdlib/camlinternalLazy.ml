@@ -10,7 +10,7 @@ type +'a t = 'a lazy_t
 exception Undefined
 
 (** Raised when two domains concurrently race to force the same unsynchronized lazy thunk. *)
-exception RacyLazy
+exception RacyLazy = Undefined
 
 (** Runtime C primitive inspecting whether a lazy value is already evaluated. *)
 external caml_lazy_is_val : 'a t -> bool = "caml_lazy_is_val"

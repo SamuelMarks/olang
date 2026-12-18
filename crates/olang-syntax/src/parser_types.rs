@@ -97,31 +97,14 @@ impl Parser {
                 .alloc(TypeExpr::ModArrow { name, sig_ty, body }, span));
         }
 
-        if let TokenKind::OptLabel(lbl) = self.peek().clone() {
-            let _ = self.bump();
+        if let Some(label) = self.try_eat_arrow_label_prefix() {
             let domain = self.parse_type_postfix()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Arrow), "'->'")?;
             let codomain = self.parse_type_arrow()?;
             let span = self.join_span(start);
             return Ok(self.arena.alloc(
                 TypeExpr::Arrow {
-                    label: ParamLabel::Optional(lbl),
-                    domain,
-                    codomain,
-                },
-                span,
-            ));
-        }
-
-        if let TokenKind::TildeLabel(lbl) = self.peek().clone() {
-            let _ = self.bump();
-            let domain = self.parse_type_postfix()?;
-            let _ = self.expect_if(|k| matches!(k, TokenKind::Arrow), "'->'")?;
-            let codomain = self.parse_type_arrow()?;
-            let span = self.join_span(start);
-            return Ok(self.arena.alloc(
-                TypeExpr::Arrow {
-                    label: ParamLabel::Labeled(lbl),
+                    label,
                     domain,
                     codomain,
                 },
@@ -187,6 +170,34 @@ impl Parser {
             && matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Module))
             && matches!(self.peek_at(2), TokenKind::Upper(_))
             && matches!(self.peek_at(3), TokenKind::Colon)
+    }
+
+    /// Consumes a `?lbl:`, `?lbl :`, `~lbl:`, or `~lbl :` arrow parameter prefix if present.
+    ///
+    /// # Returns
+    /// `Some(ParamLabel)` when an optional or tilde-labeled arrow prefix was consumed, or `None`.
+    pub(crate) fn try_eat_arrow_label_prefix(&mut self) -> Option<ParamLabel> {
+        if let TokenKind::OptLabel(lbl) = self.peek().clone() {
+            let _ = self.bump();
+            Some(ParamLabel::Optional(lbl))
+        } else if let TokenKind::OptPun(lbl) = self.peek().clone()
+            && matches!(self.peek_at(1), TokenKind::Colon)
+        {
+            let _ = self.bump();
+            let _ = self.bump();
+            Some(ParamLabel::Optional(lbl))
+        } else if let TokenKind::TildeLabel(lbl) = self.peek().clone() {
+            let _ = self.bump();
+            Some(ParamLabel::Labeled(lbl))
+        } else if let TokenKind::TildePun(lbl) = self.peek().clone()
+            && matches!(self.peek_at(1), TokenKind::Colon)
+        {
+            let _ = self.bump();
+            let _ = self.bump();
+            Some(ParamLabel::Labeled(lbl))
+        } else {
+            None
+        }
     }
 
     /// Parses one `[label:] type_postfix` slot inside a tuple or labeled-arrow domain.
@@ -341,6 +352,15 @@ impl Parser {
             TokenKind::LBracket => self.parse_poly_variant_type(start, PolyVariantKind::Exact),
             TokenKind::LBracketGt => self.parse_poly_variant_type(start, PolyVariantKind::Open),
             TokenKind::LBracketLt => self.parse_poly_variant_type(start, PolyVariantKind::Closed),
+            TokenKind::LBracketPercent => {
+                let _ = self.bump();
+                let name = self.parse_attr_name()?;
+                let payload = self.parse_attr_payload_and_close()?;
+                let span = self.join_span(start);
+                Ok(self
+                    .arena
+                    .alloc(TypeExpr::Extension { name, payload }, span))
+            }
             TokenKind::Keyword(_)
             | TokenKind::TildeLabel(_)
             | TokenKind::TildePun(_)
@@ -366,7 +386,6 @@ impl Parser {
             | TokenKind::LBracketAt
             | TokenKind::LBracketAtAt
             | TokenKind::LBracketAtAtAt
-            | TokenKind::LBracketPercent
             | TokenKind::LBracketPercentPercent
             | TokenKind::Comma
             | TokenKind::Semi
@@ -644,8 +663,18 @@ impl Parser {
     /// `true` if `tok` begins a [`TypeParam`].
     fn is_type_param_token(tok: &TokenKind) -> bool {
         matches!(tok, TokenKind::TypeVar(_) | TokenKind::Underscore)
-            || matches!(tok, TokenKind::InfixOp(op) if matches!(op.as_str(), "+" | "-" | "+!" | "-!"))
-            || matches!(tok, TokenKind::PrefixOp(op) if matches!(op.as_str(), "!" | "!+" | "!-"))
+            || matches!(
+                tok,
+                TokenKind::InfixOp(op)
+                    if matches!(
+                        op.as_str(),
+                        "+" | "-" | "+!" | "-!" | "+-" | "-+" | "+-!" | "-+!" | "+!-" | "-!+"
+                    )
+            )
+            || matches!(
+                tok,
+                TokenKind::PrefixOp(op) if matches!(op.as_str(), "!" | "!+" | "!-" | "!+-" | "!-+")
+            )
     }
 
     /// Reports whether `tok` is the standalone prefix `!` operator (`TokenKind::PrefixOp("!")`).
@@ -696,6 +725,18 @@ impl Parser {
                     variance = Variance::Contravariant;
                     injectivity = InjectivityFlag::Injective;
                 }
+                "+-" | "-+" => {
+                    let _ = self.bump();
+                    variance = Variance::Bivariant;
+                    if self.eat_if(Self::is_bang_prefix_tok) {
+                        injectivity = InjectivityFlag::Injective;
+                    }
+                }
+                "+-!" | "-+!" | "+!-" | "-!+" => {
+                    let _ = self.bump();
+                    variance = Variance::Bivariant;
+                    injectivity = InjectivityFlag::Injective;
+                }
                 _ => {}
             }
         } else if let TokenKind::PrefixOp(op) = self.peek().clone() {
@@ -710,6 +751,9 @@ impl Parser {
                         } else if sign_op.as_str() == "-" {
                             let _ = self.bump();
                             variance = Variance::Contravariant;
+                        } else if matches!(sign_op.as_str(), "+-" | "-+") {
+                            let _ = self.bump();
+                            variance = Variance::Bivariant;
                         }
                     }
                 }
@@ -721,6 +765,11 @@ impl Parser {
                 "!-" => {
                     let _ = self.bump();
                     variance = Variance::Contravariant;
+                    injectivity = InjectivityFlag::Injective;
+                }
+                "!+-" | "!-+" => {
+                    let _ = self.bump();
+                    variance = Variance::Bivariant;
                     injectivity = InjectivityFlag::Injective;
                 }
                 _ => {}
@@ -893,6 +942,14 @@ impl Parser {
         match self.peek_at(idx) {
             TokenKind::LBrace | TokenKind::Pipe | TokenKind::DotDot => true,
             TokenKind::Upper(_) => !matches!(self.peek_at(idx.saturating_add(1)), TokenKind::Dot),
+            TokenKind::LBracket => {
+                matches!(self.peek_at(idx.saturating_add(1)), TokenKind::RBracket)
+            }
+            TokenKind::LParen => {
+                matches!(self.peek_at(idx.saturating_add(1)), TokenKind::RParen)
+                    || (matches!(self.peek_at(idx.saturating_add(1)), TokenKind::ColonColon)
+                        && matches!(self.peek_at(idx.saturating_add(2)), TokenKind::RParen))
+            }
             TokenKind::Keyword(_)
             | TokenKind::Lower(_)
             | TokenKind::Underscore
@@ -910,9 +967,7 @@ impl Parser {
             | TokenKind::LetOp(_)
             | TokenKind::PrefixOp(_)
             | TokenKind::InfixOp(_)
-            | TokenKind::LParen
             | TokenKind::RParen
-            | TokenKind::LBracket
             | TokenKind::RBracket
             | TokenKind::RBrace
             | TokenKind::LArray
@@ -1021,10 +1076,43 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on malformed constructor syntax.
     pub(crate) fn parse_constructor_decl(&mut self) -> OlangResult<ConstructorDecl> {
         let start = self.span();
-        let name = self.expect_upper()?;
+        let name = if matches!(self.peek(), TokenKind::LParen)
+            && matches!(self.peek_at(1), TokenKind::RParen)
+        {
+            let _ = self.bump();
+            let _ = self.bump();
+            olang_types::compiler::UpperIdent::unit_ctor()
+        } else if matches!(self.peek(), TokenKind::LBracket)
+            && matches!(self.peek_at(1), TokenKind::RBracket)
+        {
+            let _ = self.bump();
+            let _ = self.bump();
+            olang_types::compiler::UpperIdent::nil_ctor()
+        } else if matches!(self.peek(), TokenKind::LParen)
+            && matches!(self.peek_at(1), TokenKind::ColonColon)
+            && matches!(self.peek_at(2), TokenKind::RParen)
+        {
+            let _ = self.bump();
+            let _ = self.bump();
+            let _ = self.bump();
+            olang_types::compiler::UpperIdent::cons_ctor()
+        } else {
+            self.expect_upper()?
+        };
         let mut vars = Vec::new();
+        let mut explicit_type_vars = Vec::new();
         let (args, gadt_ret) = if self.eat_if(|k| matches!(k, TokenKind::Colon)) {
-            if let Some(qvars) = self.try_eat_poly_vars_dot() {
+            if self.eat_kw(Keyword::Type) {
+                explicit_type_vars.push(self.expect_lower()?);
+                while let TokenKind::Lower(id) = self.peek().clone() {
+                    let _ = self.bump();
+                    explicit_type_vars.push(id);
+                }
+                let _ = self.expect_if(
+                    |k| matches!(k, TokenKind::Dot),
+                    "'.' after GADT 'type a ...' quantifiers",
+                )?;
+            } else if let Some(qvars) = self.try_eat_poly_vars_dot() {
                 vars = qvars;
             }
             self.parse_gadt_constructor_sig()?
@@ -1038,6 +1126,7 @@ impl Parser {
         Ok(ConstructorDecl {
             name,
             vars,
+            explicit_type_vars,
             args,
             gadt_ret,
             attrs,
@@ -1307,7 +1396,7 @@ impl Parser {
         }
     }
 
-    /// Parses one `with` signature constraint (`type ... =/:= ...` or `module ... =/:= ...`).
+    /// Parses one `with` signature constraint (`type ... =/:= ...`, `module ... =/:= ...`, or `module type ... =/:= ...`).
     ///
     /// # Returns
     /// Parsed [`WithConstraint`].
@@ -1329,6 +1418,17 @@ impl Parser {
                     PrivateFlag::Public
                 };
                 let ty = self.parse_type_expr()?;
+                if private_flag == PrivateFlag::Public && self.is_with_type_rebind_at_eq() {
+                    let _ = self.bump();
+                    let (rebind_priv, kind) = self.parse_type_repr_kind()?;
+                    return Ok(WithConstraint::TypeRebind {
+                        params,
+                        path,
+                        manifest: ty,
+                        private_flag: rebind_priv,
+                        kind,
+                    });
+                }
                 Ok(WithConstraint::TypeEq {
                     params,
                     path,
@@ -1337,6 +1437,16 @@ impl Parser {
                 })
             }
         } else if self.eat_kw(Keyword::Module) {
+            if self.eat_kw(Keyword::Type) {
+                let path = self.parse_mod_type_path()?;
+                if self.eat_if(|k| matches!(k, TokenKind::ColonEqual)) {
+                    let sig_ty = self.parse_mod_type()?;
+                    return Ok(WithConstraint::ModuleTypeSubst { path, sig_ty });
+                }
+                let _ = self.expect_if(|k| matches!(k, TokenKind::Equal), "'=' or ':='")?;
+                let sig_ty = self.parse_mod_type()?;
+                return Ok(WithConstraint::ModuleTypeEq { path, sig_ty });
+            }
             let path = self.parse_mod_path(false)?;
             if self.eat_if(|k| matches!(k, TokenKind::ColonEqual)) {
                 let target = self.parse_mod_path(true)?;
@@ -1349,5 +1459,41 @@ impl Parser {
         } else {
             Err(self.syntax_err("'type' or 'module' after 'with'"))
         }
+    }
+
+    /// Reports whether a second `=` after `with type t = M.t` introduces a `[private] ({...} | .. | C1 | C2)`
+    /// representation rebind rather than an enclosing `module M : S with type t = int = <ModExpr>` binding.
+    ///
+    /// # Returns
+    /// `true` if `self.peek()` is `=` followed by a variant/record/open type representation.
+    fn is_with_type_rebind_at_eq(&self) -> bool {
+        if !matches!(self.peek(), TokenKind::Equal) {
+            return false;
+        }
+        if matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Private)) {
+            return true;
+        }
+        if matches!(
+            self.peek_at(1),
+            TokenKind::LBrace | TokenKind::Pipe | TokenKind::DotDot
+        ) {
+            return true;
+        }
+        if matches!(self.peek_at(1), TokenKind::Upper(_)) {
+            let after_upper = self.peek_at(2);
+            if matches!(
+                after_upper,
+                TokenKind::Keyword(Keyword::Of)
+                    | TokenKind::Pipe
+                    | TokenKind::Colon
+                    | TokenKind::LBracketAt
+                    | TokenKind::Equal
+            ) {
+                return true;
+            }
+            return !self.in_mod_binding_sig
+                && !matches!(after_upper, TokenKind::Dot | TokenKind::LParen);
+        }
+        false
     }
 }

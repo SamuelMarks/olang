@@ -3,7 +3,7 @@
     tracing, custom [Type]/[User] codecs, and [OSEC-2026-25]/[OSEC-2026-26]-hardened [read_poll]. *)
 
 (** Built-in GC and allocator counter metrics. *)
-type runtime_counter = [ `Ev_runtime_counter of int ] =
+type runtime_counter =
   | EV_C_FORCE_MINOR_ALLOC_SMALL
   | EV_C_FORCE_MINOR_MAKE_VECT
   | EV_C_FORCE_MINOR_SET_MINOR_HEAP_SIZE
@@ -23,7 +23,7 @@ type runtime_counter = [ `Ev_runtime_counter of int ] =
   | EV_C_MAJOR_HEAP_LARGE_BLOCKS
 
 (** Built-in GC, STW, and runtime execution phase spans. *)
-type runtime_phase = [ `Ev_runtime_phase of int ] =
+type runtime_phase =
   | EV_EXPLICIT_GC_SET
   | EV_EXPLICIT_GC_STAT
   | EV_EXPLICIT_GC_MINOR
@@ -72,7 +72,7 @@ type runtime_phase = [ `Ev_runtime_phase of int ] =
   | EV_MAJOR_MEMPROF_CLEAN
 
 (** Domain and ring-buffer lifecycle state transitions. *)
-type lifecycle = [ `Ev_lifecycle of int ] =
+type lifecycle =
   | EV_RING_START
   | EV_RING_STOP
   | EV_RING_PAUSE
@@ -225,7 +225,7 @@ module Type = struct
   }
 
   (** Codec descriptor handle matching [runtime_events.mli]. *)
-  type 'a t = [ `Runtime_events_type of 'a option ]
+  type 'a t = 'a codec_repr
 
   (** Zero-cost projection from internal codec record to ['a t]. *)
   external to_ty : 'a codec_repr -> 'a t = "%identity"
@@ -330,7 +330,7 @@ module User = struct
   }
 
   (** Registered user event handle matching [runtime_events.mli]. *)
-  type 'a t = [ `Runtime_events_user of 'a option ]
+  type 'a t = 'a ev_repr
 
   (** Zero-cost projection from internal descriptor to ['a t]. *)
   external to_ev : 'a ev_repr -> 'a t = "%identity"
@@ -395,7 +395,7 @@ type callbacks_repr = {
 (** Consumer callback suites passed to [read_poll]. *)
 module Callbacks = struct
   (** Immutable consumer callback handle matching [runtime_events.mli]. *)
-  type t = [ `Runtime_events_callbacks of int ]
+  type t = callbacks_repr
 
   (** Zero-cost projection from internal callback suite to {!t}. *)
   external to_cbs : callbacks_repr -> t = "%identity"

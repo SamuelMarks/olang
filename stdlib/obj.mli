@@ -3,7 +3,7 @@
     value representation, heap header tag constants, and block introspection. *)
 
 (** Untyped uniform 64-bit OCaml runtime word (tagged immediate or heap-block pointer). *)
-type t = [ `Obj_word of nativeint ]
+type t
 
 (** Raw word-width payload read from or written to non-GC-scanned block slots. *)
 type raw_data = nativeint

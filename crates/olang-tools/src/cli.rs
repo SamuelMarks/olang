@@ -13,9 +13,15 @@ use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::FsPort;
 
 use crate::{
-    dep_tool::{DepConfig, DepLineStyle, DepOutputMode, DepTargetFilter, analyze_dependencies},
+    dep_tool::{
+        DepAliasDepsPolicy, DepAllMode, DepAsMapMode, DepConfig, DepFileKind, DepLineStyle,
+        DepOutputMode, DepSharedMode, DepSlashStyle, DepTargetFilter, analyze_dependencies,
+    },
     doc_gen::{DocFormat, generate_docs_for_source},
-    fmt_tool::{FmtMode, execute_fmt},
+    fmt_tool::{
+        FmtGrammarKind, FmtMode, FmtOptions, FmtOutsideProjectPolicy, FmtProfile,
+        execute_fmt_with_options,
+    },
     lex_gen::compile_mll_to_ocaml,
     lsp::{ContentLengthTransport, LspServer},
     objinfo::{ObjInfoSummary, inspect_artifact_file, summarize_artifact_file},
@@ -82,8 +88,8 @@ pub enum ToolsCommand {
     },
     /// `olang-fmt`: format or check OCaml `.ml` / `.mli` source files.
     Fmt {
-        /// `EmitStdout`, `WriteInPlace` (`--write`), or `CheckFormatted` (`--check`).
-        mode: FmtMode,
+        /// Strongly typed formatter configuration (`--write`/`--inplace`/`-i`, `--check`, `--margin`, `--name`, `--impl`, `--intf`, `--profile`).
+        options: FmtOptions,
         /// Input source files (empty reads `stdin` in `EmitStdout` mode).
         files: Vec<PathBuf>,
     },
@@ -366,7 +372,24 @@ fn parse_yacc_args(args: &[String]) -> OlangResult<ToolsCommand> {
     })
 }
 
-/// Parses `olang-dep [-modules] [-sort] [-native] [-bytecode] [-one-line] [-I <dir>] [-open <Mod>] <files...>`.
+/// Mutable accumulator used while parsing `olang-dep` command-line arguments.
+struct DepParseState {
+    /// Analyzer configuration accumulator.
+    config: DepConfig,
+    /// Bytecode/native Makefile target filter.
+    targets: DepTargetFilter,
+    /// Multi-line vs single-line Makefile wrapping policy.
+    line_style: DepLineStyle,
+    /// Explicit `-modules` or `-sort` override mode.
+    explicit_mode: Option<DepOutputMode>,
+    /// Ordered input source files.
+    files: Vec<PathBuf>,
+}
+
+/// Parses `olang-dep` command-line flags and input source files.
+///
+/// Supports `-modules`, `-sort`, `-native`, `-bytecode`, `-all`, `-shared`, `-one-line`, `-slash`,
+/// `-as-map`, `-map`, `-no-alias-deps`, `-pp`, `-ppx`, `-impl`, `-intf`, `-intf-suffix`, `-I`, `-H`, and `-open`.
 ///
 /// # Arguments
 /// * `args` - Argument slice.
@@ -377,72 +400,101 @@ fn parse_yacc_args(args: &[String]) -> OlangResult<ToolsCommand> {
 /// # Errors
 /// Returns [`OlangError::CliUsage`] on unknown flags or empty input file list.
 fn parse_dep_args(args: &[String]) -> OlangResult<ToolsCommand> {
-    let mut targets = DepTargetFilter::Both;
-    let mut line_style = DepLineStyle::MultiLine;
-    let mut explicit_mode: Option<DepOutputMode> = None;
-    let mut include_dirs = Vec::new();
-    let mut implicit_opens = Vec::new();
-    let mut files = Vec::new();
+    let mut st = DepParseState {
+        config: DepConfig::default(),
+        targets: DepTargetFilter::Both,
+        line_style: DepLineStyle::MultiLine,
+        explicit_mode: None,
+        files: Vec::new(),
+    };
     let mut i = 0_usize;
-    while let Some(arg) = args.get(i) {
-        match arg.as_str() {
-            "-modules" => {
-                explicit_mode = Some(DepOutputMode::Modules);
-                i = i.saturating_add(1);
-            }
-            "-sort" => {
-                explicit_mode = Some(DepOutputMode::TopologicalSort);
-                i = i.saturating_add(1);
-            }
-            "-native" => {
-                targets = DepTargetFilter::NativeOnly;
-                i = i.saturating_add(1);
-            }
-            "-bytecode" => {
-                targets = DepTargetFilter::BytecodeOnly;
-                i = i.saturating_add(1);
-            }
-            "-one-line" => {
-                line_style = DepLineStyle::OneLine;
-                i = i.saturating_add(1);
-            }
-            "-I" => {
-                let dir = next_flag_val("olang-dep", args, i, "-I")?;
-                include_dirs.push(PathBuf::from(dir));
-                i = i.saturating_add(2);
-            }
-            "-open" => {
-                let mname = next_flag_val("olang-dep", args, i, "-open")?;
-                implicit_opens.push(mname.to_owned());
-                i = i.saturating_add(2);
-            }
-            _ if arg.starts_with('-') => {
-                return Err(cli_err("olang-dep", format!("unknown flag '{arg}'")));
-            }
-            _ => {
-                files.push(PathBuf::from(arg));
-                i = i.saturating_add(1);
-            }
-        }
+    while i < args.len() {
+        let step = apply_dep_flag(&mut st, args, i)?;
+        i = i.saturating_add(step);
     }
-    if files.is_empty() {
+    if st.files.is_empty() {
         return Err(cli_err(
             "olang-dep",
             "expected at least one .ml or .mli input file",
         ));
     }
-    let mode = explicit_mode.unwrap_or(DepOutputMode::Makefile {
-        targets,
-        line_style,
+    st.config.mode = st.explicit_mode.unwrap_or(DepOutputMode::Makefile {
+        targets: st.targets,
+        line_style: st.line_style,
     });
     Ok(ToolsCommand::Dep {
-        config: DepConfig {
-            mode,
-            include_dirs,
-            implicit_opens,
-        },
-        files,
+        config: st.config,
+        files: st.files,
     })
+}
+
+/// Applies one `olang-dep` CLI argument at `idx`, returning the number of consumed arguments (`1` or `2`).
+///
+/// # Arguments
+/// * `st` - Mutable [`DepParseState`].
+/// * `args` - Full argument slice.
+/// * `idx` - Current index in `args`.
+///
+/// # Returns
+/// Count of arguments consumed (`1` or `2`).
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on unknown flags or missing flag arguments.
+fn apply_dep_flag(st: &mut DepParseState, args: &[String], idx: usize) -> OlangResult<usize> {
+    let arg = args.get(idx).map_or("", String::as_str);
+    match arg {
+        "-modules" => st.explicit_mode = Some(DepOutputMode::Modules),
+        "-sort" => st.explicit_mode = Some(DepOutputMode::TopologicalSort),
+        "-native" => st.targets = DepTargetFilter::NativeOnly,
+        "-bytecode" => st.targets = DepTargetFilter::BytecodeOnly,
+        "-one-line" => st.line_style = DepLineStyle::OneLine,
+        "-all" => st.config.all_mode = DepAllMode::AllDependencies,
+        "-as-map" => st.config.as_map_mode = DepAsMapMode::AsMap,
+        "-no-alias-deps" => st.config.alias_deps = DepAliasDepsPolicy::NoAliasDeps,
+        "-slash" => st.config.slash_style = DepSlashStyle::ForwardSlash,
+        "-shared" => st.config.shared_mode = DepSharedMode::SharedPlugin,
+        "-I" | "-H" | "-open" | "-map" | "-pp" | "-ppx" | "-impl" | "-intf" | "-intf-suffix" => {
+            apply_dep_valued_flag(st, arg, next_flag_val("olang-dep", args, idx, arg)?);
+            return Ok(2);
+        }
+        _ if arg.starts_with('-') => {
+            return Err(cli_err("olang-dep", format!("unknown flag '{arg}'")));
+        }
+        _ => st.files.push(PathBuf::from(arg)),
+    }
+    Ok(1)
+}
+
+/// Records a two-token `olang-dep` flag (`flag` followed by `val`) into `st`.
+///
+/// # Arguments
+/// * `st` - Mutable [`DepParseState`].
+/// * `flag` - Validated two-argument flag name.
+/// * `val` - Argument string following `flag`.
+fn apply_dep_valued_flag(st: &mut DepParseState, flag: &str, val: &str) {
+    match flag {
+        "-I" => st.config.include_dirs.push(PathBuf::from(val)),
+        "-H" => st.config.hidden_include_dirs.push(PathBuf::from(val)),
+        "-open" => st.config.implicit_opens.push(val.to_owned()),
+        "-map" => st.config.map_files.push(PathBuf::from(val)),
+        "-pp" => st.config.pp_command = Some(val.to_owned()),
+        "-ppx" => st.config.ppx_commands.push(val.to_owned()),
+        "-impl" => {
+            let p = PathBuf::from(val);
+            st.config
+                .file_kind_overrides
+                .insert(p.clone(), DepFileKind::Implementation);
+            st.files.push(p);
+        }
+        "-intf" => {
+            let p = PathBuf::from(val);
+            st.config
+                .file_kind_overrides
+                .insert(p.clone(), DepFileKind::Interface);
+            st.files.push(p);
+        }
+        _ => st.config.intf_suffix = Some(val.to_owned()),
+    }
 }
 
 /// Parses `olang-objinfo [--json] <artifacts...>`.
@@ -476,7 +528,7 @@ fn parse_objinfo_args(args: &[String]) -> OlangResult<ToolsCommand> {
     Ok(ToolsCommand::ObjInfo { format, files })
 }
 
-/// Parses `olang-fmt [--check | --write] [files...]`.
+/// Parses `olang-fmt` flags (`--check`, `--write` / `--inplace` / `-i`, `--margin` / `-m`, `--name`, `--impl`, `--intf`, `--profile`, `--enable-outside-detected-project`) and files.
 ///
 /// # Arguments
 /// * `args` - Argument slice.
@@ -485,28 +537,135 @@ fn parse_objinfo_args(args: &[String]) -> OlangResult<ToolsCommand> {
 /// [`ToolsCommand::Fmt`].
 ///
 /// # Errors
-/// Returns [`OlangError::CliUsage`] on conflicting or unknown flags.
+/// Returns [`OlangError::CliUsage`] on conflicting, malformed, or unknown flags.
 fn parse_fmt_args(args: &[String]) -> OlangResult<ToolsCommand> {
-    let mut mode = FmtMode::EmitStdout;
+    let mut options = FmtOptions::default();
     let mut files = Vec::new();
-    for arg in args {
-        if arg == "--check" {
-            if mode == FmtMode::WriteInPlace {
-                return Err(cli_err("olang-fmt", "cannot combine --check and --write"));
-            }
-            mode = FmtMode::CheckFormatted;
-        } else if arg == "--write" {
-            if mode == FmtMode::CheckFormatted {
-                return Err(cli_err("olang-fmt", "cannot combine --check and --write"));
-            }
-            mode = FmtMode::WriteInPlace;
-        } else if arg.starts_with('-') {
-            return Err(cli_err("olang-fmt", format!("unknown flag '{arg}'")));
-        } else {
-            files.push(PathBuf::from(arg));
-        }
+    let mut i = 0_usize;
+    while let Some(arg) = args.get(i) {
+        let step = apply_fmt_flag(&mut options, &mut files, arg, args, i)?;
+        i = i.saturating_add(step);
     }
-    Ok(ToolsCommand::Fmt { mode, files })
+    let _ = options.to_style_config()?;
+    Ok(ToolsCommand::Fmt { options, files })
+}
+
+/// Applies one `olang-fmt` CLI argument at `idx`, returning the number of consumed tokens (`1` or `2`).
+///
+/// # Arguments
+/// * `options` - Mutable [`FmtOptions`].
+/// * `files` - Mutable input file list.
+/// * `arg` - Current argument string.
+/// * `args` - Full argument slice.
+/// * `idx` - Index of `arg` in `args`.
+///
+/// # Returns
+/// Count of consumed arguments (`1` or `2`).
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on conflicting, invalid, or unknown flags.
+fn apply_fmt_flag(
+    options: &mut FmtOptions,
+    files: &mut Vec<PathBuf>,
+    arg: &str,
+    args: &[String],
+    idx: usize,
+) -> OlangResult<usize> {
+    match arg {
+        "--check" => {
+            if options.mode == FmtMode::WriteInPlace {
+                return Err(cli_err("olang-fmt", "cannot combine --check and --write"));
+            }
+            options.mode = FmtMode::CheckFormatted;
+        }
+        "--write" | "--inplace" | "-i" => {
+            if options.mode == FmtMode::CheckFormatted {
+                return Err(cli_err("olang-fmt", "cannot combine --check and --write"));
+            }
+            options.mode = FmtMode::WriteInPlace;
+        }
+        "--impl" => {
+            if options.grammar == FmtGrammarKind::ForceInterface {
+                return Err(cli_err("olang-fmt", "cannot combine --impl and --intf"));
+            }
+            options.grammar = FmtGrammarKind::ForceImplementation;
+        }
+        "--intf" => {
+            if options.grammar == FmtGrammarKind::ForceImplementation {
+                return Err(cli_err("olang-fmt", "cannot combine --impl and --intf"));
+            }
+            options.grammar = FmtGrammarKind::ForceInterface;
+        }
+        "--enable-outside-detected-project" => {
+            options.outside_project = FmtOutsideProjectPolicy::EnabledOutsideProject;
+        }
+        "--margin" | "-m" => {
+            let val = next_flag_val("olang-fmt", args, idx, arg)?;
+            options.margin = Some(parse_fmt_margin_str(val)?);
+            return Ok(2);
+        }
+        "--name" => {
+            let val = next_flag_val("olang-fmt", args, idx, arg)?;
+            options.logical_name = Some(PathBuf::from(val));
+            return Ok(2);
+        }
+        "--profile" => {
+            let val = next_flag_val("olang-fmt", args, idx, arg)?;
+            options.profile = FmtProfile::parse_name(val)?;
+            return Ok(2);
+        }
+        _ => apply_fmt_eq_or_file(options, files, arg)?,
+    }
+    Ok(1)
+}
+
+/// Parses `--margin=<N>`, `--name=<path>`, `--profile=<name>`, or a positional source file for `olang-fmt`.
+///
+/// # Arguments
+/// * `options` - Mutable [`FmtOptions`].
+/// * `files` - Mutable input file list.
+/// * `arg` - Current argument string.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on unknown flags or invalid `--margin=` / `--profile=` values.
+fn apply_fmt_eq_or_file(
+    options: &mut FmtOptions,
+    files: &mut Vec<PathBuf>,
+    arg: &str,
+) -> OlangResult<()> {
+    if let Some(val) = arg.strip_prefix("--margin=") {
+        options.margin = Some(parse_fmt_margin_str(val)?);
+    } else if let Some(val) = arg.strip_prefix("--name=") {
+        if val.is_empty() {
+            return Err(cli_err(
+                "olang-fmt",
+                "--name=<path> requires a non-empty path",
+            ));
+        }
+        options.logical_name = Some(PathBuf::from(val));
+    } else if let Some(val) = arg.strip_prefix("--profile=") {
+        options.profile = FmtProfile::parse_name(val)?;
+    } else if arg.starts_with('-') {
+        return Err(cli_err("olang-fmt", format!("unknown flag '{arg}'")));
+    } else {
+        files.push(PathBuf::from(arg));
+    }
+    Ok(())
+}
+
+/// Parses an integer `--margin` string into `usize`.
+///
+/// # Arguments
+/// * `raw` - Raw numeric string.
+///
+/// # Returns
+/// Parsed `usize` column width.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `raw` is not a valid non-negative integer.
+fn parse_fmt_margin_str(raw: &str) -> OlangResult<usize> {
+    raw.parse::<usize>()
+        .map_err(|_| cli_err("olang-fmt", format!("invalid --margin integer '{raw}'")))
 }
 
 /// Parses `olang-doc [--html | --markdown] [-o <path>] <files...>`.
@@ -620,7 +779,7 @@ pub fn execute_tools_command(
             })
         }
         ToolsCommand::ObjInfo { format, files } => run_objinfo_command(format, &files, fs),
-        ToolsCommand::Fmt { mode, files } => run_fmt_command(mode, &files, stdin_reader, fs),
+        ToolsCommand::Fmt { options, files } => run_fmt_command(&options, &files, stdin_reader, fs),
         ToolsCommand::Doc {
             format,
             output,
@@ -744,10 +903,10 @@ fn run_objinfo_command(
     })
 }
 
-/// Executes `olang-fmt` over `files` or buffered `stdin_reader`.
+/// Executes `olang-fmt` over `files` or buffered `stdin_reader` under explicit [`FmtOptions`].
 ///
 /// # Arguments
-/// * `mode` - [`FmtMode`].
+/// * `options` - [`FmtOptions`] configuration.
 /// * `files` - Explicit `.ml` / `.mli` paths.
 /// * `stdin_reader` - Fallback `stdin` stream read when `files.is_empty()` in `EmitStdout` mode.
 /// * `fs` - [`FsPort`].
@@ -758,13 +917,13 @@ fn run_objinfo_command(
 /// # Errors
 /// Returns [`OlangError`] on unformatted `--check` files, syntax errors, or I/O errors.
 fn run_fmt_command(
-    mode: FmtMode,
+    options: &FmtOptions,
     files: &[PathBuf],
     stdin_reader: &mut dyn BufRead,
     fs: &dyn FsPort,
 ) -> OlangResult<ToolsCliExecution> {
     let mut stdin_buf = String::new();
-    if files.is_empty() && mode == FmtMode::EmitStdout {
+    if files.is_empty() && options.mode == FmtMode::EmitStdout {
         stdin_reader
             .read_to_string(&mut stdin_buf)
             .map_err(|e| OlangError::Io {
@@ -772,7 +931,7 @@ fn run_fmt_command(
                 source: e,
             })?;
     }
-    let stdout = execute_fmt(mode, files, &stdin_buf, fs)?;
+    let stdout = execute_fmt_with_options(options, files, &stdin_buf, fs)?;
     Ok(ToolsCliExecution {
         stdout,
         stderr: String::new(),

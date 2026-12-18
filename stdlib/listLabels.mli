@@ -56,43 +56,43 @@ val equal : eq:('a -> 'a -> bool) -> 'a list -> 'a list -> bool
 (** Lexicographical comparison under [~cmp]. *)
 val compare : cmp:('a -> 'a -> int) -> 'a list -> 'a list -> int
 
-(** Sequential iteration. *)
+(** Sequential iteration applying [f]. *)
 val iter : f:('a -> unit) -> 'a list -> unit
 
-(** Indexed sequential iteration. *)
+(** Indexed sequential iteration applying [f]. *)
 val iteri : f:(int -> 'a -> unit) -> 'a list -> unit
 
-(** Tail-recursive map. *)
+(** Tail-recursive map applying [f]. *)
 val map : f:('a -> 'b) -> 'a list -> 'b list
 
-(** Tail-recursive indexed map. *)
+(** Tail-recursive indexed map applying [f]. *)
 val mapi : f:(int -> 'a -> 'b) -> 'a list -> 'b list
 
-(** Single-pass reversed map. *)
+(** Single-pass reversed map applying [f]. *)
 val rev_map : f:('a -> 'b) -> 'a list -> 'b list
 
-(** Tail-recursive left fold. *)
+(** Tail-recursive left fold of [f] from [init]. *)
 val fold_left : f:('acc -> 'a -> 'acc) -> init:'acc -> 'a list -> 'acc
 
-(** Stack-safe right fold. *)
+(** Stack-safe right fold of [f] ending at [init]. *)
 val fold_right : f:('a -> 'acc -> 'acc) -> 'a list -> init:'acc -> 'acc
 
-(** Tail-recursive state-threading map. *)
+(** Tail-recursive state-threading map of [f] from [init]. *)
 val fold_left_map : f:('acc -> 'a -> 'acc * 'b) -> init:'acc -> 'a list -> 'acc * 'b list
 
-(** Pairwise iteration. *)
+(** Pairwise iteration applying [f]. *)
 val iter2 : f:('a -> 'b -> unit) -> 'a list -> 'b list -> unit
 
-(** Tail-recursive pairwise map. *)
+(** Tail-recursive pairwise map applying [f]. *)
 val map2 : f:('a -> 'b -> 'c) -> 'a list -> 'b list -> 'c list
 
-(** Tail-recursive pairwise left fold. *)
+(** Tail-recursive pairwise left fold of [f] from [init]. *)
 val fold_left2 : f:('acc -> 'a -> 'b -> 'acc) -> init:'acc -> 'a list -> 'b list -> 'acc
 
-(** Universal quantifier. *)
+(** Universal quantifier testing [f]. *)
 val for_all : f:('a -> bool) -> 'a list -> bool
 
-(** Existential quantifier. *)
+(** Existential quantifier testing [f]. *)
 val exists : f:('a -> bool) -> 'a list -> bool
 
 (** First element matching [~f], raising [Not_found] if absent. *)
@@ -104,28 +104,34 @@ val find_opt : f:('a -> bool) -> 'a list -> 'a option
 (** First `Some y` returned by [~f]. *)
 val find_map : f:('a -> 'b option) -> 'a list -> 'b option
 
-(** Tail-recursive filter. *)
+(** Tail-recursive filter retaining elements matching [f]. *)
 val filter : f:('a -> bool) -> 'a list -> 'a list
 
-(** Tail-recursive option-filtering map. *)
+(** Tail-recursive option-filtering map applying [f]. *)
 val filter_map : f:('a -> 'b option) -> 'a list -> 'b list
 
-(** Tail-recursive flat-map. *)
+(** Tail-recursive flat-map applying [f]. *)
 val concat_map : f:('a -> 'b list) -> 'a list -> 'b list
 
-(** Tail-recursive boolean partition. *)
+(** Tail-recursive boolean partition under [f]. *)
 val partition : f:('a -> bool) -> 'a list -> 'a list * 'a list
 
-(** Stable merge of two sorted lists. *)
+(** [partition_map ~f xs] splits [xs] according to [Either.Left l] vs [Either.Right r] results of [f].
+    @param f Element classifier returning [Either.Left b] or [Either.Right c].
+    @param xs Input list to partition.
+    @return Pair [(lefts, rights)] preserving relative element order. *)
+val partition_map : f:('a -> ('b, 'c) Either.t) -> 'a list -> 'b list * 'c list
+
+(** Stable merge of two lists sorted under [cmp]. *)
 val merge : cmp:('a -> 'a -> int) -> 'a list -> 'a list -> 'a list
 
-(** Stable `O(n log n)` merge sort. *)
+(** Stable `O(n log n)` merge sort under [cmp]. *)
 val sort : cmp:('a -> 'a -> int) -> 'a list -> 'a list
 
-(** Stable `O(n log n)` merge sort. *)
+(** Stable `O(n log n)` merge sort under [cmp]. *)
 val stable_sort : cmp:('a -> 'a -> int) -> 'a list -> 'a list
 
-(** Fast `O(n log n)` merge sort. *)
+(** Fast `O(n log n)` merge sort under [cmp]. *)
 val fast_sort : cmp:('a -> 'a -> int) -> 'a list -> 'a list
 
 (** Sorts and removes duplicates (`cmp x y = 0`). *)

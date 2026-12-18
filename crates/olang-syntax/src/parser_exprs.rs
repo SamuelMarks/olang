@@ -589,7 +589,7 @@ impl Parser {
         Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, if_expr))
     }
 
-    /// Parses `while cond do body done`.
+    /// Parses `while [%ext] [@attr] cond do body done`.
     ///
     /// # Arguments
     /// * `start` - Span of `while`.
@@ -601,15 +601,18 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on missing `do` or `done`.
     fn parse_while_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let cond = self.parse_expr()?;
         let _ = self.expect_kw(Keyword::Do)?;
         let body = self.parse_expr()?;
         let _ = self.expect_kw(Keyword::Done)?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(Expr::While { cond, body }, span))
+        let while_expr = self.arena.alloc(Expr::While { cond, body }, span);
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, while_expr))
     }
 
-    /// Parses `for (var | _) = start (to | downto) finish do body done`.
+    /// Parses `for [%ext] [@attr] (var | _) = start (to | downto) finish do body done`.
     ///
     /// # Arguments
     /// * `start` - Span of `for`.
@@ -621,6 +624,8 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on missing `=`, `to`/`downto`, `do`, or `done`.
     fn parse_for_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let ext = self.try_parse_percent_ext()?;
+        let attrs = self.parse_item_at_attrs()?;
         let var = if self.eat_if(|k| matches!(k, TokenKind::Underscore)) {
             None
         } else {
@@ -640,7 +645,7 @@ impl Parser {
         let body = self.parse_expr()?;
         let _ = self.expect_kw(Keyword::Done)?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(
+        let for_expr = self.arena.alloc(
             Expr::For {
                 var,
                 start: lo,
@@ -649,7 +654,8 @@ impl Parser {
                 body,
             },
             span,
-        ))
+        );
+        Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, for_expr))
     }
 
     /// Parses `<-` mutation (`SetField`, `SetInstVar`, `Index` assign) and n-ary labeled/unlabeled `,` tuples.
@@ -737,6 +743,7 @@ impl Parser {
             ))
         } else if let Expr::Index {
             bracket,
+            op_module_path,
             custom_op,
             base,
             indices,
@@ -746,6 +753,7 @@ impl Parser {
             Ok(self.arena.alloc(
                 Expr::Index {
                     bracket,
+                    op_module_path,
                     custom_op,
                     base,
                     indices,
@@ -915,15 +923,21 @@ impl Parser {
         }
 
         if self.eat_kw(Keyword::Assert) {
+            let ext = self.try_parse_percent_ext()?;
+            let attrs = self.parse_item_at_attrs()?;
             let sub = self.parse_postfix_expr()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(Expr::Assert(sub), span));
+            let assert_expr = self.arena.alloc(Expr::Assert(sub), span);
+            return Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, assert_expr));
         }
 
         if self.eat_kw(Keyword::Lazy) {
+            let ext = self.try_parse_percent_ext()?;
+            let attrs = self.parse_item_at_attrs()?;
             let sub = self.parse_postfix_expr()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(Expr::Lazy(sub), span));
+            let lazy_expr = self.arena.alloc(Expr::Lazy(sub), span);
+            return Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, lazy_expr));
         }
 
         let head = self.parse_postfix_expr()?;
@@ -983,32 +997,24 @@ impl Parser {
         }
     }
 
-    /// Checks whether the current token is a unary arithmetic prefix operator (`-`, `-.`, `+`, `+.`, `~-`, `~-.`, `~+`, `~+.`).
+    /// Checks whether the current token is a binary sign token (`-`, `-.`, `+`, `+.`) acting as unary minus/plus.
     ///
     /// Canonicalizes `-` -> `"~-"`, `-.` -> `"~-."`, `+` -> `"~+"`, `+.` -> `"~+."` so unparsed output never
-    /// collides with binary infix `-`/`+`.
+    /// collides with binary infix `-`/`+`. Explicit `~-`, `~-.`, `~+`, `~+.` tokens are [`TokenKind::PrefixOp`]s
+    /// with `simple_expr` precedence (e.g. `ref ~-1` == `ref (~- 1)`).
     ///
     /// # Returns
     /// `Some(canonical_op)` if matched, or `None`.
     fn peek_unary_sign_op(&self) -> Option<OperatorIdent> {
-        let s = if let TokenKind::InfixOp(op) = self.peek() {
-            match op.as_str() {
-                "-" => "~-",
-                "-." => "~-.",
-                "+" => "~+",
-                "+." => "~+.",
-                _ => return None,
-            }
-        } else if let TokenKind::PrefixOp(op) = self.peek() {
-            match op.as_str() {
-                "~-" => "~-",
-                "~-." => "~-.",
-                "~+" => "~+",
-                "~+." => "~+.",
-                _ => return None,
-            }
-        } else {
+        let TokenKind::InfixOp(op) = self.peek() else {
             return None;
+        };
+        let s = match op.as_str() {
+            "-" => "~-",
+            "-." => "~-.",
+            "+" => "~+",
+            "+." => "~+.",
+            _ => return None,
         };
         OperatorIdent::new(s).ok()
     }
@@ -1101,34 +1107,31 @@ impl Parser {
     /// # Returns
     /// `true` if `self.peek()` starts a `simple_expr`.
     pub(crate) fn is_simple_expr_start(&self) -> bool {
-        if let TokenKind::PrefixOp(op) = self.peek() {
-            !matches!(op.as_str(), "~-" | "~-." | "~+" | "~+.")
-        } else {
-            matches!(
-                self.peek(),
-                TokenKind::Lower(_)
-                    | TokenKind::Upper(_)
-                    | TokenKind::BacktickTag(_)
-                    | TokenKind::IntLit(_, _)
-                    | TokenKind::FloatLit(_)
-                    | TokenKind::CharLit(_)
-                    | TokenKind::StringLit(_)
-                    | TokenKind::RawStringLit(_, _)
-                    | TokenKind::LParen
-                    | TokenKind::LBracket
-                    | TokenKind::LArray
-                    | TokenKind::LBrace
-                    | TokenKind::LObjCopy
-                    | TokenKind::LBracketPercent
-                    | TokenKind::Keyword(
-                        Keyword::True
-                            | Keyword::False
-                            | Keyword::Begin
-                            | Keyword::New
-                            | Keyword::Object,
-                    )
-            )
-        }
+        matches!(
+            self.peek(),
+            TokenKind::PrefixOp(_)
+                | TokenKind::Lower(_)
+                | TokenKind::Upper(_)
+                | TokenKind::BacktickTag(_)
+                | TokenKind::IntLit(_, _)
+                | TokenKind::FloatLit(_)
+                | TokenKind::CharLit(_)
+                | TokenKind::StringLit(_)
+                | TokenKind::RawStringLit(_, _)
+                | TokenKind::LParen
+                | TokenKind::LBracket
+                | TokenKind::LArray
+                | TokenKind::LBrace
+                | TokenKind::LObjCopy
+                | TokenKind::LBracketPercent
+                | TokenKind::Keyword(
+                    Keyword::True
+                        | Keyword::False
+                        | Keyword::Begin
+                        | Keyword::New
+                        | Keyword::Object,
+                )
+        )
     }
 
     /// Parses `!`/`?`/`~` prefix operators and postfix `.field`, `.(i)`, `.[i]`, `.{i, j}`, `.%(i)`, `#method`, and `[@attr]`.
@@ -1191,7 +1194,7 @@ impl Parser {
         Ok(base)
     }
 
-    /// Parses `.field`, `.M.field`, `.(i)`, `.[i]`, `.{i, j}`, or `.%(i)` immediately after `.`.
+    /// Parses `.field`, `.M.field`, `.(i)`, `.[i]`, `.{i, j}`, `.%(i1; i2)`, or `.M.%(i1; i2)` immediately after `.`.
     ///
     /// # Arguments
     /// * `start` - Start span of `base`.
@@ -1207,14 +1210,25 @@ impl Parser {
         start: olang_types::span::SourceSpan,
         base: ExprId,
     ) -> OlangResult<ExprId> {
+        let mod_path = if matches!(self.peek(), TokenKind::Upper(_)) {
+            let mp = self.parse_mod_path(false)?;
+            let _ = self.expect_if(
+                |k| matches!(k, TokenKind::Dot),
+                "'.' after module path in projection or indexing",
+            )?;
+            Some(mp)
+        } else {
+            None
+        };
+
         if matches!(self.peek(), TokenKind::LParen) {
-            return self.parse_index_suffix(start, base, IndexBracket::Paren, None);
+            return self.parse_index_suffix(start, base, IndexBracket::Paren, mod_path, None);
         }
         if matches!(self.peek(), TokenKind::LBracket) {
-            return self.parse_index_suffix(start, base, IndexBracket::Bracket, None);
+            return self.parse_index_suffix(start, base, IndexBracket::Bracket, mod_path, None);
         }
         if matches!(self.peek(), TokenKind::LBrace) {
-            return self.parse_index_suffix(start, base, IndexBracket::Brace, None);
+            return self.parse_index_suffix(start, base, IndexBracket::Brace, mod_path, None);
         }
         if let TokenKind::InfixOp(op) | TokenKind::PrefixOp(op) = self.peek().clone() {
             let _ = self.bump();
@@ -1227,20 +1241,30 @@ impl Parser {
             } else {
                 return Err(self.syntax_err("'(', '[', or '{' after custom indexing operator"));
             };
-            return self.parse_index_suffix(start, base, bracket, Some(op));
+            return self.parse_index_suffix(start, base, bracket, mod_path, Some(op));
         }
 
-        let field = self.parse_qual_lower(false)?;
+        let name = self.expect_lower()?;
         let span = self.join_span(start);
-        Ok(self.arena.alloc(Expr::Field { base, field }, span))
+        Ok(self.arena.alloc(
+            Expr::Field {
+                base,
+                field: QualIdent {
+                    module_path: mod_path,
+                    name,
+                },
+            },
+            span,
+        ))
     }
 
-    /// Parses `(i)`, `[i]`, or `{i1, i2, ...}` index expression list and builds [`Expr::Index`].
+    /// Parses `(i)`, `[i]`, `{i1, i2, ...}`, or custom `(i1; i2)` index expression list and builds [`Expr::Index`].
     ///
     /// # Arguments
     /// * `start` - Start span of `base`.
     /// * `base` - Indexed container expression ID.
     /// * `bracket` - [`IndexBracket`] kind.
+    /// * `op_module_path` - Optional module path qualifying `.M.%(...)`.
     /// * `custom_op` - Optional custom operator in `.%()`.
     ///
     /// # Returns
@@ -1253,25 +1277,52 @@ impl Parser {
         start: olang_types::span::SourceSpan,
         base: ExprId,
         bracket: IndexBracket,
+        op_module_path: Option<crate::ast::ModPath>,
         custom_op: Option<OperatorIdent>,
     ) -> OlangResult<ExprId> {
         let _ = self.bump();
+        let is_custom = custom_op.is_some() || op_module_path.is_some();
         let indices = match bracket {
             IndexBracket::Paren => {
-                let idx = self.parse_expr()?;
+                let dims = if is_custom {
+                    let mut xs = vec![self.parse_no_seq_expr()?];
+                    while self.eat_if(|k| matches!(k, TokenKind::Semi)) {
+                        xs.push(self.parse_no_seq_expr()?);
+                    }
+                    xs
+                } else {
+                    vec![self.parse_expr()?]
+                };
                 let _ = self.expect_if(|k| matches!(k, TokenKind::RParen), "')'")?;
-                vec![idx]
+                dims
             }
             IndexBracket::Bracket => {
-                let idx = self.parse_expr()?;
+                let dims = if is_custom {
+                    let mut xs = vec![self.parse_no_seq_expr()?];
+                    while self.eat_if(|k| matches!(k, TokenKind::Semi)) {
+                        xs.push(self.parse_no_seq_expr()?);
+                    }
+                    xs
+                } else {
+                    vec![self.parse_expr()?]
+                };
                 let _ = self.expect_if(|k| matches!(k, TokenKind::RBracket), "']'")?;
-                vec![idx]
+                dims
             }
             IndexBracket::Brace => {
-                let mut dims = vec![self.parse_pratt_expr(10)?];
-                while self.eat_if(|k| matches!(k, TokenKind::Comma)) {
-                    dims.push(self.parse_pratt_expr(10)?);
-                }
+                let dims = if is_custom {
+                    let mut xs = vec![self.parse_no_seq_expr()?];
+                    while self.eat_if(|k| matches!(k, TokenKind::Semi)) {
+                        xs.push(self.parse_no_seq_expr()?);
+                    }
+                    xs
+                } else {
+                    let mut xs = vec![self.parse_pratt_expr(10)?];
+                    while self.eat_if(|k| matches!(k, TokenKind::Comma)) {
+                        xs.push(self.parse_pratt_expr(10)?);
+                    }
+                    xs
+                };
                 let _ = self.expect_if(|k| matches!(k, TokenKind::RBrace), "'}'")?;
                 dims
             }
@@ -1280,6 +1331,7 @@ impl Parser {
         Ok(self.arena.alloc(
             Expr::Index {
                 bracket,
+                op_module_path,
                 custom_op,
                 base,
                 indices,
@@ -1348,13 +1400,19 @@ impl Parser {
         } else if matches!(self.peek(), TokenKind::LObjCopy) {
             self.parse_clone_object_expr(start)
         } else if self.eat_kw(Keyword::New) {
+            let ext = self.try_parse_percent_ext()?;
+            let attrs = self.parse_item_at_attrs()?;
             let path = self.parse_qual_lower(false)?;
             let span = self.join_span(start);
-            Ok(self.arena.alloc(Expr::NewInstance(path), span))
+            let new_expr = self.arena.alloc(Expr::NewInstance(path), span);
+            Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, new_expr))
         } else if self.eat_kw(Keyword::Object) {
+            let ext = self.try_parse_percent_ext()?;
+            let attrs = self.parse_item_at_attrs()?;
             let body = self.parse_object_body_until_end()?;
             let span = self.join_span(start);
-            Ok(self.arena.alloc(Expr::ImmediateObject(body), span))
+            let obj_expr = self.arena.alloc(Expr::ImmediateObject(body), span);
+            Ok(self.wrap_kw_ext_and_attrs(start, ext, attrs, obj_expr))
         } else if matches!(self.peek(), TokenKind::LBracketPercent) {
             self.parse_extension_or_atomic_loc_expr(start)
         } else {
@@ -1853,7 +1911,7 @@ impl Parser {
         Ok(ObjectBody { self_pat, fields })
     }
 
-    /// Parses a single [`ClassField`] (`inherit`, `val`, `method`, `initializer`, `constraint`).
+    /// Parses a single [`ClassField`] (`inherit`, `val`, `method`, `initializer`, `constraint`, `[@@@...]`, `[%%...]`) with optional `[@@...]`.
     ///
     /// # Returns
     /// Parsed [`ClassField`].
@@ -1861,7 +1919,16 @@ impl Parser {
     /// # Errors
     /// Returns [`olang_error::OlangError::Syntax`] on unrecognized object/class members.
     fn parse_class_field(&mut self) -> OlangResult<ClassField> {
-        if self.eat_kw(Keyword::Inherit) {
+        if matches!(self.peek(), TokenKind::LBracketAtAtAt) {
+            let attr = self.parse_attribute(AttrStyle::FloatingAtAtAt)?;
+            return Ok(ClassField::FloatingAttr(attr));
+        }
+        let base_field = if matches!(self.peek(), TokenKind::LBracketPercentPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            ClassField::Extension { name, payload }
+        } else if self.eat_kw(Keyword::Inherit) {
             let override_flag = self.eat_bang_override();
             let class_expr = self.parse_class_expr()?;
             let alias = if self.eat_kw(Keyword::As) {
@@ -1869,14 +1936,12 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(ClassField::Inherit {
+            ClassField::Inherit {
                 override_flag,
                 class_expr,
                 alias,
-            });
-        }
-
-        if self.eat_kw(Keyword::Val) {
+            }
+        } else if self.eat_kw(Keyword::Val) {
             let override_flag = self.eat_bang_override();
             let (mutable_flag, virtual_flag) = self.parse_mut_virt_flags();
             let name = self.expect_lower()?;
@@ -1890,17 +1955,15 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(ClassField::Val {
+            ClassField::Val {
                 override_flag,
                 mutable_flag,
                 virtual_flag,
                 name,
                 ty,
                 init,
-            });
-        }
-
-        if self.eat_kw(Keyword::Method) {
+            }
+        } else if self.eat_kw(Keyword::Method) {
             let override_flag = self.eat_bang_override();
             let (private_flag, virtual_flag) = self.parse_priv_virt_flags();
             let name = self.expect_lower()?;
@@ -1914,7 +1977,7 @@ impl Parser {
             } else {
                 None
             };
-            return Ok(ClassField::Method {
+            ClassField::Method {
                 override_flag,
                 private_flag,
                 virtual_flag,
@@ -1922,23 +1985,28 @@ impl Parser {
                 params,
                 ty,
                 body,
-            });
-        }
-
-        if self.eat_kw(Keyword::Initializer) {
-            return Ok(ClassField::Initializer(self.parse_expr()?));
-        }
-
-        if self.eat_kw(Keyword::Constraint) {
+            }
+        } else if self.eat_kw(Keyword::Initializer) {
+            ClassField::Initializer(self.parse_expr()?)
+        } else if self.eat_kw(Keyword::Constraint) {
             let t1 = self.parse_type_expr()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Equal), "'='")?;
             let t2 = self.parse_type_expr()?;
-            return Ok(ClassField::Constraint(t1, t2));
+            ClassField::Constraint(t1, t2)
+        } else {
+            return Err(self.syntax_err(
+                "object/class field ('val', 'method', 'inherit', 'initializer', 'constraint', '[@@@...]', or '[%%...]')",
+            ));
+        };
+        let attrs = self.parse_decl_atat_attrs()?;
+        if attrs.is_empty() {
+            Ok(base_field)
+        } else {
+            Ok(ClassField::Attributed {
+                field: Box::new(base_field),
+                attrs,
+            })
         }
-
-        Err(self.syntax_err(
-            "object/class field ('val', 'method', 'inherit', 'initializer', or 'constraint')",
-        ))
     }
 
     /// Consumes an optional `!` override marker (`inherit!`, `val!`, `method!`, `open!`).

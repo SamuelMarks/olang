@@ -256,6 +256,7 @@ fn check_arena_oob_and_formatting() -> OlangResult<()> {
                         kind: PolyVariantKind::Open,
                         tags: BTreeMap::new(),
                         gt_tags: BTreeSet::new(),
+                        row_tail: None,
                         link: None,
                         level: TypeLevel::ROOT,
                     },
@@ -271,6 +272,7 @@ fn check_arena_oob_and_formatting() -> OlangResult<()> {
                     ObjRowState {
                         methods: BTreeMap::new(),
                         open_flag: ClosedFlag::Closed,
+                        row_tail: None,
                         link: None,
                         level: TypeLevel::ROOT,
                     },
@@ -330,6 +332,7 @@ fn check_cyclic_row_and_type_formats(arena: &mut TypeArena) -> OlangResult<()> {
         kind: PolyVariantKind::Closed,
         tags: BTreeMap::new(),
         gt_tags: BTreeSet::from([String::from("Node")]),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -348,6 +351,7 @@ fn check_cyclic_row_and_type_formats(arena: &mut TypeArena) -> OlangResult<()> {
             kind: PolyVariantKind::Closed,
             tags: ptags,
             gt_tags: BTreeSet::from([String::from("Node")]),
+            row_tail: None,
             link: None,
             level: TypeLevel::ROOT,
         },
@@ -356,6 +360,7 @@ fn check_cyclic_row_and_type_formats(arena: &mut TypeArena) -> OlangResult<()> {
     let (or_id, or_ty) = arena.alloc_obj_row(ObjRowState {
         methods: BTreeMap::new(),
         open_flag: ClosedFlag::Closed,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -373,6 +378,7 @@ fn check_cyclic_row_and_type_formats(arena: &mut TypeArena) -> OlangResult<()> {
         ObjRowState {
             methods: omethods,
             open_flag: ClosedFlag::Open,
+            row_tail: None,
             link: None,
             level: TypeLevel::ROOT,
         },
@@ -384,7 +390,17 @@ fn check_cyclic_row_and_type_formats(arena: &mut TypeArena) -> OlangResult<()> {
         empty_obj_s == "< >" && p_str.contains("'cycle") && o_str.contains(".."),
         "cyclic poly/obj row formatting",
     )?;
+    check_manifest_and_direct_unify_helpers(arena)
+}
 
+/// Exercises `expand_manifest`, `constructor_param_variance`, and direct `unify` helpers.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+///
+/// # Errors
+/// Returns [`OlangError`] on test failure.
+fn check_manifest_and_direct_unify_helpers(arena: &mut TypeArena) -> OlangResult<()> {
     check(
         arena.expand_manifest(StampId::new(8888), &[])?.is_none(),
         "missing decl expand_manifest",

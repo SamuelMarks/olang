@@ -4,10 +4,10 @@
     multi-binding shadow semantics, and [Make] / [MakeSeeded] functors. *)
 
 (** Polymorphic mutable hash table mapping keys of type ['a] to values of type ['b]. *)
-type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ]
+type (!'a, !'b) t
 
 (** Bucket distribution diagnostics returned by {!stats}. *)
-type statistics = [ `Hashtbl_statistics of int ] = {
+type statistics = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;
@@ -214,7 +214,7 @@ module type S = sig
   type key
 
   (** Mutable hash table mapping {!key} to values of type ['a]. *)
-  type 'a t = [ `Hashtbl_mono_t of 'a option ]
+  type !'a t
 
   (** Allocates an empty table sized for approximately [n] bindings.
       @param n Initial expected binding count.
@@ -376,7 +376,7 @@ module type SeededS = sig
   type key
 
   (** Mutable seeded hash table mapping {!key} to values of type ['a]. *)
-  type 'a t = [ `Hashtbl_mono_t of 'a option ]
+  type !'a t
 
   (** Allocates an empty table sized for approximately [n] bindings.
       @param random Optional per-table randomization flag.

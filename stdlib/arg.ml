@@ -59,7 +59,7 @@ external sys_exit : int -> 'a = "caml_sys_exit"
 (** Active index into the argument array during parsing. *)
 let current : int ref = ref 0
 
-(** Renders `{a|b|c}` choice list for [Symbol] specifications. *)
+(** Renders `{ a | b | c }` choice list for [Symbol] specifications. *)
 let format_choices (syms : string list) : string =
   "{" ^ String.concat "|" syms ^ "}"
 

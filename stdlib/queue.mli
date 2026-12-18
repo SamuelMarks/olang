@@ -3,7 +3,7 @@
     queues with worst-case [O(1)] enqueue, dequeue, and constant-time transfer. *)
 
 (** Mutable first-in, first-out queue holding elements of type ['a]. *)
-type 'a t = [ `Queue_t of 'a option ]
+type !'a t
 
 (** Raised when {!take}, {!pop}, {!peek}, or {!top} is called on an empty queue. *)
 exception Empty

@@ -12,7 +12,7 @@ use std::sync::{Mutex, OnceLock};
 use olang_error::OlangResult;
 use olang_ports::fs::{FsPort, InMemoryFs};
 use olang_sema::{
-    SemaConfig, check_interface,
+    SemaAliasDepsMode, SemaConfig, check_interface,
     cmi::{CompiledInterface, format_sig_body_canonical},
 };
 
@@ -569,7 +569,14 @@ impl StdlibDepGraph {
         let mut direct_deps = Vec::with_capacity(units.len());
         for (self_idx, unit) in units.iter().enumerate() {
             let mut ids = BTreeSet::new();
-            collect_uppercase_identifiers(unit.mli_source, &mut ids);
+            let scan_src: String;
+            let eff_src = if unit.stem == "stdlib" {
+                scan_src = strip_self_module_alias_lines(unit.mli_source);
+                scan_src.as_str()
+            } else {
+                unit.mli_source
+            };
+            collect_uppercase_identifiers(eff_src, &mut ids);
             let mut deps = Vec::new();
             for name in &ids {
                 if let Some(&dep_idx) = by_module_name.get(name.as_str())
@@ -622,6 +629,30 @@ fn global_stdlib_dep_graph() -> &'static StdlibDepGraph {
     STDLIB_DEP_GRAPH.get_or_init(|| StdlibDepGraph::build(&EMBEDDED_STDLIB_UNITS))
 }
 
+/// Strips top-level `module <M> = <M>` companion alias lines when scanning `stdlib.mli`
+/// so `-no-alias-deps` companion exports do not introduce forward `.mli` edges.
+///
+/// # Arguments
+/// * `source` - Raw `stdlib.mli` UTF-8 text.
+///
+/// # Returns
+/// Filtered text omitting `module <M> = <M>` lines.
+fn strip_self_module_alias_lines(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module ")
+            && let Some((lhs, rhs)) = rest.split_once('=')
+            && lhs.trim() == rhs.trim()
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// Elaborates a single `.mli` interface unit against `include_dir` and encodes binary `.ocmi` bytes.
 ///
 /// # Arguments
@@ -641,9 +672,19 @@ pub fn compile_interface_to_ocmi_bytes(
     include_dir: &Path,
     fs: &dyn FsPort,
 ) -> OlangResult<Vec<u8>> {
+    let is_stdlib = mli_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("stdlib"));
     let cfg = SemaConfig {
         include_dirs: vec![include_dir.to_path_buf()],
         emit_ocmi_output: None,
+        alias_deps: if is_stdlib {
+            SemaAliasDepsMode::NoAliasDeps
+        } else {
+            SemaAliasDepsMode::TrackAliasDeps
+        },
+        ..SemaConfig::default()
     };
     let typed = check_interface(mli_path, mli_source, &cfg, Some(fs))?;
     let canonical_signature = format_sig_body_canonical(&typed.arena, &typed.sig_body);

@@ -3,7 +3,7 @@
     stacks with [O(1)] push, pop, top, and length queries. *)
 
 (** Mutable last-in, first-out stack holding elements of type ['a]. *)
-type 'a t = [ `Stack_t of 'a list ]
+type !'a t
 
 (** Raised when {!pop}, {!drop}, or {!top} is called on an empty stack. *)
 exception Empty

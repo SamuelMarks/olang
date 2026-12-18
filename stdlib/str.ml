@@ -59,10 +59,11 @@ type inst =
   | I_split of int * int
   | I_accept
 
-(** Compiled regular expression bundling its instruction array and case-fold flag. *)
+(** Compiled regular expression bundling its instruction array, case-fold flag, and capture group count. *)
 type regexp = {
   prog : inst array;
   case_fold : bool;
+  num_groups : int;
 }
 
 (** Parses character class `[...]` starting immediately after `[`. *)
@@ -107,8 +108,8 @@ let parse_charset (pat : string) (start : int) (case_fold : bool) : int * bool a
     done;
   (!i + 1, tbl)
 
-(** Parses [Str] pattern syntax into [re_ast]. *)
-let parse_re (pat : string) (case_fold : bool) : re_ast =
+(** Parses [Str] pattern syntax into [(re_ast, num_groups)] with unbounded capture groups. *)
+let parse_re (pat : string) (case_fold : bool) : re_ast * int =
   let plen = String.length pat in
   let pos = ref 0 in
   let next_grp = ref 0 in
@@ -177,7 +178,7 @@ let parse_re (pat : string) (case_fold : bool) : re_ast =
           if !pos + 1 >= plen || pat.[!pos] <> ch_bslash || pat.[!pos + 1] <> ')' then
             failwith "Str.regexp: unclosed capturing group";
           pos := !pos + 2;
-          if gid <= 9 then Re_group (gid, inner) else inner
+          Re_group (gid, inner)
       | '1' .. '9' -> Re_backref (Char.code esc - 48)
       | 'b' -> Re_word_bound
       | 'B' -> Re_not_word_bound
@@ -187,10 +188,11 @@ let parse_re (pat : string) (case_fold : bool) : re_ast =
     else
       Re_char (fold_char case_fold c)
   in
-  parse_alt false
+  let ast = parse_alt false in
+  (ast, !next_grp)
 
-(** Compiles [re_ast] into a flat array of [inst] instructions ending with [I_accept]. *)
-let compile_ast (ast : re_ast) (case_fold : bool) : regexp =
+(** Compiles [re_ast] with [num_groups] capture groups into a flat array of [inst] instructions ending with [I_accept]. *)
+let compile_ast (ast : re_ast) (num_groups : int) (case_fold : bool) : regexp =
   let buf : inst option array ref = ref (Array.make 64 None) in
   let count = ref 0 in
   let emit op : int =
@@ -271,13 +273,17 @@ let compile_ast (ast : re_ast) (case_fold : bool) : regexp =
         | Some op -> op
         | None -> I_accept)
   in
-  { prog; case_fold }
+  { prog; case_fold; num_groups }
 
 (** [regexp pat] compiles case-sensitive [pat]. *)
-let regexp (pat : string) : regexp = compile_ast (parse_re pat false) false
+let regexp (pat : string) : regexp =
+  let ast, num_groups = parse_re pat false in
+  compile_ast ast num_groups false
 
 (** [regexp_case_fold pat] compiles case-insensitive [pat]. *)
-let regexp_case_fold (pat : string) : regexp = compile_ast (parse_re pat true) true
+let regexp_case_fold (pat : string) : regexp =
+  let ast, num_groups = parse_re pat true in
+  compile_ast ast num_groups true
 
 (** [quote s] escapes all [Str] metacharacters (`\ . ^ $ * + ? [ ]`). *)
 let quote (s : string) : string =
@@ -300,7 +306,7 @@ let regexp_string (s : string) : regexp = regexp (quote s)
 (** [regexp_string_case_fold s] compiles [quote s] case-insensitively. *)
 let regexp_string_case_fold (s : string) : regexp = regexp_case_fold (quote s)
 
-(** Per-domain register file storing `20` capture offsets (`0..9` `(beg, end)` pairs, `-1` if unset). *)
+(** Per-domain register file storing `2 * (num_groups + 1)` capture offsets (`(beg, end)` pairs, `-1` if unset). *)
 let match_regs_dls : int array option ref Domain.DLS.key =
   Domain.DLS.new_key (fun () -> ref None)
 
@@ -328,6 +334,12 @@ let rec mem_eps (pc : int) (eps_path : int list) : bool =
   | [] -> false
   | hd :: tl -> hd = pc || mem_eps pc tl
 
+(** Nominal outcome of comparing a captured backreference substring against the active input cursor. *)
+type backref_cmp =
+  | Br_matched
+  | Br_partial
+  | Br_failed
+
 (** Core stack-based backtracking VM with per-branch epsilon-loop guard (`eps_path`),
     exact capture-register undo (`Bt_restore`) preserving backreference soundness,
     and explicit [OSEC-2026-21] partial-suffix & string bounds verification.
@@ -345,7 +357,7 @@ let exec_vm_into
   if plen = 0 then
     false
   else (
-    Array.fill regs 0 20 (-1);
+    Array.fill regs 0 (Array.length regs) (-1);
     let rec backtrack (stack : backtrack_frame list) : bool =
       match stack with
       | [] -> false
@@ -373,7 +385,7 @@ let exec_vm_into
               let eps' = pc :: eps_path in
               (step [@tailcall]) t1 pos eps' (Bt_alt (t2, pos, eps') :: stack)
         | I_save slot ->
-            if slot < 0 || slot >= 20 || mem_eps pc eps_path then
+            if slot < 0 || slot >= Array.length regs || mem_eps pc eps_path then
               (backtrack [@tailcall]) stack
             else
               let prev = regs.(slot) in
@@ -425,7 +437,12 @@ let exec_vm_into
         | I_backref g ->
             let b_idx = 2 * g in
             let e_idx = b_idx + 1 in
-            if b_idx < 0 || e_idx >= 20 || regs.(b_idx) < 0 || regs.(e_idx) < regs.(b_idx) then
+            if
+              b_idx < 0
+              || e_idx >= Array.length regs
+              || regs.(b_idx) < 0
+              || regs.(e_idx) < regs.(b_idx)
+            then
               (backtrack [@tailcall]) stack
             else
               let g_start = regs.(b_idx) in
@@ -436,33 +453,34 @@ let exec_vm_into
                 else
                   (step [@tailcall]) (pc + 1) pos (pc :: eps_path) stack
               else
-                let rec cmp k =
+                let rec cmp (k : int) : backref_cmp =
                   if k >= g_len then
-                    `Matched
+                    Br_matched
                   else if pos + k >= slen then
-                    if partial then `Partial else `Failed
+                    if partial then Br_partial else Br_failed
                   else
                     let ca = fold_char r.case_fold s.[g_start + k] in
                     let cb = fold_char r.case_fold s.[pos + k] in
-                    if ca = cb then cmp (k + 1) else `Failed
+                    if ca = cb then cmp (k + 1) else Br_failed
                 in
                 (match cmp 0 with
-                | `Matched -> (step [@tailcall]) (pc + 1) (pos + g_len) [] stack
-                | `Partial -> true
-                | `Failed -> (backtrack [@tailcall]) stack)
+                | Br_matched -> (step [@tailcall]) (pc + 1) (pos + g_len) [] stack
+                | Br_partial -> true
+                | Br_failed -> (backtrack [@tailcall]) stack)
     in
     let matched = step 0 start [] [] in
     if matched then (
-      if regs.(1) < 0 then regs.(1) <- slen;
+      if Array.length regs > 1 && regs.(1) < 0 then regs.(1) <- slen;
       let slot = Domain.DLS.get match_regs_dls in
       slot := Some (Array.copy regs);
       true)
     else
       false)
 
-(** Runs [exec_vm_into] with a fresh 20-slot register vector. *)
+(** Runs [exec_vm_into] with a fresh `2 * (r.num_groups + 1)`-slot register vector. *)
 let exec_vm (r : regexp) (s : string) (start : int) (partial : bool) : bool =
-  let regs = Array.make 20 (-1) in
+  let reg_len = 2 * (r.num_groups + 1) in
+  let regs = Array.make reg_len (-1) in
   exec_vm_into r s start partial regs
 
 (** [string_match r s start] matches [r] anchored at [start]. *)
@@ -473,12 +491,13 @@ let string_match (r : regexp) (s : string) (start : int) : bool =
 let string_partial_match (r : regexp) (s : string) (start : int) : bool =
   exec_vm r s start true
 
-(** [search_forward r s start] scans forward from [start] to `String.length s` reusing a single 20-int scratch buffer. *)
+(** [search_forward r s start] scans forward from [start] to `String.length s` reusing a dynamically sized scratch buffer. *)
 let search_forward (r : regexp) (s : string) (start : int) : int =
   let slen = String.length s in
   if start < 0 || start > slen then
     invalid_arg "Str.search_forward: start index out of bounds";
-  let regs = Array.make 20 (-1) in
+  let reg_len = 2 * (r.num_groups + 1) in
+  let regs = Array.make reg_len (-1) in
   let rec loop i =
     if i > slen then raise Not_found
     else if exec_vm_into r s i false regs then i
@@ -486,12 +505,13 @@ let search_forward (r : regexp) (s : string) (start : int) : int =
   in
   loop start
 
-(** [search_backward r s last] scans backward from [last] down to `0` reusing a single 20-int scratch buffer. *)
+(** [search_backward r s last] scans backward from [last] down to `0` reusing a dynamically sized scratch buffer. *)
 let search_backward (r : regexp) (s : string) (last : int) : int =
   let slen = String.length s in
   if last < 0 || last > slen then
     invalid_arg "Str.search_backward: start index out of bounds";
-  let regs = Array.make 20 (-1) in
+  let reg_len = 2 * (r.num_groups + 1) in
+  let regs = Array.make reg_len (-1) in
   let rec loop i =
     if i < 0 then raise Not_found
     else if exec_vm_into r s i false regs then i
@@ -499,12 +519,16 @@ let search_backward (r : regexp) (s : string) (last : int) : int =
   in
   loop last
 
-(** Retrieves the active capture array on the calling domain or raises [Not_found]/[Invalid_argument]. *)
+(** Retrieves the active capture offsets `(beg, end)` for group [g] on the calling domain,
+    raising [Invalid_argument "Str.matched_group"] when [g < 0] or [g] exceeds the compiled
+    capture group count, or [Not_found] when no match is active or group [g] did not match. *)
 let require_regs (g : int) : int * int =
-  if g < 0 || g > 9 then invalid_arg "Str: group number out of [0..9] range";
+  if g < 0 then invalid_arg "Str.matched_group";
   match !(Domain.DLS.get match_regs_dls) with
   | None -> raise Not_found
   | Some regs ->
+      if g >= Array.length regs / 2 || (2 * g) + 1 >= Array.length regs then
+        invalid_arg "Str.matched_group";
       let b = regs.(2 * g) in
       let e = regs.((2 * g) + 1) in
       if b < 0 || e < b then raise Not_found else (b, e)

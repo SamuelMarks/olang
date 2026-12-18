@@ -201,6 +201,40 @@ impl Polarity {
     }
 }
 
+/// Runtime `[@@immediate]` / `[@@immediate64]` tagging proof attached to a type declaration.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImmediateFlag {
+    /// No immediacy guarantee (`[@@immediate]` absent).
+    #[default]
+    Standard,
+    /// Guaranteed tagged immediate on all word widths (`[@@immediate]`).
+    Immediate,
+    /// Guaranteed tagged immediate on 64-bit targets (`[@@immediate64]`).
+    Immediate64,
+}
+
+/// C FFI allocation behavior on an `external` primitive declaration (`[@@noalloc]`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ExternalAllocMode {
+    /// Standard C FFI call that may allocate on the OCaml heap or raise exceptions.
+    #[default]
+    MayAllocate,
+    /// Non-allocating, non-raising fast C call (`[@@noalloc]`).
+    Noalloc,
+}
+
+/// Exported `external` primitive metadata preserved across `.cmi`/`.ocmi` v2 interfaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternalDeclMeta {
+    /// Declared C/bytecode primitive symbol names (`["caml_sin_float", "sin"]`).
+    pub prim_names: Vec<String>,
+    /// Whether `[@@noalloc]` was specified.
+    pub alloc_mode: ExternalAllocMode,
+    /// Whether the return type carries `[@unboxed]` or `[@@unboxed]`.
+    pub unboxed_return: UnboxedFlag,
+    /// Per-parameter `[@unboxed]` / `[@untagged]` erasure flags.
+    pub unboxed_args: Vec<UnboxedFlag>,
+}
 /// Runtime wrapper erasure flag (`[@@unboxed]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnboxedFlag {
@@ -362,6 +396,8 @@ pub struct PolyRowState {
     pub tags: BTreeMap<String, PolyTagSpec>,
     /// Required lower-bound tags in `` [< ... > `A ] `` rows.
     pub gt_tags: BTreeSet<String>,
+    /// Optional explicit open/closed row-tail unification variable (`row_more`).
+    pub row_tail: Option<TypeId>,
     /// Optional row-extension link when an open/closed row is unified with another row.
     pub link: Option<PolyRowId>,
     /// Binding level for row variable generalization.
@@ -384,6 +420,8 @@ pub struct ObjRowState {
     pub methods: BTreeMap<String, ObjMethodEntry>,
     /// `Closed` (`< ... >`) vs `Open` (`< ...; .. >`).
     pub open_flag: ClosedFlag,
+    /// Optional explicit open row-tail unification variable (`row_more` for `'a #cls` / `< .. > as 'a`).
+    pub row_tail: Option<TypeId>,
     /// Optional row-unification link to another [`ObjRowId`].
     pub link: Option<ObjRowId>,
     /// Binding level for row generalization.
@@ -685,6 +723,92 @@ pub struct ModuleSigBody {
     pub dynamic_slots: Vec<DynamicSlot>,
     /// Optional per-component [`olang_types::span::SourceSpan`] table `(namespace_tag, item_name) -> span`.
     pub item_spans: BTreeMap<(u8, String), olang_types::span::SourceSpan>,
+    /// Ordered candidate stacks per constructor name (oldest to newest) for type-directed disambiguation.
+    pub ctor_candidates: BTreeMap<String, Vec<CtorInfo>>,
+    /// Ordered candidate stacks per record field name (oldest to newest) for type-directed disambiguation.
+    pub field_candidates: BTreeMap<String, Vec<FieldInfo>>,
+    /// Exported extensible variant constructors (`type t += ...` / `Effect.t += ...`) in declaration order.
+    pub ext_ctors: Vec<CtorInfo>,
+    /// Exported `external` primitive C ABI metadata keyed by value identifier.
+    pub external_decls: BTreeMap<String, ExternalDeclMeta>,
+    /// Attached `[@@deprecated]` and `[@@alert <name> "<msg>"]` annotations keyed by `(namespace_tag, item_name)`.
+    pub item_alerts: BTreeMap<(u8, String), Vec<(String, String)>>,
+    /// Extracted `(** ... *)` docstrings keyed by `(namespace_tag, item_name)` (or `(0, "")` for module header).
+    pub item_docs: BTreeMap<(u8, String), String>,
+    /// Deferred `-no-alias-deps` root module aliases (`bound_name -> target_root_module`).
+    pub module_aliases: BTreeMap<String, String>,
+}
+
+impl ModuleSigBody {
+    /// Inserts a constructor into [`Self::ctors`] while appending it to [`Self::ctor_candidates`].
+    ///
+    /// # Arguments
+    /// * `ctor` - [`CtorInfo`] to record on this signature body.
+    pub fn record_ctor(&mut self, ctor: CtorInfo) {
+        let name = ctor.name.clone();
+        let stack = self.ctor_candidates.entry(name.clone()).or_default();
+        stack.retain(|prev| prev.owner_stamp != ctor.owner_stamp);
+        stack.push(ctor.clone());
+        self.ctors.insert(name, ctor);
+    }
+
+    /// Inserts a record field into [`Self::fields`] while appending it to [`Self::field_candidates`].
+    ///
+    /// # Arguments
+    /// * `field` - [`FieldInfo`] to record on this signature body.
+    pub fn record_field(&mut self, field: FieldInfo) {
+        let name = field.name.clone();
+        let stack = self.field_candidates.entry(name.clone()).or_default();
+        stack.retain(|prev| prev.owner_stamp != field.owner_stamp);
+        stack.push(field.clone());
+        self.fields.insert(name, field);
+    }
+
+    /// Returns all candidate [`CtorInfo`]s for `name` ordered newest-first (falling back to [`Self::ctors`]).
+    ///
+    /// # Arguments
+    /// * `name` - Unqualified constructor identifier.
+    ///
+    /// # Returns
+    /// Newest-first vector of [`CtorInfo`] candidates.
+    #[must_use]
+    pub fn lookup_ctor_candidates(&self, name: &str) -> Vec<CtorInfo> {
+        if let Some(stack) = self.ctor_candidates.get(name)
+            && !stack.is_empty()
+        {
+            let mut out: Vec<CtorInfo> = stack.iter().rev().cloned().collect();
+            if let Some(top) = self.ctors.get(name)
+                && out.first().is_none_or(|c| c.owner_stamp != top.owner_stamp)
+            {
+                out.insert(0, top.clone());
+            }
+            return out;
+        }
+        self.ctors.get(name).cloned().into_iter().collect()
+    }
+
+    /// Returns all candidate [`FieldInfo`]s for `name` ordered newest-first (falling back to [`Self::fields`]).
+    ///
+    /// # Arguments
+    /// * `name` - Unqualified record field identifier.
+    ///
+    /// # Returns
+    /// Newest-first vector of [`FieldInfo`] candidates.
+    #[must_use]
+    pub fn lookup_field_candidates(&self, name: &str) -> Vec<FieldInfo> {
+        if let Some(stack) = self.field_candidates.get(name)
+            && !stack.is_empty()
+        {
+            let mut out: Vec<FieldInfo> = stack.iter().rev().cloned().collect();
+            if let Some(top) = self.fields.get(name)
+                && out.first().is_none_or(|f| f.owner_stamp != top.owner_stamp)
+            {
+                out.insert(0, top.clone());
+            }
+            return out;
+        }
+        self.fields.get(name).cloned().into_iter().collect()
+    }
 }
 
 /// Ordered signature item entry used to emit deterministic canonical `.ocmi` interfaces.
@@ -704,6 +828,8 @@ pub enum SigOrderedItem {
     Class(String),
     /// `class type name = ...` specification.
     ClassType(String),
+    /// Deferred `-no-alias-deps` `module Name = Target` specification.
+    ModuleAlias(String, String),
 }
 
 /// Semantic module signature (`struct`/`sig` body vs `functor` arrow).
@@ -727,6 +853,41 @@ pub struct ModuleCoercion {
     pub exported_to_source_slots: Vec<usize>,
     /// Nested submodule coercions keyed by exported slot index in `exported_to_source_slots`.
     pub sub_coercions: BTreeMap<usize, Self>,
+}
+
+/// Resolved target of a custom or `Bigarray` indexing expression (`a.%(i)`, `a.M.(i)`, `ba.{i, j}`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedIndexOp {
+    /// Optional qualifying module path (`Some("M")` or `Some("Bigarray.Array2")`).
+    pub module_path: Option<String>,
+    /// Canonical operator or function identifier (`".%()"`, `".%()<-"`, `"get"`, `"set"`).
+    pub operator_name: String,
+    /// Single-index vs semicolon/comma multi-index arity.
+    pub arity: olang_syntax::ast::IndexOpArity,
+    /// Read (`Get`) vs `<-` mutation (`Set`) access mode.
+    pub access: olang_syntax::ast::IndexOpAccess,
+}
+
+/// Span-indexed snapshot of visible lexical bindings recorded for `.ocmt` v2 and `olang-lsp` completion.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LexicalScopeSnapshot {
+    /// Byte span `[start_byte, end_byte)` governed by this lexical scope.
+    pub span: olang_types::span::SourceSpan,
+    /// Visible value identifiers mapped to rendered OCaml type strings.
+    pub values: BTreeMap<String, String>,
+    /// Visible module identifiers in scope.
+    pub modules: Vec<String>,
+}
+
+/// Extracted `(** ... *)` documentation comment attached to a span or declaration for `.ocmt` v2.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractedDocstring {
+    /// Byte span of the documented item.
+    pub span: olang_types::span::SourceSpan,
+    /// Optional item identifier (`"foo"`, `"M"`, `"t"`).
+    pub item_name: Option<String>,
+    /// Cleaned docstring text body.
+    pub body: String,
 }
 
 /// Cached `.ocmi` digest, path, and embedded dependency assumptions registered during `-I` directory scanning.
@@ -775,6 +936,12 @@ pub struct TypeArena {
     cmi_assumptions: BTreeMap<String, [u8; 32]>,
     /// Catalog of available `-I` `.ocmi` interfaces `(self_digest, path, embedded_assumptions)` activated on reference.
     available_cmis: BTreeMap<String, AvailableCmiMeta>,
+    /// `[@@immediate]` / `[@@immediate64]` representation flags keyed by type [`StampId`].
+    immediate_flags: BTreeMap<StampId, ImmediateFlag>,
+    /// Inferred/checked `[+'a, -'b]` class and class-type parameter variances keyed by class [`StampId`].
+    class_variances: BTreeMap<StampId, Vec<Variance>>,
+    /// Formal parameter `constraint 'a = rhs` (or `as 'a` row-binding) templates `(param_idx, bound_ty)` per type [`StampId`].
+    type_param_constraints: BTreeMap<StampId, Vec<(usize, TypeId)>>,
 }
 
 /// Built-in [`StampId`] constants for core parameterized OCaml 5.5.2 types.
@@ -821,6 +988,24 @@ pub mod builtin_stamps {
     pub const DYNARRAY_T: StampId = StampId::new(38);
     /// Flat unboxed `floatarray` (`Float.Array.t`) stamp.
     pub const FLOATARRAY: StampId = StampId::new(39);
+    /// `('a, 'b) Bigarray.kind` GADT witness stamp.
+    pub const BA_KIND: StampId = StampId::new(40);
+    /// `'a Bigarray.layout` GADT witness stamp.
+    pub const BA_LAYOUT: StampId = StampId::new(41);
+    /// `Bigarray.c_layout` 0-based layout stamp.
+    pub const BA_C_LAYOUT: StampId = StampId::new(42);
+    /// `Bigarray.fortran_layout` 1-based layout stamp.
+    pub const BA_FORTRAN_LAYOUT: StampId = StampId::new(43);
+    /// `('a, 'b, 'c) Bigarray.Genarray.t` multi-dimensional array stamp.
+    pub const BA_GENARRAY: StampId = StampId::new(44);
+    /// `('a, 'b, 'c) Bigarray.Array0.t` 0D cell stamp.
+    pub const BA_ARRAY0: StampId = StampId::new(45);
+    /// `('a, 'b, 'c) Bigarray.Array1.t` 1D vector stamp.
+    pub const BA_ARRAY1: StampId = StampId::new(46);
+    /// `('a, 'b, 'c) Bigarray.Array2.t` 2D matrix stamp.
+    pub const BA_ARRAY2: StampId = StampId::new(47);
+    /// `('a, 'b, 'c) Bigarray.Array3.t` 3D tensor stamp.
+    pub const BA_ARRAY3: StampId = StampId::new(48);
 }
 
 impl Default for TypeArena {
@@ -857,6 +1042,9 @@ impl TypeArena {
             destructive_alias_stamps: BTreeSet::new(),
             cmi_assumptions: BTreeMap::new(),
             available_cmis: BTreeMap::new(),
+            immediate_flags: BTreeMap::new(),
+            class_variances: BTreeMap::new(),
+            type_param_constraints: BTreeMap::new(),
         }
     }
 
@@ -1056,6 +1244,119 @@ impl TypeArena {
         self.destructive_alias_stamps.contains(&stamp)
     }
 
+    /// Records the `[@@immediate]` / `[@@immediate64]` [`ImmediateFlag`] for type `stamp`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Target type [`StampId`].
+    /// * `flag` - [`ImmediateFlag`] to associate with `stamp`.
+    pub fn set_type_immediate(&mut self, stamp: StampId, flag: ImmediateFlag) {
+        if flag == ImmediateFlag::Standard {
+            self.immediate_flags.remove(&stamp);
+        } else {
+            self.immediate_flags.insert(stamp, flag);
+        }
+    }
+
+    /// Returns the `[@@immediate]` / `[@@immediate64]` [`ImmediateFlag`] recorded for `stamp`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Candidate type [`StampId`].
+    ///
+    /// # Returns
+    /// Recorded [`ImmediateFlag`] (defaults to [`ImmediateFlag::Standard`]).
+    #[must_use]
+    pub fn type_immediate(&self, stamp: StampId) -> ImmediateFlag {
+        self.immediate_flags
+            .get(&stamp)
+            .copied()
+            .unwrap_or(ImmediateFlag::Standard)
+    }
+
+    /// Records inferred/checked `[+'a, -'b]` parameter [`Variance`]s for class or class-type `stamp`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Class or class-type [`StampId`].
+    /// * `variances` - Ordered parameter [`Variance`] vector.
+    pub fn set_class_variances(&mut self, stamp: StampId, variances: Vec<Variance>) {
+        self.class_variances.insert(stamp, variances);
+    }
+
+    /// Returns the parameter [`Variance`] slice recorded for class or class-type `stamp`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Class or class-type [`StampId`].
+    ///
+    /// # Returns
+    /// Optional slice of parameter [`Variance`]s.
+    #[must_use]
+    pub fn class_variances(&self, stamp: StampId) -> Option<&[Variance]> {
+        self.class_variances.get(&stamp).map(Vec::as_slice)
+    }
+
+    /// Records `constraint 'a = rhs` (or `< .. > as 'a` parameter row-binding) pairs `(param_index, bound_ty)` for `stamp`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Type declaration [`StampId`].
+    /// * `constraints` - Vector of `(0_based_param_idx, constraint_ty)` pairs.
+    pub fn set_type_param_constraints(
+        &mut self,
+        stamp: StampId,
+        constraints: Vec<(usize, TypeId)>,
+    ) {
+        if constraints.is_empty() {
+            self.type_param_constraints.remove(&stamp);
+        } else {
+            self.type_param_constraints.insert(stamp, constraints);
+        }
+    }
+
+    /// Queries any `(0_based_param_idx, constraint_ty)` parameter constraints recorded on `stamp`.
+    ///
+    /// # Arguments
+    /// * `stamp` - Type declaration [`StampId`].
+    ///
+    /// # Returns
+    /// Slice of `(param_idx, constraint_ty)` entries.
+    #[must_use]
+    pub fn type_param_constraints(&self, stamp: StampId) -> &[(usize, TypeId)] {
+        self.type_param_constraints
+            .get(&stamp)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Exposes a read-only reference to all registered [`TypeDeclInfo`] entries for `.ocmi` v2 serialization.
+    ///
+    /// # Returns
+    /// Reference to the `StampId -> TypeDeclInfo` map.
+    #[must_use]
+    pub const fn type_decls_map(&self) -> &BTreeMap<StampId, TypeDeclInfo> {
+        &self.type_decls
+    }
+
+    /// Exposes a read-only reference to private extensible constructor markers `(owner_stamp, ctor_name)`.
+    ///
+    /// # Returns
+    /// Reference to the private extensible constructor set.
+    #[must_use]
+    pub const fn private_ext_ctors_set(&self) -> &BTreeSet<(StampId, String)> {
+        &self.private_ext_ctors
+    }
+
+    /// Allocates a [`TypeVarId`] initialized with `state` and returns `(TypeVarId, TypeId)` (used by `.ocmi` v2 hydration).
+    ///
+    /// # Arguments
+    /// * `state` - Initial [`TypeVarState`].
+    ///
+    /// # Returns
+    /// Pair `(var_id, ty_id)`.
+    pub fn alloc_var_with_state(&mut self, state: TypeVarState) -> (TypeVarId, TypeId) {
+        let idx = u32::try_from(self.vars.len()).unwrap_or(u32::MAX);
+        let var_id = TypeVarId::new(idx);
+        self.vars.push(state);
+        let ty_id = self.alloc(Ty::Var(var_id));
+        (var_id, ty_id)
+    }
+
     /// Snapshot of currently active branch-local GADT skolem equations.
     ///
     /// # Returns
@@ -1175,12 +1476,24 @@ impl TypeArena {
 
     /// Allocates a [`PolyRowState`] and returns `(PolyRowId, TypeId)`.
     ///
+    /// Automatically mints an explicit `row_tail` unification variable when `row` is extensible
+    /// (`Open` or `Closed`), unlinked, and has `row_tail.is_none()`.
+    ///
     /// # Arguments
     /// * `row` - Initial [`PolyRowState`].
     ///
     /// # Returns
     /// Pair `(PolyRowId, TypeId)`.
-    pub fn alloc_poly_row(&mut self, row: PolyRowState) -> (PolyRowId, TypeId) {
+    pub fn alloc_poly_row(&mut self, mut row: PolyRowState) -> (PolyRowId, TypeId) {
+        if row.row_tail.is_none() && row.link.is_none() && row.kind != PolyVariantKind::Exact {
+            let tail_lvl = if row.level == TypeLevel::new(u32::MAX) {
+                TypeLevel::ROOT
+            } else {
+                row.level
+            };
+            let (_, tail_ty) = self.fresh_var(tail_lvl);
+            row.row_tail = Some(tail_ty);
+        }
         let idx = u32::try_from(self.poly_rows.len()).unwrap_or(u32::MAX);
         let row_id = PolyRowId::new(idx);
         self.poly_rows.push(row);
@@ -1190,12 +1503,24 @@ impl TypeArena {
 
     /// Allocates an [`ObjRowState`] and returns `(ObjRowId, TypeId)`.
     ///
+    /// Automatically mints an explicit `row_tail` unification variable when `row` is `Open`,
+    /// unlinked, and has `row_tail.is_none()`.
+    ///
     /// # Arguments
     /// * `row` - Initial [`ObjRowState`].
     ///
     /// # Returns
     /// Pair `(ObjRowId, TypeId)`.
-    pub fn alloc_obj_row(&mut self, row: ObjRowState) -> (ObjRowId, TypeId) {
+    pub fn alloc_obj_row(&mut self, mut row: ObjRowState) -> (ObjRowId, TypeId) {
+        if row.row_tail.is_none() && row.link.is_none() && row.open_flag == ClosedFlag::Open {
+            let tail_lvl = if row.level == TypeLevel::new(u32::MAX) {
+                TypeLevel::ROOT
+            } else {
+                row.level
+            };
+            let (_, tail_ty) = self.fresh_var(tail_lvl);
+            row.row_tail = Some(tail_ty);
+        }
         let idx = u32::try_from(self.obj_rows.len()).unwrap_or(u32::MAX);
         let row_id = ObjRowId::new(idx);
         self.obj_rows.push(row);
@@ -1717,6 +2042,95 @@ impl TypeArena {
         None
     }
 
+    /// Peels unification links, schemes, and both nullary and parameterized type aliases to inspect
+    /// the head [`Ty`] constructor or nominal [`TypeDeclInfo`] without mutating [`TypeArena`].
+    ///
+    /// # Arguments
+    /// * `ty` - Starting [`TypeId`] whose head constructor is queried.
+    ///
+    /// # Returns
+    /// [`TypeId`] whose head [`Ty`] represents the unfolded root constructor.
+    #[must_use]
+    pub fn peel_head_type(&self, ty: TypeId) -> TypeId {
+        let mut cur = ty;
+        let mut param_env: BTreeMap<TypeVarId, TypeId> = BTreeMap::new();
+        let mut visited = BTreeSet::new();
+        for _ in 0..64 {
+            let Ok(node) = self.get(cur) else {
+                break;
+            };
+            match node {
+                Ty::Var(v) => {
+                    if let Ok(TypeVarState::Link(next)) = self.var_state(*v) {
+                        cur = next;
+                        continue;
+                    }
+                    if let Some(&mapped) = param_env.get(v)
+                        && mapped != cur
+                    {
+                        cur = mapped;
+                        continue;
+                    }
+                }
+                Ty::Skolem(sk) => {
+                    if let Some(&eq_ty) = self.skolem_eqs.get(&sk.id)
+                        && visited.insert(cur)
+                    {
+                        cur = eq_ty;
+                        continue;
+                    }
+                }
+                Ty::Poly(scheme) => {
+                    if visited.insert(cur) {
+                        cur = scheme.body;
+                        continue;
+                    }
+                }
+                Ty::Constr { stamp, args, .. } => {
+                    if visited.insert(cur)
+                        && let Some(decl) = self.type_decls.get(stamp)
+                        && args.len() == decl.param_vars.len()
+                        && let Some(target) = match &decl.kind {
+                            SemTypeKind::Alias(t) => Some(*t),
+                            SemTypeKind::Abstract => decl.manifest,
+                            SemTypeKind::Variant(_)
+                            | SemTypeKind::Record(_)
+                            | SemTypeKind::Open
+                            | SemTypeKind::External(_) => None,
+                        }
+                    {
+                        let resolved_args: Vec<(TypeVarId, TypeId)> = decl
+                            .param_vars
+                            .iter()
+                            .zip(args.iter())
+                            .map(|(&pv, &arg_ty)| {
+                                let mapped = match self.get(arg_ty) {
+                                    Ok(Ty::Var(av)) => param_env.get(av).copied().unwrap_or(arg_ty),
+                                    _ => arg_ty,
+                                };
+                                (pv, mapped)
+                            })
+                            .collect();
+                        for (pv, mapped) in resolved_args {
+                            param_env.insert(pv, mapped);
+                        }
+                        cur = target;
+                        continue;
+                    }
+                }
+                Ty::Prim(_)
+                | Ty::Tuple(_)
+                | Ty::Arrow { .. }
+                | Ty::ModArrow { .. }
+                | Ty::PolyVariant(_)
+                | Ty::Object(_)
+                | Ty::Package { .. } => {}
+            }
+            break;
+        }
+        cur
+    }
+
     /// Classifies whether `ty` statically guarantees flat unboxed `Double_array_tag = 254` storage.
     ///
     /// # Arguments
@@ -1943,15 +2357,12 @@ impl TypeArena {
                 param_stamp,
                 sig_id,
                 codomain,
-            } => {
-                let c = self.substitute_vars(codomain, subst, poly_memo, obj_memo)?;
-                Ok(self.alloc(Ty::ModArrow {
-                    param_name,
-                    param_stamp,
-                    sig_id,
-                    codomain: c,
-                }))
-            }
+            } => self.substitute_mod_arrow(
+                (param_name, param_stamp, sig_id, codomain),
+                subst,
+                poly_memo,
+                obj_memo,
+            ),
             Ty::Constr {
                 stamp,
                 display_name,
@@ -2034,10 +2445,20 @@ impl TypeArena {
         } else {
             cloned_row.level
         };
+        let new_tail = if cloned_row.kind == PolyVariantKind::Exact {
+            None
+        } else if cloned_row.level == TypeLevel::new(u32::MAX) {
+            Some(self.fresh_var(row_lvl).1)
+        } else if let Some(rt) = cloned_row.row_tail {
+            Some(self.substitute_vars(rt, subst, poly_memo, obj_memo)?)
+        } else {
+            Some(self.fresh_var(row_lvl).1)
+        };
         let (new_row_id, placeholder_ty) = self.alloc_poly_row(PolyRowState {
             kind: cloned_row.kind,
             tags: BTreeMap::new(),
             gt_tags: cloned_row.gt_tags.clone(),
+            row_tail: new_tail,
             link: None,
             level: row_lvl,
         });
@@ -2071,6 +2492,7 @@ impl TypeArena {
                 kind: cloned_row.kind,
                 tags: new_tags,
                 gt_tags: cloned_row.gt_tags,
+                row_tail: new_tail,
                 link: None,
                 level: row_lvl,
             },
@@ -2111,9 +2533,19 @@ impl TypeArena {
         } else {
             cloned_row.level
         };
+        let new_tail = if cloned_row.open_flag == ClosedFlag::Closed {
+            None
+        } else if cloned_row.level == TypeLevel::new(u32::MAX) {
+            Some(self.fresh_var(row_lvl).1)
+        } else if let Some(rt) = cloned_row.row_tail {
+            Some(self.substitute_vars(rt, subst, poly_memo, obj_memo)?)
+        } else {
+            Some(self.fresh_var(row_lvl).1)
+        };
         let (new_id, placeholder_ty) = self.alloc_obj_row(ObjRowState {
             methods: BTreeMap::new(),
             open_flag: cloned_row.open_flag,
+            row_tail: new_tail,
             link: None,
             level: row_lvl,
         });
@@ -2134,6 +2566,7 @@ impl TypeArena {
             ObjRowState {
                 methods: new_methods,
                 open_flag: cloned_row.open_flag,
+                row_tail: new_tail,
                 link: None,
                 level: row_lvl,
             },
@@ -2163,6 +2596,89 @@ impl TypeArena {
         self.substitute_vars(scheme.body, &subst, &mut poly_memo, &mut obj_memo)
     }
 
+    /// Skolemizes all universally quantified variables of `scheme` into rigid [`SkolemOrigin::PolyCheck`] constants.
+    ///
+    /// Used when verifying polymorphic signature and first-class module `(module M : S)` conformance
+    /// so monomorphic values (`int -> int`) cannot unsoundly satisfy universal specs (`'a -> 'a`).
+    ///
+    /// # Arguments
+    /// * `scheme` - Target universal [`TypeScheme`].
+    ///
+    /// # Returns
+    /// Skolemized body [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    pub fn skolemize_poly_check(&mut self, scheme: &TypeScheme) -> OlangResult<TypeId> {
+        let mut all_vars = scheme.vars.clone();
+        let mut body = scheme.body;
+        if let Some(Ty::Poly(inner)) = self.repr(body).ok().and_then(|r| self.get(r).ok()).cloned()
+        {
+            for v in inner.vars {
+                if !all_vars.contains(&v) {
+                    all_vars.push(v);
+                }
+            }
+            body = inner.body;
+        }
+        if all_vars.is_empty() {
+            return Ok(body);
+        }
+        let mut subst = BTreeMap::new();
+        for (idx, &v) in all_vars.iter().enumerate() {
+            let sk_name = format!("$poly{idx}");
+            let (_, sk_ty) = self.fresh_skolem(&sk_name, u32::MAX, SkolemOrigin::PolyCheck);
+            subst.insert(v, sk_ty);
+        }
+        self.substitute_vars(body, &subst, &mut BTreeMap::new(), &mut BTreeMap::new())
+    }
+
+    /// Tests whether `ty` concretely resolves (expanding public/private aliases) to `float`.
+    ///
+    /// # Arguments
+    /// * `ty` - Candidate [`TypeId`].
+    ///
+    /// # Returns
+    /// `Ok(true)` iff `ty` resolves concretely to IEEE-754 `float`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    pub fn is_concrete_float(&self, ty: TypeId) -> OlangResult<bool> {
+        let mut cur = ty;
+        let mut seen = BTreeSet::new();
+        loop {
+            let root = self.repr(cur)?;
+            match self.get(root)? {
+                Ty::Prim(PrimTy::Float) => return Ok(true),
+                Ty::Constr { stamp, args, .. } => {
+                    if *stamp == PrimTy::Float.builtin_stamp() {
+                        return Ok(true);
+                    }
+                    let Some(decl) = self.get_type_decl(*stamp) else {
+                        return Ok(false);
+                    };
+                    let Some(man) = decl.manifest else {
+                        return Ok(false);
+                    };
+                    if !seen.insert(*stamp) || !decl.param_vars.is_empty() || !args.is_empty() {
+                        return Ok(false);
+                    }
+                    cur = man;
+                }
+                Ty::Var(_)
+                | Ty::Prim(_)
+                | Ty::Tuple(_)
+                | Ty::Arrow { .. }
+                | Ty::ModArrow { .. }
+                | Ty::Skolem(_)
+                | Ty::Poly(_)
+                | Ty::PolyVariant(_)
+                | Ty::Object(_)
+                | Ty::Package { .. } => return Ok(false),
+            }
+        }
+    }
+
     /// Replaces [`SkolemOrigin::LocallyAbstract`] skolems created at `>= min_depth` with fresh
     /// generalizable unification variables at `target_level` once their defining function exits!
     ///
@@ -2183,16 +2699,25 @@ impl TypeArena {
         target_level: TypeLevel,
     ) -> OlangResult<TypeId> {
         let mut sk_map = BTreeMap::new();
-        self.unskolemize_walk(ty, min_depth, target_level, &mut sk_map)
+        let mut poly_memo = BTreeMap::new();
+        let mut obj_memo = BTreeMap::new();
+        self.unskolemize_walk(
+            ty,
+            (min_depth, target_level),
+            &mut sk_map,
+            &mut poly_memo,
+            &mut obj_memo,
+        )
     }
 
     /// Recursive worker for [`TypeArena::unskolemize_locally_abstract`].
     ///
     /// # Arguments
     /// * `ty` - Current [`TypeId`].
-    /// * `min_depth` - Scope depth threshold.
-    /// * `target_level` - [`TypeLevel`] for minted unification variables.
+    /// * `depth_lvl` - `(min_depth, target_level)` scope depth threshold and target variable level.
     /// * `sk_map` - Memo mapping `SkolemId` -> fresh `TypeId`.
+    /// * `poly_memo` - Coinductive memo for [`PolyRowId`] cycles.
+    /// * `obj_memo` - Coinductive memo for [`ObjRowId`] cycles.
     ///
     /// # Returns
     /// Rewritten [`TypeId`].
@@ -2202,10 +2727,12 @@ impl TypeArena {
     fn unskolemize_walk(
         &mut self,
         ty: TypeId,
-        min_depth: u32,
-        target_level: TypeLevel,
+        depth_lvl: (u32, TypeLevel),
         sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
     ) -> OlangResult<TypeId> {
+        let (min_depth, target_level) = depth_lvl;
         let root = self.repr(ty)?;
         match self.get(root)?.clone() {
             Ty::Skolem(sk)
@@ -2218,29 +2745,14 @@ impl TypeArena {
                 sk_map.insert(sk.id, vty);
                 Ok(vty)
             }
-            Ty::Var(_)
-            | Ty::Prim(_)
-            | Ty::Skolem(_)
-            | Ty::PolyVariant(_)
-            | Ty::Object(_)
-            | Ty::Package { .. } => Ok(root),
-            Ty::Tuple(items) => {
-                let mut out = Vec::with_capacity(items.len());
-                for (l, sub) in items {
-                    out.push((
-                        l,
-                        self.unskolemize_walk(sub, min_depth, target_level, sk_map)?,
-                    ));
-                }
-                Ok(self.alloc(Ty::Tuple(out)))
-            }
+            Ty::Var(_) | Ty::Prim(_) | Ty::Skolem(_) => Ok(root),
             Ty::Arrow {
                 label,
                 domain,
                 codomain,
             } => {
-                let d = self.unskolemize_walk(domain, min_depth, target_level, sk_map)?;
-                let c = self.unskolemize_walk(codomain, min_depth, target_level, sk_map)?;
+                let d = self.unskolemize_walk(domain, depth_lvl, sk_map, poly_memo, obj_memo)?;
+                let c = self.unskolemize_walk(codomain, depth_lvl, sk_map, poly_memo, obj_memo)?;
                 Ok(self.alloc(Ty::Arrow {
                     label,
                     domain: d,
@@ -2252,38 +2764,372 @@ impl TypeArena {
                 param_stamp,
                 sig_id,
                 codomain,
-            } => {
-                let c = self.unskolemize_walk(codomain, min_depth, target_level, sk_map)?;
-                Ok(self.alloc(Ty::ModArrow {
-                    param_name,
-                    param_stamp,
-                    sig_id,
-                    codomain: c,
-                }))
-            }
-            Ty::Constr {
-                stamp,
-                display_name,
-                args,
-            } => {
-                let mut new_args = Vec::with_capacity(args.len());
-                for a in args {
-                    new_args.push(self.unskolemize_walk(a, min_depth, target_level, sk_map)?);
-                }
-                Ok(self.alloc(Ty::Constr {
-                    stamp,
-                    display_name,
-                    args: new_args,
-                }))
-            }
+            } => self.unskolemize_mod_arrow(
+                (param_name, param_stamp, sig_id, codomain),
+                depth_lvl,
+                sk_map,
+                poly_memo,
+                obj_memo,
+            ),
             Ty::Poly(scheme) => {
-                let nb = self.unskolemize_walk(scheme.body, min_depth, target_level, sk_map)?;
+                let nb =
+                    self.unskolemize_walk(scheme.body, depth_lvl, sk_map, poly_memo, obj_memo)?;
                 Ok(self.alloc(Ty::Poly(TypeScheme {
                     vars: scheme.vars,
                     body: nb,
                 })))
             }
+            Ty::PolyVariant(rid) => {
+                self.unskolemize_poly_row(rid, depth_lvl, sk_map, poly_memo, obj_memo)
+            }
+            Ty::Object(oid) => {
+                self.unskolemize_obj_row(oid, depth_lvl, sk_map, poly_memo, obj_memo)
+            }
+            Ty::Tuple(items) => {
+                self.unskolemize_tuple(items, depth_lvl, sk_map, poly_memo, obj_memo)
+            }
+            Ty::Constr {
+                stamp,
+                display_name,
+                args,
+            } => self.unskolemize_constr(
+                (stamp, display_name, args),
+                depth_lvl,
+                sk_map,
+                poly_memo,
+                obj_memo,
+            ),
+            Ty::Package {
+                sig_name,
+                sig_id,
+                constraints,
+            } => self.unskolemize_package(
+                (sig_name, sig_id, constraints),
+                depth_lvl,
+                sk_map,
+                poly_memo,
+                obj_memo,
+            ),
         }
+    }
+
+    /// Unskolemizes a [`Ty::Tuple`] payload for [`TypeArena::unskolemize_walk`].
+    ///
+    /// # Arguments
+    /// * `items` - Tuple element `(Option<LabelIdent>, TypeId)` vector.
+    /// * `depth_lvl` - `(min_depth, target_level)`.
+    /// * `sk_map` - Skolem-to-var memo.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn unskolemize_tuple(
+        &mut self,
+        items: Vec<(Option<LabelIdent>, TypeId)>,
+        depth_lvl: (u32, TypeLevel),
+        sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let out = items
+            .into_iter()
+            .map(|(l, sub)| {
+                Ok((
+                    l,
+                    self.unskolemize_walk(sub, depth_lvl, sk_map, poly_memo, obj_memo)?,
+                ))
+            })
+            .collect::<OlangResult<Vec<_>>>()?;
+        Ok(self.alloc(Ty::Tuple(out)))
+    }
+
+    /// Unskolemizes a [`Ty::Constr`] node for [`TypeArena::unskolemize_walk`].
+    ///
+    /// # Arguments
+    /// * `constr` - `(stamp, display_name, args)` components.
+    /// * `depth_lvl` - `(min_depth, target_level)`.
+    /// * `sk_map` - Skolem-to-var memo.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn unskolemize_constr(
+        &mut self,
+        constr: (StampId, String, Vec<TypeId>),
+        depth_lvl: (u32, TypeLevel),
+        sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let (stamp, display_name, args) = constr;
+        let new_args = args
+            .into_iter()
+            .map(|a| self.unskolemize_walk(a, depth_lvl, sk_map, poly_memo, obj_memo))
+            .collect::<OlangResult<Vec<_>>>()?;
+        Ok(self.alloc(Ty::Constr {
+            stamp,
+            display_name,
+            args: new_args,
+        }))
+    }
+
+    /// Unskolemizes a [`Ty::Package`] node for [`TypeArena::unskolemize_walk`].
+    ///
+    /// # Arguments
+    /// * `pkg` - `(sig_name, sig_id, constraints)` components.
+    /// * `depth_lvl` - `(min_depth, target_level)`.
+    /// * `sk_map` - Skolem-to-var memo.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn unskolemize_package(
+        &mut self,
+        pkg: (String, SigId, Vec<(String, TypeId)>),
+        depth_lvl: (u32, TypeLevel),
+        sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let (sig_name, sig_id, constraints) = pkg;
+        let new_cs = constraints
+            .into_iter()
+            .map(|(cname, cty)| {
+                Ok((
+                    cname,
+                    self.unskolemize_walk(cty, depth_lvl, sk_map, poly_memo, obj_memo)?,
+                ))
+            })
+            .collect::<OlangResult<Vec<_>>>()?;
+        Ok(self.alloc(Ty::Package {
+            sig_name,
+            sig_id,
+            constraints: new_cs,
+        }))
+    }
+
+    /// Substitutes `subst` into a [`Ty::ModArrow`]'s parameter signature and codomain.
+    ///
+    /// # Arguments
+    /// * `ma` - `(param_name, param_stamp, sig_id, codomain)` components.
+    /// * `subst` - Variable substitution map.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn substitute_mod_arrow(
+        &mut self,
+        ma: (Option<UpperIdent>, StampId, SigId, TypeId),
+        subst: &BTreeMap<TypeVarId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let (param_name, param_stamp, sig_id, codomain) = ma;
+        let new_sig = if subst.is_empty() {
+            sig_id
+        } else {
+            crate::modules::map_mod_arrow_sig_types(self, sig_id, &mut |ar, t| {
+                ar.substitute_vars(t, subst, poly_memo, obj_memo)
+            })?
+        };
+        let c = self.substitute_vars(codomain, subst, poly_memo, obj_memo)?;
+        Ok(self.alloc(Ty::ModArrow {
+            param_name,
+            param_stamp,
+            sig_id: new_sig,
+            codomain: c,
+        }))
+    }
+
+    /// Unskolemizes locally abstract types inside a [`Ty::ModArrow`]'s parameter signature and codomain.
+    ///
+    /// # Arguments
+    /// * `ma` - `(param_name, param_stamp, sig_id, codomain)` components.
+    /// * `depth_lvl` - `(min_depth, target_level)`.
+    /// * `sk_map` - Skolem-to-var memo.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn unskolemize_mod_arrow(
+        &mut self,
+        ma: (Option<UpperIdent>, StampId, SigId, TypeId),
+        depth_lvl: (u32, TypeLevel),
+        sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let (param_name, param_stamp, sig_id, codomain) = ma;
+        let new_sig = crate::modules::map_mod_arrow_sig_types(self, sig_id, &mut |ar, t| {
+            ar.unskolemize_walk(t, depth_lvl, sk_map, poly_memo, obj_memo)
+        })?;
+        let c = self.unskolemize_walk(codomain, depth_lvl, sk_map, poly_memo, obj_memo)?;
+        Ok(self.alloc(Ty::ModArrow {
+            param_name,
+            param_stamp,
+            sig_id: new_sig,
+            codomain: c,
+        }))
+    }
+
+    /// Coinductively unskolemizes locally abstract types inside a [`PolyRowId`].
+    ///
+    /// # Arguments
+    /// * `row_id` - Target [`PolyRowId`].
+    /// * `depth_lvl` - `(min_depth, target_level)`.
+    /// * `sk_map` - Skolem-to-var memo.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn unskolemize_poly_row(
+        &mut self,
+        row_id: PolyRowId,
+        depth_lvl: (u32, TypeLevel),
+        sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let (canon, row_ref) = self.repr_poly_row(row_id)?;
+        if let Some(&cached) = poly_memo.get(&canon) {
+            return Ok(cached);
+        }
+        let cloned = row_ref.clone();
+        let new_tail = match cloned.row_tail {
+            Some(rt) => Some(self.unskolemize_walk(rt, depth_lvl, sk_map, poly_memo, obj_memo)?),
+            None => None,
+        };
+        let (new_id, placeholder) = self.alloc_poly_row(PolyRowState {
+            kind: cloned.kind,
+            tags: BTreeMap::new(),
+            gt_tags: cloned.gt_tags.clone(),
+            row_tail: new_tail,
+            link: None,
+            level: cloned.level,
+        });
+        poly_memo.insert(canon, placeholder);
+        let mut new_tags = BTreeMap::new();
+        for (tag, spec) in cloned.tags {
+            let nspec = match spec {
+                PolyTagSpec::Nullary => PolyTagSpec::Nullary,
+                PolyTagSpec::Single(p) => PolyTagSpec::Single(
+                    self.unskolemize_walk(p, depth_lvl, sk_map, poly_memo, obj_memo)?,
+                ),
+                PolyTagSpec::Conjunctive {
+                    empty_present,
+                    payloads,
+                } => {
+                    let mut ps = Vec::with_capacity(payloads.len());
+                    for p in payloads {
+                        ps.push(self.unskolemize_walk(p, depth_lvl, sk_map, poly_memo, obj_memo)?);
+                    }
+                    PolyTagSpec::Conjunctive {
+                        empty_present,
+                        payloads: ps,
+                    }
+                }
+            };
+            new_tags.insert(tag, nspec);
+        }
+        self.set_poly_row(
+            new_id,
+            PolyRowState {
+                kind: cloned.kind,
+                tags: new_tags,
+                gt_tags: cloned.gt_tags,
+                row_tail: new_tail,
+                link: None,
+                level: cloned.level,
+            },
+        )?;
+        Ok(placeholder)
+    }
+
+    /// Coinductively unskolemizes locally abstract types inside an [`ObjRowId`].
+    ///
+    /// # Arguments
+    /// * `obj_id` - Target [`ObjRowId`].
+    /// * `depth_lvl` - `(min_depth, target_level)`.
+    /// * `sk_map` - Skolem-to-var memo.
+    /// * `poly_memo` - Coinductive [`PolyRowId`] memo.
+    /// * `obj_memo` - Coinductive [`ObjRowId`] memo.
+    ///
+    /// # Returns
+    /// Rewritten [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+    fn unskolemize_obj_row(
+        &mut self,
+        obj_id: ObjRowId,
+        depth_lvl: (u32, TypeLevel),
+        sk_map: &mut BTreeMap<SkolemId, TypeId>,
+        poly_memo: &mut BTreeMap<PolyRowId, TypeId>,
+        obj_memo: &mut BTreeMap<ObjRowId, TypeId>,
+    ) -> OlangResult<TypeId> {
+        let (canon, row_ref) = self.repr_obj_row(obj_id)?;
+        if let Some(&cached) = obj_memo.get(&canon) {
+            return Ok(cached);
+        }
+        let cloned = row_ref.clone();
+        let new_tail = match cloned.row_tail {
+            Some(rt) => Some(self.unskolemize_walk(rt, depth_lvl, sk_map, poly_memo, obj_memo)?),
+            None => None,
+        };
+        let (new_id, placeholder) = self.alloc_obj_row(ObjRowState {
+            methods: BTreeMap::new(),
+            open_flag: cloned.open_flag,
+            row_tail: new_tail,
+            link: None,
+            level: cloned.level,
+        });
+        obj_memo.insert(canon, placeholder);
+        let mut new_methods = BTreeMap::new();
+        for (mname, entry) in cloned.methods {
+            let uty = self.unskolemize_walk(entry.ty, depth_lvl, sk_map, poly_memo, obj_memo)?;
+            new_methods.insert(
+                mname,
+                ObjMethodEntry {
+                    ty: uty,
+                    visibility: entry.visibility,
+                },
+            );
+        }
+        self.set_obj_row(
+            new_id,
+            ObjRowState {
+                methods: new_methods,
+                open_flag: cloned.open_flag,
+                row_tail: new_tail,
+                link: None,
+                level: cloned.level,
+            },
+        )?;
+        Ok(placeholder)
     }
 
     /// Formats a [`TypeId`] into canonical OCaml 5.5.2 surface syntax (`int -> string`, `'a list`).
@@ -2329,7 +3175,7 @@ impl TypeArena {
     /// # Returns
     /// Canonical OCaml type string.
     #[must_use]
-    pub fn format_type_seeded(
+    pub(crate) fn format_type_seeded(
         &self,
         ty: TypeId,
         wrap_arrow_or_tuple: bool,
@@ -2648,6 +3494,103 @@ impl TypeArena {
         } else {
             format!("< {} >", parts.join("; "))
         }
+    }
+
+    /// Unfolds top-level unification links and nullary/parameterized manifest type aliases on `start_ty`.
+    ///
+    /// # Arguments
+    /// * `start_ty` - Starting [`TypeId`].
+    ///
+    /// # Returns
+    /// Unfolded root [`TypeId`].
+    #[must_use]
+    pub fn expand_all_top_aliases(&mut self, start_ty: TypeId) -> TypeId {
+        let mut cur = start_ty;
+        loop {
+            cur = self.repr(cur).unwrap_or(cur);
+            if let Ok(Ty::Constr { stamp, args, .. }) = self.get(cur).cloned()
+                && let Ok(Some(expanded)) = self.expand_manifest(stamp, &args)
+            {
+                cur = expanded;
+                continue;
+            }
+            return cur;
+        }
+    }
+
+    /// Checks whether the curried arrow spine starting at `start_ty` contains `?target_lbl`.
+    ///
+    /// # Arguments
+    /// * `start_ty` - Root arrow [`TypeId`].
+    /// * `target_lbl` - Optional parameter [`LabelIdent`] to look for.
+    ///
+    /// # Returns
+    /// `true` iff any parameter along `start_ty`'s arrow spine carries `ParamLabel::Optional(target_lbl)`.
+    #[must_use]
+    pub fn arrow_spine_has_optional_label(
+        &mut self,
+        start_ty: TypeId,
+        target_lbl: &LabelIdent,
+    ) -> bool {
+        let mut cur = start_ty;
+        loop {
+            let peeled = self.expand_all_top_aliases(cur);
+            let Ok(Ty::Arrow {
+                label, codomain, ..
+            }) = self.get(peeled).cloned()
+            else {
+                return false;
+            };
+            if matches!(label, ParamLabel::Optional(lbl) if &lbl == target_lbl) {
+                return true;
+            }
+            cur = codomain;
+        }
+    }
+
+    /// Peels leading [`ParamLabel::Optional`] parameters from `raw_ty` when `exp_ty` resolves to an
+    /// arrow type (including parameterized aliases such as `'a Shrink.t`) that does not accept those optional labels.
+    ///
+    /// # Arguments
+    /// * `raw_ty` - Raw inferred [`TypeId`] of the expression.
+    /// * `exp_ty` - Expected [`TypeId`] from bidirectional context.
+    ///
+    /// # Returns
+    /// Pair `(effective_ty, erased_optional_count)`.
+    #[must_use]
+    pub fn erase_unmatched_leading_optionals(
+        &mut self,
+        raw_ty: TypeId,
+        exp_ty: TypeId,
+    ) -> (TypeId, usize) {
+        let exp_head = self.peel_head_type(exp_ty);
+        if !matches!(self.get(exp_head), Ok(Ty::Arrow { .. })) {
+            return (raw_ty, 0);
+        }
+        let mut cur = raw_ty;
+        let mut erased = 0usize;
+        loop {
+            let expanded = self.expand_all_top_aliases(cur);
+            let Ok(Ty::Arrow {
+                label: ParamLabel::Optional(opt_lbl),
+                codomain,
+                ..
+            }) = self.get(expanded).cloned()
+            else {
+                break;
+            };
+            let cod_head = self.peel_head_type(codomain);
+            if !matches!(
+                self.get(cod_head),
+                Ok(Ty::Arrow { .. } | Ty::ModArrow { .. })
+            ) || self.arrow_spine_has_optional_label(exp_ty, &opt_lbl)
+            {
+                break;
+            }
+            cur = codomain;
+            erased = erased.saturating_add(1);
+        }
+        (cur, erased)
     }
 }
 

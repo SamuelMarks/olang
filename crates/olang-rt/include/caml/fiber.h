@@ -43,29 +43,29 @@ CAMLextern void *olang_rt_alloc_stack(value hv, value hx, value hf);
 CAMLextern value olang_rt_runstack(void *stack, value fn, value arg);
 
 /**
- * @brief Performs algebraic effect `eff`, suspending the active fiber chain into a one-shot continuation.
+ * @brief Performs algebraic effect `eff` on domain state `ds`, suspending the active fiber chain into a one-shot continuation.
+ * @param ds Active `struct caml_domain_state *` (or `NULL` to resolve via TLS).
  * @param eff Effect `value`.
  * @return Resumed `value` supplied when the continuation is later continued.
  */
-CAMLextern value olang_rt_perform(value eff);
+CAMLextern value olang_rt_perform(void *ds, value eff);
 
 /**
- * @brief Forwards unhandled effect `eff` and existing continuation `cont` past `last_fiber` to the parent handler.
+ * @brief Forwards unhandled effect `eff` and existing continuation `cont` to the parent handler.
+ * @param cont Continuation `Cont_tag` token (`void *`).
  * @param eff Effect `value`.
- * @param cont Continuation `Cont_tag` `value`.
- * @param last_fiber Tail fiber token.
  * @return Resumed `value`.
  */
-CAMLextern value olang_rt_reperform(value eff, value cont, value last_fiber);
+CAMLextern value olang_rt_reperform(void *cont, value eff);
 
 /**
  * @brief Resumes a suspended fiber `stack_or_cont` by applying `fn(arg)` on the resumed stack.
- * @param stack_or_cont Claimed fiber/continuation handle.
+ * @param stack_or_cont Claimed fiber/continuation handle (`void *`).
  * @param fn Resumption closure `value` (`Fun.id` for `continue`, raiser for `discontinue`).
  * @param arg Argument `value` passed to `fn`.
  * @return Result `value` when the resumed fiber finishes or performs another effect.
  */
-CAMLextern value olang_rt_resume(value stack_or_cont, value fn, value arg);
+CAMLextern value olang_rt_resume(void *stack_or_cont, value fn, value arg);
 
 #ifdef __cplusplus
 }

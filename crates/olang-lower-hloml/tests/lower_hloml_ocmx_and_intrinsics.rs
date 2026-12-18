@@ -79,6 +79,7 @@ fn compile_virtual_unit(
     let cfg = SemaConfig {
         include_dirs: vec![dir.to_path_buf()],
         emit_ocmi_output: Some(ocmi_path),
+        ..SemaConfig::default()
     };
     if let Some(mli) = intf_src {
         let mli_path = dir.join(format!("{stem}.mli"));
@@ -104,14 +105,12 @@ fn compile_virtual_unit(
     let engine = MlirEngine::<Unregistered>::new(&mut backend).register_olang_dialects()?;
     let verified = engine.build_and_verify_module(&typed_ml.unit_name, &spec)?;
 
-    let summary = OcmxSummary {
-        unit_name: UpperIdent::new(&typed_ml.unit_name)?,
-        target_triple: TargetTriple::new("aarch64-apple-darwin")?,
-        opt_level: OptimizationLevel::O3,
+    let summary = OcmxSummary::from_exports(
+        UpperIdent::new(&typed_ml.unit_name)?,
+        TargetTriple::new("aarch64-apple-darwin")?,
+        OptimizationLevel::O3,
         exported_symbols,
-        constant_closures: Vec::new(),
-        inlineable_functions: Vec::new(),
-    };
+    );
     summary.write_to_fs(fs, &dir.join(format!("{stem}.ocmx")))?;
     Ok((summary, verified.as_str().to_owned()))
 }
@@ -373,6 +372,7 @@ val perform : 'a t -> 'a
         let cfg = SemaConfig {
             include_dirs: vec![dir.clone()],
             emit_ocmi_output: Some(dir.join(format!("{stem}.ocmi"))),
+            ..SemaConfig::default()
         };
         fs.write_bytes(&p, mli.as_bytes())?;
         let typed = check_interface(&p, mli, &cfg, Some(&fs))?;
@@ -447,6 +447,7 @@ fn ocmx_lower_synthetic_edge_cases_cover_all_branches() -> OlangResult<()> {
     let cond_one = SsaVal { id: 2, ty: i1_ty };
 
     let mk_rec = |arg_types: Vec<MlirType>, blocks: Vec<BlockSpec>| FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("U__rec"),
         visibility: SymbolVisibility::Private,
         arg_types,
@@ -542,6 +543,7 @@ fn verify_accepted_rec_and_export_helpers() -> OlangResult<()> {
         ty: MlirType::Builtin(BuiltinScalarType::I1),
     };
     let mk_rec = |arg_types: Vec<MlirType>, blocks: Vec<BlockSpec>| FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("U__rec"),
         visibility: SymbolVisibility::Private,
         arg_types,
@@ -621,10 +623,12 @@ fn verify_emit_exports_guards() -> OlangResult<()> {
             ZeroCapFn {
                 sym: String::from(sym),
                 leading_opt_labels: Vec::new(),
+                semantic_param_tys: ptys.clone(),
                 param_tys: ptys,
                 ret_ty: val_ty,
                 eligibility: olang_lower_hloml::ocmx_lower::DirectEntryEligibility::Eligible,
                 defining_ssa_id: None,
+                unboxed_worker: None,
             },
         );
     }
@@ -632,6 +636,7 @@ fn verify_emit_exports_guards() -> OlangResult<()> {
     let mut mspec = MlirModuleSpec {
         functions: vec![
             FunctionSpec {
+                debug: olang_mlir::builder::FunctionDebugInfo::empty(),
                 sym_name: String::from("Valid"),
                 visibility: SymbolVisibility::Private,
                 arg_types: vec![val_ty],
@@ -663,6 +668,7 @@ fn verify_emit_exports_guards() -> OlangResult<()> {
                 num_ssa_vals: 2,
             },
             FunctionSpec {
+                debug: olang_mlir::builder::FunctionDebugInfo::empty(),
                 sym_name: String::from("NoBlocks"),
                 visibility: SymbolVisibility::Private,
                 arg_types: vec![val_ty],
@@ -691,8 +697,9 @@ fn verify_snippet_inlining_cf_and_funccall() -> OlangResult<()> {
     let val_ty = MlirType::Hloml(HlomlType::Val);
     let i1_ty = MlirType::Builtin(BuiltinScalarType::I1);
     let call_snip = InlinableHlomlSnippet::new(
-        4,
+        5,
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("Edge__f"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![val_ty],
@@ -727,13 +734,18 @@ fn verify_snippet_inlining_cf_and_funccall() -> OlangResult<()> {
                             args: vec![SsaVal { id: 0, ty: val_ty }],
                             results: vec![SsaVal { id: 1, ty: val_ty }],
                         },
+                        OpKind::FuncCall {
+                            callee: String::from("Edge__callee$unboxed"),
+                            args: vec![SsaVal { id: 1, ty: val_ty }],
+                            results: vec![SsaVal { id: 3, ty: val_ty }],
+                        },
                         OpKind::FuncReturn {
-                            operands: vec![SsaVal { id: 1, ty: val_ty }],
+                            operands: vec![SsaVal { id: 3, ty: val_ty }],
                         },
                     ],
                 },
             ],
-            num_ssa_vals: 3,
+            num_ssa_vals: 4,
         },
     )?;
     let mut fb = FunctionBuilder::new("caller", SymbolVisibility::Public, &[val_ty], &[val_ty]);
@@ -1145,6 +1157,7 @@ fn build_stdlib_container_ocmx_table(
     let stdlib_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
     let iface_only_units = [
         "camlinternalFormatBasics",
+        "camlinternalFormatBasics",
         "camlinternalAtomic",
         "camlinternalLazy",
         "stdlib",
@@ -1157,6 +1170,7 @@ fn build_stdlib_container_ocmx_table(
         "seq",
         "array",
         "atomic",
+        "callback",
     ];
     for stem in iface_only_units {
         let intf_disk = stdlib_root.join(format!("{stem}.mli"));
@@ -1169,6 +1183,7 @@ fn build_stdlib_container_ocmx_table(
         let cfg = SemaConfig {
             include_dirs: vec![dir.to_path_buf()],
             emit_ocmi_output: Some(dir.join(format!("{stem}.ocmi"))),
+            ..SemaConfig::default()
         };
         let typed_mli = check_interface(&virt_mli, &intf_text, &cfg, Some(fs))?;
         let _ = emit_verified_cmi(&typed_mli, &virt_mli, &cfg, Some(fs))?;
@@ -1490,6 +1505,7 @@ fn wave04a_array_container_and_closed_adt_pattern_branches_covered() -> OlangRes
     let cfg = SemaConfig {
         include_dirs: vec![dir.clone()],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
     let empty_ocmx = ImportedOcmxTable::new(CrossModuleInlineMode::Disabled);
     let src = r"
@@ -1643,4 +1659,244 @@ let run (q : int Queue.t) (t : (int, int) Hashtbl.t) =
         check(!sp.functions.is_empty(), "arr_elem_fb lowered")?;
     }
     Ok(())
+}
+
+/// Phase 3B.1 certification: unboxed scalar worker/wrapper `@<Unit>__<fn>$unboxed` across `float`,
+/// `int32`, `int64`, and `nativeint` (multi-arg, recursive, and cross-module `.ocmx`), polymorphic
+/// `[@@unboxed]` single-field variants and records, `OcmxSummary::{constant_closures, inlineable_functions}`,
+/// nested submodule `.ocmx` exports (`Unit.Sub.fn`), helper-calling/tail-recursive `.ocmx` inlining, and
+/// cross-module functor specialization (`ExtUnit.Make(Arg)`).
+///
+/// # Errors
+/// Returns [`OlangError`] if any Phase 3B.1 lowering, `.ocmx` roundtrip, or verification assertion fails.
+#[test]
+fn phase_3b1_unboxed_workers_poly_unboxed_submodules_and_functor_spec() -> OlangResult<()> {
+    let fs = InMemoryFs::new();
+    let dir = PathBuf::from("/phase3b1");
+    let empty_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Enabled);
+
+    let numlib_ml = r"
+type 'a wrap = Wrap of 'a [@@unboxed]
+type 'a cell = { payload : 'a } [@@unboxed]
+type 'a inl = Inl of { item : 'a } [@@unboxed]
+
+let unwrap_twice (Wrap (Wrap x)) = x
+let bump_cell (c : int cell) = { c with payload = c.payload + 1 }
+let unwrap_inl (Inl { item }) = item
+
+let priv_dbl (x : int) : int = x + x
+let call_priv (x : int) : int = priv_dbl x + 1
+
+let rec sum_down (n : int) (acc : int) : int =
+  if n <= 0 then acc else sum_down (n - 1) (acc + n)
+
+let rec fma_rec (n : int) (x : float) (acc : float) : float =
+  if n <= 0 then acc else fma_rec (n - 1) x (acc +. x *. 2.0)
+
+let add_i32 (a : int32) (b : int32) : int32 = a
+let add_i64 (a : int64) (b : int64) : int64 = a
+let add_nat (a : nativeint) (b : nativeint) : nativeint = a
+
+module Sub = struct
+  let scale (x : float) (y : float) : float = x *. y +. 1.0
+  module Deep = struct
+    let offset (k : int) : int = k + 7
+  end
+end
+
+module type S = sig val k : int end
+module Make (X : S) = struct
+  let get (d : int) : int = X.k + d
+end
+";
+    let numlib_mli = r"
+type 'a wrap = Wrap of 'a [@@unboxed]
+type 'a cell = { payload : 'a } [@@unboxed]
+type 'a inl = Inl of { item : 'a } [@@unboxed]
+val unwrap_twice : 'a wrap wrap -> 'a
+val bump_cell : int cell -> int cell
+val unwrap_inl : 'a inl -> 'a
+val call_priv : int -> int
+val sum_down : int -> int -> int
+val fma_rec : int -> float -> float -> float
+val add_i32 : int32 -> int32 -> int32
+val add_i64 : int64 -> int64 -> int64
+val add_nat : nativeint -> nativeint -> nativeint
+module Sub : sig
+  val scale : float -> float -> float
+  module Deep : sig
+    val offset : int -> int
+  end
+end
+module type S = sig val k : int end
+module Make (X : S) : sig
+  val get : int -> int
+end
+";
+    let (_, num_ir) =
+        compile_virtual_unit(&fs, &dir, "numlib", Some(numlib_mli), numlib_ml, &empty_tbl)?;
+    let decoded = OcmxSummary::read_from_fs(&fs, &dir.join("numlib.ocmx"))?;
+    check(
+        !decoded.constant_closures.is_empty() && !decoded.inlineable_functions.is_empty(),
+        "constant_closures and inlineable_functions non-empty",
+    )?;
+    for sym in [
+        "Numlib__fma_rec$unboxed",
+        "Numlib__add_i32$unboxed",
+        "Numlib__add_i64$unboxed",
+        "Numlib__add_nat$unboxed",
+        "Numlib__Sub__scale",
+        "Numlib__Sub__scale$unboxed",
+        "Numlib__Sub__Deep__offset",
+        "Numlib__hlp_",
+    ] {
+        check(num_ir.contains(sym), sym)?;
+    }
+    verify_phase_3b1_client_units(&fs, &dir, &decoded)
+}
+
+/// Compiles inline-enabled and direct-only downstream callers against `decoded` (`numlib.ocmx`).
+///
+/// # Arguments
+/// * `fs` - Virtual [`InMemoryFs`] holding `/phase3b1/numlib.ocmi`.
+/// * `dir` - Virtual include directory `/phase3b1`.
+/// * `decoded` - Decoded [`OcmxSummary`] for `Numlib`.
+///
+/// # Errors
+/// Returns [`OlangError`] if downstream compilation or `$unboxed` worker routing fails.
+fn verify_phase_3b1_client_units(
+    fs: &InMemoryFs,
+    dir: &Path,
+    decoded: &OcmxSummary,
+) -> OlangResult<()> {
+    let mut inline_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Enabled);
+    inline_tbl.insert_summary(decoded);
+    let mut direct_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Disabled);
+    direct_tbl.insert_summary(decoded);
+
+    let client_ml = r"
+module Arg = struct let k = 40 end
+module Inst = Numlib.Make(Arg)
+
+let exercise (x : float) (i32 : int32) (i64 : int64) (nat : nativeint) : float =
+  let w = Numlib.Wrap (Numlib.Wrap 5) in
+  let u = Numlib.unwrap_twice w in
+  let c = Numlib.bump_cell { Numlib.payload = u } in
+  let r = Numlib.unwrap_inl (Numlib.Inl { item = c.Numlib.payload }) in
+  let h = Numlib.call_priv r + Numlib.sum_down 4 0 + Numlib.Sub.Deep.offset 2 + Inst.get 2 in
+  let _ = (Numlib.add_i32 i32 i32, Numlib.add_i64 i64 i64, Numlib.add_nat nat nat, h) in
+  let fn_val = Numlib.Sub.scale in
+  Numlib.fma_rec 3 x 0.0 +. Numlib.Sub.scale x 2.0 +. fn_val x 1.0
+";
+    let (_, client_inline_ir) =
+        compile_virtual_unit(fs, dir, "client_inl", None, client_ml, &inline_tbl)?;
+    let (_, client_direct_ir) =
+        compile_virtual_unit(fs, dir, "client_dir", None, client_ml, &direct_tbl)?;
+    check(
+        client_direct_ir.contains("Numlib__fma_rec$unboxed")
+            && client_direct_ir.contains("Numlib__Sub__scale$unboxed")
+            && client_inline_ir.contains("Numlib__hlp_"),
+        "Downstream callers routed $unboxed worker calls, specialized Numlib.Make(Arg), and inlined helper-calling snippets",
+    )
+}
+
+/// Verifies shared per-class `@__olang_vtable_<Unit>_<Class>` dispatch tables (`0` per-instance
+/// closure or vtable tuple allocations), hidden-slot lexical captures, and cross-module `.ocmx`
+/// single and multiple class inheritance (`inherit OtherMod.cls`, `as super`, `val!`, `initializer`).
+///
+/// # Errors
+/// Returns [`OlangError`] on compilation, `.ocmx` roundtrip, or IR assertion failure.
+#[test]
+fn shared_vtable_and_cross_module_ocmx_class_inheritance_covered() -> OlangResult<()> {
+    let fs = InMemoryFs::new();
+    let dir = PathBuf::from("/vtable_ocmx");
+    let empty_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Enabled);
+
+    let baselib_ml = r"
+class base_pt (x0 : int) = object (self)
+  val mutable x = x0
+  val scale = 2
+  method get_x = x
+  method scaled = x * scale
+  method bump (d : int) = x <- x + d; self#get_x
+  initializer x <- x + 1
+end
+
+module Sub = struct
+  class tagger (bias : int) = object
+    val mutable tag_v = bias
+    method get_tag = tag_v
+    method add_bias (k : int) = k + bias + tag_v
+  end
+end
+";
+    let (_, base_ir) = compile_virtual_unit(&fs, &dir, "baselib", None, baselib_ml, &empty_tbl)?;
+    check(
+        base_ir.contains("__olang_vtable_Baselib_base_pt")
+            && base_ir.contains("__olang_vtable_Baselib_Sub_tagger")
+            && !base_ir.contains("hloml.construct_tuple"),
+        "Baselib emits shared @__olang_vtable_* with zero per-instance vtable tuple allocations",
+    )?;
+
+    let decoded_base = OcmxSummary::read_from_fs(&fs, &dir.join("baselib.ocmx"))?;
+    let has_base_cls = decoded_base
+        .exported_symbols
+        .iter()
+        .any(|s| s.ocaml_name.as_str() == "base_pt" && s.class_layout.is_some());
+    let has_sub_cls = decoded_base
+        .exported_symbols
+        .iter()
+        .any(|s| s.ocaml_name.as_str() == "Sub.tagger" && s.class_layout.is_some());
+    check(
+        has_base_cls && has_sub_cls,
+        "Baselib .ocmx serialized class_layout for base_pt and Sub.tagger",
+    )?;
+
+    let mut ocmx_tbl = ImportedOcmxTable::new(CrossModuleInlineMode::Enabled);
+    ocmx_tbl.insert_summary(&decoded_base);
+
+    let subclient_ml = r"
+module Local = struct
+  class loc_base (m : int) = object
+    val mutable loc_x = m
+    method get_loc = loc_x
+  end
+end
+
+class alias_pt = Baselib.base_pt
+
+class child_pt (n : int) = object (self)
+  inherit Baselib.base_pt (n * 3) as super
+  inherit Baselib.Sub.tagger 10 as tsuper
+  val! mutable x = n + 5
+  val extra = 100
+  method! get_x = super#get_x + tsuper#get_tag + extra
+  initializer x <- x + 2
+end
+
+class loc_child (n : int) = object
+  inherit Local.loc_base n
+  method! get_loc = loc_x + 1
+end
+
+let run_oo (factor : int) : int =
+  let a = new Baselib.base_pt 4 in
+  let b = new alias_pt 5 in
+  let c = new child_pt 6 in
+  let d = new loc_child 7 in
+  let imm1 = object method apply y = y * factor end in
+  let imm2 = object method apply y = y + factor end in
+  let fn_bump = c#bump in
+  a#scaled + b#get_x + c#get_x + c#add_bias 3 + fn_bump 1 + d#get_loc + imm1#apply 2 + imm2#apply 3
+";
+    let (_, sub_ir) = compile_virtual_unit(&fs, &dir, "subclient", None, subclient_ml, &ocmx_tbl)?;
+    check(
+        sub_ir.contains("__olang_vtable_Subclient_child_pt")
+            && sub_ir.contains("__olang_vtable_Subclient_imm_obj")
+            && sub_ir.contains("Baselib__cprep_base_pt")
+            && sub_ir.contains("Baselib__cinit_base_pt")
+            && sub_ir.contains("Baselib__cprep_Sub_tagger")
+            && sub_ir.contains("cmeth_shift_"),
+        "Subclient inherits Baselib.base_pt + Baselib.Sub.tagger via .ocmx cprep/cinit + slot-shifted vtable",
+    )
 }

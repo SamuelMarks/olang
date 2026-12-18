@@ -14,8 +14,8 @@ use olang_types::ocaml_abi::{
     BlockTag, ClosureArity, GcColor, GcHeaderWord, OcamlInt63, PolyVariantTagHash, Wosize,
 };
 
-/// Structured block tag reserved for extensible exception & effect packets (`244 < No_scan_tag`).
-pub const EXN_PACKET_TAG_BYTE: u8 = 244;
+/// Structured block tag marking an in-flight or failed `Lazy.t` suspension (`Forcing_tag = 244`).
+pub const FORCING_TAG_BYTE: u8 = 244;
 /// Continuation fiber block tag (`Cont_tag = 245`).
 pub const CONT_TAG_BYTE: u8 = 245;
 /// Unevaluated lazy thunk block tag (`Lazy_tag = 246`).
@@ -41,6 +41,22 @@ pub const CUSTOM_TAG_BYTE: u8 = 255;
 
 /// Preallocated zero-length `Atom(tag)` table (`257` words so `&table[tag + 1]` has header at `ptr[-1]`).
 static ATOM_WORDS: OnceLock<[u64; 257]> = OnceLock::new();
+
+/// Private static 2-word `[header, field0]` sentinel atom (`GcColor::Three`, `wosize = 0`, `AbstractNoScan`)
+/// representing an empty inline `Weak` or `Ephemeron` slot (`caml_ephe_none`), distinct from every
+/// user-constructible immediate or `Atom(tag)` value.
+static EPHE_NONE_ATOM: [u64; 2] = [(3_u64 << 8) | 0x00FB_u64, 0_u64];
+
+/// Returns the collision-free raw 64-bit word marking an empty inline `Weak` or `Ephemeron` slot.
+///
+/// # Returns
+/// Raw 64-bit pointer to `EPHE_NONE_ATOM[1]` (`LSB == 0`, never allocated or returned by `RuntimeValue::atom`).
+#[must_use]
+pub fn ephe_none_sentinel_raw() -> u64 {
+    // SAFETY: `EPHE_NONE_ATOM` has 2 static `u64` elements; `as_ptr().add(1)` points to `EPHE_NONE_ATOM[1]`.
+    let ptr = unsafe { EPHE_NONE_ATOM.as_ptr().add(1) };
+    u64::try_from(ptr.addr()).unwrap_or(0)
+}
 
 /// Returns a reference to the initialized 257-word static `Atom` table.
 ///

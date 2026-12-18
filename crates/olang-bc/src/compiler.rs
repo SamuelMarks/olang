@@ -5,23 +5,23 @@
 //! ADTs, records, tuples, arrays, pattern matching, `ref` mutation, exceptions, deep algebraic
 //! effects, modules, and functors) into verified [`BytecodeUnit`] artifacts in sub-millisecond time.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use olang_error::OlangResult;
 use olang_ports::fs::FsPort;
 use olang_sema::{
-    SemaConfig, TypedModule,
+    SemaAliasDepsMode, SemaConfig, TypedModule,
     checker::TypeChecker,
     cmi::{format_sig_body_canonical, load_include_ocmi_dirs, module_name_from_path},
     modules::{check_sig_items, check_sig_subsumption, check_struct_items},
-    resolve::{LexicalEnv, SymbolTable, bootstrap_prelude, value_name_key},
+    resolve::{HiddenLookupMode, LexicalEnv, SymbolTable, value_name_key},
     types::{PrimTy, SemSig, Ty, TypeArena},
 };
 use olang_syntax::{
     ast::{
-        AstArena, BoolLit, CallArg, ClassField, Constant, ConstructorHead, DirectionFlag, Expr,
-        FuncParam, FunctionExpr, LetBinding, LocalDeclItem, MatchArm, MatchRhs, ModExpr, ModPath,
+        AstArena, BoolLit, CallArg, Constant, ConstructorHead, DirectionFlag, Expr, FuncParam,
+        FunctionExpr, LetBinding, LocalDeclItem, MatchArm, MatchRhs, ModExpr, ModPath, ModTypeName,
         ModuleBinding, ParamLabel, Pattern, QualIdent, RecFlag, RecModuleBinding, StructItem,
         ValueName,
     },
@@ -33,10 +33,27 @@ use olang_types::{
     span::{ByteOffset, SourceSpan},
 };
 
-use crate::bytecode::{
-    BcConst, BcExport, BcFunction, BcPattern, BinaryOp, BytecodeUnit, Instr, UnaryOp, bc_err,
-    verify_unit,
+use crate::{
+    bytecode::{
+        BcConst, BcExport, BcFunction, BcPattern, BinaryOp, BytecodeUnit, Instr, UnaryOp, bc_err,
+        verify_unit,
+    },
+    stdlib_bc::cached_bc_stdlib_sema_env,
 };
+
+/// OCaml 5.5 class/object hierarchy, extensible-constructor, custom indexing, and signature-sealing compiler helpers.
+#[path = "compiler_oop.rs"]
+mod compiler_oop;
+use compiler_oop::ActiveObjScope;
+
+/// Syntactic tail-call position marker threaded through expression lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TailPos {
+    /// Expression result is returned directly by the enclosing function (`TailCall` / `TailCallMethod` eligible).
+    Tail,
+    /// Expression result is consumed before function return.
+    NonTail,
+}
 
 /// Erased runtime parameter representation (after compile-time `(type a)` removal).
 enum RuntimeParam<'a> {
@@ -62,7 +79,7 @@ enum ArgStepOutcome {
 }
 /// Storage representation of a lexically bound local or captured variable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum VarFlavor {
+pub(crate) enum VarFlavor {
     /// Direct value stored in a local or capture slot.
     Direct,
     /// Recursive mutable `{ contents = v }` heap record cell stored in a local or capture slot.
@@ -71,7 +88,7 @@ enum VarFlavor {
 
 /// Origin of a captured upvalue in an immediately enclosing [`FnBuilder`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptureOrigin {
+pub(crate) enum CaptureOrigin {
     /// Captures local slot `0` of the parent [`FnBuilder`].
     ParentLocal(u16),
     /// Re-captures upvalue index `0` of the parent [`FnBuilder`].
@@ -79,27 +96,27 @@ enum CaptureOrigin {
 }
 
 /// Per-function compilation state on the active function nesting stack.
-struct FnBuilder {
+pub(crate) struct FnBuilder {
     /// Human-readable function name.
-    name: String,
+    pub(crate) name: String,
     /// Positional parameter count.
-    arity: u16,
+    pub(crate) arity: u16,
     /// Emitted bytecode sequence.
-    code: Vec<Instr>,
+    pub(crate) code: Vec<Instr>,
     /// 1-based source line per emitted instruction.
-    line_table: Vec<u32>,
+    pub(crate) line_table: Vec<u32>,
     /// Compiled pattern table for [`Instr::TryMatch`].
-    patterns: Vec<BcPattern>,
+    pub(crate) patterns: Vec<BcPattern>,
     /// Next available local variable slot index.
-    next_local: u16,
+    pub(crate) next_local: u16,
     /// Nested lexical scopes mapping `ident -> (slot, flavor)`.
-    scopes: Vec<BTreeMap<String, (u16, VarFlavor)>>,
+    pub(crate) scopes: Vec<BTreeMap<String, (u16, VarFlavor)>>,
     /// Ordered upvalues `(ident, origin, flavor)` captured from enclosing functions.
-    captures: Vec<(String, CaptureOrigin, VarFlavor)>,
+    pub(crate) captures: Vec<(String, CaptureOrigin, VarFlavor)>,
     /// Debug variable table `(slot, ident)`.
-    local_names: Vec<(u16, String)>,
+    pub(crate) local_names: Vec<(u16, String)>,
     /// Active 1-based source line stamped onto emitted instructions.
-    current_line: u32,
+    pub(crate) current_line: u32,
 }
 
 impl FnBuilder {
@@ -134,7 +151,7 @@ impl FnBuilder {
     ///
     /// # Returns
     /// Allocated local slot index.
-    fn alloc_local(&mut self, debug_name: Option<&str>) -> u16 {
+    pub(crate) fn alloc_local(&mut self, debug_name: Option<&str>) -> u16 {
         let slot = self.next_local;
         self.next_local = self.next_local.saturating_add(1);
         if let Some(name) = debug_name {
@@ -149,7 +166,7 @@ impl FnBuilder {
     /// * `name` - Variable identifier.
     /// * `slot` - Local slot index.
     /// * `flavor` - [`VarFlavor`] (`Direct` vs `RecCell`).
-    fn bind_in_scope(&mut self, name: String, slot: u16, flavor: VarFlavor) {
+    pub(crate) fn bind_in_scope(&mut self, name: String, slot: u16, flavor: VarFlavor) {
         let _ = self
             .scopes
             .last_mut()
@@ -163,7 +180,7 @@ impl FnBuilder {
     ///
     /// # Returns
     /// `Some((slot, flavor))` if locally bound in this function, else `None`.
-    fn lookup_local(&self, name: &str) -> Option<(u16, VarFlavor)> {
+    pub(crate) fn lookup_local(&self, name: &str) -> Option<(u16, VarFlavor)> {
         self.scopes
             .iter()
             .rev()
@@ -177,7 +194,7 @@ impl FnBuilder {
     ///
     /// # Returns
     /// Zero-based PC index of the emitted instruction.
-    fn emit(&mut self, instr: Instr) -> u32 {
+    pub(crate) fn emit(&mut self, instr: Instr) -> u32 {
         let pc = u32::try_from(self.code.len()).unwrap_or(u32::MAX);
         self.code.push(instr);
         self.line_table.push(self.current_line);
@@ -188,7 +205,7 @@ impl FnBuilder {
     ///
     /// # Returns
     /// Next PC as `u32`.
-    fn next_pc(&self) -> u32 {
+    pub(crate) fn next_pc(&self) -> u32 {
         u32::try_from(self.code.len()).unwrap_or(u32::MAX)
     }
 
@@ -197,7 +214,7 @@ impl FnBuilder {
     /// # Arguments
     /// * `patch_pc` - Previously emitted placeholder instruction PC.
     /// * `target_pc` - Resolved branch target PC.
-    fn patch_jump(&mut self, patch_pc: u32, target_pc: u32) {
+    pub(crate) fn patch_jump(&mut self, patch_pc: u32, target_pc: u32) {
         let idx = usize::try_from(patch_pc).unwrap_or(usize::MAX);
         let _ = self.code.get_mut(idx).map(|slot| {
             if let Instr::TryMatch { pat_idx, .. } = *slot {
@@ -231,157 +248,13 @@ impl FnBuilder {
     }
 }
 
-/// Extended `Stdlib` `.mli` declarations (`Printf`, `Option`, `Result`, `Char`, `Bytes`, `Effect` exns, I/O)
-/// registered into `olang-bc`'s semantic environment so standalone bytecode units and REPL phrases
-/// typecheck out of the box without requiring external `-I stdlib` flags.
-const BC_STDLIB_EXTRA_MLI: &str = r"
-val print_string : string -> unit
-val print_float : float -> unit
-val print_char : char -> unit
-val print_newline : unit -> unit
-val prerr_string : string -> unit
-val prerr_endline : string -> unit
-val int_of_string : string -> int
-val int_of_string_opt : string -> int option
-val string_of_float : float -> string
-val string_of_bool : bool -> string
-val int_of_char : char -> int
-val char_of_int : int -> char
-val float_of_int : int -> float
-val int_of_float : float -> int
-val succ : int -> int
-val pred : int -> int
-val abs : int -> int
-val min : 'a -> 'a -> 'a
-val max : 'a -> 'a -> 'a
-val invalid_arg : string -> 'a
-
-module Array : sig
-  val length : 'a array -> int
-  val make : int -> 'a -> 'a array
-  val get : 'a array -> int -> 'a
-  val set : 'a array -> int -> 'a -> unit
-end
-
-module Lazy : sig
-  val force : 'a lazy_t -> 'a
-end
-
-module Printf : sig
-  type ('a, 'b, 'c, 'd, 'e, 'f) format6 =
-    (('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string
-  type ('a, 'b, 'c, 'd) format4 = ('a, 'b, 'c, 'c, 'c, 'd) format6
-  type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4
-  val sprintf : ('a, unit, string) format -> 'a
-  val printf : ('a, unit, unit) format -> 'a
-  val eprintf : ('a, unit, unit) format -> 'a
-end
-
-module Format : sig
-  val sprintf : ('a, unit, string) Printf.format -> 'a
-  val printf : ('a, unit, unit) Printf.format -> 'a
-  val eprintf : ('a, unit, unit) Printf.format -> 'a
-end
-
-module Option : sig
-  val is_none : 'a option -> bool
-  val is_some : 'a option -> bool
-  val value : 'a option -> default:'a -> 'a
-  val get : 'a option -> 'a
-  val map : ('a -> 'b) -> 'a option -> 'b option
-  val bind : 'a option -> ('a -> 'b option) -> 'b option
-end
-
-module Result : sig
-  val is_ok : ('a, 'e) result -> bool
-  val is_error : ('a, 'e) result -> bool
-  val map : ('a -> 'b) -> ('a, 'e) result -> ('b, 'e) result
-  val bind : ('a, 'e) result -> ('a -> ('b, 'e) result) -> ('b, 'e) result
-end
-
-module Char : sig
-  val code : char -> int
-  val chr : int -> char
-end
-
-module Bytes : sig
-  val create : int -> bytes
-  val length : bytes -> int
-  val get : bytes -> int -> char
-  val set : bytes -> int -> char -> unit
-  val to_string : bytes -> string
-  val of_string : string -> bytes
-end
-
-module String : sig
-  val length : string -> int
-  val get : string -> int -> char
-  val sub : string -> int -> int -> string
-  val make : int -> char -> string
-  val concat : string -> string list -> string
-  val trim : string -> string
-  val uppercase_ascii : string -> string
-  val lowercase_ascii : string -> string
-  val equal : string -> string -> bool
-  val compare : string -> string -> int
-end
-
-module List : sig
-  val length : 'a list -> int
-  val hd : 'a list -> 'a
-  val tl : 'a list -> 'a list
-  val rev_append : 'a list -> 'a list -> 'a list
-  val rev : 'a list -> 'a list
-  val append : 'a list -> 'a list -> 'a list
-  val map : ('a -> 'b) -> 'a list -> 'b list
-  val mapi : (int -> 'a -> 'b) -> 'a list -> 'b list
-  val iter : ('a -> unit) -> 'a list -> unit
-  val fold_left : ('acc -> 'a -> 'acc) -> 'acc -> 'a list -> 'acc
-  val fold_right : ('a -> 'acc -> 'acc) -> 'a list -> 'acc -> 'acc
-  val filter : ('a -> bool) -> 'a list -> 'a list
-  val filter_map : ('a -> 'b option) -> 'a list -> 'b list
-  val concat : 'a list list -> 'a list
-  val flatten : 'a list list -> 'a list
-  val nth : 'a list -> int -> 'a
-  val nth_opt : 'a list -> int -> 'a option
-  val init : int -> (int -> 'a) -> 'a list
-  val exists : ('a -> bool) -> 'a list -> bool
-  val for_all : ('a -> bool) -> 'a list -> bool
-  val mem : 'a -> 'a list -> bool
-  val find_opt : ('a -> bool) -> 'a list -> 'a option
-  val assoc_opt : 'a -> ('a * 'b) list -> 'b option
-end
-
-module Effect : sig
-  type 'a t = 'a Effect.t = ..
-  exception Unhandled : 'a t -> exn
-  exception Continuation_already_resumed
-  val perform : 'a t -> 'a
-  module Deep : sig
-    type ('a, 'b) continuation = ('a, 'b) Effect.Deep.continuation
-    type ('a, 'b) effect_handler = ('a, 'b) Effect.Deep.effect_handler = {
-      retc : 'a -> 'b;
-      exnc : exn -> 'b;
-      effc : 'c. 'c Effect.t -> (('c, 'b) continuation -> 'b) option;
-    }
-    type 'a try_handler = {
-      effc : 'c. 'c Effect.t -> (('c, 'a) continuation -> 'a) option;
-    }
-    val match_with : ('a -> 'b) -> 'a -> ('b, 'c) effect_handler -> 'c
-    val try_with : ('a -> 'b) -> 'a -> 'b try_handler -> 'b
-    val continue : ('a, 'b) continuation -> 'a -> 'b
-    val discontinue : ('a, 'b) continuation -> exn -> 'b
-  end
-end
-";
-
-/// Typechecks an OCaml 5.5 `.ml` unit with `olang-bc`'s full `Stdlib` (`Printf`, `Option`, `Result`, `Bytes`, `Effect`) prelude.
+/// Typechecks an OCaml 5.5 `.ml` unit with `olang-bc`'s full 80-module `Stdlib` prelude.
 ///
 /// # Arguments
 /// * `file` - Source `.ml` file path.
 /// * `raw_source` - UTF-8 OCaml implementation text.
-/// * `config` - [`SemaConfig`] (`-I` search directories).
-/// * `fs` - Optional [`FsPort`] for `.ocmi` and sibling `.mli` lookup.
+/// * `config` - [`SemaConfig`] (`-I` and `-H` search directories, `-w`, `-warn-error`, `-no-alias-deps`).
+/// * `fs` - Optional [`FsPort`] for `.ocmi`/`.cmi` and sibling `.mli` lookup.
 ///
 /// # Returns
 /// Elaborated [`TypedModule`].
@@ -394,44 +267,81 @@ pub fn check_bc_implementation(
     config: &SemaConfig,
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
+    check_bc_implementation_with_opens(file, raw_source, config, &[], fs)
+}
+
+/// Typechecks an OCaml 5.5 `.ml` unit with `olang-bc`'s 80-module `Stdlib` prelude and `-open <Mod>` modules.
+///
+/// Enforces sibling `<stem>.mli` signature subsumption unconditionally whenever `fs` has `<stem>.mli`.
+///
+/// # Arguments
+/// * `file` - Source `.ml` file path.
+/// * `raw_source` - UTF-8 OCaml implementation text.
+/// * `config` - [`SemaConfig`] (`-I`, `-H`, `-w`, `-warn-error`, `-no-alias-deps`).
+/// * `open_modules` - Ordered `-open <Module>` names implicitly opened before typechecking.
+/// * `fs` - Optional [`FsPort`] for `.ocmi`/`.cmi` and sibling `.mli` lookup.
+///
+/// # Returns
+/// Elaborated [`TypedModule`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on syntax, resolution, type, warning-error, or `.mli` mismatch errors.
+pub fn check_bc_implementation_with_opens(
+    file: &Path,
+    raw_source: &str,
+    config: &SemaConfig,
+    open_modules: &[String],
+    fs: Option<&dyn FsPort>,
+) -> OlangResult<TypedModule> {
     let (unit, source_map) = parse_implementation_with_source_map(file, raw_source)?;
     let unit_name = module_name_from_path(file);
-    let mut arena = TypeArena::new();
-    let mut env = LexicalEnv::new();
-    bootstrap_prelude(&mut arena, &mut env);
-
-    let (extra_iface, extra_sm) =
-        parse_interface_with_source_map(Path::new("<bc_stdlib>.mli"), BC_STDLIB_EXTRA_MLI)?;
-    let mut extra_syms = SymbolTable::new();
-    let extra_body = {
-        let mut tc = TypeChecker::new(
-            &extra_iface.arena,
-            &extra_sm,
-            &mut arena,
-            &mut env,
-            &mut extra_syms,
-        );
-        check_sig_items(&mut tc, &extra_iface.items)?
-    };
-    env.open_sig_body(&extra_body);
+    let (mut arena, mut env) = cached_bc_stdlib_sema_env()?.clone();
 
     if let Some(fs_port) = fs {
-        let _ = load_include_ocmi_dirs(&config.include_dirs, fs_port, &mut arena, &mut env)?;
+        load_bc_include_and_hidden_dirs(config, fs_port, &mut arena, &mut env)?;
     }
+    open_requested_modules(open_modules, &arena, &mut env)?;
     let external_modules = env.root_module_sigs();
 
     let mut symbols = SymbolTable::new();
-    let (mut sig_body, expr_types, warnings, mut mli_coercion) = {
+    let (
+        mut sig_body,
+        expr_types,
+        erased_optional_args,
+        pat_types,
+        resolved_index_ops,
+        format_gadt_ast,
+        scope_snapshots,
+        docstrings,
+        warnings,
+        mut mli_coercion,
+    ) = {
         let mut tc = TypeChecker::new(&unit.arena, &source_map, &mut arena, &mut env, &mut symbols);
+        tc.warning_filters = config.warning_filters;
+        tc.alias_deps = if unit_name == "Stdlib" {
+            SemaAliasDepsMode::NoAliasDeps
+        } else {
+            config.alias_deps
+        };
         let body = check_struct_items(&mut tc, &unit.items)?;
-        (body, tc.expr_types, tc.warnings, None)
+        (
+            body,
+            tc.expr_types,
+            tc.erased_optional_args,
+            tc.pat_types,
+            tc.resolved_index_ops,
+            tc.format_gadt_ast,
+            tc.scope_snapshots,
+            tc.docstrings,
+            tc.warnings,
+            None,
+        )
     };
     let impl_sig_id = arena.alloc_sig(SemSig::Structure(Box::new(sig_body.clone())));
     let mut final_sig_id = impl_sig_id;
 
     let mli_candidate = file.with_extension("mli");
     if let Some(fs_port) = fs
-        && !config.include_dirs.is_empty()
         && fs_port.exists(&mli_candidate)
     {
         let mli_src = fs_port.read_to_string(&mli_candidate)?;
@@ -445,6 +355,7 @@ pub fn check_bc_implementation(
                 &mut env,
                 &mut mli_syms,
             );
+            tc.warning_filters = config.warning_filters;
             let b = check_sig_items(&mut tc, &mli_unit.items)?;
             let target_sig = tc.arena.alloc_sig(SemSig::Structure(Box::new(b.clone())));
             let zero_span = SourceSpan::from_ordered(ByteOffset::new(0), 0);
@@ -463,10 +374,165 @@ pub fn check_bc_implementation(
         sig_body,
         external_modules,
         expr_types,
+        erased_optional_args,
+        pat_types,
+        resolved_index_ops,
+        format_gadt_ast,
+        scope_snapshots,
+        docstrings,
         mli_coercion,
         symbols,
         warnings,
         ast_unit: Some(unit),
+        source_map,
+    })
+}
+
+/// Loads `-H` hidden transitive `.ocmi`/`.cmi` directories and `-I` visible directories into `(arena, env)`.
+///
+/// # Arguments
+/// * `config` - [`SemaConfig`] holding `include_dirs` and `hidden_include_dirs`.
+/// * `fs_port` - [`FsPort`] implementation.
+/// * `arena` - Mutable [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on corrupt `.ocmi`/`.cmi` artifacts or digest conflicts.
+fn load_bc_include_and_hidden_dirs(
+    config: &SemaConfig,
+    fs_port: &dyn FsPort,
+    arena: &mut TypeArena,
+    env: &mut LexicalEnv,
+) -> OlangResult<()> {
+    if !config.hidden_include_dirs.is_empty() {
+        let baseline = env.root_module_sigs();
+        let mut hidden_scratch = env.clone();
+        let _ = load_include_ocmi_dirs(
+            &config.hidden_include_dirs,
+            fs_port,
+            arena,
+            &mut hidden_scratch,
+        )?;
+        for (mname, sig_id) in hidden_scratch.root_module_sigs() {
+            if baseline.get(&mname) != Some(&sig_id) {
+                let st = arena.fresh_stamp();
+                env.insert_hidden_module(mname, st, sig_id);
+            }
+        }
+    }
+    env.set_hidden_lookup_mode(HiddenLookupMode::Enabled);
+    let load_res = load_include_ocmi_dirs(&config.include_dirs, fs_port, arena, env);
+    env.set_hidden_lookup_mode(HiddenLookupMode::Disabled);
+    let _ = load_res?;
+    Ok(())
+}
+
+/// Extracts the [`olang_sema::types::ModuleSigBody`] of `sem` when it is a [`SemSig::Structure`].
+///
+/// # Arguments
+/// * `sem` - Elaborated [`SemSig`].
+///
+/// # Returns
+/// `Some(&ModuleSigBody)` for structure modules, `None` for functors.
+pub(crate) const fn structure_sig_body(sem: &SemSig) -> Option<&olang_sema::types::ModuleSigBody> {
+    match sem {
+        SemSig::Structure(body) => Some(body),
+        SemSig::Functor { .. } => None,
+    }
+}
+
+/// Implicitly opens each `-open <Mod>` module signature into `env`.
+///
+/// # Arguments
+/// * `open_modules` - Module names passed via `-open`.
+/// * `arena` - Active [`TypeArena`].
+/// * `env` - Mutable [`LexicalEnv`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if a requested `-open` module is not found.
+fn open_requested_modules(
+    open_modules: &[String],
+    arena: &TypeArena,
+    env: &mut LexicalEnv,
+) -> OlangResult<()> {
+    let roots = env.root_module_sigs();
+    for mname in open_modules {
+        let Some(&sid) = roots.get(mname) else {
+            return Err(bc_err(
+                "olangc",
+                format!("unbound module '{mname}' in -open"),
+            ));
+        };
+        let _ = arena
+            .get_sig(sid)
+            .ok()
+            .and_then(structure_sig_body)
+            .map(|sbody| env.open_sig_body(sbody));
+    }
+    Ok(())
+}
+
+/// Typechecks an OCaml 5.5 `.mli` interface unit using `olang-bc`'s 80-module `Stdlib` prelude.
+///
+/// # Arguments
+/// * `file` - Interface `.mli` file path.
+/// * `raw_source` - UTF-8 OCaml interface text.
+/// * `config` - [`SemaConfig`] (`-I`, `-H`, `-w`, `-warn-error`).
+/// * `open_modules` - Ordered `-open <Module>` names.
+/// * `fs` - Optional [`FsPort`] for `.ocmi`/`.cmi` lookup.
+///
+/// # Returns
+/// Elaborated interface [`TypedModule`] (`ast_unit == None`).
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on syntax or interface elaboration errors.
+pub fn check_bc_interface_with_opens(
+    file: &Path,
+    raw_source: &str,
+    config: &SemaConfig,
+    open_modules: &[String],
+    fs: Option<&dyn FsPort>,
+) -> OlangResult<TypedModule> {
+    let (iface_unit, source_map) = parse_interface_with_source_map(file, raw_source)?;
+    let unit_name = module_name_from_path(file);
+    let (mut arena, mut env) = cached_bc_stdlib_sema_env()?.clone();
+    if let Some(fs_port) = fs {
+        load_bc_include_and_hidden_dirs(config, fs_port, &mut arena, &mut env)?;
+    }
+    open_requested_modules(open_modules, &arena, &mut env)?;
+    let external_modules = env.root_module_sigs();
+
+    let mut symbols = SymbolTable::new();
+    let (sig_body, docstrings, warnings) = {
+        let mut tc = TypeChecker::new(
+            &iface_unit.arena,
+            &source_map,
+            &mut arena,
+            &mut env,
+            &mut symbols,
+        );
+        tc.warning_filters = config.warning_filters;
+        let body = check_sig_items(&mut tc, &iface_unit.items)?;
+        (body, tc.docstrings, tc.warnings)
+    };
+    let unit_sig = arena.alloc_sig(SemSig::Structure(Box::new(sig_body.clone())));
+    Ok(TypedModule {
+        unit_name,
+        arena,
+        unit_sig,
+        sig_body,
+        external_modules,
+        expr_types: BTreeMap::new(),
+        erased_optional_args: BTreeMap::new(),
+        pat_types: BTreeMap::new(),
+        resolved_index_ops: BTreeMap::new(),
+        format_gadt_ast: BTreeMap::new(),
+        scope_snapshots: Vec::new(),
+        docstrings,
+        mli_coercion: None,
+        symbols,
+        warnings,
+        ast_unit: None,
         source_map,
     })
 }
@@ -490,8 +556,32 @@ pub fn compile_source_to_unit(
     config: &SemaConfig,
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<BytecodeUnit> {
-    let typed = check_bc_implementation(file, raw_source, config, fs)?;
-    compile_typed_module(&typed, file)
+    compile_source_to_unit_with_opens(file, raw_source, config, &[], fs)
+}
+
+/// Parses, type-checks (with `-open <Mod>` modules), compiles, and verifies an OCaml `.ml` unit.
+///
+/// # Arguments
+/// * `file` - Source `.ml` file path.
+/// * `raw_source` - UTF-8 OCaml 5.5 source text.
+/// * `config` - [`SemaConfig`] (`-I`, `-H`, `-w`, `-warn-error`, `-no-alias-deps`).
+/// * `open_modules` - Ordered `-open <Module>` names.
+/// * `fs` - Optional [`FsPort`] for `.ocmi`/`.cmi` and sibling `.mli` lookup.
+///
+/// # Returns
+/// Verified [`BytecodeUnit`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on syntax, semantic, lowering, or verification errors.
+pub fn compile_source_to_unit_with_opens(
+    file: &Path,
+    raw_source: &str,
+    config: &SemaConfig,
+    open_modules: &[String],
+    fs: Option<&dyn FsPort>,
+) -> OlangResult<BytecodeUnit> {
+    let typed = check_bc_implementation_with_opens(file, raw_source, config, open_modules, fs)?;
+    compile_typed_module_with_opens(&typed, file, open_modules)
 }
 
 /// Compiles a pre-typechecked [`TypedModule`] into a verified [`BytecodeUnit`].
@@ -506,7 +596,27 @@ pub fn compile_source_to_unit(
 /// # Errors
 /// Returns [`olang_error::OlangError`] if `typed` lacks an implementation AST or fails lowering/verification.
 pub fn compile_typed_module(typed: &TypedModule, source_path: &Path) -> OlangResult<BytecodeUnit> {
-    compile_typed_slice(typed, source_path, 0)
+    compile_typed_slice_with_opens(typed, source_path, 0, &[])
+}
+
+/// Compiles a pre-typechecked [`TypedModule`] into a verified [`BytecodeUnit`] with runtime `-open` modules.
+///
+/// # Arguments
+/// * `typed` - Decorated [`TypedModule`] produced by `olang-sema`.
+/// * `source_path` - Originating `.ml` path.
+/// * `open_modules` - Ordered `-open <Mod>` modules imported at unit startup.
+///
+/// # Returns
+/// Verified [`BytecodeUnit`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if `typed` lacks an implementation AST or fails lowering/verification.
+pub fn compile_typed_module_with_opens(
+    typed: &TypedModule,
+    source_path: &Path,
+    open_modules: &[String],
+) -> OlangResult<BytecodeUnit> {
+    compile_typed_slice_with_opens(typed, source_path, 0, open_modules)
 }
 
 /// Compiles top-level items `item_start_idx..` of `typed` into a verified [`BytecodeUnit`].
@@ -529,6 +639,28 @@ pub fn compile_typed_slice(
     source_path: &Path,
     item_start_idx: usize,
 ) -> OlangResult<BytecodeUnit> {
+    compile_typed_slice_with_opens(typed, source_path, item_start_idx, &[])
+}
+
+/// Compiles top-level items `item_start_idx..` of `typed` with optional runtime `-open` module imports.
+///
+/// # Arguments
+/// * `typed` - Decorated [`TypedModule`].
+/// * `source_path` - Source path label.
+/// * `item_start_idx` - Starting index into `unit.items`.
+/// * `open_modules` - Ordered `-open <Mod>` modules imported before `items_slice`.
+///
+/// # Returns
+/// Verified [`BytecodeUnit`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on missing implementation AST, lowering error, or verification failure.
+fn compile_typed_slice_with_opens(
+    typed: &TypedModule,
+    source_path: &Path,
+    item_start_idx: usize,
+    open_modules: &[String],
+) -> OlangResult<BytecodeUnit> {
     let Some(ast_unit) = &typed.ast_unit else {
         return Err(bc_err(
             &source_path.display().to_string(),
@@ -542,7 +674,7 @@ pub fn compile_typed_slice(
 
     let mut compiler = UnitCompiler::new(source_path, typed, &ast_unit.arena, &typed.source_map);
     let items_slice = ast_unit.items.get(item_start_idx..).unwrap_or(&[]);
-    compiler.compile_unit_init(items_slice)?;
+    compiler.compile_unit_init(items_slice, open_modules)?;
     let unit = compiler.into_unit(
         typed.unit_name.clone(),
         canonical_signature,
@@ -578,31 +710,41 @@ fn collect_unit_exports(typed: &TypedModule) -> Vec<BcExport> {
 
 /// Destination mode for `struct` / top-level item bindings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StructTarget {
+pub(crate) enum StructTarget {
     /// Top-level unit initializer storing bindings into unit globals.
     TopLevelUnit,
-    /// Nested `struct ... end` collecting bindings into locals for [`Instr::MakeModule`].
-    NestedModule,
+    /// Nested `struct ... end` merging bindings into local accumulator slot `acc_slot`.
+    NestedModule(u16),
+    /// Local `let module ... in` / `let class ... in` binding only in the active lexical scope.
+    LocalScopeOnly,
 }
 
 /// Single-unit AST-to-bytecode lowering context.
-struct UnitCompiler<'a> {
+pub(crate) struct UnitCompiler<'a> {
     /// Source file path string.
-    source_file: String,
+    pub(crate) source_file: String,
     /// Borrowed semantic [`TypedModule`] for labeled/optional call signature inspection.
-    typed: &'a TypedModule,
+    pub(crate) typed: &'a TypedModule,
     /// Borrowed surface [`AstArena`].
-    arena: &'a AstArena,
+    pub(crate) arena: &'a AstArena,
     /// Borrowed [`SourceMap`] for 1-based logical line stamping.
-    source_map: &'a SourceMap,
+    pub(crate) source_map: &'a SourceMap,
     /// Deduplicated constant pool.
-    constants: Vec<BcConst>,
+    pub(crate) constants: Vec<BcConst>,
     /// Fast string-constant lookup cache (`string -> const_idx`).
-    string_pool: BTreeMap<String, u32>,
+    pub(crate) string_pool: BTreeMap<String, u32>,
     /// Completed [`BcFunction`] pool (`Some` once finalized, `None` while still on `fn_stack`).
-    functions: Vec<Option<BcFunction>>,
+    pub(crate) functions: Vec<Option<BcFunction>>,
     /// Active nested [`FnBuilder`] stack (`(func_id, builder)`).
-    fn_stack: Vec<(u32, FnBuilder)>,
+    pub(crate) fn_stack: Vec<(u32, FnBuilder)>,
+    /// Stack of enclosing `object ... end` / `class` bodies for `self`, `super`, and `val` access.
+    obj_stack: Vec<ActiveObjScope>,
+    /// Class keys (`"cls#<name>"`) taking zero value arguments (auto-instantiated by `new <name>`).
+    pub(crate) zero_arg_classes: BTreeSet<String>,
+    /// Local `module type S = sig ... end` exported identifier tables for runtime [`Instr::SealModule`].
+    pub(crate) mod_type_exports: BTreeMap<String, Vec<String>>,
+    /// Monotonic static class identifier counter for [`Instr::MakeObject`].
+    pub(crate) next_class_id: u32,
 }
 
 impl<'a> UnitCompiler<'a> {
@@ -631,7 +773,21 @@ impl<'a> UnitCompiler<'a> {
             string_pool: BTreeMap::new(),
             functions: Vec::new(),
             fn_stack: Vec::new(),
+            obj_stack: Vec::new(),
+            zero_arg_classes: BTreeSet::new(),
+            mod_type_exports: BTreeMap::new(),
+            next_class_id: 1,
         }
+    }
+
+    /// Allocates a fresh static `class_id` for [`Instr::MakeObject`].
+    ///
+    /// # Returns
+    /// Monotonic `u32` class ID.
+    pub(crate) const fn fresh_class_id(&mut self) -> u32 {
+        let id = self.next_class_id;
+        self.next_class_id = self.next_class_id.saturating_add(1);
+        id
     }
 
     /// Finalizes into a [`BytecodeUnit`].
@@ -672,7 +828,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Returns
     /// Reserved `func_id`.
-    fn begin_function(&mut self, name: impl Into<String>, arity: u16, line: u32) -> u32 {
+    pub(crate) fn begin_function(&mut self, name: impl Into<String>, arity: u16, line: u32) -> u32 {
         let id = u32::try_from(self.functions.len()).unwrap_or(u32::MAX);
         self.functions.push(None);
         self.fn_stack.push((id, FnBuilder::new(name, arity, line)));
@@ -683,7 +839,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Returns
     /// Pair `(func_id, captures)`.
-    fn end_function(&mut self) -> (u32, Vec<(String, CaptureOrigin, VarFlavor)>) {
+    pub(crate) fn end_function(&mut self) -> (u32, Vec<(String, CaptureOrigin, VarFlavor)>) {
         self.fn_stack
             .pop()
             .map_or((0, Vec::new()), |(id, builder)| {
@@ -704,7 +860,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError::BytecodeExecution`] if the function stack is empty.
-    fn cur(&mut self) -> OlangResult<&mut FnBuilder> {
+    pub(crate) fn cur(&mut self) -> OlangResult<&mut FnBuilder> {
         self.fn_stack
             .last_mut()
             .map(|(_, b)| b)
@@ -718,7 +874,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Arguments
     /// * `span` - AST node [`SourceSpan`].
-    fn set_span(&mut self, span: SourceSpan) {
+    pub(crate) fn set_span(&mut self, span: SourceSpan) {
         let loc = self.source_map.resolve_offset(span.start());
         let ln = u32::try_from(loc.line.get()).unwrap_or(1);
         let _ = self
@@ -734,7 +890,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Returns
     /// Constant pool index.
-    fn add_const(&mut self, c: BcConst) -> u32 {
+    pub(crate) fn add_const(&mut self, c: BcConst) -> u32 {
         if let BcConst::String(s) = &c
             && let Some(&existing) = self.string_pool.get(s)
         {
@@ -758,7 +914,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Returns
     /// Constant pool index.
-    fn add_str(&mut self, s: &str) -> u32 {
+    pub(crate) fn add_str(&mut self, s: &str) -> u32 {
         self.add_const(BcConst::String(s.to_owned()))
     }
 
@@ -766,25 +922,32 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Arguments
     /// * `items` - Top-level structure item IDs.
+    /// * `open_modules` - Ordered `-open <Mod>` modules imported before `items`.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on AST lookup or lowering errors.
-    fn compile_unit_init(&mut self, items: &[StructItemId]) -> OlangResult<()> {
+    fn compile_unit_init(
+        &mut self,
+        items: &[StructItemId],
+        open_modules: &[String],
+    ) -> OlangResult<()> {
         let _ = self.begin_function("__init", 0, 1);
+        for m in open_modules {
+            if m != &self.typed.unit_name {
+                let midx = self.add_str(m);
+                self.cur()?.emit(Instr::LoadGlobal(midx));
+                self.cur()?.emit(Instr::OpenModule);
+            }
+        }
         if items.is_empty() {
             let unit_c = self.add_const(BcConst::Unit);
             self.cur()?.emit(Instr::Const(unit_c));
         } else {
-            let mut module_bindings = Vec::new();
             for (idx, &item_id) in items.iter().enumerate() {
                 if idx > 0 {
                     self.cur()?.emit(Instr::Pop);
                 }
-                self.compile_struct_item(
-                    item_id,
-                    StructTarget::TopLevelUnit,
-                    &mut module_bindings,
-                )?;
+                self.compile_struct_item(item_id, StructTarget::TopLevelUnit)?;
             }
         }
         self.cur()?.emit(Instr::Return);
@@ -792,14 +955,42 @@ impl<'a> UnitCompiler<'a> {
         Ok(())
     }
 
-    /// Resolves an unqualified variable `name` in the active function (local, capture, or global) and pushes its value.
+    /// Resolves an unqualified variable `name` (checking inner locals, object instance variables,
+    /// lexical upvalues, local `open`/`include` module overlays, and unit/shared globals).
     ///
     /// # Arguments
     /// * `name` - Variable or operator identifier.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] if the active function stack is empty.
-    fn emit_load_var(&mut self, name: &str) -> OlangResult<()> {
+    pub(crate) fn emit_load_var(&mut self, name: &str) -> OlangResult<()> {
+        if let Some(obj_meta) = self.obj_stack.last().cloned()
+            && !self.is_bound_below_fn_depth(name, obj_meta.owner_fn_depth)
+        {
+            if obj_meta.inst_vars.contains(name) {
+                self.emit_load_var_raw("__self")?;
+                let fidx = self.add_str(name);
+                self.cur()?.emit(Instr::GetObjField(fidx));
+                return Ok(());
+            }
+            if obj_meta.has_inherit && !self.is_lexically_bound(name) {
+                self.emit_load_var_raw("__self")?;
+                let fidx = self.add_str(name);
+                self.cur()?.emit(Instr::LoadObjFieldOrGlobal(fidx));
+                return Ok(());
+            }
+        }
+        self.emit_load_var_raw(name)
+    }
+
+    /// Resolves `name` across locals, upvalues, `"__open_env"` overlays, and globals without object-field interception.
+    ///
+    /// # Arguments
+    /// * `name` - Internal or surface identifier.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] if the active function stack is empty.
+    pub(crate) fn emit_load_var_raw(&mut self, name: &str) -> OlangResult<()> {
         let contents_idx = self.add_str("contents");
         if let Some((slot, flavor)) = self.cur()?.lookup_local(name) {
             self.cur()?.emit(Instr::LoadLocal(slot));
@@ -817,8 +1008,29 @@ impl<'a> UnitCompiler<'a> {
             return Ok(());
         }
         let g_idx = self.add_str(name);
-        self.cur()?.emit(Instr::LoadGlobal(g_idx));
+        if self.is_lexically_bound("__open_env") {
+            self.emit_load_var_raw("__open_env")?;
+            self.cur()?.emit(Instr::LoadScopedGlobal(g_idx));
+        } else {
+            self.cur()?.emit(Instr::LoadGlobal(g_idx));
+        }
         Ok(())
+    }
+
+    /// Checks whether `name` is bound in a function strictly deeper than `owner_fn_depth` (or in the method's own locals).
+    ///
+    /// # Arguments
+    /// * `name` - Variable identifier.
+    /// * `owner_fn_depth` - `fn_stack.len()` of the enclosing `object ... end` builder.
+    ///
+    /// # Returns
+    /// `true` if a method parameter or inner `let` shadows an object `val`.
+    fn is_bound_below_fn_depth(&self, name: &str, owner_fn_depth: usize) -> bool {
+        self.fn_stack
+            .get(owner_fn_depth..)
+            .unwrap_or(&[])
+            .iter()
+            .any(|(_, b)| b.lookup_local(name).is_some())
     }
 
     /// Reports whether `name` is locally bound or captured from an enclosing scope (shadowing stdlib).
@@ -828,7 +1040,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Returns
     /// `true` if `name` resolves to a local or upvalue in `self.fn_stack`.
-    fn is_lexically_bound(&self, name: &str) -> bool {
+    pub(crate) fn is_lexically_bound(&self, name: &str) -> bool {
         self.fn_stack
             .iter()
             .rev()
@@ -882,7 +1094,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] if no parent function is active.
-    fn emit_closure_creation(
+    pub(crate) fn emit_closure_creation(
         &mut self,
         func_id: u32,
         captures: &[(String, CaptureOrigin, VarFlavor)],
@@ -909,8 +1121,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Arguments
     /// * `item_id` - Structure item handle.
-    /// * `target` - [`StructTarget`] (`TopLevelUnit` vs `NestedModule`).
-    /// * `mod_exports` - Accumulator of `(export_name, local_slot)` when `target == NestedModule`.
+    /// * `target` - [`StructTarget`] (`TopLevelUnit`, `NestedModule`, or `LocalScopeOnly`).
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on AST or lowering errors.
@@ -918,7 +1129,6 @@ impl<'a> UnitCompiler<'a> {
         &mut self,
         item_id: StructItemId,
         target: StructTarget,
-        mod_exports: &mut Vec<(String, u16)>,
     ) -> OlangResult<()> {
         let node = self.arena.get(item_id)?;
         self.set_span(node.span);
@@ -929,41 +1139,52 @@ impl<'a> UnitCompiler<'a> {
             }
             StructItem::Value { rec_flag, bindings } => {
                 let bound = self.compile_let_group(*rec_flag, bindings)?;
-                self.export_struct_bindings(&bound, target, mod_exports)?;
+                self.export_struct_bindings(&bound, target)?;
                 self.cur()?.emit(Instr::Const(unit_c));
             }
             StructItem::External(ext) => {
                 let name = value_name_key(&ext.name);
-                let prim = ext.primitives.first().map_or(name.as_str(), String::as_str);
-                let p_idx = self.add_str(prim);
-                self.cur()?.emit(Instr::LoadGlobal(p_idx));
-                let slot = self.cur()?.alloc_local(Some(&name));
-                self.cur()?.emit(Instr::StoreLocal(slot));
-                self.cur()?
-                    .bind_in_scope(name.clone(), slot, VarFlavor::Direct);
-                self.export_struct_bindings(&[(name, slot)], target, mod_exports)?;
+                let prim = ext.primitives.first().cloned().unwrap_or_default();
+                self.compile_external_decl(name, ext.ty, &prim, target)?;
                 self.cur()?.emit(Instr::Const(unit_c));
             }
             StructItem::Module(mb) => {
-                self.compile_module_binding(mb, target, mod_exports)?;
+                self.compile_module_binding(mb, target)?;
                 self.cur()?.emit(Instr::Const(unit_c));
             }
             StructItem::RecModule(recs) => {
-                self.compile_rec_modules(recs, target, mod_exports)?;
+                self.compile_rec_modules(recs, target)?;
                 self.cur()?.emit(Instr::Const(unit_c));
             }
-            StructItem::Open { expr, .. } | StructItem::Include(expr) => {
-                self.compile_mod_expr(*expr)?;
-                self.cur()?.emit(Instr::OpenModule);
+            StructItem::Open { expr, .. } => {
+                self.compile_open_mod_expr(*expr, target)?;
                 self.cur()?.emit(Instr::Const(unit_c));
             }
-            StructItem::Type { .. }
-            | StructItem::TypeExt(_)
-            | StructItem::Exception(_)
-            | StructItem::ModuleType { .. }
-            | StructItem::Class(_)
-            | StructItem::ClassType(_)
-            | StructItem::FloatingAttr(_) => {
+            StructItem::Include(expr) => {
+                self.compile_include_mod_expr(*expr, target)?;
+                self.cur()?.emit(Instr::Const(unit_c));
+            }
+            StructItem::Exception(ed) => {
+                self.compile_exception_decl(ed, target)?;
+                self.cur()?.emit(Instr::Const(unit_c));
+            }
+            StructItem::TypeExt(te) => {
+                self.compile_type_extension(te, target)?;
+                self.cur()?.emit(Instr::Const(unit_c));
+            }
+            StructItem::Class(decls) => {
+                self.compile_class_group(decls, target)?;
+                self.cur()?.emit(Instr::Const(unit_c));
+            }
+            StructItem::ModuleType { name, sig_ty, .. } => {
+                let mname = match name {
+                    ModTypeName::Upper(u) => u.as_str(),
+                    ModTypeName::Lower(l) => l.as_str(),
+                };
+                self.record_mod_type_decl(mname, *sig_ty);
+                self.cur()?.emit(Instr::Const(unit_c));
+            }
+            StructItem::Type { .. } | StructItem::ClassType(_) | StructItem::FloatingAttr(_) => {
                 self.cur()?.emit(Instr::Const(unit_c));
             }
             StructItem::Extension { name, .. } => {
@@ -976,42 +1197,126 @@ impl<'a> UnitCompiler<'a> {
         Ok(())
     }
 
-    /// Publishes `(name, slot)` bindings to unit globals or records them for [`Instr::MakeModule`].
+    /// Merges a module on top of the stack into the local `"__open_env"` lexical overlay slot.
     ///
     /// # Arguments
-    /// * `bound` - Newly bound `(ident, local_slot)` pairs.
-    /// * `target` - [`StructTarget`].
-    /// * `mod_exports` - Nested module field accumulator.
+    /// * `mod_slot` - Local slot holding the evaluated [`crate::vm::VmValue::Module`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] if the active function stack is empty.
-    fn export_struct_bindings(
+    fn merge_into_local_open_overlay(&mut self, mod_slot: u16) -> OlangResult<()> {
+        if self.is_lexically_bound("__open_env") {
+            self.emit_load_var_raw("__open_env")?;
+            self.cur()?.emit(Instr::LoadLocal(mod_slot));
+            self.cur()?.emit(Instr::MergeModules);
+        } else {
+            self.cur()?.emit(Instr::LoadLocal(mod_slot));
+        }
+        let env_slot = self.cur()?.alloc_local(None);
+        self.cur()?.emit(Instr::StoreLocal(env_slot));
+        self.cur()?
+            .bind_in_scope(String::from("__open_env"), env_slot, VarFlavor::Direct);
+        Ok(())
+    }
+
+    /// Compiles `open ModExpr` for top-level units, nested structures, and local `let open` blocks.
+    ///
+    /// # Arguments
+    /// * `expr` - Opened [`ModExprId`].
+    /// * `target` - Enclosing [`StructTarget`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on lowering failure.
+    fn compile_open_mod_expr(&mut self, expr: ModExprId, target: StructTarget) -> OlangResult<()> {
+        self.compile_mod_expr(expr)?;
+        if target == StructTarget::TopLevelUnit {
+            self.cur()?.emit(Instr::OpenModule);
+        } else {
+            let mslot = self.cur()?.alloc_local(None);
+            self.cur()?.emit(Instr::StoreLocal(mslot));
+            self.merge_into_local_open_overlay(mslot)?;
+        }
+        Ok(())
+    }
+
+    /// Compiles `include ModExpr`, merging all runtime bindings into both the local scope and any enclosing `struct ... end`.
+    ///
+    /// # Arguments
+    /// * `expr` - Included [`ModExprId`].
+    /// * `target` - Enclosing [`StructTarget`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on lowering failure.
+    fn compile_include_mod_expr(
         &mut self,
-        bound: &[(String, u16)],
+        expr: ModExprId,
         target: StructTarget,
-        mod_exports: &mut Vec<(String, u16)>,
     ) -> OlangResult<()> {
-        for (name, slot) in bound {
-            match target {
-                StructTarget::TopLevelUnit => {
-                    let g_idx = self.add_str(name);
-                    self.cur()?.emit(Instr::LoadLocal(*slot));
-                    self.cur()?.emit(Instr::StoreGlobal(g_idx));
-                }
-                StructTarget::NestedModule => {
-                    mod_exports.push((name.clone(), *slot));
-                }
+        self.compile_mod_expr(expr)?;
+        let inc_slot = self.cur()?.alloc_local(None);
+        self.cur()?.emit(Instr::StoreLocal(inc_slot));
+        match target {
+            StructTarget::TopLevelUnit | StructTarget::LocalScopeOnly => {
+                self.cur()?.emit(Instr::LoadLocal(inc_slot));
+                self.cur()?.emit(Instr::OpenModule);
+            }
+            StructTarget::NestedModule(acc_slot) => {
+                self.cur()?.emit(Instr::LoadLocal(acc_slot));
+                self.cur()?.emit(Instr::LoadLocal(inc_slot));
+                self.cur()?.emit(Instr::MergeModules);
+                self.cur()?.emit(Instr::StoreLocal(acc_slot));
+                self.merge_into_local_open_overlay(inc_slot)?;
             }
         }
         Ok(())
     }
 
-    /// Compiles a [`ModuleBinding`] (`module M (P) = me`).
+    /// Publishes `(name, slot)` bindings to unit globals or merges them into a nested `struct ... end` accumulator.
+    ///
+    /// # Arguments
+    /// * `bound` - Newly bound `(ident, local_slot)` pairs.
+    /// * `target` - [`StructTarget`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] if the active function stack is empty.
+    pub(crate) fn export_struct_bindings(
+        &mut self,
+        bound: &[(String, u16)],
+        target: StructTarget,
+    ) -> OlangResult<()> {
+        if bound.is_empty() {
+            return Ok(());
+        }
+        match target {
+            StructTarget::TopLevelUnit => {
+                for (name, slot) in bound {
+                    let g_idx = self.add_str(name);
+                    self.cur()?.emit(Instr::LoadLocal(*slot));
+                    self.cur()?.emit(Instr::StoreGlobal(g_idx));
+                }
+            }
+            StructTarget::NestedModule(acc_slot) => {
+                self.cur()?.emit(Instr::LoadLocal(acc_slot));
+                for (name, slot) in bound {
+                    let k = self.add_str(name);
+                    self.cur()?.emit(Instr::Const(k));
+                    self.cur()?.emit(Instr::LoadLocal(*slot));
+                }
+                let count = u16::try_from(bound.len()).unwrap_or(u16::MAX);
+                self.cur()?.emit(Instr::MakeModule(count));
+                self.cur()?.emit(Instr::MergeModules);
+                self.cur()?.emit(Instr::StoreLocal(acc_slot));
+            }
+            StructTarget::LocalScopeOnly => {}
+        }
+        Ok(())
+    }
+
+    /// Compiles a [`ModuleBinding`] (`module M (P) [: S] = me`).
     ///
     /// # Arguments
     /// * `mb` - Surface [`ModuleBinding`].
     /// * `target` - [`StructTarget`].
-    /// * `mod_exports` - Nested module accumulator.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
@@ -1019,20 +1324,19 @@ impl<'a> UnitCompiler<'a> {
         &mut self,
         mb: &ModuleBinding,
         target: StructTarget,
-        mod_exports: &mut Vec<(String, u16)>,
     ) -> OlangResult<()> {
         let label = mb
             .name
             .as_ref()
             .map_or_else(|| String::from("_mod"), |u| u.as_str().to_owned());
-        self.compile_functor_chain(&label, &mb.params, mb.expr)?;
+        self.compile_functor_chain(&label, &mb.params, mb.expr, mb.sig_ty)?;
         if let Some(u) = &mb.name {
             let mname = u.as_str().to_owned();
             let slot = self.cur()?.alloc_local(Some(&mname));
             self.cur()?.emit(Instr::StoreLocal(slot));
             self.cur()?
                 .bind_in_scope(mname.clone(), slot, VarFlavor::Direct);
-            self.export_struct_bindings(&[(mname, slot)], target, mod_exports)?;
+            self.export_struct_bindings(&[(mname, slot)], target)?;
         } else {
             self.cur()?.emit(Instr::Pop);
         }
@@ -1044,7 +1348,6 @@ impl<'a> UnitCompiler<'a> {
     /// # Arguments
     /// * `recs` - Mutually recursive module bindings.
     /// * `target` - [`StructTarget`].
-    /// * `mod_exports` - Nested module accumulator.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
@@ -1052,7 +1355,6 @@ impl<'a> UnitCompiler<'a> {
         &mut self,
         recs: &[RecModuleBinding],
         target: StructTarget,
-        mod_exports: &mut Vec<(String, u16)>,
     ) -> OlangResult<()> {
         let contents_idx = self.add_str("contents");
         let unit_c = self.add_const(BcConst::Unit);
@@ -1066,12 +1368,13 @@ impl<'a> UnitCompiler<'a> {
             self.cur()?.emit(Instr::StoreLocal(cell_slot));
             self.cur()?
                 .bind_in_scope(mname.clone(), cell_slot, VarFlavor::RecCell);
-            cells.push((mname, cell_slot, r.expr));
+            cells.push((mname, cell_slot, r.sig_ty, r.expr));
         }
         let mut direct_bindings = Vec::with_capacity(cells.len());
-        for (mname, cell_slot, expr_id) in cells {
+        for (mname, cell_slot, sig_ty, expr_id) in cells {
             self.cur()?.emit(Instr::LoadLocal(cell_slot));
             self.compile_mod_expr(expr_id)?;
+            self.maybe_emit_seal_module(sig_ty)?;
             self.cur()?.emit(Instr::SetField(contents_idx));
             self.cur()?.emit(Instr::Pop);
             self.cur()?.emit(Instr::LoadLocal(cell_slot));
@@ -1082,15 +1385,16 @@ impl<'a> UnitCompiler<'a> {
                 .bind_in_scope(mname.clone(), val_slot, VarFlavor::Direct);
             direct_bindings.push((mname, val_slot));
         }
-        self.export_struct_bindings(&direct_bindings, target, mod_exports)
+        self.export_struct_bindings(&direct_bindings, target)
     }
 
-    /// Wraps `body_me` in zero or more curried functor closures for `params`.
+    /// Wraps `body_me` in zero or more curried functor closures for `params`, sealing result with `ret_sig`.
     ///
     /// # Arguments
     /// * `label` - Base functor name.
     /// * `params` - Functor parameter list.
     /// * `body_me` - Innermost [`ModExprId`].
+    /// * `ret_sig` - Optional return signature constraint [`olang_types::compiler::ModTypeId`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
@@ -1099,9 +1403,14 @@ impl<'a> UnitCompiler<'a> {
         label: &str,
         params: &[olang_syntax::ast::FunctorParam],
         body_me: ModExprId,
+        ret_sig: Option<olang_types::compiler::ModTypeId>,
     ) -> OlangResult<()> {
         let Some((first, rest)) = params.split_first() else {
-            return self.compile_mod_expr(body_me);
+            self.compile_mod_expr(body_me)?;
+            if let Some(mt) = ret_sig {
+                self.maybe_emit_seal_module(mt)?;
+            }
+            return Ok(());
         };
         let line = self.cur()?.current_line;
         let fid = self.begin_function(label, 1, line);
@@ -1113,7 +1422,7 @@ impl<'a> UnitCompiler<'a> {
             self.cur()?
                 .bind_in_scope(uname.as_str().to_owned(), p_slot, VarFlavor::Direct);
         }
-        self.compile_functor_chain(label, rest, body_me)?;
+        self.compile_functor_chain(label, rest, body_me, ret_sig)?;
         self.cur()?.emit(Instr::Return);
         let (_, caps) = self.end_function();
         self.emit_closure_creation(fid, &caps)
@@ -1133,23 +1442,19 @@ impl<'a> UnitCompiler<'a> {
             ModExpr::Path(mp) => self.compile_mod_path(mp),
             ModExpr::Struct(items) => {
                 self.cur()?.scopes.push(BTreeMap::new());
-                let mut exports = Vec::new();
+                let acc_slot = self.cur()?.alloc_local(None);
+                self.cur()?.emit(Instr::MakeModule(0));
+                self.cur()?.emit(Instr::StoreLocal(acc_slot));
                 for &item_id in items {
-                    self.compile_struct_item(item_id, StructTarget::NestedModule, &mut exports)?;
+                    self.compile_struct_item(item_id, StructTarget::NestedModule(acc_slot))?;
                     self.cur()?.emit(Instr::Pop);
                 }
                 let _ = self.cur()?.scopes.pop();
-                for (ename, eslot) in &exports {
-                    let k = self.add_str(ename);
-                    self.cur()?.emit(Instr::Const(k));
-                    self.cur()?.emit(Instr::LoadLocal(*eslot));
-                }
-                let count = u16::try_from(exports.len()).unwrap_or(u16::MAX);
-                self.cur()?.emit(Instr::MakeModule(count));
+                self.cur()?.emit(Instr::LoadLocal(acc_slot));
                 Ok(())
             }
             ModExpr::Functor { param, body } => {
-                self.compile_functor_chain("functor", std::slice::from_ref(param), *body)
+                self.compile_functor_chain("functor", std::slice::from_ref(param), *body, None)
             }
             ModExpr::Apply { functor, arg } => {
                 self.compile_mod_expr(*functor)?;
@@ -1162,8 +1467,15 @@ impl<'a> UnitCompiler<'a> {
                 self.cur()?.emit(Instr::Call(1));
                 Ok(())
             }
-            ModExpr::Constraint { expr, .. } => self.compile_mod_expr(*expr),
+            ModExpr::Constraint { expr, sig_ty } => {
+                self.compile_mod_expr(*expr)?;
+                self.maybe_emit_seal_module(*sig_ty)
+            }
             ModExpr::Unpack { expr, .. } => self.compile_expr(*expr),
+            ModExpr::Extension { .. } => Err(bc_err(
+                &self.source_file,
+                "unexpanded module extension '[%ext]' in bytecode compiler",
+            )),
         }
     }
 
@@ -1174,7 +1486,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_mod_path(&mut self, mp: &ModPath) -> OlangResult<()> {
+    pub(crate) fn compile_mod_path(&mut self, mp: &ModPath) -> OlangResult<()> {
         match mp {
             ModPath::Ident(u) => self.emit_load_var(u.as_str()),
             ModPath::Dot(base, sub) => {
@@ -1203,7 +1515,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_let_group(
+    pub(crate) fn compile_let_group(
         &mut self,
         rec_flag: RecFlag,
         bindings: &[LetBinding],
@@ -1288,11 +1600,13 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Returns
     /// `Some(var_name)` for simple variable patterns, else `None`.
-    fn pattern_single_var_name(&self, pat_id: PatId) -> Option<String> {
+    pub(crate) fn pattern_single_var_name(&self, pat_id: PatId) -> Option<String> {
         let node = self.arena.get(pat_id).ok()?;
         match &node.kind {
             Pattern::Var(vn) => Some(value_name_key(vn)),
-            Pattern::Constraint { pat, .. } => self.pattern_single_var_name(*pat),
+            Pattern::Constraint { pat, .. } | Pattern::Attributed { pat, .. } => {
+                self.pattern_single_var_name(*pat)
+            }
             Pattern::Any
             | Pattern::Alias { .. }
             | Pattern::Constant(_)
@@ -1308,7 +1622,8 @@ impl<'a> UnitCompiler<'a> {
             | Pattern::UnpackModule { .. }
             | Pattern::Exception(_)
             | Pattern::Effect { .. }
-            | Pattern::Open { .. } => None,
+            | Pattern::Open { .. }
+            | Pattern::Extension { .. } => None,
         }
     }
 
@@ -1365,7 +1680,7 @@ impl<'a> UnitCompiler<'a> {
         for (param, slot) in param_slots {
             self.bind_runtime_param(param, slot)?;
         }
-        self.compile_expr(body_expr)?;
+        self.compile_expr_pos(body_expr, TailPos::Tail)?;
         self.cur()?.emit(Instr::Return);
         let (_, caps) = self.end_function();
         self.emit_closure_creation(fid, &caps)
@@ -1437,7 +1752,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] if the active function stack is empty.
-    fn alloc_bc_pattern(&mut self, pat: BcPattern) -> OlangResult<u32> {
+    pub(crate) fn alloc_bc_pattern(&mut self, pat: BcPattern) -> OlangResult<u32> {
         let cur = self.cur()?;
         let idx = u32::try_from(cur.patterns.len()).unwrap_or(u32::MAX);
         cur.patterns.push(pat);
@@ -1454,7 +1769,7 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn bind_irrefutable_or_checked_pat(
+    pub(crate) fn bind_irrefutable_or_checked_pat(
         &mut self,
         pat_id: PatId,
     ) -> OlangResult<Vec<(String, u16)>> {
@@ -1518,14 +1833,16 @@ impl<'a> UnitCompiler<'a> {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on AST lookup failure.
-    fn lower_pattern(
+    pub(crate) fn lower_pattern(
         &mut self,
         pat_id: PatId,
         var_slots: &mut BTreeMap<String, u16>,
     ) -> OlangResult<BcPattern> {
         let node = self.arena.get(pat_id)?;
         match &node.kind {
-            Pattern::Any | Pattern::TypeDispatch(_) => Ok(BcPattern::Wildcard),
+            Pattern::Any | Pattern::TypeDispatch(_) | Pattern::Extension { .. } => {
+                Ok(BcPattern::Wildcard)
+            }
             Pattern::Var(vn) => {
                 let name = value_name_key(vn);
                 let slot = self.get_or_alloc_pat_slot(&name, var_slots)?;
@@ -1547,7 +1864,9 @@ impl<'a> UnitCompiler<'a> {
                 }
                 Ok(BcPattern::Tuple(subs))
             }
-            Pattern::Construct { ctor, arg, .. } => self.lower_ctor_pattern(ctor, *arg, var_slots),
+            Pattern::Construct { ctor, arg, .. } => {
+                self.lower_ctor_pattern(pat_id, ctor, *arg, var_slots)
+            }
             Pattern::PolyVariant { tag, arg } => {
                 let payload = match arg {
                     Some(a) => Some(Box::new(self.lower_pattern(*a, var_slots)?)),
@@ -1585,6 +1904,7 @@ impl<'a> UnitCompiler<'a> {
                 Ok(BcPattern::Or(Box::new(l), Box::new(r)))
             }
             Pattern::Constraint { pat, .. }
+            | Pattern::Attributed { pat, .. }
             | Pattern::Lazy(pat)
             | Pattern::Exception(pat)
             | Pattern::Open { pat, .. } => self.lower_pattern(*pat, var_slots),
@@ -1604,9 +1924,10 @@ impl<'a> UnitCompiler<'a> {
         }
     }
 
-    /// Lowers a constructor pattern (`None`, `Some p`, `[]`, `h :: t`).
+    /// Lowers a constructor pattern (`None`, `Some p`, `[]`, `h :: t`, or extensible `Ex p`).
     ///
     /// # Arguments
+    /// * `pat_id` - Enclosing constructor pattern [`PatId`] used to query extensible variant types.
     /// * `ctor` - [`ConstructorHead`].
     /// * `arg` - Optional payload [`PatId`].
     /// * `var_slots` - Shared variable slot table.
@@ -1618,6 +1939,7 @@ impl<'a> UnitCompiler<'a> {
     /// Returns [`olang_error::OlangError`] on AST lookup failure.
     fn lower_ctor_pattern(
         &mut self,
+        pat_id: PatId,
         ctor: &ConstructorHead<PatId>,
         arg: Option<PatId>,
         var_slots: &mut BTreeMap<String, u16>,
@@ -1636,6 +1958,9 @@ impl<'a> UnitCompiler<'a> {
                 })
             }
             ConstructorHead::Named(qid) => {
+                if self.is_extensible_ty(self.typed.pat_types.get(&pat_id).copied()) {
+                    return self.lower_ext_ctor_pattern(qid, arg, var_slots);
+                }
                 let payload = match arg {
                     Some(a) => Some(Box::new(self.lower_pattern(a, var_slots)?)),
                     None => None,
@@ -1672,7 +1997,7 @@ impl<'a> UnitCompiler<'a> {
         Ok(slot)
     }
 
-    /// Compiles an [`ExprId`] leaving exactly one [`crate::vm::VmValue`] on the operand stack.
+    /// Compiles an [`ExprId`] in non-tail position leaving exactly one [`crate::vm::VmValue`] on the operand stack.
     ///
     /// # Arguments
     /// * `expr_id` - Surface expression handle.
@@ -1680,6 +2005,48 @@ impl<'a> UnitCompiler<'a> {
     /// # Errors
     /// Returns [`olang_error::OlangError`] on AST lookup or lowering errors.
     fn compile_expr(&mut self, expr_id: ExprId) -> OlangResult<()> {
+        self.compile_expr_pos(expr_id, TailPos::NonTail)
+    }
+
+    /// Compiles an [`ExprId`] at syntactic tail position `pos`.
+    ///
+    /// # Arguments
+    /// * `expr_id` - Surface expression handle.
+    /// * `pos` - [`TailPos::Tail`] vs [`TailPos::NonTail`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on AST lookup or lowering errors.
+    pub(crate) fn compile_expr_pos(&mut self, expr_id: ExprId, pos: TailPos) -> OlangResult<()> {
+        let Some(&erased) = self.typed.erased_optional_args.get(&expr_id) else {
+            return self.compile_expr_pos_inner(expr_id, pos);
+        };
+        let none_idx = self.add_str("None");
+        let argc = u16::try_from(erased).unwrap_or(1);
+        let call_op = if pos == TailPos::Tail {
+            Instr::TailCall(argc)
+        } else {
+            Instr::Call(argc)
+        };
+        self.compile_expr_pos_inner(expr_id, TailPos::NonTail)
+            .map(|()| {
+                let _ = self.fn_stack.last_mut().map(|(_, b)| {
+                    for _ in 0..erased {
+                        b.emit(Instr::MakeVariantNullary(none_idx));
+                    }
+                    b.emit(call_op);
+                });
+            })
+    }
+
+    /// Compiles the raw AST body of `expr_id` prior to any optional-parameter erasure wrapper.
+    ///
+    /// # Arguments
+    /// * `expr_id` - Surface expression handle.
+    /// * `pos` - [`TailPos::Tail`] vs [`TailPos::NonTail`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on AST lookup or lowering errors.
+    fn compile_expr_pos_inner(&mut self, expr_id: ExprId, pos: TailPos) -> OlangResult<()> {
         let node = self.arena.get(expr_id)?;
         self.set_span(node.span);
         match &node.kind {
@@ -1696,7 +2063,7 @@ impl<'a> UnitCompiler<'a> {
             } => {
                 self.cur()?.scopes.push(BTreeMap::new());
                 let _ = self.compile_let_group(*rec_flag, bindings)?;
-                self.compile_expr(*body)?;
+                self.compile_expr_pos(*body, pos)?;
                 let _ = self.cur()?.scopes.pop();
                 Ok(())
             }
@@ -1705,14 +2072,14 @@ impl<'a> UnitCompiler<'a> {
                 first,
                 ands,
                 body,
-            } => self.compile_let_op(let_op, first, ands, *body),
-            Expr::LetLocalItem { item, body } => self.compile_let_local_item(item, *body),
+            } => self.compile_let_op(let_op, first, ands, *body, pos),
+            Expr::LetLocalItem { item, body } => self.compile_let_local_item(item, *body, pos),
             Expr::Function(fexpr) => self.compile_function_expr(fexpr),
-            Expr::Apply { func, args } => self.compile_apply(*func, args),
-            Expr::Match { scrutinee, arms } => self.compile_match(*scrutinee, arms),
-            Expr::Try { body, arms } => self.compile_try(*body, arms),
+            Expr::Apply { func, args } => self.compile_apply(*func, args, pos),
+            Expr::Match { scrutinee, arms } => self.compile_match(*scrutinee, arms, pos),
+            Expr::Try { body, arms } => self.compile_try(*body, arms, pos),
             Expr::Tuple(items) => self.compile_tuple_expr(items),
-            Expr::Construct { ctor, arg } => self.compile_construct(ctor, *arg),
+            Expr::Construct { ctor, arg } => self.compile_construct(expr_id, ctor, *arg),
             Expr::PolyVariant { tag, arg } => self.compile_poly_variant_expr(tag.as_str(), *arg),
             Expr::Record { base, fields } => self.compile_record_expr(*base, fields),
             Expr::Field { base, field } => self.compile_field_get(*base, field.name.as_str()),
@@ -1724,17 +2091,17 @@ impl<'a> UnitCompiler<'a> {
                 indices,
                 assign,
                 ..
-            } => self.compile_index_expr(*base, indices, *assign),
+            } => self.compile_resolved_or_builtin_index(expr_id, *base, indices, *assign, pos),
             Expr::Array { elems, .. } => self.compile_array_expr(elems),
             Expr::IfThenElse {
                 cond,
                 then_br,
                 else_br,
-            } => self.compile_if(*cond, *then_br, *else_br),
+            } => self.compile_if(*cond, *then_br, *else_br, pos),
             Expr::Sequence { first, second } => {
                 self.compile_expr(*first)?;
                 self.cur()?.emit(Instr::Pop);
-                self.compile_expr(*second)
+                self.compile_expr_pos(*second, pos)
             }
             Expr::While { cond, body } => self.compile_while(*cond, *body),
             Expr::For {
@@ -1746,19 +2113,18 @@ impl<'a> UnitCompiler<'a> {
             } => self.compile_for(var.as_ref(), *start, *dir, *finish, *body),
             Expr::Constraint { expr, .. }
             | Expr::Coerce { expr, .. }
-            | Expr::Attributed { expr, .. } => self.compile_expr(*expr),
+            | Expr::Attributed { expr, .. } => self.compile_expr_pos(*expr, pos),
             Expr::PackModule { expr, .. } => self.compile_mod_expr(*expr),
             Expr::Assert(cond) => self.compile_assert(*cond),
             Expr::Lazy(inner) => self.compile_lazy(*inner),
             Expr::AtomicLoc { base, field } => self.compile_atomic_loc(*base, field.name.as_str()),
-            Expr::ImmediateObject(obj_body) => self.compile_immediate_object(obj_body),
+            Expr::ImmediateObject(obj_body) => self.compile_object_body(obj_body, true),
             Expr::SendMethod { recv, method_name } => {
-                self.compile_field_get(*recv, method_name.as_str())
+                self.compile_method_send(*recv, method_name.as_str(), &[], pos)
             }
-            Expr::NewInstance(_) | Expr::SetInstVar { .. } | Expr::CloneObject(_) => Err(bc_err(
-                &self.source_file,
-                "class hierarchy OOP expressions require native lowering",
-            )),
+            Expr::NewInstance(path) => self.emit_load_class_path(path, true),
+            Expr::SetInstVar { name, value } => self.compile_set_inst_var(name.as_str(), *value),
+            Expr::CloneObject(updates) => self.compile_clone_object(updates),
             Expr::Extension { name, .. } => Err(bc_err(
                 &self.source_file,
                 format!("uninterpreted expression extension '[%{}]'", name.as_str()),
@@ -1899,6 +2265,7 @@ impl<'a> UnitCompiler<'a> {
     /// * `first` - First binding clause.
     /// * `ands` - Additional `(and_op, clause)` pairs.
     /// * `body` - Continuation body [`ExprId`].
+    /// * `pos` - Syntactic [`TailPos`] of `let*` application.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
@@ -1908,6 +2275,7 @@ impl<'a> UnitCompiler<'a> {
         first: &olang_syntax::ast::LetOpBinding,
         ands: &[(String, olang_syntax::ast::LetOpBinding)],
         body: ExprId,
+        pos: TailPos,
     ) -> OlangResult<()> {
         self.emit_load_var(let_op)?;
         self.compile_binding_rhs(None, &first.params, first.expr)?;
@@ -1951,11 +2319,16 @@ impl<'a> UnitCompiler<'a> {
                 self.cur()?.bind_in_scope(vname, slot, VarFlavor::Direct);
             }
         }
-        self.compile_expr(body)?;
+        self.compile_expr_pos(body, TailPos::Tail)?;
         self.cur()?.emit(Instr::Return);
         let (_, caps) = self.end_function();
         self.emit_closure_creation(fid, &caps)?;
-        self.cur()?.emit(Instr::Call(2));
+        let call_op = if pos == TailPos::Tail {
+            Instr::TailCall(2)
+        } else {
+            Instr::Call(2)
+        };
+        self.cur()?.emit(call_op);
         Ok(())
     }
 
@@ -1964,30 +2337,42 @@ impl<'a> UnitCompiler<'a> {
     /// # Arguments
     /// * `item` - Local declaration item.
     /// * `body` - Continuation expression.
+    /// * `pos` - Syntactic [`TailPos`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_let_local_item(&mut self, item: &LocalDeclItem, body: ExprId) -> OlangResult<()> {
+    fn compile_let_local_item(
+        &mut self,
+        item: &LocalDeclItem,
+        body: ExprId,
+        pos: TailPos,
+    ) -> OlangResult<()> {
+        self.cur()?.scopes.push(BTreeMap::new());
         match item {
             LocalDeclItem::Module(mb) => {
-                self.cur()?.scopes.push(BTreeMap::new());
-                let mut unused = Vec::new();
-                self.compile_module_binding(mb, StructTarget::NestedModule, &mut unused)?;
-                self.compile_expr(body)?;
-                let _ = self.cur()?.scopes.pop();
-                Ok(())
+                self.compile_module_binding(mb, StructTarget::LocalScopeOnly)?;
             }
             LocalDeclItem::Open { expr, .. } => {
-                self.compile_mod_expr(*expr)?;
-                self.cur()?.emit(Instr::OpenModule);
-                self.compile_expr(body)
+                self.compile_open_mod_expr(*expr, StructTarget::LocalScopeOnly)?;
             }
-            LocalDeclItem::Type { .. }
-            | LocalDeclItem::ModuleType { .. }
-            | LocalDeclItem::Class(_)
-            | LocalDeclItem::ClassType(_)
-            | LocalDeclItem::Exception(_) => self.compile_expr(body),
+            LocalDeclItem::Exception(ed) => {
+                self.compile_exception_decl(ed, StructTarget::LocalScopeOnly)?;
+            }
+            LocalDeclItem::Class(decls) => {
+                self.compile_class_group(decls, StructTarget::LocalScopeOnly)?;
+            }
+            LocalDeclItem::ModuleType { name, sig_ty } => {
+                let mname = match name {
+                    ModTypeName::Upper(u) => u.as_str(),
+                    ModTypeName::Lower(l) => l.as_str(),
+                };
+                self.record_mod_type_decl(mname, *sig_ty);
+            }
+            LocalDeclItem::Type { .. } | LocalDeclItem::ClassType(_) => {}
         }
+        self.compile_expr_pos(body, pos)?;
+        let _ = self.cur()?.scopes.pop();
+        Ok(())
     }
 
     /// Compiles `fun params -> body` or `function | arms`.
@@ -2004,7 +2389,7 @@ impl<'a> UnitCompiler<'a> {
                 let line = self.cur()?.current_line;
                 let fid = self.begin_function("<function>", 1, line);
                 let arg_slot = self.cur()?.alloc_local(None);
-                self.compile_value_match_arms(arg_slot, arms, None)?;
+                self.compile_value_match_arms(arg_slot, arms, None, TailPos::Tail)?;
                 self.cur()?.emit(Instr::Return);
                 let (_, caps) = self.end_function();
                 self.emit_closure_creation(fid, &caps)
@@ -2012,30 +2397,40 @@ impl<'a> UnitCompiler<'a> {
         }
     }
 
-    /// Compiles function/operator application `func arg1 ... argN`.
+    /// Compiles function/operator/method application `func arg1 ... argN`.
     ///
-    /// Specializes short-circuiting `&&` / `||` and unshadowed primitive operators directly to
-    /// inline VM instructions while supporting arbitrary higher-order curried calls.
+    /// Emits [`Instr::TailCall`] / [`Instr::TailCallMethod`] when `pos == TailPos::Tail`.
     ///
     /// # Arguments
     /// * `func_id` - Callee [`ExprId`].
     /// * `args` - Non-empty [`CallArg`] slice.
+    /// * `pos` - Syntactic [`TailPos`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_apply(&mut self, func_id: ExprId, args: &[CallArg]) -> OlangResult<()> {
-        let prim_name = self.arena.get(func_id).ok().and_then(|fnode| {
-            if let Expr::Ident(qid) = &fnode.kind
-                && qid.module_path.is_none()
-            {
-                Some(value_name_key(&qid.name))
-            } else {
-                None
-            }
-        });
+    fn compile_apply(
+        &mut self,
+        func_id: ExprId,
+        args: &[CallArg],
+        pos: TailPos,
+    ) -> OlangResult<()> {
+        let fnode_kind = self.arena.get(func_id)?.kind.clone();
+        if let Expr::SendMethod { recv, method_name } = &fnode_kind
+            && args.iter().all(|a| matches!(a.label, ParamLabel::Nolabel))
+            && !self.callee_has_labeled_or_optional_param(func_id)
+        {
+            return self.compile_method_send(*recv, method_name.as_str(), args, pos);
+        }
+        let prim_name = if let Expr::Ident(qid) = &fnode_kind
+            && qid.module_path.is_none()
+        {
+            Some(value_name_key(&qid.name))
+        } else {
+            None
+        };
         if let Some(op_name) = prim_name
             && !self.is_lexically_bound(&op_name)
-            && self.try_compile_prim_apply(&op_name, args)?
+            && self.try_compile_prim_apply(&op_name, args, pos)?
         {
             return Ok(());
         }
@@ -2054,8 +2449,41 @@ impl<'a> UnitCompiler<'a> {
         self.cur()?.emit(Instr::LoadLocal(callee_slot));
         let pushed_count = self.emit_reordered_call_args(func_id, eval_args)?;
         let arg_count = u16::try_from(pushed_count).unwrap_or(1);
-        self.cur()?.emit(Instr::Call(arg_count));
+        let call_op = if pos == TailPos::Tail {
+            Instr::TailCall(arg_count)
+        } else {
+            Instr::Call(arg_count)
+        };
+        self.cur()?.emit(call_op);
         Ok(())
+    }
+
+    /// Checks whether `func_id`'s inferred arrow type includes any labeled or optional parameter.
+    ///
+    /// # Arguments
+    /// * `func_id` - Callee [`ExprId`].
+    ///
+    /// # Returns
+    /// `true` if any formal arrow parameter of `func_id` carries `~lbl` or `?lbl`.
+    fn callee_has_labeled_or_optional_param(&self, func_id: ExprId) -> bool {
+        let mut cur_opt = self.typed.expr_types.get(&func_id).copied();
+        while let Some((label, codomain)) = cur_opt.and_then(|t| {
+            let p = self.typed.arena.peel_aliases_and_links(t);
+            if let Ok(Ty::Arrow {
+                label, codomain, ..
+            }) = self.typed.arena.get(p)
+            {
+                Some((label.clone(), *codomain))
+            } else {
+                None
+            }
+        }) {
+            if !matches!(label, ParamLabel::Nolabel) {
+                return true;
+            }
+            cur_opt = Some(codomain);
+        }
+        false
     }
 
     /// Pushes evaluated call-site arguments in formal parameter order, inserting `Some` / `None`
@@ -2208,13 +2636,19 @@ impl<'a> UnitCompiler<'a> {
     /// # Arguments
     /// * `op_name` - Unqualified operator or primitive name.
     /// * `args` - Call arguments.
+    /// * `pos` - Syntactic [`TailPos`] of the operator expression.
     ///
     /// # Returns
     /// `Ok(true)` if handled inline, `Ok(false)` to fall back to general [`Instr::Call`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on operand compilation failure.
-    fn try_compile_prim_apply(&mut self, op_name: &str, args: &[CallArg]) -> OlangResult<bool> {
+    fn try_compile_prim_apply(
+        &mut self,
+        op_name: &str,
+        args: &[CallArg],
+        pos: TailPos,
+    ) -> OlangResult<bool> {
         if let [only] = args
             && matches!(only.label, ParamLabel::Nolabel)
         {
@@ -2224,7 +2658,7 @@ impl<'a> UnitCompiler<'a> {
             && matches!(lhs.label, ParamLabel::Nolabel)
             && matches!(rhs.label, ParamLabel::Nolabel)
         {
-            return self.try_compile_binary_prim(op_name, lhs.expr, rhs.expr);
+            return self.try_compile_binary_prim(op_name, lhs.expr, rhs.expr, pos);
         }
         Ok(false)
     }
@@ -2295,6 +2729,7 @@ impl<'a> UnitCompiler<'a> {
     /// * `op_name` - Binary operator key.
     /// * `lhs` - Left operand [`ExprId`].
     /// * `rhs` - Right operand [`ExprId`].
+    /// * `pos` - Syntactic [`TailPos`] for short-circuiting `&&` / `||` tail branches.
     ///
     /// # Returns
     /// `Ok(true)` if lowered inline.
@@ -2306,11 +2741,12 @@ impl<'a> UnitCompiler<'a> {
         op_name: &str,
         lhs: ExprId,
         rhs: ExprId,
+        pos: TailPos,
     ) -> OlangResult<bool> {
         if op_name == "&&" {
             self.compile_expr(lhs)?;
             let jf = self.cur()?.emit(Instr::JumpIfFalse(0));
-            self.compile_expr(rhs)?;
+            self.compile_expr_pos(rhs, pos)?;
             let jend = self.cur()?.emit(Instr::Jump(0));
             let false_pc = self.cur()?.next_pc();
             self.cur()?.patch_jump(jf, false_pc);
@@ -2328,7 +2764,7 @@ impl<'a> UnitCompiler<'a> {
             let jend = self.cur()?.emit(Instr::Jump(0));
             let rhs_pc = self.cur()?.next_pc();
             self.cur()?.patch_jump(jf, rhs_pc);
-            self.compile_expr(rhs)?;
+            self.compile_expr_pos(rhs, pos)?;
             let end_pc = self.cur()?.next_pc();
             self.cur()?.patch_jump(jend, end_pc);
             return Ok(true);
@@ -2340,16 +2776,21 @@ impl<'a> UnitCompiler<'a> {
             self.cur()?.emit(Instr::SetField(c_idx));
             return Ok(true);
         }
+        let call_1 = if pos == TailPos::Tail {
+            Instr::TailCall(1)
+        } else {
+            Instr::Call(1)
+        };
         if op_name == "|>" {
             self.compile_expr(rhs)?;
             self.compile_expr(lhs)?;
-            self.cur()?.emit(Instr::Call(1));
+            self.cur()?.emit(call_1);
             return Ok(true);
         }
         if op_name == "@@" {
             self.compile_expr(lhs)?;
             self.compile_expr(rhs)?;
-            self.cur()?.emit(Instr::Call(1));
+            self.cur()?.emit(call_1);
             return Ok(true);
         }
         let Some(bop) = map_binary_op(op_name) else {
@@ -2366,10 +2807,16 @@ impl<'a> UnitCompiler<'a> {
     /// # Arguments
     /// * `scrutinee` - Scrutinee [`ExprId`].
     /// * `arms` - Ordered [`MatchArm`] slice.
+    /// * `pos` - Syntactic [`TailPos`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_match(&mut self, scrutinee: ExprId, arms: &[MatchArm]) -> OlangResult<()> {
+    fn compile_match(
+        &mut self,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        pos: TailPos,
+    ) -> OlangResult<()> {
         let mut val_arms = Vec::new();
         let mut exn_arms = Vec::new();
         let mut eff_arms = Vec::new();
@@ -2400,7 +2847,9 @@ impl<'a> UnitCompiler<'a> {
                 | Pattern::TypeDispatch(_)
                 | Pattern::Lazy(_)
                 | Pattern::UnpackModule { .. }
-                | Pattern::Open { .. } => val_arms.push(arm.clone()),
+                | Pattern::Open { .. }
+                | Pattern::Attributed { .. }
+                | Pattern::Extension { .. } => val_arms.push(arm.clone()),
             }
         }
         if !eff_arms.is_empty() {
@@ -2410,20 +2859,20 @@ impl<'a> UnitCompiler<'a> {
             self.compile_expr(scrutinee)?;
             let scrut_slot = self.cur()?.alloc_local(None);
             self.cur()?.emit(Instr::StoreLocal(scrut_slot));
-            return self.compile_value_match_arms(scrut_slot, &val_arms, None);
+            return self.compile_value_match_arms(scrut_slot, &val_arms, None, pos);
         }
         let trap_pc = self.cur()?.emit(Instr::PushTrap(0));
         self.compile_expr(scrutinee)?;
         self.cur()?.emit(Instr::PopTrap);
         let scrut_slot = self.cur()?.alloc_local(None);
         self.cur()?.emit(Instr::StoreLocal(scrut_slot));
-        self.compile_value_match_arms(scrut_slot, &val_arms, None)?;
+        self.compile_value_match_arms(scrut_slot, &val_arms, None, pos)?;
         let done_jmp = self.cur()?.emit(Instr::Jump(0));
         let exn_pc = self.cur()?.next_pc();
         self.cur()?.patch_jump(trap_pc, exn_pc);
         let exn_slot = self.cur()?.alloc_local(None);
         self.cur()?.emit(Instr::StoreLocal(exn_slot));
-        self.compile_value_match_arms(exn_slot, &exn_arms, Some(exn_slot))?;
+        self.compile_value_match_arms(exn_slot, &exn_arms, Some(exn_slot), pos)?;
         let end_pc = self.cur()?.next_pc();
         self.cur()?.patch_jump(done_jmp, end_pc);
         Ok(())
@@ -2463,7 +2912,7 @@ impl<'a> UnitCompiler<'a> {
         if val_arms.is_empty() {
             self.cur()?.emit(Instr::LoadLocal(v_slot));
         } else {
-            self.compile_value_match_arms(v_slot, val_arms, None)?;
+            self.compile_value_match_arms(v_slot, val_arms, None, TailPos::Tail)?;
         }
         self.cur()?.emit(Instr::Return);
         let (_, ret_caps) = self.end_function();
@@ -2472,7 +2921,7 @@ impl<'a> UnitCompiler<'a> {
         // 3. exnc: fun exn -> match exn with exn_arms | _ -> raise exn
         let exn_fid = self.begin_function("<eff_exnc>", 1, line);
         let e_slot = self.cur()?.alloc_local(None);
-        self.compile_value_match_arms(e_slot, exn_arms, Some(e_slot))?;
+        self.compile_value_match_arms(e_slot, exn_arms, Some(e_slot), TailPos::Tail)?;
         self.cur()?.emit(Instr::Return);
         let (_, exn_caps) = self.end_function();
         self.emit_closure_creation(exn_fid, &exn_caps)?;
@@ -2553,10 +3002,11 @@ impl<'a> UnitCompiler<'a> {
     /// # Arguments
     /// * `body` - Protected [`ExprId`].
     /// * `arms` - Exception [`MatchArm`]s.
+    /// * `pos` - Syntactic [`TailPos`] of exception handler arms.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_try(&mut self, body: ExprId, arms: &[MatchArm]) -> OlangResult<()> {
+    fn compile_try(&mut self, body: ExprId, arms: &[MatchArm], pos: TailPos) -> OlangResult<()> {
         let trap_pc = self.cur()?.emit(Instr::PushTrap(0));
         self.compile_expr(body)?;
         self.cur()?.emit(Instr::PopTrap);
@@ -2565,7 +3015,7 @@ impl<'a> UnitCompiler<'a> {
         self.cur()?.patch_jump(trap_pc, handler_pc);
         let exn_slot = self.cur()?.alloc_local(None);
         self.cur()?.emit(Instr::StoreLocal(exn_slot));
-        self.compile_value_match_arms(exn_slot, arms, Some(exn_slot))?;
+        self.compile_value_match_arms(exn_slot, arms, Some(exn_slot), pos)?;
         let end_pc = self.cur()?.next_pc();
         self.cur()?.patch_jump(done_jmp, end_pc);
         Ok(())
@@ -2579,6 +3029,7 @@ impl<'a> UnitCompiler<'a> {
     /// * `scrut_slot` - Local slot holding the scrutinee value.
     /// * `arms` - Match arms to test.
     /// * `reraise_slot` - Optional exception slot to re-raise if no arm matches.
+    /// * `pos` - Syntactic [`TailPos`] of each arm RHS.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
@@ -2587,6 +3038,7 @@ impl<'a> UnitCompiler<'a> {
         scrut_slot: u16,
         arms: &[MatchArm],
         reraise_slot: Option<u16>,
+        pos: TailPos,
     ) -> OlangResult<()> {
         let mut end_jumps = Vec::with_capacity(arms.len());
         for arm in arms {
@@ -2615,7 +3067,7 @@ impl<'a> UnitCompiler<'a> {
                 None
             };
             match &arm.rhs {
-                MatchRhs::Expr(rhs_e) => self.compile_expr(*rhs_e)?,
+                MatchRhs::Expr(rhs_e) => self.compile_expr_pos(*rhs_e, pos)?,
                 MatchRhs::RefutationDot => self.emit_raise_match_failure()?,
             }
             let _ = self.cur()?.scopes.pop();
@@ -2655,6 +3107,7 @@ impl<'a> UnitCompiler<'a> {
     /// Compiles variant or list constructor application (`[]`, `h :: t`, `None`, `Some x`).
     ///
     /// # Arguments
+    /// * `expr_id` - Enclosing constructor expression [`ExprId`].
     /// * `ctor` - [`ConstructorHead`].
     /// * `arg` - Optional payload [`ExprId`].
     ///
@@ -2662,6 +3115,7 @@ impl<'a> UnitCompiler<'a> {
     /// Returns [`olang_error::OlangError`] on lowering failure.
     fn compile_construct(
         &mut self,
+        expr_id: ExprId,
         ctor: &ConstructorHead<ExprId>,
         arg: Option<ExprId>,
     ) -> OlangResult<()> {
@@ -2678,6 +3132,16 @@ impl<'a> UnitCompiler<'a> {
                 self.cur()?.emit(Instr::MakeVariantUnary(idx));
             }
             ConstructorHead::Named(qid) => {
+                if self.is_extensible_ty(self.typed.expr_types.get(&expr_id).copied()) {
+                    self.emit_load_ext_ctor_qid(qid)?;
+                    if let Some(a) = arg {
+                        self.compile_expr(a)?;
+                        self.cur()?.emit(Instr::MakeExtVariantUnary);
+                    } else {
+                        self.cur()?.emit(Instr::MakeExtVariantNullary);
+                    }
+                    return Ok(());
+                }
                 let idx = self.add_str(qid.name.as_str());
                 if let Some(a) = arg {
                     self.compile_expr(a)?;
@@ -2725,40 +3189,13 @@ impl<'a> UnitCompiler<'a> {
         Ok(())
     }
 
-    /// Compiles `base.(i)` / `base.[i]` indexing and `base.(i) <- v` mutation.
-    ///
-    /// # Arguments
-    /// * `base` - Container expression.
-    /// * `indices` - Index expression slice.
-    /// * `assign` - Optional assigned value expression.
-    ///
-    /// # Errors
-    /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_index_expr(
-        &mut self,
-        base: ExprId,
-        indices: &[ExprId],
-        assign: Option<ExprId>,
-    ) -> OlangResult<()> {
-        self.compile_expr(base)?;
-        for &first_idx in indices.iter().take(1) {
-            self.compile_expr(first_idx)?;
-        }
-        if let Some(rhs) = assign {
-            self.compile_expr(rhs)?;
-            self.cur()?.emit(Instr::ArraySet);
-        } else {
-            self.cur()?.emit(Instr::ArrayGet);
-        }
-        Ok(())
-    }
-
     /// Compiles `if cond then then_br [else else_br]`.
     ///
     /// # Arguments
     /// * `cond` - Condition [`ExprId`].
     /// * `then_br` - `then` branch [`ExprId`].
     /// * `else_br` - Optional `else` branch [`ExprId`].
+    /// * `pos` - Syntactic [`TailPos`].
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on lowering failure.
@@ -2767,15 +3204,16 @@ impl<'a> UnitCompiler<'a> {
         cond: ExprId,
         then_br: ExprId,
         else_br: Option<ExprId>,
+        pos: TailPos,
     ) -> OlangResult<()> {
         self.compile_expr(cond)?;
         let jf = self.cur()?.emit(Instr::JumpIfFalse(0));
-        self.compile_expr(then_br)?;
+        self.compile_expr_pos(then_br, pos)?;
         let jend = self.cur()?.emit(Instr::Jump(0));
         let else_pc = self.cur()?.next_pc();
         self.cur()?.patch_jump(jf, else_pc);
         if let Some(eb) = else_br {
-            self.compile_expr(eb)?;
+            self.compile_expr_pos(eb, pos)?;
         } else {
             let uc = self.add_const(BcConst::Unit);
             self.cur()?.emit(Instr::Const(uc));
@@ -2921,52 +3359,6 @@ impl<'a> UnitCompiler<'a> {
         self.cur()?.emit(Instr::MakeLazy);
         Ok(())
     }
-
-    /// Compiles an `object ... end` immediate object as a record of method closures and `val` cells.
-    ///
-    /// # Arguments
-    /// * `obj_body` - Surface [`olang_syntax::ast::ObjectBody`].
-    ///
-    /// # Errors
-    /// Returns [`olang_error::OlangError`] on lowering failure.
-    fn compile_immediate_object(
-        &mut self,
-        obj_body: &olang_syntax::ast::ObjectBody,
-    ) -> OlangResult<()> {
-        self.cur()?.scopes.push(BTreeMap::new());
-        for field in &obj_body.fields {
-            if let ClassField::Val {
-                name,
-                init: Some(init_e),
-                ..
-            } = field
-            {
-                self.compile_expr(*init_e)?;
-                let s = self.cur()?.alloc_local(Some(name.as_str()));
-                self.cur()?.emit(Instr::StoreLocal(s));
-                self.cur()?
-                    .bind_in_scope(name.as_str().to_owned(), s, VarFlavor::Direct);
-            }
-        }
-        let mut method_count: u16 = 0;
-        for field in &obj_body.fields {
-            if let ClassField::Method {
-                name,
-                params,
-                body: Some(mbody),
-                ..
-            } = field
-            {
-                let k = self.add_str(name.as_str());
-                self.cur()?.emit(Instr::Const(k));
-                self.compile_binding_rhs(Some(name.as_str()), params, *mbody)?;
-                method_count = method_count.saturating_add(1);
-            }
-        }
-        let _ = self.cur()?.scopes.pop();
-        self.cur()?.emit(Instr::MakeRecord(method_count));
-        Ok(())
-    }
 }
 
 /// Maps an OCaml infix operator string to its inline [`BinaryOp`], if direct.
@@ -3017,7 +3409,12 @@ fn map_binary_op(op: &str) -> Option<BinaryOp> {
 /// Equivalent [`BcConst`].
 fn lower_constant(c: &Constant) -> BcConst {
     match c {
-        Constant::Int(raw, _) => BcConst::Int(parse_ocaml_int(raw)),
+        Constant::Int(raw, suffix) => match suffix {
+            olang_syntax::lexer::IntSuffix::Int32 => BcConst::Int32(parse_ocaml_i32(raw)),
+            olang_syntax::lexer::IntSuffix::Int64 => BcConst::Int64(parse_ocaml_i64(raw)),
+            olang_syntax::lexer::IntSuffix::NativeInt => BcConst::Nativeint(parse_ocaml_i64(raw)),
+            olang_syntax::lexer::IntSuffix::Int63 => BcConst::Int(parse_ocaml_i64(raw)),
+        },
         Constant::Float(raw) => BcConst::FloatBits(parse_ocaml_float(raw).to_bits()),
         Constant::Char(b) => BcConst::Char(*b),
         Constant::String(bytes) => BcConst::String(String::from_utf8_lossy(bytes).into_owned()),
@@ -3028,16 +3425,20 @@ fn lower_constant(c: &Constant) -> BcConst {
     }
 }
 
-/// Parses an OCaml decimal, hex (`0x`), octal (`0o`), or binary (`0b`) integer literal with `_` separators.
+/// Parses an OCaml decimal, hex (`0x`), octal (`0o`), or binary (`0b`) integer literal into `(is_neg, magnitude_u64)`.
 ///
 /// # Arguments
-/// * `raw` - Raw integer token string (possibly prefixed with `-` or `+`).
+/// * `raw` - Raw integer token string (possibly prefixed with `-` or `+` and containing `_`).
 ///
 /// # Returns
-/// Parsed `i64` value.
-fn parse_ocaml_int(raw: &str) -> i64 {
+/// Pair `(is_negative, unsigned_magnitude)`.
+fn parse_ocaml_signed_magnitude(raw: &str) -> (bool, u64) {
     let cleaned: String = raw.chars().filter(|&ch| ch != '_').collect();
-    let digits = cleaned.as_str();
+    let trimmed = cleaned.trim();
+    let (neg, digits) = trimmed.strip_prefix('-').map_or_else(
+        || (false, trimmed.strip_prefix('+').unwrap_or(trimmed)),
+        |rest| (true, rest),
+    );
     let (radix, body) = digits
         .strip_prefix("0x")
         .or_else(|| digits.strip_prefix("0X"))
@@ -3056,7 +3457,34 @@ fn parse_ocaml_int(raw: &str) -> i64 {
         })
         .unwrap_or((10, digits));
     let mag = u64::from_str_radix(body, radix).unwrap_or(0);
-    i64::try_from(mag).unwrap_or(i64::MAX)
+    (neg, mag)
+}
+
+/// Parses an OCaml 64-bit integer literal (`int`, `int64`, `nativeint`) with two's-complement wraparound.
+///
+/// # Arguments
+/// * `raw` - Raw integer literal text.
+///
+/// # Returns
+/// Signed 64-bit integer value.
+fn parse_ocaml_i64(raw: &str) -> i64 {
+    let (neg, mag) = parse_ocaml_signed_magnitude(raw);
+    let val = i64::from_ne_bytes(mag.to_ne_bytes());
+    if neg { val.wrapping_neg() } else { val }
+}
+
+/// Parses an OCaml 32-bit `int32` literal (`l` suffix) with two's-complement wraparound without `as` casts.
+///
+/// # Arguments
+/// * `raw` - Raw integer literal text.
+///
+/// # Returns
+/// Signed 32-bit integer value.
+fn parse_ocaml_i32(raw: &str) -> i32 {
+    let (neg, mag) = parse_ocaml_signed_magnitude(raw);
+    let lo = u32::try_from(mag & 0xFFFF_FFFF_u64).unwrap_or(0);
+    let val = i32::from_ne_bytes(lo.to_ne_bytes());
+    if neg { val.wrapping_neg() } else { val }
 }
 
 /// Parses an OCaml floating-point literal with `_` separators.

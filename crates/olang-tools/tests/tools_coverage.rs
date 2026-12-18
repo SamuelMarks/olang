@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// SPEC: specs/10-artifacts-build-and-platform-tools.md#bytecode-vm-interactive-toplevel-generators-and-lsp
 //! End-to-end integration, parser/codegen, protocol, and CLI tests for `olang-tools`.
 
 use std::io::Cursor;
@@ -67,8 +68,13 @@ fn write_test_cmi(
     mli_src: &str,
 ) -> OlangResult<()> {
     let cfg = SemaConfig {
-        include_dirs: Vec::new(),
+        include_dirs: mli_path
+            .parent()
+            .map(Path::to_path_buf)
+            .into_iter()
+            .collect(),
         emit_ocmi_output: Some(cmi_path.to_path_buf()),
+        ..SemaConfig::default()
     };
     let typed = check_interface(mli_path, mli_src, &cfg, Some(fs))?;
     let _ = emit_verified_cmi(&typed, mli_path, &cfg, Some(fs))?;
@@ -220,29 +226,25 @@ let version_tag = 55
         &fs,
         Path::new("inc/lexing.mli"),
         Path::new("inc/lexing.ocmi"),
-        "type lexbuf\n",
+        "type position = { pos_fname : string; pos_lnum : int; pos_bol : int; pos_cnum : int }\nval dummy_pos : position\ntype lexbuf = { mutable lex_abs_pos : int; mutable lex_curr_pos : int; mutable lex_start_p : position; mutable lex_curr_p : position }\n",
+    )?;
+    write_test_cmi(
+        &fs,
+        Path::new("inc/parsing.mli"),
+        Path::new("inc/parsing.ocmi"),
+        "exception Parse_error\nval symbol_start_pos : unit -> Lexing.position\nval symbol_end_pos : unit -> Lexing.position\nval rhs_start_pos : int -> Lexing.position\nval rhs_end_pos : int -> Lexing.position\nval symbol_start : unit -> int\nval symbol_end : unit -> int\nval rhs_start : int -> int\nval rhs_end : int -> int\n",
     )?;
     let sema_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("inc")],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
-    let _iface_ast = parse_interface(Path::new("calc.mli"), &out.mli_source)?;
-    let _checked_sig =
-        check_interface(Path::new("calc.mli"), &out.mli_source, &sema_cfg, Some(&fs))?;
-    let _impl_ast = parse_implementation(Path::new("calc.ml"), &out.ml_source)?;
-    let _typed_impl =
-        check_implementation(Path::new("calc.ml"), &out.ml_source, &sema_cfg, Some(&fs))?;
+    let _ = parse_interface(Path::new("calc.mli"), &out.mli_source)?;
+    let _ = check_interface(Path::new("calc.mli"), &out.mli_source, &sema_cfg, Some(&fs))?;
+    let _ = parse_implementation(Path::new("calc.ml"), &out.ml_source)?;
+    let _ = check_implementation(Path::new("calc.ml"), &out.ml_source, &sema_cfg, Some(&fs))?;
 
-    // Ambiguous grammar exercising shift/reduce and reduce/reduce conflict reporting.
-    let ambig = r"
-%token A EOF
-%start s
-%type <int> s
-%%
-s: a EOF { $1 } | b EOF { $1 } ;
-a: A { 1 } | a A { $1 } ;
-b: A { 2 } ;
-";
+    let ambig = "%token A EOF\n%start s\n%type <int> s\n%%\ns: a EOF { $1 } | b EOF { $1 } ;\na: A { 1 } | a A { $1 } ;\nb: A { 2 } ;\n";
     let ambig_out = compile_mly_grammar(Path::new("ambig.mly"), ambig)?;
     check(
         ambig_out.reduce_reduce_conflicts >= 1 || ambig_out.shift_reduce_conflicts >= 1,
@@ -326,6 +328,7 @@ let f (x : Gamma.arg) =
             mode: DepOutputMode::TopologicalSort,
             include_dirs: vec![PathBuf::from("lib")],
             implicit_opens: Vec::new(),
+            ..DepConfig::default()
         },
         &fs,
     )?;
@@ -347,6 +350,7 @@ let f (x : Gamma.arg) =
             },
             include_dirs: vec![PathBuf::from("lib")],
             implicit_opens: Vec::new(),
+            ..DepConfig::default()
         },
         &fs,
     )?;
@@ -355,21 +359,29 @@ let f (x : Gamma.arg) =
             && mk_one.contains("app.cmx : lib/alpha.cmx app.cmi"),
         "Makefile cmo/cmx dependency lines",
     )?;
+    verify_dep_cycle_rejected(&fs)
+}
 
-    // Cycle detection under -sort.
+/// Verifies that `analyze_dependencies` in topological-sort mode rejects circular module dependencies.
+///
+/// # Arguments
+/// * `fs` - Shared [`InMemoryFs`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected failure.
+fn verify_dep_cycle_rejected(fs: &InMemoryFs) -> OlangResult<()> {
     fs.write_bytes(Path::new("cyc_a.ml"), b"let x = Cyc_b.y\n")?;
     fs.write_bytes(Path::new("cyc_b.ml"), b"let y = Cyc_a.x\n")?;
+    let sort_cfg = DepConfig {
+        mode: DepOutputMode::TopologicalSort,
+        ..DepConfig::default()
+    };
     let cyc_res = analyze_dependencies(
         &[PathBuf::from("cyc_a.ml"), PathBuf::from("cyc_b.ml")],
-        &DepConfig {
-            mode: DepOutputMode::TopologicalSort,
-            include_dirs: Vec::new(),
-            implicit_opens: Vec::new(),
-        },
-        &fs,
+        &sort_cfg,
+        fs,
     );
-    check(cyc_res.is_err(), "dependency cycle rejected in -sort")?;
-    Ok(())
+    check(cyc_res.is_err(), "dependency cycle rejected in -sort")
 }
 
 /// Builds synthetic `.ocmo` and `.cmxa` binary artifacts and tests `olang-objinfo` across all 4 formats.
@@ -437,6 +449,8 @@ fn objinfo_inspects_ocmi_ocmx_ocmo_and_cmxa() -> OlangResult<()> {
     bc_payload.extend_from_slice(&1_u32.to_le_bytes()); // 1 export
     push_len_str(&mut bc_payload, "run");
     bc_payload.extend_from_slice(&1_u16.to_le_bytes());
+    bc_payload.extend_from_slice(&0_u32.to_le_bytes()); // 0 constants
+    bc_payload.extend_from_slice(&0_u32.to_le_bytes()); // 0 functions
     let bc_sha: [u8; 32] = Sha256::digest(&bc_payload).into();
     let mut bc_file_bytes = b"#!/usr/bin/env olangrun\n".to_vec();
     bc_file_bytes.extend_from_slice(OCMO_MAGIC);
@@ -448,7 +462,17 @@ fn objinfo_inspects_ocmi_ocmx_ocmo_and_cmxa() -> OlangResult<()> {
         ocmo_sum.unit_name == "Runner" && ocmo_sum.assumptions.len() == 1,
         ".ocmo summary with shebang",
     )?;
+    verify_cmxa_and_unknown_magic(&fs)
+}
 
+/// Verifies `.cmxa` companion `.ocmx` inspection and unknown magic rejection.
+///
+/// # Arguments
+/// * `fs` - Shared [`InMemoryFs`] containing `math.ocmx`.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected failure.
+fn verify_cmxa_and_unknown_magic(fs: &InMemoryFs) -> OlangResult<()> {
     // 4. OLANGCMXA\x01 .cmxa referencing companion math.ocmx on fs.
     let mut cmxa_payload = Vec::new();
     push_len_str(&mut cmxa_payload, "libmath.a");
@@ -464,7 +488,7 @@ fn objinfo_inspects_ocmi_ocmx_ocmo_and_cmxa() -> OlangResult<()> {
     cmxa_bytes.extend_from_slice(&cmxa_sha);
     cmxa_bytes.extend_from_slice(&cmxa_payload);
     fs.write_bytes(Path::new("libmath.cmxa"), &cmxa_bytes)?;
-    let cmxa_sum = summarize_artifact_file(Path::new("libmath.cmxa"), &fs)?;
+    let cmxa_sum = summarize_artifact_file(Path::new("libmath.cmxa"), fs)?;
     check(
         cmxa_sum.format == "cmxa"
             && !cmxa_sum.exported_functions.is_empty()
@@ -474,8 +498,7 @@ fn objinfo_inspects_ocmi_ocmx_ocmo_and_cmxa() -> OlangResult<()> {
     check(
         summarize_artifact_bytes(Path::new("bad.bin"), b"UNKNOWN_MAGIC", None).is_err(),
         "unknown magic rejected",
-    )?;
-    Ok(())
+    )
 }
 
 /// Tests `olang-fmt` and `olang-doc` (Markdown and HTML5 rendering with `@param`/`@return`/`@raise` and `{!ref}`).
@@ -932,8 +955,8 @@ rule tok = parse
 "#;
     let gen_lex = compile_mll_to_ocaml(Path::new("adv.mll"), adv_mll)?;
     check(
-        gen_lex.contains("Lexing.lexeme"),
-        "variable-length capture fallback",
+        gen_lex.contains("Lexing.sub_lexeme"),
+        "TDFA submatch register sub_lexeme capture",
     )?;
 
     for bad_mll in [
@@ -1216,6 +1239,7 @@ fn dep_tool_makefile_wrapping_and_empty_sort() -> OlangResult<()> {
             mode: DepOutputMode::TopologicalSort,
             include_dirs: Vec::new(),
             implicit_opens: Vec::new(),
+            ..DepConfig::default()
         },
         &fs,
     )?;
@@ -1230,6 +1254,7 @@ fn dep_tool_makefile_wrapping_and_empty_sort() -> OlangResult<()> {
             mode: DepOutputMode::Modules,
             include_dirs: Vec::new(),
             implicit_opens: Vec::new(),
+            ..DepConfig::default()
         },
         &fs,
     )?;
@@ -1259,6 +1284,7 @@ fn dep_tool_makefile_wrapping_and_empty_sort() -> OlangResult<()> {
                 },
                 include_dirs: vec![PathBuf::from("inc")],
                 implicit_opens: Vec::new(),
+                ..DepConfig::default()
             },
             &fs,
         )?;
@@ -1275,6 +1301,7 @@ fn dep_tool_makefile_wrapping_and_empty_sort() -> OlangResult<()> {
             mode: DepOutputMode::TopologicalSort,
             include_dirs: vec![PathBuf::from("inc")],
             implicit_opens: Vec::new(),
+            ..DepConfig::default()
         },
         &fs,
     )?;
@@ -1299,6 +1326,7 @@ fn objinfo_fmt_and_doc_remaining_branches() -> OlangResult<()> {
     let cfg_inc = SemaConfig {
         include_dirs: vec![PathBuf::from("inc")],
         emit_ocmi_output: Some(PathBuf::from("ext.ocmi")),
+        ..SemaConfig::default()
     };
     let ext_mli = "external c_op : Base.t -> Base.t = \"c_op\"\nval poly_id : 'a. 'a -> 'a\n";
     let typed_ext = check_interface(Path::new("ext.mli"), ext_mli, &cfg_inc, Some(&fs))?;
@@ -1448,11 +1476,7 @@ fn objinfo_errors_and_fmt_doc_ml_branches() -> OlangResult<()> {
     for bad_art in [
         b"#!no_newline".to_vec(),
         b"OLANGBC\x01short".to_vec(),
-        {
-            let mut b = OCMO_MAGIC.to_vec();
-            b.extend_from_slice(&[0_u8; 33]);
-            b
-        },
+        [OCMO_MAGIC.as_slice(), &[0_u8; 33]].concat(),
         wrap_ocmo(&[]),
         wrap_ocmo(&[99]),
         wrap_ocmo(&[2, 1]),
@@ -1465,11 +1489,7 @@ fn objinfo_errors_and_fmt_doc_ml_branches() -> OlangResult<()> {
             1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1,
         ]),
         b"OLANGCMXA\x01short".to_vec(),
-        {
-            let mut b = CMXA_MAGIC.to_vec();
-            b.extend_from_slice(&[0_u8; 33]);
-            b
-        },
+        [CMXA_MAGIC.as_slice(), &[0_u8; 33]].concat(),
         trailing_cbytes,
     ] {
         check(
@@ -1484,7 +1504,14 @@ fn objinfo_errors_and_fmt_doc_ml_branches() -> OlangResult<()> {
     let _ = execute_fmt(FmtMode::WriteInPlace, &[PathBuf::from("clean.ml")], "", &fs)?;
     let _ = execute_fmt(FmtMode::WriteInPlace, &[PathBuf::from("clean.ml")], "", &fs)?;
     check(out_fmt.contains("let x = 1"), "EmitStdout on file")?;
+    verify_rich_doc_ml_and_edge_mli()
+}
 
+/// Verifies `doc_gen` on `.ml`/`.mli` items, empty-body doc comments, unclosed inline tags, and stop comments.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected test failure.
+fn verify_rich_doc_ml_and_edge_mli() -> OlangResult<()> {
     // 5. doc_gen on .ml / .mli items, empty-body doc comments, unclosed inline tags, and stop comments.
     let rich_doc_ml = r#"(** Module-only header with "quotes". *)
 (* ordinary comment *)
@@ -1586,7 +1613,14 @@ fn lsp_and_tools_cli_exhaustive_branches() -> OlangResult<()> {
             "expected transport framing error",
         )?;
     }
+    verify_lsp_in_memory_serve_loop()
+}
 
+/// Exercises `LspServer::serve_loop` across notifications, document symbols, formatting, hover, definition, and completion.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected test failure.
+fn verify_lsp_in_memory_serve_loop() -> OlangResult<()> {
     let mut srv = LspServer::new(Vec::new());
     check(
         srv.handle_raw_json("{invalid_json", None).is_err(),

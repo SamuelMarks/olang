@@ -3,7 +3,7 @@
     primitives (`caml_ephemeron_*`) and weak-key hash tables ([K1], [K2], [Kn]). *)
 
 (** Re-exported {!Hashtbl.statistics} bucket distribution record. *)
-type statistics = [ `Hashtbl_statistics of int ] = {
+type statistics = Hashtbl.statistics = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;
@@ -11,7 +11,7 @@ type statistics = [ `Hashtbl_statistics of int ] = {
 }
 
 (** Raw untyped ephemeron heap block managed by [olang-rt]'s fixed-point major GC marker. *)
-type raw_ephem = [ `Ephem_kn of nativeint ]
+type raw_ephem
 
 (** Reserved header words (`link` + `data`) preceding key slots in [olang-rt] ephemerons (`2`). *)
 let ephem_offset : int = 2
@@ -101,7 +101,7 @@ module type S = sig
   type key
 
   (** Mutable weak-key hash table mapping [key] to ['a]. *)
-  type !'a t = [ `Ephem_table_t of 'a option ]
+  type !'a t
 
   (** [create n] allocates a weak-key hash table with initial hint [n]. *)
   val create : int -> 'a t
@@ -182,7 +182,7 @@ module type SeededS = sig
   type key
 
   (** Mutable seeded weak-key hash table mapping [key] to ['a]. *)
-  type !'a t = [ `Ephem_table_t of 'a option ]
+  type !'a t
 
   (** [create ?random n] allocates a weak-key hash table with optional random seed. *)
   val create : ?random:bool -> int -> 'a t
@@ -299,7 +299,7 @@ module MakeTable (C : CellSpec) : SeededS with type key = C.key = struct
   }
 
   (** Mutable weak-key hash table state. *)
-  type !'a t = [ `Ephem_table_t of 'a option ] = {
+  type !'a t = {
     mutable buckets : 'a entry list array;
     mutable upper_len : int;
     initial_size : int;
@@ -794,7 +794,7 @@ end
 (** Single-key (`1`-key) ephemerons and weak-key hash tables. *)
 module K1 = struct
   (** 1-key ephemeron handle matching [ephemeron.mli]. *)
-  type ('k, 'd) t = [ `Ephem_k1 of ('k * 'd) option ]
+  type ('k, 'd) t = raw_ephem
 
   (** Zero-cost projection from [raw_ephem] to {!t}. *)
   external of_raw : raw_ephem -> ('k, 'd) t = "%identity"
@@ -958,7 +958,7 @@ end
 (** Two-key (`2`-key) conjunctive ephemerons and weak-key hash tables. *)
 module K2 = struct
   (** 2-key ephemeron handle matching [ephemeron.mli]. *)
-  type ('k1, 'k2, 'd) t = [ `Ephem_k2 of ('k1 * 'k2 * 'd) option ]
+  type ('k1, 'k2, 'd) t = raw_ephem
 
   (** Zero-cost projection from [raw_ephem] to {!t}. *)
   external of_raw : raw_ephem -> ('k1, 'k2, 'd) t = "%identity"

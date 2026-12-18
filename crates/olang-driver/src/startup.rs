@@ -4,6 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
+use olang_codegen::RtOptionalSubsystem;
 use olang_error::OlangResult;
 use olang_lower_hloml::sanitize_symbol;
 use olang_lower_oml::oml_to_llvm::sanitize_frametable_unit;
@@ -12,8 +13,8 @@ use olang_mlir::{
     MlirRegionLike as _, MlirValue, PersistentMlirSession,
     builder::{MlirAttr, MlirModuleSpec, OpKind},
     llvm_builder::{
-        LlvmFuncConfig, LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability, LlvmIcmpPred,
-        LlvmLinkage, LlvmTailKind,
+        LlvmFuncConfig, LlvmFuncGcStrategy, LlvmGepBounds, LlvmGlobalConfig, LlvmGlobalMutability,
+        LlvmIcmpPred, LlvmLinkage, LlvmTailKind,
     },
 };
 use olang_sema::types::{DynamicSlot, ModuleSigBody, SemSig, TypeArena};
@@ -37,6 +38,9 @@ use crate::cli::StdlibLinkMode;
 /// `"_LLVM_StackMaps"` on Mach-O, `""` on COFF/PE and `WebAssembly`, or `"__LLVM_StackMaps"` on ELF.
 #[must_use]
 pub fn stackmap_symbol_for_triple(triple: &TargetTriple) -> &'static str {
+    if !GcRootLoweringMode::default_for_target(triple).uses_statepoints() {
+        return "";
+    }
     match triple.object_format() {
         ObjectContainerFormat::MachO => "_LLVM_StackMaps",
         ObjectContainerFormat::CoffPe | ObjectContainerFormat::Wasm => "",
@@ -162,6 +166,29 @@ impl LinkedUnitSpec {
             unit_name,
             FrametableRegistrationMode::OmitUnderStatepoints,
         )
+    }
+
+    /// Creates a [`LinkedUnitSpec`] from `unit_name` with target-appropriate frametable registration.
+    ///
+    /// Selects [`FrametableRegistrationMode::ShadowStackTable`] when `triple` uses
+    /// [`GcRootLoweringMode::ShadowStackFallback`] (`s390x`, `ppc64le`) and
+    /// [`FrametableRegistrationMode::OmitUnderStatepoints`] otherwise.
+    ///
+    /// # Arguments
+    /// * `unit_name` - Capitalized OCaml unit name.
+    /// * `triple` - Target [`TargetTriple`].
+    ///
+    /// # Returns
+    /// Populated [`LinkedUnitSpec`].
+    #[must_use]
+    pub fn from_unit_name_for_target(unit_name: &str, triple: &TargetTriple) -> Self {
+        let mode = match GcRootLoweringMode::default_for_target(triple) {
+            GcRootLoweringMode::ShadowStackFallback => FrametableRegistrationMode::ShadowStackTable,
+            GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::WasmLinearShadowStack => {
+                FrametableRegistrationMode::OmitUnderStatepoints
+            }
+        };
+        Self::from_unit_name_with_frametable_mode(unit_name, mode)
     }
 
     /// Creates a [`LinkedUnitSpec`] from `unit_name` with an explicit [`FrametableRegistrationMode`].
@@ -467,7 +494,8 @@ fn emit_slot_wrapper_pair(
     let g_sym = format!("olang_global_{key}");
     let g_ext =
         format!("  llvm.mlir.global external @{g_sym}() {{addr_space = 0 : i32}} : i64{lf}");
-    *existing_prefix = existing_prefix.replace(&g_ext, "");
+    let g_fn_ext = format!("  llvm.func @{g_sym}() -> i64{lf}");
+    *existing_prefix = existing_prefix.replace(&g_ext, "").replace(&g_fn_ext, "");
     if !existing_prefix.contains(&format!("@{g_sym}(")) {
         let _ = writeln!(
             extra,
@@ -481,11 +509,20 @@ fn emit_slot_wrapper_pair(
     let p_sym = format!("olang_prim_{key}");
     let p_ext =
         format!("  llvm.mlir.global external @{p_sym}() {{addr_space = 0 : i32}} : i64{lf}");
-    *existing_prefix = existing_prefix.replace(&p_ext, "");
+    let p_fn_ext = format!("  llvm.func @{p_sym}(i64) -> i64{lf}");
+    *existing_prefix = existing_prefix.replace(&p_ext, "").replace(&p_fn_ext, "");
     if !existing_prefix.contains(&format!("@{p_sym}(")) {
+        let gc_attr = match gc_mode {
+            GcRootLoweringMode::StatepointStackmaps => {
+                " attributes {garbageCollector = \"statepoint-example\"}"
+            }
+            GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+                ""
+            }
+        };
         let _ = writeln!(
             extra,
-            "  llvm.func weak_odr unnamed_addr @{p_sym}(%a0: i64) -> i64 {{"
+            "  llvm.func weak_odr unnamed_addr @{p_sym}(%a0: i64) -> i64{gc_attr} {{"
         );
         emit_chained_slot_loads(extra, mod_cell, slot_path, "%cl");
         let _ = writeln!(
@@ -1056,14 +1093,34 @@ fn build_unit_init_fn_in_memory(
                 })
         })
         .and_then(|()| {
+            let init_cfg = LlvmFuncConfig {
+                gc_strategy: func_gc_strategy(gc_mode),
+                ..LlvmFuncConfig::default()
+            };
             b.define_func(
                 init_fn,
                 &[b.ptr_type()],
                 Some(b.i64_type()),
-                LlvmFuncConfig::default(),
+                init_cfg,
                 region,
             )
         })
+}
+
+/// Maps [`GcRootLoweringMode`] to [`LlvmFuncGcStrategy`] for generated unit wrapper functions.
+///
+/// # Arguments
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+///
+/// # Returns
+/// [`LlvmFuncGcStrategy::StatepointExample`] under statepoints, or [`LlvmFuncGcStrategy::None`] otherwise.
+const fn func_gc_strategy(gc_mode: GcRootLoweringMode) -> LlvmFuncGcStrategy {
+    match gc_mode {
+        GcRootLoweringMode::StatepointStackmaps => LlvmFuncGcStrategy::StatepointExample,
+        GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+            LlvmFuncGcStrategy::None
+        }
+    }
 }
 
 /// Emits lazy unit-initialization check plus chained `getelementptr` + `load` instructions
@@ -1141,6 +1198,294 @@ fn build_chained_slot_loads_in_memory<'c, 'b>(
         })
 }
 
+/// Links a 1-slot `CamlRootsBlock` (`rb`, whose slot `rb[8]` already holds `%a0`) onto
+/// `ds[9]` (`CamlDomainState::local_roots`) across `@<U>__init(%ds)` inside `init_blk`, then unlinks it.
+///
+/// # Arguments
+/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `init_blk` - Cold lazy-initialization [`MlirBlock`].
+/// * `cont_blk` - Continuation [`MlirBlock`] receiving the initialized module word.
+/// * `init_fn` - Target `@<U>__init` symbol name.
+/// * `ptrs` - `(rb, slot0_ptr, fallback_ptr)` pointers from `entry_blk`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if instruction construction fails.
+fn populate_shadow_rooted_init_block_in_memory<'c, 'b>(
+    b: &LlvmDialectBuilder<'c>,
+    init_blk: &'b MlirBlock<'c>,
+    cont_blk: &'b MlirBlock<'c>,
+    init_fn: &str,
+    ptrs: (MlirValue<'c, 'b>, MlirValue<'c, 'b>, MlirValue<'c, 'b>),
+) -> OlangResult<()> {
+    let (rb, slot0_ptr, fallback_ptr) = ptrs;
+    b.call_direct(
+        init_blk,
+        "caml_domain_state_ptr",
+        &[],
+        Some(b.ptr_type()),
+        LlvmTailKind::None,
+    )
+    .and_then(|ds_opt| {
+        let ds = ds_opt.unwrap_or(fallback_ptr);
+        b.const_i64(init_blk, 9).and_then(|nine| {
+            b.gep_i64(init_blk, ds, &[nine], LlvmGepBounds::InBounds)
+                .and_then(|lr_slot| {
+                    b.load_typed(init_blk, lr_slot, b.i64_type(), 0)
+                        .and_then(|prev_lr| {
+                            b.store_typed(init_blk, prev_lr, rb, 8)
+                                .and_then(|()| b.const_i64(init_blk, 1))
+                                .and_then(|one| {
+                                    b.const_i64(init_blk, 0).and_then(|zero| {
+                                        [
+                                            (1_i64, one),
+                                            (2, one),
+                                            (4, zero),
+                                            (5, zero),
+                                            (6, zero),
+                                            (7, zero),
+                                        ]
+                                        .into_iter()
+                                        .try_fold((), |(), (idx, wv)| {
+                                            b.const_i64(init_blk, idx)
+                                                .and_then(|iv| {
+                                                    b.gep_i64(
+                                                        init_blk,
+                                                        rb,
+                                                        &[iv],
+                                                        LlvmGepBounds::InBounds,
+                                                    )
+                                                })
+                                                .and_then(|wp| b.store_typed(init_blk, wv, wp, 8))
+                                        })
+                                        .and_then(|()| {
+                                            b.ptrtoint(init_blk, slot0_ptr, b.i64_type())
+                                        })
+                                        .and_then(|s0_i64| {
+                                            b.const_i64(init_blk, 3)
+                                                .and_then(|three| {
+                                                    b.gep_i64(
+                                                        init_blk,
+                                                        rb,
+                                                        &[three],
+                                                        LlvmGepBounds::InBounds,
+                                                    )
+                                                })
+                                                .and_then(|t0_p| {
+                                                    b.store_typed(init_blk, s0_i64, t0_p, 8)
+                                                })
+                                        })
+                                        .and_then(|()| b.ptrtoint(init_blk, rb, b.i64_type()))
+                                        .and_then(|rb_i64| {
+                                            b.store_typed(init_blk, rb_i64, lr_slot, 0)
+                                        })
+                                        .and_then(|()| {
+                                            b.call_direct(
+                                                init_blk,
+                                                init_fn,
+                                                &[ds],
+                                                Some(b.i64_type()),
+                                                LlvmTailKind::None,
+                                            )
+                                        })
+                                        .and_then(
+                                            |inited_opt| {
+                                                b.store_typed(init_blk, prev_lr, lr_slot, 0)
+                                                    .and_then(|()| {
+                                                        b.br(
+                                                            init_blk,
+                                                            cont_blk,
+                                                            &[inited_opt.unwrap_or(one)],
+                                                        )
+                                                    })
+                                            },
+                                        )
+                                    })
+                                })
+                        })
+                })
+        })
+    })
+}
+
+/// Emits lazy unit initialization and chained `slot_path` loads for `@olang_prim_<key>` under
+/// `ShadowStackFallback` / `WasmLinearShadowStack`, rooting `%a0` in a 1-slot `CamlRootsBlock` across `@<U>__init`.
+///
+/// # Arguments
+/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `blks` - `(p_entry, p_init, p_cont)` basic blocks of `@olang_prim_<key>`.
+/// * `unit_syms` - `(mod_cell, init_fn)` symbol names.
+/// * `slot_path` - Sequence of 0-based module word indices.
+/// * `a0` - Incoming `i64` argument to `@olang_prim_<key>`.
+///
+/// # Returns
+/// Pair `(closure_word, relocated_a0_word)` inside `p_cont`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if instruction construction fails.
+fn build_shadow_rooted_prim_loads_in_memory<'c, 'b>(
+    b: &LlvmDialectBuilder<'c>,
+    blks: (&'b MlirBlock<'c>, &'b MlirBlock<'c>, &'b MlirBlock<'c>),
+    unit_syms: (&str, &str),
+    slot_path: &[usize],
+    a0: MlirValue<'c, 'b>,
+) -> OlangResult<(MlirValue<'c, 'b>, MlirValue<'c, 'b>)> {
+    let (entry_blk, init_blk, cont_blk) = blks;
+    let (mod_cell, init_fn) = unit_syms;
+    b.const_i64(entry_blk, 9)
+        .and_then(|nine| b.alloca_array(entry_blk, b.i64_type(), nine, 8))
+        .and_then(|rb| {
+            b.const_i64(entry_blk, 8)
+                .and_then(|eight| b.gep_i64(entry_blk, rb, &[eight], LlvmGepBounds::InBounds))
+                .and_then(|slot0_ptr| {
+                    b.store_typed(entry_blk, a0, slot0_ptr, 8)
+                        .and_then(|()| b.addressof_global(entry_blk, mod_cell, b.ptr_type()))
+                        .and_then(|cp| {
+                            b.load_typed(entry_blk, cp, b.i64_type(), 0).and_then(|mv| {
+                                b.const_i64(entry_blk, 1).and_then(|one| {
+                                    b.icmp(entry_blk, LlvmIcmpPred::Eq, mv, one)
+                                        .and_then(|need_init| {
+                                            b.cond_br(
+                                                entry_blk,
+                                                need_init,
+                                                (init_blk, cont_blk),
+                                                (&[], &[mv]),
+                                                Some((1, 2000)),
+                                            )
+                                        })
+                                        .and_then(|()| {
+                                            populate_shadow_rooted_init_block_in_memory(
+                                                b,
+                                                init_blk,
+                                                cont_blk,
+                                                init_fn,
+                                                (rb, slot0_ptr, cp),
+                                            )
+                                        })
+                                })
+                            })
+                        })
+                        .and_then(|()| extract_first_block_arg(cont_blk))
+                        .and_then(|mv0| {
+                            slot_path.iter().try_fold(mv0, |cur_val, &slot_idx| {
+                                let idx_i64 = i64::try_from(slot_idx).unwrap_or(0);
+                                b.inttoptr(cont_blk, cur_val, b.ptr_type()).and_then(|mp| {
+                                    b.const_i64(cont_blk, idx_i64)
+                                        .and_then(|idx_v| {
+                                            b.gep_i64(
+                                                cont_blk,
+                                                mp,
+                                                &[idx_v],
+                                                LlvmGepBounds::Unchecked,
+                                            )
+                                        })
+                                        .and_then(|fp| b.load_typed(cont_blk, fp, b.i64_type(), 0))
+                                })
+                            })
+                        })
+                        .and_then(|cl| {
+                            b.load_typed(cont_blk, slot0_ptr, b.i64_type(), 8)
+                                .map(|live_a0| (cl, live_a0))
+                        })
+                })
+        })
+}
+
+/// Populates the body of `@olang_prim_<key>(%a0: i64) -> i64`, rooting `%a0` across lazy `@<U>__init`
+/// under both `StatepointStackmaps` (`!llvm.ptr<1>`) and `ShadowStackFallback` / `WasmLinearShadowStack`
+/// (`CamlRootsBlock`) so first-time module initialization minor GCs relocate `%a0`.
+///
+/// # Arguments
+/// * `b` - Active [`LlvmDialectBuilder`].
+/// * `blks` - `(p_entry, p_init, p_cont)` basic blocks of `@olang_prim_<key>`.
+/// * `unit_syms` - `(mod_cell, init_fn)` symbol names.
+/// * `slot_path` - Sequence of 0-based module word indices.
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if instruction construction fails.
+fn populate_prim_slot_wrapper_in_memory<'c, 'b>(
+    b: &LlvmDialectBuilder<'c>,
+    blks: (&'b MlirBlock<'c>, &'b MlirBlock<'c>, &'b MlirBlock<'c>),
+    unit_syms: (&str, &str),
+    slot_path: &[usize],
+    gc_mode: GcRootLoweringMode,
+) -> OlangResult<()> {
+    let (p_entry, p_init, p_cont) = blks;
+    extract_first_block_arg(p_entry).and_then(|a0| match gc_mode {
+        GcRootLoweringMode::StatepointStackmaps => b
+            .inttoptr(p_entry, a0, b.gc_ptr_type())
+            .and_then(|arg_val| {
+                build_chained_slot_loads_in_memory(
+                    b,
+                    (p_entry, p_init, p_cont),
+                    unit_syms,
+                    slot_path,
+                )
+                .and_then(|cl| {
+                    b.call_direct(
+                        p_cont,
+                        "caml_domain_state_ptr",
+                        &[],
+                        Some(b.ptr_type()),
+                        LlvmTailKind::None,
+                    )
+                    .and_then(|ds_opt| {
+                        b.inttoptr(p_cont, cl, b.ptr_type())
+                            .map(|fb_ptr| ds_opt.unwrap_or(fb_ptr))
+                    })
+                    .and_then(|ds| {
+                        b.inttoptr(p_cont, cl, b.gc_ptr_type()).and_then(|clp| {
+                            b.call_direct(
+                                p_cont,
+                                "olang_rt_apply1",
+                                &[ds, clp, arg_val],
+                                Some(b.gc_ptr_type()),
+                                LlvmTailKind::None,
+                            )
+                            .and_then(|rvp_opt| {
+                                b.ptrtoint(p_cont, rvp_opt.unwrap_or(clp), b.i64_type())
+                            })
+                        })
+                    })
+                    .and_then(|rv| b.return_val(p_cont, rv))
+                })
+            }),
+        GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {
+            build_shadow_rooted_prim_loads_in_memory(
+                b,
+                (p_entry, p_init, p_cont),
+                unit_syms,
+                slot_path,
+                a0,
+            )
+            .and_then(|(cl, arg_val)| {
+                b.call_direct(
+                    p_cont,
+                    "caml_domain_state_ptr",
+                    &[],
+                    Some(b.ptr_type()),
+                    LlvmTailKind::None,
+                )
+                .and_then(|ds_opt| {
+                    b.inttoptr(p_cont, cl, b.ptr_type())
+                        .map(|fb_ptr| ds_opt.unwrap_or(fb_ptr))
+                })
+                .and_then(|ds| {
+                    b.call_direct(
+                        p_cont,
+                        "olang_rt_apply1",
+                        &[ds, cl, arg_val],
+                        Some(b.i64_type()),
+                        LlvmTailKind::None,
+                    )
+                    .map(|rv_opt| rv_opt.unwrap_or(cl))
+                })
+                .and_then(|rv| b.return_val(p_cont, rv))
+            })
+        }
+    })
+}
+
 /// Emits `weak_odr unnamed_addr` `@olang_global_<key>()` and `@olang_prim_<key>(%a0)` into `b`.
 ///
 /// # Arguments
@@ -1164,6 +1509,7 @@ fn build_slot_wrapper_pair_in_memory(
     let loc = MlirLocation::unknown(b.context());
     let weak_cfg = LlvmFuncConfig {
         linkage: LlvmLinkage::WeakOdr,
+        gc_strategy: func_gc_strategy(gc_mode),
         ..LlvmFuncConfig::default()
     };
     let g_sym = format!("olang_global_{key}");
@@ -1188,62 +1534,14 @@ fn build_slot_wrapper_pair_in_memory(
         let p_entry = p_reg.append_block(MlirBlock::new(&[(b.i64_type(), loc)]));
         let p_init = p_reg.append_block(MlirBlock::new(&[]));
         let p_cont = p_reg.append_block(MlirBlock::new(&[(b.i64_type(), loc)]));
-        extract_first_block_arg(&p_entry)
-            .and_then(|a0| {
-                build_chained_slot_loads_in_memory(
-                    b,
-                    (&p_entry, &p_init, &p_cont),
-                    unit_syms,
-                    slot_path,
-                )
-                .and_then(|cl| {
-                    b.call_direct(
-                        &p_cont,
-                        "caml_domain_state_ptr",
-                        &[],
-                        Some(b.ptr_type()),
-                        LlvmTailKind::None,
-                    )
-                    .and_then(|ds_opt| {
-                        b.inttoptr(&p_cont, a0, b.ptr_type())
-                            .map(|fb_ptr| ds_opt.unwrap_or(fb_ptr))
-                    })
-                    .and_then(|ds| match gc_mode {
-                        GcRootLoweringMode::StatepointStackmaps => b
-                            .inttoptr(&p_cont, cl, b.gc_ptr_type())
-                            .and_then(|clp| {
-                                b.inttoptr(&p_cont, a0, b.gc_ptr_type())
-                                    .map(|a0p| (clp, a0p))
-                            })
-                            .and_then(|(clp, a0p)| {
-                                b.call_direct(
-                                    &p_cont,
-                                    "olang_rt_apply1",
-                                    &[ds, clp, a0p],
-                                    Some(b.gc_ptr_type()),
-                                    LlvmTailKind::None,
-                                )
-                                .and_then(|rvp_opt| {
-                                    b.ptrtoint(&p_cont, rvp_opt.unwrap_or(clp), b.i64_type())
-                                })
-                            }),
-                        GcRootLoweringMode::ShadowStackFallback
-                        | GcRootLoweringMode::WasmLinearShadowStack => b
-                            .call_direct(
-                                &p_cont,
-                                "olang_rt_apply1",
-                                &[ds, cl, a0],
-                                Some(b.i64_type()),
-                                LlvmTailKind::None,
-                            )
-                            .map(|rv_opt| rv_opt.unwrap_or(cl)),
-                    })
-                    .and_then(|rv| b.return_val(&p_cont, rv))
-                })
-            })
-            .and_then(|()| {
-                b.define_func(&p_sym, &[b.i64_type()], Some(b.i64_type()), weak_cfg, p_reg)
-            })
+        populate_prim_slot_wrapper_in_memory(
+            b,
+            (&p_entry, &p_init, &p_cont),
+            unit_syms,
+            slot_path,
+            gc_mode,
+        )
+        .and_then(|()| b.define_func(&p_sym, &[b.i64_type()], Some(b.i64_type()), weak_cfg, p_reg))
     })
 }
 
@@ -1300,10 +1598,37 @@ pub fn synthesize_startup_llvm_mlir_for_target(
     stdlib_mode: StdlibLinkMode,
     triple: &TargetTriple,
 ) -> String {
-    synthesize_startup_llvm_mlir_with_stackmap_sym(
+    synthesize_startup_llvm_mlir_for_target_with_subsystems(
+        linked_units,
+        stdlib_mode,
+        triple,
+        &RtOptionalSubsystem::ALL,
+    )
+}
+
+/// Synthesizes the standalone MLIR `llvm`-dialect startup module for `triple` enabling only
+/// `enabled_subsystems` so unused `olang-rt` optional subsystems dead-strip cleanly at link time.
+///
+/// # Arguments
+/// * `linked_units` - Ordered `stdlib` and user units to initialize.
+/// * `stdlib_mode` - Whether `Stdlib.do_at_exit ()` should be invoked upon normal termination.
+/// * `triple` - Target [`TargetTriple`] selecting `_LLVM_StackMaps`, `__LLVM_StackMaps`, or `""`.
+/// * `enabled_subsystems` - Optional `olang-rt` FFI subsystems enabled before unit initialization.
+///
+/// # Returns
+/// Textual MLIR `llvm`-dialect module source.
+#[must_use]
+pub fn synthesize_startup_llvm_mlir_for_target_with_subsystems(
+    linked_units: &[LinkedUnitSpec],
+    stdlib_mode: StdlibLinkMode,
+    triple: &TargetTriple,
+    enabled_subsystems: &[RtOptionalSubsystem],
+) -> String {
+    synthesize_startup_llvm_mlir_with_subsystems(
         linked_units,
         stdlib_mode,
         stackmap_symbol_for_triple(triple),
+        enabled_subsystems,
     )
 }
 
@@ -1370,7 +1695,29 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
     stdlib_mode: StdlibLinkMode,
     stackmap_sym: &str,
 ) -> String {
-    let mut out = String::from("module {\n");
+    synthesize_startup_llvm_mlir_with_subsystems(
+        linked_units,
+        stdlib_mode,
+        stackmap_sym,
+        &RtOptionalSubsystem::ALL,
+    )
+}
+
+/// Emits external `llvm.mlir.global` and `llvm.func` runtime declarations into `out`.
+///
+/// # Arguments
+/// * `out` - Mutable textual MLIR buffer.
+/// * `stackmap_sym` - Target-mangled `StackMap` start symbol.
+/// * `has_shadow_stack` - Whether exact shadow-stack GC registration is active.
+/// * `has_stdlib` - Whether `Stdlib.do_at_exit` should be declared.
+/// * `enabled_subsystems` - Enabled `olang-rt` optional FFI subsystems.
+fn emit_startup_runtime_decls(
+    out: &mut String,
+    stackmap_sym: &str,
+    has_shadow_stack: bool,
+    has_stdlib: bool,
+    enabled_subsystems: &[RtOptionalSubsystem],
+) {
     if stackmap_sym == "__LLVM_StackMaps" {
         let _ = writeln!(
             out,
@@ -1390,22 +1737,51 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
             "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)"
         );
     }
-    if linked_units
-        .iter()
-        .any(|u| u.frametable_mode == FrametableRegistrationMode::ShadowStackTable)
-    {
+    if has_shadow_stack {
+        let _ = writeln!(out, "  llvm.func @olang_rt_enable_exact_shadow_stack_gc()");
         let _ = writeln!(
             out,
             "  llvm.func @olang_rt_register_unit_frametable(i64, !llvm.ptr)"
         );
     }
+    for subsys in enabled_subsystems {
+        let _ = writeln!(out, "  llvm.func @{}()", subsys.enable_symbol_name());
+    }
     let _ = writeln!(out, "  llvm.func @olang_rt_run_main(!llvm.ptr) -> i32");
-
-    let has_stdlib = stdlib_mode == StdlibLinkMode::LinkStdlib
-        && linked_units.iter().any(|u| u.unit_name == "Stdlib");
     if has_stdlib {
         let _ = writeln!(out, "  llvm.func @olang_prim_Stdlib_do_at_exit(i64) -> i64");
     }
+}
+
+/// Synthesizes `@olang_program_entry` and `@main` startup MLIR with explicit optional subsystems.
+///
+/// # Arguments
+/// * `linked_units` - Ordered linked compilation units.
+/// * `stdlib_mode` - [`StdlibLinkMode`].
+/// * `stackmap_sym` - Target-mangled `StackMap` start symbol (`"_LLVM_StackMaps"`, `"__LLVM_StackMaps"`, or `""`).
+/// * `enabled_subsystems` - Optional `olang-rt` FFI subsystems enabled inside `@olang_program_entry`.
+///
+/// # Returns
+/// Textual MLIR `llvm`-dialect module source.
+fn synthesize_startup_llvm_mlir_with_subsystems(
+    linked_units: &[LinkedUnitSpec],
+    stdlib_mode: StdlibLinkMode,
+    stackmap_sym: &str,
+    enabled_subsystems: &[RtOptionalSubsystem],
+) -> String {
+    let mut out = String::from("module {\n");
+    let has_shadow_stack = linked_units
+        .iter()
+        .any(|u| u.frametable_mode == FrametableRegistrationMode::ShadowStackTable);
+    let has_stdlib = stdlib_mode == StdlibLinkMode::LinkStdlib
+        && linked_units.iter().any(|u| u.unit_name == "Stdlib");
+    emit_startup_runtime_decls(
+        &mut out,
+        stackmap_sym,
+        has_shadow_stack,
+        has_stdlib,
+        enabled_subsystems,
+    );
 
     emit_startup_unit_decls(&mut out, linked_units);
 
@@ -1421,6 +1797,19 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
         let _ = writeln!(
             out,
             "    llvm.call @olang_rt_register_llvm_stackmaps(%sm_base) : (!llvm.ptr) -> ()"
+        );
+    }
+    if has_shadow_stack {
+        let _ = writeln!(
+            out,
+            "    llvm.call @olang_rt_enable_exact_shadow_stack_gc() : () -> ()"
+        );
+    }
+    for subsys in enabled_subsystems {
+        let _ = writeln!(
+            out,
+            "    llvm.call @{}() : () -> ()",
+            subsys.enable_symbol_name()
         );
     }
     for (idx, u) in linked_units.iter().enumerate() {
@@ -1476,8 +1865,31 @@ fn synthesize_startup_llvm_mlir_with_stackmap_sym(
 /// Textual MLIR `llvm`-dialect module source.
 #[must_use]
 pub fn synthesize_wasi_crt_reactor_startup_llvm_mlir(linked_units: &[LinkedUnitSpec]) -> String {
+    synthesize_wasi_crt_reactor_startup_llvm_mlir_with_subsystems(
+        linked_units,
+        &RtOptionalSubsystem::ALL,
+    )
+}
+
+/// Synthesizes an MLIR `llvm`-dialect startup module for a WASI `Reactor` linked with `crt1-reactor.o`,
+/// enabling only `enabled_subsystems`.
+///
+/// # Arguments
+/// * `linked_units` - Ordered `stdlib` and user units to initialize.
+/// * `enabled_subsystems` - Optional `olang-rt` FFI subsystems enabled inside `@olang_program_entry`.
+///
+/// # Returns
+/// Textual MLIR `llvm`-dialect module source.
+#[must_use]
+pub fn synthesize_wasi_crt_reactor_startup_llvm_mlir_with_subsystems(
+    linked_units: &[LinkedUnitSpec],
+    enabled_subsystems: &[RtOptionalSubsystem],
+) -> String {
     let mut out = String::from("module {\n");
     let _ = writeln!(out, "  llvm.func @olang_rt_enable_exact_shadow_stack_gc()");
+    for subsys in enabled_subsystems {
+        let _ = writeln!(out, "  llvm.func @{}()", subsys.enable_symbol_name());
+    }
     let _ = writeln!(out, "  llvm.func @olang_rt_run_main(!llvm.ptr) -> i32");
     for u in linked_units {
         let _ = writeln!(out, "  llvm.func @{}__init(!llvm.ptr) -> i64", u.unit_sym);
@@ -1490,6 +1902,13 @@ pub fn synthesize_wasi_crt_reactor_startup_llvm_mlir(linked_units: &[LinkedUnitS
         out,
         "    llvm.call @olang_rt_enable_exact_shadow_stack_gc() : () -> ()"
     );
+    for subsys in enabled_subsystems {
+        let _ = writeln!(
+            out,
+            "    llvm.call @{}() : () -> ()",
+            subsys.enable_symbol_name()
+        );
+    }
     for (idx, u) in linked_units.iter().enumerate() {
         let _ = writeln!(
             out,

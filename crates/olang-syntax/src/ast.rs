@@ -98,6 +98,8 @@ pub enum Variance {
     Covariant,
     /// Contravariant type parameter (`-'a`).
     Contravariant,
+    /// Bivariant phantom type parameter (`+-'a` / `-+'a`, or inferred unused phantom parameter).
+    Bivariant,
 }
 
 /// Type parameter injectivity annotation (`!` in `!'a` or `+!'a`).
@@ -200,7 +202,63 @@ pub struct QualIdent<T> {
     pub name: T,
 }
 
-/// Value-namespace identifier: lowercase identifier or parenthesized symbolic/keyword operator.
+/// Arity mode of a user-defined OCaml custom indexing operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexOpArity {
+    /// Single-index form (`.%()`, `.%[]`, `.%{}`).
+    Single,
+    /// Semicolon-separated multi-index array form (`.%(;..)`, `.%[;..]`, `.%{;..}`).
+    MultiIndex,
+}
+
+/// Read vs write mode of a user-defined OCaml custom indexing operator.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexOpAccess {
+    /// Read projection (`.%()`).
+    Get,
+    /// Mutation assignment (`.%()<-`).
+    Set,
+}
+
+/// Strongly typed user-defined OCaml custom indexing operator name (`.%()`, `.%[;..]<-`, etc.).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CustomIndexOp {
+    /// Optional custom dot-operator symbol (`Some("%")` in `.%()`, `None` in `.()`).
+    pub op: Option<OperatorIdent>,
+    /// Bracket family (`()`, `[]`, `{}`).
+    pub bracket: IndexBracket,
+    /// Single-index vs `;..` multi-index array form.
+    pub arity: IndexOpArity,
+    /// Read vs `<-` assignment form.
+    pub access: IndexOpAccess,
+}
+
+impl CustomIndexOp {
+    /// Formats the canonical OCaml value-namespace operator string (e.g. `".%()"`, `".%[;..]<-"`).
+    ///
+    /// # Returns
+    /// Canonical custom indexing operator identifier without surrounding parentheses.
+    #[must_use]
+    pub fn canonical_name(&self) -> String {
+        let (open_ch, close_ch) = match self.bracket {
+            IndexBracket::Paren => ('(', ')'),
+            IndexBracket::Bracket => ('[', ']'),
+            IndexBracket::Brace => ('{', '}'),
+        };
+        let op_str = self.op.as_ref().map_or("", OperatorIdent::as_str);
+        let arity_str = match self.arity {
+            IndexOpArity::Single => "",
+            IndexOpArity::MultiIndex => ";..",
+        };
+        let access_str = match self.access {
+            IndexOpAccess::Get => "",
+            IndexOpAccess::Set => "<-",
+        };
+        format!(".{op_str}{open_ch}{arity_str}{close_ch}{access_str}")
+    }
+}
+
+/// Value-namespace identifier: lowercase identifier or parenthesized symbolic/keyword/indexing operator.
 #[derive(Clone, Debug)]
 pub enum ValueName {
     /// Standard lowercase value identifier (`x`, `fold_left`, `λ_computed`).
@@ -209,6 +267,8 @@ pub enum ValueName {
     Operator(OperatorIdent),
     /// Parenthesized infix keyword operator (`( mod )`, `( land )`, `( lor )`, `( lxor )`, `( lsl )`, `( lsr )`, `( asr )`, `( or )`).
     KeywordOp(Keyword),
+    /// Parenthesized user-defined indexing operator (`( .%() )`, `( .%[]<- )`, `( .%{;..} )`).
+    IndexOperator(CustomIndexOp),
 }
 
 /// Constructor head covering named uppercase constructors alongside built-in `[]` and `(::)`.
@@ -251,10 +311,21 @@ pub enum Constant {
 pub enum AttrPayload {
     /// Empty payload (`[@unboxed]`, `[@@noalloc]`).
     Empty,
-    /// Expression payload (`[@@@warning "-8"]`, `[%ext expr]`).
+    /// Single-expression payload (`[@@@warning "-8"]`, `[%ext expr]`).
     Expr(ExprId),
-    /// Type payload (`[%ext: int]`).
+    /// Multi-item or declaration structure payload (`PStr`: `[%ext let x = 1]`, `[%%ext type t = int]`).
+    Structure(Vec<StructItemId>),
+    /// Signature items payload (`PSig`: `[%ext: val x : int]`).
+    Signature(Vec<SigItemId>),
+    /// Type payload (`PTyp`: `[%ext: int -> string]`).
     Type(TypeExprId),
+    /// Pattern and optional `when` guard payload (`PPat`: `[%ext? Some x when x > 0]`).
+    Pattern {
+        /// Payload pattern handle.
+        pat: PatId,
+        /// Optional `when` guard expression handle.
+        guard: Option<ExprId>,
+    },
 }
 
 /// Structured OCaml attribute (`[@...]`, `[@@...]`, or `[@@@...]`).
@@ -382,6 +453,13 @@ pub enum TypeExpr {
     },
     /// First-class module package type `(module S with type t = int)`.
     Package(PackageType),
+    /// Uninterpreted type-level extension node (`[%ext ...]`).
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
+    },
 }
 
 /// Single field entry inside a record pattern (`{ key; fallback = p }`).
@@ -493,6 +571,20 @@ pub enum Pattern {
         module_path: ModPath,
         /// Inner pattern evaluated with `module_path` in scope.
         pat: PatId,
+    },
+    /// Postfix attribute-annotated pattern (`(x [@warning "-27"])`, `Ctor p [@attr]`).
+    Attributed {
+        /// Underlying pattern handle.
+        pat: PatId,
+        /// Attached `[@...]` attributes.
+        attrs: Vec<Attribute>,
+    },
+    /// Uninterpreted pattern-level extension node (`[%ext ...]`).
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
     },
 }
 
@@ -763,15 +855,17 @@ pub enum Expr {
         /// Assigned value expression.
         value: ExprId,
     },
-    /// Array/String/Bigarray/custom indexing `base.(i)` / `base.{i, j} <- value`.
+    /// Array/String/Bigarray/custom indexing `base.(i)` / `base.M.%(i1; i2) <- value`.
     Index {
         /// Delimiter style (`()`, `[]`, `{}`).
         bracket: IndexBracket,
+        /// Optional module path qualifying the indexing operator (`M` in `base.M.%(i)`).
+        op_module_path: Option<ModPath>,
         /// Optional custom dot-operator symbol (e.g. `%` in `a.%(0)`).
         custom_op: Option<OperatorIdent>,
         /// Indexed container expression.
         base: ExprId,
-        /// Non-empty index expression list (multi-dimensional for `.{i, j}`).
+        /// Non-empty index expression list (multi-dimensional for `.{i, j}` or `.%(i1; i2)`).
         indices: Vec<ExprId>,
         /// Optional assigned value when followed by `<- rhs`.
         assign: Option<ExprId>,
@@ -922,13 +1016,15 @@ pub enum ConstructorArgs {
     InlineRecord(Vec<RecordFieldDecl>),
 }
 
-/// Single variant or GADT constructor declaration (`| C of ...` or `| C : 'a. args -> ret`).
+/// Single variant or GADT constructor declaration (`| C of ...`, `| C : 'a. args -> ret`, or `| C : type a. args -> ret`).
 #[derive(Clone, Debug)]
 pub struct ConstructorDecl {
     /// Constructor uppercase name.
     pub name: UpperIdent,
-    /// Optional explicit GADT universal quantifiers (`'a 'b.` after `:`).
+    /// Optional explicit GADT `'a 'b.` universal quantifiers after `:`.
     pub vars: Vec<String>,
+    /// Optional explicit GADT `type a b.` locally abstract universal quantifiers after `:`.
+    pub explicit_type_vars: Vec<LowerIdent>,
     /// Positional tuple or inline record constructor arguments.
     pub args: ConstructorArgs,
     /// Optional GADT return type (`Some(ret_ty)` for `C : ... -> ret_ty` or `C : ret_ty`).
@@ -1082,6 +1178,22 @@ pub enum ClassField {
     Initializer(ExprId),
     /// Type equality `constraint t1 = t2`.
     Constraint(TypeExprId, TypeExprId),
+    /// Floating object/class body attribute `[@@@id ...]`.
+    FloatingAttr(Attribute),
+    /// Uninterpreted class-field extension `[%%id ...]`.
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
+    },
+    /// Item-attributed class field (`method m = 1 [@@inline]`).
+    Attributed {
+        /// Underlying class field.
+        field: Box<Self>,
+        /// Attached `[@@...]` item attributes.
+        attrs: Vec<Attribute>,
+    },
 }
 
 /// Shared body of `object (self_pat) ... end` in immediate objects and class definitions.
@@ -1135,6 +1247,13 @@ pub enum ClassExpr {
         /// Expected class type.
         class_ty: ClassTypeId,
     },
+    /// Uninterpreted class-expression extension `[%id ...]`.
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
+    },
 }
 
 /// Specification item inside a `class type ... = object ... end` signature.
@@ -1166,6 +1285,22 @@ pub enum ClassSigField {
     },
     /// Type equality `constraint t1 = t2`.
     Constraint(TypeExprId, TypeExprId),
+    /// Floating class-signature attribute `[@@@id ...]`.
+    FloatingAttr(Attribute),
+    /// Uninterpreted class-signature field extension `[%%id ...]`.
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
+    },
+    /// Item-attributed class signature field (`method m : int [@@attr]`).
+    Attributed {
+        /// Underlying class signature field.
+        field: Box<Self>,
+        /// Attached `[@@...]` item attributes.
+        attrs: Vec<Attribute>,
+    },
 }
 
 /// Surface class-type expression node (`ClassTypeId`).
@@ -1193,6 +1328,13 @@ pub enum ClassType {
         domain: TypeExprId,
         /// Resulting class type.
         codomain: ClassTypeId,
+    },
+    /// Uninterpreted class-type extension `[%id ...]`.
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
     },
 }
 
@@ -1285,6 +1427,33 @@ pub enum WithConstraint {
         /// Substituted module path.
         target: ModPath,
     },
+    /// Variant/record-re-exporting type sharing `with type ('a) path = manifest = [private] kind`.
+    TypeRebind {
+        /// Type parameters on the constrained type constructor.
+        params: Vec<TypeParam>,
+        /// Target type path inside the signature.
+        path: QualIdent<LowerIdent>,
+        /// Equated manifest type expression (`M.t`).
+        manifest: TypeExprId,
+        /// Optional `private` modifier on the re-exported representation.
+        private_flag: PrivateFlag,
+        /// Re-exported variant, record, or open type representation.
+        kind: TypeDeclKind,
+    },
+    /// Non-destructive module-type sharing `with module type S = ModType`.
+    ModuleTypeEq {
+        /// Target module-type path inside the signature.
+        path: QualIdent<ModTypeName>,
+        /// Equated module signature.
+        sig_ty: ModTypeId,
+    },
+    /// Destructive module-type substitution `with module type S := ModType`.
+    ModuleTypeSubst {
+        /// Target module-type path removed from the signature.
+        path: QualIdent<ModTypeName>,
+        /// Substituted module signature.
+        sig_ty: ModTypeId,
+    },
 }
 
 /// Surface module expression node (`ModExprId`).
@@ -1322,6 +1491,13 @@ pub enum ModExpr {
         /// Optional package type annotation.
         sig_ty: Option<PackageType>,
     },
+    /// Uninterpreted module-expression extension `[%id ...]`.
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
+    },
 }
 
 /// Surface module-type (signature) node (`ModTypeId`).
@@ -1349,6 +1525,13 @@ pub enum ModType {
     ModuleTypeOf(ModExprId),
     /// Module-level alias signature `= ModPath` (in `.mli` `module M = N`).
     Alias(ModPath),
+    /// Uninterpreted module-type extension `[%id ...]`.
+    Extension {
+        /// Dotted extension identifier.
+        name: AttrName,
+        /// Extension payload.
+        payload: AttrPayload,
+    },
 }
 
 /// Non-recursive module binding `module Name (P1) ... [: Sig] = Expr`.

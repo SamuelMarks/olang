@@ -29,7 +29,7 @@ val of_char : char -> string
 (** Extracts `[pos .. pos + len)` into a fresh string. *)
 val sub : string -> pos:int -> len:int -> string
 
-(** Copies [len] bytes from [src] into mutable [dst]. *)
+(** Copies [len] bytes from [src] at [src_pos] into mutable [dst] at [dst_pos]. *)
 val blit : src:string -> src_pos:int -> dst:bytes -> dst_pos:int -> len:int -> unit
 
 (** Joins [xs] separated by [sep]. *)
@@ -50,16 +50,16 @@ val map : f:(char -> char) -> string -> string
 (** Maps `f i c` over [s]. *)
 val mapi : f:(int -> char -> char) -> string -> string
 
-(** Left fold over [s]. *)
+(** Left fold of [f] from [init] over [s]. *)
 val fold_left : f:('acc -> char -> 'acc) -> init:'acc -> string -> 'acc
 
-(** Right fold over [s]. *)
+(** Right fold of [f] over [s] ending at [init]. *)
 val fold_right : f:(char -> 'acc -> 'acc) -> string -> init:'acc -> 'acc
 
-(** Universal quantifier over [s]. *)
+(** Universal quantifier testing [f] over [s]. *)
 val for_all : f:(char -> bool) -> string -> bool
 
-(** Existential quantifier over [s]. *)
+(** Existential quantifier testing [f] over [s]. *)
 val exists : f:(char -> bool) -> string -> bool
 
 (** Strips leading and trailing ASCII whitespace. *)
@@ -74,13 +74,13 @@ val uppercase_ascii : string -> string
 (** Lowercases ASCII letters. *)
 val lowercase_ascii : string -> string
 
-(** Prefix check. *)
+(** Tests whether the string starts with [prefix]. *)
 val starts_with : prefix:string -> string -> bool
 
-(** Suffix check. *)
+(** Tests whether the string ends with [suffix]. *)
 val ends_with : suffix:string -> string -> bool
 
-(** Substring membership via Two-Way search (OCaml 5.5). *)
+(** Substring membership of [affix] via Two-Way search (OCaml 5.5). *)
 val includes : affix:string -> string -> bool
 
 (** Strips [prefix] when present (OCaml 5.5). *)
@@ -116,17 +116,17 @@ val find_first : ?start:int -> sub:string -> string -> int option
 (** Rightmost match of [sub] at or before [start] via reverse Two-Way search (OCaml 5.5). *)
 val find_last : ?start:int -> sub:string -> string -> int option
 
-(** Folds [f] across all matches of [sub] in [s] (OCaml 5.5). *)
+(** Folds [f] from [init] across all matches of [sub] starting at [start] with optional [overlap] (OCaml 5.5). *)
 val find_all :
   ?overlap:bool -> ?start:int -> sub:string -> f:(int -> 'acc -> 'acc) -> string -> init:'acc -> 'acc
 
-(** Replaces leftmost occurrence of [sub] with [by] (OCaml 5.5). *)
+(** Replaces leftmost occurrence of [sub] at or after [start] with [by] (OCaml 5.5). *)
 val replace_first : ?start:int -> sub:string -> by:string -> string -> string
 
-(** Replaces rightmost occurrence of [sub] with [by] (OCaml 5.5). *)
+(** Replaces rightmost occurrence of [sub] at or before [start] with [by] (OCaml 5.5). *)
 val replace_last : ?start:int -> sub:string -> by:string -> string -> string
 
-(** Replaces all non-overlapping occurrences of [sub] with [by] (OCaml 5.5). *)
+(** Replaces all non-overlapping occurrences of [sub] from [start] with [by] (OCaml 5.5). *)
 val replace_all : ?start:int -> sub:string -> by:string -> string -> string
 
 (** Splits around first occurrence of [sep] (OCaml 5.5). *)
@@ -135,7 +135,7 @@ val split_first : sep:string -> string -> (string * string) option
 (** Splits around last occurrence of [sep] (OCaml 5.5). *)
 val split_last : sep:string -> string -> (string * string) option
 
-(** Splits on all non-overlapping occurrences of [sep] (OCaml 5.5). *)
+(** Splits on all non-overlapping occurrences of [sep], trimming empty segments matching [drop] (OCaml 5.5). *)
 val split_all : ?drop:(string -> bool) -> sep:string -> string -> string list
 
 (** Splits on single-character delimiter [sep]. *)

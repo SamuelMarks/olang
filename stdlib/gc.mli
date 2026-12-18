@@ -21,6 +21,7 @@ type stat = {
   top_heap_words : int;
   stack_size : int;
   forced_major_collections : int;
+  live_stacks_words : int;
 }
 
 (** Tunable GC pacing and minor-heap sizing parameters returned by [get] and updated via [set]. *)
@@ -128,6 +129,37 @@ val eventlog_pause : unit -> unit
 (** [eventlog_resume ()] resumes runtime tracing emission (legacy alias for [Runtime_events.resume]). *)
 val eventlog_resume : unit -> unit
 
+(** [ramp_up fn] suspends automatic major-GC pacing during the allocation burst in [fn ()]
+    (OCaml 5.4+), returning [(result, deferred_ramp_words)] for later [ramp_down].
+    @param fn Callback performing a bulk initialization or ramp-up allocation phase.
+    @return Pair [(res, suspended_words)] of [fn ()]'s result and deferred major words. *)
+val ramp_up : (unit -> 'a) -> 'a * int
+
+(** [ramp_down words] resumes normal major-GC pacing for [words] previously deferred by [ramp_up]
+    (OCaml 5.4+).
+    @param words Deferred word count returned by [ramp_up]. *)
+val ramp_down : int -> unit
+
+(** OCaml 5.5+ runtime GC tunable parameters ([Gc.Tweak]) for experimental/diagnostic pacing. *)
+module Tweak : sig
+  (** [set name value] updates named GC tunable parameter [name] to [value].
+      @param name Canonical GC tweak parameter identifier.
+      @param value Replacement integer parameter value.
+      @raise Invalid_argument if [name] is not a recognized GC tweak parameter. *)
+  val set : string -> int -> unit
+
+  (** [get name] returns the current integer value of named GC tunable parameter [name].
+      @param name Canonical GC tweak parameter identifier.
+      @return Current integer value of [name].
+      @raise Invalid_argument if [name] is not a recognized GC tweak parameter. *)
+  val get : string -> int
+
+  (** [list_active ()] returns [(name, value)] pairs for all GC tweak parameters currently set to
+      non-default values.
+      @return Association list of active non-default GC tweak parameters. *)
+  val list_active : unit -> (string * int) list
+end
+
 (** OCaml 5.3+ statistical memory profiler tracking sampled minor/major allocations, promotions,
     and deallocations per domain with Bernoulli Poisson-approximated sampling. *)
 module rec Memprof : sig
@@ -150,7 +182,7 @@ module rec Memprof : sig
   }
 
   (** Callback suite tracking sampled minor blocks, promotions, major blocks, and deallocations. *)
-  type ('minor, 'major) tracker = [ `Memprof_tracker of ('minor * 'major) option ] = {
+  type ('minor, 'major) tracker = {
     alloc_minor : allocation -> 'minor option;
     alloc_major : allocation -> 'major option;
     promote : 'minor -> 'major option;

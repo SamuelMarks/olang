@@ -120,9 +120,9 @@ external c_id_u : int -> int = "bc_id" "c_id" [@@untagged]
 external ext_id_top : 'a -> 'a = "%identity"
 external c_mix : (float [@unboxed]) -> (int32 [@unboxed]) -> (int64 [@unboxed]) -> (nativeint [@unboxed]) -> (wrap_f [@unboxed]) -> int = "bc_mix" "c_mix" [@@untagged]
 
-type ('a, 'b, 'c) ba2
-type ('a, 'b, 'c) ba3
-type ('a, 'b, 'c) ba4
+type ('a, 'b, 'c) ba2 = ('a, 'b, 'c) Bigarray.Array2.t
+type ('a, 'b, 'c) ba3 = ('a, 'b, 'c) Bigarray.Array3.t
+type ('a, 'b, 'c) ba4 = ('a, 'b, 'c) Bigarray.Genarray.t
 
 module Bigarray = struct
   module Array2 = struct
@@ -342,6 +342,7 @@ end
     let std_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/ext_inc")],
         emit_ocmi_output: Some(PathBuf::from("/ext_inc/stdlib.ocmi")),
+        ..SemaConfig::default()
     };
     let std_typed = check_interface(
         Path::new("/ext_inc/stdlib.mli"),
@@ -359,6 +360,7 @@ end
     let ext_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/ext_inc")],
         emit_ocmi_output: Some(PathBuf::from("/ext_inc/ext_lib.ocmi")),
+        ..SemaConfig::default()
     };
     let ext_typed = check_interface(
         Path::new("/ext_inc/ext_lib.mli"),
@@ -444,6 +446,7 @@ let unpack_inferred (pkg : (module low_mt)) =
     let use_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/ext_inc")],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
     let mut backend = MeliorBackend::new();
     let (verified, _) = lower_implementation_to_hloml(

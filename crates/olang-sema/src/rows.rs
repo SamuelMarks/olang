@@ -168,28 +168,97 @@ pub(crate) fn unify_poly_rows(
         }
     }
 
+    verify_row_tag_hashes(merged_tags.keys().chain(merged_gt.iter()), ctx)?;
+
     let merged_level = row_a.level.min(row_b.level);
     let (fresh_id, _) = arena.alloc_poly_row(PolyRowState {
         kind: merged_kind,
         tags: merged_tags,
         gt_tags: merged_gt,
+        row_tail: None,
         link: None,
         level: merged_level,
     });
+    let merged_tail = arena.repr_poly_row(fresh_id)?.1.row_tail;
     arena.set_poly_row(
         ca,
         PolyRowState {
             link: Some(fresh_id),
-            ..row_a
+            ..row_a.clone()
         },
     )?;
     arena.set_poly_row(
         cb,
         PolyRowState {
             link: Some(fresh_id),
-            ..row_b
+            ..row_b.clone()
         },
-    )
+    )?;
+    reconcile_row_tails(arena, row_a.row_tail, row_b.row_tail, merged_tail, ctx)
+}
+
+/// Checks that no two distinct tags in `tags` collide on the same 31-bit OCaml polymorphic-variant hash.
+///
+/// # Arguments
+/// * `tags` - Iterator of tag names in the unified row.
+/// * `ctx` - Active [`UnifyCtx`] providing diagnostic location.
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] if two distinct tags share the same 31-bit hash.
+fn verify_row_tag_hashes<'a>(
+    tags: impl IntoIterator<Item = &'a String>,
+    ctx: &UnifyCtx<'_>,
+) -> OlangResult<()> {
+    let mut seen: BTreeMap<u32, &'a str> = BTreeMap::new();
+    for tag in tags {
+        if let Ok(non_empty) = NonEmptyText::new(tag.as_str()) {
+            let raw_hash = PolyVariantTagHash::from_tag_name(&non_empty).raw_u31();
+            if let Some(&prev) = seen.get(&raw_hash)
+                && prev != tag.as_str()
+            {
+                return Err(OlangError::TypeMismatch {
+                    file: ctx.site.file.clone(),
+                    line: ctx.site.line,
+                    column: ctx.site.column,
+                    expected_ty: format!("`{prev}"),
+                    actual_ty: format!("`{tag}"),
+                    detail: format!(
+                        "polymorphic variant tags `{prev} and `{tag} have the same 31-bit hash {raw_hash}"
+                    ),
+                });
+            }
+            seen.insert(raw_hash, tag.as_str());
+        }
+    }
+    Ok(())
+}
+
+/// Reconciles `row_tail` unification variables of two unified rows against `merged_tail`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `tail_a` - Optional `row_tail` from the left row.
+/// * `tail_b` - Optional `row_tail` from the right row.
+/// * `merged_tail` - Optional `row_tail` of the merged row (`None` when closed/exact).
+/// * `ctx` - Mutable [`UnifyCtx`].
+///
+/// # Errors
+/// Returns [`OlangError`] if unifying open tail variables fails.
+fn reconcile_row_tails(
+    arena: &mut TypeArena,
+    tail_a: Option<TypeId>,
+    tail_b: Option<TypeId>,
+    merged_tail: Option<TypeId>,
+    ctx: &mut UnifyCtx<'_>,
+) -> OlangResult<()> {
+    let target = merged_tail.unwrap_or_else(|| arena.alloc(Ty::Prim(crate::types::PrimTy::Unit)));
+    for cand in [tail_a, tail_b].into_iter().flatten() {
+        let croot = arena.repr(cand)?;
+        if matches!(arena.get(croot)?, Ty::Var(_)) {
+            let _ = unify_inner(arena, croot, target, ctx);
+        }
+    }
+    Ok(())
 }
 
 /// Checks that required/present tags in `src` do not violate closed/exact upper bounds of `bound`.
@@ -494,21 +563,24 @@ pub(crate) fn unify_obj_rows(
     let (fresh_id, _) = arena.alloc_obj_row(ObjRowState {
         methods: merged,
         open_flag: merged_open,
+        row_tail: None,
         link: None,
         level: merged_level,
     });
+    let merged_tail = arena.repr_obj_row(fresh_id)?.1.row_tail;
     arena.set_obj_row(
         ca,
         ObjRowState {
             link: Some(fresh_id),
-            ..row_a
+            ..row_a.clone()
         },
     )?;
     arena.set_obj_row(
         cb,
         ObjRowState {
             link: Some(fresh_id),
-            ..row_b
+            ..row_b.clone()
         },
-    )
+    )?;
+    reconcile_row_tails(arena, row_a.row_tail, row_b.row_tail, merged_tail, ctx)
 }

@@ -277,14 +277,25 @@ fn collect_mod_type_refs(
         ModType::With { base, constraints } => {
             collect_mod_type_refs(arena, *base, bound, ctx)?;
             for c in constraints {
-                if let WithConstraint::ModuleEq { target, .. }
-                | WithConstraint::ModuleSubst { target, .. } = c
-                {
-                    collect_mod_path_roots(target, bound, &mut ctx.out);
+                match c {
+                    WithConstraint::ModuleEq { target, .. }
+                    | WithConstraint::ModuleSubst { target, .. } => {
+                        collect_mod_path_roots(target, bound, &mut ctx.out);
+                    }
+                    WithConstraint::ModuleTypeEq { sig_ty, .. }
+                    | WithConstraint::ModuleTypeSubst { sig_ty, .. } => {
+                        collect_mod_type_refs(arena, *sig_ty, bound, ctx)?;
+                    }
+                    WithConstraint::TypeRebind { manifest, .. }
+                    | WithConstraint::TypeEq { ty: manifest, .. }
+                    | WithConstraint::TypeSubst { ty: manifest, .. } => {
+                        let _ = manifest;
+                    }
                 }
             }
         }
         ModType::ModuleTypeOf(me) => collect_mod_expr_refs(arena, *me, bound, ctx)?,
+        ModType::Extension { .. } => {}
     }
     Ok(())
 }
@@ -345,6 +356,7 @@ fn collect_mod_expr_refs(
                 collect_mod_path_roots(mp, bound, &mut ctx.out);
             }
         }
+        ModExpr::Extension { .. } => {}
     }
     Ok(())
 }
@@ -979,6 +991,142 @@ pub fn toposort_units(units: &[UnitDepNode]) -> OlangResult<Vec<usize>> {
         line: 1,
         cycle_summary,
     })
+}
+
+/// Partitions `units` into parallel Kahn topological waves (`waves[w]` depends only on `waves[0..w]`).
+///
+/// Every unit index within a single wave has zero unresolved dependencies on sibling units in the
+/// same or later waves and can therefore be compiled concurrently across worker threads.
+///
+/// # Arguments
+/// * `units` - Ordered slice of [`UnitDepNode`]s supplied to the driver.
+///
+/// # Returns
+/// Ordered vector of non-empty waves of `0..units.len()` indices.
+///
+/// # Errors
+/// Returns [`OlangError::RecursiveModuleUnsafe`] if `units` contains a dependency cycle or duplicate unit name.
+pub fn toposort_unit_waves(units: &[UnitDepNode]) -> OlangResult<Vec<Vec<usize>>> {
+    let _ = toposort_units(units)?;
+    if units.is_empty() {
+        return Ok(Vec::new());
+    }
+    let name_to_idx: BTreeMap<&str, usize> = units
+        .iter()
+        .enumerate()
+        .map(|(idx, u)| (u.unit_name.as_str(), idx))
+        .collect();
+    let n = units.len();
+    let mut in_degree = vec![0_usize; n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (v_idx, u) in units.iter().enumerate() {
+        for dep_name in &u.deps {
+            if let Some(&u_idx) = name_to_idx.get(dep_name.as_str()) {
+                let _ = in_degree
+                    .get_mut(v_idx)
+                    .map(|deg| *deg = deg.saturating_add(1));
+                let _ = dependents.get_mut(u_idx).map(|adj| adj.push(v_idx));
+            }
+        }
+    }
+    let mut ready: BTreeSet<usize> = in_degree
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &deg)| (deg == 0).then_some(idx))
+        .collect();
+    let mut waves = Vec::new();
+    while !ready.is_empty() {
+        let wave: Vec<usize> = std::mem::take(&mut ready).into_iter().collect();
+        for &u_idx in &wave {
+            for &v_idx in dependents.get(u_idx).into_iter().flatten() {
+                let next_deg = in_degree.get_mut(v_idx).map(|deg| {
+                    *deg = deg.saturating_sub(1);
+                    *deg
+                });
+                if next_deg == Some(0) {
+                    ready.insert(v_idx);
+                }
+            }
+        }
+        waves.push(wave);
+    }
+    Ok(waves)
+}
+
+/// Partitions `stems` (a subset of `STDLIB_BUILD_ORDER`) into parallel dependency waves using `deps_by_stem`.
+///
+/// Note that in OCaml's standard library, `stdlib` (`Stdlib`) is implicitly opened by every unit
+/// other than the `0..=6` bootstrap units preceding `"stdlib"` in [`STDLIB_BUILD_ORDER`], so units
+/// after `"stdlib"` also wait for `"stdlib"` (unless they appear before `"stdlib"`).
+///
+/// # Arguments
+/// * `stems` - Ordered stdlib unit stems to schedule.
+/// * `deps_by_stem` - Map `stem -> referenced_stdlib_stems`.
+///
+/// # Returns
+/// Ordered parallel compilation waves of stdlib stems.
+#[must_use]
+pub fn stdlib_build_waves(
+    stems: &[String],
+    deps_by_stem: &BTreeMap<String, Vec<String>>,
+) -> Vec<Vec<String>> {
+    if stems.is_empty() {
+        return Vec::new();
+    }
+    let stdlib_rank = STDLIB_BUILD_ORDER
+        .iter()
+        .position(|&s| s == "stdlib")
+        .unwrap_or(6);
+    let mut cap_to_stem: BTreeMap<String, String> = BTreeMap::new();
+    for stem in stems {
+        let _ = unit_name_from_path(&PathBuf::from(format!("{stem}.ml")))
+            .map(|cap| cap_to_stem.insert(cap, stem.clone()));
+    }
+    let has_stdlib = stems.iter().any(|s| s == "stdlib");
+    let nodes: Vec<UnitDepNode> = stems
+        .iter()
+        .map(|stem| {
+            let mut deps: BTreeSet<String> = deps_by_stem
+                .get(stem.as_str())
+                .into_iter()
+                .flatten()
+                .filter_map(|raw| {
+                    let stripped = raw.strip_prefix("Stdlib.").unwrap_or(raw.as_str());
+                    let head = stripped.split_once('.').map_or(stripped, |(h, _)| h);
+                    cap_to_stem
+                        .get(head)
+                        .or_else(|| stems.iter().find(|cand| cand.as_str() == head))
+                })
+                .filter(|d| d.as_str() != stem.as_str())
+                .cloned()
+                .collect();
+            let rank = STDLIB_BUILD_ORDER
+                .iter()
+                .position(|&s| s == stem.as_str())
+                .unwrap_or(usize::MAX);
+            if has_stdlib && rank > stdlib_rank {
+                deps.insert(String::from("stdlib"));
+            }
+            UnitDepNode {
+                unit_name: stem.clone(),
+                path: PathBuf::from(format!("{stem}.ml")),
+                deps,
+            }
+        })
+        .collect();
+    toposort_unit_waves(&nodes).map_or_else(
+        |_| stems.iter().map(|s| vec![s.clone()]).collect(),
+        |idx_waves| {
+            idx_waves
+                .into_iter()
+                .map(|w| {
+                    w.into_iter()
+                        .filter_map(|i| stems.get(i).cloned())
+                        .collect()
+                })
+                .collect()
+        },
+    )
 }
 
 /// Extracts a human-readable `A -> B -> A` cycle witness from unscheduled Kahn nodes.

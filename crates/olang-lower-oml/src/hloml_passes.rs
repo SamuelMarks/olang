@@ -92,6 +92,22 @@ pub(crate) fn rewrite_op_operands(op: &mut OpKind, subst: &BTreeMap<u32, SsaVal>
                 *item = resolve_ssa(subst, *item);
             }
         }
+        OpKind::CfSwitch {
+            flag,
+            default_args,
+            cases,
+            ..
+        } => {
+            *flag = resolve_ssa(subst, *flag);
+            for item in default_args {
+                *item = resolve_ssa(subst, *item);
+            }
+            for (_, _, c_args) in cases {
+                for item in c_args {
+                    *item = resolve_ssa(subst, *item);
+                }
+            }
+        }
     }
 }
 
@@ -192,6 +208,10 @@ fn is_pure_hloml_op(op_name: &str) -> bool {
             | "hloml.make_rec_closures"
             | "hloml.box_val"
             | "hloml.unbox_val"
+            | "hloml.read_tag"
+            | "hloml.read_exn_tag"
+            | "hloml.poly_var_hash"
+            | "hloml.switch_int"
             | "hloml.effect_new"
             | "llvm.fadd"
             | "llvm.fsub"
@@ -240,6 +260,22 @@ fn collect_used_ssa_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
                         used_ids.insert(v.id);
                     }
                 }
+                OpKind::CfSwitch {
+                    flag,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    used_ids.insert(flag.id);
+                    for v in default_args {
+                        used_ids.insert(v.id);
+                    }
+                    for (_, _, c_args) in cases {
+                        for v in c_args {
+                            used_ids.insert(v.id);
+                        }
+                    }
+                }
             }
         }
     }
@@ -264,6 +300,7 @@ pub(crate) fn eliminate_dead_pure_ops(fn_spec: &mut FunctionSpec) {
                 OpKind::Generic { .. }
                 | OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::FuncCall { .. }
                 | OpKind::FuncReturn { .. } => true,
             });
@@ -394,6 +431,17 @@ fn collect_mutated_ssa_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
                 } => {
                     push_branch_param_flow(fn_spec, *true_dest, true_args, &mut rev_flow);
                     push_branch_param_flow(fn_spec, *false_dest, false_args, &mut rev_flow);
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    push_branch_param_flow(fn_spec, *default_dest, default_args, &mut rev_flow);
+                    for (_, c_dest, c_args) in cases {
+                        push_branch_param_flow(fn_spec, *c_dest, c_args, &mut rev_flow);
+                    }
                 }
                 OpKind::Generic {
                     op_name,
@@ -798,6 +846,16 @@ fn block_successors(blk: &BlockSpec) -> Vec<usize> {
                 succs.push(block_idx_usize(*true_dest));
                 succs.push(block_idx_usize(*false_dest));
             }
+            OpKind::CfSwitch {
+                default_dest,
+                cases,
+                ..
+            } => {
+                succs.push(block_idx_usize(*default_dest));
+                for (_, c_dest, _) in cases {
+                    succs.push(block_idx_usize(*c_dest));
+                }
+            }
             OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
         }
     }
@@ -926,8 +984,9 @@ fn record_generic_op_escape(
         states.insert(res.id, AggregateEscapeState::Candidate);
     }
     match op_name {
-        "hloml.read_tag" | "arith.constant" | "hloml.const_int" | "hloml.const_float"
-        | "hloml.const_bool" | "hloml.const_char" | "hloml.const_unit" | "hloml.const_string" => {}
+        "hloml.read_tag" | "hloml.read_exn_tag" | "arith.constant" | "hloml.const_int"
+        | "hloml.const_float" | "hloml.const_bool" | "hloml.const_char" | "hloml.const_unit"
+        | "hloml.const_string" => {}
         "hloml.project_field" => {
             if !is_non_pointer_scalar_type(res.ty) {
                 rev_flow
@@ -1023,6 +1082,31 @@ pub fn analyze_aggregate_escapes(fn_spec: &FunctionSpec) -> BTreeMap<u32, AllocP
                         &mut escaped,
                     );
                 }
+                OpKind::CfSwitch {
+                    default_dest,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    record_branch_escape_edges(
+                        fn_spec,
+                        (b_idx, *default_dest),
+                        default_args,
+                        &backedges,
+                        &mut rev_flow,
+                        &mut escaped,
+                    );
+                    for (_, c_dest, c_args) in cases {
+                        record_branch_escape_edges(
+                            fn_spec,
+                            (b_idx, *c_dest),
+                            c_args,
+                            &backedges,
+                            &mut rev_flow,
+                            &mut escaped,
+                        );
+                    }
+                }
                 OpKind::Generic {
                     op_name,
                     operands,
@@ -1043,6 +1127,46 @@ pub fn analyze_aggregate_escapes(fn_spec: &FunctionSpec) -> BTreeMap<u32, AllocP
     }
 
     let mut worklist: Vec<u32> = escaped.iter().copied().collect();
+    propagate_escaped_ssa_closure(&rev_flow, &mut worklist, &mut escaped);
+    finalize_aggregate_placements(states, &escaped)
+}
+
+/// Maps candidate aggregate SSA IDs in `states` to [`AllocPlacement`] using the closed `escaped` set.
+///
+/// # Arguments
+/// * `states` - Candidate aggregate map collected from `fn_spec`.
+/// * `escaped` - Closed set of escaped SSA IDs.
+///
+/// # Returns
+/// Final [`AllocPlacement`] map keyed by candidate SSA ID.
+fn finalize_aggregate_placements(
+    states: BTreeMap<u32, AggregateEscapeState>,
+    escaped: &BTreeSet<u32>,
+) -> BTreeMap<u32, AllocPlacement> {
+    states
+        .into_keys()
+        .map(|cand_id| {
+            let st = if escaped.contains(&cand_id) {
+                AggregateEscapeState::Escaped
+            } else {
+                AggregateEscapeState::NonEscaping
+            };
+            (cand_id, st.to_placement())
+        })
+        .collect()
+}
+
+/// Closes `escaped` backward across `rev_flow` edges so aggregate roots feeding escaped uses mark as escaped.
+///
+/// # Arguments
+/// * `rev_flow` - Reverse SSA dependency adjacency map (`dst -> [srcs]`).
+/// * `worklist` - Initialized escape worklist buffer.
+/// * `escaped` - Mutable set of escaped SSA IDs.
+fn propagate_escaped_ssa_closure(
+    rev_flow: &BTreeMap<u32, Vec<u32>>,
+    worklist: &mut Vec<u32>,
+    escaped: &mut BTreeSet<u32>,
+) {
     while let Some(cur) = worklist.pop() {
         if let Some(preds) = rev_flow.get(&cur) {
             for &pred in preds {
@@ -1052,17 +1176,6 @@ pub fn analyze_aggregate_escapes(fn_spec: &FunctionSpec) -> BTreeMap<u32, AllocP
             }
         }
     }
-
-    let mut placements = BTreeMap::new();
-    for (cand_id, state) in &mut states {
-        *state = if escaped.contains(cand_id) {
-            AggregateEscapeState::Escaped
-        } else {
-            AggregateEscapeState::NonEscaping
-        };
-        placements.insert(*cand_id, state.to_placement());
-    }
-    placements
 }
 
 /// Runs `--hloml-stack-alloc`: forwards local aggregates and rewrites non-escaping tuples/ADTs
@@ -1329,6 +1442,7 @@ fn rewrite_module_call_site(
         OpKind::Generic { .. }
         | OpKind::CfBr { .. }
         | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
         | OpKind::FuncReturn { .. } => {}
     }
 }
@@ -1369,6 +1483,7 @@ fn prune_dead_private_functions(module: &mut MlirModuleSpec) {
                         }
                         OpKind::CfBr { .. }
                         | OpKind::CfCondBr { .. }
+                        | OpKind::CfSwitch { .. }
                         | OpKind::FuncReturn { .. } => {}
                     }
                 }
@@ -1915,6 +2030,25 @@ fn count_ssa_uses(fn_spec: &FunctionSpec) -> BTreeMap<u32, usize> {
                         *slot = slot.saturating_add(1);
                     }
                 }
+                OpKind::CfSwitch {
+                    flag,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    let f_slot = counts.entry(flag.id).or_insert(0);
+                    *f_slot = f_slot.saturating_add(1);
+                    for v in default_args {
+                        let slot = counts.entry(v.id).or_insert(0);
+                        *slot = slot.saturating_add(1);
+                    }
+                    for (_, _, c_args) in cases {
+                        for v in c_args {
+                            let slot = counts.entry(v.id).or_insert(0);
+                            *slot = slot.saturating_add(1);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1962,7 +2096,8 @@ pub fn coalesce_chained_applies(fn_spec: &mut FunctionSpec) {
                     | OpKind::FuncCall { .. }
                     | OpKind::FuncReturn { .. }
                     | OpKind::CfBr { .. }
-                    | OpKind::CfCondBr { .. } => {
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. } => {
                         pending.clear();
                     }
                 }
@@ -2043,6 +2178,20 @@ fn collapse_trivial_jump_chains(fn_spec: &mut FunctionSpec) {
                         for d in [true_dest, false_dest] {
                             let _ = pred_counts
                                 .get_mut(block_idx_usize(*d))
+                                .map(|c| *c = c.saturating_add(1));
+                        }
+                    }
+                    OpKind::CfSwitch {
+                        default_dest,
+                        cases,
+                        ..
+                    } => {
+                        let _ = pred_counts
+                            .get_mut(block_idx_usize(*default_dest))
+                            .map(|c| *c = c.saturating_add(1));
+                        for (_, c_dest, _) in cases {
+                            let _ = pred_counts
+                                .get_mut(block_idx_usize(*c_dest))
                                 .map(|c| *c = c.saturating_add(1));
                         }
                     }
@@ -2193,7 +2342,10 @@ fn preallocate_cloned_ssa_map(src_fn: &FunctionSpec, next_ssa: &mut u32) -> BTre
                         ssa_map.insert(r.id, fresh);
                     }
                 }
-                OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
+                OpKind::FuncReturn { .. }
+                | OpKind::CfBr { .. }
+                | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. } => {}
             }
         }
     }
@@ -2284,6 +2436,26 @@ fn clone_mapped_non_return_op<'a>(
             false_dest: remap_block_id(*false_dest, blk_remap),
             false_args: false_args.iter().map(|&v| mv(v)).collect(),
         }),
+        OpKind::CfSwitch {
+            flag,
+            default_dest,
+            default_args,
+            cases,
+        } => Ok(OpKind::CfSwitch {
+            flag: mv(*flag),
+            default_dest: remap_block_id(*default_dest, blk_remap),
+            default_args: default_args.iter().map(|&v| mv(v)).collect(),
+            cases: cases
+                .iter()
+                .map(|(cv, c_dest, c_args)| {
+                    (
+                        *cv,
+                        remap_block_id(*c_dest, blk_remap),
+                        c_args.iter().map(|&v| mv(v)).collect(),
+                    )
+                })
+                .collect(),
+        }),
         OpKind::FuncReturn { operands } => Err(operands.as_slice()),
     }
 }
@@ -2311,6 +2483,16 @@ fn shift_block_targets_after(ops: &mut [OpKind], split_blk: u32, delta: u32) {
                 shift(true_dest);
                 shift(false_dest);
             }
+            OpKind::CfSwitch {
+                default_dest,
+                cases,
+                ..
+            } => {
+                shift(default_dest);
+                for (_, c_dest, _) in cases {
+                    shift(c_dest);
+                }
+            }
             OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
         }
     }
@@ -2329,12 +2511,32 @@ fn clone_and_inline_call_site(
     call_io: (&[SsaVal], &[SsaVal]),
     callee_fn: &FunctionSpec,
 ) {
-    let (blk_idx, _) = site;
+    let (blk_idx, op_idx) = site;
     let (call_args, call_results) = call_io;
+    let split_blk_u32 = u32::try_from(blk_idx).unwrap_or(0);
+    let site_op_u32 = u32::try_from(op_idx).unwrap_or(0);
+    let site_loc = call_results
+        .first()
+        .and_then(|r| caller.debug.ssa_locs.get(&r.id))
+        .or_else(|| caller.debug.op_locs.get(&(split_blk_u32, site_op_u32)))
+        .or(caller.debug.fn_loc.as_ref())
+        .cloned();
     let (mut pre_ops, mut post_ops) = split_block_ops_around_index(caller, site);
     let mut next_ssa = caller.num_ssa_vals;
     let ssa_map = preallocate_cloned_ssa_map(callee_fn, &mut next_ssa);
-    let split_blk_u32 = u32::try_from(blk_idx).unwrap_or(0);
+    for (&callee_id, &mapped_ssa) in &ssa_map {
+        if let Some(c_loc) = callee_fn
+            .debug
+            .ssa_locs
+            .get(&callee_id)
+            .or(callee_fn.debug.fn_loc.as_ref())
+        {
+            let chained = site_loc
+                .as_ref()
+                .map_or_else(|| c_loc.clone(), |cl| c_loc.with_outer_inlined_at(cl));
+            caller.debug.ssa_locs.insert(mapped_ssa.id, chained);
+        }
+    }
     let base_blk = split_blk_u32.saturating_add(1);
     let callee_blk_count = u32::try_from(callee_fn.blocks.len()).unwrap_or(0);
     let inserted_blk_count = callee_blk_count.saturating_add(1);
@@ -2422,7 +2624,8 @@ enum InlineSiteFilter<'a> {
 /// # Returns
 /// `true` when `callee_fn` is non-empty, `<= max_ops`, `<= 4` blocks, and acyclic.
 fn is_inlineable_helper_shape(callee_fn: &FunctionSpec, max_ops: usize) -> bool {
-    !callee_fn.blocks.is_empty()
+    callee_fn.debug.inline_policy != olang_mlir::builder::FunctionInlinePolicy::Never
+        && !callee_fn.blocks.is_empty()
         && callee_fn.blocks.len() <= 4
         && total_ops_in_fn(callee_fn) <= max_ops
         && collect_backedge_block_edges(callee_fn).is_empty()
@@ -2653,6 +2856,7 @@ fn peel_small_self_recursive_functions(module_spec: &mut MlirModuleSpec) {
                     OpKind::Generic { .. }
                     | OpKind::CfBr { .. }
                     | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. }
                     | OpKind::FuncCall { .. }
                     | OpKind::FuncReturn { .. } => None,
                 })
@@ -2908,6 +3112,7 @@ fn synthesize_specialized_partial_fn(
             ops: body_ops,
         }],
         num_ssa_vals: fn_ssa,
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
     };
     let new_kc = KnownClosure {
         callee: spec_sym,
@@ -3414,6 +3619,23 @@ fn all_predecessors_have_raw_scalar(
                         .is_some_and(|v| raw_scalar_of.contains_key(&v.id));
                 t_ok && f_ok
             }
+            OpKind::CfSwitch {
+                default_dest,
+                default_args,
+                cases,
+                ..
+            } => {
+                let d_ok = usize::try_from(default_dest.raw()) != Ok(b_idx)
+                    || default_args
+                        .get(a_idx)
+                        .is_some_and(|v| raw_scalar_of.contains_key(&v.id));
+                d_ok && cases.iter().all(|(_, c_dest, c_args)| {
+                    usize::try_from(c_dest.raw()) != Ok(b_idx)
+                        || c_args
+                            .get(a_idx)
+                            .is_some_and(|v| raw_scalar_of.contains_key(&v.id))
+                })
+            }
             OpKind::Generic { .. }
             | OpKind::CfBr { .. }
             | OpKind::FuncCall { .. }
@@ -3513,6 +3735,26 @@ fn unbox_loop_carried_scalars(fn_spec: &mut FunctionSpec) {
                                 let _ = false_args.get_mut(a_idx).map(|slot| {
                                     *slot = raw_scalar_of.get(&slot.id).copied().unwrap_or(*slot);
                                 });
+                            }
+                        }
+                        OpKind::CfSwitch {
+                            default_dest,
+                            default_args,
+                            cases,
+                            ..
+                        } => {
+                            if usize::try_from(default_dest.raw()) == Ok(b_idx) {
+                                let _ = default_args.get_mut(a_idx).map(|slot| {
+                                    *slot = raw_scalar_of.get(&slot.id).copied().unwrap_or(*slot);
+                                });
+                            }
+                            for (_, c_dest, c_args) in cases {
+                                if usize::try_from(c_dest.raw()) == Ok(b_idx) {
+                                    let _ = c_args.get_mut(a_idx).map(|slot| {
+                                        *slot =
+                                            raw_scalar_of.get(&slot.id).copied().unwrap_or(*slot);
+                                    });
+                                }
                             }
                         }
                         OpKind::Generic { .. }
@@ -3922,6 +4164,16 @@ fn collect_loop_fold_constants_and_preds(
                 } => {
                     bump(&mut pred_counts, block_idx_usize(*true_dest));
                     bump(&mut pred_counts, block_idx_usize(*false_dest));
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    bump(&mut pred_counts, block_idx_usize(*default_dest));
+                    for (_, c_dest, _) in cases {
+                        bump(&mut pred_counts, block_idx_usize(*c_dest));
+                    }
                 }
                 OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
             }
@@ -4675,6 +4927,9 @@ fn is_opaque_effect_op(op_name: &str) -> bool {
             | "hloml.send_method"
             | "hloml.match_with_deep"
             | "hloml.try_region"
+            | "hloml.push_try_trap"
+            | "hloml.pop_try_trap"
+            | "hloml.caught_exn"
             | "hloml.continue_deep"
             | "hloml.discontinue_deep"
             | "hloml.continue_with_shallow"
@@ -4710,7 +4965,10 @@ fn is_effect_free_callee(callee: &str, module_fns: &BTreeMap<String, FunctionSpe
                     OpKind::FuncCall { callee: next, .. } => {
                         worklist.push(next.as_str());
                     }
-                    OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
+                    OpKind::FuncReturn { .. }
+                    | OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. } => {}
                 }
             }
         }
@@ -4833,6 +5091,19 @@ fn extract_effc_param_layout(
                         return None;
                     }
                 }
+                OpKind::CfSwitch {
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    if default_args.iter().any(|v| v.id == pair_id)
+                        || cases
+                            .iter()
+                            .any(|(_, _, c_args)| c_args.iter().any(|v| v.id == pair_id))
+                    {
+                        return None;
+                    }
+                }
             }
         }
     }
@@ -4928,6 +5199,19 @@ fn verify_effc_k_and_performs(
                         .iter()
                         .chain(false_args.iter())
                         .any(|v| k_ids.contains(&v.id))
+                    {
+                        return false;
+                    }
+                }
+                OpKind::CfSwitch {
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    if default_args.iter().any(|v| k_ids.contains(&v.id))
+                        || cases
+                            .iter()
+                            .any(|(_, _, c_args)| c_args.iter().any(|v| k_ids.contains(&v.id)))
                     {
                         return false;
                     }
@@ -5043,50 +5327,34 @@ fn verify_effc_tail_paths(effc_fn: &FunctionSpec, int_consts: &BTreeMap<u32, i64
                         worklist.push((block_idx_usize(*true_dest), EffcPathState::NoneYet));
                         worklist.push((block_idx_usize(*false_dest), EffcPathState::NoneYet));
                     }
+                    OpKind::CfSwitch {
+                        default_dest,
+                        cases,
+                        ..
+                    } => {
+                        worklist.push((block_idx_usize(*default_dest), EffcPathState::NoneYet));
+                        for (_, c_dest, _) in cases {
+                            worklist.push((block_idx_usize(*c_dest), EffcPathState::NoneYet));
+                        }
+                    }
                     OpKind::FuncReturn { operands } => {
                         if !returns_adt || !none_ids.contains(&hloml_op_at(operands, 0).id) {
                             return false;
                         }
                     }
                 },
-                EffcPathState::TailResumed(tail_id) => match op {
-                    OpKind::Generic {
-                        op_name,
-                        operands,
-                        results,
-                        ..
-                    } => {
-                        if is_effc_tail_wrapper_op(
-                            op_name,
-                            operands,
-                            tail_id,
-                            &effc_fn.ret_types,
-                            int_consts,
-                        ) {
-                            state = EffcPathState::TailResumed(hloml_op_at(results, 0).id);
-                        } else if op_name != "arith.constant" && op_name != "hloml.const_int" {
-                            return false;
-                        }
+                EffcPathState::TailResumed(tail_id) => {
+                    if !advance_effc_tail_resumed_op(
+                        effc_fn,
+                        op,
+                        tail_id,
+                        int_consts,
+                        &mut state,
+                        &mut worklist,
+                    ) {
+                        return false;
                     }
-                    OpKind::CfBr { dest, args } => {
-                        let d_idx = block_idx_usize(*dest);
-                        let dst_args: &[SsaVal] =
-                            effc_fn.blocks.get(d_idx).map_or(&[], |b| b.args.as_slice());
-                        if args.len() != 1 || hloml_op_at(args, 0).id != tail_id {
-                            return false;
-                        }
-                        worklist.push((
-                            d_idx,
-                            EffcPathState::TailResumed(hloml_op_at(dst_args, 0).id),
-                        ));
-                    }
-                    OpKind::FuncReturn { operands } => {
-                        if hloml_op_at(operands, 0).id != tail_id {
-                            return false;
-                        }
-                    }
-                    OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } => return false,
-                },
+                }
                 EffcPathState::Aborted => match op {
                     OpKind::Generic { op_name, .. } => {
                         if op_name == "hloml.continue_deep" || op_name == "hloml.discontinue_deep" {
@@ -5097,12 +5365,65 @@ fn verify_effc_tail_paths(effc_fn: &FunctionSpec, int_consts: &BTreeMap<u32, i64
                         worklist.push((block_idx_usize(*dest), EffcPathState::Aborted));
                     }
                     OpKind::FuncReturn { .. } => {}
-                    OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } => return false,
+                    OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } | OpKind::CfSwitch { .. } => {
+                        return false;
+                    }
                 },
             }
         }
     }
     saw_action
+}
+
+/// Advances [`EffcPathState::TailResumed`] across one post-resume instruction in `effc_fn`.
+///
+/// # Arguments
+/// * `effc_fn` - Inspected `effc_fn` [`FunctionSpec`].
+/// * `op` - Current instruction [`OpKind`].
+/// * `tail_id` - Active tail-resumed SSA value ID.
+/// * `int_consts` - Pre-scanned integer constant map.
+/// * `state` - Mutable path state updated on pure wrapper ops.
+/// * `worklist` - Mutable DFS worklist receiving forwarded `cf.br` successors.
+///
+/// # Returns
+/// `true` if `op` preserves tail-resumptiveness, `false` otherwise.
+fn advance_effc_tail_resumed_op(
+    effc_fn: &FunctionSpec,
+    op: &OpKind,
+    tail_id: u32,
+    int_consts: &BTreeMap<u32, i64>,
+    state: &mut EffcPathState,
+    worklist: &mut Vec<(usize, EffcPathState)>,
+) -> bool {
+    match op {
+        OpKind::Generic {
+            op_name,
+            operands,
+            results,
+            ..
+        } => {
+            if is_effc_tail_wrapper_op(op_name, operands, tail_id, &effc_fn.ret_types, int_consts) {
+                *state = EffcPathState::TailResumed(hloml_op_at(results, 0).id);
+                true
+            } else {
+                op_name == "arith.constant" || op_name == "hloml.const_int"
+            }
+        }
+        OpKind::CfBr { dest, args } => {
+            let d_idx = block_idx_usize(*dest);
+            let dst_args: &[SsaVal] = effc_fn.blocks.get(d_idx).map_or(&[], |b| b.args.as_slice());
+            if args.len() != 1 || hloml_op_at(args, 0).id != tail_id {
+                return false;
+            }
+            worklist.push((
+                d_idx,
+                EffcPathState::TailResumed(hloml_op_at(dst_args, 0).id),
+            ));
+            true
+        }
+        OpKind::FuncReturn { operands } => hloml_op_at(operands, 0).id == tail_id,
+        OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } | OpKind::CfSwitch { .. } => false,
+    }
 }
 
 /// Classifies a deep effect handler `(body_fn, effc_fn)` into an [`EffectFusionKind`].
@@ -5148,7 +5469,10 @@ pub fn classify_effect_handler_region(
                         return EffectFusionKind::GeneralFiber;
                     }
                 }
-                OpKind::FuncReturn { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {}
+                OpKind::FuncReturn { .. }
+                | OpKind::CfBr { .. }
+                | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. } => {}
             }
         }
     }
@@ -5570,7 +5894,10 @@ fn clone_single_effc_op(
             });
             EffcOpCloneStep::TerminateBlock
         }
-        OpKind::FuncCall { .. } | OpKind::CfBr { .. } | OpKind::CfCondBr { .. } => {
+        OpKind::FuncCall { .. }
+        | OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. } => {
             ops.extend(clone_mapped_non_return_op(e_op, ssa_map, blk_remap).ok());
             EffcOpCloneStep::ContinueBlock
         }
@@ -5818,6 +6145,7 @@ const fn empty_placeholder_fn() -> FunctionSpec {
         ret_types: Vec::new(),
         blocks: Vec::new(),
         num_ssa_vals: 0,
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
     }
 }
 
@@ -6213,6 +6541,24 @@ fn collect_verified_closure_arrays(
     if cands.is_empty() {
         return cands;
     }
+    prune_escaping_closure_arrays(f, alias_root, shapes, &mut cands);
+    cands
+}
+
+/// Removes candidate closure arrays from `cands` if they escape or receive non-conforming stores in `f`.
+///
+/// # Arguments
+/// * `f` - Inspected [`FunctionSpec`].
+/// * `alias_root` - `box_val`/`unbox_val` canonical root map.
+/// * `shapes` - Known `hloml.make_closure` shape table.
+/// * `cands` - Mutable candidate map pruned in place.
+fn prune_escaping_closure_arrays(
+    f: &FunctionSpec,
+    alias_root: &BTreeMap<u32, u32>,
+    shapes: &BTreeMap<u32, HomogeneousClosureShape>,
+    cands: &mut BTreeMap<u32, HomogeneousClosureShape>,
+) {
+    let root_of = |id: u32| alias_root.get(&id).copied().unwrap_or(id);
     for blk in &f.blocks {
         for op in &blk.ops {
             match op {
@@ -6232,6 +6578,22 @@ fn collect_verified_closure_arrays(
                     cands.remove(&root_of(cond.id));
                     for v in true_args.iter().chain(false_args.iter()) {
                         cands.remove(&root_of(v.id));
+                    }
+                }
+                OpKind::CfSwitch {
+                    flag,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    cands.remove(&root_of(flag.id));
+                    for v in default_args {
+                        cands.remove(&root_of(v.id));
+                    }
+                    for (_, _, c_args) in cases {
+                        for v in c_args {
+                            cands.remove(&root_of(v.id));
+                        }
                     }
                 }
                 OpKind::Generic {
@@ -6265,7 +6627,6 @@ fn collect_verified_closure_arrays(
             }
         }
     }
-    cands
 }
 
 /// Emits payload environment projections (`words 2 .. 2 + num_caps`) and a direct `FuncCall`
@@ -6467,7 +6828,10 @@ fn fn_has_handler_or_try_op(f: &FunctionSpec) -> bool {
             OpKind::Generic { op_name, .. }
                 if matches!(
                     op_name.as_str(),
-                    "hloml.match_with_deep" | "hloml.match_with_shallow" | "hloml.try_region"
+                    "hloml.match_with_deep"
+                        | "hloml.match_with_shallow"
+                        | "hloml.try_region"
+                        | "hloml.push_try_trap"
                 )
         )
     })
@@ -6501,6 +6865,7 @@ fn inline_single_call_private_helpers(
         .iter()
         .filter(|f| {
             f.visibility == SymbolVisibility::Private
+                && f.debug.inline_policy != olang_mlir::builder::FunctionInlinePolicy::Never
                 && !f.blocks.is_empty()
                 && f.blocks.len() <= 16
                 && total_ops_in_fn(f) <= 100
@@ -6535,6 +6900,7 @@ fn inline_single_call_private_helpers(
                         OpKind::Generic { .. }
                         | OpKind::CfBr { .. }
                         | OpKind::CfCondBr { .. }
+                        | OpKind::CfSwitch { .. }
                         | OpKind::FuncCall { .. }
                         | OpKind::FuncReturn { .. } => None,
                     })

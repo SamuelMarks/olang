@@ -4,6 +4,7 @@
 //! Every fallible operation across all `olang` crates returns [`OlangResult`],
 //! backed by the single [`OlangError`] enum derived via `derive_more`.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use derive_more::{Display, Error, From};
@@ -23,6 +24,193 @@ pub enum Utf8SourceError {
     /// Owned byte vector failed UTF-8 validation.
     #[display("{_0}")]
     Owned(std::string::FromUtf8Error),
+}
+
+/// OCaml `-error-style` CLI diagnostic rendering layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagnosticErrorStyle {
+    /// Multi-line contextual diagnostic including type-diff errortrace frames and secondary spans (`-error-style contextual`).
+    #[default]
+    Contextual,
+    /// Single-line `<file>:<line>:<col>: error: <msg>` output (`-error-style short`).
+    Short,
+}
+
+impl DiagnosticErrorStyle {
+    /// Parses `-error-style <contextual|short>` CLI values.
+    ///
+    /// # Arguments
+    /// * `raw` - CLI value supplied to `-error-style`.
+    ///
+    /// # Returns
+    /// Parsed [`DiagnosticErrorStyle`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] if `raw` is neither `"contextual"` nor `"short"`.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "contextual" => Ok(Self::Contextual),
+            "short" => Ok(Self::Short),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!("expected -error-style contextual|short, got '{other}'"),
+            }),
+        }
+    }
+
+    /// Returns the canonical `-error-style` token (`"contextual"` or `"short"`).
+    ///
+    /// # Returns
+    /// Static CLI value string.
+    #[must_use]
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Contextual => "contextual",
+            Self::Short => "short",
+        }
+    }
+}
+
+/// Detected ANSI escape-sequence capability of the destination diagnostic stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TerminalAnsiSupport {
+    /// Output stream is an interactive ANSI-capable TTY.
+    Supported,
+    /// Output stream is redirected, `NO_COLOR` is set, or ANSI escapes are unsupported.
+    Unsupported,
+}
+
+/// OCaml `-color` CLI ANSI coloring policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagnosticColorMode {
+    /// Emit ANSI colors iff the output stream reports [`TerminalAnsiSupport::Supported`] (`-color auto`).
+    #[default]
+    Auto,
+    /// Unconditionally emit ANSI SGR color sequences (`-color always`).
+    Always,
+    /// Never emit ANSI escape sequences (`-color never`).
+    Never,
+}
+
+impl DiagnosticColorMode {
+    /// Parses `-color <auto|always|never>` CLI values.
+    ///
+    /// # Arguments
+    /// * `raw` - CLI value supplied to `-color`.
+    ///
+    /// # Returns
+    /// Parsed [`DiagnosticColorMode`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] if `raw` is not `"auto"`, `"always"`, or `"never"`.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!("expected -color auto|always|never, got '{other}'"),
+            }),
+        }
+    }
+
+    /// Returns the canonical `-color` token (`"auto"`, `"always"`, or `"never"`).
+    ///
+    /// # Returns
+    /// Static CLI value string.
+    #[must_use]
+    pub const fn as_cli_value(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Always => "always",
+            Self::Never => "never",
+        }
+    }
+
+    /// Determines whether ANSI color sequences should be emitted for `terminal`.
+    ///
+    /// # Arguments
+    /// * `terminal` - Detected [`TerminalAnsiSupport`] of the destination stream.
+    ///
+    /// # Returns
+    /// `true` when ANSI color escapes should be emitted.
+    #[must_use]
+    pub const fn uses_ansi(self, terminal: TerminalAnsiSupport) -> bool {
+        match (self, terminal) {
+            (Self::Always, _) | (Self::Auto, TerminalAnsiSupport::Supported) => true,
+            (Self::Never, _) | (Self::Auto, TerminalAnsiSupport::Unsupported) => false,
+        }
+    }
+}
+
+/// Secondary source location attached to a multi-span diagnostic or unification errortrace step.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SecondaryDiagnosticSpan {
+    /// Logical source file path of the related declaration or obligation.
+    pub file: PathBuf,
+    /// 1-based line number of the secondary span.
+    pub line: usize,
+    /// 1-based UTF-8 column number of the secondary span.
+    pub column: usize,
+    /// Explanatory note describing why this secondary span is relevant.
+    pub label: String,
+}
+
+/// Single unification errortrace step contrasting expected and actual head type constructors.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypeDiffStep {
+    /// Expected OCaml head type constructor or signature component.
+    pub expected_head: String,
+    /// Observed/inferred OCaml head type constructor or signature component.
+    pub actual_head: String,
+    /// Optional secondary definition or constraint span explaining the obligation.
+    pub secondary_span: Option<SecondaryDiagnosticSpan>,
+    /// Optional actionable fix or disambiguation hint (e.g. `"did you mean Float.add?"`).
+    pub suggestion: Option<String>,
+}
+
+/// Exhaustive strongly typed representation of all 11 OCaml 5.5 `Dynlink.error` constructors.
+#[derive(Clone, Debug, PartialEq, Eq, Display)]
+pub enum DynlinkErrorKind {
+    /// `Dynlink.Not_a_bytecode_file`: target artifact lacks valid bytecode or `.cmxs` plugin magic.
+    #[display("not a valid plugin file: {_0}")]
+    NotABytecodeFile(String),
+    /// `Dynlink.Inconsistent_import`: plugin imported an interface whose SHA-256 digest differs from the host program.
+    #[display("inconsistent import of unit '{_0}'")]
+    InconsistentImport(String),
+    /// `Dynlink.Unavailable_unit`: plugin depends on a compilation unit not linked or prohibited in the host program.
+    #[display("unavailable unit '{_0}'")]
+    UnavailableUnit(String),
+    /// `Dynlink.Unsafe_file`: plugin uses unsafe C FFI primitives while `Dynlink.allow_unsafe_modules false` is active.
+    #[display("unsafe plugin file rejected by Dynlink policy")]
+    UnsafeFile,
+    /// `Dynlink.Linking_error`: dynamic symbol or relocation error while binding the plugin.
+    #[display("linking error in '{file}': {detail}")]
+    LinkingError {
+        /// Plugin file path or archive member name.
+        file: String,
+        /// Unresolved symbol or relocation diagnostic.
+        detail: String,
+    },
+    /// `Dynlink.Corrupted_interface`: plugin interface descriptor failed checksum or structural decoding.
+    #[display("corrupted interface for '{_0}'")]
+    CorruptedInterface(String),
+    /// `Dynlink.Cannot_open_dynamic_library`: OS loader (`dlopen` / `LoadLibraryW`) failed to map the shared object.
+    #[display("cannot open dynamic library: {_0}")]
+    CannotOpenDynamicLibrary(String),
+    /// `Dynlink.Library's_module_initializers_failed`: plugin top-level initializer raised an uncaught OCaml exception.
+    #[display("plugin module initializers failed with: {_0}")]
+    LibraryModuleInitializersFailed(String),
+    /// `Dynlink.Inconsistent_implementation`: plugin implementation digest conflicted with an already-loaded unit.
+    #[display("inconsistent implementation for unit '{_0}'")]
+    InconsistentImplementation(String),
+    /// `Dynlink.Module_already_loaded`: public plugin defines a unit already present in the host or prior public loads.
+    #[display("module '{_0}' is already loaded")]
+    ModuleAlreadyLoaded(String),
+    /// `Dynlink.Private_library_cannot_implement_interface`: `loadfile_private` attempted to satisfy a pending host interface.
+    #[display("private library cannot implement public interface '{_0}'")]
+    PrivateLibraryCannotImplementInterface(String),
 }
 
 /// Top-level error enum covering all I/O, domain validation, MLIR, LIT, oracle, and audit failures.
@@ -870,6 +1058,80 @@ pub enum OlangError {
         /// Detailed protocol error description.
         reason: String,
     },
+
+    /// Binary `.cmi`/`.ocmi` v2 or `.cmt`/`.ocmt` v2 schema version or structural codec failure.
+    #[display(
+        "binary {format} codec error at '{}' (expected v{expected_version}, found v{observed_version}): {reason}",
+        path.display()
+    )]
+    #[from(ignore)]
+    BinaryArtifactCodec {
+        /// Filesystem path of the `.cmi`/`.ocmi` or `.cmt`/`.ocmt` artifact.
+        path: PathBuf,
+        /// Artifact family (`"cmi"` or `"cmt"`).
+        format: &'static str,
+        /// Expected binary schema version (`2`).
+        expected_version: u32,
+        /// Observed schema version in header (`0` if magic header was unrecognized).
+        observed_version: u32,
+        /// Detailed codec validation failure message.
+        reason: String,
+    },
+
+    /// Runtime `Dynlink` plugin verification, policy, or OS dynamic-loader failure.
+    #[display("Dynlink error loading '{}': {kind}", plugin_path.display())]
+    #[from(ignore)]
+    DynlinkError {
+        /// Filesystem path of the `.cmxs` or `.cmo`/`.cma` plugin.
+        plugin_path: PathBuf,
+        /// Typed `Dynlink.error` failure classification.
+        kind: DynlinkErrorKind,
+    },
+
+    /// Out-of-process binary-AST `-ppx` bridge protocol, magic, or AST conversion failure.
+    #[display("PPX bridge error for '{rewriter}' during '{stage}': {reason}")]
+    #[from(ignore)]
+    PpxBridgeProtocol {
+        /// Command or executable name of the external PPX rewriter.
+        rewriter: String,
+        /// Protocol stage (`"encode-ast"`, `"invoke-rewriter"`, `"decode-ast"`, `"cookie-sync"`).
+        stage: &'static str,
+        /// Detailed protocol or magic mismatch description.
+        reason: String,
+    },
+
+    /// Hardware guard-page (`sigaltstack` / Windows VEH) or fiber stack overflow classified for OCaml `Stack_overflow`.
+    #[display(
+        "recovered stack overflow on domain {domain_id} at fault address 0x{fault_addr:016x} ({context})"
+    )]
+    #[from(ignore)]
+    StackOverflowRecovered {
+        /// Numeric runtime domain identifier where stack exhaustion occurred.
+        domain_id: u32,
+        /// Faulting guard-page or stack-limit virtual address.
+        fault_addr: u64,
+        /// Execution context (`"os-thread-stack"`, `"fiber-guard-page"`, or `"bytecode-call-stack"`).
+        context: String,
+    },
+
+    /// `[@@ocaml.alert]` triggered on a referenced item while promoted to a fatal error via `-alert @<name>`.
+    #[display(
+        "alert '{alert_name}' in '{}' at {line}:{column}: {message}",
+        file.display()
+    )]
+    #[from(ignore)]
+    FatalAlert {
+        /// Logical source file path of the reference site.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Alert category identifier (e.g. `"deprecated"`, `"unsafe"`).
+        alert_name: String,
+        /// Alert payload message attached to the target declaration.
+        message: String,
+    },
 }
 
 impl OlangError {
@@ -919,6 +1181,96 @@ impl OlangError {
             context: context.into(),
             source: Utf8SourceError::Owned(source),
         }
+    }
+
+    /// Constructs an [`OlangError::InconsistentAssumptions`] recording expected and actual SHA-256 hex digests.
+    ///
+    /// # Arguments
+    /// * `importing_unit` - Name of the compilation unit importing the stale interface.
+    /// * `interface_name` - Module name whose SHA-256 interface digest conflicted.
+    /// * `expected_sha256` - Expected 64-character hex SHA-256 digest recorded in assumptions.
+    /// * `actual_sha256` - Observed 64-character hex SHA-256 digest on disk or at link time.
+    /// * `artifact_path` - Path to the conflicting `.cmi`/`.ocmi` or `.cmx`/`.ocmx` file.
+    ///
+    /// # Returns
+    /// Populated [`OlangError::InconsistentAssumptions`] variant.
+    #[must_use]
+    pub fn inconsistent_assumptions(
+        importing_unit: impl Into<String>,
+        interface_name: impl Into<String>,
+        expected_sha256: &str,
+        actual_sha256: &str,
+        artifact_path: impl Into<PathBuf>,
+    ) -> Self {
+        Self::InconsistentAssumptions {
+            importing_unit: importing_unit.into(),
+            interface_name: interface_name.into(),
+            digest_mismatch: format!(
+                "expected SHA-256 {expected_sha256}, observed {actual_sha256}"
+            ),
+            artifact_path: artifact_path.into(),
+        }
+    }
+
+    /// Renders a compiler diagnostic honoring `-error-style`, `-color`, and multi-span [`TypeDiffStep`] errortraces.
+    ///
+    /// # Arguments
+    /// * `style` - [`DiagnosticErrorStyle`] (`Contextual` multi-line errortrace vs `Short` single-line).
+    /// * `color` - [`DiagnosticColorMode`] (`Auto`, `Always`, or `Never`).
+    /// * `terminal` - [`TerminalAnsiSupport`] capability of the output stream.
+    /// * `errortrace` - Ordered unification [`TypeDiffStep`] frames (appended when `style` is `Contextual`).
+    ///
+    /// # Returns
+    /// `Some(rendered_diagnostic)` for source-located compiler errors, or `None` for non-diagnostic errors.
+    #[must_use]
+    pub fn format_styled_diagnostic(
+        &self,
+        style: DiagnosticErrorStyle,
+        color: DiagnosticColorMode,
+        terminal: TerminalAnsiSupport,
+        errortrace: &[TypeDiffStep],
+    ) -> Option<String> {
+        let primary = self.format_compiler_diagnostic()?;
+        let ansi = color.uses_ansi(terminal);
+        let styled_primary = if ansi {
+            primary.replacen(": error: ", ": \x1b[1;31merror:\x1b[0m ", 1)
+        } else {
+            primary
+        };
+        if style == DiagnosticErrorStyle::Short || errortrace.is_empty() {
+            return Some(styled_primary);
+        }
+        let (trace_tag, note_tag, help_tag) = if ansi {
+            (
+                "\x1b[1;36mtrace:\x1b[0m",
+                "\x1b[1;34mnote:\x1b[0m",
+                "\x1b[1;32mhelp:\x1b[0m",
+            )
+        } else {
+            ("trace:", "note:", "help:")
+        };
+        let mut out = styled_primary;
+        for step in errortrace {
+            let _ = write!(
+                out,
+                "\n  = {trace_tag} type '{}' is not compatible with type '{}'",
+                step.actual_head, step.expected_head
+            );
+            if let Some(span) = &step.secondary_span {
+                let _ = write!(
+                    out,
+                    "\n  --> {}:{}:{}: {note_tag} {}",
+                    span.file.display(),
+                    span.line,
+                    span.column,
+                    span.label
+                );
+            }
+            if let Some(hint) = &step.suggestion {
+                let _ = write!(out, "\n  = {help_tag} {hint}");
+            }
+        }
+        Some(out)
     }
 
     /// Formats source-location compiler errors as `<file>:<line>:<col>: error: <message>`.
@@ -1009,7 +1361,12 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => self.format_typing_diagnostic(),
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. }
+            | Self::FatalAlert { .. } => self.format_typing_diagnostic(),
         }
     }
 
@@ -1106,7 +1463,12 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => self.format_sema_diagnostic(),
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. }
+            | Self::FatalAlert { .. } => self.format_sema_diagnostic(),
         }
     }
 
@@ -1198,7 +1560,12 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => self.format_lowering_diagnostic(),
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. }
+            | Self::FatalAlert { .. } => self.format_lowering_diagnostic(),
         }
     }
 
@@ -1293,7 +1660,12 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => self.format_soundness_diagnostic(),
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. }
+            | Self::FatalAlert { .. } => self.format_soundness_diagnostic(),
         }
     }
 
@@ -1387,7 +1759,12 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => self.format_variance_and_unboxed_diagnostic(),
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. }
+            | Self::FatalAlert { .. } => self.format_variance_and_unboxed_diagnostic(),
         }
     }
 
@@ -1479,7 +1856,12 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => self.format_repr_diagnostic(),
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. }
+            | Self::FatalAlert { .. } => self.format_repr_diagnostic(),
         }
     }
 
@@ -1511,6 +1893,18 @@ impl OlangError {
                 *line,
                 *column,
                 format!("invalid format string: {reason}"),
+            )),
+            Self::FatalAlert {
+                file,
+                line,
+                column,
+                alert_name,
+                message,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!("alert {alert_name}: {message}"),
             )),
             Self::InvalidVarianceOrInjectivity { .. }
             | Self::UnboxedAttributeInvalid { .. }
@@ -1570,7 +1964,11 @@ impl OlangError {
             | Self::ArchivePackaging { .. }
             | Self::BytecodeExecution { .. }
             | Self::ToolGeneration { .. }
-            | Self::LspProtocol { .. } => None,
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. } => None,
         }
     }
 }

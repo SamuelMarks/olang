@@ -8,6 +8,8 @@
 #ifndef OLANG_CAML_MEMORY_H
 #define OLANG_CAML_MEMORY_H
 
+#include <stdarg.h>
+#include <caml/domain_state.h>
 #include <caml/mlvalues.h>
 
 #ifdef __cplusplus
@@ -121,59 +123,35 @@ CAMLextern void caml_register_global_root(value *root_addr);
  */
 CAMLextern void caml_remove_global_root(value *root_addr);
 
+/**
+ * @brief Registers a generational global C `value *` root scanned during minor GC only when modified to young.
+ * @param r Non-null pointer to a long-lived `value` variable.
+ */
+CAMLextern void caml_register_generational_global_root(value *r);
+
+/**
+ * @brief Unregisters a generational global C `value *` root previously registered via `caml_register_generational_global_root`.
+ * @param r Non-null pointer to the registered `value` variable.
+ */
+CAMLextern void caml_remove_generational_global_root(value *r);
+
+/**
+ * @brief Updates generational global root `*r` to `newval`, recording `r` in the minor root set if `newval` is young.
+ * @param r Non-null pointer to a registered generational global `value` root.
+ * @param newval New OCaml `value` to store into `*r`.
+ */
+CAMLextern void caml_modify_generational_global_root(value *r, value newval);
+
 /** Stores `val` into mutable/initialized `Field(block, offset)` via the generational write barrier. */
 #define Store_field(block, offset, val) caml_modify(&Field((block), (offset)), (val))
 
-/** Opens a C stub root scope with zero `value` parameters. */
+/** Opens a zero-call C stub root scope by snapshotting `Caml_state->local_roots` (`boxroot`-compatible). */
 #define CAMLparam0() \
-    struct caml__roots_block **caml__roots_head = caml_local_roots_ptr(); \
-    struct caml__roots_block caml__frame; \
-    CAML__SET_ROOT_NEXT(caml__frame, *caml__roots_head); \
-    caml__frame.ntables = 0; \
-    caml__frame.nitems = 1; \
-    CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__frame)
+    struct caml__roots_block **caml__roots_head = &(Caml_state->local_roots); \
+    struct caml__roots_block *caml__frame = *caml__roots_head; \
+    (void)caml__frame
 
-/** Opens a C stub root scope registering 1 `value` parameter. */
-#define CAMLparam1(x) \
-    CAMLparam0(); \
-    caml__frame.ntables = 1; \
-    CAML__SET_ROOT_TABLE(caml__frame, 0, &(x))
-
-/** Opens a C stub root scope registering 2 `value` parameters. */
-#define CAMLparam2(x, y) \
-    CAMLparam0(); \
-    caml__frame.ntables = 2; \
-    CAML__SET_ROOT_TABLE(caml__frame, 0, &(x)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 1, &(y))
-
-/** Opens a C stub root scope registering 3 `value` parameters. */
-#define CAMLparam3(x, y, z) \
-    CAMLparam0(); \
-    caml__frame.ntables = 3; \
-    CAML__SET_ROOT_TABLE(caml__frame, 0, &(x)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 1, &(y)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 2, &(z))
-
-/** Opens a C stub root scope registering 4 `value` parameters. */
-#define CAMLparam4(x, y, z, w) \
-    CAMLparam0(); \
-    caml__frame.ntables = 4; \
-    CAML__SET_ROOT_TABLE(caml__frame, 0, &(x)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 1, &(y)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 2, &(z)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 3, &(w))
-
-/** Opens a C stub root scope registering 5 `value` parameters. */
-#define CAMLparam5(x, y, z, w, u) \
-    CAMLparam0(); \
-    caml__frame.ntables = 5; \
-    CAML__SET_ROOT_TABLE(caml__frame, 0, &(x)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 1, &(y)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 2, &(z)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 3, &(w)); \
-    CAML__SET_ROOT_TABLE(caml__frame, 4, &(u))
-
-/** Appends 1 additional `value` parameter to an active `CAMLparam*` scope. */
+/** Appends 1 additional `value` parameter (`x`) to an active `CAMLparam*` scope. */
 #define CAMLxparam1(x) \
     struct caml__roots_block caml__xframe_##x; \
     CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
@@ -182,7 +160,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xframe_##x, 0, &(x)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
 
-/** Appends 2 additional `value` parameters to an active `CAMLparam*` scope. */
+/** Appends 2 additional `value` parameters (`x`, `y`) to an active `CAMLparam*` scope. */
 #define CAMLxparam2(x, y) \
     struct caml__roots_block caml__xframe_##x; \
     CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
@@ -192,7 +170,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xframe_##x, 1, &(y)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
 
-/** Appends 3 additional `value` parameters to an active `CAMLparam*` scope. */
+/** Appends 3 additional `value` parameters (`x`, `y`, `z`) to an active `CAMLparam*` scope. */
 #define CAMLxparam3(x, y, z) \
     struct caml__roots_block caml__xframe_##x; \
     CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
@@ -203,7 +181,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xframe_##x, 2, &(z)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
 
-/** Appends 4 additional `value` parameters to an active `CAMLparam*` scope. */
+/** Appends 4 additional `value` parameters (`x`, `y`, `z`, `w`) to an active `CAMLparam*` scope. */
 #define CAMLxparam4(x, y, z, w) \
     struct caml__roots_block caml__xframe_##x; \
     CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
@@ -215,7 +193,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xframe_##x, 3, &(w)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
 
-/** Appends 5 additional `value` parameters to an active `CAMLparam*` scope. */
+/** Appends 5 additional `value` parameters (`x`, `y`, `z`, `w`, `u`) to an active `CAMLparam*` scope. */
 #define CAMLxparam5(x, y, z, w, u) \
     struct caml__roots_block caml__xframe_##x; \
     CAML__SET_ROOT_NEXT(caml__xframe_##x, *caml__roots_head); \
@@ -228,13 +206,6 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xframe_##x, 4, &(u)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xframe_##x)
 
-/** Opens a C stub root scope registering an existing `value` array `x[0..size)` (`size` elements). */
-#define CAMLparamN(x, size) \
-    CAMLparam0(); \
-    caml__frame.ntables = ((size) > 0) ? 1 : 0; \
-    caml__frame.nitems = (intnat)(size); \
-    CAML__SET_ROOT_TABLE(caml__frame, 0, &((x)[0]))
-
 /** Appends an existing `value` array `x[0..size)` to an active `CAMLparam*` scope. */
 #define CAMLxparamN(x, size) \
     struct caml__roots_block caml__xnframe_##x; \
@@ -244,7 +215,37 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__xnframe_##x, 0, &((x)[0])); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__xnframe_##x)
 
-/** Declares and zero-initializes (`Val_unit`) 1 GC-rooted local `value` variable. */
+/** Opens a C stub root scope registering 1 `value` parameter (`x`). */
+#define CAMLparam1(x) \
+    CAMLparam0(); \
+    CAMLxparam1(x)
+
+/** Opens a C stub root scope registering 2 `value` parameters (`x`, `y`). */
+#define CAMLparam2(x, y) \
+    CAMLparam0(); \
+    CAMLxparam2(x, y)
+
+/** Opens a C stub root scope registering 3 `value` parameters (`x`, `y`, `z`). */
+#define CAMLparam3(x, y, z) \
+    CAMLparam0(); \
+    CAMLxparam3(x, y, z)
+
+/** Opens a C stub root scope registering 4 `value` parameters (`x`, `y`, `z`, `w`). */
+#define CAMLparam4(x, y, z, w) \
+    CAMLparam0(); \
+    CAMLxparam4(x, y, z, w)
+
+/** Opens a C stub root scope registering 5 `value` parameters (`x`, `y`, `z`, `w`, `u`). */
+#define CAMLparam5(x, y, z, w, u) \
+    CAMLparam0(); \
+    CAMLxparam5(x, y, z, w, u)
+
+/** Opens a C stub root scope registering an existing `value` array `x[0..size)` (`size` elements). */
+#define CAMLparamN(x, size) \
+    CAMLparam0(); \
+    CAMLxparamN(x, size)
+
+/** Declares and zero-initializes (`Val_unit`) 1 GC-rooted local `value` variable (`x`). */
 #define CAMLlocal1(x) \
     value x = Val_unit; \
     struct caml__roots_block caml__lframe_##x; \
@@ -254,7 +255,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__lframe_##x, 0, &(x)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__lframe_##x)
 
-/** Declares and roots 2 local `value` variables. */
+/** Declares and roots 2 local `value` variables (`x`, `y`). */
 #define CAMLlocal2(x, y) \
     value x = Val_unit, y = Val_unit; \
     struct caml__roots_block caml__lframe_##x; \
@@ -265,7 +266,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__lframe_##x, 1, &(y)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__lframe_##x)
 
-/** Declares and roots 3 local `value` variables. */
+/** Declares and roots 3 local `value` variables (`x`, `y`, `z`). */
 #define CAMLlocal3(x, y, z) \
     value x = Val_unit, y = Val_unit, z = Val_unit; \
     struct caml__roots_block caml__lframe_##x; \
@@ -277,7 +278,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__lframe_##x, 2, &(z)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__lframe_##x)
 
-/** Declares and roots 4 local `value` variables. */
+/** Declares and roots 4 local `value` variables (`x`, `y`, `z`, `w`). */
 #define CAMLlocal4(x, y, z, w) \
     value x = Val_unit, y = Val_unit, z = Val_unit, w = Val_unit; \
     struct caml__roots_block caml__lframe_##x; \
@@ -290,7 +291,7 @@ CAMLextern void caml_remove_global_root(value *root_addr);
     CAML__SET_ROOT_TABLE(caml__lframe_##x, 3, &(w)); \
     CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__lframe_##x)
 
-/** Declares and roots 5 local `value` variables. */
+/** Declares and roots 5 local `value` variables (`x`, `y`, `z`, `w`, `u`). */
 #define CAMLlocal5(x, y, z, w, u) \
     value x = Val_unit, y = Val_unit, z = Val_unit, w = Val_unit, u = Val_unit; \
     struct caml__roots_block caml__lframe_##x; \
@@ -325,18 +326,21 @@ CAMLextern void caml_remove_global_root(value *root_addr);
         CAML__STORE_ROOTS_HEAD(caml__roots_head, &caml__lnframe_##x); \
     } while (0)
 
+/** Restores `Caml_state->local_roots` to `caml__frame` without returning from the enclosing C function (`CAMLdrop`). */
+#define CAMLdrop CAML__STORE_ROOTS_HEAD(caml__roots_head, caml__frame)
+
 /** Restores the caller's `local_roots` pointer and returns from a `void` C stub. */
 #define CAMLreturn0 \
     do { \
-        CAML__STORE_ROOTS_HEAD(caml__roots_head, caml__frame.next); \
+        CAMLdrop; \
         return; \
     } while (0)
 
-/** Restores the caller's `local_roots` pointer and returns a typed `result`. */
+/** Restores the caller's `local_roots` pointer and returns `result` of C type `type`. */
 #define CAMLreturnT(type, result) \
     do { \
         type caml__temp_result = (result); \
-        CAML__STORE_ROOTS_HEAD(caml__roots_head, caml__frame.next); \
+        CAMLdrop; \
         return caml__temp_result; \
     } while (0)
 
@@ -359,6 +363,14 @@ CAMLextern caml_stat_block caml_stat_alloc(mlsize_t sz);
  * @return Allocated off-heap pointer or `NULL`.
  */
 CAMLextern caml_stat_block caml_stat_alloc_noexc(mlsize_t sz);
+
+/**
+ * @brief Allocates zero-initialized `num * size` off-heap bytes without raising, returning `NULL` on overflow/OOM.
+ * @param num Element count.
+ * @param size Element byte size.
+ * @return Zeroed off-heap pointer or `NULL`.
+ */
+CAMLextern caml_stat_block caml_stat_calloc_noexc(mlsize_t num, mlsize_t size);
 
 /**
  * @brief Releases an off-heap C block allocated by `caml_stat_alloc*` / `caml_stat_strdup`.
@@ -389,10 +401,54 @@ CAMLextern caml_stat_block caml_stat_resize_noexc(caml_stat_block b, mlsize_t sz
  */
 CAMLextern char *caml_stat_strdup(const char *s);
 
+/**
+ * @brief Duplicates NUL-terminated C string `s` on the `caml_stat_*` allocator without raising (`NULL` on OOM).
+ * @param s Source NUL-terminated C string (`NULL` returns `NULL`).
+ * @return Newly allocated NUL-terminated C string copy or `NULL`.
+ */
+CAMLextern char *caml_stat_strdup_noexc(const char *s);
+
+/**
+ * @brief Concatenates `nargs` NUL-terminated strings in `strs` into a single `caml_stat_alloc` buffer.
+ * @param nargs Number of strings (`>= 0`).
+ * @param strs Array of `nargs` `const char *` pointers (`NULL` entries treated as `""`).
+ * @return Newly allocated NUL-terminated concatenated string freeable with `caml_stat_free`.
+ */
+CAMLextern char *caml_stat_strconcat_array(int nargs, const char *const *strs);
+
+/**
+ * @brief Variadic `<caml/memory.h>` string concatenator joining `nargs` `const char *` arguments onto `caml_stat_alloc`.
+ * @param nargs Number of variadic `const char *` arguments (`>= 0`).
+ * @return Newly allocated NUL-terminated C string freeable with `caml_stat_free`.
+ */
+static inline char *caml_stat_strconcat(int nargs, ...) {
+    const char *stack_ptrs[16];
+    const char **ptrs;
+    va_list ap;
+    int i;
+    char *out;
+    if (nargs <= 0) {
+        return caml_stat_strconcat_array(0, NULL);
+    }
+    if (nargs <= 16) {
+        ptrs = stack_ptrs;
+    } else {
+        ptrs = (const char **)caml_stat_alloc((mlsize_t)nargs * (mlsize_t)sizeof(const char *));
+    }
+    va_start(ap, nargs);
+    for (i = 0; i < nargs; ++i) {
+        ptrs[i] = va_arg(ap, const char *);
+    }
+    va_end(ap);
+    out = caml_stat_strconcat_array(nargs, ptrs);
+    if (ptrs != stack_ptrs) {
+        caml_stat_free((caml_stat_block)ptrs);
+    }
+    return out;
+}
+
 #ifdef __cplusplus
 }
 #endif
-
-#include <caml/domain_state.h>
 
 #endif /* OLANG_CAML_MEMORY_H */

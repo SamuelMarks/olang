@@ -3,7 +3,7 @@
     liveness cells ([K1], [K2], [Kn]) and weak-key hash tables with chained GC fixed-point marking. *)
 
 (** Re-exported {!Hashtbl.statistics} bucket distribution record. *)
-type statistics = [ `Hashtbl_statistics of int ] = {
+type statistics = Hashtbl.statistics = {
   num_bindings : int;
   num_buckets : int;
   max_bucket_length : int;
@@ -16,7 +16,7 @@ module type S = sig
   type key
 
   (** Mutable weak-key hash table mapping [key] to values of type ['a]. *)
-  type !'a t = [ `Ephem_table_t of 'a option ]
+  type !'a t
 
   (** [create n] allocates a new weak-key hash table with initial capacity hint [n].
       @param n Initial bucket count hint.
@@ -151,7 +151,7 @@ module type SeededS = sig
   type key
 
   (** Mutable seeded weak-key hash table mapping [key] to values of type ['a]. *)
-  type !'a t = [ `Ephem_table_t of 'a option ]
+  type !'a t
 
   (** [create ?random n] allocates a weak-key hash table optionally randomized with a PRNG seed.
       @param random Whether to randomize the hash seed.
@@ -232,7 +232,7 @@ end
 (** Single-key (`1`-key) ephemerons retaining data iff the sole key remains reachable. *)
 module K1 : sig
   (** Mutable ephemeron pairing one weak key of type ['k] with a data slot of type ['d]. *)
-  type ('k, 'd) t = [ `Ephem_k1 of ('k * 'd) option ]
+  type ('k, 'd) t
 
   (** [create ()] allocates an empty 1-key ephemeron with unset key and unset data.
       @return Empty 1-key ephemeron. *)
@@ -311,7 +311,7 @@ module K1 : sig
   (** Mutable bag of 1-key ephemerons supporting association-bucket operations. *)
   module Bucket : sig
     (** Mutable bucket of [('k, 'd)] ephemerons. *)
-    type ('k, 'd) t = [ `Ephem_k1 of ('k * 'd) option ] list ref
+    type ('k, 'd) t
 
     (** [make ()] creates an empty 1-key ephemeron bucket. *)
     val make : unit -> ('k, 'd) t
@@ -342,7 +342,7 @@ end
 (** Two-key (`2`-key) conjunctive ephemerons retaining data iff BOTH keys remain reachable. *)
 module K2 : sig
   (** Mutable ephemeron pairing two weak keys ['k1], ['k2] with a data slot ['d]. *)
-  type ('k1, 'k2, 'd) t = [ `Ephem_k2 of ('k1 * 'k2 * 'd) option ]
+  type ('k1, 'k2, 'd) t
 
   (** [create ()] allocates an empty 2-key ephemeron. *)
   val create : unit -> ('k1, 'k2, 'd) t
@@ -413,7 +413,7 @@ module K2 : sig
   (** Mutable bag of 2-key ephemerons. *)
   module Bucket : sig
     (** Mutable bucket of [('k1, 'k2, 'd)] ephemerons. *)
-    type ('k1, 'k2, 'd) t = [ `Ephem_k2 of ('k1 * 'k2 * 'd) option ] list ref
+    type ('k1, 'k2, 'd) t
 
     (** [make ()] creates an empty 2-key ephemeron bucket. *)
     val make : unit -> ('k1, 'k2, 'd) t
@@ -446,7 +446,7 @@ end
 (** Arity-[n] conjunctive ephemerons retaining data iff ALL [n] keys remain reachable. *)
 module Kn : sig
   (** Mutable ephemeron pairing [n] weak keys of type ['k] with a data slot of type ['d]. *)
-  type ('k, 'd) t = [ `Ephem_kn of nativeint ]
+  type ('k, 'd) t
 
   (** [create n] allocates an empty [n]-key ephemeron.
       @param n Non-negative number of key slots.
@@ -498,7 +498,7 @@ module Kn : sig
   (** Mutable bag of [n]-key ephemerons. *)
   module Bucket : sig
     (** Mutable bucket of [('k, 'd)] [n]-key ephemerons. *)
-    type ('k, 'd) t = [ `Ephem_kn of nativeint ] list ref
+    type ('k, 'd) t
 
     (** [make ()] creates an empty [n]-key ephemeron bucket. *)
     val make : unit -> ('k, 'd) t

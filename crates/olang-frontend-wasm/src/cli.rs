@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Standalone WASI Preview 1 and host CLI driver (`olang-check` / `olang-check.wasm`).
 //!
-//! Supports `--version`, `-E`, `-dump-tokens`, `-fdebug-unparse`, `-fsyntax-only`,
-//! `-fdebug-dump-symbols`, `-emit-cmi`, `-I <dir>`, `-o <path>`, `--no-stdlib`, and
-//! `--json-diagnostics` over any [`olang_ports::fs::FsPort`].
+//! Supports `--version`, `-E`, `-dump-tokens`, `-fdebug-unparse`, `-format`, `-fsyntax-only`,
+//! `-fdebug-dump-symbols`, `-emit-cmi`, `-complete-at`, `-hover-at`, `-I <dir>`, `-o <path>`,
+//! `--no-stdlib`, and `--json-diagnostics` over any [`olang_ports::fs::FsPort`].
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -35,7 +35,7 @@ pub enum CliDiagnosticFormat {
 pub enum OlangCheckCommand {
     /// Print version banner (`--version`).
     ShowVersion,
-    /// Execute one of the 6 pure-frontend compiler phases on a `.ml` or `.mli` file.
+    /// Execute one of the 9 pure-frontend compiler phases on a `.ml` or `.mli` file.
     RunPhase {
         /// Selected [`WasmFrontendPhase`].
         phase: WasmFrontendPhase,
@@ -45,7 +45,7 @@ pub enum OlangCheckCommand {
         include_dirs: Vec<PathBuf>,
         /// Optional `-o <path>` `.ocmi` binary destination for `-emit-cmi`.
         output_path: Option<PathBuf>,
-        /// Embedded 71-unit virtual stdlib resolution mode.
+        /// Embedded 80-unit virtual stdlib resolution mode.
         stdlib_mode: StdlibMode,
         /// Diagnostic rendering format for `stderr`.
         diag_format: CliDiagnosticFormat,
@@ -289,6 +289,8 @@ fn load_request_from_host_fs(
         virtual_files,
         precompiled_cmis,
         stdlib_mode,
+        cursor_line: None,
+        cursor_character: None,
     })
 }
 
@@ -371,8 +373,11 @@ pub fn execute_olang_check_command(
                 WasmFrontendPhase::Preprocess
                 | WasmFrontendPhase::DumpTokens
                 | WasmFrontendPhase::FormatUnparse
+                | WasmFrontendPhase::FormatSource
                 | WasmFrontendPhase::DumpSymbols
-                | WasmFrontendPhase::EmitCmi => resp.output,
+                | WasmFrontendPhase::EmitCmi
+                | WasmFrontendPhase::CompleteAt
+                | WasmFrontendPhase::HoverAt => resp.output,
             };
             CliExecutionOutcome {
                 stdout,

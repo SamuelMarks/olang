@@ -13,10 +13,11 @@ use olang_types::{
 
 use crate::{
     ast::{
-        AstArena, AttrPayload, AttrStyle, Attribute, BoolLit, Constant, ImplementationUnit,
-        InterfaceUnit, ModPath, ModTypeName, QualIdent, ValueName,
+        AstArena, AttrPayload, AttrStyle, Attribute, BoolLit, Constant, CustomIndexOp, Expr,
+        ImplementationUnit, IndexBracket, IndexOpAccess, IndexOpArity, InterfaceUnit, ModExpr,
+        ModPath, ModType, ModTypeName, QualIdent, SigItem, StructItem, ValueName,
     },
-    lexer::{Keyword, Token, TokenKind, tokenize},
+    lexer::{Comment, Keyword, Token, TokenKind, tokenize_with_comments},
     source_map::SourceMap,
 };
 
@@ -51,6 +52,8 @@ pub(crate) struct Parser {
     pub(crate) arena: AstArena,
     /// Fallback EOF span used when cursor reaches end-of-stream.
     pub(crate) eof_span: SourceSpan,
+    /// `true` while parsing `: <ModType>` immediately before `= <ModExpr>` in `module` / `module rec`.
+    pub(crate) in_mod_binding_sig: bool,
 }
 
 impl Parser {
@@ -71,6 +74,7 @@ impl Parser {
             source_map,
             arena: AstArena::new(),
             eof_span,
+            in_mod_binding_sig: false,
         }
     }
 
@@ -398,21 +402,84 @@ impl Parser {
         }
     }
 
-    /// Checks if the current token is `(` followed by an operator token and `)`, returning `Some(ValueName)` if so.
+    /// Checks if the current token is `(` followed by a standard or custom indexing operator and `)`, returning `Some(ValueName)` if so.
+    ///
+    /// Supports `( + )`, `( mod )`, `( .%() )`, `( .%()<- )`, `( .%[] )`, `( .%[]<- )`,
+    /// `( .%{} )`, `( .%{}<- )`, `( .%(;..) )`, `( .%[;..]<- )`, and `( .() )` / `( .[]<- )`.
     ///
     /// # Returns
-    /// `Some(ValueName)` when `( op )` was matched and consumed, or `None`.
+    /// `Some(ValueName)` when a parenthesized operator was matched and consumed, or `None`.
     pub(crate) fn try_eat_paren_operator(&mut self) -> Option<ValueName> {
-        if !matches!(self.peek(), TokenKind::LParen)
-            || !matches!(self.peek_at(2), TokenKind::RParen)
-        {
+        if !matches!(self.peek(), TokenKind::LParen) {
             return None;
         }
-        let op_val = token_as_operator_value_name(self.peek_at(1))?;
-        let _ = self.bump();
-        let _ = self.bump();
-        let _ = self.bump();
-        Some(op_val)
+        if matches!(self.peek_at(2), TokenKind::RParen)
+            && let Some(op_val) = token_as_operator_value_name(self.peek_at(1))
+        {
+            self.pos = self.pos.saturating_add(3);
+            return Some(op_val);
+        }
+        self.try_eat_custom_index_operator()
+    }
+
+    /// Checks for `( . [op] (() | [] | {} | (;..) | [;..] | {;..}) [<-] )` starting at `LParen`.
+    ///
+    /// # Returns
+    /// `Some(ValueName::IndexOperator)` when matched and consumed, or `None`.
+    fn try_eat_custom_index_operator(&mut self) -> Option<ValueName> {
+        if !matches!(self.peek_at(1), TokenKind::Dot) {
+            return None;
+        }
+        let (op, mut cur) = if let TokenKind::InfixOp(o) | TokenKind::PrefixOp(o) = self.peek_at(2)
+        {
+            (Some(o.clone()), 3_usize)
+        } else {
+            (None, 2_usize)
+        };
+        let bracket = if matches!(self.peek_at(cur), TokenKind::LParen) {
+            IndexBracket::Paren
+        } else if matches!(self.peek_at(cur), TokenKind::LBracket) {
+            IndexBracket::Bracket
+        } else if matches!(self.peek_at(cur), TokenKind::LBrace) {
+            IndexBracket::Brace
+        } else {
+            return None;
+        };
+        cur = cur.saturating_add(1);
+        let arity = if matches!(self.peek_at(cur), TokenKind::Semi)
+            && matches!(self.peek_at(cur.saturating_add(1)), TokenKind::DotDot)
+        {
+            cur = cur.saturating_add(2);
+            IndexOpArity::MultiIndex
+        } else {
+            IndexOpArity::Single
+        };
+        let closes_bracket = matches!(
+            (bracket, self.peek_at(cur)),
+            (IndexBracket::Paren, TokenKind::RParen)
+                | (IndexBracket::Bracket, TokenKind::RBracket)
+                | (IndexBracket::Brace, TokenKind::RBrace)
+        );
+        if !closes_bracket {
+            return None;
+        }
+        cur = cur.saturating_add(1);
+        let access = if matches!(self.peek_at(cur), TokenKind::LeftArrow) {
+            cur = cur.saturating_add(1);
+            IndexOpAccess::Set
+        } else {
+            IndexOpAccess::Get
+        };
+        if !matches!(self.peek_at(cur), TokenKind::RParen) {
+            return None;
+        }
+        self.pos = self.pos.saturating_add(cur.saturating_add(1));
+        Some(ValueName::IndexOperator(CustomIndexOp {
+            op,
+            bracket,
+            arity,
+            access,
+        }))
     }
 
     /// Parses a [`ValueName`]: either `LowerIdent` or parenthesized operator `( + )`.
@@ -465,7 +532,34 @@ impl Parser {
         }
     }
 
+    /// Reports whether the token immediately after `:` in `[%ext: ...]` starts a signature (`PSig`) rather than a type (`PTyp`).
+    ///
+    /// # Returns
+    /// `true` if `self.peek()` can only begin a signature item list (or empty `:` before `]`).
+    fn is_attr_signature_payload_start(&self) -> bool {
+        matches!(
+            self.peek(),
+            TokenKind::RBracket
+                | TokenKind::SemiSemi
+                | TokenKind::LBracketAtAtAt
+                | TokenKind::LBracketPercentPercent
+                | TokenKind::Keyword(
+                    Keyword::Val
+                        | Keyword::External
+                        | Keyword::Type
+                        | Keyword::Exception
+                        | Keyword::Module
+                        | Keyword::Open
+                        | Keyword::Include
+                        | Keyword::Class,
+                )
+        )
+    }
+
     /// Parses an attribute or extension [`AttrPayload`] up to the closing `]`.
+    ///
+    /// Supports `Empty`, `Signature` (`: val ...`), `Type` (`: ty`), `Pattern` (`? pat [when g]`),
+    /// single-expression `Expr`, and multi-item/declaration `Structure` (`PStr`).
     ///
     /// # Returns
     /// Parsed [`AttrPayload`].
@@ -476,11 +570,35 @@ impl Parser {
         let payload = if matches!(self.peek(), TokenKind::RBracket) {
             AttrPayload::Empty
         } else if self.eat_if(|k| matches!(k, TokenKind::Colon)) {
-            let ty = self.parse_type_expr()?;
-            AttrPayload::Type(ty)
+            if self.is_attr_signature_payload_start() {
+                let sig_items = self.parse_sig_items_until_rbracket()?;
+                AttrPayload::Signature(sig_items)
+            } else {
+                let ty = self.parse_type_expr()?;
+                AttrPayload::Type(ty)
+            }
+        } else if self.eat_if(|k| matches!(k, TokenKind::Question)) {
+            let pat = self.parse_match_arm_pattern()?;
+            let guard = if self.eat_kw(Keyword::When) {
+                Some(self.parse_expr()?)
+            } else {
+                None
+            };
+            AttrPayload::Pattern { pat, guard }
         } else {
-            let expr = self.parse_expr()?;
-            AttrPayload::Expr(expr)
+            let items = self.parse_struct_items_until_rbracket()?;
+            if let [single_id] = items.as_slice() {
+                let node = self.arena.get(*single_id)?;
+                if node.attrs.is_empty()
+                    && let StructItem::Eval(expr_id) = node.kind
+                {
+                    AttrPayload::Expr(expr_id)
+                } else {
+                    AttrPayload::Structure(items)
+                }
+            } else {
+                AttrPayload::Structure(items)
+            }
         };
         let _ = self.expect_if(|k| matches!(k, TokenKind::RBracket), "']'")?;
         Ok(payload)
@@ -699,7 +817,374 @@ pub(crate) fn parse_implementation_tokens(
     ))
 }
 
+/// Extracts the trimmed prose body of an ocamldoc `(** ... *)` comment, excluding plain `(* ... *)`, empty `(**)`, and `(*** ... *)`.
+///
+/// # Arguments
+/// * `comment_text` - Raw comment slice including delimiters.
+///
+/// # Returns
+/// `Some(trimmed_doc_body)` for valid ocamldoc comments, or `None` for non-doc comments.
+fn extract_docstring_body(comment_text: &str) -> Option<&str> {
+    let inner = comment_text.strip_prefix("(**")?.strip_suffix("*)")?;
+    let trimmed = inner.trim();
+    (!inner.starts_with('*') && !trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Builds a `[@@ocaml.doc "..."]` or `[@@@ocaml.text "..."]` [`Attribute`] stored in `arena`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`AstArena`].
+/// * `style` - [`AttrStyle::DeclAtAt`] (`ocaml.doc`) or [`AttrStyle::FloatingAtAtAt`] (`ocaml.text`).
+/// * `attr_raw_name` - `"ocaml.doc"` or `"ocaml.text"`.
+/// * `body` - Extracted docstring body text.
+/// * `span` - Original comment [`SourceSpan`].
+///
+/// # Returns
+/// Constructed [`Attribute`].
+///
+/// # Errors
+/// Returns [`OlangError`] only if `attr_raw_name` fails [`AttrName::new`].
+fn make_docstring_attr(
+    arena: &mut AstArena,
+    style: AttrStyle,
+    attr_raw_name: &str,
+    body: &str,
+    span: SourceSpan,
+) -> OlangResult<Attribute> {
+    let name = AttrName::new(attr_raw_name)?;
+    let str_expr = arena.alloc(
+        Expr::Constant(Constant::String(body.as_bytes().to_vec())),
+        span,
+    );
+    Ok(Attribute {
+        style,
+        name,
+        payload: AttrPayload::Expr(str_expr),
+        span,
+    })
+}
+
+/// Attaches unconsumed `(** ... *)` docstrings within `range` onto `items` (recursing into nested `struct ... end` blocks first).
+///
+/// Adjacent docstrings (same-line trailing or immediately preceding with 0 blank lines) attach as
+/// `[@@ocaml.doc "..."]`; standalone docstrings separated by blank lines become `[@@@ocaml.text "..."]`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`AstArena`].
+/// * `items` - Structure item list for the current scope.
+/// * `range` - Enclosing byte-offset range `(lo, hi)`.
+/// * `docs` - Mutable `(span, body, consumed)` docstring table.
+/// * `source_map` - [`SourceMap`] resolving physical line numbers.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn attach_docstrings_in_struct_items(
+    arena: &mut AstArena,
+    items: &mut Vec<olang_types::compiler::StructItemId>,
+    range: (usize, usize),
+    docs: &mut [(SourceSpan, &str, bool)],
+    source_map: &SourceMap,
+) -> OlangResult<()> {
+    for slot in items.iter_mut() {
+        let node = arena.get(*slot)?.clone();
+        if let StructItem::Module(mut mb) = node.kind {
+            let me_node = arena.get(mb.expr)?.clone();
+            if let ModExpr::Struct(mut sub_items) = me_node.kind {
+                let sub_range = (me_node.span.start().get(), me_node.span.end().get());
+                attach_docstrings_in_struct_items(
+                    arena,
+                    &mut sub_items,
+                    sub_range,
+                    docs,
+                    source_map,
+                )?;
+                mb.expr =
+                    arena.alloc_with_attrs(ModExpr::Struct(sub_items), me_node.span, me_node.attrs);
+                *slot = arena.alloc_with_attrs(StructItem::Module(mb), node.span, node.attrs);
+            }
+        }
+    }
+
+    for (doc_span, body, consumed) in docs.iter_mut() {
+        if *consumed || doc_span.start().get() < range.0 || doc_span.end().get() > range.1 {
+            continue;
+        }
+        *consumed = true;
+        let doc_start_line = source_map.physical_line(doc_span.start());
+        let doc_end_line = source_map.physical_line(doc_span.end());
+
+        let mut attached = false;
+        for slot in items.iter_mut() {
+            let node = arena.get(*slot)?.clone();
+            if node.span.end().get() <= doc_span.start().get()
+                && source_map.physical_line(node.span.end()) == doc_start_line
+            {
+                let attr =
+                    make_docstring_attr(arena, AttrStyle::DeclAtAt, "ocaml.doc", body, *doc_span)?;
+                let mut attrs = node.attrs;
+                attrs.push(attr);
+                *slot = arena.alloc_with_attrs(node.kind, node.span, attrs);
+                attached = true;
+                break;
+            }
+        }
+        if attached {
+            continue;
+        }
+
+        let mut insert_pos = items.len();
+        for (pos, slot) in items.iter_mut().enumerate() {
+            let node = arena.get(*slot)?.clone();
+            if node.span.start().get() >= doc_span.end().get() {
+                let item_start_line = source_map.physical_line(node.span.start());
+                if item_start_line <= doc_end_line.saturating_add(1) {
+                    let attr = make_docstring_attr(
+                        arena,
+                        AttrStyle::DeclAtAt,
+                        "ocaml.doc",
+                        body,
+                        *doc_span,
+                    )?;
+                    let mut attrs = node.attrs;
+                    attrs.push(attr);
+                    *slot = arena.alloc_with_attrs(node.kind, node.span, attrs);
+                    attached = true;
+                } else {
+                    insert_pos = pos;
+                }
+                break;
+            }
+        }
+        if !attached {
+            let attr = make_docstring_attr(
+                arena,
+                AttrStyle::FloatingAtAtAt,
+                "ocaml.text",
+                body,
+                *doc_span,
+            )?;
+            let float_id = arena.alloc(StructItem::FloatingAttr(attr), *doc_span);
+            items.insert(insert_pos, float_id);
+        }
+    }
+    Ok(())
+}
+
+/// Attaches unconsumed `(** ... *)` docstrings within `range` onto signature `items` (recursing into nested `sig ... end` blocks first).
+///
+/// Recursively attaches docstrings inside nested `module` and `module type` `sig ... end` items.
+///
+/// # Arguments
+/// * `arena` - Mutable [`AstArena`].
+/// * `items` - Signature item list for the current scope.
+/// * `docs` - Mutable `(span, body, consumed)` docstring table.
+/// * `source_map` - [`SourceMap`] resolving physical line numbers.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn recurse_docstrings_in_nested_sig_items(
+    arena: &mut AstArena,
+    items: &mut [olang_types::compiler::SigItemId],
+    docs: &mut [(SourceSpan, &str, bool)],
+    source_map: &SourceMap,
+) -> OlangResult<()> {
+    for slot in items.iter_mut() {
+        let node = arena.get(*slot)?.clone();
+        if let SigItem::Module {
+            name,
+            params,
+            sig_ty,
+        } = node.kind
+        {
+            let mt_node = arena.get(sig_ty)?.clone();
+            if let ModType::Sig(mut sub_items) = mt_node.kind {
+                let sub_range = (mt_node.span.start().get(), mt_node.span.end().get());
+                attach_docstrings_in_sig_items(arena, &mut sub_items, sub_range, docs, source_map)?;
+                let new_mt =
+                    arena.alloc_with_attrs(ModType::Sig(sub_items), mt_node.span, mt_node.attrs);
+                *slot = arena.alloc_with_attrs(
+                    SigItem::Module {
+                        name,
+                        params,
+                        sig_ty: new_mt,
+                    },
+                    node.span,
+                    node.attrs,
+                );
+            }
+        } else if let SigItem::ModuleType {
+            name,
+            sig_ty: Some(st),
+        } = node.kind
+        {
+            let mt_node = arena.get(st)?.clone();
+            if let ModType::Sig(mut sub_items) = mt_node.kind {
+                let sub_range = (mt_node.span.start().get(), mt_node.span.end().get());
+                attach_docstrings_in_sig_items(arena, &mut sub_items, sub_range, docs, source_map)?;
+                let new_mt =
+                    arena.alloc_with_attrs(ModType::Sig(sub_items), mt_node.span, mt_node.attrs);
+                *slot = arena.alloc_with_attrs(
+                    SigItem::ModuleType {
+                        name,
+                        sig_ty: Some(new_mt),
+                    },
+                    node.span,
+                    node.attrs,
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Attaches `(** ... *)` docstrings within byte range `range` to `SigItem`s inside `items`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`AstArena`].
+/// * `items` - Signature item list for the current scope.
+/// * `range` - Enclosing byte-offset range `(lo, hi)`.
+/// * `docs` - Mutable `(span, body, consumed)` docstring table.
+/// * `source_map` - [`SourceMap`] resolving physical line numbers.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn attach_docstrings_in_sig_items(
+    arena: &mut AstArena,
+    items: &mut Vec<olang_types::compiler::SigItemId>,
+    range: (usize, usize),
+    docs: &mut [(SourceSpan, &str, bool)],
+    source_map: &SourceMap,
+) -> OlangResult<()> {
+    recurse_docstrings_in_nested_sig_items(arena, items, docs, source_map)?;
+
+    for (doc_span, body, consumed) in docs.iter_mut() {
+        if *consumed || doc_span.start().get() < range.0 || doc_span.end().get() > range.1 {
+            continue;
+        }
+        *consumed = true;
+        let doc_start_line = source_map.physical_line(doc_span.start());
+        let doc_end_line = source_map.physical_line(doc_span.end());
+
+        let mut attached = false;
+        for slot in items.iter_mut() {
+            let node = arena.get(*slot)?.clone();
+            if node.span.end().get() <= doc_span.start().get()
+                && source_map.physical_line(node.span.end()) == doc_start_line
+            {
+                let attr =
+                    make_docstring_attr(arena, AttrStyle::DeclAtAt, "ocaml.doc", body, *doc_span)?;
+                let mut attrs = node.attrs;
+                attrs.push(attr);
+                *slot = arena.alloc_with_attrs(node.kind, node.span, attrs);
+                attached = true;
+                break;
+            }
+        }
+        if attached {
+            continue;
+        }
+
+        let mut insert_pos = items.len();
+        for (pos, slot) in items.iter_mut().enumerate() {
+            let node = arena.get(*slot)?.clone();
+            if node.span.start().get() >= doc_span.end().get() {
+                let item_start_line = source_map.physical_line(node.span.start());
+                if item_start_line <= doc_end_line.saturating_add(1) {
+                    let attr = make_docstring_attr(
+                        arena,
+                        AttrStyle::DeclAtAt,
+                        "ocaml.doc",
+                        body,
+                        *doc_span,
+                    )?;
+                    let mut attrs = node.attrs;
+                    attrs.push(attr);
+                    *slot = arena.alloc_with_attrs(node.kind, node.span, attrs);
+                    attached = true;
+                } else {
+                    insert_pos = pos;
+                }
+                break;
+            }
+        }
+        if !attached {
+            let attr = make_docstring_attr(
+                arena,
+                AttrStyle::FloatingAtAtAt,
+                "ocaml.text",
+                body,
+                *doc_span,
+            )?;
+            let float_id = arena.alloc(SigItem::FloatingAttr(attr), *doc_span);
+            items.insert(insert_pos, float_id);
+        }
+    }
+    Ok(())
+}
+
+/// Converts captured `(** ... *)` [`Comment`]s into `[@@ocaml.doc]` / `[@@@ocaml.text]` attributes on `unit`.
+///
+/// # Arguments
+/// * `unit` - Mutable parsed [`ImplementationUnit`].
+/// * `comments` - Captured lexical [`Comment`] slice.
+/// * `source_map` - [`SourceMap`] resolving physical lines.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn attach_impl_docstrings(
+    unit: &mut ImplementationUnit,
+    comments: &[Comment],
+    source_map: &SourceMap,
+) -> OlangResult<()> {
+    let mut docs: Vec<(SourceSpan, &str, bool)> = comments
+        .iter()
+        .filter_map(|c| extract_docstring_body(&c.text).map(|b| (c.span, b, false)))
+        .collect();
+    if docs.is_empty() {
+        return Ok(());
+    }
+    attach_docstrings_in_struct_items(
+        &mut unit.arena,
+        &mut unit.items,
+        (0, usize::MAX),
+        &mut docs,
+        source_map,
+    )
+}
+
+/// Converts captured `(** ... *)` [`Comment`]s into `[@@ocaml.doc]` / `[@@@ocaml.text]` attributes on `unit`.
+///
+/// # Arguments
+/// * `unit` - Mutable parsed [`InterfaceUnit`].
+/// * `comments` - Captured lexical [`Comment`] slice.
+/// * `source_map` - [`SourceMap`] resolving physical lines.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn attach_intf_docstrings(
+    unit: &mut InterfaceUnit,
+    comments: &[Comment],
+    source_map: &SourceMap,
+) -> OlangResult<()> {
+    let mut docs: Vec<(SourceSpan, &str, bool)> = comments
+        .iter()
+        .filter_map(|c| extract_docstring_body(&c.text).map(|b| (c.span, b, false)))
+        .collect();
+    if docs.is_empty() {
+        return Ok(());
+    }
+    attach_docstrings_in_sig_items(
+        &mut unit.arena,
+        &mut unit.items,
+        (0, usize::MAX),
+        &mut docs,
+        source_map,
+    )
+}
+
 /// Parses an OCaml 5.5.2 `.ml` implementation source buffer into an [`ImplementationUnit`] and [`SourceMap`].
+///
+/// Attaches `(** ... *)` ocamldoc comments as `[@@ocaml.doc "..."]` and `[@@@ocaml.text "..."]` AST attributes.
 ///
 /// # Arguments
 /// * `file` - Source `.ml` file path for diagnostics and `#line` resolution.
@@ -714,8 +1199,10 @@ pub fn parse_implementation_with_source_map(
     file: &Path,
     raw_source: &str,
 ) -> OlangResult<(ImplementationUnit, SourceMap)> {
-    tokenize(file, raw_source)
-        .and_then(|(tokens, source_map)| parse_implementation_tokens(tokens, source_map))
+    let (tokens, comments, source_map) = tokenize_with_comments(file, raw_source)?;
+    let (mut unit, resolved_sm) = parse_implementation_tokens(tokens, source_map)?;
+    attach_impl_docstrings(&mut unit, &comments, &resolved_sm)?;
+    Ok((unit, resolved_sm))
 }
 
 /// Parses an OCaml 5.5.2 `.ml` implementation source buffer into an [`ImplementationUnit`].
@@ -761,6 +1248,8 @@ pub(crate) fn parse_interface_tokens(
 
 /// Parses an OCaml 5.5.2 `.mli` interface source buffer into an [`InterfaceUnit`] and [`SourceMap`].
 ///
+/// Attaches `(** ... *)` ocamldoc comments as `[@@ocaml.doc "..."]` and `[@@@ocaml.text "..."]` AST attributes.
+///
 /// # Arguments
 /// * `file` - Source `.mli` file path for diagnostics and `#line` resolution.
 /// * `raw_source` - UTF-8 OCaml module signature text.
@@ -774,8 +1263,10 @@ pub fn parse_interface_with_source_map(
     file: &Path,
     raw_source: &str,
 ) -> OlangResult<(InterfaceUnit, SourceMap)> {
-    tokenize(file, raw_source)
-        .and_then(|(tokens, source_map)| parse_interface_tokens(tokens, source_map))
+    let (tokens, comments, source_map) = tokenize_with_comments(file, raw_source)?;
+    let (mut unit, resolved_sm) = parse_interface_tokens(tokens, source_map)?;
+    attach_intf_docstrings(&mut unit, &comments, &resolved_sm)?;
+    Ok((unit, resolved_sm))
 }
 
 /// Parses an OCaml 5.5.2 `.mli` interface source buffer into an [`InterfaceUnit`].

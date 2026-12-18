@@ -8,11 +8,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+#[cfg(any(not(target_family = "wasm"), olang_wasm_threads))]
 use std::thread::JoinHandle;
 
 use olang_error::{OlangError, OlangResult};
 
 /// Default virtual memory page alignment in bytes (`4096`).
+#[cfg(not(target_family = "wasm"))]
 const DEFAULT_PAGE_ALIGN: usize = 4096;
 
 /// Validated aligned memory arena descriptor returned by an [`OsMemoryPort`].
@@ -1071,6 +1073,7 @@ struct HostSyncState {
     /// Monotonic handle ID generator.
     next_id: u64,
     /// Spawned OS threads awaiting `join_thread`.
+    #[cfg(any(not(target_family = "wasm"), olang_wasm_threads))]
     threads: BTreeMap<SyncThreadId, JoinHandle<u64>>,
     /// Active mutex slots.
     mutexes: BTreeMap<SyncMutexId, Arc<HostMutexSlot>>,
@@ -1181,40 +1184,62 @@ impl HostSyncPort {
 
 impl OsSyncPort for HostSyncPort {
     fn spawn_thread(&self, task: ThreadTask) -> OlangResult<SyncThreadId> {
-        if active_domain_threading_support() == DomainThreadingSupport::SingleThreadedWasm {
-            return Err(OlangError::RuntimeFault {
+        #[cfg(all(target_family = "wasm", not(olang_wasm_threads)))]
+        {
+            let _ = task;
+            Err(OlangError::RuntimeFault {
                 subsystem: "os-sync",
                 reason: String::from(SINGLE_THREADED_WASM_SPAWN_ERR),
-            });
+            })
         }
-        let entry = task.entry;
-        let arg = task.arg;
-        let handle = std::thread::spawn(move || entry(arg));
-        let mut guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let id = SyncThreadId(Self::alloc_id(&mut guard));
-        guard.threads.insert(id, handle);
-        drop(guard);
-        Ok(id)
+        #[cfg(any(not(target_family = "wasm"), olang_wasm_threads))]
+        {
+            if active_domain_threading_support() == DomainThreadingSupport::SingleThreadedWasm {
+                return Err(OlangError::RuntimeFault {
+                    subsystem: "os-sync",
+                    reason: String::from(SINGLE_THREADED_WASM_SPAWN_ERR),
+                });
+            }
+            let entry = task.entry;
+            let arg = task.arg;
+            let handle = std::thread::spawn(move || entry(arg));
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let id = SyncThreadId(Self::alloc_id(&mut guard));
+            guard.threads.insert(id, handle);
+            drop(guard);
+            Ok(id)
+        }
     }
 
     fn join_thread(&self, thread: SyncThreadId) -> OlangResult<u64> {
-        let handle = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .threads
-            .remove(&thread)
-            .ok_or_else(|| OlangError::RuntimeFault {
+        #[cfg(all(target_family = "wasm", not(olang_wasm_threads)))]
+        {
+            let _ = &self.state;
+            Err(OlangError::RuntimeFault {
                 subsystem: "os-sync",
                 reason: format!("unknown or already-joined thread id {}", thread.0),
-            })?;
-        handle.join().map_err(|_| OlangError::RuntimeFault {
-            subsystem: "os-sync",
-            reason: format!("OS thread {} terminated unexpectedly", thread.0),
-        })
+            })
+        }
+        #[cfg(any(not(target_family = "wasm"), olang_wasm_threads))]
+        {
+            let handle = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .threads
+                .remove(&thread)
+                .ok_or_else(|| OlangError::RuntimeFault {
+                    subsystem: "os-sync",
+                    reason: format!("unknown or already-joined thread id {}", thread.0),
+                })?;
+            handle.join().map_err(|_| OlangError::RuntimeFault {
+                subsystem: "os-sync",
+                reason: format!("OS thread {} terminated unexpectedly", thread.0),
+            })
+        }
     }
 
     fn mutex_create(&self) -> OlangResult<SyncMutexId> {
@@ -2063,11 +2088,12 @@ impl FiberArchPort for SimulatedFiberArchPort {
                 reason: String::from("fiber stack_base must be non-null and 16-byte aligned"),
             });
         }
-        if stack_byte_len < DEFAULT_PAGE_ALIGN || (stack_byte_len & 15) != 0 {
+        if stack_byte_len < crate::arch::MIN_FIBER_STACK_BYTES || (stack_byte_len & 15) != 0 {
             return Err(OlangError::RuntimeFault {
                 subsystem: "fiber-arch",
                 reason: format!(
-                    "fiber stack_byte_len {stack_byte_len} must be >= {DEFAULT_PAGE_ALIGN} and 16-byte aligned"
+                    "fiber stack_byte_len {stack_byte_len} must be >= {} and 16-byte aligned",
+                    crate::arch::MIN_FIBER_STACK_BYTES
                 ),
             });
         }
@@ -2622,11 +2648,11 @@ impl DomainThreadingSupport {
     /// `SingleThreadedWasm` on Wasm without `+atomics`, or `MulticoreThreads` otherwise.
     #[must_use]
     pub const fn target_default() -> Self {
-        #[cfg(all(target_family = "wasm", not(target_feature = "atomics")))]
+        #[cfg(all(target_family = "wasm", not(olang_wasm_threads)))]
         {
             Self::SingleThreadedWasm
         }
-        #[cfg(not(all(target_family = "wasm", not(target_feature = "atomics"))))]
+        #[cfg(not(all(target_family = "wasm", not(olang_wasm_threads))))]
         {
             Self::MulticoreThreads
         }
@@ -2642,11 +2668,21 @@ pub extern "C" fn olang_rt_enable_wasm_multicore_threads() {
     WASM_MULTICORE_THREADS_ENABLED.store(true, Ordering::Release);
 }
 
+/// Host-test override policy for global `WebAssembly` multicore thread enablement.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmMulticoreThreadsPolicy {
+    /// Restore target default single-threaded capability until `--wasm-threads` startup enables it.
+    ResetToTargetDefault,
+    /// Force global `WebAssembly` multicore shared-memory thread support active.
+    ForceEnabled,
+}
+
 /// Sets or clears `WASM_MULTICORE_THREADS_ENABLED` for deterministic host unit testing.
 ///
 /// # Arguments
-/// * `enabled` - `true` to enable multicore threads globally, or `false` to restore target defaults.
-pub fn set_wasm_multicore_threads_enabled(enabled: bool) {
+/// * `policy` - [`WasmMulticoreThreadsPolicy`] selecting forced multicore enablement or target defaults.
+pub fn set_wasm_multicore_threads_enabled(policy: WasmMulticoreThreadsPolicy) {
+    let enabled = matches!(policy, WasmMulticoreThreadsPolicy::ForceEnabled);
     WASM_MULTICORE_THREADS_ENABLED.store(enabled, Ordering::Release);
 }
 
@@ -2997,5 +3033,444 @@ impl SimulatedWasmHostIo {
             clock_ns_fn: Self::sim_clock_ns,
             random_u64_fn: Self::sim_random_u64,
         }
+    }
+}
+
+/// Raw DWARF `.debug_line` (and optional v5 `.debug_line_str`) byte payload paired with its ASLR `vm_slide`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DwarfLineSectionPayload {
+    /// Raw `.debug_line` / `__debug_line` section bytes.
+    pub debug_line: Vec<u8>,
+    /// Optional DWARF v5 `.debug_line_str` / `__debug_line_str` string-table bytes.
+    pub debug_line_str: Vec<u8>,
+    /// Signed ASLR virtual-memory slide added to unslid section PCs (`0` when unslid).
+    pub vm_slide: i64,
+}
+
+/// Hexagonal port reading DWARF `.debug_line` tables for `Printexc` backtrace symbolization fallback.
+pub trait DwarfReadPort: Send + Sync {
+    /// Reads available DWARF `.debug_line` section payloads for the active executable and loaded plugins.
+    ///
+    /// # Returns
+    /// Vector of [`DwarfLineSectionPayload`] records.
+    fn read_debug_line_sections(&self) -> Vec<DwarfLineSectionPayload>;
+}
+
+/// Extracts `.debug_line` and optional `.debug_line_str` sections from an ELF64, Mach-O 64, or PE32+ file buffer.
+///
+/// # Arguments
+/// * `image_bytes` - Raw executable, object, dSYM, or shared-library file bytes.
+/// * `vm_slide` - Signed ASLR virtual-memory slide associated with the loaded image.
+///
+/// # Returns
+/// `Some(DwarfLineSectionPayload)` when a non-empty `.debug_line` / `__debug_line` section is found, else `None`.
+#[must_use]
+pub fn extract_debug_line_sections_from_image_bytes(
+    image_bytes: &[u8],
+    vm_slide: i64,
+) -> Option<DwarfLineSectionPayload> {
+    if image_bytes.starts_with(b"\x7FELF\x02") {
+        return extract_elf64_debug_line_sections(image_bytes, vm_slide);
+    }
+    if image_bytes
+        .first_chunk::<4>()
+        .is_some_and(|m| u32::from_le_bytes(*m) == 0xFEED_FACF)
+    {
+        return extract_macho64_debug_line_sections(image_bytes, vm_slide);
+    }
+    if image_bytes.starts_with(b"MZ") {
+        return extract_pe_debug_line_sections(image_bytes, vm_slide);
+    }
+    None
+}
+
+/// Reads a little-endian `u16` from `buf` at `off` (defaulting to `0` when out of bounds).
+///
+/// # Arguments
+/// * `buf` - Source byte slice.
+/// * `off` - Byte offset.
+///
+/// # Returns
+/// Decoded little-endian `u16`.
+fn dwarf_le_u16(buf: &[u8], off: usize) -> u16 {
+    buf.get(off..off.saturating_add(2))
+        .and_then(<[u8]>::first_chunk::<2>)
+        .copied()
+        .map_or(0, u16::from_le_bytes)
+}
+
+/// Reads a little-endian `u32` from `buf` at `off` (defaulting to `0` when out of bounds).
+///
+/// # Arguments
+/// * `buf` - Source byte slice.
+/// * `off` - Byte offset.
+///
+/// # Returns
+/// Decoded little-endian `u32`.
+fn dwarf_le_u32(buf: &[u8], off: usize) -> u32 {
+    buf.get(off..off.saturating_add(4))
+        .and_then(<[u8]>::first_chunk::<4>)
+        .copied()
+        .map_or(0, u32::from_le_bytes)
+}
+
+/// Reads a little-endian `u64` from `buf` at `off` (defaulting to `0` when out of bounds).
+///
+/// # Arguments
+/// * `buf` - Source byte slice.
+/// * `off` - Byte offset.
+///
+/// # Returns
+/// Decoded little-endian `u64`.
+fn dwarf_le_u64(buf: &[u8], off: usize) -> u64 {
+    buf.get(off..off.saturating_add(8))
+        .and_then(<[u8]>::first_chunk::<8>)
+        .copied()
+        .map_or(0, u64::from_le_bytes)
+}
+
+/// Extracts `.debug_line` and `.debug_line_str` from a 64-bit little-endian ELF image buffer.
+///
+/// # Arguments
+/// * `bytes` - Raw ELF64 file bytes.
+/// * `vm_slide` - Signed ASLR VM slide.
+///
+/// # Returns
+/// `Some(DwarfLineSectionPayload)` if `.debug_line` is present and non-empty, else `None`.
+fn extract_elf64_debug_line_sections(
+    bytes: &[u8],
+    vm_slide: i64,
+) -> Option<DwarfLineSectionPayload> {
+    let hdr = bytes.first_chunk::<64>()?;
+    if hdr.get(5) != Some(&1) {
+        return None;
+    }
+    let shoff = usize::try_from(dwarf_le_u64(hdr, 40)).unwrap_or(usize::MAX);
+    let shentsize = usize::from(dwarf_le_u16(hdr, 58));
+    let shnum = usize::from(dwarf_le_u16(hdr, 60));
+    let shstrndx = usize::from(dwarf_le_u16(hdr, 62));
+    if shentsize < 64 || shnum == 0 || shstrndx >= shnum {
+        return None;
+    }
+    let str_hdr_off = shoff.saturating_add(shstrndx.saturating_mul(shentsize));
+    let str_hdr = bytes.get(str_hdr_off..str_hdr_off.saturating_add(64))?;
+    let str_off = usize::try_from(dwarf_le_u64(str_hdr, 24)).unwrap_or(usize::MAX);
+    let str_sz = usize::try_from(dwarf_le_u64(str_hdr, 32)).unwrap_or(usize::MAX);
+    let shstrtab = bytes.get(str_off..str_off.saturating_add(str_sz))?;
+    let mut debug_line = Vec::new();
+    let mut debug_line_str = Vec::new();
+    for idx in 0..shnum {
+        let off = shoff.saturating_add(idx.saturating_mul(shentsize));
+        let sh = bytes.get(off..off.saturating_add(64))?;
+        let name_off = usize::try_from(dwarf_le_u32(sh, 0)).unwrap_or(usize::MAX);
+        let tail = shstrtab.get(name_off..).unwrap_or(&[]);
+        let nul = tail.iter().position(|&b| b == 0).unwrap_or(0);
+        let name = tail.get(..nul).unwrap_or(&[]);
+        let sec_off = usize::try_from(dwarf_le_u64(sh, 24)).unwrap_or(usize::MAX);
+        let sec_sz = usize::try_from(dwarf_le_u64(sh, 32)).unwrap_or(0);
+        if sec_sz > 0
+            && let Some(data) = bytes.get(sec_off..sec_off.saturating_add(sec_sz))
+        {
+            if name == b".debug_line" {
+                debug_line = data.to_vec();
+            } else if name == b".debug_line_str" {
+                debug_line_str = data.to_vec();
+            }
+        }
+    }
+    (!debug_line.is_empty()).then_some(DwarfLineSectionPayload {
+        debug_line,
+        debug_line_str,
+        vm_slide,
+    })
+}
+
+/// Extracts `__debug_line` and `__debug_line_str` from a 64-bit Mach-O binary or `.dSYM` DWARF file buffer.
+///
+/// # Arguments
+/// * `bytes` - Raw Mach-O 64 file bytes.
+/// * `vm_slide` - Signed ASLR VM slide.
+///
+/// # Returns
+/// `Some(DwarfLineSectionPayload)` if `__debug_line` is present and non-empty, else `None`.
+fn extract_macho64_debug_line_sections(
+    bytes: &[u8],
+    vm_slide: i64,
+) -> Option<DwarfLineSectionPayload> {
+    let hdr = bytes.first_chunk::<32>()?;
+    let ncmds = usize::try_from(dwarf_le_u32(hdr, 16)).unwrap_or(0);
+    let sizeofcmds = usize::try_from(dwarf_le_u32(hdr, 20)).unwrap_or(0);
+    let cmds_end = 32_usize.saturating_add(sizeofcmds).min(bytes.len());
+    let mut off = 32_usize;
+    let mut debug_line = Vec::new();
+    let mut debug_line_str = Vec::new();
+    for _ in 0..ncmds {
+        let ch = bytes.get(off..cmds_end)?.first_chunk::<8>()?;
+        let cmd = dwarf_le_u32(ch, 0);
+        let cmdsize = usize::try_from(dwarf_le_u32(ch, 4)).unwrap_or(0);
+        if cmdsize < 8 {
+            return None;
+        }
+        let next_off = off.saturating_add(cmdsize);
+        if cmd == 0x19
+            && let Some(seg) = bytes.get(off..next_off)
+        {
+            let nsects = usize::try_from(dwarf_le_u32(seg, 64)).unwrap_or(0);
+            if let Some(sbytes) = seg.get(72..72_usize.saturating_add(nsects.saturating_mul(80))) {
+                for sh in sbytes.as_chunks::<80>().0 {
+                    let sname = sh.get(..16).unwrap_or(&[]);
+                    let sz = usize::try_from(dwarf_le_u64(sh, 40)).unwrap_or(0);
+                    let foff = usize::try_from(dwarf_le_u32(sh, 48)).unwrap_or(0);
+                    if sz > 0
+                        && let Some(data) = bytes.get(foff..foff.saturating_add(sz))
+                    {
+                        if sname == b"__debug_line\0\0\0\0" {
+                            debug_line = data.to_vec();
+                        } else if sname == b"__debug_line_str" {
+                            debug_line_str = data.to_vec();
+                        }
+                    }
+                }
+            }
+        }
+        off = next_off;
+    }
+    (!debug_line.is_empty()).then_some(DwarfLineSectionPayload {
+        debug_line,
+        debug_line_str,
+        vm_slide,
+    })
+}
+
+/// Resolves an 8-byte COFF section header name (`short_nm`) against the COFF string table when prefixed with `'/'`.
+///
+/// # Arguments
+/// * `bytes` - Full PE/COFF file byte slice.
+/// * `short_nm` - Trimmed 0..=8 byte section name field.
+/// * `sym_off` - COFF `PointerToSymbolTable` (`0` disables string-table resolution).
+/// * `strtab_base` - Byte offset of the COFF string table inside `bytes`.
+///
+/// # Returns
+/// Resolved section name byte slice.
+fn resolve_coff_section_name<'a>(
+    bytes: &'a [u8],
+    short_nm: &'a [u8],
+    sym_off: usize,
+    strtab_base: usize,
+) -> &'a [u8] {
+    if sym_off == 0 {
+        return short_nm;
+    }
+    let Some((&b'/', digits)) = short_nm.split_first() else {
+        return short_nm;
+    };
+    let Some(soff) = core::str::from_utf8(digits)
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+    else {
+        return short_nm;
+    };
+    let Some(tail) = bytes.get(strtab_base.saturating_add(soff)..) else {
+        return short_nm;
+    };
+    let nul = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    tail.get(..nul).unwrap_or(short_nm)
+}
+
+/// Extracts `.debug_line` (or `/<off>` COFF long name) and `.debug_line_str` from a PE32+/COFF file buffer.
+///
+/// # Arguments
+/// * `bytes` - Raw PE32+ file bytes.
+/// * `vm_slide` - Signed ASLR VM slide.
+///
+/// # Returns
+/// `Some(DwarfLineSectionPayload)` if `.debug_line` is present and non-empty, else `None`.
+fn extract_pe_debug_line_sections(bytes: &[u8], vm_slide: i64) -> Option<DwarfLineSectionPayload> {
+    if bytes.len() < 64 {
+        return None;
+    }
+    let lfanew = usize::try_from(dwarf_le_u32(bytes, 60)).unwrap_or(usize::MAX);
+    if bytes.get(lfanew..lfanew.saturating_add(4)) != Some(b"PE\0\0") {
+        return None;
+    }
+    let coff = bytes.get(lfanew.saturating_add(4)..lfanew.saturating_add(24))?;
+    let nsects = usize::from(dwarf_le_u16(coff, 2));
+    let sym_off = usize::try_from(dwarf_le_u32(coff, 8)).unwrap_or(0);
+    let nsyms = usize::try_from(dwarf_le_u32(coff, 12)).unwrap_or(0);
+    let opt_sz = usize::from(dwarf_le_u16(coff, 16));
+    let sec_base = lfanew.saturating_add(24).saturating_add(opt_sz);
+    let sec_bytes = bytes.get(sec_base..sec_base.saturating_add(nsects.saturating_mul(40)))?;
+    let strtab_base = sym_off.saturating_add(nsyms.saturating_mul(18));
+    let mut debug_line = Vec::new();
+    let mut debug_line_str = Vec::new();
+    for sh in sec_bytes.as_chunks::<40>().0 {
+        let raw_nm = sh.get(..8).unwrap_or(&[]);
+        let nm_end = raw_nm.iter().position(|&b| b == 0).unwrap_or(8);
+        let short_nm = raw_nm.get(..nm_end).unwrap_or(&[]);
+        let resolved = resolve_coff_section_name(bytes, short_nm, sym_off, strtab_base);
+        let vsz = usize::try_from(dwarf_le_u32(sh, 8)).unwrap_or(0);
+        let rsz = usize::try_from(dwarf_le_u32(sh, 16)).unwrap_or(0);
+        let roff = usize::try_from(dwarf_le_u32(sh, 20)).unwrap_or(0);
+        let take_len = if vsz > 0 && vsz < rsz { vsz } else { rsz };
+        if take_len > 0
+            && let Some(data) = bytes.get(roff..roff.saturating_add(take_len))
+        {
+            if resolved == b".debug_line" || resolved == b".debug_l" {
+                debug_line = data.to_vec();
+            } else if resolved == b".debug_line_str" {
+                debug_line_str = data.to_vec();
+            }
+        }
+    }
+    (!debug_line.is_empty()).then_some(DwarfLineSectionPayload {
+        debug_line,
+        debug_line_str,
+        vm_slide,
+    })
+}
+
+/// Production [`DwarfReadPort`] reading `.debug_line` from the active executable and registered `Dynlink` plugins.
+#[derive(Debug, Default)]
+pub struct HostDwarfReadPort {
+    /// Additional `(file_path, vm_slide)` shared-plugin images registered on `Dynlink` load.
+    extra_images: Mutex<Vec<(std::path::PathBuf, i64)>>,
+}
+
+impl HostDwarfReadPort {
+    /// Creates a new [`HostDwarfReadPort`].
+    ///
+    /// # Returns
+    /// Fresh [`HostDwarfReadPort`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            extra_images: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Registers an additional shared-plugin or companion DWARF file path and ASLR `vm_slide`.
+    ///
+    /// # Arguments
+    /// * `path` - Filesystem path of the plugin or DWARF object.
+    /// * `vm_slide` - Signed ASLR virtual-memory slide of the loaded image.
+    pub fn register_image_path(&self, path: std::path::PathBuf, vm_slide: i64) {
+        self.extra_images
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((path, vm_slide));
+    }
+}
+
+/// Derives the macOS `.dSYM/Contents/Resources/DWARF/<name>` companion DWARF path for `exe_path`.
+///
+/// # Arguments
+/// * `exe_path` - Linked executable path.
+///
+/// # Returns
+/// `Some(dsym_dwarf_path)` when `exe_path` has a non-empty filename component, else `None`.
+#[must_use]
+pub fn macos_dsym_dwarf_path(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let fname = exe_path.file_name()?;
+    let mut bundle = exe_path.as_os_str().to_os_string();
+    bundle.push(".dSYM");
+    Some(
+        std::path::PathBuf::from(bundle)
+            .join("Contents")
+            .join("Resources")
+            .join("DWARF")
+            .join(fname),
+    )
+}
+
+/// Appends the current host executable and its companion macOS `.dSYM` DWARF path onto `candidates`.
+///
+/// # Arguments
+/// * `candidates` - Destination `(image_path, vm_slide)` candidate buffer.
+/// * `current_exe_opt` - Optional resolved current executable path (`std::env::current_exe().ok()`).
+/// * `exe_slide` - Signed ASLR virtual-memory slide of the current executable image.
+pub fn push_host_executable_dwarf_candidates(
+    candidates: &mut Vec<(std::path::PathBuf, i64)>,
+    current_exe_opt: Option<std::path::PathBuf>,
+    exe_slide: i64,
+) {
+    if let Some(exe_path) = current_exe_opt {
+        if let Some(dsym_path) = macos_dsym_dwarf_path(&exe_path) {
+            candidates.push((dsym_path, exe_slide));
+        }
+        candidates.push((exe_path, exe_slide));
+    }
+}
+
+impl DwarfReadPort for HostDwarfReadPort {
+    fn read_debug_line_sections(&self) -> Vec<DwarfLineSectionPayload> {
+        let mut candidates = Vec::new();
+        #[cfg(not(target_family = "wasm"))]
+        {
+            /// Read-only anchor inside the current executable/shared object for `dladdr` ASLR slide lookup.
+            static SELF_IMAGE_ANCHOR: u8 = 0;
+            let probe_addr = std::ptr::from_ref(&SELF_IMAGE_ANCHOR).addr();
+            let (exe_slide, _) = crate::frametable::query_host_image_slide_for_addr(probe_addr);
+            push_host_executable_dwarf_candidates(
+                &mut candidates,
+                std::env::current_exe().ok(),
+                exe_slide,
+            );
+        }
+        candidates.extend(
+            self.extra_images
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned(),
+        );
+        let mut out = Vec::new();
+        for (path, slide) in candidates {
+            if let Ok(bytes) = std::fs::read(&path)
+                && let Some(payload) = extract_debug_line_sections_from_image_bytes(&bytes, slide)
+            {
+                out.push(payload);
+            }
+        }
+        out
+    }
+}
+
+/// Deterministic in-memory [`DwarfReadPort`] double for unit testing DWARF v4/v5 `.debug_line` symbolization.
+#[derive(Debug, Default)]
+pub struct SimulatedDwarfReadPort {
+    /// Configured `.debug_line` payloads returned verbatim by [`DwarfReadPort::read_debug_line_sections`].
+    payloads: Mutex<Vec<DwarfLineSectionPayload>>,
+}
+
+impl SimulatedDwarfReadPort {
+    /// Creates an empty [`SimulatedDwarfReadPort`].
+    ///
+    /// # Returns
+    /// Fresh [`SimulatedDwarfReadPort`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            payloads: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Appends a [`DwarfLineSectionPayload`] to this test double.
+    ///
+    /// # Arguments
+    /// * `payload` - Synthetic `.debug_line` payload and `vm_slide`.
+    pub fn push_payload(&self, payload: DwarfLineSectionPayload) {
+        self.payloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(payload);
+    }
+}
+
+impl DwarfReadPort for SimulatedDwarfReadPort {
+    fn read_debug_line_sections(&self) -> Vec<DwarfLineSectionPayload> {
+        self.payloads
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 }

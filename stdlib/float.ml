@@ -365,6 +365,9 @@ let min_num (x : t) (y : t) : t =
 let max_num (x : t) (y : t) : t =
   if is_nan x then y else if is_nan y then x else max x y
 
+(** Simultaneous number-preferring `(min_num x y, max_num x y)`. *)
+let min_max_num (x : t) (y : t) : t * t = (min_num x y, max_num x y)
+
 (** Seeded 30-bit hash canonicalizing `-0.0` to `+0.0` and all `NaN` payloads to a single key. *)
 let seeded_hash (seed : int) (x : t) : int =
   let canon_bits =

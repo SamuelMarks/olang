@@ -3,60 +3,62 @@
     and bifunctorial combinators. *)
 
 (** Symmetric covariant disjoint union of ['a] and ['b]. *)
-type (+'a, +'b) t = [ `Left of 'a | `Right of 'b ]
+type ('a, 'b) t =
+  | Left of 'a (** Left injection carrying a value of type ['a]. *)
+  | Right of 'b (** Right injection carrying a value of type ['b]. *)
 
-(** Constructs a left injection. *)
-val left : 'a -> [ `Left of 'a | `Right of 'b ]
+(** Constructs a [Left] injection. *)
+val left : 'a -> ('a, 'b) t
 
-(** Constructs a right injection. *)
-val right : 'b -> [ `Left of 'a | `Right of 'b ]
+(** Constructs a [Right] injection. *)
+val right : 'b -> ('a, 'b) t
 
-(** Returns [true] on `` `Left _ `` and [false] on `` `Right _ ``. *)
-val is_left : [ `Left of 'a | `Right of 'b ] -> bool
+(** Returns [true] on [Left _] and [false] on [Right _]. *)
+val is_left : ('a, 'b) t -> bool
 
-(** Returns [true] on `` `Right _ `` and [false] on `` `Left _ ``. *)
-val is_right : [ `Left of 'a | `Right of 'b ] -> bool
+(** Returns [true] on [Right _] and [false] on [Left _]. *)
+val is_right : ('a, 'b) t -> bool
 
-(** Projects `` `Left v `` to `Some v` and `` `Right _ `` to `None`. *)
-val find_left : [ `Left of 'a | `Right of 'b ] -> 'a option
+(** Projects [Left v] to [Some v] and [Right _] to [None]. *)
+val find_left : ('a, 'b) t -> 'a option
 
-(** Projects `` `Right v `` to `Some v` and `` `Left _ `` to `None`. *)
-val find_right : [ `Left of 'a | `Right of 'b ] -> 'b option
+(** Projects [Right v] to [Some v] and [Left _] to [None]. *)
+val find_right : ('a, 'b) t -> 'b option
 
-(** Maps [f] over the left branch. *)
-val map_left : ('a -> 'c) -> [ `Left of 'a | `Right of 'b ] -> [ `Left of 'c | `Right of 'b ]
+(** Maps [f] over the [Left] branch. *)
+val map_left : ('a -> 'c) -> ('a, 'b) t -> ('c, 'b) t
 
-(** Maps [f] over the right branch. *)
-val map_right : ('b -> 'c) -> [ `Left of 'a | `Right of 'b ] -> [ `Left of 'a | `Right of 'c ]
+(** Maps [f] over the [Right] branch. *)
+val map_right : ('b -> 'c) -> ('a, 'b) t -> ('a, 'c) t
 
 (** Maps [~left] and [~right] simultaneously across both branches. *)
 val map :
   left:('a -> 'c) ->
   right:('b -> 'd) ->
-  [ `Left of 'a | `Right of 'b ] ->
-  [ `Left of 'c | `Right of 'd ]
+  ('a, 'b) t ->
+  ('c, 'd) t
 
-(** Eliminates either branch into ['c]. *)
-val fold : left:('a -> 'c) -> right:('b -> 'c) -> [ `Left of 'a | `Right of 'b ] -> 'c
+(** Eliminates either branch via [left] or [right] into ['c]. *)
+val fold : left:('a -> 'c) -> right:('b -> 'c) -> ('a, 'b) t -> 'c
 
-(** Side-effecting elimination over both branches. *)
-val iter : left:('a -> unit) -> right:('b -> unit) -> [ `Left of 'a | `Right of 'b ] -> unit
+(** Side-effecting elimination via [left] or [right] over both branches. *)
+val iter : left:('a -> unit) -> right:('b -> unit) -> ('a, 'b) t -> unit
 
 (** Tests predicates [~left] or [~right] on the active branch. *)
-val for_all : left:('a -> bool) -> right:('b -> bool) -> [ `Left of 'a | `Right of 'b ] -> bool
+val for_all : left:('a -> bool) -> right:('b -> bool) -> ('a, 'b) t -> bool
 
-(** Lifts branch equality predicates to {!t}. *)
+(** Lifts branch equality predicates [left] and [right] to {!t}. *)
 val equal :
   left:('a -> 'a -> bool) ->
   right:('b -> 'b -> bool) ->
-  [ `Left of 'a | `Right of 'b ] ->
-  [ `Left of 'a | `Right of 'b ] ->
+  ('a, 'b) t ->
+  ('a, 'b) t ->
   bool
 
-(** Lifts branch comparators to {!t} with `` `Left _ < `Right _ ``. *)
+(** Lifts branch comparators [left] and [right] to {!t} with [Left _ < Right _]. *)
 val compare :
   left:('a -> 'a -> int) ->
   right:('b -> 'b -> int) ->
-  [ `Left of 'a | `Right of 'b ] ->
-  [ `Left of 'a | `Right of 'b ] ->
+  ('a, 'b) t ->
+  ('a, 'b) t ->
   int

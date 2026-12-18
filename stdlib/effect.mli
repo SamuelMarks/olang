@@ -52,7 +52,7 @@ module rec Deep : sig
     ('a, 'b) continuation -> exn -> raw_backtrace -> 'b
 
   (** Full deep handler record specifying return, exception, and higher-rank effect clauses. *)
-  type (-'a, 'b) effect_handler = [ `Deep_effect_handler of ('a -> 'b) ] = {
+  type (-'a, 'b) effect_handler = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'b) continuation -> 'b) option;
@@ -67,7 +67,7 @@ module rec Deep : sig
   val match_with : ('c -> 'a) -> 'c -> ('a, 'b) effect_handler -> 'b
 
   (** Deep effect-only handler record preserving identity return and re-raising exceptions. *)
-  type 'a handler = [ `Deep_handler of 'a option ] = {
+  type 'a handler = {
     effc : 'b. 'b t -> (('b, 'a) continuation -> 'a) option;
   }
 
@@ -98,7 +98,7 @@ module rec Shallow : sig
   val fiber : ('a -> 'b) -> ('a, 'b) continuation
 
   (** Shallow handler record installed for a single step up to the next effect, return, or raise. *)
-  type ('a, 'b) handler = [ `Shallow_handler of ('a -> 'b) ] = {
+  type ('a, 'b) handler = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'a) continuation -> 'b) option;

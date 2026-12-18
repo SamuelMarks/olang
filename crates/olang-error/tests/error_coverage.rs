@@ -641,9 +641,421 @@ fn warning_numbers_and_filter_specs_cover_all_branches() -> OlangResult<()> {
         "warn-error transitions",
     )?;
     for bad in [
-        "8", "++8", "+42..40", "+abc", "+ab-1", "+ab-", "+999", "+0", "+", "+1..bad", "+bad..5",
+        "8",
+        "++8",
+        "+42..40",
+        "+abc",
+        "+ab-1",
+        "+ab-",
+        "+unknown-warn",
+        "+eol-in-stringxyz",
+        "+partial-matchxyz",
+        "+999",
+        "+0",
+        "+",
+        "+1..bad",
+        "+bad..5",
+        "+b",
+        "+8+999",
+        "+8 999",
+        "+8@999",
+        "+8,999",
     ] {
         check(filter.apply_warning_spec(bad).is_err(), bad)?;
     }
     Ok(())
+}
+
+/// Verifies all 74 warning mnemonics and all 16 official single-letter groups (`a..z`).
+///
+/// # Errors
+/// Returns an [`OlangError`] if any mnemonic or group mask fails.
+#[test]
+fn full_74_warning_catalog_and_groups_cover_all_branches() -> OlangResult<()> {
+    use olang_error::warnings::{
+        OcamlWarningNumber, WarningDisposition, WarningFilterSet, WarningGroupLetter,
+    };
+    use std::collections::HashSet;
+
+    check(
+        OcamlWarningNumber::ALL_CATALOG.len() == 74,
+        "74 warning entries",
+    )?;
+    for code in OcamlWarningNumber::MIN_CODE..=OcamlWarningNumber::MAX_CODE {
+        let num = OcamlWarningNumber::new(code)?;
+        let mnem = num.mnemonic();
+        check(
+            OcamlWarningNumber::from_mnemonic(mnem) == Some(num) && num.bit_mask() != 0,
+            "bijective 1..=74 mnemonic roundtrip",
+        )?;
+    }
+    for (alias, target) in [
+        ("unused-case", OcamlWarningNumber::REDUNDANT_CASE),
+        (
+            "unused-argument",
+            OcamlWarningNumber::IGNORED_EXTRA_ARGUMENT,
+        ),
+        (
+            "wildcard-arg-to-constant-constr",
+            OcamlWarningNumber::WILDCARDS_IN_TO_CLAUSE,
+        ),
+        ("eol-in-string", OcamlWarningNumber::UNNESTED_STR_LINE_END),
+    ] {
+        check(
+            OcamlWarningNumber::from_mnemonic(alias) == Some(target),
+            alias,
+        )?;
+    }
+
+    let mut group_set = HashSet::new();
+    for (lo, hi, expected_group, sample_code) in [
+        ('a', 'A', WarningGroupLetter::All, 74_u8),
+        ('c', 'C', WarningGroupLetter::Comment, 2),
+        ('d', 'D', WarningGroupLetter::Deprecated, 3),
+        ('e', 'E', WarningGroupLetter::FragileMatch, 4),
+        ('f', 'F', WarningGroupLetter::PartiallyApplied, 5),
+        ('k', 'K', WarningGroupLetter::UnusedDeclaration, 32),
+        ('l', 'L', WarningGroupLetter::LabelsOmitted, 6),
+        ('m', 'M', WarningGroupLetter::MethodOverride, 7),
+        ('p', 'P', WarningGroupLetter::PartialMatch, 8),
+        ('r', 'R', WarningGroupLetter::MissingRecordField, 9),
+        ('s', 'S', WarningGroupLetter::NonUnitStatement, 10),
+        ('u', 'U', WarningGroupLetter::RedundantMatch, 12),
+        ('v', 'V', WarningGroupLetter::InstanceVarOverride, 13),
+        ('x', 'X', WarningGroupLetter::Miscellaneous, 30),
+        ('y', 'Y', WarningGroupLetter::UnusedVar, 26),
+        ('z', 'Z', WarningGroupLetter::UnusedVarStrict, 27),
+    ] {
+        let sample = OcamlWarningNumber::new(sample_code)?;
+        let _ = group_set.insert(expected_group);
+        check(
+            WarningGroupLetter::from_char(lo) == Some(expected_group)
+                && WarningGroupLetter::from_char(hi) == Some(expected_group)
+                && clone_via_trait(&expected_group) == expected_group
+                && (expected_group.mask() & sample.bit_mask()) != 0
+                && !format!("{expected_group:?}").is_empty(),
+            "warning group letter",
+        )?;
+    }
+    check(
+        WarningGroupLetter::from_char('b').is_none()
+            && WarningGroupLetter::All != WarningGroupLetter::Comment,
+        "unassigned group letter",
+    )?;
+
+    let mut dune_filter = WarningFilterSet::default();
+    dune_filter.apply_warning_spec("@a-4-29-40-41-42-44-45-48-58-59-60-66-70")?;
+    dune_filter
+        .apply_warning_spec("+A-k-z+unused-var-unused-var-strict+eol-in-string-unused-case")?;
+    check(
+        dune_filter.disposition(OcamlWarningNumber::UNUSED_OPEN) == WarningDisposition::Suppressed
+            && dune_filter.disposition(OcamlWarningNumber::UNUSED_VAR_STRICT)
+                == WarningDisposition::Suppressed
+            && dune_filter.disposition(OcamlWarningNumber::UNUSED_VAR)
+                == WarningDisposition::FatalError
+            && dune_filter.disposition(OcamlWarningNumber::UNNESTED_STR_LINE_END)
+                == WarningDisposition::EmitWarning,
+        "dune and +A-k-z concatenated specs",
+    )
+}
+
+/// Verifies `AlertName`, `AlertDisposition`, and `AlertFilterSet` `-alert` transitions.
+///
+/// # Errors
+/// Returns an [`OlangError`] if any alert parsing or disposition transition fails.
+#[test]
+fn alert_names_and_filter_specs_cover_all_branches() -> OlangResult<()> {
+    use olang_error::warnings::{AlertDisposition, AlertFilterSet, AlertName};
+    use std::collections::HashSet;
+
+    for bad_name in ["", "all", "BadUpper", "bad-dash"] {
+        check(AlertName::new(bad_name).is_err(), bad_name)?;
+    }
+    let dep = AlertName::new("deprecated")?;
+    let uns = AlertName::new("_unsafe_1'")?;
+    let unstab = AlertName::new("unstable")?;
+    let mut alert_hash = HashSet::new();
+    let _ = alert_hash.insert(clone_via_trait(&dep));
+    check(
+        dep.as_str() == "deprecated"
+            && dep != uns
+            && uns < dep
+            && uns.partial_cmp(&dep).is_some()
+            && !format!("{dep:?}").is_empty(),
+        "AlertName traits",
+    )?;
+
+    let mut alerts = AlertFilterSet::default();
+    check(
+        alerts == clone_via_trait(&alerts)
+            && clone_via_trait(&AlertDisposition::EmitAlert) == AlertDisposition::EmitAlert
+            && alerts.disposition(&dep) == AlertDisposition::EmitAlert
+            && !format!("{alerts:?}{:?}", AlertDisposition::Suppressed).is_empty(),
+        "AlertFilterSet default",
+    )?;
+    alerts.apply_alert_spec("")?;
+    alerts.apply_alert_spec(" , -all +deprecated @_unsafe_1'")?;
+    alerts.apply_alert_spec("++deprecated ++unstable --_unsafe_1' --unstable")?;
+    check(
+        alerts.disposition(&dep) == AlertDisposition::FatalError
+            && alerts.disposition(&uns) == AlertDisposition::EmitAlert
+            && alerts.disposition(&unstab) == AlertDisposition::Suppressed,
+        "alert ++/-- per-name transitions",
+    )?;
+    alerts.apply_alert_spec("++all")?;
+    alerts.apply_alert_spec("+all -unstable ++all --all @all --all")?;
+    let mut alerts_other = AlertFilterSet::default();
+    alerts_other.apply_alert_spec("-all ++all --all +deprecated --deprecated ++deprecated")?;
+    check(
+        alerts.disposition(&dep) == AlertDisposition::EmitAlert
+            && alerts != alerts_other
+            && alerts_other.disposition(&dep) == AlertDisposition::FatalError,
+        "alert all-wildcard transitions",
+    )?;
+    for bad_alert in ["deprecated", "+Bad", "+", "@123"] {
+        check(alerts.apply_alert_spec(bad_alert).is_err(), bad_alert)?;
+    }
+    Ok(())
+}
+
+/// Verifies `DiagnosticErrorStyle` and `DiagnosticColorMode` CLI parsing and ANSI predicates.
+///
+/// # Errors
+/// Returns an [`OlangError`] if CLI parsing or ANSI capability selection fails.
+#[test]
+fn diagnostic_style_and_color_modes_cover_all_branches() -> OlangResult<()> {
+    use olang_error::{DiagnosticColorMode, DiagnosticErrorStyle, TerminalAnsiSupport};
+    use std::collections::HashSet;
+
+    let style_ctx = DiagnosticErrorStyle::default();
+    let style_short = DiagnosticErrorStyle::from_cli_value("short")?;
+    let mut style_set = HashSet::new();
+    let _ = style_set.insert(style_ctx);
+    let mut ansi_set = HashSet::new();
+    let _ = ansi_set.insert(TerminalAnsiSupport::Supported);
+
+    let col_auto = DiagnosticColorMode::default();
+    let col_always = DiagnosticColorMode::from_cli_value("always")?;
+    let col_never = DiagnosticColorMode::from_cli_value("never")?;
+    let mut col_set = HashSet::new();
+    let _ = col_set.insert(col_auto);
+    check(
+        DiagnosticErrorStyle::from_cli_value("contextual")? == style_ctx
+            && style_ctx.as_cli_value() == "contextual"
+            && style_short.as_cli_value() == "short"
+            && clone_via_trait(&style_ctx) != style_short
+            && DiagnosticErrorStyle::from_cli_value("bad").is_err()
+            && DiagnosticColorMode::from_cli_value("auto")? == col_auto
+            && col_auto.as_cli_value() == "auto"
+            && col_always.as_cli_value() == "always"
+            && col_never.as_cli_value() == "never"
+            && col_auto.uses_ansi(TerminalAnsiSupport::Supported)
+            && !col_auto.uses_ansi(TerminalAnsiSupport::Unsupported)
+            && col_always.uses_ansi(TerminalAnsiSupport::Unsupported)
+            && !col_never.uses_ansi(TerminalAnsiSupport::Supported)
+            && clone_via_trait(&col_always) != col_never
+            && clone_via_trait(&TerminalAnsiSupport::Supported) != TerminalAnsiSupport::Unsupported
+            && DiagnosticColorMode::from_cli_value("rainbow").is_err()
+            && !format!(
+                "{style_ctx:?}{col_auto:?}{:?}",
+                TerminalAnsiSupport::Supported
+            )
+            .is_empty(),
+        "DiagnosticErrorStyle & DiagnosticColorMode",
+    )
+}
+
+/// Verifies `TypeDiffStep`, `SecondaryDiagnosticSpan`, and `format_styled_diagnostic` output.
+///
+/// # Errors
+/// Returns an [`OlangError`] if multi-span errortrace rendering fails.
+#[test]
+fn styled_errortraces_cover_all_branches() -> OlangResult<()> {
+    use olang_error::{
+        DiagnosticColorMode, DiagnosticErrorStyle, SecondaryDiagnosticSpan, TerminalAnsiSupport,
+        TypeDiffStep,
+    };
+
+    let sec = SecondaryDiagnosticSpan {
+        file: PathBuf::from("lib.mli"),
+        line: 12,
+        column: 5,
+        label: String::from("expected signature declared here"),
+    };
+    let step_full = TypeDiffStep {
+        expected_head: String::from("int list"),
+        actual_head: String::from("float list"),
+        secondary_span: Some(clone_via_trait(&sec)),
+        suggestion: Some(String::from("convert elements via Int.of_float")),
+    };
+    let step_minimal = TypeDiffStep {
+        expected_head: String::from("int"),
+        actual_head: String::from("float"),
+        secondary_span: None,
+        suggestion: None,
+    };
+    check(
+        clone_via_trait(&step_full) != step_minimal && !format!("{sec:?}{step_full:?}").is_empty(),
+        "TypeDiffStep traits",
+    )?;
+
+    let ty_err = OlangError::TypeMismatch {
+        file: PathBuf::from("main.ml"),
+        line: 3,
+        column: 9,
+        expected_ty: String::from("int list"),
+        actual_ty: String::from("float list"),
+        detail: String::from("head mismatch"),
+    };
+    let trace = [step_full, step_minimal];
+    let rendered_plain = ty_err
+        .format_styled_diagnostic(
+            DiagnosticErrorStyle::Contextual,
+            DiagnosticColorMode::Never,
+            TerminalAnsiSupport::Supported,
+            &trace,
+        )
+        .unwrap_or_default();
+    let rendered_ansi = ty_err
+        .format_styled_diagnostic(
+            DiagnosticErrorStyle::Contextual,
+            DiagnosticColorMode::Always,
+            TerminalAnsiSupport::Unsupported,
+            &trace,
+        )
+        .unwrap_or_default();
+    let rendered_short = ty_err
+        .format_styled_diagnostic(
+            DiagnosticErrorStyle::Short,
+            DiagnosticColorMode::Auto,
+            TerminalAnsiSupport::Unsupported,
+            &trace,
+        )
+        .unwrap_or_default();
+    let rendered_empty = ty_err
+        .format_styled_diagnostic(
+            DiagnosticErrorStyle::Contextual,
+            DiagnosticColorMode::Never,
+            TerminalAnsiSupport::Unsupported,
+            &[],
+        )
+        .unwrap_or_default();
+    check(
+        rendered_plain.contains("trace:")
+            && rendered_plain.contains("lib.mli:12:5: note:")
+            && rendered_plain.contains("help: convert elements")
+            && rendered_ansi.contains("\x1b[1;31merror:\x1b[0m")
+            && rendered_ansi.contains("\x1b[1;36mtrace:\x1b[0m")
+            && !rendered_short.contains("trace:")
+            && rendered_empty == rendered_short,
+        "format_styled_diagnostic contextual/short/ansi",
+    )
+}
+
+/// Verifies `DynlinkErrorKind` (all 11 constructors), `inconsistent_assumptions`, and Phase 1A `OlangError` variants.
+///
+/// # Errors
+/// Returns an [`OlangError`] if variant formatting or source chaining fails.
+#[test]
+fn dynlink_error_kinds_and_phase1a_variants_cover_all_branches() -> OlangResult<()> {
+    use olang_error::{
+        DiagnosticColorMode, DiagnosticErrorStyle, DynlinkErrorKind, TerminalAnsiSupport,
+    };
+
+    let inc = OlangError::inconsistent_assumptions("App", "Util", "aaaa", "bbbb", "util.cmi");
+    check(
+        inc.to_string()
+            .contains("expected SHA-256 aaaa, observed bbbb")
+            && inc
+                .format_styled_diagnostic(
+                    DiagnosticErrorStyle::Contextual,
+                    DiagnosticColorMode::Never,
+                    TerminalAnsiSupport::Unsupported,
+                    &[],
+                )
+                .is_none(),
+        "inconsistent_assumptions helper",
+    )?;
+
+    let dynlink_kinds = [
+        DynlinkErrorKind::NotABytecodeFile(String::from("bad.cmxs")),
+        DynlinkErrorKind::InconsistentImport(String::from("Stdlib__List")),
+        DynlinkErrorKind::UnavailableUnit(String::from("Secret")),
+        DynlinkErrorKind::UnsafeFile,
+        DynlinkErrorKind::LinkingError {
+            file: String::from("p.cmxs"),
+            detail: String::from("undef sym"),
+        },
+        DynlinkErrorKind::CorruptedInterface(String::from("Foo")),
+        DynlinkErrorKind::CannotOpenDynamicLibrary(String::from("dlopen failed")),
+        DynlinkErrorKind::LibraryModuleInitializersFailed(String::from("Failure(\"boom\")")),
+        DynlinkErrorKind::InconsistentImplementation(String::from("Bar")),
+        DynlinkErrorKind::ModuleAlreadyLoaded(String::from("Plugin")),
+        DynlinkErrorKind::PrivateLibraryCannotImplementInterface(String::from("Api")),
+    ];
+    for kind in &dynlink_kinds {
+        let err = OlangError::DynlinkError {
+            plugin_path: PathBuf::from("plugin.cmxs"),
+            kind: clone_via_trait(kind),
+        };
+        check(
+            kind == &clone_via_trait(kind)
+                && !kind.to_string().is_empty()
+                && !format!("{kind:?}").is_empty()
+                && !err.to_string().is_empty()
+                && err.source().is_none()
+                && err.format_compiler_diagnostic().is_none(),
+            "DynlinkErrorKind & OlangError::DynlinkError",
+        )?;
+    }
+    check(
+        DynlinkErrorKind::UnsafeFile != DynlinkErrorKind::UnavailableUnit(String::from("X")),
+        "DynlinkErrorKind ne",
+    )?;
+
+    for err in [
+        OlangError::BinaryArtifactCodec {
+            path: PathBuf::from("m.cmi"),
+            format: "cmi",
+            expected_version: 2,
+            observed_version: 1,
+            reason: String::from("legacy text envelope"),
+        },
+        OlangError::PpxBridgeProtocol {
+            rewriter: String::from("ppx_deriving"),
+            stage: "decode-ast",
+            reason: String::from("magic mismatch"),
+        },
+        OlangError::StackOverflowRecovered {
+            domain_id: 0,
+            fault_addr: 0x7fff_0000,
+            context: String::from("fiber-guard-page"),
+        },
+    ] {
+        check(
+            !err.to_string().is_empty()
+                && !format!("{err:?}").is_empty()
+                && err.source().is_none()
+                && err.format_compiler_diagnostic().is_none(),
+            "Phase 1A infra OlangError variants",
+        )?;
+    }
+
+    let alert_err = OlangError::FatalAlert {
+        file: PathBuf::from("use.ml"),
+        line: 14,
+        column: 3,
+        alert_name: String::from("deprecated"),
+        message: String::from("use New_api.run"),
+    };
+    check(
+        !alert_err.to_string().is_empty()
+            && !format!("{alert_err:?}").is_empty()
+            && alert_err.source().is_none()
+            && alert_err
+                .format_compiler_diagnostic()
+                .unwrap_or_default()
+                .contains("alert deprecated: use New_api.run"),
+        "OlangError::FatalAlert compiler diagnostic",
+    )
 }

@@ -86,7 +86,7 @@ module State = struct
   }
 
   (** Mutable LXM generator handle matching [random.mli]. *)
-  type t = [ `Random_state of int64 array ]
+  type t = state_repr
 
   (** Zero-cost projection from internal record to {!t}. *)
   external to_st : state_repr -> t = "%identity"

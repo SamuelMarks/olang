@@ -882,7 +882,7 @@ unsafe fn alloc_one_arg_closure(
     let code_i64 = i64::try_from(unsafe { code_addr.read() }).unwrap_or(0);
     // SAFETY: Allocating a 2-word `Closure_tag` block (`[code_ptr, closinfo=(1<<1)|1=3]`) via FFI.
     unsafe {
-        let cl = olang_rt::ffi::caml_alloc_small(2, BlockTag::Closure.to_byte());
+        let cl = olang_rt::ffi::caml_alloc_small(2, u32::from(BlockTag::Closure.to_byte()));
         let p = core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(cl).unwrap_or(0));
         p.write(code_i64);
         p.add(1).write(3);
@@ -989,7 +989,7 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
         p_peer.write(y_child);
         p_peer.add(1).write(1);
 
-        let dirty_cl = olang_rt::ffi::caml_alloc_shr(2, BlockTag::Closure.to_byte());
+        let dirty_cl = olang_rt::ffi::caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte()));
         let p_dcl =
             core::ptr::with_exposed_provenance_mut::<i64>(usize::try_from(dirty_cl).unwrap_or(0));
         p_dcl.write(0x1000);
@@ -1041,7 +1041,8 @@ fn exercise_stackmap_fast_minor_and_auto_major() {
         let _ = olang_rt::ffi::caml_alloc_small(3, 0);
         let _ = olang_rt::ffi::caml_alloc_small(4, 0);
         olang_rt::ffi::runtime_ops::olang_rt_call_gc(ds, 16);
-        let _huge_unrooted = olang_rt::ffi::caml_alloc_shr(600_000, BlockTag::String.to_byte());
+        let _huge_unrooted =
+            olang_rt::ffi::caml_alloc_shr(600_000, u32::from(BlockTag::String.to_byte()));
         let _ = olang_rt::ffi::caml_alloc_small(2, 0);
         olang_rt::ffi::runtime_ops::olang_rt_call_gc(ds, 16);
 

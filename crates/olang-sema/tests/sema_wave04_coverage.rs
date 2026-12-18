@@ -209,6 +209,7 @@ fn check_deferred_and_broken_ocmi_dirs() -> OlangResult<()> {
     let cfg_beta = SemaConfig {
         include_dirs: vec![PathBuf::from("/deferred")],
         emit_ocmi_output: Some(PathBuf::from("/deferred/beta.ocmi")),
+        ..SemaConfig::default()
     };
     let beta_typed = check_interface(
         Path::new("/deferred/beta.mli"),
@@ -226,6 +227,7 @@ fn check_deferred_and_broken_ocmi_dirs() -> OlangResult<()> {
     let cfg_alpha = SemaConfig {
         include_dirs: vec![PathBuf::from("/deferred")],
         emit_ocmi_output: Some(PathBuf::from("/deferred/alpha.ocmi")),
+        ..SemaConfig::default()
     };
     let alpha_typed = check_interface(
         Path::new("/deferred/alpha.mli"),

@@ -6,9 +6,10 @@
 
 module {
   // OML-LABEL: func.func @branching_tail_and_loop_imm(
-  // OML-NOT: oml.caml_modify
+  // OML: "oml.caml_modify"
   // LLVM-LABEL: llvm.func @branching_tail_and_loop_imm(
-  // LLVM-NOT: @caml_modify
+  // LLVM-NOT: @olang_rt_remember_field
+  // LLVM: llvm.call @olang_rt_shade_old_if_marking
   // LLVM: llvm.call musttail @branching_tail_and_loop_imm(
   // LLVM: llvm.call musttail @branching_tail_and_loop_imm(
   func.func @branching_tail_and_loop_imm(

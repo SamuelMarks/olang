@@ -4,7 +4,7 @@
     empty sentinel until first growth, with iteration-under-modification checks. *)
 
 (** Mutable dynamic array storing elements of type ['a] at indices [0 .. length - 1]. *)
-type 'a t = [ `Dynarray_t of 'a option array ]
+type !'a t
 
 (** Creates an empty dynamic array backed by an unallocated empty sentinel ([capacity = 0]).
     @return Fresh empty dynamic array. *)

@@ -190,6 +190,78 @@ pub enum WasmStartupEffectsMode {
     DirectFiberDriver,
 }
 
+/// Optional heavy `olang-rt` runtime subsystems registered on demand by `@olang_program_entry`
+/// so unreferenced subsystems dead-strip cleanly under `-Wl,-dead_strip` / `-Wl,--gc-sections`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RtOptionalSubsystem {
+    /// POSIX / Win32 `Unix` system-call primitives (`caml_unix_*`).
+    Unix,
+    /// Native `Dynlink` dynamic plugin loader (`caml_dynlink_*`).
+    Dynlink,
+    /// Recursive module (`CamlinternalMod`) and object (`CamlinternalOO`) runtime helpers.
+    ModOo,
+    /// Multi-dimensional `Bigarray` C/Fortran typed buffers (`caml_ba_*`).
+    Bigarray,
+    /// Polymorphic `Marshal` binary value serializer and deserializer (`caml_output_value*`, `caml_input_value*`).
+    Marshal,
+    /// `Runtime_events` ring-buffer tracing subsystem (`caml_runtime_events_*`, `caml_eventlog_*`).
+    RuntimeEvents,
+}
+
+impl RtOptionalSubsystem {
+    /// All optional runtime subsystems in canonical registration order.
+    pub const ALL: [Self; 6] = [
+        Self::Unix,
+        Self::Dynlink,
+        Self::ModOo,
+        Self::Bigarray,
+        Self::Marshal,
+        Self::RuntimeEvents,
+    ];
+
+    /// Returns the `extern "C"` `olang-rt` registration symbol name (`"olang_rt_enable_*_subsys"`).
+    ///
+    /// # Returns
+    /// Static symbol name string.
+    #[must_use]
+    pub const fn enable_symbol_name(self) -> &'static str {
+        match self {
+            Self::Unix => "olang_rt_enable_unix_subsys",
+            Self::Dynlink => "olang_rt_enable_dynlink_subsys",
+            Self::ModOo => "olang_rt_enable_mod_oo_subsys",
+            Self::Bigarray => "olang_rt_enable_bigarray_subsys",
+            Self::Marshal => "olang_rt_enable_marshal_subsys",
+            Self::RuntimeEvents => "olang_rt_enable_runtime_events_subsys",
+        }
+    }
+
+    /// Returns the NUL-terminated `extern "C"` registration symbol `&'static CStr` for LLVM C-API calls.
+    ///
+    /// # Returns
+    /// Static NUL-terminated [`std::ffi::CStr`].
+    #[must_use]
+    pub const fn enable_symbol_cstr(self) -> &'static std::ffi::CStr {
+        match self {
+            Self::Unix => c"olang_rt_enable_unix_subsys",
+            Self::Dynlink => c"olang_rt_enable_dynlink_subsys",
+            Self::ModOo => c"olang_rt_enable_mod_oo_subsys",
+            Self::Bigarray => c"olang_rt_enable_bigarray_subsys",
+            Self::Marshal => c"olang_rt_enable_marshal_subsys",
+            Self::RuntimeEvents => c"olang_rt_enable_runtime_events_subsys",
+        }
+    }
+}
+
+/// Runtime driver entrypoint selected for `@main` in `olang_startup.o`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StartupRuntimeMode {
+    /// Full `@olang_rt_run_main` driver supporting GC, fibers, exceptions, channels, and `Stdlib.at_exit`.
+    #[default]
+    FullRuntime,
+    /// Zero-`std` `@olang_rt_run_leaf_main` bootstrap when all linked units are proven runtime-free.
+    LeafBootstrap,
+}
+
 /// Specification for `< 1 ms` direct LLVM C-API synthesis of the executable startup object.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct StartupEntrySpec {
@@ -207,6 +279,10 @@ pub struct StartupEntrySpec {
     pub wasm_crt_mode: WasmStartupCrtMode,
     /// `WebAssembly` child-fiber bridge policy (`ElidedNoop` vs `DirectFiberDriver`).
     pub wasm_effects_mode: WasmStartupEffectsMode,
+    /// Optional heavy runtime subsystems explicitly linked into `@olang_program_entry`.
+    pub enabled_subsystems: Vec<RtOptionalSubsystem>,
+    /// Selected `@olang_rt_run_main` vs `@olang_rt_run_leaf_main` startup driver mode.
+    pub runtime_mode: StartupRuntimeMode,
 }
 
 impl StartupEntrySpec {
@@ -235,6 +311,8 @@ impl StartupEntrySpec {
             wasm_exec_model: None,
             wasm_crt_mode: WasmStartupCrtMode::StandaloneWasiStart,
             wasm_effects_mode: WasmStartupEffectsMode::ElidedNoop,
+            enabled_subsystems: Vec::new(),
+            runtime_mode: StartupRuntimeMode::FullRuntime,
         }
     }
 
@@ -274,6 +352,32 @@ impl StartupEntrySpec {
     #[must_use]
     pub const fn with_wasm_effects_mode(mut self, effects_mode: WasmStartupEffectsMode) -> Self {
         self.wasm_effects_mode = effects_mode;
+        self
+    }
+
+    /// Attaches the ordered set of optional [`RtOptionalSubsystem`] hooks registered at program startup.
+    ///
+    /// # Arguments
+    /// * `subsystems` - Required [`RtOptionalSubsystem`] list.
+    ///
+    /// # Returns
+    /// Updated [`StartupEntrySpec`].
+    #[must_use]
+    pub fn with_enabled_subsystems(mut self, subsystems: Vec<RtOptionalSubsystem>) -> Self {
+        self.enabled_subsystems = subsystems;
+        self
+    }
+
+    /// Selects [`StartupRuntimeMode::LeafBootstrap`] or [`StartupRuntimeMode::FullRuntime`] on `@main`.
+    ///
+    /// # Arguments
+    /// * `runtime_mode` - Desired [`StartupRuntimeMode`].
+    ///
+    /// # Returns
+    /// Updated [`StartupEntrySpec`].
+    #[must_use]
+    pub const fn with_runtime_mode(mut self, runtime_mode: StartupRuntimeMode) -> Self {
+        self.runtime_mode = runtime_mode;
         self
     }
 
@@ -545,12 +649,12 @@ pub fn lookup_lowered_function_lines(sym_name: &str) -> Option<FunctionLineMap> 
 /// * `triple` - Validated target [`TargetTriple`].
 ///
 /// # Returns
-/// `true` on `x86_64` and `aarch64`, where LLVM 23 `AsmPrinter` lowers `@llvm.experimental.gc.statepoint`.
+/// `true` on `x86_64`, `aarch64`, and `riscv64`, where LLVM 23 `AsmPrinter` lowers `@llvm.experimental.gc.statepoint`.
 #[must_use]
 pub fn target_supports_llvm_statepoints(triple: &TargetTriple) -> bool {
     matches!(
         triple.arch_family(),
-        TargetArchFamily::X86_64 | TargetArchFamily::Aarch64
+        TargetArchFamily::X86_64 | TargetArchFamily::Aarch64 | TargetArchFamily::Riscv64
     )
 }
 
@@ -988,6 +1092,48 @@ pub trait LlvmTargetPort: std::fmt::Debug + Send + Sync {
                 artifact: req.source_unit.source_filename.as_str().to_owned(),
                 reason: String::from(
                     "target port requires fallback_text for compile_in_memory_mlir_module",
+                ),
+            }),
+        }
+    }
+
+    /// Translates and runs `LLVMRunPasses` **once** on `raw_module`, then emits both the primary
+    /// native object (`.o` / bitcode) and target assembly (`.s`) from the single optimized module (`-c -S`).
+    ///
+    /// # Arguments
+    /// * `raw_module` - Live borrowed `mlir_sys::MlirModule` handle owned by the caller.
+    /// * `purity` - [`MlirDialectPurity`] indicating whether `func`/`cf`/`arith` conversion passes are needed.
+    /// * `fallback_text` - Optional [`VerifiedMlirText`] used by pure-Rust mock targets.
+    /// * `object_req` - Primary [`CodegenRequest`] (`NativeObject`).
+    ///
+    /// # Returns
+    /// Pair `(object_output, assembly_output)`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::Utf8`] if translation, optimization, or emission fails.
+    fn compile_in_memory_mlir_module_object_and_asm(
+        &self,
+        raw_module: mlir_sys::MlirModule,
+        purity: MlirDialectPurity,
+        fallback_text: Option<&VerifiedMlirText>,
+        object_req: &CodegenRequest,
+    ) -> OlangResult<(CodegenOutput, CodegenOutput)> {
+        let _ = (raw_module, purity);
+        match fallback_text {
+            Some(mlir_text) => {
+                let mut module = self.translate_mlir_to_llvm(mlir_text, object_req)?;
+                self.run_llvm_passes(&mut module, object_req)?;
+                let mut asm_req = object_req.clone();
+                asm_req.artifact_kind = CodegenArtifactKind::TargetAssembly;
+                let asm_out = self.emit_machine_artifact(&module, &asm_req)?;
+                let obj_out = self.emit_machine_artifact(&module, object_req)?;
+                Ok((obj_out, asm_out))
+            }
+            None => Err(OlangError::LlvmCodegen {
+                target_triple: object_req.target_triple.as_str().to_owned(),
+                artifact: object_req.source_unit.source_filename.as_str().to_owned(),
+                reason: String::from(
+                    "target port requires fallback_text for compile_in_memory_mlir_module_object_and_asm",
                 ),
             }),
         }

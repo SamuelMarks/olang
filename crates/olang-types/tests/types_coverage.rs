@@ -699,14 +699,20 @@ fn compiler_gc_mode_and_target_triples_cover_all_branches() -> OlangResult<()> {
     gc_wasm.hash(&mut gc_hasher);
     let _ = gc_hasher.finish();
     let t_wasm_gc = TargetTriple::new("wasm32-wasip1")?;
+    let t_wasm64_elf = TargetTriple::new("wasm64-unknown-linux-gnu")?;
     let t_nat_gc = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let t_rv64_gc = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
+    let t_s390x_gc = TargetTriple::new("s390x-unknown-linux-gnu")?;
     check(
         gc_def == GcRootLoweringMode::StatepointStackmaps
             && gc_def.uses_statepoints()
             && !gc_fb.uses_statepoints()
             && !gc_wasm.uses_statepoints()
             && GcRootLoweringMode::default_for_target(&t_wasm_gc) == gc_wasm
+            && GcRootLoweringMode::default_for_target(&t_wasm64_elf) == gc_wasm
             && GcRootLoweringMode::default_for_target(&t_nat_gc) == gc_def
+            && GcRootLoweringMode::default_for_target(&t_rv64_gc) == gc_def
+            && GcRootLoweringMode::default_for_target(&t_s390x_gc) == gc_fb
             && gc_def == clone_val(&gc_def)
             && gc_def != gc_fb
             && gc_fb != gc_wasm
@@ -798,7 +804,16 @@ fn compiler_ocaml55_identifiers_cover_all_branches() -> OlangResult<()> {
 
     let up_a = UpperIdent::new("Alpha_1'")?;
     let up_b = UpperIdent::new("Beta")?;
-    check(up_a.as_str() == "Alpha_1'", "UpperIdent as_str")?;
+    let up_unit = UpperIdent::unit_ctor();
+    let up_nil = UpperIdent::nil_ctor();
+    let up_cons = UpperIdent::cons_ctor();
+    check(
+        up_a.as_str() == "Alpha_1'"
+            && up_unit.as_str() == "()"
+            && up_nil.as_str() == "[]"
+            && up_cons.as_str() == "( :: )",
+        "UpperIdent as_str and special ctors",
+    )?;
     check_ord_hash(&up_a, &up_b)?;
     for bad_up in ["", "lower", "Λreek", "A-bad"] {
         check(UpperIdent::new(bad_up).is_err(), "bad UpperIdent")?;
@@ -1713,8 +1728,10 @@ fn wasm_opt_and_bindings_modes_cover_all_branches() -> OlangResult<()> {
             && auto_opt
                 .resolve_binaryen_level_flag(OptimizationLevel::O1)
                 .is_none()
-            && auto_opt.resolve_binaryen_level_flag(OptimizationLevel::O2) == Some("-O2")
-            && auto_opt.resolve_binaryen_level_flag(OptimizationLevel::O3) == Some("-O3")
+            && auto_opt
+                .resolve_binaryen_level_flag(OptimizationLevel::O2)
+                .is_none()
+            && auto_opt.resolve_binaryen_level_flag(OptimizationLevel::O3) == Some("-O2")
             && auto_opt != WasmOptMode::Oz
             && WasmOptMode::from_cli_value("O9").is_err(),
         "WasmOptMode auto and error",
@@ -1751,4 +1768,290 @@ fn wasm_opt_and_bindings_modes_cover_all_branches() -> OlangResult<()> {
             && !format!("{bm_dis:?}{bm_both1:?}").is_empty(),
         "WasmBindingsMode transitions",
     )
+}
+
+/// Exercises `ArtifactExtensionPolicy`, `PackModulePrefix`, and `CAbiBlockTag`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn phase1a_artifact_pack_and_cabi_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{ArtifactExtensionPolicy, CAbiBlockTag, PackModulePrefix};
+    use std::hash::{Hash as _, Hasher as _};
+
+    let std_pol = ArtifactExtensionPolicy::default();
+    let ol_pol = ArtifactExtensionPolicy::ExplicitOlangExtensions;
+    let mut pol_hasher = std::collections::hash_map::DefaultHasher::new();
+    std_pol.hash(&mut pol_hasher);
+    ol_pol.hash(&mut pol_hasher);
+    let _ = pol_hasher.finish();
+    check(
+        std_pol == ArtifactExtensionPolicy::StandardOcamlExtensions
+            && std_pol.cmi_extension() == "cmi"
+            && std_pol.cmx_extension() == "cmx"
+            && std_pol.cmxa_extension() == "cmxa"
+            && std_pol.cmxs_extension() == "cmxs"
+            && std_pol.cmt_extension() == "cmt"
+            && std_pol.cmti_extension() == "cmti"
+            && std_pol.cmo_extension() == "cmo"
+            && std_pol.cma_extension() == "cma"
+            && std_pol.cmi_lookup_order() == ["cmi", "ocmi"]
+            && std_pol.cmx_lookup_order() == ["cmx", "ocmx"]
+            && ol_pol.cmi_extension() == "ocmi"
+            && ol_pol.cmx_extension() == "ocmx"
+            && ol_pol.cmxa_extension() == "ocmxa"
+            && ol_pol.cmxs_extension() == "cmxs"
+            && ol_pol.cmt_extension() == "ocmt"
+            && ol_pol.cmti_extension() == "ocmti"
+            && ol_pol.cmo_extension() == "ocmo"
+            && ol_pol.cma_extension() == "ocma"
+            && ol_pol.cmi_lookup_order() == ["ocmi", "cmi"]
+            && ol_pol.cmx_lookup_order() == ["ocmx", "cmx"]
+            && clone_val(&std_pol) != ol_pol
+            && !format!("{std_pol:?}{ol_pol:?}").is_empty(),
+        "ArtifactExtensionPolicy",
+    )?;
+
+    let pack_single = PackModulePrefix::new("Mylib")?;
+    let pack_nested = PackModulePrefix::new("Outer.Inner")?;
+    let helper = UpperIdent::new("Helper")?;
+    check_ord_hash(&pack_single, &pack_nested)?;
+    check(
+        pack_single.as_dotted_str() == "Mylib"
+            && pack_single.as_mangled_prefix() == "Mylib"
+            && pack_nested.as_dotted_str() == "Outer.Inner"
+            && pack_nested.as_mangled_prefix() == "Outer__Inner"
+            && pack_nested.qualify_unit(&helper) == "Outer__Inner__Helper",
+        "PackModulePrefix",
+    )?;
+    for bad_pack in ["", "lower", "Outer..Inner", "Outer.lower", ".Top", "Top."] {
+        check(PackModulePrefix::new(bad_pack).is_err(), bad_pack)?;
+    }
+
+    check(CAbiBlockTag::new(256).is_err(), "tag_t > 255 rejected")?;
+    let c_tag0 = CAbiBlockTag::new(0)?;
+    let c_tag_dbl = CAbiBlockTag::from_block_tag(BlockTag::Double);
+    check_ord_hash(&c_tag0, &c_tag_dbl)?;
+    check(
+        c_tag0.as_c_uint() == 0
+            && c_tag0.to_byte() == 0
+            && c_tag0.to_block_tag() == BlockTag::Structured(0)
+            && c_tag_dbl.as_c_uint() == 253
+            && c_tag_dbl.to_block_tag() == BlockTag::Double,
+        "CAbiBlockTag",
+    )
+}
+
+/// Exercises `ArbitraryRootBitmap` inline (`< 64`) and spilled (`>= 64`) root slot operations.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn phase1a_arbitrary_root_bitmap_covers_all_branches() -> OlangResult<()> {
+    use olang_types::ArbitraryRootBitmap;
+    use std::hash::{Hash as _, Hasher as _};
+
+    let mut bm = ArbitraryRootBitmap::new();
+    check(
+        bm.is_empty()
+            && bm.count_ones() == 0
+            && bm.to_words_le() == vec![0]
+            && ArbitraryRootBitmap::from_words_le(&[]).is_empty(),
+        "empty ArbitraryRootBitmap",
+    )?;
+    bm.clear_slot(500);
+    bm.set_slot(0);
+    bm.set_slot(63);
+    check(
+        !bm.is_empty()
+            && bm.contains_slot(0)
+            && bm.contains_slot(63)
+            && !bm.contains_slot(1)
+            && !bm.contains_slot(64),
+        "inline ArbitraryRootBitmap",
+    )?;
+    bm.set_slot(130);
+    bm.set_slot(65);
+    let mut bm_hasher = std::collections::hash_map::DefaultHasher::new();
+    bm.hash(&mut bm_hasher);
+    let _ = bm_hasher.finish();
+    check(
+        bm.count_ones() == 4
+            && bm.contains_slot(65)
+            && bm.contains_slot(130)
+            && !bm.contains_slot(66)
+            && !bm.contains_slot(300)
+            && bm.set_slots() == vec![0, 63, 65, 130],
+        "spilled ArbitraryRootBitmap >= 64 slots",
+    )?;
+    let words = bm.to_words_le();
+    let roundtrip = ArbitraryRootBitmap::from_words_le(&words);
+    check(
+        roundtrip == bm && clone_val(&bm) == roundtrip && !format!("{bm:?}").is_empty(),
+        "ArbitraryRootBitmap words roundtrip",
+    )?;
+    bm.clear_slot(63);
+    bm.clear_slot(130);
+    bm.clear_slot(65);
+    bm.clear_slot(0);
+    let trimmed_from_trailing = ArbitraryRootBitmap::from_words_le(&[0, 0, 0]);
+    check(
+        bm.is_empty() && bm == trimmed_from_trailing && bm != roundtrip,
+        "ArbitraryRootBitmap canonical trim",
+    )
+}
+
+/// Exercises `Utf16LineCol` and `Utf16Span` UTF-8 <-> UTF-16 conversions across BMP and astral codepoints.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn phase1a_utf16_spans_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{Utf16LineCol, Utf16Span};
+    use std::hash::{Hash as _, Hasher as _};
+
+    let doc = "aλ🦀\r\nz";
+    let p0 = Utf16LineCol::default();
+    let p_crab_after = Utf16LineCol::from_utf8_offset(doc, ByteOffset::new(7))?;
+    let p_line2_end = Utf16LineCol::from_utf8_offset(doc, ByteOffset::new(doc.len()))?;
+    check_ord_hash(&p0, &p_crab_after)?;
+    check(
+        p0 == Utf16LineCol::new(0, 0)
+            && p_crab_after == Utf16LineCol::new(0, 4)
+            && p_crab_after.line() == 0
+            && p_crab_after.character_utf16() == 4
+            && p_line2_end == Utf16LineCol::new(1, 1)
+            && p0.to_utf8_offset(doc)? == ByteOffset::new(0)
+            && p_crab_after.to_utf8_offset(doc)? == ByteOffset::new(7)
+            && p_line2_end.to_utf8_offset(doc)? == ByteOffset::new(doc.len()),
+        "Utf16LineCol <-> ByteOffset with BMP, astral surrogate, and CRLF",
+    )?;
+    check(
+        Utf16LineCol::from_utf8_offset(doc, ByteOffset::new(2)).is_err()
+            && Utf16LineCol::from_utf8_offset(doc, ByteOffset::new(99)).is_err()
+            && Utf16LineCol::new(0, 3).to_utf8_offset(doc).is_err()
+            && Utf16LineCol::new(0, 9).to_utf8_offset(doc).is_err()
+            && Utf16LineCol::new(1, 9).to_utf8_offset(doc).is_err()
+            && Utf16LineCol::new(5, 0).to_utf8_offset(doc).is_err(),
+        "Utf16LineCol invalid boundary errors",
+    )?;
+
+    let empty_u16 = Utf16Span::default();
+    let u16_span = Utf16Span::from_utf8_span(
+        doc,
+        SourceSpan::new(ByteOffset::new(1), ByteOffset::new(10))?,
+    )?;
+    let mut u16_hasher = std::collections::hash_map::DefaultHasher::new();
+    u16_span.hash(&mut u16_hasher);
+    let _ = u16_hasher.finish();
+    check(
+        empty_u16.is_empty()
+            && Utf16Span::new(Utf16LineCol::new(0, 2), Utf16LineCol::new(0, 4))?.start()
+                == Utf16LineCol::new(0, 2)
+            && !Utf16Span::new(Utf16LineCol::new(0, 2), Utf16LineCol::new(0, 4))?.is_empty()
+            && !u16_span.is_empty()
+            && u16_span.end() == Utf16LineCol::new(1, 1)
+            && u16_span.to_utf8_span(doc)?
+                == SourceSpan::new(ByteOffset::new(1), ByteOffset::new(10))?
+            && clone_val(&u16_span) != empty_u16
+            && Utf16Span::new(p_line2_end, p0).is_err()
+            && Utf16Span::from_utf8_span(
+                doc,
+                SourceSpan::new(ByteOffset::new(2), ByteOffset::new(7))?,
+            )
+            .is_err()
+            && Utf16Span::from_utf8_span(
+                doc,
+                SourceSpan::new(ByteOffset::new(0), ByteOffset::new(99))?,
+            )
+            .is_err()
+            && Utf16Span::new(Utf16LineCol::new(0, 3), Utf16LineCol::new(0, 4))?
+                .to_utf8_span(doc)
+                .is_err()
+            && Utf16Span::new(Utf16LineCol::new(0, 0), Utf16LineCol::new(0, 9))?
+                .to_utf8_span(doc)
+                .is_err()
+            && !format!("{u16_span:?}").is_empty(),
+        "Utf16Span conversions and error branches",
+    )
+}
+
+/// Exercises `VmStepFuel`, `VmFuelTracker`, and zero-sized phantom typestate markers.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn phase1a_vm_fuel_and_typestates_cover_all_branches() -> OlangResult<()> {
+    use olang_types::{
+        VmFuelTracker, VmStepFuel,
+        typestates::{
+            AssumptionsVerifiedCmiState, ChecksumVerifiedCmiState, FiberClaimedByTargetDomainState,
+            FiberDomainPtrRefreshedState, FiberUnclaimedState, HydratedCmiState,
+            MajorGcConcurrentMarkSatbState, MajorGcConcurrentSweepState,
+            MajorGcEphemeronRemarkStwState, MajorGcEvacuatingCompactionState, MajorGcIdleState,
+            MajorGcRootSnapshotStwState, PluginDigestsVerifiedState, PluginInitializedState,
+            PluginRawPathState, PluginSectionsRegisteredState, RawCmiState,
+        },
+    };
+    use std::hash::{Hash as _, Hasher as _};
+
+    check(VmStepFuel::bounded(0).is_err(), "0 fuel rejected")?;
+    let unb = VmStepFuel::default();
+    let bnd = VmStepFuel::bounded(2)?;
+    let mut fuel_hasher = std::collections::hash_map::DefaultHasher::new();
+    unb.hash(&mut fuel_hasher);
+    bnd.hash(&mut fuel_hasher);
+    let _ = fuel_hasher.finish();
+    check(
+        unb == VmStepFuel::Unbounded
+            && unb.max_steps().is_none()
+            && bnd.max_steps() == Some(2)
+            && clone_val(&unb) != bnd
+            && !format!("{unb:?}{bnd:?}").is_empty(),
+        "VmStepFuel",
+    )?;
+    let mut tr_unb = VmFuelTracker::from_policy(unb);
+    tr_unb.consume_step("repl")?;
+    let mut tr_bnd = VmFuelTracker::from_policy(bnd);
+    tr_bnd.consume_step("prog.cmo")?;
+    tr_bnd.consume_step("prog.cmo")?;
+    check(
+        tr_unb.steps_executed() == 1
+            && tr_bnd.steps_executed() == 2
+            && clone_val(&tr_unb) != tr_bnd
+            && tr_bnd.consume_step("prog.cmo").is_err()
+            && !format!("{tr_bnd:?}").is_empty(),
+        "VmFuelTracker bounded exhaustion",
+    )?;
+
+    macro_rules! verify_zst_marker {
+        ($t:ty) => {{
+            let m = <$t>::default();
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            m.hash(&mut h);
+            let _ = h.finish();
+            check(
+                m == clone_val(&m) && !format!("{m:?}").is_empty(),
+                stringify!($t),
+            )?;
+        }};
+    }
+    verify_zst_marker!(RawCmiState);
+    verify_zst_marker!(ChecksumVerifiedCmiState);
+    verify_zst_marker!(AssumptionsVerifiedCmiState);
+    verify_zst_marker!(HydratedCmiState);
+    verify_zst_marker!(MajorGcIdleState);
+    verify_zst_marker!(MajorGcRootSnapshotStwState);
+    verify_zst_marker!(MajorGcConcurrentMarkSatbState);
+    verify_zst_marker!(MajorGcEphemeronRemarkStwState);
+    verify_zst_marker!(MajorGcConcurrentSweepState);
+    verify_zst_marker!(MajorGcEvacuatingCompactionState);
+    verify_zst_marker!(FiberUnclaimedState);
+    verify_zst_marker!(FiberClaimedByTargetDomainState);
+    verify_zst_marker!(FiberDomainPtrRefreshedState);
+    verify_zst_marker!(PluginRawPathState);
+    verify_zst_marker!(PluginDigestsVerifiedState);
+    verify_zst_marker!(PluginSectionsRegisteredState);
+    verify_zst_marker!(PluginInitializedState);
+    Ok(())
 }

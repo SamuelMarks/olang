@@ -18,15 +18,20 @@ pub mod paths;
 pub mod provenance;
 /// 1-based line/column numbers and byte-offset source spans.
 pub mod span;
+/// Zero-sized phantom typestate markers for `.cmi` loading, Major GC, fibers, and `Dynlink`.
+pub mod typestates;
 /// Strongly typed WebAssembly target profiles, memory bounds, feature sets, and execution modes.
 pub mod wasm;
 
 pub use compiler::{
-    AllocPlacement, ArrayStorageKind, ArtifactNamingConvention, BoundsCheckMode, CCompilerFlavor,
-    EffectFusionKind, GcLeafStatus, LlvmCallingConv, MsvcCrtLinkage, NativeLinkerFlavor,
-    ObjectContainerFormat, PgoMode, ScalarEqHint, StaticArchiverFlavor, TargetAbiEnv,
-    TargetArchFamily, TargetCpuPolicy,
+    AllocPlacement, ArrayStorageKind, ArtifactExtensionPolicy, ArtifactNamingConvention,
+    BoundsCheckMode, CCompilerFlavor, EffectFusionKind, GcLeafStatus, LlvmCallingConv,
+    MsvcCrtLinkage, NativeLinkerFlavor, ObjectContainerFormat, PackModulePrefix, PgoMode,
+    ScalarEqHint, StaticArchiverFlavor, TargetAbiEnv, TargetArchFamily, TargetCpuPolicy,
 };
+pub use modes::{VmFuelTracker, VmStepFuel};
+pub use ocaml_abi::{ArbitraryRootBitmap, CAbiBlockTag};
+pub use span::{Utf16LineCol, Utf16Span};
 pub use wasm::{
     PointerBitWidth, WASM_PAGE_SIZE_BYTES, WASM32_MAX_PAGES, WASM64_MAX_PAGES, WasmBindingsMode,
     WasmEhMode, WasmExecModel, WasmFeatureFlag, WasmFeatureSet, WasmFiberMode, WasmMemoryBounds,

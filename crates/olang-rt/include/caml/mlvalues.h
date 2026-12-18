@@ -41,9 +41,9 @@ typedef unsigned int tag_t;
 /** Imports a C function declaration from WebAssembly module `mod` and field `name`. */
 #define OLANG_WASM_IMPORT(mod, name) __attribute__((import_module(mod), import_name(name)))
 #else
-/** No-op WebAssembly export attribute on non-Wasm native targets. */
+/** No-op WebAssembly export attribute for `name` on non-Wasm native targets. */
 #define OLANG_WASM_EXPORT(name)
-/** No-op WebAssembly import attribute on non-Wasm native targets. */
+/** No-op WebAssembly import attribute for `mod` and `name` on non-Wasm native targets. */
 #define OLANG_WASM_IMPORT(mod, name)
 #endif
 
@@ -88,9 +88,9 @@ typedef unsigned int tag_t;
 #define Val_false Val_int(0)
 /** OCaml `true` constant (`Val_int(1)`). */
 #define Val_true Val_int(1)
-/** Encodes C boolean truthiness into OCaml `bool`. */
+/** Encodes C boolean truthiness `x` into OCaml `bool`. */
 #define Val_bool(x) ((x) ? Val_true : Val_false)
-/** Decodes OCaml `bool` into C `0` or `1`. */
+/** Decodes OCaml `bool` `x` into C `0` or `1`. */
 #define Bool_val(x) Int_val(x)
 /** OCaml `None` constant constructor (`Val_int(0)`). */
 #define Val_none Val_int(0)
@@ -107,6 +107,20 @@ typedef unsigned int tag_t;
 #define Wosize_val(v) Wosize_hd(Hd_val(v))
 /** Returns the 8-bit tag of heap block `v`. */
 #define Tag_val(v) Tag_hd(Hd_val(v))
+/** Converts payload word count `w` into total block word size including the 1-word header (`w + 1`). */
+#define Whsize_wosize(w) ((mlsize_t)(w) + (mlsize_t)1)
+/** Converts total block word size `w` (including header) back to payload `wosize` (`w - 1`). */
+#define Wosize_whsize(w) ((mlsize_t)(w) - (mlsize_t)1)
+/** Returns total word size (header + payload) of header `hd`. */
+#define Whsize_hd(hd) Whsize_wosize(Wosize_hd(hd))
+/** Returns total word size (header + payload) of heap block `v`. */
+#define Whsize_val(v) Whsize_hd(Hd_val(v))
+/** Converts payload word count `w` into payload byte size (`w * sizeof(value)`). */
+#define Bosize_wosize(w) ((mlsize_t)(w) * (mlsize_t)sizeof(value))
+/** Returns payload byte size of header `hd`. */
+#define Bosize_hd(hd) Bosize_wosize(Wosize_hd(hd))
+/** Returns payload byte size of heap block `v`. */
+#define Bosize_val(v) Bosize_hd(Hd_val(v))
 
 /** Accesses lvalue word slot `i` (`0`-based) inside structured heap block `x`. */
 #define Field(x, i) (((value *)(uintptr_t)(x))[i])
@@ -115,6 +129,10 @@ typedef unsigned int tag_t;
 /** Accesses unsigned byte `i` inside a string/bytes block `x`. */
 #define Byte_u(x, i) (((unsigned char *)(uintptr_t)(x))[i])
 
+/** In-flight `Lazy.t` suspension block tag (`244`). */
+#define Forcing_tag 244U
+/** Continuation fiber handle block tag (`245`). */
+#define Cont_tag 245U
 /** Maximum structured GC-scanned constructor tag (`245`). */
 #define Last_scan_tag 245U
 /** Unevaluated lazy thunk tag (`246`). */
@@ -148,6 +166,10 @@ typedef unsigned int tag_t;
 #define Double_flat_field(v, i) (((const double *)(uintptr_t)(v))[i])
 /** Writes `d` to element `i` of a flat `Double_array_tag` block `v`. */
 #define Store_double_flat_field(v, i, d) (((double *)(uintptr_t)(v))[i] = (d))
+/** Legacy `<caml/mlvalues.h>` macro reading `double` element `i` of `Double_array_tag` block `v`. */
+#define Double_field(v, i) Double_flat_field((v), (i))
+/** Legacy `<caml/mlvalues.h>` macro storing `d` into `double` element `i` of `Double_array_tag` block `v`. */
+#define Store_double_field(v, i, d) Store_double_flat_field((v), (i), (d))
 
 /** Returns a `const char *` view of OCaml `string` block `v`. */
 #define String_val(v) ((const char *)(uintptr_t)(v))
@@ -164,11 +186,57 @@ typedef unsigned int tag_t;
 #define Nativeint_val(v) (*((const intnat *)Data_custom_val(v)))
 
 /**
+ * @brief Returns the canonical preallocated zero-word atom block for 8-bit `tag`.
+ * @param tag Zero-length block header tag (`0..=255`).
+ * @return Static zero-word `Atom(tag)` `value`.
+ */
+CAMLextern value caml_atom(tag_t tag);
+
+/** Evaluates to the canonical zero-word `Atom` block for `tag` (`wosize == 0`). */
+#define Atom(tag) (caml_atom((tag_t)(tag)))
+
+/**
  * @brief Computes the exact byte length of an OCaml `String_tag` block.
  * @param s Heap block with `Tag_val(s) == String_tag`.
  * @return Exact byte length excluding trailing padding and NUL terminator.
  */
 CAMLextern mlsize_t caml_string_length(value s);
+
+/**
+ * @brief Tests whether OCaml `String_tag` `s` contains no interior NUL byte before `caml_string_length(s)`.
+ * @param s Heap block with `Tag_val(s) == String_tag`.
+ * @return `1` if NUL-free across its logical byte length, `0` otherwise.
+ */
+CAMLextern int caml_string_is_c_safe(value s);
+
+/**
+ * @brief Returns the element count of an OCaml array `array` (uniform or flat `Double_array_tag`).
+ * @param array OCaml array `value`.
+ * @return Number of elements (`mlsize_t`).
+ */
+CAMLextern mlsize_t caml_array_length(value array);
+
+/**
+ * @brief Reports whether `array` uses flat unboxed `Double_array_tag` storage (`1` yes, `0` no).
+ * @param array OCaml array `value`.
+ * @return `1` when `Is_block(array) && Tag_val(array) == Double_array_tag`, else `0`.
+ */
+CAMLextern int caml_is_double_array(value array);
+
+/**
+ * @brief Hashes NUL-terminated polymorphic-variant constructor name `tag` (`\`Tag`) into its tagged `value`.
+ * @param tag NUL-terminated variant constructor name without leading backtick.
+ * @return Tagged 31-bit polymorphic-variant hash `value`.
+ */
+CAMLextern value caml_hash_variant(const char *tag);
+
+/**
+ * @brief Resolves public method `tag` (`caml_hash_variant`) on object `obj` (`(value)0` if absent).
+ * @param obj OCaml `Object_tag` instance `value`.
+ * @param tag Tagged method hash returned by `caml_hash_variant`.
+ * @return Method closure `value`, or `(value)0` when `obj` has no matching method.
+ */
+CAMLextern value caml_get_public_method(value obj, value tag);
 
 #ifdef __cplusplus
 }

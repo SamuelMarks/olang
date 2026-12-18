@@ -109,6 +109,7 @@ fn mk_str(s: &str) -> i64 {
 /// # Returns
 /// Raw `i64` result word.
 fn call_prim(prim: &str, params: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let name = mk_str(prim);
     let n = i64::try_from(params.len()).unwrap_or(0);
     let p = if params.is_empty() {
@@ -828,7 +829,7 @@ fn exercise_custom_serialize_deserialize_and_oo_id() -> OlangResult<()> {
         // `caml_fresh_oo_id` and `caml_set_oo_id`:
         let id1 = caml_fresh_oo_id(tag_int(0));
         let id2 = caml_fresh_oo_id(tag_int(0));
-        let obj = from_c_val(caml_alloc_shr(2, BlockTag::Object.to_byte()));
+        let obj = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Object.to_byte())));
         write_block_words_unchecked(
             obj,
             &[tag_int(0).cast_unsigned(), tag_int(7).cast_unsigned()],
@@ -860,7 +861,7 @@ fn exercise_infix_closures_and_code_pointer_table() -> OlangResult<()> {
     unsafe {
         let packed_info = (((5_u64 << 32) | 1_u64) << 1) | 1_u64;
         let infix_hdr = GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Infix).raw();
-        let enclosing = from_c_val(caml_alloc_shr(6, BlockTag::Closure.to_byte()));
+        let enclosing = from_c_val(caml_alloc_shr(6, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(
             enclosing,
             &[
@@ -1568,7 +1569,7 @@ fn exercise_marshal_and_intext_adversarial_edges() -> OlangResult<()> {
     let mut heap = MajorHeap::new(HostMemoryPort);
     // SAFETY: Exercising `caml_set_oo_id` on immediate + 1-word block, null custom registration, and null/0-len block serialize/deserialize.
     unsafe {
-        let one_blk = caml_alloc_shr(1, BlockTag::Object.to_byte());
+        let one_blk = caml_alloc_shr(1, u32::from(BlockTag::Object.to_byte()));
         check(
             caml_set_oo_id(tag_int(5)) == tag_int(5) && caml_set_oo_id(one_blk) == one_blk,
             "caml_set_oo_id non-2-word guards",

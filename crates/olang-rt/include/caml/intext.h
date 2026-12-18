@@ -25,11 +25,11 @@ extern "C" {
 
 /** Serializes `val` to output channel `chan` with `flags` (`Marshal.to_channel`). */
 CAMLextern value caml_output_value(value chan, value val, value flags);
-/** Serializes `val` into a newly allocated `Bytes` buffer (`Marshal.to_bytes`). */
+/** Serializes `val` with `flags` into a newly allocated `Bytes` buffer (`Marshal.to_bytes`). */
 CAMLextern value caml_output_value_to_bytes(value val, value flags);
-/** Serializes `val` into an immutable `string` (`Marshal.to_string`). */
+/** Serializes `val` with `flags` into an immutable `string` (`Marshal.to_string`). */
 CAMLextern value caml_output_value_to_string(value val, value flags);
-/** Serializes `val` into `buff[ofs .. ofs + len)` (`Marshal.to_buffer`). */
+/** Serializes `val` with `flags` into `buff[ofs .. ofs + len)` (`Marshal.to_buffer`). */
 CAMLextern value caml_output_value_to_buffer(value buff, value ofs, value len, value val, value flags);
 
 /** Deserializes one `Marshal` value from input channel `chan` (`Marshal.from_channel`). */
@@ -41,17 +41,17 @@ CAMLextern value caml_input_value_from_string(value str, value ofs);
 /** Computes the payload byte size following the 20-byte `Marshal` header at `buff[ofs]`. */
 CAMLextern value caml_marshal_data_size(value buff, value ofs);
 
-/** Appends a 1-byte integer to the active custom serialization stream. */
+/** Appends 1-byte integer `v` to the active custom serialization stream. */
 CAMLextern void caml_serialize_int_1(int v);
-/** Appends a big-endian 2-byte integer to the active custom serialization stream. */
+/** Appends big-endian 2-byte integer `v` to the active custom serialization stream. */
 CAMLextern void caml_serialize_int_2(int v);
-/** Appends a big-endian 4-byte integer to the active custom serialization stream. */
+/** Appends big-endian 4-byte integer `v` to the active custom serialization stream. */
 CAMLextern void caml_serialize_int_4(int32_t v);
-/** Appends a big-endian 8-byte integer to the active custom serialization stream. */
+/** Appends big-endian 8-byte integer `v` to the active custom serialization stream. */
 CAMLextern void caml_serialize_int_8(int64_t v);
-/** Appends an IEEE-754 32-bit `float` in big-endian order. */
+/** Appends an IEEE-754 32-bit `float` `v` in big-endian order. */
 CAMLextern void caml_serialize_float_4(float v);
-/** Appends an IEEE-754 64-bit `double` in big-endian order. */
+/** Appends an IEEE-754 64-bit `double` `v` in big-endian order. */
 CAMLextern void caml_serialize_float_8(double v);
 /** Appends `len` 1-byte elements from `data`. */
 CAMLextern void caml_serialize_block_1(const void *data, intnat len);

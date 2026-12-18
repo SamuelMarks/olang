@@ -404,3 +404,257 @@ impl ClosureArity {
         self.0.get()
     }
 }
+
+/// ABI-compatible `<caml/mlvalues.h>` C `tag_t` (`typedef unsigned int tag_t`) constrained to `0..=255`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CAbiBlockTag(u32);
+
+impl CAbiBlockTag {
+    /// Maximum legal 8-bit OCaml heap block tag (`255`, `Custom_tag`).
+    pub const MAX_TAG: u32 = 255;
+
+    /// Validates a C `unsigned int` `tag_t` argument (`0..=255`).
+    ///
+    /// # Arguments
+    /// * `raw` - Raw 32-bit unsigned integer passed across the C FFI (`caml_alloc*`).
+    ///
+    /// # Returns
+    /// Validated [`CAbiBlockTag`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if `raw > 255`.
+    pub fn new(raw: u32) -> OlangResult<Self> {
+        if raw > Self::MAX_TAG {
+            return Err(OlangError::InvalidDomainValue {
+                type_name: "CAbiBlockTag",
+                rejected_value: raw.to_string(),
+                constraint: "C ABI tag_t must be in 0..=255",
+            });
+        }
+        Ok(Self(raw))
+    }
+
+    /// Widens a typed [`BlockTag`] into its C ABI `tag_t` (`u32`) representation.
+    ///
+    /// # Arguments
+    /// * `tag` - Typed OCaml [`BlockTag`].
+    ///
+    /// # Returns
+    /// Corresponding [`CAbiBlockTag`].
+    #[must_use]
+    pub const fn from_block_tag(tag: BlockTag) -> Self {
+        Self(u32::from_le_bytes([tag.to_byte(), 0, 0, 0]))
+    }
+
+    /// Converts this validated C ABI tag into a typed [`BlockTag`].
+    ///
+    /// # Returns
+    /// Decoded [`BlockTag`].
+    #[must_use]
+    pub const fn to_block_tag(self) -> BlockTag {
+        BlockTag::from_byte(self.to_byte())
+    }
+
+    /// Returns the 32-bit unsigned C `tag_t` value (`0..=255`).
+    ///
+    /// # Returns
+    /// `u32` matching `core::ffi::c_uint`.
+    #[must_use]
+    pub const fn as_c_uint(self) -> u32 {
+        self.0
+    }
+
+    /// Extracts the low 8-bit header tag byte (`0..=255`).
+    ///
+    /// # Returns
+    /// `u8` tag byte.
+    #[must_use]
+    pub const fn to_byte(self) -> u8 {
+        let [low_byte, ..] = self.0.to_le_bytes();
+        low_byte
+    }
+}
+
+/// Arbitrary-width GC frame root slot bitset supporting `>= 64` live stack roots without truncation.
+///
+/// Slots `0..64` reside inline in `inline_word0` with zero heap allocation; higher slots (`>= 64`)
+/// spill dynamically into canonicalized 64-bit words (trailing zero words are always trimmed so
+/// structural equality and hashing remain exact).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub struct ArbitraryRootBitmap {
+    /// Bitmask for root slots `0..64`.
+    inline_word0: u64,
+    /// Canonicalized spill words for slots `64..` (`spill_words[k]` covers `[64*(k+1), 64*(k+2))`).
+    spill_words: Vec<u64>,
+}
+
+impl ArbitraryRootBitmap {
+    /// Constructs an empty [`ArbitraryRootBitmap`] with zero live root slots marked.
+    ///
+    /// # Returns
+    /// Empty [`ArbitraryRootBitmap`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Constructs a canonicalized [`ArbitraryRootBitmap`] from little-endian 64-bit mask words.
+    ///
+    /// # Arguments
+    /// * `words` - Slice of 64-bit root bitmask words (`words[0]` covers slots `0..64`, etc.).
+    ///
+    /// # Returns
+    /// Canonicalized [`ArbitraryRootBitmap`].
+    #[must_use]
+    pub fn from_words_le(words: &[u64]) -> Self {
+        let inline_word0 = words.first().copied().unwrap_or(0);
+        let spill_words = words.get(1..).unwrap_or(&[]).to_vec();
+        let mut bitmap = Self {
+            inline_word0,
+            spill_words,
+        };
+        bitmap.trim_trailing_zero_spills();
+        bitmap
+    }
+
+    /// Marks root `slot` (`0..usize::MAX`) as live without shift overflow.
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based GC frame slot index.
+    pub fn set_slot(&mut self, slot: usize) {
+        let (word_idx, mask) = Self::slot_coords(slot);
+        if word_idx == 0 {
+            self.inline_word0 |= mask;
+        } else {
+            let spill_idx = word_idx.saturating_sub(1);
+            while self.spill_words.len() <= spill_idx {
+                self.spill_words.push(0);
+            }
+            for (idx, word) in self.spill_words.iter_mut().enumerate() {
+                if idx == spill_idx {
+                    *word |= mask;
+                }
+            }
+        }
+    }
+
+    /// Clears root `slot` and re-canonicalizes trailing zero spill words.
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based GC frame slot index to clear.
+    pub fn clear_slot(&mut self, slot: usize) {
+        let (word_idx, mask) = Self::slot_coords(slot);
+        if word_idx == 0 {
+            self.inline_word0 &= !mask;
+        } else {
+            let spill_idx = word_idx.saturating_sub(1);
+            if let Some(word) = self.spill_words.get_mut(spill_idx) {
+                *word &= !mask;
+            }
+            self.trim_trailing_zero_spills();
+        }
+    }
+
+    /// Queries whether root `slot` is currently marked live.
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based GC frame slot index.
+    ///
+    /// # Returns
+    /// `true` iff bit `slot` is set.
+    #[must_use]
+    pub fn contains_slot(&self, slot: usize) -> bool {
+        let (word_idx, mask) = Self::slot_coords(slot);
+        if word_idx == 0 {
+            (self.inline_word0 & mask) != 0
+        } else {
+            self.spill_words
+                .get(word_idx.saturating_sub(1))
+                .is_some_and(|&word| (word & mask) != 0)
+        }
+    }
+
+    /// Counts the total number of live root slots across inline and spilled words.
+    ///
+    /// # Returns
+    /// Total set bit count (`u32`).
+    #[must_use]
+    pub fn count_ones(&self) -> u32 {
+        let mut total = self.inline_word0.count_ones();
+        for &word in &self.spill_words {
+            total = total.saturating_add(word.count_ones());
+        }
+        total
+    }
+
+    /// Reports whether zero root slots are marked live.
+    ///
+    /// # Returns
+    /// `true` iff no bits are set.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.inline_word0 == 0 && self.spill_words.is_empty()
+    }
+
+    /// Exports little-endian 64-bit words (`>= 1` word, starting with slots `0..64`).
+    ///
+    /// # Returns
+    /// Vector of 64-bit bitmask words suitable for frametable/IR serialization.
+    #[must_use]
+    pub fn to_words_le(&self) -> Vec<u64> {
+        let mut words = Vec::with_capacity(self.spill_words.len().saturating_add(1));
+        words.push(self.inline_word0);
+        words.extend_from_slice(&self.spill_words);
+        words
+    }
+
+    /// Collects all marked root slot indices in ascending order.
+    ///
+    /// # Returns
+    /// Sorted `Vec<usize>` of live root slot indices.
+    #[must_use]
+    pub fn set_slots(&self) -> Vec<usize> {
+        let mut slots = Vec::new();
+        Self::collect_word_bits(0, self.inline_word0, &mut slots);
+        for (idx, &word) in self.spill_words.iter().enumerate() {
+            let base = idx.saturating_add(1).saturating_mul(64);
+            Self::collect_word_bits(base, word, &mut slots);
+        }
+        slots
+    }
+
+    /// Computes `(word_index, single_bit_u64_mask)` for `slot` without shift overflow.
+    ///
+    /// # Arguments
+    /// * `slot` - Zero-based slot index.
+    ///
+    /// # Returns
+    /// `(word_index, bit_mask)` pair.
+    const fn slot_coords(slot: usize) -> (usize, u64) {
+        let word_idx = slot >> 6;
+        let [low_byte, ..] = slot.to_le_bytes();
+        let bit_mask = 1_u64.wrapping_shl(u32::from_le_bytes([low_byte & 63, 0, 0, 0]));
+        (word_idx, bit_mask)
+    }
+
+    /// Appends set bit positions in `word` offset by `base_slot` to `out`.
+    ///
+    /// # Arguments
+    /// * `base_slot` - Starting slot index of `word`.
+    /// * `word` - 64-bit mask word to scan.
+    /// * `out` - Destination slot index buffer.
+    fn collect_word_bits(base_slot: usize, mut word: u64, out: &mut Vec<usize>) {
+        while word != 0 {
+            let tz = usize::try_from(word.trailing_zeros()).unwrap_or(0);
+            out.push(base_slot.saturating_add(tz));
+            word &= word.wrapping_sub(1);
+        }
+    }
+
+    /// Pops trailing zero words from `spill_words` to maintain canonical equality representation.
+    fn trim_trailing_zero_spills(&mut self) {
+        while self.spill_words.last().copied() == Some(0) {
+            let _ = self.spill_words.pop();
+        }
+    }
+}

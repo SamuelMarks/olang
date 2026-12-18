@@ -316,7 +316,10 @@ pub fn parse_wasm_export_attr(
     match &attr.payload {
         AttrPayload::Empty => (!default_name.is_empty()).then(|| default_name.to_owned()),
         AttrPayload::Expr(eid) => extract_attr_string_const(ast, *eid).filter(|s| !s.is_empty()),
-        AttrPayload::Type(_) => None,
+        AttrPayload::Type(_)
+        | AttrPayload::Structure(_)
+        | AttrPayload::Signature(_)
+        | AttrPayload::Pattern { .. } => None,
     }
 }
 
@@ -387,32 +390,65 @@ const fn classify_prim_wasm_kind(prim: PrimTy) -> WasmAbiValueKind {
     }
 }
 
-/// Classifies a nominal [`StampId`] (unwrapping `[@@unboxed]` single-field wrappers) into [`WasmAbiValueKind`].
+/// Maximum recursion depth when unwrapping nested `[@@unboxed]` single-field wrappers for Wasm ABI.
+const MAX_WASM_UNBOXED_DEPTH: u8 = 16;
+
+/// Classifies a nominal [`StampId`] (unwrapping monomorphic and polymorphic `[@@unboxed]` single-field wrappers) into [`WasmAbiValueKind`].
 ///
 /// # Arguments
 /// * `arena` - Semantic [`TypeArena`].
 /// * `stamp` - Nominal [`StampId`].
+/// * `args` - Applied semantic type arguments.
+/// * `subst` - Active `TypeVarId -> TypeId` map from outer `[@@unboxed]` declarations.
+/// * `depth` - Current unwrapping recursion depth.
 ///
 /// # Returns
 /// Resolved [`WasmAbiValueKind`].
-fn classify_constr_stamp_wasm_kind(arena: &TypeArena, stamp: StampId) -> WasmAbiValueKind {
+fn classify_constr_stamp_wasm_kind(
+    arena: &TypeArena,
+    stamp: StampId,
+    args: &[TypeId],
+    subst: &std::collections::BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+    depth: u8,
+) -> WasmAbiValueKind {
     let Some(decl) = arena.get_type_decl(stamp) else {
         return WasmAbiValueKind::TaggedValue;
     };
-    if decl.unboxed == UnboxedFlag::Unboxed && decl.param_vars.is_empty() {
+    if decl.unboxed == UnboxedFlag::Unboxed && depth < MAX_WASM_UNBOXED_DEPTH {
         let inner = match &decl.kind {
-            SemTypeKind::Record(flds) => flds.first().map(|f| f.field_ty),
-            SemTypeKind::Variant(ctors) => ctors.first().and_then(|c| match &c.payload {
-                CtorPayload::Tuple(tys) => tys.first().copied(),
-                CtorPayload::Nullary | CtorPayload::InlineRecord(_) => None,
+            SemTypeKind::Record(flds) if flds.len() == 1 => flds.first().map(|f| f.field_ty),
+            SemTypeKind::Variant(ctors) if ctors.len() == 1 => ctors.first().and_then(|c| match &c
+                .payload
+            {
+                CtorPayload::Tuple(tys) if tys.len() == 1 => tys.first().copied(),
+                CtorPayload::InlineRecord(flds) if flds.len() == 1 => {
+                    flds.first().map(|f| f.field_ty)
+                }
+                CtorPayload::Nullary | CtorPayload::Tuple(_) | CtorPayload::InlineRecord(_) => None,
             }),
-            SemTypeKind::Abstract
+            SemTypeKind::Record(_)
+            | SemTypeKind::Variant(_)
+            | SemTypeKind::Abstract
             | SemTypeKind::Alias(_)
             | SemTypeKind::Open
             | SemTypeKind::External(_) => None,
         };
         if let Some(inner_ty) = inner {
-            return classify_sem_type_wasm_kind(arena, inner_ty);
+            let mut inner_subst = std::collections::BTreeMap::new();
+            for (&pvar, &arg_tid) in decl.param_vars.iter().zip(args.iter()) {
+                let root_arg = arena.peel_aliases_and_links(arg_tid);
+                let mapped = match arena.get(root_arg) {
+                    Ok(Ty::Var(v)) => subst.get(v).copied().unwrap_or(arg_tid),
+                    _ => arg_tid,
+                };
+                inner_subst.insert(pvar, mapped);
+            }
+            return classify_sem_type_wasm_kind_with_subst(
+                arena,
+                inner_ty,
+                &inner_subst,
+                depth.saturating_add(1),
+            );
         }
     }
     WasmAbiValueKind::TaggedValue
@@ -428,15 +464,46 @@ fn classify_constr_stamp_wasm_kind(arena: &TypeArena, stamp: StampId) -> WasmAbi
 /// Corresponding [`WasmAbiValueKind`].
 #[must_use]
 pub fn classify_sem_type_wasm_kind(arena: &TypeArena, ty_id: TypeId) -> WasmAbiValueKind {
+    classify_sem_type_wasm_kind_with_subst(arena, ty_id, &std::collections::BTreeMap::new(), 0)
+}
+
+/// Classifies a semantic [`TypeId`] under active `[@@unboxed]` parameter substitutions `subst`.
+///
+/// # Arguments
+/// * `arena` - Semantic [`TypeArena`].
+/// * `ty_id` - Semantic [`TypeId`].
+/// * `subst` - Active `TypeVarId -> TypeId` map.
+/// * `depth` - Current `[@@unboxed]` recursion depth.
+///
+/// # Returns
+/// Corresponding [`WasmAbiValueKind`].
+fn classify_sem_type_wasm_kind_with_subst(
+    arena: &TypeArena,
+    ty_id: TypeId,
+    subst: &std::collections::BTreeMap<olang_types::compiler::TypeVarId, TypeId>,
+    depth: u8,
+) -> WasmAbiValueKind {
     let root = arena.peel_aliases_and_links(ty_id);
     let Ok(node) = arena.get(root) else {
         return WasmAbiValueKind::TaggedValue;
     };
     match node {
         Ty::Prim(p) => classify_prim_wasm_kind(*p),
-        Ty::Constr { stamp, .. } => classify_constr_stamp_wasm_kind(arena, *stamp),
-        Ty::Var(_)
-        | Ty::Poly(_)
+        Ty::Constr { stamp, args, .. } => {
+            classify_constr_stamp_wasm_kind(arena, *stamp, args, subst, depth)
+        }
+        Ty::Var(v) => match subst.get(v) {
+            Some(&mapped) if depth < MAX_WASM_UNBOXED_DEPTH => {
+                classify_sem_type_wasm_kind_with_subst(
+                    arena,
+                    mapped,
+                    &std::collections::BTreeMap::new(),
+                    depth.saturating_add(1),
+                )
+            }
+            _ => WasmAbiValueKind::TaggedValue,
+        },
+        Ty::Poly(_)
         | Ty::Tuple(_)
         | Ty::Arrow { .. }
         | Ty::ModArrow { .. }
@@ -531,7 +598,8 @@ pub fn classify_surface_type_wasm_kind(ast: &AstArena, mut ty_id: TypeExprId) ->
             | TypeExpr::Object { .. }
             | TypeExpr::ClassPath { .. }
             | TypeExpr::PolyVariant { .. }
-            | TypeExpr::Package(_) => return WasmAbiValueKind::TaggedValue,
+            | TypeExpr::Package(_)
+            | TypeExpr::Extension { .. } => return WasmAbiValueKind::TaggedValue,
         }
     }
     WasmAbiValueKind::TaggedValue
@@ -571,7 +639,8 @@ pub fn decompose_surface_arrow_wasm_kinds(
             | TypeExpr::Object { .. }
             | TypeExpr::ClassPath { .. }
             | TypeExpr::PolyVariant { .. }
-            | TypeExpr::Package(_) => break,
+            | TypeExpr::Package(_)
+            | TypeExpr::Extension { .. } => break,
         }
     }
     (domains, classify_surface_type_wasm_kind(ast, ty_id))
@@ -610,7 +679,9 @@ pub fn extract_param_ident_name(ast: &AstArena, pat_id: PatId, idx: usize) -> St
         | Pattern::UnpackModule { .. }
         | Pattern::Exception(_)
         | Pattern::Effect { .. }
-        | Pattern::Open { .. } => format!("arg{idx}"),
+        | Pattern::Open { .. }
+        | Pattern::Attributed { .. }
+        | Pattern::Extension { .. } => format!("arg{idx}"),
     }
 }
 
@@ -811,7 +882,9 @@ pub fn extract_let_var_name(ast: &AstArena, pat_id: PatId) -> Option<String> {
         | Pattern::UnpackModule { .. }
         | Pattern::Exception(_)
         | Pattern::Effect { .. }
-        | Pattern::Open { .. } => None,
+        | Pattern::Open { .. }
+        | Pattern::Attributed { .. }
+        | Pattern::Extension { .. } => None,
     }
 }
 

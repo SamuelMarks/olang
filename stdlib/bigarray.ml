@@ -2,101 +2,124 @@
 (** Clean-room OCaml 5.5.2 standard library module: [Bigarray] — unboxed multi-dimensional
     numerical arrays backed by [olang-rt]'s `caml_ba_*` custom-block ABI (`bigarray.h`). *)
 
-(** Cartesian complex number record (`{ re; im }`). *)
-type complex = {
+(** Cartesian complex number record (`{ re; im }`) re-exported from [Complex.t]. *)
+type complex = Complex.t = {
   re : float;
   im : float;
 }
 
-(** Phantom witness types for scalar storage representations. *)
-type float16_elt = [ `Ba_float16_elt ]
-type float32_elt = [ `Ba_float32_elt ]
-type float64_elt = [ `Ba_float64_elt ]
-type int8_signed_elt = [ `Ba_int8_signed_elt ]
-type int8_unsigned_elt = [ `Ba_int8_unsigned_elt ]
-type int16_signed_elt = [ `Ba_int16_signed_elt ]
-type int16_unsigned_elt = [ `Ba_int16_unsigned_elt ]
-type int32_elt = [ `Ba_int32_elt ]
-type int64_elt = [ `Ba_int64_elt ]
-type int_elt = [ `Ba_int_elt ]
-type nativeint_elt = [ `Ba_nativeint_elt ]
-type complex32_elt = [ `Ba_complex32_elt ]
-type complex64_elt = [ `Ba_complex64_elt ]
+(** Abstract phantom witness types for scalar storage representations. *)
+type float16_elt
+type float32_elt
+type float64_elt
+type int8_signed_elt
+type int8_unsigned_elt
+type int16_signed_elt
+type int16_unsigned_elt
+type int32_elt
+type int64_elt
+type int_elt
+type nativeint_elt
+type complex32_elt
+type complex64_elt
 
-(** Descriptor pairing OCaml scalar type ['a] with low-level storage witness ['b]. *)
-type ('a, 'b) kind = [ `Ba_kind of 'a * 'b ]
-
-(** Zero-cost projection from integer `enum caml_ba_kind` tag (`0x00 .. 0x0D`) to [('a, 'b) kind]. *)
-external make_kind : int -> ('a, 'b) kind = "%identity"
-
-(** Zero-cost projection from [('a, 'b) kind] to integer `enum caml_ba_kind` tag. *)
-external kind_tag : ('a, 'b) kind -> int = "%identity"
+(** GADT pairing OCaml scalar type ['a] with low-level storage witness ['b].
+    Constructor declaration order (`0x00 .. 0x0D`) matches `enum caml_ba_kind` in `<caml/bigarray.h>` bit-for-bit. *)
+type ('a, 'b) kind =
+  | Float32 : (float, float32_elt) kind
+  | Float64 : (float, float64_elt) kind
+  | Int8_signed : (int, int8_signed_elt) kind
+  | Int8_unsigned : (int, int8_unsigned_elt) kind
+  | Int16_signed : (int, int16_signed_elt) kind
+  | Int16_unsigned : (int, int16_unsigned_elt) kind
+  | Int32 : (int32, int32_elt) kind
+  | Int64 : (int64, int64_elt) kind
+  | Int : (int, int_elt) kind
+  | Nativeint : (nativeint, nativeint_elt) kind
+  | Complex32 : (Complex.t, complex32_elt) kind
+  | Complex64 : (Complex.t, complex64_elt) kind
+  | Char : (char, int8_unsigned_elt) kind
+  | Float16 : (float, float16_elt) kind
 
 (** Element kind constants matching `include/caml/bigarray.h` bit-for-bit. *)
-let float32 : (float, float32_elt) kind = make_kind 0x00
-let float64 : (float, float64_elt) kind = make_kind 0x01
-let int8_signed : (int, int8_signed_elt) kind = make_kind 0x02
-let int8_unsigned : (int, int8_unsigned_elt) kind = make_kind 0x03
-let int16_signed : (int, int16_signed_elt) kind = make_kind 0x04
-let int16_unsigned : (int, int16_unsigned_elt) kind = make_kind 0x05
-let int32 : (int32, int32_elt) kind = make_kind 0x06
-let int64 : (int64, int64_elt) kind = make_kind 0x07
-let int : (int, int_elt) kind = make_kind 0x08
-let nativeint : (nativeint, nativeint_elt) kind = make_kind 0x09
-let complex32 : (complex, complex32_elt) kind = make_kind 0x0A
-let complex64 : (complex, complex64_elt) kind = make_kind 0x0B
-let char : (char, int8_unsigned_elt) kind = make_kind 0x0C
-let float16 : (float, float16_elt) kind = make_kind 0x0D
+let float32 : (float, float32_elt) kind = Float32
+let float64 : (float, float64_elt) kind = Float64
+let int8_signed : (int, int8_signed_elt) kind = Int8_signed
+let int8_unsigned : (int, int8_unsigned_elt) kind = Int8_unsigned
+let int16_signed : (int, int16_signed_elt) kind = Int16_signed
+let int16_unsigned : (int, int16_unsigned_elt) kind = Int16_unsigned
+let int32 : (int32, int32_elt) kind = Int32
+let int64 : (int64, int64_elt) kind = Int64
+let int : (int, int_elt) kind = Int
+let nativeint : (nativeint, nativeint_elt) kind = Nativeint
+let complex32 : (complex, complex32_elt) kind = Complex32
+let complex64 : (complex, complex64_elt) kind = Complex64
+let char : (char, int8_unsigned_elt) kind = Char
+let float16 : (float, float16_elt) kind = Float16
 
-(** [kind_size_in_bytes k] returns exact byte width per element of [k]. *)
-let kind_size_in_bytes (k : ('a, 'b) kind) : int =
-  match kind_tag k with
-  | 0x02 | 0x03 | 0x0C -> 1
-  | 0x04 | 0x05 | 0x0D -> 2
-  | 0x00 | 0x06 -> 4
-  | 0x01 | 0x07 | 0x08 | 0x09 | 0x0A -> 8
-  | 0x0B -> 16
-  | _ -> invalid_arg "Bigarray.kind_size_in_bytes"
+(** [kind_size_in_bytes k] returns exact byte width per element of [k] via GADT pattern matching. *)
+let kind_size_in_bytes : type a b. (a, b) kind -> int = function
+  | Int8_signed | Int8_unsigned | Char -> 1
+  | Int16_signed | Int16_unsigned | Float16 -> 2
+  | Float32 | Int32 -> 4
+  | Float64 | Int64 | Int | Nativeint | Complex32 -> 8
+  | Complex64 -> 16
 
-(** Phantom witness types for C (`0x000`) and Fortran (`0x100`) layouts. *)
-type c_layout = [ `Ba_c_layout ]
-type fortran_layout = [ `Ba_fortran_layout ]
+(** Abstract phantom witness types for C (`0x000`) and Fortran (`0x100`) layouts. *)
+type c_layout
+type fortran_layout
 
-(** Descriptor encoding `enum caml_ba_layout` (`0x000` or `0x100`). *)
-type 'a layout = [ `Ba_layout of 'a ]
+(** GADT witness encoding memory ordering and index origin ['a]. *)
+type 'a layout =
+  | C_layout : c_layout layout
+  | Fortran_layout : fortran_layout layout
 
-(** Zero-cost projection from integer `enum caml_ba_layout` flag to ['a layout]. *)
-external make_layout : int -> 'a layout = "%identity"
+(** 0-based row-major C layout witness. *)
+let c_layout : c_layout layout = C_layout
 
-(** Zero-cost projection from ['a layout] to integer `enum caml_ba_layout` flag. *)
-external layout_tag : 'a layout -> int = "%identity"
+(** 1-based column-major Fortran layout witness. *)
+let fortran_layout : fortran_layout layout = Fortran_layout
 
-(** 0-based row-major C layout (`0x000`). *)
-let c_layout : c_layout layout = make_layout 0x000
+(** Converts a GADT {!layout} witness to `enum caml_ba_layout` bitmask (`0x000` or `0x100`). *)
+let layout_flag : type a. a layout -> int = function
+  | C_layout -> 0x000
+  | Fortran_layout -> 0x100
 
-(** 1-based column-major Fortran layout (`0x100`). *)
-let fortran_layout : fortran_layout layout = make_layout 0x100
-
-(** Tests whether [lay] is 0-based C layout (`0x000`). *)
-let is_c_layout (lay : 'a layout) : bool = layout_tag lay = 0x000
+(** Tests whether [lay] is 0-based C layout. *)
+let is_c_layout : type a. a layout -> bool = function
+  | C_layout -> true
+  | Fortran_layout -> false
 
 (** Maximum supported rank (`CAML_BA_MAX_NUM_DIMS = 16`). *)
 let max_num_dims : int = 16
 
-(** Shared underlying `caml_ba_array` custom heap block handle. *)
-type ('a, 'b, 'c) raw_ba = [ `Ba_genarray of 'a * 'b * 'c ]
+(** Abstract underlying `caml_ba_array` custom heap block handle. *)
+type (!'a, !'b, !'c) raw_ba
 
 (** Low-level `olang-rt` `Bigarray` C ABI externals. *)
-external ba_create : ('a, 'b) kind -> 'c layout -> int array -> ('a, 'b, 'c) raw_ba
+external ba_create_raw : ('a, 'b) kind -> int -> int array -> ('a, 'b, 'c) raw_ba
   = "caml_ba_create"
 
 external ba_num_dims : ('a, 'b, 'c) raw_ba -> int = "caml_ba_num_dims" [@@noalloc]
 external ba_nth_dim : ('a, 'b, 'c) raw_ba -> int -> int = "caml_ba_dim" [@@noalloc]
 external ba_kind : ('a, 'b, 'c) raw_ba -> ('a, 'b) kind = "caml_ba_kind" [@@noalloc]
-external ba_layout : ('a, 'b, 'c) raw_ba -> 'c layout = "caml_ba_layout" [@@noalloc]
+external ba_layout_raw : ('a, 'b, 'c) raw_ba -> int = "caml_ba_layout" [@@noalloc]
 
-external ba_change_layout :
-  ('a, 'b, 'c) raw_ba -> 'd layout -> ('a, 'b, 'd) raw_ba = "caml_ba_change_layout"
+external ba_change_layout_raw :
+  ('a, 'b, 'c) raw_ba -> int -> ('a, 'b, 'd) raw_ba = "caml_ba_change_layout"
+
+(** Allocates a [raw_ba] converting GADT [lay] to `enum caml_ba_layout` flag (`0x000` / `0x100`). *)
+let ba_create (k : ('a, 'b) kind) (lay : 'c layout) (dims : int array) : ('a, 'b, 'c) raw_ba =
+  ba_create_raw k (layout_flag lay) dims
+
+(** Projects `caml_ba_layout` bitmask (`0x000` vs `0x100`) back to GADT {!layout} (`C_layout = 0`, `Fortran_layout = 1`). *)
+let ba_layout (a : ('a, 'b, 'c) raw_ba) : 'c layout =
+  if ba_layout_raw a = 0 then (Obj.magic C_layout : 'c layout)
+  else (Obj.magic Fortran_layout : 'c layout)
+
+(** Switches layout view converting GADT [lay] to `enum caml_ba_layout` flag. *)
+let ba_change_layout (a : ('a, 'b, 'c) raw_ba) (lay : 'd layout) : ('a, 'b, 'd) raw_ba =
+  ba_change_layout_raw a (layout_flag lay)
 
 external ba_get_generic : ('a, 'b, 'c) raw_ba -> int array -> 'a = "caml_ba_get_generic"
 external ba_set_generic : ('a, 'b, 'c) raw_ba -> int array -> 'a -> unit = "caml_ba_set_generic"
@@ -244,7 +267,7 @@ end
 (** Rank-0 (`0`-dimensional) single-cell unboxed numerical arrays. *)
 module Array0 = struct
   (** Rank-0 cell handle matching [bigarray.mli]. *)
-  type (!'a, !'b, !'c) t = [ `Ba_array0 of 'a * 'b * 'c ]
+  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
 
   (** Zero-cost projection from [raw_ba] to {!t}. *)
   external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
@@ -298,7 +321,7 @@ end
 (** Rank-1 (`1`-dimensional) unboxed numerical vectors. *)
 module Array1 = struct
   (** Rank-1 vector handle matching [bigarray.mli]. *)
-  type (!'a, !'b, !'c) t = [ `Ba_array1 of 'a * 'b * 'c ]
+  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
 
   (** Zero-cost projection from [raw_ba] to {!t}. *)
   external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
@@ -379,7 +402,7 @@ end
 (** Rank-2 (`2`-dimensional) unboxed matrices. *)
 module Array2 = struct
   (** Rank-2 matrix handle matching [bigarray.mli]. *)
-  type (!'a, !'b, !'c) t = [ `Ba_array2 of 'a * 'b * 'c ]
+  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
 
   (** Zero-cost projection from [raw_ba] to {!t}. *)
   external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"
@@ -499,7 +522,7 @@ end
 (** Rank-3 (`3`-dimensional) unboxed tensors. *)
 module Array3 = struct
   (** Rank-3 tensor handle matching [bigarray.mli]. *)
-  type (!'a, !'b, !'c) t = [ `Ba_array3 of 'a * 'b * 'c ]
+  type (!'a, !'b, !'c) t = ('a, 'b, 'c) raw_ba
 
   (** Zero-cost projection from [raw_ba] to {!t}. *)
   external of_raw : ('a, 'b, 'c) raw_ba -> ('a, 'b, 'c) t = "%identity"

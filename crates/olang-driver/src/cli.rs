@@ -16,7 +16,432 @@ use olang_types::{
     paths::NonEmptyText,
 };
 
-use crate::{dep_graph::AliasDepsMode, stdlib_cache::OpaqueMode};
+use crate::{
+    archive::ConfigMagicStyle,
+    dep_graph::AliasDepsMode,
+    mklib::{MklibDebugMode, OlangMklibCommand},
+    stdlib_cache::OpaqueMode,
+};
+
+/// Active binary persona resolved from `argv[0]` or `--ocaml-persona=<name>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DriverPersona {
+    /// Clean-room `olang` native compiler driver (default).
+    #[default]
+    OlangNative,
+    /// Drop-in `ocamlopt` / `ocamlopt.opt` native compiler persona.
+    OcamlOpt,
+    /// Drop-in `ocamlmklib` / `olang-mklib` mixed C/OCaml library builder persona.
+    OcamlMklib,
+}
+
+impl DriverPersona {
+    /// Resolves a [`DriverPersona`] from an `argv[0]` program path.
+    ///
+    /// Preserves `.opt` / `.byte` suffixes while stripping trailing `.exe` on Windows.
+    ///
+    /// # Arguments
+    /// * `argv0` - Process `argv[0]` string.
+    ///
+    /// # Returns
+    /// Resolved [`DriverPersona`].
+    #[must_use]
+    pub fn from_argv0(argv0: &str) -> Self {
+        let fname = argv0
+            .rsplit_once(['/', '\\'])
+            .map_or(argv0, |(_, tail)| tail);
+        let lower = fname.to_ascii_lowercase();
+        let stripped = lower.strip_suffix(".exe").unwrap_or(&lower);
+        match stripped {
+            "ocamlopt" | "ocamlopt.opt" | "ocamlopt.byte" => Self::OcamlOpt,
+            "ocamlmklib" | "olang-mklib" | "olang_mklib" => Self::OcamlMklib,
+            _ => Self::OlangNative,
+        }
+    }
+
+    /// Parses an explicit `--ocaml-persona=<value>` token.
+    ///
+    /// # Arguments
+    /// * `raw` - Persona identifier (`"olang"`, `"ocamlopt"`, or `"ocamlmklib"`).
+    ///
+    /// # Returns
+    /// Parsed [`DriverPersona`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] on unknown persona values.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "olang" => Ok(Self::OlangNative),
+            "ocamlopt" | "ocamlopt.opt" => Ok(Self::OcamlOpt),
+            "ocamlmklib" | "olang-mklib" => Ok(Self::OcamlMklib),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!(
+                    "unsupported --ocaml-persona value '{other}' (expected olang, ocamlopt, or ocamlmklib)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Filename extension policy for compiled sidecar artifacts (`.ocmi`/`.ocmx`/`.ocmt` vs `.cmi`/`.cmx`/`.cmt`/`.cmti`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArtifactExtensionStyle {
+    /// Emit `.ocmi`, `.ocmx`, and `.ocmt` sidecars (default when invoked as `olang`).
+    #[default]
+    OlangCleanRoom,
+    /// Emit standard `.cmi`, `.cmx`, `.cmt`, and `.cmti` sidecars (`ocamlopt` persona or `--ocaml-bridge`).
+    OcamlStandard,
+}
+
+impl ArtifactExtensionStyle {
+    /// Default compiled interface extension (without leading dot).
+    ///
+    /// # Returns
+    /// `"ocmi"` or `"cmi"`.
+    #[must_use]
+    pub const fn cmi_ext(self) -> &'static str {
+        match self {
+            Self::OlangCleanRoom => "ocmi",
+            Self::OcamlStandard => "cmi",
+        }
+    }
+
+    /// Default unit optimization summary extension (without leading dot).
+    ///
+    /// # Returns
+    /// `"ocmx"` or `"cmx"`.
+    #[must_use]
+    pub const fn cmx_ext(self) -> &'static str {
+        match self {
+            Self::OlangCleanRoom => "ocmx",
+            Self::OcamlStandard => "cmx",
+        }
+    }
+
+    /// Default `-bin-annot` typed summary extension for `.mli` interfaces (without leading dot).
+    ///
+    /// # Returns
+    /// `"ocmt"` or `"cmti"`.
+    #[must_use]
+    pub const fn cmt_intf_ext(self) -> &'static str {
+        match self {
+            Self::OlangCleanRoom => "ocmt",
+            Self::OcamlStandard => "cmti",
+        }
+    }
+
+    /// Default `-bin-annot` typed summary extension for `.ml` implementations (without leading dot).
+    ///
+    /// # Returns
+    /// `"ocmt"` or `"cmt"`.
+    #[must_use]
+    pub const fn cmt_impl_ext(self) -> &'static str {
+        match self {
+            Self::OlangCleanRoom => "ocmt",
+            Self::OcamlStandard => "cmt",
+        }
+    }
+}
+
+/// Left-hand sequence `unit`-type enforcement policy (`-strict-sequence` vs `-no-strict-sequence`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrictSequenceMode {
+    /// Emit non-fatal Warning 10 on non-`unit` sequence expressions (default).
+    #[default]
+    Relaxed,
+    /// Promote non-`unit` sequence expressions to fatal errors (`-strict-sequence`).
+    Strict,
+}
+
+/// Format-string GADT typing strictness policy (`-strict-formats` vs `-no-strict-formats`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StrictFormatsMode {
+    /// Enforce strict OCaml 5.5 GADT format strings (default, `-strict-formats`).
+    #[default]
+    Strict,
+    /// Accept legacy format string flag (`-no-strict-formats`).
+    Legacy,
+}
+
+/// Type path abbreviation policy in diagnostics (`-short-paths`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ShortPathsMode {
+    /// Render canonical module paths in diagnostics (default).
+    #[default]
+    Standard,
+    /// Prefer shortest visible type paths in diagnostics (`-short-paths`).
+    ShortPaths,
+}
+
+/// `.cmi` source location retention policy (`-keep-locs` vs `-no-keep-locs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeepLocsMode {
+    /// Retain declaration locations in compiled interfaces (`-keep-locs`, default).
+    #[default]
+    KeepLocs,
+    /// Omit declaration locations (`-no-keep-locs`).
+    StripLocs,
+}
+
+/// `.cmi` docstring retention policy (`-keep-docs` vs `-no-keep-docs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeepDocsMode {
+    /// Omit docstrings from `.cmi` payloads (`-no-keep-docs`, default).
+    #[default]
+    DropDocs,
+    /// Retain `(** ... *)` docstrings (`-keep-docs`).
+    KeepDocs,
+}
+
+/// Terminal ANSI coloring policy for compiler diagnostics (`-color <mode>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagnosticColorMode {
+    /// Auto-detect terminal coloring (`-color auto`, default).
+    #[default]
+    Auto,
+    /// Emit ANSI escape sequences unconditionally (`-color always`).
+    Always,
+    /// Never emit ANSI escape sequences (`-color never`).
+    Never,
+}
+
+impl DiagnosticColorMode {
+    /// Parses a `-color` value (`"auto"`, `"always"`, `"never"`).
+    ///
+    /// # Arguments
+    /// * `raw` - Raw `-color` mode string.
+    ///
+    /// # Returns
+    /// Parsed [`DiagnosticColorMode`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] on unrecognized mode strings.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "auto" => Ok(Self::Auto),
+            "always" => Ok(Self::Always),
+            "never" => Ok(Self::Never),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!("invalid -color mode '{other}' (expected auto, always, or never)"),
+            }),
+        }
+    }
+}
+
+/// Diagnostic formatting verbosity (`-error-style <mode>`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DiagnosticErrorStyle {
+    /// Full contextual diagnostics (`-error-style contextual`, default).
+    #[default]
+    Contextual,
+    /// Compact single-header diagnostics (`-error-style short`).
+    Short,
+}
+
+impl DiagnosticErrorStyle {
+    /// Parses an `-error-style` value (`"contextual"` or `"short"`).
+    ///
+    /// # Arguments
+    /// * `raw` - Raw `-error-style` mode string.
+    ///
+    /// # Returns
+    /// Parsed [`DiagnosticErrorStyle`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] on unrecognized mode strings.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "contextual" => Ok(Self::Contextual),
+            "short" => Ok(Self::Short),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!(
+                    "invalid -error-style mode '{other}' (expected contextual or short)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Diagnostic path canonicalization policy (`-absname` vs `-no-absname`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AbsnameMode {
+    /// Display paths as supplied on the CLI (default, `-no-absname`).
+    #[default]
+    Relative,
+    /// Expand diagnostic filenames to absolute paths (`-absname`).
+    CanonicalAbsolute,
+}
+
+/// Single-field record/variant unboxed representation default (`-unboxed-types` vs `-no-unboxed-types`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum UnboxedTypesPolicy {
+    /// Require explicit `[@@unboxed]` attribute (`-no-unboxed-types`, default).
+    #[default]
+    ExplicitAttrOnly,
+    /// Allow implicit single-field unboxing (`-unboxed-types`).
+    DefaultUnboxed,
+}
+
+/// Equirecursive type cycle policy (`-rectypes`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum RectypesMode {
+    /// Require variant or object indirection in recursive types (default).
+    #[default]
+    Disabled,
+    /// Enable unrestricted equirecursive types (`-rectypes`).
+    Equirecursive,
+}
+
+/// Labeled argument commuting policy (`-nolabels`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LabelsMode {
+    /// Enforce standard OCaml labeled argument matching (default).
+    #[default]
+    TypedLabels,
+    /// Ignore non-optional argument labels in application order (`-nolabels`).
+    IgnoreLabels,
+}
+
+/// Principal type-inference checking policy (`-principal` vs `-no-principal`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrincipalTypingMode {
+    /// Standard Hindley-Milner + GADT propagation (`-no-principal`, default).
+    #[default]
+    Standard,
+    /// Track information-path principality (`-principal`).
+    Principal,
+}
+
+/// System threads library flag state (`-thread` / `-vmthread`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ThreadFlagMode {
+    /// Multicore domains enabled; `threads.cmxa` linked only when explicitly requested (default).
+    #[default]
+    DefaultDomains,
+    /// `-thread` passed (`+threads` search path and `Thread` support active).
+    SysthreadsEnabled,
+}
+
+/// Custom C-runtime embedding compatibility flag (`-custom`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CustomRuntimeMode {
+    /// Standard native linking against `libolang_rt` (default).
+    #[default]
+    StandardNative,
+    /// Explicit `-custom` runtime embedding flag passed.
+    CustomEmbedded,
+}
+
+/// Legacy `.annot` textual type-annotation emission policy (`-annot`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextAnnotMode {
+    /// Do not emit `<stem>.annot` (default).
+    #[default]
+    Disabled,
+    /// Write `<stem>.annot` textual type annotations (`-annot`).
+    EmitTextAnnot,
+}
+
+/// `-bin-annot-occurrences` identifier occurrence index policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BinAnnotOccurrencesMode {
+    /// Standard `-bin-annot` payload (default).
+    #[default]
+    Disabled,
+    /// Record identifier occurrences for `ocamllsp` / `merlin` (`-bin-annot-occurrences`).
+    TrackOccurrences,
+}
+
+/// Pipeline early-stop selector (`-stop-after {parsing|typing}`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum StopAfterStage {
+    /// Run full requested compilation/linking pipeline (default).
+    #[default]
+    FullPipeline,
+    /// Stop immediately after surface lexing, PPX filtering, and AST parsing (`-stop-after parsing`).
+    Parsing,
+    /// Stop immediately after type-checking and `.cmi`/`.cmt` emission (`-stop-after typing`).
+    Typing,
+}
+
+impl StopAfterStage {
+    /// Parses a `-stop-after <stage>` token.
+    ///
+    /// # Arguments
+    /// * `raw` - Stage name (`"parsing"` or `"typing"`).
+    ///
+    /// # Returns
+    /// Parsed [`StopAfterStage`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::CliUsage`] on unsupported stage names.
+    pub fn from_cli_value(raw: &str) -> OlangResult<Self> {
+        match raw {
+            "parsing" => Ok(Self::Parsing),
+            "typing" => Ok(Self::Typing),
+            other => Err(OlangError::CliUsage {
+                tool: "olang",
+                message: format!(
+                    "unsupported -stop-after stage '{other}' (expected parsing or typing)"
+                ),
+            }),
+        }
+    }
+}
+
+/// Inferred `.mli` interface printing mode (`-i`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PrintInferredIntfMode {
+    /// Normal compilation without printing inferred signature to `stdout` (default).
+    #[default]
+    Disabled,
+    /// Print inferred canonical `.mli` signature to `stdout` (`-i`).
+    PrintMliToStdout,
+}
+
+/// Implicit `open Stdlib` prelude policy (`-nopervasives`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum PervasivesOpenMode {
+    /// Implicitly prepend `open Stdlib` when `Stdlib` is available (default).
+    #[default]
+    ImplicitStdlibOpen,
+    /// Suppress implicit `open Stdlib` (`-nopervasives`).
+    NoPervasives,
+}
+
+/// Per-function ELF/COFF/Mach-O code-section emission policy (`-function-sections`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum FunctionSectionsMode {
+    /// Emit per-function sections enabling dead-code stripping (default, `-function-sections`).
+    #[default]
+    Enabled,
+    /// Disable explicit per-function section splitting (`-no-function-sections`).
+    Disabled,
+}
+
+/// Boolean-free toggle for `-dsource`, `-dparsetree`, and `-dtypedtree` debug dumps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum DumpIrFlag {
+    /// Dump disabled (default).
+    #[default]
+    Disabled,
+    /// Dump enabled.
+    Enabled,
+}
+
+/// Compiler intermediate tree dump switches (`-dsource`, `-dparsetree`, `-dtypedtree`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct CompilerDumpFlags {
+    /// `-dsource`: dump unparsed canonical OCaml source text.
+    pub source: DumpIrFlag,
+    /// `-dparsetree`: dump parsed surface AST summary.
+    pub parsetree: DumpIrFlag,
+    /// `-dtypedtree`: dump elaborated typed signature and symbol table.
+    pub typedtree: DumpIrFlag,
+}
 
 /// Default `wasm32-wasip1-threads` shared linear-memory maximum (`256 MiB` = `268,435,456` bytes).
 pub const DEFAULT_WASM_SHARED_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
@@ -149,6 +574,16 @@ pub enum PieLinkMode {
     ExplicitNoPie,
 }
 
+/// Native executable symbol-table retention policy (retained by default vs stripped via `-s`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SymbolStripMode {
+    /// Retain function symbol names in the linked executable for backtraces and profiling (default).
+    #[default]
+    RetainSymbols,
+    /// Pass `-Wl,-x -Wl,-S` (Mach-O) or `-Wl,-s` (ELF) to strip symbol tables (`-s`).
+    StripSymbols,
+}
+
 /// High-level multi-unit link or archive packaging mode (`-a`, `-shared`, `-pack`, `-output-obj`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum LinkArtifactMode {
@@ -165,6 +600,8 @@ pub enum LinkArtifactMode {
     OutputObj,
     /// Produce a self-contained C-callable object/library bundling `stdlib` and `libolang_rt` (`-output-complete-obj`).
     OutputCompleteObj,
+    /// Produce a self-contained native executable bundling `stdlib` and `libolang_rt` (`-output-complete-exe`).
+    OutputCompleteExe,
 }
 
 /// Tracks whether any positional source unit was explicitly classified via `-impl` or `-intf`.
@@ -188,6 +625,8 @@ pub enum DriverProbeQuery {
     FullConfig {
         /// Optional `--target <triple>` override for cross-target config queries.
         target_triple: Option<TargetTriple>,
+        /// Clean-room `OLANG*` vs `--ocaml-bridge` `Caml1999*` magic style.
+        magic_style: ConfigMagicStyle,
     },
     /// Print a single `-config` variable's value + `\n` (`-config-var <key>`).
     ConfigVar {
@@ -195,6 +634,8 @@ pub enum DriverProbeQuery {
         key: String,
         /// Optional `--target <triple>` override.
         target_triple: Option<TargetTriple>,
+        /// Clean-room `OLANG*` vs `--ocaml-bridge` `Caml1999*` magic style.
+        magic_style: ConfigMagicStyle,
     },
 }
 
@@ -340,6 +781,12 @@ impl DriverInput {
 /// Validated compilation/linking configuration parsed from `olang` CLI flags.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OlangDriverArgs {
+    /// Active binary persona (`OlangNative`, `OcamlOpt`, or `OcamlMklib`).
+    pub persona: DriverPersona,
+    /// Default sidecar filename extension style (`.ocmi`/`.ocmx` vs `.cmi`/`.cmx`).
+    pub artifact_ext_style: ArtifactExtensionStyle,
+    /// `-config` magic-number style (`CleanRoomOlang` vs `Ocaml55Bridge`).
+    pub config_magic_style: ConfigMagicStyle,
     /// Requested output representation (`NativeExecutable` by default).
     pub output_kind: DriverOutputKind,
     /// Optional explicit `-o <path>` output destination.
@@ -366,6 +813,8 @@ pub struct OlangDriverArgs {
     pub link_all: LinkAllMode,
     /// ELF PIE / `-no-pie` executable relocation policy.
     pub pie_mode: PieLinkMode,
+    /// Native symbol-table stripping policy (`RetainSymbols` by default, `StripSymbols` under `-s`).
+    pub symbol_strip: SymbolStripMode,
     /// Whether `-c` and `-S` were combined to retain `.s`/`.asm` alongside `.o`/`.obj`.
     pub keep_asm: KeepAsmMode,
     /// High-level link or archive packaging mode (`-a`, `-shared`, `-pack`, `-output-obj`, `-output-complete-obj`).
@@ -434,6 +883,58 @@ pub struct OlangDriverArgs {
     pub warn_error_spec: Option<String>,
     /// Optional `-pp <cmd>` external source preprocessor command.
     pub preprocessor_cmd: Option<String>,
+    /// `-strict-sequence` non-`unit` sequence enforcement mode.
+    pub strict_sequence: StrictSequenceMode,
+    /// `-strict-formats` format GADT policy.
+    pub strict_formats: StrictFormatsMode,
+    /// `-short-paths` diagnostic path abbreviation policy.
+    pub short_paths: ShortPathsMode,
+    /// `-keep-locs` `.cmi` location retention mode.
+    pub keep_locs: KeepLocsMode,
+    /// `-keep-docs` `.cmi` docstring retention mode.
+    pub keep_docs: KeepDocsMode,
+    /// Ordered `-alert <spec>` alert filter specifications.
+    pub alert_specs: Vec<String>,
+    /// `-color <mode>` ANSI diagnostic coloring mode.
+    pub color_mode: DiagnosticColorMode,
+    /// `-error-style <mode>` diagnostic style.
+    pub error_style: DiagnosticErrorStyle,
+    /// `-absname` diagnostic filename canonicalization mode.
+    pub absname_mode: AbsnameMode,
+    /// `-unboxed-types` / `-no-unboxed-types` representation policy.
+    pub unboxed_types_policy: UnboxedTypesPolicy,
+    /// `-rectypes` equirecursive types policy.
+    pub rectypes_mode: RectypesMode,
+    /// `-nolabels` labeled application commuting policy.
+    pub labels_mode: LabelsMode,
+    /// `-principal` principality checking policy.
+    pub principal_mode: PrincipalTypingMode,
+    /// `-thread` system threads flag mode.
+    pub thread_mode: ThreadFlagMode,
+    /// `-custom` runtime embedding compatibility mode.
+    pub custom_runtime: CustomRuntimeMode,
+    /// `-dllib <lib>` dynamic C stub library specifications.
+    pub dllibs: Vec<String>,
+    /// `-dllpath <dir>` runtime shared-library search directories.
+    pub dllpaths: Vec<PathBuf>,
+    /// `-annot` legacy text annotation emission mode.
+    pub text_annot: TextAnnotMode,
+    /// `-bin-annot-occurrences` occurrence table mode.
+    pub bin_annot_occurrences: BinAnnotOccurrencesMode,
+    /// `-stop-after {parsing|typing}` early pipeline termination stage.
+    pub stop_after: StopAfterStage,
+    /// `-dsource` / `-dparsetree` / `-dtypedtree` intermediate dump switches.
+    pub dump_flags: CompilerDumpFlags,
+    /// `-i` inferred `.mli` signature printing mode.
+    pub print_inferred_intf: PrintInferredIntfMode,
+    /// `-nopervasives` implicit `open Stdlib` suppression policy.
+    pub pervasives_mode: PervasivesOpenMode,
+    /// `-match-context-rows <n>` exhaustiveness witness context row limit (default `32`).
+    pub match_context_rows: u32,
+    /// `-function-sections` code-section splitting policy.
+    pub function_sections: FunctionSectionsMode,
+    /// `--cookie <key=expr>` PPX driver cookies.
+    pub ppx_cookies: Vec<(String, String)>,
     /// Ordered positional inputs.
     pub inputs: Vec<DriverInput>,
 }
@@ -521,7 +1022,7 @@ impl OlangDriverArgs {
     }
 }
 
-/// Top-level command parsed from `olang` CLI arguments.
+/// Top-level command parsed from `olang` / `ocamlopt` / `olang-mklib` CLI arguments.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OlangDriverCommand {
     /// Print compiler version banner (`-version` or `--version`).
@@ -530,6 +1031,13 @@ pub enum OlangDriverCommand {
     Probe(DriverProbeQuery),
     /// Execute compilation and/or native/`WebAssembly`/archive linking.
     Compile(Box<OlangDriverArgs>),
+    /// Execute mixed C/OCaml library packaging (`olang-mklib` / `ocamlmklib`).
+    Mklib(Box<OlangMklibCommand>),
+    /// Install opam switch tool wrappers and prebuilt `<where>/stdlib.{cmi,cmxa,a,cma}` (`--install-opam-aliases <bin_dir>`).
+    InstallOpamAliases {
+        /// Destination `bin/` directory receiving the 14 OCaml toolchain wrappers.
+        bin_dir: PathBuf,
+    },
 }
 
 /// Consumes a mandatory string argument following `flag`.
@@ -854,6 +1362,8 @@ fn apply_extended_codegen_flag<'a>(
     } else if tok == "-gdwarf-4" {
         args.debug_info = DebugInfoMode::DwarfLineTables;
         args.debug_origin = DebugFlagOrigin::ExplicitMode;
+    } else if tok == "-s" {
+        args.symbol_strip = SymbolStripMode::StripSymbols;
     } else if tok == "-flto=thin" {
         args.lto_mode = LtoMode::ThinLto;
     } else if matches!(tok, "-flto" | "-flto=full") {
@@ -929,8 +1439,10 @@ fn require_non_empty_cli_val<'a>(flag: &str, raw: &'a str) -> OlangResult<&'a st
     Ok(trimmed)
 }
 
-/// Applies Dune / `ocamlfind` build-system flags (`-open`, `-opaque`, `-no-alias-deps`, `-H`, `-impl`,
-/// `-intf`, `-intf-suffix`, `-cmi-file`, `-bin-annot`, `-linkall`, `-no-pie`, `-ccopt`, `-cclib`, `-ppx`).
+/// Applies Dune and `ocamlfind` build-system CLI flags onto `args`.
+///
+/// Handles `-open`, `-opaque`, `-no-alias-deps`, `-H`, `-impl`, `-intf`, `-intf-suffix`,
+/// `-cmi-file`, `-bin-annot`, `-linkall`, `-no-pie`, `-ccopt`, `-cclib`, and `-ppx`.
 ///
 /// # Arguments
 /// * `tok` - Current CLI token.
@@ -1032,6 +1544,201 @@ fn apply_c_or_ppx_passthrough_flag<'a>(
         args.link_artifact_mode = LinkArtifactMode::OutputObj;
     } else if tok == "-output-complete-obj" {
         args.link_artifact_mode = LinkArtifactMode::OutputCompleteObj;
+    } else if tok == "-output-complete-exe" {
+        args.link_artifact_mode = LinkArtifactMode::OutputCompleteExe;
+    } else if apply_dune_compat_cli_flag(tok, iter, args)? {
+        // Dune / opam compatibility flag applied.
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Parses a `--cookie <key=expr>` or `-cookie <key=expr>` token into `(key, expr)`.
+///
+/// # Arguments
+/// * `raw` - Raw `key=expr` string.
+///
+/// # Returns
+/// Validated `(key, expr)` pair.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `=` is absent or `key` is blank.
+fn parse_ppx_cookie_kv(raw: &str) -> OlangResult<(String, String)> {
+    let Some((k, v)) = raw.split_once('=') else {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: format!("invalid --cookie '{raw}' (expected key=expr)"),
+        });
+    };
+    let clean_k = k.trim();
+    if clean_k.is_empty() {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: format!("empty cookie key in '{raw}'"),
+        });
+    }
+    Ok((clean_k.to_owned(), v.trim().to_owned()))
+}
+
+/// Applies OCaml 5.5 `dune` / `opam` compatibility flags onto `args`.
+///
+/// Handles `-strict-sequence`, `-short-paths`, `-alert`, `-color`, `-error-style`, `-absname`,
+/// `-unboxed-types`, `-rectypes`, `-nolabels`, `-principal`, `-safe-string`, `-thread`, `-custom`,
+/// `-dllib`, `-dllpath`, `-annot`, `-bin-annot-occurrences`, `-stop-after`, `-dparsetree`,
+/// `-dtypedtree`, `-dsource`, `-i`, `-nopervasives`, `-match-context-rows`, `-function-sections`,
+/// `--ocaml-bridge`, and `--cookie`.
+///
+/// # Arguments
+/// * `tok` - Current CLI token.
+/// * `iter` - Remaining CLI argument iterator.
+/// * `args` - Mutable [`OlangDriverArgs`] accumulator.
+///
+/// # Returns
+/// `Ok(true)` if `tok` was consumed, `Ok(false)` otherwise.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid values or missing arguments.
+fn apply_dune_compat_cli_flag<'a>(
+    tok: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    args: &mut OlangDriverArgs,
+) -> OlangResult<bool> {
+    if tok == "-strict-sequence" {
+        args.strict_sequence = StrictSequenceMode::Strict;
+        args.warning_filters.apply_warning_spec("+10")?;
+        args.warning_filters.apply_warn_error_spec("+10")?;
+    } else if tok == "-no-strict-sequence" {
+        args.strict_sequence = StrictSequenceMode::Relaxed;
+    } else if tok == "-strict-formats" {
+        args.strict_formats = StrictFormatsMode::Strict;
+    } else if tok == "-no-strict-formats" {
+        args.strict_formats = StrictFormatsMode::Legacy;
+    } else if tok == "-short-paths" {
+        args.short_paths = ShortPathsMode::ShortPaths;
+    } else if tok == "-keep-locs" {
+        args.keep_locs = KeepLocsMode::KeepLocs;
+    } else if tok == "-no-keep-locs" {
+        args.keep_locs = KeepLocsMode::StripLocs;
+    } else if tok == "-keep-docs" {
+        args.keep_docs = KeepDocsMode::KeepDocs;
+    } else if tok == "-no-keep-docs" {
+        args.keep_docs = KeepDocsMode::DropDocs;
+    } else if tok == "-absname" {
+        args.absname_mode = AbsnameMode::CanonicalAbsolute;
+    } else if tok == "-no-absname" {
+        args.absname_mode = AbsnameMode::Relative;
+    } else if tok == "-unboxed-types" {
+        args.unboxed_types_policy = UnboxedTypesPolicy::DefaultUnboxed;
+    } else if tok == "-no-unboxed-types" {
+        args.unboxed_types_policy = UnboxedTypesPolicy::ExplicitAttrOnly;
+    } else if tok == "-rectypes" {
+        args.rectypes_mode = RectypesMode::Equirecursive;
+    } else if tok == "-nolabels" {
+        args.labels_mode = LabelsMode::IgnoreLabels;
+    } else if tok == "-principal" {
+        args.principal_mode = PrincipalTypingMode::Principal;
+    } else if tok == "-no-principal" {
+        args.principal_mode = PrincipalTypingMode::Standard;
+    } else if tok == "-safe-string" {
+        // Default and sole string mutability mode in OCaml 5.5.
+    } else if matches!(tok, "-thread" | "-vmthread") {
+        args.thread_mode = ThreadFlagMode::SysthreadsEnabled;
+    } else if tok == "-custom" {
+        args.custom_runtime = CustomRuntimeMode::CustomEmbedded;
+    } else if apply_dune_diag_or_pipeline_flag(tok, iter, args)? {
+        // Diagnostic, stop-after, dump, or DLL flag applied.
+    } else {
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Applies diagnostic, pipeline-stage, dump, DLL, and cookie flags onto `args`.
+///
+/// # Arguments
+/// * `tok` - Current CLI token.
+/// * `iter` - Remaining CLI argument iterator.
+/// * `args` - Mutable [`OlangDriverArgs`] accumulator.
+///
+/// # Returns
+/// `Ok(true)` if consumed, `Ok(false)` otherwise.
+///
+/// # Errors
+/// Returns [`OlangError`] on malformed option values.
+fn apply_dune_diag_or_pipeline_flag<'a>(
+    tok: &str,
+    iter: &mut impl Iterator<Item = &'a String>,
+    args: &mut OlangDriverArgs,
+) -> OlangResult<bool> {
+    if tok == "-alert" {
+        let raw = take_next_value("-alert", iter)?;
+        let clean = require_non_empty_cli_val("-alert", &raw)?.to_owned();
+        if clean.starts_with("++") || clean.starts_with('@') {
+            args.warning_filters.apply_warning_spec("+3")?;
+            args.warning_filters.apply_warn_error_spec("+3")?;
+        } else if clean.starts_with("--") || clean.starts_with('-') {
+            args.warning_filters.apply_warning_spec("-3")?;
+        }
+        args.alert_specs.push(clean);
+    } else if tok == "-color" {
+        let raw = take_next_value("-color", iter)?;
+        args.color_mode = DiagnosticColorMode::from_cli_value(&raw)?;
+    } else if let Some(raw) = tok.strip_prefix("-color=") {
+        args.color_mode = DiagnosticColorMode::from_cli_value(raw)?;
+    } else if tok == "-error-style" {
+        let raw = take_next_value("-error-style", iter)?;
+        args.error_style = DiagnosticErrorStyle::from_cli_value(&raw)?;
+    } else if let Some(raw) = tok.strip_prefix("-error-style=") {
+        args.error_style = DiagnosticErrorStyle::from_cli_value(raw)?;
+    } else if tok == "-dllib" {
+        let raw = take_next_value("-dllib", iter)?;
+        args.dllibs.extend(split_shell_words("olang", &raw)?);
+    } else if tok == "-dllpath" {
+        let raw = take_next_value("-dllpath", iter)?;
+        args.dllpaths
+            .push(PathBuf::from(require_non_empty_cli_val("-dllpath", &raw)?));
+    } else if tok == "-annot" {
+        args.text_annot = TextAnnotMode::EmitTextAnnot;
+    } else if tok == "-bin-annot-occurrences" {
+        args.bin_annot = BinAnnotMode::EmitOcmt;
+        args.bin_annot_occurrences = BinAnnotOccurrencesMode::TrackOccurrences;
+    } else if tok == "-stop-after" {
+        let raw = take_next_value("-stop-after", iter)?;
+        args.stop_after = StopAfterStage::from_cli_value(&raw)?;
+    } else if tok == "-dsource" {
+        args.dump_flags.source = DumpIrFlag::Enabled;
+    } else if tok == "-dparsetree" {
+        args.dump_flags.parsetree = DumpIrFlag::Enabled;
+    } else if tok == "-dtypedtree" {
+        args.dump_flags.typedtree = DumpIrFlag::Enabled;
+    } else if tok == "-i" {
+        args.print_inferred_intf = PrintInferredIntfMode::PrintMliToStdout;
+    } else if tok == "-nopervasives" {
+        args.pervasives_mode = PervasivesOpenMode::NoPervasives;
+    } else if tok == "-match-context-rows" {
+        let raw = take_next_value("-match-context-rows", iter)?;
+        let rows =
+            raw.parse::<u32>()
+                .ok()
+                .filter(|&n| n >= 1)
+                .ok_or_else(|| OlangError::CliUsage {
+                    tool: "olang",
+                    message: format!("invalid -match-context-rows '{raw}' (expected integer >= 1)"),
+                })?;
+        args.match_context_rows = rows;
+    } else if tok == "-function-sections" {
+        args.function_sections = FunctionSectionsMode::Enabled;
+    } else if tok == "-no-function-sections" {
+        args.function_sections = FunctionSectionsMode::Disabled;
+    } else if tok == "--ocaml-bridge" {
+        args.config_magic_style = ConfigMagicStyle::Ocaml55Bridge;
+        args.artifact_ext_style = ArtifactExtensionStyle::OcamlStandard;
+    } else if matches!(tok, "--cookie" | "-cookie") {
+        let raw = take_next_value(tok, iter)?;
+        args.ppx_cookies.push(parse_ppx_cookie_kv(&raw)?);
+    } else if let Some(raw) = tok.strip_prefix("--cookie=") {
+        args.ppx_cookies.push(parse_ppx_cookie_kv(raw)?);
     } else {
         return Ok(false);
     }
@@ -1065,6 +1772,9 @@ struct ObjectAsmFlagState {
 /// Baseline [`OlangDriverArgs`].
 fn default_driver_args() -> OlangDriverArgs {
     OlangDriverArgs {
+        persona: DriverPersona::OlangNative,
+        artifact_ext_style: ArtifactExtensionStyle::OlangCleanRoom,
+        config_magic_style: ConfigMagicStyle::CleanRoomOlang,
         output_kind: DriverOutputKind::NativeExecutable,
         output_path: None,
         target_triple: None,
@@ -1078,6 +1788,7 @@ fn default_driver_args() -> OlangDriverArgs {
         bin_annot: BinAnnotMode::Disabled,
         link_all: LinkAllMode::DefaultDeadStrip,
         pie_mode: PieLinkMode::DefaultPie,
+        symbol_strip: SymbolStripMode::RetainSymbols,
         keep_asm: KeepAsmMode::Disabled,
         link_artifact_mode: LinkArtifactMode::Executable,
         for_pack_prefix: None,
@@ -1112,8 +1823,58 @@ fn default_driver_args() -> OlangDriverArgs {
         warning_spec: None,
         warn_error_spec: None,
         preprocessor_cmd: None,
+        strict_sequence: StrictSequenceMode::Relaxed,
+        strict_formats: StrictFormatsMode::Strict,
+        short_paths: ShortPathsMode::Standard,
+        keep_locs: KeepLocsMode::KeepLocs,
+        keep_docs: KeepDocsMode::DropDocs,
+        alert_specs: Vec::new(),
+        color_mode: DiagnosticColorMode::Auto,
+        error_style: DiagnosticErrorStyle::Contextual,
+        absname_mode: AbsnameMode::Relative,
+        unboxed_types_policy: UnboxedTypesPolicy::ExplicitAttrOnly,
+        rectypes_mode: RectypesMode::Disabled,
+        labels_mode: LabelsMode::TypedLabels,
+        principal_mode: PrincipalTypingMode::Standard,
+        thread_mode: ThreadFlagMode::DefaultDomains,
+        custom_runtime: CustomRuntimeMode::StandardNative,
+        dllibs: Vec::new(),
+        dllpaths: Vec::new(),
+        text_annot: TextAnnotMode::Disabled,
+        bin_annot_occurrences: BinAnnotOccurrencesMode::Disabled,
+        stop_after: StopAfterStage::FullPipeline,
+        dump_flags: CompilerDumpFlags::default(),
+        print_inferred_intf: PrintInferredIntfMode::Disabled,
+        pervasives_mode: PervasivesOpenMode::ImplicitStdlibOpen,
+        match_context_rows: 32,
+        function_sections: FunctionSectionsMode::Enabled,
+        ppx_cookies: Vec::new(),
         inputs: Vec::new(),
     }
+}
+
+/// Builds baseline [`OlangDriverArgs`] used internally by `olang-mklib` when compiling `.c` or `.cmxa` units.
+///
+/// # Arguments
+/// * `target_triple` - Optional `--target` triple.
+/// * `debug_mode` - [`MklibDebugMode`] (`-g`).
+/// * `ccopts` - Forwarded `-ccopt` options.
+///
+/// # Returns
+/// Configured [`OlangDriverArgs`].
+pub(crate) fn default_driver_args_for_mklib(
+    target_triple: Option<TargetTriple>,
+    debug_mode: MklibDebugMode,
+    ccopts: Vec<String>,
+) -> OlangDriverArgs {
+    let mut args = default_driver_args();
+    args.target_triple = target_triple;
+    if debug_mode == MklibDebugMode::Enabled {
+        args.debug_info = DebugInfoMode::DwarfLineTables;
+        args.debug_origin = DebugFlagOrigin::AutoFromDashG;
+    }
+    args.ccopts = ccopts;
+    args
 }
 
 /// Folds a single output-stage token (`-c`, `-S`, `-emit-*`, `-E`, etc.) preserving non-clobbering `-c -S`.
@@ -1154,8 +1915,44 @@ fn apply_output_stage_token(
     false
 }
 
+/// Scans `raw_args` for a leading `--ocaml-persona=<name>` or `--install-opam-aliases` directive.
+///
+/// # Arguments
+/// * `argv0` - Process `argv[0]`.
+/// * `raw_args` - Raw CLI arguments excluding `argv[0]`.
+///
+/// # Returns
+/// Tuple `(resolved_persona, optional_opam_bin_dir, filtered_args)`.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] on malformed `--ocaml-persona` or empty `--install-opam-aliases`.
+fn extract_persona_and_install_cmd(
+    argv0: &str,
+    raw_args: &[String],
+) -> OlangResult<(DriverPersona, Option<PathBuf>, Vec<String>)> {
+    let mut persona = DriverPersona::from_argv0(argv0);
+    let mut install_dir: Option<PathBuf> = None;
+    let mut filtered = Vec::with_capacity(raw_args.len());
+    let mut iter = raw_args.iter();
+    while let Some(tok) = iter.next() {
+        if let Some(p_val) = tok.strip_prefix("--ocaml-persona=") {
+            persona = DriverPersona::from_cli_value(p_val)?;
+        } else if tok == "--install-opam-aliases" {
+            let dir_raw = take_next_value("--install-opam-aliases", &mut iter)?;
+            let clean = require_non_empty_cli_val("--install-opam-aliases", &dir_raw)?;
+            install_dir = Some(PathBuf::from(clean));
+        } else if let Some(dir_raw) = tok.strip_prefix("--install-opam-aliases=") {
+            let clean = require_non_empty_cli_val("--install-opam-aliases", dir_raw)?;
+            install_dir = Some(PathBuf::from(clean));
+        } else {
+            filtered.push(tok.clone());
+        }
+    }
+    Ok((persona, install_dir, filtered))
+}
+
 impl OlangDriverCommand {
-    /// Parses `olang` CLI arguments (excluding `argv[0]`).
+    /// Parses `olang` CLI arguments (excluding `argv[0]`) under [`DriverPersona::OlangNative`].
     ///
     /// # Arguments
     /// * `raw_args` - Slice of CLI argument strings following the program name.
@@ -1166,9 +1963,32 @@ impl OlangDriverCommand {
     /// # Errors
     /// Returns [`OlangError`] on unknown flags, missing flag values, invalid target triples, or empty inputs.
     pub fn parse(raw_args: &[String]) -> OlangResult<Self> {
-        if raw_args.len() == 1
+        Self::parse_with_argv0("olang", raw_args)
+    }
+
+    /// Parses CLI arguments honoring `argv0` toolchain personas (`olang`, `ocamlopt`, `ocamlopt.opt`,
+    /// `olang-mklib`, `ocamlmklib`).
+    ///
+    /// # Arguments
+    /// * `argv0` - Invoked executable name (`argv[0]`).
+    /// * `raw_args` - Slice of CLI argument strings following `argv[0]`.
+    ///
+    /// # Returns
+    /// Validated [`OlangDriverCommand`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on unknown flags, missing flag values, invalid target triples, or empty inputs.
+    pub fn parse_with_argv0(argv0: &str, raw_args: &[String]) -> OlangResult<Self> {
+        let (persona, install_dir, eff_args) = extract_persona_and_install_cmd(argv0, raw_args)?;
+        if let Some(bin_dir) = install_dir {
+            return Ok(Self::InstallOpamAliases { bin_dir });
+        }
+        if persona == DriverPersona::OcamlMklib {
+            return Ok(Self::Mklib(Box::new(OlangMklibCommand::parse(&eff_args)?)));
+        }
+        if eff_args.len() == 1
             && matches!(
-                raw_args.first().map(String::as_str),
+                eff_args.first().map(String::as_str),
                 Some("-version" | "--version")
             )
         {
@@ -1176,9 +1996,13 @@ impl OlangDriverCommand {
         }
 
         let mut args = default_driver_args();
+        args.persona = persona;
+        if persona == DriverPersona::OcamlOpt {
+            args.artifact_ext_style = ArtifactExtensionStyle::OcamlStandard;
+        }
         let mut obj_asm = ObjectAsmFlagState::default();
         let mut pending_probe: Option<PendingProbe> = None;
-        let mut iter = raw_args.iter();
+        let mut iter = eff_args.iter();
         while let Some(tok) = iter.next() {
             if tok == "-vnum" {
                 pending_probe = Some(PendingProbe::VersionNumber);
@@ -1217,6 +2041,8 @@ impl OlangDriverCommand {
                 let raw_pp = take_next_value("-pp", &mut iter)?;
                 let _ = split_shell_words("olang", &raw_pp)?;
                 args.preprocessor_cmd = Some(raw_pp);
+            } else if tok == "-Oclassic" {
+                args.opt_level = OptimizationLevel::O1;
             } else if tok.starts_with("-O") {
                 args.opt_level = OptimizationLevel::from_cli_flag(tok)?;
             } else if tok.starts_with('-') {
@@ -1232,42 +2058,63 @@ impl OlangDriverCommand {
             }
         }
 
-        if let Some(probe) = pending_probe {
-            let query = match probe {
-                PendingProbe::VersionNumber => DriverProbeQuery::VersionNumber,
-                PendingProbe::WhereStdlib => DriverProbeQuery::WhereStdlib,
-                PendingProbe::FullConfig => DriverProbeQuery::FullConfig {
-                    target_triple: args.target_triple,
-                },
-                PendingProbe::ConfigVar(key) => DriverProbeQuery::ConfigVar {
-                    key,
-                    target_triple: args.target_triple,
-                },
-            };
-            return Ok(Self::Probe(query));
-        }
-
-        if let Some(triple) = &args.target_triple
-            && args.debug_origin == DebugFlagOrigin::AutoFromDashG
-        {
-            args.debug_info = DebugInfoMode::default_for_g_flag(triple);
-        }
-
-        if args.wasm_initial_memory_bytes.is_some() || args.wasm_max_memory_bytes.is_some() {
-            let check_triple = match &args.target_triple {
-                Some(t) => t.clone(),
-                None => TargetTriple::new("wasm32-wasip1")?,
-            };
-            let _ = args.effective_wasm_memory_bounds(&check_triple)?;
-        }
-
-        if args.inputs.is_empty() {
-            return Err(OlangError::CliUsage {
-                tool: "olang",
-                message: String::from("no input files specified"),
-            });
-        }
-
-        Ok(Self::Compile(Box::new(args)))
+        finalize_parsed_driver_command(args, pending_probe)
     }
+}
+
+/// Finalizes probe dispatch, `-g` target adaptation, `-thread` `+threads` injection, Wasm memory bounds,
+/// and non-empty input validation on `args`.
+///
+/// # Arguments
+/// * `args` - Populated [`OlangDriverArgs`].
+/// * `pending_probe` - Optional [`PendingProbe`] (`-vnum`, `-where`, `-config`, `-config-var`).
+///
+/// # Returns
+/// Validated [`OlangDriverCommand`].
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid Wasm memory bounds or empty compilation inputs.
+fn finalize_parsed_driver_command(
+    mut args: OlangDriverArgs,
+    pending_probe: Option<PendingProbe>,
+) -> OlangResult<OlangDriverCommand> {
+    if let Some(probe) = pending_probe {
+        let query = match probe {
+            PendingProbe::VersionNumber => DriverProbeQuery::VersionNumber,
+            PendingProbe::WhereStdlib => DriverProbeQuery::WhereStdlib,
+            PendingProbe::FullConfig => DriverProbeQuery::FullConfig {
+                target_triple: args.target_triple,
+                magic_style: args.config_magic_style,
+            },
+            PendingProbe::ConfigVar(key) => DriverProbeQuery::ConfigVar {
+                key,
+                target_triple: args.target_triple,
+                magic_style: args.config_magic_style,
+            },
+        };
+        return Ok(OlangDriverCommand::Probe(query));
+    }
+
+    if let Some(triple) = &args.target_triple
+        && args.debug_origin == DebugFlagOrigin::AutoFromDashG
+    {
+        args.debug_info = DebugInfoMode::default_for_g_flag(triple);
+    }
+
+    if args.wasm_initial_memory_bytes.is_some() || args.wasm_max_memory_bytes.is_some() {
+        let check_triple = match &args.target_triple {
+            Some(t) => t.clone(),
+            None => TargetTriple::new("wasm32-wasip1")?,
+        };
+        let _ = args.effective_wasm_memory_bounds(&check_triple)?;
+    }
+
+    if args.inputs.is_empty() {
+        return Err(OlangError::CliUsage {
+            tool: "olang",
+            message: String::from("no input files specified"),
+        });
+    }
+
+    Ok(OlangDriverCommand::Compile(Box::new(args)))
 }

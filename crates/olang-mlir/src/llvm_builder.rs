@@ -12,13 +12,13 @@ use melior::{
     dialect::llvm::r#type as llvm_type,
     ir::{
         Attribute, AttributeLike as _, Block, BlockLike, Identifier, Location, Module, Operation,
-        Region, Type, TypeLike, Value, ValueLike,
+        Region, RegionLike as _, Type, TypeLike, Value, ValueLike,
         attribute::{
-            ArrayAttribute, DenseI32ArrayAttribute, FlatSymbolRefAttribute, FloatAttribute,
-            IntegerAttribute, StringAttribute, TypeAttribute,
+            ArrayAttribute, DenseElementsAttribute, DenseI32ArrayAttribute, FlatSymbolRefAttribute,
+            FloatAttribute, IntegerAttribute, StringAttribute, TypeAttribute,
         },
         operation::{OperationBuilder, OperationLike as _},
-        r#type::IntegerType,
+        r#type::{IntegerType, RankedTensorType},
     },
 };
 use mlir_sys::{
@@ -752,20 +752,25 @@ impl<'c> LlvmDialectBuilder<'c> {
         names
     }
 
-    /// Removes an uninitialized external `llvm.mlir.global` stub named `sym_name` if present.
+    /// Removes an uninitialized external `llvm.mlir.global` or declaration-only `llvm.func` stub
+    /// named `sym_name` if present.
     ///
     /// Used when appending `@olang_global_*` / `@olang_prim_*` `weak_odr` wrapper functions to a
-    /// module that previously emitted an uninitialized global placeholder for the same symbol.
+    /// module that previously emitted an external placeholder or function declaration for the same symbol.
     ///
     /// # Arguments
-    /// * `sym_name` - Target global symbol name (without `@`).
+    /// * `sym_name` - Target global or external function symbol name (without `@`).
     pub fn remove_external_global_stub(&self, sym_name: &str) {
         let mut cur = self.module.body().first_operation();
         while let Some(op) = cur {
             cur = op.next_in_block();
-            if op.attribute("global_type").is_ok() && op.attribute("value").is_err() {
+            let is_uninit_global =
+                op.attribute("global_type").is_ok() && op.attribute("value").is_err();
+            let is_extern_func = op.attribute("function_type").is_ok()
+                && op.region(0).is_ok_and(|r| r.first_block().is_none());
+            if is_uninit_global || is_extern_func {
                 let matches_target = op.attribute("sym_name").is_ok_and(|attr| {
-                    // SAFETY: `sym_name` on `llvm.mlir.global` is an `MlirStringAttr` owned by `self.context`.
+                    // SAFETY: `sym_name` on `llvm.mlir.global` / `llvm.func` is an `MlirStringAttr` owned by `self.context`.
                     unsafe {
                         let sr = mlirStringAttrGetValue(attr.to_raw());
                         std::slice::from_raw_parts(sr.data.cast::<u8>(), sr.length)
@@ -773,7 +778,7 @@ impl<'c> LlvmDialectBuilder<'c> {
                     }
                 });
                 if matches_target {
-                    // SAFETY: `op` is a live top-level `llvm.mlir.global` with zero SSA results,
+                    // SAFETY: `op` is a live top-level declaration with zero SSA results,
                     // safe to unlink from `self.module.body()` and destroy after advancing `cur`.
                     unsafe {
                         let raw = op.to_raw();
@@ -2438,6 +2443,80 @@ impl<'c> LlvmDialectBuilder<'c> {
             block,
             "llvm.cond_br",
             OperationBuilder::new("llvm.cond_br", self.loc)
+                .add_operands(&all_ops)
+                .add_attributes(&attrs)
+                .add_successors(&succs),
+        )
+    }
+
+    /// Emits a multi-way `llvm.switch` jump-table / binary-search terminator on `value`.
+    ///
+    /// # Arguments
+    /// * `block` - Terminated [`Block`].
+    /// * `value` - Signless integer selector [`Value`] (e.g. `i64` or `i32`).
+    /// * `default_edge` - `(default_dest, default_operands)` fallback target and block arguments.
+    /// * `cases` - Slice of `(case_value, case_dest, case_operands)` jump-table arms.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmDialectBuild`] if attribute or instruction construction fails.
+    pub fn switch<'b>(
+        &self,
+        block: &'b Block<'c>,
+        value: Value<'c, 'b>,
+        default_edge: (&Block<'c>, &[Value<'c, 'b>]),
+        cases: &[(i64, &Block<'c>, &[Value<'c, 'b>])],
+    ) -> OlangResult<()> {
+        let (def_dest, def_ops) = default_edge;
+        let val_ty = value.r#type();
+        let mut succs = Vec::with_capacity(cases.len().saturating_add(1));
+        succs.push(def_dest);
+        let mut all_ops = Vec::new();
+        all_ops.push(value);
+        all_ops.extend_from_slice(def_ops);
+
+        let mut case_int_attrs = Vec::with_capacity(cases.len());
+        let mut case_seg_lens = Vec::with_capacity(cases.len());
+        let mut total_case_ops: i32 = 0;
+        for &(cv, c_dest, c_ops) in cases {
+            succs.push(c_dest);
+            let seg_len = i32::try_from(c_ops.len()).unwrap_or(i32::MAX);
+            case_seg_lens.push(seg_len);
+            total_case_ops = total_case_ops.saturating_add(seg_len);
+            all_ops.extend_from_slice(c_ops);
+            case_int_attrs.push(IntegerAttribute::new(val_ty, cv).into());
+        }
+
+        let def_len_i32 = i32::try_from(def_ops.len()).unwrap_or(i32::MAX);
+        let mut attrs: Vec<(Identifier<'c>, Attribute<'c>)> = vec![
+            (
+                Identifier::new(self.context, "operandSegmentSizes"),
+                DenseI32ArrayAttribute::new(self.context, &[1, def_len_i32, total_case_ops]).into(),
+            ),
+            (
+                Identifier::new(self.context, "case_operand_segments"),
+                DenseI32ArrayAttribute::new(self.context, &case_seg_lens).into(),
+            ),
+        ];
+        if !case_int_attrs.is_empty() {
+            let dim = u64::try_from(case_int_attrs.len()).unwrap_or(0);
+            let tensor_ty: Type<'c> = if self.fault == LlvmBuilderFault::FailOpBuild {
+                val_ty
+            } else {
+                RankedTensorType::new(&[dim], val_ty, None).into()
+            };
+            let dense = DenseElementsAttribute::new(tensor_ty, &case_int_attrs).map_err(|err| {
+                OlangError::LlvmDialectBuild {
+                    operation: String::from("llvm.switch"),
+                    reason: err.to_string(),
+                }
+            })?;
+            attrs.push((Identifier::new(self.context, "case_values"), dense.into()));
+        }
+
+        self.append_op0(
+            block,
+            "llvm.switch",
+            OperationBuilder::new("llvm.switch", self.loc)
                 .add_operands(&all_ops)
                 .add_attributes(&attrs)
                 .add_successors(&succs),

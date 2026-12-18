@@ -28,12 +28,19 @@ extern "C" {
 #define OLANG_NORETURN
 #endif
 
+#ifndef CAMLnoreturn
+/** Unified `<caml/fail.h>` non-returning function attribute alias (`CAMLnoreturn`). */
+#define CAMLnoreturn OLANG_NORETURN
+#endif
+
 /** Raises an arbitrary pre-constructed OCaml exception packet `bucket`. */
 CAMLextern OLANG_NORETURN void caml_raise(value bucket);
 /** Raises a nullary exception constructor `tag`. */
 CAMLextern OLANG_NORETURN void caml_raise_constant(value tag);
 /** Raises a unary exception constructor `tag` carrying `arg`. */
 CAMLextern OLANG_NORETURN void caml_raise_with_arg(value tag, value arg);
+/** Raises an `nargs`-argument exception constructor `tag` carrying `arg[0..nargs)`. */
+CAMLextern OLANG_NORETURN void caml_raise_with_args(value tag, int nargs, value arg[]);
 /** Raises a unary exception constructor `tag` carrying a fresh OCaml string copied from `msg`. */
 CAMLextern OLANG_NORETURN void caml_raise_with_string(value tag, const char *msg);
 /** Raises `Failure msg`. */

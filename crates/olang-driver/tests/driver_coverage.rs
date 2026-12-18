@@ -411,28 +411,104 @@ fn verify_linker_platform_flags_and_ocmx_refresh() -> OlangResult<()> {
     let macho_cands = default_llvm23_lto_candidates_for_triple(&darwin_t);
     let elf_cands = default_llvm23_lto_candidates_for_triple(&linux_t);
     check(
-        macho_lto.len() == 7
-            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-dead_strip"))
-            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-x"))
-            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-S"))
-            && macho_lto.contains(&std::ffi::OsString::from("-Wl,-exported_symbol,_main"))
-            && macho_full_lto.contains(&std::ffi::OsString::from("-flto"))
-            && macho_dbg.len() == 2
-            && macho_nolto.len() == 5
-            && elf_lto.len() == 4
-            && !elf_lto.contains(&std::ffi::OsString::from("-no-pie"))
-            && elf_lto.contains(&std::ffi::OsString::from("-Wl,--gc-sections"))
-            && elf_lto.contains(&std::ffi::OsString::from("-Wl,-s"))
-            && elf_full_lto_lld.contains(&std::ffi::OsString::from("-flto"))
-            && elf_full_lto_lld.contains(&std::ffi::OsString::from("-fuse-ld=lld"))
-            && elf_dbg.len() == 1
-            && !elf_dbg.contains(&std::ffi::OsString::from("-no-pie"))
-            && win_flags.is_empty()
-            && !macho_cands.is_empty()
-            && !elf_cands.is_empty(),
-        "native_linker_platform_flags across Mach-O, ELF, and PE",
+        !macho_cands.is_empty() && !elf_cands.is_empty(),
+        "LTO candidates non-empty",
     )?;
-    verify_elf_lto_toolchain_discovery(&linux_t)?;
+    assert_stripped_and_lto_linker_flags(
+        (&darwin_t, &linux_t),
+        (&macho_lto, &macho_full_lto, &macho_dbg, &macho_nolto),
+        (&elf_lto, &elf_full_lto_lld, &elf_dbg, &win_flags),
+        &flag_fs,
+    )?;
+    verify_elf_lto_toolchain_discovery_and_ocmx_refresh(&linux_t)
+}
+
+/// Asserts stripped and LTO linker flag combinations across Mach-O, ELF, and PE.
+///
+/// # Arguments
+/// * `triples` - `(darwin_t, linux_t)` pair.
+/// * `macho` - `(macho_lto, macho_full_lto, macho_dbg, macho_nolto)` flag slices.
+/// * `elf_win` - `(elf_lto, elf_full_lto_lld, elf_dbg, win_flags)` flag slices.
+/// * `flag_fs` - Virtual [`InMemoryFs`].
+///
+/// # Errors
+/// Returns [`OlangError`] on flag mismatch.
+fn assert_stripped_and_lto_linker_flags(
+    triples: (&TargetTriple, &TargetTriple),
+    macho: (
+        &[std::ffi::OsString],
+        &[std::ffi::OsString],
+        &[std::ffi::OsString],
+        &[std::ffi::OsString],
+    ),
+    elf_win: (
+        &[std::ffi::OsString],
+        &[std::ffi::OsString],
+        &[std::ffi::OsString],
+        &[std::ffi::OsString],
+    ),
+    flag_fs: &InMemoryFs,
+) -> OlangResult<()> {
+    let (darwin_t, linux_t) = triples;
+    let (macho_lto, macho_full_lto, macho_dbg, macho_nolto) = macho;
+    let (elf_lto, elf_full_lto_lld, elf_dbg, win_flags) = elf_win;
+    let strip_pol = (
+        olang_driver::LinkAllMode::DefaultDeadStrip,
+        olang_driver::PieLinkMode::DefaultPie,
+        olang_driver::SymbolStripMode::StripSymbols,
+    );
+    let macho_stripped = olang_driver::native_linker_platform_flags_with_strip(
+        darwin_t,
+        DebugInfoMode::Disabled,
+        LtoMode::Disabled,
+        strip_pol,
+        &[],
+        flag_fs,
+    );
+    let elf_stripped = olang_driver::native_linker_platform_flags_with_strip(
+        linux_t,
+        DebugInfoMode::Disabled,
+        LtoMode::Disabled,
+        strip_pol,
+        &[],
+        flag_fs,
+    );
+    let has_flag =
+        |flags: &[std::ffi::OsString], s: &str| flags.contains(&std::ffi::OsString::from(s));
+    check(
+        macho_lto.len() == 5
+            && has_flag(macho_lto, "-Wl,-dead_strip")
+            && !has_flag(macho_lto, "-Wl,-x")
+            && !has_flag(macho_lto, "-Wl,-S")
+            && has_flag(macho_lto, "-Wl,-exported_symbol,_main")
+            && has_flag(&macho_stripped, "-Wl,-x")
+            && has_flag(&macho_stripped, "-Wl,-S")
+            && has_flag(macho_full_lto, "-flto")
+            && macho_dbg.len() == 2
+            && macho_nolto.len() == 3
+            && elf_lto.len() == 3
+            && !has_flag(elf_lto, "-no-pie")
+            && has_flag(elf_lto, "-Wl,--gc-sections")
+            && !has_flag(elf_lto, "-Wl,-s")
+            && has_flag(&elf_stripped, "-Wl,-s")
+            && has_flag(elf_full_lto_lld, "-flto")
+            && has_flag(elf_full_lto_lld, "-fuse-ld=lld")
+            && elf_dbg.len() == 1
+            && !has_flag(elf_dbg, "-no-pie")
+            && win_flags.is_empty(),
+        "native_linker_platform_flags across Mach-O, ELF, and PE",
+    )
+}
+
+/// Verifies ELF LTO toolchain discovery and `refresh_ocmx_exports_from_optimized_hloml`.
+///
+/// # Arguments
+/// * `linux_t` - Linux `x86_64` [`TargetTriple`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn verify_elf_lto_toolchain_discovery_and_ocmx_refresh(linux_t: &TargetTriple) -> OlangResult<()> {
+    verify_elf_lto_toolchain_discovery(linux_t)?;
 
     let mut ghost_exports = vec![OcmxExportSymbol::new(
         NonEmptyText::new("ghost")?,
@@ -1374,8 +1450,7 @@ fn exercise_native_link_variants(
         "missing toolchain rejected",
     )?;
 
-    // Pre-archive 2-unit (`stdlib` + `str`) archive via `ensure_stdlib_artifacts`:
-    push_proc(runner, 0, b"", b"");
+    // Warm profile-shared `libolang_stdlib.a` cache hit via `ensure_stdlib_artifacts` (zero `ar` subprocesses):
     let prep_link = ensure_stdlib_artifacts(
         tc,
         &BTreeSet::new(),
@@ -1384,9 +1459,12 @@ fn exercise_native_link_variants(
         &TargetTriple::new("aarch64-apple-darwin")?,
         (vfs, runner, ports.mlir_session, ports.llvm_target),
     )?;
+    check(
+        vfs.exists(&prep_link.archive_path),
+        "profile-shared libolang_stdlib.a already warm in VFS",
+    )?;
 
-    // Archive not yet in VFS -> `ar` ok + C stub compile ok + linker non-zero exit:
-    push_proc(runner, 0, b"", b"");
+    // Warm `stdlib` cache + C stub compile ok + linker non-zero exit:
     push_proc(runner, 0, b"", b"");
     push_proc(runner, 1, b"", b"ld: undefined symbol");
     check(
@@ -1394,8 +1472,7 @@ fn exercise_native_link_variants(
         "linker non-zero -> NativeLink",
     )?;
 
-    // Populate exact `prep_link.archive_path`, then C stub compile ok + linker exit 0:
-    vfs.write_bytes(&prep_link.archive_path, b"!<arch>\n")?;
+    // C stub compile ok + linker exit 0:
     vfs.write_bytes(Path::new("/app/my_exe"), b"exe")?;
     push_proc(runner, 0, b"", b"");
     push_proc(runner, 0, b"", b"");
@@ -1617,6 +1694,7 @@ fn verify_classify_oml_effect_usage() -> OlangResult<()> {
 
     let mk_mod = |op: OpKind| MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("f"),
             visibility: SymbolVisibility::Public,
             arg_types: Vec::new(),
@@ -3167,6 +3245,7 @@ fn phase_m5_coff_c_stub_stdlib_lib_and_link_specs_covered() -> OlangResult<()> {
         push_proc(&runner, 0, b"", b"");
         let prof = StdlibCacheProfile {
             opt_level: OptimizationLevel::O3,
+            debug_info: DebugInfoMode::Disabled,
             lto_mode: lto,
             cpu_policy: &TargetCpuPolicy::X86_64V3Avx2Fma,
         };
@@ -3628,5 +3707,145 @@ fn phase_m5_resolve_driver_toolchain_and_execute_driver_errors_covered() -> Olan
             && matches!(msvc_err_res, Err(OlangError::MsvcToolchainDiscovery { .. }))
             && execute_driver(&elf_exe_cmd, &empty_fs).is_err(),
         "resolve_driver_toolchain and execute_driver error propagation",
+    )
+}
+
+/// Returns the OCaml 5.5.2 Phase 3A end-to-end verification program source.
+///
+/// Exercises GADT `Bigarray`, `Stdlib.*` aliases, `Printf.Args`, `Format.Args`/`dprintf`/`stag`,
+/// `Scanf` `%r`/`%n`/`%(...%)`, `Str` `> 9` groups, `Thread` + `Domain.DLS` + `Event`, `Unix`, and `Dynlink`.
+///
+/// # Returns
+/// Static OCaml 5.5.2 program text.
+const fn phase_3a_e2e_ocaml_source() -> &'static str {
+    r#"
+type Format.stag += Bold_tag
+
+let check_bigarray () : float =
+  let ba = Bigarray.Array1.create Bigarray.Float64 Bigarray.C_layout 2 in
+  Bigarray.Array1.set ba 0 1.25;
+  Bigarray.Array1.set ba 1 2.75;
+  let step : type a b c. (a, b, c) Bigarray.Array1.t -> float = fun arr ->
+    match (Bigarray.Array1.kind arr, Bigarray.Array1.layout arr) with
+    | Bigarray.Float64, Bigarray.C_layout ->
+        Bigarray.Array1.get arr 0 +. Bigarray.Array1.get arr 1
+    | _ -> 0.0
+  in
+  step ba
+
+let () =
+  let ba_sum = check_bigarray () in
+  assert (ba_sum = 4.0);
+  let xs = Stdlib.List.map (fun x -> x + 1) [1; 2; 3] in
+  let tbl = Stdlib.Hashtbl.create 4 in
+  Stdlib.Hashtbl.add tbl "k" (Stdlib.List.fold_left ( + ) 0 xs);
+  assert (Stdlib.Hashtbl.find tbl "k" = 9);
+  let rv, suspended = Gc.ramp_up (fun () -> 55) in
+  Gc.ramp_down suspended;
+  assert (rv = 55);
+  let joined_fmt = ("a=%d" ^^ ",b=%s") in
+  assert (string_of_format joined_fmt = "a=%d%,,b=%s");
+  assert (Printf.sprintf joined_fmt 1 "z" = "a=1,b=z");
+  let p_args = Printf.lsprintf "%d-%s-%.3F-%.2F" [42; "ok"; 3.14159; 3.0] in
+  assert (p_args = "42-ok-3.14-3.");
+  let f_args = Format.lasprintf "@[<h>%d %s %.2F@]" [7; "box"; 2.0] in
+  assert (f_args = "7 box 2.");
+  let d_doc = Format.dprintf "<%s:%d>" "deferred" 9 in
+  assert (Format.asprintf "%t" d_doc = "<deferred:9>");
+  let stag_buf = Buffer.create 32 in
+  let stag_ppf = Format.formatter_of_buffer stag_buf in
+  Format.pp_set_mark_tags stag_ppf true;
+  Format.pp_set_formatter_stag_functions stag_ppf
+    { Format.mark_open_stag = (function Bold_tag -> "<b>" | _ -> "");
+      mark_close_stag = (function Bold_tag -> "</b>" | _ -> "");
+      print_open_stag = (fun _ -> ());
+      print_close_stag = (fun _ -> ()) };
+  Format.fprintf stag_ppf "@{<x>plain@}%!";
+  Format.pp_open_stag stag_ppf Bold_tag;
+  Format.pp_print_string stag_ppf "hi";
+  Format.pp_close_stag stag_ppf ();
+  Format.pp_print_flush stag_ppf ();
+  assert (Buffer.contents stag_buf = "plain<b>hi</b>");
+  let custom_rd ib = Scanf.bscanf ib "%d" (fun n -> n * 10) in
+  let sc_out =
+    Scanf.sscanf "12 abc 5" "%d %[a-c] %r%n" custom_rd
+      (fun a cls r n -> Printf.sprintf "%d:%s:%d:%d" a cls r n)
+  in
+  assert (sc_out = "12:abc:50:8");
+  let dyn_fmt = Scanf.format_from_string "%d:%s" "%d:%s" in
+  let dyn_res = Scanf.sscanf "77:zed" dyn_fmt (fun n s -> Printf.sprintf "%s=%d" s n) in
+  assert (dyn_res = "zed=77");
+  let re12 =
+    Str.regexp "\\(a\\)\\(b\\)\\(c\\)\\(d\\)\\(e\\)\\(f\\)\\(g\\)\\(h\\)\\(i\\)\\(j\\)\\(k\\)\\(l\\)"
+  in
+  assert (Str.string_match re12 "abcdefghijkl" 0);
+  assert (Str.matched_group 12 "abcdefghijkl" = "l");
+  let dls_k = Domain.DLS.new_key (fun () -> 100) in
+  Domain.DLS.set dls_k 777;
+  let ch = Event.new_channel () in
+  let sender =
+    Thread.create (fun () ->
+      Thread.yield ();
+      let observed_dls = Domain.DLS.get dls_k in
+      Event.sync (Event.send ch (observed_dls, Thread.id (Thread.self ())))) ()
+  in
+  let recv_dls, child_tid = Event.sync (Event.receive ch) in
+  Thread.join sender;
+  assert (recv_dls = 777);
+  assert (child_tid > 0 && child_tid <> Thread.id (Thread.self ()));
+  let sock = Unix.socket Unix.PF_INET Unix.SOCK_STREAM 0 in
+  let rcvbuf = Unix.getsockopt_int sock Unix.SO_RCVBUF in
+  Unix.close sock;
+  assert (rcvbuf > 0);
+  Dynlink.prohibit ["Forbidden_plugin"];
+  let units = Dynlink.main_program_units () in
+  assert (Stdlib.List.length units > 0);
+  print_string "P1|";
+  Printf.printf "P2|";
+  Format.printf "P3@."
+"#
+}
+
+/// Compiles and executes the Phase 3A OCaml 5.5.2 standard-library verification binary end-to-end.
+///
+/// # Errors
+/// Returns [`OlangError`] if compilation or runtime assertions fail.
+#[test]
+fn phase_3a_ocaml55_stdlib_gadt_printf_scanf_thread_unix_e2e() -> OlangResult<()> {
+    let olang_bin = env!("CARGO_BIN_EXE_olang");
+    let sb = std::env::temp_dir().join(format!("olang_p3a_e2e_{}", std::process::id()));
+    StdFs.create_dir_all(&sb)?;
+    let ml_path = sb.join("phase3a_check.ml");
+    let exe_path = sb.join(format!("phase3a_check{}", std::env::consts::EXE_SUFFIX));
+    StdFs.write_bytes(&ml_path, phase_3a_e2e_ocaml_source().as_bytes())?;
+
+    let build = Command::new(olang_bin)
+        .arg(&ml_path)
+        .arg("-o")
+        .arg(&exe_path)
+        .output()
+        .map_err(|e| OlangError::io("olang build phase3a", e))?;
+    if !build.status.success() {
+        let _ = StdFs.remove_dir_all(&sb);
+        return check(
+            false,
+            &format!(
+                "phase3a build failed: {}",
+                String::from_utf8_lossy(&build.stderr)
+            ),
+        );
+    }
+    let run = Command::new(&exe_path)
+        .output()
+        .map_err(|e| OlangError::io("run phase3a", e))?;
+    let stdout = String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let _ = StdFs.remove_dir_all(&sb);
+    check(
+        run.status.code() == Some(0) && stdout == "P1|P2|P3\n",
+        &format!(
+            "phase3a runtime failed: code={:?} stdout={stdout:?} stderr={stderr:?}",
+            run.status.code()
+        ),
     )
 }

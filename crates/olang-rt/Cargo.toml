@@ -13,6 +13,7 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 olang-error.workspace = true
+olang-ports.workspace = true
 olang-types.workspace = true
 
 [target.'cfg(unix)'.dependencies]

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// SPEC: specs/CLEAN_ROOM_PROTOCOL.md#black-box-oracle-probing
 //! Integration tests achieving 100% function, line, region, and branch coverage for `olang-fuzz-gen`.
 
 use std::num::NonZeroUsize;
@@ -6,10 +7,14 @@ use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult};
 use olang_fuzz_gen::{
-    DeterministicRng, FuzzConstructKind, SynthContext, SynthProgram, SynthStep,
-    normalize_batch_toolchain, normalize_target_mode, run_fuzz_batch, shrink_failing_program,
+    AstSynthEnv, DeterministicRng, FuzzActiveEffect, FuzzConstructKind, FuzzDecl, FuzzExpr,
+    FuzzModulePair, FuzzPat, FuzzTy, GadtShape, PolyVarPayload, SynthContext, SynthProgram,
+    SynthStep, normalize_batch_toolchain, normalize_four_way_toolchain, normalize_target_mode,
+    resolve_relative_tool_binary, run_fuzz_batch, run_fuzz_batch_4way, shrink_ast_expr,
+    shrink_failing_program, shrink_fuzz_module, synthesize_expr, synthesize_int_expr,
+    synthesize_int_expr_for_slot,
 };
-use olang_oracle::{OracleTargetMode, OracleToolchain, run_diff_oracle};
+use olang_oracle::{FourWayToolchain, OracleTargetMode, OracleToolchain, run_diff_oracle};
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
     process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
@@ -716,5 +721,657 @@ fn wasm_wasi_fuzz_batch_and_target_normalization_cover_all_branches() -> OlangRe
                     && c.args.iter().any(|a| a.to_string_lossy() == "threads=y")
             }),
         "run_fuzz_batch executes WasmWasi compare batch via olang --target and wasmtime",
+    )
+}
+
+/// Returns a complete list of all 15 [`FuzzTy`] variants (plus `Bool` and `String` arrows).
+///
+/// # Returns
+/// Vector of representative [`FuzzTy`] instances.
+fn build_all_fuzz_types() -> Vec<FuzzTy> {
+    vec![
+        FuzzTy::Int,
+        FuzzTy::Float,
+        FuzzTy::Bool,
+        FuzzTy::String,
+        FuzzTy::Tuple(Box::new(FuzzTy::Int), Box::new(FuzzTy::Bool)),
+        FuzzTy::LabeledTuple(Box::new(FuzzTy::Int), Box::new(FuzzTy::Bool)),
+        FuzzTy::Option(Box::new(FuzzTy::Int)),
+        FuzzTy::List(Box::new(FuzzTy::Int)),
+        FuzzTy::Iarray(Box::new(FuzzTy::Int)),
+        FuzzTy::Adt,
+        FuzzTy::Gadt,
+        FuzzTy::Record,
+        FuzzTy::PolyVariant,
+        FuzzTy::Arrow(Box::new(FuzzTy::Int), Box::new(FuzzTy::Int)),
+        FuzzTy::Arrow(Box::new(FuzzTy::Bool), Box::new(FuzzTy::Int)),
+        FuzzTy::Arrow(Box::new(FuzzTy::String), Box::new(FuzzTy::Int)),
+        FuzzTy::Object,
+    ]
+}
+
+/// Covers [`FuzzTy`], [`FuzzPat`], [`FuzzActiveEffect`], [`AstSynthEnv`], and leaf/recursive [`synthesize_expr`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected AST type, pattern, or synthesis invariants.
+#[test]
+fn recursive_ast_types_patterns_and_synthesis_cover_all_branches() -> OlangResult<()> {
+    let empty_env = AstSynthEnv::new(String::from("Fuzz_sig_0000"));
+    let mut rich_env = empty_env.clone();
+    rich_env.int_vars.push(String::from("iv_0"));
+    rich_env.bool_vars.push(String::from("bv_0"));
+    rich_env.active_effects.push(FuzzActiveEffect::EffOuter);
+    rich_env.active_effects.push(FuzzActiveEffect::EffInner);
+    let cleared = rich_env.without_effects();
+    check(
+        empty_env == clone_val(&empty_env)
+            && empty_env != rich_env
+            && !format!("{rich_env:?}").is_empty()
+            && cleared.active_effects.is_empty()
+            && FuzzActiveEffect::EffOuter == clone_val(&FuzzActiveEffect::EffOuter)
+            && FuzzActiveEffect::EffOuter != FuzzActiveEffect::EffInner
+            && !format!("{:?}", FuzzActiveEffect::EffOuter).is_empty()
+            && FuzzActiveEffect::EffOuter.constructor_name() == "EffOuter"
+            && FuzzActiveEffect::EffInner.constructor_name() == "EffInner",
+        "AstSynthEnv and FuzzActiveEffect invariants",
+    )?;
+
+    let pats = [
+        FuzzPat::Wildcard,
+        FuzzPat::Var(String::from("x")),
+        FuzzPat::Tuple(
+            Box::new(FuzzPat::Var(String::from("a"))),
+            Box::new(FuzzPat::Var(String::from("b"))),
+        ),
+        FuzzPat::LabeledTuple {
+            x_bind: String::from("lx"),
+            y_bind: String::from("ly"),
+        },
+        FuzzPat::OptionNone,
+        FuzzPat::OptionSome(String::from("sv")),
+        FuzzPat::ListNil,
+        FuzzPat::ListCons {
+            head: String::from("h"),
+            tail: String::from("t"),
+        },
+        FuzzPat::AdtLeafA(String::from("va")),
+        FuzzPat::AdtNodeA {
+            val_bind: String::from("va"),
+            sub_bind: String::from("sb"),
+        },
+        FuzzPat::PolyAlpha(String::from("pa")),
+        FuzzPat::PolyBeta(String::from("pb")),
+    ];
+    for pat in &pats {
+        check(
+            pat == &clone_val(pat) && !pat.render().is_empty() && !format!("{pat:?}").is_empty(),
+            "FuzzPat traits and render",
+        )?;
+    }
+    check(pats.first() != pats.last(), "FuzzPat ne")?;
+
+    let mut rng = DeterministicRng::new(DeterministicSeed::new(31337));
+    let all_tys = build_all_fuzz_types();
+    for ty in &all_tys {
+        let zero = ty.zero_leaf_expr();
+        check(
+            ty == &clone_val(ty)
+                && !ty.render_ocaml_type().is_empty()
+                && !format!("{ty:?}").is_empty()
+                && zero.ty() == *ty
+                && zero.is_minimal_leaf()
+                && !zero.render().is_empty(),
+            "FuzzTy zero_leaf_expr and render_ocaml_type",
+        )?;
+        for draw in 0..8_u8 {
+            let env_ref = if (draw & 1) == 0 {
+                &empty_env
+            } else {
+                &rich_env
+            };
+            let leaf = ty.sample_leaf_expr(env_ref, &mut rng);
+            let rec = synthesize_expr(ty, 2, env_ref, &mut rng);
+            check(
+                leaf.ty() == *ty
+                    && rec.ty() == *ty
+                    && synthesize_expr(ty, 0, env_ref, &mut rng).ty() == *ty,
+                "synthesize_expr preserves static FuzzTy at fuel 0 and fuel 2",
+            )?;
+        }
+    }
+    check(all_tys.first() != all_tys.last(), "FuzzTy ne")?;
+
+    assert_all_expr_variants_children_and_rebuild(&rich_env, &mut rng)
+}
+
+/// Exercises every [`FuzzExpr`] variant across `direct_children`, `replace_direct_children`, `render`, and `is_closed_for_hoist`.
+///
+/// # Arguments
+/// * `rich_env` - Environment with active variables and effects.
+/// * `rng` - Mutable [`DeterministicRng`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected AST node properties.
+fn assert_all_expr_variants_children_and_rebuild(
+    rich_env: &AstSynthEnv,
+    rng: &mut DeterministicRng,
+) -> OlangResult<()> {
+    let clean_env = AstSynthEnv::new(String::from("Fuzz_sig_0000"));
+    let mut exprs: Vec<FuzzExpr> = Vec::new();
+    for slot in 0..=20_usize {
+        exprs.push(synthesize_int_expr_for_slot(slot, 2, &clean_env, rng));
+        exprs.push(synthesize_int_expr_for_slot(slot, 2, &clean_env, rng));
+    }
+    for _ in 0..24_u8 {
+        exprs.push(synthesize_int_expr(1, rich_env, rng));
+    }
+    exprs.push(FuzzExpr::FloatLit(0));
+    exprs.push(FuzzExpr::FloatLit(5));
+    exprs.push(FuzzExpr::BoolLit(true));
+    exprs.push(FuzzExpr::BoolLit(false));
+    exprs.push(FuzzExpr::OptionLit {
+        elem_ty: FuzzTy::Int,
+        value: None,
+    });
+    exprs.push(FuzzExpr::OptionLit {
+        elem_ty: FuzzTy::Int,
+        value: Some(Box::new(FuzzExpr::IntLit(3))),
+    });
+    exprs.push(FuzzExpr::AdtConstruct {
+        head: Box::new(FuzzExpr::IntLit(1)),
+        child: None,
+    });
+    exprs.push(FuzzExpr::AdtConstruct {
+        head: Box::new(FuzzExpr::IntLit(1)),
+        child: Some(Box::new(FuzzExpr::AdtConstruct {
+            head: Box::new(FuzzExpr::IntLit(2)),
+            child: None,
+        })),
+    });
+    exprs.push(FuzzExpr::GadtConstruct(GadtShape::Const(Box::new(
+        FuzzExpr::IntLit(4),
+    ))));
+    exprs.push(FuzzExpr::GadtConstruct(GadtShape::CondAdd {
+        cond: Box::new(FuzzExpr::BoolLit(true)),
+        left: Box::new(FuzzExpr::IntLit(2)),
+        right: Box::new(FuzzExpr::IntLit(3)),
+    }));
+    exprs.push(FuzzExpr::PolyVarConstruct(PolyVarPayload::AlphaInt(
+        Box::new(FuzzExpr::IntLit(7)),
+    )));
+    exprs.push(FuzzExpr::PolyVarConstruct(PolyVarPayload::BetaBool(
+        Box::new(FuzzExpr::BoolLit(true)),
+    )));
+    exprs.push(FuzzExpr::CompanionSealedCall {
+        companion_mod: String::from("Fuzz_sig_0000"),
+        init: Box::new(FuzzExpr::IntLit(1)),
+        delta: Box::new(FuzzExpr::IntLit(2)),
+        opt_scale: None,
+    });
+    exprs.push(FuzzExpr::CompanionSealedCall {
+        companion_mod: String::from("Fuzz_sig_0000"),
+        init: Box::new(FuzzExpr::IntLit(1)),
+        delta: Box::new(FuzzExpr::IntLit(2)),
+        opt_scale: Some(Box::new(FuzzExpr::IntLit(3))),
+    });
+
+    for expr in &exprs {
+        let kids = expr.direct_children();
+        let rebuilt = expr.replace_direct_children(&kids);
+        let multi_rebuilt = expr.rebuild_multi_child(&kids);
+        let rec_rebuilt = expr.rebuild_record_or_container(&kids);
+        let fallback_rebuilt = expr.replace_direct_children(&[]);
+        check(
+            expr == &clone_val(expr)
+                && rebuilt == *expr
+                && multi_rebuilt == *expr
+                && rec_rebuilt == *expr
+                && fallback_rebuilt.ty() == expr.ty()
+                && !expr.render().is_empty()
+                && !expr.render_nominal_or_runtime().is_empty()
+                && !expr.render_module_effect_or_domain().is_empty()
+                && !format!("{expr:?}").is_empty(),
+            "FuzzExpr direct_children, replace_direct_children, render, and traits",
+        )?;
+    }
+    let g_const = GadtShape::Const(Box::new(FuzzExpr::IntLit(1)));
+    let p_alpha = PolyVarPayload::AlphaInt(Box::new(FuzzExpr::IntLit(1)));
+    check(
+        g_const == clone_val(&g_const)
+            && !format!("{g_const:?}").is_empty()
+            && p_alpha == clone_val(&p_alpha)
+            && !format!("{p_alpha:?}").is_empty(),
+        "GadtShape and PolyVarPayload traits",
+    )
+}
+
+/// Covers [`shrink_ast_expr`], [`FuzzModulePair`], and [`shrink_fuzz_module`] across all branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected shrinking or multi-module rendering behavior.
+#[test]
+fn hierarchical_ast_and_module_shrinking_cover_all_branches() -> OlangResult<()> {
+    let zero_int = FuzzExpr::IntLit(0);
+    check(
+        shrink_ast_expr(&zero_int, &mut |_| true) == zero_int,
+        "minimal leaf short-circuits shrink_ast_expr",
+    )?;
+
+    let sum_expr = FuzzExpr::IntAdd(
+        Box::new(FuzzExpr::IntLit(12)),
+        Box::new(FuzzExpr::IntLit(34)),
+    );
+    check(
+        shrink_ast_expr(&sum_expr, &mut |_| true) == zero_int,
+        "compound expression shrinks to zero_leaf_expr when predicate allows",
+    )?;
+
+    // Closed child hoisting + shielded effect preservation
+    let nested_eff = FuzzExpr::NestedEffectHandler {
+        inner_body: Box::new(FuzzExpr::EffectPerform {
+            effect: FuzzActiveEffect::EffInner,
+            payload: Box::new(FuzzExpr::IntLit(99)),
+        }),
+        inner_scale: 2,
+        outer_bias: 5,
+    };
+    let wrapped = FuzzExpr::IntAdd(Box::new(FuzzExpr::IntLit(77)), Box::new(nested_eff));
+    let shrunk_hoisted = shrink_ast_expr(&wrapped, &mut |cand| {
+        cand.render().contains("Effect.perform")
+    });
+    check(
+        matches!(shrunk_hoisted, FuzzExpr::NestedEffectHandler { .. })
+            && shrunk_hoisted
+                .render()
+                .contains("(Effect.perform (EffInner (0)))"),
+        "closed NestedEffectHandler hoisted out of IntAdd and inner payload shrunk to 0 without unshielding EffectPerform",
+    )?;
+
+    // Open variable expression prevents unsound hoisting of body out of LetPatIn
+    let open_let = FuzzExpr::LetPatIn {
+        pat: FuzzPat::Var(String::from("v_loc")),
+        bound: Box::new(FuzzExpr::IntLit(44)),
+        used_vars_guard: String::from("v_loc"),
+        body: Box::new(FuzzExpr::IntAdd(
+            Box::new(FuzzExpr::Var {
+                name: String::from("v_loc"),
+                ty: FuzzTy::Int,
+            }),
+            Box::new(FuzzExpr::IntLit(19)),
+        )),
+        result_ty: FuzzTy::Int,
+    };
+    let shrunk_let = shrink_ast_expr(&open_let, &mut |cand| cand.render().contains("(v_loc +"));
+    check(
+        shrunk_let.render().contains("let v_loc = (0)")
+            && shrunk_let.render().contains("(v_loc + (0))"),
+        "open LetPatIn retains binder and shrinks bound & sibling literals to 0",
+    )?;
+
+    assert_module_pair_generation_and_shrinking()
+}
+
+/// Covers [`FuzzModulePair::generate`], rendering (including empty-decl fallback), and [`shrink_fuzz_module`].
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected module generation or shrinking behavior.
+fn assert_module_pair_generation_and_shrinking() -> OlangResult<()> {
+    check(
+        FuzzModulePair::generate(DeterministicSeed::new(5), 2, 0, 0).is_err(),
+        "decl_count == 0 rejected",
+    )?;
+
+    let generated = FuzzModulePair::generate(DeterministicSeed::new(77), 3, 4, 0)?;
+    let empty_decls_mod = FuzzModulePair {
+        decls: Vec::new(),
+        ..generated.clone()
+    };
+    check(
+        generated == clone_val(&generated)
+            && generated != empty_decls_mod
+            && !format!("{generated:?}").is_empty()
+            && generated
+                .render_companion_mli()
+                .contains("type hidden_counter")
+            && generated.render_companion_ml().contains("private_tag")
+            && generated
+                .render_main_ml()
+                .contains("EXTRA-UNITS: fuzz_sig_0000.mli fuzz_sig_0000.ml")
+            && empty_decls_mod
+                .render_main_ml()
+                .contains("string_of_int (0)"),
+        "FuzzModulePair generation, traits, and .mli/.ml rendering",
+    )?;
+
+    let custom = FuzzModulePair {
+        decls: vec![
+            FuzzDecl {
+                binding_name: String::from("d0"),
+                expr: FuzzExpr::IntLit(10),
+            },
+            FuzzDecl {
+                binding_name: String::from("d1"),
+                expr: FuzzExpr::ShallowEffectBlock {
+                    payload: Box::new(FuzzExpr::IntLit(45)),
+                    resume_add: 3,
+                },
+            },
+            FuzzDecl {
+                binding_name: String::from("d2"),
+                expr: FuzzExpr::StringLen(Box::new(FuzzExpr::FormatSprintf {
+                    int_expr: Box::new(FuzzExpr::IntLit(18)),
+                    bool_expr: Box::new(FuzzExpr::BoolLit(true)),
+                })),
+            },
+        ],
+        ..generated
+    };
+    check(
+        custom.decls.first() == custom.decls.first().map(clone_val).as_ref()
+            && !format!("{:?}", custom.decls).is_empty(),
+        "FuzzDecl traits",
+    )?;
+
+    let shrunk_mod = shrink_fuzz_module(&custom, &mut |cand| {
+        cand.render_main_ml().contains("(run_shallow_once ")
+            && cand.render_main_ml().contains("Printf.sprintf")
+    });
+    check(
+        shrunk_mod.decls.len() == 2
+            && shrunk_mod
+                .render_main_ml()
+                .contains("(run_shallow_once (0) (3))")
+            && shrunk_mod
+                .render_main_ml()
+                .contains("Printf.sprintf \"%d:%s\" (0) (Format.asprintf \"%B\" false)"),
+        "shrink_fuzz_module removes redundant declarations and delta-shrinks surviving AST expressions",
+    )
+}
+
+/// Covers [`normalize_four_way_toolchain`], [`run_fuzz_batch_4way`], and live OCaml 5.5.2 multi-module AST calibration.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected 4-way batch or live calibration failures.
+#[test]
+fn four_way_fuzz_batch_and_live_ast_module_calibration_cover_all_branches() -> OlangResult<()> {
+    let tfs = InMemoryFs::new();
+    tfs.write_bytes(Path::new("/sib/olangc"), b"bc")?;
+    let cwd = Path::new("/repo");
+    let sib = Path::new("/sib");
+    check(
+        resolve_relative_tool_binary(Path::new("target/debug/olangc"), cwd, Some(sib), &tfs)
+            == Path::new("/sib/olangc"),
+        "resolve_relative_tool_binary sibling fallback",
+    )?;
+
+    let fw = FourWayToolchain::new(
+        PathBuf::from("/bin/ocamlopt.opt"),
+        PathBuf::from("target/debug/olang"),
+        TargetTriple::new("wasm32-wasip1")?,
+        PathBuf::from("./tools/wasmtime"),
+        PathBuf::from("target/debug/olangc"),
+        PathBuf::from("/bin/olangrun"),
+    )
+    .with_wasi_sysroot(Some(PathBuf::from("sdk/sysroot")));
+    let norm_fw = normalize_four_way_toolchain(&fw, cwd, Some(sib), &tfs);
+    let fw_no_sr = fw.with_wasi_sysroot(None);
+    let norm_no_sr = normalize_four_way_toolchain(&fw_no_sr, cwd, None, &tfs);
+    check(
+        norm_fw.olangc_bin == Path::new("/sib/olangc")
+            && norm_fw.wasi_sysroot == Some(PathBuf::from("/repo/sdk/sysroot"))
+            && norm_no_sr.wasi_sysroot.is_none(),
+        "normalize_four_way_toolchain anchors binaries and optional sysroot",
+    )?;
+
+    assert_four_way_batch_faults_and_workers(&fw_no_sr)?;
+    assert_live_ocaml5_calibrates_recursive_ast_modules()
+}
+
+/// Exercises all error, timeout-retry, and strided multi-worker paths of [`run_fuzz_batch_4way`].
+///
+/// # Arguments
+/// * `fw` - [`FourWayToolchain`] fixture.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected 4-way fuzz batch behavior.
+fn assert_four_way_batch_faults_and_workers(fw: &FourWayToolchain) -> OlangResult<()> {
+    let out_dir = SandboxDirPath::new("/fuzz4")?;
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+
+    check(
+        run_fuzz_batch_4way(DeterministicSeed::new(1), 0, &out_dir, fw, &vfs, &runner).is_err(),
+        "4-way program_count 0 rejected",
+    )?;
+
+    for fault_path in [
+        "/fuzz4",
+        "/fuzz4/fuzz_sig_0000.mli",
+        "/fuzz4/fuzz_sig_0000.ml",
+        "/fuzz4/fuzz_ast_0000.ml",
+    ] {
+        let ffs = InMemoryFs::new();
+        ffs.inject_io_failure(fault_path);
+        check(
+            run_fuzz_batch_4way(DeterministicSeed::new(1), 1, &out_dir, fw, &ffs, &runner).is_err(),
+            "4-way fs write fault propagated",
+        )?;
+    }
+
+    // Non-timeout error on seed 0
+    check(
+        run_fuzz_batch_4way(DeterministicSeed::new(2), 1, &out_dir, fw, &vfs, &runner).is_err(),
+        "4-way non-timeout error on seed 0",
+    )?;
+
+    // Double timeout on seed 0
+    for _ in 0..2 {
+        runner.push_response(Err(OlangError::ProcessTimeout {
+            binary: PathBuf::from("/bin/ocamlopt.opt"),
+            elapsed_ms: 30_000,
+            limit_ms: 30_000,
+        }));
+    }
+    check(
+        run_fuzz_batch_4way(DeterministicSeed::new(3), 1, &out_dir, fw, &vfs, &runner).is_err(),
+        "4-way double timeout on seed 0 fails",
+    )?;
+
+    // Single timeout on seed 0 succeeds on retry, then worker seed 1 fails
+    runner.push_response(Err(OlangError::ProcessTimeout {
+        binary: PathBuf::from("/bin/ocamlopt.opt"),
+        elapsed_ms: 30_000,
+        limit_ms: 30_000,
+    }));
+    for out in ["", "12\n", "", "12\n", "", "12\n", "", "", "", "", "12\n"] {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: out.as_bytes().to_vec(),
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+    }
+    check(
+        run_fuzz_batch_4way(DeterministicSeed::new(4), 2, &out_dir, fw, &vfs, &runner).is_err(),
+        "4-way seed 0 retry succeeds then worker seed 1 error propagates",
+    )?;
+
+    // Full 3-program multi-worker 4-way batch success (11 subprocess calls per multi-unit program)
+    for _ in 0..33 {
+        runner.push_response(Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: b"12\n".to_vec(),
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        }));
+    }
+    let ok_count = run_fuzz_batch_4way(
+        DeterministicSeed::new(50),
+        3,
+        &SandboxDirPath::new("/fuzz4_ok")?,
+        fw,
+        &vfs,
+        &runner,
+    )?;
+    check(
+        ok_count == 3,
+        "4-way multi-worker fuzz batch verified 3 multi-module programs",
+    )
+}
+
+/// Verifies synthesized multi-module `.mli` + `.ml` [`FuzzModulePair`] programs against live OCaml 5.x.
+///
+/// # Errors
+/// Returns an [`OlangError`] if live OCaml 5 bytecode vs native calibration fails.
+fn assert_live_ocaml5_calibrates_recursive_ast_modules() -> OlangResult<()> {
+    if std::env::var_os("OLANG_SKIP_LIVE_OCAML").is_some() {
+        return Ok(());
+    }
+    let find_bin = |bin_name: &str| -> Option<PathBuf> {
+        let mut dirs: Vec<PathBuf> =
+            std::env::var_os("PATH").map_or_default(|val| std::env::split_paths(&val).collect());
+        dirs.push(PathBuf::from("/opt/homebrew/bin"));
+        dirs.push(PathBuf::from("/usr/local/bin"));
+        dirs.push(PathBuf::from("/usr/bin"));
+        let exe_name = format!("{bin_name}.exe");
+        for dir in dirs {
+            for cand_name in [bin_name, exe_name.as_str()] {
+                let candidate = dir.join(cand_name);
+                if StdFs.exists(&candidate) {
+                    return Some(candidate);
+                }
+            }
+        }
+        None
+    };
+    let (Some(ocamlc_bin), Some(ocamlopt_bin)) = (find_bin("ocamlc.opt"), find_bin("ocamlopt.opt"))
+    else {
+        return Ok(());
+    };
+    let live_tc = OracleToolchain::new(ocamlc_bin, ocamlopt_bin, None);
+    if !live_tc
+        .verify_ocaml5(&OSProcessRunner)
+        .is_ok_and(|v| v.starts_with("5."))
+    {
+        return Ok(());
+    }
+
+    let tmp_dir = SandboxDirPath::new(
+        std::env::temp_dir().join(format!("olang_ast_live_{}", std::process::id())),
+    )?;
+    StdFs.create_dir_all(tmp_dir.as_path())?;
+
+    let mut rng = DeterministicRng::new(DeterministicSeed::new(2026));
+    let env = AstSynthEnv::new(String::from("Fuzz_sig_0000"));
+    let mut all_slot_decls = Vec::new();
+    for slot in 0..=20_usize {
+        all_slot_decls.push(FuzzDecl {
+            binding_name: format!("slot_decl_{slot}"),
+            expr: synthesize_int_expr_for_slot(slot, 2, &env, &mut rng),
+        });
+    }
+    let full_pair = FuzzModulePair {
+        seed: DeterministicSeed::new(2026),
+        unit_index: 0,
+        companion_stem: String::from("fuzz_sig_0000"),
+        companion_module_name: String::from("Fuzz_sig_0000"),
+        app_offset: 11,
+        gen_offset: 23,
+        decls: all_slot_decls,
+    };
+    StdFs.write_bytes(
+        &tmp_dir.as_path().join("fuzz_sig_0000.mli"),
+        full_pair.render_companion_mli().as_bytes(),
+    )?;
+    StdFs.write_bytes(
+        &tmp_dir.as_path().join("fuzz_sig_0000.ml"),
+        full_pair.render_companion_ml().as_bytes(),
+    )?;
+    let main_ml = tmp_dir.join_indexed_ml("fuzz_ast", 0);
+    StdFs.write_bytes(main_ml.as_path(), full_pair.render_main_ml().as_bytes())?;
+    let sb = tmp_dir.join_indexed_subdir("sb_ast", 0);
+    let res = run_diff_oracle(
+        &main_ml,
+        OracleRunMode::CalibrateBytecodeVsNative,
+        ConcurrencyOutputPolicy::DeterministicExact,
+        &live_tc,
+        &sb,
+        &StdFs,
+        &OSProcessRunner,
+    );
+    let _ = StdFs.remove_dir_all(tmp_dir.as_path());
+    let verified = res?;
+    check(
+        !verified.stdout.trim().is_empty(),
+        "live OCaml 5.5.2 calibrated all 21 recursive AST slots + .mli/.ml companion module",
+    )
+}
+
+/// Exercises `direct_children`, `replace_direct_children`, and single-decl `shrink_fuzz_module` branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] if child replacement or module shrinking fails invariants.
+#[test]
+fn fuzz_expr_child_rebuilders_and_single_decl_module_shrink_covered() -> OlangResult<()> {
+    let cases = [
+        FuzzExpr::BoolNot(Box::new(FuzzExpr::BoolLit(true))),
+        FuzzExpr::ObjectLit(Box::new(FuzzExpr::IntLit(3))),
+        FuzzExpr::Lambda {
+            param: String::from("p"),
+            param_ty: FuzzTy::Int,
+            body: Box::new(FuzzExpr::IntLit(7)),
+            ret_ty: FuzzTy::Int,
+        },
+        FuzzExpr::FloatAdd(
+            Box::new(FuzzExpr::FloatLit(1)),
+            Box::new(FuzzExpr::FloatLit(2)),
+        ),
+        FuzzExpr::TuplePair(Box::new(FuzzExpr::IntLit(4)), Box::new(FuzzExpr::IntLit(5))),
+        FuzzExpr::LabeledTuplePair(Box::new(FuzzExpr::IntLit(6)), Box::new(FuzzExpr::IntLit(8))),
+        FuzzExpr::RecordLit {
+            tag: Box::new(FuzzExpr::IntLit(1)),
+            mut_init: Box::new(FuzzExpr::IntLit(2)),
+            atom_init: Box::new(FuzzExpr::IntLit(3)),
+        },
+        FuzzExpr::ListLit {
+            elem_ty: FuzzTy::Int,
+            elems: vec![FuzzExpr::IntLit(9), FuzzExpr::IntLit(10)],
+        },
+        FuzzExpr::IarrayLit {
+            elem_ty: FuzzTy::Int,
+            elems: vec![FuzzExpr::IntLit(11)],
+        },
+    ];
+    for expr in &cases {
+        let kids = expr.direct_children();
+        let rebuilt = expr.replace_direct_children(&kids);
+        check(
+            &rebuilt == expr,
+            "direct_children -> replace_direct_children roundtrip must preserve FuzzExpr",
+        )?;
+    }
+
+    let two_decl_pair = FuzzModulePair {
+        seed: DeterministicSeed::new(99),
+        unit_index: 0,
+        companion_stem: String::from("fuzz_sig_0099"),
+        companion_module_name: String::from("Fuzz_sig_0099"),
+        app_offset: 3,
+        gen_offset: 5,
+        decls: vec![
+            FuzzDecl {
+                binding_name: String::from("d0"),
+                expr: FuzzExpr::IntLit(1),
+            },
+            FuzzDecl {
+                binding_name: String::from("d1"),
+                expr: FuzzExpr::IntLit(2),
+            },
+        ],
+    };
+    let shrunk = shrink_fuzz_module(&two_decl_pair, &mut |cand| cand.decls.len() == 1);
+    check(
+        shrunk.decls.len() == 1,
+        "shrink_fuzz_module must stop declaration removal once decls.len() == 1",
     )
 }

@@ -15,7 +15,7 @@ module type S = sig
   (** Key type. *)
   type key
   (** Covariant persistent map type. *)
-  type +'a t = [ `Map_t of 'a option ]
+  type +'a t
   (** Empty map. *)
   val empty : 'a t
   (** Tests whether map is empty. *)
@@ -112,7 +112,7 @@ module Make (Ord : OrderedType) : S with type key = Ord.t = struct
   type key = Ord.t
 
   (** Height-balanced AVL tree node storing subtrees, key, value, and cached height inline. *)
-  type +'a t = [ `Map_t of 'a option ] =
+  type +'a t =
     | Empty (** Empty AVL subtree sentinel. *)
     | Node of {
         l : 'a t; (** Left subtree containing strictly smaller keys. *)

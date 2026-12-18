@@ -205,6 +205,7 @@ fn wasm_linear_shadow_stack_direct_llvm_builder_fast_path_covered() -> OlangResu
     let f64_ty = MlirType::Builtin(BuiltinScalarType::F64);
 
     mb.add_function(FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("Ext__peer"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![ds_ty, val_ty],

@@ -3,7 +3,7 @@
     major GC cycles and functorial weak hash sets ([Make]). *)
 
 (** Mutable array of weak references to values of type ['a]. *)
-type !'a t = [ `Weak_t of 'a option ]
+type !'a t
 
 (** [create len] allocates a weak pointer array of [len] slots initialized to [None].
     @param len Non-negative number of weak slots (`0 <= len <= Sys.max_array_length - 2`).

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Pure-Rust OCaml 5.5.2 compiler frontend compiled to WebAssembly (`olang-frontend-wasm`).
 //!
-//! Combines `olang-syntax` and `olang-sema` with an embedded 71-unit OCaml 5.5.2 virtual
+//! Combines `olang-syntax` and `olang-sema` with an embedded 80-unit OCaml 5.5.2 virtual
 //! `stdlib/*.mli` library, a JSON + linear-memory `extern "C"` ABI for browsers and Node.js, and
 //! the standalone WASI Preview 1 `olang-check` CLI driver—with zero LLVM/MLIR or C/C++ dependencies.
 
 /// Standalone `olang-check` / `olang-check.wasm` WASI Preview 1 CLI argument parser and runner.
 pub mod cli;
-/// Embedded 71-unit OCaml 5.5.2 `stdlib/*.mli` interface bundle and lazy `.ocmi` virtual cache.
+/// Embedded 80-unit OCaml 5.5.2 `stdlib/*.mli` interface bundle and lazy `.ocmi` virtual cache.
 pub mod embedded_stdlib;
-/// In-memory execution engine running all 6 pure-frontend phases and virtual multi-file workspaces.
+/// In-memory execution engine running all 9 pure-frontend phases and virtual multi-file workspaces.
 pub mod engine;
 /// Bounds-checked `extern "C"` linear-memory entrypoints (`olang_fe_alloc`, `olang_fe_run_json_ptr`, etc.).
 pub mod ffi;
@@ -25,6 +25,6 @@ pub use ffi::{
     olang_fe_version_ptr,
 };
 pub use protocol::{
-    CompiledCmiArtifact, FrontendWasmRequest, FrontendWasmResponse, StdlibMode, WasmDiagnostic,
-    WasmDiagnosticSeverity, WasmFrontendPhase, WasmResponseStatus,
+    CompiledCmiArtifact, FrontendWasmRequest, FrontendWasmResponse, StdlibMode, WasmCompletionItem,
+    WasmDiagnostic, WasmDiagnosticSeverity, WasmFrontendPhase, WasmHoverInfo, WasmResponseStatus,
 };

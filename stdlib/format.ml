@@ -49,26 +49,8 @@ type geometry = {
 (** Constructs a {!geometry} record prior to [formatter] field shadowing. *)
 let make_geometry (max_indent : int) (margin : int) : geometry = { max_indent; margin }
 
-(** ASCII backspace (`0x08`). *)
-let ch_bs : char = Char.chr 8
-
 (** ASCII line-feed (`0x0A`). *)
 let ch_lf : char = Char.chr 10
-
-(** ASCII carriage-return (`0x0D`). *)
-let ch_cr : char = Char.chr 13
-
-(** ASCII horizontal tab (`0x09`). *)
-let ch_tab : char = Char.chr 9
-
-(** ASCII double-quote (`0x22`). *)
-let ch_dquote : char = Char.chr 34
-
-(** ASCII single-quote (`0x27`). *)
-let ch_squote : char = Char.chr 39
-
-(** ASCII backslash (`0x5C`). *)
-let ch_bslash : char = Char.chr 92
 
 (** Single-character newline string. *)
 let nl_str : string = String.make 1 ch_lf
@@ -79,20 +61,8 @@ external raw_output : Stdlib.out_channel -> string -> int -> int -> unit = "caml
 (** Flushes an [out_channel]. *)
 external raw_flush : Stdlib.out_channel -> unit = "caml_ml_flush"
 
-(** Opens descriptor `1` or `2` as an [out_channel]. *)
-external open_fd_out : int -> Stdlib.out_channel = "caml_ml_open_descriptor_out"
-
 (** Formats signed/unsigned integers. *)
 external prim_fmt_int : string -> int -> string = "caml_format_int"
-
-(** Formats 32-bit integers. *)
-external prim_fmt_int32 : string -> int32 -> string = "caml_int32_format"
-
-(** Formats 64-bit integers. *)
-external prim_fmt_int64 : string -> int64 -> string = "caml_int64_format"
-
-(** Formats word-sized native integers. *)
-external prim_fmt_nativeint : string -> nativeint -> string = "caml_nativeint_format"
 
 (** Formats IEEE-754 floats. *)
 external prim_fmt_float : string -> float -> string = "caml_format_float"
@@ -767,11 +737,11 @@ let make_synchronized_formatter
               if String.length text > 0 then out_fn text 0 (String.length text);
               flush_fn ())))
 
-(** Standard output descriptor (`fd = 1`). *)
-let stdout_oc : Stdlib.out_channel = open_fd_out 1
+(** Shared standard output channel ({!Stdlib.stdout}). *)
+let stdout_oc : Stdlib.out_channel = Stdlib.stdout
 
-(** Standard error descriptor (`fd = 2`). *)
-let stderr_oc : Stdlib.out_channel = open_fd_out 2
+(** Shared standard error channel ({!Stdlib.stderr}). *)
+let stderr_oc : Stdlib.out_channel = Stdlib.stderr
 
 (** Root-domain stdout formatter. *)
 let std_formatter : formatter = formatter_of_out_channel stdout_oc
@@ -942,489 +912,160 @@ let pp_print_text (ppf : formatter) (s : string) : unit =
   if len > !word_start then
     pp_print_string ppf (String.sub s !word_start (len - !word_start))
 
-(** Extracts the underlying format specification string from [format6]. *)
-let extract_fmt_string (fmt : ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.format6) :
-    string =
-  let r = Obj.repr fmt in
-  if Obj.is_block r && Obj.tag r = Obj.string_tag then
-    (Obj.obj r : string)
-  else if Obj.is_block r && Obj.size r >= 2 && Obj.is_block (Obj.field r 1)
-          && Obj.tag (Obj.field r 1) = Obj.string_tag
-  then
-    (Obj.obj (Obj.field r 1) : string)
+(** Extracts tag text from an `@{<tag>` header string (`"<bold>"` -> `"bold"`). *)
+let strip_tag_angle_brackets (raw : string) : string =
+  let n = String.length raw in
+  let lo = if n > 0 && raw.[0] = '<' then 1 else 0 in
+  let hi = if n > lo && raw.[n - 1] = '>' then n - 1 else n in
+  if hi <= lo then "" else String.sub raw lo (hi - lo)
+
+(** Emits text [s] to [ppf], honoring any pending `@<n>` {!CamlinternalFormatBasics.Magic_size} override. *)
+let emit_pp_text (ppf : formatter) (magic_sz : int option ref) (s : string) : unit =
+  match !magic_sz with
+  | Some n ->
+      magic_sz := None;
+      pp_print_as ppf n s
+  | None -> pp_print_string ppf s
+
+(** Emits character [c] to [ppf], honoring any pending `@<n>` {!CamlinternalFormatBasics.Magic_size} override. *)
+let emit_pp_char (ppf : formatter) (magic_sz : int option ref) (c : char) : unit =
+  match !magic_sz with
+  | Some n ->
+      magic_sz := None;
+      pp_print_as ppf n (String.make 1 c)
+  | None -> pp_print_char ppf c
+
+(** Opens the Oppen box or tabulation box described by [hdr] on [ppf] and pushes its `is_tbox` flag. *)
+let open_pp_box_from_header
+    (ppf : formatter)
+    (tbox_stack : bool list ref)
+    (hdr : string) : unit =
+  let indent, is_tbox, bty = CamlinternalFormat.open_box_of_string hdr in
+  tbox_stack := is_tbox :: !tbox_stack;
+  if is_tbox then pp_open_tbox ppf ()
   else
-    ""
+    match bty with
+    | CamlinternalFormatBasics.Pp_hbox -> pp_open_hbox ppf ()
+    | CamlinternalFormatBasics.Pp_vbox -> pp_open_vbox ppf indent
+    | CamlinternalFormatBasics.Pp_hvbox -> pp_open_hvbox ppf indent
+    | CamlinternalFormatBasics.Pp_hovbox -> pp_open_hovbox ppf indent
+    | CamlinternalFormatBasics.Pp_box | CamlinternalFormatBasics.Pp_fits ->
+        pp_open_box ppf indent
 
-(** Appends OCaml-escaped representation of [c] into [b], escaping [quote_ch], backslash,
-    `\n`, `\r`, `\t`, `\b`, and non-printable bytes (`< 32` or `> 126`) as `\DDD`. *)
-let append_escaped_char (b : Buffer.t) (quote_ch : char) (c : char) : unit =
-  if c = quote_ch then (
-    Buffer.add_char b ch_bslash;
-    Buffer.add_char b quote_ch)
-  else if c = ch_bslash then (
-    Buffer.add_char b ch_bslash;
-    Buffer.add_char b ch_bslash)
-  else if c = ch_lf then (
-    Buffer.add_char b ch_bslash;
-    Buffer.add_char b 'n')
-  else if c = ch_cr then (
-    Buffer.add_char b ch_bslash;
-    Buffer.add_char b 'r')
-  else if c = ch_tab then (
-    Buffer.add_char b ch_bslash;
-    Buffer.add_char b 't')
-  else if c = ch_bs then (
-    Buffer.add_char b ch_bslash;
-    Buffer.add_char b 'b')
-  else
-    let code = Char.code c in
-    if code < 32 || code > 126 then (
-      Buffer.add_char b ch_bslash;
-      Buffer.add_char b (Char.chr (48 + (code / 100)));
-      Buffer.add_char b (Char.chr (48 + ((code / 10) mod 10)));
-      Buffer.add_char b (Char.chr (48 + (code mod 10))))
-    else
-      Buffer.add_char b c
+(** Emits a single {!CamlinternalFormatBasics.formatting_lit} directive onto [ppf]. *)
+let emit_pp_formatting_lit
+    (ppf : formatter)
+    (tbox_stack : bool list ref)
+    (magic_sz : int option ref)
+    (flit : CamlinternalFormatBasics.formatting_lit) : unit =
+  match flit with
+  | CamlinternalFormatBasics.Close_box -> (
+      match !tbox_stack with
+      | true :: rest ->
+          tbox_stack := rest;
+          pp_close_tbox ppf ()
+      | false :: rest ->
+          tbox_stack := rest;
+          pp_close_box ppf ()
+      | [] -> pp_close_box ppf ())
+  | CamlinternalFormatBasics.Close_tag -> pp_close_stag ppf ()
+  | CamlinternalFormatBasics.Break (_, width, offset) -> pp_print_break ppf width offset
+  | CamlinternalFormatBasics.FFlush -> pp_print_flush ppf ()
+  | CamlinternalFormatBasics.Force_newline -> pp_force_newline ppf ()
+  | CamlinternalFormatBasics.Flush_newline -> pp_print_newline ppf ()
+  | CamlinternalFormatBasics.Magic_size (_, n) -> magic_sz := Some n
+  | CamlinternalFormatBasics.Escaped_at -> emit_pp_char ppf magic_sz '@'
+  | CamlinternalFormatBasics.Escaped_percent -> emit_pp_char ppf magic_sz '%'
+  | CamlinternalFormatBasics.Scan_indic '>' -> pp_set_tab ppf ()
+  | CamlinternalFormatBasics.Scan_indic c ->
+      if Char.code c = 9 then pp_print_tab ppf () else emit_pp_char ppf magic_sz c
 
-(** Escapes OCaml string [s] for `%S` pretty-printing. *)
-let escape_ocaml_string (s : string) : string =
-  let n = String.length s in
-  let b = Buffer.create (n + 4) in
-  Buffer.add_char b ch_dquote;
-  for i = 0 to n - 1 do
-    append_escaped_char b ch_dquote s.[i]
-  done;
-  Buffer.add_char b ch_dquote;
-  Buffer.contents b
+(** Replays typed formatter accumulator [acc] in forward order onto [ppf]. *)
+let rec output_pp_acc
+    (ppf : formatter)
+    (tbox_stack : bool list ref)
+    (magic_sz : int option ref)
+    (acc : (formatter, unit) CamlinternalFormat.acc) : unit =
+  match acc with
+  | CamlinternalFormat.End_of_acc -> ()
+  | CamlinternalFormat.Acc_string_lit (p, s) | CamlinternalFormat.Acc_data_string (p, s) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_text ppf magic_sz s
+  | CamlinternalFormat.Acc_char_lit (p, c) | CamlinternalFormat.Acc_data_char (p, c) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_char ppf magic_sz c
+  | CamlinternalFormat.Acc_formatting_lit (p, flit) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_formatting_lit ppf tbox_stack magic_sz flit
+  | CamlinternalFormat.Acc_formatting_gen (p, CamlinternalFormat.Acc_open_box h) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      open_pp_box_from_header ppf tbox_stack (CamlinternalFormat.acc_to_string_flat h)
+  | CamlinternalFormat.Acc_formatting_gen (p, CamlinternalFormat.Acc_open_tag h) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      let tname = strip_tag_angle_brackets (CamlinternalFormat.acc_to_string_flat h) in
+      pp_open_stag ppf (String_tag tname)
+  | CamlinternalFormat.Acc_delay (p, fn) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      fn ppf
+  | CamlinternalFormat.Acc_flush p ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      pp_print_flush ppf ()
+  | CamlinternalFormat.Acc_invalid_arg (p, msg) ->
+      output_pp_acc ppf tbox_stack magic_sz p;
+      invalid_arg msg
 
-(** Escapes OCaml char [c] for `%C` pretty-printing. *)
-let escape_ocaml_char (c : char) : string =
-  let b = Buffer.create 6 in
-  Buffer.add_char b ch_squote;
-  append_escaped_char b ch_squote c;
-  Buffer.add_char b ch_squote;
-  Buffer.contents b
+(** Replays legacy `(unit, string)` accumulator [acc] (`Format.ksprintf` / `Format.sprintf`) onto [ppf]. *)
+let rec output_str_pp_acc
+    (ppf : formatter)
+    (tbox_stack : bool list ref)
+    (magic_sz : int option ref)
+    (acc : (unit, string) CamlinternalFormat.acc) : unit =
+  match acc with
+  | CamlinternalFormat.End_of_acc -> ()
+  | CamlinternalFormat.Acc_string_lit (p, s) | CamlinternalFormat.Acc_data_string (p, s) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_text ppf magic_sz s
+  | CamlinternalFormat.Acc_char_lit (p, c) | CamlinternalFormat.Acc_data_char (p, c) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_char ppf magic_sz c
+  | CamlinternalFormat.Acc_formatting_lit (p, flit) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_formatting_lit ppf tbox_stack magic_sz flit
+  | CamlinternalFormat.Acc_formatting_gen (p, CamlinternalFormat.Acc_open_box h) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      open_pp_box_from_header ppf tbox_stack (CamlinternalFormat.acc_to_string_flat h)
+  | CamlinternalFormat.Acc_formatting_gen (p, CamlinternalFormat.Acc_open_tag h) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      let tname = strip_tag_angle_brackets (CamlinternalFormat.acc_to_string_flat h) in
+      pp_open_stag ppf (String_tag tname)
+  | CamlinternalFormat.Acc_delay (p, fn) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      emit_pp_text ppf magic_sz (fn ())
+  | CamlinternalFormat.Acc_flush p ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      pp_print_flush ppf ()
+  | CamlinternalFormat.Acc_invalid_arg (p, msg) ->
+      output_str_pp_acc ppf tbox_stack magic_sz p;
+      invalid_arg msg
 
-(** Pads formatted text [txt] to [w_opt] columns (`left` when `minus` or `w < 0`). *)
-let apply_padding (minus : bool) (zero_pad : bool) (w_opt : int option) (txt : string) : string =
-  match w_opt with
-  | None -> txt
-  | Some raw_w ->
-      let left = minus || raw_w < 0 in
-      let w = if raw_w < 0 then -raw_w else raw_w in
-      let len = String.length txt in
-      if len >= w then
-        txt
-      else
-        let pad_ch = if zero_pad && not left then '0' else ' ' in
-        let pad = String.make (w - len) pad_ch in
-        if left then txt ^ pad else pad ^ txt
-
-(** Tests whether [flags] contains `-`. *)
-let has_flag_char (flags : string) (target : char) : bool =
-  let n = String.length flags in
-  let rec loop i =
-    if i >= n then false else if flags.[i] = target then true else loop (i + 1)
-  in
-  loop 0
-
-(** Tests whether [flags] contains `#`, `+`, ` `, or `0` turning `%b` into binary integer formatting. *)
-let has_int_binary_flag (flags : string) : bool =
-  has_flag_char flags '#'
-  || has_flag_char flags '+'
-  || has_flag_char flags ' '
-  || has_flag_char flags '0'
-
-(** Formats [f] with OCaml `%F` trailing-dot semantics. *)
-let format_ocaml_float_literal (f : float) : string =
-  let raw = prim_fmt_float "%.12g" f in
-  let len = String.length raw in
-  let rec has_dot i =
-    if i >= len then false
-    else
-      match raw.[i] with
-      | '.' | 'e' | 'E' | 'n' | 'N' | 'i' | 'I' -> true
-      | _ -> has_dot (i + 1)
-  in
-  if has_dot 0 then raw else raw ^ "."
-
-(** Parses `@[...]` box specification inside format string [fstr] starting after `@[`,
-    returning `(box_action, next_index)`. *)
-let parse_at_box_op (fstr : string) (start : int) : (formatter -> unit) * int =
-  let len = String.length fstr in
-  if start < len && fstr.[start] = '<' then (
-    let rec find_gt j = if j >= len || fstr.[j] = '>' then j else find_gt (j + 1) in
-    let gt = find_gt (start + 1) in
-    let spec = String.sub fstr (start + 1) (gt - start - 1) in
-    let slen = String.length spec in
-    let i = ref 0 in
-    while !i < slen && spec.[!i] >= 'a' && spec.[!i] <= 'z' do
-      incr i
-    done;
-    let kind_str = String.sub spec 0 !i in
-    while !i < slen && spec.[!i] = ' ' do
-      incr i
-    done;
-    let neg =
-      if !i < slen && spec.[!i] = '-' then (
-        incr i;
-        true)
-      else
-        false
-    in
-    let indent = ref 0 in
-    while !i < slen && spec.[!i] >= '0' && spec.[!i] <= '9' do
-      indent := !indent * 10 + (Char.code spec.[!i] - 48);
-      incr i
-    done;
-    let ind = if neg then - !indent else !indent in
-    let op =
-      match kind_str with
-      | "h" -> fun ppf -> pp_open_hbox ppf ()
-      | "v" -> fun ppf -> pp_open_vbox ppf ind
-      | "hv" -> fun ppf -> pp_open_hvbox ppf ind
-      | "hov" -> fun ppf -> pp_open_hovbox ppf ind
-      | "t" -> fun ppf -> pp_open_tbox ppf ()
-      | "b" | "" -> fun ppf -> pp_open_box ppf ind
-      | _ -> fun ppf -> pp_open_box ppf ind
-    in
-    (op, if gt < len then gt + 1 else len))
-  else
-    ((fun ppf -> pp_open_box ppf 0), start)
-
-(** Parses `@;<nspaces offset>` break specification inside [fstr] starting after `@;`,
-    returning `(break_action, next_index)`. *)
-let parse_at_break_op (fstr : string) (start : int) : (formatter -> unit) * int =
-  let len = String.length fstr in
-  if start < len && fstr.[start] = '<' then (
-    let rec find_gt j = if j >= len || fstr.[j] = '>' then j else find_gt (j + 1) in
-    let gt = find_gt (start + 1) in
-    let spec = String.sub fstr (start + 1) (gt - start - 1) in
-    let slen = String.length spec in
-    let idx = ref 0 in
-    let skip_ws () =
-      while !idx < slen && spec.[!idx] = ' ' do
-        incr idx
-      done
-    in
-    let read_int () =
-      skip_ws ();
-      let neg =
-        if !idx < slen && spec.[!idx] = '-' then (
-          incr idx;
-          true)
-        else
-          false
-      in
-      let n = ref 0 in
-      while !idx < slen && spec.[!idx] >= '0' && spec.[!idx] <= '9' do
-        n := !n * 10 + (Char.code spec.[!idx] - 48);
-        incr idx
-      done;
-      if neg then - !n else !n
-    in
-    let sp = read_int () in
-    let off = if !idx < slen then read_int () else 0 in
-    ((fun ppf -> pp_print_break ppf sp off), if gt < len then gt + 1 else len))
-  else
-    ((fun ppf -> pp_print_space ppf ()), start)
-
-(** Execution driver mode for [run_pp_format]: direct formatter execution, symbolic deferred recording,
-    silent argument consumption, or legacy `unit -> string` [ksprintf] mode. *)
-type ('b, 'c) pp_exec_mode = {
-  active : bool;
-  emit_op : (formatter -> unit) -> unit;
-  custom_a : ('b -> Obj.t -> 'c) -> Obj.t -> unit;
-  custom_t : ('b -> 'c) -> unit;
-}
-
-(** Core continuation-passing interpreter for [Format] handling both `@` Oppen directives and `%` conversions. *)
-let run_pp_format
-    (mode : ('b, 'c) pp_exec_mode)
-    (fstr : string)
-    (finish : unit -> 'd) : 'a =
-  let slen = String.length fstr in
-  let with_ppf (fn : formatter -> unit) : unit =
-    if mode.active then mode.emit_op fn
-  in
-  let open_tbox_depth = ref 0 in
-  let rec scan (pos : int) : Obj.t =
-    let rec find_special i =
-      if i >= slen || fstr.[i] = '%' || fstr.[i] = '@' then i else find_special (i + 1)
-    in
-    let sp = find_special pos in
-    if sp > pos then (
-      let chunk = String.sub fstr pos (sp - pos) in
-      with_ppf (fun ppf -> pp_print_string ppf chunk));
-    if sp >= slen then
-      Obj.repr (finish ())
-    else if fstr.[sp] = '@' then
-      handle_at (sp + 1)
-    else
-      parse_pct_flags (sp + 1) (Buffer.create 4)
-  and handle_at (i : int) : Obj.t =
-    if i >= slen then (
-      with_ppf (fun ppf -> pp_print_char ppf '@');
-      Obj.repr (finish ()))
-    else
-      let c = fstr.[i] in
-      if c = '[' then (
-        let is_tbox =
-          i + 2 < slen && fstr.[i + 1] = '<' && fstr.[i + 2] = 't'
-        in
-        let op, next_i = parse_at_box_op fstr (i + 1) in
-        if is_tbox then incr open_tbox_depth;
-        with_ppf op;
-        scan next_i)
-      else if c = ']' then (
-        if !open_tbox_depth > 0 then (
-          decr open_tbox_depth;
-          with_ppf (fun ppf -> pp_close_tbox ppf ()))
-        else
-          with_ppf (fun ppf -> pp_close_box ppf ());
-        scan (i + 1))
-      else if c = ' ' then (
-        with_ppf (fun ppf -> pp_print_space ppf ());
-        scan (i + 1))
-      else if c = ',' then (
-        with_ppf (fun ppf -> pp_print_cut ppf ());
-        scan (i + 1))
-      else if c = ';' then (
-        let op, next_i = parse_at_break_op fstr (i + 1) in
-        with_ppf op;
-        scan next_i)
-      else if c = '>' then (
-        with_ppf (fun ppf -> pp_set_tab ppf ());
-        scan (i + 1))
-      else if c = ch_tab then (
-        with_ppf (fun ppf -> pp_print_tab ppf ());
-        scan (i + 1))
-      else if c = '.' then (
-        with_ppf (fun ppf -> pp_print_newline ppf ());
-        scan (i + 1))
-      else if c = '?' then (
-        with_ppf (fun ppf -> pp_print_flush ppf ());
-        scan (i + 1))
-      else if c = ch_lf then (
-        with_ppf (fun ppf -> pp_force_newline ppf ());
-        scan (i + 1))
-      else if c = '@' || c = '%' then (
-        with_ppf (fun ppf -> pp_print_char ppf c);
-        scan (i + 1))
-      else if c = '{' then (
-        if i + 1 < slen && fstr.[i + 1] = '<' then (
-          let rec find_gt j = if j >= slen || fstr.[j] = '>' then j else find_gt (j + 1) in
-          let gt = find_gt (i + 2) in
-          let tname = String.sub fstr (i + 2) (gt - i - 2) in
-          with_ppf (fun ppf -> pp_open_stag ppf (String_tag tname));
-          scan (if gt < slen then gt + 1 else slen))
-        else (
-          with_ppf (fun ppf -> pp_open_stag ppf (String_tag ""));
-          scan (i + 1)))
-      else if c = '}' then (
-        with_ppf (fun ppf -> pp_close_stag ppf ());
-        scan (i + 1))
-      else (
-        with_ppf (fun ppf -> pp_print_char ppf c);
-        scan (i + 1))
-  and parse_pct_flags (i : int) (fbuf : Buffer.t) : Obj.t =
-    if i >= slen then
-      Obj.repr (finish ())
-    else
-      match fstr.[i] with
-      | '-' | '0' | '+' | ' ' | '#' ->
-          Buffer.add_char fbuf fstr.[i];
-          parse_pct_flags (i + 1) fbuf
-      | _ -> parse_pct_width i (Buffer.contents fbuf)
-  and parse_pct_width (i : int) (flags : string) : Obj.t =
-    if i < slen && fstr.[i] = '*' then
-      Obj.repr (fun (w : int) -> parse_pct_prec (i + 1) flags (Some w))
-    else
-      let rec rd j acc =
-        if j < slen && fstr.[j] >= '0' && fstr.[j] <= '9' then
-          rd (j + 1) (acc * 10 + (Char.code fstr.[j] - 48))
-        else
-          (j, acc)
-      in
-      if i < slen && fstr.[i] >= '0' && fstr.[i] <= '9' then
-        let nj, w = rd i 0 in
-        parse_pct_prec nj flags (Some w)
-      else
-        parse_pct_prec i flags None
-  and parse_pct_prec (i : int) (flags : string) (width_opt : int option) : Obj.t =
-    if i < slen && fstr.[i] = '.' then
-      let j = i + 1 in
-      if j < slen && fstr.[j] = '*' then
-        Obj.repr (fun (p : int) -> parse_pct_conv (j + 1) flags width_opt (Some p) None)
-      else
-        let rec rd k acc =
-          if k < slen && fstr.[k] >= '0' && fstr.[k] <= '9' then
-            rd (k + 1) (acc * 10 + (Char.code fstr.[k] - 48))
-          else
-            (k, acc)
-        in
-        let nk, p = rd j 0 in
-        parse_pct_conv nk flags width_opt (Some p) None
-    else
-      parse_pct_conv i flags width_opt None None
-  and make_spec (flags : string) (w_opt : int option) (p_opt : int option) (c : char) : string =
-    let b = Buffer.create 12 in
-    Buffer.add_char b '%';
-    Buffer.add_string b flags;
-    (match w_opt with None -> () | Some w -> Buffer.add_string b (prim_fmt_int "%d" w));
-    (match p_opt with
-    | None -> ()
-    | Some p ->
-        Buffer.add_char b '.';
-        Buffer.add_string b (prim_fmt_int "%d" (if p < 0 then 0 else p)));
-    Buffer.add_char b c;
-    Buffer.contents b
-  and parse_pct_conv
-      (i : int)
-      (flags : string)
-      (w_opt : int option)
-      (p_opt : int option)
-      (imod : char option) : Obj.t =
-    if i >= slen then
-      Obj.repr (finish ())
-    else
-      let c = fstr.[i] in
-      let minus = has_flag_char flags '-' in
-      let zero_pad = has_flag_char flags '0' in
-      match c with
-      | ('l' | 'n' | 'L') when Option.is_none imod ->
-          parse_pct_conv (i + 1) flags w_opt p_opt (Some c)
-      | '%' | '@' | ',' ->
-          with_ppf (fun ppf -> pp_print_char ppf c);
-          scan (i + 1)
-      | '!' ->
-          with_ppf (fun ppf -> pp_print_flush ppf ());
-          scan (i + 1)
-      | 'd' | 'i' | 'u' | 'x' | 'X' | 'o' -> (
-          let spec = make_spec flags w_opt p_opt c in
-          match imod with
-          | None ->
-              Obj.repr (fun (n : int) ->
-                  let txt = prim_fmt_int spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1))
-          | Some 'l' ->
-              Obj.repr (fun (n : int32) ->
-                  let txt = prim_fmt_int32 spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1))
-          | Some 'L' ->
-              Obj.repr (fun (n : int64) ->
-                  let txt = prim_fmt_int64 spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1))
-          | _ ->
-              Obj.repr (fun (n : nativeint) ->
-                  let txt = prim_fmt_nativeint spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1)))
-      | 'b' when Option.is_some imod || has_int_binary_flag flags -> (
-          let spec = make_spec flags w_opt p_opt 'b' in
-          match imod with
-          | None ->
-              Obj.repr (fun (n : int) ->
-                  let txt = prim_fmt_int spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1))
-          | Some 'l' ->
-              Obj.repr (fun (n : int32) ->
-                  let txt = prim_fmt_int32 spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1))
-          | Some 'L' ->
-              Obj.repr (fun (n : int64) ->
-                  let txt = prim_fmt_int64 spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1))
-          | _ ->
-              Obj.repr (fun (n : nativeint) ->
-                  let txt = prim_fmt_nativeint spec n in
-                  with_ppf (fun ppf -> pp_print_string ppf txt);
-                  scan (i + 1)))
-      | 'f' | 'e' | 'E' | 'g' | 'G' | 'h' | 'H' ->
-          let spec = make_spec flags w_opt p_opt c in
-          Obj.repr (fun (x : float) ->
-              let txt = prim_fmt_float spec x in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 'F' ->
-          Obj.repr (fun (x : float) ->
-              let txt = apply_padding minus zero_pad w_opt (format_ocaml_float_literal x) in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 's' ->
-          Obj.repr (fun (s : string) ->
-              let clipped =
-                match p_opt with
-                | Some p when p >= 0 && p < String.length s -> String.sub s 0 p
-                | _ -> s
-              in
-              let txt = apply_padding minus false w_opt clipped in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 'S' ->
-          Obj.repr (fun (s : string) ->
-              let txt = apply_padding minus false w_opt (escape_ocaml_string s) in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 'c' ->
-          Obj.repr (fun (ch : char) ->
-              let txt = apply_padding minus false w_opt (String.make 1 ch) in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 'C' ->
-          Obj.repr (fun (ch : char) ->
-              let txt = apply_padding minus false w_opt (escape_ocaml_char ch) in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 'B' | 'b' ->
-          Obj.repr (fun (bv : bool) ->
-              let txt = apply_padding minus false w_opt (if bv then "true" else "false") in
-              with_ppf (fun ppf -> pp_print_string ppf txt);
-              scan (i + 1))
-      | 'a' ->
-          Obj.repr (fun (printer : 'b -> Obj.t -> 'c) (arg : Obj.t) ->
-              if mode.active then mode.custom_a printer arg;
-              scan (i + 1))
-      | 't' ->
-          Obj.repr (fun (thunk : 'b -> 'c) ->
-              if mode.active then mode.custom_t thunk;
-              scan (i + 1))
-      | _ -> scan (i + 1)
-  in
-  (Obj.magic (scan 0) : 'a)
-
-(** [kfprintf k ppf fmt] pretty-prints to [ppf] and concludes by invoking [k ppf]. *)
+(** [kfprintf k ppf fmt] pretty-prints to [ppf] via {!CamlinternalFormat.make_printf} and calls [k ppf]. *)
 let kfprintf
     (k : formatter -> 'd)
     (ppf : formatter)
-    (fmt : ('a, formatter, unit, 'd) format4) : 'a =
-  let mode =
-    {
-      active = true;
-      emit_op = (fun op -> op ppf);
-      custom_a = (fun printer arg -> printer ppf arg);
-      custom_t = (fun thunk -> thunk ppf);
-    }
-  in
-  run_pp_format mode (extract_fmt_string fmt) (fun () -> k ppf)
+    (CamlinternalFormatBasics.Format (fmt, _) : ('a, formatter, unit, 'd) format4) : 'a =
+  CamlinternalFormat.make_printf
+    (fun acc ->
+      output_pp_acc ppf (ref []) (ref None) acc;
+      k ppf)
+    CamlinternalFormat.End_of_acc
+    fmt
 
-(** [ikfprintf k x fmt] silently consumes arguments and invokes [k x]. *)
-let ikfprintf (k : 'b -> 'd) (x : 'b) (fmt : ('a, 'b, 'c, 'd) format4) : 'a =
-  let mode =
-    {
-      active = false;
-      emit_op = (fun _ -> ());
-      custom_a = (fun _ _ -> ());
-      custom_t = (fun _ -> ());
-    }
-  in
-  run_pp_format mode (extract_fmt_string fmt) (fun () -> k x)
+(** [ikfprintf k x fmt] silently consumes arguments via {!CamlinternalFormat.make_iprintf} and invokes [k x]. *)
+let ikfprintf
+    (k : 'b -> 'd)
+    (x : 'b)
+    (CamlinternalFormatBasics.Format (fmt, _) : ('a, 'b, 'c, 'd) format4) : 'a =
+  CamlinternalFormat.make_iprintf k x fmt
 
 (** [fprintf ppf fmt] pretty-prints to [ppf]. *)
 let fprintf (ppf : formatter) (fmt : ('a, formatter, unit) format) : 'a =
@@ -1457,44 +1098,84 @@ let kasprintf (k : string -> 'd) (fmt : ('a, formatter, unit, 'd) format4) : 'a 
 let asprintf (fmt : ('a, formatter, unit, string) format4) : 'a =
   kasprintf (fun s -> s) fmt
 
-(** [kdprintf k fmt] captures symbolic formatting operations as a deferred closure
-    `fun target -> ...` so rendering uses [target]'s live margin, boxes, and tags. *)
+(** [kdprintf k fmt] captures the symbolic formatting accumulator as a deferred closure
+    `fun target -> ...` so rendering uses [target]'s live margin, boxes, and semantic tags. *)
 let kdprintf
     (k : (formatter -> unit) -> 'd)
-    (fmt : ('a, formatter, unit, 'd) format4) : 'a =
-  let rev_ops : (formatter -> unit) list ref = ref [] in
-  let record (op : formatter -> unit) : unit = rev_ops := op :: !rev_ops in
-  let mode =
-    {
-      active = true;
-      emit_op = record;
-      custom_a = (fun printer arg -> record (fun target -> printer target arg));
-      custom_t = (fun thunk -> record (fun target -> thunk target));
-    }
-  in
-  run_pp_format mode (extract_fmt_string fmt) (fun () ->
-      let ops = List.rev !rev_ops in
-      k (fun (target : formatter) -> List.iter (fun op -> op target) ops))
+    (CamlinternalFormatBasics.Format (fmt, _) : ('a, formatter, unit, 'd) format4) : 'a =
+  CamlinternalFormat.make_printf
+    (fun acc -> k (fun (target : formatter) -> output_pp_acc target (ref []) (ref None) acc))
+    CamlinternalFormat.End_of_acc
+    fmt
 
 (** [dprintf fmt] returns a deferred `formatter -> unit` closure. *)
 let dprintf (fmt : ('a, formatter, unit, formatter -> unit) format4) : 'a =
   kdprintf (fun f -> f) fmt
 
 (** [ksprintf k fmt] formats into an unshared buffer formatter and passes the string to [k]. *)
-let ksprintf (k : string -> 'd) (fmt : ('a, unit, string, 'd) format4) : 'a =
-  let buf = Buffer.create 64 in
-  let ppf = formatter_of_buffer buf in
-  let mode =
-    {
-      active = true;
-      emit_op = (fun op -> op ppf);
-      custom_a = (fun printer arg -> pp_print_string ppf (printer () arg));
-      custom_t = (fun thunk -> pp_print_string ppf (thunk ()));
-    }
-  in
-  run_pp_format mode (extract_fmt_string fmt) (fun () ->
+let ksprintf
+    (k : string -> 'd)
+    (CamlinternalFormatBasics.Format (fmt, _) : ('a, unit, string, 'd) format4) : 'a =
+  CamlinternalFormat.make_printf
+    (fun acc ->
+      let buf = Buffer.create 64 in
+      let ppf = formatter_of_buffer buf in
+      output_str_pp_acc ppf (ref []) (ref None) acc;
       pp_print_flush ppf ();
       k (Buffer.contents buf))
+    CamlinternalFormat.End_of_acc
+    fmt
 
 (** [sprintf fmt] formats into a [string]. *)
 let sprintf (fmt : ('a, unit, string) format) : 'a = ksprintf (fun s -> s) fmt
+
+(** OCaml 5.5 heterogeneous argument list GADT enabling list-style `l*printf` pretty-printing (`[x; y]`). *)
+module Args = struct
+  (** Heterogeneous argument list consuming curried function type ['a] to yield ['b]. *)
+  type ('a, 'b) t =
+    | [] : ('a, 'a) t
+    | ( :: ) : 'a * ('b, 'c) t -> ('a -> 'b, 'c) t
+end
+
+(** Applies curried pretty-printing function [fn] sequentially to heterogeneous [args]. *)
+let rec apply_pp_args : type a r. a -> (a, r) Args.t -> r =
+ fun fn args ->
+  match args with
+  | [] -> fn
+  | x :: rest -> apply_pp_args (fn x) rest
+
+(** [lkfprintf k ppf fmt args] pretty-prints heterogeneous [args] to [ppf] and calls [k ppf]. *)
+let lkfprintf
+    (k : formatter -> 'd)
+    (ppf : formatter)
+    (fmt : ('a, formatter, unit, 'd) format4)
+    (args : ('a, 'd) Args.t) : 'd =
+  apply_pp_args (kfprintf k ppf fmt) args
+
+(** [lfprintf ppf fmt args] pretty-prints heterogeneous [args] to [ppf]. *)
+let lfprintf
+    (ppf : formatter)
+    (fmt : ('a, formatter, unit) format)
+    (args : ('a, unit) Args.t) : unit =
+  apply_pp_args (fprintf ppf fmt) args
+
+(** [lprintf fmt args] pretty-prints heterogeneous [args] to the active stdout formatter. *)
+let lprintf (fmt : ('a, formatter, unit) format) (args : ('a, unit) Args.t) : unit =
+  apply_pp_args (printf fmt) args
+
+(** [leprintf fmt args] pretty-prints heterogeneous [args] to the active stderr formatter. *)
+let leprintf (fmt : ('a, formatter, unit) format) (args : ('a, unit) Args.t) : unit =
+  apply_pp_args (eprintf fmt) args
+
+(** [lkasprintf k fmt args] pretty-prints heterogeneous [args] into a [string] passed to [k]. *)
+let lkasprintf
+    (k : string -> 'd)
+    (fmt : ('a, formatter, unit, 'd) format4)
+    (args : ('a, 'd) Args.t) : 'd =
+  apply_pp_args (kasprintf k fmt) args
+
+(** [lasprintf fmt args] pretty-prints heterogeneous [args] into a fresh [string]. *)
+let lasprintf
+    (fmt : ('a, formatter, unit, string) format4)
+    (args : ('a, string) Args.t) : string =
+  apply_pp_args (asprintf fmt) args

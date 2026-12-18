@@ -68,7 +68,7 @@ module DLS = struct
   }
 
   (** Typed DLS key matching [domain.mli]. *)
-  type 'a key = [ `Domain_dls_key of 'a option ]
+  type 'a key = 'a key_repr
 
   (** Zero-cost projection from internal key record to ['a key]. *)
   external to_key : 'a key_repr -> 'a key = "%identity"

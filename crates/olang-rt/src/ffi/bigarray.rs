@@ -5,11 +5,14 @@
 //! `caml_ba_alloc`, and `caml_ba_alloc_dims_slice`.
 
 use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use olang_error::{OlangError, OlangResult};
+use olang_ports::mmap::{MmapRegionId, SharedMmapPort};
 use olang_types::ocaml_abi::{BlockTag, Wosize};
 
 use crate::compare::CustomOperations;
@@ -24,6 +27,14 @@ pub const CAML_BA_MAX_NUM_DIMS: usize = 16;
 /// SIMD128 byte alignment (`16` bytes) guaranteed for all runtime-managed `Bigarray` backing buffers.
 pub const CAML_BA_SIMD_ALIGN: usize = 16;
 
+/// 64-bit IEEE-754 `float64_elt` element kind flag (`0x01`).
+pub const CAML_BA_FLOAT64: CamlValue = 0x01;
+/// Unsigned 8-bit `int8_unsigned_elt` element kind flag (`0x03`).
+pub const CAML_BA_UINT8: CamlValue = 0x03;
+/// Zero-based row-major `c_layout` flag (`0x000`).
+pub const CAML_BA_C_LAYOUT: CamlValue = 0x000;
+/// One-based column-major `fortran_layout` flag (`0x100`).
+pub const CAML_BA_FORTRAN_LAYOUT: CamlValue = 0x100;
 /// Bitmask isolating `caml_ba_kind` (`0xFF`).
 pub const CAML_BA_KIND_MASK: CamlValue = 0xFF;
 /// Bitmask isolating `caml_ba_layout` (`0x100`).
@@ -47,8 +58,191 @@ pub enum BaBufferOrigin {
     },
     /// Externally allocated C heap buffer (`libc::malloc` / `caml_stat_alloc`) transferred with `CAML_BA_MANAGED`.
     ExternalCMalloc,
-    /// Caller-owned or view-aliased buffer not directly freed (`CAML_BA_EXTERNAL` / `CAML_BA_MAPPED_FILE` / view).
+    /// Memory-mapped file view (`CAML_BA_MAPPED_FILE`) reclaimed via [`SharedMmapPort::unmap`] or OS `munmap` / `UnmapViewOfFile`.
+    MappedFile {
+        /// Logical mapped byte length of the `Bigarray` view.
+        map_len: usize,
+    },
+    /// Caller-owned or view-aliased buffer not directly freed (`CAML_BA_EXTERNAL` / view).
     Borrowed,
+}
+
+/// Entry tracking a [`SharedMmapPort`]-backed `CAML_BA_MAPPED_FILE` region by its data pointer address.
+struct RegisteredMmapRegion {
+    /// Port-assigned [`MmapRegionId`] handle.
+    region_id: MmapRegionId,
+    /// Optional owning [`SharedMmapPort`] invoked automatically during GC finalization.
+    port: Option<Arc<dyn SharedMmapPort>>,
+}
+
+/// Returns the process-wide thread-safe registry mapping `Bigarray` data addresses to [`MmapRegionId`] handles.
+///
+/// # Returns
+/// Reference to the global mutex-protected mapped-region table.
+fn mapped_bigarray_registry() -> &'static Mutex<BTreeMap<usize, RegisteredMmapRegion>> {
+    static REGISTRY: OnceLock<Mutex<BTreeMap<usize, RegisteredMmapRegion>>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+/// Registers an active `CAML_BA_MAPPED_FILE` `Bigarray` data address with its [`MmapRegionId`].
+///
+/// # Arguments
+/// * `addr` - Non-zero virtual address of `CamlBaArray::data` (`0` is a no-op).
+/// * `region_id` - [`MmapRegionId`] assigned by a [`SharedMmapPort`].
+pub fn register_mapped_bigarray_region(addr: usize, region_id: MmapRegionId) {
+    if addr == 0 {
+        return;
+    }
+    let mut guard = mapped_bigarray_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = guard.insert(
+        addr,
+        RegisteredMmapRegion {
+            region_id,
+            port: None,
+        },
+    );
+}
+
+/// Registers an active `CAML_BA_MAPPED_FILE` `Bigarray` data address together with its owning [`SharedMmapPort`]
+/// so `bigarray_finalize` and `CamlBaProxy` last-drop unmap `region_id` automatically.
+///
+/// # Arguments
+/// * `addr` - Non-zero virtual address of `CamlBaArray::data` (`0` is a no-op).
+/// * `region_id` - [`MmapRegionId`] assigned by `port`.
+/// * `port` - Shared [`SharedMmapPort`] responsible for unmapping `region_id` on finalization.
+pub fn register_mapped_bigarray_region_with_port(
+    addr: usize,
+    region_id: MmapRegionId,
+    port: Arc<dyn SharedMmapPort>,
+) {
+    if addr == 0 {
+        return;
+    }
+    let mut guard = mapped_bigarray_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = guard.insert(
+        addr,
+        RegisteredMmapRegion {
+            region_id,
+            port: Some(port),
+        },
+    );
+}
+
+/// Reports whether `addr` is currently tracked in the `CAML_BA_MAPPED_FILE` region registry.
+///
+/// # Arguments
+/// * `addr` - Virtual address of `CamlBaArray::data`.
+///
+/// # Returns
+/// `true` if `addr` is registered and has not yet been unmapped.
+#[must_use]
+pub fn is_mapped_bigarray_region_registered(addr: usize) -> bool {
+    mapped_bigarray_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .contains_key(&addr)
+}
+
+/// Unregisters `addr` and unmaps its [`MmapRegionId`] through an injected [`SharedMmapPort`].
+///
+/// # Arguments
+/// * `addr` - Virtual address previously registered via [`register_mapped_bigarray_region`].
+/// * `port` - [`SharedMmapPort`] owning the mapped region.
+///
+/// # Returns
+/// `Ok(true)` if `addr` was registered and unmapped via `port`, or `Ok(false)` if `addr` was not registered.
+///
+/// # Errors
+/// Returns [`OlangError`] if `port.unmap(...)` fails.
+pub fn release_mapped_region_with_port(
+    addr: usize,
+    port: &dyn SharedMmapPort,
+) -> OlangResult<bool> {
+    let removed = mapped_bigarray_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&addr);
+    let Some(entry) = removed else {
+        return Ok(false);
+    };
+    port.unmap(entry.region_id)?;
+    Ok(true)
+}
+
+/// Aligns a `Unix.map_file` data address downward to its enclosing OS page boundary and adjusts `map_len`.
+///
+/// # Arguments
+/// * `addr` - Logical `CamlBaArray::data` virtual address (possibly offset within its first page).
+/// * `map_len` - Logical `Bigarray` byte length.
+/// * `page_size` - Kernel page size in bytes (non-power-of-two values fall back to `4096`).
+///
+/// # Returns
+/// Pair `(page_aligned_addr, adjusted_total_map_len)`.
+#[must_use]
+pub const fn align_down_mmap_span(addr: usize, map_len: usize, page_size: usize) -> (usize, usize) {
+    let eff_page = if page_size.is_power_of_two() {
+        page_size
+    } else {
+        4096
+    };
+    let delta = addr & eff_page.saturating_sub(1);
+    (addr.saturating_sub(delta), map_len.saturating_add(delta))
+}
+
+/// Reclaims a `CAML_BA_MAPPED_FILE` region either through its registered [`SharedMmapPort`] or via
+/// the host kernel (`libc::munmap` on POSIX, `UnmapViewOfFile` on Windows).
+///
+/// # Arguments
+/// * `ptr` - Mapped `CamlBaArray::data` pointer (`NULL` is a safe no-op).
+/// * `map_len` - Logical mapped byte length of the `Bigarray`.
+///
+/// # Safety
+/// When `ptr` is non-null and not tracked in `mapped_bigarray_registry`, `ptr` must point into a
+/// live OS file/anonymous memory mapping of `map_len` bytes that is no longer accessed afterward.
+pub unsafe fn unmap_registered_or_os_region(ptr: *mut c_void, map_len: usize) {
+    if ptr.is_null() {
+        return;
+    }
+    let addr = ptr.addr();
+    let removed = mapped_bigarray_registry()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(&addr);
+    if let Some(entry) = removed {
+        if let Some(port) = entry.port {
+            let _ = port.unmap(entry.region_id);
+        }
+        return;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX constant query.
+        let raw_ps = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap_or(4096);
+        let (aligned_addr, total_len) = align_down_mmap_span(addr, map_len, raw_ps);
+        if total_len > 0 {
+            let aligned_ptr = ptr::with_exposed_provenance_mut::<c_void>(aligned_addr);
+            // SAFETY: Caller guarantees `ptr` points into an active `libc::mmap` mapping covering `total_len` bytes.
+            let _ = unsafe { libc::munmap(aligned_ptr, total_len) };
+        }
+    }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            /// Unmaps a mapped view of a file from the calling process's virtual address space.
+            fn UnmapViewOfFile(lp_base_address: *const c_void) -> i32;
+        }
+        let _ = map_len;
+        // SAFETY: Caller guarantees `ptr` is a live `MapViewOfFile` view pointer.
+        let _ = unsafe { UnmapViewOfFile(ptr.cast_const()) };
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = map_len;
+    }
 }
 
 /// Reference-counted sharing proxy matching `struct caml_ba_proxy` in `<caml/bigarray.h>`.
@@ -234,29 +428,41 @@ pub unsafe fn release_ba_buffer_by_origin(ptr: *mut c_void, origin: BaBufferOrig
             unsafe { free_bigarray_buffer(ptr, alloc_bytes) };
         }
         BaBufferOrigin::ExternalCMalloc => {
+            #[cfg(unix)]
             // SAFETY: Caller transferred a `libc::malloc`/`caml_stat_alloc` buffer via `CAML_BA_MANAGED`.
-            unsafe { libc::free(ptr) };
+            unsafe {
+                libc::free(ptr);
+            }
+            #[cfg(not(unix))]
+            {
+                let _ = ptr;
+            }
+        }
+        BaBufferOrigin::MappedFile { map_len } => {
+            // SAFETY: Caller guarantees `ptr` is an active `CAML_BA_MAPPED_FILE` region of `map_len` bytes.
+            unsafe { unmap_registered_or_os_region(ptr, map_len) };
         }
         BaBufferOrigin::Borrowed => {}
     }
 }
 
-/// Custom finalizer releasing `CAML_BA_MANAGED` buffers according to [`BaBufferOrigin`] on GC sweep.
+/// Custom finalizer releasing `CAML_BA_MANAGED` and `CAML_BA_MAPPED_FILE` buffers according to [`BaBufferOrigin`] on GC sweep.
 ///
 /// # Arguments
 /// * `v` - Raw 64-bit OCaml `value` of finalized `Bigarray` custom block.
 ///
 /// # Safety
-/// Caller must pass a live `Custom_tag` `Bigarray` block whose managed buffer is uniquely owned
+/// Caller must pass a live `Custom_tag` `Bigarray` block whose managed or mapped buffer is uniquely owned
 /// (or shared via atomic `CamlBaProxy` refcount).
-unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
+pub unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
     let base = AbiPtr64::<u64>::from_raw_u64(v.cast_unsigned()).as_mut_ptr();
     // SAFETY: `Data_custom_val(v)` starts at `&Field(v, 1)` and holds `CamlBaManagedPayload`.
     let payload_ptr = unsafe { base.add(1).cast::<CamlBaManagedPayload>() };
     // SAFETY: `payload_ptr` is valid inside `v`.
     let payload = unsafe { *payload_ptr };
     let desc = payload.array;
-    if (desc.flags & CAML_BA_MANAGED_MASK) != CAML_BA_MANAGED {
+    let managed_bits = desc.flags & CAML_BA_MANAGED_MASK;
+    if managed_bits != CAML_BA_MANAGED && managed_bits != CAML_BA_MAPPED_FILE {
         return;
     }
     if desc.proxy.is_null() {
@@ -309,9 +515,11 @@ pub fn alloc_bigarray_checked(
     data: *mut c_void,
     dims: &[CamlValue],
 ) -> OlangResult<RuntimeValue> {
+    super::ensure_bigarray_custom_ops_registered();
     let byte_size = checked_bigarray_bytes(flags, dims)?;
     let ops = &raw const BIGARRAY_CUSTOM_OPS;
     let blk = alloc_custom_internal(ops, size_of::<CamlBaManagedPayload>(), byte_size)?;
+    let managed_mode = flags & CAML_BA_MANAGED_MASK;
     let (actual_data, final_flags, origin) = if data.is_null() {
         let (buf, cap) = alloc_bigarray_buffer(byte_size)?;
         (
@@ -319,8 +527,14 @@ pub fn alloc_bigarray_checked(
             (flags & !CAML_BA_MANAGED_MASK) | CAML_BA_MANAGED,
             BaBufferOrigin::RustAligned { alloc_bytes: cap },
         )
-    } else if (flags & CAML_BA_MANAGED_MASK) == CAML_BA_MANAGED {
+    } else if managed_mode == CAML_BA_MANAGED {
         (data, flags, BaBufferOrigin::ExternalCMalloc)
+    } else if managed_mode == CAML_BA_MAPPED_FILE {
+        (
+            data,
+            flags,
+            BaBufferOrigin::MappedFile { map_len: byte_size },
+        )
     } else {
         (data, flags, BaBufferOrigin::Borrowed)
     };
@@ -791,6 +1005,7 @@ unsafe fn ensure_ba_proxy(dptr: *mut CamlBaArray) -> *mut CamlBaProxy {
     }
     let alloc_sz = match payload.origin {
         BaBufferOrigin::RustAligned { alloc_bytes } => alloc_bytes,
+        BaBufferOrigin::MappedFile { map_len } => map_len,
         BaBufferOrigin::ExternalCMalloc | BaBufferOrigin::Borrowed => 0,
     };
     let proxy = Box::into_raw(Box::new(CamlBaProxy {
@@ -827,9 +1042,10 @@ unsafe fn alloc_ba_view(
 ) -> OlangResult<RuntimeValue> {
     let sz = size_of::<CamlBaManagedPayload>();
     let blk = alloc_custom_internal(&raw const BIGARRAY_CUSTOM_OPS, sz, 0)?;
-    // SAFETY: Attaching refcounted proxy to `parent_dptr`.
+    // SAFETY: Attaching refcounted proxy to `parent_dptr` for both heap-managed and mapped-file buffers.
     let parent_desc = unsafe { *parent_dptr };
-    let proxy = if (parent_desc.flags & CAML_BA_MANAGED_MASK) == CAML_BA_MANAGED {
+    let parent_managed = parent_desc.flags & CAML_BA_MANAGED_MASK;
+    let proxy = if parent_managed == CAML_BA_MANAGED || parent_managed == CAML_BA_MAPPED_FILE {
         unsafe { ensure_ba_proxy(parent_dptr) }
     } else {
         ptr::null_mut()
@@ -962,12 +1178,34 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
                     .cast_signed(),
             )
         }
+        "caml_ba_get_generic"
+        | "caml_ba_set_generic"
+        | "caml_ba_get_1"
+        | "caml_ba_get_2"
+        | "caml_ba_get_3"
+        | "caml_ba_set_1"
+        | "caml_ba_set_2"
+        | "caml_ba_set_3" => Some(dispatch_bigarray_access_prim(prim, params)),
+        _ => dispatch_bigarray_view_prim(prim, params),
+    }
+}
+
+/// Dispatches `Bigarray` element `get` and `set` primitives (`generic` and rank `1..=3`).
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// Raw signed `i64` result word for the element access primitive.
+fn dispatch_bigarray_access_prim(prim: &str, params: &[i64]) -> i64 {
+    match prim {
         "caml_ba_get_generic" => {
             // SAFETY: Reading Bigarray element at `coords : int array`.
             let (_, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });
             let coords = or_raise_invalid_arg(unsafe { decode_int_array(ba_rv_at(params, 1)) });
             let off = or_raise_invalid_arg(compute_ba_linear_offset(&desc, &coords));
-            Some(or_raise_invalid_arg(unsafe { read_ba_scalar(&desc, off) }))
+            or_raise_invalid_arg(unsafe { read_ba_scalar(&desc, off) })
         }
         "caml_ba_set_generic" => {
             // SAFETY: Writing Bigarray element at `coords : int array`.
@@ -975,7 +1213,7 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             let coords = or_raise_invalid_arg(unsafe { decode_int_array(ba_rv_at(params, 1)) });
             let off = or_raise_invalid_arg(compute_ba_linear_offset(&desc, &coords));
             or_raise_invalid_arg(unsafe { write_ba_scalar(&desc, off, ba_rv_at(params, 2)) });
-            Some(RuntimeValue::UNIT.raw().cast_signed())
+            RuntimeValue::UNIT.raw().cast_signed()
         }
         "caml_ba_get_1" | "caml_ba_get_2" | "caml_ba_get_3" => {
             let rank = match prim {
@@ -990,9 +1228,9 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
                 coords.push(ba_int_at(params, a.saturating_add(1)));
             }
             let off = or_raise_invalid_arg(compute_ba_linear_offset(&desc, &coords));
-            Some(or_raise_invalid_arg(unsafe { read_ba_scalar(&desc, off) }))
+            or_raise_invalid_arg(unsafe { read_ba_scalar(&desc, off) })
         }
-        "caml_ba_set_1" | "caml_ba_set_2" | "caml_ba_set_3" => {
+        _ => {
             let rank = match prim {
                 "caml_ba_set_1" => 1,
                 "caml_ba_set_2" => 2,
@@ -1008,9 +1246,8 @@ pub(crate) fn dispatch_bigarray_stdlib_prim(prim: &str, params: &[i64]) -> Optio
             or_raise_invalid_arg(unsafe {
                 write_ba_scalar(&desc, off, ba_rv_at(params, rank.saturating_add(1)))
             });
-            Some(RuntimeValue::UNIT.raw().cast_signed())
+            RuntimeValue::UNIT.raw().cast_signed()
         }
-        _ => dispatch_bigarray_view_prim(prim, params),
     }
 }
 
@@ -1071,6 +1308,20 @@ fn dispatch_bigarray_view_prim(prim: &str, params: &[i64]) -> Option<i64> {
             });
             Some(blk.raw().cast_signed())
         }
+        _ => dispatch_bigarray_slice_reshape_prim(prim, params),
+    }
+}
+
+/// Dispatches `Bigarray` `slice` and `reshape` view operations, falling through to `blit`/`fill`.
+///
+/// # Arguments
+/// * `prim` - C primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_word)` if `prim` matches `slice`/`reshape`/bulk, else `None`.
+fn dispatch_bigarray_slice_reshape_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
         "caml_ba_slice" => {
             // SAFETY: Slicing leading/trailing axes into lower-rank view.
             let (dptr, desc) = or_raise_invalid_arg(unsafe { read_ba_desc(ba_rv_at(params, 0)) });

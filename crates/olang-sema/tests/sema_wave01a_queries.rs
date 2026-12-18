@@ -561,12 +561,14 @@ fn resolve_scalar_eq_hint_arena_edge_cases() -> OlangResult<()> {
         kind: PolyVariantKind::Exact,
         tags: BTreeMap::new(),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
     let (_, obj_ty) = arena.alloc_obj_row(ObjRowState {
         methods: BTreeMap::new(),
         open_flag: ClosedFlag::Closed,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });

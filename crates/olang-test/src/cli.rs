@@ -13,6 +13,27 @@ use olang_types::{
 use crate::benchmark::{BenchmarkCliArgs, BenchmarkSuiteMode};
 use crate::matrix::MatrixOutputFormat;
 
+/// Differential execution engine breadth for `olang-test fuzz-gen`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FuzzEngineScope {
+    /// Two-way single-unit differential fuzzing (`ocamlopt.opt` vs `ocamlc.opt`, `olang` native, or `wasmtime`).
+    TwoWay,
+    /// Four-way multi-module `.mli` + `.ml` differential fuzzing across `ocamlopt.opt`, `olang` native, `wasmtime`, and `olang-bc`.
+    FourWay {
+        /// Validated `WebAssembly` target triple (`wasm32-wasip1` or `wasm32-wasip1-threads`) for the WASI leg.
+        wasm_triple: TargetTriple,
+    },
+}
+
+/// Internal parser marker recording whether `--four-way` was requested on `fuzz-gen`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FuzzScopeFlag {
+    /// Default two-way `fuzz-gen` execution.
+    TwoWay,
+    /// Four-way `--four-way` execution requiring a `WebAssembly` `--target`.
+    FourWay,
+}
+
 /// Corpus management action selected under `olang-test corpus <action>`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CorpusSubcommand {
@@ -156,6 +177,8 @@ pub enum OlangTestCommand {
         out_dir: SandboxDirPath,
         /// Differential oracle run mode (`calibrate` or `compare`).
         mode: OracleRunMode,
+        /// Differential execution engine breadth (`TwoWay` default or `FourWay` via `--four-way`).
+        scope: FuzzEngineScope,
         /// Optional path to `olang` compiler driver (`--olang-bin`).
         olang_bin: Option<PathBuf>,
         /// Optional cross-compilation target triple (`--target <triple>` / `--target=<triple>`).
@@ -627,7 +650,7 @@ fn parse_corpus(rest: &[String], default_root: &Path) -> OlangResult<OlangTestCo
     Ok(OlangTestCommand::Corpus(sub))
 }
 
-/// Parses `fuzz-gen` flags (`--seed`, `--count`, `--out-dir`, `--mode`, `--olang-bin`, `--target`).
+/// Parses `fuzz-gen` flags (`--seed`, `--count`, `--out-dir`, `--mode`, `--four-way`, `--olang-bin`, `--target`).
 ///
 /// # Arguments
 /// * `rest` - Tokens following `fuzz-gen`.
@@ -642,6 +665,7 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
     let mut count: Option<usize> = None;
     let mut out_dir: Option<SandboxDirPath> = None;
     let mut mode = OracleRunMode::CalibrateBytecodeVsNative;
+    let mut scope_flag = FuzzScopeFlag::TwoWay;
     let mut olang_bin: Option<PathBuf> = None;
     let mut wasm_flags = WasmOracleCliFlags::default();
     let mut iter = rest.iter();
@@ -669,6 +693,8 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
                 "fuzz-gen",
                 take_flag_value("fuzz-gen", "--mode", &mut iter)?,
             )?;
+        } else if arg == "--four-way" {
+            scope_flag = FuzzScopeFlag::FourWay;
         } else if arg == "--olang-bin" {
             olang_bin = Some(PathBuf::from(take_flag_value(
                 "fuzz-gen",
@@ -685,6 +711,23 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
         }
     }
 
+    let scope = match scope_flag {
+        FuzzScopeFlag::TwoWay => FuzzEngineScope::TwoWay,
+        FuzzScopeFlag::FourWay => {
+            let wasm_triple = wasm_flags
+                .target_triple
+                .clone()
+                .filter(TargetTriple::is_wasm)
+                .ok_or_else(|| OlangError::CliUsage {
+                    tool: "fuzz-gen",
+                    message: String::from(
+                        "--four-way requires a WebAssembly --target (e.g. wasm32-wasip1)",
+                    ),
+                })?;
+            FuzzEngineScope::FourWay { wasm_triple }
+        }
+    };
+
     Ok(OlangTestCommand::FuzzGen {
         seed: seed.ok_or_else(|| OlangError::CliUsage {
             tool: "fuzz-gen",
@@ -699,6 +742,7 @@ fn parse_fuzz_gen(rest: &[String]) -> OlangResult<OlangTestCommand> {
             message: String::from("missing required --out-dir <path>"),
         })?,
         mode,
+        scope,
         olang_bin,
         target_triple: wasm_flags.target_triple,
         wasmtime_bin: wasm_flags.wasmtime_bin,

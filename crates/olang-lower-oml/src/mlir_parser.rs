@@ -530,6 +530,10 @@ fn parse_op_line(artifact: &str, line: &str, state: &mut FnParseState) -> OlangR
         });
     }
 
+    if let Some(sw_tail) = rhs.strip_prefix("cf.switch ") {
+        return parse_cf_switch_op(artifact, state, rhs, sw_tail);
+    }
+
     if let Some(const_tail) = rhs.strip_prefix("arith.constant ") {
         let attr = parse_attr_value(artifact, const_tail)?;
         let ty = match &attr {
@@ -991,6 +995,111 @@ fn parse_func_header(artifact: &str, header: &str) -> OlangResult<ParsedFnHeader
     Ok((sym_name, visibility, params, ret_types, has_body))
 }
 
+/// Parses a `cf.switch %flag : <ty>, [ default: ^def(...), <val>: ^case(...) ]` operation.
+///
+/// # Arguments
+/// * `artifact` - Diagnostic artifact label.
+/// * `state` - Active [`FnParseState`].
+/// * `full_rhs` - Full operation text for error reporting.
+/// * `sw_tail` - Suffix following `"cf.switch "`.
+///
+/// # Returns
+/// Parsed [`OpKind::CfSwitch`].
+///
+/// # Errors
+/// Returns [`OlangError::MlirParse`] if the flag, default arm, or any case arm is malformed.
+fn parse_cf_switch_op(
+    artifact: &str,
+    state: &mut FnParseState,
+    full_rhs: &str,
+    sw_tail: &str,
+) -> OlangResult<OpKind> {
+    let parts = split_top_level_commas(sw_tail);
+    let head_spec = parts.first().ok_or_else(|| OlangError::MlirParse {
+        artifact: artifact.to_owned(),
+        diagnostic: format!("missing selector in '{full_rhs}'"),
+    })?;
+    let (flag_tok, _) = head_spec
+        .split_once(':')
+        .ok_or_else(|| OlangError::MlirParse {
+            artifact: artifact.to_owned(),
+            diagnostic: format!("missing ': <type>' in '{full_rhs}'"),
+        })?;
+    let flag = state.lookup(artifact, flag_tok)?;
+    let bracket_spec = parts.get(1).ok_or_else(|| OlangError::MlirParse {
+        artifact: artifact.to_owned(),
+        diagnostic: format!("missing '[...]' arms in '{full_rhs}'"),
+    })?;
+    let arms_inner = bracket_spec
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .ok_or_else(|| OlangError::MlirParse {
+            artifact: artifact.to_owned(),
+            diagnostic: format!("malformed '[...]' arms in '{full_rhs}'"),
+        })?;
+    let mut default_arm: Option<(BlockId, Vec<SsaVal>)> = None;
+    let mut cases: Vec<(i64, BlockId, Vec<SsaVal>)> = Vec::new();
+    for arm in split_top_level_commas(arms_inner) {
+        let (key_s, tgt_s) = arm.split_once(':').ok_or_else(|| OlangError::MlirParse {
+            artifact: artifact.to_owned(),
+            diagnostic: format!("malformed cf.switch arm '{arm}' in '{full_rhs}'"),
+        })?;
+        let key_tr = key_s.trim();
+        let (dest, args) = parse_branch_target(artifact, state, tgt_s)?;
+        if key_tr == "default" {
+            default_arm = Some((dest, args));
+        } else {
+            let cv = key_tr.parse::<i64>().map_err(|_| OlangError::MlirParse {
+                artifact: artifact.to_owned(),
+                diagnostic: format!("invalid cf.switch case integer '{key_tr}' in '{full_rhs}'"),
+            })?;
+            cases.push((cv, dest, args));
+        }
+    }
+    let (default_dest, default_args) = default_arm.ok_or_else(|| OlangError::MlirParse {
+        artifact: artifact.to_owned(),
+        diagnostic: format!("missing 'default:' arm in '{full_rhs}'"),
+    })?;
+    Ok(OpKind::CfSwitch {
+        flag,
+        default_dest,
+        default_args,
+        cases,
+    })
+}
+
+/// Counts net unclosed square brackets (`[` minus `]`) outside double-quoted string literals.
+///
+/// # Arguments
+/// * `text` - Input MLIR line or accumulated operation text.
+///
+/// # Returns
+/// Signed net open bracket count (`> 0` when `[` remains unclosed).
+fn net_open_square_brackets(text: &str) -> i32 {
+    let mut depth: i32 = 0;
+    let mut in_quotes = false;
+    let mut escaped = false;
+    for ch in text.chars() {
+        if in_quotes {
+            if escaped {
+                escaped = false;
+            } else if ch == CH_BACKSLASH {
+                escaped = true;
+            } else if ch == CH_QUOTE {
+                in_quotes = false;
+            }
+        } else if ch == CH_QUOTE {
+            in_quotes = true;
+        } else if ch == '[' {
+            depth = depth.saturating_add(1);
+        } else if ch == ']' {
+            depth = depth.saturating_sub(1);
+        }
+    }
+    depth
+}
+
 /// Parses the body lines `[fn_start .. fn_end)` of a defined `func.func` into `(Vec<BlockSpec>, u32)`.
 ///
 /// # Arguments
@@ -1022,12 +1131,13 @@ fn parse_function_body(
         entry_args.push(state.define(name, *ty));
     }
 
-    let mut raw_blocks: Vec<(Vec<SsaVal>, Vec<&str>)> = vec![(entry_args, Vec::new())];
+    let mut raw_blocks: Vec<(Vec<SsaVal>, Vec<String>)> = vec![(entry_args, Vec::new())];
     let mut current_blk_idx: usize = 0;
+    let mut bracket_depth: i32 = 0;
 
     for &sline in body_lines {
         let st = sline.trim();
-        if st.starts_with('^') {
+        if bracket_depth <= 0 && st.starts_with('^') {
             let before_comment = st.split_once("//").map_or(st, |(b, _)| b).trim();
             let header_core = before_comment
                 .strip_suffix(':')
@@ -1055,16 +1165,30 @@ fn parse_function_body(
                 .get_mut(current_blk_idx)
                 .map(|slot| slot.0 = b_args);
         } else if !st.is_empty() && !st.starts_with("//") {
-            let _ = raw_blocks
-                .get_mut(current_blk_idx)
-                .map(|cur_blk| cur_blk.1.push(st));
+            let before_comment = st.split_once("//").map_or(st, |(b, _)| b).trim();
+            if bracket_depth > 0 {
+                let _ = raw_blocks
+                    .get_mut(current_blk_idx)
+                    .and_then(|cur_blk| cur_blk.1.last_mut())
+                    .map(|prev| {
+                        prev.push(' ');
+                        prev.push_str(before_comment);
+                    });
+            } else {
+                let _ = raw_blocks
+                    .get_mut(current_blk_idx)
+                    .map(|cur_blk| cur_blk.1.push(before_comment.to_owned()));
+            }
+            bracket_depth = bracket_depth
+                .saturating_add(net_open_square_brackets(before_comment))
+                .max(0);
         }
     }
 
     let mut blocks = Vec::with_capacity(raw_blocks.len());
     for (b_args, op_lines) in raw_blocks {
         let mut ops = Vec::with_capacity(op_lines.len());
-        for op_line in op_lines {
+        for op_line in &op_lines {
             ops.push(parse_op_line(artifact, op_line, &mut state)?);
         }
         blocks.push(BlockSpec { args: b_args, ops });
@@ -1114,6 +1238,7 @@ pub fn parse_verified_mlir_to_spec(
                 ret_types,
                 blocks: Vec::new(),
                 num_ssa_vals: 0,
+                debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             });
             continue;
         }
@@ -1137,6 +1262,7 @@ pub fn parse_verified_mlir_to_spec(
             ret_types,
             blocks,
             num_ssa_vals,
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         });
         idx = fn_end.saturating_add(1);
     }

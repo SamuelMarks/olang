@@ -111,6 +111,7 @@ fn hloml_to_oml_remaining_branches_covered() -> OlangResult<()> {
         ty: MlirType::Hloml(HlomlType::Tuple),
     };
     let big_fn = FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("big_tuple"),
         visibility: SymbolVisibility::Public,
         arg_types: Vec::new(),
@@ -221,6 +222,7 @@ fn oml_to_llvm_remaining_branches_covered() -> OlangResult<()> {
     )?;
     // Also exercise `arith.constant` fallback with non-scalar attribute + non-tail `direct_call`:
     spec.functions.push(FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("arith_fallback_and_nontail_direct"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![MlirType::Oml(OmlType::DomainState)],
@@ -291,6 +293,7 @@ fn oml_to_llvm_remaining_branches_covered() -> OlangResult<()> {
 fn oml_to_llvm_return_mismatch_tail_covered() -> OlangResult<()> {
     let ret_mismatch_spec = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("ret_diff_tail"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![MlirType::Oml(OmlType::DomainState)],
@@ -375,36 +378,37 @@ module {
     )?;
 
     // Also exercise > 64 simultaneous live GC roots (`slot >= 64` bitmap guard):
-    let mut wide_args = vec![SsaVal {
+    let ds0 = SsaVal {
         id: 0,
         ty: MlirType::Oml(OmlType::DomainState),
-    }];
-    let mut wide_arg_tys = vec![MlirType::Oml(OmlType::DomainState)];
+    };
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let mut wide_args = vec![ds0];
+    let mut wide_arg_tys = vec![ds0.ty];
     let mut anchor_ops = Vec::new();
     for idx in 1..=66_u32 {
         let v = SsaVal {
             id: idx,
-            ty: MlirType::Oml(OmlType::Value),
+            ty: val_ty,
         };
         wide_args.push(v);
-        wide_arg_tys.push(MlirType::Oml(OmlType::Value));
+        wide_arg_tys.push(val_ty);
         anchor_ops.push(v);
     }
+    let last_v = SsaVal { id: 66, ty: val_ty };
     let wide_spec = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("wide_66_roots"),
             visibility: SymbolVisibility::Public,
             arg_types: wide_arg_tys,
-            ret_types: vec![MlirType::Oml(OmlType::Value)],
+            ret_types: vec![val_ty],
             blocks: vec![BlockSpec {
                 args: wide_args,
                 ops: vec![
                     OpKind::Generic {
                         op_name: String::from("oml.poll_safepoint"),
-                        operands: vec![SsaVal {
-                            id: 0,
-                            ty: MlirType::Oml(OmlType::DomainState),
-                        }],
+                        operands: vec![ds0],
                         results: Vec::new(),
                         attrs: Vec::new(),
                     },
@@ -415,22 +419,23 @@ module {
                         attrs: Vec::new(),
                     },
                     OpKind::FuncReturn {
-                        operands: vec![SsaVal {
-                            id: 66,
-                            ty: MlirType::Oml(OmlType::Value),
-                        }],
+                        operands: vec![last_v],
                     },
                 ],
             }],
             num_ssa_vals: 67,
         }],
     };
-    let (_, wide_sites) = convert_oml_to_llvm_text("wide", &wide_spec);
+    let (wide_llvm_txt, wide_sites) = convert_oml_to_llvm_text("wide", &wide_spec);
     check(
-        wide_sites
-            .first()
-            .is_some_and(|s| s.num_frame_slots == 66 && s.live_root_bitmap == u64::MAX),
-        "66 live GC roots allocated without truncation",
+        wide_sites.first().is_some_and(|s| {
+            s.num_frame_slots == 66
+                && s.live_root_bitmap.count_ones() == 66
+                && s.live_root_bitmap.contains_slot(0)
+                && s.live_root_bitmap.contains_slot(64)
+                && s.live_root_bitmap.contains_slot(65)
+        }) && wide_llvm_txt.contains("tensor<5xi64>"),
+        "66 live GC roots allocated without truncation across multi-word ArbitraryRootBitmap",
     )?;
     verify_entry_param_rep_and_statepoint_tail_loops()
 }
@@ -464,6 +469,7 @@ fn verify_entry_param_witness_rejections() -> OlangResult<()> {
         attrs: Vec::new(),
     };
     let mk_fn = |name: &str, args: Vec<SsaVal>, ops: Vec<OpKind>| FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: name.to_owned(),
         visibility: SymbolVisibility::Public,
         arg_types: args.iter().map(|a| a.ty).collect(),
@@ -565,6 +571,7 @@ fn build_statepoint_coercion_and_tail_loop_module() -> MlirModuleSpec {
 
     let mut fns = vec![
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("zero_arg_loop"),
             visibility: SymbolVisibility::Public,
             arg_types: Vec::new(),
@@ -583,6 +590,7 @@ fn build_statepoint_coercion_and_tail_loop_module() -> MlirModuleSpec {
             num_ssa_vals: 2,
         },
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("shadow_scratch_only_loop"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![ds_ty],
@@ -638,6 +646,7 @@ fn build_nods_loop_and_coercions_fn(
     let v4 = SsaVal { id: 4, ty: val_ty };
     let r5 = SsaVal { id: 5, ty: i32_ty };
     FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("nods_loop_and_coercions"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![val_ty, i32_ty],
@@ -698,6 +707,7 @@ fn build_mismatch_and_shadow_tail_fns(
     let (ds, v1, v3) = vals;
     let (ds_ty, val_ty, i32_ty) = tys;
     let f_mismatch = FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("ptr_to_i32_and_mismatch_tail"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![ds_ty, val_ty],
@@ -720,6 +730,7 @@ fn build_mismatch_and_shadow_tail_fns(
         num_ssa_vals: 4,
     };
     let f_shadow = FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("shadow_self_loop"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![ds_ty, val_ty],
@@ -771,6 +782,7 @@ fn build_extra_tail_mismatch_fns(
     };
     vec![
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("direct_ret_mismatch"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![ds_ty, val_ty],
@@ -793,6 +805,7 @@ fn build_extra_tail_mismatch_fns(
             num_ssa_vals: 4,
         },
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("funccall_tail_mismatches"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![ds_ty, val_ty],
@@ -862,6 +875,7 @@ fn build_empty_b0_args_ds_fn(
     val_ty: MlirType,
 ) -> FunctionSpec {
     FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("empty_b0_args_with_ds"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![ds_ty],
@@ -915,12 +929,9 @@ fn verify_statepoint_coercions_and_self_tail_loops() -> OlangResult<()> {
 fn sink_tail_returns_covers_all_identity_alias_branches() -> OlangResult<()> {
     let val_ty = MlirType::Oml(OmlType::Value);
     let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
-    let p = SsaVal { id: 1, ty: val_ty };
-    let w = SsaVal { id: 2, ty: i64_ty };
-    let c1 = SsaVal { id: 3, ty: i64_ty };
-    let odd = SsaVal { id: 4, ty: i64_ty };
-    let out = SsaVal { id: 5, ty: val_ty };
-    let other = SsaVal { id: 6, ty: val_ty };
+    let [p, out, other] = [1_u32, 5, 6].map(|id| SsaVal { id, ty: val_ty });
+    let [w, c1, odd] = [2_u32, 3, 4].map(|id| SsaVal { id, ty: i64_ty });
+    let cast_op = "builtin.unrealized_conversion_cast";
     let gop = |name: &str, ops: Vec<SsaVal>, res: Vec<SsaVal>, attrs: Vec<(String, MlirAttr)>| {
         OpKind::Generic {
             op_name: name.to_owned(),
@@ -934,6 +945,7 @@ fn sink_tail_returns_covers_all_identity_alias_branches() -> OlangResult<()> {
     let blk1 = |ops: Vec<OpKind>| BlockSpec { args: vec![p], ops };
     let m = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("sink_cov"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![val_ty],
@@ -954,20 +966,10 @@ fn sink_tail_returns_covers_all_identity_alias_branches() -> OlangResult<()> {
                     ],
                 },
                 blk1(vec![
-                    gop(
-                        "builtin.unrealized_conversion_cast",
-                        vec![p],
-                        vec![w],
-                        vec![],
-                    ),
+                    gop(cast_op, vec![p], vec![w], vec![]),
                     gop("arith.constant", vec![], vec![c1], k_attr(1)),
                     gop("llvm.or", vec![w, c1], vec![odd], vec![]),
-                    gop(
-                        "builtin.unrealized_conversion_cast",
-                        vec![odd],
-                        vec![out],
-                        vec![],
-                    ),
+                    gop(cast_op, vec![odd], vec![out], vec![]),
                     ret(out),
                 ]),
                 blk1(Vec::new()),
@@ -975,15 +977,7 @@ fn sink_tail_returns_covers_all_identity_alias_branches() -> OlangResult<()> {
                     gop("arith.constant", vec![], vec![c1], k_attr(2)),
                     ret(p),
                 ]),
-                blk1(vec![
-                    gop(
-                        "builtin.unrealized_conversion_cast",
-                        vec![other],
-                        vec![w],
-                        vec![],
-                    ),
-                    ret(p),
-                ]),
+                blk1(vec![gop(cast_op, vec![other], vec![w], vec![]), ret(p)]),
                 blk1(vec![
                     gop("llvm.or", vec![other, other], vec![odd], vec![]),
                     ret(p),
@@ -1140,6 +1134,7 @@ fn wave_02a_hloml_to_oml_floatarray_stack_and_eq_hint_covered() -> OlangResult<(
 
     let synthetic = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("synth_empty_float_and_cmp"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![MlirType::Hloml(HlomlType::Int)],
@@ -1708,6 +1703,7 @@ fn wave_02a_oml_passes_edge_bounds_cfg_covered() -> OlangResult<()> {
     blocks.extend(build_non_canonical_loop_blocks_part_a());
     blocks.extend(build_non_canonical_loop_blocks_part_b());
     let mut edge_fn = FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("edge_bounds"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![val_t, i64_t, i1_t],
@@ -1985,6 +1981,7 @@ fn wave_02a_builder_coercions_and_invalid_parse_covered() -> OlangResult<()> {
     let v = |id: u32, ty: MlirType| SsaVal { id, ty };
     let coerce_spec = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("coerce_all"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![i1_t, i8_t, i32_t, f64_t, ptr_t],
@@ -2075,6 +2072,7 @@ fn wave_02a_short_icmp_and_invalid_parse_covered() -> OlangResult<()> {
     let ptr_t = MlirType::Builtin(BuiltinScalarType::LlvmPtr);
     let short_icmp = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("short_icmp"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![ptr_t],
@@ -2292,6 +2290,7 @@ fn build_oml_loop_variant_fn(
         vec![v(3, i64_t)]
     };
     FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from(name),
         visibility: SymbolVisibility::Public,
         arg_types: vec![ds_t],
@@ -2349,6 +2348,7 @@ fn build_acyclic_nontail_call_fn(name: &str, call_op: OpKind) -> FunctionSpec {
     let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
     let v = |id: u32, ty: MlirType| SsaVal { id, ty };
     FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from(name),
         visibility: SymbolVisibility::Public,
         arg_types: vec![ds_t, val_t],
@@ -2530,8 +2530,8 @@ module {
 #[test]
 fn phase_m3_tailcc_classifiers_and_closure_shims_covered() -> OlangResult<()> {
     use olang_lower_oml::oml_to_llvm::{
-        classify_oml_fn_calling_conv, format_call_cconv_prefix, format_func_cconv_prefix,
-        is_ocmx_direct_tailcc_symbol,
+        OmlFnBodyPresence, classify_oml_fn_calling_conv, format_call_cconv_prefix,
+        format_func_cconv_prefix, is_ocmx_direct_tailcc_symbol,
     };
     use olang_types::compiler::LlvmCallingConv;
 
@@ -2547,16 +2547,31 @@ fn phase_m3_tailcc_classifiers_and_closure_shims_covered() -> OlangResult<()> {
         "is_ocmx_direct_tailcc_symbol classifies all prefixes and reserved suffixes",
     )?;
     check(
-        classify_oml_fn_calling_conv("p", SymbolVisibility::Private, true)
-            == LlvmCallingConv::TailCc
-            && classify_oml_fn_calling_conv("ext_c", SymbolVisibility::Private, false)
-                == LlvmCallingConv::Ccc
-            && classify_oml_fn_calling_conv("Ext__p", SymbolVisibility::Private, false)
-                == LlvmCallingConv::TailCc
-            && classify_oml_fn_calling_conv("Foo__entry", SymbolVisibility::Public, true)
-                == LlvmCallingConv::Ccc
-            && classify_oml_fn_calling_conv("Foo__bar", SymbolVisibility::Public, true)
-                == LlvmCallingConv::TailCc,
+        classify_oml_fn_calling_conv(
+            "p",
+            SymbolVisibility::Private,
+            OmlFnBodyPresence::DefinedWithBody,
+        ) == LlvmCallingConv::TailCc
+            && classify_oml_fn_calling_conv(
+                "ext_c",
+                SymbolVisibility::Private,
+                OmlFnBodyPresence::ExternalDeclaration,
+            ) == LlvmCallingConv::Ccc
+            && classify_oml_fn_calling_conv(
+                "Ext__p",
+                SymbolVisibility::Private,
+                OmlFnBodyPresence::ExternalDeclaration,
+            ) == LlvmCallingConv::TailCc
+            && classify_oml_fn_calling_conv(
+                "Foo__entry",
+                SymbolVisibility::Public,
+                OmlFnBodyPresence::DefinedWithBody,
+            ) == LlvmCallingConv::Ccc
+            && classify_oml_fn_calling_conv(
+                "Foo__bar",
+                SymbolVisibility::Public,
+                OmlFnBodyPresence::DefinedWithBody,
+            ) == LlvmCallingConv::TailCc,
         "classify_oml_fn_calling_conv covers defined/declared and public/private combinations",
     )?;
     check(
@@ -2660,6 +2675,7 @@ module {
     let val_t = MlirType::Oml(OmlType::Value);
     let i64_t = MlirType::Builtin(BuiltinScalarType::I64);
     spec.functions.push(FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("leaf_ret_mismatch"),
         visibility: SymbolVisibility::Private,
         arg_types: vec![ds_t, val_t],
@@ -2688,5 +2704,233 @@ module {
     check(
         built.as_operation().verify(),
         "direct builder module with MustTail, Tail, and None calls verifies cleanly",
+    )
+}
+
+/// Verifies end-to-end `hloml.make_object` (shared `@__olang_vtable_*`) + `hloml.method_lookup`
+/// lowering through `hloml_to_oml` and `oml_to_llvm` into verified LLVM/MLIR 23 static globals.
+///
+/// # Errors
+/// Returns [`OlangError`] on lowering or MLIR 23 verification failure.
+#[test]
+fn shared_static_vtable_and_bound_method_lookup_verify_in_llvm23() -> OlangResult<()> {
+    use olang_lower_oml::lower_hloml_spec_to_oml;
+    use olang_mlir::builder::{FunctionBuilder, HlomlType, MlirModuleBuilder};
+
+    let mut mb = MlirModuleBuilder::new();
+    let obj_ty = MlirType::Hloml(HlomlType::Object);
+    let int_ty = MlirType::Hloml(HlomlType::Int);
+    let val_ty = MlirType::Hloml(HlomlType::Val);
+
+    let mut mfb = FunctionBuilder::new(
+        "VtUnit__cmeth_pt_add",
+        SymbolVisibility::Public,
+        &[obj_ty, val_ty],
+        &[int_ty],
+    );
+    let margs = mfb.entry_args().to_vec();
+    let self_v = margs
+        .first()
+        .copied()
+        .unwrap_or(SsaVal { id: 0, ty: obj_ty });
+    let dy_v = margs
+        .get(1)
+        .copied()
+        .unwrap_or(SsaVal { id: 1, ty: val_ty });
+    let slot2 = mfb.hloml().const_int(2);
+    let x_v = mfb.hloml().project_field(self_v, slot2, int_ty);
+    let dy_i = mfb.hloml().coerce_to(dy_v, int_ty);
+    let sum = mfb
+        .hloml()
+        .int_binop(olang_mlir::builder::HlomlIntBinOp::Add, x_v, dy_i);
+    mfb.func_return(&[sum]);
+    mb.add_function(mfb.finish());
+
+    let mut efb = FunctionBuilder::new("VtUnit__entry", SymbolVisibility::Public, &[], &[int_ty]);
+    let x0 = efb.hloml().const_int(40);
+    let entries = vec![(String::from("VtUnit__cmeth_pt_add"), 12345_i64, 2_i64)];
+    let o1 = efb
+        .hloml()
+        .make_object_with_vtable("pt", "__olang_vtable_VtUnit_pt", &entries, &[x0]);
+    let o2 = efb
+        .hloml()
+        .make_object_with_vtable("pt", "__olang_vtable_VtUnit_pt", &entries, &[x0]);
+    let tag = efb.hloml().const_int(12345);
+    let bound_fn = efb.hloml().method_lookup(o1, tag);
+    let two = efb.hloml().const_int(2);
+    let r1 = efb.hloml().apply(bound_fn, &[two], int_ty);
+    let r2 = efb.hloml().send_method(o2, tag, &[r1], int_ty);
+    efb.func_return(&[r2]);
+    mb.add_function(efb.finish());
+
+    let mut be = MeliorBackend::new();
+    let oml_txt = lower_hloml_spec_to_oml("VtUnit", &mb.finish(), &mut be)?;
+    let oml_spec = parse_verified_mlir_to_spec("VtUnit.oml.mlir", &oml_txt)?;
+    let session = olang_mlir::PersistentMlirSession::new();
+    for mode in [
+        GcRootLoweringMode::StatepointStackmaps,
+        GcRootLoweringMode::WasmLinearShadowStack,
+    ] {
+        let (llvm_txt, _) = convert_oml_to_llvm_text_with_mode("VtUnit", &oml_spec, mode);
+        let parsed =
+            olang_lower_oml::oml_to_llvm::parse_in_memory_llvm_text("VtUnit", &llvm_txt, &session)?;
+        check(
+            parsed.as_operation().verify()
+                && llvm_txt
+                    .contains("llvm.mlir.global internal constant @__olang_vtable_VtUnit_pt"),
+            "shared @__olang_vtable_VtUnit_pt verifies under StatepointStackmaps and WasmLinearShadowStack",
+        )?;
+    }
+    Ok(())
+}
+
+/// Verifies zero-allocation inline CFG `try ... with` and `match ... with exception` (including
+/// nested `try`, `ref` mutation before `raise`, live GC root survival, and tail-call preservation
+/// in `match ... with exception` value arms) across `StatepointStackmaps`, `ShadowStackFallback`,
+/// and `WasmLinearShadowStack`.
+///
+/// # Errors
+/// Returns [`OlangError`] on semantic, lowering, or MLIR verification failure.
+#[test]
+fn inline_cfg_try_and_match_exception_zero_alloc_verified() -> OlangResult<()> {
+    let src = r"
+exception LocalBoom of int
+
+let rec tail_loop n acc =
+  match (if n < 0 then raise (LocalBoom acc) else n) with
+  | 0 -> acc
+  | k -> tail_loop (k - 1) (acc + k)
+  | exception LocalBoom fallback -> fallback + 100
+
+let nested_try_and_ref x =
+  let pair = (x, x + 1) in
+  let r = ref 10 in
+  let res =
+    try
+      r := 25;
+      let inner =
+        try
+          if x > 0 then raise (LocalBoom (fst pair)) else snd pair
+        with LocalBoom v ->
+          if v > 100 then raise (LocalBoom (v + 1)) else v + 5
+      in
+      inner + !r
+    with LocalBoom outer_v -> outer_v + !r
+  in
+  res + snd pair
+";
+    let typed = olang_sema::check_implementation(
+        std::path::Path::new("InlineTryUnit.ml"),
+        src,
+        &olang_sema::SemaConfig::default(),
+        None,
+    )?;
+    let hloml_spec = olang_lower_hloml::lower_typed_module_to_spec(&typed)?;
+    let has_lifted_try_fn = hloml_spec.functions.iter().any(|f| {
+        f.sym_name.contains("try_body")
+            || f.sym_name.contains("exn_h")
+            || f.sym_name.contains("match_exn")
+    });
+    let mut be = MeliorBackend::new();
+    let oml_txt = olang_lower_oml::lower_hloml_spec_to_oml("InlineTryUnit", &hloml_spec, &mut be)?;
+    let oml_spec = parse_verified_mlir_to_spec("InlineTryUnit.oml.mlir", &oml_txt)?;
+    let body_has_closure_alloc = oml_spec
+        .functions
+        .iter()
+        .filter(|f| f.sym_name.contains("nested_try_and_ref"))
+        .any(|f| {
+            f.blocks.iter().flat_map(|b| &b.ops).any(|op| {
+                matches!(
+                    op,
+                    OpKind::Generic { op_name, .. } if op_name == "oml.alloc_closure"
+                )
+            })
+        });
+    check(
+        !has_lifted_try_fn
+            && !oml_txt.as_str().contains("olang_rt_try_region")
+            && !body_has_closure_alloc,
+        "inline try...with and match...with exception emit zero lifted try closures and zero olang_rt_try_region calls",
+    )?;
+    let session = olang_mlir::PersistentMlirSession::new();
+    for mode in [
+        GcRootLoweringMode::StatepointStackmaps,
+        GcRootLoweringMode::ShadowStackFallback,
+        GcRootLoweringMode::WasmLinearShadowStack,
+    ] {
+        let (llvm_txt, _) = convert_oml_to_llvm_text_with_mode("InlineTryUnit", &oml_spec, mode);
+        let parsed = olang_lower_oml::oml_to_llvm::parse_in_memory_llvm_text(
+            "InlineTryUnit",
+            &llvm_txt,
+            &session,
+        )?;
+        check(
+            parsed.as_operation().verify(),
+            "inline CFG try/match-exception LLVM dialect module verifies",
+        )?;
+        if mode == GcRootLoweringMode::WasmLinearShadowStack {
+            check(
+                llvm_txt.contains("@olang_rt_wasm_try_inline")
+                    && llvm_txt.contains("@__olang_wtry_"),
+                "WasmLinearShadowStack outlines SESE try bodies onto stack %env via @olang_rt_wasm_try_inline",
+            )?;
+        } else {
+            check(
+                llvm_txt.contains("@olang_rt_push_inline_exn_trap")
+                    && llvm_txt.contains("@olang_rt_arch_setjmp")
+                    && llvm_txt.contains("\"returns_twice\"")
+                    && llvm_txt.contains("@olang_rt_release_inline_exn_trap")
+                    && llvm_txt.contains("@olang_rt_take_caught_exn"),
+                "Native mode lowers inline try via @olang_rt_push_inline_exn_trap + returns_twice @olang_rt_arch_setjmp",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies `emit_c_call_gc_llvm` emits direct `llvm.call @olang_global_*()` (0-arg) and
+/// `llvm.call @olang_prim_*(i64)` (1-arg) while routing non-matching arities and generic C FFI
+/// symbols through `@olang_rt_c_call_gc`.
+///
+/// # Errors
+/// Returns [`OlangError`] if OML parsing, LLVM lowering, or MLIR verification fails.
+#[test]
+fn c_call_gc_direct_olang_global_and_prim_fast_paths_and_fallthroughs() -> OlangResult<()> {
+    let oml_src = VerifiedMlirText::new(String::from(
+        r#"module {
+  func.func @SlotFast__test(%ds: !oml.domain_state, %arg: !oml.value, %dyn_ptr: !oml.c_ptr) -> !oml.value {
+    %c0 = arith.constant 0 : i64
+    %g_ptr = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "olang_global_Stdlib_exit"} : (i64) -> !oml.c_ptr
+    %g_val = "oml.c_call_gc"(%ds, %g_ptr) : (!oml.domain_state, !oml.c_ptr) -> !oml.value
+    %g_bad_ptr = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "olang_global_Stdlib_wrong_ar"} : (i64) -> !oml.c_ptr
+    %g_bad = "oml.c_call_gc"(%ds, %g_bad_ptr, %arg) : (!oml.domain_state, !oml.c_ptr, !oml.value) -> !oml.value
+    %p_ptr = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "olang_prim_Stdlib_abs"} : (i64) -> !oml.c_ptr
+    %p_val = "oml.c_call_gc"(%ds, %p_ptr, %g_val) : (!oml.domain_state, !oml.c_ptr, !oml.value) -> !oml.value
+    %p_bad0_ptr = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "olang_prim_Stdlib_ar0"} : (i64) -> !oml.c_ptr
+    %p_bad0 = "oml.c_call_gc"(%ds, %p_bad0_ptr) : (!oml.domain_state, !oml.c_ptr) -> !oml.value
+    %p_bad2_ptr = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "olang_prim_Stdlib_ar2"} : (i64) -> !oml.c_ptr
+    %p_bad2 = "oml.c_call_gc"(%ds, %p_bad2_ptr, %p_val, %g_bad) : (!oml.domain_state, !oml.c_ptr, !oml.value, !oml.value) -> !oml.value
+    %c_ptr = "builtin.unrealized_conversion_cast"(%c0) {sym_name = "caml_ext_custom_prim"} : (i64) -> !oml.c_ptr
+    %c_val = "oml.c_call_gc"(%ds, %c_ptr, %p_bad0) : (!oml.domain_state, !oml.c_ptr, !oml.value) -> !oml.value
+    %d_val = "oml.c_call_gc"(%ds, %dyn_ptr, %p_bad2) : (!oml.domain_state, !oml.c_ptr, !oml.value) -> !oml.value
+    return %d_val : !oml.value
+  }
+}"#,
+    ));
+    let oml_spec = parse_verified_mlir_to_spec("SlotFast.oml.mlir", &oml_src)?;
+    let session = olang_mlir::PersistentMlirSession::new();
+    let (llvm_txt, _) = convert_oml_to_llvm_text_with_mode(
+        "SlotFast",
+        &oml_spec,
+        GcRootLoweringMode::StatepointStackmaps,
+    );
+    let parsed =
+        olang_lower_oml::oml_to_llvm::parse_in_memory_llvm_text("SlotFast", &llvm_txt, &session)?;
+    check(
+        parsed.as_operation().verify()
+            && llvm_txt.contains("llvm.call @olang_global_Stdlib_exit() : () -> i64")
+            && llvm_txt.contains("llvm.call @olang_prim_Stdlib_abs(")
+            && llvm_txt.contains("@olang_rt_c_call_gc"),
+        "expected direct @olang_global_*() and @olang_prim_*(i64) calls plus @olang_rt_c_call_gc fallthroughs",
     )
 }

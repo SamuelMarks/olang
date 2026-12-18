@@ -144,6 +144,16 @@ pub(crate) fn remove_unreachable_blocks(fn_spec: &mut FunctionSpec) {
                                     stack.push((block_idx_usize(*d), RpoVisitPhase::Enter));
                                 }
                             }
+                            OpKind::CfSwitch {
+                                default_dest,
+                                cases,
+                                ..
+                            } => {
+                                stack.push((block_idx_usize(*default_dest), RpoVisitPhase::Enter));
+                                for (_, c_dest, _) in cases {
+                                    stack.push((block_idx_usize(*c_dest), RpoVisitPhase::Enter));
+                                }
+                            }
                             OpKind::Generic { .. }
                             | OpKind::FuncCall { .. }
                             | OpKind::FuncReturn { .. } => {}
@@ -191,6 +201,16 @@ pub(crate) fn remove_unreachable_blocks(fn_spec: &mut FunctionSpec) {
                 } => {
                     *true_dest = remap_block_id(*true_dest, &remap);
                     *false_dest = remap_block_id(*false_dest, &remap);
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    *default_dest = remap_block_id(*default_dest, &remap);
+                    for (_, c_dest, _) in cases {
+                        *c_dest = remap_block_id(*c_dest, &remap);
+                    }
                 }
                 OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
             }
@@ -243,6 +263,21 @@ pub(crate) fn fold_single_predecessor_block_args(fn_spec: &mut FunctionSpec) {
                             .get_mut(block_idx_usize(*false_dest))
                             .map(|slot| slot.push((p_idx, false_args.clone())));
                     }
+                    OpKind::CfSwitch {
+                        default_dest,
+                        default_args,
+                        cases,
+                        ..
+                    } => {
+                        let _ = incoming
+                            .get_mut(block_idx_usize(*default_dest))
+                            .map(|slot| slot.push((p_idx, default_args.clone())));
+                        for (_, c_dest, c_args) in cases {
+                            let _ = incoming
+                                .get_mut(block_idx_usize(*c_dest))
+                                .map(|slot| slot.push((p_idx, c_args.clone())));
+                        }
+                    }
                     OpKind::Generic { .. }
                     | OpKind::FuncCall { .. }
                     | OpKind::FuncReturn { .. } => {}
@@ -274,33 +309,55 @@ pub(crate) fn fold_single_predecessor_block_args(fn_spec: &mut FunctionSpec) {
         }
         for blk in &mut fn_spec.blocks {
             for op in &mut blk.ops {
-                match op {
-                    OpKind::CfBr { dest, args } => {
-                        if cleared_targets.contains(&block_idx_usize(*dest)) {
-                            args.clear();
-                        }
-                    }
-                    OpKind::CfCondBr {
-                        true_dest,
-                        true_args,
-                        false_dest,
-                        false_args,
-                        ..
-                    } => {
-                        if cleared_targets.contains(&block_idx_usize(*true_dest)) {
-                            true_args.clear();
-                        }
-                        if cleared_targets.contains(&block_idx_usize(*false_dest)) {
-                            false_args.clear();
-                        }
-                    }
-                    OpKind::Generic { .. }
-                    | OpKind::FuncCall { .. }
-                    | OpKind::FuncReturn { .. } => {}
-                }
+                clear_forwarded_terminator_args(op, &cleared_targets);
                 rewrite_op_operands(op, &subst);
             }
         }
+    }
+}
+
+/// Clears outgoing branch arguments on `op` targeting blocks whose parameters were folded into `cleared_targets`.
+///
+/// # Arguments
+/// * `op` - Mutable [`OpKind`] terminator.
+/// * `cleared_targets` - Set of destination block indices whose parameters were eliminated.
+fn clear_forwarded_terminator_args(op: &mut OpKind, cleared_targets: &BTreeSet<usize>) {
+    match op {
+        OpKind::CfBr { dest, args } => {
+            if cleared_targets.contains(&block_idx_usize(*dest)) {
+                args.clear();
+            }
+        }
+        OpKind::CfCondBr {
+            true_dest,
+            true_args,
+            false_dest,
+            false_args,
+            ..
+        } => {
+            if cleared_targets.contains(&block_idx_usize(*true_dest)) {
+                true_args.clear();
+            }
+            if cleared_targets.contains(&block_idx_usize(*false_dest)) {
+                false_args.clear();
+            }
+        }
+        OpKind::CfSwitch {
+            default_dest,
+            default_args,
+            cases,
+            ..
+        } => {
+            if cleared_targets.contains(&block_idx_usize(*default_dest)) {
+                default_args.clear();
+            }
+            for (_, c_dest, c_args) in cases {
+                if cleared_targets.contains(&block_idx_usize(*c_dest)) {
+                    c_args.clear();
+                }
+            }
+        }
+        OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
     }
 }
 
@@ -329,6 +386,20 @@ fn compute_dominators(fn_spec: &FunctionSpec) -> Vec<BTreeSet<usize>> {
                 } => {
                     for d in [true_dest, false_dest] {
                         let _ = preds.get_mut(block_idx_usize(*d)).map(|ps| ps.push(p_idx));
+                    }
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    let _ = preds
+                        .get_mut(block_idx_usize(*default_dest))
+                        .map(|ps| ps.push(p_idx));
+                    for (_, c_dest, _) in cases {
+                        let _ = preds
+                            .get_mut(block_idx_usize(*c_dest))
+                            .map(|ps| ps.push(p_idx));
                     }
                 }
                 OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
@@ -418,15 +489,28 @@ fn mark_slice_escaped(
     }
 }
 
-/// Identifies all non-escaping 1-field `hloml.construct_record` (`ref`) cells in `fn_spec`.
+/// Collects initial 1-field `hloml.construct_record` candidates if `fn_spec` contains no inline `try` traps.
 ///
 /// # Arguments
-/// * `fn_spec` - [`FunctionSpec`] to analyze.
+/// * `fn_spec` - [`FunctionSpec`] to scan.
 ///
 /// # Returns
-/// Ordered list of verified [`RefCandidate`]s.
-fn find_promotable_refs(fn_spec: &FunctionSpec) -> Vec<RefCandidate> {
-    let mut states: BTreeMap<RefCellId, (usize, SsaVal, RefEscapeState)> = BTreeMap::new();
+/// Initial candidate map (`RefCellId -> (def_block, init_val, RefEscapeState)`).
+fn collect_initial_ref_candidates(
+    fn_spec: &FunctionSpec,
+) -> BTreeMap<RefCellId, (usize, SsaVal, RefEscapeState)> {
+    let has_inline_try_trap = fn_spec.blocks.iter().any(|b| {
+        b.ops.iter().any(|op| {
+            matches!(
+                op,
+                OpKind::Generic { op_name, .. } if op_name == "hloml.push_try_trap"
+            )
+        })
+    });
+    let mut states = BTreeMap::new();
+    if has_inline_try_trap {
+        return states;
+    }
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
         for op in &blk.ops {
             if let OpKind::Generic {
@@ -447,6 +531,18 @@ fn find_promotable_refs(fn_spec: &FunctionSpec) -> Vec<RefCandidate> {
             }
         }
     }
+    states
+}
+
+/// Identifies all non-escaping 1-field `hloml.construct_record` (`ref`) cells in `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to analyze.
+///
+/// # Returns
+/// Ordered list of verified [`RefCandidate`]s.
+fn find_promotable_refs(fn_spec: &FunctionSpec) -> Vec<RefCandidate> {
+    let mut states = collect_initial_ref_candidates(fn_spec);
     if states.is_empty() {
         return Vec::new();
     }
@@ -500,6 +596,18 @@ fn find_promotable_refs(fn_spec: &FunctionSpec) -> Vec<RefCandidate> {
                     mark_slice_escaped(std::slice::from_ref(cond), &mut states);
                     mark_slice_escaped(true_args, &mut states);
                     mark_slice_escaped(false_args, &mut states);
+                }
+                OpKind::CfSwitch {
+                    flag,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    mark_slice_escaped(std::slice::from_ref(flag), &mut states);
+                    mark_slice_escaped(default_args, &mut states);
+                    for (_, _, c_args) in cases {
+                        mark_slice_escaped(c_args, &mut states);
+                    }
                 }
             }
         }
@@ -596,6 +704,21 @@ fn promote_single_ref(fn_spec: &mut FunctionSpec, cand: RefCandidate, dom: &[BTr
                     }
                     if phi_map.contains_key(&block_idx_usize(*false_dest)) {
                         false_args.push(cur_val);
+                    }
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    if phi_map.contains_key(&block_idx_usize(*default_dest)) {
+                        default_args.push(cur_val);
+                    }
+                    for (_, c_dest, c_args) in cases {
+                        if phi_map.contains_key(&block_idx_usize(*c_dest)) {
+                            c_args.push(cur_val);
+                        }
                     }
                 }
                 OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}

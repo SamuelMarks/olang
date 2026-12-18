@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Library archive manifests (`.cmxa`), `.ocmt` summaries, `-config` probes, and packaging MLIR stubs.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use olang_codegen::sha256_payload;
+use olang_codegen::{OcmxExportSymbol, OcmxSummary, sha256_payload};
 use olang_error::{OlangError, OlangResult};
+use olang_lower_hloml::sanitize_symbol;
+use olang_mlir::builder::{MlirAttr, MlirModuleSpec, OpKind};
 use olang_ports::fs::{FileStatMetadata, FsPort};
 use olang_sema::{
     TypedModule,
@@ -487,28 +490,207 @@ fn ocaml_config_system(triple: &TargetTriple) -> &'static str {
     }
 }
 
-/// Builds the ordered OCaml 5.5.2 `-config` `(key, value)` table for `(stdlib_dir, triple)`.
+/// Selects whether `-config` and `-config-var` report clean-room `OLANG*` magic identifiers
+/// or standard OCaml 5.5 `Caml1999*` magic identifiers (`--ocaml-bridge`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ConfigMagicStyle {
+    /// Clean-room `Olang552X002` / `OLANG*` artifact magic identifiers (default).
+    #[default]
+    CleanRoomOlang,
+    /// Standard OCaml 5.5 `Caml1999*035` bridge magic identifiers (`--ocaml-bridge`).
+    Ocaml55Bridge,
+}
+
+/// Appends C compiler, assembler, archiver, and linker `-config` entries required by `dune`.
+///
+/// # Arguments
+/// * `entries` - Destination `(key, value)` accumulator.
+/// * `obj_fmt` - Target [`ObjectContainerFormat`].
+fn push_toolchain_command_config_entries(
+    entries: &mut Vec<(&'static str, String)>,
+    obj_fmt: ObjectContainerFormat,
+) {
+    let (cflags, cppflags, c_comp, c_libs, pack_ld, ranlib, ar, asm, mkdll, mkexe) = match obj_fmt {
+        ObjectContainerFormat::CoffPe => (
+            "/nologo /O2 /MD",
+            "-DUNICODE -D_UNICODE",
+            "cl.exe /nologo /O2 /MD",
+            "",
+            "lib.exe /NOLOGO /OUT:",
+            "",
+            "lib.exe",
+            "ml64.exe /c",
+            "link.exe /NOLOGO /DLL",
+            "link.exe /NOLOGO",
+        ),
+        ObjectContainerFormat::MachO => (
+            "-O2 -fno-strict-aliasing -fwrapv -pthread",
+            "-D_FILE_OFFSET_BITS=64",
+            "cc -O2 -fno-strict-aliasing -fwrapv -pthread",
+            "-lm -lpthread",
+            "ld -r -o ",
+            "ranlib",
+            "ar",
+            "cc -c",
+            "cc -shared -flat_namespace -undefined suppress",
+            "cc -O2",
+        ),
+        ObjectContainerFormat::Elf | ObjectContainerFormat::Wasm => (
+            "-O2 -fno-strict-aliasing -fwrapv -pthread",
+            "-D_FILE_OFFSET_BITS=64",
+            "cc -O2 -fno-strict-aliasing -fwrapv -pthread",
+            "-lm -lpthread",
+            "ld -r -o ",
+            "ranlib",
+            "ar",
+            "cc -c",
+            "cc -shared",
+            "cc -O2",
+        ),
+    };
+    entries.extend([
+        ("ocamlc_cflags", String::from(cflags)),
+        ("ocamlc_cppflags", String::from(cppflags)),
+        ("ocamlopt_cflags", String::from(cflags)),
+        ("ocamlopt_cppflags", String::from(cppflags)),
+        ("bytecomp_c_compiler", String::from(c_comp)),
+        ("bytecomp_c_libraries", String::from(c_libs)),
+        ("native_c_compiler", String::from(c_comp)),
+        ("native_c_libraries", String::from(c_libs)),
+        ("native_pack_linker", String::from(pack_ld)),
+        ("ranlib", String::from(ranlib)),
+        ("ar", String::from(ar)),
+        ("asm", String::from(asm)),
+        ("mkdll", String::from(mkdll)),
+        ("mkexe", String::from(mkexe)),
+        ("mkmaindll", String::from(mkdll)),
+    ]);
+}
+
+/// Appends runtime feature flags and binary magic numbers onto `-config` `entries`.
+///
+/// # Arguments
+/// * `entries` - Destination `(key, value)` accumulator.
+/// * `obj_fmt` - Target [`ObjectContainerFormat`].
+/// * `magic_style` - [`ConfigMagicStyle`] (`CleanRoomOlang` vs `Ocaml55Bridge`).
+fn push_feature_and_magic_config_entries(
+    entries: &mut Vec<(&'static str, String)>,
+    obj_fmt: ObjectContainerFormat,
+    magic_style: ConfigMagicStyle,
+) {
+    let asm_cfi = if matches!(
+        obj_fmt,
+        ObjectContainerFormat::Elf | ObjectContainerFormat::MachO
+    ) {
+        "true"
+    } else {
+        "false"
+    };
+    let win_unicode = if obj_fmt == ObjectContainerFormat::CoffPe {
+        "true"
+    } else {
+        "false"
+    };
+    let shared_libs = if obj_fmt == ObjectContainerFormat::Wasm {
+        "false"
+    } else {
+        "true"
+    };
+    entries.extend([
+        ("asm_cfi_supported", String::from(asm_cfi)),
+        ("with_frame_pointers", String::from("false")),
+        ("profinfo", String::from("false")),
+        ("profinfo_width", String::from("0")),
+        ("tsan", String::from("false")),
+        ("flambda", String::from("false")),
+        ("safe_string", String::from("true")),
+        ("default_safe_string", String::from("true")),
+        ("windows_unicode", String::from(win_unicode)),
+        ("flat_float_array", String::from("true")),
+        ("function_sections", String::from("true")),
+        ("afl_instrument", String::from("false")),
+        ("naked_pointers", String::from("false")),
+        ("supports_shared_libraries", String::from(shared_libs)),
+        ("natdynlink", String::from(shared_libs)),
+        ("ocamldoc", String::from("olang-doc")),
+    ]);
+    let magics: [(&str, &str); 10] = match magic_style {
+        ConfigMagicStyle::CleanRoomOlang => [
+            ("exec_magic_number", "Olang552X002"),
+            ("cmi_magic_number", "OLANGCMI0002"),
+            ("cmo_magic_number", "OLANGBCO0002"),
+            ("cma_magic_number", "OLANGBCA0002"),
+            ("cmx_magic_number", "OLANGCMX0002"),
+            ("cmxa_magic_number", "OLANGCXA0002"),
+            ("ast_impl_magic_number", "Caml1999M035"),
+            ("ast_intf_magic_number", "Caml1999N035"),
+            ("cmxs_magic_number", "OLANGDYN0002"),
+            ("cmt_magic_number", "OLANGCMT0002"),
+        ],
+        ConfigMagicStyle::Ocaml55Bridge => [
+            ("exec_magic_number", "OlangBrgX552"),
+            ("cmi_magic_number", "OLANGBRI0552"),
+            ("cmo_magic_number", "OLANGBRO0552"),
+            ("cma_magic_number", "OLANGBRA0552"),
+            ("cmx_magic_number", "OLANGBRY0552"),
+            ("cmxa_magic_number", "OLANGBRZ0552"),
+            ("ast_impl_magic_number", "Caml1999M035"),
+            ("ast_intf_magic_number", "Caml1999N035"),
+            ("cmxs_magic_number", "OLANGBRD0552"),
+            ("cmt_magic_number", "OLANGBRT0552"),
+        ],
+    };
+    for (k, v) in magics {
+        entries.push((k, String::from(v)));
+    }
+}
+
+/// Builds the ordered OCaml 5.5.2 `-config` `(key, value)` table for `(stdlib_dir, triple)` using
+/// [`ConfigMagicStyle::CleanRoomOlang`].
 ///
 /// # Arguments
 /// * `stdlib_dir` - Resolved `stdlib` directory path.
 /// * `triple` - Effective [`TargetTriple`].
 ///
 /// # Returns
-/// Ordered vector of `(key, value)` pairs.
+/// Ordered vector of `(key, value)` pairs (58+ keys covering every `dune` toolchain query).
 #[must_use]
 pub fn build_ocaml_config_entries(
     stdlib_dir: &Path,
     triple: &TargetTriple,
 ) -> Vec<(&'static str, String)> {
+    build_ocaml_config_entries_with_style(stdlib_dir, triple, ConfigMagicStyle::CleanRoomOlang)
+}
+
+/// Builds the ordered 58+-key OCaml 5.5.2 `-config` `(key, value)` table under `magic_style`.
+///
+/// # Arguments
+/// * `stdlib_dir` - Resolved `stdlib` directory path.
+/// * `triple` - Effective [`TargetTriple`].
+/// * `magic_style` - [`ConfigMagicStyle`] (`CleanRoomOlang` vs `Ocaml55Bridge`).
+///
+/// # Returns
+/// Ordered vector of `(key, value)` pairs.
+#[must_use]
+pub fn build_ocaml_config_entries_with_style(
+    stdlib_dir: &Path,
+    triple: &TargetTriple,
+    magic_style: ConfigMagicStyle,
+) -> Vec<(&'static str, String)> {
     let stdlib_str = stdlib_dir.display().to_string();
     let obj_fmt = triple.object_format();
-    let (os_type, ext_exe, ext_obj, ext_lib, default_exe) = match obj_fmt {
-        ObjectContainerFormat::CoffPe => ("Win32", ".exe", ".obj", ".lib", "a.exe"),
-        ObjectContainerFormat::Wasm => ("Unix", ".wasm", ".o", ".a", "a.wasm"),
-        ObjectContainerFormat::MachO | ObjectContainerFormat::Elf => {
-            ("Unix", "", ".o", ".a", "a.out")
-        }
-    };
+    let (os_type, ext_exe, ext_obj, ext_asm, ext_lib, default_exe, ccomp_type, c_compiler) =
+        match obj_fmt {
+            ObjectContainerFormat::CoffPe => (
+                "Win32", ".exe", ".obj", ".asm", ".lib", "a.exe", "msvc", "cl.exe",
+            ),
+            ObjectContainerFormat::Wasm => {
+                ("Unix", ".wasm", ".o", ".s", ".a", "a.wasm", "cc", "cc")
+            }
+            ObjectContainerFormat::MachO | ObjectContainerFormat::Elf => {
+                ("Unix", "", ".o", ".s", ".a", "a.out", "cc", "cc")
+            }
+        };
     let ext_dll = match obj_fmt {
         ObjectContainerFormat::MachO => ".dylib",
         ObjectContainerFormat::CoffPe => ".dll",
@@ -520,12 +702,15 @@ pub fn build_ocaml_config_entries(
         ("64", "63")
     };
     let triple_str = triple.as_str().to_owned();
-    vec![
+    let mut entries = vec![
         ("version", String::from("5.5.2")),
         ("standard_library_default", stdlib_str.clone()),
         ("standard_library", stdlib_str),
-        ("ccomp_type", String::from("cc")),
-        ("c_compiler", String::from("cc")),
+        ("ccomp_type", String::from(ccomp_type)),
+        ("c_compiler", String::from(c_compiler)),
+    ];
+    push_toolchain_command_config_entries(&mut entries, obj_fmt);
+    entries.extend([
         (
             "architecture",
             String::from(ocaml_config_architecture(triple)),
@@ -537,31 +722,16 @@ pub fn build_ocaml_config_entries(
         ("os_type", String::from(os_type)),
         ("ext_exe", String::from(ext_exe)),
         ("ext_obj", String::from(ext_obj)),
-        ("ext_asm", String::from(".s")),
+        ("ext_asm", String::from(ext_asm)),
         ("ext_lib", String::from(ext_lib)),
         ("ext_dll", String::from(ext_dll)),
         ("default_executable_name", String::from(default_exe)),
         ("systhread_supported", String::from("true")),
         ("host", triple_str.clone()),
         ("target", triple_str),
-        ("flambda", String::from("false")),
-        ("safe_string", String::from("true")),
-        ("default_safe_string", String::from("true")),
-        ("flat_float_array", String::from("true")),
-        ("function_sections", String::from("true")),
-        ("supports_shared_libraries", String::from("true")),
-        ("natdynlink", String::from("true")),
-        ("exec_magic_number", String::from("Caml1999X035")),
-        ("cmi_magic_number", String::from("Caml1999I035")),
-        ("cmo_magic_number", String::from("Caml1999O035")),
-        ("cma_magic_number", String::from("Caml1999A035")),
-        ("cmx_magic_number", String::from("Caml1999Y035")),
-        ("cmxa_magic_number", String::from("Caml1999Z035")),
-        ("ast_impl_magic_number", String::from("Caml1999M035")),
-        ("ast_intf_magic_number", String::from("Caml1999N035")),
-        ("cmxs_magic_number", String::from("Caml1999D035")),
-        ("cmt_magic_number", String::from("Caml1999T035")),
-    ]
+    ]);
+    push_feature_and_magic_config_entries(&mut entries, obj_fmt, magic_style);
+    entries
 }
 
 /// Formats the complete `-config` key-value output table for `(stdlib_dir, triple)`.
@@ -574,8 +744,26 @@ pub fn build_ocaml_config_entries(
 /// Multi-line `key: value\n` string matching `ocamlopt -config`.
 #[must_use]
 pub fn format_ocaml_config_table(stdlib_dir: &Path, triple: &TargetTriple) -> String {
+    format_ocaml_config_table_with_style(stdlib_dir, triple, ConfigMagicStyle::CleanRoomOlang)
+}
+
+/// Formats the complete `-config` key-value output table under `magic_style`.
+///
+/// # Arguments
+/// * `stdlib_dir` - Resolved `stdlib` directory path.
+/// * `triple` - Effective [`TargetTriple`].
+/// * `magic_style` - [`ConfigMagicStyle`].
+///
+/// # Returns
+/// Multi-line `key: value\n` string.
+#[must_use]
+pub fn format_ocaml_config_table_with_style(
+    stdlib_dir: &Path,
+    triple: &TargetTriple,
+    magic_style: ConfigMagicStyle,
+) -> String {
     let mut out = String::new();
-    for (k, v) in build_ocaml_config_entries(stdlib_dir, triple) {
+    for (k, v) in build_ocaml_config_entries_with_style(stdlib_dir, triple, magic_style) {
         let _ = writeln!(out, "{k}: {v}");
     }
     out
@@ -598,7 +786,29 @@ pub fn lookup_ocaml_config_var(
     stdlib_dir: &Path,
     triple: &TargetTriple,
 ) -> OlangResult<String> {
-    for (k, v) in build_ocaml_config_entries(stdlib_dir, triple) {
+    lookup_ocaml_config_var_with_style(key, stdlib_dir, triple, ConfigMagicStyle::CleanRoomOlang)
+}
+
+/// Looks up a single `-config-var <key>` value (with trailing `\n`) under `magic_style`.
+///
+/// # Arguments
+/// * `key` - Configuration variable name.
+/// * `stdlib_dir` - Resolved `stdlib` directory path.
+/// * `triple` - Effective [`TargetTriple`].
+/// * `magic_style` - [`ConfigMagicStyle`].
+///
+/// # Returns
+/// Single-line `<value>\n` string.
+///
+/// # Errors
+/// Returns [`OlangError::CliUsage`] if `key` is not a known configuration variable.
+pub fn lookup_ocaml_config_var_with_style(
+    key: &str,
+    stdlib_dir: &Path,
+    triple: &TargetTriple,
+    magic_style: ConfigMagicStyle,
+) -> OlangResult<String> {
+    for (k, v) in build_ocaml_config_entries_with_style(stdlib_dir, triple, magic_style) {
         if k == key {
             return Ok(format!("{v}\n"));
         }
@@ -783,18 +993,18 @@ pub fn find_companion_ocaml_metadata(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(dot_dir);
-    for cand in [
-        obj_path.with_extension("ocmx"),
-        parent.join(format!("{lower}.ocmx")),
-        obj_path.with_extension("ocmi"),
-        parent.join(format!("{lower}.ocmi")),
-    ] {
-        if fs.exists(&cand) {
-            return Some(cand);
+    for ext in ["ocmx", "cmx", "ocmi", "cmi"] {
+        for cand in [
+            obj_path.with_extension(ext),
+            parent.join(format!("{lower}.{ext}")),
+        ] {
+            if fs.exists(&cand) {
+                return Some(cand);
+            }
         }
     }
     for dir in search_dirs {
-        for ext in ["ocmx", "ocmi"] {
+        for ext in ["ocmx", "cmx", "ocmi", "cmi"] {
             let cand = dir.join(format!("{lower}.{ext}"));
             if fs.exists(&cand) {
                 return Some(cand);
@@ -870,6 +1080,80 @@ pub fn resolve_user_cmxa_path(
     })
 }
 
+/// Emits platform `StackMap` globals and runtime registration declarations into `out`.
+///
+/// Supports both ELF `.llvm_stackmaps` (`__LLVM_StackMaps`) and Mach-O
+/// `__LLVM_STACKMAPS,__llvm_stackmaps` (`section$start$` / `section$end$`).
+///
+/// # Arguments
+/// * `out` - Destination MLIR `llvm`-dialect module header string.
+/// * `stackmap_sym` - Result of [`stackmap_symbol_for_triple`].
+/// * `sentinel_sym` - Unique sentinel global symbol name for this stub object.
+fn emit_stub_stackmap_decls(out: &mut String, stackmap_sym: &str, sentinel_sym: &str) {
+    if stackmap_sym == "__LLVM_StackMaps" {
+        let _ = writeln!(
+            out,
+            "  llvm.mlir.global external constant @{sentinel_sym}(dense<[3, 0]> : tensor<2xi64>) {{addr_space = 0 : i32, alignment = 8 : i64, section = \".llvm_stackmaps\"}} : !llvm.array<2 x i64>"
+        );
+        let _ = writeln!(
+            out,
+            "  llvm.mlir.global external constant @{stackmap_sym}() {{addr_space = 0 : i32}} : i8"
+        );
+        let _ = writeln!(
+            out,
+            "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)"
+        );
+    } else if stackmap_sym == "_LLVM_StackMaps" {
+        let _ = writeln!(
+            out,
+            "  llvm.mlir.global external constant @{sentinel_sym}(dense<[3, 0]> : tensor<2xi64>) {{addr_space = 0 : i32, alignment = 8 : i64, section = \"__LLVM_STACKMAPS,__llvm_stackmaps\"}} : !llvm.array<2 x i64>"
+        );
+        let _ = writeln!(
+            out,
+            "  llvm.mlir.global external constant @\"\\01section$start$__LLVM_STACKMAPS$__llvm_stackmaps\"() {{addr_space = 0 : i32}} : i8"
+        );
+        let _ = writeln!(
+            out,
+            "  llvm.mlir.global external constant @\"\\01section$end$__LLVM_STACKMAPS$__llvm_stackmaps\"() {{addr_space = 0 : i32}} : i8"
+        );
+        let _ = writeln!(
+            out,
+            "  llvm.func @olang_rt_register_llvm_stackmap_range(!llvm.ptr, !llvm.ptr)"
+        );
+    }
+}
+
+/// Emits platform `StackMap` registration call statements inside a synthetic startup/plugin function.
+///
+/// # Arguments
+/// * `out` - Destination MLIR `llvm`-dialect function body buffer.
+/// * `stackmap_sym` - Result of [`stackmap_symbol_for_triple`].
+fn emit_stub_stackmap_registration_call(out: &mut String, stackmap_sym: &str) {
+    if stackmap_sym == "__LLVM_StackMaps" {
+        let _ = writeln!(
+            out,
+            "    %sm = llvm.mlir.addressof @{stackmap_sym} : !llvm.ptr"
+        );
+        let _ = writeln!(
+            out,
+            "    llvm.call @olang_rt_register_llvm_stackmaps(%sm) : (!llvm.ptr) -> ()"
+        );
+    } else if stackmap_sym == "_LLVM_StackMaps" {
+        let _ = writeln!(
+            out,
+            "    %sm_s = llvm.mlir.addressof @\"\\01section$start$__LLVM_STACKMAPS$__llvm_stackmaps\" : !llvm.ptr"
+        );
+        let _ = writeln!(
+            out,
+            "    %sm_e = llvm.mlir.addressof @\"\\01section$end$__LLVM_STACKMAPS$__llvm_stackmaps\" : !llvm.ptr"
+        );
+        let _ = writeln!(
+            out,
+            "    llvm.call @olang_rt_register_llvm_stackmap_range(%sm_s, %sm_e) : (!llvm.ptr, !llvm.ptr) -> ()"
+        );
+    }
+}
+
 /// Synthesizes the MLIR `llvm`-dialect entrypoint (`@olang_plugin_init`) for a `-shared` `.cmxs` plugin.
 ///
 /// # Arguments
@@ -884,37 +1168,14 @@ pub fn synthesize_shared_plugin_entry_llvm_mlir(
     triple: &TargetTriple,
 ) -> String {
     let stackmap_sym = stackmap_symbol_for_triple(triple);
-    let register_elf_sm = stackmap_sym == "__LLVM_StackMaps";
     let mut out = String::from("module {\n");
-    if register_elf_sm {
-        let _ = writeln!(
-            out,
-            "  llvm.mlir.global external constant @__olang_stackmaps_start(dense<[3, 0]> : tensor<2xi64>) {{addr_space = 0 : i32, alignment = 8 : i64, section = \".llvm_stackmaps\"}} : !llvm.array<2 x i64>"
-        );
-        let _ = writeln!(
-            out,
-            "  llvm.mlir.global external constant @{stackmap_sym}() {{addr_space = 0 : i32}} : i8"
-        );
-        let _ = writeln!(
-            out,
-            "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)"
-        );
-    }
+    emit_stub_stackmap_decls(&mut out, stackmap_sym, "__olang_plugin_stackmaps_start");
     let _ = writeln!(out, "  llvm.func @caml_domain_state_ptr() -> !llvm.ptr");
     for u in linked_units {
         let _ = writeln!(out, "  llvm.func @{}__init(!llvm.ptr) -> i64", u.unit_sym);
     }
     let _ = writeln!(out, "  llvm.func @olang_plugin_init() -> i64 {{");
-    if register_elf_sm {
-        let _ = writeln!(
-            out,
-            "    %sm = llvm.mlir.addressof @{stackmap_sym} : !llvm.ptr"
-        );
-        let _ = writeln!(
-            out,
-            "    llvm.call @olang_rt_register_llvm_stackmaps(%sm) : (!llvm.ptr) -> ()"
-        );
-    }
+    emit_stub_stackmap_registration_call(&mut out, stackmap_sym);
     let _ = writeln!(
         out,
         "    %ds = llvm.call @caml_domain_state_ptr() : () -> !llvm.ptr"
@@ -952,24 +1213,10 @@ pub fn synthesize_embedded_obj_startup_llvm_mlir(
     triple: &TargetTriple,
 ) -> String {
     let stackmap_sym = stackmap_symbol_for_triple(triple);
-    let register_elf_sm = stackmap_sym == "__LLVM_StackMaps";
     let has_stdlib = stdlib_mode == StdlibLinkMode::LinkStdlib
         && linked_units.iter().any(|u| u.unit_name == "Stdlib");
     let mut out = String::from("module {\n");
-    if register_elf_sm {
-        let _ = writeln!(
-            out,
-            "  llvm.mlir.global external constant @__olang_stackmaps_start(dense<[3, 0]> : tensor<2xi64>) {{addr_space = 0 : i32, alignment = 8 : i64, section = \".llvm_stackmaps\"}} : !llvm.array<2 x i64>"
-        );
-        let _ = writeln!(
-            out,
-            "  llvm.mlir.global external constant @{stackmap_sym}() {{addr_space = 0 : i32}} : i8"
-        );
-        let _ = writeln!(
-            out,
-            "  llvm.func @olang_rt_register_llvm_stackmaps(!llvm.ptr)"
-        );
-    }
+    emit_stub_stackmap_decls(&mut out, stackmap_sym, "__olang_embed_stackmaps_start");
     let _ = writeln!(out, "  llvm.func @olang_rt_run_main(!llvm.ptr) -> i32");
     if has_stdlib {
         let _ = writeln!(out, "  llvm.func @olang_prim_Stdlib_do_at_exit(i64) -> i64");
@@ -981,16 +1228,7 @@ pub fn synthesize_embedded_obj_startup_llvm_mlir(
         out,
         "  llvm.func @olang_program_entry(%ds: !llvm.ptr) -> i64 {{"
     );
-    if register_elf_sm {
-        let _ = writeln!(
-            out,
-            "    %sm = llvm.mlir.addressof @{stackmap_sym} : !llvm.ptr"
-        );
-        let _ = writeln!(
-            out,
-            "    llvm.call @olang_rt_register_llvm_stackmaps(%sm) : (!llvm.ptr) -> ()"
-        );
-    }
+    emit_stub_stackmap_registration_call(&mut out, stackmap_sym);
     for (idx, u) in linked_units.iter().enumerate() {
         let _ = writeln!(
             out,
@@ -1049,8 +1287,9 @@ pub fn synthesize_packed_module_ml_source(child_units: &[LinkedUnitSpec]) -> Str
     src
 }
 
-/// Injects ordered `@<Child>__init(%ds)` calls into `@<pack_sym>__init` inside textual `llvm`-dialect MLIR
-/// so zero-slot side-effecting packed submodules initialize deterministically when `<Pack>` initializes.
+/// Injects ordered `@<Child>__init(%ds)` calls into `@<pack_sym>__init` inside textual `llvm`-dialect MLIR.
+///
+/// Ensures zero-slot side-effecting packed submodules initialize deterministically when `<Pack>` initializes.
 ///
 /// # Arguments
 /// * `wrapped_mlir` - Textual MLIR `llvm`-dialect module output from `append_unit_export_wrappers_with_mode`.
@@ -1085,4 +1324,189 @@ pub fn inject_packed_child_inits_into_mlir(
     let with_decls = wrapped_mlir.replacen("module {\n", &format!("module {{\n{decls}"), 1);
     let init_hdr = format!("  llvm.func @{pack_sym}__init(%ds: !llvm.ptr) -> i64 {{\n");
     with_decls.replacen(&init_hdr, &format!("{init_hdr}{calls}"), 1)
+}
+
+/// Computes the mangled `-for-pack <pack_prefix>` unit identifier (`<Pack>__<Unit>`).
+///
+/// Dotted nested `-for-pack` paths (`Outer.Inner`) map each segment separator `.` to `__`
+/// (`Outer__Inner__Utils`), matching OCaml native `-for-pack` symbol mangling.
+///
+/// # Arguments
+/// * `pack_prefix` - Validated `-for-pack` module path (e.g. `"Pack"` or `"Outer.Inner"`).
+/// * `unit_name` - Raw capitalized compilation unit name (e.g. `"Utils"`).
+///
+/// # Returns
+/// Mangled unit identifier (e.g. `"Pack__Utils"`).
+#[must_use]
+pub fn mangle_for_pack_unit_name(pack_prefix: &str, unit_name: &str) -> String {
+    let clean_prefix = pack_prefix.replace('.', "__");
+    format!("{clean_prefix}__{unit_name}")
+}
+
+/// Scans `candidate_units` across `include_dirs` to find sibling units compiled with `-for-pack <pack_prefix>`.
+///
+/// # Arguments
+/// * `pack_prefix` - Enclosing `-for-pack` prefix (e.g. `"PackA"`).
+/// * `candidate_units` - Referenced external capitalized unit names.
+/// * `include_dirs` - Active `-I` and `-H` directories.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Set of unmangled sibling unit names whose `.ocmx`/`.cmx` records `<PackPrefix>__<Sib>`.
+#[must_use]
+pub fn discover_packed_siblings_in_dirs(
+    pack_prefix: &str,
+    candidate_units: &BTreeSet<String>,
+    include_dirs: &[PathBuf],
+    fs: &dyn FsPort,
+) -> BTreeSet<String> {
+    let expected_prefix = format!("{}__", pack_prefix.replace('.', "__"));
+    let mut siblings = BTreeSet::new();
+    for cand in candidate_units {
+        let lower = cand.to_ascii_lowercase();
+        for dir in include_dirs {
+            for fname in [
+                format!("{lower}.ocmx"),
+                format!("{cand}.ocmx"),
+                format!("{lower}.cmx"),
+                format!("{cand}.cmx"),
+            ] {
+                let path = dir.join(fname);
+                if fs.exists(&path)
+                    && let Ok(sum) = OcmxSummary::read_from_fs(fs, &path)
+                    && sum.unit_name.as_str().starts_with(&expected_prefix)
+                {
+                    let _ = siblings.insert(cand.clone());
+                }
+            }
+        }
+    }
+    siblings
+}
+
+/// Rewrites a single symbol token for `-for-pack` unit mangling and packed sibling slot references.
+///
+/// # Arguments
+/// * `sym` - Candidate MLIR symbol or callee name.
+/// * `unit_pair` - `(raw_unit_sym, mangled_unit_sym)` sanitized symbol pair for the current unit.
+/// * `sibling_pairs` - `(raw_sib_sym, mangled_sib_sym)` pairs for siblings inside the same pack.
+///
+/// # Returns
+/// `Some(rewritten)` when `sym` matched a unit or sibling prefix, else `None`.
+fn try_rewrite_for_pack_symbol(
+    sym: &str,
+    unit_pair: (&str, &str),
+    sibling_pairs: &[(String, String)],
+) -> Option<String> {
+    let (raw_u, mangled_u) = unit_pair;
+    let raw_fn_pfx = format!("{raw_u}__");
+    if let Some(rest) = sym.strip_prefix(&raw_fn_pfx) {
+        return Some(format!("{mangled_u}__{rest}"));
+    }
+    let raw_vt_pfx = format!("__olang_vtable_{raw_u}_");
+    if let Some(rest) = sym.strip_prefix(&raw_vt_pfx) {
+        return Some(format!("__olang_vtable_{mangled_u}_{rest}"));
+    }
+    for (raw_sib, mangled_sib) in sibling_pairs {
+        for kind in ["olang_global_", "olang_prim_"] {
+            let pfx = format!("{kind}{raw_sib}_");
+            if let Some(rest) = sym.strip_prefix(&pfx) {
+                return Some(format!("{kind}{mangled_sib}_{rest}"));
+            }
+        }
+    }
+    None
+}
+
+/// Rewrites all unit-defined symbols and packed-sibling slot references inside `spec` to `@<Pack>__<Unit>__*`.
+///
+/// # Arguments
+/// * `spec` - Mutable `hloml` or `oml` [`MlirModuleSpec`] to mangle in place.
+/// * `raw_unit_name` - Unmangled compilation unit name (e.g. `"Utils"`).
+/// * `mangled_unit_name` - Mangled `-for-pack` unit name (e.g. `"Pack__Utils"`).
+/// * `sibling_rewrites` - Ordered `(raw_sibling_name, mangled_sibling_name)` pairs.
+pub fn rewrite_mlir_spec_for_pack(
+    spec: &mut MlirModuleSpec,
+    raw_unit_name: &str,
+    mangled_unit_name: &str,
+    sibling_rewrites: &[(String, String)],
+) {
+    let raw_u = sanitize_symbol(raw_unit_name);
+    let mangled_u = sanitize_symbol(mangled_unit_name);
+    let sib_pairs: Vec<(String, String)> = sibling_rewrites
+        .iter()
+        .map(|(r, m)| (sanitize_symbol(r), sanitize_symbol(m)))
+        .collect();
+    for func in &mut spec.functions {
+        if let Some(new_sym) =
+            try_rewrite_for_pack_symbol(&func.sym_name, (&raw_u, &mangled_u), &sib_pairs)
+        {
+            func.sym_name = new_sym;
+        }
+        for blk in &mut func.blocks {
+            for op in &mut blk.ops {
+                match op {
+                    OpKind::FuncCall { callee, .. } => {
+                        if let Some(nc) =
+                            try_rewrite_for_pack_symbol(callee, (&raw_u, &mangled_u), &sib_pairs)
+                        {
+                            *callee = nc;
+                        }
+                    }
+                    OpKind::Generic { attrs, .. } => {
+                        for (attr_name, attr_val) in attrs {
+                            if attr_name == "value" {
+                                continue;
+                            }
+                            match attr_val {
+                                MlirAttr::Str(s) | MlirAttr::SymRef(s) => {
+                                    if let Some(ns) = try_rewrite_for_pack_symbol(
+                                        s,
+                                        (&raw_u, &mangled_u),
+                                        &sib_pairs,
+                                    ) {
+                                        *s = ns;
+                                    }
+                                }
+                                MlirAttr::Flag(_)
+                                | MlirAttr::I8(_)
+                                | MlirAttr::I32(_)
+                                | MlirAttr::I64(_)
+                                | MlirAttr::F64Bits(_)
+                                | MlirAttr::DenseI64Array(_) => {}
+                            }
+                        }
+                    }
+                    OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. }
+                    | OpKind::FuncReturn { .. } => {}
+                }
+            }
+        }
+    }
+}
+
+/// Rewrites [`OcmxExportSymbol`] direct-call symbol names from `<Unit>__*` to `<Pack>__<Unit>__*`.
+///
+/// # Arguments
+/// * `exports` - Mutable [`OcmxExportSymbol`] slice.
+/// * `raw_unit_name` - Unmangled unit name (e.g. `"Utils"`).
+/// * `mangled_unit_name` - Mangled `-for-pack` unit name (e.g. `"Pack__Utils"`).
+pub fn rewrite_ocmx_exports_for_pack(
+    exports: &mut [OcmxExportSymbol],
+    raw_unit_name: &str,
+    mangled_unit_name: &str,
+) {
+    let raw_u = sanitize_symbol(raw_unit_name);
+    let mangled_u = sanitize_symbol(mangled_unit_name);
+    let raw_pfx = format!("{raw_u}__");
+    for exp in exports {
+        if let Some(rest) = exp.direct_entry_symbol.as_str().strip_prefix(&raw_pfx) {
+            let fallback = exp.direct_entry_symbol.clone();
+            exp.direct_entry_symbol =
+                olang_codegen::UncurriedSymbolName::new(format!("{mangled_u}__{rest}"))
+                    .unwrap_or(fallback);
+        }
+    }
 }

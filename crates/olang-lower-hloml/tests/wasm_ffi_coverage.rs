@@ -239,6 +239,7 @@ fn wasm_hidden_mli_fallbacks_and_edge_cases_covered() -> OlangResult<()> {
     let cmi_cfg = SemaConfig {
         include_dirs: vec![Path::new("/m").to_path_buf()],
         emit_ocmi_output: Some(Path::new("/m/hid.ocmi").to_path_buf()),
+        ..SemaConfig::default()
     };
     let _ = emit_verified_cmi(&typed_mli, Path::new("/m/hid.mli"), &cmi_cfg, Some(&fs))?;
     let mli_bindings = extract_wasm_module_bindings(&typed_mli)?;
@@ -288,6 +289,7 @@ external bad_imp10 : int -> int = "c10" [@@wasm_import "env."]
     let sema_cfg = SemaConfig {
         include_dirs: vec![Path::new("/m").to_path_buf()],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
     let typed_ml = check_implementation(Path::new("/m/hid.ml"), ml_src, &sema_cfg, Some(&fs))?;
     let spec = extract_wasm_module_bindings(&typed_ml)?;

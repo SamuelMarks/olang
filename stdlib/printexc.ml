@@ -18,7 +18,7 @@ type raw_backtrace_slot = {
 }
 
 (** Source span metadata associated with a symbolized [backtrace_slot]. *)
-type location = [ `Printexc_location of int ] = {
+type location = {
   filename : string;
   line_number : int;
   start_char : int;
@@ -28,7 +28,7 @@ type location = [ `Printexc_location of int ] = {
 }
 
 (** Resolved symbolic backtrace frame slot. *)
-type backtrace_slot = [ `Backtrace_slot of int ] = {
+type backtrace_slot = {
   slot_is_raise : bool;
   slot_is_inline : bool;
   slot_loc : location option;

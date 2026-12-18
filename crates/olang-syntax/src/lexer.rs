@@ -706,37 +706,11 @@ fn try_skip_comment_lexical(source: &str, open_idx: usize) -> Option<usize> {
     None
 }
 
-/// Fallback `(* ... *)` nesting scanner used when a prose comment contains an unpaired `"` or `{delim|`.
-///
-/// # Arguments
-/// * `bytes` - Preprocessed UTF-8 byte buffer.
-/// * `open_idx` - Byte index of the outermost `(`.
-///
-/// # Returns
-/// `Some(end_idx)` after the matching outermost `*)`, or `None` if the comment is unterminated.
-fn try_skip_comment_plain_nesting(bytes: &[u8], open_idx: usize) -> Option<usize> {
-    let mut cursor = open_idx.saturating_add(2);
-    let mut depth: usize = 1;
-    while cursor < bytes.len() {
-        if bytes.get(cursor..cursor.saturating_add(2)) == Some(b"(*") {
-            depth = depth.saturating_add(1);
-            cursor = cursor.saturating_add(2);
-        } else if bytes.get(cursor..cursor.saturating_add(2)) == Some(b"*)") {
-            depth = depth.saturating_sub(1);
-            cursor = cursor.saturating_add(2);
-            if depth == 0 {
-                return Some(cursor);
-            }
-        } else {
-            cursor = cursor.saturating_add(1);
-        }
-    }
-    None
-}
-
 /// Skips an arbitrarily nested `(* ... *)` OCaml block comment starting at `open_idx`.
 ///
-/// Respects nested `(* ... *)`, double-quoted strings `"..."`, character literals `'"'`, and raw strings `{id|...|id}`.
+/// Respects nested `(* ... *)`, double-quoted strings `"..."`, character literals `'"'`, and raw
+/// strings `{id|...|id}`, rejecting unterminated string or raw-string literals inside comments
+/// just as upstream OCaml `lexer.mll` does.
 ///
 /// # Arguments
 /// * `source` - Preprocessed UTF-8 source text.
@@ -747,15 +721,19 @@ fn try_skip_comment_plain_nesting(bytes: &[u8], open_idx: usize) -> Option<usize
 /// Byte index immediately after the matching outermost `*)`.
 ///
 /// # Errors
-/// Returns [`OlangError::Lexical`] if EOF is reached before the comment closes.
+/// Returns [`OlangError::Lexical`] if EOF is reached before the comment or an interior string literal closes.
 fn skip_nested_comment(
     source: &str,
     open_idx: usize,
     source_map: &SourceMap,
 ) -> OlangResult<usize> {
-    try_skip_comment_lexical(source, open_idx)
-        .or_else(|| try_skip_comment_plain_nesting(source.as_bytes(), open_idx))
-        .ok_or_else(|| lex_err(source_map, open_idx, "unterminated (* ... *) block comment"))
+    try_skip_comment_lexical(source, open_idx).ok_or_else(|| {
+        lex_err(
+            source_map,
+            open_idx,
+            "unterminated (* ... *) block comment or string literal inside comment",
+        )
+    })
 }
 
 /// Decodes a single-byte OCaml escape sequence (`\n`, `\xHH`, `\065`, `\o101`, etc.) starting after `\`.

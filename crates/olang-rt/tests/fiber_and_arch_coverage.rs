@@ -622,18 +622,19 @@ fn fiber_stack_pool_hit_miss_eviction_guard_and_growth_covered() -> OlangResult<
     use std::collections::HashSet;
 
     let mut sz_set = HashSet::new();
-    let _ = sz_set.insert(clone_item(&FiberSegmentSizing::Small16KiB));
+    let _ = sz_set.insert(clone_item(&FiberSegmentSizing::Dynamic2KiB));
+    let _ = sz_set.insert(FiberSegmentSizing::Small16KiB);
     let _ = sz_set.insert(FiberSegmentSizing::Medium64KiB);
-    let _ = sz_set.insert(FiberSegmentSizing::DemandPaged8MiB);
     let mut gm_set = HashSet::new();
     let _ = gm_set.insert(clone_item(&FiberGuardMode::HardwareProtNone));
     let _ = gm_set.insert(FiberGuardMode::Unprotected);
     let st_def = FiberStackPoolStats::default();
     ensure(
         DEFAULT_FIBER_POOL_CAPACITY == 8
+            && FiberSegmentSizing::platform_default() == FiberSegmentSizing::Dynamic2KiB
+            && FiberSegmentSizing::Dynamic2KiB.usable_bytes() == 2048
             && FiberSegmentSizing::Small16KiB.usable_bytes() == 16 * 1024
             && FiberSegmentSizing::Medium64KiB.usable_bytes() == 64 * 1024
-            && FiberSegmentSizing::DemandPaged8MiB.usable_bytes() == 8 * 1024 * 1024
             && sz_set.len() == 3
             && gm_set.len() == 2
             && st_def == clone_item(&st_def)
@@ -701,47 +702,80 @@ fn exercise_fiber_pool_growth_and_hardware_guard(
 ) -> OlangResult<()> {
     use olang_rt::ffi::fiber_engine::{FiberGuardMode, FiberSegmentSizing, FiberStackPool};
 
-    // SAFETY: Exercising `grow_segment` bounds error, 0-byte growth, active FP-chain relocation, and release rollback.
+    // SAFETY: Exercising `grow_segment` bounds error, 0-byte growth, exact FP-chain relocation (preserving colliding raw ints!), and release rollback.
     unsafe {
         ensure(
-            pool.grow_segment(seg, seg.usable_byte_len().saturating_add(8), 32 * 1024)
-                .is_err(),
+            pool.grow_segment(
+                seg,
+                seg.usable_byte_len().saturating_add(8),
+                None,
+                32 * 1024,
+            )
+            .is_err(),
             "grow_segment rejects active_bytes > usable_byte_len",
         )?;
 
-        // Write two words in the top 16 bytes: an interior frame link + an unrelated immediate constant!
+        // Write 3 words in the top 24 bytes:
+        // - `old_end - 24` (`top_fp_offset_from_top = Some(24)`): inner FP pointing to `old_end - 8`
+        // - `old_end - 16` (NON-FP raw integer local!): numeric value `old_end - 8` colliding with stack range!
+        // - `old_end - 8`: root FP `0`
         let old_end = seg.usable_base_addr().saturating_add(seg.usable_byte_len());
-        let slot_fp = ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(16));
-        let slot_imm = ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(8));
-        slot_fp.write(old_end.saturating_sub(8));
-        slot_imm.write(0x1234);
+        let colliding_raw_int = old_end.saturating_sub(8);
+        ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(24))
+            .write(colliding_raw_int);
+        ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(16))
+            .write(colliding_raw_int);
+        ptr::with_exposed_provenance_mut::<usize>(old_end.saturating_sub(8)).write(0);
 
-        let grown = pool.grow_segment(seg, 16, 64 * 1024)?;
+        let grown = pool.grow_segment(seg, 24, Some(24), 64 * 1024)?;
         let new_end = grown
             .usable_base_addr()
             .saturating_add(grown.usable_byte_len());
-        let new_fp = ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(16)).read();
-        let new_imm = ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(8)).read();
+        let new_fp = ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(24)).read();
+        let preserved_raw_int =
+            ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(16)).read();
+        let root_fp = ptr::with_exposed_provenance::<usize>(new_end.saturating_sub(8)).read();
         ensure(
             grown.usable_byte_len() == 64 * 1024
+                && grown.guard_base_addr() == grown.usable_base_addr()
                 && new_fp == new_end.saturating_sub(8)
-                && new_imm == 0x1234
+                && preserved_raw_int == colliding_raw_int
+                && root_fp == 0
                 && pool.stats().growth_events == 1,
-            "grow_segment relocated interior FP link and preserved non-pointer word",
+            "grow_segment relocated exact FP chain while preserving colliding raw integer word",
         )?;
 
+        // Exercise remaining `copy_and_relocate_fp_chain` guard arms (`None`, `Some(0)`, misaligned, out-of-range, cycle) + `map_sized_segment`:
+        let g_none = pool.grow_segment(grown, 16, None, 64 * 1024)?;
+        let g_zero = pool.grow_segment(g_none, 16, Some(0), 64 * 1024)?;
+        let g_mis = pool.grow_segment(g_zero, 16, Some(12), 64 * 1024)?;
+        let g_oob = pool.grow_segment(g_mis, 16, Some(32), 64 * 1024)?;
+        let cyc_end = g_oob
+            .usable_base_addr()
+            .saturating_add(g_oob.usable_byte_len());
+        ptr::with_exposed_provenance_mut::<usize>(cyc_end.saturating_sub(16))
+            .write(cyc_end.saturating_sub(16));
+        let grown2 = pool.grow_segment(g_oob, 16, Some(16), 128 * 1024)?;
+
         // Zero-active-bytes growth + release failure rollback:
-        let grown2 = pool.grow_segment(grown, 0, 128 * 1024)?;
+        let grown3 = pool.grow_segment(grown2, 0, None, 128 * 1024)?;
         pool.memory_port().inject_release_failure();
         ensure(
-            pool.grow_segment(grown2, 0, 256 * 1024).is_err(),
+            pool.grow_segment(grown3, 0, None, 256 * 1024).is_err(),
             "grow_segment propagates release failure cleanly",
         )?;
 
-        // Oversized grown segment evicts on recycle; also keep 1 idle segment for `Drop`:
+        // Oversized grown segment & `map_sized_segment` evict on recycle; keep 1 idle segment for `Drop`:
+        let s_sized = pool.map_sized_segment(32 * 1024)?;
+        pool.recycle(s_sized)?;
+        pool.memory_port().inject_fail_after(0);
+        ensure(
+            pool.map_sized_segment(32 * 1024).is_err(),
+            "map_sized_segment OOM",
+        )?;
         let s_keep = pool.acquire()?;
         let s_grow = pool.acquire()?;
-        let s_big = pool.grow_segment(s_grow, 0, 32 * 1024)?;
+        let s_big = pool.grow_segment(s_grow, 0, None, 32 * 1024)?;
         pool.recycle(s_big)?;
         pool.recycle(s_keep)?;
     }
@@ -833,7 +867,7 @@ extern "C" fn try_body_deep_stack_grow_and_unwind(ctx_addr: usize) -> u64 {
     grow_stack_then_unwind(jmp_ctx, 300)
 }
 
-/// Verifies `36`-word (`288`-byte) [`MachineContext`] `Win64` and Windows `ARM64` `NT_TIB` layouts,
+/// Verifies `44`-word (`352`-byte) [`MachineContext`] `Win64` and Windows `ARM64` `NT_TIB` layouts,
 /// guard-page bounds validation errors, `> 8 KiB` stack-frame execution, and post-unwind `__chkstk`
 /// stack-limit preservation after deep OS guard-page expansion.
 ///
@@ -842,8 +876,8 @@ extern "C" fn try_body_deep_stack_grow_and_unwind(ctx_addr: usize) -> u64 {
 #[test]
 fn win64_and_win_arm64_machine_context_layouts_and_large_frame_probe() -> OlangResult<()> {
     ensure(
-        size_of::<MachineContext>() == 288 && align_of::<MachineContext>() == 16,
-        "MachineContext must be 288 bytes (36 u64 words) and 16-byte aligned",
+        size_of::<MachineContext>() == 352 && align_of::<MachineContext>() == 16,
+        "MachineContext must be 352 bytes (44 u64 words) and 16-byte aligned",
     )?;
 
     let win64 = MachineContext::init_x86_64_win64_layout(
@@ -890,11 +924,11 @@ fn win64_and_win_arm64_machine_context_layouts_and_large_frame_probe() -> OlangR
         MachineContext::init_x86_64_win64_layout(0, 0, 8192, 0, 0, 0).is_err()
             && MachineContext::init_x86_64_win64_layout(0x10000, 7, 8192, 0, 0, 0).is_err()
             && MachineContext::init_x86_64_win64_layout(0x10000, 16_384, 8192, 0, 0, 0).is_err()
-            && MachineContext::init_x86_64_win64_layout(0x10000, 6144, 8192, 0, 0, 0).is_err()
+            && MachineContext::init_x86_64_win64_layout(0x10000, 6160, 8192, 0, 0, 0).is_err()
             && MachineContext::init_aarch64_win_layout(0, 0, 8192, 0, 0, 0).is_err()
             && MachineContext::init_aarch64_win_layout(0x10000, 3, 8192, 0, 0, 0).is_err()
             && MachineContext::init_aarch64_win_layout(0x10000, 12_288, 8192, 0, 0, 0).is_err()
-            && MachineContext::init_aarch64_win_layout(0x10000, 4112, 8192, 0, 0, 0).is_err(),
+            && MachineContext::init_aarch64_win_layout(0x10000, 6160, 8192, 0, 0, 0).is_err(),
         "Win64 & Win-ARM64 guard-page bounds error matrix",
     )?;
 

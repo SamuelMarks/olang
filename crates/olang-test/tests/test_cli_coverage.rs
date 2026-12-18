@@ -23,7 +23,7 @@ use olang_test::{
         wasm_benchmark_triple_for_stem,
     },
     build_discovery_search_dirs, candidate_binary_names,
-    cli::{CorpusSubcommand, OlangTestCommand},
+    cli::{CorpusSubcommand, FuzzEngineScope, OlangTestCommand},
     execute_olang_test,
     matrix::{
         MatrixOutputFormat, ReadinessMatrixReport, SuiteReadinessRow, compute_readiness_matrix,
@@ -882,6 +882,7 @@ fn exercise_oracle_and_fuzz(
         count: 1,
         out_dir: SandboxDirPath::new("/f")?,
         mode: OracleRunMode::CalibrateBytecodeVsNative,
+        scope: FuzzEngineScope::TwoWay,
         olang_bin: None,
         target_triple: None,
         wasmtime_bin: None,
@@ -900,6 +901,7 @@ fn exercise_oracle_and_fuzz(
         count: 0,
         out_dir: SandboxDirPath::new("/f")?,
         mode: OracleRunMode::CalibrateBytecodeVsNative,
+        scope: FuzzEngineScope::TwoWay,
         olang_bin: None,
         target_triple: None,
         wasmtime_bin: None,
@@ -2317,6 +2319,7 @@ fn exercise_wasm_oracle_and_fuzz_commands(
         count: 1,
         out_dir: SandboxDirPath::new("/wfuzz")?,
         mode: OracleRunMode::CompareOlangVsNative,
+        scope: FuzzEngineScope::TwoWay,
         olang_bin: None,
         target_triple: Some(wasip1.clone()),
         wasmtime_bin: None,
@@ -2508,5 +2511,143 @@ fn exercise_wasm_benchmark_subprocess_faults_and_green(
             && updated.contains("`01_int63`")
             && updated.contains("`08_multicore`"),
         "full 2-workload wasm benchmark suite succeeds",
+    )
+}
+
+/// Exercises `FuzzEngineScope::FourWay` (`--four-way`) CLI parsing and derived traits.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected CLI parse outcomes.
+#[test]
+fn four_way_fuzz_gen_cli_parsing_and_traits_cover_all_branches() -> OlangResult<()> {
+    let root = Path::new("/repo");
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let s2 = FuzzEngineScope::TwoWay;
+    let s4 = FuzzEngineScope::FourWay {
+        wasm_triple: wasip1,
+    };
+    check(
+        s2 == clone_val(&s2) && s4 == clone_val(&s4) && s2 != s4 && !format!("{s4:?}").is_empty(),
+        "FuzzEngineScope derived traits",
+    )?;
+
+    for bad_cli in [
+        &[
+            "fuzz-gen",
+            "--four-way",
+            "--seed",
+            "1",
+            "--count",
+            "1",
+            "--out-dir",
+            "/o",
+        ][..],
+        &[
+            "fuzz-gen",
+            "--four-way",
+            "--target",
+            "x86_64-unknown-linux-gnu",
+            "--seed",
+            "1",
+            "--count",
+            "1",
+            "--out-dir",
+            "/o",
+        ],
+    ] {
+        check(
+            OlangTestCommand::parse(&args(bad_cli), root).is_err(),
+            "--four-way rejects missing or non-wasm --target",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises `FuzzEngineScope::FourWay` toolchain resolution errors, zero-count rejection, and green 4-way execution.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected 4-way `fuzz-gen` outcomes.
+#[test]
+fn four_way_fuzz_gen_execution_covers_all_branches() -> OlangResult<()> {
+    let root = Path::new("/repo");
+    let wasip1 = TargetTriple::new("wasm32-wasip1")?;
+    let s4 = FuzzEngineScope::FourWay {
+        wasm_triple: wasip1.clone(),
+    };
+    let parsed = OlangTestCommand::parse(
+        &args(&[
+            "fuzz-gen",
+            "--four-way",
+            "--target",
+            "wasm32-wasip1",
+            "--seed",
+            "1",
+            "--count",
+            "1",
+            "--out-dir",
+            "/fuzz4",
+            "--wasi-sysroot",
+            "/sr",
+        ]),
+        root,
+    )?;
+
+    let vfs = InMemoryFs::new();
+    let runner = RecordedProcessRunner::new();
+    let http = StubArchiveFetcher::new();
+    let env = ToolDiscoveryEnv {
+        scratch_root: SandboxDirPath::new("/tmp")?,
+        current_exe: PathBuf::from("/bin/olang-test"),
+        search_dirs: vec![PathBuf::from("/bin")],
+    };
+
+    check(
+        execute_olang_test(&parsed, &env, &vfs, &runner, &http).is_err(),
+        "4-way missing ocaml toolchain fails",
+    )?;
+    vfs.write_bytes(Path::new("/bin/ocamlc.opt"), b"OC")?;
+    vfs.write_bytes(Path::new("/bin/ocamlopt.opt"), b"OO")?;
+
+    for (bin_to_add, msg) in [
+        ("/bin/olang", "4-way missing olang fails"),
+        ("/bin/wasmtime", "4-way missing wasmtime fails"),
+        ("/bin/olang-bc", "4-way missing olang-bc fails"),
+    ] {
+        push_ok(&runner, b"5.5.2\n");
+        push_ok(&runner, b"5.5.2\n");
+        check(
+            execute_olang_test(&parsed, &env, &vfs, &runner, &http).is_err(),
+            msg,
+        )?;
+        vfs.write_bytes(Path::new(bin_to_add), b"BIN")?;
+    }
+
+    let zero_cmd = OlangTestCommand::FuzzGen {
+        seed: DeterministicSeed::new(1),
+        count: 0,
+        out_dir: SandboxDirPath::new("/fuzz4")?,
+        mode: OracleRunMode::CompareOlangVsNative,
+        scope: s4,
+        olang_bin: None,
+        target_triple: Some(wasip1),
+        wasmtime_bin: None,
+        wasi_sysroot: None,
+    };
+    push_ok(&runner, b"5.5.2\n");
+    push_ok(&runner, b"5.5.2\n");
+    check(
+        execute_olang_test(&zero_cmd, &env, &vfs, &runner, &http).is_err(),
+        "4-way count == 0 fails",
+    )?;
+
+    push_ok(&runner, b"5.5.2\n");
+    push_ok(&runner, b"5.5.2\n");
+    for _ in 0..11 {
+        push_ok(&runner, b"12\n");
+    }
+    let out = execute_olang_test(&parsed, &env, &vfs, &runner, &http)?;
+    check(
+        out.contains("fuzz-gen: 1/1 synthesized OCaml 5 programs verified"),
+        "4-way fuzz-gen succeeds",
     )
 }

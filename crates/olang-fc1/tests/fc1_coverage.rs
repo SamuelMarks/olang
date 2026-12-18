@@ -639,14 +639,15 @@ fn fc1_shell_splitting_and_ppx_payload_decoding_covered() -> OlangResult<()> {
             && decode_ppx_output_payload(fp, "  { field = 1 }\n")? == "  { field = 1 }\n"
             && decode_ppx_output_payload(
                 fp,
-                " { \"source\" : \"let s = \\\"hi\\\"\\n\\r\\t\\\\\\z\" } \n",
-            )? == "let s = \"hi\"\n\r\t\\z",
-        "decode_ppx_output_payload raw, OCaml record, and JSON escapes",
+                " { \"source\" : \"let \\u03bb = \\\"hi\\\"\\n\\r\\t\\\\\\/\\b\\f\\u0034\\u0032\" } \n",
+            )? == "let \u{03bb} = \"hi\"\n\r\t\\/\u{0008}\u{000c}42",
+        "decode_ppx_output_payload raw, OCaml record, and RFC 8259 JSON escapes",
     )?;
     for bad_json in [
         "{\"other\": \"x\"}",
         "{\"source\" \"x\"}",
         "{\"source\": 42}",
+        "{\"source\": \"\\z\"}",
         "{\"source\": \"unterminated",
         "{\"source\": \"trailing\\",
         "{\"source\": \"ok\" trailing",

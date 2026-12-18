@@ -31,3 +31,11 @@
 ## Generalized Local Definitions
 
 1. Local type, module-type, class, and class-type bindings (`let type t = ... in body`) introduce fresh local constructors scoped strictly to `body`; static escape checking rejects `body` if its inferred result type references any locally bound generative type constructor (OCaml 5.5+).
+
+
+## Alpha-Equivalent Dependent Modular Explicits and Two-Pass Recursive Signatures
+
+1. Two dependent modular-explicit function types `(module M : S1) -> T1(M)` and `(module N : S2) -> T2(N)` unify by checking contravariant/mutual signature equivalence between `S1` and `S2` and alpha-substituting `M`'s bound module parameter stamp with `N`'s stamp across `T1` before unifying codomains.
+2. Unannotated first-class module packing `(module M)` checked against expected `(module S)` skolemizes universally quantified value schemes in `S` and verifies nested submodules, module types, exceptions, classes, and type variances/manifests.
+3. Functor applications inside type and module paths (`F(A).t`) check `A` against `F`'s formal parameter signature, and functor result substitution / generative stamp freshening recurses through arbitrarily nested submodules (`X.Sub.t`).
+4. Mutually recursive module signatures (`module rec A : SA and B : SB`) pre-register peer type skeletons in a first pass before elaborating full member signatures in a second pass, enforcing static initialization-degree checks that reject eager top-level dereferences or function calls across recursive peers; `with module type S = MT`, `with module type S := MT`, and variant/record-re-exporting `with type` constraints are supported.

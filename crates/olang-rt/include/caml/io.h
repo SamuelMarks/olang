@@ -30,7 +30,7 @@ struct channel {
     int is_buffered;
 };
 
-/** Extracts the integer channel handle from an OCaml `in_channel` / `out_channel` `value`. */
+/** Extracts the integer channel handle from OCaml `in_channel` / `out_channel` `value` `v`. */
 #define Channel_fd_val(v) ((int)Long_val(v))
 
 #ifdef __cplusplus

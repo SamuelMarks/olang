@@ -386,10 +386,10 @@ fn build_all_opcodes_fde_insns(target_pc: u64) -> Vec<u8> {
     ops.extend_from_slice(&[0x07, 24]); // DW_CFA_undefined x24
     ops.extend_from_slice(&[0x08, 25]); // DW_CFA_same_value x25
     ops.extend_from_slice(&[0x09, 21, 22]); // DW_CFA_register x21 <- x22
-    ops.extend_from_slice(&[0x09, 26, 40]); // DW_CFA_register x26 <- reg 40 (>= 32 -> 0)
+    ops.extend_from_slice(&[0x09, 26, 80]); // DW_CFA_register x26 <- reg 80 (>= 72 -> 0)
     ops.extend_from_slice(&[0x05, 19, 2]); // DW_CFA_offset_extended x19 at CFA + 2 * (-8) = CFA - 16
-    ops.extend_from_slice(&[0x05, 40, 1]); // DW_CFA_offset_extended reg 40 (>= 32 ignored)
-    ops.extend_from_slice(&[0x06, 40]); // DW_CFA_restore_extended reg 40 (>= 32 ignored)
+    ops.extend_from_slice(&[0x05, 80, 1]); // DW_CFA_offset_extended reg 80 (>= 72 ignored)
+    ops.extend_from_slice(&[0x06, 80]); // DW_CFA_restore_extended reg 80 (>= 72 ignored)
     ops.extend_from_slice(&[0x06, 25]); // DW_CFA_restore_extended x25 (< 32)
     ops.extend_from_slice(&[0x80 | 0x23, 1]); // primary DW_CFA_offset reg 35 (>= 32)
     ops.push(0xc0 | 0x23); // primary DW_CFA_restore reg 35 (>= 32)

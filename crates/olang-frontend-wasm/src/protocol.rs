@@ -2,8 +2,9 @@
 //! Strongly typed JSON request/response protocol for `olang-frontend-wasm` and `olang-check`.
 //!
 //! Defines [`FrontendWasmRequest`], [`FrontendWasmResponse`], [`WasmFrontendPhase`],
-//! [`WasmDiagnostic`], and [`CompiledCmiArtifact`] shared across the linear-memory WebAssembly
-//! JSON ABI, the ES Module / TypeScript SDK, and `--json-diagnostics` CLI output.
+//! [`WasmDiagnostic`], [`WasmCompletionItem`], [`WasmHoverInfo`], and [`CompiledCmiArtifact`]
+//! shared across the linear-memory WebAssembly JSON ABI, the ES Module / TypeScript SDK, and
+//! `--json-diagnostics` CLI output.
 
 use std::collections::BTreeMap;
 
@@ -36,6 +37,8 @@ pub enum WasmFrontendPhase {
     DumpTokens,
     /// Canonical OCaml 5.5.2 AST formatter / unparser (`-fdebug-unparse`).
     FormatUnparse,
+    /// Comment-preserving Wadler-Lindig OCaml 5.5.2 source formatter (`-format`).
+    FormatSource,
     /// Full Hindley-Milner, GADT, row/object, functor, and algebraic effect typechecker (`-fsyntax-only`).
     #[default]
     TypeAndEffectCheck,
@@ -43,27 +46,34 @@ pub enum WasmFrontendPhase {
     DumpSymbols,
     /// Verified `OLANGCMI\x01` compiled module interface emission (`-emit-cmi`).
     EmitCmi,
+    /// Error-recovering UTF-16 cursor completion across local scope, records, objects, and the 80-unit `stdlib` (`-complete-at`).
+    CompleteAt,
+    /// Error-recovering UTF-16 cursor hover type + signature query (`-hover-at`).
+    HoverAt,
 }
 
 impl WasmFrontendPhase {
     /// Parses an `olang-fc1` / `olang-check`-compatible CLI flag into a [`WasmFrontendPhase`].
     ///
     /// # Arguments
-    /// * `flag` - CLI flag string (`"-E"`, `"-dump-tokens"`, `"-fdebug-unparse"`, `"-fsyntax-only"`, `"-fdebug-dump-symbols"`, or `"-emit-cmi"`).
+    /// * `flag` - CLI flag string (`"-E"`, `"-dump-tokens"`, `"-fdebug-unparse"`, `"-format"`, `"-fsyntax-only"`, `"-fdebug-dump-symbols"`, `"-emit-cmi"`, `"-complete-at"`, or `"-hover-at"`).
     ///
     /// # Returns
     /// Matching [`WasmFrontendPhase`].
     ///
     /// # Errors
-    /// Returns [`OlangError::CliUsage`] if `flag` is not one of the 6 pure-frontend flags.
+    /// Returns [`OlangError::CliUsage`] if `flag` is not one of the 9 pure-frontend flags.
     pub fn from_cli_flag(flag: &str) -> OlangResult<Self> {
         match flag {
             "-E" => Ok(Self::Preprocess),
             "-dump-tokens" => Ok(Self::DumpTokens),
             "-fdebug-unparse" => Ok(Self::FormatUnparse),
+            "-format" => Ok(Self::FormatSource),
             "-fsyntax-only" => Ok(Self::TypeAndEffectCheck),
             "-fdebug-dump-symbols" => Ok(Self::DumpSymbols),
             "-emit-cmi" => Ok(Self::EmitCmi),
+            "-complete-at" => Ok(Self::CompleteAt),
+            "-hover-at" => Ok(Self::HoverAt),
             unknown => Err(OlangError::CliUsage {
                 tool: "olang-check",
                 message: format!("unrecognized frontend phase flag '{unknown}'"),
@@ -81,18 +91,21 @@ impl WasmFrontendPhase {
             Self::Preprocess => "-E",
             Self::DumpTokens => "-dump-tokens",
             Self::FormatUnparse => "-fdebug-unparse",
+            Self::FormatSource => "-format",
             Self::TypeAndEffectCheck => "-fsyntax-only",
             Self::DumpSymbols => "-fdebug-dump-symbols",
             Self::EmitCmi => "-emit-cmi",
+            Self::CompleteAt => "-complete-at",
+            Self::HoverAt => "-hover-at",
         }
     }
 }
 
-/// Controls whether the embedded 71-unit OCaml 5.5.2 standard library is exposed during checking.
+/// Controls whether the embedded 80-unit OCaml 5.5.2 standard library is exposed during checking.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StdlibMode {
-    /// Stage transitively referenced units from the embedded 71-unit `stdlib/*.mli` library.
+    /// Stage transitively referenced units from the embedded 80-unit `stdlib/*.mli` library.
     #[default]
     EmbeddedStdlib,
     /// Restrict resolution to the built-in core prelude and explicit workspace/`-I` `.ocmi` units (`--no-stdlib`).
@@ -321,6 +334,34 @@ impl CompiledCmiArtifact {
     }
 }
 
+/// Structured IDE completion candidate returned by [`WasmFrontendPhase::CompleteAt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmCompletionItem {
+    /// Identifier label matched or inserted at the cursor (`"map"`, `"fold_left"`, `"List"`).
+    pub label: String,
+    /// LSP 3.17 `CompletionItemKind` code (`2` = Method, `3` = Function, `5` = Field, `6` = Variable, `9` = Module, `20` = `EnumMember`, `22` = Struct/Type).
+    pub kind: u8,
+    /// Inferred OCaml 5.5.2 type scheme or declaration summary.
+    pub detail: String,
+}
+
+/// Structured IDE hover card returned by [`WasmFrontendPhase::HoverAt`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WasmHoverInfo {
+    /// Rendered Markdown hover card (` ```ocaml\n...\n``` `).
+    pub markdown: String,
+    /// Canonical OCaml 5.5.2 inferred type or declaration header.
+    pub inferred_type: String,
+    /// 0-based inclusive start line of the hovered span.
+    pub start_line: usize,
+    /// 0-based inclusive UTF-16 start character offset of the hovered span.
+    pub start_character: usize,
+    /// 0-based exclusive end line of the hovered span.
+    pub end_line: usize,
+    /// 0-based exclusive UTF-16 end character offset of the hovered span.
+    pub end_character: usize,
+}
+
 /// Overall execution outcome of a [`FrontendWasmResponse`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -348,9 +389,15 @@ pub struct FrontendWasmRequest {
     /// Optional precompiled `.ocmi` binary payloads (`"math.ocmi" -> [..]`) staged before checking.
     #[serde(default)]
     pub precompiled_cmis: BTreeMap<String, Vec<u8>>,
-    /// Embedded 71-unit OCaml 5.5.2 virtual stdlib policy.
+    /// Embedded 80-unit OCaml 5.5.2 virtual stdlib policy.
     #[serde(default)]
     pub stdlib_mode: StdlibMode,
+    /// Optional 0-based cursor line index for [`WasmFrontendPhase::CompleteAt`] and [`WasmFrontendPhase::HoverAt`].
+    #[serde(default)]
+    pub cursor_line: Option<usize>,
+    /// Optional 0-based UTF-16 code-unit cursor column for [`WasmFrontendPhase::CompleteAt`] and [`WasmFrontendPhase::HoverAt`].
+    #[serde(default)]
+    pub cursor_character: Option<usize>,
 }
 
 /// JSON response payload produced by `olang-frontend-wasm`.
@@ -372,6 +419,12 @@ pub struct FrontendWasmResponse {
     pub workspace_cmis: BTreeMap<String, CompiledCmiArtifact>,
     /// Ordered warning and error diagnostics.
     pub diagnostics: Vec<WasmDiagnostic>,
+    /// Ordered completion candidates populated when `phase == WasmFrontendPhase::CompleteAt`.
+    #[serde(default)]
+    pub completions: Vec<WasmCompletionItem>,
+    /// Structured hover card populated when `phase == WasmFrontendPhase::HoverAt` resolved a target.
+    #[serde(default)]
+    pub hover: Option<WasmHoverInfo>,
 }
 
 impl FrontendWasmResponse {
@@ -394,6 +447,8 @@ impl FrontendWasmResponse {
             cmi_artifact: None,
             workspace_cmis: BTreeMap::new(),
             diagnostics: vec![diagnostic],
+            completions: Vec::new(),
+            hover: None,
         }
     }
 }

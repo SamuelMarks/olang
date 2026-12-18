@@ -6,8 +6,8 @@ use olang_types::compiler::{LabelIdent, LowerIdent, PatId};
 
 use crate::{
     ast::{
-        ArrayKind, ClosedFlag, Constant, ConstructorHead, FuncParam, LetTypeConstraint, ParamLabel,
-        Pattern, RecordPatField, ValueName,
+        ArrayKind, AttrPayload, ClosedFlag, Constant, ConstructorHead, FuncParam,
+        LetTypeConstraint, ParamLabel, Pattern, RecordPatField, ValueName,
     },
     lexer::{Keyword, TokenKind},
     parser::Parser,
@@ -141,7 +141,14 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on malformed cons operands.
     pub(crate) fn parse_pat_cons(&mut self) -> OlangResult<PatId> {
         let start = self.span();
-        let head = self.parse_pat_app()?;
+        let mut head = self.parse_pat_app()?;
+        if matches!(self.peek(), TokenKind::LBracketAt) {
+            let attrs = self.parse_item_at_attrs()?;
+            let span = self.join_span(start);
+            head = self
+                .arena
+                .alloc(Pattern::Attributed { pat: head, attrs }, span);
+        }
         if self.eat_if(|k| matches!(k, TokenKind::ColonColon)) {
             let tail = self.parse_pat_cons()?;
             let span = self.join_span(start);
@@ -158,7 +165,7 @@ impl Parser {
         }
     }
 
-    /// Parses constructor application (`Some p`, `Pack (type a) (t, v)`), `` `Tag p ``, and `lazy p` patterns.
+    /// Parses constructor application (`Some p`, `Pack (type a) (t, v)`), `` `Tag p ``, and `lazy [%ext] p` patterns.
     ///
     /// # Returns
     /// Arena-allocated [`PatId`].
@@ -168,9 +175,23 @@ impl Parser {
     fn parse_pat_app(&mut self) -> OlangResult<PatId> {
         let start = self.span();
         if self.eat_kw(Keyword::Lazy) {
+            let ext = self.try_parse_percent_ext()?;
             let sub = self.parse_simple_pattern()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(Pattern::Lazy(sub), span));
+            let lazy_pat = self.arena.alloc(Pattern::Lazy(sub), span);
+            if let Some(name) = ext {
+                return Ok(self.arena.alloc(
+                    Pattern::Extension {
+                        name,
+                        payload: AttrPayload::Pattern {
+                            pat: lazy_pat,
+                            guard: None,
+                        },
+                    },
+                    span,
+                ));
+            }
+            return Ok(lazy_pat);
         }
 
         if let TokenKind::BacktickTag(tag) = self.peek().clone() {
@@ -251,6 +272,7 @@ impl Parser {
             | TokenKind::LBracket
             | TokenKind::LArray
             | TokenKind::LBrace
+            | TokenKind::LBracketPercent
             | TokenKind::Hash
             | TokenKind::Keyword(Keyword::True | Keyword::False) => true,
             TokenKind::InfixOp(op) if op.as_str() == "-" || op.as_str() == "+" => matches!(
@@ -277,7 +299,6 @@ impl Parser {
             | TokenKind::LBracketAt
             | TokenKind::LBracketAtAt
             | TokenKind::LBracketAtAtAt
-            | TokenKind::LBracketPercent
             | TokenKind::LBracketPercentPercent
             | TokenKind::Comma
             | TokenKind::Semi
@@ -309,8 +330,38 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on invalid atomic patterns.
     pub(crate) fn parse_simple_pattern(&mut self) -> OlangResult<PatId> {
         let start = self.span();
+        let mut pat = self.parse_simple_pattern_base(start)?;
+        if matches!(self.peek(), TokenKind::LBracketAt) {
+            let attrs = self.parse_item_at_attrs()?;
+            let span = self.join_span(start);
+            pat = self.arena.alloc(Pattern::Attributed { pat, attrs }, span);
+        }
+        Ok(pat)
+    }
+
+    /// Parses an unattributed atomic `simple_pattern` (`_`, `x`, literals, `'a'..'z'`, `(p [: ty])`, `[...]`, `[|...|]`, `{...}`, `#t`, `[%ext ...]`).
+    ///
+    /// # Arguments
+    /// * `start` - Opening token [`olang_types::span::SourceSpan`].
+    ///
+    /// # Returns
+    /// Arena-allocated [`PatId`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::Syntax`] on invalid atomic patterns.
+    fn parse_simple_pattern_base(
+        &mut self,
+        start: olang_types::span::SourceSpan,
+    ) -> OlangResult<PatId> {
         if self.eat_if(|k| matches!(k, TokenKind::Underscore)) {
             return Ok(self.arena.alloc(Pattern::Any, start));
+        }
+        if matches!(self.peek(), TokenKind::LBracketPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            let span = self.join_span(start);
+            return Ok(self.arena.alloc(Pattern::Extension { name, payload }, span));
         }
         if let Some(op_val) = self.try_eat_paren_operator() {
             let span = self.join_span(start);

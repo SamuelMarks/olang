@@ -64,8 +64,8 @@ module {
     %cl = "oml.alloc_closure"(%ds, %hdr, %code, %c2) : (!oml.domain_state, !oml.header, !oml.c_ptr, i64) -> !oml.value
     return %cl : !oml.value
   }
-  // SP: llvm.func internal @__olang_cshim_ping_2(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>, %arg2: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}
-  // SP: llvm.call tailcc tail @ping_2(%arg0, %arg1, %arg2)
-  // SH: llvm.func internal @__olang_cshim_ping_2(%arg0: !llvm.ptr, %arg1: i64, %arg2: i64) -> i64 attributes {uwtable_kind = #llvm.uwtableKind<sync>}
-  // SH: llvm.call tailcc tail @ping_2(%arg0, %arg1, %arg2)
+  // SP: llvm.func internal @__olang_cshim_ping_2(%arg0: !llvm.ptr, %arg1: !llvm.ptr<1>, %arg2: !llvm.ptr<1>, %arg3: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}
+  // SP: llvm.call tailcc tail @ping_2(%arg0, %arg2, %arg3)
+  // SH: llvm.func internal @__olang_cshim_ping_2(%arg0: !llvm.ptr, %arg1: i64, %arg2: i64, %arg3: i64) -> i64 attributes {uwtable_kind = #llvm.uwtableKind<sync>}
+  // SH: llvm.call tailcc tail @ping_2(%arg0, %arg2, %arg3)
 }

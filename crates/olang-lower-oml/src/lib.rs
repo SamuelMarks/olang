@@ -13,6 +13,8 @@
 pub mod hloml_passes;
 /// `hloml -> oml` uniform value, GC barrier, safepoint, atomic, fiber, and FFI lowering.
 pub mod hloml_to_oml;
+/// Zero-allocation inline CFG `try ... with` analysis and `WebAssembly` SESE region outlining.
+pub mod inline_try;
 /// Canonical verified MLIR text lifter producing [`olang_mlir::builder::MlirModuleSpec`].
 pub mod mlir_parser;
 /// Low-level `oml` write-barrier, young-allocation, and leaf-safepoint passes.

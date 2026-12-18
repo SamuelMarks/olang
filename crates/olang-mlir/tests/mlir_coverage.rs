@@ -442,6 +442,7 @@ fn populate_hloml_core_ops(
     let tup_hetero = hb.construct_tuple(&[b32, b64, bnat, u]);
     let adt = hb.construct_adt(i0, &[tup_homo, tup_hetero]);
     let _ = hb.read_tag(adt);
+    let _ = hb.read_exn_tag(adt);
     let rec_init = hb.construct_record(&[i1, fneg]);
     let rec_upd = hb.record_with_update(rec_init, &[0], &[i0]);
     let f_proj = hb.project_field(rec_upd, i0, MlirType::Hloml(HlomlType::Int));
@@ -529,6 +530,10 @@ fn populate_hloml_concurrency_ops(
     let _ = hb.atomic_loc_faa(loc, i0);
     let _ = hb.dls_get(poly_in, MlirType::Hloml(HlomlType::Int));
     let _ = hb.dls_set(poly_in, i0);
+    let tok_try = hb.push_try_trap();
+    let _ = hb.try_trap_caught(tok_try);
+    hb.pop_try_trap(tok_try);
+    let _ = hb.caught_exn();
     let tried = hb.try_region(cl, cl, MlirType::Hloml(HlomlType::Int));
     hb.external_call(
         "caml_stub",
@@ -669,6 +674,9 @@ fn oml_and_llvm_builders_verify_cleanly() -> OlangResult<()> {
         let trap = ob.push_exn_trap(ds);
         ob.frametable_anchor(&[dir]);
         ob.pop_exn_trap(ds, trap);
+        let itrap = ob.push_inline_exn_trap(ds);
+        ob.pop_inline_exn_trap(ds, itrap);
+        let _ = ob.caught_exn(ds);
         let _ = ob.raise_value(ds, dir);
         dir
     };
@@ -764,6 +772,7 @@ fn builder_fault_injection_and_malformed_specs_cover_all_error_paths() -> OlangR
 
     let mut empty_rehydrated = FunctionBuilder::from_spec(
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("empty"),
             visibility: SymbolVisibility::Public,
             arg_types: Vec::new(),
@@ -796,6 +805,7 @@ fn builder_fault_injection_and_malformed_specs_cover_all_error_paths() -> OlangR
     ] {
         let bad_mod = MlirModuleSpec {
             functions: vec![FunctionSpec {
+                debug: olang_mlir::builder::FunctionDebugInfo::empty(),
                 sym_name: String::from("bad"),
                 visibility: SymbolVisibility::Public,
                 arg_types: Vec::new(),
@@ -1766,6 +1776,24 @@ fn extend_existing_llvm_module<'c>(
         LlvmGlobalMutability::Mutable,
     )?;
     b.remove_external_global_stub("olang_prim_Demo_f");
+    b.declare_external_func(
+        "olang_global_Demo_g",
+        &[],
+        Some(b.i64_type()),
+        olang_types::GcLeafStatus::MayTriggerGc,
+    )?;
+    b.declare_external_func(
+        "olang_global_Keep_ext",
+        &[],
+        Some(b.i64_type()),
+        olang_types::GcLeafStatus::MayTriggerGc,
+    )?;
+    b.remove_external_global_stub("olang_global_Demo_g");
+    check(
+        !b.top_level_symbol_names().contains("olang_global_Demo_g")
+            && b.top_level_symbol_names().contains("olang_global_Keep_ext"),
+        "remove_external_global_stub strips matching declaration-only llvm.func while preserving others",
+    )?;
 
     let wr = Region::new();
     let we = wr.append_block(Block::new(&[]));
@@ -1914,5 +1942,312 @@ fn exercise_wasm_passthrough_on_builder(b: &olang_mlir::LlvmDialectBuilder<'_>) 
         LlvmFuncConfig::default(),
         &[("wasm-export-name", "exported_ping")],
         wasm_exp_reg,
+    )
+}
+
+/// Verifies `FunctionBuilder::cf_switch` (`cf.switch`) and `LlvmDialectBuilder::switch` (`llvm.switch`)
+/// across multi-arm jump tables, forwarded block arguments, and zero-case fallbacks.
+///
+/// # Errors
+/// Returns [`OlangError`] if MLIR dialect construction, verification, or roundtrip parsing fails.
+#[test]
+fn phase_3b2_cf_switch_and_llvm_switch_verified() -> OlangResult<()> {
+    use melior::ir::{Block, Location, Region, RegionLike as _};
+    use olang_mlir::llvm_builder::LlvmFuncConfig;
+
+    let mut mb = MlirModuleBuilder::new();
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let mut fb = FunctionBuilder::new("sw_demo", SymbolVisibility::Public, &[i64_ty], &[i64_ty]);
+    let arg0 = fb
+        .entry_args()
+        .first()
+        .copied()
+        .ok_or_else(|| OlangError::LlvmDialectBuild {
+            operation: String::from("entry_args"),
+            reason: String::from("missing entry arg0 in sw_demo"),
+        })?;
+    let c10 = fb.arith_const_i64(10);
+    let c20 = fb.arith_const_i64(20);
+    let (def_b, def_args) = fb.create_block(&[i64_ty]);
+    let (case0_b, _) = fb.create_block(&[]);
+    let (case1_b, c1_args) = fb.create_block(&[i64_ty]);
+    let (empty_sw_b, _) = fb.create_block(&[]);
+    fb.cf_switch(
+        arg0,
+        def_b,
+        &[arg0],
+        &[(0, case0_b, Vec::new()), (7, case1_b, vec![c20])],
+    );
+    fb.switch_to_block(case0_b)?;
+    fb.cf_switch(arg0, empty_sw_b, &[], &[]);
+    fb.switch_to_block(empty_sw_b)?;
+    fb.push_raw_op(OpKind::CfSwitch {
+        flag: arg0,
+        default_dest: def_b,
+        default_args: vec![c10],
+        cases: Vec::new(),
+    });
+    fb.switch_to_block(case1_b)?;
+    fb.func_return(&c1_args);
+    fb.switch_to_block(def_b)?;
+    fb.func_return(&def_args);
+    mb.add_function(fb.finish());
+
+    let mut backend = MeliorBackend::new();
+    backend.register_irdl_dialect("hloml", HLOML_IRDL_SPEC)?;
+    backend.register_irdl_dialect("oml", olang_mlir::OML_IRDL_SPEC)?;
+    let verified_cf = backend.build_and_verify_module("cf_switch.mlir", &mb.finish())?;
+    check(
+        verified_cf.as_str().contains("cf.switch"),
+        "cf.switch materialized and verified",
+    )?;
+
+    let mut session = olang_mlir::PersistentMlirSession::new();
+    let lb = session.new_llvm_builder()?;
+    let loc = Location::unknown(lb.context());
+    let reg = Region::new();
+    let entry = reg.append_block(Block::new(&[(lb.i64_type(), loc)]));
+    let b_def = reg.append_block(Block::new(&[(lb.i64_type(), loc)]));
+    let b_c0 = reg.append_block(Block::new(&[]));
+    let b_c1 = reg.append_block(Block::new(&[(lb.i64_type(), loc)]));
+    let v_in = block_arg(&entry, 0)?;
+    let k100 = lb.const_i64(&entry, 100)?;
+    let k200 = lb.const_i64(&entry, 200)?;
+    lb.switch(
+        &entry,
+        v_in,
+        (&b_def, &[v_in]),
+        &[(0, &b_c0, &[]), (42, &b_c1, &[k200])],
+    )?;
+    lb.switch(&b_c0, v_in, (&b_def, &[k100]), &[])?;
+    let c1_v = block_arg(&b_c1, 0)?;
+    lb.return_val(&b_c1, c1_v)?;
+    let def_v = block_arg(&b_def, 0)?;
+    lb.return_val(&b_def, def_v)?;
+    lb.define_func(
+        "llvm_sw_demo",
+        &[lb.i64_type()],
+        Some(lb.i64_type()),
+        LlvmFuncConfig::default(),
+        reg,
+    )?;
+    let llvm_mod = lb.finish_verified_module()?;
+    let printed = llvm_mod.as_operation().to_string();
+    drop(llvm_mod);
+    check(
+        printed.contains("llvm.switch"),
+        "llvm.switch materialized and verified",
+    )?;
+    let reparsed = session.parse_and_verify_with_irdl("llvm_sw.mlir", &printed)?;
+    check(
+        reparsed.as_str().contains("llvm.switch"),
+        "printed llvm.switch roundtrips through MLIR parser",
+    )
+}
+
+/// Covers nested [`olang_mlir::builder::MlirOpLocation::with_outer_inlined_at`],
+/// [`FunctionBuilder::current_loc`], [`FunctionBuilder::set_fn_loc`] when `current_loc` is preset,
+/// 0-arg result extraction faults, and `cf.switch` / `llvm.switch` build-fault branches.
+///
+/// # Errors
+/// Returns [`OlangError`] if location chaining, verification, or fault injection fails.
+#[test]
+fn builder_locations_and_switch_fault_branches_covered() -> OlangResult<()> {
+    use olang_mlir::builder::{MlirDebugVar, MlirDebugVarKind, MlirOpLocation};
+
+    let loc_inner = MlirOpLocation::new("inner.ml", 12, 3);
+    let loc_mid = MlirOpLocation::new("mid.ml", 24, 5);
+    let loc_outer = MlirOpLocation::new("outer.ml", 36, 7);
+    let chained_once = loc_inner.with_outer_inlined_at(&loc_mid);
+    let chained_twice = chained_once.with_outer_inlined_at(&loc_outer);
+    check(
+        chained_twice != chained_once && !format!("{chained_twice:?}").is_empty(),
+        "2-level MlirOpLocation::with_outer_inlined_at recursive chaining",
+    )?;
+
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let mut fb_unset = FunctionBuilder::new("loc_default", SymbolVisibility::Private, &[], &[]);
+    fb_unset.set_fn_loc(loc_inner.clone());
+    check(
+        fb_unset.current_loc() == Some(&loc_inner),
+        "set_fn_loc initializes current_loc when None",
+    )?;
+
+    let mut fb = FunctionBuilder::new("loc_zero_arg", SymbolVisibility::Public, &[], &[i64_ty]);
+    check(fb.current_loc().is_none(), "initial current_loc is None")?;
+    let prev = fb.set_current_loc(Some(chained_twice.clone()));
+    check(
+        prev.is_none() && fb.current_loc() == Some(&chained_twice),
+        "set_current_loc and current_loc",
+    )?;
+    fb.set_fn_loc(loc_outer);
+    check(
+        fb.current_loc() == Some(&chained_twice),
+        "set_fn_loc preserves preset current_loc",
+    )?;
+    let c7 = fb.arith_const_i64(7);
+    let dbg_var = MlirDebugVar {
+        name: String::from("v"),
+        ssa_id: c7.id,
+        kind: MlirDebugVarKind::Local,
+        line: 12,
+        col: 3,
+    };
+    let param_kind = MlirDebugVarKind::Parameter { arg_no: 1 };
+    check(
+        dbg_var == clone_val(&dbg_var)
+            && param_kind == clone_val(&param_kind)
+            && param_kind != MlirDebugVarKind::Local
+            && !format!("{dbg_var:?}{param_kind:?}").is_empty(),
+        "MlirDebugVar and MlirDebugVarKind traits",
+    )?;
+    fb.record_debug_var(dbg_var);
+    fb.func_return(&[c7]);
+    let mut mb_zero = MlirModuleBuilder::new();
+    mb_zero.add_function(fb.finish());
+    let zero_arg_spec = mb_zero.finish();
+
+    let mut backend = MeliorBackend::new();
+    let verified_loc = backend.build_and_verify_module("loc_zero_arg.mlir", &zero_arg_spec)?;
+    check(
+        verified_loc.as_str().contains("@loc_zero_arg"),
+        "nested callsite MlirOpLocation materializes cleanly",
+    )?;
+    backend.set_builder_fault(BuilderFault::FailValExtract);
+    check(
+        backend
+            .build_and_verify_module("res_fault", &zero_arg_spec)
+            .is_err(),
+        "FailValExtract on 0-arg 1-result function fails on op_ref.result",
+    )?;
+
+    verify_cf_and_llvm_switch_faults(&mut backend)
+}
+
+/// Exercises `BuilderFault::FailOpBuild` on `cf.switch` (with and without case arms) and
+/// `LlvmBuilderFault::FailOpBuild` on `llvm.switch` with case arms.
+///
+/// # Arguments
+/// * `backend` - Mutable [`MeliorBackend`] used to run faulted `cf.switch` specs.
+///
+/// # Errors
+/// Returns [`OlangError`] if any expected switch build error fails to trigger.
+fn verify_cf_and_llvm_switch_faults(backend: &mut MeliorBackend) -> OlangResult<()> {
+    use melior::ir::{Block, Location, Region, RegionLike as _};
+    use olang_mlir::llvm_builder::LlvmBuilderFault;
+
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    for with_cases in [true, false] {
+        let mut fb_sw = FunctionBuilder::new("sw_fault", SymbolVisibility::Public, &[i64_ty], &[]);
+        let flag = fb_sw
+            .entry_args()
+            .first()
+            .copied()
+            .unwrap_or(SsaVal { id: 0, ty: i64_ty });
+        let (exit_b, _) = fb_sw.create_block(&[]);
+        if with_cases {
+            fb_sw.cf_switch(flag, exit_b, &[], &[(0, exit_b, Vec::new())]);
+        } else {
+            fb_sw.push_raw_op(OpKind::CfSwitch {
+                flag,
+                default_dest: exit_b,
+                default_args: Vec::new(),
+                cases: Vec::new(),
+            });
+        }
+        fb_sw.switch_to_block(exit_b)?;
+        fb_sw.func_return(&[]);
+        let mut mb_sw = MlirModuleBuilder::new();
+        mb_sw.add_function(fb_sw.finish());
+        backend.set_builder_fault(BuilderFault::FailOpBuild);
+        check(
+            backend
+                .build_and_verify_module("cf_sw_fault", &mb_sw.finish())
+                .is_err(),
+            "FailOpBuild triggers cf.switch dense-attr and op-build errors",
+        )?;
+    }
+    backend.set_builder_fault(BuilderFault::None);
+
+    let session = olang_mlir::PersistentMlirSession::new();
+    let mut lb = session.new_llvm_builder()?;
+    let loc = Location::unknown(lb.context());
+    let reg = Region::new();
+    let entry = reg.append_block(Block::new(&[(lb.i64_type(), loc)]));
+    let dest = reg.append_block(Block::new(&[]));
+    let sel = block_arg(&entry, 0)?;
+    lb.set_fault(LlvmBuilderFault::FailOpBuild);
+    check(
+        lb.switch(&entry, sel, (&dest, &[]), &[(1, &dest, &[])])
+            .is_err(),
+        "LlvmBuilderFault::FailOpBuild triggers llvm.switch dense-attr error closure",
+    )
+}
+
+/// Exercises [`MlirModuleBuilder::set_inline_policy_from`] and [`olang_mlir::builder::HlomlBuilder::direct_call_with_unboxed_abi`].
+///
+/// # Errors
+/// Returns [`OlangError`] on MLIR verification or policy assertion failure.
+#[test]
+fn inline_policy_stamping_and_direct_call_unboxed_abi_are_covered() -> OlangResult<()> {
+    use olang_mlir::builder::FunctionInlinePolicy;
+
+    let f64_ty = MlirType::Builtin(BuiltinScalarType::F64);
+    let mut mb = MlirModuleBuilder::new();
+
+    let mut fb_keep = FunctionBuilder::new(
+        "Keep__default",
+        SymbolVisibility::Public,
+        &[f64_ty],
+        &[f64_ty],
+    );
+    let arg0 = fb_keep
+        .entry_args()
+        .first()
+        .copied()
+        .unwrap_or(SsaVal { id: 0, ty: f64_ty });
+    fb_keep.func_return(&[arg0]);
+    mb.add_function(fb_keep.finish());
+
+    let start_idx = mb.function_count();
+    let mut fb_noinline = FunctionBuilder::new(
+        "Caller__unboxed",
+        SymbolVisibility::Public,
+        &[f64_ty],
+        &[f64_ty],
+    );
+    let x = fb_noinline
+        .entry_args()
+        .first()
+        .copied()
+        .unwrap_or(SsaVal { id: 0, ty: f64_ty });
+    let called = fb_noinline.hloml().direct_call_with_unboxed_abi(
+        "Callee__go$unboxed",
+        &[x],
+        f64_ty,
+        "f64->f64",
+    );
+    fb_noinline.func_return(&[called]);
+    mb.add_function(fb_noinline.finish());
+    mb.set_inline_policy_from(start_idx, FunctionInlinePolicy::Never);
+
+    let spec = mb.finish();
+    let mut backend = MeliorBackend::new();
+    let engine = MlirEngine::<Unregistered>::new(&mut backend).register_olang_dialects()?;
+    let verified = engine.build_and_verify_module("inline_policy_mod", &spec)?;
+    let first_default = spec
+        .functions
+        .first()
+        .is_some_and(|f| f.debug.inline_policy == FunctionInlinePolicy::Default);
+    let second_never = spec
+        .functions
+        .get(1)
+        .is_some_and(|f| f.debug.inline_policy == FunctionInlinePolicy::Never);
+    check(
+        first_default
+            && second_never
+            && verified.as_str().contains("Callee__go$unboxed")
+            && verified.as_str().contains("f64->f64"),
+        "set_inline_policy_from and direct_call_with_unboxed_abi verified",
     )
 }

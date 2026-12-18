@@ -15,7 +15,7 @@ type 'a cell =
     } (** Single-block queue cell with immutable payload and mutable tail pointer. *)
 
 (** Mutable queue header maintaining [O(1)] length, head, and tail pointers. *)
-type 'a t = [ `Queue_t of 'a option ] = {
+type 'a t = {
   mutable length : int; (** Current number of elements in the queue. *)
   mutable first : 'a cell; (** Oldest cell at the front of the queue, or [Nil]. *)
   mutable last : 'a cell; (** Newest cell at the back of the queue, or [Nil]. *)

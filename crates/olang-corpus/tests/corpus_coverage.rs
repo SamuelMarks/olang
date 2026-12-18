@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+// SPEC: specs/10-artifacts-build-and-platform-tools.md#dune-and-opam-compiler-driver-contract
 //! Integration tests achieving 100% function, line, region, and branch coverage for `olang-corpus`.
 
 use std::ffi::OsStr;
 use std::path::Path;
 
 use olang_corpus::{
-    CorpusManifest, Sha256Verified, SpdxVerified, StagedSuite, Unverified, classify_license_text,
-    matches_corpus_glob, resolve_tar_binary, sibling_olang_binary, verify_staged_corpora,
+    CorpusManifest, CorpusPackageTarget, Sha256Verified, SpdxVerified, StagedSuite, Unverified,
+    classify_license_text, matches_corpus_glob, ocaml_module_name_of_basename, resolve_tar_binary,
+    sibling_olang_binary, unit_basename, verify_staged_corpora,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_ports::{
@@ -22,6 +24,16 @@ use sha2::{Digest, Sha256};
 struct FaultAfterTar<'a>(&'a InMemoryFs);
 
 impl olang_ports::process::ProcessPort for FaultAfterTar<'_> {
+    /// Injects a virtual filesystem failure on `/c/demo/upstream` and returns a zero exit code.
+    ///
+    /// # Arguments
+    /// * `_spec` - Ignored command specification.
+    ///
+    /// # Returns
+    /// Synthetic exit-0 [`CommandOutput`].
+    ///
+    /// # Errors
+    /// Infallible in this stub implementation.
     fn run_command(&self, _spec: &olang_ports::process::CommandSpec) -> OlangResult<CommandOutput> {
         self.0.inject_io_failure("/c/demo/upstream");
         Ok(CommandOutput {
@@ -189,15 +201,16 @@ suite = []"#,
     )?;
     check(
         real_manifest.suites.len() == 5
+            && real_manifest.suites.iter().all(|s| !s.packages.is_empty())
             && real_manifest == clone_val(&real_manifest)
             && real_manifest != empty_manifest
             && !format!("{real_manifest:?}").is_empty(),
-        "real corpus/manifest.toml parsed",
+        "real corpus/manifest.toml parsed with multi-module packages",
     )?;
     Ok(())
 }
 
-/// Covers `CorpusManifest::parse_toml` validation failures.
+/// Covers `CorpusManifest::parse_toml` validation failures across suites and package targets.
 ///
 /// # Errors
 /// Returns an [`OlangError`] on unexpected test results.
@@ -241,7 +254,250 @@ tags = []"#
         .is_err(),
         "bad allowed_spdx",
     )?;
+    assert_invalid_package_targets_rejected(rev, sha)
+}
+
+/// Verifies all validation failure branches in `CorpusPackageTarget::from_raw`.
+///
+/// # Arguments
+/// * `rev` - Valid 40-char Git SHA hex string.
+/// * `sha` - Valid 64-char SHA-256 hex string.
+///
+/// # Errors
+/// Returns an [`OlangError`] if any invalid package definition succeeds.
+fn assert_invalid_package_targets_rejected(rev: &str, sha: &str) -> OlangResult<()> {
+    for bad_pkg in [
+        r#"kind = "multi_file_executable"
+name = "   "
+units = ["a.ml"]"#,
+        r#"kind = "multi_file_executable"
+name = "exe"
+units = []"#,
+        r#"kind = "multi_file_executable"
+name = "exe"
+units = ["   "]"#,
+        r#"kind = "multi_file_executable"
+name = "exe"
+units = ["a.ml"]
+extra_flags = ["   "]"#,
+        r#"kind = "wrapped_library_archive"
+name = "   "
+archive_stem = "lib"
+units = ["a.ml"]"#,
+        r#"kind = "wrapped_library_archive"
+name = "lib"
+archive_stem = "   "
+units = ["a.ml"]"#,
+        r#"kind = "wrapped_library_archive"
+name = "lib"
+archive_stem = "lib"
+open_wrapper = "   "
+units = ["a.ml"]"#,
+        r#"kind = "wrapped_library_archive"
+name = "lib"
+archive_stem = "lib"
+units = []"#,
+        r#"kind = "dune_package"
+name = "   "
+package_dir = "."
+dune_target = "x.cmxa""#,
+        r#"kind = "dune_package"
+name = "d"
+package_dir = "   "
+dune_target = "x.cmxa""#,
+        r#"kind = "dune_package"
+name = "d"
+package_dir = "."
+dune_target = "   ""#,
+    ] {
+        let text = format!(
+            r#"allowed_spdx = ["MIT"]
+[[suite]]
+name = "s"
+repo = "https://github.com/a/b"
+rev = "{rev}"
+sha256 = "{sha}"
+expected_spdx = "MIT"
+include_globs = []
+tags = []
+[[suite.packages]]
+{bad_pkg}
+"#
+        );
+        check(
+            CorpusManifest::parse_toml(Path::new("bad_pkg.toml"), &text).is_err(),
+            "invalid [[suite.packages]] rejected",
+        )?;
+    }
     Ok(())
+}
+
+/// Covers [`unit_basename`], [`ocaml_module_name_of_basename`], [`CorpusPackageTarget`] rendering, and staging.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn multi_module_package_targets_render_and_stage_all_variants() -> OlangResult<()> {
+    check(
+        unit_basename("src/core/QCheck.ml") == "QCheck.ml" && unit_basename("main.ml") == "main.ml",
+        "unit_basename with and without slash",
+    )?;
+    for (base, expected) in [
+        ("monad_intf.ml", Some(String::from("Monad_intf"))),
+        ("QCheck2.mli", Some(String::from("QCheck2"))),
+        ("_helper'1.ml", Some(String::from("_helper'1"))),
+        ("pagesizestub.c", None),
+        (".ml", None),
+        ("1bad.ml", None),
+        ("test_iarray.54.ml", None),
+    ] {
+        check(
+            ocaml_module_name_of_basename(base) == expected,
+            &format!("ocaml_module_name_of_basename({base})"),
+        )?;
+    }
+
+    let payload = b"PKG_TAR";
+    let hex = sha256_hex(payload);
+    let rev = "0123456789abcdef0123456789abcdef01234567";
+    let toml_src = format!(
+        r#"allowed_spdx = ["MIT"]
+[[suite]]
+name = "pkgdemo"
+repo = "https://github.com/org/pkgdemo"
+rev = "{rev}"
+sha256 = "{hex}"
+expected_spdx = "MIT"
+include_globs = []
+tags = ["packages"]
+
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "exe-one"
+units = ["stub.c", "sub/a.mli", "sub/a.ml"]
+extra_flags = ["unix.cmxa", "-O2"]
+
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "lib-wrapped"
+archive_stem = "my-archive"
+open_wrapper = "My_archive__"
+units = ["sub/a.mli", "sub/a.ml", "sub/test.54.ml"]
+
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "lib-unwrapped"
+archive_stem = "plain_lib"
+units = ["b.ml"]
+
+[[suite.packages]]
+kind = "dune_package"
+name = "dune-root"
+package_dir = "."
+dune_target = "src/foo.cmxa"
+
+[[suite.packages]]
+kind = "dune_package"
+name = "dune-sub"
+package_dir = "sub/pkg"
+dune_target = "./bar.exe"
+"#
+    );
+    let manifest = CorpusManifest::parse_toml(Path::new("pkg.toml"), &toml_src)?;
+    let spec = manifest
+        .suites
+        .first()
+        .ok_or_else(|| OlangError::CliUsage {
+            tool: "corpus_coverage",
+            message: String::from("missing pkgdemo suite"),
+        })?;
+    assert_package_target_wrappers_and_staging(&manifest, spec, payload)
+}
+
+/// Verifies `CorpusPackageTarget` traits, wrapper rendering, write-fault handling, and staging counts.
+///
+/// # Arguments
+/// * `manifest` - Parsed [`CorpusManifest`] containing 5 package targets.
+/// * `spec` - Borrowed [`olang_corpus::CorpusEntrySpec`].
+/// * `payload` - Archive bytes matching `spec.expected_sha256`.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn assert_package_target_wrappers_and_staging(
+    manifest: &CorpusManifest,
+    spec: &olang_corpus::CorpusEntrySpec,
+    payload: &[u8],
+) -> OlangResult<()> {
+    for pkg in &spec.packages {
+        let cloned: CorpusPackageTarget = clone_val(pkg);
+        let wrapper = pkg.render_corptest_wrapper();
+        check(
+            pkg == &cloned
+                && !pkg.target_name().is_empty()
+                && pkg.wrapper_filename().ends_with(".corptest")
+                && wrapper.contains("# RUN:")
+                && !format!("{pkg:?}").is_empty(),
+            "CorpusPackageTarget traits and wrapper rendering",
+        )?;
+    }
+    check(
+        spec.packages.first() != spec.packages.last(),
+        "CorpusPackageTarget ne",
+    )?;
+
+    let http = StubArchiveFetcher::new();
+    http.register_archive(spec.archive_url.clone(), payload.to_vec());
+    let runner = RecordedProcessRunner::new();
+    let ok_tar = CommandOutput {
+        exit_code: ProcessExitCode::new(0),
+        raw_stdout: Vec::new(),
+        raw_stderr: Vec::new(),
+        duration_ms: 1,
+    };
+
+    let fault_fs = InMemoryFs::new();
+    fault_fs.write_bytes(
+        Path::new("/c/pkgdemo/upstream/LICENSE"),
+        b"Permission is hereby granted, free of charge",
+    )?;
+    fault_fs.inject_io_failure("/c/pkgdemo/pkg_exe_exe_one.corptest");
+    runner.push_response(Ok(ok_tar.clone()));
+    check(
+        spec.fetch(&http)?
+            .verify_sha256()?
+            .extract_and_verify_spdx(Path::new("/c"), &manifest.allowed_spdx, &fault_fs, &runner)?
+            .stage_lit_suite(Path::new("/c"), Path::new("/bin/olang-test"), &fault_fs)
+            .is_err(),
+        "package corptest write fault propagated",
+    )?;
+
+    let ok_fs = InMemoryFs::new();
+    ok_fs.write_bytes(
+        Path::new("/c/pkgdemo/upstream/LICENSE"),
+        b"Permission is hereby granted, free of charge",
+    )?;
+    runner.push_response(Ok(ok_tar));
+    let staged = spec
+        .fetch(&http)?
+        .verify_sha256()?
+        .extract_and_verify_spdx(Path::new("/c"), &manifest.allowed_spdx, &ok_fs, &runner)?
+        .stage_lit_suite(Path::new("/c"), Path::new("/bin/olang-test"), &ok_fs)?;
+    let wrapped_lib_txt =
+        ok_fs.read_to_string(Path::new("/c/pkgdemo/pkg_lib_lib_wrapped.corptest"))?;
+    let unwrapped_lib_txt =
+        ok_fs.read_to_string(Path::new("/c/pkgdemo/pkg_lib_lib_unwrapped.corptest"))?;
+    let dune_sub_txt = ok_fs.read_to_string(Path::new("/c/pkgdemo/pkg_dune_dune_sub.corptest"))?;
+    check(
+        staged.staged_wrapper_count == 5
+            && wrapped_lib_txt.contains("-open My_archive__")
+            && wrapped_lib_txt.contains("-no-alias-deps")
+            && wrapped_lib_txt.contains("module A = A")
+            && !unwrapped_lib_txt.contains("-open ")
+            && unwrapped_lib_txt.contains("plain_lib.cmxa")
+            && dune_sub_txt.contains("--install-opam-aliases")
+            && dune_sub_txt.contains("%suite_upstream/sub/pkg"),
+        "all 5 package wrappers staged with expected flags",
+    )
 }
 
 /// Covers typestate `fetch` -> `verify_sha256` -> `extract_and_verify_spdx` I/O and tar faults.
@@ -295,11 +551,30 @@ fn typestate_download_and_extraction_faults_cover_all_branches() -> OlangResult<
         )?;
     }
 
+    assert_tar_and_missing_license_faults(spec, &manifest.allowed_spdx, &good_http, &runner)
+}
+
+/// Covers `tar` spawn/exit faults, post-extract listing faults, and missing `LICENSE` rejection.
+///
+/// # Arguments
+/// * `spec` - Target [`olang_corpus::CorpusEntrySpec`].
+/// * `allowed` - Allowed [`SpdxLicenseId`] slice.
+/// * `good_http` - Populated [`StubArchiveFetcher`].
+/// * `runner` - [`RecordedProcessRunner`] queue.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+fn assert_tar_and_missing_license_faults(
+    spec: &olang_corpus::CorpusEntrySpec,
+    allowed: &[SpdxLicenseId],
+    good_http: &StubArchiveFetcher,
+    runner: &RecordedProcessRunner,
+) -> OlangResult<()> {
     let vfs = InMemoryFs::new();
     check(
-        spec.fetch(&good_http)?
+        spec.fetch(good_http)?
             .verify_sha256()?
-            .extract_and_verify_spdx(Path::new("/c"), &manifest.allowed_spdx, &vfs, &runner)
+            .extract_and_verify_spdx(Path::new("/c"), allowed, &vfs, runner)
             .is_err(),
         "tar spawn err",
     )?;
@@ -311,9 +586,9 @@ fn typestate_download_and_extraction_faults_cover_all_branches() -> OlangResult<
             duration_ms: 1,
         }));
         check(
-            spec.fetch(&good_http)?
+            spec.fetch(good_http)?
                 .verify_sha256()?
-                .extract_and_verify_spdx(Path::new("/c"), &manifest.allowed_spdx, &vfs, &runner)
+                .extract_and_verify_spdx(Path::new("/c"), allowed, &vfs, runner)
                 .is_err(),
             "tar non-zero err",
         )?;
@@ -322,34 +597,27 @@ fn typestate_download_and_extraction_faults_cover_all_branches() -> OlangResult<
     let list_fail_fs = InMemoryFs::new();
     let fault_after_tar = FaultAfterTar(&list_fail_fs);
     check(
-        spec.fetch(&good_http)?
+        spec.fetch(good_http)?
             .verify_sha256()?
-            .extract_and_verify_spdx(
-                Path::new("/c"),
-                &manifest.allowed_spdx,
-                &list_fail_fs,
-                &fault_after_tar,
-            )
+            .extract_and_verify_spdx(Path::new("/c"), allowed, &list_fail_fs, &fault_after_tar)
             .is_err(),
         "list_files_recursive fault after tar",
     )?;
 
-    let ok_tar_list = CommandOutput {
+    runner.push_response(Ok(CommandOutput {
         exit_code: ProcessExitCode::new(0),
         raw_stdout: Vec::new(),
         raw_stderr: Vec::new(),
         duration_ms: 1,
-    };
-    runner.push_response(Ok(ok_tar_list));
+    }));
     let no_lic_fs = InMemoryFs::new();
     check(
-        spec.fetch(&good_http)?
+        spec.fetch(good_http)?
             .verify_sha256()?
-            .extract_and_verify_spdx(Path::new("/c"), &manifest.allowed_spdx, &no_lic_fs, &runner)
+            .extract_and_verify_spdx(Path::new("/c"), allowed, &no_lic_fs, runner)
             .is_err(),
         "missing LICENSE file rejected",
-    )?;
-    Ok(())
+    )
 }
 
 /// Covers license mismatches, `stage_lit_suite`, and `verify_staged_corpora`.

@@ -44,3 +44,11 @@
 
 1. Function parameters may carry explicit universal type schemes `fun (f : 'a. 'a -> 'a) -> (f 1, f true)`, introducing a higher-rank polymorphic value into the function body without requiring a wrapper record or object (OCaml 5.5+).
 2. When a call site applies a function whose formal parameter carries an explicit `'a. ...` polytype scheme to an unannotated function literal, bidirectional typing generalizes the argument against the expected universal scheme.
+
+
+## Commuting Labeled Partial Applications Custom Indexing and Format6 GADTs
+
+1. Calling a function of unlabeled parameter type `t1 -> t2` with a labeled (`~lbl:e`) or optional (`?lbl:e`) argument is a static type error; conversely, supplying a later `~lbl:e` (or a positional argument when non-optional labeled parameters precede a positional slot) performs commuting partial application, returning the residual function type over the unconsumed leading labeled parameters.
+2. Indexing `base.(i)` on an `'a iarray` unifies `base` with `'elem iarray` and forbids `<-` assignment; multi-dimensional brace indexing `base.{i1, ..., iN}` resolves against `Bigarray.{Array1, Array2, Array3, Genarray}` or in-scope `( .%{} )` / `( .%{;..} )` custom indexing operators rather than leaving the result type unconstrained.
+3. Under the relaxed value restriction, `lazy expr` is non-expansive if and only if `expr` is non-expansive, while record literals whose fields are all immutable and local module opens `M.(v)` are non-expansive whenever their sub-expressions are non-expansive; `[@@unboxed]` single-field wrappers are transparent (non-contractive) for `let rec` static constructiveness checks.
+4. Unused phantom type parameters whose occurrences are unconstrained infer `Bivariant` variance; format string literals elaborate at compile time into recursive `CamlinternalFormatBasics` (`fmt`, `fmtty_rel`, `format6`, and OCaml 5.5 `Printf.Args` / `Format.Args`) GADT AST witnesses covering `Printf`, `Format`, and `Scanf` (`%r`, `%N`, `%(...%)`, `%{...%}`, `%1$d`).

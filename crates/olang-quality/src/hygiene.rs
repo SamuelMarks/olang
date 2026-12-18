@@ -9,6 +9,32 @@ use olang_ports::fs::FsPort;
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use serde::Deserialize;
 
+/// Kind-letter discriminators of counterfeit OCaml binary magic headers (`"Caml1999"` + letter, excluding PPX `'M'`/`'N'`).
+const COUNTERFEIT_OCAML_MAGIC_LETTERS: &[u8] = b"XIOAYZDT";
+
+/// Reports whether literal token text `text` embeds a counterfeit `"Caml1999<K>"` binary magic header.
+///
+/// # Arguments
+/// * `text` - Raw `proc_macro2::Literal` token text.
+///
+/// # Returns
+/// `true` if `text` is a string literal containing `"Caml1999"` followed by a banned artifact letter.
+fn contains_counterfeit_magic_literal(text: &str) -> bool {
+    if !text.contains('"') {
+        return false;
+    }
+    for seg in text.split("Caml1999").skip(1) {
+        if seg
+            .as_bytes()
+            .first()
+            .is_some_and(|b| COUNTERFEIT_OCAML_MAGIC_LETTERS.contains(b))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Dynamic error crates banned globally across the entire dependency graph.
 const GLOBALLY_BANNED_CRATES: [&str; 6] =
     ["anyhow", "eyre", "color-eyre", "snafu", "failure", "miette"];
@@ -41,6 +67,90 @@ struct LockedPackage {
     /// Direct dependency entries (`"<crate>"` or `"<crate> <version>"`).
     #[serde(default)]
     dependencies: Vec<String>,
+}
+
+/// Reports whether a parenthesized parameter token stream contains a raw `: bool` parameter type.
+///
+/// # Arguments
+/// * `params` - Tokens inside a `pub fn` parameter list `(...)`.
+///
+/// # Returns
+/// `true` if any parameter has bare type `bool`.
+fn params_have_raw_bool_type(params: TokenStream) -> bool {
+    let ptoks: Vec<TokenTree> = params.into_iter().collect();
+    for (idx, tok) in ptoks.iter().enumerate() {
+        let is_single_colon = matches!(tok, TokenTree::Punct(p) if p.as_char() == ':')
+            && !matches!(
+                idx.checked_sub(1).and_then(|prev| ptoks.get(prev)),
+                Some(TokenTree::Punct(prev_p)) if prev_p.as_char() == ':'
+            );
+        let is_followed_by_raw_bool = matches!(
+            ptoks.get(idx.saturating_add(1)),
+            Some(TokenTree::Ident(ty_ident)) if ty_ident == "bool"
+        ) && match ptoks.get(idx.saturating_add(2)) {
+            None => true,
+            Some(TokenTree::Punct(next_p)) => next_p.as_char() == ',',
+            Some(_) => false,
+        };
+        if is_single_colon && is_followed_by_raw_bool {
+            return true;
+        }
+    }
+    false
+}
+
+/// Checks a `pub` token position for a `pub ... fn` declaration taking a raw `: bool` parameter.
+///
+/// Explicit boolean-value conversion constructors (`from_bool*`, `from_binary_flag*`) are allowed.
+///
+/// # Arguments
+/// * `file` - Source file path.
+/// * `tokens` - Enclosing token slice.
+/// * `pub_idx` - Index of the `pub` identifier token.
+///
+/// # Errors
+/// Returns [`OlangError::CodeHygieneViolation`] if a non-conversion `pub fn` takes a raw `bool`.
+fn check_pub_fn_raw_bool(file: &Path, tokens: &[TokenTree], pub_idx: usize) -> OlangResult<()> {
+    let mut cur = pub_idx.saturating_add(1);
+    while let Some(TokenTree::Ident(qual)) = tokens.get(cur) {
+        if matches!(qual.to_string().as_str(), "const" | "async" | "unsafe") {
+            cur = cur.saturating_add(1);
+        } else {
+            break;
+        }
+    }
+    let Some(TokenTree::Ident(fn_kw)) = tokens.get(cur) else {
+        return Ok(());
+    };
+    if fn_kw != "fn" {
+        return Ok(());
+    }
+    let Some(TokenTree::Ident(fn_ident)) = tokens.get(cur.saturating_add(1)) else {
+        return Ok(());
+    };
+    let fn_name = fn_ident.to_string();
+    if fn_name.starts_with("from_bool") || fn_name.starts_with("from_binary_flag") {
+        return Ok(());
+    }
+    let mut scan = cur.saturating_add(2);
+    while let Some(tok) = tokens.get(scan) {
+        if let TokenTree::Group(grp) = tok
+            && grp.delimiter() == Delimiter::Parenthesis
+        {
+            if params_have_raw_bool_type(grp.stream()) {
+                return Err(OlangError::CodeHygieneViolation {
+                    file: file.to_path_buf(),
+                    line: fn_ident.span().start().line,
+                    construct: format!(
+                        "public function '{fn_name}' takes a raw 'bool' parameter; use a domain enum"
+                    ),
+                });
+            }
+            return Ok(());
+        }
+        scan = scan.saturating_add(1);
+    }
+    Ok(())
 }
 
 /// Inspects a bracketed attribute token stream for forbidden `#[allow(...)]` or `#[coverage(off)]`.
@@ -130,6 +240,9 @@ fn scan_token_stream(file: &Path, stream: TokenStream) -> OlangResult<()> {
                         construct: format!("forbidden panicking/debug macro '{name}!'"),
                     });
                 }
+                if name == "pub" {
+                    check_pub_fn_raw_bool(file, &tokens, idx)?;
+                }
                 if name == "Box"
                     && let Some(TokenTree::Punct(lt)) = next1
                     && lt.as_char() == '<'
@@ -143,7 +256,17 @@ fn scan_token_stream(file: &Path, stream: TokenStream) -> OlangResult<()> {
                     });
                 }
             }
-            TokenTree::Punct(_) | TokenTree::Literal(_) => {}
+            TokenTree::Literal(lit) => {
+                let text = lit.to_string();
+                if contains_counterfeit_magic_literal(&text) {
+                    return Err(OlangError::CodeHygieneViolation {
+                        file: file.to_path_buf(),
+                        line: lit.span().start().line,
+                        construct: format!("counterfeit OCaml binary magic literal {text}"),
+                    });
+                }
+            }
+            TokenTree::Punct(_) => {}
         }
     }
     Ok(())

@@ -448,13 +448,15 @@ let partition (p : 'a -> bool) (xs : 'a list) : 'a list * 'a list =
   loop [] [] xs
 
 (** Tail-recursive Either-tagged partition. *)
-let partition_map (f : 'a -> [ `Left of 'b | `Right of 'c ]) (xs : 'a list) :
+let partition_map (f : 'a -> ('b, 'c) Either.t) (xs : 'a list) :
     'b list * 'c list =
   let rec loop (ls : 'b list) (rs : 'c list) (rem : 'a list) : 'b list * 'c list =
     match rem with
     | [] -> (rev ls, rev rs)
     | x :: tl -> (
-        match f x with `Left b -> loop (b :: ls) rs tl | `Right c -> loop ls (c :: rs) tl)
+        match f x with
+        | Either.Left b -> loop (b :: ls) rs tl
+        | Either.Right c -> loop ls (c :: rs) tl)
   in
   loop [] [] xs
 

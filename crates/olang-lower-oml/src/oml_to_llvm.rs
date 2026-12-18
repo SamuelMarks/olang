@@ -15,8 +15,9 @@ use olang_error::{OlangError, OlangResult};
 use olang_mlir::{
     DialectsRegistered, LlvmDialectBuilder, MlirEngine, PersistentMlirSession, VerifiedMlirText,
     builder::{
-        AttrFlag, BuiltinScalarType, FunctionSpec, LlvmIntBinOp as BuilderIntBinOp, MlirAttr,
-        MlirModuleSpec, MlirType, OmlType, OpKind, SsaVal, SymbolVisibility,
+        AttrFlag, BuiltinScalarType, FunctionDebugInfo, FunctionSpec,
+        LlvmIntBinOp as BuilderIntBinOp, MlirAttr, MlirDebugVar, MlirDebugVarKind, MlirModuleSpec,
+        MlirOpLocation, MlirType, OmlType, OpKind, SsaVal, SymbolVisibility,
     },
     llvm_builder::{
         FastMathMode, LlvmColdness, LlvmFloatBinOp, LlvmFramePointer, LlvmFuncConfig,
@@ -27,7 +28,7 @@ use olang_mlir::{
 use olang_types::{
     BoundsCheckMode, GcLeafStatus,
     compiler::{GcRootLoweringMode, LlvmCallingConv},
-    ocaml_abi::BlockTag,
+    ocaml_abi::{ArbitraryRootBitmap, BlockTag},
     paths::MlirSourcePath,
 };
 
@@ -143,7 +144,7 @@ pub fn sanitize_frametable_unit(raw: &str) -> String {
 /// `true` iff `sym` uses [`LlvmCallingConv::TailCc`] as an `.ocmx` direct entrypoint.
 #[must_use]
 pub fn is_ocmx_direct_tailcc_symbol(sym: &str) -> bool {
-    let Some((unit_prefix, fn_suffix)) = sym.split_once("__") else {
+    let Some((unit_prefix, fn_suffix)) = sym.rsplit_once("__") else {
         return false;
     };
     let starts_upper = unit_prefix
@@ -151,6 +152,33 @@ pub fn is_ocmx_direct_tailcc_symbol(sym: &str) -> bool {
         .first()
         .is_some_and(u8::is_ascii_uppercase);
     starts_upper && !fn_suffix.is_empty() && !matches!(fn_suffix, "entry" | "init" | "interface")
+}
+
+/// Whether an `oml` function symbol has an inline basic-block definition in the current module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OmlFnBodyPresence {
+    /// External declaration (`blocks.is_empty()`).
+    ExternalDeclaration,
+    /// Defined function with at least one basic block in the current module.
+    DefinedWithBody,
+}
+
+impl OmlFnBodyPresence {
+    /// Classifies an `oml` function from whether its basic-block list is non-empty.
+    ///
+    /// # Arguments
+    /// * `has_blocks` - `true` when `!f.blocks.is_empty()`.
+    ///
+    /// # Returns
+    /// [`Self::DefinedWithBody`] if `has_blocks`, otherwise [`Self::ExternalDeclaration`].
+    #[must_use]
+    pub const fn from_bool(has_blocks: bool) -> Self {
+        if has_blocks {
+            Self::DefinedWithBody
+        } else {
+            Self::ExternalDeclaration
+        }
+    }
 }
 
 /// Selects the [`LlvmCallingConv`] for an `oml` function definition or declaration.
@@ -162,7 +190,7 @@ pub fn is_ocmx_direct_tailcc_symbol(sym: &str) -> bool {
 /// # Arguments
 /// * `sym` - Function symbol name without leading `'@'`.
 /// * `visibility` - [`SymbolVisibility`] of the function.
-/// * `is_defined` - `true` when the function has a body in the current module.
+/// * `body_presence` - [`OmlFnBodyPresence`] indicating whether the function has a body in this module.
 ///
 /// # Returns
 /// Assigned [`LlvmCallingConv`].
@@ -170,9 +198,14 @@ pub fn is_ocmx_direct_tailcc_symbol(sym: &str) -> bool {
 pub fn classify_oml_fn_calling_conv(
     sym: &str,
     visibility: SymbolVisibility,
-    is_defined: bool,
+    body_presence: OmlFnBodyPresence,
 ) -> LlvmCallingConv {
-    if (is_defined && visibility == SymbolVisibility::Private) || is_ocmx_direct_tailcc_symbol(sym)
+    if sym.starts_with("__olang_wtry_") {
+        return LlvmCallingConv::Ccc;
+    }
+    if (body_presence == OmlFnBodyPresence::DefinedWithBody
+        && visibility == SymbolVisibility::Private)
+        || is_ocmx_direct_tailcc_symbol(sym)
     {
         LlvmCallingConv::TailCc
     } else {
@@ -236,7 +269,7 @@ pub const fn format_call_cconv_prefix(cconv: LlvmCallingConv) -> &'static str {
 }
 
 /// Exact GC frametable descriptor entry recorded at a safepoint, GC slow-path, `c_call_gc`, or fiber switch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrametableSiteEntry {
     /// 0-based function index within the lowered compilation unit.
     pub fn_index: u32,
@@ -244,8 +277,8 @@ pub struct FrametableSiteEntry {
     pub site_index: u32,
     /// Total GC stack root slots allocated in `fn_index`'s frame.
     pub num_frame_slots: u32,
-    /// Bitmask where bit `k` is `1` iff frame slot `k` holds a live GC-traced `!oml.value` at this site.
-    pub live_root_bitmap: u64,
+    /// Arbitrary-width bitmask where bit `k` is `1` iff frame slot `k` holds a live GC-traced `!oml.value` at this site.
+    pub live_root_bitmap: ArbitraryRootBitmap,
 }
 
 /// Checks whether an `oml` / `func` operation is a GC safepoint, allocating slow-path, `c_call_gc`, or fiber switch.
@@ -257,6 +290,7 @@ pub struct FrametableSiteEntry {
 /// * `op` - Candidate [`OpKind`].
 /// * `static_closures` - Map of 0-capture static `oml.alloc_closure` result IDs that emit global constants.
 /// * `gc_leaf_fns` - Intra-module functions proven `GcLeaf`.
+/// * `immediates` - Provably `LSB == 1` immediate SSA IDs (`oml.caml_modify` storing an immediate uses leaf SATB).
 ///
 /// # Returns
 /// `true` if `op` may inspect stack roots via the garbage collector or switch continuation stacks.
@@ -264,16 +298,18 @@ fn is_gc_safepoint_op(
     op: &OpKind,
     static_closures: &BTreeMap<u32, (String, i64)>,
     gc_leaf_fns: &BTreeSet<String>,
+    immediates: &BTreeSet<u32>,
 ) -> bool {
     match op {
         OpKind::FuncCall { callee, .. } => !gc_leaf_fns.contains(callee),
         OpKind::Generic {
             op_name,
+            operands,
             results,
             attrs,
-            ..
         } => match op_name.as_str() {
             "oml.alloc_closure" => !static_closures.contains_key(&oml_op_at(results, 0).id),
+            "oml.caml_modify" => !immediates.contains(&oml_op_at(operands, 3).id),
             "oml.direct_call" => {
                 !matches!(find_attr(attrs, "callee"), Some(MlirAttr::SymRef(c)) if gc_leaf_fns.contains(c))
             }
@@ -281,7 +317,9 @@ fn is_gc_safepoint_op(
                 find_attr(attrs, "wasm_may_gc"),
                 Some(MlirAttr::Flag(AttrFlag::Enabled))
             ),
-            "oml.poll_safepoint"
+            "oml.push_exn_trap" => crate::inline_try::is_inline_cfg_trap_attrs(attrs),
+            "oml.wasm_try_call"
+            | "oml.poll_safepoint"
             | "oml.alloc_small"
             | "oml.alloc_shr"
             | "oml.alloc_double_array"
@@ -289,7 +327,6 @@ fn is_gc_safepoint_op(
             | "oml.alloc_fiber"
             | "oml.apply_closure"
             | "oml.c_call_gc"
-            | "oml.caml_modify"
             | "oml.runstack"
             | "oml.perform_switch"
             | "oml.resume_fiber"
@@ -297,7 +334,10 @@ fn is_gc_safepoint_op(
             | "oml.reperform_unhandled" => true,
             _ => false,
         },
-        OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => false,
+        OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncReturn { .. } => false,
     }
 }
 
@@ -376,6 +416,9 @@ fn collect_op_traced_uses(op: &OpKind, immediates: &BTreeSet<u32>, out: &mut BTr
         OpKind::CfCondBr { cond, .. } => {
             record(*cond);
         }
+        OpKind::CfSwitch { flag, .. } => {
+            record(*flag);
+        }
         OpKind::CfBr { .. } => {}
     }
 }
@@ -426,6 +469,20 @@ fn collect_terminator_live_branch_args(
             record_edge(usize::try_from(true_dest.raw()).unwrap_or(0), true_args);
             record_edge(usize::try_from(false_dest.raw()).unwrap_or(0), false_args);
         }
+        OpKind::CfSwitch {
+            default_dest,
+            default_args,
+            cases,
+            ..
+        } => {
+            record_edge(
+                usize::try_from(default_dest.raw()).unwrap_or(0),
+                default_args,
+            );
+            for (_, c_dest, c_args) in cases {
+                record_edge(usize::try_from(c_dest.raw()).unwrap_or(0), c_args);
+            }
+        }
         OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
     }
 }
@@ -442,7 +499,10 @@ fn collect_op_defs(op: &OpKind, out: &mut BTreeSet<u32>) {
                 out.insert(r.id);
             }
         }
-        OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => {}
+        OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncReturn { .. } => {}
     }
 }
 
@@ -564,10 +624,15 @@ type BlockUseDefSucc = (
 /// # Arguments
 /// * `fn_spec` - `oml` [`FunctionSpec`].
 /// * `immediates` - Provably `LSB == 1` immediate SSA IDs.
+/// * `unwind_succs` - Per-block implicit inline-`try` exception-unwind `catch_blk` edges.
 ///
 /// # Returns
 /// [`BlockUseDefSucc`] tuple.
-fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> BlockUseDefSucc {
+fn compute_block_use_def(
+    fn_spec: &FunctionSpec,
+    immediates: &BTreeSet<u32>,
+    unwind_succs: &BTreeMap<usize, Vec<usize>>,
+) -> BlockUseDefSucc {
     let mut block_use = BTreeMap::new();
     let mut block_op_def = BTreeMap::new();
     let mut block_arg_def = BTreeMap::new();
@@ -580,7 +645,7 @@ fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> 
         }
         let mut op_defs = BTreeSet::new();
         let mut uses = BTreeSet::new();
-        let mut s_vec = Vec::new();
+        let mut s_vec = unwind_succs.get(&b_idx).cloned().unwrap_or_default();
         for op in &blk.ops {
             let mut op_uses = BTreeSet::new();
             collect_op_traced_uses(op, immediates, &mut op_uses);
@@ -601,6 +666,16 @@ fn compute_block_use_def(fn_spec: &FunctionSpec, immediates: &BTreeSet<u32>) -> 
                 } => {
                     s_vec.push(usize::try_from(true_dest.raw()).unwrap_or(0));
                     s_vec.push(usize::try_from(false_dest.raw()).unwrap_or(0));
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    s_vec.push(usize::try_from(default_dest.raw()).unwrap_or(0));
+                    for (_, c_dest, _) in cases {
+                        s_vec.push(usize::try_from(c_dest.raw()).unwrap_or(0));
+                    }
                 }
                 OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
             }
@@ -633,7 +708,8 @@ fn analyze_gc_liveness(
     let immediates = collect_provable_immediates(fn_spec);
     let (stack_blocks, distinct_double_allocs) = collect_stack_blocks_and_double_allocs(fn_spec);
     let static_closures = collect_static_zero_cap_closures(fn_spec);
-    if gc_mode == GcRootLoweringMode::StatepointStackmaps
+    let has_inline_trap = crate::inline_try::fn_has_inline_cfg_trap(fn_spec);
+    if (gc_mode == GcRootLoweringMode::StatepointStackmaps && !has_inline_trap)
         || (gc_mode == GcRootLoweringMode::WasmLinearShadowStack
             && gc_leaf_fns.contains(&fn_spec.sym_name))
     {
@@ -647,11 +723,12 @@ fn analyze_gc_liveness(
             live_across_op: BTreeMap::new(),
         };
     }
+    let trap_cfg = crate::inline_try::compute_inline_trap_cfg_info(fn_spec);
     let mut non_roots = immediates.clone();
     non_roots.extend(stack_blocks.keys().copied());
     let num_blocks = fn_spec.blocks.len();
     let (block_use, block_op_def, block_arg_def, succs) =
-        compute_block_use_def(fn_spec, &non_roots);
+        compute_block_use_def(fn_spec, &non_roots, &trap_cfg.unwind_succs);
 
     let mut live_after_args: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
     let mut live_in: BTreeMap<usize, BTreeSet<u32>> = BTreeMap::new();
@@ -765,7 +842,10 @@ fn is_retired_tail_call_op(
                 && check_tail_position(ops, op_idx, results.first().copied(), 0)
                     == AttrFlag::Enabled
         }
-        OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => false,
+        OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncReturn { .. } => false,
     }
 }
 
@@ -821,10 +901,16 @@ fn collect_safepoint_root_spills(
             }
             if is_retired_tail_call_op(&blk.ops, op_idx, op, fn_has_exn_trap) {
                 pending_anchor.clear();
-            } else if is_gc_safepoint_op(op, static_closures, gc_leaf_fns) {
+            } else if is_gc_safepoint_op(op, static_closures, gc_leaf_fns, non_roots) {
                 let mut site_roots = cur_live.clone();
                 site_roots.extend(pending_anchor.iter().copied());
                 pending_anchor.clear();
+                if matches!(
+                    op,
+                    OpKind::Generic { op_name, .. } if op_name == "oml.alloc_closure"
+                ) {
+                    collect_op_traced_uses(op, non_roots, &mut site_roots);
+                }
                 for &rid in &site_roots {
                     all_spilled_ids.insert(rid);
                 }
@@ -864,18 +950,41 @@ struct ExternFnSig {
     wasm_import: Option<(String, String)>,
 }
 
-/// Synthesized `internal` `ccc`-to-`tailcc` closure/pointer entry shim descriptor.
+/// Bit 62 of `closinfo` (`Field(clos, 1)`) certifying the uniform `(ds, clos_ptr, arg_0..arg_{N-1})` closure ABI.
+const UNIFORM_CLOS_ABI_TAG_I64: i64 = 1_i64 << 62;
+
+/// Mask over `closinfo` selecting [`UNIFORM_CLOS_ABI_TAG_I64`], exact 32-bit `arity` (`bits 1..=32`),
+/// and immediate tag bit `0`, while ignoring `Infix_tag` `env_start` (`bits 33..=61`).
+const UNIFORM_CLOS_ARITY_MASK_I64: i64 = UNIFORM_CLOS_ABI_TAG_I64 | (0xFFFF_FFFF_i64 << 1) | 1;
+
+/// Pinned intra-basic-block SSA nursery cursor `(young_ptr, young_limit)` avoiding redundant `ds[0..1]`
+/// loads and stores across consecutive inline bump-allocation clusters.
+#[derive(Clone, Debug)]
+struct NurseryCursorCache {
+    /// Textual SSA name of the `%domain` (`!llvm.ptr`) supplying this nursery cursor.
+    ds_name: String,
+    /// Current bump cursor `young_ptr` (`i64`) SSA name.
+    young_ptr: String,
+    /// Current `young_limit` (`i64`) SSA name.
+    young_limit: String,
+}
+
+/// Generated `@__olang_cshim_<target>` / `@__olang_ushim_<target>` closure or function-pointer shim descriptor.
 struct ClosureShimSpec {
     /// Generated `@__olang_cshim_<target>` symbol name.
     shim_sym: String,
-    /// Target `tailcc` function symbol name.
+    /// Target function symbol name.
     target_sym: String,
-    /// Lowered parameter LLVM types.
+    /// Lowered parameter LLVM types of `target_sym`.
     params: Vec<&'static str>,
-    /// Optional lowered return LLVM type.
+    /// Optional lowered return LLVM type of `target_sym`.
     ret: Option<&'static str>,
     /// Interprocedural [`GcLeafStatus`] of `target_sym`.
     leaf_status: GcLeafStatus,
+    /// Optional uniform closure layout `(arity, num_caps, rel_env_start)` loading `num_caps` fields from `clos_ptr`.
+    uniform_layout: Option<(usize, usize, i64)>,
+    /// Calling convention of `target_sym`.
+    target_cconv: LlvmCallingConv,
 }
 
 /// Module-wide accumulator for external `llvm.mlir.global`, `llvm.func`, and frametable entries.
@@ -892,6 +1001,8 @@ struct ModuleEmitCtx {
     extern_globals: BTreeSet<String>,
     /// Internal static OCaml `String_tag` (`252`) constant blocks (`sym -> utf8_text`).
     string_globals: BTreeMap<String, String>,
+    /// Internal static read-only per-class method dispatch tables (`vtable_sym -> [(static_clos_sym, tag_hash)]`).
+    vtable_globals: BTreeMap<String, Vec<(String, i64)>>,
     /// Module-private 2-word `{ i64 last_vtable, i64 cached_closure }` inline method cache globals.
     method_cache_globals: Vec<String>,
     /// Module-private static 0-capture `Closure_tag` globals `(global_sym, code_sym, arity)`.
@@ -995,92 +1106,141 @@ impl ModuleEmitCtx {
         }
     }
 
-    /// Synthesizes or reuses an `internal` `ccc` entry shim `@__olang_cshim_<sym>` forwarding to
-    /// an intra-module `tailcc` function `sym` so C/runtime indirect callers (`olang_rt_apply*`) use `ccc`.
+    /// Synthesizes or reuses an `internal` `ccc` entry shim `@__olang_cshim_<sym>` forwarding 1-to-1 to
+    /// an intra-module `tailcc` function `sym` for raw function-pointer addresses (`const_block_global`).
     ///
     /// # Arguments
     /// * `sym` - Intra-module `tailcc` function symbol in `self.module_fns`.
     /// * `gc_leaf_fns` - Intra-module `GcLeaf` function set.
     ///
     /// # Returns
-    /// Synthesized `@__olang_cshim_<sym>` symbol name.
+    /// Synthesized `@__olang_cshim_<sym>` (or `@__olang_fpshim_<sym>`) symbol name.
     fn ensure_ccc_shim_for_module_fn(
         &mut self,
         sym: &str,
         gc_leaf_fns: &BTreeSet<String>,
     ) -> String {
-        if let Some(existing) = self.closure_shims.get(sym) {
+        let key = format!("fp:{sym}");
+        if let Some(existing) = self.closure_shims.get(&key) {
             return existing.shim_sym.clone();
         }
+        let default_sym = format!("__olang_cshim_{sym}");
+        let name_taken = self
+            .closure_shims
+            .values()
+            .any(|s| s.shim_sym == default_sym);
+        let shim_sym = if name_taken {
+            format!("__olang_fpshim_{sym}")
+        } else {
+            default_sym
+        };
         let (params, ret) = self.module_fns.get(sym).cloned().unwrap_or_default();
-        let shim_sym = format!("__olang_cshim_{sym}");
         let leaf_status = if gc_leaf_fns.contains(sym) {
             GcLeafStatus::GcLeaf
         } else {
             GcLeafStatus::MayTriggerGc
         };
+        let target_cconv = resolve_callee_cconv(sym, &self.fn_cconvs);
         self.closure_shims.insert(
-            sym.to_owned(),
+            key,
             ClosureShimSpec {
                 shim_sym: shim_sym.clone(),
                 target_sym: sym.to_owned(),
                 params,
                 ret,
                 leaf_status,
+                uniform_layout: None,
+                target_cconv,
             },
         );
         shim_sym
     }
 
-    /// Synthesizes or reuses an `internal` `ccc` closure `code_ptr` shim `@__olang_cshim_<sym>` for
-    /// either an intra-module or external `.ocmx` `tailcc` closure target.
+    /// Synthesizes or reuses an `internal` `ccc` uniform closure `code_ptr` shim
+    /// `(%ds: !llvm.ptr, %clos: val_ty, %arg_0: val_ty, ..., %arg_{arity-1}: val_ty) -> val_ty`
+    /// loading `num_caps` environment fields from `%clos[rel_env_start..]` inside the callee.
     ///
     /// # Arguments
-    /// * `sym` - Target `tailcc` function symbol.
-    /// * `arity_and_caps` - `(arity, num_captures)` of the closure block.
+    /// * `sym` - Target intra-module or external `.ocmx` function symbol.
+    /// * `layout` - `(arity, num_caps, rel_env_start)` closure layout descriptor.
     /// * `val_ty` - Active boxed value LLVM type (`"!llvm.ptr<1>"` or `"i64"`).
     /// * `gc_leaf_fns` - Intra-module `GcLeaf` function set.
     ///
     /// # Returns
-    /// Synthesized `@__olang_cshim_<sym>` symbol name.
-    fn ensure_ccc_closure_shim(
+    /// `Some(shim_sym)` when `sym` is a valid OCaml closure target matching `layout`, else `None`.
+    fn try_ensure_uniform_closure_shim(
         &mut self,
         sym: &str,
-        arity_and_caps: (i64, usize),
+        layout: (i64, usize, i64),
         val_ty: &'static str,
         gc_leaf_fns: &BTreeSet<String>,
-    ) -> String {
-        if self.module_fns.contains_key(sym) {
-            return self.ensure_ccc_shim_for_module_fn(sym, gc_leaf_fns);
-        }
-        if let Some(existing) = self.closure_shims.get(sym) {
-            return existing.shim_sym.clone();
-        }
-        let (arity, num_caps) = arity_and_caps;
+    ) -> Option<String> {
+        let (arity, num_caps, rel_env_start) = layout;
         let arity_usz = usize::try_from(arity.max(1)).unwrap_or(1);
         let total_params = 1_usize.saturating_add(num_caps).saturating_add(arity_usz);
-        let mut params = Vec::with_capacity(total_params);
-        params.push("!llvm.ptr");
-        params.resize(total_params, val_ty);
-        self.register_extern_fn(
-            sym,
-            &params,
-            Some(val_ty),
-            GcLeafAttr::MayCollect,
-            LlvmCallingConv::TailCc,
-        );
-        let shim_sym = format!("__olang_cshim_{sym}");
+        let key = format!("u:{sym}:{arity_usz}:{num_caps}:{rel_env_start}");
+        if let Some(existing) = self.closure_shims.get(&key) {
+            return Some(existing.shim_sym.clone());
+        }
+        let (params, ret, leaf_status, target_cconv) =
+            if let Some((m_params, m_ret)) = self.module_fns.get(sym).cloned() {
+                if m_params.len() != total_params
+                    || m_params.first() != Some(&"!llvm.ptr")
+                    || m_ret.is_none()
+                {
+                    return None;
+                }
+                let leaf = if gc_leaf_fns.contains(sym) {
+                    GcLeafStatus::GcLeaf
+                } else {
+                    GcLeafStatus::MayTriggerGc
+                };
+                let cc = resolve_callee_cconv(sym, &self.fn_cconvs);
+                (m_params, m_ret, leaf, cc)
+            } else if is_ocmx_direct_tailcc_symbol(sym) {
+                let mut ext_params = Vec::with_capacity(total_params);
+                ext_params.push("!llvm.ptr");
+                ext_params.resize(total_params, val_ty);
+                self.register_extern_fn(
+                    sym,
+                    &ext_params,
+                    Some(val_ty),
+                    GcLeafAttr::MayCollect,
+                    LlvmCallingConv::TailCc,
+                );
+                (
+                    ext_params,
+                    Some(val_ty),
+                    GcLeafStatus::MayTriggerGc,
+                    LlvmCallingConv::TailCc,
+                )
+            } else {
+                return None;
+            };
+
+        let default_sym = format!("__olang_cshim_{sym}");
+        let name_taken = self
+            .closure_shims
+            .values()
+            .any(|s| s.shim_sym == default_sym);
+        let shim_sym = if name_taken {
+            format!("__olang_ushim_{sym}_a{arity_usz}_c{num_caps}_e{rel_env_start}")
+        } else {
+            default_sym
+        };
         self.closure_shims.insert(
-            sym.to_owned(),
+            key,
             ClosureShimSpec {
                 shim_sym: shim_sym.clone(),
                 target_sym: sym.to_owned(),
                 params,
-                ret: Some(val_ty),
-                leaf_status: GcLeafStatus::MayTriggerGc,
+                ret,
+                leaf_status,
+                uniform_layout: Some((arity_usz, num_caps, rel_env_start)),
+                target_cconv,
             },
         );
-        shim_sym
+        Some(shim_sym)
     }
     /// Allocates a fresh module-private 2-word inline method cache global symbol.
     ///
@@ -1093,15 +1253,22 @@ impl ModuleEmitCtx {
         sym
     }
 
-    /// Allocates a fresh module-private static 0-capture `Closure_tag` constant global symbol.
+    /// Allocates or reuses a module-private static 0-capture `Closure_tag` constant global symbol.
     ///
     /// # Arguments
     /// * `code_sym` - Target compiled code function symbol.
-    /// * `arity` - Closure parameter arity.
+    /// * `arity` - Closure parameter arity (including optional uniform ABI tag bit).
     ///
     /// # Returns
-    /// Fresh `@__olang_static_clos_<idx>` symbol identifier.
+    /// `@__olang_static_clos_<idx>` symbol identifier.
     fn alloc_static_closure_global(&mut self, code_sym: String, arity: i64) -> String {
+        if let Some((existing, _, _)) = self
+            .static_closures
+            .iter()
+            .find(|(_, c, a)| c == &code_sym && *a == arity)
+        {
+            return existing.clone();
+        }
         let idx = self.static_closures.len();
         let sym = format!("__olang_static_clos_{idx}");
         self.static_closures.push((sym.clone(), code_sym, arity));
@@ -1137,6 +1304,16 @@ struct FnEmitState {
     ssa_actual_tys: BTreeMap<u32, &'static str>,
     /// Known static `(sym_name)` origin of `!oml.c_ptr` values (`ssa_id -> sym_name`).
     known_c_syms: BTreeMap<u32, String>,
+    /// Unwrapped original target function symbol (`ssa_id -> orig_sym`) before any shim wrapping.
+    orig_fn_syms: BTreeMap<u32, String>,
+    /// `!oml.c_ptr` SSA IDs consumed exclusively as `operands[2]` of `oml.alloc_closure`.
+    closure_only_c_ptrs: BTreeSet<u32>,
+    /// Active intra-block nursery bump-allocation cursor `(young_ptr, young_limit)`.
+    nursery_cache: Option<NurseryCursorCache>,
+    /// Optional `(ds_ssa_id, alloca_slot_ptr)` refreshing `%ds` from TLS after fiber switches.
+    domain_reload_slot: Option<(u32, String)>,
+    /// Cached reloaded `%ds` `!llvm.ptr` within the active basic block when `domain_reload_slot` is set.
+    active_block_ds: Option<String>,
     /// Known static `i64` constants (`ssa_id -> i64`).
     const_i64: BTreeMap<u32, i64>,
     /// Known static `(wosize, tag)` headers (`hdr_ssa_id -> (wosize, tag)`).
@@ -1173,6 +1350,14 @@ struct FnEmitState {
     dirty_roots: BTreeSet<u32>,
     /// Active `push_exn_trap` depth (`> 0` disables tail-call marking while trap frame is live).
     active_trap_depth: u32,
+    /// Per-block entry inline trap depths from [`crate::inline_try::InlineTrapCfgInfo`].
+    entry_trap_depths: BTreeMap<usize, u32>,
+    /// Whether this function uses `%gc_frame` + `ds->local_roots` under `StatepointStackmaps` for inline `setjmp` safety.
+    uses_local_roots_shadow: bool,
+    /// Hoisted entry-block `[env_words x i64]` `llvm.alloca` buffers for outlined `WebAssembly` `try` calls (`call_id -> ptr`).
+    wasm_try_env_ptrs: BTreeMap<i64, String>,
+    /// Active `^bb0` branch target redirected to `^wasm_roots_prehdr` when `work_block_idx` is a loop header.
+    wasm_preheader_target: Option<usize>,
     /// Accumulated emitted lines for the current function body.
     lines: Vec<String>,
 }
@@ -1191,11 +1376,14 @@ impl FnEmitState {
         }
     }
 
-    /// Returns `" volatile"` under [`GcRootLoweringMode::ShadowStackFallback`] or `""` otherwise.
+    /// Returns `" volatile"` when `%gc_frame` shadow-stack spilling is active, or `""` otherwise.
     ///
     /// # Returns
     /// Memory load/store volatility modifier slice.
     const fn volatile_kw(&self) -> &'static str {
+        if self.uses_local_roots_shadow {
+            return " volatile";
+        }
         match self.gc_mode {
             GcRootLoweringMode::ShadowStackFallback => " volatile",
             GcRootLoweringMode::StatepointStackmaps | GcRootLoweringMode::WasmLinearShadowStack => {
@@ -1372,6 +1560,20 @@ impl FnEmitState {
     /// # Returns
     /// Textual `%name` string.
     fn use_val(&mut self, val: SsaVal) -> String {
+        if let Some((ds_id, ref slot_ptr)) = self.domain_reload_slot
+            && val.id == ds_id
+        {
+            if let Some(ref cur) = self.active_block_ds {
+                return cur.clone();
+            }
+            let sp = slot_ptr.clone();
+            let reloaded = self.fresh_val();
+            self.lines.push(format!(
+                "    {reloaded} = llvm.load {sp} : !llvm.ptr -> !llvm.ptr"
+            ));
+            self.active_block_ds = Some(reloaded.clone());
+            return reloaded;
+        }
         if self.dirty_roots.remove(&val.id) {
             let sp = self
                 .root_slot_ptrs
@@ -1379,10 +1581,12 @@ impl FnEmitState {
                 .cloned()
                 .unwrap_or_default();
             let vkw = self.volatile_kw();
-            let reloaded = self.fresh_val();
+            let reloaded_i64 = self.fresh_val();
             self.lines.push(format!(
-                "    {reloaded} = llvm.load{vkw} {sp} : !llvm.ptr -> i64"
+                "    {reloaded_i64} = llvm.load{vkw} {sp} : !llvm.ptr -> i64"
             ));
+            let actual = self.actual_ty(val);
+            let reloaded = self.coerce_ssa(reloaded_i64, "i64", actual);
             self.block_reloaded_names.insert(val.id, reloaded.clone());
             return reloaded;
         }
@@ -1397,14 +1601,17 @@ impl FnEmitState {
     ///
     /// # Arguments
     /// * `ssa_id` - Defined `oml` SSA ID.
-    /// * `name` - Textual `%name` of the `i64` definition.
+    /// * `name` - Textual `%name` of the definition.
     /// * `plan` - Function [`GcLivenessPlan`].
     fn define_and_spill_if_rooted(&mut self, ssa_id: u32, name: String, plan: &GcLivenessPlan) {
         let _ = plan;
         if let Some(sp) = self.root_slot_ptrs.get(&ssa_id).cloned() {
+            let actual = self.ssa_actual_tys.get(&ssa_id).copied().unwrap_or("i64");
+            let spill_i64 = self.coerce_ssa(name.clone(), actual, "i64");
             let vkw = self.volatile_kw();
-            self.lines
-                .push(format!("    llvm.store{vkw} {name}, {sp} : i64, !llvm.ptr"));
+            self.lines.push(format!(
+                "    llvm.store{vkw} {spill_i64}, {sp} : i64, !llvm.ptr"
+            ));
             self.active_root_ids.insert(ssa_id);
         }
         self.dirty_roots.remove(&ssa_id);
@@ -1499,7 +1706,8 @@ impl FnEmitState {
         site_key: (usize, usize),
         scope: SafepointBranchScope,
     ) {
-        if self.gc_mode == GcRootLoweringMode::StatepointStackmaps {
+        if self.gc_mode == GcRootLoweringMode::StatepointStackmaps && !self.uses_local_roots_shadow
+        {
             return;
         }
         let live_here = plan.live_across_op.get(&site_key);
@@ -1527,13 +1735,14 @@ impl FnEmitState {
                     .push(format!("    llvm.store{vkw} {z}, {sp} : i64, !llvm.ptr"));
             }
         }
-        if self.gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+        if self.gc_mode != GcRootLoweringMode::ShadowStackFallback {
             return;
         }
-        let mut bitmap: u64 = 0;
+        let mut bitmap = ArbitraryRootBitmap::new();
         for ssa_id in live_here.into_iter().flatten() {
-            let slot = plan.root_slots.get(ssa_id).copied().unwrap_or(0);
-            bitmap |= 1_u64.checked_shl(slot).unwrap_or(0);
+            let slot =
+                usize::try_from(plan.root_slots.get(ssa_id).copied().unwrap_or(0)).unwrap_or(0);
+            bitmap.set_slot(slot);
         }
         let site_index = self.next_site_idx;
         self.next_site_idx = self.next_site_idx.saturating_add(1);
@@ -1545,13 +1754,45 @@ impl FnEmitState {
         });
     }
 
+    /// Commits any dirty SSA-cached `young_ptr` back to `ds[0]` and clears [`Self::nursery_cache`].
+    fn flush_nursery_cursor(&mut self) {
+        if let Some(cache) = self.nursery_cache.take() {
+            self.lines.push(format!(
+                "    llvm.store {}, {} : i64, !llvm.ptr",
+                cache.young_ptr, cache.ds_name
+            ));
+        }
+    }
+
+    /// Refreshes `%ds` from `@caml_domain_state_ptr()` after a fiber/continuation switch operation.
+    ///
+    /// # Arguments
+    /// * `mctx` - Module [`ModuleEmitCtx`].
+    fn refresh_domain_state_after_fiber_switch(&mut self, mctx: &mut ModuleEmitCtx) {
+        self.nursery_cache = None;
+        let Some((_, ref slot_ptr)) = self.domain_reload_slot else {
+            return;
+        };
+        let sp = slot_ptr.clone();
+        mctx.require_leaf_rt_fn("caml_domain_state_ptr", &[], Some("!llvm.ptr"));
+        let fresh_ds = self.fresh_val();
+        self.lines.push(format!(
+            "    {fresh_ds} = llvm.call @caml_domain_state_ptr() : () -> !llvm.ptr"
+        ));
+        self.lines.push(format!(
+            "    llvm.store {fresh_ds}, {sp} : !llvm.ptr, !llvm.ptr"
+        ));
+        self.active_block_ds = Some(fresh_ds);
+    }
+
     /// Marks all GC roots live across `site_key` as dirty so subsequent uses reload from `%gc_frame`.
     ///
     /// # Arguments
     /// * `plan` - Function [`GcLivenessPlan`].
     /// * `site_key` - `(block_idx, op_idx)` key.
     fn post_safepoint(&mut self, plan: &GcLivenessPlan, site_key: (usize, usize)) {
-        if self.gc_mode == GcRootLoweringMode::StatepointStackmaps {
+        if self.gc_mode == GcRootLoweringMode::StatepointStackmaps && !self.uses_local_roots_shadow
+        {
             return;
         }
         for &ssa_id in plan.live_across_op.get(&site_key).into_iter().flatten() {
@@ -1634,6 +1875,44 @@ fn format_tail_attr(
     }
 }
 
+/// Resolves `(young_ptr, young_limit, had_dirty_prev)` from [`FnEmitState::nursery_cache`] or loads `ds[0..1]`.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `ds_name` - `%domain` `!llvm.ptr` SSA name.
+///
+/// # Returns
+/// Triple `(young_ptr_ssa, young_limit_ssa, had_dirty_prev)`.
+fn load_or_reuse_nursery_cursor(st: &mut FnEmitState, ds_name: &str) -> (String, String, bool) {
+    match st.nursery_cache.take() {
+        Some(c) if c.ds_name == ds_name => return (c.young_ptr, c.young_limit, true),
+        Some(other) => {
+            st.lines.push(format!(
+                "    llvm.store {}, {} : i64, !llvm.ptr",
+                other.young_ptr, other.ds_name
+            ));
+        }
+        None => {}
+    }
+    let loaded_yp = st.fresh_val();
+    let c1 = st.fresh_val();
+    let lim_gep = st.fresh_val();
+    let loaded_ylim = st.fresh_val();
+    st.lines.push(format!(
+        "    {loaded_yp} = llvm.load {ds_name} : !llvm.ptr -> i64"
+    ));
+    st.lines.push(format!(
+        "    {c1} = llvm.mlir.constant({DOMAIN_YOUNG_LIMIT_WORD} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {lim_gep} = llvm.getelementptr {ds_name}[{c1}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {loaded_ylim} = llvm.load {lim_gep} : !llvm.ptr -> i64"
+    ));
+    (loaded_yp, loaded_ylim, false)
+}
+
 /// Expands inline minor-heap bump allocation (`young_ptr - byte_size >= young_limit`) with cold
 /// `@olang_rt_call_gc` slow-path and frametable spill/reload.
 ///
@@ -1658,28 +1937,15 @@ fn emit_inline_bump_alloc(
     first_hdr_name: &str,
 ) -> String {
     mctx.require_rt_fn("olang_rt_call_gc", &["!llvm.ptr", "i64"], None);
+    let (yp, ylim, had_dirty_prev) = load_or_reuse_nursery_cursor(st, ds_name);
 
-    let yp = st.fresh_val();
-    let c1 = st.fresh_val();
-    let lim_gep = st.fresh_val();
-    let ylim = st.fresh_val();
     let cand = st.fresh_val();
     let fits = st.fresh_val();
     let slow_lbl = st.fresh_block();
     let fast_lbl = st.fresh_block();
     let fast_yp = st.fresh_val();
+    let fast_ylim = st.fresh_val();
 
-    st.lines
-        .push(format!("    {yp} = llvm.load {ds_name} : !llvm.ptr -> i64"));
-    st.lines.push(format!(
-        "    {c1} = llvm.mlir.constant({DOMAIN_YOUNG_LIMIT_WORD} : i64) : i64"
-    ));
-    st.lines.push(format!(
-        "    {lim_gep} = llvm.getelementptr {ds_name}[{c1}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-    ));
-    st.lines.push(format!(
-        "    {ylim} = llvm.load {lim_gep} : !llvm.ptr -> i64"
-    ));
     st.lines.push(format!(
         "    {cand} = llvm.sub {yp}, {byte_size_name} : i64"
     ));
@@ -1687,31 +1953,52 @@ fn emit_inline_bump_alloc(
         r#"    {fits} = llvm.icmp "uge" {cand}, {ylim} : i64"#
     ));
     st.lines.push(format!(
-        "    llvm.cond_br {fits} weights([2000, 1]), {fast_lbl}({cand} : i64), {slow_lbl}"
+        "    llvm.cond_br {fits} weights([2000, 1]), {fast_lbl}({cand}, {ylim} : i64, i64), {slow_lbl}"
     ));
 
-    // Cold minor-GC slow-path:
+    // Cold minor-GC slow-path: commit any prior cluster updates to `ds[0]` before calling `@olang_rt_call_gc`!
     st.lines.push(format!("  {slow_lbl}:"));
+    if had_dirty_prev {
+        st.lines
+            .push(format!("    llvm.store {yp}, {ds_name} : i64, !llvm.ptr"));
+    }
     st.pre_safepoint_cold(mctx, plan, site_key);
     st.lines.push(format!(
         "    llvm.call @olang_rt_call_gc({ds_name}, {byte_size_name}) : (!llvm.ptr, i64) -> ()"
     ));
     let retry_yp = st.fresh_val();
+    let retry_c1 = st.fresh_val();
+    let retry_lim_gep = st.fresh_val();
+    let retry_ylim = st.fresh_val();
     let retry_cand = st.fresh_val();
     st.lines.push(format!(
         "    {retry_yp} = llvm.load {ds_name} : !llvm.ptr -> i64"
     ));
     st.lines.push(format!(
+        "    {retry_c1} = llvm.mlir.constant({DOMAIN_YOUNG_LIMIT_WORD} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {retry_lim_gep} = llvm.getelementptr {ds_name}[{retry_c1}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+    ));
+    st.lines.push(format!(
+        "    {retry_ylim} = llvm.load {retry_lim_gep} : !llvm.ptr -> i64"
+    ));
+    st.lines.push(format!(
         "    {retry_cand} = llvm.sub {retry_yp}, {byte_size_name} : i64"
     ));
-    st.lines
-        .push(format!("    llvm.br {fast_lbl}({retry_cand} : i64)"));
-
-    // Fast-path merge: commit `young_ptr`, store header at `[fast_yp]`, reload GC roots if needed, return `fast_yp + 8`.
-    st.lines.push(format!("  {fast_lbl}({fast_yp}: i64):"));
     st.lines.push(format!(
-        "    llvm.store {fast_yp}, {ds_name} : i64, !llvm.ptr"
+        "    llvm.br {fast_lbl}({retry_cand}, {retry_ylim} : i64, i64)"
     ));
+
+    // Fast-path merge: keep `(fast_yp, fast_ylim)` pinned in SSA registers across consecutive allocations,
+    // store header at `[fast_yp]`, reload GC roots if needed, and return `fast_yp + 8`.
+    st.lines
+        .push(format!("  {fast_lbl}({fast_yp}: i64, {fast_ylim}: i64):"));
+    st.nursery_cache = Some(NurseryCursorCache {
+        ds_name: ds_name.to_owned(),
+        young_ptr: fast_yp.clone(),
+        young_limit: fast_ylim,
+    });
     let hdr_ptr = st.fresh_val();
     st.lines.push(format!(
         "    {hdr_ptr} = llvm.inttoptr {fast_yp} : i64 to !llvm.ptr"
@@ -1739,6 +2026,59 @@ type GenericOpView<'a> = (
     &'a [(String, MlirAttr)],
 );
 
+/// Returns `true` if `op_name` is a pure/local/bump-allocation operation that safely keeps
+/// [`FnEmitState::nursery_cache`] pinned in SSA registers without flushing `young_ptr` to `ds[0]`.
+///
+/// # Arguments
+/// * `op_name` - Generic operation name.
+///
+/// # Returns
+/// `true` when `op_name` cannot trigger non-bump GC, calls, exceptions, or `caml_modify` checks.
+fn preserves_pinned_nursery_cursor(op_name: &str) -> bool {
+    matches!(
+        op_name,
+        "arith.constant"
+            | "builtin.unrealized_conversion_cast"
+            | "oml.tag_int"
+            | "oml.untag_int"
+            | "oml.make_header"
+            | "oml.is_immediate"
+            | "oml.is_block"
+            | "oml.header_tag"
+            | "oml.header_wosize"
+            | "oml.load_field"
+            | "oml.store_init"
+            | "oml.box_float"
+            | "oml.unbox_float"
+            | "oml.alloc_small"
+            | "oml.alloc_closure"
+            | "oml.alloc_stack_block"
+            | "oml.frametable_anchor"
+            | "llvm.add"
+            | "llvm.sub"
+            | "llvm.mul"
+            | "llvm.and"
+            | "llvm.or"
+            | "llvm.xor"
+            | "llvm.shl"
+            | "llvm.lshr"
+            | "llvm.ashr"
+            | "llvm.icmp"
+            | "llvm.fcmp"
+            | "llvm.fadd"
+            | "llvm.fsub"
+            | "llvm.fmul"
+            | "llvm.fdiv"
+            | "llvm.fneg"
+            | "llvm.bitcast"
+            | "llvm.sitofp"
+            | "llvm.fptosi"
+            | "llvm.zext"
+            | "llvm.sext"
+            | "llvm.trunc"
+    )
+}
+
 /// Lowers constants, casts, immediate bit tagging, and GC header inspection ops to `llvm` dialect.
 ///
 /// # Arguments
@@ -1757,6 +2097,9 @@ fn emit_generic_llvm_op(
     op: GenericOpView<'_>,
 ) {
     let (op_name, operands, results, attrs) = op;
+    if !preserves_pinned_nursery_cursor(op_name) {
+        st.flush_nursery_cursor();
+    }
 
     match op_name {
         "arith.constant" => emit_arith_const_llvm(st, results, attrs),
@@ -1907,6 +2250,31 @@ fn emit_conversion_cast_llvm(
     let src = oml_op_at(operands, 0);
     let res = oml_op_at(results, 0);
     if let Some(MlirAttr::Str(sym)) = find_attr(attrs, "sym_name") {
+        st.orig_fn_syms.insert(res.id, sym.clone());
+        let vt = st.val_ty();
+        if let (Some(MlirAttr::I64(u_ar)), Some(MlirAttr::I64(u_caps)), Some(MlirAttr::I64(u_rel))) = (
+            find_attr(attrs, "uniform_clos_arity"),
+            find_attr(attrs, "uniform_clos_caps"),
+            find_attr(attrs, "uniform_clos_rel_env"),
+        ) && let Some(ushim) = mctx.try_ensure_uniform_closure_shim(
+            sym,
+            (*u_ar, usize::try_from(*u_caps).unwrap_or(0), *u_rel),
+            vt,
+            &st.gc_leaf_fns,
+        ) {
+            st.known_c_syms.insert(res.id, ushim.clone());
+            let ptr_v = st.fresh_val();
+            st.lines.push(format!(
+                "    {ptr_v} = llvm.mlir.addressof @{ushim} : !llvm.ptr"
+            ));
+            let dst_ty = st.preferred_ssa_ty(res, plan);
+            let coerced = st.coerce_ssa(ptr_v, "!llvm.ptr", dst_ty);
+            st.define_typed(res.id, coerced, dst_ty, plan);
+            return;
+        }
+        if st.closure_only_c_ptrs.contains(&res.id) {
+            return;
+        }
         let addr_sym = if mctx.module_fns.contains_key(sym)
             && mctx.fn_cconvs.get(sym) == Some(&LlvmCallingConv::TailCc)
         {
@@ -2247,7 +2615,11 @@ fn emit_heap_and_barrier_llvm_op(
                 .push(format!("    llvm.store {vv}, {fptr} : {vt}, {ptr_ty}"));
         }
         "oml.caml_modify" => {
-            emit_caml_modify_llvm(mctx, st, plan, site_key, operands);
+            if plan.immediates.contains(&oml_op_at(operands, 3).id) {
+                emit_caml_modify_imm_llvm(mctx, st, operands);
+            } else {
+                emit_caml_modify_llvm(mctx, st, plan, site_key, operands);
+            }
         }
         "oml.poll_safepoint" => {
             emit_poll_safepoint_llvm(mctx, st, plan, site_key, operands);
@@ -2256,8 +2628,9 @@ fn emit_heap_and_barrier_llvm_op(
     }
 }
 
-/// Expands `oml.caml_modify(%ds, %blk, %idx, %val)` into an inline immediate/nursery fast-path store
-/// with a cold `@caml_modify` slow-path block when major-heap SATB or remembered-set tracking may apply.
+/// Expands `oml.caml_modify(%ds, %blk, %idx, %val)` into an inline nursery / double-immediate
+/// fast-path store, calling `@caml_modify` whenever `fptr` is outside the young nursery and either
+/// `old_val` (for Yuasa SATB deletion shading) or `new_val` (for `DomainRefTable`) is a heap block.
 ///
 /// # Arguments
 /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -2282,22 +2655,30 @@ fn emit_caml_modify_llvm(
     let ds_v = st.use_val(ds_s);
     let vv = st.use_as_val_ty(v_s);
     let new_i = st.coerce_ssa(vv.clone(), vt, "i64");
-    let new_imm = st.fresh_val();
+    let check_imm_b = st.fresh_block();
     let fast_b = st.fresh_block();
-    let young_b = st.fresh_block();
     let slow_b = st.fresh_block();
     let cont_b = st.fresh_block();
 
-    st.lines
-        .push(format!("    {new_imm} = llvm.trunc {new_i} : i64 to i1"));
-    st.lines.push(format!(
-        "    llvm.cond_br {new_imm} weights([2000, 1]), {fast_b}, {young_b}"
-    ));
-
-    st.lines.push(format!("  {young_b}:"));
     let dst_y = emit_caml_modify_nursery_check_llvm(st, &ds_v, (&fptr, ptr_ty));
     st.lines.push(format!(
-        "    llvm.cond_br {dst_y} weights([2000, 1]), {fast_b}, {slow_b}"
+        "    llvm.cond_br {dst_y} weights([2000, 1]), {fast_b}, {check_imm_b}"
+    ));
+
+    st.lines.push(format!("  {check_imm_b}:"));
+    let old_v = st.fresh_val();
+    st.lines
+        .push(format!("    {old_v} = llvm.load {fptr} : {ptr_ty} -> {vt}"));
+    let old_i = st.coerce_ssa(old_v, vt, "i64");
+    let both_and = st.fresh_val();
+    let both_imm = st.fresh_val();
+    st.lines
+        .push(format!("    {both_and} = llvm.and {old_i}, {new_i} : i64"));
+    st.lines.push(format!(
+        "    {both_imm} = llvm.trunc {both_and} : i64 to i1"
+    ));
+    st.lines.push(format!(
+        "    llvm.cond_br {both_imm} weights([2000, 1]), {fast_b}, {slow_b}"
     ));
 
     st.lines.push(format!("  {fast_b}:"));
@@ -2314,6 +2695,55 @@ fn emit_caml_modify_llvm(
 
     st.lines.push(format!("  {cont_b}:"));
     st.post_safepoint(plan, site_key);
+}
+
+/// Expands `oml.caml_modify_imm(%ds, %blk, %idx, %imm_val)` for provably immediate `new_val`:
+/// shades `old_val` via leaf `@olang_rt_shade_old_if_marking` when overwriting a major-heap pointer
+/// slot during concurrent SATB marking, then performs a direct `llvm.store`.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `operands` - `[domain, blk, idx, imm_val]`.
+fn emit_caml_modify_imm_llvm(mctx: &mut ModuleEmitCtx, st: &mut FnEmitState, operands: &[SsaVal]) {
+    let ds_s = oml_op_at(operands, 0);
+    let b_s = oml_op_at(operands, 1);
+    let i_s = oml_op_at(operands, 2);
+    let v_s = oml_op_at(operands, 3);
+    let (fptr, ptr_ty) = emit_field_gep(st, b_s, i_s);
+    let vt = st.val_ty();
+    mctx.require_rt_fn("olang_rt_shade_old_if_marking", &[vt], None);
+    let ds_v = st.use_val(ds_s);
+    let vv = st.use_as_val_ty(v_s);
+    let old_v = st.fresh_val();
+    st.lines
+        .push(format!("    {old_v} = llvm.load {fptr} : {ptr_ty} -> {vt}"));
+    let old_i = st.coerce_ssa(old_v.clone(), vt, "i64");
+    let old_imm = st.fresh_val();
+    let nursery_b = st.fresh_block();
+    let shade_b = st.fresh_block();
+    let store_b = st.fresh_block();
+    st.lines
+        .push(format!("    {old_imm} = llvm.trunc {old_i} : i64 to i1"));
+    st.lines.push(format!(
+        "    llvm.cond_br {old_imm} weights([2000, 1]), {store_b}, {nursery_b}"
+    ));
+
+    st.lines.push(format!("  {nursery_b}:"));
+    let dst_y = emit_caml_modify_nursery_check_llvm(st, &ds_v, (&fptr, ptr_ty));
+    st.lines.push(format!(
+        "    llvm.cond_br {dst_y} weights([2000, 1]), {store_b}, {shade_b}"
+    ));
+
+    st.lines.push(format!("  {shade_b}:"));
+    st.lines.push(format!(
+        "    llvm.call @olang_rt_shade_old_if_marking({old_v}) : ({vt}) -> ()"
+    ));
+    st.lines.push(format!("    llvm.br {store_b}"));
+
+    st.lines.push(format!("  {store_b}:"));
+    st.lines
+        .push(format!("    llvm.store {vv}, {fptr} : {vt}, {ptr_ty}"));
 }
 
 /// Emits `[young_start, young_end)` residency check on `fptr` inside `young_b`.
@@ -3048,6 +3478,43 @@ fn try_emit_self_tail_loop_br(st: &mut FnEmitState, call_operands: &[SsaVal]) ->
     true
 }
 
+/// Resolves a 0-capture `code_sym` + `arity` into its deduplicated `@__olang_static_clos_<idx>` global symbol.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `code_sym` - Target code symbol name.
+/// * `arity` - Uncurried closure parameter arity.
+///
+/// # Returns
+/// Static closure global symbol name.
+fn resolve_static_closure_global_sym(
+    mctx: &mut ModuleEmitCtx,
+    st: &FnEmitState,
+    code_sym: &str,
+    arity: i64,
+) -> String {
+    let vt = st.val_ty();
+    let (effective_code_sym, is_uniform) = if let Some(ushim) =
+        mctx.try_ensure_uniform_closure_shim(code_sym, (arity, 0, 2), vt, &st.gc_leaf_fns)
+    {
+        (ushim, true)
+    } else if resolve_callee_cconv(code_sym, &mctx.fn_cconvs) == LlvmCallingConv::TailCc {
+        (
+            mctx.ensure_ccc_shim_for_module_fn(code_sym, &st.gc_leaf_fns),
+            false,
+        )
+    } else {
+        (code_sym.to_owned(), false)
+    };
+    let tagged_arity = if is_uniform {
+        arity | (1_i64 << 61)
+    } else {
+        arity
+    };
+    mctx.alloc_static_closure_global(effective_code_sym, tagged_arity)
+}
+
 /// Emits a static read-only `@__olang_static_clos_<idx>` field-0 pointer reference.
 ///
 /// # Arguments
@@ -3065,21 +3532,30 @@ fn emit_static_closure_ref_llvm(
     code_sym: &str,
     arity: i64,
 ) {
+    let clos_sym = resolve_static_closure_global_sym(mctx, st, code_sym, arity);
+    emit_global_block_field0_ref(st, plan, res_id, &clos_sym);
+}
+
+/// Emits `addressof @<sym> + 8` (`Field 0` of a static constant block) into `res_id`.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `res_id` - Destination SSA ID.
+/// * `sym` - Static global block symbol name.
+fn emit_global_block_field0_ref(
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    res_id: u32,
+    sym: &str,
+) {
     let vt = st.val_ty();
-    let effective_code_sym =
-        if resolve_callee_cconv(code_sym, &mctx.fn_cconvs) == LlvmCallingConv::TailCc {
-            mctx.ensure_ccc_closure_shim(code_sym, (arity, 0), vt, &st.gc_leaf_fns)
-        } else {
-            code_sym.to_owned()
-        };
-    let clos_sym = mctx.alloc_static_closure_global(effective_code_sym, arity);
     let p = st.fresh_val();
     let base_i = st.fresh_val();
     let c8 = st.fresh_val();
     let fld0 = st.fresh_val();
-    st.lines.push(format!(
-        "    {p} = llvm.mlir.addressof @{clos_sym} : !llvm.ptr"
-    ));
+    st.lines
+        .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
     st.lines.push(format!(
         "    {base_i} = llvm.ptrtoint {p} : !llvm.ptr to i64"
     ));
@@ -3089,6 +3565,81 @@ fn emit_static_closure_ref_llvm(
         .push(format!("    {fld0} = llvm.add {base_i}, {c8} : i64"));
     let coerced = st.coerce_ssa(fld0, "i64", vt);
     st.define_typed(res_id, coerced, vt, plan);
+}
+
+/// Resolves the `(code_ptr_ssa, is_uniform_clos)` pair for [`emit_alloc_closure_llvm`].
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `code_s` - Closure code-pointer [`SsaVal`].
+/// * `ar_s` - Closure arity/packed-info [`SsaVal`].
+/// * `env_len` - Number of trailing environment words passed to `oml.alloc_closure`.
+///
+/// # Returns
+/// Pair `(code_ptr_ssa_name, uses_uniform_abi)`.
+fn resolve_closure_code_ptr_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    code_s: SsaVal,
+    ar_s: SsaVal,
+    env_len: usize,
+) -> (String, bool) {
+    let vt = st.val_ty();
+    let orig_sym_opt = st
+        .orig_fn_syms
+        .get(&code_s.id)
+        .or_else(|| st.known_c_syms.get(&code_s.id))
+        .cloned();
+    if let Some(ref orig_sym) = orig_sym_opt
+        && let Some(&ar_packed) = st.const_i64.get(&ar_s.id)
+        && ar_packed > 0
+    {
+        let packed_env_start = ar_packed >> 32;
+        let (arity_k, num_caps, rel_env_start) = if packed_env_start >= 2 {
+            let infix_pad = usize::try_from(packed_env_start.saturating_sub(2)).unwrap_or(0);
+            (
+                ar_packed & 0xFFFF_FFFF,
+                env_len.saturating_sub(infix_pad),
+                packed_env_start,
+            )
+        } else {
+            (ar_packed, env_len, 2)
+        };
+        if let Some(shim_sym) = mctx.try_ensure_uniform_closure_shim(
+            orig_sym,
+            (arity_k, num_caps, rel_env_start),
+            vt,
+            &st.gc_leaf_fns,
+        ) {
+            let pv = st.fresh_val();
+            st.lines.push(format!(
+                "    {pv} = llvm.mlir.addressof @{shim_sym} : !llvm.ptr"
+            ));
+            return (pv, true);
+        }
+    }
+    if let Some(orig_sym) = orig_sym_opt
+        && st.closure_only_c_ptrs.contains(&code_s.id)
+    {
+        let addr_sym = if mctx.module_fns.contains_key(&orig_sym)
+            && mctx.fn_cconvs.get(&orig_sym) == Some(&LlvmCallingConv::TailCc)
+        {
+            mctx.ensure_ccc_shim_for_module_fn(&orig_sym, &st.gc_leaf_fns)
+        } else {
+            if !mctx.module_fns.contains_key(&orig_sym) && !mctx.extern_fns.contains_key(&orig_sym)
+            {
+                mctx.extern_globals.insert(orig_sym.clone());
+            }
+            orig_sym
+        };
+        let pv = st.fresh_val();
+        st.lines.push(format!(
+            "    {pv} = llvm.mlir.addressof @{addr_sym} : !llvm.ptr"
+        ));
+        return (pv, false);
+    }
+    (st.use_as_ty(code_s, "!llvm.ptr"), false)
 }
 
 /// Lowers `oml.alloc_closure` inline bump allocation and code/arity/environment initialization.
@@ -3120,27 +3671,9 @@ fn emit_alloc_closure_llvm(
     let env_ops = operands.get(4..).unwrap_or_default();
     let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
     let hdr_v = st.use_as_i64(hdr_s);
-    let code_v = if let Some(orig_sym) = st
-        .known_c_syms
-        .get(&code_s.id)
-        .filter(|s| !s.starts_with("__olang_cshim_") && is_ocmx_direct_tailcc_symbol(s))
-        .cloned()
-    {
-        let ar_k = st.const_i64.get(&ar_s.id).copied().unwrap_or(1);
-        let shim_sym = mctx.ensure_ccc_closure_shim(
-            &orig_sym,
-            (ar_k, env_ops.len()),
-            st.val_ty(),
-            &st.gc_leaf_fns,
-        );
-        let pv = st.fresh_val();
-        st.lines.push(format!(
-            "    {pv} = llvm.mlir.addressof @{shim_sym} : !llvm.ptr"
-        ));
-        pv
-    } else {
-        st.use_as_ty(code_s, "!llvm.ptr")
-    };
+    let vt = st.val_ty();
+    let (code_v, is_uniform_clos) =
+        resolve_closure_code_ptr_llvm(mctx, st, code_s, ar_s, env_ops.len());
     let ar_v = st.use_as_i64(ar_s);
     let total_words = i64::try_from(env_ops.len()).unwrap_or(0).saturating_add(3);
     let byte_sz = total_words.saturating_mul(8);
@@ -3149,7 +3682,6 @@ fn emit_alloc_closure_llvm(
         "    {bsz_v} = llvm.mlir.constant({byte_sz} : i64) : i64"
     ));
     let cl_blk = emit_inline_bump_alloc(mctx, st, plan, site_key, &ds_v, &bsz_v, &hdr_v);
-    let vt = st.val_ty();
     let code_int = st.fresh_val();
     st.lines.push(format!(
         "    {code_int} = llvm.ptrtoint {code_v} : !llvm.ptr to i64"
@@ -3167,14 +3699,28 @@ fn emit_alloc_closure_llvm(
         .push(format!("    llvm.store {code_int}, {bptr} : i64, {ptr_ty}"));
     let idx1 = st.fresh_val();
     let ar_shl = st.fresh_val();
-    let ar_imm = st.fresh_val();
+    let ar_imm_base = st.fresh_val();
     let p1 = st.fresh_val();
     st.lines
         .push(format!("    {idx1} = llvm.mlir.constant(1 : i64) : i64"));
     st.lines
         .push(format!("    {ar_shl} = llvm.shl {ar_v}, {idx1} : i64"));
-    st.lines
-        .push(format!("    {ar_imm} = llvm.or {ar_shl}, {idx1} : i64"));
+    st.lines.push(format!(
+        "    {ar_imm_base} = llvm.or {ar_shl}, {idx1} : i64"
+    ));
+    let ar_imm = if is_uniform_clos {
+        let ubit = st.fresh_val();
+        let tagged = st.fresh_val();
+        st.lines.push(format!(
+            "    {ubit} = llvm.mlir.constant({UNIFORM_CLOS_ABI_TAG_I64} : i64) : i64"
+        ));
+        st.lines.push(format!(
+            "    {tagged} = llvm.or {ar_imm_base}, {ubit} : i64"
+        ));
+        tagged
+    } else {
+        ar_imm_base
+    };
     st.lines.push(format!(
         "    {p1} = llvm.getelementptr {bptr}[{idx1}] : ({ptr_ty}, i64) -> {ptr_ty}, i64"
     ));
@@ -3201,50 +3747,23 @@ fn emit_alloc_closure_llvm(
     st.define_typed(res.id, cl_blk, vt, plan);
 }
 
-/// Emits the header, `Closure_tag`, `closinfo` arity, and non-null `code_ptr` guard block for
-/// [`emit_inline_apply_fast_path`].
+/// Loads `(h_raw, cl_ptr, ptr_ty)` from closure block `(cl_val, cl_i64)` under active pointer representation.
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
-/// * `cl_pair` - Pair `(cl_val, cl_i64)` holding the closure as `val_ty()` and `i64`.
-/// * `consts` - Pair `(c0, c1)` of `0 : i64` and `1 : i64` SSA names.
-/// * `expected_closinfo` - Expected `closinfo` immediate `((arity << 1) | 1)`.
-/// * `labels` - Pair `(dispatch_lbl, slow_lbl)` block labels.
+/// * `cl_val` - Closure SSA name in `st.val_ty()`.
+/// * `cl_i64` - Closure SSA name in `i64`.
 ///
 /// # Returns
-/// Tuple `(cl_ptr, h_raw, code_w, ptr_ty)` SSA names and pointer type for capture-count dispatch.
-fn emit_apply_hdr_check_block(
+/// Triple `(h_raw_ssa, cl_ptr_ssa, ptr_ty_str)`.
+fn load_closure_header_and_ptr(
     st: &mut FnEmitState,
-    cl_pair: (&str, &str),
-    consts: (&str, &str),
-    expected_closinfo: i64,
-    labels: (&str, &str),
-) -> (String, String, String, &'static str) {
-    let (cl_val, cl_i64) = cl_pair;
-    let (c0, c1) = consts;
-    let (dispatch_lbl, slow_lbl) = labels;
-    let (c255, c247, c_ar) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
-    let (h_ptr, h_raw, tag_b, tag_ok) = (
-        st.fresh_val(),
-        st.fresh_val(),
-        st.fresh_val(),
-        st.fresh_val(),
-    );
-    let (info_ptr, info_w, ar_ok, code_w) = (
-        st.fresh_val(),
-        st.fresh_val(),
-        st.fresh_val(),
-        st.fresh_val(),
-    );
-    let (code_nz, tag_and_ar, fast_ok) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
-    st.lines
-        .push(format!("    {c255} = llvm.mlir.constant(255 : i64) : i64"));
-    st.lines
-        .push(format!("    {c247} = llvm.mlir.constant(247 : i64) : i64"));
-    st.lines.push(format!(
-        "    {c_ar} = llvm.mlir.constant({expected_closinfo} : i64) : i64"
-    ));
-    let (cl_ptr, ptr_ty) = if st.val_ty() == "!llvm.ptr<1>" {
+    cl_val: &str,
+    cl_i64: &str,
+) -> (String, String, &'static str) {
+    let h_ptr = st.fresh_val();
+    let h_raw = st.fresh_val();
+    if st.val_ty() == "!llvm.ptr<1>" {
         let neg1 = st.fresh_val();
         st.lines
             .push(format!("    {neg1} = llvm.mlir.constant(-1 : i64) : i64"));
@@ -3254,7 +3773,7 @@ fn emit_apply_hdr_check_block(
         st.lines.push(format!(
             "    {h_raw} = llvm.load {h_ptr} : !llvm.ptr<1> -> i64"
         ));
-        (cl_val.to_owned(), "!llvm.ptr<1>")
+        (h_raw, cl_val.to_owned(), "!llvm.ptr<1>")
     } else {
         let c8 = st.fresh_val();
         let h_addr = st.fresh_val();
@@ -3272,12 +3791,75 @@ fn emit_apply_hdr_check_block(
         st.lines.push(format!(
             "    {bp} = llvm.inttoptr {cl_i64} : i64 to !llvm.ptr"
         ));
-        (bp, "!llvm.ptr")
-    };
+        (h_raw, bp, "!llvm.ptr")
+    }
+}
+
+/// Emits the header (`Closure_tag` / `Infix_tag`), uniform `closinfo` arity, and non-null `code_ptr`
+/// guard block for [`emit_inline_apply_fast_path`].
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `cl_pair` - Pair `(cl_val, cl_i64)` holding the closure as `val_ty()` and `i64`.
+/// * `consts` - Pair `(c0, c1)` of `0 : i64` and `1 : i64` SSA names.
+/// * `expected_closinfo` - Expected uniform `closinfo` word `UNIFORM_CLOS_ABI_TAG_I64 | ((arity << 1) | 1)`.
+/// * `labels` - Pair `(dispatch_lbl, slow_lbl)` block labels.
+///
+/// # Returns
+/// Loaded `code_w` (`i64`) SSA name for single-branch uniform indirect dispatch.
+fn emit_apply_hdr_check_block(
+    st: &mut FnEmitState,
+    cl_pair: (&str, &str),
+    consts: (&str, &str),
+    expected_closinfo: i64,
+    labels: (&str, &str),
+) -> String {
+    let (cl_val, cl_i64) = cl_pair;
+    let (c0, c1) = consts;
+    let (dispatch_lbl, slow_lbl) = labels;
+    let (c255, c247, c_not2, c_ar, c_ar_mask) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    let (tag_b, tag_diff, tag_masked, tag_ok) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    let (info_ptr, info_w, info_masked, ar_ok, code_w) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    let (code_nz, tag_and_ar, fast_ok) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
+    st.lines
+        .push(format!("    {c255} = llvm.mlir.constant(255 : i64) : i64"));
+    st.lines
+        .push(format!("    {c247} = llvm.mlir.constant(247 : i64) : i64"));
+    st.lines
+        .push(format!("    {c_not2} = llvm.mlir.constant(-3 : i64) : i64"));
+    st.lines.push(format!(
+        "    {c_ar} = llvm.mlir.constant({expected_closinfo} : i64) : i64"
+    ));
+    st.lines.push(format!(
+        "    {c_ar_mask} = llvm.mlir.constant({UNIFORM_CLOS_ARITY_MASK_I64} : i64) : i64"
+    ));
+    let (h_raw, cl_ptr, ptr_ty) = load_closure_header_and_ptr(st, cl_val, cl_i64);
     st.lines
         .push(format!("    {tag_b} = llvm.and {h_raw}, {c255} : i64"));
+    st.lines
+        .push(format!("    {tag_diff} = llvm.sub {tag_b}, {c247} : i64"));
     st.lines.push(format!(
-        r#"    {tag_ok} = llvm.icmp "eq" {tag_b}, {c247} : i64"#
+        "    {tag_masked} = llvm.and {tag_diff}, {c_not2} : i64"
+    ));
+    st.lines.push(format!(
+        r#"    {tag_ok} = llvm.icmp "eq" {tag_masked}, {c0} : i64"#
     ));
     st.lines.push(format!(
         "    {info_ptr} = llvm.getelementptr {cl_ptr}[{c1}] : ({ptr_ty}, i64) -> {ptr_ty}, i64"
@@ -3286,7 +3868,10 @@ fn emit_apply_hdr_check_block(
         "    {info_w} = llvm.load {info_ptr} : {ptr_ty} -> i64"
     ));
     st.lines.push(format!(
-        r#"    {ar_ok} = llvm.icmp "eq" {info_w}, {c_ar} : i64"#
+        "    {info_masked} = llvm.and {info_w}, {c_ar_mask} : i64"
+    ));
+    st.lines.push(format!(
+        r#"    {ar_ok} = llvm.icmp "eq" {info_masked}, {c_ar} : i64"#
     ));
     st.lines.push(format!(
         "    {code_w} = llvm.load {cl_ptr} : {ptr_ty} -> i64"
@@ -3303,111 +3888,65 @@ fn emit_apply_hdr_check_block(
     st.lines.push(format!(
         "    llvm.cond_br {fast_ok}, {dispatch_lbl}, {slow_lbl}"
     ));
-    (cl_ptr, h_raw, code_w, ptr_ty)
+    code_w
 }
 
-/// Maximum captured environment word count (`0..=4`, `wosize == 2..=6`) dispatched inline
-/// before falling back to `@olang_rt_apply1..4`.
-const MAX_INLINE_APPLY_CAPTURES: usize = 4;
-
-/// Emits `0..=4`-capture inline indirect call arms (`wosize == 2..=6`) for [`emit_inline_apply_fast_path`].
+/// Emits the single-branch uniform `(ds, clos_ptr, arg_0, ..., arg_{N-1})` indirect call block
+/// for [`emit_inline_apply_fast_path`] (`1` `call_indirect` signature per arity on WebAssembly).
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
-/// * `labels` - Tuple `(dispatch_lbl, slow_lbl, done_lbl)` of fast/slow/merge block labels.
-/// * `hdr_vals` - Tuple `(cl_ptr, h_raw, code_w, ptr_ty)` from [`emit_apply_hdr_check_block`].
-/// * `ds_v` - Domain state `!llvm.ptr` SSA name.
+/// * `labels` - Pair `(dispatch_lbl, done_lbl)` of fast and merge block labels.
+/// * `code_w` - Loaded `code_ptr` (`i64`) SSA name from [`emit_apply_hdr_check_block`].
+/// * `ds_and_cl` - Pair `(ds_v, cl_val)` of `!llvm.ptr` domain state and `val_ty()` closure pointer.
 /// * `arg_vals` - Supplied argument `val_ty()` SSA names (`1..=4`).
 /// * `is_tail` - Whether the call site is in tail position.
-fn emit_inline_apply_capture_arms(
+fn emit_inline_uniform_apply_call(
     st: &mut FnEmitState,
-    labels: (&str, &str, &str),
-    hdr_vals: (&str, &str, &str, &'static str),
-    ds_v: &str,
+    labels: (&str, &str),
+    code_w: &str,
+    ds_and_cl: (&str, &str),
     arg_vals: &[String],
     is_tail: AttrFlag,
 ) {
     let vt = st.val_ty();
-    let (dispatch_lbl, slow_lbl, done_lbl) = labels;
-    let (cl_ptr, h_raw, code_w, ptr_ty) = hdr_vals;
+    let (dispatch_lbl, done_lbl) = labels;
+    let (ds_v, cl_val) = ds_and_cl;
     st.lines.push(format!("  {dispatch_lbl}:"));
-    let (c10, wosize, code_fn) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
-    st.lines
-        .push(format!("    {c10} = llvm.mlir.constant(10 : i64) : i64"));
-    st.lines
-        .push(format!("    {wosize} = llvm.lshr {h_raw}, {c10} : i64"));
+    let code_fn = st.fresh_val();
     st.lines.push(format!(
         "    {code_fn} = llvm.inttoptr {code_w} : i64 to !llvm.ptr"
     ));
-
-    for cap_k in 0_usize..=MAX_INLINE_APPLY_CAPTURES {
-        let hit_lbl = st.fresh_block();
-        let miss_lbl = if cap_k < MAX_INLINE_APPLY_CAPTURES {
-            st.fresh_block()
-        } else {
-            slow_lbl.to_owned()
-        };
-        let exp_wo = i64::try_from(cap_k.saturating_add(2)).unwrap_or(2);
-        let (c_wo, wo_eq) = (st.fresh_val(), st.fresh_val());
-        st.lines.push(format!(
-            "    {c_wo} = llvm.mlir.constant({exp_wo} : i64) : i64"
-        ));
-        st.lines.push(format!(
-            r#"    {wo_eq} = llvm.icmp "eq" {wosize}, {c_wo} : i64"#
-        ));
+    let mut all_call_args = Vec::with_capacity(arg_vals.len().saturating_add(2));
+    all_call_args.push(ds_v.to_owned());
+    all_call_args.push(cl_val.to_owned());
+    all_call_args.extend(arg_vals.iter().cloned());
+    let mut param_tys = Vec::with_capacity(all_call_args.len());
+    param_tys.push("!llvm.ptr");
+    param_tys.resize(all_call_args.len(), vt);
+    let arm_tail = format_tail_attr(
+        st,
+        LlvmCallingConv::Ccc,
+        GcLeafStatus::MayTriggerGc,
+        &param_tys,
+        Some(vt),
+        is_tail,
+    );
+    let fast_out = st.fresh_val();
+    st.lines.push(format!(
+        "    {fast_out} = llvm.call{arm_tail} {code_fn}({}) : !llvm.ptr, ({}) -> {vt}",
+        all_call_args.join(", "),
+        param_tys.join(", ")
+    ));
+    if arm_tail == " musttail" {
+        st.lines.push(format!("    llvm.return {fast_out} : {vt}"));
+    } else {
         st.lines
-            .push(format!("    llvm.cond_br {wo_eq}, {hit_lbl}, {miss_lbl}"));
-
-        st.lines.push(format!("  {hit_lbl}:"));
-        let mut all_call_args =
-            Vec::with_capacity(cap_k.saturating_add(arg_vals.len()).saturating_add(1));
-        all_call_args.push(ds_v.to_owned());
-        for cap_idx in 0..cap_k {
-            let slot_ofs = i64::try_from(cap_idx.saturating_add(2)).unwrap_or(2);
-            let (c_slot, cap_ptr, cap_val) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
-            st.lines.push(format!(
-                "    {c_slot} = llvm.mlir.constant({slot_ofs} : i64) : i64"
-            ));
-            st.lines.push(format!(
-                "    {cap_ptr} = llvm.getelementptr {cl_ptr}[{c_slot}] : ({ptr_ty}, i64) -> {ptr_ty}, i64"
-            ));
-            st.lines.push(format!(
-                "    {cap_val} = llvm.load {cap_ptr} : {ptr_ty} -> {vt}"
-            ));
-            all_call_args.push(cap_val);
-        }
-        all_call_args.extend(arg_vals.iter().cloned());
-        let mut param_tys = Vec::with_capacity(all_call_args.len());
-        param_tys.push("!llvm.ptr");
-        param_tys.resize(all_call_args.len(), vt);
-        let arm_tail = format_tail_attr(
-            st,
-            LlvmCallingConv::Ccc,
-            GcLeafStatus::MayTriggerGc,
-            &param_tys,
-            Some(vt),
-            is_tail,
-        );
-        let fast_out = st.fresh_val();
-        st.lines.push(format!(
-            "    {fast_out} = llvm.call{arm_tail} {code_fn}({}) : !llvm.ptr, ({}) -> {vt}",
-            all_call_args.join(", "),
-            param_tys.join(", ")
-        ));
-        if arm_tail == " musttail" {
-            st.lines.push(format!("    llvm.return {fast_out} : {vt}"));
-        } else {
-            st.lines
-                .push(format!("    llvm.br {done_lbl}({fast_out} : {vt})"));
-        }
-
-        if cap_k < MAX_INLINE_APPLY_CAPTURES {
-            st.lines.push(format!("  {miss_lbl}:"));
-        }
+            .push(format!("    llvm.br {done_lbl}({fast_out} : {vt})"));
     }
 }
 
-/// Emits the inline `0..=4`-capture exact-arity (`1..=4`) closure fast path falling back to `@olang_rt_apply1..4`.
+/// Emits the single-branch uniform exact-arity (`1..=4`) closure fast path falling back to `@olang_rt_apply1..4`.
 ///
 /// # Arguments
 /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -3471,8 +4010,9 @@ fn emit_inline_apply_fast_path(
         .push(format!("    llvm.cond_br {is_ptr}, {chk_lbl}, {slow_lbl}"));
 
     st.lines.push(format!("  {chk_lbl}:"));
-    let expected_closinfo = (i64::try_from(arg_vals.len()).unwrap_or(1) << 1) | 1;
-    let (cl_ptr, h_raw, code_w, ptr_ty) = emit_apply_hdr_check_block(
+    let expected_closinfo =
+        UNIFORM_CLOS_ABI_TAG_I64 | ((i64::try_from(arg_vals.len()).unwrap_or(1) << 1) | 1);
+    let code_w = emit_apply_hdr_check_block(
         st,
         (cl_val, cl_i64),
         (&c0, &c1),
@@ -3480,11 +4020,11 @@ fn emit_inline_apply_fast_path(
         (&dispatch_lbl, &slow_lbl),
     );
 
-    emit_inline_apply_capture_arms(
+    emit_inline_uniform_apply_call(
         st,
-        (&dispatch_lbl, &slow_lbl, &done_lbl),
-        (&cl_ptr, &h_raw, &code_w, ptr_ty),
-        ds_v,
+        (&dispatch_lbl, &done_lbl),
+        &code_w,
+        (ds_v, cl_val),
         arg_vals,
         is_tail,
     );
@@ -3668,6 +4208,7 @@ fn emit_fibers_and_atomics_llvm_op(
                 "    {out} = llvm.call @{rt_sym}({fv}, {fnv}, {av}) : (!llvm.ptr, {vt}, {vt}) -> {vt}"
             ));
             st.post_safepoint(plan, site_key);
+            st.refresh_domain_state_after_fiber_switch(mctx);
             st.define_typed(res.id, out, vt, plan);
         }
         "oml.perform_switch" | "oml.discontinue_fiber" | "oml.reperform_unhandled" => {
@@ -3688,6 +4229,7 @@ fn emit_fibers_and_atomics_llvm_op(
                 "    {out} = llvm.call @{rt_sym}({p0v}, {p1v}) : (!llvm.ptr, {vt}) -> {vt}"
             ));
             st.post_safepoint(plan, site_key);
+            st.refresh_domain_state_after_fiber_switch(mctx);
             st.define_typed(res.id, out, vt, plan);
         }
         _ => emit_atomics_llvm_op(mctx, st, plan, site_key, op),
@@ -3759,9 +4301,11 @@ fn emit_atomics_llvm_op(
             let des_s = oml_op_at(operands, 2);
             let (ptr, ptr_ty) = emit_atomic_cell_ptr(st, cell_s);
             let dv = st.use_as_val_ty(des_s);
+            let prev = st.fresh_val();
             st.lines.push(format!(
-                "    llvm.store {dv}, {ptr} atomic release {{alignment = 8 : i64}} : {vt}, {ptr_ty}"
+                "    {prev} = llvm.atomicrmw xchg {ptr}, {dv} acq_rel : {ptr_ty}, {vt}"
             ));
+            emit_post_atomic_write_barrier_llvm(mctx, st, (&ptr, ptr_ty), &prev, &dv);
         }
         "oml.atomic_field_store_rel" => {
             let b_s = oml_op_at(operands, 1);
@@ -3769,9 +4313,11 @@ fn emit_atomics_llvm_op(
             let des_s = oml_op_at(operands, 3);
             let (fptr, ptr_ty) = emit_field_gep(st, b_s, i_s);
             let dv = st.use_as_val_ty(des_s);
+            let prev = st.fresh_val();
             st.lines.push(format!(
-                "    llvm.store {dv}, {fptr} atomic release {{alignment = 8 : i64}} : {vt}, {ptr_ty}"
+                "    {prev} = llvm.atomicrmw xchg {fptr}, {dv} acq_rel : {ptr_ty}, {vt}"
             ));
+            emit_post_atomic_write_barrier_llvm(mctx, st, (&fptr, ptr_ty), &prev, &dv);
         }
         "oml.atomic_field_xchg_seqcst" => {
             let b_s = oml_op_at(operands, 1);
@@ -3784,10 +4330,11 @@ fn emit_atomics_llvm_op(
             st.lines.push(format!(
                 "    {prev} = llvm.atomicrmw xchg {fptr}, {dv} seq_cst : {ptr_ty}, {vt}"
             ));
+            emit_post_atomic_write_barrier_llvm(mctx, st, (&fptr, ptr_ty), &prev, &dv);
             st.define_typed(res.id, prev, vt, plan);
         }
         "oml.atomic_cas_seqcst" | "oml.atomic_field_cas_seqcst" => {
-            emit_atomic_cas_llvm(st, op_name, operands, results);
+            emit_atomic_cas_llvm(mctx, st, op_name, operands, results);
         }
         "oml.atomic_faa_seqcst" | "oml.atomic_field_faa_seqcst" => {
             emit_atomic_faa_llvm(st, plan, op_name, operands, results);
@@ -3796,14 +4343,59 @@ fn emit_atomics_llvm_op(
     }
 }
 
-/// Emits `llvm.cmpxchg ... seq_cst seq_cst` for `oml.atomic_cas_seqcst` and `oml.atomic_field_cas_seqcst`.
+/// Emits an inline double-immediate check (`((old_val & new_val) & 1) != 0`) after an atomic RMW,
+/// calling leaf `@olang_rt_atomic_write_barrier(slot_ptr, old_val, new_val)` only when at least one
+/// of `old_val` or `new_val` is a heap block pointer.
 ///
 /// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `slot` - `(slot_ptr_ssa, ptr_ty)` pair.
+/// * `old_v` - Replaced value SSA name (of `st.val_ty()`).
+/// * `new_v` - Stored value SSA name (of `st.val_ty()`).
+fn emit_post_atomic_write_barrier_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    slot: (&str, &'static str),
+    old_v: &str,
+    new_v: &str,
+) {
+    let (ptr_v, ptr_ty) = slot;
+    let vt = st.val_ty();
+    mctx.require_rt_fn("olang_rt_atomic_write_barrier", &[ptr_ty, vt, vt], None);
+    let old_i = st.coerce_ssa(old_v.to_owned(), vt, "i64");
+    let new_i = st.coerce_ssa(new_v.to_owned(), vt, "i64");
+    let both_and = st.fresh_val();
+    let both_imm = st.fresh_val();
+    let bar_b = st.fresh_block();
+    let cont_b = st.fresh_block();
+    st.lines
+        .push(format!("    {both_and} = llvm.and {old_i}, {new_i} : i64"));
+    st.lines.push(format!(
+        "    {both_imm} = llvm.trunc {both_and} : i64 to i1"
+    ));
+    st.lines.push(format!(
+        "    llvm.cond_br {both_imm} weights([2000, 1]), {cont_b}, {bar_b}"
+    ));
+    st.lines.push(format!("  {bar_b}:"));
+    st.lines.push(format!(
+        "    llvm.call @olang_rt_atomic_write_barrier({ptr_v}, {old_v}, {new_v}) : ({ptr_ty}, {vt}, {vt}) -> ()"
+    ));
+    st.lines.push(format!("    llvm.br {cont_b}"));
+    st.lines.push(format!("  {cont_b}:"));
+}
+
+/// Emits `llvm.cmpxchg ... seq_cst seq_cst` + post-success `@olang_rt_atomic_write_barrier` for
+/// `oml.atomic_cas_seqcst` and `oml.atomic_field_cas_seqcst`.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
 /// * `st` - Active [`FnEmitState`].
 /// * `op_name` - Atomic CAS operation name.
 /// * `operands` - Operation operands.
 /// * `results` - Single boolean result slice.
 fn emit_atomic_cas_llvm(
+    mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     op_name: &str,
     operands: &[SsaVal],
@@ -3827,12 +4419,20 @@ fn emit_atomic_cas_llvm(
     let dv = st.use_as_val_ty(des_s);
     let pair = st.fresh_val();
     let ok = st.fresh_val();
+    let chk_b = st.fresh_block();
+    let after_b = st.fresh_block();
     st.lines.push(format!(
         "    {pair} = llvm.cmpxchg {ptr_v}, {ev}, {dv} seq_cst seq_cst : {ptr_ty}, {vt}"
     ));
     st.lines.push(format!(
         "    {ok} = llvm.extractvalue {pair}[1] : !llvm.struct<({vt}, i1)>"
     ));
+    st.lines
+        .push(format!("    llvm.cond_br {ok}, {chk_b}, {after_b}"));
+    st.lines.push(format!("  {chk_b}:"));
+    emit_post_atomic_write_barrier_llvm(mctx, st, (&ptr_v, ptr_ty), &ev, &dv);
+    st.lines.push(format!("    llvm.br {after_b}"));
+    st.lines.push(format!("  {after_b}:"));
     let dst_ty = lower_oml_type_to_llvm_str_with_mode(res.ty, st.gc_mode);
     let out_v = st.coerce_ssa(ok, "i1", dst_ty);
     st.ssa_actual_tys.insert(res.id, dst_ty);
@@ -3953,12 +4553,12 @@ fn emit_c_call_noalloc_llvm(
         find_attr(attrs, "wasm_may_gc"),
         Some(MlirAttr::Flag(AttrFlag::Enabled))
     );
-    let wasm_imp = if let Some(MlirAttr::Str(m)) = find_attr(attrs, "wasm_import_module")
-        && let Some(MlirAttr::Str(n)) = find_attr(attrs, "wasm_import_name")
-    {
-        Some((m.clone(), n.clone()))
-    } else {
-        None
+    let wasm_imp = match (
+        find_attr(attrs, "wasm_import_module"),
+        find_attr(attrs, "wasm_import_name"),
+    ) {
+        (Some(MlirAttr::Str(m)), Some(MlirAttr::Str(n))) => Some((m.clone(), n.clone())),
+        _ => None,
     };
     let leaf = if may_gc {
         GcLeafAttr::MayCollect
@@ -3968,6 +4568,8 @@ fn emit_c_call_noalloc_llvm(
     if may_gc {
         st.pre_safepoint(mctx, plan, site_key);
     }
+    let join_args = arg_names.join(", ");
+    let join_tys = arg_tys.join(", ");
     if is_void {
         if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned() {
             mctx.register_extern_fn_full(
@@ -3979,16 +4581,12 @@ fn emit_c_call_noalloc_llvm(
                 wasm_imp,
             );
             st.lines.push(format!(
-                "    llvm.call @{sym}({}) : ({}) -> ()",
-                arg_names.join(", "),
-                arg_tys.join(", ")
+                "    llvm.call @{sym}({join_args}) : ({join_tys}) -> ()"
             ));
         } else {
             let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
             st.lines.push(format!(
-                "    llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> ()",
-                arg_names.join(", "),
-                arg_tys.join(", ")
+                "    llvm.call {fn_ptr}({join_args}) : !llvm.ptr, ({join_tys}) -> ()"
             ));
         }
         if may_gc {
@@ -4015,22 +4613,20 @@ fn emit_c_call_noalloc_llvm(
             wasm_imp,
         );
         st.lines.push(format!(
-            "    {out} = llvm.call @{sym}({}) : ({}) -> {ret_ty}",
-            arg_names.join(", "),
-            arg_tys.join(", ")
+            "    {out} = llvm.call @{sym}({join_args}) : ({join_tys}) -> {ret_ty}"
         ));
     } else {
         let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
         st.lines.push(format!(
-            "    {out} = llvm.call {fn_ptr}({}) : !llvm.ptr, ({}) -> {ret_ty}",
-            arg_names.join(", "),
-            arg_tys.join(", ")
+            "    {out} = llvm.call {fn_ptr}({join_args}) : !llvm.ptr, ({join_tys}) -> {ret_ty}"
         ));
     }
     if may_gc {
         st.post_safepoint(plan, site_key);
     }
-    st.define_typed(res.id, out, ret_ty, plan);
+    let dst_ty = st.preferred_ssa_ty(res, plan);
+    let coerced = st.coerce_ssa(out, ret_ty, dst_ty);
+    st.define_typed(res.id, coerced, dst_ty, plan);
 }
 
 /// Lowers `c_call_noalloc`, `c_call_gc`, exception traps, `const_block_global`, `frametable_anchor`,
@@ -4056,52 +4652,295 @@ fn emit_ffi_exn_and_scalar_llvm_op(
             emit_c_call_noalloc_llvm(mctx, st, plan, site_key, operands, results, attrs);
         }
         "oml.c_call_gc" => {
+            emit_c_call_gc_llvm(mctx, st, plan, site_key, operands, results);
+        }
+        _ => emit_exn_and_scalar_llvm_op(
+            mctx,
+            st,
+            (plan, site_key),
+            op_name,
+            operands,
+            results,
+            attrs,
+        ),
+    }
+}
+
+/// Lowers `oml.c_call_gc`, emitting direct `llvm.call @olang_global_*()` / `llvm.call @olang_prim_*(i64)`
+/// calls on the active OCaml fiber stack for cross-unit slot accessors and routing true C FFI functions
+/// through `@olang_rt_c_call_gc`.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Function [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `operands` - Operation operands `[domain_state, callee_ptr, args...]`.
+/// * `results` - Single `!oml.value` result slice.
+fn emit_c_call_gc_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    site_key: (usize, usize),
+    operands: &[SsaVal],
+    results: &[SsaVal],
+) {
+    let ds_s = oml_op_at(operands, 0);
+    let c_s = oml_op_at(operands, 1);
+    let res = oml_op_at(results, 0);
+    let vt = st.val_ty();
+    let ffi_operands = operands.get(2..).unwrap_or_default();
+    if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned()
+        && ((sym.starts_with("olang_global_") && ffi_operands.is_empty())
+            || (sym.starts_with("olang_prim_") && ffi_operands.len() == 1))
+    {
+        mctx.extern_globals.remove(&sym);
+        let out_i64 = st.fresh_val();
+        if ffi_operands.is_empty() {
+            mctx.register_extern_fn_full(
+                &sym,
+                &[],
+                Some("i64"),
+                GcLeafAttr::MayCollect,
+                LlvmCallingConv::Ccc,
+                None,
+            );
+            st.pre_safepoint(mctx, plan, site_key);
+            st.lines
+                .push(format!("    {out_i64} = llvm.call @{sym}() : () -> i64"));
+        } else {
+            let arg0 = st.use_as_i64(oml_op_at(ffi_operands, 0));
+            mctx.register_extern_fn_full(
+                &sym,
+                &["i64"],
+                Some("i64"),
+                GcLeafAttr::MayCollect,
+                LlvmCallingConv::Ccc,
+                None,
+            );
+            st.pre_safepoint(mctx, plan, site_key);
+            st.lines.push(format!(
+                "    {out_i64} = llvm.call @{sym}({arg0}) : (i64) -> i64"
+            ));
+        }
+        st.post_safepoint(plan, site_key);
+        let out = st.coerce_ssa(out_i64, "i64", vt);
+        st.define_typed(res.id, out, vt, plan);
+        return;
+    }
+    mctx.require_rt_fn(
+        "olang_rt_c_call_gc",
+        &["!llvm.ptr", "!llvm.ptr", "i64", "!llvm.ptr"],
+        Some(vt),
+    );
+    let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
+    let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
+    let param_count = i64::try_from(ffi_operands.len()).unwrap_or(0);
+    let count_ssa = st.fresh_val();
+    st.lines.push(format!(
+        "    {count_ssa} = llvm.mlir.constant({param_count} : i64) : i64"
+    ));
+    let stack_buf = st.scratch_arg_buf.clone().unwrap_or_default();
+    for (i, &a_s) in ffi_operands.iter().enumerate() {
+        let ic = st.fresh_val();
+        let ep = st.fresh_val();
+        st.lines
+            .push(format!("    {ic} = llvm.mlir.constant({i} : i64) : i64"));
+        st.lines.push(format!(
+            "    {ep} = llvm.getelementptr {stack_buf}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+        if st.actual_ty(a_s) == "!llvm.ptr<1>" {
+            let av = st.use_val(a_s);
+            st.lines.push(format!(
+                "    llvm.store {av}, {ep} : !llvm.ptr<1>, !llvm.ptr"
+            ));
+        } else {
+            let av = st.use_as_i64(a_s);
+            st.lines
+                .push(format!("    llvm.store {av}, {ep} : i64, !llvm.ptr"));
+        }
+    }
+    st.pre_safepoint(mctx, plan, site_key);
+    let out = st.fresh_val();
+    st.lines.push(format!(
+        "    {out} = llvm.call @olang_rt_c_call_gc({ds_v}, {fn_ptr}, {count_ssa}, {stack_buf}) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> {vt}"
+    ));
+    st.post_safepoint(plan, site_key);
+    st.define_typed(res.id, out, vt, plan);
+}
+
+/// Emits zero-allocation inline CFG `oml.push_exn_trap {inline_cfg = true}` (`@olang_rt_push_inline_exn_trap` + `@olang_rt_arch_setjmp`).
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan_site` - `(plan, site_key)` pair.
+/// * `ds_s` - `!oml.domain_state` [`SsaVal`].
+/// * `res` - Trap-token `i64` result [`SsaVal`].
+fn emit_inline_cfg_push_trap_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan_site: (&GcLivenessPlan, (usize, usize)),
+    ds_s: SsaVal,
+    res: SsaVal,
+) {
+    let (plan, site_key) = plan_site;
+    st.flush_nursery_cursor();
+    st.pre_safepoint(mctx, plan, site_key);
+    mctx.require_leaf_rt_fn(
+        "olang_rt_push_inline_exn_trap",
+        &["!llvm.ptr"],
+        Some("!llvm.ptr"),
+    );
+    mctx.require_leaf_rt_fn("olang_rt_arch_setjmp", &["!llvm.ptr"], Some("i64"));
+    let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
+    let (jmp_ptr, sj_rc, trap_i64, z0, is_unwind, one_v, tok) = (
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+        st.fresh_val(),
+    );
+    st.lines.push(format!(
+        "    {jmp_ptr} = llvm.call @olang_rt_push_inline_exn_trap({ds_v}) : (!llvm.ptr) -> !llvm.ptr"
+    ));
+    st.lines.push(format!(
+        "    {sj_rc} = llvm.call @olang_rt_arch_setjmp({jmp_ptr}) : (!llvm.ptr) -> i64"
+    ));
+    st.lines.push(format!(
+        "    {trap_i64} = llvm.ptrtoint {jmp_ptr} : !llvm.ptr to i64"
+    ));
+    st.lines
+        .push(format!("    {z0} = llvm.mlir.constant(0 : i64) : i64"));
+    st.lines.push(format!(
+        "    {is_unwind} = llvm.icmp \"ne\" {sj_rc}, {z0} : i64"
+    ));
+    st.lines
+        .push(format!("    {one_v} = llvm.mlir.constant(1 : i64) : i64"));
+    st.lines.push(format!(
+        "    {tok} = llvm.select {is_unwind}, {one_v}, {trap_i64} : i1, i64"
+    ));
+    st.active_trap_depth = st.active_trap_depth.saturating_add(1);
+    st.ssa_actual_tys.insert(res.id, "i64");
+    st.ssa_names.insert(res.id, tok);
+}
+
+/// Emits outlined `WebAssembly` `oml.wasm_{try_call,try_res,env_load,env_store}` operations.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan_site` - `(plan, site_key)` pair.
+/// * `op_name` - `"oml.wasm_*"` operation name.
+/// * `operands` - Operation operands.
+/// * `results` - Operation results.
+/// * `attrs` - Operation attributes.
+fn emit_wasm_inline_try_llvm_op(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan_site: (&GcLivenessPlan, (usize, usize)),
+    op_name: &str,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    attrs: &[(String, MlirAttr)],
+) {
+    let (plan, site_key) = plan_site;
+    let slot_i64 = match find_attr(attrs, "slot") {
+        Some(MlirAttr::I64(s)) => *s,
+        _ => 0,
+    };
+    let call_id = match find_attr(attrs, "call_id") {
+        Some(MlirAttr::I64(c)) => *c,
+        _ => 0,
+    };
+    match op_name {
+        "oml.wasm_try_call" => {
+            st.flush_nursery_cursor();
             let ds_s = oml_op_at(operands, 0);
-            let c_s = oml_op_at(operands, 1);
             let res = oml_op_at(results, 0);
-            let vt = st.val_ty();
+            let callee = match find_attr(attrs, "callee") {
+                Some(MlirAttr::SymRef(s)) => s.clone(),
+                _ => String::new(),
+            };
+            let env_ptr = st
+                .wasm_try_env_ptrs
+                .get(&call_id)
+                .cloned()
+                .unwrap_or_default();
+            for (idx, &op_s) in operands.iter().enumerate() {
+                let word = st.use_as_i64(op_s);
+                let (ic, ep) = (st.fresh_val(), st.fresh_val());
+                st.lines
+                    .push(format!("    {ic} = llvm.mlir.constant({idx} : i64) : i64"));
+                st.lines.push(format!(
+                    "    {ep} = llvm.getelementptr inbounds {env_ptr}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+                ));
+                st.lines
+                    .push(format!("    llvm.store {word}, {ep} : i64, !llvm.ptr"));
+            }
             mctx.require_rt_fn(
-                "olang_rt_c_call_gc",
-                &["!llvm.ptr", "!llvm.ptr", "i64", "!llvm.ptr"],
-                Some(vt),
+                "olang_rt_wasm_try_inline",
+                &["!llvm.ptr", "!llvm.ptr", "!llvm.ptr", "!llvm.ptr"],
+                Some("i64"),
             );
             let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
-            let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
-            let ffi_operands = operands.get(2..).unwrap_or_default();
-            let param_count = i64::try_from(ffi_operands.len()).unwrap_or(0);
-            let count_ssa = st.fresh_val();
+            let fn_ptr = st.fresh_val();
+            let null_p = st.fresh_val();
             st.lines.push(format!(
-                "    {count_ssa} = llvm.mlir.constant({param_count} : i64) : i64"
+                "    {fn_ptr} = llvm.mlir.addressof @{callee} : !llvm.ptr"
             ));
-            let stack_buf = st.scratch_arg_buf.clone().unwrap_or_default();
-            for (i, &a_s) in ffi_operands.iter().enumerate() {
-                let ic = st.fresh_val();
-                let ep = st.fresh_val();
-                st.lines
-                    .push(format!("    {ic} = llvm.mlir.constant({i} : i64) : i64"));
-                st.lines.push(format!(
-                    "    {ep} = llvm.getelementptr {stack_buf}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
-                ));
-                if st.actual_ty(a_s) == "!llvm.ptr<1>" {
-                    let av = st.use_val(a_s);
-                    st.lines.push(format!(
-                        "    llvm.store {av}, {ep} : !llvm.ptr<1>, !llvm.ptr"
-                    ));
-                } else {
-                    let av = st.use_as_i64(a_s);
-                    st.lines
-                        .push(format!("    llvm.store {av}, {ep} : i64, !llvm.ptr"));
-                }
-            }
+            st.lines
+                .push(format!("    {null_p} = llvm.mlir.zero : !llvm.ptr"));
             st.pre_safepoint(mctx, plan, site_key);
-            let out = st.fresh_val();
+            let (rc, z0, caught) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
             st.lines.push(format!(
-                "    {out} = llvm.call @olang_rt_c_call_gc({ds_v}, {fn_ptr}, {count_ssa}, {stack_buf}) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> {vt}"
+                "    {rc} = llvm.call @olang_rt_wasm_try_inline({ds_v}, {fn_ptr}, {env_ptr}, {null_p}) : (!llvm.ptr, !llvm.ptr, !llvm.ptr, !llvm.ptr) -> i64"
             ));
             st.post_safepoint(plan, site_key);
-            st.define_typed(res.id, out, vt, plan);
+            st.lines
+                .push(format!("    {z0} = llvm.mlir.constant(0 : i64) : i64"));
+            st.lines
+                .push(format!("    {caught} = llvm.icmp \"ne\" {rc}, {z0} : i64"));
+            st.define_typed(res.id, caught, "i1", plan);
         }
-        _ => emit_exn_and_scalar_llvm_op(mctx, st, plan, op_name, operands, results, attrs),
+        "oml.wasm_try_res" | "oml.wasm_env_load" => {
+            let res = oml_op_at(results, 0);
+            let base_ptr = if op_name == "oml.wasm_try_res" {
+                st.wasm_try_env_ptrs
+                    .get(&call_id)
+                    .cloned()
+                    .unwrap_or_default()
+            } else {
+                st.use_as_ty(oml_op_at(operands, 0), "!llvm.ptr")
+            };
+            let (ic, ep, raw_w) = (st.fresh_val(), st.fresh_val(), st.fresh_val());
+            st.lines.push(format!(
+                "    {ic} = llvm.mlir.constant({slot_i64} : i64) : i64"
+            ));
+            st.lines.push(format!(
+                "    {ep} = llvm.getelementptr inbounds {base_ptr}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+            ));
+            st.lines
+                .push(format!("    {raw_w} = llvm.load {ep} : !llvm.ptr -> i64"));
+            let dst_ty = lower_oml_type_to_llvm_str_with_mode(res.ty, st.gc_mode);
+            let out = st.coerce_ssa(raw_w, "i64", dst_ty);
+            st.define_typed(res.id, out, dst_ty, plan);
+        }
+        _ => {
+            let base_ptr = st.use_as_ty(oml_op_at(operands, 0), "!llvm.ptr");
+            let val_w = st.use_as_i64(oml_op_at(operands, 1));
+            let (ic, ep) = (st.fresh_val(), st.fresh_val());
+            st.lines.push(format!(
+                "    {ic} = llvm.mlir.constant({slot_i64} : i64) : i64"
+            ));
+            st.lines.push(format!(
+                "    {ep} = llvm.getelementptr inbounds {base_ptr}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+            ));
+            st.lines
+                .push(format!("    llvm.store {val_w}, {ep} : i64, !llvm.ptr"));
+        }
     }
 }
 
@@ -4110,7 +4949,7 @@ fn emit_ffi_exn_and_scalar_llvm_op(
 /// # Arguments
 /// * `mctx` - Module [`ModuleEmitCtx`].
 /// * `st` - Active [`FnEmitState`].
-/// * `plan` - Function [`GcLivenessPlan`].
+/// * `plan_site` - Function `(&GcLivenessPlan, (block_idx, op_idx))` pair.
 /// * `op_name` - Operation name string.
 /// * `operands` - Operation operands.
 /// * `results` - Operation results.
@@ -4118,37 +4957,67 @@ fn emit_ffi_exn_and_scalar_llvm_op(
 fn emit_exn_and_scalar_llvm_op(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
-    plan: &GcLivenessPlan,
+    plan_site: (&GcLivenessPlan, (usize, usize)),
     op_name: &str,
     operands: &[SsaVal],
     results: &[SsaVal],
     attrs: &[(String, MlirAttr)],
 ) {
+    let (plan, _) = plan_site;
     let vt = st.val_ty();
     match op_name {
         "oml.push_exn_trap" => {
             let ds_s = oml_op_at(operands, 0);
             let res = oml_op_at(results, 0);
-            mctx.require_leaf_rt_fn("olang_rt_push_exn_trap", &["!llvm.ptr"], Some("i64"));
-            let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
-            let tok = st.fresh_val();
-            st.lines.push(format!(
-                "    {tok} = llvm.call @olang_rt_push_exn_trap({ds_v}) : (!llvm.ptr) -> i64"
-            ));
-            st.active_trap_depth = st.active_trap_depth.saturating_add(1);
-            st.ssa_actual_tys.insert(res.id, "i64");
-            st.ssa_names.insert(res.id, tok);
+            if crate::inline_try::is_inline_cfg_trap_attrs(attrs) {
+                emit_inline_cfg_push_trap_llvm(mctx, st, plan_site, ds_s, res);
+            } else {
+                mctx.require_leaf_rt_fn("olang_rt_push_exn_trap", &["!llvm.ptr"], Some("i64"));
+                let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
+                let tok = st.fresh_val();
+                st.lines.push(format!(
+                    "    {tok} = llvm.call @olang_rt_push_exn_trap({ds_v}) : (!llvm.ptr) -> i64"
+                ));
+                st.active_trap_depth = st.active_trap_depth.saturating_add(1);
+                st.ssa_actual_tys.insert(res.id, "i64");
+                st.ssa_names.insert(res.id, tok);
+            }
         }
         "oml.pop_exn_trap" => {
             let ds_s = oml_op_at(operands, 0);
             let tok_s = oml_op_at(operands, 1);
-            mctx.require_leaf_rt_fn("olang_rt_pop_exn_trap", &["!llvm.ptr", "i64"], None);
             let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
             let tok_v = st.use_as_i64(tok_s);
-            st.lines.push(format!(
-                "    llvm.call @olang_rt_pop_exn_trap({ds_v}, {tok_v}) : (!llvm.ptr, i64) -> ()"
-            ));
+            if crate::inline_try::is_inline_cfg_trap_attrs(attrs) {
+                mctx.require_leaf_rt_fn(
+                    "olang_rt_release_inline_exn_trap",
+                    &["!llvm.ptr", "i64"],
+                    None,
+                );
+                st.lines.push(format!(
+                    "    llvm.call @olang_rt_release_inline_exn_trap({ds_v}, {tok_v}) : (!llvm.ptr, i64) -> ()"
+                ));
+            } else {
+                mctx.require_leaf_rt_fn("olang_rt_pop_exn_trap", &["!llvm.ptr", "i64"], None);
+                st.lines.push(format!(
+                    "    llvm.call @olang_rt_pop_exn_trap({ds_v}, {tok_v}) : (!llvm.ptr, i64) -> ()"
+                ));
+            }
             st.active_trap_depth = st.active_trap_depth.saturating_sub(1);
+        }
+        "oml.caught_exn" => {
+            let ds_s = oml_op_at(operands, 0);
+            let res = oml_op_at(results, 0);
+            mctx.require_leaf_rt_fn("olang_rt_take_caught_exn", &["!llvm.ptr"], Some(vt));
+            let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
+            let out = st.fresh_val();
+            st.lines.push(format!(
+                "    {out} = llvm.call @olang_rt_take_caught_exn({ds_v}) : (!llvm.ptr) -> {vt}"
+            ));
+            st.define_typed(res.id, out, vt, plan);
+        }
+        "oml.wasm_try_call" | "oml.wasm_try_res" | "oml.wasm_env_load" | "oml.wasm_env_store" => {
+            emit_wasm_inline_try_llvm_op(mctx, st, plan_site, op_name, operands, results, attrs);
         }
         "oml.raise_value" => {
             let ds_s = oml_op_at(operands, 0);
@@ -4168,50 +5037,80 @@ fn emit_exn_and_scalar_llvm_op(
             st.define_typed(res.id, out, vt, plan);
         }
         "oml.const_block_global" => {
-            let res = oml_op_at(results, 0);
-            let sym = match find_attr(attrs, "sym_name") {
-                Some(MlirAttr::Str(s)) => s.clone(),
-                _ => String::from("olang_const_global"),
-            };
-            if let Some(MlirAttr::Str(text)) = find_attr(attrs, "string_value") {
-                mctx.string_globals.insert(sym.clone(), text.clone());
-                let p = st.fresh_val();
-                let base_i = st.fresh_val();
-                let c8 = st.fresh_val();
-                let fld0 = st.fresh_val();
-                st.lines
-                    .push(format!("    {p} = llvm.mlir.addressof @{sym} : !llvm.ptr"));
-                st.lines.push(format!(
-                    "    {base_i} = llvm.ptrtoint {p} : !llvm.ptr to i64"
-                ));
-                st.lines
-                    .push(format!("    {c8} = llvm.mlir.constant(8 : i64) : i64"));
-                st.lines
-                    .push(format!("    {fld0} = llvm.add {base_i}, {c8} : i64"));
-                let coerced = st.coerce_ssa(fld0, "i64", vt);
-                st.define_typed(res.id, coerced, vt, plan);
-            } else {
-                let addr_sym = if mctx.fn_cconvs.get(&sym) == Some(&LlvmCallingConv::TailCc) {
-                    mctx.ensure_ccc_shim_for_module_fn(&sym, &st.gc_leaf_fns)
-                } else {
-                    if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
-                        mctx.extern_globals.insert(sym.clone());
-                    }
-                    sym
-                };
-                let p = st.fresh_val();
-                let iv = st.fresh_val();
-                st.lines.push(format!(
-                    "    {p} = llvm.mlir.addressof @{addr_sym} : !llvm.ptr"
-                ));
-                st.lines
-                    .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
-                let coerced = st.coerce_ssa(iv, "i64", vt);
-                st.define_typed(res.id, coerced, vt, plan);
-            }
+            emit_const_block_global_llvm(mctx, st, plan, oml_op_at(results, 0), attrs);
         }
         _ => emit_scalar_llvm_passthrough(st, op_name, operands, results, attrs),
     }
+}
+
+/// Lowers `oml.const_block_global` for static strings, shared per-class `@__olang_vtable_*` globals,
+/// and raw symbol/function address blocks.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `res` - Result [`SsaVal`].
+/// * `attrs` - Operation attributes.
+fn emit_const_block_global_llvm(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    res: SsaVal,
+    attrs: &[(String, MlirAttr)],
+) {
+    let vt = st.val_ty();
+    let sym = match find_attr(attrs, "sym_name") {
+        Some(MlirAttr::Str(s)) => s.clone(),
+        _ => String::from("olang_const_global"),
+    };
+    if let Some(MlirAttr::Str(text)) = find_attr(attrs, "string_value") {
+        mctx.string_globals.insert(sym.clone(), text.clone());
+        emit_global_block_field0_ref(st, plan, res.id, &sym);
+        return;
+    }
+    if let Some(MlirAttr::DenseI64Array(hashes)) = find_attr(attrs, "vtable_hashes") {
+        if !mctx.vtable_globals.contains_key(&sym) {
+            let syms_csv = match find_attr(attrs, "callees") {
+                Some(MlirAttr::Str(s)) => s.as_str(),
+                _ => "",
+            };
+            let arities: &[i64] = match find_attr(attrs, "vtable_arities") {
+                Some(MlirAttr::DenseI64Array(a)) => a.as_slice(),
+                _ => &[],
+            };
+            let code_syms: Vec<&str> = syms_csv.split(',').filter(|s| !s.is_empty()).collect();
+            let mut entries = Vec::with_capacity(hashes.len());
+            for (idx, &tag_hash) in hashes.iter().enumerate() {
+                if let Some(&csym) = code_syms.get(idx) {
+                    let ar = arities.get(idx).copied().unwrap_or(1);
+                    let clos_sym = resolve_static_closure_global_sym(mctx, st, csym, ar);
+                    entries.push((clos_sym, tag_hash));
+                }
+            }
+            mctx.vtable_globals.insert(sym.clone(), entries);
+        }
+        emit_global_block_field0_ref(st, plan, res.id, &sym);
+        return;
+    }
+    st.orig_fn_syms.insert(res.id, sym.clone());
+    let addr_sym = if mctx.fn_cconvs.get(&sym) == Some(&LlvmCallingConv::TailCc) {
+        mctx.ensure_ccc_shim_for_module_fn(&sym, &st.gc_leaf_fns)
+    } else {
+        if !mctx.module_fns.contains_key(&sym) && !mctx.extern_fns.contains_key(&sym) {
+            mctx.extern_globals.insert(sym.clone());
+        }
+        sym
+    };
+    let p = st.fresh_val();
+    let iv = st.fresh_val();
+    st.lines.push(format!(
+        "    {p} = llvm.mlir.addressof @{addr_sym} : !llvm.ptr"
+    ));
+    st.lines
+        .push(format!("    {iv} = llvm.ptrtoint {p} : !llvm.ptr to i64"));
+    let coerced = st.coerce_ssa(iv, "i64", vt);
+    st.define_typed(res.id, coerced, vt, plan);
 }
 
 /// Maps an `llvm.icmp` integer predicate code (`0..=9`) to its MLIR 23 mnemonic string.
@@ -4399,10 +5298,13 @@ fn collect_pre_safepoint_initialized_roots(
             }
         }
         for op in &entry_blk.ops {
-            if is_gc_safepoint_op(op, &plan.static_closures, gc_leaf_fns)
+            if is_gc_safepoint_op(op, &plan.static_closures, gc_leaf_fns, &plan.immediates)
                 || matches!(
                     op,
-                    OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. }
+                    OpKind::CfBr { .. }
+                        | OpKind::CfCondBr { .. }
+                        | OpKind::CfSwitch { .. }
+                        | OpKind::FuncReturn { .. }
                 )
             {
                 break;
@@ -4419,12 +5321,25 @@ fn collect_pre_safepoint_initialized_roots(
     pre_init
 }
 
+/// Placement policy for deferred `WasmLinearShadowStack` `CamlRootsBlock` linking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WasmPreheaderPolicy {
+    /// `work_block_idx` has zero incoming loop backedges; link directly at the top of `^bb{work_block_idx}`.
+    InlineAtWorkBlock,
+    /// `work_block_idx` is an inner loop header; synthesize `^wasm_roots_prehdr` on the `^bb0 -> ^bb{work_block_idx}` edge.
+    SynthesizeLoopPreheader,
+}
+
 /// Deferred `CamlRootsBlock` header initialization sunk to a dominating non-leaf block under `WasmLinearShadowStack`.
 struct DeferredWasmRootsLink {
     /// Dominating work-entry basic block index where `CamlRootsBlock` must be linked into `local_roots`.
     work_block_idx: usize,
     /// Complete set of basic block indices reachable from `work_block_idx` (all strictly dominated by `work_block_idx`).
     work_sub_blocks: BTreeSet<usize>,
+    /// Whether `work_block_idx` requires a dedicated loop preheader to hoist linking outside loop backedges.
+    preheader_policy: WasmPreheaderPolicy,
+    /// Deferred root-slot GEP pointers whose `0 : i64` initialization stores were sunk out of `^bb0`.
+    uninit_slot_ptrs: Vec<String>,
     /// Whether `%arg0` is `*mut CamlDomainState`.
     domain_arg: DomainArgPresence,
     /// Entry-allocated coalesced `[CamlRootsBlock | root_slots]` `!llvm.ptr` SSA name.
@@ -4435,7 +5350,7 @@ struct DeferredWasmRootsLink {
     zero_v: String,
 }
 
-/// Checks whether block `b_idx` of `fn_spec` contains zero live-across-safepoint sites in `plan`.
+/// Checks whether block `b_idx` of `fn_spec` contains zero safepoints with live `%gc_frame` roots in `plan`.
 ///
 /// # Arguments
 /// * `fn_spec` - Canonicalized [`FunctionSpec`].
@@ -4443,14 +5358,98 @@ struct DeferredWasmRootsLink {
 /// * `b_idx` - 0-based basic block index.
 ///
 /// # Returns
-/// `true` when `b_idx` executes zero GC safepoint operations.
-fn block_has_zero_safepoints(fn_spec: &FunctionSpec, plan: &GcLivenessPlan, b_idx: usize) -> bool {
+/// `true` when `b_idx` has zero safepoints carrying live `%gc_frame` roots.
+fn block_has_zero_rooted_safepoints(
+    fn_spec: &FunctionSpec,
+    plan: &GcLivenessPlan,
+    b_idx: usize,
+) -> bool {
     let op_cnt = fn_spec.blocks.get(b_idx).map_or(0, |b| b.ops.len());
-    !(0..op_cnt).any(|op_idx| plan.live_across_op.contains_key(&(b_idx, op_idx)))
+    !(0..op_cnt).any(|op_idx| {
+        plan.live_across_op
+            .get(&(b_idx, op_idx))
+            .is_some_and(|live| !live.is_empty())
+    })
 }
 
-/// Discovers a dominating `(work_block_idx, work_sub_blocks)` subgraph under `WasmLinearShadowStack`
-/// when `^bb0` has zero safepoints and branches between a disjoint safepoint-free `return` block and `work_block_idx`.
+/// Collects all basic block indices transitively reachable from `start_idx` in `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `start_idx` - Starting basic block index.
+///
+/// # Returns
+/// Reachable block index set including `start_idx`.
+fn collect_reachable_blocks(fn_spec: &FunctionSpec, start_idx: usize) -> BTreeSet<usize> {
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start_idx];
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        for op in fn_spec
+            .blocks
+            .get(cur)
+            .map_or(&[][..], |b| b.ops.as_slice())
+        {
+            match op {
+                OpKind::CfBr { dest, .. } => {
+                    stack.push(usize::try_from(dest.raw()).unwrap_or(0));
+                }
+                OpKind::CfCondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                } => {
+                    stack.push(usize::try_from(true_dest.raw()).unwrap_or(0));
+                    stack.push(usize::try_from(false_dest.raw()).unwrap_or(0));
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    stack.push(usize::try_from(default_dest.raw()).unwrap_or(0));
+                    for (_, c_dest, _) in cases {
+                        stack.push(usize::try_from(c_dest.raw()).unwrap_or(0));
+                    }
+                }
+                OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    visited
+}
+
+/// Checks whether block `src_idx` of `fn_spec` terminates with a branch edge targeting `dst_idx`.
+///
+/// # Arguments
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `src_idx` - Source basic block index.
+/// * `dst_idx` - Target basic block index.
+///
+/// # Returns
+/// `true` if `src_idx`'s terminator branches to `dst_idx`.
+fn block_branches_to(fn_spec: &FunctionSpec, src_idx: usize, dst_idx: usize) -> bool {
+    let dst_raw = u32::try_from(dst_idx).unwrap_or(u32::MAX);
+    match fn_spec.blocks.get(src_idx).and_then(|b| b.ops.last()) {
+        Some(OpKind::CfBr { dest, .. }) => dest.raw() == dst_raw,
+        Some(OpKind::CfCondBr {
+            true_dest,
+            false_dest,
+            ..
+        }) => true_dest.raw() == dst_raw || false_dest.raw() == dst_raw,
+        Some(OpKind::CfSwitch {
+            default_dest,
+            cases,
+            ..
+        }) => default_dest.raw() == dst_raw || cases.iter().any(|(_, cd, _)| cd.raw() == dst_raw),
+        _ => false,
+    }
+}
+
+/// Discovers a dominating `(work_block_idx, work_sub_blocks, preheader_policy)` subgraph under `WasmLinearShadowStack`
+/// when `^bb0` has zero rooted safepoints and branches between disjoint fast-exit subgraphs and `work_block_idx`.
 ///
 /// # Arguments
 /// * `fn_spec` - Canonicalized [`FunctionSpec`].
@@ -4458,70 +5457,77 @@ fn block_has_zero_safepoints(fn_spec: &FunctionSpec, plan: &GcLivenessPlan, b_id
 /// * `use_tail_loop` - Whether `^tail_loop_header` prologue splitting is active.
 ///
 /// # Returns
-/// `Some((work_block_idx, work_sub_blocks))` when `CamlRootsBlock` linking can be skipped on the fast-exit path.
+/// `Some((work_block_idx, work_sub_blocks, preheader_policy))` when `CamlRootsBlock` linking can be sunk and hoisted.
 fn discover_wasm_deferred_link_block(
     fn_spec: &FunctionSpec,
     plan: &GcLivenessPlan,
     use_tail_loop: bool,
-) -> Option<(usize, BTreeSet<usize>)> {
-    if use_tail_loop || fn_spec.blocks.len() < 3 || !block_has_zero_safepoints(fn_spec, plan, 0) {
+) -> Option<(usize, BTreeSet<usize>, WasmPreheaderPolicy)> {
+    if use_tail_loop
+        || fn_spec.blocks.len() < 3
+        || !block_has_zero_rooted_safepoints(fn_spec, plan, 0)
+    {
         return None;
     }
-    let Some(OpKind::CfCondBr {
-        true_dest,
-        false_dest,
-        ..
-    }) = fn_spec.blocks.first().and_then(|b0| b0.ops.last())
-    else {
-        return None;
-    };
-    let t_idx = usize::try_from(true_dest.raw()).unwrap_or(0);
-    let f_idx = usize::try_from(false_dest.raw()).unwrap_or(0);
-    for (fast_idx, work_idx) in [(t_idx, f_idx), (f_idx, t_idx)] {
-        let is_fast_ret = block_has_zero_safepoints(fn_spec, plan, fast_idx)
-            && matches!(
-                fn_spec.blocks.get(fast_idx).and_then(|b| b.ops.last()),
-                Some(OpKind::FuncReturn { .. })
-            );
-        if is_fast_ret {
-            let mut work_sub = BTreeSet::new();
-            let mut stack = vec![work_idx];
-            while let Some(cur) = stack.pop() {
-                if !work_sub.insert(cur) {
-                    continue;
-                }
-                for op in fn_spec
-                    .blocks
-                    .get(cur)
-                    .map_or(&[][..], |b| b.ops.as_slice())
-                {
-                    match op {
-                        OpKind::CfBr { dest, .. } => {
-                            stack.push(usize::try_from(dest.raw()).unwrap_or(0));
-                        }
-                        OpKind::CfCondBr {
-                            true_dest: td,
-                            false_dest: fd,
-                            ..
-                        } => {
-                            stack.push(usize::try_from(td.raw()).unwrap_or(0));
-                            stack.push(usize::try_from(fd.raw()).unwrap_or(0));
-                        }
-                        OpKind::Generic { .. }
-                        | OpKind::FuncCall { .. }
-                        | OpKind::FuncReturn { .. } => {}
-                    }
-                }
-            }
-            let disjoint_and_ordered = work_sub.first() == Some(&work_idx)
-                && !work_sub.contains(&fast_idx)
-                && work_sub.len().saturating_add(2) == fn_spec.blocks.len();
-            if disjoint_and_ordered {
-                return Some((work_idx, work_sub));
+    let mut b0_succs = BTreeSet::new();
+    match fn_spec.blocks.first().and_then(|b0| b0.ops.last()) {
+        Some(OpKind::CfCondBr {
+            true_dest,
+            false_dest,
+            ..
+        }) => {
+            b0_succs.insert(usize::try_from(true_dest.raw()).unwrap_or(0));
+            b0_succs.insert(usize::try_from(false_dest.raw()).unwrap_or(0));
+        }
+        Some(OpKind::CfSwitch {
+            default_dest,
+            cases,
+            ..
+        }) => {
+            b0_succs.insert(usize::try_from(default_dest.raw()).unwrap_or(0));
+            for (_, cd, _) in cases {
+                b0_succs.insert(usize::try_from(cd.raw()).unwrap_or(0));
             }
         }
+        _ => return None,
     }
-    None
+    if b0_succs.contains(&0) || b0_succs.len() < 2 {
+        return None;
+    }
+    let mut fast_sub = BTreeSet::new();
+    let mut work_candidates = Vec::new();
+    for succ in b0_succs {
+        let reach = collect_reachable_blocks(fn_spec, succ);
+        if !reach.contains(&0)
+            && reach
+                .iter()
+                .all(|&b| block_has_zero_rooted_safepoints(fn_spec, plan, b))
+        {
+            fast_sub.extend(reach);
+        } else {
+            work_candidates.push((succ, reach));
+        }
+    }
+    if fast_sub.is_empty() || work_candidates.len() != 1 {
+        return None;
+    }
+    let (work_idx, work_sub) = work_candidates.pop()?;
+    if work_sub.contains(&0)
+        || !work_sub.is_disjoint(&fast_sub)
+        || work_sub.first() != Some(&work_idx)
+        || (1..fn_spec.blocks.len()).any(|b| !fast_sub.contains(&b) && !work_sub.contains(&b))
+    {
+        return None;
+    }
+    let has_backedge = work_sub
+        .iter()
+        .any(|&src| block_branches_to(fn_spec, src, work_idx));
+    let policy = if has_backedge {
+        WasmPreheaderPolicy::SynthesizeLoopPreheader
+    } else {
+        WasmPreheaderPolicy::InlineAtWorkBlock
+    };
+    Some((work_idx, work_sub, policy))
 }
 
 /// Resolves the `*mut CamlDomainState` `!llvm.ptr` SSA name (`"%arg0"` or `@caml_domain_state_ptr()`).
@@ -4552,7 +5558,7 @@ fn resolve_wasm_domain_ptr(
     }
 }
 
-/// Emits `link_wasm_coalesced_roots_header` for `deferred` at the top of its dominating work block.
+/// Emits `link_wasm_coalesced_roots_header` for `deferred` at its dominating work block or preheader.
 ///
 /// # Arguments
 /// * `mctx` - Module [`ModuleEmitCtx`].
@@ -4563,6 +5569,12 @@ fn emit_deferred_wasm_roots_link(
     st: &mut FnEmitState,
     deferred: &DeferredWasmRootsLink,
 ) {
+    for sp in &deferred.uninit_slot_ptrs {
+        st.lines.push(format!(
+            "    llvm.store {}, {sp} : i64, !llvm.ptr",
+            deferred.zero_v
+        ));
+    }
     let ds_ptr = resolve_wasm_domain_ptr(mctx, st, deferred.domain_arg);
     let (lr_slot, prev_lr) = link_wasm_coalesced_roots_header(
         st,
@@ -4574,6 +5586,52 @@ fn emit_deferred_wasm_roots_link(
     st.wasm_sunk_restore = Some((deferred.work_sub_blocks.clone(), lr_slot, prev_lr));
 }
 
+/// Emits a dedicated `^wasm_roots_prehdr` loop preheader block that links `deferred` once outside
+/// an inner loop header `^bb{b_idx}` and forwards incoming arguments unconditionally to `^bb{b_idx}`.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `b_idx` - Target loop header block index.
+/// * `args` - Formal block arguments of `^bb{b_idx}`.
+/// * `deferred` - [`DeferredWasmRootsLink`] to emit inside `^wasm_roots_prehdr`.
+fn emit_wasm_loop_preheader_block(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    b_idx: usize,
+    args: &[SsaVal],
+    deferred: &DeferredWasmRootsLink,
+) {
+    let mut ph_decls = Vec::with_capacity(args.len());
+    let mut ph_names = Vec::with_capacity(args.len());
+    let mut ph_tys = Vec::with_capacity(args.len());
+    for &ba in args {
+        let p_name = st.fresh_val();
+        let p_ty = st.preferred_ssa_ty(ba, plan);
+        ph_decls.push(format!("{p_name}: {p_ty}"));
+        ph_names.push(p_name);
+        ph_tys.push(p_ty);
+    }
+    if ph_decls.is_empty() {
+        st.lines.push(String::from("  ^wasm_roots_prehdr:"));
+    } else {
+        st.lines
+            .push(format!("  ^wasm_roots_prehdr({}):", ph_decls.join(", ")));
+    }
+    emit_deferred_wasm_roots_link(mctx, st, deferred);
+    if ph_names.is_empty() {
+        st.lines.push(format!("    llvm.br ^bb{b_idx}"));
+    } else {
+        st.lines.push(format!(
+            "    llvm.br ^bb{b_idx}({} : {})",
+            ph_names.join(", "),
+            ph_tys.join(", ")
+        ));
+    }
+}
+
 /// Allocates a single coalesced `[CamlRootsBlock (8 x i64) | root_slots (K x i64)]` stack frame
 /// under `WasmLinearShadowStack`, sinking `local_roots` linking when `deferred_work_blk` is `Some`.
 ///
@@ -4583,14 +5641,14 @@ fn emit_deferred_wasm_roots_link(
 /// * `fn_spec` - Canonicalized [`FunctionSpec`].
 /// * `plan` - Function [`GcLivenessPlan`] with `K = plan.root_slots.len() >= 1`.
 /// * `domain_arg` - [`DomainArgPresence`] indicating whether `%arg0` is `*mut CamlDomainState`.
-/// * `deferred_work_blk` - Optional dominating `(work_block_idx, work_sub_blocks)` to sink `local_roots` linking into.
+/// * `deferred_work_blk` - Optional dominating `(work_block_idx, work_sub_blocks, preheader_policy)` to sink `local_roots` linking into.
 fn init_wasm_coalesced_shadow_frame(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     fn_spec: &FunctionSpec,
     plan: &GcLivenessPlan,
     domain_arg: DomainArgPresence,
-    deferred_work_blk: Option<(usize, BTreeSet<usize>)>,
+    deferred_work_blk: Option<(usize, BTreeSet<usize>, WasmPreheaderPolicy)>,
 ) {
     let pre_init = collect_pre_safepoint_initialized_roots(fn_spec, plan, &st.gc_leaf_fns);
     let count = plan.root_slots.len();
@@ -4604,6 +5662,7 @@ fn init_wasm_coalesced_shadow_frame(
     ));
     st.lines
         .push(format!("    {zero_v} = llvm.mlir.constant(0 : i64) : i64"));
+    let mut uninit_slot_ptrs = Vec::new();
     for (&ssa_id, &slot) in &plan.root_slots {
         let word_idx = 8_usize.saturating_add(usize::try_from(slot).unwrap_or(0));
         let (sc, sp) = (st.fresh_val(), st.fresh_val());
@@ -4614,15 +5673,24 @@ fn init_wasm_coalesced_shadow_frame(
             "    {sp} = llvm.getelementptr inbounds {rb_v}[{sc}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
         ));
         if !pre_init.contains(&ssa_id) {
-            st.lines
-                .push(format!("    llvm.store {zero_v}, {sp} : i64, !llvm.ptr"));
+            if deferred_work_blk.is_some() {
+                uninit_slot_ptrs.push(sp.clone());
+            } else {
+                st.lines
+                    .push(format!("    llvm.store {zero_v}, {sp} : i64, !llvm.ptr"));
+            }
         }
         st.root_slot_ptrs.insert(ssa_id, sp);
     }
-    if let Some((work_block_idx, work_sub_blocks)) = deferred_work_blk {
+    if let Some((work_block_idx, work_sub_blocks, preheader_policy)) = deferred_work_blk {
+        if preheader_policy == WasmPreheaderPolicy::SynthesizeLoopPreheader {
+            st.wasm_preheader_target = Some(work_block_idx);
+        }
         st.deferred_wasm_link = Some(DeferredWasmRootsLink {
             work_block_idx,
             work_sub_blocks,
+            preheader_policy,
+            uninit_slot_ptrs,
             domain_arg,
             rb_v,
             count,
@@ -4798,19 +5866,25 @@ fn init_gc_frame_alloca(
             .unwrap_or_default();
         st.root_slot_ptrs.insert(ssa_id, sp);
     }
-    if domain_arg == DomainArgPresence::Present {
-        link_local_roots_frame(st, &frame_v, &cnt_v, &zero_v);
-    }
+    let ds_ptr = resolve_wasm_domain_ptr(mctx, st, domain_arg);
+    link_local_roots_frame(st, &ds_ptr, &frame_v, &cnt_v, &zero_v);
 }
 
-/// Allocates and pushes a stack `CamlRootsBlock` onto `%arg0`'s `local_roots` list (`offset 9`).
+/// Allocates and pushes a stack `CamlRootsBlock` onto `ds_ptr`'s `local_roots` list (`offset 9`).
 ///
 /// # Arguments
 /// * `st` - Active [`FnEmitState`].
+/// * `ds_ptr` - `*mut CamlDomainState` `!llvm.ptr` SSA identifier.
 /// * `frame_v` - `%gc_frame` `alloca` SSA identifier.
 /// * `cnt_v` - Slot-count constant SSA identifier.
 /// * `zero_v` - Zero `i64` constant SSA identifier.
-fn link_local_roots_frame(st: &mut FnEmitState, frame_v: &str, cnt_v: &str, zero_v: &str) {
+fn link_local_roots_frame(
+    st: &mut FnEmitState,
+    ds_ptr: &str,
+    frame_v: &str,
+    cnt_v: &str,
+    zero_v: &str,
+) {
     let eight_v = st.fresh_val();
     let rb_v = st.fresh_val();
     let nine_v = st.fresh_val();
@@ -4842,7 +5916,7 @@ fn link_local_roots_frame(st: &mut FnEmitState, frame_v: &str, cnt_v: &str, zero
     st.lines
         .push(format!("    {nine_v} = llvm.mlir.constant(9 : i64) : i64"));
     st.lines.push(format!(
-        "    {lr_slot} = llvm.getelementptr %arg0[{nine_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        "    {lr_slot} = llvm.getelementptr {ds_ptr}[{nine_v}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
     ));
     st.lines.push(format!(
         "    {prev_lr} = llvm.load {lr_slot} : !llvm.ptr -> !llvm.ptr"
@@ -4970,8 +6044,12 @@ fn function_has_self_musttail(
     ret_ty: Option<&'static str>,
     gc_mode: GcRootLoweringMode,
 ) -> bool {
+    let trap_cfg = crate::inline_try::compute_inline_trap_cfg_info(fn_spec);
     let mut trap_depth: u32 = 0;
-    for blk in &fn_spec.blocks {
+    for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
+        if !trap_cfg.entry_trap_depth.is_empty() {
+            trap_depth = trap_cfg.entry_trap_depth.get(&b_idx).copied().unwrap_or(0);
+        }
         for (op_idx, op) in blk.ops.iter().enumerate() {
             match op {
                 OpKind::Generic {
@@ -5025,6 +6103,7 @@ fn function_has_self_musttail(
                 }
                 OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::FuncCall { .. }
                 | OpKind::FuncReturn { .. } => {}
             }
@@ -5125,6 +6204,152 @@ fn init_stack_block_allocas(
     }
 }
 
+/// Checks whether `fn_spec` contains any effect-continuation fiber switch operation after which
+/// `%domain` must be refreshed from thread-local `@caml_domain_state_ptr()`.
+///
+/// # Arguments
+/// * `fn_spec` - Inspected [`FunctionSpec`].
+///
+/// # Returns
+/// `true` if `fn_spec` executes `runstack`, `resume_fiber`, `perform_switch`, `discontinue_fiber`, or `reperform_unhandled`.
+fn function_has_fiber_switch(fn_spec: &FunctionSpec) -> bool {
+    fn_spec.blocks.iter().any(|blk| {
+        blk.ops.iter().any(|op| {
+            matches!(
+                op,
+                OpKind::Generic { op_name, .. }
+                    if matches!(
+                        op_name.as_str(),
+                        "oml.runstack"
+                            | "oml.resume_fiber"
+                            | "oml.perform_switch"
+                            | "oml.discontinue_fiber"
+                            | "oml.reperform_unhandled"
+                    )
+            )
+        })
+    })
+}
+
+/// Collects `!oml.c_ptr` SSA IDs defined by `builtin.unrealized_conversion_cast {sym_name}` that are
+/// consumed exclusively as `operands[2]` of `oml.alloc_closure` (avoiding unused 1-to-1 shims).
+///
+/// # Arguments
+/// * `fn_spec` - Inspected [`FunctionSpec`].
+///
+/// # Returns
+/// Set of closure-only `!oml.c_ptr` SSA IDs.
+fn collect_closure_only_c_ptrs(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut cast_syms = BTreeSet::new();
+    let mut non_clos_uses = BTreeSet::new();
+    let mut clos_code_uses = BTreeSet::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic {
+                    op_name,
+                    operands,
+                    results,
+                    attrs,
+                } => {
+                    if op_name == "builtin.unrealized_conversion_cast"
+                        && find_attr(attrs, "sym_name").is_some()
+                        && find_attr(attrs, "uniform_clos_arity").is_none()
+                        && let Some(r0) = results.first()
+                    {
+                        cast_syms.insert(r0.id);
+                    }
+                    if op_name == "oml.alloc_closure" {
+                        for (idx, o) in operands.iter().enumerate() {
+                            if idx == 2 {
+                                clos_code_uses.insert(o.id);
+                            } else {
+                                non_clos_uses.insert(o.id);
+                            }
+                        }
+                    } else {
+                        for o in operands {
+                            non_clos_uses.insert(o.id);
+                        }
+                    }
+                }
+                OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
+                    for a in args {
+                        non_clos_uses.insert(a.id);
+                    }
+                }
+                OpKind::CfCondBr {
+                    cond,
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    non_clos_uses.insert(cond.id);
+                    for a in true_args.iter().chain(false_args.iter()) {
+                        non_clos_uses.insert(a.id);
+                    }
+                }
+                OpKind::CfSwitch {
+                    flag,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    non_clos_uses.insert(flag.id);
+                    for a in default_args {
+                        non_clos_uses.insert(a.id);
+                    }
+                    for (_, _, c_args) in cases {
+                        for a in c_args {
+                            non_clos_uses.insert(a.id);
+                        }
+                    }
+                }
+                OpKind::FuncReturn { operands } => {
+                    for o in operands {
+                        non_clos_uses.insert(o.id);
+                    }
+                }
+            }
+        }
+    }
+    cast_syms
+        .into_iter()
+        .filter(|id| clos_code_uses.contains(id) && !non_clos_uses.contains(id))
+        .collect()
+}
+
+/// Hoists a 1-pointer `%ds_cell` `alloca` in `^entry` for functions containing fiber switches so
+/// `%domain` refreshes cleanly from TLS across arbitrary post-switch CFG blocks.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `domain_arg` - [`DomainArgPresence`] of `fn_spec`.
+fn init_domain_reload_alloca(
+    st: &mut FnEmitState,
+    fn_spec: &FunctionSpec,
+    domain_arg: DomainArgPresence,
+) {
+    if domain_arg == DomainArgPresence::Present
+        && function_has_fiber_switch(fn_spec)
+        && let Some(&ds_arg) = fn_spec.blocks.first().and_then(|b| b.args.first())
+    {
+        let c1 = st.fresh_val();
+        let slot = st.fresh_val();
+        st.lines
+            .push(format!("    {c1} = llvm.mlir.constant(1 : i64) : i64"));
+        st.lines.push(format!(
+            "    {slot} = llvm.alloca {c1} x !llvm.ptr : (i64) -> !llvm.ptr"
+        ));
+        st.lines.push(format!(
+            "    llvm.store %arg0, {slot} : !llvm.ptr, !llvm.ptr"
+        ));
+        st.domain_reload_slot = Some((ds_arg.id, slot));
+        st.active_block_ds = Some(String::from("%arg0"));
+    }
+}
+
 /// Hoists an entry-block `[max_scratch_words x i64]` scratch argument `alloca` when needed.
 ///
 /// # Arguments
@@ -5141,6 +6366,38 @@ fn init_scratch_arg_alloca(st: &mut FnEmitState, max_scratch_words: usize) {
             "    {scratch_ptr} = llvm.alloca {scratch_sz} x i64 : (i64) -> !llvm.ptr"
         ));
         st.scratch_arg_buf = Some(scratch_ptr);
+    }
+}
+
+/// Hoists entry-block `[env_words x i64]` `llvm.alloca` buffers for each `oml.wasm_try_call` in `fn_spec`.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+fn init_wasm_try_env_allocas(st: &mut FnEmitState, fn_spec: &FunctionSpec) {
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic { op_name, attrs, .. } = op
+                && op_name == "oml.wasm_try_call"
+            {
+                let call_id = match find_attr(attrs, "call_id") {
+                    Some(MlirAttr::I64(c)) => *c,
+                    _ => 0,
+                };
+                let words = match find_attr(attrs, "env_words") {
+                    Some(MlirAttr::I64(w)) => (*w).max(1),
+                    _ => 1,
+                };
+                let (cnt_v, env_p) = (st.fresh_val(), st.fresh_val());
+                st.lines.push(format!(
+                    "    {cnt_v} = llvm.mlir.constant({words} : i64) : i64"
+                ));
+                st.lines.push(format!(
+                    "    {env_p} = llvm.alloca {cnt_v} x i64 {{alignment = 8 : i64}} : (i64) -> !llvm.ptr"
+                ));
+                st.wasm_try_env_ptrs.insert(call_id, env_p);
+            }
+        }
     }
 }
 
@@ -5185,6 +6442,11 @@ fn new_fn_emit_state(
         block_reloaded_names: BTreeMap::new(),
         ssa_actual_tys: BTreeMap::new(),
         known_c_syms: BTreeMap::new(),
+        orig_fn_syms: BTreeMap::new(),
+        closure_only_c_ptrs: collect_closure_only_c_ptrs(fn_spec),
+        nursery_cache: None,
+        domain_reload_slot: None,
+        active_block_ds: None,
         const_i64: BTreeMap::new(),
         static_headers: BTreeMap::new(),
         stack_block_ptrs: BTreeMap::new(),
@@ -5203,8 +6465,200 @@ fn new_fn_emit_state(
         active_root_ids: BTreeSet::new(),
         dirty_roots: BTreeSet::new(),
         active_trap_depth: 0,
+        entry_trap_depths: crate::inline_try::compute_inline_trap_cfg_info(fn_spec)
+            .entry_trap_depth,
+        uses_local_roots_shadow: gc_mode == GcRootLoweringMode::StatepointStackmaps
+            && crate::inline_try::fn_has_inline_cfg_trap(fn_spec),
+        wasm_try_env_ptrs: BTreeMap::new(),
+        wasm_preheader_target: None,
         lines: Vec::new(),
     }
+}
+
+/// Formats an [`MlirOpLocation`] (including recursive `inlined_at` `callsite(...)` chains) as a bare MLIR location token.
+///
+/// # Arguments
+/// * `loc` - Source [`MlirOpLocation`].
+///
+/// # Returns
+/// Bare MLIR location string (`"\"file.ml\":line:col"` or `"callsite(... at ...)"`).
+fn format_mlir_bare_loc(loc: &MlirOpLocation) -> String {
+    let esc_file = escape_mlir_str_literal(&loc.file);
+    let leaf = format!("\"{esc_file}\":{}:{}", loc.line.max(1), loc.col.max(1));
+    match loc.inlined_at.as_deref() {
+        Some(caller) => format!("callsite({leaf} at {})", format_mlir_bare_loc(caller)),
+        None => leaf,
+    }
+}
+
+/// Formats a trailing `" loc(...)"` MLIR operation location suffix.
+///
+/// # Arguments
+/// * `loc` - Source [`MlirOpLocation`].
+///
+/// # Returns
+/// Trailing `" loc(...)"` string.
+fn format_mlir_trailing_loc(loc: &MlirOpLocation) -> String {
+    format!(" loc({})", format_mlir_bare_loc(loc))
+}
+
+/// Resolves the best-matching [`MlirOpLocation`] for `(b_idx, op_idx, op)` from `dbg`.
+///
+/// # Arguments
+/// * `dbg` - Function [`FunctionDebugInfo`].
+/// * `b_idx` - Basic block index.
+/// * `op_idx` - Operation index within `b_idx`.
+/// * `op` - Lowered `oml` [`OpKind`].
+///
+/// # Returns
+/// `Some(&MlirOpLocation)` when `dbg` carries location attribution, else `None`.
+fn resolve_oml_op_location<'a>(
+    dbg: &'a FunctionDebugInfo,
+    b_idx: usize,
+    op_idx: usize,
+    op: &OpKind,
+) -> Option<&'a MlirOpLocation> {
+    if dbg.fn_loc.is_none() && dbg.op_locs.is_empty() && dbg.ssa_locs.is_empty() {
+        return None;
+    }
+    let result_loc = match op {
+        OpKind::Generic { results, .. } | OpKind::FuncCall { results, .. } => {
+            results.iter().find_map(|r| dbg.ssa_locs.get(&r.id))
+        }
+        OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncReturn { .. } => None,
+    };
+    if result_loc.is_some() {
+        return result_loc;
+    }
+    let op_key = (
+        u32::try_from(b_idx).unwrap_or(u32::MAX),
+        u32::try_from(op_idx).unwrap_or(u32::MAX),
+    );
+    if let Some(loc) = dbg.op_locs.get(&op_key) {
+        return Some(loc);
+    }
+    let operand_loc = match op {
+        OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
+            operands.iter().find_map(|o| dbg.ssa_locs.get(&o.id))
+        }
+        OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
+            args.iter().find_map(|o| dbg.ssa_locs.get(&o.id))
+        }
+        OpKind::CfCondBr { cond, .. } => dbg.ssa_locs.get(&cond.id),
+        OpKind::CfSwitch { flag, .. } => dbg.ssa_locs.get(&flag.id),
+    };
+    operand_loc.or(dbg.fn_loc.as_ref())
+}
+
+/// Scans emitted `st.lines` (excluding header line `0`) and maps defined `%name` SSA identifiers to
+/// `(llvm_bb_idx, non_const_inst_idx)` coordinates matching LLVM IR post-translation instruction layout.
+///
+/// # Arguments
+/// * `body_lines` - Emitted `llvm.func` body lines (`&st.lines[1..]`).
+///
+/// # Returns
+/// Map from `"%name"` to `(bb_idx, non_const_inst_idx)`.
+fn index_emitted_non_const_defs(body_lines: &[String]) -> BTreeMap<String, (usize, usize)> {
+    let mut map = BTreeMap::new();
+    let mut bb_idx: usize = 0;
+    let mut non_const_idx: usize = 0;
+    for line in body_lines {
+        if line.starts_with("  ^") {
+            bb_idx = bb_idx.saturating_add(1);
+            non_const_idx = 0;
+            continue;
+        }
+        let trimmed = line.trim_start();
+        let (lhs_opt, rhs) = trimmed
+            .split_once(" = ")
+            .map_or((None, trimmed), |(l, r)| (Some(l.trim()), r.trim()));
+        if rhs.starts_with("llvm.mlir.") {
+            continue;
+        }
+        if let Some(lhs) = lhs_opt
+            && lhs.starts_with('%')
+        {
+            map.insert(lhs.to_owned(), (bb_idx, non_const_idx));
+        }
+        non_const_idx = non_const_idx.saturating_add(1);
+    }
+    map
+}
+
+/// Resolves the encoded `"p<idx>"` / `"c<imm>"` / `"i<bb>.<inst>"` / `"u"` binding token for `ssa_id`.
+///
+/// # Arguments
+/// * `ssa_id` - Source `oml` SSA identifier of a debug variable.
+/// * `b0_args` - Entry block formal [`SsaVal`] slice.
+/// * `st` - Completed [`FnEmitState`].
+/// * `def_coords` - Emitted non-constant `(bb_idx, inst_idx)` lookup map.
+///
+/// # Returns
+/// Compact binding descriptor token.
+fn resolve_debug_var_binding(
+    ssa_id: u32,
+    b0_args: &[SsaVal],
+    st: &FnEmitState,
+    def_coords: &BTreeMap<String, (usize, usize)>,
+) -> String {
+    if let Some(p_idx) = b0_args.iter().position(|a| a.id == ssa_id) {
+        return format!("p{p_idx}");
+    }
+    if let Some(&imm) = st.const_i64.get(&ssa_id) {
+        return format!("c{imm}");
+    }
+    let Some(nm) = st.ssa_names.get(&ssa_id) else {
+        return String::from("u");
+    };
+    if let Some(&(bb_i, inst_i)) = def_coords.get(nm.as_str()) {
+        return format!("i{bb_i}.{inst_i}");
+    }
+    if let Some(p_str) = nm.strip_prefix("%arg") {
+        return format!("p{p_str}");
+    }
+    String::from("u")
+}
+
+/// Encodes `variables` into a compact `"-g"` passthrough payload (`"<kind>,<hex_name>,<line>,<col>,<binding>;..."`).
+///
+/// # Arguments
+/// * `variables` - OCaml formal parameters and `let` bindings recorded on `FunctionDebugInfo`.
+/// * `b0_args` - Entry block formal [`SsaVal`] slice.
+/// * `st` - Completed [`FnEmitState`].
+///
+/// # Returns
+/// `Some(encoded)` when `variables` is non-empty, else `None`.
+fn encode_debug_variables_passthrough(
+    variables: &[MlirDebugVar],
+    b0_args: &[SsaVal],
+    st: &FnEmitState,
+) -> Option<String> {
+    if variables.is_empty() {
+        return None;
+    }
+    let body_slice = st.lines.get(1..).unwrap_or_default();
+    let def_coords = index_emitted_non_const_defs(body_slice);
+    let mut entries = Vec::with_capacity(variables.len());
+    for var in variables {
+        let kind_tok = match var.kind {
+            MlirDebugVarKind::Parameter { arg_no } => format!("P{}", arg_no.max(1)),
+            MlirDebugVarKind::Local => String::from("L"),
+        };
+        let mut hex_name = String::with_capacity(var.name.len().saturating_mul(2));
+        for &byte in var.name.as_bytes() {
+            let _ = write!(hex_name, "{byte:02x}");
+        }
+        let binding = resolve_debug_var_binding(var.ssa_id, b0_args, st, &def_coords);
+        entries.push(format!(
+            "{kind_tok},{hex_name},{},{},{binding}",
+            var.line.max(1),
+            var.col.max(1)
+        ));
+    }
+    Some(entries.join(";"))
 }
 
 /// Escapes `\` and `"` inside an MLIR string attribute literal body.
@@ -5226,6 +6680,55 @@ fn escape_mlir_str_literal(raw: &str) -> String {
     out
 }
 
+/// Selects the `llvm.func` GC, `gc-leaf-function`, `noinline`, `wasm-export-name`, `olang.dbg.vars`, and `uwtable_kind` attribute suffix.
+///
+/// # Arguments
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+/// * `status` - Function [`GcLeafStatus`].
+/// * `wasm_export` - Optional `[@@wasm_export]` symbol name.
+/// * `dbg_vars` - Optional encoded `"olang.dbg.vars"` DWARF variable table.
+/// * `inline_policy` - Function [`olang_mlir::builder::FunctionInlinePolicy`].
+///
+/// # Returns
+/// Formatted ` attributes {...}` suffix (empty under `WasmLinearShadowStack` without passthrough attributes).
+fn format_llvm_func_gc_attr_with_debug(
+    gc_mode: GcRootLoweringMode,
+    status: GcLeafStatus,
+    wasm_export: Option<&str>,
+    dbg_vars: Option<&str>,
+    inline_policy: olang_mlir::builder::FunctionInlinePolicy,
+) -> String {
+    let mut passthrough = Vec::new();
+    if gc_mode == GcRootLoweringMode::StatepointStackmaps && status == GcLeafStatus::GcLeaf {
+        passthrough.push(String::from("\"gc-leaf-function\""));
+    }
+    if inline_policy == olang_mlir::builder::FunctionInlinePolicy::Never {
+        passthrough.push(String::from("\"noinline\""));
+    }
+    if let Some(exp) = wasm_export {
+        let esc = escape_mlir_str_literal(exp);
+        passthrough.push(format!("[\"wasm-export-name\", \"{esc}\"]"));
+    }
+    if let Some(dv) = dbg_vars {
+        passthrough.push(format!("[\"olang.dbg.vars\", \"{dv}\"]"));
+    }
+    let mut top_attrs = Vec::new();
+    if gc_mode == GcRootLoweringMode::StatepointStackmaps && status == GcLeafStatus::MayTriggerGc {
+        top_attrs.push(String::from("garbageCollector = \"statepoint-example\""));
+    }
+    if !passthrough.is_empty() {
+        top_attrs.push(format!("passthrough = [{}]", passthrough.join(", ")));
+    }
+    if gc_mode != GcRootLoweringMode::WasmLinearShadowStack {
+        top_attrs.push(String::from("uwtable_kind = #llvm.uwtableKind<sync>"));
+    }
+    if top_attrs.is_empty() {
+        String::new()
+    } else {
+        format!(" attributes {{{}}}", top_attrs.join(", "))
+    }
+}
+
 /// Selects the `llvm.func` GC, `gc-leaf-function`, `wasm-export-name`, and `uwtable_kind` attribute suffix.
 ///
 /// # Arguments
@@ -5240,35 +6743,13 @@ fn format_llvm_func_gc_attr(
     status: GcLeafStatus,
     wasm_export: Option<&str>,
 ) -> String {
-    if let Some(exp) = wasm_export {
-        let esc = escape_mlir_str_literal(exp);
-        return match (gc_mode, status) {
-            (GcRootLoweringMode::WasmLinearShadowStack, _) => {
-                format!(r#" attributes {{passthrough = [["wasm-export-name", "{esc}"]]}}"#)
-            }
-            (GcRootLoweringMode::ShadowStackFallback, _) => format!(
-                r#" attributes {{passthrough = [["wasm-export-name", "{esc}"]], uwtable_kind = #llvm.uwtableKind<sync>}}"#
-            ),
-            (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => format!(
-                r#" attributes {{passthrough = ["gc-leaf-function", ["wasm-export-name", "{esc}"]], uwtable_kind = #llvm.uwtableKind<sync>}}"#
-            ),
-            (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => format!(
-                r#" attributes {{garbageCollector = "statepoint-example", passthrough = [["wasm-export-name", "{esc}"]], uwtable_kind = #llvm.uwtableKind<sync>}}"#
-            ),
-        };
-    }
-    match (gc_mode, status) {
-        (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::GcLeaf) => String::from(
-            r#" attributes {passthrough = ["gc-leaf-function"], uwtable_kind = #llvm.uwtableKind<sync>}"#,
-        ),
-        (GcRootLoweringMode::StatepointStackmaps, GcLeafStatus::MayTriggerGc) => String::from(
-            r#" attributes {garbageCollector = "statepoint-example", uwtable_kind = #llvm.uwtableKind<sync>}"#,
-        ),
-        (GcRootLoweringMode::ShadowStackFallback, _) => {
-            String::from(" attributes {uwtable_kind = #llvm.uwtableKind<sync>}")
-        }
-        (GcRootLoweringMode::WasmLinearShadowStack, _) => String::new(),
-    }
+    format_llvm_func_gc_attr_with_debug(
+        gc_mode,
+        status,
+        wasm_export,
+        None,
+        olang_mlir::builder::FunctionInlinePolicy::Default,
+    )
 }
 
 /// Emits a single `llvm.func` declaration or definition for `fn_spec`.
@@ -5348,43 +6829,139 @@ fn emit_llvm_function(
         GcLeafStatus::MayTriggerGc
     };
     let wasm_export_opt = fn_wasm_export_name(fn_spec);
-    let gc_attr = format_llvm_func_gc_attr(gc_mode, leaf_status, wasm_export_opt.as_deref());
+    let header_gc_mode = if st.uses_local_roots_shadow {
+        GcRootLoweringMode::ShadowStackFallback
+    } else {
+        gc_mode
+    };
+    let gc_attr = format_llvm_func_gc_attr_with_debug(
+        header_gc_mode,
+        leaf_status,
+        wasm_export_opt.as_deref(),
+        None,
+        fn_spec.debug.inline_policy,
+    );
     st.lines.push(format!(
         "  llvm.func {linkage}{cc_str}@{}({}){ret_sig}{gc_attr} {{",
         fn_spec.sym_name,
         header_params.join(", ")
     ));
+    let b0_args = init_function_entry_allocas_and_params(
+        mctx,
+        &mut st,
+        fn_spec,
+        &plan,
+        &param_tys,
+        (gc_mode, max_scratch_words, use_tail_loop),
+    );
+    emit_llvm_function_blocks(mctx, &mut st, &plan, fn_spec, ret_ty);
+    finalize_llvm_function_debug_and_footer(
+        &mut st,
+        fn_spec,
+        b0_args,
+        (linkage, cc_str, &header_params, &ret_sig),
+        (header_gc_mode, leaf_status, wasm_export_opt.as_deref()),
+    );
+    let mut joined = st.lines.join(&String::from(lf));
+    joined.push(lf);
+    joined
+}
 
+/// Emits entry-block stack allocas (GC frame, stack blocks, scratch args, Wasm `try` envs, domain reload)
+/// and binds `%arg0..%argN` (or tail-loop header slots) into `st`.
+///
+/// # Arguments
+/// * `mctx` - Module [`ModuleEmitCtx`].
+/// * `st` - Active [`FnEmitState`].
+/// * `fn_spec` - Canonicalized [`FunctionSpec`].
+/// * `plan` - [`GcLivenessPlan`].
+/// * `param_tys` - Lowered LLVM parameter type strings.
+/// * `flags` - Triple `(gc_mode, max_scratch_words, use_tail_loop)`.
+///
+/// # Returns
+/// Entry-block [`SsaVal`] argument slice (`b0_args`).
+fn init_function_entry_allocas_and_params<'a>(
+    mctx: &mut ModuleEmitCtx,
+    st: &mut FnEmitState,
+    fn_spec: &'a FunctionSpec,
+    plan: &GcLivenessPlan,
+    param_tys: &[&'static str],
+    flags: (GcRootLoweringMode, usize, bool),
+) -> &'a [SsaVal] {
+    let (gc_mode, max_scratch_words, use_tail_loop) = flags;
     let domain_arg = if fn_spec.arg_types.first() == Some(&MlirType::Oml(OmlType::DomainState)) {
         DomainArgPresence::Present
     } else {
         DomainArgPresence::Absent
     };
-    init_gc_frame_alloca(mctx, &mut st, fn_spec, &plan, domain_arg, use_tail_loop);
-    init_stack_block_allocas(&mut st, &plan.stack_blocks);
-    init_scratch_arg_alloca(&mut st, max_scratch_words);
-
+    init_gc_frame_alloca(mctx, st, fn_spec, plan, domain_arg, use_tail_loop);
+    init_stack_block_allocas(st, &plan.stack_blocks);
+    init_scratch_arg_alloca(st, max_scratch_words);
+    init_wasm_try_env_allocas(st, fn_spec);
+    init_domain_reload_alloca(st, fn_spec, domain_arg);
     let b0_args = fn_spec
         .blocks
         .first()
         .map_or(&[][..], |b| b.args.as_slice());
     if use_tail_loop {
-        emit_tail_loop_prologue_header(&mut st, &plan, b0_args, &param_tys, domain_arg);
+        emit_tail_loop_prologue_header(st, plan, b0_args, param_tys, domain_arg);
     } else {
         for (p_idx, &src_arg) in b0_args.iter().enumerate() {
-            let arg_name = format!("%arg{p_idx}");
             let fallback_ty = lower_oml_type_to_llvm_str_with_mode(src_arg.ty, gc_mode);
             let p_ty = param_tys.get(p_idx).copied().unwrap_or(fallback_ty);
-            st.define_typed(src_arg.id, arg_name, p_ty, &plan);
+            st.define_typed(src_arg.id, format!("%arg{p_idx}"), p_ty, plan);
         }
     }
+    b0_args
+}
 
-    emit_llvm_function_blocks(mctx, &mut st, &plan, fn_spec, ret_ty);
-
-    st.lines.push(String::from("  }"));
-    let mut joined = st.lines.join(&String::from(lf));
-    joined.push(lf);
-    joined
+/// Attaches any `"olang.dbg.vars"` header attribute and trailing function `loc(...)` closing brace onto `st.lines`.
+///
+/// # Arguments
+/// * `st` - Completed [`FnEmitState`].
+/// * `fn_spec` - Source `oml` [`FunctionSpec`].
+/// * `b0_args` - Entry block formal [`SsaVal`] slice.
+/// * `sig_parts` - `(linkage, cc_str, header_params, ret_sig)` signature components.
+/// * `gc_parts` - `(header_gc_mode, leaf_status, wasm_export_opt)` GC attribute inputs.
+fn finalize_llvm_function_debug_and_footer(
+    st: &mut FnEmitState,
+    fn_spec: &FunctionSpec,
+    b0_args: &[SsaVal],
+    sig_parts: (&str, &str, &[String], &str),
+    gc_parts: (GcRootLoweringMode, GcLeafStatus, Option<&str>),
+) {
+    let (linkage, cc_str, header_params, ret_sig) = sig_parts;
+    let (header_gc_mode, leaf_status, wasm_export_opt) = gc_parts;
+    if let Some(dbg_vars) =
+        encode_debug_variables_passthrough(&fn_spec.debug.variables, b0_args, st)
+    {
+        let _ = st.lines.first_mut().map(|hdr_line| {
+            let full_attr = format_llvm_func_gc_attr_with_debug(
+                header_gc_mode,
+                leaf_status,
+                wasm_export_opt,
+                Some(&dbg_vars),
+                fn_spec.debug.inline_policy,
+            );
+            *hdr_line = format!(
+                "  llvm.func {linkage}{cc_str}@{}({}){ret_sig}{full_attr} {{",
+                fn_spec.sym_name,
+                header_params.join(", ")
+            );
+        });
+    }
+    let fn_header_loc = fn_spec
+        .debug
+        .fn_loc
+        .as_ref()
+        .or_else(|| fn_spec.debug.op_locs.values().next())
+        .or_else(|| fn_spec.debug.ssa_locs.values().next());
+    if let Some(fl) = fn_header_loc {
+        st.lines
+            .push(format!("  }}{}", format_mlir_trailing_loc(fl)));
+    } else {
+        st.lines.push(String::from("  }"));
+    }
 }
 
 /// Emits all basic blocks and operations of `fn_spec` into `st`.
@@ -5404,9 +6981,18 @@ fn emit_llvm_function_blocks(
 ) {
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
         if b_idx > 0 {
+            st.wasm_preheader_target = None;
+            let def_opt = st.deferred_wasm_link.take_if(|d| d.work_block_idx == b_idx);
+            if let Some(ref def) = def_opt
+                && def.preheader_policy == WasmPreheaderPolicy::SynthesizeLoopPreheader
+            {
+                emit_wasm_loop_preheader_block(mctx, st, plan, b_idx, &blk.args, def);
+            }
             emit_non_entry_block_header(st, plan, b_idx, &blk.args);
-            if let Some(def) = st.deferred_wasm_link.take_if(|d| d.work_block_idx == b_idx) {
-                emit_deferred_wasm_roots_link(mctx, st, &def);
+            if let Some(ref def) = def_opt
+                && def.preheader_policy == WasmPreheaderPolicy::InlineAtWorkBlock
+            {
+                emit_deferred_wasm_roots_link(mctx, st, def);
             }
             if let Some((sub_blks, lr_slot, prev_lr)) = &st.wasm_sunk_restore {
                 st.local_roots_restore = sub_blks
@@ -5415,7 +7001,16 @@ fn emit_llvm_function_blocks(
             }
         }
         for (op_idx, op) in blk.ops.iter().enumerate() {
+            let start_len = st.lines.len();
             emit_llvm_block_op(mctx, st, plan, (b_idx, op_idx), fn_spec, ret_ty, op);
+            if let Some(op_loc) = resolve_oml_op_location(&fn_spec.debug, b_idx, op_idx, op) {
+                let loc_suffix = format_mlir_trailing_loc(op_loc);
+                for line in st.lines.iter_mut().skip(start_len) {
+                    if line.starts_with("    ") {
+                        line.push_str(&loc_suffix);
+                    }
+                }
+            }
         }
     }
 }
@@ -5449,8 +7044,13 @@ fn emit_non_entry_block_header(
     }
     st.dirty_roots.clear();
     st.block_reloaded_names.clear();
+    st.nursery_cache = None;
+    st.active_block_ds = None;
     st.emitted_self_tail_br = false;
     st.roots_popped_in_block = false;
+    if !st.entry_trap_depths.is_empty() {
+        st.active_trap_depth = st.entry_trap_depths.get(&b_idx).copied().unwrap_or(0);
+    }
     st.active_root_ids = st.root_slot_ptrs.keys().copied().collect();
     for (ssa_id, p_name, p_ty) in bound_pairs {
         st.define_typed(ssa_id, p_name, p_ty, plan);
@@ -5591,17 +7191,19 @@ fn emit_llvm_block_op(
             args,
             results,
         } => {
+            st.flush_nursery_cursor();
             emit_func_call_block_op(mctx, st, plan, site_key, block_ops, (callee, args, results));
         }
         OpKind::CfBr { dest, args } => {
+            st.flush_nursery_cursor();
             let dest_idx = usize::try_from(dest.raw()).unwrap_or(0);
             let dest_params = fn_spec
                 .blocks
                 .get(dest_idx)
                 .map_or(&[][..], |b| b.args.as_slice());
             let suffix = format_br_args(st, plan, args, dest_params);
-            st.lines
-                .push(format!("    llvm.br ^bb{}{suffix}", dest.raw()));
+            let lbl = format_wasm_preheader_or_bb_label(st, dest.raw());
+            st.lines.push(format!("    llvm.br {lbl}{suffix}"));
         }
         OpKind::CfCondBr {
             cond,
@@ -5610,6 +7212,7 @@ fn emit_llvm_block_op(
             false_dest,
             false_args,
         } => {
+            st.flush_nursery_cursor();
             let cv = st.use_as_ty(*cond, "i1");
             let t_idx = usize::try_from(true_dest.raw()).unwrap_or(0);
             let f_idx = usize::try_from(false_dest.raw()).unwrap_or(0);
@@ -5623,13 +7226,28 @@ fn emit_llvm_block_op(
                 .map_or(&[][..], |b| b.args.as_slice());
             let t_suf = format_br_args(st, plan, true_args, t_params);
             let f_suf = format_br_args(st, plan, false_args, f_params);
+            let t_lbl = format_wasm_preheader_or_bb_label(st, true_dest.raw());
+            let f_lbl = format_wasm_preheader_or_bb_label(st, false_dest.raw());
             st.lines.push(format!(
-                "    llvm.cond_br {cv}, ^bb{}{t_suf}, ^bb{}{f_suf}",
-                true_dest.raw(),
-                false_dest.raw()
+                "    llvm.cond_br {cv}, {t_lbl}{t_suf}, {f_lbl}{f_suf}"
             ));
         }
+        OpKind::CfSwitch {
+            flag,
+            default_dest,
+            default_args,
+            cases,
+        } => {
+            emit_llvm_cf_switch_op(
+                st,
+                plan,
+                fn_spec,
+                (*flag, *default_dest, default_args),
+                cases,
+            );
+        }
         OpKind::FuncReturn { operands } => {
+            st.flush_nursery_cursor();
             if st.emitted_self_tail_br {
                 st.emitted_self_tail_br = false;
                 return;
@@ -5643,6 +7261,71 @@ fn emit_llvm_block_op(
                 st.lines.push(String::from("    llvm.return"));
             }
         }
+    }
+}
+
+/// Formats `^wasm_roots_prehdr` when `st.wasm_preheader_target` redirects `dest_raw` from `^bb0`,
+/// or `^bb{dest_raw}` otherwise.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `dest_raw` - Target raw block index.
+///
+/// # Returns
+/// Formatted MLIR block label token.
+fn format_wasm_preheader_or_bb_label(st: &FnEmitState, dest_raw: u32) -> String {
+    if st.wasm_preheader_target == usize::try_from(dest_raw).ok() {
+        String::from("^wasm_roots_prehdr")
+    } else {
+        format!("^bb{dest_raw}")
+    }
+}
+
+/// Emits a textual `llvm.switch` terminator for `OpKind::CfSwitch`.
+///
+/// # Arguments
+/// * `st` - Active [`FnEmitState`].
+/// * `plan` - Function [`GcLivenessPlan`].
+/// * `fn_spec` - Enclosing [`FunctionSpec`].
+/// * `head` - Tuple `(flag, default_dest, default_args)`.
+/// * `cases` - Slice of `(case_val, case_dest, case_args)` arms.
+fn emit_llvm_cf_switch_op(
+    st: &mut FnEmitState,
+    plan: &GcLivenessPlan,
+    fn_spec: &FunctionSpec,
+    head: (SsaVal, olang_mlir::builder::BlockId, &[SsaVal]),
+    cases: &[(i64, olang_mlir::builder::BlockId, Vec<SsaVal>)],
+) {
+    let (flag, default_dest, default_args) = head;
+    st.flush_nursery_cursor();
+    let fv = st.use_as_ty(flag, "i64");
+    let d_idx = usize::try_from(default_dest.raw()).unwrap_or(0);
+    let d_params = fn_spec
+        .blocks
+        .get(d_idx)
+        .map_or(&[][..], |b| b.args.as_slice());
+    let d_suf = format_br_args(st, plan, default_args, d_params);
+    let d_lbl = format_wasm_preheader_or_bb_label(st, default_dest.raw());
+    let mut case_lines = Vec::with_capacity(cases.len());
+    for (cv, c_dest, c_args) in cases {
+        let c_idx = usize::try_from(c_dest.raw()).unwrap_or(0);
+        let c_params = fn_spec
+            .blocks
+            .get(c_idx)
+            .map_or(&[][..], |b| b.args.as_slice());
+        let c_suf = format_br_args(st, plan, c_args, c_params);
+        let c_lbl = format_wasm_preheader_or_bb_label(st, c_dest.raw());
+        case_lines.push(format!("      {cv}: {c_lbl}{c_suf}"));
+    }
+    if case_lines.is_empty() {
+        st.lines.push(format!(
+            "    llvm.switch {fv} : i64, {d_lbl}{d_suf} [\n    ]"
+        ));
+    } else {
+        st.lines.push(format!(
+            "    llvm.switch {fv} : i64, {d_lbl}{d_suf} [\n{}\n    ]",
+            case_lines.join(",\n")
+        ));
     }
 }
 
@@ -5706,6 +7389,13 @@ pub fn convert_oml_to_llvm_text_with_mode(
     module: &MlirModuleSpec,
     gc_mode: GcRootLoweringMode,
 ) -> (String, Vec<FrametableSiteEntry>) {
+    let outlined;
+    let module = if gc_mode == GcRootLoweringMode::WasmLinearShadowStack {
+        outlined = crate::inline_try::outline_wasm_inline_try_regions(module);
+        &outlined
+    } else {
+        module
+    };
     let mut module_fns = BTreeMap::new();
     let mut fn_cconvs = BTreeMap::new();
     for f in &module.functions {
@@ -5722,7 +7412,11 @@ pub fn convert_oml_to_llvm_text_with_mode(
         let cconv = if fn_wasm_export_name(f).is_some() {
             LlvmCallingConv::Ccc
         } else {
-            classify_oml_fn_calling_conv(&f.sym_name, f.visibility, !f.blocks.is_empty())
+            classify_oml_fn_calling_conv(
+                &f.sym_name,
+                f.visibility,
+                OmlFnBodyPresence::from_bool(!f.blocks.is_empty()),
+            )
         };
         fn_cconvs.insert(f.sym_name.clone(), cconv);
     }
@@ -5734,6 +7428,7 @@ pub fn convert_oml_to_llvm_text_with_mode(
         extern_fn_order: Vec::new(),
         extern_globals: BTreeSet::new(),
         string_globals: BTreeMap::new(),
+        vtable_globals: BTreeMap::new(),
         method_cache_globals: Vec::new(),
         static_closures: Vec::new(),
         closure_shims: BTreeMap::new(),
@@ -5771,7 +7466,16 @@ pub fn convert_oml_to_llvm_text_with_mode(
             let packed_loc = (i64::from(entry.fn_index) << 32) | i64::from(entry.site_index);
             ft_words.push(packed_loc);
             ft_words.push(i64::from(entry.num_frame_slots));
-            ft_words.push(i64::from_ne_bytes(entry.live_root_bitmap.to_ne_bytes()));
+            let bitmap_word_cnt = (usize::try_from(entry.num_frame_slots)
+                .unwrap_or(0)
+                .saturating_add(63)
+                / 64)
+                .max(1);
+            let mut bwords = entry.live_root_bitmap.to_words_le();
+            bwords.resize(bitmap_word_cnt, 0);
+            for word in bwords {
+                ft_words.push(i64::from_ne_bytes(word.to_ne_bytes()));
+            }
         }
         let ft_len = ft_words.len();
         let ft_csv: Vec<String> = ft_words.iter().map(ToString::to_string).collect();
@@ -5886,11 +7590,156 @@ fn coerce_llvm_dialect_val(
     }
 }
 
-/// Emits synthesized `internal` `ccc`-to-`tailcc` closure and function-pointer shims into `out`.
+/// Appends closure capture GEP/load/coercion instructions into `body_lines` and `call_args`.
 ///
-/// OCaml closure entry shims (`%arg0: !llvm.ptr` domain state + value result) always expose the uniform
-/// `(!llvm.ptr, val_ty, ...) -> val_ty` indirect-call ABI expected by `olang_rt_apply*` and inline closure
-/// dispatch, coercing any `!llvm.ptr` / unboxed capture or result types across the `tailcc` call.
+/// # Arguments
+/// * `shim` - [`ClosureShimSpec`] descriptor.
+/// * `cap_layout` - `(num_caps, rel_env_start)` capture layout pair.
+/// * `val_ty` - Boxed value LLVM type string.
+/// * `body_lines` - Instruction accumulator.
+/// * `next_tmp` - Monotonic SSA temporary counter.
+/// * `call_args` - Target call argument accumulator.
+fn emit_closure_shim_capture_loads(
+    shim: &ClosureShimSpec,
+    cap_layout: (usize, i64),
+    val_ty: &'static str,
+    body_lines: &mut Vec<String>,
+    next_tmp: &mut u32,
+    call_args: &mut Vec<String>,
+) {
+    let (num_caps, rel_env_start) = cap_layout;
+    if num_caps == 0 {
+        return;
+    }
+    let (clos_ptr, ptr_ty) = if val_ty == "!llvm.ptr<1>" {
+        (String::from("%arg1"), "!llvm.ptr<1>")
+    } else {
+        let cp = format!("%t{}", *next_tmp);
+        *next_tmp = next_tmp.saturating_add(1);
+        body_lines.push(format!("    {cp} = llvm.inttoptr %arg1 : i64 to !llvm.ptr"));
+        (cp, "!llvm.ptr")
+    };
+    for cap_idx in 0..num_caps {
+        let ofs = rel_env_start.saturating_add(i64::try_from(cap_idx).unwrap_or(0));
+        let (c_ofs, cap_gep, cap_raw) = (
+            format!("%t{}", *next_tmp),
+            format!("%t{}", next_tmp.saturating_add(1)),
+            format!("%t{}", next_tmp.saturating_add(2)),
+        );
+        *next_tmp = next_tmp.saturating_add(3);
+        body_lines.push(format!(
+            "    {c_ofs} = llvm.mlir.constant({ofs} : i64) : i64"
+        ));
+        body_lines.push(format!(
+            "    {cap_gep} = llvm.getelementptr {clos_ptr}[{c_ofs}] : ({ptr_ty}, i64) -> {ptr_ty}, i64"
+        ));
+        body_lines.push(format!(
+            "    {cap_raw} = llvm.load {cap_gep} : {ptr_ty} -> {val_ty}"
+        ));
+        let pty = shim
+            .params
+            .get(cap_idx.saturating_add(1))
+            .copied()
+            .unwrap_or(val_ty);
+        call_args.push(coerce_llvm_dialect_val(
+            body_lines, next_tmp, cap_raw, val_ty, pty,
+        ));
+    }
+}
+
+/// Emits a uniform `(domain_state, closure_val, arg_0..arg_{N-1}) -> val_ty` `ccc` closure shim.
+///
+/// # Arguments
+/// * `out` - Output MLIR buffer.
+/// * `shim` - [`ClosureShimSpec`] descriptor.
+/// * `layout` - `(arity, num_caps, rel_env_start)` tuple.
+/// * `gc_mode` - Active [`GcRootLoweringMode`].
+/// * `val_ty` - Boxed value LLVM type string.
+/// * `lf` - Newline character.
+fn emit_uniform_closure_ccc_shim(
+    out: &mut String,
+    shim: &ClosureShimSpec,
+    layout: (usize, usize, i64),
+    gc_mode: GcRootLoweringMode,
+    val_ty: &'static str,
+    lf: char,
+) {
+    let (arity, num_caps, rel_env_start) = layout;
+    let cc_prefix = format_call_cconv_prefix(shim.target_cconv);
+    let mut body_lines = Vec::new();
+    let mut next_tmp = 0_u32;
+    let mut header_params = Vec::with_capacity(arity.saturating_add(2));
+    header_params.push(String::from("%arg0: !llvm.ptr"));
+    header_params.push(format!("%arg1: {val_ty}"));
+    for a_idx in 0..arity {
+        header_params.push(format!("%arg{}: {val_ty}", a_idx.saturating_add(2)));
+    }
+    let mut call_args = Vec::with_capacity(shim.params.len());
+    let ds_pty = shim.params.first().copied().unwrap_or("!llvm.ptr");
+    call_args.push(coerce_llvm_dialect_val(
+        &mut body_lines,
+        &mut next_tmp,
+        String::from("%arg0"),
+        "!llvm.ptr",
+        ds_pty,
+    ));
+    emit_closure_shim_capture_loads(
+        shim,
+        (num_caps, rel_env_start),
+        val_ty,
+        &mut body_lines,
+        &mut next_tmp,
+        &mut call_args,
+    );
+    for a_idx in 0..arity {
+        let arg_name = format!("%arg{}", a_idx.saturating_add(2));
+        let pty = shim
+            .params
+            .get(1_usize.saturating_add(num_caps).saturating_add(a_idx))
+            .copied()
+            .unwrap_or(val_ty);
+        call_args.push(coerce_llvm_dialect_val(
+            &mut body_lines,
+            &mut next_tmp,
+            arg_name,
+            val_ty,
+            pty,
+        ));
+    }
+    let rt = shim.ret.unwrap_or(val_ty);
+    let gc_attr = format_llvm_func_gc_attr(gc_mode, shim.leaf_status, None);
+    let _ = write!(
+        out,
+        "  llvm.func internal @{}({}) -> {val_ty}{gc_attr} {{{lf}",
+        shim.shim_sym,
+        header_params.join(", ")
+    );
+    for line in &body_lines {
+        let _ = write!(out, "{line}{lf}");
+    }
+    let tail_kw = if rt == val_ty { " tail" } else { "" };
+    let _ = write!(
+        out,
+        "    %0 = llvm.call{cc_prefix}{tail_kw} @{}({}) : ({}) -> {rt}{lf}",
+        shim.target_sym,
+        call_args.join(", "),
+        shim.params.join(", ")
+    );
+    let mut ret_lines = Vec::new();
+    let ret_val = coerce_llvm_dialect_val(
+        &mut ret_lines,
+        &mut next_tmp,
+        String::from("%0"),
+        rt,
+        val_ty,
+    );
+    for line in &ret_lines {
+        let _ = write!(out, "{line}{lf}");
+    }
+    let _ = write!(out, "    llvm.return {ret_val} : {val_ty}{lf}  }}{lf}");
+}
+
+/// Emits synthesized `internal` `ccc`-to-`tailcc` closure and function-pointer shims into `out`.
 ///
 /// # Arguments
 /// * `out` - Output MLIR buffer.
@@ -5905,6 +7754,11 @@ fn emit_closure_ccc_shims(
 ) {
     let val_ty = lower_oml_type_to_llvm_str_with_mode(MlirType::Oml(OmlType::Value), gc_mode);
     for shim in mctx.closure_shims.values() {
+        if let Some(layout) = shim.uniform_layout {
+            emit_uniform_closure_ccc_shim(out, shim, layout, gc_mode, val_ty, lf);
+            continue;
+        }
+        let cc_prefix = format_call_cconv_prefix(shim.target_cconv);
         let is_ocaml_clos = shim.ret.is_some();
         let mut body_lines = Vec::new();
         let mut next_tmp = 0_u32;
@@ -5942,7 +7796,7 @@ fn emit_closure_ccc_shims(
             let tail_kw = if rt == ext_rt { " tail" } else { "" };
             let _ = write!(
                 out,
-                "    %0 = llvm.call tailcc{tail_kw} @{}({}) : ({}) -> {rt}{lf}",
+                "    %0 = llvm.call{cc_prefix}{tail_kw} @{}({}) : ({}) -> {rt}{lf}",
                 shim.target_sym,
                 call_args.join(", "),
                 shim.params.join(", ")
@@ -5962,7 +7816,7 @@ fn emit_closure_ccc_shims(
         } else {
             let _ = write!(
                 out,
-                "    llvm.call tailcc tail @{}({}) : ({}) -> (){lf}    llvm.return{lf}",
+                "    llvm.call{cc_prefix} tail @{}({}) : ({}) -> (){lf}    llvm.return{lf}",
                 shim.target_sym,
                 call_args.join(", "),
                 shim.params.join(", ")
@@ -6011,6 +7865,7 @@ fn emit_module_globals_and_externs(
             "  llvm.mlir.global internal constant @{csym}() {{addr_space = 0 : i32, alignment = 8 : i64}} : !llvm.struct<(i64, !llvm.ptr, i64)> {{{lf}    %0 = llvm.mlir.constant({clos_hdr_word} : i64) : i64{lf}    %1 = llvm.mlir.addressof @{code_sym} : !llvm.ptr{lf}    %2 = llvm.mlir.constant({closinfo} : i64) : i64{lf}    %3 = llvm.mlir.zero : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %4 = llvm.insertvalue %0, %3[0] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %5 = llvm.insertvalue %1, %4[1] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    %6 = llvm.insertvalue %2, %5[2] : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}    llvm.return %6 : !llvm.struct<(i64, !llvm.ptr, i64)>{lf}  }}{lf}"
         );
     }
+    emit_static_vtable_globals(out, &mctx.vtable_globals, lf);
 
     if mctx.extern_globals.remove("__olang_oo_id_block") {
         let _ = write!(
@@ -6039,6 +7894,9 @@ fn emit_module_globals_and_externs(
         if gc_mode == GcRootLoweringMode::StatepointStackmaps && sig.leaf == GcLeafAttr::LeafNoGc {
             passthrough_items.push(String::from("\"gc-leaf-function\""));
         }
+        if esym == "olang_rt_arch_setjmp" {
+            passthrough_items.push(String::from("\"returns_twice\""));
+        }
         if let Some((imp_mod, imp_name)) = &sig.wasm_import {
             let em = escape_mlir_str_literal(imp_mod);
             let en = escape_mlir_str_literal(imp_name);
@@ -6059,6 +7917,53 @@ fn emit_module_globals_and_externs(
             "  llvm.func {cc_str}@{esym}({}){ret_s}{ext_attr}{lf}",
             sig.params.join(", ")
         );
+    }
+}
+
+/// Emits static read-only `llvm.mlir.global internal constant @__olang_vtable_*` dispatch tables.
+///
+/// # Arguments
+/// * `out` - Destination MLIR `llvm`-dialect text buffer.
+/// * `vtable_globals` - Map `vtable_sym -> [(static_clos_sym, tag_hash)]` sorted by `tag_hash`.
+/// * `lf` - Newline character.
+fn emit_static_vtable_globals(
+    out: &mut String,
+    vtable_globals: &BTreeMap<String, Vec<(String, i64)>>,
+    lf: char,
+) {
+    for (vsym, entries) in vtable_globals {
+        let m_cnt = i64::try_from(entries.len()).unwrap_or(0);
+        let wosize = 2_i64.saturating_add(m_cnt.saturating_mul(2));
+        let hdr_word = (wosize << 10) | (3_i64 << 8);
+        let tagged_mc = (m_cnt << 1) | 1;
+        let mut field_tys = vec!["i64", "i64", "i64"];
+        for _ in entries {
+            field_tys.push("!llvm.ptr");
+            field_tys.push("i64");
+        }
+        let struct_ty = format!("!llvm.struct<({})>", field_tys.join(", "));
+        let _ = write!(
+            out,
+            "  llvm.mlir.global internal constant @{vsym}() {{addr_space = 0 : i32, alignment = 8 : i64}} : {struct_ty} {{{lf}"
+        );
+        let _ = write!(
+            out,
+            "    %h = llvm.mlir.constant({hdr_word} : i64) : i64{lf}    %mc = llvm.mlir.constant({tagged_mc} : i64) : i64{lf}    %r0 = llvm.mlir.constant(1 : i64) : i64{lf}    %c8 = llvm.mlir.constant(8 : i64) : i64{lf}    %s0 = llvm.mlir.zero : {struct_ty}{lf}    %s1 = llvm.insertvalue %h, %s0[0] : {struct_ty}{lf}    %s2 = llvm.insertvalue %mc, %s1[1] : {struct_ty}{lf}    %s3 = llvm.insertvalue %r0, %s2[2] : {struct_ty}{lf}"
+        );
+        let mut prev_s = String::from("%s3");
+        for (idx, (clos_sym, tag_hash)) in entries.iter().enumerate() {
+            let slot_cl = 3_usize.saturating_add(idx.saturating_mul(2));
+            let slot_tg = slot_cl.saturating_add(1);
+            let tagged_hash = (*tag_hash << 1) | 1;
+            let s_cl = format!("%sa{idx}");
+            let s_tg = format!("%sb{idx}");
+            let _ = write!(
+                out,
+                "    %b{idx} = llvm.mlir.addressof @{clos_sym} : !llvm.ptr{lf}    %p{idx} = llvm.getelementptr %b{idx}[%c8] : (!llvm.ptr, i64) -> !llvm.ptr, i8{lf}    %t{idx} = llvm.mlir.constant({tagged_hash} : i64) : i64{lf}    {s_cl} = llvm.insertvalue %p{idx}, {prev_s}[{slot_cl}] : {struct_ty}{lf}    {s_tg} = llvm.insertvalue %t{idx}, {s_cl}[{slot_tg}] : {struct_ty}{lf}"
+            );
+            prev_s = s_tg;
+        }
+        let _ = write!(out, "    llvm.return {prev_s} : {struct_ty}{lf}  }}{lf}");
     }
 }
 
@@ -6139,6 +8044,13 @@ fn is_direct_llvm_builder_module(module: &MlirModuleSpec, gc_mode: GcRootLowerin
     for f in &module.functions {
         if f.blocks.is_empty() {
             continue;
+        }
+        if f.debug.fn_loc.is_some()
+            || !f.debug.op_locs.is_empty()
+            || !f.debug.ssa_locs.is_empty()
+            || !f.debug.variables.is_empty()
+        {
+            return false;
         }
         if let Some(leaf_fns) = &wasm_leaf_set
             && !leaf_fns.contains(&f.sym_name)
@@ -6301,11 +8213,12 @@ fn coerce_builder_val<'c, 'b>(
         return Ok(val);
     }
     let i1_t = b.i1_type();
+    let i8_t = b.i8_type();
     let i32_t = b.i32_type();
     let i64_t = b.i64_type();
     let f64_t = b.f64_type();
     if src_ty != i64_t {
-        let as_i64 = if src_ty == i1_t || src_ty == i32_t {
+        let as_i64 = if src_ty == i1_t || src_ty == i8_t || src_ty == i32_t {
             b.zext(block, val, i64_t)
         } else if src_ty == f64_t {
             b.bitcast(block, val, i64_t)
@@ -6314,7 +8227,7 @@ fn coerce_builder_val<'c, 'b>(
         };
         return as_i64.and_then(|v64| coerce_builder_val(b, block, v64, dst_ty));
     }
-    if dst_ty == i1_t || dst_ty == i32_t {
+    if dst_ty == i1_t || dst_ty == i8_t || dst_ty == i32_t {
         b.trunc(block, val, dst_ty)
     } else if dst_ty == f64_t {
         b.bitcast(block, val, f64_t)
@@ -6381,6 +8294,9 @@ fn emit_builder_const_and_tag_op<'c, 'r>(
         "arith.constant" => {
             let v_res = match find_attr(attrs, "value") {
                 Some(MlirAttr::Flag(fl)) => b.const_i1(block, *fl),
+                Some(MlirAttr::I8(n)) => {
+                    b.const_i64(block, i64::from(u8::from_ne_bytes(n.to_ne_bytes())))
+                }
                 Some(MlirAttr::I32(n)) => b.const_i32(block, *n),
                 Some(MlirAttr::F64Bits(bits)) => b.const_f64(block, f64::from_bits(*bits)),
                 Some(MlirAttr::I64(n)) => b.const_i64(block, *n),
@@ -7020,40 +8936,7 @@ fn emit_builder_block_op<'c, 'r>(
             callee,
             args,
             results,
-        } => {
-            let call_res = results.first().copied();
-            let call_rt = call_res.map(|r| builder_llvm_type(b, gc_mode, r.ty, (false, false)));
-            let arg_tys: Vec<melior::ir::Type<'c>> = args
-                .iter()
-                .map(|&a| builder_llvm_type(b, gc_mode, a.ty, (false, false)))
-                .collect();
-            let callee_cc = resolve_callee_cconv(callee, fctx.fn_cconvs);
-            let is_tail = check_tail_position(site.0, site.1, call_res, 0);
-            let tail_kind =
-                select_builder_tail_kind(fctx, callee, callee_cc, &arg_tys, call_rt, is_tail);
-            args.iter()
-                .zip(arg_tys.iter())
-                .map(|(&a, &aty)| lookup_coerced_builder_val(b, blk_ref, &fctx.vals, a, aty))
-                .collect::<OlangResult<Vec<_>>>()
-                .and_then(|cargs| {
-                    b.call_direct_with_cconv(blk_ref, callee, &cargs, call_rt, tail_kind, callee_cc)
-                })
-                .and_then(|opt_v| {
-                    if let (Some(r0), Some(v)) = (results.first(), opt_v) {
-                        let pref = builder_llvm_type(
-                            b,
-                            gc_mode,
-                            r0.ty,
-                            (false, plan.immediates.contains(&r0.id)),
-                        );
-                        coerce_builder_val(b, blk_ref, v, pref).map(|cv| {
-                            fctx.vals.insert(r0.id, cv);
-                        })
-                    } else {
-                        Ok(())
-                    }
-                })
-        }
+        } => emit_builder_func_call_op(fctx, blk_ref, site, (callee.as_str(), args, results)),
         OpKind::CfBr { dest, args } => {
             let d_idx = usize::try_from(dest.raw()).unwrap_or(0);
             let d_params = fctx
@@ -7082,6 +8965,18 @@ fn emit_builder_block_op<'c, 'r>(
             (true_dest.raw(), true_args.as_slice()),
             (false_dest.raw(), false_args.as_slice()),
         ),
+        OpKind::CfSwitch {
+            flag,
+            default_dest,
+            default_args,
+            cases,
+        } => emit_builder_switch(
+            fctx,
+            blk_ref,
+            *flag,
+            (default_dest.raw(), default_args.as_slice()),
+            cases,
+        ),
         OpKind::FuncReturn { operands } => {
             if let (Some(&r0), Some(rt)) = (operands.first(), fctx.ret_ty) {
                 lookup_coerced_builder_val(b, blk_ref, &fctx.vals, r0, rt)
@@ -7091,6 +8986,55 @@ fn emit_builder_block_op<'c, 'r>(
             }
         }
     }
+}
+
+/// Emits `OpKind::FuncCall` on `blk_ref` during direct [`LlvmDialectBuilder`] lowering.
+///
+/// # Arguments
+/// * `fctx` - Mutable [`BuilderFnCtx`].
+/// * `blk_ref` - Current [`melior::ir::Block`].
+/// * `site` - `(block_ops, op_idx)` for tail-position detection.
+/// * `call` - Tuple `(callee, args, results)`.
+///
+/// # Errors
+/// Returns [`OlangError::LlvmDialectBuild`] if instruction emission fails.
+fn emit_builder_func_call_op<'c, 'r>(
+    fctx: &mut BuilderFnCtx<'_, 'c, 'r>,
+    blk_ref: &'r melior::ir::Block<'c>,
+    site: (&[OpKind], usize),
+    call: (&str, &[SsaVal], &[SsaVal]),
+) -> OlangResult<()> {
+    let (callee, args, results) = call;
+    let b = fctx.b;
+    let gc_mode = fctx.gc_mode;
+    let plan = fctx.plan;
+    let call_res = results.first().copied();
+    let call_rt = call_res.map(|r| builder_llvm_type(b, gc_mode, r.ty, (false, false)));
+    let arg_tys: Vec<melior::ir::Type<'c>> = args
+        .iter()
+        .map(|&a| builder_llvm_type(b, gc_mode, a.ty, (false, false)))
+        .collect();
+    let callee_cc = resolve_callee_cconv(callee, fctx.fn_cconvs);
+    let is_tail = check_tail_position(site.0, site.1, call_res, 0);
+    let tail_kind = select_builder_tail_kind(fctx, callee, callee_cc, &arg_tys, call_rt, is_tail);
+    args.iter()
+        .zip(arg_tys.iter())
+        .map(|(&a, &aty)| lookup_coerced_builder_val(b, blk_ref, &fctx.vals, a, aty))
+        .collect::<OlangResult<Vec<_>>>()
+        .and_then(|cargs| {
+            b.call_direct_with_cconv(blk_ref, callee, &cargs, call_rt, tail_kind, callee_cc)
+        })
+        .and_then(|opt_v| {
+            if let (Some(r0), Some(v)) = (results.first(), opt_v) {
+                let pref =
+                    builder_llvm_type(b, gc_mode, r0.ty, (false, plan.immediates.contains(&r0.id)));
+                coerce_builder_val(b, blk_ref, v, pref).map(|cv| {
+                    fctx.vals.insert(r0.id, cv);
+                })
+            } else {
+                Ok(())
+            }
+        })
 }
 
 /// Emits `OpKind::CfCondBr` on `blk_ref` during direct [`LlvmDialectBuilder`] lowering.
@@ -7154,6 +9098,80 @@ fn emit_builder_cond_br<'c, 'r>(
                     )
                 })
         })
+    })
+}
+
+/// Emits `OpKind::CfSwitch` on `blk_ref` during direct [`LlvmDialectBuilder`] lowering.
+///
+/// # Arguments
+/// * `fctx` - Shared [`BuilderFnCtx`].
+/// * `blk_ref` - Current [`melior::ir::Block`].
+/// * `flag` - Integer selector [`SsaVal`].
+/// * `default_edge` - `(default_dest_raw, default_args)`.
+/// * `cases` - Slice of `(case_val, case_dest, case_args)` jump-table arms.
+///
+/// # Errors
+/// Returns [`OlangError::LlvmDialectBuild`] if instruction emission fails.
+fn emit_builder_switch<'c, 'r>(
+    fctx: &BuilderFnCtx<'_, 'c, 'r>,
+    blk_ref: &'r melior::ir::Block<'c>,
+    flag: SsaVal,
+    default_edge: (u32, &[SsaVal]),
+    cases: &[(i64, olang_mlir::builder::BlockId, Vec<SsaVal>)],
+) -> OlangResult<()> {
+    let b = fctx.b;
+    let plan = fctx.plan;
+    let d_idx = usize::try_from(default_edge.0).unwrap_or(0);
+    let d_params = fctx
+        .canonical
+        .blocks
+        .get(d_idx)
+        .map_or(&[][..], |db| db.args.as_slice());
+    let d_res = collect_builder_br_args(
+        b,
+        fctx.gc_mode,
+        blk_ref,
+        &fctx.vals,
+        plan,
+        default_edge.1,
+        d_params,
+    );
+    let d_args = d_res?;
+    fctx.block_refs.get(d_idx).map_or(Ok(()), |d_ref| {
+        let mut built_case_args: Vec<(
+            i64,
+            &melior::ir::Block<'c>,
+            Vec<melior::ir::Value<'c, 'r>>,
+        )> = Vec::with_capacity(cases.len());
+        for (cv, c_dest, c_args) in cases {
+            let c_idx = usize::try_from(c_dest.raw()).unwrap_or(0);
+            let c_params = fctx
+                .canonical
+                .blocks
+                .get(c_idx)
+                .map_or(&[][..], |cb| cb.args.as_slice());
+            let ca_res = collect_builder_br_args(
+                b,
+                fctx.gc_mode,
+                blk_ref,
+                &fctx.vals,
+                plan,
+                c_args,
+                c_params,
+            );
+            let ca = ca_res?;
+            let _ = fctx
+                .block_refs
+                .get(c_idx)
+                .map(|c_ref| built_case_args.push((*cv, c_ref, ca)));
+        }
+        let fv = lookup_coerced_builder_val(b, blk_ref, &fctx.vals, flag, b.i64_type())?;
+        let case_refs: Vec<(i64, &melior::ir::Block<'c>, &[melior::ir::Value<'c, 'r>])> =
+            built_case_args
+                .iter()
+                .map(|(cv, c_ref, ca)| (*cv, *c_ref, ca.as_slice()))
+                .collect();
+        b.switch(blk_ref, fv, (d_ref, &d_args), &case_refs)
     })
 }
 
@@ -7234,6 +9252,7 @@ fn declare_builder_extern_callees<'c>(
                 | OpKind::Generic { .. }
                 | OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::FuncReturn { .. } => Ok(()),
             })
         })
@@ -7523,7 +9542,11 @@ fn build_direct_llvm_module<'c>(
         .map(|f| {
             (
                 f.sym_name.clone(),
-                classify_oml_fn_calling_conv(&f.sym_name, f.visibility, !f.blocks.is_empty()),
+                classify_oml_fn_calling_conv(
+                    &f.sym_name,
+                    f.visibility,
+                    OmlFnBodyPresence::from_bool(!f.blocks.is_empty()),
+                ),
             )
         })
         .collect();

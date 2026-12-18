@@ -9,23 +9,30 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::{
     OlangError, OlangResult,
-    warnings::{OcamlWarningNumber, WarningDisposition, WarningFilterSet},
+    warnings::{
+        AlertDisposition, AlertFilterSet, AlertName, OcamlWarningNumber, WarningDisposition,
+        WarningFilterSet,
+    },
 };
 use olang_syntax::{
     ast::{
-        AstArena, AttrPayload, CallArg, ClosedFlag, Constant, ConstructorArgs, ConstructorDecl,
-        ConstructorHead, ExceptionDecl, ExceptionDeclKind, Expr, ExternalDecl, FuncParam,
-        FunctionExpr, InjectivityFlag, LetBinding, LetOpBinding, LetTypeConstraint, MatchArm,
-        MatchRhs, MutableFlag, ObjectTypeField, PackageType, ParamLabel, Pattern, PolyVariantField,
-        PolyVariantKind, PresenceFlag, PrivateFlag, QualIdent, RecFlag, RecordExprField,
-        RecordPatField, TypeDecl, TypeDeclKind, TypeExpr, TypeExtension, ValueName, Variance,
+        AstArena, AttrPayload, Attribute, BoolLit, CallArg, ClassDecl, ClassExpr, ClassField,
+        ClosedFlag, Constant, ConstructorArgs, ConstructorDecl, ConstructorHead, CustomIndexOp,
+        ExceptionDecl, ExceptionDeclKind, Expr, ExternalDecl, FuncParam, FunctionExpr,
+        IndexBracket, IndexOpAccess, IndexOpArity, InjectivityFlag, LetBinding, LetOpBinding,
+        LetTypeConstraint, LocalDeclItem, MatchArm, MatchRhs, ModExpr, ModPath, MutableFlag,
+        ObjectBody, ObjectTypeField, OverrideFlag, PackageType, ParamLabel, Pattern,
+        PolyVariantField, PolyVariantKind, PresenceFlag, PrivateFlag, QualIdent, RecFlag,
+        RecordExprField, RecordFieldDecl, RecordPatField, StructItem, TypeDecl, TypeDeclKind,
+        TypeExpr, TypeExtension, ValueName, Variance,
     },
     lexer::IntSuffix,
     source_map::SourceMap,
 };
 use olang_types::{
     compiler::{
-        ExprId, LabelIdent, LowerIdent, PatId, StampId, SymbolId, TypeExprId, TypeLevel, TypeVarId,
+        ClassExprId, ExprId, LabelIdent, LowerIdent, ModExprId, OperatorIdent, PatId, StampId,
+        SymbolId, TypeExprId, TypeLevel, TypeVarId, UpperIdent,
     },
     modes::DiagnosticKind,
     span::SourceSpan,
@@ -33,6 +40,7 @@ use olang_types::{
 
 use crate::{
     classes::{check_immediate_object, check_new_instance, check_subtype},
+    format_gadt::{FormatGadtNode, extract_expected_format6, synthesize_format6_gadt},
     gadts::{
         bind_locally_abstract_types_at_level, check_no_scope_escape, instantiate_ctor_expr,
         instantiate_ctor_pat, unify_ctor_pattern_head, verify_refutation_clause,
@@ -44,12 +52,16 @@ use crate::{
         extract_atomic_field_flag, has_attr_named,
     },
     patterns::analyze_match_arms,
-    resolve::{LexicalEnv, Namespace, SymbolTable, arr, arr2, value_name_key},
+    resolve::{
+        DisambiguationOutcome, LexicalEnv, Namespace, SymbolTable, arr, arr2, value_name_key,
+    },
     rows::{PolyTagHashTable, expand_poly_type_dispatch},
     types::{
-        AtomicFieldFlag, CtorInfo, CtorPayload, FieldInfo, GadtFlag, ObjMethodEntry, ObjRowState,
-        Polarity, PolyRowState, PolyTagSpec, PrimTy, SemSig, SemTypeKind, SkolemInfo, Ty,
-        TypeArena, TypeDeclInfo, TypeId, TypeScheme, UnboxedFlag, builtin_stamps,
+        AtomicFieldFlag, CtorInfo, CtorPayload, ExternalAllocMode, ExternalDeclMeta,
+        ExtractedDocstring, FieldInfo, GadtFlag, LexicalScopeSnapshot, ModuleSigBody,
+        ObjMethodEntry, ObjRowState, Polarity, PolyRowState, PolyTagSpec, PrimTy, ResolvedIndexOp,
+        SemSig, SemTypeKind, SkolemInfo, Ty, TypeArena, TypeDeclInfo, TypeId, TypeScheme,
+        UnboxedFlag, builtin_stamps,
     },
     unify::{
         UnifyMode, classify_expansiveness, constructor_param_injective, constructor_param_variance,
@@ -203,6 +215,32 @@ impl PatBindings {
     }
 }
 
+/// Generalized `(name, TypeScheme)` bindings paired with [`BoundVarSymbol`] records for a `let` group.
+type LetBindingGroupOutput = (Vec<(String, TypeScheme)>, Vec<BoundVarSymbol>);
+
+/// Accumulator for generalized schemes and symbol records across a `let ... and ...` binding group.
+struct LetGroupAcc {
+    /// Variable names already bound in the active `let` group.
+    group_seen: BTreeSet<String>,
+    /// Generalized `(name, TypeScheme)` pairs in declaration order.
+    evaluated: Vec<(String, TypeScheme)>,
+    /// Minted [`BoundVarSymbol`] records for unused-variable and `unused-rec-flag` checks.
+    sym_records: Vec<BoundVarSymbol>,
+}
+
+/// Bound variable record returned by [`TypeChecker::check_let_bindings_detailed`] for unused/rec warning checks.
+#[derive(Clone, Debug)]
+pub struct BoundVarSymbol {
+    /// Source-level bound variable identifier.
+    pub name: String,
+    /// Minted [`SymbolId`] in [`SymbolTable`].
+    pub sym: SymbolId,
+    /// Source span of the enclosing `let` binding.
+    pub span: SourceSpan,
+    /// Combined binding and pattern [`Attribute`]s (for scoped `[@warning]`).
+    pub attrs: Vec<Attribute>,
+}
+
 /// Decrements a [`TypeLevel`] by `1` (saturating at `0`).
 ///
 /// # Arguments
@@ -227,8 +265,6 @@ pub struct TypeChecker<'a> {
     pub env: &'a mut LexicalEnv,
     /// Symbol `DEF`/`REF` recorder.
     pub symbols: &'a mut SymbolTable,
-    /// 31-bit polymorphic variant tag hash collision table.
-    pub poly_hashes: PolyTagHashTable,
     /// Active Hindley-Milner [`TypeLevel`].
     pub level: TypeLevel,
     /// Active lexical/branch scope depth for GADT & local-type escape checks.
@@ -241,10 +277,30 @@ pub struct TypeChecker<'a> {
     pub active_internal_self: Option<(BTreeSet<String>, TypeId)>,
     /// Decorated inferred [`TypeId`] per [`ExprId`].
     pub expr_types: BTreeMap<ExprId, TypeId>,
+    /// Leading [`ParamLabel::Optional`] argument erasure counts (`?opt:None`) keyed by [`ExprId`].
+    pub erased_optional_args: BTreeMap<ExprId, usize>,
+    /// Decorated inferred [`TypeId`] per [`PatId`].
+    pub pat_types: BTreeMap<PatId, TypeId>,
+    /// Resolved custom and `Bigarray` indexing operators keyed by [`ExprId`].
+    pub resolved_index_ops: BTreeMap<ExprId, ResolvedIndexOp>,
+    /// Synthesized compile-time `CamlinternalFormatBasics` GADT AST nodes keyed by [`ExprId`].
+    pub format_gadt_ast: BTreeMap<ExprId, FormatGadtNode>,
+    /// Local lexical scope snapshots for `olang-lsp` completion and `.ocmt` v2 serialization.
+    pub scope_snapshots: Vec<LexicalScopeSnapshot>,
+    /// Extracted `(** ... *)` docstrings attached to items.
+    pub docstrings: Vec<ExtractedDocstring>,
+    /// Synthetic [`StampId`]s minted for `ConstructorArgs::InlineRecord` payloads (excluded from ambient `self.env.fields`).
+    pub inline_record_stamps: BTreeSet<StampId>,
     /// Accumulated non-fatal warnings (`not exhaustive`, `unused` arm, `useless-record-with`).
     pub warnings: Vec<SemaDiagnostic>,
     /// Active OCaml 5.5 numbered warning filter set (`-w` / `[@@@ocaml.warning]`).
     pub warning_filters: WarningFilterSet,
+    /// Active OCaml 5.5 alert filter set (`-alert` / `[@@@ocaml.alert]`).
+    pub alert_filters: AlertFilterSet,
+    /// Whether `-no-alias-deps` deferred root module-alias binding is active.
+    pub alias_deps: crate::SemaAliasDepsMode,
+    /// Whether the currently evaluated expression sits in syntactic tail position (for `W51` `[@tailcall]`).
+    pub in_tail_position: bool,
 }
 
 impl<'a> TypeChecker<'a> {
@@ -272,15 +328,24 @@ impl<'a> TypeChecker<'a> {
             arena,
             env,
             symbols,
-            poly_hashes: PolyTagHashTable::new(),
             level: TypeLevel::ROOT,
             scope_depth: 0,
             type_var_env: BTreeMap::new(),
             active_self_ty: None,
             active_internal_self: None,
             expr_types: BTreeMap::new(),
+            erased_optional_args: BTreeMap::new(),
+            pat_types: BTreeMap::new(),
+            resolved_index_ops: BTreeMap::new(),
+            format_gadt_ast: BTreeMap::new(),
+            scope_snapshots: Vec::new(),
+            docstrings: Vec::new(),
+            inline_record_stamps: BTreeSet::new(),
             warnings: Vec::new(),
             warning_filters: WarningFilterSet::default(),
+            alert_filters: AlertFilterSet::default(),
+            alias_deps: crate::SemaAliasDepsMode::TrackAliasDeps,
+            in_tail_position: false,
         }
     }
 
@@ -320,6 +385,379 @@ impl<'a> TypeChecker<'a> {
                 reason: format!("warning {} promoted to fatal error: {msg}", code.code()),
             }),
         }
+    }
+
+    /// Emits an OCaml `[@@deprecated]` (`W3`) or `[@@alert <name> "<msg>"]` diagnostic gated by
+    /// `self.alert_filters` and `self.warning_filters`.
+    ///
+    /// # Arguments
+    /// * `span` - Reference [`SourceSpan`].
+    /// * `alert_category` - Alert category name (`"deprecated"`, `"unsafe"`, etc.).
+    /// * `item_label` - Human-readable referenced item description.
+    /// * `message` - Optional custom message attached to the alert attribute.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::PatternCheck`] if the alert or `W3` is configured as fatal.
+    pub fn emit_alert(
+        &mut self,
+        span: SourceSpan,
+        alert_category: &str,
+        item_label: &str,
+        message: &str,
+    ) -> OlangResult<()> {
+        let detail = if message.is_empty() {
+            format!("alert {alert_category}: {item_label}")
+        } else {
+            format!("alert {alert_category}: {item_label}\n{message}")
+        };
+        if let Ok(aname) = AlertName::new(alert_category) {
+            match self.alert_filters.disposition(&aname) {
+                AlertDisposition::Suppressed => return Ok(()),
+                AlertDisposition::FatalError => {
+                    let loc = self.source_map.resolve_offset(span.start());
+                    return Err(OlangError::PatternCheck {
+                        file: loc.file,
+                        line: loc.line.get(),
+                        column: loc.column.get(),
+                        reason: format!("alert {alert_category} promoted to fatal error: {detail}"),
+                    });
+                }
+                AlertDisposition::EmitAlert => {}
+            }
+        }
+        if alert_category == "deprecated" {
+            let dep_msg = if message.is_empty() {
+                format!("deprecated: {item_label}")
+            } else {
+                format!("deprecated: {item_label} — {message}")
+            };
+            return self.emit_warning(span, OcamlWarningNumber::DEPRECATED, dep_msg);
+        }
+        let loc = self.source_map.resolve_offset(span.start());
+        self.warnings.push(SemaDiagnostic {
+            file: loc.file,
+            line: loc.line.get(),
+            column: loc.column.get(),
+            kind: DiagnosticKind::Warning,
+            message: format!("[alert {alert_category}] {detail}"),
+        });
+        Ok(())
+    }
+
+    /// Checks and emits any `[@@deprecated]` / `[@@alert]` annotations attached to `(ns, module_path, name)`.
+    ///
+    /// # Arguments
+    /// * `ns` - Target [`Namespace`].
+    /// * `module_path` - Optional qualifying [`ModPath`].
+    /// * `name` - Unqualified identifier string.
+    /// * `span` - Reference [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if a triggered alert is promoted to a fatal error.
+    pub fn check_and_emit_item_alerts(
+        &mut self,
+        ns: Namespace,
+        module_path: Option<&ModPath>,
+        name: &str,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        let alerts = self.env.lookup_item_alerts(
+            self.arena,
+            (ns, module_path, name),
+            self.source_map,
+            span,
+            self.symbols,
+        );
+        if alerts.is_empty() {
+            return Ok(());
+        }
+        let label = module_path.map_or_else(
+            || name.to_owned(),
+            |mp| format!("{}.{name}", crate::resolve::format_mod_path(mp)),
+        );
+        for (cat, msg) in alerts {
+            self.emit_alert(span, &cat, &label, &msg)?;
+        }
+        Ok(())
+    }
+
+    /// Emits `W40` (`name-out-of-scope`), `W41` (`ambiguous-name`), or `W42` (`disambiguated-name`)
+    /// based on a constructor or record-field [`DisambiguationOutcome`].
+    ///
+    /// # Arguments
+    /// * `outcome` - [`DisambiguationOutcome`] produced by [`LexicalEnv`].
+    /// * `kind_noun` - `"constructor"` or `"field"`.
+    /// * `name` - Resolved identifier text.
+    /// * `owner_name` - Owning type display name.
+    /// * `span` - Reference [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if the triggered disambiguation warning is promoted to fatal.
+    pub fn emit_disambiguation_warning(
+        &mut self,
+        outcome: DisambiguationOutcome,
+        kind_noun: &str,
+        name: &str,
+        owner_name: &str,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        match outcome {
+            DisambiguationOutcome::Direct => Ok(()),
+            DisambiguationOutcome::OutOfScope => self.emit_warning(
+                span,
+                OcamlWarningNumber::NAME_OUT_OF_SCOPE,
+                format!(
+                    "{name} was selected from type {owner_name}. It is not visible in the current scope."
+                ),
+            ),
+            DisambiguationOutcome::Ambiguous => self.emit_warning(
+                span,
+                OcamlWarningNumber::AMBIGUOUS_NAME,
+                format!("{kind_noun} {name} belongs to several types in scope"),
+            ),
+            DisambiguationOutcome::Disambiguated => self.emit_warning(
+                span,
+                OcamlWarningNumber::DISAMBIGUATED_NAME,
+                format!(
+                    "this use of {kind_noun} {name} relies on type-directed disambiguation (selected from {owner_name})"
+                ),
+            ),
+        }
+    }
+
+    /// Opens `body` into `self.env` while tracking `W33`/`W66` unused opens and emitting `W44`/`W45`
+    /// open-shadowing warnings on non-`open!` statements.
+    ///
+    /// # Arguments
+    /// * `body` - Opened [`ModuleSigBody`].
+    /// * `module_name` - Display name of the opened module.
+    /// * `override_flag` - `Fresh` (`open`) vs `Override` (`open!`).
+    /// * `span` - [`SourceSpan`] of the `open` statement.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `W44` or `W45` is promoted to fatal.
+    pub fn open_sig_body_with_warnings(
+        &mut self,
+        body: &ModuleSigBody,
+        module_name: &str,
+        override_flag: OverrideFlag,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        let (shadowed_idents, shadowed_labels_ctors) =
+            self.env
+                .open_sig_body_tracked(body, module_name, override_flag, span);
+        if override_flag == OverrideFlag::Fresh {
+            for desc in shadowed_idents {
+                self.emit_warning(
+                    span,
+                    OcamlWarningNumber::OPEN_SHADOW_IDENTIFIER,
+                    format!("this open statement shadows the {desc}"),
+                )?;
+            }
+            for desc in shadowed_labels_ctors {
+                self.emit_warning(
+                    span,
+                    OcamlWarningNumber::OPEN_SHADOW_LABEL_CONSTRUCTOR,
+                    format!("this open statement shadows the {desc}"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits `W33` (`unused-open`) and `W66` (`unused-open-bang`) for all unused `open` statements
+    /// in the innermost [`LexicalEnv`] scope frame before popping it.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `W33` or `W66` is promoted to fatal.
+    pub fn emit_unused_opens_in_top_scope(&mut self) -> OlangResult<()> {
+        for unused in self.env.take_unused_opens_in_top_scope() {
+            match unused.override_flag {
+                OverrideFlag::Fresh => self.emit_warning(
+                    unused.span,
+                    OcamlWarningNumber::UNUSED_OPEN,
+                    format!("unused open {}.", unused.module_name),
+                )?,
+                OverrideFlag::Override => self.emit_warning(
+                    unused.span,
+                    OcamlWarningNumber::UNUSED_OPEN_BANG,
+                    format!("unused open! {}.", unused.module_name),
+                )?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Extracts `[@@deprecated ...]` and `[@@alert <cat> "<msg>"]` pairs from `attrs`, plus any
+    /// `(** ... *)` `ocaml.doc` / `ocaml.text` docstrings into `self.docstrings`.
+    ///
+    /// # Arguments
+    /// * `attrs` - Surface [`Attribute`] slice.
+    /// * `item_name` - Optional item identifier for docstring attachment.
+    /// * `fallback_span` - Item [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Extracted `(alert_category, message)` list.
+    pub fn collect_item_alerts_and_docs(
+        &mut self,
+        attrs: &[Attribute],
+        item_name: Option<&str>,
+        fallback_span: SourceSpan,
+    ) -> Vec<(String, String)> {
+        let mut alerts = Vec::new();
+        for attr in attrs {
+            let raw = attr.name.as_str();
+            if matches!(raw, "deprecated" | "ocaml.deprecated") {
+                let msg = extract_attr_string_payload(self.ast, &attr.payload).unwrap_or_default();
+                alerts.push((String::from("deprecated"), msg));
+            } else if matches!(raw, "alert" | "ocaml.alert") {
+                if let Some((cat, msg)) = extract_alert_attr_payload(self.ast, &attr.payload) {
+                    alerts.push((cat, msg));
+                }
+            } else if matches!(raw, "ocaml.doc" | "doc" | "ocaml.text")
+                && let Some(doc_body) = extract_attr_string_payload(self.ast, &attr.payload)
+            {
+                self.docstrings.push(ExtractedDocstring {
+                    span: fallback_span,
+                    item_name: item_name.map(str::to_owned),
+                    body: doc_body,
+                });
+            }
+        }
+        alerts
+    }
+
+    /// Validates built-in compiler attributes on `attrs`, emitting `W54` (`duplicated-attribute`)
+    /// on duplicate built-ins and `W53` (`misplaced-attribute`) on built-in attributes outside `allowed_builtins`.
+    ///
+    /// Unknown user/PPX attributes (`[@my_ppx]`, `[@attr]`) are ignored without warning.
+    ///
+    /// # Arguments
+    /// * `attrs` - Surface [`Attribute`] slice.
+    /// * `allowed_builtins` - Base built-in attribute names valid in this context (`"unboxed"`, `"inline"`, etc.).
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `W53` or `W54` is promoted to fatal.
+    pub fn validate_builtin_attributes(
+        &mut self,
+        attrs: &[Attribute],
+        allowed_builtins: &[&str],
+    ) -> OlangResult<()> {
+        const KNOWN_BUILTINS: &[&str] = &[
+            "unboxed",
+            "untagged",
+            "noalloc",
+            "immediate",
+            "immediate64",
+            "tailcall",
+            "tail_mod_cons",
+            "atomic",
+            "inline",
+            "inlined",
+            "specialise",
+            "specialised",
+            "local",
+            "poll",
+            "cold",
+        ];
+        let mut seen = BTreeSet::new();
+        for attr in attrs {
+            let raw = attr.name.as_str();
+            if matches!(
+                raw,
+                "warning"
+                    | "ocaml.warning"
+                    | "w"
+                    | "warnerror"
+                    | "ocaml.warnerror"
+                    | "warn_error"
+                    | "ocaml.warn_error"
+                    | "alert"
+                    | "ocaml.alert"
+                    | "deprecated"
+                    | "ocaml.deprecated"
+                    | "doc"
+                    | "ocaml.doc"
+                    | "ocaml.text"
+            ) {
+                continue;
+            }
+            let base = raw.strip_prefix("ocaml.").unwrap_or(raw);
+            if !KNOWN_BUILTINS.contains(&base) {
+                continue;
+            }
+            if !seen.insert(base) {
+                self.emit_warning(
+                    attr.span,
+                    OcamlWarningNumber::DUPLICATED_ATTRIBUTE,
+                    format!("the '{raw}' attribute is used more than once on this item"),
+                )?;
+            }
+            if !allowed_builtins.contains(&base) {
+                self.emit_warning(
+                    attr.span,
+                    OcamlWarningNumber::MISPLACED_ATTRIBUTE,
+                    format!("the '{raw}' attribute cannot appear in this context"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs `op` under any scoped `[@warning "..."]`, `[@warnerror "..."]`, or `[@alert "..."]`
+    /// modifiers present in `attrs`, restoring the outer filter state afterward.
+    ///
+    /// # Arguments
+    /// * `attrs` - Scoped [`Attribute`] slice.
+    /// * `op` - Closure executed under the modified warning/alert filters.
+    ///
+    /// # Returns
+    /// Result returned by `op`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if a filter string is malformed or `op` fails.
+    pub fn with_scoped_warning_attrs<R, F>(&mut self, attrs: &[Attribute], op: F) -> OlangResult<R>
+    where
+        F: FnOnce(&mut Self) -> OlangResult<R>,
+    {
+        let saved_w = self.warning_filters;
+        let saved_a = self.alert_filters.clone();
+        let res = self
+            .apply_scoped_warning_attrs(attrs)
+            .and_then(|()| op(self));
+        self.warning_filters = saved_w;
+        self.alert_filters = saved_a;
+        res
+    }
+
+    /// Applies scoped `[@warning "..."]`, `[@warnerror "..."]`, and `[@alert "..."]` attributes in `attrs`.
+    ///
+    /// # Arguments
+    /// * `attrs` - Scoped [`Attribute`] slice to apply onto active warning and alert filter sets.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if any warning, warn-error, or alert specification string is invalid.
+    fn apply_scoped_warning_attrs(&mut self, attrs: &[Attribute]) -> OlangResult<()> {
+        for attr in attrs {
+            let aname = attr.name.as_str();
+            if matches!(aname, "warning" | "ocaml.warning" | "w") {
+                if let Some(spec) = extract_attr_string_payload(self.ast, &attr.payload) {
+                    self.warning_filters.apply_warning_spec(&spec)?;
+                }
+            } else if matches!(
+                aname,
+                "warnerror" | "ocaml.warnerror" | "warn_error" | "ocaml.warn_error"
+            ) {
+                if let Some(spec) = extract_attr_string_payload(self.ast, &attr.payload) {
+                    self.warning_filters.apply_warn_error_spec(&spec)?;
+                }
+            } else if matches!(aname, "alert" | "ocaml.alert")
+                && let Some(spec) = extract_attr_string_payload(self.ast, &attr.payload)
+            {
+                self.alert_filters.apply_alert_spec(&spec)?;
+            }
+        }
+        Ok(())
     }
 
     /// Lowers a surface [`TypeExprId`] into a semantic [`TypeId`].
@@ -412,6 +850,9 @@ impl<'a> TypeChecker<'a> {
                 gt_tags,
             } => self.lower_poly_variant_type(kind, &fields, &gt_tags, node.span),
             TypeExpr::Package(pkg) => self.lower_package_type(&pkg, node.span),
+            TypeExpr::Extension { name, payload } => {
+                Err(self.extension_error(name.as_str(), &payload, node.span))
+            }
         }
     }
 
@@ -436,6 +877,26 @@ impl<'a> TypeChecker<'a> {
         let cls =
             self.env
                 .resolve_class(self.arena, path, true, self.source_map, span, self.symbols)?;
+        if args.len() != cls.type_params.len() {
+            let loc = self.source_map.resolve_offset(span.start());
+            return Err(OlangError::TypeMismatch {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                expected_ty: format!(
+                    "{} type argument(s) for #{}",
+                    cls.type_params.len(),
+                    cls.name
+                ),
+                actual_ty: format!("{} type argument(s)", args.len()),
+                detail: format!(
+                    "class type #{} expects {} argument(s), applied to {}",
+                    cls.name,
+                    cls.type_params.len(),
+                    args.len()
+                ),
+            });
+        }
         let mut subst = BTreeMap::new();
         for (&pv, &aid) in cls.type_params.iter().zip(args.iter()) {
             subst.insert(pv, self.lower_type_expr(aid)?);
@@ -458,6 +919,7 @@ impl<'a> TypeChecker<'a> {
             .alloc_obj_row(ObjRowState {
                 methods: entries,
                 open_flag: ClosedFlag::Open,
+                row_tail: None,
                 link: None,
                 level: self.level,
             })
@@ -495,6 +957,12 @@ impl<'a> TypeChecker<'a> {
         let (stamp, raw_disp) =
             self.env
                 .resolve_type_stamp(self.arena, path, self.source_map, span, self.symbols)?;
+        self.check_and_emit_item_alerts(
+            Namespace::Type,
+            path.module_path.as_ref(),
+            path.name.as_str(),
+            span,
+        )?;
         let disp = match &path.module_path {
             Some(mp) => {
                 let mp_str = crate::resolve::format_mod_path(mp);
@@ -523,6 +991,33 @@ impl<'a> TypeChecker<'a> {
             ] {
                 if stamp == p.builtin_stamp() {
                     return Ok(self.arena.alloc(Ty::Prim(p)));
+                }
+            }
+        } else {
+            let constraints = self.arena.type_param_constraints(stamp).to_vec();
+            if !constraints.is_empty() {
+                let param_vars = self
+                    .arena
+                    .get_type_decl(stamp)
+                    .map_or_else(Vec::new, |d| d.param_vars.clone());
+                if param_vars.len() == lowered_args.len() {
+                    let mut subst = BTreeMap::new();
+                    for (&pv, &arg_ty) in param_vars.iter().zip(lowered_args.iter()) {
+                        subst.insert(pv, arg_ty);
+                    }
+                    let mut pm = BTreeMap::new();
+                    let mut om = BTreeMap::new();
+                    let site = span_to_site(self.source_map, span);
+                    for (pidx, &arg_ty) in lowered_args.iter().enumerate() {
+                        for &(c_idx, c_template) in &constraints {
+                            if c_idx == pidx {
+                                let inst_c = self
+                                    .arena
+                                    .substitute_vars(c_template, &subst, &mut pm, &mut om)?;
+                                unify(self.arena, arg_ty, inst_c, UnifyMode::Standard, &site)?;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -580,6 +1075,7 @@ impl<'a> TypeChecker<'a> {
             .alloc_obj_row(ObjRowState {
                 methods,
                 open_flag: open_row,
+                row_tail: None,
                 link: None,
                 level: self.level,
             })
@@ -665,6 +1161,7 @@ impl<'a> TypeChecker<'a> {
         gt_tags: &[olang_types::compiler::PolyVarName],
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
+        let mut row_hashes = PolyTagHashTable::new();
         let mut tags = BTreeMap::new();
         for f in fields {
             match f {
@@ -673,9 +1170,7 @@ impl<'a> TypeChecker<'a> {
                     empty_conjunct,
                     payloads,
                 } => {
-                    let _ = self
-                        .poly_hashes
-                        .register_tag(name.as_str(), self.source_map, span)?;
+                    let _ = row_hashes.register_tag(name.as_str(), self.source_map, span)?;
                     let spec = if payloads.is_empty() {
                         PolyTagSpec::Nullary
                     } else if let [single] = payloads.as_slice()
@@ -699,18 +1194,26 @@ impl<'a> TypeChecker<'a> {
                     let root = self.arena.repr(ity)?;
                     if let Ty::PolyVariant(rid) = self.arena.get(root)?.clone() {
                         let (_, r) = self.arena.repr_poly_row(rid)?;
+                        for inh_tag in r.tags.keys() {
+                            let _ = row_hashes.register_tag(inh_tag, self.source_map, span)?;
+                        }
                         tags.extend(r.tags.clone());
                     }
                 }
             }
         }
-        let gt_set: BTreeSet<String> = gt_tags.iter().map(|t| t.as_str().to_owned()).collect();
+        let mut gt_set = BTreeSet::new();
+        for t in gt_tags {
+            let _ = row_hashes.register_tag(t.as_str(), self.source_map, span)?;
+            gt_set.insert(t.as_str().to_owned());
+        }
         Ok(self
             .arena
             .alloc_poly_row(PolyRowState {
                 kind,
                 tags,
                 gt_tags: gt_set,
+                row_tail: None,
                 link: None,
                 level: self.level,
             })
@@ -870,8 +1373,21 @@ impl<'a> TypeChecker<'a> {
         }
 
         let mut elaborated = Vec::with_capacity(decls.len());
+        let mut group_ctors: BTreeSet<String> = BTreeSet::new();
+        let mut group_fields: BTreeSet<String> = BTreeSet::new();
         for (d, &stamp) in decls.iter().zip(stamps.iter()) {
+            self.validate_builtin_attributes(&d.attrs, &["unboxed", "immediate", "immediate64"])?;
+            let t_alerts =
+                self.collect_item_alerts_and_docs(&d.attrs, Some(d.name.as_str()), d.span);
             let info = self.elaborate_single_type_decl(d, stamp, local_scope_depth)?;
+            if decls.len() > 1 {
+                self.check_duplicate_type_group_members(
+                    &info.kind,
+                    &mut group_ctors,
+                    &mut group_fields,
+                    d.span,
+                )?;
+            }
             elaborated.push(info);
             if rec_flag == RecFlag::NonRecursive {
                 let sym = self.symbols.record_def(
@@ -882,9 +1398,67 @@ impl<'a> TypeChecker<'a> {
                 );
                 self.env.insert_type(d.name.as_str(), stamp, Some(sym));
             }
+            if !t_alerts.is_empty() {
+                self.env
+                    .insert_alerts(Namespace::Type, d.name.as_str(), t_alerts);
+            }
         }
         validate_and_infer_type_decl_group(self.arena, decls, &mut elaborated, self.source_map)?;
         Ok(elaborated)
+    }
+
+    /// Emits `W30` (`duplicate-definitions`) when two mutually recursive types define the same constructor or label.
+    ///
+    /// # Arguments
+    /// * `kind` - Elaborated [`SemTypeKind`] of the current declaration.
+    /// * `group_ctors` - Constructor names already defined earlier in the recursive type group.
+    /// * `group_fields` - Record field names already defined earlier in the recursive type group.
+    /// * `span` - Current type declaration [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `W30` is promoted to a fatal warning-error.
+    fn check_duplicate_type_group_members(
+        &mut self,
+        kind: &SemTypeKind,
+        group_ctors: &mut BTreeSet<String>,
+        group_fields: &mut BTreeSet<String>,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        match kind {
+            SemTypeKind::Variant(ctors) => {
+                for c in ctors {
+                    if !group_ctors.insert(c.name.clone()) {
+                        self.emit_warning(
+                            span,
+                            OcamlWarningNumber::DUPLICATE_DEFINITIONS,
+                            format!(
+                                "the constructor {} is defined in two mutually recursive types",
+                                c.name
+                            ),
+                        )?;
+                    }
+                }
+            }
+            SemTypeKind::Record(fields) => {
+                for f in fields {
+                    if !group_fields.insert(f.name.clone()) {
+                        self.emit_warning(
+                            span,
+                            OcamlWarningNumber::DUPLICATE_DEFINITIONS,
+                            format!(
+                                "the label {} is defined in two mutually recursive types",
+                                f.name
+                            ),
+                        )?;
+                    }
+                }
+            }
+            SemTypeKind::Abstract
+            | SemTypeKind::Alias(_)
+            | SemTypeKind::Open
+            | SemTypeKind::External(_) => {}
+        }
+        Ok(())
     }
 
     /// Elaborates the manifest and representation body of one [`TypeDecl`].
@@ -927,28 +1501,17 @@ impl<'a> TypeChecker<'a> {
             TypeDeclKind::Abstract => manifest.map_or(SemTypeKind::Abstract, SemTypeKind::Alias),
             TypeDeclKind::Open => SemTypeKind::Open,
             TypeDeclKind::External(ext_tag) => SemTypeKind::External(ext_tag.clone()),
-            TypeDeclKind::Record(rfields) => {
-                let mut fields = Vec::with_capacity(rfields.len());
-                for (slot_idx, rf) in rfields.iter().enumerate() {
-                    let atomic = extract_atomic_field_flag(self, rf, d.span)?;
-                    let fty = self.lower_type_expr(rf.ty)?;
-                    let finfo = FieldInfo {
-                        name: rf.name.as_str().to_owned(),
-                        owner_stamp: stamp,
-                        owner_name: d.name.as_str().to_owned(),
-                        type_params: param_vars.clone(),
-                        owner_args: param_tys.clone(),
-                        field_ty: fty,
-                        mutability: rf.mutable_flag,
-                        atomic,
-                        slot_index: slot_idx,
-                    };
-                    self.env.insert_field(finfo.clone());
-                    fields.push(finfo);
-                }
-                SemTypeKind::Record(fields)
-            }
+            TypeDeclKind::Record(rfields) => SemTypeKind::Record(
+                self.elaborate_record_decl_fields(d, rfields, stamp, &param_vars, &param_tys)?,
+            ),
             TypeDeclKind::Variant(cdecls) => {
+                if !d.constraints.is_empty() && cdecls.iter().any(|cd| cd.gadt_ret.is_some()) {
+                    self.emit_warning(
+                        d.span,
+                        OcamlWarningNumber::CONSTRAINT_ON_GADT,
+                        "type constraints do not apply to GADT cases of variant types.",
+                    )?;
+                }
                 let ctors = self.elaborate_variant_ctors(
                     cdecls,
                     stamp,
@@ -960,12 +1523,16 @@ impl<'a> TypeChecker<'a> {
             }
         };
 
-        for (lhs_id, rhs_id) in &d.constraints {
-            let lt = self.lower_type_expr(*lhs_id)?;
-            let rt = self.lower_type_expr(*rhs_id)?;
-            let site = span_to_site(self.source_map, d.span);
-            unify(self.arena, lt, rt, UnifyMode::Standard, &site)?;
-        }
+        let (final_manifest, final_kind) =
+            self.apply_type_decl_constraints(d, stamp, (&param_vars, &param_tys), manifest, kind)?;
+        let imm_flag = if has_attr_named(&d.attrs, "immediate") {
+            crate::types::ImmediateFlag::Immediate
+        } else if has_attr_named(&d.attrs, "immediate64") {
+            crate::types::ImmediateFlag::Immediate64
+        } else {
+            crate::types::ImmediateFlag::Standard
+        };
+        self.arena.set_type_immediate(stamp, imm_flag);
 
         let info = TypeDeclInfo {
             stamp,
@@ -973,8 +1540,8 @@ impl<'a> TypeChecker<'a> {
             param_vars,
             variances: d.params.iter().map(|p| p.variance).collect(),
             injectivities: d.params.iter().map(|p| p.injectivity).collect(),
-            manifest,
-            kind,
+            manifest: final_manifest,
+            kind: final_kind,
             private_flag: d.private_flag,
             unboxed: if has_attr_named(&d.attrs, "unboxed") {
                 UnboxedFlag::Unboxed
@@ -985,6 +1552,140 @@ impl<'a> TypeChecker<'a> {
         };
         self.arena.register_type_decl(info.clone());
         Ok(info)
+    }
+
+    /// Elaborates the record field list of a `TypeDeclKind::Record` declaration, enforcing `[@atomic]` representation rules.
+    ///
+    /// # Arguments
+    /// * `d` - Enclosing surface [`TypeDecl`].
+    /// * `rfields` - Declared [`RecordFieldDecl`] slice.
+    /// * `stamp` - Assigned record [`StampId`].
+    /// * `param_vars` - Quantified type parameter [`TypeVarId`]s.
+    /// * `param_tys` - Type parameter [`TypeId`]s.
+    ///
+    /// # Returns
+    /// Elaborated [`FieldInfo`] vector registered in `self.env`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on invalid field types or `[@atomic]` inside an all-float flat record.
+    fn elaborate_record_decl_fields(
+        &mut self,
+        d: &TypeDecl,
+        rfields: &[RecordFieldDecl],
+        stamp: StampId,
+        param_vars: &[TypeVarId],
+        param_tys: &[TypeId],
+    ) -> OlangResult<Vec<FieldInfo>> {
+        let mut fields = Vec::with_capacity(rfields.len());
+        for (slot_idx, rf) in rfields.iter().enumerate() {
+            let atomic = extract_atomic_field_flag(self, rf, d.span)?;
+            let fty = self.lower_type_expr(rf.ty)?;
+            let finfo = FieldInfo {
+                name: rf.name.as_str().to_owned(),
+                owner_stamp: stamp,
+                owner_name: d.name.as_str().to_owned(),
+                type_params: param_vars.to_vec(),
+                owner_args: param_tys.to_vec(),
+                field_ty: fty,
+                mutability: rf.mutable_flag,
+                atomic,
+                slot_index: slot_idx,
+            };
+            let fsym = self.symbols.record_def(
+                Namespace::Label,
+                rf.name.as_str(),
+                Some(self.source_map.resolve_offset(d.span.start())),
+                None,
+            );
+            let f_alerts =
+                self.collect_item_alerts_and_docs(&rf.attrs, Some(rf.name.as_str()), d.span);
+            self.env.insert_field_with_symbol(finfo.clone(), Some(fsym));
+            if !f_alerts.is_empty() {
+                self.env
+                    .insert_alerts(Namespace::Label, rf.name.as_str(), f_alerts);
+            }
+            fields.push(finfo);
+        }
+        let mut all_concrete_float = !fields.is_empty();
+        for f in &fields {
+            if !self.arena.is_concrete_float(f.field_ty)? {
+                all_concrete_float = false;
+                break;
+            }
+        }
+        if all_concrete_float && fields.iter().any(|f| f.atomic == AtomicFieldFlag::Atomic) {
+            let loc = self.source_map.resolve_offset(d.span.start());
+            return Err(OlangError::TypeMismatch {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                expected_ty: String::from("boxed word-sized record representation"),
+                actual_ty: format!("all-float flat record '{}'", d.name.as_str()),
+                detail: String::from("[@atomic] fields are forbidden in all-float flat records"),
+            });
+        }
+        Ok(fields)
+    }
+
+    /// Unifies `constraint 'a = ty` clauses on `d` and records parameter constraints on `stamp`.
+    ///
+    /// # Arguments
+    /// * `d` - Enclosing [`TypeDecl`].
+    /// * `stamp` - Assigned [`StampId`].
+    /// * `params` - Pair of `(param_vars, param_tys)` slices.
+    /// * `manifest` - Optional lowered manifest [`TypeId`].
+    /// * `kind` - Elaborated [`SemTypeKind`].
+    ///
+    /// # Returns
+    /// Updated `(manifest, kind)` after re-generalizing constrained parameter variables.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if any `constraint` equation fails unification.
+    fn apply_type_decl_constraints(
+        &mut self,
+        d: &TypeDecl,
+        stamp: StampId,
+        params: (&[TypeVarId], &[TypeId]),
+        manifest: Option<TypeId>,
+        kind: SemTypeKind,
+    ) -> OlangResult<(Option<TypeId>, SemTypeKind)> {
+        let (param_vars, param_tys) = params;
+        for (lhs_id, rhs_id) in &d.constraints {
+            let lt = self.lower_type_expr(*lhs_id)?;
+            let rt = self.lower_type_expr(*rhs_id)?;
+            let site = span_to_site(self.source_map, d.span);
+            unify(self.arena, lt, rt, UnifyMode::Standard, &site)?;
+        }
+
+        let mut param_constraints = Vec::new();
+        let mut final_manifest = manifest;
+        let mut final_kind = kind;
+        for (idx, (&pv, &pty)) in param_vars.iter().zip(param_tys.iter()).enumerate() {
+            if let crate::types::TypeVarState::Link(bound_ty) = self.arena.var_state(pv)? {
+                let bound_root = self.arena.repr(bound_ty)?;
+                let matches_manifest = match final_manifest {
+                    Some(m) => self.arena.repr(m)? == bound_root,
+                    None => false,
+                };
+                self.arena.set_var_state(
+                    pv,
+                    crate::types::TypeVarState::Unbound {
+                        level: TypeLevel::ROOT,
+                        weak: crate::types::WeakFlag::Generalizable,
+                    },
+                )?;
+                param_constraints.push((idx, bound_root));
+                if matches_manifest {
+                    final_manifest = Some(pty);
+                    if matches!(final_kind, SemTypeKind::Alias(_)) {
+                        final_kind = SemTypeKind::Alias(pty);
+                    }
+                }
+            }
+        }
+        self.arena
+            .set_type_param_constraints(stamp, param_constraints);
+        Ok((final_manifest, final_kind))
     }
 
     /// Elaborates all [`ConstructorDecl`]s of an ADT, GADT, or `+=` type extension.
@@ -1034,6 +1735,7 @@ impl<'a> TypeChecker<'a> {
                 owner_name,
                 decl_param_vars,
                 decl_param_tys,
+                cd.span,
             )?;
             let runtime_tag = if matches!(payload, CtorPayload::Nullary) {
                 let t = const_tag;
@@ -1077,6 +1779,15 @@ impl<'a> TypeChecker<'a> {
                 gadt_flag,
                 runtime_tag,
             };
+            if cd.name.as_str() == "()" {
+                self.emit_warning(
+                    cd.span,
+                    OcamlWarningNumber::REDEFINING_UNIT,
+                    "this type declaration is defining a new '()' constructor.",
+                )?;
+            }
+            let c_alerts =
+                self.collect_item_alerts_and_docs(&cd.attrs, Some(cd.name.as_str()), cd.span);
             let sym = self.symbols.record_def(
                 Namespace::Constructor,
                 cd.name.as_str(),
@@ -1084,6 +1795,10 @@ impl<'a> TypeChecker<'a> {
                 None,
             );
             self.env.insert_ctor(cinfo.clone(), Some(sym));
+            if !c_alerts.is_empty() {
+                self.env
+                    .insert_alerts(Namespace::Constructor, cd.name.as_str(), c_alerts);
+            }
             out.push(cinfo);
         }
         self.type_var_env = saved_tvenv;
@@ -1092,18 +1807,22 @@ impl<'a> TypeChecker<'a> {
 
     /// Lowers [`ConstructorArgs`] (`Tuple` or `InlineRecord`) into [`CtorPayload`].
     ///
+    /// Inline-record fields are scoped strictly to their owning constructor (never inserted into
+    /// ambient `self.env.fields`) and forbid `[@atomic]` attributes.
+    ///
     /// # Arguments
     /// * `args` - Surface [`ConstructorArgs`].
     /// * `owner_stamp` - Owning type [`StampId`].
     /// * `owner_name` - Owning type display name.
     /// * `param_vars` - Type parameter [`TypeVarId`]s.
     /// * `param_tys` - Type parameter [`TypeId`]s.
+    /// * `ctor_span` - Enclosing constructor [`SourceSpan`].
     ///
     /// # Returns
     /// Lowered [`CtorPayload`].
     ///
     /// # Errors
-    /// Returns [`OlangError`] on invalid argument type expressions.
+    /// Returns [`OlangError`] on invalid argument type expressions or `[@atomic]` on an inline record.
     fn lower_ctor_args(
         &mut self,
         args: &ConstructorArgs,
@@ -1111,6 +1830,7 @@ impl<'a> TypeChecker<'a> {
         owner_name: &str,
         param_vars: &[TypeVarId],
         param_tys: &[TypeId],
+        ctor_span: SourceSpan,
     ) -> OlangResult<CtorPayload> {
         let _ = owner_stamp;
         match args {
@@ -1127,8 +1847,22 @@ impl<'a> TypeChecker<'a> {
             }
             ConstructorArgs::InlineRecord(rfields) => {
                 let inline_stamp = self.arena.fresh_stamp();
+                self.inline_record_stamps.insert(inline_stamp);
                 let mut fields = Vec::with_capacity(rfields.len());
                 for (idx, rf) in rfields.iter().enumerate() {
+                    if extract_atomic_field_flag(self, rf, ctor_span)? == AtomicFieldFlag::Atomic {
+                        let loc = self.source_map.resolve_offset(ctor_span.start());
+                        return Err(OlangError::TypeMismatch {
+                            file: loc.file,
+                            line: loc.line.get(),
+                            column: loc.column.get(),
+                            expected_ty: String::from("top-level record field"),
+                            actual_ty: format!("inline record field '{}'", rf.name.as_str()),
+                            detail: String::from(
+                                "[@atomic] attribute is forbidden on inline record fields",
+                            ),
+                        });
+                    }
                     let fty = self.lower_type_expr(rf.ty)?;
                     let finfo = FieldInfo {
                         name: rf.name.as_str().to_owned(),
@@ -1141,7 +1875,6 @@ impl<'a> TypeChecker<'a> {
                         atomic: AtomicFieldFlag::Standard,
                         slot_index: idx,
                     };
-                    self.env.insert_field(finfo.clone());
                     fields.push(finfo);
                 }
                 self.arena.register_type_decl(TypeDeclInfo {
@@ -1239,8 +1972,14 @@ impl<'a> TypeChecker<'a> {
             }
             ExceptionDeclKind::Constructor { args, .. } => {
                 self.type_var_env.clear();
-                let payload =
-                    self.lower_ctor_args(args, PrimTy::Exn.builtin_stamp(), "exn", &[], &[])?;
+                let payload = self.lower_ctor_args(
+                    args,
+                    PrimTy::Exn.builtin_stamp(),
+                    "exn",
+                    &[],
+                    &[],
+                    exn.span,
+                )?;
                 CtorInfo {
                     name: exn.name.as_str().to_owned(),
                     owner_stamp: PrimTy::Exn.builtin_stamp(),
@@ -1254,6 +1993,8 @@ impl<'a> TypeChecker<'a> {
                 }
             }
         };
+        let exn_alerts =
+            self.collect_item_alerts_and_docs(&exn.attrs, Some(exn.name.as_str()), exn.span);
         let sym = self.symbols.record_def(
             Namespace::Constructor,
             exn.name.as_str(),
@@ -1261,7 +2002,67 @@ impl<'a> TypeChecker<'a> {
             None,
         );
         self.env.insert_ctor(info.clone(), Some(sym));
+        if !exn_alerts.is_empty() {
+            self.env
+                .insert_alerts(Namespace::Constructor, exn.name.as_str(), exn_alerts);
+        }
         Ok(info)
+    }
+
+    /// Extracts C ABI [`ExternalDeclMeta`] (`[@@noalloc]`, `[@unboxed]` / `[@untagged]`) from `ext`.
+    ///
+    /// # Arguments
+    /// * `ext` - Surface [`ExternalDecl`].
+    ///
+    /// # Returns
+    /// Populated [`ExternalDeclMeta`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on invalid AST handles.
+    pub fn extract_external_meta(&self, ext: &ExternalDecl) -> OlangResult<ExternalDeclMeta> {
+        let alloc_mode = if has_attr_named(&ext.attrs, "noalloc") {
+            ExternalAllocMode::Noalloc
+        } else {
+            ExternalAllocMode::MayAllocate
+        };
+        let top_unboxed =
+            has_attr_named(&ext.attrs, "unboxed") || has_attr_named(&ext.attrs, "untagged");
+        let mut unboxed_args = Vec::new();
+        let mut cur = ext.ty;
+        loop {
+            let tnode = self.ast.get(cur)?;
+            if let TypeExpr::Arrow {
+                domain, codomain, ..
+            } = &tnode.kind
+            {
+                let dnode = self.ast.get(*domain)?;
+                let arg_u = if top_unboxed
+                    || has_attr_named(&dnode.attrs, "unboxed")
+                    || has_attr_named(&dnode.attrs, "untagged")
+                {
+                    UnboxedFlag::Unboxed
+                } else {
+                    UnboxedFlag::Boxed
+                };
+                unboxed_args.push(arg_u);
+                cur = *codomain;
+            } else {
+                let unboxed_return = if top_unboxed
+                    || has_attr_named(&tnode.attrs, "unboxed")
+                    || has_attr_named(&tnode.attrs, "untagged")
+                {
+                    UnboxedFlag::Unboxed
+                } else {
+                    UnboxedFlag::Boxed
+                };
+                return Ok(ExternalDeclMeta {
+                    prim_names: ext.primitives.clone(),
+                    alloc_mode,
+                    unboxed_return,
+                    unboxed_args,
+                });
+            }
+        }
     }
 
     /// Registers an `external f : ty = "..."` C FFI declaration.
@@ -1278,6 +2079,7 @@ impl<'a> TypeChecker<'a> {
         &mut self,
         ext: &ExternalDecl,
     ) -> OlangResult<(String, TypeScheme)> {
+        self.validate_builtin_attributes(&ext.attrs, &["noalloc", "unboxed", "untagged"])?;
         self.type_var_env.clear();
         let inner_lvl = self.level.next_nested();
         let saved_lvl = self.level;
@@ -1291,6 +2093,7 @@ impl<'a> TypeChecker<'a> {
             crate::types::Expansiveness::NonExpansive,
         )?;
         let key = value_name_key(&ext.name);
+        let ext_alerts = self.collect_item_alerts_and_docs(&ext.attrs, Some(&key), ext.span);
         let sym = self.symbols.record_def(
             Namespace::Value,
             &key,
@@ -1299,6 +2102,9 @@ impl<'a> TypeChecker<'a> {
         );
         self.env
             .insert_value(key.clone(), scheme.clone(), Some(sym));
+        if !ext_alerts.is_empty() {
+            self.env.insert_alerts(Namespace::Value, &key, ext_alerts);
+        }
         Ok((key, scheme))
     }
 
@@ -1339,11 +2145,14 @@ impl<'a> TypeChecker<'a> {
                 label,
                 default,
                 pat,
-            } => Ok(Some(self.bind_val_param(label, *default, *pat)?)),
+            } => {
+                let (lbl, dom, _) = self.bind_val_param(label, *default, *pat)?;
+                Ok(Some((lbl, dom)))
+            }
         }
     }
 
-    /// Binds a value parameter `(label, default, pat)` into `self.env` and returns `(label, domain_ty)`.
+    /// Binds a value parameter `(label, default, pat)` into `self.env` and returns `(label, domain_ty, bindings)`.
     ///
     /// # Arguments
     /// * `label` - [`ParamLabel`].
@@ -1351,7 +2160,7 @@ impl<'a> TypeChecker<'a> {
     /// * `pat` - Bound parameter [`PatId`].
     ///
     /// # Returns
-    /// Pair `(label, arrow_domain_ty)`.
+    /// Triple `(label, arrow_domain_ty, PatBindings)`.
     ///
     /// # Errors
     /// Returns [`OlangError`] on pattern or default expression type mismatch.
@@ -1360,32 +2169,32 @@ impl<'a> TypeChecker<'a> {
         label: &ParamLabel,
         default: Option<ExprId>,
         pat: PatId,
-    ) -> OlangResult<(ParamLabel, TypeId)> {
+    ) -> OlangResult<(ParamLabel, TypeId, PatBindings)> {
         let (_, raw_dom) = self.arena.fresh_var(self.level);
-        let arrow_dom = if let ParamLabel::Optional(_) = label {
+        if let ParamLabel::Optional(_) = label {
             let opt_dom = self.arena.alloc(Ty::Constr {
                 stamp: builtin_stamps::OPTION,
                 display_name: String::from("option"),
                 args: vec![raw_dom],
             });
             if let Some(def_expr) = default {
-                let def_ty = self.check_expr(def_expr, Some(raw_dom))?;
+                let def_ty = self.check_expr_non_tail(def_expr, Some(raw_dom))?;
                 let site = span_to_site(self.source_map, self.ast.get(def_expr)?.span);
                 unify(self.arena, def_ty, raw_dom, UnifyMode::Standard, &site)?;
                 let bindings = self.check_pattern(pat, raw_dom, None)?;
                 self.commit_pat_bindings(&bindings);
-                return Ok((label.clone(), opt_dom));
+                return Ok((label.clone(), opt_dom, bindings));
             }
             let bindings = self.check_pattern(pat, opt_dom, None)?;
             self.commit_pat_bindings(&bindings);
-            opt_dom
+            Ok((label.clone(), opt_dom, bindings))
         } else {
             let bindings = self.check_pattern(pat, raw_dom, None)?;
             self.commit_pat_bindings(&bindings);
             // Preserve OCaml 5.5 `(f : 'a. 'a -> 'a)` polytype on the arrow domain!
-            extract_explicit_poly_param(self, pat)?.unwrap_or(raw_dom)
-        };
-        Ok((label.clone(), arrow_dom))
+            let dom = extract_explicit_poly_param(self, pat)?.unwrap_or(raw_dom);
+            Ok((label.clone(), dom, bindings))
+        }
     }
 
     /// Commits [`PatBindings`] into `self.env` as monomorphic scheme bindings (or `Ty::Poly` if annotated!).
@@ -1481,6 +2290,7 @@ impl<'a> TypeChecker<'a> {
         scrutinee_ty: TypeId,
         inline_fields: Option<&[FieldInfo]>,
     ) -> OlangResult<PatBindings> {
+        self.pat_types.insert(pat_id, scrutinee_ty);
         let node = self.ast.get(pat_id)?.clone();
         let site = span_to_site(self.source_map, node.span);
         match node.kind {
@@ -1523,8 +2333,8 @@ impl<'a> TypeChecker<'a> {
             Pattern::PolyVariant { tag, arg } => {
                 self.check_poly_variant_pattern(tag.as_str(), arg, scrutinee_ty, node.span)
             }
-            Pattern::Record { fields, .. } => {
-                self.check_record_pattern(&fields, scrutinee_ty, inline_fields, node.span)
+            Pattern::Record { fields, closed } => {
+                self.check_record_pattern(&fields, closed, scrutinee_ty, inline_fields, node.span)
             }
             Pattern::Array { kind: ak, elems } => {
                 self.check_array_pattern(ak, &elems, scrutinee_ty, node.span)
@@ -1555,6 +2365,15 @@ impl<'a> TypeChecker<'a> {
             Pattern::Open { module_path, pat } => {
                 self.check_open_pattern(&module_path, pat, scrutinee_ty, inline_fields, node.span)
             }
+            Pattern::Attributed { pat, attrs } => {
+                self.validate_builtin_attributes(&attrs, &[])?;
+                self.with_scoped_warning_attrs(&attrs, |tc| {
+                    tc.check_pattern(pat, scrutinee_ty, inline_fields)
+                })
+            }
+            Pattern::Extension { name, payload } => {
+                Err(self.extension_error(name.as_str(), &payload, node.span))
+            }
         }
     }
 
@@ -1578,7 +2397,6 @@ impl<'a> TypeChecker<'a> {
         scrutinee_ty: TypeId,
         span: SourceSpan,
     ) -> OlangResult<PatBindings> {
-        let _ = self.poly_hashes.register_tag(tag, self.source_map, span)?;
         let mut b = PatBindings::default();
         let spec = if let Some(sub_pat) = arg {
             let (_, pty) = self.arena.fresh_var(self.level);
@@ -1608,6 +2426,7 @@ impl<'a> TypeChecker<'a> {
             kind: PolyVariantKind::Open,
             tags,
             gt_tags: BTreeSet::new(),
+            row_tail: None,
             link: None,
             level: self.level,
         });
@@ -1653,6 +2472,7 @@ impl<'a> TypeChecker<'a> {
                     kind: PolyVariantKind::Exact,
                     tags,
                     gt_tags: BTreeSet::new(),
+                    row_tail: None,
                     link: None,
                     level: self.level,
                 })
@@ -1739,6 +2559,7 @@ impl<'a> TypeChecker<'a> {
             kind: PolyVariantKind::Open,
             tags,
             gt_tags: BTreeSet::new(),
+            row_tail: None,
             link: None,
             level: self.level,
         });
@@ -1793,13 +2614,13 @@ impl<'a> TypeChecker<'a> {
     /// Returns [`OlangError`] on unbound module or pattern errors.
     fn check_open_pattern(
         &mut self,
-        module_path: &olang_syntax::ast::ModPath,
+        module_path: &ModPath,
         pat: PatId,
         scrutinee_ty: TypeId,
         inline_fields: Option<&[FieldInfo]>,
         span: SourceSpan,
     ) -> OlangResult<PatBindings> {
-        let (_, sig_id, _) = self.env.resolve_mod_path(
+        let (_, sig_id, mod_disp) = self.env.resolve_mod_path(
             self.arena,
             module_path,
             self.source_map,
@@ -1807,12 +2628,16 @@ impl<'a> TypeChecker<'a> {
             self.symbols,
         )?;
         self.env.push_scope();
-        if let SemSig::Structure(sbody) = self.arena.get_sig(sig_id)?.clone() {
-            self.env.open_sig_body(&sbody);
-        }
-        let res = self.check_pattern(pat, scrutinee_ty, inline_fields);
+        let open_res = (|| -> OlangResult<PatBindings> {
+            if let SemSig::Structure(sbody) = self.arena.get_sig(sig_id)?.clone() {
+                self.open_sig_body_with_warnings(&sbody, &mod_disp, OverrideFlag::Fresh, span)?;
+            }
+            let out = self.check_pattern(pat, scrutinee_ty, inline_fields)?;
+            self.emit_unused_opens_in_top_scope()?;
+            Ok(out)
+        })();
         self.env.pop_scope();
-        res
+        open_res
     }
 
     /// Checks `left | right` disjunctive patterns, enforcing identical variable sets.
@@ -1938,7 +2763,7 @@ impl<'a> TypeChecker<'a> {
     /// Returns [`OlangError`] if `sig_ty` is omitted or mismatched.
     fn check_unpack_module_pattern(
         &mut self,
-        name: Option<&olang_types::compiler::UpperIdent>,
+        name: Option<&UpperIdent>,
         sig_ty: Option<&PackageType>,
         scrutinee_ty: TypeId,
         span: SourceSpan,
@@ -1988,6 +2813,50 @@ impl<'a> TypeChecker<'a> {
         Ok((elem_ty, list_ty))
     }
 
+    /// Probes whether `[]` or `( :: )` resolves to a custom user/stdlib variant or GADT constructor
+    /// (such as `Printf.Args.t` or `Format.Args.t`) rather than built-in `'a list`.
+    ///
+    /// # Arguments
+    /// * `ident` - [`UpperIdent::nil_ctor`] (`"[]"`) or [`UpperIdent::cons_ctor`] (`"( :: )"`).
+    /// * `expected_ty` - Optional expected expression or scrutinee [`TypeId`].
+    /// * `span` - Expression or pattern [`SourceSpan`].
+    ///
+    /// # Returns
+    /// `Ok(Some(cinfo))` when a non-`list` constructor matches; `Ok(None)` for standard `'a list`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on invalid arena handles.
+    fn try_resolve_custom_list_ctor(
+        &mut self,
+        ident: UpperIdent,
+        expected_ty: Option<TypeId>,
+        span: SourceSpan,
+    ) -> OlangResult<Option<CtorInfo>> {
+        let expected_owner = if let Some(exp) = expected_ty {
+            self.head_stamp_of(exp)?
+        } else {
+            None
+        };
+        if expected_owner == Some(builtin_stamps::LIST) {
+            return Ok(None);
+        }
+        let qctor = QualIdent {
+            module_path: None,
+            name: ident,
+        };
+        Ok(self
+            .env
+            .resolve_ctor_with_expected(
+                self.arena,
+                &qctor,
+                expected_owner,
+                self.source_map,
+                span,
+                self.symbols,
+            )
+            .ok())
+    }
+
     /// Checks a variant/list constructor pattern (`None`, `Some x`, `h :: t`, `VCons (x, xs)`).
     ///
     /// # Arguments
@@ -2013,10 +2882,47 @@ impl<'a> TypeChecker<'a> {
         let site = span_to_site(self.source_map, span);
         match ctor {
             ConstructorHead::Nil => {
+                if let Some(cinfo) = self.try_resolve_custom_list_ctor(
+                    UpperIdent::nil_ctor(),
+                    Some(scrutinee_ty),
+                    span,
+                )? {
+                    let inst = instantiate_ctor_pat(
+                        self.arena,
+                        self.env,
+                        &cinfo,
+                        type_vars,
+                        self.level,
+                        self.scope_depth,
+                    )?;
+                    unify_ctor_pattern_head(
+                        self.arena,
+                        cinfo.gadt_flag,
+                        inst.ret_ty,
+                        scrutinee_ty,
+                        &site,
+                    )?;
+                    let mut bindings = PatBindings::default();
+                    bindings.existentials.extend(inst.minted_existentials);
+                    return Ok(bindings);
+                }
                 let _ = self.unify_list_scrutinee(scrutinee_ty, &site)?;
                 Ok(PatBindings::default())
             }
             ConstructorHead::Cons(hd_pat, tl_pat) => {
+                if let Some(cinfo) = self.try_resolve_custom_list_ctor(
+                    UpperIdent::cons_ctor(),
+                    Some(scrutinee_ty),
+                    span,
+                )? {
+                    return self.check_custom_cons_pattern(
+                        &cinfo,
+                        type_vars,
+                        (*hd_pat, *tl_pat),
+                        scrutinee_ty,
+                        span,
+                    );
+                }
                 let (elem_ty, list_ty) = self.unify_list_scrutinee(scrutinee_ty, &site)?;
                 let mut hb = self.check_pattern(*hd_pat, elem_ty, None)?;
                 let tb = self.check_pattern(*tl_pat, list_ty, None)?;
@@ -2024,76 +2930,181 @@ impl<'a> TypeChecker<'a> {
                 Ok(hb)
             }
             ConstructorHead::Named(qctor) => {
-                let expected_owner = self.head_stamp_of(scrutinee_ty)?;
-                let cinfo = self.env.resolve_ctor_with_expected(
-                    self.arena,
-                    qctor,
-                    expected_owner,
-                    self.source_map,
-                    span,
-                    self.symbols,
-                )?;
-                let inst = instantiate_ctor_pat(
-                    self.arena,
-                    self.env,
-                    &cinfo,
-                    type_vars,
-                    self.level,
-                    self.scope_depth,
-                )?;
-                unify_ctor_pattern_head(
-                    self.arena,
-                    cinfo.gadt_flag,
-                    inst.ret_ty,
-                    scrutinee_ty,
-                    &site,
-                )?;
-                let mut bindings = match (&inst.payload, arg) {
-                    (CtorPayload::Nullary, None) => PatBindings::default(),
-                    (CtorPayload::Tuple(arg_tys), Some(arg_pat)) => {
-                        let expected_arg = if let [single] = arg_tys.as_slice() {
-                            *single
-                        } else {
-                            let slots: Vec<_> = arg_tys.iter().map(|&t| (None, t)).collect();
-                            self.arena.alloc(Ty::Tuple(slots))
-                        };
-                        self.check_pattern(arg_pat, expected_arg, None)?
-                    }
-                    (CtorPayload::InlineRecord(ifields), Some(arg_pat)) => {
-                        let pat_ty =
-                            if matches!(self.ast.get(arg_pat)?.kind, Pattern::Record { .. }) {
-                                inst.ret_ty
-                            } else {
-                                ifields.first().map_or(inst.ret_ty, |first_f| {
-                                    self.arena.alloc(Ty::Constr {
-                                        stamp: first_f.owner_stamp,
-                                        display_name: first_f.owner_name.clone(),
-                                        args: first_f.owner_args.clone(),
-                                    })
-                                })
-                            };
-                        self.check_pattern(arg_pat, pat_ty, Some(ifields))?
-                    }
-                    _ => {
-                        let loc = self.source_map.resolve_offset(span.start());
-                        return Err(OlangError::PatternCheck {
-                            file: loc.file,
-                            line: loc.line.get(),
-                            column: loc.column.get(),
-                            reason: format!("constructor '{}' payload arity mismatch", cinfo.name),
-                        });
-                    }
-                };
-                bindings.existentials.extend(inst.minted_existentials);
-                Ok(bindings)
+                self.check_named_construct_pattern(qctor, type_vars, arg, scrutinee_ty, span)
             }
         }
     }
 
-    /// Checks a record or inline-record destructuring pattern (`{ x; y = p }`).
+    /// Checks a `hd :: tl` pattern against a custom 2-argument variant or GADT `( :: )` constructor.
+    ///
+    /// # Arguments
+    /// * `cinfo` - Resolved custom `( :: )` [`CtorInfo`].
+    /// * `type_vars` - Explicit GADT existential binders.
+    /// * `hd_tl` - Pair `(hd_pat, tl_pat)`.
+    /// * `scrutinee_ty` - Scrutinee [`TypeId`].
+    /// * `span` - Pattern [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Merged [`PatBindings`] including GADT existentials.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on arity or GADT index mismatch.
+    fn check_custom_cons_pattern(
+        &mut self,
+        cinfo: &CtorInfo,
+        type_vars: &[LowerIdent],
+        hd_tl: (PatId, PatId),
+        scrutinee_ty: TypeId,
+        span: SourceSpan,
+    ) -> OlangResult<PatBindings> {
+        let site = span_to_site(self.source_map, span);
+        let inst = instantiate_ctor_pat(
+            self.arena,
+            self.env,
+            cinfo,
+            type_vars,
+            self.level,
+            self.scope_depth,
+        )?;
+        unify_ctor_pattern_head(
+            self.arena,
+            cinfo.gadt_flag,
+            inst.ret_ty,
+            scrutinee_ty,
+            &site,
+        )?;
+        let CtorPayload::Tuple(arg_tys) = &inst.payload else {
+            let loc = self.source_map.resolve_offset(span.start());
+            return Err(OlangError::PatternCheck {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                reason: format!("constructor '{}' payload arity mismatch", cinfo.name),
+            });
+        };
+        let [head_arg_ty, tail_arg_ty] = arg_tys.as_slice() else {
+            let loc = self.source_map.resolve_offset(span.start());
+            return Err(OlangError::PatternCheck {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                reason: format!("constructor '{}' requires 2 arguments", cinfo.name),
+            });
+        };
+        let mut hb = self.check_pattern(hd_tl.0, *head_arg_ty, None)?;
+        let tb = self.check_pattern(hd_tl.1, *tail_arg_ty, None)?;
+        hb.merge_disjoint(tb, self.source_map, span)?;
+        hb.existentials.extend(inst.minted_existentials);
+        Ok(hb)
+    }
+
+    /// Checks a named variant, GADT, or extensible constructor pattern (`Some x`, `Inline { ... }`).
+    ///
+    /// # Arguments
+    /// * `qctor` - Qualified constructor [`QualIdent<UpperIdent>`].
+    /// * `type_vars` - Explicit GADT existential binders.
+    /// * `arg` - Optional payload [`PatId`].
+    /// * `scrutinee_ty` - Scrutinee [`TypeId`].
+    /// * `span` - Pattern [`SourceSpan`].
+    ///
+    /// # Returns
+    /// [`PatBindings`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on constructor arity or GADT return index mismatch.
+    fn check_named_construct_pattern(
+        &mut self,
+        qctor: &QualIdent<UpperIdent>,
+        type_vars: &[LowerIdent],
+        arg: Option<PatId>,
+        scrutinee_ty: TypeId,
+        span: SourceSpan,
+    ) -> OlangResult<PatBindings> {
+        let site = span_to_site(self.source_map, span);
+        let expected_owner = self.head_stamp_of(scrutinee_ty)?;
+        let (cinfo, disambig) = self.env.resolve_ctor_with_expected_and_diag(
+            self.arena,
+            qctor,
+            expected_owner,
+            self.source_map,
+            span,
+            self.symbols,
+        )?;
+        self.emit_disambiguation_warning(
+            disambig,
+            "constructor",
+            &cinfo.name,
+            &cinfo.owner_name,
+            span,
+        )?;
+        self.check_and_emit_item_alerts(
+            Namespace::Constructor,
+            qctor.module_path.as_ref(),
+            qctor.name.as_str(),
+            span,
+        )?;
+        let inst = instantiate_ctor_pat(
+            self.arena,
+            self.env,
+            &cinfo,
+            type_vars,
+            self.level,
+            self.scope_depth,
+        )?;
+        unify_ctor_pattern_head(
+            self.arena,
+            cinfo.gadt_flag,
+            inst.ret_ty,
+            scrutinee_ty,
+            &site,
+        )?;
+        let mut bindings = match (&inst.payload, arg) {
+            (CtorPayload::Nullary, None) => PatBindings::default(),
+            (CtorPayload::Tuple(arg_tys), Some(arg_pat)) => {
+                let expected_arg = if let [single] = arg_tys.as_slice() {
+                    *single
+                } else {
+                    let slots: Vec<_> = arg_tys.iter().map(|&t| (None, t)).collect();
+                    self.arena.alloc(Ty::Tuple(slots))
+                };
+                self.check_pattern(arg_pat, expected_arg, None)?
+            }
+            (CtorPayload::InlineRecord(ifields), Some(arg_pat)) => {
+                let pat_ty = if matches!(self.ast.get(arg_pat)?.kind, Pattern::Record { .. }) {
+                    inst.ret_ty
+                } else {
+                    ifields.first().map_or(inst.ret_ty, |first_f| {
+                        self.arena.alloc(Ty::Constr {
+                            stamp: first_f.owner_stamp,
+                            display_name: first_f.owner_name.clone(),
+                            args: first_f.owner_args.clone(),
+                        })
+                    })
+                };
+                self.check_pattern(arg_pat, pat_ty, Some(ifields))?
+            }
+            _ => {
+                let loc = self.source_map.resolve_offset(span.start());
+                return Err(OlangError::PatternCheck {
+                    file: loc.file,
+                    line: loc.line.get(),
+                    column: loc.column.get(),
+                    reason: format!("constructor '{}' payload arity mismatch", cinfo.name),
+                });
+            }
+        };
+        bindings.existentials.extend(inst.minted_existentials);
+        Ok(bindings)
+    }
+
+    /// Checks a record or inline-record destructuring pattern (`{ x; y = p; _ }`).
+    ///
+    /// Supports candidate-set multi-field record disambiguation (`W40`..`W42`) and `W9`
+    /// (`missing-record-field-pattern`) when `closed == ClosedFlag::Closed`.
     ///
     /// # Arguments
     /// * `fields` - [`RecordPatField`] slice.
+    /// * `closed` - `Closed` vs `Open` (`; _`).
     /// * `scrutinee_ty` - Scrutinee [`TypeId`].
     /// * `inline_fields` - Optional inline-record fields.
     /// * `span` - Pattern [`SourceSpan`].
@@ -2106,14 +3117,25 @@ impl<'a> TypeChecker<'a> {
     fn check_record_pattern(
         &mut self,
         fields: &[RecordPatField],
+        closed: ClosedFlag,
         scrutinee_ty: TypeId,
         inline_fields: Option<&[FieldInfo]>,
         span: SourceSpan,
     ) -> OlangResult<PatBindings> {
         let site = span_to_site(self.source_map, span);
-        let expected_owner = self.head_stamp_of(scrutinee_ty)?;
+        let mut expected_owner = self.head_stamp_of(scrutinee_ty)?;
+        let pre_disambiguated = if inline_fields.is_none() && expected_owner.is_none() {
+            let qfields: Vec<&QualIdent<LowerIdent>> = fields.iter().map(|rf| &rf.field).collect();
+            let (winner, pre_flag) = self.disambiguate_record_field_set(&qfields, span)?;
+            expected_owner = winner;
+            pre_flag
+        } else {
+            false
+        };
         let mut combined = PatBindings::default();
+        let mut matched_names = BTreeSet::new();
         for rf in fields {
+            matched_names.insert(rf.field.name.as_str().to_owned());
             let fty = if let Some(ifields) = inline_fields {
                 ifields
                     .iter()
@@ -2129,13 +3151,29 @@ impl<'a> TypeChecker<'a> {
                         )
                     })?
             } else {
-                let finfo = self.env.resolve_field(
+                let cur_owner = expected_owner.or(self.head_stamp_of(scrutinee_ty)?);
+                let (finfo, disambig) = self.env.resolve_field_with_diag(
                     self.arena,
                     &rf.field,
-                    expected_owner,
+                    cur_owner,
                     self.source_map,
                     span,
                     self.symbols,
+                )?;
+                if !pre_disambiguated {
+                    self.emit_disambiguation_warning(
+                        disambig,
+                        "field",
+                        &finfo.name,
+                        &finfo.owner_name,
+                        span,
+                    )?;
+                }
+                self.check_and_emit_item_alerts(
+                    Namespace::Label,
+                    rf.field.module_path.as_ref(),
+                    rf.field.name.as_str(),
+                    span,
                 )?;
                 let (rec_ty, field_ty) = self.instantiate_field(&finfo)?;
                 unify(self.arena, rec_ty, scrutinee_ty, UnifyMode::Standard, &site)?;
@@ -2159,7 +3197,93 @@ impl<'a> TypeChecker<'a> {
                 )?;
             }
         }
+        if closed == ClosedFlag::Closed {
+            self.emit_missing_record_pat_fields_warning(
+                &matched_names,
+                scrutinee_ty,
+                inline_fields,
+                span,
+            )?;
+        }
         Ok(combined)
+    }
+
+    /// Disambiguates a multi-field record candidate set when no expected owner stamp is known yet.
+    ///
+    /// # Arguments
+    /// * `qfields` - Qualified field identifiers written in the record pattern or literal.
+    /// * `span` - Enclosing record [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Pair `(winning_owner_stamp, was_disambiguated_warning_emitted)`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on fatal disambiguation warnings (`W40`..`W42`).
+    fn disambiguate_record_field_set(
+        &mut self,
+        qfields: &[&QualIdent<LowerIdent>],
+        span: SourceSpan,
+    ) -> OlangResult<(Option<StampId>, bool)> {
+        if let Some((winner, outcome)) = self.env.disambiguate_record_fields(
+            self.arena,
+            qfields,
+            self.source_map,
+            span,
+            self.symbols,
+        )? {
+            let owner_name = self
+                .arena
+                .get_type_decl(winner)
+                .map_or_else(String::new, |d| d.display_name.clone());
+            let first_lbl = qfields.first().map_or("", |qf| qf.name.as_str());
+            self.emit_disambiguation_warning(outcome, "field", first_lbl, &owner_name, span)?;
+            return Ok((Some(winner), outcome != DisambiguationOutcome::Direct));
+        }
+        Ok((None, false))
+    }
+
+    /// Emits `W9` (`missing-record-field-pattern`) for unbound fields in a closed record pattern.
+    ///
+    /// # Arguments
+    /// * `matched_names` - Set of field labels matched in the pattern.
+    /// * `scrutinee_ty` - Scrutinee [`TypeId`].
+    /// * `inline_fields` - Optional inline-record [`FieldInfo`] slice.
+    /// * `span` - Pattern [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `W9` is promoted to a fatal warning-error.
+    fn emit_missing_record_pat_fields_warning(
+        &mut self,
+        matched_names: &BTreeSet<String>,
+        scrutinee_ty: TypeId,
+        inline_fields: Option<&[FieldInfo]>,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        let decl_fields: Vec<String> = match inline_fields {
+            Some(ifields) => ifields.iter().map(|f| f.name.clone()).collect(),
+            None => self
+                .head_stamp_of(scrutinee_ty)?
+                .into_iter()
+                .filter_map(|st| self.arena.get_type_decl(st))
+                .flat_map(TypeDeclInfo::record_fields)
+                .map(|f| f.name.clone())
+                .collect(),
+        };
+        let missing: Vec<String> = decl_fields
+            .into_iter()
+            .filter(|df| !matched_names.contains(df))
+            .collect();
+        if !missing.is_empty() {
+            self.emit_warning(
+                span,
+                OcamlWarningNumber::MISSING_RECORD_FIELD_PATTERN,
+                format!(
+                    "the following labels are not bound in this record pattern: {}",
+                    missing.join(", ")
+                ),
+            )?;
+        }
+        Ok(())
     }
 
     /// Returns the semantic [`TypeId`] of a surface [`Constant`].
@@ -2184,9 +3308,11 @@ impl<'a> TypeChecker<'a> {
         self.arena.alloc(Ty::Prim(p))
     }
 
-    /// Checks a surface [`Constant`] against an optional `expected` [`TypeId`], elaborating OCaml `format6` literals.
+    /// Checks a surface [`Constant`] against an optional `expected` [`TypeId`], synthesizing
+    /// compile-time `CamlinternalFormatBasics` GADT AST trees for `format6` literals.
     ///
     /// # Arguments
+    /// * `expr_id` - Enclosing [`ExprId`] for recording [`Self::format_gadt_ast`].
     /// * `c` - Surface [`Constant`].
     /// * `expected` - Optional expected [`TypeId`] from an enclosing call or annotation.
     /// * `span` - Constant [`SourceSpan`].
@@ -2198,6 +3324,7 @@ impl<'a> TypeChecker<'a> {
     /// Returns [`OlangError::FormatStringInvalid`] on malformed format specifiers or [`OlangError`] on invalid handles.
     fn check_constant_expr(
         &mut self,
+        expr_id: ExprId,
         c: &Constant,
         expected: Option<TypeId>,
         span: SourceSpan,
@@ -2212,291 +3339,23 @@ impl<'a> TypeChecker<'a> {
             | Constant::Unit => None,
         };
         if let (Some(bytes), Some(exp_ty)) = (fmt_bytes, expected)
-            && let Some(params) = extract_format6_params(self.arena, exp_ty)?
+            && let Some(shape) = extract_expected_format6(self.arena, exp_ty)?
         {
-            return self.build_format6_literal_type(bytes, params, span);
+            let (fmt_ty, gadt_node) = synthesize_format6_gadt(
+                self.arena,
+                self.level,
+                bytes,
+                &shape,
+                self.source_map,
+                span,
+            )?;
+            self.format_gadt_ast.insert(expr_id, gadt_node);
+            return Ok(fmt_ty);
         }
         Ok(self.constant_type(c))
     }
 
-    /// Parses an OCaml format specification byte slice into its curried `format6` [`TypeId`].
-    ///
-    /// # Arguments
-    /// * `bytes` - Raw format specification bytes.
-    /// * `params` - Extracted `[a, b, c, d, e, f]` [`TypeId`] parameters of the target `format6`.
-    /// * `span` - Format string [`SourceSpan`].
-    ///
-    /// # Returns
-    /// Constructed `(('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string` [`TypeId`].
-    ///
-    /// # Errors
-    /// Returns [`OlangError::FormatStringInvalid`] if `bytes` contains an invalid or truncated specifier.
-    fn build_format6_literal_type(
-        &mut self,
-        bytes: &[u8],
-        params: [TypeId; 6],
-        span: SourceSpan,
-    ) -> OlangResult<TypeId> {
-        let [_a, b_ty, c_ty, d_ty, e_ty, f_ty] = params;
-        let arg_tys = self.collect_format_spec_arg_types(bytes, b_ty, c_ty, span)?;
-        Ok(self.wrap_format6_arg_types(arg_tys, [b_ty, c_ty, d_ty, e_ty, f_ty]))
-    }
-
-    /// Wraps a sequence of format argument types into a `CamlinternalFormatBasics.format6` [`TypeId`].
-    ///
-    /// # Arguments
-    /// * `arg_tys` - Ordered format conversion argument [`TypeId`]s.
-    /// * `tail_params` - `[b_ty, c_ty, d_ty, e_ty, f_ty]` [`TypeId`] parameters.
-    ///
-    /// # Returns
-    /// Constructed `format6` [`TypeId`].
-    fn wrap_format6_arg_types(&mut self, arg_tys: Vec<TypeId>, tail_params: [TypeId; 5]) -> TypeId {
-        let [b_ty, c_ty, d_ty, e_ty, f_ty] = tail_params;
-        let mut consumer_ty = f_ty;
-        for dom in arg_tys.into_iter().rev() {
-            consumer_ty = self.arena.alloc(Ty::Arrow {
-                label: ParamLabel::Nolabel,
-                domain: dom,
-                codomain: consumer_ty,
-            });
-        }
-        let t_unit = self.arena.alloc(Ty::Prim(PrimTy::Unit));
-        let t_str = self.arena.alloc(Ty::Prim(PrimTy::String));
-        let mut witness = t_unit;
-        for step_dom in [f_ty, e_ty, d_ty, c_ty, b_ty, consumer_ty] {
-            witness = self.arena.alloc(Ty::Arrow {
-                label: ParamLabel::Nolabel,
-                domain: step_dom,
-                codomain: witness,
-            });
-        }
-        let opt_witness = self.arena.alloc(Ty::Constr {
-            stamp: builtin_stamps::OPTION,
-            display_name: String::from("option"),
-            args: vec![witness],
-        });
-        let str_list = self.arena.alloc(Ty::Constr {
-            stamp: builtin_stamps::LIST,
-            display_name: String::from("list"),
-            args: vec![t_str],
-        });
-        let inner_pair = self
-            .arena
-            .alloc(Ty::Tuple(vec![(None, opt_witness), (None, str_list)]));
-        self.arena
-            .alloc(Ty::Tuple(vec![(None, inner_pair), (None, t_str)]))
-    }
-
-    /// Scans OCaml `Printf`/`Format`/`Scanf` conversion specifiers in `bytes`, returning ordered argument [`TypeId`]s.
-    ///
-    /// # Arguments
-    /// * `bytes` - Format string bytes.
-    /// * `b_ty` - Channel/formatter `'b` [`TypeId`].
-    /// * `c_ty` - Printer return `'c` [`TypeId`].
-    /// * `span` - Format string [`SourceSpan`].
-    ///
-    /// # Returns
-    /// Ordered conversion argument [`TypeId`] vector.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::FormatStringInvalid`] on truncated, unclosed, or unknown `%` specifiers.
-    fn collect_format_spec_arg_types(
-        &mut self,
-        bytes: &[u8],
-        b_ty: TypeId,
-        c_ty: TypeId,
-        span: SourceSpan,
-    ) -> OlangResult<Vec<TypeId>> {
-        let mut args = Vec::new();
-        let mut i = 0_usize;
-        while let Some(&ch) = bytes.get(i) {
-            if ch == b'@' {
-                let next = bytes.get(i.saturating_add(1)).copied();
-                i = i.saturating_add(if matches!(next, None | Some(b'%')) {
-                    1
-                } else {
-                    2
-                });
-                continue;
-            }
-            if ch != b'%' {
-                i = i.saturating_add(1);
-                continue;
-            }
-            let parsed_flags =
-                parse_format_flags_and_width(self.arena, bytes, i.saturating_add(1), &mut args);
-            i = parsed_flags.next_idx;
-            let Some(&conv) = bytes.get(i) else {
-                return Err(format_str_err(
-                    self.source_map,
-                    span,
-                    "truncated '%' format specifier at end of format string",
-                ));
-            };
-            i = self.push_format_conv_arg(
-                FormatConvInput {
-                    bytes,
-                    idx: i,
-                    conv,
-                    flags: parsed_flags,
-                },
-                (b_ty, c_ty),
-                span,
-                &mut args,
-            )?;
-        }
-        Ok(args)
-    }
-
-    /// Appends argument types for one `%` conversion specifier and returns the next scan offset.
-    ///
-    /// # Arguments
-    /// * `input` - [`FormatConvInput`] carrying `bytes`, `idx`, `conv`, and parsed flags.
-    /// * `bc_tys` - `(b_ty, c_ty)` channel and printer return [`TypeId`]s.
-    /// * `span` - Format string [`SourceSpan`].
-    /// * `args` - Output argument [`TypeId`] accumulator.
-    ///
-    /// # Returns
-    /// Next byte index after the conversion specifier.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::FormatStringInvalid`] if `conv` is invalid or unclosed.
-    fn push_format_conv_arg(
-        &mut self,
-        input: FormatConvInput<'_>,
-        bc_tys: (TypeId, TypeId),
-        span: SourceSpan,
-        args: &mut Vec<TypeId>,
-    ) -> OlangResult<usize> {
-        let FormatConvInput {
-            bytes,
-            idx,
-            conv,
-            flags,
-        } = input;
-        let (b_ty, c_ty) = bc_tys;
-        let push_ty = |args_out: &mut Vec<TypeId>, ty: TypeId| {
-            if !flags.ignored {
-                args_out.push(ty);
-            }
-        };
-        match conv {
-            b'%' | b'!' | b',' | b'@' => Ok(idx.saturating_add(1)),
-            b'd' | b'i' | b'u' | b'x' | b'X' | b'o' => {
-                push_ty(args, self.arena.alloc(Ty::Prim(PrimTy::Int)));
-                Ok(idx.saturating_add(1))
-            }
-            b'b' => {
-                let prim = if flags.is_int_binary {
-                    PrimTy::Int
-                } else {
-                    PrimTy::Bool
-                };
-                push_ty(args, self.arena.alloc(Ty::Prim(prim)));
-                Ok(idx.saturating_add(1))
-            }
-            b'B' => {
-                push_ty(args, self.arena.alloc(Ty::Prim(PrimTy::Bool)));
-                Ok(idx.saturating_add(1))
-            }
-            b's' | b'S' => {
-                push_ty(args, self.arena.alloc(Ty::Prim(PrimTy::String)));
-                Ok(idx.saturating_add(1))
-            }
-            b'c' | b'C' => {
-                push_ty(args, self.arena.alloc(Ty::Prim(PrimTy::Char)));
-                Ok(idx.saturating_add(1))
-            }
-            b'f' | b'F' | b'e' | b'E' | b'g' | b'G' | b'h' | b'H' => {
-                push_ty(args, self.arena.alloc(Ty::Prim(PrimTy::Float)));
-                Ok(idx.saturating_add(1))
-            }
-            b'l' | b'L' | b'n' => {
-                let prim = validate_boxed_int_format_conv(bytes, idx, conv, self.source_map, span)?;
-                push_ty(args, self.arena.alloc(Ty::Prim(prim)));
-                Ok(idx.saturating_add(2))
-            }
-            b'[' => {
-                let end_idx =
-                    scan_format_charset_end(bytes, idx.saturating_add(1), self.source_map, span)?;
-                push_ty(args, self.arena.alloc(Ty::Prim(PrimTy::String)));
-                Ok(end_idx)
-            }
-            b'(' => self.push_meta_format_arg(
-                bytes,
-                idx.saturating_add(1),
-                flags.ignored,
-                bc_tys,
-                span,
-                args,
-            ),
-            b'a' => {
-                let (_, x_ty) = self.arena.fresh_var(self.level);
-                let step = arr(self.arena, x_ty, c_ty);
-                let printer = arr(self.arena, b_ty, step);
-                args.push(printer);
-                args.push(x_ty);
-                Ok(idx.saturating_add(1))
-            }
-            b't' => {
-                args.push(arr(self.arena, b_ty, c_ty));
-                Ok(idx.saturating_add(1))
-            }
-            _ => Err(format_str_err(
-                self.source_map,
-                span,
-                format!(
-                    "invalid format conversion specifier '%{}'",
-                    char::from(conv)
-                ),
-            )),
-        }
-    }
-
-    /// Parses a `%(...%)` meta-format sub-specification starting after `%(`, appending its `format6` and inner args.
-    ///
-    /// # Arguments
-    /// * `bytes` - Outer format string bytes.
-    /// * `start` - Byte index right after `%(`.
-    /// * `ignored` - Whether `%_(` suppresses sub-format value arguments.
-    /// * `bc_tys` - `(b_ty, c_ty)` [`TypeId`]s.
-    /// * `span` - Format string [`SourceSpan`].
-    /// * `args` - Output argument [`TypeId`] accumulator.
-    ///
-    /// # Returns
-    /// Byte index right after the closing `%)`.
-    ///
-    /// # Errors
-    /// Returns [`OlangError::FormatStringInvalid`] if `%)` is missing or the sub-format is invalid.
-    fn push_meta_format_arg(
-        &mut self,
-        bytes: &[u8],
-        start: usize,
-        ignored: bool,
-        bc_tys: (TypeId, TypeId),
-        span: SourceSpan,
-        args: &mut Vec<TypeId>,
-    ) -> OlangResult<usize> {
-        let (close_pct, after_close) = find_meta_format_close(bytes, start, self.source_map, span)?;
-        let sub_slice = bytes.get(start..close_pct).unwrap_or(&[]);
-        let (b_ty, c_ty) = bc_tys;
-        let sub_args = self.collect_format_spec_arg_types(sub_slice, b_ty, c_ty, span)?;
-        let (_, sub_d) = self.arena.fresh_var(self.level);
-        let (_, sub_e) = self.arena.fresh_var(self.level);
-        let (_, sub_f) = self.arena.fresh_var(self.level);
-        let meta_fmt_ty =
-            self.wrap_format6_arg_types(sub_args.clone(), [b_ty, c_ty, sub_d, sub_e, sub_f]);
-        args.push(meta_fmt_ty);
-        if !ignored {
-            args.extend(sub_args);
-        }
-        Ok(after_close)
-    }
-
     /// Checks a `let [rec] b1 and b2` binding group, returning generalized `(name, TypeScheme)` pairs.
-    ///
-    /// Supports polymorphic recursion (`let rec f : 'a. 'a nested -> int = ...`), locally abstract
-    /// annotations (`let f : type a. a -> a = ...`), and Garrigue's relaxed value restriction!
     ///
     /// # Arguments
     /// * `rec_flag` - `NonRecursive` vs `Recursive`.
@@ -2512,9 +3371,27 @@ impl<'a> TypeChecker<'a> {
         rec_flag: RecFlag,
         bindings: &[LetBinding],
     ) -> OlangResult<Vec<(String, TypeScheme)>> {
-        if rec_flag == RecFlag::Recursive {
-            verify_let_rec_safety(self.ast, bindings, self.source_map)?;
-        }
+        let (evaluated, _) = self.check_let_bindings_detailed(rec_flag, bindings)?;
+        Ok(evaluated)
+    }
+
+    /// Checks a `let [rec] b1 and b2` binding group, returning both generalized `(name, TypeScheme)`
+    /// pairs and [`BoundVarSymbol`] records for `W26`/`W32`/`W39`.
+    ///
+    /// # Arguments
+    /// * `rec_flag` - `NonRecursive` vs `Recursive`.
+    /// * `bindings` - [`LetBinding`] slice.
+    ///
+    /// # Returns
+    /// Pair `(generalized_schemes, bound_symbol_records)`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on ill-typed bindings, unsafe `let rec` cycles, or escaping GADT skolems.
+    pub fn check_let_bindings_detailed(
+        &mut self,
+        rec_flag: RecFlag,
+        bindings: &[LetBinding],
+    ) -> OlangResult<LetBindingGroupOutput> {
         let outer_lvl = self.level;
         let inner_lvl = outer_lvl.next_nested();
         let pre_slots = if rec_flag == RecFlag::Recursive {
@@ -2523,55 +3400,187 @@ impl<'a> TypeChecker<'a> {
             Vec::new()
         };
 
-        let mut group_seen = BTreeSet::new();
-        let mut evaluated = Vec::with_capacity(bindings.len());
+        let mut acc = LetGroupAcc {
+            group_seen: BTreeSet::new(),
+            evaluated: Vec::with_capacity(bindings.len()),
+            sym_records: Vec::new(),
+        };
         for (idx, b) in bindings.iter().enumerate() {
+            self.validate_builtin_attributes(
+                &b.attrs,
+                &[
+                    "inline",
+                    "specialise",
+                    "local",
+                    "poll",
+                    "cold",
+                    "tail_mod_cons",
+                ],
+            )?;
+            let mut combined_attrs = b.attrs.clone();
+            combined_attrs.extend(collect_pattern_attrs(self.ast, b.pat)?);
+
             self.level = inner_lvl;
             self.type_var_env.clear();
-            let rhs_ty = self.check_single_let_rhs(b)?;
+            let rhs_ty =
+                self.with_scoped_warning_attrs(&combined_attrs, |tc| tc.check_single_let_rhs(b))?;
             self.level = outer_lvl;
 
-            let exp = classify_expansiveness(self.ast, b.expr, !b.params.is_empty())?;
-            if let Some((pb, Some(poly_scheme))) = pre_slots.get(idx) {
-                for (name, &(_, sym)) in &pb.vars {
-                    ensure_unique_group_var(&mut group_seen, name, self.source_map, b.span)?;
-                    self.symbols.update_scheme(sym, poly_scheme.clone());
-                    self.env
-                        .insert_value(name.clone(), poly_scheme.clone(), Some(sym));
-                    evaluated.push((name.clone(), poly_scheme.clone()));
-                }
-            } else if let Some((pb, None)) = pre_slots.get(idx) {
-                let site = span_to_site(self.source_map, b.span);
-                if let Some((_, &(slot_ty, _))) = pb.vars.iter().next() {
-                    unify(self.arena, rhs_ty, slot_ty, UnifyMode::Standard, &site)?;
-                }
-                for (name, &(vty, sym)) in &pb.vars {
-                    ensure_unique_group_var(&mut group_seen, name, self.source_map, b.span)?;
-                    let scheme = generalize(self.arena, vty, outer_lvl, exp)?;
-                    self.symbols.update_scheme(sym, scheme.clone());
-                    self.env
-                        .insert_value(name.clone(), scheme.clone(), Some(sym));
-                    evaluated.push((name.clone(), scheme));
-                }
-            } else {
-                let saved_depth = self.scope_depth;
-                self.scope_depth = saved_depth.saturating_add(1);
-                self.level = inner_lvl;
-                let pat_res = self.check_pattern(b.pat, rhs_ty, None);
-                self.level = outer_lvl;
-                self.scope_depth = saved_depth;
-                let pb = pat_res?;
-                for (name, &(vty, sym)) in &pb.vars {
-                    ensure_unique_group_var(&mut group_seen, name, self.source_map, b.span)?;
-                    let scheme = generalize(self.arena, vty, outer_lvl, exp)?;
-                    self.symbols.update_scheme(sym, scheme.clone());
-                    self.env
-                        .insert_value(name.clone(), scheme.clone(), Some(sym));
-                    evaluated.push((name.clone(), scheme));
-                }
+            if bindings.len() == 1
+                && has_attr_named(&b.attrs, "tail_mod_cons")
+                && !expr_has_tmc_constructor_call(self.ast, b.expr)?
+            {
+                self.with_scoped_warning_attrs(&combined_attrs, |tc| {
+                    tc.emit_warning(
+                        b.span,
+                        OcamlWarningNumber::UNUSED_TMC_ATTRIBUTE,
+                        "unused [@tail_mod_cons] attribute: no tail-modulo-cons constructor application found.",
+                    )
+                })?;
+            }
+
+            self.commit_let_binding_vars(b, &combined_attrs, rhs_ty, pre_slots.get(idx), &mut acc)?;
+        }
+        if rec_flag == RecFlag::Recursive {
+            verify_let_rec_safety(
+                self.ast,
+                self.arena,
+                &self.expr_types,
+                bindings,
+                self.source_map,
+            )?;
+            let any_self_ref = acc
+                .sym_records
+                .iter()
+                .any(|rec| self.symbols.is_referenced(rec.sym));
+            if !any_self_ref
+                && let Some(first_rec) = acc.sym_records.first().cloned()
+                && !first_rec.name.starts_with('_')
+            {
+                self.with_scoped_warning_attrs(&first_rec.attrs, |tc| {
+                    tc.emit_warning(
+                        first_rec.span,
+                        OcamlWarningNumber::UNUSED_REC_FLAG,
+                        format!("unused rec flag on '{}'.", first_rec.name),
+                    )
+                })?;
             }
         }
-        Ok(evaluated)
+        Ok((acc.evaluated, acc.sym_records))
+    }
+
+    /// Generalizes and commits all pattern-bound variables of a single [`LetBinding`] into `acc`.
+    ///
+    /// # Arguments
+    /// * `b` - Evaluated [`LetBinding`].
+    /// * `combined_attrs` - Combined binding and pattern [`Attribute`]s.
+    /// * `rhs_ty` - Inferred right-hand-side [`TypeId`].
+    /// * `pre_slot` - Optional pre-bound recursive `(PatBindings, Option<TypeScheme>)` slot.
+    /// * `acc` - Group accumulator receiving generalized schemes and symbol records.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on pattern mismatch, duplicate group variables, or unification failure.
+    fn commit_let_binding_vars(
+        &mut self,
+        b: &LetBinding,
+        combined_attrs: &[Attribute],
+        rhs_ty: TypeId,
+        pre_slot: Option<&(PatBindings, Option<TypeScheme>)>,
+        acc: &mut LetGroupAcc,
+    ) -> OlangResult<()> {
+        let outer_lvl = self.level;
+        let inner_lvl = outer_lvl.next_nested();
+        let exp = classify_expansiveness(
+            self.ast,
+            self.arena,
+            &self.expr_types,
+            b.expr,
+            !b.params.is_empty(),
+        )?;
+        if let Some((pb, Some(poly_scheme))) = pre_slot {
+            for (name, &(_, sym)) in &pb.vars {
+                self.record_generalized_let_var(
+                    b,
+                    combined_attrs,
+                    (name.as_str(), sym),
+                    poly_scheme.clone(),
+                    acc,
+                )?;
+            }
+        } else if let Some((pb, None)) = pre_slot {
+            let site = span_to_site(self.source_map, b.span);
+            if let Some((_, &(slot_ty, _))) = pb.vars.iter().next() {
+                unify(self.arena, rhs_ty, slot_ty, UnifyMode::Standard, &site)?;
+            }
+            for (name, &(vty, sym)) in &pb.vars {
+                let scheme = generalize(self.arena, vty, outer_lvl, exp)?;
+                self.record_generalized_let_var(
+                    b,
+                    combined_attrs,
+                    (name.as_str(), sym),
+                    scheme,
+                    acc,
+                )?;
+            }
+        } else {
+            let saved_depth = self.scope_depth;
+            self.scope_depth = saved_depth.saturating_add(1);
+            self.level = inner_lvl;
+            let pat_res = self.check_pattern(b.pat, rhs_ty, None);
+            self.level = outer_lvl;
+            self.scope_depth = saved_depth;
+            let pb = pat_res?;
+            for (name, &(vty, sym)) in &pb.vars {
+                let scheme = generalize(self.arena, vty, outer_lvl, exp)?;
+                self.record_generalized_let_var(
+                    b,
+                    combined_attrs,
+                    (name.as_str(), sym),
+                    scheme,
+                    acc,
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Registers one generalized variable from a [`LetBinding`] in `self.symbols`, `self.env`, and `acc`.
+    ///
+    /// # Arguments
+    /// * `b` - Enclosing [`LetBinding`].
+    /// * `combined_attrs` - Combined binding and pattern [`Attribute`]s.
+    /// * `var_info` - Pair `(name, sym)` of bound identifier and [`SymbolId`].
+    /// * `scheme` - Generalized [`TypeScheme`].
+    /// * `acc` - Group accumulator.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `name` duplicates another variable in the same `let ... and ...` group.
+    fn record_generalized_let_var(
+        &mut self,
+        b: &LetBinding,
+        combined_attrs: &[Attribute],
+        var_info: (&str, SymbolId),
+        scheme: TypeScheme,
+        acc: &mut LetGroupAcc,
+    ) -> OlangResult<()> {
+        let (name, sym) = var_info;
+        ensure_unique_group_var(&mut acc.group_seen, name, self.source_map, b.span)?;
+        let alerts = self.collect_item_alerts_and_docs(&b.attrs, Some(name), b.span);
+        self.symbols.update_scheme(sym, scheme.clone());
+        self.env
+            .insert_value(name.to_owned(), scheme.clone(), Some(sym));
+        if !alerts.is_empty() {
+            self.env
+                .insert_alerts(Namespace::Value, name.to_owned(), alerts);
+        }
+        acc.evaluated.push((name.to_owned(), scheme));
+        acc.sym_records.push(BoundVarSymbol {
+            name: name.to_owned(),
+            sym,
+            span: b.span,
+            attrs: combined_attrs.to_vec(),
+        });
+        Ok(())
     }
 
     /// Pre-binds recursive `let rec` pattern slots (including explicit `'a.` / `type a.` recursion schemes).
@@ -2685,14 +3694,21 @@ impl<'a> TypeChecker<'a> {
             return self.check_poly_constrained_let_rhs(b, vars, *ty, inner_depth, saved_depth);
         }
 
-        let expected_opt = match &b.ty_constraint {
+        let (expected_opt, body_ret_annot) = match &b.ty_constraint {
             Some(LetTypeConstraint::Simple(tid)) if b.params.is_empty() => {
-                Some(self.lower_type_expr(*tid)?)
+                (Some(self.lower_type_expr(*tid)?), None)
             }
-            _ => None,
+            Some(LetTypeConstraint::Simple(tid)) => (None, Some(*tid)),
+            _ => (None, None),
         };
         let param_snap = self.arena.snapshot();
-        let val_ty = self.check_params_and_body(&b.params, b.expr, expected_opt, b.span)?;
+        let val_ty = self.check_params_and_body_with_ret_annot(
+            &b.params,
+            b.expr,
+            expected_opt,
+            body_ret_annot,
+            b.span,
+        )?;
         let final_ty = match &b.ty_constraint {
             Some(LetTypeConstraint::Simple(tid)) => {
                 let annot = expected_opt.map_or_else(|| self.lower_type_expr(*tid), Ok)?;
@@ -2802,14 +3818,39 @@ impl<'a> TypeChecker<'a> {
         expected: Option<TypeId>,
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
+        self.check_params_and_body_with_ret_annot(params, body, expected, None, span)
+    }
+
+    /// Binds function parameters, lowers an optional in-scope return type annotation, and checks `body`.
+    ///
+    /// # Arguments
+    /// * `params` - Ordered [`FuncParam`] slice.
+    /// * `body` - Function body [`ExprId`].
+    /// * `expected` - Optional outer expected arrow/body [`TypeId`].
+    /// * `ret_annot` - Optional body return [`TypeExprId`] lowered after binding `params`.
+    /// * `span` - Enclosing [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Reconstructed arrow [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on parameter or body type errors.
+    fn check_params_and_body_with_ret_annot(
+        &mut self,
+        params: &[FuncParam],
+        body: ExprId,
+        expected: Option<TypeId>,
+        ret_annot: Option<TypeExprId>,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
         if params.is_empty() {
             return self.check_expr(body, expected);
         }
         let mut cur_expected = expected;
         let mut steps: Vec<ParamArrowStep> = Vec::with_capacity(params.len());
-        let site = span_to_site(self.source_map, span);
+        let mut param_syms: Vec<BoundVarSymbol> = Vec::new();
 
-        for param in params {
+        for (p_idx, param) in params.iter().enumerate() {
             match param {
                 FuncParam::NewType(names) => {
                     let _ = bind_locally_abstract_types_at_level(
@@ -2838,28 +3879,138 @@ impl<'a> TypeChecker<'a> {
                     default,
                     pat,
                 } => {
-                    let (lbl, dom) = self.bind_val_param(label, *default, *pat)?;
-                    if let Some(exp) = cur_expected {
-                        let root = self.arena.repr(exp)?;
-                        if let Ty::Arrow {
-                            label: elbl,
-                            domain: edom,
-                            codomain: ecod,
-                        } = self.arena.get(root)?.clone()
-                            && labels_equal(&lbl, &elbl)
-                        {
-                            unify(self.arena, dom, edom, UnifyMode::Standard, &site)?;
-                            cur_expected = Some(ecod);
-                        } else {
-                            cur_expected = None;
-                        }
-                    }
-                    steps.push(ParamArrowStep::Val { label: lbl, dom });
+                    let rest = params.get(p_idx.saturating_add(1)..).unwrap_or(&[]);
+                    let step = self.check_val_func_param(
+                        (label, *default, *pat),
+                        (rest, body),
+                        &mut cur_expected,
+                        &mut param_syms,
+                        span,
+                    )?;
+                    steps.push(step);
                 }
             }
         }
 
-        let body_ty = self.check_expr(body, cur_expected)?;
+        if cur_expected.is_none()
+            && let Some(rt) = ret_annot
+        {
+            cur_expected = Some(self.lower_type_expr(rt)?);
+        }
+        let prev_tail = self.in_tail_position;
+        self.in_tail_position = true;
+        let body_res = self.check_expr(body, cur_expected);
+        self.in_tail_position = prev_tail;
+        let body_ty = body_res?;
+        self.finish_params_and_body(body_ty, steps, param_syms)
+    }
+
+    /// Type-checks and binds a single [`FuncParam::Val`] parameter, emitting `W16` if unerasable.
+    ///
+    /// # Arguments
+    /// * `val_param` - Tuple `(label, default, pat)` of the value parameter.
+    /// * `rest_ctx` - Pair `(trailing_params, body)` used to check optional-argument erasability.
+    /// * `cur_expected` - Bidirectional expected arrow [`TypeId`], peeled in-place when matched.
+    /// * `param_syms` - Accumulator of bound parameter symbols for `W27` unused-variable checks.
+    /// * `span` - Enclosing function [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Constructed [`ParamArrowStep::Val`] step.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on pattern/default type errors or fatal `W16`.
+    fn check_val_func_param(
+        &mut self,
+        val_param: (&ParamLabel, Option<ExprId>, PatId),
+        rest_ctx: (&[FuncParam], ExprId),
+        cur_expected: &mut Option<TypeId>,
+        param_syms: &mut Vec<BoundVarSymbol>,
+        span: SourceSpan,
+    ) -> OlangResult<ParamArrowStep> {
+        let (label, default, pat) = val_param;
+        let (rest, body) = rest_ctx;
+        let site = span_to_site(self.source_map, span);
+        let pat_span = self.ast.get(pat)?.span;
+        let pat_attrs = collect_pattern_attrs(self.ast, pat)?;
+        if matches!(label, ParamLabel::Optional(_)) {
+            let followed_by_erasable = rest.iter().any(|rp| {
+                matches!(
+                    rp,
+                    FuncParam::Val {
+                        label: ParamLabel::Nolabel,
+                        ..
+                    } | FuncParam::Module { .. }
+                )
+            }) || body_supplies_positional_param(self.ast, body)?;
+            if !followed_by_erasable {
+                self.with_scoped_warning_attrs(&pat_attrs, |tc| {
+                    tc.emit_warning(
+                        pat_span,
+                        OcamlWarningNumber::UNERASABLE_OPTIONAL_ARGUMENT,
+                        "this optional argument cannot be erased.",
+                    )
+                })?;
+            }
+        }
+        let (lbl, dom, pb) = self.bind_val_param(label, default, pat)?;
+        for (vname, &(_, vsym)) in &pb.vars {
+            param_syms.push(BoundVarSymbol {
+                name: vname.clone(),
+                sym: vsym,
+                span: pat_span,
+                attrs: pat_attrs.clone(),
+            });
+        }
+        if let Some(exp) = *cur_expected {
+            let expanded = self.arena.expand_all_top_aliases(exp);
+            let root = self.arena.repr(expanded)?;
+            if let Ty::Arrow {
+                label: elbl,
+                domain: edom,
+                codomain: ecod,
+            } = self.arena.get(root)?.clone()
+                && labels_equal(&lbl, &elbl)
+            {
+                unify(self.arena, dom, edom, UnifyMode::Standard, &site)?;
+                *cur_expected = Some(ecod);
+            } else {
+                *cur_expected = None;
+            }
+        }
+        Ok(ParamArrowStep::Val { label: lbl, dom })
+    }
+
+    /// Emits `W27` (`unused-var-strict`) diagnostics for unreferenced parameters and folds `steps` into a function [`TypeId`].
+    ///
+    /// # Arguments
+    /// * `body_ty` - Inferred body [`TypeId`].
+    /// * `steps` - Ordered [`ParamArrowStep`]s collected from left to right.
+    /// * `param_syms` - Bound parameter [`BoundVarSymbol`] records.
+    ///
+    /// # Returns
+    /// Reconstructed [`Ty::Arrow`] / [`Ty::ModArrow`] spine [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `W27` is promoted to a fatal warning-error.
+    fn finish_params_and_body(
+        &mut self,
+        body_ty: TypeId,
+        steps: Vec<ParamArrowStep>,
+        param_syms: Vec<BoundVarSymbol>,
+    ) -> OlangResult<TypeId> {
+        for prec in param_syms {
+            if !prec.name.starts_with('_') && !self.symbols.is_referenced(prec.sym) {
+                let pname = prec.name;
+                let pspan = prec.span;
+                self.with_scoped_warning_attrs(&prec.attrs, |tc| {
+                    tc.emit_warning(
+                        pspan,
+                        OcamlWarningNumber::UNUSED_VAR_STRICT,
+                        format!("unused variable {pname}."),
+                    )
+                })?;
+            }
+        }
         let mut acc = body_ty;
         for step in steps.into_iter().rev() {
             acc = match step {
@@ -2883,6 +4034,29 @@ impl<'a> TypeChecker<'a> {
         Ok(acc)
     }
 
+    /// Type-checks `expr_id` in non-tail position, restoring `self.in_tail_position` afterward.
+    ///
+    /// # Arguments
+    /// * `expr_id` - Surface [`ExprId`].
+    /// * `expected` - Optional expected [`TypeId`].
+    ///
+    /// # Returns
+    /// Inferred [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on semantic errors.
+    pub fn check_expr_non_tail(
+        &mut self,
+        expr_id: ExprId,
+        expected: Option<TypeId>,
+    ) -> OlangResult<TypeId> {
+        let saved = self.in_tail_position;
+        self.in_tail_position = false;
+        let res = self.check_expr(expr_id, expected);
+        self.in_tail_position = saved;
+        res
+    }
+
     /// Type-checks a surface [`ExprId`], recording its [`TypeId`] in `self.expr_types`.
     ///
     /// # Arguments
@@ -2896,14 +4070,42 @@ impl<'a> TypeChecker<'a> {
     /// Returns [`OlangError`] on name, type, GADT escape, row, or pattern errors.
     pub fn check_expr(&mut self, expr_id: ExprId, expected: Option<TypeId>) -> OlangResult<TypeId> {
         let node = self.ast.get(expr_id)?.clone();
-        let ty = self.check_expr_kind(&node.kind, node.span, expected)?;
+        let raw_ty = self.check_expr_kind(expr_id, &node.kind, node.span, expected)?;
+        let (ty, erased_opts) = if matches!(node.kind, Expr::Function(_)) {
+            (raw_ty, 0)
+        } else {
+            self.maybe_erase_leading_optionals(raw_ty, expected)
+        };
+        if erased_opts > 0 {
+            self.erased_optional_args.insert(expr_id, erased_opts);
+        }
         self.expr_types.insert(expr_id, ty);
         Ok(ty)
+    }
+
+    /// Peels leading [`ParamLabel::Optional`] parameters from `raw_ty` when `expected` is a concrete
+    /// arrow type (including parameterized aliases like `'a Shrink.t`) that does not accept those optional labels.
+    ///
+    /// # Arguments
+    /// * `raw_ty` - Raw inferred [`TypeId`] of the expression.
+    /// * `expected` - Optional expected [`TypeId`] from bidirectional context.
+    ///
+    /// # Returns
+    /// Pair `(effective_ty, erased_optional_count)`.
+    fn maybe_erase_leading_optionals(
+        &mut self,
+        raw_ty: TypeId,
+        expected: Option<TypeId>,
+    ) -> (TypeId, usize) {
+        expected.map_or((raw_ty, 0), |exp_ty| {
+            self.arena.erase_unmatched_leading_optionals(raw_ty, exp_ty)
+        })
     }
 
     /// Dispatches expression type-checking over [`Expr`] variants.
     ///
     /// # Arguments
+    /// * `expr_id` - Enclosing [`ExprId`].
     /// * `kind` - Surface [`Expr`].
     /// * `span` - Expression [`SourceSpan`].
     /// * `expected` - Optional expected [`TypeId`].
@@ -2915,13 +4117,14 @@ impl<'a> TypeChecker<'a> {
     /// Returns [`OlangError`] on semantic errors.
     fn check_expr_kind(
         &mut self,
+        expr_id: ExprId,
         kind: &Expr,
         span: SourceSpan,
         expected: Option<TypeId>,
     ) -> OlangResult<TypeId> {
         match kind {
             Expr::Ident(qval) => self.check_ident_expr(qval, span, expected),
-            Expr::Constant(c) => self.check_constant_expr(c, expected, span),
+            Expr::Constant(c) => self.check_constant_expr(expr_id, c, expected, span),
             Expr::Let {
                 rec_flag,
                 bindings,
@@ -2937,8 +4140,7 @@ impl<'a> TypeChecker<'a> {
             Expr::Function(fn_expr) => self.check_function_expr(fn_expr, expected, span),
             Expr::Apply { func, args } => self.check_apply_expr(*func, args, span),
             Expr::Match { scrutinee, arms } => {
-                let scrut_ty = self.check_expr(*scrutinee, None)?;
-                self.check_match_arms(scrut_ty, arms, expected, span, true)
+                self.check_match_expr(*scrutinee, arms, expected, span)
             }
             Expr::Try { body, arms } => self.check_try_expr(*body, arms, expected, span),
             Expr::Tuple(items) => self.check_tuple_expr(items, expected),
@@ -2955,11 +4157,19 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Index {
                 bracket,
+                op_module_path,
+                custom_op,
                 base,
                 indices,
                 assign,
-                ..
-            } => self.check_index_expr(*bracket, *base, indices, *assign, span),
+            } => self.check_index_expr(
+                expr_id,
+                (*bracket, op_module_path.as_ref(), custom_op.as_ref()),
+                *base,
+                indices,
+                *assign,
+                span,
+            ),
             Expr::AtomicLoc { base, field } => check_atomic_loc_expr(self, *base, field, span),
             Expr::Array { kind, elems } => check_array_expr(self, *kind, elems, expected, span),
             Expr::IfThenElse {
@@ -2967,10 +4177,7 @@ impl<'a> TypeChecker<'a> {
                 then_br,
                 else_br,
             } => self.check_if_expr(*cond, *then_br, *else_br, expected, span),
-            Expr::Sequence { first, second } => {
-                let _ = self.check_expr(*first, None)?;
-                self.check_expr(*second, expected)
-            }
+            Expr::Sequence { first, second } => self.check_sequence_expr(*first, *second, expected),
             Expr::While { cond, body } => self.check_while_expr(*cond, *body, span),
             Expr::For {
                 var,
@@ -2999,10 +4206,276 @@ impl<'a> TypeChecker<'a> {
             }
             Expr::Assert(cond) => self.check_assert_expr(*cond, span),
             Expr::Lazy(inner) => self.check_lazy_expr(*inner),
-            Expr::Attributed { expr, .. } => self.check_expr(*expr, expected),
+            Expr::Attributed { expr, attr } => self.check_attributed_expr(*expr, attr, expected),
             Expr::Extension { name, payload } => {
                 self.check_extension_expr(name.as_str(), payload, span)
             }
+        }
+    }
+
+    /// Checks a `match scrutinee with | ...` expression, disabling tail-call context when handler arms are present.
+    ///
+    /// # Arguments
+    /// * `scrutinee` - Scrutinee [`ExprId`].
+    /// * `arms` - Ordered [`MatchArm`] slice.
+    /// * `expected` - Optional expected result [`TypeId`].
+    /// * `span` - Match expression [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Unified arm result [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on scrutinee, pattern, or arm body type errors.
+    fn check_match_expr(
+        &mut self,
+        scrutinee: ExprId,
+        arms: &[MatchArm],
+        expected: Option<TypeId>,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let scrut_ty = self.check_expr_non_tail(scrutinee, None)?;
+        let has_handler_arms = arms.iter().any(|arm| {
+            self.ast
+                .get(arm.pat)
+                .is_ok_and(|n| matches!(n.kind, Pattern::Effect { .. } | Pattern::Exception(_)))
+        });
+        let saved_tail = self.in_tail_position;
+        if has_handler_arms {
+            self.in_tail_position = false;
+        }
+        let res = self.check_match_arms(scrut_ty, arms, expected, span, true);
+        self.in_tail_position = saved_tail;
+        res
+    }
+
+    /// Checks an imperative sequence `first; second`, emitting statement warnings on `first`.
+    ///
+    /// # Arguments
+    /// * `first` - Left-hand side statement [`ExprId`].
+    /// * `second` - Continuation [`ExprId`].
+    /// * `expected` - Optional expected [`TypeId`] for `second`.
+    ///
+    /// # Returns
+    /// Inferred [`TypeId`] of `second`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on sub-expression errors or fatal statement warnings.
+    fn check_sequence_expr(
+        &mut self,
+        first: ExprId,
+        second: ExprId,
+        expected: Option<TypeId>,
+    ) -> OlangResult<TypeId> {
+        let first_span = self.ast.get(first)?.span;
+        let first_ty = self.check_expr_non_tail(first, None)?;
+        self.check_statement_warnings(first, first_ty, first_span, true)?;
+        self.check_expr(second, expected)
+    }
+
+    /// Checks `expr [@attr]`, enforcing `W51` (`wrong-tailcall-expectation`), `W53`
+    /// (`misplaced-attribute`), `W54` (`duplicated-attribute`), and scoped `[@warning]` / `[@alert]`.
+    ///
+    /// # Arguments
+    /// * `expr` - Inner [`ExprId`].
+    /// * `attr` - Attached [`Attribute`].
+    /// * `expected` - Optional expected [`TypeId`].
+    ///
+    /// # Returns
+    /// Inferred [`TypeId`] of `expr`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on inner expression errors or fatal warnings.
+    fn check_attributed_expr(
+        &mut self,
+        expr: ExprId,
+        attr: &Attribute,
+        expected: Option<TypeId>,
+    ) -> OlangResult<TypeId> {
+        let mut chain_attrs = vec![attr.clone()];
+        let mut inner = expr;
+        while let Expr::Attributed {
+            expr: next_e,
+            attr: next_a,
+        } = self.ast.get(inner)?.kind.clone()
+        {
+            chain_attrs.push(next_a);
+            inner = next_e;
+        }
+        let inner_kind = &self.ast.get(inner)?.kind;
+        let inner_is_apply = matches!(inner_kind, Expr::Apply { .. });
+        let inner_is_callee = matches!(inner_kind, Expr::Ident(_) | Expr::Field { .. });
+        let allowed: &[&str] = if inner_is_apply {
+            &[
+                "tailcall",
+                "tail_mod_cons",
+                "inlined",
+                "specialised",
+                "poll",
+            ]
+        } else if inner_is_callee {
+            &[
+                "tailcall",
+                "tail_mod_cons",
+                "inline",
+                "inlined",
+                "specialise",
+                "specialised",
+                "local",
+                "poll",
+                "cold",
+            ]
+        } else {
+            &["inline", "specialise", "local", "poll", "cold"]
+        };
+        self.validate_builtin_attributes(&chain_attrs, allowed)?;
+
+        let in_tail = self.in_tail_position;
+        self.with_scoped_warning_attrs(&chain_attrs, |tc| {
+            if inner_is_apply {
+                for a in &chain_attrs {
+                    if matches!(a.name.as_str(), "tailcall" | "ocaml.tailcall") {
+                        let expect_tail = extract_tailcall_bool_payload(tc.ast, &a.payload);
+                        if expect_tail != in_tail {
+                            tc.emit_warning(
+                                a.span,
+                                OcamlWarningNumber::WRONG_TAILCALL_EXPECTATION,
+                                if expect_tail {
+                                    "expected tailcall, but this call is not in tail position."
+                                } else {
+                                    "expected non-tailcall, but this call is in tail position."
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            tc.check_expr(inner, expected)
+        })
+    }
+
+    /// Emits statement-context warnings `W21` (`nonreturning-statement`), `W5`
+    /// (`ignored-partial-application`), and `W10` (`non-unit-statement`).
+    ///
+    /// # Arguments
+    /// * `stmt_expr` - Evaluated statement [`ExprId`].
+    /// * `stmt_ty` - Inferred statement [`TypeId`].
+    /// * `stmt_span` - Statement [`SourceSpan`].
+    /// * `is_sequence_lhs` - `true` when `stmt_expr` precedes `; second` (`W21` + `W10` apply).
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if a triggered warning is promoted to fatal.
+    fn check_statement_warnings(
+        &mut self,
+        stmt_expr: ExprId,
+        stmt_ty: TypeId,
+        stmt_span: SourceSpan,
+        is_sequence_lhs: bool,
+    ) -> OlangResult<()> {
+        if is_sequence_lhs && self.expr_definitely_diverges(stmt_expr)? {
+            self.emit_warning(
+                stmt_span,
+                OcamlWarningNumber::NONRETURNING_STATEMENT,
+                "this statement never returns (or has an unsound type.).",
+            )?;
+            return Ok(());
+        }
+        let head = self.arena.peel_head_type(stmt_ty);
+        let node = self.arena.get(head)?.clone();
+        if matches!(node, Ty::Arrow { .. } | Ty::ModArrow { .. }) {
+            return self.emit_warning(
+                stmt_span,
+                OcamlWarningNumber::IGNORED_PARTIAL_APPLICATION,
+                "this function application is partial, maybe some arguments are missing.",
+            );
+        }
+        if is_sequence_lhs {
+            let unit_ty = self.arena.alloc(Ty::Prim(PrimTy::Unit));
+            if is_unifiable_speculative(self.arena, stmt_ty, unit_ty, UnifyMode::Standard) {
+                let site = span_to_site(self.source_map, stmt_span);
+                let _ = unify(self.arena, stmt_ty, unit_ty, UnifyMode::Standard, &site);
+            } else {
+                self.emit_warning(
+                    stmt_span,
+                    OcamlWarningNumber::NON_UNIT_STATEMENT,
+                    "this expression should have type unit.",
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Reports whether `expr_id` statically diverges with a polymorphic unconstrained return type
+    /// (`assert false`, or full application of `raise` / `failwith` / `invalid_arg` / `exit`).
+    ///
+    /// # Arguments
+    /// * `expr_id` - Candidate [`ExprId`].
+    ///
+    /// # Returns
+    /// `Ok(true)` if `expr_id` is a diverging statement/callee.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on invalid AST handles.
+    fn expr_definitely_diverges(&mut self, expr_id: ExprId) -> OlangResult<bool> {
+        let mut cur = expr_id;
+        while let Expr::Attributed { expr: inner, .. } | Expr::Constraint { expr: inner, .. } =
+            self.ast.get(cur)?.kind.clone()
+        {
+            cur = inner;
+        }
+        match self.ast.get(cur)?.kind.clone() {
+            Expr::Assert(cond) => Ok(matches!(
+                self.ast.get(cond)?.kind,
+                Expr::Constant(Constant::Bool(BoolLit::False))
+            )),
+            Expr::Apply { func, args } => {
+                if let Expr::Ident(qval) = self.ast.get(func)?.kind.clone() {
+                    let mut scratch = SymbolTable::new();
+                    let dummy_span = self.ast.get(func)?.span;
+                    let scheme = self.env.resolve_value(
+                        self.arena,
+                        &qval,
+                        self.source_map,
+                        dummy_span,
+                        &mut scratch,
+                    )?;
+                    if let Some(arity) = diverging_scheme_arity(self.arena, &scheme)? {
+                        return Ok(args.len() >= arity);
+                    }
+                }
+                Ok(false)
+            }
+            Expr::Ident(_)
+            | Expr::Constant(_)
+            | Expr::Let { .. }
+            | Expr::LetOp { .. }
+            | Expr::LetLocalItem { .. }
+            | Expr::Function(_)
+            | Expr::Match { .. }
+            | Expr::Try { .. }
+            | Expr::Tuple(_)
+            | Expr::Construct { .. }
+            | Expr::PolyVariant { .. }
+            | Expr::Record { .. }
+            | Expr::Field { .. }
+            | Expr::SetField { .. }
+            | Expr::Index { .. }
+            | Expr::AtomicLoc { .. }
+            | Expr::Array { .. }
+            | Expr::IfThenElse { .. }
+            | Expr::Sequence { .. }
+            | Expr::While { .. }
+            | Expr::For { .. }
+            | Expr::Constraint { .. }
+            | Expr::Coerce { .. }
+            | Expr::SendMethod { .. }
+            | Expr::NewInstance(_)
+            | Expr::SetInstVar { .. }
+            | Expr::CloneObject(_)
+            | Expr::ImmediateObject(_)
+            | Expr::PackModule { .. }
+            | Expr::Lazy(_)
+            | Expr::Extension { .. }
+            | Expr::Attributed { .. } => Ok(false),
         }
     }
 
@@ -3054,7 +4527,7 @@ impl<'a> TypeChecker<'a> {
     ///
     /// # Returns
     /// Constructed [`OlangError`].
-    fn extension_error(
+    pub(crate) fn extension_error(
         &self,
         ext_name: &str,
         payload: &AttrPayload,
@@ -3099,6 +4572,8 @@ impl<'a> TypeChecker<'a> {
         let scheme =
             self.env
                 .resolve_value(self.arena, qval, self.source_map, span, self.symbols)?;
+        let key = value_name_key(&qval.name);
+        self.check_and_emit_item_alerts(Namespace::Value, qval.module_path.as_ref(), &key, span)?;
         let inst = self.arena.instantiate(&scheme, self.level)?;
         let root = self.arena.repr(inst)?;
         if let Ty::Poly(inner_poly) = self.arena.get(root)?.clone() {
@@ -3137,14 +4612,37 @@ impl<'a> TypeChecker<'a> {
     ) -> OlangResult<TypeId> {
         let pat_depth = self.scope_depth.saturating_add(1);
         self.env.push_scope();
-        let bind_res = self.check_let_bindings(rec_flag, bindings);
-        if let Err(err) = bind_res {
-            self.env.pop_scope();
-            return Err(err);
-        }
+        let saved_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let bind_res = self.check_let_bindings_detailed(rec_flag, bindings);
+        self.in_tail_position = saved_tail;
+        let (_, sym_records) = match bind_res {
+            Ok(pair) => pair,
+            Err(err) => {
+                self.env.pop_scope();
+                return Err(err);
+            }
+        };
+        let pre_counts: Vec<usize> = sym_records
+            .iter()
+            .map(|rec| self.symbols.ref_count_for(rec.sym))
+            .collect();
         let res = self.check_expr(body, expected);
         self.env.pop_scope();
         let body_ty = res?;
+        for (rec, before) in sym_records.into_iter().zip(pre_counts) {
+            if !rec.name.starts_with('_') && self.symbols.ref_count_for(rec.sym) == before {
+                let bname = rec.name;
+                let bspan = rec.span;
+                self.with_scoped_warning_attrs(&rec.attrs, |tc| {
+                    tc.emit_warning(
+                        bspan,
+                        OcamlWarningNumber::UNUSED_VAR,
+                        format!("unused variable {bname}."),
+                    )
+                })?;
+            }
+        }
         check_no_scope_escape(
             self.arena,
             body_ty,
@@ -3175,7 +4673,7 @@ impl<'a> TypeChecker<'a> {
         expected: Option<TypeId>,
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
-        let body_ty = self.check_expr(body, expected)?;
+        let body_ty = self.check_expr_non_tail(body, expected)?;
         let exn_ty = self.arena.alloc(Ty::Prim(PrimTy::Exn));
         let arm_ty = self.check_match_arms(exn_ty, arms, Some(body_ty), span, false)?;
         let site = span_to_site(self.source_map, span);
@@ -3299,7 +4797,7 @@ impl<'a> TypeChecker<'a> {
         unify(self.arena, cty, bty, UnifyMode::Standard, &site)?;
         if matches!(
             self.ast.get(cond)?.kind,
-            Expr::Constant(Constant::Bool(olang_syntax::ast::BoolLit::False))
+            Expr::Constant(Constant::Bool(BoolLit::False))
         ) {
             return Ok(self.arena.fresh_var(self.level).1);
         }
@@ -3344,10 +4842,12 @@ impl<'a> TypeChecker<'a> {
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
         let bty = self.arena.alloc(Ty::Prim(PrimTy::Bool));
-        let cty = self.check_expr(cond, Some(bty))?;
+        let cty = self.check_expr_non_tail(cond, Some(bty))?;
         let site = span_to_site(self.source_map, span);
         unify(self.arena, cty, bty, UnifyMode::Standard, &site)?;
-        let _ = self.check_expr(body, None)?;
+        let body_span = self.ast.get(body)?.span;
+        let body_ty = self.check_expr_non_tail(body, None)?;
+        self.check_statement_warnings(body, body_ty, body_span, false)?;
         Ok(self.arena.alloc(Ty::Prim(PrimTy::Unit)))
     }
 
@@ -3374,19 +4874,40 @@ impl<'a> TypeChecker<'a> {
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
         let ity = self.arena.alloc(Ty::Prim(PrimTy::Int));
-        let sty = self.check_expr(start, Some(ity))?;
-        let fty = self.check_expr(finish, Some(ity))?;
+        let sty = self.check_expr_non_tail(start, Some(ity))?;
+        let fty = self.check_expr_non_tail(finish, Some(ity))?;
         let site = span_to_site(self.source_map, span);
         unify(self.arena, sty, ity, UnifyMode::Standard, &site)?;
         unify(self.arena, fty, ity, UnifyMode::Standard, &site)?;
         self.env.push_scope();
-        if let Some(v) = var {
-            self.env
-                .insert_value(v.as_str(), TypeScheme::mono(ity), None);
-        }
-        let res = self.check_expr(body, None);
+        let loop_var_sym = if let Some(v) = var {
+            let scheme = TypeScheme::mono(ity);
+            let sym = self.symbols.record_def(
+                Namespace::Value,
+                v.as_str(),
+                Some(self.source_map.resolve_offset(span.start())),
+                Some(scheme.clone()),
+            );
+            self.env.insert_value(v.as_str(), scheme, Some(sym));
+            Some((v.as_str().to_owned(), sym))
+        } else {
+            None
+        };
+        let body_span = self.ast.get(body)?.span;
+        let res = self.check_expr_non_tail(body, None);
         self.env.pop_scope();
-        let _ = res?;
+        let body_ty = res?;
+        self.check_statement_warnings(body, body_ty, body_span, false)?;
+        if let Some((vname, vsym)) = loop_var_sym
+            && !vname.starts_with('_')
+            && !self.symbols.is_referenced(vsym)
+        {
+            self.emit_warning(
+                span,
+                OcamlWarningNumber::UNUSED_FOR_INDEX,
+                format!("unused for-loop index {vname}."),
+            )?;
+        }
         Ok(self.arena.alloc(Ty::Prim(PrimTy::Unit)))
     }
 
@@ -3430,6 +4951,7 @@ impl<'a> TypeChecker<'a> {
         let (_, req_obj) = self.arena.alloc_obj_row(ObjRowState {
             methods: req,
             open_flag: ClosedFlag::Open,
+            row_tail: None,
             link: None,
             level: self.level,
         });
@@ -3501,7 +5023,7 @@ impl<'a> TypeChecker<'a> {
     /// Returns [`OlangError`] on signature mismatch.
     fn check_pack_module_expr(
         &mut self,
-        expr: olang_types::compiler::ModExprId,
+        expr: ModExprId,
         sig_ty: Option<&PackageType>,
         expected: Option<TypeId>,
         span: SourceSpan,
@@ -3602,7 +5124,8 @@ impl<'a> TypeChecker<'a> {
                 let (_, dom_ty) = self.arena.fresh_var(self.level);
                 let mut exp_res = None;
                 if let Some(exp) = expected {
-                    let root = self.arena.repr(exp)?;
+                    let expanded = self.arena.expand_all_top_aliases(exp);
+                    let root = self.arena.repr(expanded)?;
                     if let Ty::Arrow {
                         domain: ed,
                         codomain: ec,
@@ -3614,7 +5137,11 @@ impl<'a> TypeChecker<'a> {
                         exp_res = Some(ec);
                     }
                 }
-                let cod_ty = self.check_match_arms(dom_ty, arms, exp_res, span, true)?;
+                let prev_tail = self.in_tail_position;
+                self.in_tail_position = true;
+                let cod_res = self.check_match_arms(dom_ty, arms, exp_res, span, true);
+                self.in_tail_position = prev_tail;
+                let cod_ty = cod_res?;
                 Ok(arr(self.arena, dom_ty, cod_ty))
             }
         };
@@ -3660,131 +5187,549 @@ impl<'a> TypeChecker<'a> {
         {
             return self.check_expr(single_arg.expr, None);
         }
-        let mut cur_fn_ty = self.check_expr(func, None)?;
-        let mut remaining: Vec<CallArg> = args.to_vec();
-
-        while !remaining.is_empty() {
-            let Some(next_fn_ty) = self.step_apply_arg(cur_fn_ty, &mut remaining, span)? else {
-                break;
+        let saved_tail = self.in_tail_position;
+        self.in_tail_position = false;
+        let apply_res = (|| -> OlangResult<TypeId> {
+            let mut cur_fn_ty = self.check_expr(func, None)?;
+            let mut diverge_after = if self.expr_definitely_diverges(func)? {
+                Some(0_usize)
+            } else if let Expr::Ident(qval) = self.ast.get(func)?.kind.clone() {
+                let mut scratch = SymbolTable::new();
+                let fspan = self.ast.get(func)?.span;
+                self.env
+                    .resolve_value(self.arena, &qval, self.source_map, fspan, &mut scratch)
+                    .ok()
+                    .and_then(|sc| diverging_scheme_arity(self.arena, &sc).ok().flatten())
+            } else {
+                None
             };
-            cur_fn_ty = next_fn_ty;
-        }
 
-        if args.iter().any(|a| matches!(a.label, ParamLabel::Nolabel)) {
-            loop {
-                let root = self.arena.repr(cur_fn_ty)?;
-                if let Ty::Arrow {
-                    label: ParamLabel::Optional(_),
-                    codomain,
-                    ..
-                } = self.arena.get(root)?.clone()
-                {
-                    cur_fn_ty = codomain;
-                } else {
-                    break;
+            if args.iter().all(|a| matches!(a.label, ParamLabel::Nolabel))
+                && let Some(spine) =
+                    extract_pure_labeled_total_spine(self.arena, cur_fn_ty, args.len())?
+            {
+                for (call_arg, (omitted_lbl, dom_ty)) in args.iter().zip(spine.slots) {
+                    let arg_span = self.ast.get(call_arg.expr)?.span;
+                    self.emit_warning(
+                        arg_span,
+                        OcamlWarningNumber::LABELS_OMITTED,
+                        format!(
+                            "label {omitted_lbl} was omitted in the application of this function."
+                        ),
+                    )?;
+                    self.apply_single_value_arg(call_arg.expr, dom_ty, arg_span)?;
                 }
+                return Ok(spine.ret_ty);
             }
-        }
-        Ok(cur_fn_ty)
+
+            for (idx, call_arg) in args.iter().enumerate() {
+                if let Some(div_arity) = diverge_after
+                    && idx >= div_arity
+                {
+                    let extra_span = self.ast.get(call_arg.expr)?.span;
+                    self.emit_warning(
+                        extra_span,
+                        OcamlWarningNumber::IGNORED_EXTRA_ARGUMENT,
+                        "this argument will not be used by the function.",
+                    )?;
+                    diverge_after = None;
+                }
+                let later_args = args.get(idx.saturating_add(1)..).unwrap_or(&[]);
+                cur_fn_ty =
+                    self.consume_commuting_call_arg(cur_fn_ty, call_arg, later_args, span)?;
+            }
+
+            if args.iter().any(|a| matches!(a.label, ParamLabel::Nolabel)) {
+                cur_fn_ty = self.erase_terminal_optional_params(cur_fn_ty, span)?;
+            }
+            Ok(cur_fn_ty)
+        })();
+        self.in_tail_position = saved_tail;
+        apply_res
     }
 
-    /// Consumes one matching argument (or erases an omitted `?opt` parameter) from `remaining`.
+    /// Erases trailing `?opt` parameters at the end of a call containing a positional argument
+    /// ONLY when no non-optional parameters follow those `?opt` parameters, emitting `W48` when enabled.
+    ///
+    /// # Arguments
+    /// * `fn_ty` - Residual function [`TypeId`].
+    /// * `call_span` - Call [`SourceSpan`] for `W48` (`eliminated-optional-arguments`).
+    ///
+    /// # Returns
+    /// [`TypeId`] with unerasable terminal `?opt` arrows stripped, or `fn_ty` unchanged if further arrows remain.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on invalid arena handles or fatal `W48`.
+    fn erase_terminal_optional_params(
+        &mut self,
+        fn_ty: TypeId,
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let mut cursor = fn_ty;
+        let mut erased_names = Vec::new();
+        loop {
+            let root = self.arena.repr(cursor)?;
+            match self.arena.get(root)?.clone() {
+                Ty::Arrow {
+                    label: ParamLabel::Optional(opt_lbl),
+                    codomain,
+                    ..
+                } => {
+                    erased_names.push(opt_lbl.as_str().to_owned());
+                    cursor = codomain;
+                }
+                Ty::Arrow { .. } | Ty::ModArrow { .. } => return Ok(fn_ty),
+                Ty::Constr { stamp, args, .. } => {
+                    if let Some(exp) = self.arena.expand_manifest(stamp, &args)? {
+                        cursor = exp;
+                        continue;
+                    }
+                    break;
+                }
+                Ty::Var(_)
+                | Ty::Prim(_)
+                | Ty::Tuple(_)
+                | Ty::Skolem(_)
+                | Ty::Poly(_)
+                | Ty::PolyVariant(_)
+                | Ty::Object(_)
+                | Ty::Package { .. } => break,
+            }
+        }
+        if !erased_names.is_empty() {
+            self.emit_warning(
+                call_span,
+                OcamlWarningNumber::ELIMINATED_OPTIONAL_ARGUMENTS,
+                format!(
+                    "implicit elimination of optional argument(s) {}",
+                    erased_names.join(", ")
+                ),
+            )?;
+            return Ok(cursor);
+        }
+        Ok(fn_ty)
+    }
+
+    /// Consumes a single [`CallArg`] from `cur_fn_ty`'s arrow spine using OCaml commuting label rules,
+    /// constructing the residual arrow over any skipped parameters!
     ///
     /// # Arguments
     /// * `cur_fn_ty` - Current callee [`TypeId`].
-    /// * `remaining` - Mutable queue of unconsumed [`CallArg`]s.
-    /// * `span` - Call [`SourceSpan`].
+    /// * `call_arg` - Active [`CallArg`].
+    /// * `later_args` - Remaining [`CallArg`]s later in the same call expression.
+    /// * `call_span` - Enclosing call [`SourceSpan`].
     ///
     /// # Returns
-    /// `Ok(Some(next_fn_ty))` when a parameter step succeeded, or `Ok(None)` when partial application stops.
+    /// Residual [`TypeId`] after consuming `call_arg`.
     ///
     /// # Errors
-    /// Returns [`OlangError`] on argument mismatch.
-    fn step_apply_arg(
+    /// Returns [`OlangError`] on label mismatch, non-function callee, or argument type mismatch.
+    fn consume_commuting_call_arg(
         &mut self,
         cur_fn_ty: TypeId,
-        remaining: &mut Vec<CallArg>,
-        span: SourceSpan,
-    ) -> OlangResult<Option<TypeId>> {
-        let root = self.arena.repr(cur_fn_ty)?;
-        let node = self.arena.get(root)?.clone();
-        match node {
-            Ty::ModArrow {
-                param_stamp,
-                sig_id,
-                codomain,
-                ..
-            } => self.step_mod_arrow_arg(root, param_stamp, sig_id, codomain, remaining),
-            Ty::Arrow {
-                label: ParamLabel::Optional(opt_lbl),
-                domain,
-                codomain,
-            } => self.step_optional_arg(&opt_lbl, domain, codomain, remaining),
-            Ty::Arrow {
-                label: ParamLabel::Labeled(req_lbl),
-                domain,
-                codomain,
-            } => {
-                let pos = remaining
-                    .iter()
-                    .position(|ca| matches!(&ca.label, ParamLabel::Labeled(l) if l == &req_lbl))
-                    .unwrap_or(0);
-                let matched = remaining.remove(pos);
-                let arg_span = self.ast.get(matched.expr)?.span;
-                let site = span_to_site(self.source_map, arg_span);
-                if !matches!(&matched.label, ParamLabel::Labeled(l) if l == &req_lbl) {
-                    return Err(site.mismatch(
-                        self.arena,
-                        domain,
-                        root,
-                        format!("expected labeled argument ~{}", req_lbl.as_str()),
-                    ));
-                }
-                self.apply_single_value_arg(matched.expr, domain, arg_span)?;
-                Ok(Some(codomain))
+        call_arg: &CallArg,
+        later_args: &[CallArg],
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        match &call_arg.label {
+            ParamLabel::Nolabel => {
+                self.consume_positional_call_arg(cur_fn_ty, call_arg, later_args, call_span)
             }
-            Ty::Arrow {
-                label: ParamLabel::Nolabel,
-                domain,
-                codomain,
-            } => {
-                let pos = remaining
-                    .iter()
-                    .position(|ca| matches!(ca.label, ParamLabel::Nolabel))
-                    .unwrap_or(0);
-                let matched = remaining.remove(pos);
-                let arg_span = self.ast.get(matched.expr)?.span;
-                self.apply_single_value_arg(matched.expr, domain, arg_span)?;
-                Ok(Some(codomain))
-            }
-            Ty::Var(_)
-            | Ty::Prim(_)
-            | Ty::Tuple(_)
-            | Ty::Constr { .. }
-            | Ty::Skolem(_)
-            | Ty::Poly(_)
-            | Ty::PolyVariant(_)
-            | Ty::Object(_)
-            | Ty::Package { .. } => {
-                let call_arg = remaining.remove(0);
-                let arg_ty = self.check_expr(call_arg.expr, None)?;
-                let (_, res_ty) = self.arena.fresh_var(self.level);
-                let expected_arrow = self.arena.alloc(Ty::Arrow {
-                    label: call_arg.label,
-                    domain: arg_ty,
-                    codomain: res_ty,
-                });
-                let site = span_to_site(self.source_map, span);
-                unify(
-                    self.arena,
-                    cur_fn_ty,
-                    expected_arrow,
-                    UnifyMode::Standard,
-                    &site,
-                )?;
-                Ok(Some(res_ty))
+            ParamLabel::Labeled(lbl) | ParamLabel::Optional(lbl) => {
+                self.consume_labeled_call_arg(cur_fn_ty, call_arg, lbl.as_str(), call_span)
             }
         }
+    }
+
+    /// Consumes a positional (`ParamLabel::Nolabel`) argument along `cur_fn_ty`'s arrow spine.
+    ///
+    /// # Arguments
+    /// * `cur_fn_ty` - Current callee [`TypeId`].
+    /// * `call_arg` - Positional [`CallArg`].
+    /// * `later_args` - Remaining [`CallArg`]s later in the same call expression.
+    /// * `call_span` - Enclosing call [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Residual [`TypeId`] after consuming `call_arg` and wrapping skipped labeled parameters.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on non-function callee, missing labeled argument, or domain mismatch.
+    fn consume_positional_call_arg(
+        &mut self,
+        cur_fn_ty: TypeId,
+        call_arg: &CallArg,
+        later_args: &[CallArg],
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let arg_span = self.ast.get(call_arg.expr)?.span;
+        let mut skipped: Vec<(ParamLabel, TypeId)> = Vec::new();
+        let mut cursor = cur_fn_ty;
+
+        loop {
+            let root = self.arena.repr(cursor)?;
+            let node = self.arena.get(root)?.clone();
+            if let Ty::Constr { stamp, args, .. } = &node
+                && let Some(exp) = self.arena.expand_manifest(*stamp, args)?
+            {
+                cursor = exp;
+                continue;
+            }
+            match node {
+                Ty::ModArrow {
+                    param_name: _,
+                    param_stamp,
+                    sig_id,
+                    codomain,
+                } if skipped.is_empty() => {
+                    return self.consume_mod_arrow_arg(
+                        root,
+                        param_stamp,
+                        sig_id,
+                        codomain,
+                        call_arg,
+                    );
+                }
+                Ty::Arrow {
+                    label: ParamLabel::Nolabel,
+                    domain,
+                    codomain,
+                } => {
+                    self.apply_single_value_arg(call_arg.expr, domain, arg_span)?;
+                    return Ok(self.rebuild_skipped_arrows(&skipped, codomain));
+                }
+                Ty::Arrow {
+                    label: ParamLabel::Optional(opt_lbl),
+                    domain,
+                    codomain,
+                } => {
+                    let supplied_later = later_args.iter().any(|la| match &la.label {
+                        ParamLabel::Labeled(l) | ParamLabel::Optional(l) => l == &opt_lbl,
+                        ParamLabel::Nolabel => false,
+                    });
+                    if supplied_later {
+                        skipped.push((ParamLabel::Optional(opt_lbl), domain));
+                    }
+                    cursor = codomain;
+                }
+                Ty::Arrow {
+                    label: ParamLabel::Labeled(req_lbl),
+                    domain,
+                    codomain,
+                } => {
+                    skipped.push((ParamLabel::Labeled(req_lbl), domain));
+                    cursor = codomain;
+                }
+                Ty::Var(_) => {
+                    return self.unify_positional_arrow_callee(
+                        cursor,
+                        &skipped,
+                        call_arg.expr,
+                        call_span,
+                    );
+                }
+                Ty::ModArrow { .. }
+                | Ty::Prim(_)
+                | Ty::Tuple(_)
+                | Ty::Constr { .. }
+                | Ty::Skolem(_)
+                | Ty::Poly(_)
+                | Ty::PolyVariant(_)
+                | Ty::Object(_)
+                | Ty::Package { .. } => {
+                    return self.finish_non_arrow_positional_callee(
+                        (cur_fn_ty, cursor),
+                        &skipped,
+                        (call_arg.expr, arg_span),
+                        call_span,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Rejects missing required `~lbl` parameters or falls back to arrow unification on a non-arrow tail `cursor`.
+    ///
+    /// # Arguments
+    /// * `callees` - Pair `(cur_fn_ty, cursor)` of outer and tail callee [`TypeId`]s.
+    /// * `skipped` - Ordered `(ParamLabel, domain_ty)` pairs skipped during commutation.
+    /// * `arg_loc` - Pair `(arg_expr, arg_span)` of the positional argument.
+    /// * `call_span` - Enclosing call [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Residual [`TypeId`] if unification succeeds.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] when a skipped required `~lbl` remains unsatisfied or `cursor` is not a function.
+    fn finish_non_arrow_positional_callee(
+        &mut self,
+        callees: (TypeId, TypeId),
+        skipped: &[(ParamLabel, TypeId)],
+        arg_loc: (ExprId, SourceSpan),
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let (cur_fn_ty, cursor) = callees;
+        let (arg_expr, arg_span) = arg_loc;
+        if let Some(req_lbl) = skipped.iter().find_map(|(lbl, _)| match lbl {
+            ParamLabel::Labeled(l) => Some(l),
+            ParamLabel::Nolabel | ParamLabel::Optional(_) => None,
+        }) {
+            let site = span_to_site(self.source_map, arg_span);
+            return Err(site.mismatch(
+                self.arena,
+                cur_fn_ty,
+                cur_fn_ty,
+                format!("expected labeled argument ~{}", req_lbl.as_str()),
+            ));
+        }
+        self.unify_positional_arrow_callee(cursor, skipped, arg_expr, call_span)
+    }
+
+    /// Synthesizes a fresh `arg_ty -> out_ty` positional arrow and unifies `cursor` against it.
+    ///
+    /// # Arguments
+    /// * `cursor` - Tail callee [`TypeId`] reached after any skipped parameters.
+    /// * `skipped` - Ordered `(ParamLabel, domain_ty)` pairs skipped during commutation.
+    /// * `arg_expr` - Positional argument [`ExprId`].
+    /// * `call_span` - Enclosing call [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Residual [`TypeId`] wrapping `skipped` around the fresh codomain variable.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `arg_expr` is ill-typed or `cursor` cannot unify with an arrow.
+    fn unify_positional_arrow_callee(
+        &mut self,
+        cursor: TypeId,
+        skipped: &[(ParamLabel, TypeId)],
+        arg_expr: ExprId,
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let arg_ty = self.check_expr(arg_expr, None)?;
+        let (_, out_ty) = self.arena.fresh_var(self.level);
+        let expected_arrow = self.arena.alloc(Ty::Arrow {
+            label: ParamLabel::Nolabel,
+            domain: arg_ty,
+            codomain: out_ty,
+        });
+        let call_site = span_to_site(self.source_map, call_span);
+        unify(
+            self.arena,
+            cursor,
+            expected_arrow,
+            UnifyMode::Standard,
+            &call_site,
+        )?;
+        Ok(self.rebuild_skipped_arrows(skipped, out_ty))
+    }
+
+    /// Consumes a `~lbl:` or `?lbl:` labeled argument along `cur_fn_ty`'s arrow spine.
+    ///
+    /// # Arguments
+    /// * `cur_fn_ty` - Current callee [`TypeId`].
+    /// * `call_arg` - Labeled or optional [`CallArg`].
+    /// * `lbl_name` - Label string carried by `call_arg`.
+    /// * `call_span` - Enclosing call [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Residual [`TypeId`] after consuming `call_arg` and rebuilding skipped arrows.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if the callee rejects `lbl_name` or the argument type mismatches.
+    fn consume_labeled_call_arg(
+        &mut self,
+        cur_fn_ty: TypeId,
+        call_arg: &CallArg,
+        lbl_name: &str,
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let arg_span = self.ast.get(call_arg.expr)?.span;
+        let site = span_to_site(self.source_map, arg_span);
+        let mut skipped: Vec<(ParamLabel, TypeId)> = Vec::new();
+        let mut cursor = cur_fn_ty;
+
+        loop {
+            let root = self.arena.repr(cursor)?;
+            let node = self.arena.get(root)?.clone();
+            if let Ty::Constr { stamp, args, .. } = &node
+                && let Some(exp) = self.arena.expand_manifest(*stamp, args)?
+            {
+                cursor = exp;
+                continue;
+            }
+            match node {
+                Ty::ModArrow { .. } => {
+                    return Err(site.mismatch(
+                        self.arena,
+                        cur_fn_ty,
+                        cur_fn_ty,
+                        format!(
+                            "cannot pass labeled argument '{lbl_name}' to (module M) parameter"
+                        ),
+                    ));
+                }
+                Ty::Arrow {
+                    label,
+                    domain,
+                    codomain,
+                } => {
+                    if self.try_match_labeled_arrow_step(call_arg, (&label, domain), arg_span)? {
+                        return Ok(self.rebuild_skipped_arrows(&skipped, codomain));
+                    }
+                    skipped.push((label, domain));
+                    cursor = codomain;
+                }
+                Ty::Var(_) if skipped.is_empty() => {
+                    return self
+                        .unify_var_callee_with_labeled_arg(cursor, call_arg, arg_span, call_span);
+                }
+                Ty::Var(_)
+                | Ty::Prim(_)
+                | Ty::Tuple(_)
+                | Ty::Constr { .. }
+                | Ty::Skolem(_)
+                | Ty::Poly(_)
+                | Ty::PolyVariant(_)
+                | Ty::Object(_)
+                | Ty::Package { .. } => {
+                    return Err(site.mismatch(
+                        self.arena,
+                        cur_fn_ty,
+                        cur_fn_ty,
+                        format!("function does not accept labeled argument '{lbl_name}'"),
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Attempts to consume one [`Ty::Arrow`] parameter against a labeled or optional `call_arg`.
+    ///
+    /// # Arguments
+    /// * `call_arg` - Active labeled or optional [`CallArg`].
+    /// * `param_arrow` - Pair `(param_label, domain)` of the candidate arrow parameter.
+    /// * `arg_span` - Argument [`SourceSpan`].
+    ///
+    /// # Returns
+    /// `Ok(true)` if `param_arrow` matched and consumed `call_arg`, else `Ok(false)` to commute past it.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on argument type mismatch or fatal `W43` (`nonoptional-label`).
+    fn try_match_labeled_arrow_step(
+        &mut self,
+        call_arg: &CallArg,
+        param_arrow: (&ParamLabel, TypeId),
+        arg_span: SourceSpan,
+    ) -> OlangResult<bool> {
+        let (param_label, domain) = param_arrow;
+        let site = span_to_site(self.source_map, arg_span);
+        match (&call_arg.label, param_label) {
+            (ParamLabel::Labeled(arg_lbl), ParamLabel::Labeled(param_lbl))
+                if arg_lbl == param_lbl =>
+            {
+                self.apply_single_value_arg(call_arg.expr, domain, arg_span)?;
+                Ok(true)
+            }
+            (ParamLabel::Labeled(arg_lbl), ParamLabel::Optional(opt_lbl)) if arg_lbl == opt_lbl => {
+                let payload_ty = unwrap_option_arg(self.arena, domain)?;
+                let aty = self.check_expr(call_arg.expr, Some(payload_ty))?;
+                unify(self.arena, aty, payload_ty, UnifyMode::Standard, &site)?;
+                Ok(true)
+            }
+            (ParamLabel::Optional(arg_lbl), ParamLabel::Labeled(param_lbl))
+                if arg_lbl == param_lbl =>
+            {
+                self.emit_warning(
+                    arg_span,
+                    OcamlWarningNumber::NONOPTIONAL_LABEL,
+                    format!("the label {} is not optional.", arg_lbl.as_str()),
+                )?;
+                let aty = self.check_expr(call_arg.expr, Some(domain))?;
+                unify(self.arena, aty, domain, UnifyMode::Standard, &site)?;
+                Ok(true)
+            }
+            (ParamLabel::Optional(arg_lbl), ParamLabel::Optional(opt_lbl))
+                if arg_lbl == opt_lbl =>
+            {
+                let aty = self.check_expr(call_arg.expr, Some(domain))?;
+                unify(self.arena, aty, domain, UnifyMode::Standard, &site)?;
+                Ok(true)
+            }
+            (
+                ParamLabel::Nolabel | ParamLabel::Labeled(_) | ParamLabel::Optional(_),
+                ParamLabel::Nolabel | ParamLabel::Labeled(_) | ParamLabel::Optional(_),
+            ) => Ok(false),
+        }
+    }
+
+    /// Unifies an unconstrained [`Ty::Var`] callee directly against a labeled or optional `call_arg`.
+    ///
+    /// # Arguments
+    /// * `cursor` - Unconstrained [`Ty::Var`] callee [`TypeId`].
+    /// * `call_arg` - Supplied labeled or optional [`CallArg`].
+    /// * `arg_span` - Argument [`SourceSpan`].
+    /// * `call_span` - Enclosing call [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Fresh result [`TypeId`] of the synthesized labeled arrow.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if an `?opt:` argument does not unify with `'a option`.
+    fn unify_var_callee_with_labeled_arg(
+        &mut self,
+        cursor: TypeId,
+        call_arg: &CallArg,
+        arg_span: SourceSpan,
+        call_span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let site = span_to_site(self.source_map, arg_span);
+        let arg_ty = self.check_expr(call_arg.expr, None)?;
+        let (_, out_ty) = self.arena.fresh_var(self.level);
+        let arrow_dom = if matches!(call_arg.label, ParamLabel::Optional(_)) {
+            let (_, elem_ty) = self.arena.fresh_var(self.level);
+            let opt_dom = self.arena.alloc(Ty::Constr {
+                stamp: builtin_stamps::OPTION,
+                display_name: String::from("option"),
+                args: vec![elem_ty],
+            });
+            unify(self.arena, arg_ty, opt_dom, UnifyMode::Standard, &site)?;
+            opt_dom
+        } else {
+            arg_ty
+        };
+        let expected_arrow = self.arena.alloc(Ty::Arrow {
+            label: call_arg.label.clone(),
+            domain: arrow_dom,
+            codomain: out_ty,
+        });
+        let call_site = span_to_site(self.source_map, call_span);
+        unify(
+            self.arena,
+            cursor,
+            expected_arrow,
+            UnifyMode::Standard,
+            &call_site,
+        )?;
+        Ok(out_ty)
+    }
+
+    /// Reconstructs a residual function arrow wrapping `skipped` parameters around `tail`.
+    ///
+    /// # Arguments
+    /// * `skipped` - Ordered `(ParamLabel, domain_ty)` pairs skipped during commutation.
+    /// * `tail` - Remaining codomain [`TypeId`].
+    ///
+    /// # Returns
+    /// Reconstructed [`TypeId`].
+    fn rebuild_skipped_arrows(&mut self, skipped: &[(ParamLabel, TypeId)], tail: TypeId) -> TypeId {
+        let mut acc = tail;
+        for (lbl, dom) in skipped.iter().rev() {
+            acc = self.arena.alloc(Ty::Arrow {
+                label: lbl.clone(),
+                domain: *dom,
+                codomain: acc,
+            });
+        }
+        acc
     }
 
     /// Consumes a `(module M)` argument against an OCaml 5.5 [`Ty::ModArrow`] parameter.
@@ -3794,22 +5739,21 @@ impl<'a> TypeChecker<'a> {
     /// * `param_stamp` - Formal module parameter [`StampId`].
     /// * `sig_id` - Required [`crate::types::SigId`].
     /// * `codomain` - Arrow result [`TypeId`].
-    /// * `remaining` - Unconsumed [`CallArg`] queue.
+    /// * `call_arg` - Supplied [`CallArg`].
     ///
     /// # Returns
-    /// `Ok(Some(substituted_codomain))`.
+    /// Substituted codomain [`TypeId`].
     ///
     /// # Errors
     /// Returns [`OlangError`] if the argument is not `(module M)` or fails `sig_id` subsumption.
-    fn step_mod_arrow_arg(
+    fn consume_mod_arrow_arg(
         &mut self,
         root: TypeId,
         param_stamp: StampId,
         sig_id: crate::types::SigId,
         codomain: TypeId,
-        remaining: &mut Vec<CallArg>,
-    ) -> OlangResult<Option<TypeId>> {
-        let call_arg = remaining.remove(0);
+        call_arg: &CallArg,
+    ) -> OlangResult<TypeId> {
         let arg_span = self.ast.get(call_arg.expr)?.span;
         let (arg_stamp, arg_sig, arg_disp) = if let Expr::PackModule { expr: mod_expr, .. } =
             self.ast.get(call_arg.expr)?.kind.clone()
@@ -3838,60 +5782,13 @@ impl<'a> TypeChecker<'a> {
         };
         let _ = crate::modules::check_sig_subsumption(self, arg_sig, sig_id, arg_span)?;
         let _ = (arg_stamp, arg_disp);
-        let next = crate::modules::substitute_mod_arrow_sig_in_ty(
+        crate::modules::substitute_mod_arrow_sig_in_ty(
             self.arena,
             codomain,
             Some(sig_id),
             param_stamp,
             arg_sig,
-        )?;
-        Ok(Some(next))
-    }
-
-    /// Matches or erases an optional `?opt_lbl` formal parameter against `remaining`.
-    ///
-    /// # Arguments
-    /// * `opt_lbl` - Optional parameter [`LabelIdent`].
-    /// * `domain` - Formal `'a option` [`TypeId`].
-    /// * `codomain` - Arrow result [`TypeId`].
-    /// * `remaining` - Unconsumed [`CallArg`] queue.
-    ///
-    /// # Returns
-    /// `Ok(Some(codomain))` when matched or erased, or `Ok(None)` when awaiting arguments.
-    ///
-    /// # Errors
-    /// Returns [`OlangError`] on argument type mismatch.
-    fn step_optional_arg(
-        &mut self,
-        opt_lbl: &LabelIdent,
-        domain: TypeId,
-        codomain: TypeId,
-        remaining: &mut Vec<CallArg>,
-    ) -> OlangResult<Option<TypeId>> {
-        if let Some(pos) = remaining.iter().position(|ca| match &ca.label {
-            ParamLabel::Labeled(l) | ParamLabel::Optional(l) => l == opt_lbl,
-            ParamLabel::Nolabel => false,
-        }) {
-            let matched = remaining.remove(pos);
-            let arg_span = self.ast.get(matched.expr)?.span;
-            let site = span_to_site(self.source_map, arg_span);
-            if matches!(matched.label, ParamLabel::Optional(_)) {
-                let aty = self.check_expr(matched.expr, Some(domain))?;
-                unify(self.arena, aty, domain, UnifyMode::Standard, &site)?;
-            } else {
-                let payload_ty = unwrap_option_arg(self.arena, domain)?;
-                let aty = self.check_expr(matched.expr, Some(payload_ty))?;
-                unify(self.arena, aty, payload_ty, UnifyMode::Standard, &site)?;
-            }
-            Ok(Some(codomain))
-        } else if remaining
-            .iter()
-            .any(|ca| matches!(ca.label, ParamLabel::Nolabel))
-        {
-            Ok(Some(codomain))
-        } else {
-            Ok(None)
-        }
+        )
     }
 
     /// Checks a single call argument against `domain` (handling OCaml 5.5 `Ty::Poly` parameters!).
@@ -4041,18 +5938,49 @@ impl<'a> TypeChecker<'a> {
             record_covered_arm_ctor(self.ast, pat_kind, covered_top_ctors)?;
         }
 
+        let pat_span = self.ast.get(arm.pat)?.span;
+        let pat_attrs = collect_pattern_attrs(self.ast, arm.pat)?;
         let eval_res: OlangResult<()> = (|| {
             if let Some(guard_expr) = arm.guard {
+                let pre_guard_refs: BTreeMap<String, (SymbolId, usize)> = pb
+                    .vars
+                    .iter()
+                    .map(|(k, &(_, sym))| (k.clone(), (sym, self.symbols.ref_count_for(sym))))
+                    .collect();
                 let bool_ty = self.arena.alloc(Ty::Prim(PrimTy::Bool));
-                let gty = self.check_expr(guard_expr, Some(bool_ty))?;
+                let gty = self.check_expr_non_tail(guard_expr, Some(bool_ty))?;
                 let gsite = span_to_site(self.source_map, self.ast.get(guard_expr)?.span);
                 unify(self.arena, gty, bool_ty, UnifyMode::Standard, &gsite)?;
+                let ambig_vars = collect_asymmetric_or_vars(self.ast, arm.pat)?;
+                for (ambig_var, &(sym, before)) in &pre_guard_refs {
+                    if ambig_vars.contains(ambig_var) && self.symbols.ref_count_for(sym) > before {
+                        self.emit_warning(
+                            self.ast.get(guard_expr)?.span,
+                            OcamlWarningNumber::AMBIGUOUS_VAR_IN_PATTERN_GUARD,
+                            format!(
+                                "ambiguous or-pattern variables under guard; variable {ambig_var} appears in different places in different or-pattern alternatives."
+                            ),
+                        )?;
+                    }
+                }
             }
             let rhs_span = self.ast.get(rhs_expr)?.span;
             let arm_ty = self.check_expr(rhs_expr, Some(res_ty))?;
             let rsite = span_to_site(self.source_map, rhs_span);
             unify(self.arena, arm_ty, res_ty, UnifyMode::Standard, &rsite)?;
-            check_no_scope_escape(self.arena, res_ty, arm_depth, self.source_map, rhs_span)
+            check_no_scope_escape(self.arena, res_ty, arm_depth, self.source_map, rhs_span)?;
+            for (vname, &(_, vsym)) in &pb.vars {
+                if !vname.starts_with('_') && !self.symbols.is_referenced(vsym) {
+                    self.with_scoped_warning_attrs(&pat_attrs, |tc| {
+                        tc.emit_warning(
+                            pat_span,
+                            OcamlWarningNumber::UNUSED_VAR_STRICT,
+                            format!("unused variable {vname}."),
+                        )
+                    })?;
+                }
+            }
+            Ok(())
         })();
         self.arena.clear_skolem_equations_since(gadt_snap);
         eval_res
@@ -4086,7 +6014,7 @@ impl<'a> TypeChecker<'a> {
         let mut pat_pairs = vec![(first.pat, first_pat_ty)];
 
         for (and_op, ab) in ands {
-            let and_ident = olang_types::compiler::OperatorIdent::new(and_op.clone())?;
+            let and_ident = OperatorIdent::new(and_op.clone())?;
             let and_scheme = self.env.resolve_value(
                 self.arena,
                 &QualIdent {
@@ -4112,7 +6040,7 @@ impl<'a> TypeChecker<'a> {
             pat_pairs.push((ab.pat, next_p_ty));
         }
 
-        let op_ident = olang_types::compiler::OperatorIdent::new(let_op.to_owned())?;
+        let op_ident = OperatorIdent::new(let_op.to_owned())?;
         let op_scheme = self.env.resolve_value(
             self.arena,
             &QualIdent {
@@ -4136,9 +6064,18 @@ impl<'a> TypeChecker<'a> {
             }
         }
         self.commit_pat_bindings(&combined_pb);
-        let body_res = self.check_expr(body, None);
+        let body_res = self.check_expr_non_tail(body, None);
         self.env.pop_scope();
         let body_ty = body_res?;
+        for (vname, &(_, vsym)) in &combined_pb.vars {
+            if !vname.starts_with('_') && !self.symbols.is_referenced(vsym) {
+                self.emit_warning(
+                    span,
+                    OcamlWarningNumber::UNUSED_VAR,
+                    format!("unused variable {vname}."),
+                )?;
+            }
+        }
 
         let cont_fn = arr(self.arena, acc_pat_ty, body_ty);
         let (_, final_res) = self.arena.fresh_var(self.level);
@@ -4267,9 +6204,19 @@ impl<'a> TypeChecker<'a> {
         expected: Option<TypeId>,
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
-        let site = span_to_site(self.source_map, span);
         match ctor {
             ConstructorHead::Nil => {
+                if let Some(cinfo) =
+                    self.try_resolve_custom_list_ctor(UpperIdent::nil_ctor(), expected, span)?
+                {
+                    self.verify_not_private_ctor_value(&cinfo, span)?;
+                    let inst = instantiate_ctor_expr(self.arena, &cinfo, self.level)?;
+                    if let Some(exp_ty) = expected {
+                        let site = span_to_site(self.source_map, span);
+                        let _ = unify(self.arena, inst.ret_ty, exp_ty, UnifyMode::Standard, &site);
+                    }
+                    return Ok(inst.ret_ty);
+                }
                 let (_, elem_ty) = self.arena.fresh_var(self.level);
                 Ok(self.arena.alloc(Ty::Constr {
                     stamp: builtin_stamps::LIST,
@@ -4278,6 +6225,11 @@ impl<'a> TypeChecker<'a> {
                 }))
             }
             ConstructorHead::Cons(hd, tl) => {
+                if let Some(cinfo) =
+                    self.try_resolve_custom_list_ctor(UpperIdent::cons_ctor(), expected, span)?
+                {
+                    return self.check_custom_cons_expr(&cinfo, (*hd, *tl), expected, span);
+                }
                 let hd_ty = self.check_expr(*hd, None)?;
                 let list_ty = self.arena.alloc(Ty::Constr {
                     stamp: builtin_stamps::LIST,
@@ -4290,71 +6242,166 @@ impl<'a> TypeChecker<'a> {
                 Ok(list_ty)
             }
             ConstructorHead::Named(qctor) => {
-                let expected_owner = if let Some(exp_ty) = expected {
-                    self.head_stamp_of(exp_ty)?
+                self.check_named_construct_expr(qctor, arg, expected, span)
+            }
+        }
+    }
+
+    /// Checks a `hd :: tl` expression against a custom 2-argument variant or GADT `( :: )` constructor.
+    ///
+    /// # Arguments
+    /// * `cinfo` - Resolved custom `( :: )` [`CtorInfo`].
+    /// * `hd_tl` - Pair `(hd_expr, tl_expr)`.
+    /// * `expected` - Optional expected [`TypeId`] driving GADT return index propagation.
+    /// * `span` - Expression [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Instantiated constructor result [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on private constructor, arity, or argument type mismatch.
+    fn check_custom_cons_expr(
+        &mut self,
+        cinfo: &CtorInfo,
+        hd_tl: (ExprId, ExprId),
+        expected: Option<TypeId>,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let site = span_to_site(self.source_map, span);
+        self.verify_not_private_ctor_value(cinfo, span)?;
+        let inst = instantiate_ctor_expr(self.arena, cinfo, self.level)?;
+        if let Some(exp_ty) = expected {
+            let _ = unify(self.arena, inst.ret_ty, exp_ty, UnifyMode::Standard, &site);
+        }
+        let CtorPayload::Tuple(arg_tys) = &inst.payload else {
+            return Err(site.mismatch(
+                self.arena,
+                inst.ret_ty,
+                inst.ret_ty,
+                format!("constructor '{}' arity mismatch", cinfo.name),
+            ));
+        };
+        let [hd_exp, tl_exp] = arg_tys.as_slice() else {
+            return Err(site.mismatch(
+                self.arena,
+                inst.ret_ty,
+                inst.ret_ty,
+                format!("constructor '{}' requires 2 arguments", cinfo.name),
+            ));
+        };
+        let actual_hd = self.check_expr(hd_tl.0, Some(*hd_exp))?;
+        let hd_site = span_to_site(self.source_map, self.ast.get(hd_tl.0)?.span);
+        unify(
+            self.arena,
+            actual_hd,
+            *hd_exp,
+            UnifyMode::Standard,
+            &hd_site,
+        )?;
+        let actual_tl = self.check_expr(hd_tl.1, Some(*tl_exp))?;
+        let tl_site = span_to_site(self.source_map, self.ast.get(hd_tl.1)?.span);
+        unify(
+            self.arena,
+            actual_tl,
+            *tl_exp,
+            UnifyMode::Standard,
+            &tl_site,
+        )?;
+        Ok(inst.ret_ty)
+    }
+
+    /// Resolves and checks a named variant, GADT, or extensible constructor expression (`Some 1`, `Inline { ... }`).
+    ///
+    /// # Arguments
+    /// * `qctor` - Qualified constructor [`QualIdent<UpperIdent>`].
+    /// * `arg` - Optional payload [`ExprId`].
+    /// * `expected` - Optional expected [`TypeId`] for type-directed disambiguation.
+    /// * `span` - Expression [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Instantiated constructor result [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on unbound/private constructors or payload arity/type mismatch.
+    fn check_named_construct_expr(
+        &mut self,
+        qctor: &QualIdent<UpperIdent>,
+        arg: Option<ExprId>,
+        expected: Option<TypeId>,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let site = span_to_site(self.source_map, span);
+        let expected_owner = if let Some(exp_ty) = expected {
+            self.head_stamp_of(exp_ty)?
+        } else {
+            None
+        };
+        let (cinfo, disambig) = self.env.resolve_ctor_with_expected_and_diag(
+            self.arena,
+            qctor,
+            expected_owner,
+            self.source_map,
+            span,
+            self.symbols,
+        )?;
+        self.emit_disambiguation_warning(
+            disambig,
+            "constructor",
+            &cinfo.name,
+            &cinfo.owner_name,
+            span,
+        )?;
+        self.check_and_emit_item_alerts(
+            Namespace::Constructor,
+            qctor.module_path.as_ref(),
+            qctor.name.as_str(),
+            span,
+        )?;
+        self.verify_not_private_ctor_value(&cinfo, span)?;
+        let inst = instantiate_ctor_expr(self.arena, &cinfo, self.level)?;
+        if let Some(exp_ty) = expected {
+            let _ = unify(self.arena, inst.ret_ty, exp_ty, UnifyMode::Standard, &site);
+        }
+        match (&inst.payload, arg) {
+            (CtorPayload::Nullary, None) => Ok(inst.ret_ty),
+            (CtorPayload::Tuple(arg_tys), Some(arg_expr)) => {
+                let exp_arg = if let [single] = arg_tys.as_slice() {
+                    *single
                 } else {
-                    None
+                    let slots: Vec<_> = arg_tys.iter().map(|&t| (None, t)).collect();
+                    self.arena.alloc(Ty::Tuple(slots))
                 };
-                let cinfo = self.env.resolve_ctor_with_expected(
+                let actual_arg = self.check_expr(arg_expr, Some(exp_arg))?;
+                let arg_site = span_to_site(self.source_map, self.ast.get(arg_expr)?.span);
+                unify(
                     self.arena,
-                    qctor,
-                    expected_owner,
-                    self.source_map,
-                    span,
-                    self.symbols,
+                    actual_arg,
+                    exp_arg,
+                    UnifyMode::Standard,
+                    &arg_site,
                 )?;
-                self.verify_not_private_ctor_value(&cinfo, span)?;
-                let inst = instantiate_ctor_expr(self.arena, &cinfo, self.level)?;
-                if let Some(exp_ty) = expected {
-                    let _ = unify(self.arena, inst.ret_ty, exp_ty, UnifyMode::Standard, &site);
-                }
-                match (&inst.payload, arg) {
-                    (CtorPayload::Nullary, None) => Ok(inst.ret_ty),
-                    (CtorPayload::Tuple(arg_tys), Some(arg_expr)) => {
-                        let exp_arg = if let [single] = arg_tys.as_slice() {
-                            *single
-                        } else {
-                            let slots: Vec<_> = arg_tys.iter().map(|&t| (None, t)).collect();
-                            self.arena.alloc(Ty::Tuple(slots))
-                        };
-                        let actual_arg = self.check_expr(arg_expr, Some(exp_arg))?;
-                        let arg_site = span_to_site(self.source_map, self.ast.get(arg_expr)?.span);
-                        unify(
-                            self.arena,
-                            actual_arg,
-                            exp_arg,
-                            UnifyMode::Standard,
-                            &arg_site,
-                        )?;
-                        Ok(inst.ret_ty)
-                    }
-                    (CtorPayload::InlineRecord(ifields), Some(arg_expr)) => {
-                        let Expr::Record { base, fields } = self.ast.get(arg_expr)?.kind.clone()
-                        else {
-                            return Err(site.mismatch(
-                                self.arena,
-                                inst.ret_ty,
-                                inst.ret_ty,
-                                "inline record constructor requires '{ ... }' argument",
-                            ));
-                        };
-                        let _ = self.check_record_expr(
-                            base,
-                            &fields,
-                            Some(inst.ret_ty),
-                            span,
-                            Some(ifields),
-                        )?;
-                        Ok(inst.ret_ty)
-                    }
-                    _ => Err(site.mismatch(
+                Ok(inst.ret_ty)
+            }
+            (CtorPayload::InlineRecord(ifields), Some(arg_expr)) => {
+                let Expr::Record { base, fields } = self.ast.get(arg_expr)?.kind.clone() else {
+                    return Err(site.mismatch(
                         self.arena,
                         inst.ret_ty,
                         inst.ret_ty,
-                        format!("constructor '{}' arity mismatch", cinfo.name),
-                    )),
-                }
+                        "inline record constructor requires '{ ... }' argument",
+                    ));
+                };
+                let _ =
+                    self.check_record_expr(base, &fields, Some(inst.ret_ty), span, Some(ifields))?;
+                Ok(inst.ret_ty)
             }
+            (CtorPayload::Nullary, Some(_))
+            | (CtorPayload::Tuple(_) | CtorPayload::InlineRecord(_), None) => Err(site.mismatch(
+                self.arena,
+                inst.ret_ty,
+                inst.ret_ty,
+                format!("constructor '{}' arity mismatch", cinfo.name),
+            )),
         }
     }
 
@@ -4408,7 +6455,7 @@ impl<'a> TypeChecker<'a> {
         arg: Option<ExprId>,
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
-        let _ = self.poly_hashes.register_tag(tag, self.source_map, span)?;
+        let _ = span;
         let spec = if let Some(pexpr) = arg {
             PolyTagSpec::Single(self.check_expr(pexpr, None)?)
         } else {
@@ -4422,6 +6469,7 @@ impl<'a> TypeChecker<'a> {
                 kind: PolyVariantKind::Open,
                 tags,
                 gt_tags: BTreeSet::new(),
+                row_tail: None,
                 link: None,
                 level: self.level,
             })
@@ -4453,9 +6501,23 @@ impl<'a> TypeChecker<'a> {
     ) -> OlangResult<TypeId> {
         let site = span_to_site(self.source_map, span);
         let rec_ty = if let Some(b_id) = base {
-            self.check_expr(b_id, expected)?
+            self.check_expr_non_tail(b_id, expected)?
         } else {
             expected.unwrap_or_else(|| self.arena.fresh_var(self.level).1)
+        };
+
+        let mut pre_owner = if inline_fields.is_none() {
+            self.head_stamp_of(rec_ty)?
+        } else {
+            None
+        };
+        let pre_disambiguated = if inline_fields.is_none() && pre_owner.is_none() {
+            let qfields: Vec<&QualIdent<LowerIdent>> = fields.iter().map(|rf| &rf.field).collect();
+            let (winner, pre_flag) = self.disambiguate_record_field_set(&qfields, span)?;
+            pre_owner = winner;
+            pre_flag
+        } else {
+            false
         };
 
         let mut seen_labels = BTreeSet::new();
@@ -4468,78 +6530,166 @@ impl<'a> TypeChecker<'a> {
                     format!("duplicate record field '{}'", rf.field.name.as_str()),
                 ));
             }
-            let expected_fty = if let Some(ifields) = inline_fields {
-                ifields
-                    .iter()
-                    .find(|f| f.name == rf.field.name.as_str())
-                    .map(|f| f.field_ty)
-                    .ok_or_else(|| {
-                        crate::resolve::name_err(
-                            self.source_map,
-                            span,
-                            rf.field.name.as_str(),
-                            "label",
-                            "unknown inline record field",
-                        )
-                    })?
-            } else {
-                let expected_owner = self.head_stamp_of(rec_ty)?;
-                let finfo = self.env.resolve_field(
-                    self.arena,
-                    &rf.field,
-                    expected_owner,
-                    self.source_map,
-                    span,
-                    self.symbols,
-                )?;
-                if self
-                    .arena
-                    .get_type_decl(finfo.owner_stamp)
-                    .is_some_and(|d| d.private_flag == PrivateFlag::Private)
-                {
-                    let loc = self.source_map.resolve_offset(span.start());
-                    return Err(OlangError::PrivateTypeViolation {
-                        file: loc.file,
-                        line: loc.line.get(),
-                        column: loc.column.get(),
-                        type_name: finfo.owner_name.clone(),
-                        reason: String::from(
-                            "cannot create or functionally update values of a private record type",
-                        ),
-                    });
-                }
-                let (inst_rec, inst_fty) = self.instantiate_field(&finfo)?;
-                unify(self.arena, rec_ty, inst_rec, UnifyMode::Standard, &site)?;
-                inst_fty
-            };
-
-            if let Some(val_expr) = rf.value {
-                let val_span = self.ast.get(val_expr)?.span;
-                let froot = self.arena.repr(expected_fty)?;
-                if let Ty::Poly(scheme) = self.arena.get(froot)?.clone() {
-                    check_poly_argument(self, val_expr, &scheme, val_span)?;
-                } else {
-                    let vty = self.check_expr(val_expr, Some(expected_fty))?;
-                    let vsite = span_to_site(self.source_map, val_span);
-                    unify(self.arena, vty, expected_fty, UnifyMode::Standard, &vsite)?;
-                }
-            } else {
-                let pun_scheme = self.env.resolve_value(
-                    self.arena,
-                    &QualIdent {
-                        module_path: None,
-                        name: ValueName::Ident(rf.field.name.clone()),
-                    },
-                    self.source_map,
-                    span,
-                    self.symbols,
-                )?;
-                let pun_ty = self.arena.instantiate(&pun_scheme, self.level)?;
-                unify(self.arena, pun_ty, expected_fty, UnifyMode::Standard, &site)?;
-            }
+            let expected_fty = self.resolve_record_expr_field_ty(
+                &rf.field,
+                rec_ty,
+                inline_fields,
+                (pre_owner, pre_disambiguated),
+                span,
+            )?;
+            self.check_record_expr_field_value(rf, expected_fty, span)?;
         }
         self.verify_record_completeness(base.is_some(), &seen_labels, inline_fields, rec_ty, span)?;
         Ok(rec_ty)
+    }
+
+    /// Resolves a single record expression field label against `inline_fields` or `self.env`, unifying `rec_ty`.
+    ///
+    /// # Arguments
+    /// * `field` - Qualified field label [`QualIdent<LowerIdent>`].
+    /// * `rec_ty` - Enclosing record [`TypeId`].
+    /// * `inline_fields` - Optional inline-record [`FieldInfo`] slice.
+    /// * `disambig_ctx` - Pair `(pre_owner, pre_disambiguated)` from candidate-set disambiguation.
+    /// * `span` - Enclosing record [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Instantiated expected [`TypeId`] for `field`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on unknown fields, private record construction, or owner mismatch.
+    fn resolve_record_expr_field_ty(
+        &mut self,
+        field: &QualIdent<LowerIdent>,
+        rec_ty: TypeId,
+        inline_fields: Option<&[FieldInfo]>,
+        disambig_ctx: (Option<StampId>, bool),
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        if let Some(ifields) = inline_fields {
+            return ifields
+                .iter()
+                .find(|f| f.name == field.name.as_str())
+                .map(|f| f.field_ty)
+                .ok_or_else(|| {
+                    crate::resolve::name_err(
+                        self.source_map,
+                        span,
+                        field.name.as_str(),
+                        "label",
+                        "unknown inline record field",
+                    )
+                });
+        }
+        let (pre_owner, pre_disambiguated) = disambig_ctx;
+        let site = span_to_site(self.source_map, span);
+        let expected_owner = pre_owner.or(self.head_stamp_of(rec_ty)?);
+        let mut construction_scratch = SymbolTable::new();
+        let (finfo, disambig) = self.env.resolve_field_with_diag(
+            self.arena,
+            field,
+            expected_owner,
+            self.source_map,
+            span,
+            &mut construction_scratch,
+        )?;
+        if !pre_disambiguated {
+            self.emit_disambiguation_warning(
+                disambig,
+                "field",
+                &finfo.name,
+                &finfo.owner_name,
+                span,
+            )?;
+        }
+        self.check_and_emit_item_alerts(
+            Namespace::Label,
+            field.module_path.as_ref(),
+            field.name.as_str(),
+            span,
+        )?;
+        if self
+            .arena
+            .get_type_decl(finfo.owner_stamp)
+            .is_some_and(|d| d.private_flag == PrivateFlag::Private)
+        {
+            let loc = self.source_map.resolve_offset(span.start());
+            return Err(OlangError::PrivateTypeViolation {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                type_name: finfo.owner_name.clone(),
+                reason: String::from(
+                    "cannot create or functionally update values of a private record type",
+                ),
+            });
+        }
+        let (inst_rec, inst_fty) = self.instantiate_field(&finfo)?;
+        unify(self.arena, rec_ty, inst_rec, UnifyMode::Standard, &site)?;
+        Ok(inst_fty)
+    }
+
+    /// Checks the explicit value or punned identifier binding of a [`RecordExprField`] against `expected_fty`.
+    ///
+    /// # Arguments
+    /// * `rf` - Surface [`RecordExprField`].
+    /// * `expected_fty` - Expected field [`TypeId`] (possibly [`Ty::Poly`]).
+    /// * `span` - Enclosing record [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on unbound punned variable or value type mismatch.
+    fn check_record_expr_field_value(
+        &mut self,
+        rf: &RecordExprField,
+        expected_fty: TypeId,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        let site = span_to_site(self.source_map, span);
+        let froot = self.arena.repr(expected_fty)?;
+        let expected_poly = if let Ty::Poly(scheme) = self.arena.get(froot)?.clone() {
+            Some(scheme)
+        } else {
+            None
+        };
+        if let Some(val_expr) = rf.value {
+            let val_span = self.ast.get(val_expr)?.span;
+            if let Some(scheme) = expected_poly {
+                check_poly_argument(self, val_expr, &scheme, val_span)?;
+            } else {
+                let vty = self.check_expr(val_expr, Some(expected_fty))?;
+                let vsite = span_to_site(self.source_map, val_span);
+                unify(self.arena, vty, expected_fty, UnifyMode::Standard, &vsite)?;
+            }
+        } else {
+            let pun_scheme = self.env.resolve_value(
+                self.arena,
+                &QualIdent {
+                    module_path: None,
+                    name: ValueName::Ident(rf.field.name.clone()),
+                },
+                self.source_map,
+                span,
+                self.symbols,
+            )?;
+            let target_ty = expected_poly.map_or(expected_fty, |sc| {
+                self.arena.skolemize_poly_check(&sc).unwrap_or(expected_fty)
+            });
+            let raw_pun = self.arena.instantiate(&pun_scheme, self.level)?;
+            let pun_ty = if let Some(Ty::Poly(inner)) = self
+                .arena
+                .repr(raw_pun)
+                .ok()
+                .and_then(|r| self.arena.get(r).ok())
+                .cloned()
+            {
+                self.arena
+                    .instantiate(&inner, self.level)
+                    .unwrap_or(raw_pun)
+            } else {
+                raw_pun
+            };
+            unify(self.arena, pun_ty, target_ty, UnifyMode::Standard, &site)?;
+        }
+        Ok(())
     }
 
     /// Enforces complete field sets on fresh record literals (`base.is_none()`) and emits `W23` on redundant `with` updates.
@@ -4593,6 +6743,57 @@ impl<'a> TypeChecker<'a> {
         Ok(())
     }
 
+    /// Resolves a record field for `base.field` or `base.field <- v`.
+    ///
+    /// Supports constructor-scoped inline records when `expected_owner` belongs to
+    /// `self.inline_record_stamps` without exposing inline record labels in ambient `self.env.fields`.
+    ///
+    /// # Arguments
+    /// * `field` - Qualified field [`LowerIdent`].
+    /// * `expected_owner` - Optional head [`StampId`] of `base`.
+    /// * `span` - Projection/assignment [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Resolved [`FieldInfo`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if `field` is unbound.
+    fn resolve_proj_field(
+        &mut self,
+        field: &QualIdent<LowerIdent>,
+        expected_owner: Option<StampId>,
+        span: SourceSpan,
+    ) -> OlangResult<FieldInfo> {
+        if field.module_path.is_none()
+            && let Some(owner_st) = expected_owner
+            && self.inline_record_stamps.contains(&owner_st)
+            && let Some(found) = self
+                .arena
+                .get_type_decl(owner_st)
+                .into_iter()
+                .flat_map(TypeDeclInfo::record_fields)
+                .find(|f| f.name == field.name.as_str())
+        {
+            return Ok(found.clone());
+        }
+        let (finfo, disambig) = self.env.resolve_field_with_diag(
+            self.arena,
+            field,
+            expected_owner,
+            self.source_map,
+            span,
+            self.symbols,
+        )?;
+        self.emit_disambiguation_warning(disambig, "field", &finfo.name, &finfo.owner_name, span)?;
+        self.check_and_emit_item_alerts(
+            Namespace::Label,
+            field.module_path.as_ref(),
+            field.name.as_str(),
+            span,
+        )?;
+        Ok(finfo)
+    }
+
     /// Checks record field projection `base.field`, instantiating higher-rank polymorphic fields!
     ///
     /// # Arguments
@@ -4613,14 +6814,7 @@ impl<'a> TypeChecker<'a> {
     ) -> OlangResult<TypeId> {
         let base_ty = self.check_expr(base, None)?;
         let expected_owner = self.head_stamp_of(base_ty)?;
-        let finfo = self.env.resolve_field(
-            self.arena,
-            field,
-            expected_owner,
-            self.source_map,
-            span,
-            self.symbols,
-        )?;
+        let finfo = self.resolve_proj_field(field, expected_owner, span)?;
         let (rec_ty, fty) = self.instantiate_field(&finfo)?;
         let site = span_to_site(self.source_map, span);
         unify(self.arena, base_ty, rec_ty, UnifyMode::Standard, &site)?;
@@ -4653,14 +6847,7 @@ impl<'a> TypeChecker<'a> {
     ) -> OlangResult<TypeId> {
         let base_ty = self.check_expr(base, None)?;
         let expected_owner = self.head_stamp_of(base_ty)?;
-        let finfo = self.env.resolve_field(
-            self.arena,
-            field,
-            expected_owner,
-            self.source_map,
-            span,
-            self.symbols,
-        )?;
+        let finfo = self.resolve_proj_field(field, expected_owner, span)?;
         if self
             .arena
             .get_type_decl(finfo.owner_stamp)
@@ -4704,57 +6891,105 @@ impl<'a> TypeChecker<'a> {
         Ok(self.arena.alloc(Ty::Prim(PrimTy::Unit)))
     }
 
-    /// Checks array/string/bigarray indexing `base.(i)` / `base.[i]` / `base.{i}` (forbidding mutation on `iarray`!).
+    /// Checks array/iarray/string/bytes/`Bigarray` indexing and user-defined custom indexing operators
+    /// (`base.(i)`, `base.[i]`, `base.{i1, ..., iN}`, `base.%(i)`, `base.M.%(i1; i2) <- v`).
     ///
     /// # Arguments
-    /// * `bracket` - [`olang_syntax::ast::IndexBracket`].
+    /// * `expr_id` - Enclosing [`ExprId`] for recording [`Self::resolved_index_ops`].
+    /// * `syntax` - `(bracket, op_module_path, custom_op)` descriptor.
     /// * `base` - Container [`ExprId`].
     /// * `indices` - Index [`ExprId`] slice.
     /// * `assign` - Optional RHS [`ExprId`].
     /// * `span` - Expression [`SourceSpan`].
     ///
     /// # Returns
-    /// Element [`TypeId`] (or `unit` when `assign.is_some()`).
+    /// Element/result [`TypeId`].
     ///
     /// # Errors
-    /// Returns [`OlangError`] on mutating an immutable `iarray`/`string` or element mismatch.
+    /// Returns [`OlangError`] on mutating an immutable `iarray`/`string`, unbound custom operator, or type mismatch.
     fn check_index_expr(
         &mut self,
-        bracket: olang_syntax::ast::IndexBracket,
+        expr_id: ExprId,
+        syntax: (IndexBracket, Option<&ModPath>, Option<&OperatorIdent>),
         base: ExprId,
         indices: &[ExprId],
         assign: Option<ExprId>,
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
-        let int_ty = self.arena.alloc(Ty::Prim(PrimTy::Int));
+        let (bracket, op_module_path, custom_op) = syntax;
+        let arity = if indices.len() > 1 {
+            IndexOpArity::MultiIndex
+        } else {
+            IndexOpArity::Single
+        };
+        let access = if assign.is_some() {
+            IndexOpAccess::Set
+        } else {
+            IndexOpAccess::Get
+        };
+        let custom_desc = CustomIndexOp {
+            op: custom_op.cloned(),
+            bracket,
+            arity,
+            access,
+        };
+        let canonical = custom_desc.canonical_name();
+        let use_custom = custom_op.is_some()
+            || op_module_path.is_some()
+            || self.env.has_unqualified_value(&canonical)
+            || (matches!(bracket, IndexBracket::Paren | IndexBracket::Bracket)
+                && indices.len() > 1);
+        if use_custom {
+            return self.check_custom_index_op_expr(
+                expr_id,
+                (op_module_path, custom_desc),
+                base,
+                indices,
+                assign,
+                span,
+            );
+        }
+
         let site = span_to_site(self.source_map, span);
+        let base_ty = self.check_expr(base, None)?;
+        if bracket == IndexBracket::Brace {
+            return self.check_bigarray_brace_expr(expr_id, base_ty, indices, assign, span);
+        }
+
+        let int_ty = self.arena.alloc(Ty::Prim(PrimTy::Int));
         for &idx_e in indices {
             let ity = self.check_expr(idx_e, Some(int_ty))?;
             unify(self.arena, ity, int_ty, UnifyMode::Standard, &site)?;
         }
-        let base_ty = self.check_expr(base, None)?;
         let elem_ty = match bracket {
-            olang_syntax::ast::IndexBracket::Paren => {
-                if assign.is_some() && expected_head_is_iarray(self, Some(base_ty))? {
-                    return Err(site.mismatch(
-                        self.arena,
-                        base_ty,
-                        base_ty,
-                        "cannot mutate immutable iarray via '.() <-'",
-                    ));
-                }
+            IndexBracket::Paren => {
                 let (_, ety) = self.arena.fresh_var(self.level);
-                let arr_ty = self.arena.alloc(Ty::Constr {
-                    stamp: builtin_stamps::ARRAY,
-                    display_name: String::from("array"),
-                    args: vec![ety],
-                });
-                if !expected_head_is_iarray(self, Some(base_ty))? {
+                if expected_head_is_iarray(self, Some(base_ty))? {
+                    if assign.is_some() {
+                        return Err(site.mismatch(
+                            self.arena,
+                            base_ty,
+                            base_ty,
+                            "cannot mutate immutable iarray via '.() <-'",
+                        ));
+                    }
+                    let iarr_ty = self.arena.alloc(Ty::Constr {
+                        stamp: builtin_stamps::IARRAY,
+                        display_name: String::from("iarray"),
+                        args: vec![ety],
+                    });
+                    unify(self.arena, base_ty, iarr_ty, UnifyMode::Standard, &site)?;
+                } else {
+                    let arr_ty = self.arena.alloc(Ty::Constr {
+                        stamp: builtin_stamps::ARRAY,
+                        display_name: String::from("array"),
+                        args: vec![ety],
+                    });
                     unify(self.arena, base_ty, arr_ty, UnifyMode::Standard, &site)?;
                 }
                 ety
             }
-            olang_syntax::ast::IndexBracket::Bracket => {
+            IndexBracket::Bracket | IndexBracket::Brace => {
                 let expected_seq = if assign.is_some() {
                     self.arena.alloc(Ty::Prim(PrimTy::Bytes))
                 } else {
@@ -4769,7 +7004,6 @@ impl<'a> TypeChecker<'a> {
                 )?;
                 self.arena.alloc(Ty::Prim(PrimTy::Char))
             }
-            olang_syntax::ast::IndexBracket::Brace => self.arena.fresh_var(self.level).1,
         };
         if let Some(rhs) = assign {
             let rty = self.check_expr(rhs, Some(elem_ty))?;
@@ -4777,6 +7011,207 @@ impl<'a> TypeChecker<'a> {
             return Ok(self.arena.alloc(Ty::Prim(PrimTy::Unit)));
         }
         Ok(elem_ty)
+    }
+
+    /// Resolves and checks a user-defined custom indexing operator (`.%()`, `.M.%(;..)<-`, `( .{} )`).
+    ///
+    /// # Arguments
+    /// * `expr_id` - Enclosing [`ExprId`].
+    /// * `op_spec` - `(op_module_path, CustomIndexOp)`.
+    /// * `base` - Container [`ExprId`].
+    /// * `indices` - Index [`ExprId`] slice.
+    /// * `assign` - Optional RHS [`ExprId`].
+    /// * `span` - Expression [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Result [`TypeId`] of the custom indexing operator call.
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] if the custom operator is unbound or operand types mismatch.
+    fn check_custom_index_op_expr(
+        &mut self,
+        expr_id: ExprId,
+        op_spec: (Option<&ModPath>, CustomIndexOp),
+        base: ExprId,
+        indices: &[ExprId],
+        assign: Option<ExprId>,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let (op_mod, custom_desc) = op_spec;
+        let arity = custom_desc.arity;
+        let access = custom_desc.access;
+        let op_name = custom_desc.canonical_name();
+        let mod_path_str = op_mod.map(crate::resolve::format_mod_path);
+        let qval = QualIdent {
+            module_path: op_mod.cloned(),
+            name: ValueName::IndexOperator(custom_desc),
+        };
+        let scheme =
+            self.env
+                .resolve_value(self.arena, &qval, self.source_map, span, self.symbols)?;
+        let op_fn_ty = self.arena.instantiate(&scheme, self.level)?;
+        let site = span_to_site(self.source_map, span);
+        let base_ty = self.check_expr(base, None)?;
+        let idx_arg_ty = if let (IndexOpArity::Single, [single_idx]) = (arity, indices) {
+            self.check_expr(*single_idx, None)?
+        } else {
+            let (_, elem_idx_ty) = self.arena.fresh_var(self.level);
+            for &idx_e in indices {
+                let ity = self.check_expr(idx_e, Some(elem_idx_ty))?;
+                unify(self.arena, ity, elem_idx_ty, UnifyMode::Standard, &site)?;
+            }
+            self.arena.alloc(Ty::Constr {
+                stamp: builtin_stamps::ARRAY,
+                display_name: String::from("array"),
+                args: vec![elem_idx_ty],
+            })
+        };
+        let (_, out_ty) = self.arena.fresh_var(self.level);
+        let expected_fn_ty = if let Some(rhs_e) = assign {
+            let rhs_ty = self.check_expr(rhs_e, None)?;
+            let step2 = arr(self.arena, rhs_ty, out_ty);
+            let step1 = arr(self.arena, idx_arg_ty, step2);
+            arr(self.arena, base_ty, step1)
+        } else {
+            arr2(self.arena, base_ty, idx_arg_ty, out_ty)
+        };
+        unify(
+            self.arena,
+            op_fn_ty,
+            expected_fn_ty,
+            UnifyMode::Standard,
+            &site,
+        )?;
+        self.resolved_index_ops.insert(
+            expr_id,
+            ResolvedIndexOp {
+                module_path: mod_path_str,
+                operator_name: op_name,
+                arity,
+                access,
+            },
+        );
+        Ok(out_ty)
+    }
+
+    /// Checks `Bigarray` `.{i1, ..., iN}` and `.{...} <- v` against `Bigarray.{Array1, Array2, Array3, Genarray}`.
+    ///
+    /// # Arguments
+    /// * `expr_id` - Enclosing [`ExprId`].
+    /// * `base_ty` - Inferred container [`TypeId`].
+    /// * `indices` - Index [`ExprId`] slice.
+    /// * `assign` - Optional RHS [`ExprId`].
+    /// * `span` - Expression [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Unified element [`TypeId`] (or `unit` on `<-` assignment).
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on container, index, or assigned value mismatch.
+    fn check_bigarray_brace_expr(
+        &mut self,
+        expr_id: ExprId,
+        base_ty: TypeId,
+        indices: &[ExprId],
+        assign: Option<ExprId>,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let site = span_to_site(self.source_map, span);
+        let int_ty = self.arena.alloc(Ty::Prim(PrimTy::Int));
+        let int_arr_ty = self.arena.alloc(Ty::Constr {
+            stamp: builtin_stamps::ARRAY,
+            display_name: String::from("array"),
+            args: vec![int_ty],
+        });
+        let (submod, idx_param_tys, arity) = match indices {
+            [only_idx] => {
+                let idx0_ty = self.check_expr(*only_idx, None)?;
+                let idx_root = self.arena.repr(idx0_ty)?;
+                let base_root = self.arena.repr(base_ty)?;
+                let is_array_idx = matches!(
+                    self.arena.get(idx_root)?,
+                    Ty::Constr { stamp, .. } if *stamp == builtin_stamps::ARRAY
+                );
+                let is_genarray_base = matches!(
+                    self.arena.get(base_root)?,
+                    Ty::Constr { stamp, display_name, .. }
+                        if *stamp == builtin_stamps::BA_GENARRAY
+                            || display_name.ends_with("Genarray.t")
+                );
+                if is_array_idx || is_genarray_base {
+                    unify(self.arena, idx0_ty, int_arr_ty, UnifyMode::Standard, &site)?;
+                    ("Genarray", vec![int_arr_ty], IndexOpArity::MultiIndex)
+                } else {
+                    unify(self.arena, idx0_ty, int_ty, UnifyMode::Standard, &site)?;
+                    ("Array1", vec![int_ty], IndexOpArity::Single)
+                }
+            }
+            [i1, i2] => {
+                for &ie in [i1, i2] {
+                    let ity = self.check_expr(ie, Some(int_ty))?;
+                    unify(self.arena, ity, int_ty, UnifyMode::Standard, &site)?;
+                }
+                ("Array2", vec![int_ty, int_ty], IndexOpArity::MultiIndex)
+            }
+            [i1, i2, i3] => {
+                for &ie in [i1, i2, i3] {
+                    let ity = self.check_expr(ie, Some(int_ty))?;
+                    unify(self.arena, ity, int_ty, UnifyMode::Standard, &site)?;
+                }
+                (
+                    "Array3",
+                    vec![int_ty, int_ty, int_ty],
+                    IndexOpArity::MultiIndex,
+                )
+            }
+            many => {
+                for &ie in many {
+                    let ity = self.check_expr(ie, Some(int_ty))?;
+                    unify(self.arena, ity, int_ty, UnifyMode::Standard, &site)?;
+                }
+                ("Genarray", vec![int_arr_ty], IndexOpArity::MultiIndex)
+            }
+        };
+
+        let (op_str, access) = if assign.is_some() {
+            ("set", IndexOpAccess::Set)
+        } else {
+            ("get", IndexOpAccess::Get)
+        };
+        let ba_mod = ModPath::Dot(
+            Box::new(ModPath::Ident(UpperIdent::new("Bigarray")?)),
+            UpperIdent::new(submod)?,
+        );
+        let qop = QualIdent {
+            module_path: Some(ba_mod),
+            name: ValueName::Ident(LowerIdent::new(op_str)?),
+        };
+        let scheme =
+            self.env
+                .resolve_value(self.arena, &qop, self.source_map, span, self.symbols)?;
+        let fn_ty = self.arena.instantiate(&scheme, self.level)?;
+        let (_, out_ty) = self.arena.fresh_var(self.level);
+        let mut tail = if let Some(rhs_e) = assign {
+            let rhs_ty = self.check_expr(rhs_e, None)?;
+            arr(self.arena, rhs_ty, out_ty)
+        } else {
+            out_ty
+        };
+        for &idx_t in idx_param_tys.iter().rev() {
+            tail = arr(self.arena, idx_t, tail);
+        }
+        let expected_fn = arr(self.arena, base_ty, tail);
+        unify(self.arena, fn_ty, expected_fn, UnifyMode::Standard, &site)?;
+        self.resolved_index_ops.insert(
+            expr_id,
+            ResolvedIndexOp {
+                module_path: Some(format!("Bigarray.{submod}")),
+                operator_name: String::from(op_str),
+                arity,
+                access,
+            },
+        );
+        Ok(out_ty)
     }
 
     /// Checks `if cond then then_br [else else_br]`.
@@ -4802,7 +7237,7 @@ impl<'a> TypeChecker<'a> {
         span: SourceSpan,
     ) -> OlangResult<TypeId> {
         let bty = self.arena.alloc(Ty::Prim(PrimTy::Bool));
-        let cty = self.check_expr(cond, Some(bty))?;
+        let cty = self.check_expr_non_tail(cond, Some(bty))?;
         let csite = span_to_site(self.source_map, self.ast.get(cond)?.span);
         unify(self.arena, cty, bty, UnifyMode::Standard, &csite)?;
         if let Some(ebr) = else_br {
@@ -4844,7 +7279,7 @@ enum ParamArrowStep {
     /// OCaml 5.5 module-dependent parameter step.
     Mod {
         /// Optional parameter uppercase name.
-        name: Option<olang_types::compiler::UpperIdent>,
+        name: Option<UpperIdent>,
         /// Parameter [`StampId`].
         stamp: StampId,
         /// Parameter [`crate::types::SigId`].
@@ -5082,10 +7517,34 @@ fn unwrap_option_arg(arena: &TypeArena, opt_ty: TypeId) -> OlangResult<TypeId> {
     Ok(opt_ty)
 }
 
-/// Verifies static constructive safety of `let rec` bindings (`let rec x = x` rejected, `let rec ones = 1 :: ones` allowed).
+/// Checks whether `ty_opt` resolves to a `[@@unboxed]` single-constructor variant or single-field record.
+///
+/// # Arguments
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `ty_opt` - Optional inferred [`TypeId`].
+///
+/// # Returns
+/// `true` iff `ty_opt`'s head nominal declaration carries [`UnboxedFlag::Unboxed`].
+fn expr_ty_is_unboxed(arena: &TypeArena, ty_opt: Option<TypeId>) -> bool {
+    let Some(ty) = ty_opt else {
+        return false;
+    };
+    let peeled = arena.peel_head_type(ty);
+    let Ok(Ty::Constr { stamp, .. }) = arena.get(peeled) else {
+        return false;
+    };
+    arena
+        .get_type_decl(*stamp)
+        .is_some_and(|decl| decl.unboxed == UnboxedFlag::Unboxed)
+}
+
+/// Verifies static constructive safety of `let rec` bindings (`let rec x = x` and `[@@unboxed]`
+/// wrappers `let rec x = Wrap x` rejected; `let rec ones = 1 :: ones` allowed).
 ///
 /// # Arguments
 /// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression [`TypeId`]s.
 /// * `bindings` - [`LetBinding`] slice.
 /// * `source_map` - [`SourceMap`].
 ///
@@ -5093,6 +7552,8 @@ fn unwrap_option_arg(arena: &TypeArena, opt_ty: TypeId) -> OlangResult<TypeId> {
 /// Returns [`OlangError::RecursiveModuleUnsafe`] if a non-function `let rec` RHS dereferences a sibling unguarded.
 fn verify_let_rec_safety(
     ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
     bindings: &[LetBinding],
     source_map: &SourceMap,
 ) -> OlangResult<()> {
@@ -5104,7 +7565,7 @@ fn verify_let_rec_safety(
         if !b.params.is_empty() {
             continue;
         }
-        if !is_constructive_rec_rhs(ast, b.expr, &rec_names)? {
+        if !is_constructive_rec_rhs(ast, arena, expr_types, b.expr, &rec_names)? {
             let loc = source_map.resolve_offset(b.span.start());
             return Err(OlangError::RecursiveModuleUnsafe {
                 file: loc.file,
@@ -5156,6 +7617,7 @@ fn collect_pat_var_names(
         }
         Pattern::PolyVariant { arg: Some(a), .. }
         | Pattern::Constraint { pat: a, .. }
+        | Pattern::Attributed { pat: a, .. }
         | Pattern::Lazy(a)
         | Pattern::Exception(a)
         | Pattern::Open { pat: a, .. } => {
@@ -5188,15 +7650,19 @@ fn collect_pat_var_names(
         | Pattern::Interval { .. }
         | Pattern::PolyVariant { arg: None, .. }
         | Pattern::TypeDispatch(_)
-        | Pattern::UnpackModule { .. } => {}
+        | Pattern::UnpackModule { .. }
+        | Pattern::Extension { .. } => {}
     }
     Ok(())
 }
 
-/// Checks whether a parameterless `let rec` RHS is statically constructive (lambda, `lazy`, or constructor/tuple/record).
+/// Checks whether a parameterless `let rec` RHS is statically constructive (lambda, `lazy`, or
+/// contractive boxed constructor/tuple/record; `[@@unboxed]` wrappers are runtime-transparent!).
 ///
 /// # Arguments
 /// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression [`TypeId`]s.
 /// * `expr_id` - Candidate [`ExprId`].
 /// * `rec_names` - Names bound in the `let rec` group.
 ///
@@ -5207,44 +7673,40 @@ fn collect_pat_var_names(
 /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
 fn is_constructive_rec_rhs(
     ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
     expr_id: ExprId,
     rec_names: &BTreeSet<String>,
 ) -> OlangResult<bool> {
     match &ast.get(expr_id)?.kind {
         Expr::Function(_) | Expr::Lazy(_) | Expr::Constant(_) => Ok(true),
         Expr::Constraint { expr, .. } | Expr::Attributed { expr, .. } => {
-            is_constructive_rec_rhs(ast, *expr, rec_names)
+            is_constructive_rec_rhs(ast, arena, expr_types, *expr, rec_names)
         }
         Expr::Ident(qv) => {
             Ok(!(qv.module_path.is_none() && rec_names.contains(&value_name_key(&qv.name))))
         }
         Expr::Construct { ctor, arg } => {
-            if let ConstructorHead::Cons(hd, tl) = ctor {
-                return Ok(expr_guarded_under_ctor(ast, *hd, rec_names)?
-                    && expr_guarded_under_ctor(ast, *tl, rec_names)?);
-            }
-            arg.map_or(Ok(true), |a| expr_guarded_under_ctor(ast, a, rec_names))
+            is_constructive_construct_rhs(ast, arena, expr_types, (expr_id, *arg), ctor, rec_names)
         }
-        Expr::PolyVariant { arg, .. } => {
-            arg.map_or(Ok(true), |a| expr_guarded_under_ctor(ast, a, rec_names))
-        }
+        Expr::PolyVariant { arg, .. } => arg.map_or(Ok(true), |a| {
+            expr_guarded_under_ctor(ast, arena, expr_types, a, rec_names)
+        }),
         Expr::Tuple(items) => {
             for (_, e) in items {
-                if !expr_guarded_under_ctor(ast, *e, rec_names)? {
+                if !expr_guarded_under_ctor(ast, arena, expr_types, *e, rec_names)? {
                     return Ok(false);
                 }
             }
             Ok(true)
         }
         Expr::Record { base: None, fields } => {
-            for rf in fields {
-                if let Some(ve) = rf.value
-                    && !expr_guarded_under_ctor(ast, ve, rec_names)?
-                {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+            let unboxed = if expr_ty_is_unboxed(arena, expr_types.get(&expr_id).copied()) {
+                UnboxedFlag::Unboxed
+            } else {
+                UnboxedFlag::Boxed
+            };
+            are_record_fields_constructive(ast, arena, expr_types, fields, rec_names, unboxed)
         }
         Expr::Let { .. }
         | Expr::LetOp { .. }
@@ -5274,10 +7736,111 @@ fn is_constructive_rec_rhs(
     }
 }
 
+/// Checks whether a variant or `[@@unboxed]` constructor application is a constructive `let rec` RHS.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression [`TypeId`]s.
+/// * `construct_node` - Pair `(expr_id, arg)` of the constructor expression and optional payload.
+/// * `ctor` - [`ConstructorHead<ExprId>`].
+/// * `rec_names` - Names bound in the `let rec` group.
+///
+/// # Returns
+/// `Ok(true)` if the constructor application is statically constructive.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn is_constructive_construct_rhs(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    construct_node: (ExprId, Option<ExprId>),
+    ctor: &ConstructorHead<ExprId>,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    let (expr_id, arg) = construct_node;
+    if let ConstructorHead::Cons(hd, tl) = ctor {
+        return Ok(
+            expr_guarded_under_ctor(ast, arena, expr_types, *hd, rec_names)?
+                && expr_guarded_under_ctor(ast, arena, expr_types, *tl, rec_names)?,
+        );
+    }
+    if expr_ty_is_unboxed(arena, expr_types.get(&expr_id).copied()) {
+        return arg.map_or(Ok(true), |a| {
+            if let Expr::Record { base: None, fields } = &ast.get(a)?.kind {
+                are_record_fields_constructive(
+                    ast,
+                    arena,
+                    expr_types,
+                    fields,
+                    rec_names,
+                    UnboxedFlag::Unboxed,
+                )
+            } else {
+                is_constructive_rec_rhs(ast, arena, expr_types, a, rec_names)
+            }
+        });
+    }
+    arg.map_or(Ok(true), |a| {
+        expr_guarded_under_ctor(ast, arena, expr_types, a, rec_names)
+    })
+}
+
+/// Checks whether all field initializers of a record literal satisfy `let rec` constructiveness.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression [`TypeId`]s.
+/// * `fields` - [`RecordExprField`] slice.
+/// * `rec_names` - Names bound in the `let rec` group.
+/// * `unboxed` - Whether the enclosing record or inline-record wrapper is `[@@unboxed]`.
+///
+/// # Returns
+/// `Ok(true)` if every field initializer is constructive (when unboxed) or guarded (when boxed).
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn are_record_fields_constructive(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    fields: &[RecordExprField],
+    rec_names: &BTreeSet<String>,
+    unboxed: UnboxedFlag,
+) -> OlangResult<bool> {
+    let is_unboxed = unboxed == UnboxedFlag::Unboxed;
+    for rf in fields {
+        match rf.value {
+            Some(ve) => {
+                let ok = if is_unboxed {
+                    is_constructive_rec_rhs(ast, arena, expr_types, ve, rec_names)?
+                } else {
+                    expr_guarded_under_ctor(ast, arena, expr_types, ve, rec_names)?
+                };
+                if !ok {
+                    return Ok(false);
+                }
+            }
+            None if is_unboxed
+                && rf.field.module_path.is_none()
+                && rec_names.contains(rf.field.name.as_str()) =>
+            {
+                return Ok(false);
+            }
+            None => {}
+        }
+    }
+    Ok(true)
+}
+
 /// Checks that an expression appearing directly under a contractive constructor does not apply functions to `rec_names`.
 ///
 /// # Arguments
 /// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression [`TypeId`]s.
 /// * `expr_id` - Sub-expression [`ExprId`].
 /// * `rec_names` - Recursive names.
 ///
@@ -5288,6 +7851,8 @@ fn is_constructive_rec_rhs(
 /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
 fn expr_guarded_under_ctor(
     ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
     expr_id: ExprId,
     rec_names: &BTreeSet<String>,
 ) -> OlangResult<bool> {
@@ -5297,7 +7862,7 @@ fn expr_guarded_under_ctor(
     ) {
         return Ok(true);
     }
-    is_constructive_rec_rhs(ast, expr_id, rec_names)
+    is_constructive_rec_rhs(ast, arena, expr_types, expr_id, rec_names)
 }
 
 /// Checks whether `expr_id` references any identifier in `rec_names` (respecting local shadowing).
@@ -5324,11 +7889,11 @@ fn expr_mentions_rec(
         Expr::Ident(qv) => {
             Ok(qv.module_path.is_none() && rec_names.contains(&value_name_key(&qv.name)))
         }
-        Expr::Constant(_)
-        | Expr::NewInstance(_)
-        | Expr::PackModule { .. }
-        | Expr::Extension { .. }
-        | Expr::ImmediateObject(_) => Ok(false),
+        Expr::Constant(_) | Expr::NewInstance(_) | Expr::Extension { .. } => Ok(false),
+        Expr::PackModule { expr, .. } => mod_expr_mentions_rec(ast, *expr, rec_names),
+        Expr::ImmediateObject(obody) => object_body_mentions_rec(ast, obody, rec_names),
+        Expr::LetLocalItem { item, body } => Ok(local_item_mentions_rec(ast, item, rec_names)?
+            || expr_mentions_rec(ast, *body, rec_names)?),
         Expr::Apply { func, args } => Ok(expr_mentions_rec(ast, *func, rec_names)?
             || any_expr_mentions_rec(ast, args.iter().map(|a| a.expr), rec_names)?),
         Expr::Sequence { first, second }
@@ -5395,7 +7960,6 @@ fn expr_mentions_rec(
         | Expr::Coerce { expr: e, .. }
         | Expr::SendMethod { recv: e, .. }
         | Expr::SetInstVar { value: e, .. }
-        | Expr::LetLocalItem { body: e, .. }
         | Expr::Assert(e)
         | Expr::Lazy(e)
         | Expr::Attributed { expr: e, .. } => expr_mentions_rec(ast, *e, rec_names),
@@ -5412,6 +7976,349 @@ fn expr_mentions_rec(
             body,
             ..
         } => expr_mentions_rec_in_for(ast, var.as_ref(), (*start, *finish, *body), rec_names),
+    }
+}
+
+/// Checks whether a [`LocalDeclItem`] mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `item` - [`LocalDeclItem`].
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if `item` mentions any name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn local_item_mentions_rec(
+    ast: &AstArena,
+    item: &LocalDeclItem,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    match item {
+        LocalDeclItem::Module(mb) => mod_expr_mentions_rec(ast, mb.expr, rec_names),
+        LocalDeclItem::Open { expr, .. } => mod_expr_mentions_rec(ast, *expr, rec_names),
+        LocalDeclItem::Class(cdecls) => {
+            for cd in cdecls {
+                if class_decl_mentions_rec(ast, cd, rec_names)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        LocalDeclItem::Type { .. }
+        | LocalDeclItem::ModuleType { .. }
+        | LocalDeclItem::ClassType(_)
+        | LocalDeclItem::Exception(_) => Ok(false),
+    }
+}
+
+/// Checks whether a [`ModExprId`] mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `me_id` - [`ModExprId`].
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if `me_id` mentions any unshadowed name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn mod_expr_mentions_rec(
+    ast: &AstArena,
+    me_id: ModExprId,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    match &ast.get(me_id)?.kind {
+        ModExpr::Path(_) | ModExpr::Extension { .. } => Ok(false),
+        ModExpr::Functor { body, .. } | ModExpr::Constraint { expr: body, .. } => {
+            mod_expr_mentions_rec(ast, *body, rec_names)
+        }
+        ModExpr::Apply { functor, arg } => Ok(mod_expr_mentions_rec(ast, *functor, rec_names)?
+            || match arg {
+                Some(a) => mod_expr_mentions_rec(ast, *a, rec_names)?,
+                None => false,
+            }),
+        ModExpr::Unpack { expr, .. } => expr_mentions_rec(ast, *expr, rec_names),
+        ModExpr::Struct(items) => struct_items_mention_rec(ast, items, rec_names),
+    }
+}
+
+/// Checks whether a structure item sequence mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `items` - Slice of [`olang_types::compiler::StructItemId`]s.
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if any item mentions an unshadowed name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn struct_items_mention_rec(
+    ast: &AstArena,
+    items: &[olang_types::compiler::StructItemId],
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    let mut active = rec_names.clone();
+    for &it in items {
+        if active.is_empty() {
+            return Ok(false);
+        }
+        match &ast.get(it)?.kind {
+            StructItem::Eval(e) => {
+                if expr_mentions_rec(ast, *e, &active)? {
+                    return Ok(true);
+                }
+            }
+            StructItem::Value {
+                rec_flag, bindings, ..
+            } => {
+                let mut bound = BTreeSet::new();
+                for b in bindings {
+                    collect_pat_var_names(ast, b.pat, &mut bound)?;
+                }
+                if *rec_flag == RecFlag::Recursive {
+                    for k in &bound {
+                        active.remove(k);
+                    }
+                }
+                for b in bindings {
+                    let mut pvars = BTreeSet::new();
+                    for p in &b.params {
+                        if let FuncParam::Val { pat, .. } = p {
+                            collect_pat_var_names(ast, *pat, &mut pvars)?;
+                        }
+                    }
+                    let sub: BTreeSet<String> = active.difference(&pvars).cloned().collect();
+                    if expr_mentions_rec(ast, b.expr, &sub)? {
+                        return Ok(true);
+                    }
+                }
+                if *rec_flag == RecFlag::NonRecursive {
+                    for k in &bound {
+                        active.remove(k);
+                    }
+                }
+            }
+            StructItem::Module(mb) => {
+                if mod_expr_mentions_rec(ast, mb.expr, &active)? {
+                    return Ok(true);
+                }
+            }
+            StructItem::RecModule(rbs) => {
+                for rb in rbs {
+                    if mod_expr_mentions_rec(ast, rb.expr, &active)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            StructItem::Include(me) | StructItem::Open { expr: me, .. } => {
+                if mod_expr_mentions_rec(ast, *me, &active)? {
+                    return Ok(true);
+                }
+            }
+            StructItem::Class(cdecls) => {
+                for cd in cdecls {
+                    if class_decl_mentions_rec(ast, cd, &active)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            StructItem::External(_)
+            | StructItem::Type { .. }
+            | StructItem::TypeExt(_)
+            | StructItem::Exception(_)
+            | StructItem::ModuleType { .. }
+            | StructItem::ClassType(_)
+            | StructItem::FloatingAttr(_)
+            | StructItem::Extension { .. } => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether a [`ClassDecl`] mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `cd` - [`ClassDecl`].
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if `cd` mentions an unshadowed name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn class_decl_mentions_rec(
+    ast: &AstArena,
+    cd: &ClassDecl,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    let mut active = rec_names.clone();
+    for p in &cd.term_params {
+        if let FuncParam::Val { pat, default, .. } = p {
+            if let Some(def_e) = default
+                && expr_mentions_rec(ast, *def_e, &active)?
+            {
+                return Ok(true);
+            }
+            let mut pvars = BTreeSet::new();
+            collect_pat_var_names(ast, *pat, &mut pvars)?;
+            for k in pvars {
+                active.remove(&k);
+            }
+        }
+    }
+    class_expr_mentions_rec(ast, cd.body, &active)
+}
+
+/// Checks whether a [`ClassExprId`] mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `ce_id` - [`ClassExprId`].
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if `ce_id` mentions an unshadowed name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn class_expr_mentions_rec(
+    ast: &AstArena,
+    ce_id: ClassExprId,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    match &ast.get(ce_id)?.kind {
+        ClassExpr::Path { .. } | ClassExpr::Extension { .. } => Ok(false),
+        ClassExpr::Structure(obody) => object_body_mentions_rec(ast, obody, rec_names),
+        ClassExpr::Constraint { class_expr, .. } => {
+            class_expr_mentions_rec(ast, *class_expr, rec_names)
+        }
+        ClassExpr::Apply { class_expr, args } => {
+            Ok(class_expr_mentions_rec(ast, *class_expr, rec_names)?
+                || any_expr_mentions_rec(ast, args.iter().map(|a| a.expr), rec_names)?)
+        }
+        ClassExpr::Fun { param, body } => {
+            let mut active = rec_names.clone();
+            if let FuncParam::Val { pat, default, .. } = param {
+                if let Some(def_e) = default
+                    && expr_mentions_rec(ast, *def_e, &active)?
+                {
+                    return Ok(true);
+                }
+                let mut pvars = BTreeSet::new();
+                collect_pat_var_names(ast, *pat, &mut pvars)?;
+                for k in pvars {
+                    active.remove(&k);
+                }
+            }
+            class_expr_mentions_rec(ast, *body, &active)
+        }
+        ClassExpr::Let {
+            rec_flag,
+            bindings,
+            body,
+        } => {
+            let mut shadowed = BTreeSet::new();
+            for b in bindings {
+                collect_pat_var_names(ast, b.pat, &mut shadowed)?;
+            }
+            let filtered: BTreeSet<String> = rec_names.difference(&shadowed).cloned().collect();
+            let rhs_names = if *rec_flag == RecFlag::Recursive {
+                &filtered
+            } else {
+                rec_names
+            };
+            for b in bindings {
+                let mut pvars = BTreeSet::new();
+                for p in &b.params {
+                    if let FuncParam::Val { pat, .. } = p {
+                        collect_pat_var_names(ast, *pat, &mut pvars)?;
+                    }
+                }
+                let sub: BTreeSet<String> = rhs_names.difference(&pvars).cloned().collect();
+                if expr_mentions_rec(ast, b.expr, &sub)? {
+                    return Ok(true);
+                }
+            }
+            class_expr_mentions_rec(ast, *body, &filtered)
+        }
+    }
+}
+
+/// Checks whether an immediate [`ObjectBody`] mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `obody` - [`ObjectBody`].
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if any field or initializer mentions an unshadowed name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn object_body_mentions_rec(
+    ast: &AstArena,
+    obody: &ObjectBody,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    let mut active = rec_names.clone();
+    if let Some(sp) = obody.self_pat {
+        let mut svars = BTreeSet::new();
+        collect_pat_var_names(ast, sp, &mut svars)?;
+        for k in svars {
+            active.remove(&k);
+        }
+    }
+    for f in &obody.fields {
+        if class_field_mentions_rec(ast, f, &active)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Checks whether a [`ClassField`] mentions any unshadowed identifier in `rec_names`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `field` - [`ClassField`].
+/// * `rec_names` - Active recursive names.
+///
+/// # Returns
+/// `Ok(true)` if `field` mentions an unshadowed name in `rec_names`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn class_field_mentions_rec(
+    ast: &AstArena,
+    field: &ClassField,
+    rec_names: &BTreeSet<String>,
+) -> OlangResult<bool> {
+    match field {
+        ClassField::Inherit { class_expr, .. } => {
+            class_expr_mentions_rec(ast, *class_expr, rec_names)
+        }
+        ClassField::Val { init: Some(e), .. } | ClassField::Initializer(e) => {
+            expr_mentions_rec(ast, *e, rec_names)
+        }
+        ClassField::Method {
+            params,
+            body: Some(e),
+            ..
+        } => expr_mentions_rec_in_fun(ast, params, *e, rec_names),
+        ClassField::Attributed { field: sub, .. } => class_field_mentions_rec(ast, sub, rec_names),
+        ClassField::Val { init: None, .. }
+        | ClassField::Method { body: None, .. }
+        | ClassField::Constraint(..)
+        | ClassField::FloatingAttr(_)
+        | ClassField::Extension { .. } => Ok(false),
     }
 }
 
@@ -5681,345 +8588,6 @@ fn expr_mentions_rec_in_for(
     expr_mentions_rec(ast, body, &filtered)
 }
 
-/// Expands transparent type aliases (`format`, `format4`, `format6`) until reaching the underlying head [`TypeId`].
-///
-/// # Arguments
-/// * `arena` - Mutable [`TypeArena`].
-/// * `ty` - Candidate [`TypeId`].
-///
-/// # Returns
-/// Alias-expanded representative [`TypeId`].
-///
-/// # Errors
-/// Returns [`OlangError`] on invalid arena handles.
-fn peel_type_aliases(arena: &mut TypeArena, mut ty: TypeId) -> OlangResult<TypeId> {
-    for _ in 0..16 {
-        let root = arena.repr(ty)?;
-        if let Ty::Constr { stamp, args, .. } = arena.get(root)?.clone()
-            && let Some(expanded) = arena.expand_manifest(stamp, &args)?
-        {
-            ty = expanded;
-        } else {
-            break;
-        }
-    }
-    arena.repr(ty)
-}
-
-/// Extracts the 6 type arguments `[a, b, c, d, e, f]` if `exp_ty` has the `CamlinternalFormatBasics.format6` shape.
-///
-/// # Arguments
-/// * `arena` - Mutable [`TypeArena`] to inspect and expand aliases in.
-/// * `exp_ty` - Candidate expected [`TypeId`].
-///
-/// # Returns
-/// `Ok(Some([a, b, c, d, e, f]))` when `exp_ty` expands to `(('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string`.
-///
-/// # Errors
-/// Returns [`OlangError`] on invalid arena handles.
-fn extract_format6_params(
-    arena: &mut TypeArena,
-    exp_ty: TypeId,
-) -> OlangResult<Option<[TypeId; 6]>> {
-    let root = peel_type_aliases(arena, exp_ty)?;
-    let Ty::Tuple(outer) = arena.get(root)?.clone() else {
-        return Ok(None);
-    };
-    let [(_, pair_id), (_, str_id)] = outer.as_slice() else {
-        return Ok(None);
-    };
-    let str_root = peel_type_aliases(arena, *str_id)?;
-    if !matches!(arena.get(str_root)?, Ty::Prim(PrimTy::String)) {
-        return Ok(None);
-    }
-    let pair_root = peel_type_aliases(arena, *pair_id)?;
-    let Ty::Tuple(inner) = arena.get(pair_root)?.clone() else {
-        return Ok(None);
-    };
-    let [(_, opt_id), _] = inner.as_slice() else {
-        return Ok(None);
-    };
-    let opt_root = peel_type_aliases(arena, *opt_id)?;
-    let Ty::Constr { stamp, args, .. } = arena.get(opt_root)?.clone() else {
-        return Ok(None);
-    };
-    if stamp != builtin_stamps::OPTION {
-        return Ok(None);
-    }
-    let mut cur = args.first().copied().unwrap_or(opt_root);
-    let mut extracted = [cur; 6];
-    for slot in &mut extracted {
-        let step_root = peel_type_aliases(arena, cur)?;
-        let Ty::Arrow {
-            label: ParamLabel::Nolabel,
-            domain,
-            codomain,
-        } = arena.get(step_root)?.clone()
-        else {
-            return Ok(None);
-        };
-        *slot = domain;
-        cur = codomain;
-    }
-    let tail_root = peel_type_aliases(arena, cur)?;
-    if matches!(arena.get(tail_root)?, Ty::Prim(PrimTy::Unit)) {
-        Ok(Some(extracted))
-    } else {
-        Ok(None)
-    }
-}
-
-/// Parsed flags and post-width byte index for one OCaml `%` format conversion specifier.
-#[derive(Clone, Copy, Debug)]
-struct FormatSpecFlags {
-    /// Byte index of the conversion character after flags, width, and precision.
-    next_idx: usize,
-    /// Whether `%_` suppresses pushing value argument types (`Scanf`).
-    ignored: bool,
-    /// Whether `%b` carries `#`, `+`, ` `, or `0` integer flags (`%#b` binary integer).
-    is_int_binary: bool,
-}
-
-/// Bundled conversion-byte input passed to `TypeChecker::push_format_conv_arg`.
-#[derive(Clone, Copy)]
-struct FormatConvInput<'a> {
-    /// Full format string bytes.
-    bytes: &'a [u8],
-    /// Index of `conv` in `bytes`.
-    idx: usize,
-    /// Conversion specifier byte.
-    conv: u8,
-    /// Parsed [`FormatSpecFlags`].
-    flags: FormatSpecFlags,
-}
-
-/// Parses optional OCaml format flags, dynamic/static field width, and `.precision`, pushing `int` args for `*`.
-///
-/// # Arguments
-/// * `arena` - Mutable [`TypeArena`].
-/// * `bytes` - Format string bytes.
-/// * `start` - Byte index right after `%`.
-/// * `args` - Output argument [`TypeId`] accumulator.
-///
-/// # Returns
-/// [`FormatSpecFlags`] containing the conversion byte index and flag summary.
-fn parse_format_flags_and_width(
-    arena: &mut TypeArena,
-    bytes: &[u8],
-    start: usize,
-    args: &mut Vec<TypeId>,
-) -> FormatSpecFlags {
-    let mut i = start;
-    let ignored = if bytes.get(i) == Some(&b'_') {
-        i = i.saturating_add(1);
-        true
-    } else {
-        false
-    };
-    let mut is_int_binary = false;
-    while let Some(&b) = bytes.get(i) {
-        match b {
-            b'#' | b'+' | b' ' | b'0' => {
-                is_int_binary = true;
-                i = i.saturating_add(1);
-            }
-            b'-' => {
-                i = i.saturating_add(1);
-            }
-            _ => break,
-        }
-    }
-    if bytes.get(i) == Some(&b'*') {
-        if !ignored {
-            args.push(arena.alloc(Ty::Prim(PrimTy::Int)));
-        }
-        i = i.saturating_add(1);
-    } else {
-        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-            i = i.saturating_add(1);
-        }
-    }
-    if bytes.get(i) == Some(&b'.') {
-        i = i.saturating_add(1);
-        if bytes.get(i) == Some(&b'*') {
-            if !ignored {
-                args.push(arena.alloc(Ty::Prim(PrimTy::Int)));
-            }
-            i = i.saturating_add(1);
-        } else {
-            while bytes.get(i).is_some_and(u8::is_ascii_digit) {
-                i = i.saturating_add(1);
-            }
-        }
-    }
-    FormatSpecFlags {
-        next_idx: i,
-        ignored,
-        is_int_binary,
-    }
-}
-
-/// Builds an [`OlangError::FormatStringInvalid`] at `span`.
-///
-/// # Arguments
-/// * `source_map` - [`SourceMap`] for resolving line/column.
-/// * `span` - Format string [`SourceSpan`].
-/// * `reason` - Detailed error explanation.
-///
-/// # Returns
-/// [`OlangError::FormatStringInvalid`].
-fn format_str_err(
-    source_map: &SourceMap,
-    span: SourceSpan,
-    reason: impl Into<String>,
-) -> OlangError {
-    let loc = source_map.resolve_offset(span.start());
-    OlangError::FormatStringInvalid {
-        file: loc.file,
-        line: loc.line.get(),
-        column: loc.column.get(),
-        reason: reason.into(),
-    }
-}
-
-/// Validates `%l<c>`, `%L<c>`, or `%n<c>` boxed-integer conversion specifiers.
-///
-/// # Arguments
-/// * `bytes` - Format string bytes.
-/// * `idx` - Index of `l`, `L`, or `n`.
-/// * `conv` - Length modifier byte (`b'l'`, `b'L'`, or `b'n'`).
-/// * `source_map` - [`SourceMap`].
-/// * `span` - Format string [`SourceSpan`].
-///
-/// # Returns
-/// Corresponding [`PrimTy`] (`Int32`, `Int64`, or `Nativeint`).
-///
-/// # Errors
-/// Returns [`OlangError::FormatStringInvalid`] if truncated or followed by a non-integer conversion char.
-fn validate_boxed_int_format_conv(
-    bytes: &[u8],
-    idx: usize,
-    conv: u8,
-    source_map: &SourceMap,
-    span: SourceSpan,
-) -> OlangResult<PrimTy> {
-    let Some(&sub) = bytes.get(idx.saturating_add(1)) else {
-        return Err(format_str_err(
-            source_map,
-            span,
-            "truncated boxed-integer length modifier in format string",
-        ));
-    };
-    if !matches!(sub, b'd' | b'i' | b'u' | b'x' | b'X' | b'o' | b'b') {
-        return Err(format_str_err(
-            source_map,
-            span,
-            format!(
-                "invalid integer conversion '%{}{}'",
-                char::from(conv),
-                char::from(sub)
-            ),
-        ));
-    }
-    Ok(match conv {
-        b'l' => PrimTy::Int32,
-        b'L' => PrimTy::Int64,
-        _ => PrimTy::Nativeint,
-    })
-}
-
-/// Scans past a `%[...]` character set starting right after `[`, returning the byte index after `]`.
-///
-/// # Arguments
-/// * `bytes` - Format string bytes.
-/// * `start` - Byte index right after `[`.
-/// * `source_map` - [`SourceMap`].
-/// * `span` - Format string [`SourceSpan`].
-///
-/// # Returns
-/// Byte index immediately after the closing `]`.
-///
-/// # Errors
-/// Returns [`OlangError::FormatStringInvalid`] if `[` is not closed by `]`.
-fn scan_format_charset_end(
-    bytes: &[u8],
-    start: usize,
-    source_map: &SourceMap,
-    span: SourceSpan,
-) -> OlangResult<usize> {
-    let mut i = start;
-    if bytes.get(i) == Some(&b'^') {
-        i = i.saturating_add(1);
-    }
-    if matches!(bytes.get(i), Some(b']' | b'-')) {
-        i = i.saturating_add(1);
-    }
-    while let Some(&ch) = bytes.get(i) {
-        if ch == b']' {
-            return Ok(i.saturating_add(1));
-        }
-        i = i.saturating_add(1);
-    }
-    Err(format_str_err(
-        source_map,
-        span,
-        "unclosed '%[...]' character set in format string",
-    ))
-}
-
-/// Finds the matching `%)` closing a `%(...%)` meta-format specification starting at `start`.
-///
-/// # Arguments
-/// * `bytes` - Format string bytes.
-/// * `start` - Byte index right after `%(`.
-/// * `source_map` - [`SourceMap`].
-/// * `span` - Format string [`SourceSpan`].
-///
-/// # Returns
-/// Pair `(close_pct_idx, after_close_idx)`.
-///
-/// # Errors
-/// Returns [`OlangError::FormatStringInvalid`] if `%(...%)` is unclosed.
-fn find_meta_format_close(
-    bytes: &[u8],
-    start: usize,
-    source_map: &SourceMap,
-    span: SourceSpan,
-) -> OlangResult<(usize, usize)> {
-    let mut i = start;
-    let mut depth: u32 = 1;
-    while let Some(&ch) = bytes.get(i) {
-        if ch == b'%' {
-            match bytes.get(i.saturating_add(1)).copied() {
-                Some(b'%') => {
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                Some(b'(') => {
-                    depth = depth.saturating_add(1);
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                Some(b')') => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        return Ok((i, i.saturating_add(2)));
-                    }
-                    i = i.saturating_add(2);
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        i = i.saturating_add(1);
-    }
-    Err(format_str_err(
-        source_map,
-        span,
-        "unclosed '%(...%)' meta-format specification",
-    ))
-}
-
 /// Records top-level unguarded constructor patterns into `covered_top_ctors` for `.` refutation checking.
 ///
 /// # Arguments
@@ -6086,19 +8654,57 @@ fn ensure_unique_group_var(
     Ok(())
 }
 
-/// Extracts a string literal from an [`AttrPayload::Expr`] if present (e.g. `[%ocaml.error "msg"]`).
+/// Extracts a string literal from an [`AttrPayload::Expr`] or single-eval [`AttrPayload::Structure`].
 ///
 /// # Arguments
 /// * `ast` - Surface [`AstArena`].
 /// * `payload` - [`AttrPayload`].
 ///
 /// # Returns
-/// `Some(string)` when `payload` is a string or raw-string constant, else `None`.
-pub(crate) fn extract_attr_string_payload(ast: &AstArena, payload: &AttrPayload) -> Option<String> {
-    let AttrPayload::Expr(eid) = payload else {
-        return None;
-    };
-    if let Expr::Constant(c) = &ast.get(*eid).ok()?.kind {
+/// `Some(string)` when `payload` holds a string or raw-string constant, else `None`.
+#[must_use]
+pub fn extract_attr_string_payload(ast: &AstArena, payload: &AttrPayload) -> Option<String> {
+    let eid = extract_single_payload_expr(ast, payload)?;
+    extract_expr_string_const(ast, eid)
+}
+
+/// Extracts the inner [`ExprId`] from [`AttrPayload::Expr`] or a single-item [`AttrPayload::Structure`].
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `payload` - [`AttrPayload`].
+///
+/// # Returns
+/// `Some(ExprId)` if `payload` wraps one expression, else `None`.
+fn extract_single_payload_expr(ast: &AstArena, payload: &AttrPayload) -> Option<ExprId> {
+    match payload {
+        AttrPayload::Expr(eid) => Some(*eid),
+        AttrPayload::Structure(items) => {
+            if let [single] = items.as_slice()
+                && let StructItem::Eval(eid) = ast.get(*single).ok()?.kind
+            {
+                Some(eid)
+            } else {
+                None
+            }
+        }
+        AttrPayload::Empty
+        | AttrPayload::Signature(_)
+        | AttrPayload::Type(_)
+        | AttrPayload::Pattern { .. } => None,
+    }
+}
+
+/// Extracts a string constant from `eid` if it is a string or raw-string literal.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `eid` - Candidate [`ExprId`].
+///
+/// # Returns
+/// `Some(String)` if `eid` is a string constant.
+fn extract_expr_string_const(ast: &AstArena, eid: ExprId) -> Option<String> {
+    if let Expr::Constant(c) = &ast.get(eid).ok()?.kind {
         match c {
             Constant::String(bytes) => Some(String::from_utf8_lossy(bytes).into_owned()),
             Constant::RawString { body, .. } => Some(body.clone()),
@@ -6111,6 +8717,760 @@ pub(crate) fn extract_attr_string_payload(ast: &AstArena, payload: &AttrPayload)
     } else {
         None
     }
+}
+
+/// Extracts `(alert_category, message)` from `[@@alert unsafe "msg"]` or `[@@alert unsafe]`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `payload` - [`AttrPayload`].
+///
+/// # Returns
+/// `Some((category, message))` if `payload` encodes an alert identifier and optional string message.
+fn extract_alert_attr_payload(ast: &AstArena, payload: &AttrPayload) -> Option<(String, String)> {
+    let eid = extract_single_payload_expr(ast, payload)?;
+    match &ast.get(eid).ok()?.kind {
+        Expr::Ident(qv) => qv
+            .module_path
+            .is_none()
+            .then(|| (value_name_key(&qv.name), String::new())),
+        Expr::Apply { func, args } => {
+            if let Expr::Ident(qv) = &ast.get(*func).ok()?.kind
+                && qv.module_path.is_none()
+            {
+                let msg = args
+                    .first()
+                    .and_then(|ca| extract_expr_string_const(ast, ca.expr))
+                    .unwrap_or_default();
+                Some((value_name_key(&qv.name), msg))
+            } else {
+                None
+            }
+        }
+        Expr::Constant(_)
+        | Expr::Let { .. }
+        | Expr::LetOp { .. }
+        | Expr::LetLocalItem { .. }
+        | Expr::Function(_)
+        | Expr::Match { .. }
+        | Expr::Try { .. }
+        | Expr::Tuple(_)
+        | Expr::Construct { .. }
+        | Expr::PolyVariant { .. }
+        | Expr::Record { .. }
+        | Expr::Field { .. }
+        | Expr::SetField { .. }
+        | Expr::Index { .. }
+        | Expr::AtomicLoc { .. }
+        | Expr::Array { .. }
+        | Expr::IfThenElse { .. }
+        | Expr::Sequence { .. }
+        | Expr::While { .. }
+        | Expr::For { .. }
+        | Expr::Constraint { .. }
+        | Expr::Coerce { .. }
+        | Expr::SendMethod { .. }
+        | Expr::NewInstance(_)
+        | Expr::SetInstVar { .. }
+        | Expr::CloneObject(_)
+        | Expr::ImmediateObject(_)
+        | Expr::PackModule { .. }
+        | Expr::Assert(_)
+        | Expr::Lazy(_)
+        | Expr::Extension { .. }
+        | Expr::Attributed { .. } => None,
+    }
+}
+
+/// Evaluates `[@tailcall]`, `[@tailcall true]`, or `[@tailcall false]` payload expectation.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `payload` - [`AttrPayload`].
+///
+/// # Returns
+/// `false` iff `payload` explicitly passes boolean `false`; `true` otherwise.
+fn extract_tailcall_bool_payload(ast: &AstArena, payload: &AttrPayload) -> bool {
+    !extract_single_payload_expr(ast, payload)
+        .and_then(|eid| ast.get(eid).ok())
+        .is_some_and(|node| matches!(node.kind, Expr::Constant(Constant::Bool(BoolLit::False))))
+}
+
+/// Collects all [`Attribute`]s attached along the root spine of `pat_id` (`AstNode::attrs` + `Pattern::Attributed`).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `pat_id` - Inspected [`PatId`].
+///
+/// # Returns
+/// Flattened [`Attribute`] list.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid [`PatId`] handles.
+fn collect_pattern_attrs(ast: &AstArena, pat_id: PatId) -> OlangResult<Vec<Attribute>> {
+    let node = ast.get(pat_id)?;
+    let mut out = node.attrs.clone();
+    match &node.kind {
+        Pattern::Attributed { pat, attrs } => {
+            out.extend(attrs.iter().cloned());
+            out.extend(collect_pattern_attrs(ast, *pat)?);
+        }
+        Pattern::Constraint { pat, .. } => {
+            out.extend(collect_pattern_attrs(ast, *pat)?);
+        }
+        Pattern::Any
+        | Pattern::Var(_)
+        | Pattern::Alias { .. }
+        | Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::Tuple { .. }
+        | Pattern::Construct { .. }
+        | Pattern::PolyVariant { .. }
+        | Pattern::Record { .. }
+        | Pattern::Array { .. }
+        | Pattern::Or { .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::Lazy(_)
+        | Pattern::UnpackModule { .. }
+        | Pattern::Exception(_)
+        | Pattern::Effect { .. }
+        | Pattern::Open { .. }
+        | Pattern::Extension { .. } => {}
+    }
+    Ok(out)
+}
+
+/// Checks whether a function body `body_id` syntactically supplies a subsequent positional parameter (`fun x -> ...` or `function ...`).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `body_id` - Function body [`ExprId`].
+///
+/// # Returns
+/// `Ok(true)` if `body_id` immediately abstracts a positional argument.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid [`ExprId`] handles.
+fn body_supplies_positional_param(ast: &AstArena, body_id: ExprId) -> OlangResult<bool> {
+    let node = ast.get(body_id)?;
+    match &node.kind {
+        Expr::Function(FunctionExpr::Cases(_)) => Ok(true),
+        Expr::Function(FunctionExpr::Fun { params, body, .. }) => {
+            if params.iter().any(|p| {
+                matches!(
+                    p,
+                    FuncParam::Val {
+                        label: ParamLabel::Nolabel,
+                        ..
+                    } | FuncParam::Module { .. }
+                )
+            }) {
+                return Ok(true);
+            }
+            body_supplies_positional_param(ast, *body)
+        }
+        Expr::Attributed { expr, .. } | Expr::Constraint { expr, .. } => {
+            body_supplies_positional_param(ast, *expr)
+        }
+        Expr::Ident(_)
+        | Expr::Constant(_)
+        | Expr::Let { .. }
+        | Expr::LetOp { .. }
+        | Expr::LetLocalItem { .. }
+        | Expr::Apply { .. }
+        | Expr::Match { .. }
+        | Expr::Try { .. }
+        | Expr::Tuple(_)
+        | Expr::Construct { .. }
+        | Expr::PolyVariant { .. }
+        | Expr::Record { .. }
+        | Expr::Field { .. }
+        | Expr::SetField { .. }
+        | Expr::Index { .. }
+        | Expr::AtomicLoc { .. }
+        | Expr::Array { .. }
+        | Expr::IfThenElse { .. }
+        | Expr::Sequence { .. }
+        | Expr::While { .. }
+        | Expr::For { .. }
+        | Expr::Coerce { .. }
+        | Expr::SendMethod { .. }
+        | Expr::NewInstance(_)
+        | Expr::SetInstVar { .. }
+        | Expr::CloneObject(_)
+        | Expr::ImmediateObject(_)
+        | Expr::PackModule { .. }
+        | Expr::Assert(_)
+        | Expr::Lazy(_)
+        | Expr::Extension { .. } => Ok(false),
+    }
+}
+
+/// Computes the arrow arity of a diverging polymorphic [`TypeScheme`] (e.g. `raise : exn -> 'a` -> `Some(1)`),
+/// returning `Some(arity)` iff the return type is a quantified variable `'r` absent from all parameter domains.
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `scheme` - Candidate [`TypeScheme`].
+///
+/// # Returns
+/// `Ok(Some(arity))` for diverging schemes (`arity >= 1`), else `Ok(None)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn diverging_scheme_arity(arena: &TypeArena, scheme: &TypeScheme) -> OlangResult<Option<usize>> {
+    if scheme.vars.is_empty() {
+        return Ok(None);
+    }
+    let mut domains = Vec::new();
+    let mut cursor = scheme.body;
+    loop {
+        let root = arena.peel_head_type(cursor);
+        match arena.get(root)? {
+            Ty::Arrow {
+                domain, codomain, ..
+            } => {
+                domains.push(*domain);
+                cursor = *codomain;
+            }
+            Ty::Var(ret_v) => {
+                if !domains.is_empty() && scheme.vars.contains(ret_v) {
+                    let mut dom_vars = BTreeSet::new();
+                    for d in domains.iter().copied() {
+                        collect_free_type_vars(arena, d, &mut dom_vars, &mut BTreeSet::new())?;
+                    }
+                    if !dom_vars.contains(ret_v) {
+                        return Ok(Some(domains.len()));
+                    }
+                }
+                return Ok(None);
+            }
+            Ty::Prim(_)
+            | Ty::Tuple(_)
+            | Ty::ModArrow { .. }
+            | Ty::Constr { .. }
+            | Ty::Skolem(_)
+            | Ty::Poly(_)
+            | Ty::PolyVariant(_)
+            | Ty::Object(_)
+            | Ty::Package { .. } => return Ok(None),
+        }
+    }
+}
+
+/// Collects all [`TypeVarId`]s reachable inside `ty`.
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `ty` - Root [`TypeId`].
+/// * `out` - Destination [`TypeVarId`] set.
+/// * `visited` - Cycle guard set.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn collect_free_type_vars(
+    arena: &TypeArena,
+    ty: TypeId,
+    out: &mut BTreeSet<TypeVarId>,
+    visited: &mut BTreeSet<TypeId>,
+) -> OlangResult<()> {
+    let root = arena.repr(ty)?;
+    if !visited.insert(root) {
+        return Ok(());
+    }
+    match arena.get(root)?.clone() {
+        Ty::Var(v) => {
+            out.insert(v);
+        }
+        Ty::Prim(_) | Ty::Skolem(_) => {}
+        Ty::Tuple(items) => {
+            for (_, s) in items {
+                collect_free_type_vars(arena, s, out, visited)?;
+            }
+        }
+        Ty::Arrow {
+            domain, codomain, ..
+        } => {
+            collect_free_type_vars(arena, domain, out, visited)?;
+            collect_free_type_vars(arena, codomain, out, visited)?;
+        }
+        Ty::ModArrow { codomain, .. } => {
+            collect_free_type_vars(arena, codomain, out, visited)?;
+        }
+        Ty::Constr { args, .. } => {
+            for a in args {
+                collect_free_type_vars(arena, a, out, visited)?;
+            }
+        }
+        Ty::Poly(sc) => collect_free_type_vars(arena, sc.body, out, visited)?,
+        Ty::PolyVariant(rid) => {
+            for spec in arena.repr_poly_row(rid)?.1.tags.values() {
+                match spec {
+                    PolyTagSpec::Nullary => {}
+                    PolyTagSpec::Single(p) => collect_free_type_vars(arena, *p, out, visited)?,
+                    PolyTagSpec::Conjunctive { payloads, .. } => {
+                        for p in payloads {
+                            collect_free_type_vars(arena, *p, out, visited)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ty::Object(oid) => {
+            for entry in arena.repr_obj_row(oid)?.1.methods.values() {
+                collect_free_type_vars(arena, entry.ty, out, visited)?;
+            }
+        }
+        Ty::Package { constraints, .. } => {
+            for (_, ct) in constraints {
+                collect_free_type_vars(arena, ct, out, visited)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Extracted parameter slots and final return type of a pure all-labeled function spine.
+struct PureLabeledSpine {
+    /// Ordered `(label_name, domain_ty)` parameter slots along the labeled arrow spine.
+    slots: Vec<(String, TypeId)>,
+    /// Terminal concrete non-arrow return [`TypeId`].
+    ret_ty: TypeId,
+}
+
+/// Checks if `fn_ty` is a pure all-labeled function spine eligible for `W6` (`labels-omitted`).
+///
+/// Matches `~l1:t1 -> ... -> ~lk:tk -> ret` where `k == arg_count >= 1`, zero positional
+/// parameters exist, and `ret` is a concrete non-arrow/non-var type.
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `fn_ty` - Callee [`TypeId`].
+/// * `arg_count` - Number of positional arguments at the call site.
+///
+/// # Returns
+/// `Ok(Some(PureLabeledSpine))` when `fn_ty` is a pure labeled spine of length `arg_count`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn extract_pure_labeled_total_spine(
+    arena: &TypeArena,
+    fn_ty: TypeId,
+    arg_count: usize,
+) -> OlangResult<Option<PureLabeledSpine>> {
+    let mut slots = Vec::with_capacity(arg_count);
+    let mut cursor = fn_ty;
+    loop {
+        let root = arena.peel_head_type(cursor);
+        match arena.get(root)? {
+            Ty::Arrow {
+                label: ParamLabel::Labeled(lbl),
+                domain,
+                codomain,
+            } => {
+                slots.push((lbl.as_str().to_owned(), *domain));
+                cursor = *codomain;
+            }
+            Ty::Arrow {
+                label: ParamLabel::Optional(_),
+                codomain,
+                ..
+            } => {
+                cursor = *codomain;
+            }
+            Ty::Arrow {
+                label: ParamLabel::Nolabel,
+                ..
+            }
+            | Ty::ModArrow { .. }
+            | Ty::Var(_) => return Ok(None),
+            Ty::Prim(_)
+            | Ty::Tuple(_)
+            | Ty::Constr { .. }
+            | Ty::Skolem(_)
+            | Ty::Poly(_)
+            | Ty::PolyVariant(_)
+            | Ty::Object(_)
+            | Ty::Package { .. } => {
+                if slots.len() == arg_count {
+                    return Ok(Some(PureLabeledSpine {
+                        slots,
+                        ret_ty: root,
+                    }));
+                }
+                return Ok(None);
+            }
+        }
+    }
+}
+
+/// Checks whether `expr_id` contains at least one variant/list constructor application with an
+/// application sub-argument (for `W71` `unused-tmc-attribute`).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `expr_id` - Inspected [`ExprId`].
+///
+/// # Returns
+/// `Ok(true)` if a constructor wrapping a call exists inside `expr_id`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn expr_has_tmc_constructor_call(ast: &AstArena, expr_id: ExprId) -> OlangResult<bool> {
+    match &ast.get(expr_id)?.kind {
+        Expr::Construct { ctor, arg } => match ctor {
+            ConstructorHead::Cons(hd, tl) => {
+                Ok(expr_contains_apply(ast, *hd)? || expr_contains_apply(ast, *tl)?)
+            }
+            ConstructorHead::Named(_) => {
+                if let Some(a) = arg {
+                    Ok(expr_contains_apply(ast, *a)?)
+                } else {
+                    Ok(false)
+                }
+            }
+            ConstructorHead::Nil => Ok(false),
+        },
+        Expr::Function(FunctionExpr::Fun { body, .. })
+        | Expr::Let { body, .. }
+        | Expr::LetOp { body, .. }
+        | Expr::LetLocalItem { body, .. }
+        | Expr::Sequence { second: body, .. }
+        | Expr::Constraint { expr: body, .. }
+        | Expr::Attributed { expr: body, .. } => expr_has_tmc_constructor_call(ast, *body),
+        Expr::Function(FunctionExpr::Cases(arms)) | Expr::Match { arms, .. } => {
+            for arm in arms {
+                if let MatchRhs::Expr(rhs) = arm.rhs
+                    && expr_has_tmc_constructor_call(ast, rhs)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::IfThenElse {
+            then_br, else_br, ..
+        } => {
+            if expr_has_tmc_constructor_call(ast, *then_br)? {
+                return Ok(true);
+            }
+            if let Some(ebr) = else_br {
+                return expr_has_tmc_constructor_call(ast, *ebr);
+            }
+            Ok(false)
+        }
+        Expr::Tuple(items) => {
+            for (_, e) in items {
+                if expr_contains_apply(ast, *e)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::Record {
+            base: None, fields, ..
+        } => {
+            for rf in fields {
+                if let Some(ve) = rf.value
+                    && expr_contains_apply(ast, ve)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::Ident(_)
+        | Expr::Constant(_)
+        | Expr::Apply { .. }
+        | Expr::Try { .. }
+        | Expr::PolyVariant { .. }
+        | Expr::Record { base: Some(_), .. }
+        | Expr::Field { .. }
+        | Expr::SetField { .. }
+        | Expr::Index { .. }
+        | Expr::AtomicLoc { .. }
+        | Expr::Array { .. }
+        | Expr::While { .. }
+        | Expr::For { .. }
+        | Expr::Coerce { .. }
+        | Expr::SendMethod { .. }
+        | Expr::NewInstance(_)
+        | Expr::SetInstVar { .. }
+        | Expr::CloneObject(_)
+        | Expr::ImmediateObject(_)
+        | Expr::PackModule { .. }
+        | Expr::Assert(_)
+        | Expr::Lazy(_)
+        | Expr::Extension { .. } => Ok(false),
+    }
+}
+
+/// Checks whether `expr_id` contains an `Expr::Apply` node (either directly or inside a tuple/record argument).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `expr_id` - Candidate [`ExprId`].
+///
+/// # Returns
+/// `Ok(true)` if an `Apply` exists in `expr_id`.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn expr_contains_apply(ast: &AstArena, expr_id: ExprId) -> OlangResult<bool> {
+    match &ast.get(expr_id)?.kind {
+        Expr::Apply { .. } => Ok(true),
+        Expr::Tuple(items) => {
+            for (_, e) in items {
+                if expr_contains_apply(ast, *e)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::Record { fields, .. } => {
+            for rf in fields {
+                if let Some(ve) = rf.value
+                    && expr_contains_apply(ast, ve)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::Attributed { expr, .. }
+        | Expr::Constraint { expr, .. }
+        | Expr::Coerce { expr, .. }
+        | Expr::Let { body: expr, .. }
+        | Expr::Sequence { second: expr, .. } => expr_contains_apply(ast, *expr),
+        Expr::Construct { ctor, arg } => match ctor {
+            ConstructorHead::Cons(hd, tl) => {
+                Ok(expr_contains_apply(ast, *hd)? || expr_contains_apply(ast, *tl)?)
+            }
+            ConstructorHead::Named(_) => arg.map_or(Ok(false), |a| expr_contains_apply(ast, a)),
+            ConstructorHead::Nil => Ok(false),
+        },
+        Expr::IfThenElse {
+            then_br, else_br, ..
+        } => {
+            if expr_contains_apply(ast, *then_br)? {
+                Ok(true)
+            } else {
+                else_br.map_or(Ok(false), |eb| expr_contains_apply(ast, eb))
+            }
+        }
+        Expr::Match { arms, .. } => {
+            for arm in arms {
+                if let MatchRhs::Expr(rhs) = arm.rhs
+                    && expr_contains_apply(ast, rhs)?
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Expr::Ident(_)
+        | Expr::Constant(_)
+        | Expr::LetOp { .. }
+        | Expr::LetLocalItem { .. }
+        | Expr::Function(_)
+        | Expr::Try { .. }
+        | Expr::PolyVariant { .. }
+        | Expr::Field { .. }
+        | Expr::SetField { .. }
+        | Expr::Index { .. }
+        | Expr::AtomicLoc { .. }
+        | Expr::Array { .. }
+        | Expr::While { .. }
+        | Expr::For { .. }
+        | Expr::SendMethod { .. }
+        | Expr::NewInstance(_)
+        | Expr::SetInstVar { .. }
+        | Expr::CloneObject(_)
+        | Expr::ImmediateObject(_)
+        | Expr::PackModule { .. }
+        | Expr::Assert(_)
+        | Expr::Lazy(_)
+        | Expr::Extension { .. } => Ok(false),
+    }
+}
+
+/// Collects pattern variables bound at different structural paths across `Pattern::Or` alternatives (`W57`).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `pat_id` - Root [`PatId`].
+///
+/// # Returns
+/// Sorted set of asymmetrically positioned or-pattern variable names.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn collect_asymmetric_or_vars(ast: &AstArena, pat_id: PatId) -> OlangResult<BTreeSet<String>> {
+    let mut out = BTreeSet::new();
+    collect_asymmetric_or_vars_inner(ast, pat_id, &mut out)?;
+    Ok(out)
+}
+
+/// Recursive helper collecting asymmetric `Or` pattern variables into `out`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `pat_id` - Current [`PatId`].
+/// * `out` - Destination variable name set.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn collect_asymmetric_or_vars_inner(
+    ast: &AstArena,
+    pat_id: PatId,
+    out: &mut BTreeSet<String>,
+) -> OlangResult<()> {
+    match &ast.get(pat_id)?.kind {
+        Pattern::Or { left, right } => {
+            let mut lpaths = BTreeMap::new();
+            let mut rpaths = BTreeMap::new();
+            collect_pat_var_paths(ast, *left, String::new(), &mut lpaths)?;
+            collect_pat_var_paths(ast, *right, String::new(), &mut rpaths)?;
+            for (v, lp) in &lpaths {
+                if rpaths.get(v) != Some(lp) {
+                    out.insert(v.clone());
+                }
+            }
+            collect_asymmetric_or_vars_inner(ast, *left, out)?;
+            collect_asymmetric_or_vars_inner(ast, *right, out)?;
+        }
+        Pattern::Tuple { items, .. } => {
+            for (_, p) in items {
+                collect_asymmetric_or_vars_inner(ast, *p, out)?;
+            }
+        }
+        Pattern::Construct { ctor, arg, .. } => {
+            if let ConstructorHead::Cons(hd, tl) = ctor {
+                collect_asymmetric_or_vars_inner(ast, *hd, out)?;
+                collect_asymmetric_or_vars_inner(ast, *tl, out)?;
+            }
+            if let Some(a) = arg {
+                collect_asymmetric_or_vars_inner(ast, *a, out)?;
+            }
+        }
+        Pattern::Record { fields, .. } => {
+            for rf in fields {
+                if let Some(p) = rf.pat {
+                    collect_asymmetric_or_vars_inner(ast, p, out)?;
+                }
+            }
+        }
+        Pattern::Array { elems, .. } => {
+            for p in elems {
+                collect_asymmetric_or_vars_inner(ast, *p, out)?;
+            }
+        }
+        Pattern::Alias { pat, .. }
+        | Pattern::PolyVariant { arg: Some(pat), .. }
+        | Pattern::Constraint { pat, .. }
+        | Pattern::Lazy(pat)
+        | Pattern::Exception(pat)
+        | Pattern::Open { pat, .. }
+        | Pattern::Attributed { pat, .. } => collect_asymmetric_or_vars_inner(ast, *pat, out)?,
+        Pattern::Effect { eff_pat, cont_pat } => {
+            collect_asymmetric_or_vars_inner(ast, *eff_pat, out)?;
+            collect_asymmetric_or_vars_inner(ast, *cont_pat, out)?;
+        }
+        Pattern::Any
+        | Pattern::Var(_)
+        | Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::PolyVariant { arg: None, .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::UnpackModule { .. }
+        | Pattern::Extension { .. } => {}
+    }
+    Ok(())
+}
+
+/// Records the structural access path of each variable bound in `pat_id` (`"tup0"`, `"ctor:Some"`, etc.).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `pat_id` - Current [`PatId`].
+/// * `prefix` - Structural path prefix.
+/// * `paths` - Destination `var_name -> path` map.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn collect_pat_var_paths(
+    ast: &AstArena,
+    pat_id: PatId,
+    prefix: String,
+    paths: &mut BTreeMap<String, String>,
+) -> OlangResult<()> {
+    match &ast.get(pat_id)?.kind {
+        Pattern::Var(vn) => {
+            paths.insert(value_name_key(vn), prefix);
+        }
+        Pattern::Alias { pat, alias } => {
+            paths.insert(alias.as_str().to_owned(), prefix.clone());
+            collect_pat_var_paths(ast, *pat, prefix, paths)?;
+        }
+        Pattern::Tuple { items, .. } => {
+            for (i, (_, p)) in items.iter().enumerate() {
+                collect_pat_var_paths(ast, *p, format!("{prefix}.t{i}"), paths)?;
+            }
+        }
+        Pattern::Construct { ctor, arg, .. } => match ctor {
+            ConstructorHead::Nil => {}
+            ConstructorHead::Cons(hd, tl) => {
+                collect_pat_var_paths(ast, *hd, format!("{prefix}.hd"), paths)?;
+                collect_pat_var_paths(ast, *tl, format!("{prefix}.tl"), paths)?;
+            }
+            ConstructorHead::Named(qc) => {
+                if let Some(a) = arg {
+                    collect_pat_var_paths(
+                        ast,
+                        *a,
+                        format!("{prefix}.c:{}", qc.name.as_str()),
+                        paths,
+                    )?;
+                }
+            }
+        },
+        Pattern::PolyVariant {
+            tag,
+            arg: Some(sub),
+        } => {
+            collect_pat_var_paths(ast, *sub, format!("{prefix}.pv:{}", tag.as_str()), paths)?;
+        }
+        Pattern::Record { fields, .. } => {
+            for rf in fields {
+                let fp = format!("{prefix}.f:{}", rf.field.name.as_str());
+                if let Some(sub) = rf.pat {
+                    collect_pat_var_paths(ast, sub, fp, paths)?;
+                } else {
+                    paths.insert(rf.field.name.as_str().to_owned(), fp);
+                }
+            }
+        }
+        Pattern::Array { elems, .. } => {
+            for (i, p) in elems.iter().enumerate() {
+                collect_pat_var_paths(ast, *p, format!("{prefix}.a{i}"), paths)?;
+            }
+        }
+        Pattern::Or { left, .. } => collect_pat_var_paths(ast, *left, prefix, paths)?,
+        Pattern::Constraint { pat, .. }
+        | Pattern::Attributed { pat, .. }
+        | Pattern::Open { pat, .. } => collect_pat_var_paths(ast, *pat, prefix, paths)?,
+        Pattern::Lazy(pat) => collect_pat_var_paths(ast, *pat, format!("{prefix}.lazy"), paths)?,
+        Pattern::Any
+        | Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::PolyVariant { arg: None, .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::UnpackModule { .. }
+        | Pattern::Exception(_)
+        | Pattern::Effect { .. }
+        | Pattern::Extension { .. } => {}
+    }
+    Ok(())
 }
 
 /// Validates cycle-freedom, `[@@unboxed]` representation legality, and variance/injectivity on a `type` group.
@@ -6472,12 +9832,29 @@ fn infer_and_validate_group_variances(
                         ),
                     });
                 }
-                Variance::Invariant | Variance::Covariant | Variance::Contravariant => {}
+                Variance::Bivariant if has_pos || has_neg => {
+                    let loc = source_map.resolve_offset(d.span.start());
+                    return Err(OlangError::InvalidVarianceOrInjectivity {
+                        file: loc.file,
+                        line: loc.line.get(),
+                        column: loc.column.get(),
+                        type_name: info.display_name.clone(),
+                        reason: format!(
+                            "bivariant '+-' phantom parameter {} occurs in type definition body",
+                            idx.saturating_add(1)
+                        ),
+                    });
+                }
+                Variance::Invariant
+                | Variance::Covariant
+                | Variance::Contravariant
+                | Variance::Bivariant => {}
             }
-            *slot = match (param.variance, has_pos, has_neg) {
-                (Variance::Contravariant, false, _) | (_, false, true) => Variance::Contravariant,
-                (_, _, false) => Variance::Covariant,
-                _ => Variance::Invariant,
+            *slot = match (has_pos, has_neg) {
+                (false, false) => Variance::Bivariant,
+                (true, false) => Variance::Covariant,
+                (false, true) => Variance::Contravariant,
+                (true, true) => Variance::Invariant,
             };
         }
     }
@@ -6570,13 +9947,24 @@ fn acc_ctor_polarities(
     var_pols: &mut BTreeMap<TypeVarId, (bool, bool)>,
 ) -> OlangResult<()> {
     if ctor.gadt_flag == GadtFlag::GeneralizedGadt {
-        let mut seen_uv = BTreeSet::new();
+        let mut per_arg_vars: Vec<BTreeSet<TypeVarId>> = Vec::with_capacity(ctor.ret_args.len());
+        for &ra in &ctor.ret_args {
+            let mut fvs = BTreeSet::new();
+            collect_free_vars(arena, ra, &mut fvs, &mut BTreeSet::new())?;
+            per_arg_vars.push(fvs);
+        }
         let mut gadt_map: BTreeMap<TypeVarId, (bool, bool)> = BTreeMap::new();
         let mut idx_to_uv: Vec<Option<TypeVarId>> = Vec::with_capacity(info.param_vars.len());
-        for &ra in &ctor.ret_args {
+        for (idx, &ra) in ctor.ret_args.iter().enumerate() {
             let rroot = arena.repr(ra)?;
+            let shared_elsewhere = |uv: TypeVarId| -> bool {
+                per_arg_vars
+                    .iter()
+                    .enumerate()
+                    .any(|(j, fvs)| j != idx && fvs.contains(&uv))
+            };
             if let Ty::Var(uv) = arena.get(rroot)?
-                && seen_uv.insert(*uv)
+                && !shared_elsewhere(*uv)
             {
                 gadt_map.insert(*uv, (false, false));
                 idx_to_uv.push(Some(*uv));
@@ -6723,33 +10111,14 @@ fn acc_type_polarities(
         Ty::Poly(scheme) => {
             acc_type_polarities(arena, scheme.body, cur_pol, group_pols, var_pols, visited)
         }
-        Ty::Constr { stamp, args, .. } => {
-            for (idx, &arg) in args.iter().enumerate() {
-                if let Some(&(gp, gn)) = group_pols.get(&(*stamp, idx)) {
-                    if gp {
-                        acc_type_polarities(arena, arg, cur_pol, group_pols, var_pols, visited)?;
-                    }
-                    if gn {
-                        acc_type_polarities(
-                            arena,
-                            arg,
-                            cur_pol.flip(),
-                            group_pols,
-                            var_pols,
-                            visited,
-                        )?;
-                    }
-                } else {
-                    let child_pol = match constructor_param_variance(arena, *stamp, idx) {
-                        Variance::Covariant => cur_pol,
-                        Variance::Contravariant => cur_pol.flip(),
-                        Variance::Invariant => Polarity::Invariant,
-                    };
-                    acc_type_polarities(arena, arg, child_pol, group_pols, var_pols, visited)?;
-                }
-            }
-            Ok(())
-        }
+        Ty::Constr { stamp, args, .. } => acc_constr_arg_polarities(
+            arena,
+            (*stamp, args),
+            cur_pol,
+            group_pols,
+            var_pols,
+            visited,
+        ),
         Ty::PolyVariant(rid) => {
             acc_poly_row_polarities(arena, *rid, cur_pol, group_pols, var_pols, visited)
         }
@@ -6774,6 +10143,51 @@ fn acc_type_polarities(
             Ok(())
         }
     }
+}
+
+/// Accumulates parameter polarities across the type arguments of a [`Ty::Constr`] application.
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `constr` - Pair `(stamp, args)` of the applied type constructor and its argument slice.
+/// * `cur_pol` - Enclosing [`Polarity`].
+/// * `group_pols` - Active declaration group `(stamp, idx) -> (has_pos, has_neg)` map.
+/// * `var_pols` - Output parameter polarity accumulator.
+/// * `visited` - Coinductive `(TypeId, u8)` cycle guard.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn acc_constr_arg_polarities(
+    arena: &TypeArena,
+    constr: (StampId, &[TypeId]),
+    cur_pol: Polarity,
+    group_pols: &BTreeMap<(StampId, usize), (bool, bool)>,
+    var_pols: &mut BTreeMap<TypeVarId, (bool, bool)>,
+    visited: &mut BTreeSet<(TypeId, u8)>,
+) -> OlangResult<()> {
+    let (stamp, args) = constr;
+    for (idx, &arg) in args.iter().enumerate() {
+        if let Some(&(gp, gn)) = group_pols.get(&(stamp, idx)) {
+            if gp {
+                acc_type_polarities(arena, arg, cur_pol, group_pols, var_pols, visited)?;
+            }
+            if gn {
+                acc_type_polarities(arena, arg, cur_pol.flip(), group_pols, var_pols, visited)?;
+            }
+        } else {
+            let param_v = constructor_param_variance(arena, stamp, idx);
+            if param_v == Variance::Bivariant {
+                continue;
+            }
+            let child_pol = match param_v {
+                Variance::Covariant | Variance::Bivariant => cur_pol,
+                Variance::Contravariant => cur_pol.flip(),
+                Variance::Invariant => Polarity::Invariant,
+            };
+            acc_type_polarities(arena, arg, child_pol, group_pols, var_pols, visited)?;
+        }
+    }
+    Ok(())
 }
 
 /// Accumulates parameter polarities across all tag payloads of a polymorphic variant row `rid`.

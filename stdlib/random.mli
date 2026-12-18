@@ -6,7 +6,7 @@
 (** Explicit mutable splittable PRNG state operations. *)
 module rec State : sig
   (** Mutable LXM pseudo-random generator state. *)
-  type t = [ `Random_state of int64 array ]
+  type t
 
   (** Initializes a deterministic generator state seeded from integer array [seed].
       @param seed Arbitrary-length seed array.

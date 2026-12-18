@@ -9,11 +9,12 @@
 //! strictly for blocks exceeding [`MAX_POOL_WOSIZE`](crate::gc_slab::MAX_POOL_WOSIZE) (`> 128` words).
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use olang_error::OlangResult;
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
 
-use crate::gc_major::{CustomFinalizeFn, MarkColor};
+use crate::gc_major::{CustomFinalizeFn, MarkColor, SatbBarrierMode};
 use crate::ports::ArenaRegion;
 use crate::value::RuntimeValue;
 
@@ -207,7 +208,7 @@ impl SlabMarkBitmap {
         }
     }
 
-    /// Reads the [`SlabSlotState`] of `slot_idx`.
+    /// Reads the [`SlabSlotState`] of `slot_idx` using an atomic `Acquire` load.
     ///
     /// # Arguments
     /// * `slot_idx` - Zero-based slot index (`< 2,048`).
@@ -218,37 +219,96 @@ impl SlabMarkBitmap {
     pub fn get(&self, slot_idx: u16) -> SlabSlotState {
         let word_idx = usize::from(slot_idx >> 5);
         let shift = u32::from((slot_idx & 31) << 1);
-        let word = self.words.get(word_idx).copied().unwrap_or(0);
+        let word = self.words.get(word_idx).map_or(0, |slot_ref| {
+            // SAFETY: `slot_ref` is an 8-byte-aligned `u64` inside `self.words` valid for `&self`.
+            let atomic = unsafe { AtomicU64::from_ptr(core::ptr::from_ref(slot_ref).cast_mut()) };
+            atomic.load(Ordering::Acquire)
+        });
         SlabSlotState::from_bits(word >> shift)
     }
 
-    /// Updates `slot_idx` to `state`.
+    /// Atomically updates `slot_idx` to `state` without disturbing neighboring 2-bit slots in the same word.
     ///
     /// # Arguments
     /// * `slot_idx` - Zero-based slot index (`< 2,048`).
     /// * `state` - Replacement [`SlabSlotState`].
     pub fn set(&mut self, slot_idx: u16, state: SlabSlotState) {
+        self.set_atomic(slot_idx, state);
+    }
+
+    /// Atomically updates `slot_idx` to `state` via shared `&self` compare-and-exchange so concurrent
+    /// markers and lock-free thread-local slab allocators never race on shared 64-bit bitmap words.
+    ///
+    /// # Arguments
+    /// * `slot_idx` - Zero-based slot index (`< 2,048`).
+    /// * `state` - Replacement [`SlabSlotState`].
+    pub fn set_atomic(&self, slot_idx: u16, state: SlabSlotState) {
         let word_idx = usize::from(slot_idx >> 5);
         let shift = u32::from((slot_idx & 31) << 1);
-        if let Some(word_mut) = self.words.get_mut(word_idx) {
-            let clear_mask = !(0b11_u64 << shift);
-            *word_mut = (*word_mut & clear_mask) | (state.to_bits() << shift);
+        let Some(slot_ref) = self.words.get(word_idx) else {
+            return;
+        };
+        // SAFETY: `slot_ref` is an 8-byte-aligned `u64` inside `self.words`.
+        let atomic = unsafe { AtomicU64::from_ptr(core::ptr::from_ref(slot_ref).cast_mut()) };
+        match state {
+            SlabSlotState::Free => {
+                let _ = atomic.fetch_and(!(0b11_u64 << shift), Ordering::AcqRel);
+            }
+            SlabSlotState::Black => {
+                let _ = atomic.fetch_or(0b11_u64 << shift, Ordering::AcqRel);
+            }
+            SlabSlotState::White => {
+                let _ = atomic.fetch_or(0b01_u64 << shift, Ordering::AcqRel);
+                let _ = atomic.fetch_and(!(0b10_u64 << shift), Ordering::AcqRel);
+            }
+            SlabSlotState::Gray => {
+                let _ = atomic.fetch_or(0b10_u64 << shift, Ordering::AcqRel);
+                let _ = atomic.fetch_and(!(0b01_u64 << shift), Ordering::AcqRel);
+            }
         }
     }
 
-    /// Atomically (single-thread STW) transitions `slot_idx` from `White` to `Gray`.
+    /// Atomically transitions `slot_idx` from `White` to `Gray`.
     ///
     /// # Arguments
     /// * `slot_idx` - Target slot index.
     ///
     /// # Returns
-    /// `true` iff `slot_idx` was `White` and is now `Gray`.
+    /// `true` iff `slot_idx` was `White` and this caller won the atomic transition to `Gray`.
     pub fn shade_white_to_gray(&mut self, slot_idx: u16) -> bool {
-        let is_white = self.get(slot_idx) == SlabSlotState::White;
-        if is_white {
-            self.set(slot_idx, SlabSlotState::Gray);
+        self.shade_white_to_gray_atomic(slot_idx)
+    }
+
+    /// Atomically transitions `slot_idx` from `White` (`0b01`) to `Gray` (`0b10`) via shared `&self`
+    /// compare-and-exchange so concurrent per-domain markers enqueue each reachable block at most once.
+    ///
+    /// # Arguments
+    /// * `slot_idx` - Target slot index (`< 2,048`).
+    ///
+    /// # Returns
+    /// `true` iff `slot_idx` was `White` and this thread atomically transitioned it to `Gray`.
+    #[must_use]
+    pub fn shade_white_to_gray_atomic(&self, slot_idx: u16) -> bool {
+        let word_idx = usize::from(slot_idx >> 5);
+        let shift = u32::from((slot_idx & 31) << 1);
+        let Some(slot_ref) = self.words.get(word_idx) else {
+            return false;
+        };
+        // SAFETY: `slot_ref` is an 8-byte-aligned `u64` inside `self.words`.
+        let atomic = unsafe { AtomicU64::from_ptr(core::ptr::from_ref(slot_ref).cast_mut()) };
+        let clear_mask = !(0b11_u64 << shift);
+        let gray_bits = SlabSlotState::Gray.to_bits() << shift;
+        let mut cur = atomic.load(Ordering::Acquire);
+        loop {
+            if SlabSlotState::from_bits(cur >> shift) != SlabSlotState::White {
+                return false;
+            }
+            let next = (cur & clear_mask) | gray_bits;
+            match atomic.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
         }
-        is_white
     }
 
     /// Computes the even-bit occupancy mask for bitmap word `word_idx` where bit `2 * k` is `1`
@@ -263,7 +323,11 @@ impl SlabMarkBitmap {
     /// Even-bit occupancy mask (`0` when all 32 slots in `word_idx` are `Free`).
     #[must_use]
     pub fn occupied_even_bits(&self, word_idx: usize) -> u64 {
-        let w = self.words.get(word_idx).copied().unwrap_or(0);
+        let w = self.words.get(word_idx).map_or(0, |slot_ref| {
+            // SAFETY: `slot_ref` is an 8-byte-aligned `u64` inside `self.words`.
+            let atomic = unsafe { AtomicU64::from_ptr(core::ptr::from_ref(slot_ref).cast_mut()) };
+            atomic.load(Ordering::Acquire)
+        });
         let lo = w & EVEN_TWO_BIT_MASK;
         let hi = (w >> 1) & EVEN_TWO_BIT_MASK;
         lo | hi
@@ -584,10 +648,6 @@ impl DomainMajorSlabCache {
     /// Attempts to allocate and initialize a small/medium major block directly from this domain's
     /// thread-local claimed slab with **zero global mutex locking** (`White` / `GcColor::Zero`).
     ///
-    /// Returns `Ok(None)` when `wosize` exceeds [`MAX_POOL_WOSIZE`] or the local slab for `class`
-    /// is absent or full (retaining the full slab address in `active_slabs` so [`crate::gc_major::MajorHeap::claim_and_alloc_slot_for_domain`]
-    /// releases its `claimed_flag` cleanly when claiming the next `32 KiB` slab).
-    ///
     /// # Arguments
     /// * `wosize` - Non-zero block payload word count.
     /// * `tag` - OCaml [`BlockTag`].
@@ -600,13 +660,45 @@ impl DomainMajorSlabCache {
     /// Returns [`olang_error::OlangError::RuntimeFault`] if block header initialization fails.
     ///
     /// # Safety
-    /// Caller must run on the owning mutator domain while `MajorHeap` is not concurrently sweeping
-    /// claimed slabs (`phase == Idle`).
+    /// Caller must run on the owning mutator domain while the claimed slab is not being swept.
     pub unsafe fn try_alloc_local_fast(
         &mut self,
         wosize: Wosize,
         tag: BlockTag,
         fill_word: u64,
+    ) -> OlangResult<Option<RuntimeValue>> {
+        // SAFETY: Forwarding to barrier-aware fast path with `SatbBarrierMode::Inactive`.
+        unsafe {
+            self.try_alloc_local_with_barrier(wosize, tag, fill_word, SatbBarrierMode::Inactive)
+        }
+    }
+
+    /// Attempts to allocate and initialize a small/medium major block directly from this domain's
+    /// thread-local claimed slab with **zero global mutex locking**, coloring the newly allocated
+    /// block `Black` (`GcColor::Two`) when `barrier_mode == SatbBarrierMode::ActiveSnapshotAtTheBeginning`
+    /// and `White` (`GcColor::Zero`) when `barrier_mode == SatbBarrierMode::Inactive`.
+    ///
+    /// # Arguments
+    /// * `wosize` - Non-zero block payload word count.
+    /// * `tag` - OCaml [`BlockTag`].
+    /// * `fill_word` - Initial payload word written into all `wosize` slots.
+    /// * `barrier_mode` - Active [`SatbBarrierMode`] determining born slot and header colors.
+    ///
+    /// # Returns
+    /// `Ok(Some(RuntimeValue))` on lock-free local slab hit, `Ok(None)` on miss/full/large.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::RuntimeFault`] if block header initialization fails.
+    ///
+    /// # Safety
+    /// Caller must run on the owning mutator domain while claimed slabs have `claimed_flag == 1`
+    /// (preventing concurrent sweeping of claimed slabs).
+    pub unsafe fn try_alloc_local_with_barrier(
+        &mut self,
+        wosize: Wosize,
+        tag: BlockTag,
+        fill_word: u64,
+        barrier_mode: SatbBarrierMode,
     ) -> OlangResult<Option<RuntimeValue>> {
         let words_usize = usize::try_from(wosize.words()).unwrap_or(usize::MAX);
         let Some(class) = PoolSizeClass::from_wosize(words_usize) else {
@@ -615,12 +707,16 @@ impl DomainMajorSlabCache {
         let Some(slab_base) = self.claimed_slab(class) else {
             return Ok(None);
         };
+        let (born_slot, born_hdr_color) = match barrier_mode {
+            SatbBarrierMode::Inactive => (SlabSlotState::White, GcColor::Zero),
+            SatbBarrierMode::ActiveSnapshotAtTheBeginning => (SlabSlotState::Black, GcColor::Two),
+        };
         let slab_ptr = core::ptr::with_exposed_provenance_mut::<SlabHeader>(slab_base);
         // SAFETY: `slab_base` is exclusively claimed by this domain (`claimed_flag == 1`).
-        let Some(hdr_ptr) = (unsafe { (*slab_ptr).try_alloc_slot(SlabSlotState::White) }) else {
+        let Some(hdr_ptr) = (unsafe { (*slab_ptr).try_alloc_slot(born_slot) }) else {
             return Ok(None);
         };
-        let header = GcHeaderWord::encode(wosize, GcColor::Zero, tag);
+        let header = GcHeaderWord::encode(wosize, born_hdr_color, tag);
         let val = match words_usize {
             1 => {
                 // SAFETY: `hdr_ptr` points to an 8-byte-aligned fresh slot with 1 payload word.

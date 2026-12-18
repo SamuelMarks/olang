@@ -5,10 +5,10 @@
 (** Labeled mutable hash tables and [Make] / [MakeSeeded] functors. *)
 module Hashtbl : sig
   (** Polymorphic mutable hash table alias compatible with {!Hashtbl.t}. *)
-  type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ]
+  type ('a, 'b) t = ('a, 'b) Hashtbl.t
 
   (** Bucket distribution diagnostics record alias compatible with {!Hashtbl.statistics}. *)
-  type statistics = [ `Hashtbl_statistics of int ] = {
+  type statistics = Hashtbl.statistics = {
     num_bindings : int;
     num_buckets : int;
     max_bucket_length : int;
@@ -109,7 +109,7 @@ module Hashtbl : sig
     type key
 
     (** Mutable monomorphic-key hash table. *)
-    type 'a t = [ `Hashtbl_mono_t of 'a option ]
+    type !'a t
 
     (** Creates an empty table sized for [n] bindings. *)
     val create : int -> 'a t
@@ -200,7 +200,7 @@ module Hashtbl : sig
     type key
 
     (** Mutable seeded hash table. *)
-    type 'a t = [ `Hashtbl_mono_t of 'a option ]
+    type !'a t
 
     (** Creates an empty table with optional randomization. *)
     val create : ?random:bool -> int -> 'a t
@@ -305,7 +305,7 @@ module Map : sig
     type key
 
     (** Covariant persistent map type. *)
-    type +'a t = [ `Map_t of 'a option ]
+    type +'a t
 
     (** Empty map. *)
     val empty : 'a t

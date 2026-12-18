@@ -106,7 +106,7 @@ type ('a, 'b) bucketlist =
     } (** Single-block mutable bucket cell storing key, value, and tail pointer inline. *)
 
 (** Polymorphic mutable hash table record with power-of-two [data] array. *)
-type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ] = {
+type ('a, 'b) t = {
   mutable size : int; (** Total active and shadowed binding count. *)
   mutable data : ('a, 'b) bucketlist array; (** Power-of-two array of bucket chains. *)
   mutable seed : int; (** Per-table integer hash seed ([0] when unrandomized). *)
@@ -114,7 +114,7 @@ type ('a, 'b) t = [ `Hashtbl_t of ('a * 'b) option ] = {
 }
 
 (** Bucket distribution diagnostics record. *)
-type statistics = [ `Hashtbl_statistics of int ] = {
+type statistics = {
   num_bindings : int; (** Total bindings currently stored. *)
   num_buckets : int; (** Length of the underlying bucket array. *)
   max_bucket_length : int; (** Length of the longest collision chain. *)
@@ -892,7 +892,7 @@ module type S = sig
   (** Key type. *)
   type key
   (** Mutable hash table type. *)
-  type 'a t = [ `Hashtbl_mono_t of 'a option ]
+  type !'a t
   (** Creates an empty table.
       @param n Initial expected binding count.
       @return Fresh empty table. *)
@@ -1021,7 +1021,7 @@ module type SeededS = sig
   (** Key type. *)
   type key
   (** Mutable hash table type. *)
-  type 'a t = [ `Hashtbl_mono_t of 'a option ]
+  type !'a t
   (** Creates an empty table with optional randomization.
       @param random Optional randomization flag.
       @param n Initial expected binding count.
@@ -1864,7 +1864,7 @@ module MakeSeeded (H : SeededHashedType) : SeededS with type key = H.t = struct
   type key = H.t
 
   (** Exported monomorphic-key table handle matching [hashtbl.mli]. *)
-  type 'a t = [ `Hashtbl_mono_t of 'a option ]
+  type !'a t = 'a Impl.t
 
   (** Zero-cost projection from internal table to {!t}.
       @param tbl Internal representation.

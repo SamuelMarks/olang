@@ -3,7 +3,7 @@
     operations, tag constants (`specs/08-runtime-representation-and-ffi.md`), and closure/extension views. *)
 
 (** Untyped uniform 64-bit OCaml runtime word. *)
-type t = [ `Obj_word of nativeint ]
+type t
 
 (** Raw word-width payload stored inside non-GC-scanned blocks. *)
 type raw_data = nativeint

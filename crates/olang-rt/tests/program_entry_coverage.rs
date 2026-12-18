@@ -65,6 +65,7 @@ fn mk_str(s: &str) -> i64 {
 /// # Returns
 /// Raw `i64` return word.
 fn call_prim(prim: &str, params: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let name_bits = mk_str(prim);
     let num_args = i64::try_from(params.len()).unwrap_or(0);
     let ptr = if params.is_empty() {
@@ -135,14 +136,16 @@ fn mk_closure1(code: unsafe extern "C" fn(*mut CamlDomainState, i64) -> i64) -> 
     blk.raw().cast_signed()
 }
 
-/// Sample `@olang_program_entry` returning normally (`Val_unit`).
+/// Sample `@olang_program_entry` returning normally (`Val_unit`) after exercising compiled-main fiber sizing.
 ///
 /// # Arguments
 /// * `_ds` - Domain pointer.
 ///
 /// # Returns
 /// `Val_unit` (`1`).
-const unsafe extern "C" fn main_entry_ok(_ds: *mut CamlDomainState) -> i64 {
+unsafe extern "C" fn main_entry_ok(_ds: *mut CamlDomainState) -> i64 {
+    // SAFETY: `Val_unit` (`1`) immediate handlers are valid across `olang_rt_alloc_stack`.
+    let _ = unsafe { olang_rt::ffi::runtime_ops::olang_rt_alloc_stack(1, 1, 1) };
     1
 }
 
@@ -262,38 +265,48 @@ fn uncaught_exception_formatter_covers_all_branches() -> OlangResult<()> {
         format_uncaught_exception(RuntimeValue::UNIT).contains("Out_of_memory"),
         "immediate fallback",
     )?;
-    // SAFETY: 1-word tag-0 and tag-244 block fallbacks.
+    // SAFETY: 1-word tag-0 `[Val_unit]` (non-Object slot) and tag-244 block fallbacks.
     let plain_blk = from_c_val(unsafe { caml_alloc_shr(1, 0) });
     let short_244 = from_c_val(unsafe { caml_alloc_shr(1, 244) });
+    let empty_obj_atom = RuntimeValue::atom(olang_types::ocaml_abi::BlockTag::Object);
+    let zero_obj_slot_pkt = from_c_val(unsafe { caml_alloc_shr(1, 0) });
+    unsafe { write_block_words_unchecked(zero_obj_slot_pkt, &[empty_obj_atom.raw()]) };
     check(
         format_uncaught_exception(plain_blk).contains("Out_of_memory")
-            && format_uncaught_exception(short_244).contains("Out_of_memory"),
-        "non-244 and 1-word 244 block fallbacks",
+            && format_uncaught_exception(short_244).contains("Out_of_memory")
+            && format_uncaught_exception(empty_obj_atom).contains("Out_of_memory")
+            && format_uncaught_exception(zero_obj_slot_pkt).contains("Out_of_memory"),
+        "non-Object/empty-Object and non-slot tag-0 block fallbacks",
     )?;
-    // SAFETY: 2-word tag-244 block `[hash, Val_unit]` (non-string name fallback).
-    let unit_name_pkt = from_c_val(unsafe { caml_alloc_shr(2, 244) });
+    // SAFETY: 2-word `Object_tag (248)` block `[Val_unit, Val_int(0)]` (non-string name -> `"Exn"`).
+    let unit_name_pkt = from_c_val(unsafe { caml_alloc_shr(2, 248) });
     // SAFETY: Writing 2 words.
     unsafe { write_block_words_unchecked(unit_name_pkt, &[1, 1]) };
+    // Also test 1-word tag-0 `[unit_name_pkt]` (`arg_start == wosize == 1` nullary tag-0 bucket).
+    let zero_arg_tag0 = from_c_val(unsafe { caml_alloc_shr(1, 0) });
+    unsafe { write_block_words_unchecked(zero_arg_tag0, &[unit_name_pkt.raw()]) };
     check(
-        format_uncaught_exception(unit_name_pkt) == "Fatal error: exception Exn\n",
+        format_uncaught_exception(unit_name_pkt) == "Fatal error: exception Exn\n"
+            && format_uncaught_exception(zero_arg_tag0) == "Fatal error: exception Exn\n",
         "nullary Exn fallback",
     )?;
     let tricky_bytes_cs = CString::new("a\\\"b\nc\rd\t\x01").unwrap_or_default();
     // SAFETY: Valid CString.
     let tricky_str = from_c_val(unsafe { caml_copy_string(tricky_bytes_cs.as_ptr()) });
     let name_rv = RuntimeValue::from_raw(mk_str("Assert_failure").cast_unsigned());
-    // SAFETY: 5-word tag-244 block `[str, int, blk, hash, name]`.
-    let multi_pkt = from_c_val(unsafe { caml_alloc_shr(5, 244) });
-    // SAFETY: Writing 5 words.
+    let assert_slot = from_c_val(unsafe { caml_alloc_shr(2, 248) });
+    unsafe { write_block_words_unchecked(assert_slot, &[name_rv.raw(), 1]) };
+    // SAFETY: Standard 4-word tag-0 exception block `[assert_slot, str, int, blk]`.
+    let multi_pkt = from_c_val(unsafe { caml_alloc_shr(4, 0) });
+    // SAFETY: Writing 4 words.
     unsafe {
         write_block_words_unchecked(
             multi_pkt,
             &[
+                assert_slot.raw(),
                 tricky_str.raw(),
                 RuntimeValue::from_i64_wrapping(42).raw(),
                 plain_blk.raw(),
-                1,
-                name_rv.raw(),
             ],
         );
     }
@@ -1025,6 +1038,96 @@ fn exercise_pe_image_stackmap_registration_branches() {
     }
 }
 
+/// Exercises optional subsystem modularization (`olang_rt_reset_optional_subsystems`, individual
+/// `olang_rt_enable_*_subsys` hooks, `olang_rt_enable_all_subsystems`) and `>= 65`-slot multi-word
+/// bitmap decoding in [`olang_rt_register_unit_frametable`].
+///
+/// # Errors
+/// Returns [`OlangError`] if disabled-hook fallback or multi-word frametable registration fails.
+fn optional_subsystem_modularization_and_multiword_frametable_covered() -> OlangResult<()> {
+    use olang_rt::ffi::program_entry::{
+        olang_rt_enable_all_subsystems, olang_rt_enable_bigarray_subsys,
+        olang_rt_enable_dynlink_subsys, olang_rt_enable_marshal_subsys,
+        olang_rt_enable_mod_oo_subsys, olang_rt_enable_runtime_events_subsys,
+        olang_rt_enable_unix_subsys, olang_rt_reset_optional_subsystems,
+    };
+
+    // Multi-word (66-slot => 2 bitmap words) frametable site: slots 0 and 65 live.
+    let multiword_ft: [i64; 5] = [1, 0x0010_0001, 66, 1, 2];
+    // SAFETY: `multiword_ft` has `[count=1, loc, slots=66, w0=1, w1=2]` (5 `i64` words).
+    unsafe {
+        olang_rt_register_unit_frametable(77, multiword_ft.as_ptr());
+    }
+
+    olang_rt_reset_optional_subsystems();
+    let unit_arg = [RuntimeValue::UNIT.raw().cast_signed()];
+    for disabled_prim in [
+        "caml_unix_getpid",
+        "caml_dynlink_is_native",
+        "caml_oo_is_null_self",
+        "caml_ba_num_dims",
+        "caml_output_value_to_string",
+        "caml_eventlog_pause",
+        "caml_thread_initialize",
+    ] {
+        let name_bits = mk_str(disabled_prim);
+        let outcome = catch_caml_exception(|| {
+            // SAFETY: `name_bits` is a live `String_tag` block and `unit_arg` has 1 element.
+            let _ = unsafe { olang_rt_stdlib_prim(name_bits, 1, unit_arg.as_ptr()) };
+            RuntimeValue::UNIT
+        });
+        check(
+            matches!(outcome, ArchCatchOutcome::Raised(_)),
+            &format!("disabled optional primitive '{disabled_prim}' must raise"),
+        )?;
+    }
+
+    olang_rt_enable_unix_subsys();
+    let pid_name = mk_str("caml_unix_getpid");
+    let thr_name = mk_str("caml_thread_initialize");
+    // SAFETY: `caml_unix_getpid` and `caml_thread_initialize` take 1 unit argument and Unix/Thread are enabled.
+    let pid_val = unsafe { olang_rt_stdlib_prim(pid_name, 1, unit_arg.as_ptr()) };
+    // SAFETY: `thr_name` is a live `String_tag` block and `unit_arg` has 1 element.
+    let thr_val = unsafe { olang_rt_stdlib_prim(thr_name, 1, unit_arg.as_ptr()) };
+    check(
+        pid_val != 0 && thr_val == 1,
+        "caml_unix_getpid and caml_thread_initialize succeed once enabled",
+    )?;
+
+    olang_rt_enable_dynlink_subsys();
+    let dl_name = mk_str("caml_dynlink_is_native");
+    // SAFETY: `caml_dynlink_is_native` takes 1 unit argument and Dynlink subsystem is enabled.
+    let dl_val = unsafe { olang_rt_stdlib_prim(dl_name, 1, unit_arg.as_ptr()) };
+    check(dl_val != 0, "caml_dynlink_is_native succeeds once enabled")?;
+
+    olang_rt_enable_mod_oo_subsys();
+    let oo_name = mk_str("caml_oo_is_null_self");
+    // SAFETY: `caml_oo_is_null_self` takes 1 immediate/obj argument and ModOo subsystem is enabled.
+    let oo_val = unsafe { olang_rt_stdlib_prim(oo_name, 1, unit_arg.as_ptr()) };
+    check(oo_val != 0, "caml_oo_is_null_self succeeds once enabled")?;
+
+    olang_rt_enable_bigarray_subsys();
+    olang_rt_enable_marshal_subsys();
+    let m_name = mk_str("caml_output_value_to_string");
+    let m_args = [
+        RuntimeValue::UNIT.raw().cast_signed(),
+        RuntimeValue::from_i64_wrapping(0).raw().cast_signed(),
+    ];
+    // SAFETY: `caml_output_value_to_string` takes `(val, flags_list)` and Marshal subsystem is enabled.
+    let m_val = unsafe { olang_rt_stdlib_prim(m_name, 2, m_args.as_ptr()) };
+    olang_rt_enable_runtime_events_subsys();
+    let ev_name = mk_str("caml_eventlog_pause");
+    // SAFETY: `caml_eventlog_pause` takes 1 unit argument and Runtime_events subsystem is enabled.
+    let ev_val = unsafe { olang_rt_stdlib_prim(ev_name, 1, unit_arg.as_ptr()) };
+    check(
+        m_val != 0 && ev_val == 1,
+        "caml_output_value_to_string and caml_eventlog_pause succeed once enabled",
+    )?;
+
+    olang_rt_enable_all_subsystems();
+    Ok(())
+}
+
 /// Orchestrates all `program_entry` startup, `%...` intrinsic, `caml_*` primitive, channel I/O,
 /// `Gc.full_major`, and `PE32+` stackmap registration coverage stages sequentially so singleton
 /// `GlobalFfiRuntime` (`MajorHeap`, `FrametableRegistry`, `channels`, `argv_strings`) mutations never race.
@@ -1040,5 +1143,6 @@ fn program_entry_and_stdlib_primitives_all_branches_covered() -> OlangResult<()>
     percent_float_and_boxed_int_intrinsics_covered()?;
     bytes_format_parse_and_float_math_primitives_covered()?;
     sys_gc_obj_lazy_and_domain_primitives_covered()?;
-    host_os_type_and_channel_crlf_translation_cover_all_branches()
+    host_os_type_and_channel_crlf_translation_cover_all_branches()?;
+    optional_subsystem_modularization_and_multiword_frametable_covered()
 }

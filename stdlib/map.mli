@@ -20,7 +20,7 @@ module type S = sig
   type key
 
   (** Covariant persistent association map mapping {!key} to values of type ['a]. *)
-  type +'a t = [ `Map_t of 'a option ]
+  type +'a t
 
   (** Empty map containing zero bindings. *)
   val empty : 'a t

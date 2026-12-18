@@ -7,7 +7,7 @@
 //! debug line tables (`-g`), executes LLVM 23 new `PassManager` pipelines (`LLVMRunPasses`), and
 //! emits `.ll`, `.s`, and `.o` (Mach-O, ELF, COFF) machine artifacts.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, c_char, c_uint};
 use std::mem::ManuallyDrop;
 use std::path::Path;
@@ -18,23 +18,24 @@ use mlir_sys::{
     LLVMArrayType2, LLVMBool, LLVMBuildBr, LLVMBuildCall2, LLVMBuildCondBr,
     LLVMBuildExtractElement, LLVMBuildICmp, LLVMBuildInsertElement, LLVMBuildIntToPtr,
     LLVMBuildLoad2, LLVMBuildRet, LLVMBuildRetVoid, LLVMBuildStore, LLVMBuildUnreachable,
-    LLVMBuilderRef, LLVMConstArray2, LLVMConstInt, LLVMContextCreate, LLVMContextDispose,
-    LLVMContextRef, LLVMCreateBuilderInContext, LLVMCreateEnumAttribute, LLVMDIBuilderRef,
-    LLVMDisposeBuilder, LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule,
-    LLVMFunctionType, LLVMGetBufferSize, LLVMGetBufferStart, LLVMGetElementType,
-    LLVMGetEnumAttributeKindForName, LLVMGetFirstBasicBlock, LLVMGetFirstFunction,
-    LLVMGetFirstGlobal, LLVMGetFirstInstruction, LLVMGetModuleContext, LLVMGetNextBasicBlock,
-    LLVMGetNextFunction, LLVMGetNextGlobal, LLVMGetNextInstruction, LLVMGetNumOperands,
-    LLVMGetOperand, LLVMGetParam, LLVMGetPoison, LLVMGetSection, LLVMGetTypeKind,
-    LLVMGetValueName2, LLVMGetVectorSize, LLVMInstructionEraseFromParent, LLVMInt1TypeInContext,
-    LLVMInt8TypeInContext, LLVMInt32TypeInContext, LLVMInt64TypeInContext,
-    LLVMIntPredicate_LLVMIntNE, LLVMIsAAllocaInst, LLVMIsAIntToPtrInst, LLVMIsAPHINode,
-    LLVMIsAReturnInst, LLVMIsDeclaration, LLVMIsGlobalConstant, LLVMMemoryBufferRef,
-    LLVMModuleCreateWithNameInContext, LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning,
-    LLVMModuleRef, LLVMPointerTypeInContext, LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore,
-    LLVMPrintModuleToString, LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout,
-    LLVMSetGlobalConstant, LLVMSetInitializer, LLVMSetSection, LLVMSetSourceFileName,
-    LLVMSetTarget, LLVMTypeKind_LLVMVectorTypeKind, LLVMTypeOf, LLVMValueAsMetadata,
+    LLVMBuilderRef, LLVMConstArray2, LLVMConstInt, LLVMConstStructInContext, LLVMContextCreate,
+    LLVMContextDispose, LLVMContextRef, LLVMCreateBuilderInContext, LLVMCreateEnumAttribute,
+    LLVMDIBuilderRef, LLVMDeleteFunction, LLVMDisposeBuilder, LLVMDisposeMemoryBuffer,
+    LLVMDisposeMessage, LLVMDisposeModule, LLVMFunctionType, LLVMGetBufferSize, LLVMGetBufferStart,
+    LLVMGetCalledValue, LLVMGetElementType, LLVMGetEnumAttributeKindForName,
+    LLVMGetFirstBasicBlock, LLVMGetFirstFunction, LLVMGetFirstGlobal, LLVMGetFirstInstruction,
+    LLVMGetModuleContext, LLVMGetNamedFunction, LLVMGetNextBasicBlock, LLVMGetNextFunction,
+    LLVMGetNextGlobal, LLVMGetNextInstruction, LLVMGetNumOperands, LLVMGetOperand, LLVMGetParam,
+    LLVMGetPoison, LLVMGetSection, LLVMGetTypeKind, LLVMGetValueName2, LLVMGetVectorSize,
+    LLVMInstructionEraseFromParent, LLVMInt1TypeInContext, LLVMInt8TypeInContext,
+    LLVMInt32TypeInContext, LLVMInt64TypeInContext, LLVMIntPredicate_LLVMIntNE, LLVMIsAAllocaInst,
+    LLVMIsACallInst, LLVMIsAIntToPtrInst, LLVMIsAPHINode, LLVMIsAReturnInst, LLVMIsDeclaration,
+    LLVMIsGlobalConstant, LLVMMemoryBufferRef, LLVMModuleCreateWithNameInContext,
+    LLVMModuleFlagBehavior_LLVMModuleFlagBehaviorWarning, LLVMModuleRef, LLVMPointerTypeInContext,
+    LLVMPositionBuilderAtEnd, LLVMPositionBuilderBefore, LLVMPrintModuleToString,
+    LLVMReplaceAllUsesWith, LLVMSetAlignment, LLVMSetDataLayout, LLVMSetGlobalConstant,
+    LLVMSetInitializer, LLVMSetSection, LLVMSetSourceFileName, LLVMSetTarget,
+    LLVMStructTypeInContext, LLVMTypeKind_LLVMVectorTypeKind, LLVMTypeOf, LLVMValueAsMetadata,
     LLVMVoidTypeInContext, MlirBlock, MlirContext, MlirLocation, MlirLogicalResult, MlirModule,
     MlirOperation, MlirPassManager, MlirStringRef, mlirBlockGetFirstOperation,
     mlirBlockGetNextInRegion, mlirContextAppendDialectRegistry, mlirContextCreate,
@@ -43,14 +44,15 @@ use mlir_sys::{
     mlirCreateConversionReconcileUnrealizedCastsPass, mlirDialectHandleInsertDialect,
     mlirDialectHandleLoadDialect, mlirDialectRegistryCreate, mlirDialectRegistryDestroy,
     mlirGetDialectHandle__arith__, mlirGetDialectHandle__cf__, mlirGetDialectHandle__func__,
-    mlirGetDialectHandle__llvm__, mlirIdentifierStr, mlirLocationFileLineColRangeGetFilename,
-    mlirLocationFileLineColRangeGetStartLine, mlirLocationIsAFileLineColRange,
-    mlirModuleCreateParse, mlirModuleDestroy, mlirModuleGetBody, mlirModuleGetContext,
-    mlirModuleGetOperation, mlirOperationGetAttributeByName, mlirOperationGetLocation,
-    mlirOperationGetName, mlirOperationGetNextInBlock, mlirOperationGetRegion,
-    mlirPassManagerAddOwnedPass, mlirPassManagerCreate, mlirPassManagerDestroy,
-    mlirPassManagerRunOnOp, mlirRegionGetFirstBlock, mlirRegisterAllLLVMTranslations,
-    mlirStringAttrGetValue, mlirTranslateModuleToLLVMIR,
+    mlirGetDialectHandle__llvm__, mlirIdentifierStr, mlirLocationCallSiteGetCallee,
+    mlirLocationCallSiteGetCaller, mlirLocationFileLineColRangeGetFilename,
+    mlirLocationFileLineColRangeGetStartColumn, mlirLocationFileLineColRangeGetStartLine,
+    mlirLocationIsACallSite, mlirLocationIsAFileLineColRange, mlirModuleCreateParse,
+    mlirModuleDestroy, mlirModuleGetBody, mlirModuleGetContext, mlirModuleGetOperation,
+    mlirOperationGetAttributeByName, mlirOperationGetLocation, mlirOperationGetName,
+    mlirOperationGetNextInBlock, mlirOperationGetRegion, mlirPassManagerAddOwnedPass,
+    mlirPassManagerCreate, mlirPassManagerDestroy, mlirPassManagerRunOnOp, mlirRegionGetFirstBlock,
+    mlirRegisterAllLLVMTranslations, mlirStringAttrGetValue, mlirTranslateModuleToLLVMIR,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_mlir::VerifiedMlirText;
@@ -59,12 +61,14 @@ use olang_types::compiler::{
     ObjectContainerFormat, OptimizationLevel, PgoMode, PointerBitWidth, TargetAbiEnv,
     TargetArchFamily, TargetCpuPolicy, TargetTriple, WasmExecModel, WasmFeatureSet,
 };
+use olang_types::span::LineNumber;
 
 use crate::port::{
     CodegenArtifactKind, CodegenOutput, CodegenRequest, DebugInfoMode, FramePointerMode,
-    GcRootLoweringMode, LlvmIrModule, LlvmIrModuleInner, LlvmTargetPort, LtoMode,
-    MlirDialectPurity, StartupBinaryFormat, StartupEntrySpec, WasmStartupCrtMode,
-    WasmStartupEffectsMode, lookup_lowered_function_lines, target_supports_llvm_statepoints,
+    FunctionLineMap, GcRootLoweringMode, LlvmIrModule, LlvmIrModuleInner, LlvmTargetPort, LtoMode,
+    MlirDialectPurity, RtOptionalSubsystem, StartupBinaryFormat, StartupEntrySpec,
+    StartupRuntimeMode, WasmStartupCrtMode, WasmStartupEffectsMode, lookup_lowered_function_lines,
+    target_supports_llvm_statepoints,
 };
 
 /// LLVM 23 target, pass-builder, error, and DWARF C-API declarations not re-exported by `mlir-sys`.
@@ -146,6 +150,16 @@ mod ffi {
     /// Pointer to a fallible `llvm::Error` instance (null denotes `Error::success()`).
     pub(super) type LLVMErrorRef = *mut LLVMOpaqueError;
 
+    /// Opaque LLVM 23 `DbgRecord` C-API handle (`struct LLVMOpaqueDbgRecord`).
+    #[repr(C)]
+    pub(super) struct LLVMOpaqueDbgRecord {
+        /// Zero-sized private field preventing value construction in Rust.
+        _priv: [u8; 0],
+    }
+
+    /// Pointer to an LLVM 23 `DbgRecord` (`#dbg_value` / `#dbg_declare`).
+    pub(super) type LLVMDbgRecordRef = *mut LLVMOpaqueDbgRecord;
+
     /// `LLVMRelocStatic` discriminant (`1`) from `llvm-c/TargetMachine.h`.
     pub(super) const LLVM_RELOC_STATIC: c_uint = 1;
 
@@ -164,14 +178,20 @@ mod ffi {
     /// `LLVMDWARFSourceLanguageOCaml` discriminant (`26`) from `llvm-c/DebugInfo.h`.
     pub(super) const LLVM_DWARF_SOURCE_LANGUAGE_OCAML: c_uint = 26;
 
-    /// `LLVMDWARFEmissionLineTablesOnly` discriminant (`2`) from `llvm-c/DebugInfo.h`.
-    pub(super) const LLVM_DWARF_EMISSION_LINE_TABLES_ONLY: c_uint = 2;
+    /// `LLVMDWARFEmissionFull` discriminant (`1`) from `llvm-c/DebugInfo.h`.
+    pub(super) const LLVM_DWARF_EMISSION_FULL: c_uint = 1;
+
+    /// DWARF `DW_ATE_signed` base-type encoding (`0x05`) for 64-bit tagged OCaml words.
+    pub(super) const DW_ATE_SIGNED: c_uint = 0x05;
 
     /// `LLVMTailCallKindTail` discriminant (`1`) from `llvm-c/Core.h`.
     pub(super) const LLVM_TAIL_CALL_KIND_TAIL: c_uint = 1;
 
     /// `LLVMTailCallKindMustTail` discriminant (`2`) from `llvm-c/Core.h`.
     pub(super) const LLVM_TAIL_CALL_KIND_MUSTTAIL: c_uint = 2;
+
+    /// `LLVMTailCallKindNoTail` discriminant (`3`) from `llvm-c/Core.h`.
+    pub(super) const LLVM_TAIL_CALL_KIND_NOTAIL: c_uint = 3;
 
     /// `LLVMAttributeFunctionIndex` (`(unsigned)-1`) for call-site and function attributes.
     pub(super) const LLVM_ATTRIBUTE_FUNCTION_INDEX: c_uint = c_uint::MAX;
@@ -418,6 +438,9 @@ mod ffi {
         /// Frees an error string returned by [`LLVMGetErrorMessage`].
         pub(super) fn LLVMDisposeErrorMessage(ErrMsg: *mut c_char);
 
+        /// Queries the GC strategy string (`"statepoint-example"`) attached to `Fn`, or `NULL` if unset.
+        pub(super) fn LLVMGetGC(Fn: LLVMValueRef) -> *const c_char;
+
         /// Attaches a target-dependent string attribute (`"frame-pointer"="all"`) to `Fn`.
         pub(super) fn LLVMAddTargetDependentFunctionAttr(
             Fn: LLVMValueRef,
@@ -430,6 +453,12 @@ mod ffi {
 
         /// Queries the `LLVMTailCallKind` (`0` = None, `1` = Tail, `2` = `MustTail`, `3` = `NoTail`) of `CallInst`.
         pub(super) fn LLVMGetTailCallKind(CallInst: LLVMValueRef) -> c_uint;
+
+        /// Sets the `LLVMTailCallKind` (`0` = None, `1` = Tail, `2` = `MustTail`, `3` = `NoTail`) of `CallInst`.
+        pub(super) fn LLVMSetTailCallKind(CallInst: LLVMValueRef, kind: c_uint);
+
+        /// Downcasts `Val` to an `IntrinsicInst` (`NULL` if `Val` is not an LLVM intrinsic call).
+        pub(super) fn LLVMIsAIntrinsicInst(Val: LLVMValueRef) -> LLVMValueRef;
 
         /// Creates a context-owned string `LLVMAttributeRef` (`"gc-leaf-function"`).
         pub(super) fn LLVMCreateStringAttribute(
@@ -557,6 +586,101 @@ mod ffi {
 
         /// Attaches `Loc` (`!dbg`) to instruction `Inst`.
         pub(super) fn LLVMInstructionSetDebugLoc(Inst: LLVMValueRef, Loc: LLVMMetadataRef);
+
+        /// Returns the number of formal parameters on function `Fn`.
+        pub(super) fn LLVMCountParams(Fn: LLVMValueRef) -> c_uint;
+
+        /// Looks up string attribute `K` at index `Idx` on function `F` (`NULL` if absent).
+        pub(super) fn LLVMGetStringAttributeAtIndex(
+            F: LLVMValueRef,
+            Idx: c_uint,
+            K: *const c_char,
+            KLen: c_uint,
+        ) -> LLVMAttributeRef;
+
+        /// Borrows the UTF-8 value bytes and length of string attribute `A`.
+        pub(super) fn LLVMGetStringAttributeValue(
+            A: LLVMAttributeRef,
+            Length: *mut c_uint,
+        ) -> *const c_char;
+
+        /// Removes string attribute `K` at index `Idx` from function `F`.
+        pub(super) fn LLVMRemoveStringAttributeAtIndex(
+            F: LLVMValueRef,
+            Idx: c_uint,
+            K: *const c_char,
+            KLen: c_uint,
+        );
+
+        /// Switches `M` onto or off of LLVM 23's `DbgRecord` (`#dbg_value`) debug info format.
+        pub(super) fn LLVMSetIsNewDbgInfoFormat(M: LLVMModuleRef, UseNewFormat: LLVMBool);
+
+        /// Creates a DWARF `DIBasicType` descriptor (e.g. 64-bit `ocaml_word`).
+        pub(super) fn LLVMDIBuilderCreateBasicType(
+            Builder: LLVMDIBuilderRef,
+            Name: *const c_char,
+            NameLen: usize,
+            SizeInBits: u64,
+            Encoding: c_uint,
+            Flags: c_uint,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a DWARF `DIDerivedType` `DW_TAG_typedef` descriptor (e.g. `ocaml_value`).
+        pub(super) fn LLVMDIBuilderCreateTypedef(
+            Builder: LLVMDIBuilderRef,
+            Type: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            File: LLVMMetadataRef,
+            LineNo: c_uint,
+            Scope: LLVMMetadataRef,
+            AlignInBits: u32,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a DWARF `DIExpression` descriptor.
+        pub(super) fn LLVMDIBuilderCreateExpression(
+            Builder: LLVMDIBuilderRef,
+            Addr: *mut u64,
+            Length: usize,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a DWARF `DILocalVariable` parameter descriptor (`argNo >= 1`).
+        pub(super) fn LLVMDIBuilderCreateParameterVariable(
+            Builder: LLVMDIBuilderRef,
+            Scope: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            ArgNo: c_uint,
+            File: LLVMMetadataRef,
+            LineNo: c_uint,
+            Ty: LLVMMetadataRef,
+            AlwaysPreserve: LLVMBool,
+            Flags: c_uint,
+        ) -> LLVMMetadataRef;
+
+        /// Creates a DWARF `DILocalVariable` auto local-variable descriptor.
+        pub(super) fn LLVMDIBuilderCreateAutoVariable(
+            Builder: LLVMDIBuilderRef,
+            Scope: LLVMMetadataRef,
+            Name: *const c_char,
+            NameLen: usize,
+            File: LLVMMetadataRef,
+            LineNo: c_uint,
+            Ty: LLVMMetadataRef,
+            AlwaysPreserve: LLVMBool,
+            Flags: c_uint,
+            AlignInBits: u32,
+        ) -> LLVMMetadataRef;
+
+        /// Inserts a `#dbg_value` `DbgRecord` immediately before instruction `Instr`.
+        pub(super) fn LLVMDIBuilderInsertDbgValueRecordBefore(
+            Builder: LLVMDIBuilderRef,
+            Val: LLVMValueRef,
+            VarInfo: LLVMMetadataRef,
+            Expr: LLVMMetadataRef,
+            DebugLoc: LLVMMetadataRef,
+            Instr: LLVMValueRef,
+        ) -> LLVMDbgRecordRef;
     }
 }
 
@@ -1478,56 +1602,44 @@ impl Llvm23TargetBackend {
             opts
         };
 
+        let needs_statepoints = spec.gc_mode == GcRootLoweringMode::StatepointStackmaps
+            && target_supports_llvm_statepoints(spec.triple);
+        if needs_statepoints {
+            shield_addrspace1_inttoptrs_before_opt(llvm_mod);
+        }
+        let bad_pipe = self.fault == BackendFault::InvalidPassPipeline;
         match spec.pgo_mode {
             PgoMode::Disabled => {}
             PgoMode::InstrumentGenerate(_) => {
-                run_single_pass_pipeline(
-                    llvm_mod,
-                    c"pgo-instr-gen,instrprof",
-                    tm.0,
-                    pb_opts.0,
-                    spec.triple,
-                    spec.artifact,
-                )?;
+                let pgo_gen = if bad_pipe {
+                    c"not-a-valid-llvm-23-pass"
+                } else {
+                    c"pgo-instr-gen,instrprof"
+                };
+                run_single_pass_pipeline(llvm_mod, pgo_gen, tm.0, pb_opts.0, spec)?;
             }
             PgoMode::ProfileUse(profdata_path) => {
                 validate_pgo_profdata(&StdFs, profdata_path)?;
-                run_pgo_instr_use_pass(
-                    llvm_mod,
-                    profdata_path,
-                    tm.0,
-                    pb_opts.0,
-                    spec.triple,
-                    spec.artifact,
-                )?;
+                let pgo_use = if bad_pipe {
+                    c"not-a-valid-llvm-23-pass"
+                } else {
+                    c"pgo-instr-use"
+                };
+                run_pgo_instr_use_pass(llvm_mod, profdata_path, pgo_use, tm.0, pb_opts.0, spec)?;
             }
         }
 
-        let opt_passes = if self.fault == BackendFault::InvalidPassPipeline {
+        let opt_passes = if bad_pipe {
             c"not-a-valid-llvm-23-pass"
         } else {
             opt_pipeline_cstr(spec.opt_level, spec.lto_mode)
         };
-        run_single_pass_pipeline(
-            llvm_mod,
-            opt_passes,
-            tm.0,
-            pb_opts.0,
-            spec.triple,
-            spec.artifact,
-        )?;
-        if spec.gc_mode == GcRootLoweringMode::StatepointStackmaps
-            && target_supports_llvm_statepoints(spec.triple)
-        {
+        run_single_pass_pipeline(llvm_mod, opt_passes, tm.0, pb_opts.0, spec)?;
+        if needs_statepoints {
+            let rs4gc = c"rewrite-statepoints-for-gc,function(dce),strip-dead-prototypes";
+            unshield_addrspace1_inttoptrs_for_statepoints(llvm_mod);
             scalarize_vector_inttoptrs_for_statepoints(llvm_mod);
-            run_single_pass_pipeline(
-                llvm_mod,
-                c"rewrite-statepoints-for-gc,function(dce),strip-dead-prototypes",
-                tm.0,
-                pb_opts.0,
-                spec.triple,
-                spec.artifact,
-            )?;
+            run_single_pass_pipeline(llvm_mod, rs4gc, tm.0, pb_opts.0, spec)?;
         }
         Ok(())
     }
@@ -1717,7 +1829,9 @@ impl Llvm23TargetBackend {
             wasm_threading,
             stackmap_sym: c_stackmap_sym.as_deref(),
             c_init_syms: &c_init_syms,
+            enabled_subsystems: &spec.enabled_subsystems,
             at_exit_policy,
+            runtime_mode: spec.runtime_mode,
         };
 
         // SAFETY: Constructs a self-contained LLVM 23 module in a fresh `LLVMContextRef` using
@@ -1766,8 +1880,12 @@ struct StartupModuleConfig<'a> {
     stackmap_sym: Option<&'a CStr>,
     /// Ordered `@<Unit>__init` function names.
     c_init_syms: &'a [CString],
+    /// Optional heavy runtime subsystems registered before unit initializers run.
+    enabled_subsystems: &'a [RtOptionalSubsystem],
     /// Policy controlling `@olang_prim_Stdlib_do_at_exit`.
     at_exit_policy: StdlibAtExitPolicy,
+    /// Selected `@olang_rt_run_main` vs `@olang_rt_run_leaf_main` startup driver mode.
+    runtime_mode: StartupRuntimeMode,
 }
 
 /// Policy governing whether `@olang_program_entry` invokes `@olang_prim_Stdlib_do_at_exit`.
@@ -2492,7 +2610,11 @@ unsafe fn populate_startup_functions(
 
         let mut run_main_params = [ptr_ty];
         let run_main_ty = LLVMFunctionType(i32_ty, run_main_params.as_mut_ptr(), 1, 0);
-        let run_main_fn = LLVMAddFunction(llvm_mod, c"olang_rt_run_main".as_ptr(), run_main_ty);
+        let run_main_sym = match cfg.runtime_mode {
+            StartupRuntimeMode::FullRuntime => c"olang_rt_run_main",
+            StartupRuntimeMode::LeafBootstrap => c"olang_rt_run_leaf_main",
+        };
+        let run_main_fn = LLVMAddFunction(llvm_mod, run_main_sym.as_ptr(), run_main_ty);
 
         let mut unit_init_params = [ptr_ty];
         let unit_init_ty = LLVMFunctionType(i64_ty, unit_init_params.as_mut_ptr(), 1, 0);
@@ -2502,7 +2624,9 @@ unsafe fn populate_startup_functions(
         let builder = OwnedLlvmBuilder(LLVMCreateBuilderInContext(llvm_ctx));
         LLVMPositionBuilderAtEnd(builder.0, entry_bb);
 
-        if let Some(sm_cstr) = cfg.stackmap_sym {
+        if cfg.runtime_mode == StartupRuntimeMode::FullRuntime
+            && let Some(sm_cstr) = cfg.stackmap_sym
+        {
             emit_startup_stackmap_registration(llvm_ctx, llvm_mod, builder.0, cfg.obj_fmt, sm_cstr);
         }
         if matches!(cfg.bin_fmt, StartupBinaryFormat::Wasm { .. }) {
@@ -2520,6 +2644,21 @@ unsafe fn populate_startup_functions(
                 0,
                 c"".as_ptr(),
             );
+        }
+        if !cfg.enabled_subsystems.is_empty() {
+            let sub_fn_ty = LLVMFunctionType(void_ty, std::ptr::null_mut(), 0, 0);
+            for &subsys in cfg.enabled_subsystems {
+                let sub_fn =
+                    LLVMAddFunction(llvm_mod, subsys.enable_symbol_cstr().as_ptr(), sub_fn_ty);
+                let _ = LLVMBuildCall2(
+                    builder.0,
+                    sub_fn_ty,
+                    sub_fn,
+                    std::ptr::null_mut(),
+                    0,
+                    c"".as_ptr(),
+                );
+            }
         }
 
         let ds_param = LLVMGetParam(entry_fn, 0);
@@ -2775,46 +2914,42 @@ const fn opt_pipeline_cstr(opt_level: OptimizationLevel, lto_mode: LtoMode) -> &
     }
 }
 
-/// Configures `-pgo-test-profile-file=<profdata_path>` under [`PGO_CLI_LOCK`] and runs `pgo-instr-use`.
+/// Configures `-pgo-test-profile-file=<profdata_path>` under [`PGO_CLI_LOCK`] and runs `pgo_pass`.
 ///
 /// # Arguments
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-/// * `profdata_path` - Validated `.profdata` filesystem path.
+/// * `profdata_path` - Validated `.profdata` filesystem path (guaranteed free of interior NUL bytes).
+/// * `pgo_pass` - Static NUL-terminated pass pipeline (`"pgo-instr-use"`).
 /// * `tm` - Target `LLVMTargetMachineRef`.
 /// * `pb_opts` - Configured `LLVMPassBuilderOptionsRef`.
-/// * `triple` - Validated [`TargetTriple`] for diagnostics.
-/// * `artifact` - Source unit filename for diagnostics.
+/// * `spec` - [`CodegenPassSpec`] carrying target triple and artifact diagnostics.
 ///
 /// # Errors
-/// Returns [`OlangError::LlvmCodegen`] if `LLVMRunPasses` fails on `pgo-instr-use`.
+/// Returns [`OlangError::LlvmCodegen`] if `LLVMRunPasses` fails on `pgo_pass`.
 fn run_pgo_instr_use_pass(
     llvm_mod: LLVMModuleRef,
     profdata_path: &Path,
+    pgo_pass: &CStr,
     tm: ffi::LLVMTargetMachineRef,
     pb_opts: ffi::LLVMPassBuilderOptionsRef,
-    triple: &TargetTriple,
-    artifact: &str,
+    spec: &CodegenPassSpec<'_>,
 ) -> OlangResult<()> {
     let path_str = profdata_path.to_string_lossy().into_owned();
-    let flag_cstr = cstring_for_codegen(
-        &format!("-pgo-test-profile-file={path_str}"),
-        triple.as_str(),
-        artifact,
-    )?;
-    {
-        let mut guard = PGO_CLI_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.as_deref() != Some(path_str.as_str()) {
-            let argv = [c"olang".as_ptr(), flag_cstr.as_ptr()];
-            // SAFETY: `argv` holds 2 valid NUL-terminated C string pointers; serialized by `PGO_CLI_LOCK`.
-            unsafe {
-                ffi::LLVMParseCommandLineOptions(2, argv.as_ptr(), c"olang-pgo".as_ptr());
-            }
-            *guard = Some(path_str);
+    let flag_cstr = CString::new(format!("-pgo-test-profile-file={path_str}")).unwrap_or_default();
+    let mut guard = PGO_CLI_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if guard.as_deref() != Some(path_str.as_str()) {
+        let argv = [c"olang".as_ptr(), flag_cstr.as_ptr()];
+        // SAFETY: `argv` holds 2 valid NUL-terminated C string pointers; serialized by `PGO_CLI_LOCK`.
+        unsafe {
+            ffi::LLVMParseCommandLineOptions(2, argv.as_ptr(), c"olang-pgo".as_ptr());
         }
+        *guard = Some(path_str);
     }
-    run_single_pass_pipeline(llvm_mod, c"pgo-instr-use", tm, pb_opts, triple, artifact)
+    let res = run_single_pass_pipeline(llvm_mod, pgo_pass, tm, pb_opts, spec);
+    drop(guard);
+    res
 }
 
 /// Runs a single NUL-terminated LLVM 23 `PassBuilder` pipeline over `llvm_mod`.
@@ -2824,8 +2959,7 @@ fn run_pgo_instr_use_pass(
 /// * `passes` - Static NUL-terminated pass pipeline string.
 /// * `tm` - Target `LLVMTargetMachineRef`.
 /// * `pb_opts` - Configured `LLVMPassBuilderOptionsRef`.
-/// * `triple` - Validated [`TargetTriple`] for diagnostics.
-/// * `artifact` - Source unit filename for diagnostics.
+/// * `spec` - [`CodegenPassSpec`] carrying target triple and artifact diagnostics.
 ///
 /// # Errors
 /// Returns [`OlangError::LlvmCodegen`] if `LLVMRunPasses` returns a non-null `LLVMErrorRef`.
@@ -2834,8 +2968,7 @@ fn run_single_pass_pipeline(
     passes: &CStr,
     tm: ffi::LLVMTargetMachineRef,
     pb_opts: ffi::LLVMPassBuilderOptionsRef,
-    triple: &TargetTriple,
-    artifact: &str,
+    spec: &CodegenPassSpec<'_>,
 ) -> OlangResult<()> {
     // SAFETY: `llvm_mod`, `tm`, and `pb_opts` are valid non-null LLVM 23 handles; non-null
     // `LLVMErrorRef` is consumed and freed via `LLVMGetErrorMessage` + `LLVMDisposeErrorMessage`.
@@ -2846,13 +2979,159 @@ fn run_single_pass_pipeline(
             let reason = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
             ffi::LLVMDisposeErrorMessage(err_ptr);
             return Err(OlangError::LlvmCodegen {
-                target_triple: triple.as_str().to_owned(),
-                artifact: artifact.to_owned(),
+                target_triple: spec.triple.as_str().to_owned(),
+                artifact: spec.artifact.to_owned(),
                 reason,
             });
         }
     }
     Ok(())
+}
+
+/// Internal pre-optimization barrier function symbol protecting non-constant
+/// `inttoptr i64 -> ptr addrspace(1)` GC roots from `InstCombine` `ptrtoint(inttoptr(x)) -> x`
+/// folding prior to `RewriteStatepointsForGC`.
+const GC_I64_TO_PTR1_SHIELD_SYM: &CStr = c"__olang_gc_i64_to_ptr1";
+
+/// Bitfield payload `Ref << (InaccessibleMem * 2)` (`1 << 2 = 4`) for LLVM 23's `memory` enum
+/// attribute (`memory(inaccessiblemem: read)`), keeping `@__olang_gc_i64_to_ptr1` pure/dead-code-eliminable
+/// and non-aliasing with heap memory while preventing `SinkPass` from sinking it past GC safepoint branches.
+const LLVM_MEMORY_INACCESSIBLEMEM_READ: u64 = 4;
+
+/// Declares `@__olang_gc_i64_to_ptr1(i64) -> ptr addrspace(1)` with `nounwind`, `willreturn`, and
+/// `memory(inaccessiblemem: read)` enum attributes so LLVM optimization passes never sink it across
+/// GC safepoints or fold `ptrtoint(inttoptr(x))` away.
+///
+/// # Arguments
+/// * `ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `shield_fn_ty` - `(i64) -> ptr addrspace(1)` `LLVMTypeRef`.
+///
+/// # Returns
+/// Declared `LLVMValueRef` for `@__olang_gc_i64_to_ptr1`.
+///
+/// # Safety
+/// `ctx`, `llvm_mod`, and `shield_fn_ty` must be valid live handles belonging to the same context.
+unsafe fn declare_gc_i64_to_ptr1_shield(
+    ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    shield_fn_ty: mlir_sys::LLVMTypeRef,
+) -> mlir_sys::LLVMValueRef {
+    // SAFETY: `ctx`, `llvm_mod`, and `shield_fn_ty` are valid live LLVM 23 handles in the same context.
+    unsafe {
+        let f = LLVMAddFunction(llvm_mod, GC_I64_TO_PTR1_SHIELD_SYM.as_ptr(), shield_fn_ty);
+        for (attr_name, val) in [
+            (&b"nounwind"[..], 0_u64),
+            (&b"willreturn"[..], 0_u64),
+            (&b"memory"[..], LLVM_MEMORY_INACCESSIBLEMEM_READ),
+        ] {
+            let kind = LLVMGetEnumAttributeKindForName(
+                attr_name.as_ptr().cast::<c_char>(),
+                attr_name.len(),
+            );
+            let attr = LLVMCreateEnumAttribute(ctx, kind, val);
+            LLVMAddAttributeAtIndex(f, ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX, attr);
+        }
+        f
+    }
+}
+
+/// Replaces non-constant `inttoptr i64 -> ptr addrspace(1)` casts with calls to the pure barrier
+/// declaration `@__olang_gc_i64_to_ptr1(i64) -> ptr addrspace(1)` before `-O1`/`-O2`/`-O3` runs,
+/// preventing `InstCombine` from folding `ptrtoint(inttoptr(x))` into un-relocated `i64` values.
+///
+/// # Arguments
+/// * `llvm_mod` - Unoptimized `LLVMModuleRef` prior to `LLVMRunPasses`.
+fn shield_addrspace1_inttoptrs_before_opt(llvm_mod: LLVMModuleRef) {
+    // SAFETY: Walks `llvm_mod`'s intrusive function/block/instruction lists advancing `next_inst`
+    // before mutating/erasing `inst`. `builder` is owned and disposed via `LLVMDisposeBuilder`.
+    unsafe {
+        let ctx = LLVMGetModuleContext(llvm_mod);
+        let i64_ty = LLVMInt64TypeInContext(ctx);
+        let ptr_as1_ty = LLVMPointerTypeInContext(ctx, 1);
+        let mut param_tys = [i64_ty];
+        let shield_fn_ty = LLVMFunctionType(ptr_as1_ty, param_tys.as_mut_ptr(), 1, 0);
+        let builder = LLVMCreateBuilderInContext(ctx);
+        let mut shield_fn: mlir_sys::LLVMValueRef = std::ptr::null_mut();
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            if !ffi::LLVMGetGC(func).is_null() {
+                let mut bb = LLVMGetFirstBasicBlock(func);
+                while !bb.is_null() {
+                    let mut inst = LLVMGetFirstInstruction(bb);
+                    while !inst.is_null() {
+                        let next_inst = LLVMGetNextInstruction(inst);
+                        if !LLVMIsAIntToPtrInst(inst).is_null() && LLVMTypeOf(inst) == ptr_as1_ty {
+                            let src = LLVMGetOperand(inst, 0);
+                            if LLVMTypeOf(src) == i64_ty {
+                                if shield_fn.is_null() {
+                                    shield_fn =
+                                        declare_gc_i64_to_ptr1_shield(ctx, llvm_mod, shield_fn_ty);
+                                }
+                                let mut args = [src];
+                                LLVMPositionBuilderBefore(builder, inst);
+                                let call = LLVMBuildCall2(
+                                    builder,
+                                    shield_fn_ty,
+                                    shield_fn,
+                                    args.as_mut_ptr(),
+                                    1,
+                                    c"".as_ptr(),
+                                );
+                                LLVMReplaceAllUsesWith(inst, call);
+                                LLVMInstructionEraseFromParent(inst);
+                            }
+                        }
+                        inst = next_inst;
+                    }
+                    bb = LLVMGetNextBasicBlock(bb);
+                }
+            }
+            func = LLVMGetNextFunction(func);
+        }
+        LLVMDisposeBuilder(builder);
+    }
+}
+
+/// Lowers `@__olang_gc_i64_to_ptr1(i64)` barrier calls back into `inttoptr i64 -> ptr addrspace(1)`
+/// casts and deletes the temporary declaration immediately prior to `rewrite-statepoints-for-gc`.
+///
+/// # Arguments
+/// * `llvm_mod` - Optimized `LLVMModuleRef` prior to `rewrite-statepoints-for-gc`.
+fn unshield_addrspace1_inttoptrs_for_statepoints(llvm_mod: LLVMModuleRef) {
+    // SAFETY: Walks `llvm_mod`'s intrusive function/block/instruction lists advancing `next_inst`
+    // before replacing/erasing `inst`, then deletes `shield_fn` once zero uses remain.
+    unsafe {
+        let shield_fn = LLVMGetNamedFunction(llvm_mod, GC_I64_TO_PTR1_SHIELD_SYM.as_ptr());
+        if shield_fn.is_null() {
+            return;
+        }
+        let ctx = LLVMGetModuleContext(llvm_mod);
+        let ptr_as1_ty = LLVMPointerTypeInContext(ctx, 1);
+        let builder = LLVMCreateBuilderInContext(ctx);
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            let mut bb = LLVMGetFirstBasicBlock(func);
+            while !bb.is_null() {
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    let next_inst = LLVMGetNextInstruction(inst);
+                    if !LLVMIsACallInst(inst).is_null() && LLVMGetCalledValue(inst) == shield_fn {
+                        let arg0 = LLVMGetOperand(inst, 0);
+                        LLVMPositionBuilderBefore(builder, inst);
+                        let raw_ptr = LLVMBuildIntToPtr(builder, arg0, ptr_as1_ty, c"".as_ptr());
+                        LLVMReplaceAllUsesWith(inst, raw_ptr);
+                        LLVMInstructionEraseFromParent(inst);
+                    }
+                    inst = next_inst;
+                }
+                bb = LLVMGetNextBasicBlock(bb);
+            }
+            func = LLVMGetNextFunction(func);
+        }
+        LLVMDisposeBuilder(builder);
+        LLVMDeleteFunction(shield_fn);
+    }
 }
 
 /// Expands SIMD vector `inttoptr <N x iK> -> <N x ptr addrspace(...)>` casts produced by
@@ -3062,67 +3341,124 @@ fn apply_unnamed_addr_to_local_constants(llvm_mod: LLVMModuleRef, obj_fmt: Objec
     }
 }
 
-/// Extracted MLIR `FileLineCol` debug line metadata for a single defined `llvm.func`.
+/// Extracted MLIR `FileLineCol` / `CallSiteLoc` debug location chain for a single operation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExtractedMlirLoc {
+    /// Logical source filename (`!= "-"`).
+    file: String,
+    /// 1-based source line number (`>= 1`).
+    line: c_uint,
+    /// 1-based source column number (`>= 1`).
+    col: c_uint,
+    /// Optional enclosing `InlinedAt` caller location chain.
+    inlined_at: Option<Box<Self>>,
+}
+
+impl ExtractedMlirLoc {
+    /// Appends `caller` at the outermost tail of `self.inlined_at`.
+    ///
+    /// # Arguments
+    /// * `caller` - Enclosing caller [`ExtractedMlirLoc`].
+    ///
+    /// # Returns
+    /// Chained [`ExtractedMlirLoc`].
+    fn with_outer_caller(mut self, caller: Self) -> Self {
+        self.inlined_at = Some(match self.inlined_at {
+            Some(inner) => Box::new(inner.with_outer_caller(caller)),
+            None => Box::new(caller),
+        });
+        self
+    }
+}
+
+/// Extracted MLIR `FileLineCol` / `CallSiteLoc` debug location metadata for a single defined `llvm.func`.
 struct ExtractedFnDebugLocs {
-    /// Explicit 1-based line from the `llvm.func` operation location, when present.
-    fn_line: Option<c_uint>,
-    /// Per-basic-block 1-based instruction lines (excluding `llvm.mlir.*` constant ops).
-    block_inst_lines: Vec<Vec<Option<c_uint>>>,
+    /// Explicit location from the `llvm.func` operation header, when present.
+    fn_loc: Option<ExtractedMlirLoc>,
+    /// Per-basic-block instruction locations (excluding `llvm.mlir.*` constant ops).
+    block_inst_locs: Vec<Vec<Option<ExtractedMlirLoc>>>,
 }
 
 impl ExtractedFnDebugLocs {
-    /// Returns the explicit 1-based line recorded at `(bb_idx, non_phi_idx)`.
+    /// Returns the explicit 1-based function header line when present.
+    ///
+    /// # Returns
+    /// `Some(line)` or `None`.
+    fn fn_line(&self) -> Option<c_uint> {
+        self.fn_loc.as_ref().map(|l| l.line)
+    }
+
+    /// Borrows the explicit [`ExtractedMlirLoc`] recorded at `(bb_idx, non_phi_idx)`.
     ///
     /// # Arguments
     /// * `bb_idx` - 0-based basic block index.
     /// * `non_phi_idx` - 0-based non-PHI instruction index within block `bb_idx`.
     ///
     /// # Returns
-    /// `Some(line)` when that MLIR operation carried an explicit `FileLineCol` location.
-    fn line_at(&self, bb_idx: usize, non_phi_idx: usize) -> Option<c_uint> {
-        self.block_inst_lines
+    /// `Some(&ExtractedMlirLoc)` when that MLIR operation carried an explicit location.
+    fn loc_at(&self, bb_idx: usize, non_phi_idx: usize) -> Option<&ExtractedMlirLoc> {
+        self.block_inst_locs
             .get(bb_idx)
-            .and_then(|blk| blk.get(non_phi_idx).copied().flatten())
+            .and_then(|blk| blk.get(non_phi_idx))
+            .and_then(Option::as_ref)
     }
 
     /// Returns the first explicit 1-based instruction line anywhere in this function, if any.
     ///
     /// # Returns
-    /// First `Some(line)` in `self.block_inst_lines`, or `None`.
+    /// First `Some(line)` in `self.block_inst_locs`, or `None`.
     fn first_inst_line(&self) -> Option<c_uint> {
-        self.block_inst_lines
+        self.block_inst_locs
             .iter()
-            .flat_map(|blk| blk.iter().copied())
+            .flat_map(|blk| blk.iter())
             .flatten()
+            .map(|l| l.line)
             .next()
     }
 }
 
-/// Extracts an explicit 1-based source line from `loc` when `loc` is a `FileLineColRange` with a non-empty filename.
+/// Extracts an explicit `(file, line, col)` and recursive `CallSiteLoc` `InlinedAt` chain from `loc`.
 ///
 /// # Arguments
 /// * `loc` - Live `MlirLocation` handle.
 ///
 /// # Returns
-/// `Some(line)` when `loc` has a non-empty filename and `start_line >= 1`, else `None`.
+/// `Some(ExtractedMlirLoc)` when `loc` resolves to a real source file and `line >= 1`, else `None`.
 ///
 /// # Safety
 /// Caller must pass a valid `MlirLocation` belonging to a live `MlirContext`.
-unsafe fn extract_explicit_mlir_line(loc: MlirLocation) -> Option<c_uint> {
+unsafe fn extract_explicit_mlir_loc(loc: MlirLocation) -> Option<ExtractedMlirLoc> {
     // SAFETY: Caller guarantees `loc` is live in the active `MlirContext`.
     unsafe {
+        if mlirLocationIsACallSite(loc) {
+            let inner_loc = extract_explicit_mlir_loc(mlirLocationCallSiteGetCallee(loc))?;
+            return Some(
+                match extract_explicit_mlir_loc(mlirLocationCallSiteGetCaller(loc)) {
+                    Some(outer_site) => inner_loc.with_outer_caller(outer_site),
+                    None => inner_loc,
+                },
+            );
+        }
         if !mlirLocationIsAFileLineColRange(loc) {
             return None;
         }
         let fname = mlirIdentifierStr(mlirLocationFileLineColRangeGetFilename(loc));
         let fname_bytes = std::slice::from_raw_parts(fname.data.cast::<u8>(), fname.length);
         let raw_line = mlirLocationFileLineColRangeGetStartLine(loc);
+        let raw_col = mlirLocationFileLineColRangeGetStartColumn(loc);
         let line = u32::try_from(raw_line).unwrap_or(0);
-        (fname_bytes != b"-" && line > 0).then_some(line)
+        let col = u32::try_from(raw_col).unwrap_or(1).max(1);
+        let valid_file = ![&b""[..], &b"-"[..]].contains(&fname_bytes);
+        (valid_file && line > 0).then(|| ExtractedMlirLoc {
+            file: String::from_utf8_lossy(fname_bytes).into_owned(),
+            line,
+            col,
+            inlined_at: None,
+        })
     }
 }
 
-/// Collects explicit MLIR `FileLineCol` locations per defined `llvm.func` prior to LLVM IR translation.
+/// Collects explicit MLIR `FileLineCol` / `CallSiteLoc` locations per defined `llvm.func` prior to LLVM IR translation.
 ///
 /// # Arguments
 /// * `mlir_mod` - Verified `llvm`-dialect `MlirModule`.
@@ -3151,30 +3487,30 @@ fn extract_mlir_module_debug_locs(mlir_mod: MlirModule) -> HashMap<String, Extra
                     let sym_bytes =
                         std::slice::from_raw_parts(sym_ref.data.cast::<u8>(), sym_ref.length);
                     let sym_name = String::from_utf8_lossy(sym_bytes).into_owned();
-                    let fn_line = extract_explicit_mlir_line(mlirOperationGetLocation(top_op));
-                    let mut block_inst_lines = Vec::new();
+                    let fn_loc = extract_explicit_mlir_loc(mlirOperationGetLocation(top_op));
+                    let mut block_inst_locs = Vec::new();
                     while !blk.ptr.is_null() {
-                        let mut inst_lines = Vec::new();
+                        let mut inst_locs = Vec::new();
                         let mut inner_op = mlirBlockGetFirstOperation(blk);
                         while !inner_op.ptr.is_null() {
                             let in_id = mlirIdentifierStr(mlirOperationGetName(inner_op));
                             let in_b =
                                 std::slice::from_raw_parts(in_id.data.cast::<u8>(), in_id.length);
                             if !in_b.starts_with(b"llvm.mlir.") {
-                                inst_lines.push(extract_explicit_mlir_line(
+                                inst_locs.push(extract_explicit_mlir_loc(
                                     mlirOperationGetLocation(inner_op),
                                 ));
                             }
                             inner_op = mlirOperationGetNextInBlock(inner_op);
                         }
-                        block_inst_lines.push(inst_lines);
+                        block_inst_locs.push(inst_locs);
                         blk = mlirBlockGetNextInRegion(blk);
                     }
                     let _ = out.insert(
                         sym_name,
                         ExtractedFnDebugLocs {
-                            fn_line,
-                            block_inst_lines,
+                            fn_loc,
+                            block_inst_locs,
                         },
                     );
                 }
@@ -3283,8 +3619,18 @@ fn finalize_translated_llvm_module(
     {
         mark_musttail_calls_gc_leaf(owned.context, owned.module);
     }
+    forbid_cross_cconv_callee_pop_tail_calls(owned.module);
+    if obj_fmt != ObjectContainerFormat::Wasm {
+        // SAFETY: `owned.context` and `owned.module` are live handles in the same LLVM context;
+        // runs prior to `attach_*_debug_tables` so `-g` attaches a valid `!dbg` location to the call.
+        unsafe {
+            emit_unit_backtrace_sites_table(owned.context, owned.module, request, mlir_locs);
+        }
+    }
     match request.debug_info {
-        DebugInfoMode::Disabled => {}
+        DebugInfoMode::Disabled => {
+            strip_all_debug_var_attributes(owned.module);
+        }
         DebugInfoMode::DwarfLineTables => {
             attach_dwarf_line_tables(owned.context, owned.module, request, mlir_locs);
         }
@@ -3476,6 +3822,56 @@ unsafe fn function_has_no_entry_allocas(func: mlir_sys::LLVMValueRef) -> bool {
     }
 }
 
+/// Enforces bidirectional `ccc <-> tailcc`/`ghccc` callee-pop ABI invariants:
+/// 1. Inside `tailcc`/`ghccc` definitions, marks non-intrinsic cross-convention calls `notail` so
+///    LLVM's sibling-call lowering never elides callee-pop stack cleanup when calling a `ccc` target.
+/// 2. Inside non-`tailcc`/`ghccc` definitions that call any `tailcc`/`ghccc` target, attaches
+///    `"frame-pointer"="all"` so DWARF/Compact-Unwind CFAs remain anchored on FP across callee-pop
+///    `SP` adjustments.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+fn forbid_cross_cconv_callee_pop_tail_calls(llvm_mod: LLVMModuleRef) {
+    // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; mutates `TailCallKind` or attaches
+    // `"frame-pointer"="all"` in place on cross-convention `CallInst`s and their callers.
+    unsafe {
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            if LLVMIsDeclaration(func) == 0 {
+                let fn_cc = ffi::LLVMGetFunctionCallConv(func);
+                let fn_is_callee_pop =
+                    fn_cc == ffi::LLVM_TAIL_CALL_CONV || fn_cc == ffi::LLVM_GHC_CALL_CONV;
+                let mut bb = LLVMGetFirstBasicBlock(func);
+                while !bb.is_null() {
+                    let mut inst = LLVMGetFirstInstruction(bb);
+                    while !inst.is_null() {
+                        let call = ffi::LLVMIsACallInst(inst);
+                        if !call.is_null() && ffi::LLVMIsAIntrinsicInst(call).is_null() {
+                            let call_cc = ffi::LLVMGetInstructionCallConv(call);
+                            if fn_is_callee_pop {
+                                if call_cc != fn_cc {
+                                    ffi::LLVMSetTailCallKind(call, ffi::LLVM_TAIL_CALL_KIND_NOTAIL);
+                                }
+                            } else if call_cc == ffi::LLVM_TAIL_CALL_CONV
+                                || call_cc == ffi::LLVM_GHC_CALL_CONV
+                            {
+                                ffi::LLVMAddTargetDependentFunctionAttr(
+                                    func,
+                                    c"frame-pointer".as_ptr(),
+                                    c"all".as_ptr(),
+                                );
+                            }
+                        }
+                        inst = LLVMGetNextInstruction(inst);
+                    }
+                    bb = LLVMGetNextBasicBlock(bb);
+                }
+            }
+            func = LLVMGetNextFunction(func);
+        }
+    }
+}
+
 /// Checks whether `call` is a `musttail` call or a retired `tailcc`/`ghccc` `tail` call immediately
 /// followed by `ret` of `call` inside an `alloca`-free function.
 ///
@@ -3609,6 +4005,263 @@ fn apply_frame_pointer_attributes(llvm_mod: LLVMModuleRef, mode: FramePointerMod
     }
 }
 
+/// 8-byte ASCII magic `"OLANGBTS"` (`0x5354_4247_4E41_4C4F`) identifying `@__olang_backtrace_sites`.
+const BACKTRACE_SITES_MAGIC: u64 = 0x5354_4247_4E41_4C4F;
+
+/// Collected per-function metadata emitted into `@__olang_backtrace_sites`.
+struct UnitBacktraceFnSite {
+    /// Defined LLVM function value handle.
+    func_val: mlir_sys::LLVMValueRef,
+    /// Byte offset of this function's name inside the unit string pool.
+    def_off: u32,
+    /// Byte length of this function's name inside the unit string pool.
+    def_len: u32,
+    /// Resolved 1-based `.ml` source line number.
+    line: u32,
+}
+
+/// Resolves the 1-based `.ml` definition line for `fn_name` from `request` and `mlir_locs`.
+///
+/// # Arguments
+/// * `fn_name` - LLVM function symbol name.
+/// * `request` - [`CodegenRequest`] carrying source line mappings.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
+///
+/// # Returns
+/// 1-based source line number.
+fn resolve_fn_backtrace_line(
+    fn_name: &str,
+    request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
+) -> u32 {
+    let base_line = u32::try_from(request.source_unit.default_line.get()).unwrap_or(1);
+    let line_map = request
+        .source_unit
+        .function_lines
+        .get(fn_name)
+        .cloned()
+        .or_else(|| lookup_lowered_function_lines(fn_name));
+    let mlir_fn = mlir_locs.get(fn_name);
+    line_map.map_or_else(
+        || {
+            mlir_fn
+                .and_then(|m| m.fn_line().or_else(|| m.first_inst_line()))
+                .unwrap_or(base_line)
+        },
+        |fmap| u32::try_from(fmap.definition_line.get()).unwrap_or(base_line),
+    )
+}
+
+/// Builds the 48-byte `{ ptr, i32 x 10 }` constant struct value for a single [`UnitBacktraceFnSite`].
+///
+/// # Arguments
+/// * `llvm_ctx` - Active `LLVMContextRef`.
+/// * `i32_ty` - Cached `i32` `LLVMTypeRef`.
+/// * `site` - [`UnitBacktraceFnSite`] descriptor.
+/// * `file_len` - Byte length of `source_filename` at offset `0` in `pool`.
+/// * `pool_len` - Total byte length of `pool`.
+///
+/// # Returns
+/// Constant 48-byte `OLANGBTS` site record `LLVMValueRef`.
+///
+/// # Safety
+/// Caller must pass valid handles belonging to `llvm_ctx`.
+unsafe fn build_backtrace_site_const_record(
+    llvm_ctx: LLVMContextRef,
+    i32_ty: mlir_sys::LLVMTypeRef,
+    site: &UnitBacktraceFnSite,
+    file_len: u32,
+    pool_len: u32,
+) -> mlir_sys::LLVMValueRef {
+    // SAFETY: Caller guarantees `llvm_ctx`, `i32_ty`, and `site.func_val` belong to the same context.
+    unsafe {
+        let mut fields = [
+            site.func_val,
+            LLVMConstInt(i32_ty, 0, 0),
+            LLVMConstInt(i32_ty, 0, 0),
+            LLVMConstInt(i32_ty, 0, 0),
+            LLVMConstInt(i32_ty, u64::from(file_len), 0),
+            LLVMConstInt(i32_ty, u64::from(site.def_off), 0),
+            LLVMConstInt(i32_ty, u64::from(site.def_len), 0),
+            LLVMConstInt(i32_ty, u64::from(site.line), 0),
+            LLVMConstInt(i32_ty, 1, 0),
+            LLVMConstInt(i32_ty, 1, 0),
+            LLVMConstInt(i32_ty, u64::from(pool_len), 0),
+        ];
+        LLVMConstStructInContext(llvm_ctx, fields.as_mut_ptr(), 11, 0)
+    }
+}
+
+/// Returns `true` for compiler-synthesized startup or closure-ABI shim functions (`*__init`, `@__olang_*shim_*`)
+/// that carry DWARF `DISubprogram` coverage at `line = 0` so they are omitted from `.ml` exception backtraces.
+///
+/// # Arguments
+/// * `fn_name` - LLVM IR function symbol name.
+///
+/// # Returns
+/// `true` when `fn_name` is a synthetic startup or closure/ABI shim wrapper.
+fn is_synthetic_backtrace_wrapper(fn_name: &str) -> bool {
+    fn_name.ends_with("__init")
+        || ["__olang_cshim_", "__olang_ushim_", "__olang_fpshim_"]
+            .iter()
+            .any(|prefix| fn_name.starts_with(prefix))
+}
+
+/// Scans defined functions in `llvm_mod`, collecting [`UnitBacktraceFnSite`]s, the unit string pool,
+/// and any defined `@<Unit>__init` function handle.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `request` - [`CodegenRequest`] carrying `.ml` source filename and line maps.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
+///
+/// # Returns
+/// `Some((init_fn, sites, pool, file_len))` if `llvm_mod` defines a `*__init` function, else `None`.
+///
+/// # Safety
+/// Caller must pass a valid live `llvm_mod` handle.
+unsafe fn collect_unit_backtrace_sites(
+    llvm_mod: LLVMModuleRef,
+    request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
+) -> Option<(
+    mlir_sys::LLVMValueRef,
+    Vec<UnitBacktraceFnSite>,
+    Vec<u8>,
+    u32,
+)> {
+    let mut pool = request
+        .source_unit
+        .source_filename
+        .as_str()
+        .as_bytes()
+        .to_vec();
+    let file_len = u32::try_from(pool.len()).unwrap_or(0);
+    let mut sites = Vec::new();
+    let mut init_fn_opt = None;
+    // SAFETY: Iterating defined functions in `llvm_mod`.
+    unsafe {
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            if LLVMIsDeclaration(func) == 0 {
+                let mut nlen: usize = 0;
+                let nptr = LLVMGetValueName2(func, &raw mut nlen);
+                let fn_name =
+                    String::from_utf8_lossy(std::slice::from_raw_parts(nptr.cast::<u8>(), nlen));
+                if fn_name.ends_with("__init") {
+                    init_fn_opt = Some(func);
+                }
+                let def_off = u32::try_from(pool.len()).unwrap_or(0);
+                let name_bytes = fn_name.as_bytes();
+                pool.extend_from_slice(name_bytes);
+                let def_len = u32::try_from(name_bytes.len()).unwrap_or(0);
+                let line = if is_synthetic_backtrace_wrapper(fn_name.as_ref()) {
+                    0
+                } else {
+                    resolve_fn_backtrace_line(fn_name.as_ref(), request, mlir_locs)
+                };
+                sites.push(UnitBacktraceFnSite {
+                    func_val: func,
+                    def_off,
+                    def_len,
+                    line,
+                });
+            }
+            func = LLVMGetNextFunction(func);
+        }
+    }
+    init_fn_opt.map(|init_fn| (init_fn, sites, pool, file_len))
+}
+
+/// Emits `@__olang_backtrace_sites` (`OLANGBTS` v1) and injects `@olang_rt_register_backtrace_sites`
+/// into `@<Unit>__init` whenever `llvm_mod` defines a compilation-unit initializer.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+/// * `request` - [`CodegenRequest`] carrying `.ml` source filename and line maps.
+/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
+///
+/// # Safety
+/// Caller must pass valid live `llvm_ctx` and `llvm_mod` handles in the same context.
+unsafe fn emit_unit_backtrace_sites_table(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+    request: &CodegenRequest,
+    mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
+) {
+    // SAFETY: Caller guarantees live `llvm_ctx` and `llvm_mod` handles in the same context.
+    unsafe {
+        let Some((init_fn, sites, pool, file_len)) =
+            collect_unit_backtrace_sites(llvm_mod, request, mlir_locs)
+        else {
+            return;
+        };
+        let void_ty = LLVMVoidTypeInContext(llvm_ctx);
+        let i8_ty = LLVMInt8TypeInContext(llvm_ctx);
+        let i32_ty = LLVMInt32TypeInContext(llvm_ctx);
+        let i64_ty = LLVMInt64TypeInContext(llvm_ctx);
+        let ptr_ty = LLVMPointerTypeInContext(llvm_ctx, 0);
+        let mut site_field_tys = [
+            ptr_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty,
+        ];
+        let site_ty = LLVMStructTypeInContext(llvm_ctx, site_field_tys.as_mut_ptr(), 11, 0);
+        let pool_len_u32 = u32::try_from(pool.len()).unwrap_or(0);
+        let mut rec_vals: Vec<mlir_sys::LLVMValueRef> = sites
+            .iter()
+            .map(|s| build_backtrace_site_const_record(llvm_ctx, i32_ty, s, file_len, pool_len_u32))
+            .collect();
+        let rec_cnt = u64::try_from(rec_vals.len()).unwrap_or(0);
+        let recs_arr = LLVMConstArray2(site_ty, rec_vals.as_mut_ptr(), rec_cnt);
+        let mut pool_vals: Vec<mlir_sys::LLVMValueRef> = pool
+            .iter()
+            .map(|&b| LLVMConstInt(i8_ty, u64::from(b), 0))
+            .collect();
+        let pool_cnt = u64::try_from(pool_vals.len()).unwrap_or(0);
+        let pool_arr = LLVMConstArray2(i8_ty, pool_vals.as_mut_ptr(), pool_cnt);
+        let mut top_vals = [
+            LLVMConstInt(i64_ty, BACKTRACE_SITES_MAGIC, 0),
+            LLVMConstInt(i64_ty, 1_u64 | (rec_cnt << 32), 0),
+            recs_arr,
+            pool_arr,
+        ];
+        let top_init = LLVMConstStructInContext(llvm_ctx, top_vals.as_mut_ptr(), 4, 0);
+        let bts_gv = LLVMAddGlobal(
+            llvm_mod,
+            LLVMTypeOf(top_init),
+            c"__olang_backtrace_sites".as_ptr(),
+        );
+        LLVMSetGlobalConstant(bts_gv, 1);
+        LLVMSetInitializer(bts_gv, top_init);
+        ffi::LLVMSetLinkage(bts_gv, ffi::LLVM_INTERNAL_LINKAGE);
+        LLVMSetAlignment(bts_gv, 8);
+
+        let mut reg_params = [ptr_ty];
+        let reg_ty = LLVMFunctionType(void_ty, reg_params.as_mut_ptr(), 1, 0);
+        let reg_fn = LLVMAddFunction(
+            llvm_mod,
+            c"olang_rt_register_backtrace_sites".as_ptr(),
+            reg_ty,
+        );
+        let entry_bb = LLVMGetFirstBasicBlock(init_fn);
+        let mut insert_before = LLVMGetFirstInstruction(entry_bb);
+        while !LLVMIsAAllocaInst(insert_before).is_null() {
+            insert_before = LLVMGetNextInstruction(insert_before);
+        }
+        let builder = OwnedLlvmBuilder(LLVMCreateBuilderInContext(llvm_ctx));
+        LLVMPositionBuilderBefore(builder.0, insert_before);
+        let mut call_args = [bts_gv];
+        let _ = LLVMBuildCall2(
+            builder.0,
+            reg_ty,
+            reg_fn,
+            call_args.as_mut_ptr(),
+            1,
+            c"".as_ptr(),
+        );
+    }
+}
+
 /// Attaches `"Dwarf Version"` (`4`) and `"Debug Info Version"` (`3`) module flags to `llvm_mod`.
 ///
 /// # Arguments
@@ -3679,24 +4332,428 @@ fn add_codeview_module_flags(llvm_ctx: LLVMContextRef, llvm_mod: LLVMModuleRef) 
     }
 }
 
-/// Attaches `DISubprogram` and per-instruction `DILocation` metadata to defined `func` using real `.ml` source lines.
+/// Attribute key carrying encoded DWARF local/parameter bindings from `oml_to_llvm`.
+const DBG_VARS_ATTR_KEY: &[u8] = b"olang.dbg.vars";
+
+/// Removes `"olang.dbg.vars"` function string attributes across `llvm_mod` when debug info is disabled.
 ///
 /// # Arguments
-/// * `llvm_ctx` - Owning `LLVMContextRef`.
-/// * `dib` - Active `LLVMDIBuilderRef`.
-/// * `di_file` - Owning `DIFile` metadata node.
-/// * `subr_ty` - Shared `DISubroutineType` metadata node.
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+fn strip_all_debug_var_attributes(llvm_mod: LLVMModuleRef) {
+    let klen = c_uint::try_from(DBG_VARS_ATTR_KEY.len()).unwrap_or(14);
+    // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; `LLVMRemoveStringAttributeAtIndex` is a no-op if absent.
+    unsafe {
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            ffi::LLVMRemoveStringAttributeAtIndex(
+                func,
+                ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX,
+                DBG_VARS_ATTR_KEY.as_ptr().cast::<c_char>(),
+                klen,
+            );
+            func = LLVMGetNextFunction(func);
+        }
+    }
+}
+
+/// Decoded variable value binding from `"olang.dbg.vars"`.
+enum DecodedDbgBinding {
+    /// 0-based LLVM formal parameter ordinal (`LLVMGetParam(func, idx)`).
+    Param(c_uint),
+    /// Signed 64-bit immediate constant (`LLVMConstInt(i64_ty, bits, 0)`).
+    ConstI64(i64),
+    /// `(bb_idx, non_phi_inst_idx)` non-PHI instruction coordinate in `func`.
+    Inst(usize, usize),
+    /// Fallback `Val_unit = 1 : i64` immediate at function entry.
+    UnitFallback,
+}
+
+/// Decoded OCaml DWARF variable entry from `"olang.dbg.vars"`.
+struct DecodedDbgVar {
+    /// Optional 1-based formal parameter number (`None` for `let`-bound local variables).
+    param_arg_no: Option<c_uint>,
+    /// Decoded UTF-8 variable identifier.
+    name: String,
+    /// 1-based declaration line.
+    line: c_uint,
+    /// 1-based declaration column.
+    col: c_uint,
+    /// Value binding descriptor.
+    binding: DecodedDbgBinding,
+}
+
+/// Decodes a hex-encoded ASCII byte string back into UTF-8.
+///
+/// # Arguments
+/// * `hex` - Even-length hexadecimal string.
+///
+/// # Returns
+/// Decoded UTF-8 `String` (`None` if malformed or empty).
+fn decode_hex_ident(hex: &str) -> Option<String> {
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+    let mut bytes = Vec::with_capacity(hex.len() / 2);
+    for pair in hex.as_bytes().as_chunks::<2>().0 {
+        let s = std::str::from_utf8(pair).ok()?;
+        bytes.push(u8::from_str_radix(s, 16).ok()?);
+    }
+    String::from_utf8(bytes).ok()
+}
+
+/// Extracts, decodes, and strips the `"olang.dbg.vars"` attribute on `func`.
+///
+/// # Arguments
+/// * `func` - Defined LLVM function `LLVMValueRef`.
+///
+/// # Returns
+/// Ordered [`DecodedDbgVar`] vector (empty if `"olang.dbg.vars"` was absent).
+///
+/// # Safety
+/// Caller must pass a valid defined function `LLVMValueRef`.
+unsafe fn take_decoded_fn_debug_vars(func: mlir_sys::LLVMValueRef) -> Vec<DecodedDbgVar> {
+    let klen = c_uint::try_from(DBG_VARS_ATTR_KEY.len()).unwrap_or(14);
+    // SAFETY: Queries and removes `"olang.dbg.vars"` on live function `func`.
+    let raw_opt = unsafe {
+        let attr = ffi::LLVMGetStringAttributeAtIndex(
+            func,
+            ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX,
+            DBG_VARS_ATTR_KEY.as_ptr().cast::<c_char>(),
+            klen,
+        );
+        if attr.is_null() {
+            None
+        } else {
+            let mut vlen: c_uint = 0;
+            let vptr = ffi::LLVMGetStringAttributeValue(attr, &raw mut vlen);
+            let slice =
+                std::slice::from_raw_parts(vptr.cast::<u8>(), usize::try_from(vlen).unwrap_or(0));
+            let text = String::from_utf8_lossy(slice).into_owned();
+            ffi::LLVMRemoveStringAttributeAtIndex(
+                func,
+                ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX,
+                DBG_VARS_ATTR_KEY.as_ptr().cast::<c_char>(),
+                klen,
+            );
+            Some(text)
+        }
+    };
+    let Some(raw) = raw_opt else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in raw.split(';').filter(|s| !s.is_empty()) {
+        let mut parts = entry.split(',');
+        let (Some(kind_s), Some(hex_nm), Some(line_s), Some(col_s), Some(bind_s)) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            continue;
+        };
+        let Some(name) = decode_hex_ident(hex_nm) else {
+            continue;
+        };
+        let param_arg_no = kind_s
+            .strip_prefix('P')
+            .and_then(|n| n.parse::<c_uint>().ok())
+            .filter(|&n| n >= 1);
+        let line = line_s.parse::<c_uint>().unwrap_or(1).max(1);
+        let col = col_s.parse::<c_uint>().unwrap_or(1).max(1);
+        let binding = if let Some(ps) = bind_s.strip_prefix('p')
+            && let Ok(pi) = ps.parse::<c_uint>()
+        {
+            DecodedDbgBinding::Param(pi)
+        } else if let Some(cs) = bind_s.strip_prefix('c')
+            && let Ok(imm) = cs.parse::<i64>()
+        {
+            DecodedDbgBinding::ConstI64(imm)
+        } else if let Some(is) = bind_s.strip_prefix('i')
+            && let Some((bs, os)) = is.split_once('.')
+            && let (Ok(bi), Ok(oi)) = (bs.parse::<usize>(), os.parse::<usize>())
+        {
+            DecodedDbgBinding::Inst(bi, oi)
+        } else {
+            DecodedDbgBinding::UnitFallback
+        };
+        out.push(DecodedDbgVar {
+            param_arg_no,
+            name,
+            line,
+            col,
+            binding,
+        });
+    }
+    out
+}
+
+/// Shared module-level DWARF type/file/cache context passed into [`attach_function_debug_locations`].
+struct ModuleDwarfBuildCtx<'a> {
+    /// Owning `LLVMContextRef`.
+    llvm_ctx: LLVMContextRef,
+    /// Active `LLVMDIBuilderRef`.
+    dib: LLVMDIBuilderRef,
+    /// Primary compilation-unit `DIFile`.
+    di_file: mlir_sys::LLVMMetadataRef,
+    ///Compilation-unit source directory string.
+    dir_str: &'a str,
+    /// Shared `DISubroutineType`.
+    subr_ty: mlir_sys::LLVMMetadataRef,
+    /// `DIDerivedType` typedef `ocaml_value` -> 64-bit `DIBasicType` `ocaml_word`.
+    ocaml_val_ty: mlir_sys::LLVMMetadataRef,
+    /// Shared empty `DIExpression` (`!DIExpression()`).
+    empty_expr: mlir_sys::LLVMMetadataRef,
+    /// Cached `(file, line) -> inlined DISubprogram` scopes for `InlinedAt` `DILocation` chains.
+    inlined_scopes: HashMap<(String, c_uint), mlir_sys::LLVMMetadataRef>,
+}
+
+/// Materializes an [`ExtractedMlirLoc`] (including recursive `inlined_at` caller chains) into a `DILocation`.
+///
+/// Outermost frame is always scoped to `root_sp` (`func`'s `DISubprogram`), while inner inlined frames
+/// receive cached local `DISubprogram` scopes so LLVM's `Verifier::visitDILocation` invariants hold.
+///
+/// # Arguments
+/// * `dctx` - Mutable [`ModuleDwarfBuildCtx`].
+/// * `loc` - Extracted MLIR operation location chain.
+/// * `root_sp` - Enclosing function's `DISubprogram`.
+/// * `is_optimized` - `1` when optimization level `!= O0`, else `0`.
+///
+/// # Returns
+/// Scoped `DILocation` `LLVMMetadataRef`.
+///
+/// # Safety
+/// Caller must ensure `dctx` and `root_sp` belong to the active module and context.
+unsafe fn materialize_di_location_chain(
+    dctx: &mut ModuleDwarfBuildCtx<'_>,
+    loc: &ExtractedMlirLoc,
+    root_sp: mlir_sys::LLVMMetadataRef,
+    is_optimized: LLVMBool,
+) -> mlir_sys::LLVMMetadataRef {
+    // SAFETY: Caller guarantees live `dctx` and `root_sp` handles in the same LLVM context.
+    unsafe {
+        let Some(parent) = loc.inlined_at.as_deref() else {
+            return ffi::LLVMDIBuilderCreateDebugLocation(
+                dctx.llvm_ctx,
+                loc.line,
+                loc.col,
+                root_sp,
+                std::ptr::null_mut(),
+            );
+        };
+        let parent_dl = materialize_di_location_chain(dctx, parent, root_sp, is_optimized);
+        let key = (loc.file.clone(), loc.line);
+        let inlined_sp = if let Some(&cached) = dctx.inlined_scopes.get(&key) {
+            cached
+        } else {
+            let inl_file = ffi::LLVMDIBuilderCreateFile(
+                dctx.dib,
+                loc.file.as_ptr().cast::<c_char>(),
+                loc.file.len(),
+                dctx.dir_str.as_ptr().cast::<c_char>(),
+                dctx.dir_str.len(),
+            );
+            let inl_name = format!("__olang_inlined_{}_{}", loc.file, loc.line);
+            let sp = ffi::LLVMDIBuilderCreateFunction(
+                dctx.dib,
+                inl_file,
+                inl_name.as_ptr().cast::<c_char>(),
+                inl_name.len(),
+                inl_name.as_ptr().cast::<c_char>(),
+                inl_name.len(),
+                inl_file,
+                loc.line,
+                dctx.subr_ty,
+                1,
+                1,
+                loc.line,
+                0,
+                is_optimized,
+            );
+            let _ = dctx.inlined_scopes.insert(key, sp);
+            sp
+        };
+        ffi::LLVMDIBuilderCreateDebugLocation(
+            dctx.llvm_ctx,
+            loc.line,
+            loc.col,
+            inlined_sp,
+            parent_dl,
+        )
+    }
+}
+
+/// Emits `DIParameterVariable` / `DILocalVariable` descriptors and `#dbg_value` records for `vars` on `func`.
+///
+/// # Arguments
+/// * `dctx` - Active [`ModuleDwarfBuildCtx`].
+/// * `func` - Defined LLVM function `LLVMValueRef`.
+/// * `sp` - `func`'s `DISubprogram`.
+/// * `non_phi_by_bb` - Per-block `(inst, after_inst)` pairs collected prior to `DbgRecord` insertion.
+/// * `vars` - Decoded [`DecodedDbgVar`] slice.
+///
+/// # Safety
+/// Caller must pass valid handles for a non-declaration `func` belonging to `dctx.llvm_ctx`.
+unsafe fn attach_function_debug_variables(
+    dctx: &ModuleDwarfBuildCtx<'_>,
+    func: mlir_sys::LLVMValueRef,
+    sp: mlir_sys::LLVMMetadataRef,
+    non_phi_by_bb: &[Vec<(mlir_sys::LLVMValueRef, mlir_sys::LLVMValueRef)>],
+    vars: &[DecodedDbgVar],
+) {
+    // SAFETY: Caller guarantees `func` is a non-declaration function (`LLVMIsDeclaration(func) == 0`)
+    // whose entry block has at least one non-PHI instruction, and all handles belong to `dctx.llvm_ctx`.
+    unsafe {
+        let entry_first_inst = LLVMGetFirstInstruction(LLVMGetFirstBasicBlock(func));
+        let void_ty = LLVMVoidTypeInContext(dctx.llvm_ctx);
+        let i64_ty = LLVMInt64TypeInContext(dctx.llvm_ctx);
+        let param_cnt = ffi::LLVMCountParams(func);
+        let mut seen_arg_nos = HashSet::new();
+        for var in vars {
+            let di_var = if let Some(arg_no) = var.param_arg_no
+                && seen_arg_nos.insert(arg_no)
+            {
+                ffi::LLVMDIBuilderCreateParameterVariable(
+                    dctx.dib,
+                    sp,
+                    var.name.as_ptr().cast::<c_char>(),
+                    var.name.len(),
+                    arg_no,
+                    dctx.di_file,
+                    var.line,
+                    dctx.ocaml_val_ty,
+                    1,
+                    0,
+                )
+            } else {
+                ffi::LLVMDIBuilderCreateAutoVariable(
+                    dctx.dib,
+                    sp,
+                    var.name.as_ptr().cast::<c_char>(),
+                    var.name.len(),
+                    dctx.di_file,
+                    var.line,
+                    dctx.ocaml_val_ty,
+                    1,
+                    0,
+                    64,
+                )
+            };
+            let var_dl = ffi::LLVMDIBuilderCreateDebugLocation(
+                dctx.llvm_ctx,
+                var.line,
+                var.col,
+                sp,
+                std::ptr::null_mut(),
+            );
+            let mut before_inst = entry_first_inst;
+            let val = match var.binding {
+                DecodedDbgBinding::Param(p_idx) if p_idx < param_cnt => LLVMGetParam(func, p_idx),
+                DecodedDbgBinding::ConstI64(imm) => LLVMConstInt(i64_ty, imm.cast_unsigned(), 0),
+                DecodedDbgBinding::Inst(bb_i, inst_i) => {
+                    if let Some(&(inst, after_inst)) =
+                        non_phi_by_bb.get(bb_i).and_then(|v| v.get(inst_i))
+                        && LLVMTypeOf(inst) != void_ty
+                    {
+                        before_inst = after_inst;
+                        inst
+                    } else {
+                        LLVMConstInt(i64_ty, 1, 0)
+                    }
+                }
+                DecodedDbgBinding::Param(_) | DecodedDbgBinding::UnitFallback => {
+                    LLVMConstInt(i64_ty, 1, 0)
+                }
+            };
+            let _ = ffi::LLVMDIBuilderInsertDbgValueRecordBefore(
+                dctx.dib,
+                val,
+                di_var,
+                dctx.empty_expr,
+                var_dl,
+                before_inst,
+            );
+        }
+    }
+}
+
+/// Resolves the `DISubprogram` declaration line for `fn_name` (`0` for synthetic startup/shim wrappers).
+///
+/// # Arguments
+/// * `fn_name` - LLVM IR function symbol name.
+/// * `line_map` - Optional proportional [`FunctionLineMap`].
+/// * `mlir_fn` - Optional extracted MLIR [`ExtractedFnDebugLocs`].
+/// * `base_line` - Fallback compilation-unit line number.
+///
+/// # Returns
+/// DWARF subprogram line number (`0` for synthetic wrappers).
+fn resolve_dwarf_subprogram_line(
+    fn_name: &str,
+    line_map: Option<&FunctionLineMap>,
+    mlir_fn: Option<&ExtractedFnDebugLocs>,
+    base_line: c_uint,
+) -> c_uint {
+    if is_synthetic_backtrace_wrapper(fn_name) {
+        return 0;
+    }
+    line_map.map_or_else(
+        || {
+            mlir_fn
+                .and_then(ExtractedFnDebugLocs::fn_line)
+                .or_else(|| mlir_fn.and_then(ExtractedFnDebugLocs::first_inst_line))
+                .unwrap_or(base_line)
+        },
+        |fmap| u32::try_from(fmap.definition_line.get()).unwrap_or(u32::MAX),
+    )
+}
+
+/// Resolves fallback `(line, col)` for an instruction without an explicit MLIR location (`(0, 0)` on synthetic wrappers).
+///
+/// # Arguments
+/// * `fn_name` - LLVM IR function symbol name.
+/// * `line_map` - Optional proportional [`FunctionLineMap`].
+/// * `mlir_fn` - Optional extracted MLIR [`ExtractedFnDebugLocs`].
+/// * `inst_pos` - `(global_inst_idx, total_insts)` instruction coordinates.
+/// * `default_line` - Source unit [`LineNumber`] fallback.
+///
+/// # Returns
+/// `(inst_line, inst_col)` DWARF coordinates.
+fn resolve_dwarf_fallback_inst_loc(
+    fn_name: &str,
+    line_map: Option<&FunctionLineMap>,
+    mlir_fn: Option<&ExtractedFnDebugLocs>,
+    inst_pos: (usize, usize),
+    default_line: LineNumber,
+) -> (c_uint, c_uint) {
+    if is_synthetic_backtrace_wrapper(fn_name) {
+        return (0, 0);
+    }
+    let base_line: c_uint = u32::try_from(default_line.get()).unwrap_or(u32::MAX);
+    line_map.map_or_else(
+        || {
+            let fl = mlir_fn.and_then(|m| m.fn_loc.as_ref());
+            (fl.map_or(base_line, |l| l.line), fl.map_or(1, |l| l.col))
+        },
+        |fmap| {
+            let resolved = fmap.resolve_instruction_line(inst_pos.0, inst_pos.1, default_line);
+            (u32::try_from(resolved.get()).unwrap_or(u32::MAX), 1)
+        },
+    )
+}
+
+/// Attaches `DISubprogram`, per-instruction `DILocation` (with column & `InlinedAt`), and local variable `#dbg_value`s to `func`.
+///
+/// # Arguments
+/// * `dctx` - Mutable [`ModuleDwarfBuildCtx`].
 /// * `func` - Defined function `LLVMValueRef`.
 /// * `request` - [`CodegenRequest`] carrying source line mappings and optimization level.
-/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
+/// * `mlir_locs` - Extracted MLIR debug locations keyed by function symbol name.
 ///
 /// # Safety
 /// Caller must pass valid live LLVM handles belonging to the same `LLVMModuleRef` and `LLVMContextRef`.
 unsafe fn attach_function_debug_locations(
-    llvm_ctx: LLVMContextRef,
-    dib: LLVMDIBuilderRef,
-    di_file: mlir_sys::LLVMMetadataRef,
-    subr_ty: mlir_sys::LLVMMetadataRef,
+    dctx: &mut ModuleDwarfBuildCtx<'_>,
     func: mlir_sys::LLVMValueRef,
     request: &CodegenRequest,
     mlir_locs: &HashMap<String, ExtractedFnDebugLocs>,
@@ -3704,12 +4761,14 @@ unsafe fn attach_function_debug_locations(
     let base_line: c_uint =
         u32::try_from(request.source_unit.default_line.get()).unwrap_or(u32::MAX);
     let is_optimized: LLVMBool = i32::from(request.opt_level != OptimizationLevel::O0);
-    // SAFETY: Caller guarantees live handles; attaches one `DISubprogram` and scoped `DILocation`s.
+    // SAFETY: Caller guarantees live handles; attaches `DISubprogram`, scoped `DILocation`s, and `#dbg_value`s.
     unsafe {
+        let decoded_vars = take_decoded_fn_debug_vars(func);
         let mut name_len: usize = 0;
         let name_ptr = LLVMGetValueName2(func, std::ptr::from_mut(&mut name_len));
         let name_bytes = std::slice::from_raw_parts(name_ptr.cast::<u8>(), name_len);
         let fn_name = String::from_utf8_lossy(name_bytes);
+        let is_synth = is_synthetic_backtrace_wrapper(fn_name.as_ref());
         let line_map = request
             .source_unit
             .function_lines
@@ -3717,25 +4776,18 @@ unsafe fn attach_function_debug_locations(
             .cloned()
             .or_else(|| lookup_lowered_function_lines(fn_name.as_ref()));
         let mlir_fn = mlir_locs.get(fn_name.as_ref());
-        let mlir_fn_line = mlir_fn.and_then(|m| m.fn_line);
-        let fn_line = line_map.as_ref().map_or_else(
-            || {
-                mlir_fn_line
-                    .or_else(|| mlir_fn.and_then(ExtractedFnDebugLocs::first_inst_line))
-                    .unwrap_or(base_line)
-            },
-            |fmap| u32::try_from(fmap.definition_line.get()).unwrap_or(u32::MAX),
-        );
+        let fn_line =
+            resolve_dwarf_subprogram_line(fn_name.as_ref(), line_map.as_ref(), mlir_fn, base_line);
         let sp = ffi::LLVMDIBuilderCreateFunction(
-            dib,
-            di_file,
+            dctx.dib,
+            dctx.di_file,
             name_ptr,
             name_len,
             name_ptr,
             name_len,
-            di_file,
+            dctx.di_file,
             fn_line,
-            subr_ty,
+            dctx.subr_ty,
             0,
             1,
             fn_line,
@@ -3745,58 +4797,65 @@ unsafe fn attach_function_debug_locations(
         ffi::LLVMSetSubprogram(func, sp);
 
         let total_insts = count_defined_fn_instructions(func);
-        let mut global_inst_idx: usize = 0;
-        let mut bb_idx: usize = 0;
+        let (mut global_inst_idx, mut bb_idx, mut non_phi_by_bb) = (0_usize, 0_usize, Vec::new());
         let mut bb = LLVMGetFirstBasicBlock(func);
         while !bb.is_null() {
-            let mut non_phi_in_bb: usize = 0;
+            let (mut bb_non_phis, mut non_phi_in_bb) = (Vec::new(), 0_usize);
             let mut inst = LLVMGetFirstInstruction(bb);
             while !inst.is_null() {
-                let mlir_inst_line = if LLVMIsAPHINode(inst).is_null() {
+                let next_inst = LLVMGetNextInstruction(inst);
+                let mlir_inst_loc = if LLVMIsAPHINode(inst).is_null() {
                     let cur_non_phi = non_phi_in_bb;
                     non_phi_in_bb = non_phi_in_bb.saturating_add(1);
-                    mlir_fn.and_then(|m| m.line_at(bb_idx, cur_non_phi))
+                    let after_inst = if next_inst.is_null() { inst } else { next_inst };
+                    bb_non_phis.push((inst, after_inst));
+                    (!is_synth)
+                        .then(|| mlir_fn.and_then(|m| m.loc_at(bb_idx, cur_non_phi)))
+                        .flatten()
                 } else {
                     None
                 };
-                let inst_line = mlir_inst_line.unwrap_or_else(|| {
-                    line_map.as_ref().map_or_else(
-                        || mlir_fn_line.unwrap_or(base_line),
-                        |fmap| {
-                            let resolved = fmap.resolve_instruction_line(
-                                global_inst_idx,
-                                total_insts,
-                                request.source_unit.default_line,
-                            );
-                            u32::try_from(resolved.get()).unwrap_or(u32::MAX)
-                        },
+                let loc = if let Some(explicit_loc) = mlir_inst_loc {
+                    materialize_di_location_chain(dctx, explicit_loc, sp, is_optimized)
+                } else {
+                    let (inst_line, inst_col) = resolve_dwarf_fallback_inst_loc(
+                        fn_name.as_ref(),
+                        line_map.as_ref(),
+                        mlir_fn,
+                        (global_inst_idx, total_insts),
+                        request.source_unit.default_line,
+                    );
+                    ffi::LLVMDIBuilderCreateDebugLocation(
+                        dctx.llvm_ctx,
+                        inst_line,
+                        inst_col,
+                        sp,
+                        std::ptr::null_mut(),
                     )
-                });
-                let loc = ffi::LLVMDIBuilderCreateDebugLocation(
-                    llvm_ctx,
-                    inst_line,
-                    1,
-                    sp,
-                    std::ptr::null_mut(),
-                );
+                };
                 ffi::LLVMInstructionSetDebugLoc(inst, loc);
                 global_inst_idx = global_inst_idx.saturating_add(1);
-                inst = LLVMGetNextInstruction(inst);
+                inst = next_inst;
             }
+            non_phi_by_bb.push(bb_non_phis);
             bb_idx = bb_idx.saturating_add(1);
             bb = LLVMGetNextBasicBlock(bb);
+        }
+        if !decoded_vars.is_empty() {
+            attach_function_debug_variables(dctx, func, sp, &non_phi_by_bb, &decoded_vars);
         }
     }
 }
 
-/// Synthesizes `DIFile`, `DICompileUnit`, `DISubprogram`, and per-instruction `DILocation` nodes.
+/// Synthesizes `FullDebug` `DIFile`, `DICompileUnit`, `DIBasicType`/`DIDerivedType`, `DISubprogram`,
+/// exact `DILocation`s, and `DIParameterVariable`/`DILocalVariable` `#dbg_value` records.
 ///
 /// # Arguments
 /// * `llvm_ctx` - Owning `LLVMContextRef`.
 /// * `llvm_mod` - Target `LLVMModuleRef`.
 /// * `file_and_dir` - `(source_filename, source_directory)` pair.
 /// * `request` - [`CodegenRequest`] carrying line and opt-level metadata.
-/// * `mlir_locs` - Extracted MLIR `FileLineCol` debug locations keyed by function symbol name.
+/// * `mlir_locs` - Extracted MLIR debug locations keyed by function symbol name.
 fn populate_debug_line_tables(
     llvm_ctx: LLVMContextRef,
     llvm_mod: LLVMModuleRef,
@@ -3808,10 +4867,11 @@ fn populate_debug_line_tables(
     let producer = concat!("olang ", env!("CARGO_PKG_VERSION"), " (LLVM 23)");
     let is_optimized: LLVMBool = i32::from(request.opt_level != OptimizationLevel::O0);
 
-    // SAFETY: `llvm_ctx` and `llvm_mod` are valid live LLVM 23 handles. Every instruction inside
-    // each defined function receives a `DILocation` scoped to that function's `DISubprogram`,
-    // satisfying LLVM's inlinable-call debug-location invariant. `OwnedDIBuilder` finalizes on drop.
+    // SAFETY: `llvm_ctx` and `llvm_mod` are valid live LLVM 23 handles. Ensures `NewDbgInfoFormat`
+    // is active prior to `#dbg_value` insertion, attaches `FullDebug` OCaml compile unit + types,
+    // and finalizes `OwnedDIBuilder` on drop.
     unsafe {
+        ffi::LLVMSetIsNewDbgInfoFormat(llvm_mod, 1);
         let dib = OwnedDIBuilder(ffi::LLVMCreateDIBuilder(llvm_mod));
         let di_file = ffi::LLVMDIBuilderCreateFile(
             dib.0,
@@ -3832,7 +4892,7 @@ fn populate_debug_line_tables(
             0,
             std::ptr::null(),
             0,
-            ffi::LLVM_DWARF_EMISSION_LINE_TABLES_ONLY,
+            ffi::LLVM_DWARF_EMISSION_FULL,
             0,
             0,
             1,
@@ -3841,15 +4901,45 @@ fn populate_debug_line_tables(
             std::ptr::null(),
             0,
         );
+        let word_name = b"ocaml_word";
+        let ocaml_word_ty = ffi::LLVMDIBuilderCreateBasicType(
+            dib.0,
+            word_name.as_ptr().cast::<c_char>(),
+            word_name.len(),
+            64,
+            ffi::DW_ATE_SIGNED,
+            0,
+        );
+        let val_name = b"ocaml_value";
+        let ocaml_val_ty = ffi::LLVMDIBuilderCreateTypedef(
+            dib.0,
+            ocaml_word_ty,
+            val_name.as_ptr().cast::<c_char>(),
+            val_name.len(),
+            di_file,
+            1,
+            di_file,
+            64,
+        );
+        let mut subr_params = [ocaml_val_ty];
         let subr_ty =
-            ffi::LLVMDIBuilderCreateSubroutineType(dib.0, di_file, std::ptr::null_mut(), 0, 0);
+            ffi::LLVMDIBuilderCreateSubroutineType(dib.0, di_file, subr_params.as_mut_ptr(), 1, 0);
+        let empty_expr = ffi::LLVMDIBuilderCreateExpression(dib.0, std::ptr::null_mut(), 0);
+        let mut dctx = ModuleDwarfBuildCtx {
+            llvm_ctx,
+            dib: dib.0,
+            di_file,
+            dir_str,
+            subr_ty,
+            ocaml_val_ty,
+            empty_expr,
+            inlined_scopes: HashMap::new(),
+        };
 
         let mut func = LLVMGetFirstFunction(llvm_mod);
         while !func.is_null() {
             if LLVMIsDeclaration(func) == 0 {
-                attach_function_debug_locations(
-                    llvm_ctx, dib.0, di_file, subr_ty, func, request, mlir_locs,
-                );
+                attach_function_debug_locations(&mut dctx, func, request, mlir_locs);
             }
             func = LLVMGetNextFunction(func);
         }
@@ -3871,14 +4961,15 @@ fn attach_dwarf_line_tables(
 ) {
     add_dwarf_module_flags(llvm_ctx, llvm_mod);
     let file_str = request.source_unit.source_filename.as_str();
-    let dir_str = request.source_unit.source_directory.to_string_lossy();
-    populate_debug_line_tables(
-        llvm_ctx,
-        llvm_mod,
-        (file_str, dir_str.as_ref()),
-        request,
-        mlir_locs,
-    );
+    let raw_dir = request.source_unit.source_directory.to_string_lossy();
+    let cwd_buf = std::env::current_dir().unwrap_or_default();
+    let cwd_lossy = cwd_buf.to_string_lossy();
+    let dir_ref = if raw_dir.is_empty() {
+        cwd_lossy.as_ref()
+    } else {
+        raw_dir.as_ref()
+    };
+    populate_debug_line_tables(llvm_ctx, llvm_mod, (file_str, dir_ref), request, mlir_locs);
 }
 
 /// Synthesizes Microsoft `CodeView` + `.debug$H` GHASH debug tables with normalized Windows source paths.
@@ -3905,6 +4996,71 @@ fn attach_codeview_debug_tables(
         request,
         mlir_locs,
     );
+}
+
+impl Llvm23TargetBackend {
+    /// Translates an in-memory `MlirModule` to an `LLVMModuleRef`, attaches target/debug metadata,
+    /// and executes `LLVMRunPasses` once.
+    ///
+    /// # Arguments
+    /// * `raw_module` - Live borrowed `MlirModule` handle.
+    /// * `purity` - [`MlirDialectPurity`] conversion requirement.
+    /// * `req` - Target, optimization, debug, and GC configuration.
+    ///
+    /// # Returns
+    /// Optimized [`LlvmIrModule`] ready for one or more artifact emissions.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::LlvmCodegen`] if `raw_module` is null, conversion fails, or passes fail.
+    fn translate_and_optimize_in_memory_mlir(
+        &self,
+        raw_module: MlirModule,
+        purity: MlirDialectPurity,
+        req: &CodegenRequest,
+    ) -> OlangResult<LlvmIrModule> {
+        let artifact = req.source_unit.source_filename.as_str();
+        let triple_str = req.target_triple.as_str();
+        if raw_module.ptr.is_null() {
+            return Err(OlangError::LlvmCodegen {
+                target_triple: triple_str.to_owned(),
+                artifact: artifact.to_owned(),
+                reason: String::from("null MlirModule supplied to compile_in_memory_mlir_module"),
+            });
+        }
+        let (c_triple, dl_cstr) =
+            self.resolve_target_data_layout_cstr(&req.target_triple, artifact)?;
+        // SAFETY: `raw_module.ptr` was verified non-null above; `mlirModuleGetContext` borrows the
+        // owning MLIR context and `mlirRegisterAllLLVMTranslations` is idempotent on that context.
+        let mod_ctx = unsafe {
+            let ctx = mlirModuleGetContext(raw_module);
+            mlirRegisterAllLLVMTranslations(ctx);
+            ctx
+        };
+        if purity == MlirDialectPurity::RequiresStandardConversion {
+            let conv_res = run_mlir_to_llvm_dialect_passes(mod_ctx, raw_module, self.fault);
+            if conv_res.value == 0 {
+                return Err(OlangError::LlvmCodegen {
+                    target_triple: triple_str.to_owned(),
+                    artifact: artifact.to_owned(),
+                    reason: String::from("MLIR func/cf/arith-to-llvm conversion pipeline failed"),
+                });
+            }
+        }
+        let mlir_locs = extract_mlir_module_debug_locs(raw_module);
+        // SAFETY: `LLVMContextCreate` allocates a fresh owned LLVM context, and
+        // `mlirTranslateModuleToLLVMIR` translates `raw_module` without taking ownership of `raw_module`.
+        let (llvm_ctx, llvm_mod) = unsafe {
+            let ctx = LLVMContextCreate();
+            let op = mlirModuleGetOperation(raw_module);
+            let module = mlirTranslateModuleToLLVMIR(op, ctx);
+            (ctx, module)
+        };
+        let mut ir_module = finalize_translated_llvm_module(
+            llvm_ctx, llvm_mod, &c_triple, &dl_cstr, req, &mlir_locs,
+        )?;
+        self.run_llvm_passes(&mut ir_module, req)?;
+        Ok(ir_module)
+    }
 }
 
 impl LlvmTargetPort for Llvm23TargetBackend {
@@ -3965,11 +5121,7 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                     reason: String::from("MLIR func/cf/arith-to-llvm conversion pipeline failed"),
                 });
             }
-            let locs = if request.debug_info == DebugInfoMode::Disabled {
-                HashMap::new()
-            } else {
-                extract_mlir_module_debug_locs(mlir_mod.0)
-            };
+            let locs = extract_mlir_module_debug_locs(mlir_mod.0);
 
             // SAFETY: `LLVMContextCreate` allocates a fresh owned LLVM context, and
             // `mlirTranslateModuleToLLVMIR` translates `mlir_mod.0` into an `LLVMModuleRef` in `ctx`.
@@ -4121,52 +5273,25 @@ impl LlvmTargetPort for Llvm23TargetBackend {
         req: &CodegenRequest,
     ) -> OlangResult<CodegenOutput> {
         let _ = fallback_text;
-        let artifact = req.source_unit.source_filename.as_str();
-        let triple_str = req.target_triple.as_str();
-        if raw_module.ptr.is_null() {
-            return Err(OlangError::LlvmCodegen {
-                target_triple: triple_str.to_owned(),
-                artifact: artifact.to_owned(),
-                reason: String::from("null MlirModule supplied to compile_in_memory_mlir_module"),
-            });
-        }
-        let (c_triple, dl_cstr) =
-            self.resolve_target_data_layout_cstr(&req.target_triple, artifact)?;
-        // SAFETY: `raw_module.ptr` was verified non-null above; `mlirModuleGetContext` borrows the
-        // owning MLIR context and `mlirRegisterAllLLVMTranslations` is idempotent on that context.
-        let mod_ctx = unsafe {
-            let ctx = mlirModuleGetContext(raw_module);
-            mlirRegisterAllLLVMTranslations(ctx);
-            ctx
-        };
-        if purity == MlirDialectPurity::RequiresStandardConversion {
-            let conv_res = run_mlir_to_llvm_dialect_passes(mod_ctx, raw_module, self.fault);
-            if conv_res.value == 0 {
-                return Err(OlangError::LlvmCodegen {
-                    target_triple: triple_str.to_owned(),
-                    artifact: artifact.to_owned(),
-                    reason: String::from("MLIR func/cf/arith-to-llvm conversion pipeline failed"),
-                });
-            }
-        }
-        let mlir_locs = if req.debug_info == DebugInfoMode::Disabled {
-            HashMap::new()
-        } else {
-            extract_mlir_module_debug_locs(raw_module)
-        };
-        // SAFETY: `LLVMContextCreate` allocates a fresh owned LLVM context, and
-        // `mlirTranslateModuleToLLVMIR` translates `raw_module` without taking ownership of `raw_module`.
-        let (llvm_ctx, llvm_mod) = unsafe {
-            let ctx = LLVMContextCreate();
-            let op = mlirModuleGetOperation(raw_module);
-            let module = mlirTranslateModuleToLLVMIR(op, ctx);
-            (ctx, module)
-        };
-        let mut ir_module = finalize_translated_llvm_module(
-            llvm_ctx, llvm_mod, &c_triple, &dl_cstr, req, &mlir_locs,
-        )?;
-        self.run_llvm_passes(&mut ir_module, req)?;
+        let ir_module = self.translate_and_optimize_in_memory_mlir(raw_module, purity, req)?;
         self.emit_machine_artifact(&ir_module, req)
+    }
+
+    fn compile_in_memory_mlir_module_object_and_asm(
+        &self,
+        raw_module: MlirModule,
+        purity: MlirDialectPurity,
+        fallback_text: Option<&VerifiedMlirText>,
+        object_req: &CodegenRequest,
+    ) -> OlangResult<(CodegenOutput, CodegenOutput)> {
+        let _ = fallback_text;
+        let ir_module =
+            self.translate_and_optimize_in_memory_mlir(raw_module, purity, object_req)?;
+        let mut asm_req = object_req.clone();
+        asm_req.artifact_kind = CodegenArtifactKind::TargetAssembly;
+        let asm_out = self.emit_machine_artifact(&ir_module, &asm_req)?;
+        let obj_out = self.emit_machine_artifact(&ir_module, object_req)?;
+        Ok((obj_out, asm_out))
     }
 
     fn emit_startup_entry_object(&self, spec: &StartupEntrySpec) -> OlangResult<CodegenOutput> {

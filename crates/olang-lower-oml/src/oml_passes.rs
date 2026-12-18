@@ -48,7 +48,10 @@ fn may_trigger_gc_or_safepoint(op: &OpKind) -> bool {
             | "oml.raise_value" => true,
             _ => false,
         },
-        OpKind::CfBr { .. } | OpKind::CfCondBr { .. } | OpKind::FuncReturn { .. } => false,
+        OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncReturn { .. } => false,
     }
 }
 
@@ -142,6 +145,22 @@ impl ValueRepState {
                                 }
                                 if usize::try_from(false_dest.raw()) == Ok(b_idx) {
                                     let _ = false_args.get(a_idx).map(|arg| incoming.push(arg.id));
+                                }
+                            }
+                            OpKind::CfSwitch {
+                                default_dest,
+                                default_args,
+                                cases,
+                                ..
+                            } => {
+                                if usize::try_from(default_dest.raw()) == Ok(b_idx) {
+                                    let _ =
+                                        default_args.get(a_idx).map(|arg| incoming.push(arg.id));
+                                }
+                                for (_, c_dest, c_args) in cases {
+                                    if usize::try_from(c_dest.raw()) == Ok(b_idx) {
+                                        let _ = c_args.get(a_idx).map(|arg| incoming.push(arg.id));
+                                    }
                                 }
                             }
                             OpKind::Generic { .. }
@@ -288,89 +307,65 @@ fn is_entry_param_unconditionally_int(fn_spec: &FunctionSpec, param_id: u32) -> 
     let mut has_int_witness = false;
     for blk in &fn_spec.blocks {
         for op in &blk.ops {
-            match op {
-                OpKind::Generic {
-                    op_name,
-                    operands,
-                    results,
-                    ..
-                } => {
-                    let uses_param = operands.iter().any(|v| v.id == param_id);
-                    let uses_cast = operands.iter().any(|v| cast_i64_ids.contains(&v.id));
-                    if uses_param {
-                        match op_name.as_str() {
-                            "oml.untag_int" => {
-                                has_int_witness = true;
-                            }
-                            "builtin.unrealized_conversion_cast" => {
-                                if let Some(&r) = results.first()
-                                    && r.ty == MlirType::Builtin(BuiltinScalarType::I64)
-                                {
-                                    cast_i64_ids.insert(r.id);
-                                } else {
-                                    return false;
-                                }
-                            }
-                            _ => return false,
-                        }
-                    } else if uses_cast {
-                        if matches!(op_name.as_str(), "llvm.add" | "llvm.mul") {
+            if non_generic_op_rejects_int_param(op, param_id, &cast_i64_ids) {
+                return false;
+            }
+            if let OpKind::Generic {
+                op_name,
+                operands,
+                results,
+                ..
+            } = op
+            {
+                let uses_param = operands.iter().any(|v| v.id == param_id);
+                let uses_cast = operands.iter().any(|v| cast_i64_ids.contains(&v.id));
+                if uses_param {
+                    match op_name.as_str() {
+                        "oml.untag_int" => {
                             has_int_witness = true;
-                        } else if matches!(
-                            op_name.as_str(),
-                            "llvm.or"
-                                | "llvm.sub"
-                                | "llvm.xor"
-                                | "llvm.and"
-                                | "llvm.shl"
-                                | "llvm.lshr"
-                                | "llvm.ashr"
-                        ) {
-                            // Allowed integer bit/comparison op, not sufficient alone without untag/add/mul/odd-or.
-                            if op_name == "llvm.or"
-                                && operands.iter().all(|v| {
-                                    cast_i64_ids.contains(&v.id)
-                                        || fn_spec.blocks.iter().flat_map(|b| &b.ops).any(|def| {
-                                            matches!(
-                                                def,
-                                                OpKind::Generic { op_name: dn, results: dr, attrs: da, .. }
-                                                if dn == "arith.constant"
-                                                    && dr.first().is_some_and(|r| r.id == v.id)
-                                                    && matches!(find_attr(da, "value"), Some(MlirAttr::I64(c)) if (c & 1) != 0)
-                                            )
-                                        })
-                                })
-                            {
-                                has_int_witness = true;
-                            }
-                        } else {
-                            return false;
                         }
+                        "builtin.unrealized_conversion_cast" => {
+                            if let Some(&r) = results.first()
+                                && r.ty == MlirType::Builtin(BuiltinScalarType::I64)
+                            {
+                                cast_i64_ids.insert(r.id);
+                            } else {
+                                return false;
+                            }
+                        }
+                        _ => return false,
                     }
-                }
-                OpKind::FuncCall { args, .. } => {
-                    if args
-                        .iter()
-                        .any(|v| v.id == param_id || cast_i64_ids.contains(&v.id))
-                    {
-                        return false;
-                    }
-                }
-                OpKind::CfCondBr {
-                    cond,
-                    true_args,
-                    false_args,
-                    ..
-                } => {
-                    if cond.id == param_id
-                        || true_args.iter().any(|v| cast_i64_ids.contains(&v.id))
-                        || false_args.iter().any(|v| cast_i64_ids.contains(&v.id))
-                    {
-                        return false;
-                    }
-                }
-                OpKind::CfBr { args, .. } | OpKind::FuncReturn { operands: args } => {
-                    if args.iter().any(|v| cast_i64_ids.contains(&v.id)) {
+                } else if uses_cast {
+                    if matches!(op_name.as_str(), "llvm.add" | "llvm.mul") {
+                        has_int_witness = true;
+                    } else if matches!(
+                        op_name.as_str(),
+                        "llvm.or"
+                            | "llvm.sub"
+                            | "llvm.xor"
+                            | "llvm.and"
+                            | "llvm.shl"
+                            | "llvm.lshr"
+                            | "llvm.ashr"
+                    ) {
+                        // Allowed integer bit/comparison op, not sufficient alone without untag/add/mul/odd-or.
+                        if op_name == "llvm.or"
+                            && operands.iter().all(|v| {
+                                cast_i64_ids.contains(&v.id)
+                                    || fn_spec.blocks.iter().flat_map(|b| &b.ops).any(|def| {
+                                        matches!(
+                                            def,
+                                            OpKind::Generic { op_name: dn, results: dr, attrs: da, .. }
+                                            if dn == "arith.constant"
+                                                && dr.first().is_some_and(|r| r.id == v.id)
+                                                && matches!(find_attr(da, "value"), Some(MlirAttr::I64(c)) if (c & 1) != 0)
+                                        )
+                                    })
+                            })
+                        {
+                            has_int_witness = true;
+                        }
+                    } else {
                         return false;
                     }
                 }
@@ -378,6 +373,53 @@ fn is_entry_param_unconditionally_int(fn_spec: &FunctionSpec, param_id: u32) -> 
         }
     }
     has_int_witness
+}
+
+/// Checks whether a non-generic CFG/call operation invalidates `param_id`'s unconditional-int proof.
+///
+/// # Arguments
+/// * `op` - Non-generic [`OpKind`].
+/// * `param_id` - Candidate entry parameter SSA ID.
+/// * `cast_i64_ids` - Set of `i64` cast aliases derived from `param_id`.
+///
+/// # Returns
+/// `true` if `op` leaks `param_id` or one of its `i64` casts in a non-witness position.
+fn non_generic_op_rejects_int_param(
+    op: &OpKind,
+    param_id: u32,
+    cast_i64_ids: &BTreeSet<u32>,
+) -> bool {
+    match op {
+        OpKind::FuncCall { args, .. } => args
+            .iter()
+            .any(|v| v.id == param_id || cast_i64_ids.contains(&v.id)),
+        OpKind::CfCondBr {
+            cond,
+            true_args,
+            false_args,
+            ..
+        } => {
+            cond.id == param_id
+                || true_args.iter().any(|v| cast_i64_ids.contains(&v.id))
+                || false_args.iter().any(|v| cast_i64_ids.contains(&v.id))
+        }
+        OpKind::CfSwitch {
+            flag,
+            default_args,
+            cases,
+            ..
+        } => {
+            flag.id == param_id
+                || default_args.iter().any(|v| cast_i64_ids.contains(&v.id))
+                || cases
+                    .iter()
+                    .any(|(_, _, c_args)| c_args.iter().any(|v| cast_i64_ids.contains(&v.id)))
+        }
+        OpKind::CfBr { args, .. } | OpKind::FuncReturn { operands: args } => {
+            args.iter().any(|v| cast_i64_ids.contains(&v.id))
+        }
+        OpKind::Generic { .. } => false,
+    }
 }
 
 /// Computes the monotone fixed-point [`ValueRepKind`] map across all `!oml.value` SSA definitions in `fn_spec`.
@@ -460,10 +502,67 @@ pub(crate) fn collect_provable_immediates(fn_spec: &FunctionSpec) -> BTreeSet<u3
         .collect()
 }
 
-/// Runs `oml-elim-write-barriers`, replacing `oml.caml_modify` with `oml.store_init` when safe.
+/// Collects non-entry blocks whose sole CFG predecessor is a strictly earlier block (`pred < blk`).
 ///
-/// Eliminates the write barrier when storing a provable `LSB == 1` immediate or mutating an
-/// uncrossed young minor-heap allocation in the same basic block prior to any safepoint.
+/// Forward single-predecessor edges in `oml` carry no safepoint poll, so `fresh_young` nursery provenance
+/// at the end of `pred` remains valid at the entry of `blk`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to analyze.
+///
+/// # Returns
+/// Map `target_block_idx -> sole_forward_pred_idx`.
+fn collect_single_forward_preds(fn_spec: &FunctionSpec) -> BTreeMap<usize, usize> {
+    let mut preds: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); fn_spec.blocks.len()];
+    let mut record = |p_idx: usize, dest: olang_mlir::builder::BlockId| {
+        let d_idx = usize::try_from(dest.raw()).unwrap_or(usize::MAX);
+        let _ = preds.get_mut(d_idx).map(|set| set.insert(p_idx));
+    };
+    for (p_idx, blk) in fn_spec.blocks.iter().enumerate() {
+        for op in &blk.ops {
+            match op {
+                OpKind::CfBr { dest, .. } => record(p_idx, *dest),
+                OpKind::CfCondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                } => {
+                    record(p_idx, *true_dest);
+                    record(p_idx, *false_dest);
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    record(p_idx, *default_dest);
+                    for (_, c_dest, _) in cases {
+                        record(p_idx, *c_dest);
+                    }
+                }
+                OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (b_idx, pset) in preds.into_iter().enumerate().skip(1) {
+        if pset.len() == 1 {
+            for p_idx in pset {
+                if p_idx < b_idx {
+                    out.insert(b_idx, p_idx);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Runs `oml-elim-write-barriers`, replacing `oml.caml_modify` with `oml.store_init`.
+///
+/// Rewrites stores into stack blocks, uncrossed fresh-young blocks (including coalesced nursery
+/// slices and forward single-predecessor arms), and `tmc_init` write-once `Val_unit` holes
+/// receiving provably immediate values, while retaining `oml.caml_modify` on mutable heap blocks
+/// so concurrent Yuasa SATB deletion shading is preserved.
 ///
 /// # Arguments
 /// * `module` - Input `oml` [`MlirModuleSpec`].
@@ -475,54 +574,118 @@ pub fn elim_write_barriers(module: &MlirModuleSpec) -> MlirModuleSpec {
     let mut out = module.clone();
     for f in &mut out.functions {
         let imm_vals = collect_provable_immediates(f);
-        for blk in &mut f.blocks {
-            let mut fresh_young: BTreeSet<u32> = BTreeSet::new();
-            for op in &mut blk.ops {
-                let rewrite_args = if let OpKind::Generic {
-                    op_name, operands, ..
-                } = op
-                    && op_name == "oml.caml_modify"
-                {
-                    let blk_v = oml_op_at(operands, 1);
-                    let idx_v = oml_op_at(operands, 2);
-                    let stored_v = oml_op_at(operands, 3);
-                    if imm_vals.contains(&stored_v.id) || fresh_young.contains(&blk_v.id) {
-                        Some((blk_v, idx_v, stored_v))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                if let Some((blk_v, idx_v, stored_v)) = rewrite_args {
-                    *op = OpKind::Generic {
-                        op_name: String::from("oml.store_init"),
-                        operands: vec![blk_v, idx_v, stored_v],
-                        results: Vec::new(),
-                        attrs: Vec::new(),
-                    };
-                    continue;
-                }
-
-                if may_trigger_gc_or_safepoint(op) {
-                    fresh_young.clear();
-                }
-
-                if let OpKind::Generic {
-                    op_name, results, ..
-                } = op
-                    && matches!(
-                        op_name.as_str(),
-                        "oml.alloc_small" | "oml.alloc_closure" | "oml.box_float"
-                    )
-                {
-                    fresh_young.insert(oml_op_at(results, 0).id);
-                }
-            }
+        let single_fwd_preds = collect_single_forward_preds(f);
+        let stack_blocks = collect_stack_block_ids(f);
+        let mut exit_young: Vec<BTreeSet<u32>> = vec![BTreeSet::new(); f.blocks.len()];
+        for (b_idx, blk) in f.blocks.iter_mut().enumerate() {
+            let mut fresh_young = single_fwd_preds
+                .get(&b_idx)
+                .and_then(|&p_idx| exit_young.get(p_idx))
+                .cloned()
+                .unwrap_or_default();
+            elim_block_write_barriers(&mut blk.ops, &imm_vals, &stack_blocks, &mut fresh_young);
+            let _ = exit_young.get_mut(b_idx).map(|slot| *slot = fresh_young);
         }
     }
     out
+}
+
+/// Collects SSA IDs produced by `oml.alloc_stack_block` across `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+///
+/// # Returns
+/// Set of stack-allocated block SSA IDs.
+fn collect_stack_block_ids(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut stack_blocks = BTreeSet::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            if let OpKind::Generic {
+                op_name, results, ..
+            } = op
+                && op_name == "oml.alloc_stack_block"
+            {
+                stack_blocks.insert(oml_op_at(results, 0).id);
+            }
+        }
+    }
+    stack_blocks
+}
+
+/// Rewrites eligible `oml.caml_modify` operations to `oml.store_init` inside one basic block, updating `fresh_young`.
+///
+/// # Arguments
+/// * `ops` - Mutable block operation vector.
+/// * `imm_vals` - Provably immediate (`LSB == 1`) SSA IDs in the enclosing function.
+/// * `stack_blocks` - Stack-allocated block SSA IDs in the enclosing function.
+/// * `fresh_young` - Mutable set of block SSA IDs guaranteed to reside in the current nursery epoch.
+fn elim_block_write_barriers(
+    ops: &mut [OpKind],
+    imm_vals: &BTreeSet<u32>,
+    stack_blocks: &BTreeSet<u32>,
+    fresh_young: &mut BTreeSet<u32>,
+) {
+    for op in ops {
+        let rewrite_args = if let OpKind::Generic {
+            op_name,
+            operands,
+            attrs,
+            ..
+        } = op
+            && op_name == "oml.caml_modify"
+        {
+            let blk_v = oml_op_at(operands, 1);
+            let idx_v = oml_op_at(operands, 2);
+            let stored_v = oml_op_at(operands, 3);
+            let is_tmc_imm =
+                find_attr(attrs, "tmc_init").is_some() && imm_vals.contains(&stored_v.id);
+            if fresh_young.contains(&blk_v.id) || stack_blocks.contains(&blk_v.id) || is_tmc_imm {
+                Some((blk_v, idx_v, stored_v))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some((blk_v, idx_v, stored_v)) = rewrite_args {
+            *op = OpKind::Generic {
+                op_name: String::from("oml.store_init"),
+                operands: vec![blk_v, idx_v, stored_v],
+                results: Vec::new(),
+                attrs: Vec::new(),
+            };
+            continue;
+        }
+
+        let is_imm_modify = matches!(
+            op,
+            OpKind::Generic { op_name, operands, .. }
+                if op_name == "oml.caml_modify"
+                    && imm_vals.contains(&oml_op_at(operands, 3).id)
+        );
+        if !is_imm_modify && may_trigger_gc_or_safepoint(op) {
+            fresh_young.clear();
+        }
+
+        if let OpKind::Generic {
+            op_name,
+            operands,
+            results,
+            ..
+        } = op
+            && (matches!(
+                op_name.as_str(),
+                "oml.alloc_small" | "oml.alloc_closure" | "oml.box_float"
+            ) || (matches!(
+                op_name.as_str(),
+                "oml.infix_offset" | "builtin.unrealized_conversion_cast"
+            ) && fresh_young.contains(&oml_op_at(operands, 0).id)))
+        {
+            fresh_young.insert(oml_op_at(results, 0).id);
+        }
+    }
 }
 
 /// Candidate `oml.alloc_small` site inside a basic block for young-allocation coalescing.
@@ -552,6 +715,7 @@ fn breaks_young_coalesce_window(op: &OpKind) -> bool {
         OpKind::FuncCall { .. }
         | OpKind::CfBr { .. }
         | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
         | OpKind::FuncReturn { .. } => true,
         OpKind::Generic { op_name, .. } => matches!(
             op_name.as_str(),
@@ -576,6 +740,9 @@ fn breaks_young_coalesce_window(op: &OpKind) -> bool {
                 | "oml.discontinue_fiber"
                 | "oml.reperform_unhandled"
                 | "oml.raise_value"
+                | "oml.push_exn_trap"
+                | "oml.pop_exn_trap"
+                | "oml.caught_exn"
         ),
     }
 }
@@ -854,6 +1021,7 @@ fn prune_dead_oml_headers(fn_spec: &mut FunctionSpec) {
             OpKind::Generic { .. }
             | OpKind::CfBr { .. }
             | OpKind::CfCondBr { .. }
+            | OpKind::CfSwitch { .. }
             | OpKind::FuncCall { .. }
             | OpKind::FuncReturn { .. } => true,
         });
@@ -913,20 +1081,25 @@ pub(crate) fn collect_static_closure_result_ids(fn_spec: &FunctionSpec) -> BTree
 ///
 /// # Arguments
 /// * `op_name` - Generic operation name.
+/// * `operands` - Operand [`SsaVal`] slice.
 /// * `results` - Result [`SsaVal`] slice.
 /// * `attrs` - Operation attribute slice.
 /// * `static_closures` - Static `oml.alloc_closure` result SSA IDs.
+/// * `imm_vals` - Provable immediate SSA IDs (`oml.caml_modify` storing an immediate is leaf Yuasa SATB).
 ///
 /// # Returns
 /// `true` if `op_name` intrinsically prevents `GcLeaf` status.
 fn generic_op_prevents_gc_leaf(
     op_name: &str,
+    operands: &[SsaVal],
     results: &[SsaVal],
     attrs: &[(String, MlirAttr)],
     static_closures: &BTreeSet<u32>,
+    imm_vals: &BTreeSet<u32>,
 ) -> bool {
     match op_name {
         "oml.alloc_closure" => !static_closures.contains(&oml_op_at(results, 0).id),
+        "oml.caml_modify" => !imm_vals.contains(&oml_op_at(operands, 3).id),
         "oml.c_call_noalloc" => matches!(
             find_attr(attrs, "wasm_may_gc"),
             Some(MlirAttr::Flag(AttrFlag::Enabled))
@@ -938,7 +1111,6 @@ fn generic_op_prevents_gc_leaf(
         | "oml.alloc_fiber"
         | "oml.apply_closure"
         | "oml.c_call_gc"
-        | "oml.caml_modify"
         | "oml.runstack"
         | "oml.perform_switch"
         | "oml.resume_fiber"
@@ -972,6 +1144,7 @@ fn collect_direct_callees(fn_spec: &FunctionSpec) -> BTreeSet<String> {
                 OpKind::Generic { .. }
                 | OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::FuncReturn { .. } => {}
             }
         }
@@ -994,6 +1167,7 @@ fn collect_bounded_leaf_loop_headers(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
     }
     let facts = collect_float_bounds_facts(fn_spec);
     let static_closures = collect_static_closure_result_ids(fn_spec);
+    let imm_vals = collect_provable_immediates(fn_spec);
 
     for (h_idx, hdr_blk) in fn_spec.blocks.iter().enumerate().skip(1) {
         let hdr_id = u32::try_from(h_idx).unwrap_or(0);
@@ -1050,6 +1224,7 @@ fn collect_bounded_leaf_loop_headers(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
                             OpKind::FuncCall { .. } => false,
                             OpKind::Generic {
                                 op_name,
+                                operands,
                                 results,
                                 attrs,
                                 ..
@@ -1057,13 +1232,16 @@ fn collect_bounded_leaf_loop_headers(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
                                 op_name != "oml.direct_call"
                                     && !generic_op_prevents_gc_leaf(
                                         op_name,
+                                        operands,
                                         results,
                                         attrs,
                                         &static_closures,
+                                        &imm_vals,
                                     )
                             }
                             OpKind::CfBr { .. }
                             | OpKind::CfCondBr { .. }
+                            | OpKind::CfSwitch { .. }
                             | OpKind::FuncReturn { .. } => true,
                         })
                     })
@@ -1155,6 +1333,7 @@ fn is_acyclic_non_tail_safepoint_candidate(
         return false;
     }
     let static_closures = collect_static_closure_result_ids(fn_spec);
+    let imm_vals = collect_provable_immediates(fn_spec);
     for (b_idx, blk) in fn_spec.blocks.iter().enumerate() {
         let cur_b = u32::try_from(b_idx).unwrap_or(0);
         for (op_idx, op) in blk.ops.iter().enumerate() {
@@ -1177,6 +1356,20 @@ fn is_acyclic_non_tail_safepoint_candidate(
                         return false;
                     }
                 }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    let bad_def = default_dest.raw() <= cur_b
+                        && !safe_loop_headers.contains(&default_dest.raw());
+                    let bad_case = cases.iter().any(|(_, c_dest, _)| {
+                        c_dest.raw() <= cur_b && !safe_loop_headers.contains(&c_dest.raw())
+                    });
+                    if bad_def || bad_case {
+                        return false;
+                    }
+                }
                 OpKind::FuncCall { results, .. } => {
                     let res_id = oml_op_at(results, 0).id;
                     if matches!(
@@ -1189,21 +1382,27 @@ fn is_acyclic_non_tail_safepoint_candidate(
                 }
                 OpKind::Generic {
                     op_name,
+                    operands,
                     results,
                     attrs,
-                    ..
                 } => {
                     if op_name == "oml.direct_call" {
                         let res_id = oml_op_at(results, 0).id;
                         if matches!(
                             blk.ops.get(op_idx.saturating_add(1)),
-                            Some(OpKind::FuncReturn { operands })
-                                if operands.first().map(|r| r.id) == Some(res_id)
+                            Some(OpKind::FuncReturn { operands: ret_ops })
+                                if ret_ops.first().map(|r| r.id) == Some(res_id)
                         ) {
                             return false;
                         }
-                    } else if generic_op_prevents_gc_leaf(op_name, results, attrs, &static_closures)
-                    {
+                    } else if generic_op_prevents_gc_leaf(
+                        op_name,
+                        operands,
+                        results,
+                        attrs,
+                        &static_closures,
+                        &imm_vals,
+                    ) {
                         return false;
                     }
                 }
@@ -1237,17 +1436,25 @@ pub fn compute_gc_leaf_set(module_spec: &MlirModuleSpec) -> BTreeSet<String> {
             continue;
         }
         let static_closures = collect_static_closure_result_ids(f);
+        let imm_vals = collect_provable_immediates(f);
         let mut initial = GcLeafStatus::GcLeaf;
         for blk in &f.blocks {
             for op in &blk.ops {
                 if let OpKind::Generic {
                     op_name,
+                    operands,
                     results,
                     attrs,
-                    ..
                 } = op
                     && (op_name == "oml.poll_safepoint"
-                        || generic_op_prevents_gc_leaf(op_name, results, attrs, &static_closures))
+                        || generic_op_prevents_gc_leaf(
+                            op_name,
+                            operands,
+                            results,
+                            attrs,
+                            &static_closures,
+                            &imm_vals,
+                        ))
                 {
                     initial = GcLeafStatus::MayTriggerGc;
                 }
@@ -1305,6 +1512,15 @@ fn every_acyclic_path_hits_alloc_safepoint(fn_spec: &FunctionSpec) -> bool {
                     false_dest,
                     ..
                 } if true_dest.raw() <= cur_b || false_dest.raw() <= cur_b => return false,
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } if default_dest.raw() <= cur_b
+                    || cases.iter().any(|(_, c_dest, _)| c_dest.raw() <= cur_b) =>
+                {
+                    return false;
+                }
                 OpKind::FuncCall { results, .. } => {
                     let res_id = oml_op_at(results, 0).id;
                     if matches!(
@@ -1329,6 +1545,7 @@ fn every_acyclic_path_hits_alloc_safepoint(fn_spec: &FunctionSpec) -> bool {
                 }
                 OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::Generic { .. }
                 | OpKind::FuncReturn { .. } => {}
             }
@@ -1451,8 +1668,196 @@ pub fn prune_leaf_safepoints(module: &MlirModuleSpec) -> MlirModuleSpec {
                 });
             }
         }
+        sink_entry_safepoint_past_fast_return(f);
     }
     out
+}
+
+/// Checks whether `blk` is a pure leaf `func.return` block free of calls, allocations, and safepoints.
+///
+/// # Arguments
+/// * `blk` - Candidate [`olang_mlir::builder::BlockSpec`].
+///
+/// # Returns
+/// `true` when `blk` returns immediately without executing calls or GC safepoints.
+fn is_pure_fast_return_block(blk: &olang_mlir::builder::BlockSpec) -> bool {
+    if !matches!(blk.ops.last(), Some(OpKind::FuncReturn { .. })) {
+        return false;
+    }
+    blk.ops.iter().all(|op| match op {
+        OpKind::FuncCall { .. }
+        | OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. } => false,
+        OpKind::FuncReturn { .. } => true,
+        OpKind::Generic { op_name, .. } => !matches!(
+            op_name.as_str(),
+            "oml.poll_safepoint"
+                | "oml.direct_call"
+                | "oml.apply_closure"
+                | "oml.alloc_small"
+                | "oml.alloc_shr"
+                | "oml.float_array_alloc"
+                | "oml.c_call_gc"
+        ),
+    })
+}
+
+/// Counts incoming CFG edges targeting `target_b` across all blocks of `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - Enclosing [`FunctionSpec`].
+/// * `target_b` - Target `BlockId` raw index.
+///
+/// # Returns
+/// Total number of terminator edges targeting `target_b`.
+fn count_incoming_cfg_edges(fn_spec: &FunctionSpec, target_b: u32) -> usize {
+    let mut count: usize = 0;
+    for blk in &fn_spec.blocks {
+        if let Some(term) = blk.ops.last() {
+            match term {
+                OpKind::CfBr { dest, .. } => {
+                    if dest.raw() == target_b {
+                        count = count.saturating_add(1);
+                    }
+                }
+                OpKind::CfCondBr {
+                    true_dest,
+                    false_dest,
+                    ..
+                } => {
+                    if true_dest.raw() == target_b {
+                        count = count.saturating_add(1);
+                    }
+                    if false_dest.raw() == target_b {
+                        count = count.saturating_add(1);
+                    }
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    if default_dest.raw() == target_b {
+                        count = count.saturating_add(1);
+                    }
+                    for (_, c_dest, _) in cases {
+                        if c_dest.raw() == target_b {
+                            count = count.saturating_add(1);
+                        }
+                    }
+                }
+                OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+            }
+        }
+    }
+    count
+}
+
+/// Sinks `oml.poll_safepoint` out of `^bb0` into non-fast-return successor blocks when `^bb0`
+/// branches between at least one pure `func.return` fast-exit block and single-predecessor work blocks.
+///
+/// # Arguments
+/// * `fn_spec` - Mutable [`FunctionSpec`] to optimize in place.
+fn sink_entry_safepoint_past_fast_return(fn_spec: &mut FunctionSpec) {
+    let Some(b0) = fn_spec.blocks.first() else {
+        return;
+    };
+    let poll_op = b0.ops.iter().find_map(|op| match op {
+        OpKind::Generic { op_name, .. } if op_name == "oml.poll_safepoint" => Some(op.clone()),
+        OpKind::Generic { .. }
+        | OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncCall { .. }
+        | OpKind::FuncReturn { .. } => None,
+    });
+    let Some(poll_op) = poll_op else {
+        return;
+    };
+    let b0_other_calls = b0.ops.iter().any(|op| match op {
+        OpKind::FuncCall { .. } => true,
+        OpKind::Generic { op_name, .. } => matches!(
+            op_name.as_str(),
+            "oml.direct_call" | "oml.apply_closure" | "oml.c_call_gc" | "oml.push_exn_trap"
+        ),
+        OpKind::CfBr { .. }
+        | OpKind::CfCondBr { .. }
+        | OpKind::CfSwitch { .. }
+        | OpKind::FuncReturn { .. } => false,
+    });
+    if b0_other_calls || count_incoming_cfg_edges(fn_spec, 0) > 0 {
+        return;
+    }
+    let mut succs = BTreeSet::new();
+    match b0.ops.last() {
+        Some(OpKind::CfCondBr {
+            true_dest,
+            false_dest,
+            ..
+        }) => {
+            succs.insert(true_dest.raw());
+            succs.insert(false_dest.raw());
+        }
+        Some(OpKind::CfSwitch {
+            default_dest,
+            cases,
+            ..
+        }) => {
+            succs.insert(default_dest.raw());
+            for (_, cd, _) in cases {
+                succs.insert(cd.raw());
+            }
+        }
+        _ => return,
+    }
+    let mut has_fast = false;
+    let mut work_targets = Vec::new();
+    for s_raw in succs {
+        let s_idx = usize::try_from(s_raw).unwrap_or(0);
+        let Some(s_blk) = fn_spec.blocks.get(s_idx) else {
+            return;
+        };
+        if is_pure_fast_return_block(s_blk) {
+            has_fast = true;
+        } else if count_incoming_cfg_edges(fn_spec, s_raw) == 1 {
+            work_targets.push(s_idx);
+        } else {
+            return;
+        }
+    }
+    if !has_fast || work_targets.is_empty() {
+        return;
+    }
+    let _ = fn_spec.blocks.first_mut().map(|b0_mut| {
+        b0_mut.ops.retain(|op| {
+            !matches!(
+                op,
+                OpKind::Generic { op_name, .. } if op_name == "oml.poll_safepoint"
+            )
+        });
+    });
+    for w_idx in work_targets {
+        let _ = fn_spec.blocks.get_mut(w_idx).map(|w_blk| {
+            let already_polls = w_blk.ops.iter().any(|op| {
+                matches!(
+                    op,
+                    OpKind::Generic { op_name, .. }
+                        if matches!(
+                            op_name.as_str(),
+                            "oml.poll_safepoint"
+                                | "oml.alloc_small"
+                                | "oml.alloc_shr"
+                                | "oml.float_array_alloc"
+                                | "oml.c_call_gc"
+                        )
+                )
+            });
+            if !already_polls {
+                w_blk.ops.insert(0, poll_op.clone());
+            }
+        });
+    }
 }
 
 /// Collects incoming non-self SSA argument IDs for every non-entry `!oml.value` block parameter.
@@ -1488,6 +1893,21 @@ fn collect_value_param_incoming(fn_spec: &FunctionSpec) -> BTreeMap<u32, Vec<u32
                             }
                             if usize::try_from(false_dest.raw()) == Ok(b_idx) {
                                 let _ = false_args.get(a_idx).map(|v| inc.push(v.id));
+                            }
+                        }
+                        OpKind::CfSwitch {
+                            default_dest,
+                            default_args,
+                            cases,
+                            ..
+                        } => {
+                            if usize::try_from(default_dest.raw()) == Ok(b_idx) {
+                                let _ = default_args.get(a_idx).map(|v| inc.push(v.id));
+                            }
+                            for (_, c_dest, c_args) in cases {
+                                if usize::try_from(c_dest.raw()) == Ok(b_idx) {
+                                    let _ = c_args.get(a_idx).map(|v| inc.push(v.id));
+                                }
                             }
                         }
                         OpKind::Generic { .. }
@@ -1571,38 +1991,54 @@ fn promote_f64_block_params(
 
     for blk in &mut fn_spec.blocks {
         for op in &mut blk.ops {
-            match op {
-                OpKind::CfBr { dest, args } => {
-                    let t_blk = usize::try_from(dest.raw()).unwrap_or(usize::MAX);
-                    for (a_idx, arg_slot) in args.iter_mut().enumerate() {
-                        if promoted_slots.contains(&(t_blk, a_idx)) {
-                            *arg_slot = direct_f64.get(&arg_slot.id).copied().unwrap_or(*arg_slot);
-                        }
-                    }
-                }
-                OpKind::CfCondBr {
-                    true_dest,
-                    true_args,
-                    false_dest,
-                    false_args,
-                    ..
-                } => {
-                    let t_blk = usize::try_from(true_dest.raw()).unwrap_or(usize::MAX);
-                    for (a_idx, arg_slot) in true_args.iter_mut().enumerate() {
-                        if promoted_slots.contains(&(t_blk, a_idx)) {
-                            *arg_slot = direct_f64.get(&arg_slot.id).copied().unwrap_or(*arg_slot);
-                        }
-                    }
-                    let f_blk = usize::try_from(false_dest.raw()).unwrap_or(usize::MAX);
-                    for (a_idx, arg_slot) in false_args.iter_mut().enumerate() {
-                        if promoted_slots.contains(&(f_blk, a_idx)) {
-                            *arg_slot = direct_f64.get(&arg_slot.id).copied().unwrap_or(*arg_slot);
-                        }
-                    }
-                }
-                OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
+            rewrite_promoted_f64_edge_args(op, &promoted_slots, direct_f64);
+        }
+    }
+}
+
+/// Rewrites terminator branch operands targeting `(block_idx, param_idx)` slots in `promoted_slots` to their `f64` sources.
+///
+/// # Arguments
+/// * `op` - Mutable [`OpKind`] to update.
+/// * `promoted_slots` - Set of `(target_block_idx, param_idx)` slots promoted to `f64`.
+/// * `direct_f64` - Map from boxed `!oml.value` SSA ID to underlying `f64` [`SsaVal`].
+fn rewrite_promoted_f64_edge_args(
+    op: &mut OpKind,
+    promoted_slots: &BTreeSet<(usize, usize)>,
+    direct_f64: &BTreeMap<u32, SsaVal>,
+) {
+    let rewrite_edge = |dest_raw: u32, edge_args: &mut [SsaVal]| {
+        let t_blk = usize::try_from(dest_raw).unwrap_or(usize::MAX);
+        for (a_idx, arg_slot) in edge_args.iter_mut().enumerate() {
+            if promoted_slots.contains(&(t_blk, a_idx)) {
+                *arg_slot = direct_f64.get(&arg_slot.id).copied().unwrap_or(*arg_slot);
             }
         }
+    };
+    match op {
+        OpKind::CfBr { dest, args } => rewrite_edge(dest.raw(), args),
+        OpKind::CfCondBr {
+            true_dest,
+            true_args,
+            false_dest,
+            false_args,
+            ..
+        } => {
+            rewrite_edge(true_dest.raw(), true_args);
+            rewrite_edge(false_dest.raw(), false_args);
+        }
+        OpKind::CfSwitch {
+            default_dest,
+            default_args,
+            cases,
+            ..
+        } => {
+            rewrite_edge(default_dest.raw(), default_args);
+            for (_, c_dest, c_args) in cases {
+                rewrite_edge(c_dest.raw(), c_args);
+            }
+        }
+        OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
     }
 }
 
@@ -1670,29 +2106,7 @@ pub fn unbox_oml_floats(module: &MlirModuleSpec) -> MlirModuleSpec {
             }
         }
 
-        let mut used_ids: BTreeSet<u32> = BTreeSet::new();
-        for blk in &f.blocks {
-            for op in &blk.ops {
-                match op {
-                    OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
-                        used_ids.extend(operands.iter().map(|v| v.id));
-                    }
-                    OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
-                        used_ids.extend(args.iter().map(|v| v.id));
-                    }
-                    OpKind::CfCondBr {
-                        cond,
-                        true_args,
-                        false_args,
-                        ..
-                    } => {
-                        used_ids.insert(cond.id);
-                        used_ids.extend(true_args.iter().map(|v| v.id));
-                        used_ids.extend(false_args.iter().map(|v| v.id));
-                    }
-                }
-            }
-        }
+        let used_ids = collect_live_ssa_uses_in_fn(f);
         for blk in &mut f.blocks {
             blk.ops.retain(|op| match op {
                 OpKind::Generic {
@@ -1702,11 +2116,58 @@ pub fn unbox_oml_floats(module: &MlirModuleSpec) -> MlirModuleSpec {
                 | OpKind::FuncCall { .. }
                 | OpKind::FuncReturn { .. }
                 | OpKind::CfBr { .. }
-                | OpKind::CfCondBr { .. } => true,
+                | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. } => true,
             });
         }
     }
     out
+}
+
+/// Collects every SSA value ID referenced as an operand across `fn_spec`.
+///
+/// # Arguments
+/// * `fn_spec` - [`FunctionSpec`] to scan.
+///
+/// # Returns
+/// [`BTreeSet`] of live used SSA IDs.
+fn collect_live_ssa_uses_in_fn(fn_spec: &FunctionSpec) -> BTreeSet<u32> {
+    let mut used_ids: BTreeSet<u32> = BTreeSet::new();
+    for blk in &fn_spec.blocks {
+        for op in &blk.ops {
+            match op {
+                OpKind::Generic { operands, .. } | OpKind::FuncReturn { operands } => {
+                    used_ids.extend(operands.iter().map(|v| v.id));
+                }
+                OpKind::FuncCall { args, .. } | OpKind::CfBr { args, .. } => {
+                    used_ids.extend(args.iter().map(|v| v.id));
+                }
+                OpKind::CfCondBr {
+                    cond,
+                    true_args,
+                    false_args,
+                    ..
+                } => {
+                    used_ids.insert(cond.id);
+                    used_ids.extend(true_args.iter().map(|v| v.id));
+                    used_ids.extend(false_args.iter().map(|v| v.id));
+                }
+                OpKind::CfSwitch {
+                    flag,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    used_ids.insert(flag.id);
+                    used_ids.extend(default_args.iter().map(|v| v.id));
+                    for (_, _, c_args) in cases {
+                        used_ids.extend(c_args.iter().map(|v| v.id));
+                    }
+                }
+            }
+        }
+    }
+    used_ids
 }
 
 /// Folds trailing `[call -> %c, untag_int(%c) -> %u, tag_int(%u) -> %t, return/br(%t)]` sequences
@@ -1749,6 +2210,7 @@ fn fold_trailing_call_int_retag(ops: &mut Vec<OpKind>) {
                 OpKind::Generic { .. }
                 | OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::FuncReturn { .. } => None,
             };
             let u_id = oml_op_at(u_res, 0).id;
@@ -1881,6 +2343,7 @@ fn block_forwards_param_to_ret(param_id: u32, ops: &[OpKind], ret_blocks: &BTree
                 OpKind::FuncCall { .. }
                 | OpKind::CfBr { .. }
                 | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. }
                 | OpKind::FuncReturn { .. } => false,
             };
             if !ok {
@@ -1892,7 +2355,10 @@ fn block_forwards_param_to_ret(param_id: u32, ops: &[OpKind], ret_blocks: &BTree
                 OpKind::CfBr { dest, args } => {
                     ret_blocks.contains(&dest.raw()) && oml_op_at(args, 0).id == cur_id
                 }
-                OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::CfCondBr { .. } => false,
+                OpKind::Generic { .. }
+                | OpKind::FuncCall { .. }
+                | OpKind::CfCondBr { .. }
+                | OpKind::CfSwitch { .. } => false,
             };
         }
     }
@@ -1971,6 +2437,7 @@ pub fn sink_tail_returns(module: &MlirModuleSpec) -> MlirModuleSpec {
                         OpKind::Generic { .. }
                         | OpKind::CfBr { .. }
                         | OpKind::CfCondBr { .. }
+                        | OpKind::CfSwitch { .. }
                         | OpKind::FuncReturn { .. } => None,
                     };
                     (call_res_id == Some(passed.id)).then_some(passed)
@@ -2192,41 +2659,14 @@ fn collect_float_bounds_facts(fn_spec: &FunctionSpec) -> FloatBoundsFacts {
             let mut non_self = BTreeSet::new();
             for pred in &fn_spec.blocks {
                 for op in &pred.ops {
-                    match op {
-                        OpKind::CfBr { dest, args } if dest.raw() == target_id => {
-                            push_incoming_root(&mut non_self, &facts, param.id, args, a_idx);
-                        }
-                        OpKind::CfCondBr {
-                            true_dest,
-                            true_args,
-                            false_dest,
-                            false_args,
-                            ..
-                        } => {
-                            if true_dest.raw() == target_id {
-                                push_incoming_root(
-                                    &mut non_self,
-                                    &facts,
-                                    param.id,
-                                    true_args,
-                                    a_idx,
-                                );
-                            }
-                            if false_dest.raw() == target_id {
-                                push_incoming_root(
-                                    &mut non_self,
-                                    &facts,
-                                    param.id,
-                                    false_args,
-                                    a_idx,
-                                );
-                            }
-                        }
-                        OpKind::CfBr { .. }
-                        | OpKind::Generic { .. }
-                        | OpKind::FuncCall { .. }
-                        | OpKind::FuncReturn { .. } => {}
-                    }
+                    record_incoming_bounds_roots_from_op(
+                        op,
+                        target_id,
+                        param.id,
+                        a_idx,
+                        &facts,
+                        &mut non_self,
+                    );
                 }
             }
             if non_self.len() == 1 {
@@ -2251,6 +2691,63 @@ fn collect_float_bounds_facts(fn_spec: &FunctionSpec) -> FloatBoundsFacts {
         }
     }
     facts
+}
+
+/// Records non-self incoming SSA roots forwarded to `(target_id, a_idx)` by terminator `op`.
+///
+/// # Arguments
+/// * `op` - Inspected predecessor [`OpKind`].
+/// * `target_id` - Destination block raw ID.
+/// * `param_id` - Destination block parameter SSA ID.
+/// * `a_idx` - Parameter slot index within `target_id`.
+/// * `facts` - Current [`FloatBoundsFacts`].
+/// * `non_self` - Output set accumulating non-self root SSA IDs.
+fn record_incoming_bounds_roots_from_op(
+    op: &OpKind,
+    target_id: u32,
+    param_id: u32,
+    a_idx: usize,
+    facts: &FloatBoundsFacts,
+    non_self: &mut BTreeSet<u32>,
+) {
+    match op {
+        OpKind::CfBr { dest, args } if dest.raw() == target_id => {
+            push_incoming_root(non_self, facts, param_id, args, a_idx);
+        }
+        OpKind::CfCondBr {
+            true_dest,
+            true_args,
+            false_dest,
+            false_args,
+            ..
+        } => {
+            if true_dest.raw() == target_id {
+                push_incoming_root(non_self, facts, param_id, true_args, a_idx);
+            }
+            if false_dest.raw() == target_id {
+                push_incoming_root(non_self, facts, param_id, false_args, a_idx);
+            }
+        }
+        OpKind::CfSwitch {
+            default_dest,
+            default_args,
+            cases,
+            ..
+        } => {
+            if default_dest.raw() == target_id {
+                push_incoming_root(non_self, facts, param_id, default_args, a_idx);
+            }
+            for (_, c_dest, c_args) in cases {
+                if c_dest.raw() == target_id {
+                    push_incoming_root(non_self, facts, param_id, c_args, a_idx);
+                }
+            }
+        }
+        OpKind::CfBr { .. }
+        | OpKind::Generic { .. }
+        | OpKind::FuncCall { .. }
+        | OpKind::FuncReturn { .. } => {}
+    }
 }
 
 /// Updates [`FloatBoundsFacts`] for a single `OpKind::Generic` instruction.
@@ -2469,6 +2966,16 @@ fn collect_guarded_loop_body_blocks(
                     queue.push(td.raw());
                     queue.push(fd.raw());
                 }
+                OpKind::CfSwitch {
+                    default_dest,
+                    cases,
+                    ..
+                } => {
+                    queue.push(default_dest.raw());
+                    for (_, c_dest, _) in cases {
+                        queue.push(c_dest.raw());
+                    }
+                }
                 OpKind::Generic { .. } | OpKind::FuncCall { .. } | OpKind::FuncReturn { .. } => {}
             }
         }
@@ -2592,6 +3099,21 @@ fn verify_monotonic_loop_iv(
                     }
                     if false_dest.raw() == hdr_id {
                         incoming.push(facts.root(oml_op_at(false_args, param_pos).id));
+                    }
+                }
+                OpKind::CfSwitch {
+                    default_dest,
+                    default_args,
+                    cases,
+                    ..
+                } => {
+                    if default_dest.raw() == hdr_id {
+                        incoming.push(facts.root(oml_op_at(default_args, param_pos).id));
+                    }
+                    for (_, c_dest, c_args) in cases {
+                        if c_dest.raw() == hdr_id {
+                            incoming.push(facts.root(oml_op_at(c_args, param_pos).id));
+                        }
                     }
                 }
                 OpKind::CfBr { .. }
@@ -2727,7 +3249,8 @@ pub fn elide_provable_float_array_bounds(fn_spec: &mut FunctionSpec) {
 pub fn optimize_oml(module: &MlirModuleSpec) -> MlirModuleSpec {
     let s0 = unbox_oml_floats(module);
     let s1 = elim_write_barriers(&s0);
-    let mut s2 = coalesce_young_allocs(&s1);
+    let s1_coal = coalesce_young_allocs(&s1);
+    let mut s2 = elim_write_barriers(&s1_coal);
     for f in &mut s2.functions {
         elide_provable_float_array_bounds(f);
     }

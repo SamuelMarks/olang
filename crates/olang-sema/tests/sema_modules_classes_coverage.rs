@@ -367,6 +367,7 @@ fn cmi_codec_separate_compilation_and_symbol_dumps_covered() -> OlangResult<()> 
     let cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/inc")],
         emit_ocmi_output: Some(PathBuf::from("/inc/rich.ocmi")),
+        ..SemaConfig::default()
     };
     let typed_mli = check_interface(Path::new("/inc/rich.mli"), rich_mli, &cfg, Some(&mem))?;
     let canonical = emit_verified_cmi(&typed_mli, Path::new("/inc/rich.mli"), &cfg, Some(&mem))?;

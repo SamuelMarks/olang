@@ -136,8 +136,12 @@ fn preprocessor_covers_directives_bom_crlf_and_external_pp() -> OlangResult<()> 
     let f = Path::new("unit.ml");
     let l1 = LineNumber::ONE;
     check(
-        parse_line_directive(f, l1, "let x = 1")?.is_none(),
-        "non-directive",
+        parse_line_directive(f, l1, "let x = 1")?.is_none()
+            && parse_line_directive(f, l1, "#my_class")?.is_none()
+            && parse_line_directive(f, l1, "# my_class")?.is_none()
+            && parse_line_directive(f, l1, "#\tmy_class")?.is_none()
+            && parse_line_directive(f, l1, "#")?.is_none(),
+        "non-directive and column-1 #class_row forms",
     )?;
     let d_space = parse_line_directive(f, l1, "# 42 \"gen.ml\"")?;
     let d_tab = parse_line_directive(f, l1, "#\t7")?;
@@ -148,8 +152,8 @@ fn preprocessor_covers_directives_bom_crlf_and_external_pp() -> OlangResult<()> 
     )?;
 
     for bad_line in [
-        "# abc",
         "# 9999999999999999999999999999999999999999",
+        "# 12abc",
         "# 0 \"a.ml\"",
         "# 5 unquoted.ml",
         "# 5 \"\"",
@@ -447,6 +451,8 @@ fn lexer_rejects_all_malformed_tokens_and_escapes() -> OlangResult<()> {
     let bad_inputs = [
         "# 0 \"bad.ml\"\n",
         "(* unterminated comment",
+        "(* \"unterminated string in comment *)",
+        "(* {|unterminated raw in comment *)",
         "(* \"unterminated string in comment",
         "(* {|unterminated raw in comment",
         "\"unterminated string",
@@ -584,4 +590,44 @@ fn lexer_tokenizes_entire_conformance_and_lit_corpus() -> OlangResult<()> {
         lexed_files = lexed_files.saturating_add(1);
     }
     check(lexed_files >= 100, "lexed >= 100 real OCaml test files")
+}
+
+/// Covers `?lbl : ty ->` and `~lbl : ty ->` arrow prefixes (and missing-colon rejections) in types and class types.
+///
+/// # Errors
+/// Returns [`OlangError`] if spaced-colon arrow labels fail round-trip unparsing or malformed puns succeed.
+#[test]
+fn spaced_colon_arrow_labels_in_types_and_class_types_cover_all_branches() -> OlangResult<()> {
+    let p = Path::new("spaced_arrow_labels.mli");
+    let valid_mli = concat!(
+        "val f : ?depth : int -> ~mode : bool -> ?fast:int -> ~tag:string -> unit\n",
+        "class type ct = ?depth : int -> ~mode : bool -> ?fast:int -> ~tag:string -> object end\n",
+    );
+    let u1 = parse_and_unparse_interface(p, valid_mli)?;
+    let u2 = parse_and_unparse_interface(p, &u1)?;
+    check(
+        u1 == u2,
+        "spaced-colon optional and tilde arrow labels round-trip idempotently",
+    )?;
+    let p_ml = Path::new("tilde_neg_arg.ml");
+    let ml_src = "let seed = ref ~-1 and fneg = Some ~-.1.0 and p = ref ~+1 and pf = Some ~+.1.0\n";
+    let m1 = parse_and_unparse_implementation(p_ml, ml_src)?;
+    let m2 = parse_and_unparse_implementation(p_ml, &m1)?;
+    check(
+        m1 == m2,
+        "ref ~-1 prefixop argument round-trips idempotently",
+    )?;
+
+    for bad_mli in [
+        "val bad1 : ?depth -> int",
+        "val bad2 : ~mode -> int",
+        "class type bad3 = ?depth -> object end",
+        "class type bad4 = ~mode -> object end",
+    ] {
+        check(
+            parse_and_unparse_interface(p, bad_mli).is_err(),
+            "punned label without colon in type or class-type arrow must fail",
+        )?;
+    }
+    Ok(())
 }

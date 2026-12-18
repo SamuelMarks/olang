@@ -2,7 +2,7 @@
 //! Integration tests achieving 100% function, line, and branch coverage for
 //! `olang_rt::ffi::concurrency_and_gc` and `olang_rt::ffi::fiber_engine`.
 
-use std::ffi::{CString, c_void};
+use std::ffi::{c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::Duration;
@@ -12,8 +12,8 @@ use olang_rt::{
     arch::ArchCatchOutcome,
     domain::{AbiPtr64, CamlDomainState, CamlRootsBlock},
     ffi::{
-        caml_alloc_shr, caml_alloc_small, caml_c_thread_register, caml_c_thread_unregister,
-        caml_copy_double, caml_copy_string, caml_domain_state_ptr, caml_local_roots_ptr,
+        caml_alloc_initialized_string, caml_alloc_shr, caml_alloc_small, caml_c_thread_register,
+        caml_c_thread_unregister, caml_copy_double, caml_domain_state_ptr, caml_local_roots_ptr,
         catch_caml_exception, from_c_val,
         program_entry::{olang_rt_register_unit_frametable, olang_rt_stdlib_prim},
         runtime_ops::{
@@ -24,7 +24,7 @@ use olang_rt::{
     },
     value::{LAZY_TAG_BYTE, RuntimeValue},
 };
-use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
+use olang_types::ocaml_abi::BlockTag;
 
 /// Counter incremented by the first-pass `Gc.finalise` test callback.
 static FIN_FIRST_PASS_HITS: AtomicI64 = AtomicI64::new(0);
@@ -92,9 +92,9 @@ fn check_raises<T>(msg: &str, f: impl FnOnce() -> T) -> OlangResult<()> {
 /// # Returns
 /// Raw `i64` `RuntimeValue` bits.
 fn mk_str(s: &str) -> i64 {
-    let cs = CString::new(s).unwrap_or_default();
-    // SAFETY: `cs` is a valid NUL-terminated C string.
-    from_c_val(unsafe { caml_copy_string(cs.as_ptr()) })
+    let len_u64 = u64::try_from(s.len()).unwrap_or(0);
+    // SAFETY: `s.as_ptr()` points to `s.len()` valid UTF-8 bytes.
+    from_c_val(unsafe { caml_alloc_initialized_string(len_u64, s.as_ptr().cast::<c_char>()) })
         .raw()
         .cast_signed()
 }
@@ -108,6 +108,7 @@ fn mk_str(s: &str) -> i64 {
 /// # Returns
 /// Raw `i64` OCaml result word.
 fn call_prim(prim: &str, params: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let name_bits = mk_str(prim);
     let len = i64::try_from(params.len()).unwrap_or(0);
     let ptr = if params.is_empty() {
@@ -230,10 +231,8 @@ const extern "C" fn cl2_second(_ds: *mut CamlDomainState, _a: i64, b: i64) -> i6
 ///
 /// # Returns
 /// Tagged `x + 10`.
-extern "C" fn cl_ret_add10(_ds: *mut CamlDomainState, x: i64) -> i64 {
-    let v = RuntimeValue::from_raw(x.cast_unsigned())
-        .to_int63()
-        .map_or(0, OcamlInt63::raw);
+const extern "C" fn cl_ret_add10(_ds: *mut CamlDomainState, x: i64) -> i64 {
+    let v = x >> 1;
     ti(v.saturating_add(10))
 }
 
@@ -397,11 +396,8 @@ extern "C" fn cl_perform_with_local_roots(_ds: *mut CamlDomainState, eff: i64) -
         *head_ptr = AbiPtr64::from_mut_ptr(&raw mut frame);
         let _ = call_prim("%perform", &[eff]);
         *head_ptr = prev;
-        RuntimeValue::from_raw(slot_u64)
-            .read_field(0)
-            .unwrap_or(RuntimeValue::UNIT)
-            .raw()
-            .cast_signed()
+        let p = ptr::with_exposed_provenance::<u64>(usize::try_from(slot_u64).unwrap_or(0));
+        p.read().cast_signed()
     }
 }
 
@@ -420,11 +416,9 @@ extern "C" fn cl_perform_with_stack_major(_ds: *mut CamlDomainState, eff: i64) -
     unsafe { write_block_words_unchecked(blk, &[ti(654).cast_unsigned()]) };
     let raw_hold = core::hint::black_box(blk.raw());
     let _ = call_prim("%perform", &[eff]);
+    let p = ptr::with_exposed_provenance::<u64>(usize::try_from(raw_hold).unwrap_or(0));
     // SAFETY: `blk` was kept live by conservative suspended-fiber stack scanning during `Gc.full_major`.
-    unsafe { RuntimeValue::from_raw(raw_hold).read_field(0) }
-        .unwrap_or(RuntimeValue::UNIT)
-        .raw()
-        .cast_signed()
+    unsafe { p.read() }.cast_signed()
 }
 
 /// Attaches the calling thread's domain from a deep stack frame so caller frames lie above `root.stack_top`.
@@ -777,7 +771,7 @@ fn step_5_lazy_primitives() -> OlangResult<()> {
         "lazy_force_block value & cached value",
     )?;
     // SAFETY: Unregistered compiler-style `Lazy_tag` block forced via `ensure_lazy_registered`.
-    let raw_lz = from_c_val(unsafe { caml_alloc_shr(1, LAZY_TAG_BYTE) });
+    let raw_lz = from_c_val(unsafe { caml_alloc_shr(1, u32::from(LAZY_TAG_BYTE)) });
     // SAFETY: Initializing thunk slot 0.
     unsafe { write_block_words_unchecked(raw_lz, &[cl_ok.cast_unsigned()]) };
     check(

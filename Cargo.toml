@@ -70,6 +70,7 @@ missing_docs = "forbid"
 unsafe_op_in_unsafe_fn = "forbid"
 unused_qualifications = "deny"
 unreachable_pub = "deny"
+unexpected_cfgs = { level = "deny", check-cfg = ['cfg(olang_wasm_threads)'] }
 
 [workspace.lints.rustdoc]
 broken_intra_doc_links = "forbid"

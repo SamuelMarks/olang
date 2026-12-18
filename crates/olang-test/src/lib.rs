@@ -9,14 +9,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use olang_corpus::{CorpusManifest, verify_staged_corpora};
 use olang_driver as _;
 use olang_error::{OlangError, OlangResult};
-use olang_fuzz_gen::run_fuzz_batch;
+use olang_fuzz_gen::{run_fuzz_batch, run_fuzz_batch_4way};
 use olang_lit_tools::{
     check_cmi::run_check_cmi,
     check_errors::run_check_errors,
     check_symbols::run_check_symbols,
     lit_config::{LitSitePaths, write_lit_site_cfg},
 };
-use olang_oracle::{OracleTargetMode, OracleToolchain, run_diff_oracle};
+use olang_oracle::{FourWayToolchain, OracleTargetMode, OracleToolchain, run_diff_oracle};
 use olang_ports::{
     fs::FsPort,
     http::HttpArchivePort,
@@ -46,7 +46,7 @@ pub mod cli;
 pub mod matrix;
 
 use benchmark::run_benchmark_suite;
-use cli::{CorpusSubcommand, OlangTestCommand};
+use cli::{CorpusSubcommand, FuzzEngineScope, OlangTestCommand};
 use matrix::compute_readiness_matrix;
 
 /// Monotonic per-process counter guaranteeing disjoint temporary sandbox directories across threads.
@@ -666,7 +666,7 @@ fn generate_llvm_cov_summary(
             OsString::from("+nightly"),
             OsString::from("llvm-cov"),
             OsString::from("clean"),
-            OsString::from("--profraw-only"),
+            OsString::from("--workspace"),
         ],
         cov_env.clone(),
         runner,
@@ -937,13 +937,43 @@ fn execute_diff_oracle_cmd(
     Ok(String::from("diff-oracle: ok\n"))
 }
 
-/// Executes [`OlangTestCommand::FuzzGen`] across host-native or `WebAssembly` targets.
+/// Resolves a version-checked [`FourWayToolchain`] (`ocamlopt.opt`, `olang`, `wasmtime`, and `olang-bc`).
+///
+/// # Arguments
+/// * `wasm_triple` - Validated `WebAssembly` [`TargetTriple`] for the WASI leg.
+/// * `olang_bin` - Optional explicit `--olang-bin` override.
+/// * `wasm_spec` - Optional `wasmtime` and `wasi-sysroot` overrides.
+/// * `io_ctx` - `(env, fs, runner)` tool discovery and OS boundary ports.
+///
+/// # Returns
+/// Configured [`FourWayToolchain`].
+///
+/// # Errors
+/// Returns [`OlangError`] if `ocamlopt.opt`, `olang`, `wasmtime`, or `olang-bc` discovery fails.
+fn resolve_four_way_fuzz_toolchain(
+    wasm_triple: TargetTriple,
+    olang_bin: Option<&Path>,
+    wasm_spec: OracleWasmTargetSpec<'_>,
+    io_ctx: (&ToolDiscoveryEnv, &dyn FsPort, &dyn ProcessPort),
+) -> OlangResult<FourWayToolchain> {
+    let (env, fs, runner) = io_ctx;
+    let base_tc = env.resolve_oracle_toolchain("fuzz-gen", None, fs, runner)?;
+    let olang = env.resolve_binary("fuzz-gen", "olang", olang_bin, fs)?;
+    let wt = env.resolve_binary("fuzz-gen", "wasmtime", wasm_spec.wasmtime_bin, fs)?;
+    let bc = env.resolve_binary("fuzz-gen", "olang-bc", None, fs)?;
+    Ok(
+        FourWayToolchain::new(base_tc.ocamlopt_bin, olang, wasm_triple, wt, bc.clone(), bc)
+            .with_wasi_sysroot(wasm_spec.wasi_sysroot.map(Path::to_path_buf)),
+    )
+}
+
+/// Executes [`OlangTestCommand::FuzzGen`] across two-way or four-way (`--four-way`) differential engines.
 ///
 /// # Arguments
 /// * `seed` - Starting [`DeterministicSeed`].
 /// * `count` - Number of synthesized OCaml 5 programs.
 /// * `out_dir` - Output [`SandboxDirPath`] for synthesized `.ml` programs.
-/// * `mode` - [`OracleRunMode`] (`calibrate` or `compare`).
+/// * `mode_and_scope` - Pair ([`OracleRunMode`], [`FuzzEngineScope`]).
 /// * `olang_bin` - Optional explicit `--olang-bin` path.
 /// * `wasm_spec` - Optional `WebAssembly` target triple, `wasmtime`, and `wasi-sysroot`.
 /// * `io_ctx` - `(env, fs, runner)` tool discovery and OS boundary ports.
@@ -957,15 +987,30 @@ fn execute_fuzz_gen_cmd(
     seed: DeterministicSeed,
     count: usize,
     out_dir: &SandboxDirPath,
-    mode: OracleRunMode,
+    mode_and_scope: (OracleRunMode, &FuzzEngineScope),
     olang_bin: Option<PathBuf>,
     wasm_spec: OracleWasmTargetSpec<'_>,
     io_ctx: (&ToolDiscoveryEnv, &dyn FsPort, &dyn ProcessPort),
 ) -> OlangResult<String> {
     let (env, fs, runner) = io_ctx;
-    let tc =
-        resolve_configured_oracle_toolchain("fuzz-gen", olang_bin, wasm_spec, env, fs, runner)?;
-    let verified = run_fuzz_batch(seed, count, out_dir, mode, &tc, fs, runner)?;
+    let (mode, scope) = mode_and_scope;
+    let verified = match scope {
+        FuzzEngineScope::TwoWay => {
+            let tc = resolve_configured_oracle_toolchain(
+                "fuzz-gen", olang_bin, wasm_spec, env, fs, runner,
+            )?;
+            run_fuzz_batch(seed, count, out_dir, mode, &tc, fs, runner)?
+        }
+        FuzzEngineScope::FourWay { wasm_triple } => {
+            let tc4 = resolve_four_way_fuzz_toolchain(
+                wasm_triple.clone(),
+                olang_bin.as_deref(),
+                wasm_spec,
+                (env, fs, runner),
+            )?;
+            run_fuzz_batch_4way(seed, count, out_dir, &tc4, fs, runner)?
+        }
+    };
     Ok(format!(
         "fuzz-gen: {verified}/{count} synthesized OCaml 5 programs verified\n"
     ))
@@ -1067,6 +1112,7 @@ pub fn execute_olang_test(
             count,
             out_dir,
             mode,
+            scope,
             olang_bin,
             target_triple,
             wasmtime_bin,
@@ -1075,7 +1121,7 @@ pub fn execute_olang_test(
             *seed,
             *count,
             out_dir,
-            *mode,
+            (*mode, scope),
             olang_bin.clone(),
             OracleWasmTargetSpec {
                 target_triple: target_triple.as_ref(),

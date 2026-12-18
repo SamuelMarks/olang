@@ -29,8 +29,9 @@ pub struct PreprocessedUnit {
 
 /// Parses a single column-1 line to check if it is an OCaml `# <digits> "<filename>"` line directive.
 ///
-/// Lines that do not begin with `#` followed by horizontal whitespace (`' '` or `'\t'`) at column 1
-/// are treated as ordinary OCaml source lines (such as `#poly_var` patterns) and return `Ok(None)`.
+/// Lines that do not begin with `#` followed by horizontal whitespace (`' '` or `'\t'`) and an
+/// ASCII decimal digit (`'0'..='9'`) at column 1 are treated as ordinary OCaml source lines
+/// (such as `#my_class` or `# my_class` polymorphic class-row types) and return `Ok(None)`.
 ///
 /// # Arguments
 /// * `file` - Source file path for error reporting.
@@ -41,27 +42,20 @@ pub struct PreprocessedUnit {
 /// `Ok(Some((logical_line, logical_path)))` for valid `#line` directives, or `Ok(None)` for ordinary lines.
 ///
 /// # Errors
-/// Returns [`OlangError::Preprocess`] if `# ` at column 1 has an invalid/zero line number or malformed quotes.
+/// Returns [`OlangError::Preprocess`] if `# <digits>` at column 1 has a zero/overflowing line number or malformed quotes.
 pub fn parse_line_directive(
     file: &Path,
     phys_line: LineNumber,
     line_text: &str,
 ) -> OlangResult<Option<(LineNumber, PathBuf)>> {
-    let rest = if let Some(after_space) = line_text.strip_prefix("# ") {
-        after_space.trim()
-    } else if let Some(after_tab) = line_text.strip_prefix("#\t") {
-        after_tab.trim()
-    } else {
+    let Some(after_hash) = line_text.strip_prefix('#') else {
         return Ok(None);
     };
-
+    let has_horiz_ws = after_hash.starts_with(' ') || after_hash.starts_with('\t');
+    let rest = after_hash.trim_start_matches([' ', '\t']).trim_end();
     let digits_len = rest.bytes().take_while(u8::is_ascii_digit).count();
-    if digits_len == 0 {
-        return Err(OlangError::Preprocess {
-            file: file.to_path_buf(),
-            line: phys_line.get(),
-            message: String::from("expected positive decimal line number after '#' at column 1"),
-        });
+    if !has_horiz_ws || digits_len == 0 {
+        return Ok(None);
     }
 
     let digits_slice = rest.get(..digits_len).unwrap_or_default();

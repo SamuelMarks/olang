@@ -65,7 +65,7 @@ val at_exit : (unit -> unit) -> unit
 (** Isolated per-domain storage slots with optional parent-to-child state splitting. *)
 module rec DLS : sig
   (** Typed handle indexing an isolated slot in each domain's local storage array. *)
-  type 'a key = [ `Domain_dls_key of 'a option ]
+  type 'a key
 
   (** [new_key ?split_from_parent init] allocates a fresh domain-local storage key initialized
       lazily on first access via [init ()], or derived eagerly from an initialized parent slot

@@ -151,6 +151,7 @@ fn lib_and_cmi_edge_cases_covered() -> OlangResult<()> {
     let cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/only_ml"), PathBuf::from("/nonexistent_inc")],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
     let typed_no_mli = check_implementation(
         Path::new("/only_ml/plain.ml"),
@@ -379,6 +380,7 @@ fn check_direct_row_unification_branches() -> OlangResult<()> {
         kind: PolyVariantKind::Open,
         tags: BTreeMap::from([(String::from("A"), PolyTagSpec::Nullary)]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -393,6 +395,7 @@ fn check_direct_row_unification_branches() -> OlangResult<()> {
             (String::from("B"), PolyTagSpec::Nullary),
         ]),
         gt_tags: BTreeSet::from([String::from("B")]),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -400,6 +403,7 @@ fn check_direct_row_unification_branches() -> OlangResult<()> {
         kind: PolyVariantKind::Closed,
         tags: BTreeMap::from([(String::from("A"), PolyTagSpec::Nullary)]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -429,6 +433,7 @@ fn check_direct_row_unification_branches() -> OlangResult<()> {
             ),
         ]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -451,6 +456,7 @@ fn check_direct_row_unification_branches() -> OlangResult<()> {
             ),
         ]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -478,6 +484,7 @@ fn check_conjunctive_and_arity_row_branches(
         kind: PolyVariantKind::Open,
         tags: BTreeMap::from([(String::from("P"), PolyTagSpec::Nullary)]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -491,6 +498,7 @@ fn check_conjunctive_and_arity_row_branches(
             },
         )]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -501,6 +509,7 @@ fn check_conjunctive_and_arity_row_branches(
         kind: PolyVariantKind::Open,
         tags: BTreeMap::from([(String::from("P"), PolyTagSpec::Single(t_bool))]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -514,6 +523,7 @@ fn check_conjunctive_and_arity_row_branches(
             },
         )]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -554,6 +564,7 @@ fn check_object_row_and_dispatch_branches(
         kind: PolyVariantKind::Open,
         tags: BTreeMap::from([(String::from("A"), PolyTagSpec::Nullary)]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -591,7 +602,23 @@ fn check_object_row_and_dispatch_branches(
         olang_sema::rows::expand_poly_type_dispatch(arena, alias_prim_st, &smap, span).is_err(),
         "prim alias rejected by #type",
     )?;
+    check_object_row_unify_branches(arena, site, t_int)
+}
 
+/// Covers object row identity, missing closed method, and `PrivateFlag::Private` visibility merge.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `site` - [`UnifySite`].
+/// * `t_int` - `int` [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError`] on test failure.
+fn check_object_row_unify_branches(
+    arena: &mut TypeArena,
+    site: &UnifySite,
+    t_int: TypeId,
+) -> OlangResult<()> {
     // Object rows: `ca == cb`, closed `row_a` missing method, and `PrivateFlag::Private` visibility merge!
     let (oid, oty1) = arena.alloc_obj_row(ObjRowState {
         methods: BTreeMap::from([(
@@ -602,6 +629,7 @@ fn check_object_row_and_dispatch_branches(
             },
         )]),
         open_flag: ClosedFlag::Open,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -611,6 +639,7 @@ fn check_object_row_and_dispatch_branches(
     let (_, closed_empty) = arena.alloc_obj_row(ObjRowState {
         methods: BTreeMap::new(),
         open_flag: ClosedFlag::Closed,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -623,6 +652,7 @@ fn check_object_row_and_dispatch_branches(
             },
         )]),
         open_flag: ClosedFlag::Open,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -640,6 +670,7 @@ fn check_object_row_and_dispatch_branches(
             },
         )]),
         open_flag: ClosedFlag::Open,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -673,6 +704,7 @@ fn types_unify_and_gadts_deep_arena_branches_covered() -> OlangResult<()> {
         kind: PolyVariantKind::Open,
         tags: BTreeMap::new(),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -682,6 +714,7 @@ fn types_unify_and_gadts_deep_arena_branches_covered() -> OlangResult<()> {
             kind: PolyVariantKind::Exact,
             tags: BTreeMap::new(),
             gt_tags: BTreeSet::new(),
+            row_tail: None,
             link: None,
             level: TypeLevel::ROOT,
         },
@@ -689,6 +722,7 @@ fn types_unify_and_gadts_deep_arena_branches_covered() -> OlangResult<()> {
     let (orow, _) = arena.alloc_obj_row(ObjRowState {
         methods: BTreeMap::new(),
         open_flag: ClosedFlag::Open,
+        row_tail: None,
         link: None,
         level: TypeLevel::ROOT,
     });
@@ -697,6 +731,7 @@ fn types_unify_and_gadts_deep_arena_branches_covered() -> OlangResult<()> {
         ObjRowState {
             methods: BTreeMap::new(),
             open_flag: ClosedFlag::Closed,
+            row_tail: None,
             link: None,
             level: TypeLevel::ROOT,
         },
@@ -888,6 +923,7 @@ fn check_skolem_occurs_and_escape_matrix(
             ),
         ]),
         gt_tags: BTreeSet::new(),
+        row_tail: None,
         link: None,
         level: TypeLevel::new(u32::MAX),
     });
@@ -900,6 +936,7 @@ fn check_skolem_occurs_and_escape_matrix(
             },
         )]),
         open_flag: ClosedFlag::Open,
+        row_tail: None,
         link: None,
         level: TypeLevel::new(u32::MAX),
     });
@@ -1363,13 +1400,12 @@ fn check_maranget_and_gadt_diagnostics() -> OlangResult<()> {
             "let f (a : bool) (b : bool) = match a, b with true, true -> 1 | false, true -> 2 | true, false -> 3 | false, false -> 4 | _, _ -> 5",
             "unused",
         ),
-        ("let f = function 1 -> 'a' | (1 | 2) -> 'b' | _ -> 'c'", "c"),
+        (
+            "let f = function 1 -> 'a' | (1 | 2) -> 'b' | _ -> 'c'",
+            "this sub-pattern is unused",
+        ),
     ] {
-        if w == "c" {
-            ok_ml(src)?;
-        } else {
-            warn_ml(src, w)?;
-        }
+        warn_ml(src, w)?;
     }
 
     for (src, expected_err) in [
@@ -1555,7 +1591,7 @@ fn check_oop_and_checker_branches() -> OlangResult<()> {
         type cyc_node = CNode of (int * cyc_node)
         type -'a contra_box = CBox of ('a -> unit)
 
-        let subtyping_and_misc (bytes_v : bytes) (ba : int array) =
+        let subtyping_and_misc (bytes_v : bytes) (ba : (int, 'k, 'l) Bigarray.Array1.t) =
           let c = new alias_child "ok" in
           let _ = (c#poly_m 1, c#poly_m true, c#priv_m, c#virt_m) in
           let s_obj : sub_obj = object method a = 1 method b = 2 end in

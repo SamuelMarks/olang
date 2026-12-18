@@ -13,8 +13,8 @@ use olang_sema::modules::{check_sig_items, check_sig_subsumption, check_struct_i
 use olang_sema::resolve::{LexicalEnv, SymbolTable, bootstrap_prelude};
 use olang_sema::types::{SemSig, TypeArena};
 use olang_sema::{
-    SemaConfig, TypedModule, check_implementation, check_interface, emit_verified_cmi,
-    load_ocmi_module_on_demand,
+    SemaAliasDepsMode, SemaConfig, TypedModule, auto_open_pervasive_stdlib, check_implementation,
+    check_interface, emit_verified_cmi, load_ocmi_module_on_demand,
 };
 use olang_syntax::parser::{parse_implementation_with_source_map, parse_interface_with_source_map};
 use olang_types::span::{ByteOffset, SourceSpan};
@@ -186,23 +186,34 @@ fn check_mli_preloaded(
     base_env: &LexicalEnv,
 ) -> OlangResult<TypedModule> {
     let (unit, source_map) = parse_interface_with_source_map(file, raw_source)?;
+    let unit_name = module_name_from_path(file);
     let mut arena = base_arena.clone();
     let mut env = base_env.clone();
     let external_modules = env.root_module_sigs();
+    auto_open_pervasive_stdlib(&unit_name, &arena, &mut env);
     let mut symbols = SymbolTable::new();
     let (sig_body, warnings) = {
         let mut tc = TypeChecker::new(&unit.arena, &source_map, &mut arena, &mut env, &mut symbols);
+        if unit_name == "Stdlib" {
+            tc.alias_deps = SemaAliasDepsMode::NoAliasDeps;
+        }
         let body = check_sig_items(&mut tc, &unit.items)?;
         (body, tc.warnings)
     };
     let unit_sig = arena.alloc_sig(SemSig::Structure(Box::new(sig_body.clone())));
     Ok(TypedModule {
-        unit_name: module_name_from_path(file),
+        unit_name,
         arena,
         unit_sig,
         sig_body,
         external_modules,
         expr_types: std::collections::BTreeMap::new(),
+        erased_optional_args: std::collections::BTreeMap::new(),
+        pat_types: std::collections::BTreeMap::new(),
+        resolved_index_ops: std::collections::BTreeMap::new(),
+        format_gadt_ast: std::collections::BTreeMap::new(),
+        scope_snapshots: Vec::new(),
+        docstrings: Vec::new(),
         mli_coercion: None,
         symbols,
         warnings,
@@ -230,25 +241,35 @@ fn check_ml_preloaded(
     sibling_mli: Option<&str>,
 ) -> OlangResult<()> {
     let (unit, source_map) = parse_implementation_with_source_map(file, raw_source)?;
+    let unit_name = module_name_from_path(file);
     let mut arena = base_arena.clone();
     let mut env = base_env.clone();
+    auto_open_pervasive_stdlib(&unit_name, &arena, &mut env);
     let mut symbols = SymbolTable::new();
     let body = {
         let mut tc = TypeChecker::new(&unit.arena, &source_map, &mut arena, &mut env, &mut symbols);
+        if unit_name == "Stdlib" {
+            tc.alias_deps = SemaAliasDepsMode::NoAliasDeps;
+        }
         check_struct_items(&mut tc, &unit.items)?
     };
     if let Some(mli_src) = sibling_mli {
         let impl_sig_id = arena.alloc_sig(SemSig::Structure(Box::new(body)));
         let (mli_unit, mli_map) =
             parse_interface_with_source_map(&file.with_extension("mli"), mli_src)?;
+        let mut mli_env = base_env.clone();
+        auto_open_pervasive_stdlib(&unit_name, &arena, &mut mli_env);
         let mut mli_syms = SymbolTable::new();
         let mut tc = TypeChecker::new(
             &mli_unit.arena,
             &mli_map,
             &mut arena,
-            &mut env,
+            &mut mli_env,
             &mut mli_syms,
         );
+        if unit_name == "Stdlib" {
+            tc.alias_deps = SemaAliasDepsMode::NoAliasDeps;
+        }
         let b = check_sig_items(&mut tc, &mli_unit.items)?;
         let target_sig = tc.arena.alloc_sig(SemSig::Structure(Box::new(b)));
         let _ = check_sig_subsumption(
@@ -286,6 +307,12 @@ fn stdlib_71_units_conformance_and_lit_semantics_pass() -> OlangResult<()> {
         let cfg = SemaConfig {
             include_dirs: vec![PathBuf::from("/stdlib_cmi")],
             emit_ocmi_output: Some(ocmi_path),
+            alias_deps: if unit == "stdlib" {
+                SemaAliasDepsMode::NoAliasDeps
+            } else {
+                SemaAliasDepsMode::TrackAliasDeps
+            },
+            ..SemaConfig::default()
         };
         let typed_mli = if unit == "stdlib" {
             check_interface(&vpath, &mli_src, &cfg, Some(&mem))
@@ -320,6 +347,7 @@ fn stdlib_71_units_conformance_and_lit_semantics_pass() -> OlangResult<()> {
     let check_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/stdlib_cmi")],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
     let mut failures = Vec::new();
     for unit in STDLIB_UNITS {
@@ -346,6 +374,68 @@ fn stdlib_71_units_conformance_and_lit_semantics_pass() -> OlangResult<()> {
     ensure(failures.is_empty(), &failures.join("\n"))
 }
 
+/// Typechecks a single conformance `.ml` file, loading any `(* EXTRA-UNITS: ... *)` `.mli` interfaces first.
+///
+/// # Arguments
+/// * `file` - Conformance `.ml` path on disk.
+/// * `raw_src` - Raw `.ml` file contents.
+/// * `host` - Host [`StdFs`] reader for sibling `Inputs/*.mli` units.
+/// * `mem` - Scratch [`InMemoryFs`] holding `/stdlib_cmi` and `/extra_cmi`.
+/// * `preloaded` - Pair `(&base_arena, &base_env)` with preloaded `Stdlib` interfaces.
+///
+/// # Errors
+/// Returns [`OlangError`] if interface loading or `.ml` typechecking fails.
+fn check_conformance_ml_with_extra_units(
+    file: &Path,
+    raw_src: &str,
+    host: StdFs,
+    mem: &InMemoryFs,
+    preloaded: (&TypeArena, &LexicalEnv),
+) -> OlangResult<()> {
+    let (base_arena, base_env) = preloaded;
+    let clean_path = file.to_string_lossy().replace('\\', "/");
+    let src = format!("open Stdlib;;\n# 1 \"{clean_path}\"\n{raw_src}");
+    if let Some((_, after)) = raw_src.split_once("EXTRA-UNITS:")
+        && let Some((spec, _)) = after.split_once("*)")
+        && let Some(parent_dir) = file.parent()
+    {
+        mem.create_dir_all(Path::new("/extra_cmi"))?;
+        let mut local_arena = base_arena.clone();
+        let mut local_env = base_env.clone();
+        for rel_tok in spec.split_whitespace() {
+            let rel_path = Path::new(rel_tok);
+            if rel_path.extension().and_then(|s| s.to_str()) == Some("mli")
+                && let Some(fname) = rel_path.file_name().and_then(|s| s.to_str())
+            {
+                let mli_src = host.read_to_string(&parent_dir.join(rel_path))?;
+                let vpath = PathBuf::from(format!("/extra_cmi/{fname}"));
+                let stem = rel_path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("extra");
+                let ocmi_path = PathBuf::from(format!("/extra_cmi/{stem}.ocmi"));
+                let cfg = SemaConfig {
+                    include_dirs: vec![PathBuf::from("/stdlib_cmi"), PathBuf::from("/extra_cmi")],
+                    emit_ocmi_output: Some(ocmi_path),
+                    ..SemaConfig::default()
+                };
+                let typed_mli = check_mli_preloaded(&vpath, &mli_src, &local_arena, &local_env)?;
+                let _ = emit_verified_cmi(&typed_mli, &vpath, &cfg, Some(mem))?;
+                let mod_name = module_name_from_path(&vpath);
+                let _ = load_ocmi_module_on_demand(
+                    &mod_name,
+                    &[PathBuf::from("/extra_cmi")],
+                    mem,
+                    &mut local_arena,
+                    &mut local_env,
+                )?;
+            }
+        }
+        return check_ml_preloaded(file, &src, &local_arena, &local_env, None);
+    }
+    check_ml_preloaded(file, &src, base_arena, base_env, None)
+}
+
 /// Runs all `tests/conformance/*/*.ml` and `tests/lit/Semantics/*` files against preloaded stdlib interfaces.
 ///
 /// # Arguments
@@ -370,9 +460,9 @@ fn verify_conformance_and_lit_files(
     for file in host.list_files_recursive(&conf_root)? {
         if file.extension().and_then(|s| s.to_str()) == Some("ml") {
             let raw_src = host.read_to_string(&file)?;
-            let clean_path = file.to_string_lossy().replace('\\', "/");
-            let src = format!("open Stdlib;;\n# 1 \"{clean_path}\"\n{raw_src}");
-            if let Err(e) = check_ml_preloaded(&file, &src, base_arena, base_env, None) {
+            if let Err(e) =
+                check_conformance_ml_with_extra_units(&file, &raw_src, host, mem, preloaded)
+            {
                 conf_errs.push(format!("{}: {e:?}", file.display()));
             }
         }
@@ -883,6 +973,7 @@ fn verify_cmi_assumptions_and_lazy_loading() -> OlangResult<()> {
     let base_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/cmi_dir")],
         emit_ocmi_output: Some(PathBuf::from("/cmi_dir/base.ocmi")),
+        ..SemaConfig::default()
     };
     let typed_base = check_interface(
         Path::new("/cmi_dir/base.mli"),
@@ -907,6 +998,7 @@ fn verify_cmi_assumptions_and_lazy_loading() -> OlangResult<()> {
     let mid_cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/cmi_dir")],
         emit_ocmi_output: Some(PathBuf::from("/cmi_dir/mid.ocmi")),
+        ..SemaConfig::default()
     };
     let typed_mid = check_interface(Path::new("/cmi_dir/mid.mli"), mid_mli, &mid_cfg, Some(&mem))?;
     let _ = emit_verified_cmi(
@@ -945,6 +1037,7 @@ fn verify_cmi_assumptions_and_lazy_loading() -> OlangResult<()> {
         &SemaConfig {
             include_dirs: vec![PathBuf::from("/cmi_dir")],
             emit_ocmi_output: None,
+            ..SemaConfig::default()
         },
         Some(&mem),
     );
@@ -1024,6 +1117,7 @@ fn coverage_types_gadts_rows_unify_resolve_classes_patterns_and_cmi() -> OlangRe
         )]),
         gt_tags: std::collections::BTreeSet::new(),
         level: olang_types::compiler::TypeLevel::ROOT,
+        row_tail: None,
         link: None,
     });
     let (_, t_c) = arena.alloc_poly_row(olang_sema::types::PolyRowState {
@@ -1037,6 +1131,7 @@ fn coverage_types_gadts_rows_unify_resolve_classes_patterns_and_cmi() -> OlangRe
         )]),
         gt_tags: std::collections::BTreeSet::new(),
         level: olang_types::compiler::TypeLevel::ROOT,
+        row_tail: None,
         link: None,
     });
     let site = olang_sema::unify::UnifySite {
@@ -1151,6 +1246,7 @@ fn verify_cmi_formatting_trailers_and_on_demand_edges() -> OlangResult<()> {
     let cfg = SemaConfig {
         include_dirs: vec![PathBuf::from("/cmi_edge")],
         emit_ocmi_output: Some(PathBuf::from("/cmi_edge/rich.ocmi")),
+        ..SemaConfig::default()
     };
     let typed = check_interface(Path::new("/cmi_edge/rich.mli"), rich_mli, &cfg, Some(&mem))?;
     let _ = emit_verified_cmi(&typed, Path::new("/cmi_edge/rich.mli"), &cfg, Some(&mem))?;
@@ -1349,11 +1445,12 @@ fn verify_checker_format6_and_letrec_all_arms() -> OlangResult<()> {
         let f1 : string = sprintf "%_(%d%)" "%d"
         let f2 : string = sprintf "%_*d %_.*f"
         let f3 : string = sprintf "%(%%%(%d%)%)" "%(%d%)" "%d" 9
+        let f4 : int -> string = sprintf "%l"
         "#
     ))?;
     ensure(
-        expect_err(&format!(r#"{fmt_header} let _ = sprintf "%l""#)).is_ok(),
-        "%l",
+        expect_err(&format!(r#"{fmt_header} let _ = sprintf "%lz""#)).is_ok(),
+        "%lz",
     )?;
 
     let rec_hdr = r"
@@ -1507,7 +1604,7 @@ fn coverage_modules_subsumption_with_constraints_and_rec_deps() -> OlangResult<(
           type _ g = Any : 'b -> int g | Id : 'a -> 'a g
           type ir = IR of { x : int }
           class virtual ['a] vc = object method virtual m : 'a end
-          module type MT_W1 = sig type w end
+          module type MT_W1 = sig type w = [ `One ] end
         end
         "#,
     )?;

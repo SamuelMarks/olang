@@ -127,12 +127,13 @@ fn make_synthetic_toolchain(vfs: &InMemoryFs) -> OlangResult<DriverToolchainPath
 fn parse_compile_args(raw: &[&str]) -> OlangResult<OlangDriverArgs> {
     match OlangDriverCommand::parse(&cli_vec(raw))? {
         OlangDriverCommand::Compile(boxed) => Ok(*boxed),
-        OlangDriverCommand::ShowVersion | OlangDriverCommand::Probe(_) => {
-            Err(OlangError::CliUsage {
-                tool: "test",
-                message: String::from("expected OlangDriverCommand::Compile"),
-            })
-        }
+        OlangDriverCommand::ShowVersion
+        | OlangDriverCommand::Probe(_)
+        | OlangDriverCommand::Mklib(_)
+        | OlangDriverCommand::InstallOpamAliases { .. } => Err(OlangError::CliUsage {
+            tool: "test",
+            message: String::from("expected OlangDriverCommand::Compile"),
+        }),
     }
 }
 
@@ -200,10 +201,13 @@ fn stdlib_80_unit_order_companions_and_20hex_mask_covered() -> OlangResult<()> {
         .cmi_dir
         .file_name()
         .map_or_default(|s| s.to_string_lossy().into_owned());
-    // "cmi_" (4 chars) + 20 hex digits = 24 chars!
+    let ar_file_name = prep
+        .archive_path
+        .file_name()
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     check(
-        cmi_dir_name.starts_with("cmi_") && cmi_dir_name.len() == 24,
-        "cmi_<20-hex-digit-mask> directory formatted for 80-bit stem_mask",
+        cmi_dir_name == "cmi" && ar_file_name == "libolang_stdlib.a",
+        "shared cmi/ directory and single libolang_stdlib.a archive prepared per profile",
     )
 }
 
@@ -292,10 +296,11 @@ fn dune_probes_and_config_tables_cover_all_targets() -> OlangResult<()> {
     ] {
         let t = TargetTriple::new(triple_s)?;
         let tbl = format_ocaml_config_table(Path::new("/std"), &t);
+        let exp_dynlink = if t.is_wasm() { "false\n" } else { "true\n" };
         check(
             tbl.contains(&format!("architecture: {exp_arch}\n"))
                 && tbl.contains(&format!("system: {exp_sys}\n"))
-                && lookup_ocaml_config_var("natdynlink", Path::new("/std"), &t)? == "true\n",
+                && lookup_ocaml_config_var("natdynlink", Path::new("/std"), &t)? == exp_dynlink,
             triple_s,
         )?;
     }

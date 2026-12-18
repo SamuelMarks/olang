@@ -1,7 +1,8 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)
 (** Clean-room OCaml 5.5.2 standard library module: [CamlinternalFormat] — compiler-internal
-    formatting accumulator engine, growable byte buffer, padded integer/floating-point/string
-    renderers, and format-directive tokenizer powering [Printf], [Format], and [Scanf]. *)
+    GADT format interpreter, formatting accumulator engine, growable byte buffer, padded
+    integer/floating-point/string renderers, and typed runtime format-string parser powering
+    [Printf], [Format], and [Scanf]. *)
 
 (** Self-contained amortized-doubling byte buffer used by string formatting drivers without
     cyclic dependencies on [Buffer]. *)
@@ -36,16 +37,23 @@ type float_spec = {
   flt_kind : char;
 }
 
-(** Reverse-ordered formatting accumulator avoiding quadratic intermediate string concatenation. *)
+(** Reverse-linked nominal formatting accumulator avoiding quadratic string concatenation. *)
 type ('b, 'c) acc =
-  [ `Step_string_lit of string
-  | `Step_char_lit of char
-  | `Step_data_string of string
-  | `Step_data_char of char
-  | `Step_delay of < run_delay : 'b -> 'c >
-  | `Step_flush
-  | `Step_invalid_arg of string ]
-  list
+  | Acc_formatting_lit of ('b, 'c) acc * CamlinternalFormatBasics.formatting_lit
+  | Acc_formatting_gen of ('b, 'c) acc * ('b, 'c) acc_formatting_gen
+  | Acc_string_lit of ('b, 'c) acc * string
+  | Acc_char_lit of ('b, 'c) acc * char
+  | Acc_data_string of ('b, 'c) acc * string
+  | Acc_data_char of ('b, 'c) acc * char
+  | Acc_delay of ('b, 'c) acc * ('b -> 'c)
+  | Acc_flush of ('b, 'c) acc
+  | Acc_invalid_arg of ('b, 'c) acc * string
+  | End_of_acc
+
+(** Nested box or semantic-tag header accumulator attached to {!Acc_formatting_gen}. *)
+and ('b, 'c) acc_formatting_gen =
+  | Acc_open_tag of ('b, 'c) acc
+  | Acc_open_box of ('b, 'c) acc
 
 (** Parsed format-string segment produced by {!tokenize_format_string}. *)
 type format_segment =
@@ -82,7 +90,6 @@ val buffer_contents : mutable_char_buffer -> string
 val buffer_add_char : mutable_char_buffer -> char -> unit
 
 (** [buffer_add_substring buf s ofs len] appends [len] bytes from [s] starting at [ofs] into [buf].
-    Raises [Invalid_argument] if [ofs] and [len] do not designate a valid range of [s].
     @param buf target formatting buffer.
     @param s source string.
     @param ofs starting byte offset in [s].
@@ -93,6 +100,16 @@ val buffer_add_substring : mutable_char_buffer -> string -> int -> int -> unit
     @param buf target formatting buffer.
     @param s source string to append. *)
 val buffer_add_string : mutable_char_buffer -> string -> unit
+
+(** [escape_ocaml_string s] formats [s] as a double-quoted OCaml string literal for `%S`.
+    @param s raw input string.
+    @return escaped and quoted string literal. *)
+val escape_ocaml_string : string -> string
+
+(** [escape_ocaml_char c] formats [c] as a single-quoted OCaml character literal for `%C`.
+    @param c raw input character.
+    @return escaped and single-quoted character literal. *)
+val escape_ocaml_char : char -> string
 
 (** [pad_text mode raw] applies field-width alignment [mode] to pre-formatted text [raw].
     @param mode padding alignment and minimum width.
@@ -117,8 +134,7 @@ val format_int64_spec : int_radix_spec -> pad_mode -> int option -> int64 -> str
     @return formatted [string]. *)
 val format_int_spec : int_radix_spec -> pad_mode -> int option -> int -> string
 
-(** [format_int32_spec spec pad prec v] formats 32-bit integer [v] (preserving 32-bit unsigned
-    bit width for `%lx`, `%lo`, `%lu`, `%lb`).
+(** [format_int32_spec spec pad prec v] formats 32-bit integer [v].
     @param spec integer radix, sign, and `#` prefix descriptor.
     @param pad field-width alignment mode.
     @param prec optional minimum digit count.
@@ -135,8 +151,7 @@ val format_int32_spec : int_radix_spec -> pad_mode -> int option -> int32 -> str
 val format_nativeint_spec : int_radix_spec -> pad_mode -> int option -> nativeint -> string
 
 (** [format_float_spec spec pad prec x] formats IEEE-754 double [x] according to [spec], optional
-    precision [prec] (defaulting to [6]), and field-width [pad], handling `nan`, `inf`, `-inf`,
-    `-0.0`, decimal styles (`f`/`F`/`e`/`E`/`g`/`G`), and hexadecimal style (`h`/`H`).
+    precision [prec] (defaulting to [12] for `%F` and [6] otherwise), and field-width [pad].
     @param spec sign-flag and presentation kind descriptor.
     @param pad field-width alignment mode.
     @param prec optional fractional/significant digit count.
@@ -144,14 +159,23 @@ val format_nativeint_spec : int_radix_spec -> pad_mode -> int option -> nativein
     @return formatted [string]. *)
 val format_float_spec : float_spec -> pad_mode -> int option -> float -> string
 
-(** [output_acc out put_str put_chr flush_fn acc] traverses accumulator [acc] in emission order,
-    invoking [put_str], [put_chr], [flush_fn], and delayed callbacks against [out].
-    @param out output destination handle (e.g. channel or formatter).
+(** [open_box_of_string box_hdr] parses an Oppen `@[<kind indent>` header into `(indent, is_tbox, block_type)`.
+    @param box_hdr raw box header string (`""`, `"<hov 2>"`, `"<v>"`, `"<t>"`).
+    @return triple `(indent, is_tbox, block_type)`. *)
+val open_box_of_string : string -> int * bool * CamlinternalFormatBasics.block_type
+
+(** [acc_to_string_flat acc] materializes literal/data text inside a header accumulator [acc] into a [string].
+    @param acc header formatting accumulator.
+    @return flattened header text. *)
+val acc_to_string_flat : ('b, 'c) acc -> string
+
+(** [output_acc_gen out put_str put_chr flush_fn acc] emits [acc] in forward order to generic sink [out].
+    @param out destination stream or buffer handle.
     @param put_str callback writing a string to [out].
     @param put_chr callback writing a character to [out].
     @param flush_fn callback flushing [out].
     @param acc reverse-linked formatting accumulator. *)
-val output_acc :
+val output_acc_gen :
   'b ->
   ('b -> string -> unit) ->
   ('b -> char -> unit) ->
@@ -159,16 +183,80 @@ val output_acc :
   ('b, unit) acc ->
   unit
 
-(** [bufput_acc buf acc] materializes accumulator [acc] into {!mutable_char_buffer} [buf] in
-    linear time.
+(** [output_acc oc acc] emits channel accumulator [acc] in forward order to [oc].
+    @param oc destination [Stdlib.out_channel].
+    @param acc reverse-linked formatting accumulator. *)
+val output_acc : Stdlib.out_channel -> (Stdlib.out_channel, unit) acc -> unit
+
+(** [bufput_acc buf acc] materializes accumulator [acc] into {!mutable_char_buffer} [buf].
     @param buf destination formatting byte buffer.
     @param acc reverse-linked formatting accumulator. *)
 val bufput_acc : mutable_char_buffer -> (mutable_char_buffer, unit) acc -> unit
 
-(** [strput_acc acc] materializes pure string accumulator [acc] directly into a fresh [string].
-    @param acc reverse-linked formatting accumulator with [unit] output state.
-    @return concatenated [string]. *)
-val strput_acc : (unit, unit) acc -> string
+(** [strput_acc buf acc] materializes string-producing accumulator [acc] (`%a` / `%t` returning [string])
+    into {!mutable_char_buffer} [buf].
+    @param buf destination formatting byte buffer.
+    @param acc reverse-linked string accumulator. *)
+val strput_acc : mutable_char_buffer -> (unit, string) acc -> unit
+
+(** [make_printf k acc fmt] interprets typed GADT [fmt] into a curried argument consumer building
+    an {!acc} chain and passing it to continuation [k] at [End_of_format].
+    @param k continuation consuming the completed {!acc}.
+    @param acc initial formatting accumulator (`End_of_acc`).
+    @param fmt typed {!CamlinternalFormatBasics.fmt} GADT tree.
+    @return curried formatting function of static type ['a]. *)
+val make_printf :
+  (('b, 'c) acc -> 'f) ->
+  ('b, 'c) acc ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.fmt ->
+  'a
+
+(** [make_iprintf k state fmt] consumes all curried arguments demanded by [fmt] without formatting
+    or invoking `%a`/`%t` callbacks, concluding with `k state`.
+    @param k final continuation receiving [state].
+    @param state opaque receiver witness (`out_channel`, `Buffer.t`, `formatter`).
+    @param fmt typed {!CamlinternalFormatBasics.fmt} GADT tree.
+    @return curried silent argument consumer of static type ['a]. *)
+val make_iprintf :
+  ('s -> 'f) ->
+  's ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.fmt ->
+  'a
+
+(** [symm rel] swaps the left and right 6-tuples of relational witness [rel].
+    @param rel relational format-type GADT witness.
+    @return symmetric inverse relational witness. *)
+val symm :
+  ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) CamlinternalFormatBasics.fmtty_rel ->
+  ('a2, 'b2, 'c2, 'd2, 'e2, 'f2, 'a1, 'b1, 'c1, 'd1, 'e1, 'f1) CamlinternalFormatBasics.fmtty_rel
+
+(** [fmtty_of_fmt fmt] extracts the symmetric 6-parameter {!CamlinternalFormatBasics.fmtty} witness of [fmt].
+    @param fmt typed {!CamlinternalFormatBasics.fmt} GADT tree.
+    @return corresponding {!CamlinternalFormatBasics.fmtty} witness. *)
+val fmtty_of_fmt :
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.fmt ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.fmtty
+
+(** [format_of_string_fmtty str fmtty] parses runtime format string [str] and validates it against [fmtty].
+    Raises [Failure] if [str] is syntactically invalid or its conversions do not match [fmtty].
+    @param str runtime format specification string.
+    @param fmtty target format-type GADT witness.
+    @return validated {!CamlinternalFormatBasics.format6} value. *)
+val format_of_string_fmtty :
+  string ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.fmtty ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.format6
+
+(** [format_of_string_format str witness] parses runtime format string [str] against the static
+    type witness of [witness] (`Scanf.format_from_string` engine).
+    Raises [Failure] if [str] is incompatible with [witness].
+    @param str runtime format specification string.
+    @param witness static {!CamlinternalFormatBasics.format6} witness.
+    @return validated {!CamlinternalFormatBasics.format6} value. *)
+val format_of_string_format :
+  string ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.format6 ->
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.format6
 
 (** [tokenize_format_string fmt_str] parses raw OCaml format text [fmt_str] into ordered
     {!format_segment} directives, raising [Invalid_argument] on malformed `%` conversions.

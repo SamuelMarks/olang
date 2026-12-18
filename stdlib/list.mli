@@ -146,9 +146,9 @@ val concat_map : ('a -> 'b list) -> 'a list -> 'b list
 (** [partition p xs] splits [xs] into `(satisfying, non_satisfying)` preserving order tail-recursively. *)
 val partition : ('a -> bool) -> 'a list -> 'a list * 'a list
 
-(** [partition_map f xs] splits [xs] according to `` `Left l `` vs `` `Right r `` results of [f]. *)
+(** [partition_map f xs] splits [xs] according to [Either.Left l] vs [Either.Right r] results of [f]. *)
 val partition_map :
-  ('a -> [ `Left of 'b | `Right of 'c ]) -> 'a list -> 'b list * 'c list
+  ('a -> ('b, 'c) Either.t) -> 'a list -> 'b list * 'c list
 
 (** Structural association-list lookup; raises [Not_found] if absent. *)
 val assoc : 'a -> ('a * 'b) list -> 'b

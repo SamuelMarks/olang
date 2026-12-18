@@ -47,6 +47,29 @@ fn check(cond: bool, msg: &str) -> OlangResult<()> {
     }
 }
 
+/// Lowers `src` under logical filename `file_name` to `(verified_hloml, warnings)` with custom `cfg`.
+///
+/// # Arguments
+/// * `file_name` - Logical `.ml` filename.
+/// * `src` - OCaml 5.5.2 source code.
+/// * `cfg` - [`SemaConfig`] controlling warning filters.
+///
+/// # Returns
+/// Pair `(verified_hloml_text, emitted_warnings)`.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, lowering, or fatal-warning failure.
+fn lower_named_ml_with_warnings(
+    file_name: &str,
+    src: &str,
+    cfg: &SemaConfig,
+) -> OlangResult<(String, Vec<olang_sema::checker::SemaDiagnostic>)> {
+    let mut backend = MeliorBackend::new();
+    let (verified, warnings) =
+        lower_implementation_to_hloml(Path::new(file_name), src, cfg, None, &mut backend)?;
+    Ok((verified.as_str().to_owned(), warnings))
+}
+
 /// Lowers `src` under logical filename `file_name` to verified canonical `hloml` MLIR text.
 ///
 /// # Arguments
@@ -59,25 +82,19 @@ fn check(cond: bool, msg: &str) -> OlangResult<()> {
 /// # Errors
 /// Returns [`OlangError`] on frontend or lowering failure.
 fn lower_named_ml(file_name: &str, src: &str) -> OlangResult<String> {
-    let mut backend = MeliorBackend::new();
-    let (verified, _) = lower_implementation_to_hloml(
-        Path::new(file_name),
-        src,
-        &SemaConfig::default(),
-        None,
-        &mut backend,
-    )?;
-    Ok(verified.as_str().to_owned())
+    let (ir, _) = lower_named_ml_with_warnings(file_name, src, &SemaConfig::default())?;
+    Ok(ir)
 }
 
 /// Verifies `[@tail_mod_cons]` and `[@ocaml.tail_mod_cons]` DPS synthesis across lists, ADTs,
-/// nested constructors, direct tail calls, captured environments, and call-site disambiguation.
+/// mutual SCCs, module-qualified/inline-record/tuple/record blocks, intermediate `let`/`if`/`match`/`;`
+/// frames, `~labeled`/`?optional`/`(module M : S)` parameters, and `[@tailcall]` self-calls.
 ///
 /// # Errors
-/// Returns [`OlangError`] if DPS companion functions or `hloml.mutate_field` links are missing.
+/// Returns [`OlangError`] if DPS companion functions or `tmc_init` links are missing.
 #[test]
 fn tail_mod_cons_synthesizes_dps_companions_across_lists_and_adts() -> OlangResult<()> {
-    let ir = lower_named_ml(
+    let (ir, warnings) = lower_named_ml_with_warnings(
         "tmc_suite.ml",
         r"
 type 'a chain = Empty | Link of 'a * 'a chain | Wrap of 'a chain
@@ -94,7 +111,11 @@ let lbl_fn ~(k : int) : int = k + 2
 
 let[@tail_mod_cons] rec map f = function
   | [] -> []
-  | x :: xs -> f x :: map f xs
+  | x :: xs -> f x :: ((map [@tailcall]) f xs)
+
+let[@tail_mod_cons] rec map_tc_app f = function
+  | [] -> []
+  | x :: xs -> f x :: ((map_tc_app f xs) [@tailcall true])
 
 let[@ocaml.tail_mod_cons] rec filter_dup p xs =
   match xs with
@@ -153,9 +174,15 @@ let make_adder (bias : int) =
   in
   go
 ",
+        &SemaConfig::default(),
+    )?;
+    check(
+        warnings.is_empty(),
+        &format!("valid TMC suite emits zero warnings, got {warnings:?}"),
     )?;
     check(
         ir.contains("@Tmc_suite__tmc_dps_map_")
+            && ir.contains("@Tmc_suite__tmc_dps_map_tc_app_")
             && ir.contains("@Tmc_suite__rec_map_")
             && ir.contains("_direct(")
             && ir.contains("@Tmc_suite__map(")
@@ -163,30 +190,154 @@ let make_adder (bias : int) =
             && ir.contains("@Tmc_suite__tmc_dps_map_chain_")
             && ir.contains("@Tmc_suite__tmc_dps_mirror_right_")
             && ir.contains("@Tmc_suite__tmc_dps_go_")
+            && ir.contains("tmc_init")
             && ir.contains("hloml.mutate_field"),
-        "TMC lowers map, filter_dup, single/multi-field ADTs, disambiguation, and captured closures",
+        "TMC lowers lists, single/multi-field ADTs, disambiguation, [@tailcall], and captured closures",
     )
 }
 
-/// Verifies graceful fallback to standard `let rec` lowering for non-TMC-eligible `[@tail_mod_cons]` forms.
+/// Verifies mutually recursive TMC SCCs, module-qualified/inline-record/tuple/record constructors,
+/// intermediate `let`/`if`/`match`/`;` frames, and `~labeled`/`?optional`/`(module M : S)` parameters.
 ///
 /// # Errors
-/// Returns [`OlangError`] if any fallback shape fails lowering or MLIR verification.
+/// Returns [`OlangError`] if DPS companions are missing or unexpected warnings are emitted.
 #[test]
-fn tail_mod_cons_fallbacks_preserve_standard_let_rec_semantics() -> OlangResult<()> {
-    let ir = lower_named_ml(
-        "tmc_fallbacks.ml",
+fn tail_mod_cons_mutual_sccs_extended_ctors_frames_and_params() -> OlangResult<()> {
+    let (ir, warnings) = lower_named_ml_with_warnings(
+        "tmc_ext.ml",
         r"
 module type S = sig val k : int end
-type unb = UWrap of int [@@unboxed]
+module ModC = struct
+  type mc = MNil | MCons of int * mc
+end
+type pbox = PBoxNil | PBox1 of (int * pbox)
 type inl = InlNil | InlCons of { hd : int; tl : inl }
-type tree = TLeaf | TNode of tree * tree
+type rec_node = { rhd : int; rtl : rec_node option }
 
-let[@tail_mod_cons] rec even n = if n = 0 then true else odd (n - 1)
-and odd n = if n = 0 then false else even (n - 1)
+let other_fn (x : int) : int = x + 1
+
+let[@tail_mod_cons] rec scc_even = function
+  | [] -> []
+  | x :: xs -> (x + 10) :: scc_odd xs
+and[@tail_mod_cons] scc_odd = function
+  | [] -> []
+  | x :: xs -> (x + 20) :: scc_even xs
+and scc_helper (z : int) : int = z + 1
+
+let[@tail_mod_cons] rec scc_bridge_a = function
+  | [] -> []
+  | x :: xs -> (scc_helper x) :: scc_bridge_b xs
+and[@tail_mod_cons] scc_bridge_b = function
+  | [] -> []
+  | xs -> scc_bridge_a xs
+
+let[@tail_mod_cons] rec mod_ctor_fn xs =
+  match xs with
+  | [] -> ModC.MNil
+  | h :: t -> ModC.MCons (h, mod_ctor_fn t)
+
+let[@tail_mod_cons] rec inline_rec_fn x =
+  match x with
+  | InlNil -> InlNil
+  | InlCons r ->
+    let hd = r.hd + 1 in
+    InlCons { hd; tl = inline_rec_fn r.tl }
+
+let[@tail_mod_cons] rec pbox_fn n =
+  if n <= 0 then PBoxNil else PBox1 (n, pbox_fn (n - 1))
+
+let[@tail_mod_cons] rec build_rec_nodes n =
+  let rhd = n in
+  if n <= 0 then { rhd; rtl = None }
+  else { rhd; rtl = Some (build_rec_nodes (n - 1)) }
+
+let[@tail_mod_cons] rec intermediate_frames xs =
+  match xs with
+  | [] -> []
+  | x :: rest ->
+    x :: (
+      let y = other_fn x in
+      ignore y;
+      if y > 0 then
+        match rest with
+        | [] -> []
+        | z :: zs -> z :: intermediate_frames zs
+      else
+        intermediate_frames rest
+    )
+
+let[@tail_mod_cons] rec labeled_self ~k xs =
+  match xs with
+  | [] -> []
+  | h :: t -> (h + k) :: labeled_self ~k t
+
+let[@tail_mod_cons] rec with_opt_omitted : 'a. ?step:int -> int -> int list =
+  fun ?(step = 1) n ->
+    if n <= 0 then [] else (n + step) :: with_opt_omitted (n - 1)
+
+let[@tail_mod_cons] rec with_opt_labeled : 'a. ?step:int -> int -> int list =
+  fun ?(step = 1) n ->
+    if n <= 0 then [] else n :: with_opt_labeled ~step (n - step)
 
 let[@tail_mod_cons] rec with_opt ?(step = 1) n =
   if n <= 0 then [] else n :: with_opt ?step:(Some step) (n - step)
+
+let[@tail_mod_cons] rec (with_mod_rec : (module M : S) -> int -> int list) =
+  fun (module M : S) n ->
+    if n <= 0 then [] else M.k :: with_mod_rec (module M) (n - 1)
+
+let[@tail_mod_cons] rec scalar_tmc (n : float) : float list =
+  if n <= 0.0 then [] else n :: scalar_tmc (n -. 1.0)
+",
+        &SemaConfig::default(),
+    )?;
+    check(
+        warnings.is_empty(),
+        "extended TMC suite emits zero warnings",
+    )?;
+    check(
+        ir.contains("@Tmc_ext__tmc_dps_scc_even_")
+            && ir.contains("@Tmc_ext__tmc_dps_scc_odd_")
+            && ir.contains("@Tmc_ext__tmc_dps_scc_bridge_a_")
+            && ir.contains("@Tmc_ext__tmc_dps_scc_bridge_b_")
+            && ir.contains("@Tmc_ext__tmc_dps_mod_ctor_fn_")
+            && ir.contains("@Tmc_ext__tmc_dps_inline_rec_fn_")
+            && ir.contains("@Tmc_ext__tmc_dps_pbox_fn_")
+            && ir.contains("@Tmc_ext__tmc_dps_build_rec_nodes_")
+            && ir.contains("@Tmc_ext__tmc_dps_intermediate_frames_")
+            && ir.contains("@Tmc_ext__tmc_dps_labeled_self_")
+            && ir.contains("@Tmc_ext__tmc_dps_with_opt_")
+            && ir.contains("@Tmc_ext__tmc_dps_with_mod_rec_")
+            && ir.contains("@Tmc_ext__tmc_dps_scalar_tmc_"),
+        "TMC lowers mutual SCCs, module/inline/tuple/record ctors, intermediate frames, and labeled/opt/mod params",
+    )
+}
+
+/// Verifies graceful fallback to standard `let rec` lowering and Warning 71 / Warning 72 emission
+/// (including scoped `[@warning]` suppression and `-warn-error` fatal promotion) on non-TMC or
+/// tailcall-breaking `[@tail_mod_cons]` forms.
+///
+/// # Errors
+/// Returns [`OlangError`] if fallback shapes fail lowering or W71/W72 diagnostics are missing.
+#[test]
+fn tail_mod_cons_fallbacks_preserve_standard_let_rec_semantics() -> OlangResult<()> {
+    use olang_error::warnings::OcamlWarningNumber;
+
+    let (ir, warnings) = lower_named_ml_with_warnings(
+        "tmc_fallbacks.ml",
+        r#"
+module type S = sig val k : int end
+type unb = UWrap of int [@@unboxed]
+type flat_f = { fx : float; fy : float }
+type atom_r = { ax : int; mutable ay : int [@atomic] }
+type tree = TLeaf | TNode of tree * tree
+exception ExWrap of exn
+module MakeDynExn () = struct exception DynE of int end
+
+let[@tail_mod_cons] non_rec_fn (x : int) : int list = [x]
+
+let[@tail_mod_cons] rec even n = if n = 0 then true else odd (n - 1)
+and[@tail_mod_cons] odd n = if n = 0 then false else even (n - 1)
 
 let[@tail_mod_cons] rec with_mod (module M : S) (n : int) : int list =
   [M.k; n]
@@ -197,7 +348,18 @@ let[@tail_mod_cons] rec plain_sum acc n =
 let[@tail_mod_cons] rec ambig t =
   match t with
   | TLeaf -> TLeaf
-  | TNode (l, r) -> TNode (ambig l, ambig r)
+  | TNode (l, r) -> TNode (((ambig [@tailcall]) l), ambig r)
+
+let[@tail_mod_cons] rec double_tmc_ambig t =
+  match t with
+  | TLeaf -> TLeaf
+  | TNode (l, r) ->
+    TNode (((double_tmc_ambig [@tail_mod_cons]) l), ((double_tmc_ambig [@tail_mod_cons] [@tailcall]) r))
+
+let[@tail_mod_cons] rec nested_ambig t =
+  match t with
+  | TLeaf -> TLeaf
+  | TNode (l, r) -> TNode (TLeaf, TNode (nested_ambig l, nested_ambig r))
 
 let[@tail_mod_cons] rec shadowed xs =
   match xs with
@@ -205,6 +367,20 @@ let[@tail_mod_cons] rec shadowed xs =
   | h :: t ->
     let shadowed = fun _ -> [] in
     h :: shadowed t
+
+let[@tail_mod_cons] rec pat_shadowed xs =
+  match xs with
+  | [] -> []
+  | pat_shadowed :: _ -> [pat_shadowed]
+
+let[@tail_mod_cons] rec cases_pat_shadowed = function
+  | [] -> []
+  | cases_pat_shadowed :: _ -> [cases_pat_shadowed]
+
+let[@tail_mod_cons] rec arg_let_shadowed xs =
+  match xs with
+  | [] -> []
+  | h :: t -> h :: (let arg_let_shadowed = fun _ -> [] in arg_let_shadowed t)
 
 let[@tail_mod_cons] rec exn_match xs =
   match xs with
@@ -219,44 +395,123 @@ let[@tail_mod_cons] rec exn_cases = function
 
 let[@tail_mod_cons] rec cyclic_ones = 1 :: cyclic_ones
 
-let[@tail_mod_cons] rec inline_rec_fn x =
-  match x with
-  | InlNil -> InlNil
-  | InlCons r -> InlCons { hd = r.hd; tl = inline_rec_fn r.tl }
-
 let[@tail_mod_cons] rec unb_fn n =
   if n <= 0 then UWrap 0 else UWrap (let UWrap v = unb_fn (n - 1) in v)
 
-let[@tail_mod_cons] rec labeled_self ~k xs =
-  match xs with
-  | [] -> []
-  | h :: t -> (h + k) :: labeled_self ~k t
+let[@tail_mod_cons] rec flat_f_fn n =
+  if n <= 0.0 then { fx = 0.0; fy = 0.0 }
+  else { fx = n; fy = (flat_f_fn (n -. 1.0)).fy }
 
-module ModC = struct
-  type mc = MNil | MCons of int * mc
-end
+let[@tail_mod_cons] rec atom_r_fn n =
+  if n <= 0 then { ax = 0; ay = 0 }
+  else { ax = n; ay = (atom_r_fn (n - 1)).ax }
 
-exception ExWrap of exn
+let[@tail_mod_cons] rec partial_opt ?(step = 1) a b =
+  if a <= 0 then [] else [step + b]
 
-let[@tail_mod_cons] rec mod_ctor_fn xs =
-  match xs with
-  | [] -> ModC.MNil
-  | h :: t -> ModC.MCons (h, mod_ctor_fn t)
+let[@tail_mod_cons] rec partial_self_caller ?(step = 1) a b =
+  let _f = partial_self_caller ?step:(Some step) 0 in
+  if a <= 0 then [] else [b]
 
 let[@tail_mod_cons] rec wrap_exn n =
   if n <= 0 then Exit else ExWrap (wrap_exn (n - 1))
 
-type pbox = PBoxNil | PBox1 of (int * pbox)
+let dyn_exn_holder () =
+  let module D = MakeDynExn () in
+  let[@tail_mod_cons] rec dyn_fn n =
+    if n <= 0 then Exit else D.DynE n
+  in
+  dyn_fn 0
 
-let[@tail_mod_cons] rec pbox_fn n =
-  if n <= 0 then PBoxNil else PBox1 (n, pbox_fn (n - 1))
+let[@tail_mod_cons] [@warning "-71"] rec suppressed_w71 x = x
 
 let[@tail_mod_cons] rec _ = fun (x : int) -> x
-",
+"#,
+        &SemaConfig::default(),
     )?;
+    let w71_count = warnings
+        .iter()
+        .filter(|w| w.warning_number() == Some(OcamlWarningNumber::UNUSED_TMC_ATTRIBUTE))
+        .count();
+    let w72_count = warnings
+        .iter()
+        .filter(|w| w.warning_number() == Some(OcamlWarningNumber::TMC_BREAKS_TAILCALL))
+        .count();
     check(
-        !ir.contains("tmc_dps_") && ir.contains("@Tmc_fallbacks__entry"),
-        "non-TMC-eligible let rec shapes fall back cleanly to standard let rec lowering",
+        !ir.contains("tmc_dps_")
+            && ir.contains("@Tmc_fallbacks__entry")
+            && w71_count >= 18
+            && w72_count >= 2,
+        "non-TMC-eligible shapes fall back cleanly and emit W71 and W72 diagnostics",
+    )
+}
+
+/// Verifies Warning 72 (`tmc-breaks-tailcall`) emission and `-warn-error +72` fatal promotion on active TMC functions.
+///
+/// # Errors
+/// Returns [`OlangError`] if W72 emission or fatal promotion fails.
+#[test]
+fn tail_mod_cons_w72_breaks_tailcall_and_fatal_promotion() -> OlangResult<()> {
+    use olang_error::warnings::{OcamlWarningNumber, WarningFilterSet};
+
+    let (w72_ir, w72_warns) = lower_named_ml_with_warnings(
+        "tmc_w72_active.ml",
+        r"
+type 'a bin = Leaf | Fork of 'a bin * 'a bin
+let fallback_leaf (x : int) : int list = [x]
+
+let[@tail_mod_cons] rec tmc_with_non_tmc_tail xs =
+  match xs with
+  | [] -> ((fallback_leaf [@tailcall]) 0)
+  | [single] -> fallback_leaf single
+  | x :: rest -> x :: tmc_with_non_tmc_tail rest
+
+let[@tail_mod_cons] rec tmc_fork_breaks t =
+  match t with
+  | Leaf -> Leaf
+  | Fork (l, r) ->
+    Fork (((tmc_fork_breaks [@tailcall false]) l), ((tmc_fork_breaks [@tail_mod_cons]) r))
+
+let[@tail_mod_cons] rec tmc_fork_w72 t =
+  match t with
+  | Leaf -> Leaf
+  | Fork (l, r) ->
+    Fork (((tmc_fork_w72 [@tailcall]) l), ((tmc_fork_w72 [@tail_mod_cons]) r))
+",
+        &SemaConfig::default(),
+    )?;
+    let active_w72 = w72_warns
+        .iter()
+        .filter(|w| w.warning_number() == Some(OcamlWarningNumber::TMC_BREAKS_TAILCALL))
+        .count();
+    check(
+        w72_ir.contains("@Tmc_w72_active__tmc_dps_tmc_with_non_tmc_tail_")
+            && w72_ir.contains("@Tmc_w72_active__tmc_dps_tmc_fork_breaks_")
+            && w72_ir.contains("@Tmc_w72_active__tmc_dps_tmc_fork_w72_")
+            && active_w72 == 3,
+        "active TMC functions emit W72 on non-TMC tail calls and broken [@tailcall] sibling args (ignoring [@tailcall false])",
+    )?;
+
+    let mut fatal_w72_filters = WarningFilterSet::default();
+    fatal_w72_filters.apply_warn_error_spec("+72")?;
+    let fatal_w72_cfg = SemaConfig {
+        warning_filters: fatal_w72_filters,
+        ..SemaConfig::default()
+    };
+    let fatal_res = lower_named_ml_with_warnings(
+        "tmc_fatal_w72.ml",
+        r#"
+let helper () : int list = []
+let[@tail_mod_cons] [@warnerror "+72"] rec bad xs =
+  match xs with
+  | [] -> helper ()
+  | x :: rest -> x :: bad rest
+"#,
+        &fatal_w72_cfg,
+    );
+    check(
+        fatal_res.is_err(),
+        "W72 promoted via -warn-error +72 / [@warnerror] returns a fatal error",
     )
 }
 
@@ -275,7 +530,7 @@ module Stdlib = struct module Float = struct type t = float end end
 type f_alias = Float.t
 type vec3 = { x : float; mutable y : f_alias; z : Stdlib.Float.t }
 type unboxed_f = { raw : float } [@@unboxed]
-type atomic_f = { a : float; mutable b : float [@atomic] }
+type atomic_f = { a : float; tag : int; mutable b : float [@atomic] }
 
 let transform (v : vec3) (dy : float) : float =
   v.y <- dy;
@@ -289,7 +544,7 @@ let build_and_local () : float =
   let r = ref 5.0 in
   r := !r +. 1.0;
   let u = { raw = 7.0 } in
-  let af = { a = 1.0; b = 2.0 } in
+  let af = { a = 1.0; tag = 0; b = 2.0 } in
   let local_sum =
     let type vec2 = { u0 : float; u1 : Float.t } in
     let p = { u0 = 2.5; u1 = 3.5 } in

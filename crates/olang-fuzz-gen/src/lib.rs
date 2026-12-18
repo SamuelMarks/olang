@@ -12,7 +12,21 @@
 
 use std::fmt::Write as _;
 use std::num::{NonZeroU64, NonZeroUsize};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+/// Recursive fuel-bounded type- and effect-directed OCaml 5.5 AST representation and synthesizer.
+pub mod ast;
+/// Multi-unit `.mli` + `.ml` AST module synthesis, hierarchical AST delta shrinking, and 4-way fuzzing.
+pub mod module_and_shrink;
+
+pub use ast::{
+    AstSynthEnv, FuzzActiveEffect, FuzzExpr, FuzzPat, FuzzTy, GadtShape, PolyVarPayload,
+    synthesize_expr, synthesize_int_expr, synthesize_int_expr_for_slot,
+};
+pub use module_and_shrink::{
+    FuzzDecl, FuzzModulePair, normalize_four_way_toolchain, run_fuzz_batch_4way, shrink_ast_expr,
+    shrink_fuzz_module,
+};
 
 use olang_error::{OlangError, OlangResult};
 use olang_oracle::{
@@ -1038,6 +1052,41 @@ pub fn normalize_target_mode(mode: &OracleTargetMode, cwd: &Path) -> OracleTarge
     }
 }
 
+/// Anchors a relative tool binary path against `cwd` (or `sibling_dir` Cargo target-dir fallback).
+///
+/// # Arguments
+/// * `bin` - Candidate tool executable path.
+/// * `cwd` - Host working directory.
+/// * `sibling_dir` - Optional directory of the active runner executable.
+/// * `fs` - [`FsPort`] used to test candidate binary existence.
+///
+/// # Returns
+/// Anchored executable [`PathBuf`].
+#[must_use]
+pub fn resolve_relative_tool_binary(
+    bin: &Path,
+    cwd: &Path,
+    sibling_dir: Option<&Path>,
+    fs: &dyn FsPort,
+) -> PathBuf {
+    if bin.has_root() {
+        return bin.to_path_buf();
+    }
+    let anchored = cwd.join(bin);
+    if fs.exists(&anchored) {
+        return anchored;
+    }
+    if let Some(dir) = sibling_dir
+        && let Some(fname) = bin.file_name()
+    {
+        let sibling = dir.join(fname);
+        if fs.exists(&sibling) {
+            return sibling;
+        }
+    }
+    anchored
+}
+
 /// Resolves relative `olang_bin` and `WasmWasi` paths against `cwd` (or `sibling_dir` fallback) before sandboxes.
 ///
 /// # Arguments
@@ -1055,29 +1104,16 @@ pub fn normalize_batch_toolchain(
     sibling_dir: Option<&Path>,
     fs: &dyn FsPort,
 ) -> OracleToolchain {
-    let resolved_olang = toolchain.olang_bin.as_ref().map(|bin| {
-        if bin.has_root() {
-            return bin.clone();
-        }
-        let anchored = cwd.join(bin);
-        if fs.exists(&anchored) {
-            return anchored;
-        }
-        if let Some(dir) = sibling_dir
-            && let Some(fname) = bin.file_name()
-        {
-            let sibling = dir.join(fname);
-            if fs.exists(&sibling) {
-                return sibling;
-            }
-        }
-        anchored
-    });
+    let resolved_olang = toolchain
+        .olang_bin
+        .as_deref()
+        .map(|bin| resolve_relative_tool_binary(bin, cwd, sibling_dir, fs));
     OracleToolchain {
         ocamlc_bin: toolchain.ocamlc_bin.clone(),
         ocamlopt_bin: toolchain.ocamlopt_bin.clone(),
         olang_bin: resolved_olang,
         target_mode: normalize_target_mode(&toolchain.target_mode, cwd),
+        backtrace_mode: toolchain.backtrace_mode,
     }
 }
 

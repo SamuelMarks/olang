@@ -1290,3 +1290,152 @@ world olang-component {
 const fn valid_mjs_bytes() -> &'static [u8] {
     b"// SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n/** Module doc. */\n/** Exported constant. */\nexport const OK = 1;\n"
 }
+
+/// Exercises C `<caml/*.h>` and OCaml `stdlib/*.mli` item and parameter doc auditors across all branches.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn c_header_and_ocaml_mli_item_and_param_auditors_cover_all_branches() -> OlangResult<()> {
+    let valid_h = r"//===--- sample.h ---===//
+#ifndef SAMPLE_GUARD_H
+#define SAMPLE_GUARD_H
+#include <stdint.h>
+/* plain comment */
+/**
+ * Multi-line doc for `x` and `arr`.
+ */
+#define MACRO_CONST 1
+/** Zero-arg macro. */
+#define MACRO_ZERO() 0
+/** Variadic macro for `x`. */
+#define MACRO_VAR(x, _ign, ...) (x)
+/** Split macro line. */
+#define MACRO_SPLIT(x \
+/// Triple-slash doc
+/// second line.
+typedef int my_int_t;
+/** Struct doc. */
+struct my_s { int f; };
+/** Extern global variable. */
+CAMLextern int caml_global_v;
+/** Empty param list prototype. */
+CAMLextern void caml_empty_fn();
+/** Void param list prototype. */
+CAMLextern void caml_void_fn(void);
+/** Prototype with `x` and `arr`. */
+CAMLextern void caml_args_fn(int x, int _ign, int arr[], ...);
+/** Multi-line prototype with `a`. */
+CAMLextern void caml_multi_fn(
+    int a
+);
+/** Unclosed paren prototype (`no_close` without closing paren). */
+CAMLextern void caml_unclosed_fn(int no_close;
+/** Unterminated EOF prototype (`no_paren` without args). */
+CAMLextern void caml_eof_fn(
+    void
+)
+#endif
+";
+    audit_c_header_source(Path::new("sample.h"), valid_h)?;
+    for bad_h in [
+        "/** Banner. */\n#include <x.h>\n#define UNDOC 1\n",
+        "//===---\n/** Missing param. */\n#define BAD_M(secret) (secret)\n",
+        "//===---\ntypedef int bad_t;\n",
+        "//===---\nstruct bad_s { int x; };\n",
+        "//===---\nCAMLextern void bad_fn(void);\n",
+        "//===---\n/// Mentions x.\nCAMLextern void bad_fn(int x, int secret);\n",
+        "//===---\n/// Anonymous.\nCAMLextern (int secret);\n",
+    ] {
+        check(
+            audit_c_header_source(Path::new("bad.h"), bad_h).is_err(),
+            "undocumented C header item or parameter rejected",
+        )?;
+    }
+
+    let valid_mli = "(**\n * Multi-line module doc.\n *)\n(* single plain *)\n(* multi\nmiddle\nplain *)\nopen Stdlib\n(** Val with [x], [opt], and [lbl]. *)\nval f :x:int -> ?opt:int -> ~lbl:string -> M.q:int -> Upper:int -> 'a :: 'a list -> :int -> int\n(** Multi-line external with [step]. *)\nexternal ext :\n  step:int ->\n  unit = \"c_ext\"\n(** Val without colon. *)\nval no_colon\n(** Type doc. *)\ntype t = int\n(** Exn doc. *)\nexception E\n(** Mod doc. *)\nmodule M : sig end\n(** Class doc. *)\nclass c : object end\n";
+    audit_ocaml_unit_source(Path::new("stdlib/ok.mli"), valid_mli)?;
+    let single_top_mli =
+        "(** Single-line mod doc. *)\n(** Multi-line item\ndoc for [k]. *)\nval g : k:int -> int\n";
+    audit_ocaml_unit_source(Path::new("stdlib/ok2.mli"), single_top_mli)?;
+    for bad_mli in [
+        "(** Mod doc. *)\nval undoc : int -> int\n",
+        "(** Mod doc. *)\n(** Mentions nothing. *)\nval bad : secret:int -> int\n",
+    ] {
+        check(
+            audit_ocaml_unit_source(Path::new("stdlib/bad.mli"), bad_mli).is_err(),
+            "undocumented OCaml .mli item or parameter rejected",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises Rust `union`/`static`/trait items and hygiene raw-`bool` / counterfeit-magic bans.
+///
+/// # Errors
+/// Returns an [`OlangError`] on unexpected test results.
+#[test]
+fn rust_union_static_trait_and_hygiene_bool_magic_bans_cover_all_branches() -> OlangResult<()> {
+    let valid_rs = r"//! File doc.
+macro_rules! noop_item { () => {}; }
+/// Static doc.
+pub static G: u32 = 1;
+/// Union doc.
+pub union U {
+    /// Field a.
+    pub a: u32,
+}
+/// Trait doc.
+pub trait TrFull {
+    /// Assoc type.
+    type Out;
+    /// Assoc const.
+    const K: u32;
+    noop_item!();
+}
+";
+    audit_rust_source(Path::new("full.rs"), valid_rs)?;
+    for bad_rs in [
+        "//! F.\npub static S: u8 = 0;",
+        "//! F.\npub union U { pub a: u8 }",
+        "//! F.\n/// U.\npub union U { pub a: u8 }",
+        "//! F.\n/// T.\npub trait T { type Out; }",
+        "//! F.\n/// T.\npub trait T { const K: u8; }",
+    ] {
+        check(
+            audit_rust_source(Path::new("bad_full.rs"), bad_rs).is_err(),
+            "undocumented static/union/trait-item rejected",
+        )?;
+    }
+
+    audit_rust_hygiene(
+        Path::new("bool_ok.rs"),
+        r#"
+        pub const fn from_bool(b: bool) -> u8 { if b { 1 } else { 0 } }
+        pub fn from_binary_flag_on(b: bool) -> u8 { if b { 1 } else { 0 } }
+        pub async unsafe fn generic<T>(x: T, v: Vec<bool>, p: m::bool) {}
+        pub(crate) fn internal(b: bool) {}
+        pub struct Clean;
+        const PPX_M: &str = "Caml1999M035";
+        const NUM: usize = 42;
+        "#,
+    )?;
+    audit_rust_hygiene(
+        Path::new("bool_tokens.rs"),
+        "pub fn(u8) pub fn weird[u8](: u8, + : u8, a: bool + Send, b: bool [0]) pub fn dangling pub",
+    )?;
+    let bad_magic_exec = format!("const BAD_MAGIC: &str = \"{}{}\";", "Caml1999", "X035");
+    let bad_magic_cmi = format!("const BAD_CMI: &str = \"{}{}\";", "Caml1999", "I035");
+    for bad_hygiene in [
+        "pub fn bad_tail(enabled: bool) {}",
+        "pub const fn bad_mid(x: u8, flag: bool, y: u8) {}",
+        bad_magic_exec.as_str(),
+        bad_magic_cmi.as_str(),
+    ] {
+        check(
+            audit_rust_hygiene(Path::new("bad_hygiene.rs"), bad_hygiene).is_err(),
+            "raw bool pub fn and counterfeit magic literal rejected",
+        )?;
+    }
+    Ok(())
+}

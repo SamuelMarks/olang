@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Clean-room `<caml/intext.h>` custom serialization cursor, `Oo.id` minting, and code table.
+//! Clean-room `<caml/intext.h>` custom serialization cursor, `Oo.id` minting, and ASLR-safe code table.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -14,6 +14,75 @@ use crate::value::RuntimeValue;
 
 /// Monotonic process-wide object identifier counter for `CamlinternalOO` and `Marshal` (`Object_tag = 248`).
 static NEXT_OO_ID: AtomicI64 = AtomicI64::new(1_000_000);
+
+/// ASLR-invariant 128-bit digest identifying a linked compilation unit or `Dynlink` code table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct MarshalCodeDigest([u8; Self::BYTE_LEN]);
+
+impl MarshalCodeDigest {
+    /// Fixed byte width of an OCaml `Marshal` code-table digest (`16` bytes / 128 bits).
+    pub const BYTE_LEN: usize = 16;
+
+    /// Deterministic default table digest used for dynamically registered in-process code pointers.
+    pub const DEFAULT_DYNAMIC_TABLE: Self = Self(*b"OLANG_DYN_CODE01");
+
+    /// Wraps a 16-byte digest array into a validated [`MarshalCodeDigest`].
+    ///
+    /// # Arguments
+    /// * `bytes` - Raw 16-byte code-table digest.
+    ///
+    /// # Returns
+    /// Constructed [`MarshalCodeDigest`].
+    #[must_use]
+    pub const fn new(bytes: [u8; Self::BYTE_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// Borrows the underlying 16-byte digest representation.
+    ///
+    /// # Returns
+    /// Reference to the 16-byte digest array.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; Self::BYTE_LEN] {
+        &self.0
+    }
+}
+
+/// Computes a deterministic 128-bit [`MarshalCodeDigest`] for a named compilation unit or `Dynlink` plugin.
+///
+/// Mixes `unit_name` and `entry_count` through two independent 64-bit `FNV-1a` / `SplitMix64` avalanche lanes,
+/// producing an ASLR-invariant 16-byte identifier identical across PIE process restarts and platforms.
+///
+/// # Arguments
+/// * `unit_name` - Canonical compilation unit or plugin identifier string.
+/// * `entry_count` - Number of ordered closure entry points in the unit's code table.
+///
+/// # Returns
+/// Deterministic 16-byte [`MarshalCodeDigest`].
+#[must_use]
+pub fn compute_code_table_digest(unit_name: &str, entry_count: usize) -> MarshalCodeDigest {
+    let count_u64 = u64::try_from(entry_count).unwrap_or(u64::MAX);
+    let mut h0: u64 = 0xCBF2_9CE4_8422_2325_u64 ^ count_u64.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut h1: u64 = 0x8422_2325_CBF2_9CE4_u64 ^ count_u64.rotate_left(17);
+    for &byte in unit_name.as_bytes() {
+        let w = u64::from(byte);
+        h0 = (h0 ^ w).wrapping_mul(0x0000_0100_0000_01B3);
+        h1 = (h1 ^ w.wrapping_add(0x9E))
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .rotate_left(13);
+    }
+    h0 = (h0 ^ (h0 >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h0 = (h0 ^ (h0 >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h0 ^= h0 >> 31;
+    h1 = (h1 ^ (h1 >> 30)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    h1 = (h1 ^ (h1 >> 27)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h1 ^= h1 >> 31;
+    let [a0, a1, a2, a3, a4, a5, a6, a7] = h0.to_be_bytes();
+    let [b0, b1, b2, b3, b4, b5, b6, b7] = h1.to_be_bytes();
+    MarshalCodeDigest::new([
+        a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7,
+    ])
+}
 
 /// Mints a fresh monotonically increasing OCaml object identifier (`Oo.id`).
 ///
@@ -129,13 +198,29 @@ pub fn unregister_custom_operations_by_id(id: &[u8]) -> bool {
     guard.remove(id).is_some()
 }
 
-/// Code-pointer validation table for `Marshal.Closures` deserialization (`OSEC-2026-23`).
+/// Registered half-open `[start_addr, end_addr)` executable text segment range and its deterministic digest.
+struct RegisteredCodeRange {
+    /// Non-zero inclusive start virtual address.
+    start_addr: u64,
+    /// Exclusive end virtual address (`> start_addr`).
+    end_addr: u64,
+    /// Deterministic digest derived from the byte length `end_addr - start_addr`.
+    digest: MarshalCodeDigest,
+}
+
+/// ASLR-safe code-table and code-pointer registry for `Marshal.Closures` (`OSEC-2026-23`).
 #[derive(Default)]
 struct CodePointerRegistry {
-    /// Registered exact closure function entry addresses.
+    /// Ordered function entry tables keyed by unit/plugin [`MarshalCodeDigest`].
+    tables: BTreeMap<MarshalCodeDigest, Vec<u64>>,
+    /// Append-only slot table for [`MarshalCodeDigest::DEFAULT_DYNAMIC_TABLE`].
+    dynamic_slots: Vec<u64>,
+    /// Map from runtime function address to its deterministic slot index in `dynamic_slots`.
+    dynamic_addr_to_slot: BTreeMap<u64, u64>,
+    /// Currently authorized exact closure function entry addresses (`register_code_pointer`).
     exact_addrs: BTreeSet<u64>,
-    /// Registered half-open `[start, end)` executable code ranges.
-    ranges: Vec<(u64, u64)>,
+    /// Currently authorized half-open `[start, end)` executable text ranges (`register_code_range`).
+    ranges: Vec<RegisteredCodeRange>,
 }
 
 /// Returns the process-wide `Marshal.Closures` [`CodePointerRegistry`].
@@ -147,7 +232,36 @@ fn code_pointer_registry() -> &'static RwLock<CodePointerRegistry> {
     REG.get_or_init(|| RwLock::new(CodePointerRegistry::default()))
 }
 
-/// Registers an exact compiled closure entry address as valid for `Marshal.Closures` deserialization.
+/// Registers an ordered table of compiled closure entry addresses under an ASLR-safe [`MarshalCodeDigest`].
+///
+/// Used by linked units and `Dynlink` plugins so closure entry `fn_addrs[i]` serializes on the wire
+/// as `(i, digest)` with zero raw virtual addresses, resolving cleanly at any PIE ASLR base address.
+///
+/// # Arguments
+/// * `digest` - Deterministic 16-byte [`MarshalCodeDigest`] identifying the compilation unit or plugin.
+/// * `fn_addrs` - Ordered slice of runtime function entry addresses (`0` entries are skipped on decode).
+pub fn register_code_table(digest: MarshalCodeDigest, fn_addrs: &[u64]) {
+    let mut guard = code_pointer_registry()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.tables.insert(digest, fn_addrs.to_vec());
+}
+
+/// Unregisters a previously registered compilation unit or `Dynlink` plugin code table by `digest`.
+///
+/// # Arguments
+/// * `digest` - [`MarshalCodeDigest`] of the table to remove.
+///
+/// # Returns
+/// `true` if `digest` was present and removed.
+pub fn unregister_code_table(digest: MarshalCodeDigest) -> bool {
+    let mut guard = code_pointer_registry()
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.tables.remove(&digest).is_some()
+}
+
+/// Registers an exact compiled closure entry address under [`MarshalCodeDigest::DEFAULT_DYNAMIC_TABLE`].
 ///
 /// # Arguments
 /// * `addr` - Non-zero 64-bit function entry address (`0` is ignored).
@@ -159,15 +273,20 @@ pub fn register_code_pointer(addr: u64) {
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = guard.exact_addrs.insert(addr);
+    if !guard.dynamic_addr_to_slot.contains_key(&addr) {
+        let slot = u64::try_from(guard.dynamic_slots.len()).unwrap_or(0);
+        guard.dynamic_slots.push(addr);
+        guard.dynamic_addr_to_slot.insert(addr, slot);
+    }
 }
 
-/// Unregisters an exact closure entry address from the `Marshal.Closures` code table.
+/// Unregisters an exact closure entry address from the active `Marshal.Closures` code table.
 ///
 /// # Arguments
 /// * `addr` - 64-bit function entry address to remove.
 ///
 /// # Returns
-/// `true` if `addr` was registered and removed.
+/// `true` if `addr` was actively registered via [`register_code_pointer`] and removed.
 pub fn unregister_code_pointer(addr: u64) -> bool {
     let mut guard = code_pointer_registry()
         .write()
@@ -177,6 +296,9 @@ pub fn unregister_code_pointer(addr: u64) -> bool {
 
 /// Registers a half-open `[start_addr, end_addr)` executable text segment range for `Marshal.Closures`.
 ///
+/// Assigns a deterministic span-derived [`MarshalCodeDigest`] so offsets `addr - start_addr` inside
+/// identically sized text segments remain ASLR-relocatable across process bases.
+///
 /// # Arguments
 /// * `start_addr` - Non-zero inclusive start address.
 /// * `end_addr` - Exclusive end address (`> start_addr`).
@@ -184,13 +306,19 @@ pub fn register_code_range(start_addr: u64, end_addr: u64) {
     if start_addr == 0 || start_addr >= end_addr {
         return;
     }
+    let span = usize::try_from(end_addr.saturating_sub(start_addr)).unwrap_or(usize::MAX);
+    let digest = compute_code_table_digest("__olang_code_range__", span);
     let mut guard = code_pointer_registry()
         .write()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.ranges.push((start_addr, end_addr));
+    guard.ranges.push(RegisteredCodeRange {
+        start_addr,
+        end_addr,
+        digest,
+    });
 }
 
-/// Clears all registered `[start, end)` code ranges while preserving exact registered pointers.
+/// Clears all registered `[start, end)` code ranges while preserving code tables and exact pointers.
 pub fn clear_code_ranges() {
     let mut guard = code_pointer_registry()
         .write()
@@ -198,23 +326,97 @@ pub fn clear_code_ranges() {
     guard.ranges.clear();
 }
 
-/// Checks whether `addr` is a registered valid closure code entry in the `Marshal` code table.
+/// Resolves a runtime closure entry `addr` into an ASLR-safe `(MarshalCodeDigest, index_or_offset)` pair.
+///
+/// Searches explicit [`register_code_table`] units first, then active [`register_code_pointer`] slots
+/// under [`MarshalCodeDigest::DEFAULT_DYNAMIC_TABLE`], and finally active [`register_code_range`] segments.
 ///
 /// # Arguments
-/// * `addr` - Candidate 64-bit closure entry address from a `Marshal` wire frame.
+/// * `addr` - Non-zero 64-bit runtime closure entry address.
 ///
 /// # Returns
-/// `true` iff `addr != 0` and `addr` matches a registered code pointer or code range.
+/// `Some((digest, index_or_offset))` if `addr` is registered, or `None`.
 #[must_use]
-pub fn is_registered_code_pointer(addr: u64) -> bool {
+pub fn resolve_code_pointer_to_digest_offset(addr: u64) -> Option<(MarshalCodeDigest, u64)> {
     if addr == 0 {
-        return false;
+        return None;
     }
     let guard = code_pointer_registry()
         .read()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    guard.exact_addrs.contains(&addr)
-        || guard.ranges.iter().any(|&(lo, hi)| addr >= lo && addr < hi)
+    for (&digest, entries) in &guard.tables {
+        if let Some(pos) = entries.iter().position(|&entry| entry == addr) {
+            return Some((digest, u64::try_from(pos).unwrap_or(0)));
+        }
+    }
+    if guard.exact_addrs.contains(&addr) {
+        return guard
+            .dynamic_addr_to_slot
+            .get(&addr)
+            .copied()
+            .map(|slot| (MarshalCodeDigest::DEFAULT_DYNAMIC_TABLE, slot));
+    }
+    for range in &guard.ranges {
+        if addr >= range.start_addr && addr < range.end_addr {
+            return Some((range.digest, addr.saturating_sub(range.start_addr)));
+        }
+    }
+    drop(guard);
+    None
+}
+
+/// Resolves an ASLR-safe wire `(digest, offset_or_index)` pair back into a validated runtime code address.
+///
+/// # Arguments
+/// * `digest` - 16-byte [`MarshalCodeDigest`] read from `CODE_CODEPOINTER`.
+/// * `offset_or_index` - Deterministic function table index or segment byte offset.
+///
+/// # Returns
+/// `Some(runtime_addr)` if `digest` and `offset_or_index` denote a currently authorized non-zero code entry.
+#[must_use]
+pub fn resolve_digest_offset_to_code_pointer(
+    digest: MarshalCodeDigest,
+    offset_or_index: u64,
+) -> Option<u64> {
+    let guard = code_pointer_registry()
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if digest == MarshalCodeDigest::DEFAULT_DYNAMIC_TABLE {
+        let idx = usize::try_from(offset_or_index).unwrap_or(usize::MAX);
+        let addr = guard.dynamic_slots.get(idx).copied()?;
+        let authorized = guard.exact_addrs.contains(&addr)
+            || guard
+                .ranges
+                .iter()
+                .any(|r| addr >= r.start_addr && addr < r.end_addr);
+        return authorized.then_some(addr);
+    }
+    if let Some(entries) = guard.tables.get(&digest) {
+        let idx = usize::try_from(offset_or_index).unwrap_or(usize::MAX);
+        return entries.get(idx).copied().filter(|&addr| addr != 0);
+    }
+    for range in &guard.ranges {
+        if range.digest == digest {
+            let span = range.end_addr.saturating_sub(range.start_addr);
+            if offset_or_index < span {
+                return Some(range.start_addr.saturating_add(offset_or_index));
+            }
+        }
+    }
+    drop(guard);
+    None
+}
+
+/// Checks whether `addr` is a registered valid closure code entry in the `Marshal` code table.
+///
+/// # Arguments
+/// * `addr` - Candidate 64-bit closure entry address.
+///
+/// # Returns
+/// `true` iff `addr != 0` and `addr` resolves in a registered code table, exact pointer set, or code range.
+#[must_use]
+pub fn is_registered_code_pointer(addr: u64) -> bool {
+    resolve_code_pointer_to_digest_offset(addr).is_some()
 }
 
 /// Thread-local active reader state during `CustomOperations::deserialize`.
@@ -229,6 +431,7 @@ struct CustomDeserCursor {
     active: bool,
 }
 
+#[cfg(any(not(target_family = "wasm"), olang_wasm_threads))]
 thread_local! {
     /// Thread-local byte accumulator populated by `caml_serialize_*` during `CustomOperations::serialize`.
     static TLS_CUSTOM_SER: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
@@ -240,6 +443,22 @@ thread_local! {
             error: None,
             active: false,
         })
+    };
+}
+
+#[cfg(all(target_family = "wasm", not(olang_wasm_threads)))]
+thread_local! {
+    /// Single-threaded Wasm byte accumulator wrapped in `ManuallyDrop` to avoid dummy `pthread_key_create` registration.
+    static TLS_CUSTOM_SER: core::mem::ManuallyDrop<RefCell<Vec<u8>>> =
+        const { core::mem::ManuallyDrop::new(RefCell::new(Vec::new())) };
+    /// Single-threaded Wasm byte reader wrapped in `ManuallyDrop` to avoid dummy `pthread_key_create` registration.
+    static TLS_CUSTOM_DESER: core::mem::ManuallyDrop<RefCell<CustomDeserCursor>> = const {
+        core::mem::ManuallyDrop::new(RefCell::new(CustomDeserCursor {
+            data: Vec::new(),
+            pos: 0,
+            error: None,
+            active: false,
+        }))
     };
 }
 
@@ -267,27 +486,26 @@ pub(super) unsafe fn run_custom_serialize_hook(
     (bytes, bsize_32, bsize_64)
 }
 
-/// Runs `deser_fn(dst_ptr)` against `payload` installed in the thread-local `<caml/intext.h>` cursor.
+/// Installs `payload` in `TLS_CUSTOM_DESER`, runs `deser_fn(dst_ptr)`, and returns `(reported_bsize, consumed_bytes)`.
 ///
 /// # Arguments
 /// * `deser_fn` - C `CustomOperations::deserialize` callback.
-/// * `payload` - Bounds-checked wire byte slice for this custom block.
-/// * `dst_ptr` - Destination `Data_custom_val(blk)` payload pointer.
+/// * `payload` - Available wire byte slice starting at the custom payload.
+/// * `dst_ptr` - Writable scratch/payload buffer pointer.
 ///
 /// # Returns
-/// In-memory byte size returned by `deser_fn`.
+/// Tuple `(reported_in_memory_bytes, consumed_wire_bytes)`.
 ///
 /// # Errors
-/// Returns [`OlangError::RuntimeFault`] if `caml_deserialize_error` was called, a read truncated,
-/// or `deser_fn` did not consume all `payload.len()` wire bytes.
+/// Returns [`OlangError::RuntimeFault`] if `caml_deserialize_error` was called or a read hit EOF.
 ///
 /// # Safety
-/// Caller must ensure `dst_ptr` has sufficient capacity for the custom block's `bsize_64` bytes.
-pub(super) unsafe fn run_custom_deserialize_hook(
+/// Caller must ensure `dst_ptr` points to sufficient writable capacity for `deser_fn`.
+pub(super) unsafe fn run_custom_deserialize_streaming(
     deser_fn: unsafe extern "C" fn(*mut c_void) -> u64,
     payload: &[u8],
     dst_ptr: *mut c_void,
-) -> OlangResult<u64> {
+) -> OlangResult<(u64, usize)> {
     TLS_CUSTOM_DESER.with(|cell| {
         let mut cur = cell.borrow_mut();
         cur.data.clear();
@@ -296,7 +514,7 @@ pub(super) unsafe fn run_custom_deserialize_hook(
         cur.error = None;
         cur.active = true;
     });
-    // SAFETY: Caller pre-allocated `dst_ptr` with `bsize_64` writable payload bytes.
+    // SAFETY: Caller pre-allocated writable destination capacity at `dst_ptr`.
     let reported_size = unsafe { deser_fn(dst_ptr) };
     let (final_pos, err_opt) = TLS_CUSTOM_DESER.with(|cell| {
         let mut cur = cell.borrow_mut();
@@ -313,6 +531,33 @@ pub(super) unsafe fn run_custom_deserialize_hook(
             reason,
         });
     }
+    Ok((reported_size, final_pos))
+}
+
+/// Runs `deser_fn(dst_ptr)` against exact-length `payload`, verifying all `payload.len()` bytes were consumed.
+///
+/// # Arguments
+/// * `deser_fn` - C `CustomOperations::deserialize` callback.
+/// * `payload` - Bounds-checked wire byte slice for this custom block (`CODE_CUSTOM_LEN` / `CODE_CUSTOM_FIXED`).
+/// * `dst_ptr` - Destination writable payload pointer.
+///
+/// # Returns
+/// In-memory byte size returned by `deser_fn`.
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] if `caml_deserialize_error` was called, a read truncated,
+/// or `deser_fn` did not consume all `payload.len()` wire bytes.
+///
+/// # Safety
+/// Caller must ensure `dst_ptr` has sufficient writable capacity for `deser_fn`.
+pub(super) unsafe fn run_custom_deserialize_hook(
+    deser_fn: unsafe extern "C" fn(*mut c_void) -> u64,
+    payload: &[u8],
+    dst_ptr: *mut c_void,
+) -> OlangResult<u64> {
+    // SAFETY: Caller upholds `dst_ptr` capacity contract.
+    let (reported_size, final_pos) =
+        unsafe { run_custom_deserialize_streaming(deser_fn, payload, dst_ptr)? };
     if final_pos != payload.len() {
         return Err(OlangError::RuntimeFault {
             subsystem: "marshal",
@@ -354,13 +599,13 @@ fn deser_take_array<const K: usize>() -> [u8; K] {
     out
 }
 
-/// Copies `len` raw bytes from the active custom deserialization cursor into `dst`.
+/// Copies `dst.len()` raw bytes from the active custom deserialization cursor into `dst`.
 ///
 /// # Arguments
-/// * `dst` - Destination buffer of `len` bytes.
+/// * `dst` - Destination buffer of bytes to populate.
 ///
 /// # Returns
-/// `true` if `len` bytes were available and copied into `dst`.
+/// `true` if `dst.len()` bytes were available and copied into `dst`.
 fn deser_take_slice(dst: &mut [u8]) -> bool {
     TLS_CUSTOM_DESER.with(|cell| {
         let mut cur = cell.borrow_mut();
@@ -436,29 +681,21 @@ pub extern "C" fn caml_serialize_float_8(v: f64) {
     ser_push_bytes(&v.to_bits().to_be_bytes());
 }
 
-/// Appends `len` raw 1-byte elements from `data` (`<caml/intext.h>`).
+/// Validates `(ptr, len)` for `caml_{serialize,deserialize}_block_*` helpers, returning `0`
+/// when `ptr` is null or `len <= 0`.
 ///
 /// # Arguments
-/// * `data` - Source byte buffer pointer.
-/// * `len` - Number of 1-byte elements (`<= 0` or null `data` is a no-op).
-///
-/// # Safety
-/// When `data` is non-null and `len > 0`, `data` must point to `len` readable bytes.
-/// Validates `(non_null, len)` for `caml_{serialize,deserialize}_block_*` helpers, returning `0`
-/// when `non_null` is `false` or `len <= 0`.
-///
-/// # Arguments
-/// * `non_null` - Whether the caller buffer pointer is non-null.
+/// * `ptr` - Caller buffer pointer (`*const c_void` or cast `*mut c_void`).
 /// * `len` - Signed element count.
 ///
 /// # Returns
-/// Non-negative element count (`0` when null or non-positive).
+/// Non-negative element count (`0` when `ptr` is null or `len <= 0`).
 #[inline]
-fn valid_block_count(non_null: bool, len: i64) -> usize {
-    if non_null {
-        usize::try_from(len).unwrap_or(0)
-    } else {
+fn valid_block_count(ptr: *const c_void, len: i64) -> usize {
+    if ptr.is_null() {
         0
+    } else {
+        usize::try_from(len).unwrap_or(0)
     }
 }
 
@@ -472,7 +709,7 @@ fn valid_block_count(non_null: bool, len: i64) -> usize {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_serialize_block_1(data: *const c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data, len);
     if n > 0 {
         // SAFETY: Caller guarantees `data` points to `n` readable bytes.
         let slice = unsafe { core::slice::from_raw_parts(data.cast::<u8>(), n) };
@@ -490,7 +727,7 @@ pub unsafe extern "C" fn caml_serialize_block_1(data: *const c_void, len: i64) {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 2-byte elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_serialize_block_2(data: *const c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data, len);
     let base = data.cast::<u16>();
     for idx in 0..n {
         // SAFETY: `idx < n` within caller-supplied non-null `u16` buffer.
@@ -509,7 +746,7 @@ pub unsafe extern "C" fn caml_serialize_block_2(data: *const c_void, len: i64) {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 4-byte elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_serialize_block_4(data: *const c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data, len);
     let base = data.cast::<u32>();
     for idx in 0..n {
         // SAFETY: `idx < n` within caller-supplied non-null `u32` buffer.
@@ -528,7 +765,7 @@ pub unsafe extern "C" fn caml_serialize_block_4(data: *const c_void, len: i64) {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 8-byte elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_serialize_block_8(data: *const c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data, len);
     let base = data.cast::<u64>();
     for idx in 0..n {
         // SAFETY: `idx < n` within caller-supplied non-null `u64` buffer.
@@ -653,7 +890,7 @@ pub extern "C" fn caml_deserialize_float_8() -> f64 {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_deserialize_block_1(data: *mut c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data.cast_const(), len);
     if n > 0 {
         // SAFETY: Caller guarantees `data` points to `n` writable bytes.
         let dst = unsafe { core::slice::from_raw_parts_mut(data.cast::<u8>(), n) };
@@ -671,7 +908,7 @@ pub unsafe extern "C" fn caml_deserialize_block_1(data: *mut c_void, len: i64) {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 2-byte elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_deserialize_block_2(data: *mut c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data.cast_const(), len);
     let dst = data.cast::<u16>();
     for idx in 0..n {
         let w = u16::from_be_bytes(deser_take_array::<2>());
@@ -690,7 +927,7 @@ pub unsafe extern "C" fn caml_deserialize_block_2(data: *mut c_void, len: i64) {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 4-byte elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_deserialize_block_4(data: *mut c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data.cast_const(), len);
     let dst = data.cast::<u32>();
     for idx in 0..n {
         let w = caml_deserialize_uint_4();
@@ -709,7 +946,7 @@ pub unsafe extern "C" fn caml_deserialize_block_4(data: *mut c_void, len: i64) {
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 8-byte elements.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn caml_deserialize_block_8(data: *mut c_void, len: i64) {
-    let n = valid_block_count(!data.is_null(), len);
+    let n = valid_block_count(data.cast_const(), len);
     let dst = data.cast::<u64>();
     for idx in 0..n {
         let w = caml_deserialize_uint_8();

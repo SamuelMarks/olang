@@ -5,7 +5,7 @@
 //! `Binaryen` `wasm-opt` / `--asyncify` post-link passes, splits `.debug_*` DWARF custom sections
 //! into `<out>.debug.wasm`, emits `.wat` disassembly, and validates LEB128 `WebAssembly` binaries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -71,26 +71,79 @@ pub struct WasmBinaryInspection {
     pub exports: Vec<String>,
 }
 
+/// Whether post-optimization `oml` retains any unfused OCaml 5 effect fiber operations.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmEffectRetention {
+    /// Zero unfused effect fiber operations remain across all linked compilation units.
+    ZeroCapturedEffects,
+    /// At least one linked unit retains unfused `perform`/`match_with` effect fiber operations.
+    RetainsCapturedEffects,
+}
+
+impl WasmEffectRetention {
+    /// Converts a boolean effect-retention summary into [`WasmEffectRetention`].
+    ///
+    /// # Arguments
+    /// * `retains` - `true` when at least one unit retains unfused effect operations.
+    ///
+    /// # Returns
+    /// [`Self::RetainsCapturedEffects`] when `retains`, else [`Self::ZeroCapturedEffects`].
+    #[must_use]
+    pub const fn from_bool(retains: bool) -> Self {
+        if retains {
+            Self::RetainsCapturedEffects
+        } else {
+            Self::ZeroCapturedEffects
+        }
+    }
+}
+
+/// Post-link `Binaryen` `wasm-opt --asyncify` pass policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WasmAsyncifyPassPolicy {
+    /// Run standard `wasm-opt` optimization (or skip `wasm-opt` if unconfigured) without `--asyncify`.
+    SkipAsyncify,
+    /// Run `Binaryen` `--asyncify` stack-unwinding instrumentation.
+    RunAsyncify,
+}
+
+impl WasmAsyncifyPassPolicy {
+    /// Reports whether `self` requires `wasm-opt --asyncify` instrumentation.
+    ///
+    /// # Returns
+    /// `true` iff `self` is [`Self::RunAsyncify`].
+    #[must_use]
+    pub const fn is_asyncify_required(self) -> bool {
+        matches!(self, Self::RunAsyncify)
+    }
+}
+
 /// Determines whether post-link `Binaryen` `--asyncify` instrumentation is required.
 ///
 /// # Arguments
 /// * `args` - Driver CLI configuration (`wasm_fiber_mode`, `wasm_eh_mode`).
-/// * `any_unit_retains_effects` - `true` when post-optimization `oml` retains unfused effect fiber ops.
+/// * `effect_retention` - [`WasmEffectRetention`] across linked `oml` compilation units.
 ///
 /// # Returns
-/// `true` if `wasm-opt --asyncify` must run after `wasm-ld`.
+/// [`WasmAsyncifyPassPolicy::RunAsyncify`] if `wasm-opt --asyncify` must run after `wasm-ld`,
+/// otherwise [`WasmAsyncifyPassPolicy::SkipAsyncify`].
 #[must_use]
 pub const fn requires_postlink_asyncify(
     args: &OlangDriverArgs,
-    any_unit_retains_effects: bool,
-) -> bool {
+    effect_retention: WasmEffectRetention,
+) -> WasmAsyncifyPassPolicy {
     if matches!(args.wasm_eh_mode, WasmEhMode::AsyncifyUnwind) {
-        return true;
+        return WasmAsyncifyPassPolicy::RunAsyncify;
     }
     match args.wasm_fiber_mode {
-        WasmFiberMode::AlwaysAsyncify => true,
-        WasmFiberMode::AutoDemandAsyncify => any_unit_retains_effects,
-        WasmFiberMode::WasmFxCont | WasmFiberMode::DisabledTrap => false,
+        WasmFiberMode::AlwaysAsyncify => WasmAsyncifyPassPolicy::RunAsyncify,
+        WasmFiberMode::AutoDemandAsyncify => match effect_retention {
+            WasmEffectRetention::RetainsCapturedEffects => WasmAsyncifyPassPolicy::RunAsyncify,
+            WasmEffectRetention::ZeroCapturedEffects => WasmAsyncifyPassPolicy::SkipAsyncify,
+        },
+        WasmFiberMode::WasmFxCont | WasmFiberMode::DisabledTrap => {
+            WasmAsyncifyPassPolicy::SkipAsyncify
+        }
     }
 }
 
@@ -330,7 +383,7 @@ pub fn build_wasm_ld_link_spec(
 /// * `out_wasm` - Output `.wasm` path.
 /// * `args` - Driver CLI configuration.
 /// * `triple` - Target [`TargetTriple`].
-/// * `needs_asyncify` - Whether `--asyncify` instrumentation is enabled.
+/// * `asyncify_policy` - [`WasmAsyncifyPassPolicy`] controlling `--asyncify` instrumentation.
 ///
 /// # Returns
 /// Configured `wasm-opt` [`CommandSpec`].
@@ -341,14 +394,14 @@ pub fn build_wasm_opt_spec(
     out_wasm: &Path,
     args: &OlangDriverArgs,
     triple: &TargetTriple,
-    needs_asyncify: bool,
+    asyncify_policy: WasmAsyncifyPassPolicy,
 ) -> CommandSpec {
     let mut opt_args = Vec::new();
     let level_flag = args
         .wasm_opt_mode
         .resolve_binaryen_level_flag(args.opt_level)
         .unwrap_or("-O2");
-    if needs_asyncify {
+    if asyncify_policy.is_asyncify_required() {
         opt_args.push(OsString::from("--asyncify"));
         opt_args.push(OsString::from(level_flag));
         opt_args.push(OsString::from(BINARYEN_ASYNCIFY_IMPORTS_ARG));
@@ -357,8 +410,7 @@ pub fn build_wasm_opt_spec(
         if matches!(
             args.wasm_opt_mode,
             WasmOptMode::O3 | WasmOptMode::O4 | WasmOptMode::Oz
-        ) || level_flag == "-O3"
-        {
+        ) {
             opt_args.push(OsString::from("--converge"));
         }
     }
@@ -446,7 +498,9 @@ pub fn rewrite_wat_for_binaryen_asyncify(wat_src: &str) -> String {
         }
     }
     if wrappers.is_empty() {
-        return desugar_wat_return_calls(&desugar_wat_try_table_for_asyncify(wat_src));
+        let pre = desugar_wat_try_table_for_asyncify(wat_src);
+        let onlylist = compute_wat_asyncify_onlylist(&pre);
+        return desugar_wat_return_calls_for_onlylist(&pre, &onlylist);
     }
     for line in &mut out_lines {
         for (old_fn, bin_fn) in &call_rewrites {
@@ -460,7 +514,284 @@ pub fn rewrite_wat_for_binaryen_asyncify(wat_src: &str) -> String {
     }
     let mut joined = out_lines.join("\n");
     joined.push('\n');
-    desugar_wat_return_calls(&desugar_wat_try_table_for_asyncify(&joined))
+    let pre = desugar_wat_try_table_for_asyncify(&joined);
+    let onlylist = compute_wat_asyncify_onlylist(&pre);
+    desugar_wat_return_calls_for_onlylist(&pre, &onlylist)
+}
+
+/// Parses a leading WAT `$<ident>` or quoted `$"<ident>"` token starting at `$`.
+///
+/// # Arguments
+/// * `from_dollar` - Slice starting with `'$'`.
+///
+/// # Returns
+/// `Some((full_dollar_token, byte_len))` when a non-empty WAT identifier is parsed.
+fn parse_wat_dollar_ident(from_dollar: &str) -> Option<(String, usize)> {
+    if let Some(after_open) = from_dollar.strip_prefix("$\"") {
+        let mut escaped = false;
+        for (idx, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                let end = idx.saturating_add(3);
+                return from_dollar.get(..end).map(|s| (s.to_owned(), end));
+            }
+        }
+        return None;
+    }
+    if !from_dollar.starts_with('$') {
+        return None;
+    }
+    let id: String = from_dollar
+        .chars()
+        .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ')')
+        .collect();
+    let len = id.len();
+    (len > 1).then_some((id, len))
+}
+
+/// Extracts the `$<ident>` WAT function name from a `(func $<ident> ...)` header line.
+///
+/// # Arguments
+/// * `trimmed` - Trimmed `.wat` source line.
+///
+/// # Returns
+/// `Some("$<ident>")` when `trimmed` opens a named WAT function definition (excluding imports).
+fn extract_wat_func_def_name(trimmed: &str) -> Option<String> {
+    let after = trimmed.strip_prefix("(func ")?.trim_start();
+    parse_wat_dollar_ident(after).map(|(id, _)| id)
+}
+
+/// Collects all `$<ident>` tokens appearing on `line` after `(call ` or `(return_call `.
+///
+/// # Arguments
+/// * `line` - Single `.wat` line.
+/// * `callees` - Destination `$<ident>` callee set.
+fn collect_direct_wat_callees_on_line(line: &str, callees: &mut BTreeSet<String>) {
+    for kw in ["(call $", "(return_call $"] {
+        let mut rest = line;
+        while let Some(pos) = rest.find(kw) {
+            let from_dollar = rest
+                .get(pos.saturating_add(kw.len().saturating_sub(1))..)
+                .unwrap_or("");
+            let adv = if let Some((id, consumed)) = parse_wat_dollar_ident(from_dollar) {
+                let _ = callees.insert(id);
+                consumed
+            } else {
+                1
+            };
+            rest = from_dollar.get(adv..).unwrap_or("");
+        }
+    }
+}
+
+/// Checks whether a WAT function identifier or direct callee triggers OCaml 5 fiber unwind/rewind.
+///
+/// # Arguments
+/// * `sym` - WAT `$<ident>` symbol string.
+///
+/// # Returns
+/// `true` if `sym` names a `Binaryen` Asyncify intrinsic or `olang-rt` fiber switch entrypoint.
+fn is_wat_suspending_root_symbol(sym: &str) -> bool {
+    const ROOT_PATTERNS: [&str; 9] = [
+        "$__olang_bin_start_unwind",
+        "$__olang_bin_stop_unwind",
+        "$__olang_bin_start_rewind",
+        "$__olang_bin_stop_rewind",
+        "$__olang_bin_get_state",
+        "asyncify_start_unwind",
+        "asyncify_start_rewind",
+        "olang_rt_perform",
+        "olang_rt_runstack",
+    ];
+    ROOT_PATTERNS.iter().any(|pat| sym.contains(pat))
+}
+
+/// Computes the backward-reachable SCC set of WAT `$<fn>` names that can transitively reach
+/// an algebraic-effect suspension point (`@olang_rt_perform` / `@olang_rt_runstack` / `asyncify.*`).
+///
+/// Functions outside this returned set are guaranteed never to be on the active Wasm call stack
+/// during fiber unwinding, allowing them to retain native Wasm `return_call` / `return_call_indirect`
+/// constant-space tail calls and bypass `Binaryen` Asyncify state-machine instrumentation.
+///
+/// # Arguments
+/// * `wat_src` - Disassembled `.wat` module text.
+///
+/// # Returns
+/// Set of `$<fn>` identifiers requiring Asyncify instrumentation.
+#[must_use]
+pub fn compute_wat_asyncify_onlylist(wat_src: &str) -> BTreeSet<String> {
+    let mut direct_callees: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut indirect_callers: BTreeSet<String> = BTreeSet::new();
+    let mut elem_fns: BTreeSet<String> = BTreeSet::new();
+    let mut current_fn: Option<(String, isize)> = None;
+    let mut depth: isize = 0;
+
+    for line in wat_src.lines() {
+        let trimmed = line.trim();
+        if current_fn.is_none() && trimmed.starts_with("(elem ") {
+            let mut rest = trimmed;
+            while let Some(pos) = rest.find('$') {
+                let from_dollar = rest.get(pos..).unwrap_or("");
+                let adv = if let Some((id, consumed)) = parse_wat_dollar_ident(from_dollar) {
+                    let _ = elem_fns.insert(id);
+                    consumed
+                } else {
+                    1
+                };
+                rest = from_dollar.get(adv..).unwrap_or("");
+            }
+        }
+        if current_fn.is_none()
+            && depth == 1
+            && let Some(fn_id) = extract_wat_func_def_name(trimmed)
+        {
+            let _ = direct_callees.entry(fn_id.clone()).or_default();
+            current_fn = Some((fn_id, depth));
+        }
+        if let Some((ref fn_id, _)) = current_fn {
+            let _ = direct_callees
+                .get_mut(fn_id)
+                .map(|set| collect_direct_wat_callees_on_line(trimmed, set));
+            if [
+                "(call_indirect",
+                "(return_call_indirect",
+                "(call_ref",
+                "(return_call_ref",
+            ]
+            .iter()
+            .any(|pat| trimmed.contains(pat))
+            {
+                let _ = indirect_callers.insert(fn_id.clone());
+            }
+        }
+        depth = depth.saturating_add(wat_line_paren_delta(line));
+        if let Some((_, open_depth)) = current_fn
+            && depth <= open_depth
+        {
+            current_fn = None;
+        }
+    }
+
+    let mut suspending: BTreeSet<String> = BTreeSet::new();
+    for (fn_id, callees) in &direct_callees {
+        if is_wat_suspending_root_symbol(fn_id)
+            || callees.iter().any(|c| is_wat_suspending_root_symbol(c))
+        {
+            let _ = suspending.insert(fn_id.clone());
+        }
+    }
+    loop {
+        let prev_len = suspending.len();
+        let table_suspends = elem_fns.iter().any(|ef| suspending.contains(ef));
+        for (fn_id, callees) in &direct_callees {
+            if suspending.contains(fn_id) {
+                continue;
+            }
+            let calls_susp = callees.iter().any(|c| suspending.contains(c));
+            let ind_susp = table_suspends && indirect_callers.contains(fn_id);
+            if calls_susp || ind_susp {
+                let _ = suspending.insert(fn_id.clone());
+            }
+        }
+        if suspending.len() == prev_len {
+            break;
+        }
+    }
+    suspending
+}
+
+/// Desugars `(return_call* ...)` ONLY inside functions present in `onlylist`, preserving native
+/// Wasm `return_call` / `return_call_indirect` tail-call optimization on all non-suspending functions.
+///
+/// # Arguments
+/// * `wat` - Disassembled `.wat` module text.
+/// * `onlylist` - Set of `$<fn>` identifiers that may suspend across an effect handler.
+///
+/// # Returns
+/// Scoped `.wat` text with tail calls preserved on every non-suspending function.
+#[must_use]
+pub fn desugar_wat_return_calls_for_onlylist(wat: &str, onlylist: &BTreeSet<String>) -> String {
+    if onlylist.is_empty() {
+        return wat.to_owned();
+    }
+    let mut out_chunks: Vec<String> = Vec::new();
+    let mut active_buf: Option<(String, isize)> = None;
+    let mut depth: isize = 0;
+    for line in wat.lines() {
+        let trimmed = line.trim();
+        if active_buf.is_none()
+            && depth == 1
+            && let Some(fn_id) = extract_wat_func_def_name(trimmed)
+            && onlylist.contains(&fn_id)
+        {
+            active_buf = Some((String::new(), depth));
+        }
+        depth = depth.saturating_add(wat_line_paren_delta(line));
+        if let Some((mut buf, open_depth)) = active_buf.take() {
+            if !buf.is_empty() {
+                buf.push('\n');
+            }
+            buf.push_str(line);
+            if depth <= open_depth {
+                out_chunks.push(desugar_wat_return_calls(&buf));
+            } else {
+                active_buf = Some((buf, open_depth));
+            }
+        } else {
+            out_chunks.push(line.to_owned());
+        }
+    }
+    if let Some((leftover, _)) = active_buf {
+        out_chunks.push(desugar_wat_return_calls(&leftover));
+    }
+    let mut joined = out_chunks.join("\n");
+    if wat.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Formats `--pass-arg=asyncify-onlylist@<fn1>,<fn2>,...` from a WAT `$<fn>` set for `Binaryen` `wasm-opt`.
+///
+/// # Arguments
+/// * `onlylist` - Set of WAT `$<fn>` identifiers returned by [`compute_wat_asyncify_onlylist`].
+///
+/// # Returns
+/// `Some(OsString)` pass flag when `onlylist` is non-empty, or `None` when empty.
+#[must_use]
+pub fn format_binaryen_asyncify_onlylist_arg(onlylist: &BTreeSet<String>) -> Option<OsString> {
+    let mut patterns: BTreeSet<String> = BTreeSet::new();
+    for raw in onlylist {
+        let clean = raw.strip_prefix('$').unwrap_or(raw).trim_matches('"');
+        if clean.is_empty() {
+            continue;
+        }
+        let mut sanitized = String::with_capacity(clean.len());
+        let mut prev_star = false;
+        for c in clean.chars() {
+            let is_wild = matches!(
+                c,
+                '*' | ',' | '@' | ' ' | '\t' | '"' | '[' | ']' | '\\' | '!'
+            );
+            if is_wild {
+                if !prev_star {
+                    sanitized.push('*');
+                    prev_star = true;
+                }
+            } else {
+                sanitized.push(c);
+                prev_star = false;
+            }
+        }
+        let _ = patterns.insert(sanitized);
+    }
+    (!patterns.is_empty()).then(|| {
+        let joined: Vec<&str> = patterns.iter().map(String::as_str).collect();
+        OsString::from(format!("--pass-arg=asyncify-onlylist@{}", joined.join(",")))
+    })
 }
 
 /// Replaces direct `(call <old_fn>` occurrences on `line` with `(call <new_fn>` while preserving `(elem ...)`.
@@ -809,22 +1140,27 @@ fn run_bridged_binaryen_asyncify(
 
     let raw_pre_wat = fs.read_to_string(&pre_wat_path)?;
     let rewritten_pre = rewrite_wat_for_binaryen_asyncify(&raw_pre_wat);
+    let onlylist = compute_wat_asyncify_onlylist(&rewritten_pre);
     let stage1_in_wat = work_dir.join("asyncify_stage1_in.wat");
     let stage1_out_wat = work_dir.join("asyncify_stage1_out.wat");
-    fs.write_bytes(&stage1_in_wat, rewritten_pre.as_bytes())?;
+    let stage1_wat_text = desugar_wat_return_calls(&rewritten_pre);
+    fs.write_bytes(&stage1_in_wat, stage1_wat_text.as_bytes())?;
 
     let level_flag = args
         .wasm_opt_mode
         .resolve_binaryen_level_flag(args.opt_level)
-        .unwrap_or("-O2");
+        .unwrap_or("-O1");
     let mut async_args = vec![
         OsString::from("--asyncify"),
         OsString::from(level_flag),
         OsString::from("--translate-to-exnref"),
         OsString::from(BINARYEN_ASYNCIFY_IMPORTS_ARG),
-        OsString::from("-S"),
     ];
-    async_args.extend(feat_flags);
+    if let Some(onlylist_arg) = format_binaryen_asyncify_onlylist_arg(&onlylist) {
+        async_args.push(onlylist_arg);
+    }
+    async_args.push(OsString::from("-S"));
+    async_args.extend(feat_flags.clone());
     async_args.push(stage1_in_wat.as_os_str().to_owned());
     async_args.push(OsString::from("-o"));
     async_args.push(stage1_out_wat.as_os_str().to_owned());
@@ -842,15 +1178,60 @@ fn run_bridged_binaryen_asyncify(
     let stage2_in_wat = work_dir.join("asyncify_stage2_in.wat");
     fs.write_bytes(&stage2_in_wat, wired_wat.as_bytes())?;
 
-    let final_spec = build_wasm_opt_spec(
+    let final_spec = build_post_asyncify_assemble_spec(
         wasm_opt_bin,
         &stage2_in_wat,
         target_wasm,
+        feat_flags,
         args,
         triple,
-        false,
     );
     run_checked_wasm_opt(&final_spec, target_wasm, "asyncify", runner)
+}
+
+/// Builds the final `wasm-opt` assembly [`CommandSpec`] turning post-Asyncify `.wat` into `.wasm`
+/// without redundant whole-binary `-O2` re-optimization.
+///
+/// # Arguments
+/// * `wasm_opt_bin` - Path to `wasm-opt`.
+/// * `in_wat` - Wired post-Asyncify `.wat` path.
+/// * `out_wasm` - Final `.wasm` binary path.
+/// * `feat_flags` - Target `WebAssembly` feature flags.
+/// * `args` - Driver CLI configuration.
+/// * `triple` - Target [`TargetTriple`].
+///
+/// # Returns
+/// Configured `wasm-opt` [`CommandSpec`].
+#[must_use]
+pub fn build_post_asyncify_assemble_spec(
+    wasm_opt_bin: &Path,
+    in_wat: &Path,
+    out_wasm: &Path,
+    mut feat_flags: Vec<OsString>,
+    args: &OlangDriverArgs,
+    triple: &TargetTriple,
+) -> CommandSpec {
+    if let Some(explicit_lvl) = args
+        .wasm_opt_mode
+        .resolve_binaryen_level_flag(args.opt_level)
+    {
+        feat_flags.push(OsString::from(explicit_lvl));
+    }
+    if args.effective_debug_info(triple) == DebugInfoMode::Disabled
+        && args.wasm_dwarf_mode == WasmDwarfSplitMode::InlineSections
+    {
+        feat_flags.push(OsString::from("--strip-debug"));
+    }
+    feat_flags.push(in_wat.as_os_str().to_owned());
+    feat_flags.push(OsString::from("-o"));
+    feat_flags.push(out_wasm.as_os_str().to_owned());
+    CommandSpec {
+        binary: wasm_opt_bin.to_path_buf(),
+        args: feat_flags,
+        working_dir: None,
+        env: host_toolchain_env(),
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
+    }
 }
 
 /// Executes post-link `wasm-opt` (`--asyncify`), `wasip2` componentization, Split-DWARF, and `.wat`.
@@ -860,7 +1241,7 @@ fn run_bridged_binaryen_asyncify(
 /// * `paths` - `(linked_wasm, exe_out, work_dir)` post-link artifact and scratch paths.
 /// * `args` - Driver CLI configuration.
 /// * `triple` - Target [`TargetTriple`].
-/// * `needs_asyncify` - Whether `--asyncify` is required.
+/// * `asyncify_policy` - [`WasmAsyncifyPassPolicy`] controlling `--asyncify` instrumentation.
 /// * `ports` - `(fs, runner)` ports.
 ///
 /// # Errors
@@ -870,14 +1251,14 @@ pub fn finalize_postlink_wasm_artifacts(
     paths: (&Path, &Path, &Path),
     args: &OlangDriverArgs,
     triple: &TargetTriple,
-    needs_asyncify: bool,
+    asyncify_policy: WasmAsyncifyPassPolicy,
     ports: (&dyn FsPort, &dyn ProcessPort),
 ) -> OlangResult<()> {
     let (linked_wasm, exe_out, work_dir) = paths;
     let (fs, runner) = ports;
     let is_wasip2 = triple.abi_env() == TargetAbiEnv::WasiPreview2;
 
-    if needs_asyncify {
+    if asyncify_policy.is_asyncify_required() {
         let wasm_opt_bin = tc.wasm_opt_bin.as_deref().ok_or_else(|| {
             OlangError::WasmToolchainDiscovery {
                 component: "wasm-opt",
@@ -910,8 +1291,14 @@ pub fn finalize_postlink_wasm_artifacts(
                 ports,
             )?;
         } else {
-            let spec =
-                build_wasm_opt_spec(wasm_opt_bin, linked_wasm, linked_wasm, args, triple, true);
+            let spec = build_wasm_opt_spec(
+                wasm_opt_bin,
+                linked_wasm,
+                linked_wasm,
+                args,
+                triple,
+                WasmAsyncifyPassPolicy::RunAsyncify,
+            );
             run_checked_wasm_opt(&spec, linked_wasm, "asyncify", runner)?;
         }
         if is_wasip2 {
@@ -932,7 +1319,14 @@ pub fn finalize_postlink_wasm_artifacts(
             .is_some()
     {
         if let Some(wasm_opt_bin) = tc.wasm_opt_bin.as_deref() {
-            let spec = build_wasm_opt_spec(wasm_opt_bin, exe_out, exe_out, args, triple, false);
+            let spec = build_wasm_opt_spec(
+                wasm_opt_bin,
+                exe_out,
+                exe_out,
+                args,
+                triple,
+                WasmAsyncifyPassPolicy::SkipAsyncify,
+            );
             run_checked_wasm_opt(&spec, exe_out, "wasm-opt", runner)?;
         } else if !matches!(
             args.wasm_opt_mode,

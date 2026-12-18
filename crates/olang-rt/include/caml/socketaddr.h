@@ -44,6 +44,38 @@ union sock_addr_union {
     struct sockaddr_storage s_storage;
 };
 
+/**
+ * @brief Decodes OCaml `Unix.sockaddr` `vaddr` into OS `*saddr` and writes its byte length to `*slen`.
+ * @param vaddr OCaml `ADDR_UNIX(path)` or `ADDR_INET(inet_addr, port)` block `value`.
+ * @param saddr Destination `union sock_addr_union *` buffer.
+ * @param slen Output byte-length pointer (`socklen_param_type *`).
+ */
+CAMLextern void caml_unix_get_sockaddr(
+    value vaddr,
+    union sock_addr_union *saddr,
+    socklen_param_type *slen
+);
+
+/**
+ * @brief Allocates an OCaml `Unix.sockaddr` value from OS `*saddr` of `slen` bytes.
+ * @param saddr Source `const union sock_addr_union *` buffer.
+ * @param slen Byte length of `*saddr`.
+ * @param close_on_error Optional file descriptor to close on error (`-1` if none).
+ * @return Allocated OCaml `Unix.sockaddr` `value`.
+ */
+CAMLextern value caml_unix_alloc_sockaddr(
+    const union sock_addr_union *saddr,
+    socklen_param_type slen,
+    int close_on_error
+);
+
+#ifndef CAML_NAME_SPACE
+/** Legacy `<caml/socketaddr.h>` alias for `caml_unix_get_sockaddr`. */
+#define get_sockaddr caml_unix_get_sockaddr
+/** Legacy `<caml/socketaddr.h>` alias for `caml_unix_alloc_sockaddr`. */
+#define alloc_sockaddr caml_unix_alloc_sockaddr
+#endif
+
 #ifdef __cplusplus
 }
 #endif

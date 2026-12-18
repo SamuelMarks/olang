@@ -263,6 +263,7 @@ let range_552 (n : int) (c : char) =
     let mut cfg = SemaConfig {
         include_dirs: vec![PathBuf::from(".")],
         emit_ocmi_output: Some(PathBuf::from("m.ocmi")),
+        ..SemaConfig::default()
     };
     let _ = emit_verified_cmi(&typed_mli, Path::new("m.mli"), &cfg, Some(&fs))?;
     cfg.emit_ocmi_output = None;

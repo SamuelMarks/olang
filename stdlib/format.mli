@@ -12,7 +12,7 @@ type ('a, 'b) either = ('a, 'b) Either.t =
 
 (** Four-parameter format-string alias matching {!CamlinternalFormatBasics.format6}. *)
 type ('a, 'b, 'c, 'd) format4 =
-  (('a -> 'b -> 'c -> 'c -> 'c -> 'd -> unit) option * string list) * string
+  ('a, 'b, 'c, 'c, 'c, 'd) CamlinternalFormatBasics.format6
 
 (** Three-parameter format-string alias over [format4]. *)
 type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4
@@ -432,3 +432,57 @@ val sprintf : ('a, unit, string) format -> 'a
 
 (** [ksprintf k fmt ...] legacy continuation string pretty-printer. *)
 val ksprintf : (string -> 'd) -> ('a, unit, string, 'd) format4 -> 'a
+
+(** OCaml 5.5 heterogeneous argument list GADT enabling list-style `l*printf` pretty-printing (`[x; y]`). *)
+module Args : sig
+  (** Heterogeneous argument list consuming curried function type ['a] to yield ['b]. *)
+  type ('a, 'b) t =
+    | [] : ('a, 'a) t
+    | ( :: ) : 'a * ('b, 'c) t -> ('a -> 'b, 'c) t
+end
+
+(** [lkfprintf k ppf fmt args] pretty-prints heterogeneous argument list [args] to [ppf] and calls [k ppf].
+    @param k Final continuation receiving [ppf].
+    @param ppf Target formatter.
+    @param fmt Typed format specification.
+    @param args Heterogeneous argument list matching [fmt].
+    @return Result of [k ppf]. *)
+val lkfprintf :
+  (formatter -> 'd) ->
+  formatter ->
+  ('a, formatter, unit, 'd) format4 ->
+  ('a, 'd) Args.t ->
+  'd
+
+(** [lfprintf ppf fmt args] pretty-prints heterogeneous argument list [args] to [ppf].
+    @param ppf Target formatter.
+    @param fmt Typed format specification.
+    @param args Heterogeneous argument list matching [fmt]. *)
+val lfprintf : formatter -> ('a, formatter, unit) format -> ('a, unit) Args.t -> unit
+
+(** [lprintf fmt args] pretty-prints heterogeneous argument list [args] to the active stdout formatter.
+    @param fmt Typed format specification.
+    @param args Heterogeneous argument list matching [fmt]. *)
+val lprintf : ('a, formatter, unit) format -> ('a, unit) Args.t -> unit
+
+(** [leprintf fmt args] pretty-prints heterogeneous argument list [args] to the active stderr formatter.
+    @param fmt Typed format specification.
+    @param args Heterogeneous argument list matching [fmt]. *)
+val leprintf : ('a, formatter, unit) format -> ('a, unit) Args.t -> unit
+
+(** [lkasprintf k fmt args] pretty-prints heterogeneous argument list [args] into a [string] passed to [k].
+    @param k Final continuation receiving the formatted [string].
+    @param fmt Typed format specification.
+    @param args Heterogeneous argument list matching [fmt].
+    @return Result of [k str]. *)
+val lkasprintf :
+  (string -> 'd) ->
+  ('a, formatter, unit, 'd) format4 ->
+  ('a, 'd) Args.t ->
+  'd
+
+(** [lasprintf fmt args] pretty-prints heterogeneous argument list [args] into a fresh [string].
+    @param fmt Typed format specification.
+    @param args Heterogeneous argument list matching [fmt].
+    @return Formatted [string]. *)
+val lasprintf : ('a, formatter, unit, string) format4 -> ('a, string) Args.t -> string

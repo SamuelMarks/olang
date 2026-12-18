@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 # Extensive CI, PyPI pre-commit hook execution (Linux, macOS, Windows MSVC),
-# 6-platform native + 5-target WebAssembly LIT verification, MSVC & Wasmtime OCaml 5.5.x
-# differential oracles/fuzzers/benchmarks, and 11-archive v* OS+arch + WASM SDK GitHub Releases.
+# 6-platform native + 5-arch Linux QEMU (x86_64, aarch64, riscv64gc, s390x, powerpc64le) +
+# 5-target WebAssembly LIT verification, MSVC & Wasmtime OCaml 5.5.x differential
+# oracles/fuzzers/benchmarks, and 11-archive v* OS+arch + WASM SDK GitHub Releases.
 
 name: CI & Release
 
@@ -1018,6 +1019,7 @@ jobs:
             tests/lit/Parser \
             tests/lit/Lower \
             tests/lit/WASM \
+            tests/lit/Phase5 \
             tests/lit/Semantics/cmi_interface_roundtrip.mli \
             tests/lit/Semantics/fc1_negative_semantics.ml \
             tests/lit/Semantics/symbol_resolution_dump.ml
@@ -1255,7 +1257,7 @@ jobs:
           cargo build --release --locked --workspace --bins
           cargo build --release --locked -p olang-rt
 
-      - name: Run OCaml 5.5.x MSVC differential conformance suites (01..15)
+      - name: Run OCaml 5.5.x MSVC differential conformance suites (01..16)
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -1498,7 +1500,7 @@ jobs:
           cargo build --release --locked -p olang-frontend-wasm --lib --target wasm32-unknown-unknown
           cargo build --release --locked -p olang-frontend-wasm --bin olang-check --target wasm32-wasip1
 
-      - name: Run OCaml 5.5.x WebAssembly differential conformance suites (01..15 under Wasmtime)
+      - name: Run OCaml 5.5.x WebAssembly differential conformance suites (01..16 under Wasmtime)
         shell: bash
         run: |
           set -euo pipefail
@@ -1575,6 +1577,227 @@ jobs:
           path: BENCHMARKS.md
           retention-days: 14
 
+  linux-5arch-qemu:
+    name: 5-Arch Linux QEMU Cross-Execution (x86_64, aarch64, riscv64gc, s390x, powerpc64le)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
+      CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+      CARGO_TARGET_S390X_UNKNOWN_LINUX_GNU_LINKER: s390x-linux-gnu-gcc
+      CARGO_TARGET_POWERPC64LE_UNKNOWN_LINUX_GNU_LINKER: powerpc64le-linux-gnu-gcc
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Install LLVM/MLIR 23, qemu-user, and 4-arch GNU cross-compilers (Linux)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates \
+            curl \
+            gnupg \
+            pkg-config \
+            xz-utils \
+            zlib1g-dev \
+            libzstd-dev \
+            libffi-dev \
+            libxml2-dev \
+            libncurses-dev \
+            qemu-user \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-arm64-cross \
+            gcc-riscv64-linux-gnu \
+            libc6-dev-riscv64-cross \
+            gcc-s390x-linux-gnu \
+            libc6-dev-s390x-cross \
+            gcc-powerpc64le-linux-gnu \
+            libc6-dev-ppc64el-cross
+          sudo install -d -m 0755 /etc/apt/keyrings
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
+            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
+          CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
+          ARCH="$(dpkg --print-architecture)"
+          echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
+            | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-23 \
+            lld-23 \
+            llvm-23-dev \
+            llvm-23-tools \
+            libmlir-23-dev \
+            mlir-23-tools \
+            libpolly-23-dev \
+            libclang-23-dev
+          for llvm_arch in X86 AArch64 RISCV SystemZ PowerPC WebAssembly; do
+            /usr/lib/llvm-23/bin/llvm-config --targets-built | grep -q "${llvm_arch}"
+          done
+          qemu-aarch64 --version
+          qemu-riscv64 --version
+          qemu-s390x --version
+          qemu-ppc64le --version
+          echo "MLIR_SYS_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "TABLEGEN_230_PREFIX=/usr/lib/llvm-23" >> "${GITHUB_ENV}"
+          echo "LIBCLANG_PATH=/usr/lib/llvm-23/lib" >> "${GITHUB_ENV}"
+          echo "/usr/lib/llvm-23/bin" >> "${GITHUB_PATH}"
+
+      - name: Install Rust stable toolchain with 5 Linux ELF targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu, riscv64gc-unknown-linux-gnu, s390x-unknown-linux-gnu, powerpc64le-unknown-linux-gnu
+
+      - name: Cache Cargo registry and 5-arch cross artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-5arch-qemu-ubuntu-24.04
+
+      - name: Build olang driver and cross-compile libolang_rt.a for all 5 Linux architectures
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p olang-driver --bins
+          cargo build --release --locked -p olang-rt
+          cargo build --release --locked -p olang-rt \
+            --target aarch64-unknown-linux-gnu \
+            --target riscv64gc-unknown-linux-gnu \
+            --target s390x-unknown-linux-gnu \
+            --target powerpc64le-unknown-linux-gnu
+
+      - name: Cross-compile and execute 5-arch OCaml 5.5 conformance smoke suites under QEMU
+        shell: bash
+        run: |
+          set -euo pipefail
+          WORK_DIR="${RUNNER_TEMP}/olang-5arch-qemu"
+          rm -rf "${WORK_DIR}"
+          mkdir -p "${WORK_DIR}"
+
+          cat > "${WORK_DIR}/ffi_stub.c" << 'EOF'
+          #include <caml/alloc.h>
+          #include <caml/memory.h>
+          #include <caml/mlvalues.h>
+          CAMLprim value olang_qemu_mix(value v_a, value v_b) {
+            CAMLparam2(v_a, v_b);
+            CAMLlocal1(v_pair);
+            v_pair = caml_alloc_tuple(2);
+            Store_field(v_pair, 0, Val_long(Long_val(v_a) + Long_val(v_b)));
+            Store_field(v_pair, 1, Val_long(Long_val(v_a) ^ Long_val(v_b)));
+            CAMLreturn(v_pair);
+          }
+          EOF
+
+          cat > "${WORK_DIR}/arch_conformance_smoke.ml" << 'EOF'
+          external qemu_mix : int -> int -> int * int = "olang_qemu_mix"
+          type _ Effect.t += YieldStep : int -> int Effect.t
+          type tree = Leaf of int | Branch of tree * tree [@@deriving show, eq]
+
+          let run_effects (seed : int) : int =
+            let deep =
+              match Effect.perform (YieldStep seed) + 5 with
+              | v -> v
+              | effect (YieldStep n), k -> Effect.Deep.continue k (n * 3)
+            in
+            let fib = Effect.Shallow.fiber (fun () -> Effect.perform (YieldStep deep) + 1) in
+            Effect.Shallow.continue_with fib ()
+              {
+                retc = (fun r -> r);
+                exnc = raise;
+                effc =
+                  (fun (type a) (e : a Effect.t) ->
+                    match e with
+                    | YieldStep n ->
+                        Some
+                          (fun (k : (a, _) Effect.Shallow.continuation) ->
+                            Effect.Shallow.continue_with k (n + 7)
+                              { retc = (fun r -> r); exnc = raise; effc = (fun _ -> None) })
+                    | _ -> None);
+              }
+
+          let () =
+            let sum_v, xor_v = qemu_mix 19 23 in
+            let eff_v = run_effects sum_v in
+            let t0 = Branch (Leaf sum_v, Leaf xor_v) in
+            let blob = Marshal.to_string t0 [] in
+            let t1 : tree = Marshal.from_string blob 0 in
+            Gc.minor ();
+            ignore (Gc.major_slice 16);
+            Gc.full_major ();
+            Printf.printf "sum=%d xor=%d eff=%d eq=%b len=%d\n"
+              sum_v xor_v eff_v (equal_tree t0 t1) (String.length (show_tree t1))
+          EOF
+
+          run_for_arch() {
+            local triple="$1"
+            local gnu_prefix="$2"
+            local qemu_cmd="$3"
+            local arch_dir="${WORK_DIR}/${triple}"
+            local shim_dir="${arch_dir}/shim"
+            mkdir -p "${shim_dir}"
+
+            if [ -n "${gnu_prefix}" ]; then
+              ln -sf "/usr/bin/${gnu_prefix}-gcc" "${shim_dir}/cc"
+              ln -sf "/usr/bin/${gnu_prefix}-ar" "${shim_dir}/ar"
+              BUILD_PATH="${shim_dir}:${PATH}"
+            else
+              BUILD_PATH="${PATH}"
+            fi
+
+            exec_guest() {
+              if [ -n "${qemu_cmd}" ]; then
+                "${qemu_cmd}" -L "/usr/${gnu_prefix}" "$1"
+              else
+                "$1"
+              fi
+            }
+
+            PATH="${BUILD_PATH}" ./target/release/olang -O2 --target "${triple}" \
+              "${WORK_DIR}/ffi_stub.c" "${WORK_DIR}/arch_conformance_smoke.ml" \
+              -o "${arch_dir}/smoke_ffi_effects"
+            exec_guest "${arch_dir}/smoke_ffi_effects" > "${arch_dir}/out_smoke.txt"
+
+            PATH="${BUILD_PATH}" ./target/release/olang -O2 --target "${triple}" \
+              tests/conformance/16_phase5_regressions/gc_major_slice_satb_survival.ml \
+              -o "${arch_dir}/smoke_satb"
+            exec_guest "${arch_dir}/smoke_satb" > "${arch_dir}/out_satb.txt"
+
+            cp \
+              tests/conformance/16_phase5_regressions/Inputs/sealed_vault.mli \
+              tests/conformance/16_phase5_regressions/Inputs/sealed_vault.ml \
+              tests/conformance/16_phase5_regressions/multi_module_mli_sealing_and_functors.ml \
+              "${arch_dir}/"
+            PATH="${BUILD_PATH}" ./target/release/olang -O2 --target "${triple}" \
+              -I "${arch_dir}" \
+              "${arch_dir}/sealed_vault.mli" \
+              "${arch_dir}/sealed_vault.ml" \
+              "${arch_dir}/multi_module_mli_sealing_and_functors.ml" \
+              -o "${arch_dir}/smoke_mli"
+            exec_guest "${arch_dir}/smoke_mli" > "${arch_dir}/out_mli.txt"
+
+            cat "${arch_dir}/out_smoke.txt" "${arch_dir}/out_satb.txt" "${arch_dir}/out_mli.txt" \
+              > "${arch_dir}/combined.txt"
+            echo "=== ${triple} ==="
+            cat "${arch_dir}/combined.txt"
+          }
+
+          run_for_arch "x86_64-unknown-linux-gnu" "" ""
+          run_for_arch "aarch64-unknown-linux-gnu" "aarch64-linux-gnu" "qemu-aarch64"
+          run_for_arch "riscv64gc-unknown-linux-gnu" "riscv64-linux-gnu" "qemu-riscv64"
+          run_for_arch "s390x-unknown-linux-gnu" "s390x-linux-gnu" "qemu-s390x"
+          run_for_arch "powerpc64le-unknown-linux-gnu" "powerpc64le-linux-gnu" "qemu-ppc64le"
+
+          for cross_triple in \
+            aarch64-unknown-linux-gnu \
+            riscv64gc-unknown-linux-gnu \
+            s390x-unknown-linux-gnu \
+            powerpc64le-unknown-linux-gnu; do
+            diff -u \
+              "${WORK_DIR}/x86_64-unknown-linux-gnu/combined.txt" \
+              "${WORK_DIR}/${cross_triple}/combined.txt"
+          done
+
   build-release:
     name: Build Release Package (${{ matrix.target }})
     needs:
@@ -1583,6 +1806,7 @@ jobs:
       - cross-platform-test
       - msvc-oracle-and-benchmarks
       - wasm-oracle-fuzz-and-benchmarks
+      - linux-5arch-qemu
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
@@ -2345,6 +2569,7 @@ jobs:
       - cross-platform-test
       - msvc-oracle-and-benchmarks
       - wasm-oracle-fuzz-and-benchmarks
+      - linux-5arch-qemu
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     timeout-minutes: 90

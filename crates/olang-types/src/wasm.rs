@@ -784,7 +784,7 @@ impl WasmOptMode {
     /// * `driver_opt` - Top-level compiler [`OptimizationLevel`].
     ///
     /// # Returns
-    /// `Some(flag)` when `wasm-opt` should optimize at that level, or `None` when disabled / `-O0`/`-O1` auto.
+    /// `Some(flag)` when `wasm-opt` should optimize at that level (`"-O2"` at `-O3` auto), or `None` when disabled / `-O0`..`-O2` auto.
     #[must_use]
     pub const fn resolve_binaryen_level_flag(
         self,
@@ -793,9 +793,8 @@ impl WasmOptMode {
         match self {
             Self::Disabled => None,
             Self::AutoByOptLevel => match driver_opt {
-                OptimizationLevel::O0 | OptimizationLevel::O1 => None,
-                OptimizationLevel::O2 => Some("-O2"),
-                OptimizationLevel::O3 => Some("-O3"),
+                OptimizationLevel::O0 | OptimizationLevel::O1 | OptimizationLevel::O2 => None,
+                OptimizationLevel::O3 => Some("-O2"),
             },
             Self::O2 => Some("-O2"),
             Self::O3 => Some("-O3"),

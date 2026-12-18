@@ -84,7 +84,7 @@ module Mutexed = struct
     | Failed of exn
 
   (** Synchronized cell combining a fast-path atomic state snapshot with an error-checking [Mutex.t]. *)
-  type !'a t = [ `Lazy_mutexed_t of 'a option ] = {
+  type !'a t = {
     mtx : Mutex.t;
     state : 'a state Atomic.t;
   }

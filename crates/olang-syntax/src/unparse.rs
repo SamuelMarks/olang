@@ -96,50 +96,292 @@ pub fn parse_and_unparse_interface(file: &Path, raw_source: &str) -> OlangResult
     unparse_interface(&unit)
 }
 
-/// Unparses a single [`StructItemId`] (terminated by `;;`, without trailing newline) alongside its [`olang_types::span::SourceSpan`].
+/// Unparses a single [`StructItemId`] without trailing `;;` or newline.
 ///
 /// # Arguments
 /// * `arena` - Shared [`AstArena`].
 /// * `id` - Target [`StructItemId`].
 ///
 /// # Returns
-/// Pair `(item_span, canonical_item_text)`.
+/// Canonical structure item text without `;;`.
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError::InvalidDomainValue`] if `id` or any child ID is out of bounds.
-pub(crate) fn unparse_single_struct_item(
+pub(crate) fn unparse_struct_item_no_semi(
     arena: &AstArena,
     id: StructItemId,
-) -> OlangResult<(olang_types::span::SourceSpan, String)> {
+) -> OlangResult<String> {
     let node = arena.get(id)?;
     let mut u = Unparser::new(arena);
     u.emit_struct_item_kind(&node.kind)?;
     u.emit_attrs(&node.attrs)?;
-    u.out.push_str(";;");
-    Ok((node.span, u.out))
+    Ok(u.out)
 }
 
-/// Unparses a single [`SigItemId`] (terminated by `;;`, without trailing newline) alongside its [`olang_types::span::SourceSpan`].
+/// Unparses a single [`SigItemId`] without trailing `;;` or newline.
 ///
 /// # Arguments
 /// * `arena` - Shared [`AstArena`].
 /// * `id` - Target [`SigItemId`].
 ///
 /// # Returns
-/// Pair `(item_span, canonical_item_text)`.
+/// Canonical signature item text without `;;`.
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError::InvalidDomainValue`] if `id` or any child ID is out of bounds.
-pub(crate) fn unparse_single_sig_item(
-    arena: &AstArena,
-    id: SigItemId,
-) -> OlangResult<(olang_types::span::SourceSpan, String)> {
+pub(crate) fn unparse_sig_item_no_semi(arena: &AstArena, id: SigItemId) -> OlangResult<String> {
     let node = arena.get(id)?;
     let mut u = Unparser::new(arena);
     u.emit_sig_item_kind(&node.kind)?;
     u.emit_attrs(&node.attrs)?;
-    u.out.push_str(";;");
-    Ok((node.span, u.out))
+    Ok(u.out)
+}
+
+/// Unparses a single [`ExprId`] fragment.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `id` - Target [`ExprId`].
+/// * `need_parens` - Whether compound expressions must be parenthesized.
+///
+/// # Returns
+/// Canonical expression fragment string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_expr_fragment(
+    arena: &AstArena,
+    id: ExprId,
+    need_parens: bool,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_expr(id, need_parens)?;
+    Ok(u.out)
+}
+
+/// Unparses a single [`PatId`] fragment.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `id` - Target [`PatId`].
+/// * `need_parens` - Whether compound patterns must be parenthesized.
+///
+/// # Returns
+/// Canonical pattern fragment string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_pat_fragment(
+    arena: &AstArena,
+    id: PatId,
+    need_parens: bool,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_pat(id, need_parens)?;
+    Ok(u.out)
+}
+
+/// Unparses the left-hand side (`pat params [: constraint]`) of a [`LetBinding`].
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `lb` - [`LetBinding`] whose header is formatted.
+///
+/// # Returns
+/// Canonical binding LHS string before `=`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_let_lhs_fragment(arena: &AstArena, lb: &LetBinding) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_let_binding_lhs(lb)?;
+    Ok(u.out)
+}
+
+/// Unparses trailing [`Attribute`]s (with leading space when non-empty).
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `attrs` - Slice of [`Attribute`]s.
+///
+/// # Returns
+/// Formatted attributes string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid payload IDs.
+pub(crate) fn unparse_attrs_fragment(arena: &AstArena, attrs: &[Attribute]) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_attrs(attrs)?;
+    Ok(u.out)
+}
+
+/// Unparses `fun p1 p2 [: ret_ty]` header before `->`.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `params` - Formal parameter slice.
+/// * `ret_ty` - Optional return [`TypeExprId`].
+///
+/// # Returns
+/// Formatted `fun ...` header string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_fun_header_fragment(
+    arena: &AstArena,
+    params: &[FuncParam],
+    ret_ty: Option<TypeExprId>,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.out.push_str("fun");
+    for p in params {
+        u.out.push(' ');
+        u.emit_func_param(p)?;
+    }
+    if let Some(rt) = ret_ty {
+        u.out.push_str(" : ");
+        u.emit_type(rt, true)?;
+    }
+    Ok(u.out)
+}
+
+/// Unparses a single [`ConstructorDecl`] without leading `| `.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `ctor` - [`ConstructorDecl`] to format.
+///
+/// # Returns
+/// Formatted constructor declaration string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid type IDs.
+pub(crate) fn unparse_ctor_decl_fragment(
+    arena: &AstArena,
+    ctor: &ConstructorDecl,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_constructor_decl(ctor)?;
+    Ok(u.out)
+}
+
+/// Unparses a single [`RecordFieldDecl`] without surrounding `{}` or `;`.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `rf` - [`RecordFieldDecl`] to format.
+///
+/// # Returns
+/// Formatted record field declaration string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid type IDs.
+pub(crate) fn unparse_record_field_decl_fragment(
+    arena: &AstArena,
+    rf: &RecordFieldDecl,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    if rf.mutable_flag == MutableFlag::Mutable {
+        u.out.push_str("mutable ");
+    }
+    u.out.push_str(rf.name.as_str());
+    u.out.push_str(" : ");
+    u.emit_type(rf.ty, false)?;
+    u.emit_attrs(&rf.attrs)?;
+    Ok(u.out)
+}
+
+/// Unparses a single [`ClassField`].
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `cf` - [`ClassField`] to format.
+///
+/// # Returns
+/// Formatted class field string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_class_field_fragment(
+    arena: &AstArena,
+    cf: &ClassField,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_class_field(cf)?;
+    Ok(u.out)
+}
+
+/// Unparses a single [`ClassSigField`].
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `csf` - [`ClassSigField`] to format.
+///
+/// # Returns
+/// Formatted class signature field string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_class_sig_field_fragment(
+    arena: &AstArena,
+    csf: &ClassSigField,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_class_sig_field(csf)?;
+    Ok(u.out)
+}
+
+/// Unparses a [`ModuleBinding`] header (`Name (P1) ... [: Sig]`) before `=`.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `mb` - [`ModuleBinding`] header.
+///
+/// # Returns
+/// Formatted module binding header string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid arena IDs.
+pub(crate) fn unparse_mod_binding_header(
+    arena: &AstArena,
+    mb: &ModuleBinding,
+) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    match &mb.name {
+        Some(up) => u.out.push_str(up.as_str()),
+        None => u.out.push('_'),
+    }
+    for fp in &mb.params {
+        u.out.push(' ');
+        u.emit_functor_param(fp)?;
+    }
+    if let Some(st) = mb.sig_ty {
+        u.out.push_str(" : ");
+        u.emit_mod_type(st)?;
+    }
+    Ok(u.out)
+}
+
+/// Unparses a [`TypeDecl`] header (`params name [= [private] manifest]`) before `kind`.
+///
+/// # Arguments
+/// * `arena` - Shared [`AstArena`].
+/// * `decl` - [`TypeDecl`] header.
+///
+/// # Returns
+/// Formatted type declaration header string.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError::InvalidDomainValue`] on invalid type IDs.
+pub(crate) fn unparse_type_decl_header(arena: &AstArena, decl: &TypeDecl) -> OlangResult<String> {
+    let mut u = Unparser::new(arena);
+    u.emit_type_params(&decl.params, false);
+    u.out.push_str(decl.name.as_str());
+    if let Some(m) = decl.manifest {
+        u.out.push_str(" = ");
+        u.emit_type(m, false)?;
+    }
+    Ok(u.out)
 }
 
 /// Stateful string builder traversing an [`AstArena`].
@@ -246,6 +488,9 @@ impl<'a> Unparser<'a> {
             ValueName::KeywordOp(kw) => {
                 let _ = write!(self.out, "( {} )", kw.as_str());
             }
+            ValueName::IndexOperator(iop) => {
+                let _ = write!(self.out, "( {} )", iop.canonical_name());
+            }
         }
     }
 
@@ -341,9 +586,39 @@ impl<'a> Unparser<'a> {
                 self.out.push(' ');
                 self.emit_expr(*e, false)?;
             }
+            AttrPayload::Structure(items) => {
+                self.out.push(' ');
+                for (idx, &id) in items.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push(' ');
+                    }
+                    let node = self.arena.get(id)?;
+                    self.emit_struct_item_kind(&node.kind)?;
+                    self.emit_attrs(&node.attrs)?;
+                    self.out.push_str(";;");
+                }
+            }
+            AttrPayload::Signature(items) => {
+                self.out.push(':');
+                for &id in items {
+                    self.out.push(' ');
+                    let node = self.arena.get(id)?;
+                    self.emit_sig_item_kind(&node.kind)?;
+                    self.emit_attrs(&node.attrs)?;
+                    self.out.push_str(";;");
+                }
+            }
             AttrPayload::Type(t) => {
                 self.out.push_str(": ");
                 self.emit_type(*t, false)?;
+            }
+            AttrPayload::Pattern { pat, guard } => {
+                self.out.push_str("? ");
+                self.emit_pat(*pat, false)?;
+                if let Some(g) = guard {
+                    self.out.push_str(" when ");
+                    self.emit_expr(*g, false)?;
+                }
             }
         }
         Ok(())
@@ -510,6 +785,12 @@ impl<'a> Unparser<'a> {
                 self.out.push_str("(module ");
                 self.emit_package_type(pkg)?;
                 self.out.push(')');
+            }
+            TypeExpr::Extension { name, payload } => {
+                self.out.push_str("[%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
             }
         }
         Ok(())
@@ -732,6 +1013,18 @@ impl<'a> Unparser<'a> {
                 self.out.push_str(".(");
                 self.emit_pat(*pat, false)?;
                 self.out.push(')');
+            }
+            Pattern::Attributed { pat, attrs } => {
+                self.out.push('(');
+                self.emit_pat(*pat, false)?;
+                self.emit_attrs(attrs)?;
+                self.out.push(')');
+            }
+            Pattern::Extension { name, payload } => {
+                self.out.push_str("[%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
             }
         }
         Ok(())
@@ -1032,14 +1325,14 @@ impl<'a> Unparser<'a> {
         Ok(())
     }
 
-    /// Emits a single [`LetBinding`].
+    /// Emits the left-hand side (`pat params [: constraint]`) of a [`LetBinding`].
     ///
     /// # Arguments
-    /// * `lb` - [`LetBinding`] to format.
+    /// * `lb` - [`LetBinding`] whose LHS is formatted.
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid arena IDs.
-    fn emit_let_binding(&mut self, lb: &LetBinding) -> OlangResult<()> {
+    fn emit_let_binding_lhs(&mut self, lb: &LetBinding) -> OlangResult<()> {
         self.emit_pat(lb.pat, !lb.params.is_empty())?;
         for param in &lb.params {
             self.out.push(' ');
@@ -1048,6 +1341,18 @@ impl<'a> Unparser<'a> {
         if let Some(tc) = &lb.ty_constraint {
             self.emit_let_constraint(tc)?;
         }
+        Ok(())
+    }
+
+    /// Emits a single [`LetBinding`].
+    ///
+    /// # Arguments
+    /// * `lb` - [`LetBinding`] to format.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on invalid arena IDs.
+    fn emit_let_binding(&mut self, lb: &LetBinding) -> OlangResult<()> {
+        self.emit_let_binding_lhs(lb)?;
         self.out.push_str(" = ");
         self.emit_expr(lb.expr, false)?;
         self.emit_attrs(&lb.attrs)?;
@@ -1152,12 +1457,20 @@ impl<'a> Unparser<'a> {
             }
             Expr::Index {
                 bracket,
+                op_module_path,
                 custom_op,
                 base,
                 indices,
                 assign,
             } => {
-                self.emit_index_expr(*bracket, custom_op.as_ref(), *base, indices, *assign)?;
+                self.emit_index_expr(
+                    *bracket,
+                    op_module_path.as_ref(),
+                    custom_op.as_ref(),
+                    *base,
+                    indices,
+                    *assign,
+                )?;
             }
             Expr::AtomicLoc { base, field } => self.emit_atomic_loc_expr(*base, field)?,
             Expr::Array { kind: arr_k, elems } => self.emit_array_expr(*arr_k, elems)?,
@@ -1708,10 +2021,11 @@ impl<'a> Unparser<'a> {
         Ok(())
     }
 
-    /// Emits `base.(i)` / `base.{i, j} <- rhs` indexing expressions.
+    /// Emits `base.(i)` / `base.M.%(i1; i2) <- rhs` indexing expressions.
     ///
     /// # Arguments
     /// * `bracket` - [`IndexBracket`].
+    /// * `op_module_path` - Optional module path qualifying the indexing operator.
     /// * `custom_op` - Optional custom indexing symbol.
     /// * `base` - Indexed container [`ExprId`].
     /// * `indices` - Index [`ExprId`]s.
@@ -1722,6 +2036,7 @@ impl<'a> Unparser<'a> {
     fn emit_index_expr(
         &mut self,
         bracket: IndexBracket,
+        op_module_path: Option<&ModPath>,
         custom_op: Option<&olang_types::compiler::OperatorIdent>,
         base: ExprId,
         indices: &[ExprId],
@@ -1729,6 +2044,10 @@ impl<'a> Unparser<'a> {
     ) -> OlangResult<()> {
         self.emit_expr(base, true)?;
         self.out.push('.');
+        if let Some(mp) = op_module_path {
+            self.emit_mod_path(mp);
+            self.out.push('.');
+        }
         if let Some(op) = custom_op {
             self.out.push_str(op.as_str());
         }
@@ -1737,10 +2056,15 @@ impl<'a> Unparser<'a> {
             IndexBracket::Bracket => ('[', ']'),
             IndexBracket::Brace => ('{', '}'),
         };
+        let idx_sep = if custom_op.is_some() || op_module_path.is_some() {
+            "; "
+        } else {
+            ", "
+        };
         self.out.push(l_br);
         for (idx, &ix) in indices.iter().enumerate() {
             if idx > 0 {
-                self.out.push_str(", ");
+                self.out.push_str(idx_sep);
             }
             self.emit_expr(ix, false)?;
         }
@@ -2088,6 +2412,17 @@ impl<'a> Unparser<'a> {
                 self.out.push_str(" = ");
                 self.emit_type(*t2, false)?;
             }
+            ClassField::FloatingAttr(attr) => self.emit_attribute(attr)?,
+            ClassField::Extension { name, payload } => {
+                self.out.push_str("[%%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
+            }
+            ClassField::Attributed { field, attrs } => {
+                self.emit_class_field(field)?;
+                self.emit_attrs(attrs)?;
+            }
         }
         Ok(())
     }
@@ -2134,6 +2469,7 @@ impl<'a> Unparser<'a> {
             Variance::Invariant => {}
             Variance::Covariant => self.out.push('+'),
             Variance::Contravariant => self.out.push('-'),
+            Variance::Bivariant => self.out.push_str("+-"),
         }
         if tp.injectivity == InjectivityFlag::Injective {
             self.out.push('!');
@@ -2170,41 +2506,7 @@ impl<'a> Unparser<'a> {
                 }
                 self.emit_type(m, false)?;
             }
-            match &d.kind {
-                TypeDeclKind::Abstract => {}
-                TypeDeclKind::Open => {
-                    self.out.push_str(" = ");
-                    if d.private_flag == PrivateFlag::Private {
-                        self.out.push_str("private ");
-                    }
-                    self.out.push_str("..");
-                }
-                TypeDeclKind::External(tag) => {
-                    self.out.push_str(" = external \"");
-                    for b in tag.as_str().bytes() {
-                        self.emit_escaped_byte(b, false);
-                    }
-                    self.out.push('"');
-                }
-                TypeDeclKind::Record(fields) => {
-                    self.out.push_str(" = ");
-                    if d.private_flag == PrivateFlag::Private {
-                        self.out.push_str("private ");
-                    }
-                    self.emit_record_field_decls(fields)?;
-                }
-                TypeDeclKind::Variant(ctors) => {
-                    self.out.push_str(" = ");
-                    if d.private_flag == PrivateFlag::Private {
-                        self.out.push_str("private ");
-                    }
-                    for c in ctors {
-                        self.out.push_str("| ");
-                        self.emit_constructor_decl(c)?;
-                        self.out.push(' ');
-                    }
-                }
-            }
+            self.emit_type_repr_suffix(d.private_flag, &d.kind)?;
             for &(lhs, rhs) in &d.constraints {
                 self.out.push_str(" constraint ");
                 self.emit_type(lhs, false)?;
@@ -2212,6 +2514,57 @@ impl<'a> Unparser<'a> {
                 self.emit_type(rhs, false)?;
             }
             self.emit_attrs(&d.attrs)?;
+        }
+        Ok(())
+    }
+
+    /// Emits the `= [private] kind` representation suffix of a [`TypeDecl`] or [`WithConstraint::TypeRebind`].
+    ///
+    /// # Arguments
+    /// * `private_flag` - [`PrivateFlag`] on the representation.
+    /// * `kind` - [`TypeDeclKind`] body.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on invalid type IDs.
+    fn emit_type_repr_suffix(
+        &mut self,
+        private_flag: PrivateFlag,
+        kind: &TypeDeclKind,
+    ) -> OlangResult<()> {
+        match kind {
+            TypeDeclKind::Abstract => {}
+            TypeDeclKind::Open => {
+                self.out.push_str(" = ");
+                if private_flag == PrivateFlag::Private {
+                    self.out.push_str("private ");
+                }
+                self.out.push_str("..");
+            }
+            TypeDeclKind::External(tag) => {
+                self.out.push_str(" = external \"");
+                for b in tag.as_str().bytes() {
+                    self.emit_escaped_byte(b, false);
+                }
+                self.out.push('"');
+            }
+            TypeDeclKind::Record(fields) => {
+                self.out.push_str(" = ");
+                if private_flag == PrivateFlag::Private {
+                    self.out.push_str("private ");
+                }
+                self.emit_record_field_decls(fields)?;
+            }
+            TypeDeclKind::Variant(ctors) => {
+                self.out.push_str(" = ");
+                if private_flag == PrivateFlag::Private {
+                    self.out.push_str("private ");
+                }
+                for c in ctors {
+                    self.out.push_str("| ");
+                    self.emit_constructor_decl(c)?;
+                    self.out.push(' ');
+                }
+            }
         }
         Ok(())
     }
@@ -2252,7 +2605,16 @@ impl<'a> Unparser<'a> {
         self.out.push_str(c.name.as_str());
         if let Some(ret) = c.gadt_ret {
             self.out.push_str(" : ");
-            if !c.vars.is_empty() {
+            if !c.explicit_type_vars.is_empty() {
+                self.out.push_str("type ");
+                for (idx, tv) in c.explicit_type_vars.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push(' ');
+                    }
+                    self.out.push_str(tv.as_str());
+                }
+                self.out.push_str(". ");
+            } else if !c.vars.is_empty() {
                 for (idx, v) in c.vars.iter().enumerate() {
                     if idx > 0 {
                         self.out.push(' ');
@@ -2342,6 +2704,7 @@ impl<'a> Unparser<'a> {
                 let synth = ConstructorDecl {
                     name: exn.name.clone(),
                     vars: Vec::new(),
+                    explicit_type_vars: Vec::new(),
                     args: args.clone(),
                     gadt_ret: *gadt_ret,
                     attrs: Vec::new(),
@@ -2447,6 +2810,12 @@ impl<'a> Unparser<'a> {
                 }
                 self.out.push(')');
             }
+            ModExpr::Extension { name, payload } => {
+                self.out.push_str("[%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
+            }
         }
         Ok(())
     }
@@ -2491,6 +2860,12 @@ impl<'a> Unparser<'a> {
                 self.out.push(')');
             }
             ModType::Alias(mp) => self.emit_mod_path(mp),
+            ModType::Extension { name, payload } => {
+                self.out.push_str("[%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
+            }
         }
         Ok(())
     }
@@ -2537,6 +2912,32 @@ impl<'a> Unparser<'a> {
                 self.emit_mod_path(path);
                 self.out.push_str(" := ");
                 self.emit_mod_path(target);
+            }
+            WithConstraint::TypeRebind {
+                params,
+                path,
+                manifest,
+                private_flag,
+                kind,
+            } => {
+                self.out.push_str("type ");
+                self.emit_type_params(params, false);
+                self.emit_qual_lower(path);
+                self.out.push_str(" = ");
+                self.emit_type(*manifest, false)?;
+                self.emit_type_repr_suffix(*private_flag, kind)?;
+            }
+            WithConstraint::ModuleTypeEq { path, sig_ty } => {
+                self.out.push_str("module type ");
+                self.emit_qual_mod_type(path);
+                self.out.push_str(" = ");
+                self.emit_mod_type(*sig_ty)?;
+            }
+            WithConstraint::ModuleTypeSubst { path, sig_ty } => {
+                self.out.push_str("module type ");
+                self.emit_qual_mod_type(path);
+                self.out.push_str(" := ");
+                self.emit_mod_type(*sig_ty)?;
             }
         }
         Ok(())
@@ -2651,6 +3052,12 @@ impl<'a> Unparser<'a> {
                 self.emit_class_type(*class_ty)?;
                 self.out.push(')');
             }
+            ClassExpr::Extension { name, payload } => {
+                self.out.push_str("[%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
+            }
         }
         Ok(())
     }
@@ -2687,52 +3094,7 @@ impl<'a> Unparser<'a> {
                 }
                 for f in fields {
                     self.out.push(' ');
-                    match f {
-                        ClassSigField::Inherit(ct) => {
-                            self.out.push_str("inherit ");
-                            self.emit_class_type(*ct)?;
-                        }
-                        ClassSigField::Val {
-                            mutable_flag,
-                            virtual_flag,
-                            name,
-                            ty,
-                        } => {
-                            self.out.push_str("val ");
-                            if *mutable_flag == MutableFlag::Mutable {
-                                self.out.push_str("mutable ");
-                            }
-                            if *virtual_flag == VirtualFlag::Virtual {
-                                self.out.push_str("virtual ");
-                            }
-                            self.out.push_str(name.as_str());
-                            self.out.push_str(" : ");
-                            self.emit_type(*ty, false)?;
-                        }
-                        ClassSigField::Method {
-                            private_flag,
-                            virtual_flag,
-                            name,
-                            ty,
-                        } => {
-                            self.out.push_str("method ");
-                            if *private_flag == PrivateFlag::Private {
-                                self.out.push_str("private ");
-                            }
-                            if *virtual_flag == VirtualFlag::Virtual {
-                                self.out.push_str("virtual ");
-                            }
-                            self.out.push_str(name.as_str());
-                            self.out.push_str(" : ");
-                            self.emit_type(*ty, false)?;
-                        }
-                        ClassSigField::Constraint(t1, t2) => {
-                            self.out.push_str("constraint ");
-                            self.emit_type(*t1, false)?;
-                            self.out.push_str(" = ");
-                            self.emit_type(*t2, false)?;
-                        }
-                    }
+                    self.emit_class_sig_field(f)?;
                 }
                 self.out.push_str(" end");
             }
@@ -2756,6 +3118,80 @@ impl<'a> Unparser<'a> {
                 self.emit_type(*domain, true)?;
                 self.out.push_str(" -> ");
                 self.emit_class_type(*codomain)?;
+            }
+            ClassType::Extension { name, payload } => {
+                self.out.push_str("[%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
+            }
+        }
+        Ok(())
+    }
+
+    /// Emits a single [`ClassSigField`].
+    ///
+    /// # Arguments
+    /// * `f` - [`ClassSigField`] to format.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError`] on invalid arena IDs.
+    fn emit_class_sig_field(&mut self, f: &ClassSigField) -> OlangResult<()> {
+        match f {
+            ClassSigField::Inherit(ct) => {
+                self.out.push_str("inherit ");
+                self.emit_class_type(*ct)?;
+            }
+            ClassSigField::Val {
+                mutable_flag,
+                virtual_flag,
+                name,
+                ty,
+            } => {
+                self.out.push_str("val ");
+                if *mutable_flag == MutableFlag::Mutable {
+                    self.out.push_str("mutable ");
+                }
+                if *virtual_flag == VirtualFlag::Virtual {
+                    self.out.push_str("virtual ");
+                }
+                self.out.push_str(name.as_str());
+                self.out.push_str(" : ");
+                self.emit_type(*ty, false)?;
+            }
+            ClassSigField::Method {
+                private_flag,
+                virtual_flag,
+                name,
+                ty,
+            } => {
+                self.out.push_str("method ");
+                if *private_flag == PrivateFlag::Private {
+                    self.out.push_str("private ");
+                }
+                if *virtual_flag == VirtualFlag::Virtual {
+                    self.out.push_str("virtual ");
+                }
+                self.out.push_str(name.as_str());
+                self.out.push_str(" : ");
+                self.emit_type(*ty, false)?;
+            }
+            ClassSigField::Constraint(t1, t2) => {
+                self.out.push_str("constraint ");
+                self.emit_type(*t1, false)?;
+                self.out.push_str(" = ");
+                self.emit_type(*t2, false)?;
+            }
+            ClassSigField::FloatingAttr(attr) => self.emit_attribute(attr)?,
+            ClassSigField::Extension { name, payload } => {
+                self.out.push_str("[%%");
+                self.out.push_str(name.as_str());
+                self.emit_attr_payload(payload)?;
+                self.out.push(']');
+            }
+            ClassSigField::Attributed { field, attrs } => {
+                self.emit_class_sig_field(field)?;
+                self.emit_attrs(attrs)?;
             }
         }
         Ok(())
@@ -3099,7 +3535,9 @@ fn pat_needs_parens(kind: &Pattern) -> bool {
         | Pattern::Constraint { .. }
         | Pattern::TypeDispatch(_)
         | Pattern::UnpackModule { .. }
-        | Pattern::Open { .. } => false,
+        | Pattern::Open { .. }
+        | Pattern::Attributed { .. }
+        | Pattern::Extension { .. } => false,
     }
 }
 
@@ -3110,7 +3548,7 @@ fn pat_needs_parens(kind: &Pattern) -> bool {
 ///
 /// # Returns
 /// `true` if `kind` requires `( ... )` when nested as an argument or operand.
-const fn expr_needs_parens(kind: &Expr) -> bool {
+pub(crate) const fn expr_needs_parens(kind: &Expr) -> bool {
     match kind {
         Expr::Ident(_)
         | Expr::Constant(_)

@@ -1,7 +1,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)
-(** Clean-room OCaml 5.5.2 standard library module: [CamlinternalFormatBasics] — compiler-internal
-    implementation of GADT format-string type witnesses, relational type erasure, and typed
-    format concatenation. *)
+(** Clean-room OCaml 5.5.2 standard library module: [CamlinternalFormatBasics] — recursive GADT
+    format-string type witnesses ([fmt], [fmtty_rel], [format6]), relational witness erasure, and
+    typed polymorphic-recursive format concatenation. *)
 
 (** Alignment mode for padded conversions (`-` left, default right, `0` zero-padded). *)
 type padty =
@@ -53,15 +53,34 @@ type float_conv = {
 (** 256-bit character set bitmap encoded as a 32-byte string for [Scanf] `%[...]` classes. *)
 type char_set = string
 
-(** Static or omitted field-width padding specification. *)
-type padding =
-  | No_padding
-  | Lit_padding of padty * int
+(** [Scanf] input stream counter selector (`%l` line, `%n` char, `%N`/`%L` token). *)
+type counter =
+  | Line_counter
+  | Char_counter
+  | Token_counter
 
-(** Static or omitted precision specification. *)
-type precision =
-  | No_precision
-  | Lit_precision of int
+(** GADT field-width padding specification (`No_padding`, static `Lit_padding`, or `%*` `Arg_padding`). *)
+type ('a, 'b) padding =
+  | No_padding : ('a, 'a) padding
+  | Lit_padding : padty * int -> ('a, 'a) padding
+  | Arg_padding : padty -> (int -> 'a, 'a) padding
+
+(** Optional static padding width for `%_` ignored conversions. *)
+type pad_option = int option
+
+(** GADT precision specification (`No_precision`, static `Lit_precision`, or `%.*` `Arg_precision`). *)
+type ('a, 'b) precision =
+  | No_precision : ('a, 'a) precision
+  | Lit_precision : int -> ('a, 'a) precision
+  | Arg_precision : (int -> 'a, 'a) precision
+
+(** Optional static precision count for `%_` ignored conversions. *)
+type prec_option = int option
+
+(** GADT arity witness for custom formatters (`Custom`). *)
+type ('a, 'b, 'c) custom_arity =
+  | Custom_zero : ('a, string, 'a) custom_arity
+  | Custom_succ : ('a, 'b, 'c) custom_arity -> ('a, 'x -> 'b, 'x -> 'c) custom_arity
 
 (** Oppen pretty-printing box layout discipline for [Format] `@[...` directives. *)
 type block_type =
@@ -85,171 +104,245 @@ type formatting_lit =
   | Escaped_percent
   | Scan_indic of char
 
-(** Erased runtime format node backing a typed {!fmt} witness. *)
-type fmt_node =
-  | Node_char
-  | Node_string of padding
-  | Node_int of int_conv * padding * precision
-  | Node_int32 of int_conv * padding * precision
-  | Node_nativeint of int_conv * padding * precision
-  | Node_int64 of int_conv * padding * precision
-  | Node_float of float_conv * padding * precision
-  | Node_bool of padding
-  | Node_flush
-  | Node_string_lit of string
-  | Node_char_lit of char
-  | Node_formatting_lit of formatting_lit
-  | Node_open_box of string
-  | Node_open_tag of string
-  | Node_alpha
-  | Node_theta
+(** Compound box/tag opening directives carrying their header {!format6} AST. *)
+type ('a, 'b, 'c, 'd, 'e, 'f) formatting_gen =
+  | Open_tag : ('a, 'b, 'c, 'd, 'e, 'f) format6 -> ('a, 'b, 'c, 'd, 'e, 'f) formatting_gen
+  | Open_box : ('a, 'b, 'c, 'd, 'e, 'f) format6 -> ('a, 'b, 'c, 'd, 'e, 'f) formatting_gen
 
-(** Internal GADT witness verifying relational format-type composition in the compiler. *)
-type ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) gadt_fmtty_rel =
-  | GChar_ty :
-      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) gadt_fmtty_link ->
-      (char -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, char -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) gadt_fmtty_rel
-  | GEnd_of_fmtty : ('f1, 'b1, 'c1, 'd1, 'd1, 'f1, 'f2, 'b2, 'c2, 'd2, 'd2, 'f2) gadt_fmtty_rel
-
-(** Single-field record link continuing an internal {!gadt_fmtty_rel} chain. *)
-and ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) gadt_fmtty_link = {
-  grel_next : ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) gadt_fmtty_rel;
-}
-
-(** Counts the arity of an internal {!gadt_fmtty_rel} witness via GADT polymorphic recursion. *)
-let rec gadt_rel_arity :
-    type a1 b1 c1 d1 e1 f1 a2 b2 c2 d2 e2 f2.
-    (a1, b1, c1, d1, e1, f1, a2, b2, c2, d2, e2, f2) gadt_fmtty_rel -> int = function
-  | GEnd_of_fmtty -> 0
-  | GChar_ty link -> 1 + gadt_rel_arity link.grel_next
-
-(** Relational type-equality witness relating two 6-parameter format type signatures. *)
-type ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel =
-  ('a1 -> 'b1 -> 'c1 -> 'd1 -> 'e1 -> 'f1 -> 'a2 -> 'b2 -> 'c2 -> 'd2 -> 'e2 -> 'f2 -> unit) option * int
+(** Relational type-equality GADT relating two 6-parameter format type signatures. *)
+and ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel =
+  | Char_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (char -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, char -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | String_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (string -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, string -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Int_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (int -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, int -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Int32_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (int32 -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, int32 -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Nativeint_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (nativeint -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, nativeint -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Int64_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (int64 -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, int64 -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Float_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (float -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, float -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Bool_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (bool -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, bool -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Format_arg_ty :
+      ('g, 'h, 'i, 'j, 'k, 'l) fmtty *
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (('g, 'h, 'i, 'j, 'k, 'l) format6 -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1,
+       ('g, 'h, 'i, 'j, 'k, 'l) format6 -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Format_subst_ty :
+      ('g, 'h, 'i, 'j, 'k, 'l, 'g1, 'b1, 'c1, 'j1, 'd1, 'a1) fmtty_rel *
+      ('g, 'h, 'i, 'j, 'k, 'l, 'g2, 'b2, 'c2, 'j2, 'd2, 'a2) fmtty_rel *
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (('g, 'h, 'i, 'j, 'k, 'l) format6 -> 'g1, 'b1, 'c1, 'j1, 'e1, 'f1,
+       ('g, 'h, 'i, 'j, 'k, 'l) format6 -> 'g2, 'b2, 'c2, 'j2, 'e2, 'f2) fmtty_rel
+  | Alpha_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (('b1 -> 'x -> 'c1) -> 'x -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1,
+       ('b2 -> 'x -> 'c2) -> 'x -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Theta_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      (('b1 -> 'c1) -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1,
+       ('b2 -> 'c2) -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Any_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      ('x -> 'a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'x -> 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel
+  | Reader_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      ('x -> 'a1, 'b1, 'c1, ('b1 -> 'x) -> 'd1, 'e1, 'f1,
+       'x -> 'a2, 'b2, 'c2, ('b2 -> 'x) -> 'd2, 'e2, 'f2) fmtty_rel
+  | Ignored_reader_ty :
+      ('a1, 'b1, 'c1, 'd1, 'e1, 'f1, 'a2, 'b2, 'c2, 'd2, 'e2, 'f2) fmtty_rel ->
+      ('a1, 'b1, 'c1, ('b1 -> 'x) -> 'd1, 'e1, 'f1,
+       'a2, 'b2, 'c2, ('b2 -> 'x) -> 'd2, 'e2, 'f2) fmtty_rel
+  | End_of_fmtty :
+      ('f1, 'b1, 'c1, 'd1, 'd1, 'f1, 'f2, 'b2, 'c2, 'd2, 'd2, 'f2) fmtty_rel
 
 (** Six-parameter symmetric format-type witness abbreviation. *)
-type ('a, 'b, 'c, 'd, 'e, 'f) fmtty =
-  ('a -> 'b -> 'c -> 'd -> 'e -> 'f -> 'a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * int
+and ('a, 'b, 'c, 'd, 'e, 'f) fmtty =
+  ('a, 'b, 'c, 'd, 'e, 'f, 'a, 'b, 'c, 'd, 'e, 'f) fmtty_rel
 
-(** Typed 6-parameter format witness pairing phantom argument/return types with serialized directive tags. *)
-type ('a, 'b, 'c, 'd, 'e, 'f) fmt =
-  ('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list
+(** Ignored `%_` conversion payload GADT (`CamlinternalFormatBasics.ignored`). *)
+and ('a, 'b, 'c, 'd, 'e, 'f) ignored =
+  | Ignored_char : ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_caml_char : ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_string : pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_caml_string : pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_int : int_conv * pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_int32 : int_conv * pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_nativeint : int_conv * pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_int64 : int_conv * pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_float : pad_option * prec_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_bool : pad_option -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_format_arg :
+      pad_option * ('g, 'h, 'i, 'j, 'k, 'l) fmtty -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_format_subst :
+      pad_option * ('a, 'b, 'c, 'd, 'e, 'f) fmtty -> ('a, 'b, 'c, 'd, 'e, 'f) ignored
+  | Ignored_reader : ('a, 'b, 'c, ('b -> 'x) -> 'd, 'd, 'a) ignored
+  | Ignored_scan_char_set : pad_option * char_set -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_scan_get_counter : counter -> ('a, 'b, 'c, 'd, 'd, 'a) ignored
+  | Ignored_scan_next_char : ('a, 'b, 'c, 'd, 'd, 'a) ignored
 
-(** Six-parameter format value pairing a typed {!fmt} witness with its canonical source text. *)
-type ('a, 'b, 'c, 'd, 'e, 'f) format6 =
-  (('a -> 'b -> 'c -> 'd -> 'e -> 'f -> unit) option * string list) * string
+(** Recursive typed 6-parameter format GADT constructor tree (`CamlinternalFormatBasics.fmt`). *)
+and ('a, 'b, 'c, 'd, 'e, 'f) fmt =
+  | Char : ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (char -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Caml_char : ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (char -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | String :
+      ('x, string -> 'a) padding * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Caml_string :
+      ('x, string -> 'a) padding * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Int :
+      int_conv * ('x, 'y) padding * ('y, int -> 'a) precision * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Int32 :
+      int_conv * ('x, 'y) padding * ('y, int32 -> 'a) precision * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Nativeint :
+      int_conv * ('x, 'y) padding * ('y, nativeint -> 'a) precision * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Int64 :
+      int_conv * ('x, 'y) padding * ('y, int64 -> 'a) precision * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Float :
+      float_conv * ('x, 'y) padding * ('y, float -> 'a) precision * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Bool :
+      ('x, bool -> 'a) padding * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('x, 'b, 'c, 'd, 'e, 'f) fmt
+  | Flush : ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('a, 'b, 'c, 'd, 'e, 'f) fmt
+  | String_literal : string * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Char_literal : char * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Format_arg :
+      pad_option * ('g, 'h, 'i, 'j, 'k, 'l) fmtty * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      (('g, 'h, 'i, 'j, 'k, 'l) format6 -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Format_subst :
+      pad_option *
+      ('g, 'h, 'i, 'j, 'k, 'l, 'g2, 'b, 'c, 'j2, 'd, 'a) fmtty_rel *
+      ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      (('g, 'h, 'i, 'j, 'k, 'l) format6 -> 'g2, 'b, 'c, 'j2, 'e, 'f) fmt
+  | Alpha :
+      ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (('b -> 'x -> 'c) -> 'x -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Theta :
+      ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (('b -> 'c) -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Formatting_lit :
+      formatting_lit * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Formatting_gen :
+      ('a1, 'b, 'c, 'd1, 'e1, 'f1) formatting_gen * ('f1, 'b, 'c, 'e1, 'e2, 'f2) fmt ->
+      ('a1, 'b, 'c, 'd1, 'e2, 'f2) fmt
+  | Reader :
+      ('a, 'b, 'c, 'd, 'e, 'f) fmt -> ('x -> 'a, 'b, 'c, ('b -> 'x) -> 'd, 'e, 'f) fmt
+  | Scan_char_set :
+      pad_option * char_set * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (string -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Scan_get_counter :
+      counter * ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (int -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Scan_next_char :
+      ('a, 'b, 'c, 'd, 'e, 'f) fmt -> (char -> 'a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Ignored_param :
+      ('a, 'b, 'c, 'd, 'y, 'x) ignored * ('x, 'b, 'c, 'y, 'e, 'f) fmt ->
+      ('a, 'b, 'c, 'd, 'e, 'f) fmt
+  | Custom :
+      ('a, 'x, 'y) custom_arity * (unit -> 'x) * ('a, 'b, 'c, 'd, 'e, 'f) fmt ->
+      ('y, 'b, 'c, 'd, 'e, 'f) fmt
+  | End_of_format : ('f, 'b, 'c, 'e, 'e, 'f) fmt
 
-(** Appends two directive tag lists tail-recursively. *)
-let append_nodes (xs : string list) (ys : string list) : string list =
-  let rec rev_acc (acc : string list) (rem : string list) : string list =
-    match rem with
-    | [] -> acc
-    | h :: t -> rev_acc (h :: acc) t
-  in
-  let rev_xs = rev_acc [] xs in
-  rev_acc ys rev_xs
+(** Six-parameter format value pairing a typed {!fmt} GADT tree with its canonical source string. *)
+and ('a, 'b, 'c, 'd, 'e, 'f) format6 =
+  | Format of ('a, 'b, 'c, 'd, 'e, 'f) fmt * string
 
-(** Encodes a {!fmt_node} into its canonical descriptor tag string. *)
-let tag_of_node (node : fmt_node) : string =
-  match node with
-  | Node_char -> "%c"
-  | Node_string _ -> "%s"
-  | Node_int _ -> "%d"
-  | Node_int32 _ -> "%ld"
-  | Node_nativeint _ -> "%nd"
-  | Node_int64 _ -> "%Ld"
-  | Node_float _ -> "%f"
-  | Node_bool _ -> "%B"
-  | Node_flush -> "%!"
-  | Node_string_lit s -> s
-  | Node_char_lit _ -> "c"
-  | Node_formatting_lit _ -> "@"
-  | Node_open_box s -> "@[" ^ s
-  | Node_open_tag s -> "@{" ^ s
-  | Node_alpha -> "%a"
-  | Node_theta -> "%t"
+(** [erase_rel rel] projects the left-hand type indices of [rel] into a symmetric {!fmtty} witness.
+    @param rel Relational format-type GADT witness.
+    @return Symmetric 6-parameter {!fmtty} witness. *)
+let rec erase_rel :
+    type a b c d e f g h i j k l.
+    (a, b, c, d, e, f, g, h, i, j, k, l) fmtty_rel -> (a, b, c, d, e, f) fmtty = function
+  | End_of_fmtty -> End_of_fmtty
+  | Char_ty rest -> Char_ty (erase_rel rest)
+  | String_ty rest -> String_ty (erase_rel rest)
+  | Int_ty rest -> Int_ty (erase_rel rest)
+  | Int32_ty rest -> Int32_ty (erase_rel rest)
+  | Nativeint_ty rest -> Nativeint_ty (erase_rel rest)
+  | Int64_ty rest -> Int64_ty (erase_rel rest)
+  | Float_ty rest -> Float_ty (erase_rel rest)
+  | Bool_ty rest -> Bool_ty (erase_rel rest)
+  | Format_arg_ty (ty, rest) -> Format_arg_ty (ty, erase_rel rest)
+  | Format_subst_ty (ty1, _ty2, rest) -> Format_subst_ty (ty1, ty1, erase_rel rest)
+  | Alpha_ty rest -> Alpha_ty (erase_rel rest)
+  | Theta_ty rest -> Theta_ty (erase_rel rest)
+  | Any_ty rest -> Any_ty (erase_rel rest)
+  | Reader_ty rest -> Reader_ty (erase_rel rest)
+  | Ignored_reader_ty rest -> Ignored_reader_ty (erase_rel rest)
 
-(** Terminal empty relational format-type witness. *)
-let end_of_fmtty () = (None, gadt_rel_arity GEnd_of_fmtty)
+(** [concat_fmtty rel1 rel2] concatenates two relational format-type GADT witnesses sequentially.
+    @param rel1 Prefix relational witness.
+    @param rel2 Suffix relational witness.
+    @return Composed relational witness. *)
+let rec concat_fmtty :
+    type g1 b1 c1 j1 d1 a1 g2 b2 c2 j2 d2 a2 e1 e2 f1 f2.
+    (g1, b1, c1, j1, d1, a1, g2, b2, c2, j2, d2, a2) fmtty_rel ->
+    (a1, b1, c1, d1, e1, f1, a2, b2, c2, d2, e2, f2) fmtty_rel ->
+    (g1, b1, c1, j1, e1, f1, g2, b2, c2, j2, e2, f2) fmtty_rel =
+ fun rel1 rel2 ->
+  match rel1 with
+  | End_of_fmtty -> rel2
+  | Char_ty rest -> Char_ty (concat_fmtty rest rel2)
+  | String_ty rest -> String_ty (concat_fmtty rest rel2)
+  | Int_ty rest -> Int_ty (concat_fmtty rest rel2)
+  | Int32_ty rest -> Int32_ty (concat_fmtty rest rel2)
+  | Nativeint_ty rest -> Nativeint_ty (concat_fmtty rest rel2)
+  | Int64_ty rest -> Int64_ty (concat_fmtty rest rel2)
+  | Float_ty rest -> Float_ty (concat_fmtty rest rel2)
+  | Bool_ty rest -> Bool_ty (concat_fmtty rest rel2)
+  | Format_arg_ty (ty, rest) -> Format_arg_ty (ty, concat_fmtty rest rel2)
+  | Format_subst_ty (ty1, ty2, rest) -> Format_subst_ty (ty1, ty2, concat_fmtty rest rel2)
+  | Alpha_ty rest -> Alpha_ty (concat_fmtty rest rel2)
+  | Theta_ty rest -> Theta_ty (concat_fmtty rest rel2)
+  | Any_ty rest -> Any_ty (concat_fmtty rest rel2)
+  | Reader_ty rest -> Reader_ty (concat_fmtty rest rel2)
+  | Ignored_reader_ty rest -> Ignored_reader_ty (concat_fmtty rest rel2)
 
-(** Prepends a [char] argument requirement onto a relational format-type witness. *)
-let char_fmtty (_, n) = (None, n + 1)
-
-(** Prepends a [string] argument requirement onto a relational format-type witness. *)
-let string_fmtty (_, n) = (None, n + 1)
-
-(** Prepends an [int] argument requirement onto a relational format-type witness. *)
-let int_fmtty (_, n) = (None, n + 1)
-
-(** Prepends a [float] argument requirement onto a relational format-type witness. *)
-let float_fmtty (_, n) = (None, n + 1)
-
-(** Prepends a [bool] argument requirement onto a relational format-type witness. *)
-let bool_fmtty (_, n) = (None, n + 1)
-
-(** [erase_rel rel] projects the left-hand type indices of [rel] into a symmetric {!fmtty} witness. *)
-let erase_rel (_, n) = (None, n)
-
-(** [concat_fmtty rel1 rel2] concatenates two relational format-type witnesses sequentially. *)
-let concat_fmtty (_, n1) (_, n2) = (None, n1 + n2)
-
-(** Terminal empty format AST witness (`""`). *)
-let end_of_format () = (None, [])
-
-(** Constructs a `%c` character format AST node. *)
-let char_fmt (_, nodes) = (None, tag_of_node (Node_char) :: nodes)
-
-(** Constructs a padded `%s` string format AST node. *)
-let string_fmt (pad : padding) (_, nodes) = (None, tag_of_node (Node_string pad) :: nodes)
-
-(** Constructs an integer format AST node. *)
-let int_fmt (conv : int_conv) (pad : padding) (prec : precision) (_, nodes) =
-  (None, tag_of_node (Node_int (conv, pad, prec)) :: nodes)
-
-(** Constructs a 32-bit integer format AST node. *)
-let int32_fmt (conv : int_conv) (pad : padding) (prec : precision) (_, nodes) =
-  (None, tag_of_node (Node_int32 (conv, pad, prec)) :: nodes)
-
-(** Constructs a native-width integer format AST node. *)
-let nativeint_fmt (conv : int_conv) (pad : padding) (prec : precision) (_, nodes) =
-  (None, tag_of_node (Node_nativeint (conv, pad, prec)) :: nodes)
-
-(** Constructs a 64-bit integer format AST node. *)
-let int64_fmt (conv : int_conv) (pad : padding) (prec : precision) (_, nodes) =
-  (None, tag_of_node (Node_int64 (conv, pad, prec)) :: nodes)
-
-(** Constructs a floating-point format AST node. *)
-let float_fmt (conv : float_conv) (pad : padding) (prec : precision) (_, nodes) =
-  (None, tag_of_node (Node_float (conv, pad, prec)) :: nodes)
-
-(** Constructs a boolean format AST node. *)
-let bool_fmt (pad : padding) (_, nodes) = (None, tag_of_node (Node_bool pad) :: nodes)
-
-(** Constructs a `%!` flush format AST node. *)
-let flush_fmt (_, nodes) = (None, tag_of_node (Node_flush) :: nodes)
-
-(** Constructs a constant string-literal format AST node. *)
-let string_literal_fmt (lit : string) (_, nodes) =
-  (None, tag_of_node (Node_string_lit lit) :: nodes)
-
-(** Constructs a constant single-character format AST node. *)
-let char_literal_fmt (ch : char) (_, nodes) = (None, tag_of_node (Node_char_lit ch) :: nodes)
-
-(** Constructs an Oppen pretty-printing literal format AST node. *)
-let formatting_lit_fmt (flit : formatting_lit) (_, nodes) =
-  (None, tag_of_node (Node_formatting_lit flit) :: nodes)
-
-(** Constructs an `@[` pretty-printing box-opening format AST node. *)
-let open_box_fmt (_, raw) (_, nodes) = (None, tag_of_node (Node_open_box raw) :: nodes)
-
-(** Constructs an `@{` semantic-tag-opening format AST node. *)
-let open_tag_fmt (_, raw) (_, nodes) = (None, tag_of_node (Node_open_tag raw) :: nodes)
-
-(** Constructs a `%a` custom two-argument printer format AST node. *)
-let alpha_fmt (_, nodes) = (None, tag_of_node (Node_alpha) :: nodes)
-
-(** Constructs a `%t` custom thunk printer format AST node. *)
-let theta_fmt (_, nodes) = (None, tag_of_node (Node_theta) :: nodes)
-
-(** [concat_fmt fmt1 fmt2] concatenates two typed format AST witnesses (`^^`). *)
-let concat_fmt (_, n1) (_, n2) = (None, append_nodes n1 n2)
+(** [concat_fmt fmt1 fmt2] concatenates two typed {!fmt} GADT trees (`^^` operator).
+    @param fmt1 Prefix format GADT tree.
+    @param fmt2 Suffix format GADT tree.
+    @return Concatenated format GADT tree. *)
+let rec concat_fmt :
+    type a b c d e f g h.
+    (a, b, c, d, e, f) fmt ->
+    (f, b, c, e, g, h) fmt ->
+    (a, b, c, d, g, h) fmt =
+ fun fmt1 fmt2 ->
+  match fmt1 with
+  | End_of_format -> fmt2
+  | Char rest -> Char (concat_fmt rest fmt2)
+  | Caml_char rest -> Caml_char (concat_fmt rest fmt2)
+  | String (pad, rest) -> String (pad, concat_fmt rest fmt2)
+  | Caml_string (pad, rest) -> Caml_string (pad, concat_fmt rest fmt2)
+  | Int (conv, pad, prec, rest) -> Int (conv, pad, prec, concat_fmt rest fmt2)
+  | Int32 (conv, pad, prec, rest) -> Int32 (conv, pad, prec, concat_fmt rest fmt2)
+  | Nativeint (conv, pad, prec, rest) -> Nativeint (conv, pad, prec, concat_fmt rest fmt2)
+  | Int64 (conv, pad, prec, rest) -> Int64 (conv, pad, prec, concat_fmt rest fmt2)
+  | Float (conv, pad, prec, rest) -> Float (conv, pad, prec, concat_fmt rest fmt2)
+  | Bool (pad, rest) -> Bool (pad, concat_fmt rest fmt2)
+  | Flush rest -> Flush (concat_fmt rest fmt2)
+  | String_literal (lit, rest) -> String_literal (lit, concat_fmt rest fmt2)
+  | Char_literal (ch, rest) -> Char_literal (ch, concat_fmt rest fmt2)
+  | Format_arg (pad, ty, rest) -> Format_arg (pad, ty, concat_fmt rest fmt2)
+  | Format_subst (pad, ty, rest) -> Format_subst (pad, ty, concat_fmt rest fmt2)
+  | Alpha rest -> Alpha (concat_fmt rest fmt2)
+  | Theta rest -> Theta (concat_fmt rest fmt2)
+  | Formatting_lit (flit, rest) -> Formatting_lit (flit, concat_fmt rest fmt2)
+  | Formatting_gen (fgen, rest) -> Formatting_gen (fgen, concat_fmt rest fmt2)
+  | Reader rest -> Reader (concat_fmt rest fmt2)
+  | Scan_char_set (width_opt, cset, rest) -> Scan_char_set (width_opt, cset, concat_fmt rest fmt2)
+  | Scan_get_counter (cnt, rest) -> Scan_get_counter (cnt, concat_fmt rest fmt2)
+  | Scan_next_char rest -> Scan_next_char (concat_fmt rest fmt2)
+  | Ignored_param (ign, rest) -> Ignored_param (ign, concat_fmt rest fmt2)
+  | Custom (arity, fn, rest) -> Custom (arity, fn, concat_fmt rest fmt2)

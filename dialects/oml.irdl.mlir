@@ -357,6 +357,14 @@ irdl.dialect @oml {
     irdl.results()
   }
 
+  /// Reads and clears the domain-rooted caught exception packet on inline trap unwind.
+  irdl.operation @caught_exn {
+    %ds = irdl.base @oml::@domain_state
+    %v = irdl.base @oml::@value
+    irdl.operands(domain: %ds)
+    irdl.results(exn_val: %v)
+  }
+
   /// Unwinds to the nearest installed exception handler on `domain` with `exn_val` (`caml_raise`).
   irdl.operation @raise_value {
     %ds = irdl.base @oml::@domain_state

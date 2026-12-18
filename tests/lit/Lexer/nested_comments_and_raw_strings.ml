@@ -4,7 +4,7 @@
    RUN: %olang_fc1 -dump-tokens %s | %FileCheck %s
 *)
 
-(* Outer comment (* nested comment with "unterminated quote and *) still outer *)
+(* Outer comment (* nested comment with "*) inside string" *) still outer *)
 (*
    CHECK: IDENT(raw_plain)
    CHECK: RAW_STRING(delim=,len=30)

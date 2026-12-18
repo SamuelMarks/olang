@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use olang_error::{OlangError, OlangResult};
 
 use crate::arch::{HostFiberArchPort, MIN_FIBER_STACK_BYTES};
-use crate::domain::DomainOutcome;
+use crate::domain::{CamlDomainState, DomainId, DomainOutcome};
 use crate::gc_minor::{FiberRootRole, FiberStackRoots, StackFrameActivation};
 use crate::ports::{ArenaRegion, FiberArchPort, HostMemoryPort, OsMemoryPort, StackContextId};
 use crate::value::RuntimeValue;
@@ -1340,5 +1340,264 @@ impl Drop for NativeCoroutineHost {
         let _ = self.arch.destroy_context(self.child_ctx);
         // SAFETY: `NativeCoroutineHost` is dropping with exclusive `&mut self`, so `child_stack` is idle.
         let _ = unsafe { self.memory.release_arena(self.child_stack) };
+    }
+}
+
+/// Default initial dynamically grown fiber segment capacity in bytes (`2,048` bytes = `256` words).
+pub const DYNAMIC_2KIB_FIBER_BYTES: usize = 2048;
+
+/// Phantom typestate marker for a suspended continuation awaiting one-shot claim in the global registry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unclaimed;
+
+/// Phantom typestate marker for a continuation atomically claimed by a target [`DomainId`] for resumption.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClaimedByTargetDomain;
+
+/// Phantom typestate marker proving [`CamlDomainState`] TLS reload after a cross-domain fiber switch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DomainPtrRefreshed;
+
+/// Compile-time phantom-typestate token tracking a suspended continuation across domain migration.
+///
+/// Enforces the three-stage transition `SuspendedFiber<Unclaimed>` ->
+/// `SuspendedFiber<ClaimedByTargetDomain>` -> [`ResumedFiber<DomainPtrRefreshed>`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SuspendedFiber<State = Unclaimed> {
+    /// Hardware fiber identifier (`>= 1`).
+    fiber_id: u64,
+    /// Domain on which the fiber most recently suspended.
+    origin_domain: DomainId,
+    /// Target domain that claimed this continuation (`origin_domain` until claimed).
+    target_domain: DomainId,
+    /// Number of inner `%reperform`-chained parent links migrating alongside this fiber.
+    chained_depth: usize,
+    /// Compile-time lifecycle typestate witness.
+    _state: core::marker::PhantomData<State>,
+}
+
+impl SuspendedFiber<Unclaimed> {
+    /// Records a newly suspended continuation on `origin_domain` carrying `chained_depth` inner `%reperform` links.
+    ///
+    /// # Arguments
+    /// * `fiber_id` - Globally unique hardware fiber identifier (`>= 1`).
+    /// * `origin_domain` - Suspending [`DomainId`].
+    /// * `chained_depth` - Count of inner continuations owned in its `FiberParentChain`.
+    ///
+    /// # Returns
+    /// [`SuspendedFiber<Unclaimed>`] ready to be stored in the global continuation registry.
+    #[must_use]
+    pub const fn new(fiber_id: u64, origin_domain: DomainId, chained_depth: usize) -> Self {
+        Self {
+            fiber_id,
+            origin_domain,
+            target_domain: origin_domain,
+            chained_depth,
+            _state: core::marker::PhantomData,
+        }
+    }
+
+    /// Transitions this continuation from [`Unclaimed`] to [`ClaimedByTargetDomain`] upon atomic one-shot claim.
+    ///
+    /// # Arguments
+    /// * `target_domain` - Resuming [`DomainId`] taking exclusive ownership of the fiber and its chain.
+    ///
+    /// # Returns
+    /// [`SuspendedFiber<ClaimedByTargetDomain>`] bound to `target_domain`.
+    #[must_use]
+    pub const fn claim_for_domain(
+        self,
+        target_domain: DomainId,
+    ) -> SuspendedFiber<ClaimedByTargetDomain> {
+        SuspendedFiber {
+            fiber_id: self.fiber_id,
+            origin_domain: self.origin_domain,
+            target_domain,
+            chained_depth: self.chained_depth,
+            _state: core::marker::PhantomData,
+        }
+    }
+}
+
+impl<State> SuspendedFiber<State> {
+    /// Returns the hardware fiber identifier.
+    ///
+    /// # Returns
+    /// Hardware fiber ID (`>= 1`).
+    #[must_use]
+    pub const fn fiber_id(&self) -> u64 {
+        self.fiber_id
+    }
+
+    /// Returns the [`DomainId`] where this fiber suspended.
+    ///
+    /// # Returns
+    /// Origin [`DomainId`].
+    #[must_use]
+    pub const fn origin_domain(&self) -> DomainId {
+        self.origin_domain
+    }
+
+    /// Returns the number of inner `%reperform`-chained continuations attached to this fiber.
+    ///
+    /// # Returns
+    /// Attached `FiberParentChain` depth.
+    #[must_use]
+    pub const fn chained_depth(&self) -> usize {
+        self.chained_depth
+    }
+}
+
+impl SuspendedFiber<ClaimedByTargetDomain> {
+    /// Returns the claiming target [`DomainId`].
+    ///
+    /// # Returns
+    /// Target [`DomainId`].
+    #[must_use]
+    pub const fn target_domain(&self) -> DomainId {
+        self.target_domain
+    }
+
+    /// Completes cross-domain continuation resumption by validating the freshly reloaded TLS
+    /// `*mut CamlDomainState` pointer on `target_domain` immediately after `switch_stacks`.
+    ///
+    /// # Arguments
+    /// * `refreshed_ds` - Non-null `*mut CamlDomainState` reloaded from `target_domain`'s TLS.
+    ///
+    /// # Returns
+    /// [`ResumedFiber<DomainPtrRefreshed>`] authorizing post-switch access to `young_ptr` and `exn_handler`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `refreshed_ds` is null or its `domain_id` mismatches `target_domain`.
+    ///
+    /// # Safety
+    /// Caller must ensure `refreshed_ds` is either null or points to a live [`CamlDomainState`].
+    pub unsafe fn refresh_domain_ptr(
+        self,
+        refreshed_ds: *mut CamlDomainState,
+    ) -> OlangResult<ResumedFiber<DomainPtrRefreshed>> {
+        if refreshed_ds.is_null() {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "fiber-migration",
+                reason: String::from("null CamlDomainState pointer on continuation resume"),
+            });
+        }
+        // SAFETY: Caller guarantees non-null `refreshed_ds` points to a live `CamlDomainState`.
+        let actual_dom = unsafe { (*refreshed_ds).domain_id_typed() };
+        if actual_dom != self.target_domain {
+            return Err(OlangError::RuntimeFault {
+                subsystem: "fiber-migration",
+                reason: format!(
+                    "resumed fiber {} expected target domain {} but TLS holds domain {}",
+                    self.fiber_id, self.target_domain.0, actual_dom.0
+                ),
+            });
+        }
+        Ok(ResumedFiber {
+            fiber_id: self.fiber_id,
+            origin_domain: self.origin_domain,
+            active_domain: actual_dom,
+            chained_depth: self.chained_depth,
+            domain_state_ptr: refreshed_ds,
+            _state: core::marker::PhantomData,
+        })
+    }
+
+    /// Fast zero-`OlangResult` typestate refresh for `2 KiB` (`Dynamic2KiB`) fiber wakeup frames,
+    /// returning `Some(ResumedFiber)` when `refreshed_ds` is non-null and matches `target_domain`.
+    ///
+    /// # Arguments
+    /// * `refreshed_ds` - Reloaded TLS `*mut CamlDomainState` on the resuming domain.
+    ///
+    /// # Returns
+    /// `Some(ResumedFiber<DomainPtrRefreshed>)` on valid domain reload, or `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `refreshed_ds` is either null or points to a live [`CamlDomainState`].
+    #[must_use]
+    pub unsafe fn try_refresh_domain_ptr_fast(
+        self,
+        refreshed_ds: *mut CamlDomainState,
+    ) -> Option<ResumedFiber<DomainPtrRefreshed>> {
+        if refreshed_ds.is_null() {
+            return None;
+        }
+        // SAFETY: Caller guarantees non-null `refreshed_ds` points to a live `CamlDomainState`.
+        let actual_dom = unsafe { (*refreshed_ds).domain_id_typed() };
+        if actual_dom != self.target_domain {
+            return None;
+        }
+        Some(ResumedFiber {
+            fiber_id: self.fiber_id,
+            origin_domain: self.origin_domain,
+            active_domain: actual_dom,
+            chained_depth: self.chained_depth,
+            domain_state_ptr: refreshed_ds,
+            _state: core::marker::PhantomData,
+        })
+    }
+}
+
+/// Compile-time witness that a resumed fiber has reloaded its active `*mut CamlDomainState` from TLS.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResumedFiber<State = DomainPtrRefreshed> {
+    /// Hardware fiber identifier (`>= 1`).
+    fiber_id: u64,
+    /// Domain on which the fiber originally suspended.
+    origin_domain: DomainId,
+    /// Active domain on which the fiber is now executing.
+    active_domain: DomainId,
+    /// Number of inner `%reperform`-chained continuations migrated with this fiber.
+    chained_depth: usize,
+    /// Freshly reloaded `*mut CamlDomainState` on `active_domain`.
+    domain_state_ptr: *mut CamlDomainState,
+    /// Compile-time lifecycle typestate witness.
+    _state: core::marker::PhantomData<State>,
+}
+
+impl ResumedFiber<DomainPtrRefreshed> {
+    /// Returns the hardware fiber identifier.
+    ///
+    /// # Returns
+    /// Hardware fiber ID (`>= 1`).
+    #[must_use]
+    pub const fn fiber_id(&self) -> u64 {
+        self.fiber_id
+    }
+
+    /// Returns whether this continuation migrated across distinct domains (`origin_domain != active_domain`).
+    ///
+    /// # Returns
+    /// `true` iff resumed on a different [`DomainId`] from where it suspended.
+    #[must_use]
+    pub fn migrated_across_domains(&self) -> bool {
+        self.origin_domain != self.active_domain
+    }
+
+    /// Returns the active [`DomainId`] executing the resumed fiber.
+    ///
+    /// # Returns
+    /// Active [`DomainId`].
+    #[must_use]
+    pub const fn active_domain(&self) -> DomainId {
+        self.active_domain
+    }
+
+    /// Returns the count of inner `%reperform`-chained continuations transferred with this fiber.
+    ///
+    /// # Returns
+    /// Transferred `FiberParentChain` depth.
+    #[must_use]
+    pub const fn chained_depth(&self) -> usize {
+        self.chained_depth
+    }
+
+    /// Returns the freshly reloaded `*mut CamlDomainState` on `active_domain`.
+    ///
+    /// # Returns
+    /// Validated `*mut CamlDomainState`.
+    #[must_use]
+    pub const fn domain_state_ptr(&self) -> *mut CamlDomainState {
+        self.domain_state_ptr
     }
 }

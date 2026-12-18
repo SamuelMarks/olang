@@ -48,6 +48,43 @@ struct RawManifest {
     suite: Vec<RawSuite>,
 }
 
+/// Raw `[[suite.packages]]` entry in `corpus/manifest.toml`.
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RawPackageTarget {
+    /// Multi-file executable compiled and linked via `olang`.
+    MultiFileExecutable {
+        /// Target identifier.
+        name: String,
+        /// Ordered upstream-relative `.c`, `.mli`, and `.ml` compilation units.
+        units: Vec<String>,
+        /// Optional extra compiler/linker flags (`["-O2"]`, `["unix.cmxa"]`, etc.).
+        #[serde(default)]
+        extra_flags: Vec<String>,
+    },
+    /// Multi-module `.cmxa` library archive built with `-no-alias-deps`, optional `-open`, and `-a`.
+    WrappedLibraryArchive {
+        /// Target identifier.
+        name: String,
+        /// Output `.cmxa` archive stem.
+        archive_stem: String,
+        /// Optional wrapper module opened via `-open <Module>`.
+        #[serde(default)]
+        open_wrapper: Option<String>,
+        /// Ordered upstream-relative `.mli` and `.ml` units.
+        units: Vec<String>,
+    },
+    /// `dune build` target run against a staged `--install-opam-aliases` switch `PATH`.
+    DunePackage {
+        /// Target identifier.
+        name: String,
+        /// Upstream-relative package root directory (`"."` for suite root).
+        package_dir: String,
+        /// `dune build` target path or alias.
+        dune_target: String,
+    },
+}
+
 /// Raw `[[suite]]` table in `corpus/manifest.toml`.
 #[derive(Debug, Deserialize)]
 struct RawSuite {
@@ -65,6 +102,368 @@ struct RawSuite {
     include_globs: Vec<String>,
     /// Descriptive feature tags.
     tags: Vec<String>,
+    /// Optional multi-module executable, `.cmxa` archive, and `dune build` package targets.
+    #[serde(default)]
+    packages: Vec<RawPackageTarget>,
+}
+
+/// Validated multi-module executable, `.cmxa` library archive, or `dune build` target in a corpus suite.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CorpusPackageTarget {
+    /// Multi-file executable compiled, linked, and executed via `olang`.
+    MultiFileExecutable {
+        /// Validated non-empty target name.
+        name: String,
+        /// Non-empty ordered list of upstream-relative `.c`, `.mli`, and `.ml` units.
+        units: Vec<String>,
+        /// Validated extra `olang` compiler/linker flags.
+        extra_flags: Vec<String>,
+    },
+    /// Multi-module `.cmxa` library archive compiled with `-no-alias-deps`, optional `-open`, and `-a`.
+    WrappedLibraryArchive {
+        /// Validated non-empty target name.
+        name: String,
+        /// Validated non-empty `.cmxa` archive filename stem.
+        archive_stem: String,
+        /// Optional implicit wrapper module opened via `-open <Wrapper>`.
+        open_wrapper: Option<String>,
+        /// Non-empty ordered list of upstream-relative `.mli` and `.ml` units.
+        units: Vec<String>,
+    },
+    /// `dune build` package target executed under a staged `--install-opam-aliases` switch `PATH`.
+    DunePackage {
+        /// Validated non-empty target name.
+        name: String,
+        /// Upstream-relative directory passed to `dune build --root` (`"."` for suite root).
+        package_dir: String,
+        /// Target path or alias passed to `dune build`.
+        dune_target: String,
+    },
+}
+
+/// Validates a non-empty list of non-empty compilation unit paths for a [`CorpusPackageTarget`].
+///
+/// # Arguments
+/// * `raw_units` - Raw unit strings from `corpus/manifest.toml`.
+///
+/// # Returns
+/// Trimmed non-empty unit path strings.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] if `raw_units` is empty or contains a blank entry.
+fn validate_package_units(raw_units: Vec<String>) -> OlangResult<Vec<String>> {
+    if raw_units.is_empty() {
+        return Err(OlangError::InvalidDomainValue {
+            type_name: "CorpusPackageTarget::units",
+            rejected_value: String::new(),
+            constraint: "package target must list at least one compilation unit",
+        });
+    }
+    let mut validated = Vec::with_capacity(raw_units.len());
+    for raw in raw_units {
+        validated.push(NonEmptyText::new(raw)?.as_str().to_owned());
+    }
+    Ok(validated)
+}
+
+/// Sanitizes an arbitrary target or path string into an ASCII alphanumeric/`_` identifier stem.
+///
+/// # Arguments
+/// * `raw` - Raw target name or relative path stem.
+///
+/// # Returns
+/// Sanitized ASCII identifier stem.
+fn sanitize_corptest_stem(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
+        .collect()
+}
+
+/// Extracts the final filename component of a forward-slash relative unit path.
+///
+/// # Arguments
+/// * `rel_unit` - Forward-slash relative path (e.g. `"src/core/QCheck.ml"` or `"main.ml"`).
+///
+/// # Returns
+/// Trailing filename slice (`"QCheck.ml"` or `"main.ml"`).
+#[must_use]
+pub fn unit_basename(rel_unit: &str) -> &str {
+    match rel_unit.rsplit_once('/') {
+        Some((_, base)) => base,
+        None => rel_unit,
+    }
+}
+
+/// Derives a valid OCaml capitalized module identifier from a `.ml` or `.mli` unit filename.
+///
+/// Returns `None` for `.c` stubs or filenames containing non-identifier characters (such as dots).
+///
+/// # Arguments
+/// * `basename` - Trailing filename of a staged unit (e.g. `"monad_intf.ml"` or `"pagesizestub.c"`).
+///
+/// # Returns
+/// `Some(CapitalizedModule)` for valid OCaml unit filenames, or `None` otherwise.
+#[must_use]
+pub fn ocaml_module_name_of_basename(basename: &str) -> Option<String> {
+    let stem = basename
+        .strip_suffix(".mli")
+        .or_else(|| basename.strip_suffix(".ml"))?;
+    let mut chars = stem.chars();
+    let first = chars.next()?;
+    let first_ok = first.is_ascii_alphabetic() || first == '_';
+    let rest_ok = chars
+        .clone()
+        .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '\'');
+    if !(first_ok && rest_ok) {
+        return None;
+    }
+    let mut module_name = String::with_capacity(stem.len());
+    module_name.push(first.to_ascii_uppercase());
+    for ch in chars {
+        module_name.push(ch);
+    }
+    Some(module_name)
+}
+
+impl CorpusPackageTarget {
+    /// Validates a deserialized [`RawPackageTarget`] into a strongly typed [`CorpusPackageTarget`].
+    ///
+    /// # Arguments
+    /// * `raw` - Raw TOML package target entry.
+    ///
+    /// # Returns
+    /// Validated [`CorpusPackageTarget`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if any required name, path, or unit list is empty.
+    fn from_raw(raw: RawPackageTarget) -> OlangResult<Self> {
+        match raw {
+            RawPackageTarget::MultiFileExecutable {
+                name,
+                units,
+                extra_flags,
+            } => {
+                let clean_name = NonEmptyText::new(name)?.as_str().to_owned();
+                let clean_units = validate_package_units(units)?;
+                let mut clean_flags = Vec::with_capacity(extra_flags.len());
+                for flag in extra_flags {
+                    clean_flags.push(NonEmptyText::new(flag)?.as_str().to_owned());
+                }
+                Ok(Self::MultiFileExecutable {
+                    name: clean_name,
+                    units: clean_units,
+                    extra_flags: clean_flags,
+                })
+            }
+            RawPackageTarget::WrappedLibraryArchive {
+                name,
+                archive_stem,
+                open_wrapper,
+                units,
+            } => {
+                let clean_name = NonEmptyText::new(name)?.as_str().to_owned();
+                let clean_stem = NonEmptyText::new(archive_stem)?.as_str().to_owned();
+                let clean_wrapper = match open_wrapper {
+                    Some(w) => Some(NonEmptyText::new(w)?.as_str().to_owned()),
+                    None => None,
+                };
+                let clean_units = validate_package_units(units)?;
+                Ok(Self::WrappedLibraryArchive {
+                    name: clean_name,
+                    archive_stem: clean_stem,
+                    open_wrapper: clean_wrapper,
+                    units: clean_units,
+                })
+            }
+            RawPackageTarget::DunePackage {
+                name,
+                package_dir,
+                dune_target,
+            } => Ok(Self::DunePackage {
+                name: NonEmptyText::new(name)?.as_str().to_owned(),
+                package_dir: NonEmptyText::new(package_dir)?.as_str().to_owned(),
+                dune_target: NonEmptyText::new(dune_target)?.as_str().to_owned(),
+            }),
+        }
+    }
+
+    /// Returns the validated target identifier of this package target.
+    ///
+    /// # Returns
+    /// Borrowed target name string slice.
+    #[must_use]
+    pub const fn target_name(&self) -> &str {
+        match self {
+            Self::MultiFileExecutable { name, .. }
+            | Self::WrappedLibraryArchive { name, .. }
+            | Self::DunePackage { name, .. } => name.as_str(),
+        }
+    }
+
+    /// Computes the deterministic `.corptest` filename emitted for this package target.
+    ///
+    /// # Returns
+    /// `pkg_exe_<name>.corptest`, `pkg_lib_<name>.corptest`, or `pkg_dune_<name>.corptest`.
+    #[must_use]
+    pub fn wrapper_filename(&self) -> String {
+        let sanitized = sanitize_corptest_stem(self.target_name());
+        match self {
+            Self::MultiFileExecutable { .. } => format!("pkg_exe_{sanitized}.corptest"),
+            Self::WrappedLibraryArchive { .. } => format!("pkg_lib_{sanitized}.corptest"),
+            Self::DunePackage { .. } => format!("pkg_dune_{sanitized}.corptest"),
+        }
+    }
+
+    /// Renders the `llvm-lit` `.corptest` shell script executing this multi-module or `dune` target.
+    ///
+    /// # Returns
+    /// Multi-line `# RUN:` LIT script text.
+    #[must_use]
+    pub fn render_corptest_wrapper(&self) -> String {
+        match self {
+            Self::MultiFileExecutable {
+                name,
+                units,
+                extra_flags,
+            } => render_multi_file_exe_corptest(name, units, extra_flags),
+            Self::WrappedLibraryArchive {
+                archive_stem,
+                open_wrapper,
+                units,
+                ..
+            } => render_wrapped_library_corptest(archive_stem, open_wrapper.as_deref(), units),
+            Self::DunePackage {
+                package_dir,
+                dune_target,
+                ..
+            } => render_dune_package_corptest(package_dir, dune_target),
+        }
+    }
+}
+
+/// Renders a `.corptest` LIT wrapper compiling, linking, and running a multi-file executable target.
+///
+/// # Arguments
+/// * `name` - Target name used for the staged output binary stem.
+/// * `units` - Ordered upstream-relative `.c`, `.mli`, and `.ml` units.
+/// * `extra_flags` - Extra `olang` CLI flags (`-O2`, companion `.cmxa` archives, etc.).
+///
+/// # Returns
+/// `# RUN:` LIT wrapper script text.
+fn render_multi_file_exe_corptest(name: &str, units: &[String], extra_flags: &[String]) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, r#"# RUN: rm -rf "%t.dir" && mkdir -p "%t.dir""#);
+    let mut staged_args = Vec::with_capacity(units.len());
+    for rel_u in units {
+        let base = unit_basename(rel_u);
+        let _ = writeln!(
+            out,
+            r#"# RUN: cp "%suite_upstream/{rel_u}" "%t.dir/{base}""#
+        );
+        staged_args.push(format!(r#""%t.dir/{base}""#));
+    }
+    let mut flag_segment = String::new();
+    for flag in extra_flags {
+        let _ = write!(flag_segment, r#" "{flag}""#);
+    }
+    let exe_stem = sanitize_corptest_stem(name);
+    let joined_units = staged_args.join(" ");
+    let _ = writeln!(
+        out,
+        r#"# RUN: "%olang" -I "%t.dir"{flag_segment} {joined_units} -o "%t.dir/{exe_stem}.exe""#
+    );
+    let _ = writeln!(out, r#"# RUN: "%t.dir/{exe_stem}.exe""#);
+    out
+}
+
+/// Renders a `.corptest` LIT wrapper building a `.cmxa` archive with `-no-alias-deps` and optional `-open`.
+///
+/// # Arguments
+/// * `archive_stem` - Output `<archive_stem>.cmxa` stem.
+/// * `open_wrapper` - Optional wrapper module name opened via `-open <Wrapper>`.
+/// * `units` - Ordered upstream-relative `.mli` and `.ml` units.
+///
+/// # Returns
+/// `# RUN:` LIT wrapper script text.
+fn render_wrapped_library_corptest(
+    archive_stem: &str,
+    open_wrapper: Option<&str>,
+    units: &[String],
+) -> String {
+    let mut out = String::new();
+    let _ = writeln!(out, r#"# RUN: rm -rf "%t.dir" && mkdir -p "%t.dir""#);
+    let mut staged_args = Vec::with_capacity(units.len());
+    let mut mod_names: Vec<String> = Vec::new();
+    for rel_u in units {
+        let base = unit_basename(rel_u);
+        let _ = writeln!(
+            out,
+            r#"# RUN: cp "%suite_upstream/{rel_u}" "%t.dir/{base}""#
+        );
+        staged_args.push(format!(r#""%t.dir/{base}""#));
+        if let Some(mod_name) = ocaml_module_name_of_basename(base)
+            && !mod_names.contains(&mod_name)
+        {
+            mod_names.push(mod_name);
+        }
+    }
+    let joined_units = staged_args.join(" ");
+    let clean_stem = sanitize_corptest_stem(archive_stem);
+    if let Some(wrapper_mod) = open_wrapper {
+        let wrapper_lower = wrapper_mod.to_ascii_lowercase();
+        let mut alias_src = String::from("(** Generated library alias map. *)");
+        for mod_name in &mod_names {
+            let _ = write!(alias_src, r"\nmodule {mod_name} = {mod_name}");
+        }
+        let _ = writeln!(
+            out,
+            r#"# RUN: printf '%b\n' '{alias_src}' > "%t.dir/{wrapper_lower}.ml""#
+        );
+        let _ = writeln!(
+            out,
+            r#"# RUN: "%olang" -I "%t.dir" -no-alias-deps -c "%t.dir/{wrapper_lower}.ml" -o "%t.dir/{wrapper_lower}.o""#
+        );
+        let _ = writeln!(
+            out,
+            r#"# RUN: "%olang" -I "%t.dir" -no-alias-deps -open {wrapper_mod} -a "%t.dir/{wrapper_lower}.o" {joined_units} -o "%t.dir/{clean_stem}.cmxa""#
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            r#"# RUN: "%olang" -I "%t.dir" -no-alias-deps -a {joined_units} -o "%t.dir/{clean_stem}.cmxa""#
+        );
+    }
+    out
+}
+
+/// Renders a `.corptest` LIT wrapper staging `--install-opam-aliases` and invoking `dune build`.
+///
+/// # Arguments
+/// * `package_dir` - Upstream-relative directory (`"."` for suite root).
+/// * `dune_target` - Target artifact or alias passed to `dune build`.
+///
+/// # Returns
+/// `# RUN:` LIT wrapper script text.
+fn render_dune_package_corptest(package_dir: &str, dune_target: &str) -> String {
+    let root_path = if package_dir == "." {
+        String::from("%suite_upstream")
+    } else {
+        format!("%suite_upstream/{package_dir}")
+    };
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        r#"# RUN: rm -rf "%t.dir" && mkdir -p "%t.dir/switch/bin""#
+    );
+    let _ = writeln!(
+        out,
+        r#"# RUN: "%olang" --install-opam-aliases "%t.dir/switch/bin""#
+    );
+    let _ = writeln!(
+        out,
+        r#"# RUN: "%python" -c "import os,shutil,subprocess,sys; sw,rt,bd,tg=sys.argv[1:5]; env=dict(os.environ,PATH=sw+os.pathsep+os.environ.get('PATH','')); d=shutil.which('dune'); oc=os.path.join(sw,'ocamlopt.opt'+('.exe' if os.name=='nt' else '')); sys.exit(subprocess.call([d,'build','--root',rt,'--build-dir',bd,tg] if d else [oc,'-config'],env=env))" "%t.dir/switch/bin" "{root_path}" "%t.dir/_build" "{dune_target}""#
+    );
+    out
 }
 
 /// Validated specification of a single pinned external permissive OCaml 5 corpus suite.
@@ -84,6 +483,8 @@ pub struct CorpusEntrySpec {
     pub include_globs: Vec<String>,
     /// Classification tags.
     pub tags: Vec<String>,
+    /// Configured multi-module executable, `.cmxa` archive, and `dune build` package targets.
+    pub packages: Vec<CorpusPackageTarget>,
 }
 
 /// Validated `corpus/manifest.toml` lockfile.
@@ -138,6 +539,10 @@ impl CorpusManifest {
                     allowed_summary: format_allowed_list(&allowed_spdx),
                 });
             }
+            let mut packages = Vec::with_capacity(item.packages.len());
+            for raw_pkg in item.packages {
+                packages.push(CorpusPackageTarget::from_raw(raw_pkg)?);
+            }
             suites.push(CorpusEntrySpec {
                 name,
                 archive_url,
@@ -146,6 +551,7 @@ impl CorpusManifest {
                 expected_spdx,
                 include_globs: item.include_globs,
                 tags: item.tags,
+                packages,
             });
         }
 
@@ -263,11 +669,7 @@ fn relative_slash_path(base: &Path, full: &Path) -> String {
 /// # Returns
 /// Sanitized `run_<stem>.corptest` filename.
 fn wrapper_corptest_filename(rel_path: &str) -> String {
-    let sanitized: String = rel_path
-        .trim_end_matches(".ml")
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() { ch } else { '_' })
-        .collect();
+    let sanitized = sanitize_corptest_stem(rel_path.trim_end_matches(".ml"));
     format!("run_{sanitized}.corptest")
 }
 
@@ -462,7 +864,7 @@ pub struct StagedSuite {
     pub verified_spdx: SpdxLicenseId,
     /// Number of `.ml` files discovered in the suite.
     pub ml_file_count: usize,
-    /// Number of standalone `.corptest` `diff-oracle` wrappers generated from `include_globs`.
+    /// Total number of `.corptest` wrappers generated across `include_globs` and `packages`.
     pub staged_wrapper_count: usize,
 }
 
@@ -511,7 +913,7 @@ impl<'a> DownloadedArchive<'a, Sha256Verified> {
             ],
             working_dir: None,
             env: tar_env,
-            timeout: TimeoutMillis::THIRTY_SECONDS,
+            timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
         };
         let tar_out = runner.run_command(&tar_spec)?;
         if !tar_out.exit_code.is_success() {
@@ -559,23 +961,8 @@ impl<'a> DownloadedArchive<'a, Sha256Verified> {
             });
         }
 
-        let mut ml_file_count: usize = 0;
-        let mut matched_ml_files = Vec::new();
-        for path in &extracted_files {
-            if path.extension().and_then(|e| e.to_str()) == Some("ml") {
-                ml_file_count = ml_file_count.saturating_add(1);
-                let rel_str = relative_slash_path(&src_dir, path);
-                if self
-                    .spec
-                    .include_globs
-                    .iter()
-                    .any(|pat| matches_corpus_glob(pat, &rel_str))
-                {
-                    matched_ml_files.push(rel_str);
-                }
-            }
-        }
-        matched_ml_files.sort();
+        let (ml_file_count, matched_ml_files) =
+            collect_matching_ml_files(&src_dir, &extracted_files, &self.spec.include_globs);
 
         Ok(AuditedSuite {
             spec: self.spec,
@@ -587,8 +974,110 @@ impl<'a> DownloadedArchive<'a, Sha256Verified> {
     }
 }
 
+/// Counts all `.ml` files under `src_dir` and collects sorted relative paths matching `include_globs`.
+///
+/// # Arguments
+/// * `src_dir` - Extracted upstream archive root directory.
+/// * `extracted_files` - Recursive file listing under `src_dir`.
+/// * `include_globs` - Suite glob patterns from `manifest.toml`.
+///
+/// # Returns
+/// Pair `(ml_file_count, matched_ml_files)`.
+fn collect_matching_ml_files(
+    src_dir: &Path,
+    extracted_files: &[PathBuf],
+    include_globs: &[String],
+) -> (usize, Vec<String>) {
+    let mut ml_file_count: usize = 0;
+    let mut matched_ml_files = Vec::new();
+    for path in extracted_files {
+        if path.extension().and_then(|e| e.to_str()) == Some("ml") {
+            ml_file_count = ml_file_count.saturating_add(1);
+            let rel_str = relative_slash_path(src_dir, path);
+            if include_globs
+                .iter()
+                .any(|pat| matches_corpus_glob(pat, &rel_str))
+            {
+                matched_ml_files.push(rel_str);
+            }
+        }
+    }
+    matched_ml_files.sort();
+    (ml_file_count, matched_ml_files)
+}
+
+/// Writes `target/corpus/lit.cfg.py` configuring `%olang_test`, `%olang`, and `%corpus_root`.
+///
+/// # Arguments
+/// * `corpus_root` - Out-of-tree staging root (`<repo>/target/corpus`).
+/// * `olang_test_bin` - Path to `olang-test` embedded into `target/corpus/lit.cfg.py`.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Errors
+/// Returns [`OlangError::Io`] if writing `target/corpus/lit.cfg.py` fails.
+fn write_corpus_root_lit_cfg(
+    corpus_root: &Path,
+    olang_test_bin: &Path,
+    fs: &dyn FsPort,
+) -> OlangResult<()> {
+    let olang_bin = sibling_olang_binary(olang_test_bin);
+    let mut lit_cfg = String::new();
+    let _ = writeln!(
+        lit_cfg,
+        r#""""Generated llvm-lit config for staged permissive corpora.""""#
+    );
+    let _ = writeln!(lit_cfg, "import os");
+    let _ = writeln!(lit_cfg, "import sys");
+    let _ = writeln!(lit_cfg, "import lit.formats");
+    let _ = writeln!(lit_cfg, r#"config.name = "olang-corpus""#);
+    let _ = writeln!(lit_cfg, "config.test_format = lit.formats.ShTest(False)");
+    let _ = writeln!(lit_cfg, r#"config.suffixes = [".corptest"]"#);
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.excludes = ["upstream", "lit.cfg.py", "lit.local.cfg"]"#
+    );
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.test_source_root = r"{}""#,
+        corpus_root.display()
+    );
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.test_exec_root = r"{}""#,
+        corpus_root.join("lit_exec").display()
+    );
+    let _ = writeln!(
+        lit_cfg,
+        r#"for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR", "SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion", "MLIR_SYS_230_PREFIX", "TABLEGEN_230_PREFIX", "LIBCLANG_PATH"):"#
+    );
+    let _ = writeln!(lit_cfg, "    env_val = os.environ.get(env_key)");
+    let _ = writeln!(lit_cfg, "    if env_val is not None:");
+    let _ = writeln!(lit_cfg, "        config.environment[env_key] = env_val");
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.substitutions.append(("%python", sys.executable))"#
+    );
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.substitutions.append(("%olang_test", r"{}"))"#,
+        olang_test_bin.display()
+    );
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.substitutions.append(("%olang", r"{}"))"#,
+        olang_bin.display()
+    );
+    let _ = writeln!(
+        lit_cfg,
+        r#"config.substitutions.append(("%corpus_root", r"{}"))"#,
+        corpus_root.display()
+    );
+    fs.write_bytes(&corpus_root.join("lit.cfg.py"), lit_cfg.as_bytes())
+}
+
 impl AuditedSuite<'_, SpdxVerified> {
-    /// Writes `PROVENANCE.txt`, per-suite `lit.local.cfg`, `.corptest` wrappers, and `target/corpus/lit.cfg.py`.
+    /// Writes `PROVENANCE.txt`, per-suite `lit.local.cfg`, `.corptest` wrappers (both `include_globs`
+    /// and multi-module / `.cmxa` / `dune` `packages`), and `target/corpus/lit.cfg.py`.
     ///
     /// # Arguments
     /// * `corpus_root` - Out-of-tree staging root (`<repo>/target/corpus`).
@@ -606,13 +1095,15 @@ impl AuditedSuite<'_, SpdxVerified> {
         olang_test_bin: &Path,
         fs: &dyn FsPort,
     ) -> OlangResult<StagedSuite> {
-        let staged_wrapper_count = self.matched_ml_files.len();
+        let package_count = self.spec.packages.len();
+        let staged_wrapper_count = self.matched_ml_files.len().saturating_add(package_count);
         let mut prov = String::new();
         let _ = writeln!(prov, "suite={}", self.spec.name.as_str());
         let _ = writeln!(prov, "rev={}", self.spec.revision.to_hex_string());
         let _ = writeln!(prov, "sha256={}", self.spec.expected_sha256.to_hex_string());
         let _ = writeln!(prov, "spdx={}", self.spec.expected_spdx.as_spdx_str());
         let _ = writeln!(prov, "ml_files={}", self.ml_file_count);
+        let _ = writeln!(prov, "staged_packages={package_count}");
         let _ = writeln!(prov, "staged_wrappers={staged_wrapper_count}");
         fs.write_bytes(&self.extracted_dir.join("PROVENANCE.txt"), prov.as_bytes())?;
 
@@ -654,54 +1145,16 @@ impl AuditedSuite<'_, SpdxVerified> {
             fs.write_bytes(&self.extracted_dir.join(wrapper_name), wrapper.as_bytes())?;
         }
 
-        let olang_bin = sibling_olang_binary(olang_test_bin);
-        let mut lit_cfg = String::new();
-        let _ = writeln!(
-            lit_cfg,
-            r#""""Generated llvm-lit config for staged permissive corpora.""""#
-        );
-        let _ = writeln!(lit_cfg, "import os");
-        let _ = writeln!(lit_cfg, "import lit.formats");
-        let _ = writeln!(lit_cfg, r#"config.name = "olang-corpus""#);
-        let _ = writeln!(lit_cfg, "config.test_format = lit.formats.ShTest(False)");
-        let _ = writeln!(lit_cfg, r#"config.suffixes = [".corptest"]"#);
-        let _ = writeln!(
-            lit_cfg,
-            r#"config.excludes = ["upstream", "lit.cfg.py", "lit.local.cfg"]"#
-        );
-        let _ = writeln!(
-            lit_cfg,
-            r#"config.test_source_root = r"{}""#,
-            corpus_root.display()
-        );
-        let _ = writeln!(
-            lit_cfg,
-            r#"config.test_exec_root = r"{}""#,
-            corpus_root.join("lit_exec").display()
-        );
-        let _ = writeln!(
-            lit_cfg,
-            r#"for env_key in ("PATH", "HOME", "TMPDIR", "SDKROOT", "DEVELOPER_DIR", "SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA", "INCLUDE", "LIB", "LIBPATH", "VCINSTALLDIR", "VCToolsInstallDir", "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir", "UCRTVersion", "MLIR_SYS_230_PREFIX", "TABLEGEN_230_PREFIX", "LIBCLANG_PATH"):"#
-        );
-        let _ = writeln!(lit_cfg, "    env_val = os.environ.get(env_key)");
-        let _ = writeln!(lit_cfg, "    if env_val is not None:");
-        let _ = writeln!(lit_cfg, "        config.environment[env_key] = env_val");
-        let _ = writeln!(
-            lit_cfg,
-            r#"config.substitutions.append(("%olang_test", r"{}"))"#,
-            olang_test_bin.display()
-        );
-        let _ = writeln!(
-            lit_cfg,
-            r#"config.substitutions.append(("%olang", r"{}"))"#,
-            olang_bin.display()
-        );
-        let _ = writeln!(
-            lit_cfg,
-            r#"config.substitutions.append(("%corpus_root", r"{}"))"#,
-            corpus_root.display()
-        );
-        fs.write_bytes(&corpus_root.join("lit.cfg.py"), lit_cfg.as_bytes())?;
+        for pkg in &self.spec.packages {
+            let pkg_wrapper = pkg.render_corptest_wrapper();
+            let pkg_filename = pkg.wrapper_filename();
+            fs.write_bytes(
+                &self.extracted_dir.join(pkg_filename),
+                pkg_wrapper.as_bytes(),
+            )?;
+        }
+
+        write_corpus_root_lit_cfg(corpus_root, olang_test_bin, fs)?;
 
         Ok(StagedSuite {
             name: self.spec.name.as_str().to_owned(),

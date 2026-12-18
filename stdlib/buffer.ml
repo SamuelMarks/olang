@@ -538,7 +538,7 @@ let of_seq (s : char Seq.t) : t =
 end
 
 (** Mutable extensible byte buffer handle matching [buffer.mli]. *)
-type t = [ `Buffer_handle of bytes ]
+type t = Impl.t
 
 (** Zero-cost projection from internal buffer constructor to exported {!t}. *)
 external lift_ret : ('a -> Impl.t) -> ('a -> t) = "%identity"

@@ -310,6 +310,14 @@ irdl.dialect @hloml {
     irdl.results(tag: %i)
   }
 
+  /// Extracts the extensible constructor slot stamp (`oo_id`) from a nullary `Object_tag (248)` or tag-`0` `[slot, ...]` exception/effect packet.
+  irdl.operation @read_exn_tag {
+    %pkt = irdl.base @hloml::@adt
+    %i = irdl.base @hloml::@int
+    irdl.operands(value: %pkt)
+    irdl.results(tag: %i)
+  }
+
   /// Constructs a polymorphic variant value from its 31-bit hash tag and optional payload.
   irdl.operation @poly_var_make {
     %hash = irdl.base @hloml::@int
@@ -733,6 +741,35 @@ irdl.dialect @hloml {
     %res = irdl.any
     irdl.operands(body: %cl, handler: %cl)
     irdl.results(result: %res)
+  }
+
+  /// Installs an inline zero-allocation exception trap frame for CFG `try ... with` / `match ... with exception`.
+  irdl.operation @push_try_trap {
+    %tok = irdl.any
+    irdl.operands()
+    irdl.results(trap_token: %tok)
+  }
+
+  /// Tests whether an inline `push_try_trap` token returned via exception unwind (`true`) or normal entry (`false`).
+  irdl.operation @try_trap_caught {
+    %tok = irdl.any
+    %flag = irdl.any
+    irdl.operands(trap_token: %tok)
+    irdl.results(is_caught: %flag)
+  }
+
+  /// Releases an inline `push_try_trap` frame on normal non-throwing control-flow exit.
+  irdl.operation @pop_try_trap {
+    %tok = irdl.any
+    irdl.operands(trap_token: %tok)
+    irdl.results()
+  }
+
+  /// Reads the caught OCaml exception packet upon entering an inline `try ... with` handler block.
+  irdl.operation @caught_exn {
+    %exn = irdl.base @hloml::@adt
+    irdl.operands()
+    irdl.results(exn_val: %exn)
   }
 
   /// Invokes an OCaml `external` C FFI primitive symbol (`{primitive = "...", noalloc = ...}`).

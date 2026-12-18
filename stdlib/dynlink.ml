@@ -1,6 +1,7 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception *)
 (** Clean-room OCaml 5.5.2 bundled companion library: [Dynlink] — dynamic shared-plugin
-    loading (`caml_dynlink_*`), filename adaptation, and unit sandboxing policies. *)
+    loading (`caml_dynlink_*`), runtime main-unit manifest queries, filename adaptation,
+    and synchronized compilation-unit sandboxing policies. *)
 
 (** Detailed cause of a dynamic symbol/primitive linking failure. *)
 type linking_error =
@@ -28,9 +29,32 @@ exception Error of error
 (** Runtime query reporting whether native-code plugin loading is active. *)
 external raw_is_native : unit -> bool = "caml_dynlink_is_native"
 
-(** Runtime primitive opening and running native/shared plugin [path] (`is_private`),
-    returning the list of unit names exported by the plugin or raising [Failure] on OS `dlopen` error. *)
+(** Runtime primitive opening, verifying, and initializing shared plugin [path] (`is_private`),
+    returning exported unit names or raising {!Error} via `"Dynlink_error"`. *)
 external raw_load_shared : string -> bool -> string list = "caml_dynlink_load_shared"
+
+(** Runtime query returning the ordered list of compilation units linked into the main program. *)
+external raw_get_main_units : unit -> string list = "caml_dynlink_get_main_units"
+
+(** Runtime query returning the ordered list of compilation units committed via public dynamic loads. *)
+external raw_public_loaded_units : unit -> string list =
+  "caml_dynlink_public_dynamically_loaded_units"
+
+(** Runtime policy primitive updating whether plugins declaring unsafe C FFI primitives are permitted. *)
+external raw_allow_unsafe_modules : bool -> unit = "caml_dynlink_allow_unsafe_modules"
+
+(** Runtime policy primitive resetting the allowed-unit sandbox filter to all available host units. *)
+external raw_default_available_units : unit -> unit = "caml_dynlink_default_available_units"
+
+(** Runtime policy primitive restricting the allowed-unit sandbox filter to an explicit unit allow-list. *)
+external raw_set_allowed_units : string list -> unit = "caml_dynlink_set_allowed_units"
+
+(** Runtime policy primitive forbidding a specified list of compilation units in the runtime registry. *)
+external raw_prohibit_units : string list -> unit = "caml_dynlink_prohibit_units"
+
+(** Registers the generative {!Error} constructor under `"Dynlink_error"` so [olang-rt]'s
+    `raise_dynlink_error` raises structured [Dynlink.Error err] packets directly. *)
+let () = Callback.register_exception "Dynlink_error" (Error Unsafe_file)
 
 (** Whether this program is executing as native code (`true` on native targets). *)
 let is_native : bool = raw_is_native ()
@@ -65,69 +89,23 @@ let () =
     | Error err -> Some ("Dynlink.Error (" ^ error_message err ^ ")")
     | _ -> None)
 
-(** Canonical list of standard compilation units linked into the main executable. *)
-let builtin_main_units : string list =
-  [
-    "CamlinternalFormatBasics";
-    "Stdlib";
-    "Sys";
-    "Obj";
-    "Array";
-    "Bytes";
-    "Char";
-    "String";
-    "List";
-    "Option";
-    "Result";
-    "Either";
-    "Bool";
-    "Int";
-    "Int32";
-    "Int64";
-    "Nativeint";
-    "Float";
-    "Complex";
-    "Seq";
-    "Buffer";
-    "Hashtbl";
-    "Map";
-    "Set";
-    "Queue";
-    "Stack";
-    "Lazy";
-    "Printexc";
-    "Printf";
-    "Format";
-    "Scanf";
-    "Filename";
-    "Arg";
-    "Gc";
-    "Digest";
-    "Random";
-    "Atomic";
-    "Type";
-    "Mutex";
-    "Condition";
-    "Domain";
-    "Effect";
-    "Unix";
-    "Str";
-    "Thread";
-    "Event";
-    "Dynlink";
-  ]
-
 (** Mutex protecting the loaded-unit and allowed-unit registries across domains. *)
 let state_mtx : Mutex.t = Mutex.create ()
 
 (** Units loaded publicly via {!loadfile} in load order. *)
 let public_loaded : string list ref = ref []
 
-(** Currently permitted unit interfaces (`None` means default = `main @ !public_loaded`). *)
+(** Explicit unit allow-list override (`None` when default available units minus {!prohibited_units} apply). *)
 let allowed_override : string list option ref = ref None
 
-(** Whether modules using unsafe C externals are permitted. *)
+(** Accumulated prohibited unit names active while {!allowed_override} is `None`. *)
+let prohibited_units : string list ref = ref []
+
+(** Whether modules using unsafe C externals are permitted on the OCaml policy side. *)
 let unsafe_allowed : bool ref = ref false
+
+(** Whether {!allow_unsafe_modules} has explicitly enforced `false` on the runtime registry. *)
+let unsafe_explicit_forbid : bool ref = ref false
 
 (** Deduplicates strings while preserving first-seen order. *)
 let dedup_preserve (xs : string list) : string list =
@@ -138,46 +116,74 @@ let dedup_preserve (xs : string list) : string list =
   in
   loop [] [] xs
 
-(** Returns all units statically linked into the main program. *)
-let main_program_units () : string list = builtin_main_units
+(** Queries all compilation units statically linked into the main program from [olang-rt]. *)
+let main_program_units () : string list = raw_get_main_units ()
 
-(** Returns all units loaded via public {!loadfile} calls so far. *)
+(** Returns all units loaded via public {!loadfile} calls across OCaml and runtime registries. *)
 let public_dynamically_loaded_units () : string list =
-  Mutex.protect state_mtx (fun () -> !public_loaded)
+  Mutex.protect state_mtx (fun () ->
+      dedup_preserve (!public_loaded @ raw_public_loaded_units ()))
 
 (** Returns `main_program_units ()` followed by `public_dynamically_loaded_units ()`. *)
 let all_units () : string list =
-  Mutex.protect state_mtx (fun () -> dedup_preserve (builtin_main_units @ !public_loaded))
+  Mutex.protect state_mtx (fun () ->
+      dedup_preserve
+        (raw_get_main_units () @ !public_loaded @ raw_public_loaded_units ()))
 
-(** Resets the allowed unit set to `all_units ()`. *)
-let default_available_units () : unit =
-  Mutex.protect state_mtx (fun () -> allowed_override := None)
-
-(** Computes the active allowed unit list (must be called under [state_mtx]). *)
+(** Computes the active allowed unit list (must be called while holding [state_mtx]). *)
 let current_allowed_locked () : string list =
   match !allowed_override with
   | Some lst -> lst
-  | None -> dedup_preserve (builtin_main_units @ !public_loaded)
+  | None ->
+      let base =
+        dedup_preserve
+          (raw_get_main_units () @ !public_loaded @ raw_public_loaded_units ())
+      in
+      List.filter (fun u -> not (List.mem u !prohibited_units)) base
 
-(** Replaces the allowed unit list with [units]. *)
+(** Resets the allowed unit set to `all_units ()` in both OCaml state and [olang-rt]. *)
+let default_available_units () : unit =
+  Mutex.protect state_mtx (fun () ->
+      allowed_override := None;
+      prohibited_units := [];
+      raw_default_available_units ())
+
+(** Replaces the allowed unit list with [units] in both OCaml state and [olang-rt]. *)
 let set_allowed_units (units : string list) : unit =
-  Mutex.protect state_mtx (fun () -> allowed_override := Some (dedup_preserve units))
+  Mutex.protect state_mtx (fun () ->
+      let deduped = dedup_preserve units in
+      allowed_override := Some deduped;
+      prohibited_units := [];
+      raw_set_allowed_units deduped)
 
-(** Intersects the currently allowed unit set with [units]. *)
+(** Intersects the currently allowed unit set with [units] and synchronizes [olang-rt]. *)
 let allow_only (units : string list) : unit =
   Mutex.protect state_mtx (fun () ->
       let cur = current_allowed_locked () in
-      allowed_override := Some (List.filter (fun u -> List.mem u units) cur))
+      let filtered = List.filter (fun u -> List.mem u units) cur in
+      allowed_override := Some filtered;
+      prohibited_units := [];
+      raw_set_allowed_units filtered)
 
-(** Removes [units] from the currently allowed unit set. *)
+(** Removes [units] from the currently allowed unit set and synchronizes [olang-rt]. *)
 let prohibit (units : string list) : unit =
   Mutex.protect state_mtx (fun () ->
-      let cur = current_allowed_locked () in
-      allowed_override := Some (List.filter (fun u -> not (List.mem u units)) cur))
+      match !allowed_override with
+      | None ->
+          let blocked = dedup_preserve (!prohibited_units @ units) in
+          prohibited_units := blocked;
+          raw_prohibit_units blocked
+      | Some cur ->
+          let filtered = List.filter (fun u -> not (List.mem u units)) cur in
+          allowed_override := Some filtered;
+          raw_set_allowed_units filtered)
 
-(** Updates whether unsafe modules are allowed. *)
+(** Updates whether unsafe modules are allowed in both OCaml state and [olang-rt]. *)
 let allow_unsafe_modules (allow : bool) : unit =
-  Mutex.protect state_mtx (fun () -> unsafe_allowed := allow)
+  Mutex.protect state_mtx (fun () ->
+      unsafe_allowed := allow;
+      unsafe_explicit_forbid := not allow;
+      raw_allow_unsafe_modules allow)
 
 (** Adapts a `.cmo` or `.cma` filename to `.cmxs` when {!is_native} is [true]. *)
 let adapt_filename (name : string) : string =
@@ -196,28 +202,57 @@ let unit_name_of_path (path : string) : string =
   let stem = try Filename.chop_extension base with Invalid_argument _ -> base in
   String.capitalize_ascii stem
 
-(** Shared implementation of {!loadfile} (`is_private = false`) and {!loadfile_private} (`is_private = true`). *)
+(** Shared implementation of {!loadfile} (`is_private = false`) and {!loadfile_private} (`is_private = true`),
+    enforcing unit-manifest and safety policies before and during {!raw_load_shared} and propagating
+    structured {!Error} exceptions directly without re-wrapping. *)
 let load_gen (path : string) (is_private : bool) : unit =
   let inferred_unit = unit_name_of_path path in
-  Mutex.protect state_mtx (fun () ->
-      if not is_private then (
-        let existing = dedup_preserve (builtin_main_units @ !public_loaded) in
-        if List.mem inferred_unit existing then
-          raise (Error (Module_already_loaded inferred_unit))));
-  let exported_units =
+  let pre_existing =
+    Mutex.protect state_mtx (fun () ->
+        let ex =
+          dedup_preserve
+            (raw_get_main_units () @ !public_loaded @ raw_public_loaded_units ())
+        in
+        if (not is_private) && List.mem inferred_unit ex then
+          raise (Error (Module_already_loaded inferred_unit));
+        if
+          (not !unsafe_explicit_forbid)
+          && List.mem inferred_unit !prohibited_units
+          && Sys.file_exists path
+        then
+          raise (Error (Unavailable_unit inferred_unit));
+        (match !allowed_override with
+        | Some [] when (not !unsafe_explicit_forbid) && Sys.file_exists path ->
+            raise (Error (Unavailable_unit inferred_unit))
+        | _ -> ());
+        ex)
+  in
+  let raw_units =
     match raw_load_shared path is_private with
-    | units -> if units = [] then [ inferred_unit ] else units
+    | units -> units
+    | exception (Error _ as dyn_exn) -> raise dyn_exn
     | exception Failure msg ->
         raise (Error (Cannot_open_dynamic_library (Sys_error msg)))
     | exception exn_init ->
         raise (Error (Library's_module_initializers_failed exn_init))
   in
+  let exported_units =
+    if raw_units = [] then (
+      Mutex.protect state_mtx (fun () ->
+          if List.mem inferred_unit !prohibited_units then
+            raise (Error (Unavailable_unit inferred_unit));
+          match !allowed_override with
+          | Some [] -> raise (Error (Unavailable_unit inferred_unit))
+          | _ -> ());
+      [ inferred_unit ])
+    else
+      raw_units
+  in
   if not is_private then
     Mutex.protect state_mtx (fun () ->
-        let existing = dedup_preserve (builtin_main_units @ !public_loaded) in
         List.iter
           (fun u ->
-            if List.mem u existing then raise (Error (Module_already_loaded u)))
+            if List.mem u pre_existing then raise (Error (Module_already_loaded u)))
           exported_units;
         public_loaded := dedup_preserve (!public_loaded @ exported_units))
 

@@ -136,14 +136,28 @@ impl GcRootLoweringMode {
     /// * `triple` - Target [`TargetTriple`].
     ///
     /// # Returns
-    /// [`Self::WasmLinearShadowStack`] on [`ObjectContainerFormat::Wasm`], or [`Self::StatepointStackmaps`] on native targets.
+    /// [`Self::WasmLinearShadowStack`] on [`ObjectContainerFormat::Wasm`],
+    /// [`Self::StatepointStackmaps`] on `x86_64`, `aarch64`, and `riscv64` native targets, or
+    /// [`Self::ShadowStackFallback`] on `s390x`/`ppc64le` ([`TargetArchFamily::Other`]).
     #[must_use]
     pub fn default_for_target(triple: &TargetTriple) -> Self {
-        match triple.object_format() {
-            ObjectContainerFormat::Wasm => Self::WasmLinearShadowStack,
-            ObjectContainerFormat::MachO
-            | ObjectContainerFormat::Elf
-            | ObjectContainerFormat::CoffPe => Self::StatepointStackmaps,
+        match (triple.object_format(), triple.arch_family()) {
+            (ObjectContainerFormat::Wasm, _)
+            | (_, TargetArchFamily::Wasm32 | TargetArchFamily::Wasm64) => {
+                Self::WasmLinearShadowStack
+            }
+            (
+                ObjectContainerFormat::MachO
+                | ObjectContainerFormat::Elf
+                | ObjectContainerFormat::CoffPe,
+                TargetArchFamily::X86_64 | TargetArchFamily::Aarch64 | TargetArchFamily::Riscv64,
+            ) => Self::StatepointStackmaps,
+            (
+                ObjectContainerFormat::MachO
+                | ObjectContainerFormat::Elf
+                | ObjectContainerFormat::CoffPe,
+                TargetArchFamily::Other,
+            ) => Self::ShadowStackFallback,
         }
     }
 
@@ -810,6 +824,33 @@ impl UpperIdent {
             });
         }
         Ok(Self(s))
+    }
+
+    /// Constructs the special OCaml `()` unit variant constructor identifier (`type t = | ()`).
+    ///
+    /// # Returns
+    /// [`UpperIdent`] representing `"()"`.
+    #[must_use]
+    pub fn unit_ctor() -> Self {
+        Self(String::from("()"))
+    }
+
+    /// Constructs the special OCaml `[]` nil variant/GADT constructor identifier (`type ('a, 'b) t = [] : ('a, 'a) t`).
+    ///
+    /// # Returns
+    /// [`UpperIdent`] representing `"[]"`.
+    #[must_use]
+    pub fn nil_ctor() -> Self {
+        Self(String::from("[]"))
+    }
+
+    /// Constructs the special OCaml `( :: )` cons variant/GADT constructor identifier (`| ( :: ) : 'a * ('b, 'c) t -> ('a -> 'b, 'c) t`).
+    ///
+    /// # Returns
+    /// [`UpperIdent`] representing `"( :: )"`.
+    #[must_use]
+    pub fn cons_ctor() -> Self {
+        Self(String::from("( :: )"))
     }
 
     /// Borrows the validated uppercase identifier slice.
@@ -1963,5 +2004,208 @@ impl ArtifactNamingConvention {
             "wasm" => Some(Self::Wasm),
             _ => None,
         }
+    }
+}
+
+/// Separate-compilation artifact extension policy selecting standard OCaml extensions vs explicit `olang` extensions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ArtifactExtensionPolicy {
+    /// Emit and prioritize standard OCaml extensions (`.cmi`, `.cmx`, `.cmxa`, `.cmxs`, `.cmt`, `.cmti`, `.cmo`, `.cma`).
+    ///
+    /// Required for drop-in `dune`, `opam`, `ocamlfind`, and `ocamlmklib` compatibility.
+    #[default]
+    StandardOcamlExtensions,
+    /// Emit and prioritize explicit `olang`-prefixed extensions (`.ocmi`, `.ocmx`, `.ocmxa`, `.ocmt`, `.ocmo`).
+    ExplicitOlangExtensions,
+}
+
+impl ArtifactExtensionPolicy {
+    /// Returns the primary compiled module interface extension without leading dot (`"cmi"` or `"ocmi"`).
+    ///
+    /// # Returns
+    /// Interface extension slice.
+    #[must_use]
+    pub const fn cmi_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cmi",
+            Self::ExplicitOlangExtensions => "ocmi",
+        }
+    }
+
+    /// Returns the primary cross-module native summary extension without leading dot (`"cmx"` or `"ocmx"`).
+    ///
+    /// # Returns
+    /// Native unit summary extension slice.
+    #[must_use]
+    pub const fn cmx_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cmx",
+            Self::ExplicitOlangExtensions => "ocmx",
+        }
+    }
+
+    /// Returns the primary native library archive descriptor extension without leading dot (`"cmxa"` or `"ocmxa"`).
+    ///
+    /// # Returns
+    /// Native archive manifest extension slice.
+    #[must_use]
+    pub const fn cmxa_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cmxa",
+            Self::ExplicitOlangExtensions => "ocmxa",
+        }
+    }
+
+    /// Returns the native shared plugin extension without leading dot (`"cmxs"`).
+    ///
+    /// # Returns
+    /// Shared plugin extension slice (`"cmxs"`).
+    #[must_use]
+    pub const fn cmxs_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions | Self::ExplicitOlangExtensions => "cmxs",
+        }
+    }
+
+    /// Returns the binary typed-tree implementation artifact extension without leading dot (`"cmt"` or `"ocmt"`).
+    ///
+    /// # Returns
+    /// Typed implementation artifact extension slice.
+    #[must_use]
+    pub const fn cmt_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cmt",
+            Self::ExplicitOlangExtensions => "ocmt",
+        }
+    }
+
+    /// Returns the binary typed-tree interface artifact extension without leading dot (`"cmti"` or `"ocmti"`).
+    ///
+    /// # Returns
+    /// Typed interface artifact extension slice.
+    #[must_use]
+    pub const fn cmti_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cmti",
+            Self::ExplicitOlangExtensions => "ocmti",
+        }
+    }
+
+    /// Returns the bytecode object extension without leading dot (`"cmo"` or `"ocmo"`).
+    ///
+    /// # Returns
+    /// Bytecode unit extension slice.
+    #[must_use]
+    pub const fn cmo_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cmo",
+            Self::ExplicitOlangExtensions => "ocmo",
+        }
+    }
+
+    /// Returns the bytecode library archive extension without leading dot (`"cma"` or `"ocma"`).
+    ///
+    /// # Returns
+    /// Bytecode archive extension slice.
+    #[must_use]
+    pub const fn cma_extension(self) -> &'static str {
+        match self {
+            Self::StandardOcamlExtensions => "cma",
+            Self::ExplicitOlangExtensions => "ocma",
+        }
+    }
+
+    /// Returns the ordered pair of interface extensions probed when resolving `-I` / `-H` imports.
+    ///
+    /// # Returns
+    /// Two-element array of candidate extensions (`["cmi", "ocmi"]` or `["ocmi", "cmi"]`).
+    #[must_use]
+    pub const fn cmi_lookup_order(self) -> [&'static str; 2] {
+        match self {
+            Self::StandardOcamlExtensions => ["cmi", "ocmi"],
+            Self::ExplicitOlangExtensions => ["ocmi", "cmi"],
+        }
+    }
+
+    /// Returns the ordered pair of native cross-module summary extensions probed during optimization/linking.
+    ///
+    /// # Returns
+    /// Two-element array of candidate extensions (`["cmx", "ocmx"]` or `["ocmx", "cmx"]`).
+    #[must_use]
+    pub const fn cmx_lookup_order(self) -> [&'static str; 2] {
+        match self {
+            Self::StandardOcamlExtensions => ["cmx", "ocmx"],
+            Self::ExplicitOlangExtensions => ["ocmx", "cmx"],
+        }
+    }
+}
+
+/// Validated hierarchical module prefix supplied to `-for-pack <Prefix>` (e.g. `"Mylib"` or `"Outer.Inner"`).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PackModulePrefix {
+    /// Original `.`-separated capitalized module hierarchy (`"Outer.Inner"`).
+    dotted: String,
+    /// Double-underscore-mangled native symbol prefix (`"Outer__Inner"`).
+    mangled: String,
+}
+
+impl PackModulePrefix {
+    /// Validates a `.`-separated capitalized OCaml module prefix for `-for-pack`.
+    ///
+    /// # Arguments
+    /// * `raw` - Candidate module pack prefix (e.g. `"Pack"` or `"Top.Sub"`).
+    ///
+    /// # Returns
+    /// Validated [`PackModulePrefix`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if `raw` is empty or any `.`-segment is not a valid [`UpperIdent`].
+    pub fn new(raw: impl Into<String>) -> OlangResult<Self> {
+        let s = raw.into();
+        let mut mangled = String::new();
+        for (idx, seg) in s.split('.').enumerate() {
+            if UpperIdent::new(seg).is_err() {
+                return Err(OlangError::InvalidDomainValue {
+                    type_name: "PackModulePrefix",
+                    rejected_value: s,
+                    constraint: "pack prefix must consist of '.'-separated capitalized OCaml module names",
+                });
+            }
+            if idx > 0 {
+                mangled.push_str("__");
+            }
+            mangled.push_str(seg);
+        }
+        Ok(Self { dotted: s, mangled })
+    }
+
+    /// Borrows the `.`-separated module path prefix (e.g. `"Outer.Inner"`).
+    ///
+    /// # Returns
+    /// Dotted prefix `&str`.
+    #[must_use]
+    pub fn as_dotted_str(&self) -> &str {
+        &self.dotted
+    }
+
+    /// Borrows the `__`-joined symbol mangling prefix (e.g. `"Outer__Inner"`).
+    ///
+    /// # Returns
+    /// Mangled symbol prefix `&str`.
+    #[must_use]
+    pub fn as_mangled_prefix(&self) -> &str {
+        &self.mangled
+    }
+
+    /// Formats the packed compilation-unit symbol prefix for a child module `unit` (`"<Prefix>__<Unit>"`).
+    ///
+    /// # Arguments
+    /// * `unit` - Capitalized child compilation unit name.
+    ///
+    /// # Returns
+    /// Mangled packed unit identifier (e.g. `"Outer__Inner__Helper"`).
+    #[must_use]
+    pub fn qualify_unit(&self, unit: &UpperIdent) -> String {
+        format!("{}__{}", self.mangled, unit.as_str())
     }
 }

@@ -40,3 +40,13 @@
 ## Generalized Local Definitions
 
 1. Local `let ... in` bindings generalize structure-level declarations into expression position, supporting `let type t = ... in e`, `let nonrec type t = ... in e`, `let module M = ... in e`, `let module type S = ... in e`, `let class c = ... in e`, `let class type ct = ... in e`, `let exception E ... in e`, and `let open M in e` (OCaml 5.5+).
+
+
+## Full Attribute Payloads Extensions and Custom Indexing Operators
+
+1. Attribute and extension payloads (`AttrPayload`) support empty payloads, multi-item structure payloads (`PStr`), signature item payloads (`PSig`, introduced by `:`), core type payloads (`PTyp`, introduced by `:`), and pattern-with-optional-guard payloads (`PPat`, introduced by `?`).
+2. `[%ext payload]` extension nodes are valid across expressions, patterns, core type expressions, module expressions, module types, structure items, signature items, class expressions, class types, class fields, and class signature fields.
+3. `[@attr payload]` post-item and inline attributes attach cleanly to patterns (`fun (x [@warning "-27"]) -> e`), expressions, types, and class/object fields, while `[@@...]` and `[@@@...]` item/floating attributes are accepted inside `object ... end` and `class type` bodies.
+4. Keyword extension forms (`let%ext`, `and%ext`, `match%ext`, `function%ext`, `fun%ext`, `try%ext`, `if%ext`, `while%ext`, `for%ext`, `assert%ext`, `lazy%ext`, `object%ext`, `new%ext`, `module%ext` including `module%ext rec`, `open%ext`, `include%ext`, `type%ext`, `val%ext`, `external%ext`, `exception%ext`, and `class%ext`) desugar deterministically into extension nodes wrapping their parsed syntactic construct.
+5. User-defined custom indexing operators (`let ( .%() )`, `let ( .%()<- )`, `let ( .%[] )`, `let ( .%[]<- )`, `let ( .%{} )`, `let ( .%{}<- )`, and multi-index `let ( .%(;..) )` forms with arbitrary operator suffix characters) and module-qualified indexing accesses (`a.M.%(i1; i2) <- v`) parse as first-class value identifiers and index expressions.
+6. Column-1 `#` is treated as a `# <digits> "<file>"` line directive strictly when `#` plus horizontal whitespace is immediately followed by an ASCII decimal digit (`0..=9`), preserving column-1 `#class_path` polymorphic class-row type expressions; unclosed string literals inside `(* ... *)` comments are lexically rejected.

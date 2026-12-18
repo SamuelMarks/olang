@@ -4,7 +4,7 @@
 // RUN: %olang_opt --convert-oml-to-llvm-statepoints %s | %FileCheck %s
 
 // CHECK: llvm.func @olang_rt_call_gc(!llvm.ptr, i64)
-// CHECK: llvm.func @caml_modify(!llvm.ptr<1>, !llvm.ptr<1>)
+// CHECK: llvm.func @olang_rt_shade_old_if_marking(!llvm.ptr<1>)
 // CHECK-NOT: gc-leaf-function
 
 module {
@@ -22,7 +22,7 @@ module {
     "oml.poll_safepoint"(%ds) : (!oml.domain_state) -> ()
     %c1 = arith.constant 1 : i64
     %next_n = "oml.tag_int"(%u) : (i64) -> !oml.value
-    // CHECK: llvm.call @caml_modify
+    // CHECK: llvm.call @olang_rt_shade_old_if_marking
     "oml.caml_modify"(%ds, %boxed, %c0, %next_n) : (!oml.domain_state, !oml.value, i64, !oml.value) -> ()
     // CHECK: llvm.br ^bb1(
     %rec = "oml.direct_call"(%ds, %boxed, %next_n) {callee = @self_tail_loop} : (!oml.domain_state, !oml.value, !oml.value) -> !oml.value

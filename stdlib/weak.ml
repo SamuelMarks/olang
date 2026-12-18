@@ -3,7 +3,7 @@
     (`caml_weak_*`) and bucketed weak hash-consing sets ([Make]). *)
 
 (** Mutable array of weak references backed by an [olang-rt] ephemeron/weak block (`2` header words + `len` key slots). *)
-type !'a t = [ `Weak_t of 'a option ]
+type !'a t
 
 (** Reserved ephemeron data+link prefix words in [olang-rt]'s weak block layout (`2`). *)
 let additional_values : int = 2

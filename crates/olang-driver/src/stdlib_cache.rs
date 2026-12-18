@@ -4,11 +4,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use olang_codegen::{
     CodegenArtifactKind, CodegenRequest, CrossModuleInlineMode, DebugInfoMode, ImportedOcmxTable,
     InlinableHlomlSnippet, LlvmTargetPort, LtoMode, MlirDialectPurity, OCMX_MAGIC,
-    OcmxExportSymbol, OcmxSummary, SourceUnitMetadata, classify_hloml_fn_purity,
+    OcmxArtifactCache, OcmxExportSymbol, OcmxSummary, SourceUnitMetadata, StartupRuntimeMode,
+    classify_hloml_fn_purity,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_lower_hloml::{
@@ -29,7 +31,8 @@ use olang_ports::{
     process::{CommandSpec, ProcessPort},
 };
 use olang_sema::{
-    SemaConfig, check_implementation, check_interface, cmi::OCMI_MAGIC, emit_verified_cmi,
+    SemaAliasDepsMode, SemaConfig, check_implementation, check_interface, cmi::OCMI_V2_MAGIC,
+    emit_verified_cmi,
 };
 use olang_syntax::{
     ast::{ModExpr, ModPath, StructItem},
@@ -49,10 +52,14 @@ use olang_types::{
 };
 
 use crate::{
+    archive::{
+        discover_packed_siblings_in_dirs, mangle_for_pack_unit_name, rewrite_mlir_spec_for_pack,
+        rewrite_ocmx_exports_for_pack,
+    },
     cli::{CompanionLibrary, LinkerOverride},
     dep_graph::{
         AliasDepsMode, STDLIB_BUILD_ORDER, extract_free_module_refs_ml_with_mode,
-        extract_free_module_refs_mli_with_mode, unit_name_from_path,
+        extract_free_module_refs_mli_with_mode, stdlib_build_waves, unit_name_from_path,
     },
     msvc_toolchain::{MsvcDiscoveryRequest, resolve_msvc_toolchain},
     startup::{
@@ -65,7 +72,8 @@ use crate::{
 };
 
 /// Environment variable names forwarded to native C compiler, archiver, and linker subprocesses.
-pub const HOST_TOOLCHAIN_ENV_KEYS: [&str; 34] = [
+pub const HOST_TOOLCHAIN_ENV_KEYS: [&str; 35] = [
+    "OLANG_OPAM_WHERE",
     "PATH",
     "PATHEXT",
     "SystemRoot",
@@ -620,6 +628,31 @@ impl DriverToolchainPaths {
 /// Resolved `stdlib/` [`PathBuf`].
 #[must_use]
 pub fn discover_stdlib_dir_fallback(exe_hint: Option<&Path>, fs: &dyn FsPort) -> PathBuf {
+    let env = host_toolchain_env();
+    discover_stdlib_dir_fallback_with_env(exe_hint, Some(&env), fs)
+}
+
+/// Resolves the `stdlib/` directory path honoring an explicit `OLANG_OPAM_WHERE` environment entry.
+///
+/// # Arguments
+/// * `exe_hint` - Optional running `olang` executable path.
+/// * `env` - Optional environment variable snapshot checked for `OLANG_OPAM_WHERE`.
+/// * `fs` - [`FsPort`] implementation.
+///
+/// # Returns
+/// Resolved `stdlib/` [`PathBuf`].
+#[must_use]
+pub fn discover_stdlib_dir_fallback_with_env(
+    exe_hint: Option<&Path>,
+    env: Option<&BTreeMap<String, String>>,
+    fs: &dyn FsPort,
+) -> PathBuf {
+    if let Some(opam_where) = env.and_then(|m| m.get("OLANG_OPAM_WHERE")) {
+        let where_path = PathBuf::from(opam_where);
+        if fs.exists(&where_path) {
+            return where_path;
+        }
+    }
     if let Ok((_, stdlib_dir)) = discover_repo_and_stdlib_dir(exe_hint, fs) {
         return stdlib_dir;
     }
@@ -792,8 +825,83 @@ pub struct CompiledMlUnit {
     pub warnings: Vec<olang_sema::checker::SemaDiagnostic>,
     /// Whether post-optimization `oml` IR retains live `Effect` runtime or module references.
     pub effect_usage: EffectRuntimeUsage,
+    /// Whether this unit is proven 100% free of GC, exception, `Stdlib`, and C FFI runtime calls.
+    pub startup_runtime_mode: StartupRuntimeMode,
     /// Extracted `[@@wasm_export]` and `[@@wasm_import]` bindings for `.mjs`/`.d.ts`/`.wit` generation.
     pub wasm_bindings: WasmModuleBindingsSpec,
+}
+
+/// Proves whether an optimized `oml` [`MlirModuleSpec`] with `slot_paths` is completely runtime-free.
+///
+/// Requires `0` GC allocations/safepoints, `0` exception traps/raises, `0` external calls, and `0` dynamic slot wrappers.
+///
+/// # Arguments
+/// * `oml_spec` - Post-optimization `oml` [`MlirModuleSpec`].
+/// * `slot_paths` - Exported dynamic slot index chains for the unit.
+///
+/// # Returns
+/// [`StartupRuntimeMode::LeafBootstrap`] when provably runtime-free, else [`StartupRuntimeMode::FullRuntime`].
+#[must_use]
+pub fn classify_oml_startup_runtime_mode(
+    oml_spec: &MlirModuleSpec,
+    slot_paths: &[(String, Vec<usize>)],
+) -> StartupRuntimeMode {
+    if !slot_paths.is_empty() {
+        return StartupRuntimeMode::FullRuntime;
+    }
+    let defined_fns: BTreeSet<&str> = oml_spec
+        .functions
+        .iter()
+        .filter(|f| !f.blocks.is_empty())
+        .map(|f| f.sym_name.as_str())
+        .collect();
+    for f in &oml_spec.functions {
+        if f.blocks.is_empty() {
+            return StartupRuntimeMode::FullRuntime;
+        }
+        for blk in &f.blocks {
+            for op in &blk.ops {
+                let is_pure = match op {
+                    OpKind::FuncCall { callee, .. } => defined_fns.contains(callee.as_str()),
+                    OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. }
+                    | OpKind::FuncReturn { .. } => true,
+                    OpKind::Generic { op_name, .. } => matches!(
+                        op_name.as_str(),
+                        "arith.constant"
+                            | "oml.tag_int"
+                            | "oml.untag_int"
+                            | "oml.make_header"
+                            | "oml.header_tag"
+                            | "oml.header_wosize"
+                            | "oml.alloc_stack_block"
+                            | "oml.load_field"
+                            | "oml.store_init"
+                            | "llvm.fneg"
+                            | "llvm.fadd"
+                            | "llvm.fsub"
+                            | "llvm.fmul"
+                            | "llvm.fdiv"
+                            | "llvm.add"
+                            | "llvm.sub"
+                            | "llvm.mul"
+                            | "llvm.and"
+                            | "llvm.or"
+                            | "llvm.xor"
+                            | "llvm.shl"
+                            | "llvm.lshr"
+                            | "llvm.ashr"
+                            | "llvm.icmp"
+                    ),
+                };
+                if !is_pure {
+                    return StartupRuntimeMode::FullRuntime;
+                }
+            }
+        }
+    }
+    StartupRuntimeMode::LeafBootstrap
 }
 
 /// Checks whether a symbol or primitive name references the `Effect` stdlib unit or fiber runtime.
@@ -851,6 +959,7 @@ pub fn classify_oml_effect_usage(oml_spec: &MlirModuleSpec) -> EffectRuntimeUsag
                     OpKind::FuncCall { .. }
                     | OpKind::CfBr { .. }
                     | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. }
                     | OpKind::FuncReturn { .. } => {}
                 }
             }
@@ -924,6 +1033,8 @@ pub struct UnitCodegenConfig {
     pub role: UnitLinkRole,
     /// Cross-module `.ocmx` opacity policy (`-opaque`).
     pub opaque_mode: OpaqueMode,
+    /// Optional `-for-pack <Prefix>` enclosing packed-module path for symbol mangling.
+    pub for_pack_prefix: Option<String>,
 }
 
 /// Compiles a single `.ml` implementation into native/`ThinLTO` `.o` bytes alongside its [`OcmxSummary`].
@@ -995,6 +1106,7 @@ pub fn compile_ml_unit_for_role(
         pgo_mode: PgoMode::Disabled,
         role: codegen_modes.3,
         opaque_mode: OpaqueMode::StandardCrossModule,
+        for_pack_prefix: None,
     };
     compile_ml_unit_with_config(ml_path, source_text, sema_cfg, &cfg, triple, ports)
 }
@@ -1022,28 +1134,146 @@ pub fn compile_ml_unit_with_config(
     triple: &TargetTriple,
     ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
 ) -> OlangResult<CompiledMlUnit> {
+    compile_ml_unit_with_config_and_cache(ml_path, source_text, sema_cfg, cfg, triple, None, ports)
+}
+
+/// Compiles a single `.ml` implementation under [`UnitCodegenConfig`] using an optional shared
+/// [`OcmxArtifactCache`] for `O(1)` lazy `.ocmx`/`.cmx` demand-loading.
+///
+/// # Arguments
+/// * `ml_path` - Source `.ml` path.
+/// * `source_text` - UTF-8 OCaml implementation text.
+/// * `sema_cfg` - [`SemaConfig`] supplying `-I` search directories and optional `.ocmi` output.
+/// * `cfg` - [`UnitCodegenConfig`] carrying optimization, debug, LTO, CPU, PGO, role, and `-for-pack` settings.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ocmx_cache` - Optional thread-safe [`OcmxArtifactCache`] shared across parallel unit builds.
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// [`CompiledMlUnit`] containing [`LinkedUnitSpec`], object/bitcode bytes, [`OcmxSummary`], and warnings.
+///
+/// # Errors
+/// Returns [`OlangError`] on frontend, `.ocmx` load, lowering, verification, or codegen failure.
+pub fn compile_ml_unit_with_config_and_cache(
+    ml_path: &Path,
+    source_text: &str,
+    sema_cfg: &SemaConfig,
+    cfg: &UnitCodegenConfig,
+    triple: &TargetTriple,
+    ocmx_cache: Option<&OcmxArtifactCache>,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<CompiledMlUnit> {
     let (fs, mlir_session, llvm_target) = ports;
     let typed = check_implementation(ml_path, source_text, sema_cfg, Some(fs))?;
     let wasm_bindings = extract_wasm_module_bindings(&typed)?;
     if sema_cfg.emit_ocmi_output.is_some() {
         let _ = emit_verified_cmi(&typed, ml_path, sema_cfg, Some(fs))?;
     }
+    let referenced_units: BTreeSet<String> = typed.external_modules.keys().cloned().collect();
+    let local_cache = OcmxArtifactCache::new();
+    let active_cache: &OcmxArtifactCache = ocmx_cache.unwrap_or(&local_cache);
     let imported = match cfg.opaque_mode {
         OpaqueMode::Opaque => ImportedOcmxTable::default(),
-        OpaqueMode::StandardCrossModule => ImportedOcmxTable::load_from_include_dirs(
+        OpaqueMode::StandardCrossModule => active_cache.load_referenced_units(
             &sema_cfg.include_dirs,
+            &referenced_units,
             fs,
             Some(triple),
             CrossModuleInlineMode::from_opt_level(cfg.opt_level),
         )?,
     };
-    let (oml_spec, ocmx_exports, leaf_needs_global_slots) =
+    let effective_unit_name = cfg.for_pack_prefix.as_deref().map_or_else(
+        || typed.unit_name.clone(),
+        |pfx| mangle_for_pack_unit_name(pfx, &typed.unit_name),
+    );
+    let (mut oml_spec, mut ocmx_exports, leaf_needs_global_slots) =
         lower_and_optimize_unit_to_oml(&typed, &imported, cfg)?;
+    if let Some(ref pack_pfx) = cfg.for_pack_prefix {
+        let sibs = discover_packed_siblings_in_dirs(
+            pack_pfx,
+            &referenced_units,
+            &sema_cfg.include_dirs,
+            fs,
+        );
+        let sib_pairs: Vec<(String, String)> = sibs
+            .into_iter()
+            .map(|s| {
+                let m = mangle_for_pack_unit_name(pack_pfx, &s);
+                (s, m)
+            })
+            .collect();
+        rewrite_mlir_spec_for_pack(
+            &mut oml_spec,
+            &typed.unit_name,
+            &effective_unit_name,
+            &sib_pairs,
+        );
+        rewrite_ocmx_exports_for_pack(&mut ocmx_exports, &typed.unit_name, &effective_unit_name);
+    }
+    let leaf_slots_need = if leaf_needs_global_slots {
+        LeafGlobalSlotsNeed::Retain
+    } else {
+        LeafGlobalSlotsNeed::Elide
+    };
+    finish_compiled_ml_unit_codegen(
+        ml_path,
+        &typed,
+        &effective_unit_name,
+        (oml_spec, ocmx_exports, wasm_bindings, leaf_slots_need),
+        cfg,
+        triple,
+        (mlir_session, llvm_target),
+    )
+}
+
+/// Whether an [`UnitLinkRole::ExecutableLeaf`] unit still requires `@olang_unit_mod_*` slot wrappers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeafGlobalSlotsNeed {
+    /// Leaf unit makes zero `@olang_global_*` references; elide `pack_module` and slot wrappers.
+    Elide,
+    /// Leaf unit references `@olang_global_*`; retain `pack_module` and slot wrappers.
+    Retain,
+}
+
+/// Completes `oml -> llvm` conversion, export wrapper attachment, and LLVM 23 native object emission.
+///
+/// # Arguments
+/// * `ml_path` - Source `.ml` path.
+/// * `typed` - Elaborated [`olang_sema::TypedModule`].
+/// * `effective_unit_name` - Raw or `-for-pack`-mangled unit identifier.
+/// * `lowered` - `(oml_spec, ocmx_exports, wasm_bindings, leaf_slots_need)` tuple.
+/// * `cfg` - [`UnitCodegenConfig`].
+/// * `triple` - Target [`TargetTriple`].
+/// * `ports` - `(mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// Assembled [`CompiledMlUnit`].
+///
+/// # Errors
+/// Returns [`OlangError`] on MLIR `llvm`-dialect construction or LLVM 23 codegen failure.
+fn finish_compiled_ml_unit_codegen(
+    ml_path: &Path,
+    typed: &olang_sema::TypedModule,
+    effective_unit_name: &str,
+    lowered: (
+        MlirModuleSpec,
+        Vec<OcmxExportSymbol>,
+        WasmModuleBindingsSpec,
+        LeafGlobalSlotsNeed,
+    ),
+    cfg: &UnitCodegenConfig,
+    triple: &TargetTriple,
+    ports: (&PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<CompiledMlUnit> {
+    let (oml_spec, ocmx_exports, wasm_bindings, leaf_slots_need) = lowered;
+    let (mlir_session, llvm_target) = ports;
     let gc_mode = GcRootLoweringMode::default_for_target(triple);
     let c_call_arities = extract_oml_c_call_arities(&oml_spec);
     let base_mod =
-        convert_oml_to_llvm_in_memory(&typed.unit_name, &oml_spec, gc_mode, mlir_session)?;
-    let slot_paths = if cfg.role == UnitLinkRole::ExecutableLeaf && !leaf_needs_global_slots {
+        convert_oml_to_llvm_in_memory(effective_unit_name, &oml_spec, gc_mode, mlir_session)?;
+    let slot_paths = if cfg.role == UnitLinkRole::ExecutableLeaf
+        && leaf_slots_need == LeafGlobalSlotsNeed::Elide
+    {
         Vec::new()
     } else {
         collect_nested_slot_paths(&typed.sig_body, &typed.arena)
@@ -1051,7 +1281,7 @@ pub fn compile_ml_unit_with_config(
     let wrapped_mod = append_unit_export_wrappers_in_memory_with_c_calls(
         mlir_session,
         base_mod,
-        &typed.unit_name,
+        effective_unit_name,
         (&slot_paths, &c_call_arities),
         gc_mode,
         stackmap_symbol_for_triple(triple),
@@ -1064,7 +1294,7 @@ pub fn compile_ml_unit_with_config(
     let dot_dir = Path::new(".");
     let src_dir = ml_path.parent().unwrap_or(dot_dir);
     let meta = SourceUnitMetadata::new(
-        NonEmptyText::new(typed.unit_name.clone())?,
+        NonEmptyText::new(effective_unit_name)?,
         NonEmptyText::new(src_name)?,
         src_dir,
         LineNumber::ONE,
@@ -1087,20 +1317,22 @@ pub fn compile_ml_unit_with_config(
         &req,
     )?;
     let effect_usage = classify_oml_effect_usage(&oml_spec);
-    let ocmx_summary = OcmxSummary {
-        unit_name: UpperIdent::new(typed.unit_name.clone())?,
-        target_triple: triple.clone(),
-        opt_level: cfg.opt_level,
-        exported_symbols: ocmx_exports,
-        constant_closures: Vec::new(),
-        inlineable_functions: Vec::new(),
-    };
+    let startup_runtime_mode = classify_oml_startup_runtime_mode(&oml_spec, &slot_paths);
+    let ocmx_summary = OcmxSummary::from_exports(
+        UpperIdent::new(effective_unit_name.to_owned())?,
+        triple.clone(),
+        cfg.opt_level,
+        ocmx_exports,
+    );
+    let mut unit_spec = LinkedUnitSpec::from_unit_name_for_target(effective_unit_name, triple);
+    unit_spec.unit_name.clone_from(&typed.unit_name);
     Ok(CompiledMlUnit {
-        unit_spec: LinkedUnitSpec::from_unit_name(&typed.unit_name),
+        unit_spec,
         object_bytes: out.as_bytes().to_vec(),
         ocmx_summary,
-        warnings: typed.warnings,
+        warnings: typed.warnings.clone(),
         effect_usage,
+        startup_runtime_mode,
         wasm_bindings,
     })
 }
@@ -1259,16 +1491,16 @@ const STDLIB_STAT_INDEX_MAGIC: [u8; 4] = *b"OLSI";
 
 /// Salted binary wire format version (`v30`) for `stdlib-stat-index.bin`.
 ///
-/// Mixes `CARGO_PKG_VERSION`, [`OCMI_MAGIC`], and [`OCMX_MAGIC`] so compiler or format upgrades
+/// Mixes `CARGO_PKG_VERSION`, [`OCMI_V2_MAGIC`], and [`OCMX_MAGIC`] so compiler or format upgrades
 /// deterministically invalidate stale cached `stdlib` artifacts.
 pub const STDLIB_STAT_INDEX_VERSION: u32 = {
-    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001e_u32;
+    let mut hash: u32 = 0x811c_9dc5_u32 ^ 0x001f_u32;
     let mut pkg = env!("CARGO_PKG_VERSION").as_bytes();
     while let Some((&b, rest)) = pkg.split_first() {
         hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
         pkg = rest;
     }
-    let mut cmi = OCMI_MAGIC.as_slice();
+    let mut cmi = OCMI_V2_MAGIC.as_slice();
     while let Some((&b, rest)) = cmi.split_first() {
         hash = (hash ^ u32::from_le_bytes([b, 0, 0, 0])).wrapping_mul(0x0100_0193);
         cmi = rest;
@@ -1831,6 +2063,8 @@ fn compute_stdlib_tree_digest(stdlib_dir: &Path, fs: &dyn FsPort) -> u64 {
 pub struct StdlibCacheProfile<'a> {
     /// Optimization level (`O0`..`O3`).
     pub opt_level: OptimizationLevel,
+    /// Debug metadata mode (`Disabled`, `DwarfLineTables`, `CodeViewPdb`).
+    pub debug_info: DebugInfoMode,
     /// Link-time optimization mode (`Disabled`, `ThinLto`, `FullLto`).
     pub lto_mode: LtoMode,
     /// Target CPU microarchitecture vectorization/atomics policy.
@@ -1838,6 +2072,19 @@ pub struct StdlibCacheProfile<'a> {
 }
 
 impl StdlibCacheProfile<'_> {
+    /// Returns the deterministic debug-info cache slug (`"nodbg"`, `"dwarf"`, or `"codeview"`).
+    ///
+    /// # Returns
+    /// Static debug-info cache token.
+    #[must_use]
+    pub const fn debug_slug(&self) -> &'static str {
+        match self.debug_info {
+            DebugInfoMode::Disabled => "nodbg",
+            DebugInfoMode::DwarfLineTables => "dwarf",
+            DebugInfoMode::CodeViewPdb => "codeview",
+        }
+    }
+
     /// Returns the deterministic LTO cache slug (`"nolto"`, `"thinlto"`, or `"fulllto"`).
     ///
     /// # Returns
@@ -1868,95 +2115,179 @@ impl StdlibCacheProfile<'_> {
     }
 }
 
-/// Compiles (when absent in pool) and stages `.ocmi`, `.ocmx`, and `.o`/`.obj` artifacts for a single `stdlib` stem.
+/// Ensures `cmi_dir/<unit_lower>.ocmi` exists for `stem` whenever `<stem>.mli` is present.
 ///
 /// # Arguments
 /// * `stem` - Lowercase `stdlib` unit stem.
-/// * `dirs` - `(stdlib_src_dir, cmi_pool_dir, obj_dir, mask_cmi_dir)` paths.
-/// * `profile` - [`StdlibCacheProfile`] governing optimization, LTO bitcode emission, and CPU tuning.
-/// * `triple` - Target [`TargetTriple`].
-/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
-///
-/// # Returns
-/// Pair `(obj_path, LinkedUnitSpec)`.
+/// * `stdlib_src_dir` - `stdlib/` source directory.
+/// * `cmi_dir` - Shared profile `cmi/` directory.
+/// * `fs` - [`FsPort`] implementation.
 ///
 /// # Errors
-/// Returns [`OlangError`] on interface/implementation compilation or filesystem failure.
-fn stage_stdlib_stem_artifacts(
+/// Returns [`OlangError`] if reading or typechecking `<stem>.mli` fails.
+fn ensure_stdlib_stem_cmi(
     stem: &str,
-    dirs: (&Path, &Path, &Path, &Path),
-    profile: &StdlibCacheProfile<'_>,
-    triple: &TargetTriple,
-    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
-) -> OlangResult<(PathBuf, LinkedUnitSpec)> {
-    let (stdlib_src_dir, cmi_pool_dir, obj_dir, mask_cmi_dir) = dirs;
-    let (fs, mlir_session, llvm_target) = ports;
+    stdlib_src_dir: &Path,
+    cmi_dir: &Path,
+    fs: &dyn FsPort,
+) -> OlangResult<()> {
     let mli_path = stdlib_src_dir.join(format!("{stem}.mli"));
     let ml_path = stdlib_src_dir.join(format!("{stem}.ml"));
     let cap_name = unit_name_from_path(&ml_path)?;
     let unit_lower = cap_name.to_ascii_lowercase();
-    let cmi_fname = format!("{unit_lower}.ocmi");
-    let ocmx_fname = format!("{unit_lower}.ocmx");
-    let pool_cmi = cmi_pool_dir.join(&cmi_fname);
-    let pool_ocmx = cmi_pool_dir.join(&ocmx_fname);
+    let pool_cmi = cmi_dir.join(format!("{unit_lower}.ocmi"));
+    let stdlib_alias_mode = if stem == "stdlib" {
+        SemaAliasDepsMode::NoAliasDeps
+    } else {
+        SemaAliasDepsMode::TrackAliasDeps
+    };
     if fs.exists(&mli_path) && !fs.exists(&pool_cmi) {
         let mli_src = fs.read_to_string(&mli_path)?;
         let cfg = SemaConfig {
-            include_dirs: vec![mask_cmi_dir.to_path_buf()],
-            emit_ocmi_output: Some(pool_cmi.clone()),
+            include_dirs: vec![cmi_dir.to_path_buf()],
+            emit_ocmi_output: Some(pool_cmi),
+            alias_deps: stdlib_alias_mode,
+            ..SemaConfig::default()
         };
         let typed_mli = check_interface(&mli_path, &mli_src, &cfg, Some(fs))?;
         let _ = emit_verified_cmi(&typed_mli, &mli_path, &cfg, Some(fs))?;
     }
+    Ok(())
+}
 
-    if fs.exists(&pool_cmi) {
-        let staged_cmi = mask_cmi_dir.join(&cmi_fname);
-        if !fs.exists(&staged_cmi) {
-            let raw_cmi = fs.read_bytes(&pool_cmi)?;
-            fs.write_bytes(&staged_cmi, &raw_cmi)?;
-        }
-    }
-
+/// Compiles (when absent in `obj_dir` or `cmi_dir`) `<stem>.ml` into `obj_dir/<stem>.o` and `cmi_dir/<unit>.ocmx`.
+///
+/// # Arguments
+/// * `stem` - Lowercase `stdlib` unit stem.
+/// * `dirs` - `(stdlib_src_dir, cmi_dir, obj_dir)` paths.
+/// * `profile` - [`StdlibCacheProfile`] governing optimization, LTO bitcode emission, and CPU tuning.
+/// * `triple` - Target [`TargetTriple`].
+/// * `ocmx_cache` - Shared [`OcmxArtifactCache`].
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
+///
+/// # Returns
+/// Target `.o`/`.obj` path for `stem`.
+///
+/// # Errors
+/// Returns [`OlangError`] on implementation compilation or filesystem failure.
+fn compile_stdlib_stem_ml_if_needed(
+    stem: &str,
+    dirs: (&Path, &Path, &Path),
+    profile: &StdlibCacheProfile<'_>,
+    triple: &TargetTriple,
+    ocmx_cache: &OcmxArtifactCache,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<PathBuf> {
+    let (stdlib_src_dir, cmi_dir, obj_dir) = dirs;
+    let (fs, mlir_session, llvm_target) = ports;
+    let ml_path = stdlib_src_dir.join(format!("{stem}.ml"));
+    let cap_name = unit_name_from_path(&ml_path)?;
+    let unit_lower = cap_name.to_ascii_lowercase();
+    let pool_cmi = cmi_dir.join(format!("{unit_lower}.ocmi"));
+    let pool_ocmx = cmi_dir.join(format!("{unit_lower}.ocmx"));
     let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
     let obj_path = obj_dir.join(format!("{stem}.{}", naming.object_extension()));
-    if !fs.exists(&obj_path) {
-        let raw_ml_src = fs.read_to_string(&ml_path)?;
-        let ml_src = if stem == "stdlib" {
-            mask_stdlib_companion_aliases(&ml_path, &raw_ml_src)?
-        } else {
-            raw_ml_src
-        };
-        let cfg = SemaConfig {
-            include_dirs: vec![mask_cmi_dir.to_path_buf()],
-            emit_ocmi_output: None,
-        };
-        let unit_cfg = UnitCodegenConfig {
-            opt_level: profile.opt_level,
-            debug_info: DebugInfoMode::Disabled,
-            lto_mode: profile.lto_mode,
-            cpu_policy: profile.cpu_policy.clone(),
-            pgo_mode: PgoMode::Disabled,
-            role: UnitLinkRole::LibraryOrIntermediate,
-            opaque_mode: OpaqueMode::StandardCrossModule,
-        };
-        let compiled = compile_ml_unit_with_config(
-            &ml_path,
-            &ml_src,
-            &cfg,
-            &unit_cfg,
+    if fs.exists(&obj_path) && fs.exists(&pool_ocmx) {
+        return Ok(obj_path);
+    }
+    let stdlib_alias_mode = if stem == "stdlib" {
+        SemaAliasDepsMode::NoAliasDeps
+    } else {
+        SemaAliasDepsMode::TrackAliasDeps
+    };
+    let ml_src = fs.read_to_string(&ml_path)?;
+    let cfg = SemaConfig {
+        include_dirs: vec![cmi_dir.to_path_buf()],
+        emit_ocmi_output: (!fs.exists(&pool_cmi)).then_some(pool_cmi),
+        alias_deps: stdlib_alias_mode,
+        ..SemaConfig::default()
+    };
+    let unit_cfg = UnitCodegenConfig {
+        opt_level: profile.opt_level,
+        debug_info: profile.debug_info,
+        lto_mode: profile.lto_mode,
+        cpu_policy: profile.cpu_policy.clone(),
+        pgo_mode: PgoMode::Disabled,
+        role: UnitLinkRole::LibraryOrIntermediate,
+        opaque_mode: OpaqueMode::StandardCrossModule,
+        for_pack_prefix: None,
+    };
+    let compiled = compile_ml_unit_with_config_and_cache(
+        &ml_path,
+        &ml_src,
+        &cfg,
+        &unit_cfg,
+        triple,
+        Some(ocmx_cache),
+        (fs, mlir_session, llvm_target),
+    )?;
+    compiled.ocmx_summary.write_to_fs(fs, &pool_ocmx)?;
+    ocmx_cache.insert_cached(pool_ocmx, Arc::new(compiled.ocmx_summary.clone()));
+    fs.write_bytes(&obj_path, &compiled.object_bytes)?;
+    Ok(obj_path)
+}
+
+/// Compiles a single parallel Kahn wave of `stdlib` `.ml` stems across `std::thread::scope` workers.
+///
+/// Uses the caller's `mlir_session` directly for 1-unit waves (zero thread spawn overhead) and
+/// spawns scoped worker threads (each owning a thread-local [`PersistentMlirSession`]) for multi-unit waves.
+///
+/// # Arguments
+/// * `wave` - Independent `stdlib` stems whose `.ocmx` dependencies are already written.
+/// * `dirs` - `(stdlib_src_dir, cmi_dir, obj_dir)` paths.
+/// * `profile` - [`StdlibCacheProfile`].
+/// * `triple` - Target [`TargetTriple`].
+/// * `ocmx_cache` - Shared [`OcmxArtifactCache`].
+/// * `ports` - `(fs, mlir_session, llvm_target)` ports.
+///
+/// # Errors
+/// Returns [`OlangError`] if any stem in `wave` fails compilation.
+fn compile_stdlib_wave_parallel(
+    wave: &[String],
+    dirs: (&Path, &Path, &Path),
+    profile: &StdlibCacheProfile<'_>,
+    triple: &TargetTriple,
+    ocmx_cache: &Arc<OcmxArtifactCache>,
+    ports: (&dyn FsPort, &PersistentMlirSession, &dyn LlvmTargetPort),
+) -> OlangResult<()> {
+    let (fs, mlir_session, llvm_target) = ports;
+    if let [single] = wave {
+        let _ = compile_stdlib_stem_ml_if_needed(
+            single,
+            dirs,
+            profile,
             triple,
+            ocmx_cache,
             (fs, mlir_session, llvm_target),
         )?;
-        compiled.ocmx_summary.write_to_fs(fs, &pool_ocmx)?;
-        fs.write_bytes(&obj_path, &compiled.object_bytes)?;
+        return Ok(());
     }
-
-    let staged_ocmx = mask_cmi_dir.join(&ocmx_fname);
-    if !fs.exists(&staged_ocmx) {
-        let raw_ocmx = fs.read_bytes(&pool_ocmx)?;
-        fs.write_bytes(&staged_ocmx, &raw_ocmx)?;
-    }
-    Ok((obj_path, LinkedUnitSpec::from_unit_name(&cap_name)))
+    let max_threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let chunk_size = wave.len().div_ceil(max_threads.max(1)).max(1);
+    std::thread::scope(|scope| -> OlangResult<()> {
+        let mut handles = Vec::new();
+        for chunk in wave.chunks(chunk_size) {
+            let cache_ref = Arc::clone(ocmx_cache);
+            handles.push(scope.spawn(move || -> OlangResult<()> {
+                let worker_session = PersistentMlirSession::new();
+                for stem in chunk {
+                    let _ = compile_stdlib_stem_ml_if_needed(
+                        stem,
+                        dirs,
+                        profile,
+                        triple,
+                        &cache_ref,
+                        (fs, &worker_session, llvm_target),
+                    )?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap_or(Ok(()))?;
+        }
+        Ok(())
+    })
 }
 
 /// Builds and caches `.ocmi` interfaces, `.o`/`.obj` objects, and static `stdlib` archive (`LtoMode::Disabled`).
@@ -1989,6 +2320,7 @@ pub fn ensure_stdlib_artifacts(
 ) -> OlangResult<PreparedStdlib> {
     let profile = StdlibCacheProfile {
         opt_level,
+        debug_info: DebugInfoMode::Disabled,
         lto_mode: LtoMode::Disabled,
         cpu_policy: &TargetCpuPolicy::GenericBaseline,
     };
@@ -2032,67 +2364,65 @@ pub fn ensure_stdlib_artifacts_with_profile(
         fs,
     )?;
     let profile_dir = toolchain.cache_root_dir.join(format!(
-        "v8-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{}-{}-{}-{tree_digest:016x}",
+        "v13-{STDLIB_STAT_INDEX_VERSION:08x}-{}-{}-{}-{}-{}-{}-{tree_digest:016x}",
         profile.opt_level.as_cli_flag().trim_start_matches('-'),
+        profile.debug_slug(),
         profile.lto_slug(),
         profile.cpu_policy.cache_key_token(),
         profile.wasm_features_slug(triple),
         triple.as_str()
     ));
-    let cmi_pool_dir = profile_dir.join("cmi");
+    let cmi_dir = profile_dir.join("cmi");
     let obj_dir = profile_dir.join("obj");
 
     let required_stems = compute_required_stdlib_stems(seed_refs, companions, &deps_by_stem);
-
-    let mut stem_mask = 0_u128;
-    for &known in &STDLIB_BUILD_ORDER {
-        stem_mask = stem_mask.wrapping_shl(1);
-        if required_stems.iter().any(|s| s == known) {
-            stem_mask |= 1;
-        }
+    let mut linked_units = Vec::with_capacity(required_stems.len());
+    for stem in &required_stems {
+        let cap_name =
+            unit_name_from_path(&PathBuf::from(format!("{stem}.ml"))).unwrap_or_default();
+        linked_units.push(LinkedUnitSpec::from_unit_name_for_target(&cap_name, triple));
     }
+
     let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
-    let mask_cmi_dir = profile_dir.join(format!("cmi_{stem_mask:020x}"));
-    let ready_stamp = mask_cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
-    let archive_tag = naming.format_static_lib_filename(&format!("olang_stdlib_{stem_mask:020x}"));
-    let archive_path = profile_dir.join(archive_tag);
+    let ready_stamp = cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
+    let archive_path = profile_dir.join(naming.format_static_lib_filename("olang_stdlib"));
     if fs.exists(&archive_path) && fs.exists(&ready_stamp) {
-        let mut linked_units = Vec::with_capacity(required_stems.len());
-        for stem in &required_stems {
-            let cap_name =
-                unit_name_from_path(&PathBuf::from(format!("{stem}.ml"))).unwrap_or_default();
-            linked_units.push(LinkedUnitSpec::from_unit_name(&cap_name));
-        }
         return Ok(PreparedStdlib {
-            cmi_dir: mask_cmi_dir,
+            cmi_dir,
             archive_path,
             linked_units,
         });
     }
 
-    fs.create_dir_all(&cmi_pool_dir)?;
+    fs.create_dir_all(&cmi_dir)?;
     fs.create_dir_all(&obj_dir)?;
-    fs.create_dir_all(&mask_cmi_dir)?;
 
-    let mut obj_paths = Vec::with_capacity(required_stems.len());
-    let mut linked_units = Vec::with_capacity(required_stems.len());
-    for stem in &required_stems {
-        let (obj_path, unit_spec) = stage_stdlib_stem_artifacts(
-            stem,
-            (
-                &toolchain.stdlib_src_dir,
-                &cmi_pool_dir,
-                &obj_dir,
-                &mask_cmi_dir,
-            ),
+    let present_stems: Vec<String> = STDLIB_BUILD_ORDER
+        .iter()
+        .copied()
+        .filter(|stem| deps_by_stem.contains_key(*stem))
+        .map(str::to_owned)
+        .collect();
+    for stem in &present_stems {
+        ensure_stdlib_stem_cmi(stem, &toolchain.stdlib_src_dir, &cmi_dir, fs)?;
+    }
+    let ocmx_cache = Arc::new(OcmxArtifactCache::new());
+    for wave in stdlib_build_waves(&present_stems, &deps_by_stem) {
+        compile_stdlib_wave_parallel(
+            &wave,
+            (&toolchain.stdlib_src_dir, &cmi_dir, &obj_dir),
             profile,
             triple,
+            &ocmx_cache,
             (fs, mlir_session, llvm_target),
         )?;
-        obj_paths.push(obj_path);
-        linked_units.push(unit_spec);
     }
 
+    let obj_ext = naming.object_extension();
+    let obj_paths: Vec<PathBuf> = present_stems
+        .iter()
+        .map(|stem| obj_dir.join(format!("{stem}.{obj_ext}")))
+        .collect();
     if !obj_paths.is_empty() {
         let effective_ar = if toolchain.archiver.0 == StaticArchiverFlavor::PosixAr {
             (StaticArchiverFlavor::PosixAr, toolchain.ar_bin.as_path())
@@ -2104,7 +2434,7 @@ pub fn ensure_stdlib_artifacts_with_profile(
     fs.write_bytes(&ready_stamp, b"ready\n")?;
 
     Ok(PreparedStdlib {
-        cmi_dir: mask_cmi_dir,
+        cmi_dir,
         archive_path,
         linked_units,
     })

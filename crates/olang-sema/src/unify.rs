@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::{OlangError, OlangResult};
 use olang_syntax::ast::{
-    AstArena, ConstructorHead, Expr, InjectivityFlag, ParamLabel, PrivateFlag, Variance,
+    AstArena, ConstructorHead, Expr, InjectivityFlag, LocalDeclItem, ModExpr, MutableFlag,
+    ParamLabel, PrivateFlag, StructItem, Variance,
 };
 use olang_types::{
     compiler::{ExprId, SkolemId, StampId, TypeLevel, TypeVarId},
@@ -31,6 +32,8 @@ pub enum UnifyMode {
     Standard,
     /// GADT pattern-return index unification (`LocallyAbstract` skolems may bind equations).
     GadtEquation,
+    /// Module signature subsumption (`impl_val <: targ_val`), permitting contravariant `Ty::ModArrow` parameter subsumption.
+    SignatureSubsumption,
 }
 
 /// Source location context passed into [`unify`] for line-accurate diagnostics.
@@ -179,21 +182,10 @@ pub(crate) fn unify_inner(
         return bind_var(arena, vb, a, ctx.site);
     }
 
-    if ctx.mode == UnifyMode::GadtEquation {
-        if let Ty::Skolem(sk) = &left
-            && sk.origin == SkolemOrigin::LocallyAbstract
-            && !skolem_occurs_in(arena, sk.id, b)?
-        {
-            arena.bind_skolem_equation(sk.id, b);
-            return Ok(());
-        }
-        if let Ty::Skolem(sk) = &right
-            && sk.origin == SkolemOrigin::LocallyAbstract
-            && !skolem_occurs_in(arena, sk.id, a)?
-        {
-            arena.bind_skolem_equation(sk.id, a);
-            return Ok(());
-        }
+    if ctx.mode == UnifyMode::GadtEquation
+        && try_bind_gadt_skolem_equation(arena, a, b, &left, &right)?
+    {
+        return Ok(());
     }
 
     if let Ty::Constr {
@@ -218,6 +210,70 @@ pub(crate) fn unify_inner(
     }
 
     unify_structural(arena, a, b, left, right, ctx)
+}
+
+/// Priority key directing GADT skolem bindings from deeper/existential skolems toward
+/// shallower/locally-abstract skolems so outer scope-escape checks stay sound.
+///
+/// # Arguments
+/// * `sk` - Candidate [`crate::types::SkolemInfo`].
+///
+/// # Returns
+/// `Some((origin_rank, scope_depth, raw_id))` when refinable, or `None` for [`SkolemOrigin::PolyCheck`].
+const fn gadt_skolem_bind_rank(sk: &crate::types::SkolemInfo) -> Option<(u8, u32, u32)> {
+    match sk.origin {
+        SkolemOrigin::LocallyAbstract => Some((0, sk.scope_depth, sk.id.raw())),
+        SkolemOrigin::Existential => Some((1, sk.scope_depth, sk.id.raw())),
+        SkolemOrigin::PolyCheck => None,
+    }
+}
+
+/// Attempts to bind a GADT branch skolem equation between `(a, left)` and `(b, right)`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `a` - Canonical left [`TypeId`].
+/// * `b` - Canonical right [`TypeId`].
+/// * `left` - Left [`Ty`].
+/// * `right` - Right [`Ty`].
+///
+/// # Returns
+/// `Ok(true)` if a GADT skolem equation was bound.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid arena handles.
+fn try_bind_gadt_skolem_equation(
+    arena: &mut TypeArena,
+    a: TypeId,
+    b: TypeId,
+    left: &Ty,
+    right: &Ty,
+) -> OlangResult<bool> {
+    if let (Ty::Skolem(sk_l), Ty::Skolem(sk_r)) = (left, right)
+        && let (Some(rl), Some(rr)) = (gadt_skolem_bind_rank(sk_l), gadt_skolem_bind_rank(sk_r))
+    {
+        if rl >= rr {
+            arena.bind_skolem_equation(sk_l.id, b);
+        } else {
+            arena.bind_skolem_equation(sk_r.id, a);
+        }
+        return Ok(true);
+    }
+    if let Ty::Skolem(sk) = left
+        && gadt_skolem_bind_rank(sk).is_some()
+        && !skolem_occurs_in(arena, sk.id, b)?
+    {
+        arena.bind_skolem_equation(sk.id, b);
+        return Ok(true);
+    }
+    if let Ty::Skolem(sk) = right
+        && gadt_skolem_bind_rank(sk).is_some()
+        && !skolem_occurs_in(arena, sk.id, a)?
+    {
+        arena.bind_skolem_equation(sk.id, a);
+        return Ok(true);
+    }
+    Ok(false)
 }
 
 /// Unifies two non-variable head [`Ty`] nodes after alias expansion.
@@ -266,16 +322,18 @@ fn unify_structural(
         }
         (
             Ty::ModArrow {
+                param_name: _,
+                param_stamp: pa,
                 sig_id: sa,
                 codomain: ca,
-                ..
             },
             Ty::ModArrow {
+                param_name: _,
+                param_stamp: pb,
                 sig_id: sb,
                 codomain: cb,
-                ..
             },
-        ) if sa == sb => unify_inner(arena, ca, cb, ctx),
+        ) => unify_mod_arrow_types(arena, a, b, (pa, sa, ca), (pb, sb, cb), ctx),
         (
             Ty::Constr {
                 stamp: sa,
@@ -331,8 +389,129 @@ fn unify_structural(
                 ..
             },
         ) if is_private_abbreviation(arena, stamp) => Err(private_abbrev_error(&display_name, ctx)),
+        (lhs_rem, rhs_rem) => unify_cross_arrow_or_mismatch(arena, a, b, lhs_rem, rhs_rem, ctx),
+    }
+}
+
+/// Unifies a [`Ty::ModArrow`] with an unlabeled first-class module [`Ty::Arrow`] (`(module S with ...) -> ...`),
+/// or emits an `"incompatible types"` mismatch for all other distinct type constructors.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `a` - Original left [`TypeId`].
+/// * `b` - Original right [`TypeId`].
+/// * `left` - Resolved left [`Ty`].
+/// * `right` - Resolved right [`Ty`].
+/// * `ctx` - Mutable [`UnifyCtx`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] when `left` and `right` are not compatible module/package arrows.
+fn unify_cross_arrow_or_mismatch(
+    arena: &mut TypeArena,
+    a: TypeId,
+    b: TypeId,
+    left: Ty,
+    right: Ty,
+    ctx: &mut UnifyCtx<'_>,
+) -> OlangResult<()> {
+    match (left, right) {
+        (
+            Ty::ModArrow {
+                param_stamp: pa,
+                sig_id: sa,
+                codomain: ca,
+                ..
+            },
+            Ty::Arrow {
+                label: ParamLabel::Nolabel,
+                domain: db,
+                codomain: cb,
+            },
+        ) => {
+            if let Some(Ty::Package {
+                sig_id: pkg_sig,
+                constraints,
+                ..
+            }) = arena.repr(db).ok().and_then(|r| arena.get(r).ok()).cloned()
+            {
+                let sb =
+                    crate::modules::apply_package_constraints_to_sig(arena, pkg_sig, &constraints)?;
+                let pb = arena.fresh_stamp();
+                return unify_mod_arrow_types(arena, a, b, (pa, sa, ca), (pb, sb, cb), ctx);
+            }
+            Err(ctx.site.mismatch(arena, a, b, "incompatible types"))
+        }
+        (
+            Ty::Arrow {
+                label: ParamLabel::Nolabel,
+                domain: da,
+                codomain: ca,
+            },
+            Ty::ModArrow {
+                param_stamp: pb,
+                sig_id: sb,
+                codomain: cb,
+                ..
+            },
+        ) => {
+            if let Some(Ty::Package {
+                sig_id: pkg_sig,
+                constraints,
+                ..
+            }) = arena.repr(da).ok().and_then(|r| arena.get(r).ok()).cloned()
+            {
+                let sa =
+                    crate::modules::apply_package_constraints_to_sig(arena, pkg_sig, &constraints)?;
+                let pa = arena.fresh_stamp();
+                return unify_mod_arrow_types(arena, a, b, (pa, sa, ca), (pb, sb, cb), ctx);
+            }
+            Err(ctx.site.mismatch(arena, a, b, "incompatible types"))
+        }
         _ => Err(ctx.site.mismatch(arena, a, b, "incompatible types")),
     }
+}
+
+/// Unifies two OCaml 5.5 [`Ty::ModArrow`] dependent function types via signature equivalence /
+/// contravariant subsumption and formal parameter alpha-substitution (`pa -> pb`).
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `a` - Original left [`TypeId`].
+/// * `b` - Original right [`TypeId`].
+/// * `lhs_ma` - `(param_stamp_a, sig_a, codomain_a)`.
+/// * `rhs_ma` - `(param_stamp_b, sig_b, codomain_b)`.
+/// * `ctx` - Mutable [`UnifyCtx`].
+///
+/// # Errors
+/// Returns [`OlangError::TypeMismatch`] if parameter signatures or alpha-substituted codomains mismatch.
+fn unify_mod_arrow_types(
+    arena: &mut TypeArena,
+    a: TypeId,
+    b: TypeId,
+    lhs_ma: (StampId, crate::types::SigId, TypeId),
+    rhs_ma: (StampId, crate::types::SigId, TypeId),
+    ctx: &mut UnifyCtx<'_>,
+) -> OlangResult<()> {
+    let (pa, sa, ca) = lhs_ma;
+    let (pb, sb, cb) = rhs_ma;
+    if sa == sb && pa == pb {
+        return unify_inner(arena, ca, cb, ctx);
+    }
+    let _ = crate::modules::check_arena_sig_subsumption_at_site(arena, sb, sa, ctx.site).map_err(
+        |_| {
+            ctx.site
+                .mismatch(arena, a, b, "module-dependent parameter signature mismatch")
+        },
+    )?;
+    if ctx.mode != UnifyMode::SignatureSubsumption {
+        let _ = crate::modules::check_arena_sig_subsumption_at_site(arena, sa, sb, ctx.site)
+            .map_err(|_| {
+                ctx.site
+                    .mismatch(arena, a, b, "module-dependent parameter signature mismatch")
+            })?;
+    }
+    let ca_aligned = crate::modules::substitute_mod_arrow_sig_in_ty(arena, ca, Some(sa), pa, sb)?;
+    unify_inner(arena, ca_aligned, cb, ctx)
 }
 
 /// Unifies two [`Ty::Tuple`] payloads elementwise, checking arity and optional element labels.
@@ -436,45 +615,33 @@ fn unify_package_types(
             .site
             .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
     };
-    let refined = crate::modules::apply_package_constraints_to_sig(arena, target_sig, target_cs)?;
-    let (crate::types::SemSig::Structure(ibody), crate::types::SemSig::Structure(tbody)) = (
-        arena.get_sig(impl_sig)?.clone(),
-        arena.get_sig(refined)?.clone(),
-    ) else {
-        return Err(ctx
-            .site
-            .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
-    };
-    for (tname, &targ_st) in &tbody.types {
-        let Some(&impl_st) = ibody.types.get(tname) else {
-            return Err(ctx
-                .site
-                .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
-        };
-        if let Some(tman) = arena.get_type_decl(targ_st).and_then(|d| d.manifest) {
-            let member_ty = arena
-                .get_type_decl(impl_st)
-                .and_then(|d| d.manifest)
-                .unwrap_or_else(|| {
-                    arena.alloc(Ty::Constr {
-                        stamp: impl_st,
-                        display_name: tname.clone(),
-                        args: Vec::new(),
-                    })
-                });
-            unify_inner(arena, member_ty, tman, ctx)?;
+    if let crate::types::SemSig::Structure(ibody) = arena.get_sig(impl_sig)?.clone() {
+        for (tname, constraint_ty) in target_cs {
+            if let Some(&impl_st) = ibody.types.get(tname) {
+                let decl = arena.get_type_decl(impl_st).cloned();
+                if decl.as_ref().is_none_or(|d| d.param_vars.is_empty()) {
+                    let member_ty = decl.and_then(|d| d.manifest).unwrap_or_else(|| {
+                        arena.alloc(Ty::Constr {
+                            stamp: impl_st,
+                            display_name: tname.clone(),
+                            args: Vec::new(),
+                        })
+                    });
+                    unify_inner(arena, member_ty, *constraint_ty, ctx)?;
+                }
+            }
         }
     }
-    for (vname, tval) in &tbody.values {
-        let Some(ival) = ibody.values.get(vname) else {
-            return Err(ctx
-                .site
-                .mismatch(arena, lhs_ty, rhs_ty, "incompatible types"));
-        };
-        let inst_i = arena.instantiate(&ival.scheme, TypeLevel::ROOT)?;
-        let inst_t = arena.instantiate(&tval.scheme, TypeLevel::ROOT)?;
-        unify_inner(arena, inst_i, inst_t, ctx)?;
-    }
+    let refined = crate::modules::apply_package_constraints_to_sig(arena, target_sig, target_cs)?;
+    let _ = crate::modules::check_arena_sig_subsumption_at_site(arena, impl_sig, refined, ctx.site)
+        .map_err(|_| {
+            ctx.site.mismatch(
+                arena,
+                lhs_ty,
+                rhs_ty,
+                "first-class module package does not match target signature",
+            )
+        })?;
     Ok(())
 }
 
@@ -714,6 +881,7 @@ fn occurs_and_adjust_levels(
             if !state.row_visited.insert((1, canon.raw())) {
                 return Ok(());
             }
+            let tail_opt = row.row_tail;
             let payloads: Vec<TypeId> = row
                 .tags
                 .values()
@@ -726,6 +894,9 @@ fn occurs_and_adjust_levels(
             for p in payloads {
                 occurs_and_adjust_levels(arena, p, true, state)?;
             }
+            if let Some(rt) = tail_opt {
+                occurs_and_adjust_levels(arena, rt, true, state)?;
+            }
             Ok(())
         }
         Ty::Object(obj_id) => {
@@ -733,9 +904,13 @@ fn occurs_and_adjust_levels(
             if !state.row_visited.insert((2, canon.raw())) {
                 return Ok(());
             }
+            let tail_opt = row.row_tail;
             let m_tys: Vec<TypeId> = row.methods.values().map(|e| e.ty).collect();
             for mt in m_tys {
                 occurs_and_adjust_levels(arena, mt, true, state)?;
+            }
+            if let Some(rt) = tail_opt {
+                occurs_and_adjust_levels(arena, rt, true, state)?;
             }
             Ok(())
         }
@@ -1054,7 +1229,9 @@ fn collect_var_polarities(
             collect_var_polarities(arena, *domain, cur_pol.flip(), col)?;
             collect_var_polarities(arena, *codomain, cur_pol, col)
         }
-        Ty::ModArrow { codomain, .. } => collect_var_polarities(arena, *codomain, cur_pol, col),
+        Ty::ModArrow {
+            sig_id, codomain, ..
+        } => collect_mod_arrow_polarities(arena, *sig_id, *codomain, cur_pol, col),
         Ty::Constr { stamp, args, .. } => {
             for (idx, arg_ty) in args.iter().enumerate() {
                 let param_var = constructor_param_variance(arena, *stamp, idx);
@@ -1065,11 +1242,16 @@ fn collect_var_polarities(
         Ty::Poly(scheme) => collect_var_polarities(arena, scheme.body, cur_pol, col),
         Ty::PolyVariant(row_id) => {
             let (cid, row) = arena.repr_poly_row(*row_id)?;
-            if row.kind != olang_syntax::ast::PolyVariantKind::Exact && row.level > col.outer_level
+            let row_cloned = row.clone();
+            if row_cloned.kind != olang_syntax::ast::PolyVariantKind::Exact
+                && row_cloned.level > col.outer_level
             {
                 col.poly_rows.insert(cid);
             }
-            for spec in row.tags.values() {
+            if let Some(rt) = row_cloned.row_tail {
+                collect_var_polarities(arena, rt, Polarity::Invariant, col)?;
+            }
+            for spec in row_cloned.tags.values() {
                 match spec {
                     PolyTagSpec::Nullary => {}
                     PolyTagSpec::Single(p) => collect_var_polarities(arena, *p, cur_pol, col)?,
@@ -1084,10 +1266,16 @@ fn collect_var_polarities(
         }
         Ty::Object(obj_id) => {
             let (cid, row) = arena.repr_obj_row(*obj_id)?;
-            if row.open_flag == olang_syntax::ast::ClosedFlag::Open && row.level > col.outer_level {
+            let row_cloned = row.clone();
+            if row_cloned.open_flag == olang_syntax::ast::ClosedFlag::Open
+                && row_cloned.level > col.outer_level
+            {
                 col.obj_rows.insert(cid);
             }
-            for entry in row.methods.values() {
+            if let Some(rt) = row_cloned.row_tail {
+                collect_var_polarities(arena, rt, Polarity::Invariant, col)?;
+            }
+            for entry in row_cloned.methods.values() {
                 collect_var_polarities(arena, entry.ty, cur_pol, col)?;
             }
             Ok(())
@@ -1099,6 +1287,37 @@ fn collect_var_polarities(
             Ok(())
         }
     }
+}
+
+/// Collects generalizable variable polarities across a [`Ty::ModArrow`] parameter signature and codomain.
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `sig_id` - Formal module parameter [`crate::types::SigId`].
+/// * `codomain` - Result [`TypeId`].
+/// * `cur_pol` - Active [`Polarity`] at this position.
+/// * `col` - Mutable [`PolarityCollector`].
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn collect_mod_arrow_polarities(
+    arena: &TypeArena,
+    sig_id: crate::types::SigId,
+    codomain: TypeId,
+    cur_pol: Polarity,
+    col: &mut PolarityCollector,
+) -> OlangResult<()> {
+    if let Ok(crate::types::SemSig::Structure(body)) = arena.get_sig(sig_id) {
+        for &st in body.types.values() {
+            if let Some(man) = arena.get_type_decl(st).and_then(|d| d.manifest) {
+                collect_var_polarities(arena, man, Polarity::Invariant, col)?;
+            }
+        }
+        for v in body.values.values() {
+            collect_var_polarities(arena, v.scheme.body, cur_pol.flip(), col)?;
+        }
+    }
+    collect_var_polarities(arena, codomain, cur_pol, col)
 }
 
 /// Resolves the [`Variance`] of the `idx`-th parameter on `stamp` (covering built-ins and user types).
@@ -1179,13 +1398,46 @@ const fn combine_variance(enclosing: Polarity, param_var: Variance) -> Polarity 
         Variance::Covariant => enclosing,
         Variance::Contravariant => enclosing.flip(),
         Variance::Invariant => Polarity::Invariant,
+        Variance::Bivariant => Polarity::Covariant,
     }
 }
 
-/// Classifies whether an AST expression `expr_id` is syntactically [`Expansiveness::NonExpansive`].
+/// Classifies whether a parameterless value-binding RHS expression is [`Expansiveness::NonExpansive`]
+/// or [`Expansiveness::Expansive`] under Garrigue's relaxed value restriction.
 ///
 /// # Arguments
 /// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Map from [`ExprId`] to inferred [`TypeId`].
+/// * `expr_id` - Candidate right-hand-side [`ExprId`].
+///
+/// # Returns
+/// [`Expansiveness`] classification.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] if `expr_id` is out of bounds.
+pub fn classify_value_expansiveness(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    expr_id: ExprId,
+) -> OlangResult<Expansiveness> {
+    classify_expansiveness(ast, arena, expr_types, expr_id, false)
+}
+
+/// Classifies whether an AST expression `expr_id` is semantically [`Expansiveness::NonExpansive`].
+///
+/// Follows OCaml 5 value-restriction rules:
+/// * `Expr::Lazy(inner)` delegates to `classify_expansiveness` on `inner`.
+/// * `Expr::Record` (and inline-record `Expr::Construct`) is `NonExpansive` iff every declared
+///   record field is `Immutable` and every sub-expression is `NonExpansive`.
+/// * `Expr::LetLocalItem` with `LocalDeclItem::Open` / `Type` / `ModuleType` / `Exception` /
+///   non-expansive `Module` delegates to `body`.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Map from [`ExprId`] to inferred [`TypeId`].
 /// * `expr_id` - Candidate [`ExprId`].
 /// * `has_params` - `true` when the `let` binding has one or more syntactic parameters.
 ///
@@ -1194,8 +1446,10 @@ const fn combine_variance(enclosing: Polarity, param_var: Variance) -> Polarity 
 ///
 /// # Errors
 /// Returns [`OlangError::InvalidDomainValue`] if `expr_id` is out of bounds.
-pub fn classify_expansiveness(
+pub(crate) fn classify_expansiveness(
     ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
     expr_id: ExprId,
     has_params: bool,
 ) -> OlangResult<Expansiveness> {
@@ -1206,40 +1460,42 @@ pub fn classify_expansiveness(
         Expr::Ident(_)
         | Expr::Constant(_)
         | Expr::Function(_)
-        | Expr::Lazy(_)
         | Expr::PackModule { .. }
         | Expr::PolyVariant { arg: None, .. } => Ok(Expansiveness::NonExpansive),
+        Expr::Lazy(inner) => classify_expansiveness(ast, arena, expr_types, *inner, false),
         Expr::Tuple(items) => {
             for (_, sub) in items {
-                if classify_expansiveness(ast, *sub, false)? == Expansiveness::Expansive {
+                if classify_expansiveness(ast, arena, expr_types, *sub, false)?
+                    == Expansiveness::Expansive
+                {
                     return Ok(Expansiveness::Expansive);
                 }
             }
             Ok(Expansiveness::NonExpansive)
         }
         Expr::Construct { ctor, arg } => {
-            if let ConstructorHead::Cons(hd, tl) = ctor {
-                if classify_expansiveness(ast, *hd, false)? == Expansiveness::Expansive
-                    || classify_expansiveness(ast, *tl, false)? == Expansiveness::Expansive
-                {
-                    return Ok(Expansiveness::Expansive);
-                }
-                return Ok(Expansiveness::NonExpansive);
+            classify_construct_expansiveness(ast, arena, expr_types, expr_id, ctor, *arg)
+        }
+        Expr::Record { base, fields } => {
+            if !record_expr_is_all_immutable(arena, expr_types.get(&expr_id).copied()) {
+                return Ok(Expansiveness::Expansive);
             }
-            arg.as_ref().map_or(Ok(Expansiveness::NonExpansive), |p| {
-                classify_expansiveness(ast, *p, false)
-            })
+            classify_record_subexprs_expansiveness(ast, arena, expr_types, *base, fields)
         }
         Expr::PolyVariant { arg: Some(p), .. }
         | Expr::Constraint { expr: p, .. }
         | Expr::Coerce { expr: p, .. }
-        | Expr::Attributed { expr: p, .. } => classify_expansiveness(ast, *p, false),
+        | Expr::Attributed { expr: p, .. } => {
+            classify_expansiveness(ast, arena, expr_types, *p, false)
+        }
         Expr::Array {
             kind: olang_syntax::ast::ArrayKind::ImmutableIarray,
             elems,
         } => {
             for e in elems {
-                if classify_expansiveness(ast, *e, false)? == Expansiveness::Expansive {
+                if classify_expansiveness(ast, arena, expr_types, *e, false)?
+                    == Expansiveness::Expansive
+                {
                     return Ok(Expansiveness::Expansive);
                 }
             }
@@ -1247,20 +1503,25 @@ pub fn classify_expansiveness(
         }
         Expr::Let { bindings, body, .. } => {
             for b in bindings {
-                if classify_expansiveness(ast, b.expr, !b.params.is_empty())?
+                if classify_expansiveness(ast, arena, expr_types, b.expr, !b.params.is_empty())?
                     == Expansiveness::Expansive
                 {
                     return Ok(Expansiveness::Expansive);
                 }
             }
-            classify_expansiveness(ast, *body, false)
+            classify_expansiveness(ast, arena, expr_types, *body, false)
+        }
+        Expr::LetLocalItem { item, body } => {
+            if local_item_is_non_expansive(ast, arena, expr_types, item)? {
+                classify_expansiveness(ast, arena, expr_types, *body, false)
+            } else {
+                Ok(Expansiveness::Expansive)
+            }
         }
         Expr::LetOp { .. }
-        | Expr::LetLocalItem { .. }
         | Expr::Apply { .. }
         | Expr::Match { .. }
         | Expr::Try { .. }
-        | Expr::Record { .. }
         | Expr::Field { .. }
         | Expr::SetField { .. }
         | Expr::Index { .. }
@@ -1280,6 +1541,277 @@ pub fn classify_expansiveness(
         | Expr::ImmediateObject(_)
         | Expr::Assert(_)
         | Expr::Extension { .. } => Ok(Expansiveness::Expansive),
+    }
+}
+
+/// Classifies expansiveness of an ADT/inline-record constructor expression.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression types.
+/// * `expr_id` - Enclosing [`Expr::Construct`] [`ExprId`].
+/// * `ctor` - [`ConstructorHead`].
+/// * `arg` - Optional payload [`ExprId`].
+///
+/// # Returns
+/// [`Expansiveness`] classification.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn classify_construct_expansiveness(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    expr_id: ExprId,
+    ctor: &ConstructorHead<ExprId>,
+    arg: Option<ExprId>,
+) -> OlangResult<Expansiveness> {
+    if let ConstructorHead::Cons(hd, tl) = ctor {
+        if classify_expansiveness(ast, arena, expr_types, *hd, false)? == Expansiveness::Expansive
+            || classify_expansiveness(ast, arena, expr_types, *tl, false)?
+                == Expansiveness::Expansive
+        {
+            return Ok(Expansiveness::Expansive);
+        }
+        return Ok(Expansiveness::NonExpansive);
+    }
+    let Some(payload_id) = arg else {
+        return Ok(Expansiveness::NonExpansive);
+    };
+    if let Expr::Record { base, fields } = &ast.get(payload_id)?.kind
+        && let ConstructorHead::Named(qctor) = ctor
+        && let Some(all_immutable) = inline_record_ctor_mutability(
+            arena,
+            expr_types.get(&expr_id).copied(),
+            qctor.name.as_str(),
+        )
+    {
+        if !all_immutable {
+            return Ok(Expansiveness::Expansive);
+        }
+        return classify_record_subexprs_expansiveness(ast, arena, expr_types, *base, fields);
+    }
+    classify_expansiveness(ast, arena, expr_types, payload_id, false)
+}
+
+/// Checks whether `rec_ty_opt` resolves to a record declaration whose fields are all [`MutableFlag::Immutable`].
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `rec_ty_opt` - Optional inferred record [`TypeId`].
+///
+/// # Returns
+/// `true` iff `rec_ty_opt` is a known record with zero `mutable` fields.
+fn record_expr_is_all_immutable(arena: &TypeArena, rec_ty_opt: Option<TypeId>) -> bool {
+    let Some(ty) = rec_ty_opt else {
+        return false;
+    };
+    let peeled = arena.peel_head_type(ty);
+    let Ok(Ty::Constr { stamp, .. }) = arena.get(peeled) else {
+        return false;
+    };
+    let Some(decl) = arena.get_type_decl(*stamp) else {
+        return false;
+    };
+    if let SemTypeKind::Record(fields) = &decl.kind {
+        return fields
+            .iter()
+            .all(|f| f.mutability == MutableFlag::Immutable);
+    }
+    false
+}
+
+/// Checks whether `ctor_name` on `adt_ty_opt` is a `CtorPayload::InlineRecord` whose fields are all [`MutableFlag::Immutable`].
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `adt_ty_opt` - Optional inferred variant [`TypeId`].
+/// * `ctor_name` - Constructor name.
+///
+/// # Returns
+/// `Some(true)` if `ctor_name` is an all-immutable inline record, `Some(false)` if it is an inline record
+/// containing a `mutable` field, or `None` if `ctor_name` is not an inline-record variant constructor.
+fn inline_record_ctor_mutability(
+    arena: &TypeArena,
+    adt_ty_opt: Option<TypeId>,
+    ctor_name: &str,
+) -> Option<bool> {
+    let ty = adt_ty_opt?;
+    let peeled = arena.peel_head_type(ty);
+    let Ok(Ty::Constr { stamp, .. }) = arena.get(peeled) else {
+        return None;
+    };
+    let decl = arena.get_type_decl(*stamp)?;
+    if let SemTypeKind::Variant(ctors) = &decl.kind {
+        return ctors
+            .iter()
+            .find(|c| c.name == ctor_name)
+            .and_then(|c| match &c.payload {
+                crate::types::CtorPayload::InlineRecord(fs) => {
+                    Some(fs.iter().all(|f| f.mutability == MutableFlag::Immutable))
+                }
+                crate::types::CtorPayload::Nullary | crate::types::CtorPayload::Tuple(_) => None,
+            });
+    }
+    None
+}
+
+/// Classifies expansiveness of `base` and initialized field expressions in a record literal.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression types.
+/// * `base` - Optional `{ base with ... }` [`ExprId`].
+/// * `fields` - Slice of [`olang_syntax::ast::RecordExprField`]s.
+///
+/// # Returns
+/// [`Expansiveness::NonExpansive`] iff `base` and all explicit field values are non-expansive.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn classify_record_subexprs_expansiveness(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    base: Option<ExprId>,
+    fields: &[olang_syntax::ast::RecordExprField],
+) -> OlangResult<Expansiveness> {
+    if let Some(b) = base
+        && classify_expansiveness(ast, arena, expr_types, b, false)? == Expansiveness::Expansive
+    {
+        return Ok(Expansiveness::Expansive);
+    }
+    for rf in fields {
+        if let Some(val_e) = rf.value
+            && classify_expansiveness(ast, arena, expr_types, val_e, false)?
+                == Expansiveness::Expansive
+        {
+            return Ok(Expansiveness::Expansive);
+        }
+    }
+    Ok(Expansiveness::NonExpansive)
+}
+
+/// Checks whether a local `let open` / `let module` / `let type` item is non-expansive.
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression types.
+/// * `item` - [`LocalDeclItem`].
+///
+/// # Returns
+/// `Ok(true)` iff `item` performs no expansive evaluation.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn local_item_is_non_expansive(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    item: &LocalDeclItem,
+) -> OlangResult<bool> {
+    match item {
+        LocalDeclItem::Open { expr, .. } => {
+            mod_expr_is_non_expansive(ast, arena, expr_types, *expr)
+        }
+        LocalDeclItem::Module(mb) => {
+            if mb.params.is_empty() {
+                mod_expr_is_non_expansive(ast, arena, expr_types, mb.expr)
+            } else {
+                Ok(true)
+            }
+        }
+        LocalDeclItem::Type { .. }
+        | LocalDeclItem::ModuleType { .. }
+        | LocalDeclItem::ClassType(_)
+        | LocalDeclItem::Exception(_) => Ok(true),
+        LocalDeclItem::Class(_) => Ok(false),
+    }
+}
+
+/// Checks whether a [`olang_types::compiler::ModExprId`] is syntactically non-expansive (`M.(v)`).
+///
+/// # Arguments
+/// * `ast` - Surface [`AstArena`].
+/// * `arena` - Elaborated [`TypeArena`].
+/// * `expr_types` - Inferred expression types.
+/// * `me_id` - [`olang_types::compiler::ModExprId`].
+///
+/// # Returns
+/// `Ok(true)` iff evaluating `me_id` performs no functor application or mutable allocation.
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid AST handles.
+fn mod_expr_is_non_expansive(
+    ast: &AstArena,
+    arena: &TypeArena,
+    expr_types: &BTreeMap<ExprId, TypeId>,
+    me_id: olang_types::compiler::ModExprId,
+) -> OlangResult<bool> {
+    match &ast.get(me_id)?.kind {
+        ModExpr::Path(_) | ModExpr::Functor { .. } => Ok(true),
+        ModExpr::Constraint { expr, .. } => {
+            mod_expr_is_non_expansive(ast, arena, expr_types, *expr)
+        }
+        ModExpr::Unpack { expr, .. } => Ok(classify_expansiveness(
+            ast, arena, expr_types, *expr, false,
+        )? == Expansiveness::NonExpansive),
+        ModExpr::Struct(items) => {
+            for &it in items {
+                match &ast.get(it)?.kind {
+                    StructItem::Value { bindings, .. } => {
+                        for b in bindings {
+                            if classify_expansiveness(
+                                ast,
+                                arena,
+                                expr_types,
+                                b.expr,
+                                !b.params.is_empty(),
+                            )? == Expansiveness::Expansive
+                            {
+                                return Ok(false);
+                            }
+                        }
+                    }
+                    StructItem::Eval(e) => {
+                        if classify_expansiveness(ast, arena, expr_types, *e, false)?
+                            == Expansiveness::Expansive
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    StructItem::Module(mb) => {
+                        if mb.params.is_empty()
+                            && !mod_expr_is_non_expansive(ast, arena, expr_types, mb.expr)?
+                        {
+                            return Ok(false);
+                        }
+                    }
+                    StructItem::Open { expr, .. } | StructItem::Include(expr) => {
+                        if !mod_expr_is_non_expansive(ast, arena, expr_types, *expr)? {
+                            return Ok(false);
+                        }
+                    }
+                    StructItem::External(_)
+                    | StructItem::Type { .. }
+                    | StructItem::TypeExt(_)
+                    | StructItem::Exception(_)
+                    | StructItem::ModuleType { .. }
+                    | StructItem::ClassType(_)
+                    | StructItem::FloatingAttr(_) => {}
+                    StructItem::RecModule(_)
+                    | StructItem::Class(_)
+                    | StructItem::Extension { .. } => {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        ModExpr::Apply { .. } | ModExpr::Extension { .. } => Ok(false),
     }
 }
 

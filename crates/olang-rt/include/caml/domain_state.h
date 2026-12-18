@@ -8,12 +8,14 @@
 #ifndef OLANG_CAML_DOMAIN_STATE_H
 #define OLANG_CAML_DOMAIN_STATE_H
 
-#include <caml/memory.h>
 #include <caml/mlvalues.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/** Forward declaration of `<caml/memory.h>` local shadow-stack root frame node. */
+struct caml__roots_block;
 
 /** Sentinel `young_limit` value (`UINT64_MAX`) signaling a pending STW or minor-GC interrupt. */
 #define OLANG_STW_INTERRUPT_LIMIT (~(uintnat)0)
@@ -78,6 +80,8 @@ struct caml_domain_state {
 #endif
     /** Offset `80`: Unique non-negative integer identifier of this domain (`0` for main domain). */
     uintnat domain_id;
+    /** Offset `88`: Dense reusable domain slot index in `0..Max_domains - 1` (`boxroot` compatibility). */
+    uintnat domain_index;
 };
 
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && (defined(__wasm__) || INTPTR_MAX == INT64_MAX)
@@ -92,6 +96,7 @@ _Static_assert(offsetof(struct caml_domain_state, dls_root) == 56, "OFFSET_DLS_R
 _Static_assert(offsetof(struct caml_domain_state, remembered_set) == 64, "OFFSET_REMEMBERED_SET == 64");
 _Static_assert(offsetof(struct caml_domain_state, local_roots) == 72, "OFFSET_LOCAL_ROOTS == 72");
 _Static_assert(offsetof(struct caml_domain_state, domain_id) == 80, "OFFSET_DOMAIN_ID == 80");
+_Static_assert(offsetof(struct caml_domain_state, domain_index) == 88, "OFFSET_DOMAIN_INDEX == 88");
 #endif
 
 /**
@@ -100,8 +105,17 @@ _Static_assert(offsetof(struct caml_domain_state, domain_id) == 80, "OFFSET_DOMA
  */
 CAMLextern struct caml_domain_state *caml_domain_state_ptr(void);
 
+/**
+ * @brief Returns the calling OS thread's `caml_domain_state *`, or `NULL` on unattached foreign C threads.
+ * @return Active `struct caml_domain_state *` or `NULL` without lazily attaching a domain.
+ */
+CAMLextern struct caml_domain_state *caml_domain_state_opt_ptr(void);
+
 /** Evaluates to the calling OS thread's active `struct caml_domain_state *` pointer. */
 #define Caml_state (caml_domain_state_ptr())
+
+/** Evaluates to the calling OS thread's `struct caml_domain_state *`, or `NULL` if unattached (`boxroot`). */
+#define Caml_state_opt (caml_domain_state_opt_ptr())
 
 /** Accesses `field` on the calling OS thread's active `Caml_state`. */
 #define Caml_state_field(field) (Caml_state->field)

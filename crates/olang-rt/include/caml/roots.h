@@ -18,6 +18,8 @@ extern "C" {
 
 /** Flag bit passed to `caml_scan_roots_hook` when scanning young roots only during minor GC. */
 #define SCANNING_ONLY_YOUNG_VALUES 1
+/** Flag bit passed to `caml_scan_roots_hook` when only recently active stack frames require scanning (`boxroot`). */
+#define SCANNING_ONLY_RECENT_FRAMES 2
 
 /** Root-visitor callback signature invoked by `caml_scan_roots_hook` (`void (*)(void *, value, value *)`). */
 typedef void (*scanning_action)(void *opaque, value v, value *slot);

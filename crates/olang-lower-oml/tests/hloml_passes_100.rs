@@ -610,6 +610,15 @@ module {
     %r = "oml.apply_closure"(%ds, %cl, %x, %y) : (!oml.domain_state, !oml.value, !oml.value, !oml.value) -> !oml.value
     return %r : !oml.value
   }
+
+  func.func @stack_modify_elim(%ds: !oml.domain_state, %v: !oml.value) -> !oml.value {
+    %c1 = arith.constant 1 : i64
+    %c0 = arith.constant 0 : i64
+    %hdr = "oml.make_header"(%c1, %c0) : (i64, i64) -> !oml.header
+    %sb = "oml.alloc_stack_block"(%hdr) : (!oml.header) -> !oml.value
+    "oml.caml_modify"(%ds, %sb, %c0, %v) : (!oml.domain_state, !oml.value, i64, !oml.value) -> ()
+    return %sb : !oml.value
+  }
 }
 "#;
 
@@ -744,13 +753,16 @@ module {
 
     %child_ok = "hloml.construct_tuple"(%af_field, %af_tag) : (!hloml.int, !hloml.int) -> !hloml.tuple
     %parent_ok = "hloml.construct_adt"(%dyn_idx, %child_ok) : (!hloml.int, !hloml.tuple) -> !hloml.adt
-    %_pt = "hloml.read_tag"(%parent_ok) : (!hloml.adt) -> !hloml.int
+    %pt = "hloml.read_tag"(%parent_ok) : (!hloml.adt) -> !hloml.int
+    %_et = "hloml.read_exn_tag"(%parent_ok) : (!hloml.adt) -> !hloml.int
+    %stack_live = "hloml.construct_tuple"(%pt, %b) : (!hloml.int, !hloml.int) -> !hloml.tuple
+    %stack_dyn = "hloml.project_field"(%stack_live, %dyn_idx) : (!hloml.tuple, !hloml.int) -> !hloml.int
 
     %child_esc = "hloml.construct_tuple"(%tf_oob, %tf_neg) : (!hloml.int, !hloml.int) -> !hloml.tuple
     %parent_esc = "hloml.construct_tuple"(%child_esc) : (!hloml.tuple) -> !hloml.tuple
     %dyn_proj_ptr = "hloml.project_field"(%parent_esc, %dyn_idx) : (!hloml.tuple, !hloml.int) -> !hloml.val
 
-    cf.cond_br %cond, ^bb1(%child_ok : !hloml.tuple), ^bb2(%mut_p, %mut_t : !hloml.int, !hloml.int)
+    cf.cond_br %cond, ^bb1(%child_ok : !hloml.tuple), ^bb2(%mut_p, %stack_dyn : !hloml.int, !hloml.int)
 
   ^bb1(%join_tup: !hloml.tuple):
     %_jp = "hloml.project_field"(%join_tup, %dyn_idx) : (!hloml.tuple, !hloml.int) -> !hloml.int
@@ -1618,6 +1630,7 @@ module {
         ty: closure_ty,
     };
     spec.functions.push(FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("nocallee_cl"),
         visibility: olang_mlir::builder::SymbolVisibility::Public,
         arg_types: vec![int_ty],
@@ -1947,6 +1960,7 @@ fn append_noarity_closure_fn(spec: &mut olang_mlir::builder::MlirModuleSpec) {
     let cl_t = MlirType::Hloml(HlomlType::Closure);
     let r = SsaVal { id: 0, ty: cl_t };
     spec.functions.push(FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("noarity_cl_fn"),
         visibility: SymbolVisibility::Private,
         arg_types: Vec::new(),
@@ -2005,6 +2019,7 @@ fn append_try_helper_and_huge_caller(spec: &mut olang_mlir::builder::MlirModuleS
             args: Vec::new(),
         });
         FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from(name),
             visibility: SymbolVisibility::Private,
             arg_types: vec![fa_t, int_t],
@@ -2064,6 +2079,7 @@ fn append_try_helper_and_huge_caller(spec: &mut olang_mlir::builder::MlirModuleS
         ],
     });
     spec.functions.push(FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from("caller_huge_25"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![fa_t, int_t, i1_t],
@@ -2154,6 +2170,7 @@ fn build_pure_int_body_rejection_fn(
     let i1_t = MlirType::Builtin(BuiltinScalarType::I1);
     let v = |id: u32, ty: MlirType| SsaVal { id, ty };
     FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: String::from(name),
         visibility: SymbolVisibility::Public,
         arg_types: Vec::new(),
@@ -2392,6 +2409,7 @@ fn append_header_loop_rejections(fns: &mut Vec<FunctionSpec>) {
             false_args: Vec::new(),
         });
         fns.push(FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: format!("hdr_case_{hdr_div_zero}"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![i1_t],
@@ -2566,6 +2584,7 @@ fn build_cfg_shape_rejection_fn(shape: u8) -> FunctionSpec {
     };
     let hdr_ty = if shape == 3 { val_t } else { int_t };
     FunctionSpec {
+        debug: olang_mlir::builder::FunctionDebugInfo::empty(),
         sym_name: format!("cfg_rej_{shape}"),
         visibility: SymbolVisibility::Public,
         arg_types: vec![i1_t, val_t],

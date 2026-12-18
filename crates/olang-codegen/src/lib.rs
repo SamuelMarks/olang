@@ -21,17 +21,20 @@ pub use llvm_backend::{
 pub use ocmx::{
     ConstantClosureSummary, CrossModuleInlineMode, DirectCallAbi, ExactArity,
     ExportedSymbolSummary, ImportedOcmxTable, InlinableHlomlSnippet, InlineableFunctionSummary,
-    MAX_INLINEABLE_HLOML_OPS, OCMX_MAGIC, OcmxExportSymbol, OcmxSummary, PurityFlag, SymbolArity,
-    UncurriedSymbolName, classify_hloml_fn_purity, sha256_payload,
+    MAX_FUNCTOR_INLINEABLE_HLOML_OPS, MAX_INLINEABLE_HLOML_OPS, OCMX_MAGIC, OcmxArtifactCache,
+    OcmxClassLayout, OcmxClassMethod, OcmxExportSymbol, OcmxScalarAbi, OcmxSummary,
+    OcmxUnboxedWorkerSig, PurityFlag, SymbolArity, UncurriedSymbolName, candidate_ocmx_filenames,
+    classify_hloml_fn_purity, sha256_payload,
 };
 pub use port::{
     CodegenArtifactKind, CodegenOptions, CodegenOutput, CodegenRequest, DebugInfoMode,
     FramePointerMode, FunctionLineMap, GcRootLoweringMode, InstructionLineMapping, LlvmIrModule,
     LlvmTargetPort, LtoMode, MAX_REGISTERED_FUNCTION_LINE_MAPS, MlirDialectPurity,
     MockCodegenFault, MockLlvmTarget, ObjectContainerFormat, PgoMode, PointerBitWidth,
-    SourceUnitMetadata, StartupBinaryFormat, StartupEntrySpec, TargetArchFamily, TargetCpuPolicy,
-    WasmExecModel, WasmFeatureFlag, WasmFeatureSet, WasmStartupCrtMode, WasmStartupEffectsMode,
-    compile_llvm_dialect_module, lookup_lowered_function_lines, register_lowered_function_lines,
+    RtOptionalSubsystem, SourceUnitMetadata, StartupBinaryFormat, StartupEntrySpec,
+    StartupRuntimeMode, TargetArchFamily, TargetCpuPolicy, WasmExecModel, WasmFeatureFlag,
+    WasmFeatureSet, WasmStartupCrtMode, WasmStartupEffectsMode, compile_llvm_dialect_module,
+    lookup_lowered_function_lines, register_lowered_function_lines,
     target_supports_llvm_statepoints,
 };
 

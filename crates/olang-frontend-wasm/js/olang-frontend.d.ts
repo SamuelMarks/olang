@@ -12,12 +12,15 @@ export type WasmFrontendPhase =
   | "preprocess"
   | "dump_tokens"
   | "format_unparse"
+  | "format_source"
   | "type_and_effect_check"
   | "dump_symbols"
-  | "emit_cmi";
+  | "emit_cmi"
+  | "complete_at"
+  | "hover_at";
 
 /**
- * Embedded 71-unit OCaml 5.5.2 virtual standard library resolution policy.
+ * Embedded 80-unit OCaml 5.5.2 virtual standard library resolution policy.
  */
 export type StdlibMode = "embedded_stdlib" | "core_prelude_only";
 
@@ -32,28 +35,34 @@ export type WasmDiagnosticSeverity = "warning" | "error";
 export type WasmResponseStatus = "ok" | "error";
 
 /**
- * Frozen map of all 6 pure-frontend compiler phase identifiers.
+ * Frozen map of all 9 pure-frontend compiler phase identifiers.
  */
 export declare const OLANG_FRONTEND_PHASES: Readonly<{
   /** `-E` source normalization and `#line` preprocessing. */
   PREPROCESS: "preprocess";
   /** `-dump-tokens` UTF-8 lexical token dump. */
   DUMP_TOKENS: "dump_tokens";
-  /** `-fdebug-unparse` canonical OCaml 5.5.2 formatter. */
+  /** `-fdebug-unparse` canonical OCaml 5.5.2 AST unparser. */
   FORMAT_UNPARSE: "format_unparse";
+  /** `-format` comment-preserving Wadler-Lindig OCaml 5.5.2 source formatter. */
+  FORMAT_SOURCE: "format_source";
   /** `-fsyntax-only` full Hindley-Milner, GADT, functor, row, and algebraic effect typechecker. */
   TYPE_AND_EFFECT_CHECK: "type_and_effect_check";
   /** `-fdebug-dump-symbols` resolved `DEF`/`REF` symbol dump. */
   DUMP_SYMBOLS: "dump_symbols";
   /** `-emit-cmi` verified `.ocmi` interface compilation. */
   EMIT_CMI: "emit_cmi";
+  /** `-complete-at` error-recovering UTF-16 completion query. */
+  COMPLETE_AT: "complete_at";
+  /** `-hover-at` error-recovering UTF-16 hover query. */
+  HOVER_AT: "hover_at";
 }>;
 
 /**
  * Frozen map of embedded OCaml 5.5.2 virtual standard library resolution modes.
  */
 export declare const OLANG_STDLIB_MODES: Readonly<{
-  /** Expose all 71 embedded OCaml 5.5.2 `stdlib/*.mli` interfaces in memory. */
+  /** Expose all 80 embedded OCaml 5.5.2 `stdlib/*.mli` interfaces in memory. */
   EMBEDDED_STDLIB: "embedded_stdlib";
   /** Restrict checking to the core prelude and explicit workspace units (`--no-stdlib`). */
   CORE_PRELUDE_ONLY: "core_prelude_only";
@@ -92,6 +101,36 @@ export interface CompiledCmiArtifact {
 }
 
 /**
+ * Structured IDE completion candidate returned by `completeAt`.
+ */
+export interface WasmCompletionItem {
+  /** Identifier inserted or matched at the cursor (`"map"`, `"fold_left"`). */
+  label: string;
+  /** LSP 3.17 `CompletionItemKind` numeric code. */
+  kind: number;
+  /** Inferred OCaml 5.5.2 type scheme or declaration detail. */
+  detail: string;
+}
+
+/**
+ * Structured IDE hover card returned by `hoverAt`.
+ */
+export interface WasmHoverInfo {
+  /** Rendered Markdown hover card (` ```ocaml\n...\n``` `). */
+  markdown: string;
+  /** Canonical OCaml 5.5.2 inferred type string. */
+  inferred_type: string;
+  /** 0-based inclusive start line of the hovered span. */
+  start_line: number;
+  /** 0-based inclusive UTF-16 start character offset of the hovered span. */
+  start_character: number;
+  /** 0-based exclusive end line of the hovered span. */
+  end_line: number;
+  /** 0-based exclusive UTF-16 end character offset of the hovered span. */
+  end_character: number;
+}
+
+/**
  * Per-call options accepted by `OlangFrontend` convenience phase methods.
  */
 export interface FrontendPhaseOptions {
@@ -105,12 +144,20 @@ export interface FrontendPhaseOptions {
   precompiledCmis?: Record<string, Uint8Array | number[]>;
   /** Snake-case alias for `precompiledCmis`. */
   precompiled_cmis?: Record<string, Uint8Array | number[]>;
-  /** Embedded 71-unit OCaml 5.5.2 virtual stdlib mode. */
+  /** Embedded 80-unit OCaml 5.5.2 virtual stdlib mode. */
   stdlibMode?: StdlibMode;
   /** Snake-case alias for `stdlibMode`. */
   stdlib_mode?: StdlibMode;
   /** Shorthand flag selecting `"core_prelude_only"` when `true`. */
   noStdlib?: boolean;
+  /** Optional 0-based cursor line index. */
+  cursorLine?: number;
+  /** Snake-case alias for `cursorLine`. */
+  cursor_line?: number;
+  /** Optional 0-based UTF-16 code-unit character offset. */
+  cursorCharacter?: number;
+  /** Snake-case alias for `cursorCharacter`. */
+  cursor_character?: number;
 }
 
 /**
@@ -127,8 +174,12 @@ export interface FrontendWasmRequest {
   virtual_files?: Record<string, string>;
   /** Optional precompiled `.ocmi` binary payloads keyed by `.ocmi` filename. */
   precompiled_cmis?: Record<string, number[]>;
-  /** Embedded 71-unit OCaml 5.5.2 virtual stdlib policy. */
+  /** Embedded 80-unit OCaml 5.5.2 virtual stdlib policy. */
   stdlib_mode?: StdlibMode;
+  /** Optional 0-based cursor line index for `"complete_at"` and `"hover_at"`. */
+  cursor_line?: number;
+  /** Optional 0-based UTF-16 code-unit character offset for `"complete_at"` and `"hover_at"`. */
+  cursor_character?: number;
 }
 
 /**
@@ -151,6 +202,10 @@ export interface FrontendWasmResponse {
   workspace_cmis: Record<string, CompiledCmiArtifact>;
   /** Ordered warning and error diagnostics. */
   diagnostics: WasmDiagnostic[];
+  /** Ordered completion candidates populated when `phase === "complete_at"`. */
+  completions: WasmCompletionItem[];
+  /** Structured hover card populated when `phase === "hover_at"` resolved a target. */
+  hover: WasmHoverInfo | null;
 }
 
 /**
@@ -230,6 +285,15 @@ export declare class OlangFrontend {
   format(source: string, options?: FrontendPhaseOptions): FrontendWasmResponse;
 
   /**
+   * Parses and canonically formats OCaml 5.5.2 `.ml` or `.mli` source code while preserving comments (`-format`).
+   *
+   * @param source - UTF-8 OCaml `.ml` or `.mli` source code.
+   * @param options - Optional `filename` (`"api.mli"` for interface formatting).
+   * @returns `FrontendWasmResponse` with comment-preserving formatted OCaml source in `output`.
+   */
+  formatSource(source: string, options?: FrontendPhaseOptions): FrontendWasmResponse;
+
+  /**
    * Runs full OCaml 5.5.2 Hindley-Milner, GADT, functor, row/object, and algebraic effect checking (`-fsyntax-only`).
    *
    * @param source - UTF-8 OCaml `.ml` or `.mli` source code.
@@ -255,6 +319,38 @@ export declare class OlangFrontend {
    * @returns `FrontendWasmResponse` with `cmi_artifact` and `workspace_cmis`.
    */
   compileCmi(source: string, options?: FrontendPhaseOptions): FrontendWasmResponse;
+
+  /**
+   * Computes error-recovering OCaml 5.5.2 completions at 0-based UTF-16 `(line, character)` against the 80-unit `stdlib`.
+   *
+   * @param source - UTF-8 OCaml `.ml` or `.mli` buffer (including broken buffers like `let y = List.`).
+   * @param line - 0-based cursor line index.
+   * @param character - 0-based UTF-16 code-unit character offset within `line`.
+   * @param options - Optional `filename`, `virtualFiles`, `precompiledCmis`, and `stdlibMode`.
+   * @returns `FrontendWasmResponse` with structured `completions` and broken-buffer `diagnostics`.
+   */
+  completeAt(
+    source: string,
+    line: number,
+    character: number,
+    options?: FrontendPhaseOptions,
+  ): FrontendWasmResponse;
+
+  /**
+   * Computes error-recovering OCaml 5.5.2 hover type and signature info at 0-based UTF-16 `(line, character)`.
+   *
+   * @param source - UTF-8 OCaml `.ml` or `.mli` buffer.
+   * @param line - 0-based cursor line index.
+   * @param character - 0-based UTF-16 code-unit character offset within `line`.
+   * @param options - Optional `filename`, `virtualFiles`, `precompiledCmis`, and `stdlibMode`.
+   * @returns `FrontendWasmResponse` with structured `hover` card and broken-buffer `diagnostics`.
+   */
+  hoverAt(
+    source: string,
+    line: number,
+    character: number,
+    options?: FrontendPhaseOptions,
+  ): FrontendWasmResponse;
 }
 
 /**

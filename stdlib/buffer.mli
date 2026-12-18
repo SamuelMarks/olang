@@ -4,7 +4,7 @@
     little/big/native-endian binary integer writers. *)
 
 (** Mutable extensible byte buffer. *)
-type t = [ `Buffer_handle of bytes ]
+type t
 
 (** Allocates an empty extensible buffer with initial internal capacity [n]
     (clamped to [>= 1]).

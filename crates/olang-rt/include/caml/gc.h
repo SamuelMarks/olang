@@ -19,7 +19,7 @@
 /** 2-bit header color value `3` (marked / black or static off-heap atom `GcColor::Three`). */
 #define Caml_black ((header_t)(3U << 8))
 
-/** Bitmask isolating the 2-bit GC color field (`bits 8..=9`) of a 64-bit header word. */
+/** Bitmask isolating the 2-bit GC color field (`bits 8..=9`) of 64-bit header word `hd`. */
 #define Color_hd(hd) ((header_t)((hd) & (header_t)(3U << 8)))
 
 /** Tests whether header `hd` carries `Caml_white`. */
@@ -34,5 +34,14 @@
 /** Packs `(wosize, tag, color)` into a 64-bit OCaml block header word. */
 #define Make_header(wosize, tag, color) \
     (((header_t)(wosize) << 10) | (header_t)(color) | (header_t)((tag) & 0xFFU))
+
+/** Returns a pointer to the 64-bit header word immediately preceding heap block `val`. */
+#define Hp_val(val) (((header_t *)(uintptr_t)(val)) - 1)
+/** Converts a `header_t *` pointer `hp` into the OCaml `value` pointing to field `0`. */
+#define Val_hp(hp) ((value)(((header_t *)(uintptr_t)(hp)) + 1))
+/** Total byte size (including 8-byte header) for a block of `wosize` payload words. */
+#define Bhsize_wosize(wosize) (Whsize_wosize(wosize) * (mlsize_t)sizeof(value))
+/** Total byte size (including 8-byte header) encoded by header word `hd`. */
+#define Bhsize_hd(hd) Bhsize_wosize(Wosize_hd(hd))
 
 #endif /* OLANG_CAML_GC_H */

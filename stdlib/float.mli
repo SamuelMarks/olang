@@ -250,6 +250,9 @@ val min_num : t -> t -> t
 (** Number-preferring maximum (`max_num nan x = x`). *)
 val max_num : t -> t -> t
 
+(** Simultaneous number-preferring `(min_num x y, max_num x y)`. *)
+val min_max_num : t -> t -> t * t
+
 (** Seeded 30-bit hash normalizing `-0.0` and `nan` consistently with {!equal}. *)
 val seeded_hash : int -> t -> int
 

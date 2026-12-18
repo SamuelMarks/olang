@@ -8,6 +8,8 @@
 #ifndef OLANG_CAML_ALLOC_H
 #define OLANG_CAML_ALLOC_H
 
+#include <stdarg.h>
+#include <stdio.h>
 #include <caml/mlvalues.h>
 
 #ifdef __cplusplus
@@ -108,6 +110,209 @@ CAMLextern value caml_alloc_float_array(mlsize_t len);
  * @return Allocated `Some v` block.
  */
 CAMLextern value caml_alloc_some(value v);
+
+/**
+ * @brief Allocates and initializes a 1-field heap block with `tag` and field `a`.
+ * @param tag 8-bit block header tag (`0..=255`).
+ * @param a Field `0` `value`.
+ * @return Allocated 1-word `value`.
+ */
+CAMLextern value caml_alloc_1(tag_t tag, value a);
+
+/**
+ * @brief Allocates and initializes a 2-field heap block with `tag` and fields `a`, `b`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @return Allocated 2-word `value`.
+ */
+CAMLextern value caml_alloc_2(tag_t tag, value a, value b);
+
+/**
+ * @brief Allocates and initializes a 3-field heap block with `tag` and fields `a`, `b`, `c`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @return Allocated 3-word `value`.
+ */
+CAMLextern value caml_alloc_3(tag_t tag, value a, value b, value c);
+
+/**
+ * @brief Allocates and initializes a 4-field heap block with `tag` and fields `a`..`d`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @param d Field `3` `value`.
+ * @return Allocated 4-word `value`.
+ */
+CAMLextern value caml_alloc_4(tag_t tag, value a, value b, value c, value d);
+
+/**
+ * @brief Allocates and initializes a 5-field heap block with `tag` and fields `a`..`e`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @param d Field `3` `value`.
+ * @param e Field `4` `value`.
+ * @return Allocated 5-word `value`.
+ */
+CAMLextern value caml_alloc_5(tag_t tag, value a, value b, value c, value d, value e);
+
+/**
+ * @brief Allocates and initializes a 6-field heap block with `tag` and fields `a`..`f`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @param d Field `3` `value`.
+ * @param e Field `4` `value`.
+ * @param f Field `5` `value`.
+ * @return Allocated 6-word `value`.
+ */
+CAMLextern value caml_alloc_6(tag_t tag, value a, value b, value c, value d, value e, value f);
+
+/**
+ * @brief Allocates and initializes a 7-field heap block with `tag` and fields `a`..`g`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @param d Field `3` `value`.
+ * @param e Field `4` `value`.
+ * @param f Field `5` `value`.
+ * @param g Field `6` `value`.
+ * @return Allocated 7-word `value`.
+ */
+CAMLextern value caml_alloc_7(
+    tag_t tag,
+    value a,
+    value b,
+    value c,
+    value d,
+    value e,
+    value f,
+    value g
+);
+
+/**
+ * @brief Allocates and initializes an 8-field heap block with `tag` and fields `a`..`h`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @param d Field `3` `value`.
+ * @param e Field `4` `value`.
+ * @param f Field `5` `value`.
+ * @param g Field `6` `value`.
+ * @param h Field `7` `value`.
+ * @return Allocated 8-word `value`.
+ */
+CAMLextern value caml_alloc_8(
+    tag_t tag,
+    value a,
+    value b,
+    value c,
+    value d,
+    value e,
+    value f,
+    value g,
+    value h
+);
+
+/**
+ * @brief Allocates and initializes a 9-field heap block with `tag` and fields `a`..`i`.
+ * @param tag 8-bit block header tag.
+ * @param a Field `0` `value`.
+ * @param b Field `1` `value`.
+ * @param c Field `2` `value`.
+ * @param d Field `3` `value`.
+ * @param e Field `4` `value`.
+ * @param f Field `5` `value`.
+ * @param g Field `6` `value`.
+ * @param h Field `7` `value`.
+ * @param i Field `8` `value`.
+ * @return Allocated 9-word `value`.
+ */
+CAMLextern value caml_alloc_9(
+    tag_t tag,
+    value a,
+    value b,
+    value c,
+    value d,
+    value e,
+    value f,
+    value g,
+    value h,
+    value i
+);
+
+/**
+ * @brief Allocates an OCaml `string array` from a `NULL`-terminated `const char * const *` vector `arr`.
+ * @param arr `NULL`-pointer-terminated array of NUL-terminated C strings.
+ * @return Newly allocated OCaml `string array` (`Atom(0)` if empty).
+ */
+CAMLextern value caml_copy_string_array(const char *const *arr);
+
+/**
+ * @brief Allocates an OCaml array by applying `funct` to each element of `NULL`-terminated `array`.
+ * @param funct Element conversion callback (`const char * -> value`).
+ * @param array `NULL`-pointer-terminated array of pointers passed to `funct`.
+ * @return Newly allocated OCaml `'a array` (`Atom(0)` if empty).
+ */
+CAMLextern value caml_alloc_array(value (*funct)(const char *), const char *const *array);
+
+/**
+ * @brief Legacy custom-block allocator attaching sweep finalizer `final_fn` to a `wosize`-word block.
+ * @param wosize Total word count (`>= 2`, including word `0` custom-ops pointer).
+ * @param final_fn Finalizer callback invoked with the block `value` upon major-GC sweep.
+ * @param consumed Off-heap resource consumption units for GC pacing.
+ * @param max Off-heap resource threshold for GC pacing.
+ * @return Newly allocated `Custom_tag` `value`.
+ */
+CAMLextern value caml_alloc_final(
+    mlsize_t wosize,
+    void (*final_fn)(value),
+    mlsize_t consumed,
+    mlsize_t max
+);
+
+/**
+ * @brief Folds an OCaml `'a list` of constant constructors `Val_int(idx)` into a bitwise OR of `flags[idx]`.
+ * @param list OCaml list of constant variant constructors.
+ * @param flags C integer flag lookup table indexed by `Int_val(head)`.
+ * @return Bitwise OR of all matched C flag integers.
+ */
+CAMLextern int caml_convert_flag_list(value list, const int *flags);
+
+/**
+ * @brief Formats `format` with `printf`-style arguments into a freshly allocated OCaml `String_tag` block.
+ * @param format NUL-terminated `printf` format specification string.
+ * @return Newly allocated OCaml `string` `value`.
+ */
+static inline value caml_alloc_sprintf(const char *format, ...) {
+    va_list ap1;
+    va_list ap2;
+    int needed;
+    value res;
+    if (format == NULL) {
+        return caml_alloc_string((mlsize_t)0);
+    }
+    va_start(ap1, format);
+    va_copy(ap2, ap1);
+    needed = vsnprintf(NULL, (size_t)0, format, ap1);
+    va_end(ap1);
+    if (needed <= 0) {
+        va_end(ap2);
+        return caml_alloc_string((mlsize_t)0);
+    }
+    res = caml_alloc_string((mlsize_t)needed);
+    (void)vsnprintf((char *)Bytes_val(res), (size_t)needed + (size_t)1, format, ap2);
+    va_end(ap2);
+    return res;
+}
 
 #ifdef __cplusplus
 }

@@ -16,7 +16,7 @@ use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock};
 use crate::frametable::{ShadowStackRootMode, StackMapArch, StackMapSectionParser};
 use crate::gc_minor::FrametableDescriptor;
 use crate::marshal::{alloc_boxed_int32, alloc_boxed_int64, alloc_boxed_nativeint};
-use crate::value::{EXN_PACKET_TAG_BYTE, FORWARD_TAG_BYTE, RuntimeValue};
+use crate::value::{FORWARD_TAG_BYTE, RuntimeValue};
 
 use super::{
     AllocTarget, alloc_block_internal, alloc_exn_packet_named, c_str_bytes, catch_caml_exception,
@@ -358,23 +358,36 @@ pub(crate) enum ChannelLifecycle {
     Closed,
 }
 
-/// Records process `arg_count` / `arg_ptrs` in the global runtime state prior to `Stdlib` startup.
+/// Raw `argc` recorded by [`olang_rt_init_argv`] without touching `GlobalFfiRuntime`.
+static RAW_STARTUP_ARGC: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Raw `argv` pointer recorded by [`olang_rt_init_argv`] without touching `GlobalFfiRuntime`.
+static RAW_STARTUP_ARGV: std::sync::atomic::AtomicPtr<*const c_char> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Synchronization callback signature installed in [`HOOK_SYNC_ARGV`].
+type SyncArgvHookFn = fn();
+
+/// Lock-free hook installed once `GlobalFfiRuntime` is live so subsequent [`olang_rt_init_argv`] calls sync immediately.
+static HOOK_SYNC_ARGV: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Decodes `(RAW_STARTUP_ARGC, RAW_STARTUP_ARGV)` into an owned `Sys.argv` vector (defaulting to `["olang"]`).
 ///
-/// # Arguments
-/// * `arg_count` - Argument count passed to C `main`.
-/// * `arg_ptrs` - Pointer to `arg_count` NUL-terminated C argument strings.
-///
-/// # Safety
-/// Caller must ensure `arg_ptrs` is either `NULL` (when `arg_count <= 0`) or points to `arg_count` valid C strings.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn olang_rt_init_argv(arg_count: i32, arg_ptrs: *const *const c_char) {
+/// # Returns
+/// Decoded command-line argument vector.
+pub(super) fn read_bootstrap_argv_strings() -> Vec<String> {
+    let arg_count = RAW_STARTUP_ARGC.load(std::sync::atomic::Ordering::Acquire);
+    let arg_ptrs = RAW_STARTUP_ARGV
+        .load(std::sync::atomic::Ordering::Acquire)
+        .cast_const();
     let mut parsed = Vec::new();
     if let Ok(cnt) = usize::try_from(arg_count)
         && cnt > 0
         && !arg_ptrs.is_null()
     {
         for idx in 0..cnt {
-            // SAFETY: `idx < cnt` within caller-supplied `arg_ptrs` array.
+            // SAFETY: `idx < cnt` within the caller-supplied `arg_ptrs` array passed to `olang_rt_init_argv`.
             let c_ptr = unsafe { *arg_ptrs.add(idx) };
             // SAFETY: `c_ptr` is `NULL` or a NUL-terminated C string.
             let text = String::from_utf8_lossy(unsafe { c_str_bytes(c_ptr) }).into_owned();
@@ -384,9 +397,48 @@ pub unsafe extern "C" fn olang_rt_init_argv(arg_count: i32, arg_ptrs: *const *co
     if parsed.is_empty() {
         parsed.push(String::from("olang"));
     }
+    parsed
+}
+
+/// Synchronizes `(RAW_STARTUP_ARGC, RAW_STARTUP_ARGV)` into an already-initialized `GlobalFfiRuntime`.
+fn sync_bootstrap_argv_into_runtime() {
+    let parsed = read_bootstrap_argv_strings();
     with_global_inner(|inner| {
         inner.argv_strings = parsed;
     });
+}
+
+/// Installs [`HOOK_SYNC_ARGV`] once `GlobalFfiRuntime` has initialized.
+pub(super) fn install_argv_sync_hook() {
+    let hook_fn: SyncArgvHookFn = sync_bootstrap_argv_into_runtime;
+    // SAFETY: `SyncArgvHookFn` and `*mut ()` share identical pointer width and alignment.
+    let hook_ptr: *mut () = unsafe { core::ptr::from_ref(&hook_fn).cast::<*mut ()>().read() };
+    HOOK_SYNC_ARGV.store(hook_ptr, std::sync::atomic::Ordering::Release);
+}
+
+/// Records `(arg_count, arg_ptrs)` for `Sys.argv` without initializing `GlobalFfiRuntime` on minimal binaries.
+///
+/// # Arguments
+/// * `arg_count` - C `argc` parameter count.
+/// * `arg_ptrs` - Pointer to `arg_count` NUL-terminated C argument strings.
+///
+/// # Safety
+/// Caller must ensure `arg_ptrs` is either `NULL` (when `arg_count <= 0`) or points to `arg_count` valid C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_init_argv(arg_count: i32, arg_ptrs: *const *const c_char) {
+    RAW_STARTUP_ARGV.store(arg_ptrs.cast_mut(), std::sync::atomic::Ordering::Release);
+    RAW_STARTUP_ARGC.store(arg_count, std::sync::atomic::Ordering::Release);
+    let hook_ptr =
+        core::hint::black_box(&HOOK_SYNC_ARGV).load(std::sync::atomic::Ordering::Acquire);
+    if !hook_ptr.is_null() {
+        // SAFETY: Non-null `hook_ptr` was stored exclusively from `sync_bootstrap_argv_into_runtime`.
+        let hook: SyncArgvHookFn = unsafe {
+            core::ptr::from_ref(&hook_ptr)
+                .cast::<SyncArgvHookFn>()
+                .read()
+        };
+        hook();
+    }
 }
 
 /// Replaces `Sys.argv` in the global runtime with `args` (defaulting to `["olang"]` when empty).
@@ -425,14 +477,17 @@ pub fn olang_rt_set_shadow_stack_root_mode(mode: ShadowStackRootMode) {
     super::with_frametables_write(|ft| ft.set_shadow_stack_root_mode(mode));
 }
 
-/// Registers a dense `@olang_frametable_<unit>` word array (`[count, loc, slots, bitmap, ...]`).
+/// Registers a dense `@olang_frametable_<unit>` word array (`[count, loc, slots, bitmap_words..., ...]`).
+///
+/// Each site encodes `max(1, (slots + 63) / 64)` little-endian 64-bit bitmap words so functions
+/// with `>= 65` live stack root slots preserve all root slots without truncation.
 ///
 /// # Arguments
 /// * `unit_id` - Unique compilation unit ordinal mixed into synthetic safepoint keys.
 /// * `table_ptr` - Pointer to the unit's static `i64` frametable array.
 ///
 /// # Safety
-/// Caller must pass `NULL` or a valid pointer to `[count, (loc, slots, bitmap) * count]`.
+/// Caller must pass `NULL` or a valid pointer to `[count, (loc, slots, bitmap_w0..wK) * count]`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn olang_rt_register_unit_frametable(unit_id: i64, table_ptr: *const i64) {
     if table_ptr.is_null() {
@@ -445,21 +500,31 @@ pub unsafe extern "C" fn olang_rt_register_unit_frametable(unit_id: i64, table_p
     };
     let unit_prefix = unit_id.cast_unsigned() << 48;
     super::with_frametables_write(|frametables| {
-        for idx in 0..count {
-            let base = idx.saturating_mul(3).saturating_add(1);
-            // SAFETY: Static frametable has `1 + 3 * count` `i64` words.
-            let packed_loc = unsafe { *table_ptr.add(base) }.cast_unsigned();
-            // SAFETY: `base + 1 < 1 + 3 * count`.
-            let num_slots = u32::try_from(unsafe { *table_ptr.add(base.saturating_add(1)) }.max(0))
-                .unwrap_or(0);
-            // SAFETY: `base + 2 < 1 + 3 * count`.
-            let bitmap = unsafe { *table_ptr.add(base.saturating_add(2)) }.cast_unsigned();
+        let mut cursor: usize = 1;
+        for _ in 0..count {
+            // SAFETY: Static frametable holds `(loc, slots, bitmap_words...)` per site.
+            let packed_loc = unsafe { *table_ptr.add(cursor) }.cast_unsigned();
+            // SAFETY: `cursor + 1` stores `num_slots`.
+            let num_slots =
+                u32::try_from(unsafe { *table_ptr.add(cursor.saturating_add(1)) }.max(0))
+                    .unwrap_or(0);
+            let bitmap_words =
+                (usize::try_from(num_slots).unwrap_or(0).saturating_add(63) / 64).max(1);
+            let bitmap_base = cursor.saturating_add(2);
             let mut offsets = Vec::new();
-            for bit in 0..64_u32 {
-                if ((bitmap >> bit) & 1) == 1 {
-                    offsets.push(i32::try_from(bit.saturating_mul(8)).unwrap_or(0));
+            for w_idx in 0..bitmap_words {
+                // SAFETY: `bitmap_base + w_idx` lies within this site's bitmap word slice.
+                let word =
+                    unsafe { *table_ptr.add(bitmap_base.saturating_add(w_idx)) }.cast_unsigned();
+                let slot_base = u32::try_from(w_idx).unwrap_or(0).saturating_mul(64);
+                for bit in 0..64_u32 {
+                    let slot = slot_base.saturating_add(bit);
+                    if slot < num_slots && ((word >> bit) & 1) == 1 {
+                        offsets.push(i32::try_from(slot.saturating_mul(8)).unwrap_or(0));
+                    }
                 }
             }
+            cursor = bitmap_base.saturating_add(bitmap_words);
             frametables.register_descriptor(FrametableDescriptor {
                 return_pc: unit_prefix ^ packed_loc,
                 frame_size_bytes: num_slots.saturating_mul(8),
@@ -824,6 +889,47 @@ fn format_exn_arg(arg: RuntimeValue) -> String {
     String::from("_")
 }
 
+/// Extracts `(ctor_name, arg_start_idx, block_wosize)` from a standard OCaml exception packet
+/// (either a nullary `Object_tag (248)` `[name_str, oo_id]` slot or a tag-`0` `[slot, arg_1, ..., arg_k]` block).
+///
+/// # Arguments
+/// * `bucket` - Candidate exception [`RuntimeValue`].
+///
+/// # Returns
+/// `Some((name_str, arg_start, wosize))` when `bucket` is a valid exception packet, else `None`.
+fn extract_exn_slot_and_args(bucket: RuntimeValue) -> Option<(String, usize, usize)> {
+    // SAFETY: `read_header` validates `bucket` is a non-null word-aligned block before reading `ptr[-1]`.
+    let hdr = unsafe { bucket.read_header().ok()? };
+    let wosize = usize::try_from(hdr.wosize_words).unwrap_or(0);
+    if wosize == 0 {
+        return None;
+    }
+    let (slot_rv, arg_start) = if hdr.tag == BlockTag::Object {
+        (bucket, wosize)
+    } else if hdr.tag == BlockTag::Structured(0) {
+        // SAFETY: `wosize >= 1` verified above.
+        let s = unsafe { bucket.read_field(0).ok()? };
+        // SAFETY: `read_header` rejects immediates before reading `s` header.
+        let sh = unsafe { s.read_header().ok()? };
+        if sh.tag != BlockTag::Object || sh.wosize_words == 0 {
+            return None;
+        }
+        (s, 1)
+    } else {
+        return None;
+    };
+    // SAFETY: `slot_rv` is a verified `Object_tag` block with `wosize >= 1`.
+    let name_str = unsafe { slot_rv.read_field(0) }
+        .ok()
+        // SAFETY: `string_bytes` verifies `String_tag` before reading bytes.
+        .and_then(|nv| unsafe { nv.string_bytes().ok() })
+        .map_or_else(
+            || String::from("Exn"),
+            |b| String::from_utf8_lossy(b).into_owned(),
+        );
+    Some((name_str, arg_start, wosize))
+}
+
 /// Formats an uncaught OCaml exception packet identically to OCaml 5.5.2 (`OCAMLRUNPARAM="b=0"`).
 ///
 /// # Arguments
@@ -833,36 +939,34 @@ fn format_exn_arg(arg: RuntimeValue) -> String {
 /// `"Fatal error: exception <Name>...\n"` diagnostic line.
 #[must_use]
 pub fn format_uncaught_exception(bucket: RuntimeValue) -> String {
-    // SAFETY: Inspecting live exception packet `bucket` when it is a heap block.
-    if let Ok(hdr) = unsafe { bucket.read_header() }
-        && hdr.tag == BlockTag::Structured(EXN_PACKET_TAG_BYTE)
-    {
-        let wosize = usize::try_from(hdr.wosize_words).unwrap_or(0);
-        if wosize >= 2 {
-            let name_idx = wosize.saturating_sub(1);
-            let arity = wosize.saturating_sub(2);
-            // SAFETY: `name_idx < wosize`.
-            let name_str = unsafe { bucket.read_field(name_idx) }
-                .ok()
-                // SAFETY: `name_rv` in an `EXN_PACKET_TAG_BYTE` packet is a `String_tag` block.
-                .and_then(|nv| unsafe { nv.string_bytes().ok() })
-                .map_or_else(
-                    || String::from("Exn"),
-                    |b| String::from_utf8_lossy(b).into_owned(),
-                );
-            if arity == 0 {
-                return format!("Fatal error: exception {name_str}\n");
-            }
-            let mut parts = Vec::with_capacity(arity);
-            for idx in 0..arity {
-                // SAFETY: `idx < arity < wosize`.
-                let pv = unsafe { bucket.read_field(idx) }.unwrap_or(RuntimeValue::UNIT);
-                parts.push(format_exn_arg(pv));
-            }
-            return format!("Fatal error: exception {name_str}({})\n", parts.join(", "));
-        }
+    let Some((name_str, arg_start, wosize)) = extract_exn_slot_and_args(bucket) else {
+        return String::from("Fatal error: exception Out_of_memory\n");
+    };
+    if arg_start >= wosize {
+        return format!("Fatal error: exception {name_str}\n");
     }
-    String::from("Fatal error: exception Out_of_memory\n")
+    let mut parts = Vec::with_capacity(wosize.saturating_sub(arg_start));
+    for idx in arg_start..wosize {
+        // SAFETY: `idx < wosize` on `bucket`.
+        let pv = unsafe { bucket.read_field(idx) }.unwrap_or(RuntimeValue::UNIT);
+        parts.push(format_exn_arg(pv));
+    }
+    format!("Fatal error: exception {name_str}({})\n", parts.join(", "))
+}
+
+/// Function-pointer signature of the optional `Stdlib.do_at_exit` closure applier.
+type OptionalAtExitApplyFn = unsafe extern "C" fn(*mut CamlDomainState, i64, i64) -> i64;
+
+/// Lock-free hook populated only when `"__olang_do_at_exit"` is registered via `Callback.register`.
+static HOOK_AT_EXIT_APPLY1: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Installs [`olang_rt_apply1`] into [`HOOK_AT_EXIT_APPLY1`] when `Stdlib` registers `"__olang_do_at_exit"`.
+pub(super) fn register_at_exit_apply_hook() {
+    let apply_fn: OptionalAtExitApplyFn = olang_rt_apply1;
+    // SAFETY: `OptionalAtExitApplyFn` and `*mut ()` share identical pointer width and alignment.
+    let apply_ptr: *mut () = unsafe { core::ptr::from_ref(&apply_fn).cast::<*mut ()>().read() };
+    HOOK_AT_EXIT_APPLY1.store(apply_ptr, std::sync::atomic::Ordering::Release);
 }
 
 /// Executes one root-domain quantum (`@olang_program_entry` + `Stdlib.do_at_exit`) under an exception trap.
@@ -884,16 +988,26 @@ unsafe fn run_root_main_quantum(
     catch_caml_exception(|| {
         // SAFETY: Invoking compiled `@olang_program_entry` with valid main-domain pointer `ds`.
         let res = unsafe { entry(ds) };
-        let at_exit_opt = super::global_runtime()
-            .named_values
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .get("__olang_do_at_exit")
-            .map(|b| from_c_val(**b));
-        if let Some(at_exit_fn) = at_exit_opt {
-            let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
-            // SAFETY: `at_exit_fn` is a promoted `unit -> unit` closure registered by `Stdlib`.
-            let _ = unsafe { olang_rt_apply1(ds, at_exit_fn.raw().cast_signed(), unit_bits) };
+        let apply_ptr =
+            core::hint::black_box(&HOOK_AT_EXIT_APPLY1).load(std::sync::atomic::Ordering::Acquire);
+        if !apply_ptr.is_null() {
+            let at_exit_opt = super::global_runtime()
+                .named_values
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get("__olang_do_at_exit")
+                .map(|b| from_c_val(**b));
+            if let Some(at_exit_fn) = at_exit_opt {
+                // SAFETY: Non-null `apply_ptr` was stored exclusively from `olang_rt_apply1`.
+                let apply_fn: OptionalAtExitApplyFn = unsafe {
+                    core::ptr::from_ref(&apply_ptr)
+                        .cast::<OptionalAtExitApplyFn>()
+                        .read()
+                };
+                let unit_bits = RuntimeValue::UNIT.raw().cast_signed();
+                // SAFETY: `at_exit_fn` is a promoted `unit -> unit` closure registered by `Stdlib`.
+                let _ = unsafe { apply_fn(ds, at_exit_fn.raw().cast_signed(), unit_bits) };
+            }
         }
         RuntimeValue::from_raw(res.cast_unsigned())
     })
@@ -985,6 +1099,44 @@ unsafe fn drive_wasm_main_with_asyncify(
     outcome
 }
 
+/// Static 8-byte-aligned zeroed domain-state buffer (`>= size_of::<CamlDomainState>()`) for runtime-free leaf binaries.
+#[repr(C)]
+struct StaticLeafBootstrapDomain(core::cell::UnsafeCell<[u64; 64]>);
+
+// SAFETY: `LEAF_BOOTSTRAP_DOMAIN` is passed only to proven runtime-free `LeafBootstrap` entrypoints
+// that emit zero allocations, zero safepoints, zero traps, and zero `Domain.spawn` calls.
+unsafe impl Sync for StaticLeafBootstrapDomain {}
+
+/// Zero-initialized `.bss` bootstrap domain state backing [`olang_rt_run_leaf_main`].
+static LEAF_BOOTSTRAP_DOMAIN: StaticLeafBootstrapDomain =
+    StaticLeafBootstrapDomain(core::cell::UnsafeCell::new([0_u64; 64]));
+
+/// Executes `@olang_program_entry` for proven runtime-free leaf binaries without pulling in
+/// `GlobalFfiRuntime`, heap allocators, channels, or Rust `std` backtrace symbolizers.
+///
+/// # Arguments
+/// * `entry_fn` - Generated `@olang_program_entry(%domain) -> i64` entrypoint.
+///
+/// # Returns
+/// `0` on normal return, or `2` when `entry_fn` is `None`.
+///
+/// # Safety
+/// Caller must pass `None` or a valid runtime-free `@olang_program_entry` function pointer.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn olang_rt_run_leaf_main(
+    entry_fn: Option<unsafe extern "C" fn(*mut CamlDomainState) -> i64>,
+) -> i32 {
+    const _: () = assert!(size_of::<CamlDomainState>() <= 64 * size_of::<u64>());
+    let Some(entry) = entry_fn else {
+        return 2;
+    };
+    let ds = LEAF_BOOTSTRAP_DOMAIN.0.get().cast::<CamlDomainState>();
+    // SAFETY: `ds` points to an 8-byte-aligned static buffer >= `size_of::<CamlDomainState>()`,
+    // and `entry` is a valid compiled runtime-free `@olang_program_entry`.
+    let _ = unsafe { entry(ds) };
+    0
+}
+
 /// Runs the synthesized `@olang_program_entry` function on the main domain, catching uncaught OCaml
 /// exceptions (`stderr` + exit code `2`) and returning `0` on normal completion.
 ///
@@ -1003,6 +1155,7 @@ pub unsafe extern "C" fn olang_rt_run_main(
     let Some(entry) = entry_fn else {
         return 2;
     };
+    let _fiber_sizing_guard = super::fiber_engine::CompiledMainFiberSizingGuard::enter();
     let main_anchor: u64 = 0;
     let main_top = (&raw const main_anchor).addr();
     super::with_thread_domain(|tctx| tctx.hw_fibers.update_root_stack_top(main_top));
@@ -1034,7 +1187,15 @@ pub unsafe extern "C" fn olang_rt_run_main(
                 let _ = std::io::stderr().flush();
                 return exit_code;
             }
-            let msg = format_uncaught_exception(bucket);
+            let mut msg = format_uncaught_exception(bucket);
+            let bt_trace = super::with_thread_domain(|tctx| {
+                if tctx.backtrace_enabled {
+                    super::backtrace::format_raw_backtrace_lines(&tctx.last_raw_backtrace)
+                } else {
+                    String::new()
+                }
+            });
+            msg.push_str(&bt_trace);
             if let Some(host_io) = crate::ports::active_wasm_host_io_port() {
                 let _ = host_io.write_stream(2, msg.as_bytes());
             } else {
@@ -1054,20 +1215,12 @@ pub unsafe extern "C" fn olang_rt_run_main(
 /// # Returns
 /// `Some(exit_code)` when `bucket` carries `"__olang_sys_exit"`, else `None`.
 fn extract_sys_exit_code(bucket: RuntimeValue) -> Option<i32> {
-    // SAFETY: Inspecting live `EXN_PACKET_TAG_BYTE` packet.
-    let hdr = unsafe { bucket.read_header().ok()? };
-    if (hdr.tag, hdr.wosize_words) != (BlockTag::Structured(EXN_PACKET_TAG_BYTE), 3) {
+    let (name_str, arg_start, wosize) = extract_exn_slot_and_args(bucket)?;
+    if name_str != "__olang_sys_exit" || wosize != arg_start.saturating_add(1) {
         return None;
     }
-    // SAFETY: `wosize_words == 3` verified above.
-    let name_rv = unsafe { bucket.read_field(2).ok()? };
-    // SAFETY: Field 2 of `EXN_PACKET_TAG_BYTE` packet is a `String_tag` block.
-    let name_bytes = unsafe { name_rv.string_bytes().ok()? };
-    if name_bytes != b"__olang_sys_exit" {
-        return None;
-    }
-    // SAFETY: Field 0 holds the tagged exit code.
-    let code_rv = unsafe { bucket.read_field(0).ok()? };
+    // SAFETY: `arg_start < wosize` verified above.
+    let code_rv = unsafe { bucket.read_field(arg_start).ok()? };
     let raw = code_rv.to_int63().ok()?.raw();
     Some(i32::try_from(raw).unwrap_or(1))
 }
@@ -2569,7 +2722,7 @@ pub(super) fn marshal_input_value_from_channel(chan_c: super::CamlValue) -> supe
     super::memprof::maybe_sample_allocation(
         decoded,
         words,
-        false,
+        super::memprof::MemprofAllocGeneration::SharedMajor,
         super::memprof::MemprofAllocSource::Marshal,
     );
     to_c_val(decoded)
@@ -2652,6 +2805,20 @@ fn dispatch_channel_attr_and_marshal_prim(prim: &str, params: &[i64]) -> Option<
             let tty = query_channel_isatty(arg_i64(params, 0));
             Some(RuntimeValue::from_bool(tty).raw().cast_signed())
         }
+        _ => try_dispatch_optional_marshal_prim(prim, params),
+    }
+}
+
+/// Dispatches `Marshal` primitives (`stdlib/marshal.ml`) when the `Marshal` subsystem is enabled.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+fn dispatch_marshal_only_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    match prim {
         "caml_output_value" => Some(marshal_output_value_to_channel(
             arg_rv(params, 0).raw().cast_signed(),
             arg_rv(params, 1).raw().cast_signed(),
@@ -2700,6 +2867,239 @@ fn dispatch_channel_attr_and_marshal_prim(prim: &str, params: &[i64]) -> Option<
             })
         }
         _ => None,
+    }
+}
+
+/// Dispatches `caml_eventlog_pause` / `caml_eventlog_resume` when `Runtime_events` is enabled.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `_params` - Unused parameter slice.
+///
+/// # Returns
+/// `Some(Val_unit)` when handled, or `None`.
+fn dispatch_runtime_events_ctl_prim(prim: &str, _params: &[i64]) -> Option<i64> {
+    match prim {
+        "caml_eventlog_pause" => {
+            // SAFETY: Safe on any attached mutator domain.
+            let _ = unsafe { super::runtime_ops::caml_runtime_events_pause() };
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        "caml_eventlog_resume" => {
+            // SAFETY: Safe on any attached mutator domain.
+            let _ = unsafe { super::runtime_ops::caml_runtime_events_resume() };
+            Some(RuntimeValue::UNIT.raw().cast_signed())
+        }
+        _ => None,
+    }
+}
+
+/// Signature of a modularized `(prim, params) -> Option<i64>` runtime subsystem dispatcher.
+type OptionalPrimHookFn = fn(&str, &[i64]) -> Option<i64>;
+
+/// Signature of a modularized `(prim, params, caller_sp) -> Option<i64>` runtime subsystem dispatcher.
+type OptionalSpPrimHookFn = fn(&str, &[i64], usize) -> Option<i64>;
+
+/// Lock-free registration slot for `Unix` (`caml_unix_*`).
+static HOOK_UNIX_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lock-free registration slot for `Dynlink` (`caml_dynlink_*`).
+static HOOK_DYNLINK_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lock-free registration slot for `CamlinternalMod` / `CamlinternalOO` (`caml_mod_*`, `caml_oo_*`).
+static HOOK_MOD_OO_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lock-free registration slot for `Bigarray` (`caml_ba_*`).
+static HOOK_BIGARRAY_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lock-free registration slot for `Marshal` (`caml_output_value*`, `caml_input_value*`).
+static HOOK_MARSHAL_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lock-free registration slot for `Runtime_events` (`caml_eventlog_*`).
+static HOOK_RUNTIME_EVENTS_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+/// Lock-free registration slot for `Thread` (`systhreads` `caml_thread_*`).
+static HOOK_SYSTHREAD_PRIM: std::sync::atomic::AtomicPtr<()> =
+    std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Stores a pure `OptionalPrimHookFn` pointer into `slot`.
+///
+/// # Arguments
+/// * `slot` - Target `AtomicPtr<()>` hook slot.
+/// * `hook` - Valid static [`OptionalPrimHookFn`] function pointer.
+fn store_prim_hook(slot: &std::sync::atomic::AtomicPtr<()>, hook: OptionalPrimHookFn) {
+    // SAFETY: Rust `fn(&str, &[i64]) -> Option<i64>` and `*mut ()` share identical pointer width/alignment.
+    let ptr: *mut () = unsafe { core::ptr::from_ref(&hook).cast::<*mut ()>().read() };
+    slot.store(ptr, std::sync::atomic::Ordering::Release);
+}
+
+/// Invokes `slot` if non-null, returning `None` when the subsystem has not been linked/enabled.
+///
+/// # Arguments
+/// * `slot` - Target `AtomicPtr<()>` hook slot.
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` if `slot` is populated and handles `prim`, else `None`.
+fn call_prim_hook(
+    slot: &std::sync::atomic::AtomicPtr<()>,
+    prim: &str,
+    params: &[i64],
+) -> Option<i64> {
+    let ptr = core::hint::black_box(slot).load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Non-null `ptr` was stored exclusively by `store_prim_hook` from an `OptionalPrimHookFn`.
+    let hook: OptionalPrimHookFn = unsafe {
+        core::ptr::from_ref(&ptr)
+            .cast::<OptionalPrimHookFn>()
+            .read()
+    };
+    hook(prim, params)
+}
+
+/// Dispatches `Bigarray` primitives when [`olang_rt_enable_bigarray_subsys`] has been called.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when enabled and matched, else `None`.
+pub(super) fn try_dispatch_optional_bigarray_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    call_prim_hook(&HOOK_BIGARRAY_PRIM, prim, params)
+}
+
+/// Dispatches `Marshal` primitives when [`olang_rt_enable_marshal_subsys`] has been called.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when enabled and matched, else `None`.
+pub(super) fn try_dispatch_optional_marshal_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    call_prim_hook(&HOOK_MARSHAL_PRIM, prim, params)
+}
+
+/// Dispatches `Runtime_events` control primitives when [`olang_rt_enable_runtime_events_subsys`] has been called.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when enabled and matched, else `None`.
+pub(super) fn try_dispatch_optional_runtime_events_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    call_prim_hook(&HOOK_RUNTIME_EVENTS_PRIM, prim, params)
+}
+
+/// Dispatches `Thread` (`systhreads`) primitives when [`olang_rt_enable_unix_subsys`] has been called.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw `i64` parameter slice.
+/// * `caller_sp` - Native stack pointer for GC scanning.
+///
+/// # Returns
+/// `Some(result_bits)` when enabled and matched, else `None`.
+pub(super) fn try_dispatch_optional_systhread_prim(
+    prim: &str,
+    params: &[i64],
+    caller_sp: usize,
+) -> Option<i64> {
+    let ptr =
+        core::hint::black_box(&HOOK_SYSTHREAD_PRIM).load(std::sync::atomic::Ordering::Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Non-null `ptr` was stored exclusively from `systhreads::dispatch_systhread_prim`.
+    let hook: OptionalSpPrimHookFn = unsafe {
+        core::ptr::from_ref(&ptr)
+            .cast::<OptionalSpPrimHookFn>()
+            .read()
+    };
+    hook(prim, params, caller_sp)
+}
+
+/// Enables the optional `Unix` and `Thread` (`systhreads`) FFI dispatchers at program startup.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_unix_subsys() {
+    store_prim_hook(&HOOK_UNIX_PRIM, super::unix_ops::dispatch_unix_only_prim);
+    let sp_fn: OptionalSpPrimHookFn = super::systhreads::dispatch_systhread_prim;
+    // SAFETY: `OptionalSpPrimHookFn` and `*mut ()` share identical pointer width/alignment.
+    let sp_ptr: *mut () = unsafe { core::ptr::from_ref(&sp_fn).cast::<*mut ()>().read() };
+    HOOK_SYSTHREAD_PRIM.store(sp_ptr, std::sync::atomic::Ordering::Release);
+}
+
+/// Enables the optional `Dynlink` FFI dispatcher at program startup.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_dynlink_subsys() {
+    store_prim_hook(
+        &HOOK_DYNLINK_PRIM,
+        super::unix_ops::dispatch_dynlink_only_prim,
+    );
+}
+
+/// Enables the optional `CamlinternalMod` and `CamlinternalOO` FFI dispatchers at program startup.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_mod_oo_subsys() {
+    store_prim_hook(
+        &HOOK_MOD_OO_PRIM,
+        super::unix_ops::dispatch_mod_oo_only_prim,
+    );
+}
+
+/// Enables the optional `Bigarray` FFI dispatcher at program startup.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_bigarray_subsys() {
+    super::ensure_bigarray_custom_ops_registered();
+    store_prim_hook(
+        &HOOK_BIGARRAY_PRIM,
+        super::bigarray::dispatch_bigarray_stdlib_prim,
+    );
+}
+
+/// Enables the optional `Marshal` FFI dispatcher at program startup.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_marshal_subsys() {
+    store_prim_hook(&HOOK_MARSHAL_PRIM, dispatch_marshal_only_prim);
+}
+
+/// Enables the optional `Runtime_events` FFI dispatcher at program startup.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_runtime_events_subsys() {
+    super::ensure_runtime_events_mmap_configured();
+    store_prim_hook(&HOOK_RUNTIME_EVENTS_PRIM, dispatch_runtime_events_ctl_prim);
+}
+
+/// Enables all optional `olang-rt` runtime subsystems (`Unix`, `Dynlink`, `ModOo`, `Bigarray`,
+/// `Marshal`, `Runtime_events`) for C embedders (`caml_startup`) and in-process test harnesses.
+#[unsafe(no_mangle)]
+pub extern "C" fn olang_rt_enable_all_subsystems() {
+    register_at_exit_apply_hook();
+    olang_rt_enable_unix_subsys();
+    olang_rt_enable_dynlink_subsys();
+    olang_rt_enable_mod_oo_subsys();
+    olang_rt_enable_bigarray_subsys();
+    olang_rt_enable_marshal_subsys();
+    olang_rt_enable_runtime_events_subsys();
+}
+
+/// Resets all optional subsystem dispatch hooks to unregistered (`NULL`) for dead-strip isolation tests.
+pub fn olang_rt_reset_optional_subsystems() {
+    for slot in [
+        &HOOK_UNIX_PRIM,
+        &HOOK_DYNLINK_PRIM,
+        &HOOK_MOD_OO_PRIM,
+        &HOOK_BIGARRAY_PRIM,
+        &HOOK_MARSHAL_PRIM,
+        &HOOK_RUNTIME_EVENTS_PRIM,
+        &HOOK_SYSTHREAD_PRIM,
+    ] {
+        slot.store(core::ptr::null_mut(), std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -2835,14 +3235,18 @@ fn dispatch_sys_fs_and_proc_prim(prim: &str, params: &[i64]) -> Option<i64> {
         "caml_sys_mkdir" => {
             let dir = extract_sys_path_arg(params, 0);
             let perm = u32::try_from(arg_i64(params, 1).max(0)).unwrap_or(0o777);
-            let mut builder = std::fs::DirBuilder::new();
             #[cfg(unix)]
-            {
+            let builder = {
                 use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(perm);
-            }
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(perm);
+                b
+            };
             #[cfg(not(unix))]
-            let _ = perm;
+            let builder = {
+                let _ = perm;
+                std::fs::DirBuilder::new()
+            };
             if let Err(err) = builder.create(&dir) {
                 raise_named_with_rust_str("Sys_error", &format!("{dir}: {err}"));
             }
@@ -3011,17 +3415,35 @@ pub unsafe extern "C" fn olang_rt_stdlib_prim(
     num_args: i64,
     arg_ptr: *const i64,
 ) -> i64 {
-    let sp_anchor: u64 = 0;
-    let caller_sp = (&raw const sp_anchor).addr();
-    // SAFETY: Delegating to non-inlined implementation with `caller_sp` anchored at the OCaml boundary.
-    unsafe { olang_rt_stdlib_prim_inner(prim_str_bits, num_args, arg_ptr, caller_sp) }
+    let mut out_res: i64 = 1;
+    let out_addr = (&raw mut out_res).expose_provenance();
+    let fiber_tag = super::fiber_engine::run_on_domain_c_stack(|| {
+        let name_rv = RuntimeValue::from_raw(prim_str_bits.cast_unsigned());
+        // SAFETY: `name_rv` is validated on `c_stack`.
+        let bytes = or_raise_invalid_arg(unsafe { name_rv.string_bytes() });
+        let tag = super::fiber_engine::classify_fiber_stack_prim_tag(bytes);
+        if tag != 0 {
+            return tag;
+        }
+        // SAFETY: Executing non-fiber primitive on `c_stack` and writing result to `out_res`.
+        unsafe {
+            let res = olang_rt_stdlib_prim_inner(bytes, num_args, arg_ptr, out_addr);
+            core::ptr::with_exposed_provenance_mut::<i64>(out_addr).write(res);
+        }
+        0
+    });
+    if fiber_tag == 0 {
+        return out_res;
+    }
+    // SAFETY: `fiber_tag` is `1..=5` and `arg_ptr` has `num_args` readable words.
+    unsafe { super::fiber_engine::dispatch_fiber_stack_prim_by_tag(fiber_tag, num_args, arg_ptr) }
 }
 
 /// Non-inlined body of [`olang_rt_stdlib_prim`] so Rust locals and callee-saved register spills
 /// reside strictly below `caller_sp` during conservative stack GC scans.
 ///
 /// # Arguments
-/// * `prim_str_bits` - `String_tag` block naming the primitive.
+/// * `prim_bytes` - Validated raw UTF-8 primitive name bytes.
 /// * `num_args` - Number of `i64` words at `arg_ptr`.
 /// * `arg_ptr` - Argument array pointer.
 /// * `caller_sp` - Stack pointer captured at the OCaml-to-Rust entry boundary.
@@ -3030,18 +3452,15 @@ pub unsafe extern "C" fn olang_rt_stdlib_prim(
 /// Resulting OCaml `RuntimeValue` bits.
 ///
 /// # Safety
-/// Caller must pass a valid `String_tag` block and `num_args` readable `i64` words at `arg_ptr`.
+/// Caller must pass valid `prim_bytes` and `num_args` readable `i64` words at `arg_ptr`.
 #[inline(never)]
 unsafe fn olang_rt_stdlib_prim_inner(
-    prim_str_bits: i64,
+    prim_bytes: &[u8],
     num_args: i64,
     arg_ptr: *const i64,
     caller_sp: usize,
 ) -> i64 {
     let _mutator = super::ScopedMutatorEntry::enter(caller_sp);
-    let name_rv = RuntimeValue::from_raw(prim_str_bits.cast_unsigned());
-    // SAFETY: `name_rv` is a static or heap `String_tag` block naming the primitive.
-    let prim_bytes = or_raise_invalid_arg(unsafe { name_rv.string_bytes() });
     let prim = String::from_utf8_lossy(prim_bytes).into_owned();
     let params: &[i64] = match usize::try_from(num_args) {
         Ok(cnt) if cnt > 0 && !arg_ptr.is_null() => {
@@ -3063,7 +3482,9 @@ unsafe fn olang_rt_stdlib_prim_inner(
         .or_else(|| {
             super::concurrency_and_gc::dispatch_concurrency_gc_sys_prim(&prim, params, caller_sp)
         })
-        .or_else(|| super::unix_ops::dispatch_unix_oo_mod_dynlink_prim(&prim, params))
+        .or_else(|| call_prim_hook(&HOOK_MOD_OO_PRIM, &prim, params))
+        .or_else(|| call_prim_hook(&HOOK_DYNLINK_PRIM, &prim, params))
+        .or_else(|| call_prim_hook(&HOOK_UNIX_PRIM, &prim, params))
     {
         return res;
     }
@@ -3071,6 +3492,27 @@ unsafe fn olang_rt_stdlib_prim_inner(
         "Failure",
         &format!("unsupported runtime primitive '{prim}'"),
     )
+}
+
+/// Dispatches a named `caml_*` runtime primitive directly from a static ASCII name and `params` slice.
+///
+/// # Arguments
+/// * `prim_name` - Static ASCII primitive identifier (e.g., `"caml_gc_minor"`).
+/// * `params` - Ordered `CamlValue` arguments.
+///
+/// # Returns
+/// Resulting `CamlValue`.
+pub(crate) fn invoke_stdlib_prim_by_name(prim_name: &str, params: &[i64]) -> i64 {
+    olang_rt_enable_all_subsystems();
+    super::fiber_engine::run_on_domain_c_stack(|| {
+        let sp_anchor: u64 = 0;
+        let caller_sp = (&raw const sp_anchor).addr();
+        let len_i64 = i64::try_from(params.len()).unwrap_or(0);
+        // SAFETY: `prim_name.as_bytes()` and `params` are valid borrowed slices for this call.
+        unsafe {
+            olang_rt_stdlib_prim_inner(prim_name.as_bytes(), len_i64, params.as_ptr(), caller_sp)
+        }
+    })
 }
 
 /// Direct `caml_ml_string_length` entrypoint avoiding [`olang_rt_stdlib_prim`] link dependencies.

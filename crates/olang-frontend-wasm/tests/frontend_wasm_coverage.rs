@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-//! Exhaustive unit, FFI, virtual-workspace, stdlib, and CLI binary tests achieving 100.00%
-//! function, line, and branch coverage for `olang-frontend-wasm` and `olang-check`.
+// SPEC: specs/10-artifacts-build-and-platform-tools.md#bytecode-vm-interactive-toplevel-generators-and-lsp
+//! Exhaustive unit, FFI, virtual-workspace, 80-unit stdlib, IDE recovery, and CLI binary tests
+//! achieving 100.00% function, line, and branch coverage for `olang-frontend-wasm` and `olang-check`.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -11,8 +12,8 @@ use std::sync::Mutex;
 use olang_error::{OlangError, OlangResult};
 use olang_frontend_wasm::{
     CompiledCmiArtifact, FRONTEND_WASM_VERSION, FrontendWasmRequest, FrontendWasmResponse,
-    MAX_FFI_ALLOC_BYTES, StdlibMode, WasmDiagnostic, WasmDiagnosticSeverity, WasmFrontendPhase,
-    WasmResponseStatus,
+    MAX_FFI_ALLOC_BYTES, StdlibMode, WasmCompletionItem, WasmDiagnostic, WasmDiagnosticSeverity,
+    WasmFrontendPhase, WasmHoverInfo, WasmResponseStatus,
     cli::{
         CliDiagnosticFormat, CliExitStatus, OlangCheckCommand, execute_olang_check_cli,
         execute_olang_check_command, format_cli_diagnostics, run_olang_check_main_with_io,
@@ -92,6 +93,8 @@ fn make_req(phase: WasmFrontendPhase, filename: &str, source: &str) -> FrontendW
         virtual_files: BTreeMap::new(),
         precompiled_cmis: BTreeMap::new(),
         stdlib_mode: StdlibMode::EmbeddedStdlib,
+        cursor_line: None,
+        cursor_character: None,
     }
 }
 
@@ -105,9 +108,12 @@ fn protocol_types_traits_and_diagnostics_covered() -> OlangResult<()> {
         ("-E", WasmFrontendPhase::Preprocess),
         ("-dump-tokens", WasmFrontendPhase::DumpTokens),
         ("-fdebug-unparse", WasmFrontendPhase::FormatUnparse),
+        ("-format", WasmFrontendPhase::FormatSource),
         ("-fsyntax-only", WasmFrontendPhase::TypeAndEffectCheck),
         ("-fdebug-dump-symbols", WasmFrontendPhase::DumpSymbols),
         ("-emit-cmi", WasmFrontendPhase::EmitCmi),
+        ("-complete-at", WasmFrontendPhase::CompleteAt),
+        ("-hover-at", WasmFrontendPhase::HoverAt),
     ];
     for (flag, expected) in phases {
         let parsed = WasmFrontendPhase::from_cli_flag(flag)?;
@@ -228,7 +234,17 @@ fn check_protocol_diagnostics_and_serde() -> OlangResult<()> {
             && WasmDiagnostic::from_olang_error(&cli_err, "/workspace/s.ml").line == 0,
         "from_olang_error branches",
     )?;
+    check_protocol_artifacts_and_ide_serde(p_f1)
+}
 
+/// Covers [`CompiledCmiArtifact`], [`WasmCompletionItem`], [`WasmHoverInfo`], [`FrontendWasmRequest`], and [`FrontendWasmResponse`].
+///
+/// # Arguments
+/// * `sample_diag` - Sample error [`WasmDiagnostic`].
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_protocol_artifacts_and_ide_serde(sample_diag: WasmDiagnostic) -> OlangResult<()> {
     let art =
         CompiledCmiArtifact::from_signature(String::from("Demo"), String::from("val x : int\n"));
     let req_min: FrontendWasmRequest =
@@ -236,17 +252,34 @@ fn check_protocol_diagnostics_and_serde() -> OlangResult<()> {
             context: String::from("req"),
             message: e.to_string(),
         })?;
-    let resp_err = FrontendWasmResponse::from_error_diagnostic(WasmFrontendPhase::EmitCmi, p_f1);
+    let resp_err =
+        FrontendWasmResponse::from_error_diagnostic(WasmFrontendPhase::EmitCmi, sample_diag);
     let st_ok = WasmResponseStatus::Ok;
     let st_cp = st_ok;
+    let comp_item = WasmCompletionItem {
+        label: String::from("map"),
+        kind: 3,
+        detail: String::from("('a -> 'b) -> 'a list -> 'b list"),
+    };
+    let hover_item = WasmHoverInfo {
+        markdown: String::from("```ocaml\nval x : int\n```"),
+        inferred_type: String::from("int"),
+        start_line: 0,
+        start_character: 4,
+        end_line: 0,
+        end_character: 5,
+    };
     check(
         art == clone_val(&art)
+            && comp_item == clone_val(&comp_item)
+            && hover_item == clone_val(&hover_item)
             && req_min == clone_val(&req_min)
             && req_min.filename == "main.ml"
             && resp_err == clone_val(&resp_err)
             && st_cp == clone_val(&st_ok)
             && st_ok != WasmResponseStatus::Error
-            && !format!("{art:?}{req_min:?}{resp_err:?}{st_ok:?}").is_empty(),
+            && !format!("{art:?}{comp_item:?}{hover_item:?}{req_min:?}{resp_err:?}{st_ok:?}")
+                .is_empty(),
         "artifact/request/response traits",
     )
 }
@@ -304,7 +337,7 @@ fn embedded_stdlib_cache_and_all_80_units_covered() -> OlangResult<()> {
     check_custom_and_full_stdlib_staging()
 }
 
-/// Exercises partial/full cache hits, custom diamond graphs, broken `.mli` error paths, and full 71-unit staging.
+/// Exercises partial/full cache hits, custom diamond graphs, broken `.mli` error paths, and full 80-unit staging.
 ///
 /// # Errors
 /// Returns [`OlangError`] on any assertion failure.
@@ -394,12 +427,38 @@ fn check_custom_and_full_stdlib_staging() -> OlangResult<()> {
     )
 }
 
-/// Typechecks every `stdlib/*.ml` implementation against its paired `.mli` interface through `olang-sema`.
+/// Typechecks every `stdlib/*.ml` implementation against its paired `.mli` interface and verifies
+/// that all 80 `stdlib/*.mli` stems on disk match [`embedded_stdlib_units`].
 ///
 /// # Errors
-/// Returns [`OlangError`] if any `stdlib/*.ml` unit cannot be read or fails semantic checking.
+/// Returns [`OlangError`] if any `stdlib/*.ml` unit cannot be read, mismatches stems, or fails semantic checking.
 fn verify_all_80_stdlib_ml_implementations() -> OlangResult<()> {
     let stdlib_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../stdlib");
+    let mut disk_stems = BTreeSet::new();
+    let entries = std::fs::read_dir(&stdlib_root).map_err(|e| OlangError::CliUsage {
+        tool: "stdlib_mli_scan",
+        message: format!("failed to read {}: {e}", stdlib_root.display()),
+    })?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| OlangError::CliUsage {
+            tool: "stdlib_mli_scan",
+            message: e.to_string(),
+        })?;
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("mli")
+            && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+        {
+            disk_stems.insert(stem.to_owned());
+        }
+    }
+    let embedded_stems: BTreeSet<String> = embedded_stdlib_units()
+        .iter()
+        .map(|u| u.stem.to_owned())
+        .collect();
+    check(
+        disk_stems.len() == 80 && disk_stems == embedded_stems,
+        "all 80 stdlib/*.mli stems on disk match EMBEDDED_STDLIB_UNITS",
+    )?;
     for unit in embedded_stdlib_units() {
         let ml_path = stdlib_root.join(format!("{}.ml", unit.stem));
         let ml_src = std::fs::read_to_string(&ml_path).map_err(|e| OlangError::CliUsage {
@@ -429,7 +488,7 @@ fn verify_all_80_stdlib_ml_implementations() -> OlangResult<()> {
     Ok(())
 }
 
-/// Covers all 6 compiler phases, OCaml 5.5.2 stdlib + algebraic effects, and syntactic errors in [`engine`].
+/// Covers all 9 compiler phases, OCaml 5.5.2 stdlib + algebraic effects, and syntactic errors in [`engine`].
 ///
 /// # Errors
 /// Returns [`OlangError`] on any assertion failure.
@@ -493,6 +552,21 @@ fn engine_all_six_phases_and_ocaml55_stdlib_effects_covered() -> OlangResult<()>
         "f.ml",
         "let = 1",
     ));
+    let fmt_src_ml = execute_frontend_request(&make_req(
+        WasmFrontendPhase::FormatSource,
+        "fmt.ml",
+        "(* keep comment *)\nlet   add x y = x+y\n",
+    ));
+    let fmt_src_mli = execute_frontend_request(&make_req(
+        WasmFrontendPhase::FormatSource,
+        "fmt.mli",
+        "(** doc *)\nval   add : int->int->int\n",
+    ));
+    let fmt_src_err = execute_frontend_request(&make_req(
+        WasmFrontendPhase::FormatSource,
+        "fmt.ml",
+        "let = 1",
+    ));
     check(
         p_ok.status == WasmResponseStatus::Ok
             && p_ok.output.contains("let x = 1")
@@ -501,14 +575,20 @@ fn engine_all_six_phases_and_ocaml55_stdlib_effects_covered() -> OlangResult<()>
             && t_err.status == WasmResponseStatus::Error
             && f_ml.output.contains("let add")
             && f_mli.output.contains("val add : int -> int -> int")
-            && f_err.status == WasmResponseStatus::Error,
+            && f_err.status == WasmResponseStatus::Error
+            && fmt_src_ml.status == WasmResponseStatus::Ok
+            && fmt_src_ml.output.contains("(* keep comment *)")
+            && fmt_src_mli.status == WasmResponseStatus::Ok
+            && fmt_src_mli.output.contains("(** doc *)")
+            && fmt_src_err.status == WasmResponseStatus::Error,
         "syntactic phases ok and error",
     )?;
 
-    check_engine_semantic_stdlib_and_effects()
+    check_engine_semantic_stdlib_and_effects()?;
+    check_engine_ide_completion_and_hover_recovery()
 }
 
-/// Exercises `TypeAndEffectCheck`, `DumpSymbols`, and `EmitCmi` with 71-unit stdlib modules and OCaml 5.5 effects.
+/// Exercises `TypeAndEffectCheck`, `DumpSymbols`, and `EmitCmi` with 80-unit stdlib modules and OCaml 5.5 effects.
 ///
 /// # Errors
 /// Returns [`OlangError`] on any assertion failure.
@@ -918,6 +998,9 @@ fn check_cli_execution_and_binary() -> OlangResult<()> {
         args_vec(&["-E", "/proj/plain.ml"]),
         args_vec(&["-dump-tokens", "/proj/plain.ml"]),
         args_vec(&["-fdebug-unparse", "/proj/plain.ml"]),
+        args_vec(&["-format", "/proj/plain.ml"]),
+        args_vec(&["-complete-at", "-I", "/inc", "/proj/plain.ml"]),
+        args_vec(&["-hover-at", "-I", "/inc", "/proj/plain.ml"]),
         args_vec(&["-fdebug-dump-symbols", "-I", "/inc", "/proj/plain.ml"]),
         args_vec(&[
             "-fsyntax-only",
@@ -1026,4 +1109,376 @@ fn check_cli_fault_branches_and_subprocess(fs: &InMemoryFs) -> OlangResult<()> {
         ok_proc.status.success() && !err_proc.status.success(),
         "compiled olang-check binary exit codes",
     )
+}
+
+/// Exercises error-recovering `CompleteAt` across `List.`, nested modules/functors, records, objects, and broken buffers.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_engine_ide_completion_and_hover_recovery() -> OlangResult<()> {
+    let broken_list = "(* header (* nested *) \"a\\\"b\" *)\r\n;;\r\nlet ok_x = 10\r\nlet partial_w = function true -> 1\r\nlet y = List.";
+    let mut req_list = make_req(WasmFrontendPhase::CompleteAt, "ide.ml", broken_list);
+    req_list.cursor_line = Some(4);
+    req_list.cursor_character = Some(13);
+    let resp_list = execute_frontend_request(&req_list);
+    check(
+        resp_list.status == WasmResponseStatus::Ok
+            && resp_list.completions.iter().any(|c| c.label == "map")
+            && resp_list.completions.iter().any(|c| c.label == "fold_left")
+            && !resp_list.diagnostics.is_empty()
+            && resp_list.output.contains("map :"),
+        "broken-buffer List. completion against 80-unit embedded stdlib",
+    )?;
+
+    let rich_src = concat!(
+        "type color = Red | Blue\n",
+        "type pt = { px : int; py : int }\n",
+        "module F (X : sig end) = struct let fx = 1 end\n",
+        "module Outer = struct\n",
+        "  module Inner = struct\n",
+        "    type it = One\n",
+        "    type ir = { ifield : int }\n",
+        "    module Leaf = struct end\n",
+        "    let iv = 7\n",
+        "  end\n",
+        "end\n",
+        "let p_rec = { px = 1; py = 2 }\n",
+        "let obj_v = object method greet = \"hi\" method private sec = 0 end\n",
+        "let plain_n = 5\n",
+        "let scoped arg_v = let module Loc = List in arg_v + 1\n",
+    );
+
+    let cases: &[(&str, usize, usize, &str)] = &[
+        ("let _ = Outer.Inner.", 15, 20, "iv"),
+        ("let _ = p_rec.", 15, 14, "px"),
+        ("let _ = plain_n.", 15, 16, "px"),
+        ("let _ = nope_rec.", 15, 17, "px"),
+        ("let _ = obj_v#", 15, 14, "greet"),
+    ];
+    for &(extra, ln, ch_col, expected_lbl) in cases {
+        let src = format!("{rich_src}{extra}");
+        let mut r = make_req(WasmFrontendPhase::CompleteAt, "rich.ml", &src);
+        r.cursor_line = Some(ln);
+        r.cursor_character = Some(ch_col);
+        let res = execute_frontend_request(&r);
+        check(
+            res.completions.iter().any(|c| c.label == expected_lbl),
+            "member completion case",
+        )?;
+    }
+
+    for extra in [
+        "let _ = F.",
+        "let _ = F.Sub.",
+        "let _ = Outer.Missing.",
+        "let _ = plain_n#",
+        "let _ = nope_obj#",
+        "let _ = #",
+        "let _ = .",
+        "let\n  a = (1 + [2] + { px = 3; py = 4 }",
+        "let b = (\"unclosed_esc\\\"(\"",
+        "let c = match Red with",
+        "let d = match Red with |",
+        "let e =",
+        "let 123",
+        "let u = NoSuchStdMod.",
+    ] {
+        let src = format!("{rich_src}{extra}");
+        let mut r = make_req(WasmFrontendPhase::CompleteAt, "edge.ml", &src);
+        r.cursor_line = Some(15);
+        r.cursor_character = Some(extra.len());
+        let _ = execute_frontend_request(&r);
+    }
+
+    let mut scope_req = make_req(WasmFrontendPhase::CompleteAt, "rich.ml", rich_src);
+    scope_req.cursor_line = Some(14);
+    scope_req.cursor_character = Some(44);
+    let scope_resp = execute_frontend_request(&scope_req);
+    check(
+        scope_resp.completions.iter().any(|c| c.label == "arg_v")
+            && scope_resp.completions.iter().any(|c| c.label == "Red"),
+        "lexical scope + top-level completions",
+    )?;
+
+    check_engine_ide_hover_and_edge_branches(rich_src)
+}
+
+/// Exercises `HoverAt` across UTF-16 emoji offsets, `DEF`/`REF` sites, qualified paths, expressions, `.mli`, and error paths.
+///
+/// # Arguments
+/// * `rich_src` - Shared multi-construct OCaml module source.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_engine_ide_hover_and_edge_branches(rich_src: &str) -> OlangResult<()> {
+    // Emoji `🚀` takes 4 UTF-8 bytes and 2 UTF-16 code units:
+    // `let rocket = "🚀" in rocket` -> `"🚀"` ends at UTF-16 col 17; `in ` ends at 21; `rocket` ref is [21, 27).
+    let utf16_src = "let rocket = \"🚀\" in rocket\r\nlet sum = (10 + 20)\nlet m = List.map\nlet _ = ([] : int List.t)\n";
+    let mut h_ref = make_req(WasmFrontendPhase::HoverAt, "u16.ml", utf16_src);
+    h_ref.cursor_line = Some(0);
+    h_ref.cursor_character = Some(22);
+    let resp_ref = execute_frontend_request(&h_ref);
+
+    let mut hover_decl_req = make_req(WasmFrontendPhase::HoverAt, "u16.ml", utf16_src);
+    hover_decl_req.cursor_line = Some(0);
+    hover_decl_req.cursor_character = Some(5);
+    let decl_hover_resp = execute_frontend_request(&hover_decl_req);
+
+    let mut h_expr = make_req(WasmFrontendPhase::HoverAt, "u16.ml", utf16_src);
+    h_expr.cursor_line = Some(1);
+    h_expr.cursor_character = Some(12);
+    let resp_expr = execute_frontend_request(&h_expr);
+
+    let mut h_qval = make_req(WasmFrontendPhase::HoverAt, "u16.ml", utf16_src);
+    h_qval.cursor_line = Some(2);
+    h_qval.cursor_character = Some(15);
+    let resp_qval = execute_frontend_request(&h_qval);
+
+    let mut h_qty = make_req(WasmFrontendPhase::HoverAt, "u16.ml", utf16_src);
+    h_qty.cursor_line = Some(3);
+    h_qty.cursor_character = Some(23);
+    let resp_qty = execute_frontend_request(&h_qty);
+
+    check(
+        resp_ref
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.start_character == 21 && h.inferred_type == "string"),
+        &format!("UTF-16 emoji hover on ref: {:?}", resp_ref.hover),
+    )?;
+    check(
+        decl_hover_resp
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.markdown.contains("val rocket : string")),
+        &format!("UTF-16 emoji hover on def: {:?}", decl_hover_resp.hover),
+    )?;
+    check(
+        resp_expr
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.inferred_type == "int"),
+        &format!("UTF-16 emoji hover on expr: {:?}", resp_expr.hover),
+    )?;
+    check(
+        resp_qval
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.markdown.contains("val List.map")),
+        &format!("UTF-16 emoji hover on List.map: {:?}", resp_qval.hover),
+    )?;
+    check(
+        resp_qty
+            .hover
+            .as_ref()
+            .is_some_and(|h| h.markdown.contains("type List.t")),
+        &format!("UTF-16 emoji hover on List.t: {:?}", resp_qty.hover),
+    )?;
+    check_engine_ide_hover_fallbacks(rich_src)
+}
+
+/// Exercises `HoverAt` and `CompleteAt` fallback paths on type defs, out-of-bounds cursors, broken `.mli`s, and peer errors.
+///
+/// # Arguments
+/// * `rich_src` - Shared multi-construct OCaml module source.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn check_engine_ide_hover_fallbacks(rich_src: &str) -> OlangResult<()> {
+    let mut h_ty_def = make_req(WasmFrontendPhase::HoverAt, "rich.ml", rich_src);
+    h_ty_def.cursor_line = Some(0);
+    h_ty_def.cursor_character = Some(6);
+    let mut h_oob = make_req(WasmFrontendPhase::HoverAt, "rich.ml", rich_src);
+    h_oob.cursor_line = Some(99);
+    h_oob.cursor_character = Some(99);
+    check(
+        execute_frontend_request(&h_ty_def).hover.is_some()
+            && execute_frontend_request(&h_oob).hover.is_none(),
+        "type def hover and out-of-bounds hover",
+    )?;
+
+    let broken_mli = make_req(
+        WasmFrontendPhase::HoverAt,
+        "broken.mli",
+        "val ok_sig : int\nval bad_sig :\n",
+    );
+    check(
+        execute_frontend_request(&broken_mli).hover.is_none(),
+        "broken .mli hover recovery",
+    )?;
+
+    for phase in [WasmFrontendPhase::CompleteAt, WasmFrontendPhase::HoverAt] {
+        let mut unrec = make_req(phase, "main.ml", "let 123");
+        unrec.virtual_files.insert(
+            String::from("main.mli"),
+            String::from("val required_item : int\n"),
+        );
+        let r_unrec = execute_frontend_request(&unrec);
+        check(
+            r_unrec.status == WasmResponseStatus::Ok && r_unrec.inferred_signature.is_none(),
+            "IDE phase graceful None typed fallback on mismatching .mli",
+        )?;
+    }
+
+    let mut peer_fail_ide = make_req(WasmFrontendPhase::CompleteAt, "main.ml", "let x = 1");
+    peer_fail_ide.virtual_files.insert(
+        String::from("bad_peer.mli"),
+        String::from("val z : Missing_peer_mod.t\n"),
+    );
+    check(
+        execute_frontend_request(&peer_fail_ide).status == WasmResponseStatus::Error,
+        "IDE phase peer compilation error propagation",
+    )
+}
+
+/// Closes remaining `embedded_stdlib` alias-stripping and `engine` IDE recovery/UTF-16/hover branches.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn ide_and_stdlib_alias_remaining_branch_closure() -> OlangResult<()> {
+    let units = [
+        EmbeddedStdlibUnit {
+            stem: "int",
+            module_name: "Int",
+            ocmi_filename: "int.ocmi",
+            mli_source: "type t = int\n",
+        },
+        EmbeddedStdlibUnit {
+            stem: "stdlib",
+            module_name: "Stdlib",
+            ocmi_filename: "stdlib.ocmi",
+            mli_source: "module Other = Int\nmodule Self = Self\nval v : int\n",
+        },
+    ];
+    let cache = Mutex::new(BTreeMap::new());
+    let mem = InMemoryFs::new();
+    let staged = stage_units_ocmis_for_sources(
+        &units,
+        &cache,
+        &mem,
+        Path::new("/custom_std"),
+        &["Stdlib.v"],
+    )?;
+    check(staged == 2, "stdlib module Other = Int vs Self = Self")?;
+
+    let mut blank_with_mli = make_req(WasmFrontendPhase::CompleteAt, "blank.ml", "   \n  \n");
+    blank_with_mli.virtual_files.insert(
+        String::from("blank.mli"),
+        String::from("val required_v : int\n"),
+    );
+    let empty_ide = execute_frontend_request(&blank_with_mli);
+    check(
+        empty_ide.status == WasmResponseStatus::Ok,
+        "whitespace-only buffer sync chunks after sibling .mli mismatch",
+    )?;
+
+    let dup_err_src = concat!(
+        "(* multi * star\nlet inside_comment = 1\n*)\n",
+        "let f x =\nletter_not_kw\n",
+        "let e1 =\n# 1\n  no_such_binding\n",
+        "let e2 =\n# 1\n  no_such_binding\n",
+        "let unmatch = ) ] } +\n",
+    );
+    let _ = execute_frontend_request(&make_req(
+        WasmFrontendPhase::CompleteAt,
+        "dup_err.ml",
+        dup_err_src,
+    ));
+
+    let dup_warn_src = concat!(
+        "let w1 =\n# 1\n  function true -> 1\n",
+        "let w2 =\n# 1\n  function true -> 1\n",
+        "let broken_tail = List.",
+    );
+    let mut h_rec = make_req(WasmFrontendPhase::HoverAt, "dup_warn.ml", dup_warn_src);
+    h_rec.cursor_line = Some(0);
+    h_rec.cursor_character = Some(99);
+    let _ = execute_frontend_request(&h_rec);
+
+    let mut crlf_oob = make_req(WasmFrontendPhase::HoverAt, "crlf.ml", "let a = 1\r\n");
+    crlf_oob.cursor_line = Some(0);
+    crlf_oob.cursor_character = Some(99);
+    let _ = execute_frontend_request(&crlf_oob);
+
+    verify_ide_scope_record_and_hover_edges()
+}
+
+/// Exercises `include` value lookup, variant-typed `r.`, line-0 scope completions, and word/hover edge paths.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+fn verify_ide_scope_record_and_hover_edges() -> OlangResult<()> {
+    let mut r_inc = make_req(
+        WasmFrontendPhase::CompleteAt,
+        "inc.ml",
+        "include Inc_peer\nlet _ = ext_inc_r.",
+    );
+    r_inc.virtual_files.insert(
+        String::from("inc_peer.mli"),
+        String::from("type r_ty = { rf : int }\nval ext_inc_r : r_ty\n"),
+    );
+    r_inc.cursor_line = Some(1);
+    r_inc.cursor_character = Some(18);
+    check(
+        execute_frontend_request(&r_inc)
+            .completions
+            .iter()
+            .any(|c| c.label == "rf"),
+        "record completion via included external peer sig_body value",
+    )?;
+
+    let var_rec_src = concat!(
+        "type r_ty = { rf : int }\n",
+        "type v_ty = OnlyA\n",
+        "let v = OnlyA\n",
+        "let r_dup = { rf = 1 }\n",
+        "let _ = r_dup.\n",
+        "let r_dup = { rf = 2 }\n",
+        "let _ = v.",
+    );
+    for (ln, col) in [(4_usize, 14_usize), (6, 10), (0, 0)] {
+        let mut req = make_req(WasmFrontendPhase::CompleteAt, "vr.ml", var_rec_src);
+        req.cursor_line = Some(ln);
+        req.cursor_character = Some(col);
+        let _ = execute_frontend_request(&req);
+    }
+
+    let scope_top = "(* hdr *)\nmodule Sub = struct let s = 1 end\n";
+    let mut r_top = make_req(WasmFrontendPhase::CompleteAt, "top.ml", scope_top);
+    r_top.cursor_line = Some(0);
+    r_top.cursor_character = Some(0);
+    let _ = execute_frontend_request(&r_top);
+
+    let mut h_word = make_req(
+        WasmFrontendPhase::HoverAt,
+        "word.ml",
+        "(* u_suffix *) type u = int\ntype\n  split_t = int\nlet top_e = let x = 1 in x + 20\n",
+    );
+    for (ln, col) in [(0_usize, 20_usize), (1, 1), (3, 30)] {
+        h_word.cursor_line = Some(ln);
+        h_word.cursor_character = Some(col);
+        let _ = execute_frontend_request(&h_word);
+    }
+
+    let mut h_shift = make_req(
+        WasmFrontendPhase::HoverAt,
+        "shift.ml",
+        "let top_s =\n# 500\n  let inner_s = 1 in inner_s\n",
+    );
+    h_shift.cursor_line = Some(0);
+    h_shift.cursor_character = Some(99);
+    let _ = execute_frontend_request(&h_shift);
+
+    let mut h_unqual = make_req(
+        WasmFrontendPhase::HoverAt,
+        "unq.ml",
+        "module M = struct type ct = Ctor end\nlet ok = M.Ctor\nlet bad = UnknownMod.foo\n",
+    );
+    for (ln, col) in [(1_usize, 13_usize), (2, 22)] {
+        h_unqual.cursor_line = Some(ln);
+        h_unqual.cursor_character = Some(col);
+        let _ = execute_frontend_request(&h_unqual);
+    }
+    Ok(())
 }

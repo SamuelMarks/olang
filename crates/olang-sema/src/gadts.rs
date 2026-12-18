@@ -9,7 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use olang_error::{OlangError, OlangResult};
-use olang_syntax::source_map::SourceMap;
+use olang_syntax::{
+    ast::{PolyVariantKind, PrivateFlag},
+    source_map::SourceMap,
+};
 use olang_types::{
     compiler::{LowerIdent, TypeLevel, TypeVarId},
     span::SourceSpan,
@@ -19,10 +22,14 @@ use crate::{
     resolve::LexicalEnv,
     types::{
         CtorInfo, CtorPayload, FieldInfo, GadtFlag, PolyTagSpec, SemTypeKind, SkolemInfo,
-        SkolemOrigin, Ty, TypeArena, TypeId,
+        SkolemOrigin, Ty, TypeArena, TypeId, builtin_stamps,
     },
     unify::{UnifyMode, UnifySite, is_unifiable_speculative, unify},
 };
+
+/// Innermost speculative [`TypeLevel`] used inside rolled-back [`TypeArena::snapshot`] checks so
+/// candidate constructor variables can unify with locally abstract skolems at any lexical depth.
+pub(crate) const SPECULATIVE_LEVEL: TypeLevel = TypeLevel::new(u32::MAX);
 
 /// Instantiated constructor result for expression construction vs pattern matching.
 #[derive(Clone, Debug)]
@@ -392,6 +399,99 @@ fn find_escaping_type(
     }
 }
 
+/// Maximum recursion depth for joint GADT/variant inhabitability and emptiness proofs.
+const MAX_INHABIT_DEPTH: u8 = 24;
+
+/// Peels unification links, active GADT skolem equations, and public type aliases on `ty`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `ty` - Starting [`TypeId`].
+///
+/// # Returns
+/// Canonical non-alias [`TypeId`].
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+pub fn resolve_non_private_aliases(arena: &mut TypeArena, mut ty: TypeId) -> OlangResult<TypeId> {
+    let mut fuel: u8 = 32;
+    while fuel > 0 {
+        fuel = fuel.saturating_sub(1);
+        ty = arena.repr(ty)?;
+        if let Ty::Constr { stamp, args, .. } = arena.get(ty)?.clone()
+            && let Some(decl) = arena.get_type_decl(stamp)
+            && decl.private_flag == PrivateFlag::Public
+            && matches!(decl.kind, SemTypeKind::Alias(_))
+            && let Some(expanded) = arena.expand_manifest(stamp, &args)?
+        {
+            ty = expanded;
+            continue;
+        }
+        break;
+    }
+    Ok(ty)
+}
+
+/// Instantiates `ctor` at [`SPECULATIVE_LEVEL`] and unifies its return type with `scrutinee_ty` in
+/// [`UnifyMode::GadtEquation`], leaving any bound GADT equations active in `arena` on success!
+///
+/// Callers must capture [`TypeArena::snapshot`] beforehand and call [`TypeArena::rollback`] once
+/// downstream sub-column checking completes.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `ctor` - Candidate [`CtorInfo`].
+/// * `scrutinee_ty` - Target column [`TypeId`].
+///
+/// # Returns
+/// `Ok(Some(payload))` if `ctor` can inhabit `scrutinee_ty` under active equations, or `Ok(None)` if incompatible.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+pub(crate) fn instantiate_and_unify_ctor_speculative(
+    arena: &mut TypeArena,
+    ctor: &CtorInfo,
+    scrutinee_ty: TypeId,
+) -> OlangResult<Option<CtorPayload>> {
+    let sub_snap = arena.snapshot();
+    let inst = instantiate_ctor_expr(arena, ctor, SPECULATIVE_LEVEL)?;
+    let dummy_site = UnifySite {
+        file: std::path::PathBuf::new(),
+        line: 1,
+        column: 1,
+    };
+    if unify(
+        arena,
+        inst.ret_ty,
+        scrutinee_ty,
+        UnifyMode::GadtEquation,
+        &dummy_site,
+    )
+    .is_ok()
+    {
+        Ok(Some(inst.payload))
+    } else {
+        arena.rollback(sub_snap);
+        Ok(None)
+    }
+}
+
+/// Extracts flattened component [`TypeId`]s from an instantiated [`CtorPayload`].
+///
+/// # Arguments
+/// * `payload` - Instantiated [`CtorPayload`].
+///
+/// # Returns
+/// Component [`TypeId`] vector (empty for `Nullary`).
+#[must_use]
+pub(crate) fn payload_component_types(payload: &CtorPayload) -> Vec<TypeId> {
+    match payload {
+        CtorPayload::Nullary => Vec::new(),
+        CtorPayload::Tuple(ts) => ts.clone(),
+        CtorPayload::InlineRecord(fs) => fs.iter().map(|f| f.field_ty).collect(),
+    }
+}
+
 /// Tests whether a variant/GADT constructor `ctor` can inhabit `scrutinee_ty`.
 ///
 /// Incorporates OCaml 5.5 nominal `external "tag"` inequality axioms automatically because distinct
@@ -413,14 +513,47 @@ pub fn is_ctor_inhabited(
     scrutinee_ty: TypeId,
 ) -> OlangResult<bool> {
     let snap = arena.snapshot();
-    let inst = instantiate_ctor_expr(arena, ctor, TypeLevel::ROOT)?;
+    let inst = instantiate_ctor_expr(arena, ctor, SPECULATIVE_LEVEL)?;
     let ok = is_unifiable_speculative(arena, inst.ret_ty, scrutinee_ty, UnifyMode::GadtEquation);
     arena.rollback(snap);
     Ok(ok)
 }
 
+/// Tests whether `ctor` unifies with `scrutinee_ty` AND its instantiated payload is jointly inhabited.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`] (all speculative mutations are rolled back).
+/// * `ctor` - Candidate [`CtorInfo`].
+/// * `scrutinee_ty` - Target [`TypeId`].
+///
+/// # Returns
+/// `Ok(true)` if at least one value constructed with `ctor` can inhabit `scrutinee_ty`.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn is_ctor_inhabited_with_payload(
+    arena: &mut TypeArena,
+    ctor: &CtorInfo,
+    scrutinee_ty: TypeId,
+) -> OlangResult<bool> {
+    let snap = arena.snapshot();
+    let ok =
+        if let Some(payload) = instantiate_and_unify_ctor_speculative(arena, ctor, scrutinee_ty)? {
+            let comp_tys = payload_component_types(&payload);
+            are_types_jointly_inhabited(arena, &comp_tys, 0)?
+        } else {
+            false
+        };
+    arena.rollback(snap);
+    Ok(ok)
+}
+
 /// Verifies a refutation clause (`| pat -> .`): fails if any uncovered constructor of `scrutinee_ty`
-/// matching `covered_ctors` exclusion is still inhabitable!
+/// matching `already_covered_ctors` exclusion is still inhabitable!
+///
+/// Recognizes nested uninhabited GADT payloads (`Some _` on `string ty option`), inline-record GADTs
+/// (`Hold { proof = _ }` when `proof` is uninhabited), correlated GADT tuples, and nested refutable
+/// GADT sub-patterns (whose exact sub-pattern reachability is confirmed by Maranget `is_useful`).
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
@@ -440,39 +573,56 @@ pub fn verify_refutation_clause(
     source_map: &SourceMap,
     span: SourceSpan,
 ) -> OlangResult<()> {
+    let root = resolve_non_private_aliases(arena, scrutinee_ty)?;
     if let Some(ctor) = explicit_ctor {
-        if is_ctor_inhabited(arena, ctor, scrutinee_ty)? && !ctor_payload_uninhabited(arena, ctor)?
-        {
-            return Err(refutation_err(
-                source_map,
-                span,
-                &format!("refutation clause for '{}' is inhabitable", ctor.name),
-            ));
-        }
+        return verify_explicit_ctor_refutation(
+            arena,
+            root,
+            already_covered_ctors,
+            ctor,
+            source_map,
+            span,
+        );
+    }
+
+    if is_type_provably_empty(arena, root, 0)? {
         return Ok(());
     }
 
-    let root = arena.repr(scrutinee_ty)?;
-    if let Ty::Constr { stamp, .. } = arena.get(root)?.clone()
+    if let Ty::Constr { stamp, args, .. } = arena.get(root)?.clone()
         && let Some(decl) = arena.get_type_decl(stamp).cloned()
-        && let SemTypeKind::Variant(ctors) = decl.kind
     {
-        for c in &ctors {
-            if already_covered_ctors.contains(&c.name) {
-                continue;
+        match decl.kind {
+            SemTypeKind::Variant(ctors) => {
+                for c in &ctors {
+                    if already_covered_ctors.contains(&c.name) {
+                        continue;
+                    }
+                    if is_ctor_inhabited_with_payload(arena, c, root)? {
+                        return Err(refutation_err(
+                            source_map,
+                            span,
+                            &format!(
+                                "refutation clause '.' cannot discharge inhabitable constructor '{}'",
+                                c.name
+                            ),
+                        ));
+                    }
+                }
+                return Ok(());
             }
-            if is_ctor_inhabited(arena, c, scrutinee_ty)? && !ctor_payload_uninhabited(arena, c)? {
-                return Err(refutation_err(
-                    source_map,
-                    span,
-                    &format!(
-                        "refutation clause '.' cannot discharge inhabitable constructor '{}'",
-                        c.name
-                    ),
-                ));
+            SemTypeKind::Record(fields) => {
+                let field_tys =
+                    instantiate_record_field_tys(arena, &decl.param_vars, &args, &fields)?;
+                if types_contain_refutable_gadt(arena, &field_tys, 0)? {
+                    return Ok(());
+                }
             }
+            SemTypeKind::Abstract
+            | SemTypeKind::Alias(_)
+            | SemTypeKind::Open
+            | SemTypeKind::External(_) => {}
         }
-        return Ok(());
     }
 
     if let Ty::Tuple(slots) = arena.get(root)?.clone()
@@ -488,6 +638,48 @@ pub fn verify_refutation_clause(
     ))
 }
 
+/// Verifies an explicit constructor refutation clause (`| Ctor sub_pat -> .`).
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `scrutinee_ty` - Canonical scrutinee [`TypeId`].
+/// * `already_covered_ctors` - Constructor names matched by prior unguarded arms.
+/// * `ctor` - Resolved head [`CtorInfo`].
+/// * `source_map` - [`SourceMap`] for error reporting.
+/// * `span` - Arm [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::PatternCheck`] if `ctor` is inhabitable without any refutable GADT payload.
+fn verify_explicit_ctor_refutation(
+    arena: &mut TypeArena,
+    scrutinee_ty: TypeId,
+    already_covered_ctors: &BTreeSet<String>,
+    ctor: &CtorInfo,
+    source_map: &SourceMap,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    if already_covered_ctors.contains(&ctor.name) {
+        return Ok(());
+    }
+    let snap = arena.snapshot();
+    let Some(payload) = instantiate_and_unify_ctor_speculative(arena, ctor, scrutinee_ty)? else {
+        arena.rollback(snap);
+        return Ok(());
+    };
+    let comp_tys = payload_component_types(&payload);
+    let payload_empty = !are_types_jointly_inhabited(arena, &comp_tys, 0)?;
+    let has_nested_refutable = !payload_empty && types_contain_refutable_gadt(arena, &comp_tys, 0)?;
+    arena.rollback(snap);
+    if payload_empty || has_nested_refutable {
+        return Ok(());
+    }
+    Err(refutation_err(
+        source_map,
+        span,
+        &format!("refutation clause for '{}' is inhabitable", ctor.name),
+    ))
+}
+
 /// Verifies `.` refutation over a tuple of GADT scrutinees (`match va, vb with ... | _, _ -> .`).
 ///
 /// # Arguments
@@ -498,10 +690,10 @@ pub fn verify_refutation_clause(
 /// * `span` - Arm [`SourceSpan`].
 ///
 /// # Returns
-/// `Ok(true)` if all slots are variant/GADT types and all uncovered combinations are uninhabited.
+/// `Ok(true)` if the tuple refutation is structurally valid or contains a refutable GADT component.
 ///
 /// # Errors
-/// Returns [`OlangError::PatternCheck`] if an uncovered tuple constructor combination is inhabitable.
+/// Returns [`OlangError::PatternCheck`] if an uncovered non-GADT tuple constructor combination is inhabitable.
 fn verify_tuple_refutation(
     arena: &mut TypeArena,
     slots: &[(Option<olang_types::compiler::LabelIdent>, TypeId)],
@@ -509,20 +701,25 @@ fn verify_tuple_refutation(
     source_map: &SourceMap,
     span: SourceSpan,
 ) -> OlangResult<bool> {
+    let slot_tys: Vec<TypeId> = slots.iter().map(|(_, t)| *t).collect();
+    if !are_types_jointly_inhabited(arena, &slot_tys, 0)? {
+        return Ok(true);
+    }
+    let has_refutable_gadt = types_contain_refutable_gadt(arena, &slot_tys, 0)?;
     let mut slot_ctors: Vec<(TypeId, Vec<CtorInfo>)> = Vec::with_capacity(slots.len());
     for (_, sty) in slots {
-        let sroot = arena.repr(*sty)?;
+        let sroot = resolve_non_private_aliases(arena, *sty)?;
         if let Ty::Constr { stamp, .. } = arena.get(sroot)?.clone()
             && let Some(decl) = arena.get_type_decl(stamp).cloned()
             && let SemTypeKind::Variant(ctors) = decl.kind
         {
-            slot_ctors.push((*sty, ctors));
+            slot_ctors.push((sroot, ctors));
         } else {
-            return Ok(false);
+            return Ok(has_refutable_gadt);
         }
     }
     let mut chosen = Vec::new();
-    check_tuple_ctor_product(
+    let product_res = check_tuple_ctor_product(
         arena,
         &slot_ctors,
         0,
@@ -530,7 +727,11 @@ fn verify_tuple_refutation(
         covered,
         source_map,
         span,
-    )?;
+    );
+    if product_res.is_err() && has_refutable_gadt {
+        return Ok(true);
+    }
+    product_res?;
     Ok(true)
 }
 
@@ -546,7 +747,7 @@ fn verify_tuple_refutation(
 /// * `span` - Arm [`SourceSpan`].
 ///
 /// # Errors
-/// Returns [`OlangError::PatternCheck`] if a joint combination unifies consistently.
+/// Returns [`OlangError::PatternCheck`] if a joint combination unifies consistently and is uncovered.
 fn check_tuple_ctor_product(
     arena: &mut TypeArena,
     slot_ctors: &[(TypeId, Vec<CtorInfo>)],
@@ -567,36 +768,28 @@ fn check_tuple_ctor_product(
         }
         return Ok(());
     };
-    let dummy_site = UnifySite {
-        file: std::path::PathBuf::new(),
-        line: 1,
-        column: 1,
-    };
     for c in ctors {
         let snap = arena.snapshot();
-        let inst = instantiate_ctor_expr(arena, c, TypeLevel::ROOT)?;
-        let ok = unify(
-            arena,
-            inst.ret_ty,
-            *slot_ty,
-            UnifyMode::GadtEquation,
-            &dummy_site,
-        )
-        .is_ok();
-        if ok {
-            chosen.push(c.name.clone());
-            let sub_res = check_tuple_ctor_product(
-                arena,
-                slot_ctors,
-                idx.saturating_add(1),
-                chosen,
-                covered,
-                source_map,
-                span,
-            );
-            let _ = chosen.pop();
-            arena.rollback(snap);
-            sub_res?;
+        if let Some(payload) = instantiate_and_unify_ctor_speculative(arena, c, *slot_ty)? {
+            let comp_tys = payload_component_types(&payload);
+            let payload_ok = are_types_jointly_inhabited(arena, &comp_tys, 0)?;
+            if payload_ok {
+                chosen.push(c.name.clone());
+                let sub_res = check_tuple_ctor_product(
+                    arena,
+                    slot_ctors,
+                    idx.saturating_add(1),
+                    chosen,
+                    covered,
+                    source_map,
+                    span,
+                );
+                let _ = chosen.pop();
+                arena.rollback(snap);
+                sub_res?;
+            } else {
+                arena.rollback(snap);
+            }
         } else {
             arena.rollback(snap);
         }
@@ -604,41 +797,395 @@ fn check_tuple_ctor_product(
     Ok(())
 }
 
-/// Checks if a constructor carries an empty/uninhabited GADT equality witness payload (e.g. `(t1, t2) eq` where `t1 != t2`).
-///
-/// Includes OCaml 5.5 `type a = external "x"` vs `type b = external "y"` nominal inequality!
+/// Instantiates nominal record `fields` by substituting `param_vars -> args`.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
-/// * `ctor` - [`CtorInfo`] whose payload arguments are inspected.
+/// * `param_vars` - Declared type parameter [`TypeVarId`]s.
+/// * `args` - Concrete type argument [`TypeId`]s.
+/// * `fields` - Declared [`FieldInfo`] slice.
 ///
 /// # Returns
-/// `Ok(true)` if at least one payload argument type has zero inhabitants.
+/// Vector of substituted field [`TypeId`]s.
 ///
 /// # Errors
 /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
-fn ctor_payload_uninhabited(arena: &mut TypeArena, ctor: &CtorInfo) -> OlangResult<bool> {
-    let snap = arena.snapshot();
-    let inst = instantiate_ctor_expr(arena, ctor, TypeLevel::ROOT)?;
-    let mut empty = false;
-    if let CtorPayload::Tuple(args) = &inst.payload {
-        for &arg_ty in args {
-            if is_type_provably_empty(arena, arg_ty, 0)? {
-                empty = true;
-                break;
-            }
-        }
+fn instantiate_record_field_tys(
+    arena: &mut TypeArena,
+    param_vars: &[TypeVarId],
+    args: &[TypeId],
+    fields: &[FieldInfo],
+) -> OlangResult<Vec<TypeId>> {
+    let mut subst = BTreeMap::new();
+    for (&pv, &at) in param_vars.iter().zip(args.iter()) {
+        subst.insert(pv, at);
     }
-    arena.rollback(snap);
-    Ok(empty)
+    let mut pm = BTreeMap::new();
+    let mut om = BTreeMap::new();
+    let mut out = Vec::with_capacity(fields.len());
+    for f in fields {
+        out.push(arena.substitute_vars(f.field_ty, &subst, &mut pm, &mut om)?);
+    }
+    Ok(out)
 }
 
-/// Bounded solver checking whether `ty` is an empty variant or unsatisfiable GADT (including 5.5 `external` types).
+/// Checks whether `tys` contains a GADT (at `depth <= 8`) with at least one refutable/uninhabited constructor
+/// or correlated multi-column GADT equation.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `tys` - Candidate [`TypeId`] slice.
+/// * `depth` - Recursion depth counter.
+///
+/// # Returns
+/// `Ok(true)` if a nested GADT sub-pattern inside `tys` can be refuted.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn types_contain_refutable_gadt(
+    arena: &mut TypeArena,
+    tys: &[TypeId],
+    depth: u8,
+) -> OlangResult<bool> {
+    if depth > 8 {
+        return Ok(false);
+    }
+    for &ty in tys {
+        let root = resolve_non_private_aliases(arena, ty)?;
+        match arena.get(root)?.clone() {
+            Ty::Tuple(slots) => {
+                let sub: Vec<TypeId> = slots.into_iter().map(|(_, t)| t).collect();
+                if types_contain_refutable_gadt(arena, &sub, depth.saturating_add(1))? {
+                    return Ok(true);
+                }
+            }
+            Ty::Constr {
+                stamp,
+                display_name,
+                args,
+            } => {
+                if display_name == "$inline_record"
+                    && types_contain_refutable_gadt(arena, &args, depth.saturating_add(1))?
+                {
+                    return Ok(true);
+                }
+                if let Some(decl) = arena.get_type_decl(stamp).cloned()
+                    && decl_contains_refutable_gadt(
+                        arena,
+                        root,
+                        &decl.param_vars,
+                        &args,
+                        &decl.kind,
+                        depth,
+                    )?
+                {
+                    return Ok(true);
+                }
+            }
+            Ty::PolyVariant(rid) => {
+                let (_, row) = arena.repr_poly_row(rid)?;
+                let mut payloads = Vec::new();
+                for spec in row.tags.values() {
+                    match spec {
+                        PolyTagSpec::Nullary => {}
+                        PolyTagSpec::Single(p) => payloads.push(*p),
+                        PolyTagSpec::Conjunctive { payloads: ps, .. } => {
+                            payloads.extend_from_slice(ps);
+                        }
+                    }
+                }
+                if types_contain_refutable_gadt(arena, &payloads, depth.saturating_add(1))? {
+                    return Ok(true);
+                }
+            }
+            Ty::Var(_)
+            | Ty::Prim(_)
+            | Ty::Arrow { .. }
+            | Ty::ModArrow { .. }
+            | Ty::Skolem(_)
+            | Ty::Poly(_)
+            | Ty::Object(_)
+            | Ty::Package { .. } => {}
+        }
+    }
+    Ok(false)
+}
+
+/// Inspects a resolved [`SemTypeKind`] body for refutable GADT constructors or nested refutable fields.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `root` - Scrutinee [`TypeId`].
+/// * `param_vars` - Type declaration formal parameter [`TypeVarId`]s.
+/// * `args` - Type constructor argument [`TypeId`]s.
+/// * `kind` - [`SemTypeKind`] body.
+/// * `depth` - Current recursion depth.
+///
+/// # Returns
+/// `Ok(true)` if `kind` carries a refutable GADT constructor or nested refutable field/payload.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn decl_contains_refutable_gadt(
+    arena: &mut TypeArena,
+    root: TypeId,
+    param_vars: &[TypeVarId],
+    args: &[TypeId],
+    kind: &SemTypeKind,
+    depth: u8,
+) -> OlangResult<bool> {
+    match kind {
+        SemTypeKind::Variant(ctors) => {
+            if ctors.is_empty() {
+                return Ok(true);
+            }
+            let any_gadt = ctors
+                .iter()
+                .any(|c| c.gadt_flag == GadtFlag::GeneralizedGadt);
+            for c in ctors {
+                let snap = arena.snapshot();
+                let Some(payload) = instantiate_and_unify_ctor_speculative(arena, c, root)? else {
+                    arena.rollback(snap);
+                    return Ok(true);
+                };
+                let comp_tys = payload_component_types(&payload);
+                let sub_empty = !are_types_jointly_inhabited(arena, &comp_tys, 0)?;
+                let sub_refutable = !sub_empty
+                    && types_contain_refutable_gadt(arena, &comp_tys, depth.saturating_add(1))?;
+                arena.rollback(snap);
+                if sub_empty || sub_refutable {
+                    return Ok(true);
+                }
+            }
+            Ok(any_gadt && args.iter().any(|&a| is_skolem_or_var(arena, a)))
+        }
+        SemTypeKind::Record(fields) => {
+            let ftys = instantiate_record_field_tys(arena, param_vars, args, fields)?;
+            types_contain_refutable_gadt(arena, &ftys, depth.saturating_add(1))
+        }
+        SemTypeKind::Abstract
+        | SemTypeKind::Alias(_)
+        | SemTypeKind::Open
+        | SemTypeKind::External(_) => Ok(false),
+    }
+}
+
+/// Reports whether `ty` resolves to an unbound type variable or locally abstract skolem (which can
+/// acquire correlated GADT equations across sibling columns).
+///
+/// # Arguments
+/// * `arena` - Shared [`TypeArena`].
+/// * `ty` - Candidate [`TypeId`].
+///
+/// # Returns
+/// `true` if `ty` resolves to [`Ty::Var`] or [`Ty::Skolem`].
+fn is_skolem_or_var(arena: &TypeArena, ty: TypeId) -> bool {
+    let peeled = arena.peel_aliases_and_links(ty);
+    matches!(arena.get(peeled), Ok(Ty::Var(_) | Ty::Skolem(_)))
+}
+
+/// Tests whether a vector of column types `tys` is jointly inhabited under active GADT equations!
+///
+/// Propagates GADT equations left-to-right across `tys` using speculative [`TypeArena::snapshot`]
+/// checkpoints so correlated columns like `[(a, int) eq, (a, bool) eq]` are recognized as jointly empty.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `tys` - Remaining column [`TypeId`]s to satisfy simultaneously.
+/// * `depth` - Structural expansion depth bound (`<= 24`).
+///
+/// # Returns
+/// `Ok(true)` if at least one tuple of values simultaneously inhabits `tys`.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+pub(crate) fn are_types_jointly_inhabited(
+    arena: &mut TypeArena,
+    tys: &[TypeId],
+    depth: u8,
+) -> OlangResult<bool> {
+    if depth > MAX_INHABIT_DEPTH {
+        return Ok(true);
+    }
+    let Some((&head_ty, tail_tys)) = tys.split_first() else {
+        return Ok(true);
+    };
+    let root = resolve_non_private_aliases(arena, head_ty)?;
+    match arena.get(root)?.clone() {
+        Ty::Var(_)
+        | Ty::Prim(_)
+        | Ty::Arrow { .. }
+        | Ty::ModArrow { .. }
+        | Ty::Skolem(_)
+        | Ty::Poly(_)
+        | Ty::Object(_)
+        | Ty::Package { .. } => are_types_jointly_inhabited(arena, tail_tys, depth),
+        Ty::Tuple(slots) => {
+            let mut next = Vec::with_capacity(slots.len().saturating_add(tail_tys.len()));
+            for (_, st) in slots {
+                next.push(st);
+            }
+            next.extend_from_slice(tail_tys);
+            are_types_jointly_inhabited(arena, &next, depth.saturating_add(1))
+        }
+        Ty::PolyVariant(rid) => are_poly_row_and_tail_inhabited(arena, rid, tail_tys, depth),
+        Ty::Constr {
+            stamp,
+            display_name,
+            args,
+        } => are_constr_and_tail_inhabited(
+            arena,
+            root,
+            (stamp, &display_name, &args),
+            tail_tys,
+            depth,
+        ),
+    }
+}
+
+/// Helper testing joint inhabitability when column 0 is a [`Ty::PolyVariant`] row `rid`.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `rid` - Head [`crate::types::PolyRowId`].
+/// * `tail_tys` - Remaining column [`TypeId`]s.
+/// * `depth` - Current recursion depth.
+///
+/// # Returns
+/// `Ok(true)` if `rid` and `tail_tys` are jointly inhabited.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn are_poly_row_and_tail_inhabited(
+    arena: &mut TypeArena,
+    rid: crate::types::PolyRowId,
+    tail_tys: &[TypeId],
+    depth: u8,
+) -> OlangResult<bool> {
+    let row = arena.repr_poly_row(rid)?.1.clone();
+    match row.kind {
+        PolyVariantKind::Open => are_types_jointly_inhabited(arena, tail_tys, depth),
+        PolyVariantKind::Exact | PolyVariantKind::Closed => {
+            if row.tags.is_empty() {
+                return Ok(false);
+            }
+            let mut candidate_payloads: Vec<TypeId> = Vec::new();
+            for spec in row.tags.values() {
+                match spec {
+                    PolyTagSpec::Nullary
+                    | PolyTagSpec::Conjunctive {
+                        empty_present: olang_syntax::ast::PresenceFlag::Present,
+                        ..
+                    } => {
+                        return are_types_jointly_inhabited(arena, tail_tys, depth);
+                    }
+                    PolyTagSpec::Single(p) => candidate_payloads.push(*p),
+                    PolyTagSpec::Conjunctive {
+                        empty_present: olang_syntax::ast::PresenceFlag::Absent,
+                        payloads,
+                    } => candidate_payloads.extend_from_slice(payloads),
+                }
+            }
+            for p in candidate_payloads {
+                let mut next = Vec::with_capacity(1_usize.saturating_add(tail_tys.len()));
+                next.push(p);
+                next.extend_from_slice(tail_tys);
+                if are_types_jointly_inhabited(arena, &next, depth.saturating_add(1))? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Helper testing joint inhabitability when column 0 is a [`Ty::Constr`] node.
+///
+/// # Arguments
+/// * `arena` - Mutable [`TypeArena`].
+/// * `root` - Canonical column-0 [`TypeId`].
+/// * `constr_meta` - `(stamp, display_name, args)` of `root`.
+/// * `tail_tys` - Remaining column [`TypeId`]s.
+/// * `depth` - Current recursion depth.
+///
+/// # Returns
+/// `Ok(true)` if `root` and `tail_tys` are jointly inhabited.
+///
+/// # Errors
+/// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
+fn are_constr_and_tail_inhabited(
+    arena: &mut TypeArena,
+    root: TypeId,
+    constr_meta: (olang_types::compiler::StampId, &str, &[TypeId]),
+    tail_tys: &[TypeId],
+    depth: u8,
+) -> OlangResult<bool> {
+    let (stamp, display_name, args) = constr_meta;
+    if stamp == builtin_stamps::LIST
+        || stamp == builtin_stamps::ARRAY
+        || stamp == builtin_stamps::IARRAY
+    {
+        return are_types_jointly_inhabited(arena, tail_tys, depth);
+    }
+    if display_name == "$inline_record" {
+        let mut next = Vec::with_capacity(args.len().saturating_add(tail_tys.len()));
+        next.extend_from_slice(args);
+        next.extend_from_slice(tail_tys);
+        return are_types_jointly_inhabited(arena, &next, depth.saturating_add(1));
+    }
+    let Some(decl) = arena.get_type_decl(stamp).cloned() else {
+        return are_types_jointly_inhabited(arena, tail_tys, depth);
+    };
+    match decl.kind {
+        SemTypeKind::Abstract
+        | SemTypeKind::Alias(_)
+        | SemTypeKind::Open
+        | SemTypeKind::External(_) => are_types_jointly_inhabited(arena, tail_tys, depth),
+        SemTypeKind::Record(fields) => {
+            let mut next = instantiate_record_field_tys(arena, &decl.param_vars, args, &fields)?;
+            next.extend_from_slice(tail_tys);
+            are_types_jointly_inhabited(arena, &next, depth.saturating_add(1))
+        }
+        SemTypeKind::Variant(ctors) => {
+            let step = if ctors.len() <= 1 {
+                1
+            } else if ctors.len() <= 8 {
+                6
+            } else {
+                12
+            };
+            for want_nullary in [true, false] {
+                for c in &ctors {
+                    if matches!(c.payload, CtorPayload::Nullary) != want_nullary {
+                        continue;
+                    }
+                    let snap = arena.snapshot();
+                    if let Some(payload) = instantiate_and_unify_ctor_speculative(arena, c, root)? {
+                        let mut next = payload_component_types(&payload);
+                        next.extend_from_slice(tail_tys);
+                        let ok =
+                            are_types_jointly_inhabited(arena, &next, depth.saturating_add(step))?;
+                        arena.rollback(snap);
+                        if ok {
+                            return Ok(true);
+                        }
+                    } else {
+                        arena.rollback(snap);
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Bounded solver checking whether `ty` is an empty variant, unsatisfiable GADT (including 5.5 `external` types),
+/// or product/record/inline-record carrying an uninhabited component.
 ///
 /// # Arguments
 /// * `arena` - Mutable [`TypeArena`].
 /// * `ty` - Candidate [`TypeId`].
-/// * `depth` - Recursion depth counter (`<= 3`).
+/// * `depth` - Recursion depth counter (`<= 24`).
 ///
 /// # Returns
 /// `Ok(true)` if `ty` has zero inhabitants.
@@ -646,22 +1193,14 @@ fn ctor_payload_uninhabited(arena: &mut TypeArena, ctor: &CtorInfo) -> OlangResu
 /// # Errors
 /// Returns [`OlangError::InvalidDomainValue`] on invalid arena handles.
 pub fn is_type_provably_empty(arena: &mut TypeArena, ty: TypeId, depth: u8) -> OlangResult<bool> {
-    if depth > 3 {
+    if depth > MAX_INHABIT_DEPTH {
         return Ok(false);
     }
-    let root = arena.repr(ty)?;
-    if let Ty::Constr { stamp, .. } = arena.get(root)?.clone()
-        && let Some(decl) = arena.get_type_decl(stamp).cloned()
-        && let SemTypeKind::Variant(ctors) = decl.kind
-    {
-        for c in &ctors {
-            if is_ctor_inhabited(arena, c, root)? {
-                return Ok(false);
-            }
-        }
-        return Ok(true);
-    }
-    Ok(false)
+    Ok(!are_types_jointly_inhabited(
+        arena,
+        std::slice::from_ref(&ty),
+        depth,
+    )?)
 }
 
 /// Builds a [`OlangError::PatternCheck`] at `span`.

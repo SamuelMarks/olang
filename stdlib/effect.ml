@@ -126,7 +126,7 @@ module Deep = struct
       (exn_val, bt)
 
   (** Full deep handler record specifying return, exception, and higher-rank effect clauses. *)
-  type (-'a, 'b) effect_handler = [ `Deep_effect_handler of ('a -> 'b) ] = {
+  type (-'a, 'b) effect_handler = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'b) continuation -> 'b) option;
@@ -147,7 +147,7 @@ module Deep = struct
     resume_fiber (deep_continuation_use init_cont) f x
 
   (** Deep effect-only handler record preserving identity return and exception propagation. *)
-  type 'a handler = [ `Deep_handler of 'a option ] = {
+  type 'a handler = {
     effc : 'b. 'b t -> (('b, 'a) continuation -> 'a) option;
   }
 
@@ -206,7 +206,7 @@ module Shallow = struct
   let fiber (f : 'a -> 'b) : ('a, 'b) continuation = alloc_shallow_fiber f
 
   (** Shallow handler record installed for a single execution step. *)
-  type ('a, 'b) handler = [ `Shallow_handler of ('a -> 'b) ] = {
+  type ('a, 'b) handler = {
     retc : 'a -> 'b;
     exnc : exn -> 'b;
     effc : 'c. 'c t -> (('c, 'a) continuation -> 'b) option;

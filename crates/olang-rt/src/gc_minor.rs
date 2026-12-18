@@ -5,8 +5,8 @@
 //! and `CAMLparam`/`CAMLlocal` C FFI shadow-stack root scanner.
 
 use std::collections::BTreeSet;
-use std::sync::RwLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
@@ -112,6 +112,45 @@ pub struct Win64NonvolatileContextPointers {
     pub floating_context: [*mut [u64; 2]; 16],
     /// Saved `Rax..R15` 64-bit spill pointers (`Rbx=3, Rbp=5, Rsi=6, Rdi=7, R12..R15=12..15`).
     pub integer_context: [*mut u64; 16],
+}
+
+impl Win64NonvolatileContextPointers {
+    /// Seeds `integer_context` non-volatile register pointers from a paused `Win64` fiber's live
+    /// [`crate::arch::MachineContext`] base address (`mc_mut_addr`) so unspilled CSR roots in
+    /// `MachineContext.words` are relocated in place across minor GC and `Gc.compact`.
+    ///
+    /// # Arguments
+    /// * `mc_mut_addr` - Optional live mutable `MachineContext` base address.
+    ///
+    /// # Returns
+    /// Initialized [`Win64NonvolatileContextPointers`].
+    #[must_use]
+    pub fn seed_from_paused_win64_mc_addr(mc_mut_addr: Option<usize>) -> Self {
+        let mut integer_context = [core::ptr::null_mut(); 16];
+        if let Some(base) = mc_mut_addr
+            && base != 0
+        {
+            for (win_idx, word_idx) in [
+                (3_usize, 0_usize),
+                (5, 1),
+                (7, 2),
+                (6, 3),
+                (12, 4),
+                (13, 5),
+                (14, 6),
+                (15, 7),
+            ] {
+                let ptr = core::ptr::with_exposed_provenance_mut::<u64>(
+                    base.saturating_add(word_idx.saturating_mul(8)),
+                );
+                let _ = integer_context.get_mut(win_idx).map(|slot| *slot = ptr);
+            }
+        }
+        Self {
+            floating_context: [core::ptr::null_mut(); 16],
+            integer_context,
+        }
+    }
 }
 
 /// `Win64` `CONTEXT` register snapshot (`1232` bytes, 16-byte aligned) mutated by `RtlVirtualUnwind`.
@@ -244,28 +283,30 @@ impl Win64VirtualUnwindCursor {
         stack_top: usize,
         backend: Win64UnwindBackend,
     ) -> Option<Self> {
-        let (mut ctx, read_low) = if let Some(mc) = crate::arch::lookup_paused_context_by_sp(low_sp)
-        {
-            (Win64UnwindContext::from_win64_machine_context(&mc), low_sp)
-        } else {
-            let mut captured = Win64UnwindContext::zeroed();
-            // SAFETY: `capture_fn` snapshots the calling thread's live Win64 register context.
-            unsafe { (backend.capture_fn)(&raw mut captured) };
-            let [_, _, _, _, rsp_val, ..] = captured.gpr;
-            let cap_sp = usize::try_from(rsp_val).unwrap_or(0);
-            if cap_sp > low_sp
-                || low_sp >= stack_top
-                || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
-            {
-                return None;
-            }
-            (captured, cap_sp)
-        };
+        let (mut ctx, read_low, mc_addr_opt) =
+            if let Some((mc, mc_addr)) = crate::arch::lookup_paused_context_entry_by_sp(low_sp) {
+                (
+                    Win64UnwindContext::from_win64_machine_context(&mc),
+                    low_sp,
+                    mc_addr,
+                )
+            } else {
+                let mut captured = Win64UnwindContext::zeroed();
+                // SAFETY: `capture_fn` snapshots the calling thread's live Win64 register context.
+                unsafe { (backend.capture_fn)(&raw mut captured) };
+                let [_, _, _, _, rsp_val, ..] = captured.gpr;
+                let cap_sp = usize::try_from(rsp_val).unwrap_or(0);
+                if cap_sp > low_sp
+                    || low_sp >= stack_top
+                    || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
+                {
+                    return None;
+                }
+                (captured, cap_sp, None)
+            };
 
-        let mut nv_ptrs = Win64NonvolatileContextPointers {
-            floating_context: [core::ptr::null_mut(); 16],
-            integer_context: [core::ptr::null_mut(); 16],
-        };
+        let mut nv_ptrs =
+            Win64NonvolatileContextPointers::seed_from_paused_win64_mc_addr(mc_addr_opt);
         loop {
             let [_, _, _, _, cur_rsp_u64, ..] = ctx.gpr;
             let cur_pc = ctx.rip;
@@ -636,49 +677,60 @@ mod win_arm64_unwind {
         /// # Safety
         /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
         pub(super) unsafe fn try_from_range(low_sp: usize, stack_top: usize) -> Option<Self> {
-            let (mut ctx, read_low) =
-                if let Some(mc) = crate::arch::lookup_paused_context_by_sp(low_sp) {
-                    let mut x = [0_u64; 29];
-                    for idx in 0..10_usize {
-                        let val = mc.words.get(idx).copied().unwrap_or(0);
-                        if let Some(dst) = x.get_mut(idx.saturating_add(19)) {
-                            *dst = val;
-                        }
+            let (mut ctx, read_low, mc_addr_opt) = if let Some((mc, mc_addr)) =
+                crate::arch::lookup_paused_context_entry_by_sp(low_sp)
+            {
+                let mut x = [0_u64; 29];
+                for idx in 0..10_usize {
+                    let val = mc.words.get(idx).copied().unwrap_or(0);
+                    if let Some(dst) = x.get_mut(idx.saturating_add(19)) {
+                        *dst = val;
                     }
-                    let seeded_ctx = ArchUnwindContext {
-                        flags_and_cpsr: [0; 2],
-                        x,
-                        fp: mc.words.get(10).copied().unwrap_or(0),
-                        lr: mc.words.get(11).copied().unwrap_or(0),
-                        sp: mc.words.get(20).copied().unwrap_or(0),
-                        pc: mc.words.get(21).copied().unwrap_or(0),
-                        tail: [0; 80],
-                    };
-                    (seeded_ctx, low_sp)
-                } else {
-                    let mut captured = ArchUnwindContext {
-                        flags_and_cpsr: [0; 2],
-                        x: [0; 29],
-                        fp: 0,
-                        lr: 0,
-                        sp: 0,
-                        pc: 0,
-                        tail: [0; 80],
-                    };
-                    // SAFETY: `RtlCaptureContext` snapshots the calling thread's live ARM64 registers.
-                    unsafe { RtlCaptureContext(&raw mut captured) };
-                    let cap_sp = usize::try_from(captured.sp).unwrap_or(0);
-                    if cap_sp > low_sp
-                        || low_sp >= stack_top
-                        || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
-                    {
-                        return None;
-                    }
-                    (captured, cap_sp)
+                }
+                let seeded_ctx = ArchUnwindContext {
+                    flags_and_cpsr: [0; 2],
+                    x,
+                    fp: mc.words.get(10).copied().unwrap_or(0),
+                    lr: mc.words.get(11).copied().unwrap_or(0),
+                    sp: mc.words.get(20).copied().unwrap_or(0),
+                    pc: mc.words.get(21).copied().unwrap_or(0),
+                    tail: [0; 80],
                 };
+                (seeded_ctx, low_sp, mc_addr)
+            } else {
+                let mut captured = ArchUnwindContext {
+                    flags_and_cpsr: [0; 2],
+                    x: [0; 29],
+                    fp: 0,
+                    lr: 0,
+                    sp: 0,
+                    pc: 0,
+                    tail: [0; 80],
+                };
+                // SAFETY: `RtlCaptureContext` snapshots the calling thread's live ARM64 registers.
+                unsafe { RtlCaptureContext(&raw mut captured) };
+                let cap_sp = usize::try_from(captured.sp).unwrap_or(0);
+                if cap_sp > low_sp
+                    || low_sp >= stack_top
+                    || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
+                {
+                    return None;
+                }
+                (captured, cap_sp, None)
+            };
 
+            let mut integer_context = [core::ptr::null_mut(); 12];
+            if let Some(base) = mc_addr_opt
+                && base != 0
+            {
+                for (idx, dst) in integer_context.iter_mut().take(11).enumerate() {
+                    *dst = core::ptr::with_exposed_provenance_mut::<u64>(
+                        base.saturating_add(idx.saturating_mul(8)),
+                    );
+                }
+            }
             let mut nv_ptrs = KnonvolatileContextPointers {
-                integer_context: [core::ptr::null_mut(); 12],
+                integer_context,
                 floating_context: [core::ptr::null_mut(); 8],
             };
             loop {
@@ -806,9 +858,10 @@ mod win_arm64_unwind {
     }
 }
 
-/// Linux/ELF `aarch64` `.eh_frame_hdr` + `.eh_frame` virtual stack unwinder backed by `dl_iterate_phdr`.
-#[cfg(all(unix, not(target_vendor = "apple"), target_arch = "aarch64"))]
-mod elf_aarch64_unwind {
+/// Multi-architecture ELF `.eh_frame_hdr` + `.eh_frame` virtual stack unwinder (`aarch64`, `x86_64`,
+/// `riscv64`, `s390x`, `powerpc64le`) backed by `dl_iterate_phdr`.
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod elf_unwind {
     use crate::eh_frame::{DwarfUnwindRegs, EhFrameModule, EhFrameUnwindCursor, EhModuleSegment};
     use crate::frametable::{FrameUnwindCursor, StackMapArch, UnwoundFrame};
 
@@ -881,10 +934,127 @@ mod elf_aarch64_unwind {
         0
     }
 
-    /// Virtually unwinds an active or paused `aarch64` ELF stack range `[low_sp .. stack_top)`.
+    /// Captures a live `(DwarfUnwindRegs, stack_ptr)` seed on the executing ELF CPU architecture.
     ///
-    /// Returns `None` when `[low_sp .. stack_top)` is a synthetic unit-test array containing zero
-    /// real unwound activations, allowing seamless fallback to the linear word scanner.
+    /// # Returns
+    /// `(seed, stack_ptr)` for the calling frame.
+    #[inline(always)]
+    fn capture_live_elf_seed() -> (DwarfUnwindRegs, usize) {
+        let arch = StackMapArch::current_host();
+        #[cfg(target_arch = "aarch64")]
+        {
+            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+            // SAFETY: Side-effect-free read of `pc`, `sp`, `x29`, and `x30`.
+            unsafe {
+                core::arch::asm!(
+                    "adr {pc}, .",
+                    "mov {sp}, sp",
+                    "mov {fp}, x29",
+                    "mov {lr}, x30",
+                    pc = out(reg) cur_pc,
+                    sp = out(reg) stack_ptr,
+                    fp = out(reg) frame_ptr,
+                    lr = out(reg) link_reg,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            (
+                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
+                stack_ptr,
+            )
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let (cur_pc, stack_ptr, frame_ptr): (u64, usize, usize);
+            // SAFETY: Side-effect-free read of `rip`, `rsp`, and `rbp`.
+            unsafe {
+                core::arch::asm!(
+                    "lea {pc}, [rip + 0]",
+                    "mov {sp}, rsp",
+                    "mov {fp}, rbp",
+                    pc = out(reg) cur_pc,
+                    sp = out(reg) stack_ptr,
+                    fp = out(reg) frame_ptr,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            (
+                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, 0),
+                stack_ptr,
+            )
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+            // SAFETY: Side-effect-free read of `pc`, `sp`, `s0`, and `ra`.
+            unsafe {
+                core::arch::asm!(
+                    "auipc {pc}, 0",
+                    "mv {sp}, sp",
+                    "mv {fp}, s0",
+                    "mv {lr}, ra",
+                    pc = out(reg) cur_pc,
+                    sp = out(reg) stack_ptr,
+                    fp = out(reg) frame_ptr,
+                    lr = out(reg) link_reg,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            (
+                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
+                stack_ptr,
+            )
+        }
+        #[cfg(target_arch = "s390x")]
+        {
+            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+            // SAFETY: Side-effect-free read of `pc`, `%r15`, `%r11`, and `%r14`.
+            unsafe {
+                core::arch::asm!(
+                    "larl {pc}, .",
+                    "lgr {sp}, %r15",
+                    "lgr {fp}, %r11",
+                    "lgr {lr}, %r14",
+                    pc = out(reg) cur_pc,
+                    sp = out(reg) stack_ptr,
+                    fp = out(reg) frame_ptr,
+                    lr = out(reg) link_reg,
+                    options(nomem, nostack, preserves_flags),
+                );
+            }
+            (
+                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
+                stack_ptr,
+            )
+        }
+        #[cfg(target_arch = "powerpc64")]
+        {
+            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+            // SAFETY: Side-effect-free read of `pc` (saving/restoring `lr`), `r1`, `r31`, and `lr`.
+            unsafe {
+                core::arch::asm!(
+                    "mflr {lr}",
+                    "bcl 20, 31, 1f",
+                    "1:",
+                    "mflr {pc}",
+                    "mtlr {lr}",
+                    "mr {sp}, 1",
+                    "mr {fp}, 31",
+                    pc = out(reg) cur_pc,
+                    sp = out(reg) stack_ptr,
+                    fp = out(reg) frame_ptr,
+                    lr = out(reg) link_reg,
+                    options(nomem, nostack),
+                );
+            }
+            (
+                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
+                stack_ptr,
+            )
+        }
+    }
+
+    /// Virtually unwinds an active or paused ELF stack range `[low_sp .. stack_top)` across all 5 architectures.
     ///
     /// # Arguments
     /// * `low_sp` - Lower stack address bound.
@@ -910,64 +1080,338 @@ mod elf_aarch64_unwind {
         if modules.is_empty() {
             return None;
         }
-        let (seed, read_low) = if let Some(mc) = crate::arch::lookup_paused_context_by_sp(low_sp) {
-            (DwarfUnwindRegs::from_aarch64_machine_context(&mc), low_sp)
-        } else {
-            let cur_pc: u64;
-            let stack_ptr: usize;
-            let frame_ptr: usize;
-            let link_reg: u64;
-            // SAFETY: Reading current `pc`, `sp`, `x29`, and `x30` without side effects.
-            unsafe {
-                core::arch::asm!(
-                    "adr {pc}, .",
-                    "mov {sp}, sp",
-                    "mov {fp}, x29",
-                    "mov {lr}, x30",
-                    pc = out(reg) cur_pc,
-                    sp = out(reg) stack_ptr,
-                    fp = out(reg) frame_ptr,
-                    lr = out(reg) link_reg,
-                    options(nomem, nostack, preserves_flags),
-                );
-            }
-            if stack_ptr > low_sp
-                || low_sp >= stack_top
-                || stack_top.saturating_sub(stack_ptr) > 128 * 1024 * 1024
-            {
-                return None;
-            }
-            (
-                DwarfUnwindRegs::from_live_seed(
-                    StackMapArch::Aarch64,
-                    cur_pc,
-                    stack_ptr,
-                    frame_ptr,
-                    link_reg,
-                ),
-                stack_ptr,
-            )
-        };
-
-        let read_stack_u64 = |addr: usize| -> Option<u64> {
-            if addr.trailing_zeros() >= 3 && addr >= read_low && addr.saturating_add(8) <= stack_top
-            {
-                // SAFETY: `addr .. addr + 8` is 8-byte aligned inside pinned `[read_low .. stack_top)`.
-                Some(unsafe { core::ptr::with_exposed_provenance::<u64>(addr).read() })
+        let host_arch = StackMapArch::current_host();
+        let (seed, read_low, mc_addr_opt) =
+            if let Some((mc, mc_addr)) = crate::arch::lookup_paused_context_entry_by_sp(low_sp) {
+                (
+                    DwarfUnwindRegs::from_machine_context_for_arch(host_arch, &mc),
+                    low_sp,
+                    mc_addr,
+                )
             } else {
-                None
-            }
-        };
-        let mut cursor =
-            EhFrameUnwindCursor::new(&modules, seed, (read_low, stack_top), &read_stack_u64);
+                let (live_seed, stack_ptr) = capture_live_elf_seed();
+                let is_active_thread_stack = low_sp < stack_top
+                    && stack_ptr < stack_top
+                    && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
+                    && (stack_ptr >= low_sp || low_sp.saturating_sub(stack_ptr) <= 64 * 1024);
+                if !is_active_thread_stack {
+                    return None;
+                }
+                (live_seed, stack_ptr, None)
+            };
+
+        // SAFETY: `[read_low .. stack_top)` is a pinned readable stack range.
+        let read_stack_u64 =
+            |addr: usize| unsafe { super::read_aligned_stack_u64(addr, read_low, stack_top) };
+        let mut cursor = EhFrameUnwindCursor::with_paused_mc_addr(
+            &modules,
+            seed,
+            (read_low, stack_top),
+            mc_addr_opt,
+            &read_stack_u64,
+        )
+        .with_fp_record_fallback();
         let mut frames = Vec::new();
         while let Some(frame) = cursor.next_frame() {
-            if frame.call_sp > low_sp && frame.call_sp <= stack_top {
+            if frame.call_sp > low_sp {
                 frames.push(frame);
             }
         }
         (!frames.is_empty()).then_some(frames)
     }
+}
+
+/// Reads an 8-byte-aligned `u64` word at `addr` when `[addr .. addr + 8)` lies within `[read_low .. stack_top)`.
+///
+/// # Arguments
+/// * `addr` - Candidate stack virtual address.
+/// * `read_low` - Inclusive lower stack address bound.
+/// * `stack_top` - Exclusive upper stack address bound.
+///
+/// # Returns
+/// `Some(word)` when `addr` is 8-byte aligned and in bounds, else `None`.
+///
+/// # Safety
+/// Caller must guarantee `[read_low .. stack_top)` spans a pinned readable stack allocation.
+#[must_use]
+pub const unsafe fn read_aligned_stack_u64(
+    addr: usize,
+    read_low: usize,
+    stack_top: usize,
+) -> Option<u64> {
+    if addr.trailing_zeros() >= 3 && addr >= read_low && addr.saturating_add(8) <= stack_top {
+        // SAFETY: `addr .. addr + 8` is 8-byte aligned inside pinned `[read_low .. stack_top)`.
+        Some(unsafe { core::ptr::with_exposed_provenance::<u64>(addr).read() })
+    } else {
+        None
+    }
+}
+
+/// Constructs a [`crate::eh_frame::MachoUnwindModule`] from a mapped 64-bit Mach-O `mach_header_64` pointer and ASLR `slide`.
+///
+/// # Arguments
+/// * `hdr_ptr` - Pointer to at least `4,096` readable header bytes (`NULL` returns `None`).
+/// * `slide` - Signed ASLR virtual-memory slide of the image.
+///
+/// # Returns
+/// `Some(MachoUnwindModule)` if `hdr_ptr` exposes a valid `__TEXT,__unwind_info` section, else `None`.
+///
+/// # Safety
+/// Caller must pass `NULL` or a pointer to at least `4,096` readable bytes (whose slid `__TEXT` sections are mapped when `__unwind_info` is present).
+#[must_use]
+pub unsafe fn macho_unwind_module_from_raw_header(
+    hdr_ptr: *const u8,
+    slide: i64,
+) -> Option<crate::eh_frame::MachoUnwindModule<'static>> {
+    if hdr_ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller guarantees non-null `hdr_ptr` spans at least `4,096` readable header bytes.
+    let hdr_page = unsafe { core::slice::from_raw_parts(hdr_ptr, 4096) };
+    let sec = crate::frametable::parse_macho64_unwind_sections(hdr_page, slide)?;
+    let (uw_addr, uw_len) = sec.unwind_info?;
+    let mh_base_addr = usize::try_from(sec.text_bounds.0).unwrap_or(usize::MAX);
+    let text_end_addr = usize::try_from(sec.text_bounds.1).unwrap_or(usize::MAX);
+    // SAFETY: `__TEXT,__unwind_info` lies inside mapped read-only `__TEXT` segment.
+    let unwind_info_bytes = unsafe {
+        core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u8>(uw_addr), uw_len)
+    };
+    let eh_frame_module = sec.eh_frame.map(|(eh_addr, eh_len)| {
+        // SAFETY: `__TEXT,__eh_frame` lies inside mapped read-only `__TEXT` segment.
+        let eh_bytes = unsafe {
+            core::slice::from_raw_parts(core::ptr::with_exposed_provenance::<u8>(eh_addr), eh_len)
+        };
+        crate::eh_frame::EhFrameModule {
+            hdr_base_addr: eh_addr,
+            hdr_bytes: &[],
+            load_segments: vec![crate::eh_frame::EhModuleSegment {
+                base_addr: eh_addr,
+                bytes: eh_bytes,
+            }],
+        }
+    });
+    Some(crate::eh_frame::MachoUnwindModule {
+        mh_base_addr,
+        text_end_addr,
+        unwind_info_bytes,
+        eh_frame_module,
+    })
+}
+
+/// Apple Darwin 64-bit Mach-O `__TEXT,__unwind_info` (+ `__TEXT,__eh_frame`) virtual stack unwinder.
+#[cfg(target_vendor = "apple")]
+mod macho_unwind {
+    use crate::eh_frame::{DwarfUnwindRegs, MachoCompactUnwindCursor, MachoUnwindModule};
+    use crate::frametable::{FrameUnwindCursor, StackMapArch, UnwoundFrame};
+
+    /// Collects all loaded `dyld` Mach-O images exposing `__TEXT,__unwind_info` in the current process.
+    ///
+    /// # Returns
+    /// Vector of [`MachoUnwindModule`] descriptors.
+    #[must_use]
+    pub(super) fn collect_loaded_macho_unwind_modules() -> Vec<MachoUnwindModule<'static>> {
+        unsafe extern "C" {
+            fn _dyld_image_count() -> u32;
+            fn _dyld_get_image_header(image_index: u32) -> *const u8;
+            fn _dyld_get_image_vmaddr_slide(image_index: u32) -> isize;
+        }
+        // SAFETY: `dyld` image accessors are read-only process metadata queries.
+        let count = unsafe { _dyld_image_count() };
+        let mut modules = Vec::new();
+        for idx in 0..count {
+            // SAFETY: `idx < count` yields a mapped `4 KiB` Mach-O header page (or `NULL`) and VM slide.
+            let m_opt = unsafe {
+                let hdr_ptr = _dyld_get_image_header(idx);
+                let slide = i64::try_from(_dyld_get_image_vmaddr_slide(idx)).unwrap_or(0);
+                super::macho_unwind_module_from_raw_header(hdr_ptr, slide)
+            };
+            if let Some(m) = m_opt {
+                modules.push(m);
+            }
+        }
+        modules
+    }
+
+    /// Virtually unwinds an active or paused Apple Darwin stack range `[low_sp .. stack_top)`.
+    ///
+    /// # Arguments
+    /// * `low_sp` - Lower stack address bound.
+    /// * `stack_top` - Upper stack address bound.
+    ///
+    /// # Returns
+    /// `Some(Vec<UnwoundFrame>)` for real active or paused fiber stacks, or `None` for synthetic buffers.
+    ///
+    /// # Safety
+    /// Caller must ensure `[low_sp .. stack_top)` belongs to a pinned readable stack.
+    pub(super) unsafe fn try_unwind_range(
+        low_sp: usize,
+        stack_top: usize,
+    ) -> Option<Vec<UnwoundFrame>> {
+        let modules = collect_loaded_macho_unwind_modules();
+        let host_arch = StackMapArch::current_host();
+        let (seed, read_low, mc_addr_opt) =
+            if let Some((mc, mc_addr)) = crate::arch::lookup_paused_context_entry_by_sp(low_sp) {
+                (
+                    DwarfUnwindRegs::from_machine_context_for_arch(host_arch, &mc),
+                    low_sp,
+                    mc_addr,
+                )
+            } else {
+                #[cfg(target_arch = "aarch64")]
+                let (live_seed, stack_ptr) = {
+                    let (cur_pc, sp_v, fp_v, lr_v): (u64, usize, usize, u64);
+                    // SAFETY: Side-effect-free read of `pc`, `sp`, `x29`, and `x30`.
+                    unsafe {
+                        core::arch::asm!(
+                            "adr {pc}, .",
+                            "mov {sp}, sp",
+                            "mov {fp}, x29",
+                            "mov {lr}, x30",
+                            pc = out(reg) cur_pc,
+                            sp = out(reg) sp_v,
+                            fp = out(reg) fp_v,
+                            lr = out(reg) lr_v,
+                            options(nomem, nostack, preserves_flags),
+                        );
+                    }
+                    (
+                        DwarfUnwindRegs::from_live_seed(host_arch, cur_pc, sp_v, fp_v, lr_v),
+                        sp_v,
+                    )
+                };
+                #[cfg(target_arch = "x86_64")]
+                let (live_seed, stack_ptr) = {
+                    let (cur_pc, sp_v, fp_v): (u64, usize, usize);
+                    // SAFETY: Side-effect-free read of `rip`, `rsp`, and `rbp`.
+                    unsafe {
+                        core::arch::asm!(
+                            "lea {pc}, [rip + 0]",
+                            "mov {sp}, rsp",
+                            "mov {fp}, rbp",
+                            pc = out(reg) cur_pc,
+                            sp = out(reg) sp_v,
+                            fp = out(reg) fp_v,
+                            options(nomem, nostack, preserves_flags),
+                        );
+                    }
+                    (
+                        DwarfUnwindRegs::from_live_seed(host_arch, cur_pc, sp_v, fp_v, 0),
+                        sp_v,
+                    )
+                };
+                let is_active_thread_stack = low_sp < stack_top
+                    && stack_ptr < stack_top
+                    && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
+                    && (stack_ptr >= low_sp || low_sp.saturating_sub(stack_ptr) <= 64 * 1024);
+                if !is_active_thread_stack {
+                    return None;
+                }
+                (live_seed, stack_ptr, None)
+            };
+
+        // SAFETY: `[read_low .. stack_top)` is a pinned readable stack range.
+        let read_stack_u64 =
+            |addr: usize| unsafe { super::read_aligned_stack_u64(addr, read_low, stack_top) };
+        let mut cursor = MachoCompactUnwindCursor::with_paused_mc_addr(
+            &modules,
+            seed,
+            (read_low, stack_top),
+            mc_addr_opt,
+            &read_stack_u64,
+        )
+        .with_fp_record_fallback();
+        let mut frames = Vec::new();
+        while let Some(frame) = cursor.next_frame() {
+            if frame.call_sp > low_sp {
+                frames.push(frame);
+            }
+        }
+        (!frames.is_empty()).then_some(frames)
+    }
+}
+
+/// Unwinds up to `max_frames` return-PC words from `[low_sp .. stack_top)` using the host OS unwind
+/// tables (Mach-O `__unwind_info`+`__eh_frame`, ELF `.eh_frame`, or Windows `.pdata`).
+///
+/// # Arguments
+/// * `low_sp` - Lower stack address bound.
+/// * `stack_top` - Upper stack address bound.
+/// * `max_frames` - Maximum number of 63-bit-safe return PCs to collect.
+///
+/// # Returns
+/// Vector of unwound return PCs (`empty` if `max_frames == 0` or `[low_sp .. stack_top)` has no host unwind entries).
+///
+/// # Safety
+/// Caller must ensure `[low_sp .. stack_top)` belongs to a readable live or paused thread/fiber stack.
+#[must_use]
+pub unsafe fn unwind_host_stack_pcs(
+    low_sp: usize,
+    stack_top: usize,
+    max_frames: usize,
+) -> Vec<u64> {
+    if max_frames == 0 || low_sp >= stack_top {
+        return Vec::new();
+    }
+    #[cfg(any(unix, windows))]
+    let mut pcs = Vec::new();
+    #[cfg(not(any(unix, windows)))]
+    let pcs = {
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        Vec::new()
+    };
+    #[cfg(target_vendor = "apple")]
+    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
+    if let Some(frames) = unsafe { macho_unwind::try_unwind_range(low_sp, stack_top) } {
+        pcs.extend(
+            frames
+                .into_iter()
+                .take(max_frames)
+                .map(|f| (f.return_pc & 0x3FFF_FFFF_FFFF_FFFF).max(1)),
+        );
+    }
+    #[cfg(all(unix, not(target_vendor = "apple")))]
+    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
+    if let Some(frames) = unsafe { elf_unwind::try_unwind_range(low_sp, stack_top) } {
+        pcs.extend(
+            frames
+                .into_iter()
+                .take(max_frames)
+                .map(|f| (f.return_pc & 0x3FFF_FFFF_FFFF_FFFF).max(1)),
+        );
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
+    if let Some(mut cur) = unsafe {
+        Win64VirtualUnwindCursor::try_from_range_with_backend(
+            low_sp,
+            stack_top,
+            win64_ntdll::host_backend(),
+        )
+    } {
+        while pcs.len() < max_frames
+            && let Some(f) = cur.next_frame()
+        {
+            let clean = f.return_pc & 0x3FFF_FFFF_FFFF_FFFF;
+            if clean != 0 {
+                pcs.push(clean);
+            }
+        }
+    }
+    #[cfg(all(windows, target_arch = "aarch64"))]
+    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
+    if let Some(mut cur) =
+        unsafe { win_arm64_unwind::WinArm64VirtualUnwindCursor::try_from_range(low_sp, stack_top) }
+    {
+        while pcs.len() < max_frames
+            && let Some(f) = cur.next_frame()
+        {
+            let clean = f.return_pc & 0x3FFF_FFFF_FFFF_FFFF;
+            if clean != 0 {
+                pcs.push(clean);
+            }
+        }
+    }
+    pcs
 }
 
 /// Compact flat registry indexing all `@olang_frametable_*` and `.llvm_stackmaps` descriptors by `return_pc`.
@@ -1101,6 +1545,27 @@ impl FrametableRegistry {
         self.derived_pairs.get(start..end).unwrap_or(&[])
     }
 
+    /// Ensures the flat call-site index is sorted and deduplicated by `return_pc`.
+    fn ensure_sites_sorted(&self) {
+        let already_sorted = self
+            .entries
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .sort_state
+            == IndexSortState::Sorted;
+        if !already_sorted {
+            let mut wguard = self
+                .entries
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // Reverse before stable sort + dedup so the most recently appended entry wins on duplicate `return_pc`.
+            wguard.sites.reverse();
+            wguard.sites.sort_by_key(|e| e.return_pc);
+            wguard.sites.dedup_by_key(|e| e.return_pc);
+            wguard.sort_state = IndexSortState::Sorted;
+        }
+    }
+
     /// Executes `f` against the sorted, deduplicated [`CompactCallSiteEntry`] slice, sorting once lazily if [`IndexSortState::Unsorted`].
     ///
     /// # Arguments
@@ -1112,25 +1577,12 @@ impl FrametableRegistry {
         &self,
         f: F,
     ) -> R {
-        {
-            let rguard = self
-                .entries
-                .read()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if rguard.sort_state == IndexSortState::Sorted {
-                return f(&rguard.sites, rguard.arch);
-            }
-        }
-        let mut wguard = self
+        self.ensure_sites_sorted();
+        let rguard = self
             .entries
-            .write()
+            .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Reverse before stable sort + dedup so the most recently appended entry wins on duplicate `return_pc`.
-        wguard.sites.reverse();
-        wguard.sites.sort_by_key(|e| e.return_pc);
-        wguard.sites.dedup_by_key(|e| e.return_pc);
-        wguard.sort_state = IndexSortState::Sorted;
-        f(&wguard.sites, wguard.arch)
+        f(&rguard.sites, rguard.arch)
     }
 
     /// Binary-searches `sites` for `return_pc` in $O(\log N)$ time.
@@ -1351,6 +1803,15 @@ impl FrametableRegistry {
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .arch;
+        self.register_call_site_record_for_arch(rec, arch);
+    }
+
+    /// Registers a single decoded [`CallSiteRecord`] using `arch`'s callee-saved register ABI.
+    ///
+    /// # Arguments
+    /// * `rec` - Decoded LLVM `StackMap` v3 [`CallSiteRecord`].
+    /// * `arch` - Target [`StackMapArch`] governing `rec.callee_saved_live_outs`.
+    pub fn register_call_site_record_for_arch(&mut self, rec: &CallSiteRecord, arch: StackMapArch) {
         self.append_compact_call_site(
             rec.return_pc,
             rec.frame_size_bytes,
@@ -1518,10 +1979,10 @@ impl FrametableRegistry {
                 slot_addr,
             } in ctx.saved_csrs
             {
+                let in_stack = slot_addr >= low && slot_addr.saturating_add(8) <= high;
                 if (arch.encode_csr_mask(&[dwarf_reg]) & entry.csr_mask) != 0
                     && slot_addr.trailing_zeros() >= 3
-                    && slot_addr >= low
-                    && slot_addr.saturating_add(8) <= high
+                    && (in_stack || crate::arch::is_paused_context_word_slot(low, slot_addr))
                 {
                     out_slots.push(core::ptr::with_exposed_provenance_mut::<u64>(slot_addr));
                 }
@@ -1597,6 +2058,42 @@ impl FrametableRegistry {
         });
     }
 
+    /// Collects stack and CSR root slots across a pre-unwound `frames` vector against pre-sorted `sites`.
+    ///
+    /// # Arguments
+    /// * `sites` - Return-PC-sorted [`CompactCallSiteEntry`] slice.
+    /// * `frames` - Virtually unwound [`UnwoundFrame`] records.
+    /// * `arch` - Target [`StackMapArch`] governing DWARF register numbers.
+    /// * `out_slots` - Output vector receiving writable `*mut u64` root slot addresses.
+    /// * `out_derived` - Output vector receiving derived interior pointer fixup descriptors.
+    ///
+    /// # Safety
+    /// Caller must ensure every `frame.stack_bounds` spans a pinned readable/writable stack.
+    #[cfg(not(target_family = "wasm"))]
+    unsafe fn collect_unwound_frames_in_sorted(
+        &self,
+        sites: &[CompactCallSiteEntry],
+        frames: &[UnwoundFrame],
+        arch: StackMapArch,
+        out_slots: &mut Vec<*mut u64>,
+        out_derived: &mut Vec<DerivedPointerFixup>,
+    ) {
+        for frame in frames {
+            if let Some(entry) = Self::find_site_in_sorted(sites, frame.return_pc) {
+                let ctx = FrameSlotContext {
+                    call_sp: frame.call_sp,
+                    base_fp: frame.frame_fp,
+                    stack_bounds: frame.stack_bounds,
+                    saved_csrs: &frame.saved_csr_slots,
+                };
+                // SAFETY: `frame.stack_bounds` spans the pinned `[read_low .. stack_top)` stack.
+                unsafe {
+                    self.collect_entry_slots_for_frame(entry, arch, &ctx, out_slots, out_derived);
+                }
+            }
+        }
+    }
+
     /// Walks native thread and fiber stack `(low_sp, stack_top)` ranges using binary search over
     /// the lazily sorted [`CompactCallSiteEntry`] index, collecting `*mut u64` root slots and [`DerivedPointerFixup`]s.
     ///
@@ -1662,31 +2159,40 @@ impl FrametableRegistry {
                         continue;
                     }
                 }
-                #[cfg(all(unix, not(target_vendor = "apple"), target_arch = "aarch64"))]
+                #[cfg(all(unix, not(target_vendor = "apple")))]
                 {
-                    // SAFETY: `[low_sp .. stack_top)` is a pinned native or continuation stack on Linux `aarch64`.
+                    // SAFETY: `[low_sp .. stack_top)` is a pinned native or continuation stack on ELF Unix.
                     if let Some(elf_frames) =
-                        unsafe { elf_aarch64_unwind::try_unwind_range(low_sp, stack_top) }
+                        unsafe { elf_unwind::try_unwind_range(low_sp, stack_top) }
                     {
-                        for frame in elf_frames {
-                            if let Some(entry) = Self::find_site_in_sorted(sites, frame.return_pc) {
-                                let ctx = FrameSlotContext {
-                                    call_sp: frame.call_sp,
-                                    base_fp: frame.frame_fp,
-                                    stack_bounds: frame.stack_bounds,
-                                    saved_csrs: &frame.saved_csr_slots,
-                                };
-                                // SAFETY: `frame.stack_bounds` spans the pinned `[read_low .. stack_top)` stack.
-                                unsafe {
-                                    self.collect_entry_slots_for_frame(
-                                        entry,
-                                        arch,
-                                        &ctx,
-                                        out_slots,
-                                        out_derived,
-                                    );
-                                }
-                            }
+                        // SAFETY: `elf_frames` belong to pinned `[low_sp .. stack_top)`.
+                        unsafe {
+                            self.collect_unwound_frames_in_sorted(
+                                sites,
+                                &elf_frames,
+                                arch,
+                                out_slots,
+                                out_derived,
+                            );
+                        }
+                        continue;
+                    }
+                }
+                #[cfg(target_vendor = "apple")]
+                {
+                    // SAFETY: `[low_sp .. stack_top)` is a pinned native or continuation stack on Apple Darwin.
+                    if let Some(macho_frames) =
+                        unsafe { macho_unwind::try_unwind_range(low_sp, stack_top) }
+                    {
+                        // SAFETY: `macho_frames` belong to pinned `[low_sp .. stack_top)`.
+                        unsafe {
+                            self.collect_unwound_frames_in_sorted(
+                                sites,
+                                &macho_frames,
+                                arch,
+                                out_slots,
+                                out_derived,
+                            );
                         }
                         continue;
                     }
@@ -1726,6 +2232,15 @@ impl FrametableRegistry {
         out_derived: &mut Vec<DerivedPointerFixup>,
     ) {
         let (low_sp, stack_top) = bounds;
+        let mut paused_mc_csrs = Vec::new();
+        if let Some(mc_addr) = crate::arch::lookup_paused_context_mut_addr_by_sp(low_sp) {
+            for &(dwarf_reg, word_idx) in arch.machine_context_gpr_csr_words() {
+                paused_mc_csrs.push(SavedCsrSlot {
+                    dwarf_reg,
+                    slot_addr: mc_addr.saturating_add(word_idx.saturating_mul(8)),
+                });
+            }
+        }
         let mut cursor = low_sp.saturating_add(7) & !7_usize;
         while cursor.saturating_add(8) <= stack_top {
             let pc_ptr = core::ptr::with_exposed_provenance::<u64>(cursor);
@@ -1749,7 +2264,7 @@ impl FrametableRegistry {
                     call_sp,
                     base_fp,
                     stack_bounds: (low_sp, stack_top),
-                    saved_csrs: &[],
+                    saved_csrs: &paused_mc_csrs,
                 };
                 // SAFETY: `(low_sp, stack_top)` is a pinned mutator or continuation stack.
                 unsafe {
@@ -1860,6 +2375,65 @@ impl FrametableRegistry {
         self.with_sorted_sites(|sites, _| {
             // SAFETY: Caller upholds `[min_addr .. stack_top)` stack readability invariant.
             unsafe { Self::bridge_foreign_fp_chain_sorted(sites, initial_fp, min_addr, stack_top) }
+        })
+    }
+
+    /// Walks `[low_sp .. stack_top)` by registered `StackMap` / frametable `frame_size_bytes` steps,
+    /// collecting up to `max_frames` 63-bit-safe return PCs without requiring frame pointers (`-fomit-frame-pointer`).
+    ///
+    /// # Arguments
+    /// * `low_sp` - Lower stack address bound.
+    /// * `stack_top` - Upper stack address bound.
+    /// * `arch` - Target [`StackMapArch`] governing return-address frame offsets.
+    /// * `max_frames` - Maximum number of return PCs to collect.
+    ///
+    /// # Returns
+    /// Vector of matched return-PC words in inner-to-outer call order.
+    ///
+    /// # Safety
+    /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
+    #[must_use]
+    pub unsafe fn walk_return_pcs_by_sp_frame_size(
+        &self,
+        low_sp: usize,
+        stack_top: usize,
+        arch: StackMapArch,
+        max_frames: usize,
+    ) -> Vec<u64> {
+        if max_frames == 0 || low_sp >= stack_top {
+            return Vec::new();
+        }
+        self.with_sorted_sites(|sites, _| {
+            let mut pcs = Vec::new();
+            let mut cursor = low_sp.saturating_add(7) & !7_usize;
+            while pcs.len() < max_frames && cursor.saturating_add(8) <= stack_top {
+                // SAFETY: `cursor .. cursor + 8` lies within pinned `[low_sp .. stack_top)`.
+                let candidate_pc =
+                    unsafe { core::ptr::with_exposed_provenance::<u64>(cursor).read() };
+                if let Some(entry) = Self::find_site_in_sorted(sites, candidate_pc) {
+                    let clean_pc = candidate_pc & 0x3FFF_FFFF_FFFF_FFFF;
+                    if clean_pc != 0 {
+                        pcs.push(clean_pc);
+                    }
+                    let call_sp = cursor.saturating_add(8);
+                    let fsize = usize::try_from(entry.frame_size_bytes).unwrap_or(0);
+                    let next_pc_slot = match arch {
+                        StackMapArch::Aarch64 | StackMapArch::Riscv64 => {
+                            call_sp.saturating_add(fsize.saturating_sub(8))
+                        }
+                        StackMapArch::X86_64
+                        | StackMapArch::X86_64Win64
+                        | StackMapArch::S390x
+                        | StackMapArch::Ppc64le
+                        | StackMapArch::Wasm32
+                        | StackMapArch::Wasm64 => call_sp.saturating_add(fsize),
+                    };
+                    cursor = next_pc_slot.max(cursor.saturating_add(8));
+                } else {
+                    cursor = cursor.saturating_add(8);
+                }
+            }
+            pcs
         })
     }
 
@@ -2158,8 +2732,10 @@ pub unsafe fn collect_c_local_roots(
 pub struct GlobalRootSet {
     /// Registered `*mut u64` global root addresses scanned on every minor & major GC.
     roots: BTreeSet<usize>,
-    /// Registered generational global root addresses scanned on major GC (and minor GC when young).
+    /// All registered generational global root addresses scanned on major GC and compaction.
     generational_roots: BTreeSet<usize>,
+    /// Subset of `generational_roots` dirtied with potentially young values since the last minor GC.
+    dirty_generational_roots: Mutex<BTreeSet<usize>>,
 }
 
 impl GlobalRootSet {
@@ -2199,7 +2775,7 @@ impl GlobalRootSet {
         self.roots.remove(&slot_ptr.expose_provenance());
     }
 
-    /// Registers a generational global root `slot_ptr` (`caml_register_generational_global_root`).
+    /// Registers a generational global root `slot_ptr` and marks it initially dirty for the next minor GC.
     ///
     /// # Arguments
     /// * `slot_ptr` - Address of a generational C global `value` variable.
@@ -2207,6 +2783,20 @@ impl GlobalRootSet {
     /// # Errors
     /// Returns [`OlangError::RuntimeFault`] if `slot_ptr` is null or misaligned.
     pub fn register_generational(&mut self, slot_ptr: *mut u64) -> OlangResult<()> {
+        self.register_generational_clean(slot_ptr)?;
+        self.mark_generational_dirty(slot_ptr);
+        Ok(())
+    }
+
+    /// Registers a generational global root `slot_ptr` whose current value is already known to be
+    /// an immediate or major-heap block (so minor GC skips it until dirtied via `caml_modify_generational_global_root`).
+    ///
+    /// # Arguments
+    /// * `slot_ptr` - Address of a generational C global `value` variable.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::RuntimeFault`] if `slot_ptr` is null or misaligned.
+    pub fn register_generational_clean(&mut self, slot_ptr: *mut u64) -> OlangResult<()> {
         let addr = slot_ptr.expose_provenance();
         if addr == 0 || (addr & 7) != 0 {
             return Err(OlangError::RuntimeFault {
@@ -2218,16 +2808,73 @@ impl GlobalRootSet {
         Ok(())
     }
 
-    /// Removes `slot_ptr` from the generational global root set.
+    /// Marks a registered generational global root `slot_ptr` dirty so the next minor GC scans and promotes it.
+    ///
+    /// # Arguments
+    /// * `slot_ptr` - Registered generational global root address updated with a potentially young block.
+    pub fn mark_generational_dirty(&self, slot_ptr: *mut u64) {
+        let addr = slot_ptr.expose_provenance();
+        if self.generational_roots.contains(&addr) {
+            self.dirty_generational_roots
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(addr);
+        }
+    }
+
+    /// Returns the number of generational global roots currently marked dirty for minor GC scanning.
+    ///
+    /// # Returns
+    /// Count of dirty generational global root slots.
+    #[must_use]
+    pub fn dirty_generational_count(&self) -> usize {
+        self.dirty_generational_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Clears the dirty generational global root set after a minor GC promotes all young values.
+    pub fn clear_dirty_generational(&self) {
+        self.dirty_generational_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+
+    /// Removes `slot_ptr` from the generational global root set (and dirty set, if present).
     ///
     /// # Arguments
     /// * `slot_ptr` - Previously registered address.
     pub fn remove_generational(&mut self, slot_ptr: *mut u64) {
-        self.generational_roots
-            .remove(&slot_ptr.expose_provenance());
+        let addr = slot_ptr.expose_provenance();
+        self.generational_roots.remove(&addr);
+        self.dirty_generational_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&addr);
     }
 
-    /// Appends all registered global and generational root `*mut u64` pointers into `out_slots`.
+    /// Appends all non-generational global roots plus **only dirtied** generational global roots into `out_slots`
+    /// for $O(|\text{roots}| + |\text{dirty}|)$ minor GC root scanning.
+    ///
+    /// # Arguments
+    /// * `out_slots` - Destination root pointer vector.
+    pub fn collect_minor_slots(&self, out_slots: &mut Vec<*mut u64>) {
+        for &addr in &self.roots {
+            out_slots.push(std::ptr::with_exposed_provenance_mut::<u64>(addr));
+        }
+        let dirty = self
+            .dirty_generational_roots
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for &addr in dirty.iter() {
+            out_slots.push(std::ptr::with_exposed_provenance_mut::<u64>(addr));
+        }
+    }
+
+    /// Appends all registered global and generational root `*mut u64` pointers into `out_slots`
+    /// (used by Major GC and evacuating `Gc.compact`).
     ///
     /// # Arguments
     /// * `out_slots` - Destination root pointer vector.
@@ -2241,63 +2888,166 @@ impl GlobalRootSet {
     }
 }
 
-/// Per-domain major-to-minor generational `caml_modify` remembered set.
-#[derive(Debug, Default)]
-pub struct RememberedSet {
-    /// Deduplicated set of major-heap field addresses (`*mut u64`) pointing into the minor arena.
-    major_field_addrs: BTreeSet<usize>,
+/// Default preallocated slot capacity for a domain's [`DomainRefTable`] (`1,024` `*mut u64` entries).
+pub const DEFAULT_REF_TABLE_CAPACITY: usize = 1024;
+
+/// Cache-friendly, flat preallocated per-domain reference table recording major-to-young and
+/// atomic-to-young `*mut u64` field addresses in $O(1)$ time with zero per-insert heap allocations.
+#[derive(Debug)]
+pub struct DomainRefTable {
+    /// Contiguous preallocated buffer of mutated major/atomic `*mut u64` field slots.
+    slots: Vec<*mut u64>,
 }
 
-impl RememberedSet {
-    /// Creates an empty [`RememberedSet`].
+// SAFETY: `DomainRefTable` slot pointers are mutated exclusively by the owning domain or drained during STW minor GC.
+unsafe impl Send for DomainRefTable {}
+// SAFETY: Shared references to `DomainRefTable` do not mutate underlying slot pointers.
+unsafe impl Sync for DomainRefTable {}
+
+impl Default for DomainRefTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DomainRefTable {
+    /// Creates an empty [`DomainRefTable`] preallocated with [`DEFAULT_REF_TABLE_CAPACITY`] slots.
     ///
     /// # Returns
-    /// Fresh [`RememberedSet`].
+    /// Preallocated [`DomainRefTable`].
     #[must_use]
     pub fn new() -> Self {
-        Self::default()
+        Self::with_capacity(DEFAULT_REF_TABLE_CAPACITY)
     }
 
-    /// Inserts `field_ptr` into the remembered set.
+    /// Creates an empty [`DomainRefTable`] preallocated with `capacity` `*mut u64` slots.
     ///
     /// # Arguments
-    /// * `field_ptr` - Address of a mutated major-heap field holding a minor-heap pointer.
-    pub fn insert(&mut self, field_ptr: *mut u64) {
-        self.major_field_addrs.insert(field_ptr.expose_provenance());
-    }
-
-    /// Returns the number of tracked major-to-minor field slots.
+    /// * `capacity` - Initial contiguous slot capacity.
     ///
     /// # Returns
-    /// Tracked slot count.
+    /// Preallocated [`DomainRefTable`].
     #[must_use]
-    pub fn len(&self) -> usize {
-        self.major_field_addrs.len()
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            slots: Vec::with_capacity(capacity),
+        }
     }
 
-    /// Returns `true` if no major-to-minor pointers are currently recorded.
+    /// Appends `field_ptr` to the domain's reference table in $O(1)$ amortized time.
+    ///
+    /// # Arguments
+    /// * `field_ptr` - Address of a mutated major-heap or atomic field holding a minor-heap pointer.
+    #[inline]
+    pub fn insert(&mut self, field_ptr: *mut u64) {
+        self.slots.push(field_ptr);
+    }
+
+    /// Returns the number of recorded major-to-young / atomic-to-young field slots.
+    ///
+    /// # Returns
+    /// Recorded slot count.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns the currently allocated contiguous slot capacity of this [`DomainRefTable`].
+    ///
+    /// # Returns
+    /// Preallocated capacity in `*mut u64` slots.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.slots.capacity()
+    }
+
+    /// Returns `true` if no major-to-young or atomic-to-young pointers are currently recorded.
     ///
     /// # Returns
     /// `true` when empty.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.major_field_addrs.is_empty()
+    pub const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
     }
 
-    /// Clears all entries after minor GC promotion completes.
+    /// Clears all recorded entries after minor GC promotion while retaining preallocated buffer capacity.
     pub fn clear(&mut self) {
-        self.major_field_addrs.clear();
+        self.slots.clear();
     }
 
-    /// Appends all tracked `*mut u64` major field slots into `out_slots`.
+    /// Appends all recorded `*mut u64` major/atomic field slots into `out_slots`.
     ///
     /// # Arguments
     /// * `out_slots` - Destination root pointer vector.
     pub fn collect_slots(&self, out_slots: &mut Vec<*mut u64>) {
-        for &addr in &self.major_field_addrs {
-            out_slots.push(std::ptr::with_exposed_provenance_mut::<u64>(addr));
+        out_slots.extend_from_slice(&self.slots);
+    }
+}
+
+/// Backward-compatible alias mapping [`RememberedSet`] to the flat preallocated [`DomainRefTable`].
+pub type RememberedSet = DomainRefTable;
+
+/// Snapshot of a single domain's live minor bump-allocation interval `[floor_addr, end_addr)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YoungNurseryBounds {
+    /// Lowest live first-field word address (`young_ptr + 8`).
+    pub floor_addr: usize,
+    /// One-past-highest word address (`young_end`).
+    pub end_addr: usize,
+}
+
+impl YoungNurseryBounds {
+    /// Captures the live allocated young block range `[young_ptr + 8, young_end)` of `domain_state`.
+    ///
+    /// # Arguments
+    /// * `domain_state` - Inspected [`CamlDomainState`].
+    ///
+    /// # Returns
+    /// Corresponding [`YoungNurseryBounds`].
+    #[must_use]
+    pub fn from_domain_state(domain_state: &CamlDomainState) -> Self {
+        Self {
+            floor_addr: domain_state.young_ptr.addr().saturating_add(8),
+            end_addr: domain_state.young_end.addr(),
         }
     }
+
+    /// Tests whether `val` is a heap block pointer strictly inside `[self.floor_addr, self.end_addr)`.
+    ///
+    /// # Arguments
+    /// * `val` - Candidate [`RuntimeValue`].
+    ///
+    /// # Returns
+    /// `true` iff `val.is_block()` and its address lies in `[floor_addr, end_addr)`.
+    #[must_use]
+    #[inline]
+    pub fn contains_value(self, val: RuntimeValue) -> bool {
+        if !val.is_block() {
+            return false;
+        }
+        let addr = usize::try_from(val.raw()).unwrap_or(0);
+        self.floor_addr <= addr && addr < self.end_addr
+    }
+}
+
+/// Tests whether `val` lies inside any active domain nursery in `nurseries`.
+///
+/// # Arguments
+/// * `nurseries` - Slice of active domain [`YoungNurseryBounds`].
+/// * `val` - Candidate [`RuntimeValue`].
+///
+/// # Returns
+/// `true` if `val` is a young block in at least one nursery in `nurseries`.
+#[must_use]
+#[inline]
+pub fn is_young_in_nurseries(nurseries: &[YoungNurseryBounds], val: RuntimeValue) -> bool {
+    if !val.is_block() {
+        return false;
+    }
+    let addr = usize::try_from(val.raw()).unwrap_or(0);
+    nurseries
+        .iter()
+        .any(|b| b.floor_addr <= addr && addr < b.end_addr)
 }
 
 /// Tests whether `val` points into `domain_state`'s live allocated minor bump region `[young_ptr + 8, young_end)`.
@@ -2530,12 +3280,101 @@ impl<M: OsMemoryPort> MinorPromotionSink for MajorHeap<M> {
     }
 }
 
-/// Promotes a single young block (resolving `Infix_tag` interior pointers and `Forward_tag` chains)
-/// into `sink`, installing a forwarding header (`GcColor::Three`) in the minor copy and pushing
-/// newly allocated scannable major blocks onto `promotion_queue`.
+/// Atomically claims and evacuates a non-zero non-`Infix` young block `resolved` (`GcColor::Zero -> One -> Three`)
+/// so parallel STW minor-GC workers racing on a shared young block promote it at most once.
 ///
 /// # Arguments
-/// * `domain_state` - Owning [`CamlDomainState`].
+/// * `cache` - Promoting worker's [`crate::gc_slab::DomainMajorSlabCache`].
+/// * `sink` - Destination [`MinorPromotionSink`].
+/// * `promotion_queue` - Worker-local Cheney worklist of newly promoted scannable major blocks.
+/// * `stats` - Worker-local [`MinorGcStats`] updated on winning promotion.
+/// * `resolved` - Young non-`Infix`, non-`Forward` block with `wosize >= 1`.
+///
+/// # Returns
+/// Promoted major-heap [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on malformed block headers or major-heap OOM.
+///
+/// # Safety
+/// Caller must ensure `resolved` points to a valid live young block inside a paused mutator nursery.
+unsafe fn atomic_claim_or_follow_young_block<S: MinorPromotionSink>(
+    cache: &mut crate::gc_slab::DomainMajorSlabCache,
+    sink: &mut S,
+    promotion_queue: &mut Vec<RuntimeValue>,
+    stats: &mut MinorGcStats,
+    resolved: RuntimeValue,
+) -> OlangResult<RuntimeValue> {
+    let src_ptr = resolved.as_block_ptr()?;
+    // SAFETY: `resolved` is a live young block with header at `src_ptr.sub(1)` and `wosize >= 1` at `src_ptr`.
+    let hdr_atomic = unsafe { AtomicU64::from_ptr(src_ptr.sub(1)) };
+    // SAFETY: `src_ptr` is 8-byte-aligned field 0 of `resolved`.
+    let field0_atomic = unsafe { AtomicU64::from_ptr(src_ptr) };
+
+    loop {
+        let raw_hdr = hdr_atomic.load(Ordering::Acquire);
+        let hdr = DecodedHeader::from_raw(raw_hdr);
+        match hdr.color {
+            GcColor::Three => {
+                return Ok(RuntimeValue::from_raw(
+                    field0_atomic.load(Ordering::Acquire),
+                ));
+            }
+            GcColor::One => {
+                core::hint::spin_loop();
+            }
+            GcColor::Zero | GcColor::Two => {
+                let claiming_hdr = hdr.with_color_raw(GcColor::One);
+                if hdr_atomic
+                    .compare_exchange(raw_hdr, claiming_hdr, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+                {
+                    continue;
+                }
+                let wosize = Wosize::new(hdr.wosize_words)?;
+                let major_copy = match sink.alloc_promoted_block(cache, wosize, hdr.tag) {
+                    Ok(blk) => blk,
+                    Err(err) => {
+                        hdr_atomic.store(raw_hdr, Ordering::Release);
+                        return Err(err);
+                    }
+                };
+                let dst_ptr = major_copy.as_block_ptr()?;
+                let words_usize = usize::try_from(hdr.wosize_words).unwrap_or(0);
+                // SAFETY: Winning worker holds exclusive `GcColor::One` claim over `src_ptr[0..words_usize]`.
+                unsafe {
+                    match words_usize {
+                        1 => dst_ptr.write(src_ptr.read()),
+                        2 => {
+                            dst_ptr.write(src_ptr.read());
+                            dst_ptr.add(1).write(src_ptr.add(1).read());
+                        }
+                        3 => {
+                            dst_ptr.write(src_ptr.read());
+                            dst_ptr.add(1).write(src_ptr.add(1).read());
+                            dst_ptr.add(2).write(src_ptr.add(2).read());
+                        }
+                        _ => core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, words_usize),
+                    }
+                }
+                field0_atomic.store(major_copy.raw(), Ordering::Release);
+                hdr_atomic.store(hdr.with_color_raw(GcColor::Three), Ordering::Release);
+                stats.promoted_words = stats.promoted_words.saturating_add(hdr.wosize_words);
+                if hdr.is_scannable() {
+                    promotion_queue.push(major_copy);
+                }
+                return Ok(major_copy);
+            }
+        }
+    }
+}
+
+/// Promotes a single young block residing in any nursery of `nurseries` (resolving `Infix_tag`
+/// interior pointers and `Forward_tag` chains) into `sink` using lock-free atomic header CAS.
+///
+/// # Arguments
+/// * `nurseries` - Active domain [`YoungNurseryBounds`] intervals participating in this minor GC.
+/// * `cache` - Promoting worker's [`crate::gc_slab::DomainMajorSlabCache`].
 /// * `sink` - Destination [`MinorPromotionSink`].
 /// * `promotion_queue` - Cheney-style worklist of newly promoted scannable major blocks.
 /// * `stats` - Updated [`MinorGcStats`].
@@ -2548,25 +3387,26 @@ impl<M: OsMemoryPort> MinorPromotionSink for MajorHeap<M> {
 /// Returns [`OlangError::RuntimeFault`] on malformed headers or major-heap OOM.
 ///
 /// # Safety
-/// Caller must ensure `candidate` is a valid live [`RuntimeValue`].
-unsafe fn evacuate_value<S: MinorPromotionSink>(
-    domain_state: &mut CamlDomainState,
+/// Caller must ensure `candidate` is a valid live [`RuntimeValue`] while all nurseries are paused at STW.
+pub unsafe fn evacuate_value_in_nurseries<S: MinorPromotionSink>(
+    nurseries: &[YoungNurseryBounds],
+    cache: &mut crate::gc_slab::DomainMajorSlabCache,
     sink: &mut S,
     promotion_queue: &mut Vec<RuntimeValue>,
     stats: &mut MinorGcStats,
     candidate: RuntimeValue,
 ) -> OlangResult<RuntimeValue> {
-    if !is_young_block(domain_state, candidate) {
+    if !is_young_in_nurseries(nurseries, candidate) {
         return Ok(candidate);
     }
     // Shortcut `Forward_tag (250)` chains before copying so wrapper blocks are not needlessly promoted!
-    // SAFETY: `candidate` lies inside `[young_start, young_end)`.
+    // SAFETY: `candidate` lies inside a paused young nursery.
     let resolved = unsafe { candidate.shortcut_forward()? };
-    if !is_young_block(domain_state, resolved) {
+    if !is_young_in_nurseries(nurseries, resolved) {
         return Ok(resolved);
     }
 
-    // SAFETY: `resolved` lies inside `[young_start, young_end)`.
+    // SAFETY: `resolved` lies inside a paused young nursery; `wosize` and `tag` bits are immutable during minor GC.
     let hdr = unsafe { resolved.read_header()? };
     if hdr.wosize_words == 0 {
         return Ok(RuntimeValue::atom(hdr.tag));
@@ -2578,8 +3418,16 @@ unsafe fn evacuate_value<S: MinorPromotionSink>(
         // SAFETY: Valid `Infix_tag` points inside its enclosing `Closure_tag` block in the minor heap.
         let parent_young = unsafe { resolved.resolve_enclosing_closure()? };
         // SAFETY: `parent_young` is a live `Closure_tag` block in the minor heap.
-        let parent_major =
-            unsafe { evacuate_value(domain_state, sink, promotion_queue, stats, parent_young)? };
+        let parent_major = unsafe {
+            evacuate_value_in_nurseries(
+                nurseries,
+                cache,
+                sink,
+                promotion_queue,
+                stats,
+                parent_young,
+            )?
+        };
         let parent_major_ptr = parent_major.as_block_ptr()?;
         // SAFETY: Promoted `Closure_tag` has identical `wosize`, so `parent_major_ptr.add(offset_words)`
         // points to the exact corresponding `Infix_tag` interior closure inside `parent_major`.
@@ -2587,49 +3435,88 @@ unsafe fn evacuate_value<S: MinorPromotionSink>(
         return RuntimeValue::from_block_ptr(infix_major_ptr);
     }
 
-    // Check if `resolved` was already evacuated (`GcColor::Three` marks a forwarding pointer in `field 0`).
-    if hdr.color == GcColor::Three {
-        let ptr = resolved.as_block_ptr()?;
-        // SAFETY: Forwarding pointer was stored at `ptr[0]` when `resolved` was first evacuated.
-        let forwarded_addr = unsafe { ptr.read() };
-        return Ok(RuntimeValue::from_raw(forwarded_addr));
-    }
+    // SAFETY: `resolved` is a live young non-`Infix` block with `wosize >= 1`.
+    unsafe { atomic_claim_or_follow_young_block(cache, sink, promotion_queue, stats, resolved) }
+}
 
-    let wosize = Wosize::new(hdr.wosize_words)?;
-    let major_copy =
-        sink.alloc_promoted_block(&mut domain_state.major_slab_cache, wosize, hdr.tag)?;
-    let src_ptr = resolved.as_block_ptr()?;
-    let dst_ptr = major_copy.as_block_ptr()?;
-    let words_usize = usize::try_from(hdr.wosize_words).unwrap_or(0);
-    // SAFETY: Both `src_ptr` (young) and `dst_ptr` (major) have `words_usize` valid `u64` payload words.
-    unsafe {
-        match words_usize {
-            1 => {
-                dst_ptr.write(src_ptr.read());
-            }
-            2 => {
-                dst_ptr.write(src_ptr.read());
-                dst_ptr.add(1).write(src_ptr.add(1).read());
-            }
-            3 => {
-                dst_ptr.write(src_ptr.read());
-                dst_ptr.add(1).write(src_ptr.add(1).read());
-                dst_ptr.add(2).write(src_ptr.add(2).read());
-            }
-            _ => {
-                core::ptr::copy_nonoverlapping(src_ptr, dst_ptr, words_usize);
-            }
+/// Evacuates a domain worker's deduplicated `slot_ptrs` and drains its transitive Cheney `promotion_queue`
+/// into `sink` (safe for parallel execution across active domains during coordinated STW minor GC).
+///
+/// # Arguments
+/// * `nurseries` - Slice of all active domain [`YoungNurseryBounds`] intervals.
+/// * `cache` - Worker domain's [`crate::gc_slab::DomainMajorSlabCache`].
+/// * `sink` - Worker's [`MinorPromotionSink`].
+/// * `slot_ptrs` - Deduplicated mutable `*mut u64` root and `DomainRefTable` slot pointers owned by this worker.
+/// * `stats` - Worker domain's [`MinorGcStats`].
+///
+/// # Errors
+/// Returns [`OlangError::RuntimeFault`] on corrupted block headers or major-heap OOM.
+///
+/// # Safety
+/// Caller must ensure all mutators are paused at STW, `slot_ptrs` are disjoint across workers (or updated
+/// atomically), and every slot in `slot_ptrs` holds a valid [`RuntimeValue`].
+pub unsafe fn evacuate_minor_roots_parallel_worker<S: MinorPromotionSink>(
+    nurseries: &[YoungNurseryBounds],
+    cache: &mut crate::gc_slab::DomainMajorSlabCache,
+    sink: &mut S,
+    slot_ptrs: &[*mut u64],
+    stats: &mut MinorGcStats,
+) -> OlangResult<()> {
+    let mut promotion_queue: Vec<RuntimeValue> = Vec::new();
+
+    for &slot_ptr in slot_ptrs {
+        // SAFETY: Every collected root / `DomainRefTable` slot is 8-byte-aligned and dereferenceable at STW.
+        let slot_atomic = unsafe { AtomicU64::from_ptr(slot_ptr) };
+        let cur = RuntimeValue::from_raw(slot_atomic.load(Ordering::Acquire));
+        // SAFETY: `cur` is a live runtime value.
+        let updated = unsafe {
+            evacuate_value_in_nurseries(nurseries, cache, sink, &mut promotion_queue, stats, cur)?
+        };
+        if updated != cur {
+            slot_atomic.store(updated.raw(), Ordering::Release);
         }
-        // Mark the young header with `GcColor::Three` and store `major_copy` in `src_ptr[0]`.
-        resolved.write_raw_header(hdr.with_color_raw(GcColor::Three))?;
-        src_ptr.write(major_copy.raw());
     }
 
-    stats.promoted_words = stats.promoted_words.saturating_add(hdr.wosize_words);
-    if hdr.is_scannable() {
-        promotion_queue.push(major_copy);
+    // Cheney-style transitive evacuation of fields inside newly promoted scannable major blocks
+    // exclusively claimed and allocated by THIS worker!
+    while let Some(promoted_blk) = promotion_queue.pop() {
+        // SAFETY: `promoted_blk` was just allocated by this worker in `sink` with `hdr.is_scannable() == true`.
+        let hdr = unsafe { promoted_blk.read_header()? };
+        let ptr = promoted_blk.as_block_ptr()?;
+        let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        let mut idx = usize::from(hdr.tag == BlockTag::Closure);
+        while idx < len {
+            // SAFETY: `idx < len` inside `promoted_blk`.
+            let field_ptr = unsafe { ptr.add(idx) };
+            // SAFETY: `field_ptr` is exclusively owned by this worker until STW ends.
+            let raw_word = unsafe { field_ptr.read() };
+            let maybe_infix = DecodedHeader::from_raw(raw_word);
+            if hdr.tag == BlockTag::Closure && maybe_infix.tag == BlockTag::Infix {
+                idx = idx.saturating_add(2);
+                continue;
+            }
+            let child = RuntimeValue::from_raw(raw_word);
+            // SAFETY: `child` is a valid runtime value copied from the young block.
+            let promoted_child = unsafe {
+                evacuate_value_in_nurseries(
+                    nurseries,
+                    cache,
+                    sink,
+                    &mut promotion_queue,
+                    stats,
+                    child,
+                )?
+            };
+            if promoted_child != child {
+                // SAFETY: `field_ptr` belongs to `promoted_blk` exclusively scanned by this worker.
+                unsafe { field_ptr.write(promoted_child.raw()) };
+            }
+            // SAFETY: `promoted_child` is now in the major heap or immediate.
+            unsafe { sink.shade_if_marking(promoted_child)? };
+            idx = idx.saturating_add(1);
+        }
     }
-    Ok(major_copy)
+    Ok(())
 }
 
 /// Bundled root sources passed to [`collect_minor`] for a domain's minor GC cycle.
@@ -2674,7 +3561,7 @@ pub unsafe fn collect_minor_with_sink<S: MinorPromotionSink>(
     }
     // SAFETY: Caller guarantees `domain_state.local_roots` forms a valid `CamlRootsBlock` chain.
     unsafe { collect_c_local_roots(domain_state.local_roots.as_mut_ptr(), &mut slot_ptrs)? };
-    roots.globals.collect_slots(&mut slot_ptrs);
+    roots.globals.collect_minor_slots(&mut slot_ptrs);
     roots.remembered_set.collect_slots(&mut slot_ptrs);
     slot_ptrs.extend_from_slice(roots.extra_root_slots);
     // Include `domain_state.dls_root` directly as a root slot!
@@ -2684,51 +3571,19 @@ pub unsafe fn collect_minor_with_sink<S: MinorPromotionSink>(
     slot_ptrs.sort_unstable();
     slot_ptrs.dedup();
 
-    let mut promotion_queue: Vec<RuntimeValue> = Vec::new();
-
-    for slot_ptr in slot_ptrs {
-        // SAFETY: Every collected root slot is dereferenceable and holds a valid `RuntimeValue`.
-        let cur = RuntimeValue::from_raw(unsafe { slot_ptr.read() });
-        // SAFETY: `cur` is a live runtime value.
-        let updated =
-            unsafe { evacuate_value(domain_state, sink, &mut promotion_queue, stats, cur)? };
-        if updated != cur {
-            // SAFETY: Updating root slot in place with promoted major block address.
-            unsafe { slot_ptr.write(updated.raw()) };
-        }
+    let single_nursery = [YoungNurseryBounds::from_domain_state(domain_state)];
+    // SAFETY: `domain_state` is at a safepoint and `slot_ptrs` are deduplicated valid root slots.
+    unsafe {
+        evacuate_minor_roots_parallel_worker(
+            &single_nursery,
+            &mut domain_state.major_slab_cache,
+            sink,
+            &slot_ptrs,
+            stats,
+        )?;
     }
 
-    // Cheney-style transitive evacuation of fields inside newly promoted scannable major blocks!
-    while let Some(promoted_blk) = promotion_queue.pop() {
-        // SAFETY: `promoted_blk` was just allocated in `sink` with `hdr.is_scannable() == true`.
-        let hdr = unsafe { promoted_blk.read_header()? };
-        let ptr = promoted_blk.as_block_ptr()?;
-        let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
-        let mut idx = usize::from(hdr.tag == BlockTag::Closure);
-        while idx < len {
-            // SAFETY: `idx < len` inside `promoted_blk`.
-            let field_ptr = unsafe { ptr.add(idx) };
-            // SAFETY: `field_ptr` is valid.
-            let raw_word = unsafe { field_ptr.read() };
-            let maybe_infix = DecodedHeader::from_raw(raw_word);
-            if hdr.tag == BlockTag::Closure && maybe_infix.tag == BlockTag::Infix {
-                idx = idx.saturating_add(2);
-                continue;
-            }
-            let child = RuntimeValue::from_raw(raw_word);
-            // SAFETY: `child` is a valid runtime value copied from the young block.
-            let promoted_child =
-                unsafe { evacuate_value(domain_state, sink, &mut promotion_queue, stats, child)? };
-            if promoted_child != child {
-                // SAFETY: `field_ptr` belongs to `promoted_blk` in `MajorHeap`.
-                unsafe { field_ptr.write(promoted_child.raw()) };
-            }
-            // SAFETY: `promoted_child` is now in the major heap or immediate.
-            unsafe { sink.shade_if_marking(promoted_child)? };
-            idx = idx.saturating_add(1);
-        }
-    }
-
+    roots.globals.clear_dirty_generational();
     roots.remembered_set.clear();
     stats.minor_allocated_words = stats.effective_minor_words(domain_state);
     stats.accounted_arena_words = 0;

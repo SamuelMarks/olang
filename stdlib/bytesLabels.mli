@@ -41,16 +41,16 @@ val sub : bytes -> pos:int -> len:int -> bytes
 (** Extracts `[pos .. pos + len)` into a fresh [string]. *)
 val sub_string : bytes -> pos:int -> len:int -> string
 
-(** Extends or trims [b] on both ends. *)
+(** Extends or trims [b] by [left] and [right] bytes. *)
 val extend : bytes -> left:int -> right:int -> bytes
 
 (** Fills `[pos .. pos + len)` with [c]. *)
 val fill : bytes -> pos:int -> len:int -> char -> unit
 
-(** Overlap-safe copy between [bytes] buffers. *)
+(** Overlap-safe copy of [len] bytes from [src] at [src_pos] into [dst] at [dst_pos]. *)
 val blit : src:bytes -> src_pos:int -> dst:bytes -> dst_pos:int -> len:int -> unit
 
-(** Copies [len] bytes from immutable [src] into [dst]. *)
+(** Copies [len] bytes from immutable [src] at [src_pos] into [dst] at [dst_pos]. *)
 val blit_string : src:string -> src_pos:int -> dst:bytes -> dst_pos:int -> len:int -> unit
 
 (** Joins [xs] separated by [sep]. *)
@@ -71,16 +71,16 @@ val map : f:(char -> char) -> bytes -> bytes
 (** Maps `f i c` over [b] into a fresh buffer. *)
 val mapi : f:(int -> char -> char) -> bytes -> bytes
 
-(** Left fold over [b]. *)
+(** Left fold of [f] from [init] over [b]. *)
 val fold_left : f:('acc -> char -> 'acc) -> init:'acc -> bytes -> 'acc
 
-(** Right fold over [b]. *)
+(** Right fold of [f] over [b] ending at [init]. *)
 val fold_right : f:(char -> 'acc -> 'acc) -> bytes -> init:'acc -> 'acc
 
-(** Universal quantifier over [b]. *)
+(** Universal quantifier testing [f] over [b]. *)
 val for_all : f:(char -> bool) -> bytes -> bool
 
-(** Existential quantifier over [b]. *)
+(** Existential quantifier testing [f] over [b]. *)
 val exists : f:(char -> bool) -> bytes -> bool
 
 (** Strips leading and trailing ASCII whitespace. *)
@@ -95,10 +95,10 @@ val compare : t -> t -> int
 (** Byte equality. *)
 val equal : t -> t -> bool
 
-(** Prefix test. *)
+(** Tests whether the buffer begins with [prefix]. *)
 val starts_with : prefix:bytes -> bytes -> bool
 
-(** Suffix test. *)
+(** Tests whether the buffer ends with [suffix]. *)
 val ends_with : suffix:bytes -> bytes -> bool
 
 (** Returns a lazy sequence reading live bytes of [b]. *)

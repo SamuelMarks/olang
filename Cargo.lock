@@ -356,7 +356,9 @@ name = "olang-bc"
 version = "0.0.2"
 dependencies = [
  "olang-error",
+ "olang-fc1",
  "olang-ports",
+ "olang-rt",
  "olang-sema",
  "olang-syntax",
  "olang-types",
@@ -425,6 +427,8 @@ dependencies = [
  "olang-sema",
  "olang-syntax",
  "olang-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -547,6 +551,7 @@ version = "0.0.2"
 dependencies = [
  "libc",
  "olang-error",
+ "olang-ports",
  "olang-types",
 ]
 

@@ -13,11 +13,12 @@ use olang_driver::{
     FrametableRegistrationMode, LazyMeliorBackend, LinkedUnitSpec, LinkerOverride,
     OlangDriverCommand, ResolvedWasmToolchain, StdlibCacheProfile, StdlibLinkMode,
     TargetToolchainQuery, WASM_COMPONENT_VERSION, WASM_CORE_V1_VERSION, WASM_MAGIC,
-    WasiCrtArtifacts, WasmBinaryInspection, WasmDiscoveryRequest, WasmDwarfSplitMode,
-    WasmExportPolicy, WasmLdLinkRequest, WasmStripCoordination, WasmWatEmitMode,
-    append_unit_export_wrappers_in_memory, append_unit_export_wrappers_in_memory_with_c_calls,
-    append_unit_export_wrappers_with_mode, build_c_stub_compile_spec, build_wasm_ld_link_spec,
-    build_wasm_opt_spec, collect_wasm_extra_exports, compile_startup_object_with_toolchain,
+    WasiCrtArtifacts, WasmAsyncifyPassPolicy, WasmBinaryInspection, WasmDiscoveryRequest,
+    WasmDwarfSplitMode, WasmEffectRetention, WasmExportPolicy, WasmLdLinkRequest,
+    WasmStripCoordination, WasmWatEmitMode, append_unit_export_wrappers_in_memory,
+    append_unit_export_wrappers_in_memory_with_c_calls, append_unit_export_wrappers_with_mode,
+    build_c_stub_compile_spec, build_wasm_ld_link_spec, build_wasm_opt_spec,
+    collect_wasm_extra_exports, compile_startup_object_with_toolchain,
     default_llvm23_lto_candidates_for_triple, desugar_wat_return_calls,
     discover_runtime_archive_with, emit_wasm_host_bindings, emit_wasm_wat_disassembly,
     ensure_stdlib_artifacts_with_profile, execute_driver_with_ports, extract_oml_c_call_arities,
@@ -975,11 +976,13 @@ fn verify_llvm_ar_stdlib_cache_for_wasm(
     )?;
     let prof_base = StdlibCacheProfile {
         opt_level: OptimizationLevel::O2,
+        debug_info: DebugInfoMode::Disabled,
         lto_mode: LtoMode::Disabled,
         cpu_policy: &TargetCpuPolicy::GenericBaseline,
     };
     let prof_rel = StdlibCacheProfile {
         opt_level: OptimizationLevel::O3,
+        debug_info: DebugInfoMode::DwarfLineTables,
         lto_mode: LtoMode::ThinLto,
         cpu_policy: &TargetCpuPolicy::WasmRelaxedSimd,
     };
@@ -1461,7 +1464,10 @@ fn verify_wasm_ld_and_opt_spec_variants(
         return check(false, "Compile");
     };
     check(
-        requires_postlink_asyncify(&a_lto, true) && !requires_postlink_asyncify(&a_lto, false),
+        requires_postlink_asyncify(&a_lto, WasmEffectRetention::RetainsCapturedEffects)
+            .is_asyncify_required()
+            && !requires_postlink_asyncify(&a_lto, WasmEffectRetention::ZeroCapturedEffects)
+                .is_asyncify_required(),
         "AutoDemandAsyncify tracks effect usage",
     )?;
     let mut a_trap = (*a_lto).clone();
@@ -1471,9 +1477,12 @@ fn verify_wasm_ld_and_opt_spec_variants(
     let mut a_eh = (*a_lto).clone();
     a_eh.wasm_eh_mode = WasmEhMode::AsyncifyUnwind;
     check(
-        !requires_postlink_asyncify(&a_trap, true)
-            && requires_postlink_asyncify(&a_always, false)
-            && requires_postlink_asyncify(&a_eh, false),
+        !requires_postlink_asyncify(&a_trap, WasmEffectRetention::RetainsCapturedEffects)
+            .is_asyncify_required()
+            && requires_postlink_asyncify(&a_always, WasmEffectRetention::ZeroCapturedEffects)
+                .is_asyncify_required()
+            && requires_postlink_asyncify(&a_eh, WasmEffectRetention::ZeroCapturedEffects)
+                .is_asyncify_required(),
         "requires_postlink_asyncify all modes",
     )?;
 
@@ -1541,6 +1550,7 @@ fn verify_wasip2_component_ld_and_opt_specs(
     let mut a_dbg = a_lto.clone();
     a_dbg.debug_info = DebugInfoMode::DwarfLineTables;
     a_dbg.lto_mode = LtoMode::FullLto;
+    a_dbg.wasm_opt_mode = WasmOptMode::O3;
     let s_p2 = build_wasm_ld_link_spec(
         &WasmLdLinkRequest {
             tc,
@@ -1577,7 +1587,7 @@ fn verify_wasip2_component_ld_and_opt_specs(
         Path::new("out.wasm"),
         a_lto,
         wasip1,
-        true,
+        WasmAsyncifyPassPolicy::RunAsyncify,
     );
     let opt_b = build_wasm_opt_spec(
         Path::new("wasm-opt"),
@@ -1585,7 +1595,7 @@ fn verify_wasip2_component_ld_and_opt_specs(
         Path::new("out.wasm"),
         &a_dbg,
         threads,
-        false,
+        WasmAsyncifyPassPolicy::SkipAsyncify,
     );
     check(
         s_p2.binary == Path::new("/llvm/bin/wasm-component-ld")
@@ -1998,7 +2008,7 @@ fn phase_w6_postlink_asyncify_componentize_and_wat_all_branches() -> OlangResult
             (Path::new("/m.wasm"), Path::new("/m.wasm"), Path::new("/wd")),
             &a_no_wat,
             &wasip1,
-            true,
+            WasmAsyncifyPassPolicy::RunAsyncify,
             (&vfs, &runner),
         )
         .is_err(),
@@ -2009,7 +2019,7 @@ fn phase_w6_postlink_asyncify_componentize_and_wat_all_branches() -> OlangResult
         (Path::new("/m.wasm"), Path::new("/m.wasm"), Path::new("/wd")),
         &a_no_wat,
         &wasip1,
-        false,
+        WasmAsyncifyPassPolicy::SkipAsyncify,
         (&vfs, &runner),
     )?;
     let mut a_exp_opt = a_no_wat.clone();
@@ -2020,7 +2030,7 @@ fn phase_w6_postlink_asyncify_componentize_and_wat_all_branches() -> OlangResult
             (Path::new("/m.wasm"), Path::new("/m.wasm"), Path::new("/wd")),
             &a_exp_opt,
             &wasip1,
-            false,
+            WasmAsyncifyPassPolicy::SkipAsyncify,
             (&vfs, &runner),
         )
         .is_err(),
@@ -2104,7 +2114,7 @@ fn verify_bridged_asyncify_and_wasip2_componentize(
         (core_p, comp_p, Path::new("/wd")),
         &a_split,
         wasip2,
-        true,
+        WasmAsyncifyPassPolicy::RunAsyncify,
         (vfs, &scripted),
     )?;
     verify_postlink_opt_and_componentize_errors(&tc, vfs, comp_p, wasip1, wasip2, a_no_wat)
@@ -2132,6 +2142,8 @@ fn verify_postlink_opt_and_componentize_errors(
 ) -> OlangResult<()> {
     let runner_err = RecordedProcessRunner::new();
     runner_err.push_response(Ok(fail_cmd_out("opt boom")));
+    let mut a_o3_no_wat = a_no_wat.clone();
+    a_o3_no_wat.opt_level = OptimizationLevel::O3;
     check(
         finalize_postlink_wasm_artifacts(
             tc,
@@ -2140,9 +2152,9 @@ fn verify_postlink_opt_and_componentize_errors(
                 Path::new("/none.wasm"),
                 Path::new("/wd"),
             ),
-            a_no_wat,
+            &a_o3_no_wat,
             wasip1,
-            false,
+            WasmAsyncifyPassPolicy::SkipAsyncify,
             (vfs, &runner_err),
         )
         .is_err(),
@@ -2158,7 +2170,7 @@ fn verify_postlink_opt_and_componentize_errors(
             (Path::new("/none_c.wasm"), comp_p, Path::new("/wd")),
             a_no_wat,
             wasip2,
-            true,
+            WasmAsyncifyPassPolicy::RunAsyncify,
             (vfs, &runner_err),
         )
         .is_err(),
@@ -2175,7 +2187,7 @@ fn verify_postlink_opt_and_componentize_errors(
             (Path::new("/none_c.wasm"), comp_p, Path::new("/wd")),
             a_no_wat,
             wasip2,
-            true,
+            WasmAsyncifyPassPolicy::RunAsyncify,
             (vfs, &runner_err),
         )
         .is_err(),
@@ -2567,6 +2579,7 @@ fn verify_harvard_extern_stub_rewriting_and_oml_arities() -> OlangResult<()> {
     let v = |id| SsaVal { id, ty: vt };
     let oml = MlirModuleSpec {
         functions: vec![FunctionSpec {
+            debug: olang_mlir::builder::FunctionDebugInfo::empty(),
             sym_name: String::from("f"),
             visibility: SymbolVisibility::Public,
             arg_types: vec![],
@@ -3090,7 +3103,7 @@ fn verify_remaining_wasm_postlink_edges(
         Path::new("out.wasm"),
         &a,
         wasip1,
-        false,
+        WasmAsyncifyPassPolicy::SkipAsyncify,
     );
     check(
         s_ad.args.iter().any(|x| x == "--wasi-adapter")
@@ -3161,7 +3174,7 @@ fn verify_remaining_finalize_postlink_edges(
         ),
         a,
         wasip1,
-        true,
+        WasmAsyncifyPassPolicy::RunAsyncify,
         (vfs, &scripted),
     )?;
 
@@ -3201,7 +3214,7 @@ fn verify_remaining_finalize_postlink_edges(
         ),
         a,
         wasip1,
-        true,
+        WasmAsyncifyPassPolicy::RunAsyncify,
         (vfs, &scripted),
     )?;
     a.wasm_dwarf_mode = WasmDwarfSplitMode::SplitDebugFile;
@@ -3214,7 +3227,7 @@ fn verify_remaining_finalize_postlink_edges(
         ),
         a,
         wasip2,
-        false,
+        WasmAsyncifyPassPolicy::SkipAsyncify,
         (vfs, &scripted),
     )
 }
@@ -3269,11 +3282,11 @@ fn verify_remaining_wasm_driver_link_edges(
         llvm_target: &mock_llvm,
     };
 
-    // 1) `wasip1 -O2` (`will_run_opt == true` via `tc.wasm_opt_bin.is_some()` + `crt1` exists without `libc.a` + plain `libolang_rt.a`):
+    // 1) `wasip1 -O3` (`will_run_opt == true` via `tc.wasm_opt_bin.is_some()` + `crt1` exists without `libc.a` + plain `libolang_rt.a`):
     let cmd_p1_opt = OlangDriverCommand::parse(&cli_vec(&[
         "-nostdlib",
         "--target=wasm32-wasip1",
-        "-O2",
+        "-O3",
         "/src/m.ml",
         "-o",
         "/out/p1_opt.wasm",

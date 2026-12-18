@@ -1363,7 +1363,7 @@ unsafe fn exercise_lazy_lifecycles(
             LazyForceMode::CacheExceptions,
             eval_initial,
         )?;
-        let unreg_for_force = heap.alloc_shr(Wosize::new(1)?, BlockTag::Lazy, 1, None)?;
+        let zero_atom_lz = RuntimeValue::atom(BlockTag::Lazy);
         let eval_cached: &mut dyn FnMut(
             &mut MajorHeap<HostMemoryPort>,
             RuntimeValue,
@@ -1378,9 +1378,9 @@ unsafe fn exercise_lazy_lifecycles(
             &mut MajorHeap<HostMemoryPort>,
             RuntimeValue,
         ) -> DomainOutcome = &mut thunk_eval_fn;
-        let unreg_res = heap.force_lazy(
+        let atom_force_res = heap.force_lazy(
             DomainId(0),
-            unreg_for_force,
+            zero_atom_lz,
             LazyForceMode::CacheExceptions,
             eval_fault,
         );
@@ -1388,7 +1388,7 @@ unsafe fn exercise_lazy_lifecycles(
             v_forced == LazyEvalOutcome::Value(RuntimeValue::from_i64_wrapping(42))
                 && heap.lazy_is_val(lz_ok)?
                 && forced_again == v_forced
-                && unreg_res.is_err(),
+                && atom_force_res.is_err(),
             "lazy Forward_tag shortcut",
         )?;
 
@@ -1426,13 +1426,12 @@ unsafe fn exercise_lazy_lifecycles(
         )?;
 
         let _ = heap.claim_lazy(DomainId(0), lz_reentrant)?;
-        let unreg_for_claim = heap.alloc_shr(Wosize::new(1)?, BlockTag::Lazy, 1, None)?;
         ensure(
             heap.claim_lazy(DomainId(0), lz_reentrant)? == Ok(LazyEvalOutcome::UndefinedFault)
                 && heap.claim_lazy(DomainId(1), lz_reentrant)?
                     == Ok(LazyEvalOutcome::RacyLazyFault)
-                && heap.claim_lazy(DomainId(0), unreg_for_claim).is_err(),
-            "Lazy.Undefined, RacyLazy, and unregistered Lazy_tag",
+                && heap.claim_lazy(DomainId(0), zero_atom_lz).is_err(),
+            "Lazy.Undefined, RacyLazy, and zero-word Lazy_tag atom",
         )?;
     }
     Ok(lz_ok)
@@ -2156,6 +2155,7 @@ fn exercise_large_blocks_and_empty_slab_unmapping(
         while heap.phase() == MajorGcPhase::Sweeping {
             let _ = heap.major_slice(MajorSliceMode::SweepOnly { work_budget: 1 }, &roots)?;
         }
+        heap.release_domain_slabs(&mut cache_mark);
         let mut only_large = live_large.raw();
         let stats = heap.collect_full_major(&[ptr::from_mut(&mut only_large)])?;
         ensure(

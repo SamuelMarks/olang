@@ -102,7 +102,7 @@ type inl_v =
   | EmptyV
   | TupV of int * int
   | LblTupV of (x:int * y:int)
-  | InlV of { mutable ia : int [@atomic]; ib : int }
+  | InlV of { mutable ia : int; ib : int }
 type cyc_adt = CNode of cyc_adt
 type box_rec = { f1 : int; f2 : int }
 external ext_two : int -> int -> int = "c_ext_two"
@@ -152,7 +152,7 @@ let pattern_and_record_paths (v : inl_v) (r : box_rec) (pv : [ `Alpha | `Beta of
 "#,
     )?;
     check(
-        ir_a.contains("hloml.record_with_update") && ir_a.contains("match_exn_scrut"),
+        ir_a.contains("hloml.record_with_update") && ir_a.contains("hloml.push_try_trap"),
         "surface_patterns_closures_effects_and_classes_100 part A",
     )?;
 
@@ -510,6 +510,7 @@ fn build_index_and_apply_edges(
         out.push(ast.alloc(
             Expr::Index {
                 bracket,
+                op_module_path: None,
                 custom_op: None,
                 base: e_unit,
                 indices,
@@ -916,6 +917,7 @@ fn run_ast_lowering_edges(
     ctx.active_self = Some(ActiveObjectSelf {
         self_obj: dummy,
         ivar_slots: BTreeMap::new(),
+        slot_delta: None,
     });
 
     for &eid in exprs {

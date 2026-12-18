@@ -222,6 +222,7 @@ fn check_descriptor_traits() -> OlangResult<()> {
         self_pat: None,
         params: Vec::new(),
         inherited_bindings: Vec::new(),
+        external_inherits: Vec::new(),
         ivar_inits: Vec::new(),
         methods: Vec::new(),
         initializers: Vec::new(),
@@ -229,6 +230,7 @@ fn check_descriptor_traits() -> OlangResult<()> {
     let aos = ActiveObjectSelf {
         self_obj: ssa,
         ivar_slots: BTreeMap::new(),
+        slot_delta: None,
     };
     let pb = PatBindings::default();
     let ss = ScrutineeSpec {
@@ -483,7 +485,7 @@ external ext_one : int -> int = "c_one" [@@noalloc]
 external ext_poly : 'a. 'a -> 'a = "c_id"
 type pv_base = [ `Alpha | `Beta of int ]
 type pv_ext = [ pv_base | `Gamma ]
-type inl_adt = EmptyC | BoxC of int * int | RecC of { mutable a : int [@atomic]; b : int }
+type inl_adt = EmptyC | BoxC of int * int | RecC of { mutable a : int; b : int }
 type exn += MyExtExn of int
 exception InlExn of { msg : string }
 exception RebExn = Exit
@@ -699,6 +701,7 @@ fn check_direct_ast_fallbacks_and_errors() -> OlangResult<()> {
     ctx.active_self = Some(ActiveObjectSelf {
         self_obj: dummy_val,
         ivar_slots: BTreeMap::new(),
+        slot_delta: None,
     });
     let saved = SavedScope::capture(&ctx, None);
     let entry = [dummy_val];

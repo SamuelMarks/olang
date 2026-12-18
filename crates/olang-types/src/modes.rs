@@ -312,3 +312,103 @@ impl DeterministicSeed {
         self.0
     }
 }
+
+/// Bytecode VM (`olangrun` / `olang-repl` / `olang-debug`) instruction-step fuel policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum VmStepFuel {
+    /// Production unbounded execution without an artificial instruction-step ceiling.
+    #[default]
+    Unbounded,
+    /// Deterministic sandbox or fuzzer budget capping execution at a positive step count.
+    Bounded(NonZeroU64),
+}
+
+impl VmStepFuel {
+    /// Constructs a [`VmStepFuel::Bounded`] policy from a positive `max_steps` limit (`>= 1`).
+    ///
+    /// # Arguments
+    /// * `max_steps` - Maximum bytecode instructions permitted before aborting.
+    ///
+    /// # Returns
+    /// Validated [`VmStepFuel::Bounded`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if `max_steps == 0`.
+    pub fn bounded(max_steps: u64) -> OlangResult<Self> {
+        NonZeroU64::new(max_steps)
+            .map(Self::Bounded)
+            .ok_or_else(|| OlangError::InvalidDomainValue {
+                type_name: "VmStepFuel",
+                rejected_value: max_steps.to_string(),
+                constraint: "bounded VM step fuel must be >= 1",
+            })
+    }
+
+    /// Returns the configured maximum step count, or `None` when [`Self::Unbounded`].
+    ///
+    /// # Returns
+    /// `Some(limit)` for [`Self::Bounded`], or `None` for [`Self::Unbounded`].
+    #[must_use]
+    pub const fn max_steps(self) -> Option<u64> {
+        match self {
+            Self::Unbounded => None,
+            Self::Bounded(limit) => Some(limit.get()),
+        }
+    }
+}
+
+/// Live instruction-step counter enforcing a [`VmStepFuel`] policy inside the bytecode VM.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmFuelTracker {
+    /// Remaining steps before exhaustion, or `None` when running unbounded.
+    remaining: Option<u64>,
+    /// Total instructions executed so far (saturating at `u64::MAX`).
+    executed: u64,
+}
+
+impl VmFuelTracker {
+    /// Initializes a [`VmFuelTracker`] from `policy`.
+    ///
+    /// # Arguments
+    /// * `policy` - [`VmStepFuel`] execution budget policy.
+    ///
+    /// # Returns
+    /// Fresh [`VmFuelTracker`] with `0` steps executed.
+    #[must_use]
+    pub const fn from_policy(policy: VmStepFuel) -> Self {
+        Self {
+            remaining: policy.max_steps(),
+            executed: 0,
+        }
+    }
+
+    /// Consumes one VM instruction step, failing only when a [`VmStepFuel::Bounded`] budget is exhausted.
+    ///
+    /// # Arguments
+    /// * `artifact` - Bytecode artifact or phrase label for error reporting on exhaustion.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::BytecodeExecution`] when `remaining == Some(0)`.
+    pub fn consume_step(&mut self, artifact: &str) -> OlangResult<()> {
+        if let Some(rem) = &mut self.remaining {
+            if *rem == 0 {
+                return Err(OlangError::BytecodeExecution {
+                    artifact: artifact.to_owned(),
+                    reason: format!("VM step fuel exhausted after {} steps", self.executed),
+                });
+            }
+            *rem = rem.saturating_sub(1);
+        }
+        self.executed = self.executed.saturating_add(1);
+        Ok(())
+    }
+
+    /// Returns the total number of bytecode steps executed so far.
+    ///
+    /// # Returns
+    /// Executed instruction count.
+    #[must_use]
+    pub const fn steps_executed(self) -> u64 {
+        self.executed
+    }
+}

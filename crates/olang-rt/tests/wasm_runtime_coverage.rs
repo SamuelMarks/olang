@@ -54,9 +54,10 @@ use olang_rt::ports::{
     ArenaRegion, DomainThreadingSupport, FiberArchPort, HostSyncPort, OsMemoryPort, OsSyncPort,
     SINGLE_THREADED_WASM_SPAWN_ERR, SimulatedMemoryPort, SimulatedWasmHostIo,
     SimulatedWasmHostIoState, SimulatedWasmLinearMemory, StackContextId, ThreadTask,
-    WASM_PAGE_BYTES, WasmHostIoPort, WasmPageArenaManager, active_domain_threading_support,
-    active_wasm_host_io_port, olang_rt_enable_wasm_multicore_threads,
-    set_domain_threading_override, set_wasm_host_io_override, set_wasm_multicore_threads_enabled,
+    WASM_PAGE_BYTES, WasmHostIoPort, WasmMulticoreThreadsPolicy, WasmPageArenaManager,
+    active_domain_threading_support, active_wasm_host_io_port,
+    olang_rt_enable_wasm_multicore_threads, set_domain_threading_override,
+    set_wasm_host_io_override, set_wasm_multicore_threads_enabled,
 };
 use olang_rt::value::RuntimeValue;
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
@@ -145,6 +146,7 @@ fn mk_str(text: &str) -> i64 {
 /// # Returns
 /// Raw `i64` result word.
 fn call_prim(prim: &str, args: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let p_str = mk_str(prim);
     let n = i64::try_from(args.len()).unwrap_or(0);
     // SAFETY: `p_str` is a live `String_tag` block and `args` spans `n` words.
@@ -232,7 +234,8 @@ fn verify_wasm_config_and_simd_bigarray_buffers() -> OlangResult<()> {
             && env_none == def_w
             && env_pri.minor_heap.words() == 262_144
             && env_leg.major_slice.value() == 16_384
-            && FiberSegmentSizing::platform_default().usable_bytes() >= 65_536
+            && FiberSegmentSizing::platform_default() == FiberSegmentSizing::Dynamic2KiB
+            && FiberSegmentSizing::platform_default().usable_bytes() == 2048
             && matches!(
                 FiberGuardMode::platform_default(),
                 FiberGuardMode::HardwareProtNone | FiberGuardMode::Unprotected
@@ -642,7 +645,7 @@ fn verify_exact_arity_80_closures_and_16_c_externals() -> OlangResult<()> {
             .chain(closure_table_41_to_80().iter())
         {
             let arity_u64 = u64::try_from(arity).unwrap_or(1);
-            let cl = from_c_val(caml_alloc_shr(2, BlockTag::Closure.to_byte()));
+            let cl = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())));
             let code_u64 = u64::try_from(code_addr).unwrap_or(0);
             write_block_words_unchecked(cl, &[code_u64, (arity_u64 << 1) | 1]);
             let mut args = Vec::with_capacity(arity);
@@ -662,9 +665,9 @@ fn verify_exact_arity_80_closures_and_16_c_externals() -> OlangResult<()> {
         }
 
         // Cover `code_addr == 0` and `arity == 81` (`> 80` raising `Invalid_argument`).
-        let cl_null = from_c_val(caml_alloc_shr(2, BlockTag::Closure.to_byte()));
+        let cl_null = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(cl_null, &[0, (1_u64 << 1) | 1]);
-        let cl_81 = from_c_val(caml_alloc_shr(2, BlockTag::Closure.to_byte()));
+        let cl_81 = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())));
         let (_, addr1) = closure_table_1_to_40().first().copied().unwrap_or((1, 0));
         write_block_words_unchecked(
             cl_81,
@@ -754,11 +757,8 @@ unsafe extern "C" fn exact_shadow_fiber_body(ds: *mut CamlDomainState, _arg: i64
         *head = AbiPtr64::from_mut_ptr(&raw mut frame);
         let _ = olang_rt_perform(ds.cast::<c_void>(), ti(1));
         *head = prev;
-        RuntimeValue::from_raw(slot)
-            .read_field(0)
-            .unwrap_or(RuntimeValue::UNIT)
-            .raw()
-            .cast_signed()
+        let p = ptr::with_exposed_provenance::<u64>(usize::try_from(slot).unwrap_or(0));
+        p.read().cast_signed()
     }
 }
 
@@ -817,7 +817,7 @@ fn verify_exact_shadow_stack_gc_and_infix_closure_scans() -> OlangResult<()> {
     unsafe {
         let _ = caml_domain_state_ptr();
         // 1. Conservative minor GC over a `MajorHeap` `Closure_tag` containing an interior `Infix_tag` header:
-        let cl_cons = from_c_val(caml_alloc_shr(5, BlockTag::Closure.to_byte()));
+        let cl_cons = from_c_val(caml_alloc_shr(5, u32::from(BlockTag::Closure.to_byte())));
         let y_cons = caml_alloc_small(1, 0);
         write_block_words_unchecked(from_c_val(y_cons), &[ti(404).cast_unsigned()]);
         write_block_words_unchecked(cl_cons, &[0x1111, 3, infix_hdr, 0x2222, 3]);
@@ -868,9 +868,9 @@ unsafe fn run_exact_shadow_gc_cycle(infix_hdr: u64) -> OlangResult<()> {
         let id_fp: unsafe extern "C" fn(*mut CamlDomainState, i64) -> i64 = cl_identity;
         let fib_fn_addr = u64::try_from(fn_addr(fib_fp)).unwrap_or(0);
         let id_fn_addr = u64::try_from(fn_addr(id_fp)).unwrap_or(0);
-        let cl_fib = from_c_val(caml_alloc_shr(2, BlockTag::Closure.to_byte()));
+        let cl_fib = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(cl_fib, &[fib_fn_addr, 3]);
-        let cl_id = from_c_val(caml_alloc_shr(2, BlockTag::Closure.to_byte()));
+        let cl_id = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(cl_id, &[id_fn_addr, 3]);
 
         let cont0 = olang_rt_alloc_stack(1, 1, 1);
@@ -878,7 +878,7 @@ unsafe fn run_exact_shadow_gc_cycle(infix_hdr: u64) -> OlangResult<()> {
 
         let y_dirty = from_c_val(caml_alloc_small(1, 0));
         write_block_words_unchecked(y_dirty, &[ti(515).cast_unsigned()]);
-        let dirty_infix_cl = from_c_val(caml_alloc_shr(5, BlockTag::Closure.to_byte()));
+        let dirty_infix_cl = from_c_val(caml_alloc_shr(5, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(
             dirty_infix_cl,
             &[0x3333, 3, infix_hdr, 0x4444, y_dirty.raw()],
@@ -1629,10 +1629,14 @@ fn verify_wasm_sp_hooks_and_multicore_flag() -> OlangResult<()> {
     set_domain_threading_override(None);
     olang_rt_enable_wasm_multicore_threads();
     let enabled_mode = active_domain_threading_support();
-    set_wasm_multicore_threads_enabled(false);
+    set_wasm_multicore_threads_enabled(WasmMulticoreThreadsPolicy::ResetToTargetDefault);
     let reset_mode = active_domain_threading_support();
+    set_wasm_multicore_threads_enabled(WasmMulticoreThreadsPolicy::ForceEnabled);
+    let forced_mode = active_domain_threading_support();
+    set_wasm_multicore_threads_enabled(WasmMulticoreThreadsPolicy::ResetToTargetDefault);
     ensure(
         enabled_mode == DomainThreadingSupport::MulticoreThreads
+            && forced_mode == DomainThreadingSupport::MulticoreThreads
             && reset_mode == DomainThreadingSupport::target_default(),
         "olang_rt_enable_wasm_multicore_threads & reset branches",
     )

@@ -16,6 +16,10 @@ path = "src/lib.rs"
 name = "olang"
 path = "src/main.rs"
 
+[[bin]]
+name = "olang-mklib"
+path = "src/bin/olang_mklib.rs"
+
 [dependencies]
 olang-codegen.workspace = true
 olang-error.workspace = true

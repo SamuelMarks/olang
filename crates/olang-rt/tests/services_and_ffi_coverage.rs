@@ -8,7 +8,7 @@ use std::ffi::{c_char, c_void};
 use std::ptr;
 
 use olang_error::{OlangError, OlangResult};
-use olang_rt::arch::ArchCatchOutcome;
+use olang_rt::arch::{ArchCatchOutcome, olang_rt_arch_setjmp};
 use olang_rt::compare::{
     CAML_CUSTOM_UNORDERED, CustomFixedLength, CustomOperations, FloatNanPolicy, StructuralOrdering,
     canonical_float_hash_bits, compare_f64, compare_values, murmur3_hash_bytes, seeded_hash,
@@ -31,7 +31,9 @@ use olang_rt::ffi::runtime_ops::{
     olang_rt_apply4, olang_rt_c_call_gc, olang_rt_call_gc, olang_rt_discontinue,
     olang_rt_domain_join, olang_rt_domain_spawn, olang_rt_lookup_method,
     olang_rt_note_inline_method_cache, olang_rt_perform, olang_rt_pop_exn_trap,
-    olang_rt_push_exn_trap, olang_rt_raise, olang_rt_reperform, olang_rt_resume, olang_rt_runstack,
+    olang_rt_push_exn_trap, olang_rt_push_inline_exn_trap, olang_rt_raise,
+    olang_rt_release_inline_exn_trap, olang_rt_reperform, olang_rt_resume, olang_rt_runstack,
+    olang_rt_take_caught_exn, olang_rt_wasm_try_inline,
 };
 use olang_rt::ffi::{
     EXCEPTION_RESULT_TAG, caml_acquire_runtime_system, caml_alloc, caml_alloc_custom,
@@ -736,7 +738,7 @@ fn marshal_osec_2026_23_adversarial_frames() -> OlangResult<()> {
     let mut heap = MajorHeap::new(olang_rt::ports::HostMemoryPort);
 
     let mut big_frame = Vec::from(encode_big_header(9, 0));
-    big_frame.push(0x01);
+    big_frame.push(0x03);
     big_frame.extend_from_slice(&7_i64.to_be_bytes());
     ensure(
         parse_header(&big_frame, 0)?.magic == MARSHAL_MAGIC_BIG
@@ -811,7 +813,7 @@ fn marshal_osec_2026_23_adversarial_frames() -> OlangResult<()> {
         make_synthetic_marshal_frame(0, &[0x01, 0x7F]),
         make_synthetic_marshal_frame(0, &[0x04, 0]),
         make_synthetic_marshal_frame(1, &[0x03, 0, 0, 0, 0, 1]),
-        make_synthetic_marshal_frame(0, &[0x01, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
+        make_synthetic_marshal_frame(0, &[0x03, 0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]),
     ];
     for frame in &bad_frames {
         ensure(
@@ -1300,7 +1302,7 @@ extern "C" fn sample_cl_add2(_ds: *mut CamlDomainState, a: i64, b: i64) -> i64 {
 extern "C" fn sample_cl_make_adder(_ds: *mut CamlDomainState, a: i64) -> i64 {
     // SAFETY: Allocating 3-word closure `[sample_cl_add2, Val_long(arity=1), env0=a]`.
     unsafe {
-        let cl = from_c_val(caml_alloc_shr(3, BlockTag::Closure.to_byte()));
+        let cl = from_c_val(caml_alloc_shr(3, u32::from(BlockTag::Closure.to_byte())));
         if let Ok(p) = cl.as_block_ptr() {
             p.write(u64::try_from(cl2_addr(sample_cl_add2)).unwrap_or(0));
             p.add(1).write(3);
@@ -1357,18 +1359,35 @@ extern "C" fn sample_cl_raise_not_found(_ds: *mut CamlDomainState, _arg: i64) ->
 unsafe fn build_test_closure(code_addr: usize, arity: u64, caps: &[RuntimeValue]) -> i64 {
     let wosize = u64::try_from(caps.len().saturating_add(2)).unwrap_or(2);
     // SAFETY: Allocating in shared major heap.
-    let cl = unsafe { caml_alloc_shr(wosize, BlockTag::Closure.to_byte()) };
-    if let Ok(p) = from_c_val(cl).as_block_ptr() {
+    let cl = unsafe { caml_alloc_shr(wosize, u32::from(BlockTag::Closure.to_byte())) };
+    let p =
+        ptr::with_exposed_provenance_mut::<u64>(usize::try_from(cl.cast_unsigned()).unwrap_or(0));
+    if !p.is_null() {
         // SAFETY: `cl` has `caps.len() + 2` words.
         unsafe {
             p.write(u64::try_from(code_addr).unwrap_or(0));
             p.add(1).write((arity << 1) | 1);
-            for (i, c) in caps.iter().enumerate() {
-                p.add(i.saturating_add(2)).write(c.raw());
+            let mut idx = 0_usize;
+            while let Some(c) = caps.get(idx) {
+                p.add(idx.saturating_add(2)).write(c.raw());
+                idx = idx.saturating_add(1);
             }
         }
     }
     cl
+}
+
+/// RAII guard detaching a `libtest` worker thread from `StwCoordinator` upon test completion so
+/// reused or idle `libtest` pool threads never stall concurrent STW minor/major handshakes.
+struct DetachTestThreadOnDrop;
+
+impl Drop for DetachTestThreadOnDrop {
+    fn drop(&mut self) {
+        // SAFETY: Test body has completed and holds no live unrooted young nursery pointers.
+        unsafe {
+            let _ = caml_c_thread_unregister();
+        }
+    }
 }
 
 /// Exercises `<caml/{alloc,memory,custom,threads,fail}.h>` C FFI entrypoints and exception unwinding.
@@ -1377,6 +1396,7 @@ unsafe fn build_test_closure(code_addr: usize, arity: u64, caps: &[RuntimeValue]
 /// Returns [`OlangError`] if any allocation, root registration, thread hook, or exception unwind fails.
 #[test]
 fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Exercising `<caml/*.h>` C ABI entrypoints within controlled test traps.
     unsafe {
         caml_startup(ptr::null_mut());
@@ -1421,12 +1441,14 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
             caml_string_length(s0) == 5 && caml_string_length(s1) == 5,
             "str len",
         )?;
-        let _ = caml_copy_double(6.5);
-        let _ = caml_copy_int32(-12);
-        let _ = caml_copy_int64(123_456);
-        let _ = caml_copy_nativeint(-99);
-        let _ = caml_alloc_float_array(0);
-        let _ = caml_alloc_float_array(3);
+        let _ = (
+            caml_copy_double(6.5),
+            caml_copy_int32(-12),
+            caml_copy_int64(123_456),
+            caml_copy_nativeint(-99),
+            caml_alloc_float_array(0),
+            caml_alloc_float_array(3),
+        );
 
         caml_register_custom_operations(ptr::null());
         caml_register_custom_operations(&raw const TEST_CUSTOM_OPS_NULL_ID);
@@ -1436,6 +1458,7 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
 
         caml_enter_blocking_section();
         caml_leave_blocking_section();
+        caml_release_runtime_system();
         let thr_ok = std::thread::spawn(|| {
             let r1 = caml_c_thread_register();
             caml_release_runtime_system();
@@ -1446,6 +1469,7 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
         })
         .join()
         .unwrap_or(false);
+        caml_acquire_runtime_system();
         ensure(thr_ok, "foreign thread")?;
 
         ensure(caml_named_value(ptr::null()).is_null(), "null named_value")?;
@@ -1453,7 +1477,20 @@ fn ffi_alloc_memory_threads_and_exceptions() -> OlangResult<()> {
         let _ = caml_register_named_value(key_s, g_root);
         let _ = caml_register_named_value(key_s, to_c_val(RuntimeValue::from_i64_wrapping(88)));
         ensure(!caml_named_value(c"slot_k".as_ptr()).is_null(), "slot_k")?;
+        verify_c_fail_h_raisers()
+    }
+}
 
+/// Exercises all 13 `<caml/fail.h>` raise entrypoints inside [`catch_caml_exception`].
+///
+/// # Errors
+/// Returns [`OlangError`] if any raise entrypoint fails to unwind cleanly.
+///
+/// # Safety
+/// Caller must hold the active OCaml runtime on an attached domain.
+unsafe fn verify_c_fail_h_raisers() -> OlangResult<()> {
+    // SAFETY: Raising and catching each `<caml/fail.h>` helper on the active domain.
+    unsafe {
         let raisers: [fn(); 13] = [
             || caml_raise(caml_alloc_shr(1, 0)),
             || caml_raise_constant(to_c_val(RuntimeValue::UNIT)),
@@ -1542,6 +1579,7 @@ const extern "C" fn c_ext8(
 /// Returns [`OlangError`] if any callback or Bigarray assertion fails.
 #[test]
 fn ffi_callbacks_and_bigarray() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Exercising callbacks and Bigarray C ABI calls.
     unsafe {
         let _ = caml_domain_state_ptr();
@@ -1636,6 +1674,7 @@ fn ffi_callbacks_and_bigarray() -> OlangResult<()> {
 /// Returns [`OlangError`] if any runtime op or FFI primitive fails.
 #[test]
 fn ffi_runtime_ops_compare_marshal_and_events() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Exercising `@olang_rt_*` and stdlib C FFI primitives on attached thread domain.
     unsafe {
         let ds = caml_domain_state_ptr();
@@ -1661,7 +1700,7 @@ fn ffi_runtime_ops_compare_marshal_and_events() -> OlangResult<()> {
         vp.add(3).write(RuntimeValue::from_i64_wrapping(10).raw());
         vp.add(4).write(from_c_val(cl_sum3).raw());
         vp.add(5).write(RuntimeValue::from_i64_wrapping(20).raw());
-        let obj = from_c_val(caml_alloc_shr(2, BlockTag::Object.to_byte()));
+        let obj = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Object.to_byte())));
         obj.as_block_ptr()?.write(vtbl.raw());
         obj.as_block_ptr()?
             .add(1)
@@ -1731,6 +1770,7 @@ fn ffi_runtime_ops_compare_marshal_and_events() -> OlangResult<()> {
 /// Returns [`OlangError`] if any comparison, marshal, or runtime-events FFI call fails.
 #[test]
 fn ffi_compare_marshal_and_runtime_events() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Exercising stdlib C FFI primitives on attached thread domain.
     unsafe {
         let _ = caml_domain_state_ptr();
@@ -2008,13 +2048,13 @@ extern "C" fn reperf_body(_ds: *mut CamlDomainState, eff: i64) -> i64 {
 /// Returns [`OlangError`] if any fiber FFI transition fails.
 #[test]
 fn ffi_fiber_resume_discontinue_and_reperform() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Exercising fiber FFI entrypoints on attached thread domain.
     unsafe {
         let _ = caml_domain_state_ptr();
         let cl_inc = build_test_closure(cl1_addr(sample_cl_inc), 1, &[]);
         let cl_perf = build_test_closure(cl1_addr(perform_body), 1, &[]);
         let f_outer = olang_rt_alloc_stack(1, 1, 1);
-        let f_inner = olang_rt_alloc_stack(1, 1, 1);
         let k1_word = olang_rt_runstack(f_outer, from_c_val(cl_perf).raw().cast_signed(), 1);
         let k1_ptr = ptr::without_provenance_mut::<c_void>(usize::try_from(k1_word).unwrap_or(0));
         let res_ok = olang_rt_resume(
@@ -2053,6 +2093,7 @@ fn ffi_fiber_resume_discontinue_and_reperform() -> OlangResult<()> {
             ),
             "reperform at root raises Unhandled",
         )?;
+        let f_inner = olang_rt_alloc_stack(1, 1, 1);
         let k3_word = olang_rt_runstack(f_inner, from_c_val(cl_perf).raw().cast_signed(), 1);
         let k3_ptr = ptr::without_provenance_mut::<c_void>(usize::try_from(k3_word).unwrap_or(0));
         ensure(
@@ -2074,14 +2115,24 @@ fn ffi_fiber_resume_discontinue_and_reperform() -> OlangResult<()> {
 
         let f_reperf_outer = olang_rt_alloc_stack(1, 1, 1);
         let f_reperf_inner = olang_rt_alloc_stack(1, 1, 1);
+        let mut r_outer = i64::try_from(f_reperf_outer.expose_provenance()).unwrap_or(1);
+        let mut r_inner = i64::try_from(f_reperf_inner.expose_provenance()).unwrap_or(1);
+        let mut r_k = 1_i64;
+        caml_register_global_root(&raw mut r_outer);
+        caml_register_global_root(&raw mut r_inner);
+        caml_register_global_root(&raw mut r_k);
         let k_inner_word =
             olang_rt_runstack(f_reperf_inner, from_c_val(cl_perf).raw().cast_signed(), 1);
+        r_k = k_inner_word;
         REPERF_K.store(
             usize::try_from(k_inner_word).unwrap_or(0),
             std::sync::atomic::Ordering::SeqCst,
         );
         let cl_reperf = build_test_closure(cl1_addr(reperf_body), 1, &[]);
         let k_fwd = olang_rt_runstack(f_reperf_outer, from_c_val(cl_reperf).raw().cast_signed(), 1);
+        caml_remove_global_root(&raw mut r_k);
+        caml_remove_global_root(&raw mut r_inner);
+        caml_remove_global_root(&raw mut r_outer);
         ensure(k_fwd > 0, "intercepted olang_rt_reperform")
     }
 }
@@ -2092,6 +2143,7 @@ fn ffi_fiber_resume_discontinue_and_reperform() -> OlangResult<()> {
 /// Returns [`OlangError`] if any closure arity, method lookup, or C call fails.
 #[test]
 fn ffi_multi_arity_closures_vtable_and_c_call_gc() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Exercising closure arities, method vtables, and `c_call_gc` on attached thread domain.
     unsafe {
         let ds = caml_domain_state_ptr();
@@ -2119,7 +2171,7 @@ fn ffi_multi_arity_closures_vtable_and_c_call_gc() -> OlangResult<()> {
         let mut a3 = [v1, v1, v1];
         let _ = caml_callbackN(cl6, 3, a3.as_mut_ptr());
 
-        let direct_obj = from_c_val(caml_alloc_shr(2, BlockTag::Object.to_byte()));
+        let direct_obj = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Object.to_byte())));
         direct_obj.as_block_ptr()?.write(from_c_val(cl_inc).raw());
         ensure(
             olang_rt_lookup_method(direct_obj.raw().cast_signed(), 99, 99)
@@ -2181,6 +2233,7 @@ fn ffi_multi_arity_closures_vtable_and_c_call_gc() -> OlangResult<()> {
 /// Returns [`OlangError`] if either vtable binary-search probe fails.
 #[test]
 fn ffi_vtable_binary_search_both_halves() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: Allocating and querying a 3-method object vtable on attached thread domain.
     unsafe {
         let _ = caml_domain_state_ptr();
@@ -2195,7 +2248,7 @@ fn ffi_vtable_binary_search_both_halves() -> OlangResult<()> {
         vp3.add(5).write(RuntimeValue::from_i64_wrapping(20).raw());
         vp3.add(6).write(from_c_val(cl_inc).raw());
         vp3.add(7).write(RuntimeValue::from_i64_wrapping(30).raw());
-        let obj3m = from_c_val(caml_alloc_shr(2, BlockTag::Object.to_byte()));
+        let obj3m = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Object.to_byte())));
         obj3m.as_block_ptr()?.write(vt3.raw());
         ensure(
             olang_rt_lookup_method(obj3m.raw().cast_signed(), 10, 777)
@@ -2232,6 +2285,7 @@ fn expect_caml_unwind<T>(msg: &str, f: impl FnOnce() -> T) -> OlangResult<()> {
 /// Returns [`OlangError`] if any invalid FFI input fails to unwind cleanly.
 #[test]
 fn ffi_alloc_and_bigarray_fault_traps() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: All invalid alloc/bigarray FFI calls run inside `expect_caml_unwind`.
     unsafe {
         let ds = caml_domain_state_ptr();
@@ -2279,6 +2333,7 @@ fn ffi_alloc_and_bigarray_fault_traps() -> OlangResult<()> {
 /// Returns [`OlangError`] if any invalid `runtime_ops` FFI input fails to unwind cleanly.
 #[test]
 fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
+    let _detach = DetachTestThreadOnDrop;
     // SAFETY: All invalid FFI calls are executed inside `expect_caml_unwind` traps.
     unsafe {
         let ds = caml_domain_state_ptr();
@@ -2298,7 +2353,7 @@ fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
         empty_vt
             .as_block_ptr()?
             .write(RuntimeValue::from_i64_wrapping(0).raw());
-        let miss_obj = from_c_val(caml_alloc_shr(2, BlockTag::Object.to_byte()));
+        let miss_obj = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Object.to_byte())));
         miss_obj.as_block_ptr()?.write(empty_vt.raw());
 
         let cons_bad = caml_alloc_shr(2, 0);
@@ -2313,7 +2368,7 @@ fn ffi_invalid_argument_and_fault_traps() -> OlangResult<()> {
         let dom_ok2 = olang_rt_domain_spawn(from_c_val(cl_inc).raw().cast_signed());
         let _ = olang_rt_domain_join(dom_ok2);
 
-        let cl_1word = from_c_val(caml_alloc_shr(1, BlockTag::Closure.to_byte()));
+        let cl_1word = from_c_val(caml_alloc_shr(1, u32::from(BlockTag::Closure.to_byte())));
         let cl_null = build_test_closure(0, 1, &[]);
         let cl_zero_ar = build_test_closure(cl1_addr(sample_cl_inc), 1, &[]);
         from_c_val(cl_zero_ar).as_block_ptr()?.add(1).write(0);
@@ -2505,7 +2560,11 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
 /// Returns [`OlangError`] if compiling, loading, symbol lookup, or any conformance C FFI stub invocation fails.
 #[test]
 fn real_c_conformance_stubs_end_to_end() -> OlangResult<()> {
+    unsafe {
+        let _ = caml_c_thread_unregister();
+    }
     let dylib_path = compile_conformance_c_stubs_dylib()?;
+    let _detach = DetachTestThreadOnDrop;
 
     // SAFETY: Loading and invoking compiled conformance C stubs against in-process `olang-rt`.
     unsafe {
@@ -2640,6 +2699,7 @@ fn inline_arg_buffer_and_fast_apply_arities_cover_all_branches() -> OlangResult<
     )?;
 
     // SAFETY: Exercising `olang_rt_apply1..4` across 0, 1, 2, 3, and 4 captures.
+    let _detach = DetachTestThreadOnDrop;
     unsafe {
         let ds = caml_domain_state_ptr();
         let u1 = RuntimeValue::from_i64_wrapping(2);
@@ -2882,6 +2942,9 @@ fn fast_immediate_compare_and_seeded_hash_coverage() -> OlangResult<()> {
 /// Returns [`OlangError`] if thread spawn, registration, or automatic exit detach fails.
 #[test]
 fn foreign_thread_auto_detach_on_exit_without_unregister() -> OlangResult<()> {
+    unsafe {
+        let _ = caml_c_thread_unregister();
+    }
     let handle = std::thread::spawn(|| -> i32 {
         // SAFETY: Exercising unattached `unregister -> 0`, `register -> 1`, young allocation, and exit without unregister!
         unsafe {
@@ -2933,4 +2996,332 @@ fn foreign_thread_auto_detach_on_exit_without_unregister() -> OlangResult<()> {
         }
     }
     Ok(())
+}
+
+/// Uniform `(ds, clos_ptr, a0..a9)` 10-argument callback reading captured word at `Field(clos, 2)`.
+///
+/// # Arguments
+/// * `_ds` - Executing `*mut CamlDomainState`.
+/// * `clos` - Raw uniform `Closure_tag` block word.
+/// * `a0` - Tagged integer argument 0.
+/// * `a1` - Tagged integer argument 1.
+/// * `a2` - Tagged integer argument 2.
+/// * `a3` - Tagged integer argument 3.
+/// * `a4` - Tagged integer argument 4.
+/// * `a5` - Tagged integer argument 5.
+/// * `a6` - Tagged integer argument 6.
+/// * `a7` - Tagged integer argument 7.
+/// * `a8` - Tagged integer argument 8.
+/// * `a9` - Tagged integer argument 9.
+///
+/// # Returns
+/// Tagged integer sum of captured slot plus `a0..a9`.
+///
+/// # Safety
+/// `clos` must be a live `Closure_tag` block with a tagged integer at `Field(clos, 2)`.
+unsafe extern "C" fn uniform_sum10_entry(
+    _ds: *mut CamlDomainState,
+    clos: i64,
+    a0: i64,
+    a1: i64,
+    a2: i64,
+    a3: i64,
+    a4: i64,
+    a5: i64,
+    a6: i64,
+    a7: i64,
+    a8: i64,
+    a9: i64,
+) -> i64 {
+    let p = ptr::with_exposed_provenance::<u64>(usize::try_from(clos.cast_unsigned()).unwrap_or(0));
+    // SAFETY: `Field(clos, 2)` stores the captured tagged base integer.
+    let cap = unsafe { p.add(2).read().cast_signed() >> 1 };
+    let args = [a0, a1, a2, a3, a4, a5, a6, a7, a8, a9];
+    let mut sum = cap;
+    for v in args {
+        sum = sum.saturating_add(v >> 1);
+    }
+    to_c_val(RuntimeValue::from_i64_wrapping(sum))
+}
+
+/// Uniform 2-argument curried producer returning an inner uniform 1-argument closure for over-application.
+///
+/// # Arguments
+/// * `_ds` - Executing `*mut CamlDomainState`.
+/// * `clos` - Raw uniform `Closure_tag` block word.
+/// * `a0` - First tagged integer argument.
+/// * `a1` - Second tagged integer argument.
+///
+/// # Returns
+/// Inner uniform arity-1 closure capturing `cap + a0 + a1`.
+///
+/// # Safety
+/// `clos` must be a live uniform `Closure_tag` block with captured integer at `Field(clos, 2)`.
+unsafe extern "C" fn uniform_curry2_then_1(
+    _ds: *mut CamlDomainState,
+    clos: i64,
+    a0: i64,
+    a1: i64,
+) -> i64 {
+    let p = ptr::with_exposed_provenance::<u64>(usize::try_from(clos.cast_unsigned()).unwrap_or(0));
+    // SAFETY: `Field(clos, 2)` holds captured tagged integer.
+    let cap = unsafe { p.add(2).read().cast_signed() >> 1 };
+    let acc = cap.saturating_add(a0 >> 1).saturating_add(a1 >> 1);
+    mk_uniform_closure_for_test(uniform_unary_leaf_addr(), 1, acc)
+}
+
+/// Uniform 1-argument leaf callback adding captured `Field(clos, 2)` to `x`.
+///
+/// # Arguments
+/// * `_ds` - Executing `*mut CamlDomainState`.
+/// * `clos` - Raw uniform `Closure_tag` block word.
+/// * `x` - Tagged integer argument.
+///
+/// # Returns
+/// Tagged integer sum `cap + x`.
+///
+/// # Safety
+/// `clos` must be a live uniform `Closure_tag` block with captured integer at `Field(clos, 2)`.
+unsafe extern "C" fn uniform_unary_leaf(_ds: *mut CamlDomainState, clos: i64, x: i64) -> i64 {
+    let p = ptr::with_exposed_provenance::<u64>(usize::try_from(clos.cast_unsigned()).unwrap_or(0));
+    // SAFETY: `Field(clos, 2)` holds captured tagged integer.
+    let cap = unsafe { p.add(2).read().cast_signed() >> 1 };
+    to_c_val(RuntimeValue::from_i64_wrapping(cap.saturating_add(x >> 1)))
+}
+
+/// Returns raw `usize` address of [`uniform_unary_leaf`].
+///
+/// # Returns
+/// Code pointer address as `usize`.
+fn uniform_unary_leaf_addr() -> usize {
+    let f: unsafe extern "C" fn(*mut CamlDomainState, i64, i64) -> i64 = uniform_unary_leaf;
+    // SAFETY: Thin `extern "C"` function pointer has `usize` layout.
+    unsafe { ptr::from_ref(&f).cast::<usize>().read() }
+}
+
+/// Allocates a 1-capture `UNIFORM_CLOS_ABI_TAG_BIT` `Closure_tag` block in `MajorHeap`.
+///
+/// # Arguments
+/// * `code_addr` - Compiled `extern "C"` entrypoint address.
+/// * `arity` - Uniform closure parameter arity (`>= 1`).
+/// * `captured_int` - Signed integer stored tagged at `Field(clos, 2)`.
+///
+/// # Returns
+/// Raw `i64` closure block word.
+fn mk_uniform_closure_for_test(code_addr: usize, arity: u64, captured_int: i64) -> i64 {
+    use olang_rt::ffi::runtime_ops::UNIFORM_CLOS_ABI_TAG_BIT;
+    use olang_types::ocaml_abi::BlockTag;
+    // SAFETY: Allocating 3-word `Closure_tag` block and initializing `[code, closinfo, cap]`.
+    unsafe {
+        let cl = caml_alloc_shr(3, u32::from(BlockTag::Closure.to_byte()));
+        let p = ptr::with_exposed_provenance_mut::<u64>(
+            usize::try_from(cl.cast_unsigned()).unwrap_or(0),
+        );
+        p.write(u64::try_from(code_addr).unwrap_or(0));
+        p.add(1).write(UNIFORM_CLOS_ABI_TAG_BIT | (arity << 1) | 1);
+        p.add(2)
+            .write(RuntimeValue::from_i64_wrapping(captured_int).raw());
+        cl
+    }
+}
+
+/// Exercises Phase 3B.1 `UNIFORM_CLOS_ABI_TAG_BIT` direct closure dispatch, partial currying across
+/// `rem_arity = 1..=8` and `> 8` step-curried (`10`-arg closure), and over-application.
+///
+/// # Errors
+/// Returns [`OlangError`] if any uniform closure partial/exact/over-application result mismatches.
+#[test]
+fn phase_3b1_uniform_closure_partial_currying_and_overapply() -> OlangResult<()> {
+    let f10: unsafe extern "C" fn(
+        *mut CamlDomainState,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) -> i64 = uniform_sum10_entry;
+    let f2_1: unsafe extern "C" fn(*mut CamlDomainState, i64, i64, i64) -> i64 =
+        uniform_curry2_then_1;
+    // SAFETY: Exercising `olang_rt_apply1..4` and `olang_rt_apply_n` on live uniform closures.
+    unsafe {
+        let ds = caml_domain_state_ptr();
+        let addr10 = ptr::from_ref(&f10).cast::<usize>().read();
+        let addr2_1 = ptr::from_ref(&f2_1).cast::<usize>().read();
+        let cl10 = mk_uniform_closure_for_test(addr10, 10, 100);
+        let ten_args: [i64; 10] =
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(|n| to_c_val(RuntimeValue::from_i64_wrapping(n)));
+
+        // Exercise every `select_uniform_partial_trampoline(rem_arity)` branch (`rem_arity = 9` -> `> 8` step-curried,
+        // and `rem_arity = 8, 7, 6, 5, 4, 3, 2, 1`):
+        for first_k in 1..=9_usize {
+            let p = olang_rt_apply_n(
+                ds,
+                cl10,
+                i64::try_from(first_k).unwrap_or(1),
+                ten_args.as_ptr(),
+            );
+            let rem = 10_usize.saturating_sub(first_k);
+            let tail_ptr = ten_args.as_ptr().add(first_k);
+            let out = match rem {
+                1 => olang_rt_apply1(ds, p, *tail_ptr),
+                2 => olang_rt_apply2(ds, p, *tail_ptr, *tail_ptr.add(1)),
+                3 => olang_rt_apply3(ds, p, *tail_ptr, *tail_ptr.add(1), *tail_ptr.add(2)),
+                4 => olang_rt_apply4(
+                    ds,
+                    p,
+                    *tail_ptr,
+                    *tail_ptr.add(1),
+                    *tail_ptr.add(2),
+                    *tail_ptr.add(3),
+                ),
+                _ => olang_rt_apply_n(ds, p, i64::try_from(rem).unwrap_or(1), tail_ptr),
+            };
+            ensure(
+                out == to_c_val(RuntimeValue::from_i64_wrapping(155)),
+                "uniform 10-arg closure partial + remainder saturation == 155",
+            )?;
+        }
+
+        // Exercise uniform over-application (`arity 2` returning uniform `arity 1`, applied to 3 args at once):
+        let cl_over = mk_uniform_closure_for_test(addr2_1, 2, 50);
+        let over_out = olang_rt_apply3(ds, cl_over, ten_args[0], ten_args[1], ten_args[2]);
+        ensure(
+            over_out == to_c_val(RuntimeValue::from_i64_wrapping(56)),
+            "uniform over-application (50 + 1 + 2 + 3 == 56)",
+        )
+    }
+}
+
+/// Outlined `try` body helper returning `env + 10` normally for `olang_rt_wasm_try_inline`.
+///
+/// # Arguments
+/// * `env_addr` - Exposed provenance address of a stack `u64` word.
+///
+/// # Returns
+/// `*env_addr + 10`.
+extern "C" fn wasm_try_inline_ok_body(env_addr: usize) -> u64 {
+    // SAFETY: `env_addr` points to a stack `u64` word in `inline_cfg_exn_traps_and_wasm_try_inline_covered`.
+    unsafe {
+        let _ = caml_domain_state_ptr();
+        let base = ptr::with_exposed_provenance::<u64>(env_addr).read();
+        base.saturating_add(10)
+    }
+}
+
+/// Outlined `try` body helper raising its `*env_addr` exception word via `olang_rt_raise`.
+///
+/// # Arguments
+/// * `env_addr` - Exposed provenance address of a stack `i64` exception packet word.
+///
+/// # Returns
+/// Diverges via `olang_rt_raise`.
+extern "C" fn wasm_try_inline_raise_body(env_addr: usize) -> u64 {
+    // SAFETY: `env_addr` points to a stack `i64` exception word; active trap is installed by `olang_rt_wasm_try_inline`.
+    unsafe {
+        let ds = caml_domain_state_ptr();
+        let exn = ptr::with_exposed_provenance::<i64>(env_addr).read();
+        olang_rt_raise(ds, exn)
+    }
+}
+
+/// Helper exercising `@olang_rt_push_inline_exn_trap` + `@olang_rt_arch_setjmp` across both normal and throwing runs.
+///
+/// # Arguments
+/// * `ds` - Active [`CamlDomainState`] pointer.
+/// * `should_raise` - Whether to invoke `olang_rt_raise` inside the inline trap region.
+/// * `exn_val` - Exception packet word raised when `should_raise` is `true`.
+///
+/// # Returns
+/// Normal tagged `77` or caught `exn_val`.
+///
+/// # Safety
+/// `ds` must point to the active thread's [`CamlDomainState`].
+#[inline(never)]
+unsafe fn run_native_inline_setjmp_trial(
+    ds: *mut CamlDomainState,
+    should_raise: bool,
+    exn_val: i64,
+) -> i64 {
+    // SAFETY: Installing inline trap and calling `olang_rt_arch_setjmp` in the same frame before `olang_rt_raise`.
+    unsafe {
+        let jmp_ptr = olang_rt_push_inline_exn_trap(ds);
+        let sj = olang_rt_arch_setjmp(jmp_ptr);
+        if sj != 0 {
+            return olang_rt_take_caught_exn(ds);
+        }
+        if should_raise {
+            olang_rt_raise(ds, exn_val);
+        }
+        olang_rt_release_inline_exn_trap(
+            ds,
+            i64::try_from(jmp_ptr.expose_provenance()).unwrap_or(0),
+        );
+        to_c_val(RuntimeValue::from_i64_wrapping(77))
+    }
+}
+
+/// Exercises native inline `setjmp`/`longjmp` exception traps and `olang_rt_wasm_try_inline`.
+///
+/// # Errors
+/// Returns [`OlangError`] if normal or throwing inline trap outcomes mismatch expectations.
+#[test]
+fn inline_cfg_exn_traps_and_wasm_try_inline_covered() -> OlangResult<()> {
+    // SAFETY: Exercising zero-allocation inline trap FFI entrypoints on the attached test domain.
+    unsafe {
+        let ds = caml_domain_state_ptr();
+        olang_rt_release_inline_exn_trap(ds, 0);
+        olang_rt_release_inline_exn_trap(ds, 1);
+
+        let exn_pkt = to_c_val(RuntimeValue::from_i64_wrapping(913));
+        let ok_res = run_native_inline_setjmp_trial(ds, false, exn_pkt);
+        ensure(
+            ok_res == to_c_val(RuntimeValue::from_i64_wrapping(77)),
+            "inline setjmp trap normal completion",
+        )?;
+        let caught_res = run_native_inline_setjmp_trial(ds, true, exn_pkt);
+        ensure(
+            caught_res == exn_pkt,
+            "inline setjmp trap unwinds and recovers caught_exn",
+        )?;
+
+        let mut env_word: u64 = 32;
+        let mut out_normal: u64 = 0;
+        let rc_ok = olang_rt_wasm_try_inline(
+            ds,
+            wasm_try_inline_ok_body,
+            (&raw mut env_word).cast::<c_void>(),
+            &raw mut out_normal,
+        );
+        ensure(
+            rc_ok == 0 && out_normal == 42,
+            "wasm_try_inline normal out_normal == 42",
+        )?;
+
+        let rc_null = olang_rt_wasm_try_inline(
+            ds,
+            wasm_try_inline_ok_body,
+            (&raw mut env_word).cast::<c_void>(),
+            ptr::null_mut(),
+        );
+        ensure(rc_null == 0, "wasm_try_inline normal with null out_normal")?;
+
+        let mut raise_env: i64 = exn_pkt;
+        let rc_err = olang_rt_wasm_try_inline(
+            ds,
+            wasm_try_inline_raise_body,
+            (&raw mut raise_env).cast::<c_void>(),
+            ptr::null_mut(),
+        );
+        let taken = olang_rt_take_caught_exn(ds);
+        ensure(
+            rc_err == 1 && taken == exn_pkt,
+            "wasm_try_inline catches exception and populates caught_exn_slot",
+        )
+    }
 }

@@ -2,8 +2,8 @@
 //! Bytecode instruction set architecture, `.ocmo` / `.ocma` / executable codec, and verifier.
 //!
 //! Encodes and decodes deterministic `OLANGBC\x01` binary bytecode modules protected by a
-//! 32-byte `SHA-256` payload digest, supporting single compilation units (`.ocmo`), bytecode
-//! archives (`.ocma`), and standalone `#!` shebang executables.
+//! 32-byte `SHA-256` payload digest, supporting single compilation units (`.ocmo`/`.cmo`),
+//! bytecode archives (`.ocma`/`.cma`), and standalone `#!` shebang executables.
 
 use std::path::Path;
 
@@ -16,7 +16,7 @@ pub const OLANGBC_MAGIC: &[u8; 8] = b"OLANGBC\x01";
 /// Default `#!` interpreter shebang prepended to standalone bytecode executables.
 pub const BYTECODE_SHEBANG: &str = "#!/usr/bin/env olangrun\n";
 
-/// Imported `.ocmi` interface assumption entry `(module_name, sha256_digest)`.
+/// Imported `.ocmi` / `.cmi` interface assumption entry `(module_name, sha256_digest)`.
 pub type BcAssumption = (String, [u8; 32]);
 
 /// Exported value/function entry `(symbol_name, arity)` (`0` for non-function values).
@@ -29,7 +29,7 @@ pub enum BcConst {
     Unit,
     /// Boolean literal (`false` or `true`).
     Bool(bool),
-    /// 64-bit signed integer literal.
+    /// 63/64-bit signed immediate integer literal (`42`).
     Int(i64),
     /// IEEE-754 `f64` raw bit representation (`f64::to_bits`).
     FloatBits(u64),
@@ -37,12 +37,18 @@ pub enum BcConst {
     Char(u8),
     /// UTF-8 / raw byte string literal (stored losslessly as bytes or symbol text).
     String(String),
+    /// Boxed 32-bit signed integer literal (`42l`).
+    Int32(i32),
+    /// Boxed 64-bit signed integer literal (`42L`).
+    Int64(i64),
+    /// Boxed target-word signed integer literal (`42n`).
+    Nativeint(i64),
 }
 
 /// Unary primitive operation executed by [`Instr::UnaryOp`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UnaryOp {
-    /// Integer negation (`~-`).
+    /// Integer negation (`~-` on `int`, `int32`, `int64`, or `nativeint`).
     NegInt,
     /// Floating-point negation (`~-.`).
     NegFloat,
@@ -122,7 +128,7 @@ pub enum BcPattern {
     Interval(BcConst, BcConst),
     /// Matches an `N`-element tuple.
     Tuple(Vec<Self>),
-    /// Matches a variant, list, exception, or polymorphic-variant constructor tag.
+    /// Matches a closed variant, list, canonical built-in exception, or polymorphic-variant tag.
     Variant {
         /// Constructor or `` `Poly `` tag name (`"None"`, `"Some"`, `"[]"`, `"::"`, `` "`Tag" ``).
         tag: String,
@@ -135,6 +141,16 @@ pub enum BcPattern {
     Array(Vec<Self>),
     /// Disjunctive `left | right` pattern.
     Or(Box<Self>, Box<Self>),
+    /// Matches a generative extensible constructor (`exception` or `type +=`) whose runtime
+    /// `ExtCtor` descriptor was preloaded into `frame.locals[ctor_slot]`.
+    ExtVariant {
+        /// Display constructor name (`"E"`, `"Ask"`).
+        tag: String,
+        /// Frame local slot holding the expected `VmValue::ExtCtor` descriptor.
+        ctor_slot: u16,
+        /// Optional payload pattern.
+        payload: Option<Box<Self>>,
+    },
 }
 
 /// Verified stack/register VM bytecode instruction.
@@ -197,7 +213,7 @@ pub enum Instr {
     ArraySet,
     /// Pops `binding_count` `(name_str, value)` pairs and builds a runtime module structure.
     MakeModule(u16),
-    /// Pops a runtime module structure and imports its bindings into the active global environment.
+    /// Pops a runtime module structure and imports its bindings into the active unit global environment.
     OpenModule,
     /// Pops a zero-argument thunk closure and allocates a memoizing `Lazy.t` cell.
     MakeLazy,
@@ -218,8 +234,74 @@ pub enum Instr {
     Raise,
     /// Pops `(body_thunk, retc, exnc, effc)` closures and executes `body_thunk ()` under a deep effect handler.
     HandleEffects,
-    /// Pops an algebraic effect value and suspends up to the nearest deep effect handler.
+    /// Pops an algebraic effect value and suspends up to the nearest effect handler.
     PerformEffect,
+    /// Pops `arg_count` arguments and a callable, reusing the top frame in `O(1)` stack space when eligible.
+    TailCall(u16),
+    /// Pops `arg_count` arguments and an object receiver, tail-calling method `constants[method_const]` in `O(1)` stack space.
+    TailCallMethod {
+        /// Constant-pool string index of the method identifier.
+        method_const: u32,
+        /// Explicit argument count excluding the implicit `self` receiver.
+        arg_count: u16,
+    },
+    /// Pops `arg_count` arguments and an object receiver, invoking method `constants[method_const]`.
+    SendMethod {
+        /// Constant-pool string index of the method identifier.
+        method_const: u32,
+        /// Explicit argument count excluding the implicit `self` receiver.
+        arg_count: u16,
+    },
+    /// Pops `arg_count` arguments, `self` receiver, and `super` method-table object, invoking `constants[method_const]`.
+    SuperSendMethod {
+        /// Constant-pool string index of the method identifier.
+        method_const: u32,
+        /// Explicit argument count excluding the implicit `self` receiver.
+        arg_count: u16,
+    },
+    /// Allocates a fresh empty object shell for `class_id` with unique `oid` and empty mutable `fields` record.
+    MakeObject(u32),
+    /// Pops `(child_obj, parent_obj)` and merges `parent_obj`'s instance fields and methods into `child_obj`.
+    MergeParentObject,
+    /// Pops `(child_obj, parent_obj)` and pushes a `super` proxy sharing `child_obj.fields` with `parent_obj.methods`.
+    MakeSuperView,
+    /// Pops `(obj, method_closure)`, inserts `constants[method_const]` into `obj.methods`, and pushes updated `obj`.
+    SetObjMethod(u32),
+    /// Pops `obj` and pushes instance variable `constants[field_const]` from `obj.fields`.
+    GetObjField(u32),
+    /// Pops `(obj, value)`, mutates instance variable `constants[field_const]` in `obj.fields`, and pushes `()`.
+    SetObjField(u32),
+    /// Pops `obj`, pushes `obj.fields[name]` if present, otherwise resolves `constants[name_const]` in globals.
+    LoadObjFieldOrGlobal(u32),
+    /// Pops `update_count` `(field_name_str, val)` pairs and `obj`, allocating a shallow-cloned object with fresh `oid`.
+    CloneObject(u16),
+    /// Pops a class constructor/object value; invokes 0-arity class thunks to produce a fresh object instance.
+    InstantiateClass,
+    /// Mints a fresh generative `ExtCtorId` for tag `constants[tag_const]` and pushes `VmValue::ExtCtor`.
+    AllocExtCtor(u32),
+    /// Resolves `"ext#<tag>"` in unit/shared globals (or canonical built-in stamp) for `constants[tag_const]`.
+    LoadExtCtor(u32),
+    /// Pops a `VmValue::Module` and resolves `"ext#<tag>"` inside it (or canonical built-in stamp) for `constants[tag_const]`.
+    LoadExtCtorFromModule(u32),
+    /// Pops a scoped open-overlay `VmValue::Module` and resolves `"ext#<tag>"` for `constants[tag_const]`.
+    LoadScopedExtCtor(u32),
+    /// Pops `VmValue::ExtCtor` and constructs a nullary `VmValue::ExtVariant`.
+    MakeExtVariantNullary,
+    /// Pops `payload` and `VmValue::ExtCtor` and constructs a unary `VmValue::ExtVariant`.
+    MakeExtVariantUnary,
+    /// Pops `(lhs_mod, rhs_mod)` and pushes a `VmValue::Module` merging `rhs_mod` entries over `lhs_mod`.
+    MergeModules,
+    /// Pops `keep_count` allowed key strings and a `VmValue::Module`, filtering the module to allowed keys.
+    SealModule(u16),
+    /// Pops an open-overlay `VmValue::Module` and resolves `constants[name_const]` in overlay -> unit -> shared globals.
+    LoadScopedGlobal(u32),
+    /// Resolves C `external` primitive `constants[sym_const]` with formal `arity` via builtins, `olang-rt`, or `-dllib`.
+    ResolveExternal {
+        /// Constant-pool string index of the C primitive symbol.
+        sym_const: u32,
+        /// Formal OCaml arrow arity of the external declaration.
+        arity: u16,
+    },
 }
 
 /// Compiled function or unit initializer inside a [`BytecodeUnit`].
@@ -239,7 +321,7 @@ pub struct BcFunction {
     pub local_names: Vec<(u16, String)>,
 }
 
-/// Complete compiled bytecode unit (`.ocmo` payload).
+/// Complete compiled bytecode unit (`.ocmo` / `.cmo` payload).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BytecodeUnit {
     /// Capitalized OCaml unit name (`"Demo"`).
@@ -258,12 +340,12 @@ pub struct BytecodeUnit {
     pub functions: Vec<BcFunction>,
 }
 
-/// Decoded `OLANGBC\x01` container (`SingleUnit` `.ocmo`, `Archive` `.ocma`, or `Executable`).
+/// Decoded `OLANGBC\x01` container (`SingleUnit` `.ocmo`/`.cmo`, `Archive` `.ocma`/`.cma`, or `Executable`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum BytecodeArtifact {
-    /// Single compiled unit (`.ocmo`).
+    /// Single compiled unit (`.ocmo` / `.cmo`).
     SingleUnit(BytecodeUnit),
-    /// Multi-unit bytecode library archive (`.ocma`).
+    /// Multi-unit bytecode library archive (`.ocma` / `.cma`).
     Archive(Vec<BytecodeUnit>),
     /// Linked multi-unit standalone executable (optionally `#!` shebang-prefixed).
     Executable(Vec<BytecodeUnit>),
@@ -454,6 +536,82 @@ fn verify_function(
     Ok(())
 }
 
+/// Extracts a constant-pool index referenced by `instr`, if `instr` carries one.
+///
+/// # Arguments
+/// * `instr` - Instruction to inspect.
+///
+/// # Returns
+/// `Some(const_idx)` if `instr` indexes `BytecodeUnit::constants`, else `None`.
+const fn instr_const_operand(instr: Instr) -> Option<u32> {
+    match instr {
+        Instr::Const(c)
+        | Instr::LoadGlobal(c)
+        | Instr::StoreGlobal(c)
+        | Instr::MakeVariantNullary(c)
+        | Instr::MakeVariantUnary(c)
+        | Instr::GetField(c)
+        | Instr::SetField(c)
+        | Instr::TailCallMethod {
+            method_const: c, ..
+        }
+        | Instr::SendMethod {
+            method_const: c, ..
+        }
+        | Instr::SuperSendMethod {
+            method_const: c, ..
+        }
+        | Instr::SetObjMethod(c)
+        | Instr::GetObjField(c)
+        | Instr::SetObjField(c)
+        | Instr::LoadObjFieldOrGlobal(c)
+        | Instr::AllocExtCtor(c)
+        | Instr::LoadExtCtor(c)
+        | Instr::LoadExtCtorFromModule(c)
+        | Instr::LoadScopedExtCtor(c)
+        | Instr::LoadScopedGlobal(c)
+        | Instr::ResolveExternal { sym_const: c, .. } => Some(c),
+        Instr::Pop
+        | Instr::Dup
+        | Instr::LoadLocal(_)
+        | Instr::StoreLocal(_)
+        | Instr::LoadCapture(_)
+        | Instr::MakeClosure { .. }
+        | Instr::Call(_)
+        | Instr::TailCall(_)
+        | Instr::Return
+        | Instr::Jump(_)
+        | Instr::JumpIfFalse(_)
+        | Instr::UnaryOp(_)
+        | Instr::BinaryOp(_)
+        | Instr::MakeTuple(_)
+        | Instr::MakeRecord(_)
+        | Instr::UpdateRecord(_)
+        | Instr::MakeArray(_)
+        | Instr::ArrayGet
+        | Instr::ArraySet
+        | Instr::MakeModule(_)
+        | Instr::OpenModule
+        | Instr::MakeLazy
+        | Instr::ForceLazy
+        | Instr::TryMatch { .. }
+        | Instr::PushTrap(_)
+        | Instr::PopTrap
+        | Instr::Raise
+        | Instr::HandleEffects
+        | Instr::PerformEffect
+        | Instr::MakeObject(_)
+        | Instr::MergeParentObject
+        | Instr::MakeSuperView
+        | Instr::CloneObject(_)
+        | Instr::InstantiateClass
+        | Instr::MakeExtVariantNullary
+        | Instr::MakeExtVariantUnary
+        | Instr::MergeModules
+        | Instr::SealModule(_) => None,
+    }
+}
+
 /// Verifies operand bounds on a single [`Instr`].
 ///
 /// # Arguments
@@ -475,74 +633,44 @@ fn verify_instr(
     pat_len: usize,
 ) -> OlangResult<()> {
     let idx_of = |v: u32| usize::try_from(v).unwrap_or(usize::MAX);
-    match instr {
-        Instr::Const(c)
-        | Instr::LoadGlobal(c)
-        | Instr::StoreGlobal(c)
-        | Instr::MakeVariantNullary(c)
-        | Instr::MakeVariantUnary(c)
-        | Instr::GetField(c)
-        | Instr::SetField(c) => {
-            if idx_of(c) >= const_len {
-                return Err(bc_err(
-                    unit_label,
-                    format!("constant index {c} out of bounds"),
-                ));
-            }
+    if let Some(c) = instr_const_operand(instr) {
+        if idx_of(c) >= const_len {
+            return Err(bc_err(
+                unit_label,
+                format!("constant index {c} out of bounds"),
+            ));
         }
-        Instr::MakeClosure { func_id, .. } => {
-            if idx_of(func_id) >= func_len {
-                return Err(bc_err(
-                    unit_label,
-                    format!("function index {func_id} out of bounds"),
-                ));
-            }
-        }
-        Instr::Jump(pc) | Instr::JumpIfFalse(pc) | Instr::PushTrap(pc) => {
-            if idx_of(pc) >= code_len {
-                return Err(bc_err(
-                    unit_label,
-                    format!("jump target {pc} out of bounds"),
-                ));
-            }
-        }
-        Instr::TryMatch { pat_idx, fail_pc } => {
-            if idx_of(pat_idx) >= pat_len || idx_of(fail_pc) >= code_len {
-                return Err(bc_err(
-                    unit_label,
-                    "TryMatch index or fail_pc out of bounds",
-                ));
-            }
-        }
-        Instr::Pop
-        | Instr::Dup
-        | Instr::LoadLocal(_)
-        | Instr::StoreLocal(_)
-        | Instr::LoadCapture(_)
-        | Instr::Call(_)
-        | Instr::Return
-        | Instr::UnaryOp(_)
-        | Instr::BinaryOp(_)
-        | Instr::MakeTuple(_)
-        | Instr::MakeRecord(_)
-        | Instr::UpdateRecord(_)
-        | Instr::MakeArray(_)
-        | Instr::ArrayGet
-        | Instr::ArraySet
-        | Instr::MakeModule(_)
-        | Instr::OpenModule
-        | Instr::MakeLazy
-        | Instr::ForceLazy
-        | Instr::PopTrap
-        | Instr::Raise
-        | Instr::HandleEffects
-        | Instr::PerformEffect => {}
+        return Ok(());
+    }
+    if let Instr::MakeClosure { func_id, .. } = instr
+        && idx_of(func_id) >= func_len
+    {
+        return Err(bc_err(
+            unit_label,
+            format!("function index {func_id} out of bounds"),
+        ));
+    }
+    if let Instr::Jump(pc) | Instr::JumpIfFalse(pc) | Instr::PushTrap(pc) = instr
+        && idx_of(pc) >= code_len
+    {
+        return Err(bc_err(
+            unit_label,
+            format!("jump target {pc} out of bounds"),
+        ));
+    }
+    if let Instr::TryMatch { pat_idx, fail_pc } = instr
+        && (idx_of(pat_idx) >= pat_len || idx_of(fail_pc) >= code_len)
+    {
+        return Err(bc_err(
+            unit_label,
+            "TryMatch index or fail_pc out of bounds",
+        ));
     }
     Ok(())
 }
 
 impl BytecodeUnit {
-    /// Encodes this [`BytecodeUnit`] as a standalone `.ocmo` (`OLANGBC\x01` + `SHA-256`) byte vector.
+    /// Encodes this [`BytecodeUnit`] as a standalone `.ocmo`/`.cmo` (`OLANGBC\x01` + `SHA-256`) byte vector.
     ///
     /// # Returns
     /// Deterministic `.ocmo` binary envelope.
@@ -551,11 +679,11 @@ impl BytecodeUnit {
         BytecodeArtifact::SingleUnit(self.clone()).encode_bytes()
     }
 
-    /// Decodes and verifies a `.ocmo` [`BytecodeUnit`] from raw bytes.
+    /// Decodes and verifies a `.ocmo`/`.cmo` [`BytecodeUnit`] from raw bytes.
     ///
     /// # Arguments
     /// * `path` - Artifact path for error messages.
-    /// * `bytes` - Raw `.ocmo` bytes.
+    /// * `bytes` - Raw `.ocmo`/`.cmo` bytes.
     ///
     /// # Returns
     /// Verified [`BytecodeUnit`].
@@ -823,6 +951,33 @@ fn encode_const(buf: &mut Vec<u8>, c: &BcConst) {
             buf.push(5);
             write_str(buf, s);
         }
+        BcConst::Int32(n) => {
+            buf.push(6);
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        BcConst::Int64(n) => {
+            buf.push(7);
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+        BcConst::Nativeint(n) => {
+            buf.push(8);
+            buf.extend_from_slice(&n.to_le_bytes());
+        }
+    }
+}
+
+/// Encodes an optional sub-pattern (`0` for `None`, `1` + encoded pattern for `Some`).
+///
+/// # Arguments
+/// * `buf` - Destination buffer.
+/// * `payload` - Optional sub-pattern.
+fn encode_opt_pattern(buf: &mut Vec<u8>, payload: Option<&BcPattern>) {
+    match payload {
+        None => buf.push(0),
+        Some(inner) => {
+            buf.push(1);
+            encode_pattern(buf, inner);
+        }
     }
 }
 
@@ -862,13 +1017,7 @@ fn encode_pattern(buf: &mut Vec<u8>, pat: &BcPattern) {
         BcPattern::Variant { tag, payload } => {
             buf.push(6);
             write_str(buf, tag);
-            match payload {
-                None => buf.push(0),
-                Some(inner) => {
-                    buf.push(1);
-                    encode_pattern(buf, inner);
-                }
-            }
+            encode_opt_pattern(buf, payload.as_deref());
         }
         BcPattern::Record(fields) => {
             buf.push(7);
@@ -889,6 +1038,16 @@ fn encode_pattern(buf: &mut Vec<u8>, pat: &BcPattern) {
             buf.push(9);
             encode_pattern(buf, left);
             encode_pattern(buf, right);
+        }
+        BcPattern::ExtVariant {
+            tag,
+            ctor_slot,
+            payload,
+        } => {
+            buf.push(10);
+            write_str(buf, tag);
+            write_u16(buf, *ctor_slot);
+            encode_opt_pattern(buf, payload.as_deref());
         }
     }
 }
@@ -931,10 +1090,10 @@ enum InstrWire {
     OpU16(u8, u16),
     /// Opcode followed by a `u32` little-endian operand.
     OpU32(u8, u32),
-    /// `MakeClosure { func_id, capture_count }` (`op=8`).
-    Closure(u32, u16),
-    /// `TryMatch { pat_idx, fail_pc }` (`op=29`).
-    TryMatch(u32, u32),
+    /// Opcode followed by a `u32` and a `u16` little-endian operand.
+    OpU32U16(u8, u32, u16),
+    /// Opcode followed by two `u32` little-endian operands.
+    OpU32U32(u8, u32, u32),
 }
 
 /// Maps an [`Instr`] to its wire representation.
@@ -957,7 +1116,7 @@ const fn instr_to_wire(instr: Instr) -> InstrWire {
         Instr::MakeClosure {
             func_id,
             capture_count,
-        } => InstrWire::Closure(func_id, capture_count),
+        } => InstrWire::OpU32U16(8, func_id, capture_count),
         Instr::Call(argc) => InstrWire::OpU16(9, argc),
         Instr::Return => InstrWire::Op(10),
         Instr::Jump(pc) => InstrWire::OpU32(11, pc),
@@ -978,12 +1137,44 @@ const fn instr_to_wire(instr: Instr) -> InstrWire {
         Instr::OpenModule => InstrWire::Op(26),
         Instr::MakeLazy => InstrWire::Op(27),
         Instr::ForceLazy => InstrWire::Op(28),
-        Instr::TryMatch { pat_idx, fail_pc } => InstrWire::TryMatch(pat_idx, fail_pc),
+        Instr::TryMatch { pat_idx, fail_pc } => InstrWire::OpU32U32(29, pat_idx, fail_pc),
         Instr::PushTrap(pc) => InstrWire::OpU32(30, pc),
         Instr::PopTrap => InstrWire::Op(31),
         Instr::Raise => InstrWire::Op(32),
         Instr::HandleEffects => InstrWire::Op(33),
         Instr::PerformEffect => InstrWire::Op(34),
+        Instr::TailCall(argc) => InstrWire::OpU16(35, argc),
+        Instr::TailCallMethod {
+            method_const,
+            arg_count,
+        } => InstrWire::OpU32U16(36, method_const, arg_count),
+        Instr::SendMethod {
+            method_const,
+            arg_count,
+        } => InstrWire::OpU32U16(37, method_const, arg_count),
+        Instr::SuperSendMethod {
+            method_const,
+            arg_count,
+        } => InstrWire::OpU32U16(38, method_const, arg_count),
+        Instr::MakeObject(cid) => InstrWire::OpU32(39, cid),
+        Instr::MergeParentObject => InstrWire::Op(40),
+        Instr::MakeSuperView => InstrWire::Op(41),
+        Instr::SetObjMethod(idx) => InstrWire::OpU32(42, idx),
+        Instr::GetObjField(idx) => InstrWire::OpU32(43, idx),
+        Instr::SetObjField(idx) => InstrWire::OpU32(44, idx),
+        Instr::LoadObjFieldOrGlobal(idx) => InstrWire::OpU32(45, idx),
+        Instr::CloneObject(n) => InstrWire::OpU16(46, n),
+        Instr::InstantiateClass => InstrWire::Op(47),
+        Instr::AllocExtCtor(idx) => InstrWire::OpU32(48, idx),
+        Instr::LoadExtCtor(idx) => InstrWire::OpU32(49, idx),
+        Instr::LoadExtCtorFromModule(idx) => InstrWire::OpU32(50, idx),
+        Instr::LoadScopedExtCtor(idx) => InstrWire::OpU32(51, idx),
+        Instr::MakeExtVariantNullary => InstrWire::Op(52),
+        Instr::MakeExtVariantUnary => InstrWire::Op(53),
+        Instr::MergeModules => InstrWire::Op(54),
+        Instr::SealModule(n) => InstrWire::OpU16(55, n),
+        Instr::LoadScopedGlobal(idx) => InstrWire::OpU32(56, idx),
+        Instr::ResolveExternal { sym_const, arity } => InstrWire::OpU32U16(57, sym_const, arity),
     }
 }
 
@@ -1007,15 +1198,15 @@ fn encode_instr(buf: &mut Vec<u8>, instr: Instr) {
             buf.push(op);
             write_u32(buf, v);
         }
-        InstrWire::Closure(fid, caps) => {
-            buf.push(8);
-            write_u32(buf, fid);
-            write_u16(buf, caps);
+        InstrWire::OpU32U16(op, a, b) => {
+            buf.push(op);
+            write_u32(buf, a);
+            write_u16(buf, b);
         }
-        InstrWire::TryMatch(pidx, fpc) => {
-            buf.push(29);
-            write_u32(buf, pidx);
-            write_u32(buf, fpc);
+        InstrWire::OpU32U32(op, a, b) => {
+            buf.push(op);
+            write_u32(buf, a);
+            write_u32(buf, b);
         }
     }
 }
@@ -1111,6 +1302,19 @@ impl<'a> ByteReader<'a> {
         let s = self.read_exact(4)?;
         let arr: [u8; 4] = s.try_into().unwrap_or([0; 4]);
         Ok(u32::from_le_bytes(arr))
+    }
+
+    /// Reads a little-endian `i32`.
+    ///
+    /// # Returns
+    /// Decoded `i32`.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::BytecodeExecution`] on unexpected EOF.
+    fn read_i32(&mut self) -> OlangResult<i32> {
+        let s = self.read_exact(4)?;
+        let arr: [u8; 4] = s.try_into().unwrap_or([0; 4]);
+        Ok(i32::from_le_bytes(arr))
     }
 
     /// Reads a little-endian `u64`.
@@ -1221,7 +1425,28 @@ fn decode_const(cur: &mut ByteReader<'_>) -> OlangResult<BcConst> {
         3 => Ok(BcConst::FloatBits(cur.read_u64()?)),
         4 => Ok(BcConst::Char(cur.read_u8()?)),
         5 => Ok(BcConst::String(cur.read_str()?)),
+        6 => Ok(BcConst::Int32(cur.read_i32()?)),
+        7 => Ok(BcConst::Int64(cur.read_i64()?)),
+        8 => Ok(BcConst::Nativeint(cur.read_i64()?)),
         tag => Err(bc_err(cur.label, format!("invalid BcConst tag {tag}"))),
+    }
+}
+
+/// Decodes an optional boxed [`BcPattern`] from `cur`.
+///
+/// # Arguments
+/// * `cur` - Active [`ByteReader`].
+///
+/// # Returns
+/// `Ok(None)` when prefix byte is `0`, else `Ok(Some(Box<BcPattern>))`.
+///
+/// # Errors
+/// Returns [`OlangError`] on EOF or malformed inner pattern.
+fn decode_opt_pattern(cur: &mut ByteReader<'_>) -> OlangResult<Option<Box<BcPattern>>> {
+    if cur.read_u8()? == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(Box::new(decode_pattern(cur)?)))
     }
 }
 
@@ -1253,16 +1478,10 @@ fn decode_pattern(cur: &mut ByteReader<'_>) -> OlangResult<BcPattern> {
             }
             Ok(BcPattern::Tuple(items))
         }
-        6 => {
-            let tag = cur.read_str()?;
-            let has = cur.read_u8()?;
-            let payload = if has == 0 {
-                None
-            } else {
-                Some(Box::new(decode_pattern(cur)?))
-            };
-            Ok(BcPattern::Variant { tag, payload })
-        }
+        6 => Ok(BcPattern::Variant {
+            tag: cur.read_str()?,
+            payload: decode_opt_pattern(cur)?,
+        }),
         7 => {
             let n = usize::try_from(cur.read_u32()?).unwrap_or(0);
             let mut fields = Vec::with_capacity(n.min(256));
@@ -1284,6 +1503,11 @@ fn decode_pattern(cur: &mut ByteReader<'_>) -> OlangResult<BcPattern> {
             let right = decode_pattern(cur)?;
             Ok(BcPattern::Or(Box::new(left), Box::new(right)))
         }
+        10 => Ok(BcPattern::ExtVariant {
+            tag: cur.read_str()?,
+            ctor_slot: cur.read_u16()?,
+            payload: decode_opt_pattern(cur)?,
+        }),
         tag => Err(bc_err(cur.label, format!("invalid BcPattern tag {tag}"))),
     }
 }
@@ -1331,18 +1555,19 @@ fn decode_function(cur: &mut ByteReader<'_>) -> OlangResult<BcFunction> {
     })
 }
 
-/// Decodes a single [`Instr`] from `cur`.
+/// Decodes core v1 opcodes `0..=34` from `cur`.
 ///
 /// # Arguments
+/// * `op` - Opcode byte (`<= 34`).
 /// * `cur` - Active [`ByteReader`].
 ///
 /// # Returns
 /// Decoded [`Instr`].
 ///
 /// # Errors
-/// Returns [`OlangError`] on invalid opcode tag or EOF.
-fn decode_instr(cur: &mut ByteReader<'_>) -> OlangResult<Instr> {
-    match cur.read_u8()? {
+/// Returns [`OlangError`] on invalid sub-tag or EOF.
+fn decode_core_instr(op: u8, cur: &mut ByteReader<'_>) -> OlangResult<Instr> {
+    match op {
         0 => Ok(Instr::Const(cur.read_u32()?)),
         1 => Ok(Instr::Pop),
         2 => Ok(Instr::Dup),
@@ -1389,7 +1614,77 @@ fn decode_instr(cur: &mut ByteReader<'_>) -> OlangResult<Instr> {
         31 => Ok(Instr::PopTrap),
         32 => Ok(Instr::Raise),
         33 => Ok(Instr::HandleEffects),
-        34 => Ok(Instr::PerformEffect),
-        op => Err(bc_err(cur.label, format!("invalid opcode byte {op}"))),
+        _ => Ok(Instr::PerformEffect),
+    }
+}
+
+/// Decodes extended Phase 4B opcodes `35..=57` from `cur`.
+///
+/// # Arguments
+/// * `op` - Opcode byte (`>= 35`).
+/// * `cur` - Active [`ByteReader`].
+///
+/// # Returns
+/// Decoded [`Instr`].
+///
+/// # Errors
+/// Returns [`OlangError`] on unknown opcode byte or EOF.
+fn decode_extended_instr(op: u8, cur: &mut ByteReader<'_>) -> OlangResult<Instr> {
+    match op {
+        35 => Ok(Instr::TailCall(cur.read_u16()?)),
+        36 => Ok(Instr::TailCallMethod {
+            method_const: cur.read_u32()?,
+            arg_count: cur.read_u16()?,
+        }),
+        37 => Ok(Instr::SendMethod {
+            method_const: cur.read_u32()?,
+            arg_count: cur.read_u16()?,
+        }),
+        38 => Ok(Instr::SuperSendMethod {
+            method_const: cur.read_u32()?,
+            arg_count: cur.read_u16()?,
+        }),
+        39 => Ok(Instr::MakeObject(cur.read_u32()?)),
+        40 => Ok(Instr::MergeParentObject),
+        41 => Ok(Instr::MakeSuperView),
+        42 => Ok(Instr::SetObjMethod(cur.read_u32()?)),
+        43 => Ok(Instr::GetObjField(cur.read_u32()?)),
+        44 => Ok(Instr::SetObjField(cur.read_u32()?)),
+        45 => Ok(Instr::LoadObjFieldOrGlobal(cur.read_u32()?)),
+        46 => Ok(Instr::CloneObject(cur.read_u16()?)),
+        47 => Ok(Instr::InstantiateClass),
+        48 => Ok(Instr::AllocExtCtor(cur.read_u32()?)),
+        49 => Ok(Instr::LoadExtCtor(cur.read_u32()?)),
+        50 => Ok(Instr::LoadExtCtorFromModule(cur.read_u32()?)),
+        51 => Ok(Instr::LoadScopedExtCtor(cur.read_u32()?)),
+        52 => Ok(Instr::MakeExtVariantNullary),
+        53 => Ok(Instr::MakeExtVariantUnary),
+        54 => Ok(Instr::MergeModules),
+        55 => Ok(Instr::SealModule(cur.read_u16()?)),
+        56 => Ok(Instr::LoadScopedGlobal(cur.read_u32()?)),
+        57 => Ok(Instr::ResolveExternal {
+            sym_const: cur.read_u32()?,
+            arity: cur.read_u16()?,
+        }),
+        _ => Err(bc_err(cur.label, format!("invalid opcode byte {op}"))),
+    }
+}
+
+/// Decodes a single [`Instr`] from `cur`.
+///
+/// # Arguments
+/// * `cur` - Active [`ByteReader`].
+///
+/// # Returns
+/// Decoded [`Instr`].
+///
+/// # Errors
+/// Returns [`OlangError`] on invalid opcode tag or EOF.
+fn decode_instr(cur: &mut ByteReader<'_>) -> OlangResult<Instr> {
+    let op = cur.read_u8()?;
+    if op <= 34 {
+        decode_core_instr(op, cur)
+    } else {
+        decode_extended_instr(op, cur)
     }
 }

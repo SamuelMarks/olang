@@ -9,7 +9,7 @@
       so popped/truncated values never leak across GC cycles. *)
 
 (** Mutable dynamic array record with option-wrapped GC-clean slots. *)
-type 'a t = [ `Dynarray_t of 'a option array ] = {
+type 'a t = {
   mutable len : int;
   mutable arr : 'a option array;
 }

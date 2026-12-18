@@ -26,6 +26,35 @@ include_globs = [
 ]
 tags = ["ocaml5", "domains", "effects", "atomics", "gc"]
 
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "multicore_gc_dynlink_atomic_units"
+units = [
+    "src/gc/pagesizestub.c",
+    "src/gc/pagesize.ml",
+    "src/dynlink/libA.ml",
+    "src/dynlink/libB.ml",
+    "src/neg_tests/CList.ml",
+]
+extra_flags = ["dynlink.cmxa", "threads.cmxa"]
+
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "multicore_dynlink_clist_archive"
+archive_stem = "multicore_dynlink"
+open_wrapper = "Multicore_dynlink__"
+units = [
+    "src/dynlink/libA.ml",
+    "src/dynlink/libB.ml",
+    "src/neg_tests/CList.ml",
+]
+
+[[suite.packages]]
+kind = "dune_package"
+name = "multicoretests_dynlink_dune"
+package_dir = "."
+dune_target = "src/dynlink/libA.cmxa"
+
 [[suite]]
 name = "sandmark"
 repo = "https://github.com/ocaml-bench/sandmark"
@@ -38,6 +67,59 @@ include_globs = [
     "benchmarks/mpl/lib/Util.ml",
 ]
 tags = ["ocaml5", "benchmarks", "domains"]
+
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "sandmark_lexifi_g2pp_calibration"
+units = [
+    "benchmarks/lexifi-g2pp/math.mli",
+    "benchmarks/lexifi-g2pp/math.ml",
+    "benchmarks/lexifi-g2pp/date.mli",
+    "benchmarks/lexifi-g2pp/date.ml",
+    "benchmarks/lexifi-g2pp/optimization.mli",
+    "benchmarks/lexifi-g2pp/optimization.ml",
+    "benchmarks/lexifi-g2pp/g2pp_calibration.mli",
+    "benchmarks/lexifi-g2pp/g2pp_calibration.ml",
+    "benchmarks/lexifi-g2pp/main.ml",
+]
+extra_flags = ["-O2"]
+
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "sandmark_mpl_runtime_units"
+units = [
+    "benchmarks/mpl/lib/Cla.mli",
+    "benchmarks/mpl/lib/Cla.ml",
+    "benchmarks/mpl/lib/Util.mli",
+    "benchmarks/mpl/lib/Util.ml",
+    "benchmarks/mpl/lib/Readfile.mli",
+    "benchmarks/mpl/lib/Readfile.ml",
+    "benchmarks/mpl/lib/Benchmark.mli",
+    "benchmarks/mpl/lib/Benchmark.ml",
+]
+extra_flags = ["unix.cmxa", "-O2"]
+
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "sandmark_mpl_core_archive"
+archive_stem = "sandmark_mpl"
+open_wrapper = "Sandmark_mpl__"
+units = [
+    "benchmarks/mpl/lib/Cla.mli",
+    "benchmarks/mpl/lib/Cla.ml",
+    "benchmarks/mpl/lib/Util.mli",
+    "benchmarks/mpl/lib/Util.ml",
+    "benchmarks/mpl/lib/Readfile.mli",
+    "benchmarks/mpl/lib/Readfile.ml",
+    "benchmarks/mpl/lib/Benchmark.mli",
+    "benchmarks/mpl/lib/Benchmark.ml",
+]
+
+[[suite.packages]]
+kind = "dune_package"
+name = "sandmark_lexifi_g2pp_dune"
+package_dir = "."
+dune_target = "benchmarks/lexifi-g2pp/main.exe"
 
 [[suite]]
 name = "janestreet-base"
@@ -54,6 +136,46 @@ include_globs = [
 ]
 tags = ["core-types", "containers"]
 
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "janestreet_base_core_subset"
+archive_stem = "base_core"
+open_wrapper = "Base__"
+units = [
+    "composition_infix/src/composition_infix.mli",
+    "composition_infix/src/composition_infix.ml",
+    "shadow-stdlib/src/shadow_stdlib.ml",
+    "md5/src/md5_lib.mli",
+    "md5/src/md5_lib.ml",
+    "src/t.ml",
+    "src/field.mli",
+    "src/field.ml",
+    "src/variant.mli",
+    "src/variant.ml",
+]
+
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "janestreet_base_md5_field_variant"
+units = [
+    "composition_infix/src/composition_infix.mli",
+    "composition_infix/src/composition_infix.ml",
+    "md5/src/md5_lib.mli",
+    "md5/src/md5_lib.ml",
+    "src/t.ml",
+    "src/field.mli",
+    "src/field.ml",
+    "src/variant.mli",
+    "src/variant.ml",
+]
+extra_flags = ["-O2"]
+
+[[suite.packages]]
+kind = "dune_package"
+name = "janestreet_base_md5_dune"
+package_dir = "."
+dune_target = "md5/src/md5_lib.cmxa"
+
 [[suite]]
 name = "qcheck"
 repo = "https://github.com/c-cube/qcheck"
@@ -65,6 +187,38 @@ include_globs = [
     "test/ppx_deriving_qcheck/deriver/qcheck2/test_tuple.ml",
 ]
 tags = ["property-based"]
+
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "qcheck_core_and_runner_archive"
+archive_stem = "qcheck_core"
+units = [
+    "src/core/QCheck2.mli",
+    "src/core/QCheck2.ml",
+    "src/core/QCheck.mli",
+    "src/core/QCheck.ml",
+    "src/runner/QCheck_base_runner.mli",
+    "src/runner/QCheck_base_runner.ml",
+]
+
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "qcheck_core_runner_units"
+units = [
+    "src/core/QCheck2.mli",
+    "src/core/QCheck2.ml",
+    "src/core/QCheck.mli",
+    "src/core/QCheck.ml",
+    "src/runner/QCheck_base_runner.mli",
+    "src/runner/QCheck_base_runner.ml",
+]
+extra_flags = ["unix.cmxa"]
+
+[[suite.packages]]
+kind = "dune_package"
+name = "qcheck_core_dune"
+package_dir = "."
+dune_target = "src/core/qcheck_core.cmxa"
 
 [[suite]]
 name = "alcotest"
@@ -79,3 +233,31 @@ include_globs = [
     "test/e2e/alcotest/source_code_position/eio_sim.ml",
 ]
 tags = ["assertions"]
+
+[[suite.packages]]
+kind = "wrapped_library_archive"
+name = "alcotest_engine_monad_archive"
+archive_stem = "alcotest_engine_core"
+open_wrapper = "Alcotest_engine__"
+units = [
+    "src/alcotest-engine/monad_intf.ml",
+    "src/alcotest-engine/monad.mli",
+    "src/alcotest-engine/monad.ml",
+]
+
+[[suite.packages]]
+kind = "multi_file_executable"
+name = "alcotest_eio_monad_units"
+units = [
+    "src/alcotest-engine/monad_intf.ml",
+    "src/alcotest-engine/monad.mli",
+    "src/alcotest-engine/monad.ml",
+    "test/e2e/alcotest/source_code_position/eio_sim.ml",
+]
+extra_flags = ["-O2"]
+
+[[suite.packages]]
+kind = "dune_package"
+name = "alcotest_engine_iarray_dune"
+package_dir = "."
+dune_target = "src/alcotest-engine/test_iarray.ml"

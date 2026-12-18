@@ -3,14 +3,15 @@
 
 use olang_error::OlangResult;
 use olang_types::compiler::{
-    ClassExprId, ClassTypeId, LabelIdent, ModExprId, ModTypeId, SigItemId, StructItemId, TypeExprId,
+    AttrName, ClassExprId, ClassTypeId, LabelIdent, ModExprId, ModTypeId, SigItemId, StructItemId,
+    TypeExprId,
 };
 
 use crate::{
     ast::{
         AttrPayload, AttrStyle, ClassDecl, ClassExpr, ClassSigField, ClassType, ClassTypeDecl,
         Constant, Expr, FunctorParam, LocalDeclItem, ModExpr, ModType, ModuleBinding, ParamLabel,
-        RecFlag, RecModuleBinding, SigItem, StructItem, TypeParam, VirtualFlag,
+        RecFlag, RecModuleBinding, SigItem, StructItem, TypeExpr, TypeParam, VirtualFlag,
     },
     lexer::{Keyword, TokenKind},
     parser::Parser,
@@ -67,6 +68,14 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on unrecognized module expression atoms.
     fn parse_mod_expr_atom(&mut self) -> OlangResult<ModExprId> {
         let start = self.span();
+        if matches!(self.peek(), TokenKind::LBracketPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            let span = self.join_span(start);
+            return Ok(self.arena.alloc(ModExpr::Extension { name, payload }, span));
+        }
+
         if self.eat_kw(Keyword::Struct) {
             let items = self.parse_struct_items_until(true)?;
             let _ = self.expect_kw(Keyword::End)?;
@@ -223,6 +232,13 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on unrecognized module-type atoms.
     fn parse_mod_type_atom(&mut self) -> OlangResult<ModTypeId> {
         let start = self.span();
+        if matches!(self.peek(), TokenKind::LBracketPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            let span = self.join_span(start);
+            return Ok(self.arena.alloc(ModType::Extension { name, payload }, span));
+        }
         if self.eat_kw(Keyword::Sig) {
             let items = self.parse_sig_items_until(true)?;
             let _ = self.expect_kw(Keyword::End)?;
@@ -237,7 +253,11 @@ impl Parser {
             return Ok(self.arena.alloc(ModType::ModuleTypeOf(me), span));
         }
         if self.eat_if(|k| matches!(k, TokenKind::LParen)) {
-            let inner = self.parse_mod_type()?;
+            let prev = self.in_mod_binding_sig;
+            self.in_mod_binding_sig = false;
+            let inner = self.parse_mod_type();
+            self.in_mod_binding_sig = prev;
+            let inner = inner?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::RParen), "')'")?;
             return Ok(inner);
         }
@@ -313,6 +333,15 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on malformed atomic class expressions.
     fn parse_class_expr_atom(&mut self) -> OlangResult<ClassExprId> {
         let start = self.span();
+        if matches!(self.peek(), TokenKind::LBracketPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            let span = self.join_span(start);
+            return Ok(self
+                .arena
+                .alloc(ClassExpr::Extension { name, payload }, span));
+        }
         if self.eat_kw(Keyword::Object) {
             let body = self.parse_object_body_until_end()?;
             let span = self.join_span(start);
@@ -390,6 +419,30 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on malformed class signatures.
     pub(crate) fn parse_class_type(&mut self) -> OlangResult<ClassTypeId> {
         let start = self.span();
+        if matches!(self.peek(), TokenKind::LBracketPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            let ext_span = self.join_span(start);
+            if self.eat_if(|k| matches!(k, TokenKind::Arrow)) {
+                let domain = self
+                    .arena
+                    .alloc(TypeExpr::Extension { name, payload }, ext_span);
+                let codomain = self.parse_class_type()?;
+                let span = self.join_span(start);
+                return Ok(self.arena.alloc(
+                    ClassType::Arrow {
+                        label: ParamLabel::Nolabel,
+                        domain,
+                        codomain,
+                    },
+                    span,
+                ));
+            }
+            return Ok(self
+                .arena
+                .alloc(ClassType::Extension { name, payload }, ext_span));
+        }
         if self.eat_kw(Keyword::Object) {
             let self_ty = if self.eat_if(|k| matches!(k, TokenKind::LParen)) {
                 let ty = self.parse_type_expr()?;
@@ -408,15 +461,14 @@ impl Parser {
                 .alloc(ClassType::Signature { self_ty, fields }, span));
         }
 
-        if let TokenKind::OptLabel(lbl) = self.peek().clone() {
-            let _ = self.bump();
+        if let Some(label) = self.try_eat_arrow_label_prefix() {
             let domain = self.parse_type_no_arrow()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Arrow), "'->'")?;
             let codomain = self.parse_class_type()?;
             let span = self.join_span(start);
             return Ok(self.arena.alloc(
                 ClassType::Arrow {
-                    label: ParamLabel::Optional(lbl),
+                    label,
                     domain,
                     codomain,
                 },
@@ -488,7 +540,7 @@ impl Parser {
         }
     }
 
-    /// Parses one [`ClassSigField`] inside `class type ... = object ... end`.
+    /// Parses one [`ClassSigField`] inside `class type ... = object ... end` (supporting `[@@@...]`, `[%%...]`, and `[@@...]`).
     ///
     /// # Returns
     /// Parsed [`ClassSigField`].
@@ -496,40 +548,58 @@ impl Parser {
     /// # Errors
     /// Returns [`olang_error::OlangError::Syntax`] on malformed class signature items.
     fn parse_class_sig_field(&mut self) -> OlangResult<ClassSigField> {
-        if self.eat_kw(Keyword::Inherit) {
-            return Ok(ClassSigField::Inherit(self.parse_class_type()?));
+        if matches!(self.peek(), TokenKind::LBracketAtAtAt) {
+            let attr = self.parse_attribute(AttrStyle::FloatingAtAtAt)?;
+            return Ok(ClassSigField::FloatingAttr(attr));
         }
-        if self.eat_kw(Keyword::Val) {
+        let base_field = if matches!(self.peek(), TokenKind::LBracketPercentPercent) {
+            let _ = self.bump();
+            let name = self.parse_attr_name()?;
+            let payload = self.parse_attr_payload_and_close()?;
+            ClassSigField::Extension { name, payload }
+        } else if self.eat_kw(Keyword::Inherit) {
+            ClassSigField::Inherit(self.parse_class_type()?)
+        } else if self.eat_kw(Keyword::Val) {
             let (mutable_flag, virtual_flag) = self.parse_mut_virt_flags();
             let name = self.expect_lower()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':'")?;
             let ty = self.parse_poly_or_type_expr()?;
-            return Ok(ClassSigField::Val {
+            ClassSigField::Val {
                 mutable_flag,
                 virtual_flag,
                 name,
                 ty,
-            });
-        }
-        if self.eat_kw(Keyword::Method) {
+            }
+        } else if self.eat_kw(Keyword::Method) {
             let (private_flag, virtual_flag) = self.parse_priv_virt_flags();
             let name = self.expect_lower()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':'")?;
             let ty = self.parse_poly_or_type_expr()?;
-            return Ok(ClassSigField::Method {
+            ClassSigField::Method {
                 private_flag,
                 virtual_flag,
                 name,
                 ty,
-            });
-        }
-        if self.eat_kw(Keyword::Constraint) {
+            }
+        } else if self.eat_kw(Keyword::Constraint) {
             let t1 = self.parse_type_expr()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Equal), "'='")?;
             let t2 = self.parse_type_expr()?;
-            return Ok(ClassSigField::Constraint(t1, t2));
+            ClassSigField::Constraint(t1, t2)
+        } else {
+            return Err(self.syntax_err(
+                "class signature field ('inherit', 'val', 'method', 'constraint', '[@@@...]', or '[%%...]')",
+            ));
+        };
+        let attrs = self.parse_decl_atat_attrs()?;
+        if attrs.is_empty() {
+            Ok(base_field)
+        } else {
+            Ok(ClassSigField::Attributed {
+                field: Box::new(base_field),
+                attrs,
+            })
         }
-        Err(self.syntax_err("class signature field ('inherit', 'val', 'method', or 'constraint')"))
     }
 
     /// Parses `class [virtual] ['a] name params [: ct] = ce [and ...]` declarations after `class`.
@@ -674,7 +744,7 @@ impl Parser {
             params.push(self.parse_functor_param()?);
         }
         let sig_ty = if self.eat_if(|k| matches!(k, TokenKind::Colon)) {
-            Some(self.parse_mod_type()?)
+            Some(self.parse_mod_type_before_binding_eq()?)
         } else {
             None
         };
@@ -690,6 +760,100 @@ impl Parser {
             attrs,
             span,
         })
+    }
+
+    /// Parses structure items inside `[%ext ...]` / `[%%ext ...]` up to `]`.
+    ///
+    /// # Returns
+    /// Ordered vector of [`StructItemId`]s.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::Syntax`] on malformed structure items.
+    pub(crate) fn parse_struct_items_until_rbracket(&mut self) -> OlangResult<Vec<StructItemId>> {
+        let mut items = Vec::new();
+        loop {
+            while self.eat_if(|k| matches!(k, TokenKind::SemiSemi)) {}
+            if matches!(self.peek(), TokenKind::Eof | TokenKind::RBracket) {
+                break;
+            }
+            items.push(self.parse_struct_item()?);
+        }
+        Ok(items)
+    }
+
+    /// Parses signature items inside `[%ext: ...]` / `[%%ext: ...]` up to `]`.
+    ///
+    /// # Returns
+    /// Ordered vector of [`SigItemId`]s.
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::Syntax`] on malformed signature items.
+    pub(crate) fn parse_sig_items_until_rbracket(&mut self) -> OlangResult<Vec<SigItemId>> {
+        let mut items = Vec::new();
+        loop {
+            while self.eat_if(|k| matches!(k, TokenKind::SemiSemi)) {}
+            if matches!(self.peek(), TokenKind::Eof | TokenKind::RBracket) {
+                break;
+            }
+            items.push(self.parse_sig_item()?);
+        }
+        Ok(items)
+    }
+
+    /// Wraps `item_id` in [`StructItem::Extension`] with [`AttrPayload::Structure`] when `ext_name` is `Some`.
+    ///
+    /// # Arguments
+    /// * `span` - Full item span.
+    /// * `ext_name` - Optional `%ext` extension identifier.
+    /// * `item_id` - Inner [`StructItemId`].
+    ///
+    /// # Returns
+    /// Wrapped or original [`StructItemId`].
+    fn wrap_struct_item_ext(
+        &mut self,
+        span: olang_types::span::SourceSpan,
+        ext_name: Option<AttrName>,
+        item_id: StructItemId,
+    ) -> StructItemId {
+        if let Some(name) = ext_name {
+            self.arena.alloc(
+                StructItem::Extension {
+                    name,
+                    payload: AttrPayload::Structure(vec![item_id]),
+                },
+                span,
+            )
+        } else {
+            item_id
+        }
+    }
+
+    /// Wraps `item_id` in [`SigItem::Extension`] with [`AttrPayload::Signature`] when `ext_name` is `Some`.
+    ///
+    /// # Arguments
+    /// * `span` - Full item span.
+    /// * `ext_name` - Optional `%ext` extension identifier.
+    /// * `item_id` - Inner [`SigItemId`].
+    ///
+    /// # Returns
+    /// Wrapped or original [`SigItemId`].
+    fn wrap_sig_item_ext(
+        &mut self,
+        span: olang_types::span::SourceSpan,
+        ext_name: Option<AttrName>,
+        item_id: SigItemId,
+    ) -> SigItemId {
+        if let Some(name) = ext_name {
+            self.arena.alloc(
+                SigItem::Extension {
+                    name,
+                    payload: AttrPayload::Signature(vec![item_id]),
+                },
+                span,
+            )
+        } else {
+            item_id
+        }
     }
 
     /// Parses a sequence of [`StructItem`]s until `Eof` (when `!stop_at_end`) or `end` (when `stop_at_end`).
@@ -746,61 +910,74 @@ impl Parser {
         }
 
         if self.eat_kw(Keyword::Type) {
+            let ext_name = self.try_parse_percent_ext()?;
             let res = self.parse_type_or_extension(start)?;
             let span = self.join_span(start);
-            return Ok(match res {
+            let item = match res {
                 Ok(ext) => self.arena.alloc(StructItem::TypeExt(ext), span),
                 Err((rec_flag, decls)) => {
                     self.arena.alloc(StructItem::Type { rec_flag, decls }, span)
                 }
-            });
+            };
+            return Ok(self.wrap_struct_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Exception) {
+            let ext_name = self.try_parse_percent_ext()?;
             let decl = self.parse_exception_decl(start)?;
             let span = decl.span;
-            return Ok(self.arena.alloc(StructItem::Exception(decl), span));
+            let item = self.arena.alloc(StructItem::Exception(decl), span);
+            return Ok(self.wrap_struct_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::External) {
+            let ext_name = self.try_parse_percent_ext()?;
             let decl = self.parse_external_decl(start)?;
             let span = decl.span;
-            return Ok(self.arena.alloc(StructItem::External(decl), span));
+            let item = self.arena.alloc(StructItem::External(decl), span);
+            return Ok(self.wrap_struct_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Open) {
+            let ext_name = self.try_parse_percent_ext()?;
             let override_flag = self.eat_bang_override();
             let expr = self.parse_mod_expr()?;
             let attrs = self.parse_decl_atat_attrs()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc_with_attrs(
+            let item = self.arena.alloc_with_attrs(
                 StructItem::Open {
                     override_flag,
                     expr,
                 },
                 span,
                 attrs,
-            ));
+            );
+            return Ok(self.wrap_struct_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Include) {
+            let ext_name = self.try_parse_percent_ext()?;
             let expr = self.parse_mod_expr()?;
             let attrs = self.parse_decl_atat_attrs()?;
             let span = self.join_span(start);
-            return Ok(self
+            let item = self
                 .arena
-                .alloc_with_attrs(StructItem::Include(expr), span, attrs));
+                .alloc_with_attrs(StructItem::Include(expr), span, attrs);
+            return Ok(self.wrap_struct_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Class) {
+            let ext_name = self.try_parse_percent_ext()?;
             if self.eat_kw(Keyword::Type) {
                 let cts = self.parse_class_type_decls(true)?;
                 let span = self.join_span(start);
-                return Ok(self.arena.alloc(StructItem::ClassType(cts), span));
+                let item = self.arena.alloc(StructItem::ClassType(cts), span);
+                return Ok(self.wrap_struct_item_ext(span, ext_name, item));
             }
             let cds = self.parse_class_decls()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(StructItem::Class(cds), span));
+            let item = self.arena.alloc(StructItem::Class(cds), span);
+            return Ok(self.wrap_struct_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Module) {
@@ -879,16 +1056,8 @@ impl Parser {
                 recs.push(self.parse_rec_module_binding()?);
             }
             let span = self.join_span(start);
-            if let Some(ext) = ext_name {
-                return Ok(self.arena.alloc(
-                    StructItem::Extension {
-                        name: ext,
-                        payload: AttrPayload::Empty,
-                    },
-                    span,
-                ));
-            }
-            return Ok(self.arena.alloc(StructItem::RecModule(recs), span));
+            let rec_item = self.arena.alloc(StructItem::RecModule(recs), span);
+            return Ok(self.wrap_struct_item_ext(span, ext_name, rec_item));
         }
         let mut mb = self.parse_module_binding_after_kw(start)?;
         lead_attrs.append(&mut mb.attrs);
@@ -1017,7 +1186,7 @@ impl Parser {
         let mut attrs = self.parse_post_kw_decl_attrs()?;
         let name = self.expect_upper()?;
         let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':' in module rec")?;
-        let sig_ty = self.parse_mod_type()?;
+        let sig_ty = self.parse_mod_type_before_binding_eq()?;
         let _ = self.expect_if(|k| matches!(k, TokenKind::Equal), "'=' in module rec")?;
         let expr = self.parse_mod_expr()?;
         attrs.extend(self.parse_decl_atat_attrs()?);
@@ -1029,6 +1198,21 @@ impl Parser {
             attrs,
             span,
         })
+    }
+
+    /// Parses `: <ModType>` immediately preceding `= <ModExpr>` in `module` or `module rec`.
+    ///
+    /// # Returns
+    /// Parsed [`ModTypeId`].
+    ///
+    /// # Errors
+    /// Returns [`olang_error::OlangError::Syntax`] on malformed module types.
+    fn parse_mod_type_before_binding_eq(&mut self) -> OlangResult<ModTypeId> {
+        let prev = self.in_mod_binding_sig;
+        self.in_mod_binding_sig = true;
+        let res = self.parse_mod_type();
+        self.in_mod_binding_sig = prev;
+        res
     }
 
     /// Parses `.mli` or `sig ... end` signature items until `Eof` or `end`.
@@ -1085,36 +1269,44 @@ impl Parser {
         }
 
         if self.eat_kw(Keyword::Val) {
+            let ext_name = self.try_parse_percent_ext()?;
             let mut attrs = self.parse_post_kw_decl_attrs()?;
             let name = self.parse_value_name()?;
             let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':' after val name")?;
             let ty = self.parse_poly_or_type_expr()?;
             attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
-            return Ok(self
+            let item = self
                 .arena
-                .alloc_with_attrs(SigItem::Value { name, ty }, span, attrs));
+                .alloc_with_attrs(SigItem::Value { name, ty }, span, attrs);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::External) {
+            let ext_name = self.try_parse_percent_ext()?;
             let decl = self.parse_external_decl(start)?;
             let span = decl.span;
-            return Ok(self.arena.alloc(SigItem::External(decl), span));
+            let item = self.arena.alloc(SigItem::External(decl), span);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Type) {
+            let ext_name = self.try_parse_percent_ext()?;
             let res = self.parse_type_or_extension(start)?;
             let span = self.join_span(start);
-            return Ok(match res {
+            let item = match res {
                 Ok(ext) => self.arena.alloc(SigItem::TypeExt(ext), span),
                 Err((rec_flag, decls)) => self.arena.alloc(SigItem::Type { rec_flag, decls }, span),
-            });
+            };
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Exception) {
+            let ext_name = self.try_parse_percent_ext()?;
             let decl = self.parse_exception_decl(start)?;
             let span = decl.span;
-            return Ok(self.arena.alloc(SigItem::Exception(decl), span));
+            let item = self.arena.alloc(SigItem::Exception(decl), span);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Module) {
@@ -1122,38 +1314,45 @@ impl Parser {
         }
 
         if self.eat_kw(Keyword::Open) {
+            let ext_name = self.try_parse_percent_ext()?;
             let override_flag = self.eat_bang_override();
             let path = self.parse_mod_path(true)?;
             let attrs = self.parse_decl_atat_attrs()?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc_with_attrs(
+            let item = self.arena.alloc_with_attrs(
                 SigItem::Open {
                     override_flag,
                     path,
                 },
                 span,
                 attrs,
-            ));
+            );
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Include) {
+            let ext_name = self.try_parse_percent_ext()?;
             let sig_ty = self.parse_mod_type()?;
             let attrs = self.parse_decl_atat_attrs()?;
             let span = self.join_span(start);
-            return Ok(self
+            let item = self
                 .arena
-                .alloc_with_attrs(SigItem::Include(sig_ty), span, attrs));
+                .alloc_with_attrs(SigItem::Include(sig_ty), span, attrs);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         if self.eat_kw(Keyword::Class) {
+            let ext_name = self.try_parse_percent_ext()?;
             if self.eat_kw(Keyword::Type) {
                 let cts = self.parse_class_type_decls(true)?;
                 let span = self.join_span(start);
-                return Ok(self.arena.alloc(SigItem::ClassType(cts), span));
+                let item = self.arena.alloc(SigItem::ClassType(cts), span);
+                return Ok(self.wrap_sig_item_ext(span, ext_name, item));
             }
             let cs = self.parse_class_type_decls(false)?;
             let span = self.join_span(start);
-            return Ok(self.arena.alloc(SigItem::Class(cs), span));
+            let item = self.arena.alloc(SigItem::Class(cs), span);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
 
         Err(self.syntax_err(
@@ -1175,6 +1374,7 @@ impl Parser {
         &mut self,
         start: olang_types::span::SourceSpan,
     ) -> OlangResult<SigItemId> {
+        let ext_name = self.try_parse_percent_ext()?;
         let mut attrs = self.parse_post_kw_decl_attrs()?;
         if self.eat_kw(Keyword::Type) {
             attrs.extend(self.parse_post_kw_decl_attrs()?);
@@ -1186,11 +1386,10 @@ impl Parser {
             };
             attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
-            return Ok(self.arena.alloc_with_attrs(
-                SigItem::ModuleType { name, sig_ty },
-                span,
-                attrs,
-            ));
+            let item =
+                self.arena
+                    .alloc_with_attrs(SigItem::ModuleType { name, sig_ty }, span, attrs);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
         if self.eat_kw(Keyword::Rec) {
             attrs.extend(self.parse_post_kw_decl_attrs()?);
@@ -1200,9 +1399,10 @@ impl Parser {
             }
             attrs.extend(self.parse_decl_atat_attrs()?);
             let span = self.join_span(start);
-            return Ok(self
+            let item = self
                 .arena
-                .alloc_with_attrs(SigItem::RecModule(recs), span, attrs));
+                .alloc_with_attrs(SigItem::RecModule(recs), span, attrs);
+            return Ok(self.wrap_sig_item_ext(span, ext_name, item));
         }
         let name = if self.eat_if(|k| matches!(k, TokenKind::Underscore)) {
             None
@@ -1226,7 +1426,7 @@ impl Parser {
         };
         attrs.extend(self.parse_decl_atat_attrs()?);
         let span = self.join_span(start);
-        Ok(self.arena.alloc_with_attrs(
+        let item = self.arena.alloc_with_attrs(
             SigItem::Module {
                 name,
                 params,
@@ -1234,7 +1434,8 @@ impl Parser {
             },
             span,
             attrs,
-        ))
+        );
+        Ok(self.wrap_sig_item_ext(span, ext_name, item))
     }
 
     /// Parses `Name : Sig` inside `module rec` in a signature.

@@ -101,6 +101,7 @@ fn mk_int_array(dims: &[i64]) -> i64 {
 /// # Returns
 /// Raw `i64` result word.
 fn call_prim(prim: &str, params: &[i64]) -> i64 {
+    olang_rt::ffi::program_entry::olang_rt_enable_all_subsystems();
     let name_bits = mk_str(prim);
     let num_args = i64::try_from(params.len()).unwrap_or(0);
     let ptr = if params.is_empty() {
@@ -223,15 +224,18 @@ fn arch_saved_sp_fiber_reperform_and_major_lazy_registration() -> OlangResult<()
         None,
     )?;
     let atom_lz = RuntimeValue::atom(BlockTag::Lazy);
-    let unreg_lz = heap.alloc_shr(
+    let inline_lz = heap.alloc_shr(
         Wosize::new(1)?,
         BlockTag::Lazy,
         RuntimeValue::TRUE.raw(),
         None,
     )?;
     check(
-        !heap.is_registered_lazy(unreg_lz) && heap.is_registered_lazy(reg_lz),
-        "is_registered_lazy pre",
+        !heap.is_registered_lazy(atom_lz)
+            && !heap.is_registered_lazy(s_blk)
+            && heap.is_registered_lazy(inline_lz)
+            && heap.is_registered_lazy(reg_lz),
+        "is_registered_lazy inline",
     )?;
     // SAFETY: All `RuntimeValue` blocks belong to live `heap` (or static `atom_table`).
     unsafe {
@@ -240,9 +244,12 @@ fn arch_saved_sp_fiber_reperform_and_major_lazy_registration() -> OlangResult<()
         heap.ensure_lazy_registered(reg_lz)?;
         heap.ensure_lazy_registered(s_blk)?;
         heap.ensure_lazy_registered(atom_lz)?;
-        heap.ensure_lazy_registered(unreg_lz)?;
+        heap.ensure_lazy_registered(inline_lz)?;
     }
-    check(heap.is_registered_lazy(unreg_lz), "is_registered_lazy post")
+    check(
+        heap.is_registered_lazy(inline_lz),
+        "is_registered_lazy post",
+    )
 }
 
 /// Covers `register_named_value_rust`, `Infix_tag` closures (`packed_env_start > 0`),
@@ -269,7 +276,7 @@ fn ffi_named_value_infix_closure_alloc_stack_lazy_and_promote() -> OlangResult<(
         let add_u64 = u64::try_from(fn_addr(add_fn)).unwrap_or(0);
         let packed_info = (((5_u64 << 32) | 1_u64) << 1) | 1_u64;
         let infix_hdr = GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Infix).raw();
-        let enclosing = from_c_val(caml_alloc_shr(6, BlockTag::Closure.to_byte()));
+        let enclosing = from_c_val(caml_alloc_shr(6, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(
             enclosing,
             &[
@@ -286,7 +293,7 @@ fn ffi_named_value_infix_closure_alloc_stack_lazy_and_promote() -> OlangResult<(
         check(sum == tag_int(42), "Infix_tag apply1 with packed_env_start")?;
 
         let ret77_fn: unsafe extern "C" fn(*mut CamlDomainState, i64) -> i64 = cl_ret_77;
-        let cl_blk = from_c_val(caml_alloc_shr(2, BlockTag::Closure.to_byte()));
+        let cl_blk = from_c_val(caml_alloc_shr(2, u32::from(BlockTag::Closure.to_byte())));
         write_block_words_unchecked(cl_blk, &[u64::try_from(fn_addr(ret77_fn)).unwrap_or(0), 3]);
         let cl1 = cl_blk.raw().cast_signed();
 
@@ -306,10 +313,11 @@ fn ffi_named_value_infix_closure_alloc_stack_lazy_and_promote() -> OlangResult<(
         )?;
 
         let y_blk = from_c_val(caml_alloc_small(1, 0)).raw().cast_signed();
+        let y_pre_xor = std::hint::black_box(y_blk ^ 0x5555_5555);
         let p_imm = olang_rt_promote_shared(tag_int(9));
         let p_blk = olang_rt_promote_shared(y_blk);
         check(
-            p_imm == tag_int(9) && p_blk != y_blk,
+            p_imm == tag_int(9) && p_blk != (y_pre_xor ^ 0x5555_5555),
             "olang_rt_promote_shared immediate and young block",
         )
     }
@@ -324,14 +332,17 @@ fn bigarray_create_metadata_and_all_kinds_covered() -> OlangResult<()> {
     // SAFETY: Allocating boxed scalars (`float`, `int32`, `int64`, `nativeint`, and 2-float `Complex.t`) and invoking `caml_ba_*`.
     let (f_val, i32_val, i64_val, nat_val, cplx_val) = unsafe {
         let _ = caml_domain_state_ptr();
-        let cplx = from_c_val(caml_alloc_shr(2, BlockTag::DoubleArray.to_byte()));
+        let cplx = from_c_val(caml_alloc_shr(
+            2,
+            u32::from(BlockTag::DoubleArray.to_byte()),
+        ));
         cplx.write_double_field(0, 1.5)?;
         cplx.write_double_field(1, -2.25)?;
         (
-            from_c_val(caml_copy_double(1.5)).raw().cast_signed(),
-            from_c_val(caml_copy_int32(-123)).raw().cast_signed(),
-            from_c_val(caml_copy_int64(456_789)).raw().cast_signed(),
-            from_c_val(caml_copy_nativeint(-321)).raw().cast_signed(),
+            olang_rt_promote_shared(from_c_val(caml_copy_double(1.5)).raw().cast_signed()),
+            olang_rt_promote_shared(from_c_val(caml_copy_int32(-123)).raw().cast_signed()),
+            olang_rt_promote_shared(from_c_val(caml_copy_int64(456_789)).raw().cast_signed()),
+            olang_rt_promote_shared(from_c_val(caml_copy_nativeint(-321)).raw().cast_signed()),
             cplx.raw().cast_signed(),
         )
     };

@@ -11,8 +11,12 @@ use olang_ports::fs::StdFs;
 /// # Returns
 /// [`ExitCode::SUCCESS`] on `-version` or completed compilation/linking, [`ExitCode::FAILURE`] otherwise.
 fn main() -> ExitCode {
-    let raw_args: Vec<String> = std::env::args().skip(1).collect();
-    match OlangDriverCommand::parse(&raw_args).and_then(|cmd| execute_driver(&cmd, &StdFs)) {
+    let mut env_iter = std::env::args();
+    let argv0 = env_iter.next().unwrap_or_default();
+    let raw_args: Vec<String> = env_iter.collect();
+    match OlangDriverCommand::parse_with_argv0(&argv0, &raw_args)
+        .and_then(|cmd| execute_driver(&cmd, &StdFs))
+    {
         Ok(exec) => {
             eprint!("{}", exec.stderr);
             print!("{}", exec.stdout);

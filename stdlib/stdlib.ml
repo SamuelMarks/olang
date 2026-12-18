@@ -461,10 +461,10 @@ let decr (r : int ref) : unit = r.contents <- r.contents - 1
 type floatarray = float array
 
 (** Buffered input channel handle backed by an OS file descriptor. *)
-type in_channel = [ `In_channel of int ]
+type in_channel
 
 (** Buffered output channel handle backed by an OS file descriptor. *)
-type out_channel = [ `Out_channel of int ]
+type out_channel
 
 (** Opens an OS file descriptor into a runtime input channel. *)
 external caml_ml_open_descriptor_in : int -> in_channel = "caml_ml_open_descriptor_in"
@@ -803,4 +803,233 @@ let exit (code : int) : 'a =
 external register_at_exit_runner : string -> (unit -> unit) -> unit = "caml_register_named_value"
 
 let () = register_at_exit_runner "__olang_do_at_exit" do_at_exit
+
+(** Six-parameter typed format-string GADT re-exported from {!CamlinternalFormatBasics.format6}. *)
+type ('a, 'b, 'c, 'd, 'e, 'f) format6 =
+  ('a, 'b, 'c, 'd, 'e, 'f) CamlinternalFormatBasics.format6
+
+(** Four-parameter typed format-string abbreviation over {!format6}. *)
+type ('a, 'b, 'c, 'd) format4 = ('a, 'b, 'c, 'c, 'c, 'd) format6
+
+(** Three-parameter typed format-string abbreviation over {!format4}. *)
+type ('a, 'b, 'c) format = ('a, 'b, 'c, 'c) format4
+
+(** [string_of_format fmt] extracts the canonical source format string stored in [fmt].
+    @param fmt Typed format value.
+    @return Source format string. *)
+let string_of_format (fmt : ('a, 'b, 'c, 'd, 'e, 'f) format6) : string =
+  match fmt with CamlinternalFormatBasics.Format (_tree, str) -> str
+
+(** [format_of_string fmt] coerces a compile-time format-string literal to {!format6}.
+    @param fmt Compile-time format-string literal.
+    @return Typed {!format6} value. *)
+external format_of_string :
+  ('a, 'b, 'c, 'd, 'e, 'f) format6 -> ('a, 'b, 'c, 'd, 'e, 'f) format6 = "%identity"
+
+(** [fmt1 ^^ fmt2] concatenates two typed format values sequentially.
+    @param fmt1 Prefix format value.
+    @param fmt2 Suffix format value.
+    @return Concatenated format value. *)
+let ( ^^ )
+    (fmt1 : ('a, 'b, 'c, 'd, 'e, 'f) format6)
+    (fmt2 : ('f, 'b, 'c, 'e, 'g, 'h) format6) : ('a, 'b, 'c, 'd, 'g, 'h) format6 =
+  match (fmt1, fmt2) with
+  | CamlinternalFormatBasics.Format (f1, s1), CamlinternalFormatBasics.Format (f2, s2) ->
+      CamlinternalFormatBasics.Format
+        (CamlinternalFormatBasics.concat_fmt f1 f2, s1 ^ "%," ^ s2)
+
+(** Standard library companion module alias for [Arg]. *)
+module Arg = Arg
+
+(** Standard library companion module alias for [Array]. *)
+module Array = Array
+
+(** Standard library companion module alias for [ArrayLabels]. *)
+module ArrayLabels = ArrayLabels
+
+(** Standard library companion module alias for [Atomic]. *)
+module Atomic = Atomic
+
+(** Standard library companion module alias for [Bigarray]. *)
+module Bigarray = Bigarray
+
+(** Standard library companion module alias for [Bool]. *)
+module Bool = Bool
+
+(** Standard library companion module alias for [Buffer]. *)
+module Buffer = Buffer
+
+(** Standard library companion module alias for [Bytes]. *)
+module Bytes = Bytes
+
+(** Standard library companion module alias for [BytesLabels]. *)
+module BytesLabels = BytesLabels
+
+(** Standard library companion module alias for [Callback]. *)
+module Callback = Callback
+
+(** Standard library companion module alias for [Char]. *)
+module Char = Char
+
+(** Standard library companion module alias for [Complex]. *)
+module Complex = Complex
+
+(** Standard library companion module alias for [Condition]. *)
+module Condition = Condition
+
+(** Standard library companion module alias for [Digest]. *)
+module Digest = Digest
+
+(** Standard library companion module alias for [Domain]. *)
+module Domain = Domain
+
+(** Standard library companion module alias for [Dynarray]. *)
+module Dynarray = Dynarray
+
+(** Standard library companion module alias for [Effect]. *)
+module Effect = Effect
+
+(** Standard library companion module alias for [Either]. *)
+module Either = Either
+
+(** Standard library companion module alias for [Ephemeron]. *)
+module Ephemeron = Ephemeron
+
+(** Standard library companion module alias for [Filename]. *)
+module Filename = Filename
+
+(** Standard library companion module alias for [Float]. *)
+module Float = Float
+
+(** Standard library companion module alias for [Format]. *)
+module Format = Format
+
+(** Standard library companion module alias for [Fun]. *)
+module Fun = Fun
+
+(** Standard library companion module alias for [Gc]. *)
+module Gc = Gc
+
+(** Standard library companion module alias for [Hashtbl]. *)
+module Hashtbl = Hashtbl
+
+(** Standard library companion module alias for [Iarray]. *)
+module Iarray = Iarray
+
+(** Standard library companion module alias for [In_channel]. *)
+module In_channel = In_channel
+
+(** Standard library companion module alias for [Int]. *)
+module Int = Int
+
+(** Standard library companion module alias for [Int32]. *)
+module Int32 = Int32
+
+(** Standard library companion module alias for [Int64]. *)
+module Int64 = Int64
+
+(** Standard library companion module alias for [Lazy]. *)
+module Lazy = Lazy
+
+(** Standard library companion module alias for [Lexing]. *)
+module Lexing = Lexing
+
+(** Standard library companion module alias for [List]. *)
+module List = List
+
+(** Standard library companion module alias for [ListLabels]. *)
+module ListLabels = ListLabels
+
+(** Standard library companion module alias for [Map]. *)
+module Map = Map
+
+(** Standard library companion module alias for [Marshal]. *)
+module Marshal = Marshal
+
+(** Standard library companion module alias for [MoreLabels]. *)
+module MoreLabels = MoreLabels
+
+(** Standard library companion module alias for [Mutex]. *)
+module Mutex = Mutex
+
+(** Standard library companion module alias for [Nativeint]. *)
+module Nativeint = Nativeint
+
+(** Standard library companion module alias for [Obj]. *)
+module Obj = Obj
+
+(** Standard library companion module alias for [Oo]. *)
+module Oo = Oo
+
+(** Standard library companion module alias for [Option]. *)
+module Option = Option
+
+(** Standard library companion module alias for [Out_channel]. *)
+module Out_channel = Out_channel
+
+(** Standard library companion module alias for [Pair]. *)
+module Pair = Pair
+
+(** Standard library companion module alias for [Parsing]. *)
+module Parsing = Parsing
+
+(** Standard library companion module alias for [Pqueue]. *)
+module Pqueue = Pqueue
+
+(** Standard library companion module alias for [Printexc]. *)
+module Printexc = Printexc
+
+(** Standard library companion module alias for [Printf]. *)
+module Printf = Printf
+
+(** Standard library companion module alias for [Queue]. *)
+module Queue = Queue
+
+(** Standard library companion module alias for [Random]. *)
+module Random = Random
+
+(** Standard library companion module alias for [Repr]. *)
+module Repr = Repr
+
+(** Standard library companion module alias for [Result]. *)
+module Result = Result
+
+(** Standard library companion module alias for [Scanf]. *)
+module Scanf = Scanf
+
+(** Standard library companion module alias for [Semaphore]. *)
+module Semaphore = Semaphore
+
+(** Standard library companion module alias for [Seq]. *)
+module Seq = Seq
+
+(** Standard library companion module alias for [Set]. *)
+module Set = Set
+
+(** Standard library companion module alias for [Stack]. *)
+module Stack = Stack
+
+(** Standard library companion module alias for [StdLabels]. *)
+module StdLabels = StdLabels
+
+(** Standard library companion module alias for [String]. *)
+module String = String
+
+(** Standard library companion module alias for [StringLabels]. *)
+module StringLabels = StringLabels
+
+(** Standard library companion module alias for [Sys]. *)
+module Sys = Sys
+
+(** Standard library companion module alias for [Type]. *)
+module Type = Type
+
+(** Standard library companion module alias for [Uchar]. *)
+module Uchar = Uchar
+
+(** Standard library companion module alias for [Unit]. *)
+module Unit = Unit
+
+(** Standard library companion module alias for [Weak]. *)
+module Weak = Weak
 

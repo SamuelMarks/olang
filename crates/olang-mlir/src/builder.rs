@@ -6,6 +6,8 @@
 //! [`crate::builder::LlvmDialectBuilder`] without primitive string obsession, materializing verified
 //! `melior` LLVM/MLIR 23 modules via [`crate::MlirBackendPort::build_and_verify_module`].
 
+use std::collections::BTreeMap;
+
 use olang_error::{OlangError, OlangResult};
 use olang_types::BoundsCheckMode;
 
@@ -583,6 +585,17 @@ pub enum OpKind {
         /// Arguments forwarded to `false_dest`.
         false_args: Vec<SsaVal>,
     },
+    /// Multi-way `cf.switch %flag : int_ty, [default: ^default_dest(...), val_i: ^case_i(...)]` terminator.
+    CfSwitch {
+        /// Signless integer (`i8`, `i32`, or `i64`) selector value.
+        flag: SsaVal,
+        /// Fallback target block when `flag` matches none of `cases`.
+        default_dest: BlockId,
+        /// Arguments forwarded to `default_dest`.
+        default_args: Vec<SsaVal>,
+        /// Ordered `(case_value, dest_block, dest_args)` jump-table arms.
+        cases: Vec<(i64, BlockId, Vec<SsaVal>)>,
+    },
     /// Direct `func.call @callee(args...)` operation.
     FuncCall {
         /// Callee symbol name (without `@`).
@@ -608,6 +621,130 @@ pub struct BlockSpec {
     pub ops: Vec<OpKind>,
 }
 
+/// Source file, 1-based `(line, col)` coordinate, and optional `InlinedAt` caller chain attached to MLIR operations.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlirOpLocation {
+    /// Logical source filename (e.g. `"counter.ml"`).
+    pub file: String,
+    /// 1-based logical line number (`>= 1`).
+    pub line: u32,
+    /// 1-based UTF-8 column number (`>= 1`).
+    pub col: u32,
+    /// Enclosing caller call-site location when this operation was inlined from another function.
+    pub inlined_at: Option<Box<Self>>,
+}
+
+impl MlirOpLocation {
+    /// Constructs a leaf [`MlirOpLocation`] without an inlining caller frame.
+    ///
+    /// # Arguments
+    /// * `file` - Logical source filename.
+    /// * `line` - 1-based source line number (`clamped to >= 1`).
+    /// * `col` - 1-based source column number (`clamped to >= 1`).
+    ///
+    /// # Returns
+    /// Initialized [`MlirOpLocation`].
+    #[must_use]
+    pub fn new(file: impl Into<String>, line: u32, col: u32) -> Self {
+        Self {
+            file: file.into(),
+            line: line.max(1),
+            col: col.max(1),
+            inlined_at: None,
+        }
+    }
+
+    /// Appends `caller` at the outermost tail of this location's `inlined_at` chain.
+    ///
+    /// # Arguments
+    /// * `caller` - Enclosing call-site [`MlirOpLocation`].
+    ///
+    /// # Returns
+    /// Cloned [`MlirOpLocation`] chaining `self` inside `caller`.
+    #[must_use]
+    pub fn with_outer_inlined_at(&self, caller: &Self) -> Self {
+        let chained_parent = self.inlined_at.as_deref().map_or_else(
+            || Box::new(caller.clone()),
+            |inner| Box::new(inner.with_outer_inlined_at(caller)),
+        );
+        Self {
+            file: self.file.clone(),
+            line: self.line,
+            col: self.col,
+            inlined_at: Some(chained_parent),
+        }
+    }
+}
+
+/// Classification of an OCaml source variable for DWARF `DIParameterVariable` vs `DILocalVariable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlirDebugVarKind {
+    /// 1-based formal parameter (`DIParameterVariable`, `arg_no >= 1`).
+    Parameter {
+        /// 1-based DWARF formal parameter ordinal.
+        arg_no: u32,
+    },
+    /// `let`-bound or pattern-bound local variable (`DILocalVariable`).
+    Local,
+}
+
+/// DWARF variable binding linking an OCaml source identifier to an [`SsaVal`] slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MlirDebugVar {
+    /// User-written OCaml variable identifier (e.g. `"acc"`, `"x"`).
+    pub name: String,
+    /// Bound `SsaVal::id` within the owning [`FunctionSpec`].
+    pub ssa_id: u32,
+    /// Parameter vs local variable classification.
+    pub kind: MlirDebugVarKind,
+    /// 1-based declaration line number.
+    pub line: u32,
+    /// 1-based declaration column number.
+    pub col: u32,
+}
+
+/// Compiler inlining policy extracted from OCaml `[@inline never]` / `[@ocaml.inline never]` attributes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FunctionInlinePolicy {
+    /// Standard cost-model inlining permitted across `hloml`, `.ocmx`, and LLVM passes.
+    #[default]
+    Default,
+    /// Prohibit `.ocmx` snippet extraction, `hloml-opt` helper inlining, and LLVM inlining (`"noinline"`).
+    Never,
+}
+
+/// Source-location and DWARF local-variable metadata attached to a [`FunctionSpec`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionDebugInfo {
+    /// Optional function definition [`MlirOpLocation`].
+    pub fn_loc: Option<MlirOpLocation>,
+    /// Per-operation `(block_idx, op_idx)` [`MlirOpLocation`] table.
+    pub op_locs: BTreeMap<(u32, u32), MlirOpLocation>,
+    /// Per-defined-`SsaVal::id` [`MlirOpLocation`] table resilient to CFG block splitting/merging.
+    pub ssa_locs: BTreeMap<u32, MlirOpLocation>,
+    /// Named OCaml formal parameters and `let`-bound local variables.
+    pub variables: Vec<MlirDebugVar>,
+    /// Function inlining policy (`Default` vs `Never` from `[@inline never]`).
+    pub inline_policy: FunctionInlinePolicy,
+}
+
+impl FunctionDebugInfo {
+    /// Returns an empty [`FunctionDebugInfo`] suitable for `const` contexts.
+    ///
+    /// # Returns
+    /// Empty [`FunctionDebugInfo`].
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            fn_loc: None,
+            op_locs: BTreeMap::new(),
+            ssa_locs: BTreeMap::new(),
+            variables: Vec::new(),
+            inline_policy: FunctionInlinePolicy::Default,
+        }
+    }
+}
+
 /// Specification of a `func.func` definition or external declaration inside [`MlirModuleSpec`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FunctionSpec {
@@ -623,6 +760,8 @@ pub struct FunctionSpec {
     pub blocks: Vec<BlockSpec>,
     /// Total count of SSA value slots minted inside this function.
     pub num_ssa_vals: u32,
+    /// Source-span locations and DWARF variable descriptors.
+    pub debug: FunctionDebugInfo,
 }
 
 /// Complete typed MLIR module specification materialized by [`crate::MlirBackendPort::build_and_verify_module`].
@@ -641,6 +780,8 @@ pub struct FunctionBuilder {
     current_block: BlockId,
     /// Entry parameter [`SsaVal`]s.
     entry_args: Vec<SsaVal>,
+    /// Active [`MlirOpLocation`] stamped onto newly emitted operations.
+    current_loc: Option<MlirOpLocation>,
 }
 
 impl FunctionBuilder {
@@ -679,9 +820,11 @@ impl FunctionBuilder {
                 ret_types: ret_types.to_vec(),
                 blocks: vec![entry_block],
                 num_ssa_vals: next_id,
+                debug: FunctionDebugInfo::default(),
             },
             current_block: BlockId::ENTRY,
             entry_args,
+            current_loc: None,
         }
     }
 
@@ -699,11 +842,52 @@ impl FunctionBuilder {
             .blocks
             .first()
             .map_or_else(Vec::new, |b| b.args.clone());
+        let current_loc = spec.debug.fn_loc.clone();
         Self {
             spec,
             current_block,
             entry_args,
+            current_loc,
         }
+    }
+
+    /// Records the function definition [`MlirOpLocation`] and sets it as the default current op location.
+    ///
+    /// # Arguments
+    /// * `loc` - Function definition [`MlirOpLocation`].
+    pub fn set_fn_loc(&mut self, loc: MlirOpLocation) {
+        if self.current_loc.is_none() {
+            self.current_loc = Some(loc.clone());
+        }
+        self.spec.debug.fn_loc = Some(loc);
+    }
+
+    /// Replaces the active operation [`MlirOpLocation`] cursor and returns the previous cursor.
+    ///
+    /// # Arguments
+    /// * `loc` - New active [`MlirOpLocation`] (or `None`).
+    ///
+    /// # Returns
+    /// Previous `Option<MlirOpLocation>`.
+    pub const fn set_current_loc(&mut self, loc: Option<MlirOpLocation>) -> Option<MlirOpLocation> {
+        std::mem::replace(&mut self.current_loc, loc)
+    }
+
+    /// Borrows the currently active operation [`MlirOpLocation`], if set.
+    ///
+    /// # Returns
+    /// `Option<&MlirOpLocation>`.
+    #[must_use]
+    pub const fn current_loc(&self) -> Option<&MlirOpLocation> {
+        self.current_loc.as_ref()
+    }
+
+    /// Appends a DWARF formal-parameter or `let`-local [`MlirDebugVar`] descriptor to this function.
+    ///
+    /// # Arguments
+    /// * `var` - [`MlirDebugVar`] binding metadata.
+    pub fn record_debug_var(&mut self, var: MlirDebugVar) {
+        self.spec.debug.variables.push(var);
     }
 
     /// Returns the entry parameter [`SsaVal`]s of this function.
@@ -784,13 +968,29 @@ impl FunctionBuilder {
         v
     }
 
-    /// Appends an [`OpKind`] to the currently active basic block.
+    /// Appends an [`OpKind`] to the currently active basic block, stamping `self.current_loc` if set.
     ///
     /// # Arguments
     /// * `op` - Operation specification to append.
     pub fn push_raw_op(&mut self, op: OpKind) {
-        let idx = usize::try_from(self.current_block.raw()).unwrap_or(0);
+        let b_raw = self.current_block.raw();
+        let idx = usize::try_from(b_raw).unwrap_or(0);
         if let Some(blk) = self.spec.blocks.get_mut(idx) {
+            if let Some(ref loc) = self.current_loc {
+                let op_raw = u32::try_from(blk.ops.len()).unwrap_or(0);
+                self.spec.debug.op_locs.insert((b_raw, op_raw), loc.clone());
+                match &op {
+                    OpKind::Generic { results, .. } | OpKind::FuncCall { results, .. } => {
+                        for r in results {
+                            self.spec.debug.ssa_locs.insert(r.id, loc.clone());
+                        }
+                    }
+                    OpKind::CfBr { .. }
+                    | OpKind::CfCondBr { .. }
+                    | OpKind::CfSwitch { .. }
+                    | OpKind::FuncReturn { .. } => {}
+                }
+            }
             blk.ops.push(op);
         }
     }
@@ -984,6 +1184,34 @@ impl FunctionBuilder {
         });
     }
 
+    /// Emits a multi-way `cf.switch` block terminator on an integer `flag` value.
+    ///
+    /// Lowered directly to [`Self::cf_br`] when `cases` is empty.
+    ///
+    /// # Arguments
+    /// * `flag` - Signless integer selector [`SsaVal`] (`i8`, `i32`, or `i64`).
+    /// * `default_dest` - Fallback [`BlockId`] when `flag` matches no entry in `cases`.
+    /// * `default_args` - Block arguments forwarded to `default_dest`.
+    /// * `cases` - Slice of `(case_value, target_block, target_args)` arms.
+    pub fn cf_switch(
+        &mut self,
+        flag: SsaVal,
+        default_dest: BlockId,
+        default_args: &[SsaVal],
+        cases: &[(i64, BlockId, Vec<SsaVal>)],
+    ) {
+        if cases.is_empty() {
+            self.cf_br(default_dest, default_args);
+            return;
+        }
+        self.push_raw_op(OpKind::CfSwitch {
+            flag,
+            default_dest,
+            default_args: default_args.to_vec(),
+            cases: cases.to_vec(),
+        });
+    }
+
     /// Emits a direct `func.call @callee(args...)` returning a single [`SsaVal`].
     ///
     /// # Arguments
@@ -1087,6 +1315,7 @@ impl MlirModuleBuilder {
             ret_types: ret_types.to_vec(),
             blocks: Vec::new(),
             num_ssa_vals: 0,
+            debug: FunctionDebugInfo::default(),
         });
     }
 
@@ -1096,6 +1325,26 @@ impl MlirModuleBuilder {
     /// * `func` - Completed [`FunctionSpec`] from [`FunctionBuilder::finish`].
     pub fn add_function(&mut self, func: FunctionSpec) {
         self.spec.functions.push(func);
+    }
+
+    /// Returns the number of [`FunctionSpec`]s currently recorded in this module builder.
+    ///
+    /// # Returns
+    /// Current function count.
+    #[must_use]
+    pub const fn function_count(&self) -> usize {
+        self.spec.functions.len()
+    }
+
+    /// Stamps `debug.inline_policy` to `policy` on every [`FunctionSpec`] appended at or after `start_index`.
+    ///
+    /// # Arguments
+    /// * `start_index` - Inclusive starting index obtained from [`Self::function_count`].
+    /// * `policy` - [`FunctionInlinePolicy`] to apply.
+    pub fn set_inline_policy_from(&mut self, start_index: usize, policy: FunctionInlinePolicy) {
+        for f in self.spec.functions.iter_mut().skip(start_index) {
+            f.debug.inline_policy = policy;
+        }
     }
 
     /// Consumes this builder and returns the completed [`MlirModuleSpec`].
@@ -1494,6 +1743,23 @@ impl HlomlBuilder<'_> {
         let a = self.coerce_to(adt, MlirType::Hloml(HlomlType::Adt));
         self.fb.emit_op1(
             "hloml.read_tag",
+            &[a],
+            Vec::new(),
+            MlirType::Hloml(HlomlType::Int),
+        )
+    }
+
+    /// Emits `hloml.read_exn_tag` extracting the extensible constructor stamp (`oo_id`) from an exception or effect packet.
+    ///
+    /// # Arguments
+    /// * `pkt` - Exception or effect packet value (coerced to `!hloml.adt` if uniform).
+    ///
+    /// # Returns
+    /// `!hloml.int` stamp [`SsaVal`].
+    pub fn read_exn_tag(&mut self, pkt: SsaVal) -> SsaVal {
+        let a = self.coerce_to(pkt, MlirType::Hloml(HlomlType::Adt));
+        self.fb.emit_op1(
+            "hloml.read_exn_tag",
             &[a],
             Vec::new(),
             MlirType::Hloml(HlomlType::Int),
@@ -2005,6 +2271,57 @@ impl HlomlBuilder<'_> {
         )
     }
 
+    /// Emits `hloml.make_object` backed by a shared static read-only method dispatch table `@<vtable_sym>`.
+    ///
+    /// Allocates **only** the `Object_tag (248)` instance block (`[vtable_ptr, oid, payload_fields...]`)
+    /// with zero per-instance method closure or vtable tuple allocations.
+    ///
+    /// # Arguments
+    /// * `class_label` - Class or immediate-object label.
+    /// * `vtable_sym` - Static global symbol (`"__olang_vtable_<Unit>_<Class>"`).
+    /// * `sorted_methods` - Method entries `(code_sym, tag_hash_31, arity)` sorted ascending by `tag_hash_31`.
+    /// * `payload_fields` - Instance variable and hidden lexical capture [`SsaVal`]s (`Field(obj, 2..)`).
+    ///
+    /// # Returns
+    /// `!hloml.object` [`SsaVal`].
+    pub fn make_object_with_vtable(
+        &mut self,
+        class_label: &str,
+        vtable_sym: &str,
+        sorted_methods: &[(String, i64, i64)],
+        payload_fields: &[SsaVal],
+    ) -> SsaVal {
+        let ops = self.homogenize_variadic(payload_fields);
+        let callees_csv = sorted_methods
+            .iter()
+            .map(|(s, _, _)| s.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
+        let hashes: Vec<i64> = sorted_methods.iter().map(|(_, h, _)| *h).collect();
+        let arities: Vec<i64> = sorted_methods.iter().map(|(_, _, a)| *a).collect();
+        self.fb.emit_op1(
+            "hloml.make_object",
+            &ops,
+            vec![
+                (String::from("class"), MlirAttr::Str(class_label.to_owned())),
+                (
+                    String::from("vtable_sym"),
+                    MlirAttr::Str(vtable_sym.to_owned()),
+                ),
+                (String::from("callees"), MlirAttr::Str(callees_csv)),
+                (
+                    String::from("vtable_hashes"),
+                    MlirAttr::DenseI64Array(hashes),
+                ),
+                (
+                    String::from("vtable_arities"),
+                    MlirAttr::DenseI64Array(arities),
+                ),
+            ],
+            MlirType::Hloml(HlomlType::Object),
+        )
+    }
+
     /// Emits `hloml.method_lookup` resolving a public method closure by 31-bit tag hash.
     ///
     /// # Arguments
@@ -2113,6 +2430,37 @@ impl HlomlBuilder<'_> {
             "hloml.direct_call",
             args,
             vec![(String::from("callee"), MlirAttr::SymRef(callee.to_owned()))],
+            res_ty,
+        )
+    }
+
+    /// Emits `hloml.direct_call` targeting an unboxed `@<Unit>__<fn>$unboxed` worker with explicit `unboxed_abi`.
+    ///
+    /// # Arguments
+    /// * `callee` - Public `$unboxed` worker symbol name.
+    /// * `args` - Positional argument [`SsaVal`]s.
+    /// * `res_ty` - Expected result [`MlirType`].
+    /// * `unboxed_abi` - Compact `"p0,p1->ret"` scalar ABI descriptor.
+    ///
+    /// # Returns
+    /// Result [`SsaVal`] of `res_ty`.
+    pub fn direct_call_with_unboxed_abi(
+        &mut self,
+        callee: &str,
+        args: &[SsaVal],
+        res_ty: MlirType,
+        unboxed_abi: &str,
+    ) -> SsaVal {
+        self.fb.emit_op1(
+            "hloml.direct_call",
+            args,
+            vec![
+                (String::from("callee"), MlirAttr::SymRef(callee.to_owned())),
+                (
+                    String::from("unboxed_abi"),
+                    MlirAttr::Str(unboxed_abi.to_owned()),
+                ),
+            ],
             res_ty,
         )
     }
@@ -2613,6 +2961,57 @@ impl HlomlBuilder<'_> {
             .emit_op1("hloml.try_region", &[b, h], Vec::new(), res_ty)
     }
 
+    /// Emits `hloml.push_try_trap` installing a zero-allocation inline CFG exception trap frame.
+    ///
+    /// # Returns
+    /// `i64` trap token [`SsaVal`].
+    pub fn push_try_trap(&mut self) -> SsaVal {
+        self.fb.emit_op1(
+            "hloml.push_try_trap",
+            &[],
+            Vec::new(),
+            MlirType::Builtin(BuiltinScalarType::I64),
+        )
+    }
+
+    /// Emits `hloml.try_trap_caught` testing whether `trap_token` resumed via exception unwind.
+    ///
+    /// # Arguments
+    /// * `trap_token` - `i64` token returned by [`Self::push_try_trap`].
+    ///
+    /// # Returns
+    /// `i1` [`SsaVal`] (`true` when unwinding into the handler block, `false` on normal entry).
+    pub fn try_trap_caught(&mut self, trap_token: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "hloml.try_trap_caught",
+            &[trap_token],
+            Vec::new(),
+            MlirType::Builtin(BuiltinScalarType::I1),
+        )
+    }
+
+    /// Emits `hloml.pop_try_trap` unlinking `trap_token` on normal non-throwing control-flow exit.
+    ///
+    /// # Arguments
+    /// * `trap_token` - `i64` token returned by [`Self::push_try_trap`].
+    pub fn pop_try_trap(&mut self, trap_token: SsaVal) {
+        self.fb
+            .emit_op0("hloml.pop_try_trap", &[trap_token], Vec::new());
+    }
+
+    /// Emits `hloml.caught_exn` reading the caught OCaml exception packet at handler entry.
+    ///
+    /// # Returns
+    /// Caught `!hloml.adt` exception [`SsaVal`].
+    pub fn caught_exn(&mut self) -> SsaVal {
+        self.fb.emit_op1(
+            "hloml.caught_exn",
+            &[],
+            Vec::new(),
+            MlirType::Hloml(HlomlType::Adt),
+        )
+    }
+
     /// Emits `hloml.external_call` invoking a C FFI `external` primitive.
     ///
     /// # Arguments
@@ -2959,6 +3358,57 @@ impl OmlBuilder<'_> {
     pub fn pop_exn_trap(&mut self, domain: SsaVal, trap_token: SsaVal) {
         self.fb
             .emit_op0("oml.pop_exn_trap", &[domain, trap_token], Vec::new());
+    }
+
+    /// Emits `oml.push_exn_trap {inline_cfg = true}` for zero-allocation inline CFG `try ... with`.
+    ///
+    /// # Arguments
+    /// * `domain` - `!oml.domain_state`.
+    ///
+    /// # Returns
+    /// `i64` trap token (`even` pointer on normal entry, `1` on exception unwind).
+    pub fn push_inline_exn_trap(&mut self, domain: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "oml.push_exn_trap",
+            &[domain],
+            vec![(
+                String::from("inline_cfg"),
+                MlirAttr::Flag(AttrFlag::Enabled),
+            )],
+            MlirType::Builtin(BuiltinScalarType::I64),
+        )
+    }
+
+    /// Emits `oml.pop_exn_trap {inline_cfg = true}` unlinking `trap_token` on normal `try` completion.
+    ///
+    /// # Arguments
+    /// * `domain` - `!oml.domain_state`.
+    /// * `trap_token` - `i64` saved inline trap token.
+    pub fn pop_inline_exn_trap(&mut self, domain: SsaVal, trap_token: SsaVal) {
+        self.fb.emit_op0(
+            "oml.pop_exn_trap",
+            &[domain, trap_token],
+            vec![(
+                String::from("inline_cfg"),
+                MlirAttr::Flag(AttrFlag::Enabled),
+            )],
+        );
+    }
+
+    /// Emits `oml.caught_exn` reading and clearing the domain-rooted caught exception packet.
+    ///
+    /// # Arguments
+    /// * `domain` - `!oml.domain_state`.
+    ///
+    /// # Returns
+    /// `!oml.value` caught exception packet [`SsaVal`].
+    pub fn caught_exn(&mut self, domain: SsaVal) -> SsaVal {
+        self.fb.emit_op1(
+            "oml.caught_exn",
+            &[domain],
+            Vec::new(),
+            MlirType::Oml(OmlType::Value),
+        )
     }
 
     /// Emits `oml.raise_value` unwinding with `exn_val`.

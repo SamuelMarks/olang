@@ -13,7 +13,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use olang_error::{OlangError, OlangResult};
+use olang_error::{OlangError, OlangResult, warnings::OcamlWarningNumber};
 use olang_syntax::ast::{
     ArrayKind, Attribute, ClosedFlag, Expr, LocalDeclItem, MutableFlag, QualIdent, RecordFieldDecl,
 };
@@ -27,8 +27,8 @@ use crate::{
     classes::{check_class_decls, check_class_type_decls},
     gadts::check_no_scope_escape,
     modules::{check_mod_expr, check_mod_type, check_module_binding},
-    resolve::mod_type_name_str,
-    types::{AtomicFieldFlag, SkolemOrigin, Ty, TypeId, TypeScheme, builtin_stamps},
+    resolve::{Namespace, mod_type_name_str},
+    types::{AtomicFieldFlag, SemTypeKind, SkolemOrigin, Ty, TypeId, TypeScheme, builtin_stamps},
     unify::{UnifyMode, span_to_site, unify},
 };
 
@@ -356,15 +356,22 @@ pub fn check_atomic_loc_expr(
     field: &QualIdent<LowerIdent>,
     span: SourceSpan,
 ) -> OlangResult<TypeId> {
-    let base_ty = tc.check_expr(base, None)?;
+    let base_ty = tc.check_expr_non_tail(base, None)?;
     let expected_owner = tc.head_stamp_of(base_ty)?;
-    let finfo = tc.env.resolve_field(
+    let (finfo, disambig) = tc.env.resolve_field_with_diag(
         tc.arena,
         field,
         expected_owner,
         tc.source_map,
         span,
         tc.symbols,
+    )?;
+    tc.emit_disambiguation_warning(disambig, "field", &finfo.name, &finfo.owner_name, span)?;
+    tc.check_and_emit_item_alerts(
+        Namespace::Label,
+        field.module_path.as_ref(),
+        field.name.as_str(),
+        span,
     )?;
     if finfo.atomic != AtomicFieldFlag::Atomic {
         let loc = tc.source_map.resolve_offset(span.start());
@@ -575,10 +582,17 @@ pub fn check_let_local_item(
     tc.level = saved_level.next_nested();
     tc.env.push_scope();
 
+    let mut local_type_infos = Vec::new();
     let decl_res = match item {
         LocalDeclItem::Type { rec_flag, decls } => tc
             .register_type_decls(*rec_flag, decls, Some(inner_depth))
-            .map(|_| ()),
+            .map(|infos| {
+                local_type_infos = decls
+                    .iter()
+                    .zip(infos)
+                    .map(|(d, info)| (d.span, info))
+                    .collect();
+            }),
         LocalDeclItem::Module(mb) => check_module_binding(tc, mb).map(|_| ()),
         LocalDeclItem::ModuleType { name, sig_ty } => {
             let sid = if let Some(mt_id) = sig_ty {
@@ -593,10 +607,14 @@ pub fn check_let_local_item(
         LocalDeclItem::Class(cdecls) => check_class_decls(tc, cdecls, true).map(|_| ()),
         LocalDeclItem::ClassType(ctdecls) => check_class_type_decls(tc, ctdecls, false).map(|_| ()),
         LocalDeclItem::Exception(exn_decl) => tc.register_exception_decl(exn_decl).map(|_| ()),
-        LocalDeclItem::Open { expr, .. } => {
-            let (_, sig_id, _) = check_mod_expr(tc, *expr)?;
+        LocalDeclItem::Open {
+            override_flag,
+            expr,
+        } => {
+            let open_span = tc.ast.get(*expr)?.span;
+            let (_, sig_id, mod_disp) = check_mod_expr(tc, *expr)?;
             if let crate::types::SemSig::Structure(sbody) = tc.arena.get_sig(sig_id)?.clone() {
-                tc.env.open_sig_body(&sbody);
+                tc.open_sig_body_with_warnings(&sbody, &mod_disp, *override_flag, open_span)?;
             }
             Ok(())
         }
@@ -610,12 +628,168 @@ pub fn check_let_local_item(
     }
 
     let body_res = tc.check_expr(body, expected);
+    let unused_check_res = (|| -> OlangResult<()> {
+        tc.emit_unused_opens_in_top_scope()?;
+        emit_unused_local_item_warnings(tc, item, &local_type_infos)
+    })();
     tc.env.pop_scope();
     tc.level = saved_level;
     tc.scope_depth = saved_depth;
 
     let body_ty = body_res?;
+    unused_check_res?;
     let body_span = tc.ast.get(body)?.span;
     check_no_scope_escape(tc.arena, body_ty, inner_depth, tc.source_map, body_span)?;
     Ok(body_ty)
+}
+
+/// Emits `W34` (`unused-type-declaration`), `W37` (`unused-constructor`), `W38` (`unused-extension`),
+/// `W60` (`unused-module`), and `W69` (`unused-field`) for unreferenced local `let <item> in` bindings.
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`] (before popping the local scope frame).
+/// * `item` - Checked [`LocalDeclItem`].
+/// * `local_types` - Elaborated `(SourceSpan, TypeDeclInfo)` list for `LocalDeclItem::Type`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any triggered unused-item warning is promoted to fatal.
+fn emit_unused_local_item_warnings(
+    tc: &mut TypeChecker<'_>,
+    item: &LocalDeclItem,
+    local_types: &[(SourceSpan, crate::types::TypeDeclInfo)],
+) -> OlangResult<()> {
+    match item {
+        LocalDeclItem::Module(mb) => {
+            if let Some(uname) = &mb.name {
+                let unused = tc
+                    .env
+                    .top_mut()
+                    .modules
+                    .get(uname.as_str())
+                    .and_then(|&(_, _, s)| s)
+                    .is_some_and(|msym| !tc.symbols.is_referenced(msym));
+                if unused {
+                    tc.emit_warning(
+                        mb.span,
+                        OcamlWarningNumber::UNUSED_MODULE,
+                        format!("unused module {}.", uname.as_str()),
+                    )?;
+                }
+            }
+        }
+        LocalDeclItem::Exception(exn_decl) => {
+            let ename = exn_decl.name.as_str();
+            let unused = tc
+                .env
+                .top_mut()
+                .ctors
+                .get(ename)
+                .and_then(|&(_, s)| s)
+                .is_some_and(|esym| !tc.symbols.is_referenced(esym));
+            if unused {
+                tc.emit_warning(
+                    exn_decl.span,
+                    OcamlWarningNumber::UNUSED_EXTENSION,
+                    format!("unused exception {ename}."),
+                )?;
+            }
+        }
+        LocalDeclItem::Type { .. } => {
+            for (tspan, tinfo) in local_types {
+                emit_unused_local_type_decl(tc, *tspan, tinfo)?;
+            }
+        }
+        LocalDeclItem::ModuleType { .. }
+        | LocalDeclItem::Class(_)
+        | LocalDeclItem::ClassType(_)
+        | LocalDeclItem::Open { .. } => {}
+    }
+    Ok(())
+}
+
+/// Emits `W34` (`unused-type-declaration`), `W37` (`unused-constructor`), and `W69` (`unused-field`)
+/// for a single local `let type ... in` [`crate::types::TypeDeclInfo`].
+///
+/// # Arguments
+/// * `tc` - Active [`TypeChecker`].
+/// * `tspan` - Declaration [`SourceSpan`].
+/// * `tinfo` - Elaborated [`crate::types::TypeDeclInfo`].
+///
+/// # Errors
+/// Returns [`OlangError`] if any triggered warning is promoted to fatal.
+fn emit_unused_local_type_decl(
+    tc: &mut TypeChecker<'_>,
+    tspan: SourceSpan,
+    tinfo: &crate::types::TypeDeclInfo,
+) -> OlangResult<()> {
+    let mut any_member_used = false;
+    match &tinfo.kind {
+        SemTypeKind::Variant(ctors) => {
+            for c in ctors {
+                let used = tc
+                    .env
+                    .top_mut()
+                    .ctor_candidates
+                    .get(&c.name)
+                    .and_then(|st| {
+                        st.iter()
+                            .find(|(ci, _)| ci.owner_stamp == tinfo.stamp)
+                            .and_then(|(_, s)| *s)
+                    })
+                    .is_some_and(|sym| tc.symbols.is_referenced(sym));
+                if used {
+                    any_member_used = true;
+                } else {
+                    tc.emit_warning(
+                        tspan,
+                        OcamlWarningNumber::UNUSED_CONSTRUCTOR,
+                        format!("unused constructor {}.", c.name),
+                    )?;
+                }
+            }
+        }
+        SemTypeKind::Record(fields) => {
+            for f in fields {
+                let used = tc
+                    .env
+                    .top_mut()
+                    .field_candidates
+                    .get(&f.name)
+                    .and_then(|st| {
+                        st.iter()
+                            .find(|(fi, _)| fi.owner_stamp == tinfo.stamp)
+                            .and_then(|(_, s)| *s)
+                    })
+                    .is_some_and(|sym| tc.symbols.is_referenced(sym));
+                if used {
+                    any_member_used = true;
+                } else if !f.name.starts_with('_') {
+                    tc.emit_warning(
+                        tspan,
+                        OcamlWarningNumber::UNUSED_FIELD,
+                        format!("unused record field {}.", f.name),
+                    )?;
+                }
+            }
+        }
+        SemTypeKind::Abstract
+        | SemTypeKind::Alias(_)
+        | SemTypeKind::Open
+        | SemTypeKind::External(_) => {}
+    }
+    let type_unused = tc
+        .env
+        .top_mut()
+        .types
+        .get(&tinfo.display_name)
+        .and_then(|&(_, s)| s)
+        .is_some_and(|tsym| !tc.symbols.is_referenced(tsym));
+    if !tinfo.display_name.starts_with('_') && !any_member_used && type_unused {
+        tc.emit_warning(
+            tspan,
+            OcamlWarningNumber::UNUSED_TYPE_DECLARATION,
+            format!("unused type {}.", tinfo.display_name),
+        )?;
+    }
+    Ok(())
 }

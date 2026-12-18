@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! End-to-end unit, integration, performance, time-travel replay, REPL, and binary tests for `olang-bc`.
+// SPEC: specs/10-artifacts-build-and-platform-tools.md#10-separate-compilation-artifacts-build-system-cli-piedwarf-platform-tooling
 
 use std::path::Path;
 use std::process::Command;
@@ -7,8 +8,8 @@ use std::time::Instant;
 
 use olang_bc::{
     BcCommand, BcConst, BcFunction, BcPattern, BinaryOp, Breakpoint, BytecodeArtifact,
-    BytecodeUnit, DebugCommandOutcome, DebugStopReason, Instr, OLANGBC_MAGIC, ReplOutcome,
-    ReplSession, TimeTravelDebugger, UnaryOp, Vm, VmValue, compile_source_to_unit,
+    BytecodeUnit, DebugCommandOutcome, DebugStopReason, Instr, OLANGBC_MAGIC, ReplGlobalMirrorMode,
+    ReplOutcome, ReplSession, TimeTravelDebugger, UnaryOp, Vm, VmValue, compile_source_to_unit,
     execute_bc_command, execute_bc_from_env_args, split_toplevel_phrases, verify_unit,
 };
 use olang_error::{OlangError, OlangResult};
@@ -422,14 +423,23 @@ let res = bump 10 + bump 20
         "step + backstep restores exact PC and step_count",
     )?;
 
-    // 7. Reverse-continue to beginning of history.
+    // 7. Reverse-continue to beginning of history & exercise script commands.
+    verify_debugger_reverse_to_origin_and_commands(&mut dbg)
+}
+
+/// Verifies `reverse_continue` back to step `0` and text command dispatch on `dbg`.
+///
+/// # Arguments
+/// * `dbg` - Active [`TimeTravelDebugger`].
+///
+/// # Errors
+/// Returns [`OlangError`] on test failure.
+fn verify_debugger_reverse_to_origin_and_commands(dbg: &mut TimeTravelDebugger) -> OlangResult<()> {
     let rev0 = dbg.reverse_continue();
     check(
         rev0 == DebugStopReason::BeginningOfHistory && dbg.history_len() == 0,
         "reverse_continue reaches BeginningOfHistory",
     )?;
-
-    // 8. Script command interface coverage.
     for cmd in [
         "break dbg.ml:4",
         "step",
@@ -596,7 +606,7 @@ fn cli_driver_binary_and_full_instr_roundtrip() -> OlangResult<()> {
 /// # Returns
 /// Exhaustive [`Instr`] sample vector.
 fn build_all_instrs_sample() -> Vec<Instr> {
-    vec![
+    let core = vec![
         Instr::Const(0),
         Instr::Pop,
         Instr::Dup,
@@ -664,6 +674,53 @@ fn build_all_instrs_sample() -> Vec<Instr> {
         Instr::Raise,
         Instr::HandleEffects,
         Instr::PerformEffect,
+    ];
+    let mut out = core;
+    out.extend(build_phase4b_instrs_sample());
+    out
+}
+
+/// Builds the Phase 4B object, extensible-constructor, module-sealing, TCO, and FFI [`Instr`] samples.
+///
+/// # Returns
+/// Phase 4B [`Instr`] vector ending in [`Instr::Return`].
+fn build_phase4b_instrs_sample() -> Vec<Instr> {
+    vec![
+        Instr::TailCall(1),
+        Instr::TailCallMethod {
+            method_const: 0,
+            arg_count: 1,
+        },
+        Instr::SendMethod {
+            method_const: 0,
+            arg_count: 1,
+        },
+        Instr::SuperSendMethod {
+            method_const: 0,
+            arg_count: 1,
+        },
+        Instr::MakeObject(1),
+        Instr::MergeParentObject,
+        Instr::MakeSuperView,
+        Instr::SetObjMethod(0),
+        Instr::GetObjField(0),
+        Instr::SetObjField(0),
+        Instr::LoadObjFieldOrGlobal(0),
+        Instr::CloneObject(1),
+        Instr::InstantiateClass,
+        Instr::AllocExtCtor(0),
+        Instr::LoadExtCtor(0),
+        Instr::LoadExtCtorFromModule(0),
+        Instr::LoadScopedExtCtor(0),
+        Instr::MakeExtVariantNullary,
+        Instr::MakeExtVariantUnary,
+        Instr::MergeModules,
+        Instr::SealModule(1),
+        Instr::LoadScopedGlobal(0),
+        Instr::ResolveExternal {
+            sym_const: 0,
+            arity: 1,
+        },
         Instr::Return,
     ]
 }
@@ -689,25 +746,40 @@ fn full_instr_and_pattern_codec_roundtrip() -> OlangResult<()> {
             BcConst::Int(42),
             BcConst::FloatBits((1.5_f64).to_bits()),
             BcConst::Char(b'z'),
+            BcConst::Int32(-7),
+            BcConst::Int64(9_000_000_000),
+            BcConst::Nativeint(1234),
         ],
         functions: vec![BcFunction {
             name: String::from("__init"),
             arity: 0,
             code: all_instrs,
             line_table: vec![1; line_len],
-            patterns: vec![BcPattern::Or(
-                Box::new(BcPattern::Interval(
-                    BcConst::Char(b'a'),
-                    BcConst::Char(b'z'),
-                )),
-                Box::new(BcPattern::Alias(
-                    Box::new(BcPattern::Array(vec![BcPattern::Record(vec![(
-                        String::from("k"),
-                        BcPattern::Tuple(vec![BcPattern::Wildcard, BcPattern::Bind(0)]),
-                    )])])),
-                    1,
-                )),
-            )],
+            patterns: vec![
+                BcPattern::Or(
+                    Box::new(BcPattern::Interval(
+                        BcConst::Char(b'a'),
+                        BcConst::Char(b'z'),
+                    )),
+                    Box::new(BcPattern::Alias(
+                        Box::new(BcPattern::Array(vec![BcPattern::Record(vec![(
+                            String::from("k"),
+                            BcPattern::Tuple(vec![BcPattern::Wildcard, BcPattern::Bind(0)]),
+                        )])])),
+                        1,
+                    )),
+                ),
+                BcPattern::ExtVariant {
+                    tag: String::from("Ex"),
+                    ctor_slot: 0,
+                    payload: Some(Box::new(BcPattern::Const(BcConst::Int32(-7)))),
+                },
+                BcPattern::ExtVariant {
+                    tag: String::from("Ex0"),
+                    ctor_slot: 0,
+                    payload: None,
+                },
+            ],
             local_names: vec![(0, String::from("x"))],
         }],
     };
@@ -1010,6 +1082,7 @@ out_s
     let cfg = SemaConfig {
         include_dirs: vec![Path::new(".").to_path_buf()],
         emit_ocmi_output: None,
+        ..SemaConfig::default()
     };
     let sub_u = compile_source_to_unit(
         Path::new("sub.ml"),
@@ -1355,11 +1428,7 @@ total
         "extra compiler constructs evaluated",
     )?;
 
-    for unsupported_ml in [
-        "[%%uninterp_item]\n",
-        "let x = [%uninterp_expr]\n",
-        "class c = object end\nlet o = new c\n",
-    ] {
+    for unsupported_ml in ["[%%uninterp_item]\n", "let x = [%uninterp_expr]\n"] {
         check(
             compile_source_to_unit(
                 Path::new("unsup.ml"),
@@ -1606,7 +1675,7 @@ fn vm_synthetic_instruction_and_builtin_fault_guards() -> OlangResult<()> {
 
     // Valid synthetic Dup, PopTrap, OpenModule (in REPL mirror mode), and direct Perform opcode.
     let mut ok_vm = Vm::new()?;
-    ok_vm.set_repl_global_mirror(true);
+    ok_vm.set_repl_global_mirror(ReplGlobalMirrorMode::Enabled);
     let ok_u = mk_unit(
         vec![BcConst::String(String::from("k")), BcConst::Int(5)],
         Vec::new(),
@@ -1862,6 +1931,7 @@ fn exercise_repl_load_and_splitter_edges(fs: &InMemoryFs, exn_u: &BytecodeUnit) 
     let ext_cfg = SemaConfig {
         include_dirs: Vec::new(),
         emit_ocmi_output: Some(Path::new("sub/extm.ocmi").to_path_buf()),
+        ..SemaConfig::default()
     };
     let _ = olang_sema::emit_verified_cmi(&ext_typed, Path::new("extm.mli"), &ext_cfg, Some(fs))?;
 

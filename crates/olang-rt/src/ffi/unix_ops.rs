@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! POSIX `Unix`, `CamlinternalMod`, `CamlinternalOO`, and `Dynlink` runtime primitives.
 
+#[cfg(not(target_family = "wasm"))]
 use std::collections::BTreeMap;
-use std::ffi::{CStr, CString, c_char, c_void};
+#[cfg(unix)]
+use std::ffi::{CStr, c_char};
+use std::ffi::{CString, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
+#[cfg(not(target_family = "wasm"))]
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -14,12 +18,23 @@ use crate::domain::CamlDomainState;
 use crate::marshal::{alloc_boxed_int64, fresh_oo_id};
 use crate::value::RuntimeValue;
 
+#[cfg(unix)]
+use super::c_str_bytes;
 use super::{
-    AllocTarget, CamlValue, alloc_block_internal, alloc_exn_packet_named, c_str_bytes,
-    ensure_thread_domain_ptr, from_c_val, or_raise_invalid_arg, raise_named_with_rust_str,
-    raise_raw_bucket_noreturn, runtime_ops::olang_rt_apply1, to_c_val, with_global_inner,
-    write_block_words_unchecked,
+    AllocTarget, CamlValue, alloc_block_internal, alloc_exn_packet_named, ensure_thread_domain_ptr,
+    from_c_val, or_raise_invalid_arg, raise_named_with_rust_str, raise_raw_bucket_noreturn,
+    runtime_ops::olang_rt_apply1, to_c_val, with_global_inner, write_block_words_unchecked,
 };
+
+/// Typestate-verified `OLANGDYN\x02` `Dynlink` plugin loader and FFI dispatch.
+///
+#[path = "dynlink.rs"]
+pub mod dynlink;
+
+/// Extended POSIX `Unix` subsystems and portable Win32 `Unix` bridge.
+///
+#[path = "unix_ext.rs"]
+pub mod unix_ext;
 
 /// Flag bit for left justification (`'-'`).
 const SPEC_FLAG_LEFT: u8 = 1 << 0;
@@ -611,6 +626,7 @@ fn ucstr_arg(params: &[i64], idx: usize, syscall: &str) -> (CString, String) {
 ///
 /// # Returns
 /// Resolved boolean.
+#[cfg(not(target_family = "wasm"))]
 fn decode_bool_option(rv: RuntimeValue, default: bool) -> bool {
     if !rv.is_block() {
         return default;
@@ -762,12 +778,17 @@ pub unsafe fn invoke_dynlink_init_sym(sym: *mut c_void) {
 /// Dispatches `CamlinternalMod`, `CamlinternalOO`, and `Dynlink` runtime primitives.
 ///
 /// # Arguments
+/// Dispatches `CamlinternalMod` (`caml_mod_*`) and `CamlinternalOO` (`caml_oo_*`) runtime primitives
+/// without pulling in `Dynlink` or `Unix` link dependencies.
+///
+/// # Arguments
 /// * `prim` - Primitive symbol name.
 /// * `params` - Raw signed `i64` parameter slice.
 ///
 /// # Returns
 /// `Some(result_bits)` when handled, or `None`.
-fn dispatch_mod_oo_dynlink_prim(prim: &str, params: &[i64]) -> Option<i64> {
+#[must_use]
+pub fn dispatch_mod_oo_only_prim(prim: &str, params: &[i64]) -> Option<i64> {
     match prim {
         "caml_mod_alloc_slots" => {
             let n = usize::try_from(ui64(params, 0)).unwrap_or_else(|_| {
@@ -848,59 +869,39 @@ fn dispatch_mod_oo_dynlink_prim(prim: &str, params: &[i64]) -> Option<i64> {
                 .raw()
                 .cast_signed(),
         ),
-        "caml_dynlink_is_native" => Some(
-            RuntimeValue::from_bool(!cfg!(target_family = "wasm"))
-                .raw()
-                .cast_signed(),
-        ),
-        "caml_dynlink_load_shared" => Some(exec_dynlink_load_shared(params)),
         _ => None,
     }
 }
 
-/// Loads a shared native plugin via `dlopen` (`caml_dynlink_load_shared`), raising `Failure` on error.
+/// Dispatches `Dynlink` (`caml_dynlink_*`) runtime primitives in isolation.
 ///
 /// # Arguments
-/// * `params` - `[path_str, is_private_bool]`.
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
 ///
 /// # Returns
-/// Empty `string list` (`Val_int(0)`), signalling default unit registration to `Dynlink`.
-fn exec_dynlink_load_shared(params: &[i64]) -> i64 {
-    let raw_path = ustr_vec(params, 0);
-    let is_priv = urv(params, 1) != RuntimeValue::FALSE;
-    let Ok(c_path) = CString::new(raw_path) else {
-        raise_named_with_rust_str("Failure", "Dynlink: plugin path contains NUL byte");
-    };
-    #[cfg(unix)]
-    {
-        let scope = if is_priv {
-            libc::RTLD_LOCAL
-        } else {
-            libc::RTLD_GLOBAL
-        };
-        // SAFETY: `c_path` is a valid NUL-terminated path passed to POSIX `dlopen`.
-        let handle = unsafe { libc::dlopen(c_path.as_ptr(), libc::RTLD_NOW | scope) };
-        if handle.is_null() {
-            // SAFETY: `dlerror()` returns either `NULL` or a thread-local NUL-terminated diagnostic string.
-            let err_ptr = unsafe { libc::dlerror() };
-            // SAFETY: `c_str_bytes` handles `NULL` safely.
-            let msg = String::from_utf8_lossy(unsafe { c_str_bytes(err_ptr) }).into_owned();
-            raise_named_with_rust_str("Failure", &msg);
-        }
-        // SAFETY: Looking up optional `olang_plugin_init` symbol on valid `dlopen` `handle`.
-        let sym = unsafe { libc::dlsym(handle, c"olang_plugin_init".as_ptr()) };
-        // SAFETY: `sym` is `NULL` or the resolved `olang_plugin_init` function address.
-        unsafe { invoke_dynlink_init_sym(sym) };
-        tag_int(0)
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (c_path, is_priv);
-        raise_named_with_rust_str(
-            "Failure",
-            "Dynlink: native dlopen unsupported on this target",
-        )
-    }
+/// `Some(result_bits)` when handled, or `None`.
+#[must_use]
+pub fn dispatch_dynlink_only_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    dynlink::dispatch_dynlink_prim(prim, params)
+}
+
+/// Dispatches POSIX / Win32 `Unix` (`caml_unix_*`) runtime primitives in isolation.
+///
+/// # Arguments
+/// * `prim` - Primitive symbol name.
+/// * `params` - Raw signed `i64` parameter slice.
+///
+/// # Returns
+/// `Some(result_bits)` when handled, or `None`.
+#[must_use]
+pub fn dispatch_unix_only_prim(prim: &str, params: &[i64]) -> Option<i64> {
+    dispatch_unix_err_and_env(prim, params)
+        .or_else(|| dispatch_unix_fd_io(prim, params))
+        .or_else(|| dispatch_unix_fs_and_desc(prim, params))
+        .or_else(|| dispatch_unix_proc_and_time(prim, params))
+        .or_else(|| dispatch_unix_net(prim, params))
+        .or_else(|| unix_ext::dispatch_unix_ext_prim(prim, params))
 }
 
 // ============================================================================
@@ -1111,6 +1112,7 @@ pub fn raise_unix_errno(errno: i32, syscall: &str, arg: &str) -> ! {
 /// # Arguments
 /// * `syscall` - Failing system call name.
 /// * `arg` - Diagnostic argument string.
+#[cfg(not(target_family = "wasm"))]
 fn raise_last_os_error(syscall: &str, arg: &str) -> ! {
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
     raise_unix_errno(errno, syscall, arg)
@@ -1122,6 +1124,7 @@ fn raise_last_os_error(syscall: &str, arg: &str) -> ! {
 /// * `rc` - C syscall status code.
 /// * `syscall` - Syscall name for `Unix_error`.
 /// * `arg` - Diagnostic argument string.
+#[cfg(not(target_family = "wasm"))]
 fn require_posix_ok(rc: i32, syscall: &str, arg: &str) {
     if rc < 0 {
         raise_last_os_error(syscall, arg);
@@ -1138,6 +1141,7 @@ fn require_posix_ok(rc: i32, syscall: &str, arg: &str) {
 ///
 /// # Returns
 /// Validated non-negative `i64`.
+#[cfg(not(target_family = "wasm"))]
 fn require_posix_nonneg(rc: i64, syscall: &str, arg: &str) -> i64 {
     if rc < 0 {
         raise_last_os_error(syscall, arg);
@@ -1655,6 +1659,7 @@ fn build_unix_stats_record(st: &libc::stat, is_64: bool) -> i64 {
 }
 
 /// Snapshot state of an open `Unix.dir_handle` stream managed without exposing raw C pointers to GC.
+#[cfg(not(target_family = "wasm"))]
 #[derive(Debug)]
 struct DirHandleEntry {
     /// Ordered directory entry filenames collected at `opendir` time (including `"."` and `".."`).
@@ -1667,6 +1672,7 @@ struct DirHandleEntry {
 ///
 /// # Returns
 /// Static mutex-guarded directory handle registry.
+#[cfg(not(target_family = "wasm"))]
 fn dir_handle_table() -> &'static Mutex<(i64, BTreeMap<i64, DirHandleEntry>)> {
     static DIRS: OnceLock<Mutex<(i64, BTreeMap<i64, DirHandleEntry>)>> = OnceLock::new();
     DIRS.get_or_init(|| Mutex::new((1, BTreeMap::new())))
@@ -2260,6 +2266,13 @@ fn exec_unix_map_file(params: &[i64]) -> i64 {
         data_ptr,
         &dims,
     ));
+    let mapped_words = u64::try_from(map_len.div_ceil(8)).unwrap_or(1).max(1);
+    super::memprof::maybe_sample_allocation(
+        ba,
+        mapped_words,
+        super::memprof::MemprofAllocGeneration::SharedMajor,
+        super::memprof::MemprofAllocSource::MapFile,
+    );
     ba.raw().cast_signed()
 }
 
@@ -2325,6 +2338,7 @@ fn decode_cstring_array(arr_rv: RuntimeValue, syscall: &str) -> Vec<CString> {
 ///
 /// # Returns
 /// Owned `CString` environment vector.
+#[cfg(not(target_family = "wasm"))]
 fn current_env_cstrings() -> Vec<CString> {
     std::env::vars()
         .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())
@@ -3670,10 +3684,7 @@ pub fn convert_addrinfo_node(ai: &libc::addrinfo) -> Option<RuntimeValue> {
 /// `Some(result_bits)` when handled, or `None`.
 #[must_use]
 pub fn dispatch_unix_oo_mod_dynlink_prim(prim: &str, params: &[i64]) -> Option<i64> {
-    dispatch_mod_oo_dynlink_prim(prim, params)
-        .or_else(|| dispatch_unix_err_and_env(prim, params))
-        .or_else(|| dispatch_unix_fd_io(prim, params))
-        .or_else(|| dispatch_unix_fs_and_desc(prim, params))
-        .or_else(|| dispatch_unix_proc_and_time(prim, params))
-        .or_else(|| dispatch_unix_net(prim, params))
+    dispatch_mod_oo_only_prim(prim, params)
+        .or_else(|| dispatch_dynlink_only_prim(prim, params))
+        .or_else(|| dispatch_unix_only_prim(prim, params))
 }

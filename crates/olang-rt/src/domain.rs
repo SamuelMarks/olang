@@ -190,6 +190,10 @@ pub const OFFSET_REMEMBERED_SET: usize = core::mem::offset_of!(CamlDomainState, 
 pub const OFFSET_LOCAL_ROOTS: usize = core::mem::offset_of!(CamlDomainState, local_roots);
 /// Byte offset of `domain_id` inside [`CamlDomainState`] (`80`).
 pub const OFFSET_DOMAIN_ID: usize = core::mem::offset_of!(CamlDomainState, domain_id);
+/// Byte offset of `domain_index` inside [`CamlDomainState`] (`88`).
+pub const OFFSET_DOMAIN_INDEX: usize = core::mem::offset_of!(CamlDomainState, domain_index);
+/// Maximum concurrent domain slot count (`128`, matching `<caml/domain.h>` `Max_domains`).
+pub const MAX_DOMAINS: usize = 128;
 
 /// Linked shadow-stack frame matching `struct caml__roots_block` in `<caml/memory.h>`.
 #[repr(C)]
@@ -231,7 +235,9 @@ pub struct CamlDomainState {
     pub local_roots: AbiPtr64<CamlRootsBlock>,
     /// Offset `80`: Unique non-negative integer identifier of this domain (`0` for main domain).
     pub domain_id: u64,
-    /// Offset `88`: Thread-local active `BiBOP` slab cache per [`crate::gc_slab::PoolSizeClass`].
+    /// Offset `88`: Dense reusable domain slot index in `0..MAX_DOMAINS` (`boxroot` / `Domain.self_index`).
+    pub domain_index: u64,
+    /// Offset `96`: Thread-local active `BiBOP` slab cache per [`crate::gc_slab::PoolSizeClass`].
     pub major_slab_cache: crate::gc_slab::DomainMajorSlabCache,
 }
 
@@ -250,6 +256,7 @@ const _: () = {
     assert!(OFFSET_REMEMBERED_SET == 64);
     assert!(OFFSET_LOCAL_ROOTS == 72);
     assert!(OFFSET_DOMAIN_ID == 80);
+    assert!(OFFSET_DOMAIN_INDEX == 88);
     assert!(size_of::<CamlRootsBlock>() == 64);
     assert!(align_of::<CamlRootsBlock>() == 8);
 };
@@ -290,6 +297,9 @@ impl CamlDomainState {
             remembered_set: AbiPtr64::null(),
             local_roots: AbiPtr64::null(),
             domain_id: dom_u64,
+            domain_index: dom_u64
+                .checked_rem(u64::try_from(MAX_DOMAINS).unwrap_or(128))
+                .unwrap_or(0),
             major_slab_cache: crate::gc_slab::DomainMajorSlabCache::new(),
         }
     }
@@ -578,6 +588,8 @@ struct StwDomainSlot {
     state_ptr: *const CamlDomainState,
     /// Epoch of the latest STW request acknowledged by this domain at `poll_safepoint`.
     arrived_epoch: u64,
+    /// Paused stack pointer recorded while this domain sleeps at an STW barrier.
+    paused_sp: Option<usize>,
 }
 
 // SAFETY: `state_ptr` points to a heap-pinned `CamlDomainState` valid for the lifetime of the domain,
@@ -642,6 +654,7 @@ impl StwCoordinator {
                 mode: DomainExecMode::Mutator,
                 state_ptr: ptr,
                 arrived_epoch: epoch,
+                paused_sp: None,
             },
         );
         drop(guard);
@@ -670,6 +683,24 @@ impl StwCoordinator {
         drop(guard);
         self.cv.notify_all();
         Ok(())
+    }
+
+    /// Queries the live STW-barrier paused stack pointer of `domain` if currently parked in `poll_safepoint`
+    /// or dual-leader `run_stw_handshake` cooperation.
+    ///
+    /// # Arguments
+    /// * `domain` - Target [`DomainId`].
+    ///
+    /// # Returns
+    /// `Some(paused_sp)` when `domain` is sleeping at an active STW barrier with a registered [`crate::arch::MachineContext`].
+    #[must_use]
+    pub fn paused_safepoint_sp(&self, domain: DomainId) -> Option<usize> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .domains
+            .get(&domain)
+            .and_then(|slot| slot.paused_sp)
     }
 
     /// Queries the current [`DomainExecMode`] of `domain`.
@@ -817,8 +848,14 @@ impl StwCoordinator {
         if leader == domain {
             return Ok(false);
         }
+        let mut mc = crate::arch::MachineContext {
+            words: [0_u64; crate::arch::MACHINE_CONTEXT_WORDS],
+        };
+        let paused_sp = crate::arch::capture_safepoint_paused_context_in_place!(&mut mc);
+        crate::arch::record_paused_context_for_sp(paused_sp, mc);
         guard.domains.entry(domain).and_modify(|slot| {
             slot.arrived_epoch = stw_epoch;
+            slot.paused_sp = (paused_sp != 0).then_some(paused_sp);
         });
         self.cv.notify_all();
         while guard
@@ -830,7 +867,11 @@ impl StwCoordinator {
                 .wait(guard)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
+        guard.domains.entry(domain).and_modify(|slot| {
+            slot.paused_sp = None;
+        });
         drop(guard);
+        crate::arch::remove_paused_context_for_sp(paused_sp);
         Ok(true)
     }
 
@@ -896,8 +937,14 @@ impl StwCoordinator {
 
         // Cooperate if another domain already won the race to lead an STW cycle!
         while let Some((other_epoch, _other_leader)) = guard.active_stw {
+            let mut mc = crate::arch::MachineContext {
+                words: [0_u64; crate::arch::MACHINE_CONTEXT_WORDS],
+            };
+            let paused_sp = crate::arch::capture_safepoint_paused_context_in_place!(&mut mc);
+            crate::arch::record_paused_context_for_sp(paused_sp, mc);
             guard.domains.entry(leader).and_modify(|slot| {
                 slot.arrived_epoch = other_epoch;
+                slot.paused_sp = (paused_sp != 0).then_some(paused_sp);
             });
             self.cv.notify_all();
             while guard.active_stw.is_some_and(|(ep, _)| ep == other_epoch) {
@@ -906,6 +953,10 @@ impl StwCoordinator {
                     .wait(guard)
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+            guard.domains.entry(leader).and_modify(|slot| {
+                slot.paused_sp = None;
+            });
+            crate::arch::remove_paused_context_for_sp(paused_sp);
         }
 
         let epoch = guard.current_epoch.saturating_add(1);

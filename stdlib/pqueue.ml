@@ -15,7 +15,7 @@ end
 (** Input signature for polymorphic priority queues. *)
 module type OrderedPolyType = sig
   (** Parameterized priority queue element type. *)
-  type 'a t = [ `Pqueue_poly_elt of 'a ]
+  type 'a t
 
   (** Total-order comparator over equal-parameter elements. *)
   val compare : 'a t -> 'a t -> int

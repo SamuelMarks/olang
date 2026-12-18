@@ -3,7 +3,7 @@
     per-domain ring-buffer tracing, custom [User] events, and [OSEC-2026-25]/[OSEC-2026-26]-hardened [read_poll]. *)
 
 (** Built-in GC and allocator counter metrics emitted into ring buffers. *)
-type runtime_counter = [ `Ev_runtime_counter of int ] =
+type runtime_counter =
   | EV_C_FORCE_MINOR_ALLOC_SMALL
   | EV_C_FORCE_MINOR_MAKE_VECT
   | EV_C_FORCE_MINOR_SET_MINOR_HEAP_SIZE
@@ -23,7 +23,7 @@ type runtime_counter = [ `Ev_runtime_counter of int ] =
   | EV_C_MAJOR_HEAP_LARGE_BLOCKS
 
 (** Built-in GC, STW, and runtime execution phase spans. *)
-type runtime_phase = [ `Ev_runtime_phase of int ] =
+type runtime_phase =
   | EV_EXPLICIT_GC_SET
   | EV_EXPLICIT_GC_STAT
   | EV_EXPLICIT_GC_MINOR
@@ -72,7 +72,7 @@ type runtime_phase = [ `Ev_runtime_phase of int ] =
   | EV_MAJOR_MEMPROF_CLEAN
 
 (** Domain and ring-buffer lifecycle state transitions. *)
-type lifecycle = [ `Ev_lifecycle of int ] =
+type lifecycle =
   | EV_RING_START
   | EV_RING_STOP
   | EV_RING_PAUSE
@@ -103,7 +103,7 @@ end
 (** Typed payload serializers for custom [User] events. *)
 module rec Type : sig
   (** Codec descriptor for user event payloads of type ['a]. *)
-  type 'a t = [ `Runtime_events_type of 'a option ]
+  type 'a t
 
   (** Zero-byte [unit] event payload codec. *)
   val unit : unit t
@@ -133,7 +133,7 @@ module rec User : sig
   type tag = ..
 
   (** Handle to a registered user event carrying payload ['a]. *)
-  type 'a t = [ `Runtime_events_user of 'a option ]
+  type 'a t
 
   (** [register name tag ty] registers a user event named [name] with [tag] and payload codec [ty]. *)
   val register : string -> tag -> 'a Type.t -> 'a t
@@ -151,7 +151,7 @@ end
 (** Consumer callback suites passed to [read_poll]. *)
 module rec Callbacks : sig
   (** Immutable or extensible consumer callback registry. *)
-  type t = [ `Runtime_events_callbacks of int ]
+  type t
 
   (** [create ?runtime_begin ?runtime_end ?runtime_counter ?alloc ?lifecycle ?lost_events ()]
       builds a callback suite for built-in runtime events. *)

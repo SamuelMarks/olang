@@ -21,6 +21,7 @@ type stat = {
   top_heap_words : int;
   stack_size : int;
   forced_major_collections : int;
+  live_stacks_words : int;
 }
 
 (** Tunable GC pacing and minor-heap sizing parameters. *)
@@ -115,6 +116,20 @@ external eventlog_pause : unit -> unit = "caml_eventlog_pause"
     @param () Unit argument. *)
 external eventlog_resume : unit -> unit = "caml_eventlog_resume"
 
+(** Begins an OCaml 5.4+ [ramp_up] major-GC suspension window and returns baseline major words.
+    @param () Unit argument.
+    @return Baseline cumulative major-allocated words. *)
+external raw_ramp_up_begin : unit -> int = "caml_gc_ramp_up_begin"
+
+(** Ends an OCaml 5.4+ [ramp_up] window started at [base_words] and returns deferred words.
+    @param base_words Baseline major words returned by [raw_ramp_up_begin].
+    @return Deferred major words accumulated during the ramp-up callback. *)
+external raw_ramp_up_end : int -> int = "caml_gc_ramp_up_end"
+
+(** Releases [words] of deferred major-GC ramp-up debt (OCaml 5.4+ [ramp_down]).
+    @param words Deferred word count returned by [ramp_up]. *)
+external ramp_down : int -> unit = "caml_gc_ramp_down"
+
 (** Writes a substring to an [out_channel] for [print_stat].
     @param oc Output channel.
     @param s String buffer.
@@ -155,7 +170,21 @@ let print_stat (oc : Stdlib.out_channel) : unit =
   emit ("major_words:       " ^ fmt_float "%.0f" st.major_words ^ nl);
   emit ("heap_words:        " ^ fmt_int "%d" st.heap_words ^ nl);
   emit ("live_words:        " ^ fmt_int "%d" st.live_words ^ nl);
-  emit ("free_words:        " ^ fmt_int "%d" st.free_words ^ nl)
+  emit ("free_words:        " ^ fmt_int "%d" st.free_words ^ nl);
+  emit ("live_stacks_words: " ^ fmt_int "%d" st.live_stacks_words ^ nl)
+
+(** [ramp_up fn] suspends automatic major-GC pacing across [fn ()] and returns [(res, deferred_words)].
+    @param fn Ramp-up allocation thunk.
+    @return Pair of [fn ()] result and deferred major word count. *)
+let ramp_up (fn : unit -> 'a) : 'a * int =
+  let base = raw_ramp_up_begin () in
+  match fn () with
+  | res ->
+      let deferred = raw_ramp_up_end base in
+      (res, deferred)
+  | exception exn ->
+      let _ = raw_ramp_up_end base in
+      raise exn
 
 (** Periodic major-GC alarm re-arming itself via [finalise_last] on a fresh sentinel ref. *)
 type alarm = bool Atomic.t
@@ -182,7 +211,25 @@ let create_alarm (fn : unit -> unit) : alarm =
     @param a Alarm handle to cancel. *)
 let delete_alarm (a : alarm) : unit = Atomic.set a false
 
-(** OCaml 5.3+ statistical memory profiler interface backed by [olang-rt] sampling hooks. *)
+(** OCaml 5.5+ runtime GC tunable parameters ([Gc.Tweak]). *)
+module Tweak = struct
+  (** Updates named GC tunable parameter [name] to [value].
+      @param name Canonical GC tweak parameter identifier.
+      @param value Replacement integer value. *)
+  external set : string -> int -> unit = "caml_gc_tweak_set"
+
+  (** Queries the current integer value of named GC tunable parameter [name].
+      @param name Canonical GC tweak parameter identifier.
+      @return Current integer value. *)
+  external get : string -> int = "caml_gc_tweak_get"
+
+  (** Lists all GC tweak parameters currently modified away from their defaults.
+      @param () Unit argument.
+      @return Association list [(name, value)] of active tweaks. *)
+  external list_active : unit -> (string * int) list = "caml_gc_tweak_list_active"
+end
+
+(** OCaml 5.3+ statistical memory profiler interface backed by per-domain [olang-rt] sampling hooks. *)
 module Memprof = struct
   (** Origin of a sampled heap allocation. *)
   type allocation_source =
@@ -200,7 +247,7 @@ module Memprof = struct
   }
 
   (** Callback suite tracking sampled minor blocks, promotions, major blocks, and deallocations. *)
-  type ('minor, 'major) tracker = [ `Memprof_tracker of ('minor * 'major) option ] = {
+  type ('minor, 'major) tracker = {
     alloc_minor : allocation -> 'minor option;
     alloc_major : allocation -> 'major option;
     promote : 'minor -> 'major option;
@@ -211,7 +258,7 @@ module Memprof = struct
   (** Low-level [olang-rt] memprof session handle. *)
   type raw_session
 
-  (** Starts statistical profiling in [olang-rt] with validated rate, stack depth, and tracker.
+  (** Starts statistical profiling on the calling domain in [olang-rt].
       @param rate Sampling rate in [[0.0, 1.0]].
       @param stack_depth Maximum callstack frames per sample.
       @param tracker Callback suite.
@@ -219,18 +266,17 @@ module Memprof = struct
   external raw_start :
     float -> int -> ('minor, 'major) tracker -> raw_session = "caml_memprof_start"
 
-  (** Stops the active memprof session on the calling domain in [olang-rt].
+  (** Stops the active memprof session on the calling domain in [olang-rt], raising [Failure] if none is active.
       @param () Unit argument. *)
-  external raw_stop : unit -> unit = "caml_memprof_stop"
+  external raw_stop_checked : unit -> unit = "caml_memprof_stop_checked"
 
   (** Discards all remaining tracked entries associated with stopped [raw_session].
       @param sess Stopped raw session handle. *)
   external raw_discard : raw_session -> unit = "caml_memprof_discard"
 
-  (** Managed session state tracking whether [stop] and [discard] have been called. *)
+  (** Per-domain managed session handle backed by [olang-rt]'s session registry. *)
   type t = {
     raw : raw_session;
-    stopped : bool Atomic.t;
     discarded : bool Atomic.t;
   }
 
@@ -244,10 +290,8 @@ module Memprof = struct
       dealloc_major = (fun _ -> ());
     }
 
-  (** Active session slot on the root/current domain (`None` when stopped). *)
-  let current_session : t option Atomic.t = Atomic.make None
-
-  (** [start ~sampling_rate ?callstack_size tracker] validates parameters and starts profiling.
+  (** [start ~sampling_rate ?callstack_size tracker] validates parameters and starts profiling on
+      the calling domain (inheriting into child domains spawned while active).
       @param sampling_rate Sampling probability per word in [[0.0, 1.0]].
       @param callstack_size Maximum captured stack frames (default `max_int`).
       @param tracker Tracker callback suite.
@@ -260,33 +304,19 @@ module Memprof = struct
       invalid_arg "Gc.Memprof.start: sampling_rate out of [0.0, 1.0] range";
     if callstack_size < 0 then
       invalid_arg "Gc.Memprof.start: negative callstack_size";
-    match Atomic.get current_session with
-    | Some _ -> failwith "Gc.Memprof.start: already started"
-    | None ->
-        let raw = raw_start sampling_rate callstack_size tracker in
-        let sess =
-          {
-            raw;
-            stopped = Atomic.make false;
-            discarded = Atomic.make false;
-          }
-        in
-        Atomic.set current_session (Some sess);
-        sess
+    let raw = raw_start sampling_rate callstack_size tracker in
+    {
+      raw;
+      discarded = Atomic.make false;
+    }
 
-  (** [stop ()] halts the currently active profiling session. *)
-  let stop () : unit =
-    match Atomic.exchange current_session None with
-    | None -> failwith "Gc.Memprof.stop: no active profile"
-    | Some sess ->
-        Atomic.set sess.stopped true;
-        raw_stop ()
+  (** [stop ()] halts the currently active profiling session on the calling domain. *)
+  let stop () : unit = raw_stop_checked ()
 
   (** [discard sess] releases remaining callbacks on a stopped session.
       @param sess Stopped [Memprof.t] session. *)
   let discard (sess : t) : unit =
-    if not (Atomic.get sess.stopped) then
-      failwith "Gc.Memprof.discard: profile is still running";
-    if Atomic.compare_and_set sess.discarded false true then
-      raw_discard sess.raw
+    if not (Atomic.get sess.discarded) then (
+      raw_discard sess.raw;
+      Atomic.set sess.discarded true)
 end
