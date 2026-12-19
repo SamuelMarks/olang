@@ -356,7 +356,6 @@ name = "olang-bc"
 version = "0.0.2"
 dependencies = [
  "olang-error",
- "olang-fc1",
  "olang-ports",
  "olang-rt",
  "olang-sema",
@@ -427,15 +426,17 @@ dependencies = [
  "olang-sema",
  "olang-syntax",
  "olang-types",
- "serde",
- "serde_json",
 ]
 
 [[package]]
 name = "olang-frontend-wasm"
 version = "0.0.2"
 dependencies = [
+ "olang-bc",
  "olang-error",
+ "olang-lower-hloml",
+ "olang-lower-oml",
+ "olang-mlir",
  "olang-ports",
  "olang-sema",
  "olang-syntax",
@@ -573,6 +574,8 @@ dependencies = [
  "olang-error",
  "olang-ports",
  "olang-types",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

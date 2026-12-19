@@ -22,16 +22,15 @@ use olang_types::{
     span::{ByteOffset, LineNumber, SourceSpan},
 };
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::compute_tag_hash_i64;
 use crate::{
-    LowerCtx, compute_tag_hash_i64, lower_expr,
+    LowerCtx, lower_expr,
     module_object_lower::{
         ActiveObjectSelf, ClassDesc, ModValDesc, bind_unpacked_module_with_slots,
         extract_mod_type_slot_names,
     },
-    ocmx_lower::{
-        DirectEntryEligibility, TopLevelCapExportFn, ZeroCapFn, resolve_zero_cap_fn,
-        try_lower_cross_module_ocmx_call, try_lower_unit_ocmx_call, try_synthesize_direct_rec_fn,
-    },
+    ocmx_lower::{DirectEntryEligibility, TopLevelCapExportFn, ZeroCapFn, resolve_zero_cap_fn},
     pattern_compile::{
         ScrutineeSpec, bind_irrefutable_pattern, bind_pattern_with_sem_ty, collect_pattern_vars,
         compile_value_arms,
@@ -1370,7 +1369,9 @@ fn lower_param_closure(
     let sem_param_tys = semantic_param_types(ctx, params);
     let finished_spec = sub_fb.finish();
     saved.restore(ctx);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let mut unboxed_worker = None;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if outer_caps.is_empty() && eligibility == DirectEntryEligibility::Eligible {
         let worker_sym = format!("{sym}$unboxed");
         if let Some((worker_spec, wrapper_spec)) = crate::ocmx_lower::try_build_unboxed_worker_spec(
@@ -1389,6 +1390,11 @@ fn lower_param_closure(
     } else {
         ctx.register_finished_fn(finished_spec, body_span);
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let unboxed_worker = {
+        ctx.register_finished_fn(finished_spec, body_span);
+        None
+    };
     if outer_caps.is_empty() {
         ctx.last_lifted_zero_cap = Some(ZeroCapFn {
             sym: sym.clone(),
@@ -1690,7 +1696,9 @@ fn lower_cases_closure(
         .map_or(v_ty, |sty| crate::lower_type_id(&ctx.typed.arena, sty));
     let finished_spec = sub_fb.finish();
     saved.restore(ctx);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let mut unboxed_worker = None;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if outer_caps.is_empty() {
         let worker_sym = format!("{sym}$unboxed");
         if let Some((worker_spec, wrapper_spec)) = crate::ocmx_lower::try_build_unboxed_worker_spec(
@@ -1709,6 +1717,11 @@ fn lower_cases_closure(
     } else {
         ctx.register_finished_fn(finished_spec, span);
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let unboxed_worker = {
+        ctx.register_finished_fn(finished_spec, span);
+        None
+    };
     ctx.last_lifted_zero_cap = outer_caps.is_empty().then(|| ZeroCapFn {
         sym: sym.clone(),
         leading_opt_labels: Vec::new(),
@@ -1753,6 +1766,7 @@ fn evaluate_nonrec_let_binding(
     b: &LetBinding,
 ) -> OlangResult<EvaluatedNonRecLet> {
     let fn_start = ctx.module_builder.function_count();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if crate::tmc_lower::has_tmc_attr(&b.attrs) {
         ctx.emit_lowering_warning(
             b.span,
@@ -2020,6 +2034,7 @@ fn lower_rec_let_group(
     fb: &mut FunctionBuilder,
     bindings: &[LetBinding],
 ) -> OlangResult<Vec<String>> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Some(tmc_exported) = crate::tmc_lower::try_lower_tmc_rec_group(ctx, fb, bindings)? {
         return Ok(tmc_exported);
     }
@@ -2253,44 +2268,55 @@ fn maybe_register_single_direct_rec(
     member_specs: &[FunctionSpec],
     outer_caps: &[SsaVal],
 ) -> Option<(String, ZeroCapFn)> {
-    if let ([proto], [rec_spec]) = (protos, member_specs)
-        && outer_caps.is_empty()
-        && proto.eligibility == DirectEntryEligibility::Eligible
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     {
-        let direct_sym = format!("{}_direct", proto.sym);
-        try_synthesize_direct_rec_fn(rec_spec, &direct_sym).map(|dspec| {
-            let param_tys = dspec.arg_types.clone();
-            let worker_sym = format!("{direct_sym}$unboxed");
-            let unboxed_worker = if let Some((worker_spec, wrapper_spec)) =
-                crate::ocmx_lower::try_build_unboxed_worker_spec(
-                    &dspec,
-                    &worker_sym,
-                    &proto.sem_param_tys,
-                    SymbolVisibility::Private,
-                ) {
-                let wtys = worker_spec.arg_types.clone();
-                ctx.module_builder.add_function(worker_spec);
-                ctx.module_builder.add_function(wrapper_spec);
-                Some((worker_sym, wtys))
-            } else {
-                ctx.module_builder.add_function(dspec);
-                None
-            };
-            (
-                proto.name.clone(),
-                ZeroCapFn {
-                    sym: direct_sym,
-                    leading_opt_labels: proto.leading_opt_labels.clone(),
-                    semantic_param_tys: proto.sem_param_tys.clone(),
-                    param_tys,
-                    ret_ty: proto.ret_ty,
-                    eligibility: DirectEntryEligibility::Eligible,
-                    defining_ssa_id: None,
-                    unboxed_worker,
-                },
-            )
-        })
-    } else {
+        if let ([proto], [rec_spec]) = (protos, member_specs)
+            && outer_caps.is_empty()
+            && proto.eligibility == DirectEntryEligibility::Eligible
+        {
+            let direct_sym = format!("{}_direct", proto.sym);
+            crate::ocmx_lower::try_synthesize_direct_rec_fn(rec_spec, &direct_sym).map(|dspec| {
+                let param_tys = dspec.arg_types.clone();
+                let worker_sym = format!("{direct_sym}$unboxed");
+                let unboxed_worker = if let Some((worker_spec, wrapper_spec)) =
+                    crate::ocmx_lower::try_build_unboxed_worker_spec(
+                        &dspec,
+                        &worker_sym,
+                        &proto.sem_param_tys,
+                        SymbolVisibility::Private,
+                    ) {
+                    let wtys = worker_spec.arg_types.clone();
+                    ctx.module_builder.add_function(worker_spec);
+                    ctx.module_builder.add_function(wrapper_spec);
+                    Some((worker_sym, wtys))
+                } else {
+                    ctx.module_builder.add_function(dspec);
+                    None
+                };
+                (
+                    proto.name.clone(),
+                    ZeroCapFn {
+                        sym: direct_sym,
+                        leading_opt_labels: proto.leading_opt_labels.clone(),
+                        semantic_param_tys: proto.sem_param_tys.clone(),
+                        param_tys,
+                        ret_ty: proto.ret_ty,
+                        eligibility: DirectEntryEligibility::Eligible,
+                        defining_ssa_id: None,
+                        unboxed_worker,
+                    },
+                )
+            })
+        } else {
+            None
+        }
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        if let Some(proto) = protos.first() {
+            let _ = &proto.sem_param_tys;
+        }
+        let _ = (ctx, member_specs, outer_caps);
         None
     }
 }
@@ -2630,6 +2656,7 @@ pub fn apply_expression(
         unwrapped_func = *expr;
     }
     let func_kind = ctx.ast.get(unwrapped_func)?.kind.clone();
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Expr::SendMethod { recv, method_name } = func_kind {
         return lower_send_method_application(ctx, fb, recv, &method_name, args, expected_ty);
     }
@@ -2682,7 +2709,22 @@ fn try_lower_ident_application(
 ) -> OlangResult<Option<SsaVal>> {
     let key = value_name_str(&qid.name);
     if let Some(mp) = &qid.module_path {
-        return try_lower_cross_module_ocmx_call(ctx, fb, mp, &key, args, expected_ty);
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            return crate::ocmx_lower::try_lower_cross_module_ocmx_call(
+                ctx,
+                fb,
+                mp,
+                &key,
+                args,
+                expected_ty,
+            );
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            let _ = mp;
+            return Ok(None);
+        }
     }
     if let Some(peer) = ctx.rec_peers.get(&key).cloned()
         && args.len() == peer.arity
@@ -2734,13 +2776,23 @@ fn try_lower_ident_application(
         return lower_commuted_application(ctx, fb, func_id, &param_specs, args, expected_ty)
             .map(Some);
     }
-    let shadowed = ctx.val_env.contains_key(&key)
-        || ctx
-            .active_self
-            .as_ref()
-            .is_some_and(|s| s.ivar_slots.contains_key(&key));
-    if !shadowed && ctx.typed.external_modules.contains_key("Stdlib") {
-        return try_lower_unit_ocmx_call(ctx, fb, "Stdlib", &key, args, expected_ty);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let shadowed = ctx.val_env.contains_key(&key)
+            || ctx
+                .active_self
+                .as_ref()
+                .is_some_and(|s| s.ivar_slots.contains_key(&key));
+        if !shadowed && ctx.typed.external_modules.contains_key("Stdlib") {
+            return crate::ocmx_lower::try_lower_unit_ocmx_call(
+                ctx,
+                fb,
+                "Stdlib",
+                &key,
+                args,
+                expected_ty,
+            );
+        }
     }
     Ok(None)
 }
@@ -2857,6 +2909,7 @@ fn try_flatten_nested_closure_apply(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on receiver or argument lowering failure.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn lower_send_method_application(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,

@@ -23,6 +23,7 @@ use olang_types::{
     span::LineNumber,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::llvm_backend::OwnedLlvmModule;
 
 /// Output artifact representation requested from the LLVM 23 target backend.
@@ -980,6 +981,7 @@ pub(crate) struct SyntheticLlvmModule {
 #[derive(Debug)]
 pub(crate) enum LlvmIrModuleInner {
     /// Real RAII-managed LLVM 23 `LLVMContextRef` and `LLVMModuleRef`.
+    #[cfg(not(target_arch = "wasm32"))]
     Native(OwnedLlvmModule),
     /// Deterministic pure-Rust module state created by [`MockLlvmTarget`].
     Synthetic(SyntheticLlvmModule),
@@ -1073,6 +1075,7 @@ pub trait LlvmTargetPort: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::Utf8`] if translation, optimization, or emission fails.
+    #[cfg(not(target_arch = "wasm32"))]
     fn compile_in_memory_mlir_module(
         &self,
         raw_module: mlir_sys::MlirModule,
@@ -1111,6 +1114,7 @@ pub trait LlvmTargetPort: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::Utf8`] if translation, optimization, or emission fails.
+    #[cfg(not(target_arch = "wasm32"))]
     fn compile_in_memory_mlir_module_object_and_asm(
         &self,
         raw_module: mlir_sys::MlirModule,
@@ -1373,6 +1377,7 @@ impl LlvmTargetPort for MockLlvmTarget {
         let artifact = request.source_unit.source_filename.as_str().to_owned();
 
         match &mut module.0 {
+            #[cfg(not(target_arch = "wasm32"))]
             LlvmIrModuleInner::Native(_) => Err(OlangError::LlvmCodegen {
                 target_triple: triple,
                 artifact,
@@ -1412,6 +1417,7 @@ impl LlvmTargetPort for MockLlvmTarget {
         let artifact = request.source_unit.source_filename.as_str().to_owned();
 
         match &module.0 {
+            #[cfg(not(target_arch = "wasm32"))]
             LlvmIrModuleInner::Native(_) => Err(OlangError::LlvmCodegen {
                 target_triple: triple,
                 artifact,

@@ -195,7 +195,7 @@ mod wasm_asyncify_leaf {
     }
 }
 
-#[cfg(target_family = "wasm")]
+#[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
 pub(crate) use wasm_asyncify_leaf::{
     asyncify_get_state, asyncify_start_rewind, asyncify_stop_unwind,
 };

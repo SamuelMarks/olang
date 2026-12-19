@@ -11,10 +11,13 @@ use olang_error::{OlangResult, warnings::WarningFilterSet};
 use olang_ports::fs::FsPort;
 use olang_syntax::{
     ast::ImplementationUnit,
-    parser::{parse_implementation_with_source_map, parse_interface_with_source_map},
+    parser::{parse_implementation_for_standard, parse_interface_for_standard},
     source_map::SourceMap,
 };
-use olang_types::compiler::{ArrayStorageKind, ExprId, PatId, ScalarEqHint};
+use olang_types::{
+    OcamlStandard,
+    compiler::{ArrayStorageKind, ExprId, PatId, ScalarEqHint},
+};
 
 /// Core expression, pattern, `let`, and type-declaration typechecker.
 pub mod checker;
@@ -82,6 +85,8 @@ pub struct SemaConfig {
     pub warning_filters: WarningFilterSet,
     /// Whether pure `module M = Target` aliases defer external `.ocmi` resolution (`-no-alias-deps`).
     pub alias_deps: SemaAliasDepsMode,
+    /// Target OCaml 5.0–5.5 language and `Stdlib` standard era enforced during parsing and typechecking.
+    pub standard: OcamlStandard,
 }
 
 /// Complete semantic analysis product for a `.ml` or `.mli` compilation unit.
@@ -196,6 +201,7 @@ fn load_configured_ocmi_dirs(
     let load_res = load_include_ocmi_dirs(&config.include_dirs, fs_port, arena, env);
     env.set_hidden_lookup_mode(HiddenLookupMode::Disabled);
     let _ = load_res?;
+    env.snapshot_preloaded_stdlib_stamps();
     Ok(())
 }
 
@@ -254,7 +260,7 @@ pub fn check_implementation(
     config: &SemaConfig,
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
-    let (unit, source_map) = parse_implementation_with_source_map(file, raw_source)?;
+    let (unit, source_map) = parse_implementation_for_standard(file, raw_source, config.standard)?;
     let unit_name = module_name_from_path(file);
     let mut arena = TypeArena::new();
     let mut env = LexicalEnv::new();
@@ -266,6 +272,7 @@ pub fn check_implementation(
     if fs.is_some() {
         auto_open_pervasive_stdlib(&unit_name, &arena, &mut env);
     }
+    env.set_standard(config.standard);
 
     let mut symbols = SymbolTable::new();
     let (
@@ -368,7 +375,8 @@ fn check_sibling_mli_and_warnings(
         return Ok((impl_sig_id, None));
     }
     let mli_src = fs_port.read_to_string(&mli_candidate)?;
-    let (mli_unit, mli_map) = parse_interface_with_source_map(&mli_candidate, &mli_src)?;
+    let (mli_unit, mli_map) =
+        parse_interface_for_standard(&mli_candidate, &mli_src, config.standard)?;
     let mut mli_syms = SymbolTable::new();
     let (mli_body, target_sig, coercion) = {
         let mut tc = TypeChecker::new(&mli_unit.arena, &mli_map, arena, env, &mut mli_syms);
@@ -408,7 +416,7 @@ pub fn check_interface(
     config: &SemaConfig,
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
-    let (unit, source_map) = parse_interface_with_source_map(file, raw_source)?;
+    let (unit, source_map) = parse_interface_for_standard(file, raw_source, config.standard)?;
     let unit_name = module_name_from_path(file);
     let mut arena = TypeArena::new();
     let mut env = LexicalEnv::new();
@@ -420,6 +428,7 @@ pub fn check_interface(
     if fs.is_some() {
         auto_open_pervasive_stdlib(&unit_name, &arena, &mut env);
     }
+    env.set_standard(config.standard);
 
     let mut symbols = SymbolTable::new();
     let (sig_body, docstrings, warnings) = {

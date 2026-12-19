@@ -1561,14 +1561,39 @@ end
 pub fn cached_bc_stdlib_sema_env() -> OlangResult<&'static (TypeArena, LexicalEnv)> {
     /// Process-wide cache of the 80-module bytecode `Stdlib` typing environment.
     static SEMA_CACHE: OnceLock<(TypeArena, LexicalEnv)> = OnceLock::new();
+    /// Minimal `.mli` prelude required to elaborate `STDLIB_HIGHER_ORDER_OCAML` on freestanding WASM
+    /// (user code in `olang-frontend-wasm` elaborates against the full 80-unit `embedded_stdlib_units`).
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    const WASM_BOOT_STDLIB_MLI: &str = r"
+val invalid_arg : string -> 'a
+val failwith : string -> 'a
+val sqrt : float -> float
+module Array : sig
+  val length : 'a array -> int
+  val make : int -> 'a -> 'a array
+  val get : 'a array -> int -> 'a
+  val set : 'a array -> int -> 'a -> unit
+  val unsafe_get : 'a array -> int -> 'a
+  val unsafe_set : 'a array -> int -> 'a -> unit
+  val copy : 'a array -> 'a array
+  val sub : 'a array -> int -> int -> 'a array
+  val append : 'a array -> 'a array -> 'a array
+  val to_list : 'a array -> 'a list
+  val of_list : 'a list -> 'a array
+end
+";
     if let Some(pair) = SEMA_CACHE.get() {
         return Ok(pair);
     }
     let mut arena = TypeArena::new();
     let mut env = LexicalEnv::new();
     bootstrap_prelude(&mut arena, &mut env);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let boot_mli = BC_STDLIB_EXTRA_MLI;
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let boot_mli = WASM_BOOT_STDLIB_MLI;
     let (extra_iface, extra_sm) =
-        parse_interface_with_source_map(Path::new("<bc_stdlib_80>.mli"), BC_STDLIB_EXTRA_MLI)?;
+        parse_interface_with_source_map(Path::new("<bc_stdlib_80>.mli"), boot_mli)?;
     let mut extra_syms = SymbolTable::new();
     let extra_body = {
         let mut tc = TypeChecker::new(

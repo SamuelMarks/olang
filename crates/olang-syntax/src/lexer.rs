@@ -6,6 +6,7 @@ use std::path::Path;
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::{
+    OcamlStandard,
     compiler::{
         LabelIdent, LowerIdent, OperatorIdent, PolyVarName, UpperIdent, is_ocaml_ident_continue,
         is_ocaml_lower_start,
@@ -1923,4 +1924,106 @@ pub fn tokenize_and_format(file: &Path, raw_source: &str) -> OlangResult<String>
         );
     }
     Ok(out)
+}
+
+/// Extracts the identifier or label text from a [`TokenKind`], if `kind` carries a user-written identifier.
+///
+/// # Arguments
+/// * `kind` - Inspected [`TokenKind`].
+///
+/// # Returns
+/// `Some(ident_str)` for identifiers, labels, backtick tags, and type variables; `None` otherwise.
+fn token_ident_text(kind: &TokenKind) -> Option<&str> {
+    match kind {
+        TokenKind::Lower(id) => Some(id.as_str()),
+        TokenKind::Upper(id) => Some(id.as_str()),
+        TokenKind::TildeLabel(lbl)
+        | TokenKind::TildePun(lbl)
+        | TokenKind::OptLabel(lbl)
+        | TokenKind::OptPun(lbl) => Some(lbl.as_str()),
+        TokenKind::BacktickTag(tag) => Some(tag.as_str()),
+        TokenKind::TypeVar(tv) => Some(tv.as_str()),
+        TokenKind::Keyword(_)
+        | TokenKind::Underscore
+        | TokenKind::IntLit(_, _)
+        | TokenKind::FloatLit(_)
+        | TokenKind::CharLit(_)
+        | TokenKind::StringLit(_)
+        | TokenKind::RawStringLit(_, _)
+        | TokenKind::LetOp(_)
+        | TokenKind::PrefixOp(_)
+        | TokenKind::InfixOp(_)
+        | TokenKind::LParen
+        | TokenKind::RParen
+        | TokenKind::LBracket
+        | TokenKind::RBracket
+        | TokenKind::LBrace
+        | TokenKind::RBrace
+        | TokenKind::LArray
+        | TokenKind::RArray
+        | TokenKind::LObjCopy
+        | TokenKind::RObjCopy
+        | TokenKind::LBracketGt
+        | TokenKind::LBracketLt
+        | TokenKind::LBracketAt
+        | TokenKind::LBracketAtAt
+        | TokenKind::LBracketAtAtAt
+        | TokenKind::LBracketPercent
+        | TokenKind::LBracketPercentPercent
+        | TokenKind::Comma
+        | TokenKind::Semi
+        | TokenKind::SemiSemi
+        | TokenKind::Colon
+        | TokenKind::ColonColon
+        | TokenKind::ColonEqual
+        | TokenKind::Coerce
+        | TokenKind::PlusEqual
+        | TokenKind::Equal
+        | TokenKind::Pipe
+        | TokenKind::Arrow
+        | TokenKind::LeftArrow
+        | TokenKind::Dot
+        | TokenKind::DotDot
+        | TokenKind::Hash
+        | TokenKind::Question
+        | TokenKind::Tilde
+        | TokenKind::Quote
+        | TokenKind::Eof => None,
+    }
+}
+
+/// Validates a tokenized [`Token`] stream against `standard`, rejecting OCaml 5.3 UTF-8 extended
+/// identifiers when `standard < OcamlStandard::V5_3`.
+///
+/// # Arguments
+/// * `tokens` - Lexical [`Token`] stream.
+/// * `source_map` - [`SourceMap`] resolving byte spans to `(file, line, column)`.
+/// * `standard` - Active target [`OcamlStandard`].
+///
+/// # Errors
+/// Returns [`OlangError::UnsupportedOcamlStandard`] if a non-ASCII identifier token is encountered prior to `V5_3`.
+pub fn validate_tokens_for_standard(
+    tokens: &[Token],
+    source_map: &SourceMap,
+    standard: OcamlStandard,
+) -> OlangResult<()> {
+    if standard.supports(OcamlStandard::V5_3) {
+        return Ok(());
+    }
+    for tok_item in tokens {
+        if let Some(ident) = token_ident_text(&tok_item.kind)
+            && !ident.is_ascii()
+        {
+            let loc = source_map.resolve_offset(tok_item.span.start());
+            return Err(OlangError::UnsupportedOcamlStandard {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                feature: format!("UTF-8 extended identifier '{ident}'"),
+                required_standard: OcamlStandard::V5_3.as_token(),
+                active_standard: standard.as_token(),
+            });
+        }
+    }
+    Ok(())
 }

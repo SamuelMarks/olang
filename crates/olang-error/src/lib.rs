@@ -1132,6 +1132,27 @@ pub enum OlangError {
         /// Alert payload message attached to the target declaration.
         message: String,
     },
+
+    /// Syntax construct or `Stdlib` module requires a newer target `OcamlStandard` than configured.
+    #[display(
+        "feature '{feature}' in '{}' at {line}:{column} requires {required_standard}, but target standard is {active_standard}",
+        file.display()
+    )]
+    #[from(ignore)]
+    UnsupportedOcamlStandard {
+        /// Logical source file path.
+        file: PathBuf,
+        /// 1-based logical line number.
+        line: usize,
+        /// 1-based UTF-8 column number.
+        column: usize,
+        /// Name of the era-gated OCaml syntax construct or `Stdlib` module.
+        feature: String,
+        /// Minimum OCaml standard token required (e.g. `"ocaml5.4"`).
+        required_standard: &'static str,
+        /// Active configured OCaml standard token (e.g. `"ocaml5.2"`).
+        active_standard: &'static str,
+    },
 }
 
 impl OlangError {
@@ -1366,7 +1387,8 @@ impl OlangError {
             | Self::DynlinkError { .. }
             | Self::PpxBridgeProtocol { .. }
             | Self::StackOverflowRecovered { .. }
-            | Self::FatalAlert { .. } => self.format_typing_diagnostic(),
+            | Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. } => self.format_typing_diagnostic(),
         }
     }
 
@@ -1468,7 +1490,8 @@ impl OlangError {
             | Self::DynlinkError { .. }
             | Self::PpxBridgeProtocol { .. }
             | Self::StackOverflowRecovered { .. }
-            | Self::FatalAlert { .. } => self.format_sema_diagnostic(),
+            | Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. } => self.format_sema_diagnostic(),
         }
     }
 
@@ -1565,7 +1588,8 @@ impl OlangError {
             | Self::DynlinkError { .. }
             | Self::PpxBridgeProtocol { .. }
             | Self::StackOverflowRecovered { .. }
-            | Self::FatalAlert { .. } => self.format_lowering_diagnostic(),
+            | Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. } => self.format_lowering_diagnostic(),
         }
     }
 
@@ -1665,7 +1689,8 @@ impl OlangError {
             | Self::DynlinkError { .. }
             | Self::PpxBridgeProtocol { .. }
             | Self::StackOverflowRecovered { .. }
-            | Self::FatalAlert { .. } => self.format_soundness_diagnostic(),
+            | Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. } => self.format_soundness_diagnostic(),
         }
     }
 
@@ -1764,7 +1789,10 @@ impl OlangError {
             | Self::DynlinkError { .. }
             | Self::PpxBridgeProtocol { .. }
             | Self::StackOverflowRecovered { .. }
-            | Self::FatalAlert { .. } => self.format_variance_and_unboxed_diagnostic(),
+            | Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. } => {
+                self.format_variance_and_unboxed_diagnostic()
+            }
         }
     }
 
@@ -1861,7 +1889,10 @@ impl OlangError {
             | Self::DynlinkError { .. }
             | Self::PpxBridgeProtocol { .. }
             | Self::StackOverflowRecovered { .. }
-            | Self::FatalAlert { .. } => self.format_repr_diagnostic(),
+            | Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. } => self
+                .format_repr_diagnostic()
+                .or_else(|| self.format_alert_or_standard_diagnostic()),
         }
     }
 
@@ -1894,6 +1925,81 @@ impl OlangError {
                 *column,
                 format!("invalid format string: {reason}"),
             )),
+            Self::FatalAlert { .. }
+            | Self::UnsupportedOcamlStandard { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
+            | Self::UnboxedAttributeInvalid { .. }
+            | Self::Preprocess { .. }
+            | Self::Lexical { .. }
+            | Self::Syntax { .. }
+            | Self::NameResolution { .. }
+            | Self::TypeMismatch { .. }
+            | Self::GadtScopeEscape { .. }
+            | Self::ModuleSignatureMismatch { .. }
+            | Self::RecursiveModuleUnsafe { .. }
+            | Self::PatternCheck { .. }
+            | Self::AstLowering { .. }
+            | Self::Io { .. }
+            | Self::Utf8 { .. }
+            | Self::InvalidDomainValue { .. }
+            | Self::IntegerOutOfRange { .. }
+            | Self::ProcessSpawn { .. }
+            | Self::ProcessTimeout { .. }
+            | Self::ProcessNonZeroExit { .. }
+            | Self::MlirParse { .. }
+            | Self::MlirIrdlRegistration { .. }
+            | Self::MlirVerification { .. }
+            | Self::DirectiveSyntax { .. }
+            | Self::DirectiveMismatch { .. }
+            | Self::SymbolDumpMismatch { .. }
+            | Self::CmiRoundtripMismatch { .. }
+            | Self::OracleCalibrationFailure { .. }
+            | Self::OracleComparisonMismatch { .. }
+            | Self::ProvenanceViolation { .. }
+            | Self::CorpusChecksumMismatch { .. }
+            | Self::CorpusDisallowedLicense { .. }
+            | Self::ManifestParse { .. }
+            | Self::JsonParse { .. }
+            | Self::DocCoverageViolation { .. }
+            | Self::TestCoverageViolation { .. }
+            | Self::CodeHygieneViolation { .. }
+            | Self::FuzzGeneration { .. }
+            | Self::PhaseNotImplemented { .. }
+            | Self::CliUsage { .. }
+            | Self::CmiSerialization { .. }
+            | Self::MlirPassFailure { .. }
+            | Self::LlvmCodegen { .. }
+            | Self::NativeLink { .. }
+            | Self::RuntimeFault { .. }
+            | Self::LlvmDialectBuild { .. }
+            | Self::MsvcToolchainDiscovery { .. }
+            | Self::PeImageParse { .. }
+            | Self::PgoProfile { .. }
+            | Self::WasmToolchainDiscovery { .. }
+            | Self::WasmBinaryValidation { .. }
+            | Self::WasmBindingsGeneration { .. }
+            | Self::WasmOptimization { .. }
+            | Self::UninterpretedExtension { .. }
+            | Self::PrivateTypeViolation { .. }
+            | Self::InconsistentAssumptions { .. }
+            | Self::ArchivePackaging { .. }
+            | Self::BytecodeExecution { .. }
+            | Self::ToolGeneration { .. }
+            | Self::LspProtocol { .. }
+            | Self::BinaryArtifactCodec { .. }
+            | Self::DynlinkError { .. }
+            | Self::PpxBridgeProtocol { .. }
+            | Self::StackOverflowRecovered { .. } => None,
+        }
+    }
+
+    /// Formats fatal alert and OCaml target-standard era gate diagnostics.
+    ///
+    /// # Returns
+    /// `Some(formatted_line)` for alert/standard variants, or `None` otherwise.
+    #[must_use]
+    fn format_alert_or_standard_diagnostic(&self) -> Option<String> {
+        match self {
             Self::FatalAlert {
                 file,
                 line,
@@ -1906,7 +2012,24 @@ impl OlangError {
                 *column,
                 format!("alert {alert_name}: {message}"),
             )),
-            Self::InvalidVarianceOrInjectivity { .. }
+            Self::UnsupportedOcamlStandard {
+                file,
+                line,
+                column,
+                feature,
+                required_standard,
+                active_standard,
+            } => Some(fmt_loc_err(
+                file,
+                *line,
+                *column,
+                format!(
+                    "{feature} requires {required_standard} (active target standard: {active_standard})"
+                ),
+            )),
+            Self::CyclicTypeAbbreviation { .. }
+            | Self::FormatStringInvalid { .. }
+            | Self::InvalidVarianceOrInjectivity { .. }
             | Self::UnboxedAttributeInvalid { .. }
             | Self::Preprocess { .. }
             | Self::Lexical { .. }

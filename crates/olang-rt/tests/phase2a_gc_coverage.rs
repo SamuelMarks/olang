@@ -2325,6 +2325,8 @@ fn exercise_foreign_unregister_and_stw_minor_memprof() -> OlangResult<()> {
         caml_register_global_root(&raw mut maj_box);
         let mptr = from_c_val(maj_box).as_block_ptr()?.cast::<CamlValue>();
         caml_modify(mptr, child_y);
+        let static_atom = to_c_val(RuntimeValue::atom(BlockTag::Structured(0)));
+        caml_modify(mptr.add(1), static_atom);
         caml_modify(mptr.add(1), maj_box);
         let _ = call_prim("caml_gc_minor", &[]);
         olang_rt_set_shadow_stack_root_mode(ShadowStackRootMode::ExactShadowStackActive);

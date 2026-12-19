@@ -7,6 +7,8 @@
 
 /// Arena-allocated OCaml 5.5.2 surface AST nodes (`AstArena`, `Expr`, `Pattern`, `TypeExpr`, `StructItem`, `SigItem`).
 pub mod ast;
+/// Built-in zero-subprocess `[@@deriving ...]` and `--cookie` AST expansion.
+pub mod deriving;
 /// Clean-room Wadler/Oppen `DocIR` layout engine and `.ocamlformat` `FormatStyleConfig`.
 pub mod doc_ir;
 /// Comment- and `#!` shebang-preserving width-aware OCaml 5.5.2 source formatter.
@@ -23,6 +25,8 @@ mod parser_mods;
 mod parser_pats;
 /// Type-expression, `type`/`external`/`exception` declaration, and `with` constraint parser helpers.
 mod parser_types;
+/// Pure-Rust `-pp`, `-ppx`, `--cookie`, JSON AST envelope, and `Caml1999M`/`N` source-filter pipeline.
+pub mod ppx;
 /// Source normalization, `#line` directive scanner, and `-pp` filter runner.
 pub mod preprocess;
 /// Physical byte-offset to logical `(file, line, column)` resolver.
@@ -30,5 +34,14 @@ pub mod source_map;
 /// Deterministic canonical pretty-printer (`unparse_implementation`, `unparse_interface`).
 pub mod unparse;
 
+pub use deriving::expand_builtin_deriving;
 /// Re-exported comment- and `#!` shebang-preserving canonical OCaml 5.5.2 formatter.
 pub use format::format_ocaml_source_preserving_comments;
+pub use ppx::{
+    PpxBinaryBridgePolicy, PpxInputOrigin, PpxLocationDirective, PpxStageOptions, PpxSyntaxKind,
+    convert_binary_ast_to_source, convert_binary_ast_to_source_with_bridge,
+    decode_ppx_output_payload, detect_binary_ast_magic, is_binary_ast_magic_rejection,
+    load_filtered_source, load_filtered_source_with_cookies, parse_ppx_cookie,
+    resolve_ocaml_ast_bridge_cmd, resolve_ppx_binary_bridge_policy, run_ppx_pipeline,
+    run_ppx_pipeline_with_cookies, run_ppx_pipeline_with_options, split_shell_words,
+};

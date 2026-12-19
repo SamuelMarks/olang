@@ -39,6 +39,7 @@ derive_more = { version = "2", default-features = false, features = ["std", "dis
 libc = "0.2"
 melior = "0.29"
 mlir-sys = "230"
+olang-bc = { path = "crates/olang-bc", version = "0.0.2" }
 olang-codegen = { path = "crates/olang-codegen", version = "0.0.2" }
 olang-corpus = { path = "crates/olang-corpus", version = "0.0.2" }
 olang-driver = { path = "crates/olang-driver", version = "0.0.2" }
@@ -104,7 +105,8 @@ cast_possible_wrap = "forbid"
 wildcard_enum_match_arm = "forbid"
 
 [profile.release]
-lto = "thin"
+opt-level = "z"
+lto = "fat"
 codegen-units = 1
 panic = "abort"
-strip = "debuginfo"
+strip = "symbols"

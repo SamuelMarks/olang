@@ -2209,3 +2209,145 @@ impl PackModulePrefix {
         format!("{}__{}", self.mangled, unit.as_str())
     }
 }
+
+/// Exhaustive OCaml 5.x language and standard library target era (`"ocaml5.0"`..`"ocaml5.5"`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum OcamlStandard {
+    /// OCaml 5.0 language and standard library surface (`"ocaml5.0"`).
+    V5_0,
+    /// OCaml 5.1 language and standard library surface (`"ocaml5.1"`, adds `Type`).
+    V5_1,
+    /// OCaml 5.2 language and standard library surface (`"ocaml5.2"`, adds `Dynarray` and local open patterns).
+    V5_2,
+    /// OCaml 5.3 language and standard library surface (`"ocaml5.3"`, adds `match ... with effect` arms and UTF-8 identifiers).
+    V5_3,
+    /// OCaml 5.4 language and standard library surface (`"ocaml5.4"`, adds labeled tuples, `iarray`, `Pair`, `Pqueue`, and `[@atomic]`).
+    V5_4,
+    /// OCaml 5.5 language and 80-unit standard library surface (`"ocaml5.5"`, adds polymorphic parameters, modular explicits, `let type`, and `Repr`).
+    #[default]
+    V5_5,
+}
+
+impl OcamlStandard {
+    /// Ordered array of all 6 supported OCaml 5.x language standards from `V5_0` through `V5_5`.
+    pub const ALL: [Self; 6] = [
+        Self::V5_0,
+        Self::V5_1,
+        Self::V5_2,
+        Self::V5_3,
+        Self::V5_4,
+        Self::V5_5,
+    ];
+
+    /// Parses an OCaml standard selector token (`"ocaml5.0"`..`"ocaml5.5"` or `"5.0"`..`"5.5"` / `"5.5.2"`).
+    ///
+    /// # Arguments
+    /// * `raw` - Standard token string (case-insensitive ASCII).
+    ///
+    /// # Returns
+    /// Matching [`OcamlStandard`] variant.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::InvalidDomainValue`] if `raw` is not a recognized OCaml 5.0–5.5 standard token.
+    pub fn parse_token(raw: &str) -> OlangResult<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "ocaml5.0" | "5.0" => Ok(Self::V5_0),
+            "ocaml5.1" | "5.1" => Ok(Self::V5_1),
+            "ocaml5.2" | "5.2" => Ok(Self::V5_2),
+            "ocaml5.3" | "5.3" => Ok(Self::V5_3),
+            "ocaml5.4" | "5.4" => Ok(Self::V5_4),
+            "ocaml5.5" | "5.5" | "5.5.2" | "ocaml5.5.2" => Ok(Self::V5_5),
+            _ => Err(OlangError::InvalidDomainValue {
+                type_name: "OcamlStandard",
+                rejected_value: raw.to_owned(),
+                constraint: "expected one of ocaml5.0, ocaml5.1, ocaml5.2, ocaml5.3, ocaml5.4, or ocaml5.5",
+            }),
+        }
+    }
+
+    /// Returns the canonical `"ocaml5.x"` CLI/protocol token for this standard.
+    ///
+    /// # Returns
+    /// Static `"ocaml5.0"`..`"ocaml5.5"` token slice.
+    #[must_use]
+    pub const fn as_token(self) -> &'static str {
+        match self {
+            Self::V5_0 => "ocaml5.0",
+            Self::V5_1 => "ocaml5.1",
+            Self::V5_2 => "ocaml5.2",
+            Self::V5_3 => "ocaml5.3",
+            Self::V5_4 => "ocaml5.4",
+            Self::V5_5 => "ocaml5.5",
+        }
+    }
+
+    /// Returns the human-readable `"OCaml 5.x"` display label for diagnostics.
+    ///
+    /// # Returns
+    /// Static `"OCaml 5.0"`..`"OCaml 5.5"` label.
+    #[must_use]
+    pub const fn display_version(self) -> &'static str {
+        match self {
+            Self::V5_0 => "OCaml 5.0",
+            Self::V5_1 => "OCaml 5.1",
+            Self::V5_2 => "OCaml 5.2",
+            Self::V5_3 => "OCaml 5.3",
+            Self::V5_4 => "OCaml 5.4",
+            Self::V5_5 => "OCaml 5.5",
+        }
+    }
+
+    /// Returns the numeric minor release number (`0..=5`) within the OCaml 5.x series.
+    ///
+    /// # Returns
+    /// Minor version integer `0`..=`5`.
+    #[must_use]
+    pub const fn minor_version(self) -> u8 {
+        match self {
+            Self::V5_0 => 0,
+            Self::V5_1 => 1,
+            Self::V5_2 => 2,
+            Self::V5_3 => 3,
+            Self::V5_4 => 4,
+            Self::V5_5 => 5,
+        }
+    }
+
+    /// Reports whether this target standard enables features introduced in `required`.
+    ///
+    /// # Arguments
+    /// * `required` - Minimum [`OcamlStandard`] in which a feature or `Stdlib` module was introduced.
+    ///
+    /// # Returns
+    /// `true` iff `self.minor_version() >= required.minor_version()`.
+    #[must_use]
+    pub const fn supports(self, required: Self) -> bool {
+        self.minor_version() >= required.minor_version()
+    }
+
+    /// Returns the minimum [`OcamlStandard`] in which a `Stdlib` compilation unit was introduced.
+    ///
+    /// # Arguments
+    /// * `module_name` - Capitalized `Stdlib` module identifier (e.g. `"Dynarray"`, `"Iarray"`, `"List"`).
+    ///
+    /// # Returns
+    /// Minimum [`OcamlStandard`] providing `module_name` (`V5_0` for pre-5.1 modules).
+    #[must_use]
+    pub fn stdlib_module_min_standard(module_name: &str) -> Self {
+        match module_name {
+            "Type" => Self::V5_1,
+            "Dynarray" => Self::V5_2,
+            "Iarray" | "Pair" | "Pqueue" => Self::V5_4,
+            "Repr" => Self::V5_5,
+            _ => Self::V5_0,
+        }
+    }
+}
+
+impl std::fmt::Display for OcamlStandard {
+    /// Formats this [`OcamlStandard`] as its canonical `"ocaml5.x"` token.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_token())
+    }
+}

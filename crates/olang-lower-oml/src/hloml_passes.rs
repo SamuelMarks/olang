@@ -6923,3 +6923,26 @@ fn inline_single_call_private_helpers(
 pub fn optimize_hloml_for_oml(module: &MlirModuleSpec) -> MlirModuleSpec {
     optimize_hloml(module)
 }
+
+/// Compact showcase `hloml` pass pipeline for freestanding `wasm32-unknown-unknown` builds.
+///
+/// Runs application coalescing, local effect fusion, and scalar unboxing/constant folding.
+///
+/// # Arguments
+/// * `module` - Input [`MlirModuleSpec`] in the `hloml` dialect.
+///
+/// # Returns
+/// Optimized [`MlirModuleSpec`].
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[must_use]
+pub(crate) fn optimize_hloml_showcase_wasm(module: &MlirModuleSpec) -> MlirModuleSpec {
+    let mut s0 = module.clone();
+    for f in &mut s0.functions {
+        coalesce_chained_applies(f);
+    }
+    let mut s1 = fuse_local_effects(&s0);
+    for f in &mut s1.functions {
+        fold_scalars_and_unbox_in_fn(f);
+    }
+    s1
+}

@@ -25,7 +25,7 @@ use olang_syntax::{
         ModuleBinding, ParamLabel, Pattern, QualIdent, RecFlag, RecModuleBinding, StructItem,
         ValueName,
     },
-    parser::{parse_implementation_with_source_map, parse_interface_with_source_map},
+    parser::{parse_implementation_for_standard, parse_interface_for_standard},
     source_map::SourceMap,
 };
 use olang_types::{
@@ -293,7 +293,7 @@ pub fn check_bc_implementation_with_opens(
     open_modules: &[String],
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
-    let (unit, source_map) = parse_implementation_with_source_map(file, raw_source)?;
+    let (unit, source_map) = parse_implementation_for_standard(file, raw_source, config.standard)?;
     let unit_name = module_name_from_path(file);
     let (mut arena, mut env) = cached_bc_stdlib_sema_env()?.clone();
 
@@ -301,6 +301,8 @@ pub fn check_bc_implementation_with_opens(
         load_bc_include_and_hidden_dirs(config, fs_port, &mut arena, &mut env)?;
     }
     open_requested_modules(open_modules, &arena, &mut env)?;
+    env.snapshot_preloaded_stdlib_stamps();
+    env.set_standard(config.standard);
     let external_modules = env.root_module_sigs();
 
     let mut symbols = SymbolTable::new();
@@ -345,7 +347,8 @@ pub fn check_bc_implementation_with_opens(
         && fs_port.exists(&mli_candidate)
     {
         let mli_src = fs_port.read_to_string(&mli_candidate)?;
-        let (mli_unit, mli_map) = parse_interface_with_source_map(&mli_candidate, &mli_src)?;
+        let (mli_unit, mli_map) =
+            parse_interface_for_standard(&mli_candidate, &mli_src, config.standard)?;
         let mut mli_syms = SymbolTable::new();
         let mli_body = {
             let mut tc = TypeChecker::new(
@@ -493,13 +496,15 @@ pub fn check_bc_interface_with_opens(
     open_modules: &[String],
     fs: Option<&dyn FsPort>,
 ) -> OlangResult<TypedModule> {
-    let (iface_unit, source_map) = parse_interface_with_source_map(file, raw_source)?;
+    let (iface_unit, source_map) = parse_interface_for_standard(file, raw_source, config.standard)?;
     let unit_name = module_name_from_path(file);
     let (mut arena, mut env) = cached_bc_stdlib_sema_env()?.clone();
     if let Some(fs_port) = fs {
         load_bc_include_and_hidden_dirs(config, fs_port, &mut arena, &mut env)?;
     }
     open_requested_modules(open_modules, &arena, &mut env)?;
+    env.snapshot_preloaded_stdlib_stamps();
+    env.set_standard(config.standard);
     let external_modules = env.root_module_sigs();
 
     let mut symbols = SymbolTable::new();

@@ -33,6 +33,7 @@ pub struct EmbeddedStdlibUnit {
 }
 
 /// Complete 80-unit OCaml 5.5.2 `stdlib/*.mli` table ordered in acyclic topological build sequence.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 80] = [
     EmbeddedStdlibUnit {
         stem: "camlinternalFormatBasics",
@@ -516,7 +517,82 @@ pub const EMBEDDED_STDLIB_UNITS: [EmbeddedStdlibUnit; 80] = [
     },
 ];
 
-/// Pre-indexed module-name lookup and `.mli` dependency adjacency list for [`EMBEDDED_STDLIB_UNITS`].
+/// Compact LZ77-compressed `stdlib/*.mli` loader used on freestanding `wasm32-unknown-unknown` builds.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod wasm_compact_stdlib {
+    use std::sync::OnceLock;
+
+    use super::EmbeddedStdlibUnit;
+
+    /// LZ77-compressed byte stream containing all 80 comment-stripped `stdlib/*.mli` interfaces.
+    const WASM_STDLIB_LZ77_BLOB: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/stdlib_wasm_lz77.bin"));
+
+    include!(concat!(env!("OUT_DIR"), "/stdlib_wasm_index.rs"));
+
+    /// Lazily decompressed 80-unit table retained for the lifetime of the WASM module instance.
+    static DECOMPRESSED_UNITS: OnceLock<&'static [EmbeddedStdlibUnit]> = OnceLock::new();
+
+    /// Decompresses `WASM_STDLIB_LZ77_BLOB` into a contiguous UTF-8 byte buffer.
+    ///
+    /// # Returns
+    /// Uncompressed UTF-8 byte vector of length `WASM_STDLIB_UNCOMPRESSED_LEN`.
+    fn decompress_lz77_stdlib() -> Vec<u8> {
+        let mut out = Vec::with_capacity(WASM_STDLIB_UNCOMPRESSED_LEN);
+        let mut idx: usize = 0;
+        while let Some(&tok) = WASM_STDLIB_LZ77_BLOB.get(idx) {
+            idx = idx.saturating_add(1);
+            if tok < 0x80 {
+                let run_len = usize::from(tok).saturating_add(1);
+                let end = idx.saturating_add(run_len);
+                if let Some(chunk) = WASM_STDLIB_LZ77_BLOB.get(idx..end) {
+                    out.extend_from_slice(chunk);
+                }
+                idx = end;
+            } else {
+                let match_len = usize::from(tok & 0x7F).saturating_add(4);
+                let lo = WASM_STDLIB_LZ77_BLOB.get(idx).copied().unwrap_or(0);
+                let hi = WASM_STDLIB_LZ77_BLOB
+                    .get(idx.saturating_add(1))
+                    .copied()
+                    .unwrap_or(0);
+                idx = idx.saturating_add(2);
+                let dist = usize::from(u16::from_le_bytes([lo, hi]));
+                let start = out.len().saturating_sub(dist);
+                for step in 0..match_len {
+                    let b = out.get(start.saturating_add(step)).copied().unwrap_or(b' ');
+                    out.push(b);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns the lazily decompressed 80-unit [`EmbeddedStdlibUnit`] slice.
+    ///
+    /// # Returns
+    /// Static slice of 80 [`EmbeddedStdlibUnit`] descriptors.
+    pub(super) fn units() -> &'static [EmbeddedStdlibUnit] {
+        DECOMPRESSED_UNITS.get_or_init(|| {
+            let text: &'static str = String::from_utf8(decompress_lz77_stdlib())
+                .unwrap_or_default()
+                .leak();
+            let mut list = Vec::with_capacity(WASM_STDLIB_UNIT_SLICES.len());
+            for &(stem, module_name, ocmi_filename, start, len) in &WASM_STDLIB_UNIT_SLICES {
+                let mli_source = text.get(start..start.saturating_add(len)).unwrap_or("");
+                list.push(EmbeddedStdlibUnit {
+                    stem,
+                    module_name,
+                    ocmi_filename,
+                    mli_source,
+                });
+            }
+            list.leak()
+        })
+    }
+}
+
+/// Pre-indexed module-name lookup and `.mli` dependency adjacency list for [`embedded_stdlib_units`].
 #[derive(Debug)]
 struct StdlibDepGraph {
     /// Maps capitalized OCaml module name (`"List"`) to its topological index in `0..80`.
@@ -525,7 +601,7 @@ struct StdlibDepGraph {
     direct_deps: Vec<Vec<usize>>,
 }
 
-/// Process-wide lazily initialized dependency graph for [`EMBEDDED_STDLIB_UNITS`].
+/// Process-wide lazily initialized dependency graph for [`embedded_stdlib_units`].
 static STDLIB_DEP_GRAPH: OnceLock<StdlibDepGraph> = OnceLock::new();
 
 /// Process-wide lazily populated cache of compiled `.ocmi` bytes keyed by `ocmi_filename`.
@@ -535,9 +611,20 @@ static STDLIB_OCMI_CACHE: Mutex<BTreeMap<String, Vec<u8>>> = Mutex::new(BTreeMap
 ///
 /// # Returns
 /// Borrowed slice of 80 [`EmbeddedStdlibUnit`] items in topological build order.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 #[must_use]
 pub const fn embedded_stdlib_units() -> &'static [EmbeddedStdlibUnit] {
     &EMBEDDED_STDLIB_UNITS
+}
+
+/// Returns the lazily decompressed slice of all 80 embedded OCaml 5.5.2 `stdlib/*.mli` descriptors on `wasm32`.
+///
+/// # Returns
+/// Borrowed slice of 80 [`EmbeddedStdlibUnit`] items in topological build order.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[must_use]
+pub fn embedded_stdlib_units() -> &'static [EmbeddedStdlibUnit] {
+    wasm_compact_stdlib::units()
 }
 
 /// Scans `text` for ASCII OCaml uppercase identifiers (`[A-Z][A-Za-z0-9_']*`) and inserts them into `out`.
@@ -621,12 +708,12 @@ impl StdlibDepGraph {
     }
 }
 
-/// Returns the cached [`StdlibDepGraph`] for [`EMBEDDED_STDLIB_UNITS`].
+/// Returns the cached [`StdlibDepGraph`] for [`embedded_stdlib_units`].
 ///
 /// # Returns
 /// Static reference to [`StdlibDepGraph`].
 fn global_stdlib_dep_graph() -> &'static StdlibDepGraph {
-    STDLIB_DEP_GRAPH.get_or_init(|| StdlibDepGraph::build(&EMBEDDED_STDLIB_UNITS))
+    STDLIB_DEP_GRAPH.get_or_init(|| StdlibDepGraph::build(embedded_stdlib_units()))
 }
 
 /// Strips top-level `module <M> = <M>` companion alias lines when scanning `stdlib.mli`
@@ -779,7 +866,7 @@ pub fn stage_units_ocmis_for_sources(
     for text in source_texts {
         collect_uppercase_identifiers(text, &mut seeds);
     }
-    let selected = if std::ptr::eq(units, EMBEDDED_STDLIB_UNITS.as_slice()) {
+    let selected = if std::ptr::eq(units, embedded_stdlib_units()) {
         global_stdlib_dep_graph().transitive_closure(&seeds)
     } else {
         StdlibDepGraph::build(units).transitive_closure(&seeds)
@@ -840,7 +927,7 @@ pub fn stage_referenced_stdlib_ocmis(
     source_texts: &[&str],
 ) -> OlangResult<usize> {
     stage_units_ocmis_for_sources(
-        &EMBEDDED_STDLIB_UNITS,
+        embedded_stdlib_units(),
         &STDLIB_OCMI_CACHE,
         fs,
         stdlib_dir,
@@ -860,5 +947,5 @@ pub fn stage_referenced_stdlib_ocmis(
 /// # Errors
 /// Returns [`olang_error::OlangError`] on interface compilation or `fs.write_bytes` failure.
 pub fn stage_all_embedded_stdlib_ocmis(fs: &dyn FsPort, stdlib_dir: &Path) -> OlangResult<usize> {
-    stage_all_units_ocmis(&EMBEDDED_STDLIB_UNITS, &STDLIB_OCMI_CACHE, fs, stdlib_dir)
+    stage_all_units_ocmis(embedded_stdlib_units(), &STDLIB_OCMI_CACHE, fs, stdlib_dir)
 }

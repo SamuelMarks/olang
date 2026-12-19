@@ -13,7 +13,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult, warnings::WarningFilterSet};
-use olang_fc1::{PpxSyntaxKind, load_filtered_source_with_cookies};
 use olang_ports::{
     fs::FsPort,
     process::OSProcessRunner,
@@ -25,6 +24,7 @@ use olang_sema::{
     emit_verified_cmi,
     types::format_digest_hex,
 };
+use olang_syntax::{PpxSyntaxKind, load_filtered_source_with_cookies};
 
 use crate::{
     bytecode::{BytecodeArtifact, BytecodeUnit},
@@ -1047,6 +1047,7 @@ fn build_sema_cfg(
         emit_ocmi_output,
         warning_filters: options.warning_filters,
         alias_deps: options.alias_deps,
+        ..SemaConfig::default()
     }
 }
 

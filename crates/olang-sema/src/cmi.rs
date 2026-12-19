@@ -5592,9 +5592,48 @@ impl CompiledInterface {
         path: &Path,
         bytes: &[u8],
     ) -> OlangResult<(Self, Vec<CmiAssumptionEntry>)> {
-        let (cmi, assumptions, _) = decode_binary_cmi_v2(path, bytes)?;
-        Ok((cmi, assumptions))
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let (cmi, assumptions, _) = decode_binary_cmi_v2(path, bytes)?;
+            Ok((cmi, assumptions))
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            decode_v1_cmi_wasm_only(path, bytes)
+        }
     }
+}
+
+/// Decodes an `OLANGCMI\x01` envelope without linking `BinarySemSigGraph` (`OLANGCMI\x02`) on freestanding WASM.
+///
+/// # Arguments
+/// * `path` - `.ocmi` artifact path for diagnostics.
+/// * `bytes` - Raw `.ocmi` byte slice.
+///
+/// # Returns
+/// Pair `(CompiledInterface, assumptions)`.
+///
+/// # Errors
+/// Returns [`OlangError::CmiSerialization`] on bad magic, truncation, SHA-256 mismatch, or invalid UTF-8.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+fn decode_v1_cmi_wasm_only(
+    path: &Path,
+    bytes: &[u8],
+) -> OlangResult<(CompiledInterface, Vec<CmiAssumptionEntry>)> {
+    let Some((magic, after_magic)) = bytes.split_at_checked(9) else {
+        return Err(OlangError::CmiSerialization {
+            path: path.to_path_buf(),
+            reason: String::from("truncated .ocmi header (< 9 bytes)"),
+        });
+    };
+    if magic == OCMI_MAGIC {
+        let payload = verify_sha256_body(path, after_magic, ".ocmi")?;
+        return decode_v1_payload(path, payload);
+    }
+    Err(OlangError::CmiSerialization {
+        path: path.to_path_buf(),
+        reason: String::from("invalid .ocmi magic header"),
+    })
 }
 
 /// Decodes a verified inner `OLANGCMI\x01` payload into `(CompiledInterface, assumptions)`.
@@ -5707,7 +5746,13 @@ impl<'a> RawCmiEnvelope<'a> {
     /// # Errors
     /// Returns [`OlangError::CmiSerialization`] on bad magic, checksum mismatch, or malformed payload.
     pub fn verify_checksum(self) -> OlangResult<ChecksumVerifiedCmi> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let (cmi, assumptions, binary_graph) = decode_binary_cmi_v2(self.path, self.bytes)?;
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let (cmi, assumptions, binary_graph) = {
+            let (v1_cmi, v1_assumptions) = decode_v1_cmi_wasm_only(self.path, self.bytes)?;
+            (v1_cmi, v1_assumptions, None)
+        };
         Ok(ChecksumVerifiedCmi {
             path: self.path.to_path_buf(),
             cmi,
@@ -5792,6 +5837,7 @@ impl AssumptionsVerifiedCmi {
         arena: &mut TypeArena,
         env: &mut LexicalEnv,
     ) -> OlangResult<HydratedSemSig> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         if let Some(graph) = self.binary_graph {
             let (module_stamp, sig_id) =
                 graph.hydrate_and_register_module(&self.path, arena, env)?;
@@ -5801,6 +5847,8 @@ impl AssumptionsVerifiedCmi {
                 sig_id,
             });
         }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let _ = self.binary_graph;
         let (iface_unit, smap) =
             parse_interface_with_source_map(&self.path, &self.cmi.canonical_signature)?;
         let (module_stamp, sig_id) =
@@ -6032,7 +6080,7 @@ fn collect_decl_referenced_stamps(arena: &TypeArena, stamp: StampId, out: &mut B
 /// * `seen_tys` - Visited canonical [`TypeId`] guard set.
 /// * `seen_rows` - Visited `(kind, raw_row_idx)` guard set for cyclic rows.
 /// * `out` - Destination [`StampId`] set.
-fn collect_ty_referenced_stamps(
+pub(crate) fn collect_ty_referenced_stamps(
     arena: &TypeArena,
     ty_id: TypeId,
     seen_tys: &mut BTreeSet<TypeId>,
@@ -7350,6 +7398,7 @@ impl PersistentSigLoader {
             }
         }
 
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         let sig_id = if let Some(graph) = verified.binary_graph {
             let mut hook =
                 |ext_root: &str, a: &mut TypeArena, e: &mut LexicalEnv| -> OlangResult<()> {
@@ -7361,6 +7410,18 @@ impl PersistentSigLoader {
             bind_hydrated_module(env, visibility, &mod_name, mstamp, sid);
             sid
         } else {
+            self.elaborate_legacy_v1_on_demand(
+                path,
+                &verified.cmi,
+                visibility,
+                fs,
+                arena,
+                (env, policy, visiting),
+            )?
+        };
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let sig_id = {
+            let _ = verified.binary_graph;
             self.elaborate_legacy_v1_on_demand(
                 path,
                 &verified.cmi,

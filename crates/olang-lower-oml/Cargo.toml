@@ -9,11 +9,13 @@ publish.workspace = true
 description = "Mid-end HLOML optimizations and multi-level HLOML -> OML -> LLVM MLIR dialect conversion"
 
 [dependencies]
-melior.workspace = true
 olang-error.workspace = true
 olang-lower-hloml.workspace = true
 olang-mlir.workspace = true
 olang-types.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+melior.workspace = true
 
 [dev-dependencies]
 olang-codegen.workspace = true

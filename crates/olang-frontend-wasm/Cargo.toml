@@ -16,7 +16,11 @@ name = "olang-check"
 path = "src/bin/olang_check.rs"
 
 [dependencies]
+olang-bc.workspace = true
 olang-error.workspace = true
+olang-lower-hloml.workspace = true
+olang-lower-oml.workspace = true
+olang-mlir.workspace = true
 olang-ports.workspace = true
 olang-sema.workspace = true
 olang-syntax.workspace = true

@@ -12,9 +12,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use olang_error::OlangResult;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use olang_ports::fs::StdFs;
 use olang_ports::{
     dynlib::{DynamicLibraryPort, DynlibHandle, DynlibSymbolVisibility},
-    fs::{FsPort, InMemoryFs, StdFs},
+    fs::{FsPort, InMemoryFs},
 };
 use olang_rt::compare::{FloatNanPolicy, StructuralOrdering};
 
@@ -959,6 +961,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns `Err(String)` if reading `path` from the active [`FsPort`] fails.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn read_fs_bytes(&self, path: &Path) -> Result<Vec<u8>, String> {
         self.fs_port.as_ref().map_or_else(
             || StdFs.read_bytes(path).map_err(|e| e.to_string()),
@@ -977,6 +980,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns `Err(String)` if writing `bytes` to `path` fails.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn write_fs_bytes(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
         let res = self.fs_port.as_ref().map_or_else(
             || StdFs.write_bytes(path, bytes).map_err(|e| e.to_string()),
@@ -997,6 +1001,7 @@ impl Vm {
     ///
     /// # Returns
     /// `true` if `path` exists.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn check_fs_exists(&self, path: &Path) -> bool {
         self.fs_port
             .as_ref()
@@ -1010,6 +1015,7 @@ impl Vm {
     ///
     /// # Returns
     /// `true` if `path` exists and is a directory.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn check_fs_is_dir(&self, path: &Path) -> bool {
         self.fs_port.as_ref().map_or_else(
             || path.is_dir(),
@@ -1027,6 +1033,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns `Err(String)` if removing `path` from the active [`FsPort`] fails.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     pub(crate) fn remove_fs_file(&mut self, path: &Path) -> Result<(), String> {
         let res = self.fs_port.as_ref().map_or_else(
             || StdFs.remove_file(path).map_err(|e| e.to_string()),

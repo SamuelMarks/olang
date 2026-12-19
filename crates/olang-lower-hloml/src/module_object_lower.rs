@@ -668,9 +668,19 @@ fn lower_single_struct_item(
             lower_include_struct_item(ctx, fb, expr, slot_vals, slot_names, sub_modules)?;
         }
         StructItem::Class(cdecls) => {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             for cdecl in &cdecls {
                 let (cname, ctor_val) = register_class_decl_meta(ctx, fb, cdecl)?;
                 push_module_slot(slot_vals, slot_names, cname, ctor_val);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            for cdecl in &cdecls {
+                push_module_slot(
+                    slot_vals,
+                    slot_names,
+                    cdecl.name.as_str().to_owned(),
+                    fb.hloml().const_unit(),
+                );
             }
         }
         StructItem::Extension { payload, .. } => {
@@ -779,9 +789,12 @@ pub fn lower_let_local_item(
         }
         LocalDeclItem::ModuleType { .. } | LocalDeclItem::ClassType(_) => {}
         LocalDeclItem::Class(cdecls) => {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             for cdecl in cdecls {
                 let _ = register_class_decl_meta(ctx, fb, cdecl)?;
             }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            let _ = cdecls;
         }
         LocalDeclItem::Exception(exn) => {
             let _ = register_exception_meta(ctx, fb, exn);
@@ -1264,6 +1277,7 @@ pub fn lower_mod_expr(
             lift_functor_abstraction(ctx, fb, &param, &[], None, None, body)
         }
         ModExpr::Apply { functor, arg } => {
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
             if let ModExpr::Path(f_mp) = ctx.ast.get(functor)?.kind.clone()
                 && let Some(spec_mv) =
                     crate::ocmx_lower::try_lower_cross_module_functor_apply(ctx, fb, &f_mp, arg)?

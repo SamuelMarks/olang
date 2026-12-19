@@ -13,7 +13,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use olang_error::{OlangError, OlangResult, warnings::WarningFilterSet};
-use olang_fc1::{PpxInputOrigin, PpxSyntaxKind, expand_builtin_deriving, run_ppx_pipeline};
 use olang_ports::{
     fs::FsPort,
     process::OSProcessRunner,
@@ -35,8 +34,11 @@ use olang_sema::{
     unify::{UnifyMode, is_unifiable_speculative},
 };
 use olang_syntax::{
+    PpxInputOrigin, PpxSyntaxKind,
     ast::{ImplementationUnit, Pattern, StructItem},
+    expand_builtin_deriving,
     parser::parse_implementation_with_source_map,
+    run_ppx_pipeline,
 };
 use olang_types::compiler::{PatId, StructItemId, TypeLevel, TypeVarId};
 

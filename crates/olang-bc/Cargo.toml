@@ -10,7 +10,6 @@ publish.workspace = true
 
 [dependencies]
 olang-error.workspace = true
-olang-fc1.workspace = true
 olang-ports.workspace = true
 olang-rt.workspace = true
 olang-sema.workspace = true

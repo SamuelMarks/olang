@@ -12,6 +12,8 @@ publish.workspace = true
 olang-error.workspace = true
 olang-ports.workspace = true
 olang-types.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

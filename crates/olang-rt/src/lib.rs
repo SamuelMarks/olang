@@ -15,6 +15,7 @@ pub mod domain;
 /// Clean-room DWARF `.eh_frame_hdr` and `.eh_frame` virtual stack unwinder for ELF targets.
 pub mod eh_frame;
 /// `<caml/*.h>` and `@olang_rt_*` C FFI ABI entrypoints, `Bigarray`, `Callback`, and exception traps.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 pub mod ffi;
 /// Continuation fiber stacks, dynamic stack growth/shrinking, and `@olang_rt_*` effect switching.
 pub mod fiber;

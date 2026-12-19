@@ -2663,7 +2663,10 @@ impl DomainThreadingSupport {
 static WASM_MULTICORE_THREADS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Enables process-wide `Domain.spawn` multicore support for `wasm32-wasip1-threads` binaries.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn olang_rt_enable_wasm_multicore_threads() {
     WASM_MULTICORE_THREADS_ENABLED.store(true, Ordering::Release);
 }

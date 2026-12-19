@@ -10,8 +10,8 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::path::Path;
 
-use olang_error::{OlangError, OlangResult};
-use olang_syntax::{
+use crate::{
+    PpxSyntaxKind,
     ast::{
         AstArena, AttrPayload, Attribute, ConstructorArgs, ConstructorDecl, Expr, FunctorParam,
         ImplementationUnit, InterfaceUnit, ModExpr, ModPath, ModType, PolyVariantField,
@@ -25,12 +25,11 @@ use olang_syntax::{
     preprocess::{PreprocessConfig, preprocess_source},
     source_map::SourceMap,
 };
+use olang_error::{OlangError, OlangResult};
 use olang_types::{
     compiler::{ExprId, LowerIdent, ModExprId, ModTypeId, SigItemId, StructItemId, TypeExprId},
     span::SourceSpan,
 };
-
-use crate::PpxSyntaxKind;
 
 /// Canonical built-in `[@@deriving ...]` plugin family supported in-process by `olang-fc1`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

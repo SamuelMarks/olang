@@ -42,18 +42,25 @@ use crate::{
 /// * `eff_pat` - Effect operation [`PatId`].
 /// * `cont_pat` - Deep continuation [`PatId`].
 /// * `result_ty` - Overall `match` result [`TypeId`].
+/// * `span` - Enclosing effect-pattern [`SourceSpan`].
 ///
 /// # Returns
 /// Combined [`PatBindings`] introduced by `eff_pat` and `cont_pat`.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `eff_pat` or `cont_pat` fails typing or introduces duplicate bindings.
+/// Returns [`OlangError`] if `tc.standard < V5_3`, or if `eff_pat` or `cont_pat` fails typing or introduces duplicate bindings.
 pub fn check_effect_arm_pattern(
     tc: &mut TypeChecker<'_>,
     eff_pat: PatId,
     cont_pat: PatId,
     result_ty: TypeId,
+    span: SourceSpan,
 ) -> OlangResult<PatBindings> {
+    tc.require_standard(
+        olang_types::OcamlStandard::V5_3,
+        "`match ... with effect` handler arms",
+        span,
+    )?;
     let (_, eff_res_ty) = tc.arena.fresh_var(tc.level);
     let expected_eff_ty = tc.arena.alloc(Ty::Constr {
         stamp: builtin_stamps::EFFECT_T,
@@ -95,6 +102,13 @@ pub fn check_tuple_pattern(
     scrutinee_ty: TypeId,
     span: SourceSpan,
 ) -> OlangResult<PatBindings> {
+    if closed == ClosedFlag::Open || items.iter().any(|(lbl, _)| lbl.is_some()) {
+        tc.require_standard(
+            olang_types::OcamlStandard::V5_4,
+            "labeled or open tuple patterns",
+            span,
+        )?;
+    }
     let root = tc.arena.repr(scrutinee_ty)?;
     let known_tuple = if let Ty::Tuple(slots) = tc.arena.get(root)?.clone() {
         Some(slots)
@@ -230,7 +244,14 @@ pub fn check_array_expr(
     span: SourceSpan,
 ) -> OlangResult<TypeId> {
     let use_iarray = match kind {
-        ArrayKind::ImmutableIarray => true,
+        ArrayKind::ImmutableIarray => {
+            tc.require_standard(
+                olang_types::OcamlStandard::V5_4,
+                "immutable `iarray` literals",
+                span,
+            )?;
+            true
+        }
         ArrayKind::MutableOrInferred => expected_head_is_iarray(tc, expected)?,
     };
     let (_, elem_ty) = tc.arena.fresh_var(tc.level);
@@ -305,6 +326,11 @@ pub fn extract_atomic_field_flag(
     if !has_attr_named(&all_attrs, "atomic") {
         return Ok(AtomicFieldFlag::Standard);
     }
+    tc.require_standard(
+        olang_types::OcamlStandard::V5_4,
+        "`[@atomic]` record fields",
+        span,
+    )?;
     if fdecl.mutable_flag == MutableFlag::Immutable {
         let loc = tc.source_map.resolve_offset(span.start());
         return Err(OlangError::TypeMismatch {
@@ -356,6 +382,11 @@ pub fn check_atomic_loc_expr(
     field: &QualIdent<LowerIdent>,
     span: SourceSpan,
 ) -> OlangResult<TypeId> {
+    tc.require_standard(
+        olang_types::OcamlStandard::V5_4,
+        "`[%atomic.loc]` expressions",
+        span,
+    )?;
     let base_ty = tc.check_expr_non_tail(base, None)?;
     let expected_owner = tc.head_stamp_of(base_ty)?;
     let (finfo, disambig) = tc.env.resolve_field_with_diag(
@@ -563,18 +594,34 @@ fn skolemize_poly_arg_scheme(
 /// * `item` - Local [`LocalDeclItem`].
 /// * `body` - Continuation [`ExprId`].
 /// * `expected` - Optional expected [`TypeId`] for `body`.
+/// * `span` - Enclosing [`SourceSpan`] of the `let <item> in ...` expression.
 ///
 /// # Returns
 /// Verified result [`TypeId`] of `body`.
 ///
 /// # Errors
-/// Returns [`OlangError::GadtScopeEscape`] if a local generative type escapes `body`.
+/// Returns [`OlangError::UnsupportedOcamlStandard`] when `item` requires OCaml 5.5, or
+/// [`OlangError::GadtScopeEscape`] if a local generative type escapes `body`.
 pub fn check_let_local_item(
     tc: &mut TypeChecker<'_>,
     item: &LocalDeclItem,
     body: ExprId,
     expected: Option<TypeId>,
+    span: SourceSpan,
 ) -> OlangResult<TypeId> {
+    if matches!(
+        item,
+        LocalDeclItem::Type { .. }
+            | LocalDeclItem::ModuleType { .. }
+            | LocalDeclItem::Class(_)
+            | LocalDeclItem::ClassType(_)
+    ) {
+        tc.require_standard(
+            olang_types::OcamlStandard::V5_5,
+            "generalized local declarations (`let type` / `let module type` / `let class`)",
+            span,
+        )?;
+    }
     let saved_depth = tc.scope_depth;
     let saved_level = tc.level;
     let inner_depth = saved_depth.saturating_add(1);

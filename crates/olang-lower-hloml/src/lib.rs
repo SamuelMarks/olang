@@ -77,11 +77,17 @@ use closure_lower::{
     lower_function_expr, lower_let_group,
 };
 use module_object_lower::{
-    ActiveObjectSelf, ClassDesc, ModValDesc, apply_module_coercion, lower_clone_object,
-    lower_immediate_object, lower_let_local_item, lower_new_instance, lower_send_method,
-    lower_set_inst_var, lower_struct_items_into_slots, resolve_mod_path_val,
+    ActiveObjectSelf, ClassDesc, ModValDesc, apply_module_coercion, lower_let_local_item,
+    lower_struct_items_into_slots, resolve_mod_path_val,
 };
-use ocmx_lower::{TopLevelCapExportFn, ZeroCapFn, emit_public_ocmx_exports, resolve_zero_cap_fn};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use module_object_lower::{
+    lower_clone_object, lower_immediate_object, lower_new_instance, lower_send_method,
+    lower_set_inst_var,
+};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use ocmx_lower::emit_public_ocmx_exports;
+use ocmx_lower::{TopLevelCapExportFn, ZeroCapFn, resolve_zero_cap_fn};
 use pattern_compile::{
     bind_irrefutable_pattern, collect_pattern_vars, lower_match_expr, lower_try_expr,
 };
@@ -537,12 +543,19 @@ impl<'a> LowerCtx<'a> {
         if spec.debug.fn_loc.is_none() {
             spec.debug.fn_loc = Some(self.span_to_mlir_loc(def_span));
         }
-        let def_line = self.span_line(def_span);
-        let spans = std::mem::take(&mut self.active_fn_line_spans);
-        olang_codegen::register_lowered_function_lines(
-            spec.sym_name.clone(),
-            olang_codegen::FunctionLineMap::proportional(def_line, spans),
-        );
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            let def_line = self.span_line(def_span);
+            let spans = std::mem::take(&mut self.active_fn_line_spans);
+            olang_codegen::register_lowered_function_lines(
+                spec.sym_name.clone(),
+                olang_codegen::FunctionLineMap::proportional(def_line, spans),
+            );
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            self.active_fn_line_spans.clear();
+        }
         self.module_builder.add_function(spec);
     }
 
@@ -1623,6 +1636,7 @@ pub fn register_external_meta(
         .get(&name)
         .map(|sv| sv.scheme.body);
     let explicit_abi = extract_external_c_abi_sig(ctx, ext.ty, sem_sig_ty, &ext.attrs);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     let (abi_sig, wasm_import, wasm_unit_domain) =
         match wasm_ffi::extract_external_wasm_import(ctx.typed, ctx.ast, ext, &[]) {
             Some((imp, wasm_sig, sole_unit)) => (
@@ -1636,6 +1650,8 @@ pub fn register_external_meta(
             ),
             None => (explicit_abi, None, AttrFlag::Disabled),
         };
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let (abi_sig, wasm_import, wasm_unit_domain) = (explicit_abi, None, AttrFlag::Disabled);
     let ext_desc = ExternalDesc {
         primitive: prim,
         noalloc,
@@ -3161,9 +3177,11 @@ fn try_lower_array_storage_intrinsic(
                 ArrayStorageKind::GenericValue => Ok(None),
             }
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         ("Array", "init", [len_arg, fn_arg]) if ctx.typed.unit_name != "Array" => {
             try_lower_array_init_inline(ctx, fb, call_expr_id, len_arg.expr, fn_arg.expr, res_ty)
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         ("Array", "fold_left", [fn_arg, init_arg, arr_arg]) if ctx.typed.unit_name != "Array" => {
             let out = lower_array_fold_left_inline(
                 ctx,
@@ -3327,7 +3345,7 @@ fn is_known_positive_int63_expr(ctx: &LowerCtx<'_>, expr_id: ExprId) -> OlangRes
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
-fn try_lower_array_init_inline(
+pub fn try_lower_array_init_inline(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
     call_expr_id: ExprId,
@@ -3524,7 +3542,7 @@ fn emit_array_init_body_step(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on subexpression or CFG block lowering failure.
-fn lower_array_fold_left_inline(
+pub fn lower_array_fold_left_inline(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
     fn_expr: ExprId,
@@ -3807,7 +3825,7 @@ fn lower_list_fold_left_inline(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on subexpression lowering failure.
-fn try_lower_scalar_and_container_intrinsic(
+pub fn try_lower_scalar_and_container_intrinsic(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
     prefix: &str,
@@ -4106,6 +4124,7 @@ fn try_lower_qualified_intrinsic(
     {
         return Ok(Some(arr_val));
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Some(sc_val) =
         try_lower_scalar_and_container_intrinsic(ctx, fb, prefix, name, args, res_ty)?
     {
@@ -4342,6 +4361,7 @@ fn lower_expr_node(
     expr_id: ExprId,
     node: &olang_syntax::ast::AstNode<Expr>,
 ) -> OlangResult<SsaVal> {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if ctx
         .active_tmc
         .as_ref()
@@ -4349,15 +4369,7 @@ fn lower_expr_node(
     {
         return tmc_lower::lower_tmc_leaf_expr(ctx, fb, expr_id, node);
     }
-    let expected_ty = if ctx
-        .active_tmc
-        .as_ref()
-        .is_some_and(|tmc| tmc.dst.is_some() && tmc.all_tail_ids.contains(&expr_id))
-    {
-        MlirType::Hloml(HlomlType::Unit)
-    } else {
-        ctx.expr_mlir_type(expr_id)
-    };
+    let expected_ty = resolve_expr_expected_ty(ctx, expr_id);
     let val = match &node.kind {
         Expr::Constant(c) => lower_constant_or_format_expr(ctx, fb, expr_id, c),
         Expr::Ident(q) => lower_ident_expr(ctx, fb, q, node.span, expected_ty),
@@ -4405,10 +4417,7 @@ fn lower_expr_node(
             then_br,
             else_br,
         } => lower_if_expr(ctx, fb, *cond, *then_br, *else_br, expected_ty)?,
-        Expr::Sequence { first, second } => {
-            let _ = lower_expr(ctx, fb, *first)?;
-            lower_expr(ctx, fb, *second)?
-        }
+        Expr::Sequence { first, second } => lower_seq_expr(ctx, fb, *first, *second)?,
         Expr::While { cond, body } => lower_while_expr(ctx, fb, *cond, *body)?,
         Expr::For {
             var,
@@ -4420,13 +4429,24 @@ fn lower_expr_node(
         Expr::Constraint { expr, .. }
         | Expr::Coerce { expr, .. }
         | Expr::Attributed { expr, .. } => lower_expr(ctx, fb, *expr)?,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Expr::SendMethod { recv, method_name } => {
             lower_send_method(ctx, fb, *recv, method_name.as_str(), expected_ty)?
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Expr::NewInstance(q) => lower_new_instance(ctx, fb, q, expected_ty)?,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Expr::SetInstVar { name, value } => lower_set_inst_var(ctx, fb, name.as_str(), *value)?,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Expr::CloneObject(updates) => lower_clone_object(ctx, fb, updates)?,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         Expr::ImmediateObject(obody) => lower_immediate_object(ctx, fb, obody)?,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        Expr::SendMethod { .. }
+        | Expr::NewInstance(_)
+        | Expr::SetInstVar { .. }
+        | Expr::CloneObject(_)
+        | Expr::ImmediateObject(_) => fb.hloml().const_unit(),
         Expr::PackModule { expr, sig_ty } => {
             module_object_lower::lower_pack_module_expr(ctx, fb, expr_id, *expr, sig_ty.as_ref())?
         }
@@ -4437,6 +4457,49 @@ fn lower_expr_node(
         }
     };
     Ok(fb.hloml().coerce_to(val, expected_ty))
+}
+
+/// Resolves the expected [`MlirType`] for `expr_id`, returning `!hloml.unit` inside destination-passing TMC tails.
+///
+/// # Arguments
+/// * `ctx` - Active [`LowerCtx`].
+/// * `expr_id` - Expression handle.
+///
+/// # Returns
+/// Expected [`MlirType`].
+fn resolve_expr_expected_ty(ctx: &LowerCtx<'_>, expr_id: ExprId) -> MlirType {
+    if ctx
+        .active_tmc
+        .as_ref()
+        .is_some_and(|tmc| tmc.dst.is_some() && tmc.all_tail_ids.contains(&expr_id))
+    {
+        MlirType::Hloml(HlomlType::Unit)
+    } else {
+        ctx.expr_mlir_type(expr_id)
+    }
+}
+
+/// Lowers `first; second` sequence expressions in left-to-right order.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`LowerCtx`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `first` - Discarded LHS [`ExprId`].
+/// * `second` - Returned RHS [`ExprId`].
+///
+/// # Returns
+/// Lowered `second` [`SsaVal`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] on sub-expression lowering failure.
+fn lower_seq_expr(
+    ctx: &mut LowerCtx<'_>,
+    fb: &mut FunctionBuilder,
+    first: ExprId,
+    second: ExprId,
+) -> OlangResult<SsaVal> {
+    let _ = lower_expr(ctx, fb, first)?;
+    lower_expr(ctx, fb, second)
 }
 
 /// Lowers `lazy <expr>` by lifting a zero-arg thunk and wrapping it with `hloml.make_lazy`.
@@ -4476,16 +4539,18 @@ fn lower_constant_or_format_expr(
     expr_id: ExprId,
     c: &Constant,
 ) -> SsaVal {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if let Some(gnode) = ctx.typed.format_gadt_ast.get(&expr_id)
         && format_lower::is_nominal_format6_type(
             &ctx.typed.arena,
             ctx.typed.expr_types.get(&expr_id).copied(),
         )
     {
-        format_lower::lower_format_gadt_node(fb, gnode)
-    } else {
-        lower_constant(fb, c)
+        return format_lower::lower_format_gadt_node(fb, gnode);
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let _ = (ctx, expr_id);
+    lower_constant(fb, c)
 }
 
 /// Lowers a tuple expression `(e1, ..., en)` in OCaml right-to-left evaluation order.
@@ -5293,6 +5358,7 @@ fn lower_index_expr(
             ArrayStorageKind::GenericValue => fb.hloml().array_get(container, *sole_idx, res_ty),
         });
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if bracket == IndexBracket::Brace {
         return lower_bigarray_brace_index(ctx, fb, container, &idx_vals, assign, res_ty);
     }
@@ -5339,7 +5405,7 @@ fn lower_index_expr(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on invalid AST handles.
-fn lower_bigarray_brace_index(
+pub fn lower_bigarray_brace_index(
     ctx: &mut LowerCtx<'_>,
     fb: &mut FunctionBuilder,
     container: SsaVal,
@@ -5686,18 +5752,30 @@ pub fn lower_typed_module_with_ocmx_and_warnings(
     };
     entry_fb.func_return(&[final_mod]);
     let entry_spec = entry_fb.finish();
-    let entry_def_line = unit
-        .items
-        .first()
-        .and_then(|&id| unit.arena.get(id).ok())
-        .map_or(LineNumber::ONE, |n| ctx.span_line(n.span));
-    let entry_spans = std::mem::take(&mut ctx.active_fn_line_spans);
-    let entry_map = olang_codegen::FunctionLineMap::proportional(entry_def_line, entry_spans);
-    olang_codegen::register_lowered_function_lines(entry_spec.sym_name.clone(), entry_map);
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let entry_def_line = unit
+            .items
+            .first()
+            .and_then(|&id| unit.arena.get(id).ok())
+            .map_or(LineNumber::ONE, |n| ctx.span_line(n.span));
+        let entry_spans = std::mem::take(&mut ctx.active_fn_line_spans);
+        let entry_map = olang_codegen::FunctionLineMap::proportional(entry_def_line, entry_spans);
+        olang_codegen::register_lowered_function_lines(entry_spec.sym_name.clone(), entry_map);
+    }
     let mut module_spec = std::mem::take(&mut ctx.module_builder).finish();
     module_spec.functions.push(entry_spec);
-    let ocmx_exports = emit_public_ocmx_exports(&unit_sym, &ctx, typed, &mut module_spec);
-    wasm_ffi::emit_wasm_export_wrappers(&unit_sym, &ctx, typed, unit, &mut module_spec)?;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    let ocmx_exports = {
+        let exports = emit_public_ocmx_exports(&unit_sym, &ctx, typed, &mut module_spec);
+        wasm_ffi::emit_wasm_export_wrappers(&unit_sym, &ctx, typed, unit, &mut module_spec)?;
+        exports
+    };
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let ocmx_exports = {
+        let _ = &unit_sym;
+        Vec::new()
+    };
     Ok((module_spec, ocmx_exports, ctx.lowering_warnings))
 }
 

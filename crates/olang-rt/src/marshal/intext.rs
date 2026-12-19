@@ -100,7 +100,10 @@ pub fn fresh_oo_id() -> i64 {
 ///
 /// # Returns
 /// Tagged OCaml `int` encoding a fresh monotonic object identifier.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_fresh_oo_id(unit: i64) -> i64 {
     let _ = unit;
     RuntimeValue::from_i64_wrapping(fresh_oo_id())
@@ -118,7 +121,10 @@ pub extern "C" fn caml_fresh_oo_id(unit: i64) -> i64 {
 ///
 /// # Safety
 /// Caller must pass a valid live mutable `Object_tag` block with `wosize >= 2` (or an immediate, which is returned unchanged).
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_set_oo_id(obj: i64) -> i64 {
     let rv = RuntimeValue::from_raw(obj.cast_unsigned());
     // SAFETY: Caller guarantees `rv` is either immediate or a live `Object_tag` block.
@@ -629,7 +635,10 @@ fn deser_take_slice(dst: &mut [u8]) -> bool {
 ///
 /// # Arguments
 /// * `v` - Integer whose low 8 bits are serialized.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_serialize_int_1(v: i32) {
     let [_, _, _, b0] = v.to_be_bytes();
     ser_push_bytes(&[b0]);
@@ -639,7 +648,10 @@ pub extern "C" fn caml_serialize_int_1(v: i32) {
 ///
 /// # Arguments
 /// * `v` - Integer whose low 16 bits are serialized in big-endian order.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_serialize_int_2(v: i32) {
     let [_, _, b1, b0] = v.to_be_bytes();
     ser_push_bytes(&[b1, b0]);
@@ -649,7 +661,10 @@ pub extern "C" fn caml_serialize_int_2(v: i32) {
 ///
 /// # Arguments
 /// * `v` - 32-bit signed integer to serialize.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_serialize_int_4(v: i32) {
     ser_push_bytes(&v.to_be_bytes());
 }
@@ -658,7 +673,10 @@ pub extern "C" fn caml_serialize_int_4(v: i32) {
 ///
 /// # Arguments
 /// * `v` - 64-bit signed integer to serialize.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_serialize_int_8(v: i64) {
     ser_push_bytes(&v.to_be_bytes());
 }
@@ -667,7 +685,10 @@ pub extern "C" fn caml_serialize_int_8(v: i64) {
 ///
 /// # Arguments
 /// * `v` - 32-bit `f32` value.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_serialize_float_4(v: f32) {
     ser_push_bytes(&v.to_bits().to_be_bytes());
 }
@@ -676,7 +697,10 @@ pub extern "C" fn caml_serialize_float_4(v: f32) {
 ///
 /// # Arguments
 /// * `v` - 64-bit `f64` value.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_serialize_float_8(v: f64) {
     ser_push_bytes(&v.to_bits().to_be_bytes());
 }
@@ -707,7 +731,10 @@ fn valid_block_count(ptr: *const c_void, len: i64) -> usize {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable bytes.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_serialize_block_1(data: *const c_void, len: i64) {
     let n = valid_block_count(data, len);
     if n > 0 {
@@ -725,7 +752,10 @@ pub unsafe extern "C" fn caml_serialize_block_1(data: *const c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 2-byte elements.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_serialize_block_2(data: *const c_void, len: i64) {
     let n = valid_block_count(data, len);
     let base = data.cast::<u16>();
@@ -744,7 +774,10 @@ pub unsafe extern "C" fn caml_serialize_block_2(data: *const c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 4-byte elements.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_serialize_block_4(data: *const c_void, len: i64) {
     let n = valid_block_count(data, len);
     let base = data.cast::<u32>();
@@ -763,7 +796,10 @@ pub unsafe extern "C" fn caml_serialize_block_4(data: *const c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 8-byte elements.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_serialize_block_8(data: *const c_void, len: i64) {
     let n = valid_block_count(data, len);
     let base = data.cast::<u64>();
@@ -782,7 +818,10 @@ pub unsafe extern "C" fn caml_serialize_block_8(data: *const c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` readable 8-byte `double`s.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_serialize_block_float_8(data: *const c_void, len: i64) {
     // SAFETY: IEEE-754 `f64` elements serialize identically to 64-bit big-endian words.
     unsafe { caml_serialize_block_8(data, len) };
@@ -792,7 +831,10 @@ pub unsafe extern "C" fn caml_serialize_block_float_8(data: *const c_void, len: 
 ///
 /// # Returns
 /// Unsigned byte widened to `i32`.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_uint_1() -> i32 {
     let [b0] = deser_take_array::<1>();
     i32::from(b0)
@@ -802,7 +844,10 @@ pub extern "C" fn caml_deserialize_uint_1() -> i32 {
 ///
 /// # Returns
 /// Sign-extended byte as `i32`.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_sint_1() -> i32 {
     let [b0] = deser_take_array::<1>();
     i32::from(b0.cast_signed())
@@ -812,7 +857,10 @@ pub extern "C" fn caml_deserialize_sint_1() -> i32 {
 ///
 /// # Returns
 /// Unsigned 16-bit integer widened to `i32`.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_uint_2() -> i32 {
     i32::from(u16::from_be_bytes(deser_take_array::<2>()))
 }
@@ -821,7 +869,10 @@ pub extern "C" fn caml_deserialize_uint_2() -> i32 {
 ///
 /// # Returns
 /// Signed 16-bit integer widened to `i32`.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_sint_2() -> i32 {
     i32::from(i16::from_be_bytes(deser_take_array::<2>()))
 }
@@ -830,7 +881,10 @@ pub extern "C" fn caml_deserialize_sint_2() -> i32 {
 ///
 /// # Returns
 /// 32-bit unsigned integer.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_uint_4() -> u32 {
     u32::from_be_bytes(deser_take_array::<4>())
 }
@@ -839,7 +893,10 @@ pub extern "C" fn caml_deserialize_uint_4() -> u32 {
 ///
 /// # Returns
 /// 32-bit signed integer.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_sint_4() -> i32 {
     caml_deserialize_uint_4().cast_signed()
 }
@@ -848,7 +905,10 @@ pub extern "C" fn caml_deserialize_sint_4() -> i32 {
 ///
 /// # Returns
 /// 64-bit unsigned integer.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_uint_8() -> u64 {
     u64::from_be_bytes(deser_take_array::<8>())
 }
@@ -857,7 +917,10 @@ pub extern "C" fn caml_deserialize_uint_8() -> u64 {
 ///
 /// # Returns
 /// 64-bit signed integer.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_sint_8() -> i64 {
     caml_deserialize_uint_8().cast_signed()
 }
@@ -866,7 +929,10 @@ pub extern "C" fn caml_deserialize_sint_8() -> i64 {
 ///
 /// # Returns
 /// Decoded `f32`.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_float_4() -> f32 {
     f32::from_bits(caml_deserialize_uint_4())
 }
@@ -875,7 +941,10 @@ pub extern "C" fn caml_deserialize_float_4() -> f32 {
 ///
 /// # Returns
 /// Decoded `f64`.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub extern "C" fn caml_deserialize_float_8() -> f64 {
     f64::from_bits(caml_deserialize_uint_8())
 }
@@ -888,7 +957,10 @@ pub extern "C" fn caml_deserialize_float_8() -> f64 {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable bytes.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_deserialize_block_1(data: *mut c_void, len: i64) {
     let n = valid_block_count(data.cast_const(), len);
     if n > 0 {
@@ -906,7 +978,10 @@ pub unsafe extern "C" fn caml_deserialize_block_1(data: *mut c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 2-byte elements.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_deserialize_block_2(data: *mut c_void, len: i64) {
     let n = valid_block_count(data.cast_const(), len);
     let dst = data.cast::<u16>();
@@ -925,7 +1000,10 @@ pub unsafe extern "C" fn caml_deserialize_block_2(data: *mut c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 4-byte elements.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_deserialize_block_4(data: *mut c_void, len: i64) {
     let n = valid_block_count(data.cast_const(), len);
     let dst = data.cast::<u32>();
@@ -944,7 +1022,10 @@ pub unsafe extern "C" fn caml_deserialize_block_4(data: *mut c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 8-byte elements.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_deserialize_block_8(data: *mut c_void, len: i64) {
     let n = valid_block_count(data.cast_const(), len);
     let dst = data.cast::<u64>();
@@ -963,7 +1044,10 @@ pub unsafe extern "C" fn caml_deserialize_block_8(data: *mut c_void, len: i64) {
 ///
 /// # Safety
 /// When `data` is non-null and `len > 0`, `data` must point to `len` writable 8-byte `double`s.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_deserialize_block_float_8(data: *mut c_void, len: i64) {
     // SAFETY: 64-bit IEEE-754 `f64` elements deserialize identically to 64-bit words.
     unsafe { caml_deserialize_block_8(data, len) };
@@ -981,7 +1065,10 @@ pub unsafe extern "C" fn caml_deserialize_block_float_8(data: *mut c_void, len: 
 /// # Safety
 /// When `msg` is non-null, `msg` must point to a valid NUL-terminated C string; if called outside
 /// `CustomOperations::deserialize`, an OCaml exception trap must be active on the calling domain.
-#[unsafe(no_mangle)]
+#[cfg_attr(
+    not(all(target_arch = "wasm32", target_os = "unknown")),
+    unsafe(no_mangle)
+)]
 pub unsafe extern "C" fn caml_deserialize_error(msg: *const c_char) {
     let text = if msg.is_null() {
         String::from("Marshal: custom deserialize error")
@@ -1002,7 +1089,10 @@ pub unsafe extern "C" fn caml_deserialize_error(msg: *const c_char) {
             false
         }
     });
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if !handled {
         crate::ffi::raise_named_with_rust_str("Failure", &text);
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let _ = handled;
 }

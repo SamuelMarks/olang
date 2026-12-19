@@ -11,7 +11,14 @@ use std::sync::{Mutex, MutexGuard};
 use crate::{
     engine::execute_frontend_json_bytes,
     protocol::{FrontendWasmResponse, WasmDiagnostic, WasmDiagnosticSeverity, WasmFrontendPhase},
+    showcase::{
+        execute_passglass_compile_json_bytes, execute_passglass_debug_json_bytes,
+        execute_passglass_run_json_bytes,
+    },
 };
+
+/// Monotonic Passglass WebAssembly C-ABI protocol version (`1`).
+pub const PASSGLASS_ABI_VERSION: u32 = 1;
 
 /// Static UTF-8 version banner exported via [`olang_fe_version_ptr`] and [`olang_fe_version_len`].
 pub const FRONTEND_WASM_VERSION: &str = concat!("olang-frontend-wasm ", env!("CARGO_PKG_VERSION"));
@@ -139,23 +146,7 @@ pub extern "C" fn olang_fe_free(ptr: *mut u8, byte_len: usize) {
 /// Byte length of the serialized JSON response accessible at [`olang_fe_response_ptr`].
 #[unsafe(no_mangle)]
 pub extern "C" fn olang_fe_run_json_ptr(ptr: *const u8, byte_len: usize) -> usize {
-    let copied_request = if ptr.is_null() {
-        None
-    } else {
-        let guard = lock_arena();
-        match guard.allocations.get(&ptr.addr()) {
-            Some(&alloc) if byte_len <= alloc.byte_len => {
-                // SAFETY: `alloc.base_ptr` belongs to a live `Box<[u8]>` of `alloc.byte_len >= byte_len`
-                // initialized bytes tracked in `allocations`, and `guard` prevents concurrent deallocation.
-                let slice =
-                    unsafe { std::slice::from_raw_parts(alloc.base_ptr.cast_const(), byte_len) };
-                Some(slice.to_vec())
-            }
-            Some(_) | None => None,
-        }
-    };
-
-    let response_json = copied_request.map_or_else(
+    let response_json = copy_validated_ffi_slice(ptr, byte_len).map_or_else(
         || {
             let err_resp = FrontendWasmResponse::from_error_diagnostic(
                 WasmFrontendPhase::TypeAndEffectCheck,
@@ -173,11 +164,144 @@ pub extern "C" fn olang_fe_run_json_ptr(ptr: *const u8, byte_len: usize) -> usiz
         },
         |req_bytes| execute_frontend_json_bytes(&req_bytes),
     );
+    store_ffi_response(response_json)
+}
 
+/// Validates `(ptr, byte_len)` against [`FFI_BUFFER_ARENA`] and copies its bytes out while locked.
+///
+/// # Arguments
+/// * `ptr` - Base pointer allocated via [`olang_fe_alloc`] / [`passglass_alloc`].
+/// * `byte_len` - Number of readable bytes requested from `ptr`.
+///
+/// # Returns
+/// `Some(copied_bytes)` if `ptr` matches a live allocation of capacity `>= byte_len`, else `None`.
+fn copy_validated_ffi_slice(ptr: *const u8, byte_len: usize) -> Option<Vec<u8>> {
+    if ptr.is_null() {
+        return None;
+    }
+    let guard = lock_arena();
+    match guard.allocations.get(&ptr.addr()) {
+        Some(&alloc) if byte_len <= alloc.byte_len => {
+            // SAFETY: `alloc.base_ptr` belongs to a live `Box<[u8]>` of `alloc.byte_len >= byte_len`
+            // initialized bytes tracked in `allocations`, and `guard` prevents concurrent deallocation.
+            let slice =
+                unsafe { std::slice::from_raw_parts(alloc.base_ptr.cast_const(), byte_len) };
+            Some(slice.to_vec())
+        }
+        Some(_) | None => None,
+    }
+}
+
+/// Stores `response_json` in `FFI_BUFFER_ARENA.last_response` and returns its UTF-8 byte length.
+///
+/// # Arguments
+/// * `response_json` - Serialized JSON response text.
+///
+/// # Returns
+/// Byte length of `response_json`.
+fn store_ffi_response(response_json: String) -> usize {
     let response_bytes = response_json.into_bytes();
     let len = response_bytes.len();
     lock_arena().last_response = response_bytes;
     len
+}
+
+/// Returns the Passglass C-ABI protocol version (`1`).
+///
+/// # Returns
+/// Constant ABI version [`PASSGLASS_ABI_VERSION`].
+#[unsafe(no_mangle)]
+#[must_use]
+pub const extern "C" fn passglass_abi_version() -> u32 {
+    PASSGLASS_ABI_VERSION
+}
+
+/// Allocates a zero-initialized request buffer of `byte_len` bytes for Passglass JSON FFI calls.
+///
+/// # Arguments
+/// * `byte_len` - Requested capacity in bytes (`1..=MAX_FFI_ALLOC_BYTES`).
+///
+/// # Returns
+/// Mutable pointer to the allocated linear-memory slice, or null on invalid `byte_len`.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn passglass_alloc(byte_len: usize) -> *mut u8 {
+    olang_fe_alloc(byte_len)
+}
+
+/// Frees a request buffer previously allocated by [`passglass_alloc`] or [`olang_fe_alloc`].
+///
+/// # Arguments
+/// * `ptr` - Base pointer returned by [`passglass_alloc`].
+/// * `byte_len` - Exact `byte_len` originally passed to [`passglass_alloc`].
+#[unsafe(no_mangle)]
+pub extern "C" fn passglass_free(ptr: *mut u8, byte_len: usize) {
+    olang_fe_free(ptr, byte_len);
+}
+
+/// Compiles a UTF-8 JSON [`crate::showcase::PassglassCompileRequest`] at `(ptr, byte_len)` to
+/// `hloml`, `oml`, LLVM IR (`.ll`), `.wat`/`.wasm`, `x86_64` `.s`, and `AArch64` `.s`.
+///
+/// # Arguments
+/// * `ptr` - Base pointer returned by [`passglass_alloc`].
+/// * `byte_len` - UTF-8 JSON request length in bytes.
+///
+/// # Returns
+/// Byte length of the serialized JSON response accessible via [`passglass_result_ptr`].
+#[unsafe(no_mangle)]
+pub extern "C" fn passglass_compile_json(ptr: *const u8, byte_len: usize) -> usize {
+    let payload = copy_validated_ffi_slice(ptr, byte_len).unwrap_or_default();
+    store_ffi_response(execute_passglass_compile_json_bytes(&payload))
+}
+
+/// Compiles and executes a UTF-8 JSON [`crate::showcase::PassglassRunRequest`] at `(ptr, byte_len)`
+/// on `olang_bc::Vm`.
+///
+/// # Arguments
+/// * `ptr` - Base pointer returned by [`passglass_alloc`].
+/// * `byte_len` - UTF-8 JSON request length in bytes.
+///
+/// # Returns
+/// Byte length of the serialized JSON response accessible via [`passglass_result_ptr`].
+#[unsafe(no_mangle)]
+pub extern "C" fn passglass_run_json(ptr: *const u8, byte_len: usize) -> usize {
+    let payload = copy_validated_ffi_slice(ptr, byte_len).unwrap_or_default();
+    store_ffi_response(execute_passglass_run_json_bytes(&payload))
+}
+
+/// Dispatches a UTF-8 JSON [`crate::showcase::PassglassDebugRequest`] (`start`, `continue`,
+/// `step_into`, `step_over`, `step_out`, `step_back`, `sync_breakpoints`) at `(ptr, byte_len)`.
+///
+/// # Arguments
+/// * `ptr` - Base pointer returned by [`passglass_alloc`].
+/// * `byte_len` - UTF-8 JSON request length in bytes.
+///
+/// # Returns
+/// Byte length of the serialized JSON response accessible via [`passglass_result_ptr`].
+#[unsafe(no_mangle)]
+pub extern "C" fn passglass_debug_json(ptr: *const u8, byte_len: usize) -> usize {
+    let payload = copy_validated_ffi_slice(ptr, byte_len).unwrap_or_default();
+    store_ffi_response(execute_passglass_debug_json_bytes(&payload))
+}
+
+/// Returns the linear-memory pointer to the most recent Passglass UTF-8 JSON result buffer.
+///
+/// # Returns
+/// Read-only pointer valid until the next `passglass_*_json` or `olang_fe_run_json_ptr` call.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn passglass_result_ptr() -> *const u8 {
+    olang_fe_response_ptr()
+}
+
+/// Returns the UTF-8 byte length of the most recent Passglass JSON result buffer.
+///
+/// # Returns
+/// Byte length of the current result buffer.
+#[unsafe(no_mangle)]
+#[must_use]
+pub extern "C" fn passglass_result_len() -> usize {
+    olang_fe_response_len()
 }
 
 /// Returns the pointer to the most recent UTF-8 JSON response produced by [`olang_fe_run_json_ptr`].

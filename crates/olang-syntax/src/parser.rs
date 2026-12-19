@@ -7,6 +7,7 @@ use std::path::Path;
 
 use olang_error::{OlangError, OlangResult};
 use olang_types::{
+    OcamlStandard,
     compiler::{AttrName, LowerIdent, OperatorIdent, UpperIdent},
     span::{ByteOffset, SourceSpan},
 };
@@ -17,7 +18,9 @@ use crate::{
         ImplementationUnit, IndexBracket, IndexOpAccess, IndexOpArity, InterfaceUnit, ModExpr,
         ModPath, ModType, ModTypeName, QualIdent, SigItem, StructItem, ValueName,
     },
-    lexer::{Comment, Keyword, Token, TokenKind, tokenize_with_comments},
+    lexer::{
+        Comment, Keyword, Token, TokenKind, tokenize_with_comments, validate_tokens_for_standard,
+    },
     source_map::SourceMap,
 };
 
@@ -1199,7 +1202,28 @@ pub fn parse_implementation_with_source_map(
     file: &Path,
     raw_source: &str,
 ) -> OlangResult<(ImplementationUnit, SourceMap)> {
+    parse_implementation_for_standard(file, raw_source, OcamlStandard::V5_5)
+}
+
+/// Parses an OCaml `.ml` implementation source buffer enforcing lexical rules for `standard`.
+///
+/// # Arguments
+/// * `file` - Source `.ml` file path for diagnostics and `#line` resolution.
+/// * `raw_source` - UTF-8 OCaml implementation text.
+/// * `standard` - Target [`OcamlStandard`] (`V5_0`..`V5_5`).
+///
+/// # Returns
+/// Pair of [`ImplementationUnit`] and `#line`-aware [`SourceMap`].
+///
+/// # Errors
+/// Returns [`OlangError`] on preprocessing, lexical, standard-era, or syntax errors.
+pub fn parse_implementation_for_standard(
+    file: &Path,
+    raw_source: &str,
+    standard: OcamlStandard,
+) -> OlangResult<(ImplementationUnit, SourceMap)> {
     let (tokens, comments, source_map) = tokenize_with_comments(file, raw_source)?;
+    validate_tokens_for_standard(&tokens, &source_map, standard)?;
     let (mut unit, resolved_sm) = parse_implementation_tokens(tokens, source_map)?;
     attach_impl_docstrings(&mut unit, &comments, &resolved_sm)?;
     Ok((unit, resolved_sm))
@@ -1263,7 +1287,28 @@ pub fn parse_interface_with_source_map(
     file: &Path,
     raw_source: &str,
 ) -> OlangResult<(InterfaceUnit, SourceMap)> {
+    parse_interface_for_standard(file, raw_source, OcamlStandard::V5_5)
+}
+
+/// Parses an OCaml `.mli` interface source buffer enforcing lexical rules for `standard`.
+///
+/// # Arguments
+/// * `file` - Source `.mli` file path for diagnostics and `#line` resolution.
+/// * `raw_source` - UTF-8 OCaml module signature text.
+/// * `standard` - Target [`OcamlStandard`] (`V5_0`..`V5_5`).
+///
+/// # Returns
+/// Pair of [`InterfaceUnit`] and `#line`-aware [`SourceMap`].
+///
+/// # Errors
+/// Returns [`OlangError`] on preprocessing, lexical, standard-era, or syntax errors.
+pub fn parse_interface_for_standard(
+    file: &Path,
+    raw_source: &str,
+    standard: OcamlStandard,
+) -> OlangResult<(InterfaceUnit, SourceMap)> {
     let (tokens, comments, source_map) = tokenize_with_comments(file, raw_source)?;
+    validate_tokens_for_standard(&tokens, &source_map, standard)?;
     let (mut unit, resolved_sm) = parse_interface_tokens(tokens, source_map)?;
     attach_intf_docstrings(&mut unit, &comments, &resolved_sm)?;
     Ok((unit, resolved_sm))

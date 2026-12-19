@@ -7,30 +7,40 @@
 //! `Dynlink`, and `olang-rt` FFI bridges.
 
 use std::collections::BTreeMap;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::path::{Path, PathBuf};
 
 use olang_error::OlangResult;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use olang_rt::marshal::encode_small_header;
 use olang_rt::{
     compare::{FloatNanPolicy, StructuralOrdering, compare_f64},
-    marshal::{encode_small_header, marshal_data_size},
+    marshal::marshal_data_size,
 };
 use sha2::{Digest as _, Sha256};
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::bytecode::BytecodeArtifact;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::gc::{ExtCtorId, GcControl, GcCycleKind, canonical_builtin_ext_id};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+use crate::vm::{BigarrayCell, VmInChannel, VmOutChannel};
 use crate::{
-    bytecode::{BytecodeArtifact, bc_err},
+    bytecode::bc_err,
     gc::{
-        ExtCtorId, GcControl, GcCycleKind, canonical_builtin_ext_id, collect_frame_heap_refs,
-        collect_handler_heap_refs, collect_post_return_hooks_heap_refs, collect_value_heap_refs,
-        lossless_i64_to_f64, seeded_structural_hash, truncate_f64_to_i32, truncate_f64_to_i64,
+        collect_frame_heap_refs, collect_handler_heap_refs, collect_post_return_hooks_heap_refs,
+        collect_value_heap_refs, lossless_i64_to_f64, seeded_structural_hash, truncate_f64_to_i32,
+        truncate_f64_to_i64,
     },
     vm::{
-        BigarrayCell, HeapCell, HeapId, PostReturnHook, PrintfDest, Vm, VmInChannel, VmOutChannel,
-        VmValue, collect_list_elements, extract_char, extract_float, extract_int, extract_str,
-        format_ocaml_float, make_nullary_exn, make_unary_exn, parse_printf_format,
+        HeapCell, HeapId, PostReturnHook, PrintfDest, Vm, VmValue, collect_list_elements,
+        extract_char, extract_float, extract_int, extract_str, format_ocaml_float,
+        make_nullary_exn, make_unary_exn, parse_printf_format,
     },
 };
 
 /// Magic prefix of portable bytecode `Marshal.to_string` envelopes following the 20-byte `olang-rt` header.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const BC_MARSHAL_TAG: &[u8; 4] = b"OBCM";
 
 /// Wraps `Some(v)` as an OCaml `'a option` [`VmValue::Variant`].
@@ -144,10 +154,27 @@ impl Vm {
             return self.invoke_float_builtin(name, args, hooks);
         }
         if name.starts_with("Gc.") {
-            return self.invoke_gc_builtin(name, hooks, args);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_gc_builtin(name, hooks, args);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return self.process_post_return_hooks(VmValue::Unit, hooks);
+            }
         }
         if name.starts_with("Bigarray.") {
-            return self.invoke_bigarray_builtin(name, args, hooks);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_bigarray_builtin(name, args, hooks);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return Err(bc_err(
+                    "olangrun",
+                    format!("Bigarray op '{name}' unsupported on freestanding WASM"),
+                ));
+            }
         }
         if name.starts_with("Hashtbl.") {
             return self.invoke_hashtbl_builtin(name, args, hooks);
@@ -465,6 +492,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid `Gc.set` record.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_gc_builtin(
         &mut self,
         name: &str,
@@ -543,6 +571,7 @@ impl Vm {
     ///
     /// # Arguments
     /// * `arg0` - First argument passed to `Gc.set`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn apply_gc_set_arg(&mut self, arg0: Option<&VmValue>) {
         if let Some(&VmValue::Record(hid)) = arg0
             && let Some(m) = self.heap_record(hid).cloned()
@@ -572,6 +601,7 @@ impl Vm {
     ///
     /// # Returns
     /// `VmValue::Record` matching `stdlib/gc.mli`'s 18-field `Gc.stat`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn build_gc_stat_record(&mut self) -> VmValue {
         let st = *self.state.heap.stats();
         let to_i = |u: usize| VmValue::Int(i64::try_from(u).unwrap_or(i64::MAX));
@@ -621,6 +651,7 @@ impl Vm {
     ///
     /// # Returns
     /// `VmValue::Record` matching `Gc.control`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn build_gc_control_record(&mut self) -> VmValue {
         let c = *self.state.heap.control();
         let mut m = BTreeMap::new();
@@ -651,6 +682,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid handle or dimension type.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_bigarray_builtin(
         &mut self,
         name: &str,
@@ -758,6 +790,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid handle.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_bigarray_access_builtin(
         &mut self,
         name: &str,
@@ -825,6 +858,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid coordinate types.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_bigarray_get_set(
         &mut self,
         name: &str,
@@ -1068,7 +1102,17 @@ impl Vm {
             return self.invoke_buffer_builtin(name, args, hooks);
         }
         if name.starts_with("Weak.") {
-            return self.invoke_weak_builtin(name, args, hooks);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_weak_builtin(name, args, hooks);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return Err(bc_err(
+                    "olangrun",
+                    format!("Weak op '{name}' unsupported on freestanding WASM"),
+                ));
+            }
         }
         if name == "Dynarray.create" {
             let hid = self.alloc_heap(HeapCell::Array(Vec::new()));
@@ -1242,6 +1286,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid handle.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_weak_builtin(
         &mut self,
         name: &str,
@@ -1333,50 +1378,62 @@ impl Vm {
         if name.starts_with("Format.") || name.starts_with("Printf.") {
             return self.invoke_format_and_fprintf_builtin(name, args, hooks);
         }
-        match name {
-            "read_line" => self.invoke_channel_input_line(0, true, hooks),
-            "Stdlib.input_line" => {
-                let fd = extract_int(args.first())?;
-                self.invoke_channel_input_line(fd, true, hooks)
-            }
-            "In_channel.input_line" => {
-                let fd = extract_int(args.first())?;
-                self.invoke_channel_input_line(fd, false, hooks)
-            }
-            "In_channel.open_text" | "In_channel.open_bin" => {
-                let path_str = extract_str(args.first())?;
-                let data = match self.read_fs_bytes(Path::new(&path_str)) {
-                    Ok(bytes) => bytes,
-                    Err(msg) => {
-                        return self
-                            .raise_exception(make_unary_exn("Sys_error", VmValue::String(msg)));
-                    }
-                };
-                let fd = self.state.next_channel_fd;
-                self.state.next_channel_fd = self.state.next_channel_fd.saturating_add(1);
-                self.state.in_channels.insert(
-                    fd,
-                    VmInChannel {
-                        data,
-                        cursor: 0,
-                        closed: false,
-                    },
-                );
-                self.process_post_return_hooks(VmValue::Int(i64::from(fd)), hooks)
-            }
-            "In_channel.input_all" => {
-                let fd = extract_int(args.first())?;
-                let txt = self.read_all_from_in_channel(fd);
-                self.process_post_return_hooks(VmValue::String(txt), hooks)
-            }
-            "In_channel.close" => {
-                let fd = u32::try_from(extract_int(args.first())?).unwrap_or(0);
-                if let Some(ch) = self.state.in_channels.get_mut(&fd) {
-                    ch.closed = true;
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        {
+            match name {
+                "read_line" => self.invoke_channel_input_line(0, true, hooks),
+                "Stdlib.input_line" => {
+                    let fd = extract_int(args.first())?;
+                    self.invoke_channel_input_line(fd, true, hooks)
                 }
-                self.process_post_return_hooks(VmValue::Unit, hooks)
+                "In_channel.input_line" => {
+                    let fd = extract_int(args.first())?;
+                    self.invoke_channel_input_line(fd, false, hooks)
+                }
+                "In_channel.open_text" | "In_channel.open_bin" => {
+                    let path_str = extract_str(args.first())?;
+                    let data = match self.read_fs_bytes(Path::new(&path_str)) {
+                        Ok(bytes) => bytes,
+                        Err(msg) => {
+                            return self.raise_exception(make_unary_exn(
+                                "Sys_error",
+                                VmValue::String(msg),
+                            ));
+                        }
+                    };
+                    let fd = self.state.next_channel_fd;
+                    self.state.next_channel_fd = self.state.next_channel_fd.saturating_add(1);
+                    self.state.in_channels.insert(
+                        fd,
+                        VmInChannel {
+                            data,
+                            cursor: 0,
+                            closed: false,
+                        },
+                    );
+                    self.process_post_return_hooks(VmValue::Int(i64::from(fd)), hooks)
+                }
+                "In_channel.input_all" => {
+                    let fd = extract_int(args.first())?;
+                    let txt = self.read_all_from_in_channel(fd);
+                    self.process_post_return_hooks(VmValue::String(txt), hooks)
+                }
+                "In_channel.close" => {
+                    let fd = u32::try_from(extract_int(args.first())?).unwrap_or(0);
+                    if let Some(ch) = self.state.in_channels.get_mut(&fd) {
+                        ch.closed = true;
+                    }
+                    self.process_post_return_hooks(VmValue::Unit, hooks)
+                }
+                _ => self.invoke_out_channel_builtin(name, args, hooks),
             }
-            _ => self.invoke_out_channel_builtin(name, args, hooks),
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        {
+            Err(bc_err(
+                "olangrun",
+                format!("channel op '{name}' unsupported on freestanding WASM"),
+            ))
         }
     }
 
@@ -1389,6 +1446,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on I/O failure.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_out_channel_builtin(
         &mut self,
         name: &str,
@@ -1495,6 +1553,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on dispatch error.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_channel_input_line(
         &mut self,
         fd: i64,
@@ -1638,16 +1697,56 @@ impl Vm {
         hooks: &[PostReturnHook],
     ) -> OlangResult<()> {
         if name.starts_with("Filename.") {
-            return self.invoke_filename_builtin(name, args, hooks);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_filename_builtin(name, args, hooks);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return Err(bc_err(
+                    "olangrun",
+                    format!("Filename op '{name}' unsupported on freestanding WASM"),
+                ));
+            }
         }
         if name.starts_with("Lexing.") {
-            return self.invoke_lexing_builtin(name, args, hooks);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_lexing_builtin(name, args, hooks);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return Err(bc_err(
+                    "olangrun",
+                    format!("Lexing op '{name}' unsupported on freestanding WASM"),
+                ));
+            }
         }
         if name.starts_with("Marshal.") {
-            return self.invoke_marshal_builtin(name, args, hooks);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_marshal_builtin(name, args, hooks);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return Err(bc_err(
+                    "olangrun",
+                    format!("Marshal op '{name}' unsupported on freestanding WASM"),
+                ));
+            }
         }
         if name.starts_with("Oo.") || name.starts_with("Obj.") {
-            return self.invoke_oo_obj_builtin(name, args, hooks);
+            #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+            {
+                return self.invoke_oo_obj_builtin(name, args, hooks);
+            }
+            #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+            {
+                return Err(bc_err(
+                    "olangrun",
+                    format!("Obj op '{name}' unsupported on freestanding WASM"),
+                ));
+            }
         }
         self.invoke_sys_unix_domain_misc_builtin(name, args, hooks)
     }
@@ -1661,6 +1760,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid object value.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_oo_obj_builtin(
         &mut self,
         name: &str,
@@ -1709,6 +1809,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on unknown `Obj` builtin.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_obj_reflection_builtin(
         &mut self,
         name: &str,
@@ -1765,6 +1866,7 @@ impl Vm {
     ///
     /// # Returns
     /// First field value, or `VmValue::Unit` on immediates.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn extract_obj_field0(&self, v: VmValue) -> VmValue {
         if let VmValue::Record(hid) = v {
             self.heap_record(hid)
@@ -1792,6 +1894,7 @@ impl Vm {
     ///
     /// # Returns
     /// Logical word/field count.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn classify_obj_size(&self, v: &VmValue) -> usize {
         if let VmValue::Tuple(t) = v {
             t.len()
@@ -1829,6 +1932,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid arguments.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_filename_builtin(
         &mut self,
         name: &str,
@@ -1912,6 +2016,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on invalid `lexbuf` record.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_lexing_builtin(
         &mut self,
         name: &str,
@@ -1998,6 +2103,7 @@ impl Vm {
     ///
     /// # Returns
     /// Allocated `VmValue::Record` representing `Lexing.lexbuf`.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn build_lexbuf_from_string(&mut self, s: String) -> VmValue {
         let len = i64::try_from(s.len()).unwrap_or(0);
         let bhid = self.alloc_heap(HeapCell::Bytes(s.into_bytes()));
@@ -2034,6 +2140,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on functional serialization or corrupt envelope.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_marshal_builtin(
         &mut self,
         name: &str,
@@ -2117,6 +2224,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns `Err(())` if `val` contains a closure or continuation.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn encode_marshal_value(&self, val: &VmValue, out: &mut Vec<u8>) -> Result<(), ()> {
         let put_len = |b: &mut Vec<u8>, n: usize| {
             b.extend_from_slice(&u32::try_from(n).unwrap_or(0).to_le_bytes());
@@ -2220,6 +2328,7 @@ impl Vm {
     ///
     /// # Returns
     /// `Some(VmValue)` on valid payload, `None` on truncation/invalid tag.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn decode_marshal_value(&mut self, buf: &[u8], cur: &mut usize) -> Option<VmValue> {
         let tag = *buf.get(*cur)?;
         *cur = cur.saturating_add(1);
@@ -2379,7 +2488,16 @@ impl Vm {
                 self.process_post_return_hooks(out, hooks)
             }
             "exit" => self.raise_exception(make_nullary_exn("Exit")),
-            _ => self.invoke_sys_unix_domain_part2(name, args, hooks),
+            _ => {
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    self.invoke_sys_unix_domain_part2(name, args, hooks)
+                }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                {
+                    self.invoke_domain_digest_str_rt_part3(name, args, hooks)
+                }
+            }
         }
     }
 
@@ -2392,6 +2510,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on unknown builtin.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn invoke_sys_unix_domain_part2(
         &mut self,
         name: &str,
@@ -2575,12 +2694,20 @@ impl Vm {
             }
             "Dynlink.loadfile" => {
                 let p = extract_str(args.first())?;
-                let Ok(bytes) = self.read_fs_bytes(Path::new(&p)) else {
-                    return self.raise_exception(make_unary_exn("Error", VmValue::String(p)));
-                };
-                let art = BytecodeArtifact::decode_bytes(Path::new(&p), &bytes)?;
-                let _ = self.eval_units(art.into_units())?;
-                self.process_post_return_hooks(VmValue::Unit, hooks)
+                #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+                {
+                    let Ok(bytes) = self.read_fs_bytes(Path::new(&p)) else {
+                        return self.raise_exception(make_unary_exn("Error", VmValue::String(p)));
+                    };
+                    let art = BytecodeArtifact::decode_bytes(Path::new(&p), &bytes)?;
+                    let _ = self.eval_units(art.into_units())?;
+                    self.process_post_return_hooks(VmValue::Unit, hooks)
+                }
+                #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+                {
+                    let _ = hooks;
+                    self.raise_exception(make_unary_exn("Error", VmValue::String(p)))
+                }
             }
             "caml_rt_hash" => {
                 let seed = u32::try_from(extract_int(args.get(2))? & 0xFFFF_FFFF).unwrap_or(0);
@@ -2672,6 +2799,7 @@ impl Vm {
     ///
     /// # Returns
     /// Remaining UTF-8 channel contents.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn read_all_from_in_channel(&mut self, fd: i64) -> String {
         if fd == 0 {
             let out = self
@@ -2726,6 +2854,7 @@ impl Vm {
     ///
     /// # Errors
     /// Returns [`olang_error::OlangError`] on internal exception unwind error.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     fn flush_out_channel(&mut self, fd: i64, close_after: bool) -> OlangResult<bool> {
         if fd <= 2 {
             return Ok(true);
@@ -2789,6 +2918,7 @@ fn extract_kv_pair(entry: &VmValue) -> Option<(&VmValue, &VmValue)> {
 ///
 /// # Returns
 /// `Some(line)` if bytes remain, or `None` at EOF.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_next_line_from_bytes(data: &[u8], cursor: &mut usize) -> Option<String> {
     let rem = data.get(*cursor..)?;
     if rem.is_empty() {
@@ -2814,6 +2944,7 @@ fn read_next_line_from_bytes(data: &[u8], cursor: &mut usize) -> Option<String> 
 ///
 /// # Returns
 /// Decoded `usize` length.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_marshal_len(buf: &[u8], cur: &mut usize) -> Option<usize> {
     let arr: [u8; 4] = buf.get(*cur..cur.saturating_add(4))?.try_into().ok()?;
     *cur = cur.saturating_add(4);
@@ -2828,6 +2959,7 @@ fn read_marshal_len(buf: &[u8], cur: &mut usize) -> Option<usize> {
 ///
 /// # Returns
 /// Decoded `String`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn read_marshal_str(buf: &[u8], cur: &mut usize) -> Option<String> {
     let n = read_marshal_len(buf, cur)?;
     let slice = buf.get(*cur..cur.saturating_add(n))?;
@@ -2842,6 +2974,7 @@ fn read_marshal_str(buf: &[u8], cur: &mut usize) -> Option<String> {
 ///
 /// # Returns
 /// OCaml runtime tag (`1000` for `int`, `246` for `lazy`, `247` for closure, `248` for object/exn, `252` for string, `253` for float, `255` for custom, `0` for block).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const fn classify_obj_tag(v: &VmValue) -> i64 {
     match v {
         VmValue::Unit

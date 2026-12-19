@@ -150,6 +150,44 @@ impl SemaDiagnostic {
             self.message
         )
     }
+
+    /// Converts a fatal [`OlangError`] into a structured [`SemaDiagnostic`] error record.
+    ///
+    /// # Arguments
+    /// * `err` - Source [`OlangError`] emitted by lexing, parsing, or semantic checking.
+    /// * `fallback_file` - Default file path used when `err` does not carry source coordinates.
+    ///
+    /// # Returns
+    /// [`SemaDiagnostic`] with [`DiagnosticKind::Error`] severity.
+    #[must_use]
+    pub fn from_olang_error(err: &OlangError, fallback_file: &std::path::Path) -> Self {
+        if let OlangError::UnsupportedOcamlStandard {
+            file,
+            line,
+            column,
+            feature,
+            required_standard,
+            active_standard,
+        } = err
+        {
+            return Self {
+                file: file.clone(),
+                line: *line,
+                column: *column,
+                kind: DiagnosticKind::Error,
+                message: format!(
+                    "{feature} requires {required_standard}, but active target standard is {active_standard}"
+                ),
+            };
+        }
+        Self {
+            file: fallback_file.to_path_buf(),
+            line: 1,
+            column: 1,
+            kind: DiagnosticKind::Error,
+            message: err.to_string(),
+        }
+    }
 }
 
 /// Bindings and existential skolems introduced while checking a [`Pattern`].
@@ -299,6 +337,8 @@ pub struct TypeChecker<'a> {
     pub alert_filters: AlertFilterSet,
     /// Whether `-no-alias-deps` deferred root module-alias binding is active.
     pub alias_deps: crate::SemaAliasDepsMode,
+    /// Active OCaml 5.0–5.5 target language standard enforced on era-gated syntax and types.
+    pub standard: olang_types::OcamlStandard,
     /// Whether the currently evaluated expression sits in syntactic tail position (for `W51` `[@tailcall]`).
     pub in_tail_position: bool,
 }
@@ -322,6 +362,7 @@ impl<'a> TypeChecker<'a> {
         env: &'a mut LexicalEnv,
         symbols: &'a mut SymbolTable,
     ) -> Self {
+        let standard = env.standard();
         Self {
             ast,
             source_map,
@@ -345,8 +386,97 @@ impl<'a> TypeChecker<'a> {
             warning_filters: WarningFilterSet::default(),
             alert_filters: AlertFilterSet::default(),
             alias_deps: crate::SemaAliasDepsMode::TrackAliasDeps,
+            standard,
             in_tail_position: false,
         }
+    }
+
+    /// Verifies that [`Self::standard`] enables a language feature introduced in `required`.
+    ///
+    /// # Arguments
+    /// * `required` - Minimum [`olang_types::OcamlStandard`] supporting `feature`.
+    /// * `feature` - Human-readable description of the gated construct.
+    /// * `span` - Offending [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::UnsupportedOcamlStandard`] when `!self.standard.supports(required)`.
+    pub fn require_standard(
+        &self,
+        required: olang_types::OcamlStandard,
+        feature: &str,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        if !self.standard.supports(required) {
+            let loc = self.source_map.resolve_offset(span.start());
+            return Err(OlangError::UnsupportedOcamlStandard {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                feature: feature.to_owned(),
+                required_standard: required.as_token(),
+                active_standard: self.standard.as_token(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Enforces OCaml 5.5 era gating on `(module M : S)` function parameters when `S` is a
+    /// non-package module type (`sig ... end` or functor) or when abstract types of `S` escape
+    /// into `codomain`.
+    ///
+    /// # Arguments
+    /// * `sig_ty` - Surface [`olang_types::compiler::ModTypeId`] annotation on the module parameter.
+    /// * `sid` - Elaborated [`crate::types::SigId`] of `sig_ty`.
+    /// * `codomain` - Optional arrow codomain [`TypeId`] checked for dependent abstract stamps.
+    /// * `span` - Parameter or function [`SourceSpan`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::UnsupportedOcamlStandard`] when OCaml 5.5 modular explicits are used under `< V5_5`.
+    fn check_module_param_era(
+        &self,
+        sig_ty: olang_types::compiler::ModTypeId,
+        sid: crate::types::SigId,
+        codomain: Option<TypeId>,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        if self.standard.supports(olang_types::OcamlStandard::V5_5) {
+            return Ok(());
+        }
+        let is_inline_mod_type = self.ast.get(sig_ty).is_ok_and(|mt_node| {
+            !matches!(
+                mt_node.kind,
+                olang_syntax::ast::ModType::Path(_) | olang_syntax::ast::ModType::With { .. }
+            )
+        });
+        let requires_55 = is_inline_mod_type
+            || self.arena.get_sig(sid).is_ok_and(|sem| match sem {
+                SemSig::Functor { .. } => true,
+                SemSig::Structure(body) => codomain.is_some_and(|cod| {
+                    let mut referenced = BTreeSet::new();
+                    crate::cmi::collect_ty_referenced_stamps(
+                        self.arena,
+                        cod,
+                        &mut BTreeSet::new(),
+                        &mut BTreeSet::new(),
+                        &mut referenced,
+                    );
+                    body.types.values().any(|st| {
+                        referenced.contains(st)
+                            && self
+                                .arena
+                                .get_type_decl(*st)
+                                .is_some_and(|d| matches!(d.kind, SemTypeKind::Abstract))
+                    })
+                }),
+            });
+        if requires_55 {
+            return self.require_standard(
+                olang_types::OcamlStandard::V5_5,
+                "modular explicits",
+                span,
+            );
+        }
+        Ok(())
     }
 
     /// Emits a numbered OCaml semantic warning according to `self.warning_filters`.
@@ -783,6 +913,13 @@ impl<'a> TypeChecker<'a> {
                 Ok(fresh)
             }
             TypeExpr::Tuple(items) => {
+                if items.iter().any(|(lbl, _)| lbl.is_some()) {
+                    self.require_standard(
+                        olang_types::OcamlStandard::V5_4,
+                        "labeled tuple types",
+                        node.span,
+                    )?;
+                }
                 let mut out = Vec::with_capacity(items.len());
                 for (lbl, sub) in items {
                     out.push((lbl, self.lower_type_expr(sub)?));
@@ -793,37 +930,9 @@ impl<'a> TypeChecker<'a> {
                 label,
                 domain,
                 codomain,
-            } => {
-                let dom_ty = self.lower_type_expr(domain)?;
-                let cod_ty = self.lower_type_expr(codomain)?;
-                let final_dom = if let ParamLabel::Optional(_) = &label {
-                    self.arena.alloc(Ty::Constr {
-                        stamp: builtin_stamps::OPTION,
-                        display_name: String::from("option"),
-                        args: vec![dom_ty],
-                    })
-                } else {
-                    dom_ty
-                };
-                Ok(self.arena.alloc(Ty::Arrow {
-                    label,
-                    domain: final_dom,
-                    codomain: cod_ty,
-                }))
-            }
+            } => self.lower_arrow_type_expr(label, domain, codomain, node.span),
             TypeExpr::ModArrow { name, sig_ty, body } => {
-                let sig_id = check_mod_type(self, sig_ty)?;
-                let p_stamp = self.arena.fresh_stamp();
-                self.env.push_scope();
-                self.env.insert_module(name.as_str(), p_stamp, sig_id, None);
-                let cod_ty = self.lower_type_expr(body)?;
-                self.env.pop_scope();
-                Ok(self.arena.alloc(Ty::ModArrow {
-                    param_name: Some(name),
-                    param_stamp: p_stamp,
-                    sig_id,
-                    codomain: cod_ty,
-                }))
+                self.lower_mod_arrow_type_expr(name, sig_ty, body, node.span)
             }
             TypeExpr::Constr { args, path } => self.lower_type_constr(&args, &path, node.span),
             TypeExpr::Object { fields, open_row } => {
@@ -854,6 +963,96 @@ impl<'a> TypeChecker<'a> {
                 Err(self.extension_error(name.as_str(), &payload, node.span))
             }
         }
+    }
+
+    /// Lowers a value arrow type `label:domain -> codomain` (enforcing OCaml `5.5` on polymorphic parameters).
+    ///
+    /// # Arguments
+    /// * `label` - Parameter label (`Nolabel`, `Labelled`, or `Optional`).
+    /// * `domain` - Domain [`TypeExprId`].
+    /// * `codomain` - Codomain [`TypeExprId`].
+    /// * `span` - Enclosing [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Lowered [`Ty::Arrow`] [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on sub-expression lowering or OCaml `< 5.5` polymorphic parameter rejection.
+    fn lower_arrow_type_expr(
+        &mut self,
+        label: ParamLabel,
+        domain: TypeExprId,
+        codomain: TypeExprId,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        let dom_ty = self.lower_type_expr(domain)?;
+        if self
+            .arena
+            .repr(dom_ty)
+            .ok()
+            .and_then(|r| self.arena.get(r).ok())
+            .is_some_and(|t| matches!(t, Ty::Poly(_)))
+        {
+            self.require_standard(
+                olang_types::OcamlStandard::V5_5,
+                "polymorphic function parameters",
+                span,
+            )?;
+        }
+        let cod_ty = self.lower_type_expr(codomain)?;
+        let final_dom = if let ParamLabel::Optional(_) = &label {
+            self.arena.alloc(Ty::Constr {
+                stamp: builtin_stamps::OPTION,
+                display_name: String::from("option"),
+                args: vec![dom_ty],
+            })
+        } else {
+            dom_ty
+        };
+        Ok(self.arena.alloc(Ty::Arrow {
+            label,
+            domain: final_dom,
+            codomain: cod_ty,
+        }))
+    }
+
+    /// Lowers an OCaml `5.5` modular explicit arrow `(module M : S) -> body`.
+    ///
+    /// # Arguments
+    /// * `name` - Bound module parameter [`UpperIdent`].
+    /// * `sig_ty` - Parameter signature [`olang_types::compiler::ModTypeId`].
+    /// * `body` - Result [`TypeExprId`].
+    /// * `span` - Enclosing [`SourceSpan`].
+    ///
+    /// # Returns
+    /// Lowered [`Ty::ModArrow`] [`TypeId`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError`] on OCaml `< 5.5` standard rejection or signature error.
+    fn lower_mod_arrow_type_expr(
+        &mut self,
+        name: UpperIdent,
+        sig_ty: olang_types::compiler::ModTypeId,
+        body: TypeExprId,
+        span: SourceSpan,
+    ) -> OlangResult<TypeId> {
+        self.require_standard(
+            olang_types::OcamlStandard::V5_5,
+            "modular explicits `(module M : S) -> ...`",
+            span,
+        )?;
+        let sig_id = check_mod_type(self, sig_ty)?;
+        let p_stamp = self.arena.fresh_stamp();
+        self.env.push_scope();
+        self.env.insert_module(name.as_str(), p_stamp, sig_id, None);
+        let cod_ty = self.lower_type_expr(body)?;
+        self.env.pop_scope();
+        Ok(self.arena.alloc(Ty::ModArrow {
+            param_name: Some(name),
+            param_stamp: p_stamp,
+            sig_id,
+            codomain: cod_ty,
+        }))
     }
 
     /// Lowers a `#cls` class-row abbreviation [`TypeExpr::ClassPath`].
@@ -957,6 +1156,13 @@ impl<'a> TypeChecker<'a> {
         let (stamp, raw_disp) =
             self.env
                 .resolve_type_stamp(self.arena, path, self.source_map, span, self.symbols)?;
+        if stamp == builtin_stamps::IARRAY {
+            self.require_standard(
+                olang_types::OcamlStandard::V5_4,
+                "immutable `'a iarray` type",
+                span,
+            )?;
+        }
         self.check_and_emit_item_alerts(
             Namespace::Type,
             path.module_path.as_ref(),
@@ -2134,7 +2340,9 @@ impl<'a> TypeChecker<'a> {
                 Ok(None)
             }
             FuncParam::Module { name, sig_ty } => {
+                let mt_span = self.ast.get(*sig_ty)?.span;
                 let sid = check_mod_type(self, *sig_ty)?;
+                self.check_module_param_era(*sig_ty, sid, None, mt_span)?;
                 if let Some(uname) = name {
                     let p_stamp = self.arena.fresh_stamp();
                     self.env.insert_module(uname.as_str(), p_stamp, sid, None);
@@ -2360,7 +2568,7 @@ impl<'a> TypeChecker<'a> {
                 self.check_pattern(ex_pat, exn_ty, None)
             }
             Pattern::Effect { eff_pat, cont_pat } => {
-                check_effect_arm_pattern(self, eff_pat, cont_pat, scrutinee_ty)
+                check_effect_arm_pattern(self, eff_pat, cont_pat, scrutinee_ty, node.span)
             }
             Pattern::Open { module_path, pat } => {
                 self.check_open_pattern(&module_path, pat, scrutinee_ty, inline_fields, node.span)
@@ -2520,6 +2728,11 @@ impl<'a> TypeChecker<'a> {
         let annot_ty = self.lower_type_expr(ty)?;
         let root_annot = self.arena.repr(annot_ty)?;
         if matches!(self.arena.get(root_annot)?, Ty::Poly(_)) {
+            self.require_standard(
+                olang_types::OcamlStandard::V5_5,
+                "polymorphic function parameters",
+                span,
+            )?;
             return self.check_pattern(pat, annot_ty, inline_fields);
         }
         let site = span_to_site(self.source_map, span);
@@ -2620,6 +2833,11 @@ impl<'a> TypeChecker<'a> {
         inline_fields: Option<&[FieldInfo]>,
         span: SourceSpan,
     ) -> OlangResult<PatBindings> {
+        self.require_standard(
+            olang_types::OcamlStandard::V5_2,
+            "local open patterns `M.(...)`",
+            span,
+        )?;
         let (_, sig_id, mod_disp) = self.env.resolve_mod_path(
             self.arena,
             module_path,
@@ -2722,7 +2940,14 @@ impl<'a> TypeChecker<'a> {
         span: SourceSpan,
     ) -> OlangResult<PatBindings> {
         let is_iarr = match ak {
-            olang_syntax::ast::ArrayKind::ImmutableIarray => true,
+            olang_syntax::ast::ArrayKind::ImmutableIarray => {
+                self.require_standard(
+                    olang_types::OcamlStandard::V5_4,
+                    "immutable `iarray` patterns",
+                    span,
+                )?;
+                true
+            }
             olang_syntax::ast::ArrayKind::MutableOrInferred => {
                 expected_head_is_iarray(self, Some(scrutinee_ty))?
             }
@@ -3872,6 +4097,7 @@ impl<'a> TypeChecker<'a> {
                         name: name.clone(),
                         stamp: p_stamp,
                         sig_id: sid,
+                        mod_type_id: *sig_ty,
                     });
                 }
                 FuncParam::Val {
@@ -3902,7 +4128,7 @@ impl<'a> TypeChecker<'a> {
         let body_res = self.check_expr(body, cur_expected);
         self.in_tail_position = prev_tail;
         let body_ty = body_res?;
-        self.finish_params_and_body(body_ty, steps, param_syms)
+        self.finish_params_and_body(body_ty, steps, param_syms, span)
     }
 
     /// Type-checks and binds a single [`FuncParam::Val`] parameter, emitting `W16` if unerasable.
@@ -3986,17 +4212,19 @@ impl<'a> TypeChecker<'a> {
     /// * `body_ty` - Inferred body [`TypeId`].
     /// * `steps` - Ordered [`ParamArrowStep`]s collected from left to right.
     /// * `param_syms` - Bound parameter [`BoundVarSymbol`] records.
+    /// * `span` - Enclosing function [`SourceSpan`].
     ///
     /// # Returns
     /// Reconstructed [`Ty::Arrow`] / [`Ty::ModArrow`] spine [`TypeId`].
     ///
     /// # Errors
-    /// Returns [`OlangError`] if `W27` is promoted to a fatal warning-error.
+    /// Returns [`OlangError`] if `W27` is promoted to a fatal warning-error or modular explicits violate `self.standard`.
     fn finish_params_and_body(
         &mut self,
         body_ty: TypeId,
         steps: Vec<ParamArrowStep>,
         param_syms: Vec<BoundVarSymbol>,
+        span: SourceSpan,
     ) -> OlangResult<TypeId> {
         for prec in param_syms {
             if !prec.name.starts_with('_') && !self.symbols.is_referenced(prec.sym) {
@@ -4023,12 +4251,16 @@ impl<'a> TypeChecker<'a> {
                     name,
                     stamp,
                     sig_id,
-                } => self.arena.alloc(Ty::ModArrow {
-                    param_name: name,
-                    param_stamp: stamp,
-                    sig_id,
-                    codomain: acc,
-                }),
+                    mod_type_id,
+                } => {
+                    self.check_module_param_era(mod_type_id, sig_id, Some(acc), span)?;
+                    self.arena.alloc(Ty::ModArrow {
+                        param_name: name,
+                        param_stamp: stamp,
+                        sig_id,
+                        codomain: acc,
+                    })
+                }
             };
         }
         Ok(acc)
@@ -4136,14 +4368,16 @@ impl<'a> TypeChecker<'a> {
                 ands,
                 body,
             } => self.check_let_op_expr(let_op, first, ands, *body, span),
-            Expr::LetLocalItem { item, body } => check_let_local_item(self, item, *body, expected),
+            Expr::LetLocalItem { item, body } => {
+                check_let_local_item(self, item, *body, expected, span)
+            }
             Expr::Function(fn_expr) => self.check_function_expr(fn_expr, expected, span),
             Expr::Apply { func, args } => self.check_apply_expr(*func, args, span),
             Expr::Match { scrutinee, arms } => {
                 self.check_match_expr(*scrutinee, arms, expected, span)
             }
             Expr::Try { body, arms } => self.check_try_expr(*body, arms, expected, span),
-            Expr::Tuple(items) => self.check_tuple_expr(items, expected),
+            Expr::Tuple(items) => self.check_tuple_expr(items, expected, span),
             Expr::Construct { ctor, arg } => self.check_construct_expr(ctor, *arg, expected, span),
             Expr::PolyVariant { tag, arg } => {
                 self.check_poly_variant_expr(tag.as_str(), *arg, span)
@@ -6153,17 +6387,22 @@ impl<'a> TypeChecker<'a> {
     /// # Arguments
     /// * `items` - Tuple element `(Option<LabelIdent>, ExprId)` slice.
     /// * `expected` - Optional expected [`TypeId`].
+    /// * `span` - Tuple expression [`SourceSpan`].
     ///
     /// # Returns
     /// [`Ty::Tuple`] [`TypeId`].
     ///
     /// # Errors
-    /// Returns [`OlangError`] on element type errors.
+    /// Returns [`OlangError`] on element type errors or labeled tuples under `< V5_4`.
     fn check_tuple_expr(
         &mut self,
         items: &[(Option<LabelIdent>, ExprId)],
         expected: Option<TypeId>,
+        span: SourceSpan,
     ) -> OlangResult<TypeId> {
+        if items.iter().any(|(lbl, _)| lbl.is_some()) {
+            self.require_standard(olang_types::OcamlStandard::V5_4, "labeled tuples", span)?;
+        }
         let exp_slots = if let Some(exp) = expected {
             let root = self.arena.repr(exp)?;
             if let Ty::Tuple(s) = self.arena.get(root)?.clone()
@@ -7284,6 +7523,8 @@ enum ParamArrowStep {
         stamp: StampId,
         /// Parameter [`crate::types::SigId`].
         sig_id: crate::types::SigId,
+        /// Surface [`olang_types::compiler::ModTypeId`] annotation.
+        mod_type_id: olang_types::compiler::ModTypeId,
     },
 }
 

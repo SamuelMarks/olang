@@ -1667,6 +1667,36 @@ impl Parser {
     /// Returns [`olang_error::OlangError::Syntax`] on missing `]`.
     fn parse_list_expr(&mut self, start: olang_types::span::SourceSpan) -> OlangResult<ExprId> {
         let _ = self.bump();
+        if self.eat_if(|k| matches!(k, TokenKind::ColonColon)) {
+            let _ = self.expect_if(|k| matches!(k, TokenKind::RBracket), "']'")?;
+            let span = self.join_span(start);
+            return Ok(self.arena.alloc(
+                Expr::Array {
+                    kind: ArrayKind::ImmutableIarray,
+                    elems: Vec::new(),
+                },
+                span,
+            ));
+        }
+        if self.eat_if(|k| matches!(k, TokenKind::Colon)) {
+            let mut elems = Vec::new();
+            while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Colon) {
+                elems.push(self.parse_no_seq_expr()?);
+                if !self.eat_if(|k| matches!(k, TokenKind::Semi)) {
+                    break;
+                }
+            }
+            let _ = self.expect_if(|k| matches!(k, TokenKind::Colon), "':' before ']'")?;
+            let _ = self.expect_if(|k| matches!(k, TokenKind::RBracket), "']'")?;
+            let span = self.join_span(start);
+            return Ok(self.arena.alloc(
+                Expr::Array {
+                    kind: ArrayKind::ImmutableIarray,
+                    elems,
+                },
+                span,
+            ));
+        }
         let mut elems = Vec::new();
         while !matches!(self.peek(), TokenKind::RBracket) {
             elems.push(self.parse_no_seq_expr()?);

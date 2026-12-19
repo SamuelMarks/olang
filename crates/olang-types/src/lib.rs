@@ -26,8 +26,8 @@ pub mod wasm;
 pub use compiler::{
     AllocPlacement, ArrayStorageKind, ArtifactExtensionPolicy, ArtifactNamingConvention,
     BoundsCheckMode, CCompilerFlavor, EffectFusionKind, GcLeafStatus, LlvmCallingConv,
-    MsvcCrtLinkage, NativeLinkerFlavor, ObjectContainerFormat, PackModulePrefix, PgoMode,
-    ScalarEqHint, StaticArchiverFlavor, TargetAbiEnv, TargetArchFamily, TargetCpuPolicy,
+    MsvcCrtLinkage, NativeLinkerFlavor, ObjectContainerFormat, OcamlStandard, PackModulePrefix,
+    PgoMode, ScalarEqHint, StaticArchiverFlavor, TargetAbiEnv, TargetArchFamily, TargetCpuPolicy,
 };
 pub use modes::{VmFuelTracker, VmStepFuel};
 pub use ocaml_abi::{ArbitraryRootBitmap, CAbiBlockTag};

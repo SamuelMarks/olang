@@ -15,16 +15,31 @@ pub mod engine;
 pub mod ffi;
 /// Strongly typed JSON request, response, diagnostic, and `.ocmi` artifact protocol types.
 pub mod protocol;
+/// Passglass showcase compiler, VM runner, and [`olang_bc::TimeTravelDebugger`] bridge.
+pub mod showcase;
 
 pub use engine::{
     execute_frontend_json_bytes, execute_frontend_request, execute_frontend_request_with_fs,
 };
 pub use ffi::{
-    FRONTEND_WASM_VERSION, MAX_FFI_ALLOC_BYTES, olang_fe_alloc, olang_fe_free,
-    olang_fe_response_len, olang_fe_response_ptr, olang_fe_run_json_ptr, olang_fe_version_len,
-    olang_fe_version_ptr,
+    FRONTEND_WASM_VERSION, MAX_FFI_ALLOC_BYTES, PASSGLASS_ABI_VERSION, olang_fe_alloc,
+    olang_fe_free, olang_fe_response_len, olang_fe_response_ptr, olang_fe_run_json_ptr,
+    olang_fe_version_len, olang_fe_version_ptr, passglass_abi_version, passglass_alloc,
+    passglass_compile_json, passglass_debug_json, passglass_free, passglass_result_len,
+    passglass_result_ptr, passglass_run_json,
 };
 pub use protocol::{
     CompiledCmiArtifact, FrontendWasmRequest, FrontendWasmResponse, StdlibMode, WasmCompletionItem,
     WasmDiagnostic, WasmDiagnosticSeverity, WasmFrontendPhase, WasmHoverInfo, WasmResponseStatus,
+};
+pub use showcase::{
+    CorrelatedLineSpan, DEFAULT_PASSGLASS_RUN_FUEL, DebugStartMode, DebugTypedVariable,
+    DebugVarScope, EvaluatedBinding, InferredBindingType, MAX_DEBUG_SESSIONS,
+    PassglassCompileRequest, PassglassCompileResponse, PassglassDebugCommand,
+    PassglassDebugRequest, PassglassDebugResponse, PassglassLineRange, PassglassRunRequest,
+    PassglassRunResponse, PassglassStackFrame, ShowcaseAsmTarget, clear_passglass_debug_sessions,
+    execute_passglass_compile_json_bytes, execute_passglass_compile_request,
+    execute_passglass_debug_json_bytes, execute_passglass_debug_request,
+    execute_passglass_run_json_bytes, execute_passglass_run_request,
+    start_debug_session_with_capacity,
 };

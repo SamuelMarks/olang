@@ -2055,3 +2055,61 @@ fn phase1a_vm_fuel_and_typestates_cover_all_branches() -> OlangResult<()> {
     verify_zst_marker!(PluginInitializedState);
     Ok(())
 }
+
+/// Covers all 6 [`olang_types::OcamlStandard`] variants, tokens, version helpers, and stdlib era mappings.
+///
+/// # Errors
+/// Returns [`OlangError`] on any assertion failure.
+#[test]
+fn ocaml_standard_tokens_ordering_and_stdlib_eras_cover_all_branches() -> OlangResult<()> {
+    use olang_types::OcamlStandard;
+    use std::hash::{Hash as _, Hasher as _};
+
+    check(
+        OcamlStandard::default() == OcamlStandard::V5_5,
+        "OcamlStandard::default is V5_5",
+    )?;
+
+    let expected = [
+        (OcamlStandard::V5_0, "ocaml5.0", "5.0", "OCaml 5.0", 0_u8),
+        (OcamlStandard::V5_1, "ocaml5.1", "5.1", "OCaml 5.1", 1_u8),
+        (OcamlStandard::V5_2, "ocaml5.2", "5.2", "OCaml 5.2", 2_u8),
+        (OcamlStandard::V5_3, "ocaml5.3", "5.3", "OCaml 5.3", 3_u8),
+        (OcamlStandard::V5_4, "ocaml5.4", "5.4", "OCaml 5.4", 4_u8),
+        (OcamlStandard::V5_5, "ocaml5.5", "5.5", "OCaml 5.5", 5_u8),
+    ];
+    for (idx, (std_ver, tok, short_tok, disp, minor)) in expected.into_iter().enumerate() {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std_ver.hash(&mut hasher);
+        let _ = hasher.finish();
+        check(
+            OcamlStandard::ALL.get(idx) == Some(&std_ver)
+                && OcamlStandard::parse_token(tok)? == std_ver
+                && OcamlStandard::parse_token(short_tok)? == std_ver
+                && std_ver.as_token() == tok
+                && std_ver.to_string() == tok
+                && std_ver.display_version() == disp
+                && std_ver.minor_version() == minor
+                && std_ver == clone_val(&std_ver)
+                && !format!("{std_ver:?}").is_empty()
+                && std_ver.supports(std_ver)
+                && std_ver.supports(OcamlStandard::V5_0),
+            "OcamlStandard per-variant roundtrip",
+        )?;
+    }
+    check(
+        OcamlStandard::parse_token(" 5.5.2 ")? == OcamlStandard::V5_5
+            && OcamlStandard::parse_token("OCAML5.5.2")? == OcamlStandard::V5_5
+            && OcamlStandard::parse_token("ocaml4.14").is_err()
+            && !OcamlStandard::V5_0.supports(OcamlStandard::V5_1)
+            && OcamlStandard::V5_0 < OcamlStandard::V5_5
+            && OcamlStandard::stdlib_module_min_standard("List") == OcamlStandard::V5_0
+            && OcamlStandard::stdlib_module_min_standard("Type") == OcamlStandard::V5_1
+            && OcamlStandard::stdlib_module_min_standard("Dynarray") == OcamlStandard::V5_2
+            && OcamlStandard::stdlib_module_min_standard("Iarray") == OcamlStandard::V5_4
+            && OcamlStandard::stdlib_module_min_standard("Pair") == OcamlStandard::V5_4
+            && OcamlStandard::stdlib_module_min_standard("Pqueue") == OcamlStandard::V5_4
+            && OcamlStandard::stdlib_module_min_standard("Repr") == OcamlStandard::V5_5,
+        "OcamlStandard aliases, rejection, ordering, and stdlib eras",
+    )
+}

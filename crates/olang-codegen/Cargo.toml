@@ -9,11 +9,13 @@ publish.workspace = true
 description = "LLVM 23 native target backend, frame-pointer configuration, DWARF metadata, and .ocmx emitter"
 
 [dependencies]
-mlir-sys.workspace = true
 olang-error.workspace = true
 olang-mlir.workspace = true
 olang-ports.workspace = true
 olang-types.workspace = true
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+mlir-sys.workspace = true
 
 [lints]
 workspace = true

@@ -20,32 +20,40 @@ pub mod mlir_parser;
 /// Low-level `oml` write-barrier, young-allocation, and leaf-safepoint passes.
 pub mod oml_passes;
 /// `oml -> llvm` dialect conversion, inline bump allocation, frametables, and tail-call preservation.
+#[cfg(not(target_arch = "wasm32"))]
 pub mod oml_to_llvm;
+/// Pure-Rust MLIR, LLVM IR, `.wat`/`.wasm`, `x86_64`, and `AArch64` showcase emitter.
+pub mod showcase_emit;
 /// Non-escaping mutable `ref` SROA promotion (`hloml-sroa-refs`) and dead-block simplification.
 pub mod sroa_refs;
 
 use olang_error::OlangResult;
+#[cfg(not(target_arch = "wasm32"))]
+use olang_mlir::PersistentMlirSession;
 use olang_mlir::{
-    DialectsRegistered, MlirBackendPort, MlirEngine, PersistentMlirSession, VerifiedMlirText,
-    builder::MlirModuleSpec,
+    DialectsRegistered, MlirBackendPort, MlirEngine, VerifiedMlirText, builder::MlirModuleSpec,
 };
 pub use olang_types::compiler::GcRootLoweringMode;
-use olang_types::{compiler::OptPassPipeline, paths::MlirSourcePath};
+#[cfg(not(target_arch = "wasm32"))]
+use olang_types::compiler::OptPassPipeline;
+use olang_types::paths::MlirSourcePath;
 
+#[cfg(not(target_arch = "wasm32"))]
+use crate::hloml_passes::canonicalize_hloml;
+#[cfg(not(target_arch = "wasm32"))]
+pub use crate::oml_to_llvm::{convert_oml_to_llvm_in_memory, convert_oml_to_llvm_with_builder};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::oml_to_llvm::{
+    convert_oml_to_llvm_verified, convert_oml_to_llvm_verified_with_mode, sanitize_frametable_unit,
+};
 use crate::{
-    hloml_passes::{canonicalize_hloml, optimize_hloml},
-    hloml_to_oml::convert_hloml_to_oml,
-    mlir_parser::parse_verified_mlir_to_spec,
-    oml_passes::optimize_oml,
-    oml_to_llvm::{
-        convert_oml_to_llvm_verified, convert_oml_to_llvm_verified_with_mode,
-        sanitize_frametable_unit,
-    },
+    hloml_passes::optimize_hloml, hloml_to_oml::convert_hloml_to_oml,
+    mlir_parser::parse_verified_mlir_to_spec, oml_passes::optimize_oml,
 };
 pub use crate::{
     hloml_passes::{optimize_hloml_for_oml, stack_alloc_locals},
     oml_passes::{compute_gc_leaf_set, elide_provable_float_array_bounds},
-    oml_to_llvm::{convert_oml_to_llvm_in_memory, convert_oml_to_llvm_with_builder},
+    showcase_emit::{ShowcaseTargetArtifacts, lower_hloml_spec_to_showcase_artifacts},
 };
 
 /// Returns the canonical crate identifier for `olang-lower-oml`.
@@ -124,6 +132,7 @@ pub fn lower_hloml_spec_with_stack_alloc(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on MLIR parse, pass conversion, or dialect verification failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn run_opt_pipeline(
     pipeline: OptPassPipeline,
     unit_label: &str,
@@ -242,6 +251,7 @@ pub fn lower_hloml_spec_to_oml(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on IRDL registration, lowering, or verification failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lower_hloml_spec_to_llvm_dialect(
     unit_name: &str,
     hloml_spec: &MlirModuleSpec,
@@ -269,6 +279,7 @@ pub fn lower_hloml_spec_to_llvm_dialect(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on IRDL registration, lowering, or verification failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lower_hloml_spec_to_llvm_dialect_with_mode(
     unit_name: &str,
     hloml_spec: &MlirModuleSpec,
@@ -297,6 +308,7 @@ pub fn lower_hloml_spec_to_llvm_dialect_with_mode(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on lowering or MLIR verification failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lower_hloml_spec_to_llvm_in_memory<'c>(
     unit_name: &str,
     hloml_spec: &MlirModuleSpec,
@@ -324,6 +336,7 @@ pub fn lower_hloml_spec_to_llvm_in_memory<'c>(
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] on lowering or MLIR verification failure.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn lower_hloml_spec_to_llvm_in_memory_with_mode<'c>(
     unit_name: &str,
     hloml_spec: &MlirModuleSpec,

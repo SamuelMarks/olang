@@ -3257,3 +3257,18 @@ pub fn optimize_oml(module: &MlirModuleSpec) -> MlirModuleSpec {
     let s3 = prune_leaf_safepoints(&s2);
     sink_tail_returns(&s3)
 }
+
+/// Compact showcase `oml` pass pipeline for freestanding `wasm32-unknown-unknown` builds.
+///
+/// Sinks tail-call return blocks for direct `return_call`/`musttail`/`jmp`/`b` emission.
+///
+/// # Arguments
+/// * `module` - Input `oml` [`MlirModuleSpec`].
+///
+/// # Returns
+/// Optimized `oml` [`MlirModuleSpec`].
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+#[must_use]
+pub(crate) fn optimize_oml_showcase_wasm(module: &MlirModuleSpec) -> MlirModuleSpec {
+    sink_tail_returns(module)
+}

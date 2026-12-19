@@ -421,6 +421,10 @@ pub struct LexicalEnv {
     next_open_id: u32,
     /// Set of `open_id`s whose bindings have been referenced at least once.
     used_open_ids: BTreeSet<u32>,
+    /// Active OCaml 5.x language and standard library target era enforced on external `Stdlib` modules.
+    standard: olang_types::OcamlStandard,
+    /// Canonical [`StampId`]s of preloaded prelude and `-I`/`-H` `.ocmi` modules subject to `Stdlib` era gates.
+    preloaded_stdlib_stamps: BTreeSet<StampId>,
 }
 
 impl LexicalEnv {
@@ -514,6 +518,64 @@ impl LexicalEnv {
     /// * `mode` - [`HiddenLookupMode`] (`Enabled` vs `Disabled`).
     pub const fn set_hidden_lookup_mode(&mut self, mode: HiddenLookupMode) {
         self.hidden_lookup_enabled = matches!(mode, HiddenLookupMode::Enabled);
+    }
+
+    /// Returns the active [`olang_types::OcamlStandard`] enforced when resolving `Stdlib` modules.
+    ///
+    /// # Returns
+    /// Configured [`olang_types::OcamlStandard`] target era.
+    #[must_use]
+    pub const fn standard(&self) -> olang_types::OcamlStandard {
+        self.standard
+    }
+
+    /// Updates the active [`olang_types::OcamlStandard`] enforced when resolving `Stdlib` modules.
+    ///
+    /// # Arguments
+    /// * `standard` - Target [`olang_types::OcamlStandard`] era (`V5_0`..`V5_5`).
+    pub const fn set_standard(&mut self, standard: olang_types::OcamlStandard) {
+        self.standard = standard;
+    }
+
+    /// Snapshots all currently registered root and `-H` hidden module [`StampId`]s as preloaded
+    /// external `Stdlib` candidates subject to [`Self::standard`] era gating.
+    pub fn snapshot_preloaded_stdlib_stamps(&mut self) {
+        for &(stamp, _, _) in self.root.modules.values() {
+            self.preloaded_stdlib_stamps.insert(stamp);
+        }
+        for &(stamp, _) in self.hidden_modules.values() {
+            self.preloaded_stdlib_stamps.insert(stamp);
+        }
+    }
+
+    /// Verifies that `module_name` was introduced on or before [`Self::standard`].
+    ///
+    /// # Arguments
+    /// * `module_name` - Capitalized `Stdlib` module identifier (`"Dynarray"`, `"Iarray"`, etc.).
+    /// * `source_map` - [`SourceMap`] used to resolve diagnostic coordinates.
+    /// * `span` - [`SourceSpan`] of the module reference.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::UnsupportedOcamlStandard`] if `module_name` postdates [`Self::standard`].
+    fn check_stdlib_module_era(
+        &self,
+        module_name: &str,
+        source_map: &SourceMap,
+        span: SourceSpan,
+    ) -> OlangResult<()> {
+        let min_std = olang_types::OcamlStandard::stdlib_module_min_standard(module_name);
+        if !self.standard.supports(min_std) {
+            let loc = source_map.resolve_offset(span.start());
+            return Err(OlangError::UnsupportedOcamlStandard {
+                file: loc.file,
+                line: loc.line.get(),
+                column: loc.column.get(),
+                feature: format!("Stdlib module `{module_name}`"),
+                required_standard: min_std.as_token(),
+                active_standard: self.standard.as_token(),
+            });
+        }
+        Ok(())
     }
 
     /// Attaches `[@@deprecated]` / `[@@alert]` metadata to `(ns, name)` in the innermost scope.
@@ -1177,6 +1239,9 @@ impl LexicalEnv {
             }
         }
         if let Some((stamp, sig_id, sym_opt, oid_opt)) = found_mod {
+            if sym_opt.is_none() && self.preloaded_stdlib_stamps.contains(&stamp) {
+                self.check_stdlib_module_era(lookup_key, source_map, span)?;
+            }
             if let Some(oid) = oid_opt {
                 self.used_open_ids.insert(oid);
             }
@@ -1193,6 +1258,7 @@ impl LexicalEnv {
             arena.activate_cmi_module(lookup_key)?;
             return Ok((stamp, sig_id, ident.to_owned()));
         }
+        self.check_stdlib_module_era(lookup_key, source_map, span)?;
         Err(name_err(
             source_map,
             span,
@@ -1299,8 +1365,11 @@ impl LexicalEnv {
                 self.resolve_mod_ident(arena, u.as_str(), source_map, span, symbols)
             }
             ModPath::Dot(parent, sub) => {
-                let (_, parent_sig, parent_name) =
+                let (parent_stamp, parent_sig, parent_name) =
                     self.resolve_mod_path(arena, parent, source_map, span, symbols)?;
+                if parent_name == "Stdlib" && self.preloaded_stdlib_stamps.contains(&parent_stamp) {
+                    self.check_stdlib_module_era(sub.as_str(), source_map, span)?;
+                }
                 let SemSig::Structure(body) = arena.get_sig(parent_sig)?.clone() else {
                     return Err(name_err(
                         source_map,
@@ -2458,6 +2527,7 @@ pub fn bootstrap_prelude(arena: &mut TypeArena, env: &mut LexicalEnv) {
     register_effect_module(arena, env, prims.exn);
     register_atomic_and_domain_modules(arena, env, prims);
     register_container_stdlib_modules(arena, env, prims);
+    env.snapshot_preloaded_stdlib_stamps();
 }
 
 /// Registers built-in parameterized types (`option`, `result`, `list`, `array`, `iarray`, `ref`, `lazy_t`).

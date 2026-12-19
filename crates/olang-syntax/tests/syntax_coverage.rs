@@ -631,3 +631,97 @@ fn spaced_colon_arrow_labels_in_types_and_class_types_cover_all_branches() -> Ol
     }
     Ok(())
 }
+
+/// Covers `OcamlStandard` UTF-8 identifier gating (`< V5_3` vs `>= V5_3`) and `[: ... :]` / `[::]` iarray parsing.
+///
+/// # Errors
+/// Returns [`OlangError`] if standard gating or bracket-colon iarray parsing misbehaves.
+#[test]
+fn ocaml_standard_utf8_ident_gates_and_bracket_colon_iarray_literals_cover_all_branches()
+-> OlangResult<()> {
+    use olang_syntax::parser::{parse_implementation_for_standard, parse_interface_for_standard};
+    use olang_types::OcamlStandard;
+
+    let ml = Path::new("std_gate.ml");
+    let mli = Path::new("std_gate.mli");
+
+    // Rich ASCII tokens + UTF-8 inside comments and strings must succeed even in OCaml 5.0.
+    let ascii_with_utf8_str = concat!(
+        "(* café comment *)\n",
+        "let x_1 = \"café\" and _ = 42 and b = 1.5 and c = 'z' in x_1\n",
+    );
+    let _ = parse_implementation_for_standard(ml, ascii_with_utf8_str, OcamlStandard::V5_0)?;
+    let _ = parse_interface_for_standard(mli, "(* café *) val x : string\n", OcamlStandard::V5_0)?;
+
+    // Every identifier-bearing TokenKind with non-ASCII UTF-8 must fail in 5.0..5.2 and parse in 5.3..5.5.
+    let utf8_snippets = [
+        "let café = 1\n",
+        "module Café = struct end\n",
+        "let f ~café:x = x\n",
+        "let f ~café = café\n",
+        "let f ?café:(x = 1) = x\n",
+        "let f ?café = café\n",
+        "let v = `café\n",
+        "type 'café box = 'café list\n",
+    ];
+    for std in [
+        OcamlStandard::V5_0,
+        OcamlStandard::V5_1,
+        OcamlStandard::V5_2,
+    ] {
+        for snippet in utf8_snippets {
+            let res = parse_implementation_for_standard(ml, snippet, std);
+            check(
+                matches!(res, Err(OlangError::UnsupportedOcamlStandard { .. })),
+                "UTF-8 extended identifier must fail prior to OCaml 5.3",
+            )?;
+        }
+        let mli_res = parse_interface_for_standard(mli, "val café : int\n", std);
+        check(
+            matches!(mli_res, Err(OlangError::UnsupportedOcamlStandard { .. })),
+            "UTF-8 identifier in .mli must fail prior to OCaml 5.3",
+        )?;
+    }
+    for std in [
+        OcamlStandard::V5_3,
+        OcamlStandard::V5_4,
+        OcamlStandard::V5_5,
+    ] {
+        for snippet in utf8_snippets {
+            let _ = parse_implementation_for_standard(ml, snippet, std)?;
+        }
+        let _ = parse_interface_for_standard(mli, "val café : int\n", std)?;
+    }
+
+    // OCaml 5.4 `[::]` and `[: ... :]` immutable array expressions and patterns.
+    let iarr_ok = concat!(
+        "let e0 = [::]\n",
+        "let e1 = [: :]\n",
+        "let e2 = [: 1 :]\n",
+        "let e3 = [: 1; 2; :]\n",
+        "let m x = match x with\n",
+        "  | [::] -> 0\n",
+        "  | [: :] -> 1\n",
+        "  | [: a :] -> a\n",
+        "  | [: a; b; :] -> a + b\n",
+        "  | _ -> -1\n",
+    );
+    let _ = parse_implementation_for_standard(ml, iarr_ok, OcamlStandard::V5_4)?;
+
+    for bad_iarr in [
+        "let _ = [:: 1]",
+        "let _ = [: 1 ]",
+        "let _ = [: 1 : 2]",
+        "let _ = [: ) :]",
+        "let f x = match x with [:: 1 -> 0",
+        "let f x = match x with [: 1 ] -> 0",
+        "let f x = match x with [: 1 : 2 -> 0",
+        "let f x = match x with [: ) :] -> 0",
+    ] {
+        check(
+            parse_implementation_for_standard(ml, bad_iarr, OcamlStandard::V5_5).is_err(),
+            "malformed bracket-colon iarray literal or pattern must fail",
+        )?;
+    }
+    Ok(())
+}

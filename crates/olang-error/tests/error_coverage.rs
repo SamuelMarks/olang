@@ -1059,3 +1059,29 @@ fn dynlink_error_kinds_and_phase1a_variants_cover_all_branches() -> OlangResult<
         "OlangError::FatalAlert compiler diagnostic",
     )
 }
+
+/// Verifies `OlangError::UnsupportedOcamlStandard` display, debug, and compiler diagnostic formatting.
+///
+/// # Errors
+/// Returns [`OlangError`] if formatting assertions fail.
+#[test]
+fn unsupported_ocaml_standard_variant_formats_cleanly() -> OlangResult<()> {
+    let std_err = OlangError::UnsupportedOcamlStandard {
+        file: PathBuf::from("era.ml"),
+        line: 4,
+        column: 9,
+        feature: String::from("labeled tuple"),
+        required_standard: "ocaml5.4",
+        active_standard: "ocaml5.2",
+    };
+    check(
+        !std_err.to_string().is_empty()
+            && !format!("{std_err:?}").is_empty()
+            && std_err.source().is_none()
+            && std_err
+                .format_compiler_diagnostic()
+                .unwrap_or_default()
+                .contains("labeled tuple requires ocaml5.4 (active target standard: ocaml5.2)"),
+        "OlangError::UnsupportedOcamlStandard compiler diagnostic",
+    )
+}

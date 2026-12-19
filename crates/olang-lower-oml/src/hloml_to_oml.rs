@@ -23,7 +23,9 @@ use olang_mlir::{
 };
 use olang_types::{BoundsCheckMode, ScalarEqHint, ocaml_abi::BlockTag};
 
-use crate::{hloml_passes::find_attr, oml_to_llvm::sanitize_frametable_unit};
+use crate::{
+    hloml_passes::find_attr, showcase_emit::sanitize_unit_symbol as sanitize_frametable_unit,
+};
 
 /// Standard OCaml `Object_tag` (`248`) used for extensible exception and effect constructor slots `[name_str, oo_id]`.
 const OBJECT_SLOT_TAG: i64 = 248;
@@ -1279,6 +1281,7 @@ fn emit_exn_or_eff_packet(
 
 /// Closed sorted table of built-in `Stdlib` and `olang-rt` `caml_*` runtime primitives routed
 /// through `@olang_rt_stdlib_prim` (excluding direct C-ABI symbols and third-party FFI stubs).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 const ROUTED_STDLIB_CAML_PRIMS: &[&str] = &[
     "caml_acos_float",
     "caml_acosh_float",
@@ -1721,7 +1724,14 @@ const ROUTED_STDLIB_CAML_PRIMS: &[&str] = &[
 /// # Returns
 /// `true` for `%...` intrinsics and built-in `Stdlib` `caml_*` primitives in [`ROUTED_STDLIB_CAML_PRIMS`].
 fn is_routed_stdlib_prim(prim: &str) -> bool {
-    prim.starts_with('%') || ROUTED_STDLIB_CAML_PRIMS.binary_search(&prim).is_ok()
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        prim.starts_with('%') || ROUTED_STDLIB_CAML_PRIMS.binary_search(&prim).is_ok()
+    }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    {
+        prim.starts_with('%') || prim.starts_with("caml_")
+    }
 }
 
 /// Emits zero-checked and `Int.min_int / -1`-safe 63-bit integer `/` or `mod`, raising
@@ -4030,6 +4040,7 @@ fn lower_external_call_op(
     if try_lower_inline_builtin_prim(state, fb, &prim, operands, results) {
         return;
     }
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     if try_lower_boxed_word_prim(state, fb, &prim, operands, results) {
         return;
     }
@@ -4059,24 +4070,59 @@ fn lower_external_call_op(
     );
     let (wasm_attrs, has_wasm_import) = collect_wasm_import_call_attrs(attrs, is_noalloc);
     let c_ptr = emit_symbol_c_ptr(fb, &prim);
-    let abi_opt = inline_abi_sig
-        .as_deref()
-        .or_else(|| match find_attr(attrs, "abi_sig") {
-            Some(MlirAttr::Str(s)) => Some(s.as_str()),
-            _ => None,
-        });
-    if let Some(abi_sig) = abi_opt {
-        lower_unboxed_c_call(
-            state,
-            fb,
-            c_ptr,
-            operands,
-            results,
-            abi_sig,
-            (wasm_attrs, has_wasm_import, is_noalloc),
-        );
-        return;
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    {
+        let abi_opt = inline_abi_sig
+            .as_deref()
+            .or_else(|| match find_attr(attrs, "abi_sig") {
+                Some(MlirAttr::Str(s)) => Some(s.as_str()),
+                _ => None,
+            });
+        if let Some(abi_sig) = abi_opt {
+            lower_unboxed_c_call(
+                state,
+                fb,
+                c_ptr,
+                operands,
+                results,
+                abi_sig,
+                (wasm_attrs, has_wasm_import, is_noalloc),
+            );
+            return;
+        }
     }
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    let _ = inline_abi_sig;
+    emit_generic_c_call_op(
+        state,
+        fb,
+        c_ptr,
+        operands,
+        results,
+        (wasm_attrs, has_wasm_import, is_noalloc),
+    );
+}
+
+/// Emits a generic `oml.c_call_noalloc` or `oml.c_call_gc` operation once intrinsic fast-paths fall through.
+///
+/// # Arguments
+/// * `state` - Mutable [`FnLowerState`].
+/// * `fb` - Active [`FunctionBuilder`].
+/// * `c_ptr` - Target symbol pointer [`SsaVal`].
+/// * `operands` - Source `hloml` operand slice.
+/// * `results` - Destination result slice.
+/// * `call_flags` - `(wasm_attrs, has_wasm_import, is_noalloc)` tuple.
+fn emit_generic_c_call_op(
+    state: &mut FnLowerState,
+    fb: &mut FunctionBuilder,
+    c_ptr: SsaVal,
+    operands: &[SsaVal],
+    results: &[SsaVal],
+    call_flags: (Vec<(String, MlirAttr)>, bool, bool),
+) {
+    let (wasm_attrs, has_wasm_import, is_noalloc) = call_flags;
+    let domain = state.domain;
+    let val_ty = MlirType::Oml(OmlType::Value);
     if is_noalloc || has_wasm_import {
         let mut ops = Vec::with_capacity(operands.len().saturating_add(1));
         ops.push(c_ptr);
@@ -4123,6 +4169,7 @@ fn lower_external_call_op(
 ///
 /// # Returns
 /// Lowered `oml.c_call_noalloc` operand vector starting with `c_ptr`.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn unbox_c_call_operands(
     state: &FnLowerState,
     fb: &mut FunctionBuilder,
@@ -4183,6 +4230,7 @@ fn unbox_c_call_operands(
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `ops` - Mutable `oml.c_call_noalloc` operand vector (`[c_ptr, arg0, ...]`).
 /// * `call_attrs` - Mutable attribute vector receiving `c_arg_tys` when heterogeneous.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn homogenize_c_call_noalloc_operands(
     fb: &mut FunctionBuilder,
     ops: &mut [SsaVal],
@@ -4228,6 +4276,7 @@ fn homogenize_c_call_noalloc_operands(
 /// * `results` - Source `hloml` result slice.
 /// * `abi_sig` - Encoded `"arg0,arg1,...->ret"` C/Wasm ABI descriptor.
 /// * `call_ctx` - `(forwarded_wasm_attrs, has_wasm_import, is_noalloc)` tuple.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn lower_unboxed_c_call(
     state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
@@ -4289,6 +4338,7 @@ fn lower_unboxed_c_call(
 ///
 /// # Returns
 /// Boxed or tagged OCaml [`SsaVal`].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn box_unboxed_c_call_return(
     domain: SsaVal,
     fb: &mut FunctionBuilder,
@@ -4373,6 +4423,7 @@ fn box_unboxed_c_call_return(
 ///
 /// # Returns
 /// Computed 64-bit quotient or remainder [`SsaVal`].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn emit_boxed_div_mod_i64(
     state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
@@ -4492,6 +4543,7 @@ fn try_lower_direct_io_prim(
             state.bind_res_typed(fb, results, out);
             true
         }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
         "caml_hash" if operands.len() == 4 => {
             emit_inline_caml_hash_op(state, fb, operands, results);
             true
@@ -4509,6 +4561,7 @@ fn try_lower_direct_io_prim(
 ///
 /// # Returns
 /// Updated zero-extended 32-bit Murmur3 accumulator (`i64` with bits `32..63 == 0`).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn emit_murmur3_mix32_lane(fb: &mut FunctionBuilder, h_u32: SsaVal, k_u32: SsaVal) -> SsaVal {
     let mask32 = fb.arith_const_i64(0xFFFF_FFFF);
     let c1 = fb.arith_const_i64(0xcc9e_2d51);
@@ -4544,6 +4597,7 @@ fn emit_murmur3_mix32_lane(fb: &mut FunctionBuilder, h_u32: SsaVal, k_u32: SsaVa
 /// * `fb` - Active [`FunctionBuilder`].
 /// * `operands` - `[count, limit, seed, obj]` operand slice.
 /// * `results` - Destination result slice.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn emit_inline_caml_hash_op(
     state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
@@ -4636,6 +4690,7 @@ fn emit_inline_caml_hash_op(
 ///
 /// # Returns
 /// `true` when `prim` was handled as a `%int32_*`, `%int64_*`, or `%nativeint_*` intrinsic.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn try_lower_boxed_word_prim(
     state: &mut FnLowerState,
     fb: &mut FunctionBuilder,
