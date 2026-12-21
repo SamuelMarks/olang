@@ -699,11 +699,11 @@ fn exercise_channel_64_and_marshal_io(path_s: i64) -> OlangResult<()> {
 /// # Errors
 /// Returns [`OlangError`] on failure.
 fn exercise_bigarray_external_c_malloc_provenance() -> OlangResult<()> {
-    // SAFETY: Testing `release_ba_buffer_by_origin` on null + `libc::malloc` + `Borrowed`.
+    // SAFETY: Testing `release_ba_buffer_by_origin` on null + `caml_stat_alloc` + `Borrowed`.
     unsafe {
         release_ba_buffer_by_origin(ptr::null_mut(), BaBufferOrigin::Borrowed);
-        let raw_c1 = libc::malloc(32);
-        check(!raw_c1.is_null(), "libc::malloc 1")?;
+        let raw_c1 = olang_rt::ffi::caml_stat_alloc(32);
+        check(!raw_c1.is_null(), "caml_stat_alloc 1")?;
         release_ba_buffer_by_origin(raw_c1, BaBufferOrigin::ExternalCMalloc);
         let mut stack_byte = 0_u8;
         release_ba_buffer_by_origin(
@@ -711,12 +711,12 @@ fn exercise_bigarray_external_c_malloc_provenance() -> OlangResult<()> {
             BaBufferOrigin::Borrowed,
         );
 
-        // Unproxied `CAML_BA_MANAGED` wrapping `libc::malloc` buffer swept by `Gc.full_major`:
-        let raw_c2 = libc::malloc(64);
+        // Unproxied `CAML_BA_MANAGED` wrapping C `malloc`/`caml_stat_alloc` buffer swept by `Gc.full_major`:
+        let raw_c2 = olang_rt::ffi::caml_stat_alloc(64);
         let _ba_c_unproxied = caml_ba_alloc_dims_slice(0x03 | CAML_BA_MANAGED, raw_c2, &[64])?;
 
-        // Proxied `CAML_BA_MANAGED` wrapping `libc::malloc` buffer shared across two `sub` views:
-        let raw_c3 = libc::malloc(64);
+        // Proxied `CAML_BA_MANAGED` wrapping C `malloc`/`caml_stat_alloc` buffer shared across two `sub` views:
+        let raw_c3 = olang_rt::ffi::caml_stat_alloc(64);
         let ba_c_parent = caml_ba_alloc_dims_slice(0x03 | CAML_BA_MANAGED, raw_c3, &[64])?;
         let _sub1 = call_prim(
             "caml_ba_sub",

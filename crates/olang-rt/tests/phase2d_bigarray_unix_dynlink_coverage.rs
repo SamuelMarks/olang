@@ -439,6 +439,47 @@ fn exercise_posix_and_win32_mmap_port_releases() -> OlangResult<()> {
     )
 }
 
+/// Exercises `UnmapViewOfFile` inside [`olang_rt::ffi::bigarray::unmap_registered_or_os_region`] on Windows.
+///
+/// # Errors
+/// Returns [`OlangError`] if anonymous Win32 section mapping fails.
+#[cfg(windows)]
+fn exercise_live_win32_unmap_view_of_file() -> OlangResult<()> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        /// Creates or opens a named or unnamed file mapping object for a specified file.
+        fn CreateFileMappingW(
+            h_file: *mut c_void,
+            lp_file_mapping_attributes: *const c_void,
+            fl_protect: u32,
+            dw_maximum_size_high: u32,
+            dw_maximum_size_low: u32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        /// Maps a view of a file mapping into the address space of a calling process.
+        fn MapViewOfFile(
+            h_file_mapping_object: *mut c_void,
+            dw_desired_access: u32,
+            dw_file_offset_high: u32,
+            dw_file_offset_low: u32,
+            dw_number_of_bytes_to_map: usize,
+        ) -> *mut c_void;
+        /// Closes an open Win32 object handle.
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+    // SAFETY: Mapping a 64-byte anonymous pagefile section and unmapping via `unmap_registered_or_os_region`.
+    unsafe {
+        let invalid_handle = ptr::without_provenance_mut::<c_void>(usize::MAX);
+        let h_map = CreateFileMappingW(invalid_handle, ptr::null(), 0x04, 0, 64, ptr::null());
+        check(!h_map.is_null(), "Win32 CreateFileMappingW succeeded")?;
+        let view = MapViewOfFile(h_map, 0x0002, 0, 0, 64);
+        let _ = CloseHandle(h_map);
+        check(!view.is_null(), "Win32 MapViewOfFile succeeded")?;
+        unmap_registered_or_os_region(view, 64);
+    }
+    Ok(())
+}
+
 /// Exercises live `Unix.map_file` `munmap` finalization and `Bigarray` access/slice/reshape dispatchers.
 ///
 /// # Errors
@@ -476,6 +517,8 @@ fn exercise_live_unix_map_file_and_bigarray_ops() -> OlangResult<()> {
         // SAFETY: Finalizing live `Unix.map_file` Bigarray triggers real `libc::munmap`.
         unsafe { bigarray_finalize(ba_raw) };
     }
+    #[cfg(windows)]
+    exercise_live_win32_unmap_view_of_file()?;
 
     let mat = call_prim(
         "caml_ba_create",
@@ -3456,9 +3499,52 @@ fn exercise_global_dynlink_host_loader() -> OlangResult<()> {
         )?;
         exercise_live_compiled_c_plugin_sections(adapter)?;
     }
+    #[cfg(windows)]
+    exercise_live_win32_host_dynlib(&ops)?;
     let _ = HostDynamicLibraryAdapter::with_ops(ops);
     set_dynlink_policy(DynlinkPolicyConfig::default());
     Ok(())
+}
+
+/// Exercises `LoadLibraryW`, `GetProcAddress`, `host_raw_sections`, and `FreeLibrary` on Windows.
+///
+/// # Arguments
+/// * `ops` - [`HostDynlibOps`] function table.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[cfg(windows)]
+fn exercise_live_win32_host_dynlib(ops: &HostDynlibOps) -> OlangResult<()> {
+    let sys_lib = Path::new("kernel32.dll");
+    let adapter = global_host_dynlib_adapter();
+    check(
+        adapter
+            .open_library(
+                Path::new("__no_such_dll_olang_999__.dll"),
+                DynlibSymbolVisibility::LocalPrivate,
+            )
+            .is_err()
+            && (ops.raw_close)(0).is_err(),
+        "Win32 LoadLibraryW missing DLL and FreeLibrary null handle error",
+    )?;
+    let h = adapter.open_library(sys_lib, DynlibSymbolVisibility::LocalPrivate)?;
+    check(
+        (ops.raw_symbol)(h.raw(), "bad\0sym").is_err()
+            && adapter.lookup_symbol(h, "GetCurrentProcessId").is_ok()
+            && adapter.lookup_symbol(h, "__no_such_sym_999__").is_err()
+            && adapter.loaded_sections(h).is_ok(),
+        "Win32 HostDynamicLibraryAdapter open/symbol/sections",
+    )?;
+    adapter.close_library(h)?;
+    let stage1 = RawPluginPath::new(adapter, sys_lib, DynlibSymbolVisibility::GlobalPublic);
+    let stage4 = stage1
+        .open_and_verify()?
+        .register_sections()
+        .run_initializers()?;
+    check(
+        stage4.loaded_units().is_empty(),
+        "Win32 live RawPluginPath::open_and_verify & run_initializers",
+    )
 }
 
 /// Compiles a tiny 1-function C shared library exporting `__olang_plugin_init` and loads it via

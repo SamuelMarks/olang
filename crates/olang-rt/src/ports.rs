@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use olang_error::{OlangError, OlangResult};
 
 /// Default virtual memory page alignment in bytes (`4096`).
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 const DEFAULT_PAGE_ALIGN: usize = 4096;
 
 /// Validated aligned memory arena descriptor returned by an [`OsMemoryPort`].
@@ -214,6 +214,8 @@ mod win32_mem {
     pub(super) const PAGE_NOACCESS: u32 = 0x01;
     /// Win32 `PAGE_READWRITE` protection flag (`0x04`).
     pub(super) const PAGE_READWRITE: u32 = 0x04;
+    /// Win32 `PAGE_GUARD` one-shot guard protection modifier (`0x0100`).
+    pub(super) const PAGE_GUARD: u32 = 0x0100;
     /// Standard Win32 `VirtualAlloc` reservation granularity in bytes (`64 KiB`).
     pub(super) const WIN32_ALLOC_GRANULARITY: usize = 65_536;
 
@@ -294,32 +296,59 @@ pub(crate) fn win32_host_page_size() -> usize {
     usize::try_from(info.dw_page_size).unwrap_or(4096).max(4096)
 }
 
-/// Updates Win32 page protection on `[base_ptr .. base_ptr + byte_len)`.
+/// Updates Win32 page protection on a 4-page fiber guard zone `[base_ptr .. base_ptr + byte_len)`.
+///
+/// When `allow_rw == 0`, installs `[PAGE_NOACCESS (1p) | PAGE_READWRITE (2p) | PAGE_READWRITE | PAGE_GUARD (1p)]`
+/// so hitting the top guard page clears `PAGE_GUARD` in the NT kernel and leaves `12 KiB` of writable
+/// user-mode stack headroom for `KiUserExceptionDispatcher` and `win32_stack_overflow_veh`.
 ///
 /// # Arguments
 /// * `base_ptr` - Page-aligned committed virtual address.
-/// * `byte_len` - Region length in bytes.
-/// * `allow_rw` - `0` for `PAGE_NOACCESS` guard page, non-zero for `PAGE_READWRITE`.
+/// * `byte_len` - Region length in bytes (`4 * dwPageSize`).
+/// * `allow_rw` - `0` to arm the 4-page fiber guard zone, non-zero to restore `PAGE_READWRITE`.
 ///
 /// # Safety
 /// Caller must ensure `[base_ptr .. base_ptr + byte_len)` is a committed virtual memory range.
 #[cfg(windows)]
 pub(crate) unsafe fn win32_protect_pages(base_ptr: *mut u8, byte_len: usize, allow_rw: u8) {
-    let prot_flag = if allow_rw == 0 {
-        win32_mem::PAGE_NOACCESS
-    } else {
-        win32_mem::PAGE_READWRITE
-    };
     let mut old_prot: u32 = 0;
-    // SAFETY: Caller guarantees `[base_ptr .. base_ptr + byte_len)` is committed.
-    let _ = unsafe {
-        win32_mem::VirtualProtect(
-            base_ptr.cast::<core::ffi::c_void>(),
-            byte_len,
-            prot_flag,
-            &raw mut old_prot,
-        )
-    };
+    if allow_rw == 0 {
+        let page = byte_len >> 2;
+        let mid_len = page.saturating_mul(2);
+        // SAFETY: Caller guarantees `[base_ptr .. base_ptr + 4 * page)` is committed inside `arena`.
+        unsafe {
+            let _ = win32_mem::VirtualProtect(
+                base_ptr.cast::<core::ffi::c_void>(),
+                page,
+                win32_mem::PAGE_NOACCESS,
+                &raw mut old_prot,
+            );
+            let _ = win32_mem::VirtualProtect(
+                base_ptr.add(page).cast::<core::ffi::c_void>(),
+                mid_len,
+                win32_mem::PAGE_READWRITE,
+                &raw mut old_prot,
+            );
+            let _ = win32_mem::VirtualProtect(
+                base_ptr
+                    .add(page.saturating_mul(3))
+                    .cast::<core::ffi::c_void>(),
+                page,
+                win32_mem::PAGE_READWRITE | win32_mem::PAGE_GUARD,
+                &raw mut old_prot,
+            );
+        }
+    } else {
+        // SAFETY: Caller guarantees `[base_ptr .. base_ptr + byte_len)` is committed.
+        let _ = unsafe {
+            win32_mem::VirtualProtect(
+                base_ptr.cast::<core::ffi::c_void>(),
+                byte_len,
+                win32_mem::PAGE_READWRITE,
+                &raw mut old_prot,
+            )
+        };
+    }
 }
 
 /// Validates requested arena `byte_len` and power-of-two `align`.
@@ -2663,10 +2692,7 @@ impl DomainThreadingSupport {
 static WASM_MULTICORE_THREADS_ENABLED: AtomicBool = AtomicBool::new(false);
 
 /// Enables process-wide `Domain.spawn` multicore support for `wasm32-wasip1-threads` binaries.
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 pub extern "C" fn olang_rt_enable_wasm_multicore_threads() {
     WASM_MULTICORE_THREADS_ENABLED.store(true, Ordering::Release);
 }

@@ -6,7 +6,9 @@
 //! SPEC: specs/07-domains-atomics-and-memory-model.md, specs/08-runtime-representation-and-ffi.md
 
 use std::collections::BTreeSet;
-use std::ffi::{CString, c_int, c_void};
+#[cfg(unix)]
+use std::ffi::c_int;
+use std::ffi::{CString, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};

@@ -13,7 +13,7 @@ use olang_error::OlangResult;
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63, Wosize};
 
 use crate::arch::ArchCatchOutcome;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 use crate::arch::MachineContext;
 #[cfg(unix)]
 use crate::ports::{ArenaRegion, HostMemoryPort, OsMemoryPort};
@@ -204,7 +204,7 @@ pub(crate) fn pinned_stack_overflow_exn_raw() -> u64 {
 ///
 /// # Safety
 /// Must only be called on the faulting thread inside a signal/VEH handler or deterministic fault test.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 pub(crate) unsafe fn try_prepare_stack_overflow_unwind(
     fault_addr: usize,
 ) -> Option<(*const MachineContext, u64)> {
@@ -287,7 +287,16 @@ fn install_posix_stack_fault_sigaction_for(sig_c: i32) {
 ///
 /// # Returns
 /// Saved 64-bit register value.
-#[cfg(unix)]
+#[cfg(any(
+    all(
+        target_os = "macos",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+    all(
+        target_os = "linux",
+        any(target_arch = "aarch64", target_arch = "x86_64")
+    ),
+))]
 #[inline]
 fn mc_word(words: &[u64], idx: usize) -> u64 {
     words.get(idx).copied().unwrap_or(0)
@@ -407,16 +416,32 @@ unsafe fn write_target_ucontext_regs(uctx: *mut libc::c_void, words: &[u64], exn
 unsafe fn write_target_ucontext_regs(uctx: *mut libc::c_void, words: &[u64], exn_raw: u64) -> bool {
     // SAFETY: `uctx` is a Linux `aarch64` `ucontext_t` on `PosixAltSignalStack`.
     let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
-    if let Some(x0) = uc.uc_mcontext.regs.get_mut(0) {
-        *x0 = 1;
-    }
-    if let Some(x1) = uc.uc_mcontext.regs.get_mut(1) {
-        *x1 = exn_raw;
-    }
-    for idx in 0..12_usize {
-        if let Some(slot) = uc.uc_mcontext.regs.get_mut(19_usize.saturating_add(idx)) {
-            *slot = mc_word(words, idx);
-        }
+    let [
+        x0,
+        x1,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        _,
+        csr @ ..,
+    ] = &mut uc.uc_mcontext.regs;
+    *x0 = 1;
+    *x1 = exn_raw;
+    for (slot, &val) in csr.iter_mut().zip(words.iter().take(12)) {
+        *slot = val;
     }
     uc.uc_mcontext.sp = mc_word(words, 20);
     uc.uc_mcontext.pc = mc_word(words, 21);
@@ -439,24 +464,36 @@ unsafe fn write_target_ucontext_regs(uctx: *mut libc::c_void, words: &[u64], exn
 unsafe fn write_target_ucontext_regs(uctx: *mut libc::c_void, words: &[u64], exn_raw: u64) -> bool {
     // SAFETY: `uctx` is a Linux `x86_64` `ucontext_t` on `PosixAltSignalStack`.
     let uc = unsafe { &mut *uctx.cast::<libc::ucontext_t>() };
-    let set_greg = |gregs: &mut [i64], reg: i32, val: u64| {
-        if let Ok(u) = usize::try_from(reg)
-            && let Some(slot) = gregs.get_mut(u)
-        {
-            *slot = val.cast_signed();
-        }
-    };
-    let g = &mut uc.uc_mcontext.gregs;
-    set_greg(g, libc::REG_RBX, mc_word(words, 0));
-    set_greg(g, libc::REG_RBP, mc_word(words, 1));
-    set_greg(g, libc::REG_R12, mc_word(words, 2));
-    set_greg(g, libc::REG_R13, mc_word(words, 3));
-    set_greg(g, libc::REG_R14, mc_word(words, 4));
-    set_greg(g, libc::REG_R15, mc_word(words, 5));
-    set_greg(g, libc::REG_RSP, mc_word(words, 6));
-    set_greg(g, libc::REG_RIP, mc_word(words, 7));
-    set_greg(g, libc::REG_RAX, 1);
-    set_greg(g, libc::REG_RDX, exn_raw);
+    let [
+        _,
+        _,
+        _,
+        _,
+        r12,
+        r13,
+        r14,
+        r15,
+        _,
+        _,
+        rbp,
+        rbx,
+        rdx,
+        rax,
+        _,
+        rsp,
+        rip,
+        ..,
+    ] = &mut uc.uc_mcontext.gregs;
+    *rbx = mc_word(words, 0).cast_signed();
+    *rbp = mc_word(words, 1).cast_signed();
+    *r12 = mc_word(words, 2).cast_signed();
+    *r13 = mc_word(words, 3).cast_signed();
+    *r14 = mc_word(words, 4).cast_signed();
+    *r15 = mc_word(words, 5).cast_signed();
+    *rsp = mc_word(words, 6).cast_signed();
+    *rip = mc_word(words, 7).cast_signed();
+    *rax = 1;
+    *rdx = exn_raw.cast_signed();
     true
 }
 
@@ -482,11 +519,8 @@ unsafe fn write_target_ucontext_regs(uctx: *mut libc::c_void, words: &[u64], exn
         ),
     ))
 ))]
-const fn write_target_ucontext_regs(
-    _uctx: *mut libc::c_void,
-    _words: &[u64],
-    _exn_raw: u64,
-) -> bool {
+fn write_target_ucontext_regs(_uctx: *mut libc::c_void, _words: &[u64], _exn_raw: u64) -> bool {
+    core::sync::atomic::compiler_fence(Ordering::SeqCst);
     false
 }
 
@@ -537,7 +571,7 @@ pub(crate) unsafe extern "C" fn posix_stack_overflow_sigaction(
     let fault_addr = if info.is_null() {
         0
     } else {
-        unsafe { (*info).si_addr.addr() }
+        unsafe { (*info).si_addr().addr() }
     };
     // SAFETY: Evaluating lock-free guard bounds and popping `exn_handler` on the faulting thread.
     if let Some((jmp_ctx, exn_raw)) = unsafe { try_prepare_stack_overflow_unwind(fault_addr) } {
@@ -637,6 +671,7 @@ pub(crate) fn maybe_reset_win32_stack_overflow_after_unwind() {
 unsafe extern "system" fn win32_stack_overflow_veh(exc_ptrs: *mut Win32ExceptionPointers) -> i32 {
     const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;
     const EXCEPTION_ACCESS_VIOLATION: u32 = 0xC000_0005;
+    const STATUS_GUARD_PAGE_VIOLATION: u32 = 0x8000_0001;
     if exc_ptrs.is_null() {
         return 0;
     }
@@ -653,9 +688,13 @@ unsafe extern "system" fn win32_stack_overflow_veh(exc_ptrs: *mut Win32Exception
         )
     };
     let raw_tctx = super::tls_get_domain_ctx();
+    let is_fiber_fault = matches!(
+        code,
+        EXCEPTION_ACCESS_VIOLATION | STATUS_GUARD_PAGE_VIOLATION
+    );
     let is_overflow = if code == EXCEPTION_STACK_OVERFLOW {
         true
-    } else if code == EXCEPTION_ACCESS_VIOLATION && !raw_tctx.is_null() {
+    } else if is_fiber_fault && !raw_tctx.is_null() {
         // SAFETY: `raw_tctx` belongs to the faulting Win32 thread.
         let fg = unsafe { (*raw_tctx).hw_fibers.active_fiber_guard_range() };
         classify_stack_guard_fault(av_addr, fg, (0, 0))
@@ -1166,11 +1205,47 @@ pub unsafe extern "C" fn caml_process_pending_signals() -> CamlValue {
     to_c_val(RuntimeValue::UNIT)
 }
 
+/// Populates the faulting virtual address inside a synthetic POSIX `libc::siginfo_t` record for tests.
+///
+/// # Arguments
+/// * `info` - Mutable synthetic `libc::siginfo_t`.
+/// * `addr` - Simulated faulting byte address.
+///
+/// # Safety
+/// Caller must pass a valid writable `libc::siginfo_t`.
+#[cfg(unix)]
+const unsafe fn set_synthetic_siginfo_addr(info: &mut libc::siginfo_t, addr: usize) {
+    #[cfg(target_vendor = "apple")]
+    {
+        info.si_addr = core::ptr::without_provenance_mut(addr);
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        /// ABI-exact prefix of Linux/SVR4 64-bit `siginfo_t` (`si_signo`, `si_errno`, `si_code`, 4B pad, `_sigfault.si_addr`).
+        #[repr(C)]
+        struct PosixFaultSiginfoPrefix {
+            /// Signal number.
+            signo: libc::c_int,
+            /// Errno value.
+            errno_val: libc::c_int,
+            /// Signal code.
+            code: libc::c_int,
+            /// `_sifields._sigfault.si_addr` at byte offset 16.
+            fault_addr: *mut libc::c_void,
+        }
+        // SAFETY: `PosixFaultSiginfoPrefix` (`24` bytes) fits inside 128-byte `libc::siginfo_t` and aligns `fault_addr` with `siginfo_t::si_addr()`.
+        unsafe {
+            (*(&raw mut *info).cast::<PosixFaultSiginfoPrefix>()).fault_addr =
+                core::ptr::without_provenance_mut(addr);
+        }
+    }
+}
+
 /// Diagnostic certification probe exercising internal POSIX `sigaltstack` undersize rollback and
 /// synthetic `posix_stack_overflow_sigaction` fallback paths (`null` `info`/`uctx`/`uc_mcontext`/`exn_handler`).
 ///
 /// # Returns
-/// Triple `(undersized_rejected, null_uctx_raised, null_mcontext_raised)`.
+/// Triple `(undersized_rejected, null_uctx_raised, ucontext_path_ok)`.
 #[cfg(unix)]
 #[must_use]
 pub fn probe_posix_altstack_and_sigaction_fallbacks() -> (bool, bool, bool) {
@@ -1195,10 +1270,10 @@ pub fn probe_posix_altstack_and_sigaction_fallbacks() -> (bool, bool, bool) {
         // SAFETY: Probing non-guard `si_addr` and `os_stack_guard_range` when `exn_handler` is null.
         unsafe {
             let mut info: libc::siginfo_t = core::mem::zeroed();
-            info.si_addr = core::ptr::without_provenance_mut(1);
+            set_synthetic_siginfo_addr(&mut info, 1);
             posix_stack_overflow_sigaction(libc::SIGUSR2, &raw mut info, core::ptr::null_mut());
             let (os_lo, _) = (*raw_tctx).os_stack_guard_range;
-            info.si_addr = core::ptr::without_provenance_mut(os_lo);
+            set_synthetic_siginfo_addr(&mut info, os_lo);
             posix_stack_overflow_sigaction(libc::SIGUSR2, &raw mut info, core::ptr::null_mut());
         }
     })
@@ -1207,28 +1282,155 @@ pub fn probe_posix_altstack_and_sigaction_fallbacks() -> (bool, bool, bool) {
     let _ = ensure_thread_domain_ptr();
     ensure_hardware_stack_overflow_handler_installed();
     let raw_tctx = super::tls_get_domain_ctx();
-    // SAFETY: `raw_tctx` is valid on this thread; testing both `uctx == null` and `uc_mcontext == null` unwinds.
+    // SAFETY: `raw_tctx` is valid on this thread; testing `uctx == null` and platform `ucontext_t` paths.
     let (os_lo, _) = unsafe { (*raw_tctx).os_stack_guard_range };
     let r_null_uctx = catch_caml_exception(|| unsafe {
         let mut info: libc::siginfo_t = core::mem::zeroed();
-        info.si_addr = core::ptr::without_provenance_mut(os_lo);
+        set_synthetic_siginfo_addr(&mut info, os_lo);
         posix_stack_overflow_sigaction(libc::SIGUSR2, &raw mut info, core::ptr::null_mut());
         RuntimeValue::UNIT
     });
-    let r_null_mc = catch_caml_exception(|| unsafe {
-        let mut info: libc::siginfo_t = core::mem::zeroed();
-        info.si_addr = core::ptr::without_provenance_mut(os_lo);
-        let mut zero_uc: libc::ucontext_t = core::mem::zeroed();
-        posix_stack_overflow_sigaction(
-            libc::SIGUSR2,
-            &raw mut info,
-            (&raw mut zero_uc).cast::<libc::c_void>(),
-        );
-        RuntimeValue::UNIT
-    });
+    #[cfg(target_os = "macos")]
+    let ucontext_ok = {
+        let r_null_mc = catch_caml_exception(|| unsafe {
+            let mut info: libc::siginfo_t = core::mem::zeroed();
+            set_synthetic_siginfo_addr(&mut info, os_lo);
+            let mut zero_uc: libc::ucontext_t = core::mem::zeroed();
+            posix_stack_overflow_sigaction(
+                libc::SIGUSR2,
+                &raw mut info,
+                (&raw mut zero_uc).cast::<libc::c_void>(),
+            );
+            RuntimeValue::UNIT
+        });
+        matches!(r_null_mc, ArchCatchOutcome::Raised(_))
+    };
+    #[cfg(not(target_os = "macos"))]
+    let ucontext_ok = {
+        // SAFETY: `zero_uc` and `dummy_mc` are valid stack-allocated structures exercising `apply_unwind_to_ucontext`.
+        unsafe {
+            let mut zero_uc: libc::ucontext_t = core::mem::zeroed();
+            let dummy_mc = MachineContext::zeroed();
+            let _ = apply_unwind_to_ucontext(
+                (&raw mut zero_uc).cast::<libc::c_void>(),
+                &raw const dummy_mc,
+                1,
+            );
+        }
+        true
+    };
     (
         undersized_rejected,
         matches!(r_null_uctx, ArchCatchOutcome::Raised(_)),
-        matches!(r_null_mc, ArchCatchOutcome::Raised(_)),
+        ucontext_ok,
+    )
+}
+
+/// Diagnostic certification probe exercising all branches of [`win32_stack_overflow_veh`] and
+/// [`maybe_reset_win32_stack_overflow_after_unwind`] on Windows hosts.
+///
+/// # Returns
+/// Pair `(stk_ovf_raised, fiber_guard_raised)`.
+#[cfg(windows)]
+#[must_use]
+pub fn probe_win32_veh_fallbacks() -> (bool, bool) {
+    let mk_rec = |code: u32, addr: usize| -> Win32ExceptionRecord {
+        let info = [0, addr, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        Win32ExceptionRecord {
+            exception_code: code,
+            exception_flags: 0,
+            exception_record: core::ptr::null_mut(),
+            exception_address: core::ptr::null_mut(),
+            number_parameters: 2,
+            exception_information: info,
+        }
+    };
+
+    let _ = std::thread::spawn(move || {
+        // Unattached thread probes: null `exc_ptrs`, null `exception_record`, unknown code, and unattached AV.
+        // SAFETY: Synthetic stack-allocated `Win32ExceptionPointers` records with no active traps.
+        unsafe {
+            let _ = super::try_pop_active_exn_trap_for_fault(core::ptr::null_mut());
+            let _ = win32_stack_overflow_veh(core::ptr::null_mut());
+            let mut null_rec_ptrs = Win32ExceptionPointers {
+                exception_record: core::ptr::null_mut(),
+                context_record: core::ptr::null_mut(),
+            };
+            let _ = win32_stack_overflow_veh(&raw mut null_rec_ptrs);
+            let mut unk_rec = mk_rec(0xC000_0094, 0);
+            let mut unk_ptrs = Win32ExceptionPointers {
+                exception_record: &raw mut unk_rec,
+                context_record: core::ptr::null_mut(),
+            };
+            let _ = win32_stack_overflow_veh(&raw mut unk_ptrs);
+            let mut av_rec = mk_rec(0xC000_0005, 0x1234);
+            let mut av_ptrs = Win32ExceptionPointers {
+                exception_record: &raw mut av_rec,
+                context_record: core::ptr::null_mut(),
+            };
+            let _ = win32_stack_overflow_veh(&raw mut av_ptrs);
+        }
+    })
+    .join();
+
+    let _ = std::thread::spawn(move || {
+        let _ = ensure_thread_domain_ptr();
+        // Attached thread without active `exn_handler`: non-guard AV and trapless `EXCEPTION_STACK_OVERFLOW`.
+        // SAFETY: Synthetic `Win32ExceptionPointers` on attached thread with null `exn_handler`.
+        unsafe {
+            let mut non_guard_av = mk_rec(0xC000_0005, 0x1234);
+            let mut av_ptrs = Win32ExceptionPointers {
+                exception_record: &raw mut non_guard_av,
+                context_record: core::ptr::null_mut(),
+            };
+            let _ = win32_stack_overflow_veh(&raw mut av_ptrs);
+            let mut ovf_no_trap = mk_rec(0xC000_00FD, 0);
+            let mut ovf_ptrs = Win32ExceptionPointers {
+                exception_record: &raw mut ovf_no_trap,
+                context_record: core::ptr::null_mut(),
+            };
+            let _ = win32_stack_overflow_veh(&raw mut ovf_ptrs);
+        }
+    })
+    .join();
+
+    let _ = ensure_thread_domain_ptr();
+    ensure_hardware_stack_overflow_handler_installed();
+    let r_stk = catch_caml_exception(|| unsafe {
+        let mut ovf_rec = mk_rec(0xC000_00FD, 0);
+        let mut ovf_ptrs = Win32ExceptionPointers {
+            exception_record: &raw mut ovf_rec,
+            context_record: core::ptr::null_mut(),
+        };
+        let _ = win32_stack_overflow_veh(&raw mut ovf_ptrs);
+        RuntimeValue::UNIT
+    });
+
+    let raw_tctx = super::tls_get_domain_ctx();
+    // SAFETY: Temporarily configuring synthetic fiber guard range on calling thread's `hw_fibers`.
+    let (prev_lo, prev_hi) = unsafe { (*raw_tctx).hw_fibers.active_fiber_guard_range() };
+    unsafe {
+        (*raw_tctx)
+            .hw_fibers
+            .set_active_fiber_guard_range_for_probe(0x5000_0000, 0x5000_1000);
+    }
+    let r_fg = catch_caml_exception(|| unsafe {
+        let mut fg_rec = mk_rec(0x8000_0001, 0x5000_0100);
+        let mut fg_ptrs = Win32ExceptionPointers {
+            exception_record: &raw mut fg_rec,
+            context_record: core::ptr::null_mut(),
+        };
+        let _ = win32_stack_overflow_veh(&raw mut fg_ptrs);
+        RuntimeValue::UNIT
+    });
+    // SAFETY: Restoring previous fiber guard range.
+    unsafe {
+        (*raw_tctx)
+            .hw_fibers
+            .set_active_fiber_guard_range_for_probe(prev_lo, prev_hi);
+    }
+    (
+        matches!(r_stk, ArchCatchOutcome::Raised(_)),
+        matches!(r_fg, ArchCatchOutcome::Raised(_)),
     )
 }

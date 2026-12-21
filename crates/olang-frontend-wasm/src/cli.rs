@@ -118,10 +118,10 @@ impl OlangCheckCommand {
     /// Validated [`OlangCheckCommand`].
     ///
     /// # Errors
-    /// Returns `(CliDiagnosticFormat, OlangError)` on invalid flags, bad extensions, or missing input.
+    /// Returns `(CliDiagnosticFormat, Box<OlangError>)` on invalid flags, bad extensions, or missing input.
     pub fn parse_with_format(
         raw_args: &[String],
-    ) -> Result<Self, (CliDiagnosticFormat, OlangError)> {
+    ) -> Result<Self, (CliDiagnosticFormat, Box<OlangError>)> {
         if raw_args.len() == 1 && raw_args.first().map(String::as_str) == Some("--version") {
             return Ok(Self::ShowVersion);
         }
@@ -141,27 +141,29 @@ impl OlangCheckCommand {
 
         while let Some(arg) = iter.next() {
             if arg == "-I" {
-                let dir = take_path_arg("-I", &mut iter).map_err(|e| (diag_format, e))?;
+                let dir = take_path_arg("-I", &mut iter).map_err(|e| (diag_format, Box::new(e)))?;
                 include_dirs.push(dir);
             } else if arg == "-o" {
-                let out = take_path_arg("-o", &mut iter).map_err(|e| (diag_format, e))?;
+                let out = take_path_arg("-o", &mut iter).map_err(|e| (diag_format, Box::new(e)))?;
                 output_path = Some(out);
             } else if arg == "--no-stdlib" {
                 stdlib_mode = StdlibMode::CorePreludeOnly;
             } else if arg == "--json-diagnostics" {
                 // Already recorded in `diag_format` pre-scan above.
             } else if arg.starts_with('-') {
-                phase = WasmFrontendPhase::from_cli_flag(arg).map_err(|e| (diag_format, e))?;
+                phase = WasmFrontendPhase::from_cli_flag(arg)
+                    .map_err(|e| (diag_format, Box::new(e)))?;
             } else if input_path.is_none() {
-                let _ = classify_virtual_source_path(arg).map_err(|e| (diag_format, e))?;
+                let _ =
+                    classify_virtual_source_path(arg).map_err(|e| (diag_format, Box::new(e)))?;
                 input_path = Some(PathBuf::from(arg));
             } else {
                 return Err((
                     diag_format,
-                    OlangError::CliUsage {
+                    Box::new(OlangError::CliUsage {
                         tool: "olang-check",
                         message: format!("unexpected extra input argument '{arg}'"),
-                    },
+                    }),
                 ));
             }
         }
@@ -169,10 +171,10 @@ impl OlangCheckCommand {
         let Some(validated_input) = input_path else {
             return Err((
                 diag_format,
-                OlangError::CliUsage {
+                Box::new(OlangError::CliUsage {
                     tool: "olang-check",
                     message: String::from("missing required .ml or .mli source file path"),
-                },
+                }),
             ));
         };
 
@@ -197,7 +199,7 @@ impl OlangCheckCommand {
     /// # Errors
     /// Returns [`OlangError`] on invalid flags, non-OCaml extensions, or missing source path.
     pub fn parse(raw_args: &[String]) -> OlangResult<Self> {
-        Self::parse_with_format(raw_args).map_err(|(_, err)| err)
+        Self::parse_with_format(raw_args).map_err(|(_, err)| *err)
     }
 }
 

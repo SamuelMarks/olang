@@ -1681,6 +1681,7 @@ extern "C" fn child_holding_young_in_hardware_csr(
         );
         p0.write(1555);
         let yb = core::mem::replace(&mut young_slot, 1);
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let perf_fn: unsafe extern "C" fn(*mut core::ffi::c_void, i64) -> i64 =
             olang_rt::ffi::runtime_ops::olang_rt_perform;
         #[cfg(target_arch = "aarch64")]
@@ -2309,6 +2310,7 @@ extern "C" fn child_holding_base_and_derived_on_fiber(
         let yb_masked = core::hint::black_box(yb ^ 0x5555_5555_5555_5555);
         let yd = yb.wrapping_add(8);
         let pc_slot = PERFORM_DERIVED_RET_PC.as_ptr();
+        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
         let perf_fn: unsafe extern "C" fn(*mut core::ffi::c_void, i64) -> i64 =
             olang_rt::ffi::runtime_ops::olang_rt_perform;
         #[cfg(target_arch = "aarch64")]
@@ -2365,7 +2367,7 @@ extern "C" fn child_holding_base_and_derived_on_fiber(
         };
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         let (out_b, out_d): (i64, i64) = {
-            let _ = (pc_slot, perf_fn);
+            let _ = pc_slot;
             let _ = olang_rt::ffi::runtime_ops::olang_rt_perform(core::ptr::null_mut(), eff);
             (yb, yd)
         };

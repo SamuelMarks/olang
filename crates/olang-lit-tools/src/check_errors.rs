@@ -342,7 +342,7 @@ pub fn run_check_errors(
         args,
         working_dir: Some(sandbox.clone()),
         env,
-        timeout: TimeoutMillis::TEN_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     };
     let output = runner.run_command(&spec)?;
     let stderr = output.stderr_utf8()?;

@@ -1054,18 +1054,19 @@ unsafe fn drive_wasm_main_with_asyncify(
     // SAFETY: Running initial root domain quantum on main domain `ds`.
     let mut outcome = unsafe { run_root_main_quantum(entry, ds) };
     loop {
-        // SAFETY: `arch_ptr` borrows the main domain's `HostFiberArchPort` for the lifetime of main.
-        if !unsafe { (*arch_ptr).wasm_has_vtable() } {
-            break;
-        }
-        // SAFETY: Direct top-level call to `asyncify_get_state`/`asyncify_stop_unwind` so Binaryen
-        // `--asyncify` unconditionally treats this function as the root coroutine driver.
+        // SAFETY: Direct top-level call to `asyncify_get_state`/`asyncify_stop_unwind` MUST run
+        // immediately after an unwinding quantum returns, before invoking any helper function,
+        // so Binaryen `--asyncify` exits unwinding state (`1` -> `0`) prior to stack/mutex queries.
         let unwound_sp = if unsafe { crate::arch::wasm_fiber::asyncify_get_state() } == 1 {
             unsafe { crate::arch::wasm_fiber::asyncify_stop_unwind() };
             Some(crate::arch::wasm_get_shadow_sp())
         } else {
             None
         };
+        // SAFETY: `arch_ptr` borrows the main domain's `HostFiberArchPort` for the lifetime of main.
+        if !unsafe { (*arch_ptr).wasm_has_vtable() } {
+            break;
+        }
         // SAFETY: Updating `active_ctx` and reading target stack/header on `arch_ptr`.
         let Some((target_sp, rewind_hdr, step)) =
             (unsafe { (*arch_ptr).wasm_prepare_next_step(&mut active_ctx, unwound_sp) })

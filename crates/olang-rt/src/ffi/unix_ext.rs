@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
-#[cfg(any(unix, windows))]
+#[cfg(unix)]
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2288,8 +2288,7 @@ fn micros_to_timeval(micros: u64) -> libc::timeval {
 #[cfg(unix)]
 fn timeval_to_micros(tv: &libc::timeval) -> u64 {
     let s = u64::try_from(tv.tv_sec).unwrap_or(0);
-    let us_i64: i64 = tv.tv_usec.into();
-    let us = u64::try_from(us_i64.max(0)).unwrap_or(0);
+    let us = u64::try_from(tv.tv_usec).unwrap_or(0);
     s.saturating_mul(1_000_000).saturating_add(us)
 }
 

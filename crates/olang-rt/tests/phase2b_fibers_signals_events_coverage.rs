@@ -28,11 +28,12 @@ use olang_rt::ffi::runtime_ops::{
     caml_runtime_events_start, caml_runtime_events_user_write, olang_rt_alloc_shr, olang_rt_apply4,
     olang_rt_c_call_gc, olang_rt_discontinue, olang_rt_perform,
 };
+#[cfg(unix)]
+use olang_rt::ffi::signals::probe_posix_altstack_and_sigaction_fallbacks;
 use olang_rt::ffi::signals::{
     caml_process_pending_signals, caml_record_signal, classify_stack_guard_fault,
     current_domain_alt_signal_stack_bytes, ensure_hardware_stack_overflow_handler_installed,
-    pending_signal_count_for_os_sig, probe_posix_altstack_and_sigaction_fallbacks,
-    record_os_signal_from_trampoline,
+    pending_signal_count_for_os_sig, record_os_signal_from_trampoline,
 };
 use olang_rt::ffi::{
     caml_acquire_runtime_system, caml_alloc_float_array, caml_alloc_initialized_string,
@@ -565,6 +566,11 @@ fn test_phase2b_hardware_stack_overflow_and_atomic_signals() -> OlangResult<()> 
         unsafe { caml_acquire_runtime_system() };
         check(unattached_bytes == 0, "unattached thread altstack == 0")?;
     }
+    #[cfg(not(unix))]
+    check(
+        current_domain_alt_signal_stack_bytes() == 0,
+        "non-Unix domain altstack == 0",
+    )?;
 
     // Pure classifier branch matrix:
     check(
@@ -1409,6 +1415,14 @@ fn exercise_arch_fast_apply_and_alloc_edges() -> OlangResult<()> {
         check(
             alt_rej && frame_null_ok && regs_null_ok,
             "POSIX sigaltstack rollback and sigaction null fallbacks",
+        )?;
+    }
+    #[cfg(windows)]
+    {
+        let (stk_ok, fg_ok) = olang_rt::ffi::signals::probe_win32_veh_fallbacks();
+        check(
+            stk_ok && fg_ok,
+            "Win32 VEH stack overflow and fiber guard fallbacks",
         )?;
     }
     Ok(())

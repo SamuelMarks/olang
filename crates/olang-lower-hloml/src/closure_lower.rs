@@ -2313,6 +2313,7 @@ fn maybe_register_single_direct_rec(
     }
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
     {
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         if let Some(proto) = protos.first() {
             let _ = &proto.sem_param_tys;
         }

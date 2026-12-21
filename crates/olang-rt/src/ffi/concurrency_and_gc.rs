@@ -577,19 +577,11 @@ fn collect_dirty_direct_shr_young_slots_in_nurseries<const S: usize>(
     }
 }
 
-/// Reads the active hardware frame pointer register (`x29` on `aarch64`, `rbp` on `x86_64`, `0` on Wasm).
-///
 /// Reads the caller's active hardware frame pointer (`x29` on `aarch64`, `rbp` on `x86_64`).
 ///
 /// # Returns
 /// Current frame pointer address as `usize`.
-#[cfg(all(
-    not(target_family = "wasm"),
-    not(any(
-        windows,
-        all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
-    ))
-))]
+#[cfg(any(target_vendor = "apple", all(unix, target_arch = "x86_64")))]
 #[inline]
 fn current_frame_pointer() -> usize {
     let fp: usize;
@@ -614,13 +606,7 @@ fn current_frame_pointer() -> usize {
 ///
 /// # Safety
 /// Caller must ensure `ranges[0]`, if present, spans a readable pinned stack segment.
-#[cfg(all(
-    not(target_family = "wasm"),
-    not(any(
-        windows,
-        all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
-    ))
-))]
+#[cfg(any(target_vendor = "apple", all(unix, target_arch = "x86_64")))]
 unsafe fn maybe_narrow_active_range(
     frametables: &FrametableRegistry,
     ranges: &mut [(usize, usize)],
@@ -631,7 +617,7 @@ unsafe fn maybe_narrow_active_range(
     }
 }
 
-/// Leaves `ranges` intact on `.pdata` (Windows) and `.eh_frame` (Linux `aarch64`) virtual-unwind targets.
+/// Leaves `ranges` intact on `.pdata` (Windows) and `.eh_frame` (`aarch64`/`riscv64`/`s390x`/`powerpc64`) virtual-unwind targets.
 ///
 /// # Arguments
 /// * `frametables` - Active [`FrametableRegistry`].
@@ -639,9 +625,9 @@ unsafe fn maybe_narrow_active_range(
 ///
 /// # Safety
 /// Safe no-op preserving caller signature parity across target OSes.
-#[cfg(any(
-    windows,
-    all(unix, not(target_vendor = "apple"), target_arch = "aarch64")
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(target_vendor = "apple", all(unix, target_arch = "x86_64")))
 ))]
 const unsafe fn maybe_narrow_active_range(
     frametables: &FrametableRegistry,
@@ -2947,18 +2933,19 @@ unsafe fn drive_wasm_child_domain_with_asyncify(
     // SAFETY: Running initial child-domain root quantum on `ds`.
     let mut outcome = unsafe { run_child_domain_quantum(ds, entry_raw) };
     loop {
-        // SAFETY: `arch_ptr` borrows the child domain's `HostFiberArchPort` for the thread lifetime.
-        if !unsafe { (*arch_ptr).wasm_has_vtable() } {
-            break;
-        }
-        // SAFETY: Direct top-level call to `asyncify_get_state`/`asyncify_stop_unwind` so Binaryen
-        // `--asyncify` unconditionally treats this function as a coroutine driver.
+        // SAFETY: Direct top-level call to `asyncify_get_state`/`asyncify_stop_unwind` MUST run
+        // immediately after an unwinding quantum returns, before invoking any helper function,
+        // so Binaryen `--asyncify` exits unwinding state (`1` -> `0`) prior to stack/mutex queries.
         let unwound_sp = if unsafe { crate::arch::wasm_fiber::asyncify_get_state() } == 1 {
             unsafe { crate::arch::wasm_fiber::asyncify_stop_unwind() };
             Some(crate::arch::wasm_get_shadow_sp())
         } else {
             None
         };
+        // SAFETY: `arch_ptr` borrows the child domain's `HostFiberArchPort` for the thread lifetime.
+        if !unsafe { (*arch_ptr).wasm_has_vtable() } {
+            break;
+        }
         // SAFETY: Updating `active_ctx` and reading target stack/header on `arch_ptr`.
         let Some((target_sp, rewind_hdr, step)) =
             (unsafe { (*arch_ptr).wasm_prepare_next_step(&mut active_ctx, unwound_sp) })

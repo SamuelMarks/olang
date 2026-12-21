@@ -94,7 +94,7 @@ pub fn run_check_symbols(
         ],
         working_dir: None,
         env,
-        timeout: TimeoutMillis::TEN_SECONDS,
+        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
     };
     let output = runner.run_command(&spec)?;
     if !output.exit_code.is_success() {

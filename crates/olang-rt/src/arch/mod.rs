@@ -1412,10 +1412,7 @@ pub unsafe fn arch_try_call(
 /// Caller must ensure `jmp_ctx` (16-byte-aligned) and `out_payload` remain valid and pinned until
 /// `body` returns or unwinds.
 #[cfg(all(target_arch = "x86_64", windows))]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 unsafe extern "C" fn olang_rt_raw_win64_try_call(
     jmp_ctx: *mut MachineContext,
@@ -1824,10 +1821,7 @@ pub unsafe fn arch_try_call(
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(all(target_arch = "aarch64", not(windows)))]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -1860,10 +1854,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(all(target_arch = "aarch64", windows))]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -1899,10 +1890,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(all(target_arch = "x86_64", not(windows)))]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -1932,10 +1920,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(all(target_arch = "x86_64", windows))]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -1983,10 +1968,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(target_arch = "riscv64")]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -2033,10 +2015,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(target_arch = "s390x")]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -2066,10 +2045,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Caller must pass a valid 16-byte-aligned `*mut MachineContext` that remains live until popped or unwound.
 #[cfg(target_arch = "powerpc64")]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i64 {
     core::arch::naked_asm!(
@@ -2132,10 +2108,7 @@ pub unsafe extern "C" fn olang_rt_arch_setjmp(jmp_ctx: *mut MachineContext) -> i
 /// # Safety
 /// Safe no-op on WebAssembly.
 #[cfg(target_family = "wasm")]
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 pub const unsafe extern "C" fn olang_rt_arch_setjmp(_jmp_ctx: *mut MachineContext) -> i64 {
     0
 }
@@ -2747,7 +2720,7 @@ pub(crate) unsafe extern "C" fn capture_caller_mc_raw(out: *mut MachineContext) 
     );
 }
 
-/// Captures the calling `x86_64` SysV activation's CSRs, `rsp + 8`, `rbp`, and `[rsp] - 1` into `*out`.
+/// Captures the calling `x86_64` `SysV` activation's CSRs, `rsp + 8`, `rbp`, and `[rsp] - 1` into `*out`.
 ///
 /// # Arguments
 /// * `out` - Non-null 16-byte-aligned destination [`MachineContext`].
@@ -3102,10 +3075,7 @@ fn wasm_eh_hooks_snapshot() -> WasmEhHooks {
 ///
 /// # Arguments
 /// * `try_hook` - `Some(hook)` generated by `olang-codegen` Wasm startup, or `None` for Asyncify fallback.
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 pub extern "C" fn olang_rt_register_wasm_eh_trampoline(try_hook: Option<WasmTryCallHook>) {
     let mut guard = wasm_eh_hooks_cell()
         .lock()
@@ -3117,10 +3087,7 @@ pub extern "C" fn olang_rt_register_wasm_eh_trampoline(try_hook: Option<WasmTryC
 ///
 /// # Arguments
 /// * `throw_hook` - `Some(hook)` executing `throw $__olang_caml_exn`, or `None`.
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 pub extern "C" fn olang_rt_register_wasm_eh_throw_trampoline(throw_hook: Option<WasmThrowHook>) {
     let mut guard = wasm_eh_hooks_cell()
         .lock()
@@ -3144,10 +3111,7 @@ pub fn olang_rt_register_wasm_eh_asyncify_vtable(vtable: Option<wasm_fiber::Asyn
 /// # Arguments
 /// * `get_sp` - Optional hook reading `__stack_pointer`.
 /// * `set_sp` - Optional hook updating `__stack_pointer`.
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(no_mangle)
-)]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 pub extern "C" fn olang_rt_register_wasm_sp_hooks(
     get_sp: Option<WasmGetSpHook>,
     set_sp: Option<WasmSetSpHook>,

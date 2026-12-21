@@ -858,11 +858,58 @@ mod win_arm64_unwind {
     }
 }
 
+/// Constructs an [`crate::eh_frame::EhFrameModule`] from raw ELF program-header tuples `(p_type, p_flags, p_vaddr, p_memsz)`.
+///
+/// # Arguments
+/// * `base_addr` - `dlpi_addr` load base of the ELF module.
+/// * `phdr_segments` - Slice of `(p_type, p_flags, p_vaddr, p_memsz)` program header tuples.
+/// * `tags` - Triple `(pt_load, pt_gnu_eh_frame, pf_r)` of ELF program header constants.
+///
+/// # Returns
+/// `Some(EhFrameModule)` when both a `>= 12`-byte `PT_GNU_EH_FRAME` header and at least one readable `PT_LOAD` segment exist, else `None`.
+///
+/// # Safety
+/// Caller must ensure every non-zero `[base_addr + p_vaddr .. +p_memsz)` interval for matching `PT_LOAD`
+/// (`PF_R`) and `PT_GNU_EH_FRAME` entries spans mapped readable memory outliving the returned module.
+#[must_use]
+pub unsafe fn elf_eh_frame_module_from_raw_phdrs(
+    base_addr: usize,
+    phdr_segments: &[(u32, u32, usize, usize)],
+    tags: (u32, u32, u32),
+) -> Option<crate::eh_frame::EhFrameModule<'static>> {
+    let (pt_load, pt_gnu_eh_frame, pf_r) = tags;
+    let mut load_segments = Vec::new();
+    let mut eh_hdr: Option<(usize, &'static [u8])> = None;
+    for &(p_type, p_flags, p_vaddr, memsz) in phdr_segments {
+        let vaddr = base_addr.wrapping_add(p_vaddr);
+        if p_type == pt_load && (p_flags & pf_r) != 0 && vaddr != 0 && memsz > 0 {
+            let ptr = core::ptr::with_exposed_provenance::<u8>(vaddr);
+            // SAFETY: Caller guarantees readable `PT_LOAD` segment `[vaddr .. vaddr + memsz)` is mapped.
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, memsz) };
+            load_segments.push(crate::eh_frame::EhModuleSegment {
+                base_addr: vaddr,
+                bytes,
+            });
+        } else if p_type == pt_gnu_eh_frame && vaddr != 0 && memsz >= 12 {
+            let ptr = core::ptr::with_exposed_provenance::<u8>(vaddr);
+            // SAFETY: Caller guarantees `PT_GNU_EH_FRAME` header `[vaddr .. vaddr + memsz)` is mapped.
+            let bytes = unsafe { core::slice::from_raw_parts(ptr, memsz) };
+            eh_hdr = Some((vaddr, bytes));
+        }
+    }
+    let (hdr_base_addr, hdr_bytes) = eh_hdr?;
+    (!load_segments.is_empty()).then_some(crate::eh_frame::EhFrameModule {
+        hdr_base_addr,
+        hdr_bytes,
+        load_segments,
+    })
+}
+
 /// Multi-architecture ELF `.eh_frame_hdr` + `.eh_frame` virtual stack unwinder (`aarch64`, `x86_64`,
 /// `riscv64`, `s390x`, `powerpc64le`) backed by `dl_iterate_phdr`.
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod elf_unwind {
-    use crate::eh_frame::{DwarfUnwindRegs, EhFrameModule, EhFrameUnwindCursor, EhModuleSegment};
+    use crate::eh_frame::{DwarfUnwindRegs, EhFrameModule, EhFrameUnwindCursor};
     use crate::frametable::{FrameUnwindCursor, StackMapArch, UnwoundFrame};
 
     /// `dl_iterate_phdr` visitor appending each loaded ELF module's `PT_GNU_EH_FRAME` and `PT_LOAD` slices.
@@ -879,68 +926,46 @@ mod elf_unwind {
         _size: libc::size_t,
         data: *mut libc::c_void,
     ) -> libc::c_int {
-        if info.is_null() || data.is_null() {
-            return 0;
-        }
-        // SAFETY: `dl_iterate_phdr` supplies a valid `dl_phdr_info` and our `Vec` pointer in `data`.
-        let (base_addr, phdr_ptr, phnum, out_vec) = unsafe {
-            let inf = &*info;
-            let vec_ref = &mut *data.cast::<Vec<EhFrameModule<'static>>>();
-            (
-                usize::try_from(inf.dlpi_addr).unwrap_or(0),
-                inf.dlpi_phdr,
-                usize::from(inf.dlpi_phnum),
-                vec_ref,
+        // SAFETY: `dl_iterate_phdr` supplies valid non-null `dl_phdr_info` and accumulator pointers.
+        let (inf, out_vec) = unsafe { (&*info, &mut *data.cast::<Vec<EhFrameModule<'static>>>()) };
+        let base_addr = usize::try_from(inf.dlpi_addr).unwrap_or(0);
+        let safe_ptr = core::ptr::NonNull::new(inf.dlpi_phdr.cast_mut()).map_or(
+            core::ptr::NonNull::<libc::Elf64_Phdr>::dangling()
+                .as_ptr()
+                .cast_const(),
+            |nn| nn.as_ptr().cast_const(),
+        );
+        // SAFETY: `safe_ptr` is aligned and points to `dlpi_phnum` contiguous `Elf64_Phdr` entries.
+        let phdrs = unsafe { core::slice::from_raw_parts(safe_ptr, usize::from(inf.dlpi_phnum)) };
+        let segs: Vec<(u32, u32, usize, usize)> = phdrs
+            .iter()
+            .map(|ph| {
+                (
+                    ph.p_type,
+                    ph.p_flags,
+                    usize::try_from(ph.p_vaddr).unwrap_or(0),
+                    usize::try_from(ph.p_memsz).unwrap_or(0),
+                )
+            })
+            .collect();
+        // SAFETY: Loaded ELF segments visited by `dl_iterate_phdr` remain mapped during synchronous unwinding.
+        let mod_opt = unsafe {
+            super::elf_eh_frame_module_from_raw_phdrs(
+                base_addr,
+                &segs,
+                (libc::PT_LOAD, libc::PT_GNU_EH_FRAME, libc::PF_R),
             )
         };
-        if phdr_ptr.is_null() || phnum == 0 {
-            return 0;
-        }
-        // SAFETY: `phdr_ptr` points to `phnum` contiguous `Elf64_Phdr` entries.
-        let phdrs = unsafe { core::slice::from_raw_parts(phdr_ptr, phnum) };
-        let mut load_segments = Vec::new();
-        let mut eh_hdr: Option<(usize, &'static [u8])> = None;
-        for ph in phdrs {
-            let vaddr = base_addr.wrapping_add(usize::try_from(ph.p_vaddr).unwrap_or(0));
-            let memsz = usize::try_from(ph.p_memsz).unwrap_or(0);
-            if ph.p_type == libc::PT_LOAD
-                && (ph.p_flags & libc::PF_R) != 0
-                && vaddr != 0
-                && memsz > 0
-            {
-                let ptr = core::ptr::with_exposed_provenance::<u8>(vaddr);
-                // SAFETY: Mapped readable `PT_LOAD` segment `[vaddr .. vaddr + memsz)` remains live during GC.
-                let bytes = unsafe { core::slice::from_raw_parts(ptr, memsz) };
-                load_segments.push(EhModuleSegment {
-                    base_addr: vaddr,
-                    bytes,
-                });
-            } else if ph.p_type == libc::PT_GNU_EH_FRAME && vaddr != 0 && memsz >= 12 {
-                let ptr = core::ptr::with_exposed_provenance::<u8>(vaddr);
-                // SAFETY: Mapped `PT_GNU_EH_FRAME` header `[vaddr .. vaddr + memsz)` is read-only static memory.
-                let bytes = unsafe { core::slice::from_raw_parts(ptr, memsz) };
-                eh_hdr = Some((vaddr, bytes));
-            }
-        }
-        if let Some((hdr_base_addr, hdr_bytes)) = eh_hdr
-            && !load_segments.is_empty()
-        {
-            out_vec.push(EhFrameModule {
-                hdr_base_addr,
-                hdr_bytes,
-                load_segments,
-            });
-        }
+        out_vec.extend(mod_opt);
         0
     }
 
-    /// Captures a live `(DwarfUnwindRegs, stack_ptr)` seed on the executing ELF CPU architecture.
+    /// Reads `(pc, sp, fp, lr)` from the calling ELF frame without clobbering registers or stack.
     ///
     /// # Returns
-    /// `(seed, stack_ptr)` for the calling frame.
-    #[inline(always)]
-    fn capture_live_elf_seed() -> (DwarfUnwindRegs, usize) {
-        let arch = StackMapArch::current_host();
+    /// Tuple `(cur_pc, stack_ptr, frame_ptr, link_reg)`.
+    #[inline]
+    fn read_live_elf_regs() -> (u64, usize, usize, u64) {
         #[cfg(target_arch = "aarch64")]
         {
             let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
@@ -958,10 +983,7 @@ mod elf_unwind {
                     options(nomem, nostack, preserves_flags),
                 );
             }
-            (
-                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
-                stack_ptr,
-            )
+            (cur_pc, stack_ptr, frame_ptr, link_reg)
         }
         #[cfg(target_arch = "x86_64")]
         {
@@ -978,10 +1000,7 @@ mod elf_unwind {
                     options(nomem, nostack, preserves_flags),
                 );
             }
-            (
-                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, 0),
-                stack_ptr,
-            )
+            (cur_pc, stack_ptr, frame_ptr, 0)
         }
         #[cfg(target_arch = "riscv64")]
         {
@@ -1000,10 +1019,7 @@ mod elf_unwind {
                     options(nomem, nostack, preserves_flags),
                 );
             }
-            (
-                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
-                stack_ptr,
-            )
+            (cur_pc, stack_ptr, frame_ptr, link_reg)
         }
         #[cfg(target_arch = "s390x")]
         {
@@ -1022,10 +1038,7 @@ mod elf_unwind {
                     options(nomem, nostack, preserves_flags),
                 );
             }
-            (
-                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
-                stack_ptr,
-            )
+            (cur_pc, stack_ptr, frame_ptr, link_reg)
         }
         #[cfg(target_arch = "powerpc64")]
         {
@@ -1047,11 +1060,22 @@ mod elf_unwind {
                     options(nomem, nostack),
                 );
             }
-            (
-                DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
-                stack_ptr,
-            )
+            (cur_pc, stack_ptr, frame_ptr, link_reg)
         }
+    }
+
+    /// Captures a live `(DwarfUnwindRegs, stack_ptr)` seed on the executing ELF CPU architecture.
+    ///
+    /// # Returns
+    /// `(seed, stack_ptr)` for the calling frame.
+    #[inline]
+    fn capture_live_elf_seed() -> (DwarfUnwindRegs, usize) {
+        let arch = StackMapArch::current_host();
+        let (cur_pc, stack_ptr, frame_ptr, link_reg) = read_live_elf_regs();
+        (
+            DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
+            stack_ptr,
+        )
     }
 
     /// Virtually unwinds an active or paused ELF stack range `[low_sp .. stack_top)` across all 5 architectures.
@@ -1076,9 +1100,6 @@ mod elf_unwind {
                 Some(collect_phdr_module),
                 (&raw mut modules).cast::<libc::c_void>(),
             );
-        }
-        if modules.is_empty() {
-            return None;
         }
         let host_arch = StackMapArch::current_host();
         let (seed, read_low, mc_addr_opt) =
@@ -1388,28 +1409,22 @@ pub unsafe fn unwind_host_stack_pcs(
             win64_ntdll::host_backend(),
         )
     } {
-        while pcs.len() < max_frames
-            && let Some(f) = cur.next_frame()
-        {
-            let clean = f.return_pc & 0x3FFF_FFFF_FFFF_FFFF;
-            if clean != 0 {
-                pcs.push(clean);
-            }
-        }
+        pcs.extend(
+            core::iter::from_fn(|| cur.next_frame())
+                .take(max_frames)
+                .map(|f| (f.return_pc & 0x3FFF_FFFF_FFFF_FFFF).max(1)),
+        );
     }
     #[cfg(all(windows, target_arch = "aarch64"))]
     // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
     if let Some(mut cur) =
         unsafe { win_arm64_unwind::WinArm64VirtualUnwindCursor::try_from_range(low_sp, stack_top) }
     {
-        while pcs.len() < max_frames
-            && let Some(f) = cur.next_frame()
-        {
-            let clean = f.return_pc & 0x3FFF_FFFF_FFFF_FFFF;
-            if clean != 0 {
-                pcs.push(clean);
-            }
-        }
+        pcs.extend(
+            core::iter::from_fn(|| cur.next_frame())
+                .take(max_frames)
+                .map(|f| (f.return_pc & 0x3FFF_FFFF_FFFF_FFFF).max(1)),
+        );
     }
     pcs
 }
@@ -2069,7 +2084,7 @@ impl FrametableRegistry {
     ///
     /// # Safety
     /// Caller must ensure every `frame.stack_bounds` spans a pinned readable/writable stack.
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(unix)]
     unsafe fn collect_unwound_frames_in_sorted(
         &self,
         sites: &[CompactCallSiteEntry],

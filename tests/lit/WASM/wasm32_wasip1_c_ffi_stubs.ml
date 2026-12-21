@@ -1,7 +1,7 @@
 (** End-to-end `wasm32-wasip1` `<caml/*.h>` allocating C FFI stub (`CAMLparam2` + `CAMLlocal2` + `caml_callback_exn`) under `Wasmtime`. *)
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/08-runtime-representation-and-ffi.md#c-foreign-function-interface
-   REQUIRES: wasmtime, wasm-rt-wasip1
+   REQUIRES: wasmtime, wasm-rt-wasip1, wasi-sdk
    RUN: %olang --target wasm32-wasip1 -O2 %p/Inputs/wasm_c_stub.c %s -o %t.wasm
    RUN: %wasmtime run -W tail-call=y -W exceptions=y %t.wasm | %FileCheck %s
 *)

@@ -223,6 +223,37 @@ fn host_vm_page_bytes() -> usize {
     }
 }
 
+/// Returns the leading hardware guard-zone byte size for a [`FiberGuardMode::HardwareProtNone`] segment on Wasm.
+///
+/// # Returns
+/// Guard region byte count.
+#[cfg(target_family = "wasm")]
+#[must_use]
+const fn hardware_guard_region_bytes() -> usize {
+    host_vm_page_bytes()
+}
+
+/// Returns the leading hardware guard-zone byte size for a [`FiberGuardMode::HardwareProtNone`] segment.
+///
+/// Reserves `4` pages on Windows (`[PAGE_NOACCESS | 2x PAGE_READWRITE | PAGE_GUARD]`) so `ntdll`
+/// VEH dispatch has `12 KiB` of writable stack headroom after a one-shot `PAGE_GUARD` hit, and `1`
+/// `PROT_NONE` page on POSIX (`sigaltstack` handles signal frames off-stack).
+///
+/// # Returns
+/// Guard region byte count.
+#[cfg(not(target_family = "wasm"))]
+#[must_use]
+fn hardware_guard_region_bytes() -> usize {
+    #[cfg(windows)]
+    {
+        host_vm_page_bytes().saturating_mul(4)
+    }
+    #[cfg(not(windows))]
+    {
+        host_vm_page_bytes()
+    }
+}
+
 /// Target hardware protection state for a fiber stack's leading guard page.
 enum GuardPageAccess {
     /// Fault on any read/write (`PROT_NONE` on POSIX, `PAGE_NOACCESS` on Windows).
@@ -375,7 +406,7 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
     /// Returns [`OlangError::RuntimeFault`] if `OsMemoryPort::allocate_arena` fails.
     fn map_segment(&self, usable_bytes: usize) -> OlangResult<PooledFiberStack> {
         let guard_bytes = match self.guard_mode {
-            FiberGuardMode::HardwareProtNone => host_vm_page_bytes(),
+            FiberGuardMode::HardwareProtNone => hardware_guard_region_bytes(),
             FiberGuardMode::Unprotected => 0,
         };
         let align = guard_bytes.max(4096);
@@ -447,6 +478,8 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
             // SAFETY: Caller guarantees `stack` is no longer referenced by any fiber.
             return unsafe { self.unmap_segment(stack) };
         }
+        #[cfg(windows)]
+        set_guard_page_protection(stack.arena, stack.guard_bytes, &GuardPageAccess::NoAccess);
         self.stats.recycled = self.stats.recycled.saturating_add(1);
         self.free_list.push(stack);
         Ok(())
@@ -1138,6 +1171,17 @@ impl DomainFiberEngine {
             self.active_guard_low.load(Ordering::Acquire),
             self.active_guard_high.load(Ordering::Acquire),
         )
+    }
+
+    /// Overrides the calling domain's cached active fiber guard range during Windows VEH fault testing.
+    ///
+    /// # Arguments
+    /// * `lo` - Lower guard-zone virtual address.
+    /// * `hi` - Upper guard-zone virtual address.
+    #[cfg(windows)]
+    pub(crate) fn set_active_fiber_guard_range_for_probe(&self, lo: usize, hi: usize) {
+        self.active_guard_low.store(lo, Ordering::Release);
+        self.active_guard_high.store(hi, Ordering::Release);
     }
 
     /// Lock-free async-signal-safe test checking whether `fault_addr` lies inside the currently active

@@ -279,10 +279,7 @@ unsafe extern "C" fn custom_int64_hash(v: i64) -> i64 {
 }
 
 /// Canonical `custom_operations` vtable for boxed OCaml `int32` (`"_i"`).
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(export_name = "olang_custom_int32_ops")
-)]
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "olang_custom_int32_ops"))]
 pub static INT32_CUSTOM_OPS: CustomOperations = CustomOperations {
     identifier: c"_i".as_ptr(),
     finalize: None,
@@ -295,10 +292,7 @@ pub static INT32_CUSTOM_OPS: CustomOperations = CustomOperations {
 };
 
 /// Canonical `custom_operations` vtable for boxed OCaml `int64` (`"_j"`).
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(export_name = "olang_custom_int64_ops")
-)]
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "olang_custom_int64_ops"))]
 pub static INT64_CUSTOM_OPS: CustomOperations = CustomOperations {
     identifier: c"_j".as_ptr(),
     finalize: None,
@@ -311,10 +305,7 @@ pub static INT64_CUSTOM_OPS: CustomOperations = CustomOperations {
 };
 
 /// Canonical `custom_operations` vtable for boxed OCaml `nativeint` (`"_n"`).
-#[cfg_attr(
-    not(all(target_arch = "wasm32", target_os = "unknown")),
-    unsafe(export_name = "olang_custom_nativeint_ops")
-)]
+#[cfg_attr(feature = "c-abi", unsafe(export_name = "olang_custom_nativeint_ops"))]
 pub static NATIVEINT_CUSTOM_OPS: CustomOperations = CustomOperations {
     identifier: c"_n".as_ptr(),
     finalize: None,

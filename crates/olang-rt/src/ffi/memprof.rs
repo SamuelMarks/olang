@@ -88,7 +88,7 @@ pub(crate) enum MemprofAllocSource {
     /// Custom or `Bigarray` block allocation (`Custom = 2`).
     Custom,
     /// Memory-mapped `Bigarray` file allocation (`Map_file = 3`).
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(unix)]
     MapFile,
 }
 
@@ -103,7 +103,7 @@ impl MemprofAllocSource {
             Self::Normal => 0,
             Self::Marshal => 1,
             Self::Custom => 2,
-            #[cfg(not(target_family = "wasm"))]
+            #[cfg(unix)]
             Self::MapFile => 3,
         };
         RuntimeValue::from_i64_wrapping(ord).raw()

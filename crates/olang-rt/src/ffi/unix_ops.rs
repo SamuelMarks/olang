@@ -1,14 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! POSIX `Unix`, `CamlinternalMod`, `CamlinternalOO`, and `Dynlink` runtime primitives.
 
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 use std::collections::BTreeMap;
 #[cfg(unix)]
 use std::ffi::{CStr, c_char};
 use std::ffi::{CString, c_void};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::ptr;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
@@ -626,7 +626,7 @@ fn ucstr_arg(params: &[i64], idx: usize, syscall: &str) -> (CString, String) {
 ///
 /// # Returns
 /// Resolved boolean.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn decode_bool_option(rv: RuntimeValue, default: bool) -> bool {
     if !rv.is_block() {
         return default;
@@ -1112,7 +1112,7 @@ pub fn raise_unix_errno(errno: i32, syscall: &str, arg: &str) -> ! {
 /// # Arguments
 /// * `syscall` - Failing system call name.
 /// * `arg` - Diagnostic argument string.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn raise_last_os_error(syscall: &str, arg: &str) -> ! {
     let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(22);
     raise_unix_errno(errno, syscall, arg)
@@ -1124,7 +1124,7 @@ fn raise_last_os_error(syscall: &str, arg: &str) -> ! {
 /// * `rc` - C syscall status code.
 /// * `syscall` - Syscall name for `Unix_error`.
 /// * `arg` - Diagnostic argument string.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn require_posix_ok(rc: i32, syscall: &str, arg: &str) {
     if rc < 0 {
         raise_last_os_error(syscall, arg);
@@ -1141,7 +1141,7 @@ fn require_posix_ok(rc: i32, syscall: &str, arg: &str) {
 ///
 /// # Returns
 /// Validated non-negative `i64`.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn require_posix_nonneg(rc: i64, syscall: &str, arg: &str) -> i64 {
     if rc < 0 {
         raise_last_os_error(syscall, arg);
@@ -1587,6 +1587,31 @@ fn exec_unix_write(params: &[i64], retry_all: bool) -> i64 {
     tag_int(i64::try_from(done).unwrap_or(0))
 }
 
+/// Widens a platform `libc::mode_t` constant (`u16` on Darwin/BSD, `u32` on Linux) into `u32` in `const` context.
+///
+/// # Arguments
+/// * `mode` - Platform `libc::mode_t` mask.
+///
+/// # Returns
+/// Zero-extended `u32` mode mask.
+#[cfg(all(unix, any(target_os = "linux", target_os = "android")))]
+const fn widen_mode_const(mode: libc::mode_t) -> u32 {
+    mode
+}
+
+/// Widens a 16-bit Darwin/BSD `libc::mode_t` constant into `u32` in `const` context without `as` casts.
+///
+/// # Arguments
+/// * `mode` - 16-bit `libc::mode_t` mask.
+///
+/// # Returns
+/// Zero-extended `u32` mode mask.
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "android"))))]
+const fn widen_mode_const(mode: libc::mode_t) -> u32 {
+    let [lo, hi] = mode.to_le_bytes();
+    u32::from_le_bytes([lo, hi, 0, 0])
+}
+
 /// Maps POSIX `st_mode` file-type bits (`S_IFMT`) to `Unix.file_kind` constructor ordinals (`0..=6`).
 ///
 /// # Arguments
@@ -1596,19 +1621,19 @@ fn exec_unix_write(params: &[i64], retry_all: bool) -> i64 {
 /// `Unix.file_kind` ordinal (`0`=`S_REG`, `1`=`S_DIR`, `2`=`S_CHR`, `3`=`S_BLK`, `4`=`S_LNK`, `5`=`S_FIFO`, `6`=`S_SOCK`).
 #[cfg(unix)]
 #[must_use]
-pub fn classify_posix_file_kind(mode_bits: u32) -> i64 {
-    let fmt_bits = mode_bits & u32::from(libc::S_IFMT);
-    if fmt_bits == u32::from(libc::S_IFDIR) {
+pub const fn classify_posix_file_kind(mode_bits: u32) -> i64 {
+    let fmt_bits = mode_bits & widen_mode_const(libc::S_IFMT);
+    if fmt_bits == widen_mode_const(libc::S_IFDIR) {
         1
-    } else if fmt_bits == u32::from(libc::S_IFCHR) {
+    } else if fmt_bits == widen_mode_const(libc::S_IFCHR) {
         2
-    } else if fmt_bits == u32::from(libc::S_IFBLK) {
+    } else if fmt_bits == widen_mode_const(libc::S_IFBLK) {
         3
-    } else if fmt_bits == u32::from(libc::S_IFLNK) {
+    } else if fmt_bits == widen_mode_const(libc::S_IFLNK) {
         4
-    } else if fmt_bits == u32::from(libc::S_IFIFO) {
+    } else if fmt_bits == widen_mode_const(libc::S_IFIFO) {
         5
-    } else if fmt_bits == u32::from(libc::S_IFSOCK) {
+    } else if fmt_bits == widen_mode_const(libc::S_IFSOCK) {
         6
     } else {
         0
@@ -1659,7 +1684,7 @@ fn build_unix_stats_record(st: &libc::stat, is_64: bool) -> i64 {
 }
 
 /// Snapshot state of an open `Unix.dir_handle` stream managed without exposing raw C pointers to GC.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 #[derive(Debug)]
 struct DirHandleEntry {
     /// Ordered directory entry filenames collected at `opendir` time (including `"."` and `".."`).
@@ -1672,7 +1697,7 @@ struct DirHandleEntry {
 ///
 /// # Returns
 /// Static mutex-guarded directory handle registry.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn dir_handle_table() -> &'static Mutex<(i64, BTreeMap<i64, DirHandleEntry>)> {
     static DIRS: OnceLock<Mutex<(i64, BTreeMap<i64, DirHandleEntry>)>> = OnceLock::new();
     DIRS.get_or_init(|| Mutex::new((1, BTreeMap::new())))
@@ -2338,7 +2363,7 @@ fn decode_cstring_array(arr_rv: RuntimeValue, syscall: &str) -> Vec<CString> {
 ///
 /// # Returns
 /// Owned `CString` environment vector.
-#[cfg(not(target_family = "wasm"))]
+#[cfg(unix)]
 fn current_env_cstrings() -> Vec<CString> {
     std::env::vars()
         .filter_map(|(k, v)| CString::new(format!("{k}={v}")).ok())

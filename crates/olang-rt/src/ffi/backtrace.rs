@@ -1357,21 +1357,17 @@ pub(crate) fn append_os_thread_stack_bounds(ranges: &mut Vec<(usize, usize)>) {
         // the calling thread's mapped stack bounds without mutating thread state.
         unsafe {
             let mut attr: libc::pthread_attr_t = core::mem::zeroed();
-            if libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) == 0 {
-                let mut stack_addr: *mut libc::c_void = core::ptr::null_mut();
-                let mut stack_size: libc::size_t = 0;
-                if libc::pthread_attr_getstack(
-                    &raw const attr,
-                    &raw mut stack_addr,
-                    &raw mut stack_size,
-                ) == 0
-                    && !stack_addr.is_null()
-                {
-                    let base = stack_addr.addr();
-                    push_validated_stack_bounds(ranges, base, base.saturating_add(stack_size));
-                }
-                let _ = libc::pthread_attr_destroy(&raw mut attr);
-            }
+            let mut stack_addr: *mut libc::c_void = core::ptr::null_mut();
+            let mut stack_size: libc::size_t = 0;
+            let _ = libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr);
+            let _ = libc::pthread_attr_getstack(
+                &raw const attr,
+                &raw mut stack_addr,
+                &raw mut stack_size,
+            );
+            let _ = libc::pthread_attr_destroy(&raw mut attr);
+            let base = stack_addr.addr();
+            push_validated_stack_bounds(ranges, base, base.saturating_add(stack_size));
         }
     }
     #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "dragonfly",))]

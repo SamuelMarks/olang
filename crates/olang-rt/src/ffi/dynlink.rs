@@ -2075,16 +2075,20 @@ fn host_raw_symbol(raw_handle: u64, symbol: &str) -> Result<u64, String> {
 /// Queries loaded sections for a Windows `HMODULE`.
 ///
 /// # Arguments
-/// * `_raw_handle` - Active `HMODULE` word.
+/// * `raw_handle` - Active `HMODULE` word.
 ///
 /// # Returns
 /// [`PluginLoadedSections`].
 ///
 /// # Errors
-/// Returns `Err(String)` if section query fails.
+/// Returns `Err(String)` if `raw_handle == 0`.
 #[cfg(windows)]
-fn host_raw_sections(_raw_handle: u64) -> Result<PluginLoadedSections, String> {
-    Ok(EMPTY_LOADED_SECTIONS)
+fn host_raw_sections(raw_handle: u64) -> Result<PluginLoadedSections, String> {
+    if raw_handle == 0 {
+        Err(String::from("Dynlink: null plugin handle"))
+    } else {
+        Ok(EMPTY_LOADED_SECTIONS)
+    }
 }
 
 /// Closes a Windows `HMODULE` via `FreeLibrary`.

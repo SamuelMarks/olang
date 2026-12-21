@@ -945,7 +945,9 @@ fn cli_driver_all_flags_faults_and_binary_covered() -> OlangResult<()> {
     ] {
         let out = execute_olang_check_cli(&bad, &InMemoryFs::new());
         check(
-            out.status == CliExitStatus::Failure && !out.stderr.is_empty(),
+            out.status == CliExitStatus::Failure
+                && !out.stderr.is_empty()
+                && OlangCheckCommand::parse(&bad).is_err(),
             "invalid CLI args fail cleanly",
         )?;
     }

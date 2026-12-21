@@ -195,7 +195,7 @@ mod wasm_asyncify_leaf {
     }
 }
 
-#[cfg(all(target_family = "wasm", not(target_os = "unknown")))]
+#[cfg(all(target_family = "wasm", feature = "c-abi"))]
 pub(crate) use wasm_asyncify_leaf::{
     asyncify_get_state, asyncify_start_rewind, asyncify_stop_unwind,
 };
@@ -535,6 +535,9 @@ struct AsyncifySchedulerState {
 /// WebAssembly [`FiberArchPort`] scheduler backed by Binaryen's two-phase Asyncify unwind/rewind protocol.
 #[derive(Debug, Default)]
 pub struct AsyncifyFiberScheduler {
+    /// Lock-free flag indicating whether an [`AsyncifyVtable`] is installed, avoiding `Mutex::lock`
+    /// inside the top-level WebAssembly `Asyncify` trampoline loop.
+    vtable_ready: std::sync::atomic::AtomicBool,
     /// Mutex-protected Asyncify context table and pending target slot.
     state: Mutex<AsyncifySchedulerState>,
 }
@@ -563,6 +566,7 @@ impl AsyncifyFiberScheduler {
     #[must_use]
     pub const fn with_vtable(vtable: AsyncifyVtable) -> Self {
         Self {
+            vtable_ready: std::sync::atomic::AtomicBool::new(true),
             state: Mutex::new(AsyncifySchedulerState {
                 next_id: 0,
                 vtable: Some(vtable),
@@ -581,6 +585,8 @@ impl AsyncifyFiberScheduler {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.vtable_ready
+            .store(vtable.is_some(), std::sync::atomic::Ordering::Release);
         guard.vtable = vtable;
     }
 
@@ -770,11 +776,7 @@ impl AsyncifyFiberScheduler {
     #[cfg(target_family = "wasm")]
     #[must_use]
     pub fn wasm_has_vtable(&self) -> bool {
-        let guard = self
-            .state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.vtable.is_some()
+        self.vtable_ready.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Updates saved `__stack_pointer` after unwind and selects the next fiber quantum to drive.
@@ -876,6 +878,8 @@ impl FiberArchPort for AsyncifyFiberScheduler {
         if guard.vtable.is_none() {
             let leaf_vt = wasm_asyncify_leaf::vtable();
             guard.vtable = Some(leaf_vt);
+            self.vtable_ready
+                .store(true, std::sync::atomic::Ordering::Release);
             super::olang_rt_register_wasm_eh_asyncify_vtable(Some(leaf_vt));
         }
         guard.next_id = guard.next_id.saturating_add(1);

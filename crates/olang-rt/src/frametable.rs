@@ -2305,6 +2305,50 @@ pub fn query_macho_image_slide_with(
     fallback.map_or((0, None), |(slide, bounds)| (slide, Some(bounds)))
 }
 
+/// Evaluates one ELF `dl_phdr_info` module's `(p_type, p_vaddr, p_memsz)` program headers for ASLR slide lookup.
+///
+/// Updates `fallback` with the first valid `PT_LOAD` module bounds and returns `Some((vm_slide, (seg_lo, seg_hi)))`
+/// when `target_addr` lies inside `[seg_lo .. seg_hi)`.
+///
+/// # Arguments
+/// * `base_addr` - `dlpi_addr` load base of the ELF module.
+/// * `phdr_segments` - Slice of `(p_type, p_vaddr, p_memsz)` program header triples.
+/// * `pt_load_tag` - Platform `PT_LOAD` segment type constant (`1`).
+/// * `target_addr` - Runtime virtual address being queried (`0` selects `fallback`).
+/// * `fallback` - Mutable slot storing the primary executable module's `(slide, bounds)`.
+///
+/// # Returns
+/// `Some((vm_slide, (seg_lo, seg_hi)))` if `target_addr` lies within this module's `PT_LOAD` span, else `None`.
+#[must_use]
+pub fn accumulate_elf_image_slide_step(
+    base_addr: u64,
+    phdr_segments: &[(u32, u64, u64)],
+    pt_load_tag: u32,
+    target_addr: u64,
+    fallback: &mut Option<(i64, (u64, u64))>,
+) -> Option<(i64, (u64, u64))> {
+    let slide = base_addr.cast_signed();
+    let mut seg_lo = u64::MAX;
+    let mut seg_hi = 0_u64;
+    for &(p_type, p_vaddr, p_memsz) in phdr_segments {
+        if p_type == pt_load_tag && p_memsz > 0 {
+            let lo = base_addr.wrapping_add(p_vaddr);
+            let hi = lo.saturating_add(p_memsz);
+            seg_lo = seg_lo.min(lo);
+            seg_hi = seg_hi.max(hi);
+        }
+    }
+    if seg_lo < seg_hi {
+        if fallback.is_none() {
+            *fallback = Some((slide, (seg_lo, seg_hi)));
+        }
+        if target_addr >= seg_lo && target_addr < seg_hi {
+            return Some((slide, (seg_lo, seg_hi)));
+        }
+    }
+    None
+}
+
 /// Queries the host OS dynamic loader (`dyld` on Apple Darwin, `dl_iterate_phdr` on ELF) for the
 /// ASLR `vm_slide` and runtime executable segment bounds containing `target_addr`.
 ///
@@ -2344,48 +2388,50 @@ pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64,
     {
         #[repr(C)]
         struct ElfSlideQuery {
+            /// Target virtual address being located.
             target: u64,
+            /// Exact containing module `(vm_slide, (seg_lo, seg_hi))`.
             matched: Option<(i64, (u64, u64))>,
+            /// Primary executable module `(vm_slide, (seg_lo, seg_hi))`.
             fallback: Option<(i64, (u64, u64))>,
         }
+        /// `dl_iterate_phdr` callback forwarding each loaded ELF module's `PT_LOAD` headers to [`accumulate_elf_image_slide_step`].
+        ///
+        /// # Arguments
+        /// * `info` - Non-null `libc::dl_phdr_info` pointer supplied by `dl_iterate_phdr`.
+        /// * `_size` - Size of `*info` in bytes.
+        /// * `data` - Non-null `*mut ElfSlideQuery` accumulator pointer.
+        ///
+        /// # Returns
+        /// `1` once `q.target` matches a module, else `0` to continue scanning.
         unsafe extern "C" fn visit_phdr(
             info: *mut libc::dl_phdr_info,
             _size: libc::size_t,
             data: *mut libc::c_void,
         ) -> libc::c_int {
-            if info.is_null() || data.is_null() {
-                return 0;
-            }
-            // SAFETY: `dl_iterate_phdr` passes valid `info` and `ElfSlideQuery` pointers.
+            // SAFETY: `dl_iterate_phdr` passes valid non-null `info` and `ElfSlideQuery` pointers.
             let (inf, q) = unsafe { (&*info, &mut *data.cast::<ElfSlideQuery>()) };
-            if inf.dlpi_phdr.is_null() || inf.dlpi_phnum == 0 {
-                return 0;
-            }
-            let base = u64::from(inf.dlpi_addr);
-            let slide = base.cast_signed();
-            // SAFETY: `dlpi_phdr` has `dlpi_phnum` entries.
+            let safe_ptr = core::ptr::NonNull::new(inf.dlpi_phdr.cast_mut()).map_or(
+                core::ptr::NonNull::<libc::Elf64_Phdr>::dangling()
+                    .as_ptr()
+                    .cast_const(),
+                |nn| nn.as_ptr().cast_const(),
+            );
+            // SAFETY: `safe_ptr` is aligned and points to `dlpi_phnum` `Elf64_Phdr` entries.
             let phdrs =
-                unsafe { core::slice::from_raw_parts(inf.dlpi_phdr, usize::from(inf.dlpi_phnum)) };
-            let mut seg_lo = u64::MAX;
-            let mut seg_hi = 0_u64;
-            for ph in phdrs {
-                if ph.p_type == libc::PT_LOAD && ph.p_memsz > 0 {
-                    let lo = base.wrapping_add(u64::from(ph.p_vaddr));
-                    let hi = lo.saturating_add(u64::from(ph.p_memsz));
-                    seg_lo = seg_lo.min(lo);
-                    seg_hi = seg_hi.max(hi);
-                }
-            }
-            if seg_lo < seg_hi {
-                if q.fallback.is_none() {
-                    q.fallback = Some((slide, (seg_lo, seg_hi)));
-                }
-                if q.target >= seg_lo && q.target < seg_hi {
-                    q.matched = Some((slide, (seg_lo, seg_hi)));
-                    return 1;
-                }
-            }
-            0
+                unsafe { core::slice::from_raw_parts(safe_ptr, usize::from(inf.dlpi_phnum)) };
+            let triples: Vec<(u32, u64, u64)> = phdrs
+                .iter()
+                .map(|ph| (ph.p_type, ph.p_vaddr, ph.p_memsz))
+                .collect();
+            q.matched = accumulate_elf_image_slide_step(
+                inf.dlpi_addr,
+                &triples,
+                libc::PT_LOAD,
+                q.target,
+                &mut q.fallback,
+            );
+            i32::from(q.matched.is_some())
         }
         let mut query = ElfSlideQuery {
             target: u64::try_from(target_addr).unwrap_or(0),

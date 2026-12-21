@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 olang-error.workspace = true
 olang-ports.workspace = true
-olang-rt.workspace = true
+olang-rt = { workspace = true, default-features = false }
 olang-sema.workspace = true
 olang-syntax.workspace = true
 olang-types.workspace = true

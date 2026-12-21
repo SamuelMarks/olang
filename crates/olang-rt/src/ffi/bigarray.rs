@@ -428,14 +428,9 @@ pub unsafe fn release_ba_buffer_by_origin(ptr: *mut c_void, origin: BaBufferOrig
             unsafe { free_bigarray_buffer(ptr, alloc_bytes) };
         }
         BaBufferOrigin::ExternalCMalloc => {
-            #[cfg(unix)]
-            // SAFETY: Caller transferred a `libc::malloc`/`caml_stat_alloc` buffer via `CAML_BA_MANAGED`.
+            // SAFETY: Caller transferred a C `malloc` / `caml_stat_alloc` buffer via `CAML_BA_MANAGED`.
             unsafe {
-                libc::free(ptr);
-            }
-            #[cfg(not(unix))]
-            {
-                let _ = ptr;
+                super::caml_stat_free(ptr);
             }
         }
         BaBufferOrigin::MappedFile { map_len } => {

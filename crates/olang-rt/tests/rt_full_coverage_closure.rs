@@ -149,6 +149,7 @@ fn cover_prebootstrap_hooks_and_leaf_main() -> OlangResult<()> {
         }
         let leaf_none = olang_rt_run_leaf_main(None);
         let leaf_some = olang_rt_run_leaf_main(Some(minimal_leaf_entry));
+        let _ = olang_rt::ffi::fiber_engine::current_domain_fiber_pool_stats();
         let main_pre_atexit = olang_rt_run_main(Some(minimal_leaf_entry));
         let _ = resolve_backtrace_debug_entry(0, 0);
         check(
@@ -542,7 +543,73 @@ fn cover_dwarf_exe_candidates_and_os_stack_bounds() -> OlangResult<()> {
     check(
         format_raw_backtrace_lines(&[0x7777_0004]).is_empty(),
         "format_raw_backtrace_lines skips empty filename+defname debug entry cleanly",
-    )
+    )?;
+    cover_elf_phdr_slide_and_eh_frame_helpers()
+}
+
+/// Exercises every branch of [`olang_rt::frametable::accumulate_elf_image_slide_step`] and
+/// [`olang_rt::gc_minor::elf_eh_frame_module_from_raw_phdrs`] across all host OSes.
+///
+/// # Errors
+/// Returns [`OlangError`] on assertion failure.
+fn cover_elf_phdr_slide_and_eh_frame_helpers() -> OlangResult<()> {
+    use olang_rt::frametable::accumulate_elf_image_slide_step;
+    use olang_rt::gc_minor::elf_eh_frame_module_from_raw_phdrs;
+
+    let mut fb = None;
+    check(
+        accumulate_elf_image_slide_step(0x1000, &[(7, 0, 64), (1, 0, 0)], 1, 0x1010, &mut fb)
+            .is_none()
+            && fb.is_none(),
+        "non-PT_LOAD and zero-memsz segments leave fallback None",
+    )?;
+    check(
+        accumulate_elf_image_slide_step(0x2000, &[(1, 0x100, 0x200)], 1, 0x1000, &mut fb).is_none()
+            && fb == Some((0x2000, (0x2100, 0x2300))),
+        "first valid PT_LOAD populates fallback while target < seg_lo misses",
+    )?;
+    check(
+        accumulate_elf_image_slide_step(0x4000, &[(1, 0, 0x100)], 1, 0x5000, &mut fb).is_none()
+            && fb == Some((0x2000, (0x2100, 0x2300))),
+        "second valid PT_LOAD keeps existing fallback while target >= seg_hi misses",
+    )?;
+    check(
+        accumulate_elf_image_slide_step(0x4000, &[(1, 0, 0x100)], 1, 0x4080, &mut fb)
+            == Some((0x4000, (0x4000, 0x4100))),
+        "target inside [seg_lo, seg_hi) returns matching module slide",
+    )?;
+
+    let dummy_load = [0_u8; 32];
+    let dummy_eh = [1_u8, 0x1B, 0x03, 0x3B, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    let load_addr = (&raw const dummy_load).expose_provenance();
+    let eh_addr = (&raw const dummy_eh).expose_provenance();
+    let tags = (1_u32, 0x6474_E550_u32, 4_u32);
+    // SAFETY: Non-zero segments point to live stack arrays `dummy_load` and `dummy_eh` outliving `valid_mod`.
+    unsafe {
+        let missing_eh = elf_eh_frame_module_from_raw_phdrs(
+            0,
+            &[
+                (1, 0, load_addr, 32),
+                (1, 4, 0, 32),
+                (1, 4, load_addr, 0),
+                (0x6474_E550, 4, 0, 16),
+                (0x6474_E550, 4, eh_addr, 8),
+                (99, 4, load_addr, 16),
+            ],
+            tags,
+        );
+        let eh_without_load =
+            elf_eh_frame_module_from_raw_phdrs(0, &[(0x6474_E550, 4, eh_addr, 16)], tags);
+        let valid_mod = elf_eh_frame_module_from_raw_phdrs(
+            0,
+            &[(1, 4, load_addr, 32), (0x6474_E550, 4, eh_addr, 16)],
+            tags,
+        );
+        check(
+            missing_eh.is_none() && eh_without_load.is_none() && valid_mod.is_some(),
+            "elf_eh_frame_module_from_raw_phdrs covers all guard and success branches",
+        )
+    }
 }
 
 /// Runs pre-bootstrap hooks first in a fresh test binary, followed by arch, trap-pool, closure,

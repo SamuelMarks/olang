@@ -645,7 +645,7 @@ impl DomainExitToken {
     /// # Returns
     /// Provenance-free `*mut c_void` carrying the raw token bits.
     #[cfg(windows)]
-    const fn to_fls_payload(&self) -> *mut core::ffi::c_void {
+    const fn to_fls_payload(&self) -> *mut c_void {
         ptr::without_provenance_mut(self.0)
     }
 
@@ -657,7 +657,7 @@ impl DomainExitToken {
     /// # Returns
     /// Decoded [`DomainExitToken`].
     #[cfg(windows)]
-    fn from_fls_payload(lp_fls_data: *mut core::ffi::c_void) -> Self {
+    fn from_fls_payload(lp_fls_data: *mut c_void) -> Self {
         Self(lp_fls_data.addr())
     }
 }
@@ -713,7 +713,13 @@ fn ensure_unix_tls_pthread_key() -> libc::pthread_key_t {
         let _ = unsafe { libc::pthread_key_create(&raw mut key, None) };
         #[cfg(all(target_os = "macos", target_pointer_width = "64"))]
         let key_u64: u64 = key;
-        #[cfg(not(all(target_os = "macos", target_pointer_width = "64")))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let key_u64 = u64::from(key);
+        #[cfg(not(any(
+            all(target_os = "macos", target_pointer_width = "64"),
+            target_os = "linux",
+            target_os = "android",
+        )))]
         let key_u64 = u64::try_from(key).unwrap_or(0);
         UNIX_TLS_PTHREAD_KEY.store(key_u64, Ordering::Release);
         UNIX_TLS_KEY_READY.store(true, Ordering::Release);
@@ -724,15 +730,15 @@ fn ensure_unix_tls_pthread_key() -> libc::pthread_key_t {
 #[cfg(windows)]
 unsafe extern "system" {
     /// Allocates a Win32 Fiber-Local Storage (`FLS`) slot with an automatic thread-termination callback.
-    fn FlsAlloc(lp_callback: Option<unsafe extern "system" fn(*mut core::ffi::c_void)>) -> u32;
+    fn FlsAlloc(lp_callback: Option<unsafe extern "system" fn(*mut c_void)>) -> u32;
     /// Stores `lp_fls_data` in the calling Win32 thread's `FLS` slot for `dw_fls_index`.
-    fn FlsSetValue(dw_fls_index: u32, lp_fls_data: *mut core::ffi::c_void) -> i32;
+    fn FlsSetValue(dw_fls_index: u32, lp_fls_data: *mut c_void) -> i32;
     /// Allocates a Win32 Thread-Local Storage (`TLS`) index for lock-free VEH/fiber lookups.
     fn TlsAlloc() -> u32;
     /// Reads the calling Win32 thread's `TLS` slot for `dw_tls_index`.
-    fn TlsGetValue(dw_tls_index: u32) -> *mut core::ffi::c_void;
+    fn TlsGetValue(dw_tls_index: u32) -> *mut c_void;
     /// Writes `lp_tls_value` to the calling Win32 thread's `TLS` slot for `dw_tls_index`.
-    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut core::ffi::c_void) -> i32;
+    fn TlsSetValue(dw_tls_index: u32, lp_tls_value: *mut c_void) -> i32;
 }
 
 /// Lock-free flag indicating whether [`WIN32_TLS_CTX_INDEX`] has been allocated via `TlsAlloc`.
@@ -767,7 +773,7 @@ fn ensure_win32_tls_ctx_index() -> u32 {
 /// # Safety
 /// Invoked by Windows `ntdll` during Win32 thread exit when the thread's `FLS` value is non-null.
 #[cfg(windows)]
-unsafe extern "system" fn on_win32_fls_thread_exit(lp_fls_data: *mut core::ffi::c_void) {
+unsafe extern "system" fn on_win32_fls_thread_exit(lp_fls_data: *mut c_void) {
     let _ = detach_domain_by_token(DomainExitToken::from_fls_payload(lp_fls_data));
 }
 
@@ -793,7 +799,7 @@ fn win32_fls_cleanup_index() -> u32 {
 pub(crate) fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
     #[cfg(unix)]
     {
-        let ready: u8;
+        let ready: u32;
         let raw_key: u64;
         #[cfg(target_arch = "aarch64")]
         // SAFETY: `AtomicBool` (`u8`) and `AtomicU64` (`u64`) have guaranteed layout parity with their
@@ -824,7 +830,7 @@ pub(crate) fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
         }
         #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
         {
-            ready = u8::from(UNIX_TLS_KEY_READY.load(Ordering::Acquire));
+            ready = u32::from(UNIX_TLS_KEY_READY.load(Ordering::Acquire));
             raw_key = UNIX_TLS_PTHREAD_KEY.load(Ordering::Acquire);
         }
         if ready == 0 {
@@ -833,9 +839,7 @@ pub(crate) fn tls_get_domain_ctx() -> *mut ThreadDomainContext {
         #[cfg(target_os = "macos")]
         let key: libc::pthread_key_t = raw_key;
         #[cfg(not(target_os = "macos"))]
-        let Ok(key) = libc::pthread_key_t::try_from(raw_key) else {
-            return ptr::null_mut();
-        };
+        let key: libc::pthread_key_t = libc::pthread_key_t::try_from(raw_key).unwrap_or(0);
         // SAFETY: `key` was allocated by `pthread_key_create` before `UNIX_TLS_KEY_READY` became `true`.
         unsafe { libc::pthread_getspecific(key) }.cast::<ThreadDomainContext>()
     }
@@ -871,7 +875,7 @@ fn tls_set_domain_ctx(ptr: *mut ThreadDomainContext, exit_token: DomainExitToken
     {
         let tls_idx = ensure_win32_tls_ctx_index();
         // SAFETY: `tls_idx` was allocated by `TlsAlloc`.
-        let _ = unsafe { TlsSetValue(tls_idx, ptr.cast::<core::ffi::c_void>()) };
+        let _ = unsafe { TlsSetValue(tls_idx, ptr.cast::<c_void>()) };
         let idx = win32_fls_cleanup_index();
         let payload = exit_token.to_fls_payload();
         // SAFETY: `idx` was allocated by `FlsAlloc` (or rejected cleanly by `FlsSetValue` if `FLS_OUT_OF_INDEXES`)
@@ -903,12 +907,9 @@ fn tls_clear_domain_ctx() -> DomainExitToken {
     }
     #[cfg(windows)]
     {
-        if WIN32_TLS_KEY_READY.load(Ordering::Acquire) {
-            let tls_idx =
-                u32::try_from(WIN32_TLS_CTX_INDEX.load(Ordering::Acquire)).unwrap_or(u32::MAX);
-            // SAFETY: Clearing the calling Win32 thread's `TLS` slot to `NULL`.
-            let _ = unsafe { TlsSetValue(tls_idx, ptr::null_mut()) };
-        }
+        let tls_idx = ensure_win32_tls_ctx_index();
+        // SAFETY: Clearing the calling Win32 thread's `TLS` slot to `NULL`.
+        let _ = unsafe { TlsSetValue(tls_idx, ptr::null_mut()) };
         let idx = win32_fls_cleanup_index();
         // SAFETY: Resetting the calling Win32 thread's `FLS` slot to `NULL` disarms `on_win32_fls_thread_exit`.
         let _ = unsafe { FlsSetValue(idx, DomainExitToken::UNATTACHED.to_fls_payload()) };
@@ -1388,26 +1389,22 @@ pub(crate) fn query_os_thread_stack_geometry(fallback_sp: usize) -> (usize, (usi
     #[cfg(all(target_os = "linux", not(target_env = "musl")))]
     {
         // SAFETY: `pthread_attr_t` is zero-initialized and destroyed after `pthread_getattr_np`.
-        unsafe {
+        let (low, sz, gsz) = unsafe {
             let mut attr: libc::pthread_attr_t = core::mem::zeroed();
-            if libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr) == 0 {
-                let mut base: *mut core::ffi::c_void = ptr::null_mut();
-                let mut sz: usize = 0;
-                let mut gsz: usize = 0;
-                let ok = libc::pthread_attr_getstack(&raw const attr, &raw mut base, &raw mut sz);
-                let _ = libc::pthread_attr_getguardsize(&raw const attr, &raw mut gsz);
-                let _ = libc::pthread_attr_destroy(&raw mut attr);
-                if ok == 0 && !base.is_null() {
-                    let low = base.addr();
-                    let guard = gsz.max(65_536);
-                    return (
-                        low.saturating_add(sz).max(fallback_sp),
-                        (low.saturating_sub(guard), low),
-                    );
-                }
-            }
-        }
-        (fallback_sp, (0, 0))
+            let mut base: *mut c_void = ptr::null_mut();
+            let mut sz_out: usize = 0;
+            let mut gsz_out: usize = 0;
+            let _ = libc::pthread_getattr_np(libc::pthread_self(), &raw mut attr);
+            let _ = libc::pthread_attr_getstack(&raw const attr, &raw mut base, &raw mut sz_out);
+            let _ = libc::pthread_attr_getguardsize(&raw const attr, &raw mut gsz_out);
+            let _ = libc::pthread_attr_destroy(&raw mut attr);
+            (base.addr(), sz_out, gsz_out)
+        };
+        let guard = gsz.max(65_536);
+        (
+            low.saturating_add(sz).max(fallback_sp),
+            (low.saturating_sub(guard), low),
+        )
     }
     #[cfg(any(target_os = "freebsd", target_os = "netbsd", target_os = "openbsd"))]
     {
@@ -1416,7 +1413,7 @@ pub(crate) fn query_os_thread_stack_geometry(fallback_sp: usize) -> (usize, (usi
             let mut attr: libc::pthread_attr_t = core::mem::zeroed();
             if libc::pthread_attr_init(&raw mut attr) == 0 {
                 let got = libc::pthread_attr_get_np(libc::pthread_self(), &raw mut attr);
-                let mut base: *mut core::ffi::c_void = ptr::null_mut();
+                let mut base: *mut c_void = ptr::null_mut();
                 let mut sz: usize = 0;
                 let mut gsz: usize = 0;
                 let ok = if got == 0 {

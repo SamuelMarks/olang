@@ -278,6 +278,27 @@ fn lz77_compress(buf: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Formats a `usize` decimal literal with `_` thousands separators to satisfy `clippy::unreadable_literal`.
+///
+/// # Arguments
+/// * `val` - Unsigned integer value to render.
+///
+/// # Returns
+/// Rust integer literal string grouped in 3-digit blocks (e.g. `"177_208"`).
+fn format_usize_with_separators(val: usize) -> String {
+    let raw = val.to_string();
+    let len = raw.len();
+    let mut out = String::with_capacity(len.saturating_add(len / 3));
+    for (idx, ch) in raw.chars().enumerate() {
+        let rem = len.saturating_sub(idx);
+        if idx > 0 && rem.is_multiple_of(3) {
+            out.push('_');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Emits `stdlib_wasm_lz77.bin` and `stdlib_wasm_index.rs` into `out_dir` from `manifest_dir/../../stdlib`.
 ///
 /// # Arguments
@@ -320,7 +341,7 @@ fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> Resul
     let _ = writeln!(
         index_rs,
         "const WASM_STDLIB_UNCOMPRESSED_LEN: usize = {};",
-        concat_text.len()
+        format_usize_with_separators(concat_text.len())
     );
     let _ = writeln!(
         index_rs,
@@ -331,9 +352,11 @@ fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> Resul
         "const WASM_STDLIB_UNIT_SLICES: [(&str, &str, &str, usize, usize); 80] = ["
     );
     for (stem, mod_name, ocmi_name, start, len) in slices {
+        let start_lit = format_usize_with_separators(start);
+        let len_lit = format_usize_with_separators(len);
         let _ = writeln!(
             index_rs,
-            "    ({stem:?}, {mod_name:?}, {ocmi_name:?}, {start}, {len}),"
+            "    ({stem:?}, {mod_name:?}, {ocmi_name:?}, {start_lit}, {len_lit}),"
         );
     }
     let _ = writeln!(index_rs, "];");

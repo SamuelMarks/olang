@@ -659,7 +659,7 @@ fn stage_unix_fs_and_dir_covered() -> OlangResult<()> {
         &[mk_str("/nonexistent_olang_open_xyz"), ti(0), ti(0)],
     )?;
     check(
-        olang_rt::ffi::unix_ops::classify_posix_file_kind(u32::from(libc::S_IFBLK)) == 3,
+        olang_rt::ffi::unix_ops::classify_posix_file_kind(0o060_000) == 3,
         "S_IFBLK maps to Unix.S_BLK (3)",
     )?;
 

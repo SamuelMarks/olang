@@ -1049,6 +1049,14 @@ fn sys_osdeps_winsupport_unixsupport_and_socketaddr_c_abi() -> OlangResult<()> {
         caml_stat_free(u16_null.cast::<c_void>());
         caml_stat_free(u16_str.cast::<c_void>());
 
+        #[cfg(windows)]
+        let os_dup = {
+            let u16_mod = caml_stat_strdup_to_utf16(c"path/to/mod".as_ptr());
+            let dup = caml_stat_strdup_os(u16_mod.cast_const());
+            caml_stat_free(u16_mod.cast::<c_void>());
+            dup
+        };
+        #[cfg(not(windows))]
         let os_dup = caml_stat_strdup_os(c"path/to/mod".as_ptr());
         let os_val = caml_copy_string_of_os(os_dup.cast_const());
         caml_stat_free(os_dup.cast::<c_void>());
@@ -1090,9 +1098,9 @@ fn sys_osdeps_winsupport_unixsupport_and_socketaddr_c_abi() -> OlangResult<()> {
     }
 
     // 3. `<caml/unixsupport.h>`: `encode_unix_error_variant`, `unix_error`, `uerror`:
-    let known_err = encode_unix_error_variant(libc::ENOENT);
+    let known_err = encode_unix_error_variant(2);
     let unk_err = encode_unix_error_variant(777_777);
-    let ue1 = catch_caml_exception(|| unsafe { unix_error(libc::ENOENT, c"open".as_ptr(), 0) });
+    let ue1 = catch_caml_exception(|| unsafe { unix_error(2, c"open".as_ptr(), 0) });
     let ue2 = catch_caml_exception(|| unsafe { unix_error(777_777, c"custom".as_ptr(), pref_s) });
     let ue3 = catch_caml_exception(|| unsafe { uerror(c"read".as_ptr(), 0) });
     ensure(
@@ -1104,14 +1112,61 @@ fn sys_osdeps_winsupport_unixsupport_and_socketaddr_c_abi() -> OlangResult<()> {
         "uerror and unix_error verified",
     )?;
 
-    // 4. `<caml/socketaddr.h>`: `caml_unix_get_sockaddr` and `caml_unix_alloc_sockaddr` across UNIX, IPv4, IPv6, and errors:
-    exercise_socketaddr_roundtrips_and_errors()
+    // 4. `<caml/socketaddr.h>`: `caml_unix_get_sockaddr` and `caml_unix_alloc_sockaddr`:
+    #[cfg(unix)]
+    exercise_socketaddr_roundtrips_and_errors()?;
+    #[cfg(not(unix))]
+    exercise_non_unix_socketaddr_contracts()?;
+    Ok(())
+}
+
+/// Exercises non-Unix `<caml/socketaddr.h>` null/empty/unsupported contracts across all branches.
+///
+/// # Errors
+/// Returns [`OlangError`] on mismatch.
+#[cfg(not(unix))]
+fn exercise_non_unix_socketaddr_contracts() -> OlangResult<()> {
+    let mut storage = [0_u8; 128];
+    let mut slen: CamlSocklenParam = 99;
+    let saddr_ptr = storage.as_mut_ptr().cast::<c_void>();
+
+    unsafe { caml_unix_get_sockaddr(val_int(0), saddr_ptr, &raw mut slen) };
+    let null_get1 = catch_caml_exception(|| {
+        unsafe { caml_unix_get_sockaddr(val_int(0), ptr::null_mut(), &raw mut slen) };
+        RuntimeValue::UNIT
+    });
+    let null_get2 = catch_caml_exception(|| {
+        unsafe { caml_unix_get_sockaddr(val_int(0), saddr_ptr, ptr::null_mut()) };
+        RuntimeValue::UNIT
+    });
+    let null_alloc1 = catch_caml_exception(|| {
+        let _ = unsafe { caml_unix_alloc_sockaddr(ptr::null(), 16, -1) };
+        RuntimeValue::UNIT
+    });
+    let null_alloc2 = catch_caml_exception(|| {
+        let _ = unsafe { caml_unix_alloc_sockaddr(saddr_ptr.cast_const(), 0, -1) };
+        RuntimeValue::UNIT
+    });
+    let unsup_alloc = catch_caml_exception(|| {
+        let _ = unsafe { caml_unix_alloc_sockaddr(saddr_ptr.cast_const(), 16, -1) };
+        RuntimeValue::UNIT
+    });
+    ensure(
+        slen == 0
+            && matches!(null_get1, ArchCatchOutcome::Raised(_))
+            && matches!(null_get2, ArchCatchOutcome::Raised(_))
+            && matches!(null_alloc1, ArchCatchOutcome::Raised(_))
+            && matches!(null_alloc2, ArchCatchOutcome::Raised(_))
+            && matches!(unsup_alloc, ArchCatchOutcome::Raised(_)),
+        "non-Unix socketaddr contracts verified",
+    )
 }
 
 /// Exercises valid UNIX, IPv4, and IPv6 socket-address round-trips.
 ///
 /// # Errors
 /// Returns [`OlangError`] on mismatch.
+#[cfg(unix)]
 fn exercise_socketaddr_roundtrips_and_errors() -> OlangResult<()> {
     let mut storage: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
     let mut slen: CamlSocklenParam = 0;
@@ -1161,6 +1216,7 @@ fn exercise_socketaddr_roundtrips_and_errors() -> OlangResult<()> {
 ///
 /// # Errors
 /// Returns [`OlangError`] on mismatch.
+#[cfg(unix)]
 fn exercise_socketaddr_error_branches() -> OlangResult<()> {
     let mut storage: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
     let mut slen: CamlSocklenParam = 0;
