@@ -615,8 +615,10 @@ fn elf_default_pie_bsd_triples_and_linkall_ccopt_covered() -> OlangResult<()> {
         );
         check(
             !default_pie.contains(&OsString::from("-no-pie"))
+                && default_pie.contains(&OsString::from("-Wl,-z,notext"))
                 && default_pie.contains(&OsString::from("-Wl,--gc-sections"))
                 && explicit_no_pie_linkall.contains(&OsString::from("-no-pie"))
+                && !explicit_no_pie_linkall.contains(&OsString::from("-Wl,-z,notext"))
                 && !explicit_no_pie_linkall.contains(&OsString::from("-Wl,--gc-sections")),
             elf_triple_s,
         )?;

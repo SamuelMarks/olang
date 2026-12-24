@@ -2722,8 +2722,7 @@ fn phase_m4_codeview_paths_and_cpu_policies_covered() -> OlangResult<()> {
             && resolve_cpu_and_features_strings(&win_arm, &TargetCpuPolicy::GenericBaseline).0
                 == "generic"
             && resolve_cpu_and_features_strings(&riscv, &TargetCpuPolicy::GenericBaseline)
-                .0
-                .is_empty()
+                == (String::from("generic-rv64"), String::from("+m,+a,+f,+d,+c"))
             && resolve_cpu_and_features_strings(&other, &TargetCpuPolicy::GenericBaseline)
                 .0
                 .is_empty()
@@ -2734,8 +2733,7 @@ fn phase_m4_codeview_paths_and_cpu_policies_covered() -> OlangResult<()> {
             && resolve_cpu_and_features_strings(&win_arm, &TargetCpuPolicy::WasmRelaxedSimd).0
                 == "generic"
             && resolve_cpu_and_features_strings(&riscv, &TargetCpuPolicy::HostNative)
-                .0
-                .is_empty()
+                == (String::from("generic-rv64"), String::from("+m,+a,+f,+d,+c"))
             && !resolve_cpu_and_features_strings(&win_x64, &TargetCpuPolicy::HostNative)
                 .0
                 .is_empty()
@@ -2875,8 +2873,11 @@ const TAILCC_MUTUAL_SIBLING_MLIR: &str = r#"module {
     %r = llvm.call tail @c_apply_sink(%ds, %i0) : (!llvm.ptr, i64) -> i64
     llvm.return %r : i64
   }
-  llvm.func @ccc_bridge_to_tailcc(%ds: !llvm.ptr, %n: i64, %acc: !llvm.ptr<1>) -> !llvm.ptr<1> {
-    llvm.call @c_poll(%ds) : (!llvm.ptr) -> ()
+  llvm.func @ccc_bridge_to_tailcc(%ds: !llvm.ptr, %n: i64, %acc: !llvm.ptr<1>) -> !llvm.ptr<1> attributes {garbageCollector = "statepoint-example", passthrough = ["noinline"]} {
+    %c1 = llvm.mlir.constant(1 : i64) : i64
+    %aligned_slot = llvm.alloca %c1 x i64 {alignment = 64 : i64} : (i64) -> !llvm.ptr
+    llvm.store %n, %aligned_slot : i64, !llvm.ptr
+    llvm.call @c_poll(%aligned_slot) : (!llvm.ptr) -> ()
     %r = llvm.call tailcc @Ping__step2(%ds, %n, %acc) : (!llvm.ptr, i64, !llvm.ptr<1>) -> !llvm.ptr<1>
     llvm.return %r : !llvm.ptr<1>
   }
@@ -3803,7 +3804,8 @@ fn phase_w5_wasm_startup_command_and_reactor_synthesis_covered() -> OlangResult<
 #[test]
 fn systemz_s390x_and_powerpc64le_targets_emit_assembly_and_elf64_objects() -> OlangResult<()> {
     use olang_codegen::{
-        TargetCpuPolicy, resolve_cpu_and_features_strings, target_supports_llvm_statepoints,
+        TargetCpuPolicy, normalize_bitcode_triple, normalize_llvm_target_triple,
+        resolve_cpu_and_features_strings, target_supports_llvm_statepoints,
     };
 
     let backend = Llvm23TargetBackend::new();
@@ -3813,9 +3815,14 @@ fn systemz_s390x_and_powerpc64le_targets_emit_assembly_and_elf64_objects() -> Ol
     let ppc64le = TargetTriple::new("powerpc64le-unknown-linux-gnu")?;
     let ppc_short = TargetTriple::new("ppc64le-unknown-linux-gnu")?;
     let riscv = TargetTriple::new("riscv64-unknown-linux-gnu")?;
+    let riscv_gc = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
 
     check(
-        resolve_cpu_and_features_strings(&s390x, &TargetCpuPolicy::GenericBaseline).0 == "z14"
+        normalize_llvm_target_triple("riscv64gc-unknown-linux-gnu") == "riscv64-unknown-linux-gnu"
+            && normalize_bitcode_triple("riscv64gc-unknown-linux-gnu")
+                == "riscv64-unknown-linux-gnu"
+            && resolve_cpu_and_features_strings(&s390x, &TargetCpuPolicy::GenericBaseline).0
+                == "z14"
             && resolve_cpu_and_features_strings(&s390x, &TargetCpuPolicy::HostNative).0 == "z14"
             && resolve_cpu_and_features_strings(&ppc64le, &TargetCpuPolicy::GenericBaseline).0
                 == "pwr9"
@@ -3823,9 +3830,10 @@ fn systemz_s390x_and_powerpc64le_targets_emit_assembly_and_elf64_objects() -> Ol
             && resolve_cpu_and_features_strings(&ppc_short, &TargetCpuPolicy::GenericBaseline).0
                 == "pwr9"
             && target_supports_llvm_statepoints(&riscv)
+            && target_supports_llvm_statepoints(&riscv_gc)
             && !target_supports_llvm_statepoints(&s390x)
             && !target_supports_llvm_statepoints(&ppc64le),
-        "s390x selects z14, powerpc64le/ppc64le selects pwr9, and riscv64 enables LLVM 23 statepoints",
+        "s390x selects z14, powerpc64le/ppc64le selects pwr9, and riscv64/riscv64gc enables LLVM 23 statepoints",
     )?;
 
     let s390x_asm_req = CodegenRequest::new(
@@ -3870,16 +3878,29 @@ fn systemz_s390x_and_powerpc64le_targets_emit_assembly_and_elf64_objects() -> Ol
         riscv,
         OptimizationLevel::O2,
         CodegenArtifactKind::NativeObject,
+        src.clone(),
+    );
+    let riscv_gc_obj_req = CodegenRequest::new(
+        riscv_gc,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
         src,
     );
     let riscv_obj = compile_llvm_dialect_module(&backend, &mlir, &riscv_obj_req)?;
+    let riscv_gc_obj = compile_llvm_dialect_module(&backend, &mlir, &riscv_gc_obj_req)?;
     check(
         ppc_asm_s.contains(".abiversion 2")
             && ppc_asm_s.contains("ocaml_add")
             && ppc_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F'])
             && ppc_obj.as_bytes().get(18..20) == Some(&[21, 0x00])
-            && riscv_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F']),
-        "PowerPC64LE pwr9 emits ELFv2 EM_PPC64 (21) object and RISC-V remaps tailcc cleanly",
+            && riscv_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F'])
+            && riscv_gc_obj.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F'])
+            && riscv_gc_obj.as_bytes().get(18..20) == Some(&[243, 0x00])
+            && riscv_gc_obj
+                .as_bytes()
+                .get(48)
+                .is_some_and(|&flags| (flags & 0x05) == 0x05),
+        "PowerPC64LE pwr9 emits ELFv2 EM_PPC64 (21) object and riscv64gc emits LP64D+RVC EM_RISCV (243) object",
     )
 }
 

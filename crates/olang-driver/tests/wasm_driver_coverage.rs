@@ -2117,6 +2117,10 @@ fn verify_bridged_asyncify_and_wasip2_componentize(
         WasmAsyncifyPassPolicy::RunAsyncify,
         (vfs, &scripted),
     )?;
+    check(
+        vfs.exists(Path::new("/wd/asyncify_onlylist.txt")),
+        "bridged asyncify spills onlylist patterns to response file to avoid E2BIG",
+    )?;
     verify_postlink_opt_and_componentize_errors(&tc, vfs, comp_p, wasip1, wasip2, a_no_wat)
 }
 

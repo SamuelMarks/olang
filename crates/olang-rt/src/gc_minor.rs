@@ -960,122 +960,107 @@ mod elf_unwind {
         0
     }
 
-    /// Reads `(pc, sp, fp, lr)` from the calling ELF frame without clobbering registers or stack.
-    ///
-    /// # Returns
-    /// Tuple `(cur_pc, stack_ptr, frame_ptr, link_reg)`.
-    #[inline]
-    fn read_live_elf_regs() -> (u64, usize, usize, u64) {
-        #[cfg(target_arch = "aarch64")]
-        {
-            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
-            // SAFETY: Side-effect-free read of `pc`, `sp`, `x29`, and `x30`.
-            unsafe {
-                core::arch::asm!(
-                    "adr {pc}, .",
-                    "mov {sp}, sp",
-                    "mov {fp}, x29",
-                    "mov {lr}, x30",
-                    pc = out(reg) cur_pc,
-                    sp = out(reg) stack_ptr,
-                    fp = out(reg) frame_ptr,
-                    lr = out(reg) link_reg,
-                    options(nomem, nostack, preserves_flags),
-                );
+    /// Captures `(cur_pc, stack_ptr, frame_ptr, link_reg)` directly inside the caller's stack frame
+    /// without pushing a child helper activation (preserving `SP`/`PC` validity at `opt-level = 0`).
+    macro_rules! capture_live_elf_regs_in_frame {
+        () => {{
+            #[cfg(target_arch = "aarch64")]
+            {
+                let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+                // SAFETY: Side-effect-free read of `pc`, `sp`, `x29`, and `x30`.
+                unsafe {
+                    core::arch::asm!(
+                        "adr {pc}, .",
+                        "mov {sp}, sp",
+                        "mov {fp}, x29",
+                        "mov {lr}, x30",
+                        pc = out(reg) cur_pc,
+                        sp = out(reg) stack_ptr,
+                        fp = out(reg) frame_ptr,
+                        lr = out(reg) link_reg,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                (cur_pc, stack_ptr, frame_ptr, link_reg)
             }
-            (cur_pc, stack_ptr, frame_ptr, link_reg)
-        }
-        #[cfg(target_arch = "x86_64")]
-        {
-            let (cur_pc, stack_ptr, frame_ptr): (u64, usize, usize);
-            // SAFETY: Side-effect-free read of `rip`, `rsp`, and `rbp`.
-            unsafe {
-                core::arch::asm!(
-                    "lea {pc}, [rip + 0]",
-                    "mov {sp}, rsp",
-                    "mov {fp}, rbp",
-                    pc = out(reg) cur_pc,
-                    sp = out(reg) stack_ptr,
-                    fp = out(reg) frame_ptr,
-                    options(nomem, nostack, preserves_flags),
-                );
+            #[cfg(target_arch = "x86_64")]
+            {
+                let (cur_pc, stack_ptr, frame_ptr): (u64, usize, usize);
+                // SAFETY: Side-effect-free read of `rip`, `rsp`, and `rbp`.
+                unsafe {
+                    core::arch::asm!(
+                        "lea {pc}, [rip + 0]",
+                        "mov {sp}, rsp",
+                        "mov {fp}, rbp",
+                        pc = out(reg) cur_pc,
+                        sp = out(reg) stack_ptr,
+                        fp = out(reg) frame_ptr,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                (cur_pc, stack_ptr, frame_ptr, 0_u64)
             }
-            (cur_pc, stack_ptr, frame_ptr, 0)
-        }
-        #[cfg(target_arch = "riscv64")]
-        {
-            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
-            // SAFETY: Side-effect-free read of `pc`, `sp`, `s0`, and `ra`.
-            unsafe {
-                core::arch::asm!(
-                    "auipc {pc}, 0",
-                    "mv {sp}, sp",
-                    "mv {fp}, s0",
-                    "mv {lr}, ra",
-                    pc = out(reg) cur_pc,
-                    sp = out(reg) stack_ptr,
-                    fp = out(reg) frame_ptr,
-                    lr = out(reg) link_reg,
-                    options(nomem, nostack, preserves_flags),
-                );
+            #[cfg(target_arch = "riscv64")]
+            {
+                let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+                // SAFETY: Side-effect-free read of `pc`, `sp`, `s0`, and `ra`.
+                unsafe {
+                    core::arch::asm!(
+                        "auipc {pc}, 0",
+                        "mv {sp}, sp",
+                        "mv {fp}, s0",
+                        "mv {lr}, ra",
+                        pc = out(reg) cur_pc,
+                        sp = out(reg) stack_ptr,
+                        fp = out(reg) frame_ptr,
+                        lr = out(reg) link_reg,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                (cur_pc, stack_ptr, frame_ptr, link_reg)
             }
-            (cur_pc, stack_ptr, frame_ptr, link_reg)
-        }
-        #[cfg(target_arch = "s390x")]
-        {
-            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
-            // SAFETY: Side-effect-free read of `pc`, `%r15`, `%r11`, and `%r14`.
-            unsafe {
-                core::arch::asm!(
-                    "larl {pc}, .",
-                    "lgr {sp}, %r15",
-                    "lgr {fp}, %r11",
-                    "lgr {lr}, %r14",
-                    pc = out(reg) cur_pc,
-                    sp = out(reg) stack_ptr,
-                    fp = out(reg) frame_ptr,
-                    lr = out(reg) link_reg,
-                    options(nomem, nostack, preserves_flags),
-                );
+            #[cfg(target_arch = "s390x")]
+            {
+                let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+                // SAFETY: Side-effect-free read of `pc`, `%r15`, `%r11`, and `%r14`.
+                unsafe {
+                    core::arch::asm!(
+                        "larl {pc}, .",
+                        "lgr {sp}, %r15",
+                        "lgr {fp}, %r11",
+                        "lgr {lr}, %r14",
+                        pc = out(reg) cur_pc,
+                        sp = out(reg) stack_ptr,
+                        fp = out(reg) frame_ptr,
+                        lr = out(reg) link_reg,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                (cur_pc, stack_ptr, frame_ptr, link_reg)
             }
-            (cur_pc, stack_ptr, frame_ptr, link_reg)
-        }
-        #[cfg(target_arch = "powerpc64")]
-        {
-            let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
-            // SAFETY: Side-effect-free read of `pc` (saving/restoring `lr`), `r1`, `r31`, and `lr`.
-            unsafe {
-                core::arch::asm!(
-                    "mflr {lr}",
-                    "bcl 20, 31, 1f",
-                    "1:",
-                    "mflr {pc}",
-                    "mtlr {lr}",
-                    "mr {sp}, 1",
-                    "mr {fp}, 31",
-                    pc = out(reg) cur_pc,
-                    sp = out(reg) stack_ptr,
-                    fp = out(reg) frame_ptr,
-                    lr = out(reg) link_reg,
-                    options(nomem, nostack),
-                );
+            #[cfg(target_arch = "powerpc64")]
+            {
+                let (cur_pc, stack_ptr, frame_ptr, link_reg): (u64, usize, usize, u64);
+                // SAFETY: Side-effect-free read of `pc` (saving/restoring `lr`), `r1`, `r31`, and `lr`.
+                unsafe {
+                    core::arch::asm!(
+                        "mflr {lr}",
+                        "bcl 20, 31, 1f",
+                        "1:",
+                        "mflr {pc}",
+                        "mtlr {lr}",
+                        "mr {sp}, 1",
+                        "mr {fp}, 31",
+                        pc = out(reg) cur_pc,
+                        sp = out(reg) stack_ptr,
+                        fp = out(reg) frame_ptr,
+                        lr = out(reg) link_reg,
+                        options(nomem, nostack),
+                    );
+                }
+                (cur_pc, stack_ptr, frame_ptr, link_reg)
             }
-            (cur_pc, stack_ptr, frame_ptr, link_reg)
-        }
-    }
-
-    /// Captures a live `(DwarfUnwindRegs, stack_ptr)` seed on the executing ELF CPU architecture.
-    ///
-    /// # Returns
-    /// `(seed, stack_ptr)` for the calling frame.
-    #[inline]
-    fn capture_live_elf_seed() -> (DwarfUnwindRegs, usize) {
-        let arch = StackMapArch::current_host();
-        let (cur_pc, stack_ptr, frame_ptr, link_reg) = read_live_elf_regs();
-        (
-            DwarfUnwindRegs::from_live_seed(arch, cur_pc, stack_ptr, frame_ptr, link_reg),
-            stack_ptr,
-        )
+        }};
     }
 
     /// Virtually unwinds an active or paused ELF stack range `[low_sp .. stack_top)` across all 5 architectures.
@@ -1102,24 +1087,27 @@ mod elf_unwind {
             );
         }
         let host_arch = StackMapArch::current_host();
-        let (seed, read_low, mc_addr_opt) =
-            if let Some((mc, mc_addr)) = crate::arch::lookup_paused_context_entry_by_sp(low_sp) {
-                (
-                    DwarfUnwindRegs::from_machine_context_for_arch(host_arch, &mc),
-                    low_sp,
-                    mc_addr,
-                )
-            } else {
-                let (live_seed, stack_ptr) = capture_live_elf_seed();
-                let is_active_thread_stack = low_sp < stack_top
-                    && stack_ptr < stack_top
-                    && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
-                    && (stack_ptr >= low_sp || low_sp.saturating_sub(stack_ptr) <= 64 * 1024);
-                if !is_active_thread_stack {
-                    return None;
-                }
-                (live_seed, stack_ptr, None)
-            };
+        let (seed, read_low, mc_addr_opt) = if let Some((mc, mc_addr)) =
+            crate::arch::lookup_paused_context_entry_by_sp(low_sp)
+        {
+            (
+                DwarfUnwindRegs::from_machine_context_for_arch(host_arch, &mc),
+                low_sp,
+                mc_addr,
+            )
+        } else {
+            let (cur_pc, stack_ptr, frame_ptr, link_reg) = capture_live_elf_regs_in_frame!();
+            let live_seed =
+                DwarfUnwindRegs::from_live_seed(host_arch, cur_pc, stack_ptr, frame_ptr, link_reg);
+            let is_active_thread_stack = low_sp < stack_top
+                && stack_ptr < stack_top
+                && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
+                && (stack_ptr >= low_sp || low_sp.saturating_sub(stack_ptr) <= 64 * 1024);
+            if !is_active_thread_stack {
+                return None;
+            }
+            (live_seed, stack_ptr, None)
+        };
 
         // SAFETY: `[read_low .. stack_top)` is a pinned readable stack range.
         let read_stack_u64 =
@@ -1246,9 +1234,7 @@ mod macho_unwind {
                 let slide = i64::try_from(_dyld_get_image_vmaddr_slide(idx)).unwrap_or(0);
                 super::macho_unwind_module_from_raw_header(hdr_ptr, slide)
             };
-            if let Some(m) = m_opt {
-                modules.push(m);
-            }
+            modules.extend(m_opt);
         }
         modules
     }

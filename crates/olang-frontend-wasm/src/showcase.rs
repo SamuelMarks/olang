@@ -665,22 +665,25 @@ fn build_correlated_span(
 pub fn execute_passglass_compile_request(
     req: &PassglassCompileRequest,
 ) -> PassglassCompileResponse {
-    let pipeline_res = resolve_request_standard(req.standard.as_deref())
-        .map_err(|e| (OcamlStandard::V5_5, e))
-        .and_then(|standard| {
-            typecheck_showcase_source(&req.filename, &req.source, standard)
-                .and_then(|typed| {
-                    lower_typed_module_to_spec(&typed)
-                        .and_then(|spec| {
-                            lower_hloml_spec_to_showcase_artifacts(&typed.unit_name, &spec)
-                        })
-                        .map(|artifacts| (standard, typed, artifacts))
-                })
-                .map_err(|e| (standard, e))
+    let standard = match resolve_request_standard(req.standard.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return compile_error_response(
+                OcamlStandard::V5_5,
+                req.target,
+                vec![WasmDiagnostic::from_olang_error(&err, &req.filename)],
+            );
+        }
+    };
+    let pipeline_res =
+        typecheck_showcase_source(&req.filename, &req.source, standard).and_then(|typed| {
+            lower_typed_module_to_spec(&typed)
+                .and_then(|spec| lower_hloml_spec_to_showcase_artifacts(&typed.unit_name, &spec))
+                .map(|artifacts| (typed, artifacts))
         });
 
     match pipeline_res {
-        Ok((standard, typed, artifacts)) => {
+        Ok((typed, artifacts)) => {
             let diagnostics: Vec<WasmDiagnostic> = typed
                 .warnings
                 .iter()
@@ -727,7 +730,7 @@ pub fn execute_passglass_compile_request(
                 diagnostics,
             }
         }
-        Err((standard, err)) => compile_error_response(
+        Err(err) => compile_error_response(
             standard,
             req.target,
             vec![WasmDiagnostic::from_olang_error(&err, &req.filename)],
@@ -797,20 +800,27 @@ pub fn execute_passglass_compile_json_bytes(request_bytes: &[u8]) -> String {
 /// Complete [`PassglassRunResponse`].
 #[must_use]
 pub fn execute_passglass_run_request(req: &PassglassRunRequest) -> PassglassRunResponse {
-    let prep_res = resolve_request_standard(req.standard.as_deref())
-        .map_err(|e| (OcamlStandard::V5_5, e))
-        .and_then(|standard| {
-            typecheck_showcase_source(&req.filename, &req.source, standard)
-                .and_then(|typed| {
-                    compile_typed_module(&typed, Path::new(&req.filename))
-                        .and_then(|unit| Vm::new().map(|vm| (standard, typed, unit, vm)))
-                })
-                .map_err(|e| (standard, e))
+    let standard = match resolve_request_standard(req.standard.as_deref()) {
+        Ok(resolved) => resolved,
+        Err(err) => {
+            return run_error_response(
+                OcamlStandard::V5_5,
+                String::new(),
+                String::new(),
+                0,
+                vec![WasmDiagnostic::from_olang_error(&err, &req.filename)],
+            );
+        }
+    };
+    let prep_res =
+        typecheck_showcase_source(&req.filename, &req.source, standard).and_then(|typed| {
+            compile_typed_module(&typed, Path::new(&req.filename))
+                .and_then(|unit| Vm::new().map(|vm| (typed, unit, vm)))
         });
 
-    let (standard, typed, unit, mut vm) = match prep_res {
+    let (typed, unit, mut vm) = match prep_res {
         Ok(tuple) => tuple,
-        Err((standard, err)) => {
+        Err(err) => {
             return run_error_response(
                 standard,
                 String::new(),

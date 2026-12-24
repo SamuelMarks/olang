@@ -635,6 +635,30 @@ fn setup_unrooted_finalisers_and_ephemeron(
     )
 }
 
+/// Zeroes transient stack memory and caller-saved argument/return registers below caller `SP` so
+/// unoptimized debug-mode conservative C-stack GC scanning never observes stale pointers vacated by
+/// [`setup_unrooted_finalisers_and_ephemeron`].
+///
+/// # Arguments
+/// * `a0` - Zeroed register-clobber argument 0.
+/// * `a1` - Zeroed register-clobber argument 1.
+/// * `a2` - Zeroed register-clobber argument 2.
+/// * `a3` - Zeroed register-clobber argument 3.
+/// * `a4` - Zeroed register-clobber argument 4.
+/// * `a5` - Zeroed register-clobber argument 5.
+///
+/// # Returns
+/// `0` after overwriting a `4 KiB` stack frame buffer through `black_box`.
+#[inline(never)]
+fn scrub_dead_transient_stack_slots(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let mut zeros = [0_u64; 512];
+    for slot in &mut zeros {
+        *slot = std::hint::black_box(0_u64);
+    }
+    let _ = std::hint::black_box(&zeros);
+    std::hint::black_box(a0 | a1 | a2 | a3 | a4 | a5)
+}
+
 /// Exercises leak-free `Gc.finalise`, `Gc.finalise_last`, exception-isolated finalisers,
 /// `caml_final_release`, and non-shading `caml_ephemeron_check_key` / `caml_ephemeron_check_data`.
 ///
@@ -649,6 +673,7 @@ fn exercise_finalisers_and_nonshading_ephemeron() -> OlangResult<()> {
     unsafe { caml_register_global_root(&raw mut eph_root) };
 
     setup_unrooted_finalisers_and_ephemeron(eph_root, cb_ok, cb_raise)?;
+    let _ = std::hint::black_box(scrub_dead_transient_stack_slots(0, 0, 0, 0, 0, 0));
 
     // Start an incremental slice, check key mid-cycle (must NOT shade/darken dead `ekey`!), then finish Major GC:
     let _ = call_prim("caml_gc_major_slice", &[tag_int(1)]);

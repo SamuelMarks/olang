@@ -486,14 +486,16 @@ fn assert_stripped_and_lto_linker_flags(
             && has_flag(macho_full_lto, "-flto")
             && macho_dbg.len() == 2
             && macho_nolto.len() == 3
-            && elf_lto.len() == 3
+            && elf_lto.len() == 4
             && !has_flag(elf_lto, "-no-pie")
+            && has_flag(elf_lto, "-Wl,-z,notext")
             && has_flag(elf_lto, "-Wl,--gc-sections")
             && !has_flag(elf_lto, "-Wl,-s")
             && has_flag(&elf_stripped, "-Wl,-s")
             && has_flag(elf_full_lto_lld, "-flto")
             && has_flag(elf_full_lto_lld, "-fuse-ld=lld")
-            && elf_dbg.len() == 1
+            && elf_dbg.len() == 2
+            && has_flag(elf_dbg, "-Wl,-z,notext")
             && !has_flag(elf_dbg, "-no-pie")
             && win_flags.is_empty(),
         "native_linker_platform_flags across Mach-O, ELF, and PE",

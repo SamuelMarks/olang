@@ -754,15 +754,14 @@ pub fn desugar_wat_return_calls_for_onlylist(wat: &str, onlylist: &BTreeSet<Stri
     joined
 }
 
-/// Formats `--pass-arg=asyncify-onlylist@<fn1>,<fn2>,...` from a WAT `$<fn>` set for `Binaryen` `wasm-opt`.
+/// Sanitizes a WAT `$<fn>` set into a deduplicated comma-separated `Binaryen` `asyncify-onlylist` pattern string.
 ///
 /// # Arguments
 /// * `onlylist` - Set of WAT `$<fn>` identifiers returned by [`compute_wat_asyncify_onlylist`].
 ///
 /// # Returns
-/// `Some(OsString)` pass flag when `onlylist` is non-empty, or `None` when empty.
-#[must_use]
-pub fn format_binaryen_asyncify_onlylist_arg(onlylist: &BTreeSet<String>) -> Option<OsString> {
+/// `Some(String)` comma-joined pattern payload when `onlylist` contains at least one non-empty name, else `None`.
+fn sanitize_binaryen_asyncify_onlylist_csv(onlylist: &BTreeSet<String>) -> Option<String> {
     let mut patterns: BTreeSet<String> = BTreeSet::new();
     for raw in onlylist {
         let clean = raw.strip_prefix('$').unwrap_or(raw).trim_matches('"');
@@ -790,8 +789,21 @@ pub fn format_binaryen_asyncify_onlylist_arg(onlylist: &BTreeSet<String>) -> Opt
     }
     (!patterns.is_empty()).then(|| {
         let joined: Vec<&str> = patterns.iter().map(String::as_str).collect();
-        OsString::from(format!("--pass-arg=asyncify-onlylist@{}", joined.join(",")))
+        joined.join(",")
     })
+}
+
+/// Formats `--pass-arg=asyncify-onlylist@<fn1>,<fn2>,...` from a WAT `$<fn>` set for `Binaryen` `wasm-opt`.
+///
+/// # Arguments
+/// * `onlylist` - Set of WAT `$<fn>` identifiers returned by [`compute_wat_asyncify_onlylist`].
+///
+/// # Returns
+/// `Some(OsString)` pass flag when `onlylist` is non-empty, or `None` when empty.
+#[must_use]
+pub fn format_binaryen_asyncify_onlylist_arg(onlylist: &BTreeSet<String>) -> Option<OsString> {
+    sanitize_binaryen_asyncify_onlylist_csv(onlylist)
+        .map(|csv| OsString::from(format!("--pass-arg=asyncify-onlylist@{csv}")))
 }
 
 /// Replaces direct `(call <old_fn>` occurrences on `line` with `(call <new_fn>` while preserving `(elem ...)`.
@@ -1156,7 +1168,11 @@ fn run_bridged_binaryen_asyncify(
         OsString::from("--translate-to-exnref"),
         OsString::from(BINARYEN_ASYNCIFY_IMPORTS_ARG),
     ];
-    if let Some(onlylist_arg) = format_binaryen_asyncify_onlylist_arg(&onlylist) {
+    if let Some(onlylist_csv) = sanitize_binaryen_asyncify_onlylist_csv(&onlylist) {
+        let onlylist_path = work_dir.join("asyncify_onlylist.txt");
+        fs.write_bytes(&onlylist_path, onlylist_csv.as_bytes())?;
+        let mut onlylist_arg = OsString::from("--pass-arg=asyncify-onlylist@@");
+        onlylist_arg.push(onlylist_path.as_os_str());
         async_args.push(onlylist_arg);
     }
     async_args.push(OsString::from("-S"));

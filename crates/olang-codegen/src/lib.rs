@@ -18,7 +18,7 @@ pub mod port;
 pub use llvm_backend::{
     BackendFault, LLVM_INDEXED_PROFDATA_MAGIC, Llvm23TargetBackend, ReusableMlirTranslationContext,
     initialize_llvm_23_targets, normalize_bitcode_triple, normalize_codeview_source_path,
-    resolve_cpu_and_features_strings, validate_pgo_profdata,
+    normalize_llvm_target_triple, resolve_cpu_and_features_strings, validate_pgo_profdata,
 };
 pub use ocmx::{
     ConstantClosureSummary, CrossModuleInlineMode, DirectCallAbi, ExactArity,

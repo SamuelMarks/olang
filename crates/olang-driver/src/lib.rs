@@ -3451,6 +3451,8 @@ fn finalize_shared_plugin_mode(
         cmd_args.push(OsString::from("-shared"));
         if triple.object_format() == ObjectContainerFormat::MachO {
             cmd_args.push(OsString::from("-Wl,-undefined,dynamic_lookup"));
+        } else {
+            cmd_args.push(OsString::from("-Wl,-z,notext"));
         }
         cmd_args.push(entry_obj.as_os_str().to_owned());
         for obj in link_objects {
@@ -4120,6 +4122,8 @@ pub fn native_linker_platform_flags_with_strip(
     } else if is_elf {
         if pie_mode == PieLinkMode::ExplicitNoPie {
             flags.push(OsString::from("-no-pie"));
+        } else {
+            flags.push(OsString::from("-Wl,-z,notext"));
         }
         flags.push(OsString::from("-Wl,-z,stack-size=67108864"));
         if debug_info == DebugInfoMode::Disabled {

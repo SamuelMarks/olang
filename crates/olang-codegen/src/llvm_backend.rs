@@ -1081,6 +1081,8 @@ enum NativeArchKind {
     X86_64,
     /// 64-bit `aarch64` / `arm64` (`"generic"` baseline CPU).
     Aarch64,
+    /// 64-bit RISC-V `RV64GC` (`"generic-rv64"` CPU with `"+m,+a,+f,+d,+c"` `LP64D` + `RVC` ABI features).
+    Riscv64Gc,
     /// 64-bit IBM `SystemZ` `s390x` (`"z14"` baseline CPU).
     S390x,
     /// 64-bit little-endian `PowerPC` `powerpc64le` / `ppc64le` (`"pwr9"` baseline CPU).
@@ -1089,7 +1091,7 @@ enum NativeArchKind {
     OtherNative,
 }
 
-/// Classifies `TargetArchFamily::Other` / `Riscv64` triples into `S390x`, `PowerPc64Le`, or `OtherNative`.
+/// Classifies `TargetArchFamily::Other` triples into `S390x`, `PowerPc64Le`, or `OtherNative`.
 ///
 /// # Arguments
 /// * `triple` - Validated target [`TargetTriple`].
@@ -1113,11 +1115,12 @@ fn classify_other_native_arch(triple: &TargetTriple) -> NativeArchKind {
 /// * `arch` - Classified [`NativeArchKind`].
 ///
 /// # Returns
-/// Baseline `(cpu_string, empty_features_string)` pair.
+/// Baseline `(cpu_string, features_string)` pair.
 fn generic_native_cpu_pair(arch: NativeArchKind) -> (String, String) {
     match arch {
         NativeArchKind::X86_64 => (String::from("x86-64"), String::new()),
         NativeArchKind::Aarch64 => (String::from("generic"), String::new()),
+        NativeArchKind::Riscv64Gc => (String::from("generic-rv64"), String::from("+m,+a,+f,+d,+c")),
         NativeArchKind::S390x => (String::from("z14"), String::new()),
         NativeArchKind::PowerPc64Le => (String::from("pwr9"), String::new()),
         NativeArchKind::OtherNative => (String::new(), String::new()),
@@ -1182,7 +1185,8 @@ fn resolve_cpu_and_features_for_target(
         }
         TargetArchFamily::X86_64 => NativeArchKind::X86_64,
         TargetArchFamily::Aarch64 => NativeArchKind::Aarch64,
-        TargetArchFamily::Riscv64 | TargetArchFamily::Other => classify_other_native_arch(triple),
+        TargetArchFamily::Riscv64 => NativeArchKind::Riscv64Gc,
+        TargetArchFamily::Other => classify_other_native_arch(triple),
     };
     match cpu_policy {
         TargetCpuPolicy::GenericBaseline
@@ -1508,7 +1512,8 @@ impl Llvm23TargetBackend {
         artifact: &str,
     ) -> OlangResult<(OwnedTargetMachine, CString)> {
         let triple = tm_spec.triple;
-        let triple_cstr = cstring_for_codegen(triple.as_str(), triple.as_str(), artifact)?;
+        let llvm_triple = normalize_llvm_target_triple(triple.as_str());
+        let triple_cstr = cstring_for_codegen(&llvm_triple, triple.as_str(), artifact)?;
         let (raw_cpu, raw_features) = resolve_cpu_and_features_for_target(
             triple,
             tm_spec.cpu_policy,
@@ -3235,17 +3240,38 @@ fn run_mlir_to_llvm_dialect_passes(
     }
 }
 
-/// Normalizes Darwin kernel triples (`*-apple-darwin*`) to Apple `ld`-compatible `*-apple-macosx*`
-/// triples before writing Mach-O `ThinLTO` bitcode wrappers.
+/// Normalizes Rust/GNU target triple architecture aliases (such as `"riscv64gc-*"` -> `"riscv64-*"`)
+/// into canonical LLVM `Triple` strings accepted by `LLVMGetTargetFromTriple`.
 ///
 /// # Arguments
-/// * `raw_triple` - Target triple string (e.g. `"arm64-apple-darwin27.2.0"` or `"aarch64-apple-darwin"`).
+/// * `raw_triple` - Validated target triple string (e.g. `"riscv64gc-unknown-linux-gnu"`).
 ///
 /// # Returns
-/// Normalized triple string accepted by both LLVM `libLTO` and Apple `ld`.
+/// Canonical LLVM target triple string.
+#[must_use]
+pub fn normalize_llvm_target_triple(raw_triple: &str) -> String {
+    let lower = raw_triple.to_ascii_lowercase();
+    lower.strip_prefix("riscv64gc-").map_or_else(
+        || raw_triple.to_owned(),
+        |rest| {
+            let tail = raw_triple.get(10..).unwrap_or(rest);
+            format!("riscv64-{tail}")
+        },
+    )
+}
+
+/// Normalizes Rust architecture aliases (`riscv64gc-*` -> `riscv64-*`) and Darwin kernel triples
+/// (`*-apple-darwin*`) to Apple `ld`-compatible `*-apple-macosx*` triples before writing `ThinLTO` bitcode.
+///
+/// # Arguments
+/// * `raw_triple` - Target triple string (e.g. `"arm64-apple-darwin27.2.0"` or `"riscv64gc-unknown-linux-gnu"`).
+///
+/// # Returns
+/// Normalized triple string accepted by LLVM `TargetMachine`, `libLTO`, `ld.lld`, and Apple `ld`.
 #[must_use]
 pub fn normalize_bitcode_triple(raw_triple: &str) -> String {
-    if let Some((arch_vendor, darwin_ver)) = raw_triple.split_once("-apple-darwin") {
+    let llvm_triple = normalize_llvm_target_triple(raw_triple);
+    if let Some((arch_vendor, darwin_ver)) = llvm_triple.split_once("-apple-darwin") {
         let ver = if darwin_ver.is_empty() {
             "14.0.0"
         } else {
@@ -3253,7 +3279,7 @@ pub fn normalize_bitcode_triple(raw_triple: &str) -> String {
         };
         format!("{arch_vendor}-apple-macosx{ver}")
     } else {
-        raw_triple.to_owned()
+        llvm_triple
     }
 }
 
@@ -3619,7 +3645,9 @@ fn finalize_translated_llvm_module(
     {
         mark_musttail_calls_gc_leaf(owned.context, owned.module);
     }
-    forbid_cross_cconv_callee_pop_tail_calls(owned.module);
+    let preserve_caller_fp = FramePointerMode::AllFrames.clamp_for_target(&request.target_triple)
+        != FramePointerMode::None;
+    forbid_cross_cconv_callee_pop_tail_calls(owned.module, preserve_caller_fp);
     if obj_fmt != ObjectContainerFormat::Wasm {
         // SAFETY: `owned.context` and `owned.module` are live handles in the same LLVM context;
         // runs prior to `attach_*_debug_tables` so `-g` attaches a valid `!dbg` location to the call.
@@ -3825,13 +3853,15 @@ unsafe fn function_has_no_entry_allocas(func: mlir_sys::LLVMValueRef) -> bool {
 /// Enforces bidirectional `ccc <-> tailcc`/`ghccc` callee-pop ABI invariants:
 /// 1. Inside `tailcc`/`ghccc` definitions, marks non-intrinsic cross-convention calls `notail` so
 ///    LLVM's sibling-call lowering never elides callee-pop stack cleanup when calling a `ccc` target.
-/// 2. Inside non-`tailcc`/`ghccc` definitions that call any `tailcc`/`ghccc` target, attaches
-///    `"frame-pointer"="all"` so DWARF/Compact-Unwind CFAs remain anchored on FP across callee-pop
-///    `SP` adjustments.
+/// 2. When `preserve_caller_fp` is `true` (targets that support frame pointers without conflicting
+///    with `Win64` SEH `%rbp` base-pointer / `ghccc` lowering or `WebAssembly`), attaches
+///    `"frame-pointer"="all"` onto non-`tailcc`/`ghccc` definitions calling any `tailcc`/`ghccc`
+///    target so DWARF/Compact-Unwind CFAs remain anchored on FP across callee-pop `SP` adjustments.
 ///
 /// # Arguments
 /// * `llvm_mod` - Target `LLVMModuleRef`.
-fn forbid_cross_cconv_callee_pop_tail_calls(llvm_mod: LLVMModuleRef) {
+/// * `preserve_caller_fp` - Whether non-callee-pop callers may attach `"frame-pointer"="all"`.
+fn forbid_cross_cconv_callee_pop_tail_calls(llvm_mod: LLVMModuleRef, preserve_caller_fp: bool) {
     // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; mutates `TailCallKind` or attaches
     // `"frame-pointer"="all"` in place on cross-convention `CallInst`s and their callers.
     unsafe {
@@ -3852,9 +3882,7 @@ fn forbid_cross_cconv_callee_pop_tail_calls(llvm_mod: LLVMModuleRef) {
                                 if call_cc != fn_cc {
                                     ffi::LLVMSetTailCallKind(call, ffi::LLVM_TAIL_CALL_KIND_NOTAIL);
                                 }
-                            } else if call_cc == ffi::LLVM_TAIL_CALL_CONV
-                                || call_cc == ffi::LLVM_GHC_CALL_CONV
-                            {
+                            } else if preserve_caller_fp && call_cc == ffi::LLVM_TAIL_CALL_CONV {
                                 ffi::LLVMAddTargetDependentFunctionAttr(
                                     func,
                                     c"frame-pointer".as_ptr(),
