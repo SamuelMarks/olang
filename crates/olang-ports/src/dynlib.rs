@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use olang_error::{DynlinkErrorKind, OlangError, OlangResult};
+use olang_types::RawDynlibHandle;
 
 /// Opaque handle representing a loaded native shared plugin (`.cmxs`, `.so`, `.dylib`, or `.dll`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -124,14 +125,30 @@ pub trait DynamicLibraryPort: Send + Sync {
 /// Injectable OS dynamic-loader dispatch table keeping [`HostDynamicLibraryAdapter`] 100% testable across all hosts.
 #[derive(Clone, Copy, Debug)]
 pub struct HostDynlibOps {
-    /// Opens `(path, visibility)`, returning `Ok(non_zero_handle)` or `Err(loader_message)`.
-    pub raw_open: fn(path: &Path, visibility: DynlibSymbolVisibility) -> Result<u64, String>,
-    /// Resolves `(raw_handle, symbol)`, returning `Ok(non_zero_addr)` or `Err(loader_message)`.
-    pub raw_symbol: fn(raw_handle: u64, symbol: &str) -> Result<u64, String>,
+    /// Opens `(path, visibility)`, returning `Ok(RawDynlibHandle)` or `Err(OlangError)`.
+    pub raw_open:
+        fn(path: &Path, visibility: DynlibSymbolVisibility) -> OlangResult<RawDynlibHandle>,
+    /// Resolves `(raw_handle, symbol)`, returning `Ok(non_zero_addr)` or `Err(OlangError)`.
+    pub raw_symbol: fn(raw_handle: RawDynlibHandle, symbol: &str) -> OlangResult<u64>,
     /// Queries loaded sections for `raw_handle`.
-    pub raw_sections: fn(raw_handle: u64) -> Result<PluginLoadedSections, String>,
-    /// Closes `raw_handle`, returning `Ok(())` or `Err(loader_message)`.
-    pub raw_close: fn(raw_handle: u64) -> Result<(), String>,
+    pub raw_sections: fn(raw_handle: RawDynlibHandle) -> OlangResult<PluginLoadedSections>,
+    /// Closes `raw_handle`, returning `Ok(())` or `Err(OlangError)`.
+    pub raw_close: fn(raw_handle: RawDynlibHandle) -> OlangResult<()>,
+}
+
+/// Extracts a concise OS loader diagnostic message from an [`OlangError`].
+///
+/// # Arguments
+/// * `err` - Error returned by a [`HostDynlibOps`] function pointer.
+///
+/// # Returns
+/// Inner loader reason string for [`OlangError::DynamicLibraryOp`], or formatted error text otherwise.
+fn extract_loader_reason(err: OlangError) -> String {
+    if let OlangError::DynamicLibraryOp { reason, .. } = err {
+        reason
+    } else {
+        err.to_string()
+    }
 }
 
 /// Host dynamic-library adapter bridging [`DynamicLibraryPort`] to [`HostDynlibOps`].
@@ -181,11 +198,11 @@ impl DynamicLibraryPort for HostDynamicLibraryAdapter {
         visibility: DynlibSymbolVisibility,
     ) -> OlangResult<DynlibHandle> {
         let raw =
-            (self.ops.raw_open)(path, visibility).map_err(|msg| OlangError::DynlinkError {
+            (self.ops.raw_open)(path, visibility).map_err(|err| OlangError::DynlinkError {
                 plugin_path: path.to_path_buf(),
-                kind: DynlinkErrorKind::CannotOpenDynamicLibrary(msg),
+                kind: DynlinkErrorKind::CannotOpenDynamicLibrary(extract_loader_reason(err)),
             })?;
-        if raw == 0 {
+        if raw.is_null() {
             return Err(OlangError::DynlinkError {
                 plugin_path: path.to_path_buf(),
                 kind: DynlinkErrorKind::CannotOpenDynamicLibrary(String::from(
@@ -193,7 +210,7 @@ impl DynamicLibraryPort for HostDynamicLibraryAdapter {
                 )),
             });
         }
-        let handle = DynlibHandle::new(raw);
+        let handle = DynlibHandle::new(raw.raw());
         let _ = lock_open_paths(&self.open_paths).insert(handle, path.to_path_buf());
         Ok(handle)
     }
@@ -203,15 +220,15 @@ impl DynamicLibraryPort for HostDynamicLibraryAdapter {
             .get(&handle)
             .cloned()
             .ok_or_else(|| closed_handle_err(handle))?;
-        let addr = (self.ops.raw_symbol)(handle.raw(), symbol).map_err(|detail| {
-            OlangError::DynlinkError {
+        let raw_handle = RawDynlibHandle::new(handle.raw());
+        let addr =
+            (self.ops.raw_symbol)(raw_handle, symbol).map_err(|err| OlangError::DynlinkError {
                 plugin_path: plugin_path.clone(),
                 kind: DynlinkErrorKind::LinkingError {
                     file: plugin_path.display().to_string(),
-                    detail,
+                    detail: extract_loader_reason(err),
                 },
-            }
-        })?;
+            })?;
         if addr == 0 {
             return Err(OlangError::DynlinkError {
                 plugin_path: plugin_path.clone(),
@@ -229,11 +246,12 @@ impl DynamicLibraryPort for HostDynamicLibraryAdapter {
             .get(&handle)
             .cloned()
             .ok_or_else(|| closed_handle_err(handle))?;
-        (self.ops.raw_sections)(handle.raw()).map_err(|detail| OlangError::DynlinkError {
+        let raw_handle = RawDynlibHandle::new(handle.raw());
+        (self.ops.raw_sections)(raw_handle).map_err(|err| OlangError::DynlinkError {
             plugin_path: plugin_path.clone(),
             kind: DynlinkErrorKind::LinkingError {
                 file: plugin_path.display().to_string(),
-                detail,
+                detail: extract_loader_reason(err),
             },
         })
     }
@@ -242,9 +260,10 @@ impl DynamicLibraryPort for HostDynamicLibraryAdapter {
         let plugin_path = lock_open_paths(&self.open_paths)
             .remove(&handle)
             .ok_or_else(|| closed_handle_err(handle))?;
-        (self.ops.raw_close)(handle.raw()).map_err(|msg| OlangError::DynlinkError {
+        let raw_handle = RawDynlibHandle::new(handle.raw());
+        (self.ops.raw_close)(raw_handle).map_err(|err| OlangError::DynlinkError {
             plugin_path,
-            kind: DynlinkErrorKind::CannotOpenDynamicLibrary(msg),
+            kind: DynlinkErrorKind::CannotOpenDynamicLibrary(extract_loader_reason(err)),
         })
     }
 }

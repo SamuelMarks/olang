@@ -19,6 +19,33 @@ pub struct FileStatMetadata {
     pub mtime_nanos: u32,
 }
 
+/// Policy governing whether `PermissionDenied` (`ERROR_ACCESS_DENIED`) is retried as a transient Windows scan lock.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionDeniedPolicy {
+    /// Fail immediately on `PermissionDenied` (POSIX semantics).
+    FailImmediately,
+    /// Retry `PermissionDenied` with bounded exponential backoff (Windows Defender / AV scan lock semantics).
+    RetryAsTransientLock,
+}
+
+/// Selects the host-default [`PermissionDeniedPolicy`] (`RetryAsTransientLock` on Windows).
+///
+/// # Returns
+/// [`PermissionDeniedPolicy::RetryAsTransientLock`] on Windows hosts.
+#[cfg(windows)]
+const fn host_default_permission_denied_policy() -> PermissionDeniedPolicy {
+    PermissionDeniedPolicy::RetryAsTransientLock
+}
+
+/// Selects the host-default [`PermissionDeniedPolicy`] (`FailImmediately` on non-Windows).
+///
+/// # Returns
+/// [`PermissionDeniedPolicy::FailImmediately`] on non-Windows hosts.
+#[cfg(not(windows))]
+const fn host_default_permission_denied_policy() -> PermissionDeniedPolicy {
+    PermissionDeniedPolicy::FailImmediately
+}
+
 /// Bounded exponential-backoff retry configuration for atomic temp-file `rename` operations.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AtomicRenameRetryPolicy {
@@ -26,8 +53,8 @@ pub struct AtomicRenameRetryPolicy {
     pub max_retries: u32,
     /// Initial retry delay in milliseconds (`2` ms by default, doubling per retry).
     pub initial_backoff_ms: u64,
-    /// Whether `PermissionDenied` (`ERROR_ACCESS_DENIED`) is treated as a transient Windows scan lock.
-    pub treat_permission_denied_as_transient: bool,
+    /// Policy governing whether `PermissionDenied` (`ERROR_ACCESS_DENIED`) is treated as a transient lock.
+    pub permission_denied_policy: PermissionDeniedPolicy,
 }
 
 impl Default for AtomicRenameRetryPolicy {
@@ -35,7 +62,7 @@ impl Default for AtomicRenameRetryPolicy {
         Self {
             max_retries: 5,
             initial_backoff_ms: 2,
-            treat_permission_denied_as_transient: cfg!(windows),
+            permission_denied_policy: host_default_permission_denied_policy(),
         }
     }
 }
@@ -47,7 +74,7 @@ impl Default for AtomicRenameRetryPolicy {
 /// * `policy` - Active [`AtomicRenameRetryPolicy`].
 ///
 /// # Returns
-/// `true` when `err` is `ERROR_SHARING_VIOLATION` (`32`) or `PermissionDenied` on Windows.
+/// `true` when `err` is `ERROR_SHARING_VIOLATION` (`32`) or `PermissionDenied` under `RetryAsTransientLock`.
 #[must_use]
 pub fn is_transient_rename_lock_error(
     err: &std::io::Error,
@@ -57,7 +84,7 @@ pub fn is_transient_rename_lock_error(
     if err.raw_os_error() == Some(WIN32_ERROR_SHARING_VIOLATION) {
         return true;
     }
-    policy.treat_permission_denied_as_transient
+    policy.permission_denied_policy == PermissionDeniedPolicy::RetryAsTransientLock
         && err.kind() == std::io::ErrorKind::PermissionDenied
 }
 

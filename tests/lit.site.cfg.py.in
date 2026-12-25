@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 """Template for tests/lit.site.cfg.py materialized by `olang-test configure-lit`."""
 
+from __future__ import annotations
+
 config.olang_obj_root = r"@OLANG_OBJ_ROOT@"
 config.olang_bin = r"@OLANG_BIN@"
 config.olang_fc1_bin = r"@OLANG_FC1_BIN@"

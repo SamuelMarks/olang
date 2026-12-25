@@ -412,6 +412,7 @@ pub fn write_lit_site_cfg_with_env(
         "# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception"
     );
     let _ = writeln!(py, r#""""Generated lit site configuration for olang.""""#);
+    let _ = writeln!(py, "from __future__ import annotations");
     let _ = writeln!(
         py,
         r#"config.olang_src_root = r"{}""#,

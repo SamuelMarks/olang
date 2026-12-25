@@ -1085,3 +1085,86 @@ fn unsupported_ocaml_standard_variant_formats_cleanly() -> OlangResult<()> {
         "OlangError::UnsupportedOcamlStandard compiler diagnostic",
     )
 }
+
+/// Verifies multi-language hygiene, line-limit, script coverage, dynlib, and VM compare `OlangError` variants.
+///
+/// # Errors
+/// Returns [`OlangError`] if any variant display, debug, `source()`, or diagnostic formatting fails.
+#[test]
+fn multi_language_quality_and_unified_runtime_variants_format_cleanly() -> OlangResult<()> {
+    use olang_error::{BackendFault, BuilderFault, LlvmBuilderFault, MockCodegenFault};
+    use std::collections::HashSet;
+
+    let variants = [
+        OlangError::FileLineLimitExceeded {
+            file: PathBuf::from("big.rs"),
+            line_count: 2001,
+            max_lines: 2000,
+        },
+        OlangError::PythonHygieneViolation {
+            file: PathBuf::from("tests/lit.cfg.py"),
+            line: 18,
+            construct: String::from("missing return type annotation"),
+        },
+        OlangError::ShellHygieneViolation {
+            file: PathBuf::from("benchmarks/run_benchmarks.sh"),
+            line: 24,
+            construct: String::from("unquoted variable expansion"),
+        },
+        OlangError::ScriptCoverageViolation {
+            language: "Python",
+            file: PathBuf::from("tests/olang_lit_support.py"),
+            metric: "branches",
+            percent_bps: 9800,
+            uncovered_count: 1,
+        },
+        OlangError::dynamic_library_op("plugin.cmxs", "open", "dlopen returned NULL"),
+        OlangError::vm_filesystem_op("virtual.ml", "read", "file not found"),
+        OlangError::VmFunctionalCompare {
+            detail: "Invalid_argument(\"compare: functional value\")",
+        },
+        OlangError::FiberContinuationAlreadyResumed,
+    ];
+    for err in &variants {
+        check(
+            !err.to_string().is_empty()
+                && !format!("{err:?}").is_empty()
+                && err.source().is_none()
+                && err.format_sema_diagnostic().is_none()
+                && err.format_compiler_diagnostic().is_none(),
+            "Wave 00 OlangError variants display/debug/source/diagnostic",
+        )?;
+    }
+
+    let mut bf_set = HashSet::new();
+    let _ = bf_set.insert(clone_via_trait(&BuilderFault::default()));
+    let _ = bf_set.insert(BuilderFault::FailModuleVerify);
+
+    let mut lbf_set = HashSet::new();
+    let _ = lbf_set.insert(clone_via_trait(&LlvmBuilderFault::default()));
+    let _ = lbf_set.insert(LlvmBuilderFault::FailResultExtract);
+
+    let mut cbf_set = HashSet::new();
+    let _ = cbf_set.insert(clone_via_trait(&BackendFault::default()));
+    let _ = cbf_set.insert(BackendFault::InvalidAssemblyUtf8);
+
+    let mut mcf_set = HashSet::new();
+    let _ = mcf_set.insert(clone_via_trait(&MockCodegenFault::default()));
+    let _ = mcf_set.insert(MockCodegenFault::ArtifactEmission);
+
+    check(
+        bf_set.len() == 2
+            && lbf_set.len() == 2
+            && cbf_set.len() == 2
+            && mcf_set.len() == 2
+            && !format!(
+                "{:?}{:?}{:?}{:?}",
+                BuilderFault::FailOpBuild,
+                LlvmBuilderFault::FailOpBuild,
+                BackendFault::NullTargetMachine,
+                MockCodegenFault::PassPipeline
+            )
+            .is_empty(),
+        "centralized fault mode enums exercise Clone/Debug/Default/Eq/Hash",
+    )
+}

@@ -10,7 +10,7 @@ description = "Typestate melior + LLVM 23 IRDL dialect registration and verifica
 
 [features]
 default = ["melior-backend"]
-melior-backend = []
+melior-backend = ["dep:melior", "dep:mlir-sys"]
 spec-only = []
 
 [dependencies]
@@ -18,8 +18,8 @@ olang-error.workspace = true
 olang-types.workspace = true
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-melior.workspace = true
-mlir-sys.workspace = true
+melior = { workspace = true, optional = true }
+mlir-sys = { workspace = true, optional = true }
 
 [lints]
 workspace = true

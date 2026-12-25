@@ -23,7 +23,7 @@ use olang_types::{
     span::LineNumber,
 };
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
 use crate::llvm_backend::OwnedLlvmModule;
 
 /// Output artifact representation requested from the LLVM 23 target backend.
@@ -981,7 +981,7 @@ pub(crate) struct SyntheticLlvmModule {
 #[derive(Debug)]
 pub(crate) enum LlvmIrModuleInner {
     /// Real RAII-managed LLVM 23 `LLVMContextRef` and `LLVMModuleRef`.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
     Native(OwnedLlvmModule),
     /// Deterministic pure-Rust module state created by [`MockLlvmTarget`].
     Synthetic(SyntheticLlvmModule),
@@ -1075,7 +1075,7 @@ pub trait LlvmTargetPort: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::Utf8`] if translation, optimization, or emission fails.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
     fn compile_in_memory_mlir_module(
         &self,
         raw_module: mlir_sys::MlirModule,
@@ -1114,7 +1114,7 @@ pub trait LlvmTargetPort: std::fmt::Debug + Send + Sync {
     ///
     /// # Errors
     /// Returns [`OlangError::LlvmCodegen`] or [`OlangError::Utf8`] if translation, optimization, or emission fails.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
     fn compile_in_memory_mlir_module_object_and_asm(
         &self,
         raw_module: mlir_sys::MlirModule,
@@ -1179,25 +1179,7 @@ pub fn compile_llvm_dialect_module(
     port.emit_machine_artifact(&module, request)
 }
 
-/// Programmable failure stage injected into [`MockLlvmTarget`] for deterministic branch testing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum MockCodegenFault {
-    /// All stages succeed deterministically.
-    #[default]
-    None,
-    /// Fail [`LlvmTargetPort::host_target_triple`] with [`OlangError::LlvmCodegen`].
-    HostTripleLookup,
-    /// Fail target lookup during [`LlvmTargetPort::translate_mlir_to_llvm`].
-    TargetLookup,
-    /// Fail `mlirTranslateModuleToLLVMIR` during [`LlvmTargetPort::translate_mlir_to_llvm`].
-    MlirToLlvmTranslation,
-    /// Fail `LLVMRunPasses` during [`LlvmTargetPort::run_llvm_passes`].
-    PassPipeline,
-    /// Fail `LLVMCreateTargetMachine` during [`LlvmTargetPort::emit_machine_artifact`].
-    TargetMachineCreation,
-    /// Fail `LLVMTargetMachineEmitToMemoryBuffer` during [`LlvmTargetPort::emit_machine_artifact`].
-    ArtifactEmission,
-}
+pub use olang_error::MockCodegenFault;
 
 /// Default 8-byte Mach-O 64-bit little-endian header stub returned by [`MockLlvmTarget`].
 const DEFAULT_MOCK_OBJECT_BYTES: [u8; 8] = [0xCF, 0xFA, 0xED, 0xFE, 0x0C, 0x00, 0x00, 0x01];
@@ -1377,7 +1359,7 @@ impl LlvmTargetPort for MockLlvmTarget {
         let artifact = request.source_unit.source_filename.as_str().to_owned();
 
         match &mut module.0 {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
             LlvmIrModuleInner::Native(_) => Err(OlangError::LlvmCodegen {
                 target_triple: triple,
                 artifact,
@@ -1417,7 +1399,7 @@ impl LlvmTargetPort for MockLlvmTarget {
         let artifact = request.source_unit.source_filename.as_str().to_owned();
 
         match &module.0 {
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
             LlvmIrModuleInner::Native(_) => Err(OlangError::LlvmCodegen {
                 target_triple: triple,
                 artifact,

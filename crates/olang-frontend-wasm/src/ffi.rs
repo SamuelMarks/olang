@@ -68,7 +68,7 @@ fn lock_arena() -> MutexGuard<'static, FfiBufferArena> {
 ///
 /// # Returns
 /// Read-only UTF-8 byte pointer (`i32` offset on `wasm32`, 64-bit address on host).
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub const extern "C" fn olang_fe_version_ptr() -> *const u8 {
     FRONTEND_WASM_VERSION.as_ptr()
@@ -78,7 +78,7 @@ pub const extern "C" fn olang_fe_version_ptr() -> *const u8 {
 ///
 /// # Returns
 /// UTF-8 byte count of [`FRONTEND_WASM_VERSION`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub const extern "C" fn olang_fe_version_len() -> usize {
     FRONTEND_WASM_VERSION.len()
@@ -93,7 +93,7 @@ pub const extern "C" fn olang_fe_version_len() -> usize {
 ///
 /// # Returns
 /// Mutable pointer to the allocated byte slice, or null on out-of-range `byte_len`.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub extern "C" fn olang_fe_alloc(byte_len: usize) -> *mut u8 {
     if byte_len == 0 || byte_len > MAX_FFI_ALLOC_BYTES {
@@ -114,7 +114,7 @@ pub extern "C" fn olang_fe_alloc(byte_len: usize) -> *mut u8 {
 /// # Arguments
 /// * `ptr` - Base pointer returned by [`olang_fe_alloc`].
 /// * `byte_len` - Exact `byte_len` originally passed to [`olang_fe_alloc`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 pub extern "C" fn olang_fe_free(ptr: *mut u8, byte_len: usize) {
     if ptr.is_null() {
         return;
@@ -144,7 +144,8 @@ pub extern "C" fn olang_fe_free(ptr: *mut u8, byte_len: usize) {
 ///
 /// # Returns
 /// Byte length of the serialized JSON response accessible at [`olang_fe_response_ptr`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
+#[must_use]
 pub extern "C" fn olang_fe_run_json_ptr(ptr: *const u8, byte_len: usize) -> usize {
     let response_json = copy_validated_ffi_slice(ptr, byte_len).map_or_else(
         || {
@@ -210,7 +211,7 @@ fn store_ffi_response(response_json: String) -> usize {
 ///
 /// # Returns
 /// Constant ABI version [`PASSGLASS_ABI_VERSION`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub const extern "C" fn passglass_abi_version() -> u32 {
     PASSGLASS_ABI_VERSION
@@ -223,7 +224,7 @@ pub const extern "C" fn passglass_abi_version() -> u32 {
 ///
 /// # Returns
 /// Mutable pointer to the allocated linear-memory slice, or null on invalid `byte_len`.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub extern "C" fn passglass_alloc(byte_len: usize) -> *mut u8 {
     olang_fe_alloc(byte_len)
@@ -234,7 +235,7 @@ pub extern "C" fn passglass_alloc(byte_len: usize) -> *mut u8 {
 /// # Arguments
 /// * `ptr` - Base pointer returned by [`passglass_alloc`].
 /// * `byte_len` - Exact `byte_len` originally passed to [`passglass_alloc`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 pub extern "C" fn passglass_free(ptr: *mut u8, byte_len: usize) {
     olang_fe_free(ptr, byte_len);
 }
@@ -248,7 +249,8 @@ pub extern "C" fn passglass_free(ptr: *mut u8, byte_len: usize) {
 ///
 /// # Returns
 /// Byte length of the serialized JSON response accessible via [`passglass_result_ptr`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
+#[must_use]
 pub extern "C" fn passglass_compile_json(ptr: *const u8, byte_len: usize) -> usize {
     let payload = copy_validated_ffi_slice(ptr, byte_len).unwrap_or_default();
     store_ffi_response(execute_passglass_compile_json_bytes(&payload))
@@ -263,7 +265,8 @@ pub extern "C" fn passglass_compile_json(ptr: *const u8, byte_len: usize) -> usi
 ///
 /// # Returns
 /// Byte length of the serialized JSON response accessible via [`passglass_result_ptr`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
+#[must_use]
 pub extern "C" fn passglass_run_json(ptr: *const u8, byte_len: usize) -> usize {
     let payload = copy_validated_ffi_slice(ptr, byte_len).unwrap_or_default();
     store_ffi_response(execute_passglass_run_json_bytes(&payload))
@@ -278,7 +281,8 @@ pub extern "C" fn passglass_run_json(ptr: *const u8, byte_len: usize) -> usize {
 ///
 /// # Returns
 /// Byte length of the serialized JSON response accessible via [`passglass_result_ptr`].
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
+#[must_use]
 pub extern "C" fn passglass_debug_json(ptr: *const u8, byte_len: usize) -> usize {
     let payload = copy_validated_ffi_slice(ptr, byte_len).unwrap_or_default();
     store_ffi_response(execute_passglass_debug_json_bytes(&payload))
@@ -288,7 +292,7 @@ pub extern "C" fn passglass_debug_json(ptr: *const u8, byte_len: usize) -> usize
 ///
 /// # Returns
 /// Read-only pointer valid until the next `passglass_*_json` or `olang_fe_run_json_ptr` call.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub extern "C" fn passglass_result_ptr() -> *const u8 {
     olang_fe_response_ptr()
@@ -298,7 +302,7 @@ pub extern "C" fn passglass_result_ptr() -> *const u8 {
 ///
 /// # Returns
 /// Byte length of the current result buffer.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub extern "C" fn passglass_result_len() -> usize {
     olang_fe_response_len()
@@ -308,7 +312,7 @@ pub extern "C" fn passglass_result_len() -> usize {
 ///
 /// # Returns
 /// Read-only byte pointer into linear memory valid until the next [`olang_fe_run_json_ptr`] call.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub extern "C" fn olang_fe_response_ptr() -> *const u8 {
     lock_arena().last_response.as_ptr()
@@ -318,7 +322,7 @@ pub extern "C" fn olang_fe_response_ptr() -> *const u8 {
 ///
 /// # Returns
 /// Byte length of the current response buffer.
-#[unsafe(no_mangle)]
+#[cfg_attr(target_family = "wasm", unsafe(no_mangle))]
 #[must_use]
 pub extern "C" fn olang_fe_response_len() -> usize {
     lock_arena().last_response.len()

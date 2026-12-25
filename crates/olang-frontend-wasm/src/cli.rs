@@ -52,6 +52,19 @@ pub enum OlangCheckCommand {
     },
 }
 
+/// Outcome of [`OlangCheckCommand::parse_with_format`] preserving [`CliDiagnosticFormat`] on CLI errors.
+pub enum CliParseOutcome {
+    /// Validated [`OlangCheckCommand`] ready for execution.
+    Command(OlangCheckCommand),
+    /// CLI flag or input error paired with the active [`CliDiagnosticFormat`].
+    ParseFailure {
+        /// Active diagnostic rendering format (`--json-diagnostics` vs human text).
+        diag_format: CliDiagnosticFormat,
+        /// Boxed [`OlangError`] describing the CLI parse failure.
+        error: Box<OlangError>,
+    },
+}
+
 /// Deterministic exit status of `olang-check` convertible to [`ExitCode`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CliExitStatus {
@@ -108,8 +121,23 @@ fn take_path_arg<'a>(
         })
 }
 
+/// Detects the active [`CliDiagnosticFormat`] by scanning raw CLI arguments for `--json-diagnostics`.
+///
+/// # Arguments
+/// * `raw_args` - CLI arguments following the binary name.
+///
+/// # Returns
+/// [`CliDiagnosticFormat::JsonArray`] if `--json-diagnostics` is present, otherwise [`CliDiagnosticFormat::HumanText`].
+fn detect_cli_diagnostic_format(raw_args: &[String]) -> CliDiagnosticFormat {
+    if raw_args.iter().any(|a| a == "--json-diagnostics") {
+        CliDiagnosticFormat::JsonArray
+    } else {
+        CliDiagnosticFormat::HumanText
+    }
+}
+
 impl OlangCheckCommand {
-    /// Parses `olang-check` CLI arguments (excluding `argv[0]`), preserving [`CliDiagnosticFormat`] on error.
+    /// Parses `olang-check` CLI arguments (excluding `argv[0]`).
     ///
     /// # Arguments
     /// * `raw_args` - CLI arguments following the binary name.
@@ -118,20 +146,13 @@ impl OlangCheckCommand {
     /// Validated [`OlangCheckCommand`].
     ///
     /// # Errors
-    /// Returns `(CliDiagnosticFormat, Box<OlangError>)` on invalid flags, bad extensions, or missing input.
-    pub fn parse_with_format(
-        raw_args: &[String],
-    ) -> Result<Self, (CliDiagnosticFormat, Box<OlangError>)> {
+    /// Returns [`OlangError`] on invalid flags, non-OCaml extensions, or missing source path.
+    pub fn parse(raw_args: &[String]) -> OlangResult<Self> {
         if raw_args.len() == 1 && raw_args.first().map(String::as_str) == Some("--version") {
             return Ok(Self::ShowVersion);
         }
 
-        let diag_format = if raw_args.iter().any(|a| a == "--json-diagnostics") {
-            CliDiagnosticFormat::JsonArray
-        } else {
-            CliDiagnosticFormat::HumanText
-        };
-
+        let diag_format = detect_cli_diagnostic_format(raw_args);
         let mut phase = WasmFrontendPhase::TypeAndEffectCheck;
         let mut input_path: Option<PathBuf> = None;
         let mut include_dirs = Vec::new();
@@ -141,41 +162,33 @@ impl OlangCheckCommand {
 
         while let Some(arg) = iter.next() {
             if arg == "-I" {
-                let dir = take_path_arg("-I", &mut iter).map_err(|e| (diag_format, Box::new(e)))?;
+                let dir = take_path_arg("-I", &mut iter)?;
                 include_dirs.push(dir);
             } else if arg == "-o" {
-                let out = take_path_arg("-o", &mut iter).map_err(|e| (diag_format, Box::new(e)))?;
+                let out = take_path_arg("-o", &mut iter)?;
                 output_path = Some(out);
             } else if arg == "--no-stdlib" {
                 stdlib_mode = StdlibMode::CorePreludeOnly;
             } else if arg == "--json-diagnostics" {
                 // Already recorded in `diag_format` pre-scan above.
             } else if arg.starts_with('-') {
-                phase = WasmFrontendPhase::from_cli_flag(arg)
-                    .map_err(|e| (diag_format, Box::new(e)))?;
+                phase = WasmFrontendPhase::from_cli_flag(arg)?;
             } else if input_path.is_none() {
-                let _ =
-                    classify_virtual_source_path(arg).map_err(|e| (diag_format, Box::new(e)))?;
+                let _ = classify_virtual_source_path(arg)?;
                 input_path = Some(PathBuf::from(arg));
             } else {
-                return Err((
-                    diag_format,
-                    Box::new(OlangError::CliUsage {
-                        tool: "olang-check",
-                        message: format!("unexpected extra input argument '{arg}'"),
-                    }),
-                ));
+                return Err(OlangError::CliUsage {
+                    tool: "olang-check",
+                    message: format!("unexpected extra input argument '{arg}'"),
+                });
             }
         }
 
         let Some(validated_input) = input_path else {
-            return Err((
-                diag_format,
-                Box::new(OlangError::CliUsage {
-                    tool: "olang-check",
-                    message: String::from("missing required .ml or .mli source file path"),
-                }),
-            ));
+            return Err(OlangError::CliUsage {
+                tool: "olang-check",
+                message: String::from("missing required .ml or .mli source file path"),
+            });
         };
 
         Ok(Self::RunPhase {
@@ -188,18 +201,22 @@ impl OlangCheckCommand {
         })
     }
 
-    /// Parses `olang-check` CLI arguments (excluding `argv[0]`).
+    /// Parses `olang-check` CLI arguments (excluding `argv[0]`), preserving [`CliDiagnosticFormat`] on failure.
     ///
     /// # Arguments
     /// * `raw_args` - CLI arguments following the binary name.
     ///
     /// # Returns
-    /// Validated [`OlangCheckCommand`].
-    ///
-    /// # Errors
-    /// Returns [`OlangError`] on invalid flags, non-OCaml extensions, or missing source path.
-    pub fn parse(raw_args: &[String]) -> OlangResult<Self> {
-        Self::parse_with_format(raw_args).map_err(|(_, err)| *err)
+    /// [`CliParseOutcome::Command`] on valid arguments or [`CliParseOutcome::ParseFailure`] on CLI errors.
+    #[must_use]
+    pub fn parse_with_format(raw_args: &[String]) -> CliParseOutcome {
+        match Self::parse(raw_args) {
+            Ok(cmd) => CliParseOutcome::Command(cmd),
+            Err(err) => CliParseOutcome::ParseFailure {
+                diag_format: detect_cli_diagnostic_format(raw_args),
+                error: Box::new(err),
+            },
+        }
     }
 }
 
@@ -401,9 +418,9 @@ pub fn execute_olang_check_command(
 #[must_use]
 pub fn execute_olang_check_cli(raw_args: &[String], host_fs: &dyn FsPort) -> CliExecutionOutcome {
     match OlangCheckCommand::parse_with_format(raw_args) {
-        Ok(cmd) => execute_olang_check_command(&cmd, host_fs),
-        Err((diag_format, err)) => {
-            let diag = WasmDiagnostic::from_olang_error(&err, "<cli>");
+        CliParseOutcome::Command(cmd) => execute_olang_check_command(&cmd, host_fs),
+        CliParseOutcome::ParseFailure { diag_format, error } => {
+            let diag = WasmDiagnostic::from_olang_error(&error, "<cli>");
             CliExecutionOutcome {
                 stdout: String::new(),
                 stderr: format_cli_diagnostics(&[diag], diag_format),

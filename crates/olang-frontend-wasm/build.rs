@@ -7,6 +7,8 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+use olang_error::{OlangError, OlangResult};
+
 /// Ordered topological 80-unit `(stem, module_name, ocmi_filename)` table matching `EMBEDDED_STDLIB_UNITS`.
 const STDLIB_80_META: [(&str, &str, &str); 80] = [
     (
@@ -305,12 +307,9 @@ fn format_usize_with_separators(val: usize) -> String {
 /// * `manifest_dir` - Path to `crates/olang-frontend-wasm`.
 /// * `out_dir` - Cargo `OUT_DIR` destination directory.
 ///
-/// # Returns
-/// `Ok(())` when all 80 `.mli` units are stripped, compressed, and written.
-///
 /// # Errors
-/// Returns an error message string if any `.mli` read or output write fails.
-fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> Result<(), String> {
+/// Returns [`OlangError::Io`] if any `.mli` read or output write fails.
+fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> OlangResult<()> {
     let stdlib_dir = manifest_dir.join("../../stdlib");
     let mut concat_text = String::with_capacity(190_000);
     let mut slices: Vec<(&str, &str, &str, usize, usize)> =
@@ -319,8 +318,8 @@ fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> Resul
     for &(stem, module_name, ocmi_filename) in &STDLIB_80_META {
         let mli_path = stdlib_dir.join(format!("{stem}.mli"));
         println!("cargo::rerun-if-changed={}", mli_path.display());
-        let raw = std::fs::read_to_string(&mli_path)
-            .map_err(|e| format!("failed to read {}: {e}", mli_path.display()))?;
+        let raw =
+            std::fs::read_to_string(&mli_path).map_err(|e| OlangError::io(mli_path.clone(), e))?;
         let stripped = strip_ocaml_comments(&raw);
         let start = concat_text.len();
         let len = stripped.len();
@@ -330,8 +329,7 @@ fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> Resul
 
     let compressed = lz77_compress(concat_text.as_bytes());
     let bin_path = out_dir.join("stdlib_wasm_lz77.bin");
-    std::fs::write(&bin_path, &compressed)
-        .map_err(|e| format!("failed to write {}: {e}", bin_path.display()))?;
+    std::fs::write(&bin_path, &compressed).map_err(|e| OlangError::io(bin_path, e))?;
 
     let mut index_rs = String::with_capacity(8_192);
     let _ = writeln!(
@@ -362,8 +360,7 @@ fn generate_compressed_wasm_stdlib(manifest_dir: &Path, out_dir: &Path) -> Resul
     let _ = writeln!(index_rs, "];");
 
     let rs_path = out_dir.join("stdlib_wasm_index.rs");
-    std::fs::write(&rs_path, index_rs)
-        .map_err(|e| format!("failed to write {}: {e}", rs_path.display()))?;
+    std::fs::write(&rs_path, index_rs).map_err(|e| OlangError::io(rs_path, e))?;
     Ok(())
 }
 

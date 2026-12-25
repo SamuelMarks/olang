@@ -25,6 +25,9 @@ pub mod repl;
 /// Process-cached 80-unit `stdlib.ocma` bytecode archive, `.mli` table, and `olang-rt` C primitive resolver.
 ///
 pub mod stdlib_bc;
+/// Runtime execution of extended 80-unit `Stdlib`, container, channel, `Marshal`, `Sys`, `Unix`, and `Domain` builtins.
+///
+pub(crate) mod stdlib_builtins;
 /// Deterministic register/stack virtual machine with 80-unit `Stdlib`, classes/objects, GC, TCO, and deep/shallow algebraic effects.
 ///
 pub mod vm;
@@ -51,9 +54,8 @@ pub use debugger::{
 };
 pub use gc::{
     COW_HEAP_CHUNK_LEN, CowHeap, DEFAULT_GC_THRESHOLD, ExtCtorId, FIRST_GENERATIVE_EXT_CTOR_ID,
-    FunctionalCompareError, GcControl, GcCycleKind, GcStats, HeapSlot, lossless_i64_to_f64,
-    phys_equal_values, seeded_structural_hash, structural_compare, truncate_f64_to_i32,
-    truncate_f64_to_i64,
+    GcControl, GcCycleKind, GcStats, HeapSlot, lossless_i64_to_f64, phys_equal_values,
+    seeded_structural_hash, structural_compare, truncate_f64_to_i32, truncate_f64_to_i64,
 };
 pub use repl::{
     DEFAULT_REPL_PRINT_DEPTH, DEFAULT_REPL_PRINT_LENGTH, ReplOutcome, ReplSession,

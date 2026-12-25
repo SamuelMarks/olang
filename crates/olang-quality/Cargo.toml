@@ -8,6 +8,10 @@ license.workspace = true
 publish.workspace = true
 description = "Automated SPDX, clean-room spec, 100% doc, 100% branch coverage, and code hygiene auditors"
 
+[[bin]]
+name = "olang-audit"
+path = "src/bin/olang_audit.rs"
+
 [dependencies]
 olang-error.workspace = true
 olang-ports.workspace = true
@@ -16,6 +20,7 @@ proc-macro2.workspace = true
 quote.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 syn.workspace = true
 toml.workspace = true
 

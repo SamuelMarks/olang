@@ -88,21 +88,7 @@ pub struct Unregistered;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DialectsRegistered;
 
-/// Deterministic fault-injection mode on [`MeliorBackend`] for 100% branch test coverage.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BuilderFault {
-    /// Normal operation with zero injected faults.
-    #[default]
-    None,
-    /// Simulate `melior::ir::Type::parse` failure during module construction.
-    FailTypeParse,
-    /// Simulate `OperationBuilder::build` failure during generic op construction.
-    FailOpBuild,
-    /// Simulate `Block::argument` / `Operation::result` value extraction failure.
-    FailValExtract,
-    /// Simulate `Operation::verify` failure on the assembled module.
-    FailModuleVerify,
-}
+pub use olang_error::BuilderFault;
 
 /// Canonical pretty-printed text of an MLIR module that passed parsing and IRDL verification.
 #[derive(Clone, Debug, PartialEq, Eq)]

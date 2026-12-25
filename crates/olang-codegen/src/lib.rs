@@ -7,16 +7,16 @@
 //! [`ocmx::OcmxSummary`] cross-module optimization codec.
 
 /// Production LLVM 23 C-API target backend, `PassBuilder` runner, DWARF builder, and object emitter.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
 pub mod llvm_backend;
 /// Deterministic `.ocmx` cross-module optimization summary binary codec and roundtrip verifier.
 pub mod ocmx;
 /// Hexagonal [`LlvmTargetPort`] trait, domain configuration types, and [`MockLlvmTarget`] test double.
 pub mod port;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "llvm-backend", not(target_arch = "wasm32")))]
 pub use llvm_backend::{
-    BackendFault, LLVM_INDEXED_PROFDATA_MAGIC, Llvm23TargetBackend, ReusableMlirTranslationContext,
+    LLVM_INDEXED_PROFDATA_MAGIC, Llvm23TargetBackend, ReusableMlirTranslationContext,
     initialize_llvm_23_targets, normalize_bitcode_triple, normalize_codeview_source_path,
     normalize_llvm_target_triple, resolve_cpu_and_features_strings, validate_pgo_profdata,
 };
@@ -28,6 +28,7 @@ pub use ocmx::{
     OcmxUnboxedWorkerSig, PurityFlag, SymbolArity, UncurriedSymbolName, candidate_ocmx_filenames,
     classify_hloml_fn_purity, sha256_payload,
 };
+pub use olang_error::BackendFault;
 pub use port::{
     CodegenArtifactKind, CodegenOptions, CodegenOutput, CodegenRequest, DebugInfoMode,
     FramePointerMode, FunctionLineMap, GcRootLoweringMode, InstructionLineMapping, LlvmIrModule,

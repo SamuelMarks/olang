@@ -42,7 +42,6 @@ mlir-sys = "230"
 olang-bc = { path = "crates/olang-bc", version = "0.0.2" }
 olang-codegen = { path = "crates/olang-codegen", version = "0.0.2" }
 olang-corpus = { path = "crates/olang-corpus", version = "0.0.2" }
-olang-driver = { path = "crates/olang-driver", version = "0.0.2" }
 olang-error = { path = "crates/olang-error", version = "0.0.2" }
 olang-fc1 = { path = "crates/olang-fc1", version = "0.0.2" }
 olang-fuzz-gen = { path = "crates/olang-fuzz-gen", version = "0.0.2" }
@@ -103,6 +102,22 @@ cast_possible_truncation = "forbid"
 cast_sign_loss = "forbid"
 cast_possible_wrap = "forbid"
 wildcard_enum_match_arm = "forbid"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = true
+
+[profile.test.package."*"]
+opt-level = 2
+debug = false
 
 [profile.release]
 opt-level = "z"

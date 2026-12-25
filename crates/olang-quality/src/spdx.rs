@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! SPDX `Apache-2.0 WITH LLVM-exception` header and clean-room `SPEC:` citation auditor.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use olang_error::{OlangError, OlangResult};
@@ -60,7 +61,7 @@ pub fn markdown_heading_slug(line: &str) -> Option<String> {
 ///
 /// # Errors
 /// Returns [`OlangError::ProvenanceViolation`] if the header is missing or declares another SPDX ID.
-fn verify_spdx_header(path: &Path, content: &str) -> OlangResult<()> {
+pub(crate) fn verify_spdx_header(path: &Path, content: &str) -> OlangResult<()> {
     let mut found_required = false;
     for line in content.lines().take(5) {
         if let Some((_, spdx_val)) = line.split_once("SPDX-License-Identifier:") {
@@ -89,20 +90,22 @@ fn verify_spdx_header(path: &Path, content: &str) -> OlangResult<()> {
     Ok(())
 }
 
-/// Extracts and validates the `SPEC: specs/<doc>.md#<anchor>` citation on test files under `tests/`.
+/// Extracts and validates the `SPEC: specs/<doc>.md#<anchor>` citation using an optional pre-indexed slug map.
 ///
 /// # Arguments
 /// * `repo_root` - Root directory of the repository.
 /// * `rel_path` - Path of the test file relative to `repo_root`.
 /// * `content` - Full UTF-8 contents of the test file.
-/// * `fs` - Filesystem port used to inspect the cited `specs/*.md` document.
+/// * `spec_slugs_cache` - Optional pre-parsed map from normalized `"specs/<doc>.md"` to heading slug sets.
+/// * `fs` - Filesystem port used when `spec_slugs_cache` is `None`.
 ///
 /// # Errors
 /// Returns [`OlangError::ProvenanceViolation`] if `SPEC:` is missing, malformed, or points to a missing anchor.
-fn verify_test_spec_citation(
+pub(crate) fn verify_test_spec_citation_cached(
     repo_root: &Path,
     rel_path: &Path,
     content: &str,
+    spec_slugs_cache: Option<&BTreeMap<String, BTreeSet<String>>>,
     fs: &dyn FsPort,
 ) -> OlangResult<()> {
     let rel_str = crate::normalize_repo_rel_path(rel_path);
@@ -140,21 +143,36 @@ fn verify_test_spec_citation(
             path: full_path.clone(),
             reason: err.to_string(),
         })?;
-    let spec_full_path = repo_root.join(citation.doc_path().as_path());
-    let spec_text =
-        fs.read_to_string(&spec_full_path)
-            .map_err(|_| OlangError::ProvenanceViolation {
+    let doc_rel = crate::normalize_repo_rel_path(citation.doc_path().as_path());
+
+    let anchor_exists = if let Some(cache) = spec_slugs_cache {
+        let slugs = cache
+            .get(&doc_rel)
+            .ok_or_else(|| OlangError::ProvenanceViolation {
                 path: full_path.clone(),
                 reason: format!(
                     "cited spec document '{}' does not exist",
                     citation.doc_path().as_path().display()
                 ),
             })?;
+        slugs.contains(citation.anchor())
+    } else {
+        let spec_full_path = repo_root.join(citation.doc_path().as_path());
+        let spec_text =
+            fs.read_to_string(&spec_full_path)
+                .map_err(|_| OlangError::ProvenanceViolation {
+                    path: full_path.clone(),
+                    reason: format!(
+                        "cited spec document '{}' does not exist",
+                        citation.doc_path().as_path().display()
+                    ),
+                })?;
+        spec_text
+            .lines()
+            .filter_map(markdown_heading_slug)
+            .any(|slug| slug == citation.anchor())
+    };
 
-    let anchor_exists = spec_text
-        .lines()
-        .filter_map(markdown_heading_slug)
-        .any(|slug| slug == citation.anchor());
     if !anchor_exists {
         return Err(OlangError::ProvenanceViolation {
             path: full_path,
@@ -189,7 +207,7 @@ pub fn audit_workspace_spdx(repo_root: &Path, fs: &dyn FsPort) -> OlangResult<us
         }
         let content = fs.read_to_string(&full_path)?;
         verify_spdx_header(&full_path, &content)?;
-        verify_test_spec_citation(repo_root, rel_path, &content, fs)?;
+        verify_test_spec_citation_cached(repo_root, rel_path, &content, None, fs)?;
         audited_count = audited_count.saturating_add(1);
     }
     Ok(audited_count)

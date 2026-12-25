@@ -9,7 +9,7 @@ publish.workspace = true
 description = "Typed OCaml 5.5.2 AST to High-Level OCaml MLIR (hloml) dialect lowerer"
 
 [dependencies]
-olang-codegen.workspace = true
+olang-codegen = { workspace = true, default-features = false }
 olang-error.workspace = true
 olang-mlir.workspace = true
 olang-ports.workspace = true

@@ -118,6 +118,13 @@ pub enum OlangTestCommand {
         /// Optional explicit target directory override (`--target-dir`).
         target_dir: Option<PathBuf>,
     },
+    /// Runs unified parallel pre-commit static verification, 100% branch coverage, and atomic `README.md` shield updates.
+    PreCommitAll {
+        /// Repository root directory.
+        repo_root: PathBuf,
+        /// Optional explicit target directory override (`--target-dir`).
+        target_dir: Option<PathBuf>,
+    },
     /// Generates `tests/lit.site.cfg.py` with validated `olang` and LLVM 23 `FileCheck` paths.
     ConfigureLit {
         /// Repository root directory.
@@ -1060,6 +1067,14 @@ impl OlangTestCommand {
                 let (repo_root, target_dir) =
                     parse_repo_and_target_dir("pre-commit-test-shield", rest, default_repo_root)?;
                 Ok(Self::PreCommitTestShield {
+                    repo_root,
+                    target_dir,
+                })
+            }
+            "pre-commit-all" => {
+                let (repo_root, target_dir) =
+                    parse_repo_and_target_dir("pre-commit-all", rest, default_repo_root)?;
+                Ok(Self::PreCommitAll {
                     repo_root,
                     target_dir,
                 })

@@ -667,6 +667,9 @@ pub(crate) fn maybe_reset_win32_stack_overflow_after_unwind() {
 ///
 /// # Returns
 /// `EXCEPTION_CONTINUE_SEARCH` (`0`) when the exception is not an OCaml stack overflow.
+///
+/// # Safety
+/// `exc_ptrs` must be null or a valid `Win32ExceptionPointers` record supplied by Windows VEH dispatch.
 #[cfg(windows)]
 unsafe extern "system" fn win32_stack_overflow_veh(exc_ptrs: *mut Win32ExceptionPointers) -> i32 {
     const EXCEPTION_STACK_OVERFLOW: u32 = 0xC000_00FD;

@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+# Workspace Python tooling configuration for llvm-lit support modules and 100% branch coverage.
+
+[tool.mypy]
+python_version = "3.11"
+mypy_path = ["tests"]
+strict = true
+disallow_untyped_defs = true
+disallow_any_generics = true
+disallow_any_explicit = true
+no_implicit_optional = true
+warn_return_any = true
+warn_unreachable = true
+files = ["tests/lit.cfg.py", "tests/olang_lit_support.py", "tests/test_olang_lit_support.py"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+include = ["tests/lit.cfg.py", "tests/olang_lit_support.py", "tests/test_olang_lit_support.py"]
+
+[tool.ruff.lint]
+select = [
+    "E",
+    "F",
+    "W",
+    "I",
+    "N",
+    "D",
+    "UP",
+    "ANN",
+    "B",
+    "BLE",
+    "A",
+    "C4",
+    "PIE",
+    "PT",
+    "RET",
+    "SIM",
+    "ARG",
+    "PTH",
+    "TRY",
+    "RUF",
+]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.ruff.lint.pep8-naming]
+extend-ignore-names = [
+    "getTestsInDirectory",
+    "getTestsForPath",
+    "getTestsInSuite",
+    "testSuite",
+    "litConfig",
+    "localConfig",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["tests"]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.coverage.run]
+branch = true
+source = ["tests"]
+data_file = "target/.coverage"
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true

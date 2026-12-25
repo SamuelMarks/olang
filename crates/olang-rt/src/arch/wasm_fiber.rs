@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! WebAssembly algebraic effect fiber schedulers over Binaryen Asyncify and WasmFX continuations.
 //!
-//! Provides [`AsyncifyFiberScheduler`](crate::arch::wasm_fiber::AsyncifyFiberScheduler) (implementing [`FiberArchPort`] over an injectable
+//! Provides [`AsyncifyFiberScheduler`](crate::arch::wasm_fiber::AsyncifyFiberScheduler) (implementing [`FiberArchPort`](crate::ports::FiberArchPort) over an injectable
 //! [`AsyncifyVtable`](crate::arch::wasm_fiber::AsyncifyVtable) with lazy `"asyncify"` leaf resolution so `wasm-ld --gc-sections` dead-strips
 //! all 5 `"asyncify"` imports when no effect fibers are allocated) and [`WasmFxContPort`](crate::arch::wasm_fiber::WasmFxContPort) /
 //! [`WasmFxFiberScheduler`](crate::arch::wasm_fiber::WasmFxFiberScheduler) for the WebAssembly Stack-Switching (`WasmFX`) proposal.

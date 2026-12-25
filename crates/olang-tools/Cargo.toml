@@ -9,7 +9,7 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
-olang-codegen.workspace = true
+olang-codegen = { workspace = true, default-features = false }
 olang-error.workspace = true
 olang-ports.workspace = true
 olang-sema.workspace = true

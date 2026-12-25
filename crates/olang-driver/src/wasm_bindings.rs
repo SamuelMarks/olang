@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Deterministic `.mjs`, `.d.ts`, and `.wit` `WebAssembly` host bindings generators.
 //!
-//! Consumes `[@@wasm_export]` and `[@@wasm_import]` descriptors ([`WasmModuleBindingsSpec`])
+//! Consumes `[@@wasm_export]` and `[@@wasm_import]` descriptors ([`olang_lower_hloml::wasm_ffi::WasmModuleBindingsSpec`])
 //! extracted from `TypedModule` units to emit zero-dependency universal ES Modules (`.mjs`),
 //! strict `TypeScript` declarations (`.d.ts`), and WASI Preview 2 Component Model (`.wit`) files.
 

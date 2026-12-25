@@ -1,59 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
-# PyPI `pre-commit` configuration for the olang clean-room OCaml 5.x LLVM/MLIR workspace.
-# Install locally via: `pre-commit install`.
+# Streamlined 2-hook `pre-commit` configuration for the olang clean-room OCaml 5.x workspace.
+# Preserves Linux, macOS, and Windows MSVC CI compatibility, `git diff --exit-code` cleanliness,
+# and `<target>/llvm-cov-summary.json` emission. Install locally via: `pre-commit install`.
 
 default_install_hook_types: [pre-commit]
 default_stages: [pre-commit]
-fail_fast: false
+fail_fast: true
 
 repos:
   - repo: local
     hooks:
-      - id: cargo-fmt-fix
-        name: Auto-format Rust code (cargo fmt)
+      - id: workspace-format
+        name: Auto-format workspace Rust sources (cargo fmt)
         entry: cargo fmt --all
         language: system
         pass_filenames: false
         always_run: true
 
-      - id: cargo-fmt-check
-        name: Recheck Rust code formatting (cargo fmt --check)
-        entry: cargo fmt --all -- --check
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: cargo-build
-        name: Build workspace crates and CLI binaries
-        entry: cargo build --workspace --bins --lib --quiet
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: cargo-lint
-        name: Lint workspace (clippy, rustdoc, SPDX, doc-audit, hygiene-audit)
-        entry: cargo run --quiet --bin olang-test -- pre-commit-lint
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: cargo-test
-        name: Run workspace tests and verify 100% branch coverage
-        entry: cargo run --quiet --bin olang-test -- pre-commit-coverage
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: readme-doc-coverage-shield
-        name: Add/update '% doc coverage' shield in README.md
-        entry: cargo run --quiet --bin olang-test -- doc-shield
-        language: system
-        pass_filenames: false
-        always_run: true
-
-      - id: readme-test-coverage-shield
-        name: Add/update '% test coverage' shield in README.md
-        entry: cargo run --quiet --bin olang-test -- pre-commit-test-shield
+      - id: workspace-verify-and-coverage
+        name: Verify parallel lints, 100% docs/hygiene/line-limits, 100% branch coverage, and README shields
+        entry: cargo run --target-dir /tmp/olang-precommit-boot --quiet -p olang-test --bin olang-test -- pre-commit-all
         language: system
         pass_filenames: false
         always_run: true

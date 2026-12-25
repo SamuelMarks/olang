@@ -41,6 +41,11 @@ thread_local! {
     static SYSTHREAD_BINDING: Cell<Option<(i64, *const DomainSysthreadCoord)>> = const { Cell::new(None) };
 }
 
+/// Clears any thread-local systhread coordinator binding prior to detaching a `ThreadDomainContext`.
+pub(crate) fn clear_thread_systhread_binding() {
+    SYSTHREAD_BINDING.with(|cell| cell.set(None));
+}
+
 /// Returns the process-wide `tid -> Weak<DomainSysthreadCoord>` table.
 ///
 /// # Returns
@@ -50,21 +55,21 @@ fn systhread_home_table() -> &'static Mutex<BTreeMap<i64, Weak<DomainSysthreadCo
 }
 
 /// Per-systhread execution state swapped in and out of [`ThreadDomainContext`] on domain lock handoff.
-pub(crate) struct SavedSysthreadExecState {
+pub(super) struct SavedSysthreadExecState {
     /// Saved `<caml/memory.h>` `CAMLparam*` `local_roots` linked-list head.
-    pub(crate) local_roots: AbiPtr64<CamlRootsBlock>,
+    pub(super) local_roots: AbiPtr64<CamlRootsBlock>,
     /// Saved per-systhread hardware coroutine fiber engine and native root stack top.
-    pub(crate) hw_fibers: fiber_engine::DomainFiberEngine,
+    pub(super) hw_fibers: fiber_engine::DomainFiberEngine,
     /// Saved dynamic exception trap frames (`olang_rt_push_exn_trap`).
-    pub(crate) dynamic_traps: BTreeMap<i64, Box<ActiveExnTrap>>,
+    pub(super) dynamic_traps: BTreeMap<i64, Box<ActiveExnTrap>>,
     /// Saved next dynamic trap token counter.
-    pub(crate) next_trap_tok: i64,
+    pub(super) next_trap_tok: i64,
     /// Saved OS thread stack guard-page interval `[low, high)`.
-    pub(crate) os_stack_guard_range: (usize, usize),
+    pub(super) os_stack_guard_range: (usize, usize),
     /// Native stack pointer captured when this systhread entered a blocking section or yielded.
-    pub(crate) last_sp: usize,
+    pub(super) last_sp: usize,
     /// GC-rooted 1-field OCaml `Thread.t` descriptor block word (`[Val_int(tid)]`).
-    pub(crate) descriptor_slot: Box<u64>,
+    pub(super) descriptor_slot: Box<u64>,
 }
 
 // SAFETY: Access to `SavedSysthreadExecState` is serialized by `DomainSysthreadCoord::inner`.
@@ -323,7 +328,7 @@ fn systhread_claim_and_restore(coord: &DomainSysthreadCoord, tid: i64) {
 /// * `ranges` - Destination `(low_sp, high_sp)` native stack range buffer.
 /// * `extra_slots` - Destination direct `*mut u64` root slot buffer.
 /// * `saved_chains` - Destination `*mut CamlRootsBlock` chain buffer.
-pub(crate) fn collect_suspended_systhread_scan_into(
+pub(super) fn collect_suspended_systhread_scan_into(
     tctx: &ThreadDomainContext,
     ranges: &mut StackFirstBuf<(usize, usize), 4>,
     extra_slots: &mut StackFirstBuf<*mut u64, 32>,
@@ -365,7 +370,7 @@ pub(crate) fn collect_suspended_systhread_scan_into(
 /// * `ranges` - Destination `(low_sp, high_sp)` native stack ranges.
 /// * `extra_slots` - Destination direct `*mut u64` root slots.
 /// * `saved_chains` - Destination `*mut CamlRootsBlock` chains.
-pub(crate) fn collect_suspended_systhread_vec_into(
+pub(super) fn collect_suspended_systhread_vec_into(
     tctx: &ThreadDomainContext,
     ranges: &mut Vec<(usize, usize)>,
     extra_slots: &mut Vec<*mut u64>,

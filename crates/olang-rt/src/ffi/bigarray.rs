@@ -468,6 +468,11 @@ pub unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
             unsafe { (*payload_ptr).array.data = ptr::null_mut() };
         }
     } else {
+        // SAFETY: Nulling `proxy` and `data` when `v` drops its share makes finalization idempotent.
+        unsafe {
+            (*payload_ptr).array.proxy = ptr::null_mut();
+            (*payload_ptr).array.data = ptr::null_mut();
+        }
         // SAFETY: `desc.proxy` was allocated via `Box::into_raw` with atomic `refcount`.
         let prev_rc = unsafe { (*desc.proxy).refcount.fetch_sub(1, Ordering::AcqRel) };
         if prev_rc == 1 {
@@ -475,8 +480,6 @@ pub unsafe extern "C" fn bigarray_finalize(v: CamlValue) {
             let proxy_box = unsafe { Box::from_raw(desc.proxy) };
             // SAFETY: `proxy_box.data` matches `proxy_box.origin`.
             unsafe { release_ba_buffer_by_origin(proxy_box.data, proxy_box.origin) };
-            // SAFETY: Nulling `proxy` makes finalization idempotent.
-            unsafe { (*payload_ptr).array.proxy = ptr::null_mut() };
         }
     }
 }

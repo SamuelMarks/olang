@@ -10,21 +10,28 @@
 //!    [`oml_to_llvm`].
 
 /// High-level `hloml` optimization passes.
+///
 pub mod hloml_passes;
 /// `hloml -> oml` uniform value, GC barrier, safepoint, atomic, fiber, and FFI lowering.
+///
 pub mod hloml_to_oml;
 /// Zero-allocation inline CFG `try ... with` analysis and `WebAssembly` SESE region outlining.
+///
 pub mod inline_try;
 /// Canonical verified MLIR text lifter producing [`olang_mlir::builder::MlirModuleSpec`].
+///
 pub mod mlir_parser;
 /// Low-level `oml` write-barrier, young-allocation, and leaf-safepoint passes.
+///
 pub mod oml_passes;
 /// `oml -> llvm` dialect conversion, inline bump allocation, frametables, and tail-call preservation.
 #[cfg(not(target_arch = "wasm32"))]
 pub mod oml_to_llvm;
 /// Pure-Rust MLIR, LLVM IR, `.wat`/`.wasm`, `x86_64`, and `AArch64` showcase emitter.
+///
 pub mod showcase_emit;
 /// Non-escaping mutable `ref` SROA promotion (`hloml-sroa-refs`) and dead-block simplification.
+///
 pub mod sroa_refs;
 
 use olang_error::OlangResult;

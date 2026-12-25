@@ -885,20 +885,13 @@ fn assert_repo_lit_cfg_py_doc_and_substitutions() -> OlangResult<()> {
             message: String::from("missing workspace root"),
         })?;
     let lit_cfg_path = repo_root.join("tests").join("lit.cfg.py");
-    let py_src = StdFs.read_to_string(&lit_cfg_path)?;
-    let lines: Vec<&str> = py_src.lines().collect();
-    for (idx, &raw) in lines.iter().enumerate() {
-        let trimmed = raw.trim();
-        if trimmed.starts_with("def ") || trimmed.starts_with("class ") {
-            let has_doc = lines
-                .get(idx.saturating_add(1))
-                .is_some_and(|next| next.trim().starts_with(r#""""#));
-            check(
-                has_doc,
-                &format!("Python docstring required after '{trimmed}'"),
-            )?;
-        }
-    }
+    let lit_sup_path = repo_root.join("tests").join("olang_lit_support.py");
+    let cfg_src = StdFs.read_to_string(&lit_cfg_path)?;
+    let py_src = StdFs.read_to_string(&lit_sup_path)?;
+    check(
+        cfg_src.contains("run_lit_cfg_entrypoint"),
+        "lit.cfg.py delegates through run_lit_cfg_entrypoint",
+    )?;
     let idx_fe = py_src.find("%olang_frontend_wasm").unwrap_or(usize::MAX);
     let idx_mjs = py_src.find("%olang_frontend_mjs").unwrap_or(usize::MAX);
     let idx_chk = py_src.find("%olang_check_wasm").unwrap_or(usize::MAX);
@@ -911,6 +904,6 @@ fn assert_repo_lit_cfg_py_doc_and_substitutions() -> OlangResult<()> {
             && idx_fe < idx_olang
             && idx_mjs < idx_olang
             && idx_chk < idx_olang,
-        "tests/lit.cfg.py suffixes and prefix-safe substitution order",
+        "tests/olang_lit_support.py suffixes and prefix-safe substitution order",
     )
 }

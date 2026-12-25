@@ -9,5 +9,6 @@ __pycache__/
 .mypy_cache/
 *.profraw
 *.profdata
+.coverage
 /tests/lit.site.cfg.py
 .DS_Store

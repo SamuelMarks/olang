@@ -3,18 +3,24 @@
 
 use std::path::Path;
 
-/// `llvm-cov` JSON summary parser enforcing 100.00% function, line, and branch test coverage.
+/// CLI parser and command dispatcher for the fast zero-LLVM `olang-audit` binary.
+pub mod audit_cli;
+/// `llvm-cov`, `coverage.py`, and `shell_cov` JSON parsers enforcing 100.00% function, line, and branch coverage.
 pub mod coverage_audit;
 /// Multi-language 100% documentation coverage auditor.
 pub mod doc_audit;
-/// Token-stream code hygiene (`unwrap`/`panic!`/`#[allow]`) and `Cargo.lock` crate ban auditor.
+/// Multi-language code hygiene, `<= 2,000`-line file cap, and `Cargo.lock` crate ban auditors.
 pub mod hygiene;
+/// Deterministic POSIX `/bin/sh` function, executable-line, and branch coverage instrumenter.
+pub mod shell_cov;
 /// `README.md` `% doc coverage` and `% test coverage` Shields.io badge measurement and updater.
 pub mod shields;
 /// SPDX `Apache-2.0 WITH LLVM-exception` header and clean-room `SPEC:` traceability auditor.
 pub mod spdx;
 /// `WebAssembly` `.mjs`/`.d.ts`, `.wat`, and `.wit` doc coverage auditors.
 pub mod wasm_doc_audit;
+/// Single-pass multithreaded content-addressed workspace auditor.
+pub mod workspace_scan;
 
 /// Ephemeral VCS, opam switch, and Python/linter cache directory names skipped anywhere inside a workspace tree.
 const EPHEMERAL_DIR_SEGMENTS: [&str; 6] = [
@@ -119,6 +125,7 @@ pub fn classify_repo_rel_path(rel_path: &Path) -> WorkspacePathClass {
         .any(|segment| EPHEMERAL_DIR_SEGMENTS.contains(&segment));
     let is_ephemeral_file = norm.starts_with("target/")
         || norm == "tests/lit.site.cfg.py"
+        || norm == ".coverage"
         || norm.ends_with(".DS_Store")
         || has_ascii_ext(&norm, "profraw")
         || has_ascii_ext(&norm, "profdata");

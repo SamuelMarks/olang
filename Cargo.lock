@@ -542,6 +542,7 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
+ "sha2",
  "syn 2.0.119",
  "toml",
 ]
@@ -583,7 +584,6 @@ name = "olang-test"
 version = "0.0.2"
 dependencies = [
  "olang-corpus",
- "olang-driver",
  "olang-error",
  "olang-fuzz-gen",
  "olang-lit-tools",
