@@ -4,8 +4,11 @@
 use crate::arch::HostFiberArchPort;
 #[cfg(not(target_family = "wasm"))]
 use crate::arch::MachineContext;
-use crate::domain::{AbiPtr64, CamlRootsBlock, DomainId};
-use crate::ffi::{ActiveExnTrap, or_raise_invalid_arg, with_global_inner, with_thread_domain};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock, DomainId};
+use crate::ffi::{
+    ActiveExnTrap, ensure_thread_domain_ptr, or_raise_invalid_arg, with_global_inner,
+    with_thread_domain,
+};
 use crate::fiber::{ClaimedByTargetDomain, SuspendedFiber, Unclaimed};
 use crate::ports::{FiberArchPort, HostMemoryPort, StackContextId};
 use crate::value::{CONT_TAG_BYTE, RuntimeValue};
@@ -323,7 +326,6 @@ impl FiberSlotMap {
     ///
     /// # Returns
     /// Mutable slice of `(u64, Box<HwFiberSlot>)` entries.
-    #[cfg(not(target_family = "wasm"))]
     pub(super) const fn entries_mut(&mut self) -> &mut [(u64, Box<HwFiberSlot>)] {
         self.0.as_mut_slice()
     }
@@ -683,6 +685,46 @@ impl DomainFiberEngine {
     }
 }
 
+/// Allocates a 1-word `Cont_tag` (`245`) block in `MajorHeap` wrapping `cont_id` while rooting
+/// `words` on `(*ds).local_roots` across any STW safepoint poll inside `with_global_inner`.
+///
+/// # Arguments
+/// * `ds` - Active domain's `*mut CamlDomainState`.
+/// * `cont_id` - Continuation table identifier.
+/// * `words` - Raw OCaml words kept live and compaction-relocated across allocation.
+///
+/// # Returns
+/// Allocated `Cont_tag` [`RuntimeValue`].
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if `MajorHeap` allocation fails.
+pub(super) fn alloc_cont_block_with_rooted_words<const N: usize>(
+    ds: *mut CamlDomainState,
+    cont_id: i64,
+    words: &mut [u64; N],
+) -> OlangResult<RuntimeValue> {
+    let mut frame = CamlRootsBlock {
+        // SAFETY: `ds` belongs to the executing OS thread's `CamlDomainState`.
+        next: unsafe { (*ds).local_roots },
+        ntables: 1,
+        nitems: i64::try_from(N).unwrap_or(0),
+        tables: [
+            AbiPtr64::from_mut_ptr(words.as_mut_ptr()),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+            AbiPtr64::null(),
+        ],
+    };
+    // SAFETY: `frame` lives on the current stack frame and is popped immediately after `alloc_cont_block`.
+    unsafe {
+        (*ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
+        let res = alloc_cont_block(cont_id);
+        (*ds).local_roots = frame.next;
+        res
+    }
+}
+
 /// Allocates a 1-word `Cont_tag` (`245`) block in `MajorHeap` wrapping `cont_id`.
 ///
 /// # Arguments
@@ -782,66 +824,69 @@ pub(in crate::ffi) fn create_fiber_continuation(
             ],
             (&raw const sp_anchor).addr(),
         );
-        let [h0, h1, h2, th] = promoted.map(RuntimeValue::raw);
-        with_thread_domain(|tctx| -> OlangResult<i64> {
-            let origin_dom = tctx.state.domain_id_typed();
-            let eng = &mut tctx.hw_fibers;
-            let fid = next_global_fiber_id();
-            let pooled = if let Some(target_bytes) = compiled_main_fiber_usable_bytes() {
-                eng.stack_pool.map_sized_segment(target_bytes)?
-            } else {
-                eng.stack_pool.acquire()?
-            };
-            let fid_usize = usize::try_from(fid).unwrap_or(0);
-            let (base, len) = (pooled.usable_base_ptr(), pooled.usable_byte_len());
-            let tramp: extern "C" fn(usize) -> ! = hw_fiber_entry_trampoline;
-            let arch_ctx = eng.arch.init_stack_context(base, len, tramp, fid_usize)?;
-            let base_addr = pooled.usable_base_addr();
-            let top_addr = pooled.stack_top_aligned16();
-            let unclaimed = SuspendedFiber::new(fid, origin_dom, 0);
-            let slot = HwFiberSlot {
-                arch_ctx,
-                pooled_stack: Some(pooled),
-                stack_base: base_addr,
-                stack_top: top_addr,
-                parent: None,
-                kind,
-                eff_mode,
-                handlers: Box::new([h0, h1, h2]),
-                init_thunk: Box::new(th),
-                started: false,
-                saved_exn_handler: AbiPtr64::null(),
-                saved_local_roots: AbiPtr64::null(),
-                entry_trap: ActiveExnTrap::zeroed_boxed(),
-                chained_segments: Vec::new(),
-                reperform_chain: Vec::new(),
-                lifecycle: unclaimed.claim_for_domain(origin_dom),
-            };
-            let cid = next_global_cont_id();
-            #[cfg(target_family = "wasm")]
-            {
-                eng.fibers.insert(fid, slot);
-                eng.continuations.insert(cid, fid);
-            }
-            #[cfg(not(target_family = "wasm"))]
-            {
-                let mc = eng.arch.export_and_remove_context(arch_ctx)?;
-                global_continuation_table()
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert(
-                        cid,
-                        GlobalSuspendedContinuation {
-                            fid,
-                            typestate: unclaimed,
-                            machine_ctx: mc,
-                            slot,
-                        },
-                    );
-            }
-            Ok(cid)
+        let mut words = promoted.map(RuntimeValue::raw);
+        let cid = next_global_cont_id();
+        let ds = ensure_thread_domain_ptr();
+        alloc_cont_block_with_rooted_words(ds, cid, &mut words).and_then(|k_blk| {
+            let [h0, h1, h2, th] = words;
+            with_thread_domain(|tctx| -> OlangResult<RuntimeValue> {
+                let origin_dom = tctx.state.domain_id_typed();
+                let eng = &mut tctx.hw_fibers;
+                let fid = next_global_fiber_id();
+                let pooled = if let Some(target_bytes) = compiled_main_fiber_usable_bytes() {
+                    eng.stack_pool.map_sized_segment(target_bytes)?
+                } else {
+                    eng.stack_pool.acquire()?
+                };
+                let fid_usize = usize::try_from(fid).unwrap_or(0);
+                let (base, len) = (pooled.usable_base_ptr(), pooled.usable_byte_len());
+                let tramp: extern "C" fn(usize) -> ! = hw_fiber_entry_trampoline;
+                let arch_ctx = eng.arch.init_stack_context(base, len, tramp, fid_usize)?;
+                let base_addr = pooled.usable_base_addr();
+                let top_addr = pooled.stack_top_aligned16();
+                let unclaimed = SuspendedFiber::new(fid, origin_dom, 0);
+                let slot = HwFiberSlot {
+                    arch_ctx,
+                    pooled_stack: Some(pooled),
+                    stack_base: base_addr,
+                    stack_top: top_addr,
+                    parent: None,
+                    kind,
+                    eff_mode,
+                    handlers: Box::new([h0, h1, h2]),
+                    init_thunk: Box::new(th),
+                    started: false,
+                    saved_exn_handler: AbiPtr64::null(),
+                    saved_local_roots: AbiPtr64::null(),
+                    entry_trap: ActiveExnTrap::zeroed_boxed(),
+                    chained_segments: Vec::new(),
+                    reperform_chain: Vec::new(),
+                    lifecycle: unclaimed.claim_for_domain(origin_dom),
+                };
+                #[cfg(target_family = "wasm")]
+                {
+                    eng.fibers.insert(fid, slot);
+                    eng.continuations.insert(cid, fid);
+                }
+                #[cfg(not(target_family = "wasm"))]
+                {
+                    let mc = eng.arch.export_and_remove_context(arch_ctx)?;
+                    global_continuation_table()
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            cid,
+                            GlobalSuspendedContinuation {
+                                fid,
+                                typestate: unclaimed,
+                                machine_ctx: mc,
+                                slot,
+                            },
+                        );
+                }
+                Ok(k_blk)
+            })
         })
-        .and_then(alloc_cont_block)
     })
 }
 

@@ -271,7 +271,7 @@ impl TimeTravelDebugger {
     /// # Returns
     /// Cached checkpoint count (`>= 1`).
     #[must_use]
-    pub fn checkpoint_count(&self) -> usize {
+    pub const fn checkpoint_count(&self) -> usize {
         self.checkpoints.len()
     }
 

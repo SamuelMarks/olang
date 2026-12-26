@@ -185,7 +185,7 @@ async def nested(x: tuple[int, (int,)]) -> None:
 /// Returns [`OlangError`] on unexpected audit results.
 #[test]
 fn close_shell_and_rust_doc_hygiene_branches() -> OlangResult<()> {
-    let sh_doc_ok = "#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n# @file a.sh\n# @module m\n# @description d\nset -eu\n\tERR_V1=1\nIFS=' '\nIFS='\n\t\n'\n#\n# Summary.\n# @arg $2 second (Str) - second.\n# @return 0\ndie_olang_error() {\n    echo \"<<'unclosed\"\n    echo \"${2} ${0} ${1x}\"\n    _end_brace=${\n    _end_dollar=$\n    die_olang_error\n}\n";
+    let sh_doc_ok = "#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception\n# @file a.sh\n# @module m\n# @description d\nset -eu\n\tERR_V1=1\nIFS=' '\nIFS='\n\t\n'\n#\n# Summary.\n# @arg $2 second (Str) - second.\n# @return 0\ndie_olang_error() {\n    echo \"<<'unclosed\"\n    cat << 'SP_EOF'\n$9\nSP_EOF\n    echo \"${2} ${0} ${1x}\"\n    _end_brace=${\n    _end_dollar=$\n    die_olang_error\n}\n";
     audit_shell_source(Path::new("ok.sh"), sh_doc_ok)?;
 
     for bad_sh_doc in [
@@ -201,7 +201,7 @@ fn close_shell_and_rust_doc_hygiene_branches() -> OlangResult<()> {
         )?;
     }
 
-    let sh_hyg_ok = "#!/bin/sh\nset -eu\nIFS=' '\nIFS='\n\t\n'\necho '`'\necho \"<<'unclosed\"\n";
+    let sh_hyg_ok = "#!/bin/sh\nset -eu\nIFS=' '\nIFS='\n\t\n'\necho '`'\necho \"<<'unclosed\"\ncat << 'SP_EOF'\n$unquoted\nSP_EOF\n";
     audit_shell_hygiene(Path::new("hyg.sh"), sh_hyg_ok)?;
 
     for ok_rs_tokens in [

@@ -3,7 +3,7 @@
 //!
 //! Decodes `.llvm_stackmaps` / `__llvm_stackmaps` sections emitted by LLVM's
 //! `RewriteStatepointsForGC` (`gc "statepoint-example"`) pass into
-//! [`CallSiteRecord`](crate::frametable::CallSiteRecord)s and
+//! [`CallSiteRecord`]s and
 //! [`FrametableDescriptor`](crate::gc_minor::FrametableDescriptor) entries, resolving `SP`- and
 //! `FP`-relative stack root slots, derived interior pointer pairs, and callee-saved live-out
 //! registers across `aarch64`, `x86_64`, `riscv64`, `s390x`, and `powerpc64le` frames without
@@ -17,7 +17,7 @@ pub use image_locators::{
     LoadedImageSlide, Macho64UnwindSections, accumulate_elf_image_slide_step,
     compute_pe_image_slide_and_bounds, detect_needed_stackmap_slide, find_pe_stackmap_section,
     parse_macho64_text_bounds, parse_macho64_unwind_sections, pe_mapped_size_of_image,
-    query_host_image_slide_for_addr, query_macho_image_slide_with,
+    query_host_image_slide_for_addr, query_macho_image_slide_with, resolve_pe_loaded_image_slide,
     resolve_slide_for_section_in_images,
 };
 pub use llvm_stackmaps_v3::{

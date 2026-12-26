@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Native and WebAssembly machine-context and fiber trampolines.
 //!
-//! Provides [`MachineContext`](crate::arch::MachineContext), portable stack-frame initializer calculators across all 5 Tier-1
+//! Provides [`MachineContext`], portable stack-frame initializer calculators across all 5 Tier-1
 //! native ABIs (`aarch64`, `x86_64` `SysV`/`Win64`, `riscv64gc` `LP64D`, `s390x` `ELF`, and `ppc64le` `ELFv2`,
 //! including Windows `NT_TIB` / `TEB` stack bounds), non-local C/Wasm exception catch/unwind
-//! (`arch_try_call` / `arch_restore_context`), WebAssembly [`wasm_fiber`](crate::arch::wasm_fiber) schedulers, and
-//! [`HostFiberArchPort`](crate::arch::HostFiberArchPort).
+//! (`arch_try_call` / `arch_restore_context`), WebAssembly [`wasm_fiber`] schedulers, and
+//! [`HostFiberArchPort`].
 
 /// WebAssembly Asyncify and `WasmFX` algebraic effect fiber schedulers.
 pub mod wasm_fiber;

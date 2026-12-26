@@ -800,6 +800,86 @@ pub fn compute_pe_image_slide_and_bounds(
     Some((slide, (runtime_base, runtime_base.saturating_add(sz))))
 }
 
+/// Resolves `(vm_slide, (runtime_base, runtime_end))` for a loaded PE32/PE32+ image.
+///
+/// Prefers the unslid link-time `OptionalHeader.ImageBase` from `disk_hdr_opt` because the Windows
+/// NT `SEC_IMAGE` loader (`MiRelocateImage`) overwrites the mapped in-memory `OptionalHeader.ImageBase`
+/// with `runtime_base` under ASLR (`/DYNAMICBASE` / `/HIGHENTROPYVA`).
+///
+/// # Arguments
+/// * `mem_hdr_bytes` - Leading mapped bytes at `HMODULE` (`runtime_base`).
+/// * `disk_hdr_opt` - Optional leading bytes read from the unslid on-disk `.exe`/`.dll` image.
+/// * `runtime_base` - Runtime virtual load base (`HMODULE`) assigned by the OS loader.
+///
+/// # Returns
+/// `Some((vm_slide, (runtime_base, runtime_end)))` when either header is a valid PE32/PE32+ image.
+#[must_use]
+pub fn resolve_pe_loaded_image_slide(
+    mem_hdr_bytes: &[u8],
+    disk_hdr_opt: Option<&[u8]>,
+    runtime_base: u64,
+) -> Option<(i64, (u64, u64))> {
+    disk_hdr_opt
+        .and_then(|disk_hdr| compute_pe_image_slide_and_bounds(disk_hdr, runtime_base))
+        .or_else(|| compute_pe_image_slide_and_bounds(mem_hdr_bytes, runtime_base))
+}
+
+/// Queries the Windows loader (`GetModuleHandleExW` / `GetModuleFileNameW`) for the PE32/PE32+ ASLR
+/// slide and mapped `[runtime_base, runtime_end)` bounds containing `target_addr`.
+///
+/// # Arguments
+/// * `target_addr` - Runtime virtual address inside the module being queried (`0` selects main `.exe`).
+///
+/// # Returns
+/// `(vm_slide, Some((seg_lo, seg_hi)))` when `target_addr` belongs to a loaded PE image, else `(0, None)`.
+#[cfg(windows)]
+fn query_windows_pe_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64, u64)>) {
+    unsafe extern "system" {
+        fn GetModuleHandleExW(flags: u32, module_name: *const u16, phmodule: *mut usize) -> i32;
+        fn GetModuleHandleW(module_name: *const u16) -> usize;
+        fn GetModuleFileNameW(hmodule: usize, lpfilename: *mut u16, nsize: u32) -> u32;
+    }
+    let mut hmod: usize = 0;
+    if target_addr != 0 {
+        let addr_ptr = core::ptr::with_exposed_provenance::<u16>(target_addr);
+        // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT` (`0x06`) resolves
+        // the containing module base without mutating its loader reference count.
+        let _ = unsafe { GetModuleHandleExW(0x0000_0006, addr_ptr, &raw mut hmod) };
+    }
+    if hmod == 0 {
+        // SAFETY: `GetModuleHandleW(NULL)` returns the primary `.exe` `HMODULE` load base.
+        hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
+    }
+    if hmod == 0 {
+        return (0, None);
+    }
+    let hdr_ptr = core::ptr::with_exposed_provenance::<u8>(hmod);
+    // SAFETY: Non-zero `HMODULE` points to the mapped 4 KiB PE header page of the loaded image.
+    let hdr_page = unsafe { core::slice::from_raw_parts(hdr_ptr, 4096) };
+    let runtime_base = u64::try_from(hmod).unwrap_or(0);
+    let mut path_buf = vec![0_u16; 32_768];
+    let cap_u32 = u32::try_from(path_buf.len()).unwrap_or(32_768);
+    // SAFETY: `path_buf` provides `cap_u32` writable `u16` code units for `GetModuleFileNameW`.
+    let path_len =
+        usize::try_from(unsafe { GetModuleFileNameW(hmod, path_buf.as_mut_ptr(), cap_u32) })
+            .unwrap_or(0);
+    let mut disk_hdr_buf = [0_u8; 1024];
+    let disk_read_len = if path_len > 0 && path_len < path_buf.len() {
+        use std::os::windows::ffi::OsStringExt as _;
+        let os_path = std::ffi::OsString::from_wide(path_buf.get(..path_len).unwrap_or(&[]));
+        std::fs::File::open(std::path::PathBuf::from(os_path))
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut disk_hdr_buf))
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let disk_hdr_opt = (disk_read_len >= 64)
+        .then(|| disk_hdr_buf.get(..disk_read_len))
+        .flatten();
+    resolve_pe_loaded_image_slide(hdr_page, disk_hdr_opt, runtime_base)
+        .map_or((0, None), |(s, b)| (s, Some(b)))
+}
+
 /// Queries the host dynamic loader for `(vm_slide, Some((seg_lo, seg_hi)))` of the loaded image
 /// containing `target_addr` (falling back to the primary executable image when `target_addr == 0`).
 ///
@@ -905,31 +985,7 @@ pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64,
     }
     #[cfg(windows)]
     {
-        unsafe extern "system" {
-            fn GetModuleHandleExW(flags: u32, module_name: *const u16, phmodule: *mut usize)
-            -> i32;
-            fn GetModuleHandleW(module_name: *const u16) -> usize;
-        }
-        let mut hmod: usize = 0;
-        if target_addr != 0 {
-            let addr_ptr = core::ptr::with_exposed_provenance::<u16>(target_addr);
-            // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT` (`0x06`) resolves
-            // the containing module base without mutating its loader reference count.
-            let _ = unsafe { GetModuleHandleExW(0x0000_0006, addr_ptr, &raw mut hmod) };
-        }
-        if hmod == 0 {
-            // SAFETY: `GetModuleHandleW(NULL)` returns the primary `.exe` `HMODULE` load base.
-            hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
-        }
-        if hmod == 0 {
-            return (0, None);
-        }
-        let hdr_ptr = core::ptr::with_exposed_provenance::<u8>(hmod);
-        // SAFETY: Non-zero `HMODULE` points to the mapped 4 KiB PE header page of the loaded image.
-        let hdr_page = unsafe { core::slice::from_raw_parts(hdr_ptr, 4096) };
-        let runtime_base = u64::try_from(hmod).unwrap_or(0);
-        compute_pe_image_slide_and_bounds(hdr_page, runtime_base)
-            .map_or((0, None), |(s, b)| (s, Some(b)))
+        query_windows_pe_image_slide_for_addr(target_addr)
     }
     #[cfg(not(any(unix, windows)))]
     {

@@ -2,11 +2,11 @@
 //! Size-segregated `32 KiB` `BiBOP` slabs, inline 2-bit mark bitmaps, and thread-local domain caches.
 //!
 //! Replaces per-object `BTreeMap<u64, MajorBlockMeta>` metadata for small and medium major-heap
-//! blocks (`1..=128` payload words) with `32 KiB`-aligned [`SlabHeader`](crate::gc_slab::SlabHeader) arenas carrying inline
-//! 2-bit [`SlabMarkBitmap`](crate::gc_slab::SlabMarkBitmap) bitmaps (`Free` / `White` / `Gray` / `Black`), $O(1)$ bit-indexed marking
+//! blocks (`1..=128` payload words) with `32 KiB`-aligned [`SlabHeader`] arenas carrying inline
+//! 2-bit [`SlabMarkBitmap`] bitmaps (`Free` / `White` / `Gray` / `Black`), $O(1)$ bit-indexed marking
 //! (`addr & SLAB_ALIGN_MASK`), word-parallel `u64::trailing_zeros` sweeping, empty-slab reclamation,
-//! per-domain [`DomainMajorSlabCache`](crate::gc_slab::DomainMajorSlabCache) lock-free slot allocation, and [`LargeBlockList`](crate::gc_slab::LargeBlockList) fallback
-//! strictly for blocks exceeding [`MAX_POOL_WOSIZE`](crate::gc_slab::MAX_POOL_WOSIZE) (`> 128` words).
+//! per-domain [`DomainMajorSlabCache`] lock-free slot allocation, and [`LargeBlockList`] fallback
+//! strictly for blocks exceeding [`MAX_POOL_WOSIZE`] (`> 128` words).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

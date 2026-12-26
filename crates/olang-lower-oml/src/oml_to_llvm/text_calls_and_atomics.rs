@@ -140,8 +140,9 @@ pub(super) fn emit_fibers_and_atomics_llvm_op(
                 "    {fib} = llvm.call @olang_rt_alloc_stack({ret_handler}, {exn_handler}, {eff_handler}) : ({vt}, {vt}, {vt}) -> !llvm.ptr"
             ));
             st.post_safepoint(plan, site_key);
-            st.ssa_actual_tys.insert(res.id, "!llvm.ptr");
-            st.ssa_names.insert(res.id, fib);
+            let res_ty = lower_oml_type_to_llvm_str_with_mode(res.ty, st.gc_mode);
+            let fib_coerced = st.coerce_ssa(fib, "!llvm.ptr", res_ty);
+            st.define_typed(res.id, fib_coerced, res_ty, plan);
         }
         "oml.runstack" | "oml.resume_fiber" => {
             let fiber_op = oml_op_at(operands, 0);

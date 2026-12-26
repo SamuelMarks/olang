@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
 //! Hexagonal OS memory, synchronization, and fiber architecture ports for `olang-rt`.
 //!
-//! Defines [`OsMemoryPort`](crate::ports::OsMemoryPort), [`OsSyncPort`](crate::ports::OsSyncPort), and [`FiberArchPort`](crate::ports::FiberArchPort) alongside production POSIX/host
-//! adapters ([`HostMemoryPort`](crate::ports::HostMemoryPort), [`HostSyncPort`](crate::ports::HostSyncPort)) and deterministic fault-injectable simulated
-//! adapters ([`SimulatedMemoryPort`](crate::ports::SimulatedMemoryPort), [`SimulatedSyncPort`](crate::ports::SimulatedSyncPort), [`SimulatedFiberArchPort`](crate::ports::SimulatedFiberArchPort)).
+//! Defines [`OsMemoryPort`], [`OsSyncPort`], and [`FiberArchPort`] alongside production POSIX/host
+//! adapters ([`HostMemoryPort`], [`HostSyncPort`]) and deterministic fault-injectable simulated
+//! adapters ([`SimulatedMemoryPort`], [`SimulatedSyncPort`], [`SimulatedFiberArchPort`]).
 
 use olang_error::{OlangError, OlangResult};
 use std::collections::{BTreeMap, BTreeSet};

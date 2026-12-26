@@ -55,7 +55,9 @@ fn scan_shell_fn_body_usage(body_lines: &[&str]) -> (BTreeSet<String>, bool) {
             }
             continue;
         }
-        if let Some((_, after_hd)) = trimmed.split_once("<<'")
+        if let Some((_, after_hd)) = trimmed
+            .split_once("<<'")
+            .or_else(|| trimmed.split_once("<< '"))
             && let Some((delim, _)) = after_hd.split_once('\'')
         {
             heredoc_end = Some(delim.to_owned());

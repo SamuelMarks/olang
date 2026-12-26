@@ -4,9 +4,7 @@
 use crate::arch::{ArchCatchOutcome, HostFiberArchPort};
 #[cfg(not(target_family = "wasm"))]
 use crate::arch::{MachineContext, raw_switch_stacks};
-#[cfg(not(target_family = "wasm"))]
-use crate::domain::CamlRootsBlock;
-use crate::domain::{AbiPtr64, CamlDomainState};
+use crate::domain::{AbiPtr64, CamlDomainState, CamlRootsBlock};
 use crate::ffi::runtime_ops::olang_rt_apply1;
 #[cfg(not(target_family = "wasm"))]
 use crate::ffi::tls_get_domain_ctx;
@@ -26,7 +24,8 @@ use std::sync::atomic::Ordering;
 #[cfg(any(target_family = "wasm", not(target_family = "wasm")))]
 use super::ROOT_HW_FIBER_ID;
 use super::continuation_table::{
-    FiberYieldEvent, ResumeCmd, alloc_cont_block, detach_cont_for_reperform, next_global_cont_id,
+    FiberYieldEvent, ResumeCmd, alloc_cont_block_with_rooted_words, detach_cont_for_reperform,
+    next_global_cont_id,
 };
 #[cfg(not(target_family = "wasm"))]
 use super::continuation_table::{
@@ -136,22 +135,28 @@ unsafe fn dispatch_parent_yield_event(
         }
         FiberYieldEvent::Performed(init_eff_raw) => {
             let (eff_raw, next_handlers, k_blk) = run_on_domain_c_stack(|| {
-                let cid = next_global_cont_id();
-                #[cfg(target_family = "wasm")]
-                let (eff, hs) = {
-                    with_thread_domain(|tctx| {
-                        tctx.hw_fibers.continuations.insert(cid, child_fid);
-                    });
+                #[cfg(not(target_family = "wasm"))]
+                let (eff, hs) = if crate::ffi::active_thread_domain_count() > 1 {
+                    // SAFETY: `ds` is valid on the calling domain.
+                    unsafe { promote_yielding_fiber_roots(ds, init_eff_raw, handlers) }
+                } else {
                     (init_eff_raw, handlers)
                 };
+                #[cfg(target_family = "wasm")]
+                let (eff, hs) = (init_eff_raw, handlers);
+                let cid = next_global_cont_id();
+                let cur_ds = ensure_thread_domain_ptr();
+                let mut words = [eff, hs[0], hs[1], hs[2]];
+                let kb = or_raise_invalid_arg(alloc_cont_block_with_rooted_words(
+                    cur_ds, cid, &mut words,
+                ));
+                let [post_eff, h0, h1, h2] = words;
+                #[cfg(target_family = "wasm")]
+                with_thread_domain(|tctx| {
+                    tctx.hw_fibers.continuations.insert(cid, child_fid);
+                });
                 #[cfg(not(target_family = "wasm"))]
-                let (eff, hs) = {
-                    let mut eff = init_eff_raw;
-                    let mut hs = handlers;
-                    if crate::ffi::active_thread_domain_count() > 1 {
-                        // SAFETY: `ds` is valid on the calling domain.
-                        (eff, hs) = unsafe { promote_yielding_fiber_roots(ds, eff, hs) };
-                    }
+                {
                     let mut detached = with_thread_domain(|tctx| {
                         let origin_dom = tctx.state.domain_id_typed();
                         let eng = &mut tctx.hw_fibers;
@@ -180,10 +185,8 @@ unsafe fn dispatch_parent_yield_event(
                                 },
                             );
                     }
-                    (eff, hs)
-                };
-                let kb = or_raise_invalid_arg(alloc_cont_block(cid));
-                (eff, hs, kb)
+                }
+                (post_eff, [h0, h1, h2], kb)
             });
             handlers = next_handlers;
             if RuntimeValue::from_raw(handlers[2]).is_immediate() {
@@ -200,28 +203,63 @@ unsafe fn dispatch_parent_yield_event(
                     })
                 }
                 EffDispatchMode::TuplePair => {
-                    let pair = run_on_domain_c_stack(|| {
-                        let two = or_raise_invalid_arg(Wosize::new(2));
-                        let p = or_raise_invalid_arg(with_global_inner(|inner| {
-                            inner.major_heap.alloc_shr(
-                                two,
-                                BlockTag::Structured(0),
-                                RuntimeValue::UNIT.raw(),
-                                None,
-                            )
-                        }));
-                        // SAFETY: Writing `(eff_raw, k_blk)` into freshly allocated 2-tuple.
-                        unsafe { write_block_words_unchecked(p, &[eff_raw, k_blk.raw()]) };
-                        p
-                    });
+                    let (h2_post, pair) =
+                        alloc_effect_tuple_pair(handlers[2], eff_raw, k_blk.raw());
                     // SAFETY: Calling `effc (eff_raw, k_blk)`.
-                    unsafe {
-                        olang_rt_apply1(ds, handlers[2].cast_signed(), pair.raw().cast_signed())
-                    }
+                    unsafe { olang_rt_apply1(ds, h2_post.cast_signed(), pair.raw().cast_signed()) }
                 }
             }
         }
     }
+}
+
+/// Allocates the `(eff, k)` 2-tuple in `MajorHeap` for [`EffDispatchMode::TuplePair`] while rooting
+/// `[eff_handler, eff_raw, k_raw]` on `(*ds).local_roots` across any STW safepoint poll.
+///
+/// # Arguments
+/// * `eff_handler` - Raw OCaml effect handler closure word (`handlers[2]`).
+/// * `eff_raw` - Raw OCaml performed effect payload word.
+/// * `k_raw` - Raw OCaml `Cont_tag` block word.
+///
+/// # Returns
+/// `(relocated_eff_handler, allocated_tuple_pair)`.
+fn alloc_effect_tuple_pair(eff_handler: u64, eff_raw: u64, k_raw: u64) -> (u64, RuntimeValue) {
+    run_on_domain_c_stack(|| {
+        let cur_ds = ensure_thread_domain_ptr();
+        let mut tup_roots = [eff_handler, eff_raw, k_raw];
+        let mut frame = CamlRootsBlock {
+            // SAFETY: `cur_ds` belongs to the calling domain thread.
+            next: unsafe { (*cur_ds).local_roots },
+            ntables: 1,
+            nitems: 3,
+            tables: [
+                AbiPtr64::from_mut_ptr(tup_roots.as_mut_ptr()),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+            ],
+        };
+        let two = or_raise_invalid_arg(Wosize::new(2));
+        // SAFETY: `frame` keeps `[eff_handler, eff_raw, k_raw]` live across STW in `with_global_inner`.
+        let p = unsafe {
+            (*cur_ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut frame);
+            let alloc_res = with_global_inner(|inner| {
+                inner.major_heap.alloc_shr(
+                    two,
+                    BlockTag::Structured(0),
+                    RuntimeValue::UNIT.raw(),
+                    None,
+                )
+            });
+            (*cur_ds).local_roots = frame.next;
+            or_raise_invalid_arg(alloc_res)
+        };
+        let [h2_reloc, eff_reloc, k_reloc] = tup_roots;
+        // SAFETY: Writing `(eff_reloc, k_reloc)` into freshly allocated 2-tuple.
+        unsafe { write_block_words_unchecked(p, &[eff_reloc, k_reloc]) };
+        (h2_reloc, p)
+    })
 }
 
 /// Drives one execution quantum of `child_fid` from the currently active parent fiber.

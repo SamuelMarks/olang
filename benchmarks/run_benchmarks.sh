@@ -111,7 +111,7 @@ require_host_tool() {
     _tool_code="$2"
     _tool_kind="$3"
     _tool_hint="$4"
-    if ! command -v "${_tool_bin}" >/dev/null 2>&1; then
+    if ! command -v "${_tool_bin}" > /dev/null 2>&1; then
         die_olang_error "${_tool_code}" "${_tool_kind}" "${_tool_hint}"
     fi
 }
@@ -122,7 +122,7 @@ require_host_tool() {
 # @return Returns `0` with `PATH` exported once `wasmtime` is confirmed executable.
 # @error Exits with `ERR_KIND_MISSING_WASMTIME` (`12`) if `wasmtime` cannot be found.
 ensure_wasmtime_on_path() {
-    if ! command -v wasmtime >/dev/null 2>&1; then
+    if ! command -v wasmtime > /dev/null 2>&1; then
         if [ -n "${WASMTIME_HOME:-}" ] && [ -x "${WASMTIME_HOME}/bin/wasmtime" ]; then
             PATH="${WASMTIME_HOME}/bin:${PATH}"
             export PATH

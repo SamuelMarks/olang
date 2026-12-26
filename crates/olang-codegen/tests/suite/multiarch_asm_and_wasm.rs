@@ -1134,3 +1134,105 @@ pub(super) fn s390x_big_endian_static_string_global_payload_byte_swap_covers_all
         "s390x String_tag payload words byte-swapped while header word 0 and non-String_tag globals preserved",
     )
 }
+
+/// Verifies `PowerPC64` `ELFv2` PIC (`powerpc64le-unknown-linux-gnu`) remaps `tailcc` to `ccc`
+/// and downgrades indirect (`bctrl`) and external/PLT `musttail` calls to `tail` calls without
+/// aborting in `PPCTargetLowering`, while `resolve_debug_source_dir` normalizes `""`, `"."`, and
+/// explicit directories across `CodeViewPdb` and `DwarfLineTables`.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if `powerpc64le` `musttail` lowering or debug-dir resolution fails.
+#[test]
+pub(super) fn powerpc64le_elfv2_downgrades_tailcc_musttail_and_resolves_debug_dirs()
+-> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let ppc64le = TargetTriple::new("powerpc64le-unknown-linux-gnu")?;
+    let win_x64 = TargetTriple::new("x86_64-pc-windows-msvc")?;
+    let darwin = TargetTriple::new("aarch64-apple-darwin")?;
+    let src = sample_source_unit()?;
+    let ppc_tail_mlir = VerifiedMlirText::new(String::from(
+        r"module {
+  llvm.func @ext_ppc_helper(i64) -> i64
+  llvm.func tailcc @Ppc__indirect_and_ext(%fn_ptr: !llvm.ptr, %x: i64, %sel: i1) -> i64 {
+    %pre = llvm.call @ext_ppc_helper(%x) : (i64) -> i64
+    llvm.cond_br %sel, ^ind, ^ext
+  ^ind:
+    %r0 = llvm.call tailcc musttail %fn_ptr(%pre) : !llvm.ptr, (i64) -> i64
+    llvm.return %r0 : i64
+  ^ext:
+    %r1 = llvm.call tailcc musttail @ext_ppc_helper(%pre) : (i64) -> i64
+    llvm.return %r1 : i64
+  }
+}",
+    ));
+
+    let req_ir = CodegenRequest::new(
+        ppc64le.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::LlvmIrText,
+        src.clone(),
+    );
+    let req_asm = CodegenRequest::new(
+        ppc64le.clone(),
+        OptimizationLevel::O2,
+        CodegenArtifactKind::TargetAssembly,
+        src.clone(),
+    );
+    let req_obj = CodegenRequest::new(
+        ppc64le,
+        OptimizationLevel::O2,
+        CodegenArtifactKind::NativeObject,
+        src,
+    );
+    let ir_out = compile_llvm_dialect_module(&backend, &ppc_tail_mlir, &req_ir)?;
+    let asm_out = compile_llvm_dialect_module(&backend, &ppc_tail_mlir, &req_asm)?;
+    let obj_out = compile_llvm_dialect_module(&backend, &ppc_tail_mlir, &req_obj)?;
+    let ir_str = String::from_utf8_lossy(ir_out.as_bytes());
+    let asm_str = String::from_utf8_lossy(asm_out.as_bytes());
+    check(
+        !ir_str.contains("musttail")
+            && !ir_str.contains("tailcc")
+            && ir_str.contains("tail call")
+            && asm_str.contains(".abiversion 2")
+            && asm_str.contains("bctrl")
+            && obj_out.as_bytes().get(..4) == Some(&[0x7F, b'E', b'L', b'F'])
+            && obj_out.as_bytes().get(18..20) == Some(&[21, 0x00]),
+        "PowerPC64LE ELFv2 PIC downgrades tailcc musttail to ccc tail call and emits bctrl + ELF64 EM_PPC64",
+    )?;
+
+    let mlir = sample_llvm_dialect_mlir();
+    for raw_dir in ["", ".", "/explicit/work"] {
+        let meta = SourceUnitMetadata::new(
+            NonEmptyText::new("CvDir")?,
+            NonEmptyText::new("cv_dir.ml")?,
+            raw_dir,
+            LineNumber::ONE,
+        );
+        let cv_req = CodegenRequest::new(
+            win_x64.clone(),
+            OptimizationLevel::O0,
+            CodegenArtifactKind::LlvmIrText,
+            meta.clone(),
+        )
+        .with_debug_info(DebugInfoMode::CodeViewPdb);
+        let dw_req = CodegenRequest::new(
+            darwin.clone(),
+            OptimizationLevel::O0,
+            CodegenArtifactKind::LlvmIrText,
+            meta,
+        )
+        .with_debug_info(DebugInfoMode::DwarfLineTables);
+        let cv_ir = compile_llvm_dialect_module(&backend, &mlir, &cv_req)?;
+        let dw_ir = compile_llvm_dialect_module(&backend, &mlir, &dw_req)?;
+        let cv_s = String::from_utf8_lossy(cv_ir.as_bytes());
+        let dw_s = String::from_utf8_lossy(dw_ir.as_bytes());
+        check(
+            cv_s.contains("!DIFile(filename: \"cv_dir.ml\"")
+                && !cv_s.contains("directory: \".\"")
+                && dw_s.contains("!DIFile(filename: \"cv_dir.ml\"")
+                && !dw_s.contains("directory: \".\""),
+            "CodeViewPdb and DwarfLineTables resolve empty and '.' source_directory to host CWD",
+        )?;
+    }
+    Ok(())
+}

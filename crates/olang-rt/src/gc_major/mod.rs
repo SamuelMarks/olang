@@ -638,7 +638,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// # Returns
     /// Active `32 KiB` slab count.
     #[must_use]
-    pub fn slab_count(&self) -> usize {
+    pub const fn slab_count(&self) -> usize {
         self.slab_bases.len()
     }
 
@@ -656,7 +656,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     /// # Returns
     /// `true` if no central slab or oversized-block sweep work remains.
     #[must_use]
-    pub fn central_sweep_is_finished(&self) -> bool {
+    pub const fn central_sweep_is_finished(&self) -> bool {
         self.sweep_cursor.is_finished() && self.sweep_large_entries.is_empty()
     }
 

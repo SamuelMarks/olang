@@ -194,7 +194,8 @@ pub(super) const fn builder_llvm_type<'c>(
         MlirType::Builtin(BuiltinScalarType::I64) | MlirType::Oml(OmlType::Header) => b.i64_type(),
         MlirType::Builtin(BuiltinScalarType::F64) => b.f64_type(),
         MlirType::Builtin(BuiltinScalarType::LlvmPtr)
-        | MlirType::Oml(OmlType::DomainState | OmlType::Fiber | OmlType::CPtr) => b.ptr_type(),
+        | MlirType::Oml(OmlType::DomainState | OmlType::CPtr) => b.ptr_type(),
+        MlirType::Oml(OmlType::Fiber) => builder_heap_ptr_type(b, gc_mode),
         MlirType::Oml(OmlType::Value) | MlirType::Hloml(_) => match gc_mode {
             GcRootLoweringMode::StatepointStackmaps => b.gc_ptr_type(),
             GcRootLoweringMode::ShadowStackFallback | GcRootLoweringMode::WasmLinearShadowStack => {

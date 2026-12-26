@@ -358,7 +358,7 @@ impl FrametableRegistry {
     /// # Returns
     /// `true` when `.llvm_stackmaps` / `__llvm_stackmaps` descriptors are active.
     #[must_use]
-    pub fn has_llvm_stackmaps(&self) -> bool {
+    pub const fn has_llvm_stackmaps(&self) -> bool {
         !self.registered_stackmap_sections.is_empty()
     }
 

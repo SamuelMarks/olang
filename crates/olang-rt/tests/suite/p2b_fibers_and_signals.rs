@@ -9,7 +9,7 @@ use olang_rt::arch::ArchCatchOutcome;
 use olang_rt::domain::{CamlDomainState, DomainId};
 use olang_rt::ffi::runtime_ops::{
     caml_runtime_events_path, caml_runtime_events_start, caml_runtime_events_user_write,
-    olang_rt_perform,
+    olang_rt_alloc_stack, olang_rt_perform, olang_rt_resume, olang_rt_runstack,
 };
 use olang_rt::ffi::signals::{
     caml_process_pending_signals, caml_record_signal, classify_stack_guard_fault,
@@ -916,11 +916,129 @@ pub(super) fn exercise_live_ffi_gc_and_domain_telemetry() -> OlangResult<()> {
     super::p2b_mmap_events_and_nested_c_stacks::verify_external_and_local_ffi_cursors(&path_utf8)
 }
 
+/// Unary `EffDispatchMode::TuplePair` effect handler extracting `k` (`Field(pair, 1)`) and
+/// resuming it immediately with `eff + 100`.
+///
+/// # Arguments
+/// * `_ds` - Active `*mut CamlDomainState`.
+/// * `pair` - 2-tuple `(eff, k)` allocated by `alloc_effect_tuple_pair`.
+///
+/// # Returns
+/// Result of resuming `k` with `eff + 100`.
+extern "C" fn hf_tuple_resume_add100(_ds: *mut CamlDomainState, pair: i64) -> i64 {
+    let rv = RuntimeValue::from_raw(pair.cast_unsigned());
+    // SAFETY: `pair` is a live 2-field major-heap tuple `(eff, k)` allocated by `alloc_effect_tuple_pair`.
+    let (eff, k_bits) = unsafe {
+        (
+            rv.read_field(0).map_or(1, RuntimeValue::raw).cast_signed(),
+            rv.read_field(1).map_or(1, RuntimeValue::raw),
+        )
+    };
+    let k_ptr = ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(k_bits).unwrap_or(0));
+    let id_cl = mk_closure(fn_addr_1(hv_id), 1);
+    let resumed_val = tag_int((eff >> 1).saturating_add(100));
+    // SAFETY: Resuming single-shot continuation `k_ptr` with identity thunk and `eff + 100`.
+    unsafe { olang_rt_resume(k_ptr, id_cl, resumed_val) }
+}
+
+/// Fiber body performing `tag_int(23)` once and adding `5` to the resumed value.
+///
+/// # Arguments
+/// * `ds` - Active `*mut CamlDomainState`.
+/// * `arg` - Initial argument passed to `runstack`.
+///
+/// # Returns
+/// Tagged `(resumed_val + (arg >> 1) + 5)`.
+extern "C" fn body_perform_23(ds: *mut CamlDomainState, arg: i64) -> i64 {
+    // SAFETY: Yielding to enclosing effect handler on active child fiber stack.
+    let got = unsafe { olang_rt_perform(ds.cast::<c_void>(), tag_int(23)) };
+    tag_int((got >> 1).saturating_add(arg >> 1).saturating_add(5))
+}
+
+/// Verifies multi-domain STW `Gc.full_major` racing against `create_fiber_continuation`,
+/// `dispatch_parent_yield_event` (`TwoArgs` and `TuplePair`), and Yuasa SATB mark-termination
+/// continuation survival (`drain_all_domain_mark_stacks_at_stw`).
+///
+/// # Errors
+/// Returns [`OlangError`] if any continuation is spuriously swept as `Continuation_already_resumed`.
+fn verify_multidomain_stw_continuation_table_and_satb_survival() -> OlangResult<()> {
+    // 1. Yuasa SATB mark-termination survival: mask `k_satb` off the stack, shade it onto
+    //    `dom.mark_stack` during `MajorGcPhase::Marking`, finish mark-termination + sweep, and resume.
+    let _ = call_prim("caml_gc_full_major", &[]);
+    let mut pad_blocks = Vec::with_capacity(64);
+    for idx in 0..64_i64 {
+        // SAFETY: Allocating 1-word blocks so Mark-Init retains gray work after a 1-unit slice.
+        let b = unsafe { caml_alloc_shr(1, 0) };
+        let mut root_word = to_c_val(RuntimeValue::from_raw(b.cast_unsigned()));
+        let _ = idx;
+        pad_blocks.push(root_word);
+        let _ = &mut root_word;
+    }
+    let id_cl = mk_closure(fn_addr_1(hv_id), 1);
+    let ret_k_cl = mk_closure(fn_addr_2(hf_return_k), 2);
+    let body_cl = mk_closure(fn_addr_1(body_perform_23), 1);
+    let init_k = call_prim("caml_alloc_stack", &[id_cl, id_cl, ret_k_cl]);
+    let k_satb = call_prim("%resume", &[init_k, body_cl, tag_int(10)]);
+    let mask: u64 = 0x5A5A_5A5A_5A5A_5A5A;
+    let k_xored = core::hint::black_box(k_satb.cast_unsigned() ^ mask);
+    let _ = call_prim("caml_gc_major_slice", &[tag_int(1)]);
+    // SAFETY: Shading the unmasked `Cont_tag` block onto the active domain's Yuasa SATB mark stack.
+    unsafe {
+        olang_rt::ffi::olang_rt_shade_old_if_marking((k_xored ^ mask).cast_signed());
+    }
+    let _ = call_prim("caml_gc_major_slice", &[tag_int(200_000)]);
+    let k_restored = (k_xored ^ mask).cast_signed();
+    let satb_res = call_prim("%resume", &[k_restored, id_cl, tag_int(40)]);
+    let _ = core::hint::black_box(&pad_blocks);
+    check(
+        satb_res == tag_int(55),
+        "SATB-captured Cont_tag survived incremental mark-termination and resumed cleanly",
+    )?;
+
+    // 2. Concurrent multi-domain STW `Gc.full_major` vs `olang_rt_alloc_stack` + `olang_rt_runstack` (`TuplePair`).
+    // SAFETY: Releasing current domain's runtime lock sense while spawning a concurrent GC-and-effect worker domain.
+    let worker_ok = unsafe {
+        caml_release_runtime_system();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_peer = Arc::clone(&stop);
+        let gc_peer = std::thread::spawn(move || {
+            let _ = caml_c_thread_register();
+            caml_acquire_runtime_system();
+            while !stop_peer.load(Ordering::Acquire) {
+                let _ = call_prim("caml_gc_full_major", &[]);
+            }
+            caml_release_runtime_system();
+            let _ = caml_c_thread_unregister();
+        });
+        caml_acquire_runtime_system();
+        let mut all_ok = true;
+        for iter in 0..24_i64 {
+            let hv = mk_closure(fn_addr_1(hv_id), 1);
+            let hx = mk_closure(fn_addr_1(hx_777), 1);
+            let hf = mk_closure(fn_addr_1(hf_tuple_resume_add100), 1);
+            let body = mk_closure(fn_addr_1(body_perform_23), 1);
+            let stack_k = olang_rt_alloc_stack(hv, hx, hf);
+            let out = olang_rt_runstack(stack_k, body, tag_int(iter));
+            all_ok &= out == tag_int(128_i64.saturating_add(iter));
+        }
+        stop.store(true, Ordering::Release);
+        caml_release_runtime_system();
+        let _ = gc_peer.join();
+        caml_acquire_runtime_system();
+        all_ok
+    };
+    check(
+        worker_ok,
+        "concurrent multi-domain STW full_major + EffDispatchMode::TuplePair effects succeeded",
+    )
+}
+
 /// Executes all `p2b_fibers_and_signals` test stages sequentially on the active test thread.
 ///
 /// # Errors
 /// Returns [`OlangError`] if any sub-test fails.
 pub(super) fn run_p2b_fibers_and_signals_suite() -> OlangResult<()> {
     test_phase2b_fibers_chaining_migration_and_gc_sweep()?;
-    test_phase2b_hardware_stack_overflow_and_atomic_signals()
+    test_phase2b_hardware_stack_overflow_and_atomic_signals()?;
+    verify_multidomain_stw_continuation_table_and_satb_survival()
 }

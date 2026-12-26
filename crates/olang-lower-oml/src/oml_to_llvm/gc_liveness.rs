@@ -150,7 +150,18 @@ pub(super) fn collect_static_zero_cap_closures(
     static_closures
 }
 
-/// Appends candidate GC-traced `!oml.value` non-branch-argument operand IDs read by `op` into `out`.
+/// Returns `true` when `ty` carries a GC-traced heap block pointer (`!oml.value` or `!oml.fiber`).
+///
+/// # Arguments
+/// * `ty` - Inspected [`MlirType`].
+///
+/// # Returns
+/// `true` for `!oml.value` and `!oml.fiber` (`Cont_tag` continuation blocks).
+const fn is_gc_traced_oml_type(ty: MlirType) -> bool {
+    matches!(ty, MlirType::Oml(OmlType::Value | OmlType::Fiber))
+}
+
+/// Appends candidate GC-traced `!oml.value` / `!oml.fiber` non-branch-argument operand IDs read by `op` into `out`.
 ///
 /// Outgoing branch arguments on [`OpKind::CfBr`] and [`OpKind::CfCondBr`] are filtered separately
 /// against successor parameter liveness via [`collect_terminator_live_branch_args`].
@@ -158,14 +169,14 @@ pub(super) fn collect_static_zero_cap_closures(
 /// # Arguments
 /// * `op` - Inspected [`OpKind`].
 /// * `immediates` - Provably `LSB == 1` immediate SSA IDs excluded from pointer tracing.
-/// * `out` - Destination set of `!oml.value` SSA IDs.
+/// * `out` - Destination set of GC-traced SSA IDs.
 pub(super) fn collect_op_traced_uses(
     op: &OpKind,
     immediates: &BTreeSet<u32>,
     out: &mut BTreeSet<u32>,
 ) {
     let mut record = |v: SsaVal| {
-        if v.ty == MlirType::Oml(OmlType::Value) && !immediates.contains(&v.id) {
+        if is_gc_traced_oml_type(v.ty) && !immediates.contains(&v.id) {
             out.insert(v.id);
         }
     };
@@ -214,7 +225,7 @@ pub(super) fn collect_terminator_live_branch_args(
             let param_live = dest_params
                 .get(idx)
                 .is_none_or(|p| dest_live.contains(&p.id));
-            if v.ty == MlirType::Oml(OmlType::Value) && !non_roots.contains(&v.id) && param_live {
+            if is_gc_traced_oml_type(v.ty) && !non_roots.contains(&v.id) && param_live {
                 out.insert(v.id);
             }
         }
@@ -660,7 +671,7 @@ pub(super) fn collect_safepoint_root_spills(
                 && op_name == "oml.frametable_anchor"
             {
                 for v in operands {
-                    if v.ty == MlirType::Oml(OmlType::Value) && !non_roots.contains(&v.id) {
+                    if is_gc_traced_oml_type(v.ty) && !non_roots.contains(&v.id) {
                         pending_anchor.insert(v.id);
                     }
                 }

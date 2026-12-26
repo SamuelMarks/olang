@@ -86,7 +86,7 @@ pub const fn lower_oml_type_to_llvm_str(ty: MlirType) -> &'static str {
 }
 
 /// Maps an `oml` or builtin [`MlirType`] to its MLIR `llvm` dialect type string under `gc_mode`
-/// (`!llvm.ptr<1>` for `!oml.value` under [`GcRootLoweringMode::StatepointStackmaps`]).
+/// (`!llvm.ptr<1>` for `!oml.value` and `!oml.fiber` under [`GcRootLoweringMode::StatepointStackmaps`]).
 ///
 /// # Arguments
 /// * `ty` - Input [`MlirType`].
@@ -102,11 +102,11 @@ pub const fn lower_oml_type_to_llvm_str_with_mode(
     match (gc_mode, ty) {
         (
             GcRootLoweringMode::StatepointStackmaps,
-            MlirType::Oml(OmlType::Value) | MlirType::Hloml(_),
+            MlirType::Oml(OmlType::Value | OmlType::Fiber) | MlirType::Hloml(_),
         ) => "!llvm.ptr<1>",
         (
             GcRootLoweringMode::StatepointStackmaps,
-            MlirType::Oml(OmlType::DomainState | OmlType::Fiber | OmlType::CPtr | OmlType::Header)
+            MlirType::Oml(OmlType::DomainState | OmlType::CPtr | OmlType::Header)
             | MlirType::Builtin(_),
         )
         | (

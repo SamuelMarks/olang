@@ -15,7 +15,7 @@ use olang_rt::{
         parse_pdb_debug_line_entries, register_backtrace_sites_bytes_with_slide,
         resolve_backtrace_debug_entry,
     },
-    frametable::{StackMapArch, compute_pe_image_slide_and_bounds},
+    frametable::{StackMapArch, compute_pe_image_slide_and_bounds, resolve_pe_loaded_image_slide},
     ports::{
         DwarfLineSectionPayload, DwarfReadPort, HostDwarfReadPort, MSF7_PDB_MAGIC,
         extract_debug_line_sections_from_image_bytes, extract_pe_codeview_pdb_target,
@@ -218,7 +218,8 @@ fn push_dbi_mod_info(mod_buf: &mut Vec<u8>, mod_stream: u16, sym_sz: u32, c13_sz
     put_bytes(mod_buf, base.saturating_add(34), &mod_stream.to_le_bytes());
     put_bytes(mod_buf, base.saturating_add(36), &sym_sz.to_le_bytes());
     put_bytes(mod_buf, base.saturating_add(44), &c13_sz.to_le_bytes());
-    mod_buf.extend_from_slice(b"mod.obj\0mod.obj\0");
+    mod_buf.extend_from_slice(&[0xFF, b'm', b'.', b'o', b'b', b'j', 0]);
+    mod_buf.extend_from_slice(&[0xFE, b'a', b'.', b'l', b'i', b'b', 0]);
     while !mod_buf.len().is_multiple_of(4) {
         mod_buf.push(0);
     }
@@ -646,6 +647,7 @@ fn verify_pdb_stream_and_dbi_guards() -> OlangResult<()> {
 /// Returns [`OlangError`] on any PE header assertion failure.
 fn verify_pe_slide_and_header_guards() -> OlangResult<()> {
     let pe64 = build_pe_with_rsds(false, 0x0001_4000_0000, b"/nonexistent/olang.pdb");
+    let pe64_aslr_mem = build_pe_with_rsds(false, 0x7FF6_8000_0000, b"olang.pdb");
     let pe32 = build_pe_with_rsds(true, 0x0040_0000, b"rel.pdb");
     ensure(
         compute_pe_image_slide_and_bounds(&pe64, 0).is_none()
@@ -654,8 +656,15 @@ fn verify_pe_slide_and_header_guards() -> OlangResult<()> {
             && compute_pe_image_slide_and_bounds(&pe64, 0x0001_4005_0000)
                 == Some((0x5_0000, (0x0001_4005_0000, 0x0001_4005_4000)))
             && compute_pe_image_slide_and_bounds(&pe32, 0x0050_0000)
-                == Some((0x10_0000, (0x0050_0000, 0x0050_4000))),
-        "compute_pe_image_slide_and_bounds PE32+ and PE32 branches",
+                == Some((0x10_0000, (0x0050_0000, 0x0050_4000)))
+            && resolve_pe_loaded_image_slide(&pe64_aslr_mem, Some(&pe64), 0x7FF6_8000_0000)
+                == Some((0x7FF5_4000_0000, (0x7FF6_8000_0000, 0x7FF6_8000_4000)))
+            && resolve_pe_loaded_image_slide(&pe64, Some(b"bad_disk"), 0x0001_4005_0000)
+                == Some((0x5_0000, (0x0001_4005_0000, 0x0001_4005_4000)))
+            && resolve_pe_loaded_image_slide(&pe64, None, 0x0001_4005_0000)
+                == Some((0x5_0000, (0x0001_4005_0000, 0x0001_4005_4000)))
+            && resolve_pe_loaded_image_slide(b"bad_mem", None, 0x1000).is_none(),
+        "compute_pe_image_slide_and_bounds and resolve_pe_loaded_image_slide ASLR branches",
     )?;
 
     let trunc_opt = pe64.get(..100).unwrap_or_default().to_vec();
@@ -744,6 +753,9 @@ fn verify_pe_rsds_companion_on_disk(valid_pdb: &[u8]) -> OlangResult<()> {
         0x0001_8000_0000,
         rsds_pdb_file.to_string_lossy().as_bytes(),
     );
+    let pe_rel_rsds = build_pe_with_rsds(false, 0x0001_4000_0000, b"linked_rsds.pdb");
+    let pe_rel_miss = build_pe_with_rsds(false, 0x0001_4000_0000, b"missing_rel_only.pdb");
+    let exe_rel = dir.join("rel_pdbaltpath.exe");
     for (p, data) in [
         (&rsds_pdb_file, valid_pdb),
         (&exe_a, pe_rsds_hit.as_slice()),
@@ -752,6 +764,7 @@ fn verify_pe_rsds_companion_on_disk(valid_pdb: &[u8]) -> OlangResult<()> {
         (&exe_no_pdb, empty_rsds.as_slice()),
         (&corrupt_rsds_pdb, b"not_msf7".as_slice()),
         (&exe_c, pe_corrupt_rsds.as_slice()),
+        (&exe_rel, pe_rel_rsds.as_slice()),
     ] {
         std::fs::write(p, data).map_err(|e| OlangError::RuntimeFault {
             subsystem: "pdb-test",
@@ -764,14 +777,25 @@ fn verify_pe_rsds_companion_on_disk(valid_pdb: &[u8]) -> OlangResult<()> {
     host_port.register_image_path(exe_b, 0x3000);
     host_port.register_image_path(exe_c, 0);
     host_port.register_image_path(exe_no_pdb, 0);
+    host_port.register_image_path(exe_rel, 0x7FF5_4000_0000);
     let loaded = host_port.read_debug_line_sections();
     let empty_path_res = resolve_pe_companion_pdb_payload(Path::new(""), &empty_rsds, 0);
+    let bare_rel_res =
+        resolve_pe_companion_pdb_payload(Path::new("nonexistent_bare.exe"), &pe_rel_miss, 0);
+    let aslr_entries = loaded
+        .iter()
+        .find(|p| p.vm_slide == 0x7FF5_4000_0000)
+        .map_or_else(Vec::new, parse_dwarf_debug_line_entries);
     let _ = std::fs::remove_dir_all(&dir);
     ensure(
         loaded.iter().any(|p| p.vm_slide == 0x4000_2000)
             && loaded.iter().any(|p| p.vm_slide == 0x3000)
-            && empty_path_res.is_none(),
-        "HostDwarfReadPort RSDS + companion .pdb resolution and DLL ImageBase delta adjustment",
+            && aslr_entries.first().is_some_and(|e| {
+                e.0 == 0x7FF6_8000_1020 && e.2.filename == "bt_thrower.ml" && e.2.line == 8
+            })
+            && empty_path_res.is_none()
+            && bare_rel_res.is_none(),
+        "HostDwarfReadPort RSDS + relative %_PDB% + high-entropy ASLR slide resolution",
     )
 }
 

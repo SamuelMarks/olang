@@ -48,8 +48,8 @@ write_token_failing_cargo_stub() {
     _tf_tok="$2"
     _tf_dir=$(dirname -- "${_tf_file}")
     mkdir -p "${_tf_dir}"
-    printf '#!/bin/sh\nset -eu\nFAIL_TOK="%s"\n' "${_tf_tok}" >"${_tf_file}"
-    cat <<'OLANG_STUB_EOF' >>"${_tf_file}"
+    printf '#!/bin/sh\nset -eu\nFAIL_TOK="%s"\n' "${_tf_tok}" > "${_tf_file}"
+    cat << 'OLANG_STUB_EOF' >> "${_tf_file}"
 for _a in "$@"; do
     if [ "${_a}" = "${FAIL_TOK}" ]; then
         exit 1
@@ -85,7 +85,7 @@ expect_script_exit() {
         HOME="${_h_env}" \
         OLANG_BENCH_REPO_ROOT="${_r_env}" \
         OLANG_SH_SOURCE_ONLY="0" \
-        /bin/sh "${_sut}" "$@" >/dev/null 2>&1
+        /bin/sh "${_sut}" "$@" > /dev/null 2>&1
     _actual_rc="$?"
     set -e
     assert_eq "${_actual_rc}" "${_exp_rc}" "exit status for args ($*)"
@@ -133,8 +133,8 @@ main() {
 
     # 1. Source-only mode (`OLANG_SH_SOURCE_ONLY=1`) exercises `False` branch of entrypoint guard.
     _src_driver="${_sandbox}/source_only_driver.sh"
-    printf '#!/bin/sh\nset -eu\nSUT_PATH="%s"\n' "${_copied_sut}" >"${_src_driver}"
-    cat <<'OLANG_SRC_EOF' >>"${_src_driver}"
+    printf '#!/bin/sh\nset -eu\nSUT_PATH="%s"\n' "${_copied_sut}" > "${_src_driver}"
+    cat << 'OLANG_SRC_EOF' >> "${_src_driver}"
 OLANG_SH_SOURCE_ONLY="1"
 export OLANG_SH_SOURCE_ONLY
 . "${SUT_PATH}"

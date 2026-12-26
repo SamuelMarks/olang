@@ -53,17 +53,27 @@ impl DomainFiberEngine {
         let active_id = self.active_fiber;
         let fibers = &mut self.fibers;
         #[cfg(target_family = "wasm")]
-        {
-            let mut cur_opt = Some(active_id);
-            let mut is_active = true;
-            while let Some(slot) = cur_opt.and_then(|fid| fibers.get_mut(fid)) {
-                let sp = if is_active {
+        let unconsumed_cont_fids: BTreeSet<u64> = self.continuations.values().copied().collect();
+        #[cfg(target_family = "wasm")]
+        for pass_active in [true, false] {
+            for (fid_ref, boxed_slot) in fibers.entries_mut() {
+                let fid = *fid_ref;
+                if (fid == active_id) != pass_active {
+                    continue;
+                }
+                if !pass_active && unconsumed_cont_fids.contains(&fid) {
+                    continue;
+                }
+                let slot = &mut **boxed_slot;
+                if slot.kind == HwFiberKind::CStack && fid != active_id && slot.parent.is_none() {
+                    continue;
+                }
+                let sp = if pass_active {
                     current_sp
                 } else {
                     local_chains.push(slot.saved_local_roots.as_mut_ptr());
                     arch.saved_sp(slot.arch_ctx).unwrap_or(0)
                 };
-                is_active = false;
                 if sp < slot.stack_top {
                     ranges.push((sp.max(slot.stack_base), slot.stack_top));
                 }
@@ -72,7 +82,6 @@ impl DomainFiberEngine {
                     ranges.push((csp.max(cseg.stack_base).min(cseg.stack_top), cseg.stack_top));
                 }
                 push_slot_handler_slots_into(slot, handler_slots);
-                cur_opt = slot.parent;
             }
         }
         #[cfg(not(target_family = "wasm"))]

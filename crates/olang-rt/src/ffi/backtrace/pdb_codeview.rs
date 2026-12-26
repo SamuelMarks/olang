@@ -61,6 +61,22 @@ fn pdb_u32(buf: &[u8], off: usize) -> u32 {
         .map_or(0, u32::from_le_bytes)
 }
 
+/// Advances past a NUL-terminated byte sequence starting at `off` without requiring UTF-8 validity.
+///
+/// # Arguments
+/// * `buf` - Source byte slice.
+/// * `off` - Starting byte offset.
+///
+/// # Returns
+/// `Some(next_off_after_nul)` when a NUL terminator exists at or after `off`, else `None`.
+fn skip_nul_bytes(buf: &[u8], off: usize) -> Option<usize> {
+    buf.get(off..)
+        .unwrap_or_default()
+        .iter()
+        .position(|&b| b == 0)
+        .map(|nul| off.saturating_add(nul).saturating_add(1))
+}
+
 /// Reads a NUL-terminated UTF-8 string slice from `buf` starting at `off`.
 ///
 /// # Arguments
@@ -437,10 +453,10 @@ pub fn parse_pdb_debug_line_entries(
         let sym_sz = usize::try_from(pdb_u32(mhdr, 36)).unwrap_or(0);
         let c11_sz = usize::try_from(pdb_u32(mhdr, 40)).unwrap_or(0);
         let c13_sz = usize::try_from(pdb_u32(mhdr, 44)).unwrap_or(0);
-        let Some((_, after_mod_nm)) = read_nul_utf8(mod_bytes, mp.saturating_add(64)) else {
+        let Some(after_mod_nm) = skip_nul_bytes(mod_bytes, mp.saturating_add(64)) else {
             break;
         };
-        let Some((_, after_obj_nm)) = read_nul_utf8(mod_bytes, after_mod_nm) else {
+        let Some(after_obj_nm) = skip_nul_bytes(mod_bytes, after_mod_nm) else {
             break;
         };
         mp = align4(after_obj_nm);

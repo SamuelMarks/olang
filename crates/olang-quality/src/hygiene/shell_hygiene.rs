@@ -195,7 +195,9 @@ pub fn audit_shell_hygiene(path: &Path, source: &str) -> OlangResult<()> {
             continue;
         }
 
-        if let Some((before_hd, after_hd)) = raw_line.split_once("<<'")
+        if let Some((before_hd, after_hd)) = raw_line
+            .split_once("<<'")
+            .or_else(|| raw_line.split_once("<< '"))
             && let Some((delim, _)) = after_hd.split_once('\'')
         {
             heredoc_end = Some(delim.to_owned());

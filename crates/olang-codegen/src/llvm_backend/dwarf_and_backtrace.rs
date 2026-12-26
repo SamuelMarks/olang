@@ -992,6 +992,22 @@ pub(super) fn populate_debug_line_tables(
     }
 }
 
+/// Selects `cwd_fallback` whenever `raw_dir` is empty or `"."`, returning `raw_dir` otherwise.
+///
+/// # Arguments
+/// * `raw_dir` - Source directory recorded on [`CodegenRequest`].
+/// * `cwd_fallback` - Process current working directory fallback string.
+///
+/// # Returns
+/// Non-empty directory slice when `cwd_fallback` is available.
+fn resolve_debug_source_dir<'a>(raw_dir: &'a str, cwd_fallback: &'a str) -> &'a str {
+    if raw_dir.is_empty() || raw_dir == "." {
+        cwd_fallback
+    } else {
+        raw_dir
+    }
+}
+
 /// Synthesizes DWARF v4 OCaml compile-unit, file, subprogram, and instruction line-table metadata.
 ///
 /// # Arguments
@@ -1010,11 +1026,7 @@ pub(super) fn attach_dwarf_line_tables(
     let raw_dir = request.source_unit.source_directory.to_string_lossy();
     let cwd_buf = std::env::current_dir().unwrap_or_default();
     let cwd_lossy = cwd_buf.to_string_lossy();
-    let dir_ref = if raw_dir.is_empty() {
-        cwd_lossy.as_ref()
-    } else {
-        raw_dir.as_ref()
-    };
+    let dir_ref = resolve_debug_source_dir(raw_dir.as_ref(), cwd_lossy.as_ref());
     populate_debug_line_tables(llvm_ctx, llvm_mod, (file_str, dir_ref), request, mlir_locs);
 }
 
@@ -1034,7 +1046,10 @@ pub(super) fn attach_codeview_debug_tables(
     add_codeview_module_flags(llvm_ctx, llvm_mod);
     let raw_file = request.source_unit.source_filename.as_str();
     let raw_dir = request.source_unit.source_directory.to_string_lossy();
-    let (norm_file, norm_dir) = normalize_codeview_source_path(raw_file, raw_dir.as_ref());
+    let cwd_buf = std::env::current_dir().unwrap_or_default();
+    let cwd_lossy = cwd_buf.to_string_lossy();
+    let dir_ref = resolve_debug_source_dir(raw_dir.as_ref(), cwd_lossy.as_ref());
+    let (norm_file, norm_dir) = normalize_codeview_source_path(raw_file, dir_ref);
     populate_debug_line_tables(
         llvm_ctx,
         llvm_mod,

@@ -763,8 +763,8 @@ pub(super) fn resolve_surface_c_scalar_type(
     path: &QualIdent<LowerIdent>,
 ) -> Option<CScalarKind> {
     let tname = path.name.as_str();
-    let direct = path.module_path.as_ref().map_or_else(
-        || match tname {
+    let direct = path.module_path.as_ref().map_or(
+        match tname {
             "float" => Some(CScalarKind::Float64),
             "int32" => Some(CScalarKind::Int32),
             "int64" => Some(CScalarKind::Int64),

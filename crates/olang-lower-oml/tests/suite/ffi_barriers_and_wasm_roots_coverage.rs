@@ -540,3 +540,107 @@ fn add_wasm_nonsink_edge_functions(mb: &mut MlirModuleBuilder) -> OlangResult<()
     });
     Ok(())
 }
+
+/// Verifies `!oml.fiber` (`Cont_tag` continuation blocks) lowers to `!llvm.ptr<1>` under
+/// [`GcRootLoweringMode::StatepointStackmaps`] and spills/reloads through `CamlRootsBlock` shadow
+/// frames under [`GcRootLoweringMode::ShadowStackFallback`] and [`GcRootLoweringMode::WasmLinearShadowStack`],
+/// including direct [`olang_lower_oml::convert_oml_to_llvm_in_memory`] `OmlType::Fiber` lowering.
+///
+/// # Errors
+/// Returns [`OlangError`] if MLIR verification or GC root emission fails.
+#[test]
+fn oml_fiber_continuation_roots_across_statepoints_and_shadow_stacks() -> OlangResult<()> {
+    use melior::ir::operation::OperationLike as _;
+    use olang_lower_oml::convert_oml_to_llvm_in_memory;
+    use olang_mlir::PersistentMlirSession;
+
+    let ds_ty = MlirType::Oml(OmlType::DomainState);
+    let val_ty = MlirType::Oml(OmlType::Value);
+    let fib_ty = MlirType::Oml(OmlType::Fiber);
+    let i64_ty = MlirType::Builtin(BuiltinScalarType::I64);
+    let session = PersistentMlirSession::new();
+    let mut melior = MeliorBackend::new();
+    let engine = MlirEngine::<Unregistered>::new(&mut melior).register_olang_dialects()?;
+
+    // 1. Direct in-memory builder fast path (`is_direct_llvm_builder_module == true`) with `!oml.fiber`.
+    let mut direct_mb = MlirModuleBuilder::new();
+    direct_mb.add_function({
+        let mut fb = FunctionBuilder::new(
+            "FiberGcRoot__project_cont",
+            SymbolVisibility::Public,
+            &[ds_ty, val_ty],
+            &[fib_ty],
+        );
+        let args = fb.entry_args().to_vec();
+        let pair = arg_at(&args, 1, val_ty);
+        let c1 = fb.arith_const_i64(1);
+        let k = fb.emit_op1("oml.load_field", &[pair, c1], Vec::new(), fib_ty);
+        fb.func_return(&[k]);
+        fb.finish()
+    });
+    let direct_spec = direct_mb.finish();
+    for mode in [
+        GcRootLoweringMode::StatepointStackmaps,
+        GcRootLoweringMode::WasmLinearShadowStack,
+    ] {
+        let in_mem = convert_oml_to_llvm_in_memory("FiberGcRoot", &direct_spec, mode, &session)?;
+        check(
+            in_mem.as_operation().verify(),
+            "direct in-memory LlvmDialectBuilder lowers !oml.fiber cleanly",
+        )?;
+    }
+
+    // 2. Full `alloc_fiber` + `frametable_anchor` + CFG block-arg `!oml.fiber` live across safepoint.
+    let mut mb = MlirModuleBuilder::new();
+    mb.add_function({
+        let mut fb = FunctionBuilder::new(
+            "FiberGcRoot__live_cont",
+            SymbolVisibility::Public,
+            &[ds_ty, val_ty, i64_ty],
+            &[val_ty],
+        );
+        let args = fb.entry_args().to_vec();
+        let (ds, cl, _n) = (
+            arg_at(&args, 0, ds_ty),
+            arg_at(&args, 1, val_ty),
+            arg_at(&args, 2, i64_ty),
+        );
+        let fib = fb.emit_op1("oml.alloc_fiber", &[cl, cl, cl], Vec::new(), fib_ty);
+        fb.emit_op0("oml.frametable_anchor", &[fib], Vec::new());
+        let (join_b, join_params) = fb.create_block(&[fib_ty]);
+        fb.cf_br(join_b, &[fib]);
+        fb.switch_to_block(join_b)?;
+        let fib_live = arg_at(&join_params, 0, fib_ty);
+        let mid = fb.oml().direct_call(ds, "ext_alloc_step", &[cl]);
+        let ans = fb.emit_op1("oml.resume_fiber", &[fib_live, cl, mid], Vec::new(), val_ty);
+        fb.func_return(&[ans]);
+        fb.finish()
+    });
+    let full_spec = mb.finish();
+
+    let statepoint_llvm = convert_oml_to_llvm_verified_with_mode(
+        "FiberGcRoot",
+        &full_spec,
+        GcRootLoweringMode::StatepointStackmaps,
+        &engine,
+    )?;
+    let shadow_llvm = convert_oml_to_llvm_verified_with_mode(
+        "FiberGcRoot",
+        &full_spec,
+        GcRootLoweringMode::ShadowStackFallback,
+        &engine,
+    )?;
+    let wasm_llvm = convert_oml_to_llvm_verified_with_mode(
+        "FiberGcRoot",
+        &full_spec,
+        GcRootLoweringMode::WasmLinearShadowStack,
+        &engine,
+    )?;
+    check(
+        statepoint_llvm.as_str().contains("!llvm.ptr<1>):")
+            && shadow_llvm.as_str().contains("volatile")
+            && wasm_llvm.as_str().contains("llvm.alloca")
+            && wasm_llvm.as_str().contains("@olang_rt_resume"),
+        "!oml.fiber uses !llvm.ptr<1> under StatepointStackmaps and %gc_frame shadow slots on ShadowStack/Wasm",
+    )
+}

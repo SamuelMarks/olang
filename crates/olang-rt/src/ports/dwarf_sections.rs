@@ -768,18 +768,24 @@ pub fn resolve_pe_companion_pdb_payload(
     let rsds_opt = extract_pe_codeview_pdb_target(pe_bytes);
     let pref_base = rsds_opt.as_ref().map_or(PE64_DEFAULT_BASE, |p| p.0);
     let base_delta = pref_base.wrapping_sub(PE64_DEFAULT_BASE).cast_signed();
-    let adjusted_slide = base_delta.saturating_add(slide);
+    let adjusted_slide = base_delta.wrapping_add(slide);
 
-    if let Some((_, rsds_path)) = rsds_opt
-        && let Ok(pdb_bytes) = std::fs::read(&rsds_path)
-        && let Some(payload) =
-            extract_debug_line_sections_from_image_bytes(&pdb_bytes, adjusted_slide)
-    {
-        return Some(payload);
+    let mut pdb_candidates = Vec::with_capacity(3);
+    if let Some((_, rsds_path)) = rsds_opt {
+        if rsds_path.is_relative()
+            && let Some(exe_dir) = exe_path.parent().filter(|p| !p.as_os_str().is_empty())
+        {
+            pdb_candidates.push(exe_dir.join(&rsds_path));
+        }
+        pdb_candidates.push(rsds_path);
     }
-    let fallback_pdb = windows_pdb_companion_path(exe_path)?;
-    let pdb_bytes = std::fs::read(fallback_pdb).ok()?;
-    extract_debug_line_sections_from_image_bytes(&pdb_bytes, adjusted_slide)
+    if let Some(fallback_pdb) = windows_pdb_companion_path(exe_path) {
+        pdb_candidates.push(fallback_pdb);
+    }
+    pdb_candidates.into_iter().find_map(|cand| {
+        let pdb_bytes = std::fs::read(cand).ok()?;
+        extract_debug_line_sections_from_image_bytes(&pdb_bytes, adjusted_slide)
+    })
 }
 
 /// Appends the current host executable and its companion macOS `.dSYM` DWARF path onto `candidates`.
@@ -828,7 +834,8 @@ impl DwarfReadPort for HostDwarfReadPort {
             if let Ok(bytes) = std::fs::read(&path) {
                 if let Some(payload) = extract_debug_line_sections_from_image_bytes(&bytes, slide) {
                     out.push(payload);
-                } else if bytes.starts_with(b"MZ")
+                }
+                if bytes.starts_with(b"MZ")
                     && let Some(pdb_payload) =
                         resolve_pe_companion_pdb_payload(&path, &bytes, slide)
                 {

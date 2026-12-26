@@ -2,8 +2,8 @@
 //! Continuation fiber stacks, dynamic stack growth/shrinking, and algebraic effect switching.
 //!
 //! Implements `@olang_rt_alloc_stack`, `@olang_rt_runstack`, `@olang_rt_perform`,
-//! `@olang_rt_reperform`, `@olang_rt_resume`, and `@olang_rt_discontinue` over [`FiberArchPort`](crate::ports::FiberArchPort)
-//! and [`OsMemoryPort`](crate::ports::OsMemoryPort), including `100,000+` frame dynamic stack reallocation with frame-link
+//! `@olang_rt_reperform`, `@olang_rt_resume`, and `@olang_rt_discontinue` over [`FiberArchPort`]
+//! and [`OsMemoryPort`], including `100,000+` frame dynamic stack reallocation with frame-link
 //! relocation, `Effect.Continuation_already_resumed`, and `Effect.Unhandled`.
 
 use std::sync::Mutex;

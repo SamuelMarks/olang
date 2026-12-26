@@ -6,7 +6,8 @@ use super::dwarf_and_backtrace::{
     strip_all_debug_var_attributes,
 };
 use super::target_config::{
-    CodegenPassSpec, apply_slow_path_cold_attributes, apply_unnamed_addr_to_local_constants,
+    CodegenPassSpec, NativeArchKind, apply_slow_path_cold_attributes,
+    apply_unnamed_addr_to_local_constants, classify_other_native_arch,
     configure_module_target_and_source,
 };
 use super::{
@@ -795,6 +796,10 @@ pub(super) fn finalize_translated_llvm_module(
     );
     apply_slow_path_cold_attributes(owned.context, owned.module);
     apply_unnamed_addr_to_local_constants(owned.module, obj_fmt);
+    let is_ppc64le = matches!(
+        classify_other_native_arch(&request.target_triple),
+        NativeArchKind::PowerPc64Le
+    );
     if obj_fmt == ObjectContainerFormat::CoffPe {
         apply_coff_uwtable_attributes(owned.context, owned.module);
         if request.target_triple.arch_family() == TargetArchFamily::X86_64 {
@@ -802,8 +807,12 @@ pub(super) fn finalize_translated_llvm_module(
         }
     } else if obj_fmt == ObjectContainerFormat::Wasm
         || request.target_triple.arch_family() == TargetArchFamily::Riscv64
+        || is_ppc64le
     {
         remap_tailcc_calling_conv(owned.module, ffi::LLVM_C_CALL_CONV);
+    }
+    if is_ppc64le {
+        downgrade_musttail_to_tail_calls(owned.module);
     }
     apply_object_comdats(owned.module, obj_fmt);
     if request.gc_mode == GcRootLoweringMode::StatepointStackmaps
@@ -857,6 +866,39 @@ pub(super) fn apply_coff_uwtable_attributes(llvm_ctx: LLVMContextRef, llvm_mod: 
         while !func.is_null() {
             if LLVMIsDeclaration(func) == 0 {
                 LLVMAddAttributeAtIndex(func, ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX, uw_attr);
+            }
+            func = LLVMGetNextFunction(func);
+        }
+    }
+}
+
+/// Downgrades `musttail` call sites to opportunistic `tail` calls on `PowerPC64` `ELFv2` PIC targets.
+///
+/// Under `PowerPC64` `ELFv2` PIC, indirect (`bctrl`) and external/PLT calls save and restore the
+/// caller TOC pointer `r2` at `24(r1)` after the call returns and therefore cannot satisfy LLVM's
+/// hard `musttail` contract.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef`.
+pub(super) fn downgrade_musttail_to_tail_calls(llvm_mod: LLVMModuleRef) {
+    // SAFETY: `llvm_mod` is a valid live `LLVMModuleRef`; inspects every `CallInst` and replaces
+    // `LLVM_TAIL_CALL_KIND_MUSTTAIL` with `LLVM_TAIL_CALL_KIND_TAIL` in place.
+    unsafe {
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            let mut bb = LLVMGetFirstBasicBlock(func);
+            while !bb.is_null() {
+                let mut inst = LLVMGetFirstInstruction(bb);
+                while !inst.is_null() {
+                    let call = ffi::LLVMIsACallInst(inst);
+                    if !call.is_null()
+                        && ffi::LLVMGetTailCallKind(call) == ffi::LLVM_TAIL_CALL_KIND_MUSTTAIL
+                    {
+                        ffi::LLVMSetTailCallKind(call, ffi::LLVM_TAIL_CALL_KIND_TAIL);
+                    }
+                    inst = LLVMGetNextInstruction(inst);
+                }
+                bb = LLVMGetNextBasicBlock(bb);
             }
             func = LLVMGetNextFunction(func);
         }

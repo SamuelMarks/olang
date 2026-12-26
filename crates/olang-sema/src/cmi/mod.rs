@@ -531,7 +531,7 @@ impl PersistentSigLoader {
     /// # Returns
     /// Count of unique indexed module stems.
     #[must_use]
-    pub fn indexed_count(&self) -> usize {
+    pub const fn indexed_count(&self) -> usize {
         self.by_lower_stem.len()
     }
 
