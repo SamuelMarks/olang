@@ -28,6 +28,8 @@ mod suite {
     mod p2d_marshal_wire_and_osec_guards;
     /// `olang_rt::ports` and `olang_rt::value` coverage suite.
     mod ports_and_value;
+    /// `s390x` big-endian ELF64/DWARF/`.eh_frame`/`OLANGBTS` and Windows MSF v7.00 PDB `CodeView` line coverage.
+    mod s390x_be_and_pdb_codeview;
     /// C-ABI `.llvm_stackmaps` registration, FP bridging, PE32+ locator, and Win64 CSR relocation.
     mod stackmap_v3_ffi_and_pe_win64;
     /// LLVM `StackMap` v3 parser, fault-injection matrix, and multi-arch Cheney pointer relocation.

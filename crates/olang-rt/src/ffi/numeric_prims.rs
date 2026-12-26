@@ -441,8 +441,8 @@ fn read_i64_arg(params: &[i64], idx: usize) -> i64 {
 fn read_i32_arg(params: &[i64], idx: usize) -> i32 {
     let rv = RuntimeValue::from_raw(params.get(idx).copied().unwrap_or(1).cast_unsigned());
     let ptr = or_raise_invalid_arg(rv.as_block_ptr());
-    // SAFETY: Word 1 of 2-word `Custom_tag` block holds the 32-bit integer payload.
-    unsafe { ptr.add(1).cast::<i32>().read_unaligned() }
+    // SAFETY: Word 1 of 2-word `Custom_tag` block holds the low-order 32-bit integer payload.
+    unsafe { crate::marshal::read_boxed_int32_payload(ptr) }
 }
 
 /// Reads an unboxed `f64` from a `Double_tag` block at `params[idx]`.

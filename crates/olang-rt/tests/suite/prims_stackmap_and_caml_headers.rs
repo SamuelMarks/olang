@@ -7,15 +7,14 @@ use super::prims_numeric_sys_and_marshal::{
 use olang_error::{OlangError, OlangResult};
 use olang_rt::compare::CustomOperations;
 use olang_rt::eh_frame::DwarfUnwindRegs;
+#[cfg(unix)]
+use olang_rt::ffi::caml_domain_state_ptr;
 use olang_rt::ffi::numeric_prims::{f64_to_f16_bits, f64_to_f32_bits, i64_to_f64};
 use olang_rt::ffi::program_entry::{
     ChannelTranslationMode, olang_rt_register_llvm_stackmap_range_with_slide,
     register_frametable_with_slide,
 };
-use olang_rt::ffi::{
-    caml_alloc_custom, caml_alloc_shr, caml_domain_state_ptr, from_c_val,
-    write_block_words_unchecked,
-};
+use olang_rt::ffi::{caml_alloc_custom, caml_alloc_shr, from_c_val, write_block_words_unchecked};
 use olang_rt::frametable::{
     LLVM_STACKMAP_VERSION_V3, LoadedImageSlide, STATEPOINT_PATCHPOINT_ID, StackMapArch,
     StackMapSectionParser, apply_vm_slide, detect_needed_stackmap_slide, parse_macho64_text_bounds,

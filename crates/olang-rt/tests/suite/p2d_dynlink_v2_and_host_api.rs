@@ -2,8 +2,10 @@
 // SPEC: docs/specs/08-runtime-representation-and-ffi.md
 //! Phase 2D 4-stage typestate-verified `OLANGDYN\x02` `Dynlink` policy matrix and host dynamic loader API.
 
+#[cfg(unix)]
+use super::p2d_mmap_and_posix_hooks::make_temp_dir;
 use super::p2d_mmap_and_posix_hooks::{
-    VERIFIED_INIT_RUNS, check, expect_exn, make_temp_dir, mk_blk, mk_bytes, mk_str, ti,
+    VERIFIED_INIT_RUNS, check, expect_exn, mk_blk, mk_bytes, mk_str, ti,
 };
 use super::p2d_win32_unix_bridge::{
     build_body_bound_corruption_vectors, patch_desc_len, synthetic_plugin_closure_fn,
@@ -37,6 +39,7 @@ use olang_rt::ffi::{alloc_exn_packet_named, caml_register_named_value, caml_remo
 use olang_rt::marshal::{MarshalCodeDigest, is_registered_code_pointer};
 use olang_rt::value::RuntimeValue;
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(unix)]
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::ptr;

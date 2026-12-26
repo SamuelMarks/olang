@@ -3,25 +3,33 @@
 //! Phase 2D live POSIX credentials/timers/sockets, portable `Win32UnixBridge`, and `OLANGDYN\x02` header codecs.
 
 use super::p2d_mmap_and_posix_hooks::{
-    VERIFIED_INIT_RUNS, call_prim, check, expect_exn, fail_sigwait, make_temp_dir, mk_blk,
-    mk_bytes, mk_f64, mk_list, mk_str, null_login, ok_chroot, ok_initgroups, ok_login, ok_setsid,
-    ok_u32, rd_f64, rd_str, ti, zero_groups,
+    VERIFIED_INIT_RUNS, check, expect_exn, make_temp_dir, mk_blk, mk_bytes, mk_f64, mk_list,
+    mk_str, rd_str, ti,
+};
+#[cfg(unix)]
+use super::p2d_mmap_and_posix_hooks::{
+    call_prim, fail_sigwait, null_login, ok_chroot, ok_initgroups, ok_login, ok_setsid, ok_u32,
+    rd_f64, zero_groups,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::InMemoryFs;
 use olang_ports::unix_sys::{OsDescriptor, SimulatedUnixSyscallDouble, SyscallFaultMode};
 use olang_rt::domain::CamlDomainState;
+#[cfg(unix)]
+use olang_rt::ffi::catch_caml_exception;
 use olang_rt::ffi::unix_ops::dynlink::PLUGIN_DESCRIPTOR_V2_MAGIC;
 use olang_rt::ffi::unix_ops::unix_ext::{
     Win32FileAccess, Win32OpenDisposition, Win32SeekOrigin, Win32SockAddr, Win32UnixBridge,
     decode_win32_sockaddr_rv, encode_win32_sockaddr_rv, global_win32_unix_bridge,
 };
-use olang_rt::ffi::{caml_copy_int64, catch_caml_exception, raise_named_with_rust_str};
+use olang_rt::ffi::{caml_copy_int64, raise_named_with_rust_str};
 use olang_rt::value::RuntimeValue;
 use olang_types::ocaml_abi::OcamlInt63;
+#[cfg(unix)]
 use std::ffi::c_char;
 use std::fs;
 use std::path::Path;
+#[cfg(unix)]
 use std::ptr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;

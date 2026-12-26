@@ -18,7 +18,7 @@ linker = "lld-link.exe"
 rustflags = ["-C", "target-feature=+simd128,+tail-call"]
 
 [target.wasm32-wasip1-threads]
-rustflags = ["-C", "target-feature=+simd128,+tail-call,+atomics,+bulk-memory,+mutable-globals", "--cfg", "olang_wasm_threads"]
+rustflags = ["-C", "target-feature=+simd128,+tail-call,+bulk-memory,+mutable-globals", "--cfg", "olang_wasm_threads"]
 
 [target.wasm32-wasip2]
 rustflags = ["-C", "target-feature=+simd128,+tail-call"]

@@ -20,6 +20,8 @@ use olang_rt::ffi::bigarray::{
     register_mapped_bigarray_region_with_port, release_ba_buffer_by_origin,
     release_mapped_region_with_port, unmap_registered_or_os_region,
 };
+#[cfg(unix)]
+use olang_rt::ffi::caml_copy_int64;
 use olang_rt::ffi::program_entry::olang_rt_stdlib_prim;
 use olang_rt::ffi::unix_ops::unix_ext::{
     MissingEntryDisposition, OcamlTerminalIoRecord, alloc_string_array_rv, decode_int_option_rv,
@@ -30,8 +32,8 @@ use olang_rt::ffi::unix_ops::unix_ext::{
     raise_port_error_as_unix, seconds_f64_to_micros,
 };
 use olang_rt::ffi::{
-    caml_alloc_shr, caml_copy_double, caml_copy_int64, caml_copy_string, catch_caml_exception,
-    from_c_val, to_c_val, write_block_words_unchecked,
+    caml_alloc_shr, caml_copy_double, caml_copy_string, catch_caml_exception, from_c_val, to_c_val,
+    write_block_words_unchecked,
 };
 use olang_rt::value::RuntimeValue;
 use std::ffi::{CString, c_char, c_void};

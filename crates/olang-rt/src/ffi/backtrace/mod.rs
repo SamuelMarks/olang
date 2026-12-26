@@ -20,11 +20,14 @@ use super::{
 
 /// DWARF v4/v5 `.debug_line` decoder, `Printexc` slot formatting, and hardware frame-pointer walker.
 mod dwarf_and_stack;
+/// Clean-room Microsoft MSF v7.00 PDB `CodeView` C13 (`DEBUG_S_LINES`) line decoder.
+mod pdb_codeview;
 pub(in crate::ffi) use dwarf_and_stack::{append_os_thread_stack_bounds, current_frame_pointer};
 pub use dwarf_and_stack::{
     format_backtrace_slot_line, format_raw_backtrace_lines, ingest_dwarf_debug_lines_from_port,
     parse_dwarf_debug_line_entries, push_validated_stack_bounds, walk_fp_chain_within_ranges,
 };
+pub use pdb_codeview::{PE64_DEFAULT_IMAGE_BASE, parse_pdb_debug_line_entries};
 
 /// Default maximum frame depth captured automatically on `raise` when backtraces are enabled.
 const DEFAULT_EXN_BACKTRACE_DEPTH: usize = 64;
@@ -364,6 +367,67 @@ fn le_u64_unchecked_or_zero(buf: &[u8], off: usize) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
+/// Byte-order encoding of an in-memory `@__olang_backtrace_sites` (`OLANGBTS` v1) table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BtsTableEndian {
+    /// Little-endian words (`magic == b"OLANGBTS"`).
+    Little,
+    /// Big-endian words (`magic == b"STBGNALO"`, emitted on big-endian `s390x`).
+    Big,
+}
+
+impl BtsTableEndian {
+    /// Detects [`BtsTableEndian`] from the leading 8-byte magic header word of `buf`.
+    ///
+    /// # Arguments
+    /// * `buf` - Slice of at least 8 bytes.
+    ///
+    /// # Returns
+    /// `Some(BtsTableEndian)` when bytes `0..8` match [`BACKTRACE_SITES_MAGIC`] in either byte order.
+    fn from_header(buf: &[u8]) -> Option<Self> {
+        let raw = le_u64_unchecked_or_zero(buf, 0);
+        if raw == BACKTRACE_SITES_MAGIC {
+            Some(Self::Little)
+        } else if raw == BACKTRACE_SITES_MAGIC.swap_bytes() {
+            Some(Self::Big)
+        } else {
+            None
+        }
+    }
+
+    /// Reads a `u32` from `buf` at `off` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `buf` - Source byte slice.
+    /// * `off` - Byte offset.
+    ///
+    /// # Returns
+    /// Decoded `u32`.
+    fn read_u32(self, buf: &[u8], off: usize) -> u32 {
+        let v = le_u32_unchecked_or_zero(buf, off);
+        match self {
+            Self::Little => v,
+            Self::Big => v.swap_bytes(),
+        }
+    }
+
+    /// Reads a `u64` from `buf` at `off` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `buf` - Source byte slice.
+    /// * `off` - Byte offset.
+    ///
+    /// # Returns
+    /// Decoded `u64`.
+    fn read_u64(self, buf: &[u8], off: usize) -> u64 {
+        let v = le_u64_unchecked_or_zero(buf, off);
+        match self {
+            Self::Little => v,
+            Self::Big => v.swap_bytes(),
+        }
+    }
+}
+
 /// Computes `(total_byte_len, first_unslid_pc)` from an in-memory `@__olang_backtrace_sites` header.
 ///
 /// # Arguments
@@ -377,17 +441,17 @@ fn le_u64_unchecked_or_zero(buf: &[u8], off: usize) -> u64 {
 unsafe fn measure_backtrace_sites_table(table_ptr: *const u8) -> Option<(usize, u64)> {
     // SAFETY: Caller guarantees at least 16 header bytes are readable at non-null `table_ptr`.
     let hdr = unsafe { core::slice::from_raw_parts(table_ptr, 16) };
-    let magic = le_u64_unchecked_or_zero(hdr, 0);
-    let info = le_u64_unchecked_or_zero(hdr, 8);
+    let endian = BtsTableEndian::from_header(hdr)?;
+    let info = endian.read_u64(hdr, 8);
     let ver = u32::try_from(info & 0xFFFF_FFFF).unwrap_or(0);
     let count = usize::try_from(info >> 32).unwrap_or(0);
-    if magic != BACKTRACE_SITES_MAGIC || ver != BACKTRACE_SITES_VERSION || count == 0 {
+    if ver != BACKTRACE_SITES_VERSION || count == 0 {
         return None;
     }
     // SAFETY: Valid `OLANGBTS` v1 table with `count >= 1` has at least `16 + 48` readable bytes.
     let first_rec = unsafe { core::slice::from_raw_parts(table_ptr.add(16), 48) };
-    let first_pc = le_u64_unchecked_or_zero(first_rec, 0);
-    let pool_len = usize::try_from(le_u32_unchecked_or_zero(first_rec, 44)).unwrap_or(0);
+    let first_pc = endian.read_u64(first_rec, 0);
+    let pool_len = usize::try_from(endian.read_u32(first_rec, 44)).unwrap_or(0);
     let total = 16_usize
         .saturating_add(count.saturating_mul(48))
         .saturating_add(pool_len);
@@ -408,11 +472,13 @@ pub fn register_backtrace_sites_bytes_with_slide(bytes: &[u8], vm_slide: i64) ->
     if bytes.len() < 16 {
         return 0;
     }
-    let magic = le_u64_unchecked_or_zero(bytes, 0);
-    let info = le_u64_unchecked_or_zero(bytes, 8);
+    let Some(endian) = BtsTableEndian::from_header(bytes) else {
+        return 0;
+    };
+    let info = endian.read_u64(bytes, 8);
     let ver = u32::try_from(info & 0xFFFF_FFFF).unwrap_or(0);
     let count = usize::try_from(info >> 32).unwrap_or(0);
-    if magic != BACKTRACE_SITES_MAGIC || ver != BACKTRACE_SITES_VERSION || count == 0 {
+    if ver != BACKTRACE_SITES_VERSION || count == 0 {
         return 0;
     }
     let recs_end = 16_usize.saturating_add(count.saturating_mul(48));
@@ -421,7 +487,7 @@ pub fn register_backtrace_sites_bytes_with_slide(bytes: &[u8], vm_slide: i64) ->
     };
     let mut parsed = Vec::with_capacity(count);
     for rec in recs_bytes.as_chunks::<48>().0 {
-        if let Some(item) = decode_single_backtrace_site_rec(rec, pool, vm_slide) {
+        if let Some(item) = decode_single_backtrace_site_rec(rec, pool, vm_slide, endian) {
             parsed.push(item);
         }
     }
@@ -451,6 +517,7 @@ pub fn register_backtrace_sites_bytes_with_slide(bytes: &[u8], vm_slide: i64) ->
 /// * `rec` - 48-byte site record slice.
 /// * `pool` - Trailing UTF-8 string pool slice.
 /// * `vm_slide` - Signed ASLR VM slide.
+/// * `endian` - Detected [`BtsTableEndian`] of the enclosing `OLANGBTS` table.
 ///
 /// # Returns
 /// `Some((slid_pc, pc_span, inline_depth, BacktraceDebugEntry))` when valid and non-zero, else `None`.
@@ -458,21 +525,22 @@ fn decode_single_backtrace_site_rec(
     rec: &[u8; 48],
     pool: &[u8],
     vm_slide: i64,
+    endian: BtsTableEndian,
 ) -> Option<(u64, u32, i64, BacktraceDebugEntry)> {
-    let raw_pc = le_u64_unchecked_or_zero(rec, 0);
+    let raw_pc = endian.read_u64(rec, 0);
     let slid_pc = raw_pc.checked_add_signed(vm_slide)?;
     if slid_pc == 0 {
         return None;
     }
-    let span = le_u32_unchecked_or_zero(rec, 8);
-    let flags_depth = le_u32_unchecked_or_zero(rec, 12);
-    let f_off = usize::try_from(le_u32_unchecked_or_zero(rec, 16)).unwrap_or(0);
-    let f_len = usize::try_from(le_u32_unchecked_or_zero(rec, 20)).unwrap_or(0);
-    let d_off = usize::try_from(le_u32_unchecked_or_zero(rec, 24)).unwrap_or(0);
-    let d_len = usize::try_from(le_u32_unchecked_or_zero(rec, 28)).unwrap_or(0);
-    let line = i64::from(le_u32_unchecked_or_zero(rec, 32).cast_signed());
-    let scol = i64::from(le_u32_unchecked_or_zero(rec, 36).cast_signed());
-    let ecol = i64::from(le_u32_unchecked_or_zero(rec, 40).cast_signed());
+    let span = endian.read_u32(rec, 8);
+    let flags_depth = endian.read_u32(rec, 12);
+    let f_off = usize::try_from(endian.read_u32(rec, 16)).unwrap_or(0);
+    let f_len = usize::try_from(endian.read_u32(rec, 20)).unwrap_or(0);
+    let d_off = usize::try_from(endian.read_u32(rec, 24)).unwrap_or(0);
+    let d_len = usize::try_from(endian.read_u32(rec, 28)).unwrap_or(0);
+    let line = i64::from(endian.read_u32(rec, 32).cast_signed());
+    let scol = i64::from(endian.read_u32(rec, 36).cast_signed());
+    let ecol = i64::from(endian.read_u32(rec, 40).cast_signed());
     let fname_bytes = pool.get(f_off..f_off.saturating_add(f_len))?;
     let dname_bytes = pool.get(d_off..d_off.saturating_add(d_len))?;
     let (is_raise, is_inline) = BacktraceSiteKind::decode_pair(flags_depth);

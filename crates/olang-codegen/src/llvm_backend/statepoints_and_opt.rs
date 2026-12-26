@@ -26,6 +26,7 @@ use mlir_sys::LLVMBuildCall2;
 use mlir_sys::LLVMBuildExtractElement;
 use mlir_sys::LLVMBuildInsertElement;
 use mlir_sys::LLVMBuildIntToPtr;
+use mlir_sys::LLVMConstArray2;
 use mlir_sys::LLVMConstInt;
 use mlir_sys::LLVMContextDispose;
 use mlir_sys::LLVMContextRef;
@@ -63,10 +64,13 @@ use mlir_sys::LLVMIsACallInst;
 use mlir_sys::LLVMIsAIntToPtrInst;
 use mlir_sys::LLVMIsAReturnInst;
 use mlir_sys::LLVMIsDeclaration;
+use mlir_sys::LLVMIsGlobalConstant;
 use mlir_sys::LLVMModuleRef;
 use mlir_sys::LLVMPointerTypeInContext;
 use mlir_sys::LLVMPositionBuilderBefore;
 use mlir_sys::LLVMReplaceAllUsesWith;
+use mlir_sys::LLVMSetInitializer;
+use mlir_sys::LLVMTypeKind_LLVMArrayTypeKind;
 use mlir_sys::LLVMTypeKind_LLVMVectorTypeKind;
 use mlir_sys::LLVMTypeOf;
 use mlir_sys::MlirBlock;
@@ -780,6 +784,9 @@ pub(super) fn finalize_translated_llvm_module(
         dl_cstr,
         request.source_unit.source_filename.as_str(),
     );
+    if dl_cstr.to_bytes().first() == Some(&b'E') {
+        byte_swap_big_endian_static_string_globals(owned.context, owned.module);
+    }
     apply_frame_pointer_attributes(
         owned.module,
         request
@@ -1197,3 +1204,67 @@ pub(super) fn apply_frame_pointer_attributes(llvm_mod: LLVMModuleRef, mode: Fram
 
 /// 8-byte ASCII magic `"OLANGBTS"` (`0x5354_4247_4E41_4C4F`) identifying `@__olang_backtrace_sites`.
 pub(super) const BACKTRACE_SITES_MAGIC: u64 = 0x5354_4247_4E41_4C4F;
+
+/// Byte-swaps the `i64` byte-stream payload words (`1..len`) of static OCaml `String_tag` (`252`)
+/// constant `[len x i64]` globals when targeting a big-endian data layout (`"E-..."`, e.g. `s390x`),
+/// preserving native big-endian 64-bit integer order on word `0` (`GcHeaderWord`) while keeping
+/// raw string bytes and trailing pad byte in ascending memory address order.
+///
+/// # Arguments
+/// * `llvm_ctx` - Owning `LLVMContextRef`.
+/// * `llvm_mod` - Translated `LLVMModuleRef`.
+pub(super) fn byte_swap_big_endian_static_string_globals(
+    llvm_ctx: LLVMContextRef,
+    llvm_mod: LLVMModuleRef,
+) {
+    // SAFETY: `llvm_ctx` and `llvm_mod` are live handles in the same LLVM context; inspects only
+    // defined constant `[K x i64]` (`K >= 2`) globals carrying an OCaml `String_tag` (`252`) header.
+    unsafe {
+        let i64_ty = LLVMInt64TypeInContext(llvm_ctx);
+        let mut gv = LLVMGetFirstGlobal(llvm_mod);
+        while !gv.is_null() {
+            if LLVMIsDeclaration(gv) == 0 && LLVMIsGlobalConstant(gv) != 0 {
+                let val_ty = ffi::LLVMGlobalGetValueType(gv);
+                if LLVMGetTypeKind(val_ty) == LLVMTypeKind_LLVMArrayTypeKind
+                    && LLVMGetElementType(val_ty) == i64_ty
+                {
+                    let arr_len = ffi::LLVMGetArrayLength2(val_ty);
+                    let init = ffi::LLVMGetInitializer(gv);
+                    if arr_len >= 2 {
+                        let e0 = ffi::LLVMGetAggregateElement(init, 0);
+                        if !ffi::LLVMIsAConstantInt(e0).is_null() {
+                            let w0 = ffi::LLVMConstIntGetZExtValue(e0);
+                            if (w0 & 0xFF) == 252
+                                && ((w0 >> 8) & 3) == 3
+                                && (w0 >> 10) == arr_len.saturating_sub(1)
+                            {
+                                let cap = usize::try_from(arr_len).unwrap_or(0);
+                                let mut swapped = Vec::with_capacity(cap);
+                                swapped.push(LLVMConstInt(i64_ty, w0, 0));
+                                let mut idx: u64 = 1;
+                                let mut all_ints = true;
+                                while idx < arr_len {
+                                    let idx_u32 = c_uint::try_from(idx).unwrap_or(c_uint::MAX);
+                                    let ei = ffi::LLVMGetAggregateElement(init, idx_u32);
+                                    if ffi::LLVMIsAConstantInt(ei).is_null() {
+                                        all_ints = false;
+                                        break;
+                                    }
+                                    let wi = ffi::LLVMConstIntGetZExtValue(ei);
+                                    swapped.push(LLVMConstInt(i64_ty, wi.swap_bytes(), 0));
+                                    idx = idx.saturating_add(1);
+                                }
+                                if all_ints {
+                                    let new_init =
+                                        LLVMConstArray2(i64_ty, swapped.as_mut_ptr(), arr_len);
+                                    LLVMSetInitializer(gv, new_init);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            gv = LLVMGetNextGlobal(gv);
+        }
+    }
+}

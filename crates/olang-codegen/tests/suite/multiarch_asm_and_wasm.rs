@@ -1031,3 +1031,106 @@ pub(super) fn startup_runtime_mode_leaf_bootstrap_and_derived_traits() -> OlangR
         "LeafBootstrap without stackmap_symbol emits non-empty object",
     )
 }
+
+/// MLIR fixture exercising every `byte_swap_big_endian_static_string_globals` branch on `s390x`.
+const S390X_BYTE_SWAP_TEST_MLIR: &str = r#"module {
+  llvm.func @anchor_fn() -> i64 {
+    %z = llvm.mlir.constant(1 : i64) : i64
+    llvm.return %z : i64
+  }
+  llvm.mlir.global external @g_ext() {addr_space = 0 : i32} : i64
+  llvm.mlir.global external @g_mut(0 : i64) {addr_space = 0 : i32} : i64
+  llvm.mlir.global external constant @g_scalar(7 : i64) {addr_space = 0 : i32} : i64
+  llvm.mlir.global external constant @g_bytes("abcd") {addr_space = 0 : i32} : !llvm.array<4 x i8>
+  llvm.mlir.global external constant @g_len1() {addr_space = 0 : i32} : !llvm.array<1 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<1 x i64>
+    %c0 = llvm.mlir.constant(2044 : i64) : i64
+    %r0 = llvm.insertvalue %c0, %u0[0] : !llvm.array<1 x i64>
+    llvm.return %r0 : !llvm.array<1 x i64>
+  }
+  llvm.mlir.global external constant @g_expr_e0() {addr_space = 0 : i32} : !llvm.array<2 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<2 x i64>
+    %fp = llvm.mlir.addressof @anchor_fn : !llvm.ptr
+    %pi = llvm.ptrtoint %fp : !llvm.ptr to i64
+    %c1 = llvm.mlir.constant(9 : i64) : i64
+    %r0 = llvm.insertvalue %pi, %u0[0] : !llvm.array<2 x i64>
+    %r1 = llvm.insertvalue %c1, %r0[1] : !llvm.array<2 x i64>
+    llvm.return %r1 : !llvm.array<2 x i64>
+  }
+  llvm.mlir.global external constant @g_bad_tag() {addr_space = 0 : i32} : !llvm.array<2 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<2 x i64>
+    %h = llvm.mlir.constant(1792 : i64) : i64
+    %p = llvm.mlir.constant(258 : i64) : i64
+    %r0 = llvm.insertvalue %h, %u0[0] : !llvm.array<2 x i64>
+    %r1 = llvm.insertvalue %p, %r0[1] : !llvm.array<2 x i64>
+    llvm.return %r1 : !llvm.array<2 x i64>
+  }
+  llvm.mlir.global external constant @g_bad_color() {addr_space = 0 : i32} : !llvm.array<2 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<2 x i64>
+    %h = llvm.mlir.constant(1276 : i64) : i64
+    %p = llvm.mlir.constant(258 : i64) : i64
+    %r0 = llvm.insertvalue %h, %u0[0] : !llvm.array<2 x i64>
+    %r1 = llvm.insertvalue %p, %r0[1] : !llvm.array<2 x i64>
+    llvm.return %r1 : !llvm.array<2 x i64>
+  }
+  llvm.mlir.global external constant @g_bad_wosize() {addr_space = 0 : i32} : !llvm.array<2 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<2 x i64>
+    %h = llvm.mlir.constant(3068 : i64) : i64
+    %p = llvm.mlir.constant(258 : i64) : i64
+    %r0 = llvm.insertvalue %h, %u0[0] : !llvm.array<2 x i64>
+    %r1 = llvm.insertvalue %p, %r0[1] : !llvm.array<2 x i64>
+    llvm.return %r1 : !llvm.array<2 x i64>
+  }
+  llvm.mlir.global external constant @g_expr_e1() {addr_space = 0 : i32} : !llvm.array<2 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<2 x i64>
+    %h = llvm.mlir.constant(2044 : i64) : i64
+    %fp = llvm.mlir.addressof @anchor_fn : !llvm.ptr
+    %pi = llvm.ptrtoint %fp : !llvm.ptr to i64
+    %r0 = llvm.insertvalue %h, %u0[0] : !llvm.array<2 x i64>
+    %r1 = llvm.insertvalue %pi, %r0[1] : !llvm.array<2 x i64>
+    llvm.return %r1 : !llvm.array<2 x i64>
+  }
+  llvm.mlir.global external constant @g_valid_str() {addr_space = 0 : i32} : !llvm.array<3 x i64> {
+    %u0 = llvm.mlir.undef : !llvm.array<3 x i64>
+    %h = llvm.mlir.constant(3068 : i64) : i64
+    %w1 = llvm.mlir.constant(578437695752307201 : i64) : i64
+    %w2 = llvm.mlir.constant(72057594038651401 : i64) : i64
+    %r0 = llvm.insertvalue %h, %u0[0] : !llvm.array<3 x i64>
+    %r1 = llvm.insertvalue %w1, %r0[1] : !llvm.array<3 x i64>
+    %r2 = llvm.insertvalue %w2, %r1[2] : !llvm.array<3 x i64>
+    llvm.return %r2 : !llvm.array<3 x i64>
+  }
+}"#;
+
+/// Verifies `byte_swap_big_endian_static_string_globals` on `s390x-unknown-linux-gnu` preserves
+/// big-endian `GcHeaderWord` (`w0`) while byte-swapping `String_tag` (`252`) payload words `1..len`
+/// and leaving non-`String_tag`, mutable, external, scalar, byte-array, and `ConstantExpr` globals untouched.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if `s390x` codegen or payload byte-swapping fails.
+#[test]
+pub(super) fn s390x_big_endian_static_string_global_payload_byte_swap_covers_all_branches()
+-> OlangResult<()> {
+    let backend = Llvm23TargetBackend::new();
+    let s390x = TargetTriple::new("s390x-unknown-linux-gnu")?;
+    let src = sample_source_unit()?;
+    let mlir = VerifiedMlirText::new(String::from(S390X_BYTE_SWAP_TEST_MLIR));
+    let ir_mod = compile_llvm_dialect_module(
+        &backend,
+        &mlir,
+        &CodegenRequest::new(
+            s390x,
+            OptimizationLevel::O0,
+            CodegenArtifactKind::LlvmIrText,
+            src,
+        ),
+    )?;
+    let ir = String::from_utf8_lossy(ir_mod.as_bytes());
+    let expected_w1 = 578_437_695_752_307_201_u64.swap_bytes();
+    let expected_w2 = 72_057_594_038_651_401_u64.swap_bytes();
+    check(
+        ir.contains(&format!("[i64 3068, i64 {expected_w1}, i64 {expected_w2}]"))
+            && ir.contains("[i64 1792, i64 258]"),
+        "s390x String_tag payload words byte-swapped while header word 0 and non-String_tag globals preserved",
+    )
+}

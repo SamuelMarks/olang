@@ -736,14 +736,79 @@ pub fn accumulate_elf_image_slide_step(
     None
 }
 
-/// Queries the host OS dynamic loader (`dyld` on Apple Darwin, `dl_iterate_phdr` on ELF) for the
-/// ASLR `vm_slide` and runtime executable segment bounds containing `target_addr`.
+/// Computes `(vm_slide, (runtime_base, runtime_end))` from an in-memory PE32/PE32+ header page and
+/// its loaded `HMODULE` `runtime_base` address.
 ///
 /// # Arguments
-/// * `target_addr` - Runtime address inside the target binary (`0` queries the primary executable image).
+/// * `pe_hdr_bytes` - Leading mapped bytes of a loaded PE32/PE32+ module (`>= 512` bytes).
+/// * `runtime_base` - Runtime virtual load base (`HMODULE`) assigned by the OS loader.
 ///
 /// # Returns
-/// Pair `(vm_slide, optional_runtime_text_bounds)`.
+/// `Some((vm_slide, (runtime_base, runtime_end)))` when `pe_hdr_bytes` is a valid PE32/PE32+ header.
+#[must_use]
+pub fn compute_pe_image_slide_and_bounds(
+    pe_hdr_bytes: &[u8],
+    runtime_base: u64,
+) -> Option<(i64, (u64, u64))> {
+    if runtime_base == 0 || !pe_hdr_bytes.starts_with(b"MZ") || pe_hdr_bytes.len() < 64 {
+        return None;
+    }
+    let lfanew = usize::try_from(
+        pe_hdr_bytes
+            .get(60..64)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .copied()
+            .map_or(0, u32::from_le_bytes),
+    )
+    .unwrap_or(usize::MAX);
+    if pe_hdr_bytes.get(lfanew..lfanew.saturating_add(4)) != Some(b"PE\0\0") {
+        return None;
+    }
+    let opt_off = lfanew.saturating_add(24);
+    if pe_hdr_bytes.len() < opt_off.saturating_add(60) {
+        return None;
+    }
+    let opt = pe_hdr_bytes.get(opt_off..).unwrap_or(&[]);
+    let magic = opt
+        .first_chunk::<2>()
+        .copied()
+        .map_or(0, u16::from_le_bytes);
+    let sz = u64::from(
+        opt.get(56..60)
+            .and_then(<[u8]>::first_chunk::<4>)
+            .copied()
+            .map_or(0, u32::from_le_bytes),
+    );
+    let preferred_base = match magic {
+        0x020B => opt
+            .get(24..32)
+            .and_then(<[u8]>::first_chunk::<8>)
+            .copied()
+            .map_or(0, u64::from_le_bytes),
+        0x010B => u64::from(
+            opt.get(28..32)
+                .and_then(<[u8]>::first_chunk::<4>)
+                .copied()
+                .map_or(0, u32::from_le_bytes),
+        ),
+        _ => return None,
+    };
+    if sz == 0 {
+        return None;
+    }
+    let slide = runtime_base.wrapping_sub(preferred_base).cast_signed();
+    Some((slide, (runtime_base, runtime_base.saturating_add(sz))))
+}
+
+/// Queries the host dynamic loader for `(vm_slide, Some((seg_lo, seg_hi)))` of the loaded image
+/// containing `target_addr` (falling back to the primary executable image when `target_addr == 0`).
+///
+/// # Arguments
+/// * `target_addr` - Runtime virtual address inside the module being queried (`0` selects main executable).
+///
+/// # Returns
+/// `(vm_slide, Some((seg_lo, seg_hi)))` on Mach-O (`dyld`), ELF (`dl_iterate_phdr`), and Windows (`PE32+`),
+/// or `(0, None)` on freestanding/`WebAssembly` targets.
 #[must_use]
 pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64, u64)>) {
     #[cfg(target_vendor = "apple")]
@@ -838,7 +903,35 @@ pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64,
             .or(query.fallback)
             .map_or((0, None), |(s, b)| (s, Some(b)))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            fn GetModuleHandleExW(flags: u32, module_name: *const u16, phmodule: *mut usize)
+            -> i32;
+            fn GetModuleHandleW(module_name: *const u16) -> usize;
+        }
+        let mut hmod: usize = 0;
+        if target_addr != 0 {
+            let addr_ptr = core::ptr::with_exposed_provenance::<u16>(target_addr);
+            // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT` (`0x06`) resolves
+            // the containing module base without mutating its loader reference count.
+            let _ = unsafe { GetModuleHandleExW(0x0000_0006, addr_ptr, &raw mut hmod) };
+        }
+        if hmod == 0 {
+            // SAFETY: `GetModuleHandleW(NULL)` returns the primary `.exe` `HMODULE` load base.
+            hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
+        }
+        if hmod == 0 {
+            return (0, None);
+        }
+        let hdr_ptr = core::ptr::with_exposed_provenance::<u8>(hmod);
+        // SAFETY: Non-zero `HMODULE` points to the mapped 4 KiB PE header page of the loaded image.
+        let hdr_page = unsafe { core::slice::from_raw_parts(hdr_ptr, 4096) };
+        let runtime_base = u64::try_from(hmod).unwrap_or(0);
+        compute_pe_image_slide_and_bounds(hdr_page, runtime_base)
+            .map_or((0, None), |(s, b)| (s, Some(b)))
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
         let _ = target_addr;

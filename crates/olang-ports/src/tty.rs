@@ -231,14 +231,14 @@ pub struct StdioTtyAdapter<R, W> {
     history_entries: Vec<String>,
 }
 
-impl StdioTtyAdapter<std::io::BufReader<std::io::Stdin>, std::io::Stdout> {
+impl StdioTtyAdapter<std::io::StdinLock<'static>, std::io::Stdout> {
     /// Constructs a [`StdioTtyAdapter`] connected to standard input and standard output.
     ///
     /// # Returns
     /// Process-stdio [`StdioTtyAdapter`].
     #[must_use]
     pub fn stdio() -> Self {
-        Self::from_streams(std::io::BufReader::new(std::io::stdin()), std::io::stdout())
+        Self::from_streams(std::io::stdin().lock(), std::io::stdout())
     }
 }
 

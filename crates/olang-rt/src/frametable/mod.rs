@@ -15,9 +15,10 @@ mod image_locators;
 mod llvm_stackmaps_v3;
 pub use image_locators::{
     LoadedImageSlide, Macho64UnwindSections, accumulate_elf_image_slide_step,
-    detect_needed_stackmap_slide, find_pe_stackmap_section, parse_macho64_text_bounds,
-    parse_macho64_unwind_sections, pe_mapped_size_of_image, query_host_image_slide_for_addr,
-    query_macho_image_slide_with, resolve_slide_for_section_in_images,
+    compute_pe_image_slide_and_bounds, detect_needed_stackmap_slide, find_pe_stackmap_section,
+    parse_macho64_text_bounds, parse_macho64_unwind_sections, pe_mapped_size_of_image,
+    query_host_image_slide_for_addr, query_macho_image_slide_with,
+    resolve_slide_for_section_in_images,
 };
 pub use llvm_stackmaps_v3::{
     CallSiteRecord, ParsedStackMapSection, StackMapSectionParser, StreamedCallSite, apply_vm_slide,

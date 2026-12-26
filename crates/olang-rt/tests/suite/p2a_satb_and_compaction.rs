@@ -8,7 +8,9 @@ use super::p2a_parallel_minor_gc::{
     RACY_LAZY_TARGET, REENTRANT_MEMPROF_PROBE, build_active_tracker, call_prim, check, fn_u64_1,
     inherited_memprof_child_entry, mk_closure, mk_str, racy_lazy_slow_thunk, tag_int,
 };
-use olang_error::{OlangError, OlangResult};
+#[cfg(unix)]
+use olang_error::OlangError;
+use olang_error::OlangResult;
 use olang_rt::arch::ArchCatchOutcome;
 use olang_rt::domain::{CamlDomainState, DomainId};
 use olang_rt::ffi::program_entry::{
@@ -35,9 +37,8 @@ use olang_rt::gc_major::{
 };
 use olang_rt::value::{FORCING_TAG_BYTE, RuntimeValue};
 use olang_types::ocaml_abi::{BlockTag, GcColor, GcHeaderWord, Wosize};
-use std::ffi::CString;
 #[cfg(unix)]
-use std::ffi::c_int;
+use std::ffi::{CString, c_int};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
@@ -47,7 +48,7 @@ use std::sync::{Arc, Barrier};
 /// and `collect_peer_young_to_major_slots`) while `MajorGcPhase::Marking` is active, plus generational global roots.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn cover_live_satb_barriers_large_arrays_and_generational_roots() -> OlangResult<()> {
     // Lower `satb_buffer_flush_threshold` to `1` so SATB pushes flush immediately into `MajorHeap`!
     let _ = call_prim(
@@ -181,7 +182,7 @@ pub(super) fn cover_live_satb_barriers_large_arrays_and_generational_roots() -> 
 /// * `ephem_h` - Rooted ephemeron slot.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn cover_satb_promotion_sink_and_generational_roots(
     spine: &mut CamlValue,
     satb_cell: &mut CamlValue,
@@ -235,7 +236,7 @@ pub(super) fn cover_satb_promotion_sink_and_generational_roots(
 /// `MapFile` sampling, `Gc.compact` tracked-major relocation, and `caml_c_thread_unregister` Memprof actions.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn cover_deferred_memprof_multidomain_and_compaction() -> OlangResult<()> {
     // 1. `caml_memprof_stop_checked` when inactive -> raises `Failure`:
     check(
@@ -536,7 +537,7 @@ pub(super) fn alloc_tracked_young_pair_and_drain(root_slot: *mut CamlValue) {
 /// * `trk` - Rooted 5-field `Gc.Memprof.tracker` record.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn exercise_mapfile_compaction_reloc_and_foreign_unregister(
     rate_one: i64,
     trk: i64,
@@ -625,7 +626,7 @@ pub(super) fn exercise_mapfile_compaction_reloc_and_foreign_unregister(
 /// nursery under `Memprof`, plus multi-domain STW minor GC under `ExactShadowStackActive`.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn exercise_foreign_unregister_and_stw_minor_memprof() -> OlangResult<()> {
     let parent_y = unsafe { caml_alloc_small(2, 0) };
     let rem_unreg = std::thread::spawn(move || {
@@ -715,7 +716,7 @@ pub(super) fn push_sm_loc(out: &mut Vec<u8>, kind: u8, reg: u16, ofs: i32) {
 /// `.llvm_stackmaps` v3 derived-pointer record.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn cover_cross_domain_racy_lazy_and_multidomain_stackmaps() -> OlangResult<()> {
     // 1. Cross-domain `RacyLazy`: Domain A holds `Forcing_tag` in `racy_lazy_slow_thunk` while Domain B forces the same `Lazy.t`:
     RACY_LAZY_ENTERED.store(false, Ordering::SeqCst);
@@ -827,7 +828,7 @@ pub(super) fn cover_cross_domain_racy_lazy_and_multidomain_stackmaps() -> OlangR
 /// (`gc_minor.rs:1303`).
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn cover_lazy_spin_to_forward_and_oversized_stack_unwind() -> OlangResult<()> {
     let anchor: u64 = 0;
     let cur_sp = (&raw const anchor).addr();
@@ -887,7 +888,7 @@ pub(super) fn cover_lazy_spin_to_forward_and_oversized_stack_unwind() -> OlangRe
 /// prior to registering any `.llvm_stackmaps` v3 sections.
 ///
 /// # Errors
-/// Returns [`OlangError`] on failure.
+/// Returns [`olang_error::OlangError`] on failure.
 pub(super) fn run_p2a_satb_and_compaction_pre_stackmaps_suite() -> OlangResult<()> {
     cover_live_satb_barriers_large_arrays_and_generational_roots()?;
     cover_deferred_memprof_multidomain_and_compaction()

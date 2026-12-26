@@ -748,7 +748,7 @@ fn compiled_main_fiber_usable_bytes() -> Option<usize> {
     }
     #[cfg(target_family = "wasm")]
     {
-        Some(limit_bytes.clamp(65_536, 524_288))
+        Some(limit_bytes.saturating_mul(2).clamp(131_072, 16_777_216))
     }
 }
 

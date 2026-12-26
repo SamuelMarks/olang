@@ -504,7 +504,7 @@ fn host_raw_symbol(raw_handle: olang_types::RawDynlibHandle, symbol: &str) -> Ol
 /// * `raw_handle` - Active `HMODULE` word.
 ///
 /// # Returns
-/// [`PluginLoadedSections`](olang_ports::dynlib::PluginLoadedSections).
+/// [`PluginLoadedSections`].
 ///
 /// # Errors
 /// Returns [`OlangError::DynamicLibraryOp`] if `raw_handle` is null.

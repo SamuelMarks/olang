@@ -13,21 +13,21 @@ use olang_rt::domain::CamlDomainState;
 use olang_rt::ffi::runtime_ops::{caml_runtime_events_pause, caml_runtime_events_start};
 use olang_rt::ffi::{
     CAML_ADDR_EXTERNAL, CAML_ADDR_IMMEDIATE, CAML_ADDR_MAJOR, CAML_ADDR_YOUNG, CamlResult,
-    CamlSocklenParam, EXCEPTION_RESULT_TAG, caml_adjust_gc_speed, caml_alloc_1, caml_alloc_2,
-    caml_alloc_5, caml_alloc_dependent_memory, caml_alloc_final, caml_alloc_initialized_string,
-    caml_alloc_shr, caml_alloc_shr_noexc, caml_alloc_small, caml_alloc_small_dispatch,
-    caml_alloc_some, caml_atom, caml_backtrace_status, caml_callback_res, caml_callback2_res,
-    caml_callback3_res, caml_callbackN_res, caml_check_urgent_gc, caml_classify_address,
-    caml_copy_double, caml_copy_string, caml_copy_string_of_os, caml_copy_string_of_utf16,
-    caml_darken, caml_domain_state_ptr, caml_ephe_check_data, caml_ephe_check_key,
-    caml_ephe_create, caml_ephe_get_data, caml_ephe_get_key, caml_ephe_none_value,
-    caml_ephe_set_data, caml_ephe_set_key, caml_ephe_unset_data, caml_ephe_unset_key,
-    caml_final_register, caml_final_register_called_without_value, caml_final_release,
-    caml_finish_major_cycle, caml_free_dependent_memory, caml_gc_compaction, caml_gc_counters,
-    caml_gc_full_major, caml_gc_get, caml_gc_major, caml_gc_major_slice, caml_gc_minor,
-    caml_gc_quick_stat, caml_gc_set, caml_gc_stat, caml_get_current_callstack,
-    caml_get_exception_raw_backtrace, caml_main, caml_major_collection_slice, caml_memprof_discard,
-    caml_memprof_start, caml_memprof_stop, caml_minor_collection, caml_record_backtrace,
+    CamlSocklenParam, EXCEPTION_RESULT_TAG, caml_adjust_gc_speed, caml_alloc_5,
+    caml_alloc_dependent_memory, caml_alloc_final, caml_alloc_shr, caml_alloc_shr_noexc,
+    caml_alloc_small, caml_alloc_small_dispatch, caml_alloc_some, caml_atom, caml_backtrace_status,
+    caml_callback_res, caml_callback2_res, caml_callback3_res, caml_callbackN_res,
+    caml_check_urgent_gc, caml_classify_address, caml_copy_double, caml_copy_string,
+    caml_copy_string_of_os, caml_copy_string_of_utf16, caml_darken, caml_domain_state_ptr,
+    caml_ephe_check_data, caml_ephe_check_key, caml_ephe_create, caml_ephe_get_data,
+    caml_ephe_get_key, caml_ephe_none_value, caml_ephe_set_data, caml_ephe_set_key,
+    caml_ephe_unset_data, caml_ephe_unset_key, caml_final_register,
+    caml_final_register_called_without_value, caml_final_release, caml_finish_major_cycle,
+    caml_free_dependent_memory, caml_gc_compaction, caml_gc_counters, caml_gc_full_major,
+    caml_gc_get, caml_gc_major, caml_gc_major_slice, caml_gc_minor, caml_gc_quick_stat,
+    caml_gc_set, caml_gc_stat, caml_get_current_callstack, caml_get_exception_raw_backtrace,
+    caml_main, caml_major_collection_slice, caml_memprof_discard, caml_memprof_start,
+    caml_memprof_stop, caml_minor_collection, caml_record_backtrace,
     caml_runtime_events_are_active, caml_runtime_events_current_timestamp, caml_startup,
     caml_startup_exn, caml_stat_calloc_noexc, caml_stat_free, caml_stat_strconcat_array,
     caml_stat_strdup_noexc, caml_stat_strdup_os, caml_stat_strdup_to_utf16, caml_string_length,
@@ -37,6 +37,8 @@ use olang_rt::ffi::{
     copy_bytes_into_nullable_stat_buf, encode_unix_error_variant, from_c_val,
     olang_rt_register_linked_units_init, uerror, unix_error,
 };
+#[cfg(unix)]
+use olang_rt::ffi::{caml_alloc_1, caml_alloc_2, caml_alloc_initialized_string};
 use olang_rt::value::RuntimeValue;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;

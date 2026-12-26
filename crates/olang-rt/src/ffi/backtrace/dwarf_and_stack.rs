@@ -72,6 +72,59 @@ fn parse_dwarf_v4_file_tables(unit: &[u8], cur: &mut usize) -> Option<(Vec<Strin
     Some((dirs, files))
 }
 
+/// Byte-order encoding of a DWARF v4/v5 `.debug_line` compilation unit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DwarfEndian {
+    /// Little-endian DWARF unit (`x86_64`, `aarch64`, `riscv64`, `powerpc64le`, `wasm32`).
+    Little,
+    /// Big-endian DWARF unit (`s390x`).
+    Big,
+}
+
+impl DwarfEndian {
+    /// Decodes a 2-byte `u16` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 2-byte array.
+    ///
+    /// # Returns
+    /// Decoded `u16`.
+    const fn read_u16(self, b: [u8; 2]) -> u16 {
+        match self {
+            Self::Little => u16::from_le_bytes(b),
+            Self::Big => u16::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes a 4-byte `u32` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 4-byte array.
+    ///
+    /// # Returns
+    /// Decoded `u32`.
+    const fn read_u32(self, b: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(b),
+            Self::Big => u32::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes an 8-byte `u64` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 8-byte array.
+    ///
+    /// # Returns
+    /// Decoded `u64`.
+    const fn read_u64(self, b: [u8; 8]) -> u64 {
+        match self {
+            Self::Little => u64::from_le_bytes(b),
+            Self::Big => u64::from_be_bytes(b),
+        }
+    }
+}
+
 /// Reads one DWARF v5 attribute value encoded with `form` from `unit[*cur..]`.
 ///
 /// # Arguments
@@ -79,6 +132,7 @@ fn parse_dwarf_v4_file_tables(unit: &[u8], cur: &mut usize) -> Option<(Vec<Strin
 /// * `unit` - `.debug_line` unit byte slice.
 /// * `cur` - Mutable byte offset.
 /// * `line_str` - `.debug_line_str` string-table slice.
+/// * `endian` - Unit [`DwarfEndian`].
 ///
 /// # Returns
 /// `Some((string_val, uint_val))` on supported form, or `None`.
@@ -87,6 +141,7 @@ fn read_dwarf_v5_form_val(
     unit: &[u8],
     cur: &mut usize,
     line_str: &[u8],
+    endian: DwarfEndian,
 ) -> Option<(String, usize)> {
     match form {
         0x08 => read_cstr_string(unit, cur).map(|s| (s, 0)),
@@ -95,7 +150,7 @@ fn read_dwarf_v5_form_val(
                 .get(*cur..cur.saturating_add(4))
                 .and_then(<[u8]>::first_chunk::<4>)?;
             *cur = cur.saturating_add(4);
-            let mut str_cur = usize::try_from(u32::from_le_bytes(*off_bytes)).unwrap_or(0);
+            let mut str_cur = usize::try_from(endian.read_u32(*off_bytes)).unwrap_or(0);
             read_cstr_string(line_str, &mut str_cur).map(|s| (s, 0))
         }
         0x0b => {
@@ -108,7 +163,7 @@ fn read_dwarf_v5_form_val(
                 .get(*cur..cur.saturating_add(2))
                 .and_then(<[u8]>::first_chunk::<2>)?;
             *cur = cur.saturating_add(2);
-            Some((String::new(), usize::from(u16::from_le_bytes(*b2))))
+            Some((String::new(), usize::from(endian.read_u16(*b2))))
         }
         0x0f => {
             let v = usize::try_from(read_uleb128(unit, cur)?).unwrap_or(0);
@@ -125,6 +180,7 @@ fn read_dwarf_v5_form_val(
 /// * `cur` - Mutable byte offset.
 /// * `line_str` - `.debug_line_str` string-table slice.
 /// * `dirs_opt` - `None` when reading `directories`, `Some(&dirs)` when reading `file_names`.
+/// * `endian` - Unit [`DwarfEndian`].
 ///
 /// # Returns
 /// `Some(Vec<String>)` decoded path table, or `None` on malformed forms.
@@ -133,6 +189,7 @@ fn parse_dwarf_v5_path_list(
     cur: &mut usize,
     line_str: &[u8],
     dirs_opt: Option<&[String]>,
+    endian: DwarfEndian,
 ) -> Option<Vec<String>> {
     let &fmt_cnt = unit.get(*cur)?;
     *cur = cur.saturating_add(1);
@@ -148,7 +205,7 @@ fn parse_dwarf_v5_path_list(
         let mut path = String::new();
         let mut dir_idx = 0_usize;
         for &(ctype, form) in &fmts {
-            let (s_val, u_val) = read_dwarf_v5_form_val(form, unit, cur, line_str)?;
+            let (s_val, u_val) = read_dwarf_v5_form_val(form, unit, cur, line_str, endian)?;
             if ctype == 1 {
                 path = s_val;
             } else if ctype == 2 {
@@ -168,6 +225,8 @@ fn parse_dwarf_v5_path_list(
 
 /// Parsed DWARF `.debug_line` v4/v5 unit header parameters.
 struct DwarfLineHeader {
+    /// Unit byte order (`Little` or `Big`).
+    endian: DwarfEndian,
     /// DWARF version (`4` or `5`).
     version: u16,
     /// Minimum instruction byte length (`minimum_instruction_length`).
@@ -195,11 +254,16 @@ struct DwarfLineHeader {
 /// # Arguments
 /// * `unit` - Slice of a single `.debug_line` unit (`after` 4-byte `unit_length`).
 /// * `line_str` - Optional `.debug_line_str` bytes for DWARF v5 `DW_FORM_line_strp`.
+/// * `endian` - Detected [`DwarfEndian`] for this unit.
 ///
 /// # Returns
 /// `Some(DwarfLineHeader)` when valid v4 or v5, else `None`.
-fn parse_dwarf_line_unit_header(unit: &[u8], line_str: &[u8]) -> Option<DwarfLineHeader> {
-    let ver = u16::from_le_bytes(*unit.first_chunk::<2>()?);
+fn parse_dwarf_line_unit_header(
+    unit: &[u8],
+    line_str: &[u8],
+    endian: DwarfEndian,
+) -> Option<DwarfLineHeader> {
+    let ver = endian.read_u16(*unit.first_chunk::<2>()?);
     if ver != 4 && ver != 5 {
         return None;
     }
@@ -215,7 +279,7 @@ fn parse_dwarf_line_unit_header(unit: &[u8], line_str: &[u8]) -> Option<DwarfLin
     let hdr_bytes = unit
         .get(cur..cur.saturating_add(4))
         .and_then(<[u8]>::first_chunk::<4>)?;
-    let hdr_len = usize::try_from(u32::from_le_bytes(*hdr_bytes)).unwrap_or(0);
+    let hdr_len = usize::try_from(endian.read_u32(*hdr_bytes)).unwrap_or(0);
     cur = cur.saturating_add(4);
     let prog_start = cur.saturating_add(hdr_len);
     if prog_start > unit.len() {
@@ -234,11 +298,12 @@ fn parse_dwarf_line_unit_header(unit: &[u8], line_str: &[u8]) -> Option<DwarfLin
     let (dirs, files) = if ver == 4 {
         parse_dwarf_v4_file_tables(unit, &mut cur)?
     } else {
-        let d = parse_dwarf_v5_path_list(unit, &mut cur, line_str, None)?;
-        let f = parse_dwarf_v5_path_list(unit, &mut cur, line_str, Some(&d))?;
+        let d = parse_dwarf_v5_path_list(unit, &mut cur, line_str, None, endian)?;
+        let f = parse_dwarf_v5_path_list(unit, &mut cur, line_str, Some(&d), endian)?;
         (d, f)
     };
     Some(DwarfLineHeader {
+        endian,
         version: ver,
         min_inst_len: min_inst,
         max_ops_per_inst: max_ops,
@@ -318,10 +383,10 @@ fn step_dwarf_extended_line_op(
         }
         2 => {
             if let Some(a8) = payload.first_chunk::<8>() {
-                regs.0 = u64::from_le_bytes(*a8);
+                regs.0 = hdr.endian.read_u64(*a8);
                 regs.1 = 0;
             } else if let Some(a4) = payload.first_chunk::<4>() {
-                regs.0 = u64::from(u32::from_le_bytes(*a4));
+                regs.0 = u64::from(hdr.endian.read_u32(*a4));
                 regs.1 = 0;
             }
         }
@@ -433,7 +498,10 @@ fn step_dwarf_standard_line_op(
                 return false;
             };
             *cur = cur.saturating_add(2);
-            vm.regs.0 = vm.regs.0.saturating_add(u64::from(u16::from_le_bytes(*b2)));
+            vm.regs.0 = vm
+                .regs
+                .0
+                .saturating_add(u64::from(vm.hdr.endian.read_u16(*b2)));
             vm.regs.1 = 0;
         }
         _ => {
@@ -514,10 +582,11 @@ fn run_dwarf_line_program(
     }
 }
 
-/// Decodes all DWARF v4 and v5 `.debug_line` compilation units inside `payload` into `(pc_start, pc_end, BacktraceDebugEntry)` intervals.
+/// Decodes all DWARF v4/v5 `.debug_line` compilation units (little- or big-endian) or MSF v7.00
+/// `.pdb` `CodeView` C13 line tables inside `payload` into `(pc_start, pc_end, BacktraceDebugEntry)` intervals.
 ///
 /// # Arguments
-/// * `payload` - [`DwarfLineSectionPayload`] containing `.debug_line`, optional `.debug_line_str`, and `vm_slide`.
+/// * `payload` - [`DwarfLineSectionPayload`] containing `.debug_line` (or `.pdb`), optional `.debug_line_str`, and `vm_slide`.
 ///
 /// # Returns
 /// Decoded half-open PC intervals with `.ml` source filename, line, and column metadata.
@@ -525,14 +594,21 @@ fn run_dwarf_line_program(
 pub fn parse_dwarf_debug_line_entries(
     payload: &DwarfLineSectionPayload,
 ) -> Vec<(u64, u64, BacktraceDebugEntry)> {
-    let mut out = Vec::new();
     let bytes = payload.debug_line.as_slice();
+    if bytes.starts_with(crate::ports::MSF7_PDB_MAGIC) {
+        return super::pdb_codeview::parse_pdb_debug_line_entries(bytes, payload.vm_slide);
+    }
+    let mut out = Vec::new();
     let mut off = 0_usize;
     while let Some(len_chunk) = bytes
         .get(off..off.saturating_add(4))
         .and_then(<[u8]>::first_chunk::<4>)
     {
-        let unit_len = usize::try_from(u32::from_le_bytes(*len_chunk)).unwrap_or(0);
+        let endian = match bytes.get(off.saturating_add(4)..off.saturating_add(6)) {
+            Some(&[0, v1]) if v1 != 0 => DwarfEndian::Big,
+            _ => DwarfEndian::Little,
+        };
+        let unit_len = usize::try_from(endian.read_u32(*len_chunk)).unwrap_or(0);
         off = off.saturating_add(4);
         if unit_len == 0 || unit_len >= 0xFFFF_FFF0 {
             break;
@@ -541,7 +617,7 @@ pub fn parse_dwarf_debug_line_entries(
             break;
         };
         off = off.saturating_add(unit_len);
-        if let Some(mut hdr) = parse_dwarf_line_unit_header(unit, &payload.debug_line_str) {
+        if let Some(mut hdr) = parse_dwarf_line_unit_header(unit, &payload.debug_line_str, endian) {
             let prog = unit.get(hdr.prog_start..).unwrap_or(&[]);
             run_dwarf_line_program(prog, &mut hdr, payload.vm_slide, &mut out);
         }

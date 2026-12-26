@@ -125,8 +125,8 @@ pub(super) fn read_custom_i64(rv: RuntimeValue) -> i64 {
 /// Payload `i32`.
 fn read_custom_i32(rv: RuntimeValue) -> i32 {
     let ptr = or_raise_invalid_arg(rv.as_block_ptr());
-    // SAFETY: Word 1 of 2-word `Custom_tag` block stores the 32-bit integer payload.
-    unsafe { ptr.add(1).cast::<i32>().read_unaligned() }
+    // SAFETY: Word 1 of 2-word `Custom_tag` block stores the low-order 32-bit integer payload.
+    unsafe { crate::marshal::read_boxed_int32_payload(ptr) }
 }
 
 /// Boxes an `i64` into an OCaml `int64` `Custom_tag` block.

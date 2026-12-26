@@ -178,8 +178,13 @@ typedef unsigned int tag_t;
 
 /** Returns a `void *` pointer to the inline payload after the custom-ops pointer of `v`. */
 #define Data_custom_val(v) ((void *)((value *)(uintptr_t)(v) + 1))
-/** Reads unboxed `int32_t` payload from boxed OCaml `int32` block `v`. */
-#define Int32_val(v) (*((const int32_t *)Data_custom_val(v)))
+#if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && (__BYTE_ORDER__ == __ORDER_BIG_ENDIAN__)
+/** Reads or writes unboxed `int32_t` payload in the low-order 32-bit half of `Field(v, 1)` on big-endian hosts. */
+#define Int32_val(v) (((int32_t *)Data_custom_val(v))[1])
+#else
+/** Reads or writes unboxed `int32_t` payload in the low-order 32-bit half of `Field(v, 1)` on little-endian hosts. */
+#define Int32_val(v) (*((int32_t *)Data_custom_val(v)))
+#endif
 /** Reads unboxed `int64_t` payload from boxed OCaml `int64` block `v`. */
 #define Int64_val(v) (*((const int64_t *)Data_custom_val(v)))
 /** Reads unboxed `intnat` payload from boxed OCaml `nativeint` block `v`. */

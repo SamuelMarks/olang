@@ -19,9 +19,10 @@ mod sync_and_threads;
 mod wasm_arena_and_io;
 pub use dwarf_sections::{
     DwarfLineSectionPayload, DwarfReadPort, FiberArchPort, FiberEntryFn, HostDwarfReadPort,
-    SimulatedDwarfReadPort, SimulatedFiberArchPort, StackContextId,
-    extract_debug_line_sections_from_image_bytes, macos_dsym_dwarf_path,
-    push_host_executable_dwarf_candidates,
+    MSF7_PDB_MAGIC, SimulatedDwarfReadPort, SimulatedFiberArchPort, StackContextId,
+    extract_debug_line_sections_from_image_bytes, extract_pe_codeview_pdb_target,
+    macos_dsym_dwarf_path, push_host_executable_dwarf_candidates, resolve_pe_companion_pdb_payload,
+    windows_pdb_companion_path,
 };
 pub use sync_and_threads::{
     HostSyncPort, LockAttemptOutcome, OsSyncPort, SyncCondvarId, SyncMutexId, SyncParkId,

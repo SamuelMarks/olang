@@ -454,6 +454,24 @@ mod ffi {
         /// Queries the GC strategy string (`"statepoint-example"`) attached to `Fn`, or `NULL` if unset.
         pub(super) fn LLVMGetGC(Fn: LLVMValueRef) -> *const c_char;
 
+        /// Returns the pointee value `LLVMTypeRef` of a global object (`Function` or `GlobalVariable`).
+        pub(super) fn LLVMGlobalGetValueType(Global: LLVMValueRef) -> mlir_sys::LLVMTypeRef;
+
+        /// Returns the 64-bit element count of an `LLVMArrayTypeKind` `LLVMTypeRef`.
+        pub(super) fn LLVMGetArrayLength2(ArrayTy: mlir_sys::LLVMTypeRef) -> u64;
+
+        /// Returns the initializer constant of `GlobalVar`, or `NULL` if uninitialized.
+        pub(super) fn LLVMGetInitializer(GlobalVar: LLVMValueRef) -> LLVMValueRef;
+
+        /// Extracts constant element `Idx` from an aggregate constant (`ConstantArray` / `ConstantDataArray`).
+        pub(super) fn LLVMGetAggregateElement(C: LLVMValueRef, Idx: c_uint) -> LLVMValueRef;
+
+        /// Downcasts `Val` to a `ConstantInt` (`NULL` if `Val` is not a `ConstantInt`).
+        pub(super) fn LLVMIsAConstantInt(Val: LLVMValueRef) -> LLVMValueRef;
+
+        /// Returns the zero-extended 64-bit integer value of `ConstantVal`.
+        pub(super) fn LLVMConstIntGetZExtValue(ConstantVal: LLVMValueRef) -> u64;
+
         /// Attaches a target-dependent string attribute (`"frame-pointer"="all"`) to `Fn`.
         pub(super) fn LLVMAddTargetDependentFunctionAttr(
             Fn: LLVMValueRef,

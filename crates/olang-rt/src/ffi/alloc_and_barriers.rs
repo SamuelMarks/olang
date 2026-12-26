@@ -907,10 +907,9 @@ pub unsafe extern "C" fn caml_copy_int32(i: i32) -> CamlValue {
         memprof::MemprofAllocSource::Custom,
     );
     let ptr = ptr::with_exposed_provenance_mut::<u64>(usize::try_from(blk.raw()).unwrap_or(0));
-    // SAFETY: `blk` has 2 words; word 0 holds `&INT32_CUSTOM_OPS` and word 1 holds the `i32` payload.
+    // SAFETY: `blk` has 2 words; word 0 holds `&INT32_CUSTOM_OPS` and word 1 holds sign-extended `i32`.
     unsafe {
-        ptr.add(1).write(0);
-        ptr.add(1).cast::<i32>().write_unaligned(i);
+        ptr.add(1).write(i64::from(i).cast_unsigned());
     }
     to_c_val(blk)
 }

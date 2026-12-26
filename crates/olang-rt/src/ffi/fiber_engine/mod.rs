@@ -427,6 +427,9 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
         };
         let align = guard_bytes.max(4096);
         let total_bytes = usable_bytes.saturating_add(guard_bytes);
+        #[cfg(target_family = "wasm")]
+        let arena = self.memory.reserve_arena(total_bytes, align)?;
+        #[cfg(not(target_family = "wasm"))]
         let arena = self.memory.allocate_arena(total_bytes, align)?;
         set_guard_page_protection(arena, guard_bytes, &GuardPageAccess::NoAccess);
         let usable_base_addr = arena

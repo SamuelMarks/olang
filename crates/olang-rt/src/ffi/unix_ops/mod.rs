@@ -284,7 +284,7 @@ pub fn format_ocaml_int_spec(fmt_s: &str, n: i64, bit_width: u32) -> String {
 #[must_use]
 pub fn format_ocaml_float_spec(fmt_s: &str, x: f64) -> String {
     let spec = ParsedNumericSpec::parse(fmt_s, 'g');
-    let upper = matches!(spec.conv, 'E' | 'F' | 'G' | 'H');
+    let upper = matches!(spec.conv, 'E'..='H');
     let alt = spec.has(SPEC_FLAG_ALT);
     if !x.is_finite() {
         let pfx = if x.is_nan() {

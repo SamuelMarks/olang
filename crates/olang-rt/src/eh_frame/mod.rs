@@ -231,11 +231,121 @@ fn read_fixed_bytes<const N: usize>(bytes: &[u8], cursor: &mut usize) -> Option<
     Some(out)
 }
 
-/// Reads a `DW_EH_PE_*`-encoded raw signed/unsigned delta from `bytes[*cursor..]`.
+/// Fixed-width integer byte order inside `.eh_frame` and `.eh_frame_hdr` sections.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EhEndian {
+    /// Little-endian (`x86_64`, `aarch64`, `riscv64`, `powerpc64le`).
+    Little,
+    /// Big-endian (`s390x`).
+    Big,
+}
+
+impl EhEndian {
+    /// Auto-detects [`EhEndian`] from a 4-byte CIE or FDE `length` word (`1 <= length < 16 MiB`).
+    ///
+    /// # Arguments
+    /// * `len_bytes` - 4-byte CIE/FDE `length` header field.
+    ///
+    /// # Returns
+    /// [`EhEndian::Big`] when big-endian interpretation yields a smaller non-zero record length, else [`EhEndian::Little`].
+    #[must_use]
+    pub const fn from_record_len_bytes(len_bytes: [u8; 4]) -> Self {
+        let le = u32::from_le_bytes(len_bytes);
+        let be = u32::from_be_bytes(len_bytes);
+        if be < le { Self::Big } else { Self::Little }
+    }
+
+    /// Decodes a 2-byte `u16` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 2-byte input array.
+    ///
+    /// # Returns
+    /// Decoded `u16`.
+    const fn read_u16(self, b: [u8; 2]) -> u16 {
+        match self {
+            Self::Little => u16::from_le_bytes(b),
+            Self::Big => u16::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes a 2-byte `i16` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 2-byte input array.
+    ///
+    /// # Returns
+    /// Decoded `i16`.
+    const fn read_i16(self, b: [u8; 2]) -> i16 {
+        match self {
+            Self::Little => i16::from_le_bytes(b),
+            Self::Big => i16::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes a 4-byte `u32` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 4-byte input array.
+    ///
+    /// # Returns
+    /// Decoded `u32`.
+    const fn read_u32(self, b: [u8; 4]) -> u32 {
+        match self {
+            Self::Little => u32::from_le_bytes(b),
+            Self::Big => u32::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes a 4-byte `i32` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 4-byte input array.
+    ///
+    /// # Returns
+    /// Decoded `i32`.
+    const fn read_i32(self, b: [u8; 4]) -> i32 {
+        match self {
+            Self::Little => i32::from_le_bytes(b),
+            Self::Big => i32::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes an 8-byte `u64` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 8-byte input array.
+    ///
+    /// # Returns
+    /// Decoded `u64`.
+    const fn read_u64(self, b: [u8; 8]) -> u64 {
+        match self {
+            Self::Little => u64::from_le_bytes(b),
+            Self::Big => u64::from_be_bytes(b),
+        }
+    }
+
+    /// Decodes an 8-byte `i64` in `self`'s byte order.
+    ///
+    /// # Arguments
+    /// * `b` - 8-byte input array.
+    ///
+    /// # Returns
+    /// Decoded `i64`.
+    const fn read_i64(self, b: [u8; 8]) -> i64 {
+        match self {
+            Self::Little => i64::from_le_bytes(b),
+            Self::Big => i64::from_be_bytes(b),
+        }
+    }
+}
+
+/// Reads a `DW_EH_PE_*`-encoded raw signed/unsigned delta from `bytes[*cursor..]` in `endian`.
 ///
 /// # Arguments
 /// * `fmt` - Low nibble `enc & 0x0f` format code.
 /// * `is_relative` - `true` when `(enc & 0x70) != 0` (`DW_EH_PE_absptr` is signed `intptr_t`).
+/// * `endian` - Section [`EhEndian`].
 /// * `bytes` - Source byte slice.
 /// * `cursor` - Mutable byte offset.
 ///
@@ -244,28 +354,63 @@ fn read_fixed_bytes<const N: usize>(bytes: &[u8], cursor: &mut usize) -> Option<
 fn decode_eh_raw_value(
     fmt: u8,
     is_relative: bool,
+    endian: EhEndian,
     bytes: &[u8],
     cursor: &mut usize,
 ) -> Option<i128> {
     match fmt {
         0x00 if is_relative => {
-            read_fixed_bytes::<8>(bytes, cursor).map(|b| i128::from(i64::from_le_bytes(b)))
+            read_fixed_bytes::<8>(bytes, cursor).map(|b| i128::from(endian.read_i64(b)))
         }
-        0x00 | 0x04 => {
-            read_fixed_bytes::<8>(bytes, cursor).map(|b| i128::from(u64::from_le_bytes(b)))
-        }
+        0x00 | 0x04 => read_fixed_bytes::<8>(bytes, cursor).map(|b| i128::from(endian.read_u64(b))),
         0x01 => read_uleb128(bytes, cursor).map(i128::from),
-        0x02 => read_fixed_bytes::<2>(bytes, cursor).map(|b| i128::from(u16::from_le_bytes(b))),
-        0x03 => read_fixed_bytes::<4>(bytes, cursor).map(|b| i128::from(u32::from_le_bytes(b))),
+        0x02 => read_fixed_bytes::<2>(bytes, cursor).map(|b| i128::from(endian.read_u16(b))),
+        0x03 => read_fixed_bytes::<4>(bytes, cursor).map(|b| i128::from(endian.read_u32(b))),
         0x09 => read_sleb128(bytes, cursor).map(i128::from),
-        0x0a => read_fixed_bytes::<2>(bytes, cursor).map(|b| i128::from(i16::from_le_bytes(b))),
-        0x0b => read_fixed_bytes::<4>(bytes, cursor).map(|b| i128::from(i32::from_le_bytes(b))),
-        0x0c => read_fixed_bytes::<8>(bytes, cursor).map(|b| i128::from(i64::from_le_bytes(b))),
+        0x0a => read_fixed_bytes::<2>(bytes, cursor).map(|b| i128::from(endian.read_i16(b))),
+        0x0b => read_fixed_bytes::<4>(bytes, cursor).map(|b| i128::from(endian.read_i32(b))),
+        0x0c => read_fixed_bytes::<8>(bytes, cursor).map(|b| i128::from(endian.read_i64(b))),
         _ => None,
     }
 }
 
-/// Decodes a `DW_EH_PE_*` pointer or address-range value from `bytes[*cursor..]`.
+/// Decodes a `DW_EH_PE_*` pointer or address-range value from `bytes[*cursor..]` in `endian`.
+///
+/// # Arguments
+/// * `enc` - `DW_EH_PE_*` encoding byte (`0xff` = omitted).
+/// * `endian` - Section [`EhEndian`].
+/// * `bytes` - Slice containing the encoded value.
+/// * `cursor` - Mutable byte offset inside `bytes`.
+/// * `slice_base_vaddr` - Virtual address of `bytes[0]` (used for `DW_EH_PE_pcrel`).
+/// * `datarel_base` - Base virtual address for `DW_EH_PE_datarel` (`.eh_frame_hdr` start).
+///
+/// # Returns
+/// `Some(u64)` resolved virtual address (or size delta when `rel_mode == 0`), else `None`.
+#[must_use]
+pub fn decode_eh_pointer_endian(
+    enc: u8,
+    endian: EhEndian,
+    bytes: &[u8],
+    cursor: &mut usize,
+    slice_base_vaddr: usize,
+    datarel_base: usize,
+) -> Option<u64> {
+    if enc == 0xff {
+        return None;
+    }
+    let field_vaddr = slice_base_vaddr.saturating_add(*cursor);
+    let rel_mode = enc & 0x70;
+    let delta = decode_eh_raw_value(enc & 0x0f, rel_mode != 0, endian, bytes, cursor)?;
+    let base: i128 = match rel_mode {
+        0x00 => 0,
+        0x10 => usize_to_i128(field_vaddr),
+        0x30 => usize_to_i128(datarel_base),
+        _ => return None,
+    };
+    u64::try_from(base.saturating_add(delta)).ok()
+}
+
+/// Decodes a little-endian `DW_EH_PE_*` pointer or address-range value from `bytes[*cursor..]`.
 ///
 /// # Arguments
 /// * `enc` - `DW_EH_PE_*` encoding byte (`0xff` = omitted).
@@ -284,47 +429,48 @@ pub fn decode_eh_pointer(
     slice_base_vaddr: usize,
     datarel_base: usize,
 ) -> Option<u64> {
-    if enc == 0xff {
-        return None;
-    }
-    let field_vaddr = slice_base_vaddr.saturating_add(*cursor);
-    let rel_mode = enc & 0x70;
-    let delta = decode_eh_raw_value(enc & 0x0f, rel_mode != 0, bytes, cursor)?;
-    let base: i128 = match rel_mode {
-        0x00 => 0,
-        0x10 => usize_to_i128(field_vaddr),
-        0x30 => usize_to_i128(datarel_base),
-        _ => return None,
-    };
-    u64::try_from(base.saturating_add(delta)).ok()
+    decode_eh_pointer_endian(
+        enc,
+        EhEndian::Little,
+        bytes,
+        cursor,
+        slice_base_vaddr,
+        datarel_base,
+    )
 }
 
-/// Binary-searches a module's `.eh_frame_hdr` (`version = 1`) for the FDE covering `lookup_pc`.
+/// Binary-searches a module's `.eh_frame_hdr` (`version = 1`) in `endian` for the FDE covering `lookup_pc`.
 ///
 /// # Arguments
 /// * `module` - [`EhFrameModule`] with `PT_GNU_EH_FRAME` bytes.
 /// * `lookup_pc` - Instruction virtual address to locate.
+/// * `endian` - Candidate [`EhEndian`] byte order.
 ///
 /// # Returns
-/// `Some(fde_vaddr)` of the candidate FDE with greatest `initial_pc <= lookup_pc`, or `None`.
-#[must_use]
-pub fn lookup_fde_vaddr_in_hdr(module: &EhFrameModule<'_>, lookup_pc: u64) -> Option<usize> {
+/// `Some(fde_vaddr)` when `module.hdr_bytes` decodes validly under `endian` and resolves to a mapped FDE.
+fn lookup_fde_vaddr_in_hdr_endian(
+    module: &EhFrameModule<'_>,
+    lookup_pc: u64,
+    endian: EhEndian,
+) -> Option<usize> {
     let &[ver, eh_ptr_enc, fde_cnt_enc, tbl_enc] = module.hdr_bytes.first_chunk::<4>()?;
     if ver != 1 || tbl_enc != 0x3b {
         return None;
     }
     let mut cur = 4_usize;
     if eh_ptr_enc != 0xff {
-        let _ = decode_eh_pointer(
+        let _ = decode_eh_pointer_endian(
             eh_ptr_enc,
+            endian,
             module.hdr_bytes,
             &mut cur,
             module.hdr_base_addr,
             module.hdr_base_addr,
         )?;
     }
-    let fde_count = u64_to_usize(decode_eh_pointer(
+    let fde_count = u64_to_usize(decode_eh_pointer_endian(
         fde_cnt_enc,
+        endian,
         module.hdr_bytes,
         &mut cur,
         module.hdr_base_addr,
@@ -337,17 +483,33 @@ pub fn lookup_fde_vaddr_in_hdr(module: &EhFrameModule<'_>, lookup_pc: u64) -> Op
     let lookup_i128 = i128::from(lookup_pc);
     let split_idx = entries.partition_point(|pair| {
         let &[p0, p1, p2, p3, ..] = pair;
-        let pc_rel = i128::from(i32::from_le_bytes([p0, p1, p2, p3]));
+        let pc_rel = i128::from(endian.read_i32([p0, p1, p2, p3]));
         hdr_base_i128.saturating_add(pc_rel) <= lookup_i128
     });
     let &[.., f0, f1, f2, f3] = entries.iter().take(split_idx).next_back()?;
-    let fde_rel = i128::from(i32::from_le_bytes([f0, f1, f2, f3]));
+    let fde_rel = i128::from(endian.read_i32([f0, f1, f2, f3]));
     usize::try_from(hdr_base_i128.saturating_add(fde_rel)).ok()
+}
+
+/// Binary-searches a module's `.eh_frame_hdr` (`version = 1`, little- or big-endian) for the FDE covering `lookup_pc`.
+///
+/// # Arguments
+/// * `module` - [`EhFrameModule`] with `PT_GNU_EH_FRAME` bytes.
+/// * `lookup_pc` - Instruction virtual address to locate.
+///
+/// # Returns
+/// `Some(fde_vaddr)` of the candidate FDE with greatest `initial_pc <= lookup_pc`, or `None`.
+#[must_use]
+pub fn lookup_fde_vaddr_in_hdr(module: &EhFrameModule<'_>, lookup_pc: u64) -> Option<usize> {
+    lookup_fde_vaddr_in_hdr_endian(module, lookup_pc, EhEndian::Little)
+        .or_else(|| lookup_fde_vaddr_in_hdr_endian(module, lookup_pc, EhEndian::Big))
 }
 
 /// Parsed Common Information Entry (`CIE`) parameters governing its referencing FDEs.
 #[derive(Clone, Copy, Debug)]
 struct ParsedCie<'a> {
+    /// Section fixed-width integer byte order (`Little` or `Big`).
+    endian: EhEndian,
     /// Code alignment factor multiplied onto `DW_CFA_advance_loc*` operands.
     code_align: u64,
     /// Signed data alignment factor multiplied onto `DW_CFA_offset*` operands.
@@ -369,14 +531,19 @@ struct ParsedCie<'a> {
 /// # Arguments
 /// * `module` - Enclosing [`EhFrameModule`].
 /// * `cie_vaddr` - Virtual address of the CIE's 4-byte `length` field.
+/// * `endian` - Section [`EhEndian`] detected from the referencing FDE/CIE record length.
 ///
 /// # Returns
 /// `Some(ParsedCie)` when valid, or `None` on malformed/unsupported CIE layout.
-fn parse_cie<'a>(module: &EhFrameModule<'a>, cie_vaddr: usize) -> Option<ParsedCie<'a>> {
+fn parse_cie<'a>(
+    module: &EhFrameModule<'a>,
+    cie_vaddr: usize,
+    endian: EhEndian,
+) -> Option<ParsedCie<'a>> {
     let raw = module.slice_at(cie_vaddr)?;
     let &[l0, l1, l2, l3, i0, i1, i2, i3] = raw.first_chunk::<8>()?;
-    let body_len = u32_to_usize(u32::from_le_bytes([l0, l1, l2, l3]));
-    let cie_id = u32::from_le_bytes([i0, i1, i2, i3]);
+    let body_len = u32_to_usize(endian.read_u32([l0, l1, l2, l3]));
+    let cie_id = endian.read_u32([i0, i1, i2, i3]);
     if cie_id != 0 {
         return None;
     }
@@ -414,8 +581,9 @@ fn parse_cie<'a>(module: &EhFrameModule<'a>, cie_vaddr: usize) -> Option<ParsedC
                 }
                 b'P' => {
                     let [p_enc] = read_fixed_bytes::<1>(aug_slice, &mut acur)?;
-                    let _ = decode_eh_pointer(
+                    let _ = decode_eh_pointer_endian(
                         p_enc,
+                        endian,
                         aug_slice,
                         &mut acur,
                         aug_base_vaddr,
@@ -436,6 +604,7 @@ fn parse_cie<'a>(module: &EhFrameModule<'a>, cie_vaddr: usize) -> Option<ParsedC
     };
     let (_, initial_insns) = body.split_at(cur);
     Some(ParsedCie {
+        endian,
         code_align,
         data_align,
         ra_reg,
@@ -552,8 +721,9 @@ fn step_cfa_loc_or_state_op(
     match op {
         0x00 => {}
         0x01 => {
-            *cur_pc = decode_eh_pointer(
+            *cur_pc = decode_eh_pointer_endian(
                 env.cie.fde_ptr_enc,
+                env.cie.endian,
                 insns,
                 cur,
                 env.insns_vaddr,
@@ -566,12 +736,12 @@ fn step_cfa_loc_or_state_op(
         }
         0x03 => {
             let b = read_fixed_bytes::<2>(insns, cur)?;
-            let d = u64::from(u16::from_le_bytes(b));
+            let d = u64::from(env.cie.endian.read_u16(b));
             *cur_pc = cur_pc.saturating_add(d.saturating_mul(env.cie.code_align));
         }
         0x04 => {
             let b = read_fixed_bytes::<4>(insns, cur)?;
-            let d = u64::from(u32::from_le_bytes(b));
+            let d = u64::from(env.cie.endian.read_u32(b));
             *cur_pc = cur_pc.saturating_add(d.saturating_mul(env.cie.code_align));
         }
         0x0a => stack.push(*row),
@@ -872,25 +1042,27 @@ pub fn unwind_one_fde_at_vaddr(
 ) -> Option<UnwoundFrame> {
     let fde_raw = module.slice_at(fde_vaddr)?;
     let &[l0, l1, l2, l3, c0, c1, c2, c3] = fde_raw.first_chunk::<8>()?;
-    let body_len = u32_to_usize(u32::from_le_bytes([l0, l1, l2, l3]));
-    let cie_delta = u32_to_usize(u32::from_le_bytes([c0, c1, c2, c3]));
+    let endian = EhEndian::from_record_len_bytes([l0, l1, l2, l3]);
+    let body_len = u32_to_usize(endian.read_u32([l0, l1, l2, l3]));
+    let cie_delta = u32_to_usize(endian.read_u32([c0, c1, c2, c3]));
     if body_len < 8 || cie_delta == 0 {
         return None;
     }
     let fde_bytes = fde_raw.get(..4_usize.saturating_add(body_len))?;
     let cie_vaddr = fde_vaddr.saturating_add(4).checked_sub(cie_delta)?;
-    let cie = parse_cie(module, cie_vaddr)?;
+    let cie = parse_cie(module, cie_vaddr, endian)?;
 
     let mut cur = 8_usize;
-    let init_loc = decode_eh_pointer(
+    let init_loc = decode_eh_pointer_endian(
         cie.fde_ptr_enc,
+        endian,
         fde_bytes,
         &mut cur,
         fde_vaddr,
         module.hdr_base_addr,
     )?;
     let range_enc = cie.fde_ptr_enc & 0x0f;
-    let addr_range = decode_eh_pointer(range_enc, fde_bytes, &mut cur, 0, 0)?;
+    let addr_range = decode_eh_pointer_endian(range_enc, endian, fde_bytes, &mut cur, 0, 0)?;
     if lookup_pc < init_loc || lookup_pc >= init_loc.saturating_add(addr_range) {
         return None;
     }

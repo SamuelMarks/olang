@@ -193,6 +193,25 @@ static NATIVEINT_FIXED_LEN: CustomFixedLength = CustomFixedLength {
     bsize_64: 8,
 };
 
+/// Reads the signed 32-bit integer payload from the low-order 32 bits of `Field(v, 1)` in a
+/// 2-word `Custom_tag` (`"_i"`) block identically across little-endian and big-endian hosts.
+///
+/// # Arguments
+/// * `block_field0_ptr` - Non-null pointer to `Field(v, 0)` of a live `int32` `Custom_tag` block.
+///
+/// # Returns
+/// Extracted signed 32-bit integer payload.
+///
+/// # Safety
+/// Caller must ensure `block_field0_ptr` points to field 0 of a readable `>= 2`-word `Custom_tag` block.
+#[must_use]
+pub(crate) const unsafe fn read_boxed_int32_payload(block_field0_ptr: *const u64) -> i32 {
+    // SAFETY: Caller guarantees `block_field0_ptr.add(1)` is a readable 8-byte payload word.
+    let word = unsafe { block_field0_ptr.add(1).read_unaligned() };
+    let [b0, b1, b2, b3, ..] = word.to_le_bytes();
+    i32::from_le_bytes([b0, b1, b2, b3])
+}
+
 /// Structural comparison hook for `_i` boxed `int32` custom blocks.
 ///
 /// # Arguments
@@ -207,10 +226,10 @@ static NATIVEINT_FIXED_LEN: CustomFixedLength = CustomFixedLength {
 unsafe extern "C" fn custom_int32_compare(v1: i64, v2: i64) -> i32 {
     let p1 = AbiPtr64::<u64>::from_raw_u64(v1.cast_unsigned()).as_const_ptr();
     let p2 = AbiPtr64::<u64>::from_raw_u64(v2.cast_unsigned()).as_const_ptr();
-    // SAFETY: Payload starts at `Field(v, 1)`.
-    let a = unsafe { p1.add(1).cast::<i32>().read_unaligned() };
-    // SAFETY: Payload starts at `Field(v, 1)`.
-    let b = unsafe { p2.add(1).cast::<i32>().read_unaligned() };
+    // SAFETY: Payload lives in the low-order 32 bits of `Field(v, 1)`.
+    let a = unsafe { read_boxed_int32_payload(p1) };
+    // SAFETY: Payload lives in the low-order 32 bits of `Field(v, 1)`.
+    let b = unsafe { read_boxed_int32_payload(p2) };
     match a.cmp(&b) {
         core::cmp::Ordering::Less => -1,
         core::cmp::Ordering::Equal => 0,
@@ -230,8 +249,8 @@ unsafe extern "C" fn custom_int32_compare(v1: i64, v2: i64) -> i32 {
 /// Caller must pass a valid live 2-word `Custom_tag` `int32` block.
 unsafe extern "C" fn custom_int32_hash(v: i64) -> i64 {
     let p = AbiPtr64::<u64>::from_raw_u64(v.cast_unsigned()).as_const_ptr();
-    // SAFETY: Payload starts at `Field(v, 1)`.
-    let n = unsafe { p.add(1).cast::<i32>().read_unaligned() };
+    // SAFETY: Payload lives in the low-order 32 bits of `Field(v, 1)`.
+    let n = unsafe { read_boxed_int32_payload(p) };
     i64::from(n)
 }
 
@@ -336,10 +355,9 @@ pub fn alloc_boxed_int32<M: OsMemoryPort>(
     let ops_word = u64::try_from((&raw const INT32_CUSTOM_OPS).addr()).unwrap_or(0);
     let blk = heap.alloc_shr(two, BlockTag::Custom, ops_word, None)?;
     let ptr = blk.as_block_ptr()?;
-    // SAFETY: `blk` is a freshly allocated 2-word `Custom_tag` block; word 1 holds the 4-byte `i32` payload.
+    // SAFETY: `blk` is a freshly allocated 2-word `Custom_tag` block; word 1 stores sign-extended `i32`.
     unsafe {
-        ptr.add(1).write(0);
-        ptr.add(1).cast::<i32>().write_unaligned(val);
+        ptr.add(1).write(i64::from(val).cast_unsigned());
     }
     Ok(blk)
 }

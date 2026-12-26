@@ -5,7 +5,9 @@
 use super::p2c_macho_and_win64_unwind::{
     build_regular_unwind_info, build_synthetic_macho64_header, ensure, put_bytes, set_u64,
 };
-use olang_error::{OlangError, OlangResult};
+#[cfg(unix)]
+use olang_error::OlangError;
+use olang_error::OlangResult;
 use olang_rt::arch::{
     MachineContext, lookup_paused_context_mut_addr_by_sp, record_paused_context_with_ptr_for_sp,
     remove_paused_context_for_sp,
@@ -53,7 +55,7 @@ fn build_ppc64le_eh_frame_bytes() -> Vec<u8> {
 /// is traced and relocated in place via `EhFrameUnwindCursor::with_paused_mc_addr`.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `MachineContext.words[2]` is not updated to the relocated heap address.
+/// Returns [`olang_error::OlangError`] if `MachineContext.words[2]` is not updated to the relocated heap address.
 #[test]
 fn ppc64le_suspended_fiber_machine_context_csr_root_relocates_in_place() -> OlangResult<()> {
     let mut stack_words = vec![0_u64; 32];
@@ -207,7 +209,7 @@ unsafe extern "C" fn raising_entry_with_registered_backtrace(
 /// Verifies `olang_rt_run_main` formats and prints the captured backtrace on uncaught exceptions when `b=1`.
 ///
 /// # Errors
-/// Returns [`OlangError`] if `olang_rt_run_main` does not exit with status `2`.
+/// Returns [`olang_error::OlangError`] if `olang_rt_run_main` does not exit with status `2`.
 pub(super) fn uncaught_exception_prints_symbolized_backtrace_under_b_equals_1() -> OlangResult<()> {
     // SAFETY: `raising_entry_with_registered_backtrace` raises into `olang_rt_run_main`'s top-level trap.
     let rc = unsafe {
@@ -334,7 +336,7 @@ extern "C" fn child_holding_young_in_hardware_csr(
 /// hardware CSR (`x21` / `r14`) is traced and relocated across minor GC and evacuating `Gc.compact`.
 ///
 /// # Errors
-/// Returns [`OlangError`] if the relocated CSR block loses its payload across minor + compacting GC.
+/// Returns [`olang_error::OlangError`] if the relocated CSR block loses its payload across minor + compacting GC.
 pub(super) fn live_hardware_csr_relocated_across_perform_minor_gc_and_compaction() -> OlangResult<()>
 {
     // SAFETY: Exercising fiber `runstack` -> `perform` -> `caml_gc_minor` -> `caml_gc_compaction` -> `resume`.
@@ -370,7 +372,7 @@ pub(super) fn live_hardware_csr_relocated_across_perform_minor_gc_and_compaction
 /// `macho_unwind_module_from_raw_header` guards, and Unix `Dynlink` `__olang_backtrace_sites` + `olang_plugin_init`.
 ///
 /// # Errors
-/// Returns [`OlangError`] if live stack unwinding or `Dynlink` registration fails.
+/// Returns [`olang_error::OlangError`] if live stack unwinding or `Dynlink` registration fails.
 pub(super) fn live_host_stack_unwinder_and_dynlink_backtrace_plugin_covered() -> OlangResult<()> {
     let blank_page = [0_u8; 4096];
     let mut no_uw_macho = [0_u8; 4096];
@@ -470,7 +472,7 @@ pub(super) fn live_host_stack_unwinder_and_dynlink_backtrace_plugin_covered() ->
 /// Verifies remaining Mach-O section and `MachoCompactUnwindCursor` edge branches.
 ///
 /// # Errors
-/// Returns [`OlangError`] if any Mach-O edge-branch check fails.
+/// Returns [`olang_error::OlangError`] if any Mach-O edge-branch check fails.
 #[test]
 fn remaining_macho_section_and_cursor_edge_branches_covered() -> OlangResult<()> {
     let mut trunc_seg = vec![0_u8; 48];
@@ -723,7 +725,7 @@ fn build_sp_derived_stackmap_v3(ret_pc: u64, sp_reg: u16) -> Vec<u8> {
 /// interior (`x22`/`r15`) CSR pointers in a suspended fiber via `.llvm_stackmaps` v3.
 ///
 /// # Errors
-/// Returns [`OlangError`] if parallel STW minor GC fails to relocate the derived CSR pair.
+/// Returns [`olang_error::OlangError`] if parallel STW minor GC fails to relocate the derived CSR pair.
 fn run_parallel_minor_gc_derived_csr_check() -> OlangResult<()> {
     let gate = std::sync::Arc::new(std::sync::Barrier::new(2));
     let g2 = std::sync::Arc::clone(&gate);
@@ -780,7 +782,7 @@ fn run_parallel_minor_gc_derived_csr_check() -> OlangResult<()> {
 /// [`MachoCompactUnwindCursor::with_fp_record_fallback`] cursor stepping.
 ///
 /// # Errors
-/// Returns [`OlangError`] if cursor bridging or unmapped/zero-PC filtering fails.
+/// Returns [`olang_error::OlangError`] if cursor bridging or unmapped/zero-PC filtering fails.
 #[test]
 fn eh_and_macho_cursors_bridge_mapped_tableless_frames_via_fp_fallback() -> OlangResult<()> {
     let read_map = |addr: usize| -> Option<u64> {
@@ -858,7 +860,7 @@ fn eh_and_macho_cursors_bridge_mapped_tableless_frames_via_fp_fallback() -> Olan
 /// Executes all `p2c_live_csr_gc_relocation` test stages sequentially on the active test thread.
 ///
 /// # Errors
-/// Returns [`OlangError`] if any sub-test fails.
+/// Returns [`olang_error::OlangError`] if any sub-test fails.
 pub(super) fn run_p2c_live_ffi_csr_relocation_stages() -> OlangResult<()> {
     uncaught_exception_prints_symbolized_backtrace_under_b_equals_1()?;
     live_hardware_csr_relocated_across_perform_minor_gc_and_compaction()?;

@@ -391,7 +391,12 @@ enum AsyncifySlotPhase {
     Suspended,
 }
 
-/// Byte capacity (`64 KiB`) of the lazily allocated root-domain `Asyncify` fallback unwind buffer.
+/// Byte capacity (`8 MiB`) of the lazily allocated root-domain `Asyncify` unwind buffer on `WebAssembly`.
+#[cfg(target_family = "wasm")]
+const ROOT_UNWIND_BUF_BYTES: usize = 8 * 1024 * 1024;
+
+/// Byte capacity (`64 KiB`) of the lazily allocated root-domain `Asyncify` fallback unwind buffer in host simulations.
+#[cfg(not(target_family = "wasm"))]
 const ROOT_UNWIND_BUF_BYTES: usize = 65_536;
 
 /// Number of 16-byte [`RootAlignedChunk`] elements in a root-domain `Asyncify` fallback unwind buffer.

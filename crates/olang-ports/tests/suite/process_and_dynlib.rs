@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use olang_error::{OlangError, OlangResult};
+#[cfg(windows)]
+use olang_ports::process::merge_essential_host_env;
 use olang_ports::process::{
     CommandOutput, CommandSpec, JobHandle, JobObjectApi, OSProcessRunner, ProcessPort,
     RecordedProcessRunner, ScopedJobTree,

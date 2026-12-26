@@ -582,7 +582,7 @@ fn obj_add_offset_impl(params: &[i64]) -> i64 {
     } else {
         let cptr = or_raise_invalid_arg(ofs_arg.as_block_ptr());
         // SAFETY: `ofs_arg` is a 2-word boxed `Int32` (`"_i"`) custom block per `stdlib/obj.ml`.
-        i64::from(unsafe { cptr.add(1).cast::<i32>().read_unaligned() })
+        i64::from(unsafe { crate::marshal::read_boxed_int32_payload(cptr) })
     };
     if byte_ofs == 0 {
         return blk.raw().cast_signed();

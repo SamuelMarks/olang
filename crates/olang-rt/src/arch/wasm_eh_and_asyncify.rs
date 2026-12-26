@@ -146,31 +146,66 @@ pub extern "C" fn olang_rt_register_wasm_sp_hooks(
     guard.set_sp_hook = set_sp;
 }
 
-/// Reads the `WebAssembly` linear shadow-stack pointer via the registered hook (`0` if absent).
-///
-/// # Returns
-/// Current linear shadow-stack address, or `0` when no hook is registered.
-#[must_use]
-pub fn wasm_get_shadow_sp() -> usize {
-    // SAFETY: Registered `__olang_wasm_get_sp` reads `global.get __stack_pointer` without side effects.
-    wasm_eh_hooks_snapshot()
-        .get_sp_hook
-        .map_or(0, |hook| unsafe { hook() })
+#[cfg(target_family = "wasm")]
+unsafe extern "C" {
+    /// Direct inline-assembly reader for `global.get __stack_pointer` defined in `olang_startup.o`.
+    fn __olang_wasm_get_sp() -> usize;
+    /// Direct inline-assembly writer for `global.set __stack_pointer` defined in `olang_startup.o`.
+    fn __olang_wasm_set_sp(new_sp: usize);
 }
 
-/// Updates the `WebAssembly` linear shadow-stack pointer via the registered hook when non-zero.
+/// Reads the `WebAssembly` linear shadow-stack pointer (`__stack_pointer`).
+///
+/// On `WebAssembly` targets, invokes `@__olang_wasm_get_sp` directly without allocating a shadow
+/// stack frame or `call_indirect`. On host targets, delegates to the registered [`WasmGetSpHook`].
+///
+/// # Returns
+/// Current linear shadow-stack address, or `0` on host targets when no hook is registered.
+#[must_use]
+#[inline(never)]
+pub fn wasm_get_shadow_sp() -> usize {
+    #[cfg(target_family = "wasm")]
+    {
+        // SAFETY: `__olang_wasm_get_sp` executes `global.get __stack_pointer` with zero stack frame.
+        unsafe { __olang_wasm_get_sp() }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        // SAFETY: Registered host simulation hook reads simulated `__stack_pointer` without side effects.
+        wasm_eh_hooks_snapshot()
+            .get_sp_hook
+            .map_or(0, |hook| unsafe { hook() })
+    }
+}
+
+/// Updates the `WebAssembly` linear shadow-stack pointer (`__stack_pointer`) when `new_sp != 0`.
+///
+/// On `WebAssembly` targets, invokes `@__olang_wasm_set_sp` directly in a zero-stack-frame leaf
+/// function so no epilogue restores the caller's previous `__stack_pointer` and `Binaryen`
+/// `--asyncify` sees no `call_indirect`. On host targets, delegates to [`WasmSetSpHook`].
 ///
 /// # Arguments
 /// * `new_sp` - Target linear shadow-stack address (`0` leaves `__stack_pointer` unchanged).
 ///
 /// # Safety
 /// Caller must ensure non-zero `new_sp` points to a valid writable linear shadow-stack region.
+#[inline(never)]
 pub unsafe fn wasm_set_shadow_sp(new_sp: usize) {
-    if new_sp != 0
-        && let Some(hook) = wasm_eh_hooks_snapshot().set_sp_hook
+    #[cfg(target_family = "wasm")]
     {
-        // SAFETY: Caller guarantees non-zero `new_sp` is a valid linear shadow-stack pointer.
-        unsafe { hook(new_sp) };
+        if new_sp != 0 {
+            // SAFETY: Zero-frame direct call to `__olang_wasm_set_sp` (`global.set __stack_pointer`).
+            unsafe { __olang_wasm_set_sp(new_sp) };
+        }
+    }
+    #[cfg(not(target_family = "wasm"))]
+    {
+        if new_sp != 0
+            && let Some(hook) = wasm_eh_hooks_snapshot().set_sp_hook
+        {
+            // SAFETY: Caller guarantees non-zero `new_sp` is a valid linear shadow-stack pointer.
+            unsafe { hook(new_sp) };
+        }
     }
 }
 

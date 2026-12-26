@@ -864,8 +864,9 @@ unsafe fn drive_wasm_main_with_asyncify(
             }
         }
     }
-    // SAFETY: Restoring main domain's initial linear shadow-stack pointer before process exit.
+    // SAFETY: Restoring main domain's frame base pointer before LLVM's epilogue pops this frame.
     unsafe { crate::arch::wasm_set_shadow_sp(initial_sp) };
+    let _ = core::hint::black_box(&active_ctx);
     outcome
 }
 

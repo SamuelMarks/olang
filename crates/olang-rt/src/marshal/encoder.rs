@@ -306,8 +306,8 @@ unsafe fn encode_custom_block(enc: &mut EncoderState, blk: RuntimeValue) -> Olan
     let id_bytes = unsafe { CStr::from_ptr(id_ptr).to_bytes() };
     match id_bytes {
         b"_i" => {
-            // SAFETY: `_i` stores a 4-byte `i32` at `Field(blk, 1)`.
-            let v = unsafe { ptr.add(1).cast::<i32>().read_unaligned() };
+            // SAFETY: `_i` stores its `i32` payload in the low-order 32 bits of `Field(blk, 1)`.
+            let v = unsafe { super::read_boxed_int32_payload(ptr) };
             enc.payload.push(CODE_CUSTOM_FIXED);
             enc.payload.extend_from_slice(b"_i\0");
             enc.payload.extend_from_slice(&v.to_be_bytes());

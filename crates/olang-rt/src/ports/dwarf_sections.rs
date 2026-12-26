@@ -312,19 +312,33 @@ pub trait DwarfReadPort: Send + Sync {
     fn read_debug_line_sections(&self) -> Vec<DwarfLineSectionPayload>;
 }
 
-/// Extracts `.debug_line` and optional `.debug_line_str` sections from an ELF64, Mach-O 64, or PE32+ file buffer.
+/// 32-byte Microsoft MSF v7.00 `.pdb` superblock signature (`"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0"`).
+pub const MSF7_PDB_MAGIC: &[u8; 32] = b"Microsoft C/C++ MSF 7.00\r\n\x1aDS\0\0\0";
+
+/// Default preferred `OptionalHeader.ImageBase` (`0x1_4000_0000`) of 64-bit Windows PE32+ executables.
+const PE64_DEFAULT_BASE: u64 = 0x0001_4000_0000;
+
+/// Extracts `.debug_line` (or MSF v7.00 `.pdb` `CodeView` payload) and optional `.debug_line_str`
+/// sections from an ELF64, Mach-O 64, PE32+, or MSF v7.00 `.pdb` file buffer.
 ///
 /// # Arguments
-/// * `image_bytes` - Raw executable, object, dSYM, or shared-library file bytes.
+/// * `image_bytes` - Raw executable, object, dSYM, `.pdb`, or shared-library file bytes.
 /// * `vm_slide` - Signed ASLR virtual-memory slide associated with the loaded image.
 ///
 /// # Returns
-/// `Some(DwarfLineSectionPayload)` when a non-empty `.debug_line` / `__debug_line` section is found, else `None`.
+/// `Some(DwarfLineSectionPayload)` when a non-empty `.debug_line` / `__debug_line` / `.pdb` payload is found, else `None`.
 #[must_use]
 pub fn extract_debug_line_sections_from_image_bytes(
     image_bytes: &[u8],
     vm_slide: i64,
 ) -> Option<DwarfLineSectionPayload> {
+    if image_bytes.starts_with(MSF7_PDB_MAGIC) {
+        return (image_bytes.len() >= 56).then(|| DwarfLineSectionPayload {
+            debug_line: image_bytes.to_vec(),
+            debug_line_str: Vec::new(),
+            vm_slide,
+        });
+    }
     if image_bytes.starts_with(b"\x7FELF\x02") {
         return extract_elf64_debug_line_sections(image_bytes, vm_slide);
     }
@@ -385,10 +399,10 @@ fn dwarf_le_u64(buf: &[u8], off: usize) -> u64 {
         .map_or(0, u64::from_le_bytes)
 }
 
-/// Extracts `.debug_line` and `.debug_line_str` from a 64-bit little-endian ELF image buffer.
+/// Extracts `.debug_line` and `.debug_line_str` from a 64-bit little-endian or big-endian ELF image buffer.
 ///
 /// # Arguments
-/// * `bytes` - Raw ELF64 file bytes.
+/// * `bytes` - Raw ELF64 file bytes (`EI_DATA == 1` little-endian or `EI_DATA == 2` big-endian `s390x`).
 /// * `vm_slide` - Signed ASLR VM slide.
 ///
 /// # Returns
@@ -398,32 +412,46 @@ fn extract_elf64_debug_line_sections(
     vm_slide: i64,
 ) -> Option<DwarfLineSectionPayload> {
     let hdr = bytes.first_chunk::<64>()?;
-    if hdr.get(5) != Some(&1) {
-        return None;
-    }
-    let shoff = usize::try_from(dwarf_le_u64(hdr, 40)).unwrap_or(usize::MAX);
-    let shentsize = usize::from(dwarf_le_u16(hdr, 58));
-    let shnum = usize::from(dwarf_le_u16(hdr, 60));
-    let shstrndx = usize::from(dwarf_le_u16(hdr, 62));
+    let is_be = match hdr.get(5).copied() {
+        Some(1) => false,
+        Some(2) => true,
+        _ => return None,
+    };
+    let rd_u16 = |b: &[u8], o: usize| -> u16 {
+        let v = dwarf_le_u16(b, o);
+        if is_be { v.swap_bytes() } else { v }
+    };
+    let rd_u32 = |b: &[u8], o: usize| -> u32 {
+        let v = dwarf_le_u32(b, o);
+        if is_be { v.swap_bytes() } else { v }
+    };
+    let rd_u64 = |b: &[u8], o: usize| -> u64 {
+        let v = dwarf_le_u64(b, o);
+        if is_be { v.swap_bytes() } else { v }
+    };
+    let shoff = usize::try_from(rd_u64(hdr, 40)).unwrap_or(usize::MAX);
+    let shentsize = usize::from(rd_u16(hdr, 58));
+    let shnum = usize::from(rd_u16(hdr, 60));
+    let shstrndx = usize::from(rd_u16(hdr, 62));
     if shentsize < 64 || shnum == 0 || shstrndx >= shnum {
         return None;
     }
     let str_hdr_off = shoff.saturating_add(shstrndx.saturating_mul(shentsize));
     let str_hdr = bytes.get(str_hdr_off..str_hdr_off.saturating_add(64))?;
-    let str_off = usize::try_from(dwarf_le_u64(str_hdr, 24)).unwrap_or(usize::MAX);
-    let str_sz = usize::try_from(dwarf_le_u64(str_hdr, 32)).unwrap_or(usize::MAX);
+    let str_off = usize::try_from(rd_u64(str_hdr, 24)).unwrap_or(usize::MAX);
+    let str_sz = usize::try_from(rd_u64(str_hdr, 32)).unwrap_or(usize::MAX);
     let shstrtab = bytes.get(str_off..str_off.saturating_add(str_sz))?;
     let mut debug_line = Vec::new();
     let mut debug_line_str = Vec::new();
     for idx in 0..shnum {
         let off = shoff.saturating_add(idx.saturating_mul(shentsize));
         let sh = bytes.get(off..off.saturating_add(64))?;
-        let name_off = usize::try_from(dwarf_le_u32(sh, 0)).unwrap_or(usize::MAX);
+        let name_off = usize::try_from(rd_u32(sh, 0)).unwrap_or(usize::MAX);
         let tail = shstrtab.get(name_off..).unwrap_or(&[]);
         let nul = tail.iter().position(|&b| b == 0).unwrap_or(0);
         let name = tail.get(..nul).unwrap_or(&[]);
-        let sec_off = usize::try_from(dwarf_le_u64(sh, 24)).unwrap_or(usize::MAX);
-        let sec_sz = usize::try_from(dwarf_le_u64(sh, 32)).unwrap_or(0);
+        let sec_off = usize::try_from(rd_u64(sh, 24)).unwrap_or(usize::MAX);
+        let sec_sz = usize::try_from(rd_u64(sh, 32)).unwrap_or(0);
         if sec_sz > 0
             && let Some(data) = bytes.get(sec_off..sec_off.saturating_add(sec_sz))
         {
@@ -638,6 +666,122 @@ pub fn macos_dsym_dwarf_path(exe_path: &std::path::Path) -> Option<std::path::Pa
     )
 }
 
+/// Derives the Windows `<stem>.pdb` companion PDB path for `exe_path`.
+///
+/// # Arguments
+/// * `exe_path` - Linked PE executable or DLL path.
+///
+/// # Returns
+/// `Some(pdb_path)` when `exe_path` has a non-empty filename component, else `None`.
+#[must_use]
+pub fn windows_pdb_companion_path(exe_path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let _fname = exe_path.file_name()?;
+    Some(exe_path.with_extension("pdb"))
+}
+
+/// Extracts `(preferred_image_base, pdb_file_path)` from a PE32/PE32+ binary's `IMAGE_DEBUG_TYPE_CODEVIEW`
+/// (`"RSDS"`) debug directory entry.
+///
+/// # Arguments
+/// * `bytes` - Raw PE32 or PE32+ executable/DLL file bytes.
+///
+/// # Returns
+/// `Some((preferred_image_base, rsds_pdb_path))` when a valid `"RSDS"` `CodeView` record is present, else `None`.
+#[must_use]
+pub fn extract_pe_codeview_pdb_target(bytes: &[u8]) -> Option<(u64, std::path::PathBuf)> {
+    if !bytes.starts_with(b"MZ") || bytes.len() < 64 {
+        return None;
+    }
+    let lfanew = usize::try_from(dwarf_le_u32(bytes, 60)).unwrap_or(usize::MAX);
+    if bytes.get(lfanew..lfanew.saturating_add(4)) != Some(b"PE\0\0") {
+        return None;
+    }
+    let coff = bytes.get(lfanew.saturating_add(4)..lfanew.saturating_add(24))?;
+    let nsects = usize::from(dwarf_le_u16(coff, 2));
+    let opt_sz = usize::from(dwarf_le_u16(coff, 16));
+    let opt_base = lfanew.saturating_add(24);
+    let opt = bytes.get(opt_base..opt_base.saturating_add(opt_sz))?;
+    let (pref_base, rva_cnt_off, dbg_dir_off) = match dwarf_le_u16(opt, 0) {
+        0x020B => (dwarf_le_u64(opt, 24), 108_usize, 160_usize),
+        0x010B => (u64::from(dwarf_le_u32(opt, 28)), 92_usize, 144_usize),
+        _ => return None,
+    };
+    if opt.len() < dbg_dir_off.saturating_add(8) || dwarf_le_u32(opt, rva_cnt_off) < 7 {
+        return None;
+    }
+    let dbg_rva = dwarf_le_u32(opt, dbg_dir_off);
+    let dbg_sz = usize::try_from(dwarf_le_u32(opt, dbg_dir_off.saturating_add(4))).unwrap_or(0);
+    if dbg_rva == 0 || dbg_sz < 28 {
+        return None;
+    }
+    let sec_base = opt_base.saturating_add(opt_sz);
+    let sec_bytes = bytes.get(sec_base..sec_base.saturating_add(nsects.saturating_mul(40)))?;
+    let dbg_file_off = sec_bytes.as_chunks::<40>().0.iter().find_map(|sh| {
+        let vsz = dwarf_le_u32(sh, 8);
+        let va = dwarf_le_u32(sh, 12);
+        let rsz = dwarf_le_u32(sh, 16);
+        let roff = dwarf_le_u32(sh, 20);
+        let span = vsz.max(rsz);
+        (dbg_rva >= va && dbg_rva < va.saturating_add(span))
+            .then(|| usize::try_from(roff.saturating_add(dbg_rva.saturating_sub(va))).unwrap_or(0))
+    })?;
+    let dir_slice = bytes.get(dbg_file_off..dbg_file_off.saturating_add(dbg_sz))?;
+    for entry in dir_slice.as_chunks::<28>().0 {
+        let dtype = dwarf_le_u32(entry, 12);
+        let dsz = usize::try_from(dwarf_le_u32(entry, 16)).unwrap_or(0);
+        let ptr_raw = usize::try_from(dwarf_le_u32(entry, 24)).unwrap_or(usize::MAX);
+        if dtype == 2
+            && dsz >= 25
+            && let Some(cv) = bytes.get(ptr_raw..ptr_raw.saturating_add(dsz))
+            && cv.starts_with(b"RSDS")
+        {
+            let path_tail = cv.get(24..).unwrap_or(&[]);
+            let nul = path_tail
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap_or(path_tail.len());
+            let path_str = core::str::from_utf8(path_tail.get(..nul).unwrap_or(&[])).ok()?;
+            if !path_str.is_empty() {
+                return Some((pref_base, std::path::PathBuf::from(path_str)));
+            }
+        }
+    }
+    None
+}
+
+/// Resolves and loads the companion MSF v7.00 `.pdb` payload for a PE32/PE32+ image (`exe_path`, `pe_bytes`),
+/// adjusting `slide` whenever `OptionalHeader.ImageBase` differs from `0x1_4000_0000` (e.g. `Dynlink` DLLs).
+///
+/// # Arguments
+/// * `exe_path` - Filesystem path of the PE executable or DLL.
+/// * `pe_bytes` - Raw file bytes of `exe_path`.
+/// * `slide` - Runtime ASLR slide (`runtime_base - preferred_image_base`).
+///
+/// # Returns
+/// `Some(DwarfLineSectionPayload)` wrapping the MSF v7.00 `.pdb` bytes when found, else `None`.
+#[must_use]
+pub fn resolve_pe_companion_pdb_payload(
+    exe_path: &std::path::Path,
+    pe_bytes: &[u8],
+    slide: i64,
+) -> Option<DwarfLineSectionPayload> {
+    let rsds_opt = extract_pe_codeview_pdb_target(pe_bytes);
+    let pref_base = rsds_opt.as_ref().map_or(PE64_DEFAULT_BASE, |p| p.0);
+    let base_delta = pref_base.wrapping_sub(PE64_DEFAULT_BASE).cast_signed();
+    let adjusted_slide = base_delta.saturating_add(slide);
+
+    if let Some((_, rsds_path)) = rsds_opt
+        && let Ok(pdb_bytes) = std::fs::read(&rsds_path)
+        && let Some(payload) =
+            extract_debug_line_sections_from_image_bytes(&pdb_bytes, adjusted_slide)
+    {
+        return Some(payload);
+    }
+    let fallback_pdb = windows_pdb_companion_path(exe_path)?;
+    let pdb_bytes = std::fs::read(fallback_pdb).ok()?;
+    extract_debug_line_sections_from_image_bytes(&pdb_bytes, adjusted_slide)
+}
+
 /// Appends the current host executable and its companion macOS `.dSYM` DWARF path onto `candidates`.
 ///
 /// # Arguments
@@ -681,10 +825,15 @@ impl DwarfReadPort for HostDwarfReadPort {
         );
         let mut out = Vec::new();
         for (path, slide) in candidates {
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Some(payload) = extract_debug_line_sections_from_image_bytes(&bytes, slide)
-            {
-                out.push(payload);
+            if let Ok(bytes) = std::fs::read(&path) {
+                if let Some(payload) = extract_debug_line_sections_from_image_bytes(&bytes, slide) {
+                    out.push(payload);
+                } else if bytes.starts_with(b"MZ")
+                    && let Some(pdb_payload) =
+                        resolve_pe_companion_pdb_payload(&path, &bytes, slide)
+                {
+                    out.push(pdb_payload);
+                }
             }
         }
         out

@@ -56,7 +56,7 @@ pub(crate) enum OsSignalActionKind {
     Default,
     /// Install `SIG_IGN`.
     Ignore,
-    /// Install [`posix_async_signal_trampoline`].
+    /// Install `posix_async_signal_trampoline`.
     Handle,
 }
 
@@ -1329,8 +1329,8 @@ pub fn probe_posix_altstack_and_sigaction_fallbacks() -> (bool, bool, bool) {
     )
 }
 
-/// Diagnostic certification probe exercising all branches of [`win32_stack_overflow_veh`] and
-/// [`maybe_reset_win32_stack_overflow_after_unwind`] on Windows hosts.
+/// Diagnostic certification probe exercising all branches of `win32_stack_overflow_veh` and
+/// `maybe_reset_win32_stack_overflow_after_unwind` on Windows hosts.
 ///
 /// # Returns
 /// Pair `(stk_ovf_raised, fiber_guard_raised)`.
