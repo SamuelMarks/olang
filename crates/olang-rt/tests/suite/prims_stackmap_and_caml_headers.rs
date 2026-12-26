@@ -201,6 +201,7 @@ fn exercise_aslr_pie_slide_and_macho_helpers(sm_ok: &[u8]) -> OlangResult<()> {
             && detect_needed_stackmap_slide(0x1000, 0x100, None) == 0x100
             && detect_needed_stackmap_slide(0x1200, 0x100, Some((0x1100, 0x2100))) == 0
             && detect_needed_stackmap_slide(0x1050, 0x100, Some((0x1100, 0x2100))) == 0x100
+            && detect_needed_stackmap_slide(0x0100, 0x100, Some((0x1100, 0x2100))) == 0
             && detect_needed_stackmap_slide(0x9000, 0x100, Some((0x1100, 0x2100))) == 0,
         "detect_needed_stackmap_slide all branches",
     )?;
@@ -214,6 +215,9 @@ fn exercise_aslr_pie_slide_and_macho_helpers(sm_ok: &[u8]) -> OlangResult<()> {
     let valid_m = build_synthetic_macho64(0xFEED_FACF, 0x19, 72, *b"__TEXT\0", 0x1000, 0x2000);
     let valid_m2 = build_synthetic_macho64(0xFEED_FACF, 0x19, 72, *b"__TEXT\0", 0x5000, 0x1000);
     let data_m = build_synthetic_macho64(0xFEED_FACF, 0x19, 72, *b"__DATA\0", 0x1000, 0x2000);
+    let zero_sz_m = build_synthetic_macho64(0xFEED_FACF, 0x19, 72, *b"__TEXT\0", 0x1000, 0);
+    let ovf_end_m =
+        build_synthetic_macho64(0xFEED_FACF, 0x19, 72, *b"__TEXT\0", u64::MAX - 4, 0x20);
     let bad_magic = build_synthetic_macho64(0xDEAD_BEEF, 0x19, 72, *b"__TEXT\0", 0x1000, 0x2000);
     let tiny_cmd = build_synthetic_macho64(0xFEED_FACF, 0x19, 4, *b"__TEXT\0", 0x1000, 0x2000);
     check(
@@ -221,6 +225,9 @@ fn exercise_aslr_pie_slide_and_macho_helpers(sm_ok: &[u8]) -> OlangResult<()> {
             && parse_macho64_text_bounds(&bad_magic, 0).is_none()
             && parse_macho64_text_bounds(&tiny_cmd, 0).is_none()
             && parse_macho64_text_bounds(&data_m, 0).is_none()
+            && parse_macho64_text_bounds(&zero_sz_m, 0).is_none()
+            && parse_macho64_text_bounds(&valid_m, -0x2000).is_none()
+            && parse_macho64_text_bounds(&ovf_end_m, 0).is_none()
             && parse_macho64_text_bounds(&valid_m, 0x500) == Some((0x1500, 0x3500)),
         "parse_macho64_text_bounds all branches",
     )?;
@@ -231,19 +238,27 @@ fn exercise_aslr_pie_slide_and_macho_helpers(sm_ok: &[u8]) -> OlangResult<()> {
         Some((valid_m2.as_slice(), 0x600)),
     ];
     let q_hit = query_macho_image_slide_with(0x5800, &img_list);
-    let q_fb = query_macho_image_slide_with(0x9999, &img_list);
-    let q_low = query_macho_image_slide_with(0x0100, &img_list);
+    let q_fb_zero = query_macho_image_slide_with(0, &img_list);
+    let q_high_miss = query_macho_image_slide_with(0x9999, &img_list);
+    let q_low_miss = query_macho_image_slide_with(0x0100, &img_list);
     let q_empty = query_macho_image_slide_with(0, &[]);
     check(
         q_hit == (0x600, Some((0x5600, 0x6600)))
-            && q_fb == (0x500, Some((0x1500, 0x3500)))
-            && q_low == (0x500, Some((0x1500, 0x3500)))
+            && q_fb_zero == (0x500, Some((0x1500, 0x3500)))
+            && q_high_miss == (0, None)
+            && q_low_miss == (0, None)
             && q_empty == (0, None),
         "query_macho_image_slide_with all branches",
     )?;
     let self_addr = usize::try_from(fn_u64_2(sample_infix_code)).unwrap_or(0);
+    let heap_probe = Box::new(0xABCD_EF01_u64);
+    let heap_addr = (&raw const *heap_probe).addr();
     let _ = query_host_image_slide_for_addr(self_addr);
     let _ = query_host_image_slide_for_addr(0);
+    check(
+        query_host_image_slide_for_addr(heap_addr) == (0, None),
+        "query_host_image_slide_for_addr returns (0, None) for unmapped heap buffer",
+    )?;
 
     register_frametable_with_slide(
         FrametableDescriptor {
@@ -610,6 +625,42 @@ fn exercise_macho_and_stackmap_range_edges() -> OlangResult<()> {
     let bad_hdr = [0_u8; 40];
     let q = query_macho_image_slide_with(0x5000, &[Some((&bad_hdr, 0x100))]);
     check(q == (0, None), "query_macho_image_slide_with invalid image")?;
+
+    // Multi-segment Mach-O image with `__PAGEZERO`, `__TEXT`, and `__LLVM_STACKMAPS` segments:
+    let mut seg3 = Vec::with_capacity(248);
+    seg3.extend_from_slice(&0xFEED_FACF_u32.to_le_bytes());
+    seg3.extend_from_slice(&[0_u8; 12]);
+    seg3.extend_from_slice(&3_u32.to_le_bytes());
+    seg3.extend_from_slice(&216_u32.to_le_bytes());
+    seg3.extend_from_slice(&[0_u8; 8]);
+    // Segment 0: `__PAGEZERO` `[0 .. 0x1_0000)` (must be ignored even for `target = 0x0500`)
+    seg3.extend_from_slice(&0x19_u32.to_le_bytes());
+    seg3.extend_from_slice(&72_u32.to_le_bytes());
+    seg3.extend_from_slice(b"__PAGEZERO\0\0\0\0\0\0");
+    seg3.extend_from_slice(&0_u64.to_le_bytes());
+    seg3.extend_from_slice(&0x1_0000_u64.to_le_bytes());
+    seg3.extend_from_slice(&[0_u8; 32]);
+    // Segment 1: `__TEXT` `[0x1_0000 .. 0x1_2000)`
+    seg3.extend_from_slice(&0x19_u32.to_le_bytes());
+    seg3.extend_from_slice(&72_u32.to_le_bytes());
+    seg3.extend_from_slice(b"__TEXT\0\0\0\0\0\0\0\0\0\0");
+    seg3.extend_from_slice(&0x1_0000_u64.to_le_bytes());
+    seg3.extend_from_slice(&0x2000_u64.to_le_bytes());
+    seg3.extend_from_slice(&[0_u8; 32]);
+    // Segment 2: `__LLVM_STACKMAPS` `[0x1_8000 .. 0x1_9000)`
+    seg3.extend_from_slice(&0x19_u32.to_le_bytes());
+    seg3.extend_from_slice(&72_u32.to_le_bytes());
+    seg3.extend_from_slice(b"__LLVM_STACKMAPS");
+    seg3.extend_from_slice(&0x1_8000_u64.to_le_bytes());
+    seg3.extend_from_slice(&0x1000_u64.to_le_bytes());
+    seg3.extend_from_slice(&[0_u8; 32]);
+    let seg3_imgs = [Some((seg3.as_slice(), 0x400_i64))];
+    check(
+        query_macho_image_slide_with(0x0500, &seg3_imgs) == (0, None)
+            && query_macho_image_slide_with(0x1_8500, &seg3_imgs)
+                == (0x400, Some((0x1_0400, 0x1_2400))),
+        "Mach-O ignores __PAGEZERO and resolves __LLVM_STACKMAPS to image slide + __TEXT bounds",
+    )?;
 
     let b = [0_u8; 8];
     // SAFETY: Testing null `end_ptr` and `end_ptr <= start_ptr` early returns.

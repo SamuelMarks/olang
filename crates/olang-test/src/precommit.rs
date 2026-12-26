@@ -145,10 +145,12 @@ fn run_checked_cargo(
     };
     let out = runner.run_command(&spec)?;
     if !out.exit_code.is_success() {
+        let stderr_text = out.stderr_utf8()?;
+        let stdout_lossy = String::from_utf8_lossy(&out.raw_stdout);
         return Err(OlangError::ProcessNonZeroExit {
             binary: cargo_bin.to_path_buf(),
             exit_code: out.exit_code.raw_code(),
-            stderr: out.stderr_utf8()?,
+            stderr: format!("{stdout_lossy}{stderr_text}"),
         });
     }
     Ok(())
@@ -213,6 +215,7 @@ fn generate_llvm_cov_summary(
         String::from("CARGO_TARGET_DIR"),
         cov_target.to_string_lossy().into_owned(),
     );
+    cov_env.insert(String::from("RUST_MIN_STACK"), String::from("16777216"));
 
     let debug_dir = cov_target.join("debug");
     let has_rt =

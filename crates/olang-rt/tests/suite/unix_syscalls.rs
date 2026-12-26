@@ -774,18 +774,45 @@ fn stage_unix_lockf_and_mmap_covered() -> OlangResult<()> {
     ] {
         let _ = call_prim_cstr("caml_unix_lockf", &[rw_fd, ti(cmd), ti(sz)]);
     }
-    // Fork a short-lived lock holder so `F_TEST` (`cmd = 3`) hits the locked `EACCES` branch:
+    // Fork a short-lived lock holder synchronized via POSIX pipes so `F_TEST` (`cmd = 3`) deterministically hits `EACCES`:
+    let mut ready_fds = [-1_i32; 2];
+    let mut release_fds = [-1_i32; 2];
+    // SAFETY: Creating two 2-element POSIX synchronization pipes prior to `fork`.
+    let _ = unsafe { libc::pipe(ready_fds.as_mut_ptr()) };
+    let _ = unsafe { libc::pipe(release_fds.as_mut_ptr()) };
+    let [ready_r, ready_w] = ready_fds;
+    let [rel_r, rel_w] = release_fds;
+    let mfile_cstr = CString::new(mfile.display().to_string()).unwrap_or_default();
     let pid = ui(call_prim_cstr("caml_unix_fork", &[ti(0)]));
     if pid == 0 {
-        let cfd = call_prim_cstr("caml_unix_open", &[mfile_s, mk_list(&[ti(2)]), ti(0)]);
-        let _ = call_prim_cstr("caml_unix_lockf", &[cfd, ti(1), ti(0)]);
-        std::thread::sleep(std::time::Duration::from_millis(30));
-        // SAFETY: Immediate `_exit(0)` in forked lock-holder child without touching parent profraw atexit.
-        unsafe { libc::_exit(0) };
+        // SAFETY: Async-signal-safe POSIX syscalls only in forked child (`open`, `lockf`, `write`, `read`, `_exit`).
+        unsafe {
+            let _ = libc::close(ready_r);
+            let _ = libc::close(rel_w);
+            let cfd = libc::open(mfile_cstr.as_ptr(), libc::O_RDWR);
+            let _ = libc::lockf(cfd, libc::F_LOCK, 0);
+            let tok = 1_u8;
+            let _ = libc::write(ready_w, (&raw const tok).cast::<libc::c_void>(), 1);
+            let mut ack = 0_u8;
+            let _ = libc::read(rel_r, (&raw mut ack).cast::<libc::c_void>(), 1);
+            libc::_exit(0);
+        }
     }
-    std::thread::sleep(std::time::Duration::from_millis(10));
-    expect_raises("caml_unix_lockf", &[rw_fd, ti(3), ti(0)])?;
+    let mut ready_byte = 0_u8;
+    // SAFETY: Closing child pipe ends in parent and blocking until child confirms `F_LOCK` acquisition.
+    unsafe {
+        let _ = libc::close(ready_w);
+        let _ = libc::close(rel_r);
+        let _ = libc::read(ready_r, (&raw mut ready_byte).cast::<libc::c_void>(), 1);
+        let _ = libc::close(ready_r);
+    }
+    let lock_test_res = expect_raises("caml_unix_lockf", &[rw_fd, ti(3), ti(0)]);
+    // SAFETY: Closing `rel_w` unblocks child `read(rel_r)` so it exits cleanly before `waitpid`.
+    unsafe {
+        let _ = libc::close(rel_w);
+    }
     let _ = call_prim_cstr("caml_unix_waitpid", &[ti(0), ti(pid)]);
+    lock_test_res?;
 
     // `map_file`: 0-size, shared auto-grow with non-zero offset, private RW, private RO fallback, and invalid FD:
     let dims0 = mk_block(0, &[ti(0)]);
@@ -983,18 +1010,24 @@ fn exercise_unix_signals_and_pause() -> OlangResult<()> {
     let _ = call_prim_cstr("caml_unix_sigprocmask", &[ti(0), old_mask]);
     let _ = call_prim_cstr("caml_unix_kill", &[my_pid, ti(-12)]);
 
+    let pause_done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let pause_done_bg = std::sync::Arc::clone(&pause_done);
     let sender = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(8));
-        // SAFETY: Reconstructing `pthread_t` of the waiting thread and sending `SIGUSR1` to wake `pause()`.
-        unsafe {
-            let tid: libc::pthread_t = ptr::from_ref(&self_tid_addr)
-                .cast::<libc::pthread_t>()
-                .read();
-            let _ = libc::pthread_kill(tid, libc::SIGUSR1);
+        while !pause_done_bg.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            // SAFETY: Reconstructing `pthread_t` of the waiting thread and sending `SIGUSR1` to wake `pause()`.
+            unsafe {
+                let tid: libc::pthread_t = ptr::from_ref(&self_tid_addr)
+                    .cast::<libc::pthread_t>()
+                    .read();
+                let _ = libc::pthread_kill(tid, libc::SIGUSR1);
+            }
         }
     });
-    expect_raises("caml_unix_pause", &[ti(0)])?;
+    let pause_res = expect_raises("caml_unix_pause", &[ti(0)]);
+    pause_done.store(true, std::sync::atomic::Ordering::Release);
     let _ = sender.join();
+    pause_res?;
     // SAFETY: Restoring previous `SIGUSR1` disposition.
     unsafe {
         let _ = libc::signal(libc::SIGUSR1, prev_disp);

@@ -260,7 +260,7 @@ pub(super) fn address_class_gc_and_finalise_c_abi() -> OlangResult<()> {
         1,
     );
     allocate_ephemeral_finalizer_targets(fin_cl);
-    scrub_dead_rust_stack_slots();
+    let _ = std::hint::black_box(scrub_dead_rust_stack_slots(1, 1, 1, 1, 1, 1));
     unsafe {
         let _ = caml_gc_minor(val_int(0));
         let _ = caml_gc_major_slice(val_int(32));
@@ -303,15 +303,29 @@ fn allocate_ephemeral_finalizer_targets(fin_cl: i64) {
     }
 }
 
-/// Overwrites transient C stack words left behind by [`allocate_ephemeral_finalizer_targets`]
-/// so conservative unframed C-stack root scanning never sees stale dead block addresses.
+/// Overwrites transient C stack words (`8 KiB`) and caller-saved argument/return registers left behind
+/// by [`allocate_ephemeral_finalizer_targets`] so conservative `-O0` / `llvm-cov` C-stack root scanning
+/// never retains stale dead block addresses.
+///
+/// # Arguments
+/// * `a0` - Immediate clobber word 0.
+/// * `a1` - Immediate clobber word 1.
+/// * `a2` - Immediate clobber word 2.
+/// * `a3` - Immediate clobber word 3.
+/// * `a4` - Immediate clobber word 4.
+/// * `a5` - Immediate clobber word 5.
+///
+/// # Returns
+/// Combined immediate word after volatile stack scrubbing.
 #[inline(never)]
-fn scrub_dead_rust_stack_slots() {
-    let mut pad = [1_u64; 128];
+fn scrub_dead_rust_stack_slots(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> u64 {
+    let mut pad = [1_u64; 1024];
     for slot in &mut pad {
         // SAFETY: Volatile write to local stack array prevents dead-store elimination.
         unsafe { ptr::write_volatile(slot, 1) };
     }
+    let _ = std::hint::black_box(&pad);
+    std::hint::black_box(a0 | a1 | a2 | a3 | a4 | a5)
 }
 
 /// Verifies `<caml/weak.h>`, `<caml/memprof.h>`, `<caml/printexc.h>`, and `<caml/runtime_events.h>` C ABI symbols.
@@ -732,8 +746,11 @@ value olang_c11_header_smoke(value x) {
 /// Returns [`OlangError`] if C11 compilation fails.
 pub(super) fn c11_compiler_validates_all_43_caml_headers_cleanly() -> OlangResult<()> {
     let include_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("include");
-    let c_src_path = std::env::temp_dir().join("olang_phase2d_all_43_headers_test.c");
-    let c_obj_path = std::env::temp_dir().join("olang_phase2d_all_43_headers_test.o");
+    let pid = std::process::id();
+    let c_src_path =
+        std::env::temp_dir().join(format!("olang_phase2d_all_43_headers_test_{pid}.c"));
+    let c_obj_path =
+        std::env::temp_dir().join(format!("olang_phase2d_all_43_headers_test_{pid}.o"));
     std::fs::write(&c_src_path, C11_ALL_43_HEADERS_SMOKE_SRC)
         .map_err(|e| OlangError::io(&c_src_path, e))?;
     let status = std::process::Command::new("cc")

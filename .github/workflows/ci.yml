@@ -1520,7 +1520,11 @@ jobs:
                 WASM_TARGET="wasm32-wasip1-threads"
                 ;;
               *)
-                WASM_TARGET="wasm32-wasip1"
+                if grep -qE "Domain\.spawn|Thread\.create" "${ml_file}"; then
+                  WASM_TARGET="wasm32-wasip1-threads"
+                else
+                  WASM_TARGET="wasm32-wasip1"
+                fi
                 ;;
             esac
 

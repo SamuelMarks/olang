@@ -424,18 +424,25 @@ pub fn detect_needed_stackmap_slide(
 }
 
 /// Parses the slid `[text_start, text_end)` virtual bounds of `__TEXT` (`LC_SEGMENT_64 = 0x19`)
-/// from a 64-bit Mach-O header byte slice (`MH_MAGIC_64 = 0xFEED_FACF`).
+/// and checks whether `target_u64` lies inside any non-`__PAGEZERO` mapped `LC_SEGMENT_64` segment.
 ///
 /// # Arguments
 /// * `hdr_bytes` - Mapped Mach-O header + load-command prefix slice (typically `4096` bytes).
 /// * `vm_slide` - Signed ASLR VM slide reported by `dyld` for this image.
+/// * `target_u64` - Runtime virtual address to test against mapped segments.
 ///
 /// # Returns
-/// `Some((runtime_text_start, runtime_text_end))` on a valid 64-bit Mach-O `__TEXT` segment, else `None`.
-#[must_use]
-pub fn parse_macho64_text_bounds(hdr_bytes: &[u8], vm_slide: i64) -> Option<(u64, u64)> {
+/// `Some(((runtime_text_start, runtime_text_end), contains_target))` on a valid 64-bit Mach-O image
+/// containing a non-empty `__TEXT` segment, else `None`.
+fn parse_macho64_text_bounds_and_hit(
+    hdr_bytes: &[u8],
+    vm_slide: i64,
+    target_u64: u64,
+) -> Option<((u64, u64), bool)> {
     let (ncmds, cmds_end) = parse_macho64_header_counts(hdr_bytes)?;
     let mut off = 32_usize;
+    let mut text_bounds: Option<(u64, u64)> = None;
+    let mut hit = false;
     for _ in 0..ncmds {
         let &[c0, c1, c2, c3, z0, z1, z2, z3] = hdr_bytes
             .get(off..cmds_end)
@@ -449,60 +456,46 @@ pub fn parse_macho64_text_bounds(hdr_bytes: &[u8], vm_slide: i64) -> Option<(u64
         if cmd == 0x19
             && let Some(seg) = hdr_bytes.get(off..next_off)
             && let Some(seg_fixed) = seg.first_chunk::<40>()
+            && seg_fixed.get(8..19) != Some(b"__PAGEZERO\0")
         {
-            let &[
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                sn0,
-                sn1,
-                sn2,
-                sn3,
-                sn4,
-                sn5,
-                sn6,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                _,
-                v0,
-                v1,
-                v2,
-                v3,
-                v4,
-                v5,
-                v6,
-                v7,
-                l0,
-                l1,
-                l2,
-                l3,
-                l4,
-                l5,
-                l6,
-                l7,
-            ] = seg_fixed;
-            if [sn0, sn1, sn2, sn3, sn4, sn5, sn6] == *b"__TEXT\0" {
-                let vmaddr = u64::from_le_bytes([v0, v1, v2, v3, v4, v5, v6, v7]);
-                let vmsize = u64::from_le_bytes([l0, l1, l2, l3, l4, l5, l6, l7]);
-                let start = vmaddr.checked_add_signed(vm_slide)?;
-                let end = start.checked_add(vmsize)?;
-                return (end > start).then_some((start, end));
+            let vmaddr = seg_fixed
+                .get(24..32)
+                .and_then(<[u8]>::first_chunk::<8>)
+                .copied()
+                .map_or(0, u64::from_le_bytes);
+            let vmsize = seg_fixed
+                .get(32..40)
+                .and_then(<[u8]>::first_chunk::<8>)
+                .copied()
+                .map_or(0, u64::from_le_bytes);
+            let start = vmaddr.checked_add_signed(vm_slide)?;
+            let end = start.checked_add(vmsize)?;
+            if end > start {
+                if target_u64 >= start && target_u64 < end {
+                    hit = true;
+                }
+                if seg_fixed.get(8..15) == Some(b"__TEXT\0") {
+                    text_bounds = Some((start, end));
+                }
             }
         }
         off = next_off;
     }
-    None
+    text_bounds.map(|tb| (tb, hit))
+}
+
+/// Parses the slid `[text_start, text_end)` virtual bounds of `__TEXT` (`LC_SEGMENT_64 = 0x19`)
+/// from a 64-bit Mach-O header byte slice (`MH_MAGIC_64 = 0xFEED_FACF`).
+///
+/// # Arguments
+/// * `hdr_bytes` - Mapped Mach-O header + load-command prefix slice (typically `4096` bytes).
+/// * `vm_slide` - Signed ASLR VM slide reported by `dyld` for this image.
+///
+/// # Returns
+/// `Some((runtime_text_start, runtime_text_end))` on a valid 64-bit Mach-O `__TEXT` segment, else `None`.
+#[must_use]
+pub fn parse_macho64_text_bounds(hdr_bytes: &[u8], vm_slide: i64) -> Option<(u64, u64)> {
+    parse_macho64_text_bounds_and_hit(hdr_bytes, vm_slide, 0).map(|(tb, _)| tb)
 }
 
 /// Discovered slid runtime bounds of `__TEXT`, `__TEXT,__unwind_info`, and `__TEXT,__eh_frame` in a 64-bit Mach-O image.
@@ -664,12 +657,17 @@ fn parse_macho64_header_counts(hdr_bytes: &[u8]) -> Option<(usize, usize)> {
 
 /// Queries `(vm_slide, text_bounds)` for `target_addr` across a slice of Mach-O `(header, vm_slide)` entries.
 ///
+/// Matches `target_addr` against any non-`__PAGEZERO` `LC_SEGMENT_64` segment (`__TEXT`, `__DATA_CONST`,
+/// `__LLVM_STACKMAPS`, etc.) of each image while returning that image's `(vm_slide, Some(text_bounds))`.
+/// Falls back to the first valid image only when `target_addr == 0`; non-zero addresses outside all
+/// loaded Mach-O images (such as heap allocations) return `(0, None)`.
+///
 /// # Arguments
 /// * `target_addr` - Runtime address inside the target image (`0` selects the first valid image).
 /// * `images` - Loaded Mach-O image entries `Option<(header_slice, vm_slide)>`.
 ///
 /// # Returns
-/// Pair `(vm_slide, Some((text_start, text_end)))` for the matching or main image, or `(0, None)`.
+/// Pair `(vm_slide, Some((text_start, text_end)))` for the matching or main (`0`) image, or `(0, None)`.
 #[must_use]
 pub fn query_macho_image_slide_with(
     target_addr: usize,
@@ -679,17 +677,22 @@ pub fn query_macho_image_slide_with(
     let mut fallback: Option<(i64, (u64, u64))> = None;
     for entry in images {
         if let Some((hdr_slice, slide)) = *entry
-            && let Some((lo, hi)) = parse_macho64_text_bounds(hdr_slice, slide)
+            && let Some((text_bounds, hit)) =
+                parse_macho64_text_bounds_and_hit(hdr_slice, slide, target_u64)
         {
             if fallback.is_none() {
-                fallback = Some((slide, (lo, hi)));
+                fallback = Some((slide, text_bounds));
             }
-            if target_u64 >= lo && target_u64 < hi {
-                return (slide, Some((lo, hi)));
+            if hit {
+                return (slide, Some(text_bounds));
             }
         }
     }
-    fallback.map_or((0, None), |(slide, bounds)| (slide, Some(bounds)))
+    if target_addr == 0 {
+        fallback.map_or((0, None), |(slide, bounds)| (slide, Some(bounds)))
+    } else {
+        (0, None)
+    }
 }
 
 /// Evaluates one ELF `dl_phdr_info` module's `(p_type, p_vaddr, p_memsz)` program headers for ASLR slide lookup.
@@ -824,6 +827,32 @@ pub fn resolve_pe_loaded_image_slide(
         .or_else(|| compute_pe_image_slide_and_bounds(mem_hdr_bytes, runtime_base))
 }
 
+/// Resolves `(vm_slide, (runtime_base, runtime_end))` for a loaded PE32/PE32+ image, reading up to
+/// `1,024` unslid header bytes from `disk_path_opt` when readable and falling back to `mem_hdr_bytes`.
+///
+/// # Arguments
+/// * `mem_hdr_bytes` - Leading mapped bytes at `HMODULE` (`runtime_base`).
+/// * `disk_path_opt` - Optional filesystem path to the unslid on-disk `.exe`/`.dll` image.
+/// * `runtime_base` - Runtime virtual load base (`HMODULE`) assigned by the OS loader.
+///
+/// # Returns
+/// `Some((vm_slide, (runtime_base, runtime_end)))` when either header is a valid PE32/PE32+ image.
+#[must_use]
+pub fn resolve_pe_loaded_image_slide_from_path(
+    mem_hdr_bytes: &[u8],
+    disk_path_opt: Option<&std::path::Path>,
+    runtime_base: u64,
+) -> Option<(i64, (u64, u64))> {
+    let mut disk_hdr_buf = [0_u8; 1024];
+    let disk_hdr_opt = disk_path_opt.and_then(|path| {
+        let n = std::fs::File::open(path)
+            .and_then(|mut f| std::io::Read::read(&mut f, &mut disk_hdr_buf))
+            .ok()?;
+        disk_hdr_buf.get(..n)
+    });
+    resolve_pe_loaded_image_slide(mem_hdr_bytes, disk_hdr_opt, runtime_base)
+}
+
 /// Queries the Windows loader (`GetModuleHandleExW` / `GetModuleFileNameW`) for the PE32/PE32+ ASLR
 /// slide and mapped `[runtime_base, runtime_end)` bounds containing `target_addr`.
 ///
@@ -831,7 +860,7 @@ pub fn resolve_pe_loaded_image_slide(
 /// * `target_addr` - Runtime virtual address inside the module being queried (`0` selects main `.exe`).
 ///
 /// # Returns
-/// `(vm_slide, Some((seg_lo, seg_hi)))` when `target_addr` belongs to a loaded PE image, else `(0, None)`.
+/// `(vm_slide, Some((seg_lo, seg_hi)))` when `target_addr` belongs to a loaded PE image (or `0`), else `(0, None)`.
 #[cfg(windows)]
 fn query_windows_pe_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64, u64)>) {
     unsafe extern "system" {
@@ -839,16 +868,16 @@ fn query_windows_pe_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u6
         fn GetModuleHandleW(module_name: *const u16) -> usize;
         fn GetModuleFileNameW(hmodule: usize, lpfilename: *mut u16, nsize: u32) -> u32;
     }
+    use std::os::windows::ffi::OsStringExt as _;
     let mut hmod: usize = 0;
-    if target_addr != 0 {
+    if target_addr == 0 {
+        // SAFETY: `GetModuleHandleW(NULL)` returns the primary `.exe` `HMODULE` load base.
+        hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
+    } else {
         let addr_ptr = core::ptr::with_exposed_provenance::<u16>(target_addr);
         // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT` (`0x06`) resolves
         // the containing module base without mutating its loader reference count.
         let _ = unsafe { GetModuleHandleExW(0x0000_0006, addr_ptr, &raw mut hmod) };
-    }
-    if hmod == 0 {
-        // SAFETY: `GetModuleHandleW(NULL)` returns the primary `.exe` `HMODULE` load base.
-        hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
     }
     if hmod == 0 {
         return (0, None);
@@ -863,20 +892,9 @@ fn query_windows_pe_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u6
     let path_len =
         usize::try_from(unsafe { GetModuleFileNameW(hmod, path_buf.as_mut_ptr(), cap_u32) })
             .unwrap_or(0);
-    let mut disk_hdr_buf = [0_u8; 1024];
-    let disk_read_len = if path_len > 0 && path_len < path_buf.len() {
-        use std::os::windows::ffi::OsStringExt as _;
-        let os_path = std::ffi::OsString::from_wide(path_buf.get(..path_len).unwrap_or(&[]));
-        std::fs::File::open(std::path::PathBuf::from(os_path))
-            .and_then(|mut f| std::io::Read::read(&mut f, &mut disk_hdr_buf))
-            .unwrap_or(0)
-    } else {
-        0
-    };
-    let disk_hdr_opt = (disk_read_len >= 64)
-        .then(|| disk_hdr_buf.get(..disk_read_len))
-        .flatten();
-    resolve_pe_loaded_image_slide(hdr_page, disk_hdr_opt, runtime_base)
+    let os_path = std::ffi::OsString::from_wide(path_buf.get(..path_len).unwrap_or(&[]));
+    let exe_path = std::path::PathBuf::from(os_path);
+    resolve_pe_loaded_image_slide_from_path(hdr_page, Some(&exe_path), runtime_base)
         .map_or((0, None), |(s, b)| (s, Some(b)))
 }
 
@@ -978,10 +996,12 @@ pub fn query_host_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u64,
             let _ =
                 libc::dl_iterate_phdr(Some(visit_phdr), (&raw mut query).cast::<libc::c_void>());
         }
-        query
-            .matched
-            .or(query.fallback)
-            .map_or((0, None), |(s, b)| (s, Some(b)))
+        let resolved = if target_addr == 0 {
+            query.matched.or(query.fallback)
+        } else {
+            query.matched
+        };
+        resolved.map_or((0, None), |(s, b)| (s, Some(b)))
     }
     #[cfg(windows)]
     {

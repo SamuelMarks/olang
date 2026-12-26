@@ -15,7 +15,10 @@ use olang_rt::{
         parse_pdb_debug_line_entries, register_backtrace_sites_bytes_with_slide,
         resolve_backtrace_debug_entry,
     },
-    frametable::{StackMapArch, compute_pe_image_slide_and_bounds, resolve_pe_loaded_image_slide},
+    frametable::{
+        StackMapArch, compute_pe_image_slide_and_bounds, resolve_pe_loaded_image_slide,
+        resolve_pe_loaded_image_slide_from_path,
+    },
     ports::{
         DwarfLineSectionPayload, DwarfReadPort, HostDwarfReadPort, MSF7_PDB_MAGIC,
         extract_debug_line_sections_from_image_bytes, extract_pe_codeview_pdb_target,
@@ -665,6 +668,27 @@ fn verify_pe_slide_and_header_guards() -> OlangResult<()> {
                 == Some((0x5_0000, (0x0001_4005_0000, 0x0001_4005_4000)))
             && resolve_pe_loaded_image_slide(b"bad_mem", None, 0x1000).is_none(),
         "compute_pe_image_slide_and_bounds and resolve_pe_loaded_image_slide ASLR branches",
+    )?;
+    let tmp_pe_path =
+        std::env::temp_dir().join(format!("olang_pe_disk_hdr_{}.exe", std::process::id()));
+    let missing_pe_path =
+        std::env::temp_dir().join(format!("olang_pe_missing_hdr_{}.exe", std::process::id()));
+    let _ = std::fs::remove_file(&missing_pe_path);
+    std::fs::write(&tmp_pe_path, &pe64).map_err(|e| OlangError::io(&tmp_pe_path, e))?;
+    let from_disk_ok = resolve_pe_loaded_image_slide_from_path(
+        &pe64_aslr_mem,
+        Some(&tmp_pe_path),
+        0x7FF6_8000_0000,
+    );
+    let from_missing_fb =
+        resolve_pe_loaded_image_slide_from_path(&pe64, Some(&missing_pe_path), 0x0001_4005_0000);
+    let from_none_fb = resolve_pe_loaded_image_slide_from_path(&pe64, None, 0x0001_4005_0000);
+    let _ = std::fs::remove_file(&tmp_pe_path);
+    ensure(
+        from_disk_ok == Some((0x7FF5_4000_0000, (0x7FF6_8000_0000, 0x7FF6_8000_4000)))
+            && from_missing_fb == Some((0x5_0000, (0x0001_4005_0000, 0x0001_4005_4000)))
+            && from_none_fb == Some((0x5_0000, (0x0001_4005_0000, 0x0001_4005_4000))),
+        "resolve_pe_loaded_image_slide_from_path disk read and in-memory fallback branches",
     )?;
 
     let trunc_opt = pe64.get(..100).unwrap_or_default().to_vec();

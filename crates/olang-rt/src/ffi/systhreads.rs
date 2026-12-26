@@ -402,15 +402,14 @@ fn spawn_multiplexed_systhread(closure_rv: RuntimeValue, caller_sp: usize) -> i6
     }
     let (_, coord) = ensure_current_domain_systhread_coord();
     let [promoted_closure] = concurrency_and_gc::promote_values_to_major([closure_rv], caller_sp);
-    let child_tid = NEXT_SYSTHREAD_ID.fetch_add(1, Ordering::SeqCst);
-    let child_desc = alloc_thread_descriptor_major(child_tid);
-    let child_desc_raw = child_desc.raw();
-
     let mut pin_closure = Box::new(promoted_closure.raw());
     let pin_addr = (&raw mut *pin_closure).expose_provenance();
     with_global_roots_write(|roots| {
         let _ = roots.register_global(ptr::with_exposed_provenance_mut::<u64>(pin_addr));
     });
+    let child_tid = NEXT_SYSTHREAD_ID.fetch_add(1, Ordering::SeqCst);
+    let child_desc = alloc_thread_descriptor_major(child_tid);
+    let child_desc_raw = child_desc.raw();
 
     systhread_home_table()
         .lock()

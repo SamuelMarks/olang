@@ -281,11 +281,11 @@ fn collect_dirty_direct_shr_young_slots_in_nurseries<const S: usize>(
     }
 }
 
-/// Reads the caller's active hardware frame pointer (`x29` on `aarch64`, `rbp` on `x86_64`).
+/// Reads the caller's active hardware frame pointer (`x29` on `aarch64`, `rbp` on `x86_64`) on Apple Darwin.
 ///
 /// # Returns
 /// Current frame pointer address as `usize`.
-#[cfg(any(target_vendor = "apple", all(unix, target_arch = "x86_64")))]
+#[cfg(target_vendor = "apple")]
 #[inline]
 fn current_frame_pointer() -> usize {
     let fp: usize;
@@ -302,7 +302,7 @@ fn current_frame_pointer() -> usize {
     fp
 }
 
-/// Narrows `ranges[0]` via the active frame-pointer chain on Darwin and `x86_64` ELF targets.
+/// Narrows `ranges[0]` via the ABI-mandated active frame-pointer chain on Apple Darwin targets.
 ///
 /// # Arguments
 /// * `frametables` - Active [`FrametableRegistry`].
@@ -310,7 +310,7 @@ fn current_frame_pointer() -> usize {
 ///
 /// # Safety
 /// Caller must ensure `ranges[0]`, if present, spans a readable pinned stack segment.
-#[cfg(any(target_vendor = "apple", all(unix, target_arch = "x86_64")))]
+#[cfg(target_vendor = "apple")]
 pub(super) unsafe fn maybe_narrow_active_range(
     frametables: &FrametableRegistry,
     ranges: &mut [(usize, usize)],
@@ -321,7 +321,8 @@ pub(super) unsafe fn maybe_narrow_active_range(
     }
 }
 
-/// Leaves `ranges` intact on `.pdata` (Windows) and `.eh_frame` (`aarch64`/`riscv64`/`s390x`/`powerpc64`) virtual-unwind targets.
+/// Leaves `ranges` intact on `.pdata` (Windows) and `.eh_frame` (all ELF Unix architectures)
+/// virtual-unwind targets where Rust/C frames may omit frame pointers (`frame_pointer: MayOmit`).
 ///
 /// # Arguments
 /// * `frametables` - Active [`FrametableRegistry`].
@@ -329,10 +330,7 @@ pub(super) unsafe fn maybe_narrow_active_range(
 ///
 /// # Safety
 /// Safe no-op preserving caller signature parity across target OSes.
-#[cfg(all(
-    not(target_family = "wasm"),
-    not(any(target_vendor = "apple", all(unix, target_arch = "x86_64")))
-))]
+#[cfg(all(not(target_family = "wasm"), not(target_vendor = "apple")))]
 pub(super) const unsafe fn maybe_narrow_active_range(
     frametables: &FrametableRegistry,
     ranges: &mut [(usize, usize)],
