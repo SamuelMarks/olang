@@ -297,7 +297,7 @@ pub(super) fn emit_runtime_and_atomic_llvm_op(
         "oml.lookup_method_cached" => {
             emit_lookup_method_cached_llvm(mctx, st, plan, operands, results);
         }
-        _ => emit_fibers_and_atomics_llvm_op(mctx, st, plan, site_key, op),
+        _ => emit_fibers_and_atomics_llvm_op(mctx, st, plan, site_key, block_ops, op),
     }
 }
 
@@ -555,12 +555,17 @@ pub(super) fn emit_direct_call_llvm(
     } else if !callee_is_leaf {
         st.pre_safepoint(mctx, plan, site_key);
     }
+    let prev_elig = (is_tail == AttrFlag::Disabled && !callee_is_leaf)
+        .then(|| st.enter_non_tail_fiber_elig(mctx));
     let out = st.fresh_val();
     st.lines.push(format!(
         "    {out} = llvm.call{cc_s}{tail_s} @{callee}({}) : ({}) -> {ret_ty}",
         arg_names.join(", "),
         arg_tys.join(", ")
     ));
+    if let Some(ref saved_elig) = prev_elig {
+        st.exit_non_tail_fiber_elig(mctx, saved_elig);
+    }
     if is_tail == AttrFlag::Disabled {
         if !callee_is_leaf {
             st.post_safepoint(plan, site_key);
@@ -1096,11 +1101,13 @@ pub(super) fn emit_inline_apply_fast_path(
     sig.push("!llvm.ptr");
     sig.resize(arg_vals.len().saturating_add(2), vt);
     mctx.require_rt_fn(rt_sym, &sig, Some(vt));
-    if is_tail == AttrFlag::Enabled {
+    let prev_elig = if is_tail == AttrFlag::Enabled {
         st.clear_all_active_roots();
+        String::new()
     } else {
         st.pre_safepoint(mctx, plan, site_key);
-    }
+        st.enter_non_tail_fiber_elig_with_ds(ds_v)
+    };
 
     let (c0, c1, tag_bit, is_even, is_nz, is_ptr) = (
         st.fresh_val(),
@@ -1182,6 +1189,7 @@ pub(super) fn emit_inline_apply_fast_path(
         st.ssa_actual_tys.insert(res_id, vt);
         st.ssa_names.insert(res_id, merged_out);
     } else {
+        st.exit_non_tail_fiber_elig_with_ds(ds_v, &prev_elig);
         st.post_safepoint(plan, site_key);
         st.define_typed(res_id, merged_out, vt, plan);
     }

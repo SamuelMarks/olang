@@ -599,9 +599,15 @@ pub(super) fn exercise_mapfile_compaction_reloc_and_foreign_unregister(
         unsafe {
             let _ = caml_c_thread_register();
             caml_acquire_runtime_system();
+            for _ in 0..31 {
+                let _drain_freelist = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+            }
             let args = [rate_one, tag_int(2), trk];
             let sp = olang_rt_stdlib_prim(start_name_shr, 3, args.as_ptr());
             let m128 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+            for _ in 0..30 {
+                let _dead_padding = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+            }
             let _m4 = caml_alloc_shr(4, u32::from(BlockTag::String.to_byte()));
             pps.store(m128, Ordering::SeqCst);
             let _ = caml_c_thread_unregister();

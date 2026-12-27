@@ -872,6 +872,7 @@ fn measure_triplet_with_hyperfine(
 ) -> OlangResult<[SampleStats; 3]> {
     let (fs, runner) = ports;
     let [c0, c1, c2] = commands;
+    let timeout = TimeoutMillis::new(900_000).unwrap_or(TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS);
     let spec = CommandSpec {
         binary: hyperfine_bin.to_path_buf(),
         args: vec![
@@ -888,7 +889,7 @@ fn measure_triplet_with_hyperfine(
         ],
         working_dir: Some(sandbox.clone()),
         env: benchmark_subprocess_env(),
-        timeout: TimeoutMillis::ONE_HUNDRED_TWENTY_SECONDS,
+        timeout,
     };
     let _ = run_checked_stdout(&spec, runner)?;
     let raw_json = fs.read_to_string(json_path)?;

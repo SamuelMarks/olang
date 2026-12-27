@@ -196,6 +196,8 @@ pub const OFFSET_LOCAL_ROOTS: usize = core::mem::offset_of!(CamlDomainState, loc
 pub const OFFSET_DOMAIN_ID: usize = core::mem::offset_of!(CamlDomainState, domain_id);
 /// Byte offset of `domain_index` inside [`CamlDomainState`] (`88`).
 pub const OFFSET_DOMAIN_INDEX: usize = core::mem::offset_of!(CamlDomainState, domain_index);
+/// Byte offset of `fiber_tail_elig` inside [`CamlDomainState`] (`96`).
+pub const OFFSET_FIBER_TAIL_ELIG: usize = core::mem::offset_of!(CamlDomainState, fiber_tail_elig);
 /// Maximum concurrent domain slot count (`128`, matching `<caml/domain.h>` `Max_domains`).
 pub const MAX_DOMAINS: usize = 128;
 
@@ -241,7 +243,9 @@ pub struct CamlDomainState {
     pub domain_id: u64,
     /// Offset `88`: Dense reusable domain slot index in `0..MAX_DOMAINS` (`boxroot` / `Domain.self_index`).
     pub domain_index: u64,
-    /// Offset `96`: Thread-local active `BiBOP` slab cache per [`crate::gc_slab::PoolSizeClass`].
+    /// Offset `96`: Dynamic tail-resumption eligibility word (`1` in exact tail position of a fiber handler clause, `0` otherwise).
+    pub fiber_tail_elig: u64,
+    /// Offset `104`: Thread-local active `BiBOP` slab cache per [`crate::gc_slab::PoolSizeClass`].
     pub major_slab_cache: crate::gc_slab::DomainMajorSlabCache,
 }
 
@@ -261,6 +265,7 @@ const _: () = {
     assert!(OFFSET_LOCAL_ROOTS == 72);
     assert!(OFFSET_DOMAIN_ID == 80);
     assert!(OFFSET_DOMAIN_INDEX == 88);
+    assert!(OFFSET_FIBER_TAIL_ELIG == 96);
     assert!(size_of::<CamlRootsBlock>() == 64);
     assert!(align_of::<CamlRootsBlock>() == 8);
 };
@@ -304,6 +309,7 @@ impl CamlDomainState {
             domain_index: dom_u64
                 .checked_rem(u64::try_from(MAX_DOMAINS).unwrap_or(128))
                 .unwrap_or(0),
+            fiber_tail_elig: 0,
             major_slab_cache: crate::gc_slab::DomainMajorSlabCache::new(),
         }
     }

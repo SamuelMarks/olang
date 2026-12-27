@@ -74,6 +74,12 @@ pub(super) fn new_fn_emit_state(
     for (idx, &aid) in plan.distinct_double_allocs.iter().enumerate() {
         alloc_alias_scopes.insert(aid, idx);
     }
+    let has_domain_arg0 = if fn_spec.arg_types.first() == Some(&MlirType::Oml(OmlType::DomainState))
+    {
+        DomainArgPresence::Present
+    } else {
+        DomainArgPresence::Absent
+    };
     FnEmitState {
         fn_sym: fn_spec.sym_name.clone(),
         fn_cconv,
@@ -81,6 +87,7 @@ pub(super) fn new_fn_emit_state(
         fn_index,
         fn_ret_ty: ret_ty,
         fn_param_tys: param_tys,
+        has_domain_arg0,
         next_tmp: 0,
         next_aux_blk: 0,
         next_site_idx: 0,
@@ -767,6 +774,8 @@ pub(super) fn emit_func_call_block_op(
     } else if !callee_is_leaf {
         st.pre_safepoint(mctx, plan, site_key);
     }
+    let prev_elig = (is_tail == AttrFlag::Disabled && !callee_is_leaf)
+        .then(|| st.enter_non_tail_fiber_elig(mctx));
     if let (Some(res), Some(rt)) = (call_res, call_ret_ty) {
         let out = st.fresh_val();
         st.lines.push(format!(
@@ -774,6 +783,9 @@ pub(super) fn emit_func_call_block_op(
             arg_names.join(", "),
             arg_tys.join(", ")
         ));
+        if let Some(ref saved_elig) = prev_elig {
+            st.exit_non_tail_fiber_elig(mctx, saved_elig);
+        }
         if is_tail == AttrFlag::Disabled {
             if !callee_is_leaf {
                 st.post_safepoint(plan, site_key);
@@ -789,6 +801,9 @@ pub(super) fn emit_func_call_block_op(
             arg_names.join(", "),
             arg_tys.join(", ")
         ));
+        if let Some(ref saved_elig) = prev_elig {
+            st.exit_non_tail_fiber_elig(mctx, saved_elig);
+        }
         if is_tail == AttrFlag::Disabled && !callee_is_leaf {
             st.post_safepoint(plan, site_key);
         }

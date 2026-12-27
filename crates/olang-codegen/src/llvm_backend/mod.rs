@@ -1343,11 +1343,9 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                         artifact,
                         ffi::LLVM_OBJECT_FILE,
                     )?,
-                    LtoMode::ThinLto | LtoMode::FullLto => self.emit_bitcode_buffer_raw(
-                        native.module,
-                        &request.target_triple,
-                        artifact,
-                    )?,
+                    LtoMode::ThinLto | LtoMode::FullLto => {
+                        self.emit_bitcode_buffer_raw(native.module, &tm_spec, artifact)?
+                    }
                 };
                 Ok(CodegenOutput::NativeObject(obj_bytes))
             }
@@ -1412,12 +1410,8 @@ impl LlvmTargetPort for Llvm23TargetBackend {
                     artifact: STARTUP_ARTIFACT_NAME,
                 };
                 self.run_llvm_passes_raw(owned.module, &pass_spec)?;
-                self.emit_bitcode_buffer_raw(
-                    owned.module,
-                    &spec.target_triple,
-                    STARTUP_ARTIFACT_NAME,
-                )
-                .map(CodegenOutput::NativeObject)
+                self.emit_bitcode_buffer_raw(owned.module, &tm_spec, STARTUP_ARTIFACT_NAME)
+                    .map(CodegenOutput::NativeObject)
             }
         }
     }

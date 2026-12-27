@@ -1033,6 +1033,120 @@ fn verify_multidomain_stw_continuation_table_and_satb_survival() -> OlangResult<
     )
 }
 
+/// Records the first `effc` stack frame address observed during [`verify_constant_stack_tail_bounce_and_non_tail_resume`].
+static TAIL_BOUNCE_FIRST_SP: AtomicUsize = AtomicUsize::new(0);
+
+/// Records the most recent `effc` stack frame address observed during [`verify_constant_stack_tail_bounce_and_non_tail_resume`].
+static TAIL_BOUNCE_LAST_SP: AtomicUsize = AtomicUsize::new(0);
+
+/// Fiber body performing `rounds` (`arg` untagged) cooperative yields and returning the sum of resumed values.
+///
+/// # Arguments
+/// * `ds` - Active `*mut CamlDomainState`.
+/// * `rounds_tagged` - Tagged iteration count.
+///
+/// # Returns
+/// Tagged sum of resumed integer payloads.
+extern "C" fn body_yield_n_rounds(ds: *mut CamlDomainState, rounds_tagged: i64) -> i64 {
+    let rounds = rounds_tagged >> 1;
+    let mut acc: i64 = 0;
+    for step in 1..=rounds {
+        // SAFETY: Yielding `tag_int(step)` on the active child fiber stack.
+        let resumed = unsafe { olang_rt_perform(ds.cast::<c_void>(), tag_int(step)) };
+        acc = acc.saturating_add(resumed >> 1);
+    }
+    tag_int(acc)
+}
+
+/// Tail-resumptive `TuplePair` `effc` recording its native stack address and tail-bouncing `olang_rt_resume`.
+///
+/// # Arguments
+/// * `_ds` - Active `*mut CamlDomainState`.
+/// * `pair` - `(eff, k)` tuple word.
+///
+/// # Returns
+/// Bounced `Val_unit` unwound immediately to `drive_fiber_step_on_active_segment`.
+extern "C" fn hf_tail_bounce_stack_probe(_ds: *mut CamlDomainState, pair: i64) -> i64 {
+    let sp_marker: u64 = 0;
+    let sp_now = (&raw const sp_marker).addr();
+    let _ = TAIL_BOUNCE_FIRST_SP.compare_exchange(0, sp_now, Ordering::SeqCst, Ordering::SeqCst);
+    TAIL_BOUNCE_LAST_SP.store(sp_now, Ordering::SeqCst);
+    let rv = RuntimeValue::from_raw(pair.cast_unsigned());
+    // SAFETY: `pair` is a live 2-field `(eff, k)` tuple allocated by `alloc_effect_tuple_pair`.
+    let (eff, k_bits) = unsafe {
+        (
+            rv.read_field(0).map_or(1, RuntimeValue::raw).cast_signed(),
+            rv.read_field(1).map_or(1, RuntimeValue::raw),
+        )
+    };
+    let k_ptr = ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(k_bits).unwrap_or(0));
+    // SAFETY: Tail-resuming `k_ptr` with direct `Val_unit` step function while `fiber_tail_elig == 1`.
+    unsafe { olang_rt_resume(k_ptr, 1, eff) }
+}
+
+/// Non-tail `TuplePair` `effc` clearing `fiber_tail_elig` before `olang_rt_resume` and doubling the result.
+///
+/// # Arguments
+/// * `ds` - Active `*mut CamlDomainState`.
+/// * `pair` - `(eff, k)` tuple word.
+///
+/// # Returns
+/// Doubled handler answer after synchronous child fiber completion.
+extern "C" fn hf_non_tail_resume_mul2(ds: *mut CamlDomainState, pair: i64) -> i64 {
+    let rv = RuntimeValue::from_raw(pair.cast_unsigned());
+    // SAFETY: `pair` is a live 2-field `(eff, k)` tuple allocated by `alloc_effect_tuple_pair`.
+    let (eff, k_bits) = unsafe {
+        (
+            rv.read_field(0).map_or(1, RuntimeValue::raw).cast_signed(),
+            rv.read_field(1).map_or(1, RuntimeValue::raw),
+        )
+    };
+    let k_ptr = ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(k_bits).unwrap_or(0));
+    let resumed_val = tag_int((eff >> 1).saturating_add(100));
+    // SAFETY: Clearing `fiber_tail_elig` around non-tail `olang_rt_resume` matching `olang-lower-oml`.
+    let sub = unsafe {
+        let prev = core::mem::replace(&mut (*ds).fiber_tail_elig, 0);
+        let r = olang_rt_resume(k_ptr, 1, resumed_val);
+        (*caml_domain_state_ptr().cast::<CamlDomainState>()).fiber_tail_elig = prev;
+        r
+    };
+    tag_int((sub >> 1).saturating_mul(2))
+}
+
+/// Verifies $O(1)$ constant stack depth across `2,500` tail-bounced fiber resumptions and
+/// synchronous return preservation on non-tail `fiber_tail_elig == 0` resumptions.
+///
+/// # Errors
+/// Returns [`OlangError`] if stack depth grows across tail resumptions or non-tail arithmetic fails.
+fn verify_constant_stack_tail_bounce_and_non_tail_resume() -> OlangResult<()> {
+    TAIL_BOUNCE_FIRST_SP.store(0, Ordering::SeqCst);
+    TAIL_BOUNCE_LAST_SP.store(0, Ordering::SeqCst);
+    // SAFETY: Allocating and running tail-bounced and non-tail fiber handlers on the active domain.
+    let (tail_sum, non_tail_out) = unsafe {
+        let hv = mk_closure(fn_addr_1(hv_id), 1);
+        let hx = mk_closure(fn_addr_1(hx_777), 1);
+        let hf_tail = mk_closure(fn_addr_1(hf_tail_bounce_stack_probe), 1);
+        let body_loop = mk_closure(fn_addr_1(body_yield_n_rounds), 1);
+        let k_tail = olang_rt_alloc_stack(hv, hx, hf_tail);
+        let s_out = olang_rt_runstack(k_tail, body_loop, tag_int(2_500));
+
+        let hf_nt = mk_closure(fn_addr_1(hf_non_tail_resume_mul2), 1);
+        let body_one = mk_closure(fn_addr_1(body_perform_23), 1);
+        let k_nt = olang_rt_alloc_stack(hv, hx, hf_nt);
+        let nt_out = olang_rt_runstack(k_nt, body_one, tag_int(7));
+        (s_out, nt_out)
+    };
+    let first_sp = TAIL_BOUNCE_FIRST_SP.load(Ordering::SeqCst);
+    let last_sp = TAIL_BOUNCE_LAST_SP.load(Ordering::SeqCst);
+    check(
+        first_sp != 0
+            && first_sp == last_sp
+            && tail_sum == tag_int(3_126_250)
+            && non_tail_out == tag_int(270),
+        "tail-bounced resumptions execute at constant stack address while non-tail resumptions return synchronously",
+    )
+}
+
 /// Executes all `p2b_fibers_and_signals` test stages sequentially on the active test thread.
 ///
 /// # Errors
@@ -1040,5 +1154,6 @@ fn verify_multidomain_stw_continuation_table_and_satb_survival() -> OlangResult<
 pub(super) fn run_p2b_fibers_and_signals_suite() -> OlangResult<()> {
     test_phase2b_fibers_chaining_migration_and_gc_sweep()?;
     test_phase2b_hardware_stack_overflow_and_atomic_signals()?;
-    verify_multidomain_stw_continuation_table_and_satb_survival()
+    verify_multidomain_stw_continuation_table_and_satb_survival()?;
+    verify_constant_stack_tail_bounce_and_non_tail_resume()
 }

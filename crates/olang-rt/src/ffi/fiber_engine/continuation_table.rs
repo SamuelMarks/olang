@@ -331,6 +331,18 @@ impl FiberSlotMap {
     }
 }
 
+/// Deferred tail-resumption request scheduled when a fiber switch executes in exact tail position
+/// of an active parent handler clause (`retc`, `exnc`, or `effc`).
+#[derive(Clone, Copy)]
+pub(super) struct PendingTailFiberBounce {
+    /// Target child fiber identifier to enter next.
+    pub(super) child_fid: u64,
+    /// [`ResumeCmd`] action to evaluate upon entering `child_fid`.
+    pub(super) cmd: ResumeCmd,
+    /// Optional replacement `[retc, exnc, effc]` handler closures for shallow resumptions.
+    pub(super) shallow_handlers: Option<[u64; 3]>,
+}
+
 /// Per-domain hardware coroutine scheduler, active fiber table, and stack-root provider.
 pub(in crate::ffi) struct DomainFiberEngine {
     /// Real `aarch64` / `x86_64` context switcher (`Box` gives stable address across switches).
@@ -381,6 +393,8 @@ pub(in crate::ffi) struct DomainFiberEngine {
     pub(super) resume_cmd: ResumeCmd,
     /// Mailbox holding the child [`FiberYieldEvent`] across `switch_stacks`.
     pub(super) yield_event: FiberYieldEvent,
+    /// Tail-position fiber resumption queued by an active handler clause for constant-stack trampolining.
+    pub(super) pending_tail_bounce: Option<PendingTailFiberBounce>,
 }
 
 // SAFETY: `DomainFiberEngine` is owned by a single `ThreadDomainContext` and accessed exclusively by its owning OS thread or under `thread_domain_table` STW coordination.
@@ -452,6 +466,7 @@ impl DomainFiberEngine {
             continuations: BTreeMap::new(),
             resume_cmd: ResumeCmd::ReturnVal(RuntimeValue::UNIT.raw()),
             yield_event: FiberYieldEvent::Completed(RuntimeValue::UNIT.raw()),
+            pending_tail_bounce: None,
         };
         #[cfg(not(target_family = "wasm"))]
         let mut eng = Self {
@@ -481,6 +496,7 @@ impl DomainFiberEngine {
             continuations: BTreeMap::new(),
             resume_cmd: ResumeCmd::ReturnVal(RuntimeValue::UNIT.raw()),
             yield_event: FiberYieldEvent::Completed(RuntimeValue::UNIT.raw()),
+            pending_tail_bounce: None,
         };
         #[cfg(not(target_family = "wasm"))]
         {

@@ -324,23 +324,26 @@ pub(super) fn build_elf64_with_debug_line(debug_line: &[u8], debug_line_str: &[u
 /// # Returns
 /// Self-contained Mach-O 64 image buffer.
 pub(super) fn build_macho64_with_debug_line(debug_line: &[u8], debug_line_str: &[u8]) -> Vec<u8> {
-    let cmdsize = 232_usize;
-    let line_sec_off = 264_usize;
+    let cmdsize = 312_usize;
+    let line_sec_off = 344_usize;
     let str_sec_off = line_sec_off.saturating_add(debug_line.len());
-    let mut buf = vec![0_u8; str_sec_off.saturating_add(debug_line_str.len())];
+    let text_sec_off = str_sec_off.saturating_add(debug_line_str.len());
+    let stub_text = [0xC3_u8, 0, 0, 0];
+    let mut buf = vec![0_u8; text_sec_off.saturating_add(stub_text.len())];
     put_bytes(&mut buf, 0, &0xFEED_FACF_u32.to_le_bytes());
     put_bytes(&mut buf, 16, &1_u32.to_le_bytes());
-    put_bytes(&mut buf, 20, &232_u32.to_le_bytes());
+    put_bytes(&mut buf, 20, &312_u32.to_le_bytes());
     put_bytes(&mut buf, 32, &0x19_u32.to_le_bytes());
     put_bytes(
         &mut buf,
         36,
         &u32::try_from(cmdsize).unwrap_or(0).to_le_bytes(),
     );
-    put_bytes(&mut buf, 96, &2_u32.to_le_bytes());
+    put_bytes(&mut buf, 96, &3_u32.to_le_bytes());
     for (idx, (sname, foff, fsz)) in [
         (b"__debug_line\0\0\0\0", line_sec_off, debug_line.len()),
         (b"__debug_line_str", str_sec_off, debug_line_str.len()),
+        (b"__text\0\0\0\0\0\0\0\0\0\0", text_sec_off, stub_text.len()),
     ]
     .into_iter()
     .enumerate()
@@ -360,6 +363,7 @@ pub(super) fn build_macho64_with_debug_line(debug_line: &[u8], debug_line_str: &
     }
     put_bytes(&mut buf, line_sec_off, debug_line);
     put_bytes(&mut buf, str_sec_off, debug_line_str);
+    put_bytes(&mut buf, text_sec_off, &stub_text);
     buf
 }
 

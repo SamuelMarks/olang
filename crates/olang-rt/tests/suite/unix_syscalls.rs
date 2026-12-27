@@ -862,6 +862,40 @@ fn stage_unix_lockf_and_mmap_covered() -> OlangResult<()> {
 #[cfg(unix)]
 const extern "C" fn wakeup_sigusr1_handler(_sig: i32) {}
 
+/// Verifies [`olang_rt::ffi::unix_ops::widen_posix_metadata_sample`] and deterministic
+/// pipe-synchronized `caml_unix_waitpid` (`WNOHANG` observing `pid == 0` followed by blocking reap).
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+#[cfg(unix)]
+fn verify_pipe_synchronized_unix_waitpid() -> OlangResult<()> {
+    check(
+        olang_rt::ffi::unix_ops::widen_posix_metadata_sample((
+            0o755_u16, -2_i32, 3_u32, -4_i64, 5_u64,
+        )) == [0o755, -2, 3, -4, 5],
+        "widen_posix_metadata_sample covers all ToPosixI64 integer widths",
+    )?;
+    let argv_cat = mk_block(0, &[mk_str("cat")]);
+    let sync_pipe = call_prim_cstr("caml_unix_pipe", &[mk_some(ti(1)), ti(0)]);
+    let sync_r = rd_field(sync_pipe, 0);
+    let sync_w = rd_field(sync_pipe, 1);
+    let cpid1 = call_prim_cstr(
+        "caml_unix_create_process",
+        &[mk_str("cat"), argv_cat, sync_r, ti(1), ti(2)],
+    );
+    let _ = call_prim_cstr("caml_unix_close", &[sync_r]);
+    let w_nohang = call_prim_cstr(
+        "caml_unix_waitpid",
+        &[mk_list(&[ti(0), ti(1), ti(99)]), cpid1],
+    );
+    let _ = call_prim_cstr("caml_unix_close", &[sync_w]);
+    let w_reaped = call_prim_cstr("caml_unix_waitpid", &[ti(0), cpid1]);
+    check(
+        rd_field(w_nohang, 0) == ti(0) && rd_field(w_reaped, 0) == cpid1,
+        "pipe-synchronized WNOHANG observes running child before deterministic reap",
+    )
+}
+
 /// Covers process lifecycle, signals, UIDs/GIDs, and calendar/CPU time primitives.
 ///
 /// # Errors
@@ -907,18 +941,10 @@ fn stage_unix_proc_signals_and_time_covered() -> OlangResult<()> {
         "gmtime/localtime/mktime",
     )?;
 
-    // `create_process`, `create_process_native`, `waitpid` (`WNOHANG` 0 + exit), `wait`, `exec*`, `exit`:
+    // `create_process`, `create_process_native`, race-free pipe-synchronized `waitpid` (`WNOHANG` 0 + exit), `wait`, `exec*`, `exit`:
+    verify_pipe_synchronized_unix_waitpid()?;
     let argv_true = mk_block(0, &[mk_str("true")]);
     let env_arr = mk_block(0, &[mk_str("A=1")]);
-    let cpid1 = call_prim_cstr(
-        "caml_unix_create_process",
-        &[mk_str("true"), argv_true, ti(0), ti(1), ti(2)],
-    );
-    let _ = call_prim_cstr(
-        "caml_unix_waitpid",
-        &[mk_list(&[ti(0), ti(1), ti(99)]), cpid1],
-    );
-    let _ = call_prim_cstr("caml_unix_waitpid", &[ti(0), cpid1]);
     let cpid2 = call_prim_cstr(
         "caml_unix_create_process_native",
         &[

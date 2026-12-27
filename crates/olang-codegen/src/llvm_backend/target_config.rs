@@ -33,6 +33,7 @@ use mlir_sys::LLVMGetBufferStart;
 use mlir_sys::LLVMGetEnumAttributeKindForName;
 use mlir_sys::LLVMGetFirstFunction;
 use mlir_sys::LLVMGetFirstGlobal;
+use mlir_sys::LLVMGetModuleContext;
 use mlir_sys::LLVMGetNextFunction;
 use mlir_sys::LLVMGetNextGlobal;
 use mlir_sys::LLVMGetValueName2;
@@ -706,11 +707,12 @@ impl Llvm23TargetBackend {
         Ok(bytes)
     }
 
-    /// Serializes `llvm_mod` into LLVM `ThinLTO` bitcode bytes via `LLVMWriteBitcodeToMemoryBuffer`.
+    /// Serializes `llvm_mod` into LLVM `ThinLTO`/`FullLTO` bitcode bytes via `LLVMWriteBitcodeToMemoryBuffer`
+    /// after stamping `"target-cpu"` and `"target-features"` function attributes onto `llvm_mod`.
     ///
     /// # Arguments
     /// * `llvm_mod` - Validated `LLVMModuleRef` to serialize as bitcode.
-    /// * `triple` - Validated [`TargetTriple`].
+    /// * `tm_spec` - [`TargetMachineSpec`] providing target triple, CPU policy, and Wasm feature overrides.
     /// * `artifact` - Diagnostic artifact filename.
     ///
     /// # Returns
@@ -721,9 +723,17 @@ impl Llvm23TargetBackend {
     pub(super) fn emit_bitcode_buffer_raw(
         &self,
         llvm_mod: LLVMModuleRef,
-        triple: &TargetTriple,
+        tm_spec: &TargetMachineSpec<'_>,
         artifact: &str,
     ) -> OlangResult<Vec<u8>> {
+        let triple = tm_spec.triple;
+        let (raw_cpu, raw_features) = resolve_cpu_and_features_for_target(
+            triple,
+            tm_spec.cpu_policy,
+            tm_spec.wasm_features_override,
+        );
+        let llvm_features = sanitize_llvm23_target_features(triple, raw_features);
+        stamp_lto_target_cpu_and_features(llvm_mod, &raw_cpu, &llvm_features);
         let bc_triple = normalize_bitcode_triple(triple.as_str());
         let bc_triple_cstr = cstring_for_codegen(&bc_triple, triple.as_str(), artifact)?;
         let mem_buf = if self.fault == BackendFault::EmitMemoryBufferFailure {
@@ -933,6 +943,52 @@ pub(super) fn configure_module_target_and_source(
             src_bytes.as_ptr().cast::<c_char>(),
             src_bytes.len(),
         );
+    }
+}
+
+/// Stamps `"target-cpu"` and `"target-features"` string attributes onto every function in `llvm_mod`
+/// so link-time codegen (`wasm-ld` / `ld.lld` / `lld-link` `ThinLTO` & `FullLTO`) preserves target ISA
+/// features such as `+atomics,+bulk-memory,+simd128,+tail-call`.
+///
+/// # Arguments
+/// * `llvm_mod` - Target `LLVMModuleRef` about to be serialized as LTO bitcode.
+/// * `cpu` - Target CPU identifier string.
+/// * `features` - Sanitized comma-separated `+feature` string (may be empty).
+fn stamp_lto_target_cpu_and_features(llvm_mod: LLVMModuleRef, cpu: &str, features: &str) {
+    let cpu_key = "target-cpu";
+    let feat_key = "target-features";
+    let cpu_key_len = c_uint::try_from(cpu_key.len()).unwrap_or(0);
+    let cpu_str_len = c_uint::try_from(cpu.len()).unwrap_or(0);
+    let feat_key_len = c_uint::try_from(feat_key.len()).unwrap_or(0);
+    let feat_str_len = c_uint::try_from(features.len()).unwrap_or(0);
+    // SAFETY: `llvm_mod` is a valid non-null LLVM 23 module; `LLVMCreateStringAttribute` copies
+    // both key and value byte slices into context-owned storage.
+    unsafe {
+        let llvm_ctx = LLVMGetModuleContext(llvm_mod);
+        let cpu_attr = ffi::LLVMCreateStringAttribute(
+            llvm_ctx,
+            cpu_key.as_ptr().cast::<c_char>(),
+            cpu_key_len,
+            cpu.as_ptr().cast::<c_char>(),
+            cpu_str_len,
+        );
+        let feat_attr = (!features.is_empty()).then(|| {
+            ffi::LLVMCreateStringAttribute(
+                llvm_ctx,
+                feat_key.as_ptr().cast::<c_char>(),
+                feat_key_len,
+                features.as_ptr().cast::<c_char>(),
+                feat_str_len,
+            )
+        });
+        let mut func = LLVMGetFirstFunction(llvm_mod);
+        while !func.is_null() {
+            LLVMAddAttributeAtIndex(func, ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX, cpu_attr);
+            if let Some(fa) = feat_attr {
+                LLVMAddAttributeAtIndex(func, ffi::LLVM_ATTRIBUTE_FUNCTION_INDEX, fa);
+            }
+            func = LLVMGetNextFunction(func);
+        }
     }
 }
 

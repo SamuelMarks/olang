@@ -368,26 +368,61 @@ pub(super) fn live_hardware_csr_relocated_across_perform_minor_gc_and_compaction
     run_parallel_minor_gc_derived_csr_check()
 }
 
+/// Verifies [`macho_unwind_module_from_raw_header`] across `NULL`, invalid magic, missing
+/// `__unwind_info`, and valid mapped `__unwind_info` + `__eh_frame` 4,096-byte synthetic headers.
+///
+/// # Errors
+/// Returns [`olang_error::OlangError`] if any guard or valid Mach-O module decode check fails.
+fn verify_macho_unwind_module_from_raw_header() -> OlangResult<()> {
+    let blank_page = [0_u8; 4096];
+    let mut no_uw_macho = [0_u8; 4096];
+    let hdr_no_uw = build_synthetic_macho64_header(b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0x4000);
+    put_bytes(&mut no_uw_macho, 0, &hdr_no_uw);
+    put_bytes(&mut no_uw_macho, 160, &0_u64.to_le_bytes());
+    let mut valid_macho = [0_u8; 4096];
+    put_bytes(&mut valid_macho, 0, &hdr_no_uw);
+    let base_u64 = u64::try_from(valid_macho.as_ptr().addr()).unwrap_or(0);
+    put_bytes(&mut valid_macho, 72, &base_u64.to_le_bytes());
+    put_bytes(&mut valid_macho, 80, &0x1000_u64.to_le_bytes());
+    put_bytes(
+        &mut valid_macho,
+        152,
+        &base_u64.saturating_add(0x400).to_le_bytes(),
+    );
+    put_bytes(&mut valid_macho, 160, &0x100_u64.to_le_bytes());
+    put_bytes(
+        &mut valid_macho,
+        232,
+        &base_u64.saturating_add(0x500).to_le_bytes(),
+    );
+    put_bytes(&mut valid_macho, 240, &0x100_u64.to_le_bytes());
+    put_bytes(
+        &mut valid_macho,
+        312,
+        &base_u64.saturating_add(0x600).to_le_bytes(),
+    );
+    put_bytes(&mut valid_macho, 320, &0x100_u64.to_le_bytes());
+    // SAFETY: Passing `NULL` and 4,096-byte initialized stack pages whose section spans lie inside `valid_macho`.
+    unsafe {
+        ensure(
+            macho_unwind_module_from_raw_header(core::ptr::null(), 0).is_none()
+                && macho_unwind_module_from_raw_header(blank_page.as_ptr(), 0).is_none()
+                && macho_unwind_module_from_raw_header(no_uw_macho.as_ptr(), 0).is_none()
+                && macho_unwind_module_from_raw_header(valid_macho.as_ptr(), 0).is_some_and(|m| {
+                    m.unwind_info_bytes.len() == 0x100 && m.eh_frame_module.is_some()
+                }),
+            "macho_unwind_module_from_raw_header null/invalid/missing-unwind-info and valid module",
+        )
+    }
+}
+
 /// Verifies live OS thread unwinding (`unwind_host_stack_pcs` + `collect_unwound_frames_in_sorted`),
 /// `macho_unwind_module_from_raw_header` guards, and Unix `Dynlink` `__olang_backtrace_sites` + `olang_plugin_init`.
 ///
 /// # Errors
 /// Returns [`olang_error::OlangError`] if live stack unwinding or `Dynlink` registration fails.
 pub(super) fn live_host_stack_unwinder_and_dynlink_backtrace_plugin_covered() -> OlangResult<()> {
-    let blank_page = [0_u8; 4096];
-    let mut no_uw_macho = [0_u8; 4096];
-    let hdr_no_uw = build_synthetic_macho64_header(b"__TEXT\0\0\0\0\0\0\0\0\0\0", 0x4000);
-    put_bytes(&mut no_uw_macho, 0, &hdr_no_uw);
-    put_bytes(&mut no_uw_macho, 160, &0_u64.to_le_bytes());
-    // SAFETY: Passing `NULL` and 4,096-byte initialized stack pages.
-    unsafe {
-        ensure(
-            macho_unwind_module_from_raw_header(core::ptr::null(), 0).is_none()
-                && macho_unwind_module_from_raw_header(blank_page.as_ptr(), 0).is_none()
-                && macho_unwind_module_from_raw_header(no_uw_macho.as_ptr(), 0).is_none(),
-            "macho_unwind_module_from_raw_header null/invalid/missing-unwind-info guards",
-        )?;
-    }
+    verify_macho_unwind_module_from_raw_header()?;
 
     let anchor: u64 = 0x1234;
     let sp_now = (&raw const anchor).addr();
@@ -809,7 +844,7 @@ fn eh_and_macho_cursors_bridge_mapped_tableless_frames_via_fp_fallback() -> Olan
         eh_cur.next_frame().is_some_and(|f| f.return_pc == 0x5010) && eh_cur.next_frame().is_none(),
         "EhFrameUnwindCursor bridges mapped FDE-less frame then stops at RA==0",
     )?;
-    for unmapped_pc in [0_u64, 0x9000] {
+    for unmapped_pc in [0_u64, 0x1000, 0x9000] {
         let s =
             DwarfUnwindRegs::from_live_seed(StackMapArch::Aarch64, unmapped_pc, 0x1000, 0x1020, 0);
         let mut c = EhFrameUnwindCursor::new(&eh_mods, s, (0x1000, 0x2000), &read_map)
@@ -838,7 +873,7 @@ fn eh_and_macho_cursors_bridge_mapped_tableless_frames_via_fp_fallback() -> Olan
         m_cur.next_frame().is_some_and(|f| f.return_pc == 0x5010) && m_cur.next_frame().is_none(),
         "MachoCompactUnwindCursor bridges mapped encoding==0 frame then stops at RA==0",
     )?;
-    for unmapped_pc in [0_u64, 0x9000] {
+    for unmapped_pc in [0_u64, 0x1000, 0x9000] {
         let s =
             DwarfUnwindRegs::from_live_seed(StackMapArch::Aarch64, unmapped_pc, 0x1000, 0x1020, 0);
         let mut c = MachoCompactUnwindCursor::with_paused_mc_addr(

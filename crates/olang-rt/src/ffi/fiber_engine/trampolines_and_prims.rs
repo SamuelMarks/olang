@@ -220,10 +220,11 @@ fn finish_hw_fiber_body(
         .fibers
         .get(parent_id)
         .map_or(StackContextId(1), |p_slot| {
-            // SAFETY: Restoring parent's `exn_handler`, `local_roots`, and `current_stack` on `exit_ds`.
+            // SAFETY: Restoring parent's `exn_handler`, `local_roots`, `fiber_tail_elig`, and `current_stack` on `exit_ds`.
             unsafe {
                 (*exit_ds).exn_handler = p_slot.saved_exn_handler;
                 (*exit_ds).local_roots = p_slot.saved_local_roots;
+                (*exit_ds).fiber_tail_elig = 0;
                 (*exit_ds).current_stack = AbiPtr64::from_mut_ptr(
                     core::ptr::with_exposed_provenance_mut::<u8>(p_slot.stack_base),
                 );

@@ -625,9 +625,19 @@ unsafe fn call_overapplied_step_with_rooted_tail(
             AbiPtr64::null(),
         ],
     };
-    unsafe { (*active_ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut rem_frame) };
+    // SAFETY: Over-applied intermediate step is non-tail because remaining arguments will be applied afterward.
+    let prev_elig = unsafe {
+        (*active_ds).local_roots = AbiPtr64::from_mut_ptr(&raw mut rem_frame);
+        core::mem::replace(&mut (*active_ds).fiber_tail_elig, 0)
+    };
+    // SAFETY: Invoking non-final step closure with rooted unconsumed tail arguments.
     let step_res = unsafe { call_closure_code(active_ds, code_addr, step_words) };
-    unsafe { (*active_ds).local_roots = prev_roots };
+    let exit_ds = ensure_thread_domain_ptr();
+    // SAFETY: Restoring `local_roots` and `fiber_tail_elig` on the active domain before the final step.
+    unsafe {
+        (*exit_ds).local_roots = prev_roots;
+        (*exit_ds).fiber_tail_elig = prev_elig;
+    };
     Ok(step_res?.cast_unsigned())
 }
 

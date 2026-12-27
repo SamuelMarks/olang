@@ -24,8 +24,8 @@ use std::sync::atomic::Ordering;
 #[cfg(any(target_family = "wasm", not(target_family = "wasm")))]
 use super::ROOT_HW_FIBER_ID;
 use super::continuation_table::{
-    FiberYieldEvent, ResumeCmd, alloc_cont_block_with_rooted_words, detach_cont_for_reperform,
-    next_global_cont_id,
+    FiberYieldEvent, PendingTailFiberBounce, ResumeCmd, alloc_cont_block_with_rooted_words,
+    detach_cont_for_reperform, next_global_cont_id,
 };
 #[cfg(not(target_family = "wasm"))]
 use super::continuation_table::{
@@ -96,6 +96,33 @@ unsafe fn eval_resume_cmd(ds: *mut CamlDomainState, cmd: ResumeCmd) -> u64 {
     }
 }
 
+/// Invokes a unary parent handler closure `handler_raw(arg_raw)` on `ds` with `fiber_tail_elig = 1`,
+/// restoring the enclosing `fiber_tail_elig` word afterward.
+///
+/// # Arguments
+/// * `ds` - Parent `*mut CamlDomainState`.
+/// * `handler_raw` - Unary handler closure raw word.
+/// * `arg_raw` - Argument raw word passed to `handler_raw`.
+///
+/// # Returns
+/// Handler return value word.
+///
+/// # Safety
+/// `ds` must point to the calling thread's valid [`CamlDomainState`].
+unsafe fn invoke_tail_eligible_unary_handler(
+    ds: *mut CamlDomainState,
+    handler_raw: u64,
+    arg_raw: u64,
+) -> i64 {
+    // SAFETY: Arming `fiber_tail_elig = 1` across unary handler invocation and restoring afterward.
+    unsafe {
+        let prev_elig = core::mem::replace(&mut (*ds).fiber_tail_elig, 1);
+        let res = olang_rt_apply1(ds, handler_raw.cast_signed(), arg_raw.cast_signed());
+        (*ensure_thread_domain_ptr()).fiber_tail_elig = prev_elig;
+        res
+    }
+}
+
 /// Dispatches the child `FiberYieldEvent` (`retc` / `exnc` / `effc`) on the parent stack.
 ///
 /// # Arguments
@@ -122,16 +149,16 @@ unsafe fn dispatch_parent_yield_event(
             if RuntimeValue::from_raw(handlers[0]).is_immediate() {
                 return val_raw.cast_signed();
             }
-            // SAFETY: Calling `retc(val)` on parent stack after releasing child stack.
-            unsafe { olang_rt_apply1(ds, handlers[0].cast_signed(), val_raw.cast_signed()) }
+            // SAFETY: Calling `retc(val)` on parent stack with `fiber_tail_elig = 1`.
+            unsafe { invoke_tail_eligible_unary_handler(ds, handlers[0], val_raw) }
         }
         FiberYieldEvent::Raised(exn_raw) => {
             if RuntimeValue::from_raw(handlers[1]).is_immediate() {
                 // SAFETY: Re-raising unhandled fiber exception onto parent stack.
                 unsafe { raise_raw_bucket_noreturn(exn_raw) };
             }
-            // SAFETY: Calling `exnc(exn)` on parent stack after releasing child stack.
-            unsafe { olang_rt_apply1(ds, handlers[1].cast_signed(), exn_raw.cast_signed()) }
+            // SAFETY: Calling `exnc(exn)` on parent stack with `fiber_tail_elig = 1`.
+            unsafe { invoke_tail_eligible_unary_handler(ds, handlers[1], exn_raw) }
         }
         FiberYieldEvent::Performed(init_eff_raw) => {
             let (eff_raw, next_handlers, k_blk) = run_on_domain_c_stack(|| {
@@ -198,15 +225,22 @@ unsafe fn dispatch_parent_yield_event(
                     let er = eff_raw.cast_signed();
                     let kr = k_blk.raw().cast_signed();
                     run_on_chained_fiber_segment_if_low_headroom(2304, || {
-                        // SAFETY: Calling `effc eff k_blk` (2 curried args) with guaranteed `>= 2304`B headroom.
-                        unsafe { caml_callback2(h2, er, kr) }
+                        let cur_ds = ensure_thread_domain_ptr();
+                        // SAFETY: Calling `effc eff k_blk` with `fiber_tail_elig = 1` and `>= 2304`B headroom.
+                        unsafe {
+                            let prev_elig = core::mem::replace(&mut (*cur_ds).fiber_tail_elig, 1);
+                            let res = caml_callback2(h2, er, kr);
+                            (*ensure_thread_domain_ptr()).fiber_tail_elig = prev_elig;
+                            res
+                        }
                     })
                 }
                 EffDispatchMode::TuplePair => {
                     let (h2_post, pair) =
                         alloc_effect_tuple_pair(handlers[2], eff_raw, k_blk.raw());
-                    // SAFETY: Calling `effc (eff_raw, k_blk)`.
-                    unsafe { olang_rt_apply1(ds, h2_post.cast_signed(), pair.raw().cast_signed()) }
+                    let cur_ds = ensure_thread_domain_ptr();
+                    // SAFETY: Calling `effc (eff_raw, k_blk)` with `fiber_tail_elig = 1`.
+                    unsafe { invoke_tail_eligible_unary_handler(cur_ds, h2_post, pair.raw()) }
                 }
             }
         }
@@ -338,10 +372,11 @@ unsafe fn prepare_drive_switch(
             *child_slot.handlers = sh;
         }
         child_slot.parent = Some(caller_id);
-        // SAFETY: Installing `child_fid`'s saved `exn_handler`, `local_roots`, and `current_stack`.
+        // SAFETY: Installing `child_fid`'s saved `exn_handler`, `local_roots`, `current_stack`, and clearing `fiber_tail_elig`.
         unsafe {
             (*ds).exn_handler = child_slot.saved_exn_handler;
             (*ds).local_roots = child_slot.saved_local_roots;
+            (*ds).fiber_tail_elig = 0;
             (*ds).current_stack = AbiPtr64::from_mut_ptr(core::ptr::with_exposed_provenance_mut::<
                 u8,
             >(child_slot.stack_base));
@@ -396,7 +431,56 @@ fn complete_drive_switch(
     })
 }
 
+/// Queues `(child_fid, cmd, shallow_handlers)` into [`super::DomainFiberEngine::pending_tail_bounce`] when
+/// `ds` is currently in exact tail position of an active parent fiber handler clause.
+///
+/// # Arguments
+/// * `ds` - Executing `*mut CamlDomainState`.
+/// * `child_fid` - Target child fiber identifier.
+/// * `cmd` - [`ResumeCmd`] to run upon entering `child_fid`.
+/// * `shallow_handlers` - Optional replacement `[retc, exnc, effc]` closures for shallow resume.
+///
+/// # Returns
+/// `true` if a constant-stack tail bounce was queued, `false` to execute the fiber switch synchronously.
+///
+/// # Safety
+/// `ds` must point to the calling thread's valid [`CamlDomainState`].
+#[inline(never)]
+unsafe fn try_schedule_tail_fiber_bounce(
+    ds: *mut CamlDomainState,
+    child_fid: u64,
+    cmd: ResumeCmd,
+    shallow_handlers: Option<[u64; 3]>,
+) -> bool {
+    // SAFETY: `ds` points to the calling thread's valid `CamlDomainState`.
+    if unsafe { (*ds).fiber_tail_elig } == 0 {
+        return false;
+    }
+    // SAFETY: Clearing `fiber_tail_elig` before unwinding the handler tail frames back to `drive_fiber_step_on_active_segment`.
+    unsafe { (*ds).fiber_tail_elig = 0 };
+    with_thread_domain(|tctx| {
+        tctx.hw_fibers.pending_tail_bounce = Some(PendingTailFiberBounce {
+            child_fid,
+            cmd,
+            shallow_handlers,
+        });
+    });
+    true
+}
+
+/// Pops any queued [`PendingTailFiberBounce`] from the active domain's [`super::DomainFiberEngine`].
+///
+/// # Returns
+/// `Some(PendingTailFiberBounce)` when the preceding handler clause tail-resumed a fiber, else `None`.
+#[inline(never)]
+fn take_pending_tail_bounce() -> Option<PendingTailFiberBounce> {
+    with_thread_domain(|tctx| tctx.hw_fibers.pending_tail_bounce.take())
+}
+
 /// Inner implementation of [`drive_fiber_step`] after prologue stack-headroom verification.
+///
+/// Executes tail-position cooperative handler resumptions (`effc -> ... -> Effect.Deep.continue`) via
+/// an $O(1)$-stack trampoline loop instead of nesting recursive runtime frames.
 ///
 /// # Arguments
 /// * `ds` - Executing `*mut CamlDomainState`.
@@ -411,25 +495,40 @@ fn complete_drive_switch(
 /// `ds` must point to the calling thread's valid [`CamlDomainState`].
 unsafe fn drive_fiber_step_on_active_segment(
     ds: *mut CamlDomainState,
-    child_fid: u64,
-    cmd: ResumeCmd,
-    shallow_handlers: Option<[u64; 3]>,
+    mut child_fid: u64,
+    mut cmd: ResumeCmd,
+    mut shallow_handlers: Option<[u64; 3]>,
 ) -> i64 {
-    let frame_anchor: u64 = 0;
-    let anchor_addr = (&raw const frame_anchor).addr();
     // SAFETY: `ds` is valid on the calling thread.
-    let Some((arch_ptr, caller_ctx, child_ctx)) =
-        (unsafe { prepare_drive_switch(ds, anchor_addr, child_fid, cmd, shallow_handlers) })
-    else {
-        raise_continuation_already_resumed();
-    };
+    if unsafe { try_schedule_tail_fiber_bounce(ds, child_fid, cmd, shallow_handlers) } {
+        return RuntimeValue::UNIT.raw().cast_signed();
+    }
+    loop {
+        let cur_ds = ensure_thread_domain_ptr();
+        let frame_anchor: u64 = 0;
+        let anchor_addr = (&raw const frame_anchor).addr();
+        // SAFETY: `cur_ds` is valid on the calling thread.
+        let Some((arch_ptr, caller_ctx, child_ctx)) = (unsafe {
+            prepare_drive_switch(cur_ds, anchor_addr, child_fid, cmd, shallow_handlers)
+        }) else {
+            raise_continuation_already_resumed();
+        };
 
-    // SAFETY: Switching from `caller_ctx` to `child_ctx` with zero `OlangResult` stack temporaries.
-    unsafe { (*arch_ptr).switch_stacks_or_abort(caller_ctx, child_ctx, raise_invalid_arg_err) };
+        // SAFETY: Switching from `caller_ctx` to `child_ctx` with zero `OlangResult` stack temporaries.
+        unsafe { (*arch_ptr).switch_stacks_or_abort(caller_ctx, child_ctx, raise_invalid_arg_err) };
 
-    let (post_switch_ds, event, handlers, eff_mode) = complete_drive_switch(child_fid);
-    // SAFETY: Invoking `retc`/`exnc`/`effc` on parent stack using freshly reloaded `post_switch_ds`.
-    unsafe { dispatch_parent_yield_event(post_switch_ds, child_fid, event, handlers, eff_mode) }
+        let (post_switch_ds, event, handlers, eff_mode) = complete_drive_switch(child_fid);
+        // SAFETY: Invoking `retc`/`exnc`/`effc` on parent stack using freshly reloaded `post_switch_ds`.
+        let handler_res = unsafe {
+            dispatch_parent_yield_event(post_switch_ds, child_fid, event, handlers, eff_mode)
+        };
+        let Some(next_bounce) = take_pending_tail_bounce() else {
+            return handler_res;
+        };
+        child_fid = next_bounce.child_fid;
+        cmd = next_bounce.cmd;
+        shallow_handlers = next_bounce.shallow_handlers;
+    }
 }
 
 /// Enters an allocated continuation/fiber `cont_or_fib` from `@olang_rt_runstack` running `fn_val(arg_val)`.
@@ -512,10 +611,11 @@ unsafe fn prepare_perform_yield(
     } else {
         0
     };
-    // SAFETY: Restoring parent's `exn_handler`, `local_roots`, and `current_stack`.
+    // SAFETY: Restoring parent's `exn_handler`, `local_roots`, `fiber_tail_elig`, and `current_stack`.
     let parent_ctx = unsafe {
         (*active_ds).exn_handler = p_slot.saved_exn_handler;
         (*active_ds).local_roots = p_slot.saved_local_roots;
+        (*active_ds).fiber_tail_elig = 0;
         (*active_ds).current_stack = AbiPtr64::from_mut_ptr(
             core::ptr::with_exposed_provenance_mut::<u8>(p_slot.stack_base),
         );
@@ -704,6 +804,7 @@ unsafe fn commit_native_perform_plan_leaf(
         (*plan.cur_slot).saved_local_roots = (*plan.active_ds).local_roots;
         (*plan.active_ds).exn_handler = plan.p_exn;
         (*plan.active_ds).local_roots = plan.p_roots;
+        (*plan.active_ds).fiber_tail_elig = 0;
         (*plan.active_ds).current_stack = plan.p_cur_stk;
         eng.pending_perform_plan = None;
         eng.yield_event = FiberYieldEvent::Performed(eff_raw);

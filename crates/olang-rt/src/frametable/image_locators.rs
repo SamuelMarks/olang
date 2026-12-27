@@ -869,16 +869,17 @@ fn query_windows_pe_image_slide_for_addr(target_addr: usize) -> (i64, Option<(u6
         fn GetModuleFileNameW(hmodule: usize, lpfilename: *mut u16, nsize: u32) -> u32;
     }
     use std::os::windows::ffi::OsStringExt as _;
-    let mut hmod: usize = 0;
-    if target_addr == 0 {
+    let hmod = if target_addr == 0 {
         // SAFETY: `GetModuleHandleW(NULL)` returns the primary `.exe` `HMODULE` load base.
-        hmod = unsafe { GetModuleHandleW(core::ptr::null()) };
+        unsafe { GetModuleHandleW(core::ptr::null()) }
     } else {
+        let mut resolved_hmod: usize = 0;
         let addr_ptr = core::ptr::with_exposed_provenance::<u16>(target_addr);
         // SAFETY: `GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | UNCHANGED_REFCOUNT` (`0x06`) resolves
         // the containing module base without mutating its loader reference count.
-        let _ = unsafe { GetModuleHandleExW(0x0000_0006, addr_ptr, &raw mut hmod) };
-    }
+        let _ = unsafe { GetModuleHandleExW(0x0000_0006, addr_ptr, &raw mut resolved_hmod) };
+        resolved_hmod
+    };
     if hmod == 0 {
         return (0, None);
     }

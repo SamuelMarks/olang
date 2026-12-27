@@ -968,6 +968,26 @@ impl ToPosixI64 for u64 {
     }
 }
 
+/// Widens a representative `(u16, i32, u32, i64, u64)` POSIX metadata tuple via `ToPosixI64`
+/// across all target-varying `libc::stat` and `libc::tms` integer widths.
+///
+/// # Arguments
+/// * `vals` - Sample `(u16, i32, u32, i64, u64)` POSIX integer tuple.
+///
+/// # Returns
+/// Widened `[i64; 5]` array preserving signedness and bit patterns.
+#[cfg(unix)]
+#[must_use]
+pub fn widen_posix_metadata_sample(vals: (u16, i32, u32, i64, u64)) -> [i64; 5] {
+    [
+        vals.0.to_posix_i64(),
+        vals.1.to_posix_i64(),
+        vals.2.to_posix_i64(),
+        vals.3.to_posix_i64(),
+        vals.4.to_posix_i64(),
+    ]
+}
+
 /// Top-level dispatcher for `Unix` (`caml_unix_*`), `CamlinternalMod` (`caml_mod_*`),
 /// `CamlinternalOO` (`caml_oo_*`), and `Dynlink` (`caml_dynlink_*`) runtime primitives.
 ///

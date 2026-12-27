@@ -45,7 +45,7 @@ pub use self::text_fn_driver::{
     convert_oml_to_llvm_text, convert_oml_to_llvm_text_with_mode, convert_oml_to_llvm_verified,
     convert_oml_to_llvm_verified_with_mode, encode_static_ocaml_string_words,
 };
-use self::wasm_shadow_roots::DeferredWasmRootsLink;
+use self::wasm_shadow_roots::{DeferredWasmRootsLink, DomainArgPresence};
 
 /// Word offset `0` (`0` bytes) of `young_ptr` inside `#[repr(C)] CamlDomainState`.
 pub const DOMAIN_YOUNG_PTR_WORD: i64 = 0;
@@ -61,6 +61,9 @@ pub const DOMAIN_YOUNG_END_WORD: i64 = 3;
 
 /// Word offset `6` (`48` bytes) of `exn_handler` inside `#[repr(C)] CamlDomainState`.
 pub const DOMAIN_EXN_HANDLER_WORD: i64 = 6;
+
+/// Word offset `12` (`96` bytes) of `fiber_tail_elig` inside `#[repr(C)] CamlDomainState`.
+pub const DOMAIN_FIBER_TAIL_ELIG_WORD: i64 = 12;
 
 /// Maps an `oml` or builtin [`MlirType`] to its MLIR `llvm` dialect type string (`i64`, `!llvm.ptr`, etc.)
 /// under [`GcRootLoweringMode::ShadowStackFallback`].
@@ -640,6 +643,8 @@ struct FnEmitState {
     fn_ret_ty: Option<&'static str>,
     /// Lowered LLVM parameter types of the enclosing function.
     fn_param_tys: Vec<&'static str>,
+    /// Whether `%arg0` of the enclosing function is `!oml.domain_state`.
+    has_domain_arg0: DomainArgPresence,
     /// Monotonic counter for minting fresh `%vN` SSA names.
     next_tmp: u32,
     /// Monotonic counter for minting fresh `^spN` inline fast/slow blocks.
@@ -1133,6 +1138,101 @@ impl FnEmitState {
             "    llvm.store {fresh_ds}, {sp} : !llvm.ptr, !llvm.ptr"
         ));
         self.active_block_ds = Some(fresh_ds);
+    }
+
+    /// Resolves a dominating `%domain` `!llvm.ptr` SSA value in the active basic block.
+    ///
+    /// # Arguments
+    /// * `mctx` - Module [`ModuleEmitCtx`].
+    ///
+    /// # Returns
+    /// Active `!llvm.ptr` SSA identifier pointing to `CamlDomainState`.
+    fn resolve_active_domain_ptr(&mut self, mctx: &mut ModuleEmitCtx) -> String {
+        if let Some((ds_id, _)) = self.domain_reload_slot {
+            return self.use_val(SsaVal {
+                id: ds_id,
+                ty: MlirType::Oml(OmlType::DomainState),
+            });
+        }
+        if self.has_domain_arg0 == DomainArgPresence::Present {
+            return String::from("%arg0");
+        }
+        mctx.require_leaf_rt_fn("caml_domain_state_ptr", &[], Some("!llvm.ptr"));
+        let ds_v = self.fresh_val();
+        self.lines.push(format!(
+            "    {ds_v} = llvm.call @caml_domain_state_ptr() : () -> !llvm.ptr"
+        ));
+        ds_v
+    }
+
+    /// Clears `CamlDomainState::fiber_tail_elig` (`ds[12]`) prior to a non-tail call and returns
+    /// the saved `prev_elig` (`i64`) SSA identifier for post-call restoration.
+    ///
+    /// # Arguments
+    /// * `mctx` - Module [`ModuleEmitCtx`].
+    ///
+    /// # Returns
+    /// Saved `prev_elig` (`i64`) SSA identifier.
+    fn enter_non_tail_fiber_elig(&mut self, mctx: &mut ModuleEmitCtx) -> String {
+        let ds_v = self.resolve_active_domain_ptr(mctx);
+        self.enter_non_tail_fiber_elig_with_ds(&ds_v)
+    }
+
+    /// Clears `ds_v[12]` (`CamlDomainState::fiber_tail_elig`) prior to a non-tail call and returns
+    /// the saved `prev_elig` (`i64`) SSA identifier.
+    ///
+    /// # Arguments
+    /// * `ds_v` - Active `%domain` `!llvm.ptr` SSA identifier.
+    ///
+    /// # Returns
+    /// Saved `prev_elig` (`i64`) SSA identifier.
+    fn enter_non_tail_fiber_elig_with_ds(&mut self, ds_v: &str) -> String {
+        let (c12, ep, prev, z0) = (
+            self.fresh_val(),
+            self.fresh_val(),
+            self.fresh_val(),
+            self.fresh_val(),
+        );
+        self.lines.push(format!(
+            "    {c12} = llvm.mlir.constant({DOMAIN_FIBER_TAIL_ELIG_WORD} : i64) : i64"
+        ));
+        self.lines.push(format!(
+            "    {ep} = llvm.getelementptr inbounds {ds_v}[{c12}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+        self.lines
+            .push(format!("    {prev} = llvm.load {ep} : !llvm.ptr -> i64"));
+        self.lines
+            .push(format!("    {z0} = llvm.mlir.constant(0 : i64) : i64"));
+        self.lines
+            .push(format!("    llvm.store {z0}, {ep} : i64, !llvm.ptr"));
+        prev
+    }
+
+    /// Restores `CamlDomainState::fiber_tail_elig` (`ds[12]`) to `prev_elig` after a non-tail call returns.
+    ///
+    /// # Arguments
+    /// * `mctx` - Module [`ModuleEmitCtx`].
+    /// * `prev_elig` - Saved `i64` SSA identifier returned by [`Self::enter_non_tail_fiber_elig`].
+    fn exit_non_tail_fiber_elig(&mut self, mctx: &mut ModuleEmitCtx, prev_elig: &str) {
+        let ds_v = self.resolve_active_domain_ptr(mctx);
+        self.exit_non_tail_fiber_elig_with_ds(&ds_v, prev_elig);
+    }
+
+    /// Restores `ds_v[12]` (`CamlDomainState::fiber_tail_elig`) to `prev_elig` after a non-tail call returns.
+    ///
+    /// # Arguments
+    /// * `ds_v` - Active `%domain` `!llvm.ptr` SSA identifier.
+    /// * `prev_elig` - Saved `i64` SSA identifier.
+    fn exit_non_tail_fiber_elig_with_ds(&mut self, ds_v: &str, prev_elig: &str) {
+        let (c12, ep) = (self.fresh_val(), self.fresh_val());
+        self.lines.push(format!(
+            "    {c12} = llvm.mlir.constant({DOMAIN_FIBER_TAIL_ELIG_WORD} : i64) : i64"
+        ));
+        self.lines.push(format!(
+            "    {ep} = llvm.getelementptr inbounds {ds_v}[{c12}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+        ));
+        self.lines
+            .push(format!("    llvm.store {prev_elig}, {ep} : i64, !llvm.ptr"));
     }
 
     /// Marks all GC roots live across `site_key` as dirty so subsequent uses reload from `%gc_frame`.

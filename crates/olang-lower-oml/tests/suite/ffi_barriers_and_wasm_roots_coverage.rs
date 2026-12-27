@@ -591,32 +591,7 @@ fn oml_fiber_continuation_roots_across_statepoints_and_shadow_stacks() -> OlangR
     }
 
     // 2. Full `alloc_fiber` + `frametable_anchor` + CFG block-arg `!oml.fiber` live across safepoint.
-    let mut mb = MlirModuleBuilder::new();
-    mb.add_function({
-        let mut fb = FunctionBuilder::new(
-            "FiberGcRoot__live_cont",
-            SymbolVisibility::Public,
-            &[ds_ty, val_ty, i64_ty],
-            &[val_ty],
-        );
-        let args = fb.entry_args().to_vec();
-        let (ds, cl, _n) = (
-            arg_at(&args, 0, ds_ty),
-            arg_at(&args, 1, val_ty),
-            arg_at(&args, 2, i64_ty),
-        );
-        let fib = fb.emit_op1("oml.alloc_fiber", &[cl, cl, cl], Vec::new(), fib_ty);
-        fb.emit_op0("oml.frametable_anchor", &[fib], Vec::new());
-        let (join_b, join_params) = fb.create_block(&[fib_ty]);
-        fb.cf_br(join_b, &[fib]);
-        fb.switch_to_block(join_b)?;
-        let fib_live = arg_at(&join_params, 0, fib_ty);
-        let mid = fb.oml().direct_call(ds, "ext_alloc_step", &[cl]);
-        let ans = fb.emit_op1("oml.resume_fiber", &[fib_live, cl, mid], Vec::new(), val_ty);
-        fb.func_return(&[ans]);
-        fb.finish()
-    });
-    let full_spec = mb.finish();
+    let full_spec = build_fiber_gc_root_and_tail_elig_spec(ds_ty, val_ty, fib_ty, i64_ty)?;
 
     let statepoint_llvm = convert_oml_to_llvm_verified_with_mode(
         "FiberGcRoot",
@@ -643,4 +618,84 @@ fn oml_fiber_continuation_roots_across_statepoints_and_shadow_stacks() -> OlangR
             && wasm_llvm.as_str().contains("@olang_rt_resume"),
         "!oml.fiber uses !llvm.ptr<1> under StatepointStackmaps and %gc_frame shadow slots on ShadowStack/Wasm",
     )
+}
+
+/// Builds a two-function `MlirModuleSpec` exercising `!oml.fiber` GC roots alongside tail and
+/// non-tail `resume_fiber`, `discontinue_fiber`, 5-arg `apply_closure`, and `@caml_domain_state_ptr()` reload.
+///
+/// # Arguments
+/// * `ds_ty` - `!oml.domain_state` [`MlirType`].
+/// * `val_ty` - `!oml.value` [`MlirType`].
+/// * `fib_ty` - `!oml.fiber` [`MlirType`].
+/// * `i64_ty` - `i64` [`MlirType`].
+///
+/// # Returns
+/// Populated [`olang_mlir::builder::MlirModuleSpec`].
+///
+/// # Errors
+/// Returns [`OlangError`] if block switching fails.
+fn build_fiber_gc_root_and_tail_elig_spec(
+    ds_ty: MlirType,
+    val_ty: MlirType,
+    fib_ty: MlirType,
+    i64_ty: MlirType,
+) -> OlangResult<olang_mlir::builder::MlirModuleSpec> {
+    let mut mb = MlirModuleBuilder::new();
+    mb.add_function({
+        let mut fb = FunctionBuilder::new(
+            "FiberGcRoot__live_cont",
+            SymbolVisibility::Public,
+            &[ds_ty, val_ty, i64_ty],
+            &[val_ty],
+        );
+        let args = fb.entry_args().to_vec();
+        let (ds, cl, _n) = (
+            arg_at(&args, 0, ds_ty),
+            arg_at(&args, 1, val_ty),
+            arg_at(&args, 2, i64_ty),
+        );
+        let fib = fb.emit_op1("oml.alloc_fiber", &[cl, cl, cl], Vec::new(), fib_ty);
+        fb.emit_op0("oml.frametable_anchor", &[fib], Vec::new());
+        let (join_b, join_params) = fb.create_block(&[fib_ty]);
+        fb.cf_br(join_b, &[fib]);
+        fb.switch_to_block(join_b)?;
+        let fib_live = arg_at(&join_params, 0, fib_ty);
+        let mid = fb.oml().direct_call(ds, "ext_alloc_step", &[cl]);
+        let nt_res = fb.emit_op1("oml.resume_fiber", &[fib_live, cl, mid], Vec::new(), val_ty);
+        let nt_disc = fb.emit_op1(
+            "oml.discontinue_fiber",
+            &[fib_live, nt_res],
+            Vec::new(),
+            val_ty,
+        );
+        let ap5_args = [ds, cl, nt_disc, nt_disc, nt_disc, nt_disc, nt_disc];
+        let nt_ap5 = fb.emit_op1("oml.apply_closure", &ap5_args, Vec::new(), val_ty);
+        let ans = fb.emit_op1(
+            "oml.resume_fiber",
+            &[fib_live, cl, nt_ap5],
+            Vec::new(),
+            val_ty,
+        );
+        fb.func_return(&[ans]);
+        fb.finish()
+    });
+    mb.add_function({
+        let mut fb = FunctionBuilder::new(
+            "no_ds_non_tail_and_tail_discontinue",
+            SymbolVisibility::Public,
+            &[fib_ty, val_ty],
+            &[val_ty],
+        );
+        let args = fb.entry_args().to_vec();
+        let (fib_arg, v_arg) = (arg_at(&args, 0, fib_ty), arg_at(&args, 1, val_ty));
+        let callee_attr = vec![(
+            String::from("callee"),
+            MlirAttr::SymRef(String::from("ext_unary_step")),
+        )];
+        let sub = fb.emit_op1("oml.direct_call", &[v_arg], callee_attr, val_ty);
+        let out = fb.emit_op1("oml.discontinue_fiber", &[fib_arg, sub], Vec::new(), val_ty);
+        fb.func_return(&[out]);
+        fb.finish()
+    });
+    Ok(mb.finish())
 }

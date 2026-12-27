@@ -99,10 +99,15 @@ pub(super) fn emit_apply_closure_llvm(
         }
     }
     st.pre_safepoint(mctx, plan, site_key);
+    let prev_elig =
+        (is_tail == AttrFlag::Disabled).then(|| st.enter_non_tail_fiber_elig_with_ds(&ds_v));
     let out = st.fresh_val();
     st.lines.push(format!(
         "    {out} = llvm.call @olang_rt_apply_n({ds_v}, {cl_val}, {cnt_v}, {buf_ptr}) : (!llvm.ptr, {vt}, i64, !llvm.ptr) -> {vt}"
     ));
+    if let Some(ref saved_elig) = prev_elig {
+        st.exit_non_tail_fiber_elig_with_ds(&ds_v, saved_elig);
+    }
     st.post_safepoint(plan, site_key);
     st.define_typed(res.id, out, vt, plan);
 }
@@ -114,12 +119,14 @@ pub(super) fn emit_apply_closure_llvm(
 /// * `st` - Function [`FnEmitState`].
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `block_ops` - Enclosing basic block's operation slice.
 /// * `op` - [`GenericOpView`] tuple.
 pub(super) fn emit_fibers_and_atomics_llvm_op(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     plan: &GcLivenessPlan,
     site_key: (usize, usize),
+    block_ops: &[OpKind],
     op: GenericOpView<'_>,
 ) {
     let (op_name, operands, results, _attrs) = op;
@@ -149,6 +156,8 @@ pub(super) fn emit_fibers_and_atomics_llvm_op(
             let callee_op = oml_op_at(operands, 1);
             let arg_op = oml_op_at(operands, 2);
             let res = oml_op_at(results, 0);
+            let is_tail =
+                check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
             let rt_sym = if op_name == "oml.runstack" {
                 "olang_rt_runstack"
             } else {
@@ -159,18 +168,25 @@ pub(super) fn emit_fibers_and_atomics_llvm_op(
             let fnv = st.use_as_val_ty(callee_op);
             let av = st.use_as_val_ty(arg_op);
             st.pre_safepoint(mctx, plan, site_key);
+            let prev_elig =
+                (is_tail == AttrFlag::Disabled).then(|| st.enter_non_tail_fiber_elig(mctx));
             let out = st.fresh_val();
             st.lines.push(format!(
                 "    {out} = llvm.call @{rt_sym}({fv}, {fnv}, {av}) : (!llvm.ptr, {vt}, {vt}) -> {vt}"
             ));
             st.post_safepoint(plan, site_key);
             st.refresh_domain_state_after_fiber_switch(mctx);
+            if let Some(ref saved_elig) = prev_elig {
+                st.exit_non_tail_fiber_elig(mctx, saved_elig);
+            }
             st.define_typed(res.id, out, vt, plan);
         }
         "oml.perform_switch" | "oml.discontinue_fiber" | "oml.reperform_unhandled" => {
             let p0_s = oml_op_at(operands, 0);
             let p1_s = oml_op_at(operands, 1);
             let res = oml_op_at(results, 0);
+            let is_tail =
+                check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
             let rt_sym = match op_name {
                 "oml.perform_switch" => "olang_rt_perform",
                 "oml.discontinue_fiber" => "olang_rt_discontinue",
@@ -180,15 +196,20 @@ pub(super) fn emit_fibers_and_atomics_llvm_op(
             let p0v = st.use_as_ty(p0_s, "!llvm.ptr");
             let p1v = st.use_as_val_ty(p1_s);
             st.pre_safepoint(mctx, plan, site_key);
+            let prev_elig =
+                (is_tail == AttrFlag::Disabled).then(|| st.enter_non_tail_fiber_elig(mctx));
             let out = st.fresh_val();
             st.lines.push(format!(
                 "    {out} = llvm.call @{rt_sym}({p0v}, {p1v}) : (!llvm.ptr, {vt}) -> {vt}"
             ));
             st.post_safepoint(plan, site_key);
             st.refresh_domain_state_after_fiber_switch(mctx);
+            if let Some(ref saved_elig) = prev_elig {
+                st.exit_non_tail_fiber_elig(mctx, saved_elig);
+            }
             st.define_typed(res.id, out, vt, plan);
         }
-        _ => emit_atomics_llvm_op(mctx, st, plan, site_key, op),
+        _ => emit_atomics_llvm_op(mctx, st, plan, site_key, block_ops, op),
     }
 }
 
@@ -219,12 +240,14 @@ pub(super) fn emit_atomic_cell_ptr(st: &mut FnEmitState, cell_s: SsaVal) -> (Str
 /// * `st` - Function [`FnEmitState`].
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `block_ops` - Enclosing basic block's operation slice.
 /// * `op` - [`GenericOpView`] tuple.
 pub(super) fn emit_atomics_llvm_op(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     plan: &GcLivenessPlan,
     site_key: (usize, usize),
+    block_ops: &[OpKind],
     op: GenericOpView<'_>,
 ) {
     let (op_name, operands, results, _attrs) = op;
@@ -295,7 +318,7 @@ pub(super) fn emit_atomics_llvm_op(
         "oml.atomic_faa_seqcst" | "oml.atomic_field_faa_seqcst" => {
             emit_atomic_faa_llvm(st, plan, op_name, operands, results);
         }
-        _ => emit_ffi_exn_and_scalar_llvm_op(mctx, st, plan, site_key, op),
+        _ => emit_ffi_exn_and_scalar_llvm_op(mctx, st, plan, site_key, block_ops, op),
     }
 }
 
@@ -593,12 +616,14 @@ pub(super) fn emit_c_call_noalloc_llvm(
 /// * `st` - Function [`FnEmitState`].
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `block_ops` - Enclosing basic block's operation slice.
 /// * `op` - Generic operation components `(op_name, operands, results, attrs)`.
 pub(super) fn emit_ffi_exn_and_scalar_llvm_op(
     mctx: &mut ModuleEmitCtx,
     st: &mut FnEmitState,
     plan: &GcLivenessPlan,
     site_key: (usize, usize),
+    block_ops: &[OpKind],
     op: GenericOpView<'_>,
 ) {
     let (op_name, operands, results, attrs) = op;
@@ -608,7 +633,7 @@ pub(super) fn emit_ffi_exn_and_scalar_llvm_op(
             emit_c_call_noalloc_llvm(mctx, st, plan, site_key, operands, results, attrs);
         }
         "oml.c_call_gc" => {
-            emit_c_call_gc_llvm(mctx, st, plan, site_key, operands, results);
+            emit_c_call_gc_llvm(mctx, st, plan, site_key, block_ops, operands, results);
         }
         _ => emit_exn_and_scalar_llvm_op(
             mctx,
@@ -631,6 +656,7 @@ pub(super) fn emit_ffi_exn_and_scalar_llvm_op(
 /// * `st` - Function [`FnEmitState`].
 /// * `plan` - Function [`GcLivenessPlan`].
 /// * `site_key` - `(block_idx, op_idx)` coordinate.
+/// * `block_ops` - Enclosing basic block's operation slice.
 /// * `operands` - Operation operands `[domain_state, callee_ptr, args...]`.
 /// * `results` - Single `!oml.value` result slice.
 pub(super) fn emit_c_call_gc_llvm(
@@ -638,15 +664,20 @@ pub(super) fn emit_c_call_gc_llvm(
     st: &mut FnEmitState,
     plan: &GcLivenessPlan,
     site_key: (usize, usize),
+    block_ops: &[OpKind],
     operands: &[SsaVal],
     results: &[SsaVal],
 ) {
     let ds_s = oml_op_at(operands, 0);
     let c_s = oml_op_at(operands, 1);
     let res = oml_op_at(results, 0);
+    let is_tail = check_tail_position(block_ops, site_key.1, Some(res), st.active_trap_depth);
     let vt = st.val_ty();
+    let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
+    let prev_elig =
+        (is_tail == AttrFlag::Disabled).then(|| st.enter_non_tail_fiber_elig_with_ds(&ds_v));
     let ffi_operands = operands.get(2..).unwrap_or_default();
-    if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned()
+    let out = if let Some(sym) = st.known_c_syms.get(&c_s.id).cloned()
         && ((sym.starts_with("olang_global_") && ffi_operands.is_empty())
             || (sym.starts_with("olang_prim_") && ffi_operands.len() == 1))
     {
@@ -679,48 +710,49 @@ pub(super) fn emit_c_call_gc_llvm(
                 "    {out_i64} = llvm.call @{sym}({arg0}) : (i64) -> i64"
             ));
         }
-        st.post_safepoint(plan, site_key);
-        let out = st.coerce_ssa(out_i64, "i64", vt);
-        st.define_typed(res.id, out, vt, plan);
-        return;
-    }
-    mctx.require_rt_fn(
-        "olang_rt_c_call_gc",
-        &["!llvm.ptr", "!llvm.ptr", "i64", "!llvm.ptr"],
-        Some(vt),
-    );
-    let ds_v = st.use_as_ty(ds_s, "!llvm.ptr");
-    let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
-    let param_count = i64::try_from(ffi_operands.len()).unwrap_or(0);
-    let count_ssa = st.fresh_val();
-    st.lines.push(format!(
-        "    {count_ssa} = llvm.mlir.constant({param_count} : i64) : i64"
-    ));
-    let stack_buf = st.scratch_arg_buf.clone().unwrap_or_default();
-    for (i, &a_s) in ffi_operands.iter().enumerate() {
-        let ic = st.fresh_val();
-        let ep = st.fresh_val();
-        st.lines
-            .push(format!("    {ic} = llvm.mlir.constant({i} : i64) : i64"));
+        st.coerce_ssa(out_i64, "i64", vt)
+    } else {
+        mctx.require_rt_fn(
+            "olang_rt_c_call_gc",
+            &["!llvm.ptr", "!llvm.ptr", "i64", "!llvm.ptr"],
+            Some(vt),
+        );
+        let fn_ptr = st.use_as_ty(c_s, "!llvm.ptr");
+        let param_count = i64::try_from(ffi_operands.len()).unwrap_or(0);
+        let count_ssa = st.fresh_val();
         st.lines.push(format!(
-            "    {ep} = llvm.getelementptr {stack_buf}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+            "    {count_ssa} = llvm.mlir.constant({param_count} : i64) : i64"
         ));
-        if st.actual_ty(a_s) == "!llvm.ptr<1>" {
-            let av = st.use_val(a_s);
-            st.lines.push(format!(
-                "    llvm.store {av}, {ep} : !llvm.ptr<1>, !llvm.ptr"
-            ));
-        } else {
-            let av = st.use_as_i64(a_s);
+        let stack_buf = st.scratch_arg_buf.clone().unwrap_or_default();
+        for (i, &a_s) in ffi_operands.iter().enumerate() {
+            let ic = st.fresh_val();
+            let ep = st.fresh_val();
             st.lines
-                .push(format!("    llvm.store {av}, {ep} : i64, !llvm.ptr"));
+                .push(format!("    {ic} = llvm.mlir.constant({i} : i64) : i64"));
+            st.lines.push(format!(
+                "    {ep} = llvm.getelementptr {stack_buf}[{ic}] : (!llvm.ptr, i64) -> !llvm.ptr, i64"
+            ));
+            if st.actual_ty(a_s) == "!llvm.ptr<1>" {
+                let av = st.use_val(a_s);
+                st.lines.push(format!(
+                    "    llvm.store {av}, {ep} : !llvm.ptr<1>, !llvm.ptr"
+                ));
+            } else {
+                let av = st.use_as_i64(a_s);
+                st.lines
+                    .push(format!("    llvm.store {av}, {ep} : i64, !llvm.ptr"));
+            }
         }
+        st.pre_safepoint(mctx, plan, site_key);
+        let call_out = st.fresh_val();
+        st.lines.push(format!(
+            "    {call_out} = llvm.call @olang_rt_c_call_gc({ds_v}, {fn_ptr}, {count_ssa}, {stack_buf}) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> {vt}"
+        ));
+        call_out
+    };
+    if let Some(ref saved_elig) = prev_elig {
+        st.exit_non_tail_fiber_elig_with_ds(&ds_v, saved_elig);
     }
-    st.pre_safepoint(mctx, plan, site_key);
-    let out = st.fresh_val();
-    st.lines.push(format!(
-        "    {out} = llvm.call @olang_rt_c_call_gc({ds_v}, {fn_ptr}, {count_ssa}, {stack_buf}) : (!llvm.ptr, !llvm.ptr, i64, !llvm.ptr) -> {vt}"
-    ));
     st.post_safepoint(plan, site_key);
     st.define_typed(res.id, out, vt, plan);
 }

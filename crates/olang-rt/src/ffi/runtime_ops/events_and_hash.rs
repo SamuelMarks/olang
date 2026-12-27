@@ -63,7 +63,10 @@ pub unsafe extern "C" fn olang_rt_c_call_gc(
             crate::ffi::program_entry::olang_rt_stdlib_prim(name_bits, rest_len, rest.as_ptr())
         };
     }
-    crate::ffi::fiber_engine::run_on_domain_c_stack(|| {
+    let enter_ds = ensure_thread_domain_ptr();
+    // SAFETY: Clearing `fiber_tail_elig` across external C FFI so C callbacks cannot tail-bounce past C frames.
+    let prev_elig = unsafe { core::mem::replace(&mut (*enter_ds).fiber_tail_elig, 0) };
+    let out = crate::ffi::fiber_engine::run_on_domain_c_stack(|| {
         let res = match usize::try_from(num_args) {
             Ok(0) if addr != 0 => {
                 // SAFETY: 0-arg C external call executed on domain C stack.
@@ -88,7 +91,11 @@ pub unsafe extern "C" fn olang_rt_c_call_gc(
             }),
         };
         or_raise_invalid_arg(res)
-    })
+    });
+    let exit_ds = ensure_thread_domain_ptr();
+    // SAFETY: Restoring caller's `fiber_tail_elig` after returning from C FFI.
+    unsafe { (*exit_ds).fiber_tail_elig = prev_elig };
+    out
 }
 
 /// Maps a macro repetition token `$arg` to `i64` inside exact-arity `extern "C"` signatures.
@@ -175,6 +182,7 @@ pub unsafe extern "C" fn olang_rt_push_exn_trap(ds: *mut CamlDomainState) -> i64
             .map_or_else(ActiveExnTrap::zeroed_boxed, |p| p.0);
         trap.prev_exn_handler = tctx.state.exn_handler;
         trap.saved_local_roots = tctx.state.local_roots;
+        trap.saved_fiber_tail_elig = core::mem::replace(&mut tctx.state.fiber_tail_elig, 0);
         trap.caught_exn_out = ptr::null_mut();
         trap.recycle_on_raise = 0;
         tctx.dynamic_traps.insert(tok, trap);
@@ -194,8 +202,10 @@ pub unsafe extern "C" fn olang_rt_push_exn_trap(ds: *mut CamlDomainState) -> i64
 pub unsafe extern "C" fn olang_rt_pop_exn_trap(ds: *mut CamlDomainState, tok: i64) {
     let _ = ds;
     with_thread_domain(|tctx| {
-        if let Some(trap) = tctx.dynamic_traps.remove(&tok) {
+        if let Some(mut trap) = tctx.dynamic_traps.remove(&tok) {
             tctx.state.exn_handler = trap.prev_exn_handler;
+            tctx.state.fiber_tail_elig = trap.saved_fiber_tail_elig;
+            trap.saved_fiber_tail_elig = 0;
             if tctx.trap_pool.len() < 32 {
                 tctx.trap_pool.push(crate::ffi::PooledExnTrap(trap));
             }
@@ -228,6 +238,7 @@ pub unsafe extern "C" fn olang_rt_push_inline_exn_trap(
             .map_or_else(ActiveExnTrap::zeroed_boxed, |p| p.0);
         boxed.prev_exn_handler = tctx.state.exn_handler;
         boxed.saved_local_roots = tctx.state.local_roots;
+        boxed.saved_fiber_tail_elig = core::mem::replace(&mut tctx.state.fiber_tail_elig, 0);
         boxed.caught_exn_out = &raw mut *tctx.caught_exn_slot;
         boxed.recycle_on_raise = 1;
         let trap_ptr = Box::into_raw(boxed);
@@ -254,11 +265,17 @@ pub unsafe extern "C" fn olang_rt_release_inline_exn_trap(ds: *mut CamlDomainSta
     }
     let trap_ptr = ptr::with_exposed_provenance_mut::<ActiveExnTrap>(addr);
     // SAFETY: Caller passes the live `trap_ptr` installed by `olang_rt_push_inline_exn_trap`.
-    let prev = unsafe { (*trap_ptr).prev_exn_handler };
+    let (prev, saved_elig) = unsafe {
+        (
+            (*trap_ptr).prev_exn_handler,
+            (*trap_ptr).saved_fiber_tail_elig,
+        )
+    };
     let active_ds = ensure_thread_domain_ptr();
-    // SAFETY: Restoring `prev` on the currently executing domain.
+    // SAFETY: Restoring `prev` and `saved_elig` on the currently executing domain.
     unsafe {
         (*active_ds).exn_handler = prev;
+        (*active_ds).fiber_tail_elig = saved_elig;
         crate::ffi::recycle_pooled_exn_trap_raw(trap_ptr);
     }
 }

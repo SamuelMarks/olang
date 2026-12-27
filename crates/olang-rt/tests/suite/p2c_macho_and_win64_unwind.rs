@@ -237,11 +237,11 @@ fn paused_context_ptr_registry_and_dwarf_regs_cover_all_branches() -> OlangResul
 /// # Returns
 /// Raw Mach-O header + load-command buffer.
 pub(super) fn build_synthetic_macho64_header(seg_name: &[u8; 16], vmsize: u64) -> Vec<u8> {
-    let cmdsize = 232_usize;
-    let mut buf = vec![0_u8; 296];
+    let cmdsize = 312_usize;
+    let mut buf = vec![0_u8; 376];
     put_bytes(&mut buf, 0, &0xFEED_FACF_u32.to_le_bytes());
     put_bytes(&mut buf, 16, &2_u32.to_le_bytes());
-    put_bytes(&mut buf, 20, &248_u32.to_le_bytes());
+    put_bytes(&mut buf, 20, &328_u32.to_le_bytes());
     put_bytes(&mut buf, 32, &0x02_u32.to_le_bytes());
     put_bytes(&mut buf, 36, &16_u32.to_le_bytes());
     let seg_off = 48_usize;
@@ -258,7 +258,7 @@ pub(super) fn build_synthetic_macho64_header(seg_name: &[u8; 16], vmsize: u64) -
         &0x1_0000_0000_u64.to_le_bytes(),
     );
     put_bytes(&mut buf, seg_off.saturating_add(32), &vmsize.to_le_bytes());
-    put_bytes(&mut buf, seg_off.saturating_add(64), &2_u32.to_le_bytes());
+    put_bytes(&mut buf, seg_off.saturating_add(64), &3_u32.to_le_bytes());
     let s0 = 120_usize;
     put_bytes(&mut buf, s0, b"__unwind_info\0\0\0");
     put_bytes(
@@ -285,6 +285,19 @@ pub(super) fn build_synthetic_macho64_header(seg_name: &[u8; 16], vmsize: u64) -
         &0x1_0000_3000_u64.to_le_bytes(),
     );
     put_bytes(&mut buf, s1.saturating_add(40), &0x200_u64.to_le_bytes());
+    let s2 = 280_usize;
+    put_bytes(&mut buf, s2, b"__text\0\0\0\0\0\0\0\0\0\0");
+    put_bytes(
+        &mut buf,
+        s2.saturating_add(16),
+        b"__TEXT\0\0\0\0\0\0\0\0\0\0",
+    );
+    put_bytes(
+        &mut buf,
+        s2.saturating_add(32),
+        &0x1_0000_1000_u64.to_le_bytes(),
+    );
+    put_bytes(&mut buf, s2.saturating_add(40), &0x400_u64.to_le_bytes());
     buf
 }
 

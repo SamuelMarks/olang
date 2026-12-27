@@ -569,9 +569,12 @@ pub unsafe extern "C" fn olang_rt_stdlib_prim(
         if tag != 0 {
             return tag;
         }
-        // SAFETY: Executing non-fiber primitive on `c_stack` and writing result to `out_res`.
+        // SAFETY: Executing non-fiber primitive on `c_stack` with `fiber_tail_elig` cleared across callbacks.
         unsafe {
+            let cur_ds = crate::ffi::ensure_thread_domain_ptr();
+            let prev_elig = core::mem::replace(&mut (*cur_ds).fiber_tail_elig, 0);
             let res = olang_rt_stdlib_prim_inner(bytes, num_args, arg_ptr, out_addr);
+            (*crate::ffi::ensure_thread_domain_ptr()).fiber_tail_elig = prev_elig;
             core::ptr::with_exposed_provenance_mut::<i64>(out_addr).write(res);
         }
         0

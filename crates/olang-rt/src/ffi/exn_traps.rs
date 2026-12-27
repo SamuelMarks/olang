@@ -34,6 +34,8 @@ pub(super) struct ActiveExnTrap {
     pub(super) prev_exn_handler: AbiPtr64<u8>,
     /// Saved `CamlDomainState::local_roots` head restored on unwind.
     pub(super) saved_local_roots: AbiPtr64<CamlRootsBlock>,
+    /// Saved `CamlDomainState::fiber_tail_elig` restored when popping or unwinding across this trap.
+    pub(super) saved_fiber_tail_elig: u64,
     /// Optional domain-rooted `*mut u64` slot receiving `bucket_bits` before `olang_rt_arch_setjmp` unwinds.
     pub(super) caught_exn_out: *mut u64,
     /// Non-zero (`1`) iff `raise_raw_bucket_without_backtrace` must recycle this trap box into `trap_pool`.
@@ -57,6 +59,7 @@ impl ActiveExnTrap {
             ctx: MachineContext::zeroed(),
             prev_exn_handler: AbiPtr64::null(),
             saved_local_roots: AbiPtr64::null(),
+            saved_fiber_tail_elig: 0,
             caught_exn_out: ptr::null_mut(),
             recycle_on_raise: 0,
         }
@@ -214,6 +217,7 @@ pub(super) unsafe fn try_pop_active_exn_trap_for_fault(
         let trap_ptr = ptr::with_exposed_provenance::<ActiveExnTrap>(trap_addr);
         (*ds).exn_handler = (*trap_ptr).prev_exn_handler;
         (*ds).local_roots = (*trap_ptr).saved_local_roots;
+        (*ds).fiber_tail_elig = (*trap_ptr).saved_fiber_tail_elig;
         Some(&raw const (*trap_ptr).ctx)
     }
 }
@@ -410,6 +414,7 @@ unsafe fn raise_raw_bucket_without_backtrace(bucket_bits: u64) -> ! {
         let trap_ptr = ptr::with_exposed_provenance_mut::<ActiveExnTrap>(trap_addr);
         (*ds).exn_handler = (*trap_ptr).prev_exn_handler;
         (*ds).local_roots = (*trap_ptr).saved_local_roots;
+        (*ds).fiber_tail_elig = (*trap_ptr).saved_fiber_tail_elig;
         let out_slot = (*trap_ptr).caught_exn_out;
         if !out_slot.is_null() {
             out_slot.write(bucket_bits);
@@ -435,6 +440,7 @@ pub(super) fn acquire_pooled_exn_trap_raw() -> *mut ActiveExnTrap {
             .pop()
             .map_or_else(ActiveExnTrap::zeroed_boxed, |p| p.0)
     });
+    boxed.saved_fiber_tail_elig = 0;
     boxed.caught_exn_out = ptr::null_mut();
     boxed.recycle_on_raise = 0;
     Box::into_raw(boxed)
@@ -450,6 +456,7 @@ pub(super) fn acquire_pooled_exn_trap_raw() -> *mut ActiveExnTrap {
 pub(super) unsafe fn recycle_pooled_exn_trap_raw(trap_ptr: *mut ActiveExnTrap) {
     // SAFETY: Caller surrenders exclusive ownership of `trap_ptr`.
     let mut boxed = unsafe { Box::from_raw(trap_ptr) };
+    boxed.saved_fiber_tail_elig = 0;
     boxed.caught_exn_out = ptr::null_mut();
     boxed.recycle_on_raise = 0;
     with_thread_domain(|tctx| {
@@ -524,25 +531,31 @@ unsafe fn install_exn_trap_leaf(trap_ptr: *mut ActiveExnTrap) -> AbiPtr64<u8> {
     unsafe {
         let pe = (*ds).exn_handler;
         let sr = (*ds).local_roots;
+        let se = core::mem::replace(&mut (*ds).fiber_tail_elig, 0);
         (*trap_ptr).prev_exn_handler = pe;
         (*trap_ptr).saved_local_roots = sr;
+        (*trap_ptr).saved_fiber_tail_elig = se;
         (*ds).exn_handler = AbiPtr64::from_mut_ptr(trap_ptr.cast::<u8>());
         pe
     }
 }
 
-/// Restores `prev_exn` on the currently executing domain's `CamlDomainState::exn_handler` in an isolated leaf frame.
+/// Restores `prev_exn` and `saved_elig` on the currently executing domain's `CamlDomainState` in an isolated leaf frame.
 ///
 /// # Arguments
 /// * `prev_exn` - Previous `exn_handler` [`AbiPtr64`] returned by [`install_exn_trap_leaf`].
+/// * `saved_elig` - Saved `fiber_tail_elig` word stored in the popped [`ActiveExnTrap`].
 ///
 /// # Safety
 /// Must be called on an attached domain thread upon normal return from [`arch_try_call`].
 #[inline(never)]
-unsafe fn restore_exn_trap_leaf(prev_exn: AbiPtr64<u8>) {
+unsafe fn restore_exn_trap_leaf(prev_exn: AbiPtr64<u8>, saved_elig: u64) {
     let exit_ds = ensure_thread_domain_ptr();
-    // SAFETY: Reloading `exit_ds` ensures cross-domain migrated fibers restore `prev_exn` on the active domain.
-    unsafe { (*exit_ds).exn_handler = prev_exn };
+    // SAFETY: Reloading `exit_ds` ensures cross-domain migrated fibers restore `prev_exn` and `saved_elig` on the active domain.
+    unsafe {
+        (*exit_ds).exn_handler = prev_exn;
+        (*exit_ds).fiber_tail_elig = saved_elig;
+    };
 }
 
 /// Monomorphic implementation of [`catch_caml_exception_in_trap`] keeping its live stack frame `< 48` bytes
@@ -569,8 +582,8 @@ pub(super) unsafe fn catch_caml_exception_raw(
     // SAFETY: `&raw mut (*trap_ptr).ctx` is field 0 of `*trap_ptr` and outlives `entry_fn`.
     let outcome = unsafe { arch_try_call(&raw mut (*trap_ptr).ctx, entry_fn, closure_addr) };
     if let ArchCatchOutcome::Returned(_) = outcome {
-        // SAFETY: Restoring `prev_exn` on the active domain upon normal return.
-        unsafe { restore_exn_trap_leaf(prev_exn) };
+        // SAFETY: Reading `saved_fiber_tail_elig` from owned `trap_ptr` and restoring `prev_exn` on the active domain.
+        unsafe { restore_exn_trap_leaf(prev_exn, (*trap_ptr).saved_fiber_tail_elig) };
     }
     #[cfg(windows)]
     signals::maybe_reset_win32_stack_overflow_after_unwind();
@@ -637,8 +650,8 @@ unsafe fn free_and_restore_exn_trap_leaf(
     outcome: ArchCatchOutcome,
 ) {
     if let ArchCatchOutcome::Returned(_) = outcome {
-        // SAFETY: Restoring `prev_exn` on the active domain upon normal return.
-        unsafe { restore_exn_trap_leaf(prev_exn) };
+        // SAFETY: Reading `saved_fiber_tail_elig` from owned `trap_ptr` and restoring `prev_exn` upon normal return.
+        unsafe { restore_exn_trap_leaf(prev_exn, (*trap_ptr).saved_fiber_tail_elig) };
     }
     #[cfg(windows)]
     signals::maybe_reset_win32_stack_overflow_after_unwind();
