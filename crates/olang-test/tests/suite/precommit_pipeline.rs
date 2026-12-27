@@ -342,6 +342,7 @@ fn pre_commit_coverage_and_test_shield_cover_all_branches() -> OlangResult<()> {
     vfs.write_bytes(Path::new("/cov/llvm-cov-target/old.profdata"), b"P2")?;
     vfs.write_bytes(Path::new("/cov/llvm-cov-target/keep.rlib"), b"RLIB")?;
     push_ok(&runner, b"");
+    push_ok(&runner, b"");
     check(
         execute_olang_test(&cov_cmd, &env, &vfs, &runner, &http).is_err()
             && !vfs.exists(Path::new("/cov/llvm-cov-target/old.profraw"))
@@ -357,6 +358,7 @@ fn pre_commit_coverage_and_test_shield_cover_all_branches() -> OlangResult<()> {
         Path::new("/cov/llvm-cov-summary.json"),
         br#"{"data":[{"totals":{"functions":{"count":1,"covered":1},"lines":{"count":1,"covered":1},"branches":{"count":1,"covered":1,"notcovered":0}}}]}"#,
     )?;
+    push_ok(&runner, b"");
     push_ok(&runner, b"");
     push_ok(&runner, b"");
     check(
@@ -406,6 +408,7 @@ fn exercise_llvm_cov_sentinel_and_prof_rotation_faults(
     sub_mkdir_fail.write_bytes(Path::new("/cov/debug/libolang_rt.a"), b"AR")?;
     sub_mkdir_fail.inject_io_failure("/cov/llvm-cov-target");
     push_ok(runner, b"");
+    push_ok(runner, b"");
     check(
         execute_olang_test(cov_cmd, env, &sub_mkdir_fail, runner, http).is_err(),
         "llvm-cov-target mkdir fault after clean",
@@ -414,6 +417,7 @@ fn exercise_llvm_cov_sentinel_and_prof_rotation_faults(
     let sent_write_fail = InMemoryFs::new();
     sent_write_fail.write_bytes(Path::new("/cov/debug/libolang_rt.a"), b"AR")?;
     sent_write_fail.inject_io_failure("/cov/llvm-cov-target/.olang-cov-consolidated-v1");
+    push_ok(runner, b"");
     push_ok(runner, b"");
     check(
         execute_olang_test(cov_cmd, env, &sent_write_fail, runner, http).is_err(),
@@ -427,6 +431,7 @@ fn exercise_llvm_cov_sentinel_and_prof_rotation_faults(
         b"v1\n",
     )?;
     list_fail.inject_io_failure("/cov/llvm-cov-target");
+    push_ok(runner, b"");
     check(
         execute_olang_test(cov_cmd, env, &list_fail, runner, http).is_err(),
         "warm profraw list_files_recursive fault",
@@ -440,6 +445,7 @@ fn exercise_llvm_cov_sentinel_and_prof_rotation_faults(
     )?;
     rm_fail.write_bytes(Path::new("/cov/llvm-cov-target/stuck.profraw"), b"P")?;
     rm_fail.inject_io_failure("/cov/llvm-cov-target/stuck.profraw");
+    push_ok(runner, b"");
     check(
         execute_olang_test(cov_cmd, env, &rm_fail, runner, http).is_err(),
         "warm profraw remove_file fault",
@@ -489,9 +495,10 @@ fn exercise_pre_commit_test_shield_branches(
     };
     push_ok(&writer_runner.inner, b"");
     push_ok(&writer_runner.inner, b"");
+    push_ok(&writer_runner.inner, b"");
     let slow_ok = execute_olang_test(&shield_cmd, env, &cold_fs, &writer_runner, http)?;
     check(
-        slow_ok.contains("test-shield:") && writer_runner.inner.calls().len() == 2,
+        slow_ok.contains("test-shield:") && writer_runner.inner.calls().len() == 3,
         "pre-commit-test-shield slow-path generates summary and updates README.md",
     )
 }

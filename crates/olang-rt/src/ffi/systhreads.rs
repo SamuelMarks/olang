@@ -58,6 +58,16 @@ fn systhread_home_table() -> &'static Mutex<BTreeMap<i64, Weak<DomainSysthreadCo
 pub(super) struct SavedSysthreadExecState {
     /// Saved `<caml/memory.h>` `CAMLparam*` `local_roots` linked-list head.
     pub(super) local_roots: AbiPtr64<CamlRootsBlock>,
+    /// Saved `CamlDomainState::exn_handler` inline/C exception trap chain head.
+    pub(super) exn_handler: AbiPtr64<u8>,
+    /// Saved `CamlDomainState::fiber_tail_elig` tail-call eligibility flag.
+    pub(super) fiber_tail_elig: u64,
+    /// Saved `CamlDomainState::current_stack` active OCaml fiber descriptor pointer.
+    pub(super) current_stack: AbiPtr64<u8>,
+    /// Saved `CamlDomainState::c_stack` active domain C-stack descriptor pointer.
+    pub(super) c_stack: AbiPtr64<u8>,
+    /// Saved per-systhread caught OCaml exception value word (`ThreadDomainContext::caught_exn_slot`).
+    pub(super) caught_exn_val: u64,
     /// Saved per-systhread hardware coroutine fiber engine and native root stack top.
     pub(super) hw_fibers: fiber_engine::DomainFiberEngine,
     /// Saved dynamic exception trap frames (`olang_rt_push_exn_trap`).
@@ -213,8 +223,13 @@ pub(crate) fn try_systhread_release_domain(caller_sp: usize) -> bool {
     let desc_slot = guard.active_desc_slot.take().unwrap_or_default();
     // SAFETY: `tid` currently owns `tctx_ptr` under `coord.inner`.
     unsafe {
-        let local_roots = (*tctx_ptr).state.local_roots;
-        (*tctx_ptr).state.local_roots = AbiPtr64::null();
+        let local_roots = core::mem::take(&mut (*tctx_ptr).state.local_roots);
+        let exn_handler = core::mem::take(&mut (*tctx_ptr).state.exn_handler);
+        let fiber_tail_elig = core::mem::take(&mut (*tctx_ptr).state.fiber_tail_elig);
+        let current_stack = core::mem::take(&mut (*tctx_ptr).state.current_stack);
+        let c_stack = core::mem::take(&mut (*tctx_ptr).state.c_stack);
+        let caught_exn_val =
+            core::mem::replace(&mut *(*tctx_ptr).caught_exn_slot, RuntimeValue::UNIT.raw());
         let hw_fibers = core::mem::replace(
             &mut (*tctx_ptr).hw_fibers,
             fiber_engine::DomainFiberEngine::new(caller_sp),
@@ -230,6 +245,11 @@ pub(crate) fn try_systhread_release_domain(caller_sp: usize) -> bool {
             tid,
             SavedSysthreadExecState {
                 local_roots,
+                exn_handler,
+                fiber_tail_elig,
+                current_stack,
+                c_stack,
+                caught_exn_val,
                 hw_fibers,
                 dynamic_traps,
                 next_trap_tok,
@@ -275,6 +295,11 @@ fn restore_saved_systhread_state(
     // SAFETY: Caller has exclusively claimed `tctx_ptr` and entered `Mutator` mode.
     unsafe {
         (*tctx_ptr).state.local_roots = saved.local_roots;
+        (*tctx_ptr).state.exn_handler = saved.exn_handler;
+        (*tctx_ptr).state.fiber_tail_elig = saved.fiber_tail_elig;
+        (*tctx_ptr).state.current_stack = saved.current_stack;
+        (*tctx_ptr).state.c_stack = saved.c_stack;
+        *(*tctx_ptr).caught_exn_slot = saved.caught_exn_val;
         (*tctx_ptr).hw_fibers = saved.hw_fibers;
         (*tctx_ptr).dynamic_traps = saved.dynamic_traps;
         (*tctx_ptr).next_trap_tok = saved.next_trap_tok;
@@ -346,6 +371,7 @@ pub(super) fn collect_suspended_systhread_scan_into(
     }
     for saved in guard.suspended.values_mut() {
         extra_slots.push(&raw mut *saved.descriptor_slot);
+        extra_slots.push(&raw mut saved.caught_exn_val);
         if !saved.local_roots.is_null() {
             saved_chains.push(saved.local_roots.as_mut_ptr());
         }
@@ -471,6 +497,11 @@ fn run_multiplexed_systhread_body(
             child_tid,
             SavedSysthreadExecState {
                 local_roots: AbiPtr64::null(),
+                exn_handler: AbiPtr64::null(),
+                fiber_tail_elig: 0,
+                current_stack: AbiPtr64::null(),
+                c_stack: AbiPtr64::null(),
+                caught_exn_val: RuntimeValue::UNIT.raw(),
                 hw_fibers: fiber_engine::DomainFiberEngine::new(stack_top),
                 dynamic_traps: BTreeMap::new(),
                 next_trap_tok: 1,
@@ -528,6 +559,11 @@ fn finalize_exiting_systhread(coord: &DomainSysthreadCoord, child_tid: i64) {
     // SAFETY: Clearing per-thread fields on `tctx_ptr` before releasing ownership.
     unsafe {
         (*tctx_ptr).state.local_roots = AbiPtr64::null();
+        (*tctx_ptr).state.exn_handler = AbiPtr64::null();
+        (*tctx_ptr).state.fiber_tail_elig = 0;
+        (*tctx_ptr).state.current_stack = AbiPtr64::null();
+        (*tctx_ptr).state.c_stack = AbiPtr64::null();
+        *(*tctx_ptr).caught_exn_slot = RuntimeValue::UNIT.raw();
         (*tctx_ptr).dynamic_traps.clear();
         (*tctx_ptr).next_trap_tok = 1;
         (*tctx_ptr)

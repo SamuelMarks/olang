@@ -72,6 +72,22 @@ pub const STDLIB_STAT_INDEX_FILENAME: &str = "stdlib-stat-index.bin";
 /// Readiness stamp written inside `cmi_dir` once all required `.ocmi` and `.ocmx` artifacts are staged.
 pub const STDLIB_READY_STAMP_FILENAME: &str = "cmi-ocmx-ready.stamp";
 
+/// Cross-process advisory lock file coordinating concurrent cold `stdlib` builds in `profile_dir`.
+pub const STDLIB_BUILD_LOCK_FILENAME: &str = ".stdlib-build.lock";
+
+/// Reports whether `profile_dir` already contains both its archived `stdlib` library and readiness stamp.
+///
+/// # Arguments
+/// * `archive_path` - Target `libolang_stdlib.a` / `olang_stdlib.lib` archive path.
+/// * `ready_stamp` - Target [`STDLIB_READY_STAMP_FILENAME`] stamp path inside `cmi_dir`.
+/// * `fs` - [`FsPort`] queried for path existence.
+///
+/// # Returns
+/// `true` when both `archive_path` and `ready_stamp` exist.
+fn is_stdlib_profile_ready(archive_path: &Path, ready_stamp: &Path, fs: &dyn FsPort) -> bool {
+    fs.exists(archive_path) && fs.exists(ready_stamp)
+}
+
 /// Outcome of validating `stdlib-stat-index.bin` against filesystem `stat` metadata.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StatCacheOutcome {
@@ -882,7 +898,7 @@ pub fn ensure_stdlib_artifacts_with_profile(
     let naming = ArtifactNamingConvention::for_object_format(triple.object_format());
     let ready_stamp = cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
     let archive_path = profile_dir.join(naming.format_static_lib_filename("olang_stdlib"));
-    if fs.exists(&archive_path) && fs.exists(&ready_stamp) {
+    if is_stdlib_profile_ready(&archive_path, &ready_stamp, fs) {
         return Ok(PreparedStdlib {
             cmi_dir,
             archive_path,
@@ -892,6 +908,14 @@ pub fn ensure_stdlib_artifacts_with_profile(
 
     fs.create_dir_all(&cmi_dir)?;
     fs.create_dir_all(&obj_dir)?;
+    let _build_lock = fs.lock_exclusive(&profile_dir.join(STDLIB_BUILD_LOCK_FILENAME))?;
+    if is_stdlib_profile_ready(&archive_path, &ready_stamp, fs) {
+        return Ok(PreparedStdlib {
+            cmi_dir,
+            archive_path,
+            linked_units,
+        });
+    }
 
     let present_stems: Vec<String> = STDLIB_BUILD_ORDER
         .iter()

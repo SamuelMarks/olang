@@ -320,12 +320,28 @@ pub(super) fn query_os_thread_stack_geometry(fallback_sp: usize) -> (usize, (usi
         }
         (fallback_sp, (0, 0))
     }
+    #[cfg(windows)]
+    {
+        unsafe extern "system" {
+            /// Queries the calling Win32 thread's reserved `[low_limit, high_limit)` stack bounds.
+            fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+        }
+        let mut low_lim: usize = 0;
+        let mut high_lim: usize = 0;
+        // SAFETY: `GetCurrentThreadStackLimits` writes the calling Win32 thread's `DeallocationStack` and `StackBase`.
+        unsafe { GetCurrentThreadStackLimits(&raw mut low_lim, &raw mut high_lim) };
+        (
+            high_lim.max(fallback_sp),
+            (low_lim, low_lim.saturating_add(16_384)),
+        )
+    }
     #[cfg(not(any(
         target_vendor = "apple",
         all(target_os = "linux", not(target_env = "musl")),
         target_os = "freebsd",
         target_os = "netbsd",
         target_os = "openbsd",
+        windows,
     )))]
     {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);

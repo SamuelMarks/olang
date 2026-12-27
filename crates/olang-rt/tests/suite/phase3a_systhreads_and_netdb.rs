@@ -183,20 +183,26 @@ extern "C" fn child_blocking_with_local_roots(_ds: *mut CamlDomainState, _arg: i
     ti(0)
 }
 
-/// Child systhread body that enters a blocking section with null `local_roots` and yields cooperatively.
+/// Child systhread body that installs its own inline `ActiveExnTrap` across cooperative `caml_thread_yield` turns.
 ///
 /// # Arguments
-/// * `_ds` - Calling domain state pointer.
+/// * `ds` - Calling domain state pointer.
 /// * `_arg` - OCaml `unit` argument.
 ///
 /// # Returns
 /// OCaml `unit` immediate word.
-extern "C" fn child_yield_worker(_ds: *mut CamlDomainState, _arg: i64) -> i64 {
+extern "C" fn child_yield_worker(ds: *mut CamlDomainState, _arg: i64) -> i64 {
     YIELD_PEER_QUEUED.store(true, Ordering::SeqCst);
+    // SAFETY: Pushing and releasing an inline `ActiveExnTrap` across cooperative `caml_thread_yield` switches
+    // verifies per-systhread `CamlDomainState::exn_handler` isolation.
+    let trap_mc = unsafe { olang_rt::ffi::runtime_ops::olang_rt_push_inline_exn_trap(ds) };
     for _ in 0..3 {
         let _ = call_prim("caml_thread_yield", &[]);
         let _ = YIELD_PING_PONG_STEPS.fetch_add(1, Ordering::SeqCst);
     }
+    let trap_tok = i64::try_from(trap_mc.expose_provenance()).unwrap_or(0);
+    // SAFETY: Releasing the exact inline trap pushed above on normal exit.
+    unsafe { olang_rt::ffi::runtime_ops::olang_rt_release_inline_exn_trap(ds, trap_tok) };
     ti(0)
 }
 
@@ -348,15 +354,22 @@ pub(super) fn phase3a_multiplexed_systhreads_cover_all_branches() -> OlangResult
     RELEASE_BLOCKED_CHILD.store(true, Ordering::SeqCst);
     let _ = call_prim("caml_thread_join", &[roots_child]);
 
-    // Spawn two `child_yield_worker` siblings to exercise `has_waiters == true` in `caml_thread_yield`!
+    // Spawn two `child_yield_worker` siblings inside an active parent exception trap, yield/join across
+    // interleaved child inline traps, and verify raising afterwards lands cleanly in the parent's trap!
     YIELD_PING_PONG_STEPS.store(0, Ordering::SeqCst);
     YIELD_PEER_QUEUED.store(false, Ordering::SeqCst);
-    let y1 = call_prim("caml_thread_new", &[cl_yield]);
-    let y2 = call_prim("caml_thread_new", &[cl_yield]);
-    std::thread::sleep(Duration::from_millis(10));
-    let _ = call_prim("caml_thread_yield", &[]);
-    let _ = call_prim("caml_thread_join", &[y1]);
-    let _ = call_prim("caml_thread_join", &[y2]);
+    check_raises(
+        "parent exn_handler survives interleaved child systhread traps and exits",
+        || {
+            let y1 = call_prim("caml_thread_new", &[cl_yield]);
+            let y2 = call_prim("caml_thread_new", &[cl_yield]);
+            std::thread::sleep(Duration::from_millis(10));
+            let _ = call_prim("caml_thread_yield", &[]);
+            let _ = call_prim("caml_thread_join", &[y1]);
+            let _ = call_prim("caml_thread_join", &[y2]);
+            olang_rt::ffi::raise_named_with_rust_str("Failure", "post_systhread_raise")
+        },
+    )?;
     check(
         YIELD_PING_PONG_STEPS.load(Ordering::SeqCst) == 6,
         "both multiplexed yield siblings completed all turns",

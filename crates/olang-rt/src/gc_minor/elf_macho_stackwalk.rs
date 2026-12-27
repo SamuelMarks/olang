@@ -266,7 +266,7 @@ mod elf_unwind {
             let is_active_thread_stack = low_sp < stack_top
                 && stack_ptr < stack_top
                 && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
-                && (stack_ptr >= low_sp || low_sp.saturating_sub(stack_ptr) <= 64 * 1024);
+                && low_sp.saturating_sub(stack_ptr) <= 64 * 1024;
             if !is_active_thread_stack {
                 return None;
             }
@@ -473,7 +473,7 @@ mod macho_unwind {
                 let is_active_thread_stack = low_sp < stack_top
                     && stack_ptr < stack_top
                     && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
-                    && (stack_ptr >= low_sp || low_sp.saturating_sub(stack_ptr) <= 64 * 1024);
+                    && low_sp.saturating_sub(stack_ptr) <= 64 * 1024;
                 if !is_active_thread_stack {
                     return None;
                 }

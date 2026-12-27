@@ -1259,6 +1259,11 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $warmupMl = Join-Path $env:RUNNER_TEMP "olang_stdlib_warmup.ml"
+          $warmupExe = Join-Path $env:RUNNER_TEMP "olang_stdlib_warmup.exe"
+          Set-Content -Path $warmupMl -Value "let () = ()" -Encoding utf8
+          & ./target/release/olang.exe $warmupMl -o $warmupExe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & ./target/release/olang-test.exe configure-lit `
             --filecheck-bin "$env:MLIR_SYS_230_PREFIX/bin/FileCheck.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

@@ -186,7 +186,7 @@ fn purge_stale_prof_artifacts(llvm_cov_dir: &Path, fs: &dyn FsPort) -> OlangResu
     Ok(())
 }
 
-/// Ensures `olang-rt` static archive exists (`libolang_rt.a` or `olang_rt.lib`), rotates stale profile
+/// Incrementally refreshes `olang-rt` static archive (`libolang_rt.a` or `olang_rt.lib`), rotates stale profile
 /// counters incrementally (or runs a one-time `llvm-cov clean` when uninitialized), and runs `llvm-cov`.
 ///
 /// # Arguments
@@ -217,23 +217,18 @@ fn generate_llvm_cov_summary(
     );
     cov_env.insert(String::from("RUST_MIN_STACK"), String::from("16777216"));
 
-    let debug_dir = cov_target.join("debug");
-    let has_rt =
-        fs.exists(&debug_dir.join("libolang_rt.a")) || fs.exists(&debug_dir.join("olang_rt.lib"));
-    if !has_rt {
-        run_checked_cargo(
-            cargo_bin,
-            repo_root,
-            vec![
-                OsString::from("build"),
-                OsString::from("-p"),
-                OsString::from("olang-rt"),
-                OsString::from("--quiet"),
-            ],
-            cov_env.clone(),
-            runner,
-        )?;
-    }
+    run_checked_cargo(
+        cargo_bin,
+        repo_root,
+        vec![
+            OsString::from("build"),
+            OsString::from("-p"),
+            OsString::from("olang-rt"),
+            OsString::from("--quiet"),
+        ],
+        cov_env.clone(),
+        runner,
+    )?;
 
     let llvm_cov_dir = cov_target.join("llvm-cov-target");
     let sentinel = llvm_cov_dir.join(LLVM_COV_LAYOUT_SENTINEL);

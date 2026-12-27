@@ -88,6 +88,13 @@ fn std_fs_covers_all_success_and_error_branches() -> OlangResult<()> {
         fs.read_to_string(&txt_path)? == "bonjour",
         "read_to_string ok",
     )?;
+    let lock_file = root.join("nested").join(".build.lock");
+    let lock_guard = fs.lock_exclusive(&lock_file)?;
+    drop(lock_guard);
+    check(
+        fs.exists(&lock_file) && fs.lock_exclusive(&root.join("nested")).is_err(),
+        "StdFs::lock_exclusive ok and directory open error branch",
+    )?;
 
     let bin_path = root.join("bad_utf8.bin");
     fs.write_bytes(&bin_path, &[0xFF_u8, 0xFE_u8])?;

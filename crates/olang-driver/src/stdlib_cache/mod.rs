@@ -34,9 +34,9 @@ use crate::{
 };
 
 pub use stat_index_and_reachability::{
-    STDLIB_READY_STAMP_FILENAME, STDLIB_STAT_INDEX_FILENAME, STDLIB_STAT_INDEX_VERSION,
-    StatCacheOutcome, compute_required_stdlib_stems, ensure_stdlib_artifacts,
-    ensure_stdlib_artifacts_with_profile, extract_unit_stdlib_refs_ml,
+    STDLIB_BUILD_LOCK_FILENAME, STDLIB_READY_STAMP_FILENAME, STDLIB_STAT_INDEX_FILENAME,
+    STDLIB_STAT_INDEX_VERSION, StatCacheOutcome, compute_required_stdlib_stems,
+    ensure_stdlib_artifacts, ensure_stdlib_artifacts_with_profile, extract_unit_stdlib_refs_ml,
     extract_unit_stdlib_refs_ml_with_mode, extract_unit_stdlib_refs_mli,
     extract_unit_stdlib_refs_mli_with_mode, resolve_stdlib_stat_index,
     resolve_stdlib_stat_index_with_outcome,

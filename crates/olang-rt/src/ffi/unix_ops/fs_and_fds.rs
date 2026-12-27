@@ -17,6 +17,7 @@ use std::sync::{Mutex, OnceLock};
 
 #[cfg(unix)]
 use super::ToPosixI64;
+#[cfg(unix)]
 use super::proc_and_time::raise_unix_ordinal;
 #[cfg(unix)]
 use super::proc_and_time::{
@@ -117,25 +118,7 @@ fn set_fd_nonblock(fd: i32, enable: bool, syscall: &str) {
 pub(super) fn dispatch_unix_fd_io(prim: &str, params: &[i64]) -> Option<i64> {
     #[cfg(not(unix))]
     {
-        let _ = params;
-        if matches!(
-            prim,
-            "caml_unix_open"
-                | "caml_unix_close"
-                | "caml_unix_fsync"
-                | "caml_unix_read"
-                | "caml_unix_write"
-                | "caml_unix_single_write"
-                | "caml_unix_lseek"
-                | "caml_unix_lseek_64"
-                | "caml_unix_truncate"
-                | "caml_unix_truncate_64"
-                | "caml_unix_ftruncate"
-                | "caml_unix_ftruncate_64"
-                | "caml_unix_isatty"
-        ) {
-            raise_unix_ordinal(25, prim, "");
-        }
+        let _ = (prim, params);
         None
     }
     #[cfg(unix)]

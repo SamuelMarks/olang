@@ -318,6 +318,23 @@ fn host_is_executable(path: &Path) -> bool {
     has_wasm_binary_magic(prefix)
 }
 
+/// RAII guard holding an exclusive OS advisory file lock (or a virtual no-op lock on in-memory doubles).
+pub struct FsExclusiveLockGuard {
+    /// Locked OS file handle whose advisory lock is released automatically when closed on drop.
+    _file: Option<std::fs::File>,
+}
+
+impl FsExclusiveLockGuard {
+    /// Returns a no-op lock guard for virtual in-memory [`FsPort`] implementations.
+    ///
+    /// # Returns
+    /// Virtual no-op [`FsExclusiveLockGuard`].
+    #[must_use]
+    pub const fn noop() -> Self {
+        Self { _file: None }
+    }
+}
+
 /// Abstract filesystem interface enabling deterministic I/O fault injection in tests.
 pub trait FsPort: std::fmt::Debug + Send + Sync {
     /// Reads an entire UTF-8 text file into memory.
@@ -431,6 +448,24 @@ pub trait FsPort: std::fmt::Debug + Send + Sync {
     /// # Errors
     /// Returns [`OlangError::Io`] if `path` does not exist or `stat` fails.
     fn file_stat(&self, path: &Path) -> OlangResult<FileStatMetadata>;
+
+    /// Acquires an exclusive advisory lock on `lock_path` until the returned guard is dropped.
+    ///
+    /// Coordinates concurrent `olang` processes sharing a cold `stdlib` cache directory (`flock` on
+    /// Unix, `LockFileEx` on Windows). Virtual in-memory filesystems return [`FsExclusiveLockGuard::noop`] by default.
+    ///
+    /// # Arguments
+    /// * `lock_path` - Path of the lock file to create/open and lock exclusively.
+    ///
+    /// # Returns
+    /// Strongly typed [`FsExclusiveLockGuard`] releasing the OS lock on drop.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] if `lock_path` cannot be opened or created.
+    fn lock_exclusive(&self, lock_path: &Path) -> OlangResult<FsExclusiveLockGuard> {
+        let _ = lock_path;
+        Ok(FsExclusiveLockGuard::noop())
+    }
 }
 
 /// Reports whether a child directory should be pruned during [`StdFs::list_files_recursive`] walks.
@@ -551,6 +586,18 @@ impl FsPort for StdFs {
             mtime_secs,
             mtime_nanos,
         })
+    }
+
+    fn lock_exclusive(&self, lock_path: &Path) -> OlangResult<FsExclusiveLockGuard> {
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(lock_path)
+            .map_err(|err| OlangError::io(lock_path, err))?;
+        let _ = file.lock();
+        Ok(FsExclusiveLockGuard { _file: Some(file) })
     }
 }
 

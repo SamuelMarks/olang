@@ -467,35 +467,45 @@ pub(super) fn cover_memprof_cross_session_discard_and_stopped_child(
 /// Copies the foreign domain's published `128`-word block into `slots[2]` inside a transient stack frame.
 ///
 /// Ensures the raw block address never lingers on the caller's native stack during `caml_gc_compaction`.
+/// Writes `published` into `slots[3]` inside an isolated leaf frame without leaving stack pins.
 ///
 /// # Arguments
-/// * `slots` - Heap-allocated global-rooted `[CamlValue; 4]`.
+/// * `slots` - Heap-allocated global-rooted `[CamlValue; 5]`.
 /// * `published` - Atomic slot holding the foreign domain's `m128` block word.
 #[inline(never)]
 pub(super) fn store_foreign_pending_into_heap_slot(
-    slots: &mut [CamlValue; 4],
+    slots: &mut [CamlValue; 5],
     published: &AtomicI64,
 ) {
-    let [_, _, s2, _] = slots;
-    *s2 = published.load(Ordering::SeqCst);
+    let [_, _, _, s3, _] = slots;
+    *s3 = published.load(Ordering::SeqCst);
 }
 
-/// Allocates sparse `128`-word blocks inside a heap-allocated `[CamlValue; 4]` without leaving stack pins.
+/// Allocates one `2`-live-slot dense `128`-word target slab and one `1`-live-slot sparse `128`-word
+/// source slab inside a heap-allocated `[CamlValue; 5]` without leaving stack pins.
+///
+/// Having `2` live `128`-word slots in the target slab guarantees `evacuate_sparse_slabs_for_class`
+/// ranks it strictly denser than `1`-live-slot sparse slabs on both top-down (Linux/Windows) and
+/// bottom-up (macOS) OS `mmap` virtual-address orderings.
 ///
 /// # Arguments
-/// * `slots` - Heap-allocated `[keep_a, keep_b, keep_pending, unmoved_other]`.
+/// * `slots` - Heap-allocated `[dense_a, dense_b, sparse_tracked, sparse_pending, unmoved_other]`.
 #[inline(never)]
-pub(super) fn populate_unpinned_compaction_memprof_roots(slots: &mut [CamlValue; 4]) {
-    // SAFETY: Allocating `keep_a` in Slab 1, `keep_b` in Slab 2, draining into `tracked_major`, then preparing Slab 3.
+pub(super) fn populate_unpinned_compaction_memprof_roots(slots: &mut [CamlValue; 5]) {
+    // SAFETY: Allocating `dense_a` + `dense_b` in Slab 1 (`live=2`), `sparse_tracked` in Slab 2 (`live=1`), and draining into `tracked_major`.
     unsafe {
         {
-            let [s0, s1, _, s3] = &mut *slots;
+            let [s0, s1, s2, _, s4] = &mut *slots;
+            for _ in 0..31 {
+                let _drain = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+            }
             *s0 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
-            *s3 = caml_alloc_shr(4, u32::from(BlockTag::String.to_byte()));
-            for _ in 1..31 {
+            *s1 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+            *s4 = caml_alloc_shr(4, u32::from(BlockTag::String.to_byte()));
+            for _ in 2..31 {
                 let _dead = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
             }
-            *s1 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+            *s2 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
             for _ in 1..31 {
                 let _dead = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
             }
@@ -506,8 +516,8 @@ pub(super) fn populate_unpinned_compaction_memprof_roots(slots: &mut [CamlValue;
     }
     let _ = call_prim("caml_gc_tweak_list_active", &[]);
     unsafe {
-        let [_, _, s2, _] = slots;
-        *s2 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
+        let [_, _, _, s3, _] = slots;
+        *s3 = caml_alloc_shr(128, u32::from(BlockTag::String.to_byte()));
         let _unmoved_pending = caml_alloc_shr(4, u32::from(BlockTag::String.to_byte()));
         let _young_pending = caml_alloc_small(2, u32::from(BlockTag::String.to_byte()));
     }
@@ -587,7 +597,7 @@ pub(super) fn exercise_mapfile_compaction_reloc_and_foreign_unregister(
     unsafe { caml_register_global_root(&raw mut start_prim_name) };
     let _ = call_prim("caml_gc_minor", &[]);
     let start_name_shr = start_prim_name;
-    let mut boxed_roots = Box::new([tag_int(0); 4]);
+    let mut boxed_roots = Box::new([tag_int(0); 5]);
     populate_unpinned_compaction_memprof_roots(&mut boxed_roots);
     let peer_pending_slot = Arc::new(AtomicI64::new(tag_int(0)));
     let pps = Arc::clone(&peer_pending_slot);

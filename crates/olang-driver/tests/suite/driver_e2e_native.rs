@@ -9,8 +9,9 @@ use olang_codegen::{DebugInfoMode, LtoMode, MockLlvmTarget};
 use olang_driver::{
     DriverToolchainPaths, OlangDriverCommand, execute_driver, resolve_stdlib_stat_index,
     stdlib_cache::{
-        STDLIB_STAT_INDEX_FILENAME, STDLIB_STAT_INDEX_VERSION, StatCacheOutcome,
-        compute_required_stdlib_stems, extract_unit_stdlib_refs_ml,
+        STDLIB_BUILD_LOCK_FILENAME, STDLIB_READY_STAMP_FILENAME, STDLIB_STAT_INDEX_FILENAME,
+        STDLIB_STAT_INDEX_VERSION, StatCacheOutcome, compute_required_stdlib_stems,
+        ensure_stdlib_artifacts, extract_unit_stdlib_refs_ml,
         resolve_stdlib_stat_index_with_outcome,
     },
 };
@@ -21,7 +22,7 @@ use olang_ports::{
 };
 use olang_types::compiler::TargetTriple;
 
-use super::driver_flags_and_dep_graph::{SpyFsPort, args, check, clone_via_trait};
+use super::driver_flags_and_dep_graph::{SpyFsPort, args, check, clone_via_trait, push_proc};
 
 /// Builds a baseline Mach-O [`DriverToolchainPaths`] fixture for [`verify_direct_macho_ld_branches`].
 ///
@@ -275,8 +276,119 @@ fn end_to_end_native_executable_and_cli_binary_covered() -> OlangResult<()> {
     )?;
 
     verify_thinlto_executable_e2e(olang_bin, &sb, &stub_c, &main_ml, &helper_ml)?;
+    verify_stdlib_cross_process_build_lock_handoff(&sb)?;
     let _ = StdFs.remove_dir_all(&sb);
     Ok(())
+}
+
+/// Verifies cross-process `.stdlib-build.lock` serialization (waiting sibling wakes to warm hit with
+/// zero `ar` invocations) and lock-open error propagation in [`ensure_stdlib_artifacts`].
+///
+/// # Arguments
+/// * `sb` - Temporary sandbox directory on the host filesystem.
+///
+/// # Errors
+/// Returns [`OlangError`] on lock serialization or error-propagation mismatch.
+fn verify_stdlib_cross_process_build_lock_handoff(sb: &Path) -> OlangResult<()> {
+    use olang_mlir::PersistentMlirSession;
+    use olang_types::compiler::OptimizationLevel;
+
+    let lock_sb = sb.join("stdlib_lock_test");
+    let sdir = lock_sb.join("stdlib");
+    let cdir = lock_sb.join("cache");
+    StdFs.create_dir_all(&sdir)?;
+    StdFs.create_dir_all(&cdir)?;
+    StdFs.write_bytes(&sdir.join("unit.ml"), b"let equal () () = true\n")?;
+
+    let triple = TargetTriple::new("x86_64-unknown-linux-gnu")?;
+    let mut tc = sample_direct_macho_toolchain();
+    tc.stdlib_src_dir = sdir;
+    tc.cache_root_dir = cdir;
+    let seed = BTreeSet::from([String::from("Unit")]);
+
+    // Seed the real `profile_dir` path via one cold build, then remove `archive_path` + `ready_stamp`:
+    let init_runner = RecordedProcessRunner::new();
+    push_proc(&init_runner, 0, b"", b"");
+    let init_session = PersistentMlirSession::new();
+    let init_llvm = MockLlvmTarget::new(triple.clone());
+    let prep0 = ensure_stdlib_artifacts(
+        &tc,
+        &seed,
+        &[],
+        OptimizationLevel::O0,
+        &triple,
+        (&StdFs, &init_runner, &init_session, &init_llvm),
+    )?;
+    let archive_path = prep0.archive_path;
+    let ready_stamp = prep0.cmi_dir.join(STDLIB_READY_STAMP_FILENAME);
+    let profile_dir = archive_path
+        .parent()
+        .map_or_else(|| lock_sb.clone(), Path::to_path_buf);
+    let lock_path = profile_dir.join(STDLIB_BUILD_LOCK_FILENAME);
+    let _ = StdFs.remove_file(&archive_path);
+    StdFs.remove_file(&ready_stamp)?;
+
+    // 1. Hold `.stdlib-build.lock` on the main thread while a worker enters cold `ensure_stdlib_artifacts`;
+    //    populate `archive_path` + `ready_stamp` before dropping `held_lock` so the worker hits the
+    //    post-lock warm check with zero `ar` invocations!
+    let held_lock = StdFs.lock_exclusive(&lock_path)?;
+    let tc_worker = tc.clone();
+    let seed_worker = seed.clone();
+    let triple_worker = triple.clone();
+    let entered_tx = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let entered_rx = std::sync::Arc::clone(&entered_tx);
+    let worker = std::thread::spawn(move || -> OlangResult<usize> {
+        let runner = RecordedProcessRunner::new();
+        let session = PersistentMlirSession::new();
+        let llvm = MockLlvmTarget::new(triple_worker.clone());
+        entered_rx.wait();
+        let prep = ensure_stdlib_artifacts(
+            &tc_worker,
+            &seed_worker,
+            &[],
+            OptimizationLevel::O0,
+            &triple_worker,
+            (&StdFs, &runner, &session, &llvm),
+        )?;
+        check(
+            StdFs.exists(&prep.archive_path),
+            "post-lock warm archive exists",
+        )?;
+        Ok(runner.calls().len())
+    });
+    entered_tx.wait();
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    StdFs.write_bytes(&archive_path, b"!<arch>\n")?;
+    StdFs.write_bytes(&ready_stamp, b"ready\n")?;
+    drop(held_lock);
+    let worker_ar_calls = worker.join().map_err(|_| OlangError::CliUsage {
+        tool: "driver_coverage",
+        message: String::from("stdlib lock worker panicked"),
+    })??;
+    check(
+        worker_ar_calls == 0,
+        "waiting worker woke after lock release and skipped redundant stdlib build",
+    )?;
+
+    // 2. Replace `.stdlib-build.lock` with a directory and remove `ready_stamp` to cover `lock_exclusive` error propagation:
+    StdFs.remove_file(&ready_stamp)?;
+    StdFs.remove_file(&lock_path)?;
+    StdFs.create_dir_all(&lock_path)?;
+    let runner = RecordedProcessRunner::new();
+    let session = PersistentMlirSession::new();
+    let llvm = MockLlvmTarget::new(triple.clone());
+    check(
+        ensure_stdlib_artifacts(
+            &tc,
+            &seed,
+            &[],
+            OptimizationLevel::O0,
+            &triple,
+            (&StdFs, &runner, &session, &llvm),
+        )
+        .is_err(),
+        "lock_exclusive failure on directory lock_path propagates Io error",
+    )
 }
 
 /// Compiles and executes a multi-unit `-flto=thin` binary in `sb`.
