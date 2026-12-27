@@ -107,7 +107,20 @@ fn set_fd_nonblock(fd: i32, enable: bool, syscall: &str) {
     require_posix_ok(rc, syscall, "");
 }
 
-/// Dispatches core descriptor I/O, seek, and truncation primitives.
+/// Returns `None` on non-POSIX targets so descriptor I/O falls through to [`super::unix_ext`].
+///
+/// # Arguments
+/// * `_prim` - Primitive symbol name (unused on non-POSIX targets).
+/// * `_params` - Raw signed `i64` parameter slice (unused on non-POSIX targets).
+///
+/// # Returns
+/// Always `None`.
+#[cfg(not(unix))]
+pub(super) const fn dispatch_unix_fd_io(_prim: &str, _params: &[i64]) -> Option<i64> {
+    None
+}
+
+/// Dispatches core POSIX descriptor I/O, seek, and truncation primitives.
 ///
 /// # Arguments
 /// * `prim` - Primitive symbol name.
@@ -115,13 +128,8 @@ fn set_fd_nonblock(fd: i32, enable: bool, syscall: &str) {
 ///
 /// # Returns
 /// `Some(result_bits)` when handled, or `None`.
+#[cfg(unix)]
 pub(super) fn dispatch_unix_fd_io(prim: &str, params: &[i64]) -> Option<i64> {
-    #[cfg(not(unix))]
-    {
-        let _ = (prim, params);
-        None
-    }
-    #[cfg(unix)]
     match prim {
         "caml_unix_open" => {
             let (c_path, path_s) = ucstr_arg(params, 0, "open");

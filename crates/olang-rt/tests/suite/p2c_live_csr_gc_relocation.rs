@@ -461,10 +461,12 @@ pub(super) fn live_host_stack_unwinder_and_dynlink_backtrace_plugin_covered() ->
         });
         let mut slots = Vec::new();
         let mut derived = Vec::new();
-        // SAFETY: Walking the active thread's `[sp_now .. hi_approx)` range exercises `collect_unwound_frames_in_sorted`.
+        // SAFETY: `(sp_now, sp_now)` deterministically exercises empty-interval rejection
+        // (`low_sp < stack_top == false`) in `try_unwind_range`, and `(sp_now, hi_approx)`
+        // exercises `collect_unwound_frames_in_sorted` on the active thread stack.
         unsafe {
             reg.walk_native_stack_ranges(
-                &[(sp_now, hi_approx)],
+                &[(sp_now, sp_now), (sp_now, hi_approx)],
                 StackMapArch::current_host(),
                 &mut slots,
                 &mut derived,

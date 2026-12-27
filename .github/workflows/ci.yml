@@ -170,8 +170,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry() {
+            local attempt=1
+            local apt_opts=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Acquire::http::Pipeline-Depth=0
+              -o DPkg::Lock::Timeout=60
+            )
+            while true; do
+              if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                apt-get "${apt_opts[@]}" "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 5 ]; then
+                return 1
+              fi
+              echo "apt-get $* failed (attempt ${attempt}/5); recovering and retrying in $((attempt * 5))s..." >&2
+              sudo dpkg --configure -a || true
+              if [ "${1:-}" != "update" ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                  apt-get "${apt_opts[@]}" update || true
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             ca-certificates \
             curl \
             gnupg \
@@ -185,15 +212,18 @@ jobs:
             libxml2-dev \
             libncurses-dev
           sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          LLVM_KEY_TMP="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -fsSL \
+            -o "${LLVM_KEY_TMP}" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg "${LLVM_KEY_TMP}"
+          rm -f "${LLVM_KEY_TMP}"
           sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
           CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
           ARCH="$(dpkg --print-architecture)"
           echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             clang-23 \
             lld-23 \
             llvm-23-dev \
@@ -660,8 +690,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry() {
+            local attempt=1
+            local apt_opts=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Acquire::http::Pipeline-Depth=0
+              -o DPkg::Lock::Timeout=60
+            )
+            while true; do
+              if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                apt-get "${apt_opts[@]}" "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 5 ]; then
+                return 1
+              fi
+              echo "apt-get $* failed (attempt ${attempt}/5); recovering and retrying in $((attempt * 5))s..." >&2
+              sudo dpkg --configure -a || true
+              if [ "${1:-}" != "update" ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                  apt-get "${apt_opts[@]}" update || true
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             ca-certificates \
             curl \
             gnupg \
@@ -675,15 +732,18 @@ jobs:
             libxml2-dev \
             libncurses-dev
           sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          LLVM_KEY_TMP="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -fsSL \
+            -o "${LLVM_KEY_TMP}" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg "${LLVM_KEY_TMP}"
+          rm -f "${LLVM_KEY_TMP}"
           sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
           CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
           ARCH="$(dpkg --print-architecture)"
           echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             clang-23 \
             lld-23 \
             llvm-23-dev \
@@ -1334,8 +1394,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry() {
+            local attempt=1
+            local apt_opts=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Acquire::http::Pipeline-Depth=0
+              -o DPkg::Lock::Timeout=60
+            )
+            while true; do
+              if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                apt-get "${apt_opts[@]}" "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 5 ]; then
+                return 1
+              fi
+              echo "apt-get $* failed (attempt ${attempt}/5); recovering and retrying in $((attempt * 5))s..." >&2
+              sudo dpkg --configure -a || true
+              if [ "${1:-}" != "update" ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                  apt-get "${apt_opts[@]}" update || true
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             ca-certificates \
             curl \
             gnupg \
@@ -1349,15 +1436,18 @@ jobs:
             libxml2-dev \
             libncurses-dev
           sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          LLVM_KEY_TMP="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -fsSL \
+            -o "${LLVM_KEY_TMP}" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg "${LLVM_KEY_TMP}"
+          rm -f "${LLVM_KEY_TMP}"
           sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
           CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
           ARCH="$(dpkg --print-architecture)"
           echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             clang-23 \
             lld-23 \
             llvm-23-dev \
@@ -1600,8 +1690,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry() {
+            local attempt=1
+            local apt_opts=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Acquire::http::Pipeline-Depth=0
+              -o DPkg::Lock::Timeout=60
+            )
+            while true; do
+              if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                apt-get "${apt_opts[@]}" "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 5 ]; then
+                return 1
+              fi
+              echo "apt-get $* failed (attempt ${attempt}/5); recovering and retrying in $((attempt * 5))s..." >&2
+              sudo dpkg --configure -a || true
+              if [ "${1:-}" != "update" ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                  apt-get "${apt_opts[@]}" update || true
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             ca-certificates \
             curl \
             gnupg \
@@ -1622,15 +1739,18 @@ jobs:
             gcc-powerpc64le-linux-gnu \
             libc6-dev-ppc64el-cross
           sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          LLVM_KEY_TMP="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -fsSL \
+            -o "${LLVM_KEY_TMP}" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg "${LLVM_KEY_TMP}"
+          rm -f "${LLVM_KEY_TMP}"
           sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
           CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
           ARCH="$(dpkg --print-architecture)"
           echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             clang-23 \
             lld-23 \
             llvm-23-dev \
@@ -1965,8 +2085,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry() {
+            local attempt=1
+            local apt_opts=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Acquire::http::Pipeline-Depth=0
+              -o DPkg::Lock::Timeout=60
+            )
+            while true; do
+              if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                apt-get "${apt_opts[@]}" "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 5 ]; then
+                return 1
+              fi
+              echo "apt-get $* failed (attempt ${attempt}/5); recovering and retrying in $((attempt * 5))s..." >&2
+              sudo dpkg --configure -a || true
+              if [ "${1:-}" != "update" ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                  apt-get "${apt_opts[@]}" update || true
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             ca-certificates \
             curl \
             gnupg \
@@ -1980,15 +2127,18 @@ jobs:
             libxml2-dev \
             libncurses-dev
           sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          LLVM_KEY_TMP="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -fsSL \
+            -o "${LLVM_KEY_TMP}" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg "${LLVM_KEY_TMP}"
+          rm -f "${LLVM_KEY_TMP}"
           sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
           CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
           ARCH="$(dpkg --print-architecture)"
           echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             clang-23 \
             lld-23 \
             llvm-23-dev \
@@ -2586,8 +2736,35 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry() {
+            local attempt=1
+            local apt_opts=(
+              -o Acquire::Retries=3
+              -o Acquire::http::Timeout=20
+              -o Acquire::https::Timeout=20
+              -o Acquire::http::Pipeline-Depth=0
+              -o DPkg::Lock::Timeout=60
+            )
+            while true; do
+              if sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                apt-get "${apt_opts[@]}" "$@"; then
+                return 0
+              fi
+              if [ "${attempt}" -ge 5 ]; then
+                return 1
+              fi
+              echo "apt-get $* failed (attempt ${attempt}/5); recovering and retrying in $((attempt * 5))s..." >&2
+              sudo dpkg --configure -a || true
+              if [ "${1:-}" != "update" ]; then
+                sudo DEBIAN_FRONTEND=noninteractive timeout --kill-after=15 180 \
+                  apt-get "${apt_opts[@]}" update || true
+              fi
+              sleep $((attempt * 5))
+              attempt=$((attempt + 1))
+            done
+          }
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             ca-certificates \
             curl \
             gnupg \
@@ -2601,15 +2778,18 @@ jobs:
             libxml2-dev \
             libncurses-dev
           sudo install -d -m 0755 /etc/apt/keyrings
-          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key \
-            | sudo gpg --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg
+          LLVM_KEY_TMP="${RUNNER_TEMP}/llvm-snapshot.gpg.key"
+          curl --retry 5 --retry-delay 2 --retry-all-errors --connect-timeout 15 --max-time 60 -fsSL \
+            -o "${LLVM_KEY_TMP}" https://apt.llvm.org/llvm-snapshot.gpg.key
+          sudo gpg --batch --yes --dearmor -o /etc/apt/keyrings/llvm-snapshot.gpg "${LLVM_KEY_TMP}"
+          rm -f "${LLVM_KEY_TMP}"
           sudo chmod a+r /etc/apt/keyrings/llvm-snapshot.gpg
           CODENAME="$(. /etc/os-release && printf '%s' "${VERSION_CODENAME}")"
           ARCH="$(dpkg --print-architecture)"
           echo "deb [arch=${ARCH} signed-by=/etc/apt/keyrings/llvm-snapshot.gpg] https://apt.llvm.org/${CODENAME}/ llvm-toolchain-${CODENAME}-23 main" \
             | sudo tee /etc/apt/sources.list.d/llvm-snapshot.list >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          apt_retry update
+          apt_retry install -y --no-install-recommends \
             clang-23 \
             lld-23 \
             llvm-23-dev \
