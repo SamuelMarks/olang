@@ -14,8 +14,8 @@ use std::ptr;
 use std::time::Duration;
 
 #[cfg(unix)]
-use super::{ToPosixI64, build_ocaml_list, decode_int_list, tag_int, ui32};
-use super::{alloc_str_rv, alloc_tuple_or_adt, ubox_f64, ucstr_arg, uf64, ui64, urv};
+use super::{ToPosixI64, build_ocaml_list, decode_int_list, ui32};
+use super::{alloc_str_rv, alloc_tuple_or_adt, tag_int, ubox_f64, ucstr_arg, uf64, ui64, urv};
 
 /// Human-readable error descriptions indexed by `Unix.error` nullary constructor ordinal (`0..=67`).
 const UNIX_ERROR_MESSAGES: [&str; 68] = [
@@ -613,6 +613,9 @@ pub(super) fn dispatch_unix_proc_and_time(prim: &str, params: &[i64]) -> Option<
             .as_secs();
         return Some(ubox_f64(crate::ffi::memprof::u64_to_f64(secs).floor()));
     }
+    if prim == "caml_unix_getpid" {
+        return Some(tag_int(i64::from(std::process::id())));
+    }
     #[cfg(not(unix))]
     {
         let _ = (prim, params);
@@ -620,10 +623,6 @@ pub(super) fn dispatch_unix_proc_and_time(prim: &str, params: &[i64]) -> Option<
     }
     #[cfg(unix)]
     match prim {
-        "caml_unix_getpid" => {
-            // SAFETY: `getpid` is always safe and infallible.
-            Some(tag_int(i64::from(unsafe { libc::getpid() })))
-        }
         "caml_unix_getppid" => {
             // SAFETY: `getppid` is always safe and infallible.
             Some(tag_int(i64::from(unsafe { libc::getppid() })))

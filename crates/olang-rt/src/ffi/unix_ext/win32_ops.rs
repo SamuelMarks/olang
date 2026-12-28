@@ -4,21 +4,22 @@
 use crate::ffi::or_raise_invalid_arg;
 use crate::ffi::unix_ops::{
     alloc_str_rv, alloc_tuple_or_adt, build_ocaml_list, decode_int_list, tag_int, ubox_f64,
-    ubox_i64, uboxed_i64, ucstr_arg, uf64, ui64, urv, ustr_vec,
+    ubox_i64, uboxed_i64, ucstr_arg, uf64, ui32, ui64, urv, ustr_vec,
 };
 use crate::value::RuntimeValue;
 use olang_error::{OlangError, OlangResult};
-use olang_ports::unix_sys::{OsDescriptor, SpawnedProcessId};
-use std::collections::VecDeque;
+use olang_ports::unix_sys::{OsDescriptor, SocketOptIntOption, SpawnedProcessId};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use super::win32_bridge_state::{Win32BridgeState, Win32PipeRole, Win32SocketEntry};
 use super::{
     MissingEntryDisposition, Win32FileAccess, Win32OpenDisposition, Win32SeekOrigin, Win32SockAddr,
-    Win32StatSummary, Win32UnixBridge, alloc_string_array_rv, decode_win32_sockaddr_rv,
-    dispatch_unix_ext_prim_with_port, raise_end_of_file, raise_not_found, raise_port_error_as_unix,
+    Win32SocketFlagState, Win32StatSummary, Win32UnixBridge, alloc_string_array_rv,
+    decode_int_option_rv, decode_socket_float_opt, decode_socket_int_opt, decode_win32_sockaddr_rv,
+    dispatch_unix_ext_prim_with_port, encode_int_option_bits, encode_unix_error_option_bits,
+    raise_end_of_file, raise_not_found, raise_port_error_as_unix, seconds_f64_to_micros,
 };
 
 impl Win32UnixBridge {
@@ -57,14 +58,7 @@ impl Win32UnixBridge {
         let peer_fd = Self::alloc_fd(&mut guard);
         let _ = guard.sockets.insert(
             peer_fd,
-            Win32SocketEntry {
-                local_addr: srv_local,
-                peer_addr: Some(cli_addr.clone()),
-                listening: false,
-                accept_queue: Arc::new(Mutex::new(VecDeque::new())),
-                inbound: c2s,
-                peer_inbound: Some(s2c),
-            },
+            Win32SocketEntry::new_accepted(srv_local, cli_addr.clone(), c2s, s2c),
         );
         drop(guard);
         Ok((peer_fd, cli_addr))
@@ -382,11 +376,11 @@ impl Win32UnixBridge {
     /// # Returns
     /// `Some(result_bits)` when `prim` is handled, or `None`.
     pub fn dispatch_prim(&self, prim: &str, params: &[i64]) -> Option<i64> {
-        dispatch_unix_ext_prim_with_port(prim, params, &*self.sys)
-            .or_else(|| self.dispatch_win32_env_and_time(prim, params))
+        self.dispatch_win32_env_and_time(prim, params)
             .or_else(|| self.dispatch_win32_fs_and_io(prim, params))
             .or_else(|| self.dispatch_win32_proc_and_pipe(prim, params))
             .or_else(|| self.dispatch_win32_winsock(prim, params))
+            .or_else(|| dispatch_unix_ext_prim_with_port(prim, params, &*self.sys))
     }
 
     /// Dispatches environment and wall-clock/sleep primitives on [`Win32UnixBridge`].
@@ -1075,6 +1069,154 @@ impl Win32UnixBridge {
                     })
                     .collect();
                 Some(build_ocaml_list(&items).raw().cast_signed())
+            }
+            _ => self.dispatch_win32_sockopts(prim, params),
+        }
+    }
+
+    /// Dispatches boolean, integer, `int option`, `float`, and `SO_ERROR` socket options on [`Win32UnixBridge`].
+    ///
+    /// # Arguments
+    /// * `prim` - Runtime primitive symbol.
+    /// * `params` - Raw signed `i64` OCaml argument slice.
+    ///
+    /// # Returns
+    /// `Some(result_bits)` when matched, or `None`.
+    fn dispatch_win32_sockopts(&self, prim: &str, params: &[i64]) -> Option<i64> {
+        match prim {
+            "caml_unix_getsockopt" | "unix_getsockopt" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let ord = u8::try_from(ui64(params, 1).max(0)).unwrap_or(u8::MAX);
+                let st = self.getsockopt_bool(sock, ord).unwrap_or_else(|e| {
+                    raise_port_error_as_unix(
+                        &e,
+                        "getsockopt",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    )
+                });
+                Some(RuntimeValue::from_bool(st.is_enabled()).raw().cast_signed())
+            }
+            "caml_unix_setsockopt" | "unix_setsockopt" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let ord = u8::try_from(ui64(params, 1).max(0)).unwrap_or(u8::MAX);
+                let st = Win32SocketFlagState::from_ocaml_rv(urv(params, 2));
+                if let Err(e) = self.setsockopt_bool(sock, ord, st) {
+                    raise_port_error_as_unix(
+                        &e,
+                        "setsockopt",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    );
+                }
+                Some(RuntimeValue::UNIT.raw().cast_signed())
+            }
+            "caml_unix_getsockopt_int" | "unix_getsockopt_int" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let opt = decode_socket_int_opt(ui64(params, 1));
+                let v = self.getsockopt_int(sock, opt).unwrap_or_else(|e| {
+                    raise_port_error_as_unix(
+                        &e,
+                        "getsockopt_int",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    )
+                });
+                Some(tag_int(i64::from(v)))
+            }
+            "caml_unix_setsockopt_int" | "unix_setsockopt_int" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let opt = decode_socket_int_opt(ui64(params, 1));
+                if let Err(e) = self.setsockopt_int(sock, opt, ui32(params, 2)) {
+                    raise_port_error_as_unix(
+                        &e,
+                        "setsockopt_int",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    );
+                }
+                Some(RuntimeValue::UNIT.raw().cast_signed())
+            }
+            _ => self.dispatch_win32_sockopts_optint_float_err(prim, params),
+        }
+    }
+
+    /// Dispatches `getsockopt_optint`/`setsockopt_optint`, `getsockopt_float`/`setsockopt_float`, and `getsockopt_error`.
+    ///
+    /// # Arguments
+    /// * `prim` - Runtime primitive symbol.
+    /// * `params` - Raw signed `i64` OCaml argument slice.
+    ///
+    /// # Returns
+    /// `Some(result_bits)` when matched, or `None`.
+    fn dispatch_win32_sockopts_optint_float_err(&self, prim: &str, params: &[i64]) -> Option<i64> {
+        match prim {
+            "caml_unix_getsockopt_optint" | "unix_getsockopt_optint" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let v = self
+                    .getsockopt_optint(sock, SocketOptIntOption::LingerSeconds)
+                    .unwrap_or_else(|e| {
+                        raise_port_error_as_unix(
+                            &e,
+                            "getsockopt_optint",
+                            "",
+                            MissingEntryDisposition::RaiseUnixEnoent,
+                        )
+                    });
+                Some(encode_int_option_bits(v))
+            }
+            "caml_unix_setsockopt_optint" | "unix_setsockopt_optint" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let val = decode_int_option_rv(urv(params, 2));
+                if let Err(e) = self.setsockopt_optint(sock, SocketOptIntOption::LingerSeconds, val)
+                {
+                    raise_port_error_as_unix(
+                        &e,
+                        "setsockopt_optint",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    );
+                }
+                Some(RuntimeValue::UNIT.raw().cast_signed())
+            }
+            "caml_unix_getsockopt_float" | "unix_getsockopt_float" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let opt = decode_socket_float_opt(ui64(params, 1));
+                let micros = self.getsockopt_float(sock, opt).unwrap_or_else(|e| {
+                    raise_port_error_as_unix(
+                        &e,
+                        "getsockopt_float",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    )
+                });
+                Some(ubox_f64(crate::ffi::memprof::u64_to_f64(micros) * 1.0e-6))
+            }
+            "caml_unix_setsockopt_float" | "unix_setsockopt_float" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let opt = decode_socket_float_opt(ui64(params, 1));
+                let micros = seconds_f64_to_micros(uf64(params, 2));
+                if let Err(e) = self.setsockopt_float(sock, opt, micros) {
+                    raise_port_error_as_unix(
+                        &e,
+                        "setsockopt_float",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    );
+                }
+                Some(RuntimeValue::UNIT.raw().cast_signed())
+            }
+            "caml_unix_getsockopt_error" | "unix_getsockopt_error" => {
+                let sock = OsDescriptor::new(ui64(params, 0));
+                let err_opt = self.getsockopt_error(sock).unwrap_or_else(|e| {
+                    raise_port_error_as_unix(
+                        &e,
+                        "getsockopt_error",
+                        "",
+                        MissingEntryDisposition::RaiseUnixEnoent,
+                    )
+                });
+                Some(encode_unix_error_option_bits(err_opt))
             }
             _ => None,
         }

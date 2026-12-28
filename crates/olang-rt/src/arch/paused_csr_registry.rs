@@ -396,11 +396,10 @@ impl FiberArchPort for HostFiberArchPort {
         let root_mc = {
             let mut mc = MachineContext::zeroed();
             let (sb, sl, ds) = read_current_win32_teb_stack_bounds();
-            for (idx, val) in [(30_usize, sb), (31, sl), (32, ds)] {
-                if let Some(slot) = mc.words.get_mut(idx) {
-                    *slot = val;
-                }
-            }
+            let [.., w30, w31, w32, _, _, _, _, _, _, _, _, _, _, _] = &mut mc.words;
+            *w30 = sb;
+            *w31 = sl;
+            *w32 = ds;
             mc
         };
         let mut guard = self

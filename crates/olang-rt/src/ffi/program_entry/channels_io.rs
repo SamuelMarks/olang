@@ -215,10 +215,78 @@ pub(in crate::ffi) struct RuntimeChannel {
 /// Default input read-ahead buffer chunk size (`8192` bytes) for [`BufferedChannelReader`].
 const CHANNEL_READ_BUF_BYTES: usize = 8192;
 
-/// Borrowed `8 KiB`-buffered [`std::io::Read`] adapter over a [`RuntimeChannel`]'s `(file, read_buf, read_pos)`.
+/// Backing byte source for [`BufferedChannelReader`] and [`read_channel_line`].
+enum ChannelReadSource<'a> {
+    /// Host OS [`File`] handle (`caml_sys_open` or POSIX raw file descriptor).
+    HostFile(&'a mut File),
+    /// Active virtual file or pipe [`OsDescriptor`](olang_ports::unix_sys::OsDescriptor) in [`Win32UnixBridge`](crate::ffi::unix_ops::unix_ext::Win32UnixBridge).
+    Win32BridgeFd(olang_ports::unix_sys::OsDescriptor),
+}
+
+impl ChannelReadSource<'_> {
+    /// Reads up to `dst.len()` raw bytes from the underlying [`File`] or [`Win32UnixBridge`](crate::ffi::unix_ops::unix_ext::Win32UnixBridge) descriptor.
+    ///
+    /// # Arguments
+    /// * `dst` - Destination byte buffer.
+    ///
+    /// # Returns
+    /// Count of bytes read (`0` at EOF).
+    ///
+    /// # Errors
+    /// Returns [`std::io::Error`] if the underlying read fails.
+    fn read_raw(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::HostFile(file) => file.read(dst),
+            Self::Win32BridgeFd(desc) => crate::ffi::unix_ops::unix_ext::global_win32_unix_bridge()
+                .read_fd(*desc, dst)
+                .map_err(std::io::Error::other),
+        }
+    }
+}
+
+impl RuntimeChannel {
+    /// Constructs a borrowed [`BufferedChannelReader`] alongside `(translation, stashed_byte)` when `self`
+    /// is backed by an open host [`File`] or [`Win32UnixBridge`](crate::ffi::unix_ops::unix_ext::Win32UnixBridge) file/pipe descriptor.
+    ///
+    /// # Returns
+    /// `Some((reader, translation, stashed_byte))` when readable, or `None` when unbacked.
+    fn buffered_reader(
+        &mut self,
+    ) -> Option<(
+        BufferedChannelReader<'_>,
+        ChannelTranslationMode,
+        &mut Option<u8>,
+    )> {
+        if let Some(ref mut f) = self.file {
+            return Some((
+                BufferedChannelReader {
+                    source: ChannelReadSource::HostFile(f),
+                    buf: &mut self.read_buf,
+                    pos: &mut self.read_pos,
+                },
+                self.translation,
+                &mut self.stashed_byte,
+            ));
+        }
+        let desc = olang_ports::unix_sys::OsDescriptor::new(self.fd);
+        crate::ffi::unix_ops::unix_ext::global_win32_unix_bridge()
+            .has_open_io_fd(desc)
+            .then_some((
+                BufferedChannelReader {
+                    source: ChannelReadSource::Win32BridgeFd(desc),
+                    buf: &mut self.read_buf,
+                    pos: &mut self.read_pos,
+                },
+                self.translation,
+                &mut self.stashed_byte,
+            ))
+    }
+}
+
+/// Borrowed `8 KiB`-buffered [`std::io::Read`] adapter over a [`RuntimeChannel`]'s `(source, read_buf, read_pos)`.
 struct BufferedChannelReader<'a> {
-    /// Underlying open [`File`].
-    file: &'a mut File,
+    /// Underlying [`ChannelReadSource`].
+    source: ChannelReadSource<'a>,
     /// Channel read-ahead byte buffer.
     buf: &'a mut Vec<u8>,
     /// Read cursor inside `buf`.
@@ -231,10 +299,10 @@ impl std::io::Read for BufferedChannelReader<'_> {
             self.buf.clear();
             *self.pos = 0;
             if dst.len() >= CHANNEL_READ_BUF_BYTES {
-                return self.file.read(dst);
+                return self.source.read_raw(dst);
             }
             let mut chunk = [0_u8; CHANNEL_READ_BUF_BYTES];
-            let got = self.file.read(&mut chunk)?;
+            let got = self.source.read_raw(&mut chunk)?;
             self.buf
                 .extend_from_slice(chunk.get(..got).unwrap_or_default());
             if got == 0 {
@@ -300,7 +368,16 @@ pub(super) fn flush_channel_by_id(ch_id: i64) -> OlangResult<()> {
     };
     let pending = res?;
     if let Some((fd, data)) = pending {
-        if let Some(host_io) = crate::ports::active_wasm_host_io_port() {
+        let bridge = crate::ffi::unix_ops::unix_ext::global_win32_unix_bridge();
+        let desc = olang_ports::unix_sys::OsDescriptor::new(fd);
+        if bridge.has_open_io_fd(desc) {
+            let _ = bridge
+                .write_fd(desc, &data)
+                .map_err(|e| OlangError::RuntimeFault {
+                    subsystem: "io",
+                    reason: e.to_string(),
+                })?;
+        } else if let Some(host_io) = crate::ports::active_wasm_host_io_port() {
             let host_fd = if fd == 2 { 2 } else { 1 };
             host_io.write_stream(host_fd, &data)?;
         } else if fd == 2 {
@@ -573,6 +650,32 @@ fn open_descriptor_channel(fd: i64, is_output: ChannelKind) -> i64 {
             );
             return next_id;
         }
+        let desc = olang_ports::unix_sys::OsDescriptor::new(fd);
+        if crate::ffi::unix_ops::unix_ext::global_win32_unix_bridge().has_open_io_fd(desc) {
+            let next_id = channels
+                .keys()
+                .next_back()
+                .copied()
+                .unwrap_or(9_999)
+                .max(9_999)
+                .saturating_add(1);
+            channels.insert(
+                next_id,
+                Arc::new(Mutex::new(RuntimeChannel {
+                    fd,
+                    file: None,
+                    read_buf: Vec::new(),
+                    read_pos: 0,
+                    write_buf: Vec::new(),
+                    is_output,
+                    state: ChannelLifecycle::Open,
+                    translation: HostOsType::current_host().default_channel_translation(),
+                    stashed_byte: None,
+                    buffered: true,
+                })),
+            );
+            return next_id;
+        }
         let entry = channels.entry(fd).or_insert_with(|| {
             Arc::new(Mutex::new(RuntimeChannel {
                 fd,
@@ -703,22 +806,10 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
             let len = usize::try_from(arg_i64(params, 3).max(0)).unwrap_or(0);
             let mut tmp = vec![0_u8; len];
             let got = with_channel_mut(ch_id, |c| {
-                let RuntimeChannel {
-                    file,
-                    read_buf,
-                    read_pos,
-                    translation,
-                    stashed_byte,
-                    ..
-                } = c;
-                file.as_mut().map_or(0, |f| {
-                    let mut rdr = BufferedChannelReader {
-                        file: f,
-                        buf: read_buf,
-                        pos: read_pos,
-                    };
-                    translation.read_translated_into(&mut rdr, stashed_byte, &mut tmp)
-                })
+                c.buffered_reader()
+                    .map_or(0, |(mut rdr, translation, stashed_byte)| {
+                        translation.read_translated_into(&mut rdr, stashed_byte, &mut tmp)
+                    })
             })
             .unwrap_or(0);
             // SAFETY: `dst_rv` is a mutable `String_tag` block.
@@ -737,22 +828,10 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
         }
         "caml_ml_input_char" => {
             let byte_opt = with_channel_mut(ch_id, |c| {
-                let RuntimeChannel {
-                    file,
-                    read_buf,
-                    read_pos,
-                    translation,
-                    stashed_byte,
-                    ..
-                } = c;
-                file.as_mut().and_then(|f| {
-                    let mut rdr = BufferedChannelReader {
-                        file: f,
-                        buf: read_buf,
-                        pos: read_pos,
-                    };
-                    translation.read_translated_byte(&mut rdr, stashed_byte)
-                })
+                c.buffered_reader()
+                    .and_then(|(mut rdr, translation, stashed_byte)| {
+                        translation.read_translated_byte(&mut rdr, stashed_byte)
+                    })
             })
             .flatten();
             let Some(ch_byte) = byte_opt else {
@@ -767,20 +846,8 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
         "caml_ml_input_int" => {
             let mut buf4 = [0_u8; 4];
             let ok = with_channel_mut(ch_id, |c| {
-                let RuntimeChannel {
-                    file,
-                    read_buf,
-                    read_pos,
-                    ..
-                } = c;
-                file.as_mut().is_some_and(|f| {
-                    let mut rdr = BufferedChannelReader {
-                        file: f,
-                        buf: read_buf,
-                        pos: read_pos,
-                    };
-                    rdr.read_exact(&mut buf4).is_ok()
-                })
+                c.buffered_reader()
+                    .is_some_and(|(mut rdr, _, _)| rdr.read_exact(&mut buf4).is_ok())
             })
             .unwrap_or(false);
             if !ok {
@@ -805,38 +872,38 @@ fn dispatch_file_read_prim(prim: &str, params: &[i64]) -> i64 {
 fn read_channel_line(ch_id: i64) -> i64 {
     let mut line = Vec::new();
     let any = with_channel_mut(ch_id, |c| {
-        let Some(ref mut f) = c.file else {
+        let Some((mut rdr, _, stashed_byte)) = c.buffered_reader() else {
             return false;
         };
         let mut saw_any = false;
-        if let Some(stashed) = c.stashed_byte.take() {
+        if let Some(stashed) = stashed_byte.take() {
             saw_any = true;
             if stashed != b'\r' {
                 line.push(stashed);
             }
         }
         loop {
-            if c.read_pos >= c.read_buf.len() {
-                c.read_buf.clear();
-                c.read_pos = 0;
+            if *rdr.pos >= rdr.buf.len() {
+                rdr.buf.clear();
+                *rdr.pos = 0;
                 let mut chunk = [0_u8; CHANNEL_READ_BUF_BYTES];
-                let got = f.read(&mut chunk).unwrap_or(0);
-                c.read_buf
+                let got = rdr.source.read_raw(&mut chunk).unwrap_or(0);
+                rdr.buf
                     .extend_from_slice(chunk.get(..got).unwrap_or_default());
                 if got == 0 {
                     break;
                 }
             }
-            let avail = c.read_buf.get(c.read_pos..).unwrap_or_default();
+            let avail = rdr.buf.get(*rdr.pos..).unwrap_or_default();
             saw_any = true;
             if let Some(nl_rel) = avail.iter().position(|&b| b == b'\n') {
                 let seg = avail.get(..nl_rel).unwrap_or_default();
                 line.extend(seg.iter().copied().filter(|&b| b != b'\r'));
-                c.read_pos = c.read_pos.saturating_add(nl_rel).saturating_add(1);
+                *rdr.pos = rdr.pos.saturating_add(nl_rel).saturating_add(1);
                 break;
             }
             line.extend(avail.iter().copied().filter(|&b| b != b'\r'));
-            c.read_pos = c.read_buf.len();
+            *rdr.pos = rdr.buf.len();
         }
         saw_any
     })
@@ -1007,25 +1074,14 @@ pub(in crate::ffi) fn marshal_input_value_from_channel(
     let ch_id = crate::ffi::untag_c_int(chan_c);
     let mut hdr_bytes = [0_u8; crate::marshal::MARSHAL_HEADER_BYTES];
     let hdr_ok = with_channel_mut(ch_id, |ch| {
-        let RuntimeChannel {
-            file,
-            read_buf,
-            read_pos,
-            stashed_byte,
-            ..
-        } = ch;
-        file.as_mut().is_some_and(|f| {
-            let mut rdr = BufferedChannelReader {
-                file: f,
-                buf: read_buf,
-                pos: read_pos,
-            };
-            ChannelTranslationMode::Binary.read_translated_into(
-                &mut rdr,
-                stashed_byte,
-                &mut hdr_bytes,
-            ) == crate::marshal::MARSHAL_HEADER_BYTES
-        })
+        ch.buffered_reader()
+            .is_some_and(|(mut rdr, _, stashed_byte)| {
+                ChannelTranslationMode::Binary.read_translated_into(
+                    &mut rdr,
+                    stashed_byte,
+                    &mut hdr_bytes,
+                ) == crate::marshal::MARSHAL_HEADER_BYTES
+            })
     })
     .unwrap_or(false);
     if !hdr_ok {
@@ -1036,20 +1092,8 @@ pub(in crate::ffi) fn marshal_input_value_from_channel(
     let parsed = unwrap_or_raise_failure(crate::marshal::parse_header(&hdr_bytes, 0));
     let mut body = vec![0_u8; parsed.data_len];
     let body_ok = with_channel_mut(ch_id, |ch| {
-        let RuntimeChannel {
-            file,
-            read_buf,
-            read_pos,
-            ..
-        } = ch;
-        file.as_mut().is_some_and(|f| {
-            let mut rdr = BufferedChannelReader {
-                file: f,
-                buf: read_buf,
-                pos: read_pos,
-            };
-            rdr.read_exact(&mut body).is_ok()
-        })
+        ch.buffered_reader()
+            .is_some_and(|(mut rdr, _, _)| rdr.read_exact(&mut body).is_ok())
     })
     .unwrap_or(false);
     if !body_ok {

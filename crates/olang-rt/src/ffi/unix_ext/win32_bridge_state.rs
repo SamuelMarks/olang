@@ -6,7 +6,8 @@ use crate::value::RuntimeValue;
 use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::{FsPort, StdFs};
 use olang_ports::unix_sys::{
-    HostUnixSyscallAdapter, OsDescriptor, OsUnixSyscallPort, SpawnedProcessId,
+    HostUnixSyscallAdapter, OsDescriptor, OsUnixSyscallPort, SocketFloatOption, SocketIntOption,
+    SocketOptIntOption, SpawnedProcessId,
 };
 use olang_types::modes::ProcessExitCode;
 use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
@@ -165,6 +166,68 @@ type Win32AcceptedConn = (Win32SockAddr, Win32DatagramQueue, Win32DatagramQueue)
 /// Shared listener backlog queue for a bound Winsock2 server socket.
 type Win32AcceptQueue = Arc<Mutex<VecDeque<Win32AcceptedConn>>>;
 
+/// Default Winsock2 `SO_SNDBUF` and `SO_RCVBUF` buffer capacity in bytes (`64 KiB`).
+pub const DEFAULT_WIN32_SOCKET_BUF_BYTES: i32 = 65_536;
+
+/// Strongly typed boolean state for Winsock2 `Unix.getsockopt` / `Unix.setsockopt` options.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Win32SocketFlagState {
+    /// Boolean socket option is disabled (`false`).
+    Disabled,
+    /// Boolean socket option is enabled (`true`).
+    Enabled,
+}
+
+impl Win32SocketFlagState {
+    /// Reports whether `self` represents [`Self::Enabled`].
+    ///
+    /// # Returns
+    /// `true` when `self` is [`Self::Enabled`], `false` when [`Self::Disabled`].
+    #[must_use]
+    pub const fn is_enabled(self) -> bool {
+        match self {
+            Self::Disabled => false,
+            Self::Enabled => true,
+        }
+    }
+
+    /// Decodes an OCaml boolean [`RuntimeValue`] (`Val_false` vs `Val_true`) into [`Self`].
+    ///
+    /// # Arguments
+    /// * `rv` - OCaml `bool` [`RuntimeValue`].
+    ///
+    /// # Returns
+    /// [`Self::Disabled`] when `rv` equals [`RuntimeValue::FALSE`], otherwise [`Self::Enabled`].
+    #[must_use]
+    pub const fn from_ocaml_rv(rv: RuntimeValue) -> Self {
+        if rv.raw() == RuntimeValue::FALSE.raw() {
+            Self::Disabled
+        } else {
+            Self::Enabled
+        }
+    }
+}
+
+/// Returns the default Winsock2 value for `opt` prior to any `setsockopt_int` override.
+///
+/// # Arguments
+/// * `opt` - Queried [`SocketIntOption`].
+///
+/// # Returns
+/// [`DEFAULT_WIN32_SOCKET_BUF_BYTES`] (`65,536`) for `SO_SNDBUF`/`SO_RCVBUF`, or `0` otherwise.
+#[must_use]
+const fn default_win32_socket_int_opt(opt: SocketIntOption) -> i32 {
+    match opt {
+        SocketIntOption::SendBufBytes | SocketIntOption::RecvBufBytes => {
+            DEFAULT_WIN32_SOCKET_BUF_BYTES
+        }
+        SocketIntOption::ReuseAddr
+        | SocketIntOption::KeepAlive
+        | SocketIntOption::Broadcast
+        | SocketIntOption::TcpNoDelay => 0,
+    }
+}
+
 /// Virtual Winsock2 socket state inside [`Win32BridgeState`].
 pub(super) struct Win32SocketEntry {
     /// Bound local address, if any.
@@ -173,12 +236,72 @@ pub(super) struct Win32SocketEntry {
     pub(super) peer_addr: Option<Win32SockAddr>,
     /// Whether `listen` has been called on this socket.
     pub(super) listening: bool,
+    /// Bitmask of enabled `Unix.socket_bool_option` ordinals (`0..=15`).
+    pub(super) bool_opts: u16,
+    /// Explicit overrides for `Unix.socket_int_option` ([`SocketIntOption`]).
+    pub(super) int_opts: BTreeMap<SocketIntOption, i32>,
+    /// Optional `SO_LINGER` timeout in seconds (`Unix.socket_optint_option`).
+    pub(super) linger_secs: Option<i32>,
+    /// Receive timeout (`SO_RCVTIMEO`) in microseconds.
+    pub(super) recv_timeout_micros: u64,
+    /// Send timeout (`SO_SNDTIMEO`) in microseconds.
+    pub(super) send_timeout_micros: u64,
+    /// Optional pending asynchronous `SO_ERROR` `errno` cleared upon `getsockopt_error`.
+    pub(super) pending_error: Option<i32>,
     /// Queued incoming accepted peer descriptors/addresses.
     pub(super) accept_queue: Win32AcceptQueue,
     /// Inbound byte/datagram queue `(payload, sender_addr)`.
     pub(super) inbound: Win32DatagramQueue,
     /// Outbound stream queue connected to peer's `inbound` when stream-connected.
     pub(super) peer_inbound: Option<Win32DatagramQueue>,
+}
+
+impl Win32SocketEntry {
+    /// Creates a freshly opened, unbound [`Win32SocketEntry`] with default Winsock2 options.
+    ///
+    /// # Returns
+    /// Initialized [`Win32SocketEntry`].
+    pub(super) fn new_open() -> Self {
+        Self {
+            local_addr: None,
+            peer_addr: None,
+            listening: false,
+            bool_opts: 0,
+            int_opts: BTreeMap::new(),
+            linger_secs: None,
+            recv_timeout_micros: 0,
+            send_timeout_micros: 0,
+            pending_error: None,
+            accept_queue: Arc::new(Mutex::new(VecDeque::new())),
+            inbound: Arc::new(Mutex::new(VecDeque::new())),
+            peer_inbound: None,
+        }
+    }
+
+    /// Creates an accepted connected stream [`Win32SocketEntry`] inheriting default Winsock2 options.
+    ///
+    /// # Arguments
+    /// * `local_addr` - Bound listener address.
+    /// * `peer_addr` - Connected remote client address.
+    /// * `inbound` - Client-to-server byte queue.
+    /// * `peer_inbound` - Server-to-client byte queue.
+    ///
+    /// # Returns
+    /// Connected [`Win32SocketEntry`].
+    pub(super) fn new_accepted(
+        local_addr: Option<Win32SockAddr>,
+        peer_addr: Win32SockAddr,
+        inbound: Win32DatagramQueue,
+        peer_inbound: Win32DatagramQueue,
+    ) -> Self {
+        Self {
+            local_addr,
+            peer_addr: Some(peer_addr),
+            peer_inbound: Some(peer_inbound),
+            inbound,
+            ..Self::new_open()
+        }
+    }
 }
 
 /// Synchronized state table backing [`Win32UnixBridge`].
@@ -246,7 +369,7 @@ impl Win32UnixBridge {
     #[must_use]
     pub fn new(fs: Arc<dyn FsPort>, sys: Arc<dyn OsUnixSyscallPort>) -> Self {
         let mut init = Win32BridgeState {
-            next_fd: 100,
+            next_fd: 5_000,
             next_dir_id: 1,
             next_ephemeral_port: 49_152,
             ..Win32BridgeState::default()
@@ -361,6 +484,19 @@ impl Win32UnixBridge {
         );
         drop(guard);
         Ok(fd)
+    }
+
+    /// Reports whether `fd` names an active file or pipe descriptor in this [`Win32UnixBridge`].
+    ///
+    /// # Arguments
+    /// * `fd` - Candidate [`OsDescriptor`].
+    ///
+    /// # Returns
+    /// `true` when `fd` is currently open in `files` or `pipes`.
+    #[must_use]
+    pub fn has_open_io_fd(&self, fd: OsDescriptor) -> bool {
+        let guard = self.lock_state();
+        guard.files.contains_key(&fd) || guard.pipes.contains_key(&fd)
     }
 
     /// Closes an open file, pipe, or socket [`OsDescriptor`].
@@ -823,9 +959,11 @@ impl Win32UnixBridge {
     /// # Errors
     /// Returns [`OlangError::Io`] if `self.sys.open_pipe()` fails.
     pub fn open_pipe(&self) -> OlangResult<(OsDescriptor, OsDescriptor)> {
-        let (r_fd, w_fd) = self.sys.open_pipe()?;
+        let _ = self.sys.open_pipe()?;
         let shared_q = Arc::new(Mutex::new(VecDeque::new()));
         let mut guard = self.lock_state();
+        let r_fd = Self::alloc_fd(&mut guard);
+        let w_fd = Self::alloc_fd(&mut guard);
         let _ = guard
             .pipes
             .insert(r_fd, Win32PipeRole::ReadEnd(Arc::clone(&shared_q)));
@@ -974,19 +1112,284 @@ impl Win32UnixBridge {
     pub fn socket(&self) -> OsDescriptor {
         let mut guard = self.lock_state();
         let fd = Self::alloc_fd(&mut guard);
-        let _ = guard.sockets.insert(
-            fd,
-            Win32SocketEntry {
-                local_addr: None,
-                peer_addr: None,
-                listening: false,
-                accept_queue: Arc::new(Mutex::new(VecDeque::new())),
-                inbound: Arc::new(Mutex::new(VecDeque::new())),
-                peer_inbound: None,
-            },
-        );
+        let _ = guard.sockets.insert(fd, Win32SocketEntry::new_open());
         drop(guard);
         fd
+    }
+
+    /// Queries boolean socket option `opt_ordinal` on Winsock2 socket `sock` (`Unix.getsockopt`).
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `opt_ordinal` - `Unix.socket_bool_option` constructor ordinal (`0..=9`).
+    ///
+    /// # Returns
+    /// Observed [`Win32SocketFlagState`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn getsockopt_bool(
+        &self,
+        sock: OsDescriptor,
+        opt_ordinal: u8,
+    ) -> OlangResult<Win32SocketFlagState> {
+        let guard = self.lock_state();
+        let ent = guard.sockets.get(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:getsockopt",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let bit = 1_u16.checked_shl(u32::from(opt_ordinal)).unwrap_or(0);
+        let enabled = (opt_ordinal == 6 && ent.listening) || (ent.bool_opts & bit) != 0;
+        drop(guard);
+        Ok(if enabled {
+            Win32SocketFlagState::Enabled
+        } else {
+            Win32SocketFlagState::Disabled
+        })
+    }
+
+    /// Updates boolean socket option `opt_ordinal` on Winsock2 socket `sock` (`Unix.setsockopt`).
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `opt_ordinal` - `Unix.socket_bool_option` constructor ordinal (`0..=9`).
+    /// * `state` - Desired [`Win32SocketFlagState`].
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn setsockopt_bool(
+        &self,
+        sock: OsDescriptor,
+        opt_ordinal: u8,
+        state: Win32SocketFlagState,
+    ) -> OlangResult<()> {
+        let mut guard = self.lock_state();
+        let ent = guard.sockets.get_mut(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:setsockopt",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let bit = 1_u16.checked_shl(u32::from(opt_ordinal)).unwrap_or(0);
+        match state {
+            Win32SocketFlagState::Enabled => ent.bool_opts |= bit,
+            Win32SocketFlagState::Disabled => ent.bool_opts &= !bit,
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    /// Queries integer socket option `opt` on Winsock2 socket `sock` (`Unix.getsockopt_int`).
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `opt` - [`SocketIntOption`] (`SO_SNDBUF`, `SO_RCVBUF`, etc.).
+    ///
+    /// # Returns
+    /// Configured integer option value (defaulting to [`DEFAULT_WIN32_SOCKET_BUF_BYTES`] for buffer sizes).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn getsockopt_int(&self, sock: OsDescriptor, opt: SocketIntOption) -> OlangResult<i32> {
+        let guard = self.lock_state();
+        let ent = guard.sockets.get(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:getsockopt_int",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let val = ent
+            .int_opts
+            .get(&opt)
+            .copied()
+            .unwrap_or_else(|| default_win32_socket_int_opt(opt));
+        drop(guard);
+        Ok(val)
+    }
+
+    /// Updates integer socket option `opt` on Winsock2 socket `sock` (`Unix.setsockopt_int`).
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `opt` - [`SocketIntOption`].
+    /// * `value` - Desired integer option value.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn setsockopt_int(
+        &self,
+        sock: OsDescriptor,
+        opt: SocketIntOption,
+        value: i32,
+    ) -> OlangResult<()> {
+        let mut guard = self.lock_state();
+        let ent = guard.sockets.get_mut(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:setsockopt_int",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let _ = ent.int_opts.insert(opt, value);
+        drop(guard);
+        Ok(())
+    }
+
+    /// Queries optional-integer socket option `opt` (`SO_LINGER`) on Winsock2 socket `sock`.
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `_opt` - [`SocketOptIntOption`].
+    ///
+    /// # Returns
+    /// `Some(linger_seconds)` when armed, or `None` when disabled.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn getsockopt_optint(
+        &self,
+        sock: OsDescriptor,
+        _opt: SocketOptIntOption,
+    ) -> OlangResult<Option<i32>> {
+        let guard = self.lock_state();
+        let ent = guard.sockets.get(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:getsockopt_optint",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let val = ent.linger_secs;
+        drop(guard);
+        Ok(val)
+    }
+
+    /// Updates optional-integer socket option `opt` (`SO_LINGER`) on Winsock2 socket `sock`.
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `_opt` - [`SocketOptIntOption`].
+    /// * `value` - `Some(seconds)` to arm linger or `None` to disable.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn setsockopt_optint(
+        &self,
+        sock: OsDescriptor,
+        _opt: SocketOptIntOption,
+        value: Option<i32>,
+    ) -> OlangResult<()> {
+        let mut guard = self.lock_state();
+        let ent = guard.sockets.get_mut(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:setsockopt_optint",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        ent.linger_secs = value;
+        drop(guard);
+        Ok(())
+    }
+
+    /// Queries microsecond-encoded timeout socket option `opt` on Winsock2 socket `sock`.
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `opt` - [`SocketFloatOption`] (`SO_RCVTIMEO` or `SO_SNDTIMEO`).
+    ///
+    /// # Returns
+    /// Configured timeout in microseconds (`0` when disabled).
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn getsockopt_float(&self, sock: OsDescriptor, opt: SocketFloatOption) -> OlangResult<u64> {
+        let guard = self.lock_state();
+        let ent = guard.sockets.get(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:getsockopt_float",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let micros = match opt {
+            SocketFloatOption::RecvTimeoutMicros => ent.recv_timeout_micros,
+            SocketFloatOption::SendTimeoutMicros => ent.send_timeout_micros,
+        };
+        drop(guard);
+        Ok(micros)
+    }
+
+    /// Updates microsecond-encoded timeout socket option `opt` on Winsock2 socket `sock`.
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `opt` - [`SocketFloatOption`] (`SO_RCVTIMEO` or `SO_SNDTIMEO`).
+    /// * `micros` - Timeout duration in microseconds.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn setsockopt_float(
+        &self,
+        sock: OsDescriptor,
+        opt: SocketFloatOption,
+        micros: u64,
+    ) -> OlangResult<()> {
+        let mut guard = self.lock_state();
+        let ent = guard.sockets.get_mut(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:setsockopt_float",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        match opt {
+            SocketFloatOption::RecvTimeoutMicros => ent.recv_timeout_micros = micros,
+            SocketFloatOption::SendTimeoutMicros => ent.send_timeout_micros = micros,
+        }
+        drop(guard);
+        Ok(())
+    }
+
+    /// Reads and clears any pending asynchronous `SO_ERROR` on Winsock2 socket `sock`.
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    ///
+    /// # Returns
+    /// `Some(errno)` if an asynchronous socket error was pending, or `None` when healthy.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn getsockopt_error(&self, sock: OsDescriptor) -> OlangResult<Option<i32>> {
+        let mut guard = self.lock_state();
+        let ent = guard.sockets.get_mut(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:getsockopt_error",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        let pending = ent.pending_error.take();
+        drop(guard);
+        Ok(pending)
+    }
+
+    /// Records or clears a pending asynchronous `SO_ERROR` `err_code` on Winsock2 socket `sock`.
+    ///
+    /// # Arguments
+    /// * `sock` - Open socket [`OsDescriptor`].
+    /// * `err_code` - Optional `errno` to stage for the next [`Self::getsockopt_error`] call.
+    ///
+    /// # Errors
+    /// Returns [`OlangError::Io`] (`ENOTSOCK`) if `sock` is not an active socket.
+    pub fn set_socket_error(&self, sock: OsDescriptor, err_code: Option<i32>) -> OlangResult<()> {
+        let mut guard = self.lock_state();
+        let ent = guard.sockets.get_mut(&sock).ok_or_else(|| {
+            OlangError::io(
+                "win32:set_socket_error",
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "ENOTSOCK"),
+            )
+        })?;
+        ent.pending_error = err_code;
+        drop(guard);
+        Ok(())
     }
 
     /// Binds Winsock2 socket `sock` to `addr` (assigning an ephemeral port when `port == 0`).

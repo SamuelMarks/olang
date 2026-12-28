@@ -35,8 +35,9 @@ pub use posix_db_timers_net::{ExtractedHostEntry, extract_host_entry_from_addrin
 /// `Win32FileAccess`, `Win32SockAddr`, `Win32StatSummary`, `Win32BridgeState`, and Winsock/handle virtualization.
 mod win32_bridge_state;
 pub use win32_bridge_state::{
-    Win32FileAccess, Win32OpenDisposition, Win32SeekOrigin, Win32SockAddr, Win32StatSummary,
-    Win32UnixBridge, decode_win32_sockaddr_rv, global_win32_unix_bridge,
+    DEFAULT_WIN32_SOCKET_BUF_BYTES, Win32FileAccess, Win32OpenDisposition, Win32SeekOrigin,
+    Win32SockAddr, Win32SocketFlagState, Win32StatSummary, Win32UnixBridge,
+    decode_win32_sockaddr_rv, global_win32_unix_bridge,
 };
 /// Win32/portable `Unix.*` socket accept/I/O, pipe, process, and filesystem primitive implementations.
 mod win32_ops;

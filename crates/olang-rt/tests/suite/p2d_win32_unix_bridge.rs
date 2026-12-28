@@ -3,24 +3,27 @@
 //! Phase 2D live POSIX credentials/timers/sockets, portable `Win32UnixBridge`, and `OLANGDYN\x02` header codecs.
 
 use super::p2d_mmap_and_posix_hooks::{
-    VERIFIED_INIT_RUNS, check, expect_exn, make_temp_dir, mk_blk, mk_bytes, mk_f64, mk_list,
-    mk_str, rd_str, ti,
+    VERIFIED_INIT_RUNS, call_prim, check, expect_exn, make_temp_dir, mk_blk, mk_bytes, mk_f64,
+    mk_list, mk_str, rd_f64, rd_str, ti,
 };
 #[cfg(unix)]
 use super::p2d_mmap_and_posix_hooks::{
-    call_prim, fail_sigwait, null_login, ok_chroot, ok_initgroups, ok_login, ok_setsid, ok_u32,
-    rd_f64, zero_groups,
+    fail_sigwait, null_login, ok_chroot, ok_initgroups, ok_login, ok_setsid, ok_u32, zero_groups,
 };
 use olang_error::{OlangError, OlangResult};
 use olang_ports::fs::InMemoryFs;
-use olang_ports::unix_sys::{OsDescriptor, SimulatedUnixSyscallDouble, SyscallFaultMode};
+use olang_ports::unix_sys::{
+    OsDescriptor, SimulatedUnixSyscallDouble, SocketFloatOption, SocketIntOption,
+    SocketOptIntOption, SyscallFaultMode,
+};
 use olang_rt::domain::CamlDomainState;
 #[cfg(unix)]
 use olang_rt::ffi::catch_caml_exception;
 use olang_rt::ffi::unix_ops::dynlink::PLUGIN_DESCRIPTOR_V2_MAGIC;
 use olang_rt::ffi::unix_ops::unix_ext::{
-    Win32FileAccess, Win32OpenDisposition, Win32SeekOrigin, Win32SockAddr, Win32UnixBridge,
-    decode_win32_sockaddr_rv, encode_win32_sockaddr_rv, global_win32_unix_bridge,
+    DEFAULT_WIN32_SOCKET_BUF_BYTES, Win32FileAccess, Win32OpenDisposition, Win32SeekOrigin,
+    Win32SockAddr, Win32SocketFlagState, Win32UnixBridge, decode_win32_sockaddr_rv,
+    encode_win32_sockaddr_rv, global_win32_unix_bridge,
 };
 use olang_rt::ffi::{caml_copy_int64, raise_named_with_rust_str};
 use olang_rt::value::RuntimeValue;
@@ -988,12 +991,237 @@ pub(super) fn exercise_win32_dispatch_sockets(b: &Win32UnixBridge) -> OlangResul
         "caml_unix_getaddrinfo",
         &[mk_str("localhost"), mk_str("80"), ti(0)],
     );
+    exercise_win32_socket_options_and_channel_bridge(b, s_srv, s_cli)?;
     check(
         b.dispatch_prim("caml_unix_alarm", &[ti(0)]) == Some(ti(0))
             && b.dispatch_prim("caml_totally_unknown", &[]).is_none(),
         "dispatch_prim port fallback & None branch",
     )?;
     exercise_win32_dispatch_open_modes_and_errors(b)
+}
+
+/// Covers all `Win32UnixBridge` socket-option methods, `dispatch_win32_sockopts*` arms, and
+/// `global_win32_unix_bridge()` pipe/file bridging with `caml_ml_open_descriptor_{in,out}`.
+/// Clones `val` through [`Clone::clone`] so `#[derive(Clone)]` on `Copy` enums is covered without `clippy::clone_on_copy`.
+///
+/// # Arguments
+/// * `val` - Value to clone.
+///
+/// # Returns
+/// Cloned `T`.
+fn clone_via_trait<T: Clone>(val: &T) -> T {
+    val.clone()
+}
+
+/// Covers `Win32UnixBridge` boolean and integer socket-option methods and `dispatch_win32_sockopts` arms.
+///
+/// # Arguments
+/// * `b` - [`Win32UnixBridge`] under test.
+/// * `s_srv` - Active listening server socket descriptor integer.
+/// * `s_cli` - Active client socket descriptor integer.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn exercise_win32_socket_options_and_channel_bridge(
+    b: &Win32UnixBridge,
+    s_srv: i64,
+    s_cli: i64,
+) -> OlangResult<()> {
+    let flag_on = Win32SocketFlagState::from_ocaml_rv(RuntimeValue::TRUE);
+    let flag_off = Win32SocketFlagState::from_ocaml_rv(RuntimeValue::FALSE);
+    let flag_copy = clone_via_trait(&flag_on);
+    check(
+        flag_copy == Win32SocketFlagState::Enabled
+            && flag_copy != flag_off
+            && flag_on.is_enabled()
+            && !flag_off.is_enabled()
+            && !format!("{flag_copy:?}").is_empty(),
+        "Win32SocketFlagState traits and helpers",
+    )?;
+
+    let cli_fd = OsDescriptor::new(s_cli);
+    let srv_fd = OsDescriptor::new(s_srv);
+    // `SO_RCVBUF` (1) and `SO_SNDBUF` (0) default to `65_536 > 0`, while `ReuseAddr` (2) defaults to `0`:
+    check(
+        b.dispatch_prim("caml_unix_getsockopt_int", &[ti(s_cli), ti(1)])
+            == Some(ti(i64::from(DEFAULT_WIN32_SOCKET_BUF_BYTES)))
+            && b.dispatch_prim("unix_getsockopt_int", &[ti(s_cli), ti(0)])
+                == Some(ti(i64::from(DEFAULT_WIN32_SOCKET_BUF_BYTES)))
+            && b.dispatch_prim("caml_unix_getsockopt_int", &[ti(s_cli), ti(2)]) == Some(ti(0)),
+        "Win32 default SO_RCVBUF/SO_SNDBUF == 65_536 and ReuseAddr == 0",
+    )?;
+    let _ = b.dispatch_prim("caml_unix_setsockopt_int", &[ti(s_cli), ti(1), ti(131_072)]);
+    let _ = b.dispatch_prim("unix_setsockopt_int", &[ti(s_cli), ti(9), ti(1)]);
+    check(
+        b.dispatch_prim("caml_unix_getsockopt_int", &[ti(s_cli), ti(1)]) == Some(ti(131_072))
+            && b.getsockopt_int(cli_fd, SocketIntOption::TcpNoDelay)? == 1,
+        "Win32 setsockopt_int overrides default",
+    )?;
+
+    // Boolean options (`SO_REUSEADDR`=2, `SO_ACCEPTCONN`=6 on listening `s_srv` vs non-listening `s_cli`, out-of-range=20):
+    check(
+        b.dispatch_prim("caml_unix_getsockopt", &[ti(s_srv), ti(6)]) == Some(ti(1))
+            && b.dispatch_prim("unix_getsockopt", &[ti(s_cli), ti(6)]) == Some(ti(0))
+            && b.dispatch_prim("caml_unix_getsockopt", &[ti(s_cli), ti(20)]) == Some(ti(0)),
+        "Win32 SO_ACCEPTCONN reflects listen state and out-of-range bool ordinal returns false",
+    )?;
+    let _ = b.dispatch_prim("caml_unix_setsockopt", &[ti(s_cli), ti(2), ti(1)]);
+    check(
+        b.dispatch_prim("caml_unix_getsockopt", &[ti(s_cli), ti(2)]) == Some(ti(1)),
+        "Win32 setsockopt true",
+    )?;
+    let _ = b.dispatch_prim("unix_setsockopt", &[ti(s_cli), ti(2), ti(0)]);
+    let _ = b.dispatch_prim("caml_unix_setsockopt", &[ti(s_cli), ti(20), ti(1)]);
+    check(
+        b.dispatch_prim("caml_unix_getsockopt", &[ti(s_cli), ti(2)]) == Some(ti(0))
+            && b.getsockopt_bool(srv_fd, 6)? == Win32SocketFlagState::Enabled,
+        "Win32 setsockopt false",
+    )?;
+
+    exercise_win32_sockopt_optint_float_and_errors(b, s_cli, cli_fd)?;
+    exercise_global_win32_bridge_channel_io()
+}
+
+/// Covers `Win32UnixBridge` `SO_LINGER`, `SO_RCVTIMEO`/`SO_SNDTIMEO`, `SO_ERROR`, and invalid-socket error paths.
+///
+/// # Arguments
+/// * `b` - [`Win32UnixBridge`] under test.
+/// * `s_cli` - Active client socket descriptor integer.
+/// * `cli_fd` - Active client [`OsDescriptor`].
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn exercise_win32_sockopt_optint_float_and_errors(
+    b: &Win32UnixBridge,
+    s_cli: i64,
+    cli_fd: OsDescriptor,
+) -> OlangResult<()> {
+    let bad_fd = OsDescriptor::new(888_999);
+    // `SO_LINGER` (`getsockopt_optint` / `setsockopt_optint`):
+    let some_7 = mk_blk(0, &[ti(7)]);
+    check(
+        b.dispatch_prim("caml_unix_getsockopt_optint", &[ti(s_cli), ti(0)]) == Some(ti(0)),
+        "Win32 default SO_LINGER is None",
+    )?;
+    let _ = b.dispatch_prim("caml_unix_setsockopt_optint", &[ti(s_cli), ti(0), some_7]);
+    check(
+        b.getsockopt_optint(cli_fd, SocketOptIntOption::LingerSeconds)? == Some(7)
+            && b.dispatch_prim("unix_getsockopt_optint", &[ti(s_cli), ti(0)]) != Some(ti(0)),
+        "Win32 SO_LINGER Some(7)",
+    )?;
+    let _ = b.dispatch_prim("unix_setsockopt_optint", &[ti(s_cli), ti(0), ti(0)]);
+
+    // `SO_RCVTIMEO` (0) and `SO_SNDTIMEO` (1) (`getsockopt_float` / `setsockopt_float`):
+    let _ = b.dispatch_prim(
+        "caml_unix_setsockopt_float",
+        &[ti(s_cli), ti(0), mk_f64(0.25)],
+    );
+    let _ = b.dispatch_prim("unix_setsockopt_float", &[ti(s_cli), ti(1), mk_f64(0.5)]);
+    let rcv_sec = rd_f64(
+        b.dispatch_prim("caml_unix_getsockopt_float", &[ti(s_cli), ti(0)])
+            .unwrap_or(ti(0)),
+    );
+    let snd_sec = rd_f64(
+        b.dispatch_prim("unix_getsockopt_float", &[ti(s_cli), ti(1)])
+            .unwrap_or(ti(0)),
+    );
+    check(
+        (rcv_sec - 0.25).abs() < 1.0e-3 && (snd_sec - 0.5).abs() < 1.0e-3,
+        "Win32 SO_RCVTIMEO and SO_SNDTIMEO roundtrip",
+    )?;
+
+    // `SO_ERROR` (`getsockopt_error` + `set_socket_error` clear-on-read + unknown fd errors):
+    b.set_socket_error(cli_fd, Some(61))?;
+    let err_some = b
+        .dispatch_prim("caml_unix_getsockopt_error", &[ti(s_cli)])
+        .unwrap_or(ti(0));
+    let err_cleared = b
+        .dispatch_prim("unix_getsockopt_error", &[ti(s_cli)])
+        .unwrap_or(ti(1));
+    check(
+        err_some != ti(0)
+            && err_cleared == ti(0)
+            && b.getsockopt_bool(bad_fd, 0).is_err()
+            && b.setsockopt_bool(bad_fd, 0, Win32SocketFlagState::Enabled)
+                .is_err()
+            && b.getsockopt_int(bad_fd, SocketIntOption::RecvBufBytes)
+                .is_err()
+            && b.setsockopt_int(bad_fd, SocketIntOption::RecvBufBytes, 4096)
+                .is_err()
+            && b.getsockopt_optint(bad_fd, SocketOptIntOption::LingerSeconds)
+                .is_err()
+            && b.setsockopt_optint(bad_fd, SocketOptIntOption::LingerSeconds, None)
+                .is_err()
+            && b.getsockopt_float(bad_fd, SocketFloatOption::RecvTimeoutMicros)
+                .is_err()
+            && b.setsockopt_float(bad_fd, SocketFloatOption::SendTimeoutMicros, 10)
+                .is_err()
+            && b.getsockopt_error(bad_fd).is_err()
+            && b.set_socket_error(bad_fd, None).is_err(),
+        "Win32 getsockopt_error clear-on-read and invalid-socket error paths",
+    )
+}
+
+/// Exercises `has_open_io_fd` and `RuntimeChannel` (`caml_ml_open_descriptor_{in,out}`) over
+/// `global_win32_unix_bridge()` pipes and files across all platforms.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn exercise_global_win32_bridge_channel_io() -> OlangResult<()> {
+    let gb = global_win32_unix_bridge();
+    let dir = make_temp_dir("w32_chan_bridge")?;
+    let fpath = dir.join("io.txt");
+    let f_fd = gb.open_file(
+        &fpath,
+        Win32FileAccess::ReadWrite,
+        Win32OpenDisposition::CreateTruncate,
+    )?;
+    let (p_r, p_w) = gb.open_pipe()?;
+    let s_only = gb.socket();
+    check(
+        gb.has_open_io_fd(f_fd) && gb.has_open_io_fd(p_r) && !gb.has_open_io_fd(s_only),
+        "has_open_io_fd distinguishes files and pipes from sockets",
+    )?;
+    gb.close_fd(f_fd)?;
+    gb.close_fd(s_only)?;
+
+    let out_chan = call_prim("caml_ml_open_descriptor_out", &[ti(p_w.raw())]);
+    let in_chan = call_prim("caml_ml_open_descriptor_in", &[ti(p_r.raw())]);
+    let _ = call_prim(
+        "caml_ml_output",
+        &[out_chan, mk_str("ab\ncd\n"), ti(0), ti(6)],
+    );
+    let _ = call_prim("caml_ml_flush", &[out_chan]);
+    let two = mk_str("..");
+    let n2 = call_prim("caml_ml_input", &[in_chan, two, ti(0), ti(2)]);
+    let _ = call_prim("caml_ml_input_scan_line_full", &[in_chan]);
+    let second = call_prim("caml_ml_input_scan_line_full", &[in_chan]);
+    check(
+        n2 == ti(2) && rd_str(two) == "ab" && rd_str(second) == "cd",
+        "RuntimeChannel input and scan_line bridge over global_win32_unix_bridge pipe",
+    )?;
+
+    // Wrong-direction channels cover `write_fd` flush error (`Sys_error`) and `read_fd` error (`End_of_file`):
+    let wrong_out_ch = call_prim("caml_ml_open_descriptor_out", &[ti(p_r.raw())]);
+    let _ = call_prim("caml_ml_output", &[wrong_out_ch, mk_str("x"), ti(0), ti(1)]);
+    let _ = expect_exn("flush on read-only Win32 pipe end raises Sys_error", || {
+        let _ = call_prim("caml_ml_flush", &[wrong_out_ch]);
+    })?;
+    let wrong_in_ch = call_prim("caml_ml_open_descriptor_in", &[ti(p_w.raw())]);
+    let _ = expect_exn(
+        "input_char on write-only Win32 pipe end raises End_of_file",
+        || {
+            let _ = call_prim("caml_ml_input_char", &[wrong_in_ch]);
+        },
+    )?;
+
+    let _ = call_prim("caml_ml_close_channel", &[out_chan]);
+    let _ = call_prim("caml_ml_close_channel", &[in_chan]);
+    let _ = call_prim("caml_ml_close_channel", &[wrong_out_ch]);
+    let _ = call_prim("caml_ml_close_channel", &[wrong_in_ch]);
+    gb.close_fd(p_r)?;
+    gb.close_fd(p_w)?;
+    Ok(())
 }
 
 /// Covers all `caml_unix_open` flag-decoding arms and every error-raising branch in `Win32UnixBridge::dispatch_prim`.
@@ -1074,6 +1302,15 @@ pub(super) fn exercise_win32_dispatch_fault_matrix() -> OlangResult<()> {
             "caml_unix_select",
             vec![mk_list(&[bad]), ti(0), ti(0), mk_f64(0.0)],
         ),
+        ("caml_unix_getsockopt", vec![bad, ti(2)]),
+        ("caml_unix_setsockopt", vec![bad, ti(2), ti(1)]),
+        ("caml_unix_getsockopt_int", vec![bad, ti(1)]),
+        ("caml_unix_setsockopt_int", vec![bad, ti(1), ti(4096)]),
+        ("caml_unix_getsockopt_optint", vec![bad, ti(0)]),
+        ("caml_unix_setsockopt_optint", vec![bad, ti(0), ti(0)]),
+        ("caml_unix_getsockopt_float", vec![bad, ti(0)]),
+        ("caml_unix_setsockopt_float", vec![bad, ti(0), mk_f64(0.1)]),
+        ("caml_unix_getsockopt_error", vec![bad]),
     ];
     for (p, args) in errs {
         let _ = expect_exn(p, || {
