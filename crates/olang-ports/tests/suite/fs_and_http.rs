@@ -211,9 +211,12 @@ fn exercise_unix_fs_permission_errors(fs: StdFs, root: &Path) -> OlangResult<()>
 #[cfg(windows)]
 fn exercise_unix_fs_permission_errors(fs: StdFs, root: &Path) -> OlangResult<()> {
     check(
-        fs.set_executable(&root.join("missing_nonexistent_pe.exe"))
-            .is_err(),
-        "Windows missing executable metadata error",
+        fs.write_bytes(&root.join("nested").join(".."), b"1")
+            .is_err()
+            && fs
+                .set_executable(&root.join("missing_nonexistent_pe.exe"))
+                .is_err(),
+        "Windows parent-dir write and missing executable metadata error",
     )
 }
 
@@ -328,6 +331,7 @@ fn in_memory_fs_covers_all_branches_and_faults() -> OlangResult<()> {
     check(!format!("{mem:?}").is_empty(), "InMemoryFs debug")?;
 
     mem.create_dir_all(Path::new("/repo/sub"))?;
+    let _noop_lock = mem.lock_exclusive(Path::new("/repo/sub/.lock"))?;
     check(mem.exists(Path::new("/repo/sub")), "dir exists")?;
     check(!mem.exists(Path::new("/repo/missing")), "missing false")?;
 

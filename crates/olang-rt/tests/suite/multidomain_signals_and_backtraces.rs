@@ -292,8 +292,9 @@ fn exercise_signals_and_safepoint_delivery() -> OlangResult<()> {
     }
     #[cfg(not(unix))]
     {
-        // SAFETY: Enqueueing virtual `-12` (`SIGUSR1`) before `olang_rt_call_gc` safepoint poll on non-POSIX hosts.
-        unsafe { caml_record_signal(-12) };
+        // Enqueue OS signal `12` (non-POSIX 1:1 mapping for virtual `-12` `SIGUSR1`) on this attached domain thread
+        // so `record_os_signal_from_trampoline`'s `!raw_tctx.is_null()` interrupt branch is exercised on Windows too.
+        record_os_signal_from_trampoline(12);
     }
     // SAFETY: Polling safepoint via `olang_rt_call_gc` and `caml_process_pending_signals`.
     unsafe {

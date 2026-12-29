@@ -287,6 +287,10 @@ CAMLextern value caml_alloc_final(
  */
 CAMLextern int caml_convert_flag_list(value list, const int *flags);
 
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 4996)
+#endif
 /**
  * @brief Formats `format` with `printf`-style arguments into a freshly allocated OCaml `String_tag` block.
  * @param format NUL-terminated `printf` format specification string.
@@ -313,6 +317,9 @@ static inline value caml_alloc_sprintf(const char *format, ...) {
     va_end(ap2);
     return res;
 }
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 
 #ifdef __cplusplus
 }

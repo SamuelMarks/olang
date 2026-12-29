@@ -829,7 +829,7 @@ fn assert_full_lit_site_cfg_generation(joined_path: &str) -> OlangResult<()> {
     env.insert(String::from("WASI_SDK_PATH"), String::from("/wasi-sdk"));
     env.insert(
         String::from("WASI_SYSROOT"),
-        String::from("/missing-sysroot"),
+        String::from(r#"D:\missing-"sysroot"\"#),
     );
     env.insert(
         String::from("OLANG_WASM_LD"),

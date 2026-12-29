@@ -340,6 +340,20 @@ pub fn discover_lit_wasm_tools(
     }
 }
 
+/// Escapes `\` and `"` inside `raw` for safe embedding in a double-quoted Python string literal.
+///
+/// Avoids Python raw-string `r"..."` `SyntaxError` when Windows directory environment variables carry
+/// a trailing backslash (e.g. `D:\a\olang\target\`).
+///
+/// # Arguments
+/// * `raw` - Unescaped filesystem path or environment variable value.
+///
+/// # Returns
+/// Escaped content suitable for `"..."` in `lit.site.cfg.py`.
+fn escape_python_str_literal(raw: &str) -> String {
+    raw.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
 /// Appends optional `WebAssembly` tool attributes, forwarded env vars, and features to `py`.
 ///
 /// # Arguments
@@ -348,8 +362,8 @@ pub fn discover_lit_wasm_tools(
 fn append_wasm_site_cfg_lines(py: &mut String, wasm: &LitWasmDiscovery) {
     let _ = writeln!(
         py,
-        r#"config.olang_frontend_mjs = r"{}""#,
-        wasm.olang_frontend_mjs.display()
+        r#"config.olang_frontend_mjs = "{}""#,
+        escape_python_str_literal(&wasm.olang_frontend_mjs.display().to_string())
     );
     for (attr, opt_path) in [
         ("wasmtime_bin", &wasm.wasmtime_bin),
@@ -359,11 +373,20 @@ fn append_wasm_site_cfg_lines(py: &mut String, wasm: &LitWasmDiscovery) {
         ("olang_check_wasm", &wasm.olang_check_wasm),
     ] {
         if let Some(resolved) = opt_path {
-            let _ = writeln!(py, r#"config.{attr} = r"{}""#, resolved.display());
+            let _ = writeln!(
+                py,
+                r#"config.{attr} = "{}""#,
+                escape_python_str_literal(&resolved.display().to_string())
+            );
         }
     }
     for (env_key, env_val) in &wasm.forwarded_env {
-        let _ = writeln!(py, r#"config.environment["{env_key}"] = r"{env_val}""#);
+        let _ = writeln!(
+            py,
+            r#"config.environment["{}"] = "{}""#,
+            escape_python_str_literal(env_key),
+            escape_python_str_literal(env_val)
+        );
     }
     for feat in &wasm.available_features {
         let _ = writeln!(py, r#"config.available_features.add("{feat}")"#);
@@ -413,42 +436,26 @@ pub fn write_lit_site_cfg_with_env(
     );
     let _ = writeln!(py, r#""""Generated lit site configuration for olang.""""#);
     let _ = writeln!(py, "from __future__ import annotations");
-    let _ = writeln!(
-        py,
-        r#"config.olang_src_root = r"{}""#,
-        paths.repo_root.display()
-    );
-    let _ = writeln!(
-        py,
-        r#"config.olang_obj_root = r"{}""#,
-        paths.lit_exec_root.display()
-    );
-    let _ = writeln!(py, r#"config.olang_bin = r"{}""#, paths.olang_bin.display());
-    let _ = writeln!(
-        py,
-        r#"config.olang_fc1_bin = r"{}""#,
-        paths.olang_fc1_bin.display()
-    );
-    let _ = writeln!(
-        py,
-        r#"config.olang_opt_bin = r"{}""#,
-        paths.olang_opt_bin.display()
-    );
-    let _ = writeln!(
-        py,
-        r#"config.olang_test_bin = r"{}""#,
-        paths.olang_test_bin.display()
-    );
-    let _ = writeln!(
-        py,
-        r#"config.filecheck_bin = r"{}""#,
-        paths.filecheck_bin.display()
-    );
+    for (attr, val_path) in [
+        ("olang_src_root", &paths.repo_root),
+        ("olang_obj_root", &paths.lit_exec_root),
+        ("olang_bin", &paths.olang_bin),
+        ("olang_fc1_bin", &paths.olang_fc1_bin),
+        ("olang_opt_bin", &paths.olang_opt_bin),
+        ("olang_test_bin", &paths.olang_test_bin),
+        ("filecheck_bin", &paths.filecheck_bin),
+    ] {
+        let _ = writeln!(
+            py,
+            r#"config.{attr} = "{}""#,
+            escape_python_str_literal(&val_path.display().to_string())
+        );
+    }
     append_wasm_site_cfg_lines(&mut py, &wasm);
     let _ = writeln!(
         py,
-        r#"lit_config.load_config(config, r"{}")"#,
-        main_cfg.display()
+        r#"lit_config.load_config(config, "{}")"#,
+        escape_python_str_literal(&main_cfg.display().to_string())
     );
 
     fs.write_bytes(site_cfg_path, py.as_bytes())

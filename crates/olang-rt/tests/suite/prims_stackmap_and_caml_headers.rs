@@ -1037,6 +1037,7 @@ fn exercise_pipe_seek_and_sys_close_edges(closed_oc: i64) -> OlangResult<()> {
     }
     #[cfg(windows)]
     {
+        #[link(name = "kernel32")]
         unsafe extern "system" {
             /// Creates a local Win32 named pipe server instance (`kernel32.dll`).
             fn CreateNamedPipeW(
@@ -1047,17 +1048,17 @@ fn exercise_pipe_seek_and_sys_close_edges(closed_oc: i64) -> OlangResult<()> {
                 out_buffer_size: u32,
                 in_buffer_size: u32,
                 default_time_out: u32,
-                security_attributes: *const core::ffi::c_void,
-            ) -> isize;
-            /// Closes an open Win32 kernel object handle (`kernel32.dll`).
-            fn CloseHandle(object: isize) -> i32;
+                security_attributes: *const c_void,
+            ) -> *mut c_void;
+            /// Closes an open Win32 object handle.
+            fn CloseHandle(h_object: *mut c_void) -> i32;
         }
         let pipe_name = format!(r"\\.\pipe\olang_seek_cov_{}", std::process::id());
         let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
         wide.push(0);
         // SAFETY: Creating a local 1-instance duplex named pipe so `caml_sys_open` connects and `SetFilePointerEx` fails on `caml_ml_seek_in`.
         let srv_handle =
-            unsafe { CreateNamedPipeW(wide.as_ptr(), 3, 0, 1, 4096, 4096, 0, core::ptr::null()) };
+            unsafe { CreateNamedPipeW(wide.as_ptr(), 3, 0, 1, 4096, 4096, 0, ptr::null()) };
         let pipe_s = mk_str(&pipe_name);
         let pipe_ch = call_prim(
             "caml_sys_open",

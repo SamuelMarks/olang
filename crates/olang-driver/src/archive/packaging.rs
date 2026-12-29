@@ -243,7 +243,7 @@ pub fn resolve_user_cmxa_path(
     if fs.exists(raw_path) {
         return Ok(raw_path.to_path_buf());
     }
-    if raw_path.is_relative() {
+    if !raw_path.has_root() {
         for dir in search_dirs {
             let cand = dir.join(raw_path);
             if fs.exists(&cand) {

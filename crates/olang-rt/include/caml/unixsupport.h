@@ -39,8 +39,7 @@ extern "C" {
  * @brief Raises `Sys_error` with message `cmdname` as a portable C stub error helper.
  * @param cmdname NUL-terminated system-call or error description.
  */
-static inline CAMLnoreturn_start void olang_unix_sys_error(const char *cmdname) CAMLnoreturn_end;
-static inline void olang_unix_sys_error(const char *cmdname) {
+CAMLnoreturn static inline void olang_unix_sys_error(const char *cmdname) {
     caml_raise_sys_error(caml_copy_string(cmdname != NULL ? cmdname : "unix error"));
 }
 

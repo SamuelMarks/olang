@@ -739,9 +739,9 @@ pub fn build_coff_msvc_link_spec(
 /// * `fs` - [`FsPort`] queried for path existence.
 ///
 /// # Returns
-/// Absolute `cwd.join(path)` when `path.is_relative()` and `fs.exists(&abs)`, otherwise `path.to_path_buf()`.
+/// Absolute `cwd.join(path)` when `!path.has_root()` and `fs.exists(&abs)`, otherwise `path.to_path_buf()`.
 fn anchor_macho_debug_path(path: &Path, cwd: &Path, fs: &dyn FsPort) -> PathBuf {
-    if path.is_relative() {
+    if !path.has_root() {
         let abs = cwd.join(path);
         if fs.exists(&abs) {
             return std::fs::canonicalize(&abs).unwrap_or(abs);

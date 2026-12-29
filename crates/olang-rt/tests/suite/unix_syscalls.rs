@@ -347,7 +347,7 @@ fn stage_buffered_channels_and_fd_bridging_covered() -> OlangResult<()> {
         reason: e.to_string(),
     })?;
     let p_str = mk_str(&tmp.display().to_string());
-    let ch = call_prim_cstr("caml_sys_open", &[p_str, mk_list(&[ti(0)]), ti(0)]);
+    let ch = call_prim_cstr("caml_sys_open", &[p_str, mk_list(&[ti(0), ti(6)]), ti(0)]);
     let raw_fd = call_prim_cstr("caml_channel_descriptor", &[ch]);
     check(
         ui(raw_fd) >= 3 && call_prim_cstr("caml_channel_descriptor", &[ti(9998)]) == ti(9998),

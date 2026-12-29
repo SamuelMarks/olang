@@ -334,13 +334,12 @@ pub fn process_unit_warnings(
                     .message
                     .split_once("] ")
                     .map_or(w.message.as_str(), |(_, rest)| rest);
-                let disp_path = if args.absname_mode == AbsnameMode::CanonicalAbsolute
-                    && w.file.is_relative()
-                {
-                    std::env::current_dir().unwrap_or_default().join(&w.file)
-                } else {
-                    w.file.clone()
-                };
+                let disp_path =
+                    if args.absname_mode == AbsnameMode::CanonicalAbsolute && !w.file.has_root() {
+                        std::env::current_dir().unwrap_or_default().join(&w.file)
+                    } else {
+                        w.file.clone()
+                    };
                 let warn_tag = match args.color_mode {
                     DiagnosticColorMode::Always => {
                         format!("\x1b[1;33mWarning {}\x1b[0m", code.code())

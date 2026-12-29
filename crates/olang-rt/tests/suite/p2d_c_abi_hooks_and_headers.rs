@@ -770,7 +770,9 @@ pub(super) fn c11_compiler_validates_all_43_caml_headers_cleanly() -> OlangResul
         {
             let use_cl = std::process::Command::new("cl.exe").output().is_ok();
             let compiler = if use_cl { "cl.exe" } else { "clang-cl.exe" };
-            let mut fo_arg = std::ffi::OsString::from("/Fo:");
+            let mut inc_arg = std::ffi::OsString::from("/I");
+            inc_arg.push(&include_dir);
+            let mut fo_arg = std::ffi::OsString::from("/Fo");
             fo_arg.push(&c_obj_path);
             let mut cmd = std::process::Command::new(compiler);
             if !use_cl {
@@ -779,8 +781,8 @@ pub(super) fn c11_compiler_validates_all_43_caml_headers_cleanly() -> OlangResul
                 #[cfg(target_arch = "x86_64")]
                 cmd.arg("--target=x86_64-pc-windows-msvc");
             }
-            cmd.args(["/nologo", "/std:c11", "/W3", "/WX", "/TC", "/I"])
-                .arg(&include_dir)
+            cmd.args(["/nologo", "/std:c11", "/utf-8", "/W3", "/WX", "/TC"])
+                .arg(inc_arg)
                 .arg("/c")
                 .arg(&c_src_path)
                 .arg(fo_arg)

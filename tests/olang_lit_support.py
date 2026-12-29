@@ -140,7 +140,13 @@ PASSTHROUGH_HOST_ENV_KEYS: Final[tuple[str, ...]] = (
     "BINARYEN_ROOT",
     "WASMTIME_HOME",
     "OLANG_WASM_LD",
+    "OLANG_WASM_COMPONENT_LD",
+    "OLANG_RUSTC_SYSROOT",
     "CARGO_TARGET_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
+    "RUSTC",
 )
 
 WASM_RUNTIME_FEATURE_SPECS: Final[tuple[WasmRuntimeFeatureSpec, ...]] = (
@@ -660,9 +666,9 @@ def collect_cargo_target_dirs(
         candidates.append(probe.abspath(cargo_target))
     olang_bin = read_optional_str_attr(config, "olang_bin")
     if olang_bin is not None and ("/" in olang_bin or "\\" in olang_bin):
-        candidates.append(str(Path(probe.abspath(olang_bin)).parent.parent))
-    candidates.append(str(Path(probe.abspath(config.test_exec_root)).parent))
-    candidates.append(str(Path(repo_root, "target")))
+        candidates.append(probe.abspath(str(Path(probe.abspath(olang_bin)).parent.parent)))
+    candidates.append(probe.abspath(str(Path(probe.abspath(config.test_exec_root)).parent)))
+    candidates.append(probe.abspath(str(Path(repo_root, "target"))))
     unique_dirs: list[str] = []
     for entry in candidates:
         if entry not in unique_dirs:

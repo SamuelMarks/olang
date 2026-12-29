@@ -496,9 +496,8 @@ fn end_to_end_dual_for_pack_native_executable_runs_without_symbol_collision() ->
     )?;
 
     let da = dir_a.display().to_string();
-    let db = dir_b.display().to_string();
     let td = tmp_dir.display().to_string();
-    let exe_path = tmp_dir.join("dual_pack_app");
+    let exe_path = tmp_dir.join(format!("dual_pack_app{}", std::env::consts::EXE_SUFFIX));
 
     let steps: Vec<Vec<String>> = vec![
         cli_vec(&[
@@ -506,9 +505,9 @@ fn end_to_end_dual_for_pack_native_executable_runs_without_symbol_collision() ->
             "-c",
             "-for-pack",
             "Pack_a",
-            &format!("{da}/utils.ml"),
+            &dir_a.join("utils.ml").display().to_string(),
             "-o",
-            &format!("{da}/utils.cmx"),
+            &dir_a.join("utils.cmx").display().to_string(),
         ]),
         cli_vec(&[
             "--ocaml-persona=ocamlopt",
@@ -517,40 +516,40 @@ fn end_to_end_dual_for_pack_native_executable_runs_without_symbol_collision() ->
             "Pack_a",
             "-I",
             &da,
-            &format!("{da}/caller.ml"),
+            &dir_a.join("caller.ml").display().to_string(),
             "-o",
-            &format!("{da}/caller.cmx"),
+            &dir_a.join("caller.cmx").display().to_string(),
         ]),
         cli_vec(&[
             "--ocaml-persona=ocamlopt",
             "-pack",
             "-o",
-            &format!("{td}/pack_a.cmx"),
-            &format!("{da}/utils.cmx"),
-            &format!("{da}/caller.cmx"),
+            &tmp_dir.join("pack_a.cmx").display().to_string(),
+            &dir_a.join("utils.cmx").display().to_string(),
+            &dir_a.join("caller.cmx").display().to_string(),
         ]),
         cli_vec(&[
             "--ocaml-persona=ocamlopt",
             "-c",
             "-for-pack",
             "Pack_b",
-            &format!("{db}/utils.ml"),
+            &dir_b.join("utils.ml").display().to_string(),
             "-o",
-            &format!("{db}/utils.cmx"),
+            &dir_b.join("utils.cmx").display().to_string(),
         ]),
         cli_vec(&[
             "--ocaml-persona=ocamlopt",
             "-pack",
             "-o",
-            &format!("{td}/pack_b.cmx"),
-            &format!("{db}/utils.cmx"),
+            &tmp_dir.join("pack_b.cmx").display().to_string(),
+            &dir_b.join("utils.cmx").display().to_string(),
         ]),
         cli_vec(&[
             "--ocaml-persona=ocamlopt",
             "-I",
             &td,
-            &format!("{td}/pack_a.cmx"),
-            &format!("{td}/pack_b.cmx"),
+            &tmp_dir.join("pack_a.cmx").display().to_string(),
+            &tmp_dir.join("pack_b.cmx").display().to_string(),
             &main_ml.display().to_string(),
             "-o",
             &exe_path.display().to_string(),

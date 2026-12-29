@@ -250,6 +250,9 @@ elif [ 1 = 1 ] \
 fi
 if [ 1 = 1 ] \
     echo no_then
+printf '%s %s\n' \
+    "part1" \
+    "part2"
 case "${x}"
 case "${x}" in
     if a)

@@ -388,9 +388,11 @@ pub(super) fn cover_trap_pools_and_unwound_blocking_release() {
         #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "push rbp",
+            "sub rsp, 40",
             "xor ebp, ebp",
             "call {rel}",
             "call {acq}",
+            "add rsp, 40",
             "pop rbp",
             rel = sym caml_release_runtime_system,
             acq = sym caml_acquire_runtime_system,

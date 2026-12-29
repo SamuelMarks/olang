@@ -11,8 +11,19 @@
 #include <caml/mlvalues.h>
 
 #if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+/** Excludes legacy `<winsock.h>` and non-essential Win32 headers when `<winsock2.h>` includes `<windows.h>`. */
+#define WIN32_LEAN_AND_MEAN
+#endif
+#if defined(_MSC_VER)
+#pragma warning(push)
+#pragma warning(disable : 5105)
+#endif
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#if defined(_MSC_VER)
+#pragma warning(pop)
+#endif
 /** Socket address byte-length parameter type on Windows (`int`). */
 typedef int socklen_param_type;
 #else

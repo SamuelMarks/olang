@@ -776,7 +776,7 @@ let test_obj_filename_lexing () =
   let _ = try ignore (Obj.Extension_constructor.of_val 42) with Invalid_argument _ -> () in
   let _ = (Obj.Extension_constructor.name ec1, Obj.Extension_constructor.id ec1,
            Obj.Extension_constructor.name (Obj.magic 0), Obj.Extension_constructor.id (Obj.magic 0), ec2) in
-  let _ = (Filename.is_relative "a/b", Filename.check_suffix "a.ml" ".ml", Filename.chop_suffix "a.ml" ".ml") in
+  let _ = (Filename.is_relative "a/b", Filename.is_relative "/a/b", Filename.check_suffix "a.ml" ".ml", Filename.chop_suffix "a.ml" ".ml") in
   let _ = (try Filename.chop_suffix "a.ml" ".c" with Invalid_argument _ -> "") in
   let _ = (Filename.chop_suffix_opt ~suffix:".ml" "a.ml", Filename.chop_suffix_opt ~suffix:".c" "a.ml") in
   let _ = (Filename.extension "a.ml", Filename.extension "abc", Filename.remove_extension "a.ml", Filename.remove_extension "abc") in

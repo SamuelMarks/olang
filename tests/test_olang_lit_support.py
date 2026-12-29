@@ -371,6 +371,15 @@ def test_target_dirs_wasi_sdk_runtime_archives_and_wasm_artifacts() -> None:
     dirs = collect_cargo_target_dirs(cfg, {"CARGO_TARGET_DIR": "/repo/target"}, probe, "/repo")
     assert [d.replace("\\", "/") for d in dirs] == ["/repo/target"]
 
+    cfg_win = FakeTestingConfig(
+        test_exec_root=r"\repo\target\lit",
+        olang_bin=r"\repo\target\debug\olang.exe",
+    )
+    dirs_win = collect_cargo_target_dirs(
+        cfg_win, {"CARGO_TARGET_DIR": r"\repo\target"}, probe, r"\repo"
+    )
+    assert [d.replace("\\", "/") for d in dirs_win] == ["/repo/target"]
+
     cfg_bare_bin = FakeTestingConfig(test_exec_root="/custom_build/lit", olang_bin="olang")
     dirs_bare = collect_cargo_target_dirs(cfg_bare_bin, {}, probe, "/repo")
     assert [d.replace("\\", "/") for d in dirs_bare] == ["/custom_build", "/repo/target"]

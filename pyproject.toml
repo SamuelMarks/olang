@@ -63,6 +63,7 @@ python_files = ["test_*.py"]
 [tool.coverage.run]
 branch = true
 source = ["tests"]
+omit = ["tests/lit.site.cfg.py"]
 data_file = "target/.coverage"
 
 [tool.coverage.report]

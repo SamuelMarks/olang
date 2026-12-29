@@ -50,7 +50,7 @@ pub use unit_compile::{
 };
 
 /// Environment variable names forwarded to native C compiler, archiver, and linker subprocesses.
-pub const HOST_TOOLCHAIN_ENV_KEYS: [&str; 35] = [
+pub const HOST_TOOLCHAIN_ENV_KEYS: [&str; 38] = [
     "OLANG_OPAM_WHERE",
     "PATH",
     "PATHEXT",
@@ -85,6 +85,9 @@ pub const HOST_TOOLCHAIN_ENV_KEYS: [&str; 35] = [
     "WASI_SYSROOT",
     "BINARYEN_ROOT",
     "CARGO_TARGET_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "RUSTUP_TOOLCHAIN",
     "RUSTC",
 ];
 

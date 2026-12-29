@@ -307,7 +307,7 @@ extern "C" fn child_holding_young_in_hardware_csr(
             );
             out_ptr
         };
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(all(target_arch = "x86_64", not(windows)))]
         let relocated_blk: i64 = {
             let out_ptr: i64;
             core::arch::asm!(
@@ -315,6 +315,21 @@ extern "C" fn child_holding_young_in_hardware_csr(
                 perf = in(reg) perf_fn,
                 inout("rdi") 0_usize => _,
                 inout("rsi") eff => _,
+                inout("r14") yb => out_ptr,
+                clobber_abi("C"),
+            );
+            out_ptr
+        };
+        #[cfg(all(target_arch = "x86_64", windows))]
+        let relocated_blk: i64 = {
+            let out_ptr: i64;
+            core::arch::asm!(
+                "sub rsp, 32",
+                "call {perf}",
+                "add rsp, 32",
+                perf = in(reg) perf_fn,
+                inout("rcx") 0_usize => _,
+                inout("rdx") eff => _,
                 inout("r14") yb => out_ptr,
                 clobber_abi("C"),
             );
@@ -626,37 +641,35 @@ fn remaining_macho_section_and_cursor_edge_branches_covered() -> OlangResult<()>
 /// Captures the exact post-`blr`/`call` return PC of [`child_holding_base_and_derived_on_fiber`].
 static PERFORM_DERIVED_RET_PC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Child fiber holding `(base, base + 8)` at `[sp + 0, sp + 8]` across `olang_rt_perform`, verifying
-/// both relocate across multi-domain parallel STW minor GC via `.llvm_stackmaps` v3.
+/// Spills `(yb, yd)` onto the active fiber stack, records the post-call return PC into `pc_slot`,
+/// invokes `olang_rt_perform`, and reloads the GC-relocated `(base, derived)` words after resume.
 ///
 /// # Arguments
-/// * `_ds` - Domain state pointer.
-/// * `eff` - Effect word to perform.
+/// * `pc_slot` - Mutable destination receiving the exact post-`call` return address `2:`.
+/// * `yb` - Young block base pointer word.
+/// * `yd` - Derived interior pointer word (`yb + 8`).
+/// * `eff` - Effect payload word passed to `olang_rt_perform`.
 ///
 /// # Returns
-/// `Val_int(777)` (`1555`) read via the relocated derived slot when `out_b != yb` and `out_d == out_b + 8`.
-extern "C" fn child_holding_base_and_derived_on_fiber(
-    _ds: *mut olang_rt::domain::CamlDomainState,
+/// Reloaded `(out_base, out_derived)` pair from the fiber stack frame after resumption.
+///
+/// # Safety
+/// Caller must run inside an active `olang-rt` fiber with `pc_slot` pointing to a valid `u64` cell.
+#[inline(never)]
+unsafe fn invoke_perform_with_spilled_roots(
+    pc_slot: *mut u64,
+    yb: i64,
+    yd: i64,
     eff: i64,
-) -> i64 {
-    // SAFETY: Allocating 2-word young block `[1333, 1555]` and holding `(base, base + 8)` at `[sp, sp + 8]` across `perform`.
-    unsafe {
-        let mut ys = olang_rt::ffi::caml_alloc_small(2, 0);
-        let p = core::ptr::with_exposed_provenance_mut::<i64>(
-            usize::try_from(ys.cast_unsigned()).unwrap_or(0),
-        );
-        p.write(1333);
-        p.add(1).write(1555);
-        let yb = core::mem::replace(&mut ys, 1);
-        let yb_masked = core::hint::black_box(yb ^ 0x5555_5555_5555_5555);
-        let yd = yb.wrapping_add(8);
-        let pc_slot = PERFORM_DERIVED_RET_PC.as_ptr();
-        #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
-        let perf_fn: unsafe extern "C" fn(*mut core::ffi::c_void, i64) -> i64 =
-            olang_rt::ffi::runtime_ops::olang_rt_perform;
-        #[cfg(target_arch = "aarch64")]
-        let (out_b, out_d): (i64, i64) = {
-            let (b_after, d_after): (i64, i64);
+) -> (i64, i64) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    let perf_fn: unsafe extern "C" fn(*mut core::ffi::c_void, i64) -> i64 =
+        olang_rt::ffi::runtime_ops::olang_rt_perform;
+    #[cfg(target_arch = "aarch64")]
+    {
+        let (b_after, d_after): (i64, i64);
+        // SAFETY: Spilling `(yb, yd)` onto 16-byte-aligned AArch64 `sp` across `olang_rt_perform`.
+        unsafe {
             core::arch::asm!(
                 "sub sp, sp, #16",
                 "stp {yb}, {yd}, [sp]",
@@ -677,11 +690,14 @@ extern "C" fn child_holding_base_and_derived_on_fiber(
                 inout("x1") eff => _,
                 clobber_abi("C"),
             );
-            (b_after, d_after)
-        };
-        #[cfg(target_arch = "x86_64")]
-        let (out_b, out_d): (i64, i64) = {
-            let (b_after, d_after): (i64, i64);
+        }
+        (b_after, d_after)
+    }
+    #[cfg(all(target_arch = "x86_64", not(windows)))]
+    {
+        let (b_after, d_after): (i64, i64);
+        // SAFETY: Spilling `(yb, yd)` onto 16-byte-aligned SysV AMD64 `rsp` across `olang_rt_perform`.
+        unsafe {
             core::arch::asm!(
                 "sub rsp, 16",
                 "mov [rsp], {yb}",
@@ -704,14 +720,74 @@ extern "C" fn child_holding_base_and_derived_on_fiber(
                 inout("rsi") eff => _,
                 clobber_abi("C"),
             );
-            (b_after, d_after)
-        };
-        #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
-        let (out_b, out_d): (i64, i64) = {
-            let _ = pc_slot;
-            let _ = olang_rt::ffi::runtime_ops::olang_rt_perform(core::ptr::null_mut(), eff);
-            (yb, yd)
-        };
+        }
+        (b_after, d_after)
+    }
+    #[cfg(all(target_arch = "x86_64", windows))]
+    {
+        let (b_after, d_after): (i64, i64);
+        // SAFETY: Allocating 32B Win64 callee shadow space + 16B root spill area at `[rsp + 32..48]`.
+        unsafe {
+            core::arch::asm!(
+                "sub rsp, 48",
+                "mov [rsp + 32], {yb}",
+                "mov [rsp + 40], {yd}",
+                "lea r10, [rip + 2f]",
+                "mov [{pc_slot}], r10",
+                "call {perf}",
+                "2:",
+                "mov r14, [rsp + 32]",
+                "mov r15, [rsp + 40]",
+                "add rsp, 48",
+                perf = in(reg) perf_fn,
+                pc_slot = in(reg) pc_slot,
+                yb = in(reg) yb,
+                yd = in(reg) yd,
+                lateout("r14") b_after,
+                lateout("r15") d_after,
+                out("r10") _,
+                inout("rcx") 0_usize => _,
+                inout("rdx") eff => _,
+                clobber_abi("C"),
+            );
+        }
+        (b_after, d_after)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = pc_slot;
+        // SAFETY: Performing effect on fallback host architecture.
+        let _ = unsafe { olang_rt::ffi::runtime_ops::olang_rt_perform(core::ptr::null_mut(), eff) };
+        (yb, yd)
+    }
+}
+
+/// Child fiber holding `(base, base + 8)` at `[sp + 0, sp + 8]` across `olang_rt_perform`, verifying
+/// both relocate across multi-domain parallel STW minor GC via `.llvm_stackmaps` v3.
+///
+/// # Arguments
+/// * `_ds` - Domain state pointer.
+/// * `eff` - Effect word to perform.
+///
+/// # Returns
+/// `Val_int(777)` (`1555`) read via the relocated derived slot when `out_b != yb` and `out_d == out_b + 8`.
+extern "C" fn child_holding_base_and_derived_on_fiber(
+    _ds: *mut olang_rt::domain::CamlDomainState,
+    eff: i64,
+) -> i64 {
+    // SAFETY: Allocating 2-word young block `[1333, 1555]` and holding `(base, base + 8)` on stack across `perform`.
+    unsafe {
+        let mut ys = olang_rt::ffi::caml_alloc_small(2, 0);
+        let p = core::ptr::with_exposed_provenance_mut::<i64>(
+            usize::try_from(ys.cast_unsigned()).unwrap_or(0),
+        );
+        p.write(1333);
+        p.add(1).write(1555);
+        let yb = core::mem::replace(&mut ys, 1);
+        let yb_masked = core::hint::black_box(yb ^ 0x5555_5555_5555_5555);
+        let yd = yb.wrapping_add(8);
+        let pc_slot = PERFORM_DERIVED_RET_PC.as_ptr();
+        let (out_b, out_d) = invoke_perform_with_spilled_roots(pc_slot, yb, yd, eff);
         let orig = yb_masked ^ 0x5555_5555_5555_5555;
         if out_b != orig && out_d == out_b.wrapping_add(8) {
             core::ptr::with_exposed_provenance::<i64>(
@@ -747,12 +823,17 @@ fn build_sp_derived_stackmap_v3(ret_pc: u64, sp_reg: u16) -> Vec<u8> {
     sm.extend_from_slice(&0x20_u32.to_le_bytes());
     sm.extend_from_slice(&0_u16.to_le_bytes());
     sm.extend_from_slice(&5_u16.to_le_bytes());
+    let (base_ofs, derived_ofs) = if cfg!(all(target_arch = "x86_64", windows)) {
+        (32_i32, 40_i32)
+    } else {
+        (0_i32, 8_i32)
+    };
     for (kind, reg, ofs) in [
         (4_u8, 0_u16, 0_i32),
         (4, 0, 0),
         (5, 0, 0),
-        (3, sp_reg, 0),
-        (3, sp_reg, 8),
+        (3, sp_reg, base_ofs),
+        (3, sp_reg, derived_ofs),
     ] {
         sm.extend_from_slice(&[kind, 0]);
         sm.extend_from_slice(&8_u16.to_le_bytes());

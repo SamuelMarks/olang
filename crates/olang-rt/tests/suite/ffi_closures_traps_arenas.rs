@@ -325,7 +325,7 @@ fn compile_conformance_c_stubs_dylib() -> OlangResult<std::path::PathBuf> {
         })?;
         let use_cl = std::process::Command::new("cl.exe").output().is_ok();
         let compiler = if use_cl { "cl.exe" } else { "clang-cl.exe" };
-        let mut fe_arg = std::ffi::OsString::from("/Fe:");
+        let mut fe_arg = std::ffi::OsString::from("/Fe");
         fe_arg.push(&dylib_path);
         let mut dll_cmd = std::process::Command::new(compiler);
         dll_cmd.current_dir(&build_dir);

@@ -88,6 +88,7 @@ fn cli_vec(items: &[&str]) -> Vec<String> {
 ///
 /// # Errors
 /// Returns [`OlangError::CliUsage`] if parent directories are missing.
+#[cfg(unix)]
 fn repo_root_path() -> OlangResult<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()

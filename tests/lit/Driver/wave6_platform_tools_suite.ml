@@ -7,18 +7,22 @@
    RUN: %olang_tools doc --markdown %s | %FileCheck %s --check-prefix=DOC
    RUN: %olang_bc compile -c %s -o %t.dir/w6tool.ocmo
    RUN: %olang_tools objinfo %t.dir/w6tool.ocmo | %FileCheck %s --check-prefix=OBJ
-   RUN: printf '{\n(** Header. *)\n}\nrule tok = parse\n  | ["0"-"9"]+ { 1 }\n  | eof { 0 }\n' > %t.dir/mini.mll
-   RUN: %olang_tools lex %t.dir/mini.mll -o %t.dir/mini_lex.ml
-   RUN: test -s %t.dir/mini_lex.ml
-   RUN: printf '%%s\n' '%%token NUM EOF' '%%start main' '%%type <int> main' '%%%%' 'main:' '  | NUM EOF { 1 }' ';' > %t.dir/mini.mly
-   RUN: %olang_tools yacc -v -b %t.dir/mini_parse %t.dir/mini.mly
-   RUN: test -s %t.dir/mini_parse.ml && test -s %t.dir/mini_parse.mli && test -s %t.dir/mini_parse.output
+   RUN: %olang_tools lex %p/Inputs/mini.mll -o %t.dir/mini_lex.ml
+   RUN: %FileCheck %s --check-prefix=LEX --input-file=%t.dir/mini_lex.ml
+   RUN: %olang_tools yacc -v -b %t.dir/mini_parse %p/Inputs/mini.mly
+   RUN: %FileCheck %s --check-prefix=YACC-ML --input-file=%t.dir/mini_parse.ml
+   RUN: %FileCheck %s --check-prefix=YACC-MLI --input-file=%t.dir/mini_parse.mli
+   RUN: %FileCheck %s --check-prefix=YACC-OUT --input-file=%t.dir/mini_parse.output
 *)
 
 (* FMT: (** Computes doubled value while preserving docstrings. *)
    DEP: List String
    DOC: compute_double
    OBJ: Wave6_platform_tools_suite
+   LEX: let rec tok
+   YACC-ML: type token
+   YACC-MLI: val main
+   YACC-OUT: State 0
 *)
 
 (** Computes doubled value while preserving docstrings. *)

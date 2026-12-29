@@ -275,7 +275,10 @@ impl Vm {
     ) -> OlangResult<()> {
         let s = extract_str(args.first())?;
         let res = match name {
-            "Filename.is_relative" => VmValue::Bool(!Path::new(&s).is_absolute()),
+            "Filename.is_relative" => VmValue::Bool(!matches!(
+                Path::new(&s).components().next(),
+                Some(std::path::Component::RootDir | std::path::Component::Prefix(_))
+            )),
             "Filename.check_suffix" => {
                 let suf = extract_str(args.get(1))?;
                 VmValue::Bool(s.ends_with(&suf))

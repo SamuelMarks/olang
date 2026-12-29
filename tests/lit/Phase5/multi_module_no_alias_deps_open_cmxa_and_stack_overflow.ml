@@ -2,9 +2,9 @@
 (* SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
    SPEC: specs/10-artifacts-build-and-platform-tools.md#static-library-archives-and-dynamic-shared-plugins
    RUN: rm -rf %t.dir && mkdir -p %t.dir
-   RUN: printf '(** Wrapper alias map. *)\nmodule Math = P5pkg__Math\n' > %t.dir/p5pkg.ml
-   RUN: printf '(** Sealed member signature. *)\ntype acc\nval init : int -> acc\nval add : acc -> int -> int\n' > %t.dir/p5pkg__Math.mli
-   RUN: printf '(** Sealed member implementation. *)\ntype acc = { base : int; hidden : int }\nlet init b = { base = b; hidden = 19 }\nlet add a x = a.base + x + (a.hidden - 19)\n' > %t.dir/p5pkg__Math.ml
+   RUN: cat %p/Inputs/p5pkg.ml > %t.dir/p5pkg.ml
+   RUN: cat %p/Inputs/p5pkg__Math.mli > %t.dir/p5pkg__Math.mli
+   RUN: cat %p/Inputs/p5pkg__Math.ml > %t.dir/p5pkg__Math.ml
    RUN: %olang -c -no-alias-deps -w -49 -I %t.dir %t.dir/p5pkg.ml -o %t.dir/p5pkg.o
    RUN: %olang -c -I %t.dir -open P5pkg %t.dir/p5pkg__Math.mli -o %t.dir/p5pkg__Math.ocmi
    RUN: %olang -c -I %t.dir -open P5pkg %t.dir/p5pkg__Math.ml -o %t.dir/p5pkg__Math.o

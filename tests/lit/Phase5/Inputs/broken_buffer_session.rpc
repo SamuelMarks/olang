@@ -1,0 +1,20 @@
+X-SPDX: SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+Content-Length: 58
+
+{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}Content-Length: 52
+
+{"jsonrpc":"2.0","method":"initialized","params":{}}Content-Length: 300
+
+{"jsonrpc":"2.0","method":"textDocument/didOpen","params":{"textDocument":{"uri":"file:///workspace/broken_phase5.ml","languageId":"ocaml","version":1,"text":"type rec_t = { alpha : int; beta : int }\nlet good_fn x = x + 1\nlet br = { alpha = 1; beta = 2 }\nlet bad_type : int = true\nlet _ = br."}}}Content-Length: 167
+
+{"jsonrpc":"2.0","id":2,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///workspace/broken_phase5.ml"},"position":{"line":4,"character":11}}}Content-Length: 304
+
+{"jsonrpc":"2.0","method":"textDocument/didChange","params":{"textDocument":{"uri":"file:///workspace/broken_phase5.ml","version":2},"contentChanges":[{"text":"type rec_t = { alpha : int; beta : int }\nlet good_fn x = x + 1\nlet br = { alpha = 1; beta = 2 }\nlet bad_type : int = true\nlet _ = List."}]}}Content-Length: 167
+
+{"jsonrpc":"2.0","id":3,"method":"textDocument/completion","params":{"textDocument":{"uri":"file:///workspace/broken_phase5.ml"},"position":{"line":4,"character":13}}}Content-Length: 161
+
+{"jsonrpc":"2.0","id":4,"method":"textDocument/hover","params":{"textDocument":{"uri":"file:///workspace/broken_phase5.ml"},"position":{"line":1,"character":4}}}Content-Length: 44
+
+{"jsonrpc":"2.0","id":5,"method":"shutdown"}Content-Length: 33
+
+{"jsonrpc":"2.0","method":"exit"}

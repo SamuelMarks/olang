@@ -922,6 +922,21 @@ pub(super) fn exercise_win32_dispatch_proc_and_sockets(b: &Win32UnixBridge) -> O
         .unwrap_or(ti(0));
     let raw_p2 = RuntimeValue::from_raw(pid2.cast_unsigned()).to_int64_or_zero_helper();
     let _ = b.dispatch_prim("caml_unix_waitpid", &[ti(0), ti(raw_p2)]);
+    let pid_empty_argv = b
+        .dispatch_prim(
+            "caml_unix_create_process",
+            &[mk_str("prog"), ti(0), ti(0), ti(1), ti(2)],
+        )
+        .unwrap_or(ti(0));
+    let raw_p3 = RuntimeValue::from_raw(pid_empty_argv.cast_unsigned()).to_int64_or_zero_helper();
+    let _ = b.dispatch_prim("caml_unix_waitpid", &[ti(0), ti(raw_p3)]);
+    let bad_argv = mk_blk(0, &[mk_bytes(b"bad\0arg")]);
+    let _ = expect_exn("create_process interior NUL argv", || {
+        let _ = b.dispatch_prim(
+            "caml_unix_create_process",
+            &[mk_str("prog"), bad_argv, ti(0), ti(1), ti(2)],
+        );
+    })?;
     exercise_win32_dispatch_sockets(b)
 }
 
