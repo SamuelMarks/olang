@@ -971,7 +971,9 @@ fn install_os_signal_disposition(os_sig: u8, kind: OsSignalActionKind) -> bool {
     #[cfg(not(unix))]
     {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        let _ = (os_sig, kind);
+        if os_sig == 7 || os_sig == 16 {
+            return kind == OsSignalActionKind::Default;
+        }
         true
     }
 }

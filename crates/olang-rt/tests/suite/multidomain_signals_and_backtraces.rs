@@ -290,6 +290,11 @@ fn exercise_signals_and_safepoint_delivery() -> OlangResult<()> {
         // SAFETY: `SIGUSR1` is currently handled by `posix_async_signal_trampoline`.
         let _ = unsafe { libc::raise(libc::SIGUSR1) };
     }
+    #[cfg(not(unix))]
+    {
+        // SAFETY: Enqueueing virtual `-12` (`SIGUSR1`) before `olang_rt_call_gc` safepoint poll on non-POSIX hosts.
+        unsafe { caml_record_signal(-12) };
+    }
     // SAFETY: Polling safepoint via `olang_rt_call_gc` and `caml_process_pending_signals`.
     unsafe {
         caml_set_action_pending();
@@ -331,7 +336,8 @@ fn exercise_signals_and_safepoint_delivery() -> OlangResult<()> {
     for bad in [
         [tag_int(0), tag_int(0)],
         [tag_int(-12), tag_int(9)],
-        [tag_int(-7), tag_int(1)], // SIGKILL cannot be ignored!
+        [tag_int(-7), tag_int(1)],  // SIGKILL cannot be ignored!
+        [tag_int(-16), tag_int(1)], // SIGSTOP cannot be ignored!
     ] {
         let r = catch_caml_exception(|| {
             let _ = call_prim("caml_install_signal_handler", &bad);

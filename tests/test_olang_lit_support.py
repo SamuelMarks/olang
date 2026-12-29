@@ -14,7 +14,7 @@ import runpy
 import sys
 from collections.abc import Callable, Iterator, Mapping, MutableMapping
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import ModuleType, SimpleNamespace
 from typing import cast
 
@@ -67,7 +67,7 @@ class FakeFsProbe:
         Returns:
             ``True`` when ``path`` is in ``self.files``.
         """
-        return path in self.files
+        return path.replace("\\", "/") in self.files
 
     def is_dir(self, path: str) -> bool:
         """Check whether ``path`` is registered in ``self.dirs``.
@@ -78,7 +78,7 @@ class FakeFsProbe:
         Returns:
             ``True`` when ``path`` is in ``self.dirs``.
         """
-        return path in self.dirs
+        return path.replace("\\", "/") in self.dirs
 
     def which(self, stem: str, search_path: str | None) -> str | None:
         """Resolve ``(stem, search_path)`` against ``which_map`` and ``fallback_which``.
@@ -106,9 +106,9 @@ class FakeFsProbe:
         Returns:
             Normalized POSIX-style absolute path string.
         """
-        raw = Path(path)
-        combined = raw if raw.is_absolute() else Path("/virtual") / raw
-        return os.path.normpath(str(combined))
+        norm = path.replace("\\", "/")
+        combined = norm if norm.startswith("/") else f"/virtual/{norm}"
+        return PurePosixPath(combined).as_posix()
 
 
 @dataclass
@@ -330,10 +330,11 @@ def test_substitutions_env_and_tool_discovery_branches() -> None:
         == "/opt/custom/wasmtime"
     )
     cfg.wasmtime_bin = "/missing/wasmtime"
-    assert (
-        discover_external_tool(cfg, host_env, probe, "wasm_opt_bin", "wasm-opt", ("", "/extra/bin"))
-        == "/extra/bin/wasm-opt.exe"
+    found_opt = discover_external_tool(
+        cfg, host_env, probe, "wasm_opt_bin", "wasm-opt", ("", "/extra/bin")
     )
+    assert found_opt is not None
+    assert found_opt.replace("\\", "/") == "/extra/bin/wasm-opt.exe"
     assert discover_external_tool(cfg, host_env, probe, "node_bin", "node", ()) == "/cfg/bin/node"
     assert (
         discover_external_tool(cfg, host_env, probe, "none_attr", "fallback-tool", ("/nope",))
@@ -350,7 +351,7 @@ def test_substitutions_env_and_tool_discovery_branches() -> None:
     cfg.olang_bin = "/sib/bin/olang"
     probe.files.add("/sib/bin/olang-bc")
     assert (
-        resolve_sibling_tool(cfg, host_env, probe, "olang_bc_bin", "olang-bc")
+        resolve_sibling_tool(cfg, host_env, probe, "olang_bc_bin", "olang-bc").replace("\\", "/")
         == "/sib/bin/olang-bc"
     )
     cfg.olang_bin = None
@@ -368,11 +369,11 @@ def test_target_dirs_wasi_sdk_runtime_archives_and_wasm_artifacts() -> None:
         olang_bin="/repo/target/debug/olang",
     )
     dirs = collect_cargo_target_dirs(cfg, {"CARGO_TARGET_DIR": "/repo/target"}, probe, "/repo")
-    assert dirs == ["/repo/target"]
+    assert [d.replace("\\", "/") for d in dirs] == ["/repo/target"]
 
     cfg_bare_bin = FakeTestingConfig(test_exec_root="/custom_build/lit", olang_bin="olang")
     dirs_bare = collect_cargo_target_dirs(cfg_bare_bin, {}, probe, "/repo")
-    assert dirs_bare == ["/custom_build", "/repo/target"]
+    assert [d.replace("\\", "/") for d in dirs_bare] == ["/custom_build", "/repo/target"]
 
     assert not has_wasi_sdk_installed(cfg, {}, probe, "/repo")
     probe.dirs.add("/sdk/share/wasi-sysroot")
@@ -410,9 +411,10 @@ def test_target_dirs_wasi_sdk_runtime_archives_and_wasm_artifacts() -> None:
         TargetTripleName("wasm32-unknown-unknown"),
         "olang_frontend_wasm.wasm",
     )
-    assert res_tdir == WasmArtifactResolution(
-        path="/repo/target/wasm32-unknown-unknown/debug/olang_frontend_wasm.wasm",
-        exists=True,
+    assert res_tdir.exists is True
+    assert (
+        res_tdir.path.replace("\\", "/")
+        == "/repo/target/wasm32-unknown-unknown/debug/olang_frontend_wasm.wasm"
     )
 
     sdk_probe = FakeFsProbe(files={"/repo/share/olang/wasm/olang-check.wasm"})
@@ -425,9 +427,8 @@ def test_target_dirs_wasi_sdk_runtime_archives_and_wasm_artifacts() -> None:
         wasip1,
         "olang-check.wasm",
     )
-    assert res_sdk == WasmArtifactResolution(
-        path="/repo/share/olang/wasm/olang-check.wasm", exists=True
-    )
+    assert res_sdk.exists is True
+    assert res_sdk.path.replace("\\", "/") == "/repo/share/olang/wasm/olang-check.wasm"
 
     res_fallback = resolve_wasm_artifact(
         cfg,
@@ -438,8 +439,10 @@ def test_target_dirs_wasi_sdk_runtime_archives_and_wasm_artifacts() -> None:
         wasip1,
         "olang-check.wasm",
     )
-    assert res_fallback == WasmArtifactResolution(
-        path="/repo/target/wasm32-wasip1/release/olang-check.wasm", exists=False
+    assert res_fallback.exists is False
+    assert (
+        res_fallback.path.replace("\\", "/")
+        == "/repo/target/wasm32-wasip1/release/olang-check.wasm"
     )
 
 

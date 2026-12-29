@@ -14,7 +14,7 @@ use olang_types::ocaml_abi::{BlockTag, OcamlInt63};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// File access mode replacing raw booleans in [`Win32UnixBridge::open_file`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -357,6 +357,24 @@ pub fn global_win32_unix_bridge() -> &'static Win32UnixBridge {
     BRIDGE.get_or_init(Win32UnixBridge::host_default)
 }
 
+/// Snapshots initial host environment variables when supported by the target OS.
+///
+/// # Returns
+/// Map of initial `"KEY" -> "VALUE"` bindings.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn seed_host_bridge_env_vars() -> BTreeMap<String, String> {
+    std::env::vars().collect()
+}
+
+/// Returns an empty initial environment map on freestanding `wasm32-unknown-unknown` guests.
+///
+/// # Returns
+/// Empty [`BTreeMap`].
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+const fn seed_host_bridge_env_vars() -> BTreeMap<String, String> {
+    BTreeMap::new()
+}
+
 impl Win32UnixBridge {
     /// Constructs a [`Win32UnixBridge`] over explicit [`FsPort`] and [`OsUnixSyscallPort`] adapters.
     ///
@@ -368,15 +386,13 @@ impl Win32UnixBridge {
     /// Configured [`Win32UnixBridge`].
     #[must_use]
     pub fn new(fs: Arc<dyn FsPort>, sys: Arc<dyn OsUnixSyscallPort>) -> Self {
-        let mut init = Win32BridgeState {
+        let init = Win32BridgeState {
             next_fd: 5_000,
             next_dir_id: 1,
             next_ephemeral_port: 49_152,
+            env_vars: seed_host_bridge_env_vars(),
             ..Win32BridgeState::default()
         };
-        for (k, v) in std::env::vars() {
-            let _ = init.env_vars.insert(k, v);
-        }
         Self {
             fs,
             sys,
@@ -1084,10 +1100,7 @@ impl Win32UnixBridge {
     #[must_use]
     pub fn gettimeofday(&self) -> f64 {
         let _ = self;
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs_f64()
+        crate::ffi::concurrency_and_gc::query_wall_clock_seconds()
     }
 
     /// Sleeps for `seconds` (`> 0.0` and finite), releasing the OCaml runtime system if attached.
@@ -1100,7 +1113,11 @@ impl Win32UnixBridge {
             let dur = Duration::from_secs_f64(seconds);
             // SAFETY: Releasing runtime lock across sleep when attached.
             unsafe { crate::ffi::caml_release_runtime_system() };
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
             std::thread::sleep(dur);
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            let _ = dur;
+            // SAFETY: Re-acquiring runtime lock after sleep when attached.
             unsafe { crate::ffi::caml_acquire_runtime_system() };
         }
     }

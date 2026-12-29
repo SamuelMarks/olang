@@ -16,6 +16,7 @@ use olang_error::OlangResult;
 use olang_types::ocaml_abi::{BlockTag, GcHeaderWord, Wosize};
 use std::collections::BTreeSet;
 use std::sync::atomic::Ordering;
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::{RUNTIME_WARNINGS_ENABLED, param_int, param_rv, run_minor_gc_coordinated};
@@ -1001,16 +1002,10 @@ pub(super) fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> 
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
         "caml_sys_random_seed" => {
-            let nanos = active_wasm_host_io_port().map_or_else(
-                || {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_or(0x5A5A_5A5A_i64, |d| {
-                            i64::try_from(d.as_nanos() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1)
-                        })
-                },
-                |host_io| i64::try_from(host_io.random_u64() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1),
-            );
+            let nanos = active_wasm_host_io_port()
+                .map_or_else(fallback_random_seed_nanos, |host_io| {
+                    i64::try_from(host_io.random_u64() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1)
+                });
             let arr = or_raise_invalid_arg(with_global_inner(|inner| {
                 inner.major_heap.alloc_shr(
                     Wosize::new(1)?,
@@ -1040,15 +1035,7 @@ pub(super) fn dispatch_sys_misc_prim(prim: &str, params: &[i64]) -> Option<i64> 
             Some(b.raw().cast_signed())
         }
         "caml_unix_gettimeofday" => {
-            let secs = active_wasm_host_io_port().map_or_else(
-                || {
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs_f64()
-                },
-                |host_io| host_io.clock_seconds_f64(),
-            );
+            let secs = query_wall_clock_seconds();
             let b = or_raise_invalid_arg(with_global_inner(|inner| {
                 inner.major_heap.alloc_double(secs)
             }));
@@ -1121,6 +1108,50 @@ fn dispatch_warnings_and_backtrace_prim(prim: &str, params: &[i64]) -> Option<i6
             Some(crate::ffi::backtrace::handle_caml_resolve_raw_backtrace_slot(params))
         }
         _ => None,
+    }
+}
+
+/// Computes a fallback 62-bit positive random-seed word from `SystemTime::now()` on OS-backed hosts.
+///
+/// # Returns
+/// Non-negative 62-bit seed word.
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+fn fallback_random_seed_nanos() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0x5A5A_5A5A_i64, |d| {
+            i64::try_from(d.as_nanos() & 0x3FFF_FFFF_FFFF_FFFF).unwrap_or(1)
+        })
+}
+
+/// Returns a deterministic fallback 62-bit positive random-seed word on freestanding `wasm32-unknown-unknown`.
+///
+/// # Returns
+/// Constant seed word `0x5A5A_5A5A`.
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+const fn fallback_random_seed_nanos() -> i64 {
+    0x5A5A_5A5A_i64
+}
+
+/// Queries wall-clock seconds since `UNIX_EPOCH` via `active_wasm_host_io_port()` or `SystemTime::now()`.
+///
+/// # Returns
+/// Seconds since `UNIX_EPOCH` as `f64` (`0.0` on freestanding `wasm32-unknown-unknown` without a host I/O port).
+#[must_use]
+pub(in crate::ffi) fn query_wall_clock_seconds() -> f64 {
+    if let Some(host_io) = active_wasm_host_io_port() {
+        return host_io.clock_seconds_f64();
+    }
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs_f64()
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        0.0
     }
 }
 

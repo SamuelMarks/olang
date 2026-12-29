@@ -391,9 +391,10 @@ let f (x : Gamma.arg) =
         },
         &fs,
     )?;
+    let mk_one_norm = mk_one.replace('\\', "/");
     check(
-        mk_one.contains("app.cmo : lib/alpha.cmi app.cmi")
-            && mk_one.contains("app.cmx : lib/alpha.cmx app.cmi"),
+        mk_one_norm.contains("app.cmo : lib/alpha.cmi app.cmi")
+            && mk_one_norm.contains("app.cmx : lib/alpha.cmx app.cmi"),
         "Makefile cmo/cmx dependency lines",
     )?;
     verify_dep_cycle_rejected(&fs)

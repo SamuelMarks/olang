@@ -73,8 +73,15 @@ pub fn merge_essential_host_env_from(
 /// # Arguments
 /// * `target` - Subprocess environment map being prepared.
 pub fn merge_essential_host_env(target: &mut BTreeMap<String, String>) {
-    let pairs: Vec<(String, String)> = std::env::vars().collect();
-    merge_essential_host_env_from(target, &pairs);
+    #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
+    {
+        let pairs: Vec<(String, String)> = std::env::vars().collect();
+        merge_essential_host_env_from(target, &pairs);
+    }
+    #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+    {
+        merge_essential_host_env_from(target, &[]);
+    }
 }
 
 /// Applies `policy` to a cloned or mutable environment map using `host_vars`.
@@ -527,12 +534,12 @@ impl ProcessPort for OSProcessRunner {
             cmd.current_dir(dir.as_path());
         }
 
-        let start = Instant::now();
         let mut child = cmd.spawn().map_err(|err| OlangError::ProcessSpawn {
             binary: spec.binary.clone(),
             args_summary: format!("{:?}", spec.args),
             source: err,
         })?;
+        let start = Instant::now();
         let job_guard = attach_host_job_tree(&child);
 
         let stdout_handle = spawn_pipe_reader(child.stdout.take());

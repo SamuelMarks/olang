@@ -309,8 +309,13 @@ pub(super) fn dispatch_unix_err_and_env(prim: &str, params: &[i64]) -> Option<i6
         "caml_unix_error_message" => Some(exec_unix_error_message(urv(params, 0))),
         "caml_unix_environment_unsafe" => {
             let mut words = Vec::new();
+            #[cfg(unix)]
             for (k, v) in std::env::vars() {
                 let entry = format!("{k}={v}");
+                words.push(alloc_str_rv(entry.as_bytes()).raw());
+            }
+            #[cfg(not(unix))]
+            for entry in super::unix_ext::global_win32_unix_bridge().environment() {
                 words.push(alloc_str_rv(entry.as_bytes()).raw());
             }
             Some(alloc_tuple_or_adt(0, &words).raw().cast_signed())
@@ -320,9 +325,10 @@ pub(super) fn dispatch_unix_err_and_env(prim: &str, params: &[i64]) -> Option<i6
             if key_s.is_empty() || key_s.contains('=') {
                 raise_unix_ordinal(12, "putenv", &key_s);
             }
-            let (c_val, _) = ucstr_arg(params, 1, "putenv");
+            let (c_val, val_s) = ucstr_arg(params, 1, "putenv");
             #[cfg(unix)]
             {
+                let _ = val_s;
                 // SAFETY: `c_key` (non-empty, no `'='`) and `c_val` are valid NUL-terminated C strings.
                 let rc = unsafe { libc::setenv(c_key.as_ptr(), c_val.as_ptr(), 1) };
                 require_posix_ok(rc, "putenv", &key_s);
@@ -330,6 +336,7 @@ pub(super) fn dispatch_unix_err_and_env(prim: &str, params: &[i64]) -> Option<i6
             #[cfg(not(unix))]
             {
                 let _ = (c_key, c_val);
+                let _ = super::unix_ext::global_win32_unix_bridge().putenv(&key_s, &val_s);
             }
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
@@ -347,6 +354,7 @@ pub(super) fn dispatch_unix_err_and_env(prim: &str, params: &[i64]) -> Option<i6
             #[cfg(not(unix))]
             {
                 let _ = c_key;
+                let _ = super::unix_ext::global_win32_unix_bridge().unsetenv(&key_s);
             }
             Some(RuntimeValue::UNIT.raw().cast_signed())
         }
@@ -580,6 +588,24 @@ fn build_ocaml_tm_record(tm: &libc::tm) -> RuntimeValue {
     alloc_tuple_or_adt(0, &fields)
 }
 
+/// Returns the calling OS process identifier (`Unix.getpid`), avoiding `std::process::id()` panics on `WebAssembly`.
+///
+/// # Returns
+/// Host OS process ID.
+#[cfg(not(target_family = "wasm"))]
+fn current_unix_pid() -> u32 {
+    std::process::id()
+}
+
+/// Returns a deterministic synthetic process ID (`1`) on single-process `WebAssembly` guests.
+///
+/// # Returns
+/// Synthetic process ID `1`.
+#[cfg(target_family = "wasm")]
+const fn current_unix_pid() -> u32 {
+    1
+}
+
 /// Dispatches process, UID/GID, signal, and calendar/CPU time `caml_unix_*` primitives.
 ///
 /// # Arguments
@@ -601,20 +627,22 @@ pub(super) fn dispatch_unix_proc_and_time(prim: &str, params: &[i64]) -> Option<
             let dur = Duration::from_secs_f64(secs);
             // SAFETY: Releasing runtime system across sleep so GC proceeds unimpeded.
             unsafe { crate::ffi::caml_release_runtime_system() };
+            #[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
             std::thread::sleep(dur);
+            #[cfg(all(target_family = "wasm", target_os = "unknown"))]
+            let _ = dur;
+            // SAFETY: Re-acquiring runtime system after sleep.
             unsafe { crate::ffi::caml_acquire_runtime_system() };
         }
         return Some(RuntimeValue::UNIT.raw().cast_signed());
     }
     if prim == "caml_unix_time" {
-        let secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-        return Some(ubox_f64(crate::ffi::memprof::u64_to_f64(secs).floor()));
+        return Some(ubox_f64(
+            crate::ffi::concurrency_and_gc::query_wall_clock_seconds().floor(),
+        ));
     }
     if prim == "caml_unix_getpid" {
-        return Some(tag_int(i64::from(std::process::id())));
+        return Some(tag_int(i64::from(current_unix_pid())));
     }
     #[cfg(not(unix))]
     {

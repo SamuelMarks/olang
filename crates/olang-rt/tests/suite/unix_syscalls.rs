@@ -1267,6 +1267,37 @@ fn exercise_hostname_and_addrinfo() -> OlangResult<()> {
     )
 }
 
+/// Exercises portable cross-platform `caml_unix_*` primitives compiled ahead of `#[cfg(not(unix))]` guards.
+///
+/// # Errors
+/// Returns [`OlangError`] on failure.
+fn stage_unix_portable_prims_covered() -> OlangResult<()> {
+    let has_sym = call_prim_cstr("caml_unix_has_symlink", &[ti(0)]);
+    let pid_val = ui(call_prim_cstr("caml_unix_getpid", &[ti(0)]));
+    let now_rv = RuntimeValue::from_raw(call_prim_cstr("caml_unix_time", &[ti(0)]).cast_unsigned());
+    // SAFETY: `caml_unix_time` returns a boxed `Double_tag` float.
+    let now_secs = unsafe { now_rv.read_double() }.unwrap_or(-1.0);
+    let _ = call_prim_cstr("caml_unix_sleep", &[mk_f64(0.001)]);
+    let _ = call_prim_cstr("caml_unix_sleep", &[mk_f64(-1.0)]);
+    let _ = call_prim_cstr("caml_unix_sleep", &[mk_f64(f64::INFINITY)]);
+    expect_raises("caml_unix_exit", &[ti(7)])?;
+
+    let ip4 = call_prim_cstr("caml_unix_inet_addr_of_string", &[mk_str("127.0.0.1")]);
+    let ip6 = call_prim_cstr("caml_unix_inet_addr_of_string", &[mk_str("::1")]);
+    expect_raises("caml_unix_inet_addr_of_string", &[mk_str("not_an_ip")])?;
+    let s4 = rd_str(call_prim_cstr("caml_unix_string_of_inet_addr", &[ip4]));
+    let s6 = rd_str(call_prim_cstr("caml_unix_string_of_inet_addr", &[ip6]));
+    expect_raises("caml_unix_string_of_inet_addr", &[mk_str("12345")])?;
+    check(
+        has_sym == ti(i64::from(cfg!(unix)))
+            && pid_val > 0
+            && now_secs >= 0.0
+            && s4 == "127.0.0.1"
+            && s6 == "::1",
+        "portable caml_unix_{has_symlink,getpid,time,sleep,exit,inet_addr_*} covered across all hosts",
+    )
+}
+
 /// Runs all `unix_ops`, formatting, and buffered-channel coverage stages sequentially.
 ///
 /// # Errors
@@ -1276,6 +1307,7 @@ pub(super) fn unix_oo_mod_dynlink_and_format_all_branches_covered() -> OlangResu
     stage_buffered_channels_and_fd_bridging_covered()?;
     stage_mod_oo_and_dynlink_covered()?;
     stage_unix_errors_and_env_covered()?;
+    stage_unix_portable_prims_covered()?;
     #[cfg(unix)]
     {
         stage_unix_fs_and_dir_covered()?;

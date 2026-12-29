@@ -45,7 +45,9 @@ mod major_and_finalisers;
 pub(in crate::ffi) use major_and_finalisers::run_full_major_gc_cycle;
 /// `Obj.*` reflection (`shallow_clone_value`, `obj_add_offset_impl`), `Weak.*`/`Ephemeron.*` SATB barriers, and `Sys` helpers.
 mod obj_weak_ephem;
-pub(in crate::ffi) use obj_weak_ephem::{ensure_promoted_to_major, make_vect_from_raw};
+pub(in crate::ffi) use obj_weak_ephem::{
+    ensure_promoted_to_major, make_vect_from_raw, query_wall_clock_seconds,
+};
 
 use major_and_finalisers::{dispatch_gc_cycle_and_finaliser_prim, dispatch_gc_stats_prim};
 use obj_weak_ephem::{

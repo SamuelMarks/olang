@@ -406,7 +406,10 @@ pub(super) fn numeric_prims_ieee_conversions_and_boxed_intrinsics_covered() -> O
     let (m_sub, e_sub) = eval_frexp(f64::MIN_POSITIVE * 0.25);
     check(
         eval_erf(0.0).abs() < 1e-12
+            && eval_erf(-1.5) < 0.0
             && (eval_erfc(0.0) - 1.0).abs() < 1e-12
+            && eval_erfc(-1.5) > 1.0
+            && eval_erfc(f64::NAN).is_nan()
             && eval_frexp(0.0) == (0.0, 0)
             && eval_frexp(f64::INFINITY).1 == 0
             && m_sub >= 0.5
@@ -592,7 +595,7 @@ pub(super) fn sys_filesystem_channels_64_marshal_io_and_bigarray_provenance() ->
     })?;
 
     check(
-        call_prim("caml_sys_system_command", &[mk_str("true")]) == tag_int(0),
+        call_prim("caml_sys_system_command", &[mk_str("exit 0")]) == tag_int(0),
         "caml_sys_system_command",
     )?;
     let _ = call_prim("caml_sys_enable_runtime_warnings", &[tag_int(1)]);
@@ -630,11 +633,13 @@ pub(super) fn exercise_channel_64_and_marshal_io(path_s: i64) -> OlangResult<()>
         "caml_sys_open",
         &[path_s, build_flag_list(&[4, 3, 1]), tag_int(0)],
     );
+    let expected_default_bin = tag_int(i64::from(!cfg!(windows)));
     check(
-        call_prim("caml_ml_is_binary_mode", &[wfd]) == tag_int(1)
+        call_prim("caml_ml_is_binary_mode", &[wfd]) == expected_default_bin
             && call_prim("caml_ml_is_buffered", &[wfd]) == tag_int(1),
         "channel default attrs",
     )?;
+    let _ = call_prim("caml_ml_set_binary_mode", &[wfd, tag_int(1)]);
     let _ = call_prim("caml_ml_set_buffered", &[wfd, tag_int(0)]);
     let _ = call_prim("caml_ml_output_char", &[wfd, tag_int(65)]);
     // SAFETY: Boxing 64-bit seek offset `0` and invoking `caml_output_value`.

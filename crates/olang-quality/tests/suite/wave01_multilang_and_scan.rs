@@ -8,9 +8,11 @@ use std::path::Path;
 use std::process::Command;
 
 use olang_error::{OlangError, OlangResult};
+#[cfg(unix)]
+use olang_ports::process::OSProcessRunner;
 use olang_ports::{
     fs::{FsPort, InMemoryFs, StdFs},
-    process::{CommandOutput, OSProcessRunner, RecordedProcessRunner},
+    process::{CommandOutput, CommandSpec, ProcessPort, RecordedProcessRunner},
 };
 use olang_quality::{
     audit_cli::{OlangAuditCommand, execute_olang_audit},
@@ -642,7 +644,31 @@ fn shell_coverage_engine_verifies_100_percent_real_and_synthetic() -> OlangResul
     )
 }
 
-/// Runs `run_workspace_shell_coverage` on real `benchmarks/run_benchmarks.sh` (`100.00%`) and failing subprocess doubles.
+/// Deterministic [`ProcessPort`] double writing all instrumented shell probe IDs into `OLANG_SH_COV_LOG`.
+#[derive(Debug)]
+struct SyntheticShellTraceRunner<'a> {
+    /// Virtual filesystem receiving `OLANG_SH_COV_LOG` trace lines.
+    fs: &'a InMemoryFs,
+    /// Trace lines emitted on `run_command`.
+    trace_payload: String,
+}
+
+impl ProcessPort for SyntheticShellTraceRunner<'_> {
+    fn run_command(&self, spec: &CommandSpec) -> OlangResult<CommandOutput> {
+        if let Some(log_p) = spec.env.get("OLANG_SH_COV_LOG") {
+            self.fs
+                .write_bytes(Path::new(log_p), self.trace_payload.as_bytes())?;
+        }
+        Ok(CommandOutput {
+            exit_code: ProcessExitCode::new(0),
+            raw_stdout: Vec::new(),
+            raw_stderr: Vec::new(),
+            duration_ms: 1,
+        })
+    }
+}
+
+/// Runs `run_workspace_shell_coverage` on real `benchmarks/run_benchmarks.sh` (`100.00%`), cross-OS virtual full-coverage scripts, and failing subprocess doubles.
 ///
 /// # Errors
 /// Returns [`OlangError`] on unexpected test outcomes.
@@ -650,27 +676,73 @@ fn shell_coverage_engine_verifies_100_percent_real_and_synthetic() -> OlangResul
 fn real_workspace_shell_coverage_and_subprocess_failure_branch() -> OlangResult<()> {
     let vfs = InMemoryFs::new();
 
-    // Execute REAL workspace `benchmarks/run_benchmarks.sh` + `benchmarks/test_run_benchmarks.sh` at 100.00%!
-    let sb = SandboxDirPath::from_temp_dir().join_indexed_subdir("olang_sh_cov_real", 1);
-    let work_dir = sb.as_path().join("work");
-    let out_json = sb.as_path().join("shell-cov.json");
-    StdFs.create_dir_all(&work_dir)?;
-    let real_sh_rep = run_workspace_shell_coverage(
-        repo_root_path()?,
-        &work_dir,
-        &out_json,
-        Path::new("/bin/sh"),
-        &StdFs,
-        &OSProcessRunner,
+    #[cfg(unix)]
+    {
+        // Execute REAL workspace `benchmarks/run_benchmarks.sh` + `benchmarks/test_run_benchmarks.sh` at 100.00%!
+        let sb = SandboxDirPath::from_temp_dir().join_indexed_subdir("olang_sh_cov_real", 1);
+        let work_dir = sb.as_path().join("work");
+        let out_json = sb.as_path().join("shell-cov.json");
+        StdFs.create_dir_all(&work_dir)?;
+        let real_sh_rep = run_workspace_shell_coverage(
+            repo_root_path()?,
+            &work_dir,
+            &out_json,
+            Path::new("/bin/sh"),
+            &StdFs,
+            &OSProcessRunner,
+        )?;
+        let verified_from_disk = audit_shell_cov_json(&out_json, &StdFs)?;
+        StdFs.remove_dir_all(sb.as_path())?;
+        ensure_ok(
+            real_sh_rep == verified_from_disk
+                && real_sh_rep.covered_functions >= 8
+                && real_sh_rep.covered_branches >= 20,
+            "real workspace benchmarks/run_benchmarks.sh achieves 100.00% function/line/branch coverage",
+        )?;
+    }
+
+    // Cross-platform 100.00% virtual `run_workspace_shell_coverage` covering all FN/LN/BR hit branches on Windows & POSIX:
+    let sim_sh = "#!/bin/sh\nset -eu\nrun_it() {\n    if [ \"$1\" = a ]; then\n        true\n    else\n        true\n    fi\n}\n";
+    let sim_inst = instrument_shell_script("benchmarks/run_benchmarks.sh", sim_sh);
+    let mut all_hits = String::new();
+    for probe in sim_inst
+        .function_probes
+        .iter()
+        .chain(sim_inst.line_probes.iter())
+        .chain(sim_inst.branch_probes.iter())
+    {
+        all_hits.push_str(probe);
+        all_hits.push('\n');
+    }
+    let ok_fs = InMemoryFs::new();
+    ok_fs.write_bytes(
+        Path::new("/r_ok/benchmarks/run_benchmarks.sh"),
+        sim_sh.as_bytes(),
     )?;
-    let verified_from_disk = audit_shell_cov_json(&out_json, &StdFs)?;
-    StdFs.remove_dir_all(sb.as_path())?;
+    ok_fs.write_bytes(
+        Path::new("/r_ok/benchmarks/test_run_benchmarks.sh"),
+        b"#!/bin/sh\nset -eu\n:\n",
+    )?;
+    let ok_runner = SyntheticShellTraceRunner {
+        fs: &ok_fs,
+        trace_payload: all_hits,
+    };
+    let sim_out_json = Path::new("/r_ok/target/shell-cov.json");
+    let sim_rep = run_workspace_shell_coverage(
+        Path::new("/r_ok"),
+        Path::new("/r_ok/target/work"),
+        sim_out_json,
+        Path::new("/bin/sh"),
+        &ok_fs,
+        &ok_runner,
+    )?;
+    let sim_from_vfs = audit_shell_cov_json(sim_out_json, &ok_fs)?;
     ensure_ok(
-        real_sh_rep == verified_from_disk
-            && real_sh_rep.covered_functions >= 8
-            && real_sh_rep.covered_branches >= 20
+        sim_rep == sim_from_vfs
+            && sim_rep.covered_functions == 1
+            && sim_rep.covered_branches == 2
             && audit_shell_cov_json(Path::new("/missing_sh.json"), &vfs).is_err(),
-        "real workspace benchmarks/run_benchmarks.sh achieves 100.00% function/line/branch coverage",
+        "virtual workspace shell coverage achieves 100.00% function/line/branch coverage",
     )?;
 
     // Exercise failing test_*.sh subprocess branch in `run_workspace_shell_coverage`:

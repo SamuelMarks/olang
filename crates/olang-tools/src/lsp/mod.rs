@@ -314,7 +314,7 @@ fn resolve_merlin_dir(base_dir: &Path, raw_dir: &str) -> PathBuf {
         return base_dir.to_path_buf();
     }
     let p = Path::new(unquoted);
-    if p.is_absolute() {
+    if p.has_root() {
         p.to_path_buf()
     } else {
         base_dir.join(p)

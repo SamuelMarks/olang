@@ -17,8 +17,10 @@ use olang_ports::mmap::{
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 use std::time::Instant;
 
 /// `OSEC-2026-25` / `OSEC-2026-26` ring view validation, frame decoding, and multi-domain cursor hub.
@@ -56,11 +58,22 @@ pub fn set_global_runtime_events_status_flag(status: RingStatus) {
 ///
 /// # Returns
 /// Monotonic elapsed nanoseconds since first `Runtime_events` clock query (`>= 1`).
+#[cfg(not(all(target_family = "wasm", target_os = "unknown")))]
 #[must_use]
 pub fn monotonic_now_ns() -> u64 {
     static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
     let elapsed = PROCESS_EPOCH.get_or_init(Instant::now).elapsed().as_nanos();
     u64::try_from(elapsed).unwrap_or(u64::MAX).max(1)
+}
+
+/// Returns a monotonically non-decreasing nanosecond timestamp via the freestanding Wasm host I/O port (`>= 1`).
+///
+/// # Returns
+/// Host-reported monotonic nanoseconds (`>= 1`).
+#[cfg(all(target_family = "wasm", target_os = "unknown"))]
+#[must_use]
+pub fn monotonic_now_ns() -> u64 {
+    crate::ports::active_wasm_host_io_port().map_or(1, |io| io.clock_nanos().max(1))
 }
 
 /// 64-bit little-endian file magic identifying an OCaml 5 / `olang` `<pid>.events` ring-directory image (`"OLANGEV5"`).

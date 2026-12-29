@@ -753,15 +753,41 @@ pub(super) fn c11_compiler_validates_all_43_caml_headers_cleanly() -> OlangResul
         std::env::temp_dir().join(format!("olang_phase2d_all_43_headers_test_{pid}.o"));
     std::fs::write(&c_src_path, C11_ALL_43_HEADERS_SMOKE_SRC)
         .map_err(|e| OlangError::io(&c_src_path, e))?;
-    let status = std::process::Command::new("cc")
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
-        .arg(&include_dir)
-        .arg("-c")
-        .arg(&c_src_path)
-        .arg("-o")
-        .arg(&c_obj_path)
-        .status()
-        .map_err(|e| OlangError::io(&c_src_path, e))?;
+    let status = {
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("cc")
+                .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
+                .arg(&include_dir)
+                .arg("-c")
+                .arg(&c_src_path)
+                .arg("-o")
+                .arg(&c_obj_path)
+                .status()
+                .map_err(|e| OlangError::io(&c_src_path, e))?
+        }
+        #[cfg(windows)]
+        {
+            let use_cl = std::process::Command::new("cl.exe").output().is_ok();
+            let compiler = if use_cl { "cl.exe" } else { "clang-cl.exe" };
+            let mut fo_arg = std::ffi::OsString::from("/Fo:");
+            fo_arg.push(&c_obj_path);
+            let mut cmd = std::process::Command::new(compiler);
+            if !use_cl {
+                #[cfg(target_arch = "aarch64")]
+                cmd.arg("--target=aarch64-pc-windows-msvc");
+                #[cfg(target_arch = "x86_64")]
+                cmd.arg("--target=x86_64-pc-windows-msvc");
+            }
+            cmd.args(["/nologo", "/std:c11", "/W3", "/WX", "/TC", "/I"])
+                .arg(&include_dir)
+                .arg("/c")
+                .arg(&c_src_path)
+                .arg(fo_arg)
+                .status()
+                .map_err(|e| OlangError::io(&c_src_path, e))?
+        }
+    };
     let _ = std::fs::remove_file(&c_src_path);
     let _ = std::fs::remove_file(&c_obj_path);
     ensure(

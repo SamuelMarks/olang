@@ -823,9 +823,11 @@ fn wasm_target_mode_and_wasmtime_discovery_cover_all_branches() -> OlangResult<(
     env.insert(String::from("USERPROFILE"), String::from("/user_dir"));
     env.insert(String::from("PATH"), joined_path);
     check(
-        discover_wasmtime_binary(&fs, &env)
-            .err()
-            .is_some_and(|e| e.to_string().contains("/home_dir/.wasmtime/bin")),
+        discover_wasmtime_binary(&fs, &env).err().is_some_and(|e| {
+            e.to_string()
+                .replace('\\', "/")
+                .contains("/home_dir/.wasmtime/bin")
+        }),
         "discover_wasmtime_binary reports searched dirs",
     )?;
 

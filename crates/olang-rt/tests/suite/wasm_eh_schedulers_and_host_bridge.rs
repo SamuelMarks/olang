@@ -683,6 +683,8 @@ fn exercise_wasm_host_io_bridge() -> OlangResult<()> {
     set_wasm_host_io_override(Some(SimulatedWasmHostIo::vtable()));
     let out_ch = call_prim("caml_ml_open_descriptor_out", &[ti(1)]);
     let err_ch = call_prim("caml_ml_open_descriptor_out", &[ti(2)]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[out_ch, ti(1)]);
+    let _ = call_prim("caml_ml_set_binary_mode", &[err_ch, ti(1)]);
     let msg_out = mk_str("out_line\n");
     let msg_err = mk_str("err_line\n");
     let _ = call_prim("caml_ml_output", &[out_ch, msg_out, ti(0), ti(9)]);
