@@ -111,9 +111,13 @@ fn phase_m5_msvc_toolchain_discovery_and_selection_covered() -> OlangResult<()> 
     let riscv = TargetTriple::new("riscv64gc-unknown-linux-gnu")?;
     check(
         MsvcTargetArch::from_triple(&riscv).is_err()
+            && MsvcTargetArch::X64.vswhere_component_id()
+                == "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+            && MsvcTargetArch::Arm64.vswhere_component_id()
+                == "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
             && split_env_path_list(r"C:\a;D:\b").len() == 2
             && split_env_path_list("/a:/b").len() == 2,
-        "MsvcTargetArch unsupported arch rejected and split_env_path_list handles Win/POSIX",
+        "MsvcTargetArch unsupported arch rejected, vswhere component IDs match, and split_env_path_list handles Win/POSIX",
     )?;
 
     let vfs = InMemoryFs::new();

@@ -346,7 +346,8 @@ pub unsafe fn arch_try_call(
     }
 }
 
-/// Naked Windows `ARM64` `try_call` helper (`16`-byte stack frame) preserving `TEB` (`x18`) stack bounds.
+/// Naked Windows `ARM64` SEH-annotated `try_call` helper (`32`-byte frame) preserving `TEB` (`x18`)
+/// stack bounds while keeping `.pdata`/`.xdata` unwind metadata exact across `ntdll!RtlVirtualUnwind`.
 ///
 /// # Arguments
 /// * `jmp_ctx` - Non-null writable [`MachineContext`] storing the unwind landing pad.
@@ -360,6 +361,7 @@ pub unsafe fn arch_try_call(
 /// # Safety
 /// Caller must ensure `jmp_ctx` and `out_payload` remain valid and pinned until `body` returns or unwinds.
 #[cfg(all(target_arch = "aarch64", windows))]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
 #[unsafe(naked)]
 unsafe extern "C" fn olang_rt_raw_win_arm64_try_call(
     jmp_ctx: *mut MachineContext,
@@ -368,14 +370,20 @@ unsafe extern "C" fn olang_rt_raw_win_arm64_try_call(
     out_payload: *mut u64,
 ) -> u64 {
     core::arch::naked_asm!(
-        "sub sp, sp, #16",
-        "str x3, [sp, #0]",
+        ".seh_proc olang_rt_raw_win_arm64_try_call",
+        "stp x29, x30, [sp, #-32]!",
+        ".seh_save_fplr_x 32",
+        "mov x29, sp",
+        ".seh_set_fp",
+        ".seh_endprologue",
+        "str x3, [sp, #16]",
         "stp x19, x20, [x0, #0]",
         "stp x21, x22, [x0, #16]",
         "stp x23, x24, [x0, #32]",
         "stp x25, x26, [x0, #48]",
         "stp x27, x28, [x0, #64]",
-        "stp x29, x30, [x0, #80]",
+        "ldp x9,  x10, [sp, #0]",
+        "stp x9,  x10, [x0, #80]",
         "stp d8,  d9,  [x0, #96]",
         "stp d10, d11, [x0, #112]",
         "stp d12, d13, [x0, #128]",
@@ -387,22 +395,26 @@ unsafe extern "C" fn olang_rt_raw_win_arm64_try_call(
         "stp x9,  x10, [x0, #240]",
         "ldr x9,  [x18, #0x1478]",
         "str x9,  [x0, #256]",
-        "mov x19, x0",
         "mov x9, x1",
         "mov x0, x2",
         "blr x9",
-        "ldr x9, [sp, #0]",
+        "ldr x9, [sp, #16]",
         "str x0, [x9, #0]",
         "mov x0, #0",
-        "ldp x29, x30, [x19, #80]",
-        "ldp x19, x20, [x19, #0]",
-        "add sp, sp, #16",
+        ".seh_startepilogue",
+        "ldp x29, x30, [sp], #32",
+        ".seh_save_fplr_x 32",
+        ".seh_endepilogue",
         "ret",
         "3:",
-        "ldr x9, [sp, #0]",
+        "ldr x9, [sp, #16]",
         "str x1, [x9, #0]",
-        "add sp, sp, #16",
+        ".seh_startepilogue",
+        "ldp x29, x30, [sp], #32",
+        ".seh_save_fplr_x 32",
+        ".seh_endepilogue",
         "ret",
+        ".seh_endproc",
     );
 }
 

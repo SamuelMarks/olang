@@ -399,6 +399,36 @@ unsafe extern "C" {
     fn _setmode(fd: i32, mode: i32) -> i32;
 }
 
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    /// Queries the Win32 device type (`FILE_TYPE_DISK = 1`, `FILE_TYPE_CHAR = 2`, `FILE_TYPE_PIPE = 3`) of `h_file`.
+    fn GetFileType(h_file: *mut core::ffi::c_void) -> u32;
+}
+
+/// Seeks a host [`File`] to absolute byte offset `pos`, rejecting non-disk Win32 handles
+/// (`FILE_TYPE_PIPE` / `FILE_TYPE_CHAR`) with `ESPIPE` parity matching UCRT `_lseeki64` and OCaml 5.5.
+///
+/// # Arguments
+/// * `file` - Mutable host [`File`] handle.
+/// * `pos` - Non-negative byte offset from start of file.
+///
+/// # Returns
+/// `true` when `file` is a seekable disk file and `SeekFrom::Start(pos)` succeeded, else `false`.
+fn seek_host_file_to_start(file: &mut File, pos: u64) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle as _;
+        /// Win32 `GetFileType` return constant for seekable disk files (`FILE_TYPE_DISK`).
+        const WIN32_FILE_TYPE_DISK: u32 = 0x0001;
+        // SAFETY: `file.as_raw_handle()` is a live owned Win32 handle for the duration of `&mut File`.
+        if unsafe { GetFileType(file.as_raw_handle()) } != WIN32_FILE_TYPE_DISK {
+            return false;
+        }
+    }
+    file.seek(SeekFrom::Start(pos)).is_ok()
+}
+
 /// Overrides the [`ChannelTranslationMode`] of open channel `ch_id` directly (used by cross-OS CRLF tests).
 ///
 /// # Arguments
@@ -943,7 +973,7 @@ fn dispatch_file_seek_prim(prim: &str, params: &[i64]) -> i64 {
                 c.read_pos = 0;
                 c.file
                     .as_mut()
-                    .is_none_or(|f| f.seek(SeekFrom::Start(pos)).is_ok())
+                    .is_none_or(|f| seek_host_file_to_start(f, pos))
             })
             .unwrap_or(true);
             if !ok {

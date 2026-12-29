@@ -1056,7 +1056,7 @@ fn exercise_pipe_seek_and_sys_close_edges(closed_oc: i64) -> OlangResult<()> {
         let pipe_name = format!(r"\\.\pipe\olang_seek_cov_{}", std::process::id());
         let mut wide: Vec<u16> = pipe_name.encode_utf16().collect();
         wide.push(0);
-        // SAFETY: Creating a local 1-instance duplex named pipe so `caml_sys_open` connects and `SetFilePointerEx` fails on `caml_ml_seek_in`.
+        // SAFETY: Creating a local 1-instance duplex named pipe so `caml_sys_open` connects and `GetFileType` rejects `caml_ml_seek_in`.
         let srv_handle =
             unsafe { CreateNamedPipeW(wide.as_ptr(), 3, 0, 1, 4096, 4096, 0, ptr::null()) };
         let pipe_s = mk_str(&pipe_name);
@@ -1064,7 +1064,7 @@ fn exercise_pipe_seek_and_sys_close_edges(closed_oc: i64) -> OlangResult<()> {
             "caml_sys_open",
             &[pipe_s, build_flag_list(&[0]), tag_int(0)],
         );
-        expect_raise("SetFilePointerEx fails on Win32 named pipe seek", || {
+        expect_raise("Win32 named pipe seek raises Sys_error", || {
             let _ = call_prim("caml_ml_seek_in", &[pipe_ch, tag_int(0)]);
         })?;
         let _ = call_prim("caml_ml_close_channel", &[pipe_ch]);

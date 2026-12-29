@@ -4,7 +4,9 @@
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::Win64VirtualUnwindCursor;
 #[cfg(all(windows, target_arch = "aarch64"))]
-use super::win64_pe_unwind::win_arm64_unwind;
+use super::WinArm64VirtualUnwindCursor;
+#[cfg(all(windows, target_arch = "aarch64"))]
+use super::win64_pe_unwind::win_arm64_ntdll;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use super::win64_pe_unwind::win64_ntdll;
 use super::{FrameSlotContext, FrametableRegistry};
@@ -567,9 +569,13 @@ pub unsafe fn unwind_host_stack_pcs(
     }
     #[cfg(all(windows, target_arch = "aarch64"))]
     // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
-    if let Some(mut cur) =
-        unsafe { win_arm64_unwind::WinArm64VirtualUnwindCursor::try_from_range(low_sp, stack_top) }
-    {
+    if let Some(mut cur) = unsafe {
+        WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+            low_sp,
+            stack_top,
+            win_arm64_ntdll::host_backend(),
+        )
+    } {
         pcs.extend(
             core::iter::from_fn(|| cur.next_frame())
                 .take(max_frames)
@@ -808,8 +814,10 @@ impl FrametableRegistry {
                 {
                     // SAFETY: `[low_sp .. stack_top)` is a pinned native/fiber stack on Windows ARM64.
                     if let Some(mut win_cur) = unsafe {
-                        win_arm64_unwind::WinArm64VirtualUnwindCursor::try_from_range(
-                            low_sp, stack_top,
+                        WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                            low_sp,
+                            stack_top,
+                            win_arm64_ntdll::host_backend(),
                         )
                     } {
                         // SAFETY: `win_cur` yields frames within pinned `[low_sp .. stack_top)`.

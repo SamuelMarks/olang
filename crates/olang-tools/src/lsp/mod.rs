@@ -539,7 +539,8 @@ pub fn switch_impl_intf_uri(uri: &str) -> String {
     format!("{uri}.mli")
 }
 
-/// Converts a `file://` URI into a local [`PathBuf`].
+/// Converts a `file://` URI into a local [`PathBuf`], normalizing Windows drive-letter URIs
+/// (`file:///C:/...`, `file:///c%3A/...`, and `file:///c%3a/...`).
 ///
 /// # Arguments
 /// * `uri` - Document URI.
@@ -549,6 +550,21 @@ pub fn switch_impl_intf_uri(uri: &str) -> String {
 #[must_use]
 pub fn uri_to_path(uri: &str) -> PathBuf {
     let stripped = uri.strip_prefix("file://").unwrap_or(uri);
+    let mut chars = stripped.chars();
+    if chars.next() == Some('/')
+        && let Some(drive) = chars.next().filter(char::is_ascii_alphabetic)
+    {
+        let tail = chars.as_str();
+        if let Some(rest) = tail.strip_prefix(':') {
+            return PathBuf::from(format!("{drive}:{rest}"));
+        }
+        if let Some(rest) = tail
+            .strip_prefix("%3A")
+            .or_else(|| tail.strip_prefix("%3a"))
+        {
+            return PathBuf::from(format!("{drive}:{rest}"));
+        }
+    }
     PathBuf::from(stripped)
 }
 

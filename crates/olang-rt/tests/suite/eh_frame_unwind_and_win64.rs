@@ -623,6 +623,49 @@ const fn make_fake_win64_backend() -> olang_rt::gc_minor::Win64UnwindBackend {
     }
 }
 
+/// Exercises paused Win64 Frame-0 leaf (`raw_switch_stacks` without `.pdata`) `[RSP]` return-address unwinding.
+///
+/// # Errors
+/// Returns [`OlangError`] if Frame-0 leaf `[RSP]` unwinding fails to recover the caller frame.
+fn verify_win64_leaf_frame0_unwind() -> OlangResult<()> {
+    use olang_rt::arch::{
+        MachineContext, record_paused_context_for_sp, remove_paused_context_for_sp,
+    };
+    use olang_rt::gc_minor::Win64VirtualUnwindCursor;
+
+    let mut leaf_stk = [0_u64; 8];
+    if let Some(s0) = leaf_stk.first_mut() {
+        *s0 = 0x50_1001;
+    }
+    let leaf_low = leaf_stk.as_ptr().expose_provenance();
+    let leaf_high = leaf_low.saturating_add(size_of_val(&leaf_stk));
+    let leaf_mc = MachineContext::from_pc_sp_fp_lr_for_arch(
+        StackMapArch::X86_64Win64,
+        0x1234,
+        leaf_low,
+        0,
+        0,
+    );
+    record_paused_context_for_sp(leaf_low, leaf_mc);
+    // SAFETY: `[leaf_low .. leaf_high)` lies inside `leaf_stk`.
+    let leaf_cur_opt = unsafe {
+        Win64VirtualUnwindCursor::try_from_range_with_backend(
+            leaf_low,
+            leaf_high,
+            make_fake_win64_backend(),
+        )
+    };
+    remove_paused_context_for_sp(leaf_low);
+    check(
+        leaf_cur_opt.is_some_and(|mut lc| {
+            lc.next_frame().is_some_and(|f| {
+                f.return_pc == 0x50_1001 && f.call_sp == leaf_low.saturating_add(8)
+            })
+        }),
+        "Win64VirtualUnwindCursor unwinds Frame-0 leaf [RSP] return address when .pdata is absent",
+    )
+}
+
 /// Exercises paused-fiber [`MachineContext`](olang_rt::arch::MachineContext) seeding and
 /// [`Win64VirtualUnwindCursor::seeded_with_backend`](olang_rt::gc_minor::Win64VirtualUnwindCursor::seeded_with_backend)
 /// termination branches.
@@ -677,6 +720,7 @@ fn verify_win64_paused_and_seeded_guards(low: usize, high: usize) -> OlangResult
             && f3.is_none(),
         "paused-fiber Win64VirtualUnwindCursor walks caller frames, unregistered stop, and idempotent finish",
     )?;
+    verify_win64_leaf_frame0_unwind()?;
 
     let sp_mid = u64::try_from(low.saturating_add(16)).unwrap_or(0);
     let sp_end = u64::try_from(high).unwrap_or(0);
@@ -758,6 +802,12 @@ fn win64_virtual_unwind_cursor_covers_all_branches() -> OlangResult<()> {
                     base.saturating_add(200 * 1024 * 1024),
                     make_fake_win64_backend(),
                 )
+                .is_none()
+                && Win64VirtualUnwindCursor::try_from_range_with_backend(
+                    base.saturating_add(128 * 1024),
+                    base.saturating_add(192 * 1024),
+                    make_fake_win64_backend(),
+                )
                 .is_none(),
             "capture range guards reject out-of-bounds spans",
         )?;
@@ -796,5 +846,382 @@ fn win64_virtual_unwind_cursor_covers_all_branches() -> OlangResult<()> {
         )?;
     }
 
-    verify_win64_paused_and_seeded_guards(low, high)
+    verify_win64_paused_and_seeded_guards(low, high)?;
+    verify_win_arm64_virtual_unwind_cursor_all_branches()
+}
+
+/// Static `.pdata` fixture entry returned by [`fake_win_arm64_lookup`] for registered test PCs.
+static FAKE_WIN_ARM64_PDATA_ENTRY: olang_rt::gc_minor::PeRuntimeFunctionArm64 =
+    olang_rt::gc_minor::PeRuntimeFunctionArm64 {
+        begin_address: 0x1000,
+        unwind_data: 0x2000,
+    };
+
+/// Deterministic Windows `ARM64` `.pdata` lookup double resolving PCs in `0x70_1000 ..= 0x70_1060`.
+///
+/// # Arguments
+/// * `control_pc` - Candidate lookup PC.
+/// * `image_base` - Output image base pointer.
+///
+/// # Returns
+/// Pointer to [`FAKE_WIN_ARM64_PDATA_ENTRY`] for `0x70_1000 ..= 0x70_1060`, else `NULL`.
+///
+/// # Safety
+/// `image_base` must point to a valid writable `u64` slot whenever `control_pc` is in range.
+unsafe fn fake_win_arm64_lookup(
+    control_pc: u64,
+    image_base: *mut u64,
+) -> *const olang_rt::gc_minor::PeRuntimeFunctionArm64 {
+    if (0x70_1000..=0x70_1060).contains(&control_pc) {
+        // SAFETY: Caller passes a valid `image_base` output slot.
+        unsafe {
+            *image_base = 0x70_0000;
+        }
+        &raw const FAKE_WIN_ARM64_PDATA_ENTRY
+    } else {
+        core::ptr::null()
+    }
+}
+
+/// Deterministic Windows `ARM64` `RtlVirtualUnwind` double exercising every step and guard branch.
+///
+/// # Arguments
+/// * `_image_base` - Simulated module image base.
+/// * `control_pc` - Current lookup PC (`cur_pc` on Frame 0, `return_pc - 4` on caller frames).
+/// * `_fn_entry` - Simulated `.pdata` entry.
+/// * `ctx` - Mutable [`olang_rt::gc_minor::WinArm64UnwindContext`] updated to the simulated caller frame.
+/// * `nv_ptrs` - Mutable [`olang_rt::gc_minor::WinArm64NonvolatileContextPointers`] receiving CSR spill addresses.
+///
+/// # Safety
+/// `ctx` and `nv_ptrs` must be non-null, properly aligned, and uniquely borrowed for the call duration.
+unsafe fn fake_win_arm64_unwind(
+    _image_base: u64,
+    control_pc: u64,
+    _fn_entry: *const olang_rt::gc_minor::PeRuntimeFunctionArm64,
+    ctx: *mut olang_rt::gc_minor::WinArm64UnwindContext,
+    nv_ptrs: *mut olang_rt::gc_minor::WinArm64NonvolatileContextPointers,
+) {
+    // SAFETY: Caller supplies valid `ctx` and `nv_ptrs` pointers.
+    let (ctx_ref, nv_ref) = unsafe { (&mut *ctx, &mut *nv_ptrs) };
+    let cur_sp = ctx_ref.sp;
+    match control_pc {
+        0x70_1000 => {
+            // 0-byte `.pdata` frame advancing `pc` while keeping `sp == cur_sp` (exercises `next_sp == cur_sp && pc != cur_pc`):
+            ctx_ref.pc = 0x70_1014;
+        }
+        0x70_1010 => {
+            ctx_ref.sp = cur_sp.saturating_add(16);
+            ctx_ref.fp = cur_sp.saturating_add(24);
+            ctx_ref.pc = 0x70_1024;
+            let spill_ptr =
+                core::ptr::without_provenance_mut::<u64>(usize::try_from(cur_sp).unwrap_or(0));
+            let [slot_x19, ..] = &mut nv_ref.integer_context;
+            *slot_x19 = spill_ptr;
+        }
+        0x70_1020 => {
+            ctx_ref.sp = cur_sp.saturating_add(16);
+            ctx_ref.pc = 0x70_9999;
+        }
+        0x70_1030 => {
+            ctx_ref.pc = 0;
+        }
+        0x70_1040 => {
+            ctx_ref.sp = cur_sp.saturating_sub(64);
+            ctx_ref.pc = 0x70_1024;
+        }
+        0x70_1050 | 0x70_1054 => {
+            // Stalled `next_sp == cur_sp && next_pc == cur_pc`:
+            ctx_ref.pc = 0x70_1054;
+        }
+        _ => {
+            ctx_ref.sp = cur_sp.saturating_add(4096);
+            ctx_ref.pc = 0x70_1024;
+        }
+    }
+}
+
+/// Simulated `Sp` returned by [`fake_win_arm64_capture`].
+static FAKE_WIN_ARM64_CAPTURE_SP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Simulated `Pc` returned by [`fake_win_arm64_capture`].
+static FAKE_WIN_ARM64_CAPTURE_PC: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Simulated `Lr` returned by [`fake_win_arm64_capture`].
+static FAKE_WIN_ARM64_CAPTURE_LR: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Deterministic Windows `ARM64` `RtlCaptureContext` double populating `Sp`, `Pc`, and `Lr`.
+///
+/// # Arguments
+/// * `ctx` - Mutable [`olang_rt::gc_minor::WinArm64UnwindContext`] receiving simulated live registers.
+///
+/// # Safety
+/// `ctx` must be a valid non-null writable pointer.
+unsafe extern "system" fn fake_win_arm64_capture(
+    ctx: *mut olang_rt::gc_minor::WinArm64UnwindContext,
+) {
+    // SAFETY: Caller supplies a valid writable `WinArm64UnwindContext`.
+    let ctx_ref = unsafe { &mut *ctx };
+    ctx_ref.sp = FAKE_WIN_ARM64_CAPTURE_SP.load(std::sync::atomic::Ordering::Relaxed);
+    ctx_ref.pc = FAKE_WIN_ARM64_CAPTURE_PC.load(std::sync::atomic::Ordering::Relaxed);
+    ctx_ref.lr = FAKE_WIN_ARM64_CAPTURE_LR.load(std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Constructs a simulated [`olang_rt::gc_minor::WinArm64UnwindBackend`].
+///
+/// # Returns
+/// Simulated [`olang_rt::gc_minor::WinArm64UnwindBackend`].
+const fn make_fake_win_arm64_backend() -> olang_rt::gc_minor::WinArm64UnwindBackend {
+    olang_rt::gc_minor::WinArm64UnwindBackend {
+        capture_fn: fake_win_arm64_capture,
+        lookup_fn: fake_win_arm64_lookup,
+        virtual_unwind_fn: fake_win_arm64_unwind,
+    }
+}
+
+/// Exercises live-capture range guards and multi-step `.pdata` anchoring in
+/// [`olang_rt::gc_minor::WinArm64VirtualUnwindCursor`].
+///
+/// # Arguments
+/// * `base` - Base stack pointer simulated by [`fake_win_arm64_capture`].
+/// * `low` - Lower requested stack bound inside `live_stk`.
+/// * `high` - Upper requested stack bound inside `live_stk`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any Windows `ARM64` capture range or step guard deviates.
+fn verify_win_arm64_capture_and_range_guards(
+    base: usize,
+    low: usize,
+    high: usize,
+) -> OlangResult<()> {
+    use olang_rt::gc_minor::WinArm64VirtualUnwindCursor;
+    use std::sync::atomic::Ordering;
+
+    FAKE_WIN_ARM64_CAPTURE_SP.store(u64::try_from(base).unwrap_or(0), Ordering::Relaxed);
+    FAKE_WIN_ARM64_CAPTURE_PC.store(0x70_1000, Ordering::Relaxed);
+    FAKE_WIN_ARM64_CAPTURE_LR.store(0, Ordering::Relaxed);
+    // SAFETY: `live_stk` bounds and synthetic rejection bounds are validated before any dereference.
+    unsafe {
+        check(
+            WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                base.saturating_sub(16),
+                high,
+                make_fake_win_arm64_backend(),
+            )
+            .is_none()
+                && WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                    low,
+                    low,
+                    make_fake_win_arm64_backend(),
+                )
+                .is_none()
+                && WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                    low,
+                    base.saturating_add(200 * 1024 * 1024),
+                    make_fake_win_arm64_backend(),
+                )
+                .is_none()
+                && WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                    base.saturating_add(128 * 1024),
+                    base.saturating_add(192 * 1024),
+                    make_fake_win_arm64_backend(),
+                )
+                .is_none(),
+            "WinArm64 capture range guards reject out-of-bounds and >64KiB spans",
+        )?;
+
+        for (bad_pc, bad_lr) in [
+            (0_u64, 0_u64),
+            (0x1234, 0),
+            (0x1234, 0x1234),
+            (0x1234, 0x5678),
+            (0x70_1030, 0),
+            (0x70_1040, 0),
+            (0x70_1054, 0),
+            (0x70_1060, 0),
+        ] {
+            FAKE_WIN_ARM64_CAPTURE_PC.store(bad_pc, Ordering::Relaxed);
+            FAKE_WIN_ARM64_CAPTURE_LR.store(bad_lr, Ordering::Relaxed);
+            check(
+                WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                    low,
+                    high,
+                    make_fake_win_arm64_backend(),
+                )
+                .is_none(),
+                "WinArm64 capture loop rejects zero/leaf-bad-lr/unregistered-frame1/non-monotonic/OOB frames",
+            )?;
+        }
+
+        FAKE_WIN_ARM64_CAPTURE_PC.store(0x70_1000, Ordering::Relaxed);
+        let Some(mut cap_cur) = WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+            low,
+            high,
+            make_fake_win_arm64_backend(),
+        ) else {
+            return check(
+                false,
+                "expected multi-step captured WinArm64VirtualUnwindCursor",
+            );
+        };
+        check(
+            cap_cur
+                .next_frame()
+                .is_some_and(|f| f.return_pc == 0x70_9999 && f.saved_csr_slots.len() == 1)
+                && cap_cur.next_frame().is_none()
+                && cap_cur.next_frame().is_none(),
+            "multi-step captured WinArm64VirtualUnwindCursor anchored and terminated",
+        )
+    }
+}
+
+/// Exercises paused-fiber Frame-0 leaf `LR` unwinding and seeded termination guards in
+/// [`olang_rt::gc_minor::WinArm64VirtualUnwindCursor`].
+///
+/// # Arguments
+/// * `low` - Lower requested stack bound inside `live_stk`.
+/// * `high` - Upper requested stack bound inside `live_stk`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any paused-fiber leaf or seeded termination guard deviates.
+fn verify_win_arm64_paused_leaf_and_seeded_guards(low: usize, high: usize) -> OlangResult<()> {
+    use olang_rt::arch::{
+        MachineContext, record_paused_context_with_ptr_for_sp, remove_paused_context_for_sp,
+    };
+    use olang_rt::gc_minor::WinArm64VirtualUnwindCursor;
+
+    let mut mc = MachineContext::from_pc_sp_fp_lr_for_arch(
+        StackMapArch::Aarch64,
+        0x1234,
+        low,
+        low.saturating_add(24),
+        0x70_1014,
+    );
+    record_paused_context_with_ptr_for_sp(low, mc, &raw mut mc);
+    // SAFETY: `[low .. high)` lies inside `live_stk` and `mc` remains pinned across unwinding.
+    let paused_arm_res = unsafe {
+        let bad_top = WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+            low,
+            low,
+            make_fake_win_arm64_backend(),
+        );
+        let good = WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+            low,
+            high,
+            make_fake_win_arm64_backend(),
+        );
+        (bad_top, good)
+    };
+    remove_paused_context_for_sp(low);
+    let (bad_arm, Some(mut arm_cur)) = paused_arm_res else {
+        return check(
+            false,
+            "expected paused-fiber leaf WinArm64VirtualUnwindCursor",
+        );
+    };
+    let af0 = arm_cur.next_frame();
+    let af1 = arm_cur.next_frame();
+    let af2 = arm_cur.next_frame();
+    check(
+        bad_arm.is_none()
+            && af0
+                .as_ref()
+                .is_some_and(|f| f.return_pc == 0x70_1024 && f.saved_csr_slots.len() == 11)
+            && af1.as_ref().is_some_and(|f| f.return_pc == 0x70_9999)
+            && af2.is_none(),
+        "paused-fiber leaf WinArm64VirtualUnwindCursor unwinds raw_switch_stacks LR into caller frames with 11 CSRs",
+    )?;
+
+    let sp_mid = u64::try_from(low.saturating_add(16)).unwrap_or(0);
+    let sp_end = u64::try_from(high).unwrap_or(0);
+    for mut edge_cur in [
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0,
+            sp_mid,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0x70_1014,
+            sp_end,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0x70_1034,
+            sp_mid,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0x70_1044,
+            sp_mid,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0x70_1054,
+            sp_mid,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0x70_1064,
+            sp_mid,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+    ] {
+        check(
+            edge_cur.next_frame().is_some()
+                && edge_cur.next_frame().is_none()
+                && edge_cur.next_frame().is_none(),
+            "WinArm64VirtualUnwindCursor seeded guard termination branch",
+        )?;
+    }
+    Ok(())
+}
+
+/// Exercises every branch of [`olang_rt::gc_minor::WinArm64VirtualUnwindCursor`], including
+/// paused-fiber Frame-0 leaf (`raw_switch_stacks` without `.pdata`) `LR` unwinding across all hosts.
+///
+/// # Errors
+/// Returns [`OlangError`] if any Windows `ARM64` cursor step or termination branch deviates.
+fn verify_win_arm64_virtual_unwind_cursor_all_branches() -> OlangResult<()> {
+    use olang_rt::gc_minor::{WinArm64NonvolatileContextPointers, WinArm64VirtualUnwindCursor};
+
+    check(
+        WinArm64NonvolatileContextPointers::seed_from_paused_arm64_mc_addr(Some(0))
+            .integer_context
+            .iter()
+            .all(|p| p.is_null()),
+        "seed_from_paused_arm64_mc_addr(Some(0)) leaves pointers null",
+    )?;
+
+    let live_stk = [0_u64; 12];
+    let base = live_stk.as_ptr().expose_provenance();
+    let low = base.saturating_add(16);
+    let high = base.saturating_add(size_of_val(&live_stk));
+    verify_win_arm64_capture_and_range_guards(base, low, high)?;
+    verify_win_arm64_paused_leaf_and_seeded_guards(low, high)?;
+
+    // 0-byte `.pdata` step inside `next_frame` (`next_sp == prev_sp && next_pc != control_pc`):
+    let sp_mid = u64::try_from(low.saturating_add(16)).unwrap_or(0);
+    let mut zero_frame_cur = WinArm64VirtualUnwindCursor::seeded_with_backend(
+        0x70_1004,
+        sp_mid,
+        (low, high),
+        make_fake_win_arm64_backend(),
+    );
+    check(
+        zero_frame_cur
+            .next_frame()
+            .is_some_and(|f| f.return_pc == 0x70_1004)
+            && zero_frame_cur
+                .next_frame()
+                .is_some_and(|f| f.return_pc == 0x70_1014),
+        "WinArm64VirtualUnwindCursor::next_frame advances 0-byte .pdata frame when PC changes",
+    )
 }

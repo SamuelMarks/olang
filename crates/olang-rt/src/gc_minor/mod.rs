@@ -35,8 +35,10 @@ pub use evacuate::{
     evacuate_value_in_nurseries,
 };
 pub use win64_pe_unwind::{
-    PeRuntimeFunctionX64, Win64NonvolatileContextPointers, Win64UnwindBackend, Win64UnwindContext,
-    Win64VirtualUnwindCursor,
+    PeRuntimeFunctionArm64, PeRuntimeFunctionX64, Win64NonvolatileContextPointers,
+    Win64UnwindBackend, Win64UnwindContext, Win64VirtualUnwindCursor,
+    WinArm64NonvolatileContextPointers, WinArm64UnwindBackend, WinArm64UnwindContext,
+    WinArm64VirtualUnwindCursor,
 };
 
 /// Maximum payload word count (`wosize`) eligible for minor-heap bump allocation (`256` words).

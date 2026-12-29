@@ -125,10 +125,15 @@ fn verify_utf16_and_uri_helpers() -> OlangResult<()> {
             && switch_impl_intf_uri("file:///a.re") == "file:///a.rei"
             && switch_impl_intf_uri("file:///a.rei") == "file:///a.re"
             && switch_impl_intf_uri("file:///a.txt") == "file:///a.txt.mli"
+            && uri_to_path("rel/a.ml") == Path::new("rel/a.ml")
+            && uri_to_path("file:///123/a.ml") == Path::new("/123/a.ml")
             && uri_to_path("file:///ws/a.ml") == Path::new("/ws/a.ml")
+            && uri_to_path("file:///D:/ws/a.ml") == Path::new("D:/ws/a.ml")
+            && uri_to_path("file:///c%3A/ws/a.ml") == Path::new("c:/ws/a.ml")
+            && uri_to_path("file:///c%3a/ws/a.ml") == Path::new("c:/ws/a.ml")
             && path_to_uri(Path::new("/ws/a.ml")) == "file:///ws/a.ml"
             && path_to_uri(Path::new("rel/a.ml")) == "file:///rel/a.ml",
-        "switch_impl_intf_uri and path_to_uri",
+        "switch_impl_intf_uri, Windows drive-letter uri_to_path, and path_to_uri",
     )
 }
 

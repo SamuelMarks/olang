@@ -85,6 +85,19 @@ impl MsvcTargetArch {
             Self::Arm64 => "aarch64",
         }
     }
+
+    /// Returns the Visual Studio Installer C++ toolset component ID (`-requires`) for `self`.
+    ///
+    /// # Returns
+    /// `"Microsoft.VisualStudio.Component.VC.Tools.x86.x64"` on `X64`, or
+    /// `"Microsoft.VisualStudio.Component.VC.Tools.ARM64"` on `Arm64`.
+    #[must_use]
+    pub const fn vswhere_component_id(self) -> &'static str {
+        match self {
+            Self::X64 => "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            Self::Arm64 => "Microsoft.VisualStudio.Component.VC.Tools.ARM64",
+        }
+    }
 }
 
 /// Discovered Visual Studio C++ toolset paths (`cl.exe`, `link.exe`, `lib.exe`, `lib\<arch>`, `include`).
@@ -476,6 +489,7 @@ fn discover_vs_via_vswhere(
         });
     }
 
+    let required_component = arch.vswhere_component_id();
     let spec = CommandSpec {
         binary: vswhere_path,
         args: vec![
@@ -483,7 +497,7 @@ fn discover_vs_via_vswhere(
             OsString::from("-products"),
             OsString::from("*"),
             OsString::from("-requires"),
-            OsString::from("Microsoft.VisualStudio.Component.VC.Tools.x86.x64"),
+            OsString::from(required_component),
             OsString::from("-property"),
             OsString::from("installationPath"),
         ],
@@ -498,8 +512,8 @@ fn discover_vs_via_vswhere(
         return Err(OlangError::MsvcToolchainDiscovery {
             component: "Visual Studio C++ Toolset",
             searched_locations: searched.join("; "),
-            reason: String::from(
-                "vswhere.exe returned no Visual Studio installation with Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+            reason: format!(
+                "vswhere.exe returned no Visual Studio installation with {required_component}"
             ),
         });
     }
