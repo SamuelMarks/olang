@@ -97,9 +97,9 @@ pub(super) struct ChainedStackSegment {
     pub(super) stack: PooledFiberStack,
     /// Architecture stack context ID while attached to an active domain (`StackContextId(0)` while exported).
     pub(super) arch_ctx: StackContextId,
-    /// Exported [`MachineContext`] snapshot while detached inside the global continuation table.
+    /// Heap-pinned exported [`MachineContext`] snapshot while detached inside the global continuation table.
     #[cfg(not(target_family = "wasm"))]
-    pub(super) exported_mc: Option<MachineContext>,
+    pub(super) exported_mc: Option<Box<MachineContext>>,
     /// Lowest writable byte address of `stack`.
     pub(super) stack_base: usize,
     /// Highest writable 16-byte-aligned top address of `stack`.
@@ -112,9 +112,9 @@ pub(super) struct ChainedInnerFiber {
     pub(super) fid: u64,
     /// Compile-time phantom-typestate token tracking cross-domain migration of this inner link.
     pub(super) typestate: SuspendedFiber<Unclaimed>,
-    /// Exported [`MachineContext`] snapshot on native targets.
+    /// Heap-pinned exported [`MachineContext`] snapshot on native targets.
     #[cfg(not(target_family = "wasm"))]
-    pub(super) machine_ctx: MachineContext,
+    pub(super) machine_ctx: Box<MachineContext>,
     /// Detached [`HwFiberSlot`] (which may itself carry nested `reperform_chain` and `chained_segments`).
     pub(super) slot: HwFiberSlot,
 }
@@ -181,8 +181,8 @@ pub(super) struct GlobalSuspendedContinuation {
     pub(super) fid: u64,
     /// Unclaimed cross-domain continuation typestate token.
     pub(super) typestate: SuspendedFiber<Unclaimed>,
-    /// Saved register & stack-pointer snapshot exported from the suspending domain's [`HostFiberArchPort`].
-    pub(super) machine_ctx: MachineContext,
+    /// Heap-pinned saved register & stack-pointer snapshot exported from the suspending domain's [`HostFiberArchPort`].
+    pub(super) machine_ctx: Box<MachineContext>,
     /// Detached fiber stack, chained segments, `%reperform` parent chain, handlers, and `CAMLparam` roots.
     pub(super) slot: HwFiberSlot,
 }
@@ -655,6 +655,9 @@ impl DomainFiberEngine {
         let mut cur_opt = Some(self.active_fiber);
         let mut first = true;
         while let Some(slot) = cur_opt.and_then(|fid| self.fibers.get(fid)) {
+            if first {
+                self.arch.clear_paused_context(slot.arch_ctx);
+            }
             let low = if slot.stack_base != 0 {
                 slot.stack_base
             } else if first {
@@ -895,7 +898,7 @@ pub(in crate::ffi) fn create_fiber_continuation(
                             GlobalSuspendedContinuation {
                                 fid,
                                 typestate: unclaimed,
-                                machine_ctx: mc,
+                                machine_ctx: Box::new(mc),
                                 slot,
                             },
                         );
@@ -980,7 +983,8 @@ pub(in crate::ffi) fn consume_cont_or_raw_fiber(cont_or_fib: RuntimeValue) -> u6
                 let target_dom = tctx.state.domain_id_typed();
                 let eng = &mut tctx.hw_fibers;
                 entry.slot.lifecycle = entry.typestate.claim_for_domain(target_dom);
-                entry.slot.arch_ctx = eng.arch.import_context(entry.machine_ctx);
+                crate::arch::evict_paused_context_for_pinned_mc(&entry.machine_ctx);
+                entry.slot.arch_ctx = eng.arch.import_context(*entry.machine_ctx);
                 import_slot_chained_contexts(&eng.arch, &mut entry.slot);
                 eng.fibers.insert(entry.fid, entry.slot);
             });
@@ -1034,7 +1038,7 @@ pub(super) fn detach_cont_for_reperform(cont_or_fib: RuntimeValue) -> ChainedInn
                 Some(ChainedInnerFiber {
                     fid,
                     typestate,
-                    machine_ctx: mc,
+                    machine_ctx: Box::new(mc),
                     slot,
                 })
             }

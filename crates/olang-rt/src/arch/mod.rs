@@ -47,13 +47,15 @@ pub use native_x86_64_aarch64::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use paused_csr_registry::{
-    HostFiberArchPort, extract_machine_context_fp, extract_machine_context_sp,
+    HostFiberArchPort, evict_paused_context_for_pinned_mc, extract_machine_context_fp,
+    extract_machine_context_sp,
 };
 pub use paused_csr_registry::{
-    capture_blocking_caller_paused_context, is_paused_context_word_slot,
-    lookup_paused_context_by_sp, lookup_paused_context_entry_by_sp,
-    lookup_paused_context_mut_addr_by_sp, record_paused_context_for_sp,
-    record_paused_context_with_ptr_for_sp, remove_paused_context_for_sp,
+    capture_blocking_caller_paused_context, evict_paused_context_sp_and_addr,
+    is_paused_context_word_slot, lookup_paused_context_by_sp, lookup_paused_context_entry_by_sp,
+    lookup_paused_context_mut_addr_by_sp, record_optional_paused_context_for_sp,
+    record_paused_context_for_sp, record_paused_context_with_ptr_for_sp,
+    remove_paused_context_for_sp, remove_paused_contexts_in_range,
     unwind_blocking_caller_from_captured_mc,
 };
 #[cfg(not(target_family = "wasm"))]

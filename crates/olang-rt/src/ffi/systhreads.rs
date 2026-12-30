@@ -78,6 +78,8 @@ pub(super) struct SavedSysthreadExecState {
     pub(super) os_stack_guard_range: (usize, usize),
     /// Native stack pointer captured when this systhread entered a blocking section or yielded.
     pub(super) last_sp: usize,
+    /// Registered paused-context stack-pointer key (`0` when no paused context was recorded).
+    pub(super) paused_sp: usize,
     /// GC-rooted 1-field OCaml `Thread.t` descriptor block word (`[Val_int(tid)]`).
     pub(super) descriptor_slot: Box<u64>,
 }
@@ -223,6 +225,13 @@ pub(crate) fn try_systhread_release_domain(caller_sp: usize) -> bool {
     let desc_slot = guard.active_desc_slot.take().unwrap_or_default();
     // SAFETY: `tid` currently owns `tctx_ptr` under `coord.inner`.
     unsafe {
+        let bounds = (*tctx_ptr)
+            .hw_fibers
+            .active_fiber_stack_bounds()
+            .unwrap_or((0, 0));
+        let (eff_sp, mc_opt) =
+            crate::arch::capture_blocking_caller_paused_context(caller_sp, bounds);
+        let paused_sp = crate::arch::record_optional_paused_context_for_sp(eff_sp, mc_opt);
         let local_roots = core::mem::take(&mut (*tctx_ptr).state.local_roots);
         let exn_handler = core::mem::take(&mut (*tctx_ptr).state.exn_handler);
         let fiber_tail_elig = core::mem::take(&mut (*tctx_ptr).state.fiber_tail_elig);
@@ -232,7 +241,7 @@ pub(crate) fn try_systhread_release_domain(caller_sp: usize) -> bool {
             core::mem::replace(&mut *(*tctx_ptr).caught_exn_slot, RuntimeValue::UNIT.raw());
         let hw_fibers = core::mem::replace(
             &mut (*tctx_ptr).hw_fibers,
-            fiber_engine::DomainFiberEngine::new(caller_sp),
+            fiber_engine::DomainFiberEngine::new(eff_sp),
         );
         let dynamic_traps = core::mem::take(&mut (*tctx_ptr).dynamic_traps);
         let next_trap_tok = (*tctx_ptr).next_trap_tok;
@@ -240,7 +249,7 @@ pub(crate) fn try_systhread_release_domain(caller_sp: usize) -> bool {
         let os_stack_guard_range = (*tctx_ptr).os_stack_guard_range;
         (*tctx_ptr)
             .last_safepoint_sp
-            .store(caller_sp, Ordering::Release);
+            .store(eff_sp, Ordering::Release);
         guard.suspended.insert(
             tid,
             SavedSysthreadExecState {
@@ -254,7 +263,8 @@ pub(crate) fn try_systhread_release_domain(caller_sp: usize) -> bool {
                 dynamic_traps,
                 next_trap_tok,
                 os_stack_guard_range,
-                last_sp: caller_sp,
+                last_sp: eff_sp,
+                paused_sp,
                 descriptor_slot: desc_slot,
             },
         );
@@ -292,6 +302,7 @@ fn restore_saved_systhread_state(
     active_desc_slot: &mut Option<Box<u64>>,
     saved: SavedSysthreadExecState,
 ) {
+    crate::arch::remove_paused_context_for_sp(saved.paused_sp);
     // SAFETY: Caller has exclusively claimed `tctx_ptr` and entered `Mutator` mode.
     unsafe {
         (*tctx_ptr).state.local_roots = saved.local_roots;
@@ -507,6 +518,7 @@ fn run_multiplexed_systhread_body(
                 next_trap_tok: 1,
                 os_stack_guard_range: os_guard,
                 last_sp: init_sp,
+                paused_sp: 0,
                 descriptor_slot: Box::new(child_desc_raw),
             },
         );
@@ -544,8 +556,6 @@ fn run_multiplexed_systhread_body(
 /// * `coord` - Domain's [`DomainSysthreadCoord`].
 /// * `child_tid` - Exiting systhread ID.
 fn finalize_exiting_systhread(coord: &DomainSysthreadCoord, child_tid: i64) {
-    let exit_anchor: u64 = 0;
-    let exit_sp = (&raw const exit_anchor).addr();
     let tctx_ptr = ptr::with_exposed_provenance_mut::<ThreadDomainContext>(coord.tctx_addr);
     SYSTHREAD_BINDING.with(|c| c.set(None));
     let _ = tls_clear_domain_ctx();
@@ -556,8 +566,9 @@ fn finalize_exiting_systhread(coord: &DomainSysthreadCoord, child_tid: i64) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let _ = guard.active_desc_slot.take();
     let _ = guard.live_tids.remove(&child_tid);
-    // SAFETY: Clearing per-thread fields on `tctx_ptr` before releasing ownership.
-    unsafe {
+    // SAFETY: Clearing per-thread fields and replacing `hw_fibers` with a zero-range engine
+    // before Windows `NtTerminateThread` unmaps the exiting systhread's user stack.
+    let retired_fibers = unsafe {
         (*tctx_ptr).state.local_roots = AbiPtr64::null();
         (*tctx_ptr).state.exn_handler = AbiPtr64::null();
         (*tctx_ptr).state.fiber_tail_elig = 0;
@@ -566,13 +577,17 @@ fn finalize_exiting_systhread(coord: &DomainSysthreadCoord, child_tid: i64) {
         *(*tctx_ptr).caught_exn_slot = RuntimeValue::UNIT.raw();
         (*tctx_ptr).dynamic_traps.clear();
         (*tctx_ptr).next_trap_tok = 1;
-        (*tctx_ptr)
-            .last_safepoint_sp
-            .store(exit_sp, Ordering::Release);
-    }
+        (*tctx_ptr).os_stack_guard_range = (0, 0);
+        (*tctx_ptr).last_safepoint_sp.store(0, Ordering::Release);
+        core::mem::replace(
+            &mut (*tctx_ptr).hw_fibers,
+            fiber_engine::DomainFiberEngine::new(0),
+        )
+    };
     let _ = global_runtime().stw.enter_blocking_section(coord.domain_id);
     guard.serving_ticket = guard.serving_ticket.wrapping_add(1);
     drop(guard);
+    drop(retired_fibers);
     coord.join_cv.notify_all();
     coord.turn_cv.notify_all();
 }

@@ -207,7 +207,7 @@ unsafe fn dispatch_parent_yield_event(
                                 GlobalSuspendedContinuation {
                                     fid: child_fid,
                                     typestate,
-                                    machine_ctx: mc,
+                                    machine_ctx: Box::new(mc),
                                     slot,
                                 },
                             );
@@ -389,15 +389,18 @@ unsafe fn prepare_drive_switch(
     })
 }
 
-/// Collects `child_fid`'s post-switch yield event and recycles finished fiber slots in an isolated leaf frame.
+/// Collects `child_fid`'s post-switch yield event, clears the awakened parent's paused-context
+/// entry, and recycles finished fiber slots in an isolated leaf frame.
 ///
 /// # Arguments
+/// * `caller_ctx` - Awakened parent [`StackContextId`].
 /// * `child_fid` - Yielded child fiber identifier.
 ///
 /// # Returns
 /// Tuple `(post_switch_ds, event, handlers, eff_mode)`.
 #[inline(never)]
 fn complete_drive_switch(
+    caller_ctx: StackContextId,
     child_fid: u64,
 ) -> (
     *mut CamlDomainState,
@@ -409,6 +412,7 @@ fn complete_drive_switch(
         let post_switch_ds = ensure_thread_domain_ptr();
         let (event, handlers, eff_mode) = with_thread_domain(|tctx| {
             let eng = &mut tctx.hw_fibers;
+            eng.arch.clear_paused_context(caller_ctx);
             let ev = eng.yield_event;
             let (h, mode) = eng.fibers.get_mut(child_fid).map_or(
                 ([RuntimeValue::UNIT.raw(); 3], EffDispatchMode::TwoArgs),
@@ -517,7 +521,8 @@ unsafe fn drive_fiber_step_on_active_segment(
         // SAFETY: Switching from `caller_ctx` to `child_ctx` with zero `OlangResult` stack temporaries.
         unsafe { (*arch_ptr).switch_stacks_or_abort(caller_ctx, child_ctx, raise_invalid_arg_err) };
 
-        let (post_switch_ds, event, handlers, eff_mode) = complete_drive_switch(child_fid);
+        let (post_switch_ds, event, handlers, eff_mode) =
+            complete_drive_switch(caller_ctx, child_fid);
         // SAFETY: Invoking `retc`/`exnc`/`effc` on parent stack using freshly reloaded `post_switch_ds`.
         let handler_res = unsafe {
             dispatch_parent_yield_event(post_switch_ds, child_fid, event, handlers, eff_mode)
@@ -658,7 +663,10 @@ fn complete_perform_wakeup() -> (*mut CamlDomainState, ResumeCmd) {
             .and_then(|s| s.parent)
             .unwrap_or(active_id);
         let fallback = SuspendedFiber::new(cur_id, cur_dom, 0).claim_for_domain(cur_dom);
-        let lf = eng.fibers.get(cur_id).map_or(fallback, |s| s.lifecycle);
+        let lf = eng.fibers.get(cur_id).map_or(fallback, |s| {
+            eng.arch.clear_paused_context(s.arch_ctx);
+            s.lifecycle
+        });
         (ds_ptr, eng.resume_cmd, lf)
     };
     // SAFETY: `resumed_ds` was reloaded directly from the executing domain's TLS post-switch.
@@ -882,7 +890,8 @@ pub(super) fn pop_and_import_reperformed_inner(refreshed_ds: *mut CamlDomainStat
             link.slot.lifecycle = claim;
             #[cfg(not(target_family = "wasm"))]
             {
-                link.slot.arch_ctx = eng.arch.import_context(link.machine_ctx);
+                crate::arch::evict_paused_context_for_pinned_mc(&link.machine_ctx);
+                link.slot.arch_ctx = eng.arch.import_context(*link.machine_ctx);
                 import_slot_chained_contexts(&eng.arch, &mut link.slot);
             }
             let fid = link.fid;

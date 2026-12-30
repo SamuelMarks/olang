@@ -455,6 +455,10 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
     /// # Safety
     /// Caller must ensure no live fiber context or stack pointer references `stack`.
     unsafe fn unmap_segment(&self, stack: PooledFiberStack) -> OlangResult<()> {
+        crate::arch::remove_paused_contexts_in_range(
+            stack.usable_base_addr,
+            stack.usable_base_addr.saturating_add(stack.usable_byte_len),
+        );
         set_guard_page_protection(stack.arena, stack.guard_bytes, &GuardPageAccess::ReadWrite);
         // SAFETY: Caller guarantees exclusive ownership with zero remaining references.
         unsafe { self.memory.release_arena(stack.arena) }
@@ -490,6 +494,10 @@ impl<M: OsMemoryPort> FiberStackPool<M> {
     /// # Safety
     /// Caller must ensure the owning fiber context has finished or been destroyed.
     pub unsafe fn recycle(&mut self, stack: PooledFiberStack) -> OlangResult<()> {
+        crate::arch::remove_paused_contexts_in_range(
+            stack.usable_base_addr,
+            stack.usable_base_addr.saturating_add(stack.usable_byte_len),
+        );
         if stack.usable_byte_len != self.sizing.usable_bytes()
             || self.free_list.len() >= self.max_cached
         {

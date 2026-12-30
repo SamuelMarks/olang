@@ -13,11 +13,11 @@ use super::{
     write_block_words_unchecked,
 };
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 unsafe extern "C" {
-    /// POSIX `libm` error function `erf(x)`.
+    /// System C math library (`libm` / Windows UCRT) error function `erf(x)`.
     fn erf(x: f64) -> f64;
-    /// POSIX `libm` complementary error function `erfc(x)`.
+    /// System C math library (`libm` / Windows UCRT) complementary error function `erfc(x)`.
     fn erfc(x: f64) -> f64;
 }
 
@@ -294,14 +294,14 @@ const fn f16_bits_to_f64_inner(bits: u16) -> f64 {
 /// Error function `erf(x)`.
 #[must_use]
 pub fn eval_erf(x: f64) -> f64 {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        // SAFETY: `erf` is a pure C math library function taking and returning `f64`.
+        // SAFETY: `erf` is a pure IEEE-754 C math library function (`libm` / Windows UCRT).
         unsafe { erf(x) }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
-        1.0 - eval_erfc_portable(x)
+        eval_erf_portable(x)
     }
 }
 
@@ -314,43 +314,130 @@ pub fn eval_erf(x: f64) -> f64 {
 /// Complementary error function `erfc(x)`.
 #[must_use]
 pub fn eval_erfc(x: f64) -> f64 {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        // SAFETY: `erfc` is a pure C math library function taking and returning `f64`.
+        // SAFETY: `erfc` is a pure IEEE-754 C math library function (`libm` / Windows UCRT).
         unsafe { erfc(x) }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         eval_erfc_portable(x)
     }
 }
 
-/// Portable Chebyshev `erfc` fallback for non-Unix targets.
+/// Portable IEEE-754 double-precision `erf(x)` for freestanding `WebAssembly` targets.
+///
+/// Evaluates the positive Kummer confluent hypergeometric series for `|x| < 2.25` (avoiding
+/// alternating-sign cancellation and preserving signed `±0.0`) and `1.0 - erfc(|x|)` via
+/// [`eval_erfc_pos_cf`] for `|x| >= 2.25`.
 ///
 /// # Arguments
 /// * `x` - Input `f64`.
 ///
 /// # Returns
-/// Approximate `erfc(x)`.
-#[cfg(not(unix))]
+/// IEEE-754 double-precision `erf(x)`.
+#[cfg(not(any(unix, windows)))]
+fn eval_erf_portable(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x.to_bits().trailing_zeros() >= 63 {
+        return x;
+    }
+    if x.is_infinite() {
+        return if x.is_sign_negative() { -1.0 } else { 1.0 };
+    }
+    let ax = x.abs();
+    let mag = if ax < 2.25 {
+        let x2 = ax * ax;
+        let two_x2 = 2.0 * x2;
+        let mut term = ax;
+        let mut acc = ax;
+        let mut denom = 1.0_f64;
+        for _ in 0_u8..64 {
+            denom += 2.0;
+            term = (term * two_x2) / denom;
+            let nxt = acc + term;
+            if (nxt - acc).abs() <= f64::EPSILON * acc {
+                acc = nxt;
+                break;
+            }
+            acc = nxt;
+        }
+        acc * (-x2).exp() * core::f64::consts::FRAC_2_SQRT_PI
+    } else {
+        1.0 - eval_erfc_pos_cf(ax)
+    };
+    if x.is_sign_negative() { -mag } else { mag }
+}
+
+/// Portable IEEE-754 double-precision `erfc(x)` for freestanding `WebAssembly` targets.
+///
+/// # Arguments
+/// * `x` - Input `f64`.
+///
+/// # Returns
+/// IEEE-754 double-precision `erfc(x)`.
+#[cfg(not(any(unix, windows)))]
 fn eval_erfc_portable(x: f64) -> f64 {
     if x.is_nan() {
         return f64::NAN;
     }
-    let z = x.abs();
-    let t = 1.0 / 0.5_f64.mul_add(z, 1.0);
-    let poly = 0.170_872_77_f64
-        .mul_add(t, -0.822_152_23)
-        .mul_add(t, 1.488_515_87)
-        .mul_add(t, -1.135_203_98)
-        .mul_add(t, 0.278_868_07)
-        .mul_add(t, -0.186_288_06)
-        .mul_add(t, 0.096_784_18)
-        .mul_add(t, 0.374_091_96)
-        .mul_add(t, 1.000_023_68)
-        .mul_add(t, -1.265_512_23);
-    let r = t * (-z).mul_add(z, poly).exp();
-    if x >= 0.0 { r } else { 2.0 - r }
+    if x.to_bits().trailing_zeros() >= 63 {
+        return 1.0;
+    }
+    if x.is_infinite() {
+        return if x.is_sign_negative() { 2.0 } else { 0.0 };
+    }
+    let ax = x.abs();
+    if ax < 2.25 {
+        return 1.0 - eval_erf_portable(x);
+    }
+    let tail = eval_erfc_pos_cf(ax);
+    if x.is_sign_negative() {
+        2.0 - tail
+    } else {
+        tail
+    }
+}
+
+/// Evaluates `erfc(ax)` for finite `ax >= 2.25` via Laplace's positive continued fraction
+/// using modified Lentz iteration.
+///
+/// # Arguments
+/// * `ax` - Finite positive `f64` (`ax >= 2.25`).
+///
+/// # Returns
+/// IEEE-754 double-precision `erfc(ax)`.
+#[cfg(not(any(unix, windows)))]
+fn eval_erfc_pos_cf(ax: f64) -> f64 {
+    const TINY: f64 = 1.0e-300;
+    if ax >= 28.0 {
+        return 0.0;
+    }
+    let mut frac = ax;
+    let mut c_val = frac;
+    let mut d_val = 0.0_f64;
+    let mut num_a = 0.0_f64;
+    for _ in 0_u16..200 {
+        num_a += 0.5;
+        d_val = num_a.mul_add(d_val, ax);
+        if d_val.abs() < TINY {
+            d_val = TINY;
+        }
+        c_val = ax + (num_a / c_val);
+        if c_val.abs() < TINY {
+            c_val = TINY;
+        }
+        d_val = 1.0 / d_val;
+        let delta = c_val * d_val;
+        frac *= delta;
+        if (delta - 1.0).abs() <= 1.0e-16 {
+            break;
+        }
+    }
+    let frac_1_sqrt_pi = 0.5 * core::f64::consts::FRAC_2_SQRT_PI;
+    ((-ax * ax).exp() * frac_1_sqrt_pi) / frac
 }
 
 /// Splits `x` into normalized `(mantissa, exponent)` such that `x == mantissa * 2^exponent` and

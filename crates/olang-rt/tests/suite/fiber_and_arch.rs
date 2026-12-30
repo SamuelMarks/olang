@@ -160,6 +160,13 @@ fn machine_context_calculators_and_host_arch_port() -> OlangResult<()> {
             && lookup_paused_context_by_sp(child_sp).is_some(),
         "saved_sp populates paused context index for non-zero sp and returns None for root/unknown",
     )?;
+    host_arch.clear_paused_context(StackContextId(999));
+    host_arch.clear_paused_context(child);
+    ensure(
+        lookup_paused_context_by_sp(child_sp).is_none(),
+        "clear_paused_context evicts active context entry and ignores unknown context ID",
+    )?;
+    let _ = host_arch.saved_sp(child);
     // SAFETY: Testing error guards before any actual jump occurs.
     unsafe {
         ensure(

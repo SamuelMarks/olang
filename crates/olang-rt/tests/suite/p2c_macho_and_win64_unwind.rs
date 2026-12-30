@@ -4,10 +4,11 @@
 
 use olang_error::{OlangError, OlangResult};
 use olang_rt::arch::{
-    MACHINE_CONTEXT_WORDS, MachineContext, is_paused_context_word_slot,
-    lookup_paused_context_by_sp, lookup_paused_context_entry_by_sp,
-    lookup_paused_context_mut_addr_by_sp, record_paused_context_for_sp,
-    record_paused_context_with_ptr_for_sp, remove_paused_context_for_sp,
+    MACHINE_CONTEXT_WORDS, MachineContext, evict_paused_context_for_pinned_mc,
+    is_paused_context_word_slot, lookup_paused_context_by_sp, lookup_paused_context_entry_by_sp,
+    lookup_paused_context_mut_addr_by_sp, record_optional_paused_context_for_sp,
+    record_paused_context_for_sp, record_paused_context_with_ptr_for_sp,
+    remove_paused_context_for_sp, remove_paused_contexts_in_range,
 };
 use olang_rt::eh_frame::{
     DWARF_REG_FILE_LEN, DwarfUnwindRegs, EhFrameModule, EhModuleSegment, MachoCompactUnwindCursor,
@@ -198,6 +199,43 @@ fn paused_context_ptr_registry_and_dwarf_regs_cover_all_branches() -> OlangResul
         "modified snapshot clears stale pointer",
     )?;
     remove_paused_context_for_sp(sp_key);
+
+    // Verify `record_paused_context_with_ptr_for_sp` deduplication across SP changes,
+    // `evict_paused_context_for_pinned_mc` eviction by heap address, `record_optional_paused_context_for_sp`,
+    // and `remove_paused_contexts_in_range` below/inside/above bounds:
+    let mut other_mc = Box::new(*boxed_mc);
+    let sp_low = 0x80_0100_usize;
+    let sp_mid = 0x80_0500_usize;
+    let sp_high = 0x80_0900_usize;
+    record_paused_context_with_ptr_for_sp(sp_low, *other_mc, &raw mut *other_mc);
+    record_paused_context_with_ptr_for_sp(sp_mid, *boxed_mc, &raw mut *boxed_mc);
+    record_paused_context_with_ptr_for_sp(sp_high, *boxed_mc, &raw mut *boxed_mc);
+    ensure(
+        lookup_paused_context_by_sp(sp_low).is_some()
+            && lookup_paused_context_by_sp(sp_mid).is_none()
+            && lookup_paused_context_by_sp(sp_high).is_some(),
+        "re-recording same pinned mc at new sp evicts prior sp while retaining other mc",
+    )?;
+    evict_paused_context_for_pinned_mc(&boxed_mc);
+    ensure(
+        lookup_paused_context_by_sp(sp_high).is_none()
+            && lookup_paused_context_by_sp(sp_low).is_some(),
+        "evict_paused_context_for_pinned_mc removes target mc by heap address",
+    )?;
+    let opt_none = record_optional_paused_context_for_sp(sp_mid, None);
+    let opt_some = record_optional_paused_context_for_sp(sp_mid, Some(*boxed_mc));
+    record_paused_context_for_sp(sp_high, *boxed_mc);
+    remove_paused_contexts_in_range(0x80_0400, 0x80_0600);
+    ensure(
+        opt_none == 0
+            && opt_some == sp_mid
+            && lookup_paused_context_by_sp(sp_low).is_some()
+            && lookup_paused_context_by_sp(sp_mid).is_none()
+            && lookup_paused_context_by_sp(sp_high).is_some(),
+        "record_optional_paused_context_for_sp and remove_paused_contexts_in_range",
+    )?;
+    evict_paused_context_for_pinned_mc(&other_mc);
+    remove_paused_context_for_sp(sp_high);
 
     for arch in [
         StackMapArch::Aarch64,

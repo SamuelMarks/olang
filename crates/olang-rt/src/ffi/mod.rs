@@ -508,10 +508,8 @@ pub unsafe extern "C" fn caml_release_runtime_system() {
     let dom = with_thread_domain(|tctx| {
         let prev_blk_sp = tctx.blocking_paused_sp.swap(0, Ordering::AcqRel);
         crate::arch::remove_paused_context_for_sp(prev_blk_sp);
-        if let Some(mc) = mc_opt {
-            crate::arch::record_paused_context_for_sp(eff_sp, mc);
-            tctx.blocking_paused_sp.store(eff_sp, Ordering::Release);
-        }
+        let rec_sp = crate::arch::record_optional_paused_context_for_sp(eff_sp, mc_opt);
+        tctx.blocking_paused_sp.store(rec_sp, Ordering::Release);
         tctx.last_safepoint_sp.store(eff_sp, Ordering::Release);
         tctx.state.domain_id_typed()
     });

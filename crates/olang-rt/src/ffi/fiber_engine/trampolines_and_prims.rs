@@ -602,6 +602,7 @@ pub(super) extern "C" fn persistent_c_stack_worker_loop(c_fid_usize: usize) -> !
             eng.active_fiber = caller_fid;
             eng.refresh_active_guard_bounds();
             let _ = eng.fibers.get(caller_fid).map(|c_slot| unsafe {
+                eng.arch.clear_paused_context(c_slot.arch_ctx);
                 // SAFETY: Restoring caller fiber's `exn_handler`, `local_roots`, `current_stack`, and `c_stack`.
                 (*exit_ds).exn_handler = c_slot.saved_exn_handler;
                 (*exit_ds).local_roots = c_slot.saved_local_roots;

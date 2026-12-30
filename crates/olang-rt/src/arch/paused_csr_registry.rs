@@ -102,8 +102,27 @@ pub fn record_paused_context_with_ptr_for_sp(
         let mut map = paused_contexts_table()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(addr) = addr_opt {
+            map.retain(|_, &mut (_, ptr_opt)| ptr_opt != Some(addr));
+        }
         let _ = map.insert(sp, (mc, addr_opt));
     }
+}
+
+/// Records `mc` under `sp` when `mc_opt` is `Some(mc)`, returning `sp` when recorded or `0` when `None`.
+///
+/// # Arguments
+/// * `sp` - Paused stack pointer (`low_sp`).
+/// * `mc_opt` - Optional [`MachineContext`] captured above a blocking C call.
+///
+/// # Returns
+/// `sp` when `mc_opt` was `Some`, or `0` when `None`.
+#[must_use]
+pub fn record_optional_paused_context_for_sp(sp: usize, mc_opt: Option<MachineContext>) -> usize {
+    mc_opt.map_or(0, |mc| {
+        record_paused_context_for_sp(sp, mc);
+        sp
+    })
 }
 
 /// Removes any cached [`MachineContext`] associated with `sp` when a fiber context is destroyed.
@@ -117,6 +136,43 @@ pub fn remove_paused_context_for_sp(sp: usize) {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = map.remove(&sp);
     }
+}
+
+/// Evicts all paused-context entries whose stack-pointer keys fall within `[low_addr ..= high_addr]`.
+///
+/// # Arguments
+/// * `low_addr` - Inclusive lower address of a recycled or unmapped stack segment.
+/// * `high_addr` - Inclusive upper address of a recycled or unmapped stack segment.
+pub fn remove_paused_contexts_in_range(low_addr: usize, high_addr: usize) {
+    let mut map = paused_contexts_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    map.retain(|&sp, _| sp < low_addr || sp > high_addr);
+}
+
+/// Evicts any paused-context table entries matching either `sp` or heap-pinned `mc_addr`.
+///
+/// # Arguments
+/// * `sp` - Saved stack pointer (`0` when uninitialized).
+/// * `mc_addr` - Heap address of the pinned [`MachineContext`] being resumed, exported, or destroyed.
+pub fn evict_paused_context_sp_and_addr(sp: usize, mc_addr: usize) {
+    let mut map = paused_contexts_table()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _ = map.remove(&sp);
+    map.retain(|_, &mut (_, ptr_opt)| ptr_opt != Some(mc_addr));
+}
+
+/// Evicts any paused-context table entries matching `mc`'s saved stack pointer or heap address.
+///
+/// # Arguments
+/// * `mc` - Heap-pinned [`MachineContext`] being resumed, imported, exported, or destroyed.
+#[cfg(not(target_family = "wasm"))]
+pub fn evict_paused_context_for_pinned_mc(mc: &MachineContext) {
+    evict_paused_context_sp_and_addr(
+        extract_machine_context_sp(mc),
+        core::ptr::from_ref::<MachineContext>(mc).addr(),
+    );
 }
 
 /// Captures a paused `(outer_sp, Some(MachineContext))` at the frozen caller above a blocking C call.
@@ -446,7 +502,7 @@ impl FiberArchPort for HostFiberArchPort {
                 subsystem: "arch",
                 reason: format!("unknown host fiber context {}", ctx.0),
             })?;
-        remove_paused_context_for_sp(extract_machine_context_sp(&removed));
+        evict_paused_context_for_pinned_mc(&removed);
         Ok(())
     }
 }
@@ -495,6 +551,26 @@ impl HostFiberArchPort {
             })?;
         drop(guard);
         Ok((f_ptr, t_ptr))
+    }
+
+    /// Evicts any stale paused-context table entries referencing `ctx` when `ctx` becomes active.
+    ///
+    /// # Arguments
+    /// * `ctx` - Resuming or active [`StackContextId`].
+    pub fn clear_paused_context(&self, ctx: StackContextId) {
+        let pair_opt = {
+            let guard = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            // SAFETY: `find_const_ptr` points to a live heap-pinned `Box<MachineContext>` while `guard` is held.
+            guard
+                .find_const_ptr(ctx)
+                .map(|p| (extract_machine_context_sp(unsafe { &*p }), p.addr()))
+        };
+        if let Some((sp, mc_addr)) = pair_opt {
+            evict_paused_context_sp_and_addr(sp, mc_addr);
+        }
     }
 
     /// Reads the saved stack pointer (`sp` on `aarch64`, `rsp` on `x86_64`) for `ctx`, if registered.
@@ -684,7 +760,7 @@ impl HostFiberArchPort {
                 reason: format!("unknown host fiber context {} on export", ctx.0),
             })?;
         let mc = *removed;
-        record_paused_context_for_sp(extract_machine_context_sp(&mc), mc);
+        evict_paused_context_for_pinned_mc(&removed);
         Ok(mc)
     }
 

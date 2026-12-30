@@ -472,6 +472,14 @@ impl HostFiberArchPort {
         self.inner.saved_sp(ctx)
     }
 
+    /// No-op paused-context eviction hook on `WebAssembly` (shadow stacks do not use `PAUSED_CONTEXTS_BY_SP`).
+    ///
+    /// # Arguments
+    /// * `ctx` - Active [`StackContextId`].
+    pub const fn clear_paused_context(&self, ctx: StackContextId) {
+        let _ = (self, ctx);
+    }
+
     /// Initiates a one-way Asyncify unwind returning control to `to` (`-> !`).
     ///
     /// # Arguments

@@ -4,8 +4,8 @@
 use crate::arch::HostFiberArchPort;
 #[cfg(not(target_family = "wasm"))]
 use crate::arch::{
-    MachineContext, extract_machine_context_fp, extract_machine_context_sp,
-    remove_paused_context_for_sp,
+    MachineContext, evict_paused_context_for_pinned_mc, extract_machine_context_fp,
+    extract_machine_context_sp,
 };
 use crate::domain::CamlRootsBlock;
 #[cfg(not(target_family = "wasm"))]
@@ -69,6 +69,7 @@ impl DomainFiberEngine {
                     continue;
                 }
                 let sp = if pass_active {
+                    arch.clear_paused_context(slot.arch_ctx);
                     current_sp
                 } else {
                     local_chains.push(slot.saved_local_roots.as_mut_ptr());
@@ -96,6 +97,7 @@ impl DomainFiberEngine {
                     continue;
                 }
                 let sp = if pass_active {
+                    arch.clear_paused_context(slot.arch_ctx);
                     current_sp
                 } else {
                     local_chains.push(slot.saved_local_roots.as_mut_ptr());
@@ -208,8 +210,8 @@ impl DomainFiberEngine {
             let low = sp.max(entry.slot.stack_base).min(entry.slot.stack_top);
             crate::arch::record_paused_context_with_ptr_for_sp(
                 low,
-                entry.machine_ctx,
-                &raw mut entry.machine_ctx,
+                *entry.machine_ctx,
+                &raw mut *entry.machine_ctx,
             );
             Some(sp)
         } else {
@@ -497,9 +499,13 @@ fn collect_detached_slot_gc_scan(
         let csp = {
             let mc_ptr = cseg
                 .exported_mc
-                .as_mut()
+                .as_deref_mut()
                 .map_or(core::ptr::null_mut(), core::ptr::from_mut);
-            let cmc = cseg.exported_mc.unwrap_or(MachineContext::zeroed());
+            let cmc = cseg
+                .exported_mc
+                .as_deref()
+                .copied()
+                .unwrap_or(MachineContext::zeroed());
             let s = extract_machine_context_sp(&cmc).max(cseg.stack_base);
             let low = s.min(cseg.stack_top);
             crate::arch::record_paused_context_with_ptr_for_sp(low, cmc, mc_ptr);
@@ -532,8 +538,8 @@ fn collect_detached_slot_gc_scan(
             let low = sp.max(inner.slot.stack_base).min(inner.slot.stack_top);
             crate::arch::record_paused_context_with_ptr_for_sp(
                 low,
-                inner.machine_ctx,
-                &raw mut inner.machine_ctx,
+                *inner.machine_ctx,
+                &raw mut *inner.machine_ctx,
             );
             sp
         });
@@ -567,7 +573,7 @@ fn detached_slot_used_words(
         #[cfg(not(target_family = "wasm"))]
         let csp = cseg
             .exported_mc
-            .as_ref()
+            .as_deref()
             .map_or(cseg.stack_base, extract_machine_context_sp);
         sum = sum.saturating_add(cseg.stack_top.saturating_sub(csp.max(cseg.stack_base)) / 8);
     }
@@ -601,14 +607,14 @@ pub(super) fn recycle_detached_entry_native(
     mc: &MachineContext,
     slot: &HwFiberSlot,
 ) {
-    remove_paused_context_for_sp(extract_machine_context_sp(mc));
+    evict_paused_context_for_pinned_mc(mc);
     // SAFETY: `slot` is detached and unreachable; exclusive ownership of its segments is guaranteed.
     let _ = slot.pooled_stack.map(|stk| unsafe { pool.recycle(stk) });
     for cseg in &slot.chained_segments {
         let _ = cseg
             .exported_mc
-            .as_ref()
-            .map(|cmc| remove_paused_context_for_sp(extract_machine_context_sp(cmc)));
+            .as_deref()
+            .map(evict_paused_context_for_pinned_mc);
         // SAFETY: `cseg.stack` belongs exclusively to unreachable `slot`.
         let _ = unsafe { pool.recycle(cseg.stack) };
     }
@@ -667,7 +673,7 @@ pub(super) fn export_slot_chained_contexts(arch: &HostFiberArchPort, slot: &mut 
             .then(|| arch.export_and_remove_context(cseg.arch_ctx).ok())
             .flatten();
         let _ = exported.map(|mc| {
-            cseg.exported_mc = Some(mc);
+            cseg.exported_mc = Some(Box::new(mc));
             cseg.arch_ctx = StackContextId(0);
         });
     }
@@ -682,8 +688,9 @@ pub(super) fn export_slot_chained_contexts(arch: &HostFiberArchPort, slot: &mut 
 #[cfg(not(target_family = "wasm"))]
 pub(super) fn import_slot_chained_contexts(arch: &HostFiberArchPort, slot: &mut HwFiberSlot) {
     for cseg in &mut slot.chained_segments {
-        let _ = cseg.exported_mc.take().map(|mc| {
-            cseg.arch_ctx = arch.import_context(mc);
+        let _ = cseg.exported_mc.take().map(|boxed_mc| {
+            evict_paused_context_for_pinned_mc(&boxed_mc);
+            cseg.arch_ctx = arch.import_context(*boxed_mc);
         });
     }
 }
@@ -780,10 +787,14 @@ pub(super) fn inspect_continuation_callstack(cont_raw: u64, max_raw: u64) -> i64
                 let mut segs = Vec::with_capacity(e.slot.chained_segments.len().saturating_add(1));
                 let sp = extract_machine_context_sp(&e.machine_ctx);
                 let low = sp.max(e.slot.stack_base).min(e.slot.stack_top);
-                crate::arch::record_paused_context_for_sp(low, e.machine_ctx);
+                crate::arch::record_paused_context_for_sp(low, *e.machine_ctx);
                 segs.push((low, e.slot.stack_top));
                 for cseg in e.slot.chained_segments.iter().rev() {
-                    let cmc = cseg.exported_mc.unwrap_or(MachineContext::zeroed());
+                    let cmc = cseg
+                        .exported_mc
+                        .as_deref()
+                        .copied()
+                        .unwrap_or(MachineContext::zeroed());
                     let csp = extract_machine_context_sp(&cmc).max(cseg.stack_base);
                     let clow = csp.min(cseg.stack_top);
                     crate::arch::record_paused_context_for_sp(clow, cmc);
