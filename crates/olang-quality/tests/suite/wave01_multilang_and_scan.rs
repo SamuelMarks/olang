@@ -88,7 +88,6 @@ fn cli_vec(items: &[&str]) -> Vec<String> {
 ///
 /// # Errors
 /// Returns [`OlangError::CliUsage`] if parent directories are missing.
-#[cfg(unix)]
 fn repo_root_path() -> OlangResult<&'static Path> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -776,6 +775,21 @@ fn real_workspace_shell_coverage_and_subprocess_failure_branch() -> OlangResult<
         )
         .is_err(),
         "failing test_*.sh returns ProcessNonZeroExit",
+    )
+}
+
+/// Instruments the real repository `benchmarks/run_benchmarks.sh` source cross-platform on Windows, Linux, and macOS.
+///
+/// # Errors
+/// Returns [`OlangError`] if reading `benchmarks/run_benchmarks.sh` or validating probe counts fails.
+#[test]
+fn cross_platform_real_benchmark_shell_script_instrumentation() -> OlangResult<()> {
+    let real_bench_src =
+        StdFs.read_to_string(&repo_root_path()?.join("benchmarks/run_benchmarks.sh"))?;
+    let real_bench_inst = instrument_shell_script("benchmarks/run_benchmarks.sh", &real_bench_src);
+    ensure_ok(
+        real_bench_inst.function_probes.len() >= 8 && real_bench_inst.branch_probes.len() >= 20,
+        "cross-platform instrumentation of real benchmarks/run_benchmarks.sh",
     )
 }
 

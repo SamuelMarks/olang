@@ -412,7 +412,7 @@ fn exercise_backtraces_and_fp_walker() -> OlangResult<()> {
         "caml_resolve_raw_backtrace_slot Some vs None",
     )?;
 
-    // Synthetic frame-pointer chain exercising empty, misaligned, out-of-range, zero-PC, and multi-hop frames:
+    // Synthetic frame-pointer chain exercising empty, misaligned, out-of-range, zero-PC, cycle, and max_frames-cap termination:
     let chain = [0_usize, 0, 0, 0, 0xCAFE_1000, 0];
     let base = chain.as_ptr().addr();
     let mut frames = [0_usize; 6];
@@ -423,6 +423,17 @@ fn exercise_backtraces_and_fp_walker() -> OlangResult<()> {
     *f2 = f_base; // cycle/non-ascending terminates loop!
     *f3 = 0xABCD_2000;
     let walked = walk_fp_chain_within_ranges(f_base, &[(f_base, f_base.saturating_add(48))], 8);
+    let mut capped_frames = [0_usize; 6];
+    let c_base = capped_frames.as_ptr().addr();
+    let [c0, c1, c2, c3, c4, c5] = &mut capped_frames;
+    *c0 = c_base.saturating_add(16);
+    *c1 = 0xCAFE_1000;
+    *c2 = c_base.saturating_add(32);
+    *c3 = 0xABCD_2000;
+    *c4 = 0;
+    *c5 = 0xDEAD_3000;
+    let walked_capped =
+        walk_fp_chain_within_ranges(c_base, &[(c_base, c_base.saturating_add(48))], 2);
     check(
         walk_fp_chain_within_ranges(0, &[(base, base.saturating_add(48))], 4).is_empty()
             && walk_fp_chain_within_ranges(base, &[(base, base.saturating_add(48))], 0).is_empty()
@@ -430,7 +441,8 @@ fn exercise_backtraces_and_fp_walker() -> OlangResult<()> {
                 .is_empty()
             && walk_fp_chain_within_ranges(usize::MAX - 4, &[(0, usize::MAX)], 4).is_empty()
             && walk_fp_chain_within_ranges(base, &[(0, 8)], 4).is_empty()
-            && walked == vec![0xABCD_2000],
+            && walked == vec![0xABCD_2000]
+            && walked_capped == vec![0xCAFE_1000, 0xABCD_2000],
         "walk_fp_chain_within_ranges all branches",
     )?;
     let _ = call_prim("caml_record_backtrace", &[tag_int(0)]);

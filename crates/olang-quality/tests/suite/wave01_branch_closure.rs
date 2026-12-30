@@ -261,6 +261,7 @@ case "${x}" in
     $(cmd)
     k=v)
     ok)
+        return 0
         ;;
 esac
 while true
