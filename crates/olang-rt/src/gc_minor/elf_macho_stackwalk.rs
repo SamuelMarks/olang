@@ -265,8 +265,8 @@ mod elf_unwind {
             let (cur_pc, stack_ptr, frame_ptr, link_reg) = capture_live_elf_regs_in_frame!();
             let live_seed =
                 DwarfUnwindRegs::from_live_seed(host_arch, cur_pc, stack_ptr, frame_ptr, link_reg);
-            let is_active_thread_stack = low_sp < stack_top
-                && stack_ptr < stack_top
+            let is_active_thread_stack = stack_ptr <= low_sp
+                && low_sp < stack_top
                 && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
                 && low_sp.saturating_sub(stack_ptr) <= 64 * 1024;
             if !is_active_thread_stack {
@@ -472,8 +472,8 @@ mod macho_unwind {
                         sp_v,
                     )
                 };
-                let is_active_thread_stack = low_sp < stack_top
-                    && stack_ptr < stack_top
+                let is_active_thread_stack = stack_ptr <= low_sp
+                    && low_sp < stack_top
                     && stack_top.saturating_sub(stack_ptr) <= 128 * 1024 * 1024
                     && low_sp.saturating_sub(stack_ptr) <= 64 * 1024;
                 if !is_active_thread_stack {
@@ -553,11 +553,17 @@ pub unsafe fn unwind_host_stack_pcs(
         );
     }
     #[cfg(all(windows, target_arch = "x86_64"))]
-    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
+    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range; live capture is gated to `NT_TIB`.
     if let Some(mut cur) = unsafe {
-        Win64VirtualUnwindCursor::try_from_range_with_backend(
+        let (sb, sl, _) = crate::arch::read_current_win32_teb_stack_bounds();
+        let teb = (
+            usize::try_from(sb).unwrap_or(usize::MAX),
+            usize::try_from(sl).unwrap_or(0),
+        );
+        Win64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
             low_sp,
             stack_top,
+            Some(teb),
             win64_ntdll::host_backend(),
         )
     } {
@@ -568,11 +574,17 @@ pub unsafe fn unwind_host_stack_pcs(
         );
     }
     #[cfg(all(windows, target_arch = "aarch64"))]
-    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range.
+    // SAFETY: Caller guarantees `[low_sp .. stack_top)` is a readable stack range; live capture is gated to `NT_TIB`.
     if let Some(mut cur) = unsafe {
-        WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+        let (sb, sl, _) = crate::arch::read_current_win32_teb_stack_bounds();
+        let teb = (
+            usize::try_from(sb).unwrap_or(usize::MAX),
+            usize::try_from(sl).unwrap_or(0),
+        );
+        WinArm64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
             low_sp,
             stack_top,
+            Some(teb),
             win_arm64_ntdll::host_backend(),
         )
     } {
@@ -786,14 +798,23 @@ impl FrametableRegistry {
         out_derived: &mut Vec<DerivedPointerFixup>,
     ) {
         self.with_sorted_sites(|sites, _| {
+            #[cfg(windows)]
+            let win_teb = {
+                let (sb, sl, _) = crate::arch::read_current_win32_teb_stack_bounds();
+                Some((
+                    usize::try_from(sb).unwrap_or(usize::MAX),
+                    usize::try_from(sl).unwrap_or(0),
+                ))
+            };
             for &(low_sp, stack_top) in ranges {
                 #[cfg(all(windows, target_arch = "x86_64"))]
                 {
-                    // SAFETY: `[low_sp .. stack_top)` is a pinned native/fiber stack on Win64.
+                    // SAFETY: `[low_sp .. stack_top)` is a pinned native/fiber stack on Win64; live capture is gated to `win_teb`.
                     if let Some(mut win_cur) = unsafe {
-                        Win64VirtualUnwindCursor::try_from_range_with_backend(
+                        Win64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
                             low_sp,
                             stack_top,
+                            win_teb,
                             win64_ntdll::host_backend(),
                         )
                     } {
@@ -812,11 +833,12 @@ impl FrametableRegistry {
                 }
                 #[cfg(all(windows, target_arch = "aarch64"))]
                 {
-                    // SAFETY: `[low_sp .. stack_top)` is a pinned native/fiber stack on Windows ARM64.
+                    // SAFETY: `[low_sp .. stack_top)` is a pinned native/fiber stack on Windows ARM64; live capture is gated to `win_teb`.
                     if let Some(mut win_cur) = unsafe {
-                        WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+                        WinArm64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
                             low_sp,
                             stack_top,
+                            win_teb,
                             win_arm64_ntdll::host_backend(),
                         )
                     } {

@@ -34,11 +34,14 @@ pub use evacuate::{
     collect_minor_with_stackmaps_and_sink, evacuate_minor_roots_parallel_worker,
     evacuate_value_in_nurseries,
 };
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(crate) use win64_pe_unwind::unwind_host_win64_blocking_caller;
 pub use win64_pe_unwind::{
-    PeRuntimeFunctionArm64, PeRuntimeFunctionX64, Win64NonvolatileContextPointers,
-    Win64UnwindBackend, Win64UnwindContext, Win64VirtualUnwindCursor,
-    WinArm64NonvolatileContextPointers, WinArm64UnwindBackend, WinArm64UnwindContext,
-    WinArm64VirtualUnwindCursor,
+    PeRuntimeFunctionArm64, PeRuntimeFunctionX64, Win32UnwindSeedKind,
+    Win64NonvolatileContextPointers, Win64UnwindBackend, Win64UnwindContext,
+    Win64VirtualUnwindCursor, WinArm64NonvolatileContextPointers, WinArm64UnwindBackend,
+    WinArm64UnwindContext, WinArm64VirtualUnwindCursor, unwind_win64_blocking_caller_with_backend,
+    win32_range_allows_host_unwind,
 };
 
 /// Maximum payload word count (`wosize`) eligible for minor-heap bump allocation (`256` words).

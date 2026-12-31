@@ -12,7 +12,7 @@ use crate::frametable::StackMapArch;
 use crate::ports::{FiberArchPort, FiberEntryFn, StackContextId};
 
 use super::MachineContext;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(all(windows, target_arch = "x86_64"))))]
 use super::capture_safepoint_paused_context_in_place;
 #[cfg(windows)]
 use super::read_current_win32_teb_stack_bounds;
@@ -198,7 +198,11 @@ pub fn capture_blocking_caller_paused_context(
         let _ = stack_bounds;
         (fallback_sp, None)
     }
-    #[cfg(not(target_family = "wasm"))]
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        crate::gc_minor::unwind_host_win64_blocking_caller(fallback_sp, stack_bounds)
+    }
+    #[cfg(all(not(target_family = "wasm"), not(all(windows, target_arch = "x86_64"))))]
     {
         let mut rel_mc = MachineContext {
             words: [0_u64; MACHINE_CONTEXT_WORDS],

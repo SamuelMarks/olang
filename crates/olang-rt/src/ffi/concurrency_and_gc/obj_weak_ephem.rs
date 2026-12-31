@@ -44,15 +44,15 @@ pub(super) fn collect_peer_young_to_major_slots(
         if hdr.is_scannable() {
             // SAFETY: `[hdr_ptr + 1 .. hdr_ptr + 1 + wo)` lies inside `[young_ptr, young_end)`.
             let base = unsafe { hdr_ptr.add(1) };
+            // SAFETY: `base` points to `wo` payload words inside `[young_ptr, young_end)`.
+            let infix_limit = unsafe { hdr.closure_infix_scan_limit(base) };
             let mut idx = usize::from(hdr.tag == BlockTag::Closure);
             while idx < wo {
                 // SAFETY: `idx < wo` inside validated young block.
                 let fptr = unsafe { base.add(idx) };
                 // SAFETY: Reading aligned 64-bit payload slot.
                 let word = unsafe { fptr.read() };
-                if hdr.tag == BlockTag::Closure
-                    && DecodedHeader::from_raw(word).tag == BlockTag::Infix
-                {
+                if DecodedHeader::is_embedded_infix_header_at(word, idx, wo, infix_limit) {
                     idx = idx.saturating_add(2);
                     continue;
                 }
@@ -510,12 +510,13 @@ fn compute_obj_reachable_words(raw_root: RuntimeValue, caller_sp: usize) -> i64 
             }
             let _ = blk.as_block_ptr().ok().map(|base| {
                 let len = usize::try_from(blk_hdr.wosize_words).unwrap_or(0);
+                // SAFETY: `base` points to `len` payload words of live block `blk`.
+                let infix_limit = unsafe { blk_hdr.closure_infix_scan_limit(base) };
                 let mut idx = usize::from(blk_hdr.tag == BlockTag::Closure);
                 while idx < len {
                     // SAFETY: `idx < blk_hdr.wosize_words` on live `MajorHeap` block `blk`.
                     let child_raw = unsafe { base.add(idx).read() };
-                    if blk_hdr.tag == BlockTag::Closure
-                        && DecodedHeader::from_raw(child_raw).tag == BlockTag::Infix
+                    if DecodedHeader::is_embedded_infix_header_at(child_raw, idx, len, infix_limit)
                     {
                         idx = idx.saturating_add(2);
                         continue;

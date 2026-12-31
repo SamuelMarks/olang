@@ -8,7 +8,8 @@ use crate::ffi::{
     ensure_thread_domain_ptr, global_runtime, or_raise_invalid_arg,
     poll_current_domain_stw_if_attached, raise_named_with_rust_str, with_all_thread_domains,
     with_gc_roots_frametables_and_inner_no_poll, with_global_inner, with_global_inner_no_poll,
-    with_global_roots_write, with_thread_domain, write_block_words_unchecked,
+    with_global_roots_write, with_live_stw_thread_domains, with_thread_domain,
+    write_block_words_unchecked,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::frametable::StackMapArch;
@@ -70,7 +71,7 @@ struct AllDomainsMajorRootSnapshot {
 /// # Returns
 /// [`AllDomainsMajorRootSnapshot`] capturing all root slots, live continuations, and conservative pins.
 fn collect_all_domains_major_roots(
-    domains: &mut [Box<ThreadDomainContext>],
+    domains: &mut [&mut ThreadDomainContext],
     leader_dom: DomainId,
     caller_sp: usize,
     slab_policy: DomainSlabReleasePolicy,
@@ -215,15 +216,16 @@ pub(in crate::ffi) fn drain_and_run_finalisers() {
 /// * `leader_dom` - Calling [`DomainId`].
 /// * `caller_sp` - Calling domain stack pointer.
 /// * `major_heap` - Mutable [`MajorHeap`] whose slab statistics are snapshotted.
-fn refresh_quick_stat_locked(
-    domains: &[Box<ThreadDomainContext>],
+fn refresh_quick_stat_locked<D: AsRef<ThreadDomainContext>>(
+    domains: &[D],
     leader_dom: DomainId,
     caller_sp: usize,
     major_heap: &mut MajorHeap<HostMemoryPort>,
 ) {
     let mut caller_stack_words = 0_usize;
     let mut all_stacks_words = 0_usize;
-    for (idx, dom) in domains.iter().enumerate() {
+    for (idx, dom_entry) in domains.iter().enumerate() {
+        let dom = dom_entry.as_ref();
         let dom_id = dom.state.domain_id_typed();
         let sp = if dom_id == leader_dom {
             caller_sp
@@ -262,8 +264,8 @@ fn refresh_quick_stat_locked(
 /// * `caller_sp` - Native stack pointer of `leader_dom`.
 fn run_major_mark_init_stw(leader_dom: DomainId, caller_sp: usize) {
     or_raise_invalid_arg(run_minor_gc_coordinated(caller_sp));
-    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |_live| {
-        with_all_thread_domains(|domains| {
+    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |live| {
+        with_live_stw_thread_domains(live, |domains| {
             with_gc_roots_frametables_and_inner_no_poll(|global_roots, frametables, inner| {
                 inner.invalidate_inline_method_caches();
                 let snap = collect_all_domains_major_roots(
@@ -326,7 +328,7 @@ fn run_concurrent_marking_slice_no_stw(budget: usize) -> (usize, bool) {
 /// * `domains` - Slice of all paused [`ThreadDomainContext`]s.
 /// * `inner` - Locked [`GlobalFfiInner`].
 fn drain_all_domain_mark_stacks_at_stw(
-    domains: &[Box<ThreadDomainContext>],
+    domains: &[&mut ThreadDomainContext],
     inner: &mut GlobalFfiInner,
 ) {
     if inner.major_heap.phase() == MajorGcPhase::Marking {
@@ -349,8 +351,8 @@ fn drain_all_domain_mark_stacks_at_stw(
 /// * `leader_dom` - [`DomainId`] driving mark termination.
 /// * `caller_sp` - Native stack pointer of `leader_dom`.
 fn run_major_mark_termination_stw(leader_dom: DomainId, caller_sp: usize) {
-    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |_live| {
-        with_all_thread_domains(|domains| {
+    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |live| {
+        with_live_stw_thread_domains(live, |domains| {
             with_gc_roots_frametables_and_inner_no_poll(|global_roots, frametables, inner| {
                 drain_all_domain_mark_stacks_at_stw(domains, inner);
                 let snap = collect_all_domains_major_roots(
@@ -635,7 +637,7 @@ pub(in crate::ffi) fn run_major_slice_concurrent(caller_sp: usize, mode: MajorSl
 /// * `domains` - Mutable slice of all paused [`ThreadDomainContext`]s.
 /// * `inner` - Locked [`GlobalFfiInner`].
 fn consolidate_domain_major_queues_at_stw(
-    domains: &mut [Box<ThreadDomainContext>],
+    domains: &mut [&mut ThreadDomainContext],
     inner: &mut GlobalFfiInner,
 ) {
     drain_all_domain_mark_stacks_at_stw(domains, inner);
@@ -668,8 +670,8 @@ pub(in crate::ffi) fn run_full_major_gc_cycle(caller_sp: usize) {
         crate::runtime_events::PhaseEdge::Begin,
         crate::runtime_events::RuntimePhase::Major,
     );
-    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |_live| {
-        with_all_thread_domains(|domains| {
+    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |live| {
+        with_live_stw_thread_domains(live, |domains| {
             with_gc_roots_frametables_and_inner_no_poll(|global_roots, frametables, inner| {
                 inner.invalidate_inline_method_caches();
                 consolidate_domain_major_queues_at_stw(domains, inner);
@@ -740,8 +742,8 @@ fn run_evacuating_compaction_cycle(caller_sp: usize) {
         crate::runtime_events::PhaseEdge::Begin,
         crate::runtime_events::RuntimePhase::Compact,
     );
-    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |_live| {
-        with_all_thread_domains(|domains| {
+    let stw_res = global_runtime().stw.run_stw_handshake(leader_dom, |live| {
+        with_live_stw_thread_domains(live, |domains| {
             with_gc_roots_frametables_and_inner_no_poll(|global_roots, frametables, inner| {
                 consolidate_domain_major_queues_at_stw(domains, inner);
                 inner.major_heap.note_forced_major_collection();

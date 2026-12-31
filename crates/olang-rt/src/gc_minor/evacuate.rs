@@ -693,14 +693,15 @@ pub unsafe fn evacuate_minor_roots_parallel_worker<S: MinorPromotionSink>(
         let hdr = unsafe { promoted_blk.read_header()? };
         let ptr = promoted_blk.as_block_ptr()?;
         let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        // SAFETY: `ptr` points to `len` copied payload words of `promoted_blk`.
+        let infix_limit = unsafe { hdr.closure_infix_scan_limit(ptr) };
         let mut idx = usize::from(hdr.tag == BlockTag::Closure);
         while idx < len {
             // SAFETY: `idx < len` inside `promoted_blk`.
             let field_ptr = unsafe { ptr.add(idx) };
             // SAFETY: `field_ptr` is exclusively owned by this worker until STW ends.
             let raw_word = unsafe { field_ptr.read() };
-            let maybe_infix = DecodedHeader::from_raw(raw_word);
-            if hdr.tag == BlockTag::Closure && maybe_infix.tag == BlockTag::Infix {
+            if DecodedHeader::is_embedded_infix_header_at(raw_word, idx, len, infix_limit) {
                 idx = idx.saturating_add(2);
                 continue;
             }

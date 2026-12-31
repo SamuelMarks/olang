@@ -134,6 +134,71 @@ impl DecodedHeader {
     pub const fn is_scannable(self) -> bool {
         self.tag.to_byte() < NO_SCAN_TAG_BYTE
     }
+
+    /// Computes the exclusive upper word index `[2 .. limit)` within which embedded `Infix_tag` (`249`)
+    /// headers may appear inside a `Closure_tag` (`247`) block at `base_ptr`.
+    ///
+    /// Captured environment slots `[env_start .. wosize)` hold arbitrary OCaml [`RuntimeValue`]s
+    /// (including negative immediates such as `Val_int(-4) = 0xFFFF_FFFF_FFFF_FFF9` whose low byte
+    /// `0xF9 == 249` numerically matches `Infix_tag`) and must never be skipped as `Infix_tag` headers.
+    ///
+    /// # Arguments
+    /// * `base_ptr` - Non-null field-0 pointer of the heap block described by `self`.
+    ///
+    /// # Returns
+    /// Exclusive word-index upper bound (`0` when `self.tag != BlockTag::Closure` or `wosize < 4`).
+    ///
+    /// # Safety
+    /// Caller must ensure `base_ptr` points to at least `self.wosize_words` readable `u64` words
+    /// whenever `self.tag == BlockTag::Closure && self.wosize_words >= 4`.
+    #[must_use]
+    #[inline]
+    pub unsafe fn closure_infix_scan_limit(self, base_ptr: *const u64) -> usize {
+        let len = usize::try_from(self.wosize_words).unwrap_or(0);
+        if self.tag != BlockTag::Closure || len < 4 {
+            return 0;
+        }
+        // SAFETY: `self.tag == BlockTag::Closure` and `len >= 4`, so `base_ptr.add(1)` (`closinfo`) is readable.
+        let closinfo = unsafe { base_ptr.add(1).read() };
+        let packed_env_start = usize::try_from(((closinfo >> 1) >> 32) & 0x1FFF_FFFF).unwrap_or(0);
+        if (2..=len).contains(&packed_env_start) {
+            packed_env_start
+        } else if (closinfo & (1_u64 << 62)) != 0 {
+            2
+        } else {
+            len.saturating_sub(1)
+        }
+    }
+
+    /// Tests whether `raw_word` at `idx` inside a `Closure_tag` block of payload length `len`
+    /// (`infix_limit` from [`Self::closure_infix_scan_limit`]) is an embedded `Infix_tag` (`249`) header.
+    ///
+    /// # Arguments
+    /// * `raw_word` - Candidate 64-bit word read from `base_ptr.add(idx)`.
+    /// * `idx` - Zero-based payload word index inside the `Closure_tag` block.
+    /// * `len` - Payload `wosize` word count of the enclosing `Closure_tag` block.
+    /// * `infix_limit` - Exclusive upper word index returned by [`Self::closure_infix_scan_limit`].
+    ///
+    /// # Returns
+    /// `true` iff `idx` lies in `2..infix_limit` and `raw_word` is a `GcColor::Zero` `Infix_tag` header
+    /// with `1 <= wosize <= len`.
+    #[must_use]
+    #[inline]
+    pub fn is_embedded_infix_header_at(
+        raw_word: u64,
+        idx: usize,
+        len: usize,
+        infix_limit: usize,
+    ) -> bool {
+        if !(2..infix_limit).contains(&idx) {
+            return false;
+        }
+        let sub = Self::from_raw(raw_word);
+        let len_u64 = u64::try_from(len).unwrap_or(u64::MAX);
+        sub.tag == BlockTag::Infix
+            && sub.color == GcColor::Zero
+            && (1..=len_u64).contains(&sub.wosize_words)
+    }
 }
 
 /// Computes the word count (`wosize`) and trailing pad byte required for an OCaml `String_tag` of `byte_len` bytes.

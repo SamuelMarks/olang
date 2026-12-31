@@ -792,12 +792,14 @@ unsafe fn record_closure_infix_relocations(
         return;
     }
     let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
+    // SAFETY: `dst_f0` points to `len` valid payload words of `hdr`.
+    let infix_limit = unsafe { hdr.closure_infix_scan_limit(dst_f0) };
     let mut idx = 1_usize;
     while idx < len {
         // SAFETY: `idx < len` inside `dst_f0`.
         let word = unsafe { dst_f0.add(idx).read() };
-        let sub_hdr = DecodedHeader::from_raw(word);
-        if sub_hdr.tag == BlockTag::Infix {
+        if DecodedHeader::is_embedded_infix_header_at(word, idx, len, infix_limit) {
+            let sub_hdr = DecodedHeader::from_raw(word);
             let infix_field_ofs_bytes =
                 u64::try_from(idx.saturating_add(1).saturating_mul(8)).unwrap_or(0);
             if sub_hdr.wosize_words.saturating_mul(8) == infix_field_ofs_bytes {
@@ -835,13 +837,14 @@ unsafe fn rewrite_single_block_fields(
     let ptr = blk.as_block_ptr()?;
     let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
     if hdr.is_scannable() {
+        // SAFETY: `ptr` points to `len` payload words of surviving block `blk`.
+        let infix_limit = unsafe { hdr.closure_infix_scan_limit(ptr) };
         let mut idx = usize::from(hdr.tag == BlockTag::Closure);
         while idx < len {
             // SAFETY: `idx < len` inside `blk`.
             let fptr = unsafe { ptr.add(idx) };
             let word = unsafe { fptr.read() };
-            if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(word).tag == BlockTag::Infix
-            {
+            if DecodedHeader::is_embedded_infix_header_at(word, idx, len, infix_limit) {
                 idx = idx.saturating_add(2);
                 continue;
             }

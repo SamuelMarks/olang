@@ -459,6 +459,33 @@ pub(super) fn with_all_thread_domains<R, F: FnOnce(&mut [Box<ThreadDomainContext
     f(&mut guard)
 }
 
+/// Runs `f` with mutable references to only the non-terminated `live` [`ThreadDomainContext`]s
+/// participating in an active STW handshake (`rank 1`).
+///
+/// Excludes any concurrently exiting thread that has already transitioned to
+/// [`DomainExecMode::Terminated`] in `StwCoordinator` prior to removing its entry from
+/// `thread_domain_table()`, preventing STW GC from scanning an unmapping OS thread stack.
+///
+/// # Arguments
+/// * `live` - Slice of non-terminated [`DomainId`]s supplied by `StwCoordinator::run_stw_handshake`.
+/// * `f` - Closure inspecting or mutating `&mut [&mut ThreadDomainContext]`.
+///
+/// # Returns
+/// Result of `f`.
+pub(super) fn with_live_stw_thread_domains<R, F: FnOnce(&mut [&mut ThreadDomainContext]) -> R>(
+    live: &[DomainId],
+    f: F,
+) -> R {
+    with_all_thread_domains(|domains| {
+        let mut live_refs: Vec<&mut ThreadDomainContext> = domains
+            .iter_mut()
+            .map(Box::as_mut)
+            .filter(|dom| live.contains(&dom.state.domain_id_typed()))
+            .collect();
+        f(&mut live_refs)
+    })
+}
+
 /// Routes a signal safepoint interrupt to a **single** eligible domain (preferring the calling
 /// domain when attached in `Mutator` mode, else the first `Mutator` domain, else the first attached
 /// domain) so asynchronous signals do not stall all peer domains.

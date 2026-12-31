@@ -31,8 +31,66 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  verify-green-push:
+    name: Verify Previous Green Non-Release Push
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      contents: read
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Require completed green non-release push CI run for ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Verifying previous green non-release push run of ci.yml for commit ${GITHUB_SHA} (tag ${GITHUB_REF_NAME})..."
+          runs_json="$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/workflows/ci.yml/runs?head_sha=${GITHUB_SHA}&event=push&per_page=100" | jq -s '[.[].workflow_runs[]]')"
+          candidate_ids="$(jq -r --arg cur "${GITHUB_RUN_ID}" '
+            .[]
+            | select((.id | tostring) != $cur and .status == "completed" and .conclusion == "success")
+            | .id
+          ' <<< "${runs_json}")"
+
+          verified_run_id=""
+          verified_run_url=""
+          for run_id in ${candidate_ids}; do
+            jobs_json="$(gh api --paginate "/repos/${GITHUB_REPOSITORY}/actions/runs/${run_id}/jobs?per_page=100" | jq -s '[.[].jobs[]]')"
+            if jq -e '
+              def ok_prefix($p):
+                [ .[] | select(.name | startswith($p)) ] as $m
+                | ($m | length) > 0 and ($m | all(.conclusion == "success"));
+              ok_prefix("Pre-commit (") and
+              ok_prefix("Dependency & License Audit (cargo-deny)") and
+              ok_prefix("Build, Lint, Test & LIT (") and
+              ok_prefix("MSVC Differential Oracle, Fuzzer & Benchmarks") and
+              ok_prefix("WebAssembly Differential Oracle, Fuzzer & Benchmarks") and
+              ok_prefix("5-Arch Linux QEMU Cross-Execution")
+            ' <<< "${jobs_json}" >/dev/null; then
+              verified_run_id="${run_id}"
+              verified_run_url="$(jq -r --arg id "${run_id}" '.[] | select((.id | tostring) == $id) | .html_url' <<< "${runs_json}" | head -n 1)"
+              break
+            fi
+          done
+
+          if [[ -z "${verified_run_id}" ]]; then
+            in_prog_url="$(jq -r --arg cur "${GITHUB_RUN_ID}" '
+              [ .[] | select((.id | tostring) != $cur and .status != "completed") | .html_url ] | first // empty
+            ' <<< "${runs_json}")"
+            echo "::error::Release blocked for ${GITHUB_REF_NAME}: no completed green non-release push CI run found for commit ${GITHUB_SHA}." >&2
+            if [[ -n "${in_prog_url}" ]]; then
+              echo "::error::A non-release push run for ${GITHUB_SHA} is still in progress (${in_prog_url}); wait for it to succeed first." >&2
+            fi
+            exit 1
+          fi
+
+          echo "Verified green non-release push CI run ${verified_run_id} (${verified_run_url}) for commit ${GITHUB_SHA}."
+
   pre-commit:
     name: Pre-commit (${{ matrix.label }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -523,6 +581,7 @@ jobs:
 
   deny:
     name: Dependency & License Audit (cargo-deny)
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -545,6 +604,7 @@ jobs:
 
   cross-platform-test:
     name: Build, Lint, Test & LIT (${{ matrix.target }})
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -1094,6 +1154,7 @@ jobs:
 
   msvc-oracle-and-benchmarks:
     name: MSVC Differential Oracle, Fuzzer & Benchmarks (x86_64-pc-windows-msvc)
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: windows-2025
     timeout-minutes: 90
     steps:
@@ -1334,10 +1395,10 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          if ($env:GITHUB_REF -like "refs/tags/v*") {
-            $fuzzCount = 500
-          } else {
+          if ($env:GITHUB_EVENT_NAME -eq "pull_request") {
             $fuzzCount = 100
+          } else {
+            $fuzzCount = 500
           }
           & ./target/release/olang-test.exe fuzz-gen `
             --seed 1 `
@@ -1366,6 +1427,7 @@ jobs:
 
   wasm-oracle-fuzz-and-benchmarks:
     name: WebAssembly Differential Oracle, Fuzzer & Benchmarks (wasm32-wasip1 / threads)
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -1642,10 +1704,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            FUZZ_COUNT=500
-          else
+          if [[ "${GITHUB_EVENT_NAME}" == "pull_request" ]]; then
             FUZZ_COUNT=100
+          else
+            FUZZ_COUNT=500
           fi
           ./target/release/olang-test fuzz-gen \
             --seed 1 \
@@ -1675,6 +1737,7 @@ jobs:
 
   linux-5arch-qemu:
     name: 5-Arch Linux QEMU Cross-Execution (x86_64, aarch64, riscv64gc, s390x, powerpc64le)
+    if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -1927,13 +1990,24 @@ jobs:
   build-release:
     name: Build Release Package (${{ matrix.target }})
     needs:
+      - verify-green-push
       - pre-commit
       - deny
       - cross-platform-test
       - msvc-oracle-and-benchmarks
       - wasm-oracle-fuzz-and-benchmarks
       - linux-5arch-qemu
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: >-
+      always() && !cancelled() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.verify-green-push.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v') &&
+         needs.pre-commit.result == 'success' &&
+         needs.deny.result == 'success' &&
+         needs.cross-platform-test.result == 'success' &&
+         needs.msvc-oracle-and-benchmarks.result == 'success' &&
+         needs.wasm-oracle-fuzz-and-benchmarks.result == 'success' &&
+         needs.linux-5arch-qemu.result == 'success')
+      )
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -2719,13 +2793,24 @@ jobs:
   build-wasm-release:
     name: Build Universal WebAssembly SDK & Split-DWARF Packages
     needs:
+      - verify-green-push
       - pre-commit
       - deny
       - cross-platform-test
       - msvc-oracle-and-benchmarks
       - wasm-oracle-fuzz-and-benchmarks
       - linux-5arch-qemu
-    if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+    if: >-
+      always() && !cancelled() && (
+        (startsWith(github.ref, 'refs/tags/v') && needs.verify-green-push.result == 'success') ||
+        (github.event_name == 'workflow_dispatch' && !startsWith(github.ref, 'refs/tags/v') &&
+         needs.pre-commit.result == 'success' &&
+         needs.deny.result == 'success' &&
+         needs.cross-platform-test.result == 'success' &&
+         needs.msvc-oracle-and-benchmarks.result == 'success' &&
+         needs.wasm-oracle-fuzz-and-benchmarks.result == 'success' &&
+         needs.linux-5arch-qemu.result == 'success')
+      )
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     steps:
@@ -3164,9 +3249,14 @@ jobs:
   release:
     name: Publish GitHub Release (${{ github.ref_name }})
     needs:
+      - verify-green-push
       - build-release
       - build-wasm-release
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') &&
+      needs.verify-green-push.result == 'success' &&
+      needs.build-release.result == 'success' &&
+      needs.build-wasm-release.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

@@ -40,7 +40,7 @@ use global_runtime::{
     query_os_thread_stack_geometry, with_all_thread_domains, with_channel_mut, with_channels_read,
     with_channels_write, with_frametables_write, with_gc_roots_and_frametables,
     with_gc_roots_frametables_and_inner_no_poll, with_global_inner, with_global_inner_no_poll,
-    with_global_roots_write, with_thread_domain,
+    with_global_roots_write, with_live_stw_thread_domains, with_thread_domain,
 };
 pub use global_runtime::{
     caml_callback, caml_callback2, caml_callback3, caml_callbackN, has_dirty_direct_shr_flag,
@@ -575,9 +575,13 @@ pub unsafe extern "C" fn caml_c_thread_register() -> i32 {
     let _ = ensure_thread_domain_ptr();
     if was_unattached {
         let sp_anchor: u64 = 0;
+        let fallback_sp = (&raw const sp_anchor).addr();
         let dom = with_thread_domain(|tctx| {
-            tctx.last_safepoint_sp
-                .store((&raw const sp_anchor).addr(), Ordering::Release);
+            let (_, top_sp) = tctx
+                .hw_fibers
+                .active_fiber_stack_bounds()
+                .unwrap_or((0, fallback_sp));
+            tctx.last_safepoint_sp.store(top_sp, Ordering::Release);
             tctx.state.domain_id_typed()
         });
         let _ = global_runtime().stw.enter_blocking_section(dom);
@@ -607,11 +611,20 @@ pub unsafe extern "C" fn caml_c_thread_unregister() -> i32 {
     let sp_anchor: u64 = 0;
     let caller_sp = (&raw const sp_anchor).addr();
     let actions = with_thread_domain(|tctx| {
-        if tctx.state.young_ptr.raw() < tctx.state.young_end.raw() || !tctx.remembered.is_empty() {
+        let res = if tctx.state.young_ptr.raw() < tctx.state.young_end.raw()
+            || !tctx.remembered.is_empty()
+        {
             concurrency_and_gc::promote_domain_minor_auto(tctx, caller_sp)
         } else {
             Ok(Vec::new())
-        }
+        };
+        tctx.state.local_roots = AbiPtr64::null();
+        let (_, top_sp) = tctx
+            .hw_fibers
+            .active_fiber_stack_bounds()
+            .unwrap_or((0, caller_sp));
+        tctx.last_safepoint_sp.store(top_sp, Ordering::Release);
+        res
     });
     let acts = actions.unwrap_or_default();
     if !acts.is_empty() {

@@ -138,6 +138,87 @@ impl Win64UnwindContext {
             tail: [0; 122],
         }
     }
+
+    /// Packs the non-volatile `Win64` integer registers, `Rsp`, and `Rip` back into a [`crate::arch::MachineContext`].
+    ///
+    /// # Returns
+    /// Populated `Win64` [`crate::arch::MachineContext`] (`words[0..10]` = `rbx, rbp, rdi, rsi, r12..r15, rsp, rip`).
+    #[must_use]
+    pub const fn to_win64_machine_context(&self) -> crate::arch::MachineContext {
+        let [
+            _,
+            _,
+            _,
+            reg_bx,
+            stack_ptr,
+            frame_base,
+            src_idx,
+            dest_idx,
+            _,
+            _,
+            _,
+            _,
+            r12_val,
+            r13_val,
+            r14_val,
+            r15_val,
+        ] = self.gpr;
+        let mut mc = crate::arch::MachineContext::zeroed();
+        let [w0, w1, w2, w3, w4, w5, w6, w7, w8, w9, ..] = &mut mc.words;
+        *w0 = reg_bx;
+        *w1 = frame_base;
+        *w2 = dest_idx;
+        *w3 = src_idx;
+        *w4 = r12_val;
+        *w5 = r13_val;
+        *w6 = r14_val;
+        *w7 = r15_val;
+        *w8 = stack_ptr;
+        *w9 = self.rip;
+        mc
+    }
+}
+
+/// Register-context seed origin for Windows `.pdata` virtual stack unwinding.
+#[derive(Clone, Copy)]
+pub enum Win32UnwindSeedKind {
+    /// Unwinding begins from a registered paused fiber or `BlockingSection` [`crate::arch::MachineContext`].
+    PausedMachineContext,
+    /// Unwinding begins from a live `ntdll!RtlCaptureContext` snapshot on the calling Win32 thread.
+    LiveCaptureContext,
+}
+
+/// Checks whether `[low_sp .. stack_top)` is eligible for Windows host `.pdata` virtual unwinding.
+///
+/// Permits unwinding whenever `low_sp < stack_top` and either `seed_kind` is
+/// [`Win32UnwindSeedKind::PausedMachineContext`] or `[low_sp .. stack_top]` lies wholly inside the calling
+/// Win32 thread's `NT_TIB` `[StackLimit .. StackBase]` bounds (preventing cross-stack `RtlVirtualUnwind`
+/// faults across adjacent `VirtualAlloc` fiber segments or `BlockingSection` peer thread stacks).
+///
+/// # Arguments
+/// * `seed_kind` - [`Win32UnwindSeedKind`] indicating paused-context vs live `RtlCaptureContext` seeding.
+/// * `range` - Candidate `(low_sp, stack_top)` stack interval.
+/// * `teb_base_and_limit` - Optional `(StackBase, StackLimit)` pair read from the calling thread's `NT_TIB`.
+///
+/// # Returns
+/// `true` if host `.pdata` unwinding may proceed safely on `range`.
+#[must_use]
+pub const fn win32_range_allows_host_unwind(
+    seed_kind: Win32UnwindSeedKind,
+    range: (usize, usize),
+    teb_base_and_limit: Option<(usize, usize)>,
+) -> bool {
+    let (low_sp, stack_top) = range;
+    if low_sp >= stack_top {
+        return false;
+    }
+    match seed_kind {
+        Win32UnwindSeedKind::PausedMachineContext => true,
+        Win32UnwindSeedKind::LiveCaptureContext => match teb_base_and_limit {
+            Some((teb_top, teb_limit)) => low_sp >= teb_limit && stack_top <= teb_top,
+            None => true,
+        },
+    }
 }
 
 /// Pluggable register-capture, `.pdata` lookup, and single-frame virtual-unwind function table for [`Win64VirtualUnwindCursor`].
@@ -196,28 +277,60 @@ impl Win64VirtualUnwindCursor {
         stack_top: usize,
         backend: Win64UnwindBackend,
     ) -> Option<Self> {
-        let (mut ctx, read_low, mc_addr_opt) =
-            if let Some((mc, mc_addr)) = crate::arch::lookup_paused_context_entry_by_sp(low_sp) {
-                (
-                    Win64UnwindContext::from_win64_machine_context(&mc),
-                    low_sp,
-                    mc_addr,
-                )
-            } else {
-                let mut captured = Win64UnwindContext::zeroed();
-                // SAFETY: `capture_fn` snapshots the calling thread's live Win64 register context.
-                unsafe { (backend.capture_fn)(&raw mut captured) };
-                let [_, _, _, _, rsp_val, ..] = captured.gpr;
-                let cap_sp = usize::try_from(rsp_val).unwrap_or(0);
-                if cap_sp > low_sp
-                    || low_sp >= stack_top
-                    || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
-                    || low_sp.saturating_sub(cap_sp) > 64 * 1024
-                {
-                    return None;
-                }
-                (captured, cap_sp, None)
-            };
+        // SAFETY: Forwarding caller-guaranteed `[low_sp .. stack_top)` stack precondition without TEB gating.
+        unsafe { Self::try_from_range_with_teb_and_backend(low_sp, stack_top, None, backend) }
+    }
+
+    /// Anchors an exact `.pdata`-backed `Win64` unwind cursor while optionally gating live
+    /// `RtlCaptureContext` unwinding against the calling Win32 thread's `NT_TIB` `(StackBase, StackLimit)`.
+    ///
+    /// # Arguments
+    /// * `low_sp` - Lower stack address bound.
+    /// * `stack_top` - Upper stack address bound.
+    /// * `teb_bounds` - Optional `(StackBase, StackLimit)` pair of the calling Win32 thread.
+    /// * `backend` - [`Win64UnwindBackend`] capture, `.pdata` lookup, and unwind provider.
+    ///
+    /// # Returns
+    /// `Some(Win64VirtualUnwindCursor)` positioned at the first frame inside `(low_sp .. stack_top]`, else `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
+    #[must_use]
+    pub unsafe fn try_from_range_with_teb_and_backend(
+        low_sp: usize,
+        stack_top: usize,
+        teb_bounds: Option<(usize, usize)>,
+        backend: Win64UnwindBackend,
+    ) -> Option<Self> {
+        let paused_opt = crate::arch::lookup_paused_context_entry_by_sp(low_sp);
+        let seed_kind = if paused_opt.is_some() {
+            Win32UnwindSeedKind::PausedMachineContext
+        } else {
+            Win32UnwindSeedKind::LiveCaptureContext
+        };
+        if !win32_range_allows_host_unwind(seed_kind, (low_sp, stack_top), teb_bounds) {
+            return None;
+        }
+        let (mut ctx, read_low, mc_addr_opt) = if let Some((mc, mc_addr)) = paused_opt {
+            (
+                Win64UnwindContext::from_win64_machine_context(&mc),
+                low_sp,
+                mc_addr,
+            )
+        } else {
+            let mut captured = Win64UnwindContext::zeroed();
+            // SAFETY: `capture_fn` snapshots the calling thread's live Win64 register context.
+            unsafe { (backend.capture_fn)(&raw mut captured) };
+            let [_, _, _, _, rsp_val, ..] = captured.gpr;
+            let cap_sp = usize::try_from(rsp_val).unwrap_or(0);
+            if cap_sp > low_sp
+                || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
+                || low_sp.saturating_sub(cap_sp) > 64 * 1024
+            {
+                return None;
+            }
+            (captured, cap_sp, None)
+        };
 
         let mut nv_ptrs =
             Win64NonvolatileContextPointers::seed_from_paused_win64_mc_addr(mc_addr_opt);
@@ -226,7 +339,7 @@ impl Win64VirtualUnwindCursor {
             let [_, _, _, _, cur_rsp_u64, ..] = ctx.gpr;
             let cur_pc = ctx.rip;
             let cur_sp = usize::try_from(cur_rsp_u64).unwrap_or(0);
-            if cur_pc == 0 || cur_sp >= stack_top {
+            if cur_pc == 0 || cur_sp < read_low || cur_sp.saturating_add(8) > stack_top {
                 return None;
             }
             let mut image_base: u64 = 0;
@@ -383,7 +496,10 @@ impl FrameUnwindCursor for Win64VirtualUnwindCursor {
             return Some(self.snapshot_current());
         }
         let (control_pc, prev_sp) = self.current_pc_and_sp();
-        if control_pc == 0 || prev_sp >= self.stack_bounds.1 {
+        if control_pc == 0
+            || prev_sp < self.stack_bounds.0
+            || prev_sp.saturating_add(8) > self.stack_bounds.1
+        {
             self.finished = true;
             return None;
         }
@@ -410,6 +526,79 @@ impl FrameUnwindCursor for Win64VirtualUnwindCursor {
             return None;
         }
         Some(self.snapshot_current())
+    }
+}
+
+/// Unwinds past `caml_release_runtime_system` on `Win64` using `.pdata` (`backend`) to snapshot
+/// the frozen caller's exact [`crate::arch::MachineContext`] without assuming `SysV` `[rbp, rbp + 8]` links.
+///
+/// # Arguments
+/// * `fallback_sp` - Stack pointer inside `caml_release_runtime_system` / `try_systhread_release_domain`.
+/// * `stack_bounds` - Active `(stack_base, stack_top)` interval of the calling thread or fiber.
+/// * `teb_bounds` - Optional `(StackBase, StackLimit)` pair of the calling Win32 thread.
+/// * `backend` - [`Win64UnwindBackend`] `.pdata` capture, lookup, and virtual-unwind provider.
+///
+/// # Returns
+/// Pair `(effective_low_sp, optional_paused_mc)` positioned at the frozen caller above `fallback_sp`.
+///
+/// # Safety
+/// Caller must ensure `[fallback_sp .. stack_bounds.1)` is a readable live stack when `stack_bounds.0 < stack_bounds.1`.
+#[must_use]
+pub unsafe fn unwind_win64_blocking_caller_with_backend(
+    fallback_sp: usize,
+    stack_bounds: (usize, usize),
+    teb_bounds: Option<(usize, usize)>,
+    backend: Win64UnwindBackend,
+) -> (usize, Option<crate::arch::MachineContext>) {
+    if stack_bounds.0 >= stack_bounds.1 {
+        return (fallback_sp, None);
+    }
+    // SAFETY: Caller guarantees `[fallback_sp .. stack_bounds.1)` belongs to the live calling stack.
+    let Some(cur) = (unsafe {
+        Win64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
+            fallback_sp,
+            stack_bounds.1,
+            teb_bounds,
+            backend,
+        )
+    }) else {
+        return (fallback_sp, None);
+    };
+    let (_, caller_sp) = cur.current_pc_and_sp();
+    let mut frozen_mc = cur.ctx.to_win64_machine_context();
+    let [_, _, _, _, _, _, _, _, _, rip_slot, ..] = &mut frozen_mc.words;
+    *rip_slot = rip_slot.saturating_sub(1);
+    (caller_sp, Some(frozen_mc))
+}
+
+/// Host `x86_64-pc-windows-msvc` wrapper invoking [`unwind_win64_blocking_caller_with_backend`]
+/// with `ntdll` `.pdata` tables and the calling thread's live `NT_TIB` stack bounds.
+///
+/// # Arguments
+/// * `fallback_sp` - Stack pointer inside `caml_release_runtime_system` / `try_systhread_release_domain`.
+/// * `stack_bounds` - Active `(stack_base, stack_top)` interval of the calling thread or fiber.
+///
+/// # Returns
+/// Pair `(effective_low_sp, optional_paused_mc)`.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[must_use]
+pub(crate) fn unwind_host_win64_blocking_caller(
+    fallback_sp: usize,
+    stack_bounds: (usize, usize),
+) -> (usize, Option<crate::arch::MachineContext>) {
+    let (sb, sl, _) = crate::arch::read_current_win32_teb_stack_bounds();
+    let teb = (
+        usize::try_from(sb).unwrap_or(usize::MAX),
+        usize::try_from(sl).unwrap_or(0),
+    );
+    // SAFETY: Executed directly on the calling Win64 thread's live stack gated by `NT_TIB` `teb`.
+    unsafe {
+        unwind_win64_blocking_caller_with_backend(
+            fallback_sp,
+            stack_bounds,
+            Some(teb),
+            win64_ntdll::host_backend(),
+        )
     }
 }
 
@@ -701,27 +890,59 @@ impl WinArm64VirtualUnwindCursor {
         stack_top: usize,
         backend: WinArm64UnwindBackend,
     ) -> Option<Self> {
-        let (mut ctx, read_low, mc_addr_opt) =
-            if let Some((mc, mc_addr)) = crate::arch::lookup_paused_context_entry_by_sp(low_sp) {
-                (
-                    WinArm64UnwindContext::from_arm64_machine_context(&mc),
-                    low_sp,
-                    mc_addr,
-                )
-            } else {
-                let mut captured = WinArm64UnwindContext::zeroed();
-                // SAFETY: `capture_fn` snapshots the calling thread's live ARM64 register context.
-                unsafe { (backend.capture_fn)(&raw mut captured) };
-                let cap_sp = usize::try_from(captured.sp).unwrap_or(0);
-                if cap_sp > low_sp
-                    || low_sp >= stack_top
-                    || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
-                    || low_sp.saturating_sub(cap_sp) > 64 * 1024
-                {
-                    return None;
-                }
-                (captured, cap_sp, None)
-            };
+        // SAFETY: Forwarding caller-guaranteed `[low_sp .. stack_top)` stack precondition without TEB gating.
+        unsafe { Self::try_from_range_with_teb_and_backend(low_sp, stack_top, None, backend) }
+    }
+
+    /// Anchors an exact `.pdata`-backed Windows `ARM64` unwind cursor while optionally gating live
+    /// `RtlCaptureContext` unwinding against the calling Win32 thread's `NT_TIB` `(StackBase, StackLimit)`.
+    ///
+    /// # Arguments
+    /// * `low_sp` - Lower stack address bound.
+    /// * `stack_top` - Upper stack address bound.
+    /// * `teb_bounds` - Optional `(StackBase, StackLimit)` pair of the calling Win32 thread.
+    /// * `backend` - [`WinArm64UnwindBackend`] capture, `.pdata` lookup, and unwind provider.
+    ///
+    /// # Returns
+    /// `Some(WinArm64VirtualUnwindCursor)` positioned at the first frame inside `(low_sp .. stack_top]`, else `None`.
+    ///
+    /// # Safety
+    /// Caller must ensure `[low_sp .. stack_top)` is a readable pinned stack range.
+    #[must_use]
+    pub unsafe fn try_from_range_with_teb_and_backend(
+        low_sp: usize,
+        stack_top: usize,
+        teb_bounds: Option<(usize, usize)>,
+        backend: WinArm64UnwindBackend,
+    ) -> Option<Self> {
+        let paused_opt = crate::arch::lookup_paused_context_entry_by_sp(low_sp);
+        let seed_kind = if paused_opt.is_some() {
+            Win32UnwindSeedKind::PausedMachineContext
+        } else {
+            Win32UnwindSeedKind::LiveCaptureContext
+        };
+        if !win32_range_allows_host_unwind(seed_kind, (low_sp, stack_top), teb_bounds) {
+            return None;
+        }
+        let (mut ctx, read_low, mc_addr_opt) = if let Some((mc, mc_addr)) = paused_opt {
+            (
+                WinArm64UnwindContext::from_arm64_machine_context(&mc),
+                low_sp,
+                mc_addr,
+            )
+        } else {
+            let mut captured = WinArm64UnwindContext::zeroed();
+            // SAFETY: `capture_fn` snapshots the calling thread's live ARM64 register context.
+            unsafe { (backend.capture_fn)(&raw mut captured) };
+            let cap_sp = usize::try_from(captured.sp).unwrap_or(0);
+            if cap_sp > low_sp
+                || stack_top.saturating_sub(cap_sp) > 128 * 1024 * 1024
+                || low_sp.saturating_sub(cap_sp) > 64 * 1024
+            {
+                return None;
+            }
+            (captured, cap_sp, None)
+        };
 
         let mut nv_ptrs =
             WinArm64NonvolatileContextPointers::seed_from_paused_arm64_mc_addr(mc_addr_opt);
@@ -729,7 +950,7 @@ impl WinArm64VirtualUnwindCursor {
         loop {
             let cur_pc = ctx.pc;
             let cur_sp = usize::try_from(ctx.sp).unwrap_or(0);
-            if cur_pc == 0 || cur_sp >= stack_top {
+            if cur_pc == 0 || cur_sp < read_low || cur_sp >= stack_top {
                 return None;
             }
             let lookup_pc = if is_frame0 {
@@ -851,7 +1072,7 @@ impl FrameUnwindCursor for WinArm64VirtualUnwindCursor {
         }
         let control_pc = self.ctx.pc;
         let prev_sp = usize::try_from(self.ctx.sp).unwrap_or(0);
-        if control_pc == 0 || prev_sp >= self.stack_bounds.1 {
+        if control_pc == 0 || prev_sp < self.stack_bounds.0 || prev_sp >= self.stack_bounds.1 {
             self.finished = true;
             return None;
         }

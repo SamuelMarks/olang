@@ -4,9 +4,8 @@
 use crate::domain::{CamlRootsBlock, DomainId};
 use crate::ffi::{
     CAML_SCANNING_ONLY_YOUNG_VALUES, StackFirstBuf, ThreadDomainContext,
-    collect_scan_roots_hook_slots, global_runtime, with_all_thread_domains,
-    with_gc_roots_and_frametables, with_global_inner, with_global_inner_no_poll,
-    with_thread_domain,
+    collect_scan_roots_hook_slots, global_runtime, with_gc_roots_and_frametables,
+    with_global_inner, with_global_inner_no_poll, with_live_stw_thread_domains, with_thread_domain,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::ffi::{GlobalFfiInner, with_gc_roots_frametables_and_inner};
@@ -167,13 +166,14 @@ fn collect_major_to_young_atomic_slots(
             continue;
         }
         let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        // SAFETY: `base` points to `n` payload words of live major block `addr`.
+        let infix_limit = unsafe { hdr.closure_infix_scan_limit(base) };
         let mut idx = usize::from(hdr.tag == BlockTag::Closure);
         while idx < n {
             // SAFETY: `idx < wosize_words` on live block at `base`.
             let fptr = unsafe { base.add(idx) };
             let word = unsafe { fptr.read() };
-            if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(word).tag == BlockTag::Infix
-            {
+            if DecodedHeader::is_embedded_infix_header_at(word, idx, n, infix_limit) {
                 idx = idx.saturating_add(2);
                 continue;
             }
@@ -263,13 +263,14 @@ fn collect_dirty_direct_shr_young_slots_in_nurseries<const S: usize>(
         // SAFETY: `addr` is a live scannable block in `MajorHeap` with header at `base[-1]`.
         let hdr = DecodedHeader::from_raw(unsafe { base.sub(1).read() });
         let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        // SAFETY: `base` points to `n` payload words of live `MajorHeap` block `addr`.
+        let infix_limit = unsafe { hdr.closure_infix_scan_limit(base) };
         let mut idx = usize::from(hdr.tag == BlockTag::Closure);
         while idx < n {
             // SAFETY: `idx < wosize_words` on live block at `base`.
             let fptr = unsafe { base.add(idx) };
             let word = unsafe { fptr.read() };
-            if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(word).tag == BlockTag::Infix
-            {
+            if DecodedHeader::is_embedded_infix_header_at(word, idx, n, infix_limit) {
                 idx = idx.saturating_add(2);
                 continue;
             }
@@ -668,7 +669,7 @@ fn prepare_single_domain_parallel_minor_plan(
 /// # Errors
 /// Returns [`olang_error::OlangError`] on corrupted root metadata or major-heap OOM.
 fn run_parallel_stw_minor_on_domains(
-    domains: &mut [Box<ThreadDomainContext>],
+    domains: &mut [&mut ThreadDomainContext],
     leader_dom: DomainId,
     caller_sp: usize,
     global_roots: &GlobalRootSet,
@@ -771,7 +772,7 @@ fn run_parallel_stw_minor_on_domains(
 /// # Errors
 /// Returns [`olang_error::OlangError`] if any parallel worker encounters a promotion fault.
 fn execute_parallel_minor_workers(
-    domains: &mut [Box<ThreadDomainContext>],
+    domains: &mut [&mut ThreadDomainContext],
     nurseries: &[YoungNurseryBounds],
     plans: Vec<ParallelDomainMinorPlan>,
 ) -> OlangResult<()> {
@@ -855,8 +856,8 @@ fn run_minor_gc_coordinated_inner(caller_sp: usize) -> OlangResult<()> {
             tctx.last_safepoint_sp.store(caller_sp, Ordering::Release);
             tctx.state.domain_id_typed()
         });
-        let stw_out = global_runtime().stw.run_stw_handshake(leader_dom, |_live| {
-            with_all_thread_domains(|domains| {
+        let stw_out = global_runtime().stw.run_stw_handshake(leader_dom, |live| {
+            with_live_stw_thread_domains(live, |domains| {
                 with_gc_roots_and_frametables(|global_roots, frametables| {
                     run_parallel_stw_minor_on_domains(
                         domains,
@@ -1014,29 +1015,44 @@ pub(in crate::ffi) fn promote_domain_minor_with_sp(
 ///
 /// # Returns
 /// Set of transitively reachable continuation IDs across all domains.
-pub(super) fn expand_reachable_continuations_all_domains(
-    #[cfg(target_family = "wasm")] domains: &mut [Box<ThreadDomainContext>],
-    #[cfg(not(target_family = "wasm"))] domains: &[Box<ThreadDomainContext>],
+#[cfg(target_family = "wasm")]
+pub(super) fn expand_reachable_continuations_all_domains<
+    D: AsRef<ThreadDomainContext> + AsMut<ThreadDomainContext>,
+>(
+    domains: &mut [D],
     major_heap: &MajorHeap<HostMemoryPort>,
     frametables: &FrametableRegistry,
     seed_slots: &mut Vec<*mut u64>,
 ) -> BTreeSet<i64> {
-    #[cfg(target_family = "wasm")]
-    {
-        expand_reachable_continuations_with(major_heap, frametables, seed_slots, |cid| {
-            domains
-                .iter_mut()
-                .find_map(|dom| dom.hw_fibers.continuation_gc_scan_data(cid))
-        })
-    }
-    #[cfg(not(target_family = "wasm"))]
-    {
-        expand_reachable_continuations_with(major_heap, frametables, seed_slots, |cid| {
-            domains
-                .first()
-                .and_then(|dom| dom.hw_fibers.continuation_gc_scan_data(cid))
-        })
-    }
+    expand_reachable_continuations_with(major_heap, frametables, seed_slots, |cid| {
+        domains
+            .iter_mut()
+            .find_map(|dom| dom.as_mut().hw_fibers.continuation_gc_scan_data(cid))
+    })
+}
+
+/// Expands all `Cont_tag` continuations transitively reachable from `seed_slots` across `domains`.
+///
+/// # Arguments
+/// * `domains` - Slice of active [`ThreadDomainContext`] handles participating in the STW pause.
+/// * `major_heap` - Shared [`MajorHeap`].
+/// * `frametables` - [`FrametableRegistry`] indexing `.llvm_stackmaps` return PCs.
+/// * `seed_slots` - Root slot worklist extended with reachable continuation roots.
+///
+/// # Returns
+/// Set of transitively reachable continuation IDs across all domains.
+#[cfg(not(target_family = "wasm"))]
+pub(super) fn expand_reachable_continuations_all_domains<D: AsRef<ThreadDomainContext>>(
+    domains: &[D],
+    major_heap: &MajorHeap<HostMemoryPort>,
+    frametables: &FrametableRegistry,
+    seed_slots: &mut Vec<*mut u64>,
+) -> BTreeSet<i64> {
+    expand_reachable_continuations_with(major_heap, frametables, seed_slots, |cid| {
+        domains
+            .first()
+            .and_then(|dom| dom.as_ref().hw_fibers.continuation_gc_scan_data(cid))
+    })
 }
 
 /// Fixed-point graph expander collecting reachable `Cont_tag` continuations using `lookup_cont`.
@@ -1137,11 +1153,13 @@ fn enqueue_block_children(
         return;
     }
     let n = usize::try_from(hdr.wosize_words).unwrap_or(0);
+    // SAFETY: `base` points to `n` payload words of live `MajorHeap` block.
+    let infix_limit = unsafe { hdr.closure_infix_scan_limit(base) };
     let mut i = usize::from(hdr.tag == BlockTag::Closure);
     while i < n {
         // SAFETY: `i < wosize_words` on live `MajorHeap` block at `base`.
         let child = unsafe { base.add(i).read() };
-        if hdr.tag == BlockTag::Closure && DecodedHeader::from_raw(child).tag == BlockTag::Infix {
+        if DecodedHeader::is_embedded_infix_header_at(child, i, n, infix_limit) {
             i = i.saturating_add(2);
             continue;
         }

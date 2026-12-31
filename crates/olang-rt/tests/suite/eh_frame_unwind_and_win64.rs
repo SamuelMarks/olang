@@ -687,12 +687,20 @@ fn verify_win64_paused_and_seeded_guards(low: usize, high: usize) -> OlangResult
     *frame_slot = u64::try_from(low.saturating_add(24)).unwrap_or(0);
     *stack_slot = u64::try_from(low).unwrap_or(0);
     *pc_slot = 0x50_1000;
+    let mut bad_low_mc = mc;
+    let [_, _, _, _, _, _, _, _, bad_sp_slot, ..] = &mut bad_low_mc.words;
+    *bad_sp_slot = u64::try_from(low.saturating_sub(8)).unwrap_or(0);
+    record_paused_context_for_sp(low, bad_low_mc);
+    // SAFETY: `bad_low_mc` has `rsp < low`, which is rejected before any stack dereference.
+    let bad_underflow = unsafe {
+        Win64VirtualUnwindCursor::try_from_range_with_backend(low, high, make_fake_win64_backend())
+    };
     record_paused_context_for_sp(low, mc);
     // SAFETY: `[low .. high)` lies inside `live_stk`.
     let paused_res = unsafe {
         let bad_top = Win64VirtualUnwindCursor::try_from_range_with_backend(
             low,
-            low,
+            low.saturating_add(4),
             make_fake_win64_backend(),
         );
         let good = Win64VirtualUnwindCursor::try_from_range_with_backend(
@@ -711,7 +719,8 @@ fn verify_win64_paused_and_seeded_guards(low: usize, high: usize) -> OlangResult
     let f2 = cur.next_frame();
     let f3 = cur.next_frame();
     check(
-        bad_paused.is_none()
+        bad_underflow.is_none()
+            && bad_paused.is_none()
             && f0
                 .as_ref()
                 .is_some_and(|f| f.return_pc == 0x50_1001 && f.saved_csr_slots.len() == 1)
@@ -722,12 +731,19 @@ fn verify_win64_paused_and_seeded_guards(low: usize, high: usize) -> OlangResult
     )?;
     verify_win64_leaf_frame0_unwind()?;
 
+    let sp_below = u64::try_from(low.saturating_sub(8)).unwrap_or(0);
     let sp_mid = u64::try_from(low.saturating_add(16)).unwrap_or(0);
     let sp_end = u64::try_from(high).unwrap_or(0);
     for mut edge_cur in [
         Win64VirtualUnwindCursor::seeded_with_backend(
             0,
             sp_mid,
+            (low, high),
+            make_fake_win64_backend(),
+        ),
+        Win64VirtualUnwindCursor::seeded_with_backend(
+            0x50_1000,
+            sp_below,
             (low, high),
             make_fake_win64_backend(),
         ),
@@ -846,8 +862,106 @@ fn win64_virtual_unwind_cursor_covers_all_branches() -> OlangResult<()> {
         )?;
     }
 
+    verify_win32_teb_gating_and_blocking_caller_unwind(base, low, high)?;
     verify_win64_paused_and_seeded_guards(low, high)?;
     verify_win_arm64_virtual_unwind_cursor_all_branches()
+}
+
+/// Exercises [`olang_rt::gc_minor::win32_range_allows_host_unwind`], TEB-gated
+/// [`olang_rt::gc_minor::Win64VirtualUnwindCursor::try_from_range_with_teb_and_backend`], and
+/// [`olang_rt::gc_minor::unwind_win64_blocking_caller_with_backend`].
+///
+/// # Arguments
+/// * `base` - Base address of `live_stk`.
+/// * `low` - Lower stack bound inside `live_stk`.
+/// * `high` - Upper stack bound inside `live_stk`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any TEB range guard or `.pdata` blocking-caller unwind branch deviates.
+fn verify_win32_teb_gating_and_blocking_caller_unwind(
+    base: usize,
+    low: usize,
+    high: usize,
+) -> OlangResult<()> {
+    use olang_rt::gc_minor::{Win32UnwindSeedKind, Win64VirtualUnwindCursor};
+
+    /// Exercises derived [`Clone`] on [`Copy`] domain enums without triggering `clippy::clone_on_copy`.
+    ///
+    /// # Arguments
+    /// * `val` - Reference to a `Clone` value.
+    ///
+    /// # Returns
+    /// Cloned value via `<T as Clone>::clone`.
+    fn clone_bound<T: Clone>(val: &T) -> T {
+        val.clone()
+    }
+
+    let paused_kind = clone_bound(&Win32UnwindSeedKind::PausedMachineContext);
+    let live_kind = clone_bound(&Win32UnwindSeedKind::LiveCaptureContext);
+    // SAFETY: `live_stk` bounds `[base .. high)` remain pinned on the caller stack.
+    unsafe {
+        check(
+            !olang_rt::gc_minor::win32_range_allows_host_unwind(paused_kind, (high, low), None)
+                && olang_rt::gc_minor::win32_range_allows_host_unwind(
+                    paused_kind,
+                    (low, high),
+                    Some((0x2000, 0x1000)),
+                )
+                && !olang_rt::gc_minor::win32_range_allows_host_unwind(
+                    live_kind,
+                    (low, high),
+                    Some((high, low.saturating_add(8))),
+                )
+                && !olang_rt::gc_minor::win32_range_allows_host_unwind(
+                    live_kind,
+                    (low, high),
+                    Some((high.saturating_sub(8), low)),
+                )
+                && olang_rt::gc_minor::win32_range_allows_host_unwind(
+                    live_kind,
+                    (low, high),
+                    Some((high, base)),
+                )
+                && Win64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
+                    low,
+                    high,
+                    Some((high.saturating_sub(8), low)),
+                    make_fake_win64_backend(),
+                )
+                .is_none(),
+            "win32_range_allows_host_unwind and TEB-gated Win64VirtualUnwindCursor reject cross-stack ranges",
+        )?;
+        let (empty_sp, empty_mc) = olang_rt::gc_minor::unwind_win64_blocking_caller_with_backend(
+            low,
+            (high, low),
+            None,
+            make_fake_win64_backend(),
+        );
+        let (fail_sp, fail_mc) = olang_rt::gc_minor::unwind_win64_blocking_caller_with_backend(
+            low,
+            (base, high),
+            Some((high.saturating_sub(8), low)),
+            make_fake_win64_backend(),
+        );
+        let (ok_sp, ok_mc) = olang_rt::gc_minor::unwind_win64_blocking_caller_with_backend(
+            low,
+            (base, high),
+            Some((high, base)),
+            make_fake_win64_backend(),
+        );
+        check(
+            empty_sp == low
+                && empty_mc.is_none()
+                && fail_sp == low
+                && fail_mc.is_none()
+                && ok_sp > low
+                && ok_mc.is_some_and(|m| {
+                    let [_, _, _, _, _, _, _, _, _, rip_w, ..] = m.words;
+                    rip_w == 0x50_9998
+                }),
+            "unwind_win64_blocking_caller_with_backend covers empty, rejected, and 2-frame unwound caller",
+        )
+    }
 }
 
 /// Static `.pdata` fixture entry returned by [`fake_win_arm64_lookup`] for registered test PCs.
@@ -1092,6 +1206,39 @@ fn verify_win_arm64_paused_leaf_and_seeded_guards(low: usize, high: usize) -> Ol
     };
     use olang_rt::gc_minor::WinArm64VirtualUnwindCursor;
 
+    let mut bad_arm_low = MachineContext::from_pc_sp_fp_lr_for_arch(
+        StackMapArch::Aarch64,
+        0x1234,
+        low.saturating_sub(16),
+        low.saturating_add(24),
+        0x70_1014,
+    );
+    record_paused_context_with_ptr_for_sp(low, bad_arm_low, &raw mut bad_arm_low);
+    // SAFETY: `bad_arm_low` has `sp < low`, rejected before any stack dereference.
+    let bad_arm_underflow = unsafe {
+        WinArm64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
+            low,
+            high,
+            Some((high, low)),
+            make_fake_win_arm64_backend(),
+        )
+    };
+    let mut bad_arm_top_mc = MachineContext::from_pc_sp_fp_lr_for_arch(
+        StackMapArch::Aarch64,
+        0x1234,
+        low.saturating_add(8),
+        low.saturating_add(24),
+        0x70_1014,
+    );
+    record_paused_context_with_ptr_for_sp(low, bad_arm_top_mc, &raw mut bad_arm_top_mc);
+    // SAFETY: `bad_arm_top_mc` has `sp == stack_top`, rejected by `cur_sp >= stack_top` before dereferencing.
+    let bad_arm_at_top = unsafe {
+        WinArm64VirtualUnwindCursor::try_from_range_with_backend(
+            low,
+            low.saturating_add(8),
+            make_fake_win_arm64_backend(),
+        )
+    };
     let mut mc = MachineContext::from_pc_sp_fp_lr_for_arch(
         StackMapArch::Aarch64,
         0x1234,
@@ -1102,6 +1249,12 @@ fn verify_win_arm64_paused_leaf_and_seeded_guards(low: usize, high: usize) -> Ol
     record_paused_context_with_ptr_for_sp(low, mc, &raw mut mc);
     // SAFETY: `[low .. high)` lies inside `live_stk` and `mc` remains pinned across unwinding.
     let paused_arm_res = unsafe {
+        let bad_teb = WinArm64VirtualUnwindCursor::try_from_range_with_teb_and_backend(
+            low.saturating_add(8),
+            high,
+            Some((high.saturating_sub(8), low)),
+            make_fake_win_arm64_backend(),
+        );
         let bad_top = WinArm64VirtualUnwindCursor::try_from_range_with_backend(
             low,
             low,
@@ -1112,10 +1265,10 @@ fn verify_win_arm64_paused_leaf_and_seeded_guards(low: usize, high: usize) -> Ol
             high,
             make_fake_win_arm64_backend(),
         );
-        (bad_top, good)
+        (bad_teb, bad_top, good)
     };
     remove_paused_context_for_sp(low);
-    let (bad_arm, Some(mut arm_cur)) = paused_arm_res else {
+    let (bad_arm_teb, bad_arm, Some(mut arm_cur)) = paused_arm_res else {
         return check(
             false,
             "expected paused-fiber leaf WinArm64VirtualUnwindCursor",
@@ -1125,7 +1278,10 @@ fn verify_win_arm64_paused_leaf_and_seeded_guards(low: usize, high: usize) -> Ol
     let af1 = arm_cur.next_frame();
     let af2 = arm_cur.next_frame();
     check(
-        bad_arm.is_none()
+        bad_arm_underflow.is_none()
+            && bad_arm_at_top.is_none()
+            && bad_arm_teb.is_none()
+            && bad_arm.is_none()
             && af0
                 .as_ref()
                 .is_some_and(|f| f.return_pc == 0x70_1024 && f.saved_csr_slots.len() == 11)
@@ -1133,13 +1289,33 @@ fn verify_win_arm64_paused_leaf_and_seeded_guards(low: usize, high: usize) -> Ol
             && af2.is_none(),
         "paused-fiber leaf WinArm64VirtualUnwindCursor unwinds raw_switch_stacks LR into caller frames with 11 CSRs",
     )?;
+    verify_win_arm64_seeded_guards(low, high)
+}
 
+/// Exercises all seeded termination branches on [`olang_rt::gc_minor::WinArm64VirtualUnwindCursor`].
+///
+/// # Arguments
+/// * `low` - Lower requested stack bound inside `live_stk`.
+/// * `high` - Upper requested stack bound inside `live_stk`.
+///
+/// # Errors
+/// Returns [`OlangError`] if any seeded termination guard deviates.
+fn verify_win_arm64_seeded_guards(low: usize, high: usize) -> OlangResult<()> {
+    use olang_rt::gc_minor::WinArm64VirtualUnwindCursor;
+
+    let sp_below = u64::try_from(low.saturating_sub(16)).unwrap_or(0);
     let sp_mid = u64::try_from(low.saturating_add(16)).unwrap_or(0);
     let sp_end = u64::try_from(high).unwrap_or(0);
     for mut edge_cur in [
         WinArm64VirtualUnwindCursor::seeded_with_backend(
             0,
             sp_mid,
+            (low, high),
+            make_fake_win_arm64_backend(),
+        ),
+        WinArm64VirtualUnwindCursor::seeded_with_backend(
+            0x70_1014,
+            sp_below,
             (low, high),
             make_fake_win_arm64_backend(),
         ),

@@ -646,6 +646,7 @@ fn runtime_value_closures_objects_and_forwards() -> OlangResult<()> {
                 && b2.resolve_enclosing_closure().is_err(),
             "Infix_tag resolution",
         )?;
+        verify_closure_infix_scan_limit_and_immediate_collisions(b2, parent_cl)?;
 
         // `Object_tag` header fields & invalid tag/wosize
         let obj = RuntimeValue::init_block_at(
@@ -709,6 +710,69 @@ fn runtime_value_closures_objects_and_forwards() -> OlangResult<()> {
     }
     let _ = OcamlInt63::new(0)?;
     Ok(())
+}
+
+/// Exercises every branch of [`DecodedHeader::closure_infix_scan_limit`] and
+/// [`DecodedHeader::is_embedded_infix_header_at`], including `Val_int(-4)` (`0xFFFF_FFFF_FFFF_FFF9`)
+/// and `Val_int(124)` (`249`) immediate byte collisions with `Infix_tag` (`249`).
+///
+/// # Arguments
+/// * `b2` - Structured 2-word non-closure block fixture.
+/// * `parent_cl` - 6-word `Closure_tag` block fixture.
+///
+/// # Errors
+/// Returns [`OlangError`] if any closure `Infix_tag` scan-limit or header predicate branch deviates.
+///
+/// # Safety
+/// `b2` and `parent_cl` must point to live blocks inside the caller's simulated arena.
+unsafe fn verify_closure_infix_scan_limit_and_immediate_collisions(
+    b2: RuntimeValue,
+    parent_cl: RuntimeValue,
+) -> OlangResult<()> {
+    let short_cl_hdr = DecodedHeader::from_raw(
+        GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Closure).raw(),
+    );
+    // SAFETY: Caller guarantees `b2` (2-word block) and `parent_cl` (6-word closure) are live in `arena`.
+    let (non_lim, short_lim, lim_packed, lim_oob_legacy, lim_uniform, lim_legacy) = unsafe {
+        let non_cl_hdr = b2.read_header()?;
+        let cl6_hdr = parent_cl.read_header()?;
+        let cl6_ptr = parent_cl.as_block_ptr()?;
+        cl6_ptr.add(1).write((((4_u64 << 32) | 1_u64) << 1) | 1_u64);
+        let lp = cl6_hdr.closure_infix_scan_limit(cl6_ptr);
+        cl6_ptr
+            .add(1)
+            .write((((99_u64 << 32) | 1_u64) << 1) | 1_u64);
+        let lo = cl6_hdr.closure_infix_scan_limit(cl6_ptr);
+        cl6_ptr.add(1).write((1_u64 << 62) | 3_u64);
+        let lu = cl6_hdr.closure_infix_scan_limit(cl6_ptr);
+        cl6_ptr.add(1).write(3_u64);
+        let ll = cl6_hdr.closure_infix_scan_limit(cl6_ptr);
+        let nl = non_cl_hdr.closure_infix_scan_limit(b2.as_block_ptr()?);
+        let sl = short_cl_hdr.closure_infix_scan_limit(cl6_ptr);
+        (nl, sl, lp, lo, lu, ll)
+    };
+    let valid_inf = GcHeaderWord::encode(Wosize::new(3)?, GcColor::Zero, BlockTag::Infix).raw();
+    let colored_inf = GcHeaderWord::encode(Wosize::new(3)?, GcColor::Three, BlockTag::Infix).raw();
+    let zero_wo_inf = GcHeaderWord::encode(Wosize::new(0)?, GcColor::Zero, BlockTag::Infix).raw();
+    let huge_wo_inf = GcHeaderWord::encode(Wosize::new(9)?, GcColor::Zero, BlockTag::Infix).raw();
+    let neg4_raw = RuntimeValue::from_i64_wrapping(-4).raw();
+    ensure(
+        non_lim == 0
+            && short_lim == 0
+            && lim_packed == 4
+            && lim_oob_legacy == 5
+            && lim_uniform == 2
+            && lim_legacy == 5
+            && !DecodedHeader::is_embedded_infix_header_at(valid_inf, 1, 6, 5)
+            && !DecodedHeader::is_embedded_infix_header_at(valid_inf, 5, 6, 5)
+            && !DecodedHeader::is_embedded_infix_header_at(3_u64, 2, 6, 5)
+            && !DecodedHeader::is_embedded_infix_header_at(colored_inf, 2, 6, 5)
+            && !DecodedHeader::is_embedded_infix_header_at(neg4_raw, 2, 6, 5)
+            && !DecodedHeader::is_embedded_infix_header_at(zero_wo_inf, 2, 6, 5)
+            && !DecodedHeader::is_embedded_infix_header_at(huge_wo_inf, 2, 6, 5)
+            && DecodedHeader::is_embedded_infix_header_at(valid_inf, 2, 6, 5),
+        "closure_infix_scan_limit and is_embedded_infix_header_at branches",
+    )
 }
 
 /// Exercises `config.rs` (`MinorHeapWords`, `MajorSliceIncrement`, `SpaceOverheadPct`,

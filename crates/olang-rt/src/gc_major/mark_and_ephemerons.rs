@@ -590,14 +590,15 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         }
         let ptr = blk.as_block_ptr()?;
         let len = usize::try_from(hdr.wosize_words).unwrap_or(0);
+        // SAFETY: `ptr` points to `len` payload words of live major block `blk`.
+        let infix_limit = unsafe { hdr.closure_infix_scan_limit(ptr) };
         let mut idx = usize::from(hdr.tag == BlockTag::Closure);
         while idx < len {
             // SAFETY: `idx < len` inside `blk`.
             let slot_ptr = unsafe { ptr.add(idx) };
             // SAFETY: Atomic load of 8-byte-aligned field inside `blk`.
             let raw_word = unsafe { AtomicU64::from_ptr(slot_ptr).load(Ordering::Acquire) };
-            let decoded_hdr = DecodedHeader::from_raw(raw_word);
-            if hdr.tag == BlockTag::Closure && decoded_hdr.tag == BlockTag::Infix {
+            if DecodedHeader::is_embedded_infix_header_at(raw_word, idx, len, infix_limit) {
                 idx = idx.saturating_add(2);
                 continue;
             }

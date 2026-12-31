@@ -848,17 +848,24 @@ pub(super) fn cover_cross_domain_racy_lazy_and_multidomain_stackmaps() -> OlangR
 pub(super) fn cover_lazy_spin_to_forward_and_oversized_stack_unwind() -> OlangResult<()> {
     let anchor: u64 = 0;
     let cur_sp = (&raw const anchor).addr();
-    // SAFETY: `unwind_host_stack_pcs` checks span bounds (`> 128 MiB`) before reading any frame above `stack_ptr`.
-    let huge_pcs = unsafe {
-        olang_rt::gc_minor::unwind_host_stack_pcs(
-            cur_sp,
-            cur_sp.saturating_add(256 * 1024 * 1024),
-            4,
+    // SAFETY: `unwind_host_stack_pcs` checks `stack_ptr <= low_sp` and span bounds (`> 128 MiB`) before reading frames.
+    let (below_sp_pcs, huge_pcs) = unsafe {
+        (
+            olang_rt::gc_minor::unwind_host_stack_pcs(
+                cur_sp.saturating_sub(256 * 1024),
+                cur_sp.saturating_add(64),
+                4,
+            ),
+            olang_rt::gc_minor::unwind_host_stack_pcs(
+                cur_sp,
+                cur_sp.saturating_add(256 * 1024 * 1024),
+                4,
+            ),
         )
     };
     check(
-        huge_pcs.is_empty(),
-        "unwind_host_stack_pcs rejects > 128 MiB stack span",
+        below_sp_pcs.is_empty() && huge_pcs.is_empty(),
+        "unwind_host_stack_pcs rejects low_sp < stack_ptr and > 128 MiB stack span",
     )?;
 
     let mut raw_blk = [

@@ -826,12 +826,60 @@ pub(super) fn verify_exact_shadow_stack_gc_and_infix_closure_scans() -> OlangRes
         *head = AbiPtr64::from_mut_ptr(&raw mut frame0);
         promote_current_domain_minor()?;
         *head = prev0;
+        verify_closure_infix_byte_collision_minor_gc()?;
 
         // 2. Enable `ExactShadowStackActive` and exercise suspended fiber + dirty `Infix_tag` closure across minor & major GC!
         olang_rt_enable_exact_shadow_stack_gc();
         let res = super::wasm_eh_schedulers_and_host_bridge::run_exact_shadow_gc_cycle(infix_hdr);
         olang_rt_set_shadow_stack_root_mode(ShadowStackRootMode::ConservativeFallback);
         res
+    }
+}
+
+/// Regression guard for `fuzz_0427` (seed `428`): verifies that a young `Closure_tag` capturing
+/// `Val_int(-4)` (`0xFFFF_FFFF_FFFF_FFF9`, low byte `0xF9 == Infix_tag`) immediately before a young
+/// `ref` cell promotes the trailing `ref` cell rather than skipping it as an `Infix_tag` code word.
+///
+/// # Errors
+/// Returns [`OlangError`] if the captured `ref` cell is corrupted across minor GC + nursery reuse.
+///
+/// # Safety
+/// Caller must hold an active attached runtime domain context on the current thread.
+unsafe fn verify_closure_infix_byte_collision_minor_gc() -> OlangResult<()> {
+    // SAFETY: Caller guarantees active domain TLS; local `CamlRootsBlock` is popped before return.
+    unsafe {
+        let head = caml_local_roots_ptr();
+        let prev = *head;
+        let neg4_u64 = ti(-4).cast_unsigned();
+        let y_ref = caml_alloc_small(1, 0);
+        write_block_words_unchecked(from_c_val(y_ref), &[ti(62).cast_unsigned()]);
+        let y_clos = caml_alloc_small(4, u32::from(BlockTag::Closure.to_byte()));
+        write_block_words_unchecked(
+            from_c_val(y_clos),
+            &[0x3333, (1_u64 << 62) | 3, neg4_u64, y_ref.cast_unsigned()],
+        );
+        let mut clos_root = y_clos.cast_unsigned();
+        let mut frame_neg4 = CamlRootsBlock {
+            next: prev,
+            ntables: 1,
+            nitems: 1,
+            tables: [
+                AbiPtr64::from_mut_ptr(&raw mut clos_root),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+                AbiPtr64::null(),
+            ],
+        };
+        *head = AbiPtr64::from_mut_ptr(&raw mut frame_neg4);
+        promote_current_domain_minor()?;
+        *head = prev;
+        let _overwrite_nursery = caml_alloc_small(8, 0);
+        let prom_ref = RuntimeValue::from_raw(clos_root).read_field(3)?;
+        ensure(
+            prom_ref.read_field(0)? == RuntimeValue::from_i64_wrapping(62),
+            "young Closure_tag capturing Val_int(-4) promoted trailing young ref cell across minor GC",
+        )
     }
 }
 

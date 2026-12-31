@@ -704,6 +704,19 @@ pub(super) fn tls_clear_domain_ctx() -> DomainExitToken {
     }
 }
 
+impl AsRef<Self> for ThreadDomainContext {
+    fn as_ref(&self) -> &Self {
+        self
+    }
+}
+
+#[cfg(target_family = "wasm")]
+impl AsMut<Self> for ThreadDomainContext {
+    fn as_mut(&mut self) -> &mut Self {
+        self
+    }
+}
+
 impl Drop for ThreadDomainContext {
     fn drop(&mut self) {
         let dom = self.state.domain_id_typed();
