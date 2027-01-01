@@ -22,10 +22,11 @@ use super::{
 mod dwarf_and_stack;
 /// Clean-room Microsoft MSF v7.00 PDB `CodeView` C13 (`DEBUG_S_LINES`) line decoder.
 mod pdb_codeview;
-pub(in crate::ffi) use dwarf_and_stack::{append_os_thread_stack_bounds, current_frame_pointer};
+pub(in crate::ffi) use dwarf_and_stack::current_frame_pointer;
 pub use dwarf_and_stack::{
-    format_backtrace_slot_line, format_raw_backtrace_lines, ingest_dwarf_debug_lines_from_port,
-    parse_dwarf_debug_line_entries, push_validated_stack_bounds, walk_fp_chain_within_ranges,
+    append_os_thread_stack_bounds, format_backtrace_slot_line, format_raw_backtrace_lines,
+    ingest_dwarf_debug_lines_from_port, parse_dwarf_debug_line_entries,
+    push_validated_stack_bounds, walk_fp_chain_within_ranges,
 };
 pub use pdb_codeview::{PE64_DEFAULT_IMAGE_BASE, parse_pdb_debug_line_entries};
 

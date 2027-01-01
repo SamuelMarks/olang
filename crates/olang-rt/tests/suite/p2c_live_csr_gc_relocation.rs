@@ -17,7 +17,8 @@ use olang_rt::eh_frame::{
     MachoCompactUnwindCursor, MachoUnwindModule, PcLookupMode, unwind_one_macho_frame,
 };
 use olang_rt::ffi::backtrace::{
-    BacktraceDebugEntry, register_backtrace_debug_range, walk_callstack_pcs_within_ranges,
+    BacktraceDebugEntry, append_os_thread_stack_bounds, register_backtrace_debug_range,
+    walk_callstack_pcs_within_ranges,
 };
 use olang_rt::frametable::{
     CallSiteRecord, DerivedPointerFixup, FrameUnwindCursor, GcRelocationPair, StackMapArch,
@@ -441,7 +442,12 @@ pub(super) fn live_host_stack_unwinder_and_dynlink_backtrace_plugin_covered() ->
 
     let anchor: u64 = 0x1234;
     let sp_now = (&raw const anchor).addr();
-    let hi_approx = sp_now.saturating_add(65_536);
+    let mut os_bounds = Vec::new();
+    append_os_thread_stack_bounds(&mut os_bounds);
+    let hi_approx = os_bounds.last().map_or_else(
+        || sp_now.saturating_add(65_536),
+        |&(_, os_hi)| sp_now.saturating_add(65_536).min(os_hi),
+    );
     // SAFETY: `low_sp - stack_ptr > 64 KiB` rejects the range in `is_active_thread_stack` before reading stack memory.
     let far_above_pcs = unsafe {
         unwind_host_stack_pcs(
@@ -454,8 +460,13 @@ pub(super) fn live_host_stack_unwinder_and_dynlink_backtrace_plugin_covered() ->
         far_above_pcs.is_empty(),
         "unwind_host_stack_pcs rejects low_sp > stack_ptr + 64 KiB",
     )?;
-    // SAFETY: `[sp_now .. sp_now + 64 KiB)` lies within the calling thread's mapped OS stack (or stops cleanly via bounds check).
+    // SAFETY: `[sp_now .. hi_approx)` lies within the calling thread's committed OS stack.
     let live_pcs = unsafe { unwind_host_stack_pcs(sp_now, hi_approx, 8) };
+    #[cfg(any(unix, windows))]
+    ensure(
+        !live_pcs.is_empty(),
+        "unwind_host_stack_pcs unwinds live OS thread stack within committed bounds",
+    )?;
     if let Some(&first_pc) = live_pcs.first() {
         let multi =
             walk_callstack_pcs_within_ranges(0, &[(sp_now, hi_approx), (sp_now, hi_approx)], 1);

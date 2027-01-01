@@ -816,12 +816,12 @@ pub fn push_validated_stack_bounds(
     }
 }
 
-/// Appends the calling OS thread's stack bounds `(low_addr, high_addr)` onto `ranges` across
-/// macOS, Linux/Android, FreeBSD/NetBSD/DragonFly, OpenBSD, and Windows.
+/// Appends the calling OS thread's committed stack bounds `(low_addr, high_addr)` onto `ranges`
+/// across macOS, Linux/Android, FreeBSD/NetBSD/DragonFly, OpenBSD, and Windows (`NT_TIB`).
 ///
 /// # Arguments
 /// * `ranges` - Destination `(low_addr, high_addr)` interval buffer.
-pub(in crate::ffi) fn append_os_thread_stack_bounds(ranges: &mut Vec<(usize, usize)>) {
+pub fn append_os_thread_stack_bounds(ranges: &mut Vec<(usize, usize)>) {
     #[cfg(target_os = "macos")]
     {
         // SAFETY: `pthread_self`, `pthread_get_stackaddr_np`, and `pthread_get_stacksize_np`
@@ -891,13 +891,9 @@ pub(in crate::ffi) fn append_os_thread_stack_bounds(ranges: &mut Vec<(usize, usi
     }
     #[cfg(windows)]
     {
-        unsafe extern "system" {
-            fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
-        }
-        let mut low: usize = 0;
-        let mut high: usize = 0;
-        // SAFETY: `GetCurrentThreadStackLimits` reads `TEB` `DeallocationStack` and `StackBase`.
-        unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
+        let (sb, sl, _) = crate::arch::read_current_win32_teb_stack_bounds();
+        let low = usize::try_from(sl).unwrap_or(0);
+        let high = usize::try_from(sb).unwrap_or(0);
         push_validated_stack_bounds(ranges, low, high);
     }
     #[cfg(not(any(

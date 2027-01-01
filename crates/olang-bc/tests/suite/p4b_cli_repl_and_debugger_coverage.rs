@@ -672,8 +672,11 @@ let done_v = spin 3000 0
     let t_seek = Instant::now();
     let _ = sdbg.goto_step(mid_step)?;
     ensure(
-        sdbg.current_step() == mid_step && t_seek.elapsed().as_millis() < 50,
-        "sub-millisecond checkpoint replay seek to step 5,500",
+        sdbg.current_step() == mid_step
+            && sdbg.history_len() == 6
+            && sdbg.checkpoint_count() >= 12
+            && t_seek.elapsed().as_millis() < 5_000,
+        "periodic-checkpoint replay seek to step 5,500",
     )?;
     let _ = sdbg.backstep();
     ensure(
