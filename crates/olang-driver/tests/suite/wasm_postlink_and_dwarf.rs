@@ -842,6 +842,8 @@ fn verify_malformed_wasm_binary_error_branches(
         b"\0asm\x01\x00\x00\x00\x02\x04\x01\x00\x00\x04".to_vec(),
         // Import unknown descriptor kind 0x05:
         b"\0asm\x01\x00\x00\x00\x02\x04\x01\x00\x00\x05".to_vec(),
+        // Binaryen --enable-compact-imports / --all-features leading byte 0x7E rejected:
+        b"\0asm\x01\x00\x00\x00\x02\x1F\x01\x16wasi_snapshot_preview1\x00\x7E\x00\x05\x01\x01a".to_vec(),
         // Import GOT.mem dynamic PIC relocation rejected:
         b"\0asm\x01\x00\x00\x00\x02\x0D\x01\x07GOT.mem\x01x\x03\x7F\x01".to_vec(),
         // Import GOT.func rejected:

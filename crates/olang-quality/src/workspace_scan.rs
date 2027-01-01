@@ -27,7 +27,7 @@ use crate::{
 };
 
 /// Monotonic schema version invalidating stale `olang-quality-audit-cache.json` entries whenever rules change.
-pub const AUDITOR_SCHEMA_VERSION: u32 = 1;
+pub const AUDITOR_SCHEMA_VERSION: u32 = 2;
 
 /// Cache utilization policy for [`FusedAuditConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

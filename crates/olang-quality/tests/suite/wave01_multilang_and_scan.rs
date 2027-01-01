@@ -27,9 +27,10 @@ use olang_quality::{
         is_doc_audited_rel_path,
     },
     hygiene::{
-        RustHygieneMode, TARGET_MAX_FILE_LINES, audit_file_line_limit, audit_python_hygiene,
-        audit_rust_hygiene, audit_rust_hygiene_with_mode, audit_shell_hygiene,
-        audit_workspace_hygiene,
+        RustHygieneMode, TARGET_MAX_FILE_LINES, audit_file_line_limit,
+        audit_github_workflow_hygiene, audit_python_hygiene, audit_rust_hygiene,
+        audit_rust_hygiene_with_mode, audit_shell_hygiene, audit_workspace_hygiene,
+        is_github_workflow_rel_path,
     },
     shell_cov::{evaluate_shell_trace_log, instrument_shell_script, run_workspace_shell_coverage},
     shields::measure_workspace_doc_coverage,
@@ -1066,5 +1067,80 @@ fn olang_audit_binary_subprocess_covers_main_ok_and_err() -> OlangResult<()> {
     ensure_ok(
         ok_status.status.success() && !err_status.status.success(),
         "olang-audit binary SUCCESS and FAILURE exit codes",
+    )
+}
+
+/// Covers `workflow_hygiene.rs` across the real `.github/workflows/ci.yml` and all positive/negative branches.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected test outcomes.
+#[test]
+fn github_workflow_hygiene_auditor_covers_all_branches_and_real_ci_yml() -> OlangResult<()> {
+    ensure_ok(
+        is_github_workflow_rel_path(".github/workflows/ci.yml")
+            && is_github_workflow_rel_path(".github/workflows/release.yaml")
+            && !is_github_workflow_rel_path(".github/workflows/README.md")
+            && !is_github_workflow_rel_path("src/ci.yml"),
+        "is_github_workflow_rel_path yml/yaml/non-workflow predicates",
+    )?;
+
+    let real_ci_path = repo_root_path()?.join(".github/workflows/ci.yml");
+    let real_ci_src = StdFs.read_to_string(&real_ci_path)?;
+    audit_github_workflow_hygiene(&real_ci_path, &real_ci_src)?;
+
+    let clean_yml = r#"# SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception
+name: Clean
+
+jobs:
+  pkg:
+    env:
+      OLANG_RELEASE_PLATFORM: windows-x86_64-msvc
+      MULTI_VAL: >-
+        continued_value_without_colon
+    steps:
+      - run: |
+          "${BINARYEN_ROOT}/bin/wasm-opt" --version
+          wasm-opt \
+            --enable-simd \
+            --disable-compact-imports \
+            in.wasm -o out.wasm
+"#;
+    audit_github_workflow_hygiene(Path::new(".github/workflows/clean.yml"), clean_yml)?;
+
+    let bad_workflows = [
+        "jobs:\n  b:\n    env:\n      PLATFORM: windows-x86_64-msvc\n",
+        "jobs:\n  b:\n    env:\n      PATH: /custom/bin\n",
+        "steps:\n  - run: wasm-opt --all-features in.wasm -o out.wasm\n",
+        "steps:\n  - run: |\n      wasm-opt \\\n        -all \\\n        in.wasm -o out.wasm\n",
+        "steps:\n  - run: '[\"wasm-opt\", \"--enable-compact-imports\", \"a.wasm\"]'\n",
+    ];
+    for bad in &bad_workflows {
+        ensure_ok(
+            audit_github_workflow_hygiene(Path::new(".github/workflows/bad.yml"), bad).is_err(),
+            "forbidden workflow env collision or wasm-opt compact-imports flag rejected",
+        )?;
+    }
+
+    let vfs = InMemoryFs::new();
+    vfs.write_bytes(Path::new("/w/Cargo.lock"), b"version = 4\n")?;
+    vfs.write_bytes(
+        Path::new("/w/.github/workflows/ci.yaml"),
+        clean_yml.as_bytes(),
+    )?;
+    ensure_ok(
+        audit_workspace_hygiene(Path::new("/w"), &vfs)? == 1,
+        "audit_workspace_hygiene scans .github/workflows/*.yaml",
+    )?;
+    vfs.write_bytes(
+        Path::new("/w/.github/workflows/bad.yml"),
+        bad_workflows
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .as_bytes(),
+    )?;
+    ensure_ok(
+        audit_workspace_hygiene(Path::new("/w"), &vfs).is_err(),
+        "audit_workspace_hygiene rejects bad workflow",
     )
 }

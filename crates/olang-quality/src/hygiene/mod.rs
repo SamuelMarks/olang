@@ -13,10 +13,13 @@ pub mod python_hygiene;
 pub mod rust_hygiene;
 /// POSIX `/bin/sh` (`*.sh`) `set -eu`, quoting, `CDPATH`, and unified `die_olang_error` hygiene auditor.
 pub mod shell_hygiene;
+/// GitHub Actions workflow (`.github/workflows/*.{yml,yaml}`) Windows `env:` and `wasm-opt` hygiene auditor.
+pub mod workflow_hygiene;
 
 pub use python_hygiene::audit_python_hygiene;
 pub use rust_hygiene::{RustHygieneMode, audit_rust_hygiene, audit_rust_hygiene_with_mode};
 pub use shell_hygiene::audit_shell_hygiene;
+pub use workflow_hygiene::{audit_github_workflow_hygiene, is_github_workflow_rel_path};
 
 /// Hard maximum line count per tracked `*.rs`, `*.py`, and `*.sh` file (`2,000` lines).
 pub const MAX_SOURCE_FILE_LINES: usize = 2_000;
@@ -127,7 +130,7 @@ pub fn audit_cargo_lock_bans(cargo_lock_path: &Path, fs: &dyn FsPort) -> OlangRe
     Ok(())
 }
 
-/// Audits pre-loaded UTF-8 `source` for language hygiene and line-count limits when `rel_str` is `.rs`, `.py`, or `.sh`.
+/// Audits pre-loaded UTF-8 `source` for language hygiene and line-count limits when `rel_str` is `.rs`, `.py`, `.sh`, or a GitHub Actions workflow.
 ///
 /// # Arguments
 /// * `rel_str` - Normalized repository-relative path string.
@@ -136,7 +139,7 @@ pub fn audit_cargo_lock_bans(cargo_lock_path: &Path, fs: &dyn FsPort) -> OlangRe
 /// * `max_rust_lines` - Maximum allowed line count for `.rs` files (`.py` and `.sh` always enforce [`TARGET_MAX_FILE_LINES`]).
 ///
 /// # Returns
-/// `Some(Ok(()))` or `Some(Err(...))` if `rel_str` is `.rs`, `.py`, or `.sh`; `None` for other file types.
+/// `Some(Ok(()))` or `Some(Err(...))` if `rel_str` is `.rs`, `.py`, `.sh`, or `.github/workflows/*.{yml,yaml}`; `None` for other file types.
 ///
 /// # Errors
 /// When `Some(Err(..))` is returned, the inner error is an [`OlangError`] hygiene or line-limit violation.
@@ -162,19 +165,21 @@ pub fn audit_single_repo_file_hygiene_str(
             audit_file_line_limit(full_path, source, TARGET_MAX_FILE_LINES)
                 .and_then(|()| audit_shell_hygiene(full_path, source)),
         )
+    } else if is_github_workflow_rel_path(rel_str) {
+        Some(audit_github_workflow_hygiene(full_path, source))
     } else {
         None
     }
 }
 
-/// Runs the complete workspace hygiene audit across all `.rs`, `.py`, and `.sh` files plus `Cargo.lock`.
+/// Runs the complete workspace hygiene audit across all `.rs`, `.py`, `.sh`, and `.github/workflows/*.{yml,yaml}` files plus `Cargo.lock`.
 ///
 /// # Arguments
 /// * `repo_root` - Root directory of the `olang` workspace.
 /// * `fs` - [`FsPort`] implementation.
 ///
 /// # Returns
-/// Number of `.rs`, `.py`, and `.sh` files scanned cleanly.
+/// Number of `.rs`, `.py`, `.sh`, and workflow files scanned cleanly.
 ///
 /// # Errors
 /// Returns [`OlangError`] on any hygiene, line-limit, `Cargo.lock`, UTF-8, or I/O failure.
@@ -191,7 +196,8 @@ pub fn audit_workspace_hygiene(repo_root: &Path, fs: &dyn FsPort) -> OlangResult
         let rel_str = crate::normalize_repo_rel_path(rel);
         let is_hygiene_target = crate::has_ascii_ext(&rel_str, "rs")
             || crate::has_ascii_ext(&rel_str, "py")
-            || crate::has_ascii_ext(&rel_str, "sh");
+            || crate::has_ascii_ext(&rel_str, "sh")
+            || is_github_workflow_rel_path(&rel_str);
         if is_hygiene_target {
             let source = fs.read_to_string(&full_path)?;
             let _ = audit_single_repo_file_hygiene_str(
