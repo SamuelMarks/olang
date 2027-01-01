@@ -9,10 +9,10 @@ use crate::ffi::runtime_ops::olang_rt_apply1;
 #[cfg(not(target_family = "wasm"))]
 use crate::ffi::tls_get_domain_ctx;
 use crate::ffi::{
-    ActiveExnTrap, alloc_exn_packet_named, caml_callback2, catch_caml_exception_in_trap,
-    ensure_thread_domain_ctx_ptr, ensure_thread_domain_ptr, or_raise_invalid_arg,
-    raise_invalid_arg_err, raise_raw_bucket_noreturn, with_global_inner, with_thread_domain,
-    write_block_words_unchecked,
+    ActiveExnTrap, CamlValue, alloc_exn_packet_named, caml_callback2, caml_initialize,
+    catch_caml_exception_in_trap, ensure_thread_domain_ctx_ptr, ensure_thread_domain_ptr,
+    or_raise_invalid_arg, raise_invalid_arg_err, raise_raw_bucket_noreturn, with_global_inner,
+    with_thread_domain,
 };
 use crate::fiber::SuspendedFiber;
 use crate::ports::StackContextId;
@@ -290,8 +290,14 @@ fn alloc_effect_tuple_pair(eff_handler: u64, eff_raw: u64, k_raw: u64) -> (u64, 
             or_raise_invalid_arg(alloc_res)
         };
         let [h2_reloc, eff_reloc, k_reloc] = tup_roots;
-        // SAFETY: Writing `(eff_reloc, k_reloc)` into freshly allocated 2-tuple.
-        unsafe { write_block_words_unchecked(p, &[eff_reloc, k_reloc]) };
+        let p_ptr = or_raise_invalid_arg(p.as_block_ptr()).cast::<CamlValue>();
+        // SAFETY: `p_ptr` addresses the 2 freshly `UNIT`-initialized payload words of `MajorHeap` tuple `p`;
+        // `caml_initialize` records any young `eff_reloc`/`k_reloc` slot in `tctx.remembered` (`DomainRefTable`)
+        // and shades under active SATB major marking.
+        unsafe {
+            caml_initialize(p_ptr, eff_reloc.cast_signed());
+            caml_initialize(p_ptr.add(1), k_reloc.cast_signed());
+        }
         (h2_reloc, p)
     })
 }

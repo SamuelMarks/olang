@@ -530,6 +530,16 @@ unsafe fn atomic_claim_or_follow_young_block<S: MinorPromotionSink>(
                 ));
             }
             GcColor::One => {
+                #[cfg(target_family = "wasm")]
+                {
+                    return Err(OlangError::RuntimeFault {
+                        subsystem: "gc_minor",
+                        reason: String::from(
+                            "unexpected transient claiming header color during single-worker WebAssembly minor evacuation",
+                        ),
+                    });
+                }
+                #[cfg(not(target_family = "wasm"))]
                 core::hint::spin_loop();
             }
             GcColor::Zero | GcColor::Two => {

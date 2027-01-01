@@ -551,7 +551,7 @@ struct ParallelMinorScanEnv<'a> {
 ///
 /// # Arguments
 /// * `dom_ctx` - Paused or leader [`ThreadDomainContext`].
-/// * `is_worker_zero` - Whether this worker also scans shared global minor roots, continuations, and `dirty_shr`.
+/// * `is_worker_zero` - Whether this worker also scans shared global minor roots, process-wide native continuations, and `dirty_shr`.
 /// * `sp` - Domain safepoint stack pointer.
 /// * `env` - Shared [`ParallelMinorScanEnv`].
 ///
@@ -575,14 +575,21 @@ fn prepare_single_domain_parallel_minor_plan(
         &mut extra,
         &mut chains,
     );
+    #[cfg(target_family = "wasm")]
+    dom_ctx.hw_fibers.collect_all_continuations_minor_scan_into(
+        &mut ranges,
+        &mut extra,
+        &mut chains,
+    );
+    crate::ffi::systhreads::collect_suspended_systhread_scan_into(
+        dom_ctx,
+        &mut ranges,
+        &mut extra,
+        &mut chains,
+    );
     if is_worker_zero {
+        #[cfg(not(target_family = "wasm"))]
         dom_ctx.hw_fibers.collect_all_continuations_minor_scan_into(
-            &mut ranges,
-            &mut extra,
-            &mut chains,
-        );
-        crate::ffi::systhreads::collect_suspended_systhread_scan_into(
-            dom_ctx,
             &mut ranges,
             &mut extra,
             &mut chains,

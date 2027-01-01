@@ -266,11 +266,59 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         !self.dirty_direct_shr_blocks.is_empty()
     }
 
-    /// Drains the list of scannable blocks allocated directly via [`Self::alloc_shr`] since the last minor/major scan.
+    /// Returns the number of direct-`alloc_shr` blocks currently queued for minor-GC scanning.
+    ///
+    /// # Returns
+    /// Current length of `dirty_direct_shr_blocks`.
+    #[must_use]
+    pub const fn dirty_direct_shr_len(&self) -> usize {
+        self.dirty_direct_shr_blocks.len()
+    }
+
+    /// Truncates `dirty_direct_shr_blocks` back to `len` entries, preserving any pre-existing
+    /// dirty major blocks recorded before a batch of known-major-only startup allocations.
+    ///
+    /// # Arguments
+    /// * `len` - Prefix length of pre-existing entries to retain.
+    pub fn truncate_dirty_direct_shr_blocks(&mut self, len: usize) {
+        self.dirty_direct_shr_blocks.truncate(len);
+    }
+
+    /// Checks whether raw 64-bit word `addr` addresses a currently live scannable block in this [`MajorHeap`].
+    ///
+    /// # Arguments
+    /// * `addr` - Candidate 64-bit `RuntimeValue` block address.
+    ///
+    /// # Returns
+    /// `true` if `addr` is a live `BiBOP` slab slot or [`LargeBlockList`](super::LargeBlockList) entry whose header tag is scannable.
+    #[must_use]
+    pub fn has_scannable_block_raw(&self, addr: u64) -> bool {
+        if !self.has_block_raw(addr) {
+            return false;
+        }
+        let base = core::ptr::with_exposed_provenance::<u64>(usize::try_from(addr).unwrap_or(0));
+        // SAFETY: `has_block_raw(addr)` guarantees `base.sub(1)` points to a live major-heap block header.
+        DecodedHeader::from_raw(unsafe { base.sub(1).read() }).is_scannable()
+    }
+
+    /// Prunes swept or non-scannable entries from `dirty_direct_shr_blocks` while retaining live
+    /// scannable major-heap blocks that still await minor-GC major-to-young scanning.
+    pub(super) fn prune_dead_dirty_direct_shr_blocks(&mut self) {
+        let mut kept = Vec::with_capacity(self.dirty_direct_shr_blocks.len());
+        for addr in core::mem::take(&mut self.dirty_direct_shr_blocks) {
+            if self.has_scannable_block_raw(addr) {
+                kept.push(addr);
+            }
+        }
+        self.dirty_direct_shr_blocks = kept;
+    }
+
+    /// Drains the list of live scannable blocks allocated directly via [`Self::alloc_shr`] since the last minor scan.
     ///
     /// # Returns
     /// Vector of raw 64-bit `RuntimeValue` block addresses.
     pub fn take_dirty_direct_shr_blocks(&mut self) -> Vec<u64> {
+        self.prune_dead_dirty_direct_shr_blocks();
         core::mem::take(&mut self.dirty_direct_shr_blocks)
     }
 
@@ -1012,7 +1060,6 @@ impl<M: OsMemoryPort> MajorHeap<M> {
             }
             let _idle_cycle = sweep_cycle.finish_into_idle(self.stats.last_swept_blocks);
         }
-        self.dirty_direct_shr_blocks.clear();
         Ok(self.stats)
     }
 

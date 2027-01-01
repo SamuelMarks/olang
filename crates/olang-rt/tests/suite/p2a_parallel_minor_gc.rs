@@ -21,7 +21,7 @@ use olang_rt::gc_minor::{
     MinorRootBundle, RememberedSet, YoungNurseryBounds, collect_minor_with_sink,
     evacuate_minor_roots_parallel_worker, evacuate_value_in_nurseries, try_alloc_young,
 };
-use olang_rt::gc_slab::{DomainMajorSlabCache, SlabMarkBitmap, SlabSlotState};
+use olang_rt::gc_slab::{DomainMajorSlabCache, PoolSizeClass, SlabMarkBitmap, SlabSlotState};
 use olang_rt::ports::OsMemoryPort;
 use olang_rt::ports::SimulatedMemoryPort;
 use olang_rt::value::{DecodedHeader, FORCING_TAG_BYTE, RuntimeValue};
@@ -872,7 +872,109 @@ pub(super) fn cover_major_typestates_queues_lazy_and_corruption_guards() -> Olan
             two_w_bad.raw(),
         ],
     )?;
-    super::p2a_major_slice_and_ephemerons::cover_corrupted_weak_ephem_and_marking_edges(&mut heap)
+    super::p2a_major_slice_and_ephemerons::cover_corrupted_weak_ephem_and_marking_edges(&mut heap)?;
+    cover_dirty_direct_shr_survival_across_major_gc_and_compaction()
+}
+
+/// Verifies that direct-`alloc_shr` scannable blocks in `dirty_direct_shr_blocks` survive
+/// synchronous `collect_full_major` and `compact_with_pinned_slabs` (relocating evacuated slab
+/// slots while pruning swept or non-scannable blocks).
+///
+/// # Errors
+/// Returns [`OlangError`] if any dirty-block tracking or compaction relocation invariant fails.
+fn cover_dirty_direct_shr_survival_across_major_gc_and_compaction() -> OlangResult<()> {
+    let mut heap = MajorHeap::new(SimulatedMemoryPort::new());
+    let wo2 = Wosize::new(2)?;
+    let wo128 = Wosize::new(128)?;
+    let wo140 = Wosize::new(140)?;
+    let cls128 = PoolSizeClass::from_wosize(128).ok_or_else(|| OlangError::RuntimeFault {
+        subsystem: "phase2a_gc_test",
+        reason: String::from("missing 128-word PoolSizeClass"),
+    })?;
+
+    let mut roots: Vec<u64> = Vec::new();
+    let str_blk = heap.alloc_string(b"non_scannable_string")?;
+    roots.push(str_blk.raw());
+    let _dead_dirty =
+        heap.alloc_shr(wo2, BlockTag::Structured(0), RuntimeValue::UNIT.raw(), None)?;
+    let stationary_dirty = heap.alloc_shr(
+        wo140,
+        BlockTag::Structured(0),
+        tag_int(111).cast_unsigned(),
+        None,
+    )?;
+    let stationary_addr = stationary_dirty.raw();
+    roots.push(stationary_addr);
+
+    check(
+        !heap.has_scannable_block_raw(RuntimeValue::UNIT.raw())
+            && !heap.has_scannable_block_raw(str_blk.raw())
+            && heap.has_scannable_block_raw(stationary_addr),
+        "has_scannable_block_raw distinguishes immediate, String_tag, and scannable blocks",
+    )?;
+
+    let cap128 = usize::from(cls128.slots_per_slab());
+    for _ in 0..cap128.saturating_sub(1) {
+        roots.push(heap.alloc_shr(wo128, BlockTag::String, 0, None)?.raw());
+    }
+    let _unrooted_slot_in_slab1 = heap.alloc_shr(wo128, BlockTag::String, 0, None)?;
+
+    let movable_dirty = heap.alloc_shr(
+        wo128,
+        BlockTag::Structured(0),
+        tag_int(222).cast_unsigned(),
+        None,
+    )?;
+    let movable_old_addr = movable_dirty.raw();
+    let movable_root_idx = roots.len();
+    roots.push(movable_old_addr);
+
+    let saved_dirty_len = heap.dirty_direct_shr_len();
+    let _transient =
+        heap.alloc_shr(wo2, BlockTag::Structured(0), RuntimeValue::UNIT.raw(), None)?;
+    check(
+        heap.dirty_direct_shr_len() == saved_dirty_len.saturating_add(1),
+        "dirty_direct_shr_len tracks direct scannable alloc_shr",
+    )?;
+    heap.truncate_dirty_direct_shr_blocks(saved_dirty_len);
+    check(
+        heap.dirty_direct_shr_len() == saved_dirty_len,
+        "truncate_dirty_direct_shr_blocks restores prior prefix length",
+    )?;
+
+    let root_ptrs: Vec<*mut u64> = roots.iter_mut().map(ptr::from_mut).collect();
+    let empty_pins = std::collections::BTreeSet::new();
+    // SAFETY: `root_ptrs` point to valid live stack-owned `roots` entries at STW.
+    let (_stats, relocs) = unsafe { heap.compact_with_pinned_slabs(&root_ptrs, &empty_pins)? };
+    let movable_new_addr = roots.get(movable_root_idx).copied().unwrap_or(0);
+    check(
+        movable_new_addr != movable_old_addr
+            && relocs.get(&movable_old_addr) == Some(&movable_new_addr)
+            && !relocs.contains_key(&stationary_addr)
+            && heap.has_dirty_direct_shr_blocks(),
+        "compact_with_pinned_slabs evacuated sparse slab block while retaining dirty_direct_shr_blocks",
+    )?;
+
+    let drained = heap.take_dirty_direct_shr_blocks();
+    // SAFETY: Both `stationary_addr` and `movable_new_addr` are live scannable major blocks.
+    let (stat_f0, mov_f0) = unsafe {
+        (
+            RuntimeValue::from_raw(stationary_addr).read_field(0)?.raw(),
+            RuntimeValue::from_raw(movable_new_addr)
+                .read_field(0)?
+                .raw(),
+        )
+    };
+    check(
+        drained.len() == 2
+            && drained.contains(&stationary_addr)
+            && drained.contains(&movable_new_addr)
+            && !drained.contains(&movable_old_addr)
+            && stat_f0 == tag_int(111).cast_unsigned()
+            && mov_f0 == tag_int(222).cast_unsigned()
+            && !heap.has_dirty_direct_shr_blocks(),
+        "take_dirty_direct_shr_blocks returned pruned and relocated live scannable blocks",
+    )
 }
 
 /// Runs Phase 2A parallel STW minor-GC and lock-free `Lazy` typestate stages.

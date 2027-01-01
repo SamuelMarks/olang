@@ -405,6 +405,7 @@ impl<M: OsMemoryPort> MajorHeap<M> {
     pub fn complete_sweeping_cycle(&mut self) {
         self.sweep_cursor = DomainSweepCursor::new();
         self.refresh_slab_address_bounds();
+        self.prune_dead_dirty_direct_shr_blocks();
         self.phase = MajorGcPhase::Idle;
         self.live_words_after_last_major = self.stats.live_words;
         self.stats.major_collections = self.stats.major_collections.saturating_add(1);
@@ -736,6 +737,11 @@ impl<M: OsMemoryPort> MajorHeap<M> {
         for e_addr in &mut self.ephemeron_blocks {
             if let Some(&nw) = relocations.get(e_addr) {
                 *e_addr = nw;
+            }
+        }
+        for d_addr in &mut self.dirty_direct_shr_blocks {
+            if let Some(&nw) = relocations.get(d_addr) {
+                *d_addr = nw;
             }
         }
         let surviving_addrs = self.live_block_addresses();

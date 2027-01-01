@@ -955,6 +955,65 @@ extern "C" fn body_perform_23(ds: *mut CamlDomainState, arg: i64) -> i64 {
     tag_int((got >> 1).saturating_add(arg >> 1).saturating_add(5))
 }
 
+/// Fiber body allocating a young 2-word extensible-variant-like effect payload `[Val_int(9), arg]`
+/// in the child fiber's minor nursery right before `olang_rt_perform`.
+///
+/// # Arguments
+/// * `ds` - Active `*mut CamlDomainState`.
+/// * `arg` - Tagged integer step payload stored in field 1 of the young effect block.
+///
+/// # Returns
+/// Tagged `(resumed_val + 5)`.
+extern "C" fn body_perform_young_box(ds: *mut CamlDomainState, arg: i64) -> i64 {
+    // SAFETY: Allocating a 2-word young block in the active domain nursery and yielding it to `TuplePair` `effc`.
+    let young_eff = unsafe {
+        let blk = caml_alloc_small(2, 0);
+        let rv = from_c_val(blk);
+        let ptr = rv.as_block_ptr().unwrap_or(ptr::null_mut());
+        ptr.write(tag_int(9).cast_unsigned());
+        ptr.add(1).write(arg.cast_unsigned());
+        rv.raw().cast_signed()
+    };
+    // SAFETY: Yielding young block `young_eff` on the active child fiber stack.
+    let got = unsafe { olang_rt_perform(ds.cast::<c_void>(), young_eff) };
+    tag_int((got >> 1).saturating_add(5))
+}
+
+/// Unary `EffDispatchMode::TuplePair` handler unboxing a young 2-word effect block from `Field(pair, 0)`
+/// after forcing minor nursery churn and resuming `Field(pair, 1)` with `payload + 100`.
+///
+/// # Arguments
+/// * `_ds` - Active `*mut CamlDomainState`.
+/// * `pair` - 2-tuple `(young_eff, k)` allocated in `MajorHeap` by `alloc_effect_tuple_pair`.
+///
+/// # Returns
+/// Result of resuming `k` with `(Field(young_eff, 1) >> 1) + 100`.
+extern "C" fn hf_tuple_unbox_young_resume_add100(_ds: *mut CamlDomainState, pair: i64) -> i64 {
+    let mut rooted_pair = to_c_val(RuntimeValue::from_raw(pair.cast_unsigned()));
+    // SAFETY: Registering `rooted_pair` across a forced minor collection before reading `Field(pair, 0)`
+    // so any unrecorded young `eff` inside `pair` would be overwritten if `alloc_effect_tuple_pair`
+    // failed to register `&pair[0]` via `caml_initialize`.
+    let (step_tagged, k_bits) = unsafe {
+        caml_register_global_root(&raw mut rooted_pair);
+        let _ = call_prim("caml_gc_minor", &[]);
+        let _ = caml_alloc_small(4, 0);
+        let pair_rv = from_c_val(rooted_pair);
+        caml_remove_global_root(&raw mut rooted_pair);
+        let eff_rv = pair_rv.read_field(0).unwrap_or(RuntimeValue::UNIT);
+        let step_word = eff_rv
+            .read_field(1)
+            .map_or(1, RuntimeValue::raw)
+            .cast_signed();
+        let k_word = pair_rv.read_field(1).map_or(1, RuntimeValue::raw);
+        (step_word, k_word)
+    };
+    let k_ptr = ptr::with_exposed_provenance_mut::<c_void>(usize::try_from(k_bits).unwrap_or(0));
+    let id_cl = mk_closure(fn_addr_1(hv_id), 1);
+    let resumed_val = tag_int((step_tagged >> 1).saturating_add(100));
+    // SAFETY: Resuming single-shot continuation `k_ptr` with `step + 100`.
+    unsafe { olang_rt_resume(k_ptr, id_cl, resumed_val) }
+}
+
 /// Verifies multi-domain STW `Gc.full_major` racing against `create_fiber_continuation`,
 /// `dispatch_parent_yield_event` (`TwoArgs` and `TuplePair`), and Yuasa SATB mark-termination
 /// continuation survival (`drain_all_domain_mark_stacks_at_stw`).
@@ -995,6 +1054,20 @@ fn verify_multidomain_stw_continuation_table_and_satb_survival() -> OlangResult<
         "SATB-captured Cont_tag survived incremental mark-termination and resumed cleanly",
     )?;
 
+    // 1b. Single-domain `TuplePair` with a young effect block across minor GC inside `effc`:
+    let single_young_ok = unsafe {
+        let hv = mk_closure(fn_addr_1(hv_id), 1);
+        let hx = mk_closure(fn_addr_1(hx_777), 1);
+        let hf_y = mk_closure(fn_addr_1(hf_tuple_unbox_young_resume_add100), 1);
+        let body_y = mk_closure(fn_addr_1(body_perform_young_box), 1);
+        let stack_y = olang_rt_alloc_stack(hv, hx, hf_y);
+        olang_rt_runstack(stack_y, body_y, tag_int(37)) == tag_int(142)
+    };
+    check(
+        single_young_ok,
+        "single-domain TuplePair promoted young effect payload in MajorHeap pair via caml_initialize",
+    )?;
+
     // 2. Concurrent multi-domain STW `Gc.full_major` vs `olang_rt_alloc_stack` + `olang_rt_runstack` (`TuplePair`).
     // SAFETY: Releasing current domain's runtime lock sense while spawning a concurrent GC-and-effect worker domain.
     let worker_ok = unsafe {
@@ -1019,7 +1092,14 @@ fn verify_multidomain_stw_continuation_table_and_satb_survival() -> OlangResult<
             let body = mk_closure(fn_addr_1(body_perform_23), 1);
             let stack_k = olang_rt_alloc_stack(hv, hx, hf);
             let out = olang_rt_runstack(stack_k, body, tag_int(iter));
-            all_ok &= out == tag_int(128_i64.saturating_add(iter));
+            let hv2 = mk_closure(fn_addr_1(hv_id), 1);
+            let hx2 = mk_closure(fn_addr_1(hx_777), 1);
+            let hf_y = mk_closure(fn_addr_1(hf_tuple_unbox_young_resume_add100), 1);
+            let body_y = mk_closure(fn_addr_1(body_perform_young_box), 1);
+            let stack_y = olang_rt_alloc_stack(hv2, hx2, hf_y);
+            let out_y = olang_rt_runstack(stack_y, body_y, tag_int(iter));
+            all_ok &= out == tag_int(128_i64.saturating_add(iter))
+                && out_y == tag_int(105_i64.saturating_add(iter));
         }
         stop.store(true, Ordering::Release);
         caml_release_runtime_system();

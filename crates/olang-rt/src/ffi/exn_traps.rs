@@ -101,12 +101,15 @@ fn ensure_builtin_exns_registered() {
         let mut allocated: Vec<(&'static str, CamlValue)> =
             Vec::with_capacity(BUILTIN_EXN_NAMES.len());
         with_global_inner(|inner| {
+            let prev_dirty_len = inner.major_heap.dirty_direct_shr_len();
             for name in BUILTIN_EXN_NAMES {
                 let oid = compute_exn_tag_hash_i64(name);
                 let tag_blk = alloc_exn_constructor(&mut inner.major_heap, name, oid);
                 allocated.push((name, to_c_val(tag_blk)));
             }
-            let _ = inner.major_heap.take_dirty_direct_shr_blocks();
+            inner
+                .major_heap
+                .truncate_dirty_direct_shr_blocks(prev_dirty_len);
         });
         let rt = global_runtime();
         let mut nv_guard = rt
