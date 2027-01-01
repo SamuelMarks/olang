@@ -19,7 +19,7 @@ use olang_rt::gc_major::{
 use olang_rt::gc_minor::{
     DomainRefTable, FrametableRegistry, GlobalRootSet, MinorGcStats, MinorPromotionSink,
     MinorRootBundle, RememberedSet, YoungNurseryBounds, collect_minor_with_sink,
-    evacuate_minor_roots_parallel_worker, try_alloc_young,
+    evacuate_minor_roots_parallel_worker, evacuate_value_in_nurseries, try_alloc_young,
 };
 use olang_rt::gc_slab::{DomainMajorSlabCache, SlabMarkBitmap, SlabSlotState};
 use olang_rt::ports::OsMemoryPort;
@@ -531,82 +531,120 @@ pub(super) fn cover_parallel_minor_worker_cas_and_oom_rollback() -> OlangResult<
     cover_parallel_minor_two_thread_cas_race()
 }
 
-/// Races 4 spin-synchronized worker threads over 4096 shared 1-word young blocks to deterministically
-/// exercise `compare_exchange.is_err() -> continue` (`gc_minor.rs:3319`).
+/// Synchronizes 2 racing promotion threads at `target_step`, spinning briefly in hardware so
+/// co-scheduled cores release on the same cache-coherence transition and yielding if preempted.
+///
+/// # Arguments
+/// * `step` - Shared monotonic step counter incremented twice per contested block.
+/// * `target_step` - Even step threshold (`2 * idx + 2`) releasing both threads onto block `idx`.
+#[inline]
+fn wait_two_thread_cas_step(step: &AtomicUsize, target_step: usize) {
+    let _ = step.fetch_add(1, Ordering::AcqRel);
+    let mut spins = 0_u32;
+    while step.load(Ordering::Acquire) < target_step {
+        if spins < 2_048 {
+            spins = spins.saturating_add(1);
+            core::hint::spin_loop();
+        } else {
+            std::thread::yield_now();
+        }
+    }
+}
+
+/// Races 2 per-block lockstep-synchronized worker threads with pre-warmed slab caches across
+/// `4,096` shared 1-word young blocks without oversubscribing 2- or 3-vCPU CI runners (`macos-15`),
+/// deterministically exercising `compare_exchange.is_err() -> continue` in `evacuate.rs`.
 ///
 /// # Errors
 /// Returns [`OlangError`] on failure.
 pub(super) fn cover_parallel_minor_two_thread_cas_race() -> OlangResult<()> {
-    const NBLOCKS: usize = 4096;
-    const NTHREADS: usize = 4;
+    const NBLOCKS: usize = 4_096;
     let mut batch_arena = vec![0_u64; NBLOCKS * 2];
-    let mut per_thread_roots: [Vec<u64>; NTHREADS] =
-        [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    let mut shared_young_vals = Vec::with_capacity(NBLOCKS);
     let arena_base = batch_arena.as_mut_ptr().expose_provenance();
+    let one_word = Wosize::new(1)?;
+    let init_hdr = GcHeaderWord::encode(one_word, GcColor::Zero, BlockTag::String).raw();
     for i in 0..NBLOCKS {
         // SAFETY: `2 * i + 1 < NBLOCKS * 2` inside `batch_arena`.
         unsafe {
             let hp = batch_arena.as_mut_ptr().add(i.saturating_mul(2));
-            hp.write(GcHeaderWord::encode(Wosize::new(1)?, GcColor::Zero, BlockTag::String).raw());
+            hp.write(init_hdr);
             hp.add(1).write(0x55);
             let rv = RuntimeValue::from_block_ptr(hp.add(1))?;
-            for roots in &mut per_thread_roots {
-                roots.push(rv.raw());
-            }
+            shared_young_vals.push(rv.raw());
         }
     }
     let race_nursery = [YoungNurseryBounds {
         floor_addr: arena_base,
         end_addr: arena_base.saturating_add(NBLOCKS * 16),
     }];
-    let per_thread_addrs: Vec<Vec<usize>> = per_thread_roots
-        .iter_mut()
-        .map(|roots| {
-            roots
-                .iter_mut()
-                .map(|r| ptr::from_mut(r).expose_provenance())
-                .collect()
-        })
-        .collect();
-    let spin_ready = AtomicUsize::new(0);
+    let step_sync = AtomicUsize::new(0);
     std::thread::scope(|scope| -> OlangResult<()> {
-        let mut handles = Vec::with_capacity(NTHREADS);
-        for addrs in &per_thread_addrs {
-            let ready_ref = &spin_ready;
-            let nursery_ref = &race_nursery;
-            handles.push(scope.spawn(move || -> OlangResult<()> {
-                let mut cache = DomainMajorSlabCache::new();
-                let mut stats = MinorGcStats::default();
-                let mut sink = FaultAndBarrierPromotionSink {
-                    heap: MajorHeap::new(SimulatedMemoryPort::new()),
-                    fail_next: false,
-                    fail_after: None,
-                    barrier: None,
-                };
-                let ptrs: Vec<*mut u64> = addrs
-                    .iter()
-                    .map(|&a| ptr::with_exposed_provenance_mut::<u64>(a))
-                    .collect();
-                let _ = ready_ref.fetch_add(1, Ordering::AcqRel);
-                while ready_ref.load(Ordering::Acquire) < NTHREADS {
-                    core::hint::spin_loop();
-                }
-                // SAFETY: Racing parallel promotion over shared `batch_arena` blocks.
-                unsafe {
-                    evacuate_minor_roots_parallel_worker(
+        let step_ref = &step_sync;
+        let nursery_ref = &race_nursery;
+        let vals_ref = &shared_young_vals;
+        let worker = scope.spawn(move || -> OlangResult<()> {
+            let mut cache = DomainMajorSlabCache::new();
+            let mut stats = MinorGcStats::default();
+            let mut promo_q = Vec::new();
+            let mut sink = FaultAndBarrierPromotionSink {
+                heap: MajorHeap::new(SimulatedMemoryPort::new()),
+                fail_next: false,
+                fail_after: None,
+                barrier: None,
+            };
+            let _ = sink.alloc_promoted_block(&mut cache, one_word, BlockTag::String)?;
+            for (idx, &raw) in vals_ref.iter().enumerate() {
+                let target = idx.saturating_mul(2).saturating_add(2);
+                wait_two_thread_cas_step(step_ref, target);
+                // SAFETY: Racing parallel promotion over shared `batch_arena` block `idx`.
+                let out = unsafe {
+                    evacuate_value_in_nurseries(
                         nursery_ref,
                         &mut cache,
                         &mut sink,
-                        &ptrs,
+                        &mut promo_q,
                         &mut stats,
-                    )
-                }
-            }));
+                        RuntimeValue::from_raw(raw),
+                    )?
+                };
+                check(out.is_block(), "worker promoted shared young block")?;
+            }
+            sink.heap.release_domain_slabs(&mut cache);
+            Ok(())
+        });
+
+        let mut cache0 = DomainMajorSlabCache::new();
+        let mut stats0 = MinorGcStats::default();
+        let mut promo_q0 = Vec::new();
+        let mut sink0 = FaultAndBarrierPromotionSink {
+            heap: MajorHeap::new(SimulatedMemoryPort::new()),
+            fail_next: false,
+            fail_after: None,
+            barrier: None,
+        };
+        let _ = sink0.alloc_promoted_block(&mut cache0, one_word, BlockTag::String)?;
+        for (idx, &raw) in shared_young_vals.iter().enumerate() {
+            let target = idx.saturating_mul(2).saturating_add(2);
+            wait_two_thread_cas_step(&step_sync, target);
+            // SAFETY: Racing parallel promotion over shared `batch_arena` block `idx`.
+            let out = unsafe {
+                evacuate_value_in_nurseries(
+                    &race_nursery,
+                    &mut cache0,
+                    &mut sink0,
+                    &mut promo_q0,
+                    &mut stats0,
+                    RuntimeValue::from_raw(raw),
+                )?
+            };
+            check(out.is_block(), "leader promoted shared young block")?;
         }
-        for h in handles {
-            let _ = h.join();
-        }
-        Ok(())
+        sink0.heap.release_domain_slabs(&mut cache0);
+        worker.join().map_err(|_| OlangError::RuntimeFault {
+            subsystem: "phase2a_gc_test",
+            reason: String::from("parallel CAS race worker panicked"),
+        })?
     })
 }
 

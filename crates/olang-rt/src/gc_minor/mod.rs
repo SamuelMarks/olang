@@ -35,7 +35,7 @@ pub use evacuate::{
     evacuate_value_in_nurseries,
 };
 #[cfg(all(windows, target_arch = "x86_64"))]
-pub(crate) use win64_pe_unwind::unwind_host_win64_blocking_caller;
+pub use win64_pe_unwind::unwind_host_win64_blocking_caller;
 pub use win64_pe_unwind::{
     PeRuntimeFunctionArm64, PeRuntimeFunctionX64, Win32UnwindSeedKind,
     Win64NonvolatileContextPointers, Win64UnwindBackend, Win64UnwindContext,

@@ -231,7 +231,7 @@ fn normalize_execution_output(
 struct NativeExecConfig<'a> {
     /// Compiler executable (`ocamlc.opt`, `ocamlopt.opt`, or `olang`).
     compiler_bin: &'a Path,
-    /// Extra compiler flags (e.g. `["-custom"]` for bytecode C FFI).
+    /// Extra compiler flags (e.g. `["-output-complete-exe"]` for bytecode C FFI).
     extra_flags: &'a [&'a str],
     /// Backtrace recording mode (adds `"-g"` and `OCAMLRUNPARAM=b=1` when `Enabled`).
     backtrace_mode: BacktraceParityMode,
@@ -658,7 +658,7 @@ fn execute_calibrate_mode(
     let byte_flags: &[&str] = if ctx.directives.c_stubs.is_empty() {
         &[]
     } else {
-        &["-custom"]
+        &["-output-complete-exe"]
     };
     let byte_exec = compile_and_execute(
         &NativeExecConfig {

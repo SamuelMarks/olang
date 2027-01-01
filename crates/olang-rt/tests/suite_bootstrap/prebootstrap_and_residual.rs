@@ -268,6 +268,16 @@ fn cover_synthetic_and_live_blocking_unwind() -> OlangResult<()> {
         "rel_sp == 0 returns fallback",
     )?;
     check(
+        unwind_blocking_caller_from_captured_mc(
+            StackMapArch::Aarch64,
+            0x5000,
+            &zero_mc,
+            0x8888,
+            (0x5000, 0x5000),
+        ) == (0x8888, None),
+        "non-zero rel_sp with empty stack_bounds returns fallback",
+    )?;
+    check(
         capture_blocking_caller_paused_context(0x8888, (0x5000, 0x5000)) == (0x8888, None),
         "empty stack_bounds returns fallback",
     )?;

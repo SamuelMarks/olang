@@ -12,14 +12,12 @@ use crate::frametable::StackMapArch;
 use crate::ports::{FiberArchPort, FiberEntryFn, StackContextId};
 
 use super::MachineContext;
-#[cfg(all(not(target_family = "wasm"), not(all(windows, target_arch = "x86_64"))))]
-use super::capture_safepoint_paused_context_in_place;
 #[cfg(windows)]
 use super::read_current_win32_teb_stack_bounds;
+#[cfg(all(not(target_family = "wasm"), not(all(windows, target_arch = "x86_64"))))]
+use super::{MACHINE_CONTEXT_WORDS, capture_safepoint_paused_context_in_place};
 #[cfg(not(target_family = "wasm"))]
-use super::{
-    MACHINE_CONTEXT_WORDS, init_host_machine_context, raw_jump_to_context, raw_switch_stacks,
-};
+use super::{init_host_machine_context, raw_jump_to_context, raw_switch_stacks};
 
 /// Snapshot of a paused fiber [`MachineContext`] paired with its optional live mutable heap address.
 type PausedContextEntry = (MachineContext, Option<usize>);

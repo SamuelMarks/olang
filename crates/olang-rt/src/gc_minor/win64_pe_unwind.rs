@@ -582,7 +582,7 @@ pub unsafe fn unwind_win64_blocking_caller_with_backend(
 /// Pair `(effective_low_sp, optional_paused_mc)`.
 #[cfg(all(windows, target_arch = "x86_64"))]
 #[must_use]
-pub(crate) fn unwind_host_win64_blocking_caller(
+pub fn unwind_host_win64_blocking_caller(
     fallback_sp: usize,
     stack_bounds: (usize, usize),
 ) -> (usize, Option<crate::arch::MachineContext>) {
