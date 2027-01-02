@@ -463,11 +463,11 @@ impl UnitCompiler<'_> {
         Ok(())
     }
 
-    /// Compiles `try body with | arms`.
+    /// Compiles `try body with | arms` (supporting pure exception traps and OCaml 5.3+ `effect` arms).
     ///
     /// # Arguments
     /// * `body` - Protected [`ExprId`].
-    /// * `arms` - Exception [`MatchArm`]s.
+    /// * `arms` - Exception and/or OCaml 5.3+ `effect` [`MatchArm`]s.
     /// * `pos` - Syntactic [`TailPos`] of exception handler arms.
     ///
     /// # Errors
@@ -478,6 +478,18 @@ impl UnitCompiler<'_> {
         arms: &[MatchArm],
         pos: TailPos,
     ) -> OlangResult<()> {
+        let mut exn_arms = Vec::new();
+        let mut eff_arms = Vec::new();
+        for arm in arms {
+            if self.is_effect_arm_pattern(arm.pat) {
+                eff_arms.push(arm.clone());
+            } else {
+                exn_arms.push(arm.clone());
+            }
+        }
+        if !eff_arms.is_empty() {
+            return self.compile_effect_match(body, &[], &exn_arms, &eff_arms);
+        }
         let trap_pc = self.cur()?.emit(Instr::PushTrap(0));
         self.compile_expr(body)?;
         self.cur()?.emit(Instr::PopTrap);
@@ -486,7 +498,7 @@ impl UnitCompiler<'_> {
         self.cur()?.patch_jump(trap_pc, handler_pc);
         let exn_slot = self.cur()?.alloc_local(None);
         self.cur()?.emit(Instr::StoreLocal(exn_slot));
-        self.compile_value_match_arms(exn_slot, arms, Some(exn_slot), pos)?;
+        self.compile_value_match_arms(exn_slot, &exn_arms, Some(exn_slot), pos)?;
         let end_pc = self.cur()?.next_pc();
         self.cur()?.patch_jump(done_jmp, end_pc);
         Ok(())
@@ -573,6 +585,19 @@ impl UnitCompiler<'_> {
         self.arena
             .get(pat_id)
             .is_ok_and(|n| matches!(n.kind, Pattern::Lazy(_)))
+    }
+
+    /// Checks whether `pat_id` is a top-level OCaml 5.3+ `effect eff_pat, cont_pat` arm pattern.
+    ///
+    /// # Arguments
+    /// * `pat_id` - Pattern handle.
+    ///
+    /// # Returns
+    /// `true` if `pat_id` is [`Pattern::Effect`].
+    fn is_effect_arm_pattern(&self, pat_id: PatId) -> bool {
+        self.arena
+            .get(pat_id)
+            .is_ok_and(|n| matches!(n.kind, Pattern::Effect { .. }))
     }
 
     /// Compiles variant or list constructor application (`[]`, `h :: t`, `None`, `Some x`).

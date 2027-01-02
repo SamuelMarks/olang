@@ -294,12 +294,18 @@ fn ocaml_5_2_and_5_3_enforce_effect_utf8_and_5_4_gates() -> OlangResult<()> {
         Some(&fs),
     )?;
 
-    // V5_2 rejects 5.3 `match ... with effect` arms and UTF-8 identifiers (in `.ml` and sibling `.mli`).
+    // V5_2 rejects 5.3 `match ... with effect` / `try ... with effect` arms and UTF-8 identifiers (in `.ml` and sibling `.mli`).
     expect_era_err(
         Some(&fs),
         OcamlStandard::V5_2,
         OcamlStandard::V5_3,
         "type _ Effect.t += Ping : int Effect.t\nlet h f = match f () with x -> x | effect Ping, k -> Effect.Deep.continue k 1\n",
+    )?;
+    expect_era_err(
+        Some(&fs),
+        OcamlStandard::V5_2,
+        OcamlStandard::V5_3,
+        "type _ Effect.t += Ping : int Effect.t\nlet h f = try f () with effect Ping, k -> Effect.Deep.continue k 1\n",
     )?;
     expect_era_err(
         Some(&fs),
@@ -452,4 +458,46 @@ fn ocaml_5_4_and_5_5_enforce_poly_params_modular_explicits_local_types_and_repr(
         Some(&fs),
     )?;
     Ok(())
+}
+
+/// Verifies OCaml 5.3+ `try ... with | effect ...` acceptance and `MatchArmContext` pattern-position rejections.
+///
+/// # Errors
+/// Returns [`OlangError`] on unexpected semantic accept/reject mismatches.
+#[test]
+fn try_with_effect_and_match_arm_context_rules_enforced() -> OlangResult<()> {
+    let fs = InMemoryFs::new();
+    let ok_try_eff = concat!(
+        "type _ Effect.t += Ping : int Effect.t\n",
+        "let try_café f =\n",
+        "  try f () with\n",
+        "  | Not_found -> -1\n",
+        "  | effect Ping, k -> Effect.Deep.continue k 42\n",
+    );
+    let _ = check_implementation(
+        Path::new("/work/ok_try53.ml"),
+        ok_try_eff,
+        &cfg_for(OcamlStandard::V5_3),
+        Some(&fs),
+    )?;
+    let bad_try_exn = check_implementation(
+        Path::new("/work/bad_try_exn.ml"),
+        "let f () = try 1 with | exception Not_found -> 0\n",
+        &cfg_for(OcamlStandard::V5_5),
+        Some(&fs),
+    );
+    ensure(
+        matches!(bad_try_exn, Err(OlangError::PatternCheck { .. })),
+        "`exception p` pattern inside `try ... with` must be rejected",
+    )?;
+    let bad_fn_eff = check_implementation(
+        Path::new("/work/bad_fn_eff.ml"),
+        "type _ Effect.t += Ping : int Effect.t\nlet f = function | 0 -> 0 | effect Ping, k -> Effect.Deep.continue k 1\n",
+        &cfg_for(OcamlStandard::V5_5),
+        Some(&fs),
+    );
+    ensure(
+        matches!(bad_fn_eff, Err(OlangError::PatternCheck { .. })),
+        "`effect p, k` pattern inside `function` cases must be rejected",
+    )
 }

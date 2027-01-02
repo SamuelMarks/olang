@@ -58,17 +58,28 @@ pub struct ScrutineeSpec {
     pub sem_ty: Option<TypeId>,
 }
 
-/// Partitioned match arm channels (`value`, `exception`, and OCaml 5.3 `effect`).
+/// Normal value-return disposition for a partitioned `match ... with` or `try ... with` handler.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ValueReturnDisposition {
+    /// `match scrutinee with val_arms | ...`: match normal value return against `val_arms`.
+    DispatchValueArms,
+    /// `try body with ...`: pass the normal value of `body` straight through (`Fun.id`).
+    IdentityPassthrough,
+}
+
+/// Partitioned match/try arm channels (`value`, `exception`, and OCaml 5.3+ `effect`).
 struct PartitionedArms {
-    /// Standard value [`MatchArm`]s.
+    /// Normal value-return disposition (`DispatchValueArms` for `match`, `IdentityPassthrough` for `try`).
+    ret_disp: ValueReturnDisposition,
+    /// Standard value [`MatchArm`]s (`match` only; empty for `try`).
     val_arms: Vec<MatchArm>,
     /// `(inner_pat, arm)` exception-handler clauses.
     exn_arms: Vec<(PatId, MatchArm)>,
-    /// `(eff_pat, cont_pat, arm)` OCaml 5.3 deep effect-handler clauses.
+    /// `(eff_pat, cont_pat, arm)` OCaml 5.3+ deep effect-handler clauses.
     eff_arms: Vec<(PatId, PatId, MatchArm)>,
     /// Joined result [`MlirType`].
     res_ty: MlirType,
-    /// Span of the enclosing `match` expression.
+    /// Span of the enclosing `match` or `try` expression.
     span: SourceSpan,
 }
 
@@ -369,6 +380,7 @@ pub fn lower_match_expr(
     match_span: SourceSpan,
 ) -> OlangResult<SsaVal> {
     let mut parts = PartitionedArms {
+        ret_disp: ValueReturnDisposition::DispatchValueArms,
         val_arms: Vec::new(),
         exn_arms: Vec::new(),
         eff_arms: Vec::new(),
@@ -429,13 +441,16 @@ pub fn lower_match_expr(
     )
 }
 
-/// Compiles `try body with arms` inline inside the enclosing CFG with zero heap allocations.
+/// Compiles `try body with arms` for synchronous exception traps and OCaml 5.3+ `effect` handlers.
+///
+/// Pure exception traps lower inline inside the enclosing CFG with zero heap allocations, whereas
+/// `try ... with | effect ...` lowers via `hloml.match_with_deep` with identity value-passthrough.
 ///
 /// # Arguments
 /// * `ctx` - [`LowerCtx`].
 /// * `fb` - [`FunctionBuilder`].
 /// * `body` - Protected [`ExprId`].
-/// * `arms` - Exception handler [`MatchArm`]s.
+/// * `arms` - Exception and/or OCaml 5.3+ `effect` handler [`MatchArm`]s.
 /// * `res_ty` - Result [`MlirType`].
 /// * `span` - `try` expression span.
 ///
@@ -452,7 +467,27 @@ pub fn lower_try_expr(
     res_ty: MlirType,
     span: SourceSpan,
 ) -> OlangResult<SsaVal> {
-    let _ = span;
+    let mut parts = PartitionedArms {
+        ret_disp: ValueReturnDisposition::IdentityPassthrough,
+        val_arms: Vec::new(),
+        exn_arms: Vec::new(),
+        eff_arms: Vec::new(),
+        res_ty,
+        span,
+    };
+    for arm in arms {
+        let pat_node = ctx.ast.get(arm.pat)?.clone();
+        if let Pattern::Effect { eff_pat, cont_pat } = &pat_node.kind {
+            parts.eff_arms.push((*eff_pat, *cont_pat, arm.clone()));
+        } else {
+            parts.exn_arms.push((arm.pat, arm.clone()));
+        }
+    }
+    if !parts.eff_arms.is_empty() {
+        let body_sem_ty = ctx.typed.expr_types.get(&body).copied();
+        return lower_deep_effect_match(ctx, fb, body, body_sem_ty, &parts);
+    }
+
     let trap_tok = fb.hloml().push_try_trap();
     let is_caught = fb.hloml().try_trap_caught(trap_tok);
     let (try_body_blk, _) = fb.create_block(&[]);
@@ -468,8 +503,7 @@ pub fn lower_try_expr(
 
     fb.switch_to_block(catch_blk)?;
     let exn_val = fb.hloml().caught_exn();
-    let exn_pairs: Vec<(PatId, MatchArm)> = arms.iter().map(|a| (a.pat, a.clone())).collect();
-    let handled_val = compile_exn_arms_or_reraise(ctx, fb, exn_val, &exn_pairs, res_ty)?;
+    let handled_val = compile_exn_arms_or_reraise(ctx, fb, exn_val, &parts.exn_arms, res_ty)?;
     fb.cf_br(join_blk, &[handled_val]);
 
     fb.switch_to_block(join_blk)?;
@@ -570,8 +604,8 @@ fn lower_deep_effect_match(
         "eff_retc",
         scrut_mlir_ty,
         parts.res_ty,
-        |c, b, v_arg| {
-            compile_value_arms(
+        |c, b, v_arg| match parts.ret_disp {
+            ValueReturnDisposition::DispatchValueArms => compile_value_arms(
                 c,
                 b,
                 ScrutineeSpec {
@@ -581,7 +615,10 @@ fn lower_deep_effect_match(
                 &parts.val_arms,
                 parts.res_ty,
                 parts.span,
-            )
+            ),
+            ValueReturnDisposition::IdentityPassthrough => {
+                Ok(b.hloml().coerce_to(v_arg, parts.res_ty))
+            }
         },
     )?;
     let exn_cl = lift_exn_handler_closure(ctx, fb, &parts.exn_arms, parts.res_ty)?;

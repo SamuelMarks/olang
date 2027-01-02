@@ -2596,12 +2596,29 @@ jobs:
           mkdir -p "${SMOKE_DIR}"
           (
             cd "${SMOKE_DIR}"
+            cat > c_add.c << 'EOF'
+          #include <caml/mlvalues.h>
+          CAMLprim value smoke_c_add(value a, value b) { return Val_int(Int_val(a) + Int_val(b)); }
+          EOF
+            cat > helper.ml << 'EOF'
+          external c_add : int -> int -> int = "smoke_c_add"
+          type _ Effect.t += Ping : int -> int Effect.t
+          let compute (x : int) : int =
+            try Effect.perform (Ping x) with
+            | effect (Ping v), k -> Effect.Deep.continue k (c_add v 8)
+          EOF
+            cat > main.ml << 'EOF'
+          let () = print_int (Helper.compute 34); print_newline ()
+          EOF
             cat > wasm_smoke.ml << 'EOF'
           let () = print_int (34 + 8); print_newline ()
           EOF
             cat > web_smoke.ml << 'EOF'
           let answer (x : int) : int = x + 8 [@@wasm_export "answer"]
           EOF
+
+            "${STAGE_DIR}/bin/olang" -O3 c_add.c helper.ml main.ml -o native_ffi_effect_smoke
+            test "$(./native_ffi_effect_smoke)" = "42"
 
             "${STAGE_DIR}/bin/olang" -O3 wasm_smoke.ml -o native_smoke
             test "$(./native_smoke)" = "42"

@@ -20,6 +20,7 @@ use olang_lower_hloml::pattern_compile::ScrutineeSpec;
 use olang_lower_hloml::pattern_compile::compile_single_pattern;
 use olang_lower_hloml::pattern_compile::compile_value_arms;
 use olang_lower_hloml::pattern_compile::lower_match_expr;
+use olang_lower_hloml::pattern_compile::lower_try_expr;
 use olang_mlir::MeliorBackend;
 use olang_mlir::builder::FunctionBuilder;
 use olang_mlir::builder::HlomlType;
@@ -1176,6 +1177,16 @@ pub(super) fn verify_match_error_arms(
             "lower_match_expr propagates arm pattern/RHS Err",
         )?;
     }
+    for try_arms in [
+        vec![mk_arm(bad_p, ok_e)],
+        vec![mk_arm(p_any, bad_e)],
+        vec![mk_arm(p_eff_bad1, ok_e)],
+    ] {
+        check(
+            lower_try_expr(ctx, fb, ok_e, &try_arms, u_ty, sp).is_err(),
+            "lower_try_expr propagates arm pattern/RHS Err",
+        )?;
+    }
     check(
         compile_value_arms(
             ctx,
@@ -1371,5 +1382,43 @@ pub(super) fn inline_never_first_class_arith_ops_and_nested_functor_mli_prefix_c
     check(
         typed.mli_coercion.is_some() && never_count >= 2,
         "non-rec and rec [@inline never] stamped FunctionInlinePolicy::Never and nested functor lowered",
+    )
+}
+
+/// Verifies OCaml 5.3+ `try ... with | [exn -> ...] | effect eff_pat, k -> ...` lowers to verified
+/// `hloml.match_with_deep` with identity value-passthrough and local continuation `k` binding.
+///
+/// # Errors
+/// Returns [`OlangError`] if semantic checking, `hloml` lowering, or MLIR verification fails.
+#[test]
+pub(super) fn lower_try_with_effect_and_exception_arms_binds_continuation() -> OlangResult<()> {
+    let src = concat!(
+        "exception Boom of int\n",
+        "type _ Effect.t += Ping : int -> int Effect.t\n",
+        "let compute_pure (x : int) : int =\n",
+        "  try Effect.perform (Ping x) with\n",
+        "  | effect (Ping v), k -> Effect.Deep.continue k (v + 8)\n",
+        "let compute_mixed (x : int) : int =\n",
+        "  try\n",
+        "    if x < 0 then raise (Boom (-x))\n",
+        "    else Effect.perform (Ping x)\n",
+        "  with\n",
+        "  | Boom n -> n + 100\n",
+        "  | effect (Ping v), k -> Effect.Deep.continue k (v + 8)\n",
+    );
+    let mut backend = MeliorBackend::new();
+    let (verified, _) = lower_implementation_to_hloml(
+        Path::new("try_eff.ml"),
+        src,
+        &SemaConfig::default(),
+        None,
+        &mut backend,
+    )?;
+    let mlir = verified.as_str();
+    check(
+        mlir.contains("hloml.match_with_deep")
+            && mlir.contains("hloml.continue_deep")
+            && !mlir.contains("olang_global_k"),
+        "try ... with | effect binds continuation k locally and emits hloml.match_with_deep",
     )
 }

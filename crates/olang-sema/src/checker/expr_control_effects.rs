@@ -24,8 +24,7 @@ use crate::unify::classify_expansiveness;
 use crate::unify::generalize;
 use crate::unify::span_to_site;
 use crate::unify::unify;
-use olang_error::OlangResult;
-use olang_error::warnings::OcamlWarningNumber;
+use olang_error::{OlangError, OlangResult, warnings::OcamlWarningNumber};
 use olang_syntax::ast::AstArena;
 use olang_syntax::ast::Attribute;
 use olang_syntax::ast::ConstructorHead;
@@ -41,6 +40,7 @@ use olang_syntax::ast::Pattern;
 use olang_syntax::ast::QualIdent;
 use olang_syntax::ast::RecFlag;
 use olang_syntax::ast::ValueName;
+use olang_syntax::source_map::SourceMap;
 use olang_types::compiler::ExprId;
 use olang_types::compiler::OperatorIdent;
 use olang_types::compiler::SymbolId;
@@ -49,6 +49,76 @@ use olang_types::compiler::TypeLevel;
 use olang_types::span::SourceSpan;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+
+/// Syntactic construct enclosing a [`MatchArm`] list (`match`, `function`, or `try`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum MatchArmContext {
+    /// `match scrutinee with | ...` (allows value, `exception`, and OCaml 5.3+ `effect` arms).
+    MatchExpr,
+    /// `function | ...` (allows value and `exception` arms; rejects OCaml 5.3+ `effect` patterns).
+    FunctionCases,
+    /// `try body with | ...` (allows exception value patterns and OCaml 5.3+ `effect` arms; rejects `exception p`).
+    TryWith,
+}
+
+/// Validates OCaml 5.5.2 syntactic placement rules for `exception` and `effect` arm patterns.
+///
+/// # Arguments
+/// * `source_map` - [`SourceMap`] used to resolve diagnostic line and column coordinates.
+/// * `arm_ctx` - Enclosing [`MatchArmContext`] (`MatchExpr`, `FunctionCases`, or `TryWith`).
+/// * `pat_kind` - Top-level arm [`Pattern`] kind.
+/// * `span` - Pattern [`SourceSpan`].
+///
+/// # Errors
+/// Returns [`OlangError::PatternCheck`] when `exception p` appears in `try ... with` or when
+/// `effect p, k` appears in `function | ...`.
+fn validate_arm_pattern_context(
+    source_map: &SourceMap,
+    arm_ctx: MatchArmContext,
+    pat_kind: &Pattern,
+    span: SourceSpan,
+) -> OlangResult<()> {
+    let reason = match pat_kind {
+        Pattern::Exception(_) => match arm_ctx {
+            MatchArmContext::MatchExpr | MatchArmContext::FunctionCases => None,
+            MatchArmContext::TryWith => Some("exception patterns are not allowed in this position"),
+        },
+        Pattern::Effect { .. } => match arm_ctx {
+            MatchArmContext::MatchExpr | MatchArmContext::TryWith => None,
+            MatchArmContext::FunctionCases => {
+                Some("effect patterns must be at the top level of a match or try case")
+            }
+        },
+        Pattern::Any
+        | Pattern::Var(_)
+        | Pattern::Alias { .. }
+        | Pattern::Constant(_)
+        | Pattern::Interval { .. }
+        | Pattern::Tuple { .. }
+        | Pattern::Construct { .. }
+        | Pattern::PolyVariant { .. }
+        | Pattern::Record { .. }
+        | Pattern::Array { .. }
+        | Pattern::Or { .. }
+        | Pattern::Constraint { .. }
+        | Pattern::TypeDispatch(_)
+        | Pattern::Lazy(_)
+        | Pattern::UnpackModule { .. }
+        | Pattern::Open { .. }
+        | Pattern::Attributed { .. }
+        | Pattern::Extension { .. } => None,
+    };
+    if let Some(msg) = reason {
+        let loc = source_map.resolve_offset(span.start());
+        return Err(OlangError::PatternCheck {
+            file: loc.file,
+            line: loc.line.get(),
+            column: loc.column.get(),
+            reason: String::from(msg),
+        });
+    }
+    Ok(())
+}
 
 impl TypeChecker<'_> {
     /// Checks a `let [rec] b1 and b2` binding group, returning generalized `(name, TypeScheme)` pairs.
@@ -577,7 +647,13 @@ impl TypeChecker<'_> {
                 }
                 let prev_tail = self.in_tail_position;
                 self.in_tail_position = true;
-                let cod_res = self.check_match_arms(dom_ty, arms, exp_res, span, true);
+                let cod_res = self.check_match_arms(
+                    dom_ty,
+                    arms,
+                    exp_res,
+                    span,
+                    MatchArmContext::FunctionCases,
+                );
                 self.in_tail_position = prev_tail;
                 let cod_ty = cod_res?;
                 Ok(arr(self.arena, dom_ty, cod_ty))
@@ -598,27 +674,29 @@ impl TypeChecker<'_> {
     /// * `scrutinee_ty` - Scrutinee [`TypeId`].
     /// * `arms` - [`MatchArm`] slice.
     /// * `expected` - Optional expected result [`TypeId`].
-    /// * `match_span` - Enclosing `match` / `function` [`SourceSpan`].
-    /// * `run_exhaustiveness` - `true` for `match`/`function`, `false` for `try ... with` (`exn` is open).
+    /// * `match_span` - Enclosing `match` / `function` / `try` [`SourceSpan`].
+    /// * `arm_ctx` - Enclosing [`MatchArmContext`] (`MatchExpr`, `FunctionCases`, or `TryWith`).
     ///
     /// # Returns
     /// Unified result [`TypeId`].
     ///
     /// # Errors
-    /// Returns [`olang_error::OlangError`] on arm type mismatch, invalid `.` refutation, or GADT escape.
+    /// Returns [`olang_error::OlangError`] on arm type mismatch, invalid `exception`/`effect` arm placement,
+    /// invalid `.` refutation, or GADT escape.
     pub(super) fn check_match_arms(
         &mut self,
         scrutinee_ty: TypeId,
         arms: &[MatchArm],
         expected: Option<TypeId>,
         match_span: SourceSpan,
-        run_exhaustiveness: bool,
+        arm_ctx: MatchArmContext,
     ) -> OlangResult<TypeId> {
         let res_ty = expected.unwrap_or_else(|| self.arena.fresh_var(self.level).1);
         let mut covered_top_ctors = BTreeSet::new();
 
         for arm in arms {
             let pat_node = self.ast.get(arm.pat)?.clone();
+            validate_arm_pattern_context(self.source_map, arm_ctx, &pat_node.kind, pat_node.span)?;
             let saved_depth = self.scope_depth;
             let saved_level = self.level;
             let arm_depth = saved_depth.saturating_add(1);
@@ -671,7 +749,10 @@ impl TypeChecker<'_> {
             arm_res?;
         }
 
-        if run_exhaustiveness {
+        if matches!(
+            arm_ctx,
+            MatchArmContext::MatchExpr | MatchArmContext::FunctionCases
+        ) {
             analyze_match_arms(self, scrutinee_ty, arms, match_span)?;
         }
         Ok(res_ty)

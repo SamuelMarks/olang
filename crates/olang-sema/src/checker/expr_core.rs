@@ -2,6 +2,7 @@
 //! Core expression dispatch, constants, identifiers, sequences, loops, coercions, and object sends.
 
 use super::TypeChecker;
+use super::expr_control_effects::MatchArmContext;
 use super::standards_and_diag::{diverging_scheme_arity, extract_tailcall_bool_payload};
 use crate::classes::check_immediate_object;
 use crate::classes::check_new_instance;
@@ -244,7 +245,7 @@ impl TypeChecker<'_> {
         if has_handler_arms {
             self.in_tail_position = false;
         }
-        let res = self.check_match_arms(scrut_ty, arms, expected, span, true);
+        let res = self.check_match_arms(scrut_ty, arms, expected, span, MatchArmContext::MatchExpr);
         self.in_tail_position = saved_tail;
         res
     }
@@ -606,7 +607,8 @@ impl TypeChecker<'_> {
     ) -> OlangResult<TypeId> {
         let body_ty = self.check_expr_non_tail(body, expected)?;
         let exn_ty = self.arena.alloc(Ty::Prim(PrimTy::Exn));
-        let arm_ty = self.check_match_arms(exn_ty, arms, Some(body_ty), span, false)?;
+        let arm_ty =
+            self.check_match_arms(exn_ty, arms, Some(body_ty), span, MatchArmContext::TryWith)?;
         let site = span_to_site(self.source_map, span);
         unify(self.arena, arm_ty, body_ty, UnifyMode::Standard, &site)?;
         Ok(body_ty)

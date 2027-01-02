@@ -304,8 +304,49 @@ let oneshot_caught =
     check(
         tup == VmValue::Tuple(vec![VmValue::Int(42), VmValue::Int(99), VmValue::Int(777)]),
         "effect forwarding, discontinue, and one-shot Continuation_already_resumed",
-    )?;
-    Ok(())
+    )
+}
+
+/// Exercises OCaml 5.3/5.5 `try ... with | [exn -> ...] | effect ...` value passthrough, effect
+/// resumption, exception catching, and unhandled effect forwarding in the bytecode VM.
+///
+/// # Errors
+/// Returns [`OlangError`] on test failure.
+#[test]
+fn vm_executes_try_with_effect_and_exception_handlers() -> OlangResult<()> {
+    let try_with_eff_src = r"
+type _ Effect.t += Ping : int -> int Effect.t
+type _ Effect.t += Outer : int Effect.t
+exception Boom of int
+
+let run_try mode =
+  try
+    if mode = 0 then 42
+    else if mode = 1 then Effect.perform (Ping 34)
+    else if mode = 2 then raise (Boom 90)
+    else Effect.perform Outer + Effect.perform (Ping 2)
+  with
+  | Boom n -> n + 9
+  | effect (Ping v), k -> Effect.Deep.continue k (v + 8)
+
+let r_outer =
+  match run_try 3 with
+  | v -> v
+  | effect Outer, k -> Effect.Deep.continue k 132
+;;
+(run_try 0, run_try 1, run_try 2, r_outer)
+";
+    let (try_tup, _, _) = run_snippet(try_with_eff_src)?;
+    check(
+        try_tup
+            == VmValue::Tuple(vec![
+                VmValue::Int(42),
+                VmValue::Int(42),
+                VmValue::Int(99),
+                VmValue::Int(142),
+            ]),
+        "OCaml 5.3+ try ... with | exn | effect passthrough, handling, and forwarding in Vm",
+    )
 }
 
 /// Verifies `TimeTravelDebugger` forward/reverse execution, breakpoints, heap rollback, and stdout rollback.
