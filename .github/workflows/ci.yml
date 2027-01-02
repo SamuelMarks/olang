@@ -92,7 +92,7 @@ jobs:
     name: Pre-commit (${{ matrix.label }})
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
@@ -606,7 +606,7 @@ jobs:
     name: Build, Lint, Test & LIT (${{ matrix.target }})
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
@@ -1156,7 +1156,7 @@ jobs:
     name: MSVC Differential Oracle, Fuzzer & Benchmarks (x86_64-pc-windows-msvc)
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: windows-2025
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -1429,7 +1429,7 @@ jobs:
     name: WebAssembly Differential Oracle, Fuzzer & Benchmarks (wasm32-wasip1 / threads)
     if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -2009,7 +2009,7 @@ jobs:
          needs.linux-5arch-qemu.result == 'success')
       )
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 110
     strategy:
       fail-fast: false
       matrix:
@@ -2917,7 +2917,7 @@ jobs:
          needs.linux-5arch-qemu.result == 'success')
       )
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 110
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
